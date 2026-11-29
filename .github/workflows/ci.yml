@@ -27,6 +27,8 @@ permissions:
 # Shared by every job. Each job starts its own disposable PostgreSQL, so these
 # synthetic values never point at a shared or deployed database.
 env:
+  # 私人倉庫的 GitHub 標準機器記憶體較小，next build 的型別檢查會超過 Node 預設 heap（約 2 GB）。
+  NODE_OPTIONS: --max-old-space-size=5120
   DATABASE_URL: postgresql://postgres:postgres@localhost:5432/celebratedeal_ci?schema=public
   DIRECT_URL: postgresql://postgres:postgres@localhost:5432/celebratedeal_ci?schema=public
   NEXT_PUBLIC_APP_URL: https://ci.celebratedeal.local

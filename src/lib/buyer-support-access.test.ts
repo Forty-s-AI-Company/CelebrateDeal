@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -52,6 +53,37 @@ describe("buyer support order capability", () => {
     expect(JSON.stringify(stored)).not.toContain(cookie.value);
     expect(stored.vendorId).toBe("vendor-1");
     expect(stored.orderId).toBe("order-1");
+  });
+
+  it("re-runs the grant transaction after a serialization failure instead of failing a placed order", async () => {
+    const create = vi.fn(async ({ data }) => ({ cookieKey: data.cookieKey }));
+    const tx = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null), create } };
+    const $transaction = vi.fn()
+      .mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("could not serialize access", { code: "P2034", clientVersion: "test" }))
+      .mockImplementation(async (callback) => callback(tx));
+    const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null) }, $transaction };
+
+    const cookie = await issueBuyerSupportGrant(db as never, {
+      request: new Request("https://example.test/checkout"),
+      vendorId: "vendor-1",
+      orderId: "order-1",
+    });
+
+    expect($transaction).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].data.tokenHash).toBe(hashBuyerSupportToken(cookie.value));
+  });
+
+  it("does not retry a non-transient grant failure", async () => {
+    const $transaction = vi.fn().mockRejectedValue(new Error("buyer_support_conflict"));
+    const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null) }, $transaction };
+
+    await expect(issueBuyerSupportGrant(db as never, {
+      request: new Request("https://example.test/checkout"),
+      vendorId: "vendor-1",
+      orderId: "order-1",
+    })).rejects.toThrow("buyer_support_conflict");
+    expect($transaction).toHaveBeenCalledTimes(1);
   });
 
   it("resolves only an exact cookie-name and token-hash pair", async () => {

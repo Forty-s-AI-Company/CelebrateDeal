@@ -36,6 +36,17 @@ test("controlled child environment excludes host application values", () => {
   assert.equal(environment.NEXT_PUBLIC_APP_URL, "https://build.invalid");
   assert.ok(environment.CRON_SECRET);
   assert.ok(environment.LIVE_CHAT_INGRESS_SECRET);
+  assert.equal(environment.NODE_OPTIONS, undefined);
+});
+
+test("controlled child environment forwards only the host heap limit from NODE_OPTIONS", () => {
+  const environment = createControlledChildEnvironment(controlled, {
+    PATH: "synthetic-path",
+    NODE_OPTIONS: "--require=/host/preload.cjs --max-old-space-size=5120 --import=host-loader",
+  });
+
+  assert.equal(environment.NODE_OPTIONS, "--max-old-space-size=5120");
+  assert.equal(createControlledChildEnvironment(controlled, { NODE_OPTIONS: "--require=/host/preload.cjs" }).NODE_OPTIONS, undefined);
 });
 
 test("controlled build runs production preflight before Next build", async () => {
@@ -107,4 +118,5 @@ test("build diagnostics are reduced to fixed categories", () => {
   assert.equal(classifyBuildFailure("PrismaClient: connection refused"), "DATABASE_ACCESS_DURING_BUILD");
   assert.equal(classifyBuildFailure("Cannot find module next"), "MIRROR_MODULE_RESOLUTION");
   assert.equal(classifyBuildFailure("unexpected output with host-only-sensitive-value"), "BUILD_FAILURE_UNCLASSIFIED");
+  assert.equal(classifyBuildFailure("FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\nFailed to type check."), "BUILD_OUT_OF_MEMORY");
 });

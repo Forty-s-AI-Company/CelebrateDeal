@@ -31,6 +31,8 @@
 | Secret scanning 與 push protection（repo 設定） | 每次 push | 擋下已知格式的密鑰 |
 | `npm run secret:scan`（CI） | 每個 PR | 掃描私鑰、token、正式金流金鑰與外部資料庫連線字串 |
 
+Dependency review 與 CodeQL 在私人 repo 需要 GitHub Code Security（GHAS）。2026-11-30 起 repo 改為私人，組織方案（GitHub Team）沒有 GHAS，所以這兩個 job 只在 repo 公開時執行，其餘情況顯示為 skipped、不會失敗。日後開通 Code Security 後，把 repo variable `CODE_SECURITY_ENABLED` 設為 `true` 即恢復執行（每週排程若事件不帶 repo 資訊，也要靠這個變數）。兩者都不是必要檢查；必要檢查只有 `quality`。私人 repo 的 secret scanning／push protection 同樣需要 GHAS（Secret Protection），請在 repo 設定確認是否仍開啟。
+
 ## 收到警示後的步驟
 
 1. 讀 advisory，確認受影響的套件是直接或間接相依、是否在正式環境的相依樹（`npm audit --omit=dev`），以及本專案是否真的走到有問題的程式路徑。
