@@ -12,9 +12,11 @@ import {
   formatManualLine, parseManualHours, parseManualMode, parseManualStartsAt, manualLiveSchedule, videoFixtureFor,
   POSTER_FIXTURE, WAITING_LOOP_FIXTURE, MANUAL_STARTS_AT_MIN_LEAD_MINUTES,
   classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass, BLOCKED_ROUTE_KEY_LIMIT,
+  classifyAllowOrigin, classifyCorsList, classifyR2ErrorCode, comparePosterPutBody, comparePosterPutContentType,
+  describePosterPutReplay, describePreflightProbe, describeSignedPutUrl, posterPutFulfillHeaders, readPosterPresignRequest,
   validUploadUrl, withCorruptedSignature, assessNewTokenUse, createTokenAttribution, playlistReferences, shouldRefuseInRecovery,
 } from "./staging-stream-playback-browser-core.mjs";
-import { describeFailure, probeAllowedOrigins, RECOVERY_CASES, runStreamPlaybackBrowser, safeReceiptText } from "./staging-stream-playback-browser.mjs";
+import { createPosterPutDiagnosis, describeFailure, probeAllowedOrigins, RECOVERY_CASES, runStreamPlaybackBrowser, safeReceiptText } from "./staging-stream-playback-browser.mjs";
 
 const uid = "0123456789abcdef0123456789abcdef";
 const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -1133,4 +1135,172 @@ test("diagnostics: external requests are told apart by fixed host class and reso
   assert.equal(classifyConsoleRefusal("Refused to connect to 'https://h' because it violates the following Content Security Policy directive: \"connect-src 'self'\""), "CSP");
   assert.equal(classifyConsoleRefusal("Failed to load resource: net::ERR_FAILED"), null);
   assert.equal(classifyConsoleRefusal(undefined), null);
+});
+
+const R2_PUT_URL = (query) => `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/images/01234567-89ab-cdef-0123-456789abcdef.jpg?${query}`;
+const SIGNED_QUERY = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"
+  + `&X-Amz-Credential=AKIDSYNTHETIC%2F20261130%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261130T010000Z&X-Amz-Expires=600`
+  + `&X-Amz-Signature=${"b".repeat(64)}&X-Amz-SignedHeaders=host&x-id=PutObject`;
+const R2_ERROR = (code) => `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>secret detail AKIDSYNTHETIC images/x.jpg</Message></Error>`;
+
+test("poster PUT diagnosis: R2 answers become fixed enums, never URL, key, credential or body text", () => {
+  assert.equal(classifyR2ErrorCode(R2_ERROR("SignatureDoesNotMatch")), "SignatureDoesNotMatch");
+  assert.equal(classifyR2ErrorCode(R2_ERROR("AccessDenied")), "AccessDenied");
+  assert.equal(classifyR2ErrorCode(R2_ERROR("ExpiredRequest")), "ExpiredRequest");
+  assert.equal(classifyR2ErrorCode(R2_ERROR("SomethingNew")), "OTHER");
+  assert.equal(classifyR2ErrorCode(R2_ERROR("Bad Code")), "UNPARSEABLE");
+  assert.equal(classifyR2ErrorCode("<html>nope</html>"), "UNPARSEABLE");
+  assert.equal(classifyR2ErrorCode(""), "NONE");
+  assert.equal(classifyR2ErrorCode(undefined), "NONE");
+
+  assert.equal(classifyAllowOrigin(ORIGIN, ORIGIN), "MATCH");
+  assert.equal(classifyAllowOrigin("*", ORIGIN), "WILDCARD");
+  assert.equal(classifyAllowOrigin("https://other.example", ORIGIN), "OTHER");
+  assert.equal(classifyAllowOrigin(undefined, ORIGIN), "ABSENT");
+  assert.equal(classifyCorsList("GET, PUT", "PUT"), "ALLOWED");
+  assert.equal(classifyCorsList("Content-Type", "content-type"), "ALLOWED");
+  assert.equal(classifyCorsList("*", "content-type"), "ALLOWED");
+  assert.equal(classifyCorsList("GET", "PUT"), "MISSING");
+  assert.equal(classifyCorsList("", "PUT"), "ABSENT");
+
+  assert.deepEqual(
+    describePreflightProbe({ status: 204, headers: { "Access-Control-Allow-Origin": ORIGIN, "Access-Control-Allow-Methods": "PUT", "Access-Control-Allow-Headers": "content-type" }, origin: ORIGIN }),
+    { status: "2XX", acao: "MATCH", methods: "ALLOWED", headers: "ALLOWED" },
+  );
+  assert.deepEqual(describePreflightProbe({ status: 403, headers: {}, origin: ORIGIN }), { status: "4XX", acao: "ABSENT", methods: "ABSENT", headers: "ABSENT" });
+  assert.deepEqual(
+    describePosterPutReplay({ status: 403, headers: { "content-type": "application/xml" }, bodyText: R2_ERROR("SignatureDoesNotMatch"), origin: ORIGIN }),
+    { status: "4XX", code: "SignatureDoesNotMatch", acao: "ABSENT" },
+  );
+  assert.deepEqual(describePosterPutReplay({ status: 200, headers: { "access-control-allow-origin": ORIGIN }, bodyText: "", origin: ORIGIN }), { status: "2XX", code: "NONE", acao: "MATCH" });
+
+  const now = Date.UTC(2026, 10, 30, 1, 2, 0);
+  assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY), now), { signedHeaders: "HOST_ONLY", checksum: "ABSENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
+  assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY), now + 11 * 60_000).signatureAge, "EXPIRED");
+  assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY), now - 5 * 60_000).signatureAge, "FUTURE");
+  const withChecksum = SIGNED_QUERY.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=content-type%3Bhost&x-amz-checksum-crc32=AAAAAA%3D%3D&x-amz-sdk-checksum-algorithm=CRC32");
+  assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(withChecksum), now), { signedHeaders: "HOST_AND_CONTENT_TYPE", checksum: "PRESENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
+  assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY.replace("%2Fauto%2F", "%2Fus-east-1%2F")), now).credentialScope, "OTHER");
+  assert.equal(describeSignedPutUrl("not a url", now).signedHeaders, "INVALID_URL");
+
+  assert.equal(comparePosterPutBody(1234, 1234), "MATCH");
+  assert.equal(comparePosterPutBody(0, 1234), "MISMATCH");
+  assert.equal(comparePosterPutBody(null, 1234), "ABSENT");
+  assert.equal(comparePosterPutBody(1234, null), "NO_PRESIGN");
+  assert.equal(comparePosterPutContentType("image/jpeg", "image/jpeg"), "MATCH");
+  assert.equal(comparePosterPutContentType("image/png", "image/jpeg"), "MISMATCH");
+  assert.equal(comparePosterPutContentType(undefined, "image/jpeg"), "ABSENT");
+  assert.deepEqual(readPosterPresignRequest(JSON.stringify({ fileName: "private-name.jpg", mimeType: "image/jpeg", sizeBytes: 1234 })), { sizeBytes: 1234, mimeType: "image/jpeg" });
+  assert.deepEqual(readPosterPresignRequest("{"), { sizeBytes: null, mimeType: null });
+  assert.deepEqual(readPosterPresignRequest(JSON.stringify({ mimeType: "text/html", sizeBytes: -1 })), { sizeBytes: null, mimeType: null });
+
+  // An R2 error is readable by the field (it fails as provider_rejected); a 2XX is passed back untouched.
+  assert.equal(posterPutFulfillHeaders({ "content-type": "application/xml" }, 403, ORIGIN)["access-control-allow-origin"], ORIGIN);
+  assert.equal(posterPutFulfillHeaders({ "Access-Control-Allow-Origin": "*" }, 403, ORIGIN)["access-control-allow-origin"], undefined);
+  assert.equal("access-control-allow-origin" in posterPutFulfillHeaders({ etag: "x" }, 200, ORIGIN), false);
+});
+
+function fakePosterRoute({ url = R2_PUT_URL(SIGNED_QUERY), body = Buffer.alloc(1234, 1), contentType = "image/jpeg", response, fetchError } = {}) {
+  const calls = { continue: 0, abort: 0, fulfill: [], fetch: [] };
+  const route = {
+    request: () => ({ url: () => url, postDataBuffer: () => body, headers: () => ({ "content-type": contentType, origin: ORIGIN, referer: `${ORIGIN}/lives/new` }) }),
+    continue: async () => { calls.continue += 1; },
+    abort: async () => { calls.abort += 1; },
+    fulfill: async (options) => { calls.fulfill.push(options); },
+    fetch: async (options) => {
+      calls.fetch.push(options);
+      if (fetchError) throw fetchError;
+      return response;
+    },
+  };
+  return { route, calls };
+}
+const fakeResponse = (status, headers, body = "") => ({ status: () => status, headers: () => headers, body: async () => Buffer.from(body) });
+const fakeRequestContext = (preflight) => {
+  const calls = [];
+  return {
+    calls,
+    fetch: async (url, options) => {
+      calls.push(options);
+      if (!preflight) throw new Error("net::ERR_CONNECTION_RESET at https://secret.example/");
+      return { status: () => preflight.status, headers: () => preflight.headers, dispose: async () => {} };
+    },
+  };
+};
+const okPreflight = { status: 204, headers: { "access-control-allow-origin": ORIGIN, "access-control-allow-methods": "PUT", "access-control-allow-headers": "content-type" } };
+const presignBody = JSON.stringify({ fileName: "x.jpg", mimeType: "image/jpeg", sizeBytes: 1234 });
+const diagnosisNow = () => Date.UTC(2026, 10, 30, 1, 2, 0);
+
+test("poster PUT diagnosis: an R2 refusal is replayed once from Node and handed back readable, with its <Code>", async () => {
+  const receipt = createReceipt({ ...env, CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "manual" });
+  const diagnosis = createPosterPutDiagnosis(receipt.posterUpload.putReplay, { now: diagnosisNow });
+  diagnosis.notePresign(presignBody);
+  const response = fakeResponse(403, { "content-type": "application/xml" }, R2_ERROR("SignatureDoesNotMatch"));
+  const { route, calls } = fakePosterRoute({ response });
+  const requestContext = fakeRequestContext(okPreflight);
+  await diagnosis.replay(route, requestContext);
+
+  assert.equal(calls.fetch.length, 1);
+  assert.equal(calls.fetch[0].postData.length, 1234);
+  assert.equal(calls.fetch[0].maxRedirects, 0);
+  assert.equal(calls.fetch[0].headers.origin, ORIGIN);
+  assert.equal(calls.continue, 0);
+  assert.equal(calls.fulfill.length, 1);
+  assert.equal(calls.fulfill[0].response, response);
+  assert.equal(calls.fulfill[0].headers["access-control-allow-origin"], ORIGIN);
+  assert.equal(requestContext.calls[0].method, "OPTIONS");
+  assert.equal(requestContext.calls[0].headers["access-control-request-method"], "PUT");
+  assert.deepEqual(receipt.posterUpload.putReplay, {
+    outcome: "REPLAYED", status: "4XX", code: "SignatureDoesNotMatch", acao: "ABSENT", body: "MATCH", contentType: "MATCH",
+    signedHeaders: "HOST_ONLY", checksum: "ABSENT", credentialScope: "AUTO_S3", signatureAge: "FRESH", fetchFailure: "NONE",
+    preflight: { status: "2XX", acao: "MATCH", methods: "ALLOWED", headers: "ALLOWED" },
+  });
+  const { json, lines } = safeReceiptText(receipt);
+  assert.match(lines, /stream_playback_poster_put_replay=outcome:REPLAYED status:4XX code:SignatureDoesNotMatch acao:ABSENT body:MATCH content_type:MATCH signed_headers:HOST_ONLY checksum:ABSENT credential_scope:AUTO_S3 signature_age:FRESH fetch_failure:NONE r2_preflight:2XX\/acao:MATCH\/methods:ALLOWED\/headers:ALLOWED/u);
+  assert.equal(JSON.parse(json).reason === "RECEIPT_REDACTION_FAILED", false);
+  for (const text of [json, lines]) {
+    assert.equal(receiptLeaks(text), false);
+    assert.equal(text.includes("AKIDSYNTHETIC"), false);
+    assert.equal(text.includes("secret detail"), false);
+    assert.equal(text.includes("X-Amz"), false);
+    assert.equal(text.includes("r2.cloudflarestorage"), false);
+  }
+});
+
+test("poster PUT diagnosis: a 2XX is passed back as R2 sent it, so a missing ACAO still fails like a real browser", async () => {
+  const receipt = createReceipt({ ...env, CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "manual" });
+  const diagnosis = createPosterPutDiagnosis(receipt.posterUpload.putReplay, { now: diagnosisNow });
+  diagnosis.notePresign(presignBody);
+  const { route, calls } = fakePosterRoute({ response: fakeResponse(200, { etag: '"x"' }) });
+  await diagnosis.replay(route, fakeRequestContext(null));
+  assert.equal(calls.fulfill.length, 1);
+  assert.equal("access-control-allow-origin" in calls.fulfill[0].headers, false);
+  assert.equal(receipt.posterUpload.putReplay.outcome, "REPLAYED");
+  assert.equal(receipt.posterUpload.putReplay.status, "2XX");
+  assert.equal(receipt.posterUpload.putReplay.acao, "ABSENT");
+  assert.equal(receipt.posterUpload.putReplay.preflight.status, "FAILED");
+});
+
+test("poster PUT diagnosis: without the presigned bytes the page sends the PUT itself; a failed replay is aborted", async () => {
+  const receipt = createReceipt({ ...env, CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "manual" });
+  const diagnosis = createPosterPutDiagnosis(receipt.posterUpload.putReplay, { now: diagnosisNow });
+  diagnosis.notePresign(presignBody);
+  const mismatch = fakePosterRoute({ body: Buffer.alloc(10) });
+  await diagnosis.replay(mismatch.route, fakeRequestContext(okPreflight));
+  assert.equal(mismatch.calls.fetch.length, 0);
+  assert.equal(mismatch.calls.continue, 1);
+  assert.equal(receipt.posterUpload.putReplay.outcome, "BODY_UNAVAILABLE");
+  assert.equal(receipt.posterUpload.putReplay.body, "MISMATCH");
+
+  const absent = fakePosterRoute({ body: null });
+  await diagnosis.replay(absent.route, fakeRequestContext(okPreflight));
+  assert.equal(absent.calls.continue, 1);
+  assert.equal(receipt.posterUpload.putReplay.body, "ABSENT");
+
+  const failing = fakePosterRoute({ fetchError: new Error("net::ERR_CONNECTION_RESET at https://secret.example/?X-Amz-Signature=1") });
+  await diagnosis.replay(failing.route, fakeRequestContext(okPreflight));
+  assert.equal(failing.calls.abort, 1);
+  assert.equal(receipt.posterUpload.putReplay.outcome, "FETCH_FAILED");
+  assert.equal(receipt.posterUpload.putReplay.fetchFailure, "ERR_CONNECTION_RESET");
+  assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
 });

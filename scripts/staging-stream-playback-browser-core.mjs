@@ -746,15 +746,144 @@ export function countBlockedRoute(receipt, kind, request) {
 }
 
 /**
- * Playwright never routes or reports a CORS preflight (verified locally against Chrome and Chromium:
- * only the PUT reaches the route handler), so `preflight` stays NOT_SEEN; a refused preflight shows up
- * as `put:FAILED` with `put_failure:ERR_FAILED` and a CORS count in the page console.
+ * While request interception is on, Playwright answers the browser's CORS preflight itself (allowing
+ * the requested origin, method and headers) and never routes or reports it, so `preflight` stays
+ * NOT_SEEN and the bucket's real preflight answer is probed separately (`putReplay.preflight`). A PUT
+ * that R2 refuses comes back without CORS headers, which the page only reports as `put:FAILED` with
+ * `put_failure:ERR_FAILED` and a CORS count in the console; `putReplay` carries R2's own answer.
  * Poster upload stages the receipt reports, each as NOT_SEEN, BLOCKED_BY_POLICY, FAILED or an HTTP status class. */
 export const POSTER_UPLOAD_STAGE_BY_ROUTE = Object.freeze({
   POSTER_PRESIGN: "presign", R2_PREFLIGHT: "preflight", R2_PUT: "put", POSTER_COMPLETE: "complete",
 });
 export function statusClass(status) {
   return Number.isInteger(status) && status >= 200 && status < 600 ? `${Math.floor(status / 100)}XX` : "FAILED";
+}
+
+/** S3-style error codes R2 can answer a signed PUT with; any other `<Code>` is OTHER. */
+export const R2_ERROR_CODES = Object.freeze([
+  "SignatureDoesNotMatch", "AccessDenied", "InvalidAccessKeyId", "InvalidArgument", "InvalidRequest",
+  "ExpiredRequest", "RequestTimeTooSkewed", "AuthorizationQueryParametersError", "NoSuchBucket",
+  "InvalidBucketName", "NoSuchKey", "BadDigest", "InvalidDigest", "EntityTooLarge", "EntityTooSmall",
+  "MissingContentLength", "InvalidObjectState", "PreconditionFailed", "NotImplemented", "Unauthorized",
+  "InternalError", "ServiceUnavailable", "SlowDown",
+]);
+/** The `<Code>` of an R2 XML error body as a fixed enum; never any other part of the body. */
+export function classifyR2ErrorCode(bodyText) {
+  const text = typeof bodyText === "string" ? bodyText : "";
+  if (text.trim() === "") return "NONE";
+  const match = /<Code>\s*([A-Za-z]{1,64})\s*<\/Code>/u.exec(text);
+  if (!match) return "UNPARSEABLE";
+  return R2_ERROR_CODES.includes(match[1]) ? match[1] : "OTHER";
+}
+
+/** Whether an `Access-Control-Allow-Origin` value lets `origin` read the response. */
+export function classifyAllowOrigin(value, origin) {
+  if (typeof value !== "string" || value.trim() === "") return "ABSENT";
+  const trimmed = value.trim();
+  if (trimmed === "*") return "WILDCARD";
+  return trimmed === origin ? "MATCH" : "OTHER";
+}
+
+/** Whether a comma-separated CORS list header allows one token (case-insensitive). */
+export function classifyCorsList(value, token) {
+  if (typeof value !== "string" || value.trim() === "") return "ABSENT";
+  const items = value.split(",").map((item) => item.trim().toLowerCase());
+  return items.includes("*") || items.includes(token.toLowerCase()) ? "ALLOWED" : "MISSING";
+}
+
+/** R2's real answer to a browser-style preflight for the poster PUT (Playwright answers the page's own). */
+export function describePreflightProbe({ status, headers = {}, origin }) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+  return {
+    status: statusClass(status),
+    acao: classifyAllowOrigin(lower["access-control-allow-origin"], origin),
+    methods: classifyCorsList(lower["access-control-allow-methods"], "PUT"),
+    headers: classifyCorsList(lower["access-control-allow-headers"], "content-type"),
+  };
+}
+
+/** R2's answer to the replayed poster PUT: status class, error `<Code>` and whether CORS lets the page read it. */
+export function describePosterPutReplay({ status, headers = {}, bodyText = "", origin }) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+  const ok = Number.isInteger(status) && status >= 200 && status < 300;
+  return {
+    status: statusClass(status),
+    code: ok ? "NONE" : classifyR2ErrorCode(bodyText),
+    acao: classifyAllowOrigin(lower["access-control-allow-origin"], origin),
+  };
+}
+
+/**
+ * The shape of the signed PUT URL as fixed enums (never the URL, key, credential or signature):
+ * which headers were signed, whether a checksum was pinned into the query, the credential scope's
+ * region/service, and whether the signature was still inside its validity window at `nowMs`.
+ */
+export function describeSignedPutUrl(value, nowMs) {
+  const result = { signedHeaders: "ABSENT", checksum: "ABSENT", credentialScope: "ABSENT", signatureAge: "INVALID" };
+  let url;
+  try { url = new URL(value); } catch { return { ...result, signedHeaders: "INVALID_URL" }; }
+  const params = url.searchParams;
+  const signed = params.get("X-Amz-SignedHeaders");
+  if (signed !== null) {
+    const names = signed.toLowerCase().split(";").filter(Boolean).sort().join(";");
+    result.signedHeaders = names === "host" ? "HOST_ONLY" : names === "content-type;host" ? "HOST_AND_CONTENT_TYPE" : "OTHER";
+  }
+  if ([...params.keys()].some((name) => /^x-amz-(?:checksum-|sdk-checksum-algorithm$)/iu.test(name))) result.checksum = "PRESENT";
+  const credential = params.get("X-Amz-Credential");
+  if (credential !== null) {
+    const parts = credential.split("/");
+    result.credentialScope = parts.length === 5 && parts[2] === "auto" && parts[3] === "s3" && parts[4] === "aws4_request"
+      ? "AUTO_S3" : "OTHER";
+  }
+  const date = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/u.exec(params.get("X-Amz-Date") ?? "");
+  const expires = Number(params.get("X-Amz-Expires"));
+  if (date && Number.isInteger(expires) && expires > 0 && Number.isFinite(nowMs)) {
+    const signedAt = Date.UTC(Number(date[1]), Number(date[2]) - 1, Number(date[3]), Number(date[4]), Number(date[5]), Number(date[6]));
+    const age = nowMs - signedAt;
+    result.signatureAge = age < -60_000 ? "FUTURE" : age > expires * 1_000 ? "EXPIRED" : "FRESH";
+  }
+  return result;
+}
+
+/** Whether the bytes the page PUTs are the ones it asked to presign. */
+export function comparePosterPutBody(bodyBytes, presignedBytes) {
+  if (!Number.isInteger(presignedBytes)) return "NO_PRESIGN";
+  if (!Number.isInteger(bodyBytes)) return "ABSENT";
+  return bodyBytes === presignedBytes ? "MATCH" : "MISMATCH";
+}
+
+/** Whether the PUT's Content-Type is the MIME type the page asked to presign. */
+export function comparePosterPutContentType(headerValue, presignedMime) {
+  if (typeof presignedMime !== "string") return "NO_PRESIGN";
+  if (typeof headerValue !== "string" || headerValue.trim() === "") return "ABSENT";
+  return headerValue.trim().toLowerCase() === presignedMime.toLowerCase() ? "MATCH" : "MISMATCH";
+}
+
+/** Size and MIME type from the poster presign body; nothing else (the file name is never kept). */
+export function readPosterPresignRequest(postData) {
+  try {
+    const value = JSON.parse(typeof postData === "string" ? postData : "");
+    const sizeBytes = Number.isSafeInteger(value?.sizeBytes) && value.sizeBytes > 0 ? value.sizeBytes : null;
+    const mimeType = typeof value?.mimeType === "string" && /^image\/[a-z0-9.+-]{1,32}$/u.test(value.mimeType) ? value.mimeType : null;
+    return { sizeBytes, mimeType };
+  } catch {
+    return { sizeBytes: null, mimeType: null };
+  }
+}
+
+/**
+ * Headers for handing R2's replayed answer back to the page. An error keeps R2's real status but gets
+ * the app origin's ACAO so the field reads it (R2 sends no CORS headers on errors) and fails as
+ * `provider_rejected` instead of a CORS error. A 2XX is passed back unchanged: if R2 left out ACAO on a
+ * success, a real browser would also be refused, so the runner must not paper over it.
+ */
+export function posterPutFulfillHeaders(headers, status, origin) {
+  const result = { ...headers };
+  const ok = Number.isInteger(status) && status >= 200 && status < 300;
+  if (!ok && !Object.keys(result).some((name) => name.toLowerCase() === "access-control-allow-origin")) {
+    result["access-control-allow-origin"] = origin;
+  }
+  return result;
 }
 
 /** Upload capability returned by the owner API: Cloudflare's upload host and a 32-hex path only. */
@@ -829,7 +958,7 @@ export function createReceipt(env = {}) {
       posterUploaded: false, waitingVideoReused: false, waitingVideoUploaded: false, waitingVideoBound: false,
     },
     // Manual only: what the poster upload's four requests did, and what the field showed (fixed enums).
-    posterUpload: { presign: "NOT_SEEN", preflight: "NOT_SEEN", put: "NOT_SEEN", complete: "NOT_SEEN", alert: "NOT_CHECKED", fileSelected: "NOT_CHECKED", putFailure: "NONE", consoleRefusals: { CORS: 0, CSP: 0 } },
+    posterUpload: { presign: "NOT_SEEN", preflight: "NOT_SEEN", put: "NOT_SEEN", complete: "NOT_SEEN", alert: "NOT_CHECKED", fileSelected: "NOT_CHECKED", putFailure: "NONE", consoleRefusals: { CORS: 0, CSP: 0 }, putReplay: emptyPosterPutReplay() },
     viewer: {
       admissionOk: false, playbackSourceResponses: 0, tokenFormPlayback: false, uidFormStreamRequests: 0,
       tokenFormStreamRequests: 0, appUidFormStreamRequests: 0, providerUidFormStreamRequests: 0,
@@ -1133,7 +1262,21 @@ function formatBlockedLine(receipt) {
 
 function formatPosterUploadLine(receipt) {
   const upload = receipt.posterUpload ?? {};
-  return `stream_playback_poster_upload=presign:${upload.presign} preflight:${upload.preflight} put:${upload.put} complete:${upload.complete} alert:${upload.alert} file_selected:${upload.fileSelected} put_failure:${upload.putFailure} console_cors:${upload.consoleRefusals?.CORS ?? 0} console_csp:${upload.consoleRefusals?.CSP ?? 0}`;
+  const replay = upload.putReplay ?? emptyPosterPutReplay();
+  const preflight = replay.preflight ?? {};
+  return [
+    `stream_playback_poster_upload=presign:${upload.presign} preflight:${upload.preflight} put:${upload.put} complete:${upload.complete} alert:${upload.alert} file_selected:${upload.fileSelected} put_failure:${upload.putFailure} console_cors:${upload.consoleRefusals?.CORS ?? 0} console_csp:${upload.consoleRefusals?.CSP ?? 0}`,
+    `stream_playback_poster_put_replay=outcome:${replay.outcome} status:${replay.status} code:${replay.code} acao:${replay.acao} body:${replay.body} content_type:${replay.contentType} signed_headers:${replay.signedHeaders} checksum:${replay.checksum} credential_scope:${replay.credentialScope} signature_age:${replay.signatureAge} fetch_failure:${replay.fetchFailure} r2_preflight:${preflight.status ?? "NOT_RUN"}/acao:${preflight.acao ?? "NOT_SEEN"}/methods:${preflight.methods ?? "NOT_SEEN"}/headers:${preflight.headers ?? "NOT_SEEN"}`,
+  ].join("\n");
+}
+
+/** The poster PUT replay diagnosis before it ran (see `describePosterPutReplay`). */
+export function emptyPosterPutReplay() {
+  return {
+    outcome: "NOT_RUN", status: "NOT_SEEN", code: "NONE", acao: "NOT_SEEN", body: "NOT_CHECKED", contentType: "NOT_CHECKED",
+    signedHeaders: "NOT_CHECKED", checksum: "NOT_CHECKED", credentialScope: "NOT_CHECKED", signatureAge: "NOT_CHECKED",
+    fetchFailure: "NONE", preflight: { status: "NOT_RUN", acao: "NOT_SEEN", methods: "NOT_SEEN", headers: "NOT_SEEN" },
+  };
 }
 
 /** Fixed route classes for the failure page; never the URL, id or slug. */
