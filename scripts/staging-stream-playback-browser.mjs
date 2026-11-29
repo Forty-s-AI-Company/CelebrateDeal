@@ -1308,7 +1308,6 @@ async function runRenewal({ tracker, sample, startViewer, wait, receipt, deadlin
   return result;
 }
 
-/** Never write or print a receipt that contains anything token- or URL-like. */
 /**
  * Staging diagnosis only (this runner, never the app): the poster's one signed PUT is sent from Node
  * with route.fetch() instead of by the page, so the receipt gets R2's real status and error `<Code>`,
@@ -1371,6 +1370,7 @@ export function createPosterPutDiagnosis(diagnosis, { origin = ORIGIN, now = () 
   };
 }
 
+/** Never write or print a receipt that contains anything token- or URL-like. */
 export function safeReceiptText(receipt) {
   const text = JSON.stringify(receipt);
   if (!receiptLeaks(text)) return { json: text, lines: formatReceiptLines(receipt) };
