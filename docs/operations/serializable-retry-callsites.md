@@ -8,6 +8,7 @@ F-055（B03-22、B04-14）新增共用的 `src/lib/serializable-retry.ts`：`wit
 - `src/lib/payment-webhooks.ts`：`processPaymentWebhook` 對 P2034／P2002 重跑整個 webhook 處理，3 次、50–500 ms。
 - `src/lib/live-notification-delivery.ts`：`processLegacyReminderCutovers`（legacy cutover）改用 `runSerializable`，P2034／40001／40P01 重試 3 次，用完回 `conflict`（B-3 審查 m-1）。
 - `src/app/actions/webinar-resource-actions.ts`：`upsertTemplateAction` 的範本儲存交易由 Serializable 改為 READ COMMITTED（B-3 審查 M-1，見〈B-3 修正〉）。
+- `src/lib/buyer-support-access.ts`：`issueBuyerSupportGrant`（結帳後發買家查詢憑證）對 P2034／40001／40P01 重試 5 次、預設 20–400 ms（#740）。交易內讀到的 grant 若和交易外第一次讀到的不同（原本沒有、或 `rotationCount` 已變），代表同一訂單有別的請求剛建立或輪換，直接丟 `buyer_support_conflict` 不重試，也不再輪換，避免作廢對方剛發出的 cookie；同一訂單併發 insert 撞 unique（P2002）也回 `buyer_support_conflict`。只有不同訂單共用 index 頁造成的假衝突靠重試成功。
 - `src/lib/live-notification-delivery.ts`：`ensureLiveNotificationDelivery` 原本是兩段 Serializable 交易（#520）。B-3 改成一段 READ COMMITTED 交易加列鎖（見〈B-3 修正〉），用同一個 `withSerializableRetry` 對 P2034／40001／40P01（例如與設定寫入者死結）、lock timeout（55P03，交易內 `lock_timeout = 2s`）與 P2002 重試 3 次、預設 20–400 ms。
 
 50 併發壓測的跑法與結果見文末〈50 併發壓測〉。
@@ -47,7 +48,6 @@ F-055（B03-22、B04-14）新增共用的 `src/lib/serializable-retry.ts`：`wit
 - `src/lib/affiliate-remuneration-quotes.ts:81`
 - `src/lib/affiliate-remuneration-quotes.ts:110`
 - `src/lib/billing-cycle.ts:259`
-- `src/lib/buyer-support-access.ts:207`
 - `src/lib/commerce-shipping-action.ts:34`
 - `src/lib/course-community.ts:28`
 - `src/lib/course-curriculum.ts:48`

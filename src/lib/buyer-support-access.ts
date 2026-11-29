@@ -161,7 +161,7 @@ export async function issueBuyerSupportGrant(
   const now = input.now ?? new Date();
   const existing = await db.buyerSupportOrderGrant.findUnique({
     where: { vendorId_orderId: { vendorId: input.vendorId, orderId: input.orderId } },
-    select: { id: true, cookieKey: true, tokenHash: true, expiresAt: true, revokedAt: true },
+    select: { id: true, cookieKey: true, tokenHash: true, expiresAt: true, revokedAt: true, rotationCount: true },
   });
   const incoming = existing ? requestCookies(input.request).get(cookieName(existing.cookieKey)) : null;
   if (
@@ -184,22 +184,39 @@ export async function issueBuyerSupportGrant(
   const cookieKey = existing?.cookieKey ?? randomBytes(16).toString("hex");
   // Concurrent checkouts insert grants into the same unique-index page, so
   // PostgreSQL can abort one Serializable side (P2034) after its order has
-  // already committed. The transaction re-reads the row, so re-running it is
-  // safe; without the retry that buyer got a 503 for a placed order.
+  // already committed. Re-running is safe only while the grant row is still
+  // the one this request decided on above: if another request for the same
+  // order created or rotated it since, that request's cookie is now the live
+  // one, and rotating again would silently revoke it (both responses set the
+  // same cookie name, so the browser may keep either). That case fails with
+  // buyer_support_conflict, which is not retried; only conflicts caused by
+  // other orders sharing an index page succeed on retry.
+  const decidedOn = existing ? { id: existing.id, rotationCount: existing.rotationCount } : null;
   const grant = await withSerializableRetry(() => db.$transaction(async (tx) => {
     const current = await tx.buyerSupportOrderGrant.findUnique({
       where: { vendorId_orderId: { vendorId: input.vendorId, orderId: input.orderId } },
       select: { id: true, cookieKey: true, rotationCount: true },
     });
+    if (current && (!decidedOn || current.id !== decidedOn.id || current.rotationCount !== decidedOn.rotationCount)) {
+      throw new Error("buyer_support_conflict");
+    }
     if (!current) {
-      return tx.buyerSupportOrderGrant.create({
-        data: {
-          id: randomUUID(), vendorId: input.vendorId, orderId: input.orderId,
-          cookieKey, tokenHash, expiresAt, revokedAt: null, lastAccessedAt: now,
-          rotationCount: 0, createdAt: now, updatedAt: now,
-        },
-        select: { cookieKey: true },
-      });
+      try {
+        return await tx.buyerSupportOrderGrant.create({
+          data: {
+            id: randomUUID(), vendorId: input.vendorId, orderId: input.orderId,
+            cookieKey, tokenHash, expiresAt, revokedAt: null, lastAccessedAt: now,
+            rotationCount: 0, createdAt: now, updatedAt: now,
+          },
+          select: { cookieKey: true },
+        });
+      } catch (error) {
+        // A concurrent request for the same order inserted its grant first.
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          throw new Error("buyer_support_conflict");
+        }
+        throw error;
+      }
     }
     const claimed = await tx.buyerSupportOrderGrant.updateMany({
       where: { id: current.id, rotationCount: current.rotationCount },
