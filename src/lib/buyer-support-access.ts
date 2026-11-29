@@ -4,12 +4,14 @@ import {
   parsePublicHttpsDeliveryUrl,
   revealOrderItemDeliverySnapshot,
 } from "@/lib/product-delivery";
+import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 
 export const BUYER_SUPPORT_COOKIE_PREFIX = "celebrate_support_";
 export const BUYER_SUPPORT_TTL_SECONDS = 60 * 60 * 24 * 180;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const COOKIE_KEY_PATTERN = /^[a-f0-9]{32}$/u;
 const MAX_SUPPORT_COOKIES = 50;
+const BUYER_SUPPORT_GRANT_RETRY = { attempts: 5, retryOn: isTransientTransactionConflict } as const;
 
 type BuyerSupportDatabase = Pick<PrismaClient, "$transaction" | "buyerSupportOrderGrant">;
 type CookieSource = { getAll(): Array<{ name: string; value: string }> };
@@ -180,7 +182,11 @@ export async function issueBuyerSupportGrant(
   const tokenHash = hashBuyerSupportToken(token);
   const expiresAt = new Date(now.getTime() + BUYER_SUPPORT_TTL_SECONDS * 1000);
   const cookieKey = existing?.cookieKey ?? randomBytes(16).toString("hex");
-  const grant = await db.$transaction(async (tx) => {
+  // Concurrent checkouts insert grants into the same unique-index page, so
+  // PostgreSQL can abort one Serializable side (P2034) after its order has
+  // already committed. The transaction re-reads the row, so re-running it is
+  // safe; without the retry that buyer got a 503 for a placed order.
+  const grant = await withSerializableRetry(() => db.$transaction(async (tx) => {
     const current = await tx.buyerSupportOrderGrant.findUnique({
       where: { vendorId_orderId: { vendorId: input.vendorId, orderId: input.orderId } },
       select: { id: true, cookieKey: true, rotationCount: true },
@@ -204,7 +210,7 @@ export async function issueBuyerSupportGrant(
     });
     if (claimed.count !== 1) throw new Error("buyer_support_conflict");
     return { cookieKey: current.cookieKey };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), BUYER_SUPPORT_GRANT_RETRY);
 
   return { name: cookieName(grant.cookieKey), value: token, expiresAt };
 }
