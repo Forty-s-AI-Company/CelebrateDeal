@@ -102,6 +102,9 @@ export function publicUrlForObject(config: R2ImageConfig, objectKey: string) {
 function createR2Client(config: R2ImageConfig) {
   return new S3Client({
     region: "auto",
+    // 瀏覽器直傳的簽章網址不能夾帶空檔的 CRC32 checksum，否則 R2 會拒絕實際檔案。
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
     endpoint: `https://${config.accountId}.r2.cloudflarestorage.com`,
     credentials: {
       accessKeyId: config.accessKeyId,

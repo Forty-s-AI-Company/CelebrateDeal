@@ -91,4 +91,32 @@ describe("R2 image uploads", () => {
       contentType: "image/webp",
     });
   });
+
+  it("presigns browser uploads without an empty-body checksum", async () => {
+    const config = getR2ImageConfig(runtimeConfig)!;
+    mocks.s3Client.mockClear();
+    mocks.getSignedUrl.mockResolvedValue("https://r2.example.test/presigned");
+    await createImagePutPresignedUrl({ config, objectKey: "images/object.png", mimeType: "image/png" });
+
+    const options = mocks.s3Client.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(options).toMatchObject({
+      requestChecksumCalculation: "WHEN_REQUIRED",
+      responseChecksumValidation: "WHEN_REQUIRED",
+    });
+
+    const sdk = await vi.importActual<typeof import("@aws-sdk/client-s3")>("@aws-sdk/client-s3");
+    const presigner = await vi.importActual<typeof import("@aws-sdk/s3-request-presigner")>(
+      "@aws-sdk/s3-request-presigner",
+    );
+    const client = new sdk.S3Client(options as unknown as import("@aws-sdk/client-s3").S3ClientConfig);
+    const url = new URL(
+      await presigner.getSignedUrl(
+        client,
+        new sdk.PutObjectCommand({ Bucket: "media-assets", Key: "images/object.png", ContentType: "image/png" }),
+        { expiresIn: 600 },
+      ),
+    );
+    expect(url.searchParams.has("x-amz-checksum-crc32")).toBe(false);
+    expect(url.searchParams.has("x-amz-sdk-checksum-algorithm")).toBe(false);
+  });
 });
