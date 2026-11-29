@@ -4,6 +4,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { heapOnlyNodeOptions } from "../node-heap-options.mjs";
+
 const scriptDirectory = new URL(".", import.meta.url);
 const defaultSourceRoot = resolve(fileURLToPath(new URL("../..", scriptDirectory)));
 const defaultConfigPath = join(defaultSourceRoot, "config", "build-env.controlled.json");
@@ -87,6 +89,10 @@ export function createControlledChildEnvironment(controlledEnvironment, hostEnvi
   for (const key of runtimeEnvironmentKeys) {
     if (hostEnvironment[key]) childEnvironment[key] = hostEnvironment[key];
   }
+  // The webpack build and its type-check worker need the runner's heap limit;
+  // only `--max-old-space-size` is forwarded, never preloads or loaders.
+  const nodeOptions = heapOnlyNodeOptions(hostEnvironment.NODE_OPTIONS);
+  if (nodeOptions) childEnvironment.NODE_OPTIONS = nodeOptions;
   return childEnvironment;
 }
 
@@ -129,6 +135,8 @@ export function runChild({ executable, args, cwd, environment }) {
 }
 
 export function classifyBuildFailure(output) {
+  // Checked first: an out-of-memory crash also prints "Failed to type check".
+  if (/heap out of memory|reached heap limit|allocation failed/i.test(output)) return "BUILD_OUT_OF_MEMORY";
   if (/database|prisma|econnrefused|connection refused/i.test(output)) return "DATABASE_ACCESS_DURING_BUILD";
   if (/(?:environment|env validation|required.*(?:key|variable)|missing.*(?:key|variable)|CRON_SECRET|CSRF_SECRET|LIVE_CHAT_INGRESS_SECRET|RATE_LIMIT_PROVIDER|PAYMENT_PROVIDER)/i.test(output)) return "CONTROLLED_ENV_INCOMPLETE";
   if (/fetch failed|network|enotfound|timeout/i.test(output)) return "EXTERNAL_NETWORK_DEPENDENCY";
@@ -222,7 +230,8 @@ async function main() {
     if (result.exitCode === 0) {
       console.log("controlled production build: PASS");
     } else {
-      console.error(`controlled production build: FAIL (exit ${result.exitCode})`);
+      // Fixed enum values only; the child output itself stays in memory.
+      console.error(`controlled production build: FAIL (exit ${result.exitCode}, category ${result.failureCategory}, preflight exit ${result.preflightExitCode}, next build exit ${result.nextBuildExitCode})`);
     }
     process.exitCode = result.exitCode;
   } catch {

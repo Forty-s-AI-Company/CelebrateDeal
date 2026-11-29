@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { withHeapOnlyNodeOptions } from "./node-heap-options.mjs";
 import { classifyPrismaMigrateStatus } from "./prisma-migrate-status-diagnostic.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -34,7 +35,9 @@ function result(command, args, environment, cwd = workspaceRoot) {
 }
 
 function selectedSystemEnvironment(tempRoot) {
-  return {
+  // Browser gates build Next.js inside afterMigrate with this environment;
+  // forward the runner's heap limit (and nothing else from NODE_OPTIONS).
+  return withHeapOnlyNodeOptions({
     PATH: process.env.PATH ?? "",
     SystemRoot: process.env.SystemRoot ?? "",
     ComSpec: process.env.ComSpec ?? "",
@@ -48,7 +51,7 @@ function selectedSystemEnvironment(tempRoot) {
     CHECKPOINT_DISABLE: "1",
     PRISMA_HIDE_UPDATE_MESSAGE: "true",
     NO_COLOR: "1",
-  };
+  });
 }
 
 export function listCanonicalMigrations(directory = migrationsRoot) {

@@ -4,13 +4,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { withHeapOnlyNodeOptions } from './node-heap-options.mjs';
+
 // Browser-only QA runs from a source mirror that cannot contain workspace
 // .env files. The node_modules junction is read-only dependency reuse.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'celebratedeal-funnel-elements-'));
 const mirror = path.join(work, 'app');
 const allowedFiles = ['package.json', 'tsconfig.json', 'tsconfig.build.json', 'next.config.ts', 'postcss.config.mjs', 'sentry.server.config.ts', 'sentry.edge.config.ts'];
-const environment = {
+// Only the runner's heap limit is forwarded from NODE_OPTIONS.
+const environment = withHeapOnlyNodeOptions({
   PATH: process.env.PATH ?? '',
   SystemRoot: process.env.SystemRoot ?? '',
   ComSpec: process.env.ComSpec ?? '',
@@ -21,7 +24,7 @@ const environment = {
   CHECKPOINT_DISABLE: '1',
   SENTRY_DISABLE_AUTO_UPLOAD: 'true',
   FUNNEL_ELEMENTS_MIRROR_ROOT: mirror,
-};
+});
 
 try {
   fs.mkdirSync(mirror, { recursive: true });

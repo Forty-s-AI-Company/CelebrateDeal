@@ -1,9 +1,14 @@
 import { defineConfig, devices } from "@playwright/test";
 import path from "node:path";
 
+import { heapOnlyNodeOptions } from "./scripts/node-heap-options.mjs";
+
 // Deliberately pass only process-launch essentials. Browser QA must not inherit
 // application credentials, database URLs, cookies, or provider configuration.
+// NODE_OPTIONS carries the runner's heap limit only (no preloads or loaders).
+const nodeOptions = heapOnlyNodeOptions(process.env.NODE_OPTIONS);
 const safeServerEnv = {
+  ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}),
   PATH: process.env.PATH ?? "",
   SystemRoot: process.env.SystemRoot ?? "",
   ComSpec: process.env.ComSpec ?? "",
