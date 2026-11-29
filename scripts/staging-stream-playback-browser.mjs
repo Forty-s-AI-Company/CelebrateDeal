@@ -12,6 +12,8 @@ import {
   replayDeadline, replayDeadlineMinutes, routeCategory, safariCoverage, setStep, shouldRefuseInRecovery, skippedStepsFor,
   PAGE_ERROR_DETAIL_LIMIT, classifyRequestFailure, classifyVideoLock, postLockCoverage, describePageError, isBenignPageError, streamTokenSubject,
   POSTER_UPLOAD_STAGE_BY_ROUTE, classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass,
+  comparePosterPutBody, comparePosterPutContentType, describePosterPutReplay, describePreflightProbe, describeSignedPutUrl,
+  posterPutFulfillHeaders, readPosterPresignRequest,
   describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
 } from "./staging-stream-playback-browser-core.mjs";
 
@@ -358,10 +360,16 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
   let ownerSessionAt = null;
   const opsHeaders = () => ({ Authorization: `Bearer ${env.JOB_SECRET}`, "x-celebratedeal-source-sha": env.CELEBRATEDEAL_SOURCE_SHA });
 
+  const posterPutDiagnosis = createPosterPutDiagnosis(receipt.posterUpload.putReplay);
   /** Every request either passes the fixed policy or is answered locally / aborted and counted. */
   const guard = (context, actor) => context.route("**/*", (route) => {
     const request = route.request();
     const kind = classifyRequest({ url: request.url(), method: request.method(), postData: request.postData() }, actor);
+    if (actor === "owner" && kind === "WRITE") {
+      const { routeClass, hostClass } = describeRequestClass({ url: request.url(), method: request.method() });
+      if (routeClass === "R2_PUT" && hostClass === "R2_STAGING") return posterPutDiagnosis.replay(route, context.request);
+      if (routeClass === "POSTER_PRESIGN") posterPutDiagnosis.notePresign(request.postData());
+    }
     if (kind === "READ" || kind === "WRITE" || kind === "STREAM") return route.continue();
     if (kind === "TELEMETRY") { receipt.suppressedTelemetry += 1; return route.fulfill({ status: 204 }); }
     if (kind === "ANALYTICS") { receipt.suppressedAnalytics += 1; return route.fulfill({ status: 204 }); }
@@ -1301,6 +1309,68 @@ async function runRenewal({ tracker, sample, startViewer, wait, receipt, deadlin
 }
 
 /** Never write or print a receipt that contains anything token- or URL-like. */
+/**
+ * Staging diagnosis only (this runner, never the app): the poster's one signed PUT is sent from Node
+ * with route.fetch() instead of by the page, so the receipt gets R2's real status and error `<Code>`,
+ * which the browser only shows as a CORS error. R2's real preflight answer is probed as well, because
+ * Playwright answers the page's own preflight itself while interception is on. `diagnosis` is the
+ * receipt's `posterUpload.putReplay` and only ever receives fixed enums.
+ */
+export function createPosterPutDiagnosis(diagnosis, { origin = ORIGIN, now = () => Date.now() } = {}) {
+  /** What the owner's poster presign asked for (size and MIME type only), to check the PUT against. */
+  let presign = { sizeBytes: null, mimeType: null };
+  const probePreflight = async (requestContext, url) => {
+    try {
+      const probe = await requestContext.fetch(url, {
+        method: "OPTIONS", maxRedirects: 0, timeout: 15_000, failOnStatusCode: false,
+        headers: { origin, "access-control-request-method": "PUT", "access-control-request-headers": "content-type" },
+      });
+      diagnosis.preflight = describePreflightProbe({ status: probe.status(), headers: probe.headers(), origin });
+      await probe.dispose();
+    } catch {
+      diagnosis.preflight = { ...diagnosis.preflight, status: "FAILED" };
+    }
+  };
+  return {
+    notePresign(postData) { presign = readPosterPresignRequest(postData); },
+    async replay(route, requestContext) {
+      const request = route.request();
+      try {
+        const body = request.postDataBuffer();
+        const headers = request.headers();
+        diagnosis.body = comparePosterPutBody(body ? body.length : null, presign.sizeBytes);
+        diagnosis.contentType = comparePosterPutContentType(headers["content-type"], presign.mimeType);
+        Object.assign(diagnosis, describeSignedPutUrl(request.url(), now()));
+        await probePreflight(requestContext, request.url());
+        // Without the page's exact bytes a replay could store a different object: the page sends it.
+        if (!body || diagnosis.body !== "MATCH") {
+          diagnosis.outcome = "BODY_UNAVAILABLE";
+          await route.continue();
+          return;
+        }
+        let response;
+        try {
+          response = await route.fetch({ headers: { ...headers, origin }, postData: body, maxRedirects: 0, timeout: 60_000 });
+        } catch (error) {
+          diagnosis.outcome = "FETCH_FAILED";
+          diagnosis.fetchFailure = classifyFailureText(error instanceof Error ? error.message : "");
+          await route.abort();
+          return;
+        }
+        const status = response.status();
+        const responseHeaders = response.headers();
+        const bodyText = (await response.body()).subarray(0, 8 * 1024).toString("utf8");
+        Object.assign(diagnosis, describePosterPutReplay({ status, headers: responseHeaders, bodyText, origin }));
+        diagnosis.outcome = "REPLAYED";
+        await route.fulfill({ response, headers: posterPutFulfillHeaders(responseHeaders, status, origin) });
+      } catch {
+        if (diagnosis.outcome === "NOT_RUN") diagnosis.outcome = "FETCH_FAILED";
+        try { await route.abort(); } catch { /* the page is already gone */ }
+      }
+    },
+  };
+}
+
 export function safeReceiptText(receipt) {
   const text = JSON.stringify(receipt);
   if (!receiptLeaks(text)) return { json: text, lines: formatReceiptLines(receipt) };

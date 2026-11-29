@@ -19,6 +19,9 @@ name: Staging Stream signed playback browser
 # also gets a poster (scripts/fixtures/staging-stream-poster.jpg, uploaded through the studio's image
 # field to the staging R2 bucket) and a 24-second waiting-room loop video
 # (scripts/fixtures/staging-stream-waiting-loop.mp4, uploaded once and reused). The WebKit job is skipped.
+# The poster's one signed PUT is sent by the runner (route.fetch) with the page's exact bytes, and R2's
+# real answer is handed back to the page, so `stream_playback_poster_put_replay=` reports R2's status
+# class, error <Code> and its real CORS preflight answer as fixed enums (never a URL, key or signature).
 #
 # The WebKit job is Playwright WebKit on macOS: evidence for that engine only. Safari is always
 # reported NOT_COVERED (Playwright WebKit is not Safari, and the app prefers hls.js wherever
