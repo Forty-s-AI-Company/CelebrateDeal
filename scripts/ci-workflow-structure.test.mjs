@@ -483,3 +483,19 @@ test("migration order compares a queue entry with its own parent and a master pu
   // A master push is still checked against the newest squash merge's parent.
   assert.ok(step.run.includes("MIGRATION_ORDER_BASE_REF='HEAD^1' node scripts/migration-order-check.mjs"));
 });
+
+test("GHAS-only workflows skip on a private repository unless Code Security is declared enabled", () => {
+  // Dependency review and CodeQL fail on a private repository without GitHub
+  // Code Security. They stay in the repository but run only while it is
+  // public or once CODE_SECURITY_ENABLED is set, and `quality` never needs them.
+  const guard = "vars.CODE_SECURITY_ENABLED == 'true' || (github.event.repository != null && github.event.repository.private == false)";
+  for (const file of ["dependency-review.yml", "codeql.yml"]) {
+    const jobs = Object.entries(load(".github", "workflows", file).jobs);
+    assert.equal(jobs.length, 1, file);
+    for (const [id, job] of jobs) {
+      assert.equal(job.if, guard, `${file}:${id}`);
+      assert.equal(job["continue-on-error"], undefined, `${file}:${id}`);
+    }
+  }
+  assert.deepEqual(workflow.jobs.quality.needs, ["static", "unit", "database", "release-browser", "browser-gates"]);
+});

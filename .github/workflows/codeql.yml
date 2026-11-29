@@ -23,6 +23,15 @@ permissions:
 jobs:
   analyze:
     name: CodeQL (javascript-typescript)
+    # Code scanning needs GitHub Code Security (GHAS) on a private repository.
+    # Run it while the repository is public, or once the repository variable
+    # CODE_SECURITY_ENABLED is set to `true` after Code Security is enabled;
+    # otherwise the job is skipped instead of failing. An event without a
+    # repository payload (possible for the weekly schedule) counts as unknown
+    # visibility and also needs the variable.
+    if: >-
+      vars.CODE_SECURITY_ENABLED == 'true'
+      || (github.event.repository != null && github.event.repository.private == false)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
