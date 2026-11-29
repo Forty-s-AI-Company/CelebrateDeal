@@ -86,6 +86,108 @@ describe("buyer support order capability", () => {
     expect($transaction).toHaveBeenCalledTimes(1);
   });
 
+  describe("same-order race", () => {
+    const serializationFailure = () => new Prisma.PrismaClientKnownRequestError(
+      "could not serialize access", { code: "P2034", clientVersion: "test" },
+    );
+    const otherRequestsGrant = { id: "grant-1", cookieKey: "a".repeat(32), rotationCount: 0 };
+    const issue = (db: unknown) => issueBuyerSupportGrant(db as never, {
+      request: new Request("https://example.test/checkout"),
+      vendorId: "vendor-1",
+      orderId: "order-1",
+      now: new Date("2026-08-08T12:00:00.000Z"),
+    });
+
+    it("does not rotate a grant another request created after this one found none", async () => {
+      const create = vi.fn();
+      const updateMany = vi.fn();
+      const tx = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(otherRequestsGrant), create, updateMany } };
+      const $transaction = vi.fn(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null) }, $transaction };
+
+      await expect(issue(db)).rejects.toThrow("buyer_support_conflict");
+      expect($transaction).toHaveBeenCalledTimes(1);
+      expect(create).not.toHaveBeenCalled();
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("fails with a conflict instead of rotating when the retry finds the other request's new grant", async () => {
+      const create = vi.fn();
+      const updateMany = vi.fn();
+      const tx = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(otherRequestsGrant), create, updateMany } };
+      const $transaction = vi.fn()
+        .mockRejectedValueOnce(serializationFailure())
+        .mockImplementation(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null) }, $transaction };
+
+      await expect(issue(db)).rejects.toThrow("buyer_support_conflict");
+      expect($transaction).toHaveBeenCalledTimes(2);
+      expect(create).not.toHaveBeenCalled();
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("reports the other request's concurrent insert as a conflict without retrying", async () => {
+      const create = vi.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError(
+        "Unique constraint failed", { code: "P2002", clientVersion: "test" },
+      ));
+      const tx = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null), create } };
+      const $transaction = vi.fn(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(null) }, $transaction };
+
+      await expect(issue(db)).rejects.toThrow("buyer_support_conflict");
+      expect($transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not rotate again when another request rotated the existing grant first", async () => {
+      const updateMany = vi.fn();
+      const existing = {
+        id: "grant-1", cookieKey: "a".repeat(32), tokenHash: hashBuyerSupportToken("x".repeat(43)),
+        expiresAt: new Date("2027-01-01T00:00:00.000Z"), revokedAt: null, rotationCount: 2,
+      };
+      const tx = { buyerSupportOrderGrant: {
+        findUnique: vi.fn().mockResolvedValue({ id: "grant-1", cookieKey: existing.cookieKey, rotationCount: 3 }),
+        updateMany,
+      } };
+      const $transaction = vi.fn()
+        .mockRejectedValueOnce(serializationFailure())
+        .mockImplementation(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(existing) }, $transaction };
+
+      await expect(issue(db)).rejects.toThrow("buyer_support_conflict");
+      expect($transaction).toHaveBeenCalledTimes(2);
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("still retries a conflict from another order and rotates the unchanged grant", async () => {
+      const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+      const existing = {
+        id: "grant-1", cookieKey: "a".repeat(32), tokenHash: hashBuyerSupportToken("x".repeat(43)),
+        expiresAt: new Date("2027-01-01T00:00:00.000Z"), revokedAt: null, rotationCount: 2,
+      };
+      const tx = { buyerSupportOrderGrant: {
+        findUnique: vi.fn().mockResolvedValue({ id: "grant-1", cookieKey: existing.cookieKey, rotationCount: 2 }),
+        updateMany,
+      } };
+      const $transaction = vi.fn()
+        .mockRejectedValueOnce(serializationFailure())
+        .mockImplementation(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(existing) }, $transaction };
+
+      const cookie = await issue(db);
+
+      expect($transaction).toHaveBeenCalledTimes(2);
+      expect(cookie.name).toBe(`${BUYER_SUPPORT_COOKIE_PREFIX}${existing.cookieKey}`);
+      expect(updateMany).toHaveBeenCalledTimes(1);
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: "grant-1", rotationCount: 2 },
+        data: expect.objectContaining({
+          tokenHash: hashBuyerSupportToken(cookie.value),
+          rotationCount: { increment: 1 },
+        }),
+      }));
+    });
+  });
+
   it("resolves only an exact cookie-name and token-hash pair", async () => {
     const token = "a".repeat(43);
     const cookieKey = "b".repeat(32);
