@@ -51,7 +51,7 @@ function selectedSystemEnvironment(tempRoot) {
     CHECKPOINT_DISABLE: "1",
     PRISMA_HIDE_UPDATE_MESSAGE: "true",
     NO_COLOR: "1",
-  });
+  }, process.env.NODE_OPTIONS);
 }
 
 export function listCanonicalMigrations(directory = migrationsRoot) {

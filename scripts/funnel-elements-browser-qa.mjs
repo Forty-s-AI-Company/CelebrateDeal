@@ -24,7 +24,7 @@ const environment = withHeapOnlyNodeOptions({
   CHECKPOINT_DISABLE: '1',
   SENTRY_DISABLE_AUTO_UPLOAD: 'true',
   FUNNEL_ELEMENTS_MIRROR_ROOT: mirror,
-});
+}, process.env.NODE_OPTIONS);
 
 try {
   fs.mkdirSync(mirror, { recursive: true });
