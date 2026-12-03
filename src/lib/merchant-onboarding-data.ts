@@ -11,6 +11,7 @@ import {
   hasUsableMessageTemplateContent,
   REGISTRATION_CONFIRMATION_EMAIL_TEMPLATE_WHERE,
 } from "@/lib/message-template";
+import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { verifiedVendorPaymentMethodWhere } from "@/lib/payment-method-reference";
 import { parseRegistrationFormFields } from "@/lib/registration-form-fields";
 import { evaluateProjectOnboarding, type SalesProjectFlow } from "@/lib/sales-workspace";
@@ -143,35 +144,13 @@ async function loadMerchantProgress(db: Db, input: OnboardingChecklistInput, pay
   });
 }
 
-/** Mirrors the inputs of `publishSalesProjectAction`; every query is bound to the vendor and project. */
-async function loadProjectProgress(db: Db, vendorId: string, project: OnboardingSelectedProject, paymentMethodCount: Promise<number>) {
-  const [states, productLinks, pricedProducts, forms, lives, consultations, paymentMethods] = await Promise.all([
+/** Same readiness source as `publishSalesProjectAction`; every query is bound to the vendor and project. */
+async function loadProjectProgress(db: Db, vendorId: string, project: OnboardingSelectedProject, paymentMethodCount: Promise<number>, cardBindingRequired: boolean, now: Date) {
+  const [states, readiness] = await Promise.all([
     db.onboardingTaskState.findMany({ where: { vendorId, scopeKey: project.id }, select: { taskKey: true, status: true, skipImpact: true, archivedAt: true } }),
-    db.salesProjectProduct.count({ where: { vendorId, projectId: project.id } }),
-    db.salesProjectProduct.count({ where: { vendorId, projectId: project.id, product: { isActive: true, priceCents: { gt: 0 } } } }),
-    // Match the canonical project publication gate: an active registration form in the project.
-    db.registrationForm.count({ where: { vendorId, projectId: project.id, isActive: true } }),
-    db.live.count({ where: { vendorId, projectId: project.id } }),
-    db.consultationEvent.findMany({ where: { vendorId, projectId: project.id, isActive: true }, select: { weeklySchedule: true } }),
-    paymentMethodCount,
+    loadProjectPublishReadiness(db, { vendorId, project, cardBindingRequired, paymentMethodCount, now }),
   ]);
-  const hasAvailability = consultations.some(({ weeklySchedule }) => Array.isArray(weeklySchedule) && weeklySchedule.some((entry) => {
-    if (!entry || typeof entry !== "object") return false;
-    const ranges = (entry as { ranges?: unknown }).ranges;
-    return Array.isArray(ranges) && ranges.some((range) => typeof range === "string" && range.length > 0);
-  }));
-  return evaluateProjectOnboarding(project.primaryFlow, {
-    exists: true,
-    hasLinkedProduct: productLinks > 0,
-    hasPricedProduct: pricedProducts > 0,
-    hasFunnelTemplate: forms > 0,
-    hasLiveSession: lives > 0,
-    hasConsultationService: consultations.length > 0,
-    hasAvailability,
-    hasPaymentMethod: paymentMethods > 0,
-    hasPreviewableFlow: productLinks > 0 && (forms > 0 || lives > 0 || consultations.length > 0),
-    isPublished: Boolean(project.publishedAt),
-  }, states);
+  return evaluateProjectOnboarding(project.primaryFlow, readiness.signals, states);
 }
 
 /** The only place onboarding status is read from the database. */
@@ -185,7 +164,7 @@ export async function loadOnboardingChecklist(db: Db, input: OnboardingChecklist
     : Promise.resolve(1);
   const [merchant, projectProgress] = await Promise.all([
     loadMerchantProgress(db, input, paymentMethodCount),
-    project ? loadProjectProgress(db, input.vendorId, project, paymentMethodCount) : Promise.resolve(null),
+    project ? loadProjectProgress(db, input.vendorId, project, paymentMethodCount, input.cardBindingRequired, now) : Promise.resolve(null),
   ]);
   return buildOnboardingChecklist(merchant, project && projectProgress ? {
     id: project.id,
