@@ -135,7 +135,8 @@ immutable Preview host。差別在於這個 host 現在只當 **lineage 比對�
 1. **Lineage 閘門**（`verifyDeployment()`，不變）：GitHub 部署紀錄（`vercel[bot]`）證明
    `source_sha` ↔ `deployment_host`。
 2. **受保護 master 閘門**（`verifyShaOnProtectedMaster()`，共用函式）：GitHub compare API 確認
-   `source_sha` 是受保護 `master` 本身或其祖先（不比對分支名稱，merge queue 的 commit 可通過）。
+   `source_sha` 是受保護 `master` 本身或其祖先（不比對分支名稱，merge queue 的 commit 與
+   `staging-auto-deploy.yml` 從 `staging-deploy/*` 分支部署的 commit 都可通過）。
    任何接受 alias 自證的路徑都先過這一關；失敗回 `SOURCE_NOT_ON_PROTECTED_MASTER` 或
    `PROTECTED_MASTER_CHECK_FAILED`，alias 不會被探測。
 3. **Alias 自證**（`verifyAliasAttestation()`）：對固定 alias `GET /api/health`（不跟隨 redirect、

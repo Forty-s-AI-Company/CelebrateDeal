@@ -506,15 +506,15 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 
 證據記錄 `scenario | role | viewport | data state | result | revision/head | evidence | issue`，區分本機合成、外部 Sandbox 與 Production。問題回報附 severity、重現步驟、expected／actual、owner 及必要 console／network 證據；只存有界、去識別分類，不保存 raw log、URL query、header 或 payload。敏感旅程關閉可能保留 token／cookie／payload 的 trace／screenshot／video，改存有界且去識別的狀態；只有已確認不含敏感資訊的視覺 fixture 才保留影像。不得停用 assertions、盲改 snapshot、重試掩蓋固定失敗或把 external-required 改成 PASS。
 
-### Staging browser smoke（merge queue 流程）
+### Staging browser smoke（合併後自動部署流程）
 
-每次 merge queue 合併、Vercel 建好 preview 並把固定 alias 指向該 deployment 之後執行。`<sha>` 為 master 上該 queue commit 的完整 40 碼 SHA，`<host>` 為 Vercel 為該 SHA 建立的 `celebrate-deal-staging-*.vercel.app` immutable host：
+repo 改為私人（GitHub Team）後 merge queue 不再運作，PR 直接合併進 master。每次 master 有新 commit，`.github/workflows/staging-auto-deploy.yml` 會建立 `staging-deploy/<sha8>` 分支、以 Vercel API 部署測試站 Preview（只限 `celebrate-deal-staging`，ref 必須是 `staging-deploy/*`，拒絕 production）、等 READY、先通過下述 lineage 與受保護 master 檢查，且確認 master 未前進、alias 目前的 commit 是新 commit 的祖先（alias 只往前移），才把固定 alias 指向新部署，再以 alias 自證確認（細節與 owner 要放進專用 environment `staging-auto-deploy` 的 `VERCEL_STAGING_DEPLOY_TOKEN` 見 `docs/launch/staging-auto-deploy.md`）。browser smoke 在 alias 切換之後執行（run summary 會列出可直接執行的指令）。`<sha>` 為該 master commit 的完整 40 碼 SHA，`<host>` 為 Vercel 為該 SHA 建立的 `celebrate-deal-staging-*.vercel.app` immutable host：
 
 ```
 gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f deployment_host=<host> -f surface=fixed_alias
 ```
 
-lineage 步驟（`node scripts/mvp-payuni-sandbox-e2e.mjs --verify-lineage`）依序驗證：GitHub Deployment 紀錄（environment `Preview – celebrate-deal-staging`）的最新 success status 指向 `<host>` 且 SHA 完全相同（紀錄與該 status 都必須由 `vercel[bot]`（Bot）建立；其他人建立的 status 略過，若其他人的 success 指向不同 host 則以 `GITHUB_DEPLOYMENT_STATUS_CREATOR_UNTRUSTED` 擋下）；`<sha>` 為 `master` 本身或其祖先（GitHub compare API，不比對分支名稱，因此 `gh-readonly-queue/*` ref 的 deployment 可通過；所有 surface 都檢查）；alias 自證：對 alias `GET /api/health`，回應的 `deployment.commitSha` 必須等於 `<sha>`、`deployment.vercelUrl` 必須等於 `<host>`（兩者由 Vercel 注入，只在 Preview 回傳）。Vercel 防火牆會以 403 拒絕直接探測 immutable host，所以只有 `immutable_preview` 才探測該 host。下一步 `--verify-alias` 是獨立的 Vercel API 證明；token 無權限（401／403／缺少）時才退回同一個 master 檢查加 alias 自證——這和 lineage 步驟是同一道證明，不是第二道。自證只擋得住誠實但未審查的部署，擋不了偽造，長期應修好 `VERCEL_TOKEN` 權限。host 與 SHA 的綁定由前述 Deployment 紀錄證明。所有受保護 runner（WP2／WP4／LINE／funnel）同樣只在 alias 自證通過後打 alias，細節見 `docs/launch/secure-staging-runner.md`「固定 alias 自證」。
+lineage 步驟（`node scripts/mvp-payuni-sandbox-e2e.mjs --verify-lineage`）依序驗證：GitHub Deployment 紀錄（environment `Preview – celebrate-deal-staging`）的最新 success status 指向 `<host>` 且 SHA 完全相同（紀錄與該 status 都必須由 `vercel[bot]`（Bot）建立；其他人建立的 status 略過，若其他人的 success 指向不同 host 則以 `GITHUB_DEPLOYMENT_STATUS_CREATOR_UNTRUSTED` 擋下）；`<sha>` 為 `master` 本身或其祖先（GitHub compare API，不比對分支名稱，因此從 `staging-deploy/*` 分支（以前是 `gh-readonly-queue/*`）部署的 master commit 可通過；Vercel 的 GitHub 部署紀錄 ref 仍是完整 sha，不是分支名稱；所有 surface 都檢查）；alias 自證：對 alias `GET /api/health`，回應的 `deployment.commitSha` 必須等於 `<sha>`、`deployment.vercelUrl` 必須等於 `<host>`（兩者由 Vercel 注入，只在 Preview 回傳）。Vercel 防火牆會以 403 拒絕直接探測 immutable host，所以只有 `immutable_preview` 才探測該 host。下一步 `--verify-alias` 是獨立的 Vercel API 證明；token 無權限（401／403／缺少）時才退回同一個 master 檢查加 alias 自證——這和 lineage 步驟是同一道證明，不是第二道。自證只擋得住誠實但未審查的部署，擋不了偽造，長期應修好 `VERCEL_TOKEN` 權限。host 與 SHA 的綁定由前述 Deployment 紀錄證明。所有受保護 runner（WP2／WP4／LINE／funnel）同樣只在 alias 自證通過後打 alias，細節見 `docs/launch/secure-staging-runner.md`「固定 alias 自證」。
 
 ## 設計與互動
 

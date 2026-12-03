@@ -371,6 +371,17 @@ test("deployment verification lists by sha, exact source ref and environment so 
   assert.deepEqual(statusRequests(requests).map((request) => request.pathname), [`${deploymentsPath}/7464859261/statuses`]);
 });
 
+test("a staging-deploy/* branch deploy is verified through the vercel[bot] record keyed by the full sha", async () => {
+  // staging-auto-deploy.yml deploys master through a staging-deploy/<sha8> branch. Observed
+  // 2026-12-03 (record 8259480568 for staging-deploy/884bddeb): Vercel records ref = full sha, the
+  // shape vercelDeployment() already models, so the gate is unchanged and queries by that sha.
+  const source = environment();
+  const requests = [];
+  const accepted = await verifyDeployment(source, fakeDeploymentsApi([vercelDeployment(8259480568)], { 8259480568: exactHostSuccess }, requests));
+  assert.equal(accepted.deploymentMatched, true);
+  assert.equal(listRequests(requests)[0].searchParams.get("ref"), sha);
+});
+
 test("deployment verification still skips Actions records when the API ignores ref, across pages", async () => {
   const source = environment();
   const requests = [];
