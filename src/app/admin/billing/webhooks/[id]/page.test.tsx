@@ -80,6 +80,12 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(mocks.reconcileWebhookEvent).toHaveBeenCalledExactlyOnceWith(event);
     expect(html).toContain("Webhook 詳情");
     expect(html).toContain("匯出對帳 JSON");
+    // A9-a: a plain navigation (no `download`) so a stale step-up can reach
+    // /mfa/verify; the route itself sends content-disposition: attachment.
+    const exportLink = html.match(/<a[^>]*href="\/admin\/billing\/webhooks\/[^"]+\/reconciliation"[^>]*>/u)?.[0];
+    expect(exportLink).toBeDefined();
+    expect(exportLink).not.toMatch(/\sdownload(?:[\s=>]|$)/u);
+    expect(html.match(/<a[^>]*\sdownload(?:[\s=>]|$)/gu) ?? []).toEqual([]);
     expect(html).toContain("處理失敗");
     expect(html).toContain("手動重送");
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(1);

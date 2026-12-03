@@ -6,26 +6,58 @@ import { describe, expect, it } from "vitest";
 
 /**
  * A9-a / SEC-02 standing check: every platform finance entry point that can
- * write or export (Server Action, inline `"use server"` function or Route
- * Handler) must demand the 15-minute MFA step-up, not only
- * `requireFinanceAdmin()`. Read-only pages are not entries and stay exempt so
- * reading is never interrupted every 15 minutes.
+ * write or export must demand the 15-minute MFA step-up, not only
+ * `requireFinanceAdmin()`. Read-only pages stay exempt so reading is never
+ * interrupted every 15 minutes.
  *
- * An entry passes when it calls `requireFinanceAdminStepUp(...)`, or calls
- * `requireFinanceAdmin()` together with `requireRecentMfa(...)` (the older,
- * equivalent pattern used by vendor suspension, account holds and merchant
- * invitations). Anything else must be listed in ALLOWLIST with a reason.
+ * Two layers, both over the whole `src` tree (tests excluded):
+ *
+ * 1. File rule (shape-independent, so it also covers `route.tsx`, default
+ *    exports, higher-order wrappers and private helpers):
+ *    - a Server Action file (`"use server"` at the top) or a Route Handler
+ *      file (`route.*`) under `src/app` must not use `requireFinanceAdmin`
+ *      at all; it uses `requireFinanceAdminStepUp` instead;
+ *    - any other `src/app` file that holds an inline `"use server"` function
+ *      and uses `requireFinanceAdmin` (a page that both renders and acts) must
+ *      also use `requireFinanceAdminStepUp`;
+ *    - outside `src/app`, only the guard's own definition files may use it,
+ *      so no wrapper can launder the plain guard into an entry point.
+ *    Anything else must be listed in FILE_ALLOWLIST with a written reason.
+ * 2. Entry rule (per function): every exported Server Action, inline
+ *    `"use server"` function and Route Handler method that calls
+ *    `requireFinanceAdmin()` directly must also call `requireRecentMfa(...)`
+ *    or use the step-up guard. This keeps allowlisted files honest.
  */
 
-const appRoot = path.join(process.cwd(), "src", "app");
+const srcRoot = path.join(process.cwd(), "src");
 const ROUTE_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+const ROUTE_FILE = /(^|\/)route\.(ts|tsx|js|jsx|mjs)$/u;
 
-// `relative/path.ts#entryName` -> reason. Must stay empty unless an entry is
-// genuinely read-only; every exception needs a written justification.
-const ALLOWLIST: Readonly<Record<string, string>> = {};
+// The guard's own definitions; they are not entry points.
+const DEFINITION_FILES = new Set(["src/lib/auth.ts", "src/lib/finance-step-up.ts"]);
+
+// `relative/path` -> reason. Every exception needs a written justification and
+// stays subject to the per-function entry rule below.
+const FILE_ALLOWLIST: Readonly<Record<string, string>> = {
+  "src/app/actions/vendor-suspension-actions.ts":
+    "Pre-A9-a step-up pattern: every export calls requireFinanceAdmin() immediately followed by requireRecentMfa() (equivalent to requireFinanceAdminStepUp); the entry rule still checks each export.",
+  "src/app/actions/account-security-hold-actions.ts":
+    "Pre-A9-a step-up pattern: every export calls requireFinanceAdmin() immediately followed by requireRecentMfa() (equivalent to requireFinanceAdminStepUp); the entry rule still checks each export.",
+  "src/app/actions/merchant-invitation-actions.ts":
+    "Pre-A9-a step-up pattern: every export calls requireFinanceAdmin() followed by requireRecentMfa() before any input or DB access (equivalent to requireFinanceAdminStepUp); the entry rule still checks each export.",
+};
+
+// `relative/path#entryName` -> reason. Must stay empty unless an entry is
+// genuinely read-only.
+const ENTRY_ALLOWLIST: Readonly<Record<string, string>> = {};
 
 type Entry = { file: string; name: string; kind: "server-action" | "inline-server-action" | "route-handler" };
 type Finding = Entry & { callsFinanceAdmin: boolean; callsStepUp: boolean; callsRecentMfa: boolean };
+
+function parse(file: string, sourceText: string) {
+  const kind = /\.(tsx|jsx)$/u.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  return ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true, kind);
+}
 
 function hasUseServerDirective(statements: ts.NodeArray<ts.Statement>) {
   for (const statement of statements) {
@@ -40,14 +72,61 @@ function isExported(node: ts.Node) {
     && (ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ?? false);
 }
 
-function calledNames(node: ts.Node) {
+function isDefaultExport(node: ts.Node) {
+  return ts.canHaveModifiers(node)
+    && (ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword) ?? false);
+}
+
+/** Every identifier in code (imports, calls, property names) — comments are ignored. */
+function identifierNames(node: ts.Node) {
   const names = new Set<string>();
   const visit = (child: ts.Node) => {
-    if (ts.isCallExpression(child) && ts.isIdentifier(child.expression)) names.add(child.expression.text);
+    if (ts.isIdentifier(child)) names.add(child.text);
     ts.forEachChild(child, visit);
   };
   visit(node);
   return names;
+}
+
+function calledNames(node: ts.Node) {
+  const names = new Set<string>();
+  const visit = (child: ts.Node) => {
+    if (ts.isCallExpression(child)) {
+      if (ts.isIdentifier(child.expression)) names.add(child.expression.text);
+      else if (ts.isPropertyAccessExpression(child.expression)) names.add(child.expression.name.text);
+    }
+    ts.forEachChild(child, visit);
+  };
+  visit(node);
+  return names;
+}
+
+function hasInlineUseServer(source: ts.SourceFile) {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) return;
+    if (ts.isBlock(node) && ts.isFunctionLike(node.parent) && hasUseServerDirective(node.statements)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** Layer 1: returns why the file breaks the rule, or null. */
+function fileRuleViolation(file: string, sourceText: string): string | null {
+  const source = parse(file, sourceText);
+  const names = identifierNames(source);
+  if (!names.has("requireFinanceAdmin") || DEFINITION_FILES.has(file)) return null;
+  if (!file.startsWith("src/app/")) return "uses requireFinanceAdmin outside src/app (possible wrapper around the plain guard)";
+  if (ROUTE_FILE.test(file)) return "Route Handler file uses requireFinanceAdmin instead of requireFinanceAdminStepUp";
+  if (hasUseServerDirective(source.statements)) return "Server Action file uses requireFinanceAdmin instead of requireFinanceAdminStepUp";
+  if (hasInlineUseServer(source) && !names.has("requireFinanceAdminStepUp")) {
+    return "file with inline \"use server\" actions uses requireFinanceAdmin without requireFinanceAdminStepUp";
+  }
+  return null;
 }
 
 function functionName(node: ts.FunctionLikeDeclaration) {
@@ -57,41 +136,44 @@ function functionName(node: ts.FunctionLikeDeclaration) {
   return "<anonymous>";
 }
 
-/** Pure analyser so the guarantee itself is testable on synthetic sources. */
+/** Layer 2: per-entry analysis so the guarantee is testable on synthetic sources. */
 function analyseFinanceEntries(file: string, sourceText: string): Finding[] {
-  const source = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const source = parse(file, sourceText);
   const fileIsServer = hasUseServerDirective(source.statements);
-  const isRoute = /(^|[\\/])route\.ts$/u.test(file);
+  const isRoute = ROUTE_FILE.test(file);
   const entries: Array<{ entry: Entry; body: ts.Node }> = [];
+  const add = (name: string, body: ts.Node, kind: Entry["kind"]) => entries.push({ entry: { file, name, kind }, body });
 
   for (const statement of source.statements) {
+    if (ts.isExportAssignment(statement) && fileIsServer) {
+      add("default", statement.expression, "server-action");
+      continue;
+    }
     if (!isExported(statement)) continue;
-    if (ts.isFunctionDeclaration(statement) && statement.name && statement.body) {
-      const name = statement.name.text;
-      if (fileIsServer) entries.push({ entry: { file, name, kind: "server-action" }, body: statement.body });
-      else if (isRoute && ROUTE_METHODS.has(name)) entries.push({ entry: { file, name, kind: "route-handler" }, body: statement.body });
+    if (ts.isFunctionDeclaration(statement) && statement.body) {
+      const name = statement.name?.text ?? (isDefaultExport(statement) ? "default" : "<anonymous>");
+      if (fileIsServer) add(name, statement.body, "server-action");
+      else if (isRoute && ROUTE_METHODS.has(name)) add(name, statement.body, "route-handler");
     } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
         if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
         const name = declaration.name.text;
-        const initializer = declaration.initializer;
-        if (!ts.isArrowFunction(initializer) && !ts.isFunctionExpression(initializer)) continue;
-        if (fileIsServer) entries.push({ entry: { file, name, kind: "server-action" }, body: initializer.body });
-        else if (isRoute && ROUTE_METHODS.has(name)) entries.push({ entry: { file, name, kind: "route-handler" }, body: initializer.body });
+        // The whole initializer, so `wrap(async () => ...)` is analysed too.
+        if (fileIsServer) add(name, declaration.initializer, "server-action");
+        else if (isRoute && ROUTE_METHODS.has(name)) add(name, declaration.initializer, "route-handler");
       }
     }
   }
 
-  // Inline `"use server"` functions (for example inside an admin page).
   const visit = (node: ts.Node) => {
     if (
       (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node))
       && node.body
       && ts.isBlock(node.body)
       && hasUseServerDirective(node.body.statements)
-      && !entries.some(({ body }) => body === node.body)
+      && !entries.some(({ body }) => body === node.body || body === node)
     ) {
-      entries.push({ entry: { file, name: functionName(node), kind: "inline-server-action" }, body: node.body });
+      add(functionName(node), node.body, "inline-server-action");
     }
     ts.forEachChild(node, visit);
   };
@@ -108,9 +190,13 @@ function analyseFinanceEntries(file: string, sourceText: string): Finding[] {
   });
 }
 
-/** Aliased imports would hide a guard from the analyser, so they are refused outright. */
+function isUnguarded(finding: Finding) {
+  return finding.callsFinanceAdmin && !finding.callsStepUp && !finding.callsRecentMfa;
+}
+
+/** Aliased or namespace imports would hide a guard from the analyser, so they are refused outright. */
 function aliasedGuardImports(file: string, sourceText: string) {
-  const source = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const source = parse(file, sourceText);
   const aliased: string[] = [];
   for (const statement of source.statements) {
     if (!ts.isImportDeclaration(statement)) continue;
@@ -129,115 +215,171 @@ function aliasedGuardImports(file: string, sourceText: string) {
   return aliased;
 }
 
-function isUnguarded(finding: Finding) {
-  return finding.callsFinanceAdmin && !finding.callsStepUp && !finding.callsRecentMfa;
-}
-
 function walk(directory: string): string[] {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(directory, entry.name);
     if (entry.isDirectory()) return walk(full);
-    if (!/\.(ts|tsx)$/u.test(entry.name) || /\.test\.(ts|tsx)$/u.test(entry.name)) return [];
+    if (!/\.(ts|tsx|js|jsx|mjs)$/u.test(entry.name) || /\.test\.(ts|tsx|js|jsx|mjs)$/u.test(entry.name) || entry.name.endsWith(".d.ts")) return [];
     return [full];
   });
-}
-
-function scannedFiles() {
-  return [
-    path.join(appRoot, "actions.ts"),
-    ...walk(path.join(appRoot, "actions")),
-    ...walk(path.join(appRoot, "admin")),
-  ];
 }
 
 function relative(file: string) {
   return path.relative(process.cwd(), file).split(path.sep).join("/");
 }
 
+const SOURCES = walk(srcRoot).map((file) => ({ file: relative(file), text: fs.readFileSync(file, "utf8") }));
+const APP_SOURCES = SOURCES.filter(({ file }) => file.startsWith("src/app/"));
+
 function allFindings() {
-  return scannedFiles().flatMap((file) => analyseFinanceEntries(relative(file), fs.readFileSync(file, "utf8")));
+  return APP_SOURCES.flatMap(({ file, text }) => analyseFinanceEntries(file, text));
 }
 
+// The work-order finance entries (A9-a), all expected to use the shared guard.
+const WORK_ORDER_ENTRIES = [
+  "src/app/actions.ts#generateSettlementAction",
+  "src/app/actions.ts#updateSettlementAdjustmentAction",
+  "src/app/actions.ts#approveSettlementAdjustmentAction",
+  "src/app/actions.ts#rejectSettlementAdjustmentAction",
+  "src/app/actions.ts#lockSettlementAction",
+  "src/app/actions.ts#createPayoutBatchAction",
+  "src/app/actions.ts#updatePayoutItemStatusAction",
+  "src/app/actions.ts#markPayoutBatchExportedAction",
+  "src/app/actions.ts#refundPaymentTransactionAction",
+  "src/app/actions/admin-billing-actions.ts#retryWebhookEventAction",
+  "src/app/actions/affiliate-actions.ts#voidAffiliateCommissionAction",
+  "src/app/actions/course-payout-actions.ts#recordCoursePayoutOutcomeAction",
+  "src/app/actions/platform-referral-payout-actions.ts#recordPlatformReferralPayoutOutcomeAction",
+  "src/app/actions/platform-referral-payout-actions.ts#createPlatformReferralPayoutBatchAction",
+  "src/app/actions/support-case-actions.ts#reviewSupportRefundHandoffAction",
+  "src/app/actions/vendor-beta-feature-actions.ts#updateVendorBetaFeatureGrantsAction",
+  "src/app/admin/billing/stream-reconciliation/actions.ts#importStreamUsageReconciliationAction",
+  "src/app/admin/billing/stream-reconciliation/actions.ts#resolveStreamUsageReconciliationAction",
+  "src/app/admin/billing/refund-reconciliation/[id]/page.tsx#reconcileAction",
+  "src/app/admin/billing/refund-reconciliation/[id]/page.tsx#releaseHoldAction",
+  "src/app/admin/billing/payouts/[id]/csv/route.ts#GET",
+  "src/app/admin/billing/webhooks/[id]/reconciliation/route.ts#GET",
+];
+
 describe("finance step-up coverage (A9-a static check)", () => {
-  it("every finance write or export entry in src/app/actions* and src/app/admin demands a recent MFA step-up", () => {
-    const violations = allFindings()
-      .filter(isUnguarded)
-      .map((finding) => `${finding.file}#${finding.name}`)
-      .filter((key) => !(key in ALLOWLIST));
+  it("scans a non-trivial source tree", () => {
+    expect(APP_SOURCES.length).toBeGreaterThan(100);
+    expect(SOURCES.some(({ file }) => file === "src/lib/finance-step-up.ts")).toBe(true);
+  });
+
+  it("file rule: no Server Action, Route Handler or helper outside src/app relies on the plain finance guard", () => {
+    const violations = SOURCES
+      .map(({ file, text }) => ({ file, reason: fileRuleViolation(file, text) }))
+      .filter((result): result is { file: string; reason: string } => result.reason !== null)
+      .filter(({ file }) => !(file in FILE_ALLOWLIST))
+      .map(({ file, reason }) => `${file}: ${reason}`);
     expect(violations).toEqual([]);
   });
 
-  it("does not let an aliased import hide a finance guard", () => {
-    const aliased = scannedFiles().flatMap((file) => aliasedGuardImports(relative(file), fs.readFileSync(file, "utf8")).map((alias) => `${relative(file)}: ${alias}`));
+  it("entry rule: every finance write or export entry in src/app demands a recent MFA step-up", () => {
+    const violations = allFindings()
+      .filter(isUnguarded)
+      .map((finding) => `${finding.file}#${finding.name}`)
+      .filter((key) => !(key in ENTRY_ALLOWLIST));
+    expect(violations).toEqual([]);
+  });
+
+  it("does not let an aliased or namespace import hide a finance guard anywhere in src", () => {
+    const aliased = SOURCES.flatMap(({ file, text }) => aliasedGuardImports(file, text).map((alias) => `${file}: ${alias}`));
     expect(aliased).toEqual([]);
   });
 
-  it("keeps every allowlist entry justified and still present", () => {
+  it("keeps every allowlist entry justified and still needed", () => {
+    const sourceByFile = new Map(SOURCES.map(({ file, text }) => [file, text]));
+    for (const [file, reason] of Object.entries(FILE_ALLOWLIST)) {
+      expect(reason.trim().length, file).toBeGreaterThan(40);
+      const text = sourceByFile.get(file);
+      expect(text, `stale allowlist entry ${file}`).toBeDefined();
+      expect(fileRuleViolation(file, text!), `allowlist entry no longer needed: ${file}`).not.toBeNull();
+    }
     const keys = new Set(allFindings().map((finding) => `${finding.file}#${finding.name}`));
-    for (const [key, reason] of Object.entries(ALLOWLIST)) {
-      expect(reason.trim().length, key).toBeGreaterThan(20);
+    for (const [key, reason] of Object.entries(ENTRY_ALLOWLIST)) {
+      expect(reason.trim().length, key).toBeGreaterThan(40);
       expect(keys.has(key), `stale allowlist entry ${key}`).toBe(true);
     }
   });
 
   it("finds the work-order finance entries and sees them use the step-up guard (the scan is not vacuous)", () => {
     const stepUp = new Set(allFindings().filter((finding) => finding.callsStepUp).map((finding) => `${finding.file}#${finding.name}`));
-    for (const key of [
-      "src/app/actions.ts#generateSettlementAction",
-      "src/app/actions.ts#updateSettlementAdjustmentAction",
-      "src/app/actions.ts#approveSettlementAdjustmentAction",
-      "src/app/actions.ts#rejectSettlementAdjustmentAction",
-      "src/app/actions.ts#lockSettlementAction",
-      "src/app/actions.ts#createPayoutBatchAction",
-      "src/app/actions.ts#updatePayoutItemStatusAction",
-      "src/app/actions.ts#markPayoutBatchExportedAction",
-      "src/app/actions.ts#refundPaymentTransactionAction",
-      "src/app/actions/admin-billing-actions.ts#retryWebhookEventAction",
-      "src/app/actions/affiliate-actions.ts#voidAffiliateCommissionAction",
-      "src/app/actions/course-payout-actions.ts#recordCoursePayoutOutcomeAction",
-      "src/app/actions/platform-referral-payout-actions.ts#recordPlatformReferralPayoutOutcomeAction",
-      "src/app/actions/platform-referral-payout-actions.ts#createPlatformReferralPayoutBatchAction",
-      "src/app/actions/support-case-actions.ts#reviewSupportRefundHandoffAction",
-      "src/app/actions/vendor-beta-feature-actions.ts#updateVendorBetaFeatureGrantsAction",
-      "src/app/admin/billing/stream-reconciliation/actions.ts#importStreamUsageReconciliationAction",
-      "src/app/admin/billing/stream-reconciliation/actions.ts#resolveStreamUsageReconciliationAction",
-      "src/app/admin/billing/refund-reconciliation/[id]/page.tsx#reconcileAction",
-      "src/app/admin/billing/refund-reconciliation/[id]/page.tsx#releaseHoldAction",
-      "src/app/admin/billing/payouts/[id]/csv/route.ts#GET",
-      "src/app/admin/billing/webhooks/[id]/reconciliation/route.ts#GET",
-    ]) {
-      expect(stepUp.has(key), key).toBe(true);
+    for (const key of WORK_ORDER_ENTRIES) expect(stepUp.has(key), key).toBe(true);
+  });
+
+  it("fails if any work-order file is temporarily switched back to the plain guard", () => {
+    const files = [...new Set(WORK_ORDER_ENTRIES.map((key) => key.split("#")[0]!))];
+    for (const file of files) {
+      const text = SOURCES.find((source) => source.file === file)?.text;
+      expect(text, file).toBeDefined();
+      expect(fileRuleViolation(file, text!), file).toBeNull();
+      const reverted = text!
+        .replaceAll('import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";', 'import { requireFinanceAdmin } from "@/lib/auth";')
+        .replace(/requireFinanceAdminStepUp\([^;]*?\);/gu, "requireFinanceAdmin();");
+      expect(reverted, file).not.toBe(text);
+      const fileRule = fileRuleViolation(file, reverted);
+      const entryRule = analyseFinanceEntries(file, reverted).filter(isUnguarded);
+      expect(fileRule !== null || entryRule.length > 0, `reverting ${file} was not detected`).toBe(true);
+      expect(entryRule.length, `entry rule for reverted ${file}`).toBeGreaterThan(0);
     }
   });
 
   it("leaves read-only admin pages on requireFinanceAdmin without a step-up", () => {
-    const pageSource = fs.readFileSync(path.join(appRoot, "admin", "billing", "dashboard", "page.tsx"), "utf8");
-    expect(analyseFinanceEntries("src/app/admin/billing/dashboard/page.tsx", pageSource)).toEqual([]);
+    for (const file of ["src/app/admin/billing/dashboard/page.tsx", "src/app/admin/billing/settlements/page.tsx", "src/app/admin/layout.tsx"]) {
+      const text = SOURCES.find((source) => source.file === file)!.text;
+      expect(fileRuleViolation(file, text), file).toBeNull();
+      expect(analyseFinanceEntries(file, text), file).toEqual([]);
+    }
   });
 
   describe("fails when a new finance entry skips the step-up", () => {
-    it.each([
+    const cases: Array<[string, string, string]> = [
       ["server action file", "src/app/actions/new-finance-actions.ts", `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nexport async function payoutEverythingAction(formData: FormData) {\n  const { member } = await requireFinanceAdmin();\n  return member;\n}\n`],
       ["exported arrow action", "src/app/actions/new-finance-actions.ts", `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nexport const payoutEverythingAction = async () => { await requireFinanceAdmin(); };\n`],
+      ["higher-order wrapper", "src/app/actions/new-finance-actions.ts", `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nconst wrap = (fn: () => Promise<void>) => fn;\nexport const payoutEverythingAction = wrap(async () => { await requireFinanceAdmin(); });\n`],
+      ["default export", "src/app/actions/new-finance-actions.ts", `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nexport default async function (formData: FormData) { await requireFinanceAdmin(); return formData; }\n`],
       ["inline page action", "src/app/admin/billing/new/page.tsx", `import { requireFinanceAdmin } from "@/lib/auth";\nexport default async function Page() {\n  await requireFinanceAdmin();\n  async function refundAction() {\n    "use server";\n    await requireFinanceAdmin();\n  }\n  return <form action={refundAction} />;\n}\n`],
-      ["route export", "src/app/admin/billing/new/route.ts", `import { requireFinanceAdmin } from "@/lib/auth";\nexport async function GET() {\n  await requireFinanceAdmin();\n  return new Response("bank accounts");\n}\n`],
-    ])("%s", (_label, file, sourceText) => {
-      const findings = analyseFinanceEntries(file, sourceText);
-      expect(findings.filter(isUnguarded)).toHaveLength(1);
+      ["route.ts export", "src/app/admin/billing/new/route.ts", `import { requireFinanceAdmin } from "@/lib/auth";\nexport async function GET() {\n  await requireFinanceAdmin();\n  return new Response("bank accounts");\n}\n`],
+      ["route.tsx export", "src/app/api/new/route.tsx", `import { requireFinanceAdmin } from "@/lib/auth";\nexport const POST = async () => {\n  await requireFinanceAdmin();\n  return new Response("ok");\n};\n`],
+      ["route outside src/app/admin", "src/app/(app)/billing/new/route.ts", `import { requireFinanceAdmin } from "@/lib/auth";\nexport async function GET() { await requireFinanceAdmin(); return new Response("x"); }\n`],
+    ];
+
+    it.each(cases)("%s (file rule and entry rule)", (_label, file, sourceText) => {
+      expect(fileRuleViolation(file, sourceText)).not.toBeNull();
+      expect(analyseFinanceEntries(file, sourceText).filter(isUnguarded)).toHaveLength(1);
     });
 
-    it("flags an aliased guard import", () => {
+    it("an indirect helper inside a server action file (file rule)", () => {
+      const sourceText = `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nasync function guard() { return requireFinanceAdmin(); }\nexport async function payoutEverythingAction() { await guard(); }\n`;
+      expect(fileRuleViolation("src/app/actions/new-finance-actions.ts", sourceText)).not.toBeNull();
+    });
+
+    it("a server action file that also imports the step-up guard but keeps one plain-guard action (file rule)", () => {
+      const sourceText = `"use server";\nimport { requireFinanceAdmin } from "@/lib/auth";\nimport { requireFinanceAdminStepUp } from "@/lib/finance-step-up";\nexport async function a() { await requireFinanceAdminStepUp("/admin"); }\nexport async function b() { await requireFinanceAdmin(); }\n`;
+      expect(fileRuleViolation("src/app/actions/new-finance-actions.ts", sourceText)).not.toBeNull();
+    });
+
+    it("a wrapper outside src/app (file rule)", () => {
+      const sourceText = `import { requireFinanceAdmin } from "@/lib/auth";\nexport const requirePlatformMoney = () => requireFinanceAdmin();\n`;
+      expect(fileRuleViolation("src/lib/platform-money-guard.ts", sourceText)).not.toBeNull();
+    });
+
+    it("an aliased or namespace guard import", () => {
       expect(aliasedGuardImports("src/app/actions/x.ts", `import { requireFinanceAdmin as guard } from "@/lib/auth";`)).toEqual(["requireFinanceAdmin as guard"]);
       expect(aliasedGuardImports("src/app/actions/x.ts", `import * as auth from "@/lib/auth";`)).toEqual(["* as auth"]);
     });
   });
 
   it.each([
-    ["the shared step-up guard", `"use server";\nexport async function a() { await requireFinanceAdminStepUp("/admin/billing/payouts"); }\n`],
-    ["the explicit finance admin + recent MFA pair", `"use server";\nexport async function a() { const auth = await requireFinanceAdmin(); requireRecentMfa(auth, { nextPath: "/admin" }); }\n`],
-  ])("accepts %s", (_label, sourceText) => {
-    const findings = analyseFinanceEntries("src/app/actions/ok.ts", sourceText);
-    expect(findings).toHaveLength(1);
-    expect(findings.filter(isUnguarded)).toEqual([]);
+    ["the shared step-up guard in an action file", "src/app/actions/ok.ts", `"use server";\nimport { requireFinanceAdminStepUp } from "@/lib/finance-step-up";\nexport async function a() { await requireFinanceAdminStepUp("/admin/billing/payouts"); }\n`],
+    ["the shared step-up guard in a route.tsx", "src/app/admin/ok/route.tsx", `import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";\nexport const GET = async () => { await requireFinanceAdminStepUp("/admin"); return new Response("ok"); };\n`],
+    ["a page that reads with requireFinanceAdmin and acts with the step-up guard", "src/app/admin/ok/page.tsx", `import { requireFinanceAdmin } from "@/lib/auth";\nimport { requireFinanceAdminStepUp } from "@/lib/finance-step-up";\nexport default async function Page() {\n  await requireFinanceAdmin();\n  async function act() {\n    "use server";\n    await requireFinanceAdminStepUp("/admin/ok");\n  }\n  return <form action={act} />;\n}\n`],
+    ["a read-only page", "src/app/admin/ok/page.tsx", `import { requireFinanceAdmin } from "@/lib/auth";\nexport default async function Page() { await requireFinanceAdmin(); return null; }\n`],
+    ["a comment that merely mentions the plain guard", "src/app/actions/ok.ts", `"use server";\n// requireFinanceAdmin() alone is not enough here.\nexport async function a() { return 1; }\n`],
+  ])("accepts %s", (_label, file, sourceText) => {
+    expect(fileRuleViolation(file, sourceText)).toBeNull();
+    expect(analyseFinanceEntries(file, sourceText).filter(isUnguarded)).toEqual([]);
   });
 });

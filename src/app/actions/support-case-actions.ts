@@ -300,6 +300,9 @@ export async function reviewSupportRefundHandoffAction(formData: FormData) {
     }
     return result.data;
   });
+  // Deliberately after the input checks above (A9-a): they are pure Zod parsing
+  // with no DB read or provider call, and the validated handoff id is needed to
+  // build the page the operator returns to after the MFA step-up.
   const { user } = await requireFinanceAdminStepUp(adminHandoffPath(handoffId.data));
   try {
     const handoff = await serializable((tx) => reviewSupportRefundHandoff(tx, {
