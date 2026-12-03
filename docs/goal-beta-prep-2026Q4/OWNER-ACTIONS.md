@@ -48,6 +48,15 @@
 
   回報「設了」，主對話會重跑示範場次確認海報與前導影片。正式站更新（D-46）前，正式 bucket 也要對正式網址 `https://celebratedeal.carry-digital-nomad.in.net` 加同樣規則。
 
+## 2026-12-03 新增 owner 動作
+
+- **O-28 測試站自動部署用的 Vercel token**：repo 改為私人後 merge queue 不再運作，合併進 master 後測試站不會自己更新。新的 `staging-auto-deploy.yml` 會在每次合併後自動部署測試站並切換固定網址，但需要一組 Vercel token（主對話沒有權限建立）。做法：
+  1. Vercel → Account Settings → Tokens → Create；Scope 選 `a25814740s-projects`；設定到期日（建議 1 年）。
+  2. GitHub → repo Settings → Environments → `Preview – celebrate-deal-staging` → Add environment secret，名稱 `VERCEL_STAGING_DEPLOY_TOKEN`，值為上一步的 token（不要設成 repository secret）。
+  3. Actions → Staging auto deploy → Run workflow（branch 選 master），確認 run summary 出現「測試站自動部署：完成」。
+
+  沒設之前，每次合併這個 workflow 都會顯示 **BLOCKED**（不會部署任何東西）。這個 workflow 只會部署測試站，程式與測試都擋住正式環境；細節見 `docs/launch/staging-auto-deploy.md`。
+
 ## 待 owner 決定
 
 - **R-10 刪除模式（首次成功 runner 的合成商家）**：首次成功路徑 runner 每次執行會留下一個 `cdfs-` 合成商家。runner workflow 結束後會自動「停用」它（凍結，不刪資料；email job 不再寄提醒信），這部分照常自動執行。停用滿 7 天的商家可由 `staging-first-success-cleanup.yml` 以 `mode=delete` 刪除；依 #543「staging 合成資料封測期間不刪除、要刪先備份並經 owner 同意」的政策，**第一次執行刪除模式前需要 owner 同意，並決定是否先備份**。刪除只認 runner 自己的 Email 與 slug，有訂單、帳務紀錄或多了成員的商家一律跳過；上方 #543 盤點的 4 個商家不受影響。做法與範圍見 `docs/launch/staging-first-success-runner.md`。回報：同意與否、是否先備份。

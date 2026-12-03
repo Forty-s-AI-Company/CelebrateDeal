@@ -371,6 +371,20 @@ test("deployment verification lists by sha, exact source ref and environment so 
   assert.deepEqual(statusRequests(requests).map((request) => request.pathname), [`${deploymentsPath}/7464859261/statuses`]);
 });
 
+test("a staging-deploy/* branch deploy passes through the same vercel[bot] record, never through its branch name", async () => {
+  // staging-auto-deploy.yml deploys master through a staging-deploy/<sha8> branch. Observed
+  // 2026-12-03 (record 8259480568 for staging-deploy/884bddeb): Vercel still records ref = full sha,
+  // so the gate needs no new source. A record listed under the branch name is not accepted.
+  const source = environment();
+  const requests = [];
+  const accepted = await verifyDeployment(source, fakeDeploymentsApi([vercelDeployment(8259480568)], { 8259480568: exactHostSuccess }, requests));
+  assert.equal(accepted.deploymentMatched, true);
+  assert.equal(listRequests(requests)[0].searchParams.get("ref"), sha);
+
+  const branchRef = { ...vercelDeployment(8259480569), ref: `staging-deploy/${sha.slice(0, 8)}` };
+  await assert.rejects(verifyDeployment(source, fakeDeploymentsApi([branchRef], { 8259480569: exactHostSuccess }, [])), /GITHUB_DEPLOYMENT_AMBIGUOUS/u);
+});
+
 test("deployment verification still skips Actions records when the API ignores ref, across pages", async () => {
   const source = environment();
   const requests = [];
