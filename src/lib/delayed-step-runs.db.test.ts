@@ -1003,35 +1003,41 @@ describe("寄送前檢查與退訂", () => {
   it("supersedes when the sequence is paused, the step or template changed, the run was cancelled or the recipient is blacklisted", async () => {
     const paused = await queued();
     await db.emailSequence.update({ where: { id: paused.seq.id }, data: { status: "paused" } });
-    await expect(isCurrentEmailDeliverySnapshot(paused.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(paused.delivery, at(HOUR + 60_000))).resolves.toBe(false);
 
     const stepOff = await queued();
     await db.emailSequenceStep.updateMany({ where: { emailSequenceId: stepOff.seq.id, delayMinutes: 60 }, data: { isActive: false } });
-    await expect(isCurrentEmailDeliverySnapshot(stepOff.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(stepOff.delivery, at(HOUR + 60_000))).resolves.toBe(false);
 
     const edited = await queued();
     await db.messageTemplate.update({ where: { id: edited.t.templates[0]!.id }, data: { body: "改過的內容 {{unsubscribe_url}}" } });
-    await expect(isCurrentEmailDeliverySnapshot(edited.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(edited.delivery, at(HOUR + 60_000))).resolves.toBe(false);
 
     const templateOff = await queued();
     await db.messageTemplate.update({ where: { id: templateOff.t.templates[0]!.id }, data: { isActive: false } });
-    await expect(isCurrentEmailDeliverySnapshot(templateOff.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(templateOff.delivery, at(HOUR + 60_000))).resolves.toBe(false);
 
     const cancelled = await queued();
     await db.delayedStepRun.update({ where: { id: cancelled.run.id }, data: { status: "cancelled", cancelReason: "definition_paused", nextRunAt: null } });
-    await expect(isCurrentEmailDeliverySnapshot(cancelled.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(cancelled.delivery, at(HOUR + 60_000))).resolves.toBe(false);
 
     const blocked = await queued();
     await db.blacklist.create({ data: { vendorId: blocked.t.vendor.id, identifier: blocked.lead.email, identifierType: "email", reason: "合成" } });
-    await expect(isCurrentEmailDeliverySnapshot(blocked.delivery)).resolves.toBe(false);
-    // The fixture clock is ahead of the wall clock the dispatcher reads.
-    await db.emailDelivery.update({ where: { id: blocked.delivery.id }, data: { nextAttemptAt: new Date(Date.now() - 1_000) } });
-    await expect(dispatchEmailDelivery(blocked.delivery.id)).resolves.toEqual({ status: "superseded" });
+    await expect(isCurrentEmailDeliverySnapshot(blocked.delivery, at(HOUR + 60_000))).resolves.toBe(false);
+    // The dispatcher reads the wall clock: pin only Date to the fixture clock so
+    // the result does not depend on the real calendar date.
+    vi.useFakeTimers({ toFake: ["Date"], now: at(HOUR + 60_000) });
+    try {
+      await db.emailDelivery.update({ where: { id: blocked.delivery.id }, data: { nextAttemptAt: new Date(Date.now() - 1_000) } });
+      await expect(dispatchEmailDelivery(blocked.delivery.id)).resolves.toEqual({ status: "superseded" });
+    } finally {
+      vi.useRealTimers();
+    }
     await expect(db.emailDelivery.findUnique({ where: { id: blocked.delivery.id } })).resolves.toMatchObject({ status: "superseded", lastErrorCode: "sequence_superseded" });
 
     const deleted = await queued();
     await db.emailSequence.delete({ where: { id: deleted.seq.id } });
-    await expect(isCurrentEmailDeliverySnapshot(deleted.delivery)).resolves.toBe(false);
+    await expect(isCurrentEmailDeliverySnapshot(deleted.delivery, at(HOUR + 60_000))).resolves.toBe(false);
   });
 
   it("is still current after the last step completed the run", async () => {
@@ -1042,7 +1048,7 @@ describe("寄送前檢查與退訂", () => {
     await work(t, at(HOUR + 60_000));
     expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ status: "completed" })]);
     const [delivery] = await deliveriesOf(t.vendor.id);
-    await expect(isCurrentEmailDeliverySnapshot(delivery!)).resolves.toBe(true);
+    await expect(isCurrentEmailDeliverySnapshot(delivery!, at(HOUR + 60_000))).resolves.toBe(true);
   });
 
   it("unsubscribing cancels the recipient's runs at this vendor only, in the same request, and later steps are never queued", async () => {
