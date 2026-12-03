@@ -55,6 +55,16 @@ describe("VideoForm", () => {
     expect(markup.slice(estimatedMinutesInputStart, estimatedMinutesInputEnd + 1)).toMatch(/readonly/i);
   });
 
+  it("does not show a missing-live-stream hint for ordinary videos, and shows a platform-assisted note for live inputs", () => {
+    const ordinary = renderToStaticMarkup(<VideoForm video={video()} />);
+    expect(ordinary).not.toContain("尚未建立即時直播");
+    expect(ordinary).not.toContain("Stream Key");
+
+    const live = renderToStaticMarkup(<VideoForm video={video({ sourceType: "cloudflare_live" })} />);
+    expect(live).toContain("即時直播目前由平台協助開通");
+    expect(live).not.toContain("尚未建立即時直播");
+  });
+
   it("keeps URL and archive controls for an external URL video", () => {
     const markup = renderToStaticMarkup(
       <VideoForm video={video({ sourceType: "url", status: "ready" })} />,

@@ -1089,7 +1089,8 @@ function renderLiveStudioContentStep(input: LiveStudioContentStepOptions) {
             播放方式
             <select name="streamMode" defaultValue={input.initialValues.streamMode} className="h-11 rounded-md border border-border px-3">
               <option value="vod">預錄影片（到排定時間自動播放）</option>
-              <option value="live">即時直播（用直播軟體推流）</option>
+              {/* 封測只開放預錄與常青；既有即時直播場次保留選項，避免編輯時被默默改成預錄。 */}
+              {input.initialValues.streamMode === "live" ? <option value="live">即時直播（用直播軟體推流，由平台協助開通）</option> : null}
             </select>
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">

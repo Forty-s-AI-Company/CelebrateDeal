@@ -334,6 +334,21 @@ describe("LiveStepperForm", () => {
     expect(markup).not.toContain('name="timezone"');
   });
 
+  it("hides the live-stream play mode for a new session but keeps it for an existing live session", () => {
+    const fresh = renderToStaticMarkup(renderForm([], {
+      initialValues: { ...emptyLiveStudioDraft(), activeStep: CONTENT_STEP },
+    }) as ReactElement);
+    expect(fresh).toContain('<option value="vod"');
+    expect(fresh).not.toContain('<option value="live"');
+    expect(fresh).not.toContain("用直播軟體推流");
+
+    const existing = renderToStaticMarkup(renderForm([], {
+      initialValues: { ...emptyLiveStudioDraft(), streamMode: "live", activeStep: CONTENT_STEP },
+    }) as ReactElement);
+    expect(existing).toContain('<option value="live"');
+    expect(existing).toContain('<option value="vod"');
+  });
+
   it("labels the default Taipei zone as Taiwan time", () => {
     const markup = renderToStaticMarkup(renderForm([], { timeZone: "Asia/Taipei" }) as ReactElement);
 
