@@ -33,7 +33,7 @@
 
 ## 2026-11-28 新增 owner 動作
 
-- **O-26 測試站 R2 圖片上傳的 CORS 設定**：2026-11-28 的 staging 實跑（run 46044199230）確認，在瀏覽器上傳圖片時，取得上傳許可成功，但送到 R2 時被瀏覽器以 CORS 拒絕（`put_failure:ERR_FAILED`、`console_cors:1`、`console_csp:0`）。影響範圍不只示範腳本：測試站所有從瀏覽器上傳圖片的地方（直播海報、商品圖等）目前都會失敗。主對話沒有 Cloudflare 權限。做法：Cloudflare 後台 → R2 → bucket `celebrate-deal-staging` → Settings → CORS Policy → Add CORS policy（若已有規則，把 Origin 加進既有規則即可），貼上：
+- **O-26 測試站 R2 圖片上傳的 CORS 設定**（✅ 2026-12-03 已解決：CORS 規則本來就設好了；真正原因有兩個，一是簽章網址夾帶空檔 checksum（#739 已修），二是測試站的 R2 金鑰失效。owner 已建立新金鑰 `celebrate-deal-staging-uploads`（只限 `celebrate-deal-staging`、物件讀寫）並更新 Vercel，示範場次 run 47131732066 海報上傳成功）：2026-11-28 的 staging 實跑（run 46044199230）確認，在瀏覽器上傳圖片時，取得上傳許可成功，但送到 R2 時被瀏覽器以 CORS 拒絕（`put_failure:ERR_FAILED`、`console_cors:1`、`console_csp:0`）。影響範圍不只示範腳本：測試站所有從瀏覽器上傳圖片的地方（直播海報、商品圖等）目前都會失敗。主對話沒有 Cloudflare 權限。做法：Cloudflare 後台 → R2 → bucket `celebrate-deal-staging` → Settings → CORS Policy → Add CORS policy（若已有規則，把 Origin 加進既有規則即可），貼上：
 
   ```json
   [
@@ -50,7 +50,7 @@
 
 ## 2026-12-03 新增 owner 動作
 
-- **O-28 測試站自動部署用的 Vercel token**：repo 改為私人後 merge queue 不再運作，合併進 master 後測試站不會自己更新。新的 `staging-auto-deploy.yml` 會在每次合併後自動部署測試站並切換固定網址，但需要一組 Vercel token（主對話沒有權限建立）。做法：
+- **O-28 測試站自動部署用的 Vercel token**（✅ 2026-12-03 已完成：owner 建立只限 `celebrate-deal-staging` 專案、1 年到期（2027-12-04）的 token，放在 environment `staging-auto-deploy`；#746 合併後第一次自動部署 run 47165706274 成功）：repo 改為私人後 merge queue 不再運作，合併進 master 後測試站不會自己更新。新的 `staging-auto-deploy.yml` 會在每次合併後自動部署測試站並切換固定網址，但需要一組 Vercel token（主對話沒有權限建立）。做法：
   1. Vercel → Account Settings → Tokens → Create；Scope 選 `a25814740s-projects`；設定到期日（建議 1 年）。
   2. GitHub → repo Settings → Environments → `staging-auto-deploy` → Add environment secret，名稱 `VERCEL_STAGING_DEPLOY_TOKEN`，值為上一步的 token（不要設成 repository secret，也不要放進 `Preview – celebrate-deal-staging`）。這個專用 environment 由主對話先建立，分支政策只允許 `master`。
   3. Actions → Staging auto deploy → Run workflow（branch 選 master），確認 run summary 出現「測試站自動部署：完成」。
