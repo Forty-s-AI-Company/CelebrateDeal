@@ -69,6 +69,8 @@ const SYSTEM_DEFAULT_ROLE_LABELS: ReadonlySet<string> = new Set([
   "官方角色",
   "一般觀眾",
   "AI 主持人",
+  "自動主持（預寫腳本）",
+  "自動主持",
   "系統助手",
   "客服助手",
 ]);

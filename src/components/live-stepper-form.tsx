@@ -529,7 +529,7 @@ function LivePhonePreview({ preview }: { preview: ReturnType<typeof buildLivePre
             </div>
           </div>
           <div className="absolute bottom-14 left-3 max-w-[78%] rounded-2xl bg-slate-950 px-3 py-2 text-xs text-white">
-            <b>AI 主持人</b>
+            <b>自動主持</b>
             <span className="ml-2 rounded-full bg-blue-700 px-1.5 py-0.5 text-[10px] text-white">官方</span>
             <p className="mt-1 text-white">優惠在這一段會自動跳出，不用手動場控。</p>
           </div>

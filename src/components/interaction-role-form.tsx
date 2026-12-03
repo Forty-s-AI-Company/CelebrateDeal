@@ -99,7 +99,7 @@ export function InteractionRoleForm({ role, csrfToken }: { role?: InteractionRol
               <div className="grid gap-4 md:grid-cols-2">
                 <SelectField label="角色類型" name="roleType" value={roleType} onChange={(event) => handleRoleTypeChange(event.target.value)}>
                   <option value="official">官方角色</option>
-                  <option value="ai_host">AI 主持人</option>
+                  <option value="ai_host">自動主持（預寫腳本）</option>
                   <option value="system_assistant">系統助手</option>
                   <option value="support">客服助手</option>
                 </SelectField>
@@ -108,6 +108,12 @@ export function InteractionRoleForm({ role, csrfToken }: { role?: InteractionRol
                   <input name="label" maxLength={80} placeholder="留白就不顯示標籤" value={label} onChange={(event) => setLabel(event.target.value)} className="h-11 rounded-md border border-border px-3 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-blue-100" />
                 </label>
               </div>
+
+              {roleType === "ai_host" ? (
+                <p className="rounded-md bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600" data-testid="auto-host-role-note">
+                  這個角色會依互動腳本的時間點，自動送出你事先寫好的訊息；不是 AI，也不會即時回答觀眾。
+                </p>
+              ) : null}
 
               <TextArea label="語氣設定" name="tone" defaultValue={role?.tone ?? "溫和、清楚、像品牌官方小幫手，提醒優惠但不過度催促。"} rows={3} />
 

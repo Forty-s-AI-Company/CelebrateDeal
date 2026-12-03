@@ -4942,6 +4942,39 @@ describe("importSystemRolesAction", () => {
     );
   });
 
+  it("treats the renamed opening host and its legacy name as the same role, scoped to the current vendor", async () => {
+    mocks.requireVendorManagerContext.mockResolvedValue({
+      auth: { user: { id: "manager-1" }, member: { role: "admin" } },
+      vendor: { betaFeatureGrants: [], id: "vendor-A" },
+    });
+    mocks.interactionRoleFindMany.mockResolvedValue([{ name: "開場自動主持" }]);
+    mocks.interactionRoleCreateMany.mockResolvedValueOnce({ count: 9 });
+
+    await expect(importSystemRolesAction(new FormData())).rejects.toThrow("redirect:/interaction-roles");
+
+    const [[query]] = mocks.interactionRoleFindMany.mock.calls.slice(-1);
+    expect(query.where.vendorId).toBe("vendor-A");
+    expect(query.where.name.in).toEqual(expect.arrayContaining(["開場自動主持", "開場 AI 主持人"]));
+    const [[{ data }]] = mocks.interactionRoleCreateMany.mock.calls.slice(-1);
+    expect(data).toHaveLength(9);
+    expect(data).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: "開場自動主持" })]));
+    expect(data.every((role: Record<string, unknown>) => role.vendorId === "vendor-A" && !("legacyNames" in role))).toBe(true);
+  });
+
+  it("creates the renamed opening host for a vendor that has neither name", async () => {
+    mocks.requireVendorManagerContext.mockResolvedValue({
+      auth: { user: { id: "manager-2" }, member: { role: "admin" } },
+      vendor: { betaFeatureGrants: [], id: "vendor-B" },
+    });
+    mocks.interactionRoleFindMany.mockResolvedValue([]);
+    mocks.interactionRoleCreateMany.mockResolvedValueOnce({ count: 10 });
+
+    await expect(importSystemRolesAction(new FormData())).rejects.toThrow("redirect:/interaction-roles");
+
+    const [[{ data }]] = mocks.interactionRoleCreateMany.mock.calls.slice(-1);
+    expect(data).toEqual(expect.arrayContaining([expect.objectContaining({ name: "開場自動主持", vendorId: "vendor-B" })]));
+  });
+
   it("does not create duplicate roles when the entire system library already exists", async () => {
     mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
     mocks.interactionRoleFindMany.mockResolvedValue([

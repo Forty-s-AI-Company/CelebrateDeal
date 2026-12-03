@@ -4,6 +4,7 @@ import {
   isEligibleScheduledRole,
   normalizeScheduledRole,
   normalizeScheduledRuntimeMessage,
+  publicRoleLabel,
   type RuntimeChatMessage,
   type ScheduledRoleSource,
   type ViewerRuntimeMessage,
@@ -33,6 +34,13 @@ function event(overrides: Partial<{ id: string; eventType: string; triggerSec: n
 }
 
 describe("live chat runtime contract", () => {
+  it("hides both the legacy and the renamed auto-host default labels from viewers", () => {
+    expect(publicRoleLabel("AI 主持人")).toBeNull();
+    expect(publicRoleLabel("自動主持（預寫腳本）")).toBeNull();
+    expect(publicRoleLabel("自動主持")).toBeNull();
+    expect(publicRoleLabel("金牌顧問")).toBe("金牌顧問");
+  });
+
   it("builds a scheduled DTO without exposing database identity or default labels", () => {
     const dto = normalizeScheduledRuntimeMessage({
       vendorId: "vendor-1",

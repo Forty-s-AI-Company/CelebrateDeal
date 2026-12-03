@@ -154,9 +154,9 @@ function role(overrides: Partial<InteractionRole> = {}): InteractionRole {
   return {
     id: "role-1",
     vendorId: "vendor-1",
-    name: "AI 主持人",
+    name: "自動主持",
     avatarUrl: null,
-    label: "AI 主持人",
+    label: "自動主持（預寫腳本）",
     roleType: "ai_host",
     tone: "清楚、自然",
     isActive: true,
@@ -205,7 +205,7 @@ describe("InteractionRolesWorkbench", () => {
     expect(html).toContain('name="id" value="role-1"');
     expect(html).toMatch(/type="checkbox"[^>]+name="isActive"/);
     expect(html).not.toContain('name="isActive" type="checkbox" checked=""');
-    expect(html).toContain("AI 主持人");
+    expect(html).toContain("自動主持");
     expect(html).toContain("停用");
     expect(html).toContain("刪除");
     expect(html).toContain('formNoValidate=""');

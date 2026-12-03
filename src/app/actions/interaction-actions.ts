@@ -655,8 +655,19 @@ function roleAvatar(seed: string) {
   return `https://api.dicebear.com/9.x/bottts-neutral/svg?seed=${encodeURIComponent(seed)}&backgroundType=gradientLinear&radius=18`;
 }
 
-const systemRoleLibrary = [
-  { name: "開場 AI 主持人", label: "", roleType: "official", tone: "熱情但不吵，負責歡迎、提醒流程與整理重點", avatarUrl: roleAvatar("host-blue"), isScheduled: true },
+type SystemRoleTemplate = {
+  name: string;
+  /** 改名前的舊名稱；商家已建立過舊名稱的角色時，匯入不得再建一份。 */
+  legacyNames?: string[];
+  label: string;
+  roleType: string;
+  tone: string;
+  avatarUrl: string;
+  isScheduled: boolean;
+};
+
+const systemRoleLibrary: SystemRoleTemplate[] = [
+  { name: "開場自動主持", legacyNames: ["開場 AI 主持人"], label: "", roleType: "official", tone: "熱情但不吵，負責歡迎、提醒流程與整理重點", avatarUrl: roleAvatar("host-blue"), isScheduled: true },
   { name: "官方商品顧問", label: "", roleType: "official", tone: "清楚說明商品差異、價格與適合族群", avatarUrl: roleAvatar("advisor-cyan"), isScheduled: true },
   { name: "優惠提醒助手", label: "", roleType: "official", tone: "在關鍵節點提醒限時優惠與表單，不過度催促", avatarUrl: roleAvatar("reminder-rose"), isScheduled: true },
   { name: "客服 Q&A 助手", label: "", roleType: "official", tone: "簡短回答常見問題，引導私訊或表單", avatarUrl: roleAvatar("qa-indigo"), isScheduled: true },
@@ -676,7 +687,7 @@ export async function importSystemRolesAction(formData: FormData) {
   const existing = await db.interactionRole.findMany({
     where: {
       vendorId: vendor.id,
-      name: { in: systemRoleLibrary.map((role) => role.name) },
+      name: { in: systemRoleLibrary.flatMap((role) => [role.name, ...(role.legacyNames ?? [])]) },
     },
     select: { name: true },
   });
@@ -684,8 +695,17 @@ export async function importSystemRolesAction(formData: FormData) {
 
   const imported = await db.interactionRole.createMany({
     data: systemRoleLibrary
-      .filter((role) => !existingNames.has(role.name))
-      .map((role) => ({ ...role, vendorId: vendor.id, isActive: true, isScheduled: true })),
+      .filter((role) => ![role.name, ...(role.legacyNames ?? [])].some((name) => existingNames.has(name)))
+      .map((role) => ({
+        name: role.name,
+        label: role.label,
+        roleType: role.roleType,
+        tone: role.tone,
+        avatarUrl: role.avatarUrl,
+        vendorId: vendor.id,
+        isActive: true,
+        isScheduled: true,
+      })),
   });
 
   await writeAuditLog({
