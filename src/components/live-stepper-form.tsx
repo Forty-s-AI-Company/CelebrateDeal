@@ -329,7 +329,7 @@ function fixedSessionStatusAction(action: ReturnType<typeof liveStatusAction>, s
 
 function liveStatusAction(status: string) {
   switch (status) {
-    case "draft": return { value: "scheduled", label: "排程發布", confirm: "確定要讓這場直播進入已排程、可公開存取的狀態嗎？" };
+    case "draft": return { value: "scheduled", label: "排程發布", confirm: "確定要排程發布嗎？已排程＝已公開，觀眾可用直播網址進入，等待開播。" };
     case "scheduled": return { value: "live", label: "開始直播", confirm: "確定要將這場直播標記為直播中嗎？" };
     case "live": return { value: "ended", label: "結束直播", confirm: "確定要結束這場直播嗎？" };
     case "ended": return { value: "scheduled", label: "重新排程", confirm: "確定要重新排程並開放這場直播嗎？" };
@@ -385,10 +385,13 @@ function LiveReviewPanel({
   preview,
   readiness,
   onFix,
+  projectId,
 }: {
   preview: ReturnType<typeof buildLivePreview>;
   readiness: ReturnType<typeof getLivePublishReadiness>;
   onFix: (code: LivePublishRequirementCodeWithReminder) => void;
+  /** 由伺服器端 props 傳入；有值代表這場直播掛在某個銷售專案下。 */
+  projectId?: string | null;
 }) {
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
@@ -438,6 +441,13 @@ function LiveReviewPanel({
           </ul>
           <ReadinessRecommendations recommendations={readiness.recommendations} onFix={onFix} />
         </section>
+
+        {projectId ? (
+          <p data-testid="live-project-publish-note" className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm leading-6 text-slate-700">
+            直播排程後，觀眾就能用直播網址進入。報名頁屬於銷售專案，要到專案頁按「檢查並發布」後才會對外公開。{" "}
+            <Link href={`/projects/${encodeURIComponent(projectId)}`} className="font-semibold text-primary underline">前往專案頁</Link>
+          </p>
+        ) : null}
 
       </div>
 
@@ -2243,7 +2253,7 @@ export function LiveStudioStepperForm({
           })}
 
           <StepPanel active={onPublishStep} step="publish">
-            <LiveReviewPanel preview={preview} readiness={publishReadiness} onFix={fixReadinessRequirement} />
+            <LiveReviewPanel preview={preview} readiness={publishReadiness} onFix={fixReadinessRequirement} projectId={projectId} />
           </StepPanel>
 
           <div className="flex flex-wrap justify-between gap-3">
