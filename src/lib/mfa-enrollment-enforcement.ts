@@ -21,15 +21,27 @@ import { safeInternalPath } from "@/lib/safe-internal-path";
  * Who: decided on the membership that would become the vendor context. The
  * same account is held while its session points at a vendor where it is
  * owner/accountant and is not held at a vendor where it is admin, support or
- * another role. Platform administrators keep their own rule
- * (`requireFinanceAdmin`) and partners never become a vendor context.
+ * another role. A platform administrator who is also an owner/accountant is
+ * held the same way at that vendor (review MINOR-1: the widest account is no
+ * exception); `/admin` keeps its own rule (`requireFinanceAdmin`). Partners
+ * never become a vendor context.
+ *
+ * Before enabling: A9-b ② (a one-time code sent to the sign-in e-mail before
+ * the first factor is enrolled, SEC-01) must be merged. Until then whoever
+ * holds the password can enrol their own authenticator first; preflight
+ * warns while the flag is on.
  */
 export const MFA_ENROLLMENT_ENFORCED_ENV = "MFA_ENROLLMENT_ENFORCED";
 export const MFA_ENROLLMENT_ENFORCED_ROLES = ["owner", "accountant"] as const;
 export const MFA_ENROLLMENT_REQUIRED_REASON = "enrollment_required";
 export const MFA_ENROLLMENT_SETUP_PATH = "/mfa/setup";
 export const MFA_ENROLLMENT_API_ERROR_CODE = "MFA_ENROLLMENT_REQUIRED";
-/** Set by `src/proxy.ts` on every document request so a guard can send the member back to the page they asked for. */
+/**
+ * Set by `src/proxy.ts` on every request its matcher covers (documents, Server
+ * Actions, RSC), always replacing a client value, so a guard can send the
+ * member back to the page they asked for. `/api/*` is outside the matcher: a
+ * value there is client-supplied, so API routes pass an explicit return path.
+ */
 export const REQUEST_PATH_HEADER = "x-celebratedeal-request-path";
 /** Longer paths are not forwarded (431 Request Header Fields Too Large). */
 export const REQUEST_PATH_HEADER_MAX_LENGTH = 2048;
@@ -51,10 +63,10 @@ export function isMfaEnrollmentEnforcedRole(role: string | null | undefined) {
 
 /** True when this account must enrol before the membership `role` becomes its vendor context. */
 export function mfaEnrollmentRequiredFor(
-  actor: { isPlatformAdmin: boolean; hasFactor: boolean; role: string | null | undefined },
+  actor: { hasFactor: boolean; role: string | null | undefined },
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  if (actor.isPlatformAdmin || actor.hasFactor) return false;
+  if (actor.hasFactor) return false;
   return isMfaEnrollmentEnforcedRole(actor.role) && mfaEnrollmentEnforced(env);
 }
 

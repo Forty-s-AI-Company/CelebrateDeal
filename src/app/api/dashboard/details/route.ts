@@ -7,7 +7,9 @@ const headers = { "Cache-Control": "private, no-store" };
 
 /** Read-only tenant-scoped details no longer hold the Dashboard HTML stream open. */
 export async function GET(request: Request) {
-  const { auth, vendor } = await requireVendorContext();
+  // `/api/*` is outside the proxy matcher, so the return path is explicit
+  // (A9-b MFA enrolment gate) instead of read from a client-supplied header.
+  const { auth, vendor } = await requireVendorContext("/dashboard");
   if (auth.member?.role === "support") {
     return Response.json({ error: "UNAVAILABLE" }, { status: 403, headers });
   }

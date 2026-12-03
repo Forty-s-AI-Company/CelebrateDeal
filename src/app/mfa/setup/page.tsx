@@ -5,7 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import QRCode from "qrcode";
 import { CheckCircle2, ChevronRight, KeyRound, LockKeyhole, ShieldCheck, Smartphone } from "lucide-react";
-import { logoutAction, sendPasswordResetSmokeAction } from "@/app/actions/auth-security-actions";
+import { logoutAction, sendPasswordResetSmokeAction, switchFromMfaEnrollmentGateAction } from "@/app/actions/auth-security-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { RecoveryCodesActions } from "@/components/recovery-codes-actions";
@@ -13,7 +13,10 @@ import { MfaEnrollmentForm } from "@/components/mfa-enrollment-form";
 import { Badge, Card } from "@/components/ui";
 import { requireAuth } from "@/lib/auth";
 import { generateTotpUri, MFA_RECOVERY_COOKIE, MFA_SETUP_COOKIE, parsePendingMfaSetup, parseRecoveryCodes } from "@/lib/mfa";
+import { isMfaEnrollmentEnforcedRole } from "@/lib/mfa-enrollment-enforcement";
 import { isPasswordResetSmokeEnabled } from "@/lib/password-reset-smoke-policy";
+import { isVendorBackofficeRole } from "@/lib/vendor-roles";
+import { isVendorSuspended } from "@/lib/vendor-suspension-state";
 
 const errorMessages: Record<string, string> = {
   mfa_code: "驗證碼不正確。請看手機 App 上目前的 6 位數數字，它每 30 秒會換一組，輸入前請確認沒有過期。",
@@ -57,8 +60,55 @@ function setupNotice(
   return reason === "step_up" ? "step_up" : null;
 }
 
+type SwitchableVendor = { id: string; name: string };
+
+/**
+ * Other vendors this held account can use right away (MINOR-2): active
+ * back-office memberships in vendors that are not suspended, other than the
+ * held one, where the role is not held too. The switch action re-checks all
+ * of this against the database; this list only decides what to offer.
+ */
+function switchableVendors(auth: {
+  mfaEnrollmentPending?: { vendorId: string } | null;
+  user: { memberships: Array<{ vendorId: string; status: string; role: string; vendor: { id: string; name: string; suspendedAt: Date | null } }> };
+}): SwitchableVendor[] {
+  const heldVendorId = auth.mfaEnrollmentPending?.vendorId;
+  return auth.user.memberships
+    .filter((membership) => membership.status === "active" && isVendorBackofficeRole(membership.role)
+      && !isMfaEnrollmentEnforcedRole(membership.role) && membership.vendorId !== heldVendorId && !isVendorSuspended(membership.vendor))
+    .map((membership) => ({ id: membership.vendor.id, name: membership.vendor.name }));
+}
+
+function VendorSwitcher({ vendors }: { vendors: SwitchableVendor[] }) {
+  if (vendors.length === 0) return null;
+  return (
+    <section aria-labelledby="mfa-switch-vendor-heading" className="mt-4 border-t border-blue-100 pt-4">
+      <h3 id="mfa-switch-vendor-heading" className="text-sm font-semibold text-slate-900">先到其他商家工作</h3>
+      <p className="mt-1 text-sm text-slate-600">你在以下商家的角色不需要先設定，可以切換過去繼續使用後台；回到這個商家時仍要先完成設定。</p>
+      <ul className="mt-3 grid gap-2">
+        {vendors.map((vendor) => (
+          <li key={vendor.id}>
+            <form action={switchFromMfaEnrollmentGateAction} className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-white px-3 py-2">
+              <CsrfField />
+              <input type="hidden" name="vendorId" value={vendor.id} />
+              <span className="text-sm font-medium text-slate-800">{vendor.name}</span>
+              <FormSubmitButton
+                pendingChildren="切換中…"
+                pendingMessage="正在切換商家，請勿重複送出。"
+                className="min-h-11 rounded-md border border-border px-4 text-sm font-semibold text-slate-700"
+              >
+                切換到此商家
+              </FormSubmitButton>
+            </form>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** Why, how many steps, and what to do without the phone; the rest of the back office stays closed until setup ends. */
-function MfaEnrollmentRequiredNotice() {
+function MfaEnrollmentRequiredNotice({ otherVendors }: { otherVendors: SwitchableVendor[] }) {
   return (
     <Card className="mb-6 border-blue-200 bg-blue-50/70 p-4 shadow-none">
       <h2 className="font-semibold text-slate-950">請先設定雙重驗證，才能進入後台</h2>
@@ -69,7 +119,7 @@ function MfaEnrollmentRequiredNotice() {
         </div>
         <div>
           <dt className="font-semibold text-slate-900">要做幾步？</dt>
-          <dd>照下面 4 步做，大約 3 分鐘：安裝驗證碼 App、掃描 QR code、輸入 6 位數數字、保存備用救援碼。完成後會自動回到剛才的頁面。</dd>
+          <dd>照下面 4 步做，大約 3 分鐘：安裝驗證碼 App、掃描 QR code、輸入 6 位數數字、保存備用救援碼。保存救援碼後，再輸入一次 App 上的驗證碼，就會回到剛才的頁面。</dd>
         </div>
         <div>
           <dt className="font-semibold text-slate-900">手機遺失怎麼辦？</dt>
@@ -89,6 +139,7 @@ function MfaEnrollmentRequiredNotice() {
           </FormSubmitButton>
         </form>
       </div>
+      <VendorSwitcher vendors={otherVendors} />
     </Card>
   );
 }
@@ -134,7 +185,7 @@ export default async function MfaSetupPage({
           <h1 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">設定雙重驗證</h1>
           <p className="mt-3 text-base leading-7 text-slate-700">{notice === "enrollment_required" ? ENROLLMENT_REQUIRED_INTRO : DEFAULT_INTRO}</p>
         </div>
-        {notice === "enrollment_required" ? <MfaEnrollmentRequiredNotice /> : null}
+        {notice === "enrollment_required" ? <MfaEnrollmentRequiredNotice otherVendors={switchableVendors(auth)} /> : null}
         {notice === "step_up" ? (
           <Card className="mb-6 border-amber-200 bg-amber-50/70 p-4 shadow-none">
             <p className="font-semibold text-slate-950">你剛才的操作需要先設定雙重驗證</p>

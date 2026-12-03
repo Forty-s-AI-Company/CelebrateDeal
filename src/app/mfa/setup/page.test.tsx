@@ -10,7 +10,7 @@ vi.mock("@/lib/mfa", async (importOriginal) => ({
   parseRecoveryCodes: () => mocks.codes,
 }));
 vi.mock("@/lib/auth", () => ({ requireAuth: mocks.requireAuth }));
-vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn(), logoutAction: vi.fn() }));
+vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn(), logoutAction: vi.fn(), switchFromMfaEnrollmentGateAction: vi.fn() }));
 vi.mock("@/lib/password-reset-smoke-policy", () => ({ isPasswordResetSmokeEnabled: () => false }));
 vi.mock("@/lib/e2e-loading-diagnostic", () => ({ applyE2eLoadingDelay: vi.fn() }));
 
@@ -35,16 +35,20 @@ describe("MFA page authentication return context", () => {
 const FAKE_SECRET = ["JBSW", "Y3DP", "EHPK"].join("");
 const FAKE_RECOVERY = ["ABCDE", "12345"].join("-");
 
-async function render(searchParams: Record<string, string> = {}, auth: { mfaFactor: boolean; verified?: boolean; unused?: number; enrollmentRequired?: boolean } = { mfaFactor: false }) {
+type SyntheticMembership = { vendorId: string; status: string; role: string; vendor: { id: string; name: string; suspendedAt: Date | null } };
+
+async function render(searchParams: Record<string, string> = {}, auth: { mfaFactor: boolean; verified?: boolean; unused?: number; enrollmentRequired?: boolean; memberships?: SyntheticMembership[] } = { mfaFactor: false }) {
   mocks.requireAuth.mockResolvedValue({
     user: {
       id: "user-1",
       email: "owner@example.com",
       mfaFactor: auth.mfaFactor ? { id: "f1" } : null,
       recoveryCodes: Array.from({ length: auth.unused ?? 0 }, () => ({ usedAt: null })),
+      memberships: auth.memberships ?? [],
     },
     isMfaVerified: auth.verified ?? false,
     mfaEnrollmentRequired: auth.enrollmentRequired ?? false,
+    mfaEnrollmentPending: auth.enrollmentRequired ? { vendorId: "vendor-held", role: "owner" } : null,
   });
   return renderToStaticMarkup(await MfaSetupPage({ searchParams: Promise.resolve(searchParams) }));
 }
@@ -123,7 +127,9 @@ describe("/mfa/setup 強制登記說明（A9-b）", () => {
     expect(html).toContain("負責人或財務");
     expect(html).toContain("要做幾步？");
     expect(html).toContain("照下面 4 步做，大約 3 分鐘");
-    expect(html).toContain("完成後會自動回到剛才的頁面");
+    // NIT-1: after the backup codes the verification page asks for one more code before returning.
+    expect(html).toContain("保存救援碼後，再輸入一次 App 上的驗證碼，就會回到剛才的頁面");
+    expect(html).not.toContain("完成後會自動回到剛才的頁面");
     expect(html).toContain("手機遺失怎麼辦？");
     expect(html).toContain('href="#backup-codes"');
     expect(html).toContain('id="backup-codes"');
@@ -132,6 +138,36 @@ describe("/mfa/setup 強制登記說明（A9-b）", () => {
     expect(html).not.toContain("登入帳號時不需要");
     expect(html).not.toContain("你剛才的操作需要先設定雙重驗證");
     expect(html).not.toMatch(/TOTP|MFA|[Rr]ecovery/);
+  });
+
+  it("只列出可以直接使用的其他商家供切換（MINOR-2）", async () => {
+    const membership = (id: string, role: string, extra: Partial<SyntheticMembership> = {}): SyntheticMembership => ({
+      vendorId: id, status: "active", role, vendor: { id, name: `商家 ${id}`, suspendedAt: null }, ...extra,
+    });
+    const html = await render({ reason: "enrollment_required" }, {
+      mfaFactor: false,
+      enrollmentRequired: true,
+      memberships: [
+        membership("vendor-held", "owner"),
+        membership("vendor-admin", "admin"),
+        membership("vendor-support", "support"),
+        membership("vendor-accountant", "accountant"),
+        membership("vendor-partner", "partner"),
+        membership("vendor-inactive", "admin", { status: "inactive" }),
+        membership("vendor-suspended", "admin", { vendor: { id: "vendor-suspended", name: "商家 vendor-suspended", suspendedAt: new Date() } }),
+      ],
+    });
+    expect(html).toContain("先到其他商家工作");
+    expect(html).toContain('value="vendor-admin"');
+    expect(html).toContain('value="vendor-support"');
+    for (const hidden of ["vendor-held", "vendor-accountant", "vendor-partner", "vendor-inactive", "vendor-suspended"]) {
+      expect(html).not.toContain(`value="${hidden}"`);
+    }
+  });
+
+  it("沒有其他可用商家時不顯示切換區", async () => {
+    const html = await render({}, { mfaFactor: false, enrollmentRequired: true });
+    expect(html).not.toContain("先到其他商家工作");
   });
 
   it("沒有被要求時不顯示強制說明，即使網址帶 reason", async () => {

@@ -24,6 +24,8 @@ it("uses only the authenticated tenant and returns a private read-only snapshot"
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   expect(await response.json()).toEqual(snapshot);
+  // `/api/*` is outside the proxy matcher: the return path is explicit, never a client header (A9-b NIT-2).
+  expect(mocks.auth).toHaveBeenCalledExactlyOnceWith("/dashboard");
 });
 
 it("does not run detail reads for support users", async () => {

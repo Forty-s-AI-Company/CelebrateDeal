@@ -36,6 +36,7 @@ import { MFA_SETUP_COOKIE, parsePendingMfaSetup, totpCodeForTimestamp } from "@/
 import { completeMfaEnrollment, startMfaEnrollment } from "@/lib/mfa-enrollment";
 import { MFA_ENROLLMENT_ENFORCED_ENV, REQUEST_PATH_HEADER } from "@/lib/mfa-enrollment-enforcement";
 import { deactivateVendorMemberAction } from "@/app/actions/vendor-member-actions";
+import { switchFromMfaEnrollmentGateAction } from "@/app/actions/auth-security-actions";
 import { GET as exportElectronicInvoices } from "@/app/(app)/billing/electronic-invoices/export/route";
 import { POST as presignImage } from "@/app/api/media/images/presign/route";
 import { POST as productUpsert } from "@/app/api/products/upsert/route";
@@ -47,12 +48,18 @@ const vendorIds: string[] = [];
 const userIds: string[] = [];
 const GATE = "/mfa/setup?reason=enrollment_required";
 
-beforeAll(() => {
+// Synthetic values only (the enrolment case encrypts a factor secret derived from CSRF_SECRET).
+function stubBaseEnv() {
   vi.stubEnv("CELEBRATEDEAL_MEDIA_ORIGIN", "http://127.0.0.1:9");
+  vi.stubEnv("CSRF_SECRET", "synthetic-a9b-csrf-secret-32-bytes-or-more");
+}
+
+beforeAll(() => {
+  stubBaseEnv();
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
-  vi.stubEnv("CELEBRATEDEAL_MEDIA_ORIGIN", "http://127.0.0.1:9");
+  stubBaseEnv();
   jar.cookies.clear();
   jar.headers.clear();
   await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { in: userIds } }] } });
@@ -296,15 +303,29 @@ describe("cross-tenant: the hold follows the selected membership", () => {
 });
 
 describe("accounts outside the scope", () => {
-  it("a platform administrator who is also an owner without a factor is not held by this gate", async () => {
+  it("a platform administrator who is also an owner without a factor is held at that vendor too (MINOR-1)", async () => {
     enforce("true");
     const vendor = await createVendor("platform");
     const admin = await createUser("platform-admin", { platformRole: "platform_admin" });
     await addMember(vendor.id, admin.id, "owner");
     await signIn(admin.id, vendor.id);
     const auth = await getCurrentAuth();
-    expect(auth?.mfaEnrollmentRequired).toBe(false);
-    expect(auth?.vendor?.id).toBe(vendor.id);
+    expect(auth?.mfaEnrollmentRequired).toBe(true);
+    expect(auth?.vendor).toBeNull();
+    expect(auth?.isPlatformAdmin).toBe(true);
+    await expect(requireVendorContext("/orders")).rejects.toThrow(`redirect:${GATE}&next=%2Forders`);
+    // Setup stays reachable and is where a platform administrator manages its factor.
+    await expect(requireAuth()).resolves.toMatchObject({ mfaEnrollmentRequired: true });
+    await expect(startMfaEnrollment(new FormData())).resolves.toEqual({ destination: "/mfa/setup", updated: "mfa_started" });
+  });
+
+  it("a platform administrator with a factor keeps the vendor context", async () => {
+    enforce("true");
+    const vendor = await createVendor("platform-enrolled");
+    const admin = await createUser("platform-admin", { platformRole: "platform_admin", factor: true });
+    await addMember(vendor.id, admin.id, "owner");
+    await signIn(admin.id, vendor.id, new Date());
+    await expect(requireVendorContext()).resolves.toMatchObject({ vendor: { id: vendor.id } });
   });
 
   it("a member of a suspended vendor still lands on the suspended page", async () => {
@@ -361,5 +382,76 @@ describe("enrolment itself is never held", () => {
     await addMember(vendor.id, owner.id, "owner");
     await signIn(owner.id, vendor.id, null);
     await expect(requireVendorContext("/orders")).rejects.toThrow("redirect:/mfa/verify?next=%2Forders");
+  });
+});
+
+describe("switching vendor from the enrolment gate (MINOR-2)", () => {
+  async function dualAccount() {
+    const vendorA = await createVendor("held");
+    const vendorB = await createVendor("admin");
+    const vendorC = await createVendor("accountant");
+    for (const vendor of [vendorB, vendorC]) await addMember(vendor.id, (await createUser("founder", { factor: true })).id, "owner");
+    const user = await createUser("dual");
+    await addMember(vendorA.id, user.id, "owner");
+    await addMember(vendorB.id, user.id, "admin");
+    await addMember(vendorC.id, user.id, "accountant");
+    const session = await signIn(user.id, vendorA.id);
+    return { vendorA, vendorB, vendorC, user, session };
+  }
+
+  function switchForm(vendorId: string) {
+    const form = new FormData();
+    form.set("vendorId", vendorId);
+    return form;
+  }
+
+  it("moves this session to a vendor where the account is not held and records the switch there", async () => {
+    enforce("true");
+    const { vendorB, user, session } = await dualAccount();
+    await expect(switchFromMfaEnrollmentGateAction(switchForm(vendorB.id))).rejects.toThrow("redirect:/dashboard");
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: session.id } })).vendorId).toBe(vendorB.id);
+    await expect(requireVendorContext()).resolves.toMatchObject({ vendor: { id: vendorB.id } });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { actorId: user.id, action: "session_vendor_switched" } });
+    expect(audit.vendorId).toBe(vendorB.id);
+    expect(audit.before).toEqual({ from: "mfa_enrollment_required" });
+  });
+
+  it("refuses a target where the account would be held too, re-checked in the transaction", async () => {
+    enforce("true");
+    const { vendorA, vendorC, session } = await dualAccount();
+    await expect(switchFromMfaEnrollmentGateAction(switchForm(vendorC.id))).rejects.toThrow(`redirect:${GATE}`);
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: session.id } })).vendorId).toBe(vendorA.id);
+  });
+
+  it("refuses a vendor the user does not belong to (another tenant)", async () => {
+    enforce("true");
+    const { vendorA, session } = await dualAccount();
+    const foreign = await createVendor("foreign");
+    await addMember(foreign.id, (await createUser("foreign-owner", { factor: true })).id, "owner");
+    await expect(switchFromMfaEnrollmentGateAction(switchForm(foreign.id))).rejects.toThrow(`redirect:${GATE}`);
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: session.id } })).vendorId).toBe(vendorA.id);
+    expect(await db.auditLog.count({ where: { vendorId: foreign.id, action: "session_vendor_switched" } })).toBe(0);
+  });
+
+  it("refuses a suspended vendor and a deactivated membership", async () => {
+    enforce("true");
+    const { vendorA, user, session } = await dualAccount();
+    const suspended = await createVendor("suspended-target", { suspended: true });
+    await addMember(suspended.id, user.id, "admin");
+    const left = await createVendor("left");
+    await db.vendorMember.create({ data: { vendorId: left.id, userId: user.id, role: "admin", status: "inactive", deactivatedAt: new Date() } });
+    for (const target of [suspended.id, left.id]) {
+      await expect(switchFromMfaEnrollmentGateAction(switchForm(target))).rejects.toThrow(`redirect:${GATE}`);
+    }
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: session.id } })).vendorId).toBe(vendorA.id);
+  });
+
+  it("is not a general vendor switcher: an account that is not held goes home", async () => {
+    enforce("true");
+    const { vendorB, session } = await dualAccount();
+    enforce("false");
+    await expect(switchFromMfaEnrollmentGateAction(switchForm(vendorB.id))).rejects.toThrow("redirect:/dashboard");
+    // Redirected before any switch: the session keeps its vendor.
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: session.id } })).vendorId).not.toBe(vendorB.id);
   });
 });

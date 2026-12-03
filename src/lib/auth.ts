@@ -133,7 +133,6 @@ function vendorContext(selected: ChosenMembership) {
 function mfaEnrollmentHold(user: UserWithMemberships, context: ReturnType<typeof vendorContext>) {
   if (!context.member) return null;
   const required = mfaEnrollmentRequiredFor({
-    isPlatformAdmin: isPlatformAdmin(user),
     hasFactor: Boolean(user.mfaFactor),
     role: context.member.role,
   });
@@ -142,7 +141,10 @@ function mfaEnrollmentHold(user: UserWithMemberships, context: ReturnType<typeof
 
 /**
  * Where a held member goes back to after enrolment: the caller's own path,
- * else the page the request was for (set by src/proxy.ts), else none.
+ * else the page the request was for, else none. The header is trustworthy
+ * only inside the proxy matcher (src/proxy.ts overwrites it there); `/api/*`
+ * is outside it, so API routes pass their own `nextPath`. Either value is
+ * still checked by mfaEnrollmentReturnPath.
  */
 async function mfaEnrollmentGateFor(nextPath?: string) {
   const explicit = mfaEnrollmentReturnPath(nextPath);

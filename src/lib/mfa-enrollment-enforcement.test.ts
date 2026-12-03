@@ -39,18 +39,19 @@ describe("parseMfaEnrollmentEnforced", () => {
 
 describe("mfaEnrollmentRequiredFor", () => {
   it.each(["owner", "accountant"])("holds %s without a factor only while enforced", (role) => {
-    expect(mfaEnrollmentRequiredFor({ isPlatformAdmin: false, hasFactor: false, role }, on)).toBe(true);
-    expect(mfaEnrollmentRequiredFor({ isPlatformAdmin: false, hasFactor: false, role }, off)).toBe(false);
-    expect(mfaEnrollmentRequiredFor({ isPlatformAdmin: false, hasFactor: true, role }, on)).toBe(false);
+    expect(mfaEnrollmentRequiredFor({ hasFactor: false, role }, on)).toBe(true);
+    expect(mfaEnrollmentRequiredFor({ hasFactor: false, role }, off)).toBe(false);
+    expect(mfaEnrollmentRequiredFor({ hasFactor: true, role }, on)).toBe(false);
   });
 
   it.each(["admin", "support", "partner", "viewer", "legacy_role", null, undefined])("never holds %j", (role) => {
     expect(isMfaEnrollmentEnforcedRole(role)).toBe(false);
-    expect(mfaEnrollmentRequiredFor({ isPlatformAdmin: false, hasFactor: false, role }, on)).toBe(false);
+    expect(mfaEnrollmentRequiredFor({ hasFactor: false, role }, on)).toBe(false);
   });
 
-  it("never holds a platform administrator (requireFinanceAdmin has its own rule)", () => {
-    expect(mfaEnrollmentRequiredFor({ isPlatformAdmin: true, hasFactor: false, role: "owner" }, on)).toBe(false);
+  it("has no platform administrator exception (review MINOR-1): only the factor and the role decide", () => {
+    expect(mfaEnrollmentRequiredFor.length).toBe(1);
+    expect(mfaEnrollmentRequiredFor({ hasFactor: false, role: "owner" }, on)).toBe(true);
   });
 });
 
