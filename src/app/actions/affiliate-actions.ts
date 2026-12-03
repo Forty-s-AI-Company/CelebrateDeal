@@ -3,7 +3,8 @@
 import { Prisma } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireFinanceAdmin, requireVendorManager } from "@/lib/auth";
+import { requireVendorManager } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { appendCommissionLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
@@ -52,7 +53,7 @@ export async function upsertAffiliateAction(formData: FormData) {
 
 export async function voidAffiliateCommissionAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/dashboard");
   const id = text(formData, "id");
   const reason = text(formData, "reason") || null;
   const commission = await getDb().affiliateCommission.findUnique({ where: { id } });

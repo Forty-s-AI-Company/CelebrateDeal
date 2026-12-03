@@ -5,7 +5,8 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 
-import { requireFinanceAdmin, requireVendorManagerMember, requireVendorSupportMember } from "@/lib/auth";
+import { requireVendorManagerMember, requireVendorSupportMember } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import {
   addSupportCaseNote,
   addSupportCaseCustomerReply,
@@ -299,7 +300,7 @@ export async function reviewSupportRefundHandoffAction(formData: FormData) {
     }
     return result.data;
   });
-  const { user } = await requireFinanceAdmin();
+  const { user } = await requireFinanceAdminStepUp(adminHandoffPath(handoffId.data));
   try {
     const handoff = await serializable((tx) => reviewSupportRefundHandoff(tx, {
       handoffId: handoffId.data,

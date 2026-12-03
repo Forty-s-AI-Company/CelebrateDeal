@@ -72,7 +72,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   testRuntime.commission.status = "pending";
   testRuntime.db.affiliateCommission.findUnique.mockResolvedValue(testRuntime.commission);
-  testRuntime.requireFinanceAdmin.mockResolvedValue({ member: testRuntime.member });
+  testRuntime.requireFinanceAdmin.mockResolvedValue({ member: testRuntime.member, user: { id: "finance-admin", mfaFactor: { id: "factor-finance-admin" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   testRuntime.commissionLedgerBalance.mockResolvedValue(500);
   testRuntime.appendCommissionLedgerEntry.mockResolvedValue({ id: "ledger-reversal-1" });
   testRuntime.tx.affiliateCommission.updateMany.mockResolvedValue({ count: 1 });

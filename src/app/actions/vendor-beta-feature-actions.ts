@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { writeAuditLog } from "@/lib/audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
@@ -23,7 +23,7 @@ const VENDOR_ID = /^[A-Za-z0-9_-]{1,191}$/u;
  */
 export async function updateVendorBetaFeatureGrantsAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { user } = await requireFinanceAdmin();
+  const { user } = await requireFinanceAdminStepUp(ADMIN_PATH);
   const vendorId = String(formData.get("vendorId") ?? "").trim();
   if (!VENDOR_ID.test(vendorId)) redirect(`${ADMIN_PATH}?error=invalid`);
   const requested = formData.getAll("grants").map(String);

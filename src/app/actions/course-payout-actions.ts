@@ -10,7 +10,7 @@ import {
 } from "@/lib/course-commission-accounting";
 import { CoursePayoutMutationConflict } from "@/lib/course-payout-accounting";
 import { auditSnapshot } from "@/lib/audit";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { monthRange } from "@/lib/billing";
 
 function text(formData: FormData, key: string) {
@@ -20,7 +20,7 @@ function text(formData: FormData, key: string) {
 
 export async function recordCoursePayoutOutcomeAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/course-payouts");
   const id = text(formData, "id");
   const status = text(formData, "status");
   const reference = text(formData, "outcomeReference");

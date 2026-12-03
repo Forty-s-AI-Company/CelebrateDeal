@@ -75,7 +75,7 @@ const transaction = {
 beforeEach(() => {
   vi.clearAllMocks();
   formStatus.pending = false;
-  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin", role: "finance" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin", role: "finance" }, user: { id: "finance-admin", mfaFactor: { id: "factor-finance-admin" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.findUnique.mockResolvedValue(transaction);
   mocks.getPaymentProvider.mockReturnValue({ queryPayment: vi.fn() });
   mocks.redirect.mockImplementation((url: string) => { throw new Error(`redirect:${url}`); });
@@ -402,5 +402,59 @@ describe("/admin/billing/refund-reconciliation/[id] route", () => {
     missing.set("id", transaction.id);
     await expect(release(missing)).rejects.toThrow("redirect:/admin/billing/refund-reconciliation/transaction-1?status=error");
     expect(providerQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe("/admin/billing/refund-reconciliation/[id] finance step-up (A9-a)", () => {
+  const staleAdmin = () => ({
+    member: { id: "finance-admin", role: "finance" },
+    user: { id: "finance-admin", mfaFactor: { id: "factor-finance-admin" } },
+    session: { mfaVerifiedAt: new Date(Date.now() - 16 * 60_000) },
+  });
+  const verify = `redirect:/mfa/verify?reason=step_up&next=${encodeURIComponent(`/admin/billing/refund-reconciliation/${transaction.id}`)}`;
+
+  it("still renders the read-only page for an admin whose step-up is stale", async () => {
+    mocks.requireFinanceAdmin.mockResolvedValue(staleAdmin());
+    const html = renderToStaticMarkup(await AdminBillingRefundReconciliationPage({ params: Promise.resolve({ id: transaction.id }) }));
+    expect(html).toContain("PayUni 退款終態對帳");
+    expect(mocks.redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["reconcile", 0, { id: transaction.id }],
+    ["release hold", 1, { id: transaction.id, refundRecordId: "refund-1" }],
+  ])("%s redirects to /mfa/verify back to this page and never queries PayUni or writes", async (_label, index, fields) => {
+    const actions = findFormActions(await AdminBillingRefundReconciliationPage({ params: Promise.resolve({ id: transaction.id }) }));
+    expect(actions).toHaveLength(2);
+    const action = actions[index]!;
+    const providerQuery = vi.fn();
+    mocks.getPaymentProvider.mockReturnValue({ queryPayment: providerQuery });
+    mocks.findUnique.mockClear();
+    mocks.getPaymentProvider.mockClear();
+    mocks.requireFinanceAdmin.mockResolvedValue(staleAdmin());
+
+    const formData = new FormData();
+    for (const [key, value] of Object.entries(fields)) formData.set(key, value);
+    await expect(action(formData)).rejects.toThrow(verify);
+    expect(mocks.findUnique).not.toHaveBeenCalled();
+    expect(mocks.getPaymentProvider).not.toHaveBeenCalled();
+    expect(providerQuery).not.toHaveBeenCalled();
+    expect(mocks.reconcilePayUniRefund).not.toHaveBeenCalled();
+    expect(mocks.recordPayUniRefundHoldCheck).not.toHaveBeenCalled();
+    expect(mocks.resetPayUniRefundHoldChecks).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it("stops a non-platform user at the finance-admin guard before any lookup", async () => {
+    const actions = findFormActions(await AdminBillingRefundReconciliationPage({ params: Promise.resolve({ id: transaction.id }) }));
+    expect(actions).toHaveLength(2);
+    mocks.findUnique.mockClear();
+    mocks.requireFinanceAdmin.mockRejectedValue(new Error("redirect:/dashboard"));
+    const formData = new FormData();
+    formData.set("id", transaction.id);
+    formData.set("refundRecordId", "refund-1");
+    for (const action of actions) await expect(action(formData)).rejects.toThrow("redirect:/dashboard");
+    expect(mocks.findUnique).not.toHaveBeenCalled();
+    expect(mocks.recordPayUniRefundHoldCheck).not.toHaveBeenCalled();
   });
 });

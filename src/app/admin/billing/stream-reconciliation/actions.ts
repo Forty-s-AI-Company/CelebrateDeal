@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import {
   importStreamUsageReconciliation,
@@ -44,7 +44,7 @@ function knownErrorCode(error: unknown) {
 
 export async function importStreamUsageReconciliationAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp(PAGE_PATH);
   const provider = text(formData, "provider").toUpperCase();
   const sourceReference = text(formData, "sourceReference");
 
@@ -75,7 +75,7 @@ export async function importStreamUsageReconciliationAction(formData: FormData) 
 
 export async function resolveStreamUsageReconciliationAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp(PAGE_PATH);
   const resolution = text(formData, "resolution");
 
   try {

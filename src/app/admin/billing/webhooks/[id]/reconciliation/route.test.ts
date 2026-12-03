@@ -21,7 +21,7 @@ const event = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.findUnique.mockResolvedValue(event);
   mocks.reconcileWebhookEvent.mockResolvedValue([
     { key: "transaction_amount", label: "Amount", status: "pass", expected: "1000", actual: "1000" },
