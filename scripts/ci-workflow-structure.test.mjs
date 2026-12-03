@@ -428,11 +428,33 @@ test("every run step keeps its frozen command, env and shell", () => {
   for (const name of requiredGateSteps) assert.ok(name in expectedRunSteps, name);
 });
 
+const playwrightUploadStepName = "Upload Playwright failure output";
+
+test("release browser gate uploads only Playwright output on failure, pinned and short-lived", () => {
+  const steps = workflow.jobs["release-browser"].steps;
+  const gateIndex = steps.findIndex((step) => step.name === "Release browser gates");
+  const upload = steps[gateIndex + 1];
+  assert.equal(upload.name, playwrightUploadStepName);
+  assert.match(upload.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/u);
+  assert.equal(upload.with.path, "test-results/");
+  assert.equal(upload.with["retention-days"], 7);
+  assert.equal(upload.env, undefined);
+  assert.equal(upload.run, undefined);
+  assert.equal(steps.filter((step) => step.name === playwrightUploadStepName).length, 1);
+});
+
 test("no gate job or step can be skipped or allowed to fail; only quality uses if: always()", () => {
   for (const [id, job] of gateJobs) {
     assert.equal(job.if, undefined, id);
     assert.equal(job["continue-on-error"], undefined, id);
     for (const step of [...job.steps, ...expandedSteps(job)]) {
+      // The one allowed condition: upload Playwright's own output when the release browser gate fails.
+      if (step.name === playwrightUploadStepName) {
+        assert.equal(id, "release-browser");
+        assert.equal(step.if, "${{ failure() }}");
+        assert.equal(step["continue-on-error"], undefined);
+        continue;
+      }
       assert.equal(step.if, undefined, `${id}: ${step.name}`);
       assert.equal(step["continue-on-error"], undefined, `${id}: ${step.name}`);
     }

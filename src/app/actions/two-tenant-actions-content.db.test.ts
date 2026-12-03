@@ -737,6 +737,8 @@ const ownRows: Row[] = [
     name: "workspace: publish own ready sales project",
     run: async (f) => {
       await db.salesProjectProduct.create({ data: { vendorId: f.a.vendor.id, projectId: f.a.projectId, productId: f.a.productId } });
+      // A ready project needs a live an audience can open: scheduled, with a playable video of the same vendor.
+      await db.live.update({ where: { id: f.a.liveId }, data: { status: "scheduled", videoId: content.a.videoId } });
       await db.paymentMethodReference.create({
         data: { vendorId: f.a.vendor.id, scopeType: "VENDOR", providerName: "demo", providerPaymentMethodRef: `pm-${randomUUID()}`, status: "verified", verifiedAt: new Date() },
       });
