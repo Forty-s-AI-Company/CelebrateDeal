@@ -6,14 +6,18 @@ name: Staging auto deploy
 # keeps Git deploys of master off (master is the production branch of both Vercel projects).
 #
 # Flow (scripts/staging-auto-deploy.mjs):
-#   preflight   BLOCKED when VERCEL_STAGING_DEPLOY_TOKEN is missing; skips a commit that is no
-#               longer master's tip (a re-run of an old run never moves the alias backwards).
-#   create-ref  refs/heads/staging-deploy/<sha8> at the exact master commit (contents: write).
-#   deploy      POST /v13/deployments for project celebrate-deal-staging with gitSource ref
+#   preflight   BLOCKED when VERCEL_STAGING_DEPLOY_TOKEN is missing. Otherwise outputs master's
+#               tip at this moment (proved on protected master); every later job uses that sha.
+#   create-ref  refs/heads/staging-deploy/<sha8> at that exact commit (contents: write).
+#   deploy      Skips when master already moved on (e.g. "Re-run failed jobs" of an old run).
+#               POST /v13/deployments for project celebrate-deal-staging with gitSource ref
 #               staging-deploy/<sha8>: always a Preview, never production. Waits for READY,
-#               proves the vercel[bot] GitHub record and protected master, then moves the alias
-#               and proves /api/health on the alias reports this commit and deployment.
+#               proves the vercel[bot] GitHub record and protected master, re-checks master's tip
+#               and that the alias's current commit is an ancestor (the alias only moves forward),
+#               then moves the alias and proves /api/health on the alias reports this deployment.
 #   prune       keeps the newest 10 staging-deploy/* branches (contents: write).
+#
+# The token lives only in the dedicated `staging-auto-deploy` environment (branch policy: master).
 #
 # Migrations: the staging build command (vercel.staging.json) applies pending forward migrations
 # to the staging database before it builds, so the alias only moves after they ran.
@@ -39,10 +43,10 @@ jobs:
     permissions:
       contents: read
     environment:
-      name: Preview – celebrate-deal-staging
+      name: staging-auto-deploy
       deployment: false
     outputs:
-      proceed: ${{ steps.preflight.outputs.proceed }}
+      sha: ${{ steps.preflight.outputs.sha }}
     steps:
       - name: Checkout protected deploy script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,7 +63,7 @@ jobs:
         run: node --test scripts/staging-auto-deploy.test.mjs
 
       # Only whether the secret exists reaches this step, never its value.
-      - name: Check deploy token and that this commit is master's tip
+      - name: Check deploy token and pick master's current tip
         id: preflight
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -69,7 +73,7 @@ jobs:
 
   create-ref:
     needs: preflight
-    if: ${{ needs.preflight.outputs.proceed == 'true' }}
+    if: ${{ needs.preflight.outputs.sha != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -89,7 +93,7 @@ jobs:
       - name: Create staging-deploy branch at the exact master commit
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
         run: node scripts/staging-auto-deploy.mjs create-ref
 
   deploy:
@@ -100,7 +104,7 @@ jobs:
       contents: read
       deployments: read
     environment:
-      name: Preview – celebrate-deal-staging
+      name: staging-auto-deploy
       deployment: false
     steps:
       - name: Checkout protected deploy script
@@ -114,10 +118,10 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      - name: Deploy staging Preview, verify lineage, then move the fixed alias
+      - name: Deploy staging Preview, verify lineage, then move the fixed alias forward
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
           VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
         run: node scripts/staging-auto-deploy.mjs deploy
 
@@ -143,5 +147,5 @@ jobs:
       - name: Keep only the newest staging-deploy branches
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
         run: node scripts/staging-auto-deploy.mjs prune

@@ -21,8 +21,10 @@ import {
 //
 // Production can never be the target: the request is built from fixed constants, re-checked by
 // assertStagingOnlyDeploymentRequest before it is sent, and every Vercel answer is re-checked by
-// assertStagingDeployment before it is polled or aliased. Output is fixed codes, the deployment id
-// and its host; no token and no raw provider response is ever printed.
+// assertStagingDeployment before it is polled or aliased (a deployment that fails that check is
+// cancelled). The alias only ever moves forward: the deploy is skipped when master has moved on,
+// and the alias is left alone unless its current commit is an ancestor of (or equal to) this one.
+// Output is fixed codes, the deployment id and its host; no token and no raw provider response.
 
 export const GITHUB_REPOSITORY = "Forty-s-AI-Company/CelebrateDeal";
 export const GITHUB_REPOSITORY_ID = 1293210288;
@@ -33,6 +35,7 @@ export const VERCEL_STAGING_PROJECT_ID = "prj_3d4ib8cXrF3f3HsqdSwfabpBWvZn";
 export const VERCEL_PRODUCTION_PROJECT = "celebrate-deal";
 export const DEPLOY_REF_PREFIX = "staging-deploy/";
 export const DEPLOY_TOKEN_SECRET = "VERCEL_STAGING_DEPLOY_TOKEN";
+export const DEPLOY_ENVIRONMENT = "staging-auto-deploy";
 // Branches kept after a run: the newest by master history. Older ones are deleted; their Vercel
 // deployments and GitHub deployment records stay, since both are keyed by sha, not by branch.
 export const KEEP_DEPLOY_REFS = 10;
@@ -50,9 +53,15 @@ const VERCEL_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u;
 const FORBIDDEN_ARGS = /^--(?:prod|production|target)(?:=.*)?$/u;
 const REQUEST_KEYS = ["gitSource", "name", "project"];
 const GIT_SOURCE_KEYS = ["ref", "repoId", "sha", "type"];
+const COMMANDS = new Set(["preflight", "create-ref", "deploy", "prune"]);
+// A Vercel answer that fails one of these checks is cancelled before anything else happens.
+const CANCEL_ON = /^(?:STAGING_DEPLOY_GUARD_|STAGING_DEPLOY_RESPONSE_INVALID$|STAGING_DEPLOY_SOURCE_MISMATCH$)/u;
 
 const READY_POLL_MS = 15_000;
 const READY_TIMEOUT_MS = 40 * 60_000;
+const VERCEL_READ_TIMEOUT_MS = 2 * 60_000;
+const RETRY_BASE_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
 const LINEAGE_POLL_MS = 15_000;
 const LINEAGE_TIMEOUT_MS = 5 * 60_000;
 const ATTESTATION_POLL_MS = 10_000;
@@ -71,24 +80,30 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sortedKeys = (value) => Object.keys(value ?? {}).sort();
 const sameKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value)
   && JSON.stringify(sortedKeys(value)) === JSON.stringify([...keys].sort());
+const fixedCode = (error) => String(error?.code ?? error?.message ?? "").replace(/[^A-Z0-9_]/gu, "");
 
 export function stagingDeployRef(sha) {
   if (typeof sha !== "string" || !SAFE_SHA.test(sha)) fail("STAGING_DEPLOY_SHA_INVALID");
   return `${DEPLOY_REF_PREFIX}${sha.slice(0, 8)}`;
 }
 
+/** The CLI takes exactly one known command; production flags and any other argument are refused. */
+export function assertCommandLine(args) {
+  const list = Array.isArray(args) ? args.map(String) : [];
+  if (list.some((arg) => FORBIDDEN_ARGS.test(arg))) fail("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG");
+  if (list.length !== 1 || !COMMANDS.has(list[0])) fail("STAGING_DEPLOY_COMMAND_INVALID");
+  return list[0];
+}
+
 /** Refuses anything other than a Preview of the staging project from a staging-deploy/* branch. */
-export function assertStagingOnlyDeploymentRequest({ url, body, argv = [] } = {}) {
-  for (const arg of argv) {
-    if (FORBIDDEN_ARGS.test(String(arg))) fail("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG");
-  }
+export function assertStagingOnlyDeploymentRequest({ url, body } = {}) {
   if (url !== VERCEL_CREATE_DEPLOYMENT_URL) fail("STAGING_DEPLOY_GUARD_URL");
   if (body === null || typeof body !== "object" || Array.isArray(body)) fail("STAGING_DEPLOY_GUARD_BODY");
   if (Object.hasOwn(body, "target")) {
     fail(body.target === "production" ? "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET" : "STAGING_DEPLOY_GUARD_TARGET");
   }
   if (body.name === VERCEL_PRODUCTION_PROJECT || body.project === VERCEL_PRODUCTION_PROJECT) fail("STAGING_DEPLOY_GUARD_PRODUCTION_PROJECT");
-  if (body.name !== VERCEL_STAGING_PROJECT || body.project !== VERCEL_STAGING_PROJECT) fail("STAGING_DEPLOY_GUARD_PROJECT");
+  if (body.name !== VERCEL_STAGING_PROJECT || body.project !== VERCEL_STAGING_PROJECT_ID) fail("STAGING_DEPLOY_GUARD_PROJECT");
   if (!sameKeys(body, REQUEST_KEYS)) fail("STAGING_DEPLOY_GUARD_BODY");
   const source = body.gitSource;
   if (!sameKeys(source, GIT_SOURCE_KEYS)) fail("STAGING_DEPLOY_GUARD_GIT_SOURCE");
@@ -98,14 +113,14 @@ export function assertStagingOnlyDeploymentRequest({ url, body, argv = [] } = {}
   return true;
 }
 
-export function buildStagingDeploymentRequest(sha, argv = []) {
+export function buildStagingDeploymentRequest(sha) {
   const url = VERCEL_CREATE_DEPLOYMENT_URL;
   const body = {
     name: VERCEL_STAGING_PROJECT,
-    project: VERCEL_STAGING_PROJECT,
+    project: VERCEL_STAGING_PROJECT_ID,
     gitSource: { type: "github", repoId: GITHUB_REPOSITORY_ID, ref: stagingDeployRef(sha), sha },
   };
-  assertStagingOnlyDeploymentRequest({ url, body, argv });
+  assertStagingOnlyDeploymentRequest({ url, body });
   return { url, body };
 }
 
@@ -120,8 +135,9 @@ export function assertStagingDeployment(deployment, sha) {
   if (projectId !== VERCEL_STAGING_PROJECT_ID) fail("STAGING_DEPLOY_GUARD_PROJECT");
   if (deployment.project?.name !== undefined && deployment.project.name !== VERCEL_STAGING_PROJECT) fail("STAGING_DEPLOY_GUARD_PROJECT");
   if (!STAGING_PREVIEW_HOST.test(String(deployment.url ?? ""))) fail("STAGING_DEPLOY_RESPONSE_INVALID");
-  const commitSha = deployment.meta?.githubCommitSha ?? deployment.gitSource?.sha;
-  if (commitSha !== undefined && commitSha !== sha) fail("STAGING_DEPLOY_SOURCE_MISMATCH");
+  const commitShas = [deployment.meta?.githubCommitSha, deployment.gitSource?.sha].filter((value) => value !== undefined);
+  if (commitShas.length === 0) fail("STAGING_DEPLOY_SOURCE_MISMATCH");
+  if (commitShas.some((value) => value !== sha)) fail("STAGING_DEPLOY_SOURCE_MISMATCH");
   const commitRef = deployment.meta?.githubCommitRef ?? deployment.gitSource?.ref;
   if (commitRef !== undefined && commitRef !== stagingDeployRef(sha)) fail("STAGING_DEPLOY_GUARD_REF");
   return { id: deployment.id, host: deployment.url };
@@ -149,6 +165,32 @@ function requireToken(value, code) {
   return value;
 }
 
+const transientStatus = (status) => status === 429 || status >= 500;
+
+/**
+ * Idempotent Vercel reads only: retries 429, 5xx and network/timeout exceptions with doubling
+ * backoff until `deadline`. Returns the last response (which may still be 429/5xx) or throws
+ * `exceptionCode` when the last attempt itself threw.
+ */
+async function vercelReadWithRetry(url, token, { fetchImpl, sleep, now, deadline, exceptionCode }) {
+  let delay = RETRY_BASE_MS;
+  while (true) {
+    let response = null;
+    try {
+      response = await fetchImpl(url, { headers: vercelHeaders(token), redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    } catch {
+      response = null;
+    }
+    if (response && !transientStatus(response.status)) return response;
+    if (now() + delay > deadline) {
+      if (response) return response;
+      fail(exceptionCode);
+    }
+    await sleep(delay);
+    delay = Math.min(delay * 2, RETRY_MAX_MS);
+  }
+}
+
 async function readMasterHead(token, fetchImpl) {
   const response = await fetchImpl(`${GITHUB_API_ORIGIN}/repos/${GITHUB_REPOSITORY}/git/ref/heads/master`, {
     headers: githubHeaders(token), redirect: "manual", signal: AbortSignal.timeout(15_000),
@@ -171,17 +213,20 @@ async function readDeployRef(token, ref, fetchImpl) {
 }
 
 /**
- * Stops with BLOCKED when the deploy token secret is missing, and skips (success, no deploy) when
- * this commit is no longer master's tip: a newer push has its own run, and a re-run of an old run
- * must not move the alias backwards.
+ * Stops with BLOCKED when the deploy token secret is missing. Otherwise picks master's tip at this
+ * moment (not necessarily the pushed commit: when master already moved on, the newest commit is
+ * deployed) and proves it is on protected master. Later jobs deploy exactly that sha.
  */
 export async function runPreflight(env, { fetchImpl = fetch } = {}) {
-  const sha = env.SOURCE_SHA;
-  const ref = stagingDeployRef(sha);
   if (env.HAS_DEPLOY_TOKEN !== "true") fail("BLOCKED_DEPLOY_TOKEN_MISSING");
-  const head = await readMasterHead(requireToken(env.GITHUB_TOKEN, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING"), fetchImpl);
-  if (head !== sha) return { proceed: false, reason: "SUPERSEDED_BY_NEWER_MASTER", sha, ref };
-  return { proceed: true, reason: "READY", sha, ref };
+  const token = requireToken(env.GITHUB_TOKEN, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING");
+  const head = await readMasterHead(token, fetchImpl);
+  try {
+    await verifyShaOnProtectedMaster(head, token, fetchImpl);
+  } catch (error) {
+    fail("STAGING_DEPLOY_NOT_ON_PROTECTED_MASTER", fixedCode(error));
+  }
+  return { sha: head, ref: stagingDeployRef(head), advanced: head !== env.SOURCE_SHA };
 }
 
 /** Creates refs/heads/staging-deploy/<sha8> at the exact sha; an existing ref must already match. */
@@ -206,38 +251,63 @@ export async function runCreateRef(env, { fetchImpl = fetch } = {}) {
 
 async function pollUntil(task, { timeoutMs, intervalMs, sleep, now }) {
   const deadline = now() + timeoutMs;
-  let lastError = null;
   while (true) {
     try {
       return await task();
     } catch (error) {
-      if (error instanceof StagingDeployError && !error.retry) throw error;
-      lastError = error;
+      if (now() + intervalMs > deadline) throw error;
     }
-    if (now() + intervalMs > deadline) return Promise.reject(lastError);
     await sleep(intervalMs);
   }
 }
 
-async function createDeployment(token, sha, argv, fetchImpl) {
-  const { url, body } = buildStagingDeploymentRequest(sha, argv);
+/** Best effort; a failed cancel is reported as a fixed code next to the original refusal. */
+async function cancelDeployment(token, id, fetchImpl) {
+  if (!DEPLOYMENT_ID.test(String(id ?? ""))) return "cancel=SKIPPED_NO_ID";
+  try {
+    const response = await fetchImpl(`${VERCEL_API_ORIGIN}/v12/deployments/${id}/cancel?slug=${VERCEL_SCOPE}`, {
+      method: "PATCH", headers: vercelHeaders(token), redirect: "manual", signal: AbortSignal.timeout(15_000),
+    });
+    return response.status === 200 ? "cancel=OK" : `cancel=FAILED status=${response.status}`;
+  } catch {
+    return "cancel=FAILED_EXCEPTION";
+  }
+}
+
+async function guardedOrCancel(token, candidateId, check, fetchImpl) {
+  try {
+    return check();
+  } catch (error) {
+    if (error instanceof StagingDeployError && CANCEL_ON.test(error.code)) {
+      const cancelled = await cancelDeployment(token, candidateId, fetchImpl);
+      fail(error.code, [error.detail, cancelled].filter(Boolean).join(" "));
+    }
+    throw error;
+  }
+}
+
+async function createDeployment(token, sha, fetchImpl) {
+  const { url, body } = buildStagingDeploymentRequest(sha);
   const response = await fetchImpl(url, {
     method: "POST", headers: vercelHeaders(token), body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(30_000),
   });
   if (response.status !== 200 && response.status !== 201) fail("VERCEL_DEPLOY_CREATE_REJECTED", await vercelFailureDetail(response));
-  return assertStagingDeployment(await response.json(), sha);
+  const deployment = await response.json();
+  return guardedOrCancel(token, deployment?.id, () => assertStagingDeployment(deployment, sha), fetchImpl);
 }
 
 async function waitForReady(token, sha, created, { fetchImpl, sleep, now }) {
   const deadline = now() + READY_TIMEOUT_MS;
+  const url = `${VERCEL_API_ORIGIN}/v13/deployments/${created.id}?slug=${VERCEL_SCOPE}`;
   while (true) {
-    const response = await fetchImpl(`${VERCEL_API_ORIGIN}/v13/deployments/${created.id}?slug=${VERCEL_SCOPE}`, {
-      headers: vercelHeaders(token), redirect: "manual", signal: AbortSignal.timeout(15_000),
-    });
+    const response = await vercelReadWithRetry(url, token, { fetchImpl, sleep, now, deadline, exceptionCode: "VERCEL_DEPLOY_READ_FAILED" });
     if (response.status !== 200) fail("VERCEL_DEPLOY_READ_FAILED", await vercelFailureDetail(response));
     const deployment = await response.json();
-    const checked = assertStagingDeployment(deployment, sha);
-    if (checked.id !== created.id || checked.host !== created.host) fail("STAGING_DEPLOY_RESPONSE_INVALID");
+    const checked = await guardedOrCancel(token, created.id, () => {
+      const result = assertStagingDeployment(deployment, sha);
+      if (result.id !== created.id || result.host !== created.host) fail("STAGING_DEPLOY_RESPONSE_INVALID");
+      return result;
+    }, fetchImpl);
     if (deployment.readyState === "READY") return checked;
     if (deployment.readyState === "ERROR" || deployment.readyState === "CANCELED") fail("VERCEL_DEPLOY_NOT_READY", `readyState=${deployment.readyState}`);
     if (now() + READY_POLL_MS > deadline) fail("VERCEL_DEPLOY_READY_TIMEOUT");
@@ -245,83 +315,129 @@ async function waitForReady(token, sha, created, { fetchImpl, sleep, now }) {
   }
 }
 
-async function assignAlias(token, deployment, fetchImpl) {
-  const response = await fetchImpl(`${VERCEL_API_ORIGIN}/v2/deployments/${deployment.id}/aliases?slug=${VERCEL_SCOPE}`, {
+async function readAliasRecord(token, deps) {
+  const response = await vercelReadWithRetry(`${VERCEL_API_ORIGIN}/v4/aliases/${STAGING_ALIAS_HOST}?slug=${VERCEL_SCOPE}`, token, {
+    ...deps, deadline: deps.now() + VERCEL_READ_TIMEOUT_MS, exceptionCode: "VERCEL_ALIAS_READ_FAILED",
+  });
+  if (response.status !== 200) fail("VERCEL_ALIAS_READ_FAILED", await vercelFailureDetail(response));
+  return response.json();
+}
+
+/**
+ * Where the alias points now, as a commit sha. Fails closed when the alias, its deployment or the
+ * deployment's commit cannot be read: without that the alias could be moved backwards.
+ */
+async function readAliasCommit(token, deps) {
+  const alias = await readAliasRecord(token, deps);
+  if (alias?.alias !== STAGING_ALIAS_HOST || alias.projectId !== VERCEL_STAGING_PROJECT_ID || alias.redirect || alias.deletedAt
+    || !DEPLOYMENT_ID.test(String(alias.deploymentId ?? ""))) fail("STAGING_ALIAS_CURRENT_UNKNOWN");
+  const response = await vercelReadWithRetry(`${VERCEL_API_ORIGIN}/v13/deployments/${alias.deploymentId}?slug=${VERCEL_SCOPE}`, token, {
+    ...deps, deadline: deps.now() + VERCEL_READ_TIMEOUT_MS, exceptionCode: "STAGING_ALIAS_CURRENT_UNKNOWN",
+  });
+  if (response.status !== 200) fail("STAGING_ALIAS_CURRENT_UNKNOWN", await vercelFailureDetail(response));
+  const deployment = await response.json();
+  const commitSha = deployment?.meta?.githubCommitSha ?? deployment?.gitSource?.sha;
+  if (!SAFE_SHA.test(String(commitSha ?? ""))) fail("STAGING_ALIAS_CURRENT_UNKNOWN");
+  return { deploymentId: alias.deploymentId, sha: commitSha };
+}
+
+/** "forward" when `sha` equals or descends from the alias's commit, "behind" when the alias is newer. */
+async function aliasDirection(currentSha, sha, githubToken, fetchImpl) {
+  if (currentSha === sha) return "forward";
+  const response = await fetchImpl(`${GITHUB_API_ORIGIN}/repos/${GITHUB_REPOSITORY}/compare/${currentSha}...${sha}`, {
+    headers: githubHeaders(githubToken), redirect: "manual", signal: AbortSignal.timeout(15_000),
+  });
+  if (response.status !== 200) fail("STAGING_ALIAS_COMPARE_FAILED", `status=${response.status}`);
+  const body = await response.json();
+  if (body?.status === "ahead" && body.merge_base_commit?.sha === currentSha) return "forward";
+  if (body?.status === "behind" && body.merge_base_commit?.sha === sha) return "behind";
+  fail("STAGING_ALIAS_NOT_ANCESTOR", `status=${String(body?.status ?? "").replace(/[^a-z]/gu, "")}`);
+}
+
+async function assignAlias(token, deployment, deps) {
+  const response = await deps.fetchImpl(`${VERCEL_API_ORIGIN}/v2/deployments/${deployment.id}/aliases?slug=${VERCEL_SCOPE}`, {
     method: "POST", headers: vercelHeaders(token), body: JSON.stringify({ alias: STAGING_ALIAS_HOST }), redirect: "manual", signal: AbortSignal.timeout(30_000),
   });
   if (response.status !== 200 && response.status !== 201) fail("VERCEL_ALIAS_ASSIGN_REJECTED", await vercelFailureDetail(response));
   const body = await response.json();
   if (body?.alias !== STAGING_ALIAS_HOST) fail("VERCEL_ALIAS_ASSIGN_INVALID");
-  const check = await fetchImpl(`${VERCEL_API_ORIGIN}/v4/aliases/${STAGING_ALIAS_HOST}?slug=${VERCEL_SCOPE}`, {
-    headers: vercelHeaders(token), redirect: "manual", signal: AbortSignal.timeout(15_000),
-  });
-  if (check.status !== 200) fail("VERCEL_ALIAS_READ_FAILED", await vercelFailureDetail(check));
-  const alias = await check.json();
+  const alias = await readAliasRecord(token, deps);
   if (alias?.alias !== STAGING_ALIAS_HOST || alias.deploymentId !== deployment.id || alias.projectId !== VERCEL_STAGING_PROJECT_ID
     || alias.redirect || alias.deletedAt) fail("VERCEL_ALIAS_BINDING_MISMATCH");
   return { alias: STAGING_ALIAS_HOST, deploymentId: deployment.id };
 }
 
-function retryable(error) {
-  // Errors from the shared lineage/attestation gates are plain Errors with fixed codes; while the
-  // record or the alias is still propagating they are retried until the poll deadline.
-  if (error instanceof StagingDeployError) error.retry = true;
-  return error;
-}
-
 /**
  * Deploy, wait for READY, prove lineage (the vercel[bot] GitHub record binds sha to the host and the
- * sha is protected master), only then move the alias, then prove the alias serves this deployment.
+ * sha is protected master), then move the alias forward only, then prove the alias serves this
+ * deployment. Returns `skipped` (nothing deployed) or `aliasSkipped` (deployed, alias untouched)
+ * when master or the alias has already moved past this sha.
  */
-export async function runDeploy(env, { fetchImpl = fetch, sleep = realSleep, now = Date.now, argv = [] } = {}) {
+export async function runDeploy(env, { fetchImpl = fetch, sleep = realSleep, now = Date.now } = {}) {
   const sha = env.SOURCE_SHA;
   const ref = stagingDeployRef(sha);
   const vercelToken = requireToken(env[DEPLOY_TOKEN_SECRET], "BLOCKED_DEPLOY_TOKEN_MISSING");
   const githubToken = requireToken(env.GITHUB_TOKEN, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING");
+  const deps = { fetchImpl, sleep, now };
+
+  // "Re-run failed jobs" reruns only this job with the old sha: once master moved on, the newer
+  // run owns the deploy and this one must not build or alias anything.
+  if (await readMasterHead(githubToken, fetchImpl) !== sha) return { sha, ref, skipped: "MASTER_ADVANCED_BEFORE_DEPLOY" };
   if (await readDeployRef(githubToken, ref, fetchImpl) !== sha) fail("STAGING_DEPLOY_REF_MISSING");
 
-  const created = await createDeployment(vercelToken, sha, argv, fetchImpl);
-  const ready = await waitForReady(vercelToken, sha, created, { fetchImpl, sleep, now });
+  const created = await createDeployment(vercelToken, sha, fetchImpl);
+  const ready = await waitForReady(vercelToken, sha, created, deps);
+  const deployed = { sha, ref, deploymentId: ready.id, deploymentHost: ready.host };
 
   const lineageSource = { GITHUB_TOKEN: githubToken, CELEBRATEDEAL_SOURCE_SHA: sha, CELEBRATEDEAL_DEPLOYMENT_HOST: ready.host };
   try {
-    await pollUntil(async () => {
-      try { return await verifyDeployment(lineageSource, fetchImpl); } catch (error) { throw retryable(error); }
-    }, { timeoutMs: LINEAGE_TIMEOUT_MS, intervalMs: LINEAGE_POLL_MS, sleep, now });
+    await pollUntil(() => verifyDeployment(lineageSource, fetchImpl), { timeoutMs: LINEAGE_TIMEOUT_MS, intervalMs: LINEAGE_POLL_MS, sleep, now });
   } catch (error) {
-    fail("STAGING_DEPLOY_LINEAGE_UNVERIFIED", String(error?.message ?? "").replace(/[^A-Z0-9_]/gu, ""));
+    fail("STAGING_DEPLOY_LINEAGE_UNVERIFIED", fixedCode(error));
   }
   try {
     await verifyShaOnProtectedMaster(sha, githubToken, fetchImpl);
   } catch (error) {
-    fail("STAGING_DEPLOY_NOT_ON_PROTECTED_MASTER", String(error?.message ?? "").replace(/[^A-Z0-9_]/gu, ""));
+    fail("STAGING_DEPLOY_NOT_ON_PROTECTED_MASTER", fixedCode(error));
   }
 
-  const alias = await assignAlias(vercelToken, ready, fetchImpl);
-  try {
-    await pollUntil(async () => {
-      try { return await verifyAliasAttestation({ sourceSha: sha, previewHost: ready.host }, fetchImpl); } catch (error) { throw retryable(error); }
-    }, { timeoutMs: ATTESTATION_TIMEOUT_MS, intervalMs: ATTESTATION_POLL_MS, sleep, now });
-  } catch (error) {
-    fail("STAGING_ALIAS_ATTESTATION_FAILED", String(error?.message ?? "").replace(/[^A-Z0-9_]/gu, ""));
+  // The build takes minutes; master may have moved on meanwhile. Re-check right before the alias.
+  if (await readMasterHead(githubToken, fetchImpl) !== sha) return { ...deployed, aliasSkipped: "MASTER_ADVANCED_BEFORE_ALIAS" };
+  const current = await readAliasCommit(vercelToken, deps);
+  if (await aliasDirection(current.sha, sha, githubToken, fetchImpl) === "behind") {
+    return { ...deployed, aliasSkipped: "ALIAS_ALREADY_NEWER", aliasCurrentDeploymentId: current.deploymentId };
   }
-  return { sha, ref, deploymentId: ready.id, deploymentHost: ready.host, alias: alias.alias };
+
+  const alias = await assignAlias(vercelToken, ready, deps);
+  try {
+    await pollUntil(() => verifyAliasAttestation({ sourceSha: sha, previewHost: ready.host }, fetchImpl), {
+      timeoutMs: ATTESTATION_TIMEOUT_MS, intervalMs: ATTESTATION_POLL_MS, sleep, now,
+    });
+  } catch (error) {
+    fail("STAGING_ALIAS_ATTESTATION_FAILED", fixedCode(error));
+  }
+  return { ...deployed, alias: alias.alias, previousAliasDeploymentId: current.deploymentId };
 }
 
-/**
- * Chooses which staging-deploy/<sha8> branches to delete: only refs this workflow creates (name is
- * the first 8 hex of the commit it points at), keeping the newest KEEP_DEPLOY_REFS by master
- * history and always the current one. Refs of any other shape are left alone.
- */
-export function selectDeployRefsToPrune(refs, recentMasterShas, currentSha, keep = KEEP_DEPLOY_REFS) {
-  const order = new Map(recentMasterShas.map((sha, index) => [sha, index]));
+/** Refs this workflow creates: the name is the first 8 hex of the commit it points at. */
+export function ownDeployRefs(refs) {
   const ours = [];
   for (const item of Array.isArray(refs) ? refs : []) {
     const match = DEPLOY_REF_FULL.exec(String(item?.ref ?? ""));
     const sha = item?.object?.sha;
     if (!match || item?.object?.type !== "commit" || !SAFE_SHA.test(String(sha ?? "")) || !sha.startsWith(match[1])) continue;
-    ours.push({ ref: item.ref, sha, rank: order.has(sha) ? order.get(sha) : Number.MAX_SAFE_INTEGER });
+    ours.push({ ref: item.ref, sha });
   }
+  return ours;
+}
+
+/**
+ * Chooses which of this workflow's staging-deploy/<sha8> branches to delete, keeping the newest
+ * KEEP_DEPLOY_REFS by master history and always the current one. Refs of any other shape are left alone.
+ */
+export function selectDeployRefsToPrune(refs, recentMasterShas, currentSha, keep = KEEP_DEPLOY_REFS) {
+  const order = new Map(recentMasterShas.map((sha, index) => [sha, index]));
+  const ours = ownDeployRefs(refs).map((item) => ({ ...item, rank: order.has(item.sha) ? order.get(item.sha) : Number.MAX_SAFE_INTEGER }));
   ours.sort((a, b) => a.rank - b.rank || a.ref.localeCompare(b.ref));
   const kept = new Set(ours.slice(0, keep).map((item) => item.ref));
   if (SAFE_SHA.test(String(currentSha ?? ""))) kept.add(`refs/heads/${stagingDeployRef(currentSha)}`);
@@ -367,7 +483,7 @@ export async function runPrune(env, { fetchImpl = fetch } = {}) {
     if (response.status !== 204 && response.status !== 422) fail("STAGING_DEPLOY_REF_DELETE_FAILED", `status=${response.status}`);
     deleted.push(ref.replace(/^refs\/heads\//u, ""));
   }
-  return { kept: refs.length - deleted.length, deleted };
+  return { kept: ownDeployRefs(refs).length - deleted.length, deleted };
 }
 
 function appendFile(file, text) {
@@ -377,28 +493,32 @@ function appendFile(file, text) {
 const BLOCKED_SUMMARY = [
   "## 測試站自動部署：BLOCKED",
   "",
-  `GitHub environment \`Preview – celebrate-deal-staging\` 沒有 \`${DEPLOY_TOKEN_SECRET}\` secret，所以這次合併沒有部署測試站，也沒有建立 \`staging-deploy/*\` 分支。`,
+  `GitHub environment \`${DEPLOY_ENVIRONMENT}\` 沒有 \`${DEPLOY_TOKEN_SECRET}\` secret，所以這次合併沒有部署測試站，也沒有建立 \`staging-deploy/*\` 分支。`,
   "",
   "owner 要做的事：",
   "1. Vercel → Account Settings → Tokens → Create，Scope 選 `a25814740s-projects`，設定到期日。",
-  `2. GitHub → Settings → Environments → \`Preview – celebrate-deal-staging\` → Add environment secret，名稱 \`${DEPLOY_TOKEN_SECRET}\`。`,
+  `2. GitHub → Settings → Environments → \`${DEPLOY_ENVIRONMENT}\` → Add environment secret，名稱 \`${DEPLOY_TOKEN_SECRET}\`。`,
   "3. Actions → Staging auto deploy → Run workflow（branch 選 master），部署目前的 master。",
   "",
 ].join("\n");
 
+const SKIP_TEXT = {
+  MASTER_ADVANCED_BEFORE_DEPLOY: "master 已經前進，這次不部署；較新的那次執行會部署最新的 master。",
+  MASTER_ADVANCED_BEFORE_ALIAS: "部署完成時 master 已經前進，固定網址不切換；較新的那次執行會切到最新的 master。",
+  ALIAS_ALREADY_NEWER: "固定網址目前指向比這次更新的 commit，不切換（alias 只往前移）。",
+};
+
 async function main() {
-  const [command, ...rest] = process.argv.slice(2);
   const env = process.env;
   try {
+    const command = assertCommandLine(process.argv.slice(2));
     if (command === "preflight") {
       const result = await runPreflight(env);
-      appendFile(env.GITHUB_OUTPUT, `proceed=${result.proceed}\n`);
-      if (!result.proceed) {
-        console.log(`::notice title=Staging deploy skipped::${result.reason}: ${result.sha} is no longer master's tip; the newer run deploys it.`);
-        appendFile(env.GITHUB_STEP_SUMMARY, `## 測試站自動部署：略過\n\n\`${result.sha}\` 已不是 master 最新 commit，由較新的那次執行負責部署。\n`);
-      } else {
-        console.log(`STAGING_DEPLOY_PREFLIGHT_OK sha=${result.sha} ref=${result.ref}`);
+      appendFile(env.GITHUB_OUTPUT, `sha=${result.sha}\n`);
+      if (result.advanced) {
+        console.log(`::notice title=Deploying newer master::${env.SOURCE_SHA} is no longer master's tip; deploying ${result.sha} instead.`);
       }
+      console.log(`STAGING_DEPLOY_PREFLIGHT_OK sha=${result.sha} ref=${result.ref}`);
       return;
     }
     if (command === "create-ref") {
@@ -407,14 +527,22 @@ async function main() {
       return;
     }
     if (command === "deploy") {
-      const result = await runDeploy(env, { argv: rest });
-      console.log(`STAGING_DEPLOY_DONE deployment=${result.deploymentId} url=https://${result.deploymentHost} alias=https://${result.alias}`);
+      const result = await runDeploy(env);
+      const skip = result.skipped ?? result.aliasSkipped;
+      if (skip) {
+        console.log(`::notice title=Staging alias not moved::${skip}`);
+        const deployedLine = result.deploymentId ? `- 部署：\`${result.deploymentId}\` https://${result.deploymentHost}（固定網址未指向它）\n` : "";
+        appendFile(env.GITHUB_STEP_SUMMARY, `## 測試站自動部署：略過切換\n\n\`${skip}\`：${SKIP_TEXT[skip]}\n\n- commit：\`${result.sha}\`\n${deployedLine}`);
+        return;
+      }
+      console.log(`STAGING_DEPLOY_DONE deployment=${result.deploymentId} url=https://${result.deploymentHost} alias=https://${result.alias} previous=${result.previousAliasDeploymentId}`);
       appendFile(env.GITHUB_STEP_SUMMARY, [
         "## 測試站自動部署：完成",
         "",
         `- commit：\`${result.sha}\`（分支 \`${result.ref}\`）`,
         `- 部署：\`${result.deploymentId}\` https://${result.deploymentHost}`,
         `- 固定網址：https://${result.alias}（已確認 /api/health 回報同一個 commit 與部署）`,
+        `- 切換前固定網址指向：\`${result.previousAliasDeploymentId}\`（需要回滾時用）`,
         "",
         "瀏覽器 smoke：",
         "```",
@@ -424,18 +552,14 @@ async function main() {
       ].join("\n"));
       return;
     }
-    if (command === "prune") {
-      const result = await runPrune(env);
-      console.log(`STAGING_DEPLOY_PRUNE_DONE deleted=${result.deleted.length} kept=${result.kept}`);
-      for (const ref of result.deleted) console.log(`deleted ${ref}`);
-      return;
-    }
-    fail("STAGING_DEPLOY_COMMAND_INVALID");
+    const result = await runPrune(env);
+    console.log(`STAGING_DEPLOY_PRUNE_DONE deleted=${result.deleted.length} kept=${result.kept}`);
+    for (const ref of result.deleted) console.log(`deleted ${ref}`);
   } catch (error) {
     const code = error instanceof StagingDeployError ? error.code : "STAGING_DEPLOY_UNEXPECTED_ERROR";
     const detail = error instanceof StagingDeployError && error.detail ? ` (${error.detail})` : "";
     if (code === "BLOCKED_DEPLOY_TOKEN_MISSING") {
-      console.log(`::error title=BLOCKED: ${DEPLOY_TOKEN_SECRET} missing::The staging deploy token secret is not set in the "Preview – celebrate-deal-staging" environment. Nothing was deployed. See the run summary and docs/launch/staging-auto-deploy.md.`);
+      console.log(`::error title=BLOCKED: ${DEPLOY_TOKEN_SECRET} missing::The staging deploy token secret is not set in the "${DEPLOY_ENVIRONMENT}" environment. Nothing was deployed. See the run summary and docs/launch/staging-auto-deploy.md.`);
       appendFile(env.GITHUB_STEP_SUMMARY, BLOCKED_SUMMARY);
     } else {
       console.log(`::error title=Staging deploy failed::${code}${detail}`);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { STAGING_ALIAS_HOST } from "./secure-staging-runner.mjs";
 import {
+  assertCommandLine,
   assertStagingDeployment,
   assertStagingOnlyDeploymentRequest,
   buildStagingDeploymentRequest,
@@ -20,8 +21,10 @@ import {
 // Builtins only: the workflow runs this file before any secret is in the environment, without npm ci.
 const SHA = "884bddebceaeff66800ab796577eec913bdb134d";
 const OTHER_SHA = "99826a2c0000000000000000000000000000beef";
+const ALIAS_OLD_SHA = "b5dfdf140000000000000000000000000000cafe";
 const HOST = "celebrate-deal-staging-lq6v8og2z-a25814740s-projects.vercel.app";
 const DEPLOYMENT_ID = "dpl_2dxEuAedqTc8hzRYLLgsSRpPvPko";
+const OLD_DEPLOYMENT_ID = "dpl_OldAliasDeployment1";
 const VERCEL_TOKEN = "vercel-test-token-value";
 const GITHUB_TOKEN = "github-test-token-value";
 
@@ -47,7 +50,7 @@ function validRequest() {
     url: VERCEL_CREATE_DEPLOYMENT_URL,
     body: {
       name: "celebrate-deal-staging",
-      project: "celebrate-deal-staging",
+      project: VERCEL_STAGING_PROJECT_ID,
       gitSource: { type: "github", repoId: GITHUB_REPOSITORY_ID, ref: "staging-deploy/884bddeb", sha: SHA },
     },
   };
@@ -62,10 +65,11 @@ test("the deploy ref is staging-deploy/<first 8 hex of the sha> and refuses anyt
   assert.throws(() => stagingDeployRef(undefined), codeOf("STAGING_DEPLOY_SHA_INVALID"));
 });
 
-test("the request is exactly the verified manual body: staging project, staging-deploy ref, no target", () => {
+test("the request is the verified manual body with the staging project id, a staging-deploy ref and no target", () => {
   const { url, body } = buildStagingDeploymentRequest(SHA);
   assert.equal(url, "https://api.vercel.com/v13/deployments?slug=a25814740s-projects");
   assert.deepEqual(body, validRequest().body);
+  assert.equal(body.project, "prj_3d4ib8cXrF3f3HsqdSwfabpBWvZn");
   assert.equal(Object.hasOwn(body, "target"), false);
 });
 
@@ -75,7 +79,8 @@ test("the guard refuses production in every form", () => {
     [(r) => { r.body.target = "preview"; }, "STAGING_DEPLOY_GUARD_TARGET"],
     [(r) => { r.body.name = "celebrate-deal"; r.body.project = "celebrate-deal"; }, "STAGING_DEPLOY_GUARD_PRODUCTION_PROJECT"],
     [(r) => { r.body.project = "celebrate-deal"; }, "STAGING_DEPLOY_GUARD_PRODUCTION_PROJECT"],
-    [(r) => { r.body.project = "something-else"; }, "STAGING_DEPLOY_GUARD_PROJECT"],
+    [(r) => { r.body.project = "celebrate-deal-staging"; }, "STAGING_DEPLOY_GUARD_PROJECT"],
+    [(r) => { r.body.project = "prj_other"; }, "STAGING_DEPLOY_GUARD_PROJECT"],
     [(r) => { r.body.gitSource.ref = "master"; }, "STAGING_DEPLOY_GUARD_REF"],
     [(r) => { r.body.gitSource.ref = "refs/heads/master"; }, "STAGING_DEPLOY_GUARD_REF"],
     [(r) => { r.body.gitSource.ref = "staging-deploy/99826a2c"; }, "STAGING_DEPLOY_GUARD_REF"],
@@ -93,15 +98,23 @@ test("the guard refuses production in every form", () => {
     mutate(request);
     assert.throws(() => assertStagingOnlyDeploymentRequest(request), codeOf(code), code);
   }
+});
+
+test("the command line takes exactly one known command and refuses production flags", () => {
+  for (const command of ["preflight", "create-ref", "deploy", "prune"]) assert.equal(assertCommandLine([command]), command);
   for (const flag of ["--prod", "--production", "--target=production", "--target"]) {
-    assert.throws(() => assertStagingOnlyDeploymentRequest({ ...validRequest(), argv: [flag] }), codeOf("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG"), flag);
-    assert.throws(() => buildStagingDeploymentRequest(SHA, [flag]), codeOf("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG"), flag);
+    assert.throws(() => assertCommandLine(["deploy", flag]), codeOf("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG"), flag);
+    assert.throws(() => assertCommandLine([flag, "deploy"]), codeOf("STAGING_DEPLOY_GUARD_PRODUCTION_FLAG"), flag);
+  }
+  for (const args of [[], ["deploy", "extra"], ["promote"], ["deploy", "deploy"]]) {
+    assert.throws(() => assertCommandLine(args), codeOf("STAGING_DEPLOY_COMMAND_INVALID"), JSON.stringify(args));
   }
 });
 
 test("a Vercel answer is accepted only for a Preview of the staging project at the exact sha", () => {
   assert.deepEqual(assertStagingDeployment(stagingDeployment(), SHA), { id: DEPLOYMENT_ID, host: HOST });
   assert.deepEqual(assertStagingDeployment(stagingDeployment({ projectId: undefined, project: { id: VERCEL_STAGING_PROJECT_ID, name: "celebrate-deal-staging" } }), SHA), { id: DEPLOYMENT_ID, host: HOST });
+  assert.deepEqual(assertStagingDeployment(stagingDeployment({ meta: undefined, gitSource: { sha: SHA } }), SHA), { id: DEPLOYMENT_ID, host: HOST });
   const refusals = [
     [{ target: "production" }, "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET"],
     [{ target: "staging" }, "STAGING_DEPLOY_GUARD_TARGET"],
@@ -112,6 +125,9 @@ test("a Vercel answer is accepted only for a Preview of the staging project at t
     [{ url: "evil.example.com" }, "STAGING_DEPLOY_RESPONSE_INVALID"],
     [{ id: "not-a-deployment" }, "STAGING_DEPLOY_RESPONSE_INVALID"],
     [{ meta: { githubCommitSha: OTHER_SHA } }, "STAGING_DEPLOY_SOURCE_MISMATCH"],
+    [{ meta: {} }, "STAGING_DEPLOY_SOURCE_MISMATCH"],
+    [{ meta: undefined }, "STAGING_DEPLOY_SOURCE_MISMATCH"],
+    [{ meta: { githubCommitSha: SHA }, gitSource: { sha: OTHER_SHA } }, "STAGING_DEPLOY_SOURCE_MISMATCH"],
     [{ meta: { githubCommitSha: SHA, githubCommitRef: "master" } }, "STAGING_DEPLOY_GUARD_REF"],
   ];
   for (const [override, code] of refusals) {
@@ -119,14 +135,27 @@ test("a Vercel answer is accepted only for a Preview of the staging project at t
   }
 });
 
-test("preflight is BLOCKED without the deploy token and skips a commit that is no longer master's tip", async () => {
-  const fetchImpl = async () => json(200, { object: { sha: SHA } });
-  await assert.rejects(runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "false", GITHUB_TOKEN }, { fetchImpl }), codeOf("BLOCKED_DEPLOY_TOKEN_MISSING"));
-  await assert.rejects(runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "", GITHUB_TOKEN }, { fetchImpl }), codeOf("BLOCKED_DEPLOY_TOKEN_MISSING"));
-  assert.deepEqual(await runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "true", GITHUB_TOKEN }, { fetchImpl }),
-    { proceed: true, reason: "READY", sha: SHA, ref: "staging-deploy/884bddeb" });
-  const newer = async () => json(200, { object: { sha: OTHER_SHA } });
-  assert.equal((await runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "true", GITHUB_TOKEN }, { fetchImpl: newer })).proceed, false);
+function preflightFetch(head, { onMaster = true } = {}) {
+  return async (url) => {
+    const target = String(url);
+    if (target.endsWith("/git/ref/heads/master")) return json(200, { object: { sha: head } });
+    if (target.endsWith(`/compare/${head}...master`)) {
+      return json(200, onMaster ? { status: "identical", merge_base_commit: { sha: head } } : { status: "diverged", merge_base_commit: { sha: OTHER_SHA } });
+    }
+    throw new Error(`unexpected ${target}`);
+  };
+}
+
+test("preflight is BLOCKED without the deploy token and otherwise picks master's current tip", async () => {
+  await assert.rejects(runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "false", GITHUB_TOKEN }, { fetchImpl: preflightFetch(SHA) }), codeOf("BLOCKED_DEPLOY_TOKEN_MISSING"));
+  await assert.rejects(runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "", GITHUB_TOKEN }, { fetchImpl: preflightFetch(SHA) }), codeOf("BLOCKED_DEPLOY_TOKEN_MISSING"));
+  assert.deepEqual(await runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "true", GITHUB_TOKEN }, { fetchImpl: preflightFetch(SHA) }),
+    { sha: SHA, ref: "staging-deploy/884bddeb", advanced: false });
+  // Master already moved on: deploy the newer tip instead of skipping.
+  assert.deepEqual(await runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "true", GITHUB_TOKEN }, { fetchImpl: preflightFetch(OTHER_SHA) }),
+    { sha: OTHER_SHA, ref: "staging-deploy/99826a2c", advanced: true });
+  await assert.rejects(runPreflight({ SOURCE_SHA: SHA, HAS_DEPLOY_TOKEN: "true", GITHUB_TOKEN }, { fetchImpl: preflightFetch(SHA, { onMaster: false }) }),
+    codeOf("STAGING_DEPLOY_NOT_ON_PROTECTED_MASTER"));
 });
 
 test("create-ref creates only refs/heads/staging-deploy/<sha8> and reuses it only at the same commit", async () => {
@@ -152,19 +181,36 @@ function vercelStatus(state = "success", host = HOST) {
 function fakeWorld(options = {}) {
   const calls = [];
   let readPolls = 0;
+  let masterReads = 0;
   let aliasAssigned = false;
+  const failures = { ...options.transient };
+  const transient = (key) => {
+    if (!failures[key]?.length) return null;
+    const next = failures[key].shift();
+    if (next === "throw") throw new TypeError("fetch failed");
+    return json(next, { error: { code: "internal_server_error" } });
+  };
+  const masterHeads = options.masterHeads ?? [SHA];
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
     const method = init.method ?? "GET";
     calls.push({ url, method, init });
     if (url.startsWith("https://api.github.com/")) {
       assert.equal(init.headers.Authorization, `Bearer ${GITHUB_TOKEN}`);
+      if (url.endsWith("/git/ref/heads/master")) {
+        const head = masterHeads[Math.min(masterReads, masterHeads.length - 1)];
+        masterReads += 1;
+        return json(200, { object: { sha: head } });
+      }
       if (url.endsWith("/git/ref/heads/staging-deploy/884bddeb")) return options.refMissing ? json(404, {}) : json(200, { object: { sha: SHA } });
       if (url.includes("/deployments?")) {
         return json(200, options.noLineage ? [] : [{ id: 77, sha: SHA, ref: SHA, environment: "Preview – celebrate-deal-staging", production_environment: false, creator: { login: "vercel[bot]", type: "Bot" } }]);
       }
       if (url.includes("/deployments/77/statuses")) return json(200, [vercelStatus()]);
-      if (url.includes(`/compare/${SHA}...master`)) return json(200, { status: "identical", merge_base_commit: { sha: SHA } });
+      if (url.endsWith(`/compare/${SHA}...master`)) return json(200, { status: "identical", merge_base_commit: { sha: SHA } });
+      if (url.endsWith(`/compare/${options.aliasSha ?? ALIAS_OLD_SHA}...${SHA}`)) {
+        return json(200, options.aliasCompare ?? { status: "ahead", merge_base_commit: { sha: options.aliasSha ?? ALIAS_OLD_SHA } });
+      }
       throw new Error(`unexpected GitHub call ${url}`);
     }
     if (url.startsWith("https://api.vercel.com/")) {
@@ -173,10 +219,18 @@ function fakeWorld(options = {}) {
         if (options.createStatus) return json(options.createStatus, { error: { code: "rate_limited", message: "secret-ish provider text" } });
         return json(200, stagingDeployment({ readyState: "QUEUED", ...options.createOverride }));
       }
+      if (url === `https://api.vercel.com/v12/deployments/${DEPLOYMENT_ID}/cancel?slug=a25814740s-projects` && method === "PATCH") {
+        return options.cancelStatus ? json(options.cancelStatus, {}) : json(200, { id: DEPLOYMENT_ID, readyState: "CANCELED" });
+      }
       if (url === `https://api.vercel.com/v13/deployments/${DEPLOYMENT_ID}?slug=a25814740s-projects`) {
+        const failure = transient("read");
+        if (failure) return failure;
         readPolls += 1;
         const state = options.finalState ?? "READY";
-        return json(200, stagingDeployment({ readyState: readPolls < 3 ? "BUILDING" : state }));
+        return json(200, stagingDeployment({ readyState: readPolls < 3 ? "BUILDING" : state, ...(readPolls >= 2 ? options.pollOverride : {}) }));
+      }
+      if (url === `https://api.vercel.com/v13/deployments/${OLD_DEPLOYMENT_ID}?slug=a25814740s-projects`) {
+        return json(200, stagingDeployment({ id: OLD_DEPLOYMENT_ID, meta: options.aliasMeta ?? { githubCommitSha: options.aliasSha ?? ALIAS_OLD_SHA } }));
       }
       if (url === `https://api.vercel.com/v2/deployments/${DEPLOYMENT_ID}/aliases?slug=a25814740s-projects` && method === "POST") {
         assert.deepEqual(JSON.parse(init.body), { alias: STAGING_ALIAS_HOST });
@@ -184,7 +238,10 @@ function fakeWorld(options = {}) {
         return json(200, { uid: "alias-uid", alias: STAGING_ALIAS_HOST, created: "2026-12-03T00:00:00.000Z" });
       }
       if (url === `https://api.vercel.com/v4/aliases/${STAGING_ALIAS_HOST}?slug=a25814740s-projects`) {
-        return json(200, { alias: STAGING_ALIAS_HOST, deploymentId: options.aliasDeploymentId ?? DEPLOYMENT_ID, projectId: VERCEL_STAGING_PROJECT_ID, redirect: null, deletedAt: null });
+        const failure = transient("alias");
+        if (failure) return failure;
+        const deploymentId = aliasAssigned ? (options.aliasDeploymentId ?? DEPLOYMENT_ID) : OLD_DEPLOYMENT_ID;
+        return json(200, { alias: STAGING_ALIAS_HOST, deploymentId, projectId: VERCEL_STAGING_PROJECT_ID, redirect: null, deletedAt: null });
       }
       throw new Error(`unexpected Vercel call ${method} ${url}`);
     }
@@ -200,52 +257,124 @@ function fakeWorld(options = {}) {
     calls,
     deps: { fetchImpl, sleep: async (ms) => { clock += ms; }, now: () => clock },
     get aliasAssigned() { return aliasAssigned; },
+    get cancelled() { return calls.some((c) => c.url.includes("/cancel?")); },
   };
 }
 
 const deployEnv = { SOURCE_SHA: SHA, VERCEL_STAGING_DEPLOY_TOKEN: VERCEL_TOKEN, GITHUB_TOKEN };
+const vercelCalls = (world) => world.calls.filter((c) => c.url.startsWith("https://api.vercel.com/"));
 
-test("deploy waits for READY, proves lineage before the alias moves, then proves the alias serves it", async () => {
+test("deploy waits for READY, proves lineage, checks the alias only moves forward, then proves the alias serves it", async () => {
   const world = fakeWorld();
   const result = await runDeploy(deployEnv, world.deps);
-  assert.deepEqual(result, { sha: SHA, ref: "staging-deploy/884bddeb", deploymentId: DEPLOYMENT_ID, deploymentHost: HOST, alias: STAGING_ALIAS_HOST });
+  assert.deepEqual(result, {
+    sha: SHA, ref: "staging-deploy/884bddeb", deploymentId: DEPLOYMENT_ID, deploymentHost: HOST, alias: STAGING_ALIAS_HOST, previousAliasDeploymentId: OLD_DEPLOYMENT_ID,
+  });
   const index = (predicate) => world.calls.findIndex(predicate);
+  const lastIndex = (predicate) => world.calls.findLastIndex(predicate);
   const create = index((c) => c.url === VERCEL_CREATE_DEPLOYMENT_URL);
   const lineage = index((c) => c.url.includes("/deployments/77/statuses"));
-  const master = index((c) => c.url.includes("/compare/"));
+  const master = index((c) => c.url.endsWith(`/compare/${SHA}...master`));
+  const headRecheck = lastIndex((c) => c.url.endsWith("/git/ref/heads/master"));
+  const forward = index((c) => c.url.endsWith(`/compare/${ALIAS_OLD_SHA}...${SHA}`));
   const aliasPost = index((c) => c.url.includes("/aliases?") && c.method === "POST");
   const health = index((c) => c.url.endsWith("/api/health"));
-  assert.ok(create >= 0 && create < lineage && lineage < master && master < aliasPost && aliasPost < health);
+  assert.ok(index((c) => c.url.endsWith("/git/ref/heads/master")) < create, "master is checked before anything is built");
+  assert.ok(create < lineage && lineage < master && master < headRecheck && headRecheck < forward && forward < aliasPost && aliasPost < health);
   assert.deepEqual(JSON.parse(world.calls[create].init.body), validRequest().body);
-  // No call ever carries the Vercel token to anything but api.vercel.com.
+  assert.equal(world.cancelled, false);
   for (const call of world.calls) {
     if (!call.url.startsWith("https://api.vercel.com/")) assert.doesNotMatch(JSON.stringify(call.init.headers ?? {}), new RegExp(VERCEL_TOKEN, "u"));
   }
+});
+
+test("a re-run after master moved on builds nothing and leaves the alias alone", async () => {
+  const world = fakeWorld({ masterHeads: [OTHER_SHA] });
+  assert.deepEqual(await runDeploy(deployEnv, world.deps), { sha: SHA, ref: "staging-deploy/884bddeb", skipped: "MASTER_ADVANCED_BEFORE_DEPLOY" });
+  assert.deepEqual(vercelCalls(world), []);
+});
+
+test("master moving on during the build leaves the alias alone", async () => {
+  // Fresh at the start (preflight and first deploy read), then master advances before the alias.
+  const world = fakeWorld({ masterHeads: [SHA, OTHER_SHA] });
+  const result = await runDeploy(deployEnv, world.deps);
+  assert.equal(result.aliasSkipped, "MASTER_ADVANCED_BEFORE_ALIAS");
+  assert.equal(result.deploymentId, DEPLOYMENT_ID);
+  assert.equal(world.aliasAssigned, false);
+  assert.equal(world.calls.some((c) => c.url.includes("/v4/aliases/")), false);
+});
+
+test("the alias never moves backwards or sideways", async () => {
+  const newer = fakeWorld({ aliasCompare: { status: "behind", merge_base_commit: { sha: SHA } } });
+  const result = await runDeploy(deployEnv, newer.deps);
+  assert.equal(result.aliasSkipped, "ALIAS_ALREADY_NEWER");
+  assert.equal(result.aliasCurrentDeploymentId, OLD_DEPLOYMENT_ID);
+  assert.equal(newer.aliasAssigned, false);
+
+  for (const [options, code] of [
+    [{ aliasCompare: { status: "diverged", merge_base_commit: { sha: OTHER_SHA } } }, "STAGING_ALIAS_NOT_ANCESTOR"],
+    [{ aliasCompare: { status: "ahead", merge_base_commit: { sha: OTHER_SHA } } }, "STAGING_ALIAS_NOT_ANCESTOR"],
+    [{ aliasMeta: {} }, "STAGING_ALIAS_CURRENT_UNKNOWN"],
+  ]) {
+    const world = fakeWorld(options);
+    await assert.rejects(runDeploy(deployEnv, world.deps), codeOf(code), code);
+    assert.equal(world.aliasAssigned, false, code);
+  }
+
+  // The alias already serving another deployment of the same commit is not a step backwards.
+  const same = fakeWorld({ aliasSha: SHA });
+  assert.equal((await runDeploy(deployEnv, same.deps)).alias, STAGING_ALIAS_HOST);
 });
 
 test("deploy refuses before creating anything when the token or the deploy ref is missing", async () => {
   const world = fakeWorld({ refMissing: true });
   await assert.rejects(runDeploy({ ...deployEnv, VERCEL_STAGING_DEPLOY_TOKEN: "" }, world.deps), codeOf("BLOCKED_DEPLOY_TOKEN_MISSING"));
   await assert.rejects(runDeploy(deployEnv, world.deps), codeOf("STAGING_DEPLOY_REF_MISSING"));
-  assert.equal(world.calls.some((c) => c.url.startsWith("https://api.vercel.com/")), false);
+  assert.deepEqual(vercelCalls(world), []);
 });
 
 test("deploy stops without touching the alias when Vercel answers production, fails the build or lineage is missing", async () => {
-  for (const [options, code] of [
-    [{ createOverride: { target: "production" } }, "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET"],
-    [{ createOverride: { name: "celebrate-deal", projectId: "prj_production" } }, "STAGING_DEPLOY_GUARD_PROJECT"],
-    [{ finalState: "ERROR" }, "VERCEL_DEPLOY_NOT_READY"],
-    [{ createStatus: 429 }, "VERCEL_DEPLOY_CREATE_REJECTED"],
-    [{ noLineage: true }, "STAGING_DEPLOY_LINEAGE_UNVERIFIED"],
+  for (const [options, code, cancelled] of [
+    [{ createOverride: { target: "production" } }, "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET", true],
+    [{ createOverride: { name: "celebrate-deal", projectId: "prj_production" } }, "STAGING_DEPLOY_GUARD_PROJECT", true],
+    [{ createOverride: { meta: {} } }, "STAGING_DEPLOY_SOURCE_MISMATCH", true],
+    [{ pollOverride: { target: "production" } }, "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET", true],
+    [{ finalState: "ERROR" }, "VERCEL_DEPLOY_NOT_READY", false],
+    [{ createStatus: 429 }, "VERCEL_DEPLOY_CREATE_REJECTED", false],
+    [{ noLineage: true }, "STAGING_DEPLOY_LINEAGE_UNVERIFIED", false],
   ]) {
     const world = fakeWorld(options);
     await assert.rejects(runDeploy(deployEnv, world.deps), (error) => {
       assert.equal(error.code, code, JSON.stringify(options));
       assert.doesNotMatch(`${error.message} ${error.detail}`, /secret-ish|vercel-test-token/u);
+      if (cancelled) assert.match(error.detail, /cancel=OK/u);
       return true;
     });
     assert.equal(world.aliasAssigned, false, JSON.stringify(options));
+    assert.equal(world.cancelled, cancelled, JSON.stringify(options));
   }
+});
+
+test("a failed cancel is reported as a fixed code next to the original refusal", async () => {
+  const world = fakeWorld({ createOverride: { target: "production" }, cancelStatus: 500 });
+  await assert.rejects(runDeploy(deployEnv, world.deps), (error) => {
+    assert.equal(error.code, "STAGING_DEPLOY_GUARD_PRODUCTION_TARGET");
+    assert.equal(error.detail, "cancel=FAILED status=500");
+    return true;
+  });
+});
+
+test("Vercel reads back off and retry 429, 5xx and network errors before giving up", async () => {
+  const world = fakeWorld({ transient: { read: [429, 503, "throw"], alias: ["throw", 502] } });
+  const result = await runDeploy(deployEnv, world.deps);
+  assert.equal(result.alias, STAGING_ALIAS_HOST);
+
+  // A persistent 5xx stops at the deadline with a fixed code and the alias untouched.
+  const down = fakeWorld({ transient: { read: Array.from({ length: 200 }, () => 503) } });
+  await assert.rejects(runDeploy(deployEnv, down.deps), (error) => error.code === "VERCEL_DEPLOY_READ_FAILED" && error.detail.startsWith("status=503"));
+  assert.equal(down.aliasAssigned, false);
+  const unreachable = fakeWorld({ transient: { read: Array.from({ length: 200 }, () => "throw") } });
+  await assert.rejects(runDeploy(deployEnv, unreachable.deps), codeOf("VERCEL_DEPLOY_READ_FAILED"));
 });
 
 test("deploy fails when the alias record or the alias health does not show the new deployment", async () => {
@@ -267,8 +396,7 @@ test("prune keeps the newest staging-deploy refs by master history and never tou
   refs.push(ref(master[1], "deadbeef"));
   refs.push({ ref: `refs/heads/staging-deploy/${master[2].slice(0, 8)}`, object: { type: "tag", sha: master[2] } });
   const doomed = selectDeployRefsToPrune(refs, master, master[25]);
-  const keptShas = master.slice(0, KEEP_DEPLOY_REFS);
-  for (const sha of keptShas) assert.equal(doomed.includes(`refs/heads/staging-deploy/${sha.slice(0, 8)}`), false);
+  for (const sha of master.slice(0, KEEP_DEPLOY_REFS)) assert.equal(doomed.includes(`refs/heads/staging-deploy/${sha.slice(0, 8)}`), false);
   assert.equal(doomed.includes(`refs/heads/staging-deploy/${master[25].slice(0, 8)}`), false, "current run's ref is kept");
   assert.ok(doomed.includes(`refs/heads/staging-deploy/${unknown.slice(0, 8)}`), "a ref outside recent master history is pruned");
   assert.equal(doomed.includes("refs/heads/staging-deploy/manual-test"), false);
@@ -277,18 +405,23 @@ test("prune keeps the newest staging-deploy refs by master history and never tou
   assert.equal(doomed.length, 30 + 1 - KEEP_DEPLOY_REFS - 1);
 });
 
-test("prune deletes only through the staging-deploy ref endpoint", async () => {
+test("prune deletes only through the staging-deploy ref endpoint and counts only its own refs as kept", async () => {
   const shas = Array.from({ length: 12 }, (_, i) => `${String(i).padStart(2, "0")}${"b".repeat(38)}`);
   const deletes = [];
+  const listed = [
+    ...shas.map((sha) => ({ ref: `refs/heads/staging-deploy/${sha.slice(0, 8)}`, object: { type: "commit", sha } })),
+    { ref: "refs/heads/staging-deploy/manual-test", object: { type: "commit", sha: shas[0] } },
+  ];
   const result = await runPrune({ GITHUB_TOKEN, SOURCE_SHA: shas[0] }, {
     fetchImpl: async (url, init = {}) => {
       const target = String(url);
       if (init.method === "DELETE") { deletes.push(target); return new Response(null, { status: 204 }); }
-      if (target.includes("/git/matching-refs/heads/staging-deploy/")) return json(200, shas.map((sha) => ({ ref: `refs/heads/staging-deploy/${sha.slice(0, 8)}`, object: { type: "commit", sha } })));
+      if (target.includes("/git/matching-refs/heads/staging-deploy/")) return json(200, listed);
       if (target.includes("/commits?sha=master")) return json(200, shas.map((sha) => ({ sha })));
       throw new Error(`unexpected ${target}`);
     },
   });
   assert.deepEqual(result.deleted, shas.slice(KEEP_DEPLOY_REFS).map((sha) => `staging-deploy/${sha.slice(0, 8)}`));
+  assert.equal(result.kept, KEEP_DEPLOY_REFS);
   for (const target of deletes) assert.match(target, /^https:\/\/api\.github\.com\/repos\/Forty-s-AI-Company\/CelebrateDeal\/git\/refs\/heads\/staging-deploy\/[0-9a-f]{8}$/u);
 });

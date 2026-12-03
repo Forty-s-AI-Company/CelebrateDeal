@@ -52,7 +52,7 @@
 
 - **O-28 測試站自動部署用的 Vercel token**：repo 改為私人後 merge queue 不再運作，合併進 master 後測試站不會自己更新。新的 `staging-auto-deploy.yml` 會在每次合併後自動部署測試站並切換固定網址，但需要一組 Vercel token（主對話沒有權限建立）。做法：
   1. Vercel → Account Settings → Tokens → Create；Scope 選 `a25814740s-projects`；設定到期日（建議 1 年）。
-  2. GitHub → repo Settings → Environments → `Preview – celebrate-deal-staging` → Add environment secret，名稱 `VERCEL_STAGING_DEPLOY_TOKEN`，值為上一步的 token（不要設成 repository secret）。
+  2. GitHub → repo Settings → Environments → `staging-auto-deploy` → Add environment secret，名稱 `VERCEL_STAGING_DEPLOY_TOKEN`，值為上一步的 token（不要設成 repository secret，也不要放進 `Preview – celebrate-deal-staging`）。這個專用 environment 由主對話先建立，分支政策只允許 `master`。
   3. Actions → Staging auto deploy → Run workflow（branch 選 master），確認 run summary 出現「測試站自動部署：完成」。
 
   沒設之前，每次合併這個 workflow 都會顯示 **BLOCKED**（不會部署任何東西）。這個 workflow 只會部署測試站，程式與測試都擋住正式環境；細節見 `docs/launch/staging-auto-deploy.md`。

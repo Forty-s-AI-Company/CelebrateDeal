@@ -508,7 +508,7 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 
 ### Staging browser smoke（合併後自動部署流程）
 
-repo 改為私人（GitHub Team）後 merge queue 不再運作，PR 直接合併進 master。每次 master 有新 commit，`.github/workflows/staging-auto-deploy.yml` 會建立 `staging-deploy/<sha8>` 分支、以 Vercel API 部署測試站 Preview（只限 `celebrate-deal-staging`，ref 必須是 `staging-deploy/*`，拒絕 production）、等 READY、先通過下述 lineage 與受保護 master 檢查才把固定 alias 指向新部署，再以 alias 自證確認（細節與 owner 要建立的 `VERCEL_STAGING_DEPLOY_TOKEN` 見 `docs/launch/staging-auto-deploy.md`）。browser smoke 在 alias 切換之後執行（run summary 會列出可直接執行的指令）。`<sha>` 為該 master commit 的完整 40 碼 SHA，`<host>` 為 Vercel 為該 SHA 建立的 `celebrate-deal-staging-*.vercel.app` immutable host：
+repo 改為私人（GitHub Team）後 merge queue 不再運作，PR 直接合併進 master。每次 master 有新 commit，`.github/workflows/staging-auto-deploy.yml` 會建立 `staging-deploy/<sha8>` 分支、以 Vercel API 部署測試站 Preview（只限 `celebrate-deal-staging`，ref 必須是 `staging-deploy/*`，拒絕 production）、等 READY、先通過下述 lineage 與受保護 master 檢查，且確認 master 未前進、alias 目前的 commit 是新 commit 的祖先（alias 只往前移），才把固定 alias 指向新部署，再以 alias 自證確認（細節與 owner 要放進專用 environment `staging-auto-deploy` 的 `VERCEL_STAGING_DEPLOY_TOKEN` 見 `docs/launch/staging-auto-deploy.md`）。browser smoke 在 alias 切換之後執行（run summary 會列出可直接執行的指令）。`<sha>` 為該 master commit 的完整 40 碼 SHA，`<host>` 為 Vercel 為該 SHA 建立的 `celebrate-deal-staging-*.vercel.app` immutable host：
 
 ```
 gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f deployment_host=<host> -f surface=fixed_alias

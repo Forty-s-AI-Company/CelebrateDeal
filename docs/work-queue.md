@@ -156,7 +156,7 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | ~~Dependency review 檢查~~ | ✅ 2026-11-23 已開啟 Dependency graph |
 | LINE E2E | secrets 已齊（2026-11-23）；剩 runner 問題 A4-06 |
 | #561 workflow 實跑、合併後切 staging alias | staging 授權（見執行規則）、`VERCEL_TOKEN` 權限 |
-| 合併後自動部署測試站並切 alias（`.github/workflows/staging-auto-deploy.yml`，流程見 `docs/launch/staging-auto-deploy.md`）；merge queue 在私人 repo 不運作後，沒有這個 token 測試站不會跟著 master 更新 | O-28 `VERCEL_STAGING_DEPLOY_TOKEN`（Vercel token，scope `a25814740s-projects`，加到 GitHub environment `Preview – celebrate-deal-staging`） |
+| 合併後自動部署測試站並切 alias（`.github/workflows/staging-auto-deploy.yml`，流程見 `docs/launch/staging-auto-deploy.md`）；merge queue 在私人 repo 不運作後，沒有這個 token 測試站不會跟著 master 更新 | O-28 `VERCEL_STAGING_DEPLOY_TOKEN`（Vercel token，scope `a25814740s-projects`，加到專用 GitHub environment `staging-auto-deploy`，分支政策只允許 master） |
 | ~~外部排程生效（R-07）~~ | ✅ 2026-11-23 Worker 已部署並驗證 |
 | CSP 轉強制（R-01） | 網域不經 Cloudflare（O-7＝否），改等 A4-03 應用層限流；累積違規報告 |
 | 政策頁內容、F-103「部分互動」字樣 | O-9～O-11 法定資料與律師意見 |
