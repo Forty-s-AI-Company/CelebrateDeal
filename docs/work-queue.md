@@ -128,6 +128,26 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | 5 | A4-05 | PayUni Sandbox 實測補單；通過後再請 owner 授權 Production `PAYMENT_RECONCILE_ENABLED=true`（D-9） | 高（金流） | 完成（2026-11-25）：runner [#698](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/698)、診斷 [#700](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/700)、查詢解析 [#705](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/705)、填寫時序 [#706](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/706)。staging 784f99f2：pay run 45434598868 = `PAID_CALLBACK_WITHHELD`（欄位全數穩定、無提示視窗）；verify run 45438345833 與重跑 45438718731 皆 `RECONCILED_ONCE`，paid 事件 1 筆、來源 RECONCILER、retry 0。未驗證：實際由哪一次排程補單（手動 run 45438182916 時 candidates=0，推測 Cloudflare Worker 排程先補）；`scripts/payuni-issued-recovery-browser.mjs` 仍用舊填寫流程。owner 11-25 決定 Production D-9 先不開 |
 | 6 | A4-06 | LINE E2E runner `PRISMA_INIT_FAILED` | 一般 | 已完成 [#693](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/693) |
 
+## A5. 第五批（2026-12-04，上線前審查 A 類修正）
+
+來源：`docs/review-2026-12/workorders-1-fixes.md`（每張單的現況、檔案範圍與驗收條件在該檔）。owner 授權自動決定，報告第 13 節的未決事項一律採報告的建議預設值，並在完成時記下。順序依該檔「哪些可以平行」。
+
+| # | ID | 項目 | 風險 | 狀態 |
+|---|---|---|---|---|
+| 1 | A5-A4 | 「AI 主持人」改名為「自動主持（預寫腳本）」並在角色表單加說明 | 一般 | 待做 |
+| 2 | A5-A5 | 結帳頁發票欄位說明（決策 6 預設甲） | 一般 | 待做 |
+| 3 | A5-A10 | 單場報表「建立待付款訂單」標籤與查詢一致；首頁總覽比率口徑加註 | 一般 | 待做 |
+| 4 | A5-A1a | 預覽頁：繼續編輯、前往發布、移除工程欄位、可複製連結 | 一般 | 待做 |
+| 5 | A5-A1b | 專案發布檢查：列出缺哪一項、確認直播真的可公開、成功後顯示連結 | 一般 | 待做 |
+| 6 | A5-A3 | 「即時直播」選項隱藏（決策 4 預設甲），接在 A4 之後 | 一般 | 待做 |
+| 7 | A5-A1c | 精靈發布步驟說明與專案發布的關係，接在 A3 之後 | 一般 | 待做 |
+| 8 | A5-A2 | 封測協議第 5 條與觀眾端一致 | 一般＋審查 | 需 owner：決策 2 與律師看過的最終文字，記到 C 段 |
+| 9 | A5-A9a | 財務操作統一要求 15 分鐘內重新驗證 | 高 | 待做 |
+| 10 | A5-A8 | 付款通知失敗告警、人工對帳結案 | 高 | 待做 |
+| 11 | A5-A6 | 退款搜尋頁與處理中退款清單 | 高 | 待做 |
+| 12 | A5-A7 | 付款後售完的處理 | 高 | 待做 |
+| 13 | A5-A9b | 商家擁有者與會計強制雙重驗證（預設旗標關） | 高 | 待做 |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -156,9 +176,10 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | ~~Dependency review 檢查~~ | ✅ 2026-11-23 已開啟 Dependency graph |
 | LINE E2E | secrets 已齊（2026-11-23）；剩 runner 問題 A4-06 |
 | #561 workflow 實跑、合併後切 staging alias | staging 授權（見執行規則）、`VERCEL_TOKEN` 權限 |
-| 合併後自動部署測試站並切 alias（`.github/workflows/staging-auto-deploy.yml`，流程見 `docs/launch/staging-auto-deploy.md`）；merge queue 在私人 repo 不運作後，沒有這個 token 測試站不會跟著 master 更新 | O-28 `VERCEL_STAGING_DEPLOY_TOKEN`（Vercel token，scope `a25814740s-projects`，加到專用 GitHub environment `staging-auto-deploy`，分支政策只允許 master） |
+| ~~合併後自動部署測試站並切 alias~~ | ✅ 2026-12-04 O-28 完成，[#746](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/746) 首次自動部署 run 47165706274 成功 |
 | ~~外部排程生效（R-07）~~ | ✅ 2026-11-23 Worker 已部署並驗證 |
 | CSP 轉強制（R-01） | 網域不經 Cloudflare（O-7＝否），改等 A4-03 應用層限流；累積違規報告 |
+| 封測協議第 5 條與觀眾端一致（A5-A2） | 決策 2 與律師看過的最終文字 |
 | 政策頁內容、F-103「部分互動」字樣 | O-9～O-11 法定資料與律師意見 |
 | 資料保存排程啟用（R-09） | 確認 `scheduled-jobs.yml` 的觸發方式後由 owner 同意開啟 |
 | staging 合成資料清理（R-08） | 備份與 owner 同意 |
