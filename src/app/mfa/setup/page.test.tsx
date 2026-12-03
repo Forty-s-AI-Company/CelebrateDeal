@@ -10,7 +10,7 @@ vi.mock("@/lib/mfa", async (importOriginal) => ({
   parseRecoveryCodes: () => mocks.codes,
 }));
 vi.mock("@/lib/auth", () => ({ requireAuth: mocks.requireAuth }));
-vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn() }));
+vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn(), logoutAction: vi.fn() }));
 vi.mock("@/lib/password-reset-smoke-policy", () => ({ isPasswordResetSmokeEnabled: () => false }));
 vi.mock("@/lib/e2e-loading-diagnostic", () => ({ applyE2eLoadingDelay: vi.fn() }));
 
@@ -35,7 +35,7 @@ describe("MFA page authentication return context", () => {
 const FAKE_SECRET = ["JBSW", "Y3DP", "EHPK"].join("");
 const FAKE_RECOVERY = ["ABCDE", "12345"].join("-");
 
-async function render(searchParams: Record<string, string> = {}, auth: { mfaFactor: boolean; verified?: boolean; unused?: number } = { mfaFactor: false }) {
+async function render(searchParams: Record<string, string> = {}, auth: { mfaFactor: boolean; verified?: boolean; unused?: number; enrollmentRequired?: boolean } = { mfaFactor: false }) {
   mocks.requireAuth.mockResolvedValue({
     user: {
       id: "user-1",
@@ -44,6 +44,7 @@ async function render(searchParams: Record<string, string> = {}, auth: { mfaFact
       recoveryCodes: Array.from({ length: auth.unused ?? 0 }, () => ({ usedAt: null })),
     },
     isMfaVerified: auth.verified ?? false,
+    mfaEnrollmentRequired: auth.enrollmentRequired ?? false,
   });
   return renderToStaticMarkup(await MfaSetupPage({ searchParams: Promise.resolve(searchParams) }));
 }
@@ -106,5 +107,37 @@ describe("/mfa/setup 白話教學", () => {
     const html = await render({ error });
     expect(html).toContain('role="alert"');
     expect(html).toContain(text);
+  });
+});
+
+describe("/mfa/setup 強制登記說明（A9-b）", () => {
+  beforeEach(() => {
+    mocks.pending = null;
+    mocks.codes = null;
+  });
+
+  it("被要求登記時一次說明為什麼、要做幾步、手機遺失怎麼辦，並提供登出", async () => {
+    const html = await render({ reason: "enrollment_required", next: "/billing/usage" }, { mfaFactor: false, enrollmentRequired: true });
+    expect(html).toContain("請先設定雙重驗證，才能進入後台");
+    expect(html).toContain("為什麼要設定？");
+    expect(html).toContain("負責人或財務");
+    expect(html).toContain("要做幾步？");
+    expect(html).toContain("照下面 4 步做，大約 3 分鐘");
+    expect(html).toContain("完成後會自動回到剛才的頁面");
+    expect(html).toContain("手機遺失怎麼辦？");
+    expect(html).toContain('href="#backup-codes"');
+    expect(html).toContain('id="backup-codes"');
+    expect(html).toContain("先登出");
+    // Enrolment no longer says sign-in skips the code; the step-up notice is not shown twice.
+    expect(html).not.toContain("登入帳號時不需要");
+    expect(html).not.toContain("你剛才的操作需要先設定雙重驗證");
+    expect(html).not.toMatch(/TOTP|MFA|[Rr]ecovery/);
+  });
+
+  it("沒有被要求時不顯示強制說明，即使網址帶 reason", async () => {
+    const html = await render({ reason: "enrollment_required" });
+    expect(html).not.toContain("請先設定雙重驗證，才能進入後台");
+    expect(html).not.toContain("先登出");
+    expect(html).toContain("登入帳號時不需要");
   });
 });

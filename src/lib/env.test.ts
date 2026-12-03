@@ -867,6 +867,27 @@ describe("DATA_ENCRYPTION_KEYRING preflight (F-031)", () => {
   });
 });
 
+describe("MFA_ENROLLMENT_ENFORCED preflight (A9-b)", () => {
+  it.each([undefined, "", "false", "true", " TRUE "])("passes %j", (value) => {
+    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", MFA_ENROLLMENT_ENFORCED: value });
+    expect(check(report, "MFA_ENROLLMENT_ENFORCED", "pass")).toBeDefined();
+    expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status !== "pass")).toHaveLength(0);
+  });
+
+  it("says whether enrolment is enforced", () => {
+    expect(check(getEnvCheckReport({ ...configuredEnv(), MFA_ENROLLMENT_ENFORCED: "true" }), "MFA_ENROLLMENT_ENFORCED", "pass")?.message).toContain("必須先登記");
+    expect(check(getEnvCheckReport({ ...configuredEnv(), MFA_ENROLLMENT_ENFORCED: undefined }), "MFA_ENROLLMENT_ENFORCED", "pass")?.message).toContain("自願登記");
+  });
+
+  it.each(["1", "yes", "enforce", "on"])("fails a malformed value %j everywhere", (value) => {
+    for (const vercelEnv of ["production", "preview", undefined]) {
+      const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: vercelEnv, MFA_ENROLLMENT_ENFORCED: value } as NodeJS.ProcessEnv);
+      expect(report.ok).toBe(false);
+      expect(check(report, "MFA_ENROLLMENT_ENFORCED", "fail")?.message).toContain("true 或 false");
+    }
+  });
+});
+
 describe("CSP_ENFORCE preflight (F-156)", () => {
   it.each([undefined, "", "false", "true", " TRUE "])("passes %j", (value) => {
     const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", CSP_ENFORCE: value });

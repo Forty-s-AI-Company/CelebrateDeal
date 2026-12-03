@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 
 import { LINEAGE_PAYLOAD } from "@/lib/preview-lineage";
 import { FUNNEL_VISITOR_COOKIE, isFunnelVisitorId } from "@/lib/funnel-runtime-visitor";
+import { REQUEST_PATH_HEADER, requestPathHeaderValue } from "@/lib/mfa-enrollment-enforcement";
 import {
   contentSecurityPolicyHeaders,
   createCspNonce,
@@ -92,6 +93,11 @@ function documentCsp(request: NextRequest) {
   requestHeaders.delete("content-security-policy-report-only");
   requestHeaders.set("content-security-policy", set.requestPolicy);
   requestHeaders.set(CSP_NONCE_HEADER, nonce);
+  // A9-b: the page this request is for, so a back-office guard that sends a
+  // member to MFA setup can return them here. Always replaces a client value.
+  const requestPath = requestPathHeaderValue(request.nextUrl);
+  if (requestPath) requestHeaders.set(REQUEST_PATH_HEADER, requestPath);
+  else requestHeaders.delete(REQUEST_PATH_HEADER);
   return { requestHeaders, responseHeaders: set.response };
 }
 

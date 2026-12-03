@@ -23,6 +23,7 @@ import { isVercelDeployment } from "@/lib/vercel-runtime";
 import { REGISTRATION_MODES } from "@/lib/registration-mode";
 import { getTurnstileConfig } from "@/lib/turnstile";
 import { parseCspEnforce } from "@/lib/content-security-policy";
+import { MFA_ENROLLMENT_ENFORCED_ENV, parseMfaEnrollmentEnforced } from "@/lib/mfa-enrollment-enforcement";
 import { MINIMUM_OPS_SMOKE_SECRET_LENGTH, OPS_SMOKE_SECRET_REUSE_FORBIDDEN, opsSmokeSecret, opsSmokeVendorId } from "@/lib/ops-smoke-config";
 import {
   getStreamAllowedOrigins,
@@ -408,6 +409,25 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
 }
 
 /**
+ * A9-b (decision 9): `MFA_ENROLLMENT_ENFORCED` unset／`false` keeps sign-in
+ * factor enrolment voluntary; `true` holds merchant owners and accountants
+ * without a factor at the setup page. Any other value fails preflight (the
+ * runtime then stays voluntary, so a typo never locks merchants out).
+ */
+function mfaEnrollmentEnforcedCheck(env: NodeJS.ProcessEnv): EnvCheck {
+  const key = MFA_ENROLLMENT_ENFORCED_ENV;
+  const setting = parseMfaEnrollmentEnforced(env[key]);
+  if (!setting.valid) return { key, status: "fail", message: "MFA_ENROLLMENT_ENFORCED 只接受 true 或 false（未設定＝自願登記）；目前的值在執行時會被視為未啟用" };
+  return {
+    key,
+    status: "pass",
+    message: setting.enforced
+      ? "商家 owner 與 accountant 必須先登記雙重驗證才能進入後台；回滾＝移除此變數後重新部署"
+      : "商家雙重驗證為自願登記（owner 與 accountant 未強制）",
+  };
+}
+
+/**
  * F-052: the platform affiliate payout switch must be an explicit decision on
  * the production deployment. Unset or any value other than `true`／`false`
  * fails production and warns everywhere else. (The runtime parser still fails
@@ -635,6 +655,7 @@ export function getEnvCheckReport(env: NodeJS.ProcessEnv = process.env) {
   checks.push(...productionPaymentProviderChecks(env));
   checks.push(affiliatePayoutSwitchCheck(env));
   checks.push(cspEnforceCheck(env));
+  checks.push(mfaEnrollmentEnforcedCheck(env));
   checks.push(...databasePoolChecks(env));
 
   if (env.DATABASE_URL?.startsWith("file:")) {

@@ -101,9 +101,10 @@ export async function completeMfaEnrollment(formData: FormData): Promise<MfaEnro
     maxAge: 60 * 10,
   });
   await writeAuditLog({
-    vendorId: auth.vendor?.id ?? null,
+    // A9-b: a member held for enrolment has no vendor context; the held membership keeps the entry in that vendor's log.
+    vendorId: auth.vendor?.id ?? auth.mfaEnrollmentPending?.vendorId ?? null,
     actorId: auth.user.id,
-    actorLabel: auth.member?.role ?? auth.user.platformRole,
+    actorLabel: auth.member?.role ?? auth.mfaEnrollmentPending?.role ?? auth.user.platformRole,
     action: "mfa_enabled",
     targetType: "UserMfaFactor",
     targetId: auth.user.id,

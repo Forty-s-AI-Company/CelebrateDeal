@@ -3,6 +3,7 @@ import { requireSameOriginRequest } from "@/lib/api-security";
 import { getCurrentAuth } from "@/lib/auth";
 import { betaAgreementPending } from "@/lib/beta-agreement";
 import { verifyCsrfToken } from "@/lib/csrf";
+import { mfaEnrollmentRequiredApiResponse } from "@/lib/mfa-enrollment-enforcement";
 import { vendorSuspendedApiResponse } from "@/lib/vendor-suspension";
 
 export const MERCHANT_API_CSRF_HEADER = "x-csrf-token";
@@ -30,6 +31,8 @@ export async function requireMerchantApiActor(request: Request): Promise<Merchan
   }
   // F-036: getCurrentAuth already withholds the vendor; say why instead of a bare FORBIDDEN.
   if (auth.suspendedVendor) return { response: vendorSuspendedApiResponse() };
+  // A9-b: getCurrentAuth also withholds the vendor until an enforced owner/accountant enrols.
+  if (auth.mfaEnrollmentRequired) return { response: mfaEnrollmentRequiredApiResponse() };
 
   if (
     !auth.vendor

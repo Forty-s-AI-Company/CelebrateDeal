@@ -33,10 +33,12 @@ export function isVendorPartnerRole(role: string | null | undefined) {
  * codes, password-reset smoke test). Platform administrators and partner-only
  * accounts have no merchant `/settings/security` (partners never open the back
  * office), so they use the standalone `/mfa/setup` page, which shows the QR
- * code and one-time recovery codes too.
+ * code and one-time recovery codes too. So does a merchant owner/accountant
+ * held for enrolment (A9-b): the back office, `/settings/security` included,
+ * is closed to them until a factor exists.
  */
-export function accountSecurityPath(auth: { isPlatformAdmin: boolean; partnerPortalOnly?: boolean }) {
-  return auth.isPlatformAdmin || auth.partnerPortalOnly ? "/mfa/setup" : "/settings/security";
+export function accountSecurityPath(auth: { isPlatformAdmin: boolean; partnerPortalOnly?: boolean; mfaEnrollmentRequired?: boolean }) {
+  return auth.isPlatformAdmin || auth.partnerPortalOnly || auth.mfaEnrollmentRequired ? "/mfa/setup" : "/settings/security";
 }
 
 /** Where a signed-in account lands by default: platform back office, merchant back office or partner portal. */

@@ -37,6 +37,9 @@ describe("vendor role boundary", () => {
     expect(accountSecurityPath({ isPlatformAdmin: false, partnerPortalOnly: true })).toBe("/mfa/setup");
     expect(accountSecurityPath({ isPlatformAdmin: false, partnerPortalOnly: false })).toBe("/settings/security");
     expect(accountSecurityPath({ isPlatformAdmin: false })).toBe("/settings/security");
+    // A9-b: a member held for enrolment cannot open /settings/security (back-office layout).
+    expect(accountSecurityPath({ isPlatformAdmin: false, mfaEnrollmentRequired: true })).toBe("/mfa/setup");
+    expect(accountSecurityPath({ isPlatformAdmin: false, mfaEnrollmentRequired: false })).toBe("/settings/security");
   });
 
   it("sends each kind of account to its own home", () => {

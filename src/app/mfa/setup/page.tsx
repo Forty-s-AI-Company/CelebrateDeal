@@ -5,7 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import QRCode from "qrcode";
 import { CheckCircle2, ChevronRight, KeyRound, LockKeyhole, ShieldCheck, Smartphone } from "lucide-react";
-import { sendPasswordResetSmokeAction } from "@/app/actions/auth-security-actions";
+import { logoutAction, sendPasswordResetSmokeAction } from "@/app/actions/auth-security-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { RecoveryCodesActions } from "@/components/recovery-codes-actions";
@@ -39,6 +39,60 @@ function isOrdersReturn(value: string | undefined) {
   return value === "/orders" || Boolean(value?.startsWith("/orders/"));
 }
 
+const DEFAULT_INTRO = "為了保護你的收款與客戶資料，做幾個重要操作時，我們會請你輸入手機上的 6 位數驗證碼。登入帳號時不需要。這件事只要做一次，大約 3 分鐘，照下面的步驟做就好。";
+const ENROLLMENT_REQUIRED_INTRO = "為了保護你的收款與客戶資料，之後登入後台和做重要操作時，我們會請你輸入手機上的 6 位數驗證碼。這件事只要做一次，大約 3 分鐘，照下面的步驟做就好。";
+
+/**
+ * Which explanation the page leads with. A9-b: an owner/accountant held for
+ * enrolment (MFA_ENROLLMENT_ENFORCED) is told why the back office is closed;
+ * that is decided by the session, never by the `reason` query.
+ */
+function setupNotice(
+  auth: { mfaEnrollmentRequired?: boolean; user: { mfaFactor: unknown } },
+  reason: string | undefined,
+  returningToOrders: boolean,
+): "enrollment_required" | "orders" | "step_up" | null {
+  if (auth.mfaEnrollmentRequired && !auth.user.mfaFactor) return "enrollment_required";
+  if (returningToOrders) return "orders";
+  return reason === "step_up" ? "step_up" : null;
+}
+
+/** Why, how many steps, and what to do without the phone; the rest of the back office stays closed until setup ends. */
+function MfaEnrollmentRequiredNotice() {
+  return (
+    <Card className="mb-6 border-blue-200 bg-blue-50/70 p-4 shadow-none">
+      <h2 className="font-semibold text-slate-950">請先設定雙重驗證，才能進入後台</h2>
+      <dl className="mt-3 grid gap-3 text-sm leading-6 text-slate-700">
+        <div>
+          <dt className="font-semibold text-slate-900">為什麼要設定？</dt>
+          <dd>你在這個商家是負責人或財務，帳號看得到收款、退款與客戶資料。平台規定這兩種角色都要先開啟雙重驗證，就算密碼外洩，別人沒有你的手機也登不進來。</dd>
+        </div>
+        <div>
+          <dt className="font-semibold text-slate-900">要做幾步？</dt>
+          <dd>照下面 4 步做，大約 3 分鐘：安裝驗證碼 App、掃描 QR code、輸入 6 位數數字、保存備用救援碼。完成後會自動回到剛才的頁面。</dd>
+        </div>
+        <div>
+          <dt className="font-semibold text-slate-900">手機遺失怎麼辦？</dt>
+          <dd>用第四步保存的備用救援碼登入，每一組只能用一次。<a href="#backup-codes" className="font-semibold text-blue-700 underline underline-offset-4">看備用救援碼說明</a></dd>
+        </div>
+      </dl>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <p className="text-xs leading-5 text-slate-600">設定完成前，後台的其他頁面都暫時無法使用。</p>
+        <form action={logoutAction}>
+          <CsrfField />
+          <FormSubmitButton
+            pendingChildren="登出中…"
+            pendingMessage="正在結束目前登入並登出，請勿重複送出。"
+            className="inline-flex min-h-11 items-center rounded-md border border-border bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-300"
+          >
+            先登出
+          </FormSubmitButton>
+        </form>
+      </div>
+    </Card>
+  );
+}
+
 export default async function MfaSetupPage({
   searchParams,
 }: {
@@ -63,6 +117,7 @@ export default async function MfaSetupPage({
     })
     : null;
   const activeRecoveryCodeCount = auth.user.recoveryCodes.filter((code) => !code.usedAt).length;
+  const notice = setupNotice(auth, params.reason, returningToOrders);
 
   return (
     <main className="min-h-screen bg-slate-100 px-4 py-8 sm:px-6 lg:py-12">
@@ -77,15 +132,16 @@ export default async function MfaSetupPage({
 
         <div className="mb-7 max-w-2xl">
           <h1 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">設定雙重驗證</h1>
-          <p className="mt-3 text-base leading-7 text-slate-700">為了保護你的收款與客戶資料，做幾個重要操作時，我們會請你輸入手機上的 6 位數驗證碼。登入帳號時不需要。這件事只要做一次，大約 3 分鐘，照下面的步驟做就好。</p>
+          <p className="mt-3 text-base leading-7 text-slate-700">{notice === "enrollment_required" ? ENROLLMENT_REQUIRED_INTRO : DEFAULT_INTRO}</p>
         </div>
-        {params.reason === "step_up" && !returningToOrders ? (
+        {notice === "enrollment_required" ? <MfaEnrollmentRequiredNotice /> : null}
+        {notice === "step_up" ? (
           <Card className="mb-6 border-amber-200 bg-amber-50/70 p-4 shadow-none">
             <p className="font-semibold text-slate-950">你剛才的操作需要先設定雙重驗證</p>
             <p className="mt-1 text-sm leading-6 text-slate-700">綁定信用卡、選擇付費方案、管理成員、撥款銀行資料、儲存 LINE 或 Meta 的連線資料，以及匯出客戶個資，都需要先完成這個設定。設定好之後會自動回到剛才的頁面。</p>
           </Card>
         ) : null}
-        {returningToOrders ? (
+        {notice === "orders" ? (
           <Card className="mb-6 border-blue-200 bg-blue-50/70 p-4 shadow-none">
             <p className="font-semibold text-slate-950">為什麼現在要設定？</p>
             <p className="mt-1 text-sm leading-6 text-slate-700">訂單裡有買家的個人資料，所以管理者要先開啟雙重驗證。照下面四步做，大約 2 到 3 分鐘，完成後會自動回到「訂單與履約」。</p>
@@ -179,7 +235,7 @@ export default async function MfaSetupPage({
           </Card>
 
           <Card className="rounded-2xl border-slate-200 p-5 shadow-[0_10px_30px_rgba(15,23,42,0.06)] sm:p-6">
-            <div className="flex items-center gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-violet-50 text-violet-600"><KeyRound className="size-5" aria-hidden="true" /></span><h2 className="text-lg font-semibold text-slate-950">{auth.user.mfaFactor ? "備用救援碼" : "第四步：保存備用救援碼"}</h2></div>
+            <div className="flex items-center gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-violet-50 text-violet-600"><KeyRound className="size-5" aria-hidden="true" /></span><h2 id="backup-codes" className="scroll-mt-6 text-lg font-semibold text-slate-950">{auth.user.mfaFactor ? "備用救援碼" : "第四步：保存備用救援碼"}</h2></div>
             {recoveryCodes?.length ? (
               <>
                 <p className="mt-4 text-sm leading-6 text-slate-700">手機遺失或換新手機時，可以用這些救援碼救回帳號。每一組只能用一次。請現在就截圖、抄在紙上，或存進密碼管理員。離開這個頁面後就不會再顯示。建議先下載或複製，再按「我已保存」。</p>

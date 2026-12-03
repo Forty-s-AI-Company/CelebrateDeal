@@ -1123,3 +1123,12 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
   - 回滾後：舊程式的草稿 schema 是 `.strict()`，帶 `waitingVideoId` 的已存草稿在舊程式解析失敗，被當成無法讀取的草稿（編輯頁改用 Live 本身的值並要求重存；新建頁不列為可續編的草稿）；`Live.waitingVideoId` 留在資料庫、不再被讀取，重新部署新程式後恢復。
   - 部署交替期間：新程式上線前開啟、仍跑舊前端的精靈分頁不會送出 `waitingVideoId`，從這種分頁儲存會把該場直播的等候影片解除（寫回 NULL）；商家重新整理後再選一次即可，不影響其他欄位。
 - 目前 173 models、172 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-04 商家 owner／accountant 強制登記雙重驗證（A9-b ①，SEC-02，決策 9；無 migration）
+
+- 沒有新增 model、欄位或 migration；目前仍為 173 models、172 forward migrations。開關是部署設定 `MFA_ENROLLMENT_ENFORCED`（`src/lib/mfa-enrollment-enforcement.ts`）：未設定、空白或 `false`＝自願登記（與先前完全相同）；只有 `true` 強制。其他值讓 preflight 失敗（`src/lib/env.ts`），執行時視為未啟用，打錯字不會把商家擋在後台外。決策 9 採預設：關閉，由 owner 在真實收款前開啟；回滾＝移除變數後重新部署。
+- 範圍：目前 session 選到的 membership 角色是 `owner` 或 `accountant`、帳號沒有 `UserMfaFactor`、不是平台管理員。`admin`、`support`、其他舊角色、夥伴與平台管理員不受影響；判斷綁在被選到的 membership，同一帳號在 A 是 owner、在 B 是 admin 時，session 指向 A 才被擋、指向 B 照常。停權商家仍先導向停權頁。
+- 單一檢查點（與 F-036 相同的預設拒絕）：`getCurrentAuth` 對被擋的成員回 `vendor: null`、`member: null`、`mfaEnrollmentRequired: true`，另附 `mfaEnrollmentPending: { vendorId, role }`（只供設定頁與 `mfa_enabled` 稽核記錄商家，不用於授權）。因此所有讀 `vendor`／`member` 的頁面、Server Action 與 API 都拒絕；`requireVendorContext`、`requireVendorOwner` 導向 `/mfa/setup?reason=enrollment_required&next=<原頁>`；`requireMerchantApiActor` 回 403 `MFA_ENROLLMENT_REQUIRED`（`Cache-Control: private, no-store`）；`/` 直接導向設定頁。原頁取自呼叫端的 `nextPath`，沒有時取 `src/proxy.ts` 在每個文件請求設定的 `x-celebratedeal-request-path`（一律覆寫用戶端的值；超過 2048 字元只帶 pathname）；兩者都經 `safeInternalPath`，且不接受 `/mfa`、`/api` 開頭。
+- 不會死循環：`/mfa/setup`、`/mfa/verify`、`/api/settings/security/mfa/*` 與登出只用 `requireAuth`／不需要 vendor context；被擋時 `accountSecurityPath` 回 `/mfa/setup`（不是後台 layout 之下的 `/settings/security`），登記開始、完成與救援碼確認都停在設定頁，完成後依既有流程經 `/mfa/verify?next=<原頁>` 回原頁。已登記（有 factor）的帳號不經過這個檢查，既有「已登記但未驗證」流程不變。
+- 未包含（A9-b ②，另一個 PR）：SEC-01 —— 沒有 factor 的帳號登記前寄到登入 Email 的一次性驗證、登記與移除的通知信。在 ② 合併前，強制登記仍是「先到先登記」：持有密碼的人可以先替帳號登記自己的驗證器。
+- 測試：`src/lib/mfa-enrollment-enforcement.test.ts`（開關解析、角色、回傳路徑）、`src/lib/mfa-enrollment-enforcement.db.test.ts`（PostgreSQL：開關×角色×有無 factor 矩陣、旗標關閉時與先前相同、guard／Server Action／API 不可繞過、跨租戶 A owner／B admin、其他商家不受影響、登記後回原頁、設定頁不被擋）、`src/app/mfa/setup/page.test.tsx`（說明頁文案）、`src/lib/env.test.ts`（preflight）、`src/proxy.test.ts`（請求路徑標頭）。
