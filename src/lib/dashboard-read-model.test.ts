@@ -48,11 +48,12 @@ describe("dashboard read model", () => {
     const groupBy = vi.fn().mockResolvedValue([
       { status: "sent", _count: { _all: 7 } },
       { status: "failed", _count: { _all: 2 } },
+      { status: "exhausted", _count: { _all: 3 } },
     ]);
     const db = { emailDelivery: { groupBy } } as unknown as Parameters<typeof readDashboardEmailCounts>[0];
 
     await expect(readDashboardEmailCounts(db, "vendor-1", new Date("2026-08-01T00:00:00.000Z")))
-      .resolves.toEqual({ sent: 7, failed: 2 });
+      .resolves.toEqual({ sent: 7, failed: 5 });
     expect(groupBy).toHaveBeenCalledOnce();
   });
 

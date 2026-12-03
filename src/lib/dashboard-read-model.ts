@@ -162,11 +162,12 @@ export async function readDashboardEmailCounts(
       where: { vendorId, createdAt: { gte: createdAt } },
       _count: { _all: true },
     });
-    return { sent: countRows(rows, "sent"), failed: countRows(rows, "failed") };
+    // 「失敗」含重試用盡（exhausted），與單場直播報表口徑一致。
+    return { sent: countRows(rows, "sent"), failed: countRows(rows, "failed") + countRows(rows, "exhausted") };
   }
 
   const sent = await db.emailDelivery.count({ where: { vendorId, status: "sent", createdAt: { gte: createdAt } } });
-  const failed = await db.emailDelivery.count({ where: { vendorId, status: "failed", createdAt: { gte: createdAt } } });
+  const failed = await db.emailDelivery.count({ where: { vendorId, status: { in: ["failed", "exhausted"] }, createdAt: { gte: createdAt } } });
   return { sent, failed };
 }
 

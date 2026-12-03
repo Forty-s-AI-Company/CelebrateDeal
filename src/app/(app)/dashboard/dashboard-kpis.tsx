@@ -93,9 +93,11 @@ function DashboardMetricError() {
 }
 
 function DashboardKpiContent({ data }: { data: DashboardKpiData }) {
+  // 分子（不重複報名）與分母（觀看人次）不是同一群人，比例可能超過 100%；超過時不顯示會誤導的數字。
   const conversionRate = data.viewCount > 0
     ? Math.round((data.verifiedRegistrationCount / data.viewCount) * 1000) / 10
     : 0;
+  const conversionDisplay = conversionRate > 100 ? "超過 100%（口徑不同）" : `${conversionRate}%`;
   const kpis = [
     { label: "近 7 天觀看人次", value: data.viewCount, tone: "blue" },
     { label: "近 7 天報名", value: data.registrationCount, tone: "green" },
@@ -105,8 +107,8 @@ function DashboardKpiContent({ data }: { data: DashboardKpiData }) {
     { label: "近 7 天建立、完成付款且未退款的訂單", value: data.paidOrderCount, tone: "green" },
     { label: "近 7 天建立、完成付款且未退款的金額（TWD）", value: formatCurrency(data.paidAmountCents, "TWD"), tone: "green" },
     { label: "Email 寄送成功", value: data.emailSentCount, tone: "green" },
-    { label: "Email 寄送失敗", value: data.emailFailedCount, tone: "orange" },
-    { label: "已驗證報名／觀看", value: `${conversionRate}%`, tone: "gray" },
+    { label: "Email 寄送失敗（含重試用盡）", value: data.emailFailedCount, tone: "orange" },
+    { label: "已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）", value: conversionDisplay, tone: "gray" },
     { label: "近 7 天真實留言", value: data.viewerMessageCount, tone: "green" },
     { label: "排程留言腳本（設定數）", value: data.scheduledMessageCount, tone: "gray" },
   ] as const;
