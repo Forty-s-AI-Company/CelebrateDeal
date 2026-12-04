@@ -2,12 +2,13 @@ import { safeInternalPathOr } from "@/lib/safe-internal-path";
 import { isWp4BoundNonProductionRuntime } from "./wp4-runtime-boundary";
 import { WP4_SANDBOX_FIXTURE } from "./wp4-sandbox-fixture";
 import { createHash, randomBytes } from "node:crypto";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import type { Prisma, User, VendorMember } from "@prisma/client";
 import { betaAgreementGatePath, betaAgreementPending } from "@/lib/beta-agreement";
 import { getDb } from "@/lib/db";
 import { decryptMfaSecret } from "@/lib/mfa";
+import { mfaEnrollmentGatePath, mfaEnrollmentRequiredFor, mfaEnrollmentReturnPath, REQUEST_PATH_HEADER } from "@/lib/mfa-enrollment-enforcement";
 import { verifyPasswordAsync } from "@/lib/password";
 import { isVendorBackofficeRole, isVendorPartnerRole, PARTNER_PORTAL_PATH, signedInHomePath } from "@/lib/vendor-roles";
 import { isVendorSuspended, VENDOR_SUSPENDED_PATH } from "@/lib/vendor-suspension-state";
@@ -121,6 +122,40 @@ function vendorContext(selected: ChosenMembership) {
     };
   }
   return { vendor: selected?.vendor ?? null, member: selected, suspendedVendor: null };
+}
+
+/**
+ * A9-b: an owner/accountant without a factor, while MFA_ENROLLMENT_ENFORCED
+ * is on, never gets a vendor context either (same deny-by-default as F-036).
+ * The hold keeps which vendor and role are held, for the setup page and the
+ * enrolment audit entry only; it never authorizes anything.
+ */
+function mfaEnrollmentHold(user: UserWithMemberships, context: ReturnType<typeof vendorContext>) {
+  if (!context.member) return null;
+  const required = mfaEnrollmentRequiredFor({
+    hasFactor: Boolean(user.mfaFactor),
+    role: context.member.role,
+  });
+  return required ? { vendorId: context.member.vendorId, role: context.member.role } : null;
+}
+
+/**
+ * Where a held member goes back to after enrolment: the caller's own path,
+ * else the page the request was for, else none. The header is trustworthy
+ * only inside the proxy matcher (src/proxy.ts overwrites it there); `/api/*`
+ * is outside it, so API routes pass their own `nextPath`. Either value is
+ * still checked by mfaEnrollmentReturnPath.
+ */
+async function mfaEnrollmentGateFor(nextPath?: string) {
+  const explicit = mfaEnrollmentReturnPath(nextPath);
+  if (explicit) return mfaEnrollmentGatePath(explicit);
+  let requested: string | null = null;
+  try {
+    requested = (await headers()).get(REQUEST_PATH_HEADER);
+  } catch {
+    // No request headers (for example outside a request): no return path.
+  }
+  return mfaEnrollmentGatePath(mfaEnrollmentReturnPath(requested));
 }
 
 /** At least one active partner membership and no active non-partner membership. */
@@ -328,7 +363,11 @@ export async function getCurrentAuth(options: { allowUnverifiedMfa?: boolean } =
   }
 
   const selectedMembership = chooseVendor(session.user, session.vendorId);
-  const { vendor, member, suspendedVendor } = vendorContext(selectedMembership);
+  const context = vendorContext(selectedMembership);
+  const mfaEnrollmentPending = mfaEnrollmentHold(session.user, context);
+  const { vendor, member, suspendedVendor } = mfaEnrollmentPending
+    ? { ...context, vendor: null, member: null }
+    : context;
 
   return {
     session,
@@ -337,6 +376,9 @@ export async function getCurrentAuth(options: { allowUnverifiedMfa?: boolean } =
     member,
     // F-036: set only when the selected vendor is suspended; vendor and member are then null.
     suspendedVendor,
+    // A9-b: set only while enrolment is enforced for the selected membership; vendor and member are then null.
+    mfaEnrollmentRequired: Boolean(mfaEnrollmentPending),
+    mfaEnrollmentPending,
     isPlatformAdmin: isPlatformAdmin(session.user),
     // Judged on the raw selection so a suspended back-office member is never treated as partner-only.
     partnerPortalOnly: isPartnerPortalOnly(session.user, selectedMembership),
@@ -366,6 +408,8 @@ export async function requireVendorContext(nextPath?: string, fallbackPath = "/d
   const auth = await requireAuth({ nextPath: nextPath ? safeMfaNextPath(nextPath, fallbackPath) : undefined });
   // F-036: every back-office page, layout and Server Action of a suspended vendor ends here.
   if (auth.suspendedVendor) redirect(VENDOR_SUSPENDED_PATH);
+  // A9-b: an owner/accountant without a factor enrols first (MFA_ENROLLMENT_ENFORCED).
+  if (auth.mfaEnrollmentRequired) redirect(await mfaEnrollmentGateFor(nextPath));
   // Defense in depth: getCurrentAuth never selects a partner member.
   if (!auth.vendor || !auth.member || !isVendorBackofficeRole(auth.member.role)) {
     redirect(auth.isPlatformAdmin ? "/admin/billing/dashboard" : auth.partnerPortalOnly ? PARTNER_PORTAL_PATH : "/login?error=no_vendor");
@@ -506,6 +550,7 @@ export async function requireVendorOwner() {
   const auth = await requireAuth();
 
   if (auth.suspendedVendor) redirect(VENDOR_SUSPENDED_PATH);
+  if (auth.mfaEnrollmentRequired) redirect(await mfaEnrollmentGateFor());
   if (auth.partnerPortalOnly) redirect(PARTNER_PORTAL_PATH);
   if (!auth.vendor || !auth.member || auth.member.status !== ACTIVE_MEMBER_STATUS || auth.member.role !== "owner") {
     redirect("/settings/security?error=owner_required");

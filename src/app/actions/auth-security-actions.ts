@@ -38,6 +38,8 @@ import { accountLockRemainingSeconds, checkAccountRateLimit, consumeAccountRateL
 import { hasPendingVendorMemberInvitation } from "@/lib/vendor-member-invitation";
 import { completeMfaEnrollment, dismissMfaRecoveryCodes, startMfaEnrollment } from "@/lib/mfa-enrollment";
 import { regenerateMfaRecoveryCodes } from "@/lib/mfa-recovery-regeneration";
+import { mfaEnrollmentGatePath } from "@/lib/mfa-enrollment-enforcement";
+import { switchSessionVendor, switchTargetVendorId } from "@/lib/session-vendor-switch";
 
 const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_SOURCE_EMAIL_LIMIT = 5;
@@ -280,6 +282,23 @@ export async function startMfaEnrollmentAction(formData: FormData) {
 export async function confirmMfaEnrollmentAction(formData: FormData) {
   const result = await completeMfaEnrollment(formData);
   redirect(withMfaReturnPath(`${result.destination}?${result.ok ? "updated=mfa_enabled" : `error=${result.error}`}`, formData.get("next")));
+}
+
+/**
+ * A9-b review MINOR-2: an owner/accountant held at /mfa/setup who also
+ * belongs to another vendor moves this session there, like the "商家已暫停"
+ * page and the O-11 agreement gate (same switchSessionVendor). Only reachable
+ * while held; the target is re-checked in the switch transaction to be this
+ * user's own active membership where the account is not held too.
+ */
+export async function switchFromMfaEnrollmentGateAction(formData: FormData) {
+  await assertServerActionSecurity(formData);
+  const auth = await requireAuth({ nextPath: mfaEnrollmentGatePath() });
+  if (!auth.mfaEnrollmentRequired) redirect(signedInHomePath(auth));
+  const vendorId = switchTargetVendorId(formData);
+  if (!vendorId || vendorId === auth.mfaEnrollmentPending?.vendorId) redirect(mfaEnrollmentGatePath());
+  const switched = await switchSessionVendor(auth, vendorId, "mfa_enrollment_required");
+  redirect(switched ? "/dashboard" : mfaEnrollmentGatePath());
 }
 
 export async function verifyMfaAction(formData: FormData) {

@@ -49,6 +49,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "acceptBetaAgreementAction",
   "acceptVendorMemberInvitationAction",
   "switchFromBetaAgreementGateAction",
+  "switchFromMfaEnrollmentGateAction",
   "activateEmailSequenceAction",
   "addBuyerSupportReplyAction",
   "addCustomerTagAction",

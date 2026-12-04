@@ -80,6 +80,19 @@ describe("Content Security Policy headers (F-156)", () => {
     expect(policy).not.toMatch(/script-src[^;]*'unsafe-inline'/u);
   });
 
+  it("forwards the requested page for the MFA enrolment return path and replaces a client value (A9-b)", async () => {
+    const response = await proxy(request("/orders?status=paid", "GET", { "x-celebratedeal-request-path": "/evil" }));
+    expect(response.headers.get("x-middleware-request-x-celebratedeal-request-path")).toBe("/orders?status=paid");
+    const action = await proxy(request("/lives/live_1/analytics", "POST", { "x-celebratedeal-request-path": "/evil" }));
+    expect(action.headers.get("x-middleware-request-x-celebratedeal-request-path")).toBe("/lives/live_1/analytics");
+  });
+
+  it("drops a client value instead of forwarding an oversized path (A9-b)", async () => {
+    const response = await proxy(request(`/${"a".repeat(2100)}`, "GET", { "x-celebratedeal-request-path": "/evil" }));
+    expect(response.headers.get("x-middleware-request-x-celebratedeal-request-path")).toBeNull();
+    expect(response.headers.get("x-middleware-override-headers")).not.toContain("x-celebratedeal-request-path");
+  });
+
   it("replaces a client-supplied nonce or CSP request header", async () => {
     const response = await proxy(request("/login", "GET", {
       "x-nonce": "AAAAAAAAAAAAAAAAAAAAAA==",
