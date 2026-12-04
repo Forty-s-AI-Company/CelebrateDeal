@@ -1051,3 +1051,113 @@ describe("payment webhook provider selection", () => {
     expect(consoleInfo).not.toHaveBeenCalled();
   });
 });
+
+describe("payment webhook processing failure alert (A8-a)", () => {
+  const sensitive = {
+    email: "buyer-a8@example.test",
+    cardLast4: "4242",
+    buyerPhone: "0912000000",
+    secretMarker: "A8-PAYLOAD-SECRET-MARKER",
+  };
+  const normalizedPayload = {
+    provider: "payuni",
+    eventId: "provider-event-a8",
+    eventType: "paid",
+    orderNumber: "CD-A8-ORDER",
+    metadata: sensitive,
+  };
+
+  function failingCallback() {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    mocks.payUniNormalizePayload.mockResolvedValue({ payload: normalizedPayload, rawPayload: { ...sensitive } });
+  }
+
+  it("raises one error-level alert with bounded identifiers and no payload when processing throws", async () => {
+    failingCallback();
+    const event = { id: "webhook-event-a8", status: "received", retryCount: 0, maxRetries: 5 };
+    mocks.webhookEventFindUnique.mockResolvedValueOnce(event).mockResolvedValueOnce({ ...event, status: "retrying" });
+    mocks.processPaymentWebhook.mockRejectedValueOnce(new Error(`database failure ${sensitive.email} ${sensitive.secretMarker}`));
+
+    const response = await POST(webhookRequest("?provider=payuni&source=notify"));
+
+    expect(response.status).toBe(500);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [error, context, options] = mocks.captureOperationalError.mock.calls[0]!;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Payment webhook processing failed");
+    expect(context).toEqual({
+      source: "payment_webhook",
+      operation: "processing_failed",
+      provider: "payuni",
+      status: "processing_failed",
+      callbackSource: "notify",
+      webhookEventId: event.id,
+    });
+    expect(options).toEqual({ level: "error", fingerprint: ["payment-webhook-processing-failed", "payuni", "processing_failed"] });
+    const serialized = JSON.stringify(mocks.captureOperationalError.mock.calls.map(([, ctx, opts]) => [ctx, opts]));
+    for (const value of [...Object.values(sensitive), "CD-A8-ORDER", "provider-event-a8", "database failure"]) {
+      expect(serialized).not.toContain(value);
+    }
+  });
+
+  it("alerts only once while the provider keeps redelivering the same failing event", async () => {
+    failingCallback();
+    const received = { id: "webhook-event-a8-repeat", status: "received", retryCount: 0, maxRetries: 5 };
+    mocks.webhookEventFindUnique
+      // First delivery: first claim, then the failure re-read.
+      .mockResolvedValueOnce(received)
+      .mockResolvedValueOnce({ ...received, status: "retrying" })
+      // Second delivery: the failed event is reclaimed as a retry.
+      .mockResolvedValueOnce({ ...received, status: "failed", retryCount: 1 })
+      .mockResolvedValueOnce({ ...received, status: "retrying", retryCount: 2 })
+      // Third delivery: same again.
+      .mockResolvedValueOnce({ ...received, status: "failed", retryCount: 2 })
+      .mockResolvedValueOnce({ ...received, status: "retrying", retryCount: 3 });
+    mocks.processPaymentWebhook.mockRejectedValue(new Error("Inventory reservation changed concurrently."));
+
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      statuses.push((await POST(webhookRequest("?provider=payuni&source=notify"))).status);
+    }
+
+    expect(statuses).toEqual([500, 500, 500]);
+    expect(mocks.processPaymentWebhook).toHaveBeenCalledTimes(3);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+      status: "inventory_conflict", webhookEventId: received.id,
+    }), expect.objectContaining({ level: "error" }));
+  });
+
+  it("does not alert when the failure converges to an already processed event", async () => {
+    failingCallback();
+    const event = { id: "webhook-event-a8-converged", status: "received", retryCount: 0, maxRetries: 5 };
+    mocks.webhookEventFindUnique
+      .mockResolvedValueOnce(event)
+      .mockResolvedValueOnce({ ...event, status: "processed", vendorId: null, payload: {} });
+    mocks.processPaymentWebhook.mockRejectedValueOnce(new Error("付款 webhook 事件處理權已變更。"));
+
+    const response = await POST(webhookRequest("?provider=payuni&source=notify"));
+
+    expect(response.status).toBe(200);
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("keeps the fail-closed 500 response when the alert sink throws", async () => {
+    failingCallback();
+    const event = { id: "webhook-event-a8-sink", status: "received", retryCount: 0, maxRetries: 5 };
+    mocks.webhookEventFindUnique.mockResolvedValueOnce(event).mockResolvedValueOnce({ ...event, status: "retrying" });
+    mocks.processPaymentWebhook.mockRejectedValueOnce(new Error("temporary failure"));
+    mocks.captureOperationalError.mockImplementationOnce(() => { throw new Error("alert sink unavailable"); });
+
+    const response = await POST(webhookRequest("?provider=payuni&source=notify"));
+
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toMatchObject({ code: "processing_failed", eventId: event.id });
+    expect(mocks.webhookEventUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: event.id, status: "retrying", retryCount: 0 },
+      data: expect.objectContaining({ status: "failed" }),
+    }));
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ action: "payment_webhook_failed" }));
+  });
+});
