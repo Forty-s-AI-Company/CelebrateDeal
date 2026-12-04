@@ -77,6 +77,8 @@ export const LIVE_VIEWER_PROFILE_READ_TIMEOUT_MS = 6_000;
 export type LiveViewerProfileReadResult =
   | { status: "ready"; profile: LiveViewerProfile | null; suggestedNickname: string | null }
   | { status: "unavailable" }
+  /** 403: the admission session is not usable yet (or any more). Not a failed read; see `readLiveViewerProfileWithRetry`. */
+  | { status: "denied" }
   | { status: "error" };
 
 /**
@@ -116,6 +118,7 @@ export async function fetchLiveViewerProfile(input: {
     abort = abortAfter(input.timeoutMs ?? LIVE_VIEWER_PROFILE_READ_TIMEOUT_MS, input.signal);
     const query = new URLSearchParams({ vendorId: input.vendorId, liveId: input.liveId });
     const response = await (input.fetchImpl ?? fetch)(`${LIVE_VIEWER_PROFILE_ENDPOINT}?${query.toString()}`, { headers: CLIENT_HEADERS, signal: abort.signal });
+    if (response.status === 403) return { status: "denied" };
     if (!response.ok) return { status: "error" };
     const payload: unknown = await response.json();
     if (!isObject(payload)) return { status: "error" };
@@ -129,6 +132,46 @@ export async function fetchLiveViewerProfile(input: {
     return { status: "error" };
   } finally {
     abort?.dispose();
+  }
+}
+
+/**
+ * A 403 on the read means the admission session is not in place yet (the read
+ * raced the admission request), so the viewer is not "let in" by it: the read
+ * is repeated a few times. Network errors, 5xx and timeouts still fail open at
+ * once, and so does a 403 that never clears (a viewer is never locked out).
+ */
+export const LIVE_VIEWER_PROFILE_DENIED_RETRIES = 5;
+export const LIVE_VIEWER_PROFILE_DENIED_RETRY_DELAY_MS = 500;
+
+function waitUnlessAborted(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+export async function readLiveViewerProfileWithRetry(input: {
+  vendorId: string;
+  liveId: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  deniedRetries?: number;
+  retryDelayMs?: number;
+}): Promise<Exclude<LiveViewerProfileReadResult, { status: "denied" }>> {
+  const retries = input.deniedRetries ?? LIVE_VIEWER_PROFILE_DENIED_RETRIES;
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await fetchLiveViewerProfile(input);
+    if (result.status !== "denied") return result;
+    if (attempt >= retries || input.signal?.aborted) return { status: "error" };
+    await waitUnlessAborted(input.retryDelayMs ?? LIVE_VIEWER_PROFILE_DENIED_RETRY_DELAY_MS, input.signal);
   }
 }
 
@@ -244,7 +287,7 @@ export function useLiveViewerProfile({ vendorId, liveId, enabled }: { vendorId: 
     queueMicrotask(() => {
       if (!disposed) setState((previous) => keepsOpenRoom(previous, scope) ? previous : emptyProfileState(scope, "loading"));
     });
-    fetchLiveViewerProfile({ vendorId, liveId, signal: controller.signal })
+    readLiveViewerProfileWithRetry({ vendorId, liveId, signal: controller.signal })
       .then((result) => {
         if (disposed) return;
         if (result.status === "error") return setState(failedReadState(scope));
