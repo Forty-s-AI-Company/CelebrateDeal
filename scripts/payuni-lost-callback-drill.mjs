@@ -38,9 +38,10 @@ import { STAGING_ALIAS_HOST } from "./secure-staging-runner.mjs";
  * then pays it in PayUni Sandbox with the callback targets withheld: before
  * the UPP form is posted, the runner decrypts the server-built EncryptInfo with
  * the Sandbox key, proves every field is the one the application built
- * (merchant, order number, server amount, card-only flag, the two staging
- * callback URLs), and replaces only NotifyURL and ReturnURL with a path that
- * has no route on staging. PayUni's Notify then gets a 404 and the payer's
+ * (merchant, order number, server amount, card-only flag, the payment deadline
+ * `TradeLExpireSec` (A7), the two staging callback URLs), and replaces only
+ * NotifyURL and ReturnURL with a path that has no route on staging. PayUni's
+ * Notify then gets a 404 and the payer's
  * Return POST is answered inside the isolated browser, so the application
  * never learns about the payment. Amount, order number and merchant are never
  * changed. The signed Return is decrypted in memory only to prove PayUni

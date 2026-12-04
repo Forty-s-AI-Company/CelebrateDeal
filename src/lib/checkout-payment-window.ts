@@ -1,4 +1,7 @@
-// A7 PR ①: one place for the buyer checkout payment window.
+// A7 PR ①: one place for the PayUni UPP payment window. `createCheckoutSession`
+// sends it on every UPP checkout (buyer product checkout, platform plan
+// subscription, invoice and post-purchase recovery); only the buyer checkout
+// holds stock, so the relation below is about that one.
 //
 // A buyer checkout holds stock for INVENTORY_RESERVATION_TTL_MS. PayUni's UPP
 // page is told to stop accepting payment after PAYUNI_TRADE_EXPIRE_SEC
@@ -10,6 +13,13 @@
 //
 // This module has no imports on purpose: `payuni.ts` reads it without pulling
 // in `inventory-reservations.ts` (which imports `commerce-orders` and `db`).
+//
+// Trade-off: the check at the bottom runs when the module loads, so a wrong
+// constant breaks every route that imports `payuni.ts` or
+// `inventory-reservations.ts`, not just checkout. That is deliberate: the
+// values are compile-time constants, any test importing them fails first, so
+// CI stops the change long before a deploy; failing loudly beats silently
+// sending PayUni a value it rejects on every checkout.
 
 export const INVENTORY_RESERVATION_TTL_MS = 30 * 60 * 1000;
 
@@ -34,8 +44,8 @@ export type CheckoutPaymentWindow = {
  * PayUni would refuse the `TradeLExpireSec` value (every buyer checkout would
  * then fail on the UPP page).
  */
-export function assertCheckoutPaymentWindow(window: CheckoutPaymentWindow): void {
-  const { reservationTtlMs, tradeExpireSec, notifyGraceMs } = window;
+export function assertCheckoutPaymentWindow(paymentWindow: CheckoutPaymentWindow): void {
+  const { reservationTtlMs, tradeExpireSec, notifyGraceMs } = paymentWindow;
   if (!Number.isInteger(tradeExpireSec)
     || tradeExpireSec < PAYUNI_TRADE_EXPIRE_SEC_MIN
     || tradeExpireSec > PAYUNI_TRADE_EXPIRE_SEC_MAX) {

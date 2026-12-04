@@ -64,7 +64,7 @@
 | gate | 說明 | 狀態 |
 |---|---|---|
 | G-0.1 | 要部署的 master 含 #485（`git merge-base --is-ancestor b5ccee8c <部署 SHA>`） | 已成立（撰寫時 master `6f3de05e` 為後代） |
-| G-0.2 | B03-07：付款事實先記帳、庫存不足標記超賣並建立退款或工單；`TradeLExpireSec` ≤ 保留 TTL。完成前**不得在 Production 啟用 webhook-retry 排程**（`scheduled-jobs-runbook.md` §3.1）。程式送出的 `TradeLExpireSec` 為 600 秒（`payuni.ts`） | 文件仍標「Production 上線前硬性 gate」，本次未找到已完成證據，**待主對話在切換前重新查證** |
+| G-0.2 | B03-07：付款事實先記帳、庫存不足標記超賣並建立退款或工單；`TradeLExpireSec` ≤ 保留 TTL。完成前**不得在 Production 啟用 webhook-retry 排程**（`scheduled-jobs-runbook.md` §3.1）。程式送出的 `TradeLExpireSec` 為 600 秒（`payuni.ts`；買家等 UPP 結帳自 A7 PR ① 起才送，之前只有綁卡送）。**切換前重新確認** staging Sandbox 驗證結果（`payuni-payment-callback-runbook.md` §5 第 10 項）與 A7 PR ② 是否已合併 | 文件仍標「Production 上線前硬性 gate」，本次未找到已完成證據，**待主對話在切換前重新查證** |
 | G-0.3 | RR-03（人工對帳結案工具）與 R448-03（UPP 回呼不得讀 `VendorId`／`VendorSlug`／`ReferralCode`）：`payuni-payment-callback-runbook.md` §4 標為「正式收款前必修」 | 同上，**待查證**；未完成時 Production 不開放真實結帳 |
 | G-0.4 | `PRODUCTION_DATABASE_URL` 與備份 workflow 指向的專案 ref 與 O-15 的決定一致 | 待 S4 |
 | G-0.5 | Production 資料庫現況：是否有需要保留的加密欄位、雜湊索引或 MFA；有哪些 `platform_admin`；`BillingPlan`（`starter`、`growth`、`team-pro`）是否存在。主對話無法讀取 Production | **待 owner 以唯讀連線查詢並回報筆數**（只回數字，不回個資） |

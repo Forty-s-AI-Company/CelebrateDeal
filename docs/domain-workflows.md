@@ -327,7 +327,12 @@
 
 ### 付款期限與庫存保留（A7 PR ①）
 
-買家結帳建立時保留庫存 30 分鐘（`INVENTORY_RESERVATION_TTL_MS`）；送給 PayUni UPP 的 `TradeLExpireSec` 是 600 秒（`PAYUNI_TRADE_EXPIRE_SEC`），讓付款頁在庫存保留到期前就停止收款。兩個值與中間的餘裕（`PAYMENT_NOTIFY_GRACE_MS`，10 分鐘，涵蓋表單送出延遲、刷卡授權收尾、Notify／Return 送達與時鐘差）都在 `src/lib/checkout-payment-window.ts`，模組載入時檢查「期限＋餘裕 ≤ 保留」與「60 ≤ 期限 ≤ 600」，不成立就丟錯（`checkout-payment-window.test.ts` 鎖住）。PayUni 只接受 60～600 秒，所以送不出 30 分鐘；保留不縮短。綁卡驗證（`createPaymentMethodSetupSession`）原本就送 600，不受影響。lost-callback drill 的 UPP 欄位白名單（`scripts/payuni-lost-callback-drill.mjs` 的 `UPP_ENCRYPTED_FIELDS`／`UPP_TRADE_EXPIRE_SEC`）要跟著 checkout 實際送出的欄位改，否則 staging drill 會 `FORM_FIELDS_REJECTED`。付款期限只降低、不消除晚到付款：保留到期後才到的已收款通知仍走既有「逾時後 paid」路徑（售完時的處理是 A7 PR ②）。
+- **送什麼**：所有 PayUni UPP 結帳（買家商品結帳、方案訂閱、帳單付款、加購恢復，都經 `createCheckoutSession`）送 `TradeLExpireSec=600`（`PAYUNI_TRADE_EXPIRE_SEC`）。綁卡驗證（`createPaymentMethodSetupSession`）原本就送 600，不受影響。PayUni 文件寫明不帶時預設就是 600，所以本 PR 可能只是把預設值寫明並以測試鎖住，實際行為不變；Sandbox 驗證確認。
+- **與庫存保留的關係**：只有買家商品結帳保留庫存，保留 30 分鐘（`INVENTORY_RESERVATION_TTL_MS`）。付款頁在保留到期前就停止收款，中間留 10 分鐘餘裕（`PAYMENT_NOTIFY_GRACE_MS`，涵蓋表單送出延遲、刷卡授權收尾、Notify／Return 送達與時鐘差）。三個值都在 `src/lib/checkout-payment-window.ts`，模組載入時檢查「期限＋餘裕 ≤ 保留」與「60 ≤ 期限 ≤ 600」，不成立就丟錯（`checkout-payment-window.test.ts` 鎖住）。PayUni 只接受 60～600 秒，送不出 30 分鐘；保留不縮短。
+- **舊表單重送（待 Sandbox 確認）**：買家結帳以同一個冪等鍵重送時（`src/app/api/payments/checkout/route.ts` 的重送路徑，約 :834-855），以及方案結帳「繼續付款」（`platform-plan-checkout.ts` 的 `reuse`，沒有時間上限）時，回傳的是當初存下的表單，`Timestamp` 是舊的。若 PayUni 從 `Timestamp` 起算期限，超過 10 分鐘的舊表單送出會被拒；若從打開付款頁才起算，舊表單仍可付款，付款可能晚於庫存保留到期。後者成立時，A7 PR ② 要在重送路徑加「表單太舊就不回傳、改請買家重新結帳」的檢查（本 PR 不實作）。
+- **drill 白名單**：lost-callback drill 的 UPP 欄位白名單（`scripts/payuni-lost-callback-drill.mjs` 的 `UPP_ENCRYPTED_FIELDS`／`UPP_TRADE_EXPIRE_SEC`）要跟著 checkout 實際送出的欄位改，否則 staging drill 會 `FORM_FIELDS_REJECTED`。
+- **合併前無法在 Sandbox 驗證**：所有 PayUni Sandbox 付款流程（`secure-staging-validation.yml` 的 WP4 任務、`staging-payuni-lost-callback.yml`）都只能從受保護的 master 觸發，且 `source_sha` 必須已在 master 上（`verifyShaOnProtectedMaster`），只打固定 staging alias；alias 只由 `staging-auto-deploy.yml` 指向 master 的新部署，`ai/**` 分支的 Vercel Git 部署是關閉的。所以本 PR 只能合併後在 staging 驗證，失敗就 revert（staging 會自動部署 revert）。
+- **限制**：付款期限只降低、不消除晚到付款：保留到期後才到的已收款通知仍走既有「逾時後 paid」路徑（售完時的處理是 A7 PR ②）。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 
