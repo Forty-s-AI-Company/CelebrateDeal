@@ -6,7 +6,7 @@ import { getDb } from "@/lib/db";
 // A6 (R-09) against PostgreSQL with the real session lookup, requireAuth and
 // requireFinanceAdmin: only cookies, redirects and cache revalidation are
 // synthetic. Every account, vendor, order and payment row is synthetic.
-const state = vi.hoisted(() => ({ token: "" }));
+const state = vi.hoisted(() => ({ token: "", payUniRefund: vi.fn() }));
 vi.mock("next/headers", () => ({
   cookies: vi.fn(async () => ({
     get: (name: string) => (name === "__Host-celebrate_session" && state.token ? { value: state.token } : undefined),
@@ -18,6 +18,7 @@ vi.mock("next/headers", () => ({
 vi.mock("next/navigation", () => ({
   redirect: (url: string): never => { throw new Error(`redirect:${url}`); },
   notFound: (): never => { throw new Error("not_found"); },
+  useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock("next/cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("next/cache")>()),
@@ -26,8 +27,12 @@ vi.mock("next/cache", async (importOriginal) => ({
 }));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined) }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => <input type="hidden" name="_csrf" value="csrf-synthetic" /> }));
+// The PayUni provider call is synthetic; the action, guard and redirects are real.
+vi.mock("@/lib/payuni-refund-execution", () => ({ executePayUniRefund: state.payUniRefund }));
 
 import AdminBillingRefundsPage from "./page";
+import { refundPaymentTransactionAction } from "@/app/actions";
+import AdminSupportHandoffDetailPage from "@/app/admin/support-cases/[id]/page";
 import {
   listPendingRefunds,
   parseRefundSearchParams,
@@ -123,6 +128,9 @@ async function createSupportCase(vendorId: string, paymentId: string, createdByM
       checkoutIdempotencyKey: randomUUID(),
       checkoutIdentityHash: randomBytes(32).toString("base64url"),
       primaryPaymentTransactionId: paymentId,
+      status: "paid",
+      paidAmountCents: 10_000,
+      paidAt: new Date(),
       subtotalAmountCents: 10_000,
       totalAmountCents: 10_000,
       buyerEncryptedEnvelope: "synthetic-not-real-pii",
@@ -161,6 +169,7 @@ let paymentsA: Awaited<ReturnType<typeof createPayment>>[];
 
 beforeEach(async () => {
   state.token = "";
+  state.payUniRefund.mockReset();
   tenantA = await createTenant("a");
   tenantB = await createTenant("b");
   const now = Date.now();
@@ -173,6 +182,7 @@ beforeEach(async () => {
 afterEach(async () => {
   const db = getDb();
   await db.auditLog.deleteMany({ where: { OR: [{ actorId: { in: created.userIds } }, { vendorId: { in: created.vendorIds } }] } });
+  await db.supportRefundHandoff.deleteMany({ where: { vendorId: { in: created.vendorIds } } });
   await db.supportCase.deleteMany({ where: { vendorId: { in: created.vendorIds } } });
   await db.commerceOrder.deleteMany({ where: { vendorId: { in: created.vendorIds } } });
   await db.refundRecord.deleteMany({ where: { vendorId: { in: created.vendorIds } } });
@@ -292,4 +302,141 @@ describe("A6 refund page guard (PostgreSQL)", { timeout: 30_000 }, () => {
       }
     },
   );
+});
+
+function refundForm(entries: Record<string, string>) {
+  const data = new FormData();
+  for (const [key, value] of Object.entries(entries)) data.set(key, value);
+  return data;
+}
+
+async function paymentSnapshot(id: string) {
+  const db = getDb();
+  const [payment, refunds] = await Promise.all([
+    db.paymentTransaction.findUniqueOrThrow({ where: { id }, select: { status: true, refundedAmountCents: true, refundedAt: true } }),
+    db.refundRecord.count({ where: { paymentTransactionId: id } }),
+  ]);
+  return { payment, refunds };
+}
+
+describe("A6 refund action returns to the page it was posted from (PostgreSQL)", { timeout: 30_000 }, () => {
+  let adminId: string;
+  beforeEach(async () => {
+    adminId = (await createUser("platform-admin-action", { platformRole: "platform_admin" })).id;
+  });
+
+  it("renders the refund form on the search page with the search page as its return path", async () => {
+    await signIn(adminId, null);
+    const target = paymentsA[19];
+    const html = await renderPage({ q: target.orderNumber! });
+    expect(html).toContain(`data-testid="billing-refund-${target.id}"`);
+    expect(html).toContain(`name="id" value="${target.id}"`);
+    expect(html).toContain(`name="returnTo" value="/admin/billing/refunds?q=${target.orderNumber}"`);
+    // The form never carries an amount from the server or a settlement month.
+    expect(html).not.toContain('name="monthKey"');
+
+    // Result codes the action appends are shown; unknown codes are ignored.
+    expect(await renderPage({ q: target.orderNumber!, error: "refund" })).toContain('data-testid="refund-search-error"');
+    for (const error of ["__proto__", "constructor", "other"]) {
+      expect(await renderPage({ q: target.orderNumber!, error })).not.toContain('data-testid="refund-search-error"');
+    }
+  });
+
+  it("returns to the search page after a completed, ambiguous or rejected refund", async () => {
+    await signIn(adminId, null);
+    const target = paymentsA[19];
+    const returnTo = `/admin/billing/refunds?q=${target.orderNumber}`;
+
+    state.payUniRefund.mockResolvedValueOnce({ disposition: "completed" });
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", reason: "合成退款", returnTo })))).error)
+      .toBe(`redirect:${returnTo}`);
+    expect(state.payUniRefund).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ transactionId: target.id, refundAmountCents: 4_000 }));
+
+    state.payUniRefund.mockResolvedValueOnce({ disposition: "provider_result_ambiguous" });
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", returnTo: `${returnTo}&error=refund` })))).error)
+      .toBe(`redirect:${returnTo}&error=refund_reconciliation_required`);
+
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "1e3", returnTo })))).error)
+      .toBe(`redirect:${returnTo}&error=refund`);
+    expect(state.payUniRefund).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["an external URL", "https://evil.example/admin/billing/refunds"],
+    ["a protocol-relative URL", "//evil.example/admin/billing/refunds"],
+    ["a backslash host", "/\\evil.example"],
+    ["a page outside the allowlist", "/admin/billing/settlements"],
+    ["a path that normalizes elsewhere", "/admin/billing/refunds/../../../settings"],
+    ["a missing value", undefined],
+  ])("returns to the dashboard when returnTo is %s", async (_label, returnTo) => {
+    await signIn(adminId, null);
+    const target = paymentsA[3];
+    const entries = { id: target.id, refundAmount: "40", ...(returnTo === undefined ? {} : { returnTo }) };
+
+    state.payUniRefund.mockResolvedValueOnce({ disposition: "completed" });
+    expect((await settle(refundPaymentTransactionAction(refundForm(entries)))).error).toBe("redirect:/admin/billing/dashboard");
+    state.payUniRefund.mockResolvedValueOnce({ disposition: "provider_result_ambiguous" });
+    expect((await settle(refundPaymentTransactionAction(refundForm(entries)))).error).toBe("redirect:/admin/billing/dashboard?error=refund_reconciliation_required");
+  });
+
+  it("sends a stale step-up back through MFA to the validated return path only", async () => {
+    const admin = await createUser("platform-admin-stale", { platformRole: "platform_admin" });
+    const token = randomBytes(32).toString("base64url");
+    await getDb().userSession.create({
+      data: { userId: admin.id, tokenHash: createHash("sha256").update(token).digest("hex"), mfaVerifiedAt: new Date(Date.now() - 16 * MINUTE), expiresAt: new Date(Date.now() + 60 * MINUTE) },
+    });
+    state.token = token;
+    const target = paymentsA[5];
+    const before = await paymentSnapshot(target.id);
+    const returnTo = `/admin/billing/refunds?q=${target.orderNumber}`;
+
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", returnTo })))).error)
+      .toBe(`redirect:/mfa/verify?reason=step_up&next=${encodeURIComponent(returnTo)}`);
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", returnTo: "https://evil.example/" })))).error)
+      .toBe(`redirect:/mfa/verify?reason=step_up&next=${encodeURIComponent("/admin/billing/dashboard")}`);
+    expect(state.payUniRefund).not.toHaveBeenCalled();
+    expect(await paymentSnapshot(target.id)).toEqual(before);
+  });
+
+  it.each(["owner", "accountant"] as const)(
+    "two-tenant negative: a %s of vendor B cannot refund A's or B's payment from the search page",
+    async (role) => {
+      const paymentB = await createPayment(tenantB.vendor.id, new Date(Date.now() - 2 * DAY));
+      await signIn(tenantB[role].id, tenantB.vendor.id);
+      for (const target of [paymentsA[19], paymentB]) {
+        const before = await paymentSnapshot(target.id);
+        expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", returnTo: `/admin/billing/refunds?q=${target.orderNumber}` })))).error)
+          .toBe("redirect:/dashboard");
+        expect(await paymentSnapshot(target.id)).toEqual(before);
+      }
+      expect(state.payUniRefund).not.toHaveBeenCalled();
+    },
+  );
+
+  it("links a support refund handoff straight to its order on the search page", async () => {
+    await signIn(adminId, null);
+    const target = paymentsA[24];
+    const supportCase = await createSupportCase(tenantA.vendor.id, target.id, tenantA.ownerMember.id);
+    const handoff = await getDb().supportRefundHandoff.create({
+      data: {
+        vendorId: tenantA.vendor.id,
+        supportCaseId: supportCase.id,
+        orderId: supportCase.orderId,
+        paymentTransactionId: target.id,
+        requestedByMemberId: tenantA.ownerMember.id,
+        requestedAmountCents: 4_000,
+        // Envelope-shaped synthetic value; it does not decrypt, so the page shows the "unavailable" note.
+        reasonEncryptedEnvelope: `v1.${"A".repeat(16)}.${"B".repeat(22)}.synthetic`,
+      },
+    });
+
+    const html = renderToStaticMarkup(await AdminSupportHandoffDetailPage({ params: Promise.resolve({ id: handoff.id }) }));
+    const href = `/admin/billing/refunds?q=${target.orderNumber}`;
+    expect(html).toContain(`href="${href}"`);
+
+    // Following the link lands on exactly this order, with its refund form.
+    const page = await renderPage({ q: target.orderNumber! });
+    expect(page).toContain(`data-testid="refund-search-row-${target.id}"`);
+    expect(page).toContain(`data-testid="billing-refund-${target.id}"`);
+  });
 });

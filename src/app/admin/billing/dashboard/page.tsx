@@ -1,9 +1,9 @@
 import Link from "next/link";
-import { AlertTriangle, Banknote, ReceiptText, RotateCcw, ShieldCheck, WalletCards } from "lucide-react";
-import { refundPaymentTransactionAction } from "@/app/actions";
+import { AlertTriangle, Banknote, ReceiptText, ShieldCheck, WalletCards } from "lucide-react";
 import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
 import { RefundResultNotice } from "@/components/billing/refund-result-notice";
+import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
@@ -175,27 +175,7 @@ export default async function AdminBillingDashboardPage() {
                       </Link>
                     </div>
                   ) : canRefund ? (
-                  <form data-testid={`billing-refund-${transaction.id}`} action={refundPaymentTransactionAction} className="mt-3 grid gap-2 rounded-lg bg-slate-50 p-3">
-                    <CsrfField />
-                    <input type="hidden" name="id" value={transaction.id} />
-                    <p className="text-xs text-slate-500">退款計入完成當月的月結；該月已鎖定時自動計入下一期。</p>
-                    <div className="grid grid-cols-3 gap-2">
-                      <input aria-label="退款金額" name="refundAmount" type="number" step="1" placeholder="退款" className="h-9 rounded-md border border-border px-2 text-xs" />
-                      <input aria-label="退金流費" name="gatewayFeeRefund" type="number" step="1" placeholder="退金流費" className="h-9 rounded-md border border-border px-2 text-xs" />
-                      <input aria-label="退平台費" name="platformFeeRefund" type="number" step="1" placeholder="退平台費" className="h-9 rounded-md border border-border px-2 text-xs" />
-                    </div>
-                    <div className="grid grid-cols-[1fr_auto] gap-2">
-                      <input aria-label="退款原因" name="reason" placeholder="退款原因" className="h-9 rounded-md border border-border px-2 text-xs" />
-                      <FormSubmitButton
-                        className="inline-flex h-9 items-center gap-1 rounded-md bg-orange-700 px-3 text-xs font-semibold text-white hover:bg-orange-800"
-                        pendingChildren="退款處理中…"
-                        pendingMessage="正在建立退款，請勿重複送出。"
-                      >
-                        <RotateCcw size={13} />
-                        退款
-                      </FormSubmitButton>
-                    </div>
-                  </form>
+                    <RefundTransactionForm transactionId={transaction.id} returnTo="/admin/billing/dashboard" />
                   ) : (
                     <p data-testid={`billing-refund-unavailable-${transaction.id}`} className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
                       此交易目前不可建立新退款。

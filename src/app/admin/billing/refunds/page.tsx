@@ -1,5 +1,7 @@
 import Link from "next/link";
 import { Search } from "lucide-react";
+import { RefundResultNotice } from "@/components/billing/refund-result-notice";
+import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import {
   formatWaitingDuration,
@@ -48,7 +50,13 @@ function Pagination({ label, page, pageCount, hrefFor }: { label: string; page: 
   );
 }
 
-function RefundAction({ transaction }: { transaction: RefundSearchItem }) {
+/** Result codes RefundResultNotice does not cover (it handles the provider-state ones). */
+const LOCAL_ERROR_MESSAGES: Record<string, string> = {
+  refund: "退款沒有建立：請確認退款金額、退金流費與退平台費沒有超過可退金額，且交易狀態可以退款。",
+  refund_provider_unsupported: "這筆交易的付款方式在目前環境不能退款，系統沒有建立任何退款。",
+};
+
+function RefundAction({ transaction, returnTo }: { transaction: RefundSearchItem; returnTo: string }) {
   const hasPendingRefund = transaction._count.refunds > 0;
   if (hasPendingRefund) {
     return (
@@ -62,9 +70,10 @@ function RefundAction({ transaction }: { transaction: RefundSearchItem }) {
   }
   const canRefund = (transaction.status === "paid" || transaction.status === "partially_refunded")
     && transaction.refundedAmountCents < transaction.grossAmountCents;
+  if (canRefund) return <RefundTransactionForm transactionId={transaction.id} returnTo={returnTo} />;
   return (
     <p data-testid={`refund-search-state-${transaction.id}`} className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
-      {canRefund ? "可建立退款。" : "此交易目前不可建立新退款。"}
+      此交易目前不可建立新退款。
     </p>
   );
 }
@@ -120,7 +129,10 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
   await requireFinanceAdmin();
-  const filters = parseRefundSearchParams(await searchParams);
+  const rawParams = await searchParams;
+  const filters = parseRefundSearchParams(rawParams);
+  const errorCode = Array.isArray(rawParams?.error) ? rawParams.error[0] : rawParams?.error;
+  const localError = errorCode && Object.hasOwn(LOCAL_ERROR_MESSAGES, errorCode) ? LOCAL_ERROR_MESSAGES[errorCode] : null;
   const db = getDb();
   // Sequential reads: the staging Transaction Pooler runs a single connection
   // (see the dashboard page), so parallel queries would time out there.
@@ -135,6 +147,8 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
         description="以訂單編號、金流交易編號或客服案件編號找出任何日期的交易；上方列出所有尚未確認結果的退款。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
+      <RefundResultNotice />
+      {localError ? <p role="alert" data-testid="refund-search-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{localError}</p> : null}
 
       <Card className="mb-6 overflow-hidden p-0">
         <div className="border-b border-border px-5 py-4">
@@ -214,7 +228,7 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
                       ) : null}
                     </dl>
                   </div>
-                  <RefundAction transaction={transaction} />
+                  <RefundAction transaction={transaction} returnTo={refundSearchHref({ ...filters, page: results.page })} />
                 </li>
               ))}
             </ul>
