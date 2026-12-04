@@ -168,7 +168,7 @@ Prisma 把整份 `migration.sql` 以單一多語句查詢送出，PostgreSQL 會
    ```
 
    常見原因：migration 內的 preflight `RAISE EXCEPTION`（資料不符合前提，例如重複訂單號、明文撥款帳號）、`lock_timeout`（55P03，熱表有長交易）、`statement_timeout`（57014，大表掃描）。
-3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前只有 `20261119090000_form_submission_live_email_index`），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。
+3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前有 `20261119090000_form_submission_live_email_index`、`20261119110100_payment_transaction_payuni_reconcile_idx`，以及 A6 的 `20261205120000`～`20261205120300` 四條），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。
 4. **修正原因**：處理資料（依該 migration 的 runbook 段落，需 owner 授權）、或在低流量時段重試以避開鎖。
 5. **標記為已回滾**（owner 在受控環境執行，指向 Production 的 `DIRECT_URL`）：
 

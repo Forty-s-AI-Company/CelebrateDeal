@@ -1134,3 +1134,18 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 不會死循環：`/mfa/setup`、`/mfa/verify`、`/api/settings/security/mfa/*` 與登出只用 `requireAuth`／不需要 vendor context；被擋時 `accountSecurityPath` 回 `/mfa/setup`（不是後台 layout 之下的 `/settings/security`），登記開始、完成與救援碼確認都停在設定頁，按「我已保存」後依既有流程到 `/mfa/verify?next=<原頁>`，再輸入一次驗證碼才回原頁（說明頁文案照實寫）。已登記（有 factor）的帳號不經過這個檢查，既有「已登記但未驗證」流程不變。
 - 未包含（A9-b ②，另一個 PR）：SEC-01 —— 沒有 factor 的帳號登記前寄到登入 Email 的一次性驗證、登記與移除的通知信。在 ② 合併前，強制登記仍是「先到先登記」：持有密碼的人可以先替帳號登記自己的驗證器（見上方開啟前置條件）。
 - 測試：`src/lib/mfa-enrollment-enforcement.test.ts`（開關解析、角色、回傳路徑）、`src/lib/mfa-enrollment-enforcement.db.test.ts`（PostgreSQL：開關×角色×有無 factor 矩陣、旗標關閉時與先前相同、guard／Server Action／API 不可繞過、跨租戶 A owner／B admin、其他商家不受影響、登記後回原頁、設定頁不被擋、平台管理員兼 owner 被擋、從設定頁切換商家：成功、目標也會被擋、別的租戶、停權商家、已停用 membership、未被擋時不可用）、`src/app/mfa/setup/page.test.tsx`（說明頁文案、可切換商家清單）、`src/lib/env.test.ts`（preflight：`true` 為 warning 且不讓部署失敗）、`src/proxy.test.ts`（請求路徑標頭）、`src/app/api/dashboard/details/route.test.ts`（明確回程路徑）。
+
+## 2026-12-05 退款搜尋頁與處理中退款清單的跨商家索引（A6，R-09）
+
+平台財務的退款搜尋頁（`/admin/billing/refunds`）以訂單編號、金流交易編號或客服案件編號找交易，不帶商家；「處理中的退款」清單讀所有商家的 pending 退款保留。原本可用的索引都以 `vendorId`（或 `providerName`）開頭，PostgreSQL 16 只能掃整張表。四條 migration 都是 forward-only、純新增，各自只有一句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`（沒有 DO block、沒有 set_config），寫法比照 `20261119110100_payment_transaction_payuni_reconcile_idx`：
+
+- `20261205120000_payment_transaction_order_number_idx`：`"PaymentTransaction_orderNumber_idx"` ON `PaymentTransaction ("orderNumber")`。
+- `20261205120100_payment_transaction_provider_trade_no_idx`：`"PaymentTransaction_providerTradeNo_idx"` ON `PaymentTransaction ("providerTradeNo")`。
+- `20261205120200_refund_record_status_created_at_idx`：`"RefundRecord_status_createdAt_idx"` ON `RefundRecord ("status", "createdAt")`。清單是 `status = 'pending'` 依 `createdAt` 由舊到新分頁。
+- `20261205120300_support_case_case_number_idx`：`"SupportCase_caseNumber_idx"` ON `SupportCase ("caseNumber")`。案件編號是 `SC-日期-8 碼隨機`，唯一性仍只在 `(vendorId, caseNumber)`；這個索引不是 unique。
+
+- 一般（非 partial）b-tree 索引，Prisma 可以表達：`schema.prisma` 同步加上 `@@index([orderNumber])`、`@@index([providerTradeNo])`（`PaymentTransaction`）、`@@index([status, createdAt])`（`RefundRecord`）、`@@index([caseNumber])`（`SupportCase`），名稱與 Prisma 預設相同；`scripts/prisma-drift-check.mjs` 99/99，allowlist 不變。
+- 鎖：`CONCURRENTLY` 只取 SHARE UPDATE EXCLUSIVE，建索引期間結帳、付款回呼、退款與客服案件照常讀寫；不能在交易內執行，所以每個檔案只有這一句，`lock_timeout` 取自部署 session。建失敗或被取消會留下 INVALID 索引，`IF NOT EXISTS` 的重跑會跳過它；重試前要先 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 再 `migrate resolve --rolled-back`（runbook §5.2 第 3 步）。
+- 測試：`src/lib/refund-search-index-schema-contract.test.ts`（四個檔案各只有一句、`schema.prisma` 有對應 `@@index`）；`src/app/admin/billing/refunds/refund-search.db.test.ts` 以拋棄式 PostgreSQL 驗證搜尋與清單。已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54342）從空庫 forward-apply 全部 migration，四個索引 `indisvalid = true`。
+- 部署順序：migration 先於程式。舊程式不使用這些索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
+- 目前 173 models、176 forward migrations（含本次四條）；既有 SQL／checksum 不變。

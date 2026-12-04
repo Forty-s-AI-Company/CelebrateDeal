@@ -1,0 +1,24 @@
+-- A6 (R-09): the platform finance refund search (/admin/billing/refunds)
+-- looks up a payment by order number across every vendor:
+--   WHERE "orderNumber" = $1
+-- The existing indexes lead with another column ("providerName" in the
+-- unique key, "vendorId" in the tenant index), so PostgreSQL 16 reads the
+-- whole table for this lookup.
+--
+-- Forward-only and additive: one b-tree index, no column, constraint or data
+-- change.
+--
+-- PaymentTransaction is a hot table (docs/production-database-runbook.md
+-- §5.3), so the index is built CONCURRENTLY: checkouts and payment callbacks
+-- keep writing while it builds. CONCURRENTLY cannot run inside a transaction,
+-- and Prisma sends a migration file as one batch, which PostgreSQL runs as one
+-- implicit transaction when it holds more than one statement; so this file
+-- holds this single statement and nothing else (no DO block, no set_config),
+-- same as 20261119110100. lock_timeout therefore comes from the deploy session.
+-- IF NOT EXISTS makes a retry a no-op only once the index is valid: a failed or
+-- cancelled build leaves an INVALID index of this name, which must be dropped
+-- first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "PaymentTransaction_orderNumber_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "PaymentTransaction_orderNumber_idx"
+  ON "PaymentTransaction" ("orderNumber");
