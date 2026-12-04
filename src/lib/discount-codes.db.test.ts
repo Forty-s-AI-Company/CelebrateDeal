@@ -201,6 +201,16 @@ describe("A4-01 tenant isolation", () => {
 describe("A4-01 guessing limit (review m-1, MJ-1, MN-1, MN-2)", () => {
   const preview = (vendorId: string, productId: string, code: string) =>
     previewDiscountCode(post("/api/payments/checkout/discount-code", { vendorId, productId, discountCode: code }));
+  // Pin the clock to the middle of a throttle window so a test that straddles a window boundary
+  // cannot write to one window and read another. Only Date is faked; timers stay real for Prisma.
+  beforeEach(() => {
+    const windowMs = DISCOUNT_CODE_LOOKUP_WINDOW_MS;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Math.floor(Date.now() / windowMs) * windowMs + windowMs / 2);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   const windowStart = () => new Date(Math.floor(Date.now() / DISCOUNT_CODE_LOOKUP_WINDOW_MS) * DISCOUNT_CODE_LOOKUP_WINDOW_MS);
   const counter = async (vendorId: string, scopeKey: string) =>
     (await db.discountCodeLookupThrottle.findUnique({ where: { vendorId_scopeKey_windowStart: { vendorId, scopeKey, windowStart: windowStart() } } }))?.failureCount ?? 0;
