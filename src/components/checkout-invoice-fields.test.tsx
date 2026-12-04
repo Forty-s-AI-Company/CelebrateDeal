@@ -15,17 +15,18 @@ describe("CheckoutInvoiceFields", () => {
     expect(html).toContain('value="mobile"');
     expect(html).toContain('value="citizen_certificate"');
     expect(html).toContain('role="alert"');
-    expect(html).toContain("自動電子發票尚未開放");
-    expect(html).toContain("本頁僅收集發票需求");
-    expect(html).toContain("該筆交易的開立主體會依法開立並提供發票");
-    expect(html).not.toContain("開立方式請洽商家");
-    expect(html).toContain("填寫資料或付款成功均不代表已開立");
+    expect(html).toContain("本站目前不會自動開立電子發票");
+    expect(html).toContain("發票由商家另行開立，請向商家確認");
+    expect(html).toContain("你填寫的資料會提供給商家作為開立依據");
+    expect(html).toContain("均不代表已開立發票");
+    expect(html).not.toContain("依法開立");
+    expect(html).not.toContain("開立主體");
   });
 
   it("keeps the unavailable notice visible when payment fields are disabled", () => {
     const html = renderToStaticMarkup(<CheckoutInvoiceFields disabled />);
     expect(html).toContain('disabled=""');
-    expect(html).toContain("自動電子發票尚未開放");
+    expect(html).toContain("本站目前不會自動開立電子發票");
     expect(html).toContain('name="invoiceType"');
   });
 

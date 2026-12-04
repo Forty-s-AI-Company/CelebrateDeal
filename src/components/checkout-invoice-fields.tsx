@@ -158,7 +158,7 @@ export function CheckoutInvoiceFields({ disabled = false }: { disabled?: boolean
     <fieldset ref={fieldsetRef} className="grid gap-4 rounded-xl border border-amber-200 bg-amber-50/60 p-4" disabled={disabled}>
       <legend className="px-1 text-lg font-bold text-slate-950">發票需求</legend>
       <p className="text-sm leading-6 text-amber-950">
-        自動電子發票尚未開放。本頁僅收集發票需求，填寫資料或付款成功均不代表已開立；該筆交易的開立主體會依法開立並提供發票，若未收到或未顯示開立主體，請洽客服協助。
+        <strong className="font-bold">本站目前不會自動開立電子發票。</strong>發票由商家另行開立，請向商家確認；你填寫的資料會提供給商家作為開立依據。填寫資料或付款成功，均不代表已開立發票。
       </p>
       <label className="text-sm font-semibold text-slate-800">發票類型
         <select name="invoiceType" value={type} onChange={(event) => { setType(event.target.value as CheckoutInvoiceFieldsValue["type"]); resetValidation(); }} className={inputClass}>
