@@ -75,6 +75,33 @@ describe("/admin/billing/webhooks route", () => {
     expect(html).toContain("事件列表");
   });
 
+  it("filters to events awaiting manual reconciliation and shows their count (A8-b)", async () => {
+    mocks.findMany.mockResolvedValue([{
+      ...events[0], id: "webhook-manual", eventId: "manual:CD-1:1:none", status: "needs_manual_reconciliation", errorMessage: "Manual reconciliation required",
+    }]);
+    mocks.count.mockReset().mockResolvedValueOnce(0).mockResolvedValueOnce(0).mockResolvedValueOnce(3);
+
+    const html = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "needs_manual_reconciliation" }) }));
+
+    expect(mocks.findMany).toHaveBeenCalledWith({
+      where: { status: "needs_manual_reconciliation" },
+      include: { vendor: true },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    });
+    expect(mocks.count).toHaveBeenNthCalledWith(3, { where: { status: "needs_manual_reconciliation" } });
+    expect(html).toContain("待人工對帳（3）");
+    expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*>待人工對帳（3）<\/a>/u);
+    expect(html).toContain("查看並結案");
+    // A reconciliation event is never retried from the list: no submit button.
+    expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(0);
+  });
+
+  it("ignores an unknown filter value and lists every event", async () => {
+    await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "processed' OR 1=1" }) });
+    expect(mocks.findMany).toHaveBeenCalledWith({ include: { vendor: true }, orderBy: { createdAt: "desc" }, take: 50 });
+  });
+
   it("renders an empty event table without leaking unknown payload data", async () => {
     mocks.findMany.mockResolvedValue([]);
     mocks.count.mockReset().mockResolvedValueOnce(0).mockResolvedValueOnce(0);

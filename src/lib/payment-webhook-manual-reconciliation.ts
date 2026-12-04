@@ -154,6 +154,28 @@ export async function recordPaymentWebhookManualReconciliation(input: {
 }
 
 /**
+ * The single write that takes open reconciliation events out of the queue,
+ * shared by the verified paid transition and the finance close action (A8-b).
+ * Only events still in MANUAL_RECONCILIATION_STATUS change, so a repeated or
+ * concurrent close updates nothing. Callers add their own scope to `where`.
+ */
+export async function closeManualReconciliationEvents(
+  tx: Pick<Prisma.TransactionClient, "webhookEvent">,
+  where: Prisma.WebhookEventWhereInput,
+  resolution: string,
+  now = new Date(),
+) {
+  return tx.webhookEvent.updateMany({
+    where: { ...where, status: MANUAL_RECONCILIATION_STATUS },
+    data: {
+      status: MANUAL_RECONCILIATION_RESOLVED_STATUS,
+      processedAt: now,
+      errorMessage: resolution.slice(0, 500),
+    },
+  });
+}
+
+/**
  * Called inside the serializable paid transition: closes reconciliation
  * events recorded for the same trade before the verified paid event arrived.
  * The caller removes the transaction hold in the same write.
@@ -163,20 +185,18 @@ export async function resolveManualReconciliationForPaidTrade(
   input: { provider: string; orderNumber: string; providerTradeNo?: string; resolvedByEventId: string },
 ) {
   const refs = [...new Set([input.providerTradeNo, input.orderNumber].filter((value): value is string => Boolean(value)))];
-  return tx.webhookEvent.updateMany({
-    where: {
-      provider: input.provider,
-      status: MANUAL_RECONCILIATION_STATUS,
-      OR: [
-        ...refs.map((ref) => ({ eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${ref}:1:` } })),
-        // A-2 05 (#664 m-5, M-2): the reconciler's "no decision yet" events for this order only.
-        { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
-      ],
-    },
-    data: {
-      status: MANUAL_RECONCILIATION_RESOLVED_STATUS,
-      processedAt: new Date(),
-      errorMessage: `Resolved by verified provider payment event ${input.resolvedByEventId}`.slice(0, 500),
-    },
-  });
+  return closeManualReconciliationEvents(tx, {
+    provider: input.provider,
+    OR: [
+      ...refs.map((ref) => ({ eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${ref}:1:` } })),
+      // A-2 05 (#664 m-5, M-2): the reconciler's "no decision yet" events for this order only.
+      { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
+    ],
+  }, `Resolved by verified provider payment event ${input.resolvedByEventId}`);
+}
+
+/** Reads the hold object a pending payment carries, or null. */
+export function manualReconciliationHold(metadata: unknown) {
+  const hold = metadataObject(metadata)[PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY];
+  return hold && typeof hold === "object" && !Array.isArray(hold) ? hold as Record<string, unknown> : null;
 }

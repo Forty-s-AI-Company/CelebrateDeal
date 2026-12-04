@@ -21,10 +21,24 @@ function statusTone(status: string) {
   return "gray" as const;
 }
 
-export default async function AdminBillingWebhooksPage() {
+const MANUAL_RECONCILIATION_FILTER = "needs_manual_reconciliation";
+
+export default async function AdminBillingWebhooksPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ filter?: string }>;
+} = {}) {
   await requireFinanceAdmin();
+  const query = await searchParams;
+  // A8-b: only a fixed filter value narrows the list; anything else shows every event.
+  const manualOnly = query?.filter === MANUAL_RECONCILIATION_FILTER;
   const [events, failedCount, queuedCount, reconciliationCount] = await Promise.all([
-    getDb().webhookEvent.findMany({ include: { vendor: true }, orderBy: { createdAt: "desc" }, take: 50 }),
+    getDb().webhookEvent.findMany({
+      ...(manualOnly ? { where: { status: MANUAL_RECONCILIATION_STATUS } } : {}),
+      include: { vendor: true },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    }),
     getDb().webhookEvent.count({ where: { status: "failed" } }),
     getDb().webhookEvent.count({ where: { nextRetryAt: { not: null } } }),
     getDb().webhookEvent.count({ where: { status: MANUAL_RECONCILIATION_STATUS } }),
@@ -55,12 +69,29 @@ export default async function AdminBillingWebhooksPage() {
           <p className="text-sm text-slate-500">待人工對帳</p>
           <p className="mt-2 text-3xl font-bold text-red-700">{reconciliationCount}</p>
           <p className="mt-1 text-xs text-slate-500">付款服務回報已收款、但系統不自動入帳的通知</p>
+          <Link href={`/admin/billing/webhooks?filter=${MANUAL_RECONCILIATION_FILTER}`} className="mt-2 inline-block text-xs font-semibold text-primary hover:underline">只看待人工對帳</Link>
         </Card>
       </div>
 
       <Card className="overflow-hidden p-0">
         <div className="border-b border-border px-5 py-4">
           <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-950"><Webhook size={18} />事件列表</h2>
+          <nav aria-label="篩選事件" className="mt-3 flex flex-wrap gap-2 text-sm">
+            <Link
+              href="/admin/billing/webhooks"
+              aria-current={manualOnly ? undefined : "page"}
+              className={`rounded-full border px-3 py-1 font-semibold ${manualOnly ? "border-border text-slate-700 hover:bg-slate-50" : "border-primary bg-primary text-white"}`}
+            >
+              全部
+            </Link>
+            <Link
+              href={`/admin/billing/webhooks?filter=${MANUAL_RECONCILIATION_FILTER}`}
+              aria-current={manualOnly ? "page" : undefined}
+              className={`rounded-full border px-3 py-1 font-semibold ${manualOnly ? "border-red-700 bg-red-700 text-white" : "border-border text-slate-700 hover:bg-slate-50"}`}
+            >
+              待人工對帳（{reconciliationCount}）
+            </Link>
+          </nav>
         </div>
         <div
           className="overflow-x-auto"
@@ -81,6 +112,13 @@ export default async function AdminBillingWebhooksPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
+              {events.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
+                    {manualOnly ? "目前沒有待人工對帳的事件。" : "目前沒有事件。"}
+                  </td>
+                </tr>
+              ) : null}
               {events.map((event) => (
                 <tr key={event.id} className="hover:bg-slate-50/70">
                   <td className="px-5 py-4">
@@ -107,7 +145,9 @@ export default async function AdminBillingWebhooksPage() {
                         </FormSubmitButton>
                       </form>
                     ) : (
-                      <Link href={`/admin/billing/webhooks/${event.id}`} className="text-xs font-semibold text-primary hover:underline">查看</Link>
+                      <Link href={`/admin/billing/webhooks/${event.id}`} className="text-xs font-semibold text-primary hover:underline">
+                        {event.status === MANUAL_RECONCILIATION_STATUS ? "查看並結案" : "查看"}
+                      </Link>
                     )}
                   </td>
                 </tr>

@@ -1,13 +1,19 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { RotateCcw } from "lucide-react";
+import { CircleCheck, RotateCcw } from "lucide-react";
 import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
+import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
+import { MANUAL_RECONCILIATION_RESOLVED_STATUS, MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
+import {
+  MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH,
+  MANUAL_RECONCILIATION_CLOSE_REASONS,
+} from "@/lib/payment-webhook-manual-reconciliation-close";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { redactSensitivePayload } from "@/lib/redaction";
 
@@ -19,7 +25,71 @@ function statusTone(status: string) {
   if (status === "processed") return "green" as const;
   if (status === "failed") return "orange" as const;
   if (status === "received") return "blue" as const;
+  if (status === MANUAL_RECONCILIATION_STATUS) return "red" as const;
+  if (status === MANUAL_RECONCILIATION_RESOLVED_STATUS) return "green" as const;
   return "gray" as const;
+}
+
+const CLOSE_RESULT_MESSAGES = {
+  closed: "已結案：事件已移出待處理清單；交易若有人工對帳保留，保留已移除並釋放被保留的庫存。金額、付款狀態與退款紀錄都沒有變更。",
+  already_closed: "這筆事件先前已經結案，這次沒有再做任何變更。",
+  not_pending: "這筆事件目前不在「待人工對帳」狀態，沒有變更。",
+} as const;
+
+const CLOSE_ERROR_MESSAGES = {
+  reason: "請選擇結案原因。",
+  note: `備註最多 ${MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH} 字。`,
+  note_required: "選擇「其他」時請在備註說明原因。",
+  confirm: "請勾選確認後再結案。",
+} as const;
+
+function lookupMessage<T extends Record<string, string>>(messages: T, value: unknown) {
+  return typeof value === "string" && Object.hasOwn(messages, value) ? messages[value as keyof T] : null;
+}
+
+function ManualReconciliationCloseCard({ eventId }: { eventId: string }) {
+  return (
+    <Card className="mb-6 border-red-200 bg-red-50">
+      <h2 className="font-semibold text-red-900">待人工對帳：結案</h2>
+      <p className="mt-1 text-sm text-red-800">
+        先在金流後台確認並處理完這筆交易，再回來結案。結案只會把這筆事件移出待處理清單、移除交易的人工對帳保留並釋放被保留的庫存；
+        不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。
+      </p>
+      <form action={closeManualReconciliationAction} className="mt-4 grid gap-4 md:max-w-xl">
+        <CsrfField />
+        <input type="hidden" name="id" value={eventId} />
+        <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+          結案原因
+          <select name="reason" required defaultValue="" className="h-11 rounded-md border border-border-control bg-white px-3 text-sm focus:border-primary">
+            <option value="" disabled>請選擇</option>
+            {Object.entries(MANUAL_RECONCILIATION_CLOSE_REASONS).map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+          備註（選填，選「其他」時必填）
+          <textarea
+            name="note"
+            rows={3}
+            maxLength={MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH}
+            className="rounded-md border border-border-control bg-white px-3 py-2 text-sm focus:border-primary"
+          />
+          <span className="text-xs font-normal text-slate-600">最多 {MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH} 字，請勿填寫卡號或買家個資。</span>
+        </label>
+        <label className="flex items-start gap-2 text-sm text-slate-800">
+          <input type="checkbox" name="confirm" value="yes" required className="mt-1" />
+          我已在金流後台確認並處理完這筆交易，了解結案後被保留的庫存會釋放。
+        </label>
+        <div>
+          <FormSubmitButton pendingChildren="結案中…" pendingMessage="正在結案這筆待人工對帳事件，請勿重複送出。" className="inline-flex min-h-11 items-center gap-2 rounded-md bg-red-700 px-4 text-sm font-semibold text-white hover:bg-red-800">
+            <CircleCheck size={16} />
+            結案
+          </FormSubmitButton>
+        </div>
+      </form>
+    </Card>
+  );
 }
 
 function JsonBlock({ value }: { value: unknown }) {
@@ -84,9 +154,18 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
   );
 }
 
-export default async function AdminBillingWebhookDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function AdminBillingWebhookDetailPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams?: Promise<{ close?: string; closeError?: string }>;
+}) {
   await requireFinanceAdmin();
   const { id } = await params;
+  const query = await searchParams;
+  const closeResult = lookupMessage(CLOSE_RESULT_MESSAGES, query?.close);
+  const closeError = lookupMessage(CLOSE_ERROR_MESSAGES, query?.closeError);
   const event = await getDb().webhookEvent.findUnique({
     where: { id },
     include: { vendor: true },
@@ -142,6 +221,15 @@ export default async function AdminBillingWebhookDetailPage({ params }: { params
           <p className="mt-2 text-sm font-semibold text-slate-950">{event.processedAt ? formatDateTime(event.processedAt) : "尚未完成"}</p>
         </Card>
       </div>
+
+      {closeResult ? (
+        <p role="status" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{closeResult}</p>
+      ) : null}
+      {closeError && event.status === MANUAL_RECONCILIATION_STATUS ? (
+        <p role="alert" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">{closeError}</p>
+      ) : null}
+
+      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} /> : null}
 
       {event.status === "failed" ? (
         <Card className="mb-6 border-orange-200 bg-orange-50">
