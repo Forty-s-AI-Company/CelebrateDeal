@@ -96,7 +96,7 @@ import {
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
 import { assertSettlementInputsUnchanged, refundSettlementMonthKey, SettlementInputsChangedError } from "@/lib/settlement-period";
-import { refundReturnPath, refundReturnPathWithError } from "@/lib/refund-return-path";
+import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -165,7 +165,7 @@ async function finishRefundAction(input: {
     after: auditSnapshot(input.updated),
   });
   revalidateRefundPages();
-  redirect(input.returnPath);
+  redirect(refundReturnPathWithSuccess(input.returnPath));
 }
 
 function revalidateRefundPages() {
@@ -1816,7 +1816,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
     });
     if (result.disposition === "completed") {
       revalidateRefundPages();
-      redirect(returnPath);
+      redirect(refundReturnPathWithSuccess(returnPath));
     }
     if (result.disposition === "provider_result_ambiguous") {
       redirect(refundReturnPathWithError(returnPath, "refund_reconciliation_required"));

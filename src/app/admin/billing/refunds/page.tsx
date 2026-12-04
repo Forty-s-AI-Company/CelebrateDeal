@@ -5,6 +5,7 @@ import { RefundTransactionForm } from "@/components/billing/refund-transaction-f
 import { Badge, Card, PageHeader } from "@/components/ui";
 import {
   formatWaitingDuration,
+  hasOnlyDateFilter,
   hasRefundSearchCriteria,
   listPendingRefunds,
   listVendorOptions,
@@ -106,6 +107,10 @@ function SearchForm({ filters, vendors }: { filters: RefundSearchFilters; vendor
           <label htmlFor="refund-search-vendor" className="text-xs font-medium text-slate-600">商家</label>
           <select id="refund-search-vendor" name="vendor" defaultValue={filters.vendorId ?? ""} className={fieldClass}>
             <option value="">全部商家</option>
+            {filters.vendorId && !vendors.some((vendor) => vendor.id === filters.vendorId) ? (
+              // A vendor id from the URL that is not in the list (unknown, or past the option limit) is still the active filter.
+              <option value={filters.vendorId} data-testid="refund-search-vendor-unlisted">已篩選商家 ID：{filters.vendorId}</option>
+            ) : null}
             {vendors.map((vendor) => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}
           </select>
         </div>
@@ -118,7 +123,7 @@ function SearchForm({ filters, vendors }: { filters: RefundSearchFilters; vendor
           <input id="refund-search-to" name="to" type="date" defaultValue={filters.to ?? ""} className={fieldClass} />
         </div>
       </fieldset>
-      {hasRefundSearchCriteria(filters) ? (
+      {hasRefundSearchCriteria(filters) || hasOnlyDateFilter(filters) ? (
         <Link href="/admin/billing/refunds" className="justify-self-start text-sm font-semibold text-primary hover:underline">清除搜尋條件</Link>
       ) : null}
     </form>
@@ -241,7 +246,13 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
           />
         </Card>
       ) : (
-        <p data-testid="refund-search-prompt" className="text-sm text-slate-600">輸入編號或選擇篩選條件後才會列出交易。</p>
+        hasOnlyDateFilter(filters) ? (
+          <p role="status" data-testid="refund-search-date-only" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            日期篩選請搭配編號、商家或狀態；只有日期時不會列出交易。
+          </p>
+        ) : (
+          <p data-testid="refund-search-prompt" className="text-sm text-slate-600">輸入編號，或選擇商家或狀態後才會列出交易。</p>
+        )
       )}
     </>
   );

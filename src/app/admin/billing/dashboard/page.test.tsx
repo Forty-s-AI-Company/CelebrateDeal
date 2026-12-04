@@ -71,6 +71,8 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain('href="/admin/billing/refunds"');
     expect(html).toContain("搜尋全部訂單／看處理中退款");
     expect(html).toContain('data-testid="billing-refund-transaction-1"');
+    // A6: the dashboard form returns to the dashboard after the refund.
+    expect(html).toContain('name="returnTo" value="/admin/billing/dashboard"');
     // F-039: the refund month is set by the server, never posted by the form.
     expect(html).not.toContain('name="monthKey"');
     expect(html).toContain("退款計入完成當月的月結");

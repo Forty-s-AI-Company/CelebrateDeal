@@ -8,11 +8,18 @@ import { safeInternalPath } from "@/lib/safe-internal-path";
  * "//", backslash or control character: `safeInternalPath`) **and** its
  * pathname must be one of the refund entry pages below. Anything else falls
  * back to the finance dashboard, so the action never redirects to another site
- * or to an arbitrary page of this one. The query string is kept (the operator
- * lands on the same search page), minus any previous `error` result.
+ * or to an arbitrary page of this one.
+ *
+ * Only the refund search page's own parameters survive (the operator lands on
+ * the same search and page); everything else, including an earlier `error` or
+ * `result`, is dropped. The action then adds the outcome of this refund.
  */
 export const DEFAULT_REFUND_RETURN_PATH = "/admin/billing/dashboard";
 export const REFUND_RETURN_PATHNAMES: readonly string[] = [DEFAULT_REFUND_RETURN_PATH, "/admin/billing/refunds"];
+export const REFUND_RETURN_KEPT_PARAMS: readonly string[] = ["q", "status", "vendor", "from", "to", "page", "pendingPage"];
+
+/** Set by the action after a completed refund; the refund pages show a success notice. */
+export const REFUND_RESULT_REFUNDED = "refunded";
 
 const PARSE_ORIGIN = "https://refund-return.invalid";
 
@@ -21,13 +28,27 @@ export function refundReturnPath(value: unknown): string {
   if (!safe) return DEFAULT_REFUND_RETURN_PATH;
   const url = new URL(safe, PARSE_ORIGIN);
   if (url.origin !== PARSE_ORIGIN || !REFUND_RETURN_PATHNAMES.includes(url.pathname)) return DEFAULT_REFUND_RETURN_PATH;
-  url.searchParams.delete("error");
+  const kept = new URLSearchParams();
+  for (const key of REFUND_RETURN_KEPT_PARAMS) {
+    const first = url.searchParams.get(key);
+    if (first !== null) kept.set(key, first);
+  }
+  const search = kept.toString();
+  return search ? `${url.pathname}?${search}` : url.pathname;
+}
+
+function withOutcome(returnPath: string, key: "error" | "result", value: string) {
+  const url = new URL(refundReturnPath(returnPath), PARSE_ORIGIN);
+  url.searchParams.set(key, value);
   return `${url.pathname}${url.search}`;
 }
 
-/** The validated return path with the refund result code (`?error=…`) set. */
+/** The validated return path with the refund failure code (`?error=…`) set. */
 export function refundReturnPathWithError(returnPath: string, error: string): string {
-  const url = new URL(refundReturnPath(returnPath), PARSE_ORIGIN);
-  url.searchParams.set("error", error);
-  return `${url.pathname}${url.search}`;
+  return withOutcome(returnPath, "error", error);
+}
+
+/** The validated return path with `result=refunded` set. */
+export function refundReturnPathWithSuccess(returnPath: string): string {
+  return withOutcome(returnPath, "result", REFUND_RESULT_REFUNDED);
 }

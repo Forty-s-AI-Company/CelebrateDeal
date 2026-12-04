@@ -94,13 +94,13 @@ function unique(prefix: string) {
   return `${prefix}-${randomUUID().slice(0, 8).toUpperCase()}`;
 }
 
-async function createPayment(vendorId: string, occurredAt: Date, status = "paid") {
+async function createPayment(vendorId: string, occurredAt: Date, status = "paid", options: { providerName?: string; withoutOrderNumber?: boolean } = {}) {
   return getDb().paymentTransaction.create({
     data: {
       vendorId,
-      providerName: "payuni",
+      providerName: options.providerName ?? "payuni",
       providerTradeNo: unique("TRADE"),
-      orderNumber: unique("CD-A6"),
+      orderNumber: options.withoutOrderNumber ? null : unique("CD-A6"),
       grossAmountCents: 10_000,
       netAmountCents: 10_000,
       status,
@@ -349,7 +349,7 @@ describe("A6 refund action returns to the page it was posted from (PostgreSQL)",
 
     state.payUniRefund.mockResolvedValueOnce({ disposition: "completed" });
     expect((await settle(refundPaymentTransactionAction(refundForm({ id: target.id, refundAmount: "40", reason: "合成退款", returnTo })))).error)
-      .toBe(`redirect:${returnTo}`);
+      .toBe(`redirect:${returnTo}&result=refunded`);
     expect(state.payUniRefund).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ transactionId: target.id, refundAmountCents: 4_000 }));
 
     state.payUniRefund.mockResolvedValueOnce({ disposition: "provider_result_ambiguous" });
@@ -374,7 +374,7 @@ describe("A6 refund action returns to the page it was posted from (PostgreSQL)",
     const entries = { id: target.id, refundAmount: "40", ...(returnTo === undefined ? {} : { returnTo }) };
 
     state.payUniRefund.mockResolvedValueOnce({ disposition: "completed" });
-    expect((await settle(refundPaymentTransactionAction(refundForm(entries)))).error).toBe("redirect:/admin/billing/dashboard");
+    expect((await settle(refundPaymentTransactionAction(refundForm(entries)))).error).toBe("redirect:/admin/billing/dashboard?result=refunded");
     state.payUniRefund.mockResolvedValueOnce({ disposition: "provider_result_ambiguous" });
     expect((await settle(refundPaymentTransactionAction(refundForm(entries)))).error).toBe("redirect:/admin/billing/dashboard?error=refund_reconciliation_required");
   });
@@ -413,9 +413,14 @@ describe("A6 refund action returns to the page it was posted from (PostgreSQL)",
     },
   );
 
-  it("links a support refund handoff straight to its order on the search page", async () => {
+  it.each([
+    ["with", false],
+    ["without", true],
+  ] as const)("links a support refund handoff by case number to exactly its payment (payment %s an order number)", async (_label, withoutOrderNumber) => {
     await signIn(adminId, null);
-    const target = paymentsA[24];
+    const target = withoutOrderNumber
+      ? await createPayment(tenantA.vendor.id, new Date(Date.now() - 41 * DAY), "paid", { withoutOrderNumber: true })
+      : paymentsA[24];
     const supportCase = await createSupportCase(tenantA.vendor.id, target.id, tenantA.ownerMember.id);
     const handoff = await getDb().supportRefundHandoff.create({
       data: {
@@ -431,12 +436,72 @@ describe("A6 refund action returns to the page it was posted from (PostgreSQL)",
     });
 
     const html = renderToStaticMarkup(await AdminSupportHandoffDetailPage({ params: Promise.resolve({ id: handoff.id }) }));
-    const href = `/admin/billing/refunds?q=${target.orderNumber}`;
-    expect(html).toContain(`href="${href}"`);
+    expect(html).toContain(`href="/admin/billing/refunds?q=${supportCase.caseNumber}"`);
 
-    // Following the link lands on exactly this order, with its refund form.
-    const page = await renderPage({ q: target.orderNumber! });
+    // Following the link lands on exactly this payment, with its refund form.
+    const page = await renderPage({ q: supportCase.caseNumber });
+    expect(page.match(/data-testid="refund-search-row-/gu)).toHaveLength(1);
     expect(page).toContain(`data-testid="refund-search-row-${target.id}"`);
     expect(page).toContain(`data-testid="billing-refund-${target.id}"`);
+  });
+
+  it("books a non-PayUni refund locally and returns to the search page with result=refunded", async () => {
+    await signIn(adminId, null);
+    const demo = await createPayment(tenantB.vendor.id, new Date(Date.now() - 33 * DAY), "paid", { providerName: "demo" });
+    const returnTo = `/admin/billing/refunds?q=${demo.orderNumber}&page=1`;
+
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: demo.id, refundAmount: "40", reason: "合成退款", returnTo })))).error)
+      .toBe(`redirect:${returnTo}&result=refunded`);
+    expect(state.payUniRefund).not.toHaveBeenCalled();
+    expect(await paymentSnapshot(demo.id)).toMatchObject({ payment: { status: "partially_refunded", refundedAmountCents: 4_000 }, refunds: 1 });
+
+    // More than the remaining amount is rejected on the same page, and nothing changes.
+    expect((await settle(refundPaymentTransactionAction(refundForm({ id: demo.id, refundAmount: "1000", returnTo })))).error)
+      .toBe(`redirect:${returnTo}&error=refund`);
+    expect(await paymentSnapshot(demo.id)).toMatchObject({ payment: { refundedAmountCents: 4_000 }, refunds: 1 });
+  });
+
+  it("returns refund_provider_unsupported to the search page where non-PayUni refunds are off (production)", async () => {
+    await signIn(adminId, null);
+    const demo = await createPayment(tenantB.vendor.id, new Date(Date.now() - 12 * DAY), "paid", { providerName: "demo" });
+    const before = await paymentSnapshot(demo.id);
+    const returnTo = `/admin/billing/refunds?q=${demo.orderNumber}`;
+    vi.stubEnv("VERCEL_ENV", "production");
+    try {
+      expect((await settle(refundPaymentTransactionAction(refundForm({ id: demo.id, refundAmount: "40", returnTo })))).error)
+        .toBe(`redirect:${returnTo}&error=refund_provider_unsupported`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(await paymentSnapshot(demo.id)).toEqual(before);
+    expect(state.payUniRefund).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("A6 refund page filters (PostgreSQL)", { timeout: 30_000 }, () => {
+  it("does not search on a date range alone and says what to add (review MINOR-2)", async () => {
+    const admin = await createUser("platform-admin-dates", { platformRole: "platform_admin" });
+    await signIn(admin.id, null);
+    const html = await renderPage({ from: "2026-01-01", to: "2026-12-31" });
+    expect(html).toContain('data-testid="refund-search-date-only"');
+    expect(html).toContain("日期篩選請搭配編號、商家或狀態");
+    expect(html).not.toContain('data-testid="refund-search-row-');
+    expect((await searchRefundableTransactions(getDb(), parseRefundSearchParams({ from: "2026-01-01" }))).searched).toBe(false);
+
+    // With a vendor, the same range searches.
+    const withVendor = await renderPage({ vendor: tenantA.vendor.id, from: "2020-01-01" });
+    expect(withVendor).toContain(`data-testid="refund-search-row-${paymentsA[0].id}"`);
+  });
+
+  it("keeps a vendor id from the URL that is not in the list as the selected option (review NIT-1)", async () => {
+    const admin = await createUser("platform-admin-vendor", { platformRole: "platform_admin" });
+    await signIn(admin.id, null);
+    const html = await renderPage({ vendor: "vendor-not-listed" });
+    expect(html).toMatch(/<option value="vendor-not-listed"[^>]*selected=""[^>]*>已篩選商家 ID：vendor-not-listed<\/option>/u);
+    expect(html).toContain('data-testid="refund-search-empty"');
+
+    const listed = await renderPage({ vendor: tenantA.vendor.id });
+    expect(listed).not.toContain('data-testid="refund-search-vendor-unlisted"');
   });
 });

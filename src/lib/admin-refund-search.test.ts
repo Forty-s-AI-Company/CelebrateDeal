@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatWaitingDuration,
+  hasOnlyDateFilter,
   hasRefundSearchCriteria,
   parseRefundSearchParams,
   PENDING_REFUND_OVERDUE_HOURS,
@@ -27,10 +28,15 @@ describe("admin refund search params (A6)", () => {
       from: "2026-02-31",
       to: "2026/02/01",
       page: "-1",
-      pendingPage: "99999",
+      pendingPage: "1.5",
     })).toEqual({ query: null, status: null, vendorId: null, from: null, to: null, page: 1, pendingPage: 1 });
 
-    expect(parseRefundSearchParams({ page: "9999" }).page).toBe(500);
+    // Past the limit is always the limit, however many digits (review NIT-3).
+    for (const value of ["501", "9999", "99999", "123456789012345678901234567890"]) {
+      expect(parseRefundSearchParams({ page: value, pendingPage: value })).toMatchObject({ page: 500, pendingPage: 500 });
+    }
+    expect(parseRefundSearchParams({ page: "0" }).page).toBe(1);
+    expect(parseRefundSearchParams({ page: "000000500" }).page).toBe(500);
     expect(parseRefundSearchParams({ q: ["first", "second"] }).query).toBe("first");
     expect(parseRefundSearchParams(undefined)).toEqual({ query: null, status: null, vendorId: null, from: null, to: null, page: 1, pendingPage: 1 });
   });
@@ -38,6 +44,15 @@ describe("admin refund search params (A6)", () => {
   it("only searches once something was entered", () => {
     expect(hasRefundSearchCriteria(parseRefundSearchParams({ page: "2" }))).toBe(false);
     expect(hasRefundSearchCriteria(parseRefundSearchParams({ status: "paid" }))).toBe(true);
+    expect(hasRefundSearchCriteria(parseRefundSearchParams({ vendor: "v1", from: "2026-02-01" }))).toBe(true);
+  });
+
+  it("never searches on a date range alone (review MINOR-2)", () => {
+    const dateOnly = parseRefundSearchParams({ from: "2026-02-01", to: "2026-02-28" });
+    expect(hasRefundSearchCriteria(dateOnly)).toBe(false);
+    expect(hasOnlyDateFilter(dateOnly)).toBe(true);
+    expect(hasOnlyDateFilter(parseRefundSearchParams({ from: "2026-02-01", status: "paid" }))).toBe(false);
+    expect(hasOnlyDateFilter(parseRefundSearchParams({}))).toBe(false);
   });
 
   it("builds page links that keep the filters", () => {

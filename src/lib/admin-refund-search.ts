@@ -51,9 +51,11 @@ function boundedText(value: string | string[] | undefined, max: number) {
   return text;
 }
 
+/** A positive page number; anything past MAX_PAGE (however many digits) is MAX_PAGE. */
 function pageNumber(value: string | string[] | undefined) {
   const text = one(value);
-  if (!text || !/^\d{1,4}$/u.test(text)) return 1;
+  if (!text || !/^\d+$/u.test(text)) return 1;
+  if (text.replace(/^0+/u, "").length > String(MAX_PAGE).length) return MAX_PAGE;
   return Math.min(Math.max(Number(text), 1), MAX_PAGE);
 }
 
@@ -80,8 +82,19 @@ export function parseRefundSearchParams(raw: RawParams): RefundSearchFilters {
   };
 }
 
+/**
+ * A number, status or vendor is required before the database is read. A date
+ * range alone is not enough: no index starts with occurredAt, so it would read
+ * every payment of every vendor. Status + date uses (status, occurredAt) and
+ * vendor + date uses (vendorId, occurredAt).
+ */
 export function hasRefundSearchCriteria(filters: RefundSearchFilters) {
-  return Boolean(filters.query || filters.status || filters.vendorId || filters.from || filters.to);
+  return Boolean(filters.query || filters.status || filters.vendorId);
+}
+
+/** Only a date range was given; the page explains what to add instead of searching. */
+export function hasOnlyDateFilter(filters: RefundSearchFilters) {
+  return !hasRefundSearchCriteria(filters) && Boolean(filters.from || filters.to);
 }
 
 /** Builds this page's URL with the given filters; unset values are left out. */
