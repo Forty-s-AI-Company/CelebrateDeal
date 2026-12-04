@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A7 PR ② (R-08) against PostgreSQL: a verified paid callback that arrives
@@ -17,11 +17,32 @@ const spies = vi.hoisted(() => ({
   refundPayment: vi.fn(async (input: { transaction: { providerTradeNo: string | null } }) => ({
     providerEventId: `refund-${input.transaction.providerTradeNo ?? "none"}-${Math.random().toString(36).slice(2, 8)}`,
   })),
+  /** Session token of the synthetic platform finance admin for the refund action. */
+  token: "",
 }));
 
+// The real session lookup and MFA step-up guard the refund action; only the
+// cookie jar, redirects, CSRF and cache revalidation are synthetic.
 vi.mock("next/headers", () => ({
   headers: vi.fn(async () => new Headers({ "user-agent": "synthetic-agent" })),
-  cookies: vi.fn(async () => ({ get: () => undefined, set: vi.fn(), delete: vi.fn() })),
+  cookies: vi.fn(async () => ({
+    get: (name: string) => (name === "__Host-celebrate_session" && spies.token ? { value: spies.token } : undefined),
+    set: vi.fn(),
+    delete: vi.fn(),
+  })),
+}));
+vi.mock("next/navigation", () => ({
+  redirect: (url: string): never => { throw new Error(`redirect:${url}`); },
+  notFound: (): never => { throw new Error("not_found"); },
+}));
+vi.mock("next/cache", async (original) => ({
+  ...await original<typeof import("next/cache")>(),
+  revalidatePath: vi.fn(),
+  revalidateTag: vi.fn(),
+}));
+vi.mock("@/lib/csrf", async (original) => ({
+  ...await original<typeof import("@/lib/csrf")>(),
+  assertServerActionSecurity: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/monitoring", async (original) => ({
   ...await original<typeof import("@/lib/monitoring")>(),
@@ -76,6 +97,7 @@ vi.mock("@/lib/payment-providers", async (original) => {
   };
 });
 
+import { refundPaymentTransactionAction } from "@/app/actions";
 import { POST as paymentWebhookRoute } from "@/app/api/webhooks/payments/route";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
@@ -94,6 +116,7 @@ import {
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
+import { reconcilePayUniRefund } from "@/lib/payuni-refund-reconciliation";
 import { resumeVendor, suspendVendor } from "@/lib/vendor-suspension";
 
 const db = getDb();
@@ -108,6 +131,7 @@ const FULFILMENT_STAGES = [
 ] as const;
 
 beforeEach(() => {
+  spies.token = "";
   vi.stubEnv("CSRF_SECRET", SYNTHETIC_CSRF_SECRET);
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://oversold.example.test");
   spies.captureOperationalError.mockClear();
@@ -673,5 +697,131 @@ describe("退款收尾與 A8 結案", () => {
     expect(state.transaction.status).toBe("paid");
     expect(state.order.status).toBe("expired");
     expect(await stock(t.product.id)).toBe(0);
+  });
+});
+
+describe("審查補充（MINOR-2）", () => {
+  it("two unclaimed deliveries of the first oversold payment at once: one alert, one work item, one order event", async () => {
+    const t = await tenant("first-race");
+    const c = await checkout(t);
+    await expire();
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+
+    // No WebhookEvent claim: both enter the Serializable payment transaction.
+    const results = await Promise.allSettled([processPaymentWebhook(paid(t, c)), processPaymentWebhook(paid(t, c))]);
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("paid");
+    expect(state.reconciliation).toHaveLength(1);
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toHaveLength(1);
+    expect(oversoldAlerts()).toHaveLength(1);
+    expect(await db.auditLog.count({ where: { vendorId: t.vendor.id, action: "payment_oversold_recorded" } })).toBe(1);
+  });
+
+  it("a reservation released by a provider failure (order payment_failed) is oversold with releaseReason payment_failed", async () => {
+    const t = await tenant("payment-failed");
+    // Still inside the payment window: only the provider's failure releases it.
+    const c = await checkout(t, { createdAt: new Date() });
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "demo", eventId: `${c.tradeNo}:2`, eventType: "failed", vendorId: t.vendor.id, orderNumber: c.orderNumber, grossAmountCents: PRICE_CENTS, currency: "TWD",
+    }));
+    expect(await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: c.transactionId } }))
+      .toMatchObject({ status: "released", releaseReason: "payment_failed" });
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+
+    await processPaymentWebhook(paid(t, c));
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("paid");
+    expect(state.order).toMatchObject({ status: "payment_failed", paidAmountCents: 0 });
+    expect(state.transaction.metadata).toMatchObject({ paymentOversold: { releaseReason: "payment_failed", cause: "insufficient" } });
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toEqual([
+      expect.objectContaining({ sanitizedData: expect.objectContaining({ status: "payment_failed", releaseReason: "payment_failed" }) }),
+    ]);
+    expect(state.reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_STATUS })]);
+    expect(oversoldAlerts()[0]![1]).toMatchObject({ status: "payment_failed" });
+  });
+
+  it("a cancelled order rolls the whole oversold payment back (existing failure path, unchanged)", async () => {
+    const t = await tenant("cancelled");
+    const c = await checkout(t);
+    await expire();
+    await db.commerceOrder.update({ where: { id: c.orderId }, data: { status: "cancelled" } });
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+
+    await expect(processPaymentWebhook(paid(t, c))).rejects.toThrow("Order cannot record an oversold payment.");
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("expired");
+    expect(state.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(state.order.status).toBe("cancelled");
+    expect(state.reconciliation).toHaveLength(0);
+    expect(state.orderEvents.some((event) => event.eventType === "payment.oversold")).toBe(false);
+    expect(oversoldAlerts()).toHaveLength(0);
+  });
+
+  it("an ambiguous PayUni full refund settled by refund reconciliation closes the work item", async () => {
+    const t = await tenant("refund-reconcile");
+    const c = await checkout(t, { provider: "payuni" });
+    await expire();
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+    await processPaymentWebhook(paid(t, c));
+    // The admin refund reached PayUni with an ambiguous answer and left this reservation.
+    await db.refundRecord.create({
+      data: { vendorId: t.vendor.id, paymentTransactionId: c.transactionId, monthKey: new Date().toISOString().slice(0, 7), refundAmountCents: PRICE_CENTS, status: "pending", providerEventId: `ambiguous:${randomBytes(16).toString("hex")}` },
+    });
+
+    await expect(reconcilePayUniRefund({
+      db, transactionId: c.transactionId,
+      providerSnapshot: { providerTradeNo: c.tradeNo, orderNumber: c.orderNumber, grossAmountCents: PRICE_CENTS, refundedAmountCents: PRICE_CENTS, remainingRefundableAmountCents: 0, status: "refunded" },
+      actor: { id: "synthetic-finance", label: "platform_admin" },
+    })).resolves.toMatchObject({ disposition: "reconciled", refundedAmountCents: PRICE_CENTS });
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction).toMatchObject({ status: "refunded", refundedAmountCents: PRICE_CENTS });
+    expect(state.order).toMatchObject({ status: "expired", refundedAmountCents: 0 });
+    expect(await db.commerceOrderRefund.count({ where: { vendorId: t.vendor.id } })).toBe(0);
+    expect(state.orderEvents.filter((event) => event.eventType === "refund.oversold")).toHaveLength(1);
+    expect(state.reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_RESOLVED_STATUS })]);
+    expect(await stock(t.product.id)).toBe(0);
+  });
+
+  it("a full local refund through the finance refund action closes the work item", async () => {
+    const t = await tenant("refund-action");
+    const c = await checkout(t); // demo provider: the action books the refund locally (src/app/actions.ts)
+    await expire();
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+    await processPaymentWebhook(paid(t, c));
+    const admin = await db.user.create({
+      data: { name: "合成財務管理員", email: `oversold-finance-${randomUUID()}@example.test`, passwordHash: "synthetic-only", platformRole: "platform_admin",
+        mfaFactor: { create: { secretEncrypted: "synthetic-not-decrypted" } } },
+    });
+    const token = randomBytes(32).toString("base64url");
+    await db.userSession.create({
+      data: { userId: admin.id, vendorId: null, tokenHash: createHash("sha256").update(token).digest("hex"), mfaVerifiedAt: new Date(), expiresAt: new Date(Date.now() + 60 * 60_000) },
+    });
+    spies.token = token;
+    const form = new FormData();
+    form.set("id", c.transactionId);
+    form.set("refundAmount", String(PRICE_CENTS / 100));
+    form.set("reason", "合成：商品已售完");
+
+    try {
+      await expect(refundPaymentTransactionAction(form)).rejects.toThrow(/^redirect:\/admin\/billing\/dashboard\?result=/u);
+
+      const state = await oversoldState(t, c);
+      expect(state.transaction).toMatchObject({ status: "refunded", refundedAmountCents: PRICE_CENTS });
+      expect(state.order).toMatchObject({ status: "expired", refundedAmountCents: 0 });
+      expect(await db.commerceOrderRefund.count({ where: { vendorId: t.vendor.id } })).toBe(0);
+      expect(state.orderEvents.filter((event) => event.eventType === "refund.oversold")).toHaveLength(1);
+      expect(state.reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_RESOLVED_STATUS })]);
+      expect(spies.refundPayment).not.toHaveBeenCalled();
+    } finally {
+      await db.auditLog.deleteMany({ where: { actorId: admin.id } });
+      await db.userSession.deleteMany({ where: { userId: admin.id } });
+      await db.userMfaFactor.deleteMany({ where: { userId: admin.id } });
+      await db.user.delete({ where: { id: admin.id } });
+    }
   });
 });

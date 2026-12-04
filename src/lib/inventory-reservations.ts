@@ -480,6 +480,38 @@ export function isPaidInventoryUnavailable(result: unknown): result is PaidInven
   return typeof result === "object" && result !== null && (result as { kind?: unknown }).kind === "unavailable";
 }
 
+/**
+ * A7 (R-08): locks every product of a late paid snapshot and reports why the
+ * stock cannot be re-acquired (`inactive` before `insufficient`), or null.
+ * One row at a time, in orderedReservationItems order: the same JS order
+ * every other stock writer here uses (checkout, release, recovery), so lock
+ * order never depends on the database collation. `FOR NO KEY UPDATE` is the
+ * lock level of the conditional UPDATE that follows (and of the checkout
+ * decrement): it serializes stock writers but does not block foreign-key
+ * inserts that reference the product (order items, reservations, course
+ * progress), which a plain `FOR UPDATE` would. A snapshot naming a missing or
+ * another tenant's product is corrupt data, never a sale-out: it throws and
+ * the whole payment rolls back for the failure path.
+ */
+async function lockPaidInventory(
+  tx: Prisma.TransactionClient,
+  vendorId: string,
+  orderedItems: readonly ReservationItem[],
+): Promise<PaymentOversoldCause | null> {
+  const locked = [];
+  for (const item of orderedItems) {
+    const [row] = await tx.$queryRaw<Array<{ inventory: number; isActive: boolean }>>(Prisma.sql`
+      SELECT "inventory", "isActive" FROM "Product"
+      WHERE "vendorId" = ${vendorId} AND "id" = ${item.productId}
+      FOR NO KEY UPDATE
+    `);
+    if (!row) throw new InventoryReservationInputError("Inventory reservation product is unavailable.");
+    locked.push({ ...row, quantity: item.quantity });
+  }
+  if (locked.some((row) => !row.isActive)) return "inactive";
+  return locked.some((row) => row.inventory < row.quantity) ? "insufficient" : null;
+}
+
 export async function applyPaymentInventoryTransition(
   tx: Prisma.TransactionClient,
   {
@@ -531,23 +563,7 @@ export async function applyPaymentInventoryTransition(
     // payment writes no stock at all and is reported, not thrown, so the
     // caller can record the collected money and the refund work.
     const orderedItems = orderedReservationItems(resolvedItems);
-    const lockedProducts = await tx.$queryRaw<Array<{ id: string; inventory: number; isActive: boolean }>>(Prisma.sql`
-      SELECT "id", "inventory", "isActive" FROM "Product"
-      WHERE "vendorId" = ${transaction.vendorId} AND "id" IN (${Prisma.join(orderedItems.map((item) => item.productId))})
-      ORDER BY "id"
-      FOR UPDATE
-    `);
-    const lockedById = new Map(lockedProducts.map((product) => [product.id, product]));
-    // A snapshot naming a missing or another tenant's product is corrupt data,
-    // never a sale-out: the whole payment rolls back for the failure path.
-    if (orderedItems.some((item) => !lockedById.has(item.productId))) {
-      throw new InventoryReservationInputError("Inventory reservation product is unavailable.");
-    }
-    const unavailableCause = orderedItems.some((item) => !lockedById.get(item.productId)!.isActive)
-      ? "inactive" as const
-      : orderedItems.some((item) => lockedById.get(item.productId)!.inventory < item.quantity)
-        ? "insufficient" as const
-        : null;
+    const unavailableCause = await lockPaidInventory(tx, transaction.vendorId, orderedItems);
     if (unavailableCause) {
       return {
         kind: "unavailable",

@@ -487,6 +487,32 @@ describe("PayUni pending-payment reconciler (A-2 05)", () => {
     expect(state.inventory).toEqual({ reservation: "committed", productInventory: 9 });
   });
 
+  it("a late paid found by the reconciler after the stock sold out is recorded as oversold and settles as paid_applied (A7)", async () => {
+    const t = await tenant("late-oversold");
+    const c = await checkout(t);
+    await db.inventoryReservation.updateMany({ where: { paymentTransactionId: c.transactionId }, data: { status: "released", releasedAt: new Date(), releaseReason: "expired" } });
+    await db.paymentTransaction.update({ where: { id: c.transactionId }, data: { status: "expired" } });
+    await db.commerceOrder.update({ where: { id: c.orderId }, data: { status: "expired" } });
+    // The released unit went to another buyer.
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+
+    expect(await reconcile()).toMatchObject({ paid: 1, inventoryUnavailable: 0 });
+
+    const state = await outcome(t, c);
+    expect(state.transaction.status).toBe("paid");
+    expect(state.inventory).toEqual({ reservation: "released", productInventory: 0 });
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "paid_applied" });
+    expect(await db.commerceOrder.findUniqueOrThrow({ where: { id: c.orderId } })).toMatchObject({ status: "expired", paidAmountCents: 0 });
+    expect(await db.commerceOrderEvent.count({ where: { vendorId: t.vendor.id, orderId: c.orderId, eventType: "payment.oversold" } })).toBe(1);
+    expect(await db.webhookEvent.findFirstOrThrow({ where: { vendorId: t.vendor.id, eventId: `manual:oversold:${c.transactionId}` } }))
+      .toMatchObject({ status: "needs_manual_reconciliation", provider: "payuni" });
+    // The paid event itself is processed (not failed), so nothing is handed to the retry job.
+    expect(await db.webhookEvent.findFirstOrThrow({ where: { vendorId: t.vendor.id, eventId: `${c.tradeNo}:1` } })).toMatchObject({ status: "processed" });
+    expect(await db.affiliateCommission.count({ where: { vendorId: t.vendor.id } })).toBe(0);
+    expect(monitoring.captureOperationalError.mock.calls.filter(([, context]) => (context as { operation?: string }).operation === "oversold_after_expiry")).toHaveLength(1);
+  });
+
   it("scans only PayUni platform payments inside the age window that are not held", async () => {
     const t = await tenant("window");
     const tooNew = await checkout(t, { ageMs: 5 * MINUTE });

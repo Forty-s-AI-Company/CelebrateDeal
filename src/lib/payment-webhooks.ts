@@ -1519,6 +1519,10 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     }
 
     return {
+      // On a first oversold recording this is the row as written in step C,
+      // before step F-2 added the `paymentOversold` marker: status and amounts
+      // are final, only that metadata key is missing here. The committed row,
+      // the order event and the reconciliation event carry the marker.
       transaction: savedTransaction,
       commission,
       refundCommission,
@@ -1561,6 +1565,9 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       targetType: "WebhookEvent",
       targetId: event?.id ?? payload.eventId,
       before: auditSnapshot(existingTransaction),
+      // `transaction` is the pre-marker snapshot described at the return above;
+      // `oversold: true` and the in-transaction `payment_oversold_recorded`
+      // audit row record the oversold outcome.
       after: auditSnapshot({ transaction, commission, refundCommission, platformReferralCommission, platformReferralRefund, platformReferralDispute, platformSubscription, invoicePayment, disputeEntry, courseAllocations, courseRefundAllocations, courseDisputeEntries, commerceOrderRefund, eventId: payload.eventId, ...(oversoldPayment ? { oversold: true } : {}) }),
     });
   } finally {

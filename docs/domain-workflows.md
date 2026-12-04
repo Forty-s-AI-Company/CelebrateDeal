@@ -336,7 +336,7 @@
 
 ### 付款後商品已售完（A7 PR ②）
 
-保留已釋放（逾時、付款失敗、建立付款頁失敗）後才到的已驗證付款，重扣庫存改為**全有或全無**：`applyPaymentInventoryTransition` 先以 `SELECT … FOR UPDATE`（綁 `vendorId`、依 id 排序）鎖住快照內所有商品，全部上架且數量足夠才逐一條件式扣減；任一不足或下架就**不寫任何庫存**、回報售完（`insufficient`／`inactive`），不丟例外。快照指向不存在或別家商家的商品是資料錯誤（`InventoryReservationInputError`），整筆回滾、走既有失敗告警與重試。
+保留已釋放（逾時、付款失敗、建立付款頁失敗）後才到的已驗證付款，重扣庫存改為**全有或全無**：`applyPaymentInventoryTransition` 先以 `SELECT … FOR NO KEY UPDATE`（綁 `vendorId`，與其他庫存寫入相同的商品順序逐列鎖；鎖等級與條件式 UPDATE 相同，不擋參照商品的外鍵寫入）鎖住快照內所有商品，全部上架且數量足夠才逐一條件式扣減；任一不足或下架就**不寫任何庫存**、回報售完（`insufficient`／`inactive`），不丟例外。快照指向不存在或別家商家的商品是資料錯誤（`InventoryReservationInputError`），整筆回滾、走既有失敗告警與重試。
 
 售完時，付款通知管線（`processPaymentWebhookOnce`）在同一個 Serializable 交易內：
 
@@ -348,7 +348,7 @@
 
 只認「交易 paid」的下游一律跳過（`fulfilsPaidOrder = paid && !oversold`）：訂單轉換、追蹤、成交信、團隊歸因、課程分潤、商家聯盟方案（含銷量計數）、舊版固定佣金、平台推薦、點擊轉換；提交後也不開發票、不跑 `payment_paid` 自動化（含 LINE）。提交後只對「第一次寫下售完」的那次送一次告警（`captureOperationalError`，`operation=oversold_after_expiry`，只有 monitoring 白名單欄位）。
 
-冪等：交易帶有 `paymentOversold` 後，任何之後的 paid 事件（重送、Return／Notify、補單、重試、不同 event id）都不再扣庫存、不轉訂單、不告警，只確保待退款工作存在（已結案的不重開）；商家補庫存後也不會改成出貨。兩筆晚到付款搶最後一件時，`FOR UPDATE` 讓後到者等待或得到序列化衝突，重試後讀到 0 而走售完；不會兩筆都履行。
+冪等：交易帶有 `paymentOversold` 後，任何之後的 paid 事件（重送、Return／Notify、補單、重試、不同 event id）都不再扣庫存、不轉訂單、不告警，只確保待退款工作存在（已結案的不重開）；商家補庫存後也不會改成出貨。兩筆晚到付款搶最後一件時，列鎖讓後到者等待或得到序列化衝突，重試後讀到 0 而走售完；不會兩筆都履行。
 
 退款收尾：售完訂單退款時（平台 PayUni 退款與退款通知共用 `reconcileCommerceOrderRefundForPayment`），只有帶 `payment.oversold:<交易 id>` 事件的 `expired`／`payment_failed` 訂單走例外分支：不寫 `CommerceOrderRefund`、不改訂單，改記 `refund.oversold` 事件（金額與以交易計的累計）；其他未付款訂單仍拒絕退款。全額退款時 `applyPostRefundInTransaction` 在同一交易把這筆待退款工作結案；部分退款維持開啟。釋放過的保留不會被加回庫存，沒有發票折讓。A8 人工結案對售完事件只接受「已在金流後台全額退款」與「其他（必填備註）」，其餘回 `reason_not_allowed`。
 
