@@ -256,7 +256,7 @@ describe("return path", () => {
       enforce("true");
       await memberSession("owner", false);
       jar.headers.set(REQUEST_PATH_HEADER, value);
-      await expect(requireVendorContext()).rejects.toThrow(new RegExp(`^redirect:${GATE.replace(/[?]/gu, "\\?")}$`, "u"));
+      await expect(requireVendorContext()).rejects.toThrow(new RegExp(`^redirect:${GATE.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}$`, "u"));
     },
   );
 });
