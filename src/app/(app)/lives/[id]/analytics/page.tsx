@@ -62,6 +62,14 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
         metadata: { path: ["sourceLiveId"], equals: live.id },
       },
     }),
+    db.paymentTransaction.count({
+      where: {
+        vendorId: vendorId,
+        status: "paid",
+        primaryCommerceOrder: { isNot: null },
+        metadata: { path: ["sourceLiveId"], equals: live.id },
+      },
+    }),
     db.emailDelivery.groupBy({
       by: ["status"],
       where: { vendorId: vendorId, sourceLiveId: live.id },
@@ -195,6 +203,7 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
     realViewerMessageCount,
     scheduledMessageCount,
     liveOrderCount,
+    livePaidOrderCount,
     emailDeliveryStatusCounts,
     interactionRuns,
     interactionResponseCounts,
@@ -272,7 +281,9 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
         <Card><p className="text-sm text-slate-500">CTA 點擊</p><p className="mt-2 text-3xl font-semibold">{ctaClicks}</p></Card>
         <Card><p className="text-sm text-slate-500">播放進度</p><p className="mt-2 text-3xl font-semibold">{progressEvents}</p></Card>
         <Card><p className="text-sm text-slate-500">真實觀眾留言</p><p className="mt-2 text-3xl font-semibold">{realViewerMessageCount}</p><p className="mt-1 text-xs text-slate-500">只計已驗證觀眾可見留言</p></Card>
-        <Card><p className="text-sm text-slate-500">建立待付款訂單</p><p className="mt-2 text-3xl font-semibold">{liveOrderCount}</p><p className="mt-1 text-xs text-slate-500">只計直播來源已驗證報名</p></Card>
+        <Card><p className="text-sm text-slate-500">直播來源訂單（含待付款、已付款、失敗）</p><p className="mt-2 text-3xl font-semibold">{liveOrderCount}</p><p className="mt-1 text-xs text-slate-500">只計直播來源已驗證報名</p></Card>
+        <Card><p className="text-sm text-slate-500">直播來源已付款訂單</p><p className="mt-2 text-3xl font-semibold">{livePaidOrderCount}</p></Card>
+        <Card><p className="text-sm text-slate-500">直播來源未付款訂單</p><p className="mt-2 text-3xl font-semibold">{Math.max(liveOrderCount - livePaidOrderCount, 0)}</p><p className="mt-1 text-xs text-slate-500">待付款、失敗或取消</p></Card>
         <Card><p className="text-sm text-slate-500">Email 成功</p><p className="mt-2 text-3xl font-semibold">{emailSentCount}</p></Card>
         <Card><p className="text-sm text-slate-500">Email 失敗</p><p className="mt-2 text-3xl font-semibold">{emailFailedCount}</p><p className="mt-1 text-xs text-slate-500">含重試耗盡</p></Card>
         <Card><p className="text-sm text-slate-500">排程留言腳本</p><p className="mt-2 text-3xl font-semibold">{scheduledMessageCount}</p><p className="mt-1 text-xs text-slate-500">設定數，不列入轉換率</p></Card>

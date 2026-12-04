@@ -170,7 +170,8 @@ describe("/lives/[id]/analytics route", () => {
         metadata: { path: ["sourceLiveId"], equals: live.id },
       },
     });
-    expect(html).toMatch(/建立待付款訂單<\/p><p[^>]*>2<\/p>/);
+    expect(html).toMatch(/直播來源訂單（含待付款、已付款、失敗）<\/p><p[^>]*>2<\/p>/);
+    expect(html).not.toContain("建立待付款訂單");
     expect(mocks.emailDeliveryGroupBy).toHaveBeenCalledWith({
       by: ["status"],
       where: { vendorId: "vendor-current", sourceLiveId: live.id },
@@ -181,6 +182,29 @@ describe("/lives/[id]/analytics route", () => {
     expect(html).toMatch(/排程留言腳本<\/p><p[^>]*>7<\/p>/);
     expect(html).toContain("設定數，不列入轉換率");
     expect(html).toContain(`href="/lives/${live.id}/analytics/messages/export"`);
+  });
+
+  it("splits live-source orders into total, paid and unpaid, scoped to the current vendor", async () => {
+    // paid 1 + pending 1 + failed 1 = 3 total
+    mocks.paymentTransactionCount.mockImplementation(async ({ where }: { where: { status?: string } }) => (where.status === "paid" ? 1 : 3));
+
+    const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
+
+    expect(html).toMatch(/直播來源訂單（含待付款、已付款、失敗）<\/p><p[^>]*>3<\/p>/);
+    expect(html).toMatch(/直播來源已付款訂單<\/p><p[^>]*>1<\/p>/);
+    expect(html).toMatch(/直播來源未付款訂單<\/p><p[^>]*>2<\/p>/);
+    for (const [arg] of mocks.paymentTransactionCount.mock.calls.slice(0, 2)) {
+      expect(arg.where.vendorId).toBe("vendor-current");
+      expect(arg.where.metadata).toEqual({ path: ["sourceLiveId"], equals: live.id });
+    }
+  });
+
+  it("returns 404 when the live belongs to another vendor", async () => {
+    mocks.liveFindFirst.mockResolvedValue(null);
+    await expect(LiveAnalyticsPage({ params: Promise.resolve({ id: "live-of-other-vendor" }) })).rejects.toThrow();
+    expect(mocks.liveFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "live-of-other-vendor", vendorId: "vendor-current" }),
+    }));
   });
 
   it("keeps the recent-event list limited to 30 live-scoped events", async () => {

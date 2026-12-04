@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { formatCurrency } from "@/lib/format";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const probe = vi.hoisted(() => ({ active: 0, peak: 0, completed: 0, empty: false }));
+const probe = vi.hoisted(() => ({ active: 0, peak: 0, completed: 0, empty: false, verified: 2, views: 5 }));
 
 function count<T>(value: T): Promise<T> {
   if (probe.empty) value = (typeof value === "number" ? 0 : []) as T;
@@ -17,21 +17,25 @@ function count<T>(value: T): Promise<T> {
 
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    formSubmission: { groupBy: () => count([{ verificationStatus: "VERIFIED", _count: { _all: 2 } }]) },
+    formSubmission: { groupBy: () => count([{ verificationStatus: "VERIFIED", _count: { _all: probe.verified } }]) },
     liveChatMessage: { count: () => count(3) },
     interactionEvent: { count: () => count(4) },
-    $queryRaw: () => count([{ eventType: "page_view", uniqueVisitors: 5 }]),
+    $queryRaw: () => count([{ eventType: "page_view", uniqueVisitors: probe.views }]),
     commerceOrder: { groupBy: () => count([
       { status: "paid", currency: "TWD", _count: { _all: 2 }, _sum: { totalAmountCents: 358000 } },
       { status: "pending_payment", currency: "TWD", _count: { _all: 4 }, _sum: { totalAmountCents: 100000 } },
     ]) },
-    emailDelivery: { groupBy: () => count([{ status: "sent", _count: { _all: 7 } }]) },
+    emailDelivery: { groupBy: () => count([
+      { status: "sent", _count: { _all: 7 } },
+      { status: "failed", _count: { _all: 2 } },
+      { status: "exhausted", _count: { _all: 3 } },
+    ]) },
   }),
 }));
 
 import DashboardKpis from "./dashboard-kpis";
 
-beforeEach(() => { probe.active = 0; probe.peak = 0; probe.completed = 0; probe.empty = false; });
+beforeEach(() => { probe.active = 0; probe.peak = 0; probe.completed = 0; probe.empty = false; probe.verified = 2; probe.views = 5; });
 
 describe("Dashboard KPI read model", () => {
   it("runs six reads in two bounded groups and renders their measured result", async () => {
@@ -47,6 +51,29 @@ describe("Dashboard KPI read model", () => {
     expect(html).toContain(formatCurrency(358000, "TWD"));
     expect(html).toContain("近 7 天訂單建立");
     expect(html).not.toContain("Dashboard KPI 暫時無法載入");
+  });
+});
+
+describe("Dashboard KPI metric wording", () => {
+  it("labels the ratio as approximate and counts exhausted emails as failed", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).toContain("已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）");
+    expect(html).toContain("40%");
+    expect(html).toMatch(/Email 寄送失敗（含重試用盡）<\/p><p[^>]*>5<\/p>/);
+  });
+
+  it("does not show a misleading number when registrations exceed views", async () => {
+    probe.verified = 8;
+    probe.views = 5;
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).toContain("超過 100%（口徑不同）");
+    expect(html).not.toMatch(/約略比例，兩者不是同一群人）<\/p><p[^>]*>160%/);
+  });
+
+  it("shows 0% when there are no views", async () => {
+    probe.views = 0;
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).toMatch(/約略比例，兩者不是同一群人）<\/p><p[^>]*>0%<\/p>/);
   });
 });
 
