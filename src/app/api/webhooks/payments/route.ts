@@ -77,6 +77,43 @@ function observePaymentWebhookFailure(requestUrl: URL, code: ReturnType<typeof c
   }
 }
 
+/**
+ * A8-a (R-10, PAY-04): operational alert for a verified callback whose
+ * processing failed. Only bounded identifiers reach the alert: provider, the
+ * closed failure code, the callback source enum and the WebhookEvent id; never
+ * the payload, buyer contact, card data or the exception message.
+ *
+ * De-duplication reuses the event's own claim state: only the first claim of
+ * an event (`isRetry` false) alerts. A provider redelivery reclaims the same
+ * failed event as a retry and stays quiet; an event that runs out of retries is
+ * alerted by the webhook-retry job (reason "exhausted"). The fingerprint groups
+ * every alert for one provider and failure code into a single issue.
+ */
+function alertPaymentWebhookFailure(requestUrl: URL, input: {
+  provider: string;
+  code: ReturnType<typeof classifyPaymentWebhookFailure>;
+  webhookEventId: string;
+  isRetry: boolean;
+}) {
+  if (input.isRetry) return;
+  try {
+    captureOperationalError(new Error("Payment webhook processing failed"), {
+      source: "payment_webhook",
+      operation: "processing_failed",
+      provider: input.provider,
+      status: input.code,
+      callbackSource: classifyCallbackSource(requestUrl.searchParams),
+      webhookEventId: input.webhookEventId,
+    }, {
+      // Losing the claim to a concurrent processor is benign once it converges.
+      level: input.code === "processing_claim_lost" ? "warning" : "error",
+      fingerprint: ["payment-webhook-processing-failed", input.provider, input.code],
+    });
+  } catch {
+    // Alerting must not change webhook response semantics.
+  }
+}
+
 function isPayUniPayerReturn(requestUrl: URL) {
   const providerValues = requestUrl.searchParams.getAll("provider");
   return classifyCallbackSource(requestUrl.searchParams) === "return"
@@ -357,6 +394,7 @@ export async function POST(request: Request) {
 
     const errorCode = classifyPaymentWebhookFailure(error);
     observePaymentWebhookFailure(requestUrl, errorCode);
+    alertPaymentWebhookFailure(requestUrl, { provider: payload.provider, code: errorCode, webhookEventId: event.id, isRetry: claim.isRetry });
     const message = paymentWebhookFailureMessage(errorCode);
     await releaseFailedPaymentWebhookClaim(db, event, claim.isRetry, message);
     await writeAuditLog({

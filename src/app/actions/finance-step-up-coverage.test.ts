@@ -253,6 +253,7 @@ const WORK_ORDER_ENTRIES = [
   "src/app/actions/platform-referral-payout-actions.ts#createPlatformReferralPayoutBatchAction",
   "src/app/actions/support-case-actions.ts#reviewSupportRefundHandoffAction",
   "src/app/actions/vendor-beta-feature-actions.ts#updateVendorBetaFeatureGrantsAction",
+  "src/app/actions/webhook-reconciliation-actions.ts#closeManualReconciliationAction",
   "src/app/admin/billing/stream-reconciliation/actions.ts#importStreamUsageReconciliationAction",
   "src/app/admin/billing/stream-reconciliation/actions.ts#resolveStreamUsageReconciliationAction",
   "src/app/admin/billing/refund-reconciliation/[id]/page.tsx#reconcileAction",

@@ -26,7 +26,21 @@
 1. 財務後台「Webhook 對帳中心」的「待人工對帳」卡片列出筆數；事件 payload 的 `reconciliation` 有 reason、MerTradeNo、TradeNo、TradeStatus、PaymentType 與比對到的交易 ID。
 2. 以 PayUni 後台或交易查詢確認是否真的收款、付款方式與金額。`queryPayment` 對非信用卡的已收款交易回 `manual_reconciliation` 類別。
 3. 處置二選一並寫 audit：在 PayUni 退款給買家（非信用卡依 PayUni 規則）；或經 owner 同意後人工補單。這兩種處置目前都沒有自動流程。
-4. 處置完成後再移除交易的 `paymentManualReconciliation` 標記。標記還在時，庫存逾期 job 會回報 `held`，不會釋放。
+4. 處置完成後在事件詳細頁按「結案」（A8-b，見下方〈結案步驟〉），不要直接改 DB。標記還在時，庫存逾期 job 會回報 `held`，不會釋放。
+
+### 結案步驟（A8-b）
+
+1. 以平台管理員登入，在「Webhook 對帳中心」點「待人工對帳」篩選，開啟事件詳細頁。結案前 15 分鐘內必須做過 MFA 驗證，否則會先導到驗證頁，驗證後回到同一個詳細頁。
+2. 選結案原因（已向金流確認沒有收款／已在金流後台全額退款／重複或測試通知／其他）。備註選填、最多 500 字，選「其他」時必填；不要寫卡號或買家個資。選「已在金流後台全額退款」時，請在備註記下退款日期或 PayUni 退款編號：結案**不會**在本系統建立退款紀錄，也不會把交易標成已退款。
+3. 勾選確認後送出。系統在同一個交易內：把事件改成 `manual_reconciliation_resolved`；同一筆交易沒有其他待人工對帳事件時，移除 `paymentManualReconciliation` 標記；寫 AuditLog `payment_webhook_manual_reconciliation_closed`（操作者、原因、備註、前後狀態）。**不改金額、付款狀態、退款紀錄，不呼叫 PayUni，也不直接釋放庫存。**
+4. 標記移除後，庫存由既有的逾期清理（`releaseExpiredInventoryReservations`，跟 webhook-retry job 同一支 `/api/jobs/webhook-retry`）在保留期限過後依未付款流程處理：釋放庫存、交易與訂單轉為 `expired`、升級折抵額度退回。**正式環境目前沒有排這支 job（R-02），排程上線前結案後的庫存不會自動釋放**；需要時由 owner 授權手動觸發一次 job。
+5. 頁面提示「保留維持不變」代表同一筆交易還有其他待人工對帳事件，全部結案後才會移除標記。
+6. 結案後若 PayUni 又送來同一筆不可入帳的通知，事件會自動回到待人工對帳（AuditLog `payment_webhook_manual_reconciliation_reopened`）並重新加上標記；補單排程（A-2 05）若再查到同樣異常，可能另開一筆 `manual:reconcile:…` 事件。兩者都要再處理一次。
+7. 送出時若顯示「剛好有其他處理在更新同一筆資料」，代表沒有任何變更，重新整理頁面確認狀態後再試。
+
+### 告警設定（A8-a）
+
+付款通知處理失敗（`operation=processing_failed`）、需要人工對帳（`payment-webhook-manual-reconciliation`）與重試用盡（webhook-retry `exhausted`）都送到 Sentry，同一個供應商＋錯誤碼歸在同一個 issue。**Sentry 的通知規則要設為「每次事件」或「依頻率（例如 1 小時內 N 次）」，不能只設「新 issue」**，否則同一類錯誤第二次以後不會再通知。處理失敗只在事件第一次被處理時告警，PayUni 重送同一筆不再告警；之後靠 webhook-retry job 重試並在用盡時告警，而**正式環境目前沒有重試排程（R-02）**，所以收到處理失敗告警時要人工到 Webhook 對帳中心確認並按「手動重送」。
 
 ## 3. 部署前檢查：舊格式 PayUni paid 事件（R448-02）
 
@@ -73,7 +87,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 
 ## 4. 正式收款前必修
 
-- **RR-03**：人工對帳目前沒有結案工具，結案只能直接改 DB。正式環境要改 DB 需要 owner 另外授權。**正式收款前必修**：在財務後台補一個「結案」action（requireFinanceAdmin、寫 audit、只移除 hold 並關閉事件，不改金額）。被 hold 的交易在結案前會一直保留庫存。
+- **RR-03**：已由 A8-b 補上財務後台「結案」action（平台管理員＋15 分鐘內 MFA、寫 audit、只關閉事件並移除 hold，不改金額），操作見 §2〈結案步驟〉。剩下的前提：結案後庫存靠逾期清理 job 釋放，正式環境要先排 `/api/jobs/webhook-retry`（R-02）。
 - **R448-03（B03-13）**：UPP paid 路徑仍從已簽章的 payload 讀 `VendorId`／`VendorSlug`／`ReferralCode`。未知訂單仍可能憑 payload 指定 vendor 或 referral，建立權威付款與佣金。封測（Sandbox）時風險低，可以接受；**正式收款前必修**：UPP 回呼不讀這三個欄位，`payment-webhooks.ts` 對正式 provider 只接受既有 checkout 交易。
 - **R448-07（B03-04）**：只修了一半。NetAmount 缺漏時改回 undefined，已不會寫成 0；但 `gatewayFeeCents` 仍是 0，月結不扣金流手續費。手續費費率與負擔方仍是 owner 決策。
 

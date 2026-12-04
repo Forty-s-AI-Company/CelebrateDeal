@@ -1,7 +1,9 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import { auditSnapshot, requestAuditMeta } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import type { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
 import { redactedJsonSnapshot } from "@/lib/redaction";
+import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
 /**
  * WebhookEvent status for an authentic provider callback that reports a
@@ -11,8 +13,10 @@ import { redactedJsonSnapshot } from "@/lib/redaction";
  * status; a finance administrator reconciles it manually.
  */
 export const MANUAL_RECONCILIATION_STATUS = "needs_manual_reconciliation";
-/** Closed by a later verified paid event for the same trade (RR-01). */
+/** Closed by a later verified paid event for the same trade (RR-01), or by platform finance (A8-b). */
 export const MANUAL_RECONCILIATION_RESOLVED_STATUS = "manual_reconciliation_resolved";
+/** A closed event put back on the queue by a later refused callback for the same trade state (A8-b). */
+export const MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION = "payment_webhook_manual_reconciliation_reopened";
 const MANUAL_RECONCILIATION_EVENT_PREFIX = "manual:";
 const PAID_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
 
@@ -85,7 +89,10 @@ export async function recordPaymentWebhookManualReconciliation(input: {
   provider: string;
   error: PaymentWebhookNotActionableError;
   diagnostics: unknown;
-}) {
+}, options: {
+  /** Test seam only: runs inside the hold transaction after the event is read. */
+  afterEventRead?: () => Promise<void>;
+} = {}) {
   const { orderNumber, providerTradeNo, tradeStatus, paymentType } = input.error.identifiers;
   if (!orderNumber || !tradeStatus) return null;
   const db = getDb();
@@ -138,19 +145,121 @@ export async function recordPaymentWebhookManualReconciliation(input: {
   }
   // An expired trade (TradeStatus 4) received no money: record it, but let the
   // reservation expire normally (RR-03).
-  if (input.error.holdsPaymentForReconciliation && transaction && transaction.status === "pending"
-    && !paymentHeldForManualReconciliation(transaction.metadata)) {
-    await db.paymentTransaction.updateMany({
-      where: { id: transaction.id, vendorId: transaction.vendorId, status: "pending" },
+  const hold = input.error.holdsPaymentForReconciliation && transaction && transaction.status === "pending"
+    ? { transaction, reason: input.error.reason }
+    : null;
+  const recordedEvent = event;
+  const meta = await requestAuditMeta();
+  // A8 re-review MINOR-A: reading the event, reopening it and writing the
+  // hold are one Serializable transaction. A finance close that commits in
+  // between (event closed, hold removed) conflicts with the hold write, and
+  // the retry reads the closed event and reopens it, so a hold never points
+  // at a closed event. Nothing outside the database runs in here.
+  const settled = await runSerializable(db, async (tx) => {
+    const current = await tx.webhookEvent.findUnique({ where: { id: recordedEvent.id } }) ?? recordedEvent;
+    await options.afterEventRead?.();
+    let reopened = false;
+    if (current.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) {
+      // A8-b: the provider still reports a trade this system refuses to apply,
+      // after the event was closed (by finance, or by an earlier paid event that
+      // did not settle this payment). It goes back on the queue, conditional on
+      // still being closed, so a reconciliation is never left unlisted.
+      reopened = (await reopenClosedManualReconciliationEvent(tx, current, {
+        reason: input.error.reason,
+        actorLabel: `webhook:${input.provider}`,
+        detail: { tradeStatus, paymentType: paymentType ?? null },
+        meta,
+      })) === 1;
+    }
+    // A closed event never carries a hold: only an open one keeps stock.
+    const open = reopened || current.status === MANUAL_RECONCILIATION_STATUS;
+    if (open && hold) {
+      await holdPendingPaymentForEvent(tx, hold.transaction, { reason: hold.reason, webhookEventId: current.id });
+    }
+    return reopened ? await tx.webhookEvent.findUniqueOrThrow({ where: { id: current.id } }) : current;
+  }, { attempts: 5, retryOn: isTransientTransactionConflict });
+  return { event: settled, transaction, alreadyPaid: false as const };
+}
+
+/**
+ * Puts a closed reconciliation event back on the queue, conditional on it
+ * still being closed, with an AuditLog entry in the same client (transaction
+ * or not). Shared by the callback recorder and the pending-payment reconciler.
+ * Returns the number of events reopened (0 or 1).
+ */
+export async function reopenClosedManualReconciliationEvent(
+  client: Pick<Prisma.TransactionClient, "webhookEvent" | "auditLog">,
+  event: { id: string; vendorId: string | null },
+  input: { reason: string; actorLabel: string; detail?: Record<string, unknown>; meta: { ipAddress: string | null; userAgent: string | null } },
+) {
+  const reopened = await client.webhookEvent.updateMany({
+    where: { id: event.id, status: MANUAL_RECONCILIATION_RESOLVED_STATUS },
+    data: { status: MANUAL_RECONCILIATION_STATUS, processedAt: null, errorMessage: `Manual reconciliation required again: ${input.reason}`.slice(0, 500) },
+  });
+  if (reopened.count === 1) {
+    await client.auditLog.create({
       data: {
-        metadata: {
-          ...metadataObject(transaction.metadata),
-          [PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY]: { reason: input.error.reason, webhookEventId: event.id },
-        } as Prisma.InputJsonObject,
+        vendorId: event.vendorId,
+        actorLabel: input.actorLabel,
+        action: MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION,
+        targetType: "WebhookEvent",
+        targetId: event.id,
+        before: auditSnapshot({ eventStatus: MANUAL_RECONCILIATION_RESOLVED_STATUS }),
+        after: auditSnapshot({ eventStatus: MANUAL_RECONCILIATION_STATUS, reason: input.reason, ...input.detail }),
+        ipAddress: input.meta.ipAddress,
+        userAgent: input.meta.userAgent,
       },
     });
   }
-  return { event, transaction, alreadyPaid: false as const };
+  return reopened.count;
+}
+
+/**
+ * One atomic jsonb merge on every refused collection, held or not (A8 review
+ * m-4): an existing hold keeps its reason and first event and records the
+ * latest event; a missing hold (for example one a finance close just removed)
+ * is created. Because the payment row is always written, a concurrent finance
+ * close in its Serializable transaction sees a write conflict and re-reads
+ * instead of removing a hold this event still needs. Other metadata keys are
+ * never rewritten, and a payment decided meanwhile is left alone.
+ */
+async function holdPendingPaymentForEvent(
+  tx: Pick<Prisma.TransactionClient, "$executeRaw">,
+  transaction: { id: string; vendorId: string },
+  hold: { reason: string; webhookEventId: string },
+) {
+  const created = JSON.stringify(hold);
+  return tx.$executeRaw(Prisma.sql`
+    UPDATE "PaymentTransaction"
+    SET "metadata" = (CASE WHEN jsonb_typeof("metadata") = 'object' THEN "metadata" ELSE '{}'::jsonb END)
+      || jsonb_build_object(${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text,
+        (CASE WHEN jsonb_typeof("metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text) = 'object'
+          THEN "metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ELSE ${created}::jsonb END)
+        || jsonb_build_object('lastWebhookEventId', ${hold.webhookEventId}::text))
+    WHERE "id" = ${transaction.id} AND "vendorId" = ${transaction.vendorId} AND "status" = 'pending'
+  `);
+}
+
+/**
+ * The single write that takes open reconciliation events out of the queue,
+ * shared by the verified paid transition and the finance close action (A8-b).
+ * Only events still in MANUAL_RECONCILIATION_STATUS change, so a repeated or
+ * concurrent close updates nothing. Callers add their own scope to `where`.
+ */
+export async function closeManualReconciliationEvents(
+  tx: Pick<Prisma.TransactionClient, "webhookEvent">,
+  where: Prisma.WebhookEventWhereInput,
+  resolution: string,
+  now = new Date(),
+) {
+  return tx.webhookEvent.updateMany({
+    where: { ...where, status: MANUAL_RECONCILIATION_STATUS },
+    data: {
+      status: MANUAL_RECONCILIATION_RESOLVED_STATUS,
+      processedAt: now,
+      errorMessage: resolution.slice(0, 500),
+    },
+  });
 }
 
 /**
@@ -163,20 +272,18 @@ export async function resolveManualReconciliationForPaidTrade(
   input: { provider: string; orderNumber: string; providerTradeNo?: string; resolvedByEventId: string },
 ) {
   const refs = [...new Set([input.providerTradeNo, input.orderNumber].filter((value): value is string => Boolean(value)))];
-  return tx.webhookEvent.updateMany({
-    where: {
-      provider: input.provider,
-      status: MANUAL_RECONCILIATION_STATUS,
-      OR: [
-        ...refs.map((ref) => ({ eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${ref}:1:` } })),
-        // A-2 05 (#664 m-5, M-2): the reconciler's "no decision yet" events for this order only.
-        { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
-      ],
-    },
-    data: {
-      status: MANUAL_RECONCILIATION_RESOLVED_STATUS,
-      processedAt: new Date(),
-      errorMessage: `Resolved by verified provider payment event ${input.resolvedByEventId}`.slice(0, 500),
-    },
-  });
+  return closeManualReconciliationEvents(tx, {
+    provider: input.provider,
+    OR: [
+      ...refs.map((ref) => ({ eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${ref}:1:` } })),
+      // A-2 05 (#664 m-5, M-2): the reconciler's "no decision yet" events for this order only.
+      { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
+    ],
+  }, `Resolved by verified provider payment event ${input.resolvedByEventId}`);
+}
+
+/** Reads the hold object a pending payment carries, or null. */
+export function manualReconciliationHold(metadata: unknown) {
+  const hold = metadataObject(metadata)[PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY];
+  return hold && typeof hold === "object" && !Array.isArray(hold) ? hold as Record<string, unknown> : null;
 }
