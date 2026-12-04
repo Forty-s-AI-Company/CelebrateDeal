@@ -282,6 +282,26 @@ describe("LivePlayback checkout", () => {
     expect(AdmissionHarness("tenant-a", "live-a", 1)).toBe("checking");
   });
 
+  it("does not carry the waiting room's initial admitted claim into the playing room", async () => {
+    hookState.effectsEnabled = true;
+    vi.stubGlobal("window", { setInterval, clearInterval });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const AdmissionHarness = (admissionRequired: boolean) => {
+      hookState.cursor = 0;
+      hookState.effectCursor = 0;
+      return useLiveAdmission({ vendorId: "tenant-a", liveId: "live-a", refreshKey: 0, admissionRequired });
+    };
+    // Waiting room: nothing to admit yet, so the status is the harmless default.
+    expect(AdmissionHarness(false)).toBe("admitted");
+    expect(fetchMock).not.toHaveBeenCalled();
+    // The room starts playing: no viewer-facing read or source request may rely on that old claim.
+    expect(AdmissionHarness(true)).toBe("checking");
+    await flushHookEffects();
+    expect(fetchMock.mock.calls.some(([url, init]) => url === "/api/live-admission" && (init as RequestInit).method === "POST")).toBe(true);
+    expect(AdmissionHarness(true)).toBe("admitted");
+  });
+
   it("reveals purchase broadcasts only after admission and product reveal, then removes them during revalidation", async () => {
     hookState.effectsEnabled = true;
     vi.stubGlobal("window", { setInterval, clearInterval, location: { search: "" }, localStorage: {} });

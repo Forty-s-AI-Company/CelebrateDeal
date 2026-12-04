@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { PrismaClient } from "@prisma/client";
+import { liveLifecycleEarlySourceMessage } from "../../scripts/live-lifecycle-diagnostic";
 import { enterLiveWithNickname } from "./helpers/live-viewer-nickname";
 
 const db = new PrismaClient();
@@ -96,6 +97,17 @@ test.afterAll(async () => {
   }
 });
 
+// 失敗時才附上的診斷：只含 HTTP 狀態碼與相對時間，不含網址、Cookie 或回應本文。
+let failureDiagnostics: unknown = null;
+
+test.afterEach(async ({}, testInfo) => {
+  if (failureDiagnostics === null || testInfo.status === testInfo.expectedStatus) return;
+  await testInfo.attach("wp1b-live-playback-lifecycle-failure-diagnostics", {
+    body: Buffer.from(JSON.stringify(failureDiagnostics, null, 2)),
+    contentType: "application/json",
+  });
+});
+
 test("keeps one persistent video node from waiting through playing into replay", async ({ page }, testInfo) => {
   const livePath = `/live/${fixture.slug}`;
   const liveRouteRequests: string[] = [];
@@ -108,17 +120,26 @@ test("keeps one persistent video node from waiting through playing into replay",
     method: string;
     pathname: string;
     status?: number;
+    /** 相對 page.goto 開始的毫秒數。 */
+    atMs: number;
     count: number;
   };
   let lifecyclePhase: LifecyclePhase = "pre-ended";
   const requestPhases = new WeakMap<object, LifecyclePhase>();
   const lifecycleEvidence: LifecycleEvidence[] = [];
+  const profileResponses: { status: number; atMs: number }[] = [];
+  const sourceTimedResponses: { status: number; atMs: number }[] = [];
+  const sourceRequestAtMs: number[] = [];
+  let gotoStartedAt = 0;
+  let scheduledAtMs = 0;
+  const sinceGoto = () => (gotoStartedAt === 0 ? -1 : Date.now() - gotoStartedAt);
   const endpointCounts = new Map<string, number>();
 
   const trackedEndpoint = (method: string, pathname: string) => (
     (method === "GET" && pathname === livePath)
     || (method === "POST" && pathname === "/api/live-admission")
     || (method === "GET" && pathname === "/api/live-playback-source")
+    || ((method === "GET" || method === "PUT") && pathname === "/api/live-viewer-profile")
   );
   const recordLifecycleEvent = ({
     phase,
@@ -126,11 +147,11 @@ test("keeps one persistent video node from waiting through playing into replay",
     method,
     pathname,
     status,
-  }: Omit<LifecycleEvidence, "count">) => {
+  }: Omit<LifecycleEvidence, "count" | "atMs">) => {
     const countKey = `${kind}:${method}:${pathname}`;
     const count = (endpointCounts.get(countKey) ?? 0) + 1;
     endpointCounts.set(countKey, count);
-    lifecycleEvidence.push({ phase, kind, method, pathname, ...(status === undefined ? {} : { status }), count });
+    lifecycleEvidence.push({ phase, kind, method, pathname, ...(status === undefined ? {} : { status }), atMs: sinceGoto(), count });
   };
 
   page.on("request", (request) => {
@@ -140,6 +161,7 @@ test("keeps one persistent video node from waiting through playing into replay",
     const phase = lifecyclePhase;
     requestPhases.set(request, phase);
     recordLifecycleEvent({ phase, kind: "request", method, pathname: url.pathname });
+    if (url.pathname === "/api/live-playback-source") sourceRequestAtMs.push(sinceGoto());
     if (method === "GET" && url.pathname === livePath) liveRouteRequests.push(url.pathname);
   });
   page.on("response", (response) => {
@@ -149,13 +171,35 @@ test("keeps one persistent video node from waiting through playing into replay",
     if (!trackedEndpoint(method, url.pathname)) return;
     const phase = requestPhases.get(request) ?? lifecyclePhase;
     recordLifecycleEvent({ phase, kind: "response", method, pathname: url.pathname, status: response.status() });
+    if (url.pathname === "/api/live-viewer-profile" && method === "GET") {
+      profileResponses.push({ status: response.status(), atMs: sinceGoto() });
+    }
     if (url.pathname === "/api/live-admission" && method === "POST") {
       admissionResponses.push(response.status());
     }
     if (url.pathname === "/api/live-playback-source" && method === "GET") {
       sourceResponses.push(response.status());
+      sourceTimedResponses.push({ status: response.status(), atMs: sinceGoto() });
     }
   });
+
+  // 暱稱之前不該有來源回應；失敗訊息第一行是固定格式（見 scripts/live-lifecycle-diagnostic.ts），
+  // CI reporter 只會轉出這一行的狀態碼與時間。
+  const earlySourceMessage = () => {
+    const first = sourceTimedResponses[0];
+    return liveLifecycleEarlySourceMessage({
+      profile: profileResponses,
+      source: sourceTimedResponses,
+      sourceMinusScheduledMs: first ? first.atMs - (scheduledAtMs - gotoStartedAt) : null,
+    });
+  };
+  failureDiagnostics = {
+    profileResponses,
+    sourceTimedResponses,
+    sourceRequestAtMs,
+    lifecycleEvidence,
+    get scheduledAtMsAfterGoto() { return scheduledAtMs - gotoStartedAt; },
+  };
 
   const scheduledAt = new Date(Date.now() + 5_000);
   await db.live.update({
@@ -163,17 +207,19 @@ test("keeps one persistent video node from waiting through playing into replay",
     data: { scheduledAt, status: "scheduled", startedAt: null, endedAt: null },
   });
 
+  scheduledAtMs = scheduledAt.getTime();
+  gotoStartedAt = Date.now();
   const pageResponse = await page.goto(livePath, { waitUntil: "domcontentloaded" });
   expect(pageResponse?.status()).toBe(200);
   await expect(page.getByTestId("live-waiting-room")).toBeVisible();
-  expect(admissionResponses).toHaveLength(0);
-  expect(sourceResponses).toHaveLength(0);
+  expect(admissionResponses, "waiting room must not admit").toHaveLength(0);
+  expect(sourceResponses, earlySourceMessage()).toHaveLength(0);
   await expect(page.locator("video")).toHaveCount(0);
 
   await expect.poll(() => liveRouteRequests.length).toBeGreaterThanOrEqual(2);
   await expect.poll(() => admissionResponses).toEqual(expect.arrayContaining([200]));
   // The room has chat, so the live video loads only after the nickname step.
-  expect(sourceResponses).toHaveLength(0);
+  expect(sourceResponses, earlySourceMessage()).toHaveLength(0);
   await enterLiveWithNickname(page);
   await expect.poll(() => sourceResponses).toEqual(expect.arrayContaining([200]));
   await expect(page.locator("video")).toHaveCount(1);
