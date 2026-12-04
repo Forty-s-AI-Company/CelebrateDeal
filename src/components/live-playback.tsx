@@ -383,7 +383,10 @@ export function useLiveAdmission({
   admissionRequired: boolean;
   refreshKey: number;
 }): LiveAdmissionStatus {
-  const scope = JSON.stringify([vendorId, liveId, refreshKey]);
+  // `admissionRequired` is part of the scope: a room that mounted in the waiting
+  // room (not required, initially "admitted") must not carry that claim into
+  // playing, where no admission request has been made yet.
+  const scope = JSON.stringify([vendorId, liveId, refreshKey, admissionRequired]);
   const [admission, setAdmission] = useState<{ scope: string; status: LiveAdmissionStatus }>(() => ({
     scope, status: admissionRequired ? "checking" : "admitted",
   }));

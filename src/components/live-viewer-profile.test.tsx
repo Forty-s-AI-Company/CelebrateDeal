@@ -22,6 +22,7 @@ import {
   liveViewerProfileStatusAfterSave,
   putLiveViewerProfile,
   parseLiveViewerProfile,
+  readLiveViewerProfileWithRetry,
   useLiveViewerProfileGate,
 } from "./live-viewer-profile";
 
@@ -105,7 +106,7 @@ describe("profile read", () => {
 
   it("gives up after the timeout and reports an error, which never blocks watching", async () => {
     const started = Date.now();
-    const result = await fetchLiveViewerProfile({ vendorId: "vendor-1", liveId: "live-1", timeoutMs: 30, fetchImpl: hangingFetch });
+    const result = await readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", timeoutMs: 30, fetchImpl: hangingFetch });
     expect(result).toEqual({ status: "error" });
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(liveViewerProfileGateRequired({ enabled: true, runtimeState: "playing", status: result.status, hasProfile: false })).toBe(false);
@@ -168,9 +169,58 @@ describe("profile read", () => {
     expect(signal.aborted).toBe(false);
   });
 
+  it("treats a 403 read as not admitted yet, keeps the gate closed and retries until the session exists", async () => {
+    const url = interactionRoleAvatarUrl("host-blue");
+    const statuses = [403, 403, 200];
+    const calls: number[] = [];
+    const racingFetch = (async () => {
+      const status = statuses[calls.length] ?? 200;
+      calls.push(status);
+      return status === 403
+        ? new Response(JSON.stringify({ error: "access_denied" }), { status })
+        : new Response(JSON.stringify({ profile: null, suggestedNickname: "小明", canSetNickname: true, avatarUrl: url }));
+    }) as unknown as typeof fetch;
+    await expect(fetchLiveViewerProfile({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: racingFetch })).resolves.toEqual({ status: "denied" });
+    // A denied read is never one of the fail-open statuses: the nickname step stays closed around it.
+    expect(liveViewerProfileGateRequired({ enabled: true, runtimeState: "playing", status: "loading", hasProfile: false })).toBe(true);
+
+    calls.length = 0;
+    const result = await readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: racingFetch, retryDelayMs: 1 });
+    expect(calls).toEqual([403, 403, 200]);
+    expect(result).toEqual({ status: "ready", profile: null, suggestedNickname: "小明" });
+    // After the retries the viewer gets the nickname step, not a free pass.
+    expect(liveViewerProfileGateRequired({ enabled: true, runtimeState: "playing", status: result.status, hasProfile: false })).toBe(true);
+  });
+
+  it("still fails open at once on 5xx and network errors, and after a 403 that never clears", async () => {
+    let calls = 0;
+    const serverError = (async () => { calls += 1; return new Response("{}", { status: 503 }); }) as unknown as typeof fetch;
+    await expect(readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: serverError, retryDelayMs: 1 })).resolves.toEqual({ status: "error" });
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const networkError = (async () => { calls += 1; throw new TypeError("network"); }) as unknown as typeof fetch;
+    await expect(readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: networkError, retryDelayMs: 1 })).resolves.toEqual({ status: "error" });
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const alwaysDenied = (async () => { calls += 1; return new Response("{}", { status: 403 }); }) as unknown as typeof fetch;
+    const result = await readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: alwaysDenied, retryDelayMs: 1, deniedRetries: 2 });
+    expect(result).toEqual({ status: "error" });
+    expect(calls).toBe(3);
+  });
+
+  it("stops retrying a denied read once the caller aborts", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const denied = (async () => { calls += 1; controller.abort(); return new Response("{}", { status: 403 }); }) as unknown as typeof fetch;
+    await readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", signal: controller.signal, fetchImpl: denied, retryDelayMs: 1 });
+    expect(calls).toBe(1);
+  });
+
   it("reports a blacklisted viewer as unavailable: no gate, playback admitted, read-only chat", async () => {
     const blockedFetch = (async () => new Response(JSON.stringify({ profile: null, suggestedNickname: null, canSetNickname: false, reason: "unavailable" }))) as unknown as typeof fetch;
-    const result = await fetchLiveViewerProfile({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: blockedFetch });
+    const result = await readLiveViewerProfileWithRetry({ vendorId: "vendor-1", liveId: "live-1", fetchImpl: blockedFetch });
     expect(result).toEqual({ status: "unavailable" });
     expect(liveViewerProfileGateRequired({ enabled: true, runtimeState: "playing", status: result.status, hasProfile: false })).toBe(false);
     expect(liveViewerProfileRequiredForChat({ enabled: true, status: result.status })).toBe(false);

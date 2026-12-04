@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { publiclyOpenableProjectLiveWhere } from "@/lib/project-publish-readiness";
 
 const mocks = vi.hoisted(() => ({
   manager: vi.fn(), editableScope: vi.fn(), salesScope: vi.fn(),
@@ -452,9 +453,18 @@ describe("merchant publication diagnosis", () => {
     const normalized = (value: unknown): unknown => value instanceof Date ? "current-time"
       : Array.isArray(value) ? value.map(normalized)
         : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, child]) => [key, normalized(child)])) : value;
+    // Both entry points go through loadProjectPublishReadiness, so each issues the same ordered query
+    // sequence once: the first half of every mock's calls is the action, the second half the diagnosis.
     for (const fn of [database.salesProjectProduct.count, database.registrationForm.count, database.live.count, database.consultationEvent.findMany, database.paymentMethodReference.count]) {
-      expect(fn).toHaveBeenCalledTimes(2);
-      expect(normalized(fn.mock.calls[1]?.[0])).toEqual(normalized(fn.mock.calls[0]?.[0]));
+      const calls = fn.mock.calls;
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.length % 2).toBe(0);
+      const half = calls.length / 2;
+      for (let index = 0; index < half; index += 1) expect(normalized(calls[half + index]?.[0])).toEqual(normalized(calls[index]?.[0]));
+    }
+    // The live predicate is the shared helper's, bound to this vendor and project.
+    for (const call of database.live.count.mock.calls) {
+      expect(normalized(call[0])).toEqual(normalized({ where: publiclyOpenableProjectLiveWhere("vendor-1", "project-1", new Date()) }));
     }
     expect(database.salesProject.updateMany).not.toHaveBeenCalled();
   });

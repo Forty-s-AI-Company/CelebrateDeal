@@ -41,7 +41,7 @@ import {
 } from "@/lib/public-landing-page-eligibility";
 import { getFunnelStepCatalog, stepsAddedOutsideGoal } from "@/lib/funnel-flow";
 import { independentPublishAllowance, independentPublishLimitMessage, INDEPENDENT_PUBLISH_DISABLED_MESSAGE, INDEPENDENT_PUBLISH_EMAIL_UNVERIFIED_MESSAGE, lockIndependentPublishSlots } from "@/lib/independent-publish-limit";
-import { verifiedVendorPaymentMethodWhere } from "@/lib/payment-method-reference";
+import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { isCardBindingRequiredForVendor, isVendorFeatureEnabled } from "@/lib/feature-gates";
 import { canPublishSalesProject } from "@/lib/sales-workspace";
 import { isFunnelDeadlineExpired } from "@/lib/funnel-runtime";
@@ -1087,14 +1087,6 @@ const UNAVAILABLE_REASON_MESSAGES: Record<PublicLandingPageUnavailableReason, st
   live_requires_published_project: "這個名單型一頁式網站綁定了直播，直播要等所屬專案發布後才能公開。請移除直播綁定後重新發布，或先發布專案。",
 };
 
-function hasBookableAvailability(consultations: Array<{ weeklySchedule: unknown }>) {
-  return consultations.some(({ weeklySchedule }) => Array.isArray(weeklySchedule) && weeklySchedule.some((entry) => {
-    if (!entry || typeof entry !== "object") return false;
-    const ranges = (entry as { ranges?: unknown }).ranges;
-    return Array.isArray(ranges) && ranges.some((range) => typeof range === "string" && range.length > 0);
-  }));
-}
-
 /** Non-blocking notes for a published audience Funnel: the URL opens, but some blocks wait. */
 function independentFunnelWarnings(publicPage: PublicLandingPage, steps: FunnelStepPages, projectPublished: boolean, projectHref: string) {
   const warnings: NonNullable<LandingPagePublicationStatus["warnings"]> = [];
@@ -1177,37 +1169,14 @@ async function unpublishedProjectStatus(
   projectHref: string,
   note = "",
 ): Promise<LandingPagePublicationStatus> {
-  const now = new Date();
-  const [pricedProducts, forms, lives, consultations, paymentMethods] = await Promise.all([
-    db().salesProjectProduct.count({ where: { vendorId: scope.vendorId, projectId: scope.projectId, product: { isActive: true, priceCents: { gt: 0 } } } }),
-    db().registrationForm.count({ where: { vendorId: scope.vendorId, projectId: scope.projectId, isActive: true } }),
-    db().live.count({ where: { vendorId: scope.vendorId, projectId: scope.projectId } }),
-    db().consultationEvent.findMany({ where: { vendorId: scope.vendorId, projectId: scope.projectId, isActive: true }, select: { weeklySchedule: true } }),
+  const readiness = await loadProjectPublishReadiness(db(), {
+    vendorId: scope.vendorId,
+    project: { id: scope.projectId, primaryFlow },
     // While funnel_binding is closed no card can be bound, so none is required (F-002).
-    (await isCardBindingRequiredForVendor(db(), scope.vendorId)) ? db().paymentMethodReference.count({ where: verifiedVendorPaymentMethodWhere(scope.vendorId, now) }) : Promise.resolve(1),
-  ]);
-  const hasAvailability = hasBookableAvailability(consultations);
-  const missing: LandingPagePublicationStatus["missing"] = [];
-  if (!pricedProducts) missing.push({ label: "尚未連結啟用且價格大於 0 的商品", href: "/products" });
-  if (!forms) missing.push({ label: "尚未建立啟用的報名表", href: "/forms" });
-  if (!paymentMethods) missing.push({ label: "尚無有效且已驗證的商家付款方式", href: "/billing/payment-methods" });
-  if (primaryFlow === "live" && !lives) missing.push({ label: "尚未建立直播場次", href: "/lives" });
-  if (primaryFlow === "consultation") {
-    if (!consultations.length) missing.push({ label: "尚未建立啟用的諮詢服務", href: "/consultations" });
-    if (!hasAvailability) missing.push({ label: "尚未設定可預約時間", href: "/consultations" });
-  }
-  const ready = canPublishSalesProject(primaryFlow, {
-    exists: true,
-    hasLinkedProduct: pricedProducts > 0,
-    hasPricedProduct: pricedProducts > 0,
-    hasFunnelTemplate: forms > 0,
-    hasLiveSession: lives > 0,
-    hasConsultationService: consultations.length > 0,
-    hasAvailability,
-    hasPaymentMethod: paymentMethods > 0,
-    hasPreviewableFlow: true,
-    isPublished: false,
+    cardBindingRequired: await isCardBindingRequiredForVendor(db(), scope.vendorId),
   });
+  const missing: LandingPagePublicationStatus["missing"] = readiness.missing.map((item) => ({ label: item.label, href: item.href }));
+  const ready = readiness.ready;
   const message = ready
     ? "專案尚未發布，公開網址目前無法開啟。發布條件已齊備，請到專案頁發布。"
     : "專案尚未發布，公開網址目前無法開啟。請先補齊下列項目，再到專案頁發布。";
