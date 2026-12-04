@@ -261,7 +261,8 @@ const WORK_ORDER_ENTRIES = [
   "src/app/admin/billing/webhooks/[id]/reconciliation/route.ts#GET",
 ];
 
-describe("finance step-up coverage (A9-a static check)", () => {
+// Whole-repo static scans: CI runners take ~6 s, above the 5 s default.
+describe("finance step-up coverage (A9-a static check)", { timeout: 30_000 }, () => {
   it("scans a non-trivial source tree", () => {
     expect(APP_SOURCES.length).toBeGreaterThan(100);
     expect(SOURCES.some(({ file }) => file === "src/lib/finance-step-up.ts")).toBe(true);
