@@ -8,10 +8,13 @@ import { getDb } from "@/lib/db";
 import {
   CHECKOUT_RESERVATION_RETRY,
   createReservedPaymentTransaction,
+  INVENTORY_RESERVATION_TTL_MS,
   InventoryUnavailableError,
   ProductChangedError,
+  releaseExpiredInventoryReservations,
   type ReservedInventoryRevision,
 } from "@/lib/inventory-reservations";
+import { oversoldReconciliationEventId } from "@/lib/payment-webhook-manual-reconciliation";
 import { createInteractionBearer, hashInteractionBearer } from "@/lib/live-interaction";
 import { consumeFlashSaleQuote, FlashSaleUnavailableError, resolveFlashSaleQuote } from "@/lib/live-flash-sale";
 import { ensureLiveNotificationDelivery } from "@/lib/live-notification-delivery";
@@ -225,6 +228,8 @@ function reserveCheckout(input: {
   discountAmountCents?: number;
   /** Runs after the canonical order exists, inside the same Serializable transaction. */
   afterOrder?: (tx: Prisma.TransactionClient, orderId: string, revisions: readonly ReservedInventoryRevision[]) => Promise<void>;
+  /** Checkout time; a past time makes the reservation already expired. */
+  now?: Date;
 }) {
   const key = randomUUID();
   const orderNumber = `STRESS-${randomUUID()}`;
@@ -233,6 +238,7 @@ function reserveCheckout(input: {
     productId: input.productId,
     expectedProductRevision: input.expectedProductRevision,
     checkoutIdempotencyKey: key,
+    ...(input.now ? { now: input.now } : {}),
     transactionData: {
       vendorId: input.vendorId, checkoutIdempotencyKey: key, providerName: "demo", orderNumber,
       paymentMode: "platform", grossAmountCents: input.amountCents, netAmountCents: input.amountCents, currency: "TWD", status: "pending",
@@ -307,6 +313,62 @@ describe(`F-055 Serializable contention (${CONCURRENCY} concurrent callers)`, ()
     expect(await db.inventoryReservation.count({ where: { vendorId: vendor.id, status: "reserved" } })).toBe(units);
     // Server price only: every pending payment carries the product's own amount.
     expect(await db.paymentTransaction.count({ where: { vendorId: vendor.id, grossAmountCents: { not: product.priceCents } } })).toBe(0);
+  }, TEST_TIMEOUT_MS);
+
+  it("late paid payments (reservation released) re-acquiring stock race new checkouts of the same product without overselling", async () => {
+    const db = getDb();
+    const vendor = await createVendor("late-paid");
+    const latePayments = Math.max(2, Math.floor(CONCURRENCY / 10));
+    const units = Math.floor(CONCURRENCY / 2);
+    const product = await createProduct(vendor.id, latePayments);
+    // A7: checkouts whose 30-minute reservation already expired and was released by the expiry job.
+    const late: Array<Awaited<ReturnType<typeof reserveCheckout>>> = [];
+    for (let index = 0; index < latePayments; index += 1) {
+      late.push(await reserveCheckout({ vendorId: vendor.id, productId: product.id, expectedProductRevision: product.revision,
+        amountCents: product.priceCents, now: new Date(Date.now() - INVENTORY_RESERVATION_TTL_MS - 60_000) }));
+    }
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect(await db.inventoryReservation.count({ where: { vendorId: vendor.id, status: "released", releaseReason: "expired" } })).toBe(latePayments);
+    await db.product.update({ where: { id: product.id }, data: { inventory: units } });
+    const latePayload = (index: number) => PaymentWebhookPayload.parse({ provider: "demo", eventId: `stress-late-${late[index]!.id}`, eventType: "paid",
+      vendorId: vendor.id, orderNumber: late[index]!.orderNumber!, grossAmountCents: late[index]!.grossAmountCents, currency: late[index]!.currency });
+
+    // Every caller races at once: the late paid notifications re-acquire stock
+    // through the locked all-or-nothing path while new buyers reserve it.
+    const run = await runConcurrently(CONCURRENCY, async (index) => index < latePayments
+      ? { late: true, value: await processPaymentWebhook(latePayload(index)) }
+      : { late: false, value: await reserveCheckout({ vendorId: vendor.id, productId: product.id, expectedProductRevision: product.revision, amountCents: product.priceCents }) });
+    const lateResults = run.results.slice(0, latePayments);
+    const checkoutResults = run.results.slice(latePayments);
+    report("late_paid_reacquire_vs_checkout", run, { units, latePayments });
+
+    expectCleanFailures(lateResults, [], WEBHOOK_RETRY);
+    expectCleanFailures(checkoutResults, [InventoryUnavailableError], CHECKOUT_RETRY);
+    // The webhook-retry worker redelivers a late payment that exhausted its budget.
+    for (const [index, result] of lateResults.entries()) if (result.error !== undefined) await processPaymentWebhook(latePayload(index));
+
+    const reservations = await db.inventoryReservation.findMany({ where: { vendorId: vendor.id }, select: { paymentTransactionId: true, status: true } });
+    const lateIds = new Set(late.map((payment) => payment.id));
+    const committedLate = reservations.filter((reservation) => lateIds.has(reservation.paymentTransactionId) && reservation.status === "committed").length;
+    const releasedLate = reservations.filter((reservation) => lateIds.has(reservation.paymentTransactionId) && reservation.status === "released").length;
+    const newReservations = reservations.filter((reservation) => !lateIds.has(reservation.paymentTransactionId) && reservation.status === "reserved").length;
+    expect(committedLate + releasedLate).toBe(latePayments);
+    expect(newReservations).toBe(checkoutResults.filter((result) => result.error === undefined).length);
+    // Demand exceeds supply: stock ends at zero and is never oversold.
+    expect(committedLate + newReservations).toBe(units);
+    expect((await db.product.findUniqueOrThrow({ where: { id: product.id } })).inventory).toBe(0);
+    for (const payment of late) {
+      const [transaction, order, workItems] = await Promise.all([
+        db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } }),
+        db.commerceOrder.findFirstOrThrow({ where: { vendorId: vendor.id, primaryPaymentTransactionId: payment.id } }),
+        db.webhookEvent.count({ where: { vendorId: vendor.id, eventId: oversoldReconciliationEventId(payment.id) } }),
+      ]);
+      // The money is recorded either way; the order is fulfilled only with stock.
+      expect(transaction.status).toBe("paid");
+      expect(order.status === "paid" ? workItems : 1 - workItems).toBe(0);
+      expect(["paid", "expired"]).toContain(order.status);
+    }
+    expect(await db.commerceOrder.count({ where: { vendorId: vendor.id, primaryPaymentTransactionId: { in: [...lateIds] }, status: "paid" } })).toBe(committedLate);
   }, TEST_TIMEOUT_MS);
 
   it("limited flash sale consumes exactly stockLimit claims and charges only the server sale price", async () => {

@@ -5,6 +5,7 @@ import {
   revealOrderItemDeliverySnapshot,
 } from "@/lib/product-delivery";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
+import { COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } from "@/lib/oversold-payment-state";
 
 export const BUYER_SUPPORT_COOKIE_PREFIX = "celebrate_support_";
 export const BUYER_SUPPORT_TTL_SECONDS = 60 * 60 * 24 * 180;
@@ -280,6 +281,9 @@ export async function resolveBuyerSupportGrants(
           vendor: { select: { name: true } },
           postPurchaseCreditReceived: { select: { id: true } },
           items: { orderBy: { lineIndex: "asc" }, take: 1, select: { productId: true } },
+          // A7: an oversold order was paid but will be refunded, never retried.
+          // The relation is vendor-bound by its (vendorId, orderId) key.
+          events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
         },
       },
     },

@@ -60,6 +60,25 @@ beforeEach(() => {
 });
 
 describe("payment result page", () => {
+  it.each(["payment_failed", "expired"])("never offers a retry or recovery for an oversold %s order (A7: already paid, to be refunded)", async status => {
+    const oversold = grant(status);
+    const control = { ...grant(status), id: "grant-control" };
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([
+      { ...oversold, order: { ...oversold.order, events: [{ id: "event-oversold" }] } },
+      { ...control, order: { ...control.order, events: [] } },
+    ]);
+    const page = await PaymentResultPage({});
+    const html = renderToStaticMarkup(page);
+    // The control order of the same state still gets its retry link; the oversold one gets none.
+    expect(html.match(/href="\/checkout\/vendor-1\/product-1"/gu)).toHaveLength(1);
+    expect(html.match(/回到商品重新嘗試付款/gu)).toHaveLength(1);
+
+    const credited = grant(status);
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, id: "order-credited", postPurchaseCreditReceived: { id: "credit-1" }, events: [{ id: "event-oversold" }] } }]);
+    const creditedPage = await PaymentResultPage({});
+    expect(findElementByHref(creditedPage, `/checkout/recover/${credited.id}`)).toBeNull();
+    expect(renderToStaticMarkup(creditedPage)).not.toContain("恢復原加購訂單");
+  });
   it.each(["payment_failed", "expired"])("routes credited %s orders to the exact grant instead of a full-price catalog checkout", async status => {
     const credited = grant(status);
     mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, postPurchaseCreditReceived: { id: "credit-1" } } }]);

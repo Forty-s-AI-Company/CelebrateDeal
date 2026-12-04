@@ -12,6 +12,7 @@ import {
   type CommerceOrderShippingAddress,
 } from "@/lib/commerce-order-pii";
 import { protectCommerceEntitlementAccess } from "@/lib/commerce-entitlement-access";
+import { COMMERCE_ORDER_OVERSOLD_EVENT_TYPE, COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE } from "@/lib/oversold-payment-state";
 import { coursePolicySnapshotFromProduct } from "@/lib/course-policy-snapshot";
 import { confirmDiscountCodeRedemption, releaseDiscountCodeRedemption } from "@/lib/discount-codes";
 import {
@@ -705,6 +706,59 @@ export async function reconcileCommerceOrderPaymentTransition(
   return { orderId: order.id, changed: true, status: "payment_failed" as const };
 }
 
+const OVERSOLD_ORDER_STATUSES = new Set<CommerceOrderStatus>(["expired", "payment_failed"]);
+
+function oversoldEventDedupKey(paymentTransactionId: string) {
+  return `${COMMERCE_ORDER_OVERSOLD_EVENT_TYPE}:${paymentTransactionId}`;
+}
+
+/**
+ * A7 (R-08): records, on the canonical order, that its late paid payment was
+ * not fulfilled because the stock was sold out. Only the timeline changes:
+ * never the order status, amounts, entitlements, shipping or services. One
+ * event per payment (the dedup key is the server's transaction id), so every
+ * replay of any source converges. A legacy transaction without an order
+ * returns null; an order in any state other than expired or payment_failed
+ * rolls the payment back (for example a cancelled order keeps the existing
+ * failure path).
+ */
+export async function recordCommerceOrderOversoldPayment(
+  tx: CommerceOrdersTransaction,
+  input: {
+    vendorId: string;
+    paymentTransactionId: string;
+    paidAmountCents: number;
+    releaseReason: string | null;
+    cause: string;
+    occurredAt: Date;
+  },
+) {
+  assertOpaqueId(input.vendorId, "vendorId");
+  assertOpaqueId(input.paymentTransactionId, "paymentTransactionId");
+  assertNonNegativeAmount(input.paidAmountCents, "paidAmountCents");
+  const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
+  if (!order) return null;
+  if (!OVERSOLD_ORDER_STATUSES.has(order.status)) {
+    throw new CommerceOrderValidationError("Order cannot record an oversold payment.");
+  }
+  const dedupKey = oversoldEventDedupKey(input.paymentTransactionId);
+  if (await eventExists(tx, input.vendorId, order.id, dedupKey)) return { orderId: order.id, changed: false };
+  await appendEvent(tx, {
+    vendorId: input.vendorId,
+    orderId: order.id,
+    dedupKey,
+    eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE,
+    occurredAt: input.occurredAt,
+    data: sanitizedOrderData(order, {
+      paymentTransactionId: input.paymentTransactionId,
+      paidAmountCents: input.paidAmountCents,
+      releaseReason: input.releaseReason,
+      cause: input.cause,
+    }),
+  });
+  return { orderId: order.id, changed: true };
+}
+
 /** Expires an unpaid canonical order; paid and legacy transactions are intentionally untouched. */
 export async function expireCommerceOrderForPayment(
   tx: CommerceOrdersTransaction,
@@ -885,6 +939,41 @@ export async function reconcileCommerceOrderRefund(
   return { orderId: order.id, refundId, changed: true, status: nextStatus, refundedAmountCents: nextRefundedAmount };
 }
 
+async function recordCommerceOrderOversoldRefund(
+  tx: CommerceOrdersTransaction,
+  input: Omit<ReconcileCommerceOrderRefundInput, "orderId"> & { paymentTransactionId: string; order: OrderRecord },
+) {
+  assertOpaqueId(input.providerName, "providerName");
+  assertOpaqueId(input.eventIdentity, "eventIdentity");
+  assertPositiveAmount(input.amountCents, "amountCents");
+  const dedupKey = `${COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE}:${input.providerName}:${input.eventIdentity}`;
+  if (await eventExists(tx, input.vendorId, input.order.id, dedupKey)) return;
+  // The order's own refundedAmountCents stays 0; the timeline keeps the
+  // cumulative amount refunded against this payment.
+  const earlier = await tx.commerceOrderEvent.findMany({
+    where: { vendorId: input.vendorId, orderId: input.order.id, eventType: COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE },
+    select: { sanitizedData: true },
+  });
+  const earlierAmount = earlier.reduce((sum, event) => {
+    const amount = event.sanitizedData && typeof event.sanitizedData === "object" && !Array.isArray(event.sanitizedData)
+      ? (event.sanitizedData as Record<string, unknown>).amountCents
+      : null;
+    return sum + (typeof amount === "number" && Number.isSafeInteger(amount) && amount > 0 ? amount : 0);
+  }, 0);
+  await appendEvent(tx, {
+    vendorId: input.vendorId,
+    orderId: input.order.id,
+    dedupKey,
+    eventType: COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE,
+    occurredAt: input.occurredAt,
+    data: sanitizedOrderData(input.order, {
+      paymentTransactionId: input.paymentTransactionId,
+      amountCents: input.amountCents,
+      cumulativeAmountCents: earlierAmount + input.amountCents,
+    }),
+  });
+}
+
 export async function reconcileCommerceOrderRefundForPayment(
   tx: CommerceOrdersTransaction,
   input: Omit<ReconcileCommerceOrderRefundInput, "orderId" | "paymentTransactionId"> & {
@@ -895,6 +984,15 @@ export async function reconcileCommerceOrderRefundForPayment(
   assertOpaqueId(input.paymentTransactionId, "paymentTransactionId");
   const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
   if (!order) return null;
+  // A7 (R-08): an oversold payment's order never became paid, so it has no
+  // paid amount to refund against (CommerceOrderRefund stays empty and the
+  // order unchanged). Only an order that carries this payment's oversold
+  // event takes this branch; any other unpaid order still refuses a refund.
+  if (OVERSOLD_ORDER_STATUSES.has(order.status)
+    && await eventExists(tx, input.vendorId, order.id, oversoldEventDedupKey(input.paymentTransactionId))) {
+    await recordCommerceOrderOversoldRefund(tx, { ...input, order });
+    return null;
+  }
   return reconcileCommerceOrderRefund(tx, {
     ...input,
     orderId: order.id,

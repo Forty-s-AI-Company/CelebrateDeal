@@ -46,6 +46,7 @@ const CLOSE_ERROR_MESSAGES = {
   note: `備註最多 ${MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH} 字。`,
   note_required: "選擇「其他」時請在備註說明原因。",
   confirm: "請勾選確認後再結案。",
+  reason_not_allowed: "這筆是「付款後商品已售完」的退款工作，款項已確認收到，只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」。",
   conflict: "結案時剛好有其他處理（例如金流重送同一筆通知）在更新同一筆資料，這次沒有任何變更。請重新整理頁面確認狀態後再試一次。",
 } as const;
 

@@ -3,9 +3,11 @@ import { auditSnapshot, requestAuditMeta } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import {
   closeManualReconciliationEvents,
+  isOversoldReconciliationEventId,
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
   MANUAL_RECONCILIATION_STATUS,
   manualReconciliationHold,
+  OVERSOLD_RECONCILIATION_REASON,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
   withoutManualReconciliationHold,
 } from "@/lib/payment-webhook-manual-reconciliation";
@@ -63,7 +65,21 @@ export type ManualReconciliationHoldOutcome = "removed" | "kept" | "none";
 
 export type ManualReconciliationCloseResult =
   | { status: "closed"; webhookEventId: string; transactionId: string | null; hold: ManualReconciliationHoldOutcome }
-  | { status: "already_closed" | "not_found" | "not_pending" };
+  | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" };
+
+/**
+ * A7 (R-08): an oversold payment was verified as collected, so "nothing was
+ * collected" and "duplicate or test" are always wrong for it. Finance closes
+ * it after refunding at PayUni, or with an explained other reason; a full
+ * refund through the platform closes it automatically.
+ */
+export const OVERSOLD_CLOSE_REASONS: readonly ManualReconciliationCloseReason[] = ["refunded_at_provider", "other"];
+
+/** Whether an event is an oversold refund work item (by its reason or its server-made id). */
+export function isOversoldReconciliationEvent(event: { eventId: string; payload: Prisma.JsonValue }) {
+  return jsonObject(jsonObject(event.payload).reconciliation).reason === OVERSOLD_RECONCILIATION_REASON
+    || isOversoldReconciliationEventId(event.eventId);
+}
 
 export class ManualReconciliationCloseConflictError extends Error {
   constructor() {
@@ -116,12 +132,15 @@ export async function closeManualReconciliationEvent(input: {
     const now = input.now ?? new Date();
     const event = await tx.webhookEvent.findUnique({
       where: { id: input.webhookEventId },
-      select: { id: true, vendorId: true, provider: true, status: true, payload: true },
+      select: { id: true, vendorId: true, provider: true, eventId: true, status: true, payload: true },
     });
     if (!event) return { status: "not_found" };
     // Idempotent: a second close reports the earlier result and writes nothing.
     if (event.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) return { status: "already_closed" };
     if (event.status !== MANUAL_RECONCILIATION_STATUS) return { status: "not_pending" };
+    if (isOversoldReconciliationEvent(event) && !OVERSOLD_CLOSE_REASONS.includes(input.reason)) {
+      return { status: "reason_not_allowed" };
+    }
 
     const transaction = await findReconciledTransaction(tx, event);
     const hold = transaction ? manualReconciliationHold(transaction.metadata) : null;

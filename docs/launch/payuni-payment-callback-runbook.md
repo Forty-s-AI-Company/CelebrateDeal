@@ -38,6 +38,23 @@
 6. 結案後若 PayUni 又送來同一筆不可入帳的通知，事件會自動回到待人工對帳（AuditLog `payment_webhook_manual_reconciliation_reopened`）並重新加上標記；補單排程（A-2 05）若再查到同樣異常，可能另開一筆 `manual:reconcile:…` 事件。兩者都要再處理一次。
 7. 送出時若顯示「剛好有其他處理在更新同一筆資料」，代表沒有任何變更，重新整理頁面確認狀態後再試。
 
+### 付款後商品已售完（A7，`oversold_after_expiry`）
+
+情境：買家付款頁開太久，庫存保留 30 分鐘到期、名額被釋放並賣給別人，之後 PayUni 才送來「已收款」。系統不會讓這筆款消失，也不會超賣：
+
+- 交易照常記為 `paid`（金額取自伺服器的交易紀錄），**訂單維持「付款逾期」或「付款失敗」，不開通、不出貨、不寄成交信、不開發票、不算佣金或推廣成交、不跑付款完成自動化**；庫存不扣（不會變負數）。
+- 同一個交易內寫下：交易 metadata `paymentOversold`、訂單事件 `payment.oversold`、一筆待人工對帳事件 `manual:oversold:<交易 id>`（reason `oversold_after_expiry`）——這筆就是「待退款工作」。
+- Sentry 送一次 error（fingerprint `payment-oversold-after-expiry`，只有 `provider`、`status`＝保留釋放原因、`webhookEventId`＝這筆待退款工作的事件 id，沒有商家、訂單編號、金額或買家資料）。同一筆付款之後的重送、補單、重試都不會再告警或再扣庫存，即使商家之後補了庫存也不會改成出貨。
+
+處理步驟：
+
+1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，payload 的 `reconciliation.matchedTransaction` 是交易 id。
+2. 到平台退款頁對這筆交易做**全額退款**。退款完成時系統在同一個交易內自動把這筆事件結案（`Resolved by full refund of the oversold payment`），不用另外按結案；訂單不會出現訂單退款紀錄（訂單本來就沒成立），改記訂單事件 `refund.oversold`；不會加回庫存。部分退款時事件維持開啟。
+3. 若已直接在 PayUni 後台退款（本系統沒有退款紀錄），在事件詳細頁結案，原因只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」；選「已向金流確認沒有收款」或「重複或測試通知」會被拒絕（`closeError=reason_not_allowed`），因為這筆款已經驗證收到。
+4. 不要人工把訂單改成已付款或照樣出貨（產品決定：售完一律退款）。
+
+A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。
+
 ### 告警設定（A8-a）
 
 付款通知處理失敗（`operation=processing_failed`）、需要人工對帳（`payment-webhook-manual-reconciliation`）與重試用盡（webhook-retry `exhausted`）都送到 Sentry，同一個供應商＋錯誤碼歸在同一個 issue。**Sentry 的通知規則要設為「每次事件」或「依頻率（例如 1 小時內 N 次）」，不能只設「新 issue」**，否則同一類錯誤第二次以後不會再通知。處理失敗只在事件第一次被處理時告警，PayUni 重送同一筆不再告警；之後靠 webhook-retry job 重試並在用盡時告警，而**正式環境目前沒有重試排程（R-02）**，所以收到處理失敗告警時要人工到 Webhook 對帳中心確認並按「手動重送」。
