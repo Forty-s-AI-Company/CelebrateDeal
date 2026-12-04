@@ -1,5 +1,9 @@
 import { Prisma, type PaymentTransaction } from "@prisma/client";
-import { paymentHeldForManualReconciliation } from "@/lib/payment-webhook-manual-reconciliation";
+import {
+  paymentHeldForManualReconciliation,
+  type PaymentOversoldCause,
+  type PaymentOversoldReleaseReason,
+} from "@/lib/payment-webhook-manual-reconciliation";
 import {
   expireCommerceOrderForPayment,
   reconcileCommerceOrderPaymentTransition,
@@ -443,6 +447,39 @@ function trustedProductId(metadata: unknown) {
   return isOpaqueId(productId) ? productId : null;
 }
 
+const PAID_INVENTORY_RELEASE_REASONS = new Set<PaymentOversoldReleaseReason>([
+  "expired", "payment_failed", "provider_checkout_failed", "checkout_metadata_failed",
+]);
+
+function paidInventoryReleaseReason(value: string | null | undefined): PaymentOversoldReleaseReason | null {
+  return value && PAID_INVENTORY_RELEASE_REASONS.has(value as PaymentOversoldReleaseReason)
+    ? value as PaymentOversoldReleaseReason
+    : null;
+}
+
+/**
+ * A7 (R-08): a paid event whose reservation was already released, and whose
+ * stock is now gone (`insufficient`) or whose product was deactivated
+ * (`inactive`). No stock and no reservation were written.
+ */
+export type PaidInventoryUnavailable = {
+  kind: "unavailable";
+  cause: PaymentOversoldCause;
+  releaseReason: PaymentOversoldReleaseReason | null;
+};
+
+export type PaymentInventoryTransitionResult =
+  | "committed"
+  | "already_committed"
+  | "not_tracked"
+  | "released"
+  | "unchanged"
+  | PaidInventoryUnavailable;
+
+export function isPaidInventoryUnavailable(result: unknown): result is PaidInventoryUnavailable {
+  return typeof result === "object" && result !== null && (result as { kind?: unknown }).kind === "unavailable";
+}
+
 export async function applyPaymentInventoryTransition(
   tx: Prisma.TransactionClient,
   {
@@ -456,10 +493,10 @@ export async function applyPaymentInventoryTransition(
     trustedCheckoutMetadata: unknown;
     now: Date;
   },
-) {
+): Promise<PaymentInventoryTransitionResult> {
   const reservation = await tx.inventoryReservation.findUnique({
     where: { paymentTransactionId: transaction.id },
-    select: { id: true, vendorId: true, productId: true, quantity: true, status: true, items: true },
+    select: { id: true, vendorId: true, productId: true, quantity: true, status: true, items: true, releaseReason: true },
   });
   const productId = trustedProductId(trustedCheckoutMetadata);
 
@@ -489,7 +526,37 @@ export async function applyPaymentInventoryTransition(
       : productId ? [{ productId, quantity: 1 }] : null;
     if (!resolvedItems) return "not_tracked" as const;
 
-    for (const item of orderedReservationItems(resolvedItems)) {
+    // A7 (R-08): all or nothing. Lock and check every product first; write
+    // stock only when every item is still active and in stock. A sold-out late
+    // payment writes no stock at all and is reported, not thrown, so the
+    // caller can record the collected money and the refund work.
+    const orderedItems = orderedReservationItems(resolvedItems);
+    const lockedProducts = await tx.$queryRaw<Array<{ id: string; inventory: number; isActive: boolean }>>(Prisma.sql`
+      SELECT "id", "inventory", "isActive" FROM "Product"
+      WHERE "vendorId" = ${transaction.vendorId} AND "id" IN (${Prisma.join(orderedItems.map((item) => item.productId))})
+      ORDER BY "id"
+      FOR UPDATE
+    `);
+    const lockedById = new Map(lockedProducts.map((product) => [product.id, product]));
+    // A snapshot naming a missing or another tenant's product is corrupt data,
+    // never a sale-out: the whole payment rolls back for the failure path.
+    if (orderedItems.some((item) => !lockedById.has(item.productId))) {
+      throw new InventoryReservationInputError("Inventory reservation product is unavailable.");
+    }
+    const unavailableCause = orderedItems.some((item) => !lockedById.get(item.productId)!.isActive)
+      ? "inactive" as const
+      : orderedItems.some((item) => lockedById.get(item.productId)!.inventory < item.quantity)
+        ? "insufficient" as const
+        : null;
+    if (unavailableCause) {
+      return {
+        kind: "unavailable",
+        cause: unavailableCause,
+        releaseReason: paidInventoryReleaseReason(reservation?.status === "released" ? reservation.releaseReason : null),
+      } satisfies PaidInventoryUnavailable;
+    }
+
+    for (const item of orderedItems) {
       const reacquired = await tx.product.updateMany({
         where: {
           id: item.productId,
@@ -499,7 +566,9 @@ export async function applyPaymentInventoryTransition(
         },
         data: { inventory: { decrement: item.quantity } },
       });
-      if (reacquired.count !== 1) throw new InventoryUnavailableError();
+      // The rows are locked and were checked above: a miss here is a broken
+      // invariant, so the whole transaction rolls back.
+      if (reacquired.count !== 1) throw new Error("Locked inventory changed during the paid transition.");
     }
 
     if (reservation) {

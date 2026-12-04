@@ -29,7 +29,8 @@ describe("shared post-refund hook (F-045)", () => {
   });
 
   it("drives the inventory transition with the trusted checkout metadata", async () => {
-    const tx = {} as Parameters<typeof applyPostRefundInTransaction>[0];
+    const updateMany = vi.fn();
+    const tx = { webhookEvent: { updateMany } } as unknown as Parameters<typeof applyPostRefundInTransaction>[0];
     await expect(applyPostRefundInTransaction(tx, {
       transaction: { id: "transaction-1", vendorId: "vendor-1" },
       eventType: "refunded",
@@ -41,6 +42,32 @@ describe("shared post-refund hook (F-045)", () => {
       eventType: "refunded",
       trustedCheckoutMetadata: { productId: "product-1" },
       now: occurredAt,
+    });
+    // A payment never recorded as oversold has no refund work item to close.
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it("closes only this oversold payment's open work item on a full refund, never on a partial one (A7)", async () => {
+    const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const tx = { webhookEvent: { updateMany } } as unknown as Parameters<typeof applyPostRefundInTransaction>[0];
+    const trustedCheckoutMetadata = { productId: "product-1", paymentOversold: { reason: "oversold_after_expiry", webhookEventId: "event-1" } };
+    await applyPostRefundInTransaction(tx, {
+      transaction: { id: "transaction-1", vendorId: "vendor-1" },
+      eventType: "partially_refunded",
+      trustedCheckoutMetadata,
+      occurredAt,
+    });
+    expect(updateMany).not.toHaveBeenCalled();
+
+    await applyPostRefundInTransaction(tx, {
+      transaction: { id: "transaction-1", vendorId: "vendor-1" },
+      eventType: "refunded",
+      trustedCheckoutMetadata,
+      occurredAt,
+    });
+    expect(updateMany).toHaveBeenCalledExactlyOnceWith({
+      where: { eventId: "manual:oversold:transaction-1", vendorId: "vendor-1", status: "needs_manual_reconciliation" },
+      data: { status: "manual_reconciliation_resolved", processedAt: occurredAt, errorMessage: "Resolved by full refund of the oversold payment" },
     });
   });
 

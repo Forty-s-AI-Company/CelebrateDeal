@@ -1,6 +1,11 @@
 import type { PaymentTransaction, Prisma, PrismaClient } from "@prisma/client";
 
 import { applyPaymentInventoryTransition } from "@/lib/inventory-reservations";
+import {
+  closeManualReconciliationEvents,
+  oversoldReconciliationEventId,
+  paymentOversoldMarker,
+} from "@/lib/payment-webhook-manual-reconciliation";
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 
 /**
@@ -42,12 +47,22 @@ export async function applyPostRefundInTransaction(
     occurredAt: Date;
   },
 ) {
-  return applyPaymentInventoryTransition(tx, {
+  const inventory = await applyPaymentInventoryTransition(tx, {
     transaction: input.transaction,
     eventType: input.eventType,
     trustedCheckoutMetadata: input.trustedCheckoutMetadata,
     now: input.occurredAt,
   });
+  // A7 (R-08): a full refund of an oversold payment (its server-written
+  // marker) finishes its refund work item. Only a still-open event of this
+  // payment and vendor closes; a partial refund leaves it open.
+  if (input.eventType === "refunded" && paymentOversoldMarker(input.trustedCheckoutMetadata)) {
+    await closeManualReconciliationEvents(tx, {
+      eventId: oversoldReconciliationEventId(input.transaction.id),
+      vendorId: input.transaction.vendorId,
+    }, "Resolved by full refund of the oversold payment", input.occurredAt);
+  }
+  return inventory;
 }
 
 export async function applyPostRefundAfterCommit(

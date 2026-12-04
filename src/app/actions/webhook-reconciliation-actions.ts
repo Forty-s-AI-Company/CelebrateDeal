@@ -60,6 +60,11 @@ export async function closeManualReconciliationAction(formData: FormData) {
   if (result.status === "not_found") {
     redirect(`${WEBHOOKS_PATH}?error=reconciliation_not_found`);
   }
+  // A7: an oversold refund work item accepts only the reasons that fit a
+  // verified collection; nothing was written.
+  if (result.status === "reason_not_allowed") {
+    redirect(`${detailPath}?closeError=reason_not_allowed`);
+  }
 
   revalidatePath(WEBHOOKS_PATH);
   revalidatePath(detailPath);

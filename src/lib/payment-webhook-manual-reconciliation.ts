@@ -282,6 +282,50 @@ export async function resolveManualReconciliationForPaidTrade(
   }, `Resolved by verified provider payment event ${input.resolvedByEventId}`);
 }
 
+/**
+ * A7 (R-08): a verified paid callback that arrived after the checkout's stock
+ * reservation was released and found the stock gone. The money is recorded
+ * (transaction `paid`), the order is never fulfilled, and one reconciliation
+ * event per payment is the refund work item on the A8 queue. It is closed by a
+ * full refund of the payment (payment-post-refund.ts) or by platform finance.
+ */
+export const OVERSOLD_RECONCILIATION_REASON = "oversold_after_expiry";
+const OVERSOLD_RECONCILIATION_EVENT_PREFIX = `${MANUAL_RECONCILIATION_EVENT_PREFIX}oversold:`;
+
+/** Keyed by the server's PaymentTransaction id, never by a provider string. */
+export function oversoldReconciliationEventId(transactionId: string) {
+  return `${OVERSOLD_RECONCILIATION_EVENT_PREFIX}${transactionId}`;
+}
+
+export function isOversoldReconciliationEventId(eventId: string) {
+  return eventId.startsWith(OVERSOLD_RECONCILIATION_EVENT_PREFIX);
+}
+
+/** Metadata key on a paid PaymentTransaction that was recorded as oversold. */
+export const PAYMENT_OVERSOLD_METADATA_KEY = "paymentOversold";
+
+export type PaymentOversoldReleaseReason = "expired" | "payment_failed" | "provider_checkout_failed" | "checkout_metadata_failed";
+export type PaymentOversoldCause = "insufficient" | "inactive";
+
+export type PaymentOversoldMarker = {
+  reason: typeof OVERSOLD_RECONCILIATION_REASON;
+  webhookEventId: string;
+  releaseReason: PaymentOversoldReleaseReason | null;
+  cause: PaymentOversoldCause;
+  paidEventId: string;
+  recordedAt: string;
+};
+
+/**
+ * The oversold marker a payment carries, or null. Any object under the key
+ * counts: a payment that was ever recorded as oversold is never fulfilled or
+ * re-stocked by a later paid event.
+ */
+export function paymentOversoldMarker(metadata: unknown) {
+  const marker = metadataObject(metadata)[PAYMENT_OVERSOLD_METADATA_KEY];
+  return marker && typeof marker === "object" && !Array.isArray(marker) ? marker as Partial<PaymentOversoldMarker> : null;
+}
+
 /** Reads the hold object a pending payment carries, or null. */
 export function manualReconciliationHold(metadata: unknown) {
   const hold = metadataObject(metadata)[PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY];

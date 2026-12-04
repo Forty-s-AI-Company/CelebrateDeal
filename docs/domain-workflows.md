@@ -332,7 +332,27 @@
 - **舊表單重送（待 Sandbox 確認）**：買家結帳以同一個冪等鍵重送時（`src/app/api/payments/checkout/route.ts` 的重送路徑，約 :834-855），以及方案結帳「繼續付款」（`platform-plan-checkout.ts` 的 `reuse`，沒有時間上限）時，回傳的是當初存下的表單，`Timestamp` 是舊的。若 PayUni 從 `Timestamp` 起算期限，超過 10 分鐘的舊表單送出會被拒；若從打開付款頁才起算，舊表單仍可付款，付款可能晚於庫存保留到期。後者成立時，A7 PR ② 要在重送路徑加「表單太舊就不回傳、改請買家重新結帳」的檢查（本 PR 不實作）。
 - **drill 白名單**：lost-callback drill 的 UPP 欄位白名單（`scripts/payuni-lost-callback-drill.mjs` 的 `UPP_ENCRYPTED_FIELDS`／`UPP_TRADE_EXPIRE_SEC`）要跟著 checkout 實際送出的欄位改，否則 staging drill 會 `FORM_FIELDS_REJECTED`。
 - **合併前無法在 Sandbox 驗證**：所有 PayUni Sandbox 付款流程（`secure-staging-validation.yml` 的 WP4 任務、`staging-payuni-lost-callback.yml`）都只能從受保護的 master 觸發，且 `source_sha` 必須已在 master 上（`verifyShaOnProtectedMaster`），只打固定 staging alias；alias 只由 `staging-auto-deploy.yml` 指向 master 的新部署，`ai/**` 分支的 Vercel Git 部署是關閉的。所以本 PR 只能合併後在 staging 驗證，失敗就 revert（staging 會自動部署 revert）。
-- **限制**：付款期限只降低、不消除晚到付款：保留到期後才到的已收款通知仍走既有「逾時後 paid」路徑（售完時的處理是 A7 PR ②）。
+- **限制**：付款期限只降低、不消除晚到付款：保留到期後才到的已收款通知仍走既有「逾時後 paid」路徑（售完時的處理見下一節）。
+
+### 付款後商品已售完（A7 PR ②）
+
+保留已釋放（逾時、付款失敗、建立付款頁失敗）後才到的已驗證付款，重扣庫存改為**全有或全無**：`applyPaymentInventoryTransition` 先以 `SELECT … FOR UPDATE`（綁 `vendorId`、依 id 排序）鎖住快照內所有商品，全部上架且數量足夠才逐一條件式扣減；任一不足或下架就**不寫任何庫存**、回報售完（`insufficient`／`inactive`），不丟例外。快照指向不存在或別家商家的商品是資料錯誤（`InventoryReservationInputError`），整筆回滾、走既有失敗告警與重試。
+
+售完時，付款通知管線（`processPaymentWebhookOnce`）在同一個 Serializable 交易內：
+
+- **先記帳**：交易照常變 `paid`，金額只取自伺服器的 `PaymentTransaction`；
+- 交易 metadata `paymentOversold`（原因、對帳事件 id、保留釋放原因、售完原因、付款事件 id、時間；無個資）；
+- 訂單事件 `payment.oversold`（dedupKey `payment.oversold:<交易 id>`），**訂單狀態、金額、權限、出貨、服務都不動**，維持 `expired`／`payment_failed`；訂單是其他狀態（例如 `cancelled`）時整筆回滾，沿用既有失敗路徑；
+- 一筆 `needs_manual_reconciliation` 的 `WebhookEvent`（`eventId = manual:oversold:<交易 id>`，`payload.reconciliation.reason = oversold_after_expiry`、`matchedTransaction` 為交易 id）＝待退款工作，出現在 A8 待人工對帳清單；
+- AuditLog `payment_oversold_recorded`。
+
+只認「交易 paid」的下游一律跳過（`fulfilsPaidOrder = paid && !oversold`）：訂單轉換、追蹤、成交信、團隊歸因、課程分潤、商家聯盟方案（含銷量計數）、舊版固定佣金、平台推薦、點擊轉換；提交後也不開發票、不跑 `payment_paid` 自動化（含 LINE）。提交後只對「第一次寫下售完」的那次送一次告警（`captureOperationalError`，`operation=oversold_after_expiry`，只有 monitoring 白名單欄位）。
+
+冪等：交易帶有 `paymentOversold` 後，任何之後的 paid 事件（重送、Return／Notify、補單、重試、不同 event id）都不再扣庫存、不轉訂單、不告警，只確保待退款工作存在（已結案的不重開）；商家補庫存後也不會改成出貨。兩筆晚到付款搶最後一件時，`FOR UPDATE` 讓後到者等待或得到序列化衝突，重試後讀到 0 而走售完；不會兩筆都履行。
+
+退款收尾：售完訂單退款時（平台 PayUni 退款與退款通知共用 `reconcileCommerceOrderRefundForPayment`），只有帶 `payment.oversold:<交易 id>` 事件的 `expired`／`payment_failed` 訂單走例外分支：不寫 `CommerceOrderRefund`、不改訂單，改記 `refund.oversold` 事件（金額與以交易計的累計）；其他未付款訂單仍拒絕退款。全額退款時 `applyPostRefundInTransaction` 在同一交易把這筆待退款工作結案；部分退款維持開啟。釋放過的保留不會被加回庫存，沒有發票折讓。A8 人工結案對售完事件只接受「已在金流後台全額退款」與「其他（必填備註）」，其餘回 `reason_not_allowed`。
+
+買家付款結果頁對有 `payment.oversold` 事件的訂單不顯示「回到商品重新嘗試付款」與「恢復原加購訂單」（避免重複付款）；說明文字、徽章與商家／平台頁面呈現由 A7 PR ③ 處理（判斷函式 `src/lib/oversold-payment-state.ts`）。限制（主對話決定，見 work-queue）：月結鎖定前不檢查未處理的售完事件；提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；`Product.inventory` 沒有資料庫非負限制；直播限時名額與晚到付款的關係未涵蓋。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 
@@ -352,7 +372,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
   - 寫入順序：先建立人工事件、寫保留、送告警與 AuditLog，**最後**才把補單列標成 `needs_manual_review`。任何一步失敗時列維持 `active`，下次到期時整段重做（每一步都可重複執行）；若只有最後一步失敗，下輪看到自己寫的保留就直接補標終態，不再查 PayUni。
   - 之後若收到這筆訂單的已驗證付款（回呼或補單），只有代表「還沒有結果」的五種人工事件會在同一個入帳交易內自動結案（`manual_reconciliation_resolved`）：`query_attempts_exhausted`、`provider_pending_exhausted`、`event_in_progress_exhausted`、`not_found_after_trade_seen`、`window_expired`。其餘原因（`refunded_at_provider`、`capture_cancelled`、`close_status_unknown`、`amount_mismatch`、`multiple_trades`、`trade_status_unknown`、`payment_type_not_allowed`）是付款事件解釋不了的狀況，維持開啟等人工處理。
   - 例外：已經超過 3 天視窗、從沒查到過交易、而且最後一次是查無的補單列，每輪開頭直接關閉（`closed / not_found`，計入 `notFoundClosed`），不轉人工。
-- **入帳失敗**：管線丟錯時事件標 `failed`、15 分鐘後由 webhook-retry 接手（有重試上限與用盡告警）；售完（`InventoryUnavailableError`）另發 `webhook_retry_requires_attention`。補單列記為 `settled / *_handed_to_retry`，不再查詢。
+- **入帳失敗**：管線丟錯時事件標 `failed`、15 分鐘後由 webhook-retry 接手（有重試上限與用盡告警）。A7 之後付款時已售完**不是**失敗：管線照常入帳並記為「售完待退款」（見〈付款後商品已售完〉），補單列記為 `settled / paid_applied`；`InventoryUnavailableError` 的告警分支（`webhook_retry_requires_attention`）只保留作防禦。其他失敗的補單列記為 `settled / *_handed_to_retry`，不再查詢。
 - **Sandbox 實測（A4-05）**：`.github/workflows/staging-payuni-lost-callback.yml`，只在受保護的 master、staging Preview 環境執行。`phase=pay`（要 `source_sha`＋`deployment_host`，先過 lineage 與 alias 自證）用該 SHA 唯一的 WP4 合成買家結帳（NT$1，伺服器定價，與其他 WP4 任務共用「每個 SHA 一筆」的額度）付款：送出 UPP 表單前，runner 以 Sandbox 金鑰解開伺服器產生的 EncryptInfo，逐欄確認商店、訂單編號、金額、只收信用卡與兩個 staging 回呼網址都是應用程式產生的值，只把 `NotifyURL`／`ReturnURL` 換成 staging 上沒有路由的 `/api/qa/payuni-lost-callback-sink`；Return 在隔離瀏覽器內攔下、只在記憶體驗章確認 PayUni 回報已付款，不轉送給應用程式。付款步驟不帶 GitHub token、出站只到 staging alias 與 PayUni Sandbox。接著 `scripts/payuni-lost-callback-proof.ts` 在 `SET TRANSACTION READ ONLY` 快照內確認交易仍未決、沒有任何 paid 事件，並以唯讀交易查詢記下 `CloseStatus`／`RemainAmt` 等代碼；只有 PayUni 同時回報該筆 `FOUND`＋`TradeStatus 1`＋`DataSource A` 時才判定 `CALLBACK_WITHHELD`（回呼確實遺失），否則是 `NO_POSTING_OBSERVED`，不算通過。等 15 分鐘以上、跑過 `scheduled-jobs.yml job=payment-reconcile` 後執行 `phase=verify`，**必須**給 `source_sha` 與 `pay_run_id`（上一步 pay 的 run id）：workflow 先查 GitHub 確認該 run 是本 workflow 在 master 上成功的 `workflow_dispatch`，下載它的 `payuni-lost-callback-pay-<sha>` artifact，`pay.json` 必須是 `PAID_CALLBACK_WITHHELD` 且 `sourceSha` 相同，否則在注入任何 secret 前停止。之後的唯讀證明要求：交易 paid、paid 事件恰好一筆且由補單建立、訂單 `payment.paid` 一筆、補單列 `settled / paid_applied`、補單 AuditLog 一筆、沒有人工事件；再跑一次補單與 verify，數字不變即證明不會重複入帳。收據只有列舉值、計數與合成金額。
   - **交易查詢的 Result 編碼**：PayUni 的 EncryptInfo 是 PHP `http_build_query` 字串，Result 陣列解密後是平的 `Result[0][MerTradeNo]=…` 欄位，不是一個 `Result` 值（#189 在 trade/close 已見過）。app 的 `payUniResultRows` 一直支援；drill 原本只讀 `Result`，所以 run 45376157147 在 Return 已驗章付款後仍六次 `ROW_REJECTED`（A4-05 修正）。pay 收據與 proof 的 provider 證據多了去識別化的 `resultShape`（`ARRAY`／`OBJECT`／`JSON_STRING`／`QUERY_STRING`／`BRACKET_FIELDS`／`ABSENT`／`NONE`）與 `rowCheck`（`MATCHED`／`NO_ROWS`／`MULTIPLE_ROWS`／`ROW_NOT_OBJECT`／`ORDER_ABSENT`／`ORDER_MISMATCH`／`NONE`），只有列舉值（proof 以 drill 的清單白名單，不在清單內一律 `NONE`）。`MerTradeNo` 與 app 相同只接受字串或數字、trim 後比對。pay 收據升為 `celebratedeal-payuni-lost-callback-pay/v2`：`PAID_CALLBACK_WITHHELD` 必須同時是 `FOUND`＋`rowCheck MATCHED`＋`providerQueryPaid`，否則收據驗證與 verify gate 都拒絕；v1 收據不再接受。drill 與 app 的 Result 讀法以 `scripts/payuni-result-rows-parity.test.ts` 同一張 fixture 表鎖定。`scheduled-jobs.yml job=payment-reconcile` 的 log 另印補單計數（`candidates`、`examined`、`paid`、`pending`、`queryErrors`、`manualReview`…）與 `skipped=disabled|provider_unavailable`，不改變 outcome。
   - **送出後的對話框**：頁面上的「確定」modal 一律不點、直接以 `PAYMENT_CONFIRMATION_DIALOG` 停下；原生 alert／confirm 先 dismiss（不接受）再記錄，之後最多再等 15 秒，Return 回來就照常驗章，否則同樣停下。停下時 log 會多一行 `payuni_lost_callback_dialog=`（WP4 是 `wp4_payuni_dialog_text=`），只有去識別化的對話框文字與按鈕、被擋的第三方網域、送出後 PayUni POST 次數 `payuniPostsAfterSubmit` 與秒數。**`payuniPostsAfterSubmit > 0` 代表表單已送到 PayUni，可能已建立交易：重跑前先到 PayUni Sandbox 後台（或唯讀交易查詢）確認該訂單的交易狀態**，不要直接換 SHA 再付一次。

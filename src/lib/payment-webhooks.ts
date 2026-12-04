@@ -31,15 +31,28 @@ import {
 } from "@/lib/platform-referral-commission";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { withPaymentWebhookStage } from "./payment-webhook-errors";
-import { reconcileCommerceOrderPaymentTransition } from "@/lib/commerce-orders";
+import { reconcileCommerceOrderPaymentTransition, recordCommerceOrderOversoldPayment } from "@/lib/commerce-orders";
+import { captureOperationalError } from "@/lib/monitoring";
 import { ensureCommerceOrderPaidDelivery } from "@/lib/commerce-order-email";
 import { deliveryIdForStatuses, scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
 import { enqueuePaidPurchaseTracking } from "@/lib/tracking-purchase-outbox";
 import { runPaymentPaidAutomationAfterCommit } from "@/lib/payment-paid-automation";
 import { getDb } from "@/lib/db";
-import { applyPaymentInventoryTransition } from "@/lib/inventory-reservations";
+import { applyPaymentInventoryTransition, isPaidInventoryUnavailable, type PaidInventoryUnavailable } from "@/lib/inventory-reservations";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
-import { resolveManualReconciliationForPaidTrade, withoutManualReconciliationHold } from "@/lib/payment-webhook-manual-reconciliation";
+import {
+  MANUAL_RECONCILIATION_EVENT_TYPE,
+  MANUAL_RECONCILIATION_STATUS,
+  OVERSOLD_RECONCILIATION_REASON,
+  oversoldReconciliationEventId,
+  PAYMENT_OVERSOLD_METADATA_KEY,
+  paymentOversoldMarker,
+  type PaymentOversoldCause,
+  type PaymentOversoldMarker,
+  type PaymentOversoldReleaseReason,
+  resolveManualReconciliationForPaidTrade,
+  withoutManualReconciliationHold,
+} from "@/lib/payment-webhook-manual-reconciliation";
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
@@ -997,6 +1010,200 @@ function shouldClearTransientCheckoutKey(eventType: PaymentWebhookPayloadInput["
   return isPaymentLifecycleEvent(eventType) && !hasCanonicalOrder;
 }
 
+/**
+ * A7 (R-08) payment rules for a verified paid event that arrives after the
+ * checkout's stock reservation was released and finds the stock gone:
+ * - the money is recorded first: the transaction becomes `paid` with the
+ *   server-recorded amount, exactly like any other late paid event;
+ * - stock is never written (all-or-nothing check in
+ *   applyPaymentInventoryTransition) and the order stays expired/payment_failed;
+ * - in the same Serializable transaction: the `paymentOversold` transaction
+ *   marker, the `payment.oversold` order event and one open
+ *   `manual:oversold:<transaction id>` reconciliation event (the refund work);
+ * - nothing that fulfils a paid order runs: order transition, tracking,
+ *   receipt, team attribution, course allocation, merchant affiliate plan
+ *   (including the sales counter), legacy commission, platform referral, click
+ *   conversion, invoice and `payment_paid` automation (`fulfilsPaidOrder`);
+ * - after commit, one alert for the first recording only.
+ * Any later paid event for a marked payment repeats none of this (step E).
+ */
+type OversoldRecording = {
+  reconciliationEventId: string;
+  releaseReason: PaymentOversoldReleaseReason | null;
+  cause: PaymentOversoldCause;
+};
+
+type OversoldEventInput = {
+  provider: string;
+  vendorId: string;
+  /** The transaction as this attempt saved it (`paid`, server amount and trade number). */
+  transaction: PaymentTransaction;
+  releaseReason: PaymentOversoldReleaseReason | null;
+  cause: PaymentOversoldCause;
+};
+
+/**
+ * The stock step of a lifecycle event. Step E: a paid replay of a payment
+ * already recorded as oversold keeps that outcome and only makes sure the
+ * refund work item exists (an existing one, open or closed, is left alone).
+ * Step F: a paid event that finds the stock gone records the oversold payment.
+ * `recording` is the first recording only; `oversold` is true for every paid
+ * event of an oversold payment, applied or not (a refunded one included).
+ */
+async function applyLifecycleStock(tx: Prisma.TransactionClient, input: {
+  /** A lifecycle event that changes this payment (not ignored, not a duplicate refund). */
+  applies: boolean;
+  payload: PaymentWebhookPayloadInput;
+  vendorId: string;
+  transaction: PaymentTransaction;
+  existingMetadata: Record<string, unknown>;
+  transactionMetadata: Prisma.InputJsonObject;
+  occurredAt: Date;
+}) {
+  const marker = input.payload.eventType === "paid" ? paymentOversoldMarker(input.existingMetadata) : null;
+  const recording = input.applies ? await applyLifecycleStockChange(tx, { ...input, marker }) : null;
+  const oversold = marker !== null || recording !== null;
+  return {
+    recording,
+    oversold,
+    fulfilsPaidOrder: input.payload.eventType === "paid" && !oversold,
+    transitionsOrder: input.applies && !oversold,
+  };
+}
+
+async function applyLifecycleStockChange(tx: Prisma.TransactionClient, input: {
+  payload: PaymentWebhookPayloadInput;
+  vendorId: string;
+  transaction: PaymentTransaction;
+  existingMetadata: Record<string, unknown>;
+  transactionMetadata: Prisma.InputJsonObject;
+  occurredAt: Date;
+  marker: Partial<PaymentOversoldMarker> | null;
+}): Promise<OversoldRecording | null> {
+  const { payload, marker } = input;
+  const eventType = payload.eventType;
+  if (!isPaymentLifecycleEvent(eventType)) return null;
+  if (marker) {
+    await withPaymentWebhookStage("INVENTORY", () => ensureOversoldReconciliationEvent(tx, {
+      provider: payload.provider, vendorId: input.vendorId, transaction: input.transaction,
+      releaseReason: marker.releaseReason ?? null, cause: marker.cause === "inactive" ? "inactive" : "insufficient",
+    }));
+    return null;
+  }
+  const inventory = await withPaymentWebhookStage("INVENTORY", () => applyLifecycleInventory(tx, input.transaction, eventType, input.existingMetadata, input.occurredAt));
+  if (eventType !== "paid" || !isPaidInventoryUnavailable(inventory)) return null;
+  // Steps F-1..F-4: the money stays recorded (`paid`, amount from the server
+  // transaction); the order is not paid, and the refund work, marker, order
+  // event and audit commit with it.
+  return withPaymentWebhookStage("INVENTORY", () => recordOversoldPayment(tx, {
+    provider: payload.provider, vendorId: input.vendorId, transaction: input.transaction,
+    transactionMetadata: input.transactionMetadata, paidEventId: payload.eventId, unavailable: inventory, occurredAt: input.occurredAt,
+  }));
+}
+
+/**
+ * Creates the refund work item once per payment (ON CONFLICT DO NOTHING, so a
+ * duplicate never aborts the PostgreSQL transaction) and returns it. An
+ * existing event is never changed or reopened.
+ */
+async function ensureOversoldReconciliationEvent(tx: Prisma.TransactionClient, input: OversoldEventInput) {
+  const eventId = oversoldReconciliationEventId(input.transaction.id);
+  await tx.webhookEvent.createMany({
+    data: [{
+      provider: input.provider,
+      eventId,
+      eventType: MANUAL_RECONCILIATION_EVENT_TYPE,
+      vendorId: input.vendorId,
+      status: MANUAL_RECONCILIATION_STATUS,
+      maxRetries: 0,
+      errorMessage: `Manual reconciliation required: ${OVERSOLD_RECONCILIATION_REASON}`,
+      payload: {
+        reconciliation: {
+          reason: OVERSOLD_RECONCILIATION_REASON,
+          orderNumber: input.transaction.orderNumber,
+          providerTradeNo: input.transaction.providerTradeNo,
+          tradeStatus: "1",
+          paymentType: null,
+          matchedTransaction: input.transaction.id,
+          releaseReason: input.releaseReason,
+          cause: input.cause,
+        },
+      },
+    }],
+    skipDuplicates: true,
+  });
+  const event = await tx.webhookEvent.findUniqueOrThrow({
+    where: { provider_eventId: { provider: input.provider, eventId } },
+    select: { id: true, vendorId: true },
+  });
+  if (event.vendorId !== input.vendorId) throw new Error("Oversold reconciliation event belongs to another vendor.");
+  return event;
+}
+
+async function recordOversoldPayment(
+  tx: Prisma.TransactionClient,
+  input: Omit<OversoldEventInput, "releaseReason" | "cause"> & {
+    transactionMetadata: Prisma.InputJsonObject;
+    paidEventId: string;
+    unavailable: PaidInventoryUnavailable;
+    occurredAt: Date;
+  },
+): Promise<OversoldRecording> {
+  const { releaseReason, cause } = input.unavailable;
+  // F-1: the refund work item.
+  const event = await ensureOversoldReconciliationEvent(tx, { ...input, releaseReason, cause });
+  // F-2: the marker that makes every replay skip stock and fulfilment.
+  const marker: PaymentOversoldMarker = {
+    reason: OVERSOLD_RECONCILIATION_REASON,
+    webhookEventId: event.id,
+    releaseReason,
+    cause,
+    paidEventId: input.paidEventId.slice(0, 191),
+    recordedAt: input.occurredAt.toISOString(),
+  };
+  const marked = await tx.paymentTransaction.updateMany({
+    where: { id: input.transaction.id, vendorId: input.vendorId, status: "paid" },
+    data: { metadata: { ...input.transactionMetadata, [PAYMENT_OVERSOLD_METADATA_KEY]: marker } },
+  });
+  if (marked.count !== 1) throw new Error("Oversold payment changed while recording.");
+  // F-3: the order timeline; the order itself is unchanged.
+  await recordCommerceOrderOversoldPayment(tx, {
+    vendorId: input.vendorId,
+    paymentTransactionId: input.transaction.id,
+    paidAmountCents: input.transaction.grossAmountCents,
+    releaseReason,
+    cause,
+    occurredAt: input.occurredAt,
+  });
+  // F-4: audit in the same transaction.
+  await tx.auditLog.create({
+    data: {
+      vendorId: input.vendorId,
+      actorLabel: `webhook:${input.provider}`,
+      action: "payment_oversold_recorded",
+      targetType: "PaymentTransaction",
+      targetId: input.transaction.id,
+      after: auditSnapshot({ reconciliationEventId: event.id, releaseReason, cause, paidEventId: marker.paidEventId }),
+    },
+  });
+  return { reconciliationEventId: event.id, releaseReason, cause };
+}
+
+/** Allowlisted, PII-free context only; finance opens the A8 event for the rest. */
+function alertOversoldPayment(provider: string, recording: OversoldRecording) {
+  try {
+    captureOperationalError(new Error("Paid checkout oversold after reservation release"), {
+      source: "payment_webhook",
+      operation: OVERSOLD_RECONCILIATION_REASON,
+      provider,
+      status: recording.releaseReason ?? "none",
+      webhookEventId: recording.reconciliationEventId,
+    }, { level: "error", fingerprint: ["payment-oversold-after-expiry", provider] });
+  } catch {
+    // The alert never changes the committed payment or the response.
+  }
+}
+
 async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, event?: WebhookEvent, expectedScope?: PaymentWebhookExpectedScope) {
   const db = getDb();
   const { vendor, existingTransaction } = await resolveWebhookScope(payload);
@@ -1013,6 +1220,12 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // time. Set inside the transaction like the receipt id above, read only
   // after it committed; a rolled-back attempt never reaches that point.
   let firstPaidOrderId: string | null = null;
+  // A7 (R-08): whether this paid event was (or already had been) recorded as
+  // oversold, and the refund work item this attempt recorded for the first
+  // time. Set inside the transaction, read only after it committed, like the
+  // two values above; only a first recording raises the alert.
+  let oversoldPayment = false;
+  let oversoldNewlyRecorded: OversoldRecording | null = null;
   const {
     transaction,
     commission,
@@ -1134,17 +1347,25 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     // transaction. Provider metadata must never choose another tenant's stock.
     if (payload.eventType === "paid" && nextStatus === "paid") await resolveManualReconciliationForPaidTrade(tx, { provider: payload.provider,
       orderNumber: payload.orderNumber, providerTradeNo: payload.providerTradeNo ?? currentTransaction?.providerTradeNo ?? undefined, resolvedByEventId: payload.eventId });
-    const lifecycleEventType = payload.eventType;
-    if (isPaymentLifecycleEvent(lifecycleEventType) && !ignoredIncomingState && !invariant.duplicateRefundEvent) {
-
-      await withPaymentWebhookStage("INVENTORY", () => applyLifecycleInventory(tx, savedTransaction, lifecycleEventType, existingMetadata, occurredAt));
-
+    // A7 (R-08): a payment once recorded as oversold is never fulfilled or
+    // re-stocked by any later paid event (steps E and F in applyLifecycleStock).
+    const stock = await applyLifecycleStock(tx, {
+      applies: isPaymentLifecycleEvent(payload.eventType) && !ignoredIncomingState && !invariant.duplicateRefundEvent,
+      payload, vendorId: vendor.id, transaction: savedTransaction, existingMetadata, transactionMetadata, occurredAt,
+    });
+    oversoldNewlyRecorded = stock.recording;
+    oversoldPayment = stock.oversold;
+    // Every paid-only downstream below (fulfilment, attribution, commission,
+    // conversion) runs only for a paid event that fulfils its order.
+    const { fulfilsPaidOrder } = stock;
+    // Step G: an oversold payment never reaches the order transition.
+    if (stock.transitionsOrder) {
       const orderTransition = await withPaymentWebhookStage("ORDER_TRANSITION", () => reconcileCommercePaymentLifecycle(tx, {
         vendorId: vendor.id, transactionId: savedTransaction.id,
         eventType: payload.eventType, eventIdentity: payload.eventId, occurredAt,
       }));
       firstPaidOrderId = firstPaidOrderIdOf(payload.eventType, orderTransition);
-      if (payload.eventType === "paid") {
+      if (fulfilsPaidOrder) {
         await enqueuePaidPurchaseTracking(tx, { vendorId: vendor.id, paymentTransactionId: savedTransaction.id });
         const paidDelivery = await withPaymentWebhookStage("PAID_DELIVERY_DECRYPT", () => ensureCommerceOrderPaidDelivery(tx, {
           vendorId: vendor.id,
@@ -1197,7 +1418,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       throw new Error("dispute webhook 找不到對應的佣金或課程分潤 snapshot。");
     }
 
-    if (payload.eventType === "paid") {
+    if (fulfilsPaidOrder) {
 
       await withPaymentWebhookStage("TEAM_ATTRIBUTION", () => reconcileTeamConversionAttribution(tx, {
         vendorId: vendor.id,
@@ -1207,7 +1428,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       }));
     }
 
-    const courseAllocations = payload.eventType === "paid"
+    const courseAllocations = fulfilsPaidOrder
       ? await withPaymentWebhookStage("COURSE", () => upsertCourseCommissionAllocations(
           tx,
           vendor.id,
@@ -1224,11 +1445,11 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     // Keep commission creation in the same serializable transaction as the
     // logical payment row so concurrent callbacks cannot both commit it.
 
-    const merchantPlan = payload.eventType === "paid"
+    const merchantPlan = fulfilsPaidOrder
       ? await withPaymentWebhookStage("MERCHANT_AFFILIATE", () => accrueMerchantAffiliatePlan(tx, { vendorId: vendor.id, transactionId: savedTransaction.id, providerName: payload.provider, occurredAt }))
       : null;
 
-    const commission = merchantPlan ? (merchantPlan.commissions[0] ?? null) : await withPaymentWebhookStage("LEGACY_COMMISSION", () => upsertAffiliateCommission(
+    const commission = merchantPlan ? (merchantPlan.commissions[0] ?? null) : !fulfilsPaidOrder ? null : await withPaymentWebhookStage("LEGACY_COMMISSION", () => upsertAffiliateCommission(
       tx,
       payload,
       vendor.id,
@@ -1240,7 +1461,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       checkoutReferralCode, // trusted only from the server-created checkout (F-048)
     ));
 
-    const platformReferralCommission = payload.eventType === "paid"
+    const platformReferralCommission = fulfilsPaidOrder
       ? await withPaymentWebhookStage("PLATFORM_REFERRAL", () => accruePlatformReferralFromTrustedTransaction(tx, {
           vendorId: vendor.id,
           subscriptionId: platformSubscriptionId,
@@ -1259,7 +1480,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     // Conversion attribution can only be established by checkout metadata. The
     // provider payload is intentionally not a source of click IDs or referral codes.
     if (
-      payload.eventType === "paid"
+      fulfilsPaidOrder
       && currentTransaction
       && !hasRefundedOrder
       && checkoutAffiliateClickId
@@ -1324,10 +1545,14 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // the email job remains the retry path if the hook cannot run or fails.
   scheduleImmediateEmailDispatch([paidReceiptDeliveryId]);
 
+  // Step T: one alert per payment, only for the attempt that first recorded it.
+  if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
+
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An
     // adapter or queue outage must never roll back an already-successful payment.
-    await reconcileInvoiceAfterWebhookCommit(db, payload, vendor.id, transaction, occurredAt, commerceOrderRefund);
+    // Step R: an oversold payment's order is never paid, so it gets no invoice.
+    if (!oversoldPayment) await reconcileInvoiceAfterWebhookCommit(db, payload, vendor.id, transaction, occurredAt, commerceOrderRefund);
 
     await writeAuditLog({
       vendorId: vendor.id,
@@ -1336,7 +1561,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       targetType: "WebhookEvent",
       targetId: event?.id ?? payload.eventId,
       before: auditSnapshot(existingTransaction),
-      after: auditSnapshot({ transaction, commission, refundCommission, platformReferralCommission, platformReferralRefund, platformReferralDispute, platformSubscription, invoicePayment, disputeEntry, courseAllocations, courseRefundAllocations, courseDisputeEntries, commerceOrderRefund, eventId: payload.eventId }),
+      after: auditSnapshot({ transaction, commission, refundCommission, platformReferralCommission, platformReferralRefund, platformReferralDispute, platformSubscription, invoicePayment, disputeEntry, courseAllocations, courseRefundAllocations, courseDisputeEntries, commerceOrderRefund, eventId: payload.eventId, ...(oversoldPayment ? { oversold: true } : {}) }),
     });
   } finally {
     // F-4 PR 3: `payment_paid` automations, once per order, after commit and

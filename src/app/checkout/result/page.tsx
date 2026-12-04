@@ -75,8 +75,11 @@ function orderStatusTone(status: string) {
 }
 
 function retryCheckoutHref(grantId: string, order: { vendorId: string; status: string; items: Array<{ productId: string | null }>;
-  postPurchaseCreditReceived?: { id: string } | null }, creditedRecoveryAvailable: boolean) {
+  postPurchaseCreditReceived?: { id: string } | null; events?: Array<{ id: string }> }, creditedRecoveryAvailable: boolean) {
   if (!new Set(["payment_failed", "expired"]).has(order.status)) return null;
+  // A7: the payment of an oversold order was collected and will be refunded;
+  // offering a retry or recovery would lead the buyer to pay twice.
+  if (order.events && order.events.length > 0) return null;
   const productId = order.items[0]?.productId;
   if (!productId) return null;
   // A credited order never falls back to a full-price checkout. Its recovery

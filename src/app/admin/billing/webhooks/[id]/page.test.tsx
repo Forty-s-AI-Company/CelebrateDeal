@@ -136,6 +136,14 @@ describe("/admin/billing/webhooks/[id] route", () => {
     }));
     expect(invalid).toContain("請勾選確認後再結案");
 
+    // A7: an oversold refund work item refused a reason that denies the collection.
+    const notAllowed = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ closeError: "reason_not_allowed" }),
+    }));
+    expect(notAllowed).toContain("付款後商品已售完");
+    expect(notAllowed).toContain('role="alert"');
+
     const unknown = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
       params: Promise.resolve({ id: event.id }),
       searchParams: Promise.resolve({ close: "<script>x</script>", closeError: "toString" }),
