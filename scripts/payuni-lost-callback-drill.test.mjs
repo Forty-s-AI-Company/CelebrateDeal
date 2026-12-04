@@ -59,12 +59,19 @@ function serverForm(overrides = {}, extra = []) {
     TradeAmt: 1,
     Timestamp: 1_790_000_000,
     ProdDesc: "WP4 合成商品",
+    TradeLExpireSec: 600,
     Credit: 1,
     ReturnURL: appCallbackUrl(ALIAS_ORIGIN, "return"),
     NotifyURL: appCallbackUrl(ALIAS_ORIGIN, "notify"),
     ...overrides,
   };
   const encryptInfo = crypto.encrypt([...Object.entries(fields), ...extra]);
+  return { MerID: KEYS.merchantId, Version: "1.0", EncryptInfo: encryptInfo, HashInfo: crypto.hash(encryptInfo) };
+}
+/** The server form with one field dropped (optionally replaced by others, so the field count still matches). */
+function serverFormWithout(name, extra = []) {
+  const entries = [...crypto.decrypt(serverForm().EncryptInfo).filter(([field]) => field !== name), ...extra];
+  const encryptInfo = crypto.encrypt(entries);
   return { MerID: KEYS.merchantId, Version: "1.0", EncryptInfo: encryptInfo, HashInfo: crypto.hash(encryptInfo) };
 }
 const EXPECTED = Object.freeze({ merchantId: KEYS.merchantId, orderNumber: ORDER, amountCents: 100, appOrigin: ALIAS_ORIGIN });
@@ -130,6 +137,10 @@ test("a form that is not exactly the application's staging Sandbox checkout is r
     [serverForm({ MerTradeNo: "CDOTHER" }), EXPECTED, /FORM_FIELDS_REJECTED/u],
     [serverForm({ MerID: "OTHERMER" }), EXPECTED, /FORM_FIELDS_REJECTED/u],
     [serverForm({ Credit: 0 }), EXPECTED, /FORM_FIELDS_REJECTED/u],
+    [serverForm({ TradeLExpireSec: 1800 }), EXPECTED, /FORM_FIELDS_REJECTED/u],
+    [serverForm({ TradeLExpireSec: 599 }), EXPECTED, /FORM_FIELDS_REJECTED/u],
+    [serverFormWithout("TradeLExpireSec"), EXPECTED, /FORM_FIELDS_REJECTED/u],
+    [serverFormWithout("TradeLExpireSec", [["UsrMail", "x@invalid.example"]]), EXPECTED, /FORM_FIELDS_REJECTED/u],
     [serverForm({ NotifyURL: appCallbackUrl("https://celebratedeal.carry-digital-nomad.in.net", "notify") }), EXPECTED, /FORM_FIELDS_REJECTED/u],
     [serverForm({ ReturnURL: appCallbackUrl(ALIAS_ORIGIN, "notify") }), EXPECTED, /FORM_FIELDS_REJECTED/u],
     [serverForm({}, [["UsrMail", "x@invalid.example"]]), EXPECTED, /FORM_FIELDS_REJECTED/u],
