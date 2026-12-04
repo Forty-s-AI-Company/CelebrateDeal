@@ -5,7 +5,8 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 
-import { requireFinanceAdmin, requireVendorManagerMember, requireVendorSupportMember } from "@/lib/auth";
+import { requireVendorManagerMember, requireVendorSupportMember } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import {
   addSupportCaseNote,
   addSupportCaseCustomerReply,
@@ -299,7 +300,10 @@ export async function reviewSupportRefundHandoffAction(formData: FormData) {
     }
     return result.data;
   });
-  const { user } = await requireFinanceAdmin();
+  // Deliberately after the input checks above (A9-a): they are pure Zod parsing
+  // with no DB read or provider call, and the validated handoff id is needed to
+  // build the page the operator returns to after the MFA step-up.
+  const { user } = await requireFinanceAdminStepUp(adminHandoffPath(handoffId.data));
   try {
     const handoff = await serializable((tx) => reviewSupportRefundHandoff(tx, {
       handoffId: handoffId.data,

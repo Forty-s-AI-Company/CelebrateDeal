@@ -109,9 +109,12 @@ export default async function AdminBillingWebhookDetailPage({ params }: { params
         description={`${event.provider} · ${event.eventId}`}
         action={(
           <div className="flex flex-wrap items-center gap-4">
+            {/* No `download` attribute: the route already answers with
+                content-disposition: attachment, and a stale MFA step-up must
+                be able to navigate to /mfa/verify instead of saving that
+                page as a file (A9-a). */}
             <a
               href={`/admin/billing/webhooks/${event.id}/reconciliation`}
-              download
               className="text-sm font-semibold text-primary hover:underline"
             >
               匯出對帳 JSON

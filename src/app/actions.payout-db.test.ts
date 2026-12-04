@@ -214,7 +214,7 @@ describe("createPayoutBatchAction PostgreSQL conditional settlement claim", () =
     });
 
     mocks.assertServerActionSecurity.mockResolvedValue(undefined);
-    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "wp18-synthetic-admin", role: "finance_admin" } });
+    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "wp18-synthetic-admin", role: "finance_admin" }, user: { id: "wp18-synthetic-admin", mfaFactor: { id: "factor-wp18-synthetic-admin" } }, session: { mfaVerifiedAt: new Date() } });
     mocks.writeAuditLog.mockResolvedValue(undefined);
     mocks.payoutBatchNumber
       .mockReturnValueOnce("PB-WP18-A")
@@ -332,7 +332,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     });
 
     mocks.assertServerActionSecurity.mockResolvedValue(undefined);
-    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "fin04-synthetic-admin", role: "finance_admin" } });
+    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "fin04-synthetic-admin", role: "finance_admin" }, user: { id: "fin04-synthetic-admin", mfaFactor: { id: "factor-fin04-synthetic-admin" } }, session: { mfaVerifiedAt: new Date() } });
     mocks.writeAuditLog.mockResolvedValue(undefined);
     lockSettlementReadBarrierEnabled = true;
     lockSettlementReadBarrierPromise = new Promise<void>((resolve) => { releaseLockSettlementReads = resolve; });
@@ -588,7 +588,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     });
 
     mocks.assertServerActionSecurity.mockResolvedValue(undefined);
-    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "g7-synthetic-admin", role: "finance_admin" } });
+    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "g7-synthetic-admin", role: "finance_admin" }, user: { id: "g7-synthetic-admin", mfaFactor: { id: "factor-g7-synthetic-admin" } }, session: { mfaVerifiedAt: new Date() } });
     mocks.writeAuditLog.mockResolvedValue(undefined);
 
     await expect(updatePayoutItemStatusAction(platformPayoutOutcomeFormData(payoutItem.id))).rejects.toThrow(
@@ -656,7 +656,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     });
 
     mocks.assertServerActionSecurity.mockResolvedValue(undefined);
-    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "g7-synthetic-admin", role: "finance_admin" } });
+    mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "g7-synthetic-admin", role: "finance_admin" }, user: { id: "g7-synthetic-admin", mfaFactor: { id: "factor-g7-synthetic-admin" } }, session: { mfaVerifiedAt: new Date() } });
     mocks.writeAuditLog.mockResolvedValue(undefined);
 
     await expect(updatePayoutItemStatusAction(platformPayoutOutcomeFormData(payoutItem.id))).rejects.toThrow(

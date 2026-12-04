@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { auditSnapshot } from "@/lib/audit";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import {
   PlatformReferralPayoutMutationConflict,
   createPlatformReferralPayoutBatch,
@@ -21,7 +21,7 @@ function text(formData: FormData, key: string) {
 /** Records a human-reviewed local outcome; it never calls a payment provider. */
 export async function recordPlatformReferralPayoutOutcomeAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
   const id = text(formData, "id");
   const status = text(formData, "status");
   const reference = text(formData, "outcomeReference");
@@ -88,7 +88,7 @@ export async function recordPlatformReferralPayoutOutcomeAction(formData: FormDa
 /** Rebuilds the local owner/month read model and groups pending rows into a batch. */
 export async function createPlatformReferralPayoutBatchAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
   const monthKey = text(formData, "monthKey");
   const batchNumber = text(formData, "batchNumber");
   if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(monthKey) || !batchNumber || batchNumber.length > 120) {

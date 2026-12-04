@@ -715,7 +715,7 @@ beforeEach(() => {
   mocks.accountLockRemainingSeconds.mockResolvedValue(0);
   mocks.lockAccount.mockResolvedValue(undefined);
   mocks.invitationFindFirst.mockResolvedValue(null);
-  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.requireVendorFinance.mockResolvedValue({
     vendor: { betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"], id: "vendor-1" },
     member: { id: "merchant-finance-1", role: "owner" },

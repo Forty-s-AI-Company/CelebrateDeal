@@ -7,7 +7,6 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
 import {
-  requireFinanceAdmin,
   requireVendorFinance,
   requireVendorManager,
 } from "@/lib/auth";
@@ -16,6 +15,7 @@ import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, pay
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { requireRecentMfa } from "@/lib/recent-mfa";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { encryptBankAccount, maskBankAccount, resolveStoredBankAccount } from "@/lib/bank-account";
 import { monthRange, payoutBatchNumber } from "@/lib/billing";
@@ -1101,7 +1101,7 @@ export async function upsertLiveAction(formData: FormData) {
 
 export async function generateSettlementAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   const vendorId = text(formData, "vendorId");
   const monthKey = text(formData, "monthKey");
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthKey)) {
@@ -1155,7 +1155,7 @@ function settlementAdjustmentErrorCode(error: unknown) {
 
 export async function updateSettlementAdjustmentAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   const id = text(formData, "id");
   let outcome: Awaited<ReturnType<typeof submitSettlementAdjustment>>["outcome"];
   try {
@@ -1179,7 +1179,7 @@ export async function updateSettlementAdjustmentAction(formData: FormData) {
 
 export async function approveSettlementAdjustmentAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   try {
     await approveSettlementAdjustment(getDb(), { requestId: text(formData, "requestId"), actor: { id: member.id, label: member.role } });
   } catch (error) {
@@ -1193,7 +1193,7 @@ export async function approveSettlementAdjustmentAction(formData: FormData) {
 
 export async function rejectSettlementAdjustmentAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   try {
     await rejectSettlementAdjustment(getDb(), { requestId: text(formData, "requestId"), actor: { id: member.id, label: member.role } });
   } catch (error) {
@@ -1207,7 +1207,7 @@ export async function rejectSettlementAdjustmentAction(formData: FormData) {
 
 export async function lockSettlementAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   const id = text(formData, "id");
   const settlement = await getDb().settlement.findUnique({ where: { id } });
   if (!settlement) {
@@ -1508,7 +1508,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
 
 export async function createPayoutBatchAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/settlements");
   const settlementIds = Array.from(new Set(
     formData.getAll("settlementIds")
       .filter((value): value is string => typeof value === "string" && value.length > 0),
@@ -1633,7 +1633,7 @@ export async function createPayoutBatchAction(formData: FormData) {
 
 export async function updatePayoutItemStatusAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/payouts");
   const id = text(formData, "id");
   const parsedStatus = PayoutItemTargetStatus.safeParse(text(formData, "status"));
   const failReason = optionalText(formData, "failReason");
@@ -1726,7 +1726,7 @@ export async function updatePayoutItemStatusAction(formData: FormData) {
 
 export async function markPayoutBatchExportedAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/payouts");
   const id = text(formData, "id");
   const before = await getDb().payoutBatch.findUnique({ where: { id } });
   if (!before || !canMarkPayoutBatchExported(before.status)) {
@@ -1760,7 +1760,7 @@ export async function markPayoutBatchExportedAction(formData: FormData) {
 
 export async function refundPaymentTransactionAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdmin();
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/dashboard");
   const id = text(formData, "id");
   const db = getDb();
 

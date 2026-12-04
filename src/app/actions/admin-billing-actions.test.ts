@@ -31,7 +31,7 @@ function formData(id = "webhook-1") {
 beforeEach(() => {
   vi.clearAllMocks();
   testRuntime.assertServerActionSecurity.mockResolvedValue(undefined);
-  testRuntime.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" } });
+  testRuntime.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   testRuntime.webhookEventFindUnique.mockResolvedValue({ id: "webhook-1", retryCount: 1, maxRetries: 3 });
   testRuntime.retryWebhookEvent.mockResolvedValue(undefined);
 });

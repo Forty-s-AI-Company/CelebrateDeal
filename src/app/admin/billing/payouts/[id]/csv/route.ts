@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { getDb } from "@/lib/db";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { resolveStoredBankAccount } from "@/lib/bank-account";
@@ -12,7 +12,8 @@ function csvCell(value: string | number | null | undefined) {
 }
 
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const { member } = await requireFinanceAdmin();
+  // Bank account numbers: export only after a fresh step-up (A9-a).
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/payouts");
   const { id } = await params;
   const batch = await getDb().payoutBatch.findUnique({
     where: { id },

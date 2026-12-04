@@ -51,7 +51,7 @@ function importForm(overrides: Record<string, string> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "platform-user", role: "platform_admin" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "platform-user", role: "platform_admin" }, user: { id: "platform-user", mfaFactor: { id: "factor-platform-user" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.importReconciliation.mockResolvedValue({ id: "reconciliation-1", duplicate: false, status: "MATCHED" });
   mocks.resolveReconciliation.mockResolvedValue({ id: "reconciliation-1", status: "RESOLVED" });
 });

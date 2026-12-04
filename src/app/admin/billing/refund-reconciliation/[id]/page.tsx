@@ -5,6 +5,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { assertServerActionSecurity } from "@/lib/csrf";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { getPaymentProvider } from "@/lib/payment-providers";
@@ -87,7 +88,7 @@ export default async function AdminBillingRefundReconciliationPage({
     "use server";
 
     await assertServerActionSecurity(formData);
-    const finance = await requireFinanceAdmin();
+    const finance = await requireFinanceAdminStepUp(`/admin/billing/refund-reconciliation/${encodeURIComponent(id)}`);
     const targetId = formData.get("id");
     if (typeof targetId !== "string" || targetId !== id) {
       redirect(`/admin/billing/refund-reconciliation/${id}?status=error`);
@@ -141,7 +142,7 @@ export default async function AdminBillingRefundReconciliationPage({
     "use server";
 
     await assertServerActionSecurity(formData);
-    const finance = await requireFinanceAdmin();
+    const finance = await requireFinanceAdminStepUp(`/admin/billing/refund-reconciliation/${encodeURIComponent(id)}`);
     const targetId = formData.get("id");
     const refundRecordId = formData.get("refundRecordId");
     if (typeof targetId !== "string" || targetId !== id || typeof refundRecordId !== "string" || !refundRecordId) {

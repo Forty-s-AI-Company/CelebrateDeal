@@ -38,7 +38,7 @@ async function redirectPath(promise: Promise<unknown>) {
 beforeEach(() => {
   vi.clearAllMocks();
   runtime.assertServerActionSecurity.mockResolvedValue(undefined);
-  runtime.requireFinanceAdmin.mockResolvedValue({ user: { id: "admin-1" }, isPlatformAdmin: true });
+  runtime.requireFinanceAdmin.mockResolvedValue({ user: { id: "admin-1", mfaFactor: { id: "factor-admin-1" } }, session: { get mfaVerifiedAt() { return new Date(); } }, isPlatformAdmin: true });
   runtime.findUnique.mockResolvedValue({ id: "vendor-1", betaFeatureGrants: [], enabledFeatureModules: ["funnel_builder"] });
   runtime.updateMany.mockResolvedValue({ count: 1 });
 });

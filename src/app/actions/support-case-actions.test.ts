@@ -72,7 +72,7 @@ beforeEach(() => {
   mocks.requireVendorSupportMember.mockResolvedValue({
     vendor: { id: "vendor-1" }, member: { id: "support-1", role: "support" },
   });
-  mocks.requireFinanceAdmin.mockResolvedValue({ user: { id: "finance-1" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({}));
   mocks.createCase.mockResolvedValue({ id: "case-1", orderId: "order-1" });
   mocks.addNote.mockResolvedValue({ id: "case-1", revision: 5 });

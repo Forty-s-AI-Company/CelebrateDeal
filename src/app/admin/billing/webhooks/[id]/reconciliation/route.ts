@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireFinanceAdmin } from "@/lib/auth";
+import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { getDb } from "@/lib/db";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 
@@ -7,8 +7,9 @@ export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  await requireFinanceAdmin();
   const { id } = await params;
+  // Return to the event detail page once the operator has re-verified (A9-a).
+  await requireFinanceAdminStepUp(`/admin/billing/webhooks/${encodeURIComponent(id)}`);
   if (!id || id.length > 64) return NextResponse.json({ error: "not_found" }, { status: 404 });
 
   const event = await getDb().webhookEvent.findUnique({

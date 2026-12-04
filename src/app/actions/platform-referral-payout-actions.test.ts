@@ -60,7 +60,7 @@ function batchFormData(monthKey = "2026-07", batchNumber = "PRP-202607-001") {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" } });
+  mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.payoutFindUnique.mockResolvedValue(payout);
   mocks.payoutUpdateMany.mockResolvedValue({ count: 1 });
   mocks.payoutFindUniqueAfter.mockResolvedValue({ ...payout, status: "paid" });
