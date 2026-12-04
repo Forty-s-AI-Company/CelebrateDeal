@@ -4,9 +4,9 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { getDb } from "@/lib/db";
-import { verifiedVendorPaymentMethodWhere } from "@/lib/payment-method-reference";
 import { isCardBindingRequired } from "@/lib/feature-gates";
-import { canPublishSalesProject, parseSalesWorkspaceQuestionnaire, projectOnboardingTasks, recommendSalesWorkspaceMode, SalesProjectCreateSchema, WORKSPACE_ONBOARDING_TASKS, type SalesWorkspaceQuestionnaire } from "@/lib/sales-workspace";
+import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
+import { parseSalesWorkspaceQuestionnaire, projectOnboardingTasks, recommendSalesWorkspaceMode, SalesProjectCreateSchema, WORKSPACE_ONBOARDING_TASKS, type SalesWorkspaceQuestionnaire } from "@/lib/sales-workspace";
 import { assertServerActionOrigin, assertServerActionSecurity } from "@/lib/csrf";
 import { ONBOARDING_HOME_PATH } from "@/lib/onboarding-entry";
 
@@ -124,33 +124,13 @@ export async function publishSalesProjectAction(formData: FormData) {
   });
   if (!project) throw new Error("project_not_found");
   const now = new Date();
-  const [pricedProducts, funnels, lives, consultations, paymentMethods] = await Promise.all([
-    db.salesProjectProduct.count({ where: { vendorId: vendor.id, projectId, product: { isActive: true, priceCents: { gt: 0 } } } }),
-    db.registrationForm.count({ where: { vendorId: vendor.id, projectId, isActive: true } }),
-    db.live.count({ where: { vendorId: vendor.id, projectId } }),
-    db.consultationEvent.findMany({ where: { vendorId: vendor.id, projectId, isActive: true }, select: { weeklySchedule: true } }),
-    // A legacy or inconsistent row cannot satisfy the publication gate merely by status.
-    // While funnel_binding is closed no card can be bound, so none is required (F-002).
-    isCardBindingRequired(vendor) ? db.paymentMethodReference.count({ where: verifiedVendorPaymentMethodWhere(vendor.id, now) }) : Promise.resolve(1),
-  ]);
-  const hasAvailability = consultations.some(({ weeklySchedule }) => Array.isArray(weeklySchedule) && weeklySchedule.some((entry) => {
-    if (!entry || typeof entry !== "object") return false;
-    const ranges = (entry as { ranges?: unknown }).ranges;
-    return Array.isArray(ranges) && ranges.some((range) => typeof range === "string" && range.length > 0);
-  }));
-  const ready = canPublishSalesProject(project.primaryFlow, {
-    exists: true,
-    hasLinkedProduct: pricedProducts > 0,
-    hasPricedProduct: pricedProducts > 0,
-    hasFunnelTemplate: funnels > 0,
-    hasLiveSession: lives > 0,
-    hasConsultationService: consultations.length > 0,
-    hasAvailability,
-    hasPaymentMethod: paymentMethods > 0,
-    hasPreviewableFlow: true,
-    isPublished: false,
-  });
-  if (!ready) redirect(`/projects/${encodeURIComponent(projectId)}?error=not_ready`);
+  // Same source as the onboarding guide and the landing page status.
+  const readiness = await loadProjectPublishReadiness(db, { vendorId: vendor.id, project, cardBindingRequired: isCardBindingRequired(vendor), now });
+  if (!readiness.ready) {
+    // Only whitelisted item codes go into the URL; the page maps them back to text.
+    const missing = readiness.missing.map((item) => item.code).join(",");
+    redirect(`/projects/${encodeURIComponent(projectId)}?error=not_ready${missing ? `&missing=${missing}` : ""}`);
+  }
   await db.salesProject.updateMany({ where: { id: projectId, vendorId: vendor.id, status: { not: "archived" } }, data: { status: "published", publishedAt: now } });
   revalidatePath("/", "layout");
   revalidatePath(`/projects/${projectId}`);

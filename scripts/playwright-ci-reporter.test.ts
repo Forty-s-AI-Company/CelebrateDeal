@@ -38,6 +38,17 @@ describe("SanitizedPlaywrightCiReporter", () => {
     expect(output).not.toContain("private-value");
   });
 
+  it("reports the closed live lifecycle diagnostic and drops anything after its first line", () => {
+    let output = "";
+    const reporter = new SanitizedPlaywrightCiReporter((value: string) => { output += value; });
+    const current = testCase({ id: "live-lifecycle", outcome: "unexpected", statuses: ["failed"] });
+    Object.assign(current.results[0]!, { errors: [{ message: "LIVE_LIFECYCLE:EARLY_SOURCE:P=403@5210:S=200@5400:LATE=150\n\nReceived: private-value" }] });
+    reporter.onTestEnd(current as never);
+    reporter.onEnd({ status: "failed" } as never);
+    expect(output).toContain("class=live_lifecycle early_source profile=403@5210 source=200@5400 late_ms=150");
+    expect(output).not.toContain("private-value");
+  });
+
   it("reports a closed inbox diagnostic and discards appended worker diagnostics", () => {
     let output = "";
     const reporter = new SanitizedPlaywrightCiReporter((value: string) => { output += value; });
