@@ -88,3 +88,4 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 7. GitHub environment 與 Vercel staging 的 `CSRF_SECRET` 是否一致（R448-06，QA 財務帳號的 TOTP factor 用它加密）。
 8. TradeNo 的格式（RR-05）：對帳識別碼會丟棄 12～19 位的連續數字（卡號防護）。如果 TradeNo 是這種純數字，audit 不會有 TradeNo，人工對帳 eventId 會改用 MerTradeNo。確認格式後，再決定要不要改成只對 Message 類欄位套用這條規則，或改存雜湊。
 9. 手續費欄位（RR-06）：只接受整數或 `.0`／`.00`。如果 Sandbox 證實 UPP 會帶小數手續費，改成「格式錯誤就忽略該欄位」，不要拒絕整個回呼。
+10. 付款期限（A7 PR ①）：買家結帳的 UPP 現在送 `TradeLExpireSec=600`（`src/lib/checkout-payment-window.ts`，庫存保留維持 30 分鐘）。確認 UPP 頁是否顯示付款期限、超過 600 秒後送出是否被 PayUni 拒絕（回什麼 `Status`／`TradeStatus`，是否送 `TradeStatus 4` 的 Notify）、期限內付款的 Notify／Return 內容是否與之前相同。若 PayUni 實際允許超過 600，回頭調整常數與 60～600 的檢查。

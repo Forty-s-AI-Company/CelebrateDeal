@@ -8,6 +8,7 @@ import { payUniStagingPlanSessionAllowed } from "@/lib/payuni-staging-plan-test"
 import type { PaymentMethodSetupVerificationInput } from "@/lib/payment-method-reference";
 import { isPayUniSetupOrderNumber, payUniSetupNonce } from "@/lib/payuni-setup-correlation";
 import { PAYUNI_MAX_CREDIT_TRADE_AMOUNT, PAYUNI_MIN_TRADE_AMOUNT } from "@/lib/payment-providers/payuni-amount";
+import { PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
 import {
   PaymentQueryProviderError,
   PaymentMethodSetupMalformedPayloadError,
@@ -1271,6 +1272,9 @@ export const payUniPaymentProvider: PaymentProviderAdapter = {
       TradeAmt: payUniTradeAmount(transaction.grossAmountCents, transaction.currency),
       Timestamp: Math.floor(Date.now() / 1000),
       ProdDesc: productDescription.slice(0, 80),
+      // A7: the UPP page stops taking payment before the stock reservation
+      // expires (checkout-payment-window.ts keeps the two in step).
+      TradeLExpireSec: PAYUNI_TRADE_EXPIRE_SEC,
       // Closed beta: credit card only. Sending one payment-tool flag replaces
       // the shop defaults (ATM/CVS/wallets); the callback also rejects any
       // other PaymentType. 待 Sandbox 樣本驗證 that the UPP page shows no

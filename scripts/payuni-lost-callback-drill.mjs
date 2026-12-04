@@ -65,7 +65,9 @@ const PAYUNI_HOSTS = new Set(["sandbox-api.payuni.com.tw", "sandbox-vendor.payun
 export const LOST_CALLBACK_SINK_PATH = "/api/qa/payuni-lost-callback-sink";
 const APP_CALLBACK_PATH = "/api/webhooks/payments";
 /** Exactly the fields `createCheckoutSession` encrypts for a PayUni UPP checkout (payuni.ts). */
-export const UPP_ENCRYPTED_FIELDS = Object.freeze(["MerID", "MerTradeNo", "TradeAmt", "Timestamp", "ProdDesc", "Credit", "ReturnURL", "NotifyURL"]);
+export const UPP_ENCRYPTED_FIELDS = Object.freeze(["MerID", "MerTradeNo", "TradeAmt", "Timestamp", "ProdDesc", "TradeLExpireSec", "Credit", "ReturnURL", "NotifyURL"]);
+/** `PAYUNI_TRADE_EXPIRE_SEC` in src/lib/checkout-payment-window.ts (parity locked by checkout-payment-window.test.ts). */
+export const UPP_TRADE_EXPIRE_SEC = 600;
 const FORM_FIELDS = Object.freeze(["MerID", "Version", "EncryptInfo", "HashInfo"]);
 const FIXED_AMOUNT_CENTS = 100;
 const SYNTHETIC_PAYER_EMAIL = "wp4-buyer-v1@invalid.example";
@@ -216,6 +218,7 @@ export function withheldCallbackForm({ formPayload, expected, crypto }) {
     || fields.get("MerTradeNo") !== orderNumber
     || wholeUnits(fields.get("TradeAmt")) !== amountCents / 100
     || fields.get("Credit") !== "1"
+    || fields.get("TradeLExpireSec") !== String(UPP_TRADE_EXPIRE_SEC)
     || !/^\d{9,11}$/u.test(fields.get("Timestamp") ?? "")
     || fields.get("NotifyURL") !== appCallbackUrl(appOrigin, "notify")
     || fields.get("ReturnURL") !== appCallbackUrl(appOrigin, "return")) {

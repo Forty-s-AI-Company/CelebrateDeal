@@ -6,6 +6,7 @@ import { buildPayUniSandboxWebhookFixture } from "@/lib/payment-providers/payuni
 import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
 import { manualReconciliationEventId } from "@/lib/payment-webhook-manual-reconciliation";
+import { PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
 
 const currencyAuditMocks = vi.hoisted(() => ({ recordUnsupportedCurrencyRefusal: vi.fn() }));
 vi.mock("@/lib/checkout-currency-audit", () => currencyAuditMocks);
@@ -276,10 +277,13 @@ describe("PayUni provider", () => {
       TradeAmt: "1990",
       Timestamp: expect.stringMatching(/^\d+$/),
       ProdDesc: "Sandbox Product",
+      // A7: the UPP deadline is sent explicitly and stays inside PayUni's 60-600.
+      TradeLExpireSec: "600",
       Credit: "1",
       ReturnURL: "https://celebratedeal.carry-digital-nomad.in.net/api/webhooks/payments?provider=payuni&source=return",
       NotifyURL: "https://celebratedeal.carry-digital-nomad.in.net/api/webhooks/payments?provider=payuni&source=notify",
     });
+    expect(payload.TradeLExpireSec).toBe(String(PAYUNI_TRADE_EXPIRE_SEC));
     expect(session?.formPayload?.HashInfo).toBe(
       createHash("sha256").update(`${hashKey}${encrypted}${hashIv}`).digest("hex").toUpperCase(),
     );

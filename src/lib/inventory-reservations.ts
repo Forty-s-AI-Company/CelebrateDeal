@@ -7,8 +7,10 @@ import {
 import { getDb } from "@/lib/db";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
 import { isTransientTransactionConflict, runSerializable as runSharedSerializable } from "@/lib/serializable-retry";
+import { INVENTORY_RESERVATION_TTL_MS } from "@/lib/checkout-payment-window";
 
-export const INVENTORY_RESERVATION_TTL_MS = 30 * 60 * 1000;
+// Defined with the PayUni payment deadline it must outlast (A7 PR ①).
+export { INVENTORY_RESERVATION_TTL_MS };
 
 // F-055: a hot product in a flash sale aborts many Serializable attempts;
 // retry more often, with exponential backoff and full jitter.
