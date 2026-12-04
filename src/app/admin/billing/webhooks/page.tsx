@@ -26,7 +26,7 @@ const MANUAL_RECONCILIATION_FILTER = "needs_manual_reconciliation";
 export default async function AdminBillingWebhooksPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ filter?: string }>;
+  searchParams?: Promise<{ filter?: string; error?: string }>;
 } = {}) {
   await requireFinanceAdmin();
   const query = await searchParams;
@@ -51,6 +51,12 @@ export default async function AdminBillingWebhooksPage({
         description="檢視金流 webhook raw payload、normalized payload、處理狀態與重送佇列。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">回財務總覽</Link>}
       />
+
+      {query?.error === "reconciliation_not_found" ? (
+        <p role="alert" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">
+          找不到要結案的事件，沒有任何變更。請從下方清單重新開啟事件。
+        </p>
+      ) : null}
 
       <div className="mb-6 grid gap-4 md:grid-cols-4">
         <Card>

@@ -1,4 +1,5 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import type { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
 import { redactedJsonSnapshot } from "@/lib/redaction";
@@ -11,8 +12,10 @@ import { redactedJsonSnapshot } from "@/lib/redaction";
  * status; a finance administrator reconciles it manually.
  */
 export const MANUAL_RECONCILIATION_STATUS = "needs_manual_reconciliation";
-/** Closed by a later verified paid event for the same trade (RR-01). */
+/** Closed by a later verified paid event for the same trade (RR-01), or by platform finance (A8-b). */
 export const MANUAL_RECONCILIATION_RESOLVED_STATUS = "manual_reconciliation_resolved";
+/** A closed event put back on the queue by a later refused callback for the same trade state (A8-b). */
+export const MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION = "payment_webhook_manual_reconciliation_reopened";
 const MANUAL_RECONCILIATION_EVENT_PREFIX = "manual:";
 const PAID_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
 
@@ -136,21 +139,58 @@ export async function recordPaymentWebhookManualReconciliation(input: {
       if (!event) throw error;
     }
   }
+  if (event.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) {
+    // A8-b: the provider still reports a trade this system refuses to apply,
+    // after the event was closed (by finance, or by an earlier paid event that
+    // did not settle this payment). It goes back on the queue, conditional on
+    // still being closed, so a reconciliation is never left unlisted.
+    const reopened = await db.webhookEvent.updateMany({
+      where: { id: event.id, status: MANUAL_RECONCILIATION_RESOLVED_STATUS },
+      data: { status: MANUAL_RECONCILIATION_STATUS, processedAt: null, errorMessage: `Manual reconciliation required again: ${input.error.reason}` },
+    });
+    if (reopened.count === 1) {
+      await writeAuditLog({
+        vendorId: event.vendorId,
+        actorLabel: `webhook:${input.provider}`,
+        action: MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION,
+        targetType: "WebhookEvent",
+        targetId: event.id,
+        before: auditSnapshot({ eventStatus: MANUAL_RECONCILIATION_RESOLVED_STATUS }),
+        after: auditSnapshot({ eventStatus: MANUAL_RECONCILIATION_STATUS, reason: input.error.reason, tradeStatus, paymentType: paymentType ?? null }),
+      });
+    }
+    event = await db.webhookEvent.findUnique({ where: key }) ?? event;
+  }
+  // A closed event never carries a hold: only an open one keeps stock.
+  if (event.status !== MANUAL_RECONCILIATION_STATUS) return { event, transaction, alreadyPaid: false as const };
   // An expired trade (TradeStatus 4) received no money: record it, but let the
   // reservation expire normally (RR-03).
-  if (input.error.holdsPaymentForReconciliation && transaction && transaction.status === "pending"
-    && !paymentHeldForManualReconciliation(transaction.metadata)) {
-    await db.paymentTransaction.updateMany({
-      where: { id: transaction.id, vendorId: transaction.vendorId, status: "pending" },
-      data: {
-        metadata: {
-          ...metadataObject(transaction.metadata),
-          [PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY]: { reason: input.error.reason, webhookEventId: event.id },
-        } as Prisma.InputJsonObject,
-      },
-    });
+  if (input.error.holdsPaymentForReconciliation && transaction && transaction.status === "pending") {
+    await holdPendingPaymentForEvent(transaction, { reason: input.error.reason, webhookEventId: event.id });
   }
   return { event, transaction, alreadyPaid: false as const };
+}
+
+/**
+ * One atomic jsonb merge on every refused collection, held or not (A8 review
+ * m-4): an existing hold keeps its reason and first event and records the
+ * latest event; a missing hold (for example one a finance close just removed)
+ * is created. Because the payment row is always written, a concurrent finance
+ * close in its Serializable transaction sees a write conflict and re-reads
+ * instead of removing a hold this event still needs. Other metadata keys are
+ * never rewritten, and a payment decided meanwhile is left alone.
+ */
+async function holdPendingPaymentForEvent(transaction: { id: string; vendorId: string }, hold: { reason: string; webhookEventId: string }) {
+  const created = JSON.stringify(hold);
+  return getDb().$executeRaw(Prisma.sql`
+    UPDATE "PaymentTransaction"
+    SET "metadata" = (CASE WHEN jsonb_typeof("metadata") = 'object' THEN "metadata" ELSE '{}'::jsonb END)
+      || jsonb_build_object(${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text,
+        (CASE WHEN jsonb_typeof("metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text) = 'object'
+          THEN "metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ELSE ${created}::jsonb END)
+        || jsonb_build_object('lastWebhookEventId', ${hold.webhookEventId}::text))
+    WHERE "id" = ${transaction.id} AND "vendorId" = ${transaction.vendorId} AND "status" = 'pending'
+  `);
 }
 
 /**

@@ -30,8 +30,13 @@ function statusTone(status: string) {
   return "gray" as const;
 }
 
+const CLOSED_HOLD_MESSAGES = {
+  removed: "已結案：事件已移出待處理清單，交易的人工對帳保留已移除。被保留的庫存會在保留期限過後，由系統排程的逾期清理依未付款流程釋放（交易與訂單轉為過期、升級折抵額度退回）。金額、付款狀態與退款紀錄都沒有變更。",
+  kept: "已結案：事件已移出待處理清單。同一筆交易還有其他待人工對帳事件，交易保留與庫存維持不變；全部結案後才會移除保留。",
+  none: "已結案：事件已移出待處理清單。這筆事件沒有需要移除的交易保留（找不到對應交易、交易沒有保留，或交易已不是待付款），交易與庫存都沒有變更。",
+} as const;
+
 const CLOSE_RESULT_MESSAGES = {
-  closed: "已結案：事件已移出待處理清單；交易若有人工對帳保留，保留已移除並釋放被保留的庫存。金額、付款狀態與退款紀錄都沒有變更。",
   already_closed: "這筆事件先前已經結案，這次沒有再做任何變更。",
   not_pending: "這筆事件目前不在「待人工對帳」狀態，沒有變更。",
 } as const;
@@ -41,7 +46,13 @@ const CLOSE_ERROR_MESSAGES = {
   note: `備註最多 ${MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH} 字。`,
   note_required: "選擇「其他」時請在備註說明原因。",
   confirm: "請勾選確認後再結案。",
+  conflict: "結案時剛好有其他處理（例如金流重送同一筆通知）在更新同一筆資料，這次沒有任何變更。請重新整理頁面確認狀態後再試一次。",
 } as const;
+
+function closeResultMessage(query: { close?: string; hold?: string } | undefined) {
+  if (query?.close === "closed") return lookupMessage(CLOSED_HOLD_MESSAGES, query.hold) ?? CLOSED_HOLD_MESSAGES.none;
+  return lookupMessage(CLOSE_RESULT_MESSAGES, query?.close);
+}
 
 function lookupMessage<T extends Record<string, string>>(messages: T, value: unknown) {
   return typeof value === "string" && Object.hasOwn(messages, value) ? messages[value as keyof T] : null;
@@ -52,9 +63,13 @@ function ManualReconciliationCloseCard({ eventId }: { eventId: string }) {
     <Card className="mb-6 border-red-200 bg-red-50">
       <h2 className="font-semibold text-red-900">待人工對帳：結案</h2>
       <p className="mt-1 text-sm text-red-800">
-        先在金流後台確認並處理完這筆交易，再回來結案。結案只會把這筆事件移出待處理清單、移除交易的人工對帳保留並釋放被保留的庫存；
-        不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。
+        先在金流後台確認並處理完這筆交易，再回來結案。結案只會把這筆事件移出待處理清單，並在同一筆交易沒有其他待處理事件時移除人工對帳保留；
+        不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。被保留的庫存之後由系統的逾期清理依未付款流程釋放。
       </p>
+      <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-red-800">
+        <li>若金流之後又送來同一筆通知、或補單排程再次查到同樣的異常，系統會重新列入待人工對帳（可能是同一筆或另開一筆），屆時需要再處理一次。</li>
+        <li>選「已在金流後台全額退款給買家」時：結案不會在本系統建立退款紀錄、也不會把交易標成已退款；請確認退款已在金流後台完成，並在備註記下退款日期或金流的退款編號。</li>
+      </ul>
       <form action={closeManualReconciliationAction} className="mt-4 grid gap-4 md:max-w-xl">
         <CsrfField />
         <input type="hidden" name="id" value={eventId} />
@@ -79,7 +94,7 @@ function ManualReconciliationCloseCard({ eventId }: { eventId: string }) {
         </label>
         <label className="flex items-start gap-2 text-sm text-slate-800">
           <input type="checkbox" name="confirm" value="yes" required className="mt-1" />
-          我已在金流後台確認並處理完這筆交易，了解結案後被保留的庫存會釋放。
+          我已在金流後台確認並處理完這筆交易，了解結案後交易保留會移除、庫存會在保留期限過後釋放。
         </label>
         <div>
           <FormSubmitButton pendingChildren="結案中…" pendingMessage="正在結案這筆待人工對帳事件，請勿重複送出。" className="inline-flex min-h-11 items-center gap-2 rounded-md bg-red-700 px-4 text-sm font-semibold text-white hover:bg-red-800">
@@ -159,12 +174,12 @@ export default async function AdminBillingWebhookDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ close?: string; closeError?: string }>;
+  searchParams?: Promise<{ close?: string; hold?: string; closeError?: string }>;
 }) {
   await requireFinanceAdmin();
   const { id } = await params;
   const query = await searchParams;
-  const closeResult = lookupMessage(CLOSE_RESULT_MESSAGES, query?.close);
+  const closeResult = closeResultMessage(query);
   const closeError = lookupMessage(CLOSE_ERROR_MESSAGES, query?.closeError);
   const event = await getDb().webhookEvent.findUnique({
     where: { id },

@@ -359,28 +359,6 @@ async function releaseReservation(
   return true;
 }
 
-export const MANUAL_RECONCILIATION_CLOSED_RELEASE_REASON = "manual_reconciliation_closed";
-
-/**
- * A8-b: a platform finance administrator closed the manual reconciliation
- * that held this pending payment from expiry. Releases the payment's
- * still-reserved stock inside the caller's serializable transaction, bound to
- * the payment's vendor; committed or released reservations are left as they
- * are. The payment itself is not changed: a later verified paid event
- * re-acquires the stock through applyPaymentInventoryTransition.
- */
-export async function releaseReservedInventoryForClosedReconciliation(
-  tx: Prisma.TransactionClient,
-  input: { vendorId: string; transactionId: string; now: Date },
-) {
-  const reservation = await tx.inventoryReservation.findUnique({
-    where: { paymentTransactionId: input.transactionId },
-    select: { id: true, vendorId: true, productId: true, quantity: true, status: true, items: true },
-  });
-  if (!reservation || reservation.vendorId !== input.vendorId || reservation.status !== "reserved") return false;
-  return releaseReservation(tx, reservation, MANUAL_RECONCILIATION_CLOSED_RELEASE_REASON, input.now);
-}
-
 /**
  * Reacquire the original snapshot inside the caller's serializable recovery
  * transaction. This does not authorize payment retry: the caller must verify

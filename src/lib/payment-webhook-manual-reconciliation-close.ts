@@ -1,7 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { auditSnapshot, requestAuditMeta } from "@/lib/audit";
 import { getDb } from "@/lib/db";
-import { releaseReservedInventoryForClosedReconciliation } from "@/lib/inventory-reservations";
 import {
   closeManualReconciliationEvents,
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
@@ -18,11 +17,14 @@ import { isTransientTransactionConflict, runSerializable } from "@/lib/serializa
  * system (for example confirming at PayUni that nothing was collected, or
  * refunding the buyer in the PayUni back office).
  *
- * Closing only takes the event out of the queue and undoes what the manual
- * reconciliation itself did: the `paymentManualReconciliation` hold on the
- * pending payment and the stock that hold kept reserved. It never changes an
- * amount, the payment status, refund records, the order or commissions, and
- * never calls a payment provider.
+ * Closing only takes the event out of the queue and removes the
+ * `paymentManualReconciliation` hold it put on the pending payment. The stock
+ * is not released here: once the hold is gone, the existing inventory expiry
+ * job finishes the unpaid checkout exactly as it would have without the hold
+ * (reservation released, payment and order expired, upgrade credit returned),
+ * when the reservation's own expiry has passed (A8 review M-1). Closing never
+ * changes an amount, the payment status, refund records, the order or
+ * commissions, and never calls a payment provider.
  */
 export const MANUAL_RECONCILIATION_CLOSE_REASONS = {
   provider_not_collected: "已向金流確認沒有收款（或授權已取消）",
@@ -52,8 +54,15 @@ export function validateManualReconciliationCloseInput(input: { reason: unknown;
   return { ok: true, reason, note: note.length > 0 ? note : null };
 }
 
+/**
+ * What happened to the payment's hold: removed; kept because another open
+ * reconciliation for the same payment still needs it; or none to remove (no
+ * matched payment, no hold, or a payment no longer pending).
+ */
+export type ManualReconciliationHoldOutcome = "removed" | "kept" | "none";
+
 export type ManualReconciliationCloseResult =
-  | { status: "closed"; webhookEventId: string; transactionId: string | null; holdRemoved: boolean; inventoryReleased: boolean }
+  | { status: "closed"; webhookEventId: string; transactionId: string | null; hold: ManualReconciliationHoldOutcome }
   | { status: "already_closed" | "not_found" | "not_pending" };
 
 export class ManualReconciliationCloseConflictError extends Error {
@@ -128,11 +137,11 @@ export async function closeManualReconciliationEvent(input: {
     );
     if (closed.count !== 1) throw new ManualReconciliationCloseConflictError();
 
-    let holdRemoved = false;
-    let inventoryReleased = false;
+    let holdOutcome: ManualReconciliationHoldOutcome = "none";
     if (transaction && hold && transaction.status === "pending") {
       // Another open reconciliation for the same payment still needs the hold.
-      const holdEventId = boundedId(hold.webhookEventId);
+      const holdEventIds = [boundedId(hold.webhookEventId), boundedId(hold.lastWebhookEventId)]
+        .filter((id): id is string => id !== null && id !== event.id);
       const otherOpen = await tx.webhookEvent.count({
         where: {
           id: { not: event.id },
@@ -140,7 +149,7 @@ export async function closeManualReconciliationEvent(input: {
           status: MANUAL_RECONCILIATION_STATUS,
           OR: [
             { payload: { path: ["reconciliation", "matchedTransaction"], equals: transaction.id } },
-            ...(holdEventId && holdEventId !== event.id ? [{ id: holdEventId }] : []),
+            ...(holdEventIds.length > 0 ? [{ id: { in: holdEventIds } }] : []),
           ],
         },
       });
@@ -150,12 +159,9 @@ export async function closeManualReconciliationEvent(input: {
           data: { metadata: withoutManualReconciliationHold(jsonObject(transaction.metadata)) as Prisma.InputJsonObject },
         });
         if (released.count !== 1) throw new ManualReconciliationCloseConflictError();
-        holdRemoved = true;
-        inventoryReleased = await releaseReservedInventoryForClosedReconciliation(tx, {
-          vendorId: transaction.vendorId,
-          transactionId: transaction.id,
-          now,
-        });
+        holdOutcome = "removed";
+      } else {
+        holdOutcome = "kept";
       }
     }
 
@@ -180,14 +186,13 @@ export async function closeManualReconciliationEvent(input: {
           closeReason: input.reason,
           closeNote: input.note,
           transactionStatus: transaction?.status ?? null,
-          holdRemoved,
-          inventoryReleased,
+          hold: holdOutcome,
         }),
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
     });
 
-    return { status: "closed", webhookEventId: event.id, transactionId: transaction?.id ?? null, holdRemoved, inventoryReleased };
+    return { status: "closed", webhookEventId: event.id, transactionId: transaction?.id ?? null, hold: holdOutcome };
   }, { attempts: 5, retryOn: isTransientTransactionConflict });
 }

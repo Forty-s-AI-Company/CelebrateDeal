@@ -97,6 +97,14 @@ describe("/admin/billing/webhooks route", () => {
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(0);
   });
 
+  it("tells the operator when the event to close was not found", async () => {
+    const html = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ error: "reconciliation_not_found" }) }));
+    expect(html).toContain("找不到要結案的事件");
+    const other = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ error: "<b>x</b>" }) }));
+    expect(other).not.toContain("找不到要結案的事件");
+    expect(other).not.toContain("<b>x</b>");
+  });
+
   it("ignores an unknown filter value and lists every event", async () => {
     await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "processed' OR 1=1" }) });
     expect(mocks.findMany).toHaveBeenCalledWith({ include: { vendor: true }, orderBy: { createdAt: "desc" }, take: 50 });

@@ -147,6 +147,32 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(unknown).not.toContain("已結案");
   });
 
+  it.each([
+    ["removed", "交易的人工對帳保留已移除"],
+    ["kept", "還有其他待人工對帳事件"],
+    ["none", "沒有需要移除的交易保留"],
+    ["forged", "沒有需要移除的交易保留"],
+  ])("describes a close whose hold outcome is %s", async (hold, text) => {
+    mocks.findUnique.mockResolvedValue({ ...event, status: "manual_reconciliation_resolved" });
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ close: "closed", hold }),
+    }));
+    expect(html).toContain(text);
+    expect(html).toContain('role="status"');
+  });
+
+  it("explains a conflict, the reopen behaviour and the refund-at-provider choice", async () => {
+    mocks.findUnique.mockResolvedValue({ ...event, status: "needs_manual_reconciliation" });
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ closeError: "conflict" }),
+    }));
+    expect(html).toContain("這次沒有任何變更");
+    expect(html).toContain("補單排程再次查到同樣的異常");
+    expect(html).toContain("結案不會在本系統建立退款紀錄");
+  });
+
   it("fails closed through notFound when the event does not exist", async () => {
     mocks.findUnique.mockResolvedValue(null);
 
