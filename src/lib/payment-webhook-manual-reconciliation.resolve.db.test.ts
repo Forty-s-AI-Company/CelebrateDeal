@@ -432,6 +432,33 @@ describe("closing a manual reconciliation event (A8-b, PostgreSQL)", { timeout: 
     expect(await snapshot(a)).toMatchObject({ held: false, event: { status: MANUAL_RECONCILIATION_RESOLVED_STATUS } });
   });
 
+  it("serializes a finance close that commits between reading the event and writing the hold (re-review MINOR-A)", async () => {
+    const a = await heldCheckout(tenantA);
+    await signIn(adminId, null);
+    let reads = 0;
+    const again = await recordPaymentWebhookManualReconciliation({
+      provider: "payuni",
+      error: new PaymentWebhookNotActionableError("payment_type_not_allowed", {
+        orderNumber: a.orderNumber, providerTradeNo: `T-${a.orderNumber}`, tradeStatus: "1", paymentType: "6",
+      }),
+      diagnostics: {},
+    }, {
+      afterEventRead: async () => {
+        reads += 1;
+        // The recorder has read the event as open; finance closes it now, on another connection.
+        if (reads === 1) expect(await settle(closeManualReconciliationAction(closeForm(a.eventId)))).toBe(closed(a.eventId, "removed"));
+      },
+    });
+
+    // The hold write conflicted with the committed close and the retry saw the closed event.
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(again?.event).toMatchObject({ id: a.eventId, status: MANUAL_RECONCILIATION_STATUS });
+    // No orphan: the hold exists only together with its open event.
+    expect(await snapshot(a)).toMatchObject({ held: true, event: { status: MANUAL_RECONCILIATION_STATUS } });
+    expect(await audits(MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION, [a.eventId])).toHaveLength(1);
+    expect(await audits(MANUAL_RECONCILIATION_CLOSE_AUDIT_ACTION, [a.eventId])).toHaveLength(1);
+  });
+
   it("never follows a payload that names another tenant's payment", async () => {
     const b = await heldCheckout(tenantB);
     // B's own event leaves the queue while B's hold stays, so nothing but the

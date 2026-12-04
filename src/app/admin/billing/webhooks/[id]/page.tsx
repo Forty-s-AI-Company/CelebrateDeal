@@ -240,7 +240,9 @@ export default async function AdminBillingWebhookDetailPage({
       {closeResult ? (
         <p role="status" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{closeResult}</p>
       ) : null}
-      {closeError && event.status === MANUAL_RECONCILIATION_STATUS ? (
+      {/* A conflict is explained whatever the event's state now is: the race that
+          caused it may have closed or reopened the event meanwhile. */}
+      {closeError && (event.status === MANUAL_RECONCILIATION_STATUS || query?.closeError === "conflict") ? (
         <p role="alert" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">{closeError}</p>
       ) : null}
 

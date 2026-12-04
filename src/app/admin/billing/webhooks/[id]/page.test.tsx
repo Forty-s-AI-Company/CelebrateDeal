@@ -171,6 +171,19 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain("這次沒有任何變更");
     expect(html).toContain("補單排程再次查到同樣的異常");
     expect(html).toContain("結案不會在本系統建立退款紀錄");
+
+    // A conflict is explained even when the event is no longer open; other errors are not.
+    mocks.findUnique.mockResolvedValue({ ...event, status: "manual_reconciliation_resolved" });
+    const closedConflict = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ closeError: "conflict" }),
+    }));
+    expect(closedConflict).toContain("這次沒有任何變更");
+    const closedConfirm = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ closeError: "confirm" }),
+    }));
+    expect(closedConfirm).not.toContain("請勾選確認後再結案");
   });
 
   it("fails closed through notFound when the event does not exist", async () => {

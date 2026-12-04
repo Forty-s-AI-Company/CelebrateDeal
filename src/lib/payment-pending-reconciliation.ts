@@ -17,10 +17,12 @@ import {
 } from "@/lib/payment-webhook-event-claim";
 import {
   MANUAL_RECONCILIATION_EVENT_TYPE,
+  MANUAL_RECONCILIATION_RESOLVED_STATUS,
   MANUAL_RECONCILIATION_STATUS,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
   paymentHeldForManualReconciliation,
   pendingReconcileManualEventId,
+  reopenClosedManualReconciliationEvent,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { processPaymentWebhook, type PaymentWebhookExpectedScope, type PaymentWebhookPayloadInput } from "@/lib/payment-webhooks";
 import { redactedJsonSnapshot } from "@/lib/redaction";
@@ -320,8 +322,24 @@ async function recordManualEvent(context: ReconcileContext, transaction: Reconci
   const { db } = context;
   const eventId = pendingReconcileManualEventId(orderNumber, input.reason);
   const key = { provider_eventId: { provider: PAYMENT_RECONCILE_PROVIDER, eventId } };
-  const existing = await db.webhookEvent.findUnique({ where: key, select: { id: true } });
-  if (existing) return existing.id;
+  const existing = await db.webhookEvent.findUnique({ where: key, select: { id: true, vendorId: true, status: true } });
+  if (existing) {
+    // A8 re-review NIT-B: the same reason recorded again after finance closed
+    // the event goes back on the queue (conditional on still being closed, with
+    // an AuditLog entry), so the hold written next never names a closed event.
+    // Residual: a close that commits between this reopen and the hold write
+    // below is not serialized with it; the reconciler normally reaches this path
+    // only when its own earlier run stopped part-way (#664 M-1), so that window is
+    // left to the finance queue rather than wrapped in a transaction here.
+    if (existing.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) {
+      await reopenClosedManualReconciliationEvent(db, existing, {
+        reason: `reconcile_${input.reason}`,
+        actorLabel: ACTOR_LABEL,
+        meta: { ipAddress: null, userAgent: null },
+      });
+    }
+    return existing.id;
+  }
   try {
     const created = await db.webhookEvent.create({
       data: {
