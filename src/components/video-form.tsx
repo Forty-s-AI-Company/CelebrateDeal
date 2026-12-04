@@ -62,12 +62,14 @@ export function VideoForm({ video, error, thumbnailPreviewUrl }: {
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="長度秒數" name="durationSec" type="number" defaultValue={video?.durationSec ?? 0} readOnly />
           <Field label="估算用量分鐘" name="estimatedMinutes" type="number" defaultValue={video?.estimatedMinutes ?? 0} readOnly />
-          <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3">
-            <p className="text-sm font-semibold text-slate-700">Stream Key</p>
-            <p className="mt-1 text-xs text-slate-500">
-              {video?.liveStreamKey ? `已安全保存（編號 ${video.id}）` : "尚未建立即時直播"}
-            </p>
-          </div>
+          {video?.liveStreamKey || video?.sourceType === "cloudflare_live" ? (
+            <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3">
+              <p className="text-sm font-semibold text-slate-700">Stream Key</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {video.liveStreamKey ? `已安全保存（編號 ${video.id}）` : "即時直播目前由平台協助開通，需要請聯絡客服。"}
+              </p>
+            </div>
+          ) : null}
         </div>
         {isExternalVideo ? (
           <SelectField label="狀態" name="status" defaultValue={video?.status ?? "ready"}>

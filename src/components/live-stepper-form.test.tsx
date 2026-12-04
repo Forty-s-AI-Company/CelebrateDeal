@@ -297,7 +297,7 @@ function renderedStepNav(tree: unknown) {
   return (stepper.type as (props: Record<string, unknown>) => unknown)(stepper.props);
 }
 
-function showPublishPreview(tree: unknown) {
+function showPublishPreview(tree: unknown, overrides: FormOverrides = {}) {
   let currentTree = tree;
   for (let step = 0; step < PUBLISH_STEP; step += 1) {
     const nextButton = findElement(currentTree, (candidate) => (
@@ -305,7 +305,7 @@ function showPublishPreview(tree: unknown) {
     ));
     expect(nextButton).toBeDefined();
     (nextButton?.props.onClick as () => void)();
-    currentTree = renderForm();
+    currentTree = renderForm(undefined, overrides);
   }
 
   const publishPanel = findElement(currentTree, (candidate) => (
@@ -332,6 +332,34 @@ describe("LiveStepperForm", () => {
     expect(markup).toContain("開播時間（America/New_York）");
     expect(markup).toContain("請依商家時區輸入");
     expect(markup).not.toContain('name="timezone"');
+  });
+
+  it("hides the live-stream play mode for a new session but keeps it for an existing live session", () => {
+    const fresh = renderToStaticMarkup(renderForm([], {
+      initialValues: { ...emptyLiveStudioDraft(), activeStep: CONTENT_STEP },
+    }) as ReactElement);
+    expect(fresh).toContain('<option value="vod"');
+    expect(fresh).not.toContain('<option value="live"');
+    expect(fresh).not.toContain("用直播軟體推流");
+
+    const existing = renderToStaticMarkup(renderForm([], {
+      initialValues: { ...emptyLiveStudioDraft(), streamMode: "live", activeStep: CONTENT_STEP },
+    }) as ReactElement);
+    expect(existing).toContain('<option value="live"');
+    expect(existing).toContain('<option value="vod"');
+  });
+
+  it("explains the project-publish relationship on the publish step when a project is attached", () => {
+    const withProject = showPublishPreview(renderForm([], { projectId: "proj 1/x" }), { projectId: "proj 1/x" });
+    expect(withProject).toContain("報名頁屬於銷售專案");
+    expect(withProject).toContain("檢查並發布");
+    expect(withProject).toContain('href="/projects/proj%201%2Fx"');
+  });
+
+  it("does not mention a project on the publish step when none is attached", () => {
+    const withoutProject = showPublishPreview(renderForm([]));
+    expect(withoutProject).not.toContain("報名頁屬於銷售專案");
+    expect(withoutProject).not.toContain("/projects/");
   });
 
   it("labels the default Taipei zone as Taiwan time", () => {

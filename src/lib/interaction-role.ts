@@ -101,7 +101,7 @@ export function interactionRoleAvatarGender(avatarUrl: string | null | undefined
 }
 
 export function interactionRoleTypeLabel(roleType: string) {
-  if (roleType === "ai_host") return "AI 主持人";
+  if (roleType === "ai_host") return "自動主持（預寫腳本）";
   if (roleType === "system_assistant") return "系統助手";
   if (roleType === "support") return "客服助手";
   if (roleType === "audience") return "一般觀眾";

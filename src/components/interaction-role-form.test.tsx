@@ -37,6 +37,19 @@ describe("InteractionRoleForm", () => {
     expect(html).toContain("儲存互動角色");
   });
 
+  it("renames the ai_host option and explains it is a pre-written script, not AI", () => {
+    const create = renderToStaticMarkup(<InteractionRoleForm csrfToken="csrf-test-token" />);
+    expect(create).toContain('<option value="ai_host">自動主持（預寫腳本）</option>');
+    expect(create).not.toContain("AI 主持人");
+    expect(create).not.toContain("不是 AI");
+
+    const html = renderToStaticMarkup(
+      <InteractionRoleForm role={role({ roleType: "ai_host", label: "" })} csrfToken="csrf-test-token" />,
+    );
+    expect(html).toContain("不是 AI，也不會即時回答觀眾");
+    expect(html).not.toContain("AI 主持人");
+  });
+
   it("preserves edit identity, inactive state, selected avatar, and supplied role label", () => {
     const html = renderToStaticMarkup(<InteractionRoleForm role={role()} csrfToken="csrf-edit-token" />);
 

@@ -23,7 +23,7 @@ export default async function InteractionRolesPage({
     <>
       <PageHeader
         title="互動角色"
-        description="採用左側清單 / 右側編輯面板，快速建立官方角色、AI 主持人與系統助手。"
+        description="採用左側清單 / 右側編輯面板，快速建立官方角色、自動主持與系統助手。"
         action={
           <form action={importSystemRolesAction}>
             <CsrfField />

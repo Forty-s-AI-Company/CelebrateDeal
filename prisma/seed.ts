@@ -173,9 +173,9 @@ async function main() {
     prisma.interactionRole.create({
       data: {
         vendorId: vendor.id,
-        name: "Wuhe AI 主持人",
+        name: "Wuhe 自動主持",
         avatarUrl: roleAvatar("host-blue"),
-        label: "AI 主持人",
+        label: "自動主持（預寫腳本）",
         roleType: "ai_host",
         tone: "溫暖、專業、提醒優惠但不催促",
       },
@@ -286,7 +286,7 @@ async function main() {
             eventType: "chat_message",
             triggerSec: 0,
             title: "開場歡迎",
-            message: "歡迎來到官方直播間，我是今天的 AI 主持人，會幫大家整理重點與優惠。",
+            message: "歡迎來到官方直播間，我是今天的自動主持，會幫大家整理重點與優惠。",
           },
           {
             eventType: "product_spotlight",
