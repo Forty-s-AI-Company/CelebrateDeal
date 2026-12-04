@@ -67,6 +67,9 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain("$99");
     expect(html).toContain("示範商家");
     expect(html).toContain("ORDER-1");
+    // A6: the 7-day quick list links to the full search and the pending refunds.
+    expect(html).toContain('href="/admin/billing/refunds"');
+    expect(html).toContain("搜尋全部訂單／看處理中退款");
     expect(html).toContain('data-testid="billing-refund-transaction-1"');
     // F-039: the refund month is set by the server, never posted by the form.
     expect(html).not.toContain('name="monthKey"');

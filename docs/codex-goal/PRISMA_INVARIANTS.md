@@ -1146,6 +1146,6 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 - 一般（非 partial）b-tree 索引，Prisma 可以表達：`schema.prisma` 同步加上 `@@index([orderNumber])`、`@@index([providerTradeNo])`（`PaymentTransaction`）、`@@index([status, createdAt])`（`RefundRecord`）、`@@index([caseNumber])`（`SupportCase`），名稱與 Prisma 預設相同；`scripts/prisma-drift-check.mjs` 99/99，allowlist 不變。
 - 鎖：`CONCURRENTLY` 只取 SHARE UPDATE EXCLUSIVE，建索引期間結帳、付款回呼、退款與客服案件照常讀寫；不能在交易內執行，所以每個檔案只有這一句，`lock_timeout` 取自部署 session。建失敗或被取消會留下 INVALID 索引，`IF NOT EXISTS` 的重跑會跳過它；重試前要先 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 再 `migrate resolve --rolled-back`（runbook §5.2 第 3 步）。
-- 測試：`src/lib/refund-search-index-schema-contract.test.ts`（四個檔案各只有一句、`schema.prisma` 有對應 `@@index`）；`src/app/admin/billing/refunds/refund-search.db.test.ts` 以拋棄式 PostgreSQL 驗證搜尋與清單。已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54342）從空庫 forward-apply 全部 migration，四個索引 `indisvalid = true`。
+- 測試：`src/lib/refund-search-index-schema-contract.test.ts`（四個檔案各只有一句、`schema.prisma` 有對應 `@@index`）；`src/app/admin/billing/refunds/page.db.test.tsx` 以拋棄式 PostgreSQL 驗證搜尋與清單。已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54342）從空庫 forward-apply 全部 migration，四個索引 `indisvalid = true`。
 - 部署順序：migration 先於程式。舊程式不使用這些索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 目前 173 models、176 forward migrations（含本次四條）；既有 SQL／checksum 不變。

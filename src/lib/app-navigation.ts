@@ -1,7 +1,7 @@
 import {
   Activity, Ban, Banknote, BarChart3, Bell, Bot, Boxes, Building2, CalendarCheck, ClipboardList, Cloud, Coins, CreditCard, DoorOpen, FileText, FlaskConical, Gauge,
   GitCompareArrows, Globe, GraduationCap, Handshake, Headphones, Landmark, LayoutTemplate, LifeBuoy, Lock, MailPlus, MessageSquareText, PackageCheck, Palette, PlaySquare,
-  Radio, ReceiptText, Rocket, ScrollText, Send, Settings2, Shield, ShieldAlert, Tags, Target, TextCursorInput, Ticket, ToggleRight, UserPlus, Users, UsersRound,
+  Radio, ReceiptText, Rocket, RotateCcw, ScrollText, Send, Settings2, Shield, ShieldAlert, Tags, Target, TextCursorInput, Ticket, ToggleRight, UserPlus, Users, UsersRound,
   WalletCards, Webhook, Workflow, type LucideIcon,
 } from "lucide-react";
 import { hasVendorFeature, type GatedFeature } from "@/lib/vendor-feature-toggles";
@@ -156,6 +156,7 @@ const platformGroup: NavGroup = {
   label: "平台營運",
   items: [
     { href: "/admin/billing/dashboard", label: "平台財務管理", icon: Landmark, adminOnly: true },
+    { href: "/admin/billing/refunds", label: "退款搜尋", icon: RotateCcw, adminOnly: true },
     { href: "/admin/billing/stream-reconciliation", label: "Stream 用量對帳", icon: GitCompareArrows, adminOnly: true },
     { href: "/admin/billing/webhooks", label: "系統通知對帳", icon: Webhook, adminOnly: true },
     { href: "/admin/support-cases", label: "退款客服交接", icon: LifeBuoy, adminOnly: true },

@@ -144,8 +144,9 @@ export default async function AdminBillingDashboardPage() {
 
       <div className="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
         <Card className="overflow-hidden p-0">
-          <div className="border-b border-border px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
             <h2 className="text-lg font-semibold text-slate-950">近 7 天金流交易</h2>
+            <Link href="/admin/billing/refunds" data-testid="billing-search-all-refunds-link" className="text-sm font-semibold text-primary hover:underline">搜尋全部訂單／看處理中退款</Link>
           </div>
           <div className="divide-y divide-border">
             {recentTransactions.map((transaction) => {
