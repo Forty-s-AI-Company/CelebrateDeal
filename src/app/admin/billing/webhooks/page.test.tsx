@@ -55,7 +55,7 @@ beforeEach(() => {
 
 describe("/admin/billing/webhooks route", () => {
   it("loads bounded webhook summaries and exposes retry only for failed events", async () => {
-    const html = renderToStaticMarkup(await AdminBillingWebhooksPage());
+    const html = renderToStaticMarkup(await AdminBillingWebhooksPage({}));
 
     expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
     expect(mocks.findMany).toHaveBeenCalledWith({
@@ -114,7 +114,7 @@ describe("/admin/billing/webhooks route", () => {
     mocks.findMany.mockResolvedValue([]);
     mocks.count.mockReset().mockResolvedValueOnce(0).mockResolvedValueOnce(0);
 
-    const html = renderToStaticMarkup(await AdminBillingWebhooksPage());
+    const html = renderToStaticMarkup(await AdminBillingWebhooksPage({}));
 
     expect(html).toContain(">0<");
     expect(html).toContain("Retry Queue");

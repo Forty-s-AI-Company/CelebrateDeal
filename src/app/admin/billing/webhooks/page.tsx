@@ -27,7 +27,7 @@ export default async function AdminBillingWebhooksPage({
   searchParams,
 }: {
   searchParams?: Promise<{ filter?: string; error?: string }>;
-} = {}) {
+}) {
   await requireFinanceAdmin();
   const query = await searchParams;
   // A8-b: only a fixed filter value narrows the list; anything else shows every event.
