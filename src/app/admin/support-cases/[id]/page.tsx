@@ -6,6 +6,7 @@ import { reviewSupportRefundHandoffAction } from "@/app/actions/support-case-act
 import { CsrfField } from "@/components/csrf-field";
 import { SupportRefundSelection } from "@/components/support-refund-selection";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
+import { refundSearchHref } from "@/lib/admin-refund-search";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -97,7 +98,8 @@ export default async function AdminSupportHandoffDetailPage({ params, searchPara
               </ul>
             </div>
           ) : null}
-          <Link href="/admin/billing/dashboard" className="mt-5 inline-flex min-h-11 items-center font-semibold text-primary hover:underline">前往 canonical 退款執行／reservation →</Link>
+          {/* The case number resolves to exactly this handoff's payment (the DB trigger binds it to the order's primary payment), even when the payment has no order number. */}
+          <Link href={refundSearchHref({ query: handoff.supportCase.caseNumber })} data-testid="support-handoff-refund-search-link" className="mt-5 inline-flex min-h-11 items-center font-semibold text-primary hover:underline">在退款搜尋頁開啟這筆訂單 →</Link>
         </Card>
         <Card>
           <h2 className="font-semibold text-slate-950">財務處理</h2>

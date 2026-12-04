@@ -175,6 +175,7 @@ describe("AppShell role navigation", () => {
 
     expect(links).toEqual([
       "/admin/billing/dashboard",
+      "/admin/billing/refunds",
       "/admin/billing/stream-reconciliation",
       "/admin/billing/webhooks",
       "/admin/support-cases",

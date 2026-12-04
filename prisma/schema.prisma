@@ -2338,6 +2338,9 @@ model PaymentTransaction {
   @@unique([providerName, orderNumber], map: "PaymentTransaction_providerName_orderNumber_key")
   @@index([vendorId, occurredAt])
   @@index([vendorId, orderNumber])
+  /// A6: the platform finance refund search looks up these two across vendors.
+  @@index([orderNumber])
+  @@index([providerTradeNo])
   @@index([status, occurredAt])
   // A-2 05: partial index "PaymentTransaction_payuni_reconcilable_createdAt_idx"
   // ON ("createdAt") WHERE providerName = 'payuni' AND status IN ('pending',
@@ -2675,6 +2678,8 @@ model SupportCase {
   @@unique([vendorId, id, orderId])
   @@unique([vendorId, caseNumber])
   @@unique([vendorId, intakeKey])
+  /// A6: the platform finance refund search resolves a case number across vendors.
+  @@index([caseNumber])
   @@index([vendorId, status, priority, updatedAt])
   @@index([vendorId, assignedMemberId, status])
   @@index([vendorId, orderId, createdAt])
@@ -3064,6 +3069,8 @@ model RefundRecord {
   @@index([vendorId, monthKey])
   @@index([paymentTransactionId, processedAt])
   @@index([paymentTransactionId, providerEventId])
+  /// A6: the platform "refunds in progress" list (status = pending, oldest first).
+  @@index([status, createdAt])
   /// F-062: partial unique index "RefundRecord_paymentTransactionId_providerEventId_key"
   /// ("paymentTransactionId","providerEventId") WHERE "providerEventId" IS NOT
   /// NULL lives in the migration only: one refund row per provider event.

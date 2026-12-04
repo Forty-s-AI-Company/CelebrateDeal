@@ -19,8 +19,25 @@ describe("RefundResultNotice", () => {
       searchParams.get.mockReturnValue(value);
       expect(renderToStaticMarkup(<RefundResultNotice />)).toBe("");
     }
-    expect(searchParams.get).toHaveBeenCalledTimes(3);
+    // Each render reads `error`, then the A6 success `result`.
+    expect(searchParams.get).toHaveBeenCalledTimes(6);
     expect(searchParams.get).toHaveBeenCalledWith("error");
+    expect(searchParams.get).toHaveBeenCalledWith("result");
+  });
+
+  it("confirms a completed refund only for result=refunded without an error", () => {
+    searchParams.get.mockImplementation((key: string) => (key === "result" ? "refunded" : null));
+    const html = renderToStaticMarkup(<RefundResultNotice />);
+    expect(html).toContain('role="status"');
+    expect(html).toContain('data-testid="billing-refund-completed"');
+    expect(html).toContain("退款已完成");
+
+    searchParams.get.mockImplementation((key: string) => (key === "result" ? "other" : null));
+    expect(renderToStaticMarkup(<RefundResultNotice />)).toBe("");
+
+    // A provider-state error wins over a success marker.
+    searchParams.get.mockImplementation((key: string) => (key === "result" ? "refunded" : "refund_reconciliation_required"));
+    expect(renderToStaticMarkup(<RefundResultNotice />)).toContain('data-testid="billing-refund-reconciliation-required"');
   });
 
   it("renders an accessible alert for an already-processed refund", () => {

@@ -96,6 +96,7 @@ import {
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
 import { assertSettlementInputsUnchanged, refundSettlementMonthKey, SettlementInputsChangedError } from "@/lib/settlement-period";
+import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -150,6 +151,8 @@ async function finishRefundAction(input: {
   transaction: PaymentTransaction;
   updated: PaymentTransaction;
   actor: { id: string; label: string };
+  /** Already validated by `refundReturnPath`. */
+  returnPath: string;
 }) {
   await writeAuditLog({
     vendorId: input.transaction.vendorId,
@@ -161,9 +164,14 @@ async function finishRefundAction(input: {
     before: auditSnapshot(input.transaction),
     after: auditSnapshot(input.updated),
   });
+  revalidateRefundPages();
+  redirect(refundReturnPathWithSuccess(input.returnPath));
+}
+
+function revalidateRefundPages() {
   revalidatePath("/admin/billing/dashboard");
+  revalidatePath("/admin/billing/refunds");
   revalidatePath("/admin/billing/settlements");
-  redirect("/admin/billing/dashboard");
 }
 
 async function requireLiveQuotaPaymentMethod(
@@ -1760,7 +1768,10 @@ export async function markPayoutBatchExportedAction(formData: FormData) {
 
 export async function refundPaymentTransactionAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdminStepUp("/admin/billing/dashboard");
+  // A6: return to the page the form was posted from (dashboard or the refund
+  // search page), only after the allowlist check; anything else is the dashboard.
+  const returnPath = refundReturnPath(formData.get("returnTo"));
+  const { member } = await requireFinanceAdminStepUp(returnPath);
   const id = text(formData, "id");
   const db = getDb();
 
@@ -1774,7 +1785,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
     && providerTransaction.status !== "paid"
     && providerTransaction.status !== "partially_refunded"
   ) {
-    redirect("/admin/billing/dashboard?error=refund_already_processed");
+    redirect(refundReturnPathWithError(returnPath, "refund_already_processed"));
   }
 
   // F-049: refunds are whole NT$; "1e3", "12abc" or "40.5" never become an amount.
@@ -1790,7 +1801,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
     gatewayFeeRefundCents === null ||
     platformFeeRefundCents === null
   ) {
-    redirect("/admin/billing/dashboard?error=refund");
+    redirect(refundReturnPathWithError(returnPath, "refund"));
   }
 
   if (providerTransaction?.providerName === "payuni") {
@@ -1804,20 +1815,19 @@ export async function refundPaymentTransactionAction(formData: FormData) {
       actor: { id: member.id, label: member.role },
     });
     if (result.disposition === "completed") {
-      revalidatePath("/admin/billing/dashboard");
-      revalidatePath("/admin/billing/settlements");
-      redirect("/admin/billing/dashboard");
+      revalidateRefundPages();
+      redirect(refundReturnPathWithSuccess(returnPath));
     }
     if (result.disposition === "provider_result_ambiguous") {
-      redirect("/admin/billing/dashboard?error=refund_reconciliation_required");
+      redirect(refundReturnPathWithError(returnPath, "refund_reconciliation_required"));
     }
-    redirect("/admin/billing/dashboard?error=refund");
+    redirect(refundReturnPathWithError(returnPath, "refund"));
   }
 
   // F-003: below this point a refund is only booked locally, no provider is
   // called. Production fails closed; PayUni refunds all returned above.
   if (!paymentProviderAllowedInRuntime(providerTransaction?.providerName)) {
-    redirect("/admin/billing/dashboard?error=refund_provider_unsupported");
+    redirect(refundReturnPathWithError(returnPath, "refund_provider_unsupported"));
   }
 
   const { transaction, updated, postRefund } = await (async () => {
@@ -1927,7 +1937,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
         }
 
         if (error instanceof RefundValidationError || isDatabaseTransactionConflict(error)) {
-          redirect("/admin/billing/dashboard?error=refund");
+          redirect(refundReturnPathWithError(returnPath, "refund"));
         }
         throw error;
       }
@@ -1938,5 +1948,5 @@ export async function refundPaymentTransactionAction(formData: FormData) {
 
   // After commit: invoice void/allowance never undoes the committed refund.
   await applyPostRefundAfterCommit(db, postRefund);
-  await finishRefundAction({ transaction, updated, actor: { id: member.id, label: member.role } });
+  await finishRefundAction({ transaction, updated, actor: { id: member.id, label: member.role }, returnPath });
 }

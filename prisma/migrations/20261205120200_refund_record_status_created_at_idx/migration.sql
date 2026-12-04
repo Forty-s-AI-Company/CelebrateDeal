@@ -1,0 +1,25 @@
+-- A6 (R-09): the "refunds in progress" list on /admin/billing/refunds reads
+-- every pending refund reservation of every vendor, oldest first, a page at a
+-- time:
+--   WHERE "status" = 'pending' ORDER BY "createdAt", "id" LIMIT n OFFSET m
+-- (plus a COUNT of the same predicate). RefundRecord has no index on
+-- "status", so each page reads the whole table; pending rows are a small,
+-- short-lived subset of the processed ledger.
+--
+-- Forward-only and additive: one b-tree index, no column, constraint or data
+-- change.
+--
+-- Built CONCURRENTLY so refunds and refund webhooks keep writing while it
+-- builds (docs/production-database-runbook.md §5.3). CONCURRENTLY cannot run
+-- inside a transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261119110100. lock_timeout therefore comes
+-- from the deploy session.
+-- IF NOT EXISTS makes a retry a no-op only once the index is valid: a failed or
+-- cancelled build leaves an INVALID index of this name, which must be dropped
+-- first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "RefundRecord_status_createdAt_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "RefundRecord_status_createdAt_idx"
+  ON "RefundRecord" ("status", "createdAt");
