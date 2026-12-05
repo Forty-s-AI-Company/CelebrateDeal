@@ -431,6 +431,16 @@ function fail(receipt, code) {
   return receipt;
 }
 
+/** The UPP response's HTTP status as an integer 100-599, or null when it cannot be read. */
+export function uppHttpStatusOf(response) {
+  try {
+    const status = typeof response?.status === "function" ? response.status() : null;
+    return Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The isolated payer browser. It reaches only the two PayUni Sandbox hosts;
  * the withheld Return is answered locally and an application callback URL is
@@ -544,7 +554,9 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
     const document = await context.request.post(PAYUNI_UPP_URL, {
       form: input.formPayload, failOnStatusCode: false, maxRedirects: 0, timeout: REQUEST_TIMEOUT_MS,
     });
-    if (!document.ok()) return { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests };
+    // The bare HTTP status (a number, never the body or headers) is kept so a rejection can be
+    // told apart: 5xx/429 at PayUni versus 3xx/4xx for the form (run 47449813192 had no status).
+    if (!document.ok()) return { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests, uppHttpStatus: uppHttpStatusOf(document) };
     await page.route(PAYUNI_UPP_URL, (route) => route.fulfill({ response: document }), { times: 1 });
     await page.goto(PAYUNI_UPP_URL, { waitUntil: "commit", timeout: REQUEST_TIMEOUT_MS });
     try {
@@ -657,6 +669,10 @@ export async function runLostCallbackPayment(input, dependencies = {}) {
     if (browserResult?.diagnostic && typeof dependencies.onBrowserDiagnostic === "function") {
       // Printed by the CLI only; the receipt keeps its fixed shape.
       try { dependencies.onBrowserDiagnostic(browserResult.diagnostic); } catch { /* Diagnostics never change the result. */ }
+    }
+    if (browserResult?.code === "PAYMENT_PROVIDER_HTTP_REJECTED" && typeof dependencies.onProviderHttpStatus === "function") {
+      // Printed by the CLI only; the receipt keeps its fixed shape.
+      try { dependencies.onProviderHttpStatus(uppHttpStatusOf({ status: () => browserResult.uppHttpStatus })); } catch { /* Diagnostics only. */ }
     }
     const blocked = Number.isSafeInteger(browserResult?.appCallbackRequests) ? Math.min(browserResult.appCallbackRequests, 99) : 0;
     receipt.checks.appCallbacksBlockedInBrowser = blocked;
@@ -808,7 +824,11 @@ async function main() {
     && process.env.PAYUNI_ENV === "sandbox";
   const input = readFixedInputs();
   const receipt = protectedCi
-    ? await runLostCallbackPayment(input, { keys: readSandboxKeyInputs(), onBrowserDiagnostic: printBrowserDiagnostic })
+    ? await runLostCallbackPayment(input, {
+      keys: readSandboxKeyInputs(),
+      onBrowserDiagnostic: printBrowserDiagnostic,
+      onProviderHttpStatus: (status) => console.log(`payuni_lost_callback_upp_http=${status ?? "UNKNOWN"}`),
+    })
     : fail(createPayReceipt(null), "INPUT_REJECTED");
   const safe = validatePayReceipt(receipt) ? receipt : fail(createPayReceipt(null), "INTERNAL_REJECTED");
   if (process.env.RUNNER_TEMP) await writePayReceipt(safe, process.env.RUNNER_TEMP);

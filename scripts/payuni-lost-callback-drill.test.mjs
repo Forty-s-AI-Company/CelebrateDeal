@@ -22,6 +22,7 @@ import {
   queryProviderSettlement,
   runLostCallbackPayment,
   sanitizeSettlementRow,
+  uppHttpStatusOf,
   sinkCallbackUrl,
   validatePayReceipt,
   withheldCallbackForm,
@@ -438,7 +439,7 @@ const KNOWN_FIELD_PLACEHOLDERS = ["**** **** **** ****", "MM/YY", "***", "exampl
  * check)` is what the in-page value comparison answers; `pendingPayUniRequest` leaves one PayUni XHR
  * in flight for the whole run.
  */
-function fakePlaywright({ dialogVisible = false, dialogRaw = null, nativeDialog = null, uppOk = true, onSubmit = async () => {}, onWait = async () => {}, frames = null,
+function fakePlaywright({ dialogVisible = false, dialogRaw = null, nativeDialog = null, uppOk = true, uppStatus = undefined, onSubmit = async () => {}, onWait = async () => {}, frames = null,
   fieldMatches = () => true, submitEnabled = true, pendingPayUniRequest = false, loadState = async () => {},
   modalBeforeSubmit = false, nativeDialogBeforeSubmit = null } = {}) {
   const log = { clicks: [], routes: [], uppPosts: [], launched: 0, closed: 0, evaluated: 0, nativeDismissed: 0, nativeAccepted: 0, nativeOrder: [], waits: 0,
@@ -534,7 +535,7 @@ function fakePlaywright({ dialogVisible = false, dialogRaw = null, nativeDialog 
   const context = {
     route: async (_pattern, handler) => { contextHandler = handler; },
     newPage: async () => page,
-    request: { post: async (url, options) => { log.uppPosts.push({ url, form: options.form }); return { ok: () => uppOk }; } },
+    request: { post: async (url, options) => { log.uppPosts.push({ url, form: options.form }); return { ok: () => uppOk, ...(uppStatus === undefined ? {} : { status: () => uppStatus }) }; } },
   };
   const playwright = { chromium: { launch: async () => {
     log.launched += 1;
@@ -907,9 +908,47 @@ test("browser: no Return or a rejected UPP document ends without a capture", asy
   assert.equal(submitClicks(silent.log), 1);
   const rejected = fakePlaywright({ uppOk: false });
   assert.deepEqual(await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright: rejected.playwright }),
-    { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0 });
+    { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0, uppHttpStatus: null });
   assert.equal(submitClicks(rejected.log), 0);
   assert.equal(rejected.log.closed, 1);
+  const unavailable = fakePlaywright({ uppOk: false, uppStatus: 503 });
+  assert.deepEqual(await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright: unavailable.playwright }),
+    { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0, uppHttpStatus: 503 });
+  assert.equal(submitClicks(unavailable.log), 0);
+});
+
+test("upp http status: only a bare 100-599 integer is kept", () => {
+  assert.equal(uppHttpStatusOf({ status: () => 302 }), 302);
+  assert.equal(uppHttpStatusOf({ status: () => 599 }), 599);
+  for (const value of [99, 600, 503.5, "503", null, undefined]) assert.equal(uppHttpStatusOf({ status: () => value }), null);
+  assert.equal(uppHttpStatusOf({ status: () => { throw new Error("closed"); } }), null);
+  assert.equal(uppHttpStatusOf({}), null);
+  assert.equal(uppHttpStatusOf(null), null);
+});
+
+test("pay phase: a rejected UPP document reports only its status, the receipt keeps its shape", async () => {
+  const statuses = [];
+  const { deps, calls } = dependencies({
+    browser: async (input) => { calls.browser.push(input); return { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0, uppHttpStatus: 403 }; },
+    onProviderHttpStatus: (status) => statuses.push(status),
+  });
+  const receipt = await runLostCallbackPayment(INPUT, deps);
+  assert.equal(receipt.failure, "PAYMENT_PROVIDER_HTTP_REJECTED");
+  assert.equal(validatePayReceipt(receipt), true);
+  assert.equal(JSON.stringify(receipt).includes("403"), false);
+  assert.deepEqual(statuses, [403]);
+  assert.equal(calls.queries, 0);
+  const forged = dependencies({
+    browser: async () => ({ code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0, uppHttpStatus: "<html>" }),
+    onProviderHttpStatus: (status) => statuses.push(status),
+  });
+  await runLostCallbackPayment(INPUT, forged.deps);
+  assert.deepEqual(statuses, [403, null]);
+  const throwing = dependencies({
+    browser: async () => ({ code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests: 0, uppHttpStatus: 500 }),
+    onProviderHttpStatus: () => { throw new Error("printer"); },
+  });
+  assert.equal((await runLostCallbackPayment(INPUT, throwing.deps)).failure, "PAYMENT_PROVIDER_HTTP_REJECTED");
 });
 
 const APP_DIRECTORY = fileURLToPath(new URL("../src/app/", import.meta.url));
