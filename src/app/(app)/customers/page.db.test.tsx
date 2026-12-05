@@ -71,6 +71,9 @@ describe("customer CRM page", () => {
     expect(html).not.toContain("secret-b");
     expect(html).not.toContain("0912345678");
     expect(html).toMatch(/me\*+@example\.test/);
+    // WO-D1: the export control and its personal-data notice.
+    expect(html).toContain('action="/customers/export"');
+    expect(html).toContain("匯出內容含個人資料，請妥善保管；此動作會被記錄。");
   });
 
   it("shows the other tenant own data when signed in as that tenant", async () => {
