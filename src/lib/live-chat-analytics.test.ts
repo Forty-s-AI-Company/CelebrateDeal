@@ -88,6 +88,26 @@ describe("live chat analytics isolation", () => {
     expect(liveChatRowsToCsv(rows)).toContain(`"${expected.replaceAll('"', '""')}"`);
   });
 
+  it("produces byte-for-byte the CSV of the encoder used before the shared module (WO-D1)", () => {
+    const legacyCell = (value: string | boolean) => {
+      const raw = String(value);
+      const safe = /^\s*[=+\-@]/u.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replaceAll('"', '""')}"`;
+    };
+    const rows = buildLiveChatExportRows({
+      liveId: "live-1",
+      scheduledAt: new Date("2026-08-17T10:00:00.000Z"),
+      viewerMessages: [
+        { id: "viewer-1", liveId: "live-1", authorName: "=王", body: "say \"hi\", ok", createdAt: new Date("2026-08-17T10:00:05.000Z"), viewerProfile: { nickname: " +暱稱" } },
+        { id: "viewer-2", liveId: "live-1", authorName: "李小華", body: "-1", createdAt: new Date("2026-08-17T10:00:06.000Z"), viewerProfile: null },
+      ],
+      scheduledMessages: [{ id: "scheduled-1", triggerSec: 10, message: "@排程", role: { name: "官方小編" } }],
+    });
+    const columns = ["messageId", "liveId", "actorName", "nickname", "body", "source", "isSimulated", "occurredAt"] as const;
+    const legacy = [columns.map(legacyCell).join(","), ...rows.map((row) => columns.map((column) => legacyCell(row[column])).join(","))].join("\n");
+    expect(liveChatRowsToCsv(rows)).toBe(legacy);
+  });
+
   it("keeps virtual users out of real-viewer statistics: every liveChatMessage count/aggregate/groupBy call site uses realViewerMessageWhere", () => {
     const files: string[] = [];
     const walk = (dir: string) => {

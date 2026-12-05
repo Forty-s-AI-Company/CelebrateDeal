@@ -1,3 +1,5 @@
+import { toCsv } from "@/lib/csv-export";
+
 export const LIVE_CHAT_EXPORT_COLUMNS = [
   "messageId",
   "liveId",
@@ -114,16 +116,6 @@ export function buildLiveChatExportRows(input: {
   ));
 }
 
-export function csvCell(value: string | boolean) {
-  const raw = String(value);
-  // Spreadsheet engines may ignore leading spaces or control whitespace
-  // before interpreting a formula, so inspect the first non-whitespace byte.
-  const safe = /^\s*[=+\-@]/u.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replaceAll('"', '""')}"`;
-}
-
 export function liveChatRowsToCsv(rows: LiveChatExportRow[]) {
-  const header = LIVE_CHAT_EXPORT_COLUMNS.map(csvCell).join(",");
-  const body = rows.map((row) => LIVE_CHAT_EXPORT_COLUMNS.map((column) => csvCell(row[column])).join(","));
-  return [header, ...body].join("\n");
+  return toCsv([LIVE_CHAT_EXPORT_COLUMNS, ...rows.map((row) => LIVE_CHAT_EXPORT_COLUMNS.map((column) => row[column]))]);
 }

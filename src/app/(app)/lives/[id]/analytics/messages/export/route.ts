@@ -1,5 +1,6 @@
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { requireVendorManagerContext } from "@/lib/auth";
+import { CSV_UTF8_BOM, csvDownloadHeaders } from "@/lib/csv-export";
 import { getDb } from "@/lib/db";
 import { requireRecentMfa } from "@/lib/recent-mfa";
 import { buildLiveChatExportRows, liveChatRowsToCsv, realViewerMessageWhere, scheduledMessageEventWhere } from "@/lib/live-chat-analytics";
@@ -51,13 +52,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     after: auditSnapshot({ viewerCount, scheduledCount }),
   });
 
-  return new Response(`\uFEFF${liveChatRowsToCsv(rows)}`, {
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="live-${live.id}-messages.csv"`,
-      "Cache-Control": "private, no-store, max-age=0",
-      "Pragma": "no-cache",
-      "X-Content-Type-Options": "nosniff",
-    },
+  return new Response(`${CSV_UTF8_BOM}${liveChatRowsToCsv(rows)}`, {
+    headers: csvDownloadHeaders(`live-${live.id}-messages.csv`),
   });
 }
