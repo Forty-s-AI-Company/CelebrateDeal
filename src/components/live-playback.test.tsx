@@ -693,6 +693,21 @@ describe("LivePlayback checkout", () => {
     expect(navigation.refresh.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
+  it.each([
+    ["one hour and one second", 3_661_000, "距離開播 01:01:01"],
+    ["more than 24 hours", 25 * 3_600_000, "距離開播 1 天 01:00:00"],
+    ["59 seconds", 59_000, "距離開播 00:00:59"],
+    ["a time already passed (never negative)", -5_000, "即將開始，正在更新直播狀態…"],
+  ])("shows the waiting-room countdown as HH:MM:SS for %s", (_name, offsetMs, expected) => {
+    vi.useFakeTimers();
+    const serverNow = new Date(Date.now()).toISOString();
+    // The device clock is hours off; only scheduledAt - serverNow may count.
+    vi.setSystemTime(Date.now() + 3 * 3_600_000);
+    const text = textContent(renderLive({ status: "scheduled", runtimeState: "waiting", serverNow, scheduledAt: new Date(Date.parse(serverNow) + offsetMs).toISOString(), admissionRequired: true }));
+    expect(text).toContain(expected);
+    expect(text).not.toContain("-");
+  });
+
   it("puts the poster and the waiting video behind the room, then hands over to the main player at the start", async () => {
     const waiting = {
       status: "scheduled",
@@ -2011,7 +2026,7 @@ describe("LivePlayback evergreen session", () => {
     expect(text).not.toContain("播放來源");
     expect(text).toContain("你的場次：");
     expect(text).toContain("（Asia/Taipei）");
-    expect(text).toContain("距離你的場次開始 01:30");
+    expect(text).toContain("距離你的場次開始 00:01:30");
     expect(text).not.toContain("不是即時直播");
     expect(findElements(tree, (element) => element.type === "video")).toHaveLength(0);
     await flushHookEffects();

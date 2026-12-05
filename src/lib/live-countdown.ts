@@ -31,3 +31,16 @@ export function formatLiveCountdown(scheduledAt: LiveCountdownInput, now: LiveCo
 
   return parts.join(" ");
 }
+
+/**
+ * 觀眾端等候室倒數：剩餘毫秒 → 「HH:MM:SS」，超過 24 小時為「N 天 HH:MM:SS」。
+ * 小於等於 0 或非有限數值一律視為 0（不會出現負數）；呼叫端在 0 時改顯示既有文字。
+ * 只做格式化，時間以伺服器開播時間與 serverNow 校正後的剩餘毫秒為準。
+ */
+export function formatCountdownClock(remainingMs: number) {
+  const total = Number.isFinite(remainingMs) ? Math.max(0, Math.floor(remainingMs / 1000)) : 0;
+  const days = Math.floor(total / 86_400);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const clock = `${pad(Math.floor((total % 86_400) / 3_600))}:${pad(Math.floor((total % 3_600) / 60))}:${pad(total % 60)}`;
+  return days > 0 ? `${days} 天 ${clock}` : clock;
+}

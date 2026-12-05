@@ -24,6 +24,7 @@ import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
 import { trackClientAnalytics } from "@/lib/client-analytics";
 import { formatCurrency } from "@/lib/format";
+import { formatCountdownClock } from "@/lib/live-countdown";
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 import { postStreamUsageHeartbeat, type StreamUsageHeartbeat } from "@/lib/stream-usage-client";
 import { consumeSourceSwapPlay } from "@/lib/signed-playback-renewal";
@@ -248,7 +249,7 @@ function secondsLabel(seconds: number) {
 function waitingCountdownLabel(seconds: number | null) {
   if (seconds === null) return "直播時間待確認";
   if (seconds <= 0) return "即將開始，正在更新直播狀態…";
-  return `距離開播 ${secondsLabel(seconds)}`;
+  return `距離開播 ${formatCountdownClock(seconds * 1_000)}`;
 }
 
 const WAITING_ROOM_REFRESH_RETRY_MS = 2_000;

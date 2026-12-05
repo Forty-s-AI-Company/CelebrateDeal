@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { formatCountdownClock } from "@/lib/live-countdown";
 import type { EvergreenRoomState, EvergreenScheduleMode } from "@/lib/evergreen-webinar";
 
 const clientHeaders = {
@@ -65,11 +66,7 @@ export function evergreenSessionTimeLabel(evergreen: Pick<LiveEvergreenData, "se
 export function evergreenCountdownLabel(seconds: number | null) {
   if (seconds === null) return "場次時間待確認";
   if (seconds <= 0) return "你的場次即將開始，正在更新…";
-  const hours = Math.floor(seconds / 3_600);
-  const minutes = Math.floor((seconds % 3_600) / 60);
-  const remain = seconds % 60;
-  const clock = `${String(minutes).padStart(2, "0")}:${String(remain).padStart(2, "0")}`;
-  return `距離你的場次開始 ${hours > 0 ? `${hours}:${clock}` : clock}`;
+  return `距離你的場次開始 ${formatCountdownClock(seconds * 1_000)}`;
 }
 
 /** True while public playback must stay locked to the session clock. */
