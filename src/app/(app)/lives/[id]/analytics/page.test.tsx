@@ -19,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   liveQuestionGroupBy: vi.fn(),
   liveQuestionFindMany: vi.fn(),
   queryRaw: vi.fn(),
+  attendanceFindMany: vi.fn(),
+  watchProgressFindMany: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({
@@ -47,6 +49,8 @@ vi.mock("@/lib/db", () => ({
       findMany: mocks.liveQuestionFindMany,
     },
     emailDelivery: { groupBy: mocks.emailDeliveryGroupBy },
+    liveRegistrationAttendance: { findMany: mocks.attendanceFindMany },
+    liveWatchProgress: { findMany: mocks.watchProgressFindMany },
     $queryRaw: mocks.queryRaw,
   }),
 }));
@@ -88,7 +92,10 @@ beforeEach(() => {
   });
   mocks.getSalesProjectScope.mockResolvedValue({ projectId: null });
   mocks.liveFindFirst.mockResolvedValue(live);
-  mocks.formSubmissionCount.mockResolvedValueOnce(6).mockResolvedValueOnce(4);
+  // 6 registrations, 4 verified (KPI cards), then 4 verified again for the attendance block.
+  mocks.formSubmissionCount.mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(4);
+  mocks.attendanceFindMany.mockResolvedValue([]);
+  mocks.watchProgressFindMany.mockResolvedValue([]);
   mocks.liveChatMessageCount.mockResolvedValue(3);
   mocks.interactionEventCount.mockResolvedValue(7);
   mocks.paymentTransactionCount.mockResolvedValue(2);
@@ -263,5 +270,81 @@ describe("/lives/[id]/analytics route", () => {
 
     expect(html).toContain("目前沒有推廣夥伴歸因資料。");
     expect(html).not.toContain("summer-partner");
+  });
+
+  describe("出席區塊（WO-D3）", () => {
+    function attendanceSection(html: string) {
+      const match = html.match(/<section[^>]*aria-labelledby="attendance-title"[\s\S]*?<\/section>/);
+      expect(match).not.toBeNull();
+      return match![0];
+    }
+
+    it("顯示出席人數、出席率、平均與中位觀看時間、分布與固定附註，查詢都綁目前商家與這場直播", async () => {
+      // Even if a row carried registrant fields, the block only renders aggregates.
+      mocks.attendanceFindMany.mockResolvedValue([
+        { formSubmissionId: "reg-1", formSubmission: { name: "王小明", email: "ming@example.test" } },
+        { formSubmissionId: "reg-2" },
+        { formSubmissionId: "reg-3" },
+      ]);
+      mocks.watchProgressFindMany.mockResolvedValue([
+        { formSubmissionId: "reg-1", watchedSeconds: 2 * 60 },
+        { formSubmissionId: "reg-2", watchedSeconds: 12 * 60 + 30 },
+        { formSubmissionId: "reg-3", watchedSeconds: 46 * 60 },
+      ]);
+
+      const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
+      const section = attendanceSection(html);
+
+      const registration = { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: "vendor-current" } };
+      expect(mocks.formSubmissionCount).toHaveBeenNthCalledWith(3, { where: registration });
+      expect(mocks.attendanceFindMany).toHaveBeenCalledWith({
+        where: { vendorId: "vendor-current", liveId: live.id, formSubmission: registration },
+        select: { formSubmissionId: true },
+      });
+      expect(mocks.watchProgressFindMany).toHaveBeenCalledWith({
+        where: { vendorId: "vendor-current", liveId: live.id, formSubmission: registration },
+        select: { formSubmissionId: true, watchedSeconds: true },
+      });
+      expect(section).toMatch(/出席人數<\/p><p[^>]*>3<\/p>/);
+      expect(section).toMatch(/出席率<\/p><p[^>]*>75%<\/p>/);
+      expect(section).toContain("已驗證報名 4 人中");
+      // average (120 + 750 + 2760) / 3 = 1210 s; median 750 s
+      expect(section).toMatch(/平均觀看時間<\/p><p[^>]*>20 分 10 秒<\/p>/);
+      expect(section).toMatch(/中位觀看時間<\/p><p[^>]*>12 分 30 秒<\/p>/);
+      expect(section).toContain('aria-label="0–5 分鐘：1 人"');
+      expect(section).toContain('aria-label="5–15 分鐘：1 人"');
+      expect(section).toContain('aria-label="15–30 分鐘：0 人"');
+      expect(section).toContain('aria-label="30 分鐘以上：1 人"');
+      expect(section).toContain("出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。");
+      for (const name of ["出席", "出席率", "觀看時間", "觀看時間分布"]) {
+        expect(section).toContain(`aria-label="${name}怎麼算"`);
+      }
+      expect(section).not.toContain("王小明");
+      expect(section).not.toMatch(/@example\.test|ming@/);
+      expect(section).not.toMatch(/reg-[123]/);
+      expect(section).not.toContain("不分場次");
+    });
+
+    it("沒有出席資料時顯示「還沒有資料」而不是 0%", async () => {
+      const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
+      const section = attendanceSection(html);
+
+      expect(section).toContain("還沒有資料");
+      expect(section).not.toContain("0%");
+      expect(section).not.toContain("出席人數");
+      expect(section).toContain("出席與觀看時間以報名時使用的瀏覽器為準");
+    });
+
+    it("指定場次或常青直播註明是所有場次的合計", async () => {
+      mocks.liveFindFirst.mockResolvedValueOnce({ ...live, sessionMode: "fixed_sessions" });
+      const fixed = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+      expect(fixed).toContain("這場直播有多個場次，這裡是所有場次的合計，不分場次。");
+
+      mocks.formSubmissionCount.mockResolvedValueOnce(6).mockResolvedValueOnce(4);
+      mocks.analyticsFindMany.mockResolvedValueOnce(verifiedAnalyticsSessions).mockResolvedValueOnce(recentEvents);
+      mocks.liveFindFirst.mockResolvedValueOnce({ ...live, isEvergreen: true });
+      const evergreen = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+      expect(evergreen).toContain("不分場次");
+    });
   });
 });
