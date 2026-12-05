@@ -136,8 +136,8 @@ describe("one readiness source", () => {
       vendorId: a.vendorId, supportEmailConfigured: true, trackingConfigured: false, cardBindingRequired: false,
       selectedProject: { id: a.projectId, name: "專案 a", primaryFlow: "live", publishedAt: null },
     });
-    const liveRequirement = checklist.steps.find((item) => item.key === "project")?.requirements.find((requirement) => requirement.label === "設定直播場次");
-    expect(liveRequirement?.done).toBe(expected);
+    const liveTask = checklist.project?.tasks.find((task) => task.key === "project_live");
+    expect(liveTask?.done).toBe(expected);
   });
 
   it("reports the payment item when a card is required and none is verified", async () => {

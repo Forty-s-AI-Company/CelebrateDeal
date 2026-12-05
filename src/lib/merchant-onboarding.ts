@@ -192,7 +192,8 @@ export type OnboardingChecklist = {
   complete: boolean;
   nextStep: MerchantOnboardingStep | null;
   trackingConfigured: boolean;
-  project: { id: string; name: string } | null;
+  /** `tasks` is every publish task as the gate sees it, before steps that merchant steps already list are folded away. */
+  project: { id: string; name: string; tasks: Array<{ key: string; done: boolean }> } | null;
 };
 
 /**
@@ -265,7 +266,7 @@ export function buildOnboardingChecklist(merchant: MerchantOnboardingProgress, p
     steps,
     ...summarizeSteps(steps),
     trackingConfigured: merchant.trackingConfigured,
-    project: project ? { id: project.id, name: project.name } : null,
+    project: project ? { id: project.id, name: project.name, tasks: project.progress.tasks.map((task) => ({ key: task.key, done: task.status === "completed" })) } : null,
   };
 }
 

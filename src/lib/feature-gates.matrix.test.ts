@@ -338,10 +338,10 @@ describe("static gate inventory (F-001 / F-002)", () => {
   });
 
   it("routes every card-binding requirement through the funnel_binding gate", () => {
-    for (const file of ["src/lib/live-quota-admission.ts", "src/lib/team-funnel-live-sharing.ts", "src/app/actions.ts", "src/lib/landing-page-service.ts", "src/app/(app)/dashboard/dashboard-details.tsx"]) {
+    for (const file of ["src/lib/live-quota-admission.ts", "src/lib/team-funnel-live-sharing.ts", "src/app/actions.ts", "src/lib/landing-page-service.ts"]) {
       expect(source(file)).toMatch(/isCardBindingRequiredForVendor\(/u);
     }
-    for (const file of ["src/app/actions/sales-workspace-actions.ts", "src/app/(app)/layout.tsx", "src/app/(app)/onboarding/page.tsx"]) {
+    for (const file of ["src/app/actions/sales-workspace-actions.ts", "src/app/(app)/layout.tsx", "src/app/(app)/onboarding/page.tsx", "src/app/(app)/dashboard/page.tsx"]) {
       expect(source(file)).toMatch(/isCardBindingRequired\(vendor\)/u);
     }
   });
