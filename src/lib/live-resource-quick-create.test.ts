@@ -9,6 +9,7 @@ import {
   LIVE_QUICK_VIDEO_LIMITS,
   liveQuickVideoFieldErrors,
   isLiveQuickProductFulfillmentType,
+  LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES,
   LIVE_QUICK_PRODUCT_LIMITS,
   parseLiveQuickProductDraft,
 } from "./live-resource-quick-create";
@@ -70,13 +71,40 @@ describe("live quick video field errors", () => {
 });
 
 describe("live quick product draft", () => {
-  const valid = { name: " 原型食物餐盒 ", price: " 1290 ", inventory: "20", fulfillmentType: "physical" };
+  const valid = { name: " 原型食物餐盒 ", price: " 1290 ", inventory: "20", fulfillmentType: "physical", deliveryInstructions: "" };
+  const online = { ...valid, fulfillmentType: "service", deliveryInstructions: " 付款後我會用 Email 寄上課連結 " };
 
   it("parses a trimmed name and whole numbers for a physical product", () => {
     expect(parseLiveQuickProductDraft(valid)).toEqual({
       success: true,
-      data: { name: "原型食物餐盒", priceTwd: 1290, inventory: 20, fulfillmentType: "physical" },
+      data: { name: "原型食物餐盒", priceTwd: 1290, inventory: 20, fulfillmentType: "physical", deliveryInstructions: null },
     });
+  });
+
+  it("parses online content or a service with its trimmed one-line delivery note", () => {
+    expect(parseLiveQuickProductDraft(online)).toEqual({
+      success: true,
+      data: { name: "原型食物餐盒", priceTwd: 1290, inventory: 20, fulfillmentType: "service", deliveryInstructions: "付款後我會用 Email 寄上課連結" },
+    });
+    expect(parseLiveQuickProductDraft({ ...online, deliveryInstructions: "x".repeat(LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions) }).success).toBe(true);
+  });
+
+  it("drops a delivery note sent with a physical product", () => {
+    expect(parseLiveQuickProductDraft({ ...valid, deliveryInstructions: "不該被保留" })).toMatchObject({ success: true, data: { fulfillmentType: "physical", deliveryInstructions: null } });
+  });
+
+  it("makes the merchant choose: an empty type is refused, never defaulted to physical", () => {
+    expect(parseLiveQuickProductDraft({ ...valid, fulfillmentType: "" })).toEqual({ success: false, errors: { fulfillmentType: "請選擇商品類型。" } });
+    expect(parseLiveQuickProductDraft({ ...valid, fulfillmentType: "   " })).toEqual({ success: false, errors: { fulfillmentType: "請選擇商品類型。" } });
+  });
+
+  it.each([
+    [{ deliveryInstructions: "" }, "請填寫付款後要給買家的交付說明。"],
+    [{ deliveryInstructions: "   " }, "請填寫付款後要給買家的交付說明。"],
+    [{ deliveryInstructions: "x".repeat(LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions + 1) }, "交付說明不可超過 4,000 字。"],
+    [{ deliveryInstructions: "第一行\n第二行" }, "交付說明請寫成一行，不可換行；更完整的說明可以之後到完整商品頁補充。"],
+  ])("refuses online content with the delivery note %j", (patch, message) => {
+    expect(parseLiveQuickProductDraft({ ...online, ...patch })).toEqual({ success: false, errors: { deliveryInstructions: message } });
   });
 
   it("uses the product editor's bounds: name length, a positive whole price that fits the cents column, positive stock", () => {
@@ -108,17 +136,19 @@ describe("live quick product draft", () => {
     [{ inventory: "0" }, "inventory", "可售庫存至少為 1，庫存為 0 的商品無法結帳。"],
     [{ inventory: "2.5" }, "inventory", "可售庫存須為整數。"],
     [{ inventory: "2147483648" }, "inventory", "可售庫存不可超過 2,147,483,647。"],
-    [{ fulfillmentType: "digital" }, "fulfillmentType", "這裡只能建立實體商品；數位內容、服務或課程請到完整商品頁設定。"],
-    [{ fulfillmentType: "course" }, "fulfillmentType", "這裡只能建立實體商品；數位內容、服務或課程請到完整商品頁設定。"],
-    [{ fulfillmentType: "" }, "fulfillmentType", "這裡只能建立實體商品；數位內容、服務或課程請到完整商品頁設定。"],
+    [{ fulfillmentType: "digital" }, "fulfillmentType", "商品類型無效；課程或需要付款後連結的數位內容，請到完整商品頁設定。"],
+    [{ fulfillmentType: "course" }, "fulfillmentType", "商品類型無效；課程或需要付款後連結的數位內容，請到完整商品頁設定。"],
+    [{ fulfillmentType: "PHYSICAL" }, "fulfillmentType", "商品類型無效；課程或需要付款後連結的數位內容，請到完整商品頁設定。"],
   ])("refuses %j", (patch, field, message) => {
     const result = parseLiveQuickProductDraft({ ...valid, ...patch });
     expect(result).toEqual({ success: false, errors: { [field]: message } });
   });
 
-  it("only offers types that can be listed without a delivery setup", () => {
+  it("only offers physical and online content or service; the allow-list has no default", () => {
+    expect(LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES).toEqual(["physical", "service"]);
     expect(isLiveQuickProductFulfillmentType("physical")).toBe(true);
-    for (const type of ["digital", "service", "course", "PHYSICAL", undefined, null, 1]) {
+    expect(isLiveQuickProductFulfillmentType("service")).toBe(true);
+    for (const type of ["digital", "course", "PHYSICAL", "", undefined, null, 1]) {
       expect(isLiveQuickProductFulfillmentType(type)).toBe(false);
     }
   });

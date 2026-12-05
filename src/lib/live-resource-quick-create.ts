@@ -126,13 +126,19 @@ export function liveQuickVideoFieldErrors(draft: { title: string; videoUrl: stri
 }
 
 /**
- * Product types the studio's product drawer may create: only types that can be
- * put on sale without a post-purchase delivery setup. Digital content and
- * courses need a delivery URL and services need buyer instructions before
- * they can be listed, so those go to the full product editor.
+ * Product types the studio's product drawer may create, with no default: the
+ * merchant must choose, so a course lecturer's product never silently becomes
+ * a physical one that asks the buyer for a shipping address. "service" is the
+ * drawer's 「線上內容或服務」: it needs only a one-line delivery instruction
+ * (written in the drawer) to be listed and no address at checkout. Digital
+ * content with a delivery URL and courses need more setup, so those go to the
+ * full editor.
  */
-export const LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES = ["physical"] as const;
+export const LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES = ["physical", "service"] as const;
 export type LiveQuickProductFulfillmentType = (typeof LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES)[number];
+
+/** The product editor's name for the delivery row of a service product. */
+export const LIVE_QUICK_SERVICE_DELIVERY_TITLE = "服務交付說明";
 
 export function isLiveQuickProductFulfillmentType(value: unknown): value is LiveQuickProductFulfillmentType {
   return typeof value === "string" && (LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES as readonly string[]).includes(value);
@@ -151,16 +157,20 @@ export const LIVE_QUICK_PRODUCT_LIMITS = {
   priceMax: Math.floor(2_147_483_647 / 100),
   inventoryMin: 1,
   inventoryMax: 2_147_483_647,
+  /** The delivery config's own bound (`src/lib/product-delivery.ts`). */
+  deliveryInstructions: 4_000,
 } as const;
 
 /** Same shape the live pages hand the studio for its product checkboxes. */
 export type LiveQuickProductOption = { id: string; name: string; inventory: number };
-export type LiveQuickProductField = "root" | "name" | "price" | "inventory" | "fulfillmentType";
+export type LiveQuickProductField = "root" | "name" | "price" | "inventory" | "fulfillmentType" | "deliveryInstructions";
 export type LiveQuickProductResult = LiveQuickCreateResult<LiveQuickProductOption, LiveQuickProductField>;
 
-export type LiveQuickProductDraft = { name: string; price: string; inventory: string; fulfillmentType: string };
-export type LiveQuickProductInput = { name: string; priceTwd: number; inventory: number; fulfillmentType: LiveQuickProductFulfillmentType };
+export type LiveQuickProductDraft = { name: string; price: string; inventory: string; fulfillmentType: string; deliveryInstructions: string };
+/** `deliveryInstructions` is only set for a service product and is null for a physical one. */
+export type LiveQuickProductInput = { name: string; priceTwd: number; inventory: number; fulfillmentType: LiveQuickProductFulfillmentType; deliveryInstructions: string | null };
 
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/u;
 const wholeNumberPattern = /^\d+$/u;
 
 function wholeNumber(value: string) {
@@ -195,14 +205,28 @@ export function parseLiveQuickProductDraft(draft: LiveQuickProductDraft):
   else if (inventory < inventoryMin) errors.inventory = "可售庫存至少為 1，庫存為 0 的商品無法結帳。";
   else if (inventory > inventoryMax) errors.inventory = `可售庫存不可超過 ${inventoryMax.toLocaleString("en-US")}。`;
 
-  if (!isLiveQuickProductFulfillmentType(draft.fulfillmentType)) {
-    errors.fulfillmentType = "這裡只能建立實體商品；數位內容、服務或課程請到完整商品頁設定。";
+  const fulfillmentType = draft.fulfillmentType;
+  let deliveryInstructions: string | null = null;
+  if (!isLiveQuickProductFulfillmentType(fulfillmentType)) {
+    errors.fulfillmentType = fulfillmentType.trim()
+      ? "商品類型無效；課程或需要付款後連結的數位內容，請到完整商品頁設定。"
+      : "請選擇商品類型。";
+  } else if (fulfillmentType === "service") {
+    const instructions = draft.deliveryInstructions.trim();
+    if (!instructions) errors.deliveryInstructions = "請填寫付款後要給買家的交付說明。";
+    else if (instructions.length > LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions) {
+      errors.deliveryInstructions = `交付說明不可超過 ${LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions.toLocaleString("en-US")} 字。`;
+    } else if (CONTROL_CHARACTERS.test(instructions)) {
+      errors.deliveryInstructions = "交付說明請寫成一行，不可換行；更完整的說明可以之後到完整商品頁補充。";
+    } else {
+      deliveryInstructions = instructions;
+    }
   }
 
-  if (Object.keys(errors).length > 0 || priceTwd === null || inventory === null || !isLiveQuickProductFulfillmentType(draft.fulfillmentType)) {
+  if (Object.keys(errors).length > 0 || priceTwd === null || inventory === null || !isLiveQuickProductFulfillmentType(fulfillmentType)) {
     return { success: false, errors };
   }
-  return { success: true, data: { name, priceTwd, inventory, fulfillmentType: draft.fulfillmentType } };
+  return { success: true, data: { name, priceTwd, inventory, fulfillmentType, deliveryInstructions } };
 }
 
 /** Puts locally created options first, then the server's, without duplicates. */

@@ -74,7 +74,11 @@ test("a merchant without a listed product creates one in the studio's drawer, it
     const price = drawer.getByLabel("售價（新台幣整數元）");
     const inventory = drawer.getByLabel("可售庫存");
     await expect(name).toBeFocused();
-    await expect(drawer.getByRole("group", { name: "商品類型" })).toContainText("實體商品");
+    // No default type: the merchant must choose between physical and online content or a service.
+    const typeGroup = drawer.getByRole("radiogroup", { name: "商品類型" });
+    await expect(typeGroup).toContainText("實體商品（需收件地址）");
+    await expect(typeGroup).toContainText("線上內容或服務（付款後由你提供，不需收件地址）");
+    await expect(typeGroup.getByRole("radio", { checked: true })).toHaveCount(0);
     const moreSettings = drawer.getByRole("link", { name: /更多設定/u });
     await expect(moreSettings).toHaveAttribute("target", "_blank");
     await expect(moreSettings).toHaveAttribute("href", "/products/new");
@@ -84,6 +88,7 @@ test("a merchant without a listed product creates one in the studio's drawer, it
     await expect(drawer.getByText("請填寫商品名稱。")).toBeVisible();
     await expect(drawer.getByText("請填寫售價。")).toBeVisible();
     await expect(drawer.getByText("請填寫可售庫存。")).toBeVisible();
+    await expect(drawer.getByText("請選擇商品類型。").first()).toBeVisible();
     await expect(name).toHaveAttribute("aria-invalid", "true");
     await expect(name).toBeFocused();
 
@@ -91,6 +96,7 @@ test("a merchant without a listed product creates one in the studio's drawer, it
     await name.fill(productName);
     await price.fill("1290.5");
     await inventory.fill("30");
+    await typeGroup.getByRole("radio", { name: /^實體商品/u }).check();
     await drawer.getByRole("button", { name: "建立並選取" }).click();
     await expect(drawer.getByText("售價須為新台幣整數元，不含小數點、逗號或符號。")).toBeVisible();
     await expect(price).toBeFocused();
@@ -142,6 +148,11 @@ test("a merchant without a listed product creates one in the studio's drawer, it
     await name.fill(secondName);
     await price.fill("390");
     await inventory.fill("12");
+    // Online content or a service needs a one-line delivery note and asks the buyer for no address.
+    await drawer.getByRole("radio", { name: /^線上內容或服務/u }).check();
+    await drawer.getByRole("button", { name: "建立並加入清單" }).click();
+    await expect(drawer.getByText("請填寫付款後要給買家的交付說明。")).toBeVisible();
+    await drawer.getByLabel("付款後的交付說明").fill("付款後我會用電子郵件寄上課連結");
     await drawer.getByRole("button", { name: "建立並加入清單" }).click();
     await expect(drawer).toBeHidden();
     await expect(page.getByText(new RegExp(`已建立商品「${secondName}」並加入清單最前面，沒有自動勾選，目前的置頂（主打）商品不變`, "u"))).toBeVisible();
@@ -150,7 +161,8 @@ test("a merchant without a listed product creates one in the studio's drawer, it
     await expect(secondCheckbox).toBeFocused();
     await expect(productCheckbox).toBeChecked();
     const second = await db.product.findFirstOrThrow({ where: { vendorId: fixture.vendor.id, name: secondName } });
-    expect(second).toMatchObject({ priceCents: 39_000, inventory: 12, isActive: true });
+    expect(second).toMatchObject({ priceCents: 39_000, inventory: 12, isActive: true, fulfillmentType: "service", fulfillmentTypeConfirmed: true, commerceDomain: "merchant" });
+    expect(await db.productDeliveryConfig.count({ where: { vendorId: fixture.vendor.id, productId: second.id, deliveryKind: "service_instructions", status: "active" } })).toBe(1);
 
     // Ticking the second product appends it in selection order. It is listed first, but the
     // pinned product stays the first one ticked (the studio used to bind in list order).
