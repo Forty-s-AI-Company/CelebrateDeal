@@ -115,6 +115,7 @@ describe("describeEmailDeliveryError", () => {
       }
     }
     expect(constants).toContain("sequence_recipient_purchased");
+    expect(constants).toContain("automation_recipient_purchased");
     for (const code of constants) expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
   });
 
