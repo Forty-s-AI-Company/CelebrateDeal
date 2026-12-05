@@ -293,7 +293,7 @@ describe("opening a legacy page", () => {
     await click(button(document.body, "取消"));
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
     expect(mocks.action).toHaveBeenCalledOnce();
-    mocks.action.mockResolvedValueOnce({ status: "success", message: "Funnel 與草稿已刪除。", id: "page1" });
+    mocks.action.mockResolvedValueOnce({ status: "success", message: "一頁式網站與草稿已刪除。", id: "page1" });
     await click(button(container, "刪除一頁式網站"));
     await click(button(document.body, "移除"));
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
@@ -325,7 +325,7 @@ describe("publication chip", () => {
     // Without a management page the delete action lives inside the chip popover.
     const base = workspace();
     const props = { ...(base.props as Record<string, unknown>), managementHref: undefined };
-    mocks.action.mockResolvedValueOnce({ status: "success", message: "Funnel 與草稿已刪除。", id: "page-1" });
+    mocks.action.mockResolvedValueOnce({ status: "success", message: "一頁式網站與草稿已刪除。", id: "page-1" });
     const container = await mount(<LandingPageWorkspace {...(props as React.ComponentProps<typeof LandingPageWorkspace>)} />);
     await click(button(container, "發布狀態：草稿"));
     await click(button(container, "刪除一頁式網站"));

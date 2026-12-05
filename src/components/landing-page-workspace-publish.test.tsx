@@ -201,7 +201,7 @@ describe("publish in the editor", () => {
     mocks.action
       .mockResolvedValueOnce({ status: "success", message: "草稿已儲存。", id: "page-1", revision: 4 })
       .mockResolvedValueOnce(checked)
-      .mockResolvedValueOnce({ status: "success", message: "Funnel 版本 v2 已儲存為發布版本。", id: "page-1", revision: 5, version: 2, publication: { available: true, message: "專案與一頁式網站均已發布，公開頁目前可開啟。", projectHref: "/projects/p1", missing: [] } });
+      .mockResolvedValueOnce({ status: "success", message: "一頁式網站版本 v2 已儲存為發布版本。", id: "page-1", revision: 5, version: 2, publication: { available: true, message: "專案與一頁式網站均已發布，公開頁目前可開啟。", projectHref: "/projects/p1", missing: [] } });
     const container = await mount(workspace({ commerce: { schemaVersion: 1, productId: "product-own", formMode: "single" } }));
     await edit(container);
     await click(button(toolbar(), "發布"));

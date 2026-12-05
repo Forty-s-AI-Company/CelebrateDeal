@@ -1824,7 +1824,7 @@ test("team-funnel browser acceptance covers leader publishing, partner modes, at
     // though production browsers normally block this required field first.
     await partnerPage.locator('input[name="headline"]').evaluate((input) => input.removeAttribute("required"));
     await partnerSaveForm.getByRole("button", { name: "儲存可編輯內容", exact: true }).click();
-    await expect(partnerPage.getByRole("alert").filter({ hasText: "主標題與 CTA 按鈕文字不可留白" })).toBeVisible();
+    await expect(partnerPage.getByRole("alert").filter({ hasText: "主標題與按鈕文字不可留白" })).toBeVisible();
     await partnerPage.getByLabel("主標題").fill("TEST ONLY B 的公開主標題");
     await partnerSaveForm.getByRole("button", { name: "儲存可編輯內容", exact: true }).click();
     await expect(partnerSaveForm.locator('p[role="status"]')).toHaveText("夥伴頁已儲存。");

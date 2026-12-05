@@ -143,7 +143,7 @@ describe("dual publication feedback", () => {
     const result = await landingPageAction(idle, form({ operation: "publish", id: "page-1", revision: "2" }));
     expect(result.status).toBe("success");
     expect(result.revision).toBe(3);
-    expect(result.message).toContain("Funnel 版本 v1 已儲存為發布版本");
+    expect(result.message).toContain("一頁式網站版本 v1 已儲存為發布版本");
     expect(result.message).toContain("專案尚未發布，公開網址目前無法開啟");
     expect(result.publication?.missing[0]?.href).toBe("/billing/payment-methods");
     expect(mocks.publication).toHaveBeenCalledWith("page-1");

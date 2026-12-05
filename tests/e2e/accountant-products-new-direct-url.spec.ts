@@ -184,7 +184,7 @@ test("active accountant is denied products/new before the product form is render
       },
       finalUrl: "/dashboard?error=insufficient_role",
       finalStatus: 200,
-      forbiddenPayload: [".invalid", "新增商品", "建立可綁定到直播間的商品卡與 CTA。"],
+      forbiddenPayload: [".invalid", "新增商品", "建立商品卡、定價與實體／數位／服務／課程交付方式。"],
     });
 
     expect(finalResponse?.status()).toBe(200);
@@ -192,7 +192,7 @@ test("active accountant is denied products/new before the product form is render
     await expect(page.getByRole("heading", { name: "營運總覽" })).toBeVisible();
     await expect(page.getByText("商品點擊", { exact: true }).first()).toBeAttached();
     await expect(page.getByRole("heading", { name: "新增商品", exact: true })).toHaveCount(0);
-    await expect(page.getByText("建立可綁定到直播間的商品卡與 CTA。", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("建立商品卡、定價與實體／數位／服務／課程交付方式。", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "商品", exact: true })).toHaveCount(0);
     await expect(page.locator('a[href="/products"]')).toHaveCount(0);
     await expect(page.locator('a[href="/products/new"]')).toHaveCount(0);

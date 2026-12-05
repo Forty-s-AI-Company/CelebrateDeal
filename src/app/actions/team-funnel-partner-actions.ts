@@ -148,10 +148,10 @@ export async function savePartnerPageAction(
       data[input] = field === "HEADLINE" || field === "CTA_LABEL" ? value(formData, input) : nullableValue(formData, input);
     }
     if (("headline" in data && !data.headline) || ("ctaLabel" in data && !data.ctaLabel)) {
-      return { status: "error", message: "主標題與 CTA 按鈕文字不可留白。" };
+      return { status: "error", message: "主標題與按鈕文字不可留白。" };
     }
     if (typeof data.ctaUrl === "string") {
-      try { new URL(data.ctaUrl); } catch { return { status: "error", message: "CTA 連結必須是有效的完整網址。" }; }
+      try { new URL(data.ctaUrl); } catch { return { status: "error", message: "按鈕連結必須是有效的完整網址。" }; }
     }
 
     // A3-02: validate every product slot before anything is written. A slot
