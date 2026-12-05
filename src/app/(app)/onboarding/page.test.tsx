@@ -210,6 +210,11 @@ describe("/onboarding route", () => {
     // 4 applicable merchant steps done + the unfinished project step.
     expect(html).toContain("4 / 5");
     expect(html).toContain("繼續：建立諮詢服務");
+    // Numbers count applicable steps only: the not-applicable live step has none, and the last number equals the denominator.
+    expect(html).not.toMatch(/步驟 \d+\. 準備第一場可販售直播/u);
+    expect(html).toContain("準備第一場可販售直播");
+    expect(html).toContain("步驟 5. 發布專案「一對一諮詢」");
+    expect(html).not.toContain("步驟 6.");
   });
   it("links back to the questionnaire only while it is unfinished (稍後再填)", async () => {
     expect(renderToStaticMarkup(await OnboardingPage())).toContain('href="/welcome"');

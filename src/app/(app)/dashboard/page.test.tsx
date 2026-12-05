@@ -16,7 +16,13 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 vi.mock("./dashboard-kpis", () => ({ default: () => null }));
-vi.mock("./dashboard-details-client", () => ({ default: () => null }));
+vi.mock("./dashboard-details-client", () => ({ default: () => <div data-test="details" /> }));
+// The async server components are covered in dashboard-onboarding.test.tsx; here only the page's wiring.
+vi.mock("./dashboard-onboarding", () => ({
+  CreateLiveButton: () => <span data-test="create-live">建立直播</span>,
+  DashboardPrimaryAction: (props: { vendorId: string; memberRole: string | null }) => <span data-test="primary" data-vendor={props.vendorId} data-role={props.memberRole} data-href="/forms/new">繼續：啟用報名表單</span>,
+  DashboardOnboardingCard: (props: { when: string }) => <section data-test={"card-" + props.when} />,
+}));
 
 import DashboardPage from "./page";
 
@@ -29,7 +35,7 @@ const vendor = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.dbCalls = 0;
-  mocks.requireVendorContext.mockResolvedValue({ auth: { member: { role: "owner" } }, vendor });
+  mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "owner" } }, vendor });
 });
 
 describe("/dashboard route shell", () => {
@@ -41,11 +47,29 @@ describe("/dashboard route shell", () => {
     expect(html).toContain("營運總覽");
     expect(html).toContain('data-dashboard-region="kpis"');
     expect(html).toContain('data-dashboard-region="details"');
-    expect(html).toContain('href="/lives/new"');
+    expect(html).toContain('data-test="primary"');
+  });
+
+  it("hands the header action and both card slots the tenant-scoped inputs the sidebar uses", async () => {
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    expect(html).toContain('data-test="primary" data-vendor="vendor-dashboard" data-role="owner"');
+    expect(html).toContain("繼續：啟用報名表單");
+  });
+
+  it("puts the unfinished 上線導引 above the key figures and the finished one after the details", async () => {
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    const incomplete = html.indexOf('data-test="card-incomplete"');
+    const kpis = html.indexOf('data-dashboard-region="kpis"');
+    const details = html.indexOf('data-dashboard-region="details"');
+    const complete = html.indexOf('data-test="card-complete"');
+    expect(incomplete).toBeGreaterThan(-1);
+    expect(incomplete).toBeLessThan(kpis);
+    expect(kpis).toBeLessThan(details);
+    expect(details).toBeLessThan(complete);
   });
 
   it("redirects support before creating any dashboard read model", async () => {
-    mocks.requireVendorContext.mockResolvedValue({ auth: { member: { role: "support" } }, vendor });
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "support" } }, vendor });
     mocks.redirect.mockImplementation((path: string) => { throw new Error(`redirect:${path}`); });
 
     await expect(DashboardPage({})).rejects.toThrow("redirect:/support-cases");
@@ -54,10 +78,11 @@ describe("/dashboard route shell", () => {
   });
 
   it("does not expose manager-only action to a viewer", async () => {
-    mocks.requireVendorContext.mockResolvedValue({ auth: { member: { role: "viewer" } }, vendor: { ...vendor, tracking: null } });
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "viewer" } }, vendor: { ...vendor, tracking: null } });
 
     const html = renderToStaticMarkup(await DashboardPage({}));
 
-    expect(html).not.toContain('href="/lives/new"');
+    expect(html).not.toContain('data-test="create-live"');
+    expect(html).not.toContain('data-test="primary"');
   });
 });

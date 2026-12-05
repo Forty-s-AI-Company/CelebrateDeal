@@ -6,9 +6,11 @@ import {
   merchantOnboardingProgress,
   nextOnboardingChecklistItem,
   onboardingChecklistItems,
+  onboardingStepNumbers,
+  PROJECT_TASK_COVERED_BY_MERCHANT_STEP,
   type MerchantOnboardingSignals,
 } from "@/lib/merchant-onboarding";
-import { evaluateProjectOnboarding } from "@/lib/sales-workspace";
+import { CONSULTATION_PROJECT_TASKS, evaluateProjectOnboarding, LIVE_PROJECT_TASKS } from "@/lib/sales-workspace";
 
 const completeSignals: MerchantOnboardingSignals = {
   supportEmailConfigured: true,
@@ -132,16 +134,44 @@ describe("buildOnboardingChecklist (the single 上線任務 list)", () => {
     const checklist = buildOnboardingChecklist(merchantOnboardingProgress(completeSignals), { id: "p 1", name: "春季講座", primaryFlow: "live", progress: projectProgress("live"), cardBindingRequired: true });
     const project = checklist.steps.at(-1)!;
     expect(checklist.totalSteps).toBe(6);
+    // 商品與直播已完成且是商家層步驟，不重複列；商家層報名流程已完成但這個專案還沒有報名表單，才留下這一項。
     expect(project).toMatchObject({ key: "project", title: "發布專案「春季講座」", done: false, href: "/forms/new", actionLabel: "建立報名表單" });
     expect(project.requirements.map((item) => [item.label, item.href, item.done])).toEqual([
-      ["建立商品", "/products/new", true],
       ["建立報名表單", "/forms/new", false],
-      ["設定直播場次", "/lives/new", true],
       ["檢查發布所需付款驗證", "/billing/payment-methods", true],
       ["預覽流程", "/projects/p%201", true],
       ["發布並取得分享連結", "/projects/p%201", false],
     ]);
     expect(checklist.nextStep).toBe(project);
+  });
+
+  it("does not repeat the merchant steps' product, registration form and live inside the project step", () => {
+    // A brand-new merchant: every merchant-level step is open, so none of them may also appear as a project task.
+    const fresh = merchantOnboardingProgress({ ...completeSignals, supportEmailConfigured: false, verifiedVendorPaymentMethodCount: 0, sellableProductCount: 0, activeFormCount: 0, registrationEmailTemplateCount: 0, sellableLiveCount: 0, readyVideoCount: 0 });
+    const checklist = buildOnboardingChecklist(fresh, { id: "p1", name: "P", primaryFlow: "live", progress: projectProgress("live", { hasLinkedProduct: false, hasPricedProduct: false, hasLiveSession: false }), cardBindingRequired: true });
+    const project = checklist.steps.at(-1)!;
+    const projectLabels = project.requirements.map((item) => item.label);
+    for (const label of ["建立商品", "建立報名表單", "設定直播場次"]) expect(projectLabels).not.toContain(label);
+    expect(projectLabels).toEqual(["檢查發布所需付款驗證", "預覽流程", "發布並取得分享連結"]);
+    // The merchant steps still carry those jobs, once each.
+    expect(checklist.steps.find((item) => item.key === "catalog")!.requirements.map((item) => item.label)).toEqual(["可販售商品"]);
+    const labels = checklist.steps.flatMap((item) => item.requirements.map((requirement) => requirement.label));
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  it("maps project task keys to merchant step keys explicitly, and every mapped key is a real task and step", () => {
+    const stepKeys = new Set(merchantOnboardingProgress(completeSignals).steps.map((item) => item.key));
+    const taskKeys = new Set([...LIVE_PROJECT_TASKS, ...CONSULTATION_PROJECT_TASKS].map((task) => task.key));
+    expect(PROJECT_TASK_COVERED_BY_MERCHANT_STEP).toEqual({ project_product: "catalog", project_funnel: "journey", project_live: "launch" });
+    for (const [taskKey, stepKey] of Object.entries(PROJECT_TASK_COVERED_BY_MERCHANT_STEP)) {
+      expect(taskKeys.has(taskKey)).toBe(true);
+      expect(stepKeys.has(stepKey)).toBe(true);
+    }
+  });
+
+  it("keeps consultation-only tasks in the project step", () => {
+    const checklist = buildOnboardingChecklist(merchantOnboardingProgress(completeSignals), { id: "c1", name: "諮詢", primaryFlow: "consultation", progress: projectProgress("consultation"), cardBindingRequired: true });
+    expect(checklist.steps.at(-1)!.requirements.map((item) => item.label)).toEqual(["建立諮詢服務", "設定價格", "設定可預約時間", "建立報名表單", "檢查發布所需付款驗證", "預覽流程", "發布並取得分享連結"]);
   });
 
   it("hides the card-binding requirement while funnel_binding is closed, like the publish gate", () => {
@@ -232,6 +262,47 @@ describe("onboardingChecklistItems (sidebar panel rows)", () => {
     expect(items.map((item) => [item.key, item.title, item.href, item.status === "completed"])).toEqual(checklist.steps.map((item) => [item.key, item.title, item.href, item.done]));
     expect(items.filter((item) => item.status === "completed")).toHaveLength(checklist.completedSteps);
     expect(nextOnboardingChecklistItem(items)?.key ?? null).toBe(checklist.nextStep?.key ?? null);
+  });
+});
+
+describe("one count in every view", () => {
+  const project = (flow: "live" | "consultation") => ({
+    id: "p1", name: "P", primaryFlow: flow, cardBindingRequired: true,
+    progress: evaluateProjectOnboarding(flow, {
+      exists: true, hasLinkedProduct: true, hasPricedProduct: true, hasFunnelTemplate: false, hasLiveSession: true,
+      hasConsultationService: false, hasAvailability: false, hasPaymentMethod: true, hasPreviewableFlow: true, isPublished: false,
+    }, []),
+  });
+
+  it.each([
+    ["no project", null, completeSignals],
+    ["live project", project("live"), { ...completeSignals, activeFormCount: 0 }],
+    ["consultation project", project("consultation"), { ...completeSignals, sellableLiveCount: 0, readyVideoCount: 0 }],
+    ["payment not needed", project("live"), { ...completeSignals, platformPaymentRequired: false }],
+  ] as const)("numbers the applicable steps 1..total and agrees with the compact views: %s", (_name, selected, signals) => {
+    const checklist = buildOnboardingChecklist(merchantOnboardingProgress(signals), selected);
+    const numbers = onboardingStepNumbers(checklist.steps);
+    const shown = numbers.filter((value): value is number => value !== null);
+    // /onboarding: the visible numbers run 1..N and N is the denominator of "x / N".
+    expect(shown).toEqual(Array.from({ length: checklist.totalSteps }, (_, index) => index + 1));
+    checklist.steps.forEach((item, index) => expect(numbers[index] === null).toBe(Boolean(item.notApplicable)));
+    // Sidebar panel and dashboard card use the same rows, so the same x and N.
+    const items = onboardingChecklistItems(checklist);
+    expect(items).toHaveLength(checklist.totalSteps);
+    expect(items.filter((item) => item.status === "completed")).toHaveLength(checklist.completedSteps);
+  });
+
+  it("does not number the sellable-live step of a consultation project", () => {
+    const checklist = buildOnboardingChecklist(merchantOnboardingProgress(completeSignals), project("consultation"));
+    const numbers = onboardingStepNumbers(checklist.steps);
+    expect(checklist.steps.map((item) => item.key)).toEqual(["profile", "payment", "catalog", "journey", "launch", "project"]);
+    expect(numbers).toEqual([1, 2, 3, 4, null, 5]);
+    expect(checklist.totalSteps).toBe(5);
+  });
+
+  it("gives the public guide exactly the merchant steps that every signed-in view starts with", () => {
+    const checklist = buildOnboardingChecklist(merchantOnboardingProgress(completeSignals), project("live"));
+    expect(merchantOnboardingOutline().map((item) => item.key)).toEqual(checklist.steps.slice(0, -1).map((item) => item.key));
   });
 });
 

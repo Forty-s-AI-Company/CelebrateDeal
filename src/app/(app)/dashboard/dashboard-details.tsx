@@ -1,12 +1,10 @@
-import { dashboardChecklistForRole, isDashboardManagerRole } from "@/lib/dashboard-checklist";
+import { isDashboardManagerRole } from "@/lib/dashboard-checklist";
 import { getDb } from "@/lib/db";
 import {
   createDashboardMeasurement,
   readDashboardLiveSubmissionCounts,
   type DashboardMeasurementSnapshot,
 } from "@/lib/dashboard-read-model";
-import { findSelectedOnboardingProject, loadOnboardingChecklist } from "@/lib/merchant-onboarding-data";
-import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
 
 function getDateDaysAgo(days: number) {
   return new Date(Date.now() - 1000 * 60 * 60 * 24 * days);
@@ -22,11 +20,7 @@ async function applyDashboardDetailsDiagnosticDelay(delayMs: number) {
 
 export type DashboardDetailsProps = {
   vendorId: string;
-  /** Selects the member's current project for the onboarding summary. */
-  userId: string;
   memberRole: string | null;
-  supportEmailConfigured: boolean;
-  trackingConfigured: boolean;
   diagnosticDelayMs?: number;
 };
 
@@ -37,7 +31,6 @@ export type DashboardDetailsData = {
   upcomingLives: Array<{ id: string; title: string; scheduledAt: Date }>;
   affiliates: Array<{ code: string; name: string; _count: { clicks: number } }>;
   usageLimit: { creditsUsed: number; creditsLimit: number; billingPlan: { name: string } | null } | null;
-  checklist: ReturnType<typeof dashboardChecklistForRole>;
   isManager: boolean;
 };
 
@@ -48,10 +41,7 @@ export type DashboardDetailsLoadResult = {
 
 export async function loadDashboardDetails({
   vendorId,
-  userId,
   memberRole,
-  supportEmailConfigured,
-  trackingConfigured,
   diagnosticDelayMs,
 }: DashboardDetailsProps): Promise<DashboardDetailsLoadResult> {
   const db = getDb();
@@ -77,7 +67,7 @@ export async function loadDashboardDetails({
       })),
     ]);
     const isManager = isDashboardManagerRole(memberRole);
-    const [recentLiveSubmissionCounts, affiliates, usageLimit, onboarding] = await Promise.all([
+    const [recentLiveSubmissionCounts, affiliates, usageLimit] = await Promise.all([
       measurement.measure(
         "recent-live-submission.grouped-count",
         () => readDashboardLiveSubmissionCounts(db, vendorId, recentLives.map((live) => live.id)),
@@ -91,17 +81,7 @@ export async function loadDashboardDetails({
         where: { vendorId },
         select: { creditsUsed: true, creditsLimit: true, billingPlan: { select: { name: true } } },
       })),
-      // The same loader as /onboarding and the sidebar panel; only managers see setup steps.
-      isManager ? measurement.measure("onboarding-checklist.load", async () => {
-        const [cardBindingRequired, selectedProject] = await Promise.all([
-          // While funnel_binding is closed no card can be bound, so the payment step does not apply (F-002).
-          isCardBindingRequiredForVendor(db, vendorId),
-          findSelectedOnboardingProject(db, vendorId, userId),
-        ]);
-        return loadOnboardingChecklist(db, { vendorId, supportEmailConfigured, trackingConfigured, cardBindingRequired, selectedProject, now });
-      }) : Promise.resolve(null),
     ]);
-    const checklist = dashboardChecklistForRole(onboarding, memberRole);
     return {
       measurement: measurement.snapshot(),
       data: {
@@ -111,7 +91,6 @@ export async function loadDashboardDetails({
         upcomingLives,
         affiliates,
         usageLimit,
-        checklist,
         isManager,
       },
     };

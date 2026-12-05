@@ -6,6 +6,7 @@ import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { isCardBindingRequired } from "@/lib/feature-gates";
 import { getDb } from "@/lib/db";
+import { onboardingStepNumbers } from "@/lib/merchant-onboarding";
 import { getOnboardingChecklist, trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
 
 /** The complete 上線任務 list; the sidebar panel and the dashboard show the same steps. */
@@ -24,6 +25,8 @@ export default async function OnboardingPage() {
   // 「稍後再填」leaves the questionnaire unfinished; /welcome only opens while it is.
   const preference = await getDb().userOnboardingPreference.findUnique({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, select: { questionnaireDoneAt: true } });
   const questionnairePending = !preference?.questionnaireDoneAt;
+  // Numbers count applicable steps only, so the last number equals the "x / total" denominator.
+  const stepNumbers = onboardingStepNumbers(progress.steps);
 
   return (
     <>
@@ -78,7 +81,7 @@ export default async function OnboardingPage() {
               )}
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-semibold text-slate-950">步驟 {index + 1}. {step.title}</h2>
+                  <h2 className="font-semibold text-slate-950">{stepNumbers[index] ? `步驟 ${stepNumbers[index]}. ` : ""}{step.title}</h2>
                   <Badge tone={step.done ? "green" : step.notApplicable ? "gray" : step.deferred ? "orange" : "gray"}>
                     {step.done ? "已完成" : step.notApplicable ?? (step.deferred ? "外部驗證，可稍後" : "待完成")}
                   </Badge>

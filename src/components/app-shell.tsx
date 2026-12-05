@@ -48,7 +48,7 @@ export function AppShell({
   projects = [],
   selectedProjectId = null,
   onboardingTasks = [],
-  taskPanelCollapsed = true,
+  taskPanelCollapsed = false,
   selectProject,
   persistTaskPanelCollapsed,
 }: {

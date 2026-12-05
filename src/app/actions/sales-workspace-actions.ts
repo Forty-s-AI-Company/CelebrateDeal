@@ -24,7 +24,7 @@ export async function saveOnboardingAnswerAction(answers: SalesWorkspaceQuestion
   const parsed = parseSalesWorkspaceQuestionnaire(answers);
   await getDb().userOnboardingPreference.upsert({
     where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } },
-    create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: true, questionnaireAnswers: parsed, questionnaireStep: nextQuestionnaireStep(parsed) },
+    create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: false, questionnaireAnswers: parsed, questionnaireStep: nextQuestionnaireStep(parsed) },
     update: { questionnaireAnswers: parsed, questionnaireStep: nextQuestionnaireStep(parsed) },
   });
 }
@@ -44,7 +44,7 @@ async function ensureDefaultSalesProject(tx: WorkspaceTx, input: { userId: strin
   // Inside the lock, so two first-time calls cannot both try to insert the preference row.
   await tx.userOnboardingPreference.upsert({
     where: { userId_vendorId: { userId, vendorId } },
-    create: { userId, vendorId, taskPanelCollapsed: true },
+    create: { userId, vendorId, taskPanelCollapsed: false },
     update: {},
   });
   await tx.onboardingTaskState.createMany({ data: WORKSPACE_ONBOARDING_TASKS.map((task) => ({ vendorId, scopeKey: "workspace", taskKey: task.key, status: "not_started" })), skipDuplicates: true });
@@ -54,7 +54,7 @@ async function ensureDefaultSalesProject(tx: WorkspaceTx, input: { userId: strin
   const project = await tx.salesProject.create({ data: { vendorId, name: mode === "consulting" ? "我的諮詢專案" : "我的第一個銷售專案", slug: "first-sales-project", mode, primaryFlow: flow, onboardingEnabled: true } });
   await tx.userOnboardingPreference.upsert({
     where: { userId_vendorId: { userId, vendorId } },
-    create: { userId, vendorId, taskPanelCollapsed: true, selectedProjectId: project.id },
+    create: { userId, vendorId, taskPanelCollapsed: false, selectedProjectId: project.id },
     update: { selectedProjectId: project.id },
   });
   await tx.onboardingTaskState.createMany({ data: projectOnboardingTasks(flow).map((task) => ({ vendorId, projectId: project.id, scopeKey: project.id, taskKey: task.key, status: "not_started" })), skipDuplicates: true });
@@ -98,7 +98,7 @@ export async function selectSalesProjectAction(projectId: string | null) {
     const exists = await getDb().salesProject.count({ where: { id: projectId, vendorId: vendor.id, status: { not: "archived" } } });
     if (exists !== 1) throw new Error("project_not_found");
   }
-  await getDb().userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: true, selectedProjectId: projectId }, update: { selectedProjectId: projectId } });
+  await getDb().userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: false, selectedProjectId: projectId }, update: { selectedProjectId: projectId } });
   revalidatePath("/", "layout");
 }
 
@@ -118,7 +118,7 @@ export async function createSalesProjectAction(formData: FormData) {
   });
   const project = await getDb().$transaction(async (tx) => {
     const created = await tx.salesProject.create({ data: { ...parsed, vendorId: vendor.id } });
-    await tx.userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: true, selectedProjectId: created.id }, update: { selectedProjectId: created.id } });
+    await tx.userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: false, selectedProjectId: created.id }, update: { selectedProjectId: created.id } });
     if (parsed.onboardingEnabled) await tx.onboardingTaskState.createMany({ data: projectOnboardingTasks(parsed.primaryFlow).map((task) => ({ vendorId: vendor.id, projectId: created.id, scopeKey: created.id, taskKey: task.key, status: "not_started" })) });
     return created;
   });
@@ -174,6 +174,6 @@ export async function controlOnboardingGuideAction(control: "hide" | "remind" | 
     : control === "remind" ? { taskPanelHiddenUntil: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) }
       : control === "stop" ? { guideDismissedAt: now, taskPanelCollapsed: true }
         : { guideDismissedAt: null, taskPanelHiddenUntil: null, taskPanelCollapsed: false };
-  await getDb().userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: true, ...data }, update: data });
+  await getDb().userOnboardingPreference.upsert({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, create: { userId: auth.user.id, vendorId: vendor.id, taskPanelCollapsed: false, ...data }, update: data });
   revalidatePath("/", "layout");
 }
