@@ -1,0 +1,130 @@
+import type { Prisma } from "@prisma/client";
+import { revealCommerceOrderPii } from "@/lib/commerce-order-pii";
+import { csvStreamResponse, csvTaipeiDateTime, plainTextExportResponse } from "@/lib/csv-export";
+import { getDb } from "@/lib/db";
+import { buildOrderListWhere, ORDER_STATUS_LABELS, parseOrderListFilters } from "@/lib/order-list-filters";
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
+import { OVERSOLD_MERCHANT_PRESENTATION, oversoldOrderSelect, oversoldOrderView } from "@/lib/oversold-payment-state";
+import {
+  authorizePersonalDataExport,
+  createdAtDescAfter,
+  exportCreatedAtWhere,
+  exportNotFoundResponse,
+  keysetBatches,
+  parseExportDateRange,
+  PERSONAL_DATA_EXPORT_MAX_ROWS,
+  tooManyRowsResponse,
+  writePersonalDataExportAudit,
+} from "@/lib/personal-data-export";
+
+const ORDER_EXPORT_HEADER = ["訂單編號", "下單時間（台灣時間）", "商品", "訂單金額", "幣別", "付款狀態", "顧客姓名", "顧客 Email"] as const;
+/** Decrypting buyer envelopes costs more than a plain read, so pages are smaller. */
+const ORDER_EXPORT_BATCH_SIZE = 200;
+
+/**
+ * WO-D1: the order list as CSV, with the same filters as `/orders` plus an
+ * optional date range. Amounts are the stored order totals; buyer name and
+ * e-mail come from the order's tenant-bound encrypted envelope (masked values
+ * if it cannot be opened). No payment method, card or transaction details.
+ * Gate and limits: src/lib/personal-data-export.ts.
+ */
+export async function GET(request: Request) {
+  const authorized = await authorizePersonalDataExport(request, "/orders");
+  if (!authorized.ok) return authorized.response;
+  const { actor } = authorized;
+  const vendorId = actor.vendorId;
+
+  const searchParams = new URL(request.url).searchParams;
+  const dates = parseExportDateRange(searchParams);
+  if (!dates.ok) return plainTextExportResponse(400, dates.message);
+  const filters = parseOrderListFilters({
+    status: searchParams.get("status"),
+    q: searchParams.get("q"),
+    productId: searchParams.get("productId"),
+  });
+  const rawProductId = searchParams.get("productId")?.trim();
+  if (rawProductId && !filters.productId) return exportNotFoundResponse("找不到這個商品。");
+
+  const db = getDb();
+  if (filters.productId) {
+    const product = await db.product.findFirst({ where: { id: filters.productId, vendorId }, select: { id: true } });
+    if (!product) return exportNotFoundResponse("找不到這個商品。");
+  }
+
+  const asOf = new Date();
+  const where: Prisma.CommerceOrderWhereInput = {
+    ...(await buildOrderListWhere(db, vendorId, filters)),
+    createdAt: exportCreatedAtWhere(dates.range, asOf),
+  };
+
+  const rowCount = await db.commerceOrder.count({ where, take: PERSONAL_DATA_EXPORT_MAX_ROWS + 1 });
+  if (rowCount > PERSONAL_DATA_EXPORT_MAX_ROWS) {
+    return tooManyRowsResponse("請選擇較短的日期區間，或依付款狀態、商品篩選後分批下載。");
+  }
+
+  await writePersonalDataExportAudit({
+    actor,
+    action: "download_orders_csv",
+    targetType: "CommerceOrderExport",
+    rowCount,
+    filters: {
+      status: filters.status,
+      // Order-number search text is not recorded, only whether one was used.
+      hasOrderNumberSearch: Boolean(filters.search),
+      productId: filters.productId || null,
+      from: dates.range.from,
+      to: dates.range.to,
+    },
+  });
+
+  const batches = keysetBatches(
+    (after, take) => db.commerceOrder.findMany({
+      where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take,
+      select: {
+        id: true,
+        vendorId: true,
+        createdAt: true,
+        orderNumber: true,
+        status: true,
+        currency: true,
+        totalAmountCents: true,
+        primaryPaymentTransactionId: true,
+        buyerEncryptedEnvelope: true,
+        buyerMaskedName: true,
+        buyerMaskedEmail: true,
+        items: { where: { vendorId }, orderBy: { lineIndex: "asc" }, select: { productName: true, quantity: true } },
+        ...oversoldOrderSelect(vendorId),
+      },
+    }),
+    async (page) => {
+      const closedAtProvider = await oversoldPaymentsClosedAtProvider(db, page);
+      return page.map((order) => {
+        let buyerName = order.buyerMaskedName;
+        let buyerEmail = order.buyerMaskedEmail;
+        try {
+          const pii = revealCommerceOrderPii({ buyerEncrypted: order.buyerEncryptedEnvelope, shippingEncrypted: null }, { vendorId, orderId: order.id });
+          buyerName = pii.buyer.name;
+          buyerEmail = pii.buyer.email;
+        } catch {
+          // Fail closed to the stored masks, as the order detail page does.
+        }
+        const oversold = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
+        return [
+          order.orderNumber,
+          csvTaipeiDateTime(order.createdAt),
+          order.items.map((item) => `${item.productName} × ${item.quantity}`).join("、"),
+          order.totalAmountCents / 100,
+          order.currency,
+          oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold.state].label : ORDER_STATUS_LABELS[order.status],
+          buyerName,
+          buyerEmail,
+        ];
+      });
+    },
+    { batchSize: ORDER_EXPORT_BATCH_SIZE, maxRows: rowCount },
+  );
+
+  return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches });
+}
