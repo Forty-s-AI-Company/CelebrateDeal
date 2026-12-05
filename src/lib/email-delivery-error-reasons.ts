@@ -3,6 +3,7 @@ import {
   EMAIL_DAILY_LIMIT_SKIPPED_CODE,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
+  underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
 
 /**
@@ -47,6 +48,8 @@ const REASONS: Readonly<Record<string, Reason>> = {
   session_changed: neutral("學員已改報其他場次，舊提醒不會寄送。"),
   sequence_superseded: neutral("這封追銷序列信不會寄送：可能排隊太久（建立超過 6 小時未寄出）、追銷序列功能已關閉、序列已暫停或刪除、這一封或它的模板已修改、收件者已停止接收序列，或收件者報名後已購買（序列開啟「買了就停」）。"),
   sequence_recipient_purchased: neutral("收件者報名後已在你這裡買了商品，這條序列開啟了「買了就停」，所以這封和剩下的追銷序列信都不會寄送。"),
+  // B5 (#781) writes it when a delayed automation step stops on purchase; same wording as B5.
+  automation_recipient_purchased: neutral("收件者報名後已在你這裡買了商品，這條自動化規則設定了「購買即停止」，所以這封和之後的延遲步驟都不會寄送。"),
   automation_step_superseded: neutral("這封自動化延遲信不會寄送：排隊太久（建立超過 6 小時未寄出），或自動化延遲步驟功能已關閉。"),
   [EMAIL_DAILY_LIMIT_SKIPPED_CODE]: {
     text: "因每日上限未寄出：今天的寄信量已達上限，這封提醒過了時間就沒有意義，所以不會補寄。",
@@ -70,14 +73,19 @@ function reasonFor(code: string): Reason {
   return Object.hasOwn(REASONS, code) ? REASONS[code]! : error(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
 }
 
-/** The merchant-facing reason for a delivery's last error code; null when there is none. */
+/**
+ * The merchant-facing reason for a delivery's last error code; null when there
+ * is none. A released delayed-step e-mail (review R-m1) shows only the failure
+ * it carries after its release marker, and nothing while it has none.
+ */
 export function describeEmailDeliveryReason(code: string | null | undefined): EmailDeliveryReason | null {
   if (!code) return null;
   if (isDailyLimitDeferredCode(code)) {
-    const previous = failureBeforeDailyLimitDeferral(code);
+    const previous = underlyingDeliveryErrorCode(failureBeforeDailyLimitDeferral(code));
     return { text: DEFERRAL_TEXT, tone: "info", ...(previous ? { earlier: reasonFor(previous) } : {}) };
   }
-  return reasonFor(code);
+  const failure = underlyingDeliveryErrorCode(code);
+  return failure ? reasonFor(failure) : null;
 }
 
 /** The reason as one sentence (kept for callers that only need the text). */

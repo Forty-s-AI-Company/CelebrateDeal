@@ -151,6 +151,15 @@ describe("email delivery merchant operations", () => {
     expect(canManuallyRequeueEmailDelivery("sent", null)).toBe(false);
   });
 
+  it("never requeues mail the daily limit deferred; reads the failure behind a release marker (WO-B10 review R-m2)", () => {
+    expect(canManuallyRequeueEmailDelivery("failed", "daily_limit_deferred:network")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("queued", "daily_limit_deferred")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_deferred:network")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("failed", "daily_limit_released:1765036800000:network")).toBe(true);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_released:1765036800000:network")).toBe(true);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_released:1765036800000:provider_rejected")).toBe(false);
+  });
+
   it("requeues only tenant-owned durable state with CAS, audit and a preserved provider identity", async () => {
     const now = new Date("2026-08-10T01:00:00.000Z");
     const tx = {

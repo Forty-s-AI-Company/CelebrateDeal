@@ -65,6 +65,8 @@ import {
 import {
   dailyLimitClass,
   dailyLimitDeferredCode,
+  dailyLimitReleasedCode,
+  dailyLimitReleaseTime,
   dailyLimitThreshold,
   dailyUsageWhere,
   EMAIL_DAILY_LIMIT_BACKLOG_BATCH,
@@ -78,8 +80,9 @@ import {
   EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS,
   emailDailyLimitPolicy,
   emailDeliveryBatchLimit,
-  isDailyLimitDeferredCode,
+  parseDailyLimitReleasedCode,
   taipeiDayWindow,
+  underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
 
 const DELIVERY_LEASE_MS = 10 * 60 * 1_000;
@@ -1877,10 +1880,31 @@ async function finalizeSuperseded(delivery: ClaimedDelivery, errorCode = "config
   return result.count === 1 ? { status: "superseded" as const } : { status: "claimed_elsewhere" as const };
 }
 
-type DeliveryClaimCandidate = Pick<ClaimedDelivery, "id" | "vendorId" | "attemptCount"> & { status: string; updatedAt: Date };
+type DeliveryClaimCandidate = Pick<ClaimedDelivery, "id" | "vendorId" | "attemptCount" | "trigger"> & {
+  status: string;
+  updatedAt: Date;
+  lastErrorCode: string | null;
+  nextAttemptAt: Date | null;
+};
 
-/** Compare-and-set lease of one row: only the reader of this exact version wins it. */
+const DELAYED_STEP_TRIGGER_SET: ReadonlySet<string> = new Set(DELAYED_STEP_EMAIL_TRIGGERS);
+
+/**
+ * When a sequence or delayed automation e-mail the daily limit held was
+ * released: its send-time "older than 6 hours" check counts from then, not
+ * from its creation (review M1, R-m1). Null for any other delivery.
+ */
+function delayedStepReleaseTime(delivery: { trigger: string; lastErrorCode: string | null; nextAttemptAt: Date | null }) {
+  return DELAYED_STEP_TRIGGER_SET.has(delivery.trigger) ? dailyLimitReleaseTime(delivery.lastErrorCode, delivery.nextAttemptAt) : null;
+}
+
+/**
+ * Compare-and-set lease of one row: only the reader of this exact version wins
+ * it. The claim clears the last error, except that a released delayed-step
+ * e-mail keeps its release time (dailyLimitReleasedCode) for later attempts.
+ */
 function claimDeliveryArgs(candidate: DeliveryClaimCandidate, now: Date) {
+  const releasedAt = delayedStepReleaseTime(candidate);
   return {
     where: {
       id: candidate.id,
@@ -1893,7 +1917,7 @@ function claimDeliveryArgs(candidate: DeliveryClaimCandidate, now: Date) {
       attemptCount: { increment: 1 },
       nextAttemptAt: null,
       claimedAt: now,
-      lastErrorCode: null,
+      lastErrorCode: releasedAt ? dailyLimitReleasedCode(releasedAt) : null,
     },
   } satisfies Prisma.EmailDeliveryUpdateManyArgs;
 }
@@ -1917,7 +1941,7 @@ type DailyLimitHold = { outcome: "deferred" | "skipped"; rows: number; used: num
  *   reminders: the log says the limit stopped it, not that it was replaced.
  */
 async function claimWithinDailyLimit(
-  candidate: DeliveryClaimCandidate & { trigger: string; lastErrorCode: string | null },
+  candidate: DeliveryClaimCandidate,
   limit: number,
 ): Promise<"claimed" | "claimed_elsewhere" | DailyLimitHold> {
   const kind = dailyLimitClass(candidate.trigger);
@@ -2026,10 +2050,7 @@ export async function releaseDailyLimitDeferrals(now = new Date(), policy = emai
  * limit is audited (with the reason the row had already failed with, review
  * m4) and returned as the dispatch result.
  */
-async function claimForDispatch(
-  candidate: DeliveryClaimCandidate & { trigger: string; lastErrorCode: string | null },
-  actorLabel: string,
-) {
+async function claimForDispatch(candidate: DeliveryClaimCandidate, actorLabel: string) {
   const policy = emailDailyLimitPolicy();
   const claim = policy.enforced && dailyLimitClass(candidate.trigger) !== "transactional"
     ? await claimWithinDailyLimit(candidate, policy.limit)
@@ -2039,7 +2060,7 @@ async function claimForDispatch(
   if (claim === "claimed") return claim;
   if (claim === "claimed_elsewhere") return { status: claim };
   const status = claim.outcome === "deferred" ? EMAIL_DAILY_LIMIT_DEFERRED_STATUS : EMAIL_DAILY_LIMIT_SKIPPED_STATUS;
-  const previousErrorCode = candidate.lastErrorCode && !isDailyLimitDeferredCode(candidate.lastErrorCode) ? candidate.lastErrorCode : null;
+  const previousErrorCode = underlyingDeliveryErrorCode(candidate.lastErrorCode);
   await writeDeliveryAuditSafely({
     vendorId: candidate.vendorId,
     actorLabel,
@@ -2075,8 +2096,9 @@ export async function dispatchEmailDelivery(deliveryId: string, actorLabel = "jo
   const delivery: ClaimedDelivery = { ...candidate, attemptCount };
   // A sequence or delayed automation step e-mail the limit held is as old as
   // its release, not its creation: otherwise the 6-hour staleness rule of its
-  // send-time check would drop every deferred one (review M1).
-  const releasedAt = isDailyLimitDeferredCode(candidate.lastErrorCode) ? candidate.nextAttemptAt : null;
+  // send-time check would drop every deferred one (review M1), also on a retry
+  // after the claim cleared the deferral marker (review R-m1).
+  const releasedAt = delayedStepReleaseTime(candidate);
   const snapshotDelivery: ClaimedDelivery = releasedAt && releasedAt > delivery.createdAt
     ? { ...delivery, createdAt: releasedAt }
     : delivery;
@@ -2140,7 +2162,8 @@ export async function dispatchEmailDelivery(deliveryId: string, actorLabel = "jo
         failedAt: new Date(),
         claimedAt: null,
         nextAttemptAt: exhausted ? null : nextAttemptDate(attemptCount),
-        lastErrorCode: failure.code,
+        // Review R-m1: the retry keeps measuring the 6-hour rule from the release.
+        lastErrorCode: releasedAt ? dailyLimitReleasedCode(releasedAt, failure.code) : failure.code,
       },
     });
     if (finalized.count !== 1) return { status: "claimed_elsewhere" as const };
@@ -2200,6 +2223,11 @@ export function supersededCodeForTrigger(trigger: string) {
   return "config_superseded";
 }
 
+function staleLeaseCode(previous: string | null) {
+  const released = parseDailyLimitReleasedCode(previous);
+  return released ? dailyLimitReleasedCode(released.releasedAt, "stale_delivery_lease") : "stale_delivery_lease";
+}
+
 async function recoverStaleLeases(
   db: ReturnType<typeof getDb>,
   now: Date,
@@ -2226,7 +2254,8 @@ async function recoverStaleLeases(
         status: exhausted ? "exhausted" : "failed",
         claimedAt: null,
         nextAttemptAt: exhausted ? null : now,
-        lastErrorCode: "stale_delivery_lease",
+        // Review R-m1: a released delayed-step e-mail keeps its release time.
+        lastErrorCode: staleLeaseCode(delivery.lastErrorCode),
       },
     });
     results.push({ deliveryId: delivery.id, status: recovered.count === 1 ? (exhausted ? "exhausted" : "recovered") : "claimed_elsewhere" });
@@ -2292,8 +2321,9 @@ async function dueDeliveryPage(
  *
  * Review m1: an error dispatching one row (a lock or transaction timeout, a
  * deadlock) is reported and recorded as `dispatch_error`; the round goes on.
- * The claim transaction rolled back, so the row stays queued or failed and is
- * tried again in a later round.
+ * An error inside the claim transaction rolls it back, so the row stays queued
+ * or failed and is tried again in a later round. An error after the claim
+ * leaves the row `sending` until stale-lease recovery returns it to `failed`.
  */
 async function dispatchDueBatch(
   db: ReturnType<typeof getDb>,

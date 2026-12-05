@@ -15,6 +15,7 @@ vi.mock("@/lib/delayed-step-runs", async (importOriginal) => ({
 }));
 
 import { getDb } from "@/lib/db";
+import { TransactionalEmailError } from "@/lib/email";
 import { countPendingSequenceEmails } from "@/lib/delayed-step-runs";
 import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { PERSONAL_WATCH_LINK_LABEL, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
@@ -617,5 +618,109 @@ describe("per-vendor daily e-mail limit (WO-B10)", () => {
       expect(rows.every((row) => row.status === "sent")).toBe(true);
     }
     expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_sent" } })).toBe(enforced ? 3 : 6);
+  });
+});
+
+describe("released daily-limit mail after the claim (WO-B10 review R-m1, R-m2)", () => {
+  const SIX_HOURS_MS = 6 * 60 * 60_000;
+  /** Stands in for the real 6-hour rule of the sequence e-mail send-time check. */
+  function sixHourRule() {
+    sequenceSnapshot.check.mockImplementation(async (delivery: { createdAt: Date }, now: Date) => delivery.createdAt.getTime() > now.getTime() - SIX_HOURS_MS);
+  }
+
+  /** A sequence e-mail created 10 hours ago, deferred by the limit and released a minute ago. */
+  async function releasedSequenceEmail(vendor: { id: string; name: string }, prefix: string, previous: string | null = null) {
+    const [id] = await queueAs("sequence_email", vendor, prefix, 1);
+    const releasedAt = new Date(Date.now() - 60_000);
+    await getDb().emailDelivery.update({
+      where: { id: id! },
+      data: {
+        createdAt: new Date(Date.now() - 10 * 60 * 60_000),
+        nextAttemptAt: releasedAt,
+        lastErrorCode: previous ? `${EMAIL_DAILY_LIMIT_DEFERRED_CODE}:${previous}` : EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+        ...(previous ? { status: "failed", attemptCount: 1 } : {}),
+      },
+    });
+    return { id: id!, releasedAt };
+  }
+
+  it("keeps measuring the 6-hour rule from the release after a transient failure, and sends the retry", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-retry");
+    let codeWhileSending: string | null | undefined;
+    provider.send.mockImplementationOnce(async () => {
+      codeWhileSending = (await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).lastErrorCode;
+      throw new TransactionalEmailError("network");
+    });
+
+    expect(await dispatchEmailDelivery(id)).toMatchObject({ status: "failed", errorCode: "network" });
+    // The claim cleared the deferral marker but kept the release time.
+    expect(codeWhileSending).toBe(`daily_limit_released:${releasedAt.getTime()}`);
+    const failed = await getDb().emailDelivery.findUniqueOrThrow({ where: { id } });
+    expect(failed).toMatchObject({ status: "failed", attemptCount: 1, lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:network` });
+    // The merchant sees the plain failure, and may requeue it.
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: id, status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.items[0]).toMatchObject({ id, canRetry: true });
+
+    await getDb().emailDelivery.update({ where: { id }, data: { nextAttemptAt: new Date() } });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: "sent", attemptCount: 2, lastErrorCode: null });
+    // The failed call and the retry, with the same provider idempotency key.
+    expect(sentFor([id])).toHaveLength(2);
+  });
+
+  it("keeps the release time when a crashed send's lease is recovered", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-stale");
+    // As the claim leaves it, then the process stopped mid-send.
+    await getDb().emailDelivery.update({
+      where: { id },
+      data: { status: "sending", attemptCount: 1, nextAttemptAt: null, claimedAt: new Date(Date.now() - 11 * 60_000), lastErrorCode: `daily_limit_released:${releasedAt.getTime()}` },
+    });
+    // A round of one: it only recovers the lease.
+    expect(await processDueSequenceEmailDeliveries({ limit: 1 })).toEqual([{ deliveryId: id, status: "recovered" }]);
+    const row = await getDb().emailDelivery.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({ status: "failed", lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:stale_delivery_lease` });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(sentFor([id])).toHaveLength(1);
+  });
+
+  it("refuses to requeue deferred mail, on the server too (review R-m2)", async () => {
+    const vendor = await createVendor();
+    const [id] = await queueAs("sequence_email", vendor, "deferred-requeue", 1);
+    const resumeAt = new Date(Date.now() + 60 * 60_000);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "failed", attemptCount: 1, nextAttemptAt: resumeAt, lastErrorCode: "daily_limit_deferred:network" } });
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: id!, status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.items[0]).toMatchObject({ id, canRetry: false });
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: id!, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "ineligible" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: id! } })).toMatchObject({
+      status: "failed",
+      attemptCount: 1,
+      nextAttemptAt: resumeAt,
+      lastErrorCode: "daily_limit_deferred:network",
+      manualRetryCount: 0,
+    });
+  });
+
+  it("requeues a released e-mail that failed again without replacing it as too old", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-requeue");
+    await getDb().emailDelivery.update({
+      where: { id },
+      data: { status: "exhausted", attemptCount: 5, nextAttemptAt: null, lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:network` },
+    });
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: id, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "requeued", previousStatus: "exhausted" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      status: "queued",
+      attemptCount: 0,
+      lastErrorCode: `daily_limit_released:${releasedAt.getTime()}`,
+    });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(sentFor([id])).toHaveLength(1);
   });
 });

@@ -28,6 +28,7 @@ const KNOWN_CODES = [
   "session_changed",
   "sequence_superseded",
   "sequence_recipient_purchased",
+  "automation_recipient_purchased",
   "automation_step_superseded",
   "daily_limit_deferred",
   "daily_limit_skipped",
@@ -48,6 +49,7 @@ const NORMAL_OUTCOMES = [
   "session_changed",
   "sequence_superseded",
   "sequence_recipient_purchased",
+  "automation_recipient_purchased",
   "automation_step_superseded",
 ];
 
@@ -94,12 +96,26 @@ describe("describeEmailDeliveryError", () => {
     const viaVariables = [
       "configuration", "network", "provider_rejected", "invalid_response", "internal",
       "recipient_blacklisted", "verification_superseded", "sequence_superseded", "automation_step_superseded",
-      "sequence_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
+      "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
     ];
     for (const code of [...written, ...viaVariables]) {
       expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
     }
     expect(written.size).toBeGreaterThan(5);
+  });
+
+  it("covers every exported *_SUPERSEDED_CODE constant in src/lib (review R-m5)", () => {
+    // New stop reasons (for example B5's automation_recipient_purchased) are
+    // exported constants that reach lastErrorCode through a variable.
+    const constants = new Set<string>();
+    for (const name of fs.readdirSync("src/lib")) {
+      if (!name.endsWith(".ts") || name.includes(".test.")) continue;
+      for (const match of fs.readFileSync(`src/lib/${name}`, "utf8").matchAll(/export const [A-Z_]+_SUPERSEDED_CODE = "([a-z_]+)"/gu)) {
+        constants.add(match[1]!);
+      }
+    }
+    expect(constants).toContain("sequence_recipient_purchased");
+    for (const code of constants) expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
   });
 
   it("asks the merchant to contact support for an unknown code instead of showing it", () => {
@@ -136,6 +152,22 @@ describe("describeEmailDeliveryError", () => {
     expect(reason?.earlier).toEqual({ text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" });
     // An unknown earlier code is never shown raw.
     expect(describeEmailDeliveryReason("daily_limit_deferred:resend_quota")?.earlier?.text).toBe(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
+  });
+
+  it("shows only the failure a released delayed-step e-mail carries after its release marker (review R-m1)", () => {
+    const releasedAt = new Date("2026-12-06T16:00:00.000Z").getTime();
+    expect(describeEmailDeliveryReason(`daily_limit_released:${releasedAt}`)).toBeNull();
+    expect(describeEmailDeliveryReason(`daily_limit_released:${releasedAt}:network`)).toEqual({ text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" });
+    expect(describeEmailDeliveryError(`daily_limit_released:${releasedAt}:stale_delivery_lease`)).toBe("先前的寄送工作中斷，系統已回收並準備重試。");
+    // Deferred again after a failed retry: the earlier failure, never the marker.
+    expect(describeEmailDeliveryReason(`daily_limit_deferred:daily_limit_released:${releasedAt}:network`)?.earlier?.text).toBe("寄送服務連線暫時失敗，系統會自動重試。");
+  });
+
+  it("explains a delayed automation step stopped by a purchase as a normal outcome (B5)", () => {
+    expect(describeEmailDeliveryReason("automation_recipient_purchased")).toEqual({
+      text: "收件者報名後已在你這裡買了商品，這條自動化規則設定了「購買即停止」，所以這封和之後的延遲步驟都不會寄送。",
+      tone: "neutral",
+    });
   });
 
   it("says a reminder was not sent because of the daily limit, not that it was replaced (review M1)", () => {

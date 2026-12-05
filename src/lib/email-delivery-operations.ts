@@ -4,7 +4,16 @@ import { createEmailRecipientHash } from "@/lib/email-delivery-pii";
 import { isCurrentEmailDeliverySnapshot, supersededCodeForTrigger } from "@/lib/email-delivery";
 import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations-contract";
 import { formatDateTime } from "@/lib/format";
-import { loadEmailDailyUsage, type EmailDailyLimitPolicy, type EmailDailyUsage } from "@/lib/email-delivery-limits";
+import {
+  dailyLimitReleasedCode,
+  isDailyLimitDeferredCode,
+  loadEmailDailyUsage,
+  parseDailyLimitReleasedCode,
+  underlyingDeliveryErrorCode,
+  type EmailDailyLimitPolicy,
+  type EmailDailyUsage,
+} from "@/lib/email-delivery-limits";
+import { DELAYED_STEP_EMAIL_TRIGGERS } from "@/lib/automation-email-trigger";
 
 export const EMAIL_DELIVERY_PAGE_SIZE = 25;
 export { EMAIL_DELIVERY_QUERY_MAX_LENGTH };
@@ -216,15 +225,21 @@ export type RequeueEmailDeliveryResult =
   | { status: "missing" | "ineligible" | "stale" | "conflict" };
 
 export function canManuallyRequeueEmailDelivery(status: string, lastErrorCode: string | null) {
+  // WO-B10 review R-m2: mail the daily limit deferred already has its send
+  // time; requeueing it would either be deferred again or, measured from its
+  // creation, be replaced as too old. The log shows when it will go out.
+  if (isDailyLimitDeferredCode(lastErrorCode)) return false;
   if (status === "failed") return true;
   if (status !== "exhausted") return false;
   // provider_rejected can represent either a permanent 4xx or a transient
   // provider response. The sanitized row does not retain enough detail to
   // distinguish them, so exhausted provider rejections stay fail-closed.
-  return lastErrorCode !== "provider_rejected"
-    && lastErrorCode !== "recipient_suppressed"
-    && lastErrorCode !== "config_superseded"
-    && lastErrorCode !== "verification_superseded";
+  // A released delayed-step e-mail carries its failure after a marker.
+  const failureCode = underlyingDeliveryErrorCode(lastErrorCode);
+  return failureCode !== "provider_rejected"
+    && failureCode !== "recipient_suppressed"
+    && failureCode !== "config_superseded"
+    && failureCode !== "verification_superseded";
 }
 
 export async function requeueEmailDelivery(input: {
@@ -263,7 +278,15 @@ export async function requeueEmailDelivery(input: {
       return { status: "ineligible" as const };
     }
 
-    const current = await isCurrentEmailDeliverySnapshot(candidate, now, tx);
+    // Review R-m1: a sequence or delayed automation e-mail the daily limit
+    // held is as old as its release, here and after the requeue.
+    const released = DELAYED_STEP_EMAIL_TRIGGERS.includes(candidate.trigger as (typeof DELAYED_STEP_EMAIL_TRIGGERS)[number])
+      ? parseDailyLimitReleasedCode(candidate.lastErrorCode)
+      : null;
+    const snapshotCandidate = released && released.releasedAt > candidate.createdAt
+      ? { ...candidate, createdAt: released.releasedAt }
+      : candidate;
+    const current = await isCurrentEmailDeliverySnapshot(snapshotCandidate, now, tx);
     if (!current) {
       const stale = await tx.emailDelivery.updateMany({
         where: {
@@ -313,7 +336,7 @@ export async function requeueEmailDelivery(input: {
         nextAttemptAt: now,
         claimedAt: null,
         failedAt: null,
-        lastErrorCode: null,
+        lastErrorCode: released ? dailyLimitReleasedCode(released.releasedAt) : null,
         manualRetryCount: { increment: 1 },
         lastManualRetryAt: now,
       },

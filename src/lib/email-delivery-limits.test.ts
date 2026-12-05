@@ -5,6 +5,8 @@ import {
   dailyLimitClass,
   dailyLimitDeferredCode,
   dailyLimitDeferredWhere,
+  dailyLimitReleasedCode,
+  dailyLimitReleaseTime,
   dailyLimitSkippedTodayWhere,
   dailyLimitThreshold,
   dailyUsageWhere,
@@ -24,6 +26,8 @@ import {
   emailDeliveryDispatchDeadline,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
+  parseDailyLimitReleasedCode,
+  underlyingDeliveryErrorCode,
   loadEmailDailyUsage,
   parseEmailDailyLimitEnforced,
   parseEmailDailyLimitPerVendor,
@@ -102,6 +106,28 @@ describe("daily limit classes (review M1)", () => {
     expect(isDailyLimitDeferredCode("daily_limit_deferredx")).toBe(false);
     expect(isDailyLimitDeferredCode(EMAIL_DAILY_LIMIT_SKIPPED_CODE)).toBe(false);
     expect(isDailyLimitDeferredCode(null)).toBe(false);
+  });
+
+  it("carries a release time through later attempts (review R-m1)", () => {
+    const releasedAt = new Date("2026-12-06T16:00:00.000Z");
+    expect(dailyLimitReleasedCode(releasedAt)).toBe(`daily_limit_released:${releasedAt.getTime()}`);
+    expect(dailyLimitReleasedCode(releasedAt, "network")).toBe(`daily_limit_released:${releasedAt.getTime()}:network`);
+    expect(parseDailyLimitReleasedCode(dailyLimitReleasedCode(releasedAt, "network"))).toEqual({ releasedAt, failureCode: "network" });
+    expect(parseDailyLimitReleasedCode(dailyLimitReleasedCode(releasedAt))).toEqual({ releasedAt, failureCode: null });
+    for (const other of [null, "network", "daily_limit_released", "daily_limit_released:abc", "daily_limit_deferred"]) {
+      expect(parseDailyLimitReleasedCode(other), String(other)).toBeNull();
+    }
+    const nextAttemptAt = new Date("2026-12-07T16:00:00.000Z");
+    // Deferred: released at its next attempt; released: the carried time; otherwise never held.
+    expect(dailyLimitReleaseTime("daily_limit_deferred:network", nextAttemptAt)).toEqual(nextAttemptAt);
+    expect(dailyLimitReleaseTime(dailyLimitReleasedCode(releasedAt, "network"), nextAttemptAt)).toEqual(releasedAt);
+    expect(dailyLimitReleaseTime("network", nextAttemptAt)).toBeNull();
+    expect(underlyingDeliveryErrorCode(dailyLimitReleasedCode(releasedAt, "provider_rejected"))).toBe("provider_rejected");
+    expect(underlyingDeliveryErrorCode(dailyLimitReleasedCode(releasedAt))).toBeNull();
+    expect(underlyingDeliveryErrorCode(`daily_limit_deferred:${dailyLimitReleasedCode(releasedAt, "network")}`)).toBe("network");
+    expect(underlyingDeliveryErrorCode("internal")).toBe("internal");
+    // Not a deferral marker: released mail is fresh mail again.
+    expect(isDailyLimitDeferredCode(dailyLimitReleasedCode(releasedAt))).toBe(false);
   });
 });
 

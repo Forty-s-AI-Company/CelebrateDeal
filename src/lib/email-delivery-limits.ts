@@ -89,6 +89,43 @@ export function failureBeforeDailyLimitDeferral(code: string | null | undefined)
 }
 
 /**
+ * Review R-m1: a sequence or delayed automation e-mail the limit held is
+ * judged "older than 6 hours" from its release, not its creation. The claim
+ * clears the deferral marker, so from the claim on the release time travels in
+ * `lastErrorCode` as `daily_limit_released:<epoch ms>[:<failure code>]` until
+ * the e-mail is sent or ends: a retry after a transient failure, a recovered
+ * stale lease and a manual requeue keep measuring from the release.
+ */
+export const EMAIL_DAILY_LIMIT_RELEASED_CODE = "daily_limit_released";
+
+const RELEASED_PATTERN = /^daily_limit_released:(\d{1,15})(?::(.+))?$/u;
+
+export function dailyLimitReleasedCode(releasedAt: Date, failureCode?: string | null) {
+  return `${EMAIL_DAILY_LIMIT_RELEASED_CODE}:${releasedAt.getTime()}${failureCode ? `:${failureCode}` : ""}`;
+}
+
+export function parseDailyLimitReleasedCode(code: string | null | undefined): { releasedAt: Date; failureCode: string | null } | null {
+  const match = RELEASED_PATTERN.exec(code ?? "");
+  if (!match) return null;
+  return { releasedAt: new Date(Number(match[1])), failureCode: match[2] ?? null };
+}
+
+/** When a delivery the limit held was (or will be) released; null for one it never held. */
+export function dailyLimitReleaseTime(code: string | null | undefined, nextAttemptAt: Date | null | undefined) {
+  if (isDailyLimitDeferredCode(code)) return nextAttemptAt ?? null;
+  return parseDailyLimitReleasedCode(code)?.releasedAt ?? null;
+}
+
+/** The plain failure code behind the daily-limit markers (for the log's reason and the retry rules). */
+export function underlyingDeliveryErrorCode(code: string | null | undefined): string | null {
+  if (!code) return null;
+  if (isDailyLimitDeferredCode(code)) return underlyingDeliveryErrorCode(failureBeforeDailyLimitDeferral(code));
+  const released = parseDailyLimitReleasedCode(code);
+  if (released) return released.failureCode;
+  return code;
+}
+
+/**
  * Review M1: what the limit does to each kind of mail.
  * - `transactional`: counted, never held. Sign-in and verification links,
  *   registration confirmations, fixed-session notices, order receipts,

@@ -172,7 +172,7 @@
 設定都在 `src/lib/email-delivery-limits.ts`，部署前由 `getEnvCheckReport` 檢查；值不合法時 preflight 失敗，執行時退回預設值。
 
 - **每輪吞吐**：`EMAIL_DELIVERY_BATCH_LIMIT`（1–500，未設定＝20，與先前相同）是 `/api/jobs/email-deliveries` 每輪處理的有時效信件數（序列信與自動化延遲信另有自己的額度）。這一段從整輪開始算 25 秒後不再開始新的寄送，前面的段落跑太久時至少保留 10 秒（`emailDeliveryDispatchDeadline`）。25 秒＋最後一封的供應商呼叫上限 10 秒＋後面 LINE、學員通知（自己 20 秒截止）、未來提醒修復、草稿清除的保留 25 秒＝序列工作的 60 秒起跑門檻（`email-delivery-limits.test.ts` 檢查這個加總，route 測試模擬整段用滿時序列工作仍會執行）。所以批次數字調多大都不會把序列與延遲步驟擠出這一輪；前面段落本身超過 15 秒時，最短保留的 10 秒可能讓序列工作延到下一輪（有時效的信優先，序列本來就是最可延後的一段，會回報 `email_sequences_skipped`）。每封仍走 `dispatchEmailDelivery` 的 compare-and-set 租約，兩輪同時跑也不會重複寄。
-- **單封失敗不中斷整輪**：`dispatchDueBatch` 逐封 try/catch，一封的 transaction 逾時、deadlock 或查詢錯誤只回報監控（`source: "email_delivery"`、`operation: "dispatch"`）並在結果記 `dispatch_error`，同一輪繼續寄其他封；那封的租約 transaction 已回滾，維持 `queued`／`failed`，下一輪再試。整段失敗時 route 回報 `time_bound_dispatch`，LINE、學員通知與序列工作照常執行。
+- **單封失敗不中斷整輪**：`dispatchDueBatch` 逐封 try/catch，一封的 transaction 逾時、deadlock 或查詢錯誤只回報監控（`source: "email_delivery"`、`operation: "dispatch"`）並在結果記 `dispatch_error`，同一輪繼續寄其他封；錯誤發生在租約 transaction 內時已回滾，維持 `queued`／`failed`，下一輪再試；發生在搶到租約之後時，那封維持 `sending`，等租約逾時回收成 `failed` 後再試。整段失敗時 route 回報 `time_bound_dispatch`，LINE、學員通知與序列工作照常執行。
 - **每商家每日上限**：`EMAIL_DAILY_LIMIT_PER_VENDOR`（未設定＝1,000，owner 尚未定 D-3）、`EMAIL_DAILY_LIMIT_ENFORCED`（只有 `true` 才強制；未設定＝只統計）。用量＝這家商家台灣時間當天已寄出（`sentAt`）＋正在寄送中（`sending`）的封數，用 `EmailDelivery` 依 `vendorId` 計數，不加資料表。
 - **強制時依信件種類處理**（`dailyLimitClass`）：
   - **交易與驗證類**（報名成功、付款收據 `order_paid`、手動票券、指定場次取消與已報名通知、立即執行的自動化信（含諮詢預約確認）、學員登入連結、Email 驗證信；未列出的 trigger 也算這類）：一律照常寄出，只計入用量。
@@ -180,14 +180,18 @@
   - **行銷類**（追銷序列、自動化延遲信、課後通知）：用量達上限的 80%（`EMAIL_DAILY_LIMIT_MARKETING_SHARE`）就先延後，把剩下的額度留給提醒。這封和這家商家其他已到期的行銷信（每次最多 500 封）一起把 `nextAttemptAt` 延到隔天台灣時間 0 點，不搶租約、不用掉重試次數、狀態不變（`queued` 或 `failed`），不算失敗。
   - 用量檢查與搶租約在同一個 transaction 內、以商家層 advisory lock 排隊，多個 job 或寄送掛勾同時跑也不會超過門檻；一次處理整批也讓這家商家不佔用其他商家這一輪的名額。延後與略過都寫稽核紀錄（`email_delivery_deferred_daily_limit`／`email_delivery_skipped_daily_limit`，含延後前的失敗代碼）。
 - **延後標記**：`lastErrorCode` 為 `daily_limit_deferred`，原本已有失敗原因時寫成 `daily_limit_deferred:<原代碼>`，不覆蓋原本的失敗原因；寄送紀錄同時顯示延後說明與「延後前的狀況」。搶到租約時才清掉。
+- **延後中的信不開放「重新排程」**（複審 R-m2）：`canManuallyRequeueEmailDelivery` 對帶延後標記的信一律回 false，畫面不顯示按鈕，`requeueEmailDelivery` 也回 `ineligible`、不改資料；它會在預計處理時間自動寄出，手動重排會繞過每日上限。
 - **隔天恢復**：每頁先取一般到期的信，再取被延後的積壓，所以隔天 0 點放出的積壓不會排在新的提醒與確認信前面；積壓照當天的門檻繼續寄。序列信與延遲自動化信的寄送前檢查會取代建立超過 6 小時的信，被延後的信以放出時間（`nextAttemptAt`）代替建立時間計算，不會因延後被丟掉。
+- **放出時間跟著信走**（複審 R-m1）：序列信與延遲自動化信搶到租約時，延後標記換成 `daily_limit_released:<放出時間毫秒>`；之後失敗寫成 `daily_limit_released:<毫秒>:<失敗代碼>`，租約逾時回收、手動重新排程也都保留這段時間，所以重試時的 6 小時判斷一直用放出時間，不會改回建立時間把信丟掉。寄出成功時清掉。寄送紀錄只顯示標記後面的失敗原因（沒有失敗時不顯示），可否重排也看那個失敗原因。其他種類的信沒有 6 小時判斷，不寫這個標記。
 - **回滾**：把 `EMAIL_DAILY_LIMIT_ENFORCED` 移除或設 `false` 後，每輪寄信工作開始時 `releaseDailyLimitDeferrals` 把還在等隔天的信放出到現在（保留標記，讓上一點的時間計算照樣成立），不用等到隔天。
 - 延遲步驟 worker 計算待寄序列信（`countPendingSequenceEmails`）時不算被延到之後的信，一家商家的積壓不會佔掉所有商家建立新步驟信的額度。
-- **寄送紀錄頁**（`/messages/deliveries`）：未強制時只顯示「今日已寄 X 封」並說明尚未設定每日上限（不顯示預設的 1,000）；強制時顯示「今日已寄 X／上限 Y」、因上限延後與今日因上限未寄出的提醒封數，並逐類說明上面的規則，達 80% 與達上限各有提示。失敗原因由 `describeEmailDeliveryReason`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話與色調：寄送問題紅色、延後藍色、因上限未寄出橘色，退訂、黑名單、被新設定取代、場次取消或改報（`session_cancelled`／`session_changed`）等正常結果灰色；未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。一個原始碼掃描測試確認寫進 `EmailDelivery.lastErrorCode` 的代碼都有白話說明。
-- **開啟強制前**：上線後 `EmailDelivery` 變大時，用量計數需要 `(vendorId, status, sentAt)` 索引（目前沒有，交易逾時 15 秒）；要另開 migration 加，不在本次範圍。
+- **寄送紀錄頁**（`/messages/deliveries`）：未強制時只顯示「今日已寄 X 封」並說明尚未設定每日上限（不顯示預設的 1,000）；強制時顯示「今日已寄 X／上限 Y」、因上限延後與今日因上限未寄出的提醒封數，並逐類說明上面的規則，達 80% 與達上限各有提示。失敗原因由 `describeEmailDeliveryReason`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話與色調：寄送問題紅色、延後藍色、因上限未寄出橘色，退訂、黑名單、被新設定取代、場次取消或改報（`session_cancelled`／`session_changed`）、收件人已購買而停止序列或自動化延遲步驟（`sequence_recipient_purchased`／`automation_recipient_purchased`，後者由 B5 寫入）等正常結果灰色；未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。一個原始碼掃描測試確認寫進 `EmailDelivery.lastErrorCode` 的代碼都有白話說明，另一個掃描 `src/lib` 所有匯出的 `*_SUPERSEDED_CODE` 常數。
+- **開啟強制前**：
+  - 上線後 `EmailDelivery` 變大時，用量計數需要 `(vendorId, status, sentAt)` 索引（目前沒有，交易逾時 15 秒）；要另開 migration 加並登記 `PRISMA_INVARIANTS.md`，不在本次範圍（複審 R-m4）。
+  - 同一序列的後一步可能在前一步被延後時先建立、先寄出，造成順序顛倒；商家長期超過行銷門檻時，延遲步驟 worker 仍會為它建立新步驟信，積壓越堆越多。開啟前要讓 worker 跳過超過行銷門檻的商家（複審 R-m3）。
 - 退信與投訴不在此範圍（D4）。
 
-回歸測試：`src/lib/email-delivery.db.test.ts`（交易類不延後、行銷類 80% 延後並保留原失敗原因、提醒達上限略過、跨商家隔離、隔天新信先於積壓並以放出時間計算、關閉強制後下一輪放出、單封 transaction 失敗不中斷且可重試、同一刻多封寄送不超過門檻、兩輪並發不重複搶、未強制不延後）、`src/lib/email-delivery-limits.test.ts`（分類、門檻、標記、時間預算加總）、`src/lib/email-delivery-error-reasons.test.ts`（含代碼覆蓋掃描與色調）、`src/components/email-delivery-operations-workbench.test.tsx`、`src/app/api/jobs/email-deliveries/route.test.ts`（時間預算、單段失敗不中斷）、`src/lib/env.test.ts`。
+回歸測試：`src/lib/email-delivery.db.test.ts`（交易類不延後、行銷類 80% 延後並保留原失敗原因、提醒達上限略過、跨商家隔離、隔天新信先於積壓並以放出時間計算、放出後失敗重試／租約回收／手動重排仍用放出時間、延後中的信不能重排、關閉強制後下一輪放出、單封 transaction 失敗不中斷且可重試、同一刻多封寄送不超過門檻、兩輪並發不重複搶、未強制不延後）、`src/lib/email-delivery-limits.test.ts`（分類、門檻、標記、時間預算加總）、`src/lib/email-delivery-error-reasons.test.ts`（含代碼覆蓋掃描與色調）、`src/components/email-delivery-operations-workbench.test.tsx`、`src/app/api/jobs/email-deliveries/route.test.ts`（時間預算、單段失敗不中斷）、`src/lib/env.test.ts`。
 
 ### 自動化規則（F-4：既有缺口、延遲步驟、付款完成）
 
