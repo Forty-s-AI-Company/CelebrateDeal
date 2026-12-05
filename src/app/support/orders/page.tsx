@@ -7,7 +7,8 @@ import { Card } from "@/components/ui";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, orderOversoldPaymentState } from "@/lib/oversold-payment-state";
+import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -33,6 +34,8 @@ function formatAmount(amountCents: number, currency: string) {
 export default async function BuyerOrdersPage() {
   const grants = await resolveBuyerSupportGrants(getDb(), await cookies());
   const sorted = [...grants].sort((left, right) => right.order.createdAt.getTime() - left.order.createdAt.getTime());
+  // A7 review M-2: oversold payments finance closed as refunded at the provider.
+  const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), grants.map((grant) => grant.order));
 
   return (
     <PublicPolicyShell>
@@ -53,7 +56,8 @@ export default async function BuyerOrdersPage() {
           <section className="mt-6 grid gap-4" aria-label="可查看的訂單">
             {sorted.map((grant) => {
               // A7: collected for stock that sold out first; refunded on the payment, not the order.
-              const oversold = orderOversoldPaymentState(grant.order);
+              const view = oversoldOrderView(grant.order, closedAtProvider.has(grant.order.primaryPaymentTransactionId ?? ""));
+              const oversold = view?.state ?? null;
               return (
               <Card key={grant.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -67,7 +71,7 @@ export default async function BuyerOrdersPage() {
                 </div>
                 <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
-                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(oversold ? grant.order.primaryPaymentTransaction?.refundedAmountCents ?? 0 : grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
+                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{view ? oversoldRefundText(view, (cents) => formatAmount(cents, grant.order.currency)) : formatAmount(grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
                 </dl>
                 {oversold ? <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{OVERSOLD_BUYER_PRESENTATION[oversold].message}</p> : null}
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">

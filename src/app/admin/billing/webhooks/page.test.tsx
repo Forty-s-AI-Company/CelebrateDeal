@@ -101,13 +101,17 @@ describe("/admin/billing/webhooks route", () => {
     mocks.findMany.mockResolvedValue([{
       ...events[0], id: "webhook-oversold", eventId: "manual:oversold:payment-1", status: "needs_manual_reconciliation", errorMessage: "Manual reconciliation required: oversold_after_expiry",
     }]);
-    mocks.count.mockReset().mockResolvedValueOnce(0).mockResolvedValueOnce(0).mockResolvedValueOnce(4).mockResolvedValueOnce(2);
+    // Answer by the query, not by call order (review NIT).
+    mocks.count.mockReset().mockImplementation(async ({ where }: { where: { status?: string; eventId?: unknown } }) => (
+      where.eventId ? 2 : where.status === "needs_manual_reconciliation" ? 4 : 0
+    ));
 
     const html = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "oversold" }) }));
 
     const oversoldWhere = { status: "needs_manual_reconciliation", eventId: { startsWith: "manual:oversold:" } };
     expect(mocks.findMany).toHaveBeenCalledWith({ where: oversoldWhere, include: { vendor: true }, orderBy: { createdAt: "desc" }, take: 50 });
-    expect(mocks.count).toHaveBeenNthCalledWith(4, { where: oversoldWhere });
+    expect(mocks.count).toHaveBeenCalledWith({ where: oversoldWhere });
+    expect(html).toMatch(/<a[^>]*>待人工對帳（4）<\/a>/u);
     expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*>超賣待退款（2）<\/a>/u);
     expect(html).toMatch(/<a[^>]*href="\/admin\/billing\/webhooks"[^>]*>全部<\/a>/u);
     expect(html).not.toMatch(/<a[^>]*aria-current="page"[^>]*>全部<\/a>/u);

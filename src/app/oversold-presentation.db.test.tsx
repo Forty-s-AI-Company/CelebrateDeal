@@ -45,6 +45,8 @@ import BuyerOrderDetailPage from "@/app/support/orders/[grantId]/page";
 import { refundPaymentTransactionAction } from "@/app/actions";
 import { issueBuyerSupportGrant, resolveBuyerOrderDetail, resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { recordCommerceOrderOversoldPayment } from "@/lib/commerce-orders";
+import { calculateSettlement } from "@/lib/billing";
+import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { loadLiveAffiliateAttribution } from "@/lib/live-engagement-analytics";
 import {
   MANUAL_RECONCILIATION_EVENT_TYPE,
@@ -58,7 +60,7 @@ const MINUTE = 60_000;
 const AMOUNT_CENTS = 10_000;
 /** Stored in every synthetic payment's metadata; it must never reach a page. */
 const METADATA_CANARY = "metadata-canary-never-rendered";
-const created = { vendorIds: [] as string[], userIds: [] as string[] };
+const created = { vendorIds: [] as string[], userIds: [] as string[], planIds: [] as string[] };
 
 async function settle(promise: Promise<unknown>) {
   try {
@@ -120,7 +122,7 @@ type OrderKind = "oversold" | "paid" | "expired";
  * A7 PR ② leaves behind: payment paid, order still expired, the
  * `payment.oversold` order event and the open A8 refund work item.
  */
-async function createOrder(vendorId: string, kind: OrderKind, metadata: Record<string, unknown> = {}) {
+async function createOrder(vendorId: string, kind: OrderKind, metadata: Record<string, unknown> = {}, fees: { gatewayFeeCents?: number; platformFeeCents?: number } = {}) {
   const db = getDb();
   const orderNumber = unique("CD-A7");
   const now = new Date();
@@ -131,7 +133,9 @@ async function createOrder(vendorId: string, kind: OrderKind, metadata: Record<s
       providerTradeNo: unique("TRADE"),
       orderNumber,
       grossAmountCents: AMOUNT_CENTS,
-      netAmountCents: AMOUNT_CENTS,
+      gatewayFeeCents: fees.gatewayFeeCents ?? 0,
+      platformFeeCents: fees.platformFeeCents ?? 0,
+      netAmountCents: AMOUNT_CENTS - (fees.gatewayFeeCents ?? 0) - (fees.platformFeeCents ?? 0),
       status: kind === "expired" ? "expired" : "paid",
       occurredAt: now,
       metadata: { ...metadata, canary: METADATA_CANARY, ...(kind === "oversold" ? { paymentOversold: { reason: "oversold_after_expiry", note: METADATA_CANARY } } : {}) },
@@ -207,7 +211,9 @@ afterEach(async () => {
   await db.user.deleteMany({ where: { id: { in: userIds } } });
   // Append-only refund ledger rows can block a vendor delete; they stay in the
   // disposable database like the other payment DB tests leave them.
+  await db.vendorSubscription.deleteMany({ where: { vendorId: { in: vendorIds } } });
   for (const vendorId of vendorIds) await db.vendor.delete({ where: { id: vendorId } }).catch(() => undefined);
+  await db.billingPlan.deleteMany({ where: { id: { in: created.planIds.splice(0) } } }).catch(() => undefined);
 });
 
 afterAll(async () => {
@@ -373,6 +379,142 @@ describe("A7 PR ③ platform finance (PostgreSQL)", { timeout: 30_000 }, () => {
     const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: forged.id }), searchParams: Promise.resolve({}) }));
     expect(html).toContain("找不到這筆事件對應的交易");
     expect(html).not.toContain(`data-testid="billing-refund-${oversoldA.payment.id}"`);
+  });
+});
+
+function formOf(entries: Record<string, string>) {
+  const data = new FormData();
+  for (const [key, value] of Object.entries(entries)) data.set(key, value);
+  return data;
+}
+
+function inputValue(html: string, name: string) {
+  return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*value="([^"]*)"`, "u"))?.[1] ?? null;
+}
+
+describe("A7 PR ③ review: fees, provider-side refunds, partial refunds (PostgreSQL)", { timeout: 30_000 }, () => {
+  let adminId: string;
+  beforeEach(async () => {
+    adminId = (await createUser("platform-admin-review", { platformRole: "platform_admin" })).id;
+  });
+
+  it("M-1: the pre-filled full refund returns both fees, so the month nets 0 gateway and platform fee for the payment", async () => {
+    const db = getDb();
+    const plan = await db.billingPlan.create({ data: { name: `A7 ${randomUUID()}`, code: `a7-${randomUUID()}`, monthlyPriceCents: 0, transactionFeeRateBps: 100 } });
+    created.planIds.push(plan.id);
+    await db.vendorSubscription.create({ data: { vendorId: tenantA.vendor.id, planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } });
+    const oversold = await createOrder(tenantA.vendor.id, "oversold", {}, { gatewayFeeCents: 283, platformFeeCents: 100 });
+    const workItemId = oversold.workItem!.id;
+    await signIn(adminId, null);
+
+    const detail = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: workItemId }), searchParams: Promise.resolve({}) }));
+    expect(detail).toContain("已預填全額退款，金流費與平台費也全數退回商家");
+    const prefilled = { refundAmount: inputValue(detail, "refundAmount"), gatewayFeeRefund: inputValue(detail, "gatewayFeeRefund"), platformFeeRefund: inputValue(detail, "platformFeeRefund") };
+    expect(prefilled).toEqual({ refundAmount: "100", gatewayFeeRefund: "2.83", platformFeeRefund: "1" });
+
+    // m-1: the A6 search page pre-fills the same values for this payment.
+    const search = renderToStaticMarkup(await AdminBillingRefundsPage({ searchParams: Promise.resolve({ q: oversold.order.orderNumber }) }));
+    expect(search).toContain(`data-testid="refund-search-oversold-${oversold.payment.id}"`);
+    expect({ refundAmount: inputValue(search, "refundAmount"), gatewayFeeRefund: inputValue(search, "gatewayFeeRefund"), platformFeeRefund: inputValue(search, "platformFeeRefund") }).toEqual(prefilled);
+
+    expect((await settle(refundPaymentTransactionAction(formOf({ id: oversold.payment.id, ...prefilled as Record<string, string>, reason: "合成售完退款", returnTo: `/admin/billing/webhooks/${workItemId}` })))).error)
+      .toBe(`redirect:/admin/billing/webhooks/${workItemId}?result=refunded`);
+    const refund = await db.refundRecord.findFirstOrThrow({ where: { vendorId: tenantA.vendor.id, paymentTransactionId: oversold.payment.id } });
+    expect(refund).toMatchObject({ refundAmountCents: AMOUNT_CENTS, gatewayFeeRefundCents: 283, platformFeeRefundCents: 100, status: "processed" });
+
+    const settlement = await calculateSettlement(tenantA.vendor.id, refund.monthKey);
+    expect(settlement).toMatchObject({
+      grossRevenueBeforeRefundCents: AMOUNT_CENTS,
+      refundAmountCents: AMOUNT_CENTS,
+      grossRevenueCents: 0,
+      gatewayFeeRefundCents: 283,
+      platformFeeRefundCents: 100,
+      paymentGatewayFeeCents: 0,
+      transactionServiceFeeCents: 0,
+      payoutableAmountCents: 0,
+    });
+  });
+
+  it("M-2: a work item closed as refunded at the provider shows as refunded to the buyer and the merchant; closing as other does not", async () => {
+    const atProvider = await createOrder(tenantA.vendor.id, "oversold");
+    const asOther = await createOrder(tenantA.vendor.id, "oversold");
+    expect(await closeManualReconciliationEvent({ webhookEventId: atProvider.workItem!.id, actorId: adminId, reason: "refunded_at_provider", note: "PayUni 後台退款 合成" }))
+      .toMatchObject({ status: "closed" });
+    expect(await closeManualReconciliationEvent({ webhookEventId: asOther.workItem!.id, actorId: adminId, reason: "other", note: "合成其他原因" }))
+      .toMatchObject({ status: "closed" });
+    // The payment stays paid locally; only the work item is closed.
+    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: atProvider.payment.id }, select: { status: true } })).toEqual({ status: "paid" });
+
+    const cookies = await Promise.all([atProvider, asOther].map((entry) => issueBuyerSupportGrant(getDb(), { request: new Request("https://buyer.example.test/"), vendorId: tenantA.vendor.id, orderId: entry.order.id })));
+    state.buyerCookies = cookies.map((cookie) => ({ name: cookie.name, value: cookie.value }));
+    const buyer = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(buyer.match(/已退款（商品售完）/gu)).toHaveLength(1);
+    expect(buyer.match(/已收款・商品已售完/gu)).toHaveLength(1);
+    expect(buyer).toMatch(/退款金額<\/dt><dd[^>]*>已由金流退款<\/dd>/u);
+    const [atProviderGrant] = (await resolveBuyerSupportGrants(getDb(), { getAll: () => state.buyerCookies })).filter((grant) => grant.orderId === atProvider.order.id);
+    const buyerOrder = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: atProviderGrant.id }) }));
+    expect(buyerOrder).toContain("已退款（商品售完）");
+    expect(buyerOrder).toContain("已由金流退款");
+
+    await signIn(tenantA.owner.id, tenantA.vendor.id);
+    const list = renderToStaticMarkup(await OrdersPage({}));
+    expect(list).toMatch(new RegExp(`${atProvider.order.orderNumber}[\\s\\S]*?超賣已退款`, "u"));
+    expect(list).toMatch(new RegExp(`${asOther.order.orderNumber}[\\s\\S]*?超賣待處理`, "u"));
+    const filtered = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) }));
+    expect(filtered).not.toContain(`href="/orders/${atProvider.order.id}"`);
+    expect(filtered).toContain(`href="/orders/${asOther.order.id}"`);
+    const detail = renderToStaticMarkup(await OrderDetailPage({ params: Promise.resolve({ id: atProvider.order.id }), searchParams: Promise.resolve({}) }));
+    expect(detail).toContain("超賣已退款");
+    expect(detail).toMatch(/累計退款<\/p><p[^>]*>已由金流退款<\/p>/u);
+
+    // Two-tenant negative: vendor B sees neither order, closed or not.
+    await signIn(tenantB.owner.id, tenantB.vendor.id);
+    const listB = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) }));
+    expect(listB).not.toContain(atProvider.order.orderNumber);
+    expect(listB).not.toContain(asOther.order.orderNumber);
+  });
+
+  it("a partial refund keeps the order 待退款 for the buyer and the merchant with the partial amount, and the work item open", async () => {
+    const oversold = await createOrder(tenantA.vendor.id, "oversold");
+    const workItemId = oversold.workItem!.id;
+    await signIn(adminId, null);
+    expect((await settle(refundPaymentTransactionAction(formOf({ id: oversold.payment.id, refundAmount: "40", returnTo: `/admin/billing/webhooks/${workItemId}` })))).error)
+      .toBe(`redirect:/admin/billing/webhooks/${workItemId}?result=refunded`);
+    expect(await getDb().webhookEvent.findUniqueOrThrow({ where: { id: workItemId }, select: { status: true } })).toEqual({ status: MANUAL_RECONCILIATION_STATUS });
+    // The rest is pre-filled next time.
+    const detail = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: workItemId }), searchParams: Promise.resolve({}) }));
+    expect(inputValue(detail, "refundAmount")).toBe("60");
+
+    const cookie = await issueBuyerSupportGrant(getDb(), { request: new Request("https://buyer.example.test/"), vendorId: tenantA.vendor.id, orderId: oversold.order.id });
+    state.buyerCookies = [{ name: cookie.name, value: cookie.value }];
+    const buyer = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(buyer).toContain("已收款・商品已售完");
+    expect(buyer).toMatch(/退款金額<\/dt><dd[^>]*>NT\$40<\/dd>/u);
+
+    await signIn(tenantA.owner.id, tenantA.vendor.id);
+    const merchant = renderToStaticMarkup(await OrderDetailPage({ params: Promise.resolve({ id: oversold.order.id }), searchParams: Promise.resolve({}) }));
+    expect(merchant).toContain("超賣待處理");
+    expect(merchant).toMatch(/累計退款<\/p><p[^>]*>NT\$40<\/p>/u);
+    const filtered = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) }));
+    expect(filtered).toContain(`href="/orders/${oversold.order.id}"`);
+  });
+
+  it("a rejected refund from the work item returns to it with ?error=refund and changes nothing", async () => {
+    const oversold = await createOrder(tenantA.vendor.id, "oversold");
+    const workItemId = oversold.workItem!.id;
+    await signIn(adminId, null);
+    expect((await settle(refundPaymentTransactionAction(formOf({ id: oversold.payment.id, refundAmount: "1e3", returnTo: `/admin/billing/webhooks/${workItemId}` })))).error)
+      .toBe(`redirect:/admin/billing/webhooks/${workItemId}?error=refund`);
+    // More than the payment is rejected the same way.
+    expect((await settle(refundPaymentTransactionAction(formOf({ id: oversold.payment.id, refundAmount: "1000", returnTo: `/admin/billing/webhooks/${workItemId}` })))).error)
+      .toBe(`redirect:/admin/billing/webhooks/${workItemId}?error=refund`);
+    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: oversold.payment.id }, select: { status: true, refundedAmountCents: true } })).toEqual({ status: "paid", refundedAmountCents: 0 });
+    expect(await getDb().refundRecord.count({ where: { paymentTransactionId: oversold.payment.id } })).toBe(0);
+    expect(await getDb().webhookEvent.findUniqueOrThrow({ where: { id: workItemId }, select: { status: true } })).toEqual({ status: MANUAL_RECONCILIATION_STATUS });
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: workItemId }), searchParams: Promise.resolve({ error: "refund" }) }));
+    expect(html).toContain('data-testid="webhook-refund-error"');
+    expect(html).toContain(`data-testid="billing-refund-${oversold.payment.id}"`);
   });
 });
 

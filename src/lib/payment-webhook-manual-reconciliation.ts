@@ -246,6 +246,15 @@ async function holdPendingPaymentForEvent(
  * Only events still in MANUAL_RECONCILIATION_STATUS change, so a repeated or
  * concurrent close updates nothing. Callers add their own scope to `where`.
  */
+/**
+ * The `errorMessage` a manual close by platform finance leaves on the event:
+ * the only stored trace of the close reason on the event itself (the audit
+ * log keeps the note). A7 PR ③ reads it to tell "refunded at the provider".
+ */
+export function manualReconciliationCloseResolution(reason: string) {
+  return `Closed manually by platform finance (${reason})`;
+}
+
 export async function closeManualReconciliationEvents(
   tx: Pick<Prisma.TransactionClient, "webhookEvent">,
   where: Prisma.WebhookEventWhereInput,
@@ -290,7 +299,7 @@ export async function resolveManualReconciliationForPaidTrade(
  * full refund of the payment (payment-post-refund.ts) or by platform finance.
  */
 export const OVERSOLD_RECONCILIATION_REASON = "oversold_after_expiry";
-const OVERSOLD_RECONCILIATION_EVENT_PREFIX = `${MANUAL_RECONCILIATION_EVENT_PREFIX}oversold:`;
+export const OVERSOLD_RECONCILIATION_EVENT_PREFIX = `${MANUAL_RECONCILIATION_EVENT_PREFIX}oversold:`;
 
 /** Keyed by the server's PaymentTransaction id, never by a provider string. */
 export function oversoldReconciliationEventId(transactionId: string) {

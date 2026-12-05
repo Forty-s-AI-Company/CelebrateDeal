@@ -20,6 +20,7 @@ import {
   reconciliationMatchedTransactionId,
 } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
+import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { redactSensitivePayload } from "@/lib/redaction";
 
@@ -128,12 +129,15 @@ function ManualReconciliationCloseCard({ eventId, oversold }: { eventId: string;
 
 type OversoldPayment = {
   id: string;
+  vendorId: string;
   status: string;
   orderNumber: string | null;
   providerName: string;
   currency: string;
   grossAmountCents: number;
   refundedAmountCents: number;
+  gatewayFeeCents: number;
+  platformFeeCents: number;
   _count: { refunds: number };
 };
 
@@ -143,7 +147,12 @@ type OversoldPayment = {
  * refund itself goes through the one platform refund action, which re-reads
  * and validates everything and returns here.
  */
-function OversoldRefundCard({ eventId, open, payment }: { eventId: string; open: boolean; payment: OversoldPayment | null }) {
+function OversoldRefundCard({ eventId, open, payment, defaults }: {
+  eventId: string;
+  open: boolean;
+  payment: OversoldPayment | null;
+  defaults: RefundFormDefaults | undefined;
+}) {
   const refundSearch = refundSearchHref({ query: payment?.orderNumber ?? null });
   const remainingCents = payment ? payment.grossAmountCents - payment.refundedAmountCents : 0;
   const refundable = Boolean(payment)
@@ -179,11 +188,13 @@ function OversoldRefundCard({ eventId, open, payment }: { eventId: string; open:
       </div>
       {refundable && payment ? (
         <div className="mt-2 md:max-w-xl">
-          <p className="text-sm font-medium text-orange-950">也可以直接在這裡退款，完成後會回到本頁（已預填可退的全額）：</p>
+          <p className="text-sm font-medium text-orange-950">
+            也可以直接在這裡退款，完成後會回到本頁。已預填全額退款，金流費與平台費也全數退回商家（售完不是成立的銷售，商家不負擔任何費用）。
+          </p>
           <RefundTransactionForm
             transactionId={payment.id}
             returnTo={`/admin/billing/webhooks/${encodeURIComponent(eventId)}`}
-            defaultRefundAmount={remainingCents % 100 === 0 ? remainingCents / 100 : undefined}
+            defaults={defaults}
           />
         </div>
       ) : null}
@@ -286,12 +297,16 @@ export default async function AdminBillingWebhookDetailPage({
     ? await getDb().paymentTransaction.findFirst({
       where: { id: matchedTransactionId, vendorId: event.vendorId },
       select: {
-        id: true, status: true, orderNumber: true, providerName: true, currency: true,
-        grossAmountCents: true, refundedAmountCents: true,
+        id: true, vendorId: true, status: true, orderNumber: true, providerName: true, currency: true,
+        grossAmountCents: true, refundedAmountCents: true, gatewayFeeCents: true, platformFeeCents: true,
         _count: { select: { refunds: { where: { status: "pending" } } } },
       },
     })
     : null;
+  // A7 review M-1: an oversold refund returns the remaining amount and both remaining fees.
+  const oversoldDefaults = oversoldPayment && event.status === MANUAL_RECONCILIATION_STATUS
+    ? (await loadOversoldRefundDefaults(getDb(), [oversoldPayment])).get(oversoldPayment.id)
+    : undefined;
   const refundError = lookupMessage(REFUND_ERROR_MESSAGES, query?.error);
   const refundCompleted = query?.result === REFUND_RESULT_REFUNDED;
 
@@ -354,7 +369,7 @@ export default async function AdminBillingWebhookDetailPage({
         <p role="alert" data-testid="webhook-refund-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{refundError}</p>
       ) : null}
 
-      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} /> : null}
+      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} /> : null}
 
       {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} oversold={oversold} /> : null}
 

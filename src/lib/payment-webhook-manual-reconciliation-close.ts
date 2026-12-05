@@ -6,6 +6,7 @@ import {
   isOversoldReconciliationEventId,
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
   MANUAL_RECONCILIATION_STATUS,
+  manualReconciliationCloseResolution,
   manualReconciliationHold,
   OVERSOLD_RECONCILIATION_REASON,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
@@ -159,7 +160,7 @@ export async function closeManualReconciliationEvent(input: {
     const closed = await closeManualReconciliationEvents(
       tx,
       { id: event.id, vendorId: event.vendorId },
-      `Closed manually by platform finance (${input.reason})`,
+      manualReconciliationCloseResolution(input.reason),
       now,
     );
     if (closed.count !== 1) throw new ManualReconciliationCloseConflictError();

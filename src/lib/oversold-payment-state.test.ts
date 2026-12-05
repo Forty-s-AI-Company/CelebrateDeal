@@ -7,6 +7,8 @@ import {
   OVERSOLD_ORDER_EVENT_LABELS,
   orderOversoldPaymentState,
   oversoldOrderSelect,
+  oversoldOrderView,
+  oversoldRefundText,
   oversoldPaymentState,
 } from "@/lib/oversold-payment-state";
 
@@ -52,5 +54,32 @@ describe("oversold presentation helpers (A7 PR ③)", () => {
     expect(OVERSOLD_MERCHANT_PRESENTATION.pending_refund).toEqual({ label: "超賣待處理", detail: "已收款、平台將退款，不需出貨", tone: "red" });
     expect(OVERSOLD_MERCHANT_PRESENTATION.refunded).toMatchObject({ label: "超賣已退款", tone: "gray" });
     expect(Object.keys(OVERSOLD_ORDER_EVENT_LABELS).sort()).toEqual(["payment.oversold", "refund.oversold"]);
+  });
+});
+
+describe("oversold state after a provider-side refund (A7 PR ③ review M-2)", () => {
+  it("is refunded when the work item was closed as refunded at the provider, pending otherwise", () => {
+    expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: true, paymentStatus: "paid", closedAtProvider: true })).toBe("refunded");
+    expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: true, paymentStatus: "partially_refunded", closedAtProvider: true })).toBe("refunded");
+    expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: true, paymentStatus: "paid", closedAtProvider: false })).toBe("pending_refund");
+    // The closure never makes an order without the event, or a fulfilled order, oversold.
+    expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: false, paymentStatus: "paid", closedAtProvider: true })).toBeNull();
+    expect(oversoldPaymentState({ orderStatus: "paid", hasOversoldEvent: true, paymentStatus: "paid", closedAtProvider: true })).toBeNull();
+  });
+
+  it("shows the platform refund amount, or 已由金流退款 for a provider-side refund", () => {
+    const order = { status: "expired", events: [{ id: "e" }] };
+    const partial = oversoldOrderView({ ...order, primaryPaymentTransaction: { status: "partially_refunded", refundedAmountCents: 4_000 } });
+    expect(partial).toEqual({ state: "pending_refund", refund: { kind: "platform", cents: 4_000 } });
+    expect(oversoldRefundText(partial!, (cents) => `NT$${cents / 100}`)).toBe("NT$40");
+
+    const provider = oversoldOrderView({ ...order, primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } }, true);
+    expect(provider).toEqual({ state: "refunded", refund: { kind: "provider" } });
+    expect(oversoldRefundText(provider!, () => "unused")).toBe("已由金流退款");
+
+    // A full platform refund keeps its amount even if the item was also closed at the provider.
+    expect(oversoldOrderView({ ...order, primaryPaymentTransaction: { status: "refunded", refundedAmountCents: 10_000 } }, true))
+      .toEqual({ state: "refunded", refund: { kind: "platform", cents: 10_000 } });
+    expect(oversoldOrderView({ status: "expired", events: [], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } }, true)).toBeNull();
   });
 });

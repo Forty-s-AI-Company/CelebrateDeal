@@ -8,9 +8,10 @@ import { formatCurrency } from "@/lib/format";
 import {
   COMMERCE_ORDER_OVERSOLD_EVENT_TYPE,
   OVERSOLD_MERCHANT_PRESENTATION,
-  orderOversoldPaymentState,
   oversoldOrderSelect,
+  oversoldOrderView,
 } from "@/lib/oversold-payment-state";
+import { oversoldPaymentsClosedAtProvider, vendorOversoldPaymentIdsClosedAtProvider } from "@/lib/oversold-order-read";
 
 const statusLabels: Record<CommerceOrderStatus, string> = {
   draft: "草稿", pending_payment: "待付款", paid: "已付款", payment_failed: "付款失敗",
@@ -28,13 +29,21 @@ function selectedStatus(value: string | string[] | undefined) {
 
 /**
  * The same rule as `oversoldPaymentState(...) === "pending_refund"`, as a query.
- * Every relation filter carries the current vendor.
+ * Every relation filter carries the current vendor. `closedAtProvider` are the
+ * vendor's payments whose work item finance closed as refunded at the
+ * provider (review M-2): those orders are refunded, not pending.
  */
-function oversoldPendingWhere(vendorId: string): Prisma.CommerceOrderWhereInput {
+function oversoldPendingWhere(vendorId: string, closedAtProvider: string[]): Prisma.CommerceOrderWhereInput {
   return {
     status: { in: ["expired", "payment_failed"] },
     events: { some: { vendorId, eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } },
-    primaryPaymentTransaction: { is: { vendorId, status: { in: ["paid", "partially_refunded"] } } },
+    primaryPaymentTransaction: {
+      is: {
+        vendorId,
+        status: { in: ["paid", "partially_refunded"] },
+        ...(closedAtProvider.length > 0 ? { id: { notIn: closedAtProvider } } : {}),
+      },
+    },
   };
 }
 
@@ -55,10 +64,12 @@ export default async function OrdersPage({ searchParams }: {
   const search = rawSearch?.trim().slice(0, 128) ?? "";
   const rawProductId = Array.isArray(query?.productId) ? query.productId[0] : query?.productId;
   const productId = rawProductId && /^[A-Za-z0-9_-]{1,160}$/u.test(rawProductId) ? rawProductId : "";
-  const orders = await getDb().commerceOrder.findMany({
+  const db = getDb();
+  const excluded = status === OVERSOLD_PENDING_FILTER ? await vendorOversoldPaymentIdsClosedAtProvider(db, vendor.id) : [];
+  const orders = await db.commerceOrder.findMany({
     where: {
       vendorId: vendor.id,
-      ...(status === OVERSOLD_PENDING_FILTER ? oversoldPendingWhere(vendor.id) : status ? { status } : {}),
+      ...(status === OVERSOLD_PENDING_FILTER ? oversoldPendingWhere(vendor.id, excluded) : status ? { status } : {}),
       ...(search ? { orderNumber: { contains: search, mode: "insensitive" } } : {}),
       ...(productId ? { items: { some: { productId } } } : {}),
     },
@@ -70,6 +81,8 @@ export default async function OrdersPage({ searchParams }: {
     orderBy: { createdAt: "desc" },
     take: 100,
   });
+  // Review M-2: the listed oversold orders whose work item was closed as refunded at the provider.
+  const closedAtProvider = await oversoldPaymentsClosedAtProvider(db, orders);
 
   return (
     <>
@@ -93,8 +106,8 @@ export default async function OrdersPage({ searchParams }: {
       {orders.length === 0 ? <EmptyState title="沒有符合條件的訂單" description="買家完成結帳後，canonical 訂單會顯示在這裡。" /> : (
         <div className="grid gap-3">
           {orders.map((order) => {
-            const oversold = orderOversoldPaymentState(order);
-            const presentation = oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold] : null;
+            const view = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
+            const presentation = view ? OVERSOLD_MERCHANT_PRESENTATION[view.state] : null;
             return (
             <Link key={order.id} href={`/orders/${encodeURIComponent(order.id)}`} className="rounded-lg border border-border bg-white p-4 shadow-sm transition hover:bg-slate-50">
               <div className="flex flex-wrap items-start justify-between gap-3">

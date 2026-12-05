@@ -13,7 +13,8 @@ import { CsrfField } from "@/components/csrf-field";
 import { enterStudentPortalFromCheckoutAction } from "@/app/actions/student-portal-actions";
 import { LineLoginButton } from "@/components/line-login-button";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, orderOversoldPaymentState, type OversoldPaymentState } from "@/lib/oversold-payment-state";
+import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText, type OversoldPaymentState } from "@/lib/oversold-payment-state";
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -101,6 +102,8 @@ export default async function PaymentResultPage({ searchParams }: {
   const presentation = outcomePresentation[outcome];
   const grants = await resolveBuyerSupportGrants(getDb(), await cookies());
   const sortedGrants = [...grants].sort((left, right) => right.order.createdAt.getTime() - left.order.createdAt.getTime());
+  // A7 review M-2: oversold payments finance closed as refunded at the provider.
+  const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), grants.map((grant) => grant.order));
   const recoverableGrantIds = new Set(await Promise.all(sortedGrants
     .filter(grant => grant.order.postPurchaseCreditReceived && ["payment_failed", "expired"].includes(grant.order.status))
     .map(async grant => await postPurchaseRecoveryAvailable(getDb(), { vendorId: grant.order.vendorId, orderId: grant.order.id }) ? grant.id : null)));
@@ -130,11 +133,13 @@ export default async function PaymentResultPage({ searchParams }: {
               const creditedRecovery = Boolean(grant.order.postPurchaseCreditReceived);
               // A7: a collected payment for stock that sold out first. Never a
               // fulfilled order: no upsell, portal, LINE reminder or retry.
-              const oversold = orderOversoldPaymentState(grant.order);
-              // The order is never refunded (it was never paid); the refund is on the payment.
-              const refundedAmountCents = oversold
-                ? grant.order.primaryPaymentTransaction?.refundedAmountCents ?? 0
-                : grant.order.refundedAmountCents;
+              const view = oversoldOrderView(grant.order, closedAtProvider.has(grant.order.primaryPaymentTransactionId ?? ""));
+              const oversold = view?.state ?? null;
+              // The order is never refunded (it was never paid); the refund is on the payment
+              // (or was made at the provider when finance closed the work item that way).
+              const refundedText = view
+                ? oversoldRefundText(view, (cents) => formatAmount(cents, grant.order.currency))
+                : formatAmount(grant.order.refundedAmountCents, grant.order.currency);
               return (
               <Card key={grant.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -159,7 +164,7 @@ export default async function PaymentResultPage({ searchParams }: {
                 ) : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
-                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(refundedAmountCents, grant.order.currency)}</dd></div>
+                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>
                 </dl>
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
                   {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 ? <Link

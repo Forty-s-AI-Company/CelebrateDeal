@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   cookies: vi.fn(),
   getDb: vi.fn(),
   resolveBuyerSupportGrants: vi.fn(),
+  webhookFindMany: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
@@ -32,7 +33,8 @@ function grant() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.cookies.mockResolvedValue({ getAll: () => [] });
-  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {} });
+  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {}, webhookEvent: { findMany: mocks.webhookFindMany } });
+  mocks.webhookFindMany.mockResolvedValue([]);
   mocks.resolveBuyerSupportGrants.mockResolvedValue([grant()]);
 });
 
@@ -60,6 +62,20 @@ describe("buyer orders page", () => {
     expect(html).toContain("已退款（商品售完）");
     expect(html).toContain("NT$1,680");
     expect(html).not.toContain("付款逾期");
+  });
+
+  it("shows partial refunds as still pending and a provider-closed work item as refunded (review M-2)", async () => {
+    const base = grant();
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([
+      { ...base, id: "grant-partial", order: { ...base.order, vendorId: "vendor-1", primaryPaymentTransactionId: "payment-partial", status: "expired", refundedAmountCents: 0, events: [{ id: "e1" }], primaryPaymentTransaction: { status: "partially_refunded", refundedAmountCents: 50000 } } },
+      { ...base, id: "grant-closed", order: { ...base.order, vendorId: "vendor-1", primaryPaymentTransactionId: "payment-closed", orderNumber: "CD-SAFE-010", status: "expired", refundedAmountCents: 0, events: [{ id: "e2" }], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } } },
+    ]);
+    mocks.webhookFindMany.mockResolvedValue([{ eventId: "manual:oversold:payment-closed" }]);
+    const html = renderToStaticMarkup(await BuyerOrdersPage());
+    expect(html).toContain("已收款・商品已售完");
+    expect(html).toContain("NT$500");
+    expect(html).toContain("已退款（商品售完）");
+    expect(html).toContain("已由金流退款");
   });
   it("fails safely when the browser has no order capability", async () => {
     mocks.resolveBuyerSupportGrants.mockResolvedValue([]);

@@ -41,6 +41,7 @@ export const buyerOrderDetailSelect = {
   // refunded by the platform). Vendor-bound by the composite relation keys; the
   // payment's metadata is never selected.
   events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
+  primaryPaymentTransactionId: true,
   primaryPaymentTransaction: { select: { status: true, refundedAmountCents: true } },
   items: {
     orderBy: { lineIndex: "asc" as const },
@@ -291,6 +292,7 @@ export async function resolveBuyerSupportGrants(
           // ((vendorId, orderId) and (vendorId, primaryPaymentTransactionId));
           // only the payment's status and refunded amount are read, never its metadata.
           events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
+          primaryPaymentTransactionId: true,
           primaryPaymentTransaction: { select: { status: true, refundedAmountCents: true } },
         },
       },

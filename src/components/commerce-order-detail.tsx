@@ -14,7 +14,8 @@ import { formatCurrency } from "@/lib/format";
 import {
   OVERSOLD_MERCHANT_PRESENTATION,
   OVERSOLD_ORDER_EVENT_LABELS,
-  type OversoldPaymentState,
+  oversoldRefundText,
+  type OversoldOrderView,
 } from "@/lib/oversold-payment-state";
 
 const orderStatusLabels = {
@@ -258,12 +259,14 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
   customCheckoutAnswersByItemId?: Record<string, { fields: CustomCheckoutFields; answers: CustomCheckoutAnswers | null; unavailable: boolean }>;
   feedback?: { error?: string; updated?: string };
   /** A7: a paid-but-sold-out order, from server records of the current vendor (see the page). */
-  oversold?: { state: OversoldPaymentState; refundedAmountCents: number } | null;
+  oversold?: OversoldOrderView | null;
 }) {
   const isFulfillable = order.status === "paid" || order.status === "partially_refunded";
   const oversoldPresentation = oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold.state] : null;
   // The platform refunds the payment of an oversold order, never the order itself.
-  const refundedAmountCents = oversold ? oversold.refundedAmountCents : order.refundedAmountCents;
+  const refundedText = oversold
+    ? oversoldRefundText(oversold, (cents) => formatCurrency(cents, order.currency))
+    : formatCurrency(order.refundedAmountCents, order.currency);
   return (
     <div className="grid gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -275,7 +278,10 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
       {oversoldPresentation ? (
         <div role="status" className={oversold?.state === "pending_refund" ? "rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900" : "rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-800"}>
           <p className="font-semibold">{oversoldPresentation.detail}</p>
-          <p className="mt-1">買家付款時商品已售完，這筆訂單不會成立：請不要出貨或開通。平台會把款項全額退給買家；系統不會寄信或推播通知你。</p>
+          <p className="mt-1">
+            買家付款時商品已售完，這筆訂單不會成立：請不要出貨或開通。
+            {oversold?.state === "refunded" ? "平台已退款給買家" : "平台會把款項全額退給買家"}；系統不會寄信或推播通知你。
+          </p>
         </div>
       ) : null}
       {feedback?.updated ? <p role="status" className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">履約狀態已更新。</p> : null}
@@ -285,7 +291,7 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
           <div className="min-w-0"><p className="text-xs text-slate-500">訂單編號</p><p className="break-all font-semibold">{order.orderNumber}</p></div>
           <div><p className="text-xs text-slate-500">成立時間</p><p className="font-semibold">{localDate(order.createdAt)}</p></div>
           <div><p className="text-xs text-slate-500">訂單金額</p><p className="font-semibold">{formatCurrency(order.totalAmountCents, order.currency)}</p></div>
-          <div><p className="text-xs text-slate-500">累計退款</p><p className="font-semibold">{formatCurrency(refundedAmountCents, order.currency)}</p></div>
+          <div><p className="text-xs text-slate-500">累計退款</p><p className="font-semibold">{refundedText}</p></div>
         </div>
       </Card>
       <BuyerDetails order={order} pii={pii} />

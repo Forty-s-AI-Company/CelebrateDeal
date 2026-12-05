@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
   notFound: vi.fn(() => { throw new Error("NEXT_NOT_FOUND"); }),
   resolveBuyerOrderDetail: vi.fn(),
+  webhookFindMany: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
@@ -55,7 +56,8 @@ function order() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.cookies.mockResolvedValue({ getAll: () => [] });
-  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {}, commerceOrder: {} });
+  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {}, commerceOrder: {}, webhookEvent: { findMany: mocks.webhookFindMany } });
+  mocks.webhookFindMany.mockResolvedValue([]);
   mocks.resolveBuyerOrderDetail.mockResolvedValue(order());
 });
 
@@ -118,6 +120,22 @@ describe("buyer order detail page", () => {
     const refunded = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: "grant-1" }) }));
     expect(refunded).toContain("已退款（商品售完）");
     expect(refunded).toMatch(/累計退款<\/dt><dd[^>]*>NT\$2,200<\/dd>/u);
+
+    // A partial platform refund keeps the order waiting for the rest.
+    mocks.resolveBuyerOrderDetail.mockResolvedValue({ ...oversold, primaryPaymentTransaction: { status: "partially_refunded", refundedAmountCents: 20000 } });
+    const partial = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: "grant-1" }) }));
+    expect(partial).toContain("已收款・商品已售完");
+    expect(partial).toMatch(/累計退款<\/dt><dd[^>]*>NT\$200<\/dd>/u);
+
+    // Review M-2: closed by finance as refunded at the provider.
+    mocks.resolveBuyerOrderDetail.mockResolvedValue({ ...oversold, primaryPaymentTransactionId: "payment-1" });
+    mocks.webhookFindMany.mockResolvedValue([{ eventId: "manual:oversold:payment-1" }]);
+    const closed = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: "grant-1" }) }));
+    expect(closed).toContain("已退款（商品售完）");
+    expect(closed).toMatch(/累計退款<\/dt><dd[^>]*>已由金流退款<\/dd>/u);
+    expect(mocks.webhookFindMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ OR: [{ vendorId: "vendor-private-1", eventId: { in: ["manual:oversold:payment-1"] } }] }),
+    }));
   });
   it("returns not found for a foreign or expired grant", async () => {
     mocks.resolveBuyerOrderDetail.mockResolvedValue(null);

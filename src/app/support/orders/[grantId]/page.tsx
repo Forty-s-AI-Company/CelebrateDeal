@@ -8,7 +8,8 @@ import { Badge, Card } from "@/components/ui";
 import { resolveBuyerOrderDetail } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, orderOversoldPaymentState } from "@/lib/oversold-payment-state";
+import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -160,8 +161,13 @@ export default async function BuyerOrderDetailPage({ params }: {
   const now = new Date();
   // A7: a collected payment for stock that sold out first; the order is never
   // fulfilled and the platform refunds the payment (not the order).
-  const oversold = orderOversoldPaymentState(order);
-  const refundedAmountCents = oversold ? order.primaryPaymentTransaction?.refundedAmountCents ?? 0 : order.refundedAmountCents;
+  // Review M-2: a work item closed as refunded at the provider shows as refunded.
+  const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), [order]);
+  const view = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
+  const oversold = view?.state ?? null;
+  const refundedText = view
+    ? oversoldRefundText(view, (cents) => formatAmount(cents, order.currency))
+    : formatAmount(order.refundedAmountCents, order.currency);
 
   return (
     <PublicPolicyShell>
@@ -194,7 +200,7 @@ export default async function BuyerOrderDetailPage({ params }: {
             <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.totalAmountCents, order.currency)}</dd></div>
             {/* An oversold order's payment was collected but never applied to the order. */}
             {oversold ? null : <div><dt className="text-slate-500">已確認付款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.paidAmountCents, order.currency)}</dd></div>}
-            <div><dt className="text-slate-500">累計退款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(refundedAmountCents, order.currency)}</dd></div>
+            <div><dt className="text-slate-500">累計退款</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>
             <div><dt className="text-slate-500">建立時間</dt><dd className="mt-1 font-semibold text-slate-950">{localDate(order.createdAt)}</dd></div>
           </dl>
           {order.shippingMaskedSummary ? <p className="mt-4 rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">配送資訊：{order.shippingMaskedSummary}</p> : null}
