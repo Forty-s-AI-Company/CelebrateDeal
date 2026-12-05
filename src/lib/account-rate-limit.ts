@@ -39,12 +39,11 @@ export const ACCOUNT_RATE_LIMITS = {
   account_email_change_pair: { limit: 3, windowMs: 60 * 60_000 },
   account_email_change_recipient: { limit: 20, windowMs: 60 * 60_000 },
   login_account: { limit: 10, windowMs: 15 * 60_000 },
-  // A9-b ② (SEC-01): e-mail codes before the first MFA factor, per account.
-  // Each code allows five attempts, so together these bound guessing to 15
-  // codes per 15 minutes and 50 per day, and every code is a mail the real
-  // owner sees.
+  // A9-b ② (SEC-01): e-mail codes for an account without an MFA factor,
+  // per (user, session). The per-account daily cap (10 codes, so at most 50
+  // guesses a day) is counted from UserMfaEnrollmentEmailChallenge rows
+  // instead, so a password reset, which deletes them, lifts it.
   mfa_enrollment_email_code: { limit: 3, windowMs: 15 * 60_000 },
-  mfa_enrollment_email_code_daily: { limit: 10, windowMs: 24 * 60 * 60_000 },
   // Failed TOTP/recovery-code verifications per account per day; beyond the
   // limit each further failure locks verification for an hour (#462 m3).
   mfa_verification_failures: { limit: 50, windowMs: 24 * 60 * 60_000 },

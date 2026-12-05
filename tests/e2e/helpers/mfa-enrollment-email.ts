@@ -36,5 +36,5 @@ export async function seedMfaEnrollmentEmailCode(db: PrismaClient, where: { id: 
 }
 
 /** Visible labels of the e-mail step (src/components/mfa-enrollment-email-step.tsx). */
-export const MFA_ENROLLMENT_EMAIL_CODE_LABEL = "Email 裡的 6 位數驗證碼";
+export const MFA_ENROLLMENT_EMAIL_CODE_LABEL = "登記雙重驗證：Email 裡的 6 位數驗證碼";
 export const MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON = "確認 Email 驗證碼";

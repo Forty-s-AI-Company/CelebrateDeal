@@ -1161,7 +1161,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
   - `expiresAt`＝寄出後 10 分鐘；`attemptCount` CHECK 0–5，第 5 次錯誤即設 `revokedAt`。
   - `verifiedAt`：輸入正確時設定；之後 30 分鐘內，同一 session 的受保護交易在 `User` 列鎖之內以 `updateMany` 設 `consumedAt`，成功才寫入，所以一個碼只用一次：登記是 `completeMfaEnrollment`（列鎖內重新讀 factor，審查 m-3：session 與列鎖內都看到 factor 才免碼）；變更登入 Email 是 `processAccountEmailChangeRequest`（action 看到沒有 factor，或列鎖內沒有 factor，就必須消耗）。CHECK：`consumedAt` 不為 NULL 時 `verifiedAt` 必須不為 NULL。
   - `revokedAt`：同一 session、同一用途申請新碼時撤銷該 session 該用途未使用的舊碼（審查 m-1：其他 session 的碼不受影響）；寄送失敗時撤銷該碼。
-  - 寄送上限（`AccountRateLimitBucket`）：scope `mfa_enrollment_email_code` 以（使用者、session）計，15 分鐘 3 封；`mfa_enrollment_email_code_daily` 以帳號計，每天 10 封（兩種用途合計）。
+  - 寄送上限：scope `mfa_enrollment_email_code`（`AccountRateLimitBucket`）以（使用者、session）計，15 分鐘 3 封；每帳號 24 小時內 10 封（兩種用途合計），在 `User` 列鎖內以本表 `createdAt` 計數。`consumePasswordResetToken` 在重設密碼交易內刪除該帳號全部列（審查 m-A），所以重設後可立即重新收碼。
 - 已有 factor 的帳號不受影響：不建立列、不寄信；登記與變更登入 Email 照舊走 step-up。備用碼與重設流程不變。
 - 通知信（不新增表）：登記成功後寄「已開啟雙重驗證」到登入 Email（`sendMfaEnabledNoticeEmail`，不含驗證碼、密鑰或任何連結，附「不是你操作」的處理步驟；失敗寫 `mfa_enabled_notice_failed`，不回滾登記）。移除 factor：客服移除工具原本就寄通知；本次讓「解除帳號安全暫停並刪除 factor」（`releaseAccountSecurityHold`）也寄同一封無連結通知。
 - `MFA_ENROLLMENT_ENFORCED=true` 的 preflight 由 `warning` 改回 `pass`（A9-b ① 的開啟前置條件已完成），但寄信設定（`RESEND_API_KEY`、`EMAIL_FROM`）不完整時 `fail`（審查 m-2：驗證碼寄不出去會把 owner／accountant 擋在後台外）。

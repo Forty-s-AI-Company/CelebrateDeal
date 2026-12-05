@@ -160,6 +160,10 @@ describe("/mfa/setup Email 驗證碼步驟（A9-b ②，SEC-01）", () => {
     const html = await render({ updated: "mfa_email_sent" });
     expect(html).toContain('action="/api/settings/security/mfa/email-code/verify"');
     expect(html).toContain('name="emailCode"');
+    // N-1: the label says which step the code is for, and the id is per purpose.
+    expect(html).toContain("登記雙重驗證：Email 裡的 6 位數驗證碼");
+    expect(html).toContain('id="mfa_enrollment-email-code"');
+    expect(html).toContain('for="mfa_enrollment-email-code"');
     expect(html).toContain("10:10 前輸入");
     expect(html).toContain("還可以輸入 4 次");
     expect(html).toContain("沒收到？重新寄一組");

@@ -50,6 +50,11 @@ describe("AccountEmailChangeCard", () => {
       const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="setup_required" platformRole="none" emailCode={{ status: "code_sent", maskedEmail: "a***@example.test", expiresAt: new Date("2026-12-05T02:10:00.000Z"), attemptsLeft: 5 }} />);
       expect(html).toContain('action="/api/settings/security/mfa/email-code/verify"');
       expect(html).toContain('name="emailCode"');
+      // N-1: its own label and id, distinct from the enrolment step on the same page.
+      expect(html).toContain('for="email_change-email-code"');
+      expect(html).toContain('id="email_change-email-code"');
+      expect(html).toContain("變更登入 Email：Email 裡的 6 位數驗證碼");
+      expect(html).not.toContain("登記雙重驗證：");
       expect(html).not.toContain('name="newEmail"');
     });
 

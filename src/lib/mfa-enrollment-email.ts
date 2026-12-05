@@ -35,9 +35,12 @@ import { deriveSensitiveDataKey } from "@/lib/sensitive-data";
  * - is superseded by a newer code of the same session and purpose (review
  *   m-1: another session cannot cancel this one's code).
  * Sending counts against limits per sign-in (3 per 15 minutes per user and
- * session) and per account (10 per day), every send is a mail the real owner
- * sees, and every write takes the same `User` row lock as the login email
- * change revert.
+ * session, `AccountRateLimitBucket`) and per account (10 rows created in the
+ * last 24 hours, counted under the `User` row lock), every send is a mail the
+ * real owner sees, and every write takes the same `User` row lock as the
+ * login email change revert. A completed password reset deletes every row of
+ * the account (review m-A), so an owner who locked an intruder out can ask
+ * for codes again at once.
  *
  * Accounts that already have a factor are not affected: they never reach
  * enrolment, and step-up already asks for their factor.
@@ -49,6 +52,9 @@ export const EMAIL_CHANGE_EMAIL_PURPOSE = "email_change" satisfies AccountEmailC
 export const MFA_ENROLLMENT_EMAIL_CODE_TTL_MINUTES = 10;
 export const MFA_ENROLLMENT_EMAIL_VERIFIED_TTL_MINUTES = 30;
 export const MFA_ENROLLMENT_EMAIL_MAX_ATTEMPTS = 5;
+/** Codes per account per rolling 24 hours, all purposes and sign-ins together. */
+export const MFA_ENROLLMENT_EMAIL_DAILY_LIMIT = 10;
+const DAY_MS = 24 * 60 * 60_000;
 
 const CODE_TTL_MS = MFA_ENROLLMENT_EMAIL_CODE_TTL_MINUTES * 60_000;
 const VERIFIED_TTL_MS = MFA_ENROLLMENT_EMAIL_VERIFIED_TTL_MINUTES * 60_000;
@@ -220,14 +226,13 @@ export async function sendAccountEmailCode(auth: MfaEnrollmentEmailAuth, purpose
   const userId = auth.user.id;
   const sessionId = auth.session.id;
   const audit = auditContext(auth);
+  const suppressed = (retryAfterSeconds: number) => writeAuditLog({
+    ...audit, action: auditAction(purpose, "code_suppressed"), targetType: "User", targetId: userId, after: auditSnapshot({ reason: "rate_limited" }),
+  }).catch(() => undefined).then(() => ({ status: "rate_limited" as const, retryAfterSeconds }));
   try {
-    // m-1: the short window is per sign-in, so one session cannot use up another's; the daily cap is per account.
+    // m-1: the short window is per sign-in, so one session cannot use up another's.
     const shortWindow = await consumeAccountRateLimit("mfa_enrollment_email_code", `${userId}\u0000${sessionId}`);
-    const daily = await consumeAccountRateLimit("mfa_enrollment_email_code_daily", userId);
-    if (!shortWindow.allowed || !daily.allowed) {
-      await writeAuditLog({ ...audit, action: auditAction(purpose, "code_suppressed"), targetType: "User", targetId: userId, after: auditSnapshot({ reason: "rate_limited" }) }).catch(() => undefined);
-      return { status: "rate_limited", retryAfterSeconds: Math.max(shortWindow.allowed ? 0 : shortWindow.retryAfterSeconds, daily.allowed ? 0 : daily.retryAfterSeconds) };
-    }
+    if (!shortWindow.allowed) return await suppressed(shortWindow.retryAfterSeconds);
   } catch {
     return { status: "failed" };
   }
@@ -240,6 +245,17 @@ export async function sendAccountEmailCode(auth: MfaEnrollmentEmailAuth, purpose
     const user = await tx.user.findUnique({ where: { id: userId }, select: { email: true, mfaFactor: { select: { id: true } } } });
     if (!user) return { status: "session_stale" as const };
     if (user.mfaFactor) return { status: "has_factor" as const };
+    // The daily cap counts this account's rows (all purposes and sign-ins)
+    // under the row lock; a password reset deletes them (review m-A).
+    const recent = await tx.userMfaEnrollmentEmailChallenge.findMany({
+      where: { userId, createdAt: { gt: new Date(now.getTime() - DAY_MS) } },
+      orderBy: { createdAt: "asc" },
+      select: { createdAt: true },
+    });
+    if (recent.length >= MFA_ENROLLMENT_EMAIL_DAILY_LIMIT) {
+      const oldest = recent[0]!.createdAt.getTime();
+      return { status: "daily_limited" as const, retryAfterSeconds: Math.max(1, Math.ceil((oldest + DAY_MS - now.getTime()) / 1_000)) };
+    }
     await tx.userMfaEnrollmentEmailChallenge.updateMany({
       where: { userId, sessionId, purpose, consumedAt: null, revokedAt: null },
       data: { revokedAt: now },
@@ -252,10 +268,12 @@ export async function sendAccountEmailCode(auth: MfaEnrollmentEmailAuth, purpose
         purpose,
         codeHash: mfaEnrollmentEmailCodeHash({ challengeId, userId, sessionId, purpose, email: user.email, code }),
         expiresAt,
+        createdAt: now,
       },
     });
     return { status: "created" as const, email: user.email };
   }, CREDENTIAL_TRANSACTION_OPTIONS);
+  if (created.status === "daily_limited") return suppressed(created.retryAfterSeconds);
   if (created.status !== "created") return { status: created.status };
 
   let providerMessageId: string;

@@ -60,6 +60,7 @@ import {
 } from "@/lib/mfa-enrollment-email";
 import { MFA_ENROLLMENT_ENFORCED_ENV } from "@/lib/mfa-enrollment-enforcement";
 import { hashPasswordAsync } from "@/lib/password";
+import { consumePasswordResetToken, createPasswordResetToken } from "@/lib/password-reset";
 import { AUTH_COOKIE } from "@/lib/session-cookie";
 import { mfaEnrollmentCodeFrom, stubResendMailbox, type CapturedMail } from "@/test/resend-mailbox";
 
@@ -86,7 +87,7 @@ afterEach(async () => {
   await Promise.allSettled(deferred.tasks.splice(0));
   const ids = userIds.splice(0);
   // Keys hash (user, session) or the user, so clear these scopes outright; DB test files run one at a time.
-  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "mfa_enrollment_email_code_daily", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient"] } } });
+  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient"] } } });
   await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { in: ids } }, { targetId: { in: ids } }] } });
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   await db.user.deleteMany({ where: { id: { in: ids } } });
@@ -263,6 +264,34 @@ describe("SEC-01: only the password, no mailbox → no enrolment", () => {
       }
     }
     expect(codeMailsTo(user.email)).toHaveLength(10);
+    expect(await db.auditLog.count({ where: { actorId: user.id, action: "mfa_enrollment_email_code_suppressed" } })).toBe(2);
+  });
+
+  it("m-A: a completed password reset deletes every code of the account and lifts the daily cap", async () => {
+    const { user, vendor, session: firstSession } = await ownerOnlyPassword("reset-lifts-cap");
+    // An enrolment code and an email change code, then the rest of the day's allowance from other sign-ins.
+    await requestCode(user.email);
+    await expect(requestMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE }))).resolves.toMatchObject({ query: "updated=email_change_otp_sent" });
+    for (let sent = 2; sent < 10; sent += 2) {
+      await signIn(user.id, vendor.id);
+      await requestCode(user.email);
+      await requestCode(user.email);
+    }
+    await signIn(user.id, vendor.id);
+    await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "error=mfa_email_rate_limited" });
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id } })).toBe(10);
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE } })).toBe(1);
+
+    // The owner resets the password from the mailbox: every session ends and every code row goes.
+    const reset = await createPasswordResetToken({ email: user.email });
+    await expect(consumePasswordResetToken(reset!.token, "Synthetic-Reset-Passphrase-2026")).resolves.toMatchObject({ ok: true });
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id } })).toBe(0);
+    expect((await db.userSession.findUniqueOrThrow({ where: { id: firstSession.id } })).revokedAt).not.toBeNull();
+
+    // A new sign-in can ask for a code right away.
+    await signIn(user.id, vendor.id);
+    const code = await requestCode(user.email);
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
   });
 });
 

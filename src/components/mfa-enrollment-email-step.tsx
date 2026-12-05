@@ -8,14 +8,16 @@ function taipeiTime(value: Date) {
   return new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false }).format(value);
 }
 
-const COPY: Record<AccountEmailCodePurpose, { why: string; ready: string }> = {
+const COPY: Record<AccountEmailCodePurpose, { why: string; ready: string; codeLabel: string }> = {
   mfa_enrollment: {
     why: "只知道密碼、收不到這個信箱的人，無法替你的帳號設定驗證碼 App。",
     ready: "可以開始設定。",
+    codeLabel: "登記雙重驗證：Email 裡的 6 位數驗證碼",
   },
   email_change: {
     why: "只知道密碼、收不到這個信箱的人，無法把你的帳號改到別的 Email。",
     ready: "可以送出變更。",
+    codeLabel: "變更登入 Email：Email 裡的 6 位數驗證碼",
   },
 };
 
@@ -31,6 +33,7 @@ export function MfaEnrollmentEmailStep({ state, nextPath, purpose = "mfa_enrollm
   if (state.status === "not_required") return null;
   const copy = COPY[purpose];
   const headingId = `${purpose}-email-step-heading`;
+  const inputId = `${purpose}-email-code`;
   const hidden = (
     <>
       <CsrfField />
@@ -63,9 +66,10 @@ export function MfaEnrollmentEmailStep({ state, nextPath, purpose = "mfa_enrollm
           </p>
           <form action="/api/settings/security/mfa/email-code/verify" method="post" className="mt-3 grid gap-3">
             {hidden}
-            <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-              Email 裡的 6 位數驗證碼
+            <label htmlFor={inputId} className="grid gap-1.5 text-sm font-medium text-slate-700">
+              {copy.codeLabel}
               <input
+                id={inputId}
                 name="emailCode"
                 inputMode="numeric"
                 autoComplete="one-time-code"
