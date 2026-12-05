@@ -104,7 +104,8 @@ describe("LiveFollowupTrio", () => {
     expect(data.get("watched_not_bought_subject")).toBe("看完還有問題嗎？");
     expect(data.get("watched_not_bought_body")).toBe(FOLLOWUP_TRIO_DEFAULT_EMAILS.watched_not_bought.body);
     expect(data.get("purchased_subject")).toBe(FOLLOWUP_TRIO_DEFAULT_EMAILS.purchased.subject);
-    expect(data.get("purchased_choice")).toBe("create");
+    // Re-review R-2: no tick asked for, so no choice is sent and the server decides inside its transaction.
+    expect(data.has("purchased_choice")).toBe(false);
     expect(Array.from(data.keys()).some((key) => /id$/i.test(key))).toBe(false);
 
     for (const kind of ["no_show", "watched_not_bought", "purchased"]) expect(ruleItem(kind).textContent).toContain("已建立（停用中）");
@@ -206,6 +207,43 @@ describe("LiveFollowupTrio", () => {
     expect(applyButton()).toBeNull();
   });
 
+  it("never offers to restore the step of a 看過沒買 rule that is switched on, and says why (re-review R-1)", async () => {
+    await render([rule("no_show", { status: "inactive" }), rule("watched_not_bought", { status: "active", stepMissing: true }), rule("purchased", { status: "inactive" })]);
+    const note = ruleItem("watched_not_bought").querySelector("[data-followup-trio-step-missing]")!;
+    expect(note.textContent).toContain("目前只會貼標籤、不會寄信。規則啟用中，「一鍵套用」不會補回步驟，因為補回後會立刻開始寄信；要補回請先到自動化設定停用這條規則");
+    expect(note.textContent).not.toContain("再按一次「一鍵套用」會補回");
+    expect(applyButton()).toBeNull();
+  });
+
+  it("reports an active 看過沒買 rule whose step was not restored, e.g. switched on after the page loaded (re-review R-1)", async () => {
+    const existing = [rule("no_show"), rule("watched_not_bought", { status: "inactive", stepMissing: true }), rule("purchased", { status: "inactive" })];
+    mocks.applyFollowupTrioAction.mockResolvedValueOnce({
+      status: "success",
+      rules: [rule("no_show", { status: "inactive" }), rule("watched_not_bought", { status: "active", stepMissing: true }), rule("purchased", { status: "inactive" })],
+      outcomes: [{ kind: "no_show", outcome: "created" }, { kind: "watched_not_bought", outcome: "step_missing_active" }, { kind: "purchased", outcome: "exists" }],
+    });
+    await render(existing);
+    await act(async () => { applyButton()!.click(); });
+    await settle();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(
+      "已建立 1 條規則，全部是停用狀態，還不會寄出任何信。請到自動化設定確認後逐條啟用。「看過沒買」規則啟用中，沒有補回追蹤信步驟：補回後會立刻開始寄信。要補回請先到自動化設定停用這條規則，再按一次「一鍵套用」。",
+    );
+  });
+
+  it("reports 已購買 skipped by the server when another payment rule appeared after the page loaded (re-review R-2)", async () => {
+    mocks.applyFollowupTrioAction.mockResolvedValueOnce({
+      status: "success",
+      rules: [rule("no_show", { status: "inactive" }), rule("watched_not_bought", { status: "inactive" }), rule("purchased", { otherPaymentRules: 1 })],
+      outcomes: [{ kind: "no_show", outcome: "created" }, { kind: "watched_not_bought", outcome: "created" }, { kind: "purchased", outcome: "skipped" }],
+    });
+    await render(allAvailable);
+    await act(async () => { applyButton()!.click(); });
+    await settle();
+    expect((mocks.applyFollowupTrioAction.mock.calls[0][0] as FormData).has("purchased_choice")).toBe(false);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("「已購買」沒有建立：你已經有其他付款完成的規則。");
+    expect(container.querySelector("[data-followup-trio-purchased-choice]")).not.toBeNull();
+  });
+
   it("makes 已購買 opt-in when the vendor already has payment_paid rules (review m-4)", async () => {
     await render([rule("no_show", { status: "inactive" }), rule("watched_not_bought", { status: "inactive" }), rule("purchased", { otherPaymentRules: 2 })]);
     const choice = container.querySelector<HTMLElement>("[data-followup-trio-purchased-choice]")!;
@@ -222,7 +260,7 @@ describe("LiveFollowupTrio", () => {
     expect((mocks.applyFollowupTrioAction.mock.calls[0][0] as FormData).get("purchased_choice")).toBe("create");
   });
 
-  it("sends skip for 已購買 while the merchant leaves it unchecked, and says it was not created", async () => {
+  it("sends no 已購買 choice while the merchant leaves it unchecked, and says it was not created (re-review R-2)", async () => {
     mocks.applyFollowupTrioAction.mockResolvedValueOnce({
       status: "success",
       rules: [rule("no_show", { status: "inactive" }), rule("watched_not_bought", { status: "inactive" }), rule("purchased", { otherPaymentRules: 1 })],
@@ -232,7 +270,7 @@ describe("LiveFollowupTrio", () => {
     expect(container.textContent).toContain("「已購買」對你商店的所有訂單觸發");
     await act(async () => { applyButton()!.click(); });
     await settle();
-    expect((mocks.applyFollowupTrioAction.mock.calls[0][0] as FormData).get("purchased_choice")).toBe("skip");
+    expect((mocks.applyFollowupTrioAction.mock.calls[0][0] as FormData).has("purchased_choice")).toBe(false);
     expect(container.querySelector('[role="status"]')?.textContent).toBe("已建立 2 條規則，全部是停用狀態，還不會寄出任何信。請到自動化設定確認後逐條啟用。「已購買」沒有建立：你已經有其他付款完成的規則。");
   });
 });

@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import {
   automationConditionMatches,
@@ -115,6 +116,7 @@ describe("applyFollowupTrio in one transaction", () => {
 
   function fakeDb(otherPaymentRules = 0) {
     const tx = {
+      $executeRaw: vi.fn().mockResolvedValue(0),
       automationRule: { createMany: vi.fn().mockResolvedValue({ count: 1 }), count: vi.fn().mockResolvedValue(otherPaymentRules), findFirst: vi.fn().mockResolvedValue(null) },
       automationRuleStep: { create: vi.fn() },
       auditLog: { create: vi.fn() },
@@ -126,12 +128,16 @@ describe("applyFollowupTrio in one transaction", () => {
   it("writes nothing for a rule whose closed-beta grant is missing, and audits each rule it creates inside the transaction", async () => {
     const { db, tx } = fakeDb();
     const result = await applyFollowupTrio(db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor });
-    expect(result.outcomes).toEqual([
+    expect(result).toEqual({ status: "applied", outcomes: [
       { kind: "no_show", outcome: "needs_platform" },
       { kind: "watched_not_bought", outcome: "needs_platform" },
       { kind: "purchased", outcome: "created" },
-    ]);
+    ] });
     expect(db.$transaction).toHaveBeenCalledTimes(1);
+    // Re-review N-1: the lock wait is bounded before any rule is read or written.
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+    expect((tx.$executeRaw.mock.calls[0][0] as TemplateStringsArray).join("")).toBe("SET LOCAL lock_timeout = '5s'");
+    expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.automationRule.createMany.mock.invocationCallOrder[0]);
     expect(tx.automationRule.createMany).toHaveBeenCalledTimes(1);
     expect(tx.automationRule.createMany.mock.calls[0][0]).toMatchObject({
       data: [{ id: followupTrioRuleId("vendor-1", "purchased"), vendorId: "vendor-1", trigger: "payment_paid", isActive: false }],
@@ -161,6 +167,16 @@ describe("applyFollowupTrio in one transaction", () => {
     await expect(applyFollowupTrio(refused.db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor, purchased: "skip" }))
       .resolves.toMatchObject({ outcomes: [{ kind: "no_show" }, { kind: "watched_not_bought" }, { kind: "purchased", outcome: "skipped" }] });
     expect(refused.tx.automationRule.createMany).not.toHaveBeenCalled();
+  });
+
+  it("answers busy, instead of failing, when a rule stays locked past the lock timeout (re-review N-1)", async () => {
+    const lockTimeout = new Prisma.PrismaClientKnownRequestError("Transaction already closed", { code: "P2028", clientVersion: "test" });
+    const db = { $transaction: vi.fn().mockRejectedValue(lockTimeout) };
+    await expect(applyFollowupTrio(db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor }))
+      .resolves.toEqual({ status: "busy" });
+    const other = { $transaction: vi.fn().mockRejectedValue(new Error("boom")) };
+    await expect(applyFollowupTrio(other as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor }))
+      .rejects.toThrow("boom");
   });
 });
 

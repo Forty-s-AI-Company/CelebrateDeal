@@ -28,6 +28,8 @@ import {
 import { isFeatureEnabled, type FeatureGateVendor, type GatedFeature } from "@/lib/vendor-feature-toggles";
 import { auditSnapshot } from "@/lib/audit";
 import { rescheduleActiveRunsForAutomationRule } from "@/lib/automation-delayed-steps";
+import { reportCancelledRuleLockWait } from "@/lib/automation-rule-lock";
+import { isRuleWriteBusy } from "@/lib/serializable-retry";
 
 /**
  * WO-B5「追單三件套」(docs/domain-workflows.md「追單三件套」): the three
@@ -60,7 +62,10 @@ import { rescheduleActiveRunsForAutomationRule } from "@/lib/automation-delayed-
  * (followupTrioRuleId) and inserted with ON CONFLICT DO NOTHING, so pressing
  * the button twice (or in two tabs at once) leaves one rule and one step. A
  * rule the merchant deleted is created again by the next apply, and so is the
- * e-mail step of a 看過沒買 rule whose steps were all deleted (review m-2).
+ * e-mail step of a 看過沒買 rule whose steps were all deleted (review m-2),
+ * but only while that rule is switched off (re-review R-1): restoring it on a
+ * rule that is on would start its e-mails without the merchant switching
+ * anything on.
  * No id comes from the request: the vendor is the session's, and every read
  * and write is bound to it.
  */
@@ -178,13 +183,15 @@ export function parseFollowupTrioEmails(input: Partial<Record<FollowupTrioEditab
 
 /**
  * - `created`: the rule (and its step) was written switched off.
- * - `step_restored`: the 看過沒買 rule existed without any step; its e-mail step was written again (review m-2).
+ * - `step_restored`: the 看過沒買 rule existed switched off without any step; its e-mail step was written again (review m-2).
+ * - `step_missing_active`: the 看過沒買 rule is switched on without any step; the step is not
+ *   restored, since that would start its e-mails at once (re-review R-1). Switch it off first.
  * - `exists`: nothing to do.
  * - `needs_platform`: a closed-beta grant is missing; nothing written.
  * - `skipped`: 已購買 not created because the merchant chose so, or by default
  *   because the vendor has other payment_paid rules (review m-4).
  */
-export type FollowupTrioApplyOutcome = "created" | "step_restored" | "exists" | "needs_platform" | "skipped";
+export type FollowupTrioApplyOutcome = "created" | "step_restored" | "step_missing_active" | "exists" | "needs_platform" | "skipped";
 
 /** Who pressed the button, for the audit logs written inside the apply transaction (review m-3). */
 export type FollowupTrioAuditActor = { actorId: string; actorLabel: string; ipAddress: string | null; userAgent: string | null };
@@ -243,18 +250,21 @@ function createTrioStep(context: ApplyContext, ruleId: string, step: NonNullable
  * An existing trio rule: `exists`, or for 看過沒買 whose steps were all
  * deleted, its e-mail step written again under the rule's row lock (the same
  * lock as a step saved in /settings/automations), with its runs rescheduled.
+ * The lock also holds the rule's on/off state still: a rule that is switched
+ * on keeps its missing step (`step_missing_active`, re-review R-1).
  */
 async function completeExistingRule(context: ApplyContext, kind: FollowupTrioKind, id: string, definition: TrioRuleDefinition): Promise<FollowupTrioApplyOutcome> {
   const existing = definition.step
-    ? await context.tx.$queryRaw<Array<{ id: string }>>`
-        SELECT "id" FROM "AutomationRule" WHERE "id" = ${id} AND "vendorId" = ${context.vendorId} FOR UPDATE
+    ? await context.tx.$queryRaw<Array<{ id: string; isActive: boolean }>>`
+        SELECT "id", "isActive" FROM "AutomationRule" WHERE "id" = ${id} AND "vendorId" = ${context.vendorId} FOR UPDATE
       `
-    : await context.tx.automationRule.findMany({ where: { id, vendorId: context.vendorId }, select: { id: true } });
+    : await context.tx.automationRule.findMany({ where: { id, vendorId: context.vendorId }, select: { id: true, isActive: true } });
   // The id is this vendor's own; a row under it that is not this vendor's would be a hash collision.
   if (!existing[0]) throw new Error("Follow-up trio rule id is taken outside this vendor.");
   if (!definition.step) return "exists";
   const steps = await context.tx.automationRuleStep.count({ where: { vendorId: context.vendorId, ruleId: id } });
   if (steps > 0) return "exists";
+  if (existing[0].isActive) return "step_missing_active";
   await createTrioStep(context, id, definition.step);
   await rescheduleActiveRunsForAutomationRule(context.tx, { vendorId: context.vendorId, ruleId: id, now: new Date() });
   await trioAuditLog(context, "restore_automation_followup_trio_step", id, { kind, step: definition.step });
@@ -288,7 +298,9 @@ async function applyTrioRule(context: ApplyContext, kind: FollowupTrioKind, defi
 /**
  * Creates each missing rule the vendor's grants allow, switched off, in one
  * transaction with its steps and audit logs (all or nothing, review m-3).
- * Returns every kind's outcome.
+ * Returns every kind's outcome, or `busy` when a rule stayed locked (by the
+ * worker, a step edit or a toggle) past the lock timeout: then nothing was
+ * written (re-review N-1, the same 5 s as the step editor and the toggle).
  */
 export async function applyFollowupTrio(
   db: Database,
@@ -299,27 +311,40 @@ export async function applyFollowupTrio(
     actor: FollowupTrioAuditActor;
   },
 ) {
-  const vendorId = input.vendor.id;
   const definitions = new Map(FOLLOWUP_TRIO_KINDS
     .filter((kind) => missingFeatures(input.vendor, kind).length === 0)
     .map((kind) => [kind, validatedDefinition(kind, input.emails)]));
-  const outcomes = await db.$transaction(async (tx) => {
-    const context: ApplyContext = { tx, vendorId, actor: input.actor };
-    const skipPurchased = input.purchased === "skip" || (input.purchased === undefined && await tx.automationRule.count({
-      where: { vendorId, trigger: "payment_paid", id: { not: followupTrioRuleId(vendorId, "purchased") } },
-    }) > 0);
-    const result: Array<{ kind: FollowupTrioKind; outcome: FollowupTrioApplyOutcome }> = [];
-    for (const kind of FOLLOWUP_TRIO_KINDS) {
-      const definition = definitions.get(kind);
-      if (!definition) result.push({ kind, outcome: "needs_platform" });
-      else if (kind === "purchased" && skipPurchased) {
-        const existing = await tx.automationRule.findFirst({ where: { id: followupTrioRuleId(vendorId, kind), vendorId }, select: { id: true } });
-        result.push({ kind, outcome: existing ? "exists" : "skipped" });
-      }
-      else result.push({ kind, outcome: await applyTrioRule(context, kind, definition) });
+  try {
+    return { status: "applied" as const, outcomes: await db.$transaction((tx) => applyInTransaction(tx, input, definitions), TRIO_TRANSACTION_OPTIONS) };
+  } catch (error) {
+    if (!isRuleWriteBusy(error)) throw error;
+    reportCancelledRuleLockWait(error);
+    return { status: "busy" as const };
+  }
+}
+
+/** One press inside its transaction; each rule lock waits at most 5 s (re-review N-1). */
+async function applyInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { vendor: { id: string }; purchased?: FollowupTrioPurchasedChoice; actor: FollowupTrioAuditActor },
+  definitions: Map<FollowupTrioKind, TrioRuleDefinition>,
+) {
+  const vendorId = input.vendor.id;
+  await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+  const context: ApplyContext = { tx, vendorId, actor: input.actor };
+  const skipPurchased = input.purchased === "skip" || (input.purchased === undefined && await tx.automationRule.count({
+    where: { vendorId, trigger: "payment_paid", id: { not: followupTrioRuleId(vendorId, "purchased") } },
+  }) > 0);
+  const result: Array<{ kind: FollowupTrioKind; outcome: FollowupTrioApplyOutcome }> = [];
+  for (const kind of FOLLOWUP_TRIO_KINDS) {
+    const definition = definitions.get(kind);
+    if (!definition) result.push({ kind, outcome: "needs_platform" });
+    else if (kind === "purchased" && skipPurchased) {
+      const existing = await tx.automationRule.findFirst({ where: { id: followupTrioRuleId(vendorId, kind), vendorId }, select: { id: true } });
+      result.push({ kind, outcome: existing ? "exists" : "skipped" });
     }
-    return result;
-  }, TRIO_TRANSACTION_OPTIONS);
-  return { outcomes };
+    else result.push({ kind, outcome: await applyTrioRule(context, kind, definition) });
+  }
+  return result;
 }
 

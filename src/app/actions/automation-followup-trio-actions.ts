@@ -30,6 +30,8 @@ export type FollowupTrioActionResult =
 
 const SECURITY_EXPIRED = "安全驗證已失效，請重新整理頁面後再試一次。";
 const AUTOMATIONS_PATH = "/settings/automations";
+/** Re-review N-1: a rule stayed locked past the lock timeout; the transaction wrote nothing. */
+const BUSY = "規則正在被其他人修改或執行，這次沒有建立或補回任何規則。請稍後再按一次「一鍵套用」。";
 
 /** One text value bounded a little past its limit, so the validator still sees an over-long value. */
 function boundedText(formData: FormData, key: string, maximum: number) {
@@ -38,7 +40,11 @@ function boundedText(formData: FormData, key: string, maximum: number) {
   return values[0].slice(0, maximum * 2 + 1);
 }
 
-/** The merchant's 已購買 choice (review m-4); anything else leaves the default (skip it when the vendor has other payment_paid rules). */
+/**
+ * The merchant's 已購買 choice (review m-4). The studio sends `create` only
+ * when the merchant ticks the box (re-review R-2); without it the server
+ * decides inside the transaction from the vendor's current payment_paid rules.
+ */
 function purchasedChoice(formData: FormData): FollowupTrioPurchasedChoice {
   const value = formData.get(FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD);
   if (value === FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE) return "create";
@@ -76,12 +82,14 @@ export async function applyFollowupTrioAction(formData: FormData): Promise<Follo
   }
   const db = getDb();
   const meta = await requestAuditMeta();
-  const { outcomes } = await applyFollowupTrio(db, {
+  const applied = await applyFollowupTrio(db, {
     vendor,
     emails: emails.emails,
     purchased: purchasedChoice(formData),
     actor: { actorId: user.id, actorLabel: member.role, ipAddress: meta.ipAddress, userAgent: meta.userAgent },
   });
+  if (applied.status === "busy") return { status: "error", message: BUSY };
+  const { outcomes } = applied;
   if (outcomes.some(({ outcome }) => outcome === "created" || outcome === "step_restored")) revalidatePath(AUTOMATIONS_PATH);
   return { status: "success", rules: await loadFollowupTrioState(db, vendor), outcomes };
 }

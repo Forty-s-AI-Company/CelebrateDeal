@@ -11,7 +11,6 @@ import {
   FOLLOWUP_TRIO_NO_SHOW_DEVICE_NOTE,
   FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE,
   FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD,
-  FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP,
   followupTrioEmailFieldName,
   followupTrioPaymentRuleNote,
   type FollowupTrioEditableKind,
@@ -41,6 +40,9 @@ const EMAIL_LABELS: Record<FollowupTrioEditableKind, { title: string; variables:
 
 const NETWORK_ERROR = "連線中斷，沒有收到結果。每次套用要嘛全部建立、要嘛都不建立；請重新整理頁面確認，再按一次也不會重複建立。";
 
+/** Re-review R-1: a 看過沒買 rule that is switched on never gets its step back from here (it would start sending at once). */
+const ACTIVE_STEP_NOT_RESTORED = "「看過沒買」規則啟用中，沒有補回追蹤信步驟：補回後會立刻開始寄信。要補回請先到自動化設定停用這條規則，再按一次「一鍵套用」。";
+
 /** Enter in a one-line field must not submit the studio form around it. */
 function keepEnterInside(event: KeyboardEvent<HTMLInputElement>) {
   if (event.key === "Enter") event.preventDefault();
@@ -52,6 +54,7 @@ function applyResultMessage(outcomes: Array<{ kind: FollowupTrioRuleState["kind"
   const parts: string[] = [];
   if (count > 0) parts.push(`已建立 ${count} 條規則，全部是停用狀態，還不會寄出任何信。請到自動化設定確認後逐條啟用。`);
   if (outcomes.some(({ outcome }) => outcome === "step_restored")) parts.push("已補回「看過沒買」1 天後寄出的追蹤信步驟。");
+  if (outcomes.some(({ outcome }) => outcome === "step_missing_active")) parts.push(ACTIVE_STEP_NOT_RESTORED);
   if (outcomes.some(({ outcome }) => outcome === "skipped")) parts.push("「已購買」沒有建立：你已經有其他付款完成的規則。");
   return parts.length > 0 ? parts.join("") : "這些規則先前已經建立，沒有重複建立。";
 }
@@ -62,6 +65,13 @@ function unavailableNote(rule: FollowupTrioRuleState) {
   if (rule.status === "not_created") return `${missing}開通前套用不會建立這條規則，開通後再按一次「一鍵套用」即可補上。`;
   if (rule.status === "inactive") return `${missing}開通前這條規則不能啟用。`;
   return `${missing}開通前這條規則不會寄信。`;
+}
+
+/** How the merchant gets the deleted step back (re-review R-1: only on a rule that is switched off). */
+function stepMissingHint(rule: FollowupTrioRuleState) {
+  if (!rule.available) return "";
+  if (rule.status === "active") return "規則啟用中，「一鍵套用」不會補回步驟，因為補回後會立刻開始寄信；要補回請先到自動化設定停用這條規則，再按一次「一鍵套用」。";
+  return "再按一次「一鍵套用」會補回 1 天後寄出的追蹤信。";
 }
 
 function TrioRuleItem({ rule }: { rule: FollowupTrioRuleState }) {
@@ -77,8 +87,8 @@ function TrioRuleItem({ rule }: { rule: FollowupTrioRuleState }) {
       <p><span className="font-medium text-slate-800">信件：</span>{copy.email}</p>
       {rule.kind === "no_show" ? <p className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">{FOLLOWUP_TRIO_NO_SHOW_DEVICE_NOTE}</p> : null}
       {rule.stepMissing ? (
-        <p className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">
-          這條規則的追蹤信步驟已被刪除，目前只會貼標籤、不會寄信。{rule.available ? "再按一次「一鍵套用」會補回 1 天後寄出的追蹤信。" : ""}
+        <p data-followup-trio-step-missing className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">
+          這條規則的追蹤信步驟已被刪除，目前只會貼標籤、不會寄信。{stepMissingHint(rule)}
         </p>
       ) : null}
       {rule.available ? null : <p className="rounded-md bg-slate-100 px-3 py-2 text-slate-700">{unavailableNote(rule)}</p>}
@@ -160,7 +170,8 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
   // Review m-4: with other payment_paid rules the 已購買 rule is opt-in (both would thank the buyer).
   const [includePurchased, setIncludePurchased] = useState(false);
   const purchasedAsks = Boolean(purchasedRule && purchasedRule.status === "not_created" && purchasedRule.available && otherPaymentRules > 0);
-  const actionable = rules.filter((rule) => rule.available && (rule.status === "not_created" || rule.stepMissing));
+  // Re-review R-1: a missing step is restored only on a rule that is switched off.
+  const actionable = rules.filter((rule) => rule.available && (rule.status === "not_created" || (rule.stepMissing && rule.status === "inactive")));
   const creatable = actionable.filter((rule) => rule.kind !== "purchased" || !purchasedAsks || includePurchased);
   const created = rules.filter((rule) => rule.status !== "not_created");
 
@@ -176,7 +187,8 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
       data.set(followupTrioEmailFieldName(kind, "subject"), emails[kind].subject);
       data.set(followupTrioEmailFieldName(kind, "body"), emails[kind].body);
     }
-    data.set(FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD, !purchasedAsks || includePurchased ? FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE : FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP);
+    // Re-review R-2: only the merchant's tick is sent; otherwise the server decides from the vendor's rules at that moment.
+    if (purchasedAsks && includePurchased) data.set(FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD, FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE);
     setMessage(null);
     startTransition(async () => {
       try {
