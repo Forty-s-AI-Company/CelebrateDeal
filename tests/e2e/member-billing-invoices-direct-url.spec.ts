@@ -296,8 +296,6 @@ test("active member is denied billing invoices before tenant query or MFA", asyn
       formatCurrency(invoice.subtotalCents),
       formatCurrency(invoice.taxCents),
       formatCurrency(invoice.totalCents),
-      invoice.status,
-      invoice.status === "paid" ? "已付款" : "待付款",
       formatDateTime(invoice.createdAt),
       invoice.dueAt ? formatDateTime(invoice.dueAt) : "",
       invoice.paidAt ? formatDateTime(invoice.paidAt) : "",
@@ -308,6 +306,17 @@ test("active member is denied billing invoices before tenant query or MFA", asyn
         value.length > 0 &&
         value !== "NT$0",
     );
+
+    // F-062: the localized status labels ("待付款", "已付款") are ordinary words
+    // that also occur in dashboard HTML (metric help text), so they are no
+    // longer substring canaries for the protected payload or the final HTML.
+    // Every invoice keeps unique substring canaries (id, number, amounts,
+    // dates, path) above; a leaked status is checked as an element whose
+    // entire text is the status label.
+    const statusCanaries = invoices.flatMap((invoice) => [
+      invoice.status,
+      invoice.status === "paid" ? "已付款" : "待付款",
+    ]);
 
     const posts: string[] = [];
     const external: string[] = [];
@@ -410,7 +419,7 @@ test("active member is denied billing invoices before tenant query or MFA", asyn
     ]) {
       await expect(page.getByText(deniedText, { exact: true })).toHaveCount(0);
     }
-    for (const canary of invoiceCanaries) {
+    for (const canary of [...invoiceCanaries, ...statusCanaries]) {
       await expect(page.getByText(canary, { exact: true })).toHaveCount(0);
     }
 

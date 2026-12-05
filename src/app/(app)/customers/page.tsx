@@ -1,4 +1,5 @@
 import { Card, PageHeader } from "@/components/ui";
+import { MetricHelp } from "@/components/metric-help";
 import { CsrfField } from "@/components/csrf-field";
 import { CustomerCrmWorkbench } from "@/components/customer-crm-workbench";
 import { requireVendorManagerContext } from "@/lib/auth";
@@ -21,8 +22,8 @@ export default async function CustomersPage() {
         ["全部學員", allCustomers.length, "包含報名、觀看與購買紀錄"],
         ["已預約諮詢", booked, "目前狀態為已排程"],
         ["高意向學員", hot, "依既有標籤真實統計"],
-        ["成交轉換率", allCustomers.length ? `${Math.round(won / allCustomers.length * 100)}%` : "0%", `${won} 位已成交`],
-      ].map(([label, value, hint]) => <Card key={String(label)}><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-2xl font-semibold text-slate-950">{value}</p><p className="mt-1 text-xs text-slate-500">{hint}</p></Card>)}
+        ["成交轉換率", allCustomers.length ? `${Math.round(won / allCustomers.length * 100)}%` : "0%", `${won} 位已成交（由你手動標記，不是付款資料）`],
+      ].map(([label, value, hint]) => <Card key={String(label)}><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-2xl font-semibold text-slate-950">{value}</p><p className="mt-1 text-xs text-slate-500">{hint}</p>{label === "成交轉換率" ? <MetricHelp metric="customerWonRate" className="mt-2" /> : null}</Card>)}
     </div>
     <CustomerCrmWorkbench initialState={{ status: "idle", message: "", items: allCustomers }} csrfField={<CsrfField />} />
   </div>;

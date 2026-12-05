@@ -16,6 +16,7 @@ const SCREEN_TEXT_TS_FILES = [
   "src/lib/status-labels.ts",
   "src/lib/app-navigation.ts",
   "src/lib/analytics-funnel.ts",
+  "src/lib/metric-definitions.ts",
 ];
 
 const EXEMPTIONS: Exemption[] = [

@@ -77,6 +77,18 @@ describe("Dashboard KPI metric wording", () => {
   });
 });
 
+describe("Dashboard KPI metric help", () => {
+  it("puts a keyboard-operable explanation button next to every KPI without moving the value", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    for (const name of ["觀看人次", "報名", "完成 Email 驗證", "商品點擊", "訂單建立", "完成付款且未退款的訂單", "完成付款且未退款的金額", "Email 寄送成功", "Email 寄送失敗", "已驗證報名數 ÷ 觀看人次", "真實留言", "排程留言腳本"]) {
+      expect(html).toContain(`aria-label="${name}怎麼算"`);
+    }
+    expect(html.match(/aria-expanded="false"/g)).toHaveLength(12);
+    expect(html).toContain("不是「人數」");
+    expect(html).toMatch(/近 7 天觀看人次<\/p><p[^>]*>5<\/p>/);
+  });
+});
+
 describe("Dashboard KPI presentation", () => {
   it("collapses empty metrics without removing metric names or issuing extra reads", async () => {
     probe.empty = true;

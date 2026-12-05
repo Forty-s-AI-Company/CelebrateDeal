@@ -181,6 +181,10 @@ describe("/lives/[id]/analytics route", () => {
     expect(html).toMatch(/Email 失敗<\/p><p[^>]*>3<\/p>/);
     expect(html).toMatch(/排程留言腳本<\/p><p[^>]*>7<\/p>/);
     expect(html).toContain("設定數，不列入轉換率");
+    for (const name of ["觀看人次", "報名", "完成 Email 驗證", "商品點擊", "按鈕點擊", "播放進度", "真實留言", "直播來源訂單", "直播來源已付款訂單", "直播來源未付款訂單", "Email 寄送成功", "Email 寄送失敗", "排程留言腳本"]) {
+      expect(html).toContain(`aria-label="${name}怎麼算"`);
+    }
+    expect(html).toContain("不是「還沒付款的訂單」");
     expect(html).toContain(`href="/lives/${live.id}/analytics/messages/export"`);
   });
 
