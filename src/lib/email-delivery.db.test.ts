@@ -17,7 +17,7 @@ vi.mock("@/lib/delayed-step-runs", async (importOriginal) => ({
 import { getDb } from "@/lib/db";
 import { TransactionalEmailError } from "@/lib/email";
 import { countPendingSequenceEmails } from "@/lib/delayed-step-runs";
-import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
+import { createEmailRecipientHash, createEmailUnsubscribeToken, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { PERSONAL_WATCH_LINK_LABEL, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import {
   dispatchEmailDelivery,
@@ -35,6 +35,7 @@ import {
 import { applyEmailProviderOutcome } from "@/lib/email-provider-events";
 import { signResendWebhookPayload } from "@/lib/resend-webhook-signature";
 import { POST } from "@/app/api/webhooks/resend/route";
+import { POST as unsubscribePOST } from "@/app/api/email/unsubscribe/route";
 
 const createdVendorIds: string[] = [];
 
@@ -865,5 +866,75 @@ describe("provider bounce and complaint write-back (WO-D4)", () => {
       .resolves.toEqual({ status: "ineligible" });
     // A reported row is never picked up again by the dispatcher.
     expect(await dispatchEmailDelivery(delivered.id)).toEqual({ status: "not_due" });
+  });
+});
+
+describe("unsubscribe link never weakens a bounce or complaint (WO-D4, review M1)", () => {
+  function unsubscribeRequest(deliveryId: string) {
+    return new Request("https://g7-07.example.test/api/email/unsubscribe", {
+      method: "POST",
+      headers: { origin: "https://g7-07.example.test", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: createEmailUnsubscribeToken(deliveryId) }),
+    });
+  }
+
+  /** A queued fixed-session cancellation notice to LEAD_EMAIL, made before any suppression exists. */
+  async function queuedCancellationNotice(vendor: { id: string; name: string }, prefix: string) {
+    const [id] = await queueConfirmations(vendor, prefix, 1);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { trigger: "fixed_session_cancelled" } });
+    return id!;
+  }
+
+  it.each([
+    ["complaint", COMPLAINT],
+    ["bounce", HARD_BOUNCE],
+  ] as const)("keeps %s after an unsubscribe click, and still skips the cancellation notice", async (reason, outcome) => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, `d4-m1-${reason}`);
+    const notice = await queuedCancellationNotice(vendor, `d4-m1-${reason}-notice`);
+    await applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome });
+    const before = await suppressionOf(vendor.id);
+    expect(before).toMatchObject({ reason, source: "provider_webhook", resubscribedAt: null });
+
+    const response = await unsubscribePOST(unsubscribeRequest(sent.id));
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("https://g7-07.example.test/unsubscribe?status=done");
+    expect(await suppressionOf(vendor.id)).toMatchObject({
+      reason,
+      source: "provider_webhook",
+      suppressedAt: before!.suppressedAt,
+      resubscribedAt: null,
+    });
+    expect(await getDb().emailSuppression.count({ where: { vendorId: vendor.id } })).toBe(1);
+
+    provider.send.mockClear();
+    expect(await dispatchEmailDelivery(notice)).toEqual({ status: "suppressed" });
+    expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("still lets the cancellation notice through a plain unsubscribe, and a later complaint strengthens it", async () => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, "d4-m1-plain");
+    const first = await queuedCancellationNotice(vendor, "d4-m1-plain-first");
+    const second = await queuedCancellationNotice(vendor, "d4-m1-plain-second");
+
+    expect((await unsubscribePOST(unsubscribeRequest(sent.id))).status).toBe(303);
+    const unsubscribed = await suppressionOf(vendor.id);
+    expect(unsubscribed).toMatchObject({ reason: "recipient_request", source: "unsubscribe_link" });
+    // Past the suppression check (this synthetic notice has no real cancelled
+    // session behind it, so the later send-time check supersedes it instead).
+    const passed = await dispatchEmailDelivery(first);
+    expect(passed).not.toEqual({ status: "suppressed" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: first } })).not.toMatchObject({ status: "suppressed" });
+
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: COMPLAINT }))
+      .resolves.toMatchObject({ suppression: "strengthened" });
+    // The upgrade keeps the time the recipient first asked to stop (review N4).
+    expect(await suppressionOf(vendor.id)).toMatchObject({
+      reason: "complaint",
+      source: "provider_webhook",
+      suppressedAt: unsubscribed!.suppressedAt,
+    });
+    expect(await dispatchEmailDelivery(second)).toEqual({ status: "suppressed" });
   });
 });

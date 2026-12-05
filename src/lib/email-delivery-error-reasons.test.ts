@@ -197,4 +197,10 @@ describe("provider delivery reports (WO-D4)", () => {
     expect(describeEmailDeliveryError("provider_bounced_temporary")).not.toContain("不會再寄");
     expect(describeEmailDeliveryReason("provider_delivery_delayed")).toMatchObject({ tone: "info" });
   });
+
+  it("does not call every stopped address an unsubscribe (review m3)", () => {
+    const text = describeEmailDeliveryError("recipient_suppressed");
+    expect(text).not.toContain("已退訂");
+    for (const reason of ["退訂", "退信", "垃圾信"]) expect(text).toContain(reason);
+  });
 });

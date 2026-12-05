@@ -424,17 +424,14 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
 }
 
 /**
- * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
- * Unset keeps the platform defaults (20 per round; limit 1,000 a day, only
- * counted). An invalid value fails preflight and the runtime uses the default,
- * so a typo never stops mail or silently enforces the limit.
- */
-/**
  * WO-D4: `/api/webhooks/resend` writes delivery reports (delivered, delayed,
  * bounced, complained) back and stops mail to bounced or complaining
- * addresses. Without the secret the route refuses every request, so bounces
- * are not recorded: Production fails, everywhere else warns. A value that is
- * not a Resend `whsec_` key fails everywhere. Never echoes the value.
+ * addresses. Without the secret the route refuses every request (503), so
+ * bounces are not recorded, but sending itself is unaffected: a missing
+ * secret only warns, in every environment including Production, so a deploy
+ * is never blocked before the owner has created the Resend webhook (review
+ * m1). A value that is set but is not a Resend `whsec_` key fails everywhere.
+ * Never echoes the value.
  */
 function resendWebhookSecretCheck(env: NodeJS.ProcessEnv): EnvCheck {
   const key = RESEND_WEBHOOK_SECRET_ENV;
@@ -447,11 +444,17 @@ function resendWebhookSecretCheck(env: NodeJS.ProcessEnv): EnvCheck {
   }
   return {
     key,
-    status: isVercelProductionDeployment(env) ? "fail" : "warning",
-    message: "未設定 RESEND_WEBHOOK_SECRET；寄信服務的退信與投訴回報會被拒絕，系統不會自動停止寄到退信或投訴的地址（請由 owner 在 Resend 建立 webhook 後設定）",
+    status: "warning",
+    message: "未設定 RESEND_WEBHOOK_SECRET；寄信不受影響，但寄信服務的退信與投訴回報會被拒絕，系統不會自動停止寄到退信或投訴的地址（請由 owner 在 Resend 建立 webhook 後設定）",
   };
 }
 
+/**
+ * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
+ * Unset keeps the platform defaults (20 per round; limit 1,000 a day, only
+ * counted). An invalid value fails preflight and the runtime uses the default,
+ * so a typo never stops mail or silently enforces the limit.
+ */
 function emailDeliveryLimitChecks(env: NodeJS.ProcessEnv): EnvCheck[] {
   const batch = parseEmailDeliveryBatchLimit(env[EMAIL_DELIVERY_BATCH_LIMIT_ENV]);
   const daily = parseEmailDailyLimitPerVendor(env[EMAIL_DAILY_LIMIT_PER_VENDOR_ENV]);

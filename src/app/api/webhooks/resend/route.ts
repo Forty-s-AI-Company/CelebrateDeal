@@ -11,8 +11,9 @@ import { resendWebhookSecretFromEnv, verifyResendWebhookSignature } from "@/lib/
  *   `whsec_` key (503), before reading the body.
  * - Verifies the Svix signature over the exact raw body with a five-minute
  *   timestamp window; any failure is 401 and nothing is processed.
- * - A verified event for an unknown message is acknowledged with 200 so the
- *   provider does not retry it forever; only a processing failure is 500.
+ * - A verified event that is unreadable, of another type, or for an unknown
+ *   message is acknowledged with 200 so the provider does not retry it
+ *   forever; only a processing failure is 500.
  *
  * Logs carry the event type and outcome only: never the body, the address,
  * the signature or the secret.
@@ -49,17 +50,21 @@ export async function POST(request: Request) {
     return respond(401, { error: "Invalid signature" });
   }
 
+  // Review m5: a signed event this code cannot read is acknowledged (200), not
+  // rejected. A 4xx would make the provider retry it for days and finally
+  // disable the whole endpoint, losing every later bounce too. One log line
+  // records it, with the event name only when it is a handled one.
   let payload: unknown;
   try {
     payload = JSON.parse(rawBody);
   } catch {
-    logEvent({ outcome: "invalid_payload", status: 400 });
-    return respond(400, { error: "Invalid webhook payload" });
+    logEvent({ outcome: "unreadable_event", status: 200 });
+    return respond(200, { ok: true, handled: false });
   }
   const event = parseResendEmailEvent(payload);
   if (event.kind === "invalid") {
-    logEvent({ outcome: "invalid_payload", status: 400 });
-    return respond(400, { error: "Invalid webhook payload" });
+    logEvent({ outcome: "unreadable_event", ...(event.type ? { type: event.type } : {}), status: 200 });
+    return respond(200, { ok: true, handled: false });
   }
   if (event.kind === "ignored") {
     return respond(200, { ok: true, handled: false });

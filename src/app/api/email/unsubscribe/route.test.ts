@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
   emailDelivery: { findUnique: vi.fn(), updateMany: vi.fn() },
-  emailSuppression: { upsert: vi.fn() },
+  emailSuppression: { createMany: vi.fn(), updateMany: vi.fn() },
   delayedStepRun: { updateMany: vi.fn() },
   $transaction: vi.fn(),
 }));
@@ -17,7 +17,8 @@ beforeEach(() => {
   vi.stubEnv("CSRF_SECRET", "g7-07-unsubscribe-test-secret-longer-than-32-bytes");
   db.$transaction.mockImplementation(async (callback: (tx: typeof db) => Promise<unknown>) => callback(db));
   db.emailDelivery.updateMany.mockResolvedValue({ count: 2 });
-  db.emailSuppression.upsert.mockResolvedValue({ id: "suppression-1" });
+  db.emailSuppression.createMany.mockResolvedValue({ count: 1 });
+  db.emailSuppression.updateMany.mockResolvedValue({ count: 1 });
   db.delayedStepRun.updateMany.mockResolvedValue({ count: 1 });
 });
 
@@ -48,7 +49,7 @@ describe("POST /api/email/unsubscribe", () => {
     expect(db.emailDelivery.findUnique).not.toHaveBeenCalled();
   });
 
-  it("upserts a vendor-scoped suppression and cancels queued retries", async () => {
+  it("adds a vendor-scoped suppression and cancels queued retries", async () => {
     db.emailDelivery.findUnique.mockResolvedValue({
       vendorId: "vendor-1",
       recipientHash: "recipient-hash",
@@ -58,10 +59,28 @@ describe("POST /api/email/unsubscribe", () => {
 
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe("https://app.example.test/unsubscribe?status=done");
-    expect(db.emailSuppression.upsert).toHaveBeenCalledWith(expect.objectContaining({
-      where: { vendorId_recipientHash: { vendorId: "vendor-1", recipientHash: "recipient-hash" } },
-      create: expect.objectContaining({ reason: "recipient_request", source: "unsubscribe_link" }),
-    }));
+    expect(db.emailSuppression.createMany).toHaveBeenCalledWith({
+      data: [{
+        vendorId: "vendor-1",
+        recipientHash: "recipient-hash",
+        recipientMaskedEmail: "l***@example.test",
+        reason: "recipient_request",
+        source: "unsubscribe_link",
+      }],
+      skipDuplicates: true,
+    });
+    // WO-D4 (review M1): never written over a bounce or complaint row.
+    expect(db.emailSuppression.updateMany).toHaveBeenCalledWith({
+      where: {
+        vendorId: "vendor-1",
+        recipientHash: "recipient-hash",
+        OR: [
+          { resubscribedAt: { not: null } },
+          { reason: { in: ["recipient_request"] } },
+        ],
+      },
+      data: expect.objectContaining({ reason: "recipient_request", source: "unsubscribe_link", resubscribedAt: null }),
+    });
     expect(db.emailDelivery.updateMany).toHaveBeenCalledWith({
       where: {
         vendorId: "vendor-1",

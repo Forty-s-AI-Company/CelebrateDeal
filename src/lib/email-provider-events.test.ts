@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   applyEmailProviderOutcome,
   outcomeForEvent,
+  ProviderEventConflictError,
   parseResendEmailEvent,
   providerOutcomeRank,
 } from "@/lib/email-provider-events";
@@ -24,9 +25,14 @@ describe("parseResendEmailEvent (WO-D4)", () => {
   it("ignores other event types and rejects malformed events", () => {
     expect(parseResendEmailEvent({ type: "email.clicked", data: {} })).toEqual({ kind: "ignored", type: "email.clicked" });
     expect(parseResendEmailEvent({ type: "contact.created" })).toEqual({ kind: "ignored", type: "contact.created" });
-    for (const payload of [null, [], "text", {}, { type: 7 }, { type: "x".repeat(65) }, { type: "email.delivered" },
-      { type: "email.delivered", data: { email_id: "" } }, { type: "email.delivered", data: { email_id: "id with space" } }]) {
-      expect(parseResendEmailEvent(payload), JSON.stringify(payload)).toEqual({ kind: "invalid" });
+    for (const payload of [null, [], "text", {}, { type: 7 }, { type: "x".repeat(65) }]) {
+      expect(parseResendEmailEvent(payload), JSON.stringify(payload)).toEqual({ kind: "invalid", type: null });
+    }
+    // A handled event type with fields this code cannot read keeps the type
+    // (a fixed event name) for the log line, and nothing else.
+    for (const payload of [{ type: "email.delivered" }, { type: "email.delivered", data: { email_id: "" } },
+      { type: "email.delivered", data: { email_id: "id with space" } }, { type: "email.bounced", data: { email_id: "x".repeat(201) } }]) {
+      expect(parseResendEmailEvent(payload), JSON.stringify(payload)).toEqual({ kind: "invalid", type: payload.type });
     }
   });
 
@@ -97,5 +103,63 @@ describe("applyEmailProviderOutcome suppression of a resubscribed address (WO-D4
       where: expect.objectContaining({ id: "s-1", vendorId: "v-1", resubscribedAt }),
       data: expect.objectContaining({ reason: "complaint", source: "provider_webhook", resubscribedAt: null }),
     }));
+  });
+
+  it("never reactivates a resubscribed address from an event without a time (review N3)", async () => {
+    const resubscribedAt = new Date("2026-12-05T00:00:00.000Z");
+    const timeless = database(resubscribedAt);
+    const result = await applyEmailProviderOutcome({
+      providerMessageId: "re_1", outcome, occurredAt: null, now: new Date("2026-12-06T00:00:00.000Z"),
+      database: timeless.db as never,
+    });
+    expect(result).toMatchObject({ suppression: "unchanged" });
+    expect(timeless.updateSuppression).not.toHaveBeenCalled();
+  });
+});
+
+describe("applyEmailProviderOutcome suppression compare-and-set (WO-D4, review m4/N4)", () => {
+  // Each attempt reads the delivery and the suppression again; `counts` is the
+  // result of each suppression compare-and-set in turn.
+  function database(counts: number[]) {
+    const updateSuppression = vi.fn(async () => ({ count: counts.shift() ?? 1 }));
+    const tx = {
+      emailDelivery: {
+        findMany: vi.fn(async () => [{ id: "d-1", vendorId: "v-1", status: "sent", lastErrorCode: null, recipientHash: "h", recipientMaskedEmail: "m" }]),
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+      emailSuppression: {
+        findUnique: vi.fn(async () => ({ id: "s-1", vendorId: "v-1", reason: "recipient_request", resubscribedAt: null })),
+        create: vi.fn(),
+        updateMany: updateSuppression,
+      },
+      auditLog: { create: vi.fn(async () => ({})) },
+    };
+    const $transaction = vi.fn(async (operation: (client: typeof tx) => unknown) => operation(tx));
+    return { db: { ...tx, $transaction }, updateSuppression, $transaction };
+  }
+  const outcome = { status: "complained" as const, lastErrorCode: "provider_complained", suppressionReason: "complaint" as const };
+
+  it("strengthens an unsubscribe row without moving its original suppression time", async () => {
+    const fake = database([1]);
+    const result = await applyEmailProviderOutcome({ providerMessageId: "re_1", outcome, database: fake.db as never });
+    expect(result).toMatchObject({ status: "applied", suppression: "strengthened" });
+    expect(fake.updateSuppression).toHaveBeenCalledWith({
+      where: { id: "s-1", vendorId: "v-1", reason: "recipient_request", resubscribedAt: null },
+      data: { reason: "complaint", source: "provider_webhook" },
+    });
+  });
+
+  it("re-reads and retries when another writer changed the row first", async () => {
+    const fake = database([0, 1]);
+    const result = await applyEmailProviderOutcome({ providerMessageId: "re_1", outcome, database: fake.db as never });
+    expect(result).toMatchObject({ status: "applied", suppression: "strengthened" });
+    expect(fake.$transaction).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after a bounded number of attempts instead of reporting unchanged", async () => {
+    const fake = database([0, 0, 0, 0, 0, 0]);
+    await expect(applyEmailProviderOutcome({ providerMessageId: "re_1", outcome, database: fake.db as never }))
+      .rejects.toBeInstanceOf(ProviderEventConflictError);
+    expect(fake.$transaction).toHaveBeenCalledTimes(4);
   });
 });

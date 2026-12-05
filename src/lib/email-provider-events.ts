@@ -7,6 +7,11 @@ import {
   EMAIL_PROVIDER_DELIVERY_DELAYED_CODE,
   type EmailDeliveryProviderOutcomeStatus,
 } from "@/lib/email-delivery-status";
+import {
+  EMAIL_SUPPRESSION_BOUNCE_REASON,
+  EMAIL_SUPPRESSION_COMPLAINT_REASON,
+  emailSuppressionReasonStrength,
+} from "@/lib/email-suppression-reasons";
 import { isUniqueConstraintError } from "@/lib/live-slug";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 
@@ -28,8 +33,7 @@ import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/ser
 export const RESEND_WEBHOOK_ACTOR_LABEL = "webhook:resend";
 /** `EmailSuppression.source` of rows written from provider reports. */
 export const EMAIL_SUPPRESSION_PROVIDER_SOURCE = "provider_webhook";
-export const EMAIL_SUPPRESSION_BOUNCE_REASON = "bounce";
-export const EMAIL_SUPPRESSION_COMPLAINT_REASON = "complaint";
+export { EMAIL_SUPPRESSION_BOUNCE_REASON, EMAIL_SUPPRESSION_COMPLAINT_REASON };
 
 const PROVIDER_MESSAGE_ID = /^[A-Za-z0-9_.:-]{1,200}$/u;
 
@@ -49,7 +53,9 @@ export type EmailProviderOutcome = {
 export type ParsedResendEmailEvent =
   | { kind: "outcome"; type: string; providerMessageId: string; occurredAt: Date | null; outcome: EmailProviderOutcome }
   | { kind: "ignored"; type: string }
-  | { kind: "invalid" };
+  // `type` is set only when it is one of the handled event names above, so a
+  // log line can carry it without echoing anything the sender chose.
+  | { kind: "invalid"; type: string | null };
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -88,11 +94,11 @@ export function outcomeForEvent(type: string, data: Record<string, unknown>): Em
 export function parseResendEmailEvent(payload: unknown): ParsedResendEmailEvent {
   const event = record(payload);
   const type = event?.type;
-  if (!event || typeof type !== "string" || type.length === 0 || type.length > 64) return { kind: "invalid" };
+  if (!event || typeof type !== "string" || type.length === 0 || type.length > 64) return { kind: "invalid", type: null };
   if (!Object.hasOwn(EVENT_STATUS, type)) return { kind: "ignored", type };
   const data = record(event.data);
   const providerMessageId = data?.email_id;
-  if (!data || typeof providerMessageId !== "string" || !PROVIDER_MESSAGE_ID.test(providerMessageId)) return { kind: "invalid" };
+  if (!data || typeof providerMessageId !== "string" || !PROVIDER_MESSAGE_ID.test(providerMessageId)) return { kind: "invalid", type };
   const outcome = outcomeForEvent(type, data);
   if (!outcome) return { kind: "ignored", type };
   return { kind: "outcome", type, providerMessageId, occurredAt: parseTime(event.created_at), outcome };
@@ -114,12 +120,6 @@ export function providerOutcomeRank(status: string, lastErrorCode: string | null
   }
 }
 
-const SUPPRESSION_STRENGTH: Readonly<Record<string, number>> = {
-  recipient_request: 1,
-  [EMAIL_SUPPRESSION_BOUNCE_REASON]: 2,
-  [EMAIL_SUPPRESSION_COMPLAINT_REASON]: 3,
-};
-
 export type EmailProviderEventResult =
   | { status: "unknown_delivery" }
   | { status: "ambiguous_delivery" }
@@ -131,7 +131,7 @@ export type EmailProviderEventResult =
     suppression: "created" | "strengthened" | "reactivated" | "unchanged" | "none";
   };
 
-class ProviderEventConflictError extends Error {
+export class ProviderEventConflictError extends Error {
   constructor() {
     super("Email delivery changed while applying a provider event.");
     this.name = "ProviderEventConflictError";
@@ -145,15 +145,23 @@ type SuppressionInput = {
   recipientHash: string;
   recipientMaskedEmail: string;
   reason: string;
-  occurredAt: Date;
+  /** When the provider says the event happened; null when the event had no usable time. */
+  occurredAt: Date | null;
   now: Date;
 };
 
 /**
  * Adds the recipient to this vendor's do-not-send list. An active row is only
- * replaced by a stronger reason (recipient_request < bounce < complaint), so a
- * redelivered or older event never weakens it. A row the recipient
- * resubscribed is reactivated only by an event that happened after that.
+ * replaced by a stronger reason (`src/lib/email-suppression-reasons.ts`:
+ * recipient_request < bounce < complaint), so a redelivered or older event
+ * never weakens it. A row the recipient resubscribed is reactivated only by an
+ * event known to have happened after that; an event without a time never
+ * reactivates it.
+ *
+ * Every write is a compare-and-set on the row just read. If another writer
+ * (the unsubscribe link, or a concurrent event) changed the row first, this
+ * throws `ProviderEventConflictError` and the caller's bounded retry re-reads
+ * the row and decides again.
  */
 async function suppressRecipient(tx: Prisma.TransactionClient, input: SuppressionInput) {
   const where = { vendorId_recipientHash: { vendorId: input.vendorId, recipientHash: input.recipientHash } };
@@ -177,21 +185,25 @@ async function suppressRecipient(tx: Prisma.TransactionClient, input: Suppressio
     return "created" as const;
   }
   if (existing.resubscribedAt) {
-    if (input.occurredAt <= existing.resubscribedAt) return "unchanged" as const;
+    if (!input.occurredAt || input.occurredAt <= existing.resubscribedAt) return "unchanged" as const;
     const updated = await tx.emailSuppression.updateMany({
-      where: { id: existing.id, vendorId: input.vendorId, resubscribedAt: existing.resubscribedAt },
+      where: { id: existing.id, vendorId: input.vendorId, reason: existing.reason, resubscribedAt: existing.resubscribedAt },
       data: { reason: input.reason, source: EMAIL_SUPPRESSION_PROVIDER_SOURCE, suppressedAt: input.now, resubscribedAt: null },
     });
-    return updated.count === 1 ? "reactivated" as const : "unchanged" as const;
+    if (updated.count !== 1) throw new ProviderEventConflictError();
+    return "reactivated" as const;
   }
-  const current = SUPPRESSION_STRENGTH[existing.reason];
+  const current = emailSuppressionReasonStrength(existing.reason);
   // Unknown reasons are left alone: they are not ours to reinterpret.
-  if (current === undefined || current >= (SUPPRESSION_STRENGTH[input.reason] ?? 0)) return "unchanged" as const;
+  if (current === null || current >= (emailSuppressionReasonStrength(input.reason) ?? 0)) return "unchanged" as const;
   const updated = await tx.emailSuppression.updateMany({
     where: { id: existing.id, vendorId: input.vendorId, reason: existing.reason, resubscribedAt: null },
-    data: { reason: input.reason, source: EMAIL_SUPPRESSION_PROVIDER_SOURCE, suppressedAt: input.now },
+    // `suppressedAt` keeps the time the address was first put on the list
+    // (e.g. the unsubscribe click); the audit log records the upgrade.
+    data: { reason: input.reason, source: EMAIL_SUPPRESSION_PROVIDER_SOURCE },
   });
-  return updated.count === 1 ? "strengthened" as const : "unchanged" as const;
+  if (updated.count !== 1) throw new ProviderEventConflictError();
+  return "strengthened" as const;
 }
 
 /**
@@ -208,7 +220,8 @@ export async function applyEmailProviderOutcome(input: {
 }): Promise<EmailProviderEventResult> {
   const database = input.database ?? getDb();
   const now = input.now ?? new Date();
-  const occurredAt = input.occurredAt ?? now;
+  // No provider time: never treat the event as newer than a resubscription.
+  const occurredAt = input.occurredAt ?? null;
   const target = providerOutcomeRank(input.outcome.status, input.outcome.lastErrorCode)!;
 
   return withSerializableRetry(() => database.$transaction(async (tx) => {

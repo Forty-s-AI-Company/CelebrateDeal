@@ -322,6 +322,8 @@ describe("EmailDeliveryOperationsWorkbench", () => {
     expect(html).not.toMatch(/重新排程<\/button>/u);
     // 「已寄送」 counts every message the provider accepted.
     expect(html).toMatch(/已寄送<\/p><p[^>]*>7</u);
+    // ...while the `sent` filter lists only rows still waiting for a report (review m2).
+    expect(html).toContain('<option value="sent">已寄出（尚未回報）</option>');
     expect(html).not.toMatch(/\b(CTA|Stream|Webinar|Funnel|Studio|Pixel|onboarding|stepper)\b|Step \d/u);
     expect(html).not.toMatch(/text-slate-(?:[1-5]00)\b/u);
   });

@@ -41,7 +41,9 @@ const REASONS: Readonly<Record<string, Reason>> = {
   invalid_response: error("寄送服務回應異常。可稍後重新排程。"),
   internal: error("系統處理失敗。請稍後重試，若持續發生請聯絡客服。"),
   stale_delivery_lease: error("先前的寄送工作中斷，系統已回收並準備重試。"),
-  recipient_suppressed: neutral("收件者已退訂，此信不會寄送。"),
+  // WO-D4 (review m3): the stop list holds unsubscribes, hard bounces and
+  // spam complaints alike, so the text names all three.
+  recipient_suppressed: neutral("收件者在停止寄送名單中（退訂、退信或被回報為垃圾信），此信不會寄送。"),
   recipient_blacklisted: neutral("收件者在本商家黑名單中，此信（含學員登入信）不會寄送。"),
   config_superseded: neutral("直播或模板設定已更新，舊排程不會寄送。"),
   config_not_deliverable: neutral("直播或模板設定已更新，舊排程不會寄送。"),

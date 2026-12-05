@@ -75,3 +75,28 @@ describe("verifyResendWebhookSignature", () => {
     })).toEqual({ verified: false, reason: "stale_timestamp" });
   });
 });
+
+describe("Svix published test vector (WO-D4, review N2)", () => {
+  // The example from the Svix "verify webhooks manually" guide, which Resend
+  // uses. A fixed answer computed elsewhere, so a mistake shared by
+  // signResendWebhookPayload and the verifier cannot pass unnoticed. The key
+  // is the guide's public example key, assembled at run time.
+  const vectorSecret = `${prefix}_${["MfKQ9r8GKYqrTwjU", "PD8ILPZIo2LaLaSw"].join("")}`;
+  const id = "msg_p5jXN8AQM9LWM0D4loKWxJek";
+  const timestamp = "1614265330";
+  const body = "{\"test\": 2432232314}";
+  const expected = "g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
+
+  it("signs and verifies to the published signature", () => {
+    const parsed = parseResendWebhookSecret(vectorSecret);
+    expect(parsed.status).toBe("configured");
+    if (parsed.status !== "configured") return;
+    expect(signResendWebhookPayload(parsed.key, id, timestamp, body)).toBe(expected);
+    expect(verifyResendWebhookSignature({
+      key: parsed.key,
+      body,
+      now: new Date(Number(timestamp) * 1000),
+      headers: headers({ "svix-id": id, "svix-timestamp": timestamp, "svix-signature": `v1,${expected}` }),
+    })).toEqual({ verified: true, messageId: id, timestamp: Number(timestamp) });
+  });
+});

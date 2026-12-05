@@ -995,10 +995,13 @@ describe("RESEND_WEBHOOK_SECRET preflight (WO-D4)", () => {
     expect(JSON.stringify(report)).not.toContain(env[key]!.slice(prefix.length + 1));
   });
 
-  it("fails the production deployment when unset", () => {
+  it("only warns when unset in production, so a deploy is never blocked (review m1)", () => {
+    const withSecret = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production" });
     const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", [key]: undefined } as NodeJS.ProcessEnv);
-    expect(report.ok).toBe(false);
-    expect(check(report, key, "fail")?.message).toContain("未設定 RESEND_WEBHOOK_SECRET");
+    expect(check(report, key, "warning")?.message).toContain("未設定 RESEND_WEBHOOK_SECRET");
+    expect(report.checks.filter((item) => item.key === key && item.status === "fail")).toHaveLength(0);
+    // Removing the secret never turns a passing report into a failing one.
+    expect(report.ok).toBe(withSecret.ok);
   });
 
   it.each([
@@ -1015,10 +1018,12 @@ describe("RESEND_WEBHOOK_SECRET preflight (WO-D4)", () => {
     ["not base64", `${prefix}_not base64!`],
     ["too short", `${prefix}_${Buffer.alloc(8, 7).toString("base64")}`],
   ])("fails a malformed value everywhere (%s)", (_label, value) => {
-    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "preview", [key]: value });
-    expect(report.ok).toBe(false);
-    const failure = check(report, key, "fail");
-    expect(failure?.message).toContain("格式不正確");
-    expect(failure?.message).not.toContain(value);
+    for (const vercelEnv of ["preview", "production"]) {
+      const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: vercelEnv, [key]: value });
+      expect(report.ok).toBe(false);
+      const failure = check(report, key, "fail");
+      expect(failure?.message).toContain("格式不正確");
+      expect(failure?.message).not.toContain(value);
+    }
   });
 });

@@ -246,7 +246,9 @@ export function EmailDeliveryOperationsWorkbench({
               <option value="ATTENTION">需要注意</option>
               <option value="queued">等待寄送</option>
               <option value="sending">寄送中</option>
-              <option value="sent">已寄送</option>
+              {/* WO-D4 (review m2): the 「已寄送」 card counts every accepted
+                  message; this filter lists only those without a report yet. */}
+              <option value="sent">已寄出（尚未回報）</option>
               <option value="delivered">已送達</option>
               <option value="delivery_delayed">延遲</option>
               <option value="bounced">已退信</option>

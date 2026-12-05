@@ -217,10 +217,28 @@ describe("POST /api/webhooks/resend: refusal", () => {
     expect(response.status).toBe(200);
   });
 
-  it("rejects a verified body that is not a Resend e-mail event with 400", async () => {
-    expect((await POST(signedRequest("not json"))).status).toBe(400);
-    expect((await POST(signedRequest(JSON.stringify({ type: "email.bounced", data: {} })))).status).toBe(400);
+  it("acknowledges a verified body it cannot read with 200 and one log line without personal data (review m5)", async () => {
+    const unreadable = [
+      "not json",
+      JSON.stringify({ type: "email.bounced", data: {} }),
+      // e.g. a future provider id format, with the recipient still in the body
+      JSON.stringify({ type: "email.complained", data: { email_id: `id with spaces ${"x".repeat(200)}`, to: [RECIPIENT] } }),
+    ];
+    for (const body of unreadable) {
+      const response = await POST(signedRequest(body));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, handled: false });
+    }
     expect(state.deliveries[0]!.status).toBe("sent");
+    expect(state.suppressions).toEqual([]);
+    const lines = infoSpy.mock.calls.map((call: unknown[]) => JSON.parse(String(call[0])) as Record<string, unknown>);
+    expect(lines).toEqual([
+      { event: "resend_webhook_v1", path: "/api/webhooks/resend", outcome: "unreadable_event", status: 200 },
+      { event: "resend_webhook_v1", path: "/api/webhooks/resend", outcome: "unreadable_event", type: "email.bounced", status: 200 },
+      { event: "resend_webhook_v1", path: "/api/webhooks/resend", outcome: "unreadable_event", type: "email.complained", status: 200 },
+    ]);
+    expect(loggedText()).not.toContain(RECIPIENT);
+    expect(loggedText()).not.toContain("id with spaces");
   });
 });
 
