@@ -47,6 +47,9 @@ export const ACCOUNT_RATE_LIMITS = {
   // Failed TOTP/recovery-code verifications per account per day; beyond the
   // limit each further failure locks verification for an hour (#462 m3).
   mfa_verification_failures: { limit: 50, windowMs: 24 * 60 * 60_000 },
+  // WO-D1: registrant, customer and order CSV downloads per account, shared
+  // across the three exports (src/lib/personal-data-export.ts).
+  personal_data_export: { limit: 5, windowMs: 60_000 },
   // Not account limits: the Cloudflare Stream ready fallback
   // (src/lib/cloudflare-stream-ready-sync.ts) reuses this table as a
   // cross-instance throttle on its outbound `GET /stream/{uid}` calls, keyed
