@@ -113,7 +113,7 @@ test("Webinar owner saves settings, resolves publish validation and opens every 
   await toolbar.getByRole("button", { name: "離開", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`${operationsPath.replaceAll("/", "\\/")}\\?step=`, "u"));
   await management.getByRole("button", { name: "發布", exact: true }).click();
-  await expect(page.getByRole("status").filter({ hasText: /Webinar.*(?:綁定|場次|影片|資源)/u })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: /線上講座.*(?:綁定|場次|影片|資源)/u })).toBeVisible();
   expect(await db.landingPage.findUniqueOrThrow({ where: { id }, select: { publishedVersionId: true } })).toEqual({ publishedVersionId: null });
   await management.getByRole("button", { name: "編輯頁面", exact: true }).click();
   await page.getByRole("button", { name: "頁面設定", exact: true }).click();

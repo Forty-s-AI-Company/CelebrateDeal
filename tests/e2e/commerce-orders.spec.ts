@@ -2160,7 +2160,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     const emailPanel = await openWizardPanelForControl(page, "messageTemplateId");
 
     const registrationTemplate = emailPanel.locator('select[name="messageTemplateId"]');
-    await expect(registrationTemplate.locator(`option[value="${fixture.registrationTemplateId}"]`)).toHaveText("G7-21 合成報名成功 Email · email");
+    await expect(registrationTemplate.locator(`option[value="${fixture.registrationTemplateId}"]`)).toHaveText("G7-21 合成報名成功 Email");
     await expect(registrationTemplate.locator(`option[value="${fixture.reminderTemplateId}"]`)).toHaveCount(0);
     await registrationTemplate.selectOption(fixture.registrationTemplateId);
 
