@@ -18,6 +18,8 @@ vi.mock("@/lib/mfa", async (importOriginal) => ({
 vi.mock("@/lib/auth", () => ({ requireAuth: mocks.requireAuth }));
 vi.mock("@/lib/mfa-enrollment-email", () => ({
   MFA_ENROLLMENT_EMAIL_CODE_TTL_MINUTES: 10,
+  EMAIL_CHANGE_EMAIL_PURPOSE: "email_change",
+  accountEmailCodeState: async () => ({ status: "not_required" }),
   mfaEnrollmentEmailState: async (auth: { user: { mfaFactor: unknown } }) => (auth.user.mfaFactor ? { status: "not_required" } : mocks.emailState),
 }));
 vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn(), logoutAction: vi.fn(), switchFromMfaEnrollmentGateAction: vi.fn() }));

@@ -29,8 +29,15 @@ vi.mock("@/lib/csrf", () => ({
   getCsrfToken: vi.fn(async () => "synthetic-csrf"),
 }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
+// The login email change runs its request after the response (`after`); collect it so a test can await it.
+const deferred = vi.hoisted(() => ({ tasks: [] as Promise<unknown>[] }));
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(),
+  after: (task: () => unknown) => { deferred.tasks.push(Promise.resolve().then(task)); },
+}));
 
-import { accountRateLimitKeyHash } from "@/lib/account-rate-limit";
+import { requestAccountEmailChangeAction } from "@/app/actions/account-email-change-actions";
+import { processAccountEmailChangeRequest } from "@/lib/account-email-change";
 import { ACCOUNT_SECURITY_HOLD_STATUS, releaseAccountSecurityHold } from "@/lib/account-security-hold";
 import { requireAuth, requireVendorContext } from "@/lib/auth";
 import { getDb } from "@/lib/db";
@@ -43,6 +50,8 @@ import {
   startMfaEnrollment,
 } from "@/lib/mfa-enrollment";
 import {
+  accountEmailCodeState,
+  EMAIL_CHANGE_EMAIL_PURPOSE,
   MFA_ENROLLMENT_EMAIL_PURPOSE,
   mfaEnrollmentEmailCodeHash,
   mfaEnrollmentEmailState,
@@ -50,6 +59,7 @@ import {
   verifyMfaEnrollmentEmailCode,
 } from "@/lib/mfa-enrollment-email";
 import { MFA_ENROLLMENT_ENFORCED_ENV } from "@/lib/mfa-enrollment-enforcement";
+import { hashPasswordAsync } from "@/lib/password";
 import { AUTH_COOKIE } from "@/lib/session-cookie";
 import { mfaEnrollmentCodeFrom, stubResendMailbox, type CapturedMail } from "@/test/resend-mailbox";
 
@@ -73,9 +83,10 @@ afterEach(async () => {
   stubBaseEnv();
   jar.cookies.clear();
   jar.headers.clear();
+  await Promise.allSettled(deferred.tasks.splice(0));
   const ids = userIds.splice(0);
-  const scopes = ["mfa_enrollment_email_code", "mfa_enrollment_email_code_daily"] as const;
-  await db.accountRateLimitBucket.deleteMany({ where: { keyHash: { in: ids.flatMap((id) => scopes.map((scope) => accountRateLimitKeyHash(scope, id))) } } });
+  // Keys hash (user, session) or the user, so clear these scopes outright; DB test files run one at a time.
+  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "mfa_enrollment_email_code_daily", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient"] } } });
   await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { in: ids } }, { targetId: { in: ids } }] } });
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   await db.user.deleteMany({ where: { id: { in: ids } } });
@@ -207,7 +218,7 @@ describe("SEC-01: only the password, no mailbox → no enrolment", () => {
     await expect(startMfaEnrollment(form())).resolves.toMatchObject({ error: "mfa_email_required" });
   });
 
-  it("limits sends per account (3 per 15 minutes) and supersedes older codes", async () => {
+  it("limits sends per sign-in (3 per 15 minutes) and supersedes older codes of that sign-in", async () => {
     const { user } = await ownerOnlyPassword("limit");
     const first = await requestCode(user.email);
     const second = await requestCode(user.email);
@@ -222,6 +233,36 @@ describe("SEC-01: only the password, no mailbox → no enrolment", () => {
     }
     await expect(verifyMfaEnrollmentEmailCode(auth, third)).resolves.toEqual({ status: "verified" });
     expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id, revokedAt: { not: null } } })).toBe(2);
+  });
+
+  it("m-1: another sign-in sending codes neither cancels this sign-in's verified code nor uses up its 15-minute allowance", async () => {
+    const { user, vendor, token: ownerToken } = await ownerOnlyPassword("per-session");
+    const code = await requestCode(user.email);
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+
+    // A second sign-in (for example someone with the password) sends its own codes until its own limit.
+    await signIn(user.id, vendor.id);
+    for (let index = 0; index < 3; index += 1) {
+      await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "updated=mfa_email_sent" });
+    }
+    await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "error=mfa_email_rate_limited" });
+
+    // The owner's verified code is untouched and still enrols.
+    useSession(ownerToken);
+    await expect(mfaEnrollmentEmailState(await requireAuth())).resolves.toMatchObject({ status: "verified" });
+    expect((await enrolWithTotp()).completed).toMatchObject({ ok: true });
+  });
+
+  it("m-1: the daily cap of 10 codes is per account, across sign-ins", async () => {
+    const { user, vendor } = await ownerOnlyPassword("daily");
+    for (let sessionIndex = 0; sessionIndex < 4; sessionIndex += 1) {
+      if (sessionIndex > 0) await signIn(user.id, vendor.id);
+      for (let index = 0; index < 3; index += 1) {
+        const expected = sessionIndex * 3 + index < 10 ? "updated=mfa_email_sent" : "error=mfa_email_rate_limited";
+        await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: expected });
+      }
+    }
+    expect(codeMailsTo(user.email)).toHaveLength(10);
   });
 });
 
@@ -447,7 +488,7 @@ describe("unchanged: accounts with a factor, platform admins, enforcement", () =
     const auth = await requireAuth();
     await db.userSession.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
     await expect(sendMfaEnrollmentEmailCode(auth)).resolves.toEqual({ status: "session_stale" });
-    await expect(verifyMfaEnrollmentEmailCode(auth, "123456")).resolves.toEqual({ status: "expired" });
+    await expect(verifyMfaEnrollmentEmailCode(auth, "123456")).resolves.toEqual({ status: "session_stale" });
     expect(codeMailsTo(user.email)).toHaveLength(0);
   });
 });
@@ -469,5 +510,133 @@ describe("SEC-01: removing a factor mails the login address", () => {
     await db.user.update({ where: { id: keeps.id }, data: { status: ACCOUNT_SECURITY_HOLD_STATUS } });
     await expect(releaseAccountSecurityHold({ userId: keeps.id, actorId: admin.id, removeMfaFactor: false })).resolves.toEqual({ status: "released" });
     expect(mailbox.mails.filter((mail) => mail.to === keeps.email)).toHaveLength(0);
+  });
+});
+
+describe("A9-b ② review M-1: a login email change without a factor needs the current mailbox", () => {
+  const PASSWORD = "Synthetic-Owner-Passphrase-2026";
+
+  async function ownerWithPassword(label: string) {
+    const owner = await ownerOnlyPassword(label);
+    await db.user.update({ where: { id: owner.user.id }, data: { passwordHash: await hashPasswordAsync(PASSWORD) } });
+    return owner;
+  }
+
+  function changeForm(newEmail: string) {
+    return form({ newEmail, currentPassword: PASSWORD });
+  }
+
+  function changeCodeMailsTo(email: string) {
+    return mailbox.mails.filter((mail) => mail.to === email && mail.subject.includes("變更登入 Email 的驗證碼"));
+  }
+
+  async function verifyChangeCode(email: string) {
+    await expect(requestMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE }))).resolves.toEqual({ destination: "/settings/security", query: "updated=email_change_otp_sent" });
+    const code = mfaEnrollmentCodeFrom(changeCodeMailsTo(email).at(-1)!);
+    await expect(confirmMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE, emailCode: code }))).resolves.toEqual({ destination: "/settings/security", query: "updated=email_change_otp_verified" });
+    return code;
+  }
+
+  async function action(newEmail: string) {
+    try {
+      await requestAccountEmailChangeAction(changeForm(newEmail));
+      return "no-redirect";
+    } catch (error) {
+      await Promise.all(deferred.tasks.splice(0));
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function requestsOf(userId: string) {
+    return db.userEmailChangeRequest.count({ where: { userId } });
+  }
+
+  it("with only the password the change is refused before anything is stored or mailed", async () => {
+    const { user } = await ownerWithPassword("change-password-only");
+    const target = `sec01-target-${randomUUID()}@example.test`;
+    await expect(action(target)).resolves.toBe("redirect:/settings/security?error=email_change_otp_required");
+    expect(await requestsOf(user.id)).toBe(0);
+    expect(mailbox.mails).toHaveLength(0);
+  });
+
+  it("after the code from the current mailbox, the change goes ahead once and consumes the code", async () => {
+    const { user } = await ownerWithPassword("change-verified");
+    const code = await verifyChangeCode(user.email);
+    expect(changeCodeMailsTo(user.email)[0]!.text).toContain("變更 CelebrateDeal 帳號的登入 Email");
+    const target = `sec01-target-${randomUUID()}@example.test`;
+    await expect(action(target)).resolves.toBe("redirect:/settings/security?updated=email_change_sent");
+    expect(await requestsOf(user.id)).toBe(1);
+    expect(mailbox.mails.some((mail) => mail.to === target)).toBe(true);
+    const row = await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE } });
+    expect(row.consumedAt).not.toBeNull();
+    expect(row.codeHash).not.toContain(code);
+
+    // Single use: the next change needs a new code.
+    await expect(action(`sec01-again-${randomUUID()}@example.test`)).resolves.toBe("redirect:/settings/security?error=email_change_otp_required");
+    expect(await requestsOf(user.id)).toBe(1);
+    const sent = await db.auditLog.findFirstOrThrow({ where: { actorId: user.id, action: "email_change_email_code_sent" } });
+    expect(JSON.stringify(sent.after)).not.toContain(code);
+  });
+
+  it("codes do not cross purposes: an enrolment code cannot change the email, and an email change code cannot enrol", async () => {
+    const { user } = await ownerWithPassword("change-cross-purpose");
+    const enrolmentCode = await requestCode(user.email);
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: enrolmentCode }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+    await expect(action(`sec01-target-${randomUUID()}@example.test`)).resolves.toBe("redirect:/settings/security?error=email_change_otp_required");
+    // Typing the enrolment code into the email change step finds no email change code.
+    await expect(confirmMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE, emailCode: enrolmentCode }))).resolves.toMatchObject({ query: "error=email_change_otp_expired" });
+    expect(await requestsOf(user.id)).toBe(0);
+
+    const { user: other } = await ownerWithPassword("change-cross-purpose-2");
+    const changeCode = await verifyChangeCode(other.email);
+    await expect(startMfaEnrollment(form())).resolves.toMatchObject({ error: "mfa_email_required" });
+    const secret = forgePendingSetup(other.id);
+    await expect(completeMfaEnrollment(form({ code: totpCodeForTimestamp(secret) }))).resolves.toMatchObject({ error: "mfa_email_required" });
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: changeCode }))).resolves.toMatchObject({ query: "error=mfa_email_expired" });
+    expect(await db.userMfaFactor.count({ where: { userId: other.id } })).toBe(0);
+    // The email change code stays usable for its own purpose.
+    await expect(accountEmailCodeState(await requireAuth(), EMAIL_CHANGE_EMAIL_PURPOSE)).resolves.toMatchObject({ status: "verified" });
+  });
+
+  it("another sign-in cannot use the owner's verified code, neither in the action nor in the change transaction", async () => {
+    const { user, vendor, token: ownerToken, session: ownerSession } = await ownerWithPassword("change-cross-session");
+    await verifyChangeCode(user.email);
+    const intruder = await signIn(user.id, vendor.id);
+    await expect(action(`sec01-intruder-${randomUUID()}@example.test`)).resolves.toBe("redirect:/settings/security?error=email_change_otp_required");
+    // Even past the action, the locked transaction consumes only the requesting session's code.
+    await expect(processAccountEmailChangeRequest({
+      userId: user.id, sessionId: intruder.session.id, currentEmail: user.email, newEmail: `sec01-intruder-${randomUUID()}@example.test`, emailCodeRequired: true,
+    })).resolves.toEqual({ outcome: "email_code_required" });
+    expect(await requestsOf(user.id)).toBe(0);
+    expect(await db.auditLog.count({ where: { actorId: user.id, action: "account_email_change_suppressed" } })).toBe(1);
+
+    useSession(ownerToken);
+    await expect(action(`sec01-owner-${randomUUID()}@example.test`)).resolves.toBe("redirect:/settings/security?updated=email_change_sent");
+    expect(await db.userEmailChangeRequest.count({ where: { userId: user.id, initiatingSessionId: ownerSession.id } })).toBe(1);
+  });
+
+  it("the change transaction also requires the code when the locked row shows no factor", async () => {
+    const { user, session } = await ownerWithPassword("change-tx-check");
+    await expect(processAccountEmailChangeRequest({
+      userId: user.id, sessionId: session.id, currentEmail: user.email, newEmail: `sec01-direct-${randomUUID()}@example.test`, emailCodeRequired: false,
+    })).resolves.toEqual({ outcome: "email_code_required" });
+    expect(await requestsOf(user.id)).toBe(0);
+  });
+
+  it("an account with a factor keeps the step-up and needs no e-mail code", async () => {
+    const vendor = await createVendor("change-enrolled");
+    const user = await createUser("change-enrolled-owner", { factor: true });
+    await addMember(vendor.id, user.id, "owner");
+    await db.user.update({ where: { id: user.id }, data: { passwordHash: await hashPasswordAsync(PASSWORD) } });
+    await signIn(user.id, vendor.id, new Date());
+    await expect(requestMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE }))).resolves.toEqual({ destination: "/settings/security", query: "updated=email_change_otp_not_required" });
+    await expect(action(`sec01-enrolled-${randomUUID()}@example.test`)).resolves.toBe("redirect:/settings/security?updated=email_change_sent");
+    expect(await requestsOf(user.id)).toBe(1);
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id } })).toBe(0);
+    expect(changeCodeMailsTo(user.email)).toHaveLength(0);
+
+    // A stale verification still goes through the existing step-up.
+    await signIn(user.id, vendor.id, new Date(Date.now() - 60 * 60_000));
+    await expect(action(`sec01-enrolled-${randomUUID()}@example.test`)).resolves.toBe("redirect:/mfa/verify?reason=step_up&next=%2Fsettings%2Fsecurity");
   });
 });

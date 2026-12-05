@@ -357,33 +357,39 @@ export async function sendAccountMfaRemovedBySupportNoticeEmail({
 
 /**
  * A9-b ② (SEC-01): the one-time code an account without an MFA factor must
- * type before it enrols one. The code is the only secret in the mail; there
- * is no link, so the code only works where it was requested (the signed-in
+ * type before it enrols one (`mfa_enrollment`) or asks to change its login
+ * email (`email_change`). The code is the only secret in the mail; there is
+ * no link, so the code only works where it was requested (the signed-in
  * session that asked for it). Someone who did not ask is told what it means
  * and what to do.
  */
 export async function sendMfaEnrollmentEmailCodeEmail({
   to,
   code,
+  purpose = "mfa_enrollment",
   validMinutes,
   idempotencyKey,
 }: {
   to: string;
   code: string;
+  purpose?: "mfa_enrollment" | "email_change";
   validMinutes: number;
   idempotencyKey?: string;
 }) {
   const safeCode = escapeHtml(code);
+  const action = purpose === "email_change" ? "變更 CelebrateDeal 帳號的登入 Email" : "為 CelebrateDeal 帳號設定雙重驗證";
+  const subject = purpose === "email_change" ? "CelebrateDeal｜變更登入 Email 的驗證碼" : "CelebrateDeal｜設定雙重驗證的 Email 驗證碼";
+  const heading = purpose === "email_change" ? "變更登入 Email 的驗證碼" : "設定雙重驗證的 Email 驗證碼";
   const notMe = "如果不是你本人操作，代表有人知道你的 CelebrateDeal 密碼：請不要把驗證碼告訴任何人（客服不會向你索取），並立即到登入頁使用「忘記密碼」重設密碼，所有裝置的登入狀態都會結束。";
   return sendTransactionalEmail({
     to,
-    subject: "CelebrateDeal｜設定雙重驗證的 Email 驗證碼",
+    subject,
     idempotencyKey,
-    text: `你好，你正在為 CelebrateDeal 帳號設定雙重驗證。請在設定頁輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：\n\n${code}\n\n驗證碼 ${validMinutes} 分鐘內有效，只能使用一次，而且只能在申請它的那個登入畫面使用。\n\n${notMe}`,
+    text: `你好，你正在${action}。請在頁面上輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：\n\n${code}\n\n驗證碼 ${validMinutes} 分鐘內有效，只能使用一次，而且只能在申請它的那個登入畫面使用。\n\n${notMe}`,
     html: `
       <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
-        <h2 style="margin:0 0 12px">設定雙重驗證的 Email 驗證碼</h2>
-        <p>你好，你正在為 CelebrateDeal 帳號設定雙重驗證。請在設定頁輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：</p>
+        <h2 style="margin:0 0 12px">${heading}</h2>
+        <p>你好，你正在${escapeHtml(action)}。請在頁面上輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：</p>
         <p style="font-size:28px;font-weight:700;letter-spacing:0.3em;margin:16px 0">${safeCode}</p>
         <p>驗證碼 ${validMinutes} 分鐘內有效，只能使用一次，而且只能在申請它的那個登入畫面使用。</p>
         <p>${escapeHtml(notMe)}</p>

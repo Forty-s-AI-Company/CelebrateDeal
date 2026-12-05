@@ -27,6 +27,7 @@ import {
 } from "@/lib/email";
 import { maskEmailRecipient } from "@/lib/email-delivery-pii";
 import { lockLoginEmails, loginEmailReservedForAnother } from "@/lib/login-email-reservation";
+import { consumeVerifiedAccountEmailCode, EMAIL_CHANGE_EMAIL_PURPOSE } from "@/lib/mfa-enrollment-email";
 import { revokeUserLineAccess } from "@/lib/line-user-access";
 import { unusablePasswordHash } from "@/lib/password";
 
@@ -34,13 +35,16 @@ import { unusablePasswordHash } from "@/lib/password";
  * Login email change (account settings → 安全性 → 變更登入 Email).
  *
  * 1. Request (signed in, current password, recent MFA for accounts with a
- *    factor or a platform role; see `requestAccountEmailChangeAction`). The
- *    action answers the same "已寄出驗證信" whatever happens next and hands the
- *    rest to `scheduleAccountEmailChangeRequest`, which runs after the
- *    response.
+ *    factor or a platform role; an account without a factor instead types a
+ *    code e-mailed to its CURRENT address first, A9-b ② review M-1; see
+ *    `requestAccountEmailChangeAction`). The action answers the same
+ *    "已寄出驗證信" whatever happens next and hands the rest to
+ *    `scheduleAccountEmailChangeRequest`, which runs after the response.
  * 2. `processAccountEmailChangeRequest`: per-(account, address) and
- *    per-address limits, then under a row lock on the user, revoke every open
- *    request of that user and store a new one holding SHA-256 hashes of two
+ *    per-address limits, then under a row lock on the user (consuming the
+ *    session's verified `email_change` code when the account has no factor),
+ *    revoke every open request of that user and store a new one holding
+ *    SHA-256 hashes of two
  *    links: the change link, e-mailed to the NEW address only when no other
  *    account uses or reserves it, and the revert link, e-mailed to the
  *    CURRENT address in a masked security notice.
@@ -96,6 +100,8 @@ export type AccountEmailChangeRequestOutcome =
   | "recipient_rate_limited"
   | "account_changed"
   | "locked"
+  /** A9-b ② (M-1): no factor and no verified `email_change` code of this session under the lock. */
+  | "email_code_required"
   | "send_failed";
 
 type RequestInput = {
@@ -108,6 +114,12 @@ type RequestInput = {
   newEmail: string;
   vendorId?: string | null;
   actorLabel?: string | null;
+  /**
+   * A9-b ② (M-1): the action saw no factor, so this session must have
+   * verified an e-mailed `email_change` code. The transaction also requires it
+   * whenever the locked row shows no factor.
+   */
+  emailCodeRequired: boolean;
   now?: Date;
 };
 
@@ -164,6 +176,7 @@ type StoredRow = { revoked: number; requestId: string; token: string; jti: strin
 type StoredRequest =
   | { kind: "account_changed" }
   | { kind: "locked" }
+  | { kind: "email_code_required" }
   | ({ kind: "created" } & StoredRow)
   | ({ kind: "target_unavailable" } & StoredRow);
 
@@ -211,6 +224,14 @@ export async function processAccountEmailChangeRequest(input: RequestInput): Pro
       });
       if (!session) return { kind: "account_changed" };
       if (await accountEmailChangeLockedUntil(tx, input.userId, now)) return { kind: "locked" };
+      // A9-b ② (M-1): without a factor, only the holder of the current mailbox
+      // may move the account; the verified code of this session is consumed
+      // here, so it requests one change.
+      const factor = await tx.userMfaFactor.findUnique({ where: { userId: input.userId }, select: { id: true } });
+      if ((input.emailCodeRequired || !factor)
+        && !await consumeVerifiedAccountEmailCode(tx, { userId: input.userId, sessionId: session.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE }, now)) {
+        return { kind: "email_code_required" };
+      }
       const revoked = (await revokeOpenRequests(tx, input.userId, now)).count;
       const taken = Boolean(await tx.user.findUnique({ where: { email: input.newEmail }, select: { id: true } }))
         || await loginEmailReservedForAnother(tx, input.newEmail, input.userId, now);
@@ -238,7 +259,7 @@ export async function processAccountEmailChangeRequest(input: RequestInput): Pro
       return taken ? { kind: "target_unavailable", ...row } : { kind: "created", ...row };
     }, TRANSACTION_OPTIONS);
 
-    if (stored.kind === "account_changed" || stored.kind === "locked") {
+    if (stored.kind === "account_changed" || stored.kind === "locked" || stored.kind === "email_code_required") {
       await audit("account_email_change_suppressed", { reason: stored.kind });
       return { outcome: stored.kind };
     }

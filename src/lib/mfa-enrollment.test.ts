@@ -17,8 +17,8 @@ const mocks = vi.hoisted(() => ({
   hasVerifiedMfaEnrollmentEmail: vi.fn(),
   consumeVerifiedMfaEnrollmentEmail: vi.fn(),
   sendMfaEnabledNotice: vi.fn(),
-  sendMfaEnrollmentEmailCode: vi.fn(),
-  verifyMfaEnrollmentEmailCode: vi.fn(),
+  sendAccountEmailCode: vi.fn(),
+  verifyAccountEmailCode: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
@@ -48,8 +48,10 @@ vi.mock("@/lib/mfa-enrollment-email", () => ({
   consumeVerifiedMfaEnrollmentEmail: mocks.consumeVerifiedMfaEnrollmentEmail,
   hasVerifiedMfaEnrollmentEmail: mocks.hasVerifiedMfaEnrollmentEmail,
   sendMfaEnabledNotice: mocks.sendMfaEnabledNotice,
-  sendMfaEnrollmentEmailCode: mocks.sendMfaEnrollmentEmailCode,
-  verifyMfaEnrollmentEmailCode: mocks.verifyMfaEnrollmentEmailCode,
+  sendAccountEmailCode: mocks.sendAccountEmailCode,
+  verifyAccountEmailCode: mocks.verifyAccountEmailCode,
+  EMAIL_CHANGE_EMAIL_PURPOSE: "email_change",
+  parseAccountEmailCodePurpose: (value: unknown) => (value === "email_change" ? "email_change" : "mfa_enrollment"),
 }));
 
 import {
@@ -69,7 +71,7 @@ describe("completeMfaEnrollment", () => {
   const tx = {
     $queryRaw: vi.fn(),
     userSession: { findFirst: vi.fn() },
-    userMfaFactor: { upsert: vi.fn() },
+    userMfaFactor: { upsert: vi.fn(), findUnique: vi.fn() },
     userMfaEnrollmentEmailChallenge: { updateMany: vi.fn() },
     userRecoveryCode: { deleteMany: vi.fn(), createMany: vi.fn() },
   };
@@ -103,6 +105,7 @@ describe("completeMfaEnrollment", () => {
     tx.userSession.findFirst.mockResolvedValue({ id: "session-1" });
     cookieStore.get.mockReturnValue({ value: "synthetic-pending-cookie" });
     tx.userMfaFactor.upsert.mockResolvedValue({ id: "factor-new", enabledAt: new Date("2026-12-05T01:00:00.000Z") });
+    tx.userMfaFactor.findUnique.mockResolvedValue(null);
     mocks.hasVerifiedMfaEnrollmentEmail.mockResolvedValue(true);
     mocks.consumeVerifiedMfaEnrollmentEmail.mockResolvedValue(true);
     mocks.sendMfaEnabledNotice.mockResolvedValue(undefined);
@@ -144,6 +147,8 @@ describe("completeMfaEnrollment", () => {
         member: { role: "owner" },
         isPlatformAdmin: false,
       });
+      // m-3: the locked row still shows the factor.
+      tx.userMfaFactor.findUnique.mockResolvedValue({ id: "factor-1" });
       await expect(completeMfaEnrollment(new FormData())).resolves.toEqual({ ok: true, destination: "/settings/security" });
       expect(mocks.consumeVerifiedMfaEnrollmentEmail).not.toHaveBeenCalled();
       await expect(startMfaEnrollment(new FormData())).resolves.toEqual({ destination: "/settings/security", updated: "mfa_exists" });
@@ -153,18 +158,19 @@ describe("completeMfaEnrollment", () => {
     it.each([
       [{ status: "sent", expiresAt: new Date() }, "updated=mfa_email_sent"],
       [{ status: "has_factor" }, "updated=mfa_exists"],
-      [{ status: "session_stale" }, "error=session_stale"],
+      // n-5: a sign-in that ended before the send says so, not "MFA was not enabled".
+      [{ status: "session_stale" }, "error=mfa_email_session_stale"],
       [{ status: "rate_limited", retryAfterSeconds: 60 }, "error=mfa_email_rate_limited"],
       [{ status: "failed" }, "error=mfa_email_failed"],
     ])("maps a send result %j to a fixed query", async (sendResult, query) => {
-      mocks.sendMfaEnrollmentEmailCode.mockResolvedValue(sendResult);
+      mocks.sendAccountEmailCode.mockResolvedValue(sendResult);
       const form = new FormData();
       form.set("email", "attacker@example.test");
       await expect(requestMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query });
       expect(mocks.assertServerActionSecurity).toHaveBeenCalledWith(form);
       // Only the session's own account; the form carries no recipient.
-      expect(mocks.sendMfaEnrollmentEmailCode).toHaveBeenCalledWith(expect.objectContaining({ user: expect.objectContaining({ id: "owner-1" }), session: { id: "session-1" } }));
-      expect(mocks.sendMfaEnrollmentEmailCode.mock.calls[0]).toHaveLength(1);
+      expect(mocks.sendAccountEmailCode).toHaveBeenCalledWith(expect.objectContaining({ user: expect.objectContaining({ id: "owner-1" }), session: { id: "session-1" } }), "mfa_enrollment");
+      expect(mocks.sendAccountEmailCode.mock.calls[0]).toHaveLength(2);
     });
 
     it.each([
@@ -173,20 +179,66 @@ describe("completeMfaEnrollment", () => {
       [{ status: "invalid", attemptsLeft: 3 }, "error=mfa_email_code"],
       [{ status: "expired" }, "error=mfa_email_expired"],
     ])("maps a verify result %j to a fixed query", async (verifyResult, query) => {
-      mocks.verifyMfaEnrollmentEmailCode.mockResolvedValue(verifyResult);
+      mocks.verifyAccountEmailCode.mockResolvedValue(verifyResult);
       const form = new FormData();
       form.set("emailCode", "123456");
       await expect(confirmMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query });
       expect(mocks.assertServerActionSecurity).toHaveBeenCalledWith(form);
-      expect(mocks.verifyMfaEnrollmentEmailCode).toHaveBeenCalledWith(expect.objectContaining({ session: { id: "session-1" } }), "123456");
+      expect(mocks.verifyAccountEmailCode).toHaveBeenCalledWith(expect.objectContaining({ session: { id: "session-1" } }), "mfa_enrollment", "123456");
     });
 
     it("stops at CSRF before any e-mail code work", async () => {
       mocks.assertServerActionSecurity.mockRejectedValue(new Error("csrf"));
       await expect(requestMfaEnrollmentEmailCode(new FormData())).rejects.toThrow("csrf");
       await expect(confirmMfaEnrollmentEmailCode(new FormData())).rejects.toThrow("csrf");
-      expect(mocks.sendMfaEnrollmentEmailCode).not.toHaveBeenCalled();
-      expect(mocks.verifyMfaEnrollmentEmailCode).not.toHaveBeenCalled();
+      expect(mocks.sendAccountEmailCode).not.toHaveBeenCalled();
+      expect(mocks.verifyAccountEmailCode).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [{ status: "sent", expiresAt: new Date() }, "updated=email_change_otp_sent"],
+      [{ status: "has_factor" }, "updated=email_change_otp_not_required"],
+      [{ status: "session_stale" }, "error=email_change_otp_session_stale"],
+      [{ status: "rate_limited", retryAfterSeconds: 60 }, "error=email_change_otp_rate_limited"],
+      [{ status: "failed" }, "error=email_change_otp_failed"],
+    ])("M-1: a login email change code (%j) returns to the security settings page", async (sendResult, query) => {
+      mocks.sendAccountEmailCode.mockResolvedValue(sendResult);
+      const form = new FormData();
+      form.set("purpose", "email_change");
+      await expect(requestMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query });
+      expect(mocks.sendAccountEmailCode).toHaveBeenCalledWith(expect.anything(), "email_change");
+    });
+
+    it("an unknown purpose falls back to enrolment", async () => {
+      mocks.verifyAccountEmailCode.mockResolvedValue({ status: "verified" });
+      const form = new FormData();
+      form.set("purpose", "password_reset");
+      await expect(confirmMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query: "updated=mfa_email_verified" });
+      expect(mocks.verifyAccountEmailCode).toHaveBeenCalledWith(expect.anything(), "mfa_enrollment", null);
+    });
+
+    it("m-3: a factor the session saw but the locked row no longer has still needs the e-mail code", async () => {
+      mocks.requireAuth.mockResolvedValue({
+        user: { id: "owner-1", mfaFactor: { id: "factor-removed" } },
+        session: { id: "session-1" },
+        vendor: { id: "vendor-1" },
+        member: { role: "owner" },
+        isPlatformAdmin: false,
+      });
+      tx.userMfaFactor.findUnique.mockResolvedValue(null);
+      mocks.consumeVerifiedMfaEnrollmentEmail.mockResolvedValue(false);
+      await expect(completeMfaEnrollment(new FormData())).resolves.toEqual({ ok: false, destination: "/settings/security", error: "mfa_email_required" });
+      expect(tx.userMfaFactor.findUnique).toHaveBeenCalledWith({ where: { userId: "owner-1" }, select: { id: true } });
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.userMfaFactor.findUnique.mock.invocationCallOrder[0]!);
+      expect(mocks.consumeVerifiedMfaEnrollmentEmail).toHaveBeenCalledOnce();
+      expect(tx.userMfaFactor.upsert).not.toHaveBeenCalled();
+    });
+
+    it("m-3: a factor added under the lock by another sign-in does not let a session without one skip the code", async () => {
+      tx.userMfaFactor.findUnique.mockResolvedValue({ id: "factor-from-elsewhere" });
+      mocks.consumeVerifiedMfaEnrollmentEmail.mockResolvedValue(false);
+      await expect(completeMfaEnrollment(new FormData())).resolves.toEqual({ ok: false, destination: "/settings/security", error: "mfa_email_required" });
+      expect(tx.userMfaFactor.upsert).not.toHaveBeenCalled();
     });
   });
 

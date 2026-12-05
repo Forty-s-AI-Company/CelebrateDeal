@@ -1152,19 +1152,19 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 ## 2026-12-05 第一次登記雙重驗證前的 Email 一次性驗證碼（A9-b ②，SEC-01／F-169）
 
-- `20261205130000_user_mfa_enrollment_email_challenge`：新增 `UserMfaEnrollmentEmailChallenge`（`src/lib/mfa-enrollment-email.ts`）。沒有 `UserMfaFactor` 的帳號，登記 TOTP 前要輸入寄到登入 Email 的 6 位數碼；只知道密碼、收不到信箱的人無法替帳號登記自己的驗證器。適用商家使用者、平台管理員與夥伴（所有走 `/mfa/setup`、`/settings/security` 登記的帳號）。
-- 為什麼不沿用既有 token 表：`PasswordResetToken` 沒有用途、session 與嘗試次數欄位，混用會讓重設密碼流程可能接受別種 token；商家 Email 驗證連結（`mev1`）是無狀態、可重複開啟的簽章連結，做不到單次使用與嘗試上限。新表只放這一種一次性碼。
+- `20261205130000_user_mfa_enrollment_email_challenge`：新增 `UserMfaEnrollmentEmailChallenge`（`src/lib/mfa-enrollment-email.ts`）。沒有 `UserMfaFactor` 的帳號，登記 TOTP 前（`purpose = mfa_enrollment`），以及申請變更登入 Email 前（`purpose = email_change`，審查 M-1），都要輸入寄到目前登入 Email 的 6 位數碼；只知道密碼、收不到信箱的人無法替帳號登記自己的驗證器，也無法先把帳號改到自己的信箱。適用商家使用者、平台管理員與夥伴。
+- 為什麼不沿用既有 token 表：`PasswordResetToken` 沒有用途、session 與嘗試次數欄位，混用會讓重設密碼流程可能接受別種 token；商家 Email 驗證連結（`mev1`）是無狀態、可重複開啟的簽章連結，做不到單次使用與嘗試上限。新表只放這種一次性碼，兩種用途共用。
 - 欄位與不變式：
   - `codeHash`：`v1:` ＋ HMAC-SHA256（derived key `DERIVED_KEY_ROTATIONS.mfaEnrollmentEmailCode`，新用途、無 legacy），輸入綁定 row id、`userId`、`sessionId`、`purpose`、當下登入 Email 與碼本身；CHECK `^v1:[A-Za-z0-9_-]{43}$`，資料庫不可能存明碼。碼本身不寫進資料庫、稽核或日誌。
   - `sessionId`（FK → `UserSession`，CASCADE）：只有申請的那個 session 能輸入與使用；`userId`（FK → `User`，CASCADE）。
-  - `purpose`：目前只有 `mfa_enrollment`；CHECK 只限格式 `^[a-z_]{1,64}$`，所有查詢都以 `purpose` 過濾，其他用途的列永遠不會讓登記通過（測試以 `login_step_up` 合成列驗證）。
+  - `purpose`：`mfa_enrollment` 或 `email_change`（程式端 `ACCOUNT_EMAIL_CODE_PURPOSES`）；CHECK 只限格式 `^[a-z_]{1,64}$`，所以加 `email_change` 不需要新 migration。所有查詢都以 `purpose` 過濾，HMAC 也綁 `purpose`：登記的碼不能用來改 Email，反之亦然（DB 測試涵蓋兩個方向，另以 `login_step_up` 合成列驗證未知用途）。
   - `expiresAt`＝寄出後 10 分鐘；`attemptCount` CHECK 0–5，第 5 次錯誤即設 `revokedAt`。
-  - `verifiedAt`：輸入正確時設定；之後 30 分鐘內，同一 session 的登記交易（`completeMfaEnrollment`，在 `lockUserForCredentialWrite` 的 `User` 列鎖之內）以 `updateMany` 設 `consumedAt`，成功才寫 factor，所以一個碼只能登記一次。CHECK：`consumedAt` 不為 NULL 時 `verifiedAt` 必須不為 NULL。
-  - `revokedAt`：同帳號申請新碼時撤銷所有未使用的舊碼（含其他 session 的）；寄送失敗時撤銷該碼。
-  - 寄送：每帳號 15 分鐘 3 次、每日 10 次（`AccountRateLimitBucket` scope `mfa_enrollment_email_code`、`mfa_enrollment_email_code_daily`）。
-- 已有 factor 的帳號不受影響：不建立列、不寄信，`completeMfaEnrollment` 對它們不檢查 Email 碼（行為與先前相同）。備用碼與重設流程不變。
+  - `verifiedAt`：輸入正確時設定；之後 30 分鐘內，同一 session 的受保護交易在 `User` 列鎖之內以 `updateMany` 設 `consumedAt`，成功才寫入，所以一個碼只用一次：登記是 `completeMfaEnrollment`（列鎖內重新讀 factor，審查 m-3：session 與列鎖內都看到 factor 才免碼）；變更登入 Email 是 `processAccountEmailChangeRequest`（action 看到沒有 factor，或列鎖內沒有 factor，就必須消耗）。CHECK：`consumedAt` 不為 NULL 時 `verifiedAt` 必須不為 NULL。
+  - `revokedAt`：同一 session、同一用途申請新碼時撤銷該 session 該用途未使用的舊碼（審查 m-1：其他 session 的碼不受影響）；寄送失敗時撤銷該碼。
+  - 寄送上限（`AccountRateLimitBucket`）：scope `mfa_enrollment_email_code` 以（使用者、session）計，15 分鐘 3 封；`mfa_enrollment_email_code_daily` 以帳號計，每天 10 封（兩種用途合計）。
+- 已有 factor 的帳號不受影響：不建立列、不寄信；登記與變更登入 Email 照舊走 step-up。備用碼與重設流程不變。
 - 通知信（不新增表）：登記成功後寄「已開啟雙重驗證」到登入 Email（`sendMfaEnabledNoticeEmail`，不含驗證碼、密鑰或任何連結，附「不是你操作」的處理步驟；失敗寫 `mfa_enabled_notice_failed`，不回滾登記）。移除 factor：客服移除工具原本就寄通知；本次讓「解除帳號安全暫停並刪除 factor」（`releaseAccountSecurityHold`）也寄同一封無連結通知。
-- `MFA_ENROLLMENT_ENFORCED=true` 的 preflight 由 `warning` 改回 `pass`（A9-b ① 的開啟前置條件已完成）。
-- 鎖：CREATE TABLE＋兩個 FK；加 FK 對 `User`、`UserSession` 取 SHARE ROW EXCLUSIVE 到 COMMIT，新表是空的、驗證不掃資料；`lock_timeout` 5s。只新增、不改既有列；部署順序 migration 先於程式（舊程式不讀這張表）。回滾程式不需回滾 migration：舊程式會恢復「先到先登記」，表留著不被讀取。
-- 測試：`src/lib/mfa-enrollment-email.db.test.ts`（PostgreSQL：只有密碼時 start 不給 secret、complete 不寫 factor；驗證後才能登記並消耗；重用、過期、30 分鐘窗口、換 Email、寄送失敗、嘗試上限、寄送上限與舊碼作廢；跨 session、兩租戶、跨用途；已有 factor 不受影響；平台管理員；強制登記被擋的 owner 不會死循環；解除暫停刪 factor 的通知信內容無秘密）、`src/lib/mfa-enrollment.test.ts`、`src/app/mfa/setup/page.test.tsx`、兩個新 route 的 `route.test.ts`、`src/lib/env.test.ts`、`src/lib/mfa-enrollment-enforcement.db.test.ts`（登記前先驗證 Email）。
+- `MFA_ENROLLMENT_ENFORCED=true` 的 preflight 由 `warning` 改回 `pass`（A9-b ① 的開啟前置條件已完成），但寄信設定（`RESEND_API_KEY`、`EMAIL_FROM`）不完整時 `fail`（審查 m-2：驗證碼寄不出去會把 owner／accountant 擋在後台外）。
+- 鎖：CREATE TABLE＋兩個 FK；加 FK 對 `User`、`UserSession` 取 SHARE ROW EXCLUSIVE 到 COMMIT，新表是空的、驗證不掃資料；`lock_timeout` 5s；啟用 RLS（與其他表相同）。只新增、不改既有列；部署順序 migration 先於程式（舊程式不讀這張表）。回滾程式不需回滾 migration：舊程式會恢復「先到先登記」與「只憑密碼就能變更登入 Email」，表留著不被讀取。
+- 測試：`src/lib/mfa-enrollment-email.db.test.ts`（PostgreSQL：只有密碼時 start 不給 secret、complete 不寫 factor、不能變更登入 Email；驗證後才能登記或變更並消耗；重用、過期、30 分鐘窗口、換 Email、寄送失敗、嘗試上限、每個 session 的寄送上限、每帳號每日上限、另一個 session 寄碼不影響本 session 的已驗證碼；跨 session、兩租戶、跨用途（雙向）；已有 factor 不受影響；平台管理員；強制登記被擋的 owner 不會死循環；解除暫停刪 factor 的通知信內容無秘密）、`src/lib/account-email-change.db.test.ts`（請求前以 fixture 代表已驗證的 `email_change` 碼）、`src/lib/mfa-enrollment.test.ts`（含 m-3）、`src/app/actions/account-email-change-actions.test.ts`、`src/components/account-email-change-card.test.tsx`、`src/app/mfa/setup/page.test.tsx`、兩個新 route 的 `route.test.ts`、`src/lib/env.test.ts`、`src/lib/mfa-enrollment-enforcement.db.test.ts`（登記前先驗證 Email）。
 - 目前 174 models、177 forward migrations（含本次一條）；既有 SQL／checksum 不變。

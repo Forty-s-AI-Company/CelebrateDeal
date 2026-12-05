@@ -71,6 +71,13 @@ const errorMessages: Record<string, string> = {
   mfa_email_expired: "Email 驗證碼已過期、已重新寄送或輸入錯誤太多次，請重新寄一組。",
   mfa_email_rate_limited: "Email 驗證碼寄送次數太多，請 15 分鐘後再試。",
   mfa_email_failed: "Email 驗證碼寄送失敗，請稍後再試；一直失敗請聯絡客服。",
+  mfa_email_session_stale: "這次登入已失效，沒有寄出驗證碼。請重新登入後再試。",
+  email_change_otp_required: "變更登入 Email 前，請先完成「確認這是你的 Email」的驗證碼步驟。",
+  email_change_otp_code: "Email 驗證碼不正確，請確認信裡的 6 位數數字後再試一次。",
+  email_change_otp_expired: "Email 驗證碼已過期、已重新寄送或輸入錯誤太多次，請重新寄一組。",
+  email_change_otp_rate_limited: "Email 驗證碼寄送次數太多，請 15 分鐘後再試。",
+  email_change_otp_failed: "Email 驗證碼寄送失敗，請稍後再試；一直失敗請聯絡客服。",
+  email_change_otp_session_stale: "這次登入已失效，沒有寄出驗證碼。請重新登入後再試。",
 };
 
 const updatedMessages: Record<string, string> = {
@@ -83,6 +90,9 @@ const updatedMessages: Record<string, string> = {
   sessions_revoked: "其他裝置的登入狀態已結束。",
   mfa_email_sent: "已寄出 Email 驗證碼，請到信箱查看並在下方輸入。",
   mfa_email_verified: "Email 已確認，請接著按「開始設定 TOTP」。",
+  email_change_otp_sent: "已寄出 Email 驗證碼到目前的登入 Email，請在「變更登入 Email」輸入。",
+  email_change_otp_verified: "Email 已確認，請填寫新的 Email 與目前密碼後送出。",
+  email_change_otp_not_required: "這個帳號已開啟雙重驗證，變更登入 Email 時改用驗證碼 App 確認。",
   mfa_started: "請用驗證器 App 掃描或手動輸入密鑰，然後輸入 6 位數驗證碼完成啟用。",
   mfa_enabled: "MFA 已啟用，請妥善保存 recovery codes。",
   mfa_exists: "這個帳號已經啟用 MFA。",
@@ -106,7 +116,7 @@ export default async function SecuritySettingsPage({
   const newPasswordMinLength = passwordMinLength(auth.user.platformRole);
   const cookieStore = await cookies();
   // A9-b ② (SEC-01): no QR code until this sign-in typed the e-mailed code (completion re-checks it).
-  const { emailStep, emailReady, pendingMfa } = await mfaEnrollmentPageState(auth, cookieStore.get(MFA_SETUP_COOKIE)?.value);
+  const { emailStep, emailReady, pendingMfa, emailChangeStep } = await mfaEnrollmentPageState(auth, cookieStore.get(MFA_SETUP_COOKIE)?.value, { emailChange: true });
   const recoveryCodes = parseRecoveryCodes(cookieStore.get(MFA_RECOVERY_COOKIE)?.value);
   const mfaUri = pendingMfa ? generateTotpUri({ email: auth.user.email, secret: pendingMfa.secret }) : null;
   // Generate locally from this user's pending setup; never send the secret to an external QR service.
@@ -156,7 +166,7 @@ export default async function SecuritySettingsPage({
             <SubmitButton>更新密碼並全部登出</SubmitButton>
           </form>
         </Card>
-        <AccountEmailChangeCard currentEmail={auth.user.email} mfaStatus={recentMfaStatus(auth)} platformRole={auth.user.platformRole} />
+        <AccountEmailChangeCard currentEmail={auth.user.email} mfaStatus={recentMfaStatus(auth)} platformRole={auth.user.platformRole} emailCode={emailChangeStep} />
         <Card>
           <h2 className="mb-2 text-lg font-semibold text-slate-950">登出此裝置</h2>
           <p className="mb-4 text-sm text-slate-500">登入狀態儲存在伺服器並以安全 Cookie 識別；登出會結束目前登入並清除瀏覽器 Cookie。</p>
