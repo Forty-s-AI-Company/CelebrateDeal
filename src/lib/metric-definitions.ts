@@ -11,6 +11,9 @@ export const METRIC_KEYS = [
   "registrations",
   "verifiedRegistrations",
   "attendance",
+  "attendanceRate",
+  "watchTime",
+  "watchTimeDistribution",
   "productClicks",
   "buttonClicks",
   "playProgress",
@@ -59,8 +62,23 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   },
   attendance: {
     name: "出席",
-    definition: "報名者實際進場看過直播的人數。",
-    caveat: "只認得帶著報名憑證進場的裝置；報名者換裝置進場時不會被算到，所以會偏低。",
+    definition: "完成 Email 驗證的報名者中，實際進場看過這場直播（含回放）的人數；同一人多次進場只算一次。",
+    caveat: "出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。從提醒信或開播通知裡的個人觀看連結進場的裝置也認得。",
+  },
+  attendanceRate: {
+    name: "出席率",
+    definition: "出席人數 ÷ 完成 Email 驗證的報名數。",
+    caveat: "分子只認得報名時的瀏覽器，換裝置觀看的人不算出席，所以出席率會偏低；還沒有人出席時顯示「還沒有資料」。",
+  },
+  watchTime: {
+    name: "觀看時間",
+    definition: "每位出席者在自己的場次播放中被累計的時間，取平均與中位數（排在正中間那位的時間，比較不受少數看很久的人影響），只顯示到分鐘。",
+    caveat: "只計直播播放中的時間，看回放不累計：只看回放、沒有觀看進度的出席者也算出席，但觀看時間以 0 分計，會拉低平均與中位數。同一人開多個分頁或裝置也不會重複累計。出席人數少於 5 人時，為保護觀眾隱私不顯示觀看時間。",
+  },
+  watchTimeDistribution: {
+    name: "觀看時間分布",
+    definition: "出席者依觀看時間分成 0–5、5–15、15–30、30 分鐘以上四組的人數，各組相加等於出席人數。",
+    caveat: "剛好 5 分鐘算在 5–15 分鐘這組，其他分界也一樣算在較長的那一組。只看回放、沒有觀看進度的出席者以 0 分計，會落在 0–5 分鐘這組。為保護觀眾隱私，只有 1 到 4 人的組別會和相鄰組別合併，所以有時看到的組別比較少。",
   },
   productClicks: {
     name: "商品點擊",

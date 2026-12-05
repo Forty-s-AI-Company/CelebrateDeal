@@ -6,6 +6,13 @@ import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
+import {
+  ATTENDANCE_PRIVACY_MIN_COUNT,
+  formatWatchDuration,
+  loadLiveAttendanceSummary,
+  verifiedRegistrationWhere,
+  type LiveAttendanceSummary,
+} from "@/lib/live-attendance-analytics";
 import { getDb } from "@/lib/db";
 import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
@@ -34,7 +41,7 @@ function fulfilledLiveOrder(vendorId: string) {
   return { is: { vendorId, status: { in: ["paid", "partially_refunded"] as CommerceOrderStatus[] } } };
 }
 
-async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[]) {
+async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[], verifiedCountQuery: Promise<number>) {
   return await Promise.all([
     db.analyticsEvent.findMany({
       where: {
@@ -47,7 +54,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       distinct: ["eventType", "visitorId"],
     }),
     db.formSubmission.count({ where: { liveId: live.id, form: { vendorId: vendorId } } }),
-    db.formSubmission.count({ where: { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: vendorId } } }),
+    verifiedCountQuery,
     db.analyticsEvent.findMany({
       where: {
         vendorId: vendorId,
@@ -207,7 +214,11 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
   const validScriptId = live.interactionScript?.vendorId === vendor.id && live.interactionScript.status === "published"
     ? live.interactionScript.id
     : null;
-  const [
+  // One count feeds both the「Email 已驗證」card and the attendance-rate denominator (D3 review nit-1).
+  // Promise.resolve runs the lazy Prisma query exactly once for both awaiters.
+  const attendanceScope = { vendorId: vendor.id, liveId: live.id };
+  const verifiedCountQuery = Promise.resolve(db.formSubmission.count({ where: verifiedRegistrationWhere(attendanceScope) }));
+  const [[
     verifiedAnalyticsSessions,
     registrationCount,
     verifiedSubmissionCount,
@@ -228,7 +239,11 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
     liveCommerce,
     replayCommerce,
     affiliateAttribution,
-  ] = await loadAnalytics(db, live, vendor.id, validScriptId, trackedEventTypes);
+  ], attendance] = await Promise.all([
+    loadAnalytics(db, live, vendor.id, validScriptId, trackedEventTypes, verifiedCountQuery),
+    // WO-D3: aggregated on the server; no registrant id, name or e-mail reaches the page.
+    loadLiveAttendanceSummary(db, attendanceScope, verifiedCountQuery),
+  ]);
   const eventCountByType = new Map<string, number>();
   for (const event of verifiedAnalyticsSessions) {
     eventCountByType.set(event.eventType, (eventCountByType.get(event.eventType) ?? 0) + 1);
@@ -300,6 +315,10 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
         <Card><p className="text-sm text-slate-500">Email 失敗</p><p className="mt-2 text-3xl font-semibold">{emailFailedCount}</p><p className="mt-1 text-xs text-slate-500">含重試耗盡</p><MetricHelp metric="emailFailed" className="mt-2" /></Card>
         <Card><p className="text-sm text-slate-500">排程留言腳本</p><p className="mt-2 text-3xl font-semibold">{scheduledMessageCount}</p><p className="mt-1 text-xs text-slate-500">設定數，不列入轉換率</p><MetricHelp metric="scheduledMessages" className="mt-2" /></Card>
       </div>
+      <AttendanceSection
+        summary={attendance}
+        multipleSessions={live.sessionMode === "fixed_sessions" || live.isEvergreen === true}
+      />
       <section className="mt-6" aria-labelledby="live-replay-title">
         <Card>
           <h2 id="live-replay-title" className="text-lg font-semibold text-slate-950">直播現場 vs 回放長尾</h2>
@@ -426,5 +445,64 @@ function ComparisonCard({ label, live, replay, help }: { label: string; live: st
     <p className="font-medium text-slate-800">{label}</p>
     <div className="mt-3 grid grid-cols-2 gap-3"><div><span className="text-xs text-slate-500">LIVE</span><strong className="block text-xl text-slate-950">{live}</strong></div><div><span className="text-xs text-slate-500">REPLAY</span><strong className="block text-xl text-slate-950">{replay}</strong></div></div>
     {help ? <MetricHelp metric={help} className="mt-2" /> : null}
+  </div>;
+}
+
+/** 出席與觀看時間（WO-D3）：只有彙總數字與分布，不列出個別報名者。 */
+function AttendanceSection({ summary, multipleSessions }: { summary: LiveAttendanceSummary; multipleSessions: boolean }) {
+  const hasData = summary.attendees > 0;
+  return <section className="mt-6" aria-labelledby="attendance-title">
+    <Card>
+      <h2 id="attendance-title" className="text-lg font-semibold text-slate-950">出席</h2>
+      <p className="mt-1 text-sm text-slate-600">
+        只顯示整體彙總，不列出個別報名者。
+        {multipleSessions ? "這場直播有多個場次，這裡是所有場次的合計，不分場次。" : null}
+      </p>
+      {hasData ? <>
+        <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <AttendanceStat label="出席人數" value={`${summary.attendees}`} metric="attendance" />
+          <AttendanceStat
+            label="出席率"
+            value={summary.attendanceRatePercent === null ? "還沒有資料" : `${summary.attendanceRatePercent}%`}
+            detail={`已驗證報名 ${summary.verifiedRegistrations} 人中`}
+            metric="attendanceRate"
+          />
+          {summary.watchTimeWithheld ? null : <>
+            <AttendanceStat label="平均觀看時間" value={formatWatchDuration(summary.averageWatchedSeconds ?? 0)} metric="watchTime" />
+            <AttendanceStat label="中位觀看時間" value={formatWatchDuration(summary.medianWatchedSeconds ?? 0)} />
+          </>}
+        </div>
+        {summary.watchTimeWithheld ? (
+          <p role="status" className="mt-5 text-sm font-medium text-slate-700">
+            出席人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人，為保護觀眾隱私不顯示觀看時間。
+          </p>
+        ) : <div className="mt-5">
+          <h3 className="font-medium text-slate-900">觀看時間分布</h3>
+          <ul className="mt-3 grid gap-3">
+            {summary.buckets.map((bucket) => {
+              const percentage = Math.round((bucket.count / summary.attendees) * 100);
+              return <li key={bucket.key} aria-label={`${bucket.label}：${bucket.count} 人`}>
+                <div className="flex justify-between gap-3 text-sm text-slate-700"><span>{bucket.label}</span><span>{bucket.count} 人</span></div>
+                <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-200" aria-hidden="true"><div className="h-full rounded-full bg-primary" style={{ width: `${percentage}%` }} /></div>
+              </li>;
+            })}
+          </ul>
+          {summary.bucketsMerged ? (
+            <p className="mt-2 text-sm text-slate-600">人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人的組別已和相鄰組別合併，以保護觀眾隱私。</p>
+          ) : null}
+          <MetricHelp metric="watchTimeDistribution" className="mt-2" />
+        </div>}
+      </> : <p role="status" className="mt-5 text-sm font-medium text-slate-700">還沒有資料</p>}
+      <p className="mt-5 text-sm text-slate-600">出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。</p>
+    </Card>
+  </section>;
+}
+
+function AttendanceStat({ label, value, detail, metric }: { label: string; value: string; detail?: string; metric?: MetricKey }) {
+  return <div className="rounded-lg border border-border bg-slate-50 p-4">
+    <p className="text-sm text-slate-600">{label}</p>
+    <p className="mt-2 text-2xl font-semibold text-slate-950">{value}</p>
+    {detail ? <p className="mt-1 text-xs text-slate-600">{detail}</p> : null}
+    {metric ? <MetricHelp metric={metric} className="mt-2" /> : null}
   </div>;
 }
