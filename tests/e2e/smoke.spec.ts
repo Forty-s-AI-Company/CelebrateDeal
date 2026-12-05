@@ -9,6 +9,7 @@ import { openLiveStudioAdvancedSettings } from "../fixtures/live-studio";
 import { createTeamFunnelFixture, TEAM_FUNNEL_TEST_ONLY } from "../fixtures/team-funnel";
 import { navigateAndAssertDirectUrlGuard } from "./helpers/direct-url-guard";
 import { seedBetaAgreementForLogin } from "./helpers/beta-agreement";
+import { MFA_ENROLLMENT_EMAIL_CODE_LABEL, MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON, seedMfaEnrollmentEmailCode } from "./helpers/mfa-enrollment-email";
 
 const db = new PrismaClient();
 const password = "Password12345!";
@@ -431,11 +432,25 @@ function invalidTotpCode(totpSeed: string) {
 
 const MFA_SETUP_FOR_ADMIN = /\/mfa\/setup\?next=%2Fadmin%2Fbilling%2Fdashboard$/;
 
+/**
+ * A9-b ② (SEC-01): a first factor needs the code e-mailed to the login
+ * address, typed in this sign-in. Before it the page offers no QR code.
+ */
+async function passMfaEnrollmentEmailStep(page: Page, user: MfaTestUser) {
+  await expect(page.getByRole("button", { name: "開始設定雙重驗證" })).toHaveCount(0);
+  const code = await seedMfaEnrollmentEmailCode(db, { id: user.id });
+  await page.reload();
+  await page.getByLabel(MFA_ENROLLMENT_EMAIL_CODE_LABEL).fill(code);
+  await page.getByRole("button", { name: MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON }).click();
+  await expect.poll(() => new URL(page.url()).searchParams.get("updated")).toBe("mfa_email_verified");
+}
+
 async function enrollMfa(page: Page, user: MfaTestUser) {
   // Without an enrolled factor the finance back office sends the admin to setup.
   await loginMfaAdmin(page, user, MFA_SETUP_FOR_ADMIN);
   await page.goto("/mfa/setup");
   await expect(page).toHaveURL(/\/mfa\/setup$/);
+  await passMfaEnrollmentEmailStep(page, user);
   await page.getByRole("button", { name: "開始設定雙重驗證" }).click();
   await expect(page).toHaveURL(/\/mfa\/setup\?updated=mfa_started/);
 
@@ -1298,6 +1313,8 @@ for (const width of [1440, 390]) {
     await loginMfaAdmin(page, mfaUser, MFA_SETUP_FOR_ADMIN);
     await expect(page.getByRole("heading", { name: "財務總覽", exact: true })).toHaveCount(0);
     await page.goto(`/mfa/setup?next=${encodeURIComponent(destination)}`);
+    await passMfaEnrollmentEmailStep(page, mfaUser);
+    expect(new URL(page.url()).searchParams.get("next")).toBe(destination);
     await page.getByRole("button", { name: "開始設定雙重驗證" }).click();
     await expect.poll(() => new URL(page.url()).searchParams.get("updated")).toBe("mfa_started");
     expect(new URL(page.url()).searchParams.get("next")).toBe(destination);

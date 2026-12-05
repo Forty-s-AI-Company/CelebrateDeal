@@ -444,6 +444,33 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - 新註冊：註冊頁只提示「進入後台前會請你閱讀並同意」並連到公開頁；`registerAction` 不寫協議同意，註冊後第一次進後台（`/welcome`）走同一個彈窗，同意後回 `/welcome`，同一人只同意一次。
 - 測試與 fixture：e2e 以 `tests/e2e/helpers/beta-agreement.ts` 的 `seedBetaAgreementForLogin` 在登入前寫入同一種同意列（fixture，閘門照常檢查）；閘門本身由 `tests/e2e/beta-agreement.spec.ts` 與 `registration-onboarding.spec.ts` 用鍵盤操作驗證。staging WP4 合成商家由 `ensureWp4SandboxFixture` 寫入同意列；`staging-first-success.mjs` 在註冊後走 `BETA_AGREEMENT` 步驟。
 
+### 沒有雙重驗證的帳號：登記與變更登入 Email 前的 Email 驗證碼（A9-b ②，SEC-01，2026-12-05）
+
+沒有任何 factor 的帳號（商家使用者、平台管理員、夥伴都一樣），要先輸入寄到**目前登入 Email** 的 6 位數驗證碼，才能：
+
+- 登記 TOTP（用途 `mfa_enrollment`）；
+- 申請變更登入 Email（用途 `email_change`，審查 M-1：否則拿到密碼的人可以先把帳號改到自己的信箱，再用新信箱收登記驗證碼）。
+
+只知道密碼、收不到這個信箱的人，就無法替帳號登記自己的驗證器，也無法把帳號搬走（F-169「先到先登記」）。`MFA_ENROLLMENT_ENFORCED`（A9-b ①）因此可以安全開啟。
+
+| 步驟 | 行為 |
+| --- | --- |
+| 1. 寄碼 | `/mfa/setup`、`/settings/security` 的雙重驗證區，以及「變更登入 Email」卡片，先顯示「開始前：確認這是你的 Email」（只顯示遮罩後的地址），按鈕原生 POST `/api/settings/security/mfa/email-code/send`，表單只帶用途（`purpose`，其他值一律當作登記），不帶地址；收件人一律是帳號目前的登入 Email（伺服器在 `User` 列鎖內讀取）。寄新碼時只作廢**同一個登入 session、同一用途**的舊碼（審查 m-1：另一個登入不能讓你的碼失效）。上限：每個（帳號、登入 session）15 分鐘 3 封；每個帳號 24 小時內 10 封（各用途合計，以碼的資料列計算）。重設密碼成功時刪除該帳號全部碼（審查 m-A），所以把入侵者踢出去的 owner 可以立刻重新收碼。 |
+| 2. 輸入碼 | 原生 POST `/api/settings/security/mfa/email-code/verify`。只比對**這個登入 session、這個用途**最新的有效碼：10 分鐘內、最多 5 次，第 5 次錯就作廢。碼以 HMAC 綁定帳號、session、用途與登入 Email，換了 Email、換了 session（例如另一個拿到密碼的人登入）、別的帳號或別的用途（登記的碼不能拿來改 Email，反之亦然）都用不了。 |
+| 3a. 登記 | 驗證後 30 分鐘內才會出現「開始設定」按鈕與 QR code（`startMfaEnrollment` 也會檢查）；完成設定的交易在 `User` 列鎖內重新讀 factor（審查 m-3），只有 session 與列鎖內都看到 factor 才免驗證碼，否則消耗這筆已驗證的碼，沒有就不寫 factor（`mfa_email_required`）。 |
+| 3b. 變更登入 Email | 驗證後才顯示新 Email 與目前密碼的表單；`requestAccountEmailChangeAction` 先檢查本 session 有已驗證的 `email_change` 碼（沒有回 `email_change_otp_required`，不檢查密碼、不寫任何東西），之後在 `processAccountEmailChangeRequest` 的 `User` 列鎖交易內消耗它（列鎖內沒有 factor 也一定要），沒有就不建立變更（`email_code_required`，寫 `account_email_change_suppressed`）。一個碼只能送出一次變更。 |
+| 4. 通知 | 登記成功後寄「你的帳號已開啟雙重驗證」到登入 Email：不含驗證碼、密鑰或任何連結，附「不是你本人操作」的處理步驟（換信箱密碼、聯絡客服移除、用忘記密碼重設）。寄送失敗只寫稽核 `mfa_enabled_notice_failed`，不影響登記。變更登入 Email 原本就會寄通知與還原連結到目前的 Email。 |
+
+- 移除 factor 的通知：客服移除工具（`removeAccountMfaBySupport`）原本就寄；解除帳號安全暫停並勾選刪除 factor（`releaseAccountSecurityHold`）現在也寄同一封無連結通知。使用者目前沒有自行移除 factor 的入口。
+- 登入信箱已失效、又沒有 factor 的帳號無法自行登記或改 Email，目前也沒有客服變更登入 Email 的工具；人工程序見 `docs/launch/account-security-hold-runbook.md`「登入信箱已失效、且沒有雙重驗證」。開啟強制登記前要先通知負責人確認信箱收得到信。
+- 不受影響：已有 factor 的帳號（不寄碼、不檢查；登記與變更 Email 照舊走 step-up 與 `/mfa/verify`）；備用碼與重設流程；觀眾端與公開頁。強制登記被擋的 owner／accountant 走同一組只需 `requireAuth` 的頁面與 POST，不會死循環。
+- 寄信走既有 `sendTransactionalEmail`（Resend，`RESEND_API_KEY`、`EMAIL_FROM`）。沒有寄信設定時驗證碼寄不出去，畫面顯示「寄送失敗」，沒有 factor 的帳號無法登記雙重驗證、也無法變更登入 Email；已有 factor 的帳號不受影響。各環境怎麼處理：
+  - **preflight（審查 m-2）**：`MFA_ENROLLMENT_ENFORCED=true` 而寄信設定不完整時直接 fail（訊息說明驗證碼寄不出去、會把 owner／accountant 擋在後台外）；未開啟強制時不檢查寄信。
+  - **本機開發**：不設 `MFA_ENROLLMENT_ENFORCED`（預設自願登記），後台照常使用。要實際走登記或變更 Email，就在本機設定寄信（Resend 測試金鑰），或在可拋棄的本機資料庫用合成帳號、直接以 Prisma 寫入一筆 factor（只限本機，不可對 staging 或正式環境這樣做）。
+  - **CI**：單元與資料庫測試以 `src/test/resend-mailbox.ts` 把 Resend API 換成記憶體信箱，從收到的信讀出驗證碼；Playwright 的伺服器不設寄信，改用 `tests/e2e/helpers/mfa-enrollment-email.ts`：它代替信箱，為該帳號最新的登入 session 寫入一筆**尚未驗證**的碼（與寄碼步驟相同的 HMAC，測試程序與伺服器共用合成 `CSRF_SECRET`）並回傳明碼，測試再把碼輸入真正的表單，所以驗證、QR code 步驟與完成設定時的消耗都照常由應用程式檢查。
+  - **staging**：受既有寄信保護，信只寄得到允許的收件人。要測試沒有 factor 的帳號登記或變更 Email，請用寄得到的測試信箱；在 staging 開啟 `MFA_ENROLLMENT_ENFORCED` 前，先確認測試商家的 owner／accountant 收得到信，或先替他們登記好 factor，否則他們會被擋在設定頁。
+- 稽核只記 row id 與 provider message id，從不記碼：登記用途是 `mfa_enrollment_email_code_sent`、`mfa_enrollment_email_code_failed`、`mfa_enrollment_email_code_suppressed`（超過寄送上限）、`mfa_enrollment_email_verified`、`mfa_enrollment_email_code_exhausted`；變更 Email 用途是同樣後綴的 `email_change_email_*`。資料表與不變式見 `docs/codex-goal/PRISMA_INVARIANTS.md`；測試 `src/lib/mfa-enrollment-email.db.test.ts`。
+
 ### 商家凍結（F-036／B02-14）
 
 平台管理員在 `/admin/vendor-features` 凍結或解除凍結整個商家（需要 15 分鐘內 MFA step-up；填寫內部原因；寫 AuditLog `vendor_suspended`／`vendor_suspension_lifted`）。權威資料是 `Vendor.suspendedAt`，判斷只走 `src/lib/vendor-suspension-state.ts`，各頁不自行判斷。

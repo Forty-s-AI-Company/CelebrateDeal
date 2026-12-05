@@ -1,7 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ requireAuth: vi.fn(), pending: null as unknown, codes: null as unknown }));
+const mocks = vi.hoisted(() => ({
+  requireAuth: vi.fn(),
+  pending: null as unknown,
+  codes: null as unknown,
+  // SEC-01: most cases below are past the e-mail step (or have a factor).
+  emailState: { status: "verified", maskedEmail: "o***@example.com" } as Record<string, unknown>,
+}));
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined }) }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/lib/mfa", async (importOriginal) => ({
@@ -10,6 +16,12 @@ vi.mock("@/lib/mfa", async (importOriginal) => ({
   parseRecoveryCodes: () => mocks.codes,
 }));
 vi.mock("@/lib/auth", () => ({ requireAuth: mocks.requireAuth }));
+vi.mock("@/lib/mfa-enrollment-email", () => ({
+  MFA_ENROLLMENT_EMAIL_CODE_TTL_MINUTES: 10,
+  EMAIL_CHANGE_EMAIL_PURPOSE: "email_change",
+  accountEmailCodeState: async () => ({ status: "not_required" }),
+  mfaEnrollmentEmailState: async (auth: { user: { mfaFactor: unknown } }) => (auth.user.mfaFactor ? { status: "not_required" } : mocks.emailState),
+}));
 vi.mock("@/app/actions/auth-security-actions", () => ({ sendPasswordResetSmokeAction: vi.fn(), logoutAction: vi.fn(), switchFromMfaEnrollmentGateAction: vi.fn() }));
 vi.mock("@/lib/password-reset-smoke-policy", () => ({ isPasswordResetSmokeEnabled: () => false }));
 vi.mock("@/lib/e2e-loading-diagnostic", () => ({ applyE2eLoadingDelay: vi.fn() }));
@@ -57,6 +69,7 @@ describe("/mfa/setup 白話教學", () => {
   beforeEach(() => {
     mocks.pending = null;
     mocks.codes = null;
+    mocks.emailState = { status: "verified", maskedEmail: "o***@example.com" };
   });
 
   it("尚未設定時先說明原因，並用有序步驟列出三步與第四步標題", async () => {
@@ -114,10 +127,76 @@ describe("/mfa/setup 白話教學", () => {
   });
 });
 
+describe("/mfa/setup Email 驗證碼步驟（A9-b ②，SEC-01）", () => {
+  beforeEach(() => {
+    mocks.pending = null;
+    mocks.codes = null;
+    mocks.emailState = { status: "verified", maskedEmail: "o***@example.com" };
+  });
+
+  it("還沒驗證 Email 時只提供寄驗證碼，沒有開始設定按鈕", async () => {
+    mocks.emailState = { status: "required", maskedEmail: "o***@example.com" };
+    const html = await render();
+    expect(html).toContain("開始前：確認這是你的 Email");
+    expect(html).toContain("o***@example.com");
+    expect(html).not.toContain("owner@example.com");
+    expect(html).toContain('action="/api/settings/security/mfa/email-code/send"');
+    expect(html).toContain("寄驗證碼到我的 Email");
+    expect(html).not.toContain('action="/api/settings/security/mfa/start"');
+    expect(html).not.toContain("開始設定雙重驗證</");
+    expect(html).not.toMatch(/TOTP|MFA|[Rr]ecovery/);
+  });
+
+  it("就算瀏覽器還留著舊的 QR code 設定，沒驗證 Email 也不顯示密鑰", async () => {
+    mocks.emailState = { status: "required", maskedEmail: "o***@example.com" };
+    mocks.pending = { userId: "user-1", secret: FAKE_SECRET };
+    const html = await render({ updated: "mfa_started" });
+    expect(html).not.toContain(FAKE_SECRET);
+    expect(html).not.toContain('action="/api/settings/security/mfa/confirm"');
+  });
+
+  it("寄出後顯示輸入欄位、剩餘次數與重新寄送", async () => {
+    mocks.emailState = { status: "code_sent", maskedEmail: "o***@example.com", expiresAt: new Date("2026-12-05T02:10:00.000Z"), attemptsLeft: 4 };
+    const html = await render({ updated: "mfa_email_sent" });
+    expect(html).toContain('action="/api/settings/security/mfa/email-code/verify"');
+    expect(html).toContain('name="emailCode"');
+    // N-1: the label says which step the code is for, and the id is per purpose.
+    expect(html).toContain("登記雙重驗證：Email 裡的 6 位數驗證碼");
+    expect(html).toContain('id="mfa_enrollment-email-code"');
+    expect(html).toContain('for="mfa_enrollment-email-code"');
+    expect(html).toContain("10:10 前輸入");
+    expect(html).toContain("還可以輸入 4 次");
+    expect(html).toContain("沒收到？重新寄一組");
+    expect(html).toContain("已寄出 Email 驗證碼");
+    expect(html).not.toContain('action="/api/settings/security/mfa/start"');
+  });
+
+  it("驗證後才出現開始設定按鈕", async () => {
+    const html = await render({ updated: "mfa_email_verified" });
+    expect(html).toContain("已確認登入 Email（o***@example.com）");
+    expect(html).toContain('action="/api/settings/security/mfa/start"');
+    expect(html).not.toContain('name="emailCode"');
+  });
+
+  it.each([
+    ["mfa_email_required", "請先完成上方的 Email 驗證"],
+    ["mfa_email_code", "Email 驗證碼不正確"],
+    ["mfa_email_expired", "請重新寄一組"],
+    ["mfa_email_rate_limited", "請 15 分鐘後再試"],
+    ["mfa_email_failed", "寄送失敗"],
+  ])("錯誤碼 %s 對應白話文案", async (error, text) => {
+    mocks.emailState = { status: "required", maskedEmail: "o***@example.com" };
+    const html = await render({ error });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(text);
+  });
+});
+
 describe("/mfa/setup 強制登記說明（A9-b）", () => {
   beforeEach(() => {
     mocks.pending = null;
     mocks.codes = null;
+    mocks.emailState = { status: "required", maskedEmail: "o***@example.com" };
   });
 
   it("被要求登記時一次說明為什麼、要做幾步、手機遺失怎麼辦，並提供登出", async () => {
@@ -126,7 +205,7 @@ describe("/mfa/setup 強制登記說明（A9-b）", () => {
     expect(html).toContain("為什麼要設定？");
     expect(html).toContain("負責人或財務");
     expect(html).toContain("要做幾步？");
-    expect(html).toContain("照下面 4 步做，大約 3 分鐘");
+    expect(html).toContain("先輸入寄到你登入 Email 的驗證碼，確認是你本人；再照下面 4 步做，大約 5 分鐘");
     // NIT-1: after the backup codes the verification page asks for one more code before returning.
     expect(html).toContain("保存救援碼後，再輸入一次 App 上的驗證碼，就會回到剛才的頁面");
     expect(html).not.toContain("完成後會自動回到剛才的頁面");

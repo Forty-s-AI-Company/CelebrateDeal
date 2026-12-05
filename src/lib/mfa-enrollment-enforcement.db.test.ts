@@ -33,7 +33,8 @@ import { getCurrentAuth, requireAuth, requireVendorContext, requireVendorFinance
 import { getDb } from "@/lib/db";
 import { AUTH_COOKIE } from "@/lib/session-cookie";
 import { MFA_SETUP_COOKIE, parsePendingMfaSetup, totpCodeForTimestamp } from "@/lib/mfa";
-import { completeMfaEnrollment, startMfaEnrollment } from "@/lib/mfa-enrollment";
+import { completeMfaEnrollment, confirmMfaEnrollmentEmailCode, requestMfaEnrollmentEmailCode, startMfaEnrollment } from "@/lib/mfa-enrollment";
+import { mfaEnrollmentCodeFrom, stubResendMailbox } from "@/test/resend-mailbox";
 import { MFA_ENROLLMENT_ENFORCED_ENV, REQUEST_PATH_HEADER } from "@/lib/mfa-enrollment-enforcement";
 import { deactivateVendorMemberAction } from "@/app/actions/vendor-member-actions";
 import { switchFromMfaEnrollmentGateAction } from "@/app/actions/auth-security-actions";
@@ -49,9 +50,22 @@ const userIds: string[] = [];
 const GATE = "/mfa/setup?reason=enrollment_required";
 
 // Synthetic values only (the enrolment case encrypts a factor secret derived from CSRF_SECRET).
+let mailbox: ReturnType<typeof stubResendMailbox>;
 function stubBaseEnv() {
   vi.stubEnv("CELEBRATEDEAL_MEDIA_ORIGIN", "http://127.0.0.1:9");
   vi.stubEnv("CSRF_SECRET", "synthetic-a9b-csrf-secret-32-bytes-or-more");
+  // A9-b ② (SEC-01): enrolment first verifies an e-mailed code; Resend is an in-memory stub.
+  mailbox = stubResendMailbox();
+}
+
+/** A9-b ② (SEC-01): the held member proves the login mailbox in this session before enrolling. */
+async function verifyEnrollmentEmail(email: string) {
+  await expect(startMfaEnrollment(new FormData())).resolves.toEqual({ destination: "/mfa/setup", error: "mfa_email_required" });
+  await expect(requestMfaEnrollmentEmailCode(new FormData())).resolves.toEqual({ destination: "/mfa/setup", query: "updated=mfa_email_sent" });
+  const mail = mailbox.mails.filter((item) => item.to === email).at(-1)!;
+  const form = new FormData();
+  form.set("emailCode", mfaEnrollmentCodeFrom(mail));
+  await expect(confirmMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/mfa/setup", query: "updated=mfa_email_verified" });
 }
 
 beforeAll(() => {
@@ -59,6 +73,7 @@ beforeAll(() => {
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   stubBaseEnv();
   jar.cookies.clear();
   jar.headers.clear();
@@ -66,7 +81,7 @@ afterEach(async () => {
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   await db.user.deleteMany({ where: { id: { in: userIds.splice(0) } } });
 });
-afterAll(() => { vi.unstubAllEnvs(); });
+afterAll(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 function enforce(value: string | undefined) {
   vi.stubEnv(MFA_ENROLLMENT_ENFORCED_ENV, value);
@@ -316,6 +331,7 @@ describe("accounts outside the scope", () => {
     await expect(requireVendorContext("/orders")).rejects.toThrow(`redirect:${GATE}&next=%2Forders`);
     // Setup stays reachable and is where a platform administrator manages its factor.
     await expect(requireAuth()).resolves.toMatchObject({ mfaEnrollmentRequired: true });
+    await verifyEnrollmentEmail(admin.email);
     await expect(startMfaEnrollment(new FormData())).resolves.toEqual({ destination: "/mfa/setup", updated: "mfa_started" });
   });
 
@@ -358,6 +374,7 @@ describe("enrolment itself is never held", () => {
 
     // The setup page and its POST routes only need requireAuth.
     await expect(requireAuth({ nextPath: "/billing/usage" })).resolves.toMatchObject({ mfaEnrollmentRequired: true });
+    await verifyEnrollmentEmail(user.email);
     await expect(startMfaEnrollment(new FormData())).resolves.toEqual({ destination: "/mfa/setup", updated: "mfa_started" });
     const pending = parsePendingMfaSetup(jar.cookies.get(MFA_SETUP_COOKIE));
     expect(pending?.userId).toBe(user.id);

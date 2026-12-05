@@ -874,18 +874,41 @@ describe("MFA_ENROLLMENT_ENFORCED preflight (A9-b)", () => {
     expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status !== "pass")).toHaveLength(0);
   });
 
-  it.each(["true", " TRUE "])("warns on %j until the e-mail one-time code (part 2) ships, without failing the deployment", (value) => {
+  // A9-b ② (SEC-01) shipped the e-mail one-time code before the first factor, so enforcement passes.
+  it.each(["true", " TRUE "])("passes %j now that the first factor needs an e-mailed one-time code (SEC-01)", (value) => {
     for (const vercelEnv of ["production", "preview", undefined]) {
       const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: vercelEnv, MFA_ENROLLMENT_ENFORCED: value } as NodeJS.ProcessEnv);
-      const warning = check(report, "MFA_ENROLLMENT_ENFORCED", "warning");
-      expect(warning?.message).toContain("必須先登記");
-      expect(warning?.message).toContain("第二部分");
-      expect(warning?.message).toContain("開啟前置條件");
-      expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status === "fail")).toHaveLength(0);
+      const passed = check(report, "MFA_ENROLLMENT_ENFORCED", "pass");
+      expect(passed?.message).toContain("必須先登記");
+      expect(passed?.message).toContain("登入 Email 的一次性驗證碼");
+      expect(passed?.message).not.toContain("尚未上線");
+      expect(passed?.message).toContain("變更登入 Email");
+      expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status !== "pass")).toHaveLength(0);
     }
     const production = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", MFA_ENROLLMENT_ENFORCED: value });
     const withoutFlag = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production" });
     expect(production.ok).toBe(withoutFlag.ok);
+  });
+
+  // Review m-2: the enrolment code is e-mailed; enforcing without mail would lock owners out.
+  it.each([
+    ["no Resend key", { [envKey("RESEND", "API", "KEY")]: undefined }],
+    ["a blank Resend key", { [envKey("RESEND", "API", "KEY")]: "  " }],
+    ["no sender", { [envKey("EMAIL", "FROM")]: undefined }],
+    ["an invalid sender", { [envKey("EMAIL", "FROM")]: "not-an-address" }],
+  ])("fails true with %s, in plain words, everywhere", (_label, override) => {
+    for (const vercelEnv of ["production", "preview", undefined]) {
+      const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: vercelEnv, MFA_ENROLLMENT_ENFORCED: "true", ...override } as NodeJS.ProcessEnv);
+      expect(report.ok).toBe(false);
+      const failed = check(report, "MFA_ENROLLMENT_ENFORCED", "fail");
+      expect(failed?.message).toContain("寄信設定（RESEND_API_KEY、EMAIL_FROM）不完整");
+      expect(failed?.message).toContain("驗證碼寄不出去");
+    }
+  });
+
+  it("does not ask for mail settings while enrolment stays voluntary", () => {
+    const report = getEnvCheckReport({ ...configuredEnv(), [envKey("RESEND", "API", "KEY")]: undefined, [envKey("EMAIL", "FROM")]: undefined } as NodeJS.ProcessEnv);
+    expect(check(report, "MFA_ENROLLMENT_ENFORCED", "pass")?.message).toContain("自願登記");
   });
 
   it.each(["1", "yes", "enforce", "on"])("fails a malformed value %j everywhere", (value) => {

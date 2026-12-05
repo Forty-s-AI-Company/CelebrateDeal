@@ -11,6 +11,7 @@ import { createLandingPageFixture } from "../fixtures/landing-page";
 import { createGoalFunnelStepPages } from "../../src/lib/funnel-goal-step-pages";
 import { formatSanitizedAxeBlockingError } from "../../scripts/playwright-ci-reporter";
 import { seedBetaAgreementForLogin } from "./helpers/beta-agreement";
+import { MFA_ENROLLMENT_EMAIL_CODE_LABEL, MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON, seedMfaEnrollmentEmailCode } from "./helpers/mfa-enrollment-email";
 
 const db = new PrismaClient();
 const password = "A11y-Test-Password-123!";
@@ -116,10 +117,17 @@ async function loginOwner(page: Page) {
   // still streaming its loading shell. Wait for the real AppShell landmark
   // before asserting focus order or mobile navigation targets.
   await expect(page.getByRole("link", { name: "跳至主要內容" })).toBeVisible();
+  return email;
 }
 
-async function enableOwnerMfa(page: Page) {
+async function enableOwnerMfa(page: Page, ownerEmail: string) {
+  // A9-b ② (SEC-01): the code e-mailed to the login address comes first.
+  const code = await seedMfaEnrollmentEmailCode(db, { email: ownerEmail });
   await gotoStableRoute(page, "/settings/security");
+  await page.getByLabel(MFA_ENROLLMENT_EMAIL_CODE_LABEL).fill(code);
+  await page.getByRole("button", { name: MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON }).click();
+  await expect(page).toHaveURL(/\/settings\/security\?updated=mfa_email_verified$/);
+  await waitForStableRoute(page, "/settings/security?updated=mfa_email_verified");
   await page.getByRole("button", { name: "開始設定 TOTP", exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/security\?updated=mfa_started$/);
   await waitForStableRoute(page, "/settings/security?updated=mfa_started");
@@ -360,8 +368,8 @@ test("authenticated shell exposes a working skip link and passes axe", async ({ 
 
 test("static authenticated owner routes have no blocking axe violations", async ({ page }) => {
   test.setTimeout(120_000);
-  await loginOwner(page);
-  await enableOwnerMfa(page);
+  const ownerEmail = await loginOwner(page);
+  await enableOwnerMfa(page, ownerEmail);
   const routes = [
     "/dashboard",
     "/lives",
@@ -702,6 +710,15 @@ test("platform-admin MFA and static operations routes have no blocking axe viola
   // authenticated admin page is available.
   await gotoStableRoute(page, "/mfa/setup");
   await expectNoBlockingAxeViolations(page);
+
+  // A9-b ② (SEC-01): the e-mail code step, with its input, is checked too.
+  const emailCode = await seedMfaEnrollmentEmailCode(db, { email: fixture.adminEmail });
+  await gotoStableRoute(page, "/mfa/setup");
+  await expectNoBlockingAxeViolations(page);
+  await page.getByLabel(MFA_ENROLLMENT_EMAIL_CODE_LABEL).fill(emailCode);
+  await page.getByRole("button", { name: MFA_ENROLLMENT_EMAIL_CONFIRM_BUTTON }).click();
+  await expect(page).toHaveURL(/\/mfa\/setup\?updated=mfa_email_verified/);
+  await waitForStableRoute(page, "/mfa/setup?updated=mfa_email_verified");
 
   await page.getByRole("button", { name: "開始設定雙重驗證" }).click();
   await expect(page).toHaveURL(/\/mfa\/setup\?updated=mfa_started/);

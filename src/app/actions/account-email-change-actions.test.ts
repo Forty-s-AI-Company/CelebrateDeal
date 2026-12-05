@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   schedule: vi.fn(),
   audit: vi.fn(),
   lockedUntil: vi.fn(),
+  emailCodeVerified: vi.fn(),
 }));
 vi.mock("next/navigation", () => ({ redirect: (path: string): never => { throw new Error(`redirect:${path}`); } }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9" }) }));
@@ -21,6 +22,7 @@ vi.mock("@/lib/password", () => ({ verifyPasswordAsync: mocks.verifyPassword }))
 vi.mock("@/lib/account-email-change", () => ({ scheduleAccountEmailChangeRequest: mocks.schedule, accountEmailChangeLockedUntil: mocks.lockedUntil }));
 vi.mock("@/lib/audit", () => ({ writeAuditLog: mocks.audit }));
 vi.mock("@/lib/db", () => ({ getDb: () => ({ synthetic: "db" }) }));
+vi.mock("@/lib/mfa-enrollment-email", () => ({ EMAIL_CHANGE_EMAIL_PURPOSE: "email_change", hasVerifiedAccountEmailCode: mocks.emailCodeVerified }));
 
 import { requestAccountEmailChangeAction } from "./account-email-change-actions";
 
@@ -51,6 +53,7 @@ beforeEach(() => {
   mocks.verifyPassword.mockResolvedValue(true);
   mocks.audit.mockResolvedValue(undefined);
   mocks.lockedUntil.mockResolvedValue(null);
+  mocks.emailCodeVerified.mockResolvedValue(true);
 });
 
 describe("requesting a login email change", () => {
@@ -67,7 +70,25 @@ describe("requesting a login email change", () => {
       newEmail: "new.owner@example.test",
       vendorId: "vendor-1",
       actorLabel: "owner",
+      emailCodeRequired: true,
     });
+    expect(mocks.emailCodeVerified).toHaveBeenCalledWith({ userId: "user-1", sessionId: "session-1", purpose: "email_change" });
+  });
+
+  it("A9-b ② M-1: refuses an account without a factor whose session has not verified a code from its current address", async () => {
+    mocks.emailCodeVerified.mockResolvedValue(false);
+    await expect(requestAccountEmailChangeAction(form())).rejects.toThrow("redirect:/settings/security?error=email_change_otp_required");
+    expect(mocks.verifyPassword).not.toHaveBeenCalled();
+    expect(mocks.accountLimit).not.toHaveBeenCalled();
+    expect(mocks.schedule).not.toHaveBeenCalled();
+  });
+
+  it("A9-b ② M-1: an account with a factor keeps the step-up and never needs the e-mail code", async () => {
+    mocks.emailCodeVerified.mockResolvedValue(false);
+    mocks.auth.mockResolvedValue(signedIn({ mfaFactor: { id: "factor-1" }, mfaVerifiedAt: new Date(NOW - 60_000) }));
+    await expect(requestAccountEmailChangeAction(form())).rejects.toThrow("redirect:/settings/security?updated=email_change_sent");
+    expect(mocks.emailCodeVerified).not.toHaveBeenCalled();
+    expect(mocks.schedule).toHaveBeenCalledWith(expect.objectContaining({ emailCodeRequired: false }));
   });
 
   it("checks CSRF before anything else", async () => {

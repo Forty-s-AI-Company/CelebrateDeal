@@ -39,6 +39,7 @@ import { vendorEmailVerificationState } from "@/lib/merchant-email-verification"
 import { hashPasswordAsync, isUnusablePasswordHash, verifyPasswordAsync } from "@/lib/password";
 import { consumePasswordResetToken, createPasswordResetToken, sendPasswordResetLink } from "@/lib/password-reset";
 import { acceptVendorMemberInvitation, createVendorMemberInvitation } from "@/lib/vendor-member-invitation";
+import { EMAIL_CHANGE_EMAIL_PURPOSE } from "@/lib/mfa-enrollment-email";
 
 const created = { userIds: [] as string[], vendorIds: [] as string[], emails: [] as string[] };
 const sent: Array<{ to: string; subject: string; text: string; html: string }> = [];
@@ -76,10 +77,31 @@ async function createFounderVendor(owner: { id: string; email: string }, members
   return vendor;
 }
 
+/**
+ * A9-b ② (review M-1): an account without a factor first verifies a code
+ * e-mailed to its current address in the requesting session. This stands in
+ * for that step (covered end to end in mfa-enrollment-email.db.test.ts): a
+ * verified `email_change` row for the session, which the request consumes.
+ */
+async function verifyEmailChangeCode(userId: string, sessionId: string, at = new Date()) {
+  await getDb().userMfaEnrollmentEmailChallenge.create({
+    data: {
+      userId,
+      sessionId,
+      purpose: EMAIL_CHANGE_EMAIL_PURPOSE,
+      codeHash: `v1:${createHash("sha256").update(randomUUID()).digest("base64url")}`,
+      expiresAt: new Date(at.getTime() + 10 * 60_000),
+      verifiedAt: at,
+    },
+  });
+}
+
 /** Requests a change from `sessionId`, or from a session signed in just now. */
 async function request(user: { id: string; email: string }, newEmail: string, now?: Date, sessionId?: string) {
   const session = sessionId ?? (await createSession(user.id)).id;
-  return processAccountEmailChangeRequest({ userId: user.id, sessionId: session, currentEmail: user.email, newEmail, actorLabel: "owner", now });
+  const hasFactor = Boolean(await getDb().userMfaFactor.findUnique({ where: { userId: user.id }, select: { id: true } }));
+  if (!hasFactor) await verifyEmailChangeCode(user.id, session, now);
+  return processAccountEmailChangeRequest({ userId: user.id, sessionId: session, currentEmail: user.email, newEmail, actorLabel: "owner", emailCodeRequired: !hasFactor, now });
 }
 
 const syntheticLineProvider: LineLoginProvider = {
@@ -339,7 +361,7 @@ describe("requesting a login email change (PostgreSQL)", () => {
 
   it("stores nothing when the account changed since the request or is suspended", async () => {
     const user = await createUser();
-    await expect(processAccountEmailChangeRequest({ userId: user.id, sessionId: (await createSession(user.id)).id, currentEmail: syntheticEmail("stale"), newEmail: syntheticEmail("x") })).resolves.toEqual({ outcome: "account_changed" });
+    await expect(processAccountEmailChangeRequest({ userId: user.id, sessionId: (await createSession(user.id)).id, currentEmail: syntheticEmail("stale"), newEmail: syntheticEmail("x"), emailCodeRequired: true })).resolves.toEqual({ outcome: "account_changed" });
     const suspended = await createUser({ status: "suspended" });
     await expect(request(suspended, syntheticEmail("y"))).resolves.toEqual({ outcome: "account_changed" });
     expect(await getDb().userEmailChangeRequest.count({ where: { userId: { in: [user.id, suspended.id] } } })).toBe(0);

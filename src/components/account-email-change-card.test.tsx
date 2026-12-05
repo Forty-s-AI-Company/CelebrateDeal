@@ -35,6 +35,45 @@ describe("AccountEmailChangeCard", () => {
     }
   });
 
+  describe("A9-b ② M-1: an account without a factor verifies its current mailbox first", () => {
+    it("offers only the e-mail code step until this sign-in verified it", () => {
+      const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="setup_required" platformRole="none" emailCode={{ status: "required", maskedEmail: "a***@example.test" }} />);
+      expect(html).toContain("開始前：確認這是你的 Email");
+      expect(html).toContain("無法把你的帳號改到別的 Email");
+      expect(html).toContain('action="/api/settings/security/mfa/email-code/send"');
+      expect(html).toContain('name="purpose" value="email_change"');
+      expect(html).not.toContain('name="newEmail"');
+      expect(html).not.toContain('name="currentPassword"');
+    });
+
+    it("asks for the e-mailed code once sent, still without the change form", () => {
+      const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="setup_required" platformRole="none" emailCode={{ status: "code_sent", maskedEmail: "a***@example.test", expiresAt: new Date("2026-12-05T02:10:00.000Z"), attemptsLeft: 5 }} />);
+      expect(html).toContain('action="/api/settings/security/mfa/email-code/verify"');
+      expect(html).toContain('name="emailCode"');
+      // N-1: its own label and id, distinct from the enrolment step on the same page.
+      expect(html).toContain('for="email_change-email-code"');
+      expect(html).toContain('id="email_change-email-code"');
+      expect(html).toContain("變更登入 Email：Email 裡的 6 位數驗證碼");
+      expect(html).not.toContain("登記雙重驗證：");
+      expect(html).not.toContain('name="newEmail"');
+    });
+
+    it("shows the change form after verification", () => {
+      const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="setup_required" platformRole="none" emailCode={{ status: "verified", maskedEmail: "a***@example.test" }} />);
+      expect(html).toContain("可以送出變更");
+      expect(html).toContain('name="newEmail"');
+      expect(html).toContain('name="currentPassword"');
+      expect(html).not.toContain('name="emailCode"');
+    });
+
+    it("an account with a factor keeps the step-up and never sees the e-mail step", () => {
+      const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="verification_required" platformRole="none" emailCode={{ status: "not_required" }} />);
+      expect(html).toContain("/mfa/verify?reason=step_up");
+      expect(html).not.toContain("email-code");
+      expect(html).toContain('name="newEmail"');
+    });
+  });
+
   it("sends a platform role without a factor to enrolment first, like the action", () => {
     const html = renderToStaticMarkup(<AccountEmailChangeCard currentEmail="a@example.test" mfaStatus="setup_required" platformRole="platform_admin" />);
     expect(html).toContain("/mfa/setup?reason=step_up");

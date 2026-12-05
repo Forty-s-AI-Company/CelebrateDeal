@@ -413,19 +413,31 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
  * factor enrolment voluntary; `true` holds merchant owners and accountants
  * without a factor at the setup page. Any other value fails preflight (the
  * runtime then stays voluntary, so a typo never locks merchants out).
- * `true` warns (never fails) until A9-b ② ships the e-mail one-time code
- * before first enrolment (SEC-01); until then enforcement is first come,
- * first enrolled.
+ * `true` passes: since A9-b ② a first factor (and, for an account without a
+ * factor, a login email change) needs a one-time code e-mailed to the login
+ * address (SEC-01, src/lib/mfa-enrollment-email.ts), so a password alone no
+ * longer enrols an authenticator. Part 1 warned here until that shipped.
+ * Review m-2: that code can only arrive when transactional mail is
+ * configured (the same RESEND_API_KEY and EMAIL_FROM rules
+ * sendTransactionalEmail uses); without it, `true` would hold every owner and
+ * accountant without a factor at a page they cannot finish, so it fails.
  */
 function mfaEnrollmentEnforcedCheck(env: NodeJS.ProcessEnv): EnvCheck {
   const key = MFA_ENROLLMENT_ENFORCED_ENV;
   const setting = parseMfaEnrollmentEnforced(env[key]);
   if (!setting.valid) return { key, status: "fail", message: "MFA_ENROLLMENT_ENFORCED 只接受 true 或 false（未設定＝自願登記）；目前的值在執行時會被視為未啟用" };
   if (setting.enforced) {
+    if (!secretPresent(env.RESEND_API_KEY) || !EmailFrom.safeParse(env.EMAIL_FROM ?? "").success) {
+      return {
+        key,
+        status: "fail",
+        message: "MFA_ENROLLMENT_ENFORCED=true 會要求商家 owner 與 accountant 先登記雙重驗證，而第一次登記要輸入寄到登入 Email 的驗證碼；但寄信設定（RESEND_API_KEY、EMAIL_FROM）不完整，驗證碼寄不出去，這些人會被擋在後台外。請先設定寄信，或移除此變數",
+      };
+    }
     return {
       key,
-      status: "warning",
-      message: "商家 owner 與 accountant 必須先登記雙重驗證才能進入後台；但「登記前寄到登入 Email 的一次性驗證」（A9-b 第二部分）尚未上線，拿到密碼的人可以先登記自己的驗證器，真正的 owner 之後會被要求輸入他沒有的驗證碼。開啟前置條件：第二部分已合併。回滾＝移除此變數後重新部署",
+      status: "pass",
+      message: "商家 owner 與 accountant 必須先登記雙重驗證才能進入後台；沒有雙重驗證的帳號第一次登記與變更登入 Email 前，都要輸入寄到目前登入 Email 的一次性驗證碼（SEC-01），登記與移除都會寄通知信。寄信設定已完整；請確認信件寄得到商家信箱。回滾＝移除此變數後重新部署",
     };
   }
   return { key, status: "pass", message: "商家雙重驗證為自願登記（owner 與 accountant 未強制）" };

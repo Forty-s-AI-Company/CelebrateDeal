@@ -134,6 +134,12 @@ export const DERIVED_KEY_ROTATIONS = Object.freeze({
    * purpose, so no legacy key.
    */
   discountCodePreview: rotation("discount-code-preview", "discount-code-preview:r2:d8bba2d4622a57ff"),
+  /**
+   * A9-b ② (SEC-01): HMAC of the one-time code e-mailed before the first MFA
+   * factor (UserMfaEnrollmentEmailChallenge.codeHash). Codes live 10 minutes;
+   * new purpose, so no legacy key.
+   */
+  mfaEnrollmentEmailCode: rotation("mfa-enrollment-email-code", "mfa-enrollment-email-code:r2:c572729e0643518c"),
 
   // Tier 3: long-lived links and cookies. New key signs; legacy still verifies.
   emailUnsubscribe: rotation(

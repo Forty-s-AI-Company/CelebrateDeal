@@ -212,6 +212,11 @@ export async function consumePasswordResetToken(token: string, password: string)
       // in after someone else used the account) ends it too, including any
       // login/link flow still in progress. The owner links LINE again.
       await revokeUserLineAccess(tx, resetToken.userId, now);
+      // A9-b ② (review m-A): e-mail codes for enrolment or an email change
+      // belonged to sessions that just ended; dropping every row also lifts
+      // the daily code cap, so the owner who locked an intruder out can ask
+      // for a code at once.
+      await tx.userMfaEnrollmentEmailChallenge.deleteMany({ where: { userId: resetToken.userId } });
 
       return {
         tokenId: resetToken.id,

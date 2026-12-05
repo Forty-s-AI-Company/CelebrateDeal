@@ -10,6 +10,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { requireAuth } from "@/lib/auth";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { EMAIL_CHANGE_EMAIL_PURPOSE, hasVerifiedAccountEmailCode } from "@/lib/mfa-enrollment-email";
 import { verifyPasswordAsync } from "@/lib/password";
 import { PASSWORD_INPUT_LIMIT } from "@/lib/password-policy";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -31,7 +32,10 @@ function failure(code: string): never {
  * password hash come from the session. Order: CSRF, session, recent MFA
  * (`requireRecentMfa`, which also sends an account without a factor to
  * enrolment) for any platform role, recent MFA for any account with a factor
- * (accounts with neither are not forced to enrol), IP limit, per-account
+ * (accounts with neither are not forced to enrol), for an account without a
+ * factor a verified code e-mailed to its current address in this session
+ * (A9-b ② review M-1; consumed under the row lock in
+ * `processAccountEmailChangeRequest`), IP limit, per-account
  * limit (counted before the password check, so a stolen session cannot guess
  * the password through this form), the seven-day lock after a used revert
  * link, input, current password.
@@ -49,6 +53,11 @@ export async function requestAccountEmailChangeAction(formData: FormData) {
   } else if (auth.user.mfaFactor) {
     const status = recentMfaStatus(auth);
     if (status !== "verified") redirect(recentMfaRedirectPath(status, SECURITY_PATH));
+  }
+  // A9-b ② (M-1): the password alone must not move an account without a factor to another mailbox.
+  const emailCodeRequired = !auth.user.mfaFactor;
+  if (emailCodeRequired && !await hasVerifiedAccountEmailCode({ userId: auth.user.id, sessionId: auth.session.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE })) {
+    failure("email_change_otp_required");
   }
 
   const incoming = await headers();
@@ -93,6 +102,7 @@ export async function requestAccountEmailChangeAction(formData: FormData) {
     newEmail,
     vendorId: auth.vendor?.id ?? null,
     actorLabel,
+    emailCodeRequired,
   });
   redirect(`${SECURITY_PATH}?updated=email_change_sent`);
 }
