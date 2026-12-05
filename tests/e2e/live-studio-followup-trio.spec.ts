@@ -1,10 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { PrismaClient } from "@prisma/client";
+import { formatZonedDateTimeLocal } from "../../src/lib/zoned-date-time";
 import {
   createLiveStudioFixture,
   deleteLiveStudioFixture,
   liveStudioStepButton,
   loginLiveStudioOwner,
+  openLiveStudioAdvancedSettings,
   type LiveStudioFixture,
 } from "../fixtures/live-studio";
 
@@ -18,6 +20,28 @@ test.afterAll(async () => db.$disconnect());
 
 const RULE_NAMES = ["追單三件套：報名後未出席", "追單三件套：看過沒買", "追單三件套：已購買"];
 
+/**
+ * The step navigation only moves forward once the current step's required
+ * fields are filled, so the 內容 step is completed first and the studio is
+ * walked with 「下一步」 (成交 is optional for a 內容／課程直播).
+ */
+async function openNotificationsStep(page: Page, fixture: LiveStudioFixture) {
+  await page.goto("/lives/new");
+  await page.getByRole("button", { name: /內容／課程直播/u }).click();
+  await page.getByLabel("直播標題").fill("追單三件套合成直播");
+  await page.locator("select[name=videoId]").selectOption(fixture.video.id);
+  await page.locator("select[name=formId]").selectOption(fixture.form.id);
+  // A week from now in the studio's Taipei time, so the schedule never becomes a past time.
+  await page.getByLabel(/^開播時間/u).fill(formatZonedDateTimeLocal(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), "Asia/Taipei"));
+  await openLiveStudioAdvancedSettings(page, "content");
+  await page.getByLabel("直播網址").fill(`followup-trio-${fixture.id.slice(0, 8)}`);
+  const next = page.getByRole("button", { name: "下一步", exact: true });
+  await next.click();
+  await expect(liveStudioStepButton(page, "sales")).toHaveAttribute("aria-current", "step");
+  await next.click();
+  await expect(liveStudioStepButton(page, "notifications")).toHaveAttribute("aria-current", "step");
+}
+
 test("the studio's 通知 step applies the three follow-up rules switched off, once, and the merchant switches one on in 自動化", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   let fixture: LiveStudioFixture | undefined;
@@ -29,9 +53,7 @@ test("the studio's 通知 step applies the three follow-up rules switched off, o
       data: { betaFeatureGrants: ["automation_form_no_show", "automation_watch_progress", "automation_delayed_steps"] },
     });
     await loginLiveStudioOwner(page, fixture);
-    await page.goto("/lives/new");
-    await page.getByRole("button", { name: /內容／課程直播/u }).click();
-    await liveStudioStepButton(page, "notifications").click();
+    await openNotificationsStep(page, fixture);
 
     const trio = page.locator("[data-followup-trio]");
     await expect(trio.getByRole("heading", { name: "追單三件套" })).toBeVisible();
@@ -83,9 +105,7 @@ test("a vendor without the closed-beta grants sees 需由平台開通 and gets o
   try {
     fixture = await createLiveStudioFixture(db);
     await loginLiveStudioOwner(page, fixture);
-    await page.goto("/lives/new");
-    await page.getByRole("button", { name: /內容／課程直播/u }).click();
-    await liveStudioStepButton(page, "notifications").click();
+    await openNotificationsStep(page, fixture);
 
     const trio = page.locator("[data-followup-trio]");
     await expect(trio.locator('[data-followup-trio-rule="no_show"]')).toContainText("需由平台開通：未出席追蹤");
