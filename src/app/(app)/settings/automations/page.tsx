@@ -179,8 +179,10 @@ function conditionLabel(value: unknown) {
   const condition = value && typeof value === "object" ? value as Record<string, unknown> : {};
   if (condition.type === "always") return "事件發生時";
   if (condition.type === "order_amount_gte") return `訂單滿 ${formatTwd(Number(condition.amountCents ?? 0))}`;
-  if (condition.type === "watch_percent_gte") return `觀看進度達 ${condition.percent ?? "?"}%`;
-  if (condition.type === "watch_minutes_gte") return `累計觀看滿 ${condition.minutes ?? "?"} 分鐘`;
+  // WO-B5: a watch rule that stops on a purchase (the follow-up trio's 「看過沒買」).
+  const notBought = condition.stopOnPurchase === true ? "，且報名後尚未購買（購買即停止，退款不恢復）" : "";
+  if (condition.type === "watch_percent_gte") return `觀看進度達 ${condition.percent ?? "?"}%${notBought}`;
+  if (condition.type === "watch_minutes_gte") return `累計觀看滿 ${condition.minutes ?? "?"} 分鐘${notBought}`;
   if (condition.type === "watch_seconds_gte_and_not_purchased") return `觀看滿 ${condition.seconds} 秒且尚未購買`;
   return `觀看滿 ${condition.seconds ?? "?"} 秒`;
 }

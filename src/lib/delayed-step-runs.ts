@@ -18,6 +18,7 @@ import { isTransactionalEmailConfigured } from "@/lib/email";
 import { captureOperationalError } from "@/lib/monitoring";
 import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/payment-paid-run-order";
 import { isFeatureEnabled } from "@/lib/vendor-feature-toggles";
+import { automationConditionStopsOnPurchase } from "@/lib/automation-stop-on-purchase";
 import {
   AUTOMATION_STEP_EMAIL_TRIGGER,
   DELAYED_STEP_EMAIL_TRIGGERS,
@@ -149,6 +150,36 @@ export async function hasSubjectPurchasedSince(
     select: { id: true },
   });
   return Boolean(order);
+}
+
+/** `lastErrorCode` of a queued delayed-step e-mail superseded because its recipient bought (WO-B5, dispatchEmailDelivery). */
+export const AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE = "automation_recipient_purchased";
+
+/**
+ * WO-B5「看過沒買」: whether an automation run is stopped by a purchase. True
+ * when it was already cancelled as `purchased`, or when its rule stops on a
+ * purchase (automationConditionStopsOnPurchase) and the registrant bought from
+ * this vendor since registering (hasSubjectPurchasedSince, the same purchase
+ * as a sequence's 「買了就停」: any product, a refunded order still counts).
+ * Fails closed: such a rule's run without a registration of this vendor or a
+ * customer key cannot be shown to be "not bought" and counts as stopped.
+ * Every read is bound to `vendorId`.
+ */
+export async function automationRunStoppedByPurchase(
+  database: Pick<Prisma.TransactionClient, "formSubmission" | "commerceOrder">,
+  vendorId: string,
+  ruleCondition: unknown,
+  run: { formSubmissionId: string | null; subjectKeyHash: string | null; cancelReason?: string | null },
+) {
+  if (run.cancelReason === "purchased") return true;
+  if (!automationConditionStopsOnPurchase(ruleCondition)) return false;
+  if (!run.formSubmissionId || !run.subjectKeyHash) return true;
+  const submission = await database.formSubmission.findFirst({
+    where: { id: run.formSubmissionId, form: { vendorId } },
+    select: { createdAt: true },
+  });
+  if (!submission) return true;
+  return hasSubjectPurchasedSince(database, { vendorId, subjectKeyHash: run.subjectKeyHash, since: submission.createdAt });
 }
 
 /**
@@ -1379,7 +1410,7 @@ export async function rescheduleActiveRunsForSequence(
 export async function isCurrentAutomationStepEmailDelivery(
   delivery: { trigger: string; vendorId: string; createdAt?: Date; idempotencyKey?: string },
   now: Date,
-  database: Pick<Prisma.TransactionClient, "vendor" | "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder">,
+  database: Pick<Prisma.TransactionClient, "vendor" | "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission">,
 ) {
   if (delivery.trigger !== AUTOMATION_STEP_EMAIL_TRIGGER) return true;
   if (!delivery.createdAt || now.getTime() - delivery.createdAt.getTime() > SEQUENCE_EMAIL_SEND_STALE_MS) return false;
@@ -1400,10 +1431,15 @@ export async function isCurrentAutomationStepEmailDelivery(
   const step = log ? parseAutomationStepEventId(log.eventId) : null;
   if (!log || !step) return false;
   const [rule, run] = await Promise.all([
-    database.automationRule.findFirst({ where: { id: log.ruleId, vendorId: delivery.vendorId, isActive: true }, select: { id: true } }),
-    database.delayedStepRun.findFirst({ where: { id: step.runId, vendorId: delivery.vendorId, automationRuleId: log.ruleId }, select: { status: true, cancelReason: true, commerceOrderId: true } }),
+    database.automationRule.findFirst({ where: { id: log.ruleId, vendorId: delivery.vendorId, isActive: true }, select: { id: true, condition: true } }),
+    database.delayedStepRun.findFirst({
+      where: { id: step.runId, vendorId: delivery.vendorId, automationRuleId: log.ruleId },
+      select: { status: true, cancelReason: true, commerceOrderId: true, formSubmissionId: true, subjectKeyHash: true },
+    }),
   ]);
   if (!rule || !run || !automationStepRunStillSends(run)) return false;
+  // WO-B5「看過沒買」: an e-mail queued before the registrant bought is not sent after it.
+  if (await automationRunStoppedByPurchase(database, delivery.vendorId, rule.condition, run)) return false;
   // Q-09: a payment_paid step's e-mail queued before the order was fully
   // refunded or cancelled (the worker stops the run at its next step) is not
   // sent either. Bound to the delivery's vendor.
@@ -1415,6 +1451,38 @@ export async function isCurrentAutomationStepEmailDelivery(
     if (!paymentPaidRunOrderCounts(order)) return false;
   }
   return true;
+}
+
+/**
+ * Whether a queued delayed-step e-mail is not sent because its recipient
+ * bought (WO-B5, automationRunStoppedByPurchase). dispatchEmailDelivery asks
+ * this before the general snapshot check (which applies the same rule) so the
+ * delivery log can say why (AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE). The
+ * rule is read whether or not it is still switched on; every read is bound to
+ * the delivery's vendor.
+ */
+export async function isAutomationStepEmailStoppedByPurchase(
+  delivery: { vendorId: string; trigger: string; idempotencyKey?: string },
+  database: Pick<Prisma.TransactionClient, "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission">,
+) {
+  if (delivery.trigger !== AUTOMATION_STEP_EMAIL_TRIGGER) return false;
+  const key = parseAutomationStepEmailIdempotencyKey(delivery.idempotencyKey);
+  if (!key) return false;
+  const log = await database.automationExecutionLog.findFirst({
+    where: { id: key.executionLogId, vendorId: delivery.vendorId },
+    select: { ruleId: true, eventId: true },
+  });
+  const step = log ? parseAutomationStepEventId(log.eventId) : null;
+  if (!log || !step) return false;
+  const [rule, run] = await Promise.all([
+    database.automationRule.findFirst({ where: { id: log.ruleId, vendorId: delivery.vendorId }, select: { condition: true } }),
+    database.delayedStepRun.findFirst({
+      where: { id: step.runId, vendorId: delivery.vendorId, automationRuleId: log.ruleId },
+      select: { cancelReason: true, formSubmissionId: true, subjectKeyHash: true },
+    }),
+  ]);
+  if (!rule || !run) return false;
+  return automationRunStoppedByPurchase(database, delivery.vendorId, rule.condition, run);
 }
 
 /**
