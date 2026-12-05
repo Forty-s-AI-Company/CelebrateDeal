@@ -19,9 +19,12 @@ export const REDACTED_NUMBER = "[已遮蔽號碼]";
 const MAX_DEPTH = 6;
 const MAX_STRING_LENGTH = 200;
 const MAX_ARRAY_ITEMS = 50;
+const MAX_OBJECT_KEYS = 100;
+/** Ordinary field names; anything else (e-mail, phone, spaces, non-ASCII) is data used as a key. */
+const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
 
 /** Deny wins over every allow rule below. Mirrors `redaction.ts` plus personal-data keys. */
-const SENSITIVE_KEY = /(authorization|password|passphrase|secret|token|jti|hash|salt|hashkey|hashiv|hashinfo|encryptinfo|encrypted|streamkey|apikey|api_key|private|signature|otp|totp|recovery|card|cvv|iban|bank|account(number|no)|email|e-mail|phone|mobile|address|recipient|buyer|customer|payer|nickname|realname|fullname|birthday|idnumber|nationalid|taxid|^name$|^ip$|ipaddress|useragent|cookie|session(token|key)?$|body|payload|^raw|headers?$|message$|note$|notes$|comment$)/iu;
+const SENSITIVE_KEY = /(authorization|password|passphrase|secret|token|jti|hash|salt|hashkey|hashiv|hashinfo|encryptinfo|encrypted|streamkey|apikey|api_key|private|signature|otp|totp|recovery|card|cvv|iban|bank|account(number|no)|email|e-mail|phone|mobile|address|recipient|buyer|customer|payer|nickname|realname|fullname|birthday|idnumber|nationalid|taxid|^name$|^ip|ipaddress|line.*user.*id|lineuid|useragent|cookie|session(token|key)?$|body|payload|^raw|headers?$|message$|note$|notes$|comment$)/iu;
 
 /** Exact keys whose values are safe to show (status words, enums, short reasons). */
 const ALLOWED_KEYS = new Set([
@@ -84,7 +87,9 @@ const ALLOWED_KEYS = new Set([
   "dateFrom",
   "dateTo",
   "actionFilter",
-  "actorFilter",
+  "actorFilterKind",
+  "actorFilterMasked",
+  "actorFilterLength",
   "auditAction",
 ]);
 
@@ -113,17 +118,51 @@ function containerAllowed(key: string) {
   return !SENSITIVE_KEY.test(key);
 }
 
-const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
-// Taiwan mobile (09xxxxxxxx, +8869xxxxxxxx), other international numbers, and
+// Unicode-aware (中文網域), plus the "name [at] domain" / "name (at) domain" spelling.
+const EMAIL_PATTERN = /[\p{L}\p{N}._%+-]+(?:@|\s*[[(]\s*at\s*[\])]\s*)[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/giu;
+// Digit lookarounds instead of \b so "tel0912345678" is still caught.
+// Taiwan mobile: 09xx, +886 9xx, 886 9xx.
+const TW_MOBILE_PATTERN = /(?<!\d)(?:\+?886[-\s]?|0)9\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)/gu;
+// Taiwan landline: 02-2345-6789, (02)2345-6789, 037-123456, +886 2 2345 6789.
+const TW_LANDLINE_PATTERN = /(?<!\d)(?:\+?886[-\s]?\(?|\(?0)[2-8]\d{0,2}\)?[-\s]?\d{3,4}[-\s]?\d{3,4}(?!\d)/gu;
+// Other international numbers written with a leading +.
+const INTL_PHONE_PATTERN = /\+\d{8,15}(?!\d)/gu;
 // 13–19 digit runs that could be card or bank numbers.
-const PHONE_PATTERN = /(?:\+886[-\s]?9|\b09)\d{2}[-\s]?\d{3}[-\s]?\d{3}\b|\+\d{8,15}\b/gu;
-const LONG_DIGITS_PATTERN = /\b\d(?:[ -]?\d){12,18}\b/gu;
+const LONG_DIGITS_PATTERN = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/gu;
+// Taiwan national / resident ID (A123456789, A812345678).
+const TW_NATIONAL_ID_PATTERN = /(?<![A-Za-z0-9])[A-Za-z][12890]\d{8}(?![A-Za-z0-9])/gu;
+// Long random-looking tokens (password or key pasted by mistake): 12+ chars
+// without whitespace, mixing lower and upper case plus a digit or symbol.
+// ISO timestamps, uuids, cuids and order numbers are single-case, so they stay.
+const TOKEN_CANDIDATE_PATTERN = /[^\s]{12,}/gu;
 
-/** Removes e-mail addresses, phone numbers and card-like digit runs from free text. */
+function looksLikeSecretToken(token: string) {
+  return /[a-z]/u.test(token) && /[A-Z]/u.test(token) && /[\d\W_]/u.test(token);
+}
+
+/** A whole value that looks like a password or key, not an identifier. */
+export function looksLikeSecret(value: string) {
+  return value.length >= 12 && !/\s/u.test(value) && looksLikeSecretToken(value);
+}
+
+/**
+ * Removes e-mail addresses, phone numbers (mobile, landline, +/886 prefixed),
+ * national ID numbers, card-like digit runs and password-like tokens from
+ * free text.
+ */
 export function scrubSensitiveText(value: string): string {
+  return scrubPersonalData(value)
+    .replace(TOKEN_CANDIDATE_PATTERN, (token) => (looksLikeSecretToken(token) ? REDACTED_VALUE : token));
+}
+
+/** The personal-data part of `scrubSensitiveText`, without the password-like token rule (used for key names). */
+function scrubPersonalData(value: string): string {
   return value
     .replace(EMAIL_PATTERN, REDACTED_EMAIL)
-    .replace(PHONE_PATTERN, REDACTED_NUMBER)
+    .replace(TW_NATIONAL_ID_PATTERN, REDACTED_NUMBER)
+    .replace(TW_MOBILE_PATTERN, REDACTED_NUMBER)
+    .replace(TW_LANDLINE_PATTERN, REDACTED_NUMBER)
+    .replace(INTL_PHONE_PATTERN, REDACTED_NUMBER)
     .replace(LONG_DIGITS_PATTERN, REDACTED_NUMBER);
 }
 
@@ -149,12 +188,19 @@ function redactNode(value: unknown, key: string, depth: number, leafAllowed: boo
   }
   if (typeof value === "object") {
     if (key && !containerAllowed(key)) return REDACTED_VALUE;
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([childKey, child]) => [
-        childKey,
-        redactNode(child, childKey, depth + 1, keyAllowed(childKey)),
-      ]),
-    );
+    const entries = Object.entries(value as Record<string, unknown>);
+    let hiddenKeys = 0;
+    const shown: Array<[string, unknown]> = entries.slice(0, MAX_OBJECT_KEYS).map(([childKey, child]) => {
+      // A key that is itself data (an e-mail, a phone number, free text) is
+      // renamed and its whole subtree hidden: no allow rule can apply to it.
+      if (!SAFE_KEY.test(childKey) || scrubPersonalData(childKey) !== childKey) {
+        hiddenKeys += 1;
+        return [`[鍵名已遮蔽 #${hiddenKeys}]`, REDACTED_VALUE];
+      }
+      return [childKey, redactNode(child, childKey, depth + 1, keyAllowed(childKey))];
+    });
+    if (entries.length > MAX_OBJECT_KEYS) shown.push(["…", `另有 ${entries.length - MAX_OBJECT_KEYS} 個欄位`]);
+    return Object.fromEntries(shown);
   }
   return redactLeaf(value, leafAllowed);
 }
@@ -210,12 +256,25 @@ export function maskIpAddress(value: string | null | undefined): string {
   return `${groups.slice(0, 3).join(":")}:*`;
 }
 
-/** Masks e-mail addresses inside short identifiers such as an actor label or target id. */
+const SAFE_IDENTIFIER = /^[A-Za-z0-9_.:-]{1,100}$/u;
+
+/**
+ * True for a value that reads as a system identifier (cuid, role label,
+ * "payment-method-webhook:<id>"), with nothing the free-text scrubber would
+ * remove: no e-mail, phone, national ID, card-like run or password-like token.
+ */
+export function isPlainIdentifier(value: string): boolean {
+  return SAFE_IDENTIFIER.test(value) && scrubSensitiveText(value) === value;
+}
+
+/**
+ * Display form of a short stored identifier such as an actor label or target
+ * id. Plain identifiers are shown as-is; anything else is treated as free text
+ * (some call sites store what a user typed) and scrubbed, then capped.
+ */
 export function maskIdentifier(value: string | null | undefined): string {
   if (!value) return "—";
-  const masked = value.replace(EMAIL_PATTERN, (email) => {
-    const [local = "", domain = ""] = email.split("@");
-    return `${local.slice(0, 1)}***@${domain}`;
-  });
-  return masked.length > 120 ? `${masked.slice(0, 120)}…` : masked;
+  if (isPlainIdentifier(value)) return value;
+  const scrubbed = scrubSensitiveText(value);
+  return scrubbed.length > 120 ? `${scrubbed.slice(0, 120)}…` : scrubbed;
 }

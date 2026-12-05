@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isPlainIdentifier,
   maskIdentifier,
   maskIpAddress,
   redactAuditSnapshotForDisplay,
@@ -149,10 +150,89 @@ describe("redactAuditSnapshotForDisplay", () => {
 });
 
 describe("maskIdentifier", () => {
-  it("masks e-mail addresses in actor labels and target ids", () => {
-    expect(maskIdentifier("owner@example.test")).toBe("o***@example.test");
+  it("shows plain identifiers as-is", () => {
     expect(maskIdentifier("payment-method-webhook:payuni")).toBe("payment-method-webhook:payuni");
+    expect(maskIdentifier("ckabc123def456ghi789jkl0")).toBe("ckabc123def456ghi789jkl0");
+    expect(maskIdentifier("CD-261205-0001")).toBe("CD-261205-0001");
     expect(maskIdentifier(null)).toBe("—");
+  });
+
+  it("treats anything else as free text and scrubs it (m1)", () => {
+    expect(maskIdentifier("owner@example.test")).toBe(REDACTED_EMAIL);
+    expect(maskIdentifier("0912345678")).toBe(REDACTED_NUMBER);
+    expect(maskIdentifier("A123456789")).toBe(REDACTED_NUMBER);
+    expect(maskIdentifier("Synthetic-Passw0rd-Typed")).toBe(REDACTED_VALUE);
+    expect(maskIdentifier("王小明 0912345678")).toBe(`王小明 ${REDACTED_NUMBER}`);
     expect(maskIdentifier("x".repeat(130))).toHaveLength(121);
+  });
+});
+
+describe("isPlainIdentifier", () => {
+  it("accepts ids and role labels, rejects personal data and password-like values", () => {
+    expect(isPlainIdentifier("owner")).toBe(true);
+    expect(isPlainIdentifier("ckabc123def456ghi789jkl0")).toBe(true);
+    expect(isPlainIdentifier("owner@example.test")).toBe(false);
+    expect(isPlainIdentifier("0912345678")).toBe(false);
+    expect(isPlainIdentifier("tel0912345678")).toBe(false);
+    expect(isPlainIdentifier("A123456789")).toBe(false);
+    expect(isPlainIdentifier("Synthetic-Passw0rd-Typed")).toBe(false);
+    expect(isPlainIdentifier("has space")).toBe(false);
+  });
+});
+
+describe("scrubSensitiveText gaps found in review (m3)", () => {
+  it.each([
+    ["landline with dashes", "call 02-2345-6789 today", `call ${REDACTED_NUMBER} today`],
+    ["landline with parentheses", "call (02)2345-6789", `call ${REDACTED_NUMBER}`],
+    ["886 without +", "886912345678", REDACTED_NUMBER],
+    ["+886 landline", "+886 2 2345 6789", REDACTED_NUMBER],
+    ["mobile glued to letters", "tel0912345678", `tel${REDACTED_NUMBER}`],
+    ["national ID", "身分證 A123456789", `身分證 ${REDACTED_NUMBER}`],
+    ["resident ID", "A812345678", REDACTED_NUMBER],
+    ["Chinese domain e-mail", "寄到 名字@例子.台灣 謝謝", `寄到 ${REDACTED_EMAIL} 謝謝`],
+    ["[at] spelling", "a [at] b.com", REDACTED_EMAIL],
+    ["password-like token", "pw is Xk9#mQ2!vL7pRt", `pw is ${REDACTED_VALUE}`],
+  ])("%s", (_label, input, expected) => {
+    expect(scrubSensitiveText(input)).toBe(expected);
+  });
+
+  it("keeps timestamps, uuids, cuids, order numbers and ordinary words", () => {
+    const text = "at 2026-12-05T10:00:00.000Z uuid 3f2b1c4d-9a8e-4f7a-b6c5-1234567890ab cuid ckabc123def456ghi789jkl0 order CD-261205-0001 version 2.3.4 refundedAmountCents";
+    expect(scrubSensitiveText(text)).toBe(text);
+  });
+});
+
+describe("snapshot keys (m2, n4)", () => {
+  it("renames keys that are themselves personal data and hides their subtree", () => {
+    const result = redactAuditSnapshotForDisplay({
+      "alice@example.com": { status: "ok" },
+      "0912345678": "x",
+      tel0912345678: "y",
+      "收件人 王小明": "z",
+      status: "ok",
+    });
+    expect(result).toEqual({
+      "[鍵名已遮蔽 #1]": REDACTED_VALUE,
+      "[鍵名已遮蔽 #2]": REDACTED_VALUE,
+      "[鍵名已遮蔽 #3]": REDACTED_VALUE,
+      "[鍵名已遮蔽 #4]": REDACTED_VALUE,
+      status: "ok",
+    });
+    expect(JSON.stringify(result)).not.toMatch(/alice|0912345678|王小明/u);
+  });
+
+  it("caps the number of keys per object", () => {
+    const wide = Object.fromEntries(Array.from({ length: 130 }, (_, index) => [`field${index}Id`, `v${index}`]));
+    const result = redactAuditSnapshotForDisplay(wide) as Record<string, unknown>;
+    expect(Object.keys(result)).toHaveLength(101);
+    expect(result["…"]).toBe("另有 30 個欄位");
+  });
+
+  it("hides LINE user ids and ip-prefixed keys even though they end in Id", () => {
+    expect(redactAuditSnapshotForDisplay({ lineUserId: "U1234", ipId: "203.0.113.45", liveId: "live_1" })).toEqual({
+      lineUserId: REDACTED_VALUE,
+      ipId: REDACTED_VALUE,
+      liveId: "live_1",
+    });
   });
 });

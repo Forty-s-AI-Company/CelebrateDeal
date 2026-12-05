@@ -2,7 +2,7 @@ import "server-only";
 
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { auditActionLabel, auditActorLabel } from "@/lib/audit-action-labels";
-import { maskIdentifier, maskIpAddress, redactAuditSnapshotForDisplay } from "@/lib/audit-redaction";
+import { isPlainIdentifier, maskIdentifier, maskIpAddress, redactAuditSnapshotForDisplay, REDACTED_VALUE } from "@/lib/audit-redaction";
 import { writeAuditLog } from "@/lib/audit";
 
 /**
@@ -258,7 +258,8 @@ function toListRow(record: ListRecord): AuditLogListRow {
     action: record.action,
     actionLabel: auditActionLabel(record.action),
     targetType: record.targetType,
-    targetId: maskIdentifier(record.targetId),
+    // "Auth" rows store what was typed into the login form (it may be a password).
+    targetId: record.targetType === "Auth" && record.targetId ? REDACTED_VALUE : maskIdentifier(record.targetId),
     maskedIp: maskIpAddress(record.ipAddress),
   };
 }
@@ -315,7 +316,24 @@ export async function getAuditLogDetail(db: Db, filters: AuditLogFilters, id: st
 
 type AuditViewer = { userId: string };
 
-/** Records who searched and with what filters. Written before any row is shown. */
+/**
+ * How the actor filter is kept in the audit of a search. The filter may be an
+ * e-mail (some call sites store one as `actorLabel`) or anything an admin
+ * pasted, so only a plain identifier is stored as typed; any other value keeps
+ * just its first character and its length.
+ */
+export function auditLogActorFilterSummary(actor: string | null) {
+  if (!actor) return { actorFilterKind: "none" as const };
+  if (isPlainIdentifier(actor)) return { actorFilterKind: "id" as const, actorFilterId: actor };
+  return { actorFilterKind: "masked" as const, actorFilterMasked: `${Array.from(actor)[0] ?? ""}***`, actorFilterLength: actor.length };
+}
+
+/**
+ * Records who searched and with what filters. Written before any row is shown.
+ * A vendor search targets that vendor (`[targetType, targetId]` index) so
+ * "who looked at vendor X" is one indexed lookup; `vendorId` stays null so a
+ * merchant's own view never lists platform access.
+ */
 export async function recordAuditLogSearch(viewer: AuditViewer, filters: AuditLogFilters, resultCount: number) {
   const scope = requireScope(filters);
   await writeAuditLog({
@@ -323,19 +341,31 @@ export async function recordAuditLogSearch(viewer: AuditViewer, filters: AuditLo
     actorId: viewer.userId,
     actorLabel: "platform_admin",
     action: AUDIT_LOG_SEARCH_AUDIT_ACTION,
-    targetType: "AuditLog",
-    targetId: null,
+    targetType: scope.kind === "vendor" ? "Vendor" : "AuditLog",
+    targetId: scope.kind === "vendor" ? scope.vendorId : null,
     after: {
       scope: scope.kind,
       vendorId: scope.kind === "vendor" ? scope.vendorId : null,
       dateFrom: filters.from,
       dateTo: filters.to,
       actionFilter: filters.action,
-      actorFilter: filters.actor,
+      ...auditLogActorFilterSummary(filters.actor),
       hasCursor: Boolean(filters.cursor),
       resultCount,
     },
   });
+}
+
+/**
+ * Where MFA step-up returns to: the same search without the cursor or an
+ * expanded entry (re-opening a detail is a deliberate click). An actor filter
+ * that is not a plain identifier is left out so it is not carried through
+ * another redirect URL.
+ */
+export function auditLogReturnPath(filters: AuditLogFilters, hasParams: boolean) {
+  if (!hasParams) return AUDIT_LOGS_PATH;
+  const actor = filters.actor && isPlainIdentifier(filters.actor) ? filters.actor : null;
+  return auditLogSearchHref({ ...filters, actor });
 }
 
 /** Records that the full IP and before/after of one entry were shown. */

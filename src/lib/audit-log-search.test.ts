@@ -7,6 +7,8 @@ import {
   AUDIT_LOG_DETAIL_AUDIT_ACTION,
   AUDIT_LOG_PAGE_SIZE,
   AUDIT_LOG_SEARCH_AUDIT_ACTION,
+  auditLogActorFilterSummary,
+  auditLogReturnPath,
   auditLogSearchHref,
   decodeAuditLogCursor,
   encodeAuditLogCursor,
@@ -204,9 +206,20 @@ describe("searchAuditLogs", () => {
   it("masks e-mail addresses in actor labels and target ids and shows unknown actions raw", async () => {
     const { db } = fakeDb([record(1, { actorLabel: "finance@example.test", targetId: "buyer@example.test", action: "some_future_action" })]);
     const [row] = (await searchAuditLogs(db, filters())).rows;
-    expect(row.actorDisplay).toBe("f***@example.test");
-    expect(row.targetId).toBe("b***@example.test");
+    expect(row.actorDisplay).toBe("[已遮蔽 Email]");
+    expect(row.targetId).toBe("[已遮蔽 Email]");
     expect(row.actionLabel).toBe("some_future_action");
+  });
+
+  it("hides what was typed into the login form on Auth rows and scrubs free-text ids (m1)", async () => {
+    const { db } = fakeDb([
+      record(1, { targetType: "Auth", targetId: "hunter2-all-lowercase" }),
+      record(2, { targetType: "User", targetId: "call 02-2345-6789", actorLabel: "Xk9#mQ2!vL7pRt" }),
+    ]);
+    const [auth, user] = (await searchAuditLogs(db, filters())).rows;
+    expect(auth?.targetId).toBe("[已遮蔽]");
+    expect(user?.targetId).toBe("call [已遮蔽號碼]");
+    expect(user?.actorDisplay).toBe("[已遮蔽]");
   });
 
   it("refuses to run without a scope or with an unbounded range", async () => {
@@ -244,10 +257,23 @@ describe("audit of the audit search", () => {
       actorId: "admin_1",
       actorLabel: "platform_admin",
       action: AUDIT_LOG_SEARCH_AUDIT_ACTION,
-      targetType: "AuditLog",
-      targetId: null,
-      after: { scope: "vendor", vendorId: "vendor_a", dateFrom: "2026-11-30", dateTo: "2026-12-06", actionFilter: "login_failed", actorFilter: null, hasCursor: true, resultCount: 12 },
+      targetType: "Vendor",
+      targetId: "vendor_a",
+      after: { scope: "vendor", vendorId: "vendor_a", dateFrom: "2026-11-30", dateTo: "2026-12-06", actionFilter: "login_failed", actorFilterKind: "none", hasCursor: true, resultCount: 12 },
     });
+  });
+
+  it("targets nothing for a platform-level search (m5)", async () => {
+    await recordAuditLogSearch({ userId: "admin_1" }, filters({ vendor: { kind: "platform" } }), 0);
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ targetType: "AuditLog", targetId: null }));
+  });
+
+  it("never stores a non-identifier actor filter as typed (M1)", async () => {
+    await recordAuditLogSearch({ userId: "admin_1" }, filters({ actor: "finance@example.test" }), 1);
+    const written = JSON.stringify(mocks.writeAuditLog.mock.calls[0]);
+    expect(written).not.toContain("finance@example.test");
+    expect(written).not.toContain("example.test");
+    expect(mocks.writeAuditLog.mock.calls[0]?.[0].after).toMatchObject({ actorFilterKind: "masked", actorFilterMasked: "f***", actorFilterLength: 20 });
   });
 
   it("records each expanded entry", async () => {
@@ -259,5 +285,25 @@ describe("audit of the audit search", () => {
       targetId: "log_7",
       after: { auditLogId: "log_7", auditVendorId: "vendor_a", auditAction: "login_failed" },
     }));
+  });
+});
+
+describe("auditLogActorFilterSummary", () => {
+  it("keeps plain identifiers and masks everything else", () => {
+    expect(auditLogActorFilterSummary(null)).toEqual({ actorFilterKind: "none" });
+    expect(auditLogActorFilterSummary("ckabc123def456ghi789jkl0")).toEqual({ actorFilterKind: "id", actorFilterId: "ckabc123def456ghi789jkl0" });
+    expect(auditLogActorFilterSummary("platform_admin")).toEqual({ actorFilterKind: "id", actorFilterId: "platform_admin" });
+    expect(auditLogActorFilterSummary("0912345678")).toEqual({ actorFilterKind: "masked", actorFilterMasked: "0***", actorFilterLength: 10 });
+    expect(auditLogActorFilterSummary("王小明")).toEqual({ actorFilterKind: "masked", actorFilterMasked: "王***", actorFilterLength: 3 });
+  });
+});
+
+describe("auditLogReturnPath", () => {
+  it("returns to the same search without cursor, detail or a non-identifier actor (n1)", () => {
+    expect(auditLogReturnPath(filters(), false)).toBe("/admin/audit-logs");
+    const kept = new URL(auditLogReturnPath(filters({ action: "login_failed", actor: "user_1", cursor: { createdAt: NOW, id: "log_1" }, detailId: "log_2" }), true), "https://example.test");
+    expect(Object.fromEntries(kept.searchParams)).toEqual({ vendor: "vendor_a", from: "2026-11-30", to: "2026-12-06", action: "login_failed", actor: "user_1" });
+    const dropped = new URL(auditLogReturnPath(filters({ actor: "owner@example.test" }), true), "https://example.test");
+    expect(dropped.searchParams.has("actor")).toBe(false);
   });
 });

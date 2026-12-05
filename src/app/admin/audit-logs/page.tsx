@@ -7,6 +7,7 @@ import {
   AUDIT_LOG_PAGE_SIZE,
   AUDIT_LOG_PLATFORM_SCOPE,
   AUDIT_LOGS_PATH,
+  auditLogReturnPath,
   auditLogSearchHref,
   getAuditLogDetail,
   listAuditLogVendorOptions,
@@ -57,7 +58,7 @@ function SearchForm({ filters, vendors }: { filters: AuditLogFilters; vendors: {
           <label htmlFor="audit-search-vendor" className="text-sm font-semibold text-slate-800">商家（必填）</label>
           <select id="audit-search-vendor" name="vendor" defaultValue={selectedVendor} required className={FIELD}>
             <option value="">請選擇商家</option>
-            <option value={AUDIT_LOG_PLATFORM_SCOPE}>平台層級紀錄（不屬於任何商家）</option>
+            <option value={AUDIT_LOG_PLATFORM_SCOPE}>平台層級紀錄（不屬於任何商家，含已刪除商家）</option>
             {filters.vendor?.kind === "vendor" && !vendors.some((vendor) => vendor.id === selectedVendor) ? (
               <option value={selectedVendor}>商家 ID：{selectedVendor}</option>
             ) : null}
@@ -193,15 +194,16 @@ function ResultsTable({ rows, filters, cursorHrefFor }: { rows: AuditLogListRow[
  */
 export default async function AdminAuditLogsPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const { user, session } = await requireFinanceAdmin();
-  requireRecentMfa({ user, session }, { nextPath: AUDIT_LOGS_PATH });
-
+  // Parsing is pure (no database): it only lets the MFA step-up return to the same search.
   const raw = await searchParams;
   const { filters, errors } = parseAuditLogSearchParams(raw);
+  const pristine = !raw || Object.keys(raw).length === 0;
+  requireRecentMfa({ user, session }, { nextPath: auditLogReturnPath(filters, !pristine) });
+
   const db = getDb();
   // Sequential reads: the staging Transaction Pooler runs a single connection.
   const vendors = await listAuditLogVendorOptions(db);
 
-  const pristine = !raw || Object.keys(raw).length === 0;
   let result: Awaited<ReturnType<typeof searchAuditLogs>> | null = null;
   let detail: AuditLogDetail | null = null;
   let detailMissing = false;

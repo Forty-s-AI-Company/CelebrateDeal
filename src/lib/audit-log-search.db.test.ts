@@ -111,7 +111,7 @@ describe("searchAuditLogs (PostgreSQL)", () => {
         expect(row.maskedIp).toBe("203.0.113.*");
         expect(row).not.toHaveProperty("ipAddress");
         expect(row).not.toHaveProperty("before");
-        expect(row.targetId).toMatch(/^b\*\*\*@example\.test$/u);
+        expect(row.targetId).toBe("[已遮蔽 Email]");
         seen.push(row.id);
       }
       cursor = page.nextCursor;
@@ -192,10 +192,38 @@ describe("audit entries written by the search page (PostgreSQL)", () => {
     expect(written[0]).toMatchObject({
       vendorId: null,
       actorLabel: "platform_admin",
-      targetType: "AuditLog",
-      after: { scope: "vendor", vendorId: vendorA.id, dateFrom: "2026-12-05", dateTo: "2026-12-05", actionFilter: "login_failed", actorFilter: null, hasCursor: false, resultCount: 7 },
+      // m5: "who looked at vendor A" is an indexed [targetType, targetId] lookup.
+      targetType: "Vendor",
+      targetId: vendorA.id,
+      after: { scope: "vendor", vendorId: vendorA.id, dateFrom: "2026-12-05", dateTo: "2026-12-05", actionFilter: "login_failed", actorFilterKind: "none", hasCursor: false, resultCount: 7 },
     });
     expect(written[1]).toMatchObject({ targetId: "log_x", after: { auditLogId: "log_x", auditVendorId: vendorA.id, auditAction: "login_failed" } });
+    const lookedAtA = await db.auditLog.findMany({ where: { targetType: "Vendor", targetId: vendorA.id, action: AUDIT_LOG_SEARCH_AUDIT_ACTION, actorId: viewer.userId } });
+    expect(lookedAtA).toHaveLength(1);
+  });
+
+  it("never stores an e-mail used as the actor filter (M1)", async () => {
+    const db = getDb();
+    const viewer = { userId: `d5-admin-email-${runId}` };
+    const email = `d5-finance-${runId}@example.test`;
+    const filters = filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05", actor: email });
+    const result = await searchAuditLogs(db, filters);
+    await recordAuditLogSearch(viewer, filters, result.rows.length);
+    const written = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
+    expect(written).toHaveLength(1);
+    expect(written[0]?.after).toMatchObject({ actorFilterKind: "masked", actorFilterMasked: "d***", actorFilterLength: email.length });
+    const stored = JSON.stringify(written);
+    expect(stored).not.toContain(email);
+    expect(stored).not.toContain(`d5-finance-${runId}`);
+    expect(stored).not.toContain("@example.test");
+  });
+
+  it("stores a plain user id used as the actor filter as typed", async () => {
+    const db = getDb();
+    const viewer = { userId: `d5-admin-id-${runId}` };
+    await recordAuditLogSearch(viewer, filtersFor({ vendor: "platform", from: "2026-12-05", to: "2026-12-05", actor: actorTag }), 0);
+    const [written] = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
+    expect(written).toMatchObject({ targetType: "AuditLog", targetId: null, after: { scope: "platform", actorFilterKind: "id", actorFilterId: actorTag } });
   });
 });
 
@@ -208,10 +236,15 @@ describe("query plan", () => {
     const plan = await db.$transaction(async (tx) => {
       await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
       return tx.$queryRawUnsafe<Array<{ "QUERY PLAN": string }>>(
-        `EXPLAIN SELECT "id" FROM "AuditLog" WHERE "vendorId" = $1 AND "createdAt" >= $2 AND "createdAt" < $3 ORDER BY "createdAt" DESC, "id" DESC LIMIT 51`,
+        // Same shape as a later page: scope, range and the (createdAt, id) cursor bound.
+        `EXPLAIN SELECT "id" FROM "AuditLog" WHERE "vendorId" = $1 AND "createdAt" >= $2 AND "createdAt" < $3
+           AND ("createdAt" < $4 OR ("createdAt" = $4 AND "id" < $5))
+         ORDER BY "createdAt" DESC, "id" DESC LIMIT 51`,
         vendorA.id,
         new Date("2026-11-30T16:00:00.000Z"),
         new Date("2026-12-06T16:00:00.000Z"),
+        BASE,
+        "log_zzz",
       );
     });
     expect(plan.map((line) => line["QUERY PLAN"]).join(" | ")).toContain("AuditLog_vendorId_createdAt_idx");

@@ -67,7 +67,10 @@ describe("/admin/audit-logs guard", () => {
 
   it("sends an admin without a recent MFA verification to the verify page", async () => {
     mocks.requireFinanceAdmin.mockResolvedValue({ ...admin, session: { mfaVerifiedAt: new Date(Date.now() - 16 * 60_000) } });
-    await expect(render({ vendor: "vendor_a" })).rejects.toThrow("redirect:/mfa/verify?reason=step_up&next=%2Fadmin%2Faudit-logs");
+    // n1: the step-up returns to the same search (vendor and range kept).
+    const next = encodeURIComponent("/admin/audit-logs?vendor=vendor_a&from=2026-12-01&to=2026-12-05");
+    await expect(render({ vendor: "vendor_a", from: "2026-12-01", to: "2026-12-05" })).rejects.toThrow(`redirect:/mfa/verify?reason=step_up&next=${next}`);
+    expect(mocks.vendors).not.toHaveBeenCalled();
     expect(mocks.search).not.toHaveBeenCalled();
     expect(mocks.recordSearch).not.toHaveBeenCalled();
   });
@@ -123,6 +126,22 @@ describe("/admin/audit-logs required filters", () => {
   it("shows an empty state when nothing matches", async () => {
     expect(await render({ vendor: "platform" })).toContain("沒有符合條件的紀錄");
     expect(mocks.search.mock.calls[0][1].vendor).toEqual({ kind: "platform" });
+  });
+});
+
+describe("/admin/audit-logs when writing its own audit fails (m4)", () => {
+  it("renders nothing when the search audit cannot be written", async () => {
+    mocks.search.mockResolvedValue({ rows: [row], nextCursor: null });
+    mocks.recordSearch.mockRejectedValue(new Error("audit write failed"));
+    await expect(render({ vendor: "vendor_a" })).rejects.toThrow("audit write failed");
+    expect(mocks.detail).not.toHaveBeenCalled();
+  });
+
+  it("renders nothing when the detail audit cannot be written", async () => {
+    mocks.search.mockResolvedValue({ rows: [row], nextCursor: null });
+    mocks.detail.mockResolvedValue({ ...row, ipAddress: "203.0.113.45", before: null, after: null });
+    mocks.recordDetail.mockRejectedValue(new Error("audit write failed"));
+    await expect(render({ vendor: "vendor_a", detail: "log_1" })).rejects.toThrow("audit write failed");
   });
 });
 
