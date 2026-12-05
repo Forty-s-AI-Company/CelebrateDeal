@@ -8,12 +8,17 @@ const mocks = vi.hoisted(() => ({
   submissionFindMany: vi.fn(),
   writeAuditLog: vi.fn(),
   checkAccountRateLimit: vi.fn(),
+  captureOperationalError: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorManagerContext: mocks.requireVendorManagerContext }));
 vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Error(`redirect:${path}`); } }));
 vi.mock("@/lib/audit", () => ({ auditSnapshot: (value: unknown) => value, writeAuditLog: mocks.writeAuditLog }));
-vi.mock("@/lib/account-rate-limit", () => ({ checkAccountRateLimit: mocks.checkAccountRateLimit }));
+vi.mock("@/lib/account-rate-limit", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/account-rate-limit")>()),
+  checkAccountRateLimit: mocks.checkAccountRateLimit,
+}));
+vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     registrationForm: { findFirst: mocks.formFindFirst },
@@ -100,5 +105,56 @@ describe("GET /forms/[id]/submissions/export", () => {
     expect(response.headers.get("retry-after")).toBe("30");
     expect(mocks.checkAccountRateLimit).toHaveBeenCalledWith("personal_data_export", "user-1");
     expect(mocks.formFindFirst).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["Sec-Fetch-Site: cross-site", { "sec-fetch-site": "cross-site" }],
+    ["Sec-Fetch-Site: same-site", { "sec-fetch-site": "same-site" }],
+    ["a foreign Origin", { origin: "https://attacker.example" }],
+    ["a foreign Referer", { referer: "https://attacker.example/page" }],
+  ])("refuses a cross-site request (%s) with 403 before the session, the data or the audit (review m1)", async (_label, headers) => {
+    const response = await GET(new Request("https://app.example.test/forms/form-1/submissions/export", { headers }), { params: Promise.resolve({ id: "form-1" }) });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("匯出 CSV");
+    expect(mocks.requireVendorManagerContext).not.toHaveBeenCalled();
+    expect(mocks.checkAccountRateLimit).not.toHaveBeenCalled();
+    expect(mocks.formFindFirst).not.toHaveBeenCalled();
+    expect(mocks.liveFindFirst).not.toHaveBeenCalled();
+    expect(mocks.submissionCount).not.toHaveBeenCalled();
+    expect(mocks.submissionFindMany).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("accepts a same-origin navigation from the list page", async () => {
+    const headers = { "sec-fetch-site": "same-origin", referer: "https://app.example.test/somewhere" };
+    const response = await GET(new Request("https://app.example.test/forms/form-1/submissions/export", { headers }), { params: Promise.resolve({ id: "form-1" }) });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a mid-stream failure on the server without personal data and fails the download (review m5)", async () => {
+    mocks.submissionFindMany.mockRejectedValue(new Error("lost connection while reading a@example.test"));
+    const headers = {};
+    const response = await GET(new Request("https://app.example.test/forms/form-1/submissions/export", { headers }), { params: Promise.resolve({ id: "form-1" }) });
+    expect(response.status).toBe(200);
+    await expect(response.text()).rejects.toThrow("lost connection");
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [, logged] = mocks.captureOperationalError.mock.calls[0]!;
+    expect(logged).toEqual({ source: "personal_data_export", operation: "registrations", status: "stream_failed" });
+    expect(JSON.stringify(logged)).not.toContain("@");
+  });
+
+  it("caps the stream at the fixed limit, not the count taken before it started (review m2)", async () => {
+    // One row was counted, but a second arrived before the stream read it.
+    mocks.submissionCount.mockResolvedValue(1);
+    const row = (id: string, name: string) => ({
+      id, createdAt: new Date("2026-12-01T00:00:00.000Z"), name, email: `${id}@example.test`, phone: null,
+      verificationStatus: "VERIFIED", source: "form", live: null,
+    });
+    mocks.submissionFindMany.mockResolvedValue([row("s-2", "新來的"), row("s-1", "原本的")]);
+    const csv = await (await call()).text();
+    expect(mocks.submissionFindMany.mock.calls[0][0].take).toBe(500);
+    expect(csv).toContain("新來的");
+    expect(csv).toContain("原本的");
   });
 });

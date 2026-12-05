@@ -1,5 +1,7 @@
-import { checkAccountRateLimit } from "@/lib/account-rate-limit";
+import { ACCOUNT_RATE_LIMITS, checkAccountRateLimit } from "@/lib/account-rate-limit";
+import { isSameSiteNavigation } from "@/lib/api-security";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
+import { captureOperationalError } from "@/lib/monitoring";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { plainTextExportResponse } from "@/lib/csv-export";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -10,15 +12,26 @@ import { requireRecentMfa } from "@/lib/recent-mfa";
  * These files carry unmasked names, e-mail addresses and phone numbers, so
  * the controls are re-verification and the audit trail instead of masking:
  *
+ * 0. the request starts on this site (no cross-site link or redirect);
  * 1. owner/admin of the current vendor (`requireVendorManagerContext`);
  * 2. MFA verified within the last 15 minutes (`requireRecentMfa`);
- * 3. at most 5 downloads a minute per account (IP layer and account layer);
+ * 3. at most 5 downloads a minute per account (IP layer and account layer,
+ *    one shared limit: `ACCOUNT_RATE_LIMITS.personal_data_export`);
  * 4. at most 10,000 rows per file, otherwise 413 with a plain explanation;
  * 5. one AuditLog row per download with counts and filters, never contents.
  */
 export const PERSONAL_DATA_EXPORT_MAX_ROWS = 10_000;
 export const PERSONAL_DATA_EXPORT_BATCH_SIZE = 500;
-export const PERSONAL_DATA_EXPORT_RATE_LIMIT = { limit: 5, windowMs: 60_000 } as const;
+
+export type PersonalDataExportOperation = "registrations" | "customers" | "orders";
+
+/** Thrown mid-stream when the source holds more rows than one file may. */
+export class PersonalDataExportLimitError extends Error {
+  constructor() {
+    super("personal_data_export_row_limit_exceeded");
+    this.name = "PersonalDataExportLimitError";
+  }
+}
 
 export { PERSONAL_DATA_EXPORT_NOTICE } from "@/lib/personal-data-export-notice";
 
@@ -33,15 +46,20 @@ export type PersonalDataExportAuthorization =
   | { ok: false; response: Response };
 
 /**
- * Role guard, step-up and rate limit, in that order. A user who has not
- * verified recently is redirected to /mfa/verify and comes back to
- * `listPath`, where the download is started again on purpose.
+ * Same-site check, role guard, step-up and rate limit, in that order. A
+ * cross-site request is refused before the session is read, so it neither
+ * reads data nor writes an audit row. A user who has not verified recently is
+ * redirected to /mfa/verify and comes back to `listPath`, where the download
+ * is started again on purpose.
  */
 export async function authorizePersonalDataExport(request: Request, listPath: string): Promise<PersonalDataExportAuthorization> {
+  if (!isSameSiteNavigation(request)) {
+    return { ok: false, response: plainTextExportResponse(403, "請回到後台的清單頁，按「匯出 CSV」下載。") };
+  }
   const { auth, vendor } = await requireVendorManagerContext(listPath);
   requireRecentMfa(auth, { nextPath: listPath });
 
-  const { limit, windowMs } = PERSONAL_DATA_EXPORT_RATE_LIMIT;
+  const { limit, windowMs } = ACCOUNT_RATE_LIMITS.personal_data_export;
   const limited = await checkRateLimit(request, `personal-data-export:${auth.user.id}`, limit, windowMs)
     ?? await checkAccountRateLimit("personal_data_export", auth.user.id);
   if (limited) {
@@ -134,8 +152,13 @@ export function createdAtDescAfter(cursor: KeysetCursor) {
 
 /**
  * Reads rows newest first in batches with a keyset cursor (never OFFSET) and
- * yields each batch mapped to CSV rows. Stops at `maxRows` even if the source
- * grew, as a second guard behind the counted limit.
+ * yields each batch mapped to CSV rows.
+ *
+ * `maxRows` is a fixed hard limit (10,000 by default), not the count taken
+ * before the stream started: rows created after the count are still
+ * exported. When the source holds more rows than the limit, one extra row is
+ * probed and the iterator throws `PersonalDataExportLimitError`, so the
+ * download fails instead of silently missing a row (WO-D1 review m2).
  */
 export async function* keysetBatches<T extends KeysetCursor, R>(
   fetchPage: (after: KeysetCursor | null, take: number) => Promise<T[]>,
@@ -146,7 +169,12 @@ export async function* keysetBatches<T extends KeysetCursor, R>(
   const maxRows = options.maxRows ?? PERSONAL_DATA_EXPORT_MAX_ROWS;
   let cursor: KeysetCursor | null = null;
   let sent = 0;
-  while (sent < maxRows) {
+  for (;;) {
+    if (sent >= maxRows) {
+      const overflow = await fetchPage(cursor, 1);
+      if (overflow.length > 0) throw new PersonalDataExportLimitError();
+      return;
+    }
     const take = Math.min(batchSize, maxRows - sent);
     const page = await fetchPage(cursor, take);
     if (page.length === 0) return;
@@ -180,4 +208,19 @@ export async function writePersonalDataExportAudit(input: {
     targetId: input.targetId ?? null,
     after: auditSnapshot({ rowCount: input.rowCount, filters: input.filters }),
   });
+}
+
+/**
+ * Server-side record of a download that broke after the response started
+ * (WO-D1 review m5). Only fixed labels and the safe error class are sent:
+ * never the error message, row contents, ids or filters.
+ */
+export function logPersonalDataExportStreamFailure(operation: PersonalDataExportOperation) {
+  return (error: unknown) => {
+    captureOperationalError(error, {
+      source: "personal_data_export",
+      operation,
+      status: error instanceof PersonalDataExportLimitError ? "row_limit_exceeded" : "stream_failed",
+    });
+  };
 }

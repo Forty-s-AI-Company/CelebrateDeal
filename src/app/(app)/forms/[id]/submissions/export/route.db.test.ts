@@ -42,8 +42,8 @@ async function tenant(label: string) {
   return { vendorId: vendor.id, formId: form.id, liveId: live.id };
 }
 
-function request(formId: string, query = "") {
-  return GET(new Request(`https://app.example.test/forms/${formId}/submissions/export${query}`), { params: Promise.resolve({ id: formId }) });
+function request(formId: string, query = "", headers: Record<string, string> = {}) {
+  return GET(new Request(`https://app.example.test/forms/${formId}/submissions/export${query}`, { headers }), { params: Promise.resolve({ id: formId }) });
 }
 
 async function auditRows() {
@@ -174,6 +174,33 @@ describe("GET /forms/[id]/submissions/export", () => {
     expect(await response.text()).toContain("日期格式不正確");
     expect(await auditRows()).toHaveLength(0);
   });
+
+  it("refuses a cross-site request with 403, reads nothing and writes no audit row (review m1)", async () => {
+    const crossSite: Record<string, string>[] = [{ "sec-fetch-site": "cross-site" }, { origin: "https://attacker.example" }, { referer: "https://attacker.example/x" }];
+    for (const headers of crossSite) {
+      const response = await request(a.formId, "", headers);
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain("member-a@example.test");
+    }
+    expect(await auditRows()).toHaveLength(0);
+    const sameOrigin = await request(a.formId, "", { "sec-fetch-site": "same-origin", referer: `https://app.example.test/forms/${a.formId}/submissions` });
+    expect(sameOrigin.status).toBe(200);
+    expect(await sameOrigin.text()).toContain("member-a@example.test");
+    expect(await auditRows()).toHaveLength(1);
+  });
+
+  it("exports every row once when many rows share one timestamp across batches", async () => {
+    const sameInstant = new Date("2026-11-20T04:00:00.000Z");
+    await db.formSubmission.createMany({
+      data: Array.from({ length: 1_203 }, (_, index) => ({ formId: a.formId, name: `同時 ${index}`, email: `tie-${index}@example.test`, createdAt: sameInstant })),
+    });
+    const csv = await (await request(a.formId)).text();
+    const tied = csv.trimEnd().split("\r\n").filter((line) => line.startsWith('"2026-11-20 12:00:00"'));
+    expect(tied).toHaveLength(1_203);
+    expect(new Set(tied).size).toBe(1_203);
+    for (const index of [0, 499, 500, 999, 1_000, 1_202]) expect(csv).toContain(`tie-${index}@example.test`);
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 1_205 });
+  }, 60_000);
 
   it("limits each account to five exports a minute", async () => {
     for (let index = 0; index < 5; index += 1) expect((await request(a.formId)).status).toBe(200);

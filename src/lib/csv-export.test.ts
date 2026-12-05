@@ -86,13 +86,43 @@ describe("csvCell", () => {
     ["-1", "'-1"],
     ["@cmd", "'@cmd"],
     [" =1+1", "' =1+1"],
-    [" =1+1", "' =1+1"],
+    ["\u00a0=1+1", "'\u00a0=1+1"],
     ["\u0001@x", "'\u0001@x"],
     ["\tplain", "'\tplain"],
     ["\rplain", "'\rplain"],
     ["\r\n@SUM(A1)", "'\r\n@SUM(A1)"],
   ])("prefixes %j with a single quote", (input, expected) => {
     expect(csvCell(input)).toBe(`"${expected}"`);
+  });
+
+  // WO-D1 review m3. Invisible characters are built from code points so the
+  // test source itself contains no hidden characters.
+  const ZWSP = String.fromCharCode(0x200b);
+  const ZWNJ = String.fromCharCode(0x200c);
+  const ZWJ = String.fromCharCode(0x200d);
+  const BOM = String.fromCharCode(0xfeff);
+  const DEL = String.fromCharCode(0x7f);
+
+  it.each(["＝1+1", "＋1", "－1", "＠SUM(A1)", " ＝1+1"])("prefixes the full-width formula start %j", (input) => {
+    expect(csvCell(input)).toBe(`"'${input}"`);
+  });
+
+  it.each([
+    ["U+200B", ZWSP],
+    ["U+200C", ZWNJ],
+    ["U+200D", ZWJ],
+    ["U+FEFF", BOM],
+    ["DEL", DEL],
+  ])("prefixes a value that starts with %s, alone, before text or before a formula", (_name, invisible) => {
+    for (const input of [invisible, `${invisible}plain`, `${invisible}=1+1`, `${invisible}＠x`]) {
+      expect(csvCell(input), JSON.stringify(input)).toBe(`"'${input}"`);
+    }
+  });
+
+  it("leaves full-width formula characters and invisible characters inside a value alone", () => {
+    for (const input of ["王＝小明", "a－b", "名字＠公司", `王${ZWSP}小明`, `a${DEL}b`]) {
+      expect(csvCell(input), JSON.stringify(input)).toBe(`"${input}"`);
+    }
   });
 
   it.each([" safe text", "王=小明", "a-b", "user@example.test", "\nnext line"])("leaves %j as text", (input) => {
@@ -190,6 +220,38 @@ describe("csvStreamResponse", () => {
     await expect(response.text()).rejects.toThrow("database went away");
   });
 
+  it("reports a mid-stream failure to onError once, and still fails the download if the hook throws", async () => {
+    const failure = new Error("database went away");
+    async function* batches(): AsyncGenerator<CsvValue[][]> {
+      yield [["first"]];
+      throw failure;
+    }
+    const onError = vi.fn();
+    const response = csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onError });
+    await expect(response.text()).rejects.toThrow("database went away");
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(failure);
+
+    async function* failing(): AsyncGenerator<CsvValue[][]> {
+      throw failure;
+    }
+    const throwingHook = vi.fn(() => {
+      throw new Error("logger down");
+    });
+    const second = csvStreamResponse({ filename: "x.csv", header: ["v"], batches: failing(), onError: throwingHook });
+    await expect(second.text()).rejects.toThrow("database went away");
+    expect(throwingHook).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not call onError for a download that completes", async () => {
+    async function* batches() {
+      yield [["only"]];
+    }
+    const onError = vi.fn();
+    await csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onError }).text();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("stops the source when the client cancels", async () => {
     const finished = vi.fn();
     async function* batches() {
@@ -208,7 +270,7 @@ describe("csvStreamResponse", () => {
   });
 
   it("starts with the BOM so the header text is decoded correctly", () => {
-    expect(CSV_UTF8_BOM).toBe("﻿");
+    expect(CSV_UTF8_BOM).toBe("\uFEFF");
   });
 });
 

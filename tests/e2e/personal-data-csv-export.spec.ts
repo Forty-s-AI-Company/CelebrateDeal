@@ -43,7 +43,7 @@ test("owner downloads the registrant CSV with the expected header and an audit r
     expect(download.suggestedFilename()).toBe(`registrations-${form.id}.csv`);
     const file = await download.path();
     expect(file).not.toBeNull();
-    const csv = fs.readFileSync(file!, "utf8").replace(/^﻿/u, "");
+    const csv = fs.readFileSync(file!, "utf8").replace(/^\uFEFF/u, "");
     const [header, row] = csv.split("\r\n");
     expect(header).toBe('"報名時間（台灣時間）","姓名","Email","電話","Email 驗證狀態","來源","直播名稱"');
     expect(row).toContain("\"'=合成學員\"");

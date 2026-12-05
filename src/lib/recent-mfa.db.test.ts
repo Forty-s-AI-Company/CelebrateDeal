@@ -152,6 +152,6 @@ describe("high-risk step-up with real sessions (PostgreSQL)", () => {
     await getDb().userSession.updateMany({ where: { userId: tenant.ownerId }, data: { mfaVerifiedAt: new Date() } });
     const response = await exportElectronicInvoices();
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store, max-age=0");
   });
 });

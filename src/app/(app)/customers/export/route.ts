@@ -4,6 +4,7 @@ import { csvStreamResponse, csvTaipeiDateTime } from "@/lib/csv-export";
 import { getDb } from "@/lib/db";
 import {
   authorizePersonalDataExport,
+  logPersonalDataExportStreamFailure,
   PERSONAL_DATA_EXPORT_BATCH_SIZE,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   tooManyRowsResponse,
@@ -155,5 +156,5 @@ export async function GET(request: Request) {
     }
   }
 
-  return csvStreamResponse({ filename: "customers.csv", header: CUSTOMER_EXPORT_HEADER, batches: batches() });
+  return csvStreamResponse({ filename: "customers.csv", header: CUSTOMER_EXPORT_HEADER, batches: batches(), onError: logPersonalDataExportStreamFailure("customers") });
 }

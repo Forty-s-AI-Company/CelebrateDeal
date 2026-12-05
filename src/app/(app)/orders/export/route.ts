@@ -11,6 +11,7 @@ import {
   exportCreatedAtWhere,
   exportNotFoundResponse,
   keysetBatches,
+  logPersonalDataExportStreamFailure,
   parseExportDateRange,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   tooManyRowsResponse,
@@ -123,8 +124,8 @@ export async function GET(request: Request) {
         ];
       });
     },
-    { batchSize: ORDER_EXPORT_BATCH_SIZE, maxRows: rowCount },
+    { batchSize: ORDER_EXPORT_BATCH_SIZE },
   );
 
-  return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches });
+  return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("orders") });
 }

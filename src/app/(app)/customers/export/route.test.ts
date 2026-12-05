@@ -9,12 +9,17 @@ const mocks = vi.hoisted(() => ({
   orderGroupBy: vi.fn(),
   writeAuditLog: vi.fn(),
   checkAccountRateLimit: vi.fn(),
+  captureOperationalError: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorManagerContext: mocks.requireVendorManagerContext }));
 vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Error(`redirect:${path}`); } }));
 vi.mock("@/lib/audit", () => ({ auditSnapshot: (value: unknown) => value, writeAuditLog: mocks.writeAuditLog }));
-vi.mock("@/lib/account-rate-limit", () => ({ checkAccountRateLimit: mocks.checkAccountRateLimit }));
+vi.mock("@/lib/account-rate-limit", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/account-rate-limit")>()),
+  checkAccountRateLimit: mocks.checkAccountRateLimit,
+}));
+vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
 vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSalesProjectScope }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -87,5 +92,46 @@ describe("GET /customers/export", () => {
     const response = await call();
     expect(response.status).toBe(413);
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["Sec-Fetch-Site: cross-site", { "sec-fetch-site": "cross-site" }],
+    ["Sec-Fetch-Site: same-site", { "sec-fetch-site": "same-site" }],
+    ["a foreign Origin", { origin: "https://attacker.example" }],
+    ["a foreign Referer", { referer: "https://attacker.example/page" }],
+  ])("refuses a cross-site request (%s) with 403 before the session, the data or the audit (review m1)", async (_label, headers) => {
+    const response = await GET(new Request("https://app.example.test/customers/export", { headers }));
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("匯出 CSV");
+    expect(mocks.requireVendorManagerContext).not.toHaveBeenCalled();
+    expect(mocks.checkAccountRateLimit).not.toHaveBeenCalled();
+    expect(mocks.getSalesProjectScope).not.toHaveBeenCalled();
+    expect(mocks.memberFindMany).not.toHaveBeenCalled();
+    expect(mocks.submissionGroupBy).not.toHaveBeenCalled();
+    expect(mocks.submissionFindMany).not.toHaveBeenCalled();
+    expect(mocks.orderGroupBy).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("accepts a same-origin navigation from the list page", async () => {
+    const headers = { "sec-fetch-site": "same-origin", referer: "https://app.example.test/somewhere" };
+    const response = await GET(new Request("https://app.example.test/customers/export", { headers }));
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a mid-stream failure on the server without personal data and fails the download (review m5)", async () => {
+    mocks.submissionFindMany.mockImplementation(async ({ where }: { where: { customerKeyHash: unknown } }) => {
+      if (where.customerKeyHash === null) return [];
+      throw new Error("lost connection while reading a@example.test");
+    });
+    const headers = {};
+    const response = await GET(new Request("https://app.example.test/customers/export", { headers }));
+    expect(response.status).toBe(200);
+    await expect(response.text()).rejects.toThrow("lost connection");
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [, logged] = mocks.captureOperationalError.mock.calls[0]!;
+    expect(logged).toEqual({ source: "personal_data_export", operation: "customers", status: "stream_failed" });
+    expect(JSON.stringify(logged)).not.toContain("@");
   });
 });

@@ -9,18 +9,22 @@
 export type CsvValue = string | number | boolean | null | undefined;
 
 /** Excel needs the UTF-8 byte order mark to open Chinese text correctly. */
-export const CSV_UTF8_BOM = "﻿";
+export const CSV_UTF8_BOM = "\uFEFF";
 
 // A cell is dangerous when its first meaningful character starts a formula.
 // Spreadsheet engines skip leading spaces and control characters before
-// deciding, so look past them (OWASP CSV injection guidance). A leading tab or
-// carriage return is prefixed too, even when no formula follows.
-const FORMULA_START = /^[\s\u0000-\u001f]*[=+\-@]/u;
-const LEADING_TAB_OR_CR = /^[\t\r]/u;
+// deciding, so look past them (OWASP CSV injection guidance): whitespace, C0
+// and C1 controls, DEL, zero-width characters and the word joiner. Full-width
+// ＝＋－＠ count as formula characters too (WO-D1 review m3).
+const IGNORABLE_PREFIX = "\\s\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200d\\u2060\\ufeff";
+const FORMULA_START = new RegExp(`^[${IGNORABLE_PREFIX}]*[=+\\-@\\uff1d\\uff0b\\uff0d\\uff20]`, "u");
+// A value that starts with a tab, carriage return, DEL or a zero-width
+// character is prefixed even when no formula follows.
+const LEADING_RISKY = /^[\t\r\u007f\u200b-\u200d\ufeff]/u;
 
 export function csvCell(value: CsvValue): string {
   const raw = String(value ?? "");
-  const safe = FORMULA_START.test(raw) || LEADING_TAB_OR_CR.test(raw) ? `'${raw}` : raw;
+  const safe = FORMULA_START.test(raw) || LEADING_RISKY.test(raw) ? `'${raw}` : raw;
   return `"${safe.replaceAll('"', '""')}"`;
 }
 
@@ -61,11 +65,16 @@ export function csvResponse(rows: readonly (readonly CsvValue[])[], filename: st
  * Streams the header and then each batch of rows as it is read, so a large
  * export never holds the whole file in memory. Every line ends with CRLF
  * (RFC 4180). The source is read lazily: one batch per pull.
+ *
+ * `onError` is told when reading a batch fails after the response started
+ * (the client only sees a broken download), so the caller can log it without
+ * personal data. It must not throw; a throwing hook is ignored.
  */
 export function csvStreamResponse(input: {
   filename: string;
   header: readonly CsvValue[];
   batches: AsyncIterable<readonly (readonly CsvValue[])[]>;
+  onError?: (error: unknown) => void;
 }) {
   const encoder = new TextEncoder();
   const iterator = input.batches[Symbol.asyncIterator]();
@@ -94,6 +103,11 @@ export function csvStreamResponse(input: {
       } catch (error) {
         // A failed read ends the download as an error instead of a silently
         // shortened file.
+        try {
+          input.onError?.(error);
+        } catch {
+          // Logging must never mask the original failure.
+        }
         controller.error(error);
       }
     },

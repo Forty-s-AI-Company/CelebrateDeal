@@ -7,6 +7,7 @@ import {
   exportCreatedAtWhere,
   exportNotFoundResponse,
   keysetBatches,
+  logPersonalDataExportStreamFailure,
   parseExportDateRange,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   tooManyRowsResponse,
@@ -104,8 +105,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       // Never print another tenant's live title, even for a mis-linked row.
       row.live?.vendorId === vendorId ? row.live.title : "",
     ]),
-    { maxRows: rowCount },
   );
 
-  return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches });
+  return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations") });
 }
