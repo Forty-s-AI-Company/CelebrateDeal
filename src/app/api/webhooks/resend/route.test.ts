@@ -151,7 +151,7 @@ afterEach(() => {
 });
 
 function loggedText() {
-  return infoSpy.mock.calls.map((call) => String(call[0])).join("\n");
+  return infoSpy.mock.calls.map((call: unknown[]) => String(call[0])).join("\n");
 }
 
 describe("POST /api/webhooks/resend: refusal", () => {

@@ -38,7 +38,7 @@ describe("exact historical buyer persisted proof", () => {
  it("counts exactly one tenant-bound paid receipt that is still deliverable, including a retryable failed attempt", async () => {
   const { db, tx, order } = database(); await readWp4ExistingBuyerState(db as never);
   expect(tx.emailDelivery.count).toHaveBeenCalledWith({ where: { vendorId: fixture.vendorId, idempotencyKey: `order-paid:v1:${order.id}`, trigger: "order_paid", OR: [
-   { status: { in: ["queued", "sending", "sent"] } },
+   { status: { in: ["queued", "sending", "sent", "delivered", "delivery_delayed", "bounced", "complained"] } },
    { status: "failed", nextAttemptAt: { not: null } },
   ] } });
   expect(tx.emailDelivery.count.mock.calls[0]![0].where.OR).toEqual(ORDER_PAID_RECEIPT_IN_PIPELINE);
