@@ -154,7 +154,8 @@ describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
     expect(summary.attendanceRatePercent).toBe(100);
     // 0, 1, 2, 3, 4, 10, 11, 20, 25, 28 分鐘 → 中間兩位 4 與 10 分鐘
     expect(summary.medianWatchedSeconds).toBe(7 * MINUTE);
-    expect(summary.averageWatchedSeconds).toBe(624);
+    // 104 分 ÷ 10 = 10.4 分 → 取整為 10 分
+    expect(summary.averageWatchedSeconds).toBe(10 * MINUTE);
     // 0–5 分鐘 5 人；5–15 分鐘 2 人與 15–30 分鐘 3 人各自太小 → 合併；30 分鐘以上 0 人照常顯示
     expect(summary.bucketsMerged).toBe(true);
     expect(summary.buckets.map((bucket) => [bucket.label, bucket.count])).toEqual([["0–5 分鐘", 5], ["5–30 分鐘", 5], ["30 分鐘以上", 0]]);

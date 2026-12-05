@@ -6,7 +6,9 @@ import {
   loadLiveAttendanceSummary,
   medianOf,
   mergeSmallBuckets,
+  roundToMinute,
   summarizeLiveAttendance,
+  verifiedRegistrationWhere,
   type AttendanceDb,
 } from "./live-attendance-analytics";
 
@@ -115,11 +117,31 @@ describe("summarizeLiveAttendance", () => {
     ]);
   });
 
-  it("平均與中位數四捨五入到整秒；出席率取到小數一位", () => {
+  it("平均與中位數在回傳前就四捨五入到整分鐘（D3 審查 MAJOR-1）；出席率取到小數一位", () => {
     const summary = summarizeLiveAttendance({ verifiedRegistrations: 9, attendeeWatchedSeconds: [100, 101, 100, 101, 100, 101] });
     expect(summary.attendanceRatePercent).toBe(66.7);
-    expect(summary.averageWatchedSeconds).toBe(101);
-    expect(summary.medianWatchedSeconds).toBe(101);
+    // 100.5 秒 → 約 1.7 分 → 2 分
+    expect(summary.averageWatchedSeconds).toBe(2 * MINUTE);
+    expect(summary.medianWatchedSeconds).toBe(2 * MINUTE);
+  });
+
+  it("回傳的平均與中位數一定是整分鐘，前後只差一位出席者也看不出秒數", () => {
+    const base = [61, 122, 183, 244, 305, 366, 427];
+    for (let extra = 0; extra < 400; extra += 7) {
+      const summary = summarizeLiveAttendance({ verifiedRegistrations: 20, attendeeWatchedSeconds: [...base, extra] });
+      expect(summary.averageWatchedSeconds! % MINUTE, String(extra)).toBe(0);
+      expect(summary.medianWatchedSeconds! % MINUTE, String(extra)).toBe(0);
+    }
+    // 平均 29 秒取整為 0；30 秒以上進位
+    expect(summarizeLiveAttendance({ verifiedRegistrations: 5, attendeeWatchedSeconds: [29, 29, 29, 29, 29] }).averageWatchedSeconds).toBe(0);
+    expect(summarizeLiveAttendance({ verifiedRegistrations: 5, attendeeWatchedSeconds: [30, 30, 30, 30, 30] }).averageWatchedSeconds).toBe(MINUTE);
+  });
+
+  it("roundToMinute 四捨五入到 60 的倍數", () => {
+    expect(roundToMinute(0)).toBe(0);
+    expect(roundToMinute(29)).toBe(0);
+    expect(roundToMinute(30)).toBe(60);
+    expect(roundToMinute(1_364)).toBe(23 * MINUTE);
   });
 
   it("中位數不受少數看很久的人影響", () => {
@@ -172,14 +194,15 @@ describe("mergeSmallBuckets（分布小組保護）", () => {
 });
 
 describe("formatWatchDuration", () => {
-  it("用白話的秒、分、小時表示", () => {
-    expect(formatWatchDuration(0)).toBe("0 秒");
-    expect(formatWatchDuration(45)).toBe("45 秒");
-    expect(formatWatchDuration(12 * MINUTE)).toBe("12 分");
-    expect(formatWatchDuration(12 * MINUTE + 30)).toBe("12 分 30 秒");
-    expect(formatWatchDuration(60 * MINUTE)).toBe("1 小時");
-    expect(formatWatchDuration(65 * MINUTE + 59)).toBe("1 小時 5 分");
-    expect(formatWatchDuration(-1)).toBe("0 秒");
+  it("只顯示到分鐘，用白話的分、小時表示", () => {
+    expect(formatWatchDuration(0)).toBe("不到 1 分");
+    expect(formatWatchDuration(29)).toBe("不到 1 分");
+    expect(formatWatchDuration(45)).toBe("約 1 分");
+    expect(formatWatchDuration(12 * MINUTE)).toBe("約 12 分");
+    expect(formatWatchDuration(12 * MINUTE + 30)).toBe("約 13 分");
+    expect(formatWatchDuration(60 * MINUTE)).toBe("約 1 小時");
+    expect(formatWatchDuration(65 * MINUTE + 10)).toBe("約 1 小時 5 分");
+    expect(formatWatchDuration(-1)).toBe("不到 1 分");
   });
 });
 
@@ -211,6 +234,14 @@ describe("loadLiveAttendanceSummary", () => {
       where: { vendorId: "vendor-a", liveId: "live-a", formSubmission: registration },
       select: { formSubmissionId: true, watchedSeconds: true },
     });
+  });
+
+  it("呼叫端傳入已驗證報名數時不再自己查（D3 審查 nit-1）", async () => {
+    const db = fakeDb({ verified: 999, attendances: [], progress: [] });
+    const summary = await loadLiveAttendanceSummary(db as unknown as AttendanceDb, { vendorId: "vendor-a", liveId: "live-a" }, Promise.resolve(8));
+    expect(db.formSubmission.count).not.toHaveBeenCalled();
+    expect(summary.verifiedRegistrations).toBe(8);
+    expect(verifiedRegistrationWhere({ vendorId: "vendor-a", liveId: "live-a" })).toEqual({ liveId: "live-a", verificationStatus: "VERIFIED", form: { vendorId: "vendor-a" } });
   });
 
   it("只讀報名 id 與秒數，不選姓名、Email 或報名內容", async () => {

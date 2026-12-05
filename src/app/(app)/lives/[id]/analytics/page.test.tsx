@@ -69,6 +69,16 @@ const live = {
   }],
 };
 
+/**
+ * Registration counts are recognised by their `where`, not by call order (D3 review nit-2):
+ * all registrations → `all`, verified registrations → `verified`.
+ */
+function registrationCounts(all: number, verified: number) {
+  mocks.formSubmissionCount.mockImplementation(async ({ where }: { where: { verificationStatus?: string } }) => (
+    where.verificationStatus === "VERIFIED" ? verified : all
+  ));
+}
+
 const recentEvents = Array.from({ length: 30 }, (_, index) => ({
   id: `recent-${index + 1}`,
   eventType: "page_view",
@@ -92,8 +102,8 @@ beforeEach(() => {
   });
   mocks.getSalesProjectScope.mockResolvedValue({ projectId: null });
   mocks.liveFindFirst.mockResolvedValue(live);
-  // 6 registrations, 4 verified (KPI cards), then 4 verified again for the attendance block.
-  mocks.formSubmissionCount.mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(4);
+  // 6 registrations, 4 verified; the verified count is queried once and shared with the attendance block.
+  registrationCounts(6, 4);
   mocks.attendanceFindMany.mockResolvedValue([]);
   mocks.watchProgressFindMany.mockResolvedValue([]);
   mocks.liveChatMessageCount.mockResolvedValue(3);
@@ -142,8 +152,10 @@ describe("/lives/[id]/analytics route", () => {
       select: { eventType: true, visitorId: true },
       distinct: ["eventType", "visitorId"],
     });
-    expect(mocks.formSubmissionCount).toHaveBeenNthCalledWith(1, { where: { liveId: live.id, form: { vendorId: "vendor-current" } } });
-    expect(mocks.formSubmissionCount).toHaveBeenNthCalledWith(2, { where: { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: "vendor-current" } } });
+    expect(mocks.formSubmissionCount).toHaveBeenCalledWith({ where: { liveId: live.id, form: { vendorId: "vendor-current" } } });
+    expect(mocks.formSubmissionCount).toHaveBeenCalledWith({ where: { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: "vendor-current" } } });
+    // The verified count is shared by the「Email 已驗證」card and the attendance rate: two counts in total.
+    expect(mocks.formSubmissionCount).toHaveBeenCalledTimes(2);
     expect(html).toMatch(/觀看人次<\/p><p[^>]*>40<\/p>/);
     expect(html).toMatch(/商品點擊<\/p><p[^>]*>8<\/p>/);
     expect(html).toMatch(/按鈕點擊<\/p><p[^>]*>6<\/p>/);
@@ -227,6 +239,10 @@ describe("/lives/[id]/analytics route", () => {
     expect(mocks.liveFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ id: "live-of-other-vendor", vendorId: "vendor-current" }),
     }));
+    // D3 review nit-3: another vendor's live never reaches the attendance queries.
+    expect(mocks.formSubmissionCount).not.toHaveBeenCalled();
+    expect(mocks.attendanceFindMany).not.toHaveBeenCalled();
+    expect(mocks.watchProgressFindMany).not.toHaveBeenCalled();
   });
 
   it("keeps the recent-event list limited to 30 live-scoped events", async () => {
@@ -289,14 +305,15 @@ describe("/lives/[id]/analytics route", () => {
     }
 
     it("顯示出席人數、出席率、平均與中位觀看時間、分布與固定附註，查詢都綁目前商家與這場直播", async () => {
-      mocks.formSubmissionCount.mockReset().mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(20);
+      registrationCounts(30, 20);
       attendeesWatching([60, 120, 180, 240, 240, 1_800, 2_000, 2_400, 3_000, 3_600]);
 
       const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
       const section = attendanceSection(html);
 
       const registration = { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: "vendor-current" } };
-      expect(mocks.formSubmissionCount).toHaveBeenNthCalledWith(3, { where: registration });
+      expect(mocks.formSubmissionCount).toHaveBeenCalledWith({ where: registration });
+      expect(mocks.formSubmissionCount).toHaveBeenCalledTimes(2);
       expect(mocks.attendanceFindMany).toHaveBeenCalledWith({
         where: { vendorId: "vendor-current", liveId: live.id, formSubmission: registration },
         select: { formSubmissionId: true },
@@ -308,9 +325,12 @@ describe("/lives/[id]/analytics route", () => {
       expect(section).toMatch(/出席人數<\/p><p[^>]*>10<\/p>/);
       expect(section).toMatch(/出席率<\/p><p[^>]*>50%<\/p>/);
       expect(section).toContain("已驗證報名 20 人中");
-      // average 13640 / 10 = 1364 s; median (240 + 1800) / 2 = 1020 s
-      expect(section).toMatch(/平均觀看時間<\/p><p[^>]*>22 分 44 秒<\/p>/);
-      expect(section).toMatch(/中位觀看時間<\/p><p[^>]*>17 分<\/p>/);
+      // Same single count as the「Email 已驗證」card.
+      expect(html).toMatch(/Email 已驗證<\/p><p[^>]*>20<\/p>/);
+      // average 13640 / 10 = 1364 s → 23 min; median (240 + 1800) / 2 = 1020 s → 17 min. Whole minutes only.
+      expect(section).toMatch(/平均觀看時間<\/p><p[^>]*>約 23 分<\/p>/);
+      expect(section).toMatch(/中位觀看時間<\/p><p[^>]*>約 17 分<\/p>/);
+      expect(section).not.toMatch(/\d+ 秒/);
       expect(section).toContain('aria-label="0–5 分鐘：5 人"');
       expect(section).toContain('aria-label="5–15 分鐘：0 人"');
       expect(section).toContain('aria-label="15–30 分鐘：0 人"');
@@ -344,7 +364,7 @@ describe("/lives/[id]/analytics route", () => {
     });
 
     it("分布中 1 到 4 人的組與相鄰組合併，並說明原因；不顯示小組的確切人數", async () => {
-      mocks.formSubmissionCount.mockReset().mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(20);
+      registrationCounts(30, 20);
       attendeesWatching([...Array(5).fill(60), ...Array(6).fill(600), 1_200]);
 
       const section = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
@@ -372,7 +392,6 @@ describe("/lives/[id]/analytics route", () => {
       const fixed = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
       expect(fixed).toContain("這場直播有多個場次，這裡是所有場次的合計，不分場次。");
 
-      mocks.formSubmissionCount.mockResolvedValueOnce(6).mockResolvedValueOnce(4);
       mocks.analyticsFindMany.mockResolvedValueOnce(verifiedAnalyticsSessions).mockResolvedValueOnce(recentEvents);
       mocks.liveFindFirst.mockResolvedValueOnce({ ...live, isEvergreen: true });
       const evergreen = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));

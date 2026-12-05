@@ -6,7 +6,13 @@ import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
-import { ATTENDANCE_PRIVACY_MIN_COUNT, formatWatchDuration, loadLiveAttendanceSummary, type LiveAttendanceSummary } from "@/lib/live-attendance-analytics";
+import {
+  ATTENDANCE_PRIVACY_MIN_COUNT,
+  formatWatchDuration,
+  loadLiveAttendanceSummary,
+  verifiedRegistrationWhere,
+  type LiveAttendanceSummary,
+} from "@/lib/live-attendance-analytics";
 import { getDb } from "@/lib/db";
 import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
@@ -35,7 +41,7 @@ function fulfilledLiveOrder(vendorId: string) {
   return { is: { vendorId, status: { in: ["paid", "partially_refunded"] as CommerceOrderStatus[] } } };
 }
 
-async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[]) {
+async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[], verifiedCountQuery: Promise<number>) {
   return await Promise.all([
     db.analyticsEvent.findMany({
       where: {
@@ -48,7 +54,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       distinct: ["eventType", "visitorId"],
     }),
     db.formSubmission.count({ where: { liveId: live.id, form: { vendorId: vendorId } } }),
-    db.formSubmission.count({ where: { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: vendorId } } }),
+    verifiedCountQuery,
     db.analyticsEvent.findMany({
       where: {
         vendorId: vendorId,
@@ -208,6 +214,10 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
   const validScriptId = live.interactionScript?.vendorId === vendor.id && live.interactionScript.status === "published"
     ? live.interactionScript.id
     : null;
+  // One count feeds both the「Email 已驗證」card and the attendance-rate denominator (D3 review nit-1).
+  // Promise.resolve runs the lazy Prisma query exactly once for both awaiters.
+  const attendanceScope = { vendorId: vendor.id, liveId: live.id };
+  const verifiedCountQuery = Promise.resolve(db.formSubmission.count({ where: verifiedRegistrationWhere(attendanceScope) }));
   const [[
     verifiedAnalyticsSessions,
     registrationCount,
@@ -230,9 +240,9 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
     replayCommerce,
     affiliateAttribution,
   ], attendance] = await Promise.all([
-    loadAnalytics(db, live, vendor.id, validScriptId, trackedEventTypes),
+    loadAnalytics(db, live, vendor.id, validScriptId, trackedEventTypes, verifiedCountQuery),
     // WO-D3: aggregated on the server; no registrant id, name or e-mail reaches the page.
-    loadLiveAttendanceSummary(db, { vendorId: vendor.id, liveId: live.id }),
+    loadLiveAttendanceSummary(db, attendanceScope, verifiedCountQuery),
   ]);
   const eventCountByType = new Map<string, number>();
   for (const event of verifiedAnalyticsSessions) {

@@ -16,6 +16,12 @@ import type { PrismaClient } from "@prisma/client";
  *   在這裡就不回傳（null／空陣列），頁面拿不到，所以也不可能顯示。
  * - 分布中人數 1 到 4 的組別，與相鄰組別合併，直到每一組都是 0 人或至少 5 人。每一組都顯示確切
  *   人數、沒有隱藏的格子，所以無法用「總人數減其他組」反推出小組人數（只標「少於 5」做不到這點）。
+ * - 平均與中位數在回傳前就取整到「整分鐘」（D3 審查 MAJOR-1），頁面拿不到秒數。
+ *
+ * 殘餘風險（D3 審查 MAJOR-1，已列入給律師的隱私清單，報告 11.4）：門檻只防「單次查看」就反推。
+ * - 前後相減：出席者陸續進場時（常青、指定場次最明顯），比較前後兩次的平均就能推算新進場者的
+ *   觀看時間；取整到分鐘後誤差約為「人數 × 30 秒」，仍可能推出大概。
+ * - 灌假出席者：商家用自己的報名湊滿 5 人（例如只看回放、以 0 分計），就能推算真實觀眾的觀看時間。
  *
  * 租戶邊界：三個查詢都帶 vendorId 與 liveId；attendance 與 progress 另外要求關聯的報名
  * 屬於同一個 live、已驗證，且報名表屬於同一個 vendor（schema 的複合外鍵已綁定，查詢仍自己加條件）。
@@ -55,9 +61,9 @@ export type LiveAttendanceSummary = {
    * 平均、中位數與分布都不回傳。
    */
   watchTimeWithheld: boolean;
-  /** 出席者的平均觀看秒數（四捨五入到整秒）；沒有出席者或 watchTimeWithheld 時為 null。 */
+  /** 出席者的平均觀看時間，以秒表示但已四捨五入到整分鐘（60 的倍數）；沒有出席者或 watchTimeWithheld 時為 null。 */
   averageWatchedSeconds: number | null;
-  /** 出席者觀看秒數的中位數；偶數筆取中間兩筆的平均（四捨五入到整秒）。沒有出席者或 watchTimeWithheld 時為 null。 */
+  /** 出席者觀看時間的中位數（偶數筆取中間兩筆的平均），以秒表示但已四捨五入到整分鐘。沒有出席者或 watchTimeWithheld 時為 null。 */
   medianWatchedSeconds: number | null;
   /**
    * 出席者依觀看時間分組的人數，每組都是 0 人或至少 ATTENDANCE_PRIVACY_MIN_COUNT 人；
@@ -76,6 +82,11 @@ const BUCKETS: ReadonlyArray<Omit<WatchTimeBucket, "count">> = [
   { key: "from15to30", label: "15–30 分鐘", minSeconds: 15 * MINUTE, maxSeconds: 30 * MINUTE },
   { key: "atLeast30", label: "30 分鐘以上", minSeconds: 30 * MINUTE, maxSeconds: null },
 ];
+
+/** 四捨五入到整分鐘，回傳秒數（60 的倍數）。 */
+export function roundToMinute(seconds: number) {
+  return Math.round(seconds / MINUTE) * MINUTE;
+}
 
 function cleanSeconds(value: number) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
@@ -176,43 +187,46 @@ export function summarizeLiveAttendance(input: {
     attendees,
     attendanceRatePercent,
     watchTimeWithheld: false,
-    averageWatchedSeconds: Math.round(seconds.reduce((sum, value) => sum + value, 0) / attendees),
-    medianWatchedSeconds: Math.round(medianOf(seconds)!),
+    averageWatchedSeconds: roundToMinute(seconds.reduce((sum, value) => sum + value, 0) / attendees),
+    medianWatchedSeconds: roundToMinute(medianOf(seconds)!),
     buckets: merged.buckets,
     bucketsMerged: merged.merged,
   };
 }
 
-/** 觀看時間的白話格式：45 秒、12 分 30 秒、1 小時 5 分。 */
+/** 觀看時間的白話格式，只到分鐘：不到 1 分、約 12 分、約 1 小時 5 分。 */
 export function formatWatchDuration(totalSeconds: number) {
-  const seconds = cleanSeconds(totalSeconds);
-  if (seconds < MINUTE) return `${seconds} 秒`;
-  if (seconds < 60 * MINUTE) {
-    const minutes = Math.floor(seconds / MINUTE);
-    const rest = seconds % MINUTE;
-    return rest === 0 ? `${minutes} 分` : `${minutes} 分 ${rest} 秒`;
-  }
-  const hours = Math.floor(seconds / (60 * MINUTE));
-  const minutes = Math.floor((seconds % (60 * MINUTE)) / MINUTE);
-  return minutes === 0 ? `${hours} 小時` : `${hours} 小時 ${minutes} 分`;
+  const minutes = Math.round(cleanSeconds(totalSeconds) / MINUTE);
+  if (minutes === 0) return "不到 1 分";
+  if (minutes < 60) return `約 ${minutes} 分`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `約 ${hours} 小時` : `約 ${hours} 小時 ${rest} 分`;
 }
 
-/** 已驗證、屬於這場直播，且報名表屬於這個商家的報名。 */
-function verifiedRegistrationOf(scope: { vendorId: string; liveId: string }) {
+/**
+ * 已驗證、屬於這場直播，且報名表屬於這個商家的報名。單場報表的「Email 已驗證」卡片與出席率的
+ * 分母用同一個條件，而且只查一次（D3 審查 nit-1）。
+ */
+export function verifiedRegistrationWhere(scope: { vendorId: string; liveId: string }) {
   return { liveId: scope.liveId, verificationStatus: "VERIFIED" as const, form: { vendorId: scope.vendorId } };
 }
 
 /**
  * 載入單場出席彙總。呼叫前必須已確認 liveId 屬於 vendorId（單場報表以
  * `live.findFirst({ id, vendorId })` 找不到時回 404）；這裡的每個查詢仍各自帶兩者。
+ *
+ * `verifiedRegistrations`：呼叫端已用 verifiedRegistrationWhere(scope) 數過時傳入（數字或進行中的
+ * 查詢），避免重複查詢；沒傳時這裡自己數。
  */
 export async function loadLiveAttendanceSummary(
   db: AttendanceDb,
   scope: { vendorId: string; liveId: string },
+  verifiedRegistrations?: number | Promise<number>,
 ): Promise<LiveAttendanceSummary> {
-  const registration = verifiedRegistrationOf(scope);
-  const [verifiedRegistrations, attendances, progress] = await Promise.all([
-    db.formSubmission.count({ where: registration }),
+  const registration = verifiedRegistrationWhere(scope);
+  const [verifiedCount, attendances, progress] = await Promise.all([
+    verifiedRegistrations ?? db.formSubmission.count({ where: registration }),
     db.liveRegistrationAttendance.findMany({
       where: { vendorId: scope.vendorId, liveId: scope.liveId, formSubmission: registration },
       select: { formSubmissionId: true },
@@ -225,7 +239,7 @@ export async function loadLiveAttendanceSummary(
   const watchedBySubmission = new Map(progress.map((row) => [row.formSubmissionId, row.watchedSeconds]));
   const attendeeIds = new Set(attendances.map((row) => row.formSubmissionId));
   return summarizeLiveAttendance({
-    verifiedRegistrations,
+    verifiedRegistrations: verifiedCount,
     attendeeWatchedSeconds: [...attendeeIds].map((id) => watchedBySubmission.get(id) ?? 0),
   });
 }
