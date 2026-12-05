@@ -1,0 +1,219 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("next/headers", () => ({
+  headers: vi.fn(async () => new Headers({ "user-agent": "synthetic-agent", "x-forwarded-for": "198.51.100.23" })),
+}));
+
+import { getDb } from "@/lib/db";
+import {
+  AUDIT_LOG_DETAIL_AUDIT_ACTION,
+  AUDIT_LOG_PAGE_SIZE,
+  AUDIT_LOG_SEARCH_AUDIT_ACTION,
+  getAuditLogDetail,
+  parseAuditLogSearchParams,
+  recordAuditLogDetailView,
+  recordAuditLogSearch,
+  searchAuditLogs,
+  type AuditLogFilters,
+} from "@/lib/audit-log-search";
+
+/**
+ * WO-D5 against PostgreSQL: the platform audit search reads only the chosen
+ * vendor (or platform-level rows) inside the day range, pages with a stable
+ * (createdAt, id) cursor even when timestamps tie, never returns raw IPs or
+ * snapshots in the list, binds the detail lookup to the same scope, and
+ * writes its own audit entries. Synthetic data only.
+ */
+const runId = randomUUID().slice(0, 8);
+const vendorIds: string[] = [];
+const actorTag = `d5-actor-${runId}`;
+// 2026-12-06 09:00 Taipei.
+const NOW = new Date("2026-12-06T01:00:00.000Z");
+const BASE = new Date("2026-12-05T04:00:00.000Z");
+
+async function createVendor(label: string) {
+  const vendor = await getDb().vendor.create({
+    data: { name: `D5 ${label} ${runId}`, slug: `d5-${label}-${runId}`, email: `d5-${label}-${runId}@example.test`, passwordHash: "synthetic-only" },
+  });
+  vendorIds.push(vendor.id);
+  return vendor;
+}
+
+function filtersFor(params: Record<string, string>): AuditLogFilters {
+  const parsed = parseAuditLogSearchParams(params, NOW);
+  expect(parsed.errors).toEqual([]);
+  return parsed.filters;
+}
+
+let vendorA: { id: string };
+let vendorB: { id: string };
+
+beforeAll(async () => {
+  const db = getDb();
+  vendorA = await createVendor("a");
+  vendorB = await createVendor("b");
+  // 120 rows for A: the first 60 share one timestamp so the cursor must
+  // break ties by id; the rest are one second apart.
+  await db.auditLog.createMany({
+    data: Array.from({ length: 120 }, (_, index) => ({
+      vendorId: vendorA.id,
+      actorId: index % 2 === 0 ? actorTag : `other-${runId}`,
+      actorLabel: "owner",
+      action: index % 3 === 0 ? "login_failed" : "login_success",
+      targetType: "User",
+      targetId: `buyer-${index}@example.test`,
+      ipAddress: "203.0.113.45",
+      before: { status: "active", email: `buyer-${index}@example.test` },
+      after: { status: "suspended", token: "synthetic-token" },
+      createdAt: index < 60 ? BASE : new Date(BASE.getTime() - (index - 59) * 1000),
+    })),
+  });
+  // Vendor B: same actions, inside the same window, must never appear for A.
+  await db.auditLog.createMany({
+    data: Array.from({ length: 5 }, (_, index) => ({
+      vendorId: vendorB.id,
+      actorId: actorTag,
+      actorLabel: "owner",
+      action: "login_failed",
+      targetType: "User",
+      targetId: `b-${index}`,
+      ipAddress: "192.0.2.9",
+      createdAt: BASE,
+    })),
+  });
+  // A's row outside the range (2026-11-20 Taipei).
+  await db.auditLog.create({
+    data: { vendorId: vendorA.id, actorId: actorTag, action: "login_failed", targetType: "User", targetId: "old", createdAt: new Date("2026-11-20T04:00:00.000Z") },
+  });
+});
+
+afterAll(async () => {
+  const db = getDb();
+  // Every synthetic actor id ends with this run's id.
+  await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { endsWith: runId } }] } });
+  await db.vendor.deleteMany({ where: { id: { in: vendorIds } } });
+});
+
+describe("searchAuditLogs (PostgreSQL)", () => {
+  it("pages through one vendor's rows with a stable cursor, without duplicates or gaps", async () => {
+    const db = getDb();
+    const base = filtersFor({ vendor: vendorA.id, from: "2026-12-01", to: "2026-12-06" });
+    const seen: string[] = [];
+    let cursor = null as AuditLogFilters["cursor"];
+    let pages = 0;
+    do {
+      const page = await searchAuditLogs(db, { ...base, cursor });
+      pages += 1;
+      expect(page.rows.length).toBeLessThanOrEqual(AUDIT_LOG_PAGE_SIZE);
+      for (const row of page.rows) {
+        expect(row.vendorId).toBe(vendorA.id);
+        expect(row.maskedIp).toBe("203.0.113.*");
+        expect(row).not.toHaveProperty("ipAddress");
+        expect(row).not.toHaveProperty("before");
+        expect(row.targetId).toMatch(/^b\*\*\*@example\.test$/u);
+        seen.push(row.id);
+      }
+      cursor = page.nextCursor;
+    } while (cursor && pages < 10);
+
+    expect(pages).toBe(3);
+    expect(seen).toHaveLength(120);
+    expect(new Set(seen).size).toBe(120);
+    // Same order as a single sorted read.
+    const expected = await db.auditLog.findMany({
+      where: { vendorId: vendorA.id, createdAt: { gte: new Date("2026-11-30T16:00:00.000Z") } },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true },
+    });
+    expect(seen).toEqual(expected.map((row) => row.id));
+  });
+
+  it("never mixes in another vendor's rows, even with matching action and actor filters", async () => {
+    const db = getDb();
+    const forA = await searchAuditLogs(db, filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05", action: "login_failed", actor: actorTag }));
+    expect(forA.rows.length).toBeGreaterThan(0);
+    expect(forA.rows.every((row) => row.vendorId === vendorA.id && row.action === "login_failed" && row.actorId === actorTag)).toBe(true);
+
+    const forB = await searchAuditLogs(db, filtersFor({ vendor: vendorB.id, from: "2026-12-05", to: "2026-12-05" }));
+    expect(forB.rows).toHaveLength(5);
+    expect(forB.rows.every((row) => row.vendorId === vendorB.id)).toBe(true);
+    expect(forB.rows.map((row) => row.maskedIp)).toEqual(Array(5).fill("192.0.2.*"));
+
+    const forUnknown = await searchAuditLogs(db, filtersFor({ vendor: `missing-${runId}`, from: "2026-12-05", to: "2026-12-05" }));
+    expect(forUnknown.rows).toEqual([]);
+  });
+
+  it("keeps rows outside the day range out", async () => {
+    const rows = (await searchAuditLogs(getDb(), filtersFor({ vendor: vendorA.id, from: "2026-11-01", to: "2026-11-30", actor: actorTag }))).rows;
+    expect(rows.map((row) => row.targetId)).toEqual(["old"]);
+    const none = (await searchAuditLogs(getDb(), filtersFor({ vendor: vendorA.id, from: "2026-11-21", to: "2026-11-30", actor: actorTag }))).rows;
+    expect(none).toEqual([]);
+  });
+
+  it("filters platform-level rows by vendorId IS NULL", async () => {
+    const db = getDb();
+    const platformRow = await db.auditLog.create({
+      data: { vendorId: null, actorId: `d5-platform-${runId}`, actorLabel: "system", action: "login_failed", targetType: "Auth", createdAt: BASE },
+    });
+    const rows = (await searchAuditLogs(db, filtersFor({ vendor: "platform", from: "2026-12-05", to: "2026-12-05", actor: `d5-platform-${runId}` }))).rows;
+    expect(rows.map((row) => row.id)).toEqual([platformRow.id]);
+    expect(rows[0]?.vendorId).toBeNull();
+  });
+});
+
+describe("getAuditLogDetail (PostgreSQL)", () => {
+  it("returns the full IP and allowlist-redacted snapshots for a row in scope", async () => {
+    const db = getDb();
+    const [first] = (await searchAuditLogs(db, filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05" }))).rows;
+    const detail = await getAuditLogDetail(db, filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05" }), first!.id);
+    expect(detail).toMatchObject({ id: first!.id, ipAddress: "203.0.113.45", before: { status: "active", email: "[已遮蔽]" }, after: { status: "suspended", token: "[已遮蔽]" } });
+    expect(JSON.stringify(detail)).not.toMatch(/buyer-\d+@example\.test|synthetic-token/u);
+  });
+
+  it("does not return another vendor's row or a row outside the range", async () => {
+    const db = getDb();
+    const bRow = await db.auditLog.findFirstOrThrow({ where: { vendorId: vendorB.id } });
+    expect(await getAuditLogDetail(db, filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05" }), bRow.id)).toBeNull();
+    const oldRow = await db.auditLog.findFirstOrThrow({ where: { vendorId: vendorA.id, targetId: "old" } });
+    expect(await getAuditLogDetail(db, filtersFor({ vendor: vendorA.id, from: "2026-12-01", to: "2026-12-06" }), oldRow.id)).toBeNull();
+  });
+});
+
+describe("audit entries written by the search page (PostgreSQL)", () => {
+  it("records the search conditions and each expanded entry", async () => {
+    const db = getDb();
+    const viewer = { userId: `d5-admin-${runId}` };
+    const filters = filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05", action: "login_failed" });
+    await recordAuditLogSearch(viewer, filters, 7);
+    await recordAuditLogDetailView(viewer, { id: "log_x", vendorId: vendorA.id, action: "login_failed" });
+    const written = await db.auditLog.findMany({ where: { actorId: viewer.userId }, orderBy: { createdAt: "asc" } });
+    expect(written.map((row) => row.action)).toEqual([AUDIT_LOG_SEARCH_AUDIT_ACTION, AUDIT_LOG_DETAIL_AUDIT_ACTION]);
+    expect(written[0]).toMatchObject({
+      vendorId: null,
+      actorLabel: "platform_admin",
+      targetType: "AuditLog",
+      after: { scope: "vendor", vendorId: vendorA.id, dateFrom: "2026-12-05", dateTo: "2026-12-05", actionFilter: "login_failed", actorFilter: null, hasCursor: false, resultCount: 7 },
+    });
+    expect(written[1]).toMatchObject({ targetId: "log_x", after: { auditLogId: "log_x", auditVendorId: vendorA.id, auditAction: "login_failed" } });
+  });
+});
+
+describe("query plan", () => {
+  it("reads the [vendorId, createdAt] index for the main vendor query", async () => {
+    const db = getDb();
+    // Make the planner's choice representative rather than a seq scan on a tiny table.
+    await db.$executeRawUnsafe('ANALYZE "AuditLog"');
+    // SET LOCAL inside one transaction so the setting and the EXPLAIN share a connection.
+    const plan = await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+      return tx.$queryRawUnsafe<Array<{ "QUERY PLAN": string }>>(
+        `EXPLAIN SELECT "id" FROM "AuditLog" WHERE "vendorId" = $1 AND "createdAt" >= $2 AND "createdAt" < $3 ORDER BY "createdAt" DESC, "id" DESC LIMIT 51`,
+        vendorA.id,
+        new Date("2026-11-30T16:00:00.000Z"),
+        new Date("2026-12-06T16:00:00.000Z"),
+      );
+    });
+    expect(plan.map((line) => line["QUERY PLAN"]).join(" | ")).toContain("AuditLog_vendorId_createdAt_idx");
+  });
+});

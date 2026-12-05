@@ -1,6 +1,6 @@
 import {
   Activity, Ban, Banknote, BarChart3, Bell, Bot, Boxes, Building2, CalendarCheck, ClipboardList, Cloud, Coins, CreditCard, DoorOpen, FileText, FlaskConical, Gauge,
-  GitCompareArrows, Globe, GraduationCap, Handshake, Headphones, Landmark, LayoutTemplate, LifeBuoy, Lock, MailPlus, MessageSquareText, PackageCheck, Palette, PlaySquare,
+  GitCompareArrows, Globe, GraduationCap, Handshake, Headphones, History, Landmark, LayoutTemplate, LifeBuoy, Lock, MailPlus, MessageSquareText, PackageCheck, Palette, PlaySquare,
   Radio, ReceiptText, Rocket, RotateCcw, ScrollText, Send, Settings2, Shield, ShieldAlert, Tags, Target, TextCursorInput, Ticket, ToggleRight, UserPlus, Users, UsersRound,
   WalletCards, Webhook, Workflow, type LucideIcon,
 } from "lucide-react";
@@ -163,6 +163,7 @@ const platformGroup: NavGroup = {
     { href: "/admin/vendor-features", label: "商家封測模組", icon: FlaskConical, adminOnly: true },
     { href: "/admin/merchant-invitations", label: "商家邀請", icon: UserPlus, adminOnly: true },
     { href: "/admin/account-holds", label: "帳號安全暫停", icon: ShieldAlert, adminOnly: true },
+    { href: "/admin/audit-logs", label: "稽核紀錄查詢", icon: History, adminOnly: true },
     { href: "/admin/cloudflare/videos", label: "影片服務檢查", icon: Cloud, adminOnly: true },
     { href: "/mfa/setup", label: "MFA 安全設定", icon: Lock, adminOnly: true },
   ],

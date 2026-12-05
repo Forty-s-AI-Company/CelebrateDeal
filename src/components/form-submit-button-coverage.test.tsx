@@ -67,6 +67,8 @@ const ALLOWED_RAW_SUBMIT_BUTTONS: Record<string, { count: number; reason: string
   "src/app/admin/vendor-features/page.tsx": { count: 1, reason: GET_FORM },
   // A6：退款搜尋表單只導覽；真正的退款送出用 RefundTransactionForm 的 FormSubmitButton。
   "src/app/admin/billing/refunds/page.tsx": { count: 1, reason: GET_FORM },
+  // WO-D5：稽核紀錄查詢表單只導覽；查詢與展開詳情的稽核在頁面讀取時寫入。
+  "src/app/admin/audit-logs/page.tsx": { count: 1, reason: GET_FORM },
 };
 
 function listAppSources(dir: string): string[] {
