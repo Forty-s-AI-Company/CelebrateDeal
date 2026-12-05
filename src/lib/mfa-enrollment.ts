@@ -18,6 +18,13 @@ import {
   serializeRecoveryCodes,
   verifyTotpCode,
 } from "@/lib/mfa";
+import {
+  consumeVerifiedMfaEnrollmentEmail,
+  hasVerifiedMfaEnrollmentEmail,
+  sendMfaEnabledNotice,
+  sendMfaEnrollmentEmailCode,
+  verifyMfaEnrollmentEmailCode,
+} from "@/lib/mfa-enrollment-email";
 
 function longLivedCookieOptions() {
   return {
@@ -29,10 +36,10 @@ function longLivedCookieOptions() {
   };
 }
 
-export type MfaEnrollmentStartResult = {
-  destination: string;
-  updated: "mfa_started" | "mfa_exists";
-};
+export type MfaEnrollmentStartResult =
+  | { destination: string; updated: "mfa_started" | "mfa_exists" }
+  /** A9-b ② (SEC-01): no factor yet and this session has not verified the login mailbox. */
+  | { destination: string; error: "mfa_email_required" };
 
 /**
  * Starts MFA enrollment without choosing the caller's navigation transport.
@@ -44,6 +51,10 @@ export async function startMfaEnrollment(formData: FormData): Promise<MfaEnrollm
   const auth = await requireAuth();
   const destination = accountSecurityPath(auth);
   if (auth.user.mfaFactor) return { destination, updated: "mfa_exists" };
+  // SEC-01: no QR code (and no secret) before the e-mailed code was typed in this session.
+  if (!await hasVerifiedMfaEnrollmentEmail({ userId: auth.user.id, sessionId: auth.session.id })) {
+    return { destination, error: "mfa_email_required" };
+  }
 
   const cookieStore = await cookies();
   const secret = generateTotpSecret();
@@ -52,9 +63,47 @@ export async function startMfaEnrollment(formData: FormData): Promise<MfaEnrollm
   return { destination, updated: "mfa_started" };
 }
 
+/** Where the setup page goes after an e-mail code step, and the fixed query it shows. */
+export type MfaEnrollmentEmailStepResult = { destination: string; query: string };
+
+/**
+ * A9-b ② (SEC-01): e-mails a one-time code to the signed-in account's login
+ * address (never an address from the form). Native POST route only, like
+ * the other enrolment steps.
+ */
+export async function requestMfaEnrollmentEmailCode(formData: FormData): Promise<MfaEnrollmentEmailStepResult> {
+  await assertServerActionSecurity(formData);
+  const auth = await requireAuth();
+  const destination = accountSecurityPath(auth);
+  const result = await sendMfaEnrollmentEmailCode(auth);
+  const query = {
+    sent: "updated=mfa_email_sent",
+    has_factor: "updated=mfa_exists",
+    session_stale: "error=session_stale",
+    rate_limited: "error=mfa_email_rate_limited",
+    failed: "error=mfa_email_failed",
+  }[result.status];
+  return { destination, query };
+}
+
+/** A9-b ② (SEC-01): checks the typed e-mail code for this session. */
+export async function confirmMfaEnrollmentEmailCode(formData: FormData): Promise<MfaEnrollmentEmailStepResult> {
+  await assertServerActionSecurity(formData);
+  const auth = await requireAuth();
+  const destination = accountSecurityPath(auth);
+  const result = await verifyMfaEnrollmentEmailCode(auth, formData.get("emailCode"));
+  const query = {
+    verified: "updated=mfa_email_verified",
+    has_factor: "updated=mfa_exists",
+    invalid: "error=mfa_email_code",
+    expired: "error=mfa_email_expired",
+  }[result.status];
+  return { destination, query };
+}
+
 export type MfaEnrollmentResult =
   | { ok: true; destination: string }
-  | { ok: false; destination: string; error: "mfa_code" | "session_stale" };
+  | { ok: false; destination: string; error: "mfa_code" | "session_stale" | "mfa_email_required" };
 
 /**
  * Verifies and commits MFA enrollment without deciding how the caller
@@ -79,18 +128,26 @@ export async function completeMfaEnrollment(formData: FormData): Promise<MfaEnro
     // Same lock as the login email change revert, which removes factors and
     // ends every session: a revert that ran first leaves this session revoked,
     // so the factor is never written after it.
-    if (!await lockUserForCredentialWrite(tx, auth.user.id, auth.session.id)) return false;
-    await tx.userMfaFactor.upsert({
+    if (!await lockUserForCredentialWrite(tx, auth.user.id, auth.session.id)) return { status: "session_stale" as const };
+    // A9-b ② (SEC-01): a first factor needs this session's verified e-mail
+    // code, consumed here so it enrols exactly one factor. Accounts that
+    // already had a factor keep their previous behaviour.
+    if (!auth.user.mfaFactor && !await consumeVerifiedMfaEnrollmentEmail(tx, { userId: auth.user.id, sessionId: auth.session.id })) {
+      return { status: "mfa_email_required" as const };
+    }
+    const factor = await tx.userMfaFactor.upsert({
       where: { userId: auth.user.id },
       create: { userId: auth.user.id, factorType: "totp", label: "CelebrateDeal Authenticator", secretEncrypted },
       update: { factorType: "totp", label: "CelebrateDeal Authenticator", secretEncrypted, enabledAt: new Date(), lastUsedAt: new Date() },
+      select: { id: true, enabledAt: true },
     });
     await tx.userRecoveryCode.deleteMany({ where: { userId: auth.user.id } });
     await tx.userRecoveryCode.createMany({ data: recoveryCodes.map((codeValue, index) => ({ userId: auth.user.id, codeHash: recoveryCodeHashes[index]! })) });
-    return true;
+    return { status: "enrolled" as const, factor };
   }, CREDENTIAL_TRANSACTION_OPTIONS);
   // The session ended (e.g. a login email change revert) or the account is no longer active.
-  if (!enrolled) return { ok: false, destination, error: "session_stale" };
+  if (enrolled.status === "session_stale") return { ok: false, destination, error: "session_stale" };
+  if (enrolled.status === "mfa_email_required") return { ok: false, destination, error: "mfa_email_required" };
   await markCurrentSessionMfaVerified();
   cookieStore.delete(MFA_SETUP_COOKIE);
   cookieStore.set(MFA_RECOVERY_COOKIE, serializeRecoveryCodes(recoveryCodes), {
@@ -110,6 +167,8 @@ export async function completeMfaEnrollment(formData: FormData): Promise<MfaEnro
     targetId: auth.user.id,
     after: auditSnapshot({ factorType: "totp" }),
   });
+  // SEC-01: the login mailbox learns about every new factor (no code, secret or link in the mail).
+  await sendMfaEnabledNotice(auth, enrolled.factor);
   return { ok: true, destination };
 }
 

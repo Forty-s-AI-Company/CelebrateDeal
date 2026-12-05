@@ -874,14 +874,15 @@ describe("MFA_ENROLLMENT_ENFORCED preflight (A9-b)", () => {
     expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status !== "pass")).toHaveLength(0);
   });
 
-  it.each(["true", " TRUE "])("warns on %j until the e-mail one-time code (part 2) ships, without failing the deployment", (value) => {
+  // A9-b ② (SEC-01) shipped the e-mail one-time code before the first factor, so enforcement passes.
+  it.each(["true", " TRUE "])("passes %j now that the first factor needs an e-mailed one-time code (SEC-01)", (value) => {
     for (const vercelEnv of ["production", "preview", undefined]) {
       const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: vercelEnv, MFA_ENROLLMENT_ENFORCED: value } as NodeJS.ProcessEnv);
-      const warning = check(report, "MFA_ENROLLMENT_ENFORCED", "warning");
-      expect(warning?.message).toContain("必須先登記");
-      expect(warning?.message).toContain("第二部分");
-      expect(warning?.message).toContain("開啟前置條件");
-      expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status === "fail")).toHaveLength(0);
+      const passed = check(report, "MFA_ENROLLMENT_ENFORCED", "pass");
+      expect(passed?.message).toContain("必須先登記");
+      expect(passed?.message).toContain("登入 Email 的一次性驗證碼");
+      expect(passed?.message).not.toContain("尚未上線");
+      expect(report.checks.filter((item) => item.key === "MFA_ENROLLMENT_ENFORCED" && item.status !== "pass")).toHaveLength(0);
     }
     const production = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", MFA_ENROLLMENT_ENFORCED: value });
     const withoutFlag = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production" });

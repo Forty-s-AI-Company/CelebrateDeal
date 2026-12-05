@@ -54,4 +54,19 @@ describe("MFA start route", () => {
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe("https://app.example.test/settings/security?updated=mfa_exists");
   });
+
+  it("sends an account without a verified e-mail code back to the e-mail step (SEC-01)", async () => {
+    mocks.startMfaEnrollment.mockResolvedValue({ destination: "/mfa/setup", error: "mfa_email_required" });
+    const body = new FormData();
+    body.set("next", "/admin/billing/dashboard");
+
+    const response = await POST(new Request("https://app.example.test/api/settings/security/mfa/start", { method: "POST", body }));
+
+    expect(response.status).toBe(303);
+    const location = new URL(response.headers.get("location")!);
+    expect(location.pathname).toBe("/mfa/setup");
+    expect(location.searchParams.get("error")).toBe("mfa_email_required");
+    expect(location.searchParams.get("updated")).toBeNull();
+    expect(location.searchParams.get("next")).toBe("/admin/billing/dashboard");
+  });
 });

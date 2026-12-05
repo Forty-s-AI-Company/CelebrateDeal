@@ -276,7 +276,7 @@ export async function confirmPasswordResetAction(formData: FormData) {
 
 export async function startMfaEnrollmentAction(formData: FormData) {
   const result = await startMfaEnrollment(formData);
-  redirect(withMfaReturnPath(`${result.destination}?updated=${result.updated}`, formData.get("next")));
+  redirect(withMfaReturnPath(`${result.destination}?${"error" in result ? `error=${result.error}` : `updated=${result.updated}`}`, formData.get("next")));
 }
 
 export async function confirmMfaEnrollmentAction(formData: FormData) {

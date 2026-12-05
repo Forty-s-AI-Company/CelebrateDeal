@@ -26,10 +26,11 @@ import { safeInternalPath } from "@/lib/safe-internal-path";
  * exception); `/admin` keeps its own rule (`requireFinanceAdmin`). Partners
  * never become a vendor context.
  *
- * Before enabling: A9-b ② (a one-time code sent to the sign-in e-mail before
- * the first factor is enrolled, SEC-01) must be merged. Until then whoever
- * holds the password can enrol their own authenticator first; preflight
- * warns while the flag is on.
+ * First come, first enrolled is closed by A9-b ② (SEC-01,
+ * src/lib/mfa-enrollment-email.ts): an account without a factor must type a
+ * one-time code e-mailed to its login address before it may enrol one, so
+ * whoever holds only the password cannot register their own authenticator.
+ * Preflight therefore passes with the flag on.
  */
 export const MFA_ENROLLMENT_ENFORCED_ENV = "MFA_ENROLLMENT_ENFORCED";
 export const MFA_ENROLLMENT_ENFORCED_ROLES = ["owner", "accountant"] as const;

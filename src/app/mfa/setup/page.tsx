@@ -10,9 +10,11 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { RecoveryCodesActions } from "@/components/recovery-codes-actions";
 import { MfaEnrollmentForm } from "@/components/mfa-enrollment-form";
+import { MfaEnrollmentEmailStep } from "@/components/mfa-enrollment-email-step";
 import { Badge, Card } from "@/components/ui";
 import { requireAuth } from "@/lib/auth";
-import { generateTotpUri, MFA_RECOVERY_COOKIE, MFA_SETUP_COOKIE, parsePendingMfaSetup, parseRecoveryCodes } from "@/lib/mfa";
+import { generateTotpUri, MFA_RECOVERY_COOKIE, MFA_SETUP_COOKIE, parseRecoveryCodes } from "@/lib/mfa";
+import { mfaEnrollmentPageState } from "@/lib/mfa-enrollment-page-state";
 import { isMfaEnrollmentEnforcedRole } from "@/lib/mfa-enrollment-enforcement";
 import { isPasswordResetSmokeEnabled } from "@/lib/password-reset-smoke-policy";
 import { isVendorBackofficeRole } from "@/lib/vendor-roles";
@@ -28,9 +30,16 @@ const errorMessages: Record<string, string> = {
   password_reset_smoke_recipient: "目前帳號不是允許的測試收件人，未寄出測試信。",
   password_reset_smoke_rate_limited: "測試信寄送次數過多，請 15 分鐘後再試。",
   password_reset_smoke_unavailable: "測試信寄送保護暫時無法使用，請稍後再試。",
+  mfa_email_required: "請先完成上方的 Email 驗證，再開始設定。",
+  mfa_email_code: "Email 驗證碼不正確，請確認信裡的 6 位數數字後再試一次。",
+  mfa_email_expired: "Email 驗證碼已過期、已重新寄送或輸入錯誤太多次，請重新寄一組。",
+  mfa_email_rate_limited: "Email 驗證碼寄送次數太多，請 15 分鐘後再試。",
+  mfa_email_failed: "Email 驗證碼寄送失敗，請稍後再試；一直失敗請聯絡客服。",
 };
 
 const updatedMessages: Record<string, string> = {
+  mfa_email_sent: "已寄出 Email 驗證碼，請到信箱查看並在下方輸入。",
+  mfa_email_verified: "Email 已確認，請接著按「開始設定雙重驗證」。",
   mfa_started: "已產生 QR code，請接著做第二步和第三步。",
   mfa_enabled: "已開啟雙重驗證，請先保存備用救援碼。",
   mfa_exists: "你已經開啟雙重驗證了，不需要再設定一次。",
@@ -119,7 +128,7 @@ function MfaEnrollmentRequiredNotice({ otherVendors }: { otherVendors: Switchabl
         </div>
         <div>
           <dt className="font-semibold text-slate-900">要做幾步？</dt>
-          <dd>照下面 4 步做，大約 3 分鐘：安裝驗證碼 App、掃描 QR code、輸入 6 位數數字、保存備用救援碼。保存救援碼後，再輸入一次 App 上的驗證碼，就會回到剛才的頁面。</dd>
+          <dd>先輸入寄到你登入 Email 的驗證碼，確認是你本人；再照下面 4 步做，大約 5 分鐘：安裝驗證碼 App、掃描 QR code、輸入 6 位數數字、保存備用救援碼。保存救援碼後，再輸入一次 App 上的驗證碼，就會回到剛才的頁面。</dd>
         </div>
         <div>
           <dt className="font-semibold text-slate-900">手機遺失怎麼辦？</dt>
@@ -155,8 +164,8 @@ export default async function MfaSetupPage({
   const auth = await requireAuth({ nextPath });
   const showPasswordResetSmoke = isPasswordResetSmokeEnabled();
   const cookieStore = await cookies();
-  const parsedPendingMfa = parsePendingMfaSetup(cookieStore.get(MFA_SETUP_COOKIE)?.value);
-  const pendingMfa = parsedPendingMfa?.userId === auth.user.id ? parsedPendingMfa : null;
+  // A9-b ② (SEC-01): no QR code until this sign-in typed the e-mailed code (completion re-checks it).
+  const { emailStep, emailReady, pendingMfa } = await mfaEnrollmentPageState(auth, cookieStore.get(MFA_SETUP_COOKIE)?.value);
   const recoveryCodes = parseRecoveryCodes(cookieStore.get(MFA_RECOVERY_COOKIE)?.value);
   const mfaUri = pendingMfa ? generateTotpUri({ email: auth.user.email, secret: pendingMfa.secret }) : null;
   const mfaQrCode = mfaUri
@@ -217,6 +226,8 @@ export default async function MfaSetupPage({
                 <p className="mt-2">你還有 {activeRecoveryCodeCount} 組備用救援碼可用。{auth.isMfaVerified ? null : <>請前往 <Link href={withMfaReturnPath("/mfa/verify", nextPath)} className="font-semibold underline">輸入驗證碼</Link> 頁面完成驗證。</>}</p>
               </div>
             ) : (
+              <div className="grid gap-4">
+              <MfaEnrollmentEmailStep state={emailStep} nextPath={nextPath} />
               <ol className="grid gap-4">
                 <li className="rounded-xl border border-slate-200 bg-white p-4">
                   <h3 className="text-base font-semibold text-slate-950">第一步：在手機安裝「驗證碼 App」</h3>
@@ -257,6 +268,8 @@ export default async function MfaSetupPage({
                         </FormSubmitButton>
                       </form>
                     </div>
+                  ) : !emailReady ? (
+                    <p className="mt-3 text-xs leading-5 text-slate-600">完成上方的 Email 驗證後，這裡會出現「開始設定雙重驗證」按鈕。</p>
                   ) : (
                     <form action="/api/settings/security/mfa/start" method="post" className="mt-4 grid gap-3">
                       <CsrfField />
@@ -282,6 +295,7 @@ export default async function MfaSetupPage({
                   )}
                 </li>
               </ol>
+              </div>
             )}
           </Card>
 

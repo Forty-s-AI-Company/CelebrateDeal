@@ -355,6 +355,81 @@ export async function sendAccountMfaRemovedBySupportNoticeEmail({
   });
 }
 
+/**
+ * A9-b ② (SEC-01): the one-time code an account without an MFA factor must
+ * type before it enrols one. The code is the only secret in the mail; there
+ * is no link, so the code only works where it was requested (the signed-in
+ * session that asked for it). Someone who did not ask is told what it means
+ * and what to do.
+ */
+export async function sendMfaEnrollmentEmailCodeEmail({
+  to,
+  code,
+  validMinutes,
+  idempotencyKey,
+}: {
+  to: string;
+  code: string;
+  validMinutes: number;
+  idempotencyKey?: string;
+}) {
+  const safeCode = escapeHtml(code);
+  const notMe = "如果不是你本人操作，代表有人知道你的 CelebrateDeal 密碼：請不要把驗證碼告訴任何人（客服不會向你索取），並立即到登入頁使用「忘記密碼」重設密碼，所有裝置的登入狀態都會結束。";
+  return sendTransactionalEmail({
+    to,
+    subject: "CelebrateDeal｜設定雙重驗證的 Email 驗證碼",
+    idempotencyKey,
+    text: `你好，你正在為 CelebrateDeal 帳號設定雙重驗證。請在設定頁輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：\n\n${code}\n\n驗證碼 ${validMinutes} 分鐘內有效，只能使用一次，而且只能在申請它的那個登入畫面使用。\n\n${notMe}`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
+        <h2 style="margin:0 0 12px">設定雙重驗證的 Email 驗證碼</h2>
+        <p>你好，你正在為 CelebrateDeal 帳號設定雙重驗證。請在設定頁輸入以下 6 位數驗證碼，確認這個 Email 是你本人使用：</p>
+        <p style="font-size:28px;font-weight:700;letter-spacing:0.3em;margin:16px 0">${safeCode}</p>
+        <p>驗證碼 ${validMinutes} 分鐘內有效，只能使用一次，而且只能在申請它的那個登入畫面使用。</p>
+        <p>${escapeHtml(notMe)}</p>
+      </div>
+    `,
+  });
+}
+
+/**
+ * A9-b ② (SEC-01): security notice to the login email after an MFA factor was
+ * enabled on the account. Carries no code, secret or link: there is nothing
+ * to click, only what to do if the recipient did not set it up.
+ */
+export async function sendMfaEnabledNoticeEmail({
+  to,
+  enabledAt,
+  idempotencyKey,
+}: {
+  to: string;
+  enabledAt: Date;
+  idempotencyKey?: string;
+}) {
+  const when = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "long", timeStyle: "short" }).format(enabledAt);
+  const notice = `你的 CelebrateDeal 帳號已在 ${when}（台灣時間）開啟雙重驗證，之後登入與做重要操作時，需要輸入驗證碼 App 上的 6 位數數字。`;
+  const steps = [
+    "立即變更這個 Email 信箱的密碼（對方能收到這個信箱的驗證碼）。",
+    "聯絡 CelebrateDeal 客服，說明不是你設定的雙重驗證；客服確認身分後會移除它。",
+    "之後到登入頁使用「忘記密碼」重設 CelebrateDeal 密碼，再重新設定雙重驗證。",
+  ];
+  return sendTransactionalEmail({
+    to,
+    subject: "CelebrateDeal｜你的帳號已開啟雙重驗證",
+    idempotencyKey,
+    text: `${notice}\n\n如果是你本人設定的，不需要做任何事。\n\n如果不是你本人操作：\n${steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
+        <h2 style="margin:0 0 12px">你的帳號已開啟雙重驗證</h2>
+        <p>${escapeHtml(notice)}</p>
+        <p>如果是你本人設定的，不需要做任何事。</p>
+        <p><strong>如果不是你本人操作：</strong></p>
+        <ol>${steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>
+      </div>
+    `,
+  });
+}
+
 /** Invitation to join a vendor workspace (F-029). The link is single-use and expires. */
 export async function sendVendorMemberInvitationEmail({
   to,

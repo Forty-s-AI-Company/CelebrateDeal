@@ -1127,7 +1127,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 ## 2026-12-04 商家 owner／accountant 強制登記雙重驗證（A9-b ①，SEC-02，決策 9；無 migration）
 
 - 沒有新增 model、欄位或 migration；目前仍為 173 models、172 forward migrations。開關是部署設定 `MFA_ENROLLMENT_ENFORCED`（`src/lib/mfa-enrollment-enforcement.ts`）：未設定、空白或 `false`＝自願登記（與先前完全相同）；只有 `true` 強制。其他值讓 preflight 失敗（`src/lib/env.ts`），執行時視為未啟用，打錯字不會把商家擋在後台外。決策 9 採預設：關閉，由 owner 在真實收款前開啟；回滾＝移除變數後重新部署。
-- **開啟前置條件：A9-b 第二部分（SEC-01：沒有 factor 的帳號登記前，先通過寄到登入 Email 的一次性驗證；登記與移除寄通知信）已合併並部署。**在那之前開啟，拿到密碼的人登入後會被引導去登記自己的驗證器，真正的 owner 之後會被要求輸入他沒有的驗證碼。因此在第二部分合併前，`MFA_ENROLLMENT_ENFORCED=true` 的 preflight 回 `warning`（說明這個風險，不讓部署失敗）；第二部分合併時把它改回 `pass`。
+- **開啟前置條件：A9-b 第二部分（SEC-01：沒有 factor 的帳號登記前，先通過寄到登入 Email 的一次性驗證；登記與移除寄通知信）已合併並部署。**（2026-12-05：A9-b ② 已完成，preflight 改回 `pass`，見「第一次登記雙重驗證前的 Email 一次性驗證碼」一節。）在那之前開啟，拿到密碼的人登入後會被引導去登記自己的驗證器，真正的 owner 之後會被要求輸入他沒有的驗證碼。因此在第二部分合併前，`MFA_ENROLLMENT_ENFORCED=true` 的 preflight 回 `warning`（說明這個風險，不讓部署失敗）；第二部分合併時把它改回 `pass`。
 - 範圍：目前 session 選到的 membership 角色是 `owner` 或 `accountant`，且帳號沒有 `UserMfaFactor`。平台管理員兼該商家 owner／accountant 時**同樣被擋**（審查 MINOR-1：權限最高的帳號不例外；`/admin` 仍由 `requireFinanceAdmin` 另行要求 factor，兩者都導向 `/mfa/setup`，不會死循環）。`admin`、`support`、其他舊角色與夥伴不受影響；判斷綁在被選到的 membership，同一帳號在 A 是 owner、在 B 是 admin 時，session 指向 A 才被擋、指向 B 照常。停權商家仍先導向停權頁。
 - 切換商家（審查 MINOR-2）：被擋時 `/mfa/setup` 列出這個帳號可以直接使用的其他商家（active、後台角色、未停權、不是被擋的那家、角色不在強制範圍），由 `switchFromMfaEnrollmentGateAction`（`src/app/actions/auth-security-actions.ts`）切換；與停權頁、封測協議頁共用 `switchSessionVendor`（`src/lib/session-vendor-switch.ts`，reason `mfa_enrollment_required`）：只在被擋時可用，在同一個 transaction 內重新確認目標是本人的 active membership、商家未停權、而且這個帳號在目標不會被擋，才改 session 的 `vendorId` 並寫 `session_vendor_switched` 稽核（記在目標商家）。切換後到 `/dashboard`；回到被擋的商家時仍要先登記。
 - 單一檢查點（與 F-036 相同的預設拒絕）：`getCurrentAuth` 對被擋的成員回 `vendor: null`、`member: null`、`mfaEnrollmentRequired: true`，另附 `mfaEnrollmentPending: { vendorId, role }`（只供設定頁與 `mfa_enabled` 稽核記錄商家，不用於授權）。因此所有讀 `vendor`／`member` 的頁面、Server Action 與 API 都拒絕；`requireVendorContext`、`requireVendorOwner` 導向 `/mfa/setup?reason=enrollment_required&next=<原頁>`；`requireMerchantApiActor` 回 403 `MFA_ENROLLMENT_REQUIRED`（`Cache-Control: private, no-store`）；`/` 直接導向設定頁。原頁取自呼叫端的 `nextPath`，沒有時取 `src/proxy.ts` 在 matcher 範圍內每個請求設定的 `x-celebratedeal-request-path`（一律覆寫用戶端的值；超過 2048 字元只帶 pathname，再長就刪除）；兩者都經 `safeInternalPath`，且不接受 `/mfa`、`/api` 開頭。`/api/*` 不在 proxy matcher 內，那裡的標頭是用戶端送的，所以 API route 必須自己帶 `nextPath`（`/api/dashboard/details` 用 `requireVendorContext("/dashboard")`）。
@@ -1149,3 +1149,22 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 測試：`src/lib/refund-search-index-schema-contract.test.ts`（四個檔案各只有一句、`schema.prisma` 有對應 `@@index`）；`src/app/admin/billing/refunds/page.db.test.tsx` 以拋棄式 PostgreSQL 驗證搜尋與清單。已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54342）從空庫 forward-apply 全部 migration，四個索引 `indisvalid = true`。
 - 部署順序：migration 先於程式。舊程式不使用這些索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 目前 173 models、176 forward migrations（含本次四條）；既有 SQL／checksum 不變。
+
+## 2026-12-05 第一次登記雙重驗證前的 Email 一次性驗證碼（A9-b ②，SEC-01／F-169）
+
+- `20261205130000_user_mfa_enrollment_email_challenge`：新增 `UserMfaEnrollmentEmailChallenge`（`src/lib/mfa-enrollment-email.ts`）。沒有 `UserMfaFactor` 的帳號，登記 TOTP 前要輸入寄到登入 Email 的 6 位數碼；只知道密碼、收不到信箱的人無法替帳號登記自己的驗證器。適用商家使用者、平台管理員與夥伴（所有走 `/mfa/setup`、`/settings/security` 登記的帳號）。
+- 為什麼不沿用既有 token 表：`PasswordResetToken` 沒有用途、session 與嘗試次數欄位，混用會讓重設密碼流程可能接受別種 token；商家 Email 驗證連結（`mev1`）是無狀態、可重複開啟的簽章連結，做不到單次使用與嘗試上限。新表只放這一種一次性碼。
+- 欄位與不變式：
+  - `codeHash`：`v1:` ＋ HMAC-SHA256（derived key `DERIVED_KEY_ROTATIONS.mfaEnrollmentEmailCode`，新用途、無 legacy），輸入綁定 row id、`userId`、`sessionId`、`purpose`、當下登入 Email 與碼本身；CHECK `^v1:[A-Za-z0-9_-]{43}$`，資料庫不可能存明碼。碼本身不寫進資料庫、稽核或日誌。
+  - `sessionId`（FK → `UserSession`，CASCADE）：只有申請的那個 session 能輸入與使用；`userId`（FK → `User`，CASCADE）。
+  - `purpose`：目前只有 `mfa_enrollment`；CHECK 只限格式 `^[a-z_]{1,64}$`，所有查詢都以 `purpose` 過濾，其他用途的列永遠不會讓登記通過（測試以 `login_step_up` 合成列驗證）。
+  - `expiresAt`＝寄出後 10 分鐘；`attemptCount` CHECK 0–5，第 5 次錯誤即設 `revokedAt`。
+  - `verifiedAt`：輸入正確時設定；之後 30 分鐘內，同一 session 的登記交易（`completeMfaEnrollment`，在 `lockUserForCredentialWrite` 的 `User` 列鎖之內）以 `updateMany` 設 `consumedAt`，成功才寫 factor，所以一個碼只能登記一次。CHECK：`consumedAt` 不為 NULL 時 `verifiedAt` 必須不為 NULL。
+  - `revokedAt`：同帳號申請新碼時撤銷所有未使用的舊碼（含其他 session 的）；寄送失敗時撤銷該碼。
+  - 寄送：每帳號 15 分鐘 3 次、每日 10 次（`AccountRateLimitBucket` scope `mfa_enrollment_email_code`、`mfa_enrollment_email_code_daily`）。
+- 已有 factor 的帳號不受影響：不建立列、不寄信，`completeMfaEnrollment` 對它們不檢查 Email 碼（行為與先前相同）。備用碼與重設流程不變。
+- 通知信（不新增表）：登記成功後寄「已開啟雙重驗證」到登入 Email（`sendMfaEnabledNoticeEmail`，不含驗證碼、密鑰或任何連結，附「不是你操作」的處理步驟；失敗寫 `mfa_enabled_notice_failed`，不回滾登記）。移除 factor：客服移除工具原本就寄通知；本次讓「解除帳號安全暫停並刪除 factor」（`releaseAccountSecurityHold`）也寄同一封無連結通知。
+- `MFA_ENROLLMENT_ENFORCED=true` 的 preflight 由 `warning` 改回 `pass`（A9-b ① 的開啟前置條件已完成）。
+- 鎖：CREATE TABLE＋兩個 FK；加 FK 對 `User`、`UserSession` 取 SHARE ROW EXCLUSIVE 到 COMMIT，新表是空的、驗證不掃資料；`lock_timeout` 5s。只新增、不改既有列；部署順序 migration 先於程式（舊程式不讀這張表）。回滾程式不需回滾 migration：舊程式會恢復「先到先登記」，表留著不被讀取。
+- 測試：`src/lib/mfa-enrollment-email.db.test.ts`（PostgreSQL：只有密碼時 start 不給 secret、complete 不寫 factor；驗證後才能登記並消耗；重用、過期、30 分鐘窗口、換 Email、寄送失敗、嘗試上限、寄送上限與舊碼作廢；跨 session、兩租戶、跨用途；已有 factor 不受影響；平台管理員；強制登記被擋的 owner 不會死循環；解除暫停刪 factor 的通知信內容無秘密）、`src/lib/mfa-enrollment.test.ts`、`src/app/mfa/setup/page.test.tsx`、兩個新 route 的 `route.test.ts`、`src/lib/env.test.ts`、`src/lib/mfa-enrollment-enforcement.db.test.ts`（登記前先驗證 Email）。
+- 目前 174 models、177 forward migrations（含本次一條）；既有 SQL／checksum 不變。

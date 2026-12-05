@@ -250,6 +250,7 @@ model User {
   passwordResetTokens          PasswordResetToken[]
   emailChangeRequests          UserEmailChangeRequest[]
   mfaFactor                    UserMfaFactor?
+  mfaEnrollmentEmailChallenges UserMfaEnrollmentEmailChallenge[]
   recoveryCodes                UserRecoveryCode[]
   platformReferralCodes        PlatformReferralCode[]
   platformReferralAttributions PlatformReferralAttribution[]
@@ -299,6 +300,8 @@ model UserSession {
   user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   vendor Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
 
+  mfaEnrollmentEmailChallenges UserMfaEnrollmentEmailChallenge[]
+
   @@index([userId, expiresAt])
   @@index([vendorId, expiresAt])
   @@index([expiresAt])
@@ -318,6 +321,37 @@ model UserMfaFactor {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([factorType, enabledAt])
+}
+
+/// A9-b ② (SEC-01): one-time code e-mailed to the login address before an
+/// account without an MFA factor may enrol one (src/lib/mfa-enrollment-email.ts).
+/// Only an HMAC of the code is stored (derived key
+/// DERIVED_KEY_ROTATIONS.mfaEnrollmentEmailCode, bound to the row id, user,
+/// session, purpose and login address). A code is accepted only in the
+/// session that asked for it, before `expiresAt` and within five attempts
+/// (CHECK); `verifiedAt` then lets that session enrol one factor within 30
+/// minutes, and `consumedAt` closes the row in the enrolment transaction. A
+/// newer request, the fifth wrong code or a failed send sets `revokedAt`.
+/// `purpose` is `mfa_enrollment` (format CHECK only; lookups always filter it).
+model UserMfaEnrollmentEmailChallenge {
+  id           String    @id @default(cuid())
+  userId       String
+  sessionId    String
+  purpose      String
+  codeHash     String
+  attemptCount Int       @default(0)
+  expiresAt    DateTime
+  verifiedAt   DateTime?
+  consumedAt   DateTime?
+  revokedAt    DateTime?
+  createdAt    DateTime  @default(now())
+
+  user    User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session UserSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([sessionId, purpose, createdAt])
+  @@index([expiresAt])
 }
 
 model UserRecoveryCode {

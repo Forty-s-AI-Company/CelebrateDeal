@@ -413,9 +413,10 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
  * factor enrolment voluntary; `true` holds merchant owners and accountants
  * without a factor at the setup page. Any other value fails preflight (the
  * runtime then stays voluntary, so a typo never locks merchants out).
- * `true` warns (never fails) until A9-b ② ships the e-mail one-time code
- * before first enrolment (SEC-01); until then enforcement is first come,
- * first enrolled.
+ * `true` passes: since A9-b ② a first factor needs a one-time code e-mailed
+ * to the login address (SEC-01, src/lib/mfa-enrollment-email.ts), so a
+ * password alone no longer enrols an authenticator. Part 1 warned here
+ * until that shipped.
  */
 function mfaEnrollmentEnforcedCheck(env: NodeJS.ProcessEnv): EnvCheck {
   const key = MFA_ENROLLMENT_ENFORCED_ENV;
@@ -424,8 +425,8 @@ function mfaEnrollmentEnforcedCheck(env: NodeJS.ProcessEnv): EnvCheck {
   if (setting.enforced) {
     return {
       key,
-      status: "warning",
-      message: "商家 owner 與 accountant 必須先登記雙重驗證才能進入後台；但「登記前寄到登入 Email 的一次性驗證」（A9-b 第二部分）尚未上線，拿到密碼的人可以先登記自己的驗證器，真正的 owner 之後會被要求輸入他沒有的驗證碼。開啟前置條件：第二部分已合併。回滾＝移除此變數後重新部署",
+      status: "pass",
+      message: "商家 owner 與 accountant 必須先登記雙重驗證才能進入後台；第一次登記前要輸入寄到登入 Email 的一次性驗證碼（SEC-01），登記與移除都會寄通知信。這些信要能寄到商家信箱。回滾＝移除此變數後重新部署",
     };
   }
   return { key, status: "pass", message: "商家雙重驗證為自願登記（owner 與 accountant 未強制）" };

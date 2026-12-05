@@ -78,7 +78,9 @@ export type AccountSecurityHoldRelease = { status: "released" | "not_held" };
  * same statement). The password stays unusable, so the owner still signs in
  * through a password reset to the account's address. With `removeMfaFactor`
  * (support could not confirm the factor is the owner's) the factor and every
- * recovery code go too, and the owner enrols again.
+ * recovery code go too, and the owner enrols again (after the e-mail code,
+ * SEC-01). A9-b ②: when a factor was removed, the same link-free notice as
+ * the support tool goes to the login email after the commit.
  */
 export async function releaseAccountSecurityHold(input: {
   userId: string;
@@ -87,14 +89,15 @@ export async function releaseAccountSecurityHold(input: {
   ipAddress?: string | null;
   userAgent?: string | null;
 }): Promise<AccountSecurityHoldRelease> {
-  return getDb().$transaction(async (tx) => {
+  const outcome = await getDb().$transaction(async (tx): Promise<{ result: AccountSecurityHoldRelease; notice: { to: string; auditId: string } | null }> => {
+    const notHeld = { result: { status: "not_held" as const }, notice: null };
     const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "User" WHERE "id" = ${input.userId} FOR UPDATE`;
-    if (locked.length !== 1) return { status: "not_held" as const };
+    if (locked.length !== 1) return notHeld;
     const released = await tx.user.updateMany({
       where: { id: input.userId, status: ACCOUNT_SECURITY_HOLD_STATUS },
       data: { status: "active" },
     });
-    if (released.count !== 1) return { status: "not_held" as const };
+    if (released.count !== 1) return notHeld;
     let factorsRemoved = 0;
     let recoveryCodesRemoved = 0;
     if (input.removeMfaFactor) {
@@ -103,7 +106,7 @@ export async function releaseAccountSecurityHold(input: {
     }
     // Nothing from before the hold may sign in afterwards.
     await tx.userSession.updateMany({ where: { userId: input.userId, revokedAt: null }, data: { revokedAt: new Date() } });
-    await tx.auditLog.create({
+    const audit = await tx.auditLog.create({
       data: {
         actorId: input.actorId,
         actorLabel: "platform_admin",
@@ -114,9 +117,14 @@ export async function releaseAccountSecurityHold(input: {
         ipAddress: input.ipAddress ?? null,
         userAgent: input.userAgent ?? null,
       },
+      select: { id: true },
     });
-    return { status: "released" as const };
+    if (factorsRemoved === 0) return { result: { status: "released" as const }, notice: null };
+    const user = await tx.user.findUnique({ where: { id: input.userId }, select: { email: true } });
+    return { result: { status: "released" as const }, notice: user ? { to: user.email, auditId: audit.id } : null };
   }, TRANSACTION_OPTIONS);
+  if (outcome.notice) await sendMfaRemovedNotice(outcome.notice, input);
+  return outcome.result;
 }
 
 /*

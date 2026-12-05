@@ -11,13 +11,15 @@ import { AccountEmailChangeCard } from "@/components/account-email-change-card";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { MfaEnrollmentForm } from "@/components/mfa-enrollment-form";
+import { MfaEnrollmentEmailStep } from "@/components/mfa-enrollment-email-step";
+import { mfaEnrollmentPageState } from "@/lib/mfa-enrollment-page-state";
 import { VendorMemberDeactivationConfirmation } from "@/components/vendor-member-deactivation-confirmation";
 import { VendorMemberRoleDowngradeForm } from "@/components/vendor-member-role-downgrade-form";
 import { Badge, ButtonLink, Card, DangerButton, Field, PageHeader, SelectField, SubmitButton } from "@/components/ui";
 import { getDb } from "@/lib/db";
 import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
 import { ACCOUNT_EMAIL_CHANGE_TTL_MINUTES } from "@/lib/account-email-change-token";
-import { generateTotpUri, MFA_RECOVERY_COOKIE, MFA_SETUP_COOKIE, parsePendingMfaSetup, parseRecoveryCodes } from "@/lib/mfa";
+import { generateTotpUri, MFA_RECOVERY_COOKIE, MFA_SETUP_COOKIE, parseRecoveryCodes } from "@/lib/mfa";
 import { requireAuth } from "@/lib/auth";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { loadPendingVendorInvitations, PendingVendorInvitations } from "@/components/pending-vendor-invitations";
@@ -64,6 +66,11 @@ const errorMessages: Record<string, string> = {
   email_change_rate_limited: "變更登入 Email 的嘗試次數過多，請稍候一小時再試。",
   email_change_unavailable: "變更登入 Email 的保護機制暫時無法使用，請稍後再試。",
   email_change_locked: "這個帳號最近用原 Email 的「不是我操作，還原 Email」連結還原過登入 Email，7 天內不能再自行變更登入 Email。如需協助請聯絡客服。",
+  mfa_email_required: "請先完成 Email 驗證，再開始設定 TOTP。",
+  mfa_email_code: "Email 驗證碼不正確，請確認信裡的 6 位數數字後再試一次。",
+  mfa_email_expired: "Email 驗證碼已過期、已重新寄送或輸入錯誤太多次，請重新寄一組。",
+  mfa_email_rate_limited: "Email 驗證碼寄送次數太多，請 15 分鐘後再試。",
+  mfa_email_failed: "Email 驗證碼寄送失敗，請稍後再試；一直失敗請聯絡客服。",
 };
 
 const updatedMessages: Record<string, string> = {
@@ -74,6 +81,8 @@ const updatedMessages: Record<string, string> = {
   member_invitation_resent: "已重新寄出設定密碼邀請信。",
   member_deactivated: "商家成員已停用，相關登入狀態已結束。",
   sessions_revoked: "其他裝置的登入狀態已結束。",
+  mfa_email_sent: "已寄出 Email 驗證碼，請到信箱查看並在下方輸入。",
+  mfa_email_verified: "Email 已確認，請接著按「開始設定 TOTP」。",
   mfa_started: "請用驗證器 App 掃描或手動輸入密鑰，然後輸入 6 位數驗證碼完成啟用。",
   mfa_enabled: "MFA 已啟用，請妥善保存 recovery codes。",
   mfa_exists: "這個帳號已經啟用 MFA。",
@@ -96,8 +105,8 @@ export default async function SecuritySettingsPage({
   const isOwner = auth.member?.role === "owner";
   const newPasswordMinLength = passwordMinLength(auth.user.platformRole);
   const cookieStore = await cookies();
-  const parsedPendingMfa = parsePendingMfaSetup(cookieStore.get(MFA_SETUP_COOKIE)?.value);
-  const pendingMfa = parsedPendingMfa?.userId === auth.user.id ? parsedPendingMfa : null;
+  // A9-b ② (SEC-01): no QR code until this sign-in typed the e-mailed code (completion re-checks it).
+  const { emailStep, emailReady, pendingMfa } = await mfaEnrollmentPageState(auth, cookieStore.get(MFA_SETUP_COOKIE)?.value);
   const recoveryCodes = parseRecoveryCodes(cookieStore.get(MFA_RECOVERY_COOKIE)?.value);
   const mfaUri = pendingMfa ? generateTotpUri({ email: auth.user.email, secret: pendingMfa.secret }) : null;
   // Generate locally from this user's pending setup; never send the secret to an external QR service.
@@ -201,14 +210,13 @@ export default async function SecuritySettingsPage({
               <MfaEnrollmentForm csrfField={<CsrfField />} nextPath={nextPath} />
             </div>
           ) : (
-            <form action="/api/settings/security/mfa/start" method="post" className="grid gap-3">
-              <CsrfField />
-                  <MfaReturnField nextPath={nextPath} />
+            <div className="grid gap-3">
               <p className="rounded-lg border border-orange-100 bg-orange-50 p-4 text-sm text-orange-800">
                 尚未啟用 MFA。你可以繼續使用目前的帳號權限，也可以選擇啟用以加強登入保護。
               </p>
-              <SubmitButton>開始設定 TOTP</SubmitButton>
-            </form>
+              <MfaEnrollmentEmailStep state={emailStep} nextPath={nextPath} />
+              {emailReady ? <form action="/api/settings/security/mfa/start" method="post" className="grid gap-3"><CsrfField /><MfaReturnField nextPath={nextPath} /><SubmitButton>開始設定 TOTP</SubmitButton></form> : null}
+            </div>
           )}
         </Card>
 

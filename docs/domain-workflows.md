@@ -444,6 +444,22 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - 新註冊：註冊頁只提示「進入後台前會請你閱讀並同意」並連到公開頁；`registerAction` 不寫協議同意，註冊後第一次進後台（`/welcome`）走同一個彈窗，同意後回 `/welcome`，同一人只同意一次。
 - 測試與 fixture：e2e 以 `tests/e2e/helpers/beta-agreement.ts` 的 `seedBetaAgreementForLogin` 在登入前寫入同一種同意列（fixture，閘門照常檢查）；閘門本身由 `tests/e2e/beta-agreement.spec.ts` 與 `registration-onboarding.spec.ts` 用鍵盤操作驗證。staging WP4 合成商家由 `ensureWp4SandboxFixture` 寫入同意列；`staging-first-success.mjs` 在註冊後走 `BETA_AGREEMENT` 步驟。
 
+### 第一次登記雙重驗證前的 Email 驗證碼（A9-b ②，SEC-01，2026-12-05）
+
+沒有任何 factor 的帳號（商家使用者、平台管理員、夥伴都一樣），登記 TOTP 之前要先輸入寄到**登入 Email** 的 6 位數驗證碼。只知道密碼、收不到這個信箱的人，就無法替帳號登記自己的驗證器（F-169「先到先登記」）。`MFA_ENROLLMENT_ENFORCED`（A9-b ①）因此可以安全開啟，preflight 回 `pass`。
+
+| 步驟 | 行為 |
+| --- | --- |
+| 1. 寄碼 | `/mfa/setup` 或 `/settings/security` 先顯示「開始前：確認這是你的 Email」（只顯示遮罩後的地址），按鈕原生 POST `/api/settings/security/mfa/email-code/send`。收件人一律是帳號目前的登入 Email（伺服器在 `User` 列鎖內讀取），表單不帶地址。每帳號 15 分鐘 3 封、每日 10 封；寄新碼時舊碼全部作廢。 |
+| 2. 輸入碼 | 原生 POST `/api/settings/security/mfa/email-code/verify`。只比對**這個登入 session** 最新的有效碼：10 分鐘內、最多 5 次，第 5 次錯就作廢。碼以 HMAC 綁定帳號、session、用途與登入 Email，換了 Email、換了 session（例如另一個拿到密碼的人登入）或別的帳號都用不了。 |
+| 3. 掃 QR code 與完成設定 | 驗證後 30 分鐘內才會出現「開始設定」按鈕與 QR code（`startMfaEnrollment` 也會檢查）；完成設定的交易在 `User` 列鎖內消耗這筆已驗證的碼，沒有就不寫 factor（`mfa_email_required`），所以一個碼只能登記一次。 |
+| 4. 通知 | 登記成功後寄「你的帳號已開啟雙重驗證」到登入 Email：不含驗證碼、密鑰或任何連結，附「不是你本人操作」的處理步驟（換信箱密碼、聯絡客服移除、用忘記密碼重設）。寄送失敗只寫稽核 `mfa_enabled_notice_failed`，不影響登記。 |
+
+- 移除 factor 的通知：客服移除工具（`removeAccountMfaBySupport`）原本就寄；解除帳號安全暫停並勾選刪除 factor（`releaseAccountSecurityHold`）現在也寄同一封無連結通知。使用者目前沒有自行移除 factor 的入口。
+- 不受影響：已有 factor 的帳號（不寄碼、不檢查，step-up 與 `/mfa/verify` 照舊）；備用碼與重設流程；觀眾端與公開頁。強制登記被擋的 owner／accountant 走同一組只需 `requireAuth` 的頁面與 POST，不會死循環。
+- 寄信走既有 `sendTransactionalEmail`（Resend）；沒有寄信設定的環境（本機、CI）無法寄出驗證碼，沒有 factor 的帳號在那裡無法完成登記。Playwright 測試以資料庫 fixture 寫入「本 session 已驗證」的列（`tests/e2e/helpers/mfa-enrollment-email.ts`），之後的掃碼、完成設定與消耗照常檢查。
+- 稽核只記 row id 與 provider message id，從不記碼：`mfa_enrollment_email_code_sent`、`mfa_enrollment_email_code_failed`、`mfa_enrollment_email_code_suppressed`（超過寄送上限）、`mfa_enrollment_email_verified`、`mfa_enrollment_email_code_exhausted`。資料表與不變式見 `docs/codex-goal/PRISMA_INVARIANTS.md`；測試 `src/lib/mfa-enrollment-email.db.test.ts`。
+
 ### 商家凍結（F-036／B02-14）
 
 平台管理員在 `/admin/vendor-features` 凍結或解除凍結整個商家（需要 15 分鐘內 MFA step-up；填寫內部原因；寫 AuditLog `vendor_suspended`／`vendor_suspension_lifted`）。權威資料是 `Vendor.suspendedAt`，判斷只走 `src/lib/vendor-suspension-state.ts`，各頁不自行判斷。
