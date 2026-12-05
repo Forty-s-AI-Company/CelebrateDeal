@@ -15,7 +15,7 @@ import {
 import { queueLiveReminderReconciliationForCurrentLive } from "@/lib/live-reminder-reconciliation";
 import { captureOperationalError } from "@/lib/monitoring";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
-import { evergreenVideoDurationSeconds } from "@/lib/evergreen-activation";
+import { evergreenEnableBlocker, evergreenWriteData } from "@/lib/evergreen-settings";
 import { parseZonedDateTimeLocal } from "@/lib/zoned-date-time";
 
 const LIVE_ID = z.string().trim().min(1).max(128);
@@ -82,25 +82,6 @@ function parseSettings(formData: FormData): EvergreenSettings | null {
   const dailyTimes = [...new Set(parsed.data.dailyTimes)].sort();
   if (parsed.data.isEvergreen && parsed.data.scheduleMode === "recurring_daily" && dailyTimes.length === 0) return null;
   return { ...parsed.data, dailyTimes };
-}
-
-/** Why evergreen cannot be switched on for this Live, or null. */
-function evergreenEnableBlocker(live: {
-  sessionMode: string;
-  videoId: string | null;
-  streamMode: string;
-  video: { durationSec: number | null } | null;
-}) {
-  // 指定場次 and evergreen are exclusive: registrants of a fixed-session Live
-  // follow the session they chose, not a per-visitor schedule.
-  if (live.sessionMode === "fixed_sessions") return "evergreen_fixed_sessions";
-  if (!live.videoId) return "evergreen_video_required";
-  // The evergreen engine schedules a recorded video by its length. A real-time
-  // broadcast, or a video whose length is still unknown, would leave the flag
-  // on while the viewer page silently falls back to scheduledAt.
-  if (live.streamMode !== "vod") return "evergreen_vod_required";
-  if (!evergreenVideoDurationSeconds(live.video?.durationSec)) return "evergreen_duration_required";
-  return null;
 }
 
 type EvergreenWriteData = Record<string, unknown>;
@@ -230,29 +211,17 @@ export async function updateEvergreenWebinarSettingsAction(formData: FormData) {
     }
   }
 
-  const data = settings.isEvergreen
-    ? {
-        isEvergreen: true,
-        evergreenScheduleMode: settings.scheduleMode,
-        evergreenIntervalMinutes: settings.intervalMinutes,
-        evergreenDailyTimes: settings.scheduleMode === "recurring_daily" ? settings.dailyTimes : [],
-        evergreenSessionStartAt: sessionStartAt,
-        evergreenPitchAtSeconds: settings.pitchAtSeconds,
-        evergreenConsultationAtSeconds: settings.consultationAtSeconds,
-        evergreenPreviewEnabled: settings.previewEnabled,
-        evergreenPreviewRate: settings.previewEnabled ? settings.previewRate : 1,
-      }
-    : {
-        isEvergreen: false,
-        evergreenScheduleMode: "just_in_time",
-        evergreenIntervalMinutes: 15,
-        evergreenDailyTimes: [],
-        evergreenSessionStartAt: null,
-        evergreenPitchAtSeconds: null,
-        evergreenConsultationAtSeconds: null,
-        evergreenPreviewEnabled: false,
-        evergreenPreviewRate: 1,
-      };
+  const data = evergreenWriteData({
+    isEvergreen: settings.isEvergreen,
+    scheduleMode: settings.scheduleMode,
+    intervalMinutes: settings.intervalMinutes,
+    dailyTimes: settings.dailyTimes,
+    sessionStartAt,
+    pitchAtSeconds: settings.pitchAtSeconds,
+    consultationAtSeconds: settings.consultationAtSeconds,
+    previewEnabled: settings.previewEnabled,
+    previewRate: settings.previewRate,
+  });
 
   // The generated Prisma client is refreshed by the repository build after the
   // migration. Keep this narrow boundary while local generated types may lag

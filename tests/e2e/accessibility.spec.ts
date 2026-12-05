@@ -555,6 +555,13 @@ test("live stepper has no blocking axe violations on any of the four steps, in �
   await page.getByLabel("報名頁").selectOption(fixture.formId);
   await page.getByLabel(/開播時間/).fill("2026-12-20T20:00");
   await scanStep(0);
+  // 常青自動場：開啟後多出的排程欄位也要可被掃描，掃完關閉，後面的步驟維持一般直播。
+  const evergreenSwitch = page.getByRole("checkbox", { name: /常青自動場/u });
+  await evergreenSwitch.check();
+  await expect(page.getByLabel("開播模式")).toBeVisible();
+  await expectNoBlockingAxe(page, "live-step-1-evergreen");
+  await evergreenSwitch.uncheck();
+  await expect(page.getByLabel("開播模式")).toBeHidden();
   // 滑入動畫進行到一半時掃描也不能有對比違規（CI 上掃描常落在動畫途中）。
   const drawerSlide = (mode: "midway" | "finish") => page.evaluate((nextMode) => {
     for (const animation of document.getAnimations()) {

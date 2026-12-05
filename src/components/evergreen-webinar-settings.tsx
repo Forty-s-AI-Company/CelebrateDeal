@@ -1,5 +1,7 @@
 import { updateEvergreenWebinarSettingsAction } from "@/app/actions/evergreen-webinar-actions";
+import { EvergreenScheduleFields } from "@/components/evergreen-schedule-fields";
 import { Card, Field, SelectField, SubmitButton } from "@/components/ui";
+import { EVERGREEN_ERROR_MESSAGES } from "@/lib/evergreen-settings";
 
 export type EvergreenWebinarSettingsValue = {
   isEvergreen: boolean;
@@ -53,29 +55,15 @@ export function EvergreenWebinarSettings({
           <input name="isEvergreen" type="checkbox" defaultChecked={value.isEvergreen} className="mt-1 size-4" />
           <span><span className="font-semibold">啟用常青線上講座</span><br /><span className="text-slate-500">停用時會清除常青排程與預覽控制，不影響原本直播資料。</span></span>
         </label>
-        <div className="grid gap-4 md:grid-cols-2">
-          <SelectField label="開播模式" name="evergreenScheduleMode" defaultValue={value.evergreenScheduleMode}>
-            <option value="just_in_time">即時入場（依間隔湊場）</option>
-            <option value="recurring_daily">每日固定場次</option>
-            <option value="on_demand">隨選播放</option>
-          </SelectField>
-          <SelectField label="即時入場間隔" name="evergreenIntervalMinutes" defaultValue={String(value.evergreenIntervalMinutes)}>
-            <option value="5">每 5 分鐘</option>
-            <option value="15">每 15 分鐘</option>
-            <option value="30">每 30 分鐘</option>
-          </SelectField>
-          <Field label="可選排程錨點（商家時區）" name="evergreenSessionStartAt" type="datetime-local" defaultValue={value.evergreenSessionStartAt} />
-        </div>
-        <p className="-mt-2 text-xs text-slate-500">設定排程錨點後，所有觀眾共用這一個開場時間（取代上方開播模式）；留空則依開播模式為每位觀眾安排場次。</p>
-        <fieldset className="grid gap-2 rounded-md border border-border p-3">
-          <legend className="px-1 text-sm font-medium text-slate-700">每日固定場次</legend>
-          <p className="text-xs text-slate-500">只在「每日固定場次」使用；最多可設定 4 個時段。</p>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {[0, 1, 2, 3].map((index) => (
-              <Field key={index} label={`場次 ${index + 1}`} name="evergreenDailyTimes" type="time" defaultValue={value.evergreenDailyTimes[index] ?? ""} />
-            ))}
-          </div>
-        </fieldset>
+        <EvergreenScheduleFields
+          variant="full"
+          value={{
+            scheduleMode: value.evergreenScheduleMode,
+            intervalMinutes: value.evergreenIntervalMinutes,
+            dailyTimes: value.evergreenDailyTimes,
+            sessionStartAt: value.evergreenSessionStartAt,
+          }}
+        />
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="優惠券出現秒數" name="evergreenPitchAtSeconds" type="number" min={0} defaultValue={value.evergreenPitchAtSeconds} />
           <Field label="諮詢按鈕出現秒數" name="evergreenConsultationAtSeconds" type="number" min={0} defaultValue={value.evergreenConsultationAtSeconds} />
@@ -94,13 +82,5 @@ export function EvergreenWebinarSettings({
 }
 
 function evergreenError(error: string) {
-  if (error === "evergreen_video_required") return "啟用常青線上講座前，請先在直播設定綁定可播放的來源影片。";
-  if (error === "evergreen_fixed_sessions") return "這場直播已設定指定場次；請先在直播設定改回單一開播時間，再啟用常青線上講座。";
-  if (error === "evergreen_vod_required") return "常青線上講座只適用預錄影片播放的直播；即時直播請先在直播設定改回影片播放。";
-  if (error === "evergreen_duration_required") return "系統尚未取得來源影片長度（需介於 1 秒到 24 小時），請等影片處理完成後再啟用常青線上講座。";
-  if (error === "evergreen_live_changed") return "這場直播的播放來源剛被變更，請重新整理後再儲存。";
-  if (error === "evergreen_retry") return "系統剛好同時有其他變更，這次設定沒有儲存，請重試一次。";
-  if (error === "invalid_evergreen_schedule") return "排程起點無效，請依商家時區重新選擇日期與時間。";
-  if (error === "evergreen_timing_out_of_range") return "優惠券或諮詢按鈕秒數不能超過來源影片長度。";
-  return "常青線上講座設定無法儲存，請檢查欄位後再試。";
+  return EVERGREEN_ERROR_MESSAGES[error] ?? EVERGREEN_ERROR_MESSAGES.invalid_evergreen_settings;
 }

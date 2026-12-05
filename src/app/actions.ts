@@ -32,6 +32,8 @@ import { isLiveSlugRace, liveSlugTakenPath, resolveLiveSlugConflict } from "@/li
 import { parseLiveQuotaPolicyForm, LiveQuotaPolicyValidationError, type LiveQuotaPolicy } from "@/lib/live-quota-policy";
 import { liveInvalidFieldName, liveStudioDraftFromFormData } from "@/lib/live-studio-draft-client";
 import type { LiveStudioDraftPayload } from "@/lib/live-studio-draft";
+import { submittedEvergreenWriteData } from "@/lib/live-studio-evergreen";
+import type { evergreenWriteData } from "@/lib/evergreen-settings";
 import { LIVE_STUDIO_LAST_STEP_INDEX } from "@/lib/live-studio-steps";
 import {
   expectedTemplateTrigger,
@@ -282,7 +284,7 @@ type LiveMutationData = {
   sessionMode: string;
   sessionRegistrationCutoffMinutes: number;
   sessionReplayWindowHours: number | null;
-};
+} & Partial<ReturnType<typeof evergreenWriteData>>;
 
 class LiveLegacyBindingConflict extends Error {}
 
@@ -1026,6 +1028,15 @@ export async function upsertLiveAction(formData: FormData) {
     liveReminderEmail: liveReminderTemplate,
     interactionScriptReady: Boolean(interactionScript),
   });
+  const evergreenData = submittedEvergreenWriteData({
+    liveId: id,
+    evergreen: submittedDraft.evergreen,
+    streamMode: submittedDraft.streamMode,
+    sessionMode: schedule.fields.sessionMode,
+    video,
+    createSuffix: createDraftSuffix,
+    invalidDraftPath: parsedSubmission.invalidDraftPath,
+  });
   let heroImageUrl;
   try {
     heroImageUrl = heroImageAsset?.publicUrl ?? safeExternalUrl(submittedDraft.heroImageUrl || null, "直播主視覺網址");
@@ -1053,6 +1064,7 @@ export async function upsertLiveAction(formData: FormData) {
     streamMode: submittedDraft.streamMode,
     quotaPolicy: quotaPolicy as Prisma.InputJsonValue,
     ...schedule.fields,
+    ...evergreenData,
   };
 
   const reminderReconciliationSnapshot = liveReminderSnapshotAfterUpdate({

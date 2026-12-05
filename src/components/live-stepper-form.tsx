@@ -49,7 +49,15 @@ import {
   type StreamAllocationMemberOption,
   type StreamAllocationPageOption,
 } from "@/components/stream-allocation-editor";
+import {
+  EvergreenReadinessSection,
+  evergreenRequirementCopy,
+  LiveEvergreenField,
+  useLiveEvergreen,
+  type LiveEvergreenFieldOptions,
+} from "@/components/live-evergreen-field";
 import { useLiveStudioDraft } from "@/components/use-live-studio-draft";
+import { EVERGREEN_ERROR_MESSAGES, type EvergreenWizardReadiness, type EvergreenWizardRequirementCode } from "@/lib/evergreen-settings";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { createLivePreview } from "@/lib/live-preview";
 import {
@@ -384,12 +392,16 @@ function ReadinessRecommendations({
 function LiveReviewPanel({
   preview,
   readiness,
+  evergreenReadiness,
   onFix,
+  onFixEvergreen,
   projectId,
 }: {
   preview: ReturnType<typeof buildLivePreview>;
   readiness: ReturnType<typeof getLivePublishReadiness>;
+  evergreenReadiness: EvergreenWizardReadiness;
   onFix: (code: LivePublishRequirementCodeWithReminder) => void;
+  onFixEvergreen: (code: EvergreenWizardRequirementCode) => void;
   /** 由伺服器端 props 傳入；有值代表這場直播掛在某個銷售專案下。 */
   projectId?: string | null;
 }) {
@@ -441,6 +453,8 @@ function LiveReviewPanel({
           </ul>
           <ReadinessRecommendations recommendations={readiness.recommendations} onFix={onFix} />
         </section>
+
+        <EvergreenReadinessSection readiness={evergreenReadiness} onFix={onFixEvergreen} />
 
         {projectId ? (
           <p data-testid="live-project-publish-note" className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm leading-6 text-slate-700">
@@ -720,7 +734,7 @@ function liveFormError(error?: string, invalidFieldLabel?: string) {
     slug_taken: "這個直播網址已被使用，內容沒有發布；草稿已保留。請在「直播網址」欄位換一個再儲存。",
     publish_not_ready: "公開條件尚未完成，系統保留目前草稿且沒有變更公開狀態。請依「發布」步驟的檢查清單補齊後再發布；銷售直播至少需要一項商品，也可以改成內容直播。",
   };
-  const message = error ? messages[error] : undefined;
+  const message = error ? messages[error] ?? (error.startsWith("evergreen_") || error === "invalid_evergreen_settings" ? EVERGREEN_ERROR_MESSAGES[error] : undefined) : undefined;
   return message ? (
     <p id="live-form-error" role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {message}
@@ -737,7 +751,10 @@ function LiveSubmitActions({
   publishReady,
   replayEnabled,
   statusAction,
+  evergreenReady = true,
 }: {
+  /** False while an enabled 常青自動場 still misses a condition; creating then waits. */
+  evergreenReady?: boolean;
   canSubmit: boolean;
   savingBeforeSubmit?: boolean;
   currentStatus: string;
@@ -747,7 +764,7 @@ function LiveSubmitActions({
   statusAction: ReturnType<typeof liveStatusAction>;
 }) {
   const canUnpublish = Boolean(liveId && ["scheduled", "ended"].includes(currentStatus));
-  const saveDisabled = !canSubmit
+  const saveDisabled = !canSubmit || !evergreenReady
     || (requiresLivePublishReadiness(currentStatus, replayEnabled) && !publishReady);
   const actionDisabled = !canSubmit
     || Boolean(statusAction && requiresLivePublishReadiness(statusAction.value, replayEnabled) && !publishReady);
@@ -757,7 +774,7 @@ function LiveSubmitActions({
         {liveId ? "儲存變更" : "建立草稿並預覽"}
       </FormSubmitButton>
       {!liveId ? (
-        <LiveConfirmedSubmitButton key="create-scheduled" savingBeforeSubmit={savingBeforeSubmit} name="status" value="scheduled" disabled={!canSubmit || (requiresLivePublishReadiness("scheduled", replayEnabled) && !publishReady)} confirmMessage="確定要建立並排程這場直播嗎？" confirmLabel="確認建立並排程" pendingChildren="排程中…" pendingMessage="正在建立並排程直播間，請勿重複送出。" className="inline-flex min-h-11 items-center justify-center rounded-md bg-cta px-4 text-sm font-semibold text-white transition-colors hover:bg-cta-dark">
+        <LiveConfirmedSubmitButton key="create-scheduled" savingBeforeSubmit={savingBeforeSubmit} name="status" value="scheduled" disabled={!canSubmit || !evergreenReady || (requiresLivePublishReadiness("scheduled", replayEnabled) && !publishReady)} confirmMessage="確定要建立並排程這場直播嗎？" confirmLabel="確認建立並排程" pendingChildren="排程中…" pendingMessage="正在建立並排程直播間，請勿重複送出。" className="inline-flex min-h-11 items-center justify-center rounded-md bg-cta px-4 text-sm font-semibold text-white transition-colors hover:bg-cta-dark">
           建立並排程
         </LiveConfirmedSubmitButton>
       ) : statusAction ? (
@@ -805,6 +822,8 @@ type LiveStudioContentStepOptions = {
   onReplayEnabledChange: (enabled: boolean) => void;
   onReplayAvailableUntilChange: (value: string) => void;
   onMediaValueChange: () => void;
+  /** 常青自動場 switch; null on an existing Live (its settings live on the edit page). */
+  evergreen: LiveEvergreenFieldOptions | null;
   fixedSessions: {
     mode: "single" | "fixed_sessions";
     latestStartAt: string;
@@ -1119,6 +1138,7 @@ function renderLiveStudioContentStep(input: LiveStudioContentStepOptions) {
           <button type="button" aria-haspopup="dialog" onClick={input.onCreateVideo} className={inlineCreateButtonClass}>上傳影片或貼上影片網址</button>
           <FullEditorLink href="/videos/new" />
         </div>
+        {input.evergreen ? <LiveEvergreenField {...input.evergreen} /> : null}
       </fieldset>
 
       <div className="grid gap-2">
@@ -2002,7 +2022,7 @@ export function LiveStudioStepperForm({
   const [validationMessage, setValidationMessage] = useState("");
   const formRef = useRef<HTMLFormElement>(null);
   const invalidFocusPendingRef = useRef(false);
-  const readinessFocusPendingRef = useRef<LivePublishRequirementCodeWithReminder | null>(null);
+  const readinessFocusPendingRef = useRef<string | null>(null);
   const stepHeadingFocusPendingRef = useRef(false);
   const invalidFieldLabel = useServerInvalidField(formRef, setActiveStepKey, error, invalidField);
   const [selectedVideoId, setSelectedVideoId] = useState(initialValues.videoId);
@@ -2065,11 +2085,12 @@ export function LiveStudioStepperForm({
     notificationRules,
     legacyReminderTemplateId: initialValues.liveReminderTemplateId,
   });
+  const evergreen = useLiveEvergreen({ creating: !liveId, initial: initialValues.evergreen, streamMode, videoId: selectedVideoId, videos: availableVideos, sessionMode });
   const onPublishStep = activeStepKey === "publish";
 
   useEffect(() => {
-    const code = readinessFocusPendingRef.current;
-    if (!code) {
+    const focusSelector = readinessFocusPendingRef.current;
+    if (!focusSelector) {
       // F-118: 手動切換步驟後把焦點移到新步驟的標題，讓鍵盤與螢幕閱讀器知道內容已換。
       if (!stepHeadingFocusPendingRef.current) return;
       stepHeadingFocusPendingRef.current = false;
@@ -2081,7 +2102,7 @@ export function LiveStudioStepperForm({
       }
       return;
     }
-    const target = formRef.current?.querySelector<HTMLElement>(readinessFocusSelector[code]);
+    const target = formRef.current?.querySelector<HTMLElement>(focusSelector);
     if (target) revealCollapsedAncestors(target);
     target?.focus();
     readinessFocusPendingRef.current = null;
@@ -2115,13 +2136,11 @@ export function LiveStudioStepperForm({
     if (accentCopy) setPreviewAccentCopy(accentCopy);
   }
 
-  function fixReadinessRequirement(code: LivePublishRequirementCodeWithReminder) {
-    const step = readinessCopy[code].step;
-    readinessFocusPendingRef.current = code;
-    setValidationMessage("");
-    setActiveStepKey(step);
+  function fixRequirement(step: LiveStudioStepKey, focusSelector: string) {
+    readinessFocusPendingRef.current = focusSelector; setValidationMessage(""); setActiveStepKey(step);
     draft.scheduleSave(liveStudioStepIndex(step));
   }
+  const fixReadinessRequirement = (code: LivePublishRequirementCodeWithReminder) => fixRequirement(readinessCopy[code].step, readinessFocusSelector[code]);
 
   function updateNotificationRules(rules: LiveNotificationRuleDraft[]) {
     setNotificationRules(rules);
@@ -2213,6 +2232,7 @@ export function LiveStudioStepperForm({
             onReplayEnabledChange: (enabled) => { setReplayEnabled(enabled); if (!enabled) setReplayAvailableUntil(""); },
             onReplayAvailableUntilChange: setReplayAvailableUntil,
             onMediaValueChange: () => draft.scheduleSave(),
+            evergreen: evergreen.fieldOptions,
             fixedSessions: {
               mode: sessionMode,
               latestStartAt: latestFixedSessionStart,
@@ -2253,7 +2273,7 @@ export function LiveStudioStepperForm({
           })}
 
           <StepPanel active={onPublishStep} step="publish">
-            <LiveReviewPanel preview={preview} readiness={publishReadiness} onFix={fixReadinessRequirement} projectId={projectId} />
+            <LiveReviewPanel preview={preview} readiness={publishReadiness} evergreenReadiness={evergreen.readiness} onFix={fixReadinessRequirement} onFixEvergreen={(code) => fixRequirement("content", evergreenRequirementCopy[code].focus)} projectId={projectId} />
           </StepPanel>
 
           <div className="flex flex-wrap justify-between gap-3">
@@ -2266,7 +2286,7 @@ export function LiveStudioStepperForm({
               </button>
             ) : (
               <LiveSubmitActions
-                canSubmit={draft.canSubmit}
+                canSubmit={draft.canSubmit} evergreenReady={evergreen.readiness.ready}
                 savingBeforeSubmit={submitFlush.busy}
                 currentStatus={currentStatus}
                 liveId={liveId}

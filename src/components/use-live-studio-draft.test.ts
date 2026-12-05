@@ -212,6 +212,23 @@ describe("LiveStudioDraftSaveQueue", () => {
     expect(queue.matches(firstPayload)).toBe(false);
   });
 
+  it("saves the 常青自動場 schedule with the payload and treats a legacy draft without it as saved", async () => {
+    const legacy = { ...emptyLiveStudioDraft(), title: "舊草稿" };
+    expect(legacy).not.toHaveProperty("evergreen");
+    const withEvergreen = { ...legacy, evergreen: { scheduleMode: "recurring_daily" as const, intervalMinutes: 30 as const, dailyTimes: ["10:00"] } };
+    const save = vi.fn().mockResolvedValue(envelope("draft-eg", 2, withEvergreen));
+    const queue = new LiveStudioDraftSaveQueue({ liveId: "", initialDraft: envelope("draft-eg", 1, legacy), save, onTransition: vi.fn() });
+    // The restored legacy draft is its own saved snapshot: nothing is dirty yet.
+    expect(queue.matches(legacy)).toBe(true);
+    expect(queue.matches(withEvergreen)).toBe(false);
+
+    await queue.flush(withEvergreen);
+
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ draftId: "draft-eg", revision: 1, payload: withEvergreen }));
+    expect(queue.matches(withEvergreen)).toBe(true);
+    expect(queue.currentClaim()).toEqual({ draftId: "draft-eg", revision: 2 });
+  });
+
   it("surfaces the server's slug-taken report from each save and clears it when the address is free again", async () => {
     const takenPayload = { ...emptyLiveStudioDraft(), slug: "taken" };
     const freePayload = { ...emptyLiveStudioDraft(), slug: "free" };
