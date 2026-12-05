@@ -182,6 +182,7 @@ describe("AppShell role navigation", () => {
       "/admin/vendor-features",
       "/admin/merchant-invitations",
       "/admin/account-holds",
+      "/admin/audit-logs",
       "/admin/cloudflare/videos",
       "/mfa/setup",
     ]);

@@ -567,6 +567,15 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 買家客服頁（`/support`，依結帳時的 buyer grant cookie）在凍結期間**保留已付款買家的交付連結**（2026-11-10 owner 決定，原 m5）：買家已付款，要保障其取得內容，所以 `/support` 刻意不加凍結檢查，已付款買家仍能查看訂單、開啟凍結前已開通的交付內容、建立客服案件。這不會讓凍結商家新增銷售或發布：結帳、一頁式網站、報名與直播入口仍依上表關閉；凍結期間才入帳的**數位／課程**付款，entitlement 仍維持 pending，`/support` 顯示「付款確認並開通後」而不給連結，解除凍結後才開通；**服務類**商品沒有 entitlement，凍結期間才付款的買家在 `/support` 仍可看到下單時保存的服務交付說明，這是刻意保留（保障已付款買家，商家恢復後依說明履約）；全額退款照常撤銷該筆訂單的交付內容。回歸測試見 `src/lib/owner-learner-access-policy.db.test.ts`。
 
+### 平台稽核紀錄查詢（WO-D5，2026-12）
+
+`/admin/audit-logs` 只給平台管理員（`requireFinanceAdmin`），並要求 15 分鐘內通過 MFA（`requireRecentMfa`）。讀取模型在 `src/lib/audit-log-search.ts`，顯示端遮蔽在 `src/lib/audit-redaction.ts`，動作白話對照在 `src/lib/audit-action-labels.ts`（未列入的動作顯示原字串）。
+
+- **一定有界**：必須選一個商家或「平台層級紀錄」（`vendorId IS NULL`；`AuditLog.vendor` 是 `onDelete: SetNull`，已刪除商家的紀錄也會出現在這裡），加上台灣時間的日期範圍（預設最近 7 天，最長 90 天）；缺任何一個都不查詢。查詢走 `[vendorId, createdAt]` 索引，以 `(createdAt, id)` 游標分頁，每頁 50 筆。
+- **列表不含敏感值**：只回遮罩後的 IP（IPv4 留前三段、IPv6 留前三組），`actorLabel`／`targetId` 不是單純識別碼時當自由文字遮蔽（Email、手機、市話、身分證字號、長數字、像密碼的長字串），`targetType = Auth`（登入表單輸入的內容）一律顯示「[已遮蔽]」；不讀 `before`／`after`／`userAgent`。
+- **展開詳情**：以同一個商家範圍與日期範圍綁定 id 查詢（他商家或範圍外的 id 回「找不到」）；顯示完整 IP 與 `before`／`after`，但 `before`／`after` 只顯示白名單鍵（id、狀態、時間、金額分、次數、布林等），其他鍵與敏感鍵（email、phone、token、secret、address、LINE user id、ip 開頭等，黑名單優先）一律顯示「[已遮蔽]」，白名單字串再做同樣的自由文字遮蔽；本身是 Email、電話或非一般欄位名的鍵名改成「[鍵名已遮蔽 #n]」，每個物件最多顯示 100 個欄位。
+- **查詢本身也留稽核**：每次查詢寫 `platform_audit_log_searched`（條件與筆數；查單一商家時 `targetType = Vendor`、`targetId` = 商家 id，可用索引反查誰看過某商家；操作者篩選只有單純識別碼會原樣保存，其他值只存第一個字與長度），每次展開寫 `platform_audit_log_detail_viewed`，都在顯示資料前寫入；寫入失敗就不顯示。
+
 ### 學員 portal session 撤銷（F-030）
 
 學員 session 只在當初兌換的 magic-link 列存在時有效，刪除該 vendor＋customer 的列即撤銷。以下流程會撤銷，且每處都綁目前 vendor：
