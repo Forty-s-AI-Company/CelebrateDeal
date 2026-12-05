@@ -57,6 +57,8 @@ import {
   type LiveEvergreenFieldOptions,
 } from "@/components/live-evergreen-field";
 import { useLiveStudioDraft } from "@/components/use-live-studio-draft";
+import { LiveFollowupTrio } from "@/components/live-followup-trio";
+import type { FollowupTrioRuleState } from "@/lib/automation-followup-trio-content";
 import { EVERGREEN_ERROR_MESSAGES, type EvergreenWizardReadiness, type EvergreenWizardRequirementCode } from "@/lib/evergreen-settings";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { createLivePreview } from "@/lib/live-preview";
@@ -865,7 +867,26 @@ type LiveStudioNotificationsStepOptions = {
   notificationRules: LiveNotificationRuleDraft[];
   onNotificationRulesChange: (rules: LiveNotificationRuleDraft[]) => void;
   onCreateTemplate: (trigger: LiveQuickTemplateTrigger, ruleTrigger?: LiveNotificationRuleTrigger) => void;
+  csrfToken: string;
+  /** WO-B5: the vendor's follow-up trio; absent where the page does not load it. */
+  followupTrio?: FollowupTrioRuleState[];
 };
+
+/** WO-B5 (owner review 9.5 #10): the optional rules start collapsed; the summary says how many are set. */
+function CollapsedNotificationRules({ count, children }: { count: number; children: React.ReactNode }) {
+  return (
+    <details data-notification-rules className="group rounded-lg border border-border bg-slate-50">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-4 py-2 text-sm font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 [&::-webkit-details-marker]:hidden">
+        <span className="min-w-0">
+          <span className="block">選配通知規則</span>
+          <span className="block text-xs font-normal text-slate-600">{count > 0 ? `已設定 ${count} 條` : "尚未設定"}</span>
+        </span>
+        <ChevronDown size={18} aria-hidden="true" className="shrink-0 group-open:rotate-180 motion-safe:transition-transform" />
+      </summary>
+      <div className="rounded-b-lg border-t border-border bg-white p-4">{children}</div>
+    </details>
+  );
+}
 
 function StepHeading({ title, description }: { title: string; description: string }) {
   return (
@@ -1309,7 +1330,10 @@ function renderLiveStudioNotificationsStep(input: LiveStudioNotificationsStepOpt
       {/* Legacy single reminder binding: kept unchanged and submitted with the form. */}
       <input type="hidden" name="liveReminderTemplateId" value={input.initialValues.liveReminderTemplateId} readOnly />
       <input type="hidden" name="liveReminderOffsetMinutes" value={input.initialValues.liveReminderOffsetMinutes} readOnly />
-      <NotificationRulesEditor rules={input.notificationRules} templates={input.notificationTemplates} onChange={input.onNotificationRulesChange} onCreateTemplate={input.onCreateTemplate} />
+      {input.followupTrio ? <LiveFollowupTrio csrfToken={input.csrfToken} initialRules={input.followupTrio} /> : null}
+      <CollapsedNotificationRules count={input.notificationRules.length}>
+        <NotificationRulesEditor rules={input.notificationRules} templates={input.notificationTemplates} onChange={input.onNotificationRulesChange} onCreateTemplate={input.onCreateTemplate} />
+      </CollapsedNotificationRules>
       {input.registrationTemplates.length === 0 || input.notificationTemplates.length === 0 ? (
         <p className="rounded-md bg-slate-50 px-4 py-3 text-sm text-slate-600">
           缺少可用 Email 模板時，可以用上方的按鈕直接建立；需要其他觸發條件或進階設定時，
@@ -1983,6 +2007,8 @@ type LiveStepperFormProps = {
   timeZone: string;
   /** Stored 指定場次 of an existing Live, with their registration counts. */
   fixedSessionSummaries?: StoredFixedSessionSummary[];
+  /** WO-B5: the vendor's follow-up trio rules for the 通知 step. */
+  followupTrio?: FollowupTrioRuleState[];
 };
 
 /** The four-step studio for one draft; mount it through `LiveStepperForm`. */
@@ -2004,7 +2030,7 @@ export function LiveStudioStepperForm({
   projectId,
   currentStatus = "draft",
   timeZone,
-  fixedSessionSummaries = [],
+  fixedSessionSummaries = [], followupTrio,
   onDraftSaved,
   onUnsavedChange,
 }: LiveStepperFormProps & {
@@ -2266,10 +2292,10 @@ export function LiveStudioStepperForm({
             registrationTemplates,
             selectedTemplateId,
             onTemplateChange: setSelectedTemplateId,
-            notificationTemplates,
-            notificationRules,
+            notificationTemplates, notificationRules,
             onNotificationRulesChange: updateNotificationRules,
             onCreateTemplate: (trigger, ruleTrigger) => resources.open({ kind: "template", trigger, ruleTrigger }),
+            csrfToken, followupTrio,
           })}
 
           <StepPanel active={onPublishStep} step="publish">

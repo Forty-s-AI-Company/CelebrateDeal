@@ -12,6 +12,7 @@ import {
   signWithRotation,
 } from "@/lib/derived-key-rotation";
 import { automationCustomerKeyHash } from "@/lib/customer-key-hash";
+import { automationConditionStopsOnPurchase } from "@/lib/automation-stop-on-purchase";
 import { createEmailRecipientHash, createEmailUnsubscribeUrl, protectEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { ensureEmailUnsubscribeFooter } from "@/lib/email-delivery-format";
 import { isEmailBlacklistedForVendor } from "@/lib/email-blacklist";
@@ -173,6 +174,17 @@ export function isAutomationConditionRunnableForTrigger(trigger: unknown, condit
  */
 export function isAutomationRuleRunnableForVendor(rule: { trigger: unknown; condition: unknown }, vendor: FeatureGateVendor | null | undefined) {
   return isAutomationTriggerAvailableForVendor(rule.trigger, vendor) && isAutomationConditionRunnableForTrigger(rule.trigger, rule.condition);
+}
+
+/**
+ * WO-B5 review m-1: a stop-on-purchase rule keeps every message in its delayed
+ * steps (its immediate action is only a tag), so without the vendor's
+ * `automation_delayed_steps` grant it would only tag and never send. Such a
+ * rule cannot be switched on then (toggleAutomationRuleAction), and
+ * /settings/automations shows why.
+ */
+export function automationRuleBlockedWithoutDelayedSteps(rule: { condition: unknown }, vendor: FeatureGateVendor | null | undefined) {
+  return automationConditionStopsOnPurchase(rule.condition) && !isFeatureEnabled(vendor, "automation_delayed_steps");
 }
 
 /** The threshold of a `viewer_watch_progress` rule's condition, or null for any other (legacy) condition. */
@@ -399,11 +411,28 @@ const AutomationConditionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("watch_seconds_gte_and_not_purchased"), seconds: z.number().int().min(1).max(86_400) }).strict(),
   // Q-11 viewer_watch_progress: the server-counted watch time reached this
   // whole percent of the session length (src/lib/watch-progress-automation.ts).
-  z.object({ type: z.literal("watch_percent_gte"), percent: z.number().int().min(1).max(100) }).strict(),
+  // WO-B5 `stopOnPurchase`: see automationConditionStopsOnPurchase.
+  z.object({ type: z.literal("watch_percent_gte"), percent: z.number().int().min(1).max(100), stopOnPurchase: z.literal(true).optional() }).strict(),
   // Q-11 webinar_attended_duration_gte: the same server-counted watch time
   // reached this many whole minutes (no session length involved).
-  z.object({ type: z.literal("watch_minutes_gte"), minutes: z.number().int().min(1).max(1_440) }).strict(),
+  z.object({ type: z.literal("watch_minutes_gte"), minutes: z.number().int().min(1).max(1_440), stopOnPurchase: z.literal(true).optional() }).strict(),
 ]);
+
+/**
+ * WO-B5「看過沒買」: a watch rule whose condition carries `stopOnPurchase: true`
+ * never reaches a registrant who bought from this vendor after registering
+ * (the purchase of an e-mail sequence's 「買了就停」, hasSubjectPurchasedSince:
+ * any product of this vendor, and a refunded order still counts, so a stopped
+ * person never resumes). Judged at three points: the watch pass's event
+ * (`hasPurchased`; without a known `false` the condition does not match), the
+ * delayed-step worker before every step (the run stops as `purchased`) and
+ * the send-time check of a queued step e-mail. Only the follow-up trio
+ * (src/lib/automation-followup-trio.ts) writes it, and its immediate action is
+ * a customer tag, so every message such a rule sends is a delayed step and
+ * passes the last two checks. The predicate itself lives in a dependency-free
+ * module (src/lib/automation-stop-on-purchase.ts) for those last two.
+ */
+export { automationConditionStopsOnPurchase };
 
 const AUTOMATION_URL_PLACEHOLDERS = new Set(["{{voucher_url}}", "{{consultation_url}}", "{{webinar_url}}"]);
 
@@ -685,11 +714,13 @@ export function automationConditionMatches(condition: AutomationCondition, event
   if (condition.type === "order_amount_gte") {
     return event.trigger === "payment_paid" && (event.orderAmountCents ?? -1) >= condition.amountCents;
   }
+  // WO-B5: a stop-on-purchase watch condition needs a known "not bought" (fails closed).
+  const notBought = !("stopOnPurchase" in condition) || condition.stopOnPurchase !== true || event.hasPurchased === false;
   if (condition.type === "watch_percent_gte") {
-    return event.trigger === "viewer_watch_progress" && (event.watchPercent ?? -1) >= condition.percent;
+    return event.trigger === "viewer_watch_progress" && (event.watchPercent ?? -1) >= condition.percent && notBought;
   }
   if (condition.type === "watch_minutes_gte") {
-    return event.trigger === "webinar_attended_duration_gte" && (event.watchSecondsTotal ?? -1) >= condition.minutes * 60;
+    return event.trigger === "webinar_attended_duration_gte" && (event.watchSecondsTotal ?? -1) >= condition.minutes * 60 && notBought;
   }
   const isWatchTrigger = isWatchAutomationTrigger(event.trigger);
   if (condition.type === "watch_seconds_gte_and_not_purchased") {
@@ -1504,6 +1535,22 @@ async function recordDeferredDispatch(db: AutomationDb, ruleId: string, event: A
   return "deferred";
 }
 
+/**
+ * A watch event whose rule does not match is left without an execution log
+ * (the pass only picks events past the threshold, so this is a threshold the
+ * event does not reach). WO-B5: a rule held back only by a purchase
+ * (automationConditionStopsOnPurchase) is recorded `skipped` instead, so the
+ * scan does not pick the same event again every round; a purchase never
+ * stops counting, so the rule is over for this event, as the owner decided
+ * for sequences (stopped on any purchase, a refund does not resume).
+ */
+function watchRuleSkippedWithoutLog(condition: AutomationCondition, event: AutomationEvent, matched: boolean) {
+  if (matched || !isWatchAutomationTrigger(event.trigger)) return false;
+  const heldOnlyByPurchase = automationConditionStopsOnPurchase(condition)
+    && automationConditionMatches(condition, { ...event, hasPurchased: false });
+  return !heldOnlyByPurchase;
+}
+
 async function runAutomationEvent(db: AutomationDb, event: AutomationEvent, queuedEmailIds: string[], options: AutomationDispatchOptions) {
   if (isWatchAutomationTrigger(event.trigger) && !event.liveId) {
     return [{ ruleId: "__scope__", status: "missing_live_scope" }];
@@ -1548,7 +1595,7 @@ async function runAutomationEvent(db: AutomationDb, event: AutomationEvent, queu
     }
     const firstStep = storedRule.steps?.[0];
     const matched = automationConditionMatches(rule.condition, event);
-    if (isWatchAutomationTrigger(event.trigger) && !matched) {
+    if (watchRuleSkippedWithoutLog(rule.condition, event, matched)) {
       results.push({ ruleId: rule.id, status: "skipped" });
       continue;
     }

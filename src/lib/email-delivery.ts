@@ -54,6 +54,8 @@ import {
 import { ACTIVE_VENDOR_RELATION, isVendorSuspendedById } from "@/lib/vendor-suspension-state";
 import { ensureEmailUnsubscribeFooter, formatLiveStartAt } from "@/lib/email-delivery-format";
 import {
+  AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE,
+  isAutomationStepEmailStoppedByPurchase,
   isCurrentAutomationStepEmailDelivery,
   isCurrentSequenceEmailDelivery,
   isSequenceEmailStoppedByPurchase,
@@ -1480,7 +1482,7 @@ type ClaimedDelivery = {
   maxAttempts: number;
 };
 
-type DeliverySnapshotDatabase = Pick<Prisma.TransactionClient, "live" | "liveNotificationRule" | "formSubmission" | "blacklist" | "evergreenSessionAssignment" | "delayedStepRun" | "vendor" | "automationExecutionLog" | "automationRule" | "commerceOrder">
+type DeliverySnapshotDatabase = Pick<Prisma.TransactionClient, "live" | "liveNotificationRule" | "formSubmission" | "blacklist" | "evergreenSessionAssignment" | "delayedStepRun" | "vendor" | "automationExecutionLog" | "automationRule" | "commerceOrder" | "$queryRaw">
   & Partial<Pick<Prisma.TransactionClient, "studentPortalAccessToken">>;
 
 export type EmailDeliverySnapshotIdentity = Pick<
@@ -1903,6 +1905,8 @@ export async function dispatchEmailDelivery(deliveryId: string, actorLabel = "jo
   // F-3 PR 2「買了就停」: asked before the general snapshot check (which applies
   // the same rule) so the delivery log can say the recipient bought.
   if (await isSequenceEmailStoppedByPurchase(delivery, db)) return finalizeSuperseded(delivery, SEQUENCE_PURCHASED_SUPERSEDED_CODE);
+  // WO-B5「看過沒買」: the same for a delayed step of a rule that stops on a purchase.
+  if (await isAutomationStepEmailStoppedByPurchase(delivery, db)) return finalizeSuperseded(delivery, AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE);
   if (!(await isCurrentEmailDeliverySnapshot(delivery, new Date()))) {
     return finalizeSuperseded(
       delivery,

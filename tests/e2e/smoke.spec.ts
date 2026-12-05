@@ -5,7 +5,7 @@ import { hashPassword } from "../../src/lib/password";
 import { totpCodeForTimestamp, verifyRecoveryCode, verifyTotpCode } from "../../src/lib/mfa";
 import { createPasswordResetToken } from "../../src/lib/password-reset";
 import { protectProductDeliveryConfig, validateProductDeliveryDraft } from "../../src/lib/product-delivery";
-import { openLiveStudioAdvancedSettings } from "../fixtures/live-studio";
+import { openLiveStudioAdvancedSettings, openLiveStudioNotificationRules } from "../fixtures/live-studio";
 import { createTeamFunnelFixture, TEAM_FUNNEL_TEST_ONLY } from "../fixtures/team-funnel";
 import { navigateAndAssertDirectUrlGuard } from "./helpers/direct-url-guard";
 import { seedBetaAgreementForLogin } from "./helpers/beta-agreement";
@@ -1512,6 +1512,7 @@ test("merchant can create and schedule a prerecorded content webinar from the fo
 
     // 通知
     await page.getByLabel("報名成功 Email").selectOption(seed.registrationTemplateId);
+    await openLiveStudioNotificationRules(page);
     await page.getByRole("button", { name: "套用建議設定", exact: true }).click();
     await expect(page.getByLabel("開播前第 1 則 Email 模板", { exact: true })).toHaveValue(seed.reminderTemplateId);
     await page.getByRole("button", { name: "下一步" }).click();

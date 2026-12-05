@@ -795,6 +795,11 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     const studioForm = control<HTMLFormElement>("form");
     const addBeforeLive = control<HTMLButtonElement>('[data-notification-add="before_live"]');
     expect(addBeforeLive.disabled).toBe(true);
+    // WO-B5: the optional rules sit collapsed, summarized by their count.
+    const rulesDetails = control<HTMLDetailsElement>("details[data-notification-rules]");
+    expect(rulesDetails.open).toBe(false);
+    expect(rulesDetails.contains(addBeforeLive)).toBe(true);
+    expect(rulesDetails.querySelector("summary")?.textContent).toBe("選配通知規則尚未設定");
 
     await act(async () => { button("建立報名成功 Email").click(); });
     expect(dialog()?.getAttribute("aria-labelledby")).toBeTruthy();
@@ -818,10 +823,15 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     expect(dialog()).toBeNull();
     expect(addBeforeLive.disabled).toBe(false);
     expect(document.activeElement).toBe(addBeforeLive);
+    // Focus moved into the collapsed rules, so they open around it.
+    expect(rulesDetails.open).toBe(true);
     expect(control<HTMLButtonElement>('[data-notification-add="during_live"]').disabled).toBe(false);
     expect(control<HTMLButtonElement>('[data-notification-add="post_live_followup"]').disabled).toBe(true);
     expect(container.querySelector("[data-live-resource-status]")?.textContent).toContain("現在可以新增通知規則");
     expect(mocks.upsertLiveAction).not.toHaveBeenCalled();
+
+    await act(async () => { addBeforeLive.click(); });
+    expect(rulesDetails.querySelector("summary")?.textContent).toBe("選配通知規則已設定 1 條");
   });
 
   it("leaves focus on the new select when an earlier commit's effects flush before the drawer closes", async () => {
@@ -1237,5 +1247,39 @@ describe("LiveStepperForm 常青自動場", () => {
       await settle();
       expect(createButton().disabled).toBe(false);
     });
+  });
+});
+
+describe("追單三件套 in the 通知 step (WO-B5)", () => {
+  const trio = (["no_show", "watched_not_bought", "purchased"] as const)
+    .map((kind) => ({ kind, status: "not_created" as const, available: true, missingFeatures: [] }));
+
+  it("renders above the collapsed rules only when the page passes the vendor's state", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} />); });
+    expect(container.querySelector("[data-followup-trio]")).toBeNull();
+
+    await act(async () => { root.render(<LiveStepperForm {...resources} followupTrio={trio} />); });
+    const section = control("[data-followup-trio]");
+    expect(control('[data-step-key="notifications"]').contains(section)).toBe(true);
+    const rules = control<HTMLDetailsElement>("details[data-notification-rules]");
+    expect(section.compareDocumentPosition(rules) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rules.open).toBe(false);
+  });
+
+  it("keeps its e-mail texts out of the draft and the live submit", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} followupTrio={trio} />); });
+    await settle();
+    mocks.saveLiveStudioDraft.mockClear();
+    const studioForm = control<HTMLFormElement>("form");
+    const before = Array.from(new FormData(studioForm).keys());
+    const subject = control<HTMLInputElement>("[data-followup-trio] input");
+    await type(subject, "改過的主旨");
+    await act(async () => { subject.dispatchEvent(new Event("change", { bubbles: true })); });
+    // Past the draft's 700 ms debounce (use-live-studio-draft.ts), so a scheduled save would have run.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 800)); });
+    await settle();
+    expect(subject.value).toBe("改過的主旨");
+    expect(Array.from(new FormData(studioForm).keys())).toEqual(before);
+    expect(mocks.saveLiveStudioDraft).not.toHaveBeenCalled();
   });
 });

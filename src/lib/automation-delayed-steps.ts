@@ -38,6 +38,7 @@ import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/
 import { dataEncryptionKeyringSummary, LEGACY_DATA_KEY_ID, sensitiveEnvelopeKeyId } from "@/lib/sensitive-data";
 import { isRuleWriteBusy } from "@/lib/serializable-retry";
 import {
+  automationRunStoppedByPurchase,
   cancelLeasedRun,
   DELAYED_STEP_LEASE_MS,
   DELAYED_STEP_STALE_AFTER_MS,
@@ -438,6 +439,7 @@ export async function processClaimedAutomationRun(
     select: {
       id: true,
       trigger: true,
+      condition: true,
       isActive: true,
       steps: {
         where: { vendorId: lease.vendorId, isActive: true, delayMinutes: { gt: lease.cursorDelayMinutes } },
@@ -465,6 +467,9 @@ export async function processClaimedAutomationRun(
   // vendors): the run waits, unclaimed, until the vendor is resumed.
   if (subject === VENDOR_SUSPENDED) return releaseLease(db, lease, "rescheduled");
   if (!subject) return cancelLeasedRun(db, lease, "subject_gone");
+  // WO-B5「看過沒買」: a rule that stops on a purchase stops this run for
+  // good once the registrant bought (before any step, also a later one).
+  if (await automationRunStoppedByPurchase(db, lease.vendorId, rule.condition, run)) return cancelLeasedRun(db, lease, "purchased");
 
   const settle = { anchorAt: run.anchorAt, ruleId: rule.id };
   const [step] = rule.steps;
