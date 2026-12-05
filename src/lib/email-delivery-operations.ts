@@ -27,7 +27,12 @@ export type EmailDeliveryStatusFilter =
   | "failed"
   | "exhausted"
   | "suppressed"
-  | "superseded";
+  | "superseded"
+  // WO-D4: reported by the e-mail provider after the message was sent.
+  | "delivered"
+  | "delivery_delayed"
+  | "bounced"
+  | "complained";
 
 export type EmailDeliveryTriggerFilter =
   | "ALL"
@@ -83,6 +88,7 @@ const DELIVERY_ID_PATTERN = /^[A-Za-z0-9_-]{1,160}$/u;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 const STATUS_FILTERS = new Set<EmailDeliveryStatusFilter>([
   "ALL", "ATTENTION", "queued", "sending", "sent", "failed", "exhausted", "suppressed", "superseded",
+  "delivered", "delivery_delayed", "bounced", "complained",
 ]);
 const TRIGGER_FILTERS = new Set<EmailDeliveryTriggerFilter>([
   "ALL", "registration_confirmed", "form_submission_verification", "live_reminder", "post_live_followup", "sequence_email", "automation_step",
@@ -225,6 +231,9 @@ export type RequeueEmailDeliveryResult =
   | { status: "missing" | "ineligible" | "stale" | "conflict" };
 
 export function canManuallyRequeueEmailDelivery(status: string, lastErrorCode: string | null) {
+  // WO-D4: only failed and exhausted rows qualify. Sent rows and the provider
+  // outcomes after them (delivered, delivery_delayed, bounced, complained)
+  // reached the provider and are never sent again from here.
   // WO-B10 review R-m2: mail the daily limit deferred already has its send
   // time; requeueing it would either be deferred again or, measured from its
   // creation, be replaced as too old. The log shows when it will go out.

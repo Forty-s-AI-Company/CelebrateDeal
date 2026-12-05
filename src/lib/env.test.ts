@@ -28,6 +28,8 @@ function configuredEnv(): NodeJS.ProcessEnv {
     [streamLockNewUploads]: "true",
     [envKey("PAYMENT", "PROVIDER")]: "demo",
     [envKey("RESEND", "API", "KEY")]: "test-resend-value",
+    // WO-D4: synthetic Svix-format key built at run time (no key-shaped literal).
+    [envKey("RESEND", "WEBHOOK", "SECRET")]: `${["wh", "sec"].join("")}_${Buffer.alloc(24, 7).toString("base64")}`,
     [envKey("EMAIL", "FROM")]: "noreply@app.test",
     [envKey("SMOKE", "TEST", "EMAIL")]: "smoke@qa.test",
     [envKey("SENTRY", "DSN")]: "https://public@sentry.test/1",
@@ -979,5 +981,44 @@ describe("CSP_ENFORCE preflight (F-156)", () => {
       expect(report.ok).toBe(false);
       expect(check(report, "CSP_ENFORCE", "fail")?.message).toContain("true 或 false");
     }
+  });
+});
+
+describe("RESEND_WEBHOOK_SECRET preflight (WO-D4)", () => {
+  const key = envKey("RESEND", "WEBHOOK", "SECRET");
+  const prefix = ["wh", "sec"].join("");
+
+  it("passes a Resend signing key and never echoes it", () => {
+    const env = configuredEnv();
+    const report = getEnvCheckReport({ ...env, VERCEL_ENV: "production" });
+    expect(check(report, key, "pass")?.message).toContain("退信與投訴");
+    expect(JSON.stringify(report)).not.toContain(env[key]!.slice(prefix.length + 1));
+  });
+
+  it("fails the production deployment when unset", () => {
+    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", [key]: undefined } as NodeJS.ProcessEnv);
+    expect(report.ok).toBe(false);
+    expect(check(report, key, "fail")?.message).toContain("未設定 RESEND_WEBHOOK_SECRET");
+  });
+
+  it.each([
+    ["Preview", { VERCEL_ENV: "preview" }],
+    ["local", {}],
+  ])("only warns when unset outside production (%s)", (_label, overrides) => {
+    const report = getEnvCheckReport({ ...configuredEnv(), ...overrides, [key]: "  " } as NodeJS.ProcessEnv);
+    expect(check(report, key, "warning")?.message).toContain("未設定 RESEND_WEBHOOK_SECRET");
+    expect(report.checks.filter((item) => item.key === key && item.status === "fail")).toHaveLength(0);
+  });
+
+  it.each([
+    ["no prefix", Buffer.alloc(24, 7).toString("base64")],
+    ["not base64", `${prefix}_not base64!`],
+    ["too short", `${prefix}_${Buffer.alloc(8, 7).toString("base64")}`],
+  ])("fails a malformed value everywhere (%s)", (_label, value) => {
+    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "preview", [key]: value });
+    expect(report.ok).toBe(false);
+    const failure = check(report, key, "fail");
+    expect(failure?.message).toContain("格式不正確");
+    expect(failure?.message).not.toContain(value);
   });
 });

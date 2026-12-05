@@ -125,7 +125,7 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   emailSent: {
     name: "Email 寄送成功",
     definition: "系統已成功寄出的信件封數。",
-    caveat: "寄出不代表對方有收到或打開。",
+    caveat: "寄出不代表對方有收到或打開；之後被退信或被回報為垃圾信的信件也算在內，可到「寄送管理」查看每封的送達狀況。",
   },
   emailFailed: {
     name: "Email 寄送失敗",

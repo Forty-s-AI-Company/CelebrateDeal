@@ -5,6 +5,12 @@ import {
   isDailyLimitDeferredCode,
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
+import {
+  EMAIL_PROVIDER_BOUNCED_PERMANENT_CODE,
+  EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE,
+  EMAIL_PROVIDER_COMPLAINED_CODE,
+  EMAIL_PROVIDER_DELIVERY_DELAYED_CODE,
+} from "@/lib/email-delivery-status";
 
 /**
  * WO-B10: `EmailDelivery.lastErrorCode` in words a merchant understands. The
@@ -51,6 +57,14 @@ const REASONS: Readonly<Record<string, Reason>> = {
   // B5 (#781) writes it when a delayed automation step stops on purchase; same wording as B5.
   automation_recipient_purchased: neutral("收件者報名後已在你這裡買了商品，這條自動化規則設定了「購買即停止」，所以這封和之後的延遲步驟都不會寄送。"),
   automation_step_superseded: neutral("這封自動化延遲信不會寄送：排隊太久（建立超過 6 小時未寄出），或自動化延遲步驟功能已關閉。"),
+  // WO-D4: reported by the e-mail provider after the message was sent.
+  [EMAIL_PROVIDER_DELIVERY_DELAYED_CODE]: { text: "收件端暫時沒有接收這封信，寄信服務會繼續嘗試送達，不需要處理。", tone: "info" },
+  [EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE]: {
+    text: "這封信被退回，可能是收件信箱已滿或暫時無法收信。這個地址之後的信仍會照常寄出。",
+    tone: "warning",
+  },
+  [EMAIL_PROVIDER_BOUNCED_PERMANENT_CODE]: error("這封信被退回：收件地址不存在或無法收信。之後不會再寄到這個地址。"),
+  [EMAIL_PROVIDER_COMPLAINED_CODE]: error("收件者把這封信回報為垃圾信。之後不會再寄到這個地址。"),
   [EMAIL_DAILY_LIMIT_SKIPPED_CODE]: {
     text: "因每日上限未寄出：今天的寄信量已達上限，這封提醒過了時間就沒有意義，所以不會補寄。",
     tone: "warning",

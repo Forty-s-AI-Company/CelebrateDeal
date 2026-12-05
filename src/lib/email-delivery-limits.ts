@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { AUTOMATION_EMAIL_TRIGGER, DELAYED_STEP_EMAIL_TRIGGERS } from "@/lib/automation-email-trigger";
+import { EMAIL_DELIVERY_SENT_STATUSES } from "@/lib/email-delivery-status";
 
 /**
  * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
@@ -237,7 +238,8 @@ export function dailyUsageWhere(vendorId: string, now: Date): Prisma.EmailDelive
   return {
     vendorId,
     OR: [
-      { status: "sent", sentAt: { gte: day.start, lt: day.end } },
+      // WO-D4: rows the provider webhook later moved on (delivered, bounced, ...) still count.
+      { status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] }, sentAt: { gte: day.start, lt: day.end } },
       { status: "sending" },
     ],
   };

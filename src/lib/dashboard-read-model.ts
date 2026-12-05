@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
+import { EMAIL_DELIVERY_SENT_STATUSES } from "@/lib/email-delivery-status";
 import { realViewerMessageWhere, scheduledMessageEventWhere } from "@/lib/live-chat-analytics";
 
 type DashboardDb = PrismaClient;
@@ -163,10 +164,11 @@ export async function readDashboardEmailCounts(
       _count: { _all: true },
     });
     // 「失敗」含重試用盡（exhausted），與單場直播報表口徑一致。
-    return { sent: countRows(rows, "sent"), failed: countRows(rows, "failed") + countRows(rows, "exhausted") };
+    // WO-D4: 「已寄出」含寄信服務之後回報的送達、延遲、退信與投訴。
+    return { sent: EMAIL_DELIVERY_SENT_STATUSES.reduce((sum, status) => sum + countRows(rows, status), 0), failed: countRows(rows, "failed") + countRows(rows, "exhausted") };
   }
 
-  const sent = await db.emailDelivery.count({ where: { vendorId, status: "sent", createdAt: { gte: createdAt } } });
+  const sent = await db.emailDelivery.count({ where: { vendorId, status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] }, createdAt: { gte: createdAt } } });
   const failed = await db.emailDelivery.count({ where: { vendorId, status: { in: ["failed", "exhausted"] }, createdAt: { gte: createdAt } } });
   return { sent, failed };
 }

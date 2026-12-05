@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
+import { EMAIL_DELIVERY_SENT_STATUSES, isEmailDeliverySentStatus } from "@/lib/email-delivery-status";
 import { sendTransactionalEmail, TransactionalEmailError } from "@/lib/email";
 import { richTextToEmailHtml, richTextToPlainText } from "@/lib/rich-text";
 import {
@@ -578,7 +579,8 @@ export async function ensurePostLiveFollowupDelivery(
     sourceFormSubmissionId: input.formSubmissionId,
     trigger: "post_live_followup",
     idempotencyKey: { startsWith: idempotencyPrefix },
-    status: { in: ["sent", "sending"] },
+    // WO-D4: a provider outcome (delivered, bounced, ...) also means it was sent.
+    status: { in: [...EMAIL_DELIVERY_SENT_STATUSES, "sending"] },
   };
   const supersedeOlder: Prisma.EmailDeliveryUpdateManyArgs = {
     where: {
@@ -622,7 +624,7 @@ export async function ensurePostLiveFollowupDelivery(
       });
     }, { isolationLevel: "Serializable" });
     return {
-      status: delivery.status === "sent"
+      status: isEmailDeliverySentStatus(delivery.status)
         ? "already_sent" as const
         : delivery.status === "suppressed" ? "suppressed" as const : "queued" as const,
       deliveryId: delivery.id,
