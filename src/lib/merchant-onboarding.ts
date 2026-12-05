@@ -196,12 +196,40 @@ export type OnboardingChecklist = {
 };
 
 /**
+ * Project publish tasks that a merchant-level step already lists: product,
+ * registration form and live. Explicit task keys, never text matching; a task
+ * not listed here always stays in the project step.
+ */
+export const PROJECT_TASK_COVERED_BY_MERCHANT_STEP: Readonly<Record<string, MerchantOnboardingStep["key"]>> = {
+  project_product: "catalog",
+  project_funnel: "journey",
+  project_live: "launch",
+};
+
+/**
+ * Whether the project step would repeat a job a merchant step already shows.
+ * It does while that merchant step is still open (it names the same work) and
+ * once the project task itself is done. The one case kept is a merchant step
+ * that is done while this project's own task is not: the merchant has a
+ * product, form or live, but the project does not, and the publish gate blocks
+ * on it. Hiding that would leave the blocker unexplained.
+ */
+function isRepeatedByMerchantStep(task: { key: string; status: string }, merchantSteps: readonly MerchantOnboardingStep[]) {
+  if (!Object.hasOwn(PROJECT_TASK_COVERED_BY_MERCHANT_STEP, task.key)) return false;
+  const covering = merchantSteps.find((item) => item.key === PROJECT_TASK_COVERED_BY_MERCHANT_STEP[task.key]);
+  return !covering?.done || task.status === "completed";
+}
+
+/**
  * The selected project's publish tasks as one step. They come from the same
  * gate as `publishSalesProjectAction`; `project_created` is always true once
- * the project exists, so it is not repeated.
+ * the project exists, and tasks a merchant step already lists are not repeated
+ * (see `isRepeatedByMerchantStep`).
  */
-function projectStep(project: OnboardingChecklistProject): MerchantOnboardingStep {
-  const tasks = project.progress.tasks.filter((task) => task.key !== "project_created" && (project.cardBindingRequired || !isPaymentOnboardingTask(task.key)));
+function projectStep(project: OnboardingChecklistProject, merchantSteps: readonly MerchantOnboardingStep[]): MerchantOnboardingStep {
+  const tasks = project.progress.tasks.filter((task) => task.key !== "project_created"
+    && !isRepeatedByMerchantStep(task, merchantSteps)
+    && (project.cardBindingRequired || !isPaymentOnboardingTask(task.key)));
   const requirements: MerchantOnboardingRequirement[] = tasks.map((task) => ({
     label: task.title,
     done: task.status === "completed",
@@ -232,13 +260,23 @@ export function buildOnboardingChecklist(merchant: MerchantOnboardingProgress, p
   const merchantSteps = project?.primaryFlow === "consultation"
     ? merchant.steps.map((item) => item.key === "launch" ? notApplicable(item, "諮詢專案不適用", "諮詢專案透過預約成交，不需要可販售直播。之後也想辦直播時，再到直播精靈建立即可。") : item)
     : merchant.steps;
-  const steps = project ? [...merchantSteps, projectStep(project)] : merchantSteps;
+  const steps = project ? [...merchantSteps, projectStep(project, merchantSteps)] : merchantSteps;
   return {
     steps,
     ...summarizeSteps(steps),
     trackingConfigured: merchant.trackingConfigured,
     project: project ? { id: project.id, name: project.name } : null,
   };
+}
+
+/**
+ * The number shown for each step: its position among the applicable steps, or
+ * null for a step that does not apply. "x / total" counts the non-null
+ * entries, so the numbered list and the total always agree.
+ */
+export function onboardingStepNumbers(steps: readonly Pick<MerchantOnboardingStep, "notApplicable">[]): Array<number | null> {
+  let next = 0;
+  return steps.map((item) => item.notApplicable ? null : ++next);
 }
 
 /** One row of the sidebar panel and dashboard card; a projection of an applicable `OnboardingChecklist` step. */
