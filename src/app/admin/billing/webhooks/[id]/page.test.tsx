@@ -5,6 +5,9 @@ const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
   findUnique: vi.fn(),
   auditFindMany: vi.fn(),
+  paymentFindFirst: vi.fn(),
+  webhookFindMany: vi.fn(),
+  refundGroupBy: vi.fn(),
   reconcileWebhookEvent: vi.fn(),
   redactSensitivePayload: vi.fn((value: unknown) => value),
   notFound: vi.fn(() => { throw new Error("not-found"); }),
@@ -14,8 +17,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    webhookEvent: { findUnique: mocks.findUnique },
+    webhookEvent: { findUnique: mocks.findUnique, findMany: mocks.webhookFindMany },
+    refundRecord: { groupBy: mocks.refundGroupBy },
     auditLog: { findMany: mocks.auditFindMany },
+    paymentTransaction: { findFirst: mocks.paymentFindFirst },
   }),
 }));
 vi.mock("@/lib/reconciliation", () => ({ reconcileWebhookEvent: mocks.reconcileWebhookEvent }));
@@ -23,6 +28,7 @@ vi.mock("@/lib/redaction", () => ({ redactSensitivePayload: mocks.redactSensitiv
 vi.mock("@/app/actions/admin-billing-actions", () => ({ retryWebhookEventAction: mocks.retryWebhookEventAction }));
 vi.mock("@/app/actions/webhook-reconciliation-actions", () => ({ closeManualReconciliationAction: vi.fn() }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
+vi.mock("@/app/actions", () => ({ refundPaymentTransactionAction: vi.fn() }));
 vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
 
 import AdminBillingWebhookDetailPage from "./page";
@@ -203,5 +209,116 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(mocks.notFound).toHaveBeenCalledOnce();
     expect(mocks.auditFindMany).not.toHaveBeenCalled();
     expect(mocks.reconcileWebhookEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("/admin/billing/webhooks/[id] oversold refund work item (A7 PR ③)", () => {
+  const oversoldEvent = {
+    ...event,
+    id: "webhook-oversold",
+    vendorId: "vendor-a",
+    eventId: "manual:oversold:payment-1",
+    status: "needs_manual_reconciliation",
+    errorMessage: "Manual reconciliation required: oversold_after_expiry",
+    payload: { reconciliation: { reason: "oversold_after_expiry", matchedTransaction: "payment-1", orderNumber: "CD-OVERSOLD-1" } },
+  };
+  const payment = {
+    id: "payment-1", vendorId: "vendor-a", status: "paid", orderNumber: "CD-OVERSOLD-1", providerName: "payuni", currency: "TWD",
+    grossAmountCents: 120000, refundedAmountCents: 0, gatewayFeeCents: 3383, platformFeeCents: 1200, _count: { refunds: 0 },
+  };
+
+  async function render(query: Record<string, string> = {}) {
+    return renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: "webhook-oversold" }),
+      searchParams: Promise.resolve(query),
+    }));
+  }
+
+  beforeEach(() => {
+    mocks.findUnique.mockResolvedValue(oversoldEvent);
+    mocks.paymentFindFirst.mockResolvedValue(payment);
+    mocks.webhookFindMany.mockResolvedValue([{ eventId: "manual:oversold:payment-1" }]);
+    mocks.refundGroupBy.mockResolvedValue([]);
+  });
+
+  it("reads the named payment bound to the event's vendor and offers the refund with a return to this page", async () => {
+    const html = await render();
+    expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: { id: "payment-1", vendorId: "vendor-a" },
+    }));
+    expect(JSON.stringify(mocks.paymentFindFirst.mock.calls[0][0].select)).not.toContain("metadata");
+    expect(html).toContain("付款後商品已售完：待退款");
+    expect(html).toContain("在本系統完成全額退款後，這筆事件會自動結案");
+    expect(html).toMatch(/<a[^>]*href="\/admin\/billing\/refunds\?q=CD-OVERSOLD-1"[^>]*>前往退款 →<\/a>/u);
+    expect(html).toContain('data-testid="billing-refund-payment-1"');
+    expect(html).toContain('name="returnTo" value="/admin/billing/webhooks/webhook-oversold"');
+    expect(html).toMatch(/<input[^>]*name="refundAmount"[^>]*value="1200"/u);
+    // Review M-1: both remaining fees go back to the merchant as well.
+    expect(html).toMatch(/<input[^>]*name="gatewayFeeRefund"[^>]*value="33.83"/u);
+    expect(html).toMatch(/<input[^>]*name="platformFeeRefund"[^>]*value="12"/u);
+    expect(html).toContain("已預填全額退款，金流費與平台費也全數退回商家");
+    expect(mocks.webhookFindMany).toHaveBeenCalledWith({
+      where: { status: "needs_manual_reconciliation", OR: [{ vendorId: "vendor-a", eventId: { in: ["manual:oversold:payment-1"] } }] },
+      select: { eventId: true },
+    });
+    expect(html).toContain("NT$1,200");
+  });
+
+  it("offers only the close reasons that fit a verified collection", async () => {
+    const html = await render();
+    expect(html).toContain('value="refunded_at_provider"');
+    expect(html).toContain('value="other"');
+    expect(html).not.toContain('value="provider_not_collected"');
+    expect(html).not.toContain('value="duplicate_or_test"');
+  });
+
+  it("does not offer a second refund while one is pending, or once the work item is closed", async () => {
+    mocks.paymentFindFirst.mockResolvedValue({ ...payment, _count: { refunds: 1 } });
+    const pending = await render();
+    expect(pending).not.toContain('data-testid="billing-refund-payment-1"');
+    expect(pending).toContain('href="/admin/billing/refund-reconciliation/payment-1"');
+
+    mocks.paymentFindFirst.mockResolvedValue({ ...payment, status: "refunded", refundedAmountCents: 120000 });
+    mocks.findUnique.mockResolvedValue({ ...oversoldEvent, status: "manual_reconciliation_resolved" });
+    const closed = await render();
+    expect(closed).toContain("付款後商品已售完（已結案）");
+    expect(closed).not.toContain("付款後商品已售完：待退款");
+    expect(closed).not.toContain('data-testid="billing-refund-payment-1"');
+    expect(closed).not.toContain("待人工對帳：結案");
+  });
+
+  it("never reads a payment for an event without a vendor, and says it found none", async () => {
+    mocks.findUnique.mockResolvedValue({ ...oversoldEvent, vendorId: null });
+    const html = await render();
+    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
+    expect(html).toContain("找不到這筆事件對應的交易");
+    expect(html).toContain('href="/admin/billing/refunds"');
+    expect(html).not.toContain('name="returnTo"');
+  });
+
+  it("shows a payment of another vendor as not found (the query is vendor-bound)", async () => {
+    mocks.paymentFindFirst.mockResolvedValue(null);
+    const html = await render();
+    expect(html).toContain("找不到這筆事件對應的交易");
+    expect(html).not.toContain("CD-OVERSOLD-1</dd>");
+  });
+
+  it("shows only known refund outcomes the refund action returns with", async () => {
+    expect(await render({ result: "refunded" })).toContain('data-testid="webhook-refund-completed"');
+    expect(await render({ error: "refund_reconciliation_required" })).toContain("請使用該交易的退款終態對帳");
+    for (const error of ["toString", "__proto__", "<b>x</b>"]) {
+      const html = await render({ error, result: "nope" });
+      expect(html).not.toContain('data-testid="webhook-refund-error"');
+      expect(html).not.toContain('data-testid="webhook-refund-completed"');
+      expect(html).not.toContain("<b>x</b>");
+    }
+  });
+
+  it("leaves other reconciliation events without the oversold block or a payment read", async () => {
+    mocks.findUnique.mockResolvedValue({ ...event, status: "needs_manual_reconciliation", vendorId: "vendor-a", eventId: "manual:CD-1:1:none", payload: { reconciliation: { reason: "signature_mismatch", matchedTransaction: "payment-1" } } });
+    const html = await render();
+    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
+    expect(html).not.toContain("付款後商品已售完：待退款");
+    expect(html).toContain('value="provider_not_collected"');
   });
 });

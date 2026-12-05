@@ -20,6 +20,8 @@ import {
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { openOversoldReconciliationWhere } from "@/lib/payment-webhook-manual-reconciliation";
+import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 
 const STATUS_LABELS: Record<string, string> = {
   paid: "已付款",
@@ -57,7 +59,7 @@ const LOCAL_ERROR_MESSAGES: Record<string, string> = {
   refund_provider_unsupported: "這筆交易的付款方式在目前環境不能退款，系統沒有建立任何退款。",
 };
 
-function RefundAction({ transaction, returnTo }: { transaction: RefundSearchItem; returnTo: string }) {
+function RefundAction({ transaction, returnTo, defaults }: { transaction: RefundSearchItem; returnTo: string; defaults?: RefundFormDefaults }) {
   const hasPendingRefund = transaction._count.refunds > 0;
   if (hasPendingRefund) {
     return (
@@ -71,7 +73,18 @@ function RefundAction({ transaction, returnTo }: { transaction: RefundSearchItem
   }
   const canRefund = (transaction.status === "paid" || transaction.status === "partially_refunded")
     && transaction.refundedAmountCents < transaction.grossAmountCents;
-  if (canRefund) return <RefundTransactionForm transactionId={transaction.id} returnTo={returnTo} />;
+  if (canRefund) {
+    return (
+      <div>
+        {defaults ? (
+          <p data-testid={`refund-search-oversold-${transaction.id}`} className="rounded-md bg-red-50 px-3 py-2 text-xs font-medium text-red-900">
+            付款後商品已售完：已預填全額退款，金流費與平台費也全數退回商家。
+          </p>
+        ) : null}
+        <RefundTransactionForm transactionId={transaction.id} returnTo={returnTo} defaults={defaults} />
+      </div>
+    );
+  }
   return (
     <p data-testid={`refund-search-state-${transaction.id}`} className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
       此交易目前不可建立新退款。
@@ -144,6 +157,11 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
   const pending = await listPendingRefunds(db, filters.pendingPage);
   const vendors = await listVendorOptions(db);
   const results = await searchRefundableTransactions(db, filters);
+  // A7: refund work items of payments collected after the stock sold out live
+  // on the A8 queue (not in the pending refunds below, which were sent to the provider).
+  const oversoldCount = await db.webhookEvent.count({ where: openOversoldReconciliationWhere() });
+  // A7 review m-1: results with an open oversold work item get the same full pre-fill as the A8 page.
+  const oversoldDefaults = await loadOversoldRefundDefaults(db, results.items);
 
   return (
     <>
@@ -152,6 +170,17 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
         description="以訂單編號、金流交易編號或客服案件編號找出任何日期的交易；上方列出所有尚未確認結果的退款。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
+      {oversoldCount > 0 ? (
+        <p className="mb-6">
+          <Link
+            href="/admin/billing/webhooks?filter=oversold"
+            data-testid="oversold-refund-work-link"
+            className="inline-flex min-h-11 items-center rounded-md border border-red-200 bg-red-50 px-4 text-sm font-semibold text-red-800 hover:bg-red-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+          >
+            超賣待退款 {oversoldCount} 筆 →
+          </Link>
+        </p>
+      ) : null}
       <RefundResultNotice />
       {localError ? <p role="alert" data-testid="refund-search-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{localError}</p> : null}
 
@@ -233,7 +262,7 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
                       ) : null}
                     </dl>
                   </div>
-                  <RefundAction transaction={transaction} returnTo={refundSearchHref({ ...filters, page: results.page })} />
+                  <RefundAction transaction={transaction} returnTo={refundSearchHref({ ...filters, page: results.page })} defaults={oversoldDefaults.get(transaction.id)} />
                 </li>
               ))}
             </ul>

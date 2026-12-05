@@ -5,6 +5,7 @@ import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
 import { getDb } from "@/lib/db";
+import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
 import { formatDateTime, formatTwd } from "@/lib/format";
 import { realViewerMessageWhere, scheduledMessageEventWhere } from "@/lib/live-chat-analytics";
@@ -20,6 +21,15 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+/**
+ * A7: a paid transaction counts as a sale only when its order was fulfilled.
+ * A payment collected after the stock sold out stays `paid` on the transaction
+ * while its order stays expired/payment_failed and is refunded by the platform.
+ */
+function fulfilledLiveOrder(vendorId: string) {
+  return { is: { vendorId, status: { in: ["paid", "partially_refunded"] as CommerceOrderStatus[] } } };
 }
 
 async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[]) {
@@ -66,7 +76,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
       },
     }),
@@ -156,7 +166,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
         ...(live.endedAt ? { occurredAt: { lt: live.endedAt } } : {}),
       },
@@ -167,7 +177,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
         occurredAt: { gte: live.endedAt },
       },
@@ -283,7 +293,7 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
         <Card><p className="text-sm text-slate-500">真實觀眾留言</p><p className="mt-2 text-3xl font-semibold">{realViewerMessageCount}</p><p className="mt-1 text-xs text-slate-500">只計已驗證觀眾可見留言</p></Card>
         <Card><p className="text-sm text-slate-500">直播來源訂單（含待付款、已付款、失敗）</p><p className="mt-2 text-3xl font-semibold">{liveOrderCount}</p><p className="mt-1 text-xs text-slate-500">只計直播來源已驗證報名</p></Card>
         <Card><p className="text-sm text-slate-500">直播來源已付款訂單</p><p className="mt-2 text-3xl font-semibold">{livePaidOrderCount}</p></Card>
-        <Card><p className="text-sm text-slate-500">直播來源未付款訂單</p><p className="mt-2 text-3xl font-semibold">{Math.max(liveOrderCount - livePaidOrderCount, 0)}</p><p className="mt-1 text-xs text-slate-500">待付款、失敗或取消</p></Card>
+        <Card><p className="text-sm text-slate-500">直播來源未付款訂單</p><p className="mt-2 text-3xl font-semibold">{Math.max(liveOrderCount - livePaidOrderCount, 0)}</p><p className="mt-1 text-xs text-slate-500">未成交（待付款、失敗、取消或售完退款）</p></Card>
         <Card><p className="text-sm text-slate-500">Email 成功</p><p className="mt-2 text-3xl font-semibold">{emailSentCount}</p></Card>
         <Card><p className="text-sm text-slate-500">Email 失敗</p><p className="mt-2 text-3xl font-semibold">{emailFailedCount}</p><p className="mt-1 text-xs text-slate-500">含重試耗盡</p></Card>
         <Card><p className="text-sm text-slate-500">排程留言腳本</p><p className="mt-2 text-3xl font-semibold">{scheduledMessageCount}</p><p className="mt-1 text-xs text-slate-500">設定數，不列入轉換率</p></Card>
@@ -352,7 +362,7 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
       <section className="mt-6" aria-labelledby="affiliate-attribution-title">
         <Card>
           <h2 id="affiliate-attribution-title" className="text-lg font-semibold text-slate-950">聯盟來源</h2>
-          <p className="mt-1 text-sm text-slate-500">只統計本場直播、目前商家的點擊、報名與伺服器歸因訂單。</p>
+          <p className="mt-1 text-sm text-slate-500">只統計本場直播、目前商家的點擊、報名與伺服器歸因訂單。Confirmed 為已成交；Pending 為未成交（待付款、失敗、取消或售完退款）。</p>
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[760px] text-left text-sm">
               <thead><tr className="border-b border-border text-slate-500"><th className="p-2">推廣夥伴</th><th className="p-2">專屬點擊</th><th className="p-2">報名</th><th className="p-2">成交訂單</th><th className="p-2">貢獻金額</th><th className="p-2">轉換率</th><th className="p-2">對帳狀態</th></tr></thead>

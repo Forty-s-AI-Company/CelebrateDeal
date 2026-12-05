@@ -183,6 +183,10 @@ export async function searchRefundableTransactions(db: Db, filters: RefundSearch
       currency: true,
       grossAmountCents: true,
       refundedAmountCents: true,
+      // A7 review m-1: an oversold payment's refund form is pre-filled with both remaining fees.
+      vendorId: true,
+      gatewayFeeCents: true,
+      platformFeeCents: true,
       vendor: { select: { name: true } },
       _count: { select: { refunds: { where: { status: "pending" } } } },
     },

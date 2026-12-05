@@ -6,6 +6,7 @@ import {
   isOversoldReconciliationEventId,
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
   MANUAL_RECONCILIATION_STATUS,
+  manualReconciliationCloseResolution,
   manualReconciliationHold,
   OVERSOLD_RECONCILIATION_REASON,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
@@ -96,6 +97,14 @@ function boundedId(value: unknown) {
   return typeof value === "string" && value.length > 0 && value.length <= 191 ? value : null;
 }
 
+/**
+ * The payment id a reconciliation event names in `payload.reconciliation.matchedTransaction`
+ * (bounded; never trusted alone: callers bind it to the event's vendor in the query).
+ */
+export function reconciliationMatchedTransactionId(payload: Prisma.JsonValue) {
+  return boundedId(jsonObject(jsonObject(payload).reconciliation).matchedTransaction);
+}
+
 const TRANSACTION_SELECT = { id: true, vendorId: true, status: true, metadata: true } as const;
 
 /**
@@ -106,7 +115,7 @@ const TRANSACTION_SELECT = { id: true, vendorId: true, status: true, metadata: t
  */
 async function findReconciledTransaction(tx: Prisma.TransactionClient, event: { id: string; vendorId: string | null; payload: Prisma.JsonValue }) {
   if (!event.vendorId) return null;
-  const matched = boundedId(jsonObject(jsonObject(event.payload).reconciliation).matchedTransaction);
+  const matched = reconciliationMatchedTransactionId(event.payload);
   if (matched) {
     const transaction = await tx.paymentTransaction.findFirst({ where: { id: matched, vendorId: event.vendorId }, select: TRANSACTION_SELECT });
     if (transaction) return transaction;
@@ -151,7 +160,7 @@ export async function closeManualReconciliationEvent(input: {
     const closed = await closeManualReconciliationEvents(
       tx,
       { id: event.id, vendorId: event.vendorId },
-      `Closed manually by platform finance (${input.reason})`,
+      manualReconciliationCloseResolution(input.reason),
       now,
     );
     if (closed.count !== 1) throw new ManualReconciliationCloseConflictError();

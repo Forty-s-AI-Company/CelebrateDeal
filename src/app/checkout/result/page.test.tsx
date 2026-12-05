@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
   resolveBuyerSupportGrants: vi.fn(),
   recoveryAvailable: vi.fn(),
+  webhookFindMany: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
@@ -54,7 +55,8 @@ function grant(status = "paid", createdAt = new Date("2026-08-08T00:00:00.000Z")
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.cookies.mockResolvedValue({ getAll: () => [] });
-  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {} });
+  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {}, webhookEvent: { findMany: mocks.webhookFindMany } });
+  mocks.webhookFindMany.mockResolvedValue([]);
   mocks.resolveBuyerSupportGrants.mockResolvedValue([grant()]);
   mocks.recoveryAvailable.mockResolvedValue(true);
 });
@@ -79,7 +81,80 @@ describe("payment result page", () => {
     expect(findElementByHref(creditedPage, `/checkout/recover/${credited.id}`)).toBeNull();
     expect(renderToStaticMarkup(creditedPage)).not.toContain("恢復原加購訂單");
   });
-  it.each(["payment_failed", "expired"])("routes credited %s orders to the exact grant instead of a full-price catalog checkout", async status => {
+  it.each(["payment_failed", "expired"])("tells the buyer an oversold %s order was collected and will be refunded, with no fulfilment entry (A7 PR ③)", async status => {
+    const oversold = grant(status);
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{
+      ...oversold,
+      order: { ...oversold.order, events: [{ id: "event-oversold" }], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } },
+    }]);
+    const page = await PaymentResultPage({ searchParams: Promise.resolve({ payment: "updated" }) });
+    const html = renderToStaticMarkup(page);
+    expect(html).toContain("已收款・商品已售完");
+    expect(html).toContain("bg-orange-100 text-orange-800");
+    expect(html).toContain("這筆訂單不會出貨或開通。客服會與你聯絡並全額退款，請勿重新付款。");
+    // The status badge never claims a completed, expired or failed payment.
+    for (const label of ["付款完成", "付款逾期", "付款失敗"]) expect(html).not.toContain(`>${label}</span>`);
+    expect(html).not.toContain("付款逾期");
+    for (const hidden of ["重新嘗試付款", "恢復原加購訂單", "查看購買後加購", "前往學員中心", "LINE 開播提醒"]) {
+      expect(html).not.toContain(hidden);
+    }
+    expect(html).not.toContain('name="grantId"');
+    // Support and order help stay available.
+    expect(html).toContain('href="/support/requests"');
+    expect(html).toContain(`href="/support/orders/${oversold.id}"`);
+  });
+
+  it("shows the payment's refunded amount once an oversold order is refunded (the order itself is never refunded)", async () => {
+    const refunded = grant("expired");
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{
+      ...refunded,
+      order: { ...refunded.order, refundedAmountCents: 0, events: [{ id: "event-oversold" }], primaryPaymentTransaction: { status: "refunded", refundedAmountCents: 120000 } },
+    }]);
+    const html = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(html).toContain("已退款（商品售完）");
+    expect(html).toMatch(/退款金額<\/dt><dd[^>]*>NT\$1,200<\/dd>/u);
+    for (const hidden of ["重新嘗試付款", "查看購買後加購", "前往學員中心", "LINE 開播提醒", "付款逾期"]) {
+      expect(html).not.toContain(hidden);
+    }
+  });
+
+  it("shows 已退款 and 已由金流退款 once finance closed the work item as refunded at the provider (review M-2)", async () => {
+    const closed = grant("expired");
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{
+      ...closed,
+      order: { ...closed.order, primaryPaymentTransactionId: "payment-1", events: [{ id: "event-oversold" }], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } },
+    }]);
+    mocks.webhookFindMany.mockResolvedValue([{ eventId: "manual:oversold:payment-1" }]);
+    const html = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(mocks.webhookFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ OR: [{ vendorId: "vendor-1", eventId: { in: ["manual:oversold:payment-1"] } }] }),
+      select: { eventId: true },
+    }));
+    expect(html).toContain("已退款（商品售完）");
+    expect(html).toMatch(/退款金額<\/dt><dd[^>]*>已由金流退款<\/dd>/u);
+    expect(html).not.toContain("已收款・商品已售完");
+  });
+
+  it("keeps a partially refunded oversold order waiting for the rest, with the partial amount", async () => {
+    const partial = grant("expired");
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{
+      ...partial,
+      order: { ...partial.order, primaryPaymentTransactionId: "payment-2", events: [{ id: "event-oversold" }], primaryPaymentTransaction: { status: "partially_refunded", refundedAmountCents: 40000 } },
+    }]);
+    const html = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(html).toContain("已收款・商品已售完");
+    expect(html).toMatch(/退款金額<\/dt><dd[^>]*>NT\$400<\/dd>/u);
+    expect(html).not.toContain("重新嘗試付款");
+  });
+
+  it("keeps the ordinary presentation for an expired order without the oversold event", async () => {
+    const expired = grant("expired");
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...expired, order: { ...expired.order, events: [], primaryPaymentTransaction: { status: "expired", refundedAmountCents: 0 } } }]);
+    const html = renderToStaticMarkup(await PaymentResultPage({}));
+    expect(html).toContain("付款逾期");
+    expect(html).toContain("LINE 開播提醒");
+    expect(html).not.toContain("已收款・商品已售完");
+  });  it.each(["payment_failed", "expired"])("routes credited %s orders to the exact grant instead of a full-price catalog checkout", async status => {
     const credited = grant(status);
     mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, postPurchaseCreditReceived: { id: "credit-1" } } }]);
     const page = await PaymentResultPage({});

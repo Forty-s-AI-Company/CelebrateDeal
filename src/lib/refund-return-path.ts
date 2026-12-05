@@ -13,10 +13,16 @@ import { safeInternalPath } from "@/lib/safe-internal-path";
  * Only the refund search page's own parameters survive (the operator lands on
  * the same search and page); everything else, including an earlier `error` or
  * `result`, is dropped. The action then adds the outcome of this refund.
+ *
+ * A7: an oversold refund work item's A8 event page (`/admin/billing/webhooks/<id>`)
+ * is also allowed, so finance lands back on the work item, which a full refund
+ * closes. Its id segment must match `REFUND_RETURN_WEBHOOK_EVENT_PATH` exactly
+ * (no further segment, no encoded character) and none of its parameters are kept.
  */
 export const DEFAULT_REFUND_RETURN_PATH = "/admin/billing/dashboard";
 export const REFUND_RETURN_PATHNAMES: readonly string[] = [DEFAULT_REFUND_RETURN_PATH, "/admin/billing/refunds"];
 export const REFUND_RETURN_KEPT_PARAMS: readonly string[] = ["q", "status", "vendor", "from", "to", "page", "pendingPage"];
+export const REFUND_RETURN_WEBHOOK_EVENT_PATH = /^\/admin\/billing\/webhooks\/[A-Za-z0-9_-]{1,64}$/u;
 
 /** Set by the action after a completed refund; the refund pages show a success notice. */
 export const REFUND_RESULT_REFUNDED = "refunded";
@@ -27,7 +33,9 @@ export function refundReturnPath(value: unknown): string {
   const safe = safeInternalPath(value);
   if (!safe) return DEFAULT_REFUND_RETURN_PATH;
   const url = new URL(safe, PARSE_ORIGIN);
-  if (url.origin !== PARSE_ORIGIN || !REFUND_RETURN_PATHNAMES.includes(url.pathname)) return DEFAULT_REFUND_RETURN_PATH;
+  if (url.origin !== PARSE_ORIGIN) return DEFAULT_REFUND_RETURN_PATH;
+  if (REFUND_RETURN_WEBHOOK_EVENT_PATH.test(url.pathname)) return url.pathname;
+  if (!REFUND_RETURN_PATHNAMES.includes(url.pathname)) return DEFAULT_REFUND_RETURN_PATH;
   const kept = new URLSearchParams();
   for (const key of REFUND_RETURN_KEPT_PARAMS) {
     const first = url.searchParams.get(key);

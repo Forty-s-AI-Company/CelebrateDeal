@@ -56,3 +56,30 @@ describe("refund return path (A6)", () => {
     expect(refundReturnPathWithSuccess("//evil.example/")).toBe("/admin/billing/dashboard?result=refunded");
   });
 });
+
+describe("refund return path to an A8 event page (A7 PR ③)", () => {
+  it("returns to /admin/billing/webhooks/<id> without any parameter", () => {
+    expect(refundReturnPath("/admin/billing/webhooks/cmabc123def456ghi789jkl0")).toBe("/admin/billing/webhooks/cmabc123def456ghi789jkl0");
+    expect(refundReturnPath("/admin/billing/webhooks/webhook_1-a?result=refunded&q=CD-1&next=%2Fsettings")).toBe("/admin/billing/webhooks/webhook_1-a");
+    expect(refundReturnPathWithSuccess("/admin/billing/webhooks/evt1")).toBe("/admin/billing/webhooks/evt1?result=refunded");
+    expect(refundReturnPathWithError("/admin/billing/webhooks/evt1?error=old", "refund")).toBe("/admin/billing/webhooks/evt1?error=refund");
+  });
+
+  it.each([
+    "/admin/billing/webhooks",
+    "/admin/billing/webhooks/",
+    "/admin/billing/webhooks/evt1/reconciliation",
+    "/admin/billing/webhooks/evt1/",
+    "/admin/billing/webhooks/evt%2F1",
+    "/admin/billing/webhooks/evt.1",
+    "/admin/billing/webhooks/%2e%2e",
+    "/admin/billing/webhooks/evt1%0A",
+    `/admin/billing/webhooks/${"a".repeat(65)}`,
+    "/admin/billing/webhooksX/evt1",
+    "/admin/billing/webhooks/../settlements",
+    "https://evil.example/admin/billing/webhooks/evt1",
+    "//evil.example/admin/billing/webhooks/evt1",
+  ])("rejects the malformed event path %j", (value) => {
+    expect(refundReturnPath(value)).toBe(DEFAULT_REFUND_RETURN_PATH);
+  });
+});

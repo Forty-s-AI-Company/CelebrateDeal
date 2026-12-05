@@ -11,6 +11,8 @@ import {
 } from "@/lib/commerce-custom-checkout";
 import { commerceOrderDetailInclude } from "@/lib/commerce-order-read-model";
 import { getDb } from "@/lib/db";
+import { oversoldOrderSelect, oversoldOrderView } from "@/lib/oversold-payment-state";
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export default async function OrderDetailPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
@@ -23,6 +25,19 @@ export default async function OrderDetailPage({ params, searchParams }: {
     include: commerceOrderDetailInclude,
   });
   if (!order) notFound();
+
+  // A7: whether this is a paid-but-sold-out order. A second read bound to the
+  // current vendor on the order and on the event filter; only the payment's
+  // status and refunded amount are read (never its metadata).
+  const oversoldRecord = await getDb().commerceOrder.findFirst({
+    where: { id: order.id, vendorId: vendor.id },
+    select: { vendorId: true, status: true, primaryPaymentTransactionId: true, ...oversoldOrderSelect(vendor.id) },
+  });
+  // Review M-2: a work item closed as refunded at the provider shows as refunded.
+  const closedAtProvider = oversoldRecord ? await oversoldPaymentsClosedAtProvider(getDb(), [oversoldRecord]) : new Set<string>();
+  const oversold = oversoldRecord
+    ? oversoldOrderView(oversoldRecord, closedAtProvider.has(oversoldRecord.primaryPaymentTransactionId ?? ""))
+    : null;
 
   let pii: CommerceOrderPii | null = null;
   try {
@@ -76,7 +91,7 @@ export default async function OrderDetailPage({ params, searchParams }: {
   return (
     <>
       <PageHeader title={`訂單 ${order.orderNumber}`} description="查看付款、買家資料、履約與退款事件；所有動作都有防重送與 revision 衝突保護。" />
-      <CommerceOrderDetail order={order} pii={pii} customCheckoutAnswersByItemId={customCheckoutAnswersByItemId} feedback={{ error, updated }} />
+      <CommerceOrderDetail order={order} pii={pii} customCheckoutAnswersByItemId={customCheckoutAnswersByItemId} feedback={{ error, updated }} oversold={oversold} />
     </>
   );
 }
