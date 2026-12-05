@@ -14,6 +14,7 @@ export const METRIC_KEYS = [
   "attendanceRate",
   "watchTime",
   "watchTimeDistribution",
+  "sourcePerformance",
   "productClicks",
   "buttonClicks",
   "playProgress",
@@ -79,6 +80,11 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
     name: "觀看時間分布",
     definition: "出席者依觀看時間分成 0–5、5–15、15–30、30 分鐘以上四組的人數，各組相加等於出席人數。",
     caveat: "剛好 5 分鐘算在 5–15 分鐘這組，其他分界也一樣算在較長的那一組。只看回放、沒有觀看進度的出席者以 0 分計，會落在 0–5 分鐘這組。為保護觀眾隱私，只有 1 到 4 人的組別會和相鄰組別合併，所以有時看到的組別比較少。",
+  },
+  sourcePerformance: {
+    name: "來源成效",
+    definition: "把這場直播的每一筆報名歸到一個來源（推廣碼、連結參數，或直接或未標記），再分別數報名、已驗證、出席、已付款訂單與金額，各來源的報名數加起來等於整場報名數。",
+    caveat: "推廣碼是系統記錄；連結參數（UTM）是瀏覽器自己帶的字串，依連結參數，可能不完整，也可能被亂填。同時有兩種時以推廣碼為準。已付款訂單只算能對應到報名的訂單，直接開結帳頁的訂單不會出現在這裡。來源太多時只列前 10 個，其餘合併為「其他」。某來源出席只有 1 到 4 人時不顯示人數，為保護觀眾隱私。",
   },
   productClicks: {
     name: "商品點擊",

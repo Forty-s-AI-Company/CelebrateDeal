@@ -13,6 +13,11 @@ import {
   verifiedRegistrationWhere,
   type LiveAttendanceSummary,
 } from "@/lib/live-attendance-analytics";
+import {
+  loadLiveSourcePerformance,
+  type LiveSourcePerformance,
+  type LiveSourcePerformanceRow,
+} from "@/lib/live-source-performance";
 import { getDb } from "@/lib/db";
 import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
@@ -239,10 +244,12 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
     liveCommerce,
     replayCommerce,
     affiliateAttribution,
-  ], attendance] = await Promise.all([
+  ], attendance, sourcePerformance] = await Promise.all([
     loadAnalytics(db, live, vendor.id, validScriptId, trackedEventTypes, verifiedCountQuery),
     // WO-D3: aggregated on the server; no registrant id, name or e-mail reaches the page.
     loadLiveAttendanceSummary(db, attendanceScope, verifiedCountQuery),
+    // WO-D2: grouped in the database by vendorId + liveId; labels are sanitised and truncated server-side.
+    loadLiveSourcePerformance(db, attendanceScope),
   ]);
   const eventCountByType = new Map<string, number>();
   for (const event of verifiedAnalyticsSessions) {
@@ -319,6 +326,7 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
         summary={attendance}
         multipleSessions={live.sessionMode === "fixed_sessions" || live.isEvergreen === true}
       />
+      <SourcePerformanceSection performance={sourcePerformance} />
       <section className="mt-6" aria-labelledby="live-replay-title">
         <Card>
           <h2 id="live-replay-title" className="text-lg font-semibold text-slate-950">直播現場 vs 回放長尾</h2>
@@ -505,4 +513,69 @@ function AttendanceStat({ label, value, detail, metric }: { label: string; value
     {detail ? <p className="mt-1 text-xs text-slate-600">{detail}</p> : null}
     {metric ? <MetricHelp metric={metric} className="mt-2" /> : null}
   </div>;
+}
+
+const SOURCE_TRUST: Record<LiveSourcePerformanceRow["kind"], { text: string; tone: "green" | "orange" | "gray" }> = {
+  promo: { text: "系統紀錄", tone: "green" },
+  utm: { text: "依連結參數，可能不完整", tone: "orange" },
+  direct: { text: "沒有來源資料", tone: "gray" },
+  other: { text: "多個來源合併", tone: "gray" },
+};
+
+/**
+ * 來源成效（WO-D2）：每筆報名只歸一個來源。連結參數是瀏覽器自報的字串，標示可信度並以一般文字輸出
+ * （React 會跳脫），不使用 dangerouslySetInnerHTML。
+ */
+function SourcePerformanceSection({ performance }: { performance: LiveSourcePerformance }) {
+  const { rows } = performance;
+  return <section className="mt-6" aria-labelledby="source-performance-title">
+    <Card>
+      <h2 id="source-performance-title" className="text-lg font-semibold text-slate-950">來源成效</h2>
+      <p className="mt-1 text-sm text-slate-600">
+        每筆報名只歸到一個來源，各來源的報名數加起來等於整場的報名數。同時有推廣碼與連結參數時，以推廣碼為準。
+      </p>
+      <MetricHelp metric="sourcePerformance" className="mt-2" />
+      {rows.length === 0 ? <p role="status" className="mt-5 text-sm font-medium text-slate-700">還沒有資料</p> : <div className="mt-4 overflow-x-auto">
+        <table className="w-full min-w-[820px] text-left text-sm">
+          <caption className="sr-only">這場直播各來源的報名、出席與已付款成效</caption>
+          <thead><tr className="border-b border-border text-slate-600">
+            <th scope="col" className="p-2">來源</th>
+            <th scope="col" className="p-2">資料可信度</th>
+            <th scope="col" className="p-2">報名</th>
+            <th scope="col" className="p-2">已驗證</th>
+            <th scope="col" className="p-2">出席</th>
+            <th scope="col" className="p-2">已付款訂單</th>
+            <th scope="col" className="p-2">已付款金額</th>
+          </tr></thead>
+          <tbody>{rows.map((row) => {
+            const trust = SOURCE_TRUST[row.kind];
+            return <tr key={row.key} className="border-b border-border last:border-0">
+              <th scope="row" className="p-2 font-medium text-slate-900 break-words">{row.label}</th>
+              <td className="p-2"><Badge tone={trust.tone}>{trust.text}</Badge></td>
+              <td className="p-2 text-slate-800">{row.registrations}</td>
+              <td className="p-2 text-slate-800">{row.verified}</td>
+              <td className="p-2 text-slate-800">{row.attendees === null ? <span className="text-slate-600">為保護隱私不顯示</span> : row.attendees}</td>
+              <td className="p-2 text-slate-800">{row.paidOrders}</td>
+              <td className="p-2 text-slate-800">{formatTwd(row.paidAmountCents)}</td>
+            </tr>;
+          })}</tbody>
+          <tfoot><tr className="border-t border-border font-medium text-slate-900">
+            <th scope="row" className="p-2">合計</th>
+            <td className="p-2" />
+            <td className="p-2">{performance.totalRegistrations}</td>
+            <td className="p-2">{performance.totalVerified}</td>
+            <td className="p-2" />
+            <td className="p-2">{performance.totalPaidOrders}</td>
+            <td className="p-2">{formatTwd(performance.totalPaidAmountCents)}</td>
+          </tr></tfoot>
+        </table>
+      </div>}
+      <ul className="mt-4 grid gap-1 text-sm text-slate-600">
+        <li>推廣碼是系統記錄；連結參數是瀏覽器自己帶的字串，依連結參數，可能不完整，也可能被亂填。</li>
+        <li>已付款訂單只算能對應到報名的訂單；直接開啟結帳頁的訂單不會出現在這裡。</li>
+        {performance.hasMergedSources ? <li>來源太多時只列前面幾個，其餘合併為「其他」。</li> : null}
+        {performance.attendanceWithheld ? <li>某來源出席只有 1 到 4 人時不顯示人數；為避免用總數反推，出席較少的其他來源也可能一併不顯示。</li> : null}
+      </ul>
+    </Card>
+  </section>;
 }

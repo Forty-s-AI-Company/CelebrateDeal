@@ -345,6 +345,17 @@
 - **沒有資料**：沒有任何出席者時整個區塊顯示「還沒有資料」，不顯示 0%（功能上線前的直播沒有出席紀錄，0% 會誤導）。
 - **固定附註**：「出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。」定義與注意事項在 `src/lib/metric-definitions.ts` 的 `attendance`、`attendanceRate`、`watchTime`、`watchTimeDistribution`。
 
+### 單場報表的來源成效（WO-D2，2026-12）
+
+`/lives/[id]/analytics` 的「來源成效」區塊，程式在 `src/lib/live-source-performance.ts`（單一 `$queryRaw`，在資料庫內以 `vendorId`、`liveId` 聚合）。
+
+- **每筆報名只歸一個來源**，所以各列報名數加總等於整場報名數：先看推廣碼（`FormSubmission.affiliateClickId` → 同商家的 `AffiliateClick`，系統紀錄），再看 `attribution.utm` 的 source／campaign（客戶端自報），都沒有就是「直接或未標記」。同時有兩種時以推廣碼為準。
+- **欄位**：報名、已驗證（與「Email 已驗證」同條件）、出席（已驗證且有 `LiveRegistrationAttendance`，與 D3 同一份資料）、已付款訂單與金額（交易 `paid` 且訂單 `paid`／`partially_refunded`，`metadata.sourceLiveId` 為這場、`metadata.formSubmissionId` 指向這場報名；金額取 `grossAmountCents`）。沒有對應到報名的訂單（直接開結帳頁）不會出現在任何一列。
+- **盤點結果**：報名 API 的 payload 雖然驗證 `utm`（source／medium／campaign／content／term），但**目前沒有寫進 `attribution`，前端也沒有送**；寫入點只有 `landingPageId`＋`evidence: "client_reported"`。所以現有資料沒有 UTM 列，只有推廣碼與直接；寫入端補上（要動公開報名路徑，另開工單）後，這裡不用改就會出現 UTM 列。`customer-crm.ts` 也是讀同一個 `attribution.utm` 形狀。
+- **安全**：UTM 在 SQL 先轉小寫、截 80 字，只取字串型別的值；回傳前再移除控制與方向字元並截到 40 字；頁面以一般文字輸出（React 跳脫），不用 `dangerouslySetInnerHTML`。列數上限 `MAX_SOURCE_ROWS`（10，推廣碼與 UTM 合計），其餘合併為「其他」；「直接或未標記」永遠獨立一列。
+- **出席隱私門檻**：與 D3 同一個 `ATTENDANCE_PRIVACY_MIN_COUNT`（5）。來源列出席 1 到 4 人時不回傳人數（`attendees: null`）；整場出席總數在 D3 區塊一定會顯示，為避免減法反推，被隱藏的列合計不到 5 人時，連出席最少的其他列一起隱藏（`attendanceWithheldFlags`）。0 人的列照常顯示 0。報名、已驗證與已付款欄位不做門檻（與既有「聯盟來源」表一致）。**殘餘風險**：只有 1 筆報名的來源，其報名與付款欄位仍可能對上個人；商家本來就看得到報名名單。
+- **範圍**：只做單場；商家層的跨場彙總另開工單。
+
 ## 商家上線任務（onboarding）
 
 權威實作是 `src/lib/merchant-onboarding.ts`；側欄、`/onboarding`、儀表板卡片與公開指南都渲染同一份 `buildOnboardingChecklist`，狀態只來自已保存的商家資料，沒有手動勾選。
