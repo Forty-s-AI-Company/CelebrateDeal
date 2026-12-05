@@ -1279,13 +1279,17 @@ describe("email delivery outbox", () => {
   it("recovers a stale lease without retrying the same in-flight claim", async () => {
     mocks.db.emailDelivery.findMany
       .mockResolvedValueOnce([candidate({ status: "sending", attemptCount: 1, claimedAt: new Date(0) })])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([]);
 
     await expect(processDueEmailDeliveries()).resolves.toEqual([{ deliveryId: "delivery-1", status: "recovered" }]);
     // F-3 sequence and F-4 delayed automation e-mails, and their stale leases, are left to processDueSequenceEmailDeliveries.
-    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ status: "sending", trigger: { notIn: ["sequence_email", "automation_step"] } }) }));
-    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: expect.objectContaining({ trigger: { notIn: ["sequence_email", "automation_step"] } }) }));
-    expect(mocks.db.emailDelivery.findMany).toHaveBeenCalledTimes(2);
+    const timeBound = { notIn: ["sequence_email", "automation_step"] };
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ status: "sending", trigger: timeBound }) }));
+    // WO-B10: fresh due mail first, then the daily-limit backlog, both of this pass's triggers.
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), expect.objectContaining({ OR: expect.any(Array) })] } }));
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(3, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), { lastErrorCode: { startsWith: "daily_limit_deferred" } }] } }));
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenCalledTimes(3);
     expect(mocks.sendTransactionalEmail).not.toHaveBeenCalled();
   });
 });

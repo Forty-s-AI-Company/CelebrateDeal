@@ -2,6 +2,7 @@ import { processDueLearnerNotifications } from "@/lib/learner-notification-job";
 import { NextResponse } from "next/server";
 import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api-security";
 import { processDueEmailDeliveries, processDuePostLiveFollowups, processDueSequenceEmailDeliveries } from "@/lib/email-delivery";
+import { EMAIL_DAILY_LIMIT_DEFERRED_STATUS, EMAIL_DAILY_LIMIT_SKIPPED_STATUS, emailDeliveryDispatchDeadline } from "@/lib/email-delivery-limits";
 import { processLiveReminderReconciliationJobs } from "@/lib/live-reminder-reconciliation";
 import {
   processDueLiveNotifications,
@@ -35,6 +36,12 @@ const SAFE_STATUSES = new Set([
   "missing",
   "not_due",
   "claimed_elsewhere",
+  // WO-B10: moved to the next day by the per-vendor daily limit (not a failure).
+  EMAIL_DAILY_LIMIT_DEFERRED_STATUS,
+  // WO-B10 review M1: a reminder not sent because the daily limit was reached.
+  EMAIL_DAILY_LIMIT_SKIPPED_STATUS,
+  // WO-B10 review m1: one row's dispatch threw; it stays queued for a later round.
+  "dispatch_error",
 ]);
 
 // Outcomes of materializing live notifications and post-live follow-ups.
@@ -299,7 +306,22 @@ async function processEmailDeliveries() {
     const watchProgress = await processWatchProgress(startedAt);
     const deferredDispatches = await processDeferredAutomationDispatches(startedAt);
     const reconciliations = await processLiveReminderReconciliationJobs();
-    const results = await processDueEmailDeliveries();
+    // WO-B10: EMAIL_DELIVERY_BATCH_LIMIT per round, and no new send after the
+    // pass's time budget (25 s into the round, at least 10 s from now): with
+    // one provider call (10 s) and the passes below (25 s) the sequence work
+    // still starts by its 60 s cutoff, however large the limit (review M2).
+    let results: Array<{ deliveryId: string; status: string }> = [];
+    try {
+      results = await processDueEmailDeliveries({ deadline: emailDeliveryDispatchDeadline(startedAt) });
+    } catch (error) {
+      // Review m1: a failed page query must not stop LINE, learner
+      // notifications or the sequence work for every tenant.
+      try {
+        captureOperationalError(error, { source: "email_delivery_job", operation: "time_bound_dispatch", status: "failed" });
+      } catch {
+        // Monitoring must never change the job outcome.
+      }
+    }
     const lineMaterialized = await materializeLineNotifications();
     const lineResults = await processDueLineDeliveries();
     const learnerNotifications = await processDueLearnerNotifications();

@@ -65,6 +65,47 @@ function check(report: ReturnType<typeof getEnvCheckReport>, key: string, status
   return report.checks.find((item) => item.key === key && item.status === status);
 }
 
+describe("e-mail throughput and daily limit preflight (WO-B10)", () => {
+  it("passes with the platform defaults: 20 per round, limit only counted", () => {
+    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production" });
+    expect(check(report, "EMAIL_DELIVERY_BATCH_LIMIT", "pass")?.message).toContain("20 封");
+    expect(check(report, "EMAIL_DAILY_LIMIT_PER_VENDOR", "pass")?.message).toContain("1000 封");
+    expect(check(report, "EMAIL_DAILY_LIMIT_ENFORCED", "pass")?.message).toContain("只統計");
+  });
+
+  it("passes valid settings and explains enforcement and rollback", () => {
+    const report = getEnvCheckReport({
+      ...configuredEnv(),
+      VERCEL_ENV: "production",
+      EMAIL_DELIVERY_BATCH_LIMIT: "150",
+      EMAIL_DAILY_LIMIT_PER_VENDOR: "800",
+      EMAIL_DAILY_LIMIT_ENFORCED: "true",
+    });
+    expect(check(report, "EMAIL_DELIVERY_BATCH_LIMIT", "pass")?.message).toContain("150 封");
+    expect(check(report, "EMAIL_DAILY_LIMIT_PER_VENDOR", "pass")?.message).toContain("800 封");
+    const enforced = check(report, "EMAIL_DAILY_LIMIT_ENFORCED", "pass")?.message;
+    expect(enforced).toContain("延到隔日");
+    expect(enforced).toContain("回滾");
+    // Review M1/m4: the message states what each class of mail does and that rollback releases deferred mail.
+    expect(enforced).toContain("交易與驗證類信照常寄出");
+    expect(enforced).toContain("開播提醒在用量達上限時不再寄出");
+    expect(enforced).toContain("下一輪寄信工作放出");
+  });
+
+  it.each([
+    ["EMAIL_DELIVERY_BATCH_LIMIT", "0"],
+    ["EMAIL_DELIVERY_BATCH_LIMIT", "501"],
+    ["EMAIL_DELIVERY_BATCH_LIMIT", "fast"],
+    ["EMAIL_DAILY_LIMIT_PER_VENDOR", "-1"],
+    ["EMAIL_DAILY_LIMIT_PER_VENDOR", "1.5"],
+    ["EMAIL_DAILY_LIMIT_ENFORCED", "yes"],
+  ])("fails %s=%j and says what the runtime falls back to", (key, value) => {
+    const report = getEnvCheckReport({ ...configuredEnv(), VERCEL_ENV: "production", [key]: value } as NodeJS.ProcessEnv);
+    expect(report.ok).toBe(false);
+    expect(check(report, key, "fail")?.message).toMatch(/執行時會被視為/u);
+  });
+});
+
 describe("getEnvCheckReport", () => {
   it("passes a complete production configuration", () => {
     const report = getEnvCheckReport(configuredEnv());
