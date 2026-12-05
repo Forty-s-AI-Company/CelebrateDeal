@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   affiliateFindMany: vi.fn(),
   teamMembershipFindMany: vi.fn(),
   partnerFunnelPageFindMany: vi.fn(),
+  automationRuleFindMany: vi.fn(),
   liveStudioDraftFindFirst: vi.fn(),
   liveStudioDraftFindMany: vi.fn(),
   liveStepperForm: vi.fn(() => null),
@@ -38,6 +39,7 @@ vi.mock("@/lib/db", () => ({
     affiliate: { findMany: mocks.affiliateFindMany },
     teamMembership: { findMany: mocks.teamMembershipFindMany },
     partnerFunnelPage: { findMany: mocks.partnerFunnelPageFindMany },
+    automationRule: { findMany: mocks.automationRuleFindMany },
     liveStudioDraft: {
       findFirst: mocks.liveStudioDraftFindFirst,
       findMany: mocks.liveStudioDraftFindMany,
@@ -84,9 +86,26 @@ describe("NewLivePage data minimization", () => {
       mocks.affiliateFindMany,
       mocks.teamMembershipFindMany,
       mocks.partnerFunnelPageFindMany,
+      mocks.automationRuleFindMany,
     ]) {
       mock.mockResolvedValue([]);
     }
+  });
+
+  it("passes the vendor's follow-up trio, read only for the session vendor (WO-B5)", async () => {
+    mocks.requireVendorManager.mockResolvedValue({ id: "vendor-1", timezone: "Asia/Taipei", betaFeatureGrants: ["automation_form_no_show"] });
+    renderToStaticMarkup(await NewLivePage({ searchParams: Promise.resolve({}) }));
+    expect(mocks.automationRuleFindMany).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", id: { in: expect.any(Array) } },
+      select: { id: true, isActive: true },
+    });
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({
+      followupTrio: [
+        { kind: "no_show", status: "not_created", available: true, missingFeatures: [] },
+        { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["觀看進度追蹤", "延遲寄送"] },
+        { kind: "purchased", status: "not_created", available: true, missingFeatures: [] },
+      ],
+    }), undefined);
   });
 
   it("passes a validated tenant project from the query into the create form", async () => {

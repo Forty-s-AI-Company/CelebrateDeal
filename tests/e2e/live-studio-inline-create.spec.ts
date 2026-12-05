@@ -7,6 +7,7 @@ import {
   liveStudioStepButton,
   loginLiveStudioOwner,
   openLiveStudioAdvancedSettings,
+  openLiveStudioNotificationRules,
   type LiveStudioFixture,
 } from "../fixtures/live-studio";
 
@@ -94,6 +95,7 @@ test("a merchant without a form or template creates both in the studio's drawers
     await expect(templateSelect).toBeFocused();
 
     // A reminder template from the rules group enables that group's 新增 button.
+    await openLiveStudioNotificationRules(page);
     const addBeforeLive = page.locator('[data-notification-add="before_live"]');
     await expect(addBeforeLive).toBeDisabled();
     await page.getByRole("button", { name: "建立開播提醒 Email" }).first().click();

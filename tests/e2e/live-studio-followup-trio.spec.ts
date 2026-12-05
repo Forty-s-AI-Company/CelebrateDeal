@@ -1,0 +1,101 @@
+import { expect, test } from "@playwright/test";
+import { PrismaClient } from "@prisma/client";
+import {
+  createLiveStudioFixture,
+  deleteLiveStudioFixture,
+  liveStudioStepButton,
+  loginLiveStudioOwner,
+  type LiveStudioFixture,
+} from "../fixtures/live-studio";
+
+// WO-B5「追單三件套」: synthetic loopback-only tenant. The rules are created
+// switched off; switching one on sends nothing here (no registrant, order,
+// e-mail provider, payment or LINE call is involved).
+const db = new PrismaClient({ log: [] });
+test.use({ trace: "off", screenshot: "off", video: "off" });
+test.setTimeout(180_000);
+test.afterAll(async () => db.$disconnect());
+
+const RULE_NAMES = ["追單三件套：報名後未出席", "追單三件套：看過沒買", "追單三件套：已購買"];
+
+test("the studio's 通知 step applies the three follow-up rules switched off, once, and the merchant switches one on in 自動化", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let fixture: LiveStudioFixture | undefined;
+  try {
+    fixture = await createLiveStudioFixture(db);
+    // The platform opened the closed-beta grants the three rules need (never the studio itself).
+    await db.vendor.update({
+      where: { id: fixture.vendor.id },
+      data: { betaFeatureGrants: ["automation_form_no_show", "automation_watch_progress", "automation_delayed_steps"] },
+    });
+    await loginLiveStudioOwner(page, fixture);
+    await page.goto("/lives/new");
+    await page.getByRole("button", { name: /內容／課程直播/u }).click();
+    await liveStudioStepButton(page, "notifications").click();
+
+    const trio = page.locator("[data-followup-trio]");
+    await expect(trio.getByRole("heading", { name: "追單三件套" })).toBeVisible();
+    await expect(trio.locator('[data-followup-trio-rule="no_show"]')).toContainText("在其他裝置或瀏覽器觀看的人，可能被誤算為未到場");
+    for (const kind of ["no_show", "watched_not_bought", "purchased"]) {
+      await expect(trio.locator(`[data-followup-trio-rule="${kind}"]`)).toContainText("尚未建立");
+    }
+    // The optional rules sit collapsed under their summary.
+    const rules = page.locator("details[data-notification-rules]");
+    await expect(rules).not.toHaveAttribute("open", "");
+    await expect(rules.locator(":scope > summary")).toContainText("尚未設定");
+
+    // Edit the thank-you text, then apply.
+    await trio.locator("details[data-followup-trio-emails] > summary").click();
+    const purchasedFields = trio.locator("fieldset").filter({ hasText: "已購買的感謝與入門信" });
+    await purchasedFields.getByLabel("主旨").fill("謝謝你的支持");
+    await trio.getByRole("button", { name: "一鍵套用（建立為停用）" }).click();
+    await expect(trio.getByRole("status")).toContainText("已建立 3 條規則，全部是停用狀態");
+    await expect(trio.getByRole("button", { name: "一鍵套用（建立為停用）" })).toHaveCount(0);
+    for (const kind of ["no_show", "watched_not_bought", "purchased"]) {
+      await expect(trio.locator(`[data-followup-trio-rule="${kind}"]`)).toContainText("已建立（停用中）");
+    }
+
+    const stored = await db.automationRule.findMany({ where: { vendorId: fixture.vendor.id }, select: { name: true, isActive: true, actions: true } });
+    expect(stored.map((rule) => rule.name).sort()).toEqual([...RULE_NAMES].sort());
+    expect(stored.every((rule) => !rule.isActive)).toBe(true);
+    expect(stored.find((rule) => rule.name === "追單三件套：已購買")?.actions).toEqual([expect.objectContaining({ subject: "謝謝你的支持" })]);
+
+    // Nothing is offered twice.
+    await expect(trio.getByText("可以建立的規則都已建立。")).toBeVisible();
+
+    await trio.getByRole("link", { name: "到自動化設定確認並啟用" }).click();
+    await page.waitForURL(/\/settings\/automations$/u);
+    const purchased = page.getByRole("article", { name: "追單三件套：已購買" });
+    await expect(purchased).toContainText("已停用");
+    await purchased.getByRole("button", { name: "啟用", exact: true }).click();
+    await page.waitForURL(/updated=toggled/u);
+    await expect(page.getByRole("article", { name: "追單三件套：已購買" })).toContainText("啟用中");
+    await expect(page.getByRole("article", { name: "追單三件套：看過沒買" })).toContainText("報名後尚未購買（購買即停止，退款不恢復）");
+    await expect(db.automationRule.count({ where: { vendorId: fixture.vendor.id } })).resolves.toBe(3);
+  } finally {
+    await deleteLiveStudioFixture(db, fixture);
+  }
+});
+
+test("a vendor without the closed-beta grants sees 需由平台開通 and gets only the 已購買 rule", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let fixture: LiveStudioFixture | undefined;
+  try {
+    fixture = await createLiveStudioFixture(db);
+    await loginLiveStudioOwner(page, fixture);
+    await page.goto("/lives/new");
+    await page.getByRole("button", { name: /內容／課程直播/u }).click();
+    await liveStudioStepButton(page, "notifications").click();
+
+    const trio = page.locator("[data-followup-trio]");
+    await expect(trio.locator('[data-followup-trio-rule="no_show"]')).toContainText("需由平台開通：未出席追蹤");
+    await expect(trio.locator('[data-followup-trio-rule="watched_not_bought"]')).toContainText("需由平台開通：觀看進度追蹤、延遲寄送");
+    await trio.getByRole("button", { name: "一鍵套用（建立為停用）" }).click();
+    await expect(trio.getByRole("status")).toContainText("已建立 1 條規則");
+    await expect(trio.getByText("可以建立的規則都已建立。")).toBeVisible();
+    await expect(db.automationRule.findMany({ where: { vendorId: fixture.vendor.id }, select: { name: true } })).resolves.toEqual([{ name: "追單三件套：已購買" }]);
+    await expect(db.vendor.findUniqueOrThrow({ where: { id: fixture.vendor.id }, select: { betaFeatureGrants: true } })).resolves.toEqual({ betaFeatureGrants: [] });
+  } finally {
+    await deleteLiveStudioFixture(db, fixture);
+  }
+});
