@@ -34,13 +34,13 @@ type WorkspaceTx = Parameters<Parameters<ReturnType<typeof getDb>["$transaction"
 /**
  * Makes sure the vendor has the workspace task rows and at least one sales
  * project. Shared by finishing and skipping the questionnaire. The vendor row
- * is locked FOR UPDATE first so two concurrent calls (a double click) cannot
+ * is locked (FOR NO KEY UPDATE, so foreign-key inserts elsewhere are not blocked) first so two concurrent calls (a double click) cannot
  * both see an empty project list and create two projects; the count and the
  * insert then run inside the same transaction and every write carries vendorId.
  */
 async function ensureDefaultSalesProject(tx: WorkspaceTx, input: { userId: string; vendorId: string; mode: SalesWorkspaceMode }) {
   const { userId, vendorId, mode } = input;
-  await tx.$queryRaw`SELECT "id" FROM "Vendor" WHERE "id" = ${vendorId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "Vendor" WHERE "id" = ${vendorId} FOR NO KEY UPDATE`;
   // Inside the lock, so two first-time calls cannot both try to insert the preference row.
   await tx.userOnboardingPreference.upsert({
     where: { userId_vendorId: { userId, vendorId } },
