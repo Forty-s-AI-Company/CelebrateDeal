@@ -194,8 +194,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     for (const group of ["帳號與安全", "工作區", "系統設定", "帳務與方案"]) {
       await expect(ownerSession.page.getByRole("heading", { name: group, level: 2, exact: true })).toBeVisible();
     }
+    // :visible: the mobile copy of the 上線任務 panel (hidden at this width, but inside main) links to /settings/brand too;
+    // the hub should offer exactly one link a person can see or tab to.
     for (const href of ["/settings/security", "/settings/brand", "/settings/line", "/billing/usage", "/affiliates/commissions"]) {
-      await expect(ownerSession.page.locator(`main a[href="${href}"]`)).toHaveCount(1);
+      await expect(ownerSession.page.locator(`main a[href="${href}"]:visible`)).toHaveCount(1);
     }
     await ownerSession.page.locator('main a[href="/settings/security"]').focus();
     await ownerSession.page.keyboard.press("Tab");
@@ -207,8 +209,8 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     const adminSession = await signedInPage(browser, admin.email);
     await adminSession.page.goto("/settings");
     await expect(adminSession.page.getByRole("heading", { name: "設定", level: 1, exact: true })).toBeVisible();
-    await expect(adminSession.page.locator('main a[href="/settings/brand"]')).toHaveCount(1);
-    await expect(adminSession.page.locator('main a[href="/settings/automations"]')).toHaveCount(1);
+    await expect(adminSession.page.locator('main a[href="/settings/brand"]:visible')).toHaveCount(1);
+    await expect(adminSession.page.locator('main a[href="/settings/automations"]:visible')).toHaveCount(1);
     await expect(adminSession.page.locator('main a[href="/settings/line"]')).toHaveCount(0);
     contexts.push(adminSession.context);
     await adminSession.page.goto("/products/new");

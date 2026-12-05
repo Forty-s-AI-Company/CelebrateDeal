@@ -36,7 +36,7 @@ for(const width of [1440,390])test(`registration and questionnaire round trip at
    const next=page.getByRole('button',{name:step===3?'產生我的工作空間':'下一題',exact:true});await expect(next).toBeEnabled();await next.click();
   }
   // U1: the questionnaire's next step is the unified 上線任務 list, including the project it just created.
-  await expect(page).toHaveURL(/\/onboarding$/u);await expect(page.getByRole('heading',{name:'上線導引',exact:true})).toBeVisible();await expect(page.getByRole('heading',{name:'步驟 6. 發布專案「我的第一個銷售專案」',exact:true})).toBeVisible();
+  await expect(page).toHaveURL(/\/onboarding$/u);await expect(page.getByRole('heading',{name:'上線導引',exact:true})).toBeVisible();await expect(page.getByRole('heading',{name:'步驟 5. 發布專案「我的第一個銷售專案」',exact:true})).toBeVisible();
   // A new account is not locked out; the back office only asks for email verification.
   await expect(page.locator('[data-email-verification-banner]')).toBeVisible();expect((await db.user.findUniqueOrThrow({where:{email}})).emailVerifiedAt).toBeNull();
   // The e-mailed link opens a confirm page; only the POST behind its button verifies (the test process signs with the server's synthetic secret).
@@ -64,7 +64,7 @@ test('skipping the questionnaire with 稍後再填 keeps the guide and the quest
   await expect(page.getByText('我是老使用者')).toHaveCount(0);
   await page.getByRole('button',{name:'稍後再填',exact:true}).click();
   await expect(page).toHaveURL(/\/onboarding$/u);await expect(page.getByRole('heading',{name:'上線導引',exact:true})).toBeVisible();
-  await expect(page.getByRole('heading',{name:'步驟 6. 發布專案「我的第一個銷售專案」',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'步驟 5. 發布專案「我的第一個銷售專案」',exact:true})).toBeVisible();
   const user=await db.user.findUniqueOrThrow({where:{email}});const vendor=await db.vendor.findUniqueOrThrow({where:{email}});
   const preference=await db.userOnboardingPreference.findUniqueOrThrow({where:{userId_vendorId:{userId:user.id,vendorId:vendor.id}}});
   expect(preference.guideDismissedAt).toBeNull();expect(preference.questionnaireDoneAt).toBeNull();expect(preference.selectedProjectId).not.toBeNull();expect(await db.salesProject.count({where:{vendorId:vendor.id}})).toBe(1);
