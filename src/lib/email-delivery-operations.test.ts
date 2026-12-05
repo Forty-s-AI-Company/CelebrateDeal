@@ -126,8 +126,14 @@ describe("email delivery merchant operations", () => {
       page: 3,
       pageSize: 25,
       counts: { sent: 40, failed: 11, activeSuppressions: 3 },
+      dailyUsage: { usedToday: 51, deferred: 51, skippedToday: 51, limit: null, enforced: false },
       items: [{ recipientMaskedEmail: "l***@example.test", canRetry: true, manualRetryCount: 1 }],
     });
+    // WO-B10: today's usage and deferrals are counted for this vendor only.
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", OR: expect.any(Array) }) });
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: { startsWith: "daily_limit_deferred" } }) });
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: "daily_limit_skipped" }) });
+    expect(database.emailDelivery.count).toHaveBeenCalledTimes(4);
     expect(database.emailDelivery.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -143,6 +149,15 @@ describe("email delivery merchant operations", () => {
     expect(canManuallyRequeueEmailDelivery("exhausted", "provider_rejected")).toBe(false);
     expect(canManuallyRequeueEmailDelivery("suppressed", "recipient_suppressed")).toBe(false);
     expect(canManuallyRequeueEmailDelivery("sent", null)).toBe(false);
+  });
+
+  it("never requeues mail the daily limit deferred; reads the failure behind a release marker (WO-B10 review R-m2)", () => {
+    expect(canManuallyRequeueEmailDelivery("failed", "daily_limit_deferred:network")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("queued", "daily_limit_deferred")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_deferred:network")).toBe(false);
+    expect(canManuallyRequeueEmailDelivery("failed", "daily_limit_released:1765036800000:network")).toBe(true);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_released:1765036800000:network")).toBe(true);
+    expect(canManuallyRequeueEmailDelivery("exhausted", "daily_limit_released:1765036800000:provider_rejected")).toBe(false);
   });
 
   it("requeues only tenant-owned durable state with CAS, audit and a preserved provider identity", async () => {

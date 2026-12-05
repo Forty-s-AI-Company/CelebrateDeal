@@ -1,0 +1,180 @@
+import fs from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  describeEmailDeliveryError,
+  describeEmailDeliveryReason,
+  EMAIL_DELIVERY_DESCRIBED_CODES,
+  EMAIL_DELIVERY_UNKNOWN_ERROR_REASON,
+  isDailyLimitDeferral,
+} from "@/lib/email-delivery-error-reasons";
+
+const KNOWN_CODES = [
+  "configuration",
+  "network",
+  "provider_rejected",
+  "invalid_response",
+  "internal",
+  "stale_delivery_lease",
+  "recipient_suppressed",
+  "recipient_blacklisted",
+  "config_superseded",
+  "config_not_deliverable",
+  "cutover_superseded",
+  "reconciliation_cancelled",
+  "verification_superseded",
+  "schedule_superseded",
+  "lifecycle_superseded",
+  "session_cancelled",
+  "session_changed",
+  "sequence_superseded",
+  "sequence_recipient_purchased",
+  "automation_recipient_purchased",
+  "automation_step_superseded",
+  "daily_limit_deferred",
+  "daily_limit_skipped",
+];
+
+/** Normal outcomes: nothing went wrong, so they are not shown as red errors (review m3). */
+const NORMAL_OUTCOMES = [
+  "recipient_suppressed",
+  "recipient_blacklisted",
+  "config_superseded",
+  "config_not_deliverable",
+  "cutover_superseded",
+  "reconciliation_cancelled",
+  "verification_superseded",
+  "schedule_superseded",
+  "lifecycle_superseded",
+  "session_cancelled",
+  "session_changed",
+  "sequence_superseded",
+  "sequence_recipient_purchased",
+  "automation_recipient_purchased",
+  "automation_step_superseded",
+];
+
+describe("describeEmailDeliveryError", () => {
+  it("returns nothing when there is no error", () => {
+    expect(describeEmailDeliveryError(null)).toBeNull();
+    expect(describeEmailDeliveryError(undefined)).toBeNull();
+    expect(describeEmailDeliveryError("")).toBeNull();
+    expect(describeEmailDeliveryReason(null)).toBeNull();
+  });
+
+  it("explains every code the delivery pipeline writes in plain words, without the code or a provider name", () => {
+    for (const code of KNOWN_CODES) {
+      const reason = describeEmailDeliveryError(code);
+      expect(reason, code).toBeTruthy();
+      expect(reason).not.toBe(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
+      expect(reason).not.toContain(code);
+      expect(reason).not.toMatch(/resend/iu);
+      expect(reason).not.toMatch(/[a-z]+_[a-z]+/u);
+    }
+    expect(describeEmailDeliveryError("network")).toBe("寄送服務連線暫時失敗，系統會自動重試。");
+    expect([...EMAIL_DELIVERY_DESCRIBED_CODES].sort()).toEqual([...KNOWN_CODES].sort());
+  });
+
+  it("covers every code written to EmailDelivery.lastErrorCode in the code base", () => {
+    // Literal codes in the files that write EmailDelivery rows, plus the codes
+    // that reach lastErrorCode through a variable (provider failures, the
+    // fixed-session reasons, the superseded-code helpers, the daily limit).
+    const files = [
+      "src/lib/email-delivery.ts",
+      "src/lib/live-notification-delivery.ts",
+      "src/lib/live-notification-rules.ts",
+      "src/lib/live-reminder-reconciliation.ts",
+      "src/app/api/email/unsubscribe/route.ts",
+    ];
+    // Written by the same files to other tables (reconciliation jobs).
+    const otherTables = new Set(["stale_lease_recovered"]);
+    const written = new Set<string>();
+    for (const file of files) {
+      for (const match of fs.readFileSync(file, "utf8").matchAll(/lastErrorCode: "([a-z_]+)"/gu)) {
+        if (!otherTables.has(match[1]!)) written.add(match[1]!);
+      }
+    }
+    const viaVariables = [
+      "configuration", "network", "provider_rejected", "invalid_response", "internal",
+      "recipient_blacklisted", "verification_superseded", "sequence_superseded", "automation_step_superseded",
+      "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
+    ];
+    for (const code of [...written, ...viaVariables]) {
+      expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
+    }
+    expect(written.size).toBeGreaterThan(5);
+  });
+
+  it("covers every exported *_SUPERSEDED_CODE constant in src/lib (review R-m5)", () => {
+    // New stop reasons (for example B5's automation_recipient_purchased) are
+    // exported constants that reach lastErrorCode through a variable.
+    const constants = new Set<string>();
+    for (const name of fs.readdirSync("src/lib")) {
+      if (!name.endsWith(".ts") || name.includes(".test.")) continue;
+      for (const match of fs.readFileSync(`src/lib/${name}`, "utf8").matchAll(/export const [A-Z_]+_SUPERSEDED_CODE = "([a-z_]+)"/gu)) {
+        constants.add(match[1]!);
+      }
+    }
+    expect(constants).toContain("sequence_recipient_purchased");
+    expect(constants).toContain("automation_recipient_purchased");
+    for (const code of constants) expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
+  });
+
+  it("asks the merchant to contact support for an unknown code instead of showing it", () => {
+    expect(describeEmailDeliveryError("resend_quota_exceeded")).toBe("寄送服務回報錯誤，請聯絡客服。");
+    expect(describeEmailDeliveryError("toString")).toBe(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
+    expect(describeEmailDeliveryError("__proto__")).toBe(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
+    expect(describeEmailDeliveryReason("resend_quota_exceeded")?.tone).toBe("error");
+  });
+
+  it("shows normal outcomes in a neutral tone, not as errors (review m3)", () => {
+    for (const code of NORMAL_OUTCOMES) expect(describeEmailDeliveryReason(code)?.tone, code).toBe("neutral");
+    for (const code of ["network", "provider_rejected", "internal", "configuration"]) {
+      expect(describeEmailDeliveryReason(code)?.tone, code).toBe("error");
+    }
+    expect(describeEmailDeliveryError("session_cancelled")).toBe("場次已取消，舊提醒不會寄送。");
+    expect(describeEmailDeliveryError("session_changed")).toBe("學員已改報其他場次，舊提醒不會寄送。");
+  });
+
+  it("describes a daily-limit deferral as a later send, not a failure", () => {
+    expect(isDailyLimitDeferral("daily_limit_deferred")).toBe(true);
+    expect(isDailyLimitDeferral("daily_limit_deferred:network")).toBe(true);
+    expect(isDailyLimitDeferral("network")).toBe(false);
+    expect(isDailyLimitDeferral(null)).toBe(false);
+    const reason = describeEmailDeliveryReason("daily_limit_deferred");
+    expect(reason?.tone).toBe("info");
+    expect(reason?.text).toContain("預計處理");
+    expect(reason?.text).toContain("不算寄送失敗");
+    expect(reason?.earlier).toBeUndefined();
+  });
+
+  it("keeps the earlier failure reason of a deferred delivery (review m4)", () => {
+    const reason = describeEmailDeliveryReason("daily_limit_deferred:network");
+    expect(reason?.tone).toBe("info");
+    expect(reason?.earlier).toEqual({ text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" });
+    // An unknown earlier code is never shown raw.
+    expect(describeEmailDeliveryReason("daily_limit_deferred:resend_quota")?.earlier?.text).toBe(EMAIL_DELIVERY_UNKNOWN_ERROR_REASON);
+  });
+
+  it("shows only the failure a released delayed-step e-mail carries after its release marker (review R-m1)", () => {
+    const releasedAt = new Date("2026-12-06T16:00:00.000Z").getTime();
+    expect(describeEmailDeliveryReason(`daily_limit_released:${releasedAt}`)).toBeNull();
+    expect(describeEmailDeliveryReason(`daily_limit_released:${releasedAt}:network`)).toEqual({ text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" });
+    expect(describeEmailDeliveryError(`daily_limit_released:${releasedAt}:stale_delivery_lease`)).toBe("先前的寄送工作中斷，系統已回收並準備重試。");
+    // Deferred again after a failed retry: the earlier failure, never the marker.
+    expect(describeEmailDeliveryReason(`daily_limit_deferred:daily_limit_released:${releasedAt}:network`)?.earlier?.text).toBe("寄送服務連線暫時失敗，系統會自動重試。");
+  });
+
+  it("explains a delayed automation step stopped by a purchase as a normal outcome (B5)", () => {
+    expect(describeEmailDeliveryReason("automation_recipient_purchased")).toEqual({
+      text: "收件者報名後已在你這裡買了商品，這條自動化規則設定了「購買即停止」，所以這封和之後的延遲步驟都不會寄送。",
+      tone: "neutral",
+    });
+  });
+
+  it("says a reminder was not sent because of the daily limit, not that it was replaced (review M1)", () => {
+    const reason = describeEmailDeliveryReason("daily_limit_skipped");
+    expect(reason?.tone).toBe("warning");
+    expect(reason?.text).toContain("因每日上限未寄出");
+    expect(reason?.text).not.toContain("取代");
+  });
+});

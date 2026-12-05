@@ -15,6 +15,7 @@ import { createLiveViewerUrl } from "@/lib/live-public-url";
 import { isFixedSessionLive } from "@/lib/live-fixed-sessions";
 import { hasOnlySupportedMessageTemplateVariables, renderMessageTemplate } from "@/lib/message-template";
 import { isTransactionalEmailConfigured } from "@/lib/email";
+import { EMAIL_DAILY_LIMIT_DEFERRED_CODE } from "@/lib/email-delivery-limits";
 import { captureOperationalError } from "@/lib/monitoring";
 import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/payment-paid-run-order";
 import { isFeatureEnabled } from "@/lib/vendor-feature-toggles";
@@ -977,7 +978,7 @@ export const DEFAULT_DELAYED_STEP_BUDGET: DelayedStepBudget = {
 };
 
 /** Sequence and delayed-automation e-mails of active vendors still waiting to be sent (or being sent). */
-export async function countPendingSequenceEmails(db: Pick<Database, "emailDelivery">, vendorId?: string) {
+export async function countPendingSequenceEmails(db: Pick<Database, "emailDelivery">, vendorId?: string, now = new Date()) {
   return db.emailDelivery.count({
     where: {
       ...(vendorId ? { vendorId } : {}),
@@ -985,6 +986,13 @@ export async function countPendingSequenceEmails(db: Pick<Database, "emailDelive
       status: { in: ["queued", "failed", "sending"] },
       // A suspended vendor's queue is not dispatched and must not block others.
       vendor: { is: { suspendedAt: null } },
+      // WO-B10: neither is one vendor's mail the daily limit moved to a later day.
+      OR: [
+        { lastErrorCode: null },
+        { nextAttemptAt: null },
+        { nextAttemptAt: { lte: now } },
+        { NOT: { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } } },
+      ],
     },
   });
 }

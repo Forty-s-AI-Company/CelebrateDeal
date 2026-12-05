@@ -1,11 +1,33 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// WO-B10: a synthetic provider; no e-mail ever leaves the test.
+const provider = vi.hoisted(() => ({ send: vi.fn() }));
+vi.mock("@/lib/email", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/email")>()),
+  sendTransactionalEmail: provider.send,
+}));
+// Lets synthetic sequence e-mails pass their send-time check (no sequence run
+// behind them), so the daily-limit tests can send marketing mail for real.
+const sequenceSnapshot = vi.hoisted(() => ({ check: vi.fn() }));
+vi.mock("@/lib/delayed-step-runs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/delayed-step-runs")>()),
+  isCurrentSequenceEmailDelivery: sequenceSnapshot.check,
+}));
+
 import { getDb } from "@/lib/db";
+import { TransactionalEmailError } from "@/lib/email";
+import { countPendingSequenceEmails } from "@/lib/delayed-step-runs";
 import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { PERSONAL_WATCH_LINK_LABEL, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import {
+  dispatchEmailDelivery,
   ensureLiveReminderDelivery,
   ensureRegistrationConfirmationDelivery,
+  processDueEmailDeliveries,
+  processDueSequenceEmailDeliveries,
+  releaseDailyLimitDeferrals,
 } from "@/lib/email-delivery";
+import { EMAIL_DAILY_LIMIT_DEFERRED_CODE, EMAIL_DAILY_LIMIT_SKIPPED_CODE, loadEmailDailyUsage, taipeiDayWindow } from "@/lib/email-delivery-limits";
 import {
   loadEmailDeliverySearchResult,
   requeueEmailDelivery,
@@ -16,9 +38,14 @@ const createdVendorIds: string[] = [];
 beforeEach(() => {
   vi.stubEnv("CSRF_SECRET", "g7-07-disposable-db-secret-longer-than-thirty-two-bytes");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://g7-07.example.test");
+  provider.send.mockReset();
+  provider.send.mockImplementation(async (input: { idempotencyKey?: string }) => ({ id: `synthetic-${input.idempotencyKey ?? "none"}` }));
+  sequenceSnapshot.check.mockReset();
+  sequenceSnapshot.check.mockResolvedValue(true);
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await getDb().vendor.deleteMany({ where: { id: { in: createdVendorIds.splice(0) } } });
   vi.unstubAllEnvs();
 });
@@ -271,5 +298,429 @@ describe("email delivery disposable database invariants", () => {
         action: "email_delivery_requeued",
       },
     })).toBe(1);
+  });
+});
+
+// WO-B10: per-vendor daily limit and the claim/lease under concurrency.
+async function queueConfirmations(vendor: { id: string; name: string }, prefix: string, count: number, dueAt?: Date) {
+  const ids: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const created = await ensureRegistrationConfirmationDelivery({
+      ...deliveryInput(vendor, `${prefix}-${index}`),
+      liveScheduledAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+    });
+    if (created.status !== "queued") throw new Error(`Expected a queued delivery, got ${created.status}.`);
+    ids.push(created.deliveryId);
+  }
+  if (dueAt) {
+    // Earlier than anything another test file may have left due, in a fixed order.
+    for (const [index, id] of ids.entries()) {
+      await getDb().emailDelivery.update({ where: { id }, data: { nextAttemptAt: new Date(dueAt.getTime() + index * 1_000) } });
+    }
+  }
+  return ids;
+}
+
+/**
+ * Queued rows of another trigger (same synthetic payload). `sequence_email`
+ * rows send for real here (their send-time check is stubbed above);
+ * `live_reminder` rows have no live behind them, so a claimed one ends as
+ * superseded: enough to tell "claimed" from "held by the limit".
+ */
+async function queueAs(trigger: "sequence_email" | "live_reminder", vendor: { id: string; name: string }, prefix: string, count: number, dueAt?: Date) {
+  const ids = await queueConfirmations(vendor, prefix, count, dueAt);
+  await getDb().emailDelivery.updateMany({ where: { id: { in: ids } }, data: { trigger } });
+  return ids;
+}
+
+async function sendConfirmations(vendor: { id: string; name: string }, prefix: string, count: number) {
+  for (const id of await queueConfirmations(vendor, prefix, count)) {
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+  }
+}
+
+function sentFor(ids: readonly string[]) {
+  const wanted = new Set(ids.map((id) => `registration-confirmed/${id}`));
+  return provider.send.mock.calls
+    .map(([input]) => (input as { idempotencyKey: string }).idempotencyKey)
+    .filter((key) => wanted.has(key));
+}
+
+async function rowsOf(ids: readonly string[]) {
+  const rows = await getDb().emailDelivery.findMany({
+    where: { id: { in: [...ids] } },
+    select: { id: true, status: true, attemptCount: true, nextAttemptAt: true, lastErrorCode: true },
+  });
+  return ids.map((id) => rows.find((row) => row.id === id)!);
+}
+
+function enforceDailyLimit(limit: number) {
+  vi.stubEnv("EMAIL_DAILY_LIMIT_ENFORCED", "true");
+  vi.stubEnv("EMAIL_DAILY_LIMIT_PER_VENDOR", String(limit));
+}
+
+const slowProvider = async (input: { idempotencyKey?: string }) => {
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  return { id: `synthetic-${input.idempotencyKey ?? "none"}` };
+};
+
+describe("per-vendor daily e-mail limit (WO-B10)", () => {
+  it("counts transactional mail but never holds it, even far over the limit (review M1)", async () => {
+    enforceDailyLimit(2);
+    const vendor = await createVendor();
+    // Registration confirmations: sent and counted, never deferred.
+    await sendConfirmations(vendor, "limit-transactional", 4);
+    const verification = await getDb().emailDelivery.create({
+      data: {
+        id: `email_b10_verification_${vendor.id}`,
+        vendorId: vendor.id,
+        sourceTemplateId: "system:form-submission-verification",
+        trigger: "form_submission_verification",
+        payloadEncryptedEnvelope: "not-a-real-envelope",
+        recipientHash: "b10-recipient-hash",
+        recipientMaskedEmail: "v***@example.test",
+        idempotencyKey: `b10-verification/${vendor.id}`,
+        nextAttemptAt: new Date(),
+      },
+    });
+    const result = await dispatchEmailDelivery(verification.id);
+    expect(result.status).not.toBe("deferred_daily_limit");
+    const row = await getDb().emailDelivery.findUniqueOrThrow({ where: { id: verification.id } });
+    expect(row.lastErrorCode).not.toMatch(/^daily_limit/u);
+    expect(row.attemptCount).toBe(1);
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: { in: ["email_delivery_deferred_daily_limit", "email_delivery_skipped_daily_limit"] } } })).toBe(0);
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 4, limit: 2, enforced: true, deferred: 0, skippedToday: 0 });
+  });
+
+  it("holds marketing mail at 80 % of the limit and defers it to the next Taiwan day, keeping an earlier failure (review M1, m4)", async () => {
+    enforceDailyLimit(5);
+    const vendor = await createVendor();
+    await sendConfirmations(vendor, "limit-marketing-used", 3);
+    const ids = await queueAs("sequence_email", vendor, "limit-marketing", 4);
+    // Under 80 % (3 < 4): sent.
+    expect(await dispatchEmailDelivery(ids[0]!)).toEqual({ status: "sent" });
+    // A row that had already failed once.
+    await getDb().emailDelivery.update({ where: { id: ids[1]! }, data: { status: "failed", attemptCount: 1, lastErrorCode: "network" } });
+
+    const before = new Date();
+    expect(await dispatchEmailDelivery(ids[1]!)).toEqual({ status: "deferred_daily_limit" });
+    const resumeAt = taipeiDayWindow(before).end;
+    const rows = await rowsOf(ids);
+    expect(rows[1]).toMatchObject({ status: "failed", attemptCount: 1, nextAttemptAt: resumeAt, lastErrorCode: "daily_limit_deferred:network" });
+    // The vendor's other due marketing rows moved with it; none used an attempt.
+    for (const row of rows.slice(2)) {
+      expect(row).toMatchObject({ status: "queued", attemptCount: 0, nextAttemptAt: resumeAt, lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE });
+    }
+    expect(await dispatchEmailDelivery(ids[2]!)).toEqual({ status: "not_due" });
+    expect(sentFor(ids)).toHaveLength(1);
+    // Held mail does not count as pending for the delayed-step worker (it would block every vendor's new steps).
+    expect(await countPendingSequenceEmails(getDb(), vendor.id)).toBe(0);
+    const audit = await getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_deferred_daily_limit" } });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ targetId: ids[1], after: { rows: 3, usedToday: 4, limit: 5, resumeAt: resumeAt.toISOString(), previousErrorCode: "network" } });
+
+    // Transactional mail still goes out with marketing held.
+    await sendConfirmations(vendor, "limit-marketing-after", 1);
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 5, limit: 5, enforced: true, deferred: 3, skippedToday: 0 });
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: "", status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.dailyUsage).toEqual({ usedToday: 5, limit: 5, enforced: true, deferred: 3, skippedToday: 0 });
+  });
+
+  it("ends due reminders at the limit with their own reason, not as replaced (review M1)", async () => {
+    enforceDailyLimit(3);
+    const vendor = await createVendor();
+    await sendConfirmations(vendor, "limit-reminder-used", 2);
+    const [early] = await queueAs("live_reminder", vendor, "limit-reminder-early", 1);
+    // Under the limit (2 < 3): claimed (and here superseded: no live behind it).
+    expect((await dispatchEmailDelivery(early!)).status).not.toBe("skipped_daily_limit");
+    expect((await rowsOf([early!]))[0]).toMatchObject({ attemptCount: 1 });
+    await sendConfirmations(vendor, "limit-reminder-more", 1);
+
+    const ids = await queueAs("live_reminder", vendor, "limit-reminder", 2);
+    expect(await dispatchEmailDelivery(ids[0]!)).toEqual({ status: "skipped_daily_limit" });
+    for (const row of await rowsOf(ids)) {
+      expect(row).toMatchObject({ status: "suppressed", attemptCount: 0, nextAttemptAt: null, lastErrorCode: EMAIL_DAILY_LIMIT_SKIPPED_CODE });
+    }
+    expect(await dispatchEmailDelivery(ids[1]!)).toEqual({ status: "not_due" });
+    const audit = await getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_skipped_daily_limit" } });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ targetId: ids[0], after: { rows: 2, usedToday: 3, limit: 3 } });
+    expect((audit[0]!.after as Record<string, unknown>).resumeAt).toBeUndefined();
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 3, limit: 3, enforced: true, deferred: 0, skippedToday: 2 });
+  });
+
+  it("keeps one vendor's limit from delaying or touching another vendor's mail in the same round", async () => {
+    enforceDailyLimit(3);
+    const over = await createVendor();
+    const other = await createVendor();
+    await sendConfirmations(over, "limit-over-used", 2);
+    const overIds = await queueAs("sequence_email", over, "limit-over", 3, new Date("2000-01-01T00:00:00.000Z"));
+    const otherIds = await queueAs("sequence_email", other, "limit-other", 2, new Date("2000-01-01T00:00:10.000Z"));
+    // Usage is counted per vendor: another vendor's mail sent today does not count here.
+    const unrelated = await createVendor();
+    await sendConfirmations(unrelated, "limit-unrelated", 3);
+
+    const results = await processDueSequenceEmailDeliveries({ limit: 4 });
+    const mine = results.filter((result) => [...overIds, ...otherIds].includes(result.deliveryId));
+    expect(mine.map((result) => result.status)).toEqual(["deferred_daily_limit", "not_due", "not_due", "sent", "sent"]);
+
+    expect((await rowsOf(overIds)).map((row) => [row.status, row.lastErrorCode])).toEqual([
+      ["queued", EMAIL_DAILY_LIMIT_DEFERRED_CODE],
+      ["queued", EMAIL_DAILY_LIMIT_DEFERRED_CODE],
+      ["queued", EMAIL_DAILY_LIMIT_DEFERRED_CODE],
+    ]);
+    expect((await rowsOf(otherIds)).map((row) => [row.status, row.lastErrorCode])).toEqual([["sent", null], ["sent", null]]);
+    expect(sentFor(overIds)).toHaveLength(0);
+    expect(sentFor(otherIds)).toHaveLength(2);
+    await expect(loadEmailDailyUsage(getDb(), over.id)).resolves.toMatchObject({ usedToday: 2, deferred: 3 });
+    await expect(loadEmailDailyUsage(getDb(), other.id)).resolves.toMatchObject({ usedToday: 2, deferred: 0 });
+  });
+
+  it("on the next Taiwan day sends new mail before the backlog, then the backlog under that day's limit", async () => {
+    enforceDailyLimit(3);
+    const vendor = await createVendor();
+    await sendConfirmations(vendor, "limit-resume-used", 2);
+    const backlog = await queueAs("sequence_email", vendor, "limit-resume", 3);
+    expect(await dispatchEmailDelivery(backlog[0]!)).toEqual({ status: "deferred_daily_limit" });
+    const resumeAt = taipeiDayWindow(new Date()).end;
+    // Still today: nothing is due yet.
+    for (const id of backlog) expect(await dispatchEmailDelivery(id)).toEqual({ status: "not_due" });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(resumeAt.getTime() + 60_000));
+    // New mail of the new day, due after the backlog was released.
+    const [fresh] = await queueAs("sequence_email", vendor, "limit-resume-fresh", 1, new Date(resumeAt.getTime() + 30_000));
+    sequenceSnapshot.check.mockClear();
+
+    const results = (await processDueSequenceEmailDeliveries({ limit: 50 })).filter((result) => [fresh!, ...backlog].includes(result.deliveryId));
+    // The new mail first, although the backlog was due 30 s earlier.
+    expect(results[0]).toEqual({ deliveryId: fresh, status: "sent" });
+    // Threshold 2 (80 % of 3): the new mail and one backlog row; the rest waits again.
+    expect(results.slice(1).map((result) => result.status).sort()).toEqual(["deferred_daily_limit", "not_due", "sent"]);
+    const rows = await rowsOf(backlog);
+    const resumed = rows.filter((row) => row.status === "sent");
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toMatchObject({ attemptCount: 1, lastErrorCode: null });
+    const waiting = rows.filter((row) => row.status === "queued");
+    expect(waiting).toHaveLength(2);
+    for (const row of waiting) {
+      expect(row).toMatchObject({ attemptCount: 0, lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE, nextAttemptAt: taipeiDayWindow(new Date()).end });
+    }
+    // The send-time check measured the held row's age from its release, not its creation.
+    const checked = sequenceSnapshot.check.mock.calls.map(([delivery]) => delivery as { id: string; createdAt: Date });
+    expect(checked.find((delivery) => delivery.id === resumed[0]!.id)?.createdAt).toEqual(resumeAt);
+    expect(sentFor([fresh!, ...backlog])).toHaveLength(2);
+  });
+
+  it("releases deferred mail in the next round once enforcement is off, keeping the earlier failure until it is claimed (review m4)", async () => {
+    enforceDailyLimit(1);
+    const vendor = await createVendor();
+    await sendConfirmations(vendor, "limit-release-used", 1);
+    const [id] = await queueAs("sequence_email", vendor, "limit-release", 1);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "failed", attemptCount: 1, lastErrorCode: "network" } });
+    expect(await dispatchEmailDelivery(id!)).toEqual({ status: "deferred_daily_limit" });
+
+    // Still enforced: nothing is released.
+    expect(await releaseDailyLimitDeferrals()).toBe(0);
+    expect((await rowsOf([id!]))[0]!.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+
+    // Deferred mail does not take the delayed-step worker's e-mail capacity from other vendors.
+    expect(await countPendingSequenceEmails(getDb(), vendor.id)).toBe(0);
+    // Rolled back: the next round releases it before dispatching.
+    vi.stubEnv("EMAIL_DAILY_LIMIT_ENFORCED", "false");
+    await processDueEmailDeliveries({ limit: 0 });
+    const [released] = await rowsOf([id!]);
+    expect(released).toMatchObject({ status: "failed", attemptCount: 1, lastErrorCode: "daily_limit_deferred:network" });
+    expect(released!.nextAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toMatchObject({ limit: null, enforced: false, deferred: 1 });
+    expect(await countPendingSequenceEmails(getDb(), vendor.id)).toBe(1);
+
+    expect(await dispatchEmailDelivery(id!)).toEqual({ status: "sent" });
+    expect((await rowsOf([id!]))[0]).toMatchObject({ status: "sent", attemptCount: 2, lastErrorCode: null });
+  });
+
+  it("does not hold anything while enforcement is off; usage is only counted", async () => {
+    vi.stubEnv("EMAIL_DAILY_LIMIT_PER_VENDOR", "2");
+    const vendor = await createVendor();
+    const ids = await queueAs("sequence_email", vendor, "limit-off", 4, new Date("2000-01-01T00:00:00.000Z"));
+    const results = (await processDueSequenceEmailDeliveries({ limit: 4 })).filter((result) => ids.includes(result.deliveryId));
+    expect(results.map((result) => result.status)).toEqual(["sent", "sent", "sent", "sent"]);
+    const reminders = await queueAs("live_reminder", vendor, "limit-off-reminder", 1);
+    expect((await dispatchEmailDelivery(reminders[0]!)).status).not.toBe("skipped_daily_limit");
+    expect(sentFor(ids)).toHaveLength(4);
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 4, limit: null, enforced: false, deferred: 0, skippedToday: 0 });
+  });
+
+  it("goes on with the round when one row's claim transaction fails, and leaves that row retryable (review m1)", async () => {
+    enforceDailyLimit(10);
+    const vendor = await createVendor();
+    const ids = await queueAs("sequence_email", vendor, "limit-row-error", 3, new Date("2000-01-01T00:00:00.000Z"));
+    const transaction = vi.spyOn(getDb(), "$transaction").mockRejectedValueOnce(new Error("synthetic deadlock detected"));
+    try {
+      const results = (await processDueSequenceEmailDeliveries({ limit: 3 })).filter((result) => ids.includes(result.deliveryId));
+      expect(results.map((result) => result.status)).toEqual(["dispatch_error", "sent", "sent"]);
+    } finally {
+      transaction.mockRestore();
+    }
+    expect((await rowsOf(ids))[0]).toMatchObject({ status: "queued", attemptCount: 0, lastErrorCode: null });
+    expect(sentFor(ids)).toHaveLength(2);
+
+    const retried = (await processDueSequenceEmailDeliveries({ limit: 3 })).filter((result) => ids.includes(result.deliveryId));
+    expect(retried).toEqual([{ deliveryId: ids[0], status: "sent" }]);
+    expect(new Set(sentFor(ids)).size).toBe(3);
+  });
+
+  it("keeps the limit exact when sends of one vendor start at the same moment", async () => {
+    enforceDailyLimit(4);
+    provider.send.mockImplementation(slowProvider);
+    const vendor = await createVendor();
+    const ids = await queueAs("sequence_email", vendor, "limit-parallel", 8);
+
+    // Job rounds and post-response hooks dispatching different rows at once.
+    const results = await Promise.all(ids.map((id) => dispatchEmailDelivery(id)));
+
+    // Marketing threshold: 80 % of 4 = 3.
+    expect(results.filter((result) => result.status === "sent")).toHaveLength(3);
+    expect(sentFor(ids)).toHaveLength(3);
+    const rows = await rowsOf(ids);
+    expect(rows.filter((row) => row.status === "sent")).toHaveLength(3);
+    expect(rows.filter((row) => row.status === "queued" && row.attemptCount === 0 && row.lastErrorCode === EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toHaveLength(5);
+  });
+
+  it.each([
+    ["enforced", true],
+    ["not enforced", false],
+  ])("never claims or sends one row twice when two job rounds run at once (%s)", async (_label, enforced) => {
+    if (enforced) enforceDailyLimit(4);
+    // A slow provider lets the two rounds interleave.
+    provider.send.mockImplementation(slowProvider);
+    const vendor = await createVendor();
+    const ids = await queueAs("sequence_email", vendor, `limit-race-${enforced}`, 6, new Date("2000-01-01T00:00:00.000Z"));
+
+    const rounds = await Promise.all([
+      processDueSequenceEmailDeliveries({ limit: 6 }),
+      processDueSequenceEmailDeliveries({ limit: 6 }),
+    ]);
+    // Both rounds really raced for the same rows: the loser of a claim backed off.
+    const lost = rounds.flat().filter((result) => ids.includes(result.deliveryId) && ["claimed_elsewhere", "not_due"].includes(result.status));
+    expect(lost.length).toBeGreaterThan(0);
+
+    const sent = sentFor(ids);
+    expect(new Set(sent).size).toBe(sent.length);
+    const rows = await rowsOf(ids);
+    expect(rows.every((row) => row.attemptCount <= 1)).toBe(true);
+    if (enforced) {
+      expect(sent).toHaveLength(3);
+      expect(rows.filter((row) => row.status === "sent")).toHaveLength(3);
+      expect(rows.filter((row) => row.status === "queued" && row.lastErrorCode === EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toHaveLength(3);
+    } else {
+      expect(sent).toHaveLength(6);
+      expect(rows.every((row) => row.status === "sent")).toBe(true);
+    }
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_sent" } })).toBe(enforced ? 3 : 6);
+  });
+});
+
+describe("released daily-limit mail after the claim (WO-B10 review R-m1, R-m2)", () => {
+  const SIX_HOURS_MS = 6 * 60 * 60_000;
+  /** Stands in for the real 6-hour rule of the sequence e-mail send-time check. */
+  function sixHourRule() {
+    sequenceSnapshot.check.mockImplementation(async (delivery: { createdAt: Date }, now: Date) => delivery.createdAt.getTime() > now.getTime() - SIX_HOURS_MS);
+  }
+
+  /** A sequence e-mail created 10 hours ago, deferred by the limit and released a minute ago. */
+  async function releasedSequenceEmail(vendor: { id: string; name: string }, prefix: string, previous: string | null = null) {
+    const [id] = await queueAs("sequence_email", vendor, prefix, 1);
+    const releasedAt = new Date(Date.now() - 60_000);
+    await getDb().emailDelivery.update({
+      where: { id: id! },
+      data: {
+        createdAt: new Date(Date.now() - 10 * 60 * 60_000),
+        nextAttemptAt: releasedAt,
+        lastErrorCode: previous ? `${EMAIL_DAILY_LIMIT_DEFERRED_CODE}:${previous}` : EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+        ...(previous ? { status: "failed", attemptCount: 1 } : {}),
+      },
+    });
+    return { id: id!, releasedAt };
+  }
+
+  it("keeps measuring the 6-hour rule from the release after a transient failure, and sends the retry", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-retry");
+    let codeWhileSending: string | null | undefined;
+    provider.send.mockImplementationOnce(async () => {
+      codeWhileSending = (await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).lastErrorCode;
+      throw new TransactionalEmailError("network");
+    });
+
+    expect(await dispatchEmailDelivery(id)).toMatchObject({ status: "failed", errorCode: "network" });
+    // The claim cleared the deferral marker but kept the release time.
+    expect(codeWhileSending).toBe(`daily_limit_released:${releasedAt.getTime()}`);
+    const failed = await getDb().emailDelivery.findUniqueOrThrow({ where: { id } });
+    expect(failed).toMatchObject({ status: "failed", attemptCount: 1, lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:network` });
+    // The merchant sees the plain failure, and may requeue it.
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: id, status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.items[0]).toMatchObject({ id, canRetry: true });
+
+    await getDb().emailDelivery.update({ where: { id }, data: { nextAttemptAt: new Date() } });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: "sent", attemptCount: 2, lastErrorCode: null });
+    // The failed call and the retry, with the same provider idempotency key.
+    expect(sentFor([id])).toHaveLength(2);
+  });
+
+  it("keeps the release time when a crashed send's lease is recovered", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-stale");
+    // As the claim leaves it, then the process stopped mid-send.
+    await getDb().emailDelivery.update({
+      where: { id },
+      data: { status: "sending", attemptCount: 1, nextAttemptAt: null, claimedAt: new Date(Date.now() - 11 * 60_000), lastErrorCode: `daily_limit_released:${releasedAt.getTime()}` },
+    });
+    // A round of one: it only recovers the lease.
+    expect(await processDueSequenceEmailDeliveries({ limit: 1 })).toEqual([{ deliveryId: id, status: "recovered" }]);
+    const row = await getDb().emailDelivery.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({ status: "failed", lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:stale_delivery_lease` });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(sentFor([id])).toHaveLength(1);
+  });
+
+  it("refuses to requeue deferred mail, on the server too (review R-m2)", async () => {
+    const vendor = await createVendor();
+    const [id] = await queueAs("sequence_email", vendor, "deferred-requeue", 1);
+    const resumeAt = new Date(Date.now() + 60 * 60_000);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "failed", attemptCount: 1, nextAttemptAt: resumeAt, lastErrorCode: "daily_limit_deferred:network" } });
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: id!, status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.items[0]).toMatchObject({ id, canRetry: false });
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: id!, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "ineligible" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: id! } })).toMatchObject({
+      status: "failed",
+      attemptCount: 1,
+      nextAttemptAt: resumeAt,
+      lastErrorCode: "daily_limit_deferred:network",
+      manualRetryCount: 0,
+    });
+  });
+
+  it("requeues a released e-mail that failed again without replacing it as too old", async () => {
+    sixHourRule();
+    const vendor = await createVendor();
+    const { id, releasedAt } = await releasedSequenceEmail(vendor, "released-requeue");
+    await getDb().emailDelivery.update({
+      where: { id },
+      data: { status: "exhausted", attemptCount: 5, nextAttemptAt: null, lastErrorCode: `daily_limit_released:${releasedAt.getTime()}:network` },
+    });
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: id, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "requeued", previousStatus: "exhausted" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      status: "queued",
+      attemptCount: 0,
+      lastErrorCode: `daily_limit_released:${releasedAt.getTime()}`,
+    });
+    expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
+    expect(sentFor([id])).toHaveLength(1);
   });
 });
