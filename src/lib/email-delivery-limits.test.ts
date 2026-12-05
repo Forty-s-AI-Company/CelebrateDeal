@@ -1,16 +1,29 @@
 import { describe, expect, it, vi } from "vitest";
+import { EMAIL_SEQUENCE_START_CUTOFF_MS } from "@/lib/delayed-step-runs";
+import { LEARNER_NOTIFICATION_JOB_LIMITS } from "@/lib/learner-notification-job";
 import {
+  dailyLimitClass,
+  dailyLimitDeferredCode,
   dailyLimitDeferredWhere,
+  dailyLimitSkippedTodayWhere,
+  dailyLimitThreshold,
   dailyUsageWhere,
   EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+  EMAIL_DAILY_LIMIT_EXPIRING_TRIGGERS,
+  EMAIL_DAILY_LIMIT_MARKETING_TRIGGERS,
   EMAIL_DAILY_LIMIT_PER_VENDOR_DEFAULT,
+  EMAIL_DAILY_LIMIT_SKIPPED_CODE,
+  EMAIL_DAILY_LIMIT_TRANSACTIONAL_TRIGGERS,
   EMAIL_DELIVERY_BATCH_LIMIT_DEFAULT,
   EMAIL_DELIVERY_DISPATCH_MIN_WINDOW_MS,
   EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS,
+  EMAIL_DELIVERY_FOLLOWING_PASSES_RESERVE_MS,
+  EMAIL_PROVIDER_CALL_MAX_MS,
   emailDailyLimitPolicy,
   emailDeliveryBatchLimit,
   emailDeliveryDispatchDeadline,
-  isDailyLimitDeferrable,
+  failureBeforeDailyLimitDeferral,
+  isDailyLimitDeferredCode,
   loadEmailDailyUsage,
   parseEmailDailyLimitEnforced,
   parseEmailDailyLimitPerVendor,
@@ -46,18 +59,65 @@ describe("email delivery limit settings", () => {
       EMAIL_DAILY_LIMIT_ENFORCED: "true",
     } as unknown as NodeJS.ProcessEnv)).toEqual({ limit: 250, enforced: true });
   });
+});
 
-  it("never defers sign-in, verification, sequence or delayed automation mail", () => {
-    for (const trigger of ["form_submission_verification", "student_portal_magic_link", "sequence_email", "automation_step"]) {
-      expect(isDailyLimitDeferrable(trigger)).toBe(false);
+describe("daily limit classes (review M1)", () => {
+  it("never holds transactional mail; unknown triggers count as transactional", () => {
+    for (const trigger of [...EMAIL_DAILY_LIMIT_TRANSACTIONAL_TRIGGERS, "some_future_trigger"]) {
+      expect(dailyLimitClass(trigger)).toBe("transactional");
+      expect(dailyLimitThreshold("transactional", 10)).toBe(Number.POSITIVE_INFINITY);
     }
-    for (const trigger of ["registration_confirmed", "live_reminder", "post_live_followup", "automation", "fixed_session_cancelled"]) {
-      expect(isDailyLimitDeferrable(trigger)).toBe(true);
+    // Payment receipts, registration confirmations, fixed-session notices,
+    // consultation and other immediate automation replies, sign-in and verification.
+    for (const trigger of ["order_paid", "registration_confirmed", "fixed_session_cancelled", "automation", "student_portal_magic_link", "form_submission_verification"]) {
+      expect(dailyLimitClass(trigger)).toBe("transactional");
     }
+  });
+
+  it("ends reminders at the limit and holds marketing mail first, at 80 %", () => {
+    expect([...EMAIL_DAILY_LIMIT_EXPIRING_TRIGGERS]).toEqual(["live_reminder", "before_live", "during_live"]);
+    for (const trigger of EMAIL_DAILY_LIMIT_EXPIRING_TRIGGERS) expect(dailyLimitClass(trigger)).toBe("expiring");
+    for (const trigger of ["sequence_email", "automation_step", "post_live_followup"]) {
+      expect(EMAIL_DAILY_LIMIT_MARKETING_TRIGGERS).toContain(trigger);
+      expect(dailyLimitClass(trigger)).toBe("marketing");
+    }
+    expect(dailyLimitThreshold("expiring", 100)).toBe(100);
+    expect(dailyLimitThreshold("marketing", 100)).toBe(80);
+    expect(dailyLimitThreshold("marketing", 1)).toBe(1);
+    // No trigger is in two classes.
+    const listed = [...EMAIL_DAILY_LIMIT_TRANSACTIONAL_TRIGGERS, ...EMAIL_DAILY_LIMIT_EXPIRING_TRIGGERS, ...EMAIL_DAILY_LIMIT_MARKETING_TRIGGERS];
+    expect(new Set(listed).size).toBe(listed.length);
+  });
+
+  it("keeps an earlier failure reason after the deferral marker (review m4)", () => {
+    expect(dailyLimitDeferredCode(null)).toBe(EMAIL_DAILY_LIMIT_DEFERRED_CODE);
+    expect(dailyLimitDeferredCode("network")).toBe("daily_limit_deferred:network");
+    // Deferred again: the marker is not stacked.
+    expect(dailyLimitDeferredCode("daily_limit_deferred:network")).toBe("daily_limit_deferred:network");
+    expect(dailyLimitDeferredCode(EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toBe(EMAIL_DAILY_LIMIT_DEFERRED_CODE);
+    expect(failureBeforeDailyLimitDeferral("daily_limit_deferred:network")).toBe("network");
+    expect(failureBeforeDailyLimitDeferral(EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toBeNull();
+    expect(failureBeforeDailyLimitDeferral("network")).toBeNull();
+    expect(isDailyLimitDeferredCode("daily_limit_deferred:internal")).toBe(true);
+    expect(isDailyLimitDeferredCode("daily_limit_deferredx")).toBe(false);
+    expect(isDailyLimitDeferredCode(EMAIL_DAILY_LIMIT_SKIPPED_CODE)).toBe(false);
+    expect(isDailyLimitDeferredCode(null)).toBe(false);
   });
 });
 
-describe("dispatch time budget", () => {
+describe("dispatch time budget (review M2)", () => {
+  it("leaves the later passes their time before the sequence work's start cutoff", () => {
+    // Budget + the last provider call it may start + the LINE, learner
+    // notification, repair and purge passes = the sequence start cutoff.
+    expect(EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS + EMAIL_PROVIDER_CALL_MAX_MS + EMAIL_DELIVERY_FOLLOWING_PASSES_RESERVE_MS)
+      .toBe(EMAIL_SEQUENCE_START_CUTOFF_MS);
+    // Learner notifications stop at their own deadline, inside the reserve.
+    expect(LEARNER_NOTIFICATION_JOB_LIMITS.deadlineMs).toBeLessThan(EMAIL_DELIVERY_FOLLOWING_PASSES_RESERVE_MS);
+    // The batch limit is not part of the sum: any EMAIL_DELIVERY_BATCH_LIMIT ends at the same deadline.
+    const startedAt = 5_000_000;
+    expect(emailDeliveryDispatchDeadline(startedAt, startedAt + 1_000)).toBe(startedAt + EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS);
+  });
+
   it("ends the pass at the route budget, but always leaves the minimum window", () => {
     const startedAt = 1_000_000;
     expect(emailDeliveryDispatchDeadline(startedAt, startedAt + 2_000)).toBe(startedAt + EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS);
@@ -91,16 +151,29 @@ describe("Taiwan calendar day", () => {
     expect(dailyLimitDeferredWhere("vendor-a")).toEqual({
       vendorId: "vendor-a",
       status: { in: ["queued", "failed"] },
-      lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+      lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE },
+    });
+    expect(dailyLimitSkippedTodayWhere("vendor-a", now)).toEqual({
+      vendorId: "vendor-a",
+      status: "suppressed",
+      lastErrorCode: EMAIL_DAILY_LIMIT_SKIPPED_CODE,
+      updatedAt: { gte: new Date("2026-08-09T16:00:00.000Z"), lt: new Date("2026-08-10T16:00:00.000Z") },
     });
   });
 
   it("loads the merchant's usage with the current policy", async () => {
     const now = new Date("2026-08-10T03:00:00.000Z");
-    const count = vi.fn().mockResolvedValueOnce(42).mockResolvedValueOnce(3);
+    const count = vi.fn().mockResolvedValueOnce(42).mockResolvedValueOnce(3).mockResolvedValueOnce(2);
     await expect(loadEmailDailyUsage({ emailDelivery: { count } } as never, "vendor-a", now, { limit: 100, enforced: true }))
-      .resolves.toEqual({ usedToday: 42, limit: 100, enforced: true, deferred: 3 });
+      .resolves.toEqual({ usedToday: 42, limit: 100, enforced: true, deferred: 3, skippedToday: 2 });
     expect(count).toHaveBeenNthCalledWith(1, { where: dailyUsageWhere("vendor-a", now) });
     expect(count).toHaveBeenNthCalledWith(2, { where: dailyLimitDeferredWhere("vendor-a") });
+    expect(count).toHaveBeenNthCalledWith(3, { where: dailyLimitSkippedTodayWhere("vendor-a", now) });
+  });
+
+  it("hides the placeholder limit while the limit is not enforced (review m5)", async () => {
+    const count = vi.fn().mockResolvedValue(0);
+    await expect(loadEmailDailyUsage({ emailDelivery: { count } } as never, "vendor-a", new Date(), { limit: 1000, enforced: false }))
+      .resolves.toMatchObject({ limit: null, enforced: false });
   });
 });

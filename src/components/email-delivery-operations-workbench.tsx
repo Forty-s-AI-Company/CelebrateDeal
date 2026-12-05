@@ -9,7 +9,8 @@ import {
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card } from "@/components/ui";
 import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations-contract";
-import { describeEmailDeliveryError, isDailyLimitDeferral } from "@/lib/email-delivery-error-reasons";
+import { describeEmailDeliveryReason, type EmailDeliveryReasonTone } from "@/lib/email-delivery-error-reasons";
+import { dailyLimitThreshold } from "@/lib/email-delivery-limits";
 
 type EmailDeliveryListItem = NonNullable<EmailDeliveryOperationsActionState["result"]>["items"][number];
 
@@ -45,36 +46,73 @@ function DeliveryBadge({ status }: { status: string }) {
   return <Badge tone={presentation.tone}>{presentation.label}</Badge>;
 }
 
-/** WO-B10: plain-language reason only; never the raw code or the provider's name. */
+const reasonToneClass: Record<EmailDeliveryReasonTone, string> = {
+  error: "bg-red-50 text-red-800",
+  info: "bg-blue-50 text-blue-900",
+  warning: "bg-orange-50 text-orange-900",
+  neutral: "bg-slate-100 text-slate-700",
+};
+
+/**
+ * WO-B10: plain-language reason only; never the raw code or the provider's
+ * name. Review m3: a normal outcome (replaced, cancelled, opted out) is grey,
+ * not a red error. Review m4: a deferred delivery that had failed before also
+ * shows that earlier reason.
+ */
 function DeliveryReason({ code }: { code: string | null }) {
-  const reason = describeEmailDeliveryError(code);
+  const reason = describeEmailDeliveryReason(code);
   if (!reason) return null;
-  if (isDailyLimitDeferral(code)) {
-    return <p className="mt-3 rounded-md bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-900">{reason}</p>;
-  }
-  return <p className="mt-3 rounded-md bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">{reason}</p>;
+  return (
+    <div className="mt-3 grid gap-1.5">
+      <p data-reason-tone={reason.tone} className={`rounded-md px-3 py-2 text-xs font-semibold ${reasonToneClass[reason.tone]}`}>{reason.text}</p>
+      {reason.earlier ? (
+        <p data-reason-tone={reason.earlier.tone} className={`rounded-md px-3 py-2 text-xs font-semibold ${reasonToneClass[reason.earlier.tone]}`}>延後前的狀況：{reason.earlier.text}</p>
+      ) : null}
+    </div>
+  );
 }
 
 type DailyUsage = NonNullable<EmailDeliveryOperationsActionState["result"]>["dailyUsage"];
 
-/** WO-B10: today's mail against the per-vendor daily limit, and what it held back. */
+/**
+ * WO-B10: today's mail, and what the per-vendor daily limit held back. Review
+ * m5: while the limit is not enforced, no limit number is shown.
+ */
 function DailyUsagePanel({ usage }: { usage: DailyUsage }) {
-  const reached = usage.usedToday >= usage.limit;
+  const limit = usage.enforced ? usage.limit : null;
+  const reached = limit !== null && usage.usedToday >= limit;
+  const marketingHeld = limit !== null && !reached && usage.usedToday >= dailyLimitThreshold("marketing", limit);
   return (
     <Card>
       <div className="flex items-center gap-2 text-sm font-semibold text-slate-800"><Gauge size={17} aria-hidden="true" />今日寄信用量</div>
       <div className="mt-3 flex flex-wrap items-baseline gap-x-6 gap-y-2">
-        <p className="text-sm text-slate-700">今日已寄 <strong className="text-2xl font-bold text-slate-950">{usage.usedToday}</strong>／上限 <strong className="text-slate-950">{usage.limit}</strong> 封</p>
-        <p className="text-sm text-slate-700">因每日上限延後 <strong className="text-slate-950">{usage.deferred}</strong> 封</p>
+        <p className="text-sm text-slate-700">
+          今日已寄 <strong className="text-2xl font-bold text-slate-950">{usage.usedToday}</strong>
+          {limit !== null ? <>／上限 <strong className="text-slate-950">{limit}</strong></> : null} 封
+        </p>
+        {usage.enforced || usage.deferred > 0 ? (
+          <p className="text-sm text-slate-700">因每日上限延後 <strong className="text-slate-950">{usage.deferred}</strong> 封</p>
+        ) : null}
+        {usage.enforced || usage.skippedToday > 0 ? (
+          <p className="text-sm text-slate-700">今日因上限未寄出的提醒 <strong className="text-slate-950">{usage.skippedToday}</strong> 封</p>
+        ) : null}
       </div>
-      <p className="mt-2 text-xs text-slate-600">
-        {usage.enforced
-          ? "超過上限的信會延到明天（台灣時間 0 點後）自動寄出，不算寄送失敗，也不會用掉重試次數。登入與 Email 驗證信、追銷序列信與自動化延遲信不會因上限延後。"
-          : "目前只統計用量，不會因上限延後任何信。平台日後開啟上限時，超過的信會延到明天（台灣時間）自動寄出。"}
-        用量以台灣時間每天 0 點重新計算，含已寄出與正在寄送的信。
-      </p>
-      {usage.enforced && reached ? (
-        <p role="status" className="mt-3 rounded-md bg-orange-50 px-3 py-2 text-sm font-semibold text-orange-900">今天的寄信量已達上限，其餘到期的信會在明天自動寄出。</p>
+      {usage.enforced ? (
+        <ul className="mt-2 grid list-disc gap-1 pl-5 text-xs text-slate-600">
+          <li>報名成功、付款收據、場次異動、預約確認、登入與 Email 驗證信：一律照常寄出，只計入用量。</li>
+          <li>追銷序列信、自動化延遲信與課後通知：用量達上限的八成時先延後，在下一個台灣日自動寄出，不算寄送失敗，也不會用掉重試次數。</li>
+          <li>開播提醒：用量達上限時不再寄出（過了時間就沒有意義），紀錄會標示「因每日上限未寄出」。</li>
+          <li>用量以台灣時間每天 0 點重新計算，含已寄出與正在寄送的信。</li>
+        </ul>
+      ) : (
+        <p className="mt-2 text-xs text-slate-600">
+          目前尚未設定每日上限，只統計用量，所有信都會照常寄出。用量以台灣時間每天 0 點重新計算，含已寄出與正在寄送的信。
+        </p>
+      )}
+      {reached ? (
+        <p role="status" className="mt-3 rounded-md bg-orange-50 px-3 py-2 text-sm font-semibold text-orange-900">今天的寄信量已達上限：開播提醒今天不再寄出，追銷與課後信會在明天自動寄出；交易與驗證類通知照常寄送。</p>
+      ) : marketingHeld ? (
+        <p role="status" className="mt-3 rounded-md bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-900">今天的寄信量已達上限的八成：追銷與課後信改到明天自動寄出，剩下的額度留給開播提醒。</p>
       ) : null}
     </Card>
   );

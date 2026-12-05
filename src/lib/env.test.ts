@@ -86,6 +86,10 @@ describe("e-mail throughput and daily limit preflight (WO-B10)", () => {
     const enforced = check(report, "EMAIL_DAILY_LIMIT_ENFORCED", "pass")?.message;
     expect(enforced).toContain("延到隔日");
     expect(enforced).toContain("回滾");
+    // Review M1/m4: the message states what each class of mail does and that rollback releases deferred mail.
+    expect(enforced).toContain("交易與驗證類信照常寄出");
+    expect(enforced).toContain("開播提醒在用量達上限時不再寄出");
+    expect(enforced).toContain("下一輪寄信工作放出");
   });
 
   it.each([

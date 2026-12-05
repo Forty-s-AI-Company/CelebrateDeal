@@ -126,13 +126,14 @@ describe("email delivery merchant operations", () => {
       page: 3,
       pageSize: 25,
       counts: { sent: 40, failed: 11, activeSuppressions: 3 },
-      dailyUsage: { usedToday: 51, deferred: 51, limit: 1_000, enforced: false },
+      dailyUsage: { usedToday: 51, deferred: 51, skippedToday: 51, limit: null, enforced: false },
       items: [{ recipientMaskedEmail: "l***@example.test", canRetry: true, manualRetryCount: 1 }],
     });
     // WO-B10: today's usage and deferrals are counted for this vendor only.
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", OR: expect.any(Array) }) });
-    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: "daily_limit_deferred" }) });
-    expect(database.emailDelivery.count).toHaveBeenCalledTimes(3);
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: { startsWith: "daily_limit_deferred" } }) });
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: "daily_limit_skipped" }) });
+    expect(database.emailDelivery.count).toHaveBeenCalledTimes(4);
     expect(database.emailDelivery.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],

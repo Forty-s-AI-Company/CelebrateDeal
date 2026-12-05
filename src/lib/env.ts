@@ -440,8 +440,8 @@ function emailDeliveryLimitChecks(env: NodeJS.ProcessEnv): EnvCheck[] {
     !enforced.valid
       ? { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "fail", message: `${EMAIL_DAILY_LIMIT_ENFORCED_ENV} 只接受 true 或 false（未設定＝只統計、不延後）；目前的值在執行時會被視為未啟用` }
       : enforced.enforced
-        ? { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限已強制：超過上限的到期信延到隔日（台灣時間）再寄，不算失敗；登入與驗證信、追銷序列信與自動化延遲信不延後。回滾＝移除此變數後重新部署" }
-        : { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限未強制：只統計並在寄送管理頁顯示用量，不延後任何信" },
+        ? { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限已強制：交易與驗證類信照常寄出只計量；追銷序列、自動化延遲信與課後通知在用量達八成時延到隔日（台灣時間）再寄，不算失敗；開播提醒在用量達上限時不再寄出並標示原因。回滾＝移除此變數後重新部署，已延後的信會在下一輪寄信工作放出" }
+        : { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限未強制：只統計並在寄送管理頁顯示用量，不延後也不略過任何信（先前延後的信會在下一輪寄信工作放出）" },
   ];
 }
 

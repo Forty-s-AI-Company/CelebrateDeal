@@ -26,7 +26,7 @@ const trusted: EmailDeliveryOperationsActionState = {
     criteria: { query: "", status: "ALL", trigger: "ALL", page: 1 },
     items: [],
     counts: { failed: 1, activeSuppressions: 2 },
-    dailyUsage: { usedToday: 12, limit: 1000, enforced: false, deferred: 0 },
+    dailyUsage: { usedToday: 12, limit: null, enforced: false, deferred: 0, skippedToday: 0 },
     totalItems: 0,
     page: 1,
     totalPages: 1,
@@ -59,7 +59,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
           canRetry: true,
         }],
         counts: { failed: 1, activeSuppressions: 0 },
-        dailyUsage: { usedToday: 0, limit: 1000, enforced: false, deferred: 0 },
+        dailyUsage: { usedToday: 0, limit: null, enforced: false, deferred: 0, skippedToday: 0 },
         totalItems: 1,
         page: 1,
         totalPages: 1,
@@ -167,49 +167,117 @@ describe("EmailDeliveryOperationsWorkbench", () => {
     expect(html).not.toContain(">network<");
   });
 
-  it("shows today's usage against the limit and explains that it is only counted when not enforced", () => {
+  it("shows only today's usage while no limit is enforced, without the placeholder number (review m5)", () => {
     const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
     expect(html).toContain("今日寄信用量");
-    expect(html).toContain("今日已寄 <strong class=\"text-2xl font-bold text-slate-950\">12</strong>／上限 <strong class=\"text-slate-950\">1000</strong> 封");
-    expect(html).toContain("因每日上限延後 <strong class=\"text-slate-950\">0</strong> 封");
-    expect(html).toContain("目前只統計用量，不會因上限延後任何信。");
+    expect(html).toContain("今日已寄 <strong class=\"text-2xl font-bold text-slate-950\">12</strong> 封");
+    expect(html).not.toContain("上限 <strong");
+    expect(html).not.toContain("1000");
+    expect(html).toContain("目前尚未設定每日上限，只統計用量，所有信都會照常寄出。");
+    expect(html).not.toContain("因每日上限延後");
     expect(html).not.toContain("今天的寄信量已達上限");
   });
 
-  it("explains enforced deferrals as next-day sends, not failures", () => {
+  it("still shows mail deferred earlier while the limit is off, so the merchant sees it being released", () => {
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, dailyUsage: { usedToday: 5, limit: null, enforced: false, deferred: 7, skippedToday: 0 } } };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(html).toContain("因每日上限延後 <strong class=\"text-slate-950\">7</strong> 封");
+    expect(html).not.toContain("上限 <strong");
+  });
+
+  it("explains what the enforced limit does to each kind of mail (review M1)", () => {
     const deferredItem = {
       id: "email_deferred_by_limit",
       recipientMaskedEmail: "d***@example.test",
-      status: "queued",
-      trigger: "registration_confirmed",
-      attemptCount: 0,
+      status: "failed",
+      trigger: "sequence_email",
+      attemptCount: 1,
       maxAttempts: 5,
       manualRetryCount: 0,
       createdAtLabel: "2026/12/05 06:00",
       sentAtLabel: null,
       nextAttemptAtLabel: "2026/12/06 00:00",
       lastManualRetryAtLabel: null,
-      lastErrorCode: "daily_limit_deferred",
+      lastErrorCode: "daily_limit_deferred:network",
+      canRetry: false,
+    };
+    const skippedItem = {
+      ...deferredItem,
+      id: "email_skipped_by_limit",
+      status: "suppressed",
+      trigger: "live_reminder",
+      attemptCount: 0,
+      nextAttemptAtLabel: null,
+      lastErrorCode: "daily_limit_skipped",
+    };
+    hookState.actionState = {
+      status: "success",
+      message: "找到 2 筆寄送紀錄。",
+      result: {
+        ...trusted.result!,
+        items: [deferredItem, skippedItem],
+        totalItems: 2,
+        dailyUsage: { usedToday: 300, limit: 300, enforced: true, deferred: 42, skippedToday: 3 },
+      },
+    };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(html).toContain("今日已寄 <strong class=\"text-2xl font-bold text-slate-950\">300</strong>／上限 <strong class=\"text-slate-950\">300</strong> 封");
+    expect(html).toContain("因每日上限延後 <strong class=\"text-slate-950\">42</strong> 封");
+    expect(html).toContain("今日因上限未寄出的提醒 <strong class=\"text-slate-950\">3</strong> 封");
+    expect(html).toContain("報名成功、付款收據、場次異動、預約確認、登入與 Email 驗證信：一律照常寄出，只計入用量。");
+    expect(html).toContain("追銷序列信、自動化延遲信與課後通知：用量達上限的八成時先延後");
+    expect(html).toContain("開播提醒：用量達上限時不再寄出");
+    expect(html).toContain("今天的寄信量已達上限：開播提醒今天不再寄出，追銷與課後信會在明天自動寄出；交易與驗證類通知照常寄送。");
+    // Deferred: blue, with the failure it had before (review m4).
+    expect(html).toContain("這封信延後寄送，會在「預計處理」的時間後自動寄出");
+    expect(html).toContain("延後前的狀況：寄送服務連線暫時失敗，系統會自動重試。");
+    expect(html).toContain('data-reason-tone="info" class="rounded-md px-3 py-2 text-xs font-semibold bg-blue-50 text-blue-900"');
+    // Skipped reminder: its own reason, not "replaced".
+    expect(html).toContain("因每日上限未寄出");
+    expect(html).toContain('data-reason-tone="warning"');
+    expect(html).not.toContain("daily_limit");
+    expect(html).not.toContain("目前尚未設定每日上限");
+  });
+
+  it("says marketing mail is held once usage reaches 80 % of the limit", () => {
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, dailyUsage: { usedToday: 85, limit: 100, enforced: true, deferred: 4, skippedToday: 0 } } };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(html).toContain("今天的寄信量已達上限的八成：追銷與課後信改到明天自動寄出");
+    expect(html).not.toContain("今天的寄信量已達上限：");
+  });
+
+  it("shows normal outcomes in grey, not as red errors (review m3)", () => {
+    const base = {
+      recipientMaskedEmail: "s***@example.test",
+      status: "suppressed",
+      trigger: "live_reminder",
+      attemptCount: 0,
+      maxAttempts: 5,
+      manualRetryCount: 0,
+      createdAtLabel: "2026/12/05 06:00",
+      sentAtLabel: null,
+      nextAttemptAtLabel: null,
+      lastManualRetryAtLabel: null,
       canRetry: false,
     };
     hookState.actionState = {
       status: "success",
-      message: "找到 1 筆寄送紀錄。",
+      message: "",
       result: {
         ...trusted.result!,
-        items: [deferredItem],
-        totalItems: 1,
-        dailyUsage: { usedToday: 300, limit: 300, enforced: true, deferred: 42 },
+        items: [
+          { ...base, id: "email_session_cancelled", lastErrorCode: "session_cancelled" },
+          { ...base, id: "email_session_changed", lastErrorCode: "session_changed" },
+        ],
+        totalItems: 2,
       },
     };
     const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
-    expect(html).toContain("因每日上限延後 <strong class=\"text-slate-950\">42</strong> 封");
-    expect(html).toContain("超過上限的信會延到明天（台灣時間 0 點後）自動寄出，不算寄送失敗");
-    expect(html).toContain("今天的寄信量已達上限，其餘到期的信會在明天自動寄出。");
-    expect(html).toContain("今天的寄信量已達每日上限，這封信會在明天（台灣時間 0 點後）自動寄出。");
-    expect(html).toContain("bg-blue-50");
-    expect(html).not.toContain("daily_limit_deferred");
-    expect(html).not.toContain("目前只統計用量");
+    expect(html).toContain("場次已取消，舊提醒不會寄送。");
+    expect(html).toContain("學員已改報其他場次，舊提醒不會寄送。");
+    expect(html).not.toContain("請聯絡客服");
+    expect(html).not.toContain("bg-red-50");
+    expect(html).toContain('data-reason-tone="neutral"');
   });
 
   it("keeps merchant copy free of banned jargon and light text colours", () => {
