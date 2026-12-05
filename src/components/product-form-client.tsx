@@ -2,6 +2,7 @@
 
 import { useActionState, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { upsertProductAction } from "@/app/actions/product-server-actions";
+import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
 import { MediaUploadField } from "@/components/media-upload-field";
 import { Field, FormErrorSummary, SelectField, SubmitButton, TextArea, useFieldMessages } from "@/components/ui";
 import {
@@ -424,6 +425,8 @@ export function ProductFormClient({
   }
 
   return (
+    <>
+    <UnsavedChangesGuard />
     <form ref={formRef} key={state.version} action={formAction} onSubmit={submitNatively} className="grid gap-4" aria-busy={pending || nativePending}>
       {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
       <input type="hidden" name="_csrf" value={csrfToken} />
@@ -574,5 +577,6 @@ export function ProductFormClient({
         </div>
       </div>
     </form>
+    </>
   );
 }
