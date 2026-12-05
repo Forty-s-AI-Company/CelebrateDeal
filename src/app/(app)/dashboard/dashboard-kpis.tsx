@@ -1,4 +1,6 @@
 import { Card } from "@/components/ui";
+import { MetricHelp } from "@/components/metric-help";
+import type { MetricKey } from "@/lib/metric-definitions";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -98,20 +100,20 @@ function DashboardKpiContent({ data }: { data: DashboardKpiData }) {
     ? Math.round((data.verifiedRegistrationCount / data.viewCount) * 1000) / 10
     : 0;
   const conversionDisplay = conversionRate > 100 ? "超過 100%（口徑不同）" : `${conversionRate}%`;
-  const kpis = [
-    { label: "近 7 天觀看人次", value: data.viewCount, tone: "blue" },
-    { label: "近 7 天報名", value: data.registrationCount, tone: "green" },
-    { label: "完成 Email 驗證", value: data.verifiedRegistrationCount, tone: "green" },
-    { label: "商品點擊", value: data.productClicks, tone: "orange" },
-    { label: "近 7 天訂單建立", value: data.orderCreatedCount, tone: "orange" },
-    { label: "近 7 天建立、完成付款且未退款的訂單", value: data.paidOrderCount, tone: "green" },
-    { label: "近 7 天建立、完成付款且未退款的金額（TWD）", value: formatCurrency(data.paidAmountCents, "TWD"), tone: "green" },
-    { label: "Email 寄送成功", value: data.emailSentCount, tone: "green" },
-    { label: "Email 寄送失敗（含重試用盡）", value: data.emailFailedCount, tone: "orange" },
-    { label: "已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）", value: conversionDisplay, tone: "gray" },
-    { label: "近 7 天真實留言", value: data.viewerMessageCount, tone: "green" },
-    { label: "排程留言腳本（設定數）", value: data.scheduledMessageCount, tone: "gray" },
-  ] as const;
+  const kpis: ReadonlyArray<{ metric: MetricKey; label: string; value: string | number; tone: string }> = [
+    { metric: "views", label: "近 7 天觀看人次", value: data.viewCount, tone: "blue" },
+    { metric: "registrations", label: "近 7 天報名", value: data.registrationCount, tone: "green" },
+    { metric: "verifiedRegistrations", label: "完成 Email 驗證", value: data.verifiedRegistrationCount, tone: "green" },
+    { metric: "productClicks", label: "商品點擊", value: data.productClicks, tone: "orange" },
+    { metric: "ordersCreated", label: "近 7 天訂單建立", value: data.orderCreatedCount, tone: "orange" },
+    { metric: "paidOrders", label: "近 7 天建立、完成付款且未退款的訂單", value: data.paidOrderCount, tone: "green" },
+    { metric: "paidAmount", label: "近 7 天建立、完成付款且未退款的金額（TWD）", value: formatCurrency(data.paidAmountCents, "TWD"), tone: "green" },
+    { metric: "emailSent", label: "Email 寄送成功", value: data.emailSentCount, tone: "green" },
+    { metric: "emailFailed", label: "Email 寄送失敗（含重試用盡）", value: data.emailFailedCount, tone: "orange" },
+    { metric: "viewToRegistrationRatio", label: "已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）", value: conversionDisplay, tone: "gray" },
+    { metric: "viewerMessages", label: "近 7 天真實留言", value: data.viewerMessageCount, tone: "green" },
+    { metric: "scheduledMessages", label: "排程留言腳本（設定數）", value: data.scheduledMessageCount, tone: "gray" },
+  ];
 
   // Zero activity is a display state, not evidence that the merchant is new.
   // Preserve every metric behind a keyboard-accessible native disclosure.
@@ -124,6 +126,7 @@ function DashboardKpiContent({ data }: { data: DashboardKpiData }) {
           <Card key={kpi.label}>
             <p className="text-sm text-slate-600">{kpi.label}</p>
             <p className="mt-3 text-3xl font-semibold text-slate-950">{kpi.value}</p>
+            <MetricHelp metric={kpi.metric} className="mt-2" />
           </Card>
         ))}
       </div>

@@ -1,5 +1,7 @@
 import { notFound } from "next/navigation";
 import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
+import { MetricHelp } from "@/components/metric-help";
+import type { MetricKey } from "@/lib/metric-definitions";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
@@ -284,26 +286,26 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
       />
       <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(auth)} nextPath={`/lives/${encodeURIComponent(live.id)}/analytics`} operation="匯出含觀眾留言的 CSV" /></div>
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-        <Card><p className="text-sm text-slate-500">觀看人次</p><p className="mt-2 text-3xl font-semibold">{pageViews}</p></Card>
-        <Card><p className="text-sm text-slate-500">報名</p><p className="mt-2 text-3xl font-semibold">{registrationCount}</p></Card>
-        <Card><p className="text-sm text-slate-500">Email 已驗證</p><p className="mt-2 text-3xl font-semibold">{verifiedSubmissionCount}</p></Card>
-        <Card><p className="text-sm text-slate-500">商品點擊</p><p className="mt-2 text-3xl font-semibold">{productClicks}</p></Card>
-        <Card><p className="text-sm text-slate-500">按鈕點擊</p><p className="mt-2 text-3xl font-semibold">{ctaClicks}</p></Card>
-        <Card><p className="text-sm text-slate-500">播放進度</p><p className="mt-2 text-3xl font-semibold">{progressEvents}</p></Card>
-        <Card><p className="text-sm text-slate-500">真實觀眾留言</p><p className="mt-2 text-3xl font-semibold">{realViewerMessageCount}</p><p className="mt-1 text-xs text-slate-500">只計已驗證觀眾可見留言</p></Card>
-        <Card><p className="text-sm text-slate-500">直播來源訂單（含待付款、已付款、失敗）</p><p className="mt-2 text-3xl font-semibold">{liveOrderCount}</p><p className="mt-1 text-xs text-slate-500">只計直播來源已驗證報名</p></Card>
-        <Card><p className="text-sm text-slate-500">直播來源已付款訂單</p><p className="mt-2 text-3xl font-semibold">{livePaidOrderCount}</p></Card>
-        <Card><p className="text-sm text-slate-500">直播來源未付款訂單</p><p className="mt-2 text-3xl font-semibold">{Math.max(liveOrderCount - livePaidOrderCount, 0)}</p><p className="mt-1 text-xs text-slate-500">未成交（待付款、失敗、取消或售完退款）</p></Card>
-        <Card><p className="text-sm text-slate-500">Email 成功</p><p className="mt-2 text-3xl font-semibold">{emailSentCount}</p></Card>
-        <Card><p className="text-sm text-slate-500">Email 失敗</p><p className="mt-2 text-3xl font-semibold">{emailFailedCount}</p><p className="mt-1 text-xs text-slate-500">含重試耗盡</p></Card>
-        <Card><p className="text-sm text-slate-500">排程留言腳本</p><p className="mt-2 text-3xl font-semibold">{scheduledMessageCount}</p><p className="mt-1 text-xs text-slate-500">設定數，不列入轉換率</p></Card>
+        <Card><p className="text-sm text-slate-500">觀看人次</p><p className="mt-2 text-3xl font-semibold">{pageViews}</p><MetricHelp metric="views" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">報名</p><p className="mt-2 text-3xl font-semibold">{registrationCount}</p><MetricHelp metric="registrations" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">Email 已驗證</p><p className="mt-2 text-3xl font-semibold">{verifiedSubmissionCount}</p><MetricHelp metric="verifiedRegistrations" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">商品點擊</p><p className="mt-2 text-3xl font-semibold">{productClicks}</p><MetricHelp metric="productClicks" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">按鈕點擊</p><p className="mt-2 text-3xl font-semibold">{ctaClicks}</p><MetricHelp metric="buttonClicks" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">播放進度</p><p className="mt-2 text-3xl font-semibold">{progressEvents}</p><MetricHelp metric="playProgress" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">真實觀眾留言</p><p className="mt-2 text-3xl font-semibold">{realViewerMessageCount}</p><p className="mt-1 text-xs text-slate-500">只計已驗證觀眾可見留言</p><MetricHelp metric="viewerMessages" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">直播來源訂單（含待付款、已付款、失敗）</p><p className="mt-2 text-3xl font-semibold">{liveOrderCount}</p><p className="mt-1 text-xs text-slate-500">只計直播來源已驗證報名</p><MetricHelp metric="liveCheckouts" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">直播來源已付款訂單</p><p className="mt-2 text-3xl font-semibold">{livePaidOrderCount}</p><MetricHelp metric="livePaidOrders" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">直播來源未付款訂單</p><p className="mt-2 text-3xl font-semibold">{Math.max(liveOrderCount - livePaidOrderCount, 0)}</p><p className="mt-1 text-xs text-slate-500">未成交（待付款、失敗、取消或售完退款）</p><MetricHelp metric="liveUnpaidOrders" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">Email 成功</p><p className="mt-2 text-3xl font-semibold">{emailSentCount}</p><MetricHelp metric="emailSent" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">Email 失敗</p><p className="mt-2 text-3xl font-semibold">{emailFailedCount}</p><p className="mt-1 text-xs text-slate-500">含重試耗盡</p><MetricHelp metric="emailFailed" className="mt-2" /></Card>
+        <Card><p className="text-sm text-slate-500">排程留言腳本</p><p className="mt-2 text-3xl font-semibold">{scheduledMessageCount}</p><p className="mt-1 text-xs text-slate-500">設定數，不列入轉換率</p><MetricHelp metric="scheduledMessages" className="mt-2" /></Card>
       </div>
       <section className="mt-6" aria-labelledby="live-replay-title">
         <Card>
           <h2 id="live-replay-title" className="text-lg font-semibold text-slate-950">直播現場 vs 回放長尾</h2>
           <p className="mt-1 text-sm text-slate-500">以直播實際結束時間切分已驗證觀看與付費交易；直播尚未結束時，回放數據為 0。</p>
           <div className="mt-5 grid gap-4 md:grid-cols-3">
-            <ComparisonCard label="觀看人次" live={liveViewerSessions.length} replay={replayViewerSessions.length} />
+            <ComparisonCard label="觀看人次" help="views" live={liveViewerSessions.length} replay={replayViewerSessions.length} />
             <ComparisonCard label="付費訂單" live={liveCommerce._count._all} replay={replayCommerce._count._all} />
             <ComparisonCard label="營收" live={formatTwd(liveCommerce._sum.grossAmountCents ?? 0)} replay={formatTwd(replayCommerce._sum.grossAmountCents ?? 0)} />
           </div>
@@ -419,9 +421,10 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
   );
 }
 
-function ComparisonCard({ label, live, replay }: { label: string; live: string | number; replay: string | number }) {
+function ComparisonCard({ label, live, replay, help }: { label: string; live: string | number; replay: string | number; help?: MetricKey }) {
   return <div className="rounded-lg border border-border bg-slate-50 p-4">
     <p className="font-medium text-slate-800">{label}</p>
     <div className="mt-3 grid grid-cols-2 gap-3"><div><span className="text-xs text-slate-500">LIVE</span><strong className="block text-xl text-slate-950">{live}</strong></div><div><span className="text-xs text-slate-500">REPLAY</span><strong className="block text-xl text-slate-950">{replay}</strong></div></div>
+    {help ? <MetricHelp metric={help} className="mt-2" /> : null}
   </div>;
 }

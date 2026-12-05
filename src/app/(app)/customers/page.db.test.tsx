@@ -62,6 +62,8 @@ describe("customer CRM page", () => {
     expect(html).toContain("甲方學員");
     expect(html).not.toContain("乙方學員");
     expect(html).toContain("成交轉換率");
+    expect(html).toContain("由你手動標記，不是付款資料");
+    expect(html).toContain('aria-label="成交轉換率怎麼算"');
     expect(html).toContain("搜尋姓名、Email 或電話");
     expect(html).toContain("/customers/");
     // Raw contact details never reach the markup; only masked ones do.
