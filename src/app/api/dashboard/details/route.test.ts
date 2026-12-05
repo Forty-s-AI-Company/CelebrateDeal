@@ -18,8 +18,7 @@ it("uses only the authenticated tenant and returns a private read-only snapshot"
   mocks.load.mockResolvedValue(snapshot);
   const response = await GET(new Request("https://staging.example/api/dashboard/details?vendorId=foreign"));
   expect(mocks.load).toHaveBeenCalledWith({
-    vendorId: "vendor-synthetic", userId: "user-synthetic", memberRole: "owner", supportEmailConfigured: true,
-    trackingConfigured: true, diagnosticDelayMs: 0,
+    vendorId: "vendor-synthetic", memberRole: "owner", diagnosticDelayMs: 0,
   });
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");

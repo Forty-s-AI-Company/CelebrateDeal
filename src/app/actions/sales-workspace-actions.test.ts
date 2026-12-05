@@ -65,10 +65,10 @@ describe("task panel preference initialization", () => {
       expect(call.data).not.toHaveProperty("taskPanelCollapsed");
     }
   });
-  it("defaults a new project preference to collapsed without overwriting saved preferences", async () => {
+  it("defaults a new project preference to expanded without overwriting saved preferences", async () => {
     await expect(createSalesProjectAction(projectForm("live"))).rejects.toThrow("redirect:/onboarding");
     const call = mocks.preferenceUpsert.mock.calls[0][0];
-    expect(call.create.taskPanelCollapsed).toBe(true);
+    expect(call.create.taskPanelCollapsed).toBe(false);
     expect(call.update).not.toHaveProperty("taskPanelCollapsed");
   });
 });

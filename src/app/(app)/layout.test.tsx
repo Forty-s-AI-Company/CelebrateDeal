@@ -157,7 +157,7 @@ describe("protected shell data boundary", () => {
     mocks.getDb.mockReturnValue(db);
     const view = await ProtectedLayout({ children: "protected content" });
     expect(view.props.planLabel).toBe("Test plan");
-    expect(view.props.taskPanelCollapsed).toBe(true);
+    expect(view.props.taskPanelCollapsed).toBe(false); // 新帳號尚未明確設定偏好時預設展開
     expect(view.props.projects).toEqual([]);
     // The panel shows the /onboarding steps, not a separate workspace task list.
     expect(view.props.onboardingTasks.map((task: { title: string }) => task.title)).toEqual(["商店與客服資料", "平台服務付款驗證", "建立可販售商品", "完成報名流程", "準備第一場可販售直播"]);
@@ -223,8 +223,9 @@ describe("protected shell data boundary", () => {
       else expect(query).not.toHaveBeenCalled();
     }
     if (own) {
-      // The project's publish tasks are the last step; it links to the first missing one (an active registration form).
-      expect(view.props.onboardingTasks.at(-1)).toEqual(expect.objectContaining({ key: "project", title: "發布專案「Own project」", href: "/forms/new", status: "not_started" }));
+      // The project's publish tasks are the last step. The merchant's registration step is still open here, so the form
+      // task is not repeated; the step links to the first project-only task that is missing (the payment check).
+      expect(view.props.onboardingTasks.at(-1)).toEqual(expect.objectContaining({ key: "project", title: "發布專案「Own project」", href: "/billing/payment-methods", status: "not_started" }));
       expect(db.salesProjectProduct.count).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ product: { isActive: true, priceCents: { gt: 0 } } }) }));
     } else {
       expect(view.props.onboardingTasks).toHaveLength(5);
