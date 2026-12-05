@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { liveSlugFromTitle, randomLiveSlugSuffix } from "@/lib/live-slug";
+import { SLUG_AUTO_NOTICE, SLUG_RULE_HELP } from "@/lib/live-slug";
+import { useSlugAutoFill } from "@/components/use-slug-autofill";
 
 /**
  * 「直播網址」欄位：在使用者自己改過之前，會跟著直播標題自動產生；
@@ -29,10 +30,8 @@ export function LiveSlugField({
   onAutoFill: () => void;
 }) {
   const [value, setValue] = useState(initialValue);
-  const [touched, setTouched] = useState(Boolean(initialValue));
   const [edited, setEdited] = useState(false);
   const [autoFillCount, setAutoFillCount] = useState(0);
-  const suffixRef = useRef("");
   const inputRef = useRef<HTMLInputElement>(null);
   const valueRef = useRef(initialValue);
 
@@ -43,15 +42,17 @@ export function LiveSlugField({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (touched) return;
-    if (!suffixRef.current) suffixRef.current = randomLiveSlugSuffix();
-    const next = title.trim() ? liveSlugFromTitle(title, suffixRef.current) : "";
-    if (next === valueRef.current) return;
-    valueRef.current = next;
-    setValue(next);
-    setAutoFillCount((count) => count + 1);
-  }, [title, touched]);
+  const { markTouched, usedFallback } = useSlugAutoFill({
+    source: title,
+    value,
+    initialTouched: Boolean(initialValue),
+    fallbackBase: "live",
+    onAutoValue: (next) => {
+      valueRef.current = next;
+      setValue(next);
+      setAutoFillCount((count) => count + 1);
+    },
+  });
 
   useEffect(() => {
     if (autoFillCount === 0) return;
@@ -63,6 +64,8 @@ export function LiveSlugField({
 
   const taken = (draftTaken && value.trim() !== "") || (serverTaken && !edited);
   const messageId = "live-slug-message";
+  const ruleId = "live-slug-rule";
+  const autoId = "live-slug-auto";
   const message = taken
     ? "這個直播網址已被使用，請換一個（可在後面加上日期或編號）。"
     : checkFailed
@@ -83,14 +86,14 @@ export function LiveSlugField({
           spellCheck={false}
           value={value}
           onChange={(event) => {
-            setTouched(true);
+            markTouched();
             setEdited(true);
             valueRef.current = event.target.value;
             setValue(event.target.value);
             onChange(event.target.value);
           }}
           aria-invalid={taken}
-          aria-describedby={messageId}
+          aria-describedby={`${messageId} ${ruleId}${usedFallback ? ` ${autoId}` : ""}`}
           placeholder="例如：friday-new-arrivals"
           className="h-10 min-w-0 flex-1 px-3 outline-none"
         />
@@ -98,6 +101,8 @@ export function LiveSlugField({
       <span id={messageId} role={taken ? "alert" : undefined} className={`text-xs font-normal ${taken ? "text-red-700" : "text-slate-500"}`}>
         {message}
       </span>
+      <span id={ruleId} className="text-xs font-normal text-slate-500">{SLUG_RULE_HELP}</span>
+      {usedFallback ? <span id={autoId} className="text-xs font-normal text-slate-700">{SLUG_AUTO_NOTICE}</span> : null}
     </div>
   );
 }

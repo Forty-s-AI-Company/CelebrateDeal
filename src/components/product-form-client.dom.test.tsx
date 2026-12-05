@@ -371,3 +371,45 @@ describe("送出失敗的錯誤摘要", () => {
     expect(document.activeElement).toBe(container.querySelector('[name="slug"]'));
   });
 });
+
+describe("商品網址自動帶入", () => {
+  const nameInput = () => container.querySelector<HTMLInputElement>('input[name="name"]')!;
+  const slugInput = () => container.querySelector<HTMLInputElement>('input[name="slug"]')!;
+
+  it("新商品輸入英文名稱時，商品網址跟著名稱產生，並顯示固定說明", async () => {
+    await render();
+    expect(slugInput().value).toBe("");
+    await typeInto(nameInput(), "Summer Course");
+    expect(slugInput().value).toMatch(/^summer-course-[a-z2-9]{5}$/u);
+    expect(container.textContent).toContain("只能用英文小寫、數字與連字號（-）");
+    expect(container.textContent).not.toContain("已自動產生網址");
+  });
+
+  it("名稱全是中文時網址退回 product-xxxxx，並提示可自行修改", async () => {
+    await render();
+    await typeInto(nameInput(), "夏季課程");
+    expect(slugInput().value).toMatch(/^product-[a-z2-9]{5}$/u);
+    expect(container.textContent).toContain("已自動產生網址，可自行修改");
+  });
+
+  it("使用者自己改過網址後，不再被名稱覆蓋", async () => {
+    await render();
+    await typeInto(nameInput(), "First");
+    await typeInto(slugInput(), "my-own-link");
+    await typeInto(nameInput(), "Second name");
+    expect(slugInput().value).toBe("my-own-link");
+    expect(container.textContent).not.toContain("已自動產生網址");
+  });
+
+  it("編輯既有商品時，改名稱不會動到已存在的網址", async () => {
+    await render({ product: courseProduct });
+    await typeInto(nameInput(), "新的課程名稱 New");
+    expect(slugInput().value).toBe("course");
+  });
+
+  it("自動帶入的網址會隨表單送出（伺服器仍負責整理與唯一性檢查）", async () => {
+    await render();
+    await typeInto(nameInput(), "Launch");
+    expect(new FormData(container.querySelector("form")!).get("slug")).toBe(slugInput().value);
+  });
+});

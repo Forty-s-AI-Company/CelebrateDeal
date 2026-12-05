@@ -3,6 +3,8 @@
 import { useActionState, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { upsertProductAction } from "@/app/actions/product-server-actions";
 import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
+import { useSlugAutoFill } from "@/components/use-slug-autofill";
+import { SLUG_AUTO_NOTICE, SLUG_RULE_HELP } from "@/lib/live-slug";
 import { MediaUploadField } from "@/components/media-upload-field";
 import { Field, FormErrorSummary, SelectField, SubmitButton, TextArea, useFieldMessages } from "@/components/ui";
 import {
@@ -272,6 +274,39 @@ const subscribeNever = () => () => {};
  * 分潤比例用百分比輸入；伺服器欄位仍是 `coursePromoterShareBps`（萬分比整數），
  * 由隱藏欄位送出換算後的值。換算規則見 `@/lib/product-share-percent`。
  */
+/** 商品名稱與商品網址：網址在使用者自己改過之前會跟著名稱自動帶入（唯一性仍由伺服器檢查）。 */
+function ProductNameAndSlugFields({ initialName, initialSlug, nameError, slugError }: {
+  initialName: string;
+  initialSlug: string;
+  nameError?: string | null;
+  slugError?: string | null;
+}) {
+  const [name, setName] = useState(initialName);
+  const [slug, setSlug] = useState(initialSlug);
+  const { markTouched, usedFallback } = useSlugAutoFill({
+    source: name,
+    value: slug,
+    initialTouched: Boolean(initialSlug),
+    fallbackBase: "product",
+    onAutoValue: setSlug,
+  });
+  return (
+    <>
+      <Field label="商品名稱" name="name" error={nameError} required maxLength={200} value={name} onChange={(event) => setName(event.target.value)} />
+      <Field
+        label="商品網址"
+        name="slug"
+        error={slugError}
+        hint={usedFallback ? `${SLUG_RULE_HELP} ${SLUG_AUTO_NOTICE}。` : SLUG_RULE_HELP}
+        required
+        maxLength={200}
+        value={slug}
+        onChange={(event) => { markTouched(); setSlug(event.target.value); }}
+      />
+    </>
+  );
+}
+
 function PromoterSharePercentField({ initialBps, error }: { initialBps: string; error?: string }) {
   const [percent, setPercent] = useState(() => bpsToPercentText(initialBps));
   // 實際送出的是下方隱藏欄位，它的值靠 React state 同步。hydrate 前（或 JS 停用）輸入框改了也不會更新
@@ -452,8 +487,7 @@ export function ProductFormClient({
         <div className="grid gap-8">
           <ProductFormSection sectionKey="basic">
             <div className="grid gap-4 md:grid-cols-2">
-              <Field label="商品名稱" name="name" error={fieldErrors.name} required maxLength={200} defaultValue={draft.name} />
-              <Field label="商品網址" name="slug" error={fieldErrors.slug} required maxLength={200} defaultValue={draft.slug} />
+              <ProductNameAndSlugFields initialName={draft.name} initialSlug={draft.slug} nameError={fieldErrors.name} slugError={fieldErrors.slug} />
             </div>
             <TextArea label="商品描述" name="description" error={fieldErrors.description} maxLength={10_000} defaultValue={draft.description} />
             <MediaUploadField

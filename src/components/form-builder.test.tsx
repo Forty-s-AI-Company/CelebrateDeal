@@ -148,6 +148,13 @@ describe("FormBuilder", () => {
     expect(html).toContain("重建安全欄位");
   });
 
+  it("explains the public address rules next to the slug input", () => {
+    const html = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" />);
+    expect(html).toContain("只能用英文小寫、數字與連字號（-）。輸入中文時，系統會自動改用英文代稱，你也可以自己改。");
+    expect(html).toContain('aria-describedby="form-slug-help"');
+    expect(html).not.toContain("已自動產生網址");
+  });
+
   it("keeps legacy redirect errors visible as accessible recovery feedback", () => {
     const html = renderToStaticMarkup(<FormBuilder error="invalid_fields" draftScope="vendor-1" />);
     expect(html).toContain('role="alert"');
