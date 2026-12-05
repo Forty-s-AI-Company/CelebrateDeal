@@ -88,7 +88,7 @@ async function renderOverview(vendorId: string, liveId: string) {
 }
 
 function countCell(html: string, label: string) {
-  const match = html.match(new RegExp(`${label}</dt><dd[^>]*>([^<]*)</dd>`, "u"));
+  const match = html.match(new RegExp(`${label}</dt><dd[^>]*><span[^>]*>([^<]*)</span>`, "u"));
   return match?.[1];
 }
 
