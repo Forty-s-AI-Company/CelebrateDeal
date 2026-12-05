@@ -176,9 +176,11 @@ function CountsSection({ counts }: { counts: LiveOverviewCounts }) {
         {cells.map((cell) => (
           <div key={cell.metric} className="rounded-lg bg-slate-50 p-4">
             <dt className="text-sm font-semibold text-slate-700">{cell.label}</dt>
-            <dd className="mt-1 text-2xl font-semibold text-slate-950">{cell.value.toLocaleString("zh-TW")}</dd>
-            {cell.note ? <p className="mt-1 text-xs leading-5 text-slate-600">{cell.note}</p> : null}
-            <MetricHelp metric={cell.metric} className="mt-1" />
+            <dd className="mt-1">
+              <span className="block text-2xl font-semibold text-slate-950">{cell.value.toLocaleString("zh-TW")}</span>
+              {cell.note ? <p className="mt-1 text-xs leading-5 text-slate-600">{cell.note}</p> : null}
+              <MetricHelp metric={cell.metric} className="mt-1" />
+            </dd>
           </div>
         ))}
       </dl>
