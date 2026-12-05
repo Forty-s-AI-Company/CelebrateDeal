@@ -95,6 +95,27 @@ export function trustedRequestOrigin(request: Request) {
   return allowedRequestOrigins(request).has(origin) ? origin : null;
 }
 
+/**
+ * WO-D1 review m1: a GET with side effects (a personal-data download plus an
+ * audit row) must start on this site. The session cookie is SameSite=Lax, so
+ * a cross-site link or redirect would otherwise carry it. Accepts only
+ * `Sec-Fetch-Site: same-origin` or `none` (typed or bookmarked), and any
+ * Origin or Referer that is present must be one of this app's origins.
+ * Browsers that send none of these headers are let through.
+ */
+export function isSameSiteNavigation(request: Request) {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  const allowed = allowedRequestOrigins(request);
+  for (const header of ["origin", "referer"]) {
+    const value = request.headers.get(header);
+    if (value === null) continue;
+    const origin = originFrom(value);
+    if (!origin || !allowed.has(origin)) return false;
+  }
+  return true;
+}
+
 export function requireSameOriginRequest(request: Request, options: { requireClientHeader?: boolean } = {}) {
   const incomingOrigin = requestOrigin(request);
   if (options.requireClientHeader && request.headers.get(CLIENT_REQUEST_HEADER) !== CLIENT_REQUEST_HEADER_VALUE) {

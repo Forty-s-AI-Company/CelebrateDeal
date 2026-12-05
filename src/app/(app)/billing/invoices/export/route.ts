@@ -1,13 +1,8 @@
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { requireVendorFinance } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { csvResponse } from "@/lib/csv-export";
 import { featureGateResponse } from "@/lib/feature-gates";
-
-function csvCell(value: string | number | null | undefined) {
-  const raw = String(value ?? "");
-  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replaceAll('"', '""')}"`;
-}
 
 export async function GET() {
   const { user, member, vendor } = await requireVendorFinance("/billing/invoices");
@@ -44,8 +39,6 @@ export async function GET() {
     invoice.totalCents / 100,
     invoice.status,
   ]);
-  const csv = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\n");
-
   await writeAuditLog({
     vendorId: vendor.id,
     actorId: user.id,
@@ -55,13 +48,5 @@ export async function GET() {
     after: auditSnapshot({ invoiceCount: invoices.length }),
   });
 
-  return new Response(`\uFEFF${csv}`, {
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": 'attachment; filename="invoices.csv"',
-      "Cache-Control": "private, no-store, max-age=0",
-      "Pragma": "no-cache",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  return csvResponse([header, ...rows], "invoices.csv");
 }

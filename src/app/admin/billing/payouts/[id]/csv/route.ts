@@ -4,12 +4,7 @@ import { getDb } from "@/lib/db";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { resolveStoredBankAccount } from "@/lib/bank-account";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
-
-function csvCell(value: string | number | null | undefined) {
-  const raw = String(value ?? "");
-  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replaceAll('"', '""')}"`;
-}
+import { CSV_UTF8_BOM, csvAttachmentFilename, csvDownloadHeaders, toCsv } from "@/lib/csv-export";
 
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   // Bank account numbers: export only after a fresh step-up (A9-a).
@@ -45,8 +40,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
       item.outcomeReference,
     ];
   });
-  const csv = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\n");
-  const safeFilename = batch.batchNumber.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) || "payout";
+  const csv = toCsv([header, ...rows]);
 
   await writeAuditLog({
     actorId: member.id,
@@ -57,13 +51,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     after: auditSnapshot({ batchNumber: batch.batchNumber, itemCount: batch.items.length }),
   });
 
-  return new NextResponse(`\uFEFF${csv}`, {
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="${safeFilename}.csv"`,
-      "Cache-Control": "private, no-store, max-age=0",
-      "Pragma": "no-cache",
-      "X-Content-Type-Options": "nosniff",
-    },
+  return new NextResponse(`${CSV_UTF8_BOM}${csv}`, {
+    headers: csvDownloadHeaders(csvAttachmentFilename(batch.batchNumber, "payout")),
   });
 }

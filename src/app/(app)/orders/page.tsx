@@ -1,51 +1,24 @@
 import Link from "next/link";
-import type { Prisma } from "@prisma/client";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
+import { PersonalDataExportForm } from "@/components/personal-data-export-form";
 import { COMMERCE_ORDER_STATUSES, type CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { requireVendorManagerMember } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
 import {
-  COMMERCE_ORDER_OVERSOLD_EVENT_TYPE,
+  buildOrderListWhere,
+  ORDER_NUMBER_SEARCH_MAX_LENGTH,
+  ORDER_STATUS_LABELS as statusLabels,
+  OVERSOLD_PENDING_FILTER,
+  parseOrderListFilters,
+} from "@/lib/order-list-filters";
+import {
   OVERSOLD_MERCHANT_PRESENTATION,
   oversoldOrderSelect,
   oversoldOrderView,
 } from "@/lib/oversold-payment-state";
-import { oversoldPaymentsClosedAtProvider, vendorOversoldPaymentIdsClosedAtProvider } from "@/lib/oversold-order-read";
-
-const statusLabels: Record<CommerceOrderStatus, string> = {
-  draft: "草稿", pending_payment: "待付款", paid: "已付款", payment_failed: "付款失敗",
-  expired: "付款逾期", cancelled: "已取消", partially_refunded: "部分退款", refunded: "已退款",
-};
-
-/** A7: a fixed filter value for paid-but-sold-out orders still waiting for the platform refund. */
-const OVERSOLD_PENDING_FILTER = "oversold";
-
-function selectedStatus(value: string | string[] | undefined) {
-  const candidate = Array.isArray(value) ? value[0] : value;
-  if (candidate === OVERSOLD_PENDING_FILTER) return OVERSOLD_PENDING_FILTER;
-  return COMMERCE_ORDER_STATUSES.includes(candidate as CommerceOrderStatus) ? candidate as CommerceOrderStatus : null;
-}
-
-/**
- * The same rule as `oversoldPaymentState(...) === "pending_refund"`, as a query.
- * Every relation filter carries the current vendor. `closedAtProvider` are the
- * vendor's payments whose work item finance closed as refunded at the
- * provider (review M-2): those orders are refunded, not pending.
- */
-function oversoldPendingWhere(vendorId: string, closedAtProvider: string[]): Prisma.CommerceOrderWhereInput {
-  return {
-    status: { in: ["expired", "payment_failed"] },
-    events: { some: { vendorId, eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } },
-    primaryPaymentTransaction: {
-      is: {
-        vendorId,
-        status: { in: ["paid", "partially_refunded"] },
-        ...(closedAtProvider.length > 0 ? { id: { notIn: closedAtProvider } } : {}),
-      },
-    },
-  };
-}
+import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
+import { recentMfaStatus } from "@/lib/recent-mfa";
 
 function tone(status: CommerceOrderStatus): "green" | "orange" | "red" | "gray" {
   if (status === "paid") return "green";
@@ -57,22 +30,13 @@ function tone(status: CommerceOrderStatus): "green" | "orange" | "red" | "gray" 
 export default async function OrdersPage({ searchParams }: {
   searchParams?: Promise<{ status?: string | string[]; q?: string | string[]; productId?: string | string[] }>;
 }) {
-  const { vendor } = await requireVendorManagerMember("/orders");
+  const { auth, vendor } = await requireVendorManagerMember("/orders");
   const query = await searchParams;
-  const status = selectedStatus(query?.status);
-  const rawSearch = Array.isArray(query?.q) ? query?.q[0] : query?.q;
-  const search = rawSearch?.trim().slice(0, 128) ?? "";
-  const rawProductId = Array.isArray(query?.productId) ? query.productId[0] : query?.productId;
-  const productId = rawProductId && /^[A-Za-z0-9_-]{1,160}$/u.test(rawProductId) ? rawProductId : "";
+  const filters = parseOrderListFilters({ status: query?.status, q: query?.q, productId: query?.productId });
+  const { status, search, productId } = filters;
   const db = getDb();
-  const excluded = status === OVERSOLD_PENDING_FILTER ? await vendorOversoldPaymentIdsClosedAtProvider(db, vendor.id) : [];
   const orders = await db.commerceOrder.findMany({
-    where: {
-      vendorId: vendor.id,
-      ...(status === OVERSOLD_PENDING_FILTER ? oversoldPendingWhere(vendor.id, excluded) : status ? { status } : {}),
-      ...(search ? { orderNumber: { contains: search, mode: "insensitive" } } : {}),
-      ...(productId ? { items: { some: { productId } } } : {}),
-    },
+    where: await buildOrderListWhere(db, vendor.id, filters),
     include: {
       items: { orderBy: { lineIndex: "asc" }, take: 3, select: { id: true, productName: true, quantity: true, fulfillmentType: true } },
       // A7: the oversold event (filtered by this vendor) and the payment's status only.
@@ -91,7 +55,7 @@ export default async function OrdersPage({ searchParams }: {
         <form method="get" className="grid gap-3 md:grid-cols-[1fr_220px_auto] md:items-end">
           {productId ? <input type="hidden" name="productId" value={productId} /> : null}
           <label className="grid gap-1 text-sm font-medium text-slate-700">訂單編號
-            <input name="q" defaultValue={search} maxLength={128} className="min-h-11 rounded-md border border-slate-500 px-3" placeholder="搜尋訂單編號" />
+            <input name="q" defaultValue={search} maxLength={ORDER_NUMBER_SEARCH_MAX_LENGTH} className="min-h-11 rounded-md border border-slate-500 px-3" placeholder="搜尋訂單編號" />
           </label>
           <label className="grid gap-1 text-sm font-medium text-slate-700">狀態
             <select name="status" defaultValue={status ?? ""} className="min-h-11 rounded-md border border-slate-500 bg-white px-3">
@@ -103,6 +67,14 @@ export default async function OrdersPage({ searchParams }: {
           <button className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white">篩選</button>
         </form>
       </Card>
+      <PersonalDataExportForm
+        className="mb-5"
+        action="/orders/export"
+        mfaStatus={recentMfaStatus(auth)}
+        nextPath="/orders"
+        description="依目前的訂單編號、狀態與商品篩選匯出；可再加上日期區間。欄位：訂單編號、下單時間、商品、訂單金額、幣別、付款狀態、顧客姓名與 Email。"
+        hiddenFields={{ status: status ?? "", q: search, productId }}
+      />
       {orders.length === 0 ? <EmptyState title="沒有符合條件的訂單" description="買家完成結帳後，canonical 訂單會顯示在這裡。" /> : (
         <div className="grid gap-3">
           {orders.map((order) => {

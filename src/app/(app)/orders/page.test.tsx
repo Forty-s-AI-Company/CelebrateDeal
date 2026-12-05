@@ -91,3 +91,24 @@ describe("/orders oversold presentation (A7 PR ③)", () => {
     expect(html).toContain('<option value="oversold">超賣待處理</option>');
   });
 });
+
+describe("/orders CSV export control (WO-D1)", () => {
+  it("submits the current filters to the export route and shows the personal-data notice", async () => {
+    const html = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "paid", q: "CD-1", productId: "product-1" }) }));
+    expect(html).toContain('action="/orders/export"');
+    expect(html).toContain('<input type="hidden" name="status" value="paid"/>');
+    expect(html).toContain('<input type="hidden" name="q" value="CD-1"/>');
+    expect(html).toContain('<input type="hidden" name="productId" value="product-1"/>');
+    expect(html).toContain("匯出內容含個人資料，請妥善保管；此動作會被記錄。");
+    expect(html).toContain('name="from"');
+    expect(html).toContain('name="to"');
+    // The mocked actor has no fresh verification: the step-up notice shows first.
+    expect(html).toContain("需要驗證");
+  });
+
+  it("drops empty filters instead of sending blank parameters", async () => {
+    const html = renderToStaticMarkup(await OrdersPage({}));
+    expect(html).not.toContain('type="hidden" name="status"');
+    expect(html).not.toContain('type="hidden" name="productId"');
+  });
+});

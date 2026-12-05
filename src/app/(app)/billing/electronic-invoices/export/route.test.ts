@@ -33,9 +33,17 @@ describe("GET electronic invoice CSV", () => {
     const bytes = new Uint8Array(await response.clone().arrayBuffer());
     const csv = await response.text();
     expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-current" } }));
-    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    // WO-D1: the shared CSV module adds max-age=0, Pragma and nosniff.
+    expect(response.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("content-disposition")).toBe('attachment; filename="electronic-invoices.csv"');
     expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
     expect(csv).toContain("\"'=unsafe\"");
     expect(csv).toContain("AB12345678");
+    // The file body is byte-for-byte what the route produced before WO-D1.
+    expect(csv).toBe(
+      '"發票號碼","訂單編號","類型","買受人／載具","含稅金額","未稅金額","營業稅","狀態","開立時間"\r\n'
+      + '"AB12345678","ORDER-1","company","\'=unsafe","105","100","5","issued","2026-09-08T00:00:00.000Z"',
+    );
   });
 });

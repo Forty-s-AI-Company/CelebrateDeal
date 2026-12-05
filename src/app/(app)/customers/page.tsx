@@ -6,6 +6,8 @@ import { requireVendorManagerContext } from "@/lib/auth";
 import { listCustomers } from "@/lib/customer-crm";
 import { getSalesProjectScope, salesScopeDescription } from "@/lib/sales-project-scope";
 import { SalesScopeNotice } from "@/components/sales-scope-notice";
+import { PersonalDataExportForm } from "@/components/personal-data-export-form";
+import { recentMfaStatus } from "@/lib/recent-mfa";
 
 export default async function CustomersPage() {
   const { auth, vendor } = await requireVendorManagerContext();
@@ -25,6 +27,13 @@ export default async function CustomersPage() {
         ["成交轉換率", allCustomers.length ? `${Math.round(won / allCustomers.length * 100)}%` : "0%", `${won} 位已成交（由你手動標記，不是付款資料）`],
       ].map(([label, value, hint]) => <Card key={String(label)}><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-2xl font-semibold text-slate-950">{value}</p><p className="mt-1 text-xs text-slate-500">{hint}</p>{label === "成交轉換率" ? <MetricHelp metric="customerWonRate" className="mt-2" /> : null}</Card>)}
     </div>
+    <PersonalDataExportForm
+      action="/customers/export"
+      mfaStatus={recentMfaStatus(auth)}
+      nextPath="/customers"
+      showDateRange={false}
+      description="每位報名過的學員一列，以最近一次報名的資料為準，附累計已付款訂單數；範圍與上方目前的資料範圍相同。只在結帳留下資料、沒有報名的買家，請到訂單頁匯出。"
+    />
     <CustomerCrmWorkbench initialState={{ status: "idle", message: "", items: allCustomers }} csrfField={<CsrfField />} />
   </div>;
 }

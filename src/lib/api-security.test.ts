@@ -4,6 +4,7 @@ import {
   CLIENT_REQUEST_HEADER_VALUE,
   MAX_JSON_BODY_BYTES,
   isAuthorizedBearer,
+  isSameSiteNavigation,
   readFormDataBody,
   readJsonBody,
   readTextBody,
@@ -113,6 +114,36 @@ describe("requireSameOriginRequest", () => {
 
     expect(response?.status).toBe(403);
     await expect(response?.json()).resolves.toEqual({ error: "Invalid request origin" });
+  });
+});
+
+describe("isSameSiteNavigation (WO-D1 review m1)", () => {
+  function navigation(headers: Record<string, string> = {}) {
+    return new Request("https://request.example.test/orders/export?status=paid", { headers });
+  }
+
+  it.each([
+    ["no fetch metadata (older browsers)", {}],
+    ["Sec-Fetch-Site: same-origin", { "sec-fetch-site": "same-origin" }],
+    ["Sec-Fetch-Site: none (typed or bookmarked)", { "sec-fetch-site": "none" }],
+    ["a same-origin Referer", { "sec-fetch-site": "same-origin", referer: "https://request.example.test/orders?status=paid" }],
+    ["the configured app origin", { origin: "https://app.example.test", referer: "https://app.example.test/orders" }],
+  ])("accepts %s", (_label, headers) => {
+    expect(isSameSiteNavigation(navigation(headers))).toBe(true);
+  });
+
+  it.each([
+    ["Sec-Fetch-Site: cross-site", { "sec-fetch-site": "cross-site" }],
+    ["Sec-Fetch-Site: same-site (a sibling subdomain)", { "sec-fetch-site": "same-site" }],
+    ["an unknown Sec-Fetch-Site value", { "sec-fetch-site": "other" }],
+    ["a foreign Origin", { origin: "https://attacker.example" }],
+    ["Origin: null", { origin: "null" }],
+    ["a foreign Referer", { referer: "https://attacker.example/page" }],
+    ["a malformed Referer", { referer: "not a url" }],
+    ["a same-origin fetch site with a foreign Referer", { "sec-fetch-site": "same-origin", referer: "https://attacker.example/" }],
+    ["a forwarded host that is not the request host", { "x-forwarded-host": "attacker.example", origin: "https://attacker.example" }],
+  ])("rejects %s", (_label, headers) => {
+    expect(isSameSiteNavigation(navigation(headers))).toBe(false);
   });
 });
 

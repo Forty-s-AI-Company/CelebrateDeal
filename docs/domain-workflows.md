@@ -471,6 +471,23 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 聯盟出款另受平台開關 `AFFILIATE_PAYOUTS_DISABLED`（F-052）約束：開啟時任何角色都不能標記已付款或匯出提領 CSV；不論開關，標記已付款都必須有已啟用的商家出款政策與已匯出的扣繳快照。support 讀取範圍目前不縮小：案件多數未指派，縮成「只看指派給自己」會讓客服無法接手，留待有客服排班需求時再評估。
 
+### 報名名單、學員、訂單 CSV 匯出（WO-D1，2026-12）
+
+三個匯出都帶走未遮罩的姓名、Email 與電話，控管靠重新驗證與稽核紀錄，不靠遮罩。共用守門在 `src/lib/personal-data-export.ts`，CSV 編碼在 `src/lib/csv-export.ts`（所有後台 CSV 共用同一個防公式注入規則）。
+
+| 路由 | 內容 | 篩選 |
+| --- | --- | --- |
+| `/forms/[id]/submissions/export` | 一份報名表的報名者：報名時間、姓名、Email、電話、驗證狀態、來源、直播名稱 | 驗證狀態、直播（`liveId`）、來源、日期 |
+| `/customers/export` | 每位報名過的學員一列（依 `customerKeyHash` 合併，取最近一次報名），附累計已付款訂單數（paid、partially_refunded、refunded）；依使用者目前的銷售專案範圍 | 無 |
+| `/orders/export` | 訂單編號、下單時間、商品、訂單金額（`totalAmountCents`）、幣別、付款狀態、顧客姓名與 Email（解開訂單的加密信封，失敗時用遮罩值） | 與 `/orders` 相同（`src/lib/order-list-filters.ts`）＋日期 |
+
+- 順序固定：同站檢查（`isSameSiteNavigation`：`Sec-Fetch-Site` 只接受 `same-origin`／`none`，有 Origin／Referer 時必須是本站，否則 403，不讀 session、不查資料、不寫稽核）→ owner／admin（`requireVendorManagerContext`）→ 15 分鐘內 MFA（未通過導向驗證後回清單頁）→ 速率限制（每帳號每分鐘 5 次，IP 層與帳號層共用 `ACCOUNT_RATE_LIMITS.personal_data_export` 一份定義）→ 輸入的 formId／liveId／productId 以目前商家驗證，不屬於就 404（不是空檔）→ 筆數（以開始匯出的時間點凍結）→ 超過 10,000 筆回 413 並說明怎麼縮小範圍 → 寫 AuditLog → 以 keyset 分批查詢串流輸出。
+- 串流輸出的上限是固定的 10,000 筆（不是開始時數到的筆數）。讀滿 10,000 筆後再探一筆，還有資料就讓下載失敗（`PersonalDataExportLimitError`），不會默默少一筆。串流中途出錯時，伺服器以 `captureOperationalError` 記一筆 `source=personal_data_export`、`operation`（registrations／customers／orders）、`status`（`stream_failed`／`row_limit_exceeded`），不含錯誤訊息與個資。
+- CSV 防公式注入（`csvCell`）：跳過開頭的空白、控制字元、DEL、零寬字元後，若是 `= + - @` 或全形 `＝ ＋ － ＠` 就加單引號；值以 tab、CR、DEL、U+200B–U+200D、U+FEFF 開頭時也加單引號。
+- AuditLog：`download_registrations_csv`／`download_customers_csv`／`download_orders_csv`，`after` 只有 `rowCount` 與篩選條件；搜尋文字只記「有沒有用」。
+- 不匯出付款方式、卡號片段、交易細節與內部 id；日期都是台灣時間。
+- 只在結帳留下資料、沒有報名的買家不在學員匯出內，請用訂單匯出。
+
 ### 封測合作協議閘門（O-11，2026-11-20）
 
 商家要先同意現行版本的《封測合作協議》才能使用後台。條文與版本只在 `src/lib/beta-agreement-content.ts`；公開頁 `/policies/beta-agreement` 與後台彈窗讀同一份。

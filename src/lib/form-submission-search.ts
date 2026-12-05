@@ -154,3 +154,21 @@ export async function loadFormSubmissionSearchResult(
     pageSize: FORM_SUBMISSION_PAGE_SIZE,
   };
 }
+
+/**
+ * WO-D1: the vendor's lives that use this form, newest first, for the
+ * registrant export's live filter. Bound to the vendor on both the live and
+ * the form; the export route re-checks the chosen live's ownership.
+ */
+export async function loadFormExportLives(
+  vendorId: string,
+  formId: string,
+  database: Pick<PrismaClient, "live"> = getDb(),
+): Promise<Array<{ id: string; title: string }>> {
+  return database.live.findMany({
+    where: { vendorId, formId, form: { vendorId } },
+    select: { id: true, title: true },
+    orderBy: [{ scheduledAt: "desc" }, { id: "desc" }],
+    take: 100,
+  });
+}
