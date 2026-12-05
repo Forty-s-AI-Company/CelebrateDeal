@@ -6,7 +6,7 @@ import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
-import { formatWatchDuration, loadLiveAttendanceSummary, type LiveAttendanceSummary } from "@/lib/live-attendance-analytics";
+import { ATTENDANCE_PRIVACY_MIN_COUNT, formatWatchDuration, loadLiveAttendanceSummary, type LiveAttendanceSummary } from "@/lib/live-attendance-analytics";
 import { getDb } from "@/lib/db";
 import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
@@ -457,10 +457,16 @@ function AttendanceSection({ summary, multipleSessions }: { summary: LiveAttenda
             detail={`已驗證報名 ${summary.verifiedRegistrations} 人中`}
             metric="attendanceRate"
           />
-          <AttendanceStat label="平均觀看時間" value={formatWatchDuration(summary.averageWatchedSeconds ?? 0)} metric="watchTime" />
-          <AttendanceStat label="中位觀看時間" value={formatWatchDuration(summary.medianWatchedSeconds ?? 0)} />
+          {summary.watchTimeWithheld ? null : <>
+            <AttendanceStat label="平均觀看時間" value={formatWatchDuration(summary.averageWatchedSeconds ?? 0)} metric="watchTime" />
+            <AttendanceStat label="中位觀看時間" value={formatWatchDuration(summary.medianWatchedSeconds ?? 0)} />
+          </>}
         </div>
-        <div className="mt-5">
+        {summary.watchTimeWithheld ? (
+          <p role="status" className="mt-5 text-sm font-medium text-slate-700">
+            出席人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人，為保護觀眾隱私不顯示觀看時間。
+          </p>
+        ) : <div className="mt-5">
           <h3 className="font-medium text-slate-900">觀看時間分布</h3>
           <ul className="mt-3 grid gap-3">
             {summary.buckets.map((bucket) => {
@@ -471,8 +477,11 @@ function AttendanceSection({ summary, multipleSessions }: { summary: LiveAttenda
               </li>;
             })}
           </ul>
+          {summary.bucketsMerged ? (
+            <p className="mt-2 text-sm text-slate-600">人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人的組別已和相鄰組別合併，以保護觀眾隱私。</p>
+          ) : null}
           <MetricHelp metric="watchTimeDistribution" className="mt-2" />
-        </div>
+        </div>}
       </> : <p role="status" className="mt-5 text-sm font-medium text-slate-700">還沒有資料</p>}
       <p className="mt-5 text-sm text-slate-600">出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。</p>
     </Card>

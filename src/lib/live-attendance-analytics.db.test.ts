@@ -75,6 +75,14 @@ async function attend(vendorId: string, liveId: string, formSubmissionId: string
   }
 }
 
+/** 一次新增多位已驗證報名並出席；`undefined` 表示有出席但沒有觀看進度。 */
+async function attendees(t: Tenant, liveId: string, watched: (number | undefined)[]) {
+  for (const seconds of watched) {
+    const s = await registration(t.form.id, liveId);
+    await attend(t.vendor.id, liveId, s.id, seconds);
+  }
+}
+
 describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
   it("空資料：有已驗證報名但沒有人出席", async () => {
     const t = await tenant();
@@ -87,47 +95,69 @@ describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
     expect(summary).toMatchObject({
       verifiedRegistrations: 1,
       attendees: 0,
+      watchTimeWithheld: false,
       averageWatchedSeconds: null,
       medianWatchedSeconds: null,
+      buckets: [],
     });
-    expect(summary.buckets.map((bucket) => bucket.count)).toEqual([0, 0, 0, 0]);
   });
 
-  it("單筆：一位出席者的觀看時間就是平均與中位數", async () => {
+  it("單筆：只回出席人數與出席率，觀看時間不回傳", async () => {
     const t = await tenant();
     const l = await live(t);
-    const s = await registration(t.form.id, l.id);
+    await attendees(t, l.id, [17 * MINUTE]);
     await registration(t.form.id, l.id);
-    await attend(t.vendor.id, l.id, s.id, 17 * MINUTE);
 
     const summary = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: l.id });
 
-    expect(summary).toMatchObject({
+    expect(summary).toEqual({
       verifiedRegistrations: 2,
       attendees: 1,
       attendanceRatePercent: 50,
-      averageWatchedSeconds: 17 * MINUTE,
-      medianWatchedSeconds: 17 * MINUTE,
+      watchTimeWithheld: true,
+      averageWatchedSeconds: null,
+      medianWatchedSeconds: null,
+      buckets: [],
+      bucketsMerged: false,
     });
-    expect(summary.buckets.map((bucket) => bucket.count)).toEqual([0, 0, 1, 0]);
   });
 
-  it("中位數：偶數位出席者取中間兩位的平均；沒有進度的出席者算 0 秒", async () => {
+  it("4 人不顯示觀看時間；第 5 人出席後才回傳平均、中位數與分布", async () => {
     const t = await tenant();
     const l = await live(t);
-    const watched = [undefined, 4 * MINUTE, 10 * MINUTE, 50 * MINUTE];
-    for (const seconds of watched) {
-      const s = await registration(t.form.id, l.id);
-      await attend(t.vendor.id, l.id, s.id, seconds);
-    }
+    await attendees(t, l.id, [2 * MINUTE, 6 * MINUTE, 8 * MINUTE, 20 * MINUTE]);
+
+    const four = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: l.id });
+    expect(four).toMatchObject({ attendees: 4, attendanceRatePercent: 100, watchTimeWithheld: true, averageWatchedSeconds: null, buckets: [] });
+
+    await attendees(t, l.id, [44 * MINUTE]);
+    const five = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: l.id });
+    expect(five).toMatchObject({
+      attendees: 5,
+      watchTimeWithheld: false,
+      averageWatchedSeconds: 16 * MINUTE,
+      medianWatchedSeconds: 8 * MINUTE,
+      bucketsMerged: true,
+    });
+    // 1 / 2 / 1 / 1 人：每組都太小，合併成一組。
+    expect(five.buckets.map((bucket) => [bucket.label, bucket.count])).toEqual([["所有出席者", 5]]);
+  });
+
+  it("中位數：偶數位出席者取中間兩位的平均；沒有進度的出席者算 0 秒；分布小組合併", async () => {
+    const t = await tenant();
+    const l = await live(t);
+    await attendees(t, l.id, [undefined, 1, 2, 3, 4, 10, 11, 20, 25, 28].map((minutes) => (minutes === undefined ? undefined : minutes * MINUTE)));
 
     const summary = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: l.id });
 
-    expect(summary.attendees).toBe(4);
+    expect(summary.attendees).toBe(10);
     expect(summary.attendanceRatePercent).toBe(100);
+    // 0, 1, 2, 3, 4, 10, 11, 20, 25, 28 分鐘 → 中間兩位 4 與 10 分鐘
     expect(summary.medianWatchedSeconds).toBe(7 * MINUTE);
-    expect(summary.averageWatchedSeconds).toBe(16 * MINUTE);
-    expect(summary.buckets.map((bucket) => bucket.count)).toEqual([2, 1, 0, 1]);
+    expect(summary.averageWatchedSeconds).toBe(624);
+    // 0–5 分鐘 5 人；5–15 分鐘 2 人與 15–30 分鐘 3 人各自太小 → 合併；30 分鐘以上 0 人照常顯示
+    expect(summary.bucketsMerged).toBe(true);
+    expect(summary.buckets.map((bucket) => [bucket.label, bucket.count])).toEqual([["0–5 分鐘", 5], ["5–30 分鐘", 5], ["30 分鐘以上", 0]]);
   });
 
   it("跨租戶不混入：別家商家的直播與資料、掛在本場但報名表屬於別家的報名，都不計入", async () => {
@@ -136,29 +166,26 @@ describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
     const liveA = await live(a);
     const liveB = await live(b);
 
-    const own = await registration(a.form.id, liveA.id);
-    await attend(a.vendor.id, liveA.id, own.id, 6 * MINUTE);
+    await attendees(a, liveA.id, Array(5).fill(6 * MINUTE));
     // 別家商家自己的直播：大量出席與長時間觀看。
-    for (let index = 0; index < 3; index += 1) {
-      const s = await registration(b.form.id, liveB.id);
-      await attend(b.vendor.id, liveB.id, s.id, 90 * MINUTE);
-    }
+    await attendees(b, liveB.id, Array(5).fill(90 * MINUTE));
     // 報名表屬於商家 B、卻掛在商家 A 這場直播的報名（schema 允許），不算 A 的報名或出席。
     const foreignForm = await registration(b.form.id, liveA.id);
     await attend(a.vendor.id, liveA.id, foreignForm.id, 90 * MINUTE);
 
     const summaryA = await loadLiveAttendanceSummary(db, { vendorId: a.vendor.id, liveId: liveA.id });
     expect(summaryA).toMatchObject({
-      verifiedRegistrations: 1,
-      attendees: 1,
+      verifiedRegistrations: 5,
+      attendees: 5,
       attendanceRatePercent: 100,
       averageWatchedSeconds: 6 * MINUTE,
       medianWatchedSeconds: 6 * MINUTE,
     });
+    expect(summaryA.buckets.map((bucket) => [bucket.label, bucket.count])).toEqual([["0–5 分鐘", 0], ["5–15 分鐘", 5], ["15–30 分鐘", 0], ["30 分鐘以上", 0]]);
 
-    // 商家 B 拿商家 A 的直播 id 來查：什麼都拿不到。
+    // 商家 B 拿商家 A 的直播 id 來查：拿不到 A 的出席或觀看時間。
     const crossed = await loadLiveAttendanceSummary(db, { vendorId: b.vendor.id, liveId: liveA.id });
-    expect(crossed).toMatchObject({ attendees: 0, averageWatchedSeconds: null });
+    expect(crossed).toMatchObject({ attendees: 0, averageWatchedSeconds: null, buckets: [] });
     expect(crossed.verifiedRegistrations).toBe(1); // 只有那筆用 B 報名表掛到 A 直播的報名；它的出席列屬於 A，不算給 B。
   });
 
@@ -167,21 +194,17 @@ describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
     const first = await live(t);
     const second = await live(t);
 
-    const s1 = await registration(t.form.id, first.id);
-    await attend(t.vendor.id, first.id, s1.id, 2 * MINUTE);
-    for (let index = 0; index < 2; index += 1) {
-      const s = await registration(t.form.id, second.id);
-      await attend(t.vendor.id, second.id, s.id, 45 * MINUTE);
-    }
+    await attendees(t, first.id, Array(5).fill(2 * MINUTE));
+    await attendees(t, second.id, Array(6).fill(45 * MINUTE));
 
     const summary = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: first.id });
     expect(summary).toMatchObject({
-      verifiedRegistrations: 1,
-      attendees: 1,
+      verifiedRegistrations: 5,
+      attendees: 5,
       averageWatchedSeconds: 2 * MINUTE,
       medianWatchedSeconds: 2 * MINUTE,
     });
-    expect(summary.buckets.map((bucket) => bucket.count)).toEqual([1, 0, 0, 0]);
+    expect(summary.buckets.map((bucket) => bucket.count)).toEqual([5, 0, 0, 0]);
   });
 
   it("出席紀錄還在但報名已不是已驗證時不計入", async () => {
@@ -192,6 +215,6 @@ describe("loadLiveAttendanceSummary（PostgreSQL）", () => {
     await db.formSubmission.update({ where: { id: s.id }, data: { verificationStatus: "UNVERIFIED" } });
 
     const summary = await loadLiveAttendanceSummary(db, { vendorId: t.vendor.id, liveId: l.id });
-    expect(summary).toMatchObject({ verifiedRegistrations: 0, attendees: 0, attendanceRatePercent: null });
+    expect(summary).toMatchObject({ verifiedRegistrations: 0, attendees: 0, attendanceRatePercent: null, watchTimeWithheld: false });
   });
 });

@@ -11,6 +11,12 @@ import type { PrismaClient } from "@prisma/client";
  * 電話或任何報名內容，回傳值也不含任何報名 id，所以頁面拿不到、也送不出個人層級資料。
  * 個人層級（誰出席、看多久）要先確認隱私通知，屬第二階段（報告 11.4）。
  *
+ * 小人數保護（負責人 2026-12-06 決定）：
+ * - 出席者少於 ATTENDANCE_PRIVACY_MIN_COUNT 人時，只回傳出席人數與出席率；平均、中位數與分布
+ *   在這裡就不回傳（null／空陣列），頁面拿不到，所以也不可能顯示。
+ * - 分布中人數 1 到 4 的組別，與相鄰組別合併，直到每一組都是 0 人或至少 5 人。每一組都顯示確切
+ *   人數、沒有隱藏的格子，所以無法用「總人數減其他組」反推出小組人數（只標「少於 5」做不到這點）。
+ *
  * 租戶邊界：三個查詢都帶 vendorId 與 liveId；attendance 與 progress 另外要求關聯的報名
  * 屬於同一個 live、已驗證，且報名表屬於同一個 vendor（schema 的複合外鍵已綁定，查詢仍自己加條件）。
  *
@@ -23,8 +29,12 @@ export type AttendanceDb = Pick<PrismaClient, "formSubmission" | "liveRegistrati
 
 export type WatchTimeBucketKey = "under5" | "from5to15" | "from15to30" | "atLeast30";
 
+/** 小人數保護門檻：出席者或分布的一組少於這個人數時不單獨顯示。 */
+export const ATTENDANCE_PRIVACY_MIN_COUNT = 5;
+
 export type WatchTimeBucket = {
-  key: WatchTimeBucketKey;
+  /** 原始組別的鍵；合併後的組以 + 串接，例如 `under5+from5to15`。 */
+  key: string;
   label: string;
   /** 下限（含），秒。 */
   minSeconds: number;
@@ -40,12 +50,22 @@ export type LiveAttendanceSummary = {
   attendees: number;
   /** 出席 ÷ 已驗證報名，百分比取到小數一位；沒有已驗證報名時為 null。 */
   attendanceRatePercent: number | null;
-  /** 出席者的平均觀看秒數（四捨五入到整秒）；沒有出席者時為 null。 */
+  /**
+   * 出席者少於 ATTENDANCE_PRIVACY_MIN_COUNT 人（且至少 1 人）時為 true：
+   * 平均、中位數與分布都不回傳。
+   */
+  watchTimeWithheld: boolean;
+  /** 出席者的平均觀看秒數（四捨五入到整秒）；沒有出席者或 watchTimeWithheld 時為 null。 */
   averageWatchedSeconds: number | null;
-  /** 出席者觀看秒數的中位數；偶數筆取中間兩筆的平均（四捨五入到整秒）。沒有出席者時為 null。 */
+  /** 出席者觀看秒數的中位數；偶數筆取中間兩筆的平均（四捨五入到整秒）。沒有出席者或 watchTimeWithheld 時為 null。 */
   medianWatchedSeconds: number | null;
-  /** 出席者依觀看時間分組的人數；各組相加等於 attendees。 */
+  /**
+   * 出席者依觀看時間分組的人數，每組都是 0 人或至少 ATTENDANCE_PRIVACY_MIN_COUNT 人；
+   * 各組相加等於 attendees。watchTimeWithheld 或沒有出席者時為空陣列。
+   */
   buckets: WatchTimeBucket[];
+  /** 有小組因人數 1 到 4 而與相鄰組別合併時為 true。 */
+  bucketsMerged: boolean;
 };
 
 const MINUTE = 60;
@@ -69,8 +89,63 @@ export function medianOf(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
 }
 
+/** 依觀看秒數分成四組的原始人數（未做小人數保護，只在這個檔案內與測試使用）。 */
+export function bucketWatchTimes(seconds: readonly number[]): WatchTimeBucket[] {
+  const values = seconds.map(cleanSeconds);
+  return BUCKETS.map((bucket) => ({
+    ...bucket,
+    count: values.filter((value) => value >= bucket.minSeconds && (bucket.maxSeconds === null || value < bucket.maxSeconds)).length,
+  }));
+}
+
+function bucketLabel(minSeconds: number, maxSeconds: number | null) {
+  if (minSeconds === 0 && maxSeconds === null) return "所有出席者";
+  if (maxSeconds === null) return `${minSeconds / MINUTE} 分鐘以上`;
+  return `${minSeconds / MINUTE}–${maxSeconds / MINUTE} 分鐘`;
+}
+
+function combine(a: WatchTimeBucket, b: WatchTimeBucket): WatchTimeBucket {
+  return {
+    key: `${a.key}+${b.key}`,
+    label: bucketLabel(a.minSeconds, b.maxSeconds),
+    minSeconds: a.minSeconds,
+    maxSeconds: b.maxSeconds,
+    count: a.count + b.count,
+  };
+}
+
 /**
- * 純計算：由已驗證報名數與每位出席者的觀看秒數算出彙總。
+ * 小人數保護：由短到長把人數 1 到 minCount-1 的組併入下一組，直到這組是 0 人或至少 minCount 人；
+ * 最後剩下的小組再往前併。總人數至少 minCount 時，結果每組都是 0 人或至少 minCount 人。
+ */
+export function mergeSmallBuckets(buckets: readonly WatchTimeBucket[], minCount = ATTENDANCE_PRIVACY_MIN_COUNT) {
+  const isSafe = (bucket: WatchTimeBucket) => bucket.count === 0 || bucket.count >= minCount;
+  const groups: WatchTimeBucket[] = [];
+  let open: WatchTimeBucket | null = null;
+  for (const bucket of buckets) {
+    open = open ? combine(open, bucket) : { ...bucket };
+    if (isSafe(open)) {
+      groups.push(open);
+      open = null;
+    }
+  }
+  while (open) {
+    const previous = groups.pop();
+    if (!previous) {
+      groups.push(open);
+      break;
+    }
+    open = combine(previous, open);
+    if (isSafe(open)) {
+      groups.push(open);
+      open = null;
+    }
+  }
+  return { buckets: groups, merged: groups.length < buckets.length };
+}
+
+/**
+ * 純計算：由已驗證報名數與每位出席者的觀看秒數算出彙總，並套用小人數保護。
  * 沒有觀看進度的出席者以 0 秒計（例如只進場一次、還沒到第一次累計）。
  */
 export function summarizeLiveAttendance(input: {
@@ -80,20 +155,31 @@ export function summarizeLiveAttendance(input: {
   const verifiedRegistrations = Math.max(0, Math.floor(input.verifiedRegistrations));
   const seconds = input.attendeeWatchedSeconds.map(cleanSeconds);
   const attendees = seconds.length;
-  const buckets = BUCKETS.map((bucket) => ({
-    ...bucket,
-    count: seconds.filter((value) => value >= bucket.minSeconds && (bucket.maxSeconds === null || value < bucket.maxSeconds)).length,
-  }));
-  const median = medianOf(seconds);
+  const attendanceRatePercent = verifiedRegistrations > 0
+    ? Math.round((Math.min(attendees, verifiedRegistrations) / verifiedRegistrations) * 1000) / 10
+    : null;
+  if (attendees < ATTENDANCE_PRIVACY_MIN_COUNT) {
+    return {
+      verifiedRegistrations,
+      attendees,
+      attendanceRatePercent,
+      watchTimeWithheld: attendees > 0,
+      averageWatchedSeconds: null,
+      medianWatchedSeconds: null,
+      buckets: [],
+      bucketsMerged: false,
+    };
+  }
+  const merged = mergeSmallBuckets(bucketWatchTimes(seconds));
   return {
     verifiedRegistrations,
     attendees,
-    attendanceRatePercent: verifiedRegistrations > 0
-      ? Math.round((Math.min(attendees, verifiedRegistrations) / verifiedRegistrations) * 1000) / 10
-      : null,
-    averageWatchedSeconds: attendees > 0 ? Math.round(seconds.reduce((sum, value) => sum + value, 0) / attendees) : null,
-    medianWatchedSeconds: median === null ? null : Math.round(median),
-    buckets,
+    attendanceRatePercent,
+    watchTimeWithheld: false,
+    averageWatchedSeconds: Math.round(seconds.reduce((sum, value) => sum + value, 0) / attendees),
+    medianWatchedSeconds: Math.round(medianOf(seconds)!),
+    buckets: merged.buckets,
+    bucketsMerged: merged.merged,
   };
 }
 

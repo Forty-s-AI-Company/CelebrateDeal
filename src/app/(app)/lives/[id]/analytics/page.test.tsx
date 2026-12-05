@@ -279,18 +279,18 @@ describe("/lives/[id]/analytics route", () => {
       return match![0];
     }
 
+    /** One attendance row per watch time; registrant fields on a row must never reach the HTML. */
+    function attendeesWatching(seconds: number[]) {
+      mocks.attendanceFindMany.mockResolvedValue(seconds.map((_, index) => ({
+        formSubmissionId: `reg-${index + 1}`,
+        ...(index === 0 ? { formSubmission: { name: "王小明", email: "ming@example.test" } } : {}),
+      })));
+      mocks.watchProgressFindMany.mockResolvedValue(seconds.map((watchedSeconds, index) => ({ formSubmissionId: `reg-${index + 1}`, watchedSeconds })));
+    }
+
     it("顯示出席人數、出席率、平均與中位觀看時間、分布與固定附註，查詢都綁目前商家與這場直播", async () => {
-      // Even if a row carried registrant fields, the block only renders aggregates.
-      mocks.attendanceFindMany.mockResolvedValue([
-        { formSubmissionId: "reg-1", formSubmission: { name: "王小明", email: "ming@example.test" } },
-        { formSubmissionId: "reg-2" },
-        { formSubmissionId: "reg-3" },
-      ]);
-      mocks.watchProgressFindMany.mockResolvedValue([
-        { formSubmissionId: "reg-1", watchedSeconds: 2 * 60 },
-        { formSubmissionId: "reg-2", watchedSeconds: 12 * 60 + 30 },
-        { formSubmissionId: "reg-3", watchedSeconds: 46 * 60 },
-      ]);
+      mocks.formSubmissionCount.mockReset().mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(20);
+      attendeesWatching([60, 120, 180, 240, 240, 1_800, 2_000, 2_400, 3_000, 3_600]);
 
       const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
       const section = attendanceSection(html);
@@ -305,24 +305,56 @@ describe("/lives/[id]/analytics route", () => {
         where: { vendorId: "vendor-current", liveId: live.id, formSubmission: registration },
         select: { formSubmissionId: true, watchedSeconds: true },
       });
-      expect(section).toMatch(/出席人數<\/p><p[^>]*>3<\/p>/);
-      expect(section).toMatch(/出席率<\/p><p[^>]*>75%<\/p>/);
-      expect(section).toContain("已驗證報名 4 人中");
-      // average (120 + 750 + 2760) / 3 = 1210 s; median 750 s
-      expect(section).toMatch(/平均觀看時間<\/p><p[^>]*>20 分 10 秒<\/p>/);
-      expect(section).toMatch(/中位觀看時間<\/p><p[^>]*>12 分 30 秒<\/p>/);
-      expect(section).toContain('aria-label="0–5 分鐘：1 人"');
-      expect(section).toContain('aria-label="5–15 分鐘：1 人"');
+      expect(section).toMatch(/出席人數<\/p><p[^>]*>10<\/p>/);
+      expect(section).toMatch(/出席率<\/p><p[^>]*>50%<\/p>/);
+      expect(section).toContain("已驗證報名 20 人中");
+      // average 13640 / 10 = 1364 s; median (240 + 1800) / 2 = 1020 s
+      expect(section).toMatch(/平均觀看時間<\/p><p[^>]*>22 分 44 秒<\/p>/);
+      expect(section).toMatch(/中位觀看時間<\/p><p[^>]*>17 分<\/p>/);
+      expect(section).toContain('aria-label="0–5 分鐘：5 人"');
+      expect(section).toContain('aria-label="5–15 分鐘：0 人"');
       expect(section).toContain('aria-label="15–30 分鐘：0 人"');
-      expect(section).toContain('aria-label="30 分鐘以上：1 人"');
+      expect(section).toContain('aria-label="30 分鐘以上：5 人"');
+      expect(section).not.toContain("已和相鄰組別合併");
       expect(section).toContain("出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。");
       for (const name of ["出席", "出席率", "觀看時間", "觀看時間分布"]) {
         expect(section).toContain(`aria-label="${name}怎麼算"`);
       }
       expect(section).not.toContain("王小明");
       expect(section).not.toMatch(/@example\.test|ming@/);
-      expect(section).not.toMatch(/reg-[123]/);
+      expect(section).not.toMatch(/reg-\d/);
       expect(section).not.toContain("不分場次");
+    });
+
+    it("出席少於 5 人：只顯示出席人數與出席率，觀看時間與分布都不顯示", async () => {
+      attendeesWatching([120, 750, 2_760, 3_000]);
+
+      const section = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).toMatch(/出席人數<\/p><p[^>]*>4<\/p>/);
+      expect(section).toMatch(/出席率<\/p><p[^>]*>100%<\/p>/);
+      expect(section).toContain("出席人數少於 5 人，為保護觀眾隱私不顯示觀看時間。");
+      expect(section).not.toContain("平均觀看時間");
+      expect(section).not.toContain("中位觀看時間");
+      expect(section).not.toContain("觀看時間分布");
+      expect(section).not.toMatch(/分鐘：\d+ 人/);
+      expect(section).not.toMatch(/\d+ 分 \d+ 秒|\d+ 秒/);
+      expect(section).toContain("出席與觀看時間以報名時使用的瀏覽器為準");
+      expect(section).not.toContain("王小明");
+    });
+
+    it("分布中 1 到 4 人的組與相鄰組合併，並說明原因；不顯示小組的確切人數", async () => {
+      mocks.formSubmissionCount.mockReset().mockResolvedValueOnce(6).mockResolvedValueOnce(4).mockResolvedValue(20);
+      attendeesWatching([...Array(5).fill(60), ...Array(6).fill(600), 1_200]);
+
+      const section = attendanceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).toMatch(/出席人數<\/p><p[^>]*>12<\/p>/);
+      expect(section).toContain('aria-label="0–5 分鐘：5 人"');
+      expect(section).toContain('aria-label="5 分鐘以上：7 人"');
+      expect(section).not.toContain("15–30 分鐘");
+      expect(section).not.toMatch(/：[1-4] 人/);
+      expect(section).toContain("人數少於 5 人的組別已和相鄰組別合併，以保護觀眾隱私。");
     });
 
     it("沒有出席資料時顯示「還沒有資料」而不是 0%", async () => {
