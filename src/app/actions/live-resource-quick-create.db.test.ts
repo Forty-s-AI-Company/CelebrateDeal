@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const runtime = vi.hoisted(() => ({ vendorId: "", userId: "", database: null as unknown }));
 vi.mock("@/lib/db", () => ({ getDb: () => runtime.database }));
@@ -15,7 +15,10 @@ vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: async () => undefined
 vi.mock("next/headers", () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
+import { checkoutRequiresShipping } from "@/lib/commerce-checkout";
+import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { toSlug } from "@/lib/format";
+import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { liveReadyVideoWhere } from "@/lib/live-video-readiness";
 import { createMessageTemplateQuickAction, createProductQuickAction, createRegistrationFormQuickAction, createUrlVideoQuickAction } from "./live-resource-quick-create";
 
@@ -41,6 +44,10 @@ function input(values: Record<string, string>) {
   return data;
 }
 
+// A service product keeps its delivery note encrypted, which derives its key from this secret.
+beforeAll(() => {
+  process.env.CSRF_SECRET = "x1-quick-create-db-test-secret-32-bytes";
+});
 beforeEach(async () => {
   runtime.database = db;
   runtime.vendorId = await vendor();
@@ -210,6 +217,84 @@ describe("live studio product quick create on PostgreSQL", () => {
     expect(await db.product.findUniqueOrThrow({ where: { id: foreignProduct.id } })).toMatchObject({ vendorId: otherVendorId, name: "別家商品", priceCents: 100 });
   });
 
+  it("creates online content or a service with an active delivery note and no address needed at checkout", async () => {
+    const own = await project(runtime.vendorId);
+    const otherVendorId = await vendor();
+
+    const result = await createProductQuickAction(input({
+      name: "線上講座",
+      price: "990",
+      inventory: "50",
+      fulfillmentType: "service",
+      deliveryInstructions: " 付款後我會用電子郵件寄上課連結 ",
+      projectId: own.id,
+      vendorId: otherVendorId,
+      deliveryUrl: "https://evil.example.test/file",
+    }));
+
+    expect(result.status).toBe("success");
+    const created = await db.product.findFirstOrThrow({ where: { vendorId: runtime.vendorId }, include: { deliveryConfig: true } });
+    expect(created).toMatchObject({
+      vendorId: runtime.vendorId,
+      priceCents: 99_000,
+      isActive: true,
+      fulfillmentType: "service",
+      fulfillmentTypeConfirmed: true,
+      commerceDomain: "merchant",
+    });
+    expect(created.deliveryConfig).toMatchObject({
+      vendorId: runtime.vendorId,
+      productId: created.id,
+      status: "active",
+      fulfillmentType: "service",
+      deliveryKind: "service_instructions",
+      title: "服務交付說明",
+      // A forged delivery URL never lands on the row.
+      destinationEncryptedEnvelope: null,
+    });
+    expect(created.deliveryConfig?.instructionsEncryptedEnvelope).toBeTruthy();
+    expect(await db.product.count({ where: { vendorId: otherVendorId } })).toBe(0);
+    // The studio's product selector lists it like any other listed product.
+    expect(await listedForStudio(runtime.vendorId, own.id)).toEqual([{ id: created.id, name: "線上講座", inventory: 50 }]);
+
+    // Checkout: no shipping address is required for it, and an order is created without a shipping fulfillment.
+    expect(checkoutRequiresShipping(created.fulfillmentType)).toBe(false);
+    const orderNumber = `X1-${randomUUID()}`;
+    const checkoutIdempotencyKey = randomUUID();
+    await createReservedPaymentTransaction({
+      vendorId: runtime.vendorId,
+      productId: created.id,
+      checkoutIdempotencyKey,
+      transactionData: {
+        vendorId: runtime.vendorId,
+        checkoutIdempotencyKey,
+        providerName: "demo",
+        orderNumber,
+        grossAmountCents: created.priceCents,
+        netAmountCents: created.priceCents,
+        currency: created.currency,
+        status: "pending",
+        metadata: { productId: created.id },
+      },
+      createCommerceOrder: async (tx, payment) => {
+        await createCommerceOrderForCheckout(tx, {
+          vendorId: runtime.vendorId,
+          productId: created.id,
+          orderNumber,
+          checkoutIdempotencyKey,
+          paymentTransactionId: payment.id,
+          totalAmountCents: created.priceCents,
+          currency: created.currency,
+          buyer: { name: "測試買家", email: "buyer@example.test", phone: "0912345678" },
+          shipping: null,
+        });
+      },
+    });
+    const order = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: runtime.vendorId, orderNumber }, include: { items: { include: { shippingFulfillment: true } } } });
+    expect(order.items).toHaveLength(1);
+    expect(order.items[0]).toMatchObject({ productId: created.id, shippingFulfillment: null });
+  });
+
   it("refuses another vendor's project and writes nothing for either vendor", async () => {
     const otherVendorId = await vendor();
     const foreign = await project(otherVendorId);
@@ -254,13 +339,16 @@ describe("live studio product quick create on PostgreSQL", () => {
     expect(await db.product.findMany({ where: { vendorId: otherVendorId }, select: { slug: true, priceCents: true } })).toEqual([{ slug: "whole-food-box", priceCents: 100 }]);
   });
 
-  it.each([
+  it.each<Record<string, string>>([
     { price: "1290.5" },
     { price: "0" },
     { price: "21474837" },
     { inventory: "0" },
     { fulfillmentType: "digital" },
     { fulfillmentType: "course" },
+    { fulfillmentType: "" },
+    { fulfillmentType: "service", deliveryInstructions: "" },
+    { fulfillmentType: "service", deliveryInstructions: "第一行\n第二行" },
   ])("writes no product for %j", async (patch) => {
     const result = await createProductQuickAction(input({ name: "x", price: "100", inventory: "1", fulfillmentType: "physical", ...patch }));
     expect(result.status).toBe("error");

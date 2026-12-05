@@ -10,6 +10,7 @@ import {
   isLiveQuickTemplateTrigger,
   LIVE_QUICK_FORM_LIMITS,
   LIVE_QUICK_PRODUCT_LIMITS,
+  LIVE_QUICK_SERVICE_DELIVERY_TITLE,
   LIVE_QUICK_TEMPLATE_LIMITS,
   LIVE_QUICK_VIDEO_LIMITS,
   liveQuickTemplateFieldErrors,
@@ -279,6 +280,9 @@ function quickProductRootMessage(error: ProductActionError | undefined) {
   if (error === "invalid_product") {
     return { message: "有幾個欄位需要調整；內容仍保留在抽屜中。", root: "商品資料無效。" };
   }
+  if (error === "invalid_delivery") {
+    return { message: "有幾個欄位需要調整；內容仍保留在抽屜中。", root: "交付說明無效，請檢查後再試。" };
+  }
   return { message: "商品沒有建立；內容仍保留在抽屜中，請稍後再試，或改用完整商品頁建立。", root: "商品暫時無法建立。" };
 }
 
@@ -299,6 +303,12 @@ function quickProductFormData(input: LiveQuickProductInput, slug: string, projec
   data.set("currency", SUPPORTED_CHECKOUT_CURRENCY);
   data.set("inventory", String(input.inventory));
   data.set("fulfillmentType", input.fulfillmentType);
+  // A service product is listed with a buyer-instructions delivery row (the
+  // core requires it for an active one); a physical product has none.
+  if (input.fulfillmentType === "service" && input.deliveryInstructions) {
+    data.set("deliveryTitle", LIVE_QUICK_SERVICE_DELIVERY_TITLE);
+    data.set("deliveryInstructions", input.deliveryInstructions);
+  }
   data.set("description", "");
   data.set("imageUrl", "");
   data.set("imageAssetId", "");
@@ -314,8 +324,8 @@ function quickProductFormData(input: LiveQuickProductInput, slug: string, projec
 }
 
 /**
- * 「新增商品」 from the live studio's 成交 step: a listed physical product with
- * a name, a whole-dollar TWD price and stock. Same permission as the product
+ * 「新增商品」 from the live studio's 成交 step: a listed physical product, or a
+ * service product with one-line buyer instructions, with a name, a whole-dollar TWD price and stock. Same permission as the product
  * editor (an active owner or admin of the session vendor) and the same core
  * (`mutateProduct`: validation, project binding in the create transaction);
  * returns the studio's option instead of redirecting.
@@ -333,6 +343,7 @@ export async function createProductQuickAction(formData: FormData): Promise<Live
     price: boundedTrimmedText(formData, "price", 32),
     inventory: boundedTrimmedText(formData, "inventory", 32),
     fulfillmentType: boundedText(formData, "fulfillmentType", 32),
+    deliveryInstructions: boundedText(formData, "deliveryInstructions", LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions),
   });
   if (!parsed.success) {
     return { status: "error", message: "有幾個欄位需要調整；內容仍保留在抽屜中。", fieldErrors: parsed.errors };

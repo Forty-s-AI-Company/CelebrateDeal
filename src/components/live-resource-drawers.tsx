@@ -10,7 +10,6 @@ import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { formatTwd } from "@/lib/format";
 import {
   LIVE_QUICK_FORM_LIMITS,
-  LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES,
   LIVE_QUICK_PRODUCT_LIMITS,
   LIVE_QUICK_TEMPLATE_LIMITS,
   LIVE_QUICK_VIDEO_LIMITS,
@@ -21,6 +20,7 @@ import {
   type LiveQuickFormField,
   type LiveQuickFormOption,
   type LiveQuickProductField,
+  type LiveQuickProductFulfillmentType,
   type LiveQuickProductOption,
   type LiveQuickTemplateField,
   type LiveQuickTemplateOption,
@@ -374,11 +374,12 @@ export function MessageTemplateQuickCreateDrawer({
 }
 
 /**
- * 「新增商品」 inside the live studio's 成交 step: a listed physical product
- * from a name, a whole-dollar TWD price and stock; every other setting keeps
- * the product editor's default and can be filled in there later. Other types
- * need a post-purchase delivery setup, so they link to the full editor in a
- * new tab. On success the studio adds the new product to its list (and ticks
+ * 「新增商品」 inside the live studio's 成交 step: a listed product (physical, or
+ * online content or a service with a one-line delivery note) from a name, a whole-dollar TWD price and stock; every other setting keeps
+ * the product editor's default and can be filled in there later. The type has no
+ * default, so a merchant must choose and a course lecturer's product never
+ * silently asks the buyer for an address. Courses and digital content with a
+ * delivery link link to the full editor in a new tab. On success the studio adds the new product to its list (and ticks
  * it only when nothing is ticked yet, see `autoSelect`); on error the drawer
  * stays open with the field messages.
  */
@@ -412,6 +413,8 @@ export function ProductQuickCreateDrawer({
   const [message, setMessage] = useState("");
   const [errors, setErrors] = useState<FieldErrors<LiveQuickProductField>>({});
   const [errorVersion, setErrorVersion] = useState(0);
+  // No default: the merchant must choose before anything can be created.
+  const [fulfillmentType, setFulfillmentType] = useState<LiveQuickProductFulfillmentType | "">("");
   useFocusFirstError(formRef, errorVersion, pending);
   const fullEditorHref = projectId ? `/products/new?projectId=${encodeURIComponent(projectId)}` : "/products/new";
 
@@ -430,6 +433,7 @@ export function ProductQuickCreateDrawer({
       price: String(data.get("price") ?? ""),
       inventory: String(data.get("inventory") ?? ""),
       fulfillmentType: String(data.get("fulfillmentType") ?? ""),
+      deliveryInstructions: String(data.get("deliveryInstructions") ?? ""),
     });
     if (!parsed.success) {
       fail("有幾個欄位需要調整；內容仍保留在抽屜中。", parsed.errors);
@@ -497,24 +501,50 @@ export function ProductQuickCreateDrawer({
           error={errors.inventory}
           disabled={pending}
         />
-        <div role="group" aria-labelledby={typeLabelId} aria-describedby={typeHintId} className="grid gap-1.5">
+        <div role="radiogroup" aria-labelledby={typeLabelId} aria-describedby={typeHintId} aria-required="true" className="grid gap-1.5">
           <span id={typeLabelId} className="text-sm font-medium text-slate-700">商品類型</span>
-          <input type="hidden" name="fulfillmentType" value={LIVE_QUICK_PRODUCT_FULFILLMENT_TYPES[0]} />
-          <p className="rounded-md border border-border bg-slate-50 px-3 py-2 text-sm text-slate-900">
-            <strong className="font-semibold">實體商品</strong>：買家結帳時填寫收件地址，由你出貨。
-          </p>
+          {PRODUCT_TYPE_OPTIONS.map((option) => (
+            <label key={option.value} className="flex cursor-pointer items-start gap-2 rounded-md border border-border bg-white px-3 py-2 text-sm text-slate-900 has-[:checked]:border-primary has-[:checked]:bg-slate-50">
+              <input
+                type="radio"
+                name="fulfillmentType"
+                value={option.value}
+                checked={fulfillmentType === option.value}
+                onChange={() => setFulfillmentType(option.value)}
+                disabled={pending}
+                className="mt-1"
+              />
+              <span><strong className="font-semibold">{option.label}</strong>{option.detail}</span>
+            </label>
+          ))}
           <p id={typeHintId} className="text-xs leading-5 text-slate-600">
-            數位內容、服務與課程需要付款後的交付設定，請到完整商品頁的
+            請選一項；系統不會幫你預設，避免線上內容被當成實體商品要求收件地址。課程或需要付款後連結的數位內容，請到完整商品頁的
             <Link href={fullEditorHref} target="_blank" rel="noopener" className="mx-0.5 font-semibold text-primary underline">
               更多設定<span className="sr-only">（另開新分頁）</span>
             </Link>
             建立。
           </p>
         </div>
+        {fulfillmentType === "service" ? (
+          <DrawerTextField
+            label="付款後的交付說明"
+            name="deliveryInstructions"
+            maxLength={LIVE_QUICK_PRODUCT_LIMITS.deliveryInstructions}
+            defaultValue=""
+            hint="買家付款後會看到這段說明，例如如何取得內容、上課方式或聯絡方式；請寫成一行，更完整的說明可以之後到完整商品頁補充。"
+            error={errors.deliveryInstructions}
+            disabled={pending}
+          />
+        ) : null}
       </form>
     </SideDrawer>
   );
 }
+
+const PRODUCT_TYPE_OPTIONS: readonly { value: LiveQuickProductFulfillmentType; label: string; detail: string }[] = [
+  { value: "physical", label: "實體商品（需收件地址）", detail: "：買家結帳時填寫收件地址，由你出貨。" },
+  { value: "service", label: "線上內容或服務（付款後由你提供，不需收件地址）", detail: "：買家結帳時不用填收件地址，付款後看到你寫的交付說明。" },
+];
 
 const BUSY_UPLOAD_PHASES: ReadonlySet<MediaUploadPhase> = new Set(["provisioning", "uploading", "finalizing"]);
 

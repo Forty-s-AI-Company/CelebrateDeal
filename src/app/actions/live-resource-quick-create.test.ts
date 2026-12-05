@@ -383,6 +383,42 @@ describe("createProductQuickAction", () => {
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/(app)", "layout");
   });
 
+  it("creates online content or a service for the session vendor with only the editor's service delivery fields", async () => {
+    const result = await createProductQuickAction(formInput({
+      ...valid,
+      fulfillmentType: "service",
+      deliveryInstructions: " 付款後我會寄上課連結 ",
+      projectId: "project-1",
+      // Forged delivery fields must not reach the core: only the instructions and the fixed title do.
+      deliveryUrl: "https://evil.example.test/file",
+      deliveryTitle: "偽造標題",
+      deliveryHostConfirmed: "on",
+      vendorId: "vendor-forged",
+    }));
+
+    expect(result).toEqual({ status: "success", option: { id: "product-new", name: "原型食物餐盒", inventory: 20 } });
+    expect(mocks.mutateProduct.mock.calls[0]![0]).toBe("vendor-session");
+    expect(sentProduct()).toMatchObject({ fulfillmentType: "service", isActive: "on", projectId: "project-1" });
+    expect(sentProduct()).toMatchObject({ deliveryTitle: "服務交付說明", deliveryInstructions: "付款後我會寄上課連結" });
+    expect(sentProduct()).not.toHaveProperty("deliveryUrl");
+    expect(sentProduct()).not.toHaveProperty("deliveryHostConfirmed");
+    expect(sentProduct()).not.toHaveProperty("vendorId");
+  });
+
+  it("sends no delivery fields for a physical product even when a note is submitted", async () => {
+    await createProductQuickAction(formInput({ ...valid, deliveryInstructions: "不該被轉送", deliveryTitle: "x" }));
+    expect(sentProduct()).toMatchObject({ fulfillmentType: "physical" });
+    expect(sentProduct()).not.toHaveProperty("deliveryInstructions");
+    expect(sentProduct()).not.toHaveProperty("deliveryTitle");
+  });
+
+  it("refuses a missing type instead of defaulting to physical", async () => {
+    const data = formInput(valid);
+    data.delete("fulfillmentType");
+    expect(await createProductQuickAction(data)).toMatchObject({ status: "error", fieldErrors: { fulfillmentType: "請選擇商品類型。" } });
+    expect(mocks.mutateProduct).not.toHaveBeenCalled();
+  });
+
   it("forwards the parsed whole-dollar price, never the submitted text", async () => {
     await createProductQuickAction(formInput({ ...valid, price: " 0001290 ", inventory: " 007 " }));
     expect(sentProduct()).toMatchObject({ price: "1290", inventory: "7" });
@@ -397,8 +433,11 @@ describe("createProductQuickAction", () => {
     [{ name: "" }, "name"],
     [{ name: "x".repeat(201) }, "name"],
     [{ fulfillmentType: "digital" }, "fulfillmentType"],
-    [{ fulfillmentType: "service" }, "fulfillmentType"],
     [{ fulfillmentType: "course" }, "fulfillmentType"],
+    [{ fulfillmentType: "" }, "fulfillmentType"],
+    [{ fulfillmentType: "service", deliveryInstructions: "" }, "deliveryInstructions"],
+    [{ fulfillmentType: "service", deliveryInstructions: "x".repeat(4_001) }, "deliveryInstructions"],
+    [{ fulfillmentType: "service", deliveryInstructions: "第一行\n第二行" }, "deliveryInstructions"],
   ])("refuses %j before writing", async (patch, field) => {
     const result = await createProductQuickAction(formInput({ ...valid, ...patch }));
 
@@ -448,6 +487,13 @@ describe("createProductQuickAction", () => {
       status: "error",
       message: "有幾個欄位需要調整；內容仍保留在抽屜中。",
       fieldErrors: { price: "售價須為整數新台幣元。" },
+    });
+
+    mocks.mutateProduct.mockResolvedValueOnce({ ok: false, state: { version: 1, error: "invalid_delivery" } });
+    expect(await createProductQuickAction(formInput({ ...valid, fulfillmentType: "service", deliveryInstructions: "說明" }))).toEqual({
+      status: "error",
+      message: "有幾個欄位需要調整；內容仍保留在抽屜中。",
+      fieldErrors: { root: "交付說明無效，請檢查後再試。" },
     });
 
     mocks.mutateProduct.mockResolvedValueOnce({ ok: false, state: { version: 1, error: "not_found" } });

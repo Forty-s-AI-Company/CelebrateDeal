@@ -126,8 +126,16 @@ async function openDrawer() {
   return trigger;
 }
 
-async function fillDrawer(values: { name?: string; price?: string; inventory?: string } = {}) {
+/** Picks a product type like a merchant would; the drawer has no default. */
+async function chooseType(value: "physical" | "service") {
+  const radio = control<HTMLInputElement>(`input[type="radio"][name="fulfillmentType"][value="${value}"]`, dialog()!);
+  await act(async () => { radio.click(); });
+}
+
+async function fillDrawer(values: { name?: string; price?: string; inventory?: string; type?: "physical" | "service" | null; instructions?: string } = {}) {
   const drawer = dialog()!;
+  if (values.type !== null) await chooseType(values.type ?? "physical");
+  if (values.instructions !== undefined) await type(control('[name="deliveryInstructions"]', drawer), values.instructions);
   await type(control('[name="name"]', drawer), values.name ?? "原型食物餐盒");
   await type(control('[name="price"]', drawer), values.price ?? "1290");
   await type(control('[name="inventory"]', drawer), values.inventory ?? "20");
@@ -174,8 +182,14 @@ describe("LiveStepperForm 新增商品 drawer", () => {
     expect(document.getElementById(drawer.getAttribute("aria-labelledby")!)?.textContent).toBe("新增商品");
     expect(studioForm.contains(drawer)).toBe(false);
     expect(document.activeElement).toBe(control('[name="name"]', drawer));
-    // Only the physical type, fixed; the others link to the full editor in a new tab with the project.
-    expect(control('[name="fulfillmentType"]', drawer).value).toBe("physical");
+    // Two types and no default: nothing is chosen until the merchant picks one.
+    const radios = Array.from(drawer.querySelectorAll<HTMLInputElement>('input[type="radio"][name="fulfillmentType"]'));
+    expect(radios.map((radio) => radio.value)).toEqual(["physical", "service"]);
+    expect(radios.some((radio) => radio.checked)).toBe(false);
+    expect(drawer.querySelector('[role="radiogroup"]')?.textContent).toContain("實體商品（需收件地址）");
+    expect(drawer.querySelector('[role="radiogroup"]')?.textContent).toContain("線上內容或服務（付款後由你提供，不需收件地址）");
+    expect(drawer.querySelector('[name="deliveryInstructions"]')).toBeNull();
+    // Courses and links go to the full editor in a new tab with the project.
     const moreSettings = control<HTMLAnchorElement>('a[href="/products/new?projectId=project-1"]', drawer);
     expect(moreSettings.target).toBe("_blank");
     expect(moreSettings.rel).toBe("noopener");
@@ -215,6 +229,66 @@ describe("LiveStepperForm 新增商品 drawer", () => {
     expect(mocks.saveLiveStudioDraft).toHaveBeenCalledTimes(1);
     expect(mocks.saveLiveStudioDraft).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({ productIds: ["product-quick"] }) }));
     expect(mocks.upsertLiveAction).not.toHaveBeenCalled();
+  });
+
+  it("makes the merchant choose a type: submitting without one shows the message and never calls the action", async () => {
+    await act(async () => { root.render(studio([])); });
+    await openDrawer();
+    await fillDrawer({ type: null });
+    await submitDrawer();
+
+    expect(mocks.createProductQuickAction).not.toHaveBeenCalled();
+    const drawer = dialog()!;
+    expect(drawer.textContent).toContain("請選擇商品類型。");
+    expect(drawer.querySelectorAll('input[type="radio"]:checked')).toHaveLength(0);
+  });
+
+  it("asks for a delivery note for online content or a service and sends the service type with it", async () => {
+    await act(async () => { root.render(studio([])); });
+    await openDrawer();
+    await chooseType("service");
+    const drawer = dialog()!;
+    expect(control('[name="deliveryInstructions"]', drawer)).toBeTruthy();
+
+    // Missing note: refused locally, drawer stays open.
+    await fillDrawer({ type: null });
+    await submitDrawer();
+    expect(mocks.createProductQuickAction).not.toHaveBeenCalled();
+    expect(drawer.textContent).toContain("請填寫付款後要給買家的交付說明。");
+    expect(control('[name="deliveryInstructions"]', drawer).getAttribute("aria-invalid")).toBe("true");
+
+    await type(control('[name="deliveryInstructions"]', drawer), "付款後我會寄上課連結");
+    mocks.createProductQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "product-online", name: "原型食物餐盒", inventory: 20 } });
+    await submitDrawer();
+
+    const sent = mocks.createProductQuickAction.mock.calls[0]![0] as FormData;
+    expect(Object.fromEntries(sent.entries())).toEqual({
+      _csrf: "test-fixture-csrf-token",
+      projectId: "project-1",
+      name: "原型食物餐盒",
+      price: "1290",
+      inventory: "20",
+      fulfillmentType: "service",
+      deliveryInstructions: "付款後我會寄上課連結",
+    });
+    expect(dialog()).toBeNull();
+    expect(checkbox("product-online").checked).toBe(true);
+  });
+
+  it("drops the delivery note field again when the merchant switches back to a physical product", async () => {
+    await act(async () => { root.render(studio([])); });
+    await openDrawer();
+    await chooseType("service");
+    await type(control('[name="deliveryInstructions"]', dialog()!), "付款後我會寄上課連結");
+    await chooseType("physical");
+    expect(dialog()!.querySelector('[name="deliveryInstructions"]')).toBeNull();
+    await fillDrawer({ type: null });
+    mocks.createProductQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "product-quick", name: "原型食物餐盒", inventory: 20 } });
+    await submitDrawer();
+
+    const sent = mocks.createProductQuickAction.mock.calls[0]![0] as FormData;
+    expect(sent.get("fulfillmentType")).toBe("physical");
+    expect(sent.has("deliveryInstructions")).toBe(false);
   });
 
   it("with a product already ticked, only lists the new product first and keeps the pinned product", async () => {
