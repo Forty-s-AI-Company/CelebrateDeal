@@ -6,6 +6,7 @@ import { useMemo, useState, type DragEvent, type FormEvent } from "react";
 import type { InteractionEvent, InteractionRole, InteractionScript, Live, Product, Video } from "@prisma/client";
 import { BadgeCheck, ChevronDown, ChevronUp, GripVertical, Link2Off, MessageCircle, Megaphone, ShoppingBag, Trash2, VideoIcon } from "lucide-react";
 import { unbindInteractionScriptFromLiveAction } from "@/app/actions/interaction-actions";
+import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Field } from "@/components/ui";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
@@ -574,6 +575,8 @@ export function InteractionScriptForm({
   }
 
   return (
+    <>
+    <UnsavedChangesGuard />
     <form action="/api/interaction-scripts/upsert" method="post" onSubmit={validateTimeInputs} className="grid gap-5">
       <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
       {error === "invalid_reference" ? (
@@ -702,5 +705,6 @@ export function InteractionScriptForm({
         </div>
       </section>
     </form>
+    </>
   );
 }

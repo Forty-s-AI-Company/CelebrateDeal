@@ -2,6 +2,7 @@
 
 import { useActionState, type ReactNode } from "react";
 import { upsertTemplateAction } from "@/app/actions/webinar-resource-actions";
+import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
 import { RichTextEditor } from "@/components/rich-text-editor";
 import { Field, SelectField, SubmitButton } from "@/components/ui";
 import {
@@ -66,6 +67,8 @@ export function MessageTemplateFormClient({
   const showSequenceEmail = sequenceEmailAvailable || draft.trigger === "sequence_email";
 
   return (
+    <>
+    <UnsavedChangesGuard />
     <form key={state.version} action={formAction} aria-busy={pending} className="grid gap-4">
       {csrfField}
       {template && !recoverAsNew ? <input type="hidden" name="id" value={template.id} /> : null}
@@ -120,5 +123,6 @@ export function MessageTemplateFormClient({
       </label>
       <SubmitButton pendingChildren="儲存模板中…" pendingMessage="正在儲存訊息模板，請勿重複送出。" />
     </form>
+    </>
   );
 }

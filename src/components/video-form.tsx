@@ -2,6 +2,7 @@ import type { Video } from "@prisma/client";
 import { upsertVideoAction } from "@/app/actions/webinar-resource-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { MediaUploadField } from "@/components/media-upload-field";
+import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
 import { VideoProviderStatus } from "@/components/video-provider-status";
 import { Card, Field, SelectField, SubmitButton, TextArea } from "@/components/ui";
 
@@ -17,6 +18,7 @@ export function VideoForm({ video, error, thumbnailPreviewUrl }: {
 
   return (
     <Card>
+      <UnsavedChangesGuard />
       <form action={upsertVideoAction} className="grid gap-4">
         <CsrfField />
         {error ? <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-800">{videoFormError(error)}</p> : null}
