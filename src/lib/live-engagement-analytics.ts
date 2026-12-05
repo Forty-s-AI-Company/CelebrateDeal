@@ -150,20 +150,25 @@ export async function loadLiveAffiliateAttribution(
       INNER JOIN scoped_clicks sc ON sc."id" = fs."affiliateClickId"
       WHERE fs."liveId" = ${input.liveId}
     ), scoped_orders AS (
-      SELECT pt."id", pt."status", pt."grossAmountCents", pt."metadata"->>'formSubmissionId' AS "formSubmissionId"
+      -- A7: a sale is confirmed only when the payment is paid AND its order was
+      -- fulfilled. A payment collected after the stock sold out stays paid while
+      -- its order stays expired/payment_failed (refunded by the platform).
+      SELECT pt."id", pt."grossAmountCents", pt."metadata"->>'formSubmissionId' AS "formSubmissionId",
+        (pt."status" = 'paid' AND co."status" IN ('paid', 'partially_refunded')) AS "confirmed"
       FROM "PaymentTransaction" pt
+      INNER JOIN "CommerceOrder" co
+        ON co."vendorId" = ${input.vendorId} AND co."primaryPaymentTransactionId" = pt."id"
       WHERE pt."vendorId" = ${input.vendorId}
         AND pt."metadata"->>'sourceLiveId' = ${input.liveId}
-        AND EXISTS (SELECT 1 FROM "CommerceOrder" co WHERE co."primaryPaymentTransactionId" = pt."id" AND co."vendorId" = ${input.vendorId})
     ), per_source AS (
       SELECT
         COALESCE(sc."affiliateId", sc."referralCode", 'unknown') AS "attributionKey",
         MAX(COALESCE(a."name", sc."referralCode", '未知推廣來源')) AS "name",
         COUNT(DISTINCT sc."id") AS "clicks",
         COUNT(DISTINCT sl."id") AS "registrations",
-        COUNT(DISTINCT so."id") FILTER (WHERE so."status" = 'paid') AS "confirmedOrders",
-        COUNT(DISTINCT so."id") FILTER (WHERE so."status" <> 'paid') AS "pendingOrders",
-        COALESCE(SUM(so."grossAmountCents") FILTER (WHERE so."status" = 'paid'), 0) AS "confirmedGrossCents"
+        COUNT(DISTINCT so."id") FILTER (WHERE so."confirmed") AS "confirmedOrders",
+        COUNT(DISTINCT so."id") FILTER (WHERE NOT so."confirmed") AS "pendingOrders",
+        COALESCE(SUM(so."grossAmountCents") FILTER (WHERE so."confirmed"), 0) AS "confirmedGrossCents"
       FROM scoped_clicks sc
       LEFT JOIN "Affiliate" a ON a."id" = sc."affiliateId" AND a."vendorId" = ${input.vendorId}
       LEFT JOIN scoped_leads sl ON sl."affiliateClickId" = sc."id"

@@ -11,6 +11,11 @@ import type { CommerceOrderPii } from "@/lib/commerce-order-pii";
 import type { CommerceOrderDetailRecord } from "@/lib/commerce-order-read-model";
 import type { CustomCheckoutAnswers, CustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { formatCurrency } from "@/lib/format";
+import {
+  OVERSOLD_MERCHANT_PRESENTATION,
+  OVERSOLD_ORDER_EVENT_LABELS,
+  type OversoldPaymentState,
+} from "@/lib/oversold-payment-state";
 
 const orderStatusLabels = {
   draft: "草稿",
@@ -247,19 +252,32 @@ function SupportCasesPanel({ order }: { order: CommerceOrderDetailRecord }) {
   );
 }
 
-export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId = {}, feedback }: {
+export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId = {}, feedback, oversold = null }: {
   order: CommerceOrderDetailRecord;
   pii: CommerceOrderPii | null;
   customCheckoutAnswersByItemId?: Record<string, { fields: CustomCheckoutFields; answers: CustomCheckoutAnswers | null; unavailable: boolean }>;
   feedback?: { error?: string; updated?: string };
+  /** A7: a paid-but-sold-out order, from server records of the current vendor (see the page). */
+  oversold?: { state: OversoldPaymentState; refundedAmountCents: number } | null;
 }) {
   const isFulfillable = order.status === "paid" || order.status === "partially_refunded";
+  const oversoldPresentation = oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold.state] : null;
+  // The platform refunds the payment of an oversold order, never the order itself.
+  const refundedAmountCents = oversold ? oversold.refundedAmountCents : order.refundedAmountCents;
   return (
     <div className="grid gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link href="/orders" className="text-sm font-medium text-blue-700 hover:underline">← 返回訂單</Link>
-        <Badge tone={statusTone(order.status)}>{orderStatusLabels[order.status]}</Badge>
+        {oversoldPresentation
+          ? <Badge tone={oversoldPresentation.tone}>{oversoldPresentation.label}</Badge>
+          : <Badge tone={statusTone(order.status)}>{orderStatusLabels[order.status]}</Badge>}
       </div>
+      {oversoldPresentation ? (
+        <div role="status" className={oversold?.state === "pending_refund" ? "rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900" : "rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-800"}>
+          <p className="font-semibold">{oversoldPresentation.detail}</p>
+          <p className="mt-1">買家付款時商品已售完，這筆訂單不會成立：請不要出貨或開通。平台會把款項全額退給買家；系統不會寄信或推播通知你。</p>
+        </div>
+      ) : null}
       {feedback?.updated ? <p role="status" className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">履約狀態已更新。</p> : null}
       {feedback?.error ? <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">資料已被其他操作更新，或目前狀態不允許這個動作；請重新確認。</p> : null}
       <Card>
@@ -267,7 +285,7 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
           <div className="min-w-0"><p className="text-xs text-slate-500">訂單編號</p><p className="break-all font-semibold">{order.orderNumber}</p></div>
           <div><p className="text-xs text-slate-500">成立時間</p><p className="font-semibold">{localDate(order.createdAt)}</p></div>
           <div><p className="text-xs text-slate-500">訂單金額</p><p className="font-semibold">{formatCurrency(order.totalAmountCents, order.currency)}</p></div>
-          <div><p className="text-xs text-slate-500">累計退款</p><p className="font-semibold">{formatCurrency(order.refundedAmountCents, order.currency)}</p></div>
+          <div><p className="text-xs text-slate-500">累計退款</p><p className="font-semibold">{formatCurrency(refundedAmountCents, order.currency)}</p></div>
         </div>
       </Card>
       <BuyerDetails order={order} pii={pii} />
@@ -314,7 +332,7 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
         <h2 className="text-base font-semibold text-slate-950">退款與事件歷史</h2>
         <p className="mt-2 text-sm text-slate-600">正式退款仍由具備權限的平台財務流程執行；本頁只顯示已完成、可追溯的結果。</p>
         <ul className="mt-4 divide-y divide-slate-100 text-sm">
-          {order.events.map((event) => <li key={event.id} className="flex flex-wrap justify-between gap-2 py-3"><span>{event.eventType}</span><time className="text-slate-500">{localDate(event.occurredAt)}</time></li>)}
+          {order.events.map((event) => <li key={event.id} className="flex flex-wrap justify-between gap-2 py-3"><span>{Object.hasOwn(OVERSOLD_ORDER_EVENT_LABELS, event.eventType) ? OVERSOLD_ORDER_EVENT_LABELS[event.eventType] : event.eventType}</span><time className="text-slate-500">{localDate(event.occurredAt)}</time></li>)}
           {order.events.length === 0 ? <li className="py-3 text-slate-500">尚無事件</li> : null}
         </ul>
       </Card>

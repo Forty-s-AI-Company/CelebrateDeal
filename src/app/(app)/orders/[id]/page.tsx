@@ -11,6 +11,7 @@ import {
 } from "@/lib/commerce-custom-checkout";
 import { commerceOrderDetailInclude } from "@/lib/commerce-order-read-model";
 import { getDb } from "@/lib/db";
+import { orderOversoldPaymentState, oversoldOrderSelect } from "@/lib/oversold-payment-state";
 
 export default async function OrderDetailPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
@@ -23,6 +24,19 @@ export default async function OrderDetailPage({ params, searchParams }: {
     include: commerceOrderDetailInclude,
   });
   if (!order) notFound();
+
+  // A7: whether this is a paid-but-sold-out order. A second read bound to the
+  // current vendor on the order and on the event filter; only the payment's
+  // status and refunded amount are read (never its metadata).
+  const oversoldRecord = await getDb().commerceOrder.findFirst({
+    where: { id: order.id, vendorId: vendor.id },
+    select: { status: true, ...oversoldOrderSelect(vendor.id) },
+  });
+  const oversoldState = oversoldRecord ? orderOversoldPaymentState(oversoldRecord) : null;
+  const oversold = oversoldState ? {
+    state: oversoldState,
+    refundedAmountCents: oversoldRecord?.primaryPaymentTransaction?.refundedAmountCents ?? 0,
+  } : null;
 
   let pii: CommerceOrderPii | null = null;
   try {
@@ -76,7 +90,7 @@ export default async function OrderDetailPage({ params, searchParams }: {
   return (
     <>
       <PageHeader title={`訂單 ${order.orderNumber}`} description="查看付款、買家資料、履約與退款事件；所有動作都有防重送與 revision 衝突保護。" />
-      <CommerceOrderDetail order={order} pii={pii} customCheckoutAnswersByItemId={customCheckoutAnswersByItemId} feedback={{ error, updated }} />
+      <CommerceOrderDetail order={order} pii={pii} customCheckoutAnswersByItemId={customCheckoutAnswersByItemId} feedback={{ error, updated }} oversold={oversold} />
     </>
   );
 }

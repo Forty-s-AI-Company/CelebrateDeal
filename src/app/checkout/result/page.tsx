@@ -13,6 +13,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { enterStudentPortalFromCheckoutAction } from "@/app/actions/student-portal-actions";
 import { LineLoginButton } from "@/components/line-login-button";
 import { formatCurrency } from "@/lib/format";
+import { OVERSOLD_BUYER_PRESENTATION, orderOversoldPaymentState, type OversoldPaymentState } from "@/lib/oversold-payment-state";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -74,6 +75,10 @@ function orderStatusTone(status: string) {
   return "bg-slate-100 text-slate-700";
 }
 
+function oversoldBadgeTone(state: OversoldPaymentState) {
+  return state === "pending_refund" ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700";
+}
+
 function retryCheckoutHref(grantId: string, order: { vendorId: string; status: string; items: Array<{ productId: string | null }>;
   postPurchaseCreditReceived?: { id: string } | null; events?: Array<{ id: string }> }, creditedRecoveryAvailable: boolean) {
   if (!new Set(["payment_failed", "expired"]).has(order.status)) return null;
@@ -123,6 +128,13 @@ export default async function PaymentResultPage({ searchParams }: {
             {sortedGrants.map((grant) => {
               const retryHref = retryCheckoutHref(grant.id, grant.order, recoverableGrantIds.has(grant.id));
               const creditedRecovery = Boolean(grant.order.postPurchaseCreditReceived);
+              // A7: a collected payment for stock that sold out first. Never a
+              // fulfilled order: no upsell, portal, LINE reminder or retry.
+              const oversold = orderOversoldPaymentState(grant.order);
+              // The order is never refunded (it was never paid); the refund is on the payment.
+              const refundedAmountCents = oversold
+                ? grant.order.primaryPaymentTransaction?.refundedAmountCents ?? 0
+                : grant.order.refundedAmountCents;
               return (
               <Card key={grant.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -130,27 +142,38 @@ export default async function PaymentResultPage({ searchParams }: {
                     <p className="font-semibold text-slate-950">{grant.order.vendor.name}</p>
                     <p className="mt-1 text-sm text-slate-600">訂單 {grant.order.orderNumber} · {grant.order.buyerMaskedEmail}</p>
                   </div>
-                  <span className={`rounded-full px-3 py-1 text-xs font-semibold ${orderStatusTone(grant.order.status)}`}>
-                    {orderStatusLabels[grant.order.status] ?? "訂單處理中"}
-                  </span>
+                  {oversold ? (
+                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ${oversoldBadgeTone(oversold)}`}>
+                      {OVERSOLD_BUYER_PRESENTATION[oversold].label}
+                    </span>
+                  ) : (
+                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ${orderStatusTone(grant.order.status)}`}>
+                      {orderStatusLabels[grant.order.status] ?? "訂單處理中"}
+                    </span>
+                  )}
                 </div>
+                {oversold ? (
+                  <p role="status" className={`mt-4 rounded-lg border p-3 text-sm leading-6 ${oversold === "pending_refund" ? "border-orange-200 bg-orange-50 text-orange-950" : "border-slate-200 bg-slate-50 text-slate-800"}`}>
+                    {OVERSOLD_BUYER_PRESENTATION[oversold].message}
+                  </p>
+                ) : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
-                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
+                  <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(refundedAmountCents, grant.order.currency)}</dd></div>
                 </dl>
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
-                  {grant.order.status === "paid" && grant.order.refundedAmountCents === 0 ? <Link
+                  {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 ? <Link
                     href={`/checkout/upsell?grant=${encodeURIComponent(grant.id)}`}
                     className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2">
                     查看購買後加購 →
                   </Link> : null}
-                  {["paid", "partially_refunded", "refunded"].includes(grant.order.status) ? (
+                  {!oversold && ["paid", "partially_refunded", "refunded"].includes(grant.order.status) ? (
                     <form action={enterStudentPortalFromCheckoutAction}>
                       <CsrfField /><input type="hidden" name="grantId" value={grant.id} />
                       <FormSubmitButton pendingChildren="前往中…" pendingMessage="正在前往學員中心，請稍候。" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2">前往學員中心，驗證 Email →</FormSubmitButton>
                     </form>
                   ) : null}
-                  <LineLoginButton request={{ mode: "buyer", grantId: grant.id, redirectPath: "/checkout/result" }}>🟢 接收 LINE 開播提醒與電子票券</LineLoginButton>
+                  {oversold ? null : <LineLoginButton request={{ mode: "buyer", grantId: grant.id, redirectPath: "/checkout/result" }}>🟢 接收 LINE 開播提醒與電子票券</LineLoginButton>}
                   <Link href={`/support/orders/${encodeURIComponent(grant.id)}`} className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">
                     查看商品與履約進度 →
                   </Link>

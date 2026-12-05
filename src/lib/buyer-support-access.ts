@@ -37,6 +37,11 @@ export const buyerOrderDetailSelect = {
   createdAt: true,
   updatedAt: true,
   vendor: { select: { name: true } },
+  // A7: whether the order is an oversold payment (collected, never fulfilled,
+  // refunded by the platform). Vendor-bound by the composite relation keys; the
+  // payment's metadata is never selected.
+  events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
+  primaryPaymentTransaction: { select: { status: true, refundedAmountCents: true } },
   items: {
     orderBy: { lineIndex: "asc" as const },
     take: 100,
@@ -282,8 +287,11 @@ export async function resolveBuyerSupportGrants(
           postPurchaseCreditReceived: { select: { id: true } },
           items: { orderBy: { lineIndex: "asc" }, take: 1, select: { productId: true } },
           // A7: an oversold order was paid but will be refunded, never retried.
-          // The relation is vendor-bound by its (vendorId, orderId) key.
+          // Both relations are vendor-bound by their composite keys
+          // ((vendorId, orderId) and (vendorId, primaryPaymentTransactionId));
+          // only the payment's status and refunded amount are read, never its metadata.
           events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
+          primaryPaymentTransaction: { select: { status: true, refundedAmountCents: true } },
         },
       },
     },

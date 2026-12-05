@@ -8,6 +8,7 @@ import { Badge, Card } from "@/components/ui";
 import { resolveBuyerOrderDetail } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
+import { OVERSOLD_BUYER_PRESENTATION, orderOversoldPaymentState } from "@/lib/oversold-payment-state";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
@@ -128,7 +129,7 @@ function DeliveryAccessPanel({ item, grantId, state }: { item: BuyerOrderItem; g
   return null;
 }
 
-function BuyerOrderItemCard({ item, order, grantId, now }: { item: BuyerOrderItem; order: BuyerOrder; grantId: string; now: Date }) {
+function BuyerOrderItemCard({ item, order, grantId, now, oversold }: { item: BuyerOrderItem; order: BuyerOrder; grantId: string; now: Date; oversold: boolean }) {
   const fulfillment = item.shippingFulfillment ?? item.entitlement ?? item.serviceFulfillment;
   return (
     <Card>
@@ -137,12 +138,15 @@ function BuyerOrderItemCard({ item, order, grantId, now }: { item: BuyerOrderIte
           <h3 className="font-semibold text-slate-950">{item.productName}</h3>
           <p className="mt-1 text-sm text-slate-600">{fulfillmentTypeLabels[item.fulfillmentType] ?? "商品"} · {item.quantity} × {formatAmount(item.unitPriceCents, order.currency)}</p>
         </div>
-        <Badge tone={fulfillment?.status === "delivered" || fulfillment?.status === "granted" || fulfillment?.status === "completed" ? "green" : "gray"}>
-          {fulfillment ? (fulfillmentLabels[fulfillment.status] ?? "處理中") : "等待付款"}
-        </Badge>
+        {/* A7: an oversold order is never shipped or unlocked; no "waiting" state. */}
+        {oversold ? <Badge tone="gray">已售完，不會出貨或開通</Badge> : (
+          <Badge tone={fulfillment?.status === "delivered" || fulfillment?.status === "granted" || fulfillment?.status === "completed" ? "green" : "gray"}>
+            {fulfillment ? (fulfillmentLabels[fulfillment.status] ?? "處理中") : "等待付款"}
+          </Badge>
+        )}
       </div>
-      <FulfillmentDetails item={item} />
-      <DeliveryAccessPanel item={item} grantId={grantId} state={deliveryAccessState(item, order.status, now)} />
+      {oversold ? null : <FulfillmentDetails item={item} />}
+      {oversold ? null : <DeliveryAccessPanel item={item} grantId={grantId} state={deliveryAccessState(item, order.status, now)} />}
     </Card>
   );
 }
@@ -154,6 +158,10 @@ export default async function BuyerOrderDetailPage({ params }: {
   const order = await resolveBuyerOrderDetail(getDb(), await cookies(), grantId);
   if (!order) notFound();
   const now = new Date();
+  // A7: a collected payment for stock that sold out first; the order is never
+  // fulfilled and the platform refunds the payment (not the order).
+  const oversold = orderOversoldPaymentState(order);
+  const refundedAmountCents = oversold ? order.primaryPaymentTransaction?.refundedAmountCents ?? 0 : order.refundedAmountCents;
 
   return (
     <PublicPolicyShell>
@@ -165,17 +173,28 @@ export default async function BuyerOrderDetailPage({ params }: {
             <h1 id="buyer-order-title" className="mt-2 break-words text-3xl font-bold tracking-tight text-slate-950 [overflow-wrap:anywhere]">訂單 {order.orderNumber}</h1>
             <p className="mt-2 text-sm text-slate-600">{order.buyerMaskedName} · {order.buyerMaskedEmail}{order.buyerMaskedPhone ? ` · ${order.buyerMaskedPhone}` : ""}</p>
           </div>
-          <Badge tone={order.status === "paid" ? "green" : order.status === "pending_payment" || order.status === "partially_refunded" ? "orange" : "gray"}>
-            {orderStatusLabels[order.status] ?? "訂單處理中"}
-          </Badge>
+          {oversold ? (
+            <Badge tone={oversold === "pending_refund" ? "orange" : "gray"}>{OVERSOLD_BUYER_PRESENTATION[oversold].label}</Badge>
+          ) : (
+            <Badge tone={order.status === "paid" ? "green" : order.status === "pending_payment" || order.status === "partially_refunded" ? "orange" : "gray"}>
+              {orderStatusLabels[order.status] ?? "訂單處理中"}
+            </Badge>
+          )}
         </div>
+
+        {oversold ? (
+          <p role="status" className={`mt-6 rounded-lg border p-4 text-sm leading-6 ${oversold === "pending_refund" ? "border-orange-200 bg-orange-50 text-orange-950" : "border-slate-200 bg-slate-50 text-slate-800"}`}>
+            {OVERSOLD_BUYER_PRESENTATION[oversold].message}
+          </p>
+        ) : null}
 
         <Card className="mt-6">
           <h2 className="font-semibold text-slate-950">付款與退款摘要</h2>
           <dl className="mt-4 grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
             <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.totalAmountCents, order.currency)}</dd></div>
-            <div><dt className="text-slate-500">已確認付款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.paidAmountCents, order.currency)}</dd></div>
-            <div><dt className="text-slate-500">累計退款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.refundedAmountCents, order.currency)}</dd></div>
+            {/* An oversold order's payment was collected but never applied to the order. */}
+            {oversold ? null : <div><dt className="text-slate-500">已確認付款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(order.paidAmountCents, order.currency)}</dd></div>}
+            <div><dt className="text-slate-500">累計退款</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(refundedAmountCents, order.currency)}</dd></div>
             <div><dt className="text-slate-500">建立時間</dt><dd className="mt-1 font-semibold text-slate-950">{localDate(order.createdAt)}</dd></div>
           </dl>
           {order.shippingMaskedSummary ? <p className="mt-4 rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">配送資訊：{order.shippingMaskedSummary}</p> : null}
@@ -183,7 +202,7 @@ export default async function BuyerOrderDetailPage({ params }: {
 
         <section className="mt-6 grid gap-4" aria-labelledby="order-items-title">
           <h2 id="order-items-title" className="text-xl font-bold text-slate-950">商品與履約進度</h2>
-          {order.items.map((item) => <BuyerOrderItemCard key={item.id} item={item} order={order} grantId={grantId} now={now} />)}
+          {order.items.map((item) => <BuyerOrderItemCard key={item.id} item={item} order={order} grantId={grantId} now={now} oversold={oversold !== null} />)}
         </section>
 
         <div className="mt-6 flex flex-wrap gap-4 text-sm">

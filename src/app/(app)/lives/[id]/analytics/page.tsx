@@ -5,6 +5,7 @@ import { recentMfaStatus } from "@/lib/recent-mfa";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { calculateAnalyticsFunnel } from "@/lib/analytics-funnel";
 import { getDb } from "@/lib/db";
+import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
 import { formatDateTime, formatTwd } from "@/lib/format";
 import { realViewerMessageWhere, scheduledMessageEventWhere } from "@/lib/live-chat-analytics";
@@ -20,6 +21,15 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+/**
+ * A7: a paid transaction counts as a sale only when its order was fulfilled.
+ * A payment collected after the stock sold out stays `paid` on the transaction
+ * while its order stays expired/payment_failed and is refunded by the platform.
+ */
+function fulfilledLiveOrder(vendorId: string) {
+  return { is: { vendorId, status: { in: ["paid", "partially_refunded"] as CommerceOrderStatus[] } } };
 }
 
 async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; endedAt: Date | null }, vendorId: string, validScriptId: string | null, trackedEventTypes: string[]) {
@@ -66,7 +76,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
       },
     }),
@@ -156,7 +166,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
         ...(live.endedAt ? { occurredAt: { lt: live.endedAt } } : {}),
       },
@@ -167,7 +177,7 @@ async function loadAnalytics(db: ReturnType<typeof getDb>, live: { id: string; e
       where: {
         vendorId: vendorId,
         status: "paid",
-        primaryCommerceOrder: { isNot: null },
+        primaryCommerceOrder: fulfilledLiveOrder(vendorId),
         metadata: { path: ["sourceLiveId"], equals: live.id },
         occurredAt: { gte: live.endedAt },
       },

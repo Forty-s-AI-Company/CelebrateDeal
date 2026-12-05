@@ -7,7 +7,7 @@ import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
-import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
+import { MANUAL_RECONCILIATION_STATUS, openOversoldReconciliationWhere } from "@/lib/payment-webhook-manual-reconciliation";
 
 // The webhook retry Server Action can schedule the paid receipt email with
 // `after()` inside this limit (see IMMEDIATE_EMAIL_DISPATCH_MAX_DURATION_SECONDS).
@@ -22,6 +22,12 @@ function statusTone(status: string) {
 }
 
 const MANUAL_RECONCILIATION_FILTER = "needs_manual_reconciliation";
+/** A7: open refund work items of payments collected after the stock sold out. */
+const OVERSOLD_FILTER = "oversold";
+
+function filterLinkClass(active: boolean) {
+  return `rounded-full border px-3 py-1 font-semibold ${active ? "border-red-700 bg-red-700 text-white" : "border-border text-slate-700 hover:bg-slate-50"}`;
+}
 
 export default async function AdminBillingWebhooksPage({
   searchParams,
@@ -32,9 +38,12 @@ export default async function AdminBillingWebhooksPage({
   const query = await searchParams;
   // A8-b: only a fixed filter value narrows the list; anything else shows every event.
   const manualOnly = query?.filter === MANUAL_RECONCILIATION_FILTER;
-  const [events, failedCount, queuedCount, reconciliationCount] = await Promise.all([
+  const oversoldOnly = query?.filter === OVERSOLD_FILTER;
+  const filtered = manualOnly || oversoldOnly;
+  const [events, failedCount, queuedCount, reconciliationCount, oversoldCount] = await Promise.all([
     getDb().webhookEvent.findMany({
       ...(manualOnly ? { where: { status: MANUAL_RECONCILIATION_STATUS } } : {}),
+      ...(oversoldOnly ? { where: openOversoldReconciliationWhere() } : {}),
       include: { vendor: true },
       orderBy: { createdAt: "desc" },
       take: 50,
@@ -42,6 +51,7 @@ export default async function AdminBillingWebhooksPage({
     getDb().webhookEvent.count({ where: { status: "failed" } }),
     getDb().webhookEvent.count({ where: { nextRetryAt: { not: null } } }),
     getDb().webhookEvent.count({ where: { status: MANUAL_RECONCILIATION_STATUS } }),
+    getDb().webhookEvent.count({ where: openOversoldReconciliationWhere() }),
   ]);
 
   return (
@@ -85,17 +95,24 @@ export default async function AdminBillingWebhooksPage({
           <nav aria-label="篩選事件" className="mt-3 flex flex-wrap gap-2 text-sm">
             <Link
               href="/admin/billing/webhooks"
-              aria-current={manualOnly ? undefined : "page"}
-              className={`rounded-full border px-3 py-1 font-semibold ${manualOnly ? "border-border text-slate-700 hover:bg-slate-50" : "border-primary bg-primary text-white"}`}
+              aria-current={filtered ? undefined : "page"}
+              className={`rounded-full border px-3 py-1 font-semibold ${filtered ? "border-border text-slate-700 hover:bg-slate-50" : "border-primary bg-primary text-white"}`}
             >
               全部
             </Link>
             <Link
               href={`/admin/billing/webhooks?filter=${MANUAL_RECONCILIATION_FILTER}`}
               aria-current={manualOnly ? "page" : undefined}
-              className={`rounded-full border px-3 py-1 font-semibold ${manualOnly ? "border-red-700 bg-red-700 text-white" : "border-border text-slate-700 hover:bg-slate-50"}`}
+              className={filterLinkClass(manualOnly)}
             >
               待人工對帳（{reconciliationCount}）
+            </Link>
+            <Link
+              href={`/admin/billing/webhooks?filter=${OVERSOLD_FILTER}`}
+              aria-current={oversoldOnly ? "page" : undefined}
+              className={filterLinkClass(oversoldOnly)}
+            >
+              超賣待退款（{oversoldCount}）
             </Link>
           </nav>
         </div>
@@ -121,7 +138,7 @@ export default async function AdminBillingWebhooksPage({
               {events.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
-                    {manualOnly ? "目前沒有待人工對帳的事件。" : "目前沒有事件。"}
+                    {oversoldOnly ? "目前沒有超賣待退款的事件。" : manualOnly ? "目前沒有待人工對帳的事件。" : "目前沒有事件。"}
                   </td>
                 </tr>
               ) : null}

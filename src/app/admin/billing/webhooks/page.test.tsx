@@ -97,6 +97,26 @@ describe("/admin/billing/webhooks route", () => {
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(0);
   });
 
+  it("filters to open oversold refund work items with a fixed value and shows their count (A7 PR ③)", async () => {
+    mocks.findMany.mockResolvedValue([{
+      ...events[0], id: "webhook-oversold", eventId: "manual:oversold:payment-1", status: "needs_manual_reconciliation", errorMessage: "Manual reconciliation required: oversold_after_expiry",
+    }]);
+    mocks.count.mockReset().mockResolvedValueOnce(0).mockResolvedValueOnce(0).mockResolvedValueOnce(4).mockResolvedValueOnce(2);
+
+    const html = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "oversold" }) }));
+
+    const oversoldWhere = { status: "needs_manual_reconciliation", eventId: { startsWith: "manual:oversold:" } };
+    expect(mocks.findMany).toHaveBeenCalledWith({ where: oversoldWhere, include: { vendor: true }, orderBy: { createdAt: "desc" }, take: 50 });
+    expect(mocks.count).toHaveBeenNthCalledWith(4, { where: oversoldWhere });
+    expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*>超賣待退款（2）<\/a>/u);
+    expect(html).toMatch(/<a[^>]*href="\/admin\/billing\/webhooks"[^>]*>全部<\/a>/u);
+    expect(html).not.toMatch(/<a[^>]*aria-current="page"[^>]*>全部<\/a>/u);
+    expect(html).toContain("manual:oversold:payment-1");
+
+    mocks.findMany.mockResolvedValue([]);
+    const empty = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ filter: "oversold" }) }));
+    expect(empty).toContain("目前沒有超賣待退款的事件。");
+  });
   it("tells the operator when the event to close was not found", async () => {
     const html = renderToStaticMarkup(await AdminBillingWebhooksPage({ searchParams: Promise.resolve({ error: "reconciliation_not_found" }) }));
     expect(html).toContain("找不到要結案的事件");

@@ -48,6 +48,19 @@ describe("buyer orders page", () => {
     expect(html).not.toContain("buyerEncryptedEnvelope");
   });
 
+  it("labels an oversold order honestly and shows the payment's refund (A7 PR ③)", async () => {
+    const base = grant();
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([
+      { ...base, id: "grant-oversold", order: { ...base.order, status: "expired", refundedAmountCents: 0, events: [{ id: "event-oversold" }], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } } },
+      { ...base, id: "grant-refunded", order: { ...base.order, orderNumber: "CD-SAFE-009", status: "expired", refundedAmountCents: 0, events: [{ id: "event-oversold-2" }], primaryPaymentTransaction: { status: "refunded", refundedAmountCents: 168000 } } },
+    ]);
+    const html = renderToStaticMarkup(await BuyerOrdersPage());
+    expect(html).toContain("已收款・商品已售完");
+    expect(html).toContain("請勿重新付款");
+    expect(html).toContain("已退款（商品售完）");
+    expect(html).toContain("NT$1,680");
+    expect(html).not.toContain("付款逾期");
+  });
   it("fails safely when the browser has no order capability", async () => {
     mocks.resolveBuyerSupportGrants.mockResolvedValue([]);
 

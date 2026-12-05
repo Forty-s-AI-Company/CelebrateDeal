@@ -301,6 +301,17 @@ export function isOversoldReconciliationEventId(eventId: string) {
   return eventId.startsWith(OVERSOLD_RECONCILIATION_EVENT_PREFIX);
 }
 
+/**
+ * The oversold refund work items still open: the A8 list filter `oversold`
+ * and the A6 refund page's header count. Platform finance pages only.
+ */
+export function openOversoldReconciliationWhere() {
+  return {
+    status: MANUAL_RECONCILIATION_STATUS,
+    eventId: { startsWith: OVERSOLD_RECONCILIATION_EVENT_PREFIX },
+  } satisfies Prisma.WebhookEventWhereInput;
+}
+
 /** Metadata key on a paid PaymentTransaction that was recorded as oversold. */
 export const PAYMENT_OVERSOLD_METADATA_KEY = "paymentOversold";
 

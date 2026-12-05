@@ -199,6 +199,17 @@ describe("/lives/[id]/analytics route", () => {
     }
   });
 
+  it("counts a paid sale and its revenue only when the order was fulfilled, never an oversold payment (A7 PR ③)", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ ...live, endedAt: new Date("2026-07-31T00:00:00.000Z") });
+    await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) });
+    const fulfilled = { is: { vendorId: "vendor-current", status: { in: ["paid", "partially_refunded"] } } };
+    const paidCount = mocks.paymentTransactionCount.mock.calls.map(([arg]) => arg.where).find((where) => where.status === "paid");
+    expect(paidCount).toEqual({ vendorId: "vendor-current", status: "paid", primaryCommerceOrder: fulfilled, metadata: { path: ["sourceLiveId"], equals: live.id } });
+    expect(mocks.paymentTransactionAggregate).toHaveBeenCalledTimes(2);
+    for (const [arg] of mocks.paymentTransactionAggregate.mock.calls) {
+      expect(arg.where).toMatchObject({ vendorId: "vendor-current", status: "paid", primaryCommerceOrder: fulfilled });
+    }
+  });
   it("returns 404 when the live belongs to another vendor", async () => {
     mocks.liveFindFirst.mockResolvedValue(null);
     await expect(LiveAnalyticsPage({ params: Promise.resolve({ id: "live-of-other-vendor" }) })).rejects.toThrow();

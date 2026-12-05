@@ -108,3 +108,44 @@ describe("CommerceOrderDetail support workflow", () => {
     expect(unavailable).not.toContain("v1.fake-envelope");
   });
 });
+
+describe("CommerceOrderDetail oversold presentation (A7 PR ③)", () => {
+  const events = [
+    { id: "event-refund", eventType: "refund.oversold", occurredAt: new Date("2026-12-05T02:00:00.000Z") },
+    { id: "event-oversold", eventType: "payment.oversold", occurredAt: new Date("2026-12-05T01:00:00.000Z") },
+    { id: "event-created", eventType: "order.created", occurredAt: new Date("2026-12-05T00:00:00.000Z") },
+  ];
+
+  it("tells the merchant not to fulfil and labels the timeline in Chinese", () => {
+    const html = renderToStaticMarkup(<CommerceOrderDetail
+      order={order({ status: "expired", events } as never)}
+      pii={null}
+      oversold={{ state: "pending_refund", refundedAmountCents: 0 }}
+    />);
+    expect(html).toMatch(/bg-red-50 text-red-700">超賣待處理<\/span>/u);
+    expect(html).toContain("已收款、平台將退款，不需出貨");
+    expect(html).toContain("請不要出貨或開通");
+    expect(html).not.toContain("付款逾期");
+    expect(html).toContain("已收款，但商品已售完（待平台退款）");
+    expect(html).toContain("平台退款（售完訂單）");
+    // Other event types keep their stored code.
+    expect(html).toContain("order.created");
+    expect(html).not.toContain(">payment.oversold<");
+  });
+
+  it("shows the payment's refunded amount and 超賣已退款 once refunded", () => {
+    const html = renderToStaticMarkup(<CommerceOrderDetail
+      order={order({ status: "expired", refundedAmountCents: 0, events } as never)}
+      pii={null}
+      oversold={{ state: "refunded", refundedAmountCents: 10_000 }}
+    />);
+    expect(html).toMatch(/bg-slate-100 text-slate-600">超賣已退款<\/span>/u);
+    expect(html).toMatch(/累計退款<\/p><p[^>]*>NT\$100<\/p>/u);
+  });
+
+  it("keeps the ordinary badge without an oversold state", () => {
+    const html = renderToStaticMarkup(<CommerceOrderDetail order={order({ status: "expired" } as never)} pii={null} />);
+    expect(html).toContain("付款逾期");
+    expect(html).not.toContain("超賣");
+  });
+});

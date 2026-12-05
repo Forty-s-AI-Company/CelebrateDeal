@@ -20,6 +20,7 @@ import {
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { openOversoldReconciliationWhere } from "@/lib/payment-webhook-manual-reconciliation";
 
 const STATUS_LABELS: Record<string, string> = {
   paid: "已付款",
@@ -144,6 +145,9 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
   const pending = await listPendingRefunds(db, filters.pendingPage);
   const vendors = await listVendorOptions(db);
   const results = await searchRefundableTransactions(db, filters);
+  // A7: refund work items of payments collected after the stock sold out live
+  // on the A8 queue (not in the pending refunds below, which were sent to the provider).
+  const oversoldCount = await db.webhookEvent.count({ where: openOversoldReconciliationWhere() });
 
   return (
     <>
@@ -152,6 +156,17 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
         description="以訂單編號、金流交易編號或客服案件編號找出任何日期的交易；上方列出所有尚未確認結果的退款。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
+      {oversoldCount > 0 ? (
+        <p className="mb-6">
+          <Link
+            href="/admin/billing/webhooks?filter=oversold"
+            data-testid="oversold-refund-work-link"
+            className="inline-flex min-h-11 items-center rounded-md border border-red-200 bg-red-50 px-4 text-sm font-semibold text-red-800 hover:bg-red-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+          >
+            超賣待退款 {oversoldCount} 筆 →
+          </Link>
+        </p>
+      ) : null}
       <RefundResultNotice />
       {localError ? <p role="alert" data-testid="refund-search-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{localError}</p> : null}
 

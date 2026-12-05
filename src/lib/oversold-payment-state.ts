@@ -7,6 +7,7 @@
  * Kept free of database imports so pages and the buyer access module can use
  * it without loading the order domain.
  */
+import type { Prisma } from "@prisma/client";
 
 /** Order timeline event of the oversold payment (one per payment). */
 export const COMMERCE_ORDER_OVERSOLD_EVENT_TYPE = "payment.oversold";
@@ -33,3 +34,58 @@ export function oversoldPaymentState(input: {
   if (input.paymentStatus && COLLECTED_PAYMENT_STATUSES.has(input.paymentStatus)) return "pending_refund";
   return null;
 }
+
+/**
+ * The relations a page reads to call `oversoldPaymentState` for an order:
+ * only the primary payment's status and refunded amount (never its metadata)
+ * and at most one oversold event, filtered by the current vendor as well as by
+ * the order relation's (vendorId, orderId) key.
+ */
+export function oversoldOrderSelect(vendorId: string) {
+  return {
+    primaryPaymentTransaction: { select: { status: true, refundedAmountCents: true } },
+    events: {
+      where: { vendorId, eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE },
+      take: 1,
+      select: { id: true },
+    },
+  } satisfies Prisma.CommerceOrderSelect;
+}
+
+/** `oversoldPaymentState` of an order read with `oversoldOrderSelect` (or an equivalent shape). */
+export function orderOversoldPaymentState(order: {
+  status: string;
+  events?: ReadonlyArray<unknown> | null;
+  primaryPaymentTransaction?: { status: string } | null;
+}) {
+  return oversoldPaymentState({
+    orderStatus: order.status,
+    hasOversoldEvent: (order.events?.length ?? 0) > 0,
+    paymentStatus: order.primaryPaymentTransaction?.status,
+  });
+}
+
+/** Buyer-facing badge and explanation (checkout result and the buyer's order pages). */
+export const OVERSOLD_BUYER_PRESENTATION: Record<OversoldPaymentState, { label: string; message: string }> = {
+  pending_refund: {
+    label: "已收款・商品已售完",
+    message: "我們已收到這筆款項，但商品在付款完成前已售完，這筆訂單不會出貨或開通。客服會與你聯絡並全額退款，請勿重新付款。",
+  },
+  refunded: {
+    label: "已退款（商品售完）",
+    message: "商品在付款完成前已售完，這筆款項已退款，訂單不會出貨或開通。實際入帳時間依你的付款方式而定；如有疑問請聯絡客服。",
+  },
+};
+
+/** Merchant-facing badge and subtitle (order list and order detail). */
+export const OVERSOLD_MERCHANT_PRESENTATION: Record<OversoldPaymentState, { label: string; detail: string; tone: "red" | "gray" }> = {
+  pending_refund: { label: "超賣待處理", detail: "已收款、平台將退款，不需出貨", tone: "red" },
+  refunded: { label: "超賣已退款", detail: "平台已退款，不需出貨", tone: "gray" },
+};
+
+/** Order timeline labels of the A7 events (merchant order detail). */
+export const OVERSOLD_ORDER_EVENT_LABELS: Record<string, string> = {
+  [COMMERCE_ORDER_OVERSOLD_EVENT_TYPE]: "已收款，但商品已售完（待平台退款）",
+  // One event per refund, full or partial.
+  [COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE]: "平台退款（售完訂單）",
+};
