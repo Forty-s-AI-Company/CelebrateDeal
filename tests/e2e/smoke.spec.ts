@@ -1413,7 +1413,7 @@ test("public live page renders mobile-first commerce surface", async ({ page }, 
   await expect(waitingRoom.getByText("即將開播", { exact: true })).toBeVisible();
   await expect(waitingRoom.getByRole("heading", { name: "E2E 測試品牌", exact: true })).toBeVisible();
   await expect(waitingRoom.getByText("E2E 直播頁 即將開始，請先留在這裡。", { exact: true })).toBeVisible();
-  await expect(waitingRoom.getByText(/^距離開播 \d{2}:\d{2}$/)).toBeVisible();
+  await expect(waitingRoom.getByText(/^距離開播 \d{2}:\d{2}:\d{2}$/)).toBeVisible();
   await expect(page.getByRole("heading", { name: "E2E 導購商品", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /商品/ })).toHaveCount(0);
   await expect(page.getByRole("complementary", { name: "直播商品" })).toHaveCount(0);

@@ -225,7 +225,7 @@ test("assigns a recurring-daily visitor the next Asia/Taipei daily session behin
     await expect(waitingRoom).not.toContainText(`${past}（${TAIPEI}）`);
     await expect(waitingRoom).not.toContainText(`${later}（${TAIPEI}）`);
     // About two hours away: the countdown shows an hours component.
-    await expect(waitingRoom).toContainText(/距離你的場次開始 1:\d{2}:\d{2}/u);
+    await expect(waitingRoom).toContainText(/距離你的場次開始 01:\d{2}:\d{2}/u);
     await expect(waitingRoom).not.toContainText("不是即時直播");
     await expect(page.locator("video")).toHaveCount(0);
 
