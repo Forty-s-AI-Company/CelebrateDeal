@@ -97,7 +97,7 @@ it("uses the same candidate conditions as the workers and never counts future sc
 it("reads the latest success with a single ordered row and caches for 60 seconds", async () => {
   const parts = build();
   await GET(request(secret));
-  expect(parts.emailDelivery.findFirst).toHaveBeenCalledWith({ where: { status: "sent" }, orderBy: { sentAt: "desc" }, select: { sentAt: true } });
+  expect(parts.emailDelivery.findFirst).toHaveBeenCalledWith({ where: { status: { in: ["sent", "delivered", "delivery_delayed", "bounced", "complained"] } }, orderBy: { sentAt: "desc" }, select: { sentAt: true } });
   expect(parts.emailDelivery.aggregate).toHaveBeenCalledTimes(1);
   await GET(request(secret));
   expect(parts.emailDelivery.findFirst).toHaveBeenCalledTimes(1);

@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient, type CommerceOrderItem } from "@prisma/client";
 import { createHash } from "node:crypto";
 import { WP4_SANDBOX_FIXTURE } from "./wp4-sandbox-fixture";
+import { EMAIL_DELIVERY_SENT_STATUSES } from "./email-delivery-status";
 export const WP4_BUYER_CONTINUATION_SOURCE = "8497ec1ad66a07b0a286585dc050915c998d0f67";
 export const WP4_REFUND_RECOVERY_SOURCE = "1052a46d002149b5c06104927ed0fab32b049214";
 function checkoutKey(source: string) {
@@ -26,7 +27,8 @@ export function wp4HistoricalBuyerWhere(source = WP4_BUYER_CONTINUATION_SOURCE) 
  * superseded and exhausted rows are not deliverable and do not count.
  */
 export const ORDER_PAID_RECEIPT_IN_PIPELINE: readonly Prisma.EmailDeliveryWhereInput[] = [
-  { status: { in: ["queued", "sending", "sent"] } },
+  // WO-D4: a provider outcome (delivered, bounced, ...) also means it was sent.
+  { status: { in: ["queued", "sending", ...EMAIL_DELIVERY_SENT_STATUSES] } },
   { status: "failed", nextAttemptAt: { not: null } },
 ];
 type BuyerItem =Pick<CommerceOrderItem, "productId" | "quantity" | "unitPriceCents" | "lineTotalCents" | "commerceDomain" | "fulfillmentType">;

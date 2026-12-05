@@ -11,6 +11,7 @@ import { Badge, Card } from "@/components/ui";
 import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations-contract";
 import { describeEmailDeliveryReason, type EmailDeliveryReasonTone } from "@/lib/email-delivery-error-reasons";
 import { dailyLimitThreshold } from "@/lib/email-delivery-limits";
+import { sumEmailDeliverySentCounts } from "@/lib/email-delivery-status";
 
 type EmailDeliveryListItem = NonNullable<EmailDeliveryOperationsActionState["result"]>["items"][number];
 
@@ -27,6 +28,11 @@ const statusPresentation: Record<string, { label: string; tone: "blue" | "orange
   exhausted: { label: "寄送失敗", tone: "red" },
   suppressed: { label: "已停止通知", tone: "gray" },
   superseded: { label: "已由新排程取代", tone: "gray" },
+  // WO-D4: what the e-mail provider reported after the message was sent.
+  delivered: { label: "已送達", tone: "green" },
+  delivery_delayed: { label: "延遲", tone: "orange" },
+  bounced: { label: "已退信", tone: "red" },
+  complained: { label: "已投訴", tone: "red" },
 };
 
 const triggerLabel: Record<string, string> = {
@@ -212,8 +218,8 @@ export function EmailDeliveryOperationsWorkbench({
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Card><p className="text-sm text-slate-600">全部寄送</p><p className="mt-2 text-2xl font-bold text-slate-950">{Object.entries(result.counts).filter(([key]) => key !== "activeSuppressions").reduce((sum, [, count]) => sum + count, 0)}</p></Card>
         <Card><p className="text-sm text-slate-600">需要注意</p><p className="mt-2 text-2xl font-bold text-orange-700">{attentionCount}</p></Card>
-        <Card><p className="text-sm text-slate-600">已寄送</p><p className="mt-2 text-2xl font-bold text-green-700">{result.counts.sent ?? 0}</p></Card>
-        <Card><p className="text-sm text-slate-600">有效退訂</p><p className="mt-2 text-2xl font-bold text-slate-700">{result.counts.activeSuppressions ?? 0}</p></Card>
+        <Card><p className="text-sm text-slate-600">已寄送</p><p className="mt-2 text-2xl font-bold text-green-700">{sumEmailDeliverySentCounts(result.counts)}</p></Card>
+        <Card><p className="text-sm text-slate-600">有效退訂與停止寄送</p><p className="mt-2 text-2xl font-bold text-slate-700">{result.counts.activeSuppressions ?? 0}</p></Card>
       </div>
 
       <DailyUsagePanel usage={result.dailyUsage} />
@@ -240,7 +246,13 @@ export function EmailDeliveryOperationsWorkbench({
               <option value="ATTENTION">需要注意</option>
               <option value="queued">等待寄送</option>
               <option value="sending">寄送中</option>
-              <option value="sent">已寄送</option>
+              {/* WO-D4 (review m2): the 「已寄送」 card counts every accepted
+                  message; this filter lists only those without a report yet. */}
+              <option value="sent">已寄出（尚未回報）</option>
+              <option value="delivered">已送達</option>
+              <option value="delivery_delayed">延遲</option>
+              <option value="bounced">已退信</option>
+              <option value="complained">已投訴</option>
               <option value="failed">等待自動重試</option>
               <option value="exhausted">寄送失敗</option>
               <option value="suppressed">已停止通知</option>

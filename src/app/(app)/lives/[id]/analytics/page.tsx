@@ -14,6 +14,7 @@ import {
   type LiveAttendanceSummary,
 } from "@/lib/live-attendance-analytics";
 import { getDb } from "@/lib/db";
+import { sumEmailDeliverySentCounts } from "@/lib/email-delivery-status";
 import type { CommerceOrderStatus } from "@/lib/commerce-order-domain";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
 import { formatDateTime, formatTwd } from "@/lib/format";
@@ -253,7 +254,8 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
   const ctaClicks = eventCountByType.get("cta_click") ?? 0;
   const progressEvents = eventCountByType.get("play_progress") ?? 0;
   const emailDeliveryCounts = new Map(emailDeliveryStatusCounts.map((entry) => [entry.status, entry._count._all]));
-  const emailSentCount = emailDeliveryCounts.get("sent") ?? 0;
+  // WO-D4: 「已寄出」含寄信服務之後回報的送達、延遲、退信與投訴。
+  const emailSentCount = sumEmailDeliverySentCounts(emailDeliveryCounts);
   const emailFailedCount = (emailDeliveryCounts.get("failed") ?? 0) + (emailDeliveryCounts.get("exhausted") ?? 0);
   const funnel = calculateAnalyticsFunnel({
     views: pageViews,

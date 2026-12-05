@@ -17,7 +17,7 @@ vi.mock("@/lib/delayed-step-runs", async (importOriginal) => ({
 import { getDb } from "@/lib/db";
 import { TransactionalEmailError } from "@/lib/email";
 import { countPendingSequenceEmails } from "@/lib/delayed-step-runs";
-import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
+import { createEmailRecipientHash, createEmailUnsubscribeToken, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { PERSONAL_WATCH_LINK_LABEL, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import {
   dispatchEmailDelivery,
@@ -32,6 +32,10 @@ import {
   loadEmailDeliverySearchResult,
   requeueEmailDelivery,
 } from "@/lib/email-delivery-operations";
+import { applyEmailProviderOutcome } from "@/lib/email-provider-events";
+import { signResendWebhookPayload } from "@/lib/resend-webhook-signature";
+import { POST } from "@/app/api/webhooks/resend/route";
+import { POST as unsubscribePOST } from "@/app/api/email/unsubscribe/route";
 
 const createdVendorIds: string[] = [];
 
@@ -722,5 +726,215 @@ describe("released daily-limit mail after the claim (WO-B10 review R-m1, R-m2)",
     });
     expect(await dispatchEmailDelivery(id)).toEqual({ status: "sent" });
     expect(sentFor([id])).toHaveLength(1);
+  });
+});
+
+// WO-D4: provider delivery reports written back by /api/webhooks/resend.
+const LEAD_EMAIL = "disposable-lead@example.test";
+const WEBHOOK_KEY = Buffer.alloc(24, 11);
+const HARD_BOUNCE = { status: "bounced", lastErrorCode: "provider_bounced_permanent", suppressionReason: "bounce" } as const;
+const SOFT_BOUNCE = { status: "bounced", lastErrorCode: "provider_bounced_temporary", suppressionReason: null } as const;
+const COMPLAINT = { status: "complained", lastErrorCode: "provider_complained", suppressionReason: "complaint" } as const;
+const DELIVERED = { status: "delivered", lastErrorCode: null, suppressionReason: null } as const;
+
+/** One registration confirmation actually sent to LEAD_EMAIL, with a provider id like Resend's. */
+async function sentConfirmation(vendor: { id: string; name: string }, prefix: string) {
+  const [id] = await queueConfirmations(vendor, prefix, 1);
+  expect(await dispatchEmailDelivery(id!)).toEqual({ status: "sent" });
+  const providerMessageId = `re-${prefix}-${id!.slice(-12)}`;
+  await getDb().emailDelivery.update({ where: { id: id! }, data: { providerMessageId } });
+  return { id: id!, providerMessageId };
+}
+
+function signedResendRequest(body: string) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = signResendWebhookPayload(WEBHOOK_KEY, "msg_db_test", timestamp, body);
+  return new Request("https://g7-07.example.test/api/webhooks/resend", {
+    method: "POST",
+    headers: { "svix-id": "msg_db_test", "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` },
+    body,
+  });
+}
+
+async function suppressionOf(vendorId: string) {
+  return getDb().emailSuppression.findUnique({
+    where: { vendorId_recipientHash: { vendorId, recipientHash: createEmailRecipientHash(LEAD_EMAIL, vendorId) } },
+  });
+}
+
+describe("provider bounce and complaint write-back (WO-D4)", () => {
+  it("marks a signed hard bounce, suppresses only that vendor's address and skips later mail to it", async () => {
+    vi.stubEnv("RESEND_WEBHOOK_SECRET", `${["wh", "sec"].join("")}_${WEBHOOK_KEY.toString("base64")}`);
+    const vendor = await createVendor();
+    const otherVendor = await createVendor();
+    const bounced = await sentConfirmation(vendor, "d4-hard");
+    // Queued before the bounce arrives: skipped at send time.
+    const [pending] = await queueConfirmations(vendor, "d4-hard-pending", 1);
+    const [foreign] = await queueConfirmations(otherVendor, "d4-hard-foreign", 1);
+
+    const body = JSON.stringify({
+      type: "email.bounced",
+      created_at: new Date().toISOString(),
+      vendorId: otherVendor.id,
+      data: { email_id: bounced.providerMessageId, to: [LEAD_EMAIL], bounce: { type: "Permanent", subType: "General" } },
+    });
+    const response = await POST(signedResendRequest(body));
+    expect(response.status).toBe(200);
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: bounced.id } })).toMatchObject({
+      status: "bounced",
+      lastErrorCode: "provider_bounced_permanent",
+    });
+    const suppression = await suppressionOf(vendor.id);
+    expect(suppression).toMatchObject({ reason: "bounce", source: "provider_webhook", resubscribedAt: null });
+    expect(JSON.stringify(suppression)).not.toContain(LEAD_EMAIL);
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_provider_event", targetId: bounced.id } })).toBe(1);
+
+    // The same event again changes nothing.
+    expect((await POST(signedResendRequest(body))).status).toBe(200);
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_provider_event" } })).toBe(1);
+    expect(await getDb().emailSuppression.count({ where: { vendorId: vendor.id } })).toBe(1);
+
+    // This vendor's next mail to the address is skipped, queued or new.
+    provider.send.mockClear();
+    expect(await dispatchEmailDelivery(pending!)).toEqual({ status: "suppressed" });
+    const later = await ensureRegistrationConfirmationDelivery(deliveryInput(vendor, "d4-hard-later"));
+    expect(later.status).toBe("suppressed");
+    expect(provider.send).not.toHaveBeenCalled();
+
+    // Another vendor's mail to the same address is unaffected (the forged vendorId in the event is ignored).
+    expect(await suppressionOf(otherVendor.id)).toBeNull();
+    expect(await dispatchEmailDelivery(foreign!)).toEqual({ status: "sent" });
+  });
+
+  it("suppresses the address on a complaint", async () => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, "d4-complaint");
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: COMPLAINT }))
+      .resolves.toMatchObject({ status: "applied", vendorId: vendor.id, deliveryStatus: "complained", suppression: "created" });
+    expect(await suppressionOf(vendor.id)).toMatchObject({ reason: "complaint", source: "provider_webhook" });
+    const next = await ensureRegistrationConfirmationDelivery(deliveryInput(vendor, "d4-complaint-next"));
+    expect(next.status).toBe("suppressed");
+  });
+
+  it("records a soft bounce without suppressing the address", async () => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, "d4-soft");
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: SOFT_BOUNCE }))
+      .resolves.toMatchObject({ status: "applied", deliveryStatus: "bounced", suppression: "none" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: sent.id } })).toMatchObject({
+      status: "bounced",
+      lastErrorCode: "provider_bounced_temporary",
+    });
+    expect(await suppressionOf(vendor.id)).toBeNull();
+    const [next] = await queueConfirmations(vendor, "d4-soft-next", 1);
+    expect(await dispatchEmailDelivery(next!)).toEqual({ status: "sent" });
+  });
+
+  it("keeps a bounce when delivered arrives late, and changes nothing on a replay", async () => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, "d4-order");
+    await applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: HARD_BOUNCE });
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: DELIVERED }))
+      .resolves.toMatchObject({ status: "unchanged", deliveryStatus: "bounced" });
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: HARD_BOUNCE }))
+      .resolves.toMatchObject({ status: "unchanged", suppression: "unchanged" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: sent.id } })).toMatchObject({ status: "bounced" });
+  });
+
+  it("writes nothing for a provider id no delivery has", async () => {
+    const vendor = await createVendor();
+    await sentConfirmation(vendor, "d4-unknown");
+    const before = await getDb().auditLog.count({ where: { action: "email_delivery_provider_event" } });
+    await expect(applyEmailProviderOutcome({ providerMessageId: `re-unknown-${vendor.id}`, outcome: HARD_BOUNCE }))
+      .resolves.toEqual({ status: "unknown_delivery" });
+    expect(await suppressionOf(vendor.id)).toBeNull();
+    expect(await getDb().auditLog.count({ where: { action: "email_delivery_provider_event" } })).toBe(before);
+  });
+
+  it("still counts reported mail as sent: daily usage, filters and no manual requeue", async () => {
+    const vendor = await createVendor();
+    const delivered = await sentConfirmation(vendor, "d4-usage-delivered");
+    const bounced = await sentConfirmation(vendor, "d4-usage-bounced");
+    await applyEmailProviderOutcome({ providerMessageId: delivered.providerMessageId, outcome: DELIVERED });
+    await applyEmailProviderOutcome({ providerMessageId: bounced.providerMessageId, outcome: SOFT_BOUNCE });
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toMatchObject({ usedToday: 2 });
+
+    const result = await loadEmailDeliverySearchResult(vendor.id, { query: "", status: "bounced", trigger: "ALL", page: 1 });
+    expect(result.items).toEqual([expect.objectContaining({ id: bounced.id, status: "bounced", canRetry: false })]);
+    expect(result.counts).toMatchObject({ delivered: 1, bounced: 1 });
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: bounced.id, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "ineligible" });
+    // A reported row is never picked up again by the dispatcher.
+    expect(await dispatchEmailDelivery(delivered.id)).toEqual({ status: "not_due" });
+  });
+});
+
+describe("unsubscribe link never weakens a bounce or complaint (WO-D4, review M1)", () => {
+  function unsubscribeRequest(deliveryId: string) {
+    return new Request("https://g7-07.example.test/api/email/unsubscribe", {
+      method: "POST",
+      headers: { origin: "https://g7-07.example.test", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: createEmailUnsubscribeToken(deliveryId) }),
+    });
+  }
+
+  /** A queued fixed-session cancellation notice to LEAD_EMAIL, made before any suppression exists. */
+  async function queuedCancellationNotice(vendor: { id: string; name: string }, prefix: string) {
+    const [id] = await queueConfirmations(vendor, prefix, 1);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { trigger: "fixed_session_cancelled" } });
+    return id!;
+  }
+
+  it.each([
+    ["complaint", COMPLAINT],
+    ["bounce", HARD_BOUNCE],
+  ] as const)("keeps %s after an unsubscribe click, and still skips the cancellation notice", async (reason, outcome) => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, `d4-m1-${reason}`);
+    const notice = await queuedCancellationNotice(vendor, `d4-m1-${reason}-notice`);
+    await applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome });
+    const before = await suppressionOf(vendor.id);
+    expect(before).toMatchObject({ reason, source: "provider_webhook", resubscribedAt: null });
+
+    const response = await unsubscribePOST(unsubscribeRequest(sent.id));
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("https://g7-07.example.test/unsubscribe?status=done");
+    expect(await suppressionOf(vendor.id)).toMatchObject({
+      reason,
+      source: "provider_webhook",
+      suppressedAt: before!.suppressedAt,
+      resubscribedAt: null,
+    });
+    expect(await getDb().emailSuppression.count({ where: { vendorId: vendor.id } })).toBe(1);
+
+    provider.send.mockClear();
+    expect(await dispatchEmailDelivery(notice)).toEqual({ status: "suppressed" });
+    expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("still lets the cancellation notice through a plain unsubscribe, and a later complaint strengthens it", async () => {
+    const vendor = await createVendor();
+    const sent = await sentConfirmation(vendor, "d4-m1-plain");
+    const first = await queuedCancellationNotice(vendor, "d4-m1-plain-first");
+    const second = await queuedCancellationNotice(vendor, "d4-m1-plain-second");
+
+    expect((await unsubscribePOST(unsubscribeRequest(sent.id))).status).toBe(303);
+    const unsubscribed = await suppressionOf(vendor.id);
+    expect(unsubscribed).toMatchObject({ reason: "recipient_request", source: "unsubscribe_link" });
+    // Past the suppression check (this synthetic notice has no real cancelled
+    // session behind it, so the later send-time check supersedes it instead).
+    const passed = await dispatchEmailDelivery(first);
+    expect(passed).not.toEqual({ status: "suppressed" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: first } })).not.toMatchObject({ status: "suppressed" });
+
+    await expect(applyEmailProviderOutcome({ providerMessageId: sent.providerMessageId, outcome: COMPLAINT }))
+      .resolves.toMatchObject({ suppression: "strengthened" });
+    // The upgrade keeps the time the recipient first asked to stop (review N4).
+    expect(await suppressionOf(vendor.id)).toMatchObject({
+      reason: "complaint",
+      source: "provider_webhook",
+      suppressedAt: unsubscribed!.suppressedAt,
+    });
+    expect(await dispatchEmailDelivery(second)).toEqual({ status: "suppressed" });
   });
 });

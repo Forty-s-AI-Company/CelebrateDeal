@@ -1,0 +1,24 @@
+-- WO-D4 (review M2): the Resend webhook (/api/webhooks/resend) finds the
+-- delivery a provider event belongs to by its provider message id, across
+-- every vendor (the event names none):
+--   WHERE "providerMessageId" = $1
+-- No existing index covers the column, so every event (roughly one per sent
+-- e-mail) scanned the whole EmailDelivery table inside a transaction.
+--
+-- Forward-only and additive: one plain (non-unique) b-tree index, no column,
+-- constraint or data change. Not unique on purpose: the webhook keeps its own
+-- "more than one row matches, write nothing" rule.
+--
+-- EmailDelivery is written by every send, so the index is built CONCURRENTLY:
+-- sending keeps running while it builds. CONCURRENTLY cannot run inside a
+-- transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261205120000. lock_timeout therefore comes
+-- from the deploy session. IF NOT EXISTS makes a retry a no-op only once the
+-- index is valid: a failed or cancelled build leaves an INVALID index of this
+-- name, which must be dropped first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "EmailDelivery_providerMessageId_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "EmailDelivery_providerMessageId_idx"
+  ON "EmailDelivery" ("providerMessageId");

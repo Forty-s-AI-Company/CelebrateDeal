@@ -189,9 +189,30 @@
 - **開啟強制前**：
   - 上線後 `EmailDelivery` 變大時，用量計數需要 `(vendorId, status, sentAt)` 索引（目前沒有，交易逾時 15 秒）；要另開 migration 加並登記 `PRISMA_INVARIANTS.md`，不在本次範圍（複審 R-m4）。
   - 同一序列的後一步可能在前一步被延後時先建立、先寄出，造成順序顛倒；商家長期超過行銷門檻時，延遲步驟 worker 仍會為它建立新步驟信，積壓越堆越多。開啟前要讓 worker 跳過超過行銷門檻的商家（複審 R-m3）。
-- 退信與投訴不在此範圍（D4）。
+- 退信與投訴見下一節（WO-D4）。
 
 回歸測試：`src/lib/email-delivery.db.test.ts`（交易類不延後、行銷類 80% 延後並保留原失敗原因、提醒達上限略過、跨商家隔離、隔天新信先於積壓並以放出時間計算、放出後失敗重試／租約回收／手動重排仍用放出時間、延後中的信不能重排、關閉強制後下一輪放出、單封 transaction 失敗不中斷且可重試、同一刻多封寄送不超過門檻、兩輪並發不重複搶、未強制不延後）、`src/lib/email-delivery-limits.test.ts`（分類、門檻、標記、時間預算加總）、`src/lib/email-delivery-error-reasons.test.ts`（含代碼覆蓋掃描與色調）、`src/components/email-delivery-operations-workbench.test.tsx`、`src/app/api/jobs/email-deliveries/route.test.ts`（時間預算、單段失敗不中斷）、`src/lib/env.test.ts`。
+
+### 寄信服務的退信與投訴回寫（WO-D4，2026-12）
+
+寄信服務（Resend）在信件寄出後回報的結果，由 `POST /api/webhooks/resend`（`src/app/api/webhooks/resend/route.ts`）收下，事件處理在 `src/lib/email-provider-events.ts`，簽章驗證在 `src/lib/resend-webhook-signature.ts`，名單原因的強弱在 `src/lib/email-suppression-reasons.ts`。不新增資料表；只加一個 migration（`20261206120000_email_delivery_provider_message_id_idx`，`EmailDelivery.providerMessageId` 一般索引，`CONCURRENTLY` 建立）。
+
+- **簽章**：Resend 用 Svix 格式（`svix-id`、`svix-timestamp`、`svix-signature`），以 `RESEND_WEBHOOK_SECRET`（Resend 後台提供、`whsec_` 開頭）對「id.時間戳.原始內容」做 HMAC-SHA256，常數時間比對；時間戳與伺服器時間相差超過 5 分鐘就拒絕。密鑰沒設定或格式不對時一律回 503、不讀內容；簽章不對一律 401、不處理。驗簽通過、但內容不是 JSON 或欄位讀不懂（例如寄信服務日後改了 id 格式）時回 200 `{ handled: false }`，只記一行 `unreadable_event` log（只帶已知的事件名稱，不含內容、Email 或 id），避免寄信服務一直重送、最後停用整個 endpoint。
+- **對回哪一封**：事件裡沒有商家資訊，以 `data.email_id` 對 `EmailDelivery.providerMessageId`，商家一律取自找到的那一列；事件裡的收件地址與其他欄位不讀。找不到（例如登入驗證碼這類不經 `EmailDelivery` 的信、或別的環境寄的信）時回 200、只記一行不含 Email 與 id 的 log，不寫入。同一個 id 對到兩列以上時不寫入。只更新寄信服務已接受的列（`sent` 與其後的狀態），排程中、失敗、已停止或已取代的列不動。
+- **狀態**：`email.delivered`→`delivered`（已送達）、`email.delivery_delayed`→`delivery_delayed`（延遲，`lastErrorCode = provider_delivery_delayed`）、`email.bounced`→`bounced`（已退信；`bounce.type` 為 `Permanent` 是硬退信 `provider_bounced_permanent`，其他都算軟退信 `provider_bounced_temporary`）、`email.complained`→`complained`（已投訴，`provider_complained`）。其他事件類型回 200 不處理。
+- **只往前走（冪等）**：順序是 已寄送 < 延遲 < 已送達 < 軟退信 < 硬退信 < 已投訴，以 compare-and-set 前進；同一事件重送、或晚到的「已送達」都不會改掉退信或投訴。不存事件 id。寄送紀錄或名單的 compare-and-set 失敗（另一個寫入者先改了同一列）時，整個 transaction 重新讀取再判斷，最多 4 次。
+- **停止寄送名單**：只有硬退信與投訴寫入 `EmailSuppression`（reason `bounce`／`complaint`，source `provider_webhook`），沿用該寄送紀錄的 `recipientHash` 與遮罩，不存 Email 明文；只影響這家商家，其他商家寄同一地址不受影響。已存在的名單只會換成更強的原因（退訂 `recipient_request` < 退信 < 投訴），升級時保留原本的 `suppressedAt`（最早停止寄送的時間）；已重新訂閱的列，只有事件時間（`created_at`）確定晚於重新訂閱才恢復，沒有事件時間就不恢復。軟退信只改狀態，不加入名單。**退訂連結（`/api/email/unsubscribe`）用同一套強弱**：名單已是退信或投訴時，按退訂不會把原因改回 `recipient_request`，只有新建、已重新訂閱或原本就是退訂時才寫入；條件寫在同一個 UPDATE 裡，和 webhook 同時寫入也不會降級。有變更時寫 `email_delivery_provider_event` 稽核。
+- **寄送前檢查不變**：`dispatchEmailDelivery` 與建立寄送紀錄時，任何未重新訂閱的 `EmailSuppression` 列都會擋下（`isSuppressionExempt` 只放行登入連結與 Email 驗證信，以及指定場次取消通知遇到 `recipient_request` 時），所以 `bounce`／`complaint` 會擋下之後寄到這個地址的信；延遲步驟與序列在執行時同樣查這張表。
+- **「已寄出」的意思不變**：`src/lib/email-delivery-status.ts` 的 `EMAIL_DELIVERY_SENT_STATUSES`（`sent` 加上四個回報狀態）用在重複寄送檢查（課後信、直播通知與開播提醒的「已寄出」判斷）、每日用量、首頁與單場報表的「Email 成功」、工作健康檢查與首次成功流程；這些狀態都不會被重試、手動重新排程或再被寄信工作撿起。
+- **寄送管理頁**：狀態篩選與標籤加上「已送達」「延遲」「已退信」「已投訴」；硬退信與投訴的說明是「之後不會再寄到這個地址」，軟退信說明之後的信仍會照常寄出。「有效退訂與停止寄送」計數包含退信與投訴加入的名單。「已寄送」卡片是所有寄信服務已接受的信（含已送達、退信等）；狀態篩選的 `sent` 只列還沒收到回報的信，所以選項叫「已寄出（尚未回報）」。被名單擋下的信說明為「收件者在停止寄送名單中（退訂、退信或被回報為垃圾信），此信不會寄送。」，不再一律寫「已退訂」。
+- **營運設定（owner）**：
+  1. 在 Resend 後台 Webhooks 新增 endpoint：Staging 為 `https://<staging 網域>/api/webhooks/resend`，Production 為 `https://<正式網域>/api/webhooks/resend`（各環境各一個 endpoint，各自有自己的密鑰）。
+  2. 訂閱事件：`email.delivered`、`email.delivery_delayed`、`email.bounced`、`email.complained`（其他事件可不勾，送來也只會回 200 不處理）。
+  3. 把 Resend 顯示的 Signing Secret（`whsec_` 開頭）設為 Vercel 對應環境的 `RESEND_WEBHOOK_SECRET`，重新部署。工程不讀取、不輸出這個值。**未設定時所有環境（包含 Production）preflight 都只給 WARNING，不會擋住 build 或部署**；這段期間 webhook 回 503，寄信照常，只是退信與投訴不會回寫。設定了但不是 `whsec_` 格式時一律 FAIL（設錯比沒設更難發現）。
+  4. 驗證：在 Staging 用 Resend 的測試地址（例如 `bounced@resend.dev`）寄一封經過 `EmailDelivery` 的信，確認寄送管理頁顯示「已退信」且之後同地址的信被略過。
+- **已知限制**：寄出後、寫回 `providerMessageId` 前就到達的事件會被當成找不到（回 200 不重試），實務上回報都在寄出後數秒以上。Resend 的 `email.failed`、`email.suppressed`（寄信服務自己的名單擋下）目前不處理。登入連結與 Email 驗證信不受退信或投訴名單影響（既有規則）。
+
+回歸測試：`src/app/api/webhooks/resend/route.test.ts`（缺密鑰、簽章錯誤、竄改、時間窗、多組簽章、各事件、重送、晚到的已送達、未知 id、多列同 id、未接受的列、處理失敗）、`src/lib/resend-webhook-signature.test.ts`、`src/lib/email-provider-events.test.ts`、`src/lib/email-delivery.db.test.ts`（PostgreSQL：簽章過的硬退信→已退信＋名單→之後的信被略過、他商家不受影響、投訴、軟退信不加入名單、晚到的已送達與重送、未知 id、每日用量與篩選與不可重排）、`src/lib/email-delivery-error-reasons.test.ts`、`src/lib/env.test.ts`。
 
 ### 自動化規則（F-4：既有缺口、延遲步驟、付款完成）
 

@@ -1,4 +1,5 @@
 import { getDb } from "@/lib/db";
+import { EMAIL_DELIVERY_SENT_STATUSES } from "@/lib/email-delivery-status";
 
 /**
  * F-142 readiness queries. The `where` builders mirror the exact candidate
@@ -82,7 +83,7 @@ async function job(
 export async function computeReadiness(db: ReturnType<typeof getDb>, now = new Date()) {
   const d = db as unknown as Record<string, Delegate>;
   const [email, line, webhookRetry, learnerNotifications, trackingOutbox] = await Promise.all([
-    job(d.emailDelivery!, now, { builders: readinessWhere.email, successWhere: { status: "sent" }, successField: "sentAt", dueField: "nextAttemptAt" }),
+    job(d.emailDelivery!, now, { builders: readinessWhere.email, successWhere: { status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] } }, successField: "sentAt", dueField: "nextAttemptAt" }),
     job(d.lineDelivery!, now, { builders: readinessWhere.line, successWhere: { status: "sent" }, successField: "sentAt", dueField: "nextAttemptAt" }),
     job(d.webhookEvent!, now, { builders: readinessWhere.webhookRetry, successWhere: { status: "processed" }, successField: "processedAt", dueField: "nextRetryAt" }),
     job(d.learnerNotificationDelivery!, now, { builders: readinessWhere.learnerNotifications, successWhere: { dispatchedAt: { not: null } }, successField: "dispatchedAt", dueField: "nextAttemptAt" }),

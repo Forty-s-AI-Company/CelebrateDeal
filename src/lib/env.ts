@@ -22,6 +22,7 @@ import {
 import { isVercelDeployment } from "@/lib/vercel-runtime";
 import { REGISTRATION_MODES } from "@/lib/registration-mode";
 import { getTurnstileConfig } from "@/lib/turnstile";
+import { RESEND_WEBHOOK_SECRET_ENV, resendWebhookSecretFromEnv } from "@/lib/resend-webhook-signature";
 import { parseCspEnforce } from "@/lib/content-security-policy";
 import { MFA_ENROLLMENT_ENFORCED_ENV, parseMfaEnrollmentEnforced } from "@/lib/mfa-enrollment-enforcement";
 import {
@@ -96,6 +97,8 @@ export const ProductionEnvSchema = z.object({
   PAYUNI_ENV: z.enum(["sandbox", "production"]).optional(),
   ECPAY_WEBHOOK_SECRET: OptionalSecret,
   RESEND_API_KEY: z.string().min(1),
+  // WO-D4: validated in resendWebhookSecretCheck.
+  RESEND_WEBHOOK_SECRET: OptionalSecret,
   EMAIL_FROM: EmailFrom,
   SMOKE_TEST_EMAIL: OptionalSecret,
   SENTRY_DSN: z.string().min(1),
@@ -421,6 +424,32 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
 }
 
 /**
+ * WO-D4: `/api/webhooks/resend` writes delivery reports (delivered, delayed,
+ * bounced, complained) back and stops mail to bounced or complaining
+ * addresses. Without the secret the route refuses every request (503), so
+ * bounces are not recorded, but sending itself is unaffected: a missing
+ * secret only warns, in every environment including Production, so a deploy
+ * is never blocked before the owner has created the Resend webhook (review
+ * m1). A value that is set but is not a Resend `whsec_` key fails everywhere.
+ * Never echoes the value.
+ */
+function resendWebhookSecretCheck(env: NodeJS.ProcessEnv): EnvCheck {
+  const key = RESEND_WEBHOOK_SECRET_ENV;
+  const secret = resendWebhookSecretFromEnv(env);
+  if (secret.status === "configured") {
+    return { key, status: "pass", message: "已設定寄信服務的 webhook 簽章密鑰；退信與投訴會自動回寫，並停止再寄到這些地址" };
+  }
+  if (secret.status === "invalid") {
+    return { key, status: "fail", message: "RESEND_WEBHOOK_SECRET 格式不正確：應為 Resend webhook 頁面提供、以 whsec_ 開頭的簽章密鑰；目前 webhook 會拒絕所有請求" };
+  }
+  return {
+    key,
+    status: "warning",
+    message: "未設定 RESEND_WEBHOOK_SECRET；寄信不受影響，但寄信服務的退信與投訴回報會被拒絕，系統不會自動停止寄到退信或投訴的地址（請由 owner 在 Resend 建立 webhook 後設定）",
+  };
+}
+
+/**
  * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
  * Unset keeps the platform defaults (20 per round; limit 1,000 a day, only
  * counted). An invalid value fails preflight and the runtime uses the default,
@@ -710,6 +739,7 @@ export function getEnvCheckReport(env: NodeJS.ProcessEnv = process.env) {
   checks.push(cspEnforceCheck(env));
   checks.push(mfaEnrollmentEnforcedCheck(env));
   checks.push(...emailDeliveryLimitChecks(env));
+  checks.push(resendWebhookSecretCheck(env));
   checks.push(...databasePoolChecks(env));
 
   if (env.DATABASE_URL?.startsWith("file:")) {

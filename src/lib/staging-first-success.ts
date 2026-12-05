@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { getDb } from "@/lib/db";
+import { isEmailDeliverySentStatus } from "@/lib/email-delivery-status";
 import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { writeAuditLog } from "@/lib/audit";
 import { isWp4BoundNonProductionRuntime } from "@/lib/wp4-runtime-boundary";
@@ -153,6 +154,10 @@ export function extractOwnLinkPath(content: string, path: string, appUrl = proce
 
 function deliveryStatus(value: string | null | undefined) {
   if (!value) return "NOT_FOUND";
+  // WO-D4: the provider webhook may already have moved a sent row on
+  // (delivered, bounced, ...). The runner reads that from providerEvent; here
+  // it still means "handed to the provider".
+  if (isEmailDeliverySentStatus(value)) return "SENT";
   return DELIVERY_STATUSES.has(value) ? value.toUpperCase() : "OTHER";
 }
 
@@ -249,7 +254,7 @@ export async function readFirstSuccessStatus(runId: string, fetchImpl: typeof fe
       status.buyerVerificationEmail.providerEvent = provider.event;
       status.buyerVerificationLinkPath = extractOwnLinkPath(`${provider.text}\n${provider.html}`, "/verify-registration");
       if (status.buyerVerificationLinkPath) status.buyerVerificationEmail.linkSource = "PROVIDER";
-      else if (verification.status === "sent") {
+      else if (isEmailDeliverySentStatus(verification.status)) {
         // The provider copy could not be read: fall back to the envelope that was sent, and say so.
         try {
           const payload = revealEmailDeliveryPayload(verification.payloadEncryptedEnvelope, { vendorId: verification.vendorId, deliveryId: verification.id });

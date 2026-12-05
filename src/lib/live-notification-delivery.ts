@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { normalizeBlacklistIdentifier } from "@/lib/blacklist-identifiers";
 import { getDb } from "@/lib/db";
+import { EMAIL_DELIVERY_SENT_STATUSES, isEmailDeliverySentStatus } from "@/lib/email-delivery-status";
 import {
   createEmailUnsubscribeUrl,
   protectEmailDeliveryPayload,
@@ -432,7 +433,8 @@ export async function ensureLiveNotificationDelivery(input: {
       idempotencyKey: { startsWith: prefix },
     };
     const alreadySent = await tx.emailDelivery.findFirst({
-      where: { ...recipientRule, status: "sent" },
+      // WO-D4: a provider outcome (delivered, bounced, ...) also means it was sent.
+      where: { ...recipientRule, status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] } },
       select: { id: true },
     });
     if (alreadySent) return { status: "already_sent" as const };
@@ -448,7 +450,7 @@ export async function ensureLiveNotificationDelivery(input: {
       const delivery = await tx.emailDelivery.create({ data, select: { id: true, status: true, nextAttemptAt: true } });
       return { status: delivery.status === "suppressed" ? "suppressed" as const : "queued" as const, deliveryId: delivery.id };
     }
-    if (existing.status === "sent") return { status: "already_sent" as const, deliveryId: existing.id };
+    if (isEmailDeliverySentStatus(existing.status)) return { status: "already_sent" as const, deliveryId: existing.id };
     if (existing.status !== "superseded") return { status: "duplicate" as const, deliveryId: existing.id };
     const reactivated = await tx.emailDelivery.updateMany({
       where: { id: existing.id, vendorId: input.vendorId, status: "superseded", updatedAt: existing.updatedAt },
@@ -1006,7 +1008,7 @@ export async function processLegacyReminderCutovers(options: { now?: Date; limit
           FOR SHARE OF r, t`;
         if (lockedRule.length !== 1) throw new CutoverPreconditionError("precondition");
         const delivered = await tx.emailDelivery.count({
-          where: { vendorId: live.vendorId, sourceLiveId: live.id, trigger: "live_reminder", status: { in: ["sent", "sending"] } },
+          where: { vendorId: live.vendorId, sourceLiveId: live.id, trigger: "live_reminder", status: { in: [...EMAIL_DELIVERY_SENT_STATUSES, "sending"] } },
         });
         if (delivered > 0) throw new CutoverPreconditionError("legacy_sent_or_sending");
         const submissions = await tx.formSubmission.findMany({

@@ -286,6 +286,48 @@ describe("EmailDeliveryOperationsWorkbench", () => {
     expect(html).not.toMatch(/text-slate-(?:[1-5]00)\b/u);
   });
 
+  it("labels provider reports, tells which addresses will not be mailed again and counts them as sent (WO-D4)", () => {
+    const base = {
+      recipientMaskedEmail: "r***@example.test",
+      trigger: "registration_confirmed",
+      attemptCount: 1,
+      maxAttempts: 5,
+      manualRetryCount: 0,
+      createdAtLabel: "2026/12/06 08:00",
+      sentAtLabel: "2026/12/06 08:01",
+      nextAttemptAtLabel: null,
+      lastManualRetryAtLabel: null,
+      canRetry: false,
+    };
+    const items = [
+      { ...base, id: "email_delivered", status: "delivered", lastErrorCode: null },
+      { ...base, id: "email_delayed", status: "delivery_delayed", lastErrorCode: "provider_delivery_delayed" },
+      { ...base, id: "email_hard", status: "bounced", lastErrorCode: "provider_bounced_permanent" },
+      { ...base, id: "email_soft", status: "bounced", lastErrorCode: "provider_bounced_temporary" },
+      { ...base, id: "email_complaint", status: "complained", lastErrorCode: "provider_complained" },
+    ];
+    hookState.actionState = {
+      status: "success",
+      message: "",
+      result: { ...trusted.result!, items, totalItems: items.length, counts: { sent: 2, delivered: 1, delivery_delayed: 1, bounced: 2, complained: 1 } },
+    };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    for (const label of ["已送達", "延遲", "已退信", "已投訴"]) {
+      expect(html).toContain(`>${label}</span>`);
+      expect(html).toContain(`>${label}</option>`);
+    }
+    expect(html).not.toContain("未知狀態");
+    expect(html.match(/之後不會再寄到這個地址/gu)).toHaveLength(2);
+    expect(html).toContain("這個地址之後的信仍會照常寄出");
+    expect(html).not.toMatch(/重新排程<\/button>/u);
+    // 「已寄送」 counts every message the provider accepted.
+    expect(html).toMatch(/已寄送<\/p><p[^>]*>7</u);
+    // ...while the `sent` filter lists only rows still waiting for a report (review m2).
+    expect(html).toContain('<option value="sent">已寄出（尚未回報）</option>');
+    expect(html).not.toMatch(/\b(CTA|Stream|Webinar|Funnel|Studio|Pixel|onboarding|stepper)\b|Step \d/u);
+    expect(html).not.toMatch(/text-slate-(?:[1-5]00)\b/u);
+  });
+
   it("announces pending state and renders independent suppression visibility", () => {
     hookState.pending = true;
     const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);

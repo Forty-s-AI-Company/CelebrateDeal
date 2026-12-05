@@ -569,6 +569,15 @@ describe("canonical materialization and send-time snapshot", () => {
     await expect(ensureLiveNotificationDelivery({ vendorId: "vendor-1", liveId: "live-1", ruleId: "rule-1", submissionId: "submission-1" }, now))
       .resolves.toMatchObject({ status: "already_sent" });
     expect(mocks.db.emailDelivery.create).not.toHaveBeenCalled();
+
+    // WO-D4: a row the provider later reported on (delivered, bounced, ...) was sent too.
+    for (const status of ["delivered", "delivery_delayed", "bounced", "complained"]) {
+      mocks.db.emailDelivery.findFirst.mockImplementation(async ({ where }: { where: { id?: string } }) =>
+        where.id ? { id: "existing", status, updatedAt: now } : null);
+      await expect(ensureLiveNotificationDelivery({ vendorId: "vendor-1", liveId: "live-1", ruleId: "rule-1", submissionId: "submission-1" }, now))
+        .resolves.toMatchObject({ status: "already_sent" });
+    }
+    expect(mocks.db.emailDelivery.create).not.toHaveBeenCalled();
   });
 
   it("supersedes stale rows of the recipient and rule before reporting the current row as a duplicate", async () => {
@@ -711,7 +720,7 @@ describe("legacy cutover safety", () => {
     await expect(processLegacyReminderCutovers({ now, vendorId: "vendor-1" }))
       .resolves.toEqual([{ status: "legacy_sent_or_sending" }]);
     expect(mocks.db.emailDelivery.count).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ status: { in: ["sent", "sending"] } }),
+      where: expect.objectContaining({ status: { in: ["sent", "delivered", "delivery_delayed", "bounced", "complained", "sending"] } }),
     }));
     expect(mocks.db.live.updateMany).not.toHaveBeenCalled();
   });

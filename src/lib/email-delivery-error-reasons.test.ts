@@ -32,6 +32,11 @@ const KNOWN_CODES = [
   "automation_step_superseded",
   "daily_limit_deferred",
   "daily_limit_skipped",
+  // WO-D4: written by the e-mail provider webhook (src/lib/email-provider-events.ts).
+  "provider_delivery_delayed",
+  "provider_bounced_temporary",
+  "provider_bounced_permanent",
+  "provider_complained",
 ];
 
 /** Normal outcomes: nothing went wrong, so they are not shown as red errors (review m3). */
@@ -97,6 +102,8 @@ describe("describeEmailDeliveryError", () => {
       "configuration", "network", "provider_rejected", "invalid_response", "internal",
       "recipient_blacklisted", "verification_superseded", "sequence_superseded", "automation_step_superseded",
       "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
+      // WO-D4: the provider webhook writes these through constants.
+      "provider_delivery_delayed", "provider_bounced_temporary", "provider_bounced_permanent", "provider_complained",
     ];
     for (const code of [...written, ...viaVariables]) {
       expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);
@@ -176,5 +183,24 @@ describe("describeEmailDeliveryError", () => {
     expect(reason?.tone).toBe("warning");
     expect(reason?.text).toContain("因每日上限未寄出");
     expect(reason?.text).not.toContain("取代");
+  });
+});
+
+describe("provider delivery reports (WO-D4)", () => {
+  it("tells the merchant a hard bounce or complaint stops further mail, and a soft bounce does not", () => {
+    for (const code of ["provider_bounced_permanent", "provider_complained"]) {
+      expect(describeEmailDeliveryReason(code)).toMatchObject({ tone: "error" });
+      expect(describeEmailDeliveryError(code)).toContain("之後不會再寄到這個地址");
+    }
+    expect(describeEmailDeliveryReason("provider_bounced_temporary")).toMatchObject({ tone: "warning" });
+    expect(describeEmailDeliveryError("provider_bounced_temporary")).toContain("之後的信仍會照常寄出");
+    expect(describeEmailDeliveryError("provider_bounced_temporary")).not.toContain("不會再寄");
+    expect(describeEmailDeliveryReason("provider_delivery_delayed")).toMatchObject({ tone: "info" });
+  });
+
+  it("does not call every stopped address an unsubscribe (review m3)", () => {
+    const text = describeEmailDeliveryError("recipient_suppressed");
+    expect(text).not.toContain("已退訂");
+    for (const reason of ["退訂", "退信", "垃圾信"]) expect(text).toContain(reason);
   });
 });

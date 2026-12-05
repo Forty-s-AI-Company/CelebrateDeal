@@ -1168,3 +1168,16 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 鎖：CREATE TABLE＋兩個 FK；加 FK 對 `User`、`UserSession` 取 SHARE ROW EXCLUSIVE 到 COMMIT，新表是空的、驗證不掃資料；`lock_timeout` 5s；啟用 RLS（與其他表相同）。只新增、不改既有列；部署順序 migration 先於程式（舊程式不讀這張表）。回滾程式不需回滾 migration：舊程式會恢復「先到先登記」與「只憑密碼就能變更登入 Email」，表留著不被讀取。
 - 測試：`src/lib/mfa-enrollment-email.db.test.ts`（PostgreSQL：只有密碼時 start 不給 secret、complete 不寫 factor、不能變更登入 Email；驗證後才能登記或變更並消耗；重用、過期、30 分鐘窗口、換 Email、寄送失敗、嘗試上限、每個 session 的寄送上限、每帳號每日上限、另一個 session 寄碼不影響本 session 的已驗證碼；跨 session、兩租戶、跨用途（雙向）；已有 factor 不受影響；平台管理員；強制登記被擋的 owner 不會死循環；解除暫停刪 factor 的通知信內容無秘密）、`src/lib/account-email-change.db.test.ts`（請求前以 fixture 代表已驗證的 `email_change` 碼）、`src/lib/mfa-enrollment.test.ts`（含 m-3）、`src/app/actions/account-email-change-actions.test.ts`、`src/components/account-email-change-card.test.tsx`、`src/app/mfa/setup/page.test.tsx`、兩個新 route 的 `route.test.ts`、`src/lib/env.test.ts`、`src/lib/mfa-enrollment-enforcement.db.test.ts`（登記前先驗證 Email）。
 - 目前 174 models、177 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+
+## 2026-12-06 `EmailDelivery.providerMessageId` 索引（WO-D4，審查 M2）
+
+寄信服務（Resend）的 webhook（`POST /api/webhooks/resend`，`src/lib/email-provider-events.ts`）以事件裡的 provider message id 找寄送紀錄，不帶商家（事件沒有商家資訊），每寄一封信大約會進來一個事件。原本這個欄位沒有任何索引，每個事件都在 transaction 內掃整張 `EmailDelivery`。
+
+- `20261206120000_email_delivery_provider_message_id_idx`：forward-only、純新增，排在 `20261205130000_user_mfa_enrollment_email_challenge` 之後。只有一句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS "EmailDelivery_providerMessageId_idx" ON "EmailDelivery" ("providerMessageId")`（沒有 DO block、沒有 set_config），寫法比照 `20261205120000_payment_transaction_order_number_idx`。
+- 一般（非 unique）b-tree 索引：程式保留「同一個 id 對到多列時不寫入」的判斷，所以不加 unique。`schema.prisma` 的 `EmailDelivery` 同步加 `@@index([providerMessageId])`，名稱與 Prisma 預設相同；`scripts/prisma-drift-check.mjs` 99/99，allowlist 不變；`scripts/migration-order-check.mjs` 通過。
+- 鎖：`CONCURRENTLY` 只取 SHARE UPDATE EXCLUSIVE，建索引期間寄信工作照常讀寫；不能在交易內執行，所以檔案只有這一句，`lock_timeout` 取自部署 session。建失敗或被取消會留下 INVALID 索引，重試前要先 `DROP INDEX CONCURRENTLY IF EXISTS "EmailDelivery_providerMessageId_idx";` 再 `migrate resolve --rolled-back`（runbook §5.2 第 3 步）。
+- 不改欄位、constraint、資料或 RLS。`EmailDelivery.status` 另外多了 `delivered`、`delivery_delayed`、`bounced`、`complained` 四個值（字串欄位，沒有 CHECK，不需要 migration）；`EmailSuppression.reason` 多了 `bounce`、`complaint`，`source` 多了 `provider_webhook`（同樣是字串）。
+- 部署順序：migration 先於程式。舊程式不讀這個索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
+- 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54387）從空庫 forward-apply 全部 migration，索引 `indisvalid = true`。測試：`src/lib/email-delivery-provider-message-index-contract.test.ts`（檔案只有這一句、`schema.prisma` 有對應的非 unique `@@index`）、`src/lib/email-delivery.db.test.ts`（webhook 事件以 id 找寄送紀錄）。
+- 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。

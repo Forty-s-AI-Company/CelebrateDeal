@@ -1573,6 +1573,8 @@ model EmailDelivery {
   @@index([vendorId, recipientHash])
   // Per-recipient lookups of live notification materialization (B-3).
   @@index([vendorId, sourceFormSubmissionId])
+  // WO-D4: provider webhook events find their delivery by provider message id.
+  @@index([providerMessageId])
 }
 
 /// Durable, tenant-scoped cursor for bringing already verified registrations

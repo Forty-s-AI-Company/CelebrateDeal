@@ -170,7 +170,7 @@ describe("Taiwan calendar day", () => {
     expect(dailyUsageWhere("vendor-a", now)).toEqual({
       vendorId: "vendor-a",
       OR: [
-        { status: "sent", sentAt: { gte: new Date("2026-08-09T16:00:00.000Z"), lt: new Date("2026-08-10T16:00:00.000Z") } },
+        { status: { in: ["sent", "delivered", "delivery_delayed", "bounced", "complained"] }, sentAt: { gte: new Date("2026-08-09T16:00:00.000Z"), lt: new Date("2026-08-10T16:00:00.000Z") } },
         { status: "sending" },
       ],
     });
