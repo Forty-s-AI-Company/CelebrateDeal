@@ -167,6 +167,20 @@
 
 回歸測試：`src/lib/safe-recipient-name.test.ts`、`src/lib/email-delivery-recipient-name.test.ts`、`src/lib/commerce-order-email.test.ts`、`src/lib/automation-generic-email.test.ts`，以及 DB 測試 `src/lib/sequence-email-dispatch.db.test.ts`（經真正的寄送流程檢查 HTML 與純文字）、`src/lib/live-notification-delivery.db.test.ts`、`src/lib/live-session-switch.db.test.ts`（經報名 API：已驗證報名的「你已報名」通知帶它自己存的姓名，不帶這次請求填的姓名）；共用案例在 `src/test/recipient-name-cases.ts`。
 
+### 寄送吞吐、每日上限與失敗原因（WO-B10，2026-12）
+
+設定都在 `src/lib/email-delivery-limits.ts`，部署前由 `getEnvCheckReport` 檢查；值不合法時 preflight 失敗，執行時退回預設值。
+
+- **每輪吞吐**：`EMAIL_DELIVERY_BATCH_LIMIT`（1–500，未設定＝20，與先前相同）是 `/api/jobs/email-deliveries` 每輪處理的有時效信件數（序列信與自動化延遲信另有自己的額度）。這一段從整輪開始算 45 秒後不再開始新的寄送，至少保留 10 秒（`emailDeliveryDispatchDeadline`）；已開始的那封最多再 10 秒，所以調高數字也不會超過 route 的 `maxDuration`（300 秒），通常也不會擠掉 60 秒起跑門檻內的序列工作。每封仍走 `dispatchEmailDelivery` 的 compare-and-set 租約，兩輪同時跑也不會重複寄。
+- **每商家每日上限**：`EMAIL_DAILY_LIMIT_PER_VENDOR`（未設定＝1,000，owner 尚未定 D-3）、`EMAIL_DAILY_LIMIT_ENFORCED`（只有 `true` 才強制；未設定＝只統計）。用量＝這家商家台灣時間當天已寄出（`sentAt`）＋正在寄送中（`sending`）的封數，用 `EmailDelivery` 依 `vendorId` 計數，不加資料表。
+- 強制時，用量檢查與搶租約在同一個 transaction 內、以商家層 advisory lock 排隊，多個 job 或寄送掛勾同時跑也不會超過上限。超過時這封和這家商家其他已到期、可延後的信一起把 `nextAttemptAt` 延到隔天台灣時間 0 點，`lastErrorCode = daily_limit_deferred`：不搶租約、不用掉重試次數、狀態不變（`queued` 或 `failed`），不算失敗；隔天照當天的上限繼續寄，一次延整批也讓這家商家不佔用其他商家這一輪的名額。
+- **不延後**的信（仍計入用量）：登入連結與 Email 驗證信（幾分鐘就過期），以及追銷序列信與自動化延遲信（寄送前檢查會把建立超過 6 小時未寄出的取代掉，延一天等於丟掉）。這兩類的上限要在延遲步驟 worker 建信時套用，是後續工作。
+- 延後的開播提醒若到隔天直播已開始或結束，會依原本寄送前檢查被取代（不會寄出過期提醒）；上限數字要訂得夠高，避免這種情況。
+- **寄送紀錄頁**（`/messages/deliveries`）顯示「今日已寄 X／上限 Y」與「因每日上限延後」的封數，未強制時說明目前只統計。失敗原因由 `describeEmailDeliveryError`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話，未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。
+- 退信與投訴不在此範圍（D4）。
+
+回歸測試：`src/lib/email-delivery.db.test.ts`（上限邊界、寄送中也計入、跨商家隔離、隔天恢復、同一刻多封寄送不超過上限、兩輪並發不重複搶、未強制不延後）、`src/lib/email-delivery-limits.test.ts`、`src/lib/email-delivery-error-reasons.test.ts`、`src/components/email-delivery-operations-workbench.test.tsx`、`src/lib/env.test.ts`。
+
 ### 自動化規則（F-4：既有缺口、延遲步驟、付款完成）
 
 設計見 `docs/product/delayed-steps-design.md` 第 8 節。規則在 `/settings/automations`（全商家）與漏斗編輯器（只限該漏斗頁的 `form_registered`＋貼標籤）管理；事件發生時，規則的「立即執行」動作在同一個 request 內同步執行（`src/lib/automation-workflow.ts`；`payment_paid` 例外，在付款 webhook 回應之後執行，見下方「付款完成」；`form_no_show` 由 Email job 在場次結束後執行，見下方「報名後未出席直播」），延遲步驟由 job 之後執行（見下方「延遲步驟」）。

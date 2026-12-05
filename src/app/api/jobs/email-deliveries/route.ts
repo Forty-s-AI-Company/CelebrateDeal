@@ -2,6 +2,7 @@ import { processDueLearnerNotifications } from "@/lib/learner-notification-job";
 import { NextResponse } from "next/server";
 import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api-security";
 import { processDueEmailDeliveries, processDuePostLiveFollowups, processDueSequenceEmailDeliveries } from "@/lib/email-delivery";
+import { EMAIL_DAILY_LIMIT_DEFERRED_STATUS, emailDeliveryDispatchDeadline } from "@/lib/email-delivery-limits";
 import { processLiveReminderReconciliationJobs } from "@/lib/live-reminder-reconciliation";
 import {
   processDueLiveNotifications,
@@ -35,6 +36,8 @@ const SAFE_STATUSES = new Set([
   "missing",
   "not_due",
   "claimed_elsewhere",
+  // WO-B10: moved to the next day by the per-vendor daily limit (not a failure).
+  EMAIL_DAILY_LIMIT_DEFERRED_STATUS,
 ]);
 
 // Outcomes of materializing live notifications and post-live follow-ups.
@@ -299,7 +302,10 @@ async function processEmailDeliveries() {
     const watchProgress = await processWatchProgress(startedAt);
     const deferredDispatches = await processDeferredAutomationDispatches(startedAt);
     const reconciliations = await processLiveReminderReconciliationJobs();
-    const results = await processDueEmailDeliveries();
+    // WO-B10: EMAIL_DELIVERY_BATCH_LIMIT per round, and no new send after the
+    // pass's time budget (about 45 s into the round, at least 10 s from now),
+    // so a larger limit never pushes the round past maxDuration.
+    const results = await processDueEmailDeliveries({ deadline: emailDeliveryDispatchDeadline(startedAt) });
     const lineMaterialized = await materializeLineNotifications();
     const lineResults = await processDueLineDeliveries();
     const learnerNotifications = await processDueLearnerNotifications();

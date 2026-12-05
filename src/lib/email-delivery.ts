@@ -62,6 +62,18 @@ import {
   SEQUENCE_EMAIL_DISPATCH_LIMIT,
   SEQUENCE_PURCHASED_SUPERSEDED_CODE,
 } from "@/lib/delayed-step-runs";
+import {
+  dailyUsageWhere,
+  EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+  EMAIL_DAILY_LIMIT_DEFERRED_STATUS,
+  EMAIL_DAILY_LIMIT_LOCK_NAMESPACE,
+  EMAIL_DAILY_LIMIT_NOT_DEFERRED_TRIGGERS,
+  EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS,
+  emailDailyLimitPolicy,
+  emailDeliveryBatchLimit,
+  isDailyLimitDeferrable,
+  taipeiDayWindow,
+} from "@/lib/email-delivery-limits";
 
 const DELIVERY_LEASE_MS = 10 * 60 * 1_000;
 const MAX_ATTEMPTS = 5;
@@ -1858,6 +1870,77 @@ async function finalizeSuperseded(delivery: ClaimedDelivery, errorCode = "config
   return result.count === 1 ? { status: "superseded" as const } : { status: "claimed_elsewhere" as const };
 }
 
+type DeliveryClaimCandidate = Pick<ClaimedDelivery, "id" | "vendorId" | "attemptCount"> & { status: string; updatedAt: Date };
+
+/** Compare-and-set lease of one row: only the reader of this exact version wins it. */
+function claimDeliveryArgs(candidate: DeliveryClaimCandidate, now: Date) {
+  return {
+    where: {
+      id: candidate.id,
+      status: candidate.status,
+      attemptCount: candidate.attemptCount,
+      updatedAt: candidate.updatedAt,
+    },
+    data: {
+      status: "sending",
+      attemptCount: { increment: 1 },
+      nextAttemptAt: null,
+      claimedAt: now,
+      lastErrorCode: null,
+    },
+  } satisfies Prisma.EmailDeliveryUpdateManyArgs;
+}
+
+/**
+ * WO-B10, enforcement on: the vendor's usage check and the claim run under one
+ * vendor-scoped advisory lock, so two job rounds (or a round and a
+ * post-response hook) never both take the vendor's last slot of the day.
+ * Over the limit, this row and every other due row of the same vendor that the
+ * limit defers move to the start of the next Taiwan day, marked
+ * EMAIL_DAILY_LIMIT_DEFERRED_CODE. They are not claimed, so no attempt is used
+ * and their status (queued or failed) stays; nothing is sent and nothing is
+ * lost. Moving the vendor's whole due backlog at once keeps it from taking
+ * this round's slots from other vendors.
+ */
+async function claimWithinDailyLimit(candidate: DeliveryClaimCandidate, limit: number) {
+  return getDb().$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${EMAIL_DAILY_LIMIT_LOCK_NAMESPACE + candidate.vendorId}, 0))`;
+    const now = new Date();
+    const used = await tx.emailDelivery.count({ where: dailyUsageWhere(candidate.vendorId, now) });
+    if (used < limit) {
+      const claimed = await tx.emailDelivery.updateMany(claimDeliveryArgs(candidate, now));
+      return claimed.count === 1 ? "claimed" as const : "claimed_elsewhere" as const;
+    }
+    const resumeAt = taipeiDayWindow(now).end;
+    const deferred = await tx.emailDelivery.updateMany({
+      where: {
+        id: candidate.id,
+        vendorId: candidate.vendorId,
+        status: candidate.status,
+        attemptCount: candidate.attemptCount,
+        updatedAt: candidate.updatedAt,
+      },
+      data: { nextAttemptAt: resumeAt, lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE },
+    });
+    if (deferred.count !== 1) return "claimed_elsewhere" as const;
+    const backlog = await tx.emailDelivery.updateMany({
+      where: {
+        vendorId: candidate.vendorId,
+        status: { in: ["queued", "failed"] },
+        nextAttemptAt: { lte: now },
+        trigger: { notIn: [...EMAIL_DAILY_LIMIT_NOT_DEFERRED_TRIGGERS] },
+      },
+      data: { nextAttemptAt: resumeAt, lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE },
+    });
+    return { deferred: 1 + backlog.count, used, resumeAt };
+  }, {
+    // Waiting for the vendor's lock counts toward the timeout; the count can be
+    // slow for a vendor with a long history (no (vendorId, sentAt) index yet).
+    maxWait: 5_000,
+    timeout: 15_000,
+  });
+}
+
 export async function dispatchEmailDelivery(deliveryId: string, actorLabel = "job:email-delivery") {
   const db = getDb();
   const candidate = await db.emailDelivery.findUnique({ where: { id: deliveryId } });
@@ -1870,22 +1953,26 @@ export async function dispatchEmailDelivery(deliveryId: string, actorLabel = "jo
   if (await isVendorSuspendedById(db, candidate.vendorId)) return { status: "vendor_suspended" as const };
 
   const attemptCount = candidate.attemptCount + 1;
-  const claimed = await db.emailDelivery.updateMany({
-    where: {
-      id: candidate.id,
-      status: candidate.status,
-      attemptCount: candidate.attemptCount,
-      updatedAt: candidate.updatedAt,
-    },
-    data: {
-      status: "sending",
-      attemptCount: { increment: 1 },
-      nextAttemptAt: null,
-      claimedAt: new Date(),
-      lastErrorCode: null,
-    },
-  });
-  if (claimed.count !== 1) return { status: "claimed_elsewhere" as const };
+  // WO-B10: with the daily limit enforced, the claim waits for the vendor's
+  // limit check; otherwise it is the plain compare-and-set lease.
+  const policy = emailDailyLimitPolicy();
+  const claim = policy.enforced && isDailyLimitDeferrable(candidate.trigger)
+    ? await claimWithinDailyLimit(candidate, policy.limit)
+    : (await db.emailDelivery.updateMany(claimDeliveryArgs(candidate, new Date()))).count === 1
+      ? "claimed" as const
+      : "claimed_elsewhere" as const;
+  if (typeof claim === "object") {
+    await writeDeliveryAuditSafely({
+      vendorId: candidate.vendorId,
+      actorLabel,
+      action: "email_delivery_deferred_daily_limit",
+      targetType: "EmailDelivery",
+      targetId: candidate.id,
+      after: { deferred: claim.deferred, usedToday: claim.used, limit: policy.limit, resumeAt: claim.resumeAt.toISOString() },
+    }, EMAIL_DAILY_LIMIT_DEFERRED_STATUS);
+    return { status: EMAIL_DAILY_LIMIT_DEFERRED_STATUS };
+  }
+  if (claim !== "claimed") return { status: "claimed_elsewhere" as const };
 
   const delivery: ClaimedDelivery = { ...candidate, attemptCount };
   const suppression = await db.emailSuppression.findUnique({
@@ -2052,29 +2139,68 @@ function dueDeliveryWhere(now: Date, trigger: Prisma.EmailDeliveryWhereInput["tr
   };
 }
 
+/** Guards the refill loop below; each extra page needs a deferral first. */
+const DISPATCH_MAX_PAGES = 10;
+
+/**
+ * Dispatches due rows one at a time, each through the claim/lease in
+ * dispatchEmailDelivery, until `limit` rows were handled or `stopAt` (epoch
+ * ms) passed: no new send starts after `stopAt`. A row the daily limit
+ * deferred does not use a slot. Its vendor's whole due backlog moved with it,
+ * so the next page holds other vendors' mail and one vendor over its limit
+ * never delays the others by a round.
+ */
+async function dispatchDueBatch(
+  db: ReturnType<typeof getDb>,
+  now: Date,
+  trigger: Prisma.EmailDeliveryWhereInput["trigger"],
+  limit: number,
+  stopAt: number,
+  results: Array<{ deliveryId: string; status: string }>,
+) {
+  let handled = 0;
+  for (let page = 0; page < DISPATCH_MAX_PAGES && handled < limit; page += 1) {
+    const due = await db.emailDelivery.findMany({
+      where: dueDeliveryWhere(now, trigger),
+      orderBy: { nextAttemptAt: "asc" },
+      take: limit - handled,
+      select: { id: true },
+    });
+    let deferredOnPage = false;
+    for (const delivery of due) {
+      if (Date.now() >= stopAt) return results;
+      const result = await dispatchEmailDelivery(delivery.id);
+      results.push({ deliveryId: delivery.id, status: result.status });
+      // A row of a vendor deferred earlier on this page is `not_due` now; neither uses a slot.
+      if (result.status === EMAIL_DAILY_LIMIT_DEFERRED_STATUS) deferredOnPage = true;
+      else if (result.status !== "not_due") handled += 1;
+    }
+    if (!deferredOnPage) break;
+  }
+  return results;
+}
+
 /**
  * Time-bound mail (confirmations, reminders, follow-ups, notices): the round's
  * first dispatch pass, unchanged except that F-3 sequence e-mails and F-4
  * delayed automation step e-mails are left to processDueSequenceEmailDeliveries,
  * so they never take this quota (S1).
+ *
+ * WO-B10: `limit` defaults to EMAIL_DELIVERY_BATCH_LIMIT (20 when unset), and
+ * no new send starts after `deadline` (epoch ms; by default
+ * EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS from now), so a larger limit never
+ * pushes the round past its time budget. A plain number is the limit.
  */
-export async function processDueEmailDeliveries(limit = 20) {
+export async function processDueEmailDeliveries(options: number | { limit?: number; deadline?: number } = {}) {
+  const { limit: requestedLimit, deadline } = typeof options === "number" ? { limit: options, deadline: undefined } : options;
   const db = getDb();
   const now = new Date();
+  const limit = Math.max(0, requestedLimit ?? emailDeliveryBatchLimit());
+  const stopAt = deadline ?? Date.now() + EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS;
   const results = await recoverStaleLeases(db, now, limit, TIME_BOUND_TRIGGERS);
   const remaining = Math.max(0, limit - results.length);
   if (remaining === 0) return results;
-  const due = await db.emailDelivery.findMany({
-    where: dueDeliveryWhere(now, TIME_BOUND_TRIGGERS),
-    orderBy: { nextAttemptAt: "asc" },
-    take: remaining,
-    select: { id: true },
-  });
-  for (const delivery of due) {
-    const result = await dispatchEmailDelivery(delivery.id);
-    results.push({ deliveryId: delivery.id, status: result.status });
-  }
-  return results;
+  return dispatchDueBatch(db, now, TIME_BOUND_TRIGGERS, remaining, stopAt, results);
 }
 
 /**
@@ -2091,16 +2217,5 @@ export async function processDueSequenceEmailDeliveries(options: { limit?: numbe
   const results = await recoverStaleLeases(db, now, limit, DELAYED_STEP_TRIGGERS);
   const remaining = Math.max(0, limit - results.length);
   if (remaining === 0) return results;
-  const due = await db.emailDelivery.findMany({
-    where: dueDeliveryWhere(now, DELAYED_STEP_TRIGGERS),
-    orderBy: { nextAttemptAt: "asc" },
-    take: remaining,
-    select: { id: true },
-  });
-  for (const delivery of due) {
-    if (Date.now() >= stopAt) break;
-    const result = await dispatchEmailDelivery(delivery.id);
-    results.push({ deliveryId: delivery.id, status: result.status });
-  }
-  return results;
+  return dispatchDueBatch(db, now, DELAYED_STEP_TRIGGERS, remaining, stopAt, results);
 }

@@ -24,6 +24,7 @@ const result = {
   criteria: { query: "", status: "ALL" as const, trigger: "ALL" as const, page: 1 },
   items: [],
   counts: {},
+  dailyUsage: { usedToday: 0, limit: 1000, enforced: false, deferred: 0 },
   totalItems: 0,
   page: 1,
   totalPages: 1,

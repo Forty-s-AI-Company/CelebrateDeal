@@ -36,6 +36,7 @@ beforeEach(() => {
       canRetry: true,
     }],
     counts: { failed: 1, activeSuppressions: 2 },
+    dailyUsage: { usedToday: 37, limit: 1000, enforced: false, deferred: 0 },
     totalItems: 1,
     page: 1,
     totalPages: 1,
@@ -53,6 +54,9 @@ describe("MessageDeliveriesPage", () => {
     expect(html).toContain("課後通知");
     expect(html).toContain("重新排程");
     expect(html).toContain("有效退訂");
+    expect(html).toContain("今日已寄");
+    expect(html).toContain("目前只統計用量");
+    expect(html).not.toContain("network");
     expect(html).not.toContain("lead@example.test");
     expect(mocks.loadEmailDeliverySearchResult).toHaveBeenCalledWith("vendor-1", {
       query: "",

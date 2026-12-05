@@ -4,6 +4,7 @@ import { createEmailRecipientHash } from "@/lib/email-delivery-pii";
 import { isCurrentEmailDeliverySnapshot, supersededCodeForTrigger } from "@/lib/email-delivery";
 import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations-contract";
 import { formatDateTime } from "@/lib/format";
+import { loadEmailDailyUsage, type EmailDailyLimitPolicy, type EmailDailyUsage } from "@/lib/email-delivery-limits";
 
 export const EMAIL_DELIVERY_PAGE_SIZE = 25;
 export { EMAIL_DELIVERY_QUERY_MAX_LENGTH };
@@ -55,6 +56,8 @@ export type EmailDeliverySearchResult = {
   criteria: EmailDeliverySearchCriteria;
   items: EmailDeliveryListItem[];
   counts: Record<string, number>;
+  /** WO-B10: this vendor's mail today against the daily limit (Taiwan day). */
+  dailyUsage: EmailDailyUsage;
   totalItems: number;
   page: number;
   totalPages: number;
@@ -140,9 +143,11 @@ export async function loadEmailDeliverySearchResult(
   vendorId: string,
   criteria: EmailDeliverySearchCriteria,
   database: EmailDeliverySearchDatabase = getDb(),
+  now = new Date(),
+  dailyLimitPolicy?: EmailDailyLimitPolicy,
 ): Promise<EmailDeliverySearchResult> {
   const where = buildEmailDeliveryWhere(vendorId, criteria);
-  const [totalItems, grouped, activeSuppressionCount] = await Promise.all([
+  const [totalItems, grouped, activeSuppressionCount, dailyUsage] = await Promise.all([
     database.emailDelivery.count({ where }),
     database.emailDelivery.groupBy({
       by: ["status"],
@@ -152,6 +157,7 @@ export async function loadEmailDeliverySearchResult(
     database.emailSuppression.count({
       where: { vendorId, resubscribedAt: null },
     }),
+    loadEmailDailyUsage(database, vendorId, now, dailyLimitPolicy),
   ]);
   const totalPages = Math.max(1, Math.ceil(totalItems / EMAIL_DELIVERY_PAGE_SIZE));
   const page = Math.min(criteria.page, totalPages);
@@ -197,6 +203,7 @@ export async function loadEmailDeliverySearchResult(
       ...Object.fromEntries(grouped.map((entry) => [entry.status, entry._count._all])),
       activeSuppressions: activeSuppressionCount,
     },
+    dailyUsage,
     totalItems,
     page,
     totalPages,

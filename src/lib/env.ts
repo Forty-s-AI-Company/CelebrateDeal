@@ -24,6 +24,18 @@ import { REGISTRATION_MODES } from "@/lib/registration-mode";
 import { getTurnstileConfig } from "@/lib/turnstile";
 import { parseCspEnforce } from "@/lib/content-security-policy";
 import { MFA_ENROLLMENT_ENFORCED_ENV, parseMfaEnrollmentEnforced } from "@/lib/mfa-enrollment-enforcement";
+import {
+  EMAIL_DAILY_LIMIT_ENFORCED_ENV,
+  EMAIL_DAILY_LIMIT_PER_VENDOR_DEFAULT,
+  EMAIL_DAILY_LIMIT_PER_VENDOR_ENV,
+  EMAIL_DAILY_LIMIT_PER_VENDOR_MAX,
+  EMAIL_DELIVERY_BATCH_LIMIT_DEFAULT,
+  EMAIL_DELIVERY_BATCH_LIMIT_ENV,
+  EMAIL_DELIVERY_BATCH_LIMIT_MAX,
+  parseEmailDailyLimitEnforced,
+  parseEmailDailyLimitPerVendor,
+  parseEmailDeliveryBatchLimit,
+} from "@/lib/email-delivery-limits";
 import { MINIMUM_OPS_SMOKE_SECRET_LENGTH, OPS_SMOKE_SECRET_REUSE_FORBIDDEN, opsSmokeSecret, opsSmokeVendorId } from "@/lib/ops-smoke-config";
 import {
   getStreamAllowedOrigins,
@@ -409,6 +421,31 @@ function cspEnforceCheck(env: NodeJS.ProcessEnv): EnvCheck {
 }
 
 /**
+ * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
+ * Unset keeps the platform defaults (20 per round; limit 1,000 a day, only
+ * counted). An invalid value fails preflight and the runtime uses the default,
+ * so a typo never stops mail or silently enforces the limit.
+ */
+function emailDeliveryLimitChecks(env: NodeJS.ProcessEnv): EnvCheck[] {
+  const batch = parseEmailDeliveryBatchLimit(env[EMAIL_DELIVERY_BATCH_LIMIT_ENV]);
+  const daily = parseEmailDailyLimitPerVendor(env[EMAIL_DAILY_LIMIT_PER_VENDOR_ENV]);
+  const enforced = parseEmailDailyLimitEnforced(env[EMAIL_DAILY_LIMIT_ENFORCED_ENV]);
+  return [
+    batch.valid
+      ? { key: EMAIL_DELIVERY_BATCH_LIMIT_ENV, status: "pass", message: `每輪寄信工作最多處理 ${batch.value} 封有時效的信（開播提醒、報名通知等），並在時間預算內停止` }
+      : { key: EMAIL_DELIVERY_BATCH_LIMIT_ENV, status: "fail", message: `${EMAIL_DELIVERY_BATCH_LIMIT_ENV} 必須是 1–${EMAIL_DELIVERY_BATCH_LIMIT_MAX} 的整數（未設定＝${EMAIL_DELIVERY_BATCH_LIMIT_DEFAULT}）；目前的值在執行時會被視為 ${EMAIL_DELIVERY_BATCH_LIMIT_DEFAULT}` },
+    daily.valid
+      ? { key: EMAIL_DAILY_LIMIT_PER_VENDOR_ENV, status: "pass", message: `每家商家每日寄信上限 ${daily.value} 封（台灣時間每日 0 點重算）` }
+      : { key: EMAIL_DAILY_LIMIT_PER_VENDOR_ENV, status: "fail", message: `${EMAIL_DAILY_LIMIT_PER_VENDOR_ENV} 必須是 1–${EMAIL_DAILY_LIMIT_PER_VENDOR_MAX} 的整數（未設定＝${EMAIL_DAILY_LIMIT_PER_VENDOR_DEFAULT}）；目前的值在執行時會被視為 ${EMAIL_DAILY_LIMIT_PER_VENDOR_DEFAULT}` },
+    !enforced.valid
+      ? { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "fail", message: `${EMAIL_DAILY_LIMIT_ENFORCED_ENV} 只接受 true 或 false（未設定＝只統計、不延後）；目前的值在執行時會被視為未啟用` }
+      : enforced.enforced
+        ? { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限已強制：超過上限的到期信延到隔日（台灣時間）再寄，不算失敗；登入與驗證信、追銷序列信與自動化延遲信不延後。回滾＝移除此變數後重新部署" }
+        : { key: EMAIL_DAILY_LIMIT_ENFORCED_ENV, status: "pass", message: "每日寄信上限未強制：只統計並在寄送管理頁顯示用量，不延後任何信" },
+  ];
+}
+
+/**
  * A9-b (decision 9): `MFA_ENROLLMENT_ENFORCED` unset／`false` keeps sign-in
  * factor enrolment voluntary; `true` holds merchant owners and accountants
  * without a factor at the setup page. Any other value fails preflight (the
@@ -672,6 +709,7 @@ export function getEnvCheckReport(env: NodeJS.ProcessEnv = process.env) {
   checks.push(affiliatePayoutSwitchCheck(env));
   checks.push(cspEnforceCheck(env));
   checks.push(mfaEnrollmentEnforcedCheck(env));
+  checks.push(...emailDeliveryLimitChecks(env));
   checks.push(...databasePoolChecks(env));
 
   if (env.DATABASE_URL?.startsWith("file:")) {

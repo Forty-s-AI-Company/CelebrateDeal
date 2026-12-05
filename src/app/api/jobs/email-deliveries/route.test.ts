@@ -512,9 +512,22 @@ describe("GET /api/jobs/email-deliveries", () => {
     expect(mocks.processDueLearnerNotifications).not.toHaveBeenCalled();
     expect(mocks.processDueEmailDeliveries).not.toHaveBeenCalled();
 
+    const before = Date.now();
     const response = await GET(request("g7-21-cron-secret", "GET"));
     expect(response.status).toBe(200);
-    expect(mocks.processDueEmailDeliveries).toHaveBeenCalledExactlyOnceWith();
+    // WO-B10: the time-bound pass gets a deadline inside the round's budget.
+    expect(mocks.processDueEmailDeliveries).toHaveBeenCalledExactlyOnceWith({ deadline: expect.any(Number) });
+    const { deadline } = mocks.processDueEmailDeliveries.mock.calls[0]![0] as { deadline: number };
+    expect(deadline).toBeGreaterThanOrEqual(before + 10_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 45_000);
+  });
+
+  it("reports a daily-limit deferral as an allowed status, without tenant data", async () => {
+    mocks.processDueEmailDeliveries.mockResolvedValue([{ deliveryId: "private-deferred", status: "deferred_daily_limit" }]);
+    const response = await GET(request("g7-21-cron-secret", "GET"));
+    const body = await response.json();
+    expect(body.results).toEqual([{ status: "deferred_daily_limit" }]);
+    expect(JSON.stringify(body)).not.toContain("private-deferred");
   });
 
   it("fails closed when CRON_SECRET is not configured", async () => {

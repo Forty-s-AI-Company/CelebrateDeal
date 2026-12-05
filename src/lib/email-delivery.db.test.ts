@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// WO-B10: a synthetic provider; no e-mail ever leaves the test.
+const provider = vi.hoisted(() => ({ send: vi.fn() }));
+vi.mock("@/lib/email", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/email")>()),
+  sendTransactionalEmail: provider.send,
+}));
+
 import { getDb } from "@/lib/db";
 import { createEmailRecipientHash, revealEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { PERSONAL_WATCH_LINK_LABEL, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import {
+  dispatchEmailDelivery,
   ensureLiveReminderDelivery,
   ensureRegistrationConfirmationDelivery,
+  processDueEmailDeliveries,
 } from "@/lib/email-delivery";
+import { EMAIL_DAILY_LIMIT_DEFERRED_CODE, loadEmailDailyUsage, taipeiDayWindow } from "@/lib/email-delivery-limits";
 import {
   loadEmailDeliverySearchResult,
   requeueEmailDelivery,
@@ -16,9 +27,12 @@ const createdVendorIds: string[] = [];
 beforeEach(() => {
   vi.stubEnv("CSRF_SECRET", "g7-07-disposable-db-secret-longer-than-thirty-two-bytes");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://g7-07.example.test");
+  provider.send.mockReset();
+  provider.send.mockImplementation(async (input: { idempotencyKey?: string }) => ({ id: `synthetic-${input.idempotencyKey ?? "none"}` }));
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await getDb().vendor.deleteMany({ where: { id: { in: createdVendorIds.splice(0) } } });
   vi.unstubAllEnvs();
 });
@@ -271,5 +285,233 @@ describe("email delivery disposable database invariants", () => {
         action: "email_delivery_requeued",
       },
     })).toBe(1);
+  });
+});
+
+// WO-B10: per-vendor daily limit and the claim/lease under concurrency.
+async function queueConfirmations(vendor: { id: string; name: string }, prefix: string, count: number, dueAt?: Date) {
+  const ids: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const created = await ensureRegistrationConfirmationDelivery({
+      ...deliveryInput(vendor, `${prefix}-${index}`),
+      liveScheduledAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+    });
+    if (created.status !== "queued") throw new Error(`Expected a queued delivery, got ${created.status}.`);
+    ids.push(created.deliveryId);
+  }
+  if (dueAt) {
+    // Earlier than anything another test file may have left due, in a fixed order.
+    for (const [index, id] of ids.entries()) {
+      await getDb().emailDelivery.update({ where: { id }, data: { nextAttemptAt: new Date(dueAt.getTime() + index * 1_000) } });
+    }
+  }
+  return ids;
+}
+
+function sentFor(ids: readonly string[]) {
+  const wanted = new Set(ids.map((id) => `registration-confirmed/${id}`));
+  return provider.send.mock.calls
+    .map(([input]) => (input as { idempotencyKey: string }).idempotencyKey)
+    .filter((key) => wanted.has(key));
+}
+
+async function rowsOf(ids: readonly string[]) {
+  const rows = await getDb().emailDelivery.findMany({
+    where: { id: { in: [...ids] } },
+    select: { id: true, status: true, attemptCount: true, nextAttemptAt: true, lastErrorCode: true },
+  });
+  return ids.map((id) => rows.find((row) => row.id === id)!);
+}
+
+function enforceDailyLimit(limit: number) {
+  vi.stubEnv("EMAIL_DAILY_LIMIT_ENFORCED", "true");
+  vi.stubEnv("EMAIL_DAILY_LIMIT_PER_VENDOR", String(limit));
+}
+
+describe("per-vendor daily e-mail limit (WO-B10)", () => {
+  it("sends up to the limit, counts mail in flight, and defers the rest to the next Taiwan day without using an attempt", async () => {
+    enforceDailyLimit(3);
+    const vendor = await createVendor();
+    const ids = await queueConfirmations(vendor, "limit-boundary", 5);
+
+    expect(await dispatchEmailDelivery(ids[0]!)).toEqual({ status: "sent" });
+    expect(await dispatchEmailDelivery(ids[1]!)).toEqual({ status: "sent" });
+    // A third e-mail being sent right now takes the last slot.
+    await getDb().emailDelivery.update({ where: { id: ids[2]! }, data: { status: "sending", claimedAt: new Date(), attemptCount: 1 } });
+
+    const before = new Date();
+    expect(await dispatchEmailDelivery(ids[3]!)).toEqual({ status: "deferred_daily_limit" });
+    const resumeAt = taipeiDayWindow(before).end;
+    const rows = await rowsOf(ids);
+    expect(rows.map((row) => row.status)).toEqual(["sent", "sent", "sending", "queued", "queued"]);
+    // The vendor's other due row moved with it; neither used an attempt.
+    for (const row of rows.slice(3)) {
+      expect(row).toMatchObject({ attemptCount: 0, nextAttemptAt: resumeAt, lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE });
+    }
+    expect(await dispatchEmailDelivery(ids[4]!)).toEqual({ status: "not_due" });
+    expect(sentFor(ids)).toHaveLength(2);
+    const audit = await getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_deferred_daily_limit" } });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ targetId: ids[3], after: { deferred: 2, usedToday: 3, limit: 3, resumeAt: resumeAt.toISOString() } });
+
+    // One below the limit sends: the in-flight e-mail finished as failed, not sent.
+    await getDb().emailDelivery.update({ where: { id: ids[2]! }, data: { status: "exhausted", claimedAt: null } });
+    await getDb().emailDelivery.update({ where: { id: ids[3]! }, data: { nextAttemptAt: new Date() } });
+    expect(await dispatchEmailDelivery(ids[3]!)).toEqual({ status: "sent" });
+    expect(await dispatchEmailDelivery(ids[4]!)).toEqual({ status: "not_due" });
+
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 3, limit: 3, enforced: true, deferred: 1 });
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: "", status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.dailyUsage).toEqual({ usedToday: 3, limit: 3, enforced: true, deferred: 1 });
+  });
+
+  it("never defers sign-in or verification mail, even over the limit", async () => {
+    enforceDailyLimit(1);
+    const vendor = await createVendor();
+    const [first] = await queueConfirmations(vendor, "limit-exempt", 1);
+    expect(await dispatchEmailDelivery(first!)).toEqual({ status: "sent" });
+    const verification = await getDb().emailDelivery.create({
+      data: {
+        id: `email_b10_verification_${vendor.id}`,
+        vendorId: vendor.id,
+        sourceTemplateId: "system:form-submission-verification",
+        trigger: "form_submission_verification",
+        payloadEncryptedEnvelope: "not-a-real-envelope",
+        recipientHash: "b10-recipient-hash",
+        recipientMaskedEmail: "v***@example.test",
+        idempotencyKey: `b10-verification/${vendor.id}`,
+        nextAttemptAt: new Date(),
+      },
+    });
+    const result = await dispatchEmailDelivery(verification.id);
+    expect(result.status).not.toBe("deferred_daily_limit");
+    const row = await getDb().emailDelivery.findUniqueOrThrow({ where: { id: verification.id } });
+    expect(row.lastErrorCode).not.toBe(EMAIL_DAILY_LIMIT_DEFERRED_CODE);
+    expect(row.attemptCount).toBe(1);
+  });
+
+  it("keeps one vendor's limit from delaying or touching another vendor's mail in the same round", async () => {
+    enforceDailyLimit(2);
+    const over = await createVendor();
+    const other = await createVendor();
+    const overIds = await queueConfirmations(over, "limit-over", 4, new Date("2000-01-01T00:00:00.000Z"));
+    const otherIds = await queueConfirmations(other, "limit-other", 2, new Date("2000-01-01T00:00:10.000Z"));
+    // Usage is counted per vendor: another vendor's mail sent today does not count here.
+    const unrelated = await createVendor();
+    const [unrelatedId] = await queueConfirmations(unrelated, "limit-unrelated", 1);
+    expect(await dispatchEmailDelivery(unrelatedId!)).toEqual({ status: "sent" });
+
+    const results = await processDueEmailDeliveries({ limit: 4 });
+    const mine = results.filter((result) => [...overIds, ...otherIds].includes(result.deliveryId));
+    expect(mine.map((result) => result.status)).toEqual(["sent", "sent", "deferred_daily_limit", "not_due", "sent", "sent"]);
+
+    expect((await rowsOf(overIds)).map((row) => [row.status, row.lastErrorCode])).toEqual([
+      ["sent", null],
+      ["sent", null],
+      ["queued", EMAIL_DAILY_LIMIT_DEFERRED_CODE],
+      ["queued", EMAIL_DAILY_LIMIT_DEFERRED_CODE],
+    ]);
+    expect((await rowsOf(otherIds)).map((row) => [row.status, row.lastErrorCode])).toEqual([["sent", null], ["sent", null]]);
+    expect(sentFor(overIds)).toHaveLength(2);
+    expect(sentFor(otherIds)).toHaveLength(2);
+    await expect(loadEmailDailyUsage(getDb(), over.id)).resolves.toMatchObject({ usedToday: 2, deferred: 2 });
+    await expect(loadEmailDailyUsage(getDb(), other.id)).resolves.toMatchObject({ usedToday: 2, deferred: 0 });
+  });
+
+  it("sends the deferred mail on the next Taiwan day, under that day's limit", async () => {
+    enforceDailyLimit(2);
+    const vendor = await createVendor();
+    const ids = await queueConfirmations(vendor, "limit-resume", 5);
+    for (const id of ids) await dispatchEmailDelivery(id);
+    expect((await rowsOf(ids)).map((row) => row.status)).toEqual(["sent", "sent", "queued", "queued", "queued"]);
+    const resumeAt = taipeiDayWindow(new Date()).end;
+
+    // Still today: nothing is due yet.
+    for (const id of ids.slice(2)) expect(await dispatchEmailDelivery(id)).toEqual({ status: "not_due" });
+
+    // The next Taiwan day. Rows are dispatched directly: other test files may
+    // leave due rows that a whole-queue pass would reach first.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(resumeAt.getTime() + 60_000));
+    const nextDay = [];
+    for (const id of ids.slice(2)) nextDay.push((await dispatchEmailDelivery(id)).status);
+    expect(nextDay).toEqual(["sent", "sent", "deferred_daily_limit"]);
+    const resumed = (await rowsOf(ids)).slice(2);
+    expect(resumed.filter((row) => row.status === "sent" && row.attemptCount === 1 && row.lastErrorCode === null)).toHaveLength(2);
+    const stillDeferred = resumed.filter((row) => row.status === "queued");
+    expect(stillDeferred).toHaveLength(1);
+    expect(stillDeferred[0]).toMatchObject({
+      id: ids[4],
+      attemptCount: 0,
+      lastErrorCode: EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+      nextAttemptAt: taipeiDayWindow(new Date()).end,
+    });
+    expect(new Set(sentFor(ids)).size).toBe(4);
+    expect(sentFor(ids)).toHaveLength(4);
+  });
+
+  it("does not defer anything while enforcement is off; usage is only counted", async () => {
+    vi.stubEnv("EMAIL_DAILY_LIMIT_PER_VENDOR", "2");
+    const vendor = await createVendor();
+    const ids = await queueConfirmations(vendor, "limit-off", 4, new Date("2000-01-01T00:00:00.000Z"));
+    const results = (await processDueEmailDeliveries({ limit: 4 })).filter((result) => ids.includes(result.deliveryId));
+    expect(results.map((result) => result.status)).toEqual(["sent", "sent", "sent", "sent"]);
+    expect(sentFor(ids)).toHaveLength(4);
+    await expect(loadEmailDailyUsage(getDb(), vendor.id)).resolves.toEqual({ usedToday: 4, limit: 2, enforced: false, deferred: 0 });
+  });
+
+  it("keeps the limit exact when sends of one vendor start at the same moment", async () => {
+    enforceDailyLimit(3);
+    provider.send.mockImplementation(async (input: { idempotencyKey?: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { id: `synthetic-${input.idempotencyKey ?? "none"}` };
+    });
+    const vendor = await createVendor();
+    const ids = await queueConfirmations(vendor, "limit-parallel", 8);
+
+    // Job rounds and post-response hooks dispatching different rows at once.
+    const results = await Promise.all(ids.map((id) => dispatchEmailDelivery(id)));
+
+    expect(results.filter((result) => result.status === "sent")).toHaveLength(3);
+    expect(sentFor(ids)).toHaveLength(3);
+    const rows = await rowsOf(ids);
+    expect(rows.filter((row) => row.status === "sent")).toHaveLength(3);
+    expect(rows.filter((row) => row.status === "queued" && row.attemptCount === 0 && row.lastErrorCode === EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toHaveLength(5);
+  });
+
+  it.each([
+    ["enforced", true],
+    ["not enforced", false],
+  ])("never claims or sends one row twice when two job rounds run at once (%s)", async (_label, enforced) => {
+    if (enforced) enforceDailyLimit(3);
+    // A slow provider lets the two rounds interleave.
+    provider.send.mockImplementation(async (input: { idempotencyKey?: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { id: `synthetic-${input.idempotencyKey ?? "none"}` };
+    });
+    const vendor = await createVendor();
+    const ids = await queueConfirmations(vendor, `limit-race-${enforced}`, 6, new Date("2000-01-01T00:00:00.000Z"));
+
+    const rounds = await Promise.all([
+      processDueEmailDeliveries({ limit: 6 }),
+      processDueEmailDeliveries({ limit: 6 }),
+    ]);
+    // Both rounds really raced for the same rows: the loser of a claim backed off.
+    const lost = rounds.flat().filter((result) => ids.includes(result.deliveryId) && ["claimed_elsewhere", "not_due"].includes(result.status));
+    expect(lost.length).toBeGreaterThan(0);
+
+    const sent = sentFor(ids);
+    expect(new Set(sent).size).toBe(sent.length);
+    const rows = await rowsOf(ids);
+    expect(rows.every((row) => row.attemptCount <= 1)).toBe(true);
+    if (enforced) {
+      expect(sent).toHaveLength(3);
+      expect(rows.filter((row) => row.status === "sent")).toHaveLength(3);
+      expect(rows.filter((row) => row.status === "queued" && row.lastErrorCode === EMAIL_DAILY_LIMIT_DEFERRED_CODE)).toHaveLength(3);
+    } else {
+      expect(sent).toHaveLength(6);
+      expect(rows.every((row) => row.status === "sent")).toBe(true);
+    }
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_sent" } })).toBe(enforced ? 3 : 6);
   });
 });
