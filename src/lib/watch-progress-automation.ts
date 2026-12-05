@@ -12,7 +12,7 @@ import {
   watchProgressRulePercent,
 } from "@/lib/automation-workflow";
 import { getDb } from "@/lib/db";
-import { hasSubjectPurchasedSince, utcTimestamp } from "@/lib/delayed-step-runs";
+import { hasRegistrantPurchasedSinceRegistering, utcTimestamp } from "@/lib/delayed-step-runs";
 import { WATCH_PROGRESS_LIVE_SELECT, watchProgressLengthSeconds, watchProgressPercent } from "@/lib/live-watch-progress";
 import { captureOperationalError } from "@/lib/monitoring";
 
@@ -166,8 +166,6 @@ type Candidate = {
   trigger: WatchTrigger;
   submissionId: string;
   email: string;
-  /** The registration's creation: a purchase counts from here on (WO-B5, as for a sequence's 「買了就停」). */
-  registeredAt: Date;
   liveId: string;
   watchedSeconds: number;
   /** viewer_watch_progress only: the session length the percentage is of. */
@@ -394,7 +392,7 @@ async function scanProgress(db: Db, vendorId: string, rules: PercentRule[], now:
     "threshold" AS (
       SELECT * FROM unnest(${rules.map((rule) => rule.id)}::text[], ${rules.map((rule) => rule.percent)}::int[]) AS t("ruleId", "percent")
     )
-    SELECT p."formSubmissionId" AS "submissionId", s."email", s."createdAt" AS "registeredAt", p."liveId", p."watchedSeconds",
+    SELECT p."formSubmissionId" AS "submissionId", s."email", p."liveId", p."watchedSeconds",
            len."seconds" AS "lengthSec", p."lastCreditedAt",
            GREATEST(p."lastCreditedAt", len."endedAt") AS "dueAt", GREATEST(p."lastCreditedAt", len."endedAt") AS "orderAt",
            th."percent" AS "threshold",
@@ -435,7 +433,7 @@ async function scanProgress(db: Db, vendorId: string, rules: PercentRule[], now:
             AND l."completedAt" < ${utcTimestamp(failedRetryBefore)}
           )
       )
-    GROUP BY p."formSubmissionId", s."email", s."createdAt", p."liveId", p."watchedSeconds", len."seconds", p."lastCreditedAt", len."endedAt", th."percent"
+    GROUP BY p."formSubmissionId", s."email", p."liveId", p."watchedSeconds", len."seconds", p."lastCreditedAt", len."endedAt", th."percent"
     ORDER BY "dueAt" ASC, p."formSubmissionId" ASC, th."percent" ASC
     LIMIT ${limit}
   `);
@@ -456,7 +454,7 @@ async function scanDuration(db: Db, vendorId: string, rules: MinutesRule[], now:
     WITH "threshold" AS (
       SELECT * FROM unnest(${rules.map((rule) => rule.id)}::text[], ${rules.map((rule) => rule.minutes)}::int[]) AS t("ruleId", "minutes")
     )
-    SELECT p."formSubmissionId" AS "submissionId", s."email", s."createdAt" AS "registeredAt", p."liveId", p."watchedSeconds",
+    SELECT p."formSubmissionId" AS "submissionId", s."email", p."liveId", p."watchedSeconds",
            p."lastCreditedAt", p."lastCreditedAt" AS "dueAt",
            GREATEST(
              p."firstCreditedAt",
@@ -498,7 +496,7 @@ async function scanDuration(db: Db, vendorId: string, rules: MinutesRule[], now:
             AND l."completedAt" < ${utcTimestamp(failedRetryBefore)}
           )
       )
-    GROUP BY p."formSubmissionId", s."email", s."createdAt", p."liveId", p."watchedSeconds", p."firstCreditedAt", p."lastCreditedAt", th."minutes"
+    GROUP BY p."formSubmissionId", s."email", p."liveId", p."watchedSeconds", p."firstCreditedAt", p."lastCreditedAt", th."minutes"
     ORDER BY "orderAt" ASC, p."formSubmissionId" ASC, th."minutes" ASC
     LIMIT ${limit}
   `);
@@ -596,9 +594,9 @@ export async function runWatchProgressAutomation(options: {
       const samePersonRan = await rulesSamePersonRan(db, candidate);
       const subjectKeyHash = automationCustomerKeyHash(candidate.vendorId, candidate.email);
       // WO-B5: only read when one of the event's rules stops on a purchase
-      // (bound to this vendor and this person's key, paid since registering).
+      // (bound to this vendor and this person's key, paid since first registering for this Live).
       const hasPurchased = candidate.ruleIds.some((ruleId) => stopOnPurchaseRuleIds.has(ruleId))
-        ? await hasSubjectPurchasedSince(db, { vendorId: candidate.vendorId, subjectKeyHash, since: candidate.registeredAt })
+        ? await hasRegistrantPurchasedSinceRegistering(db, { vendorId: candidate.vendorId, formSubmissionId: candidate.submissionId, subjectKeyHash })
         : undefined;
       const results = await dispatchAutomationEvent(db, {
         vendorId: candidate.vendorId,

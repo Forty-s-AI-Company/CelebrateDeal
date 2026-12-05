@@ -89,6 +89,81 @@ describe("follow-up trio rule ids", () => {
   });
 });
 
+describe("loadFollowupTrioState", () => {
+  it("reads only the session vendor's trio rules and payment_paid rules, and reports grants, a deleted step and other payment rules", async () => {
+    const trioIds = FOLLOWUP_TRIO_KINDS.map((kind) => followupTrioRuleId("vendor-1", kind));
+    const findMany = vi.fn().mockResolvedValue([
+      { id: followupTrioRuleId("vendor-1", "watched_not_bought"), isActive: false, trigger: "viewer_watch_progress", _count: { steps: 0 } },
+      { id: followupTrioRuleId("vendor-1", "purchased"), isActive: true, trigger: "payment_paid", _count: { steps: 0 } },
+      { id: "merchant-thanks", isActive: true, trigger: "payment_paid", _count: { steps: 0 } },
+    ]);
+    const states = await loadFollowupTrioState({ automationRule: { findMany } } as never, { id: "vendor-1", betaFeatureGrants: ["automation_watch_progress"] });
+    expect(findMany).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", OR: [{ id: { in: trioIds } }, { trigger: "payment_paid" }] },
+      select: { id: true, isActive: true, trigger: true, _count: { select: { steps: true } } },
+    });
+    expect(states).toEqual([
+      { kind: "no_show", status: "not_created", available: false, missingFeatures: ["未出席追蹤"] },
+      { kind: "watched_not_bought", status: "inactive", available: false, missingFeatures: ["延遲寄送"], stepMissing: true },
+      { kind: "purchased", status: "active", available: true, missingFeatures: [], otherPaymentRules: 1 },
+    ]);
+  });
+});
+
+describe("applyFollowupTrio in one transaction", () => {
+  const actor = { actorId: "user-1", actorLabel: "owner", ipAddress: null, userAgent: null };
+
+  function fakeDb(otherPaymentRules = 0) {
+    const tx = {
+      automationRule: { createMany: vi.fn().mockResolvedValue({ count: 1 }), count: vi.fn().mockResolvedValue(otherPaymentRules), findFirst: vi.fn().mockResolvedValue(null) },
+      automationRuleStep: { create: vi.fn() },
+      auditLog: { create: vi.fn() },
+    };
+    const db = { $transaction: vi.fn((callback: (client: typeof tx) => unknown) => callback(tx)) };
+    return { db, tx };
+  }
+
+  it("writes nothing for a rule whose closed-beta grant is missing, and audits each rule it creates inside the transaction", async () => {
+    const { db, tx } = fakeDb();
+    const result = await applyFollowupTrio(db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor });
+    expect(result.outcomes).toEqual([
+      { kind: "no_show", outcome: "needs_platform" },
+      { kind: "watched_not_bought", outcome: "needs_platform" },
+      { kind: "purchased", outcome: "created" },
+    ]);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.automationRule.createMany).toHaveBeenCalledTimes(1);
+    expect(tx.automationRule.createMany.mock.calls[0][0]).toMatchObject({
+      data: [{ id: followupTrioRuleId("vendor-1", "purchased"), vendorId: "vendor-1", trigger: "payment_paid", isActive: false }],
+      skipDuplicates: true,
+    });
+    expect(tx.automationRuleStep.create).not.toHaveBeenCalled();
+    expect(tx.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      vendorId: "vendor-1", actorId: "user-1", action: "create_automation_followup_trio", targetId: followupTrioRuleId("vendor-1", "purchased"),
+    }) });
+  });
+
+  it("skips 已購買 by default when the vendor has other payment_paid rules, and creates it when asked", async () => {
+    const skipped = fakeDb(2);
+    await expect(applyFollowupTrio(skipped.db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor }))
+      .resolves.toMatchObject({ outcomes: [{ kind: "no_show" }, { kind: "watched_not_bought" }, { kind: "purchased", outcome: "skipped" }] });
+    expect(skipped.tx.automationRule.createMany).not.toHaveBeenCalled();
+    expect(skipped.tx.automationRule.count).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", trigger: "payment_paid", id: { not: followupTrioRuleId("vendor-1", "purchased") } },
+    });
+
+    const asked = fakeDb(2);
+    await expect(applyFollowupTrio(asked.db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor, purchased: "create" }))
+      .resolves.toMatchObject({ outcomes: [{ kind: "no_show" }, { kind: "watched_not_bought" }, { kind: "purchased", outcome: "created" }] });
+    expect(asked.tx.automationRule.count).not.toHaveBeenCalled();
+
+    const refused = fakeDb(0);
+    await expect(applyFollowupTrio(refused.db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor, purchased: "skip" }))
+      .resolves.toMatchObject({ outcomes: [{ kind: "no_show" }, { kind: "watched_not_bought" }, { kind: "purchased", outcome: "skipped" }] });
+    expect(refused.tx.automationRule.createMany).not.toHaveBeenCalled();
+  });
+});
+
 describe("parseFollowupTrioEmails", () => {
   it("accepts the default texts and falls back to them when nothing is sent", () => {
     expect(parseFollowupTrioEmails({})).toEqual({ ok: true, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS });
@@ -115,39 +190,3 @@ describe("parseFollowupTrioEmails", () => {
   });
 });
 
-describe("loadFollowupTrioState", () => {
-  it("reads only the session vendor's three rule ids and reports the grants each rule lacks", async () => {
-    const findMany = vi.fn().mockResolvedValue([{ id: followupTrioRuleId("vendor-1", "purchased"), isActive: true }]);
-    const states = await loadFollowupTrioState({ automationRule: { findMany } } as never, { id: "vendor-1", betaFeatureGrants: ["automation_watch_progress"] });
-    expect(findMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-1", id: { in: FOLLOWUP_TRIO_KINDS.map((kind) => followupTrioRuleId("vendor-1", kind)) } },
-      select: { id: true, isActive: true },
-    });
-    expect(states).toEqual([
-      { kind: "no_show", status: "not_created", available: false, missingFeatures: ["未出席追蹤"] },
-      { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["延遲寄送"] },
-      { kind: "purchased", status: "active", available: true, missingFeatures: [] },
-    ]);
-  });
-});
-
-describe("applyFollowupTrio without grants", () => {
-  it("writes nothing for a rule whose closed-beta grant is missing", async () => {
-    const createMany = vi.fn().mockResolvedValue({ count: 1 });
-    const stepCreate = vi.fn();
-    const tx = { automationRule: { createMany }, automationRuleStep: { create: stepCreate } };
-    const db = { automationRule: { findFirst: vi.fn() }, $transaction: vi.fn((callback: (client: typeof tx) => unknown) => callback(tx)) };
-    const result = await applyFollowupTrio(db as never, { vendor: { id: "vendor-1", betaFeatureGrants: [] }, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS });
-    expect(result.outcomes).toEqual([
-      { kind: "no_show", outcome: "needs_platform" },
-      { kind: "watched_not_bought", outcome: "needs_platform" },
-      { kind: "purchased", outcome: "created" },
-    ]);
-    expect(createMany).toHaveBeenCalledTimes(1);
-    expect(createMany.mock.calls[0][0]).toMatchObject({
-      data: [{ id: followupTrioRuleId("vendor-1", "purchased"), vendorId: "vendor-1", trigger: "payment_paid", isActive: false }],
-      skipDuplicates: true,
-    });
-    expect(stepCreate).not.toHaveBeenCalled();
-  });
-});

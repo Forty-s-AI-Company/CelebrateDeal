@@ -176,6 +176,17 @@ export function isAutomationRuleRunnableForVendor(rule: { trigger: unknown; cond
   return isAutomationTriggerAvailableForVendor(rule.trigger, vendor) && isAutomationConditionRunnableForTrigger(rule.trigger, rule.condition);
 }
 
+/**
+ * WO-B5 review m-1: a stop-on-purchase rule keeps every message in its delayed
+ * steps (its immediate action is only a tag), so without the vendor's
+ * `automation_delayed_steps` grant it would only tag and never send. Such a
+ * rule cannot be switched on then (toggleAutomationRuleAction), and
+ * /settings/automations shows why.
+ */
+export function automationRuleBlockedWithoutDelayedSteps(rule: { condition: unknown }, vendor: FeatureGateVendor | null | undefined) {
+  return automationConditionStopsOnPurchase(rule.condition) && !isFeatureEnabled(vendor, "automation_delayed_steps");
+}
+
 /** The threshold of a `viewer_watch_progress` rule's condition, or null for any other (legacy) condition. */
 export function watchProgressRulePercent(condition: unknown) {
   const parsed = AutomationConditionSchema.safeParse(condition);

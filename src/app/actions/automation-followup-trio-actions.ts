@@ -1,13 +1,22 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { auditSnapshot, writeAuditLog } from "@/lib/audit";
+import { requestAuditMeta } from "@/lib/audit";
 import { requireVendorManagerMember } from "@/lib/auth";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
-import { applyFollowupTrio, loadFollowupTrioState, parseFollowupTrioEmails, type FollowupTrioApplyOutcome } from "@/lib/automation-followup-trio";
+import {
+  applyFollowupTrio,
+  loadFollowupTrioState,
+  parseFollowupTrioEmails,
+  type FollowupTrioApplyOutcome,
+  type FollowupTrioPurchasedChoice,
+} from "@/lib/automation-followup-trio";
 import {
   FOLLOWUP_TRIO_EDITABLE_KINDS,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP,
   followupTrioEmailFieldName,
   type FollowupTrioEditableKind,
   type FollowupTrioKind,
@@ -29,11 +38,20 @@ function boundedText(formData: FormData, key: string, maximum: number) {
   return values[0].slice(0, maximum * 2 + 1);
 }
 
+/** The merchant's 已購買 choice (review m-4); anything else leaves the default (skip it when the vendor has other payment_paid rules). */
+function purchasedChoice(formData: FormData): FollowupTrioPurchasedChoice {
+  const value = formData.get(FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD);
+  if (value === FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE) return "create";
+  if (value === FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP) return "skip";
+  return undefined;
+}
+
 /**
  * WO-B5「一鍵套用追單三件套」from the live studio. Owner and admin only (the
  * same roles as /settings/automations), CSRF-checked. The request carries no
- * id: only the two edited e-mail texts; the vendor is the session's and every
- * rule is created switched off for it (src/lib/automation-followup-trio.ts).
+ * id: only the two edited e-mail texts and the 已購買 choice; the vendor is
+ * the session's and every rule is created switched off for it, all in one
+ * transaction with its audit logs (src/lib/automation-followup-trio.ts).
  * Returns the rules' state for the studio instead of redirecting, so the
  * studio keeps its unsaved draft.
  */
@@ -57,18 +75,13 @@ export async function applyFollowupTrioAction(formData: FormData): Promise<Follo
     };
   }
   const db = getDb();
-  const { outcomes, created } = await applyFollowupTrio(db, { vendor, emails: emails.emails });
-  for (const rule of created) {
-    await writeAuditLog({
-      vendorId: vendor.id,
-      actorId: user.id,
-      actorLabel: member.role,
-      action: "create_automation_followup_trio",
-      targetType: "AutomationRule",
-      targetId: rule.id,
-      after: auditSnapshot({ kind: rule.kind, ...rule.snapshot }),
-    });
-  }
-  if (created.length > 0) revalidatePath(AUTOMATIONS_PATH);
+  const meta = await requestAuditMeta();
+  const { outcomes } = await applyFollowupTrio(db, {
+    vendor,
+    emails: emails.emails,
+    purchased: purchasedChoice(formData),
+    actor: { actorId: user.id, actorLabel: member.role, ipAddress: meta.ipAddress, userAgent: meta.userAgent },
+  });
+  if (outcomes.some(({ outcome }) => outcome === "created" || outcome === "step_restored")) revalidatePath(AUTOMATIONS_PATH);
   return { status: "success", rules: await loadFollowupTrioState(db, vendor), outcomes };
 }

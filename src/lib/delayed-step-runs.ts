@@ -155,18 +155,60 @@ export async function hasSubjectPurchasedSince(
 /** `lastErrorCode` of a queued delayed-step e-mail superseded because its recipient bought (WO-B5, dispatchEmailDelivery). */
 export const AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE = "automation_recipient_purchased";
 
+type RegistrationPurchaseDatabase = Pick<Prisma.TransactionClient, "commerceOrder" | "$queryRaw">;
+
+/**
+ * When 「看過沒買」 starts counting purchases for a registration (WO-B5
+ * review M-1(a)): the earliest registration of the same Live by the same
+ * address (trim + lowercase, the key of automationCustomerKeyHash) through
+ * any form of this vendor, so a second registration from another form does
+ * not hide an order paid after the first one. A registration without a Live
+ * counts from itself. Null when the registration is not this vendor's.
+ */
+async function registrationPurchaseWindowStart(db: Pick<Prisma.TransactionClient, "$queryRaw">, vendorId: string, formSubmissionId: string) {
+  const rows = await db.$queryRaw<Array<{ since: Date | null }>>`
+    SELECT LEAST(s."createdAt", (
+      SELECT min(o."createdAt")
+      FROM "FormSubmission" o
+      JOIN "RegistrationForm" of ON of."id" = o."formId"
+      WHERE of."vendorId" = ${vendorId}
+        AND o."liveId" = s."liveId"
+        AND lower(btrim(o."email")) = lower(btrim(s."email"))
+    )) AS "since"
+    FROM "FormSubmission" s
+    JOIN "RegistrationForm" f ON f."id" = s."formId"
+    WHERE s."id" = ${formSubmissionId} AND f."vendorId" = ${vendorId}
+  `;
+  return rows[0]?.since ?? null;
+}
+
+/**
+ * WO-B5「看過沒買」, the one judgement of all three checkpoints (the watch
+ * pass, the step worker and the send): whether this registrant bought from
+ * this vendor since first registering for this Live
+ * (registrationPurchaseWindowStart, hasSubjectPurchasedSince: any product, a
+ * refunded order still counts; an order placed before registering for this
+ * Live does not, owner decision M-1(b)). Fails closed: a registration that is
+ * not this vendor's counts as bought. Every read is bound to `vendorId`.
+ */
+export async function hasRegistrantPurchasedSinceRegistering(
+  db: RegistrationPurchaseDatabase,
+  input: { vendorId: string; formSubmissionId: string; subjectKeyHash: string },
+) {
+  const since = await registrationPurchaseWindowStart(db, input.vendorId, input.formSubmissionId);
+  if (!since) return true;
+  return hasSubjectPurchasedSince(db, { vendorId: input.vendorId, subjectKeyHash: input.subjectKeyHash, since });
+}
+
 /**
  * WO-B5「看過沒買」: whether an automation run is stopped by a purchase. True
  * when it was already cancelled as `purchased`, or when its rule stops on a
- * purchase (automationConditionStopsOnPurchase) and the registrant bought from
- * this vendor since registering (hasSubjectPurchasedSince, the same purchase
- * as a sequence's 「買了就停」: any product, a refunded order still counts).
- * Fails closed: such a rule's run without a registration of this vendor or a
- * customer key cannot be shown to be "not bought" and counts as stopped.
- * Every read is bound to `vendorId`.
+ * purchase (automationConditionStopsOnPurchase) and the registrant bought
+ * (hasRegistrantPurchasedSinceRegistering). Fails closed: such a rule's run
+ * without a registration or a customer key counts as stopped.
  */
 export async function automationRunStoppedByPurchase(
-  database: Pick<Prisma.TransactionClient, "formSubmission" | "commerceOrder">,
+  database: RegistrationPurchaseDatabase,
   vendorId: string,
   ruleCondition: unknown,
   run: { formSubmissionId: string | null; subjectKeyHash: string | null; cancelReason?: string | null },
@@ -174,12 +216,7 @@ export async function automationRunStoppedByPurchase(
   if (run.cancelReason === "purchased") return true;
   if (!automationConditionStopsOnPurchase(ruleCondition)) return false;
   if (!run.formSubmissionId || !run.subjectKeyHash) return true;
-  const submission = await database.formSubmission.findFirst({
-    where: { id: run.formSubmissionId, form: { vendorId } },
-    select: { createdAt: true },
-  });
-  if (!submission) return true;
-  return hasSubjectPurchasedSince(database, { vendorId, subjectKeyHash: run.subjectKeyHash, since: submission.createdAt });
+  return hasRegistrantPurchasedSinceRegistering(database, { vendorId, formSubmissionId: run.formSubmissionId, subjectKeyHash: run.subjectKeyHash });
 }
 
 /**
@@ -1410,7 +1447,7 @@ export async function rescheduleActiveRunsForSequence(
 export async function isCurrentAutomationStepEmailDelivery(
   delivery: { trigger: string; vendorId: string; createdAt?: Date; idempotencyKey?: string },
   now: Date,
-  database: Pick<Prisma.TransactionClient, "vendor" | "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission">,
+  database: Pick<Prisma.TransactionClient, "vendor" | "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission" | "$queryRaw">,
 ) {
   if (delivery.trigger !== AUTOMATION_STEP_EMAIL_TRIGGER) return true;
   if (!delivery.createdAt || now.getTime() - delivery.createdAt.getTime() > SEQUENCE_EMAIL_SEND_STALE_MS) return false;
@@ -1463,7 +1500,7 @@ export async function isCurrentAutomationStepEmailDelivery(
  */
 export async function isAutomationStepEmailStoppedByPurchase(
   delivery: { vendorId: string; trigger: string; idempotencyKey?: string },
-  database: Pick<Prisma.TransactionClient, "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission">,
+  database: Pick<Prisma.TransactionClient, "automationExecutionLog" | "automationRule" | "delayedStepRun" | "commerceOrder" | "formSubmission" | "$queryRaw">,
 ) {
   if (delivery.trigger !== AUTOMATION_STEP_EMAIL_TRIGGER) return false;
   const key = parseAutomationStepEmailIdempotencyKey(delivery.idempotencyKey);

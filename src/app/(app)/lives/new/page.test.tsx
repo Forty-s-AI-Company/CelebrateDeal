@@ -96,14 +96,14 @@ describe("NewLivePage data minimization", () => {
     mocks.requireVendorManager.mockResolvedValue({ id: "vendor-1", timezone: "Asia/Taipei", betaFeatureGrants: ["automation_form_no_show"] });
     renderToStaticMarkup(await NewLivePage({ searchParams: Promise.resolve({}) }));
     expect(mocks.automationRuleFindMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-1", id: { in: expect.any(Array) } },
-      select: { id: true, isActive: true },
+      where: { vendorId: "vendor-1", OR: [{ id: { in: expect.any(Array) } }, { trigger: "payment_paid" }] },
+      select: { id: true, isActive: true, trigger: true, _count: { select: { steps: true } } },
     });
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({
       followupTrio: [
         { kind: "no_show", status: "not_created", available: true, missingFeatures: [] },
-        { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["觀看進度追蹤", "延遲寄送"] },
-        { kind: "purchased", status: "not_created", available: true, missingFeatures: [] },
+        { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["觀看進度追蹤", "延遲寄送"], stepMissing: false },
+        { kind: "purchased", status: "not_created", available: true, missingFeatures: [], otherPaymentRules: 0 },
       ],
     }), undefined);
   });

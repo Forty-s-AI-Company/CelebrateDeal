@@ -3,12 +3,17 @@
 import Link from "next/link";
 import { useId, useState, useTransition, type KeyboardEvent } from "react";
 import { applyFollowupTrioAction } from "@/app/actions/automation-followup-trio-actions";
+import type { FollowupTrioApplyOutcome } from "@/lib/automation-followup-trio";
 import {
   FOLLOWUP_TRIO_COPY,
   FOLLOWUP_TRIO_DEFAULT_EMAILS,
   FOLLOWUP_TRIO_EDITABLE_KINDS,
   FOLLOWUP_TRIO_NO_SHOW_DEVICE_NOTE,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD,
+  FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP,
   followupTrioEmailFieldName,
+  followupTrioPaymentRuleNote,
   type FollowupTrioEditableKind,
   type FollowupTrioEmail,
   type FollowupTrioRuleState,
@@ -34,11 +39,29 @@ const EMAIL_LABELS: Record<FollowupTrioEditableKind, { title: string; variables:
   purchased: { title: "已購買的感謝與入門信", variables: "可用變數：{{vendor_name}}（商家名稱）。" },
 };
 
-const NETWORK_ERROR = "連線中斷，規則沒有建立；請稍後再試一次。";
+const NETWORK_ERROR = "連線中斷，沒有收到結果。每次套用要嘛全部建立、要嘛都不建立；請重新整理頁面確認，再按一次也不會重複建立。";
 
 /** Enter in a one-line field must not submit the studio form around it. */
 function keepEnterInside(event: KeyboardEvent<HTMLInputElement>) {
   if (event.key === "Enter") event.preventDefault();
+}
+
+/** What one press did, from the server's outcome of each rule. */
+function applyResultMessage(outcomes: Array<{ kind: FollowupTrioRuleState["kind"]; outcome: FollowupTrioApplyOutcome }>) {
+  const count = outcomes.filter(({ outcome }) => outcome === "created").length;
+  const parts: string[] = [];
+  if (count > 0) parts.push(`已建立 ${count} 條規則，全部是停用狀態，還不會寄出任何信。請到自動化設定確認後逐條啟用。`);
+  if (outcomes.some(({ outcome }) => outcome === "step_restored")) parts.push("已補回「看過沒買」1 天後寄出的追蹤信步驟。");
+  if (outcomes.some(({ outcome }) => outcome === "skipped")) parts.push("「已購買」沒有建立：你已經有其他付款完成的規則。");
+  return parts.length > 0 ? parts.join("") : "這些規則先前已經建立，沒有重複建立。";
+}
+
+/** What a missing grant means for the rule in its current state (matches toggleAutomationRuleAction and the job). */
+function unavailableNote(rule: FollowupTrioRuleState) {
+  const missing = `需由平台開通：${rule.missingFeatures.join("、")}。`;
+  if (rule.status === "not_created") return `${missing}開通前套用不會建立這條規則，開通後再按一次「一鍵套用」即可補上。`;
+  if (rule.status === "inactive") return `${missing}開通前這條規則不能啟用。`;
+  return `${missing}開通前這條規則不會寄信。`;
 }
 
 function TrioRuleItem({ rule }: { rule: FollowupTrioRuleState }) {
@@ -53,14 +76,12 @@ function TrioRuleItem({ rule }: { rule: FollowupTrioRuleState }) {
       <p><span className="font-medium text-slate-800">何時停：</span>{copy.stop}</p>
       <p><span className="font-medium text-slate-800">信件：</span>{copy.email}</p>
       {rule.kind === "no_show" ? <p className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">{FOLLOWUP_TRIO_NO_SHOW_DEVICE_NOTE}</p> : null}
-      {!rule.available && rule.status === "not_created" ? (
-        <p className="rounded-md bg-slate-100 px-3 py-2 text-slate-700">
-          需由平台開通：{rule.missingFeatures.join("、")}。開通前套用不會建立這條規則，開通後再按一次「一鍵套用」即可補上。
+      {rule.stepMissing ? (
+        <p className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">
+          這條規則的追蹤信步驟已被刪除，目前只會貼標籤、不會寄信。{rule.available ? "再按一次「一鍵套用」會補回 1 天後寄出的追蹤信。" : ""}
         </p>
       ) : null}
-      {!rule.available && rule.status !== "not_created" ? (
-        <p className="rounded-md bg-slate-100 px-3 py-2 text-slate-700">需由平台開通：{rule.missingFeatures.join("、")}。開通前這條規則不能啟用。</p>
-      ) : null}
+      {rule.available ? null : <p className="rounded-md bg-slate-100 px-3 py-2 text-slate-700">{unavailableNote(rule)}</p>}
     </li>
   );
 }
@@ -134,7 +155,13 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
   const [invalid, setInvalid] = useState<FollowupTrioEditableKind[]>([]);
   const [message, setMessage] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [pending, startTransition] = useTransition();
-  const creatable = rules.filter((rule) => rule.status === "not_created" && rule.available);
+  const purchasedRule = rules.find((rule) => rule.kind === "purchased");
+  const otherPaymentRules = purchasedRule?.otherPaymentRules ?? 0;
+  // Review m-4: with other payment_paid rules the 已購買 rule is opt-in (both would thank the buyer).
+  const [includePurchased, setIncludePurchased] = useState(false);
+  const purchasedAsks = Boolean(purchasedRule && purchasedRule.status === "not_created" && purchasedRule.available && otherPaymentRules > 0);
+  const actionable = rules.filter((rule) => rule.available && (rule.status === "not_created" || rule.stepMissing));
+  const creatable = actionable.filter((rule) => rule.kind !== "purchased" || !purchasedAsks || includePurchased);
   const created = rules.filter((rule) => rule.status !== "not_created");
 
   function changeEmail(kind: FollowupTrioEditableKind, patch: Partial<FollowupTrioEmail>) {
@@ -149,6 +176,7 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
       data.set(followupTrioEmailFieldName(kind, "subject"), emails[kind].subject);
       data.set(followupTrioEmailFieldName(kind, "body"), emails[kind].body);
     }
+    data.set(FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD, !purchasedAsks || includePurchased ? FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE : FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP);
     setMessage(null);
     startTransition(async () => {
       try {
@@ -160,13 +188,7 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
         }
         setInvalid([]);
         setRules(result.rules);
-        const count = result.outcomes.filter((outcome) => outcome.outcome === "created").length;
-        setMessage({
-          tone: "success",
-          text: count > 0
-            ? `已建立 ${count} 條規則，全部是停用狀態，還不會寄出任何信。請到自動化設定確認後逐條啟用。`
-            : "這些規則先前已經建立，沒有重複建立。",
-        });
+        setMessage({ tone: "success", text: applyResultMessage(result.outcomes) });
       } catch {
         setMessage({ tone: "error", text: NETWORK_ERROR });
       }
@@ -178,15 +200,26 @@ export function LiveFollowupTrio({ csrfToken, initialRules }: { csrfToken: strin
       <div>
         <h3 id={titleId} className="font-semibold text-slate-950">追單三件套</h3>
         <p className="mt-1 text-sm text-slate-700">
-          一次建立三條自動追單規則：未到場、看過沒買、已購買。規則套用到你所有的直播；建立後全部是「停用」，啟用前不會寄出任何信。
+          一次建立三條自動追單規則：未到場、看過沒買、已購買。規則對整個商店生效：「未到場」與「看過沒買」套用到你所有的直播，「已購買」對你商店的所有訂單觸發。建立後全部是「停用」，啟用前不會寄出任何信。
         </p>
       </div>
       <ul className="grid gap-2">
         {rules.map((rule) => <TrioRuleItem key={rule.kind} rule={rule} />)}
       </ul>
+      {purchasedAsks ? (
+        <div data-followup-trio-purchased-choice className="grid gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <p>{followupTrioPaymentRuleNote(otherPaymentRules)}</p>
+          <label className="flex min-h-11 items-center gap-2 font-medium text-slate-900">
+            <input type="checkbox" checked={includePurchased} onChange={(event) => setIncludePurchased(event.target.checked)} className="h-5 w-5" />
+            也建立「已購買」規則
+          </label>
+        </div>
+      ) : null}
       <TrioEmailFields emails={emails} invalid={invalid} onChange={changeEmail} />
       <div className="flex flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-        {creatable.length > 0 ? (
+        {creatable.length === 0 && actionable.length > 0 ? (
+          <p className="text-sm text-slate-700">目前沒有要建立的規則；要建立「已購買」請勾選上方選項。</p>
+        ) : creatable.length > 0 ? (
           <button type="button" onClick={apply} disabled={pending} aria-busy={pending || undefined} className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60">
             {pending ? "建立中…" : "一鍵套用（建立為停用）"}
           </button>

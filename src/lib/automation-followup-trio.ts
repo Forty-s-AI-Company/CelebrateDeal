@@ -26,6 +26,8 @@ import {
   type FollowupTrioRuleState,
 } from "@/lib/automation-followup-trio-content";
 import { isFeatureEnabled, type FeatureGateVendor, type GatedFeature } from "@/lib/vendor-feature-toggles";
+import { auditSnapshot } from "@/lib/audit";
+import { rescheduleActiveRunsForAutomationRule } from "@/lib/automation-delayed-steps";
 
 /**
  * WO-B5「追單三件套」(docs/domain-workflows.md「追單三件套」): the three
@@ -36,25 +38,36 @@ import { isFeatureEnabled, type FeatureGateVendor, type GatedFeature } from "@/l
  * - 看過沒買: `viewer_watch_progress` at FOLLOWUP_TRIO_WATCH_PERCENT with
  *   `stopOnPurchase` (automationConditionStopsOnPurchase): the immediate action
  *   is only a customer tag, the e-mail is a delayed step one day later, and a
- *   purchase since registering keeps it from being tagged, stops the run and
- *   supersedes a queued e-mail.
- * - 已購買: `payment_paid` from NT$1, the merchant's thank-you text.
+ *   purchase since first registering for that Live keeps it from being
+ *   tagged, stops the run and supersedes a queued e-mail
+ *   (hasRegistrantPurchasedSinceRegistering).
+ * - 已購買: `payment_paid` from NT$1, the merchant's thank-you text. It fires
+ *   for every paid order of the vendor; when the vendor already has other
+ *   payment_paid rules it is not created unless the merchant asks for it
+ *   (review m-4).
  *
  * Every rule is created switched off (`isActive: false`) and nothing runs
  * until the merchant switches it on in /settings/automations, where switching
- * on checks the trigger's grant again. A rule whose closed-beta grants the
- * vendor does not hold is not created (`needs_platform`); the platform opens
- * them in /admin/vendor-features, never this code.
+ * on checks the trigger's grant again (and, for 看過沒買, the delayed-step
+ * grant: automationRuleBlockedWithoutDelayedSteps). A rule whose closed-beta
+ * grants the vendor does not hold is not created (`needs_platform`); the
+ * platform opens them in /admin/vendor-features, never this code.
+ *
+ * All or nothing (review m-3): one transaction writes every rule, step and
+ * audit log of a press, so a failure leaves nothing behind.
  *
  * Idempotent: each rule's id is derived from the vendor and the kind
- * (followupTrioRuleId), and it is inserted with ON CONFLICT DO NOTHING in the
- * same transaction as its step, so pressing the button twice (or in two tabs
- * at once) leaves one rule and one step. A rule the merchant deleted is
- * created again by the next apply. No id comes from the request: the vendor
- * is the session's, and every read and write is bound to it.
+ * (followupTrioRuleId) and inserted with ON CONFLICT DO NOTHING, so pressing
+ * the button twice (or in two tabs at once) leaves one rule and one step. A
+ * rule the merchant deleted is created again by the next apply, and so is the
+ * e-mail step of a 看過沒買 rule whose steps were all deleted (review m-2).
+ * No id comes from the request: the vendor is the session's, and every read
+ * and write is bound to it.
  */
 
 type Database = Pick<PrismaClient, "automationRule" | "$transaction">;
+
+const TRIO_TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 15_000 } as const;
 
 type TrioRuleDefinition = {
   trigger: AvailableAutomationTrigger;
@@ -110,22 +123,34 @@ function missingFeatures(vendor: FeatureGateVendor, kind: FollowupTrioKind) {
   return TRIO_FEATURES[kind].filter((feature) => !isFeatureEnabled(vendor, feature));
 }
 
-function stateOf(kind: FollowupTrioKind, vendor: FeatureGateVendor, stored: { isActive: boolean } | undefined): FollowupTrioRuleState {
+type StoredTrioRule = { isActive: boolean; _count: { steps: number } };
+
+function stateOf(kind: FollowupTrioKind, vendor: FeatureGateVendor, stored: StoredTrioRule | undefined, otherPaymentRules: number): FollowupTrioRuleState {
   const missing = missingFeatures(vendor, kind);
   return {
     kind,
     status: stored ? (stored.isActive ? "active" : "inactive") : "not_created",
     available: missing.length === 0,
     missingFeatures: missing.map((feature) => FOLLOWUP_TRIO_FEATURE_LABELS[feature] ?? feature),
+    ...(kind === "watched_not_bought" ? { stepMissing: Boolean(stored && stored._count.steps === 0) } : {}),
+    ...(kind === "purchased" ? { otherPaymentRules } : {}),
   };
 }
 
-/** The studio's view of the vendor's three rules. */
+/**
+ * The studio's view of the vendor's three rules: one read of this vendor's
+ * trio rules (with their step count, review m-2) and its other payment_paid
+ * rules (review m-4).
+ */
 export async function loadFollowupTrioState(db: Pick<PrismaClient, "automationRule">, vendor: FeatureGateVendor & { id: string }): Promise<FollowupTrioRuleState[]> {
   const ids = FOLLOWUP_TRIO_KINDS.map((kind) => followupTrioRuleId(vendor.id, kind));
-  const stored = await db.automationRule.findMany({ where: { vendorId: vendor.id, id: { in: ids } }, select: { id: true, isActive: true } });
+  const stored = await db.automationRule.findMany({
+    where: { vendorId: vendor.id, OR: [{ id: { in: ids } }, { trigger: "payment_paid" }] },
+    select: { id: true, isActive: true, trigger: true, _count: { select: { steps: true } } },
+  });
   const byId = new Map(stored.map((rule) => [rule.id, rule]));
-  return FOLLOWUP_TRIO_KINDS.map((kind) => stateOf(kind, vendor, byId.get(followupTrioRuleId(vendor.id, kind))));
+  const otherPaymentRules = stored.filter((rule) => rule.trigger === "payment_paid" && !ids.includes(rule.id)).length;
+  return FOLLOWUP_TRIO_KINDS.map((kind) => stateOf(kind, vendor, byId.get(followupTrioRuleId(vendor.id, kind)), otherPaymentRules));
 }
 
 /**
@@ -151,13 +176,21 @@ export function parseFollowupTrioEmails(input: Partial<Record<FollowupTrioEditab
   return invalid.length ? { ok: false as const, invalid } : { ok: true as const, emails };
 }
 
-export type FollowupTrioApplyOutcome = "created" | "exists" | "needs_platform";
+/**
+ * - `created`: the rule (and its step) was written switched off.
+ * - `step_restored`: the 看過沒買 rule existed without any step; its e-mail step was written again (review m-2).
+ * - `exists`: nothing to do.
+ * - `needs_platform`: a closed-beta grant is missing; nothing written.
+ * - `skipped`: 已購買 not created because the merchant chose so, or by default
+ *   because the vendor has other payment_paid rules (review m-4).
+ */
+export type FollowupTrioApplyOutcome = "created" | "step_restored" | "exists" | "needs_platform" | "skipped";
 
-export type FollowupTrioCreatedRule = {
-  id: string;
-  kind: FollowupTrioKind;
-  snapshot: { name: string; trigger: string; isActive: false; condition: unknown; actions: unknown; step: unknown };
-};
+/** Who pressed the button, for the audit logs written inside the apply transaction (review m-3). */
+export type FollowupTrioAuditActor = { actorId: string; actorLabel: string; ipAddress: string | null; userAgent: string | null };
+
+/** 已購買: create it, skip it, or (no choice sent) create it only when the vendor has no other payment_paid rule. */
+export type FollowupTrioPurchasedChoice = "create" | "skip" | undefined;
 
 /** The definition, parsed as the engine will parse it, or an Error: a constant that stopped parsing must never be written. */
 function validatedDefinition(kind: FollowupTrioKind, emails: Record<FollowupTrioEditableKind, FollowupTrioEmail>) {
@@ -175,67 +208,118 @@ function validatedDefinition(kind: FollowupTrioKind, emails: Record<FollowupTrio
   return definition;
 }
 
+type ApplyContext = { tx: Prisma.TransactionClient; vendorId: string; actor: FollowupTrioAuditActor };
+
+function trioAuditLog(context: ApplyContext, action: string, ruleId: string, after: unknown) {
+  return context.tx.auditLog.create({
+    data: {
+      vendorId: context.vendorId,
+      actorId: context.actor.actorId,
+      actorLabel: context.actor.actorLabel,
+      action,
+      targetType: "AutomationRule",
+      targetId: ruleId,
+      after: auditSnapshot(after),
+      ipAddress: context.actor.ipAddress,
+      userAgent: context.actor.userAgent,
+    },
+  });
+}
+
+function createTrioStep(context: ApplyContext, ruleId: string, step: NonNullable<TrioRuleDefinition["step"]>) {
+  return context.tx.automationRuleStep.create({
+    data: {
+      vendorId: context.vendorId,
+      ruleId,
+      delayMinutes: step.delayMinutes,
+      condition: { type: "always" },
+      actions: step.actions as Prisma.InputJsonArray,
+      isActive: true,
+    },
+  });
+}
+
 /**
- * Creates each missing rule the vendor's grants allow, switched off. Returns
- * every kind's outcome and the rules this call created (for the audit log).
+ * An existing trio rule: `exists`, or for 看過沒買 whose steps were all
+ * deleted, its e-mail step written again under the rule's row lock (the same
+ * lock as a step saved in /settings/automations), with its runs rescheduled.
+ */
+async function completeExistingRule(context: ApplyContext, kind: FollowupTrioKind, id: string, definition: TrioRuleDefinition): Promise<FollowupTrioApplyOutcome> {
+  const existing = definition.step
+    ? await context.tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "AutomationRule" WHERE "id" = ${id} AND "vendorId" = ${context.vendorId} FOR UPDATE
+      `
+    : await context.tx.automationRule.findMany({ where: { id, vendorId: context.vendorId }, select: { id: true } });
+  // The id is this vendor's own; a row under it that is not this vendor's would be a hash collision.
+  if (!existing[0]) throw new Error("Follow-up trio rule id is taken outside this vendor.");
+  if (!definition.step) return "exists";
+  const steps = await context.tx.automationRuleStep.count({ where: { vendorId: context.vendorId, ruleId: id } });
+  if (steps > 0) return "exists";
+  await createTrioStep(context, id, definition.step);
+  await rescheduleActiveRunsForAutomationRule(context.tx, { vendorId: context.vendorId, ruleId: id, now: new Date() });
+  await trioAuditLog(context, "restore_automation_followup_trio_step", id, { kind, step: definition.step });
+  return "step_restored";
+}
+
+async function applyTrioRule(context: ApplyContext, kind: FollowupTrioKind, definition: TrioRuleDefinition): Promise<FollowupTrioApplyOutcome> {
+  const id = followupTrioRuleId(context.vendorId, kind);
+  const text = FOLLOWUP_TRIO_RULE_TEXT[kind];
+  const { count } = await context.tx.automationRule.createMany({
+    data: [{
+      id,
+      vendorId: context.vendorId,
+      name: text.name,
+      description: text.description,
+      trigger: definition.trigger,
+      condition: definition.condition as Prisma.InputJsonValue,
+      actions: definition.actions as Prisma.InputJsonArray,
+      isActive: false,
+    }],
+    skipDuplicates: true,
+  });
+  if (count === 0) return completeExistingRule(context, kind, id, definition);
+  if (definition.step) await createTrioStep(context, id, definition.step);
+  await trioAuditLog(context, "create_automation_followup_trio", id, {
+    kind, name: text.name, trigger: definition.trigger, isActive: false, condition: definition.condition, actions: definition.actions, step: definition.step ?? null,
+  });
+  return "created";
+}
+
+/**
+ * Creates each missing rule the vendor's grants allow, switched off, in one
+ * transaction with its steps and audit logs (all or nothing, review m-3).
+ * Returns every kind's outcome.
  */
 export async function applyFollowupTrio(
   db: Database,
-  input: { vendor: FeatureGateVendor & { id: string }; emails: Record<FollowupTrioEditableKind, FollowupTrioEmail> },
+  input: {
+    vendor: FeatureGateVendor & { id: string };
+    emails: Record<FollowupTrioEditableKind, FollowupTrioEmail>;
+    purchased?: FollowupTrioPurchasedChoice;
+    actor: FollowupTrioAuditActor;
+  },
 ) {
   const vendorId = input.vendor.id;
-  const outcomes: Array<{ kind: FollowupTrioKind; outcome: FollowupTrioApplyOutcome }> = [];
-  const created: FollowupTrioCreatedRule[] = [];
-  for (const kind of FOLLOWUP_TRIO_KINDS) {
-    if (missingFeatures(input.vendor, kind).length > 0) {
-      outcomes.push({ kind, outcome: "needs_platform" });
-      continue;
-    }
-    const definition = validatedDefinition(kind, input.emails);
-    const id = followupTrioRuleId(vendorId, kind);
-    const text = FOLLOWUP_TRIO_RULE_TEXT[kind];
-    const inserted = await db.$transaction(async (tx) => {
-      const { count } = await tx.automationRule.createMany({
-        data: [{
-          id,
-          vendorId,
-          name: text.name,
-          description: text.description,
-          trigger: definition.trigger,
-          condition: definition.condition as Prisma.InputJsonValue,
-          actions: definition.actions as Prisma.InputJsonArray,
-          isActive: false,
-        }],
-        skipDuplicates: true,
-      });
-      if (count === 0) return false;
-      if (definition.step) {
-        await tx.automationRuleStep.create({
-          data: {
-            vendorId,
-            ruleId: id,
-            delayMinutes: definition.step.delayMinutes,
-            condition: { type: "always" },
-            actions: definition.step.actions as Prisma.InputJsonArray,
-            isActive: true,
-          },
-        });
+  const definitions = new Map(FOLLOWUP_TRIO_KINDS
+    .filter((kind) => missingFeatures(input.vendor, kind).length === 0)
+    .map((kind) => [kind, validatedDefinition(kind, input.emails)]));
+  const outcomes = await db.$transaction(async (tx) => {
+    const context: ApplyContext = { tx, vendorId, actor: input.actor };
+    const skipPurchased = input.purchased === "skip" || (input.purchased === undefined && await tx.automationRule.count({
+      where: { vendorId, trigger: "payment_paid", id: { not: followupTrioRuleId(vendorId, "purchased") } },
+    }) > 0);
+    const result: Array<{ kind: FollowupTrioKind; outcome: FollowupTrioApplyOutcome }> = [];
+    for (const kind of FOLLOWUP_TRIO_KINDS) {
+      const definition = definitions.get(kind);
+      if (!definition) result.push({ kind, outcome: "needs_platform" });
+      else if (kind === "purchased" && skipPurchased) {
+        const existing = await tx.automationRule.findFirst({ where: { id: followupTrioRuleId(vendorId, kind), vendorId }, select: { id: true } });
+        result.push({ kind, outcome: existing ? "exists" : "skipped" });
       }
-      return true;
-    });
-    if (!inserted) {
-      // The id is this vendor's own; a row under it that is not this vendor's would be a hash collision.
-      const existing = await db.automationRule.findFirst({ where: { id, vendorId }, select: { id: true } });
-      if (!existing) throw new Error("Follow-up trio rule id is taken outside this vendor.");
-      outcomes.push({ kind, outcome: "exists" });
-      continue;
+      else result.push({ kind, outcome: await applyTrioRule(context, kind, definition) });
     }
-    outcomes.push({ kind, outcome: "created" });
-    created.push({
-      id,
-      kind,
-      snapshot: { name: text.name, trigger: definition.trigger, isActive: false, condition: definition.condition, actions: definition.actions, step: definition.step ?? null },
-    });
-  }
-  return { outcomes, created };
+    return result;
+  }, TRIO_TRANSACTION_OPTIONS);
+  return { outcomes };
 }
+

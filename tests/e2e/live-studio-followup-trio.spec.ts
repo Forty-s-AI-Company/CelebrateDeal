@@ -70,7 +70,7 @@ test("the studio's 通知 step applies the three follow-up rules switched off, o
     await purchased.getByRole("button", { name: "啟用", exact: true }).click();
     await page.waitForURL(/updated=toggled/u);
     await expect(page.getByRole("article", { name: "追單三件套：已購買" })).toContainText("啟用中");
-    await expect(page.getByRole("article", { name: "追單三件套：看過沒買" })).toContainText("報名後尚未購買（購買即停止，退款不恢復）");
+    await expect(page.getByRole("article", { name: "追單三件套：看過沒買" })).toContainText("報名這場直播後尚未在你的商店購買（購買即停止，退款不恢復）");
     await expect(db.automationRule.count({ where: { vendorId: fixture.vendor.id } })).resolves.toBe(3);
   } finally {
     await deleteLiveStudioFixture(db, fixture);

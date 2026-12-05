@@ -282,13 +282,15 @@
 - **三條規則**（預設值是程式常數，沒有 migration）：
   - **未到場**：`form_no_show`，條件 `always`，立即寄平台內建回放信 `webinar_replay`（場次結束約 30 分鐘後，由「報名後未出席直播」的 job 判斷；直播沒開回放時不寄）。內容不能改。需要 `automation_form_no_show`。
   - **看過沒買**：`viewer_watch_progress`，條件 `{ type: "watch_percent_gte", percent: 50, stopOnPurchase: true }`；立即動作只有貼標籤「看過直播」，一個延遲步驟 1440 分鐘（1 天）後寄 `generic_message` 追蹤信。需要 `automation_watch_progress` 與 `automation_delayed_steps`。
-  - **已購買**：`payment_paid`，條件 `order_amount_gte` 100 分（NT$1），立即寄 `generic_message` 感謝與入門信。不需要封測授權。
-- **一律建立為停用**：三條都是 `isActive: false`，商家到 `/settings/automations` 逐條啟用；啟用時照既有規則再查一次授權（`trigger_unavailable`）。`payment_paid` 規則停用期間付款的訂單不會補寄（owner 2026-11-14 決定）。
+  - **已購買**：`payment_paid`，條件 `order_amount_gte` 100 分（NT$1），立即寄 `generic_message` 感謝與入門信。不需要封測授權。這條對商家**所有訂單**觸發（不只直播的商品），精靈畫面寫明。
+- **一律建立為停用**：三條都是 `isActive: false`，商家到 `/settings/automations` 逐條啟用；啟用時照既有規則再查一次授權（`trigger_unavailable`）。有 `stopOnPurchase` 的規則另外要有 `automation_delayed_steps`（`automationRuleBlockedWithoutDelayedSteps`）：沒有時設定頁不顯示「啟用」並說明原因，直接送出也會被擋（`delayed_steps_unavailable`），因為追蹤信放在延遲步驟裡，沒有授權只會貼標籤、不會寄信。已啟用的規則在授權收回後照舊只貼標籤。`payment_paid` 規則停用期間付款的訂單不會補寄（owner 2026-11-14 決定）。
 - **封測授權**：精靈不會開通任何授權。商家缺授權的規則顯示「需由平台開通：…」，套用時不建立（`needs_platform`），其他規則照建；平台開通後再按一次就補上。全部規則都不能建立時不顯示按鈕。
-- **冪等**：規則 id 由商家與種類決定（`followupTrioRuleId`：`aft_` + sha256 前 32 字元），在同一個交易內以 `createMany … skipDuplicates`（`ON CONFLICT DO NOTHING`）寫入規則，寫入成功才建延遲步驟。所以連按兩次、兩個分頁同時按，都只有一條規則、一個步驟；商家刪掉的規則下次套用會重建。
-- **租戶邊界**：請求只帶兩封信的主旨與內容，不帶任何 id；商家是 session 的，所有讀寫都綁 `vendorId`。owner 與 admin 可用（`requireVendorManagerMember`，與 `/settings/automations` 相同），驗 CSRF，每條新建規則寫一筆 `create_automation_followup_trio` AuditLog。
+- **全有全無與冪等**：三條規則在**同一個交易**裡建立（`applyFollowupTrio`），稽核紀錄也在交易內寫；任何一步失敗整次都不建立。規則 id 由商家與種類決定（`followupTrioRuleId`：`aft_` + sha256 前 32 字元），以 `createMany … skipDuplicates`（`ON CONFLICT DO NOTHING`）寫入，寫入成功才建延遲步驟。所以連按兩次、兩個分頁同時按，都只有一條規則、一個步驟；商家刪掉的規則下次套用會重建。每條規則回報一個結果：`created`、`step_restored`、`exists`、`needs_platform`、`skipped`，畫面照實際結果顯示。
+- **補回延遲步驟**：「看過沒買」規則還在、但延遲步驟被商家刪光時，精靈顯示「只會貼標籤、不會寄信」，再按一次一鍵套用會在鎖住該規則（`FOR UPDATE`）後補回 1 天後的追蹤信步驟、重排進行中的進度，並寫 `restore_automation_followup_trio_step` AuditLog。已有步驟時不動。
+- **已有付款完成規則**：商家已有其他 `payment_paid` 規則時，精靈提示兩條都啟用可能寄兩封感謝信，預設不建立「已購買」（結果 `skipped`），商家勾選「也建立「已購買」規則」才建立（表單欄位 `purchased_choice`：`create`／`skip`；沒送時伺服器依同一個判斷預設略過）。
+- **租戶邊界**：請求只帶兩封信的主旨與內容，不帶任何 id；商家是 session 的，所有讀寫都綁 `vendorId`。owner 與 admin 可用（`requireVendorManagerMember`，與 `/settings/automations` 相同），驗 CSRF，每條新建規則在同一個交易內寫一筆 `create_automation_followup_trio` AuditLog。
 - **信件內容**：套用前可在精靈修改「看過沒買」與「已購買」的主旨與內容，伺服器照 `generic_message` 規則驗證（不能有連結或網址、主旨一行、只能用該觸發條件提供的變數：看過沒買是 `{{name}}`、`{{live_title}}`、`{{vendor_name}}`，已購買只有 `{{vendor_name}}`）；不符時整次不建立並標出哪一封。這些欄位沒有 `name`、change 事件在區塊內停止，不進直播草稿也不隨直播送出。
-- **買了就停（`stopOnPurchase`）**：只有 `watch_percent_gte` 與 `watch_minutes_gte` 接受 `stopOnPurchase: true`（`automationConditionStopsOnPurchase`）。「購買」與 Email 序列的「買了就停」相同（`hasSubjectPurchasedSince`）：本商家、同一個客戶鍵（`automationCustomerKeyHash`）、非測試單、狀態 `paid`／`partially_refunded`／`refunded`、付款時間不早於報名時間；任何商品都算，退款不恢復（owner 2026-11-17 決定）。三個檢查點：
+- **買了就停（`stopOnPurchase`）**：只有 `watch_percent_gte` 與 `watch_minutes_gte` 接受 `stopOnPurchase: true`（`automationConditionStopsOnPurchase`）。「購買」與 Email 序列的「買了就停」相同（`hasSubjectPurchasedSince`）：本商家、同一個客戶鍵（`automationCustomerKeyHash`）、非測試單、狀態 `paid`／`partially_refunded`／`refunded`、付款時間不早於報名時間；任何商品都算，退款不恢復（owner 2026-11-17 決定）。**起算點是同一場直播、同一 Email（去空白、不分大小寫）最早的那筆報名**（`hasRegistrantPurchasedSinceRegistering`）：用兩個表單報名同一場時，第一次報名後的購買就會停止。報名這場直播之前的購買不算：以前買過的老客戶，這次看過但沒買，照樣收到追蹤信（owner 2026-12 決定，信追的是「這一場直播的報名之後有沒有買」），精靈與預設說明寫明。找不到報名時視為已購買（fail closed）。三個檢查點共用這個判斷：
   1. **觸發時**（`runWatchProgressAutomation`）：候選事件的規則有 `stopOnPurchase` 時才查購買，事件帶 `hasPurchased`；條件要求 `hasPurchased === false`，查不到（`undefined`）時不成立（fail closed）。只因購買而不成立的事件記一筆 `skipped` 執行紀錄，所以不會被重新撈起，也不貼標籤、不建延遲步驟進度。
   2. **步驟到點時**（`processClaimedAutomationRun`）：`automationRunStoppedByPurchase` 為真就停止進度（`cancelled / purchased`），不寄信。進度缺報名或客戶鍵、報名已不屬於本商家時同樣停止。
   3. **寄送前**（`dispatchEmailDelivery`）：已排隊的延遲步驟信再查一次，收件者已購買就改 `superseded`、`lastErrorCode: automation_recipient_purchased`（寄送營運台顯示說明）。

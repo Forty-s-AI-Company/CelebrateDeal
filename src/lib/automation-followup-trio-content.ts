@@ -65,11 +65,11 @@ export const FOLLOWUP_TRIO_RULE_TEXT: Record<FollowupTrioKind, { name: string; d
   },
   watched_not_bought: {
     name: "追單三件套：看過沒買",
-    description: `觀看進度達 ${FOLLOWUP_TRIO_WATCH_PERCENT}% 且報名後尚未購買的人，貼上「${FOLLOWUP_TRIO_WATCHED_TAG}」標籤，1 天後寄追蹤信；報名後在你這裡買了任何商品就停止，退款也不會恢復。`,
+    description: `觀看進度達 ${FOLLOWUP_TRIO_WATCH_PERCENT}% 且報名這場直播後尚未在你的商店購買的人，貼上「${FOLLOWUP_TRIO_WATCHED_TAG}」標籤，1 天後寄追蹤信。報名這場直播後在你的商店買過任何商品的人不會收到（同一場直播從第一次報名算起，以報名與結帳的同一個 Email 判斷），退款也不會恢復；報名這場直播之前的購買不算。`,
   },
   purchased: {
     name: "追單三件套：已購買",
-    description: "訂單付款完成後，寄送感謝與入門信給買家。",
+    description: "你的商店任何一筆訂單（不只直播的商品）付款完成後，寄送感謝與入門信給買家。",
   },
 };
 
@@ -84,12 +84,12 @@ export const FOLLOWUP_TRIO_COPY: Record<FollowupTrioKind, { title: string; when:
   watched_not_bought: {
     title: "看過沒買",
     when: `觀看進度達 ${FOLLOWUP_TRIO_WATCH_PERCENT}% 時先貼上「${FOLLOWUP_TRIO_WATCHED_TAG}」標籤，1 天後寄出追蹤信。真人直播在結束後才判斷進度。`,
-    stop: "報名後在你這裡買了任何商品就不寄，之後的信也停止；退款不會恢復。",
-    email: "下方的追蹤信內容可以修改。",
+    stop: "報名這場直播後在你的商店買過任何商品的人不會收到，之後的信也停止；退款不會恢復。同一場直播用不同表單報名時從第一次報名算起，以報名與結帳的同一個 Email 判斷。",
+    email: "下方的追蹤信內容可以修改。報名這場直播之前就買過的老客戶，這次看過但沒有再買，仍會收到這封信。",
   },
   purchased: {
     title: "已購買",
-    when: "訂單付款完成後立即寄出。",
+    when: "你的商店所有訂單付款完成後立即寄出：不只直播的商品，全商店每一筆訂單都會觸發。",
     stop: "規則停用期間付款的訂單不會補寄。",
     email: "下方的感謝與入門信內容可以修改。",
   },
@@ -115,7 +115,21 @@ export type FollowupTrioRuleState = {
   available: boolean;
   /** Labels of the grants still missing (FOLLOWUP_TRIO_FEATURE_LABELS). */
   missingFeatures: string[];
+  /** 看過沒買 only: the rule exists but its e-mail step was deleted; applying again restores it (review m-2). */
+  stepMissing?: boolean;
+  /** 已購買 only: the vendor's other payment_paid rules, which may also thank the buyer (review m-4). */
+  otherPaymentRules?: number;
 };
+
+/** The apply request's choice for the 已購買 rule (review m-4): its field, and the value that creates it. */
+export const FOLLOWUP_TRIO_PURCHASED_CHOICE_FIELD = "purchased_choice";
+export const FOLLOWUP_TRIO_PURCHASED_CHOICE_CREATE = "create";
+export const FOLLOWUP_TRIO_PURCHASED_CHOICE_SKIP = "skip";
+
+/** Shown with the 已購買 rule when the vendor already has payment_paid rules (review m-4). */
+export function followupTrioPaymentRuleNote(count: number) {
+  return `你已經有 ${count} 條「付款完成」的自動化規則。兩條都啟用時，買家可能收到兩封感謝信，所以預設不建立這一條；需要時請勾選下方選項。`;
+}
 
 /** Field names of the edited texts in the apply request. */
 export function followupTrioEmailFieldName(kind: FollowupTrioEditableKind, part: keyof FollowupTrioEmail) {

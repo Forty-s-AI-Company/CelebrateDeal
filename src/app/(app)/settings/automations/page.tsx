@@ -26,6 +26,7 @@ import {
   WATCH_PROGRESS_PERCENT_OPTIONS,
   automationEmailTemplateAdvice,
   automationExecutionNotes,
+  automationRuleBlockedWithoutDelayedSteps,
   automationTriggerNeedsThreshold,
   automationTriggerSupportsDelayedSteps,
   isAutomationRuleRunnableForVendor,
@@ -85,8 +86,10 @@ function DryRunWatchField({ trigger }: { trigger: string }) {
   if (trigger === "webinar_attended_duration_gte") return <Field label="模擬累計觀看（分鐘）" name="watchMinutes" type="number" min={0} defaultValue={30} />;
   return <Field label="模擬觀看（秒）" name="watchSeconds" type="number" min={0} defaultValue={1800} />;
 }
-function notRunnableNote(rule: { trigger: string }, available: boolean) {
+const STOP_ON_PURCHASE_STEPS_NOTE = "這條規則的追蹤信放在延遲步驟裡，「延遲寄送」目前是封測功能，尚未對你的商家開放：規則不會寄信，所以不能啟用（已啟用的只會貼標籤）。等平台開通後再啟用。";
+function notRunnableNote(rule: { trigger: string }, available: boolean, stepsBlocked = false) {
   if (!available) return NOT_GRANTED_NOTES[rule.trigger] ?? UNAVAILABLE_TRIGGER_NOTE;
+  if (stepsBlocked) return STOP_ON_PURCHASE_STEPS_NOTE;
   return rule.trigger === "webinar_attended_duration_gte" ? WATCH_DURATION_LEGACY_CONDITION_NOTE : WATCH_PROGRESS_LEGACY_CONDITION_NOTE;
 }
 const ACTIONS: Record<string, string> = { line_push: "LINE 推播", send_email_notification: "Email 通知", add_customer_tag: "客戶打標", issue_repurchase_voucher: "派發回購券" };
@@ -109,6 +112,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   step_busy: "規則正在被其他人修改或執行，請稍後再試。",
   toggle_busy: "規則正在被其他人修改或執行，請稍後再試。",
   condition_unsupported: "這條規則的條件是舊格式，不會執行，不能重新啟用。請刪除後重新建立。",
+  delayed_steps_unavailable: "這條規則的追蹤信放在延遲步驟裡，「延遲寄送」尚未對你的商家開放，啟用後只會貼標籤、不會寄信，所以不能啟用。請等平台開通後再啟用。",
   [LINE_PUSH_OWNER_ONLY]: "LINE 推播與派券的 LINE 通知僅限擁有者設定。會發 LINE 訊息的規則，管理員只能停用、刪除規則或刪除步驟。",
 };
 /**
@@ -180,7 +184,7 @@ function conditionLabel(value: unknown) {
   if (condition.type === "always") return "事件發生時";
   if (condition.type === "order_amount_gte") return `訂單滿 ${formatTwd(Number(condition.amountCents ?? 0))}`;
   // WO-B5: a watch rule that stops on a purchase (the follow-up trio's 「看過沒買」).
-  const notBought = condition.stopOnPurchase === true ? "，且報名後尚未購買（購買即停止，退款不恢復）" : "";
+  const notBought = condition.stopOnPurchase === true ? "，且報名這場直播後尚未在你的商店購買（購買即停止，退款不恢復）" : "";
   if (condition.type === "watch_percent_gte") return `觀看進度達 ${condition.percent ?? "?"}%${notBought}`;
   if (condition.type === "watch_minutes_gte") return `累計觀看滿 ${condition.minutes ?? "?"} 分鐘${notBought}`;
   if (condition.type === "watch_seconds_gte_and_not_purchased") return `觀看滿 ${condition.seconds} 秒且尚未購買`;
@@ -387,7 +391,9 @@ export default async function AutomationSettingsPage({ searchParams }: { searchP
     <Card className="mb-6"><h2 className="mb-4 text-lg font-semibold text-slate-950">規則</h2><div className="grid gap-4">{rules.length ? rules.map((rule) => {
       const available = isAutomationTriggerAvailableForVendor(rule.trigger, vendor);
       // Q-11: an available viewer_watch_progress or webinar_attended_duration_gte rule with the old watch-seconds condition still never runs.
-      const runnable = available && isAutomationRuleRunnableForVendor(rule, vendor);
+      // WO-B5 review m-1: a stop-on-purchase rule without the delayed-step grant would only tag.
+      const stepsBlocked = automationRuleBlockedWithoutDelayedSteps(rule, vendor);
+      const runnable = available && isAutomationRuleRunnableForVendor(rule, vendor) && !stepsBlocked;
       const hasHistory = rule._count.executionLogs > 0;
       // A rule that sends LINE (a custom LINE push or a voucher's LINE
       // notification, immediate or any step) is read-only for a non-owner
@@ -398,7 +404,7 @@ export default async function AutomationSettingsPage({ searchParams }: { searchP
       return <article key={rule.id} aria-label={rule.name} className="grid gap-3 rounded-xl border border-border p-4">
         <div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="font-semibold text-slate-900">{rule.name}</h3><p className="text-xs text-slate-500">{rule.createdAt.toLocaleString("zh-TW")}</p></div><div className="flex flex-wrap gap-2">{runnable ? null : <Badge tone="gray">目前不會執行</Badge>}{linePushOwnerOnly ? <Badge tone="gray">僅限擁有者修改</Badge> : null}<Badge tone={rule.isActive ? "green" : "gray"}>{rule.isActive ? "啟用中" : "已停用"}</Badge></div></div>
         <div className="flex flex-wrap items-center gap-2 text-sm"><span className="rounded-md bg-slate-100 px-3 py-2">觸發：{triggerLabel(rule.trigger)}</span><span>→</span><span className="rounded-md bg-amber-50 px-3 py-2">條件：{conditionLabel(rule.condition)}</span><span>→</span><span className="rounded-md bg-emerald-50 px-3 py-2">立即執行：{actionLabels(rule.actions).join(" + ")}</span></div>
-        {runnable ? null : <p className="rounded-md border border-border bg-slate-50 px-3 py-2 text-sm text-slate-700">{notRunnableNote(rule, available)}</p>}
+        {runnable ? null : <p className="rounded-md border border-border bg-slate-50 px-3 py-2 text-sm text-slate-700">{notRunnableNote(rule, available, stepsBlocked)}</p>}
         {runnable ? emailTemplateNotes(rule).map((note) => <p key={note} className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">{note}</p>) : null}
         {rule.trigger === "form_no_show" ? <p className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">{FORM_NO_SHOW_DETECTION_NOTE}</p> : null}
         {runnable && WATCH_DETECTION_NOTES[rule.trigger] ? <p className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">{WATCH_DETECTION_NOTES[rule.trigger]}</p> : null}

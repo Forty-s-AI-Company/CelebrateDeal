@@ -111,18 +111,41 @@ function live(t: Tenant) {
   });
 }
 
-function registrant(t: Tenant, liveId: string) {
+function registrant(t: Tenant, liveId: string, options: { formId?: string; email?: string; createdAt?: Date } = {}) {
+  const createdAt = options.createdAt ?? ago(6 * HOUR);
   return db.formSubmission.create({
     data: {
-      formId: t.form.id,
+      formId: options.formId ?? t.form.id,
       liveId,
       name: "王小明",
-      email: `lead-${randomUUID().slice(0, 8)}@example.test`,
+      email: options.email ?? `lead-${randomUUID().slice(0, 8)}@example.test`,
       verificationStatus: "VERIFIED",
-      verifiedAt: ago(5 * HOUR),
-      createdAt: ago(6 * HOUR),
+      verifiedAt: new Date(createdAt.getTime() + HOUR / 2),
+      createdAt,
     },
   });
+}
+
+/** A second registration form of the tenant (a funnel page's form next to the site's own). */
+function secondForm(t: Tenant) {
+  return db.registrationForm.create({
+    data: { vendorId: t.vendor.id, name: "漏斗報名表", slug: `trio-form-b-${randomUUID().slice(0, 12)}`, headline: "報名", fields: [{ key: "email", label: "Email", type: "email", required: true }] },
+  });
+}
+
+/**
+ * Review M-1(a): the same address registered for the same Live through form
+ * A (6 h ago) and, later, form B (2 h ago); B is the registration that
+ * watched half.
+ */
+async function registeredTwice(t: Tenant) {
+  const session = await live(t);
+  const formB = await secondForm(t);
+  const email = `twice-${randomUUID().slice(0, 8)}@example.test`;
+  const first = await registrant(t, session.id, { email, createdAt: ago(6 * HOUR) });
+  const second = await registrant(t, session.id, { formId: formB.id, email, createdAt: ago(2 * HOUR) });
+  await watchedHalf(t, session.id, second.id);
+  return { first, second, email };
 }
 
 function watchedHalf(t: Tenant, liveId: string, formSubmissionId: string) {
@@ -181,7 +204,11 @@ describe("一鍵套用追單三件套 (WO-B5)", () => {
     const result = await applyFollowupTrioAction(form());
     expect(result).toEqual({
       status: "success",
-      rules: FOLLOWUP_TRIO_KINDS.map((kind) => ({ kind, status: "inactive", available: true, missingFeatures: [] })),
+      rules: [
+        { kind: "no_show", status: "inactive", available: true, missingFeatures: [] },
+        { kind: "watched_not_bought", status: "inactive", available: true, missingFeatures: [], stepMissing: false },
+        { kind: "purchased", status: "inactive", available: true, missingFeatures: [], otherPaymentRules: 0 },
+      ],
       outcomes: FOLLOWUP_TRIO_KINDS.map((kind) => ({ kind, outcome: "created" })),
     });
 
@@ -228,8 +255,10 @@ describe("一鍵套用追單三件套 (WO-B5)", () => {
 
     // Two tabs at once on a fresh vendor.
     const other = await tenant();
-    const results = await Promise.all([0, 1].map(() => applyFollowupTrio(db, { vendor: other.vendor, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS })));
-    expect(results.flatMap((result) => result.created).map((rule) => rule.kind).sort()).toEqual([...FOLLOWUP_TRIO_KINDS].sort());
+    const actor = { actorId: "owner-other", actorLabel: "owner", ipAddress: null, userAgent: null };
+    const results = await Promise.all([0, 1].map(() => applyFollowupTrio(db, { vendor: other.vendor, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor })));
+    expect(results.flatMap((result) => result.outcomes).filter(({ outcome }) => outcome === "created").map(({ kind }) => kind).sort()).toEqual([...FOLLOWUP_TRIO_KINDS].sort());
+    await expect(db.auditLog.count({ where: { vendorId: other.vendor.id, action: "create_automation_followup_trio" } })).resolves.toBe(3);
     await expect(db.automationRule.count({ where: { vendorId: other.vendor.id } })).resolves.toBe(3);
     await expect(db.automationRuleStep.count({ where: { vendorId: other.vendor.id } })).resolves.toBe(1);
 
@@ -252,8 +281,8 @@ describe("一鍵套用追單三件套 (WO-B5)", () => {
       status: "success",
       rules: [
         { kind: "no_show", status: "not_created", available: false, missingFeatures: ["未出席追蹤"] },
-        { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["觀看進度追蹤", "延遲寄送"] },
-        { kind: "purchased", status: "inactive", available: true, missingFeatures: [] },
+        { kind: "watched_not_bought", status: "not_created", available: false, missingFeatures: ["觀看進度追蹤", "延遲寄送"], stepMissing: false },
+        { kind: "purchased", status: "inactive", available: true, missingFeatures: [], otherPaymentRules: 0 },
       ],
       outcomes: [
         { kind: "no_show", outcome: "needs_platform" },
@@ -282,6 +311,81 @@ describe("一鍵套用追單三件套 (WO-B5)", () => {
     await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "watched_not_bought") }))).rejects.toThrow("error=trigger_unavailable");
     await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "purchased") }))).rejects.toThrow("updated=toggled");
     await expect(db.automationRule.findMany({ where: { vendorId: t.vendor.id, isActive: true }, select: { id: true } })).resolves.toEqual([{ id: ruleId(t, "purchased") }]);
+  });
+
+  it("review m-1: refuses to switch on 看過沒買 once only the delayed-step grant was closed (it would only tag)", async () => {
+    const t = await tenant();
+    actAs(t);
+    await applyFollowupTrioAction(form());
+    actAs(t, ["automation_form_no_show", "automation_watch_progress"]);
+    await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "watched_not_bought") }))).rejects.toThrow("error=delayed_steps_unavailable");
+    await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "no_show") }))).rejects.toThrow("updated=toggled");
+    await expect(db.automationRule.findUniqueOrThrow({ where: { id: ruleId(t, "watched_not_bought") } })).resolves.toMatchObject({ isActive: false });
+    // Switching it off always works.
+    actAs(t);
+    await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "watched_not_bought") }))).rejects.toThrow("updated=toggled");
+    actAs(t, ["automation_form_no_show", "automation_watch_progress"]);
+    await expect(toggleAutomationRuleAction(form({ ruleId: ruleId(t, "watched_not_bought") }))).rejects.toThrow("updated=toggled");
+    await expect(db.automationRule.findUniqueOrThrow({ where: { id: ruleId(t, "watched_not_bought") } })).resolves.toMatchObject({ isActive: false });
+  });
+
+  it("review m-2: a press restores the e-mail step of a 看過沒買 rule whose steps were all deleted, once", async () => {
+    const t = await tenant();
+    actAs(t);
+    await applyFollowupTrioAction(form());
+    await db.automationRuleStep.deleteMany({ where: { vendorId: t.vendor.id, ruleId: ruleId(t, "watched_not_bought") } });
+    const before = await applyFollowupTrioAction(form());
+    expect(before).toMatchObject({ status: "success", outcomes: [
+      { kind: "no_show", outcome: "exists" },
+      { kind: "watched_not_bought", outcome: "step_restored" },
+      { kind: "purchased", outcome: "exists" },
+    ] });
+    if (before.status !== "success") throw new Error("unreachable");
+    expect(before.rules.find((rule) => rule.kind === "watched_not_bought")).toMatchObject({ status: "inactive", stepMissing: false });
+    await expect(db.automationRuleStep.findMany({ where: { vendorId: t.vendor.id, ruleId: ruleId(t, "watched_not_bought") }, select: { delayMinutes: true, isActive: true, actions: true } })).resolves.toEqual([
+      { delayMinutes: 1_440, isActive: true, actions: [{ type: "send_email_notification", template: "generic_message", ...FOLLOWUP_TRIO_DEFAULT_EMAILS.watched_not_bought }] },
+    ]);
+    await expect(db.auditLog.count({ where: { vendorId: t.vendor.id, action: "restore_automation_followup_trio_step" } })).resolves.toBe(1);
+    await expect(applyFollowupTrioAction(form())).resolves.toMatchObject({ outcomes: [{ outcome: "exists" }, { outcome: "exists" }, { outcome: "exists" }] });
+    await expect(db.automationRuleStep.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(1);
+  });
+
+  it("review m-3: one failure leaves no rule, step or audit log of the press", async () => {
+    const t = await tenant();
+    const failingDb = {
+      automationRule: db.automationRule,
+      $transaction: ((callback: (tx: unknown) => Promise<unknown>, options?: unknown) => db.$transaction(async (tx) => callback(new Proxy(tx, {
+        get(target, property, receiver) {
+          if (property !== "automationRuleStep") return Reflect.get(target, property, receiver);
+          return { create: async () => { throw new Error("synthetic step failure"); } };
+        },
+      })), options as never)) as typeof db.$transaction,
+    };
+    const actor = { actorId: "owner", actorLabel: "owner", ipAddress: null, userAgent: null };
+    await expect(applyFollowupTrio(failingDb, { vendor: t.vendor, emails: FOLLOWUP_TRIO_DEFAULT_EMAILS, actor })).rejects.toThrow("synthetic step failure");
+    await expect(db.automationRule.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
+    await expect(db.auditLog.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
+  });
+
+  it("review m-4: skips 已購買 by default when the vendor already has a payment_paid rule, and creates it when the merchant asks", async () => {
+    const t = await tenant();
+    await db.automationRule.create({
+      data: { vendorId: t.vendor.id, name: "商家自己的感謝信", trigger: "payment_paid", condition: { type: "order_amount_gte", amountCents: 100 }, actions: [{ type: "add_customer_tag", tag: "買家" }], isActive: true },
+    });
+    actAs(t);
+    const first = await applyFollowupTrioAction(form());
+    expect(first).toMatchObject({ status: "success", outcomes: [
+      { kind: "no_show", outcome: "created" },
+      { kind: "watched_not_bought", outcome: "created" },
+      { kind: "purchased", outcome: "skipped" },
+    ] });
+    if (first.status !== "success") throw new Error("unreachable");
+    expect(first.rules.find((rule) => rule.kind === "purchased")).toMatchObject({ status: "not_created", otherPaymentRules: 1 });
+    await expect(db.automationRule.findUnique({ where: { id: ruleId(t, "purchased") } })).resolves.toBeNull();
+
+    await expect(applyFollowupTrioAction(form({ purchased_choice: "skip" }))).resolves.toMatchObject({ outcomes: [{ outcome: "exists" }, { outcome: "exists" }, { outcome: "skipped" }] });
+    await expect(applyFollowupTrioAction(form({ purchased_choice: "create" }))).resolves.toMatchObject({ outcomes: [{ outcome: "exists" }, { outcome: "exists" }, { kind: "purchased", outcome: "created" }] });
+    await expect(db.automationRule.findUniqueOrThrow({ where: { id: ruleId(t, "purchased") } })).resolves.toMatchObject({ isActive: false, trigger: "payment_paid" });
   });
 
   it("never reaches another tenant: B's press creates B's own rules, and B cannot switch on A's", async () => {
@@ -396,6 +500,53 @@ describe("看過沒買: a purchase stops it (WO-B5)", () => {
     const stored = await stepMails(t);
     expect(stored.find((mail) => mail.status === "superseded")).toMatchObject({ lastErrorCode: AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE });
     expect(provider.send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("看過沒買 counts purchases from the first registration for the Live (review M-1(a))", () => {
+  it("holds the watch event of a second registration from another form when the order followed the first one", async () => {
+    const t = await tenant();
+    await watchedRuleOn(t);
+    const { second, email } = await registeredTwice(t);
+    await purchase(t, email, ago(4 * HOUR));
+    await expect(runWatchProgressAutomation({ vendorIds: [t.vendor.id] })).resolves.toMatchObject({ candidates: 1, completed: 0, skipped: 1, errors: 0 });
+    await expect(watchLogs(t)).resolves.toEqual([expect.objectContaining({ eventId: watchProgressEventId(second.id, 50), status: "skipped" })]);
+    await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
+    await expect(db.delayedStepRun.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
+  });
+
+  it("stops the run at its step, and supersedes its queued e-mail, with the same judgement", async () => {
+    const t = await tenant();
+    await watchedRuleOn(t);
+    const atStep = await registeredTwice(t);
+    const atSend = await registeredTwice(t);
+    await runWatchProgressAutomation({ vendorIds: [t.vendor.id] });
+    const runs = await db.delayedStepRun.findMany({ where: { vendorId: t.vendor.id } });
+    expect(runs.map((run) => run.formSubmissionId).sort()).toEqual([atStep.second.id, atSend.second.id].sort());
+    const due = new Date(Math.max(...runs.map((run) => run.anchorAt.getTime())) + 1_441 * MINUTE);
+
+    // Paid between the two registrations, after the runs started: the worker stops the first person's run.
+    await purchase(t, atStep.email, ago(4 * HOUR));
+    const atStepRun = runs.find((run) => run.formSubmissionId === atStep.second.id)!;
+    await runDelayedStepWorker({ now: due, vendorId: t.vendor.id });
+    await expect(db.delayedStepRun.findUniqueOrThrow({ where: { id: atStepRun.id } })).resolves.toMatchObject({ status: "cancelled", cancelReason: "purchased" });
+
+    // The second person's e-mail is queued, then the same kind of order appears: superseded at send time.
+    const [mail] = await stepMails(t);
+    expect(mail).toMatchObject({ status: "queued" });
+    await purchase(t, atSend.email, ago(4 * HOUR));
+    await expect(dispatchEmailDelivery(mail!.id)).resolves.toEqual({ status: "superseded" });
+    await expect(db.emailDelivery.findUniqueOrThrow({ where: { id: mail!.id } })).resolves.toMatchObject({ lastErrorCode: AUTOMATION_STEP_PURCHASED_SUPERSEDED_CODE });
+    expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("keeps sending to a returning customer whose order came before the first registration for this Live (owner decision M-1(b))", async () => {
+    const t = await tenant();
+    await watchedRuleOn(t);
+    const { email } = await registeredTwice(t);
+    await purchase(t, email, ago(7 * HOUR));
+    await expect(runWatchProgressAutomation({ vendorIds: [t.vendor.id] })).resolves.toMatchObject({ candidates: 1, completed: 1, skipped: 0 });
+    await expect(db.delayedStepRun.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(1);
   });
 });
 
