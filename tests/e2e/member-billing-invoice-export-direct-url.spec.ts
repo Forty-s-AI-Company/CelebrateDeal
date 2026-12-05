@@ -328,7 +328,6 @@ test("active member is denied billing invoice export before tenant query, CSV, a
       formatCurrency(invoice.subtotalCents),
       formatCurrency(invoice.taxCents),
       formatCurrency(invoice.totalCents),
-      invoice.status,
       formatDateTime(invoice.createdAt),
       invoice.dueAt ? formatDateTime(invoice.dueAt) : "",
       invoice.paidAt ? formatDateTime(invoice.paidAt) : "",
@@ -345,9 +344,10 @@ test("active member is denied billing invoice export before tenant query, CSV, a
     // Every invoice keeps unique substring canaries (id, number, amounts,
     // dates, path) above; a leaked status is checked as an element whose
     // entire text is the status label.
-    const statusCanaries = invoices.map((invoice) =>
+    const statusCanaries = invoices.flatMap((invoice) => [
+      invoice.status,
       invoice.status === "paid" ? "已付款" : "待付款",
-    );
+    ]);
     const csvHeaders = [
       "帳單編號",
       "月份",

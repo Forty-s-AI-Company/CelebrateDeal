@@ -296,7 +296,6 @@ test("active member is denied billing invoices before tenant query or MFA", asyn
       formatCurrency(invoice.subtotalCents),
       formatCurrency(invoice.taxCents),
       formatCurrency(invoice.totalCents),
-      invoice.status,
       formatDateTime(invoice.createdAt),
       invoice.dueAt ? formatDateTime(invoice.dueAt) : "",
       invoice.paidAt ? formatDateTime(invoice.paidAt) : "",
@@ -314,9 +313,10 @@ test("active member is denied billing invoices before tenant query or MFA", asyn
     // Every invoice keeps unique substring canaries (id, number, amounts,
     // dates, path) above; a leaked status is checked as an element whose
     // entire text is the status label.
-    const statusCanaries = invoices.map((invoice) =>
+    const statusCanaries = invoices.flatMap((invoice) => [
+      invoice.status,
       invoice.status === "paid" ? "已付款" : "待付款",
-    );
+    ]);
 
     const posts: string[] = [];
     const external: string[] = [];
