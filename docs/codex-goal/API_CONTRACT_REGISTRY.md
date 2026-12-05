@@ -22,6 +22,16 @@
 |---|---|---|---|---|
 | `GET /api/admin/ops/payuni/pending-refund-proof` | timing-safe JOB_SECRET；固定 staging origin、Preview、sandbox、executor flag、部署 SHA 與 staging DB 身分 | 唯一 bounded transactionId；固定 synthetic vendor、buyer purpose 與目前 source metadata | 唯讀 Serializable snapshot；只回 hash references、封閉狀態與計數；private no-store；不存在同 404、錯誤同 503 | route unit、disposable PostgreSQL；真實 sandbox browser 尚待執行 |
 
+### 2026-12 個資 CSV 匯出（WO-D1）
+
+共用守門 `src/lib/personal-data-export.ts`：owner／admin（`requireVendorManagerContext`）→ 15 分鐘內 MFA（未通過導向驗證後回清單頁）→ 每帳號每分鐘 5 次（IP 層＋帳號層 `personal_data_export`，429／503 純文字）→ 輸入 id 以目前商家驗證（否則 404 純文字，不是空檔）→ 筆數上限 10,000（超過 413 純文字）→ AuditLog 只記筆數與篩選 → keyset 分批串流。CSV 由 `src/lib/csv-export.ts` 編碼：公式字元 neutralization、BOM、CRLF、`private, no-store, max-age=0`、`nosniff`、attachment。
+
+| Route／method | Caller 與安全邊界 | Input／resource boundary | Side effect 與 response | 目前證據 |
+|---|---|---|---|---|
+| `GET /(app)/forms/[id]/submissions/export` | 上述共用守門 | bounded form id、`liveId`（皆以 vendor 驗證）、`verification`、`source`、`from`／`to`（台灣日期，錯誤 400） | AuditLog `download_registrations_csv`；CSV 報名名單 | 同路徑 route unit、disposable PostgreSQL、Playwright 下載（已寫未在本機執行） |
+| `GET /(app)/customers/export` | 上述共用守門 | 無 query；範圍為使用者目前的銷售專案 | AuditLog `download_customers_csv`；CSV 每位報名學員一列＋累計已付款訂單數 | 同路徑 route unit、disposable PostgreSQL |
+| `GET /(app)/orders/export` | 上述共用守門 | `/orders` 的 `status`／`q`／`productId`（以 vendor 驗證）＋`from`／`to` | AuditLog `download_orders_csv`（搜尋文字只記有無）；CSV 訂單，金額取訂單紀錄，買家姓名與 Email 由租戶綁定信封解開，失敗用遮罩值；不含付款方式與內部 id | 同路徑 route unit、disposable PostgreSQL |
+
 ### 2026-10-06 原生課程學習新增契約
 
 | Route／method | Caller 與安全邊界 | Input／resource boundary | Side effect 與 response | 目前證據 |
