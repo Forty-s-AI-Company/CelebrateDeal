@@ -34,6 +34,24 @@ function fixedSessionFields(data: FormData) {
   };
 }
 
+/**
+ * Only an evergreen Live carries the `evergreen` key (see the draft schema).
+ * The control names match the settings form, so both render one field block.
+ */
+function evergreenFields(data: FormData) {
+  if (data.get("isEvergreen") !== "on") return {};
+  return {
+    evergreen: {
+      scheduleMode: stringValue(data, "evergreenScheduleMode") || undefined,
+      intervalMinutes: Number(stringValue(data, "evergreenIntervalMinutes")) || undefined,
+      dailyTimes: data.getAll("evergreenDailyTimes")
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => value.trim())
+        .filter(Boolean),
+    },
+  };
+}
+
 function notificationRulesValue(formData: FormData) {
   const value = stringValue(formData, "notificationRules");
   if (!value) return [];
@@ -82,6 +100,7 @@ export function liveStudioDraftFromFormData(data: FormData, activeStep: number):
     replayEnabled,
     replayAvailableUntil: replayEnabled ? stringValue(data, "replayAvailableUntil") : "",
     ...fixedSessionFields(data),
+    ...evergreenFields(data),
     activeStep,
   });
 }

@@ -191,6 +191,36 @@ function formData(entries: Array<[string, string]>) {
   return form;
 }
 
+describe("liveStudioDraftFromFormData 常青自動場", () => {
+  const base: Array<[string, string]> = [["streamMode", "vod"], ["affiliateMode", "enabled"], ["usageAttributionMode", "PROMOTER"], ["quotaPayerScope", "VENDOR"]];
+
+  it("omits the key while the switch is off, even if its leftover controls were submitted", () => {
+    expect(liveStudioDraftFromFormData(formData(base), 0)).not.toHaveProperty("evergreen");
+    expect(liveStudioDraftFromFormData(formData([...base, ["evergreenScheduleMode", "on_demand"]]), 0)).not.toHaveProperty("evergreen");
+  });
+
+  it("serializes only the schedule once the switch is on, dropping blank times", () => {
+    const draft = liveStudioDraftFromFormData(formData([
+      ...base,
+      ["isEvergreen", "on"],
+      ["evergreenScheduleMode", "recurring_daily"],
+      ["evergreenIntervalMinutes", "30"],
+      ["evergreenDailyTimes", "10:00"],
+      ["evergreenDailyTimes", ""],
+      ["evergreenDailyTimes", "20:00"],
+      ["evergreenPreviewEnabled", "on"],
+      ["evergreenPitchAtSeconds", "90"],
+    ]), 0);
+    expect(draft.evergreen).toEqual({ scheduleMode: "recurring_daily", intervalMinutes: 30, dailyTimes: ["10:00", "20:00"] });
+  });
+
+  it("falls back to the defaults for a missing control and rejects a forged mode", () => {
+    expect(liveStudioDraftFromFormData(formData([...base, ["isEvergreen", "on"]]), 0).evergreen)
+      .toEqual({ scheduleMode: "just_in_time", intervalMinutes: 15, dailyTimes: [] });
+    expect(() => liveStudioDraftFromFormData(formData([...base, ["isEvergreen", "on"], ["evergreenScheduleMode", "forged"]]), 0)).toThrow();
+  });
+});
+
 describe("liveInvalidFieldName (F-117)", () => {
   it("returns the first failing control name from a zod error", () => {
     const form = new FormData();

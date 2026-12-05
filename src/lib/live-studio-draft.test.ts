@@ -119,6 +119,39 @@ describe("LiveStudioDraftPayloadSchema", () => {
   });
 });
 
+describe("LiveStudioDraftPayloadSchema 常青自動場", () => {
+  it("keeps a draft without it byte-identical, so older drafts and the publish claim still match", () => {
+    const payload = LiveStudioDraftPayloadSchema.parse({ flowVersion: 3, title: "舊草稿", activeStep: 0 });
+    expect(payload).not.toHaveProperty("evergreen");
+    const stored = { ...emptyLiveStudioDraft(), title: "舊草稿" };
+    expect(parseStoredLiveStudioDraft(stored)).toEqual({ payload: stored, outdated: false });
+    // A v2 draft converts without gaining the key.
+    expect(parseStoredLiveStudioDraft({ ...emptyLiveStudioDraft(), flowVersion: 2, activeStep: 1 })?.payload).not.toHaveProperty("evergreen");
+  });
+
+  it("accepts the schedule, fills its defaults and stays strict", () => {
+    const parsed = LiveStudioDraftPayloadSchema.parse({ flowVersion: 3, activeStep: 0, evergreen: {} });
+    expect(parsed.evergreen).toEqual({ scheduleMode: "just_in_time", intervalMinutes: 15, dailyTimes: [] });
+    expect(LiveStudioDraftPayloadSchema.parse({
+      flowVersion: 3, activeStep: 0, evergreen: { scheduleMode: "recurring_daily", intervalMinutes: 30, dailyTimes: ["10:00", "20:30"] },
+    }).evergreen).toEqual({ scheduleMode: "recurring_daily", intervalMinutes: 30, dailyTimes: ["10:00", "20:30"] });
+    for (const evergreen of [
+      { scheduleMode: "weekly" },
+      { intervalMinutes: 10 },
+      { dailyTimes: ["25:00"] },
+      { previewRate: 2 },
+      { pitchAtSeconds: 90 },
+    ]) {
+      expect(LiveStudioDraftPayloadSchema.safeParse({ flowVersion: 3, activeStep: 0, evergreen }).success).toBe(false);
+    }
+  });
+
+  it("is stored as written and read back unchanged", () => {
+    const stored = { ...emptyLiveStudioDraft(), evergreen: { scheduleMode: "on_demand", intervalMinutes: 5, dailyTimes: [] } };
+    expect(parseStoredLiveStudioDraft(stored)).toEqual({ payload: stored, outdated: false });
+  });
+});
+
 describe("parseStoredLiveStudioDraft", () => {
   it("reports a stored v3 row as current regardless of key order", () => {
     const stored = { ...emptyLiveStudioDraft(), title: "目前版本", activeStep: 2 };

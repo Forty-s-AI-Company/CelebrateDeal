@@ -1082,3 +1082,160 @@ describe("LiveStepperForm 開播前等候影片", () => {
     expect(serializeLiveStudioDraft(control<HTMLFormElement>("form"), LIVE_STUDIO_LAST_STEP_INDEX)).toEqual(payload);
   });
 });
+
+describe("LiveStepperForm 常青自動場", () => {
+  const vodVideos = [{ id: "video-cf-3341", title: "原型食物講座（33:41）", sourceType: "cloudflare_stream", durationSec: 2_021 }];
+  const unknownLength = [{ id: "video-cf-3341", title: "原型食物講座（33:41）", sourceType: "cloudflare_stream", durationSec: 0 }];
+  const evergreenDraft = (evergreen: unknown): LiveStudioDraftEnvelope => ({
+    ...resumedDraft,
+    payload: LiveStudioDraftPayloadSchema.parse({ ...reportedPayload, evergreen }),
+  });
+  const render = (extra: { videos?: typeof vodVideos; initialDraft?: LiveStudioDraftEnvelope; liveId?: string } = {}) =>
+    act(async () => { root.render(<LiveStepperForm {...resources} videos={vodVideos} {...extra} />); });
+  const toggle = () => control('input[type="checkbox"][name="isEvergreen"]');
+  const payloadNow = () => serializeLiveStudioDraft(control<HTMLFormElement>("form"), LIVE_STUDIO_LAST_STEP_INDEX);
+  async function choose(element: HTMLSelectElement, value: string) {
+    await act(async () => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  it("is off by default, offers no schedule fields and leaves the payload without the key", async () => {
+    await render({ initialDraft: resumedDraft });
+    expect(toggle().checked).toBe(false);
+    expect(toggle().disabled).toBe(false);
+    expect(container.querySelector('[name="evergreenScheduleMode"]')).toBeNull();
+    expect(payloadNow()).not.toHaveProperty("evergreen");
+    expect(payloadNow()).toEqual(reportedPayload);
+  });
+
+  it("explains why the switch is unavailable until a pre-recorded video is chosen", async () => {
+    await render();
+    expect(toggle().disabled).toBe(true);
+    expect(control('[data-testid="live-evergreen-blocked"]').textContent).toContain("請先在上方選擇要自動播放的預錄影片");
+    expect(toggle().getAttribute("aria-describedby")).toBe(control('[data-testid="live-evergreen-blocked"]').id);
+
+    await choose(control<HTMLSelectElement>('select[name="videoId"]'), "video-cf-3341");
+    expect(toggle().disabled).toBe(false);
+    expect(container.querySelector('[data-testid="live-evergreen-blocked"]')).toBeNull();
+  });
+
+  it("is unavailable for a real-time broadcast and says why", async () => {
+    await render({ initialDraft: { ...resumedDraft, payload: LiveStudioDraftPayloadSchema.parse({ ...reportedPayload, streamMode: "live" }) } });
+    expect(toggle().disabled).toBe(true);
+    expect(control('[data-testid="live-evergreen-blocked"]').textContent).toContain("只適用預錄影片");
+  });
+
+  it("is unavailable after switching to 指定場次", async () => {
+    await render({ initialDraft: resumedDraft });
+    await act(async () => { control('input[name="sessionMode"][value="fixed_sessions"]').click(); });
+    expect(toggle().disabled).toBe(true);
+    expect(control('[data-testid="live-evergreen-blocked"]').textContent).toContain("指定場次");
+  });
+
+  it("shows only the schedule fields once on, and saves them in the draft", async () => {
+    await render({ initialDraft: resumedDraft });
+    await act(async () => { toggle().click(); });
+    expect(control<HTMLSelectElement>('select[name="evergreenScheduleMode"]').value).toBe("just_in_time");
+    expect(control<HTMLSelectElement>('select[name="evergreenIntervalMinutes"]').value).toBe("15");
+    expect(container.querySelectorAll('input[name="evergreenDailyTimes"]')).toHaveLength(4);
+    for (const advanced of ["evergreenSessionStartAt", "evergreenPitchAtSeconds", "evergreenConsultationAtSeconds", "evergreenPreviewEnabled", "evergreenPreviewRate"]) {
+      expect(container.querySelector(`[name="${advanced}"]`)).toBeNull();
+    }
+    expect(payloadNow().evergreen).toEqual({ scheduleMode: "just_in_time", intervalMinutes: 15, dailyTimes: [] });
+
+    await choose(control<HTMLSelectElement>('select[name="evergreenScheduleMode"]'), "on_demand");
+    await choose(control<HTMLSelectElement>('select[name="evergreenIntervalMinutes"]'), "30");
+    expect(payloadNow().evergreen).toEqual({ scheduleMode: "on_demand", intervalMinutes: 30, dailyTimes: [] });
+
+    await act(async () => { toggle().click(); });
+    expect(payloadNow()).not.toHaveProperty("evergreen");
+  });
+
+  it("keeps the typed schedule when the switch is turned off and on again", async () => {
+    await render({ initialDraft: resumedDraft });
+    await act(async () => { toggle().click(); });
+    await choose(control<HTMLSelectElement>('select[name="evergreenIntervalMinutes"]'), "5");
+    await act(async () => { toggle().click(); });
+    await act(async () => { toggle().click(); });
+    expect(control<HTMLSelectElement>('select[name="evergreenIntervalMinutes"]').value).toBe("5");
+  });
+
+  it("restores a saved schedule and round-trips it unchanged", async () => {
+    const draft = evergreenDraft({ scheduleMode: "recurring_daily", intervalMinutes: 5, dailyTimes: ["10:00", "20:30"] });
+    await render({ initialDraft: draft });
+    expect(toggle().checked).toBe(true);
+    expect(control<HTMLSelectElement>('select[name="evergreenScheduleMode"]').value).toBe("recurring_daily");
+    expect(control<HTMLSelectElement>('select[name="evergreenIntervalMinutes"]').value).toBe("5");
+    expect(Array.from(container.querySelectorAll<HTMLInputElement>('input[name="evergreenDailyTimes"]')).map((input) => input.value)).toEqual(["10:00", "20:30", "", ""]);
+    expect(payloadNow()).toEqual(draft.payload);
+  });
+
+  it("opens a draft saved before the field existed with the switch off", async () => {
+    const legacy = LiveStudioDraftPayloadSchema.parse({ flowVersion: 3, title: "舊草稿", videoId: "video-cf-3341", activeStep: 0 });
+    await render({ initialDraft: { ...resumedDraft, payload: legacy } });
+    expect(toggle().checked).toBe(false);
+    expect(payloadNow()).not.toHaveProperty("evergreen");
+    expect(payloadNow()).toMatchObject({ title: "舊草稿", videoId: "video-cf-3341", flowVersion: 3 });
+  });
+
+  it("does not offer the switch on an existing Live, whose settings stay on its edit page", async () => {
+    await render({ initialDraft: resumedDraft, liveId: "live-existing" });
+    expect(container.querySelector('input[name="isEvergreen"]')).toBeNull();
+    expect(container.querySelector('[data-testid="live-evergreen-field"]')).toBeNull();
+  });
+
+  describe("發布檢查", () => {
+    const section = () => container.querySelector<HTMLElement>('[data-testid="live-evergreen-readiness"]');
+    const createButton = () => button("建立草稿並預覽") as HTMLButtonElement;
+
+    it("shows no evergreen section while the switch is off", async () => {
+      await render({ initialDraft: resumedDraft });
+      expect(section()).toBeNull();
+      expect(createButton().disabled).toBe(false);
+    });
+
+    it("lists the conditions as met for a pre-recorded video of known length", async () => {
+      await render({ initialDraft: evergreenDraft({ scheduleMode: "just_in_time", intervalMinutes: 15, dailyTimes: [] }) });
+      const text = section()!.textContent!;
+      expect(text).toContain("常青自動場條件已完成");
+      expect(text).toContain("播放方式為預錄影片");
+      expect(text).toContain("來源影片長度已確認");
+      expect(section()!.querySelectorAll("button")).toHaveLength(0);
+      expect(createButton().disabled).toBe(false);
+    });
+
+    it("blocks creating while the source length is unknown, and the fix button jumps to the video", async () => {
+      await render({ videos: unknownLength, initialDraft: evergreenDraft({ scheduleMode: "just_in_time", intervalMinutes: 15, dailyTimes: [] }) });
+      expect(section()!.textContent).toContain("還有 1 項需要完成");
+      expect(createButton().disabled).toBe(true);
+      expect((button("建立並排程") as HTMLButtonElement).disabled).toBe(true);
+
+      await act(async () => { button("前往影片", section()!).click(); });
+      expect(control('[data-step-key="content"]').hidden).toBe(false);
+      expect(document.activeElement).toBe(control('select[name="videoId"]'));
+    });
+
+    it("requires a time for 每日固定場次 and clears once one is typed", async () => {
+      await render({ initialDraft: evergreenDraft({ scheduleMode: "recurring_daily", intervalMinutes: 15, dailyTimes: [] }) });
+      expect(section()!.textContent).toContain("至少填一個時段");
+      expect(createButton().disabled).toBe(true);
+
+      await act(async () => { button("前往時段", section()!).click(); });
+      const firstTime = control<HTMLInputElement>('input[name="evergreenDailyTimes"]');
+      expect(document.activeElement).toBe(firstTime);
+      await type(firstTime, "10:00");
+      await act(async () => { firstTime.dispatchEvent(new Event("change", { bubbles: true })); });
+      expect(control('[data-step-key="content"]').hidden).toBe(false);
+      await act(async () => { button("立即儲存草稿").click(); });
+      await settle();
+      // The checklist lives on the 發布 step; walk there like the merchant does.
+      for (let step = 0; step < 3; step += 1) await act(async () => { button("下一步").click(); });
+      expect(section()!.textContent).toContain("常青自動場條件已完成");
+      await act(async () => { button("立即儲存草稿").click(); });
+      await settle();
+      expect(createButton().disabled).toBe(false);
+    });
+  });
+});

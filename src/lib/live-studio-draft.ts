@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { LiveNotificationRuleDraftListSchema } from "@/lib/live-notification-rules";
+import {
+  EVERGREEN_DAILY_TIME_PATTERN,
+  EVERGREEN_MAX_DAILY_TIMES,
+  EVERGREEN_SCHEDULE_MODE_VALUES,
+} from "@/lib/evergreen-settings";
 import { MAX_FIXED_SESSIONS } from "@/lib/live-fixed-sessions";
 import { LIVE_STUDIO_STEP_COUNT, liveStudioStepIndex, type LiveStudioStepKey } from "@/lib/live-studio-steps";
 
@@ -25,6 +30,20 @@ export const FixedSessionDraftRowSchema = z.object({
   capacity: z.string().trim().regex(/^\d{0,6}$/u).default(""),
   status: z.enum(["open", "closed"]).default("open"),
 }).strict();
+
+/**
+ * 常青自動場 as the Studio collects it: only the schedule (mode, interval and,
+ * for every-day sessions, the times). Pitch and consultation timing, the
+ * shared anchor and the merchant preview stay on the Live's edit page. The
+ * create action validates it again (evergreen-settings.ts) before writing.
+ */
+export const EvergreenDraftSchema = z.object({
+  scheduleMode: z.enum(EVERGREEN_SCHEDULE_MODE_VALUES).default("just_in_time"),
+  intervalMinutes: z.union([z.literal(5), z.literal(15), z.literal(30)]).default(15),
+  dailyTimes: z.array(z.string().regex(EVERGREEN_DAILY_TIME_PATTERN)).max(EVERGREEN_MAX_DAILY_TIMES).default([]),
+}).strict();
+
+export type EvergreenDraft = z.infer<typeof EvergreenDraftSchema>;
 
 /**
  * Draft flow versions:
@@ -79,6 +98,10 @@ const liveStudioDraftFields = {
   fixedSessions: z.array(FixedSessionDraftRowSchema).max(MAX_FIXED_SESSIONS).optional(),
   sessionRegistrationCutoffMinutes: z.string().trim().regex(/^\d{0,4}$/u).optional(),
   sessionReplayWindowHours: z.string().trim().regex(/^\d{0,4}$/u).optional(),
+  // 常青自動場. Absent (not defaulted) when off, so a Live without it and every
+  // draft saved before this field existed stay byte-identical (the publish
+  // claim compares the stored payload exactly).
+  evergreen: EvergreenDraftSchema.optional(),
 };
 
 const LegacyLiveStudioDraftPayloadSchema = z.object({
