@@ -7,21 +7,32 @@ export function randomLiveSlugSuffix(length = 5): string {
   return Array.from(bytes, (byte) => SUFFIX_ALPHABET[byte % SUFFIX_ALPHABET.length]).join("");
 }
 
-/**
- * 由直播標題產生預設直播網址。
- * 網址只使用小寫英數與連字號：標題中的英數字保留，中文等字元略過，
- * 並加上亂數尾碼避免撞名（例如「週五 New Arrivals」→ new-arrivals-k3x9p）。
- */
-export function liveSlugFromTitle(title: string, suffix: string): string {
-  const base = title
+/** 網址欄位旁的固定說明（直播、商品、報名表共用）。 */
+export const SLUG_RULE_HELP = "只能用英文小寫、數字與連字號（-）。輸入中文時，系統會自動改用英文代稱，你也可以自己改。";
+/** 標題沒有任何英數字、網址退回通用代稱時顯示的提示。 */
+export const SLUG_AUTO_NOTICE = "已自動產生網址，可自行修改";
+
+/** 標題中可用於網址的英數部分；全是中文或符號時為空字串。 */
+export function slugBaseFromTitle(title: string): string {
+  return title
     .normalize("NFKD")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 40)
     .replace(/-+$/g, "");
+}
+
+/**
+ * 由標題產生預設網址。
+ * 網址只使用小寫英數與連字號：標題中的英數字保留，中文等字元略過，
+ * 並加上亂數尾碼避免撞名（例如「週五 New Arrivals」→ new-arrivals-k3x9p）。
+ * 標題沒有英數字時退回 `fallbackBase`（直播為 live，商品為 product，報名表為 form）。
+ */
+export function liveSlugFromTitle(title: string, suffix: string, fallbackBase = "live"): string {
+  const base = slugBaseFromTitle(title);
   const safeSuffix = suffix.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12);
-  return [base || "live", safeSuffix].filter(Boolean).join("-");
+  return [base || fallbackBase, safeSuffix].filter(Boolean).join("-");
 }
 
 type LiveSlugLookup = {

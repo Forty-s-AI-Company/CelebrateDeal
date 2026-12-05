@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { isLiveSlugRace, isLiveSlugTaken, isUniqueConstraintError, liveSlugFromTitle, liveSlugTakenPath, randomLiveSlugSuffix, resolveLiveSlugConflict } from "./live-slug";
+import { isLiveSlugRace, isLiveSlugTaken, isUniqueConstraintError, liveSlugFromTitle, liveSlugTakenPath, randomLiveSlugSuffix, resolveLiveSlugConflict, slugBaseFromTitle } from "./live-slug";
 import { toSlug } from "./format";
 
 describe("liveSlugFromTitle", () => {
@@ -89,5 +89,33 @@ describe("isLiveSlugRace", () => {
     await expect(isLiveSlugRace(taken, new Error("boom"), "s", null)).resolves.toBe(false);
     const free = { live: { findFirst: vi.fn().mockResolvedValue(null) } };
     await expect(isLiveSlugRace(free, { code: "P2002" }, "s", null)).resolves.toBe(false);
+  });
+});
+
+describe("liveSlugFromTitle 中文標題", () => {
+  it("全中文、全形標點或只有符號的標題都退回通用代稱，不留下中文字元", () => {
+    for (const title of ["週五新品導購直播", "【限時】新品！！", "「」。，", "   "]) {
+      const slug = liveSlugFromTitle(title, "k3x9p");
+      expect(slug).toBe("live-k3x9p");
+      expect(slug).toMatch(/^[a-z0-9-]+$/u);
+    }
+  });
+
+  it("中英混合只保留英數字，全形英數會正規化成半形", () => {
+    expect(liveSlugFromTitle("夏季 Sale 特賣會 2026", "k3x9p")).toBe("sale-2026-k3x9p");
+    expect(liveSlugFromTitle("ＶＩＰ 直播", "k3x9p")).toBe("vip-k3x9p");
+  });
+
+  it("商品與報名表可指定自己的退回代稱", () => {
+    expect(liveSlugFromTitle("夏季課程", "k3x9p", "product")).toBe("product-k3x9p");
+    expect(liveSlugFromTitle("活動報名", "k3x9p", "form")).toBe("form-k3x9p");
+    expect(liveSlugFromTitle("Course", "k3x9p", "product")).toBe("course-k3x9p");
+  });
+});
+
+describe("slugBaseFromTitle", () => {
+  it("全中文時回傳空字串，供畫面判斷是否退回通用代稱", () => {
+    expect(slugBaseFromTitle("週五新品導購直播")).toBe("");
+    expect(slugBaseFromTitle("Friday 新品")).toBe("friday");
   });
 });

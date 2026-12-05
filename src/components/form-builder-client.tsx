@@ -12,6 +12,8 @@ import { FormPreview } from "@/components/form-preview";
 import { Field } from "@/components/ui";
 import { RichTextEditor } from "@/components/rich-text-editor";
 import { useRegistrationFormDraft } from "@/components/use-registration-form-draft";
+import { useSlugAutoFill } from "@/components/use-slug-autofill";
+import { SLUG_AUTO_NOTICE, SLUG_RULE_HELP } from "@/lib/live-slug";
 import {
   createRegistrationFormField,
   defaultRegistrationFormBuilderFields,
@@ -347,6 +349,13 @@ export function FormBuilderClient({
   const [actionState, formAction, pending] = useActionState(upsertFormBuilderAction, initialActionState);
   const [values, setValues] = useState(initialValues);
   const [fields, setFields] = useState(initialFields);
+  const slugAuto = useSlugAutoFill({
+    source: values.name,
+    value: values.slug,
+    initialTouched: Boolean(initialValues.slug),
+    fallbackBase: "form",
+    onAutoValue: (next) => setValues((current) => ({ ...current, slug: next })),
+  });
   const [fieldType, setFieldType] = useState<RegistrationFormBuilderFieldType>("text");
   const [legacyNeedsReset, setLegacyNeedsReset] = useState(legacyFieldsInvalid);
   const [removed, setRemoved] = useState<RemovedField | null>(null);
@@ -368,7 +377,9 @@ export function FormBuilderClient({
     fields,
     pending,
     onRestore: (restored) => {
-      setValues(normalizeFormBuilderValues(restored.values));
+      const restoredValues = normalizeFormBuilderValues(restored.values);
+      setValues(restoredValues);
+      if (restoredValues.slug) slugAuto.markTouched();
       setFields(restored.fields);
       setMediaHydrationKey((current) => current + 1);
       setRemoved(null);
@@ -484,9 +495,9 @@ export function FormBuilderClient({
                 公開網址
                 <div className="flex min-w-0 items-center rounded-md border border-slate-200 bg-white focus-within:border-primary focus-within:ring-2 focus-within:ring-blue-100">
                   <span className="shrink-0 pl-3 text-sm text-slate-500">/form/</span>
-                  <input name="slug" required maxLength={80} value={values.slug} onChange={(event) => updateValue("slug", event.target.value)} aria-invalid={Boolean(errors.slug)} aria-describedby={errors.slug ? "form-slug-error" : "form-slug-help"} className="h-11 min-w-0 flex-1 rounded-r-md px-1 pr-3 text-sm outline-none" />
+                  <input name="slug" required maxLength={80} value={values.slug} onChange={(event) => { slugAuto.markTouched(); updateValue("slug", event.target.value); }} aria-invalid={Boolean(errors.slug)} aria-describedby={errors.slug ? "form-slug-error form-slug-help" : "form-slug-help"} className="h-11 min-w-0 flex-1 rounded-r-md px-1 pr-3 text-sm outline-none" />
                 </div>
-                <span id="form-slug-help" className="text-xs font-normal text-slate-500">儲存時會自動整理成可分享的網址。</span>
+                <span id="form-slug-help" className="text-xs font-normal text-slate-500">{SLUG_RULE_HELP}{slugAuto.usedFallback ? ` ${SLUG_AUTO_NOTICE}。` : ""}</span>
                 <InlineError id="form-slug-error" message={errors.slug} />
               </label>
             </div>

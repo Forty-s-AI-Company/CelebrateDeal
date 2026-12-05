@@ -31,7 +31,8 @@ describe("LiveSlugField", () => {
     const html = renderToStaticMarkup(<LiveSlugField {...base} />);
     expect(html).toMatch(/<label for="live-slug">直播網址<\/label>/u);
     expect(html).toContain('id="live-slug"');
-    expect(html).toContain('aria-describedby="live-slug-message"');
+    expect(html).toContain('aria-describedby="live-slug-message live-slug-rule"');
+    expect(html).toMatch(/<span id="live-slug-rule"[^>]*>[^<]*只能用英文小寫、數字與連字號（-）。輸入中文時，系統會自動改用英文代稱，你也可以自己改。/u);
     expect(html).toMatch(/<span id="live-slug-message"[^>]*>[^<]*預設會依標題自動產生/u);
   });
 
