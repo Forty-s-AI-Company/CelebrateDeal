@@ -260,7 +260,9 @@ export async function executeIssuedRecoveryProbe() {
       applicationRecoveryAccepted: false }));
     // A provider observation alone never marks commerce acceptance READY.
     if (receipt.observation.result !== "SAME_TRADE_PAYMENT_OBSERVED" || receipt.refundCleanupVerified !== true) process.exitCode = 2;
-  } catch {
+  } catch (error) {
+    // The local PayUni rate guard's message holds only a reason and a wait time (no identifiers or provider text).
+    if (error?.code === "PAYUNI_LOCAL_RATE_LIMIT") console.error(error.message);
     console.log(JSON.stringify({ schemaVersion: "celebratedeal-payuni-issued-recovery-observation/v1",
       status: "BLOCKED_OR_FAILED", stage, ...(preflight ? { preflight } : {}), productionOperations: false, applicationRecoveryAccepted: false }));
     process.exitCode = 1;

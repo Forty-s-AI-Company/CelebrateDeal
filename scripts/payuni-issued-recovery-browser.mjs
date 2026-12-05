@@ -1,4 +1,10 @@
 import { fixedBrowserEnvironment, validateInvocation } from "./mvp-payuni-sandbox-e2e.mjs";
+import {
+  admitPayuniNavigation,
+  getDefaultPayuniRateGuard,
+  isPayuniRateLimitError,
+  watchPayuniResponses,
+} from "./lib/payuni-rate-guard.mjs";
 import { observeIssuedRecovery } from "./payuni-issued-recovery-observation.mjs";
 
 const UPP = "https://sandbox-api.payuni.com.tw/api/upp";
@@ -22,6 +28,11 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
     && typeof supportCookie === "string" && /^celebrate_support_[A-Za-z0-9_]+=[^;\s]+$/.test(supportCookie));
   const { chromium } = dependencies.playwright ?? await import("playwright");
   const browser = await chromium.launch({ headless: true, env: fixedBrowserEnvironment(), args: ["--no-proxy-server", "--disable-quic"] });
+  // Real runs always go through the local PayUni rate guard; a test that injects a fake Playwright
+  // is not reaching PayUni, so it only uses a guard that it injects itself.
+  const guard = dependencies.rateGuard ?? (dependencies.playwright ? null : getDefaultPayuniRateGuard());
+  let guardWatch = { tripped: () => null };
+  let guardBlocked = null;
   let initialSubmissions = 0;
   let retries = 0;
   try {
@@ -30,7 +41,7 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
       ? "https://celebrate-deal-staging.carry-digital-nomad.in.net" : `https://${invocation.previewHost}`;
     const allowed = new Set([new URL(origin).hostname, invocation.previewHost, "sandbox-api.payuni.com.tw", "sandbox-vendor.payuni.com.tw"]);
     let blockedReplacementUpp = false;
-    await context.route("**/*", route => {
+    await context.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (url.href === UPP && route.request().method() === "POST") {
         // The initial encrypted UPP document is obtained once via APIRequest.
@@ -38,14 +49,21 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
         blockedReplacementUpp = true;
         return route.abort();
       }
-      return url.protocol === "https:" && allowed.has(url.hostname) ? route.continue() : route.abort();
+      if (url.protocol !== "https:" || !allowed.has(url.hostname)) return route.abort();
+      // A navigation to PayUni counts against the local rate guard; sub-resource loads do not.
+      if (!await admitPayuniNavigation(guard, route.request(), error => { guardBlocked = error; })) return route.abort();
+      return route.continue();
     });
     const separator = supportCookie.indexOf("=");
     await context.addCookies([{ name: supportCookie.slice(0, separator), value: supportCookie.slice(separator + 1),
       url: origin, httpOnly: true, secure: true, sameSite: "Lax" }]);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
+    // A 403/429 from a PayUni host records the cooldown and closes the context, so the flow stops and never retries.
+    guardWatch = watchPayuniResponses(page, guard, () => { void context.close().catch(() => {}); });
+    await guard?.beforeRequest("upp-post");
     const document = await context.request.post(UPP, { form: checkout.formPayload, maxRedirects: 0, failOnStatusCode: false, timeout: 10000 });
+    guard?.recordResponse(document.status(), "upp-post");
     requireSafe(document.ok());
     await page.route(UPP, route => route.fulfill({ response: document }), { times: 1 });
     await page.goto(UPP, { waitUntil: "commit", timeout: 10000 });
@@ -68,6 +86,8 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
     }
     await fillCard(PUBLIC_FAILURE_CARD);
     await page.getByPlaceholder("example@example.com").fill("wp4-buyer-v1@invalid.example");
+    // Each card submission counts as one PayUni hit; a refused budget stops before the click.
+    await guard?.beforeRequest("card-submit");
     initialSubmissions = 1;
     await submit.click();
     await page.waitForTimeout(5000);
@@ -82,6 +102,7 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
           requireSafe(retries === 0 && page.url() === UPP);
           retries = 1;
           await fillCard(invocation.cardNumber);
+          await guard?.beforeRequest("card-submit");
           await submit.click();
           await page.waitForTimeout(5000);
           requireSafe(!blockedReplacementUpp);
@@ -90,7 +111,11 @@ export async function observeIssuedRecoveryBrowser({ prepared, queryProvider }, 
     });
     return { ...receipt, publicFailureScenario: "ECI_MISMATCH_AUTO_CANCEL", initialCardSubmissions: initialSubmissions,
       originalPageCardResubmissions: retries, initialUppPosts: 1 };
-  } catch {
+  } catch (error) {
+    // The local rate guard's own error (code PAYUNI_LOCAL_RATE_LIMIT) carries only a reason and a Chinese
+    // message about waiting; it is never retried.
+    const guardStop = isPayuniRateLimitError(error) ? error : (guardBlocked ?? guardWatch.tripped());
+    if (guardStop) throw guardStop;
     // No browser/provider/card payloads escape on failure, and no retry fallback.
     throw new Error("PAYUNI_ISSUED_RECOVERY_BROWSER_REJECTED");
   } finally {

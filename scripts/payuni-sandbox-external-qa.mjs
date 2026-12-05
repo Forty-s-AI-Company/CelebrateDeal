@@ -3,6 +3,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, errors } from "playwright";
+import {
+  admitPayuniNavigation,
+  getDefaultPayuniRateGuard,
+  isPayuniRateLimitError,
+  isPayuniUrl,
+  watchPayuniResponses,
+} from "./lib/payuni-rate-guard.mjs";
 import { createPendingRefundHandoff, writePaymentHandoff, reference } from "./payuni-sandbox-payment-handoff.mjs";
 import { isCompletedFullCreditRefund } from "./payuni-credit-refund-query-contract.mjs";
 
@@ -779,6 +786,8 @@ export async function reconcileCallbackTimeout({
       const receipt = buildCallbackReceipt({ attempt, error, page, stage });
       attempts.push(receipt);
       if (receipt.providerDisposition.startsWith("terminal-")) break;
+      // The local rate guard refused or PayUni answered 403/429: never query again in this run.
+      if (isPayuniRateLimitError(error)) break;
     }
     const disposition = attempts.at(-1).providerDisposition;
     if (attempt < CALLBACK_QUERY_ATTEMPTS && (disposition.startsWith("retryable-") || disposition === "unknown")) {
@@ -988,7 +997,8 @@ function parseOuterPayload(text) {
   }
 }
 
-async function payUniRequest(path, version, payload, { signal } = {}) {
+// `guard` is the local PayUni rate guard (scripts/lib/payuni-rate-guard.mjs); a caller can inject its own.
+async function payUniRequest(path, version, payload, { signal, guard = getDefaultPayuniRateGuard() } = {}) {
   assert(path === "/api/trade/query" || path === "/api/trade/close", "未核准的 PayUni API 路徑。");
   const url = assertExactHttpsHost(`${PAYUNI_API_ORIGIN}${path}`, PAYUNI_HOST, "PayUni API");
   const merId = env("PAYUNI_SANDBOX_MERCHANT_ID");
@@ -1000,6 +1010,9 @@ async function payUniRequest(path, version, payload, { signal } = {}) {
     EncryptInfo: encrypted,
     HashInfo: hashInfo(encrypted),
   });
+  // One PayUni API call is one guarded hit: it waits for the minimum interval, and is refused before sending
+  // when a budget is spent or a cooldown is active.
+  await guard?.beforeRequest("trade-api");
   let response;
   try {
     response = await fetch(url, {
@@ -1015,6 +1028,8 @@ async function payUniRequest(path, version, payload, { signal } = {}) {
   } catch (error) {
     throw new PayUniQueryFailure("network-request", { cause: error });
   }
+  // A 403/429 records the cooldown and throws; it is never retried.
+  guard?.recordResponse(response.status, "trade-api");
   if (!response.ok) throw new PayUniQueryFailure("http-response", { httpStatus: response.status });
   let text;
   try {
@@ -1115,7 +1130,7 @@ async function waitForRefund(orderNumber, tradeNo, amount) {
   return row;
 }
 
-async function runCheckout(appUrl) {
+async function runCheckout(appUrl, { guard = getDefaultPayuniRateGuard() } = {}) {
   // 僅接受已命名為一次付清用途的 Sandbox 測試卡，避免同一張卡以多個環境變數名稱漂移。
   const cardNumber = env("PAYUNI_SANDBOX_ONETIME_CARD_NO").replace(/\D/g, "");
   const expiry = env("PAYUNI_TEST_EXPIRY").replace(/\D/g, "");
@@ -1131,7 +1146,15 @@ async function runCheckout(appUrl) {
   let checkoutStatus = null;
   let confirmationDialogAppeared = false;
   let confirmationDialogClicked = false;
+  let guardBlocked = null;
+  // A 403/429 from a PayUni host records the cooldown and closes the browser context, so the flow stops and never retries.
+  const guardWatch = watchPayuniResponses(page, guard, () => { void page.context().close().catch(() => {}); });
   try {
+    // Navigations to PayUni (the UPP form POST and any redirect) are counted; sub-resource loads are not.
+    await page.route((url) => isPayuniUrl(url.href), async (route) => {
+      if (await admitPayuniNavigation(guard, route.request(), (error) => { guardBlocked = error; })) return route.continue();
+      return route.abort();
+    });
     const livePath = env("PAYUNI_TEST_LIVE_PATH", DEFAULT_LIVE_PATH);
     assert(livePath.startsWith("/"), "PAYUNI_TEST_LIVE_PATH 必須是站內絕對路徑。");
     flowStage = "opening-live-page";
@@ -1181,6 +1204,7 @@ async function runCheckout(appUrl) {
     await page.getByPlaceholder("***", { exact: true }).fill(cvv);
     await page.getByPlaceholder("example@example.com").fill("qa-sandbox@example.com");
     flowStage = "submitting-payment";
+    await guard?.beforeRequest("card-submit");
     await page.getByRole("button", { name: "確認送出", exact: true }).click();
     const confirmButton = page.getByRole("button", { name: "確定", exact: true });
     try {
@@ -1197,6 +1221,7 @@ async function runCheckout(appUrl) {
       // PayUni 的「確定」只關閉確認視窗；仍須再送出一次付款表單。
       // 以送出按鈕仍可見作為 UI 證據，避免把關窗誤當成實際扣款。
       flowStage = "submitting-confirmed-payment";
+      await guard?.beforeRequest("card-submit");
       await page.getByRole("button", { name: "確認送出", exact: true }).click();
     }
 
@@ -1240,6 +1265,8 @@ async function runCheckout(appUrl) {
     };
   } catch (error) {
     if (error instanceof CallbackTimeoutError) throw error;
+    const guardStop = isPayuniRateLimitError(error) ? error : (guardBlocked ?? guardWatch.tripped());
+    if (guardStop) throw guardStop;
     throw new SandboxBrowserFlowError(
       flowStage,
       error instanceof errors.TimeoutError ? "timeout" : "assertion-or-interaction",
@@ -1312,6 +1339,7 @@ async function execute() {
       ? error
       : null;
     const browserFlowError = error instanceof SandboxBrowserFlowError ? error : null;
+    const rateLimited = isPayuniRateLimitError(error) ? error : null;
     const errorClass = safeQaErrorClass(error);
     receipt = {
       schema: SCHEMA,
@@ -1320,7 +1348,7 @@ async function execute() {
       completedAt: new Date().toISOString(),
       // A browser/provider exception can carry a URL, response body, or card
       // field. Only the closed callback receipt is allowed to supply detail.
-      error: callbackTimeout?.error ?? callbackHostError?.message ?? "PayUni Sandbox QA failed.",
+      error: callbackTimeout?.error ?? callbackHostError?.message ?? rateLimited?.message ?? "PayUni Sandbox QA failed.",
       ...(executionBlocked ? {
         executionStatus: executionBlocked.status,
         environmentAvailability: executionBlocked.availability,
@@ -1328,7 +1356,8 @@ async function execute() {
       ...(callbackTimeout ? { checks: callbackTimeout.checks } : {}),
       ...(callbackHostError ? { checks: { callbackHost: callbackHostError.reason } } : {}),
       ...(browserFlowError ? { checks: { browserCheckout: "failed", browserStage: browserFlowError.stage, browserErrorCategory: browserFlowError.category } } : {}),
-      ...(!callbackTimeout && !callbackHostError && !browserFlowError && !executionBlocked ? { checks: { errorClass } } : {}),
+      ...(rateLimited ? { checks: { payuniRateGuard: rateLimited.reason } } : {}),
+      ...(!callbackTimeout && !callbackHostError && !browserFlowError && !executionBlocked && !rateLimited ? { checks: { errorClass } } : {}),
       productionValidation: {
         status: "human-approval-required",
         automatedChargeAllowed: false,

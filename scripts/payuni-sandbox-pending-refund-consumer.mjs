@@ -201,7 +201,9 @@ async function executePendingRefund() {
     const output = path.join(directory, `completed-${Date.now()}-${receipt.transactionRef}.json`);
     await fs.writeFile(output, `${JSON.stringify(completed)}\n`, { flag: "wx", encoding: "utf8" });
     console.log(JSON.stringify(completed));
-  } catch {
+  } catch (error) {
+    // The local PayUni rate guard's message holds only a reason and a wait time (no identifiers or provider text).
+    if (error?.code === "PAYUNI_LOCAL_RATE_LIMIT") console.error(error.message);
     // No exception text, raw identifiers, provider responses or login data.
     console.log(JSON.stringify({ schemaVersion: "celebratedeal-payuni-refund-completion/v1", status: "BLOCKED_OR_FAILED", stage,
       productionOperations: false, alternateTransactionSelected: false }));

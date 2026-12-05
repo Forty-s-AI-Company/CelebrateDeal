@@ -111,6 +111,7 @@ import {
   writeMvpPayUniReceipt,
   writeMvpPayUniSubscriptionReceipt,
 } from "./mvp-payuni-sandbox-e2e.mjs";
+import { createPayuniRateGuard } from "./lib/payuni-rate-guard.mjs";
 import { verifyDeployment } from "./secure-staging-runner.mjs";
 
 test("fixed callback replay submits one empty request and validates persisted bounded evidence", async () => {
@@ -3135,4 +3136,83 @@ test("A4-05: the pre-submit gate ignores a PayUni request older than the stale l
   assert.equal(await settlePayUniBeforeSubmit({ ...late, presubmit: lateState, timing: { pollMs: 40, quietMs: 0, timeoutMs: 50, stablePolls: 2 },
     now: () => fakeClock, pause: async (ms) => { fakeClock += ms; } }), "UNSTABLE");
   assert.deepEqual([lateState.fields.EMAIL, lateState.checks], [true, 1]);
+});
+
+/** A buyer browser whose requests are all fakes; `uppStatus` is what PayUni answers to the one UPP POST. */
+function guardedBuyerBrowser({ uppStatus = 200 } = {}) {
+  class TimeoutError extends Error {}
+  const state = { posts: 0, submitted: 0 };
+  const page = {
+    on() {}, async goto() {}, async route() {}, async waitForURL() {},
+    getByText() { return { async click() {} }; },
+    getByPlaceholder() { return SETTLED_FIELD; },
+    getByRole(_role, options) {
+      if (options.name === "確認送出") return { async isEnabled() { return true; }, async click() { state.submitted += 1; } };
+      return { async isVisible() { return false; }, async waitFor() {}, async evaluate() { return ""; }, async click() {} };
+    },
+    locator() { return { async check() {} }; },
+  };
+  const browser = {
+    async newContext() {
+      return {
+        async addCookies() {}, async newPage() { return page; },
+        request: { async post() { state.posts += 1; return { status: () => uppStatus, ok: () => uppStatus < 400 }; } },
+      };
+    },
+    async close() {},
+  };
+  const playwright = { chromium: { async launch() { return browser; } }, errors: { TimeoutError } };
+  const input = { previewHost, cardNumber: "4147631000000001", cardExpiry: "1230", cardCvv: "123",
+    formPayload: { MerID: "merchant" }, supportCookie: "celebrate_support_wp4=synthetic", orderNumber: "synthetic-order" };
+  return { state, playwright, input };
+}
+
+test("rate guard: the buyer browser counts the UPP post and the one card submit", async () => {
+  const f = guardedBuyerBrowser();
+  const calls = [];
+  const rateGuard = {
+    beforeRequest: async (label) => { calls.push(label); },
+    recordResponse: (status, label) => { calls.push(`${label}:${status}`); },
+    tripped: null,
+  };
+  await defaultBrowserSubmit(f.input, { playwright: f.playwright, rateGuard });
+  assert.deepEqual(calls, ["upp-post", "upp-post:200", "card-submit"]);
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.submitted, 1);
+});
+
+test("rate guard: a refused budget returns PAYUNI_LOCAL_RATE_LIMIT before the UPP post or the submit", async () => {
+  const limit = Object.assign(new Error("blocked"), { code: "PAYUNI_LOCAL_RATE_LIMIT", reason: "PER_RUN" });
+  const atPost = guardedBuyerBrowser();
+  const resultAtPost = await defaultBrowserSubmit(atPost.input, {
+    playwright: atPost.playwright, rateGuard: { beforeRequest: async () => { throw limit; }, recordResponse() {}, tripped: null },
+  });
+  assert.equal(resultAtPost, "PAYUNI_LOCAL_RATE_LIMIT");
+  assert.deepEqual([atPost.state.posts, atPost.state.submitted], [0, 0]);
+
+  const atSubmit = guardedBuyerBrowser();
+  const resultAtSubmit = await defaultBrowserSubmit(atSubmit.input, {
+    playwright: atSubmit.playwright,
+    rateGuard: { beforeRequest: async (label) => { if (label === "card-submit") throw limit; }, recordResponse() {}, tripped: null },
+  });
+  assert.equal(resultAtSubmit, "PAYUNI_LOCAL_RATE_LIMIT");
+  assert.deepEqual([atSubmit.state.posts, atSubmit.state.submitted], [1, 0]);
+});
+
+test("rate guard: a 403 from PayUni stops the buyer browser, never submits, and cools the next run down", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "mvp-guard-"));
+  try {
+    const clock = { at: 1_800_000_000_000 };
+    const statePath = path.join(directory, "state.json");
+    const make = () => createPayuniRateGuard({ statePath, env: {}, now: () => clock.at, wait: async (ms) => { clock.at += ms; } });
+    const blocked = guardedBuyerBrowser({ uppStatus: 403 });
+    assert.equal(await defaultBrowserSubmit(blocked.input, { playwright: blocked.playwright, rateGuard: make() }), "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.deepEqual([blocked.state.posts, blocked.state.submitted], [1, 0]);
+
+    const next = guardedBuyerBrowser();
+    assert.equal(await defaultBrowserSubmit(next.input, { playwright: next.playwright, rateGuard: make() }), "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.deepEqual([next.state.posts, next.state.submitted], [0, 0], "nothing is sent during the cooldown");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

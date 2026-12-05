@@ -27,6 +27,12 @@ import {
   validateInvocation,
   waitForPayUniPageReady,
 } from "./mvp-payuni-sandbox-e2e.mjs";
+import {
+  PAYUNI_LOCAL_RATE_LIMIT_CODE,
+  getDefaultPayuniRateGuard,
+  isPayuniRateLimitError,
+  watchPayuniResponses,
+} from "./lib/payuni-rate-guard.mjs";
 import { STAGING_ALIAS_HOST } from "./secure-staging-runner.mjs";
 
 /**
@@ -100,6 +106,8 @@ export const PAY_FAILURE_CODES = Object.freeze([
   "PAYMENT_NOT_PAID",
   "APP_CALLBACK_ATTEMPTED",
   "PROVIDER_QUERY_UNCONFIRMED",
+  /** The local PayUni rate guard (scripts/lib/payuni-rate-guard.mjs) refused to send, or PayUni answered 403/429. */
+  PAYUNI_LOCAL_RATE_LIMIT_CODE,
   "INTERNAL_REJECTED",
 ]);
 const FAILURES = new Set(PAY_FAILURE_CODES);
@@ -475,6 +483,9 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
   const { chromium } = dependencies.playwright ?? await import("playwright");
   const browser = await chromium.launch({ headless: true, env: fixedBrowserEnvironment(), args: ["--no-proxy-server", "--disable-quic"] });
   const timing = settleTiming(dependencies);
+  // Real runs always go through the local PayUni rate guard; a test that injects a fake Playwright
+  // is not reaching PayUni, so it only uses a guard that it injects itself.
+  const guard = dependencies.rateGuard ?? (dependencies.playwright ? null : getDefaultPayuniRateGuard());
   let returnBody = null;
   let returnPosts = 0;
   let appCallbackRequests = 0;
@@ -520,6 +531,11 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
       return route.abort();
     });
     const page = await context.newPage();
+    // A 403/429 from a PayUni host records the cooldown and closes the context, so the drill stops and never retries.
+    const guardWatch = watchPayuniResponses(page, guard, () => { void context.close().catch(() => {}); });
+    const rateLimited = (beforeSubmit) => ({
+      code: PAYUNI_LOCAL_RATE_LIMIT_CODE, appCallbackRequests, beforeSubmit, diagnostic: diagnostic(),
+    });
     const payuniTraffic = trackPayUniRequests(page, Date.now, timing.staleRequestMs);
     // One native-dialog handler for the whole page, registered before anything is filled: it only
     // dismisses (never accepts) and records. Dialogs before the submit are counted on their own and
@@ -551,9 +567,17 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
     const stopOnDialog = () => stopWithFields("PAYMENT_CONFIRMATION_DIALOG");
     // Same document handling as the WP4 runner: post the UPP form once through
     // the isolated request context, then serve that exact response to the page.
-    const document = await context.request.post(PAYUNI_UPP_URL, {
-      form: input.formPayload, failOnStatusCode: false, maxRedirects: 0, timeout: REQUEST_TIMEOUT_MS,
-    });
+    let document;
+    try {
+      await guard?.beforeRequest("upp-post");
+      document = await context.request.post(PAYUNI_UPP_URL, {
+        form: input.formPayload, failOnStatusCode: false, maxRedirects: 0, timeout: REQUEST_TIMEOUT_MS,
+      });
+      guard?.recordResponse(document.status(), "upp-post");
+    } catch (error) {
+      if (isPayuniRateLimitError(error)) return rateLimited(true);
+      throw error;
+    }
     // The bare HTTP status (a number, never the body or headers) is kept so a rejection can be
     // told apart: 5xx/429 at PayUni versus 3xx/4xx for the form (run 47449813192 had no status).
     if (!document.ok()) return { code: "PAYMENT_PROVIDER_HTTP_REJECTED", appCallbackRequests, uppHttpStatus: uppHttpStatusOf(document) };
@@ -572,16 +596,20 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
       // Not settled (a dialog before the submit included): stop before the only submission. The field
       // list is read after the stop is fixed, read-only; nothing reached PayUni's payment endpoint.
       if (settled !== "SETTLED") return await stopWithFields("PAYMENT_FIELDS_UNSETTLED");
+      // The one card submission counts as one PayUni hit; a refused budget stops before the click.
+      await guard?.beforeRequest("card-submit");
       submittedAt = Date.now();
       // The one and only submit click; it is never repeated, whatever happens next.
       await submit.click({ timeout: 20_000 });
-    } catch {
+    } catch (error) {
+      if (isPayuniRateLimitError(error) || guardWatch.tripped()) return rateLimited(submittedAt === null);
       return { code: "PAYMENT_PAGE_REJECTED", appCallbackRequests, diagnostic: diagnostic() };
     }
     const deadline = Date.now() + (Number.isSafeInteger(dependencies.returnWaitMs) ? dependencies.returnWaitMs : RETURN_WAIT_MS);
     const confirmation = page.getByRole("button", { name: "確定", exact: true });
     const nativeGraceMs = Number.isSafeInteger(dependencies.nativeDialogGraceMs) ? dependencies.nativeDialogGraceMs : NATIVE_DIALOG_RETURN_GRACE_MS;
     while (returnPosts === 0 && Date.now() < deadline) {
+      if (guardWatch.tripped()) return rateLimited(false);
       if (nativeDialogAt !== null && Date.now() - nativeDialogAt >= nativeGraceMs) return stopOnDialog();
       // A second confirmation is never clicked (same rule as the WP4 runner); only its text is read.
       if (await confirmation.isVisible().catch(() => false)) {
@@ -590,6 +618,7 @@ export async function defaultLostCallbackBrowser(input, dependencies = {}) {
       }
       await page.waitForTimeout(1_000);
     }
+    if (guardWatch.tripped()) return rateLimited(false);
     if (returnPosts === 0 || !returnBody) {
       if (nativeDialogAt !== null) return stopOnDialog();
       return { code: "PAYMENT_RETURN_UNOBSERVED", appCallbackRequests, diagnostic: diagnostic() };
@@ -654,18 +683,22 @@ export async function runLostCallbackPayment(input, dependencies = {}) {
     receipt.sideEffects.paymentSubmissions = 1;
     let browserResult;
     try {
-      browserResult = await (dependencies.browser ?? defaultLostCallbackBrowser)({
+      const browser = dependencies.browser
+        ?? ((browserInput) => defaultLostCallbackBrowser(browserInput, { rateGuard: dependencies.rateGuard }));
+      browserResult = await browser({
         formPayload: withheld.formPayload,
         sinkReturnUrl: withheld.sinkReturnUrl,
         cardNumber: invocation.cardNumber,
         cardExpiry: invocation.cardExpiry,
         cardCvv: invocation.cardCvv,
       });
-    } catch {
-      return fail(receipt, "PAYMENT_PAGE_REJECTED");
+    } catch (error) {
+      return fail(receipt, isPayuniRateLimitError(error) ? PAYUNI_LOCAL_RATE_LIMIT_CODE : "PAYMENT_PAGE_REJECTED");
     }
     // The pre-submit gate stopped before the click: no card submission happened.
     if (browserResult?.code === "PAYMENT_FIELDS_UNSETTLED") receipt.sideEffects.paymentSubmissions = 0;
+    // The local rate guard refused before the submit click: nothing was submitted either.
+    if (browserResult?.code === PAYUNI_LOCAL_RATE_LIMIT_CODE && browserResult.beforeSubmit === true) receipt.sideEffects.paymentSubmissions = 0;
     if (browserResult?.diagnostic && typeof dependencies.onBrowserDiagnostic === "function") {
       // Printed by the CLI only; the receipt keeps its fixed shape.
       try { dependencies.onBrowserDiagnostic(browserResult.diagnostic); } catch { /* Diagnostics never change the result. */ }
@@ -685,12 +718,27 @@ export async function runLostCallbackPayment(input, dependencies = {}) {
     if (signedReturn !== "PAID") return fail(receipt, "PAYMENT_RETURN_REJECTED");
     receipt.checks.providerReturnedPaid = true;
 
+    // Every real trade query goes through the local rate guard; injected fakes only when a guard is injected too.
+    const queryGuard = dependencies.rateGuard
+      ?? (dependencies.queryProvider || dependencies.fetchImpl ? null : getDefaultPayuniRateGuard());
+    let queryGuardError = null;
+    const baseFetch = dependencies.fetchImpl ?? fetch;
+    const guardedFetch = queryGuard
+      ? async (...args) => {
+        const response = await baseFetch(...args);
+        try { queryGuard.recordResponse(response.status, "trade-query"); } catch (error) { queryGuardError = error; throw error; }
+        return response;
+      }
+      : baseFetch;
     const query = dependencies.queryProvider
-      ?? ((orderNumber) => queryProviderSettlement(orderNumber, { crypto, merchantId, fetchImpl: dependencies.fetchImpl ?? fetch }));
+      ?? ((orderNumber) => queryProviderSettlement(orderNumber, { crypto, merchantId, fetchImpl: guardedFetch }));
     let snapshot = null;
     for (let attempt = 1; attempt <= PROVIDER_QUERY_ATTEMPTS; attempt += 1) {
       receipt.provider.queryAttempts = attempt;
+      await queryGuard?.beforeRequest("trade-query");
       snapshot = await query(checkout.orderNumber);
+      // queryProviderSettlement folds a thrown error into QUERY_FAILED; a 403/429 must still stop the loop.
+      if (queryGuardError) throw queryGuardError;
       if (providerReportsPaid(snapshot)) break;
       if (attempt < PROVIDER_QUERY_ATTEMPTS) await wait(PROVIDER_QUERY_INTERVAL_MS);
     }
@@ -700,8 +748,8 @@ export async function runLostCallbackPayment(input, dependencies = {}) {
     receipt.result = "PAID_CALLBACK_WITHHELD";
     receipt.failure = "NONE";
     return receipt;
-  } catch {
-    return fail(receipt, "INTERNAL_REJECTED");
+  } catch (error) {
+    return fail(receipt, isPayuniRateLimitError(error) ? PAYUNI_LOCAL_RATE_LIMIT_CODE : "INTERNAL_REJECTED");
   }
 }
 
@@ -834,6 +882,9 @@ async function main() {
   if (process.env.RUNNER_TEMP) await writePayReceipt(safe, process.env.RUNNER_TEMP);
   console.log(`payuni_lost_callback_pay=${safe.result}; failure=${safe.failure}`);
   console.log(JSON.stringify(safe));
+  if (safe.failure === PAYUNI_LOCAL_RATE_LIMIT_CODE) {
+    console.log("payuni_lost_callback_note=本機 PayUni 頻率保護已停止這次執行（沒有繼續連 PayUni）；請等冷卻時間過後再跑，不要重試。");
+  }
   if (safe.result !== "PAID_CALLBACK_WITHHELD") process.exitCode = 2;
 }
 

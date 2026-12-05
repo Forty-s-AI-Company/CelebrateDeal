@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { createPayuniRateGuard } from "./lib/payuni-rate-guard.mjs";
 
 import {
   LOST_CALLBACK_SINK_PATH,
@@ -1064,4 +1066,92 @@ test("A4-05: a PayUni request that has waited longer than the stale limit is ign
   assert.equal(result.diagnostic.presubmit.status, "SETTLED");
   assert.equal(result.diagnostic.presubmit.payuniInflight, 0);
   assert.equal(result.diagnostic.presubmit.payuniIgnored, 1);
+});
+
+/** A real rate guard on a temp state file with a fake clock: nothing waits and nothing reaches PayUni. */
+function realGuard(options = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "drill-guard-"));
+  const clock = { at: 1_800_000_000_000 };
+  const guard = createPayuniRateGuard({
+    statePath: join(directory, "state.json"), env: {}, now: () => clock.at,
+    wait: async (milliseconds) => { clock.at += milliseconds; }, ...options,
+  });
+  return { guard, directory, clock, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
+}
+
+test("rate guard: the browser counts the UPP post and the one card submit, in that order", async () => {
+  const g = realGuard();
+  try {
+    const calls = [];
+    const guard = {
+      beforeRequest: async (label) => { calls.push(label); },
+      recordResponse: (status, label) => { calls.push(`${label}:${status}`); },
+      tripped: null,
+    };
+    const { playwright, log } = fakePlaywright({ dialogVisible: true, uppStatus: 200 });
+    const result = await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright, rateGuard: guard });
+    assert.equal(result.code, "PAYMENT_CONFIRMATION_DIALOG");
+    assert.deepEqual(calls, ["upp-post", "upp-post:200", "card-submit"]);
+    assert.equal(submitClicks(log), 1);
+  } finally { g.cleanup(); }
+});
+
+test("rate guard: a refused card submit stops before the click with PAYUNI_LOCAL_RATE_LIMIT", async () => {
+  const g = realGuard({ maxPerRun: 1 });
+  try {
+    const { playwright, log } = fakePlaywright({ uppStatus: 200 });
+    const result = await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright, rateGuard: g.guard });
+    assert.equal(result.code, "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.equal(result.beforeSubmit, true);
+    assert.equal(submitClicks(log), 0);
+    assert.equal(log.uppPosts.length, 1, "the UPP post was the one allowed hit");
+    assert.equal(log.closed, 1);
+  } finally { g.cleanup(); }
+});
+
+test("rate guard: a 403 from the UPP post records the cooldown, stops, and the next run is blocked before sending", async () => {
+  const g = realGuard();
+  try {
+    const first = fakePlaywright({ uppOk: false, uppStatus: 403 });
+    const result = await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright: first.playwright, rateGuard: g.guard });
+    assert.equal(result.code, "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.equal(first.log.uppPosts.length, 1);
+    assert.equal(submitClicks(first.log), 0);
+
+    const second = fakePlaywright({ uppStatus: 200 });
+    const next = createPayuniRateGuard({
+      statePath: g.guard.config.statePath, env: {}, now: () => g.clock.at, wait: async () => {},
+    });
+    const blocked = await defaultLostCallbackBrowser(BROWSER_INPUT, { playwright: second.playwright, rateGuard: next });
+    assert.equal(blocked.code, "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.equal(second.log.uppPosts.length, 0, "no request was sent during the cooldown");
+  } finally { g.cleanup(); }
+});
+
+test("rate guard: the pay phase reports PAYUNI_LOCAL_RATE_LIMIT, and a stop before the submit leaves no submission", async () => {
+  const before = dependencies({ browser: async () => ({ code: "PAYUNI_LOCAL_RATE_LIMIT", appCallbackRequests: 0, beforeSubmit: true }) });
+  const receipt = await runLostCallbackPayment(INPUT, before.deps);
+  assert.equal(receipt.result, "BLOCKED");
+  assert.equal(receipt.failure, "PAYUNI_LOCAL_RATE_LIMIT");
+  assert.equal(receipt.sideEffects.paymentSubmissions, 0);
+  assert.equal(validatePayReceipt(receipt), true);
+
+  const after = dependencies({ browser: async () => ({ code: "PAYUNI_LOCAL_RATE_LIMIT", appCallbackRequests: 0, beforeSubmit: false }) });
+  const submitted = await runLostCallbackPayment(INPUT, after.deps);
+  assert.equal(submitted.failure, "PAYUNI_LOCAL_RATE_LIMIT");
+  assert.equal(submitted.sideEffects.paymentSubmissions, 1, "a stop after the click may have submitted");
+});
+
+test("rate guard: every provider query is counted, and a refused budget stops the loop without querying", async () => {
+  const g = realGuard({ maxPerRun: 2 });
+  try {
+    const { deps, calls } = dependencies({
+      rateGuard: g.guard,
+      queryProvider: async () => { calls.queries += 1; return { status: "NOT_FOUND", rows: 0, settlement: null }; },
+    });
+    const receipt = await runLostCallbackPayment(INPUT, deps);
+    assert.equal(receipt.failure, "PAYUNI_LOCAL_RATE_LIMIT");
+    assert.equal(calls.queries, 2, "only the two allowed queries were sent");
+    assert.equal(g.guard.runCount, 2);
+  } finally { g.cleanup(); }
 });

@@ -441,7 +441,7 @@ test("payUniRequest rejects each non-string response envelope field", async () =
     ]) {
       outerResponse = invalidEnvelope;
       await assert.rejects(
-        () => payUniRequest("/api/trade/query", "2.0", { MerTradeNo: "order-private", Timestamp: 1 }),
+        () => payUniRequest("/api/trade/query", "2.0", { MerTradeNo: "order-private", Timestamp: 1 }, { guard: { beforeRequest: async () => {}, recordResponse: () => {} } }),
         (error) => error instanceof PayUniQueryFailure && error.failureStage === "response-envelope",
       );
     }
@@ -739,4 +739,72 @@ test("callback timeout diagnostics rebuild attempts instead of retaining caller 
     providerMessage: { category: "unavailable", jsonType: "absent", lengthBucket: "absent" },
   });
   assert.equal(JSON.stringify(diagnostic).includes(secret), false);
+});
+
+test("payUniRequest goes through the local PayUni rate guard and stops on a 403 without retrying", async () => {
+  const previous = {
+    fetch: globalThis.fetch,
+    hashKey: process.env.PAYUNI_SANDBOX_HASH_KEY,
+    hashIv: process.env.PAYUNI_SANDBOX_HASH_IV,
+    merchantId: process.env.PAYUNI_SANDBOX_MERCHANT_ID,
+  };
+  process.env.PAYUNI_SANDBOX_HASH_KEY = DIAGNOSTIC_HASH_KEY;
+  process.env.PAYUNI_SANDBOX_HASH_IV = "1234567890123456";
+  process.env.PAYUNI_SANDBOX_MERCHANT_ID = "merchant-test";
+  const events = [];
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    events.push("fetch");
+    return { ok: false, status: 403, text: async () => "" };
+  };
+  const limit = Object.assign(new Error("blocked"), { code: "PAYUNI_LOCAL_RATE_LIMIT", reason: "HTTP_403" });
+  const guard = {
+    beforeRequest: async () => { events.push("before"); },
+    recordResponse: (status) => { events.push(`status-${status}`); if (status === 403) throw limit; },
+  };
+  try {
+    await assert.rejects(
+      () => payUniRequest("/api/trade/query", "2.0", { MerTradeNo: "order-private", Timestamp: 1 }, { guard }),
+      (error) => error === limit,
+    );
+    assert.deepEqual(events, ["before", "fetch", "status-403"]);
+    assert.equal(fetchCalls, 1);
+
+    // A refused budget throws before any request leaves the machine.
+    fetchCalls = 0;
+    const refusing = { beforeRequest: async () => { throw limit; }, recordResponse: () => {} };
+    await assert.rejects(
+      () => payUniRequest("/api/trade/query", "2.0", { MerTradeNo: "order-private", Timestamp: 1 }, { guard: refusing }),
+      (error) => error === limit,
+    );
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = previous.fetch;
+    for (const [name, value] of Object.entries({
+      PAYUNI_SANDBOX_HASH_KEY: previous.hashKey,
+      PAYUNI_SANDBOX_HASH_IV: previous.hashIv,
+      PAYUNI_SANDBOX_MERCHANT_ID: previous.merchantId,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("reconcileCallbackTimeout stops querying after the local rate guard trips", async () => {
+  let calls = 0;
+  const reconciliation = await reconcileCallbackTimeout({
+    orderNumber: "order-private",
+    page: pageAt("https://sandbox-api.payuni.com.tw/api/upp"),
+    stage: "waiting-payment-callback",
+    query: async () => {
+      calls += 1;
+      throw Object.assign(new Error("blocked"), { code: "PAYUNI_LOCAL_RATE_LIMIT" });
+    },
+    sleep: async () => {},
+  });
+  assert.equal(calls, 1);
+  assert.equal(reconciliation.attempts.length, 1);
+  assert.equal(reconciliation.paidTransactionFound, false);
 });

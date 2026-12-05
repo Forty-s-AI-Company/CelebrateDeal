@@ -572,6 +572,10 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 
 證據記錄 `scenario | role | viewport | data state | result | revision/head | evidence | issue`，區分本機合成、外部 Sandbox 與 Production。問題回報附 severity、重現步驟、expected／actual、owner 及必要 console／network 證據；只存有界、去識別分類，不保存 raw log、URL query、header 或 payload。敏感旅程關閉可能保留 token／cookie／payload 的 trace／screenshot／video，改存有界且去識別的狀態；只有已確認不含敏感資訊的視覺 fixture 才保留影像。不得停用 assertions、盲改 snapshot、重試掩蓋固定失敗或把 external-required 改成 PASS。
 
+### 本機腳本連 PayUni 的頻率保護
+
+會連到 PayUni 的 QA 腳本（`payuni-lost-callback-drill`、`mvp-payuni-sandbox-e2e`、`payuni-sandbox-external-qa`、`payuni-issued-recovery-browser`，以及透過 `queryTransaction` 查詢的 runner）都經過 `scripts/lib/payuni-rate-guard.mjs`：每次連線（導覽、表單送出、API 呼叫；不含子資源）至少間隔 5 秒、單次執行最多 20 次、滾動一小時最多 60 次；PayUni 回 403／429 時記下 60 分鐘冷卻並立即停止，不重試。超限或冷卻中會在送出前以 `PAYUNI_LOCAL_RATE_LIMIT` 停下（drill／mvp 的 failure code，external-qa 的 receipt `checks.payuniRateGuard`）。狀態檔在 `~/.celebratedeal/payuni-rate-guard.json`，只存時間戳記與冷卻截止時間。可用 `PAYUNI_GUARD_MIN_INTERVAL_MS`、`PAYUNI_GUARD_MAX_PER_RUN`、`PAYUNI_GUARD_MAX_PER_HOUR`、`PAYUNI_GUARD_COOLDOWN_MS` 調整，但間隔不得低於 1000 ms、上限不得低於 1、冷卻不得低於 60 秒。
+
 ### Staging browser smoke（合併後自動部署流程）
 
 repo 改為私人（GitHub Team）後 merge queue 不再運作，PR 直接合併進 master。每次 master 有新 commit，`.github/workflows/staging-auto-deploy.yml` 會建立 `staging-deploy/<sha8>` 分支、以 Vercel API 部署測試站 Preview（只限 `celebrate-deal-staging`，ref 必須是 `staging-deploy/*`，拒絕 production）、等 READY、先通過下述 lineage 與受保護 master 檢查，且確認 master 未前進、alias 目前的 commit 是新 commit 的祖先（alias 只往前移），才把固定 alias 指向新部署，再以 alias 自證確認（細節與 owner 要放進專用 environment `staging-auto-deploy` 的 `VERCEL_STAGING_DEPLOY_TOKEN` 見 `docs/launch/staging-auto-deploy.md`）。browser smoke 在 alias 切換之後執行（run summary 會列出可直接執行的指令）。`<sha>` 為該 master commit 的完整 40 碼 SHA，`<host>` 為 Vercel 為該 SHA 建立的 `celebrate-deal-staging-*.vercel.app` immutable host：

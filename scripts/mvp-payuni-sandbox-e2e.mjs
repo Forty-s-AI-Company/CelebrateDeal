@@ -3,6 +3,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import {
+  PAYUNI_LOCAL_RATE_LIMIT_CODE,
+  getDefaultPayuniRateGuard,
+  isPayuniRateLimitError,
+  watchPayuniResponses,
+} from "./lib/payuni-rate-guard.mjs";
 import { STAGING_ALIAS_HOST, verifyAliasAttestation, verifyDeployment, verifyShaOnProtectedMaster } from "./secure-staging-runner.mjs";
 
 const SOURCE_SHA = /^[a-f0-9]{40}$/u;
@@ -154,6 +160,8 @@ const FAILURE_CODES = new Set([
   "SUBSCRIPTION_STATE_REJECTED",
   "RECONCILE_REJECTED",
   "NETWORK_REJECTED",
+  // The local PayUni rate guard (scripts/lib/payuni-rate-guard.mjs) refused to send, or PayUni answered 403/429.
+  PAYUNI_LOCAL_RATE_LIMIT_CODE,
   "INTERNAL_REJECTED",
 ]);
 const FIXTURE_HTTP_STATUSES = new Set([400, 403, 404, 429, 500, 502, 503, 504]);
@@ -2609,6 +2617,11 @@ export async function defaultBrowserSubmit(input, dependencies = {}) {
   });
   const context = await browser.newContext({ locale: "zh-TW" });
   const page = await context.newPage();
+  // Real runs always go through the local PayUni rate guard; a test that injects a fake Playwright
+  // is not reaching PayUni, so it only uses a guard that it injects itself.
+  const guard = dependencies.rateGuard ?? (dependencies.playwright ? null : getDefaultPayuniRateGuard());
+  // A 403/429 from a PayUni host records the cooldown and closes the context, so the flow stops and never retries.
+  const guardWatch = watchPayuniResponses(page, guard, () => { void context.close().catch(() => {}); });
   observePayUniSubmitDialogs(page, input.diagnostic);
   const payuniTraffic = trackPayUniRequests(page, Date.now, settleTiming(dependencies).staleRequestMs);
   const dialogsBeforeSubmit = countPayUniDialogsBeforeSubmit(page);
@@ -2671,6 +2684,7 @@ export async function defaultBrowserSubmit(input, dependencies = {}) {
     // exact response inside the same isolated browser context, then fulfill a
     // single exact-host navigation from the in-memory response. The encrypted
     // provider payload never enters logs, disk, or the receipt.
+    await guard?.beforeRequest("upp-post");
     apiPostSeen = true;
     const paymentDocument = await context.request.post(PAYUNI_UPP_URL, {
       form: input.formPayload,
@@ -2679,6 +2693,7 @@ export async function defaultBrowserSubmit(input, dependencies = {}) {
       timeout: REQUEST_TIMEOUT_MS,
     });
     apiStatus = paymentDocument.status();
+    guard?.recordResponse(apiStatus, "upp-post");
     if (!paymentDocument.ok()) throw new Error("PAYMENT_PROVIDER_HTTP_REJECTED");
     await page.route(PAYUNI_UPP_URL, (route) => route.fulfill({ response: paymentDocument }), { times: 1 });
     paymentPageOpened = true;
@@ -2702,6 +2717,8 @@ export async function defaultBrowserSubmit(input, dependencies = {}) {
       throw new Error("PAYMENT_FIELDS_UNSETTLED");
     }
     stage = "PAYMENT_SUBMIT_REJECTED";
+    // The one card submission counts as one PayUni hit; a refused budget stops before the click.
+    await guard?.beforeRequest("card-submit");
     markPayUniBrowserStep(input.diagnostic, "SUBMIT");
     dialogsBeforeSubmit.markSubmitted();
     await submitButton.click();
@@ -2745,6 +2762,7 @@ export async function defaultBrowserSubmit(input, dependencies = {}) {
     // The signed provider body remains in process memory until one replay. It never enters a receipt.
     return { mapped: true, firstStatus: 303, signedReturnBody, contentType: signedReturnContentType };
   } catch (error) {
+    if (isPayuniRateLimitError(error) || guardWatch.tripped()) return PAYUNI_LOCAL_RATE_LIMIT_CODE;
     await recordPayUniBrowserFailure(page, input.diagnostic, error, input.previewHost);
     if (stage !== "PAYMENT_PAGE_UNREACHED") return stage;
     if (!apiPostSeen) return "PAYMENT_FORM_NOT_SUBMITTED";
@@ -2770,6 +2788,11 @@ export async function defaultSubscriptionBrowserSubmit(input, dependencies = {})
   });
   const context = await browser.newContext({ locale: "zh-TW" });
   const page = await context.newPage();
+  // Real runs always go through the local PayUni rate guard; a test that injects a fake Playwright
+  // is not reaching PayUni, so it only uses a guard that it injects itself.
+  const guard = dependencies.rateGuard ?? (dependencies.playwright ? null : getDefaultPayuniRateGuard());
+  // A 403/429 from a PayUni host records the cooldown and closes the context, so the flow stops and never retries.
+  const guardWatch = watchPayuniResponses(page, guard, () => { void context.close().catch(() => {}); });
   observePayUniSubmitDialogs(page, input.diagnostic);
   const payuniTraffic = trackPayUniRequests(page, Date.now, settleTiming(dependencies).staleRequestMs);
   const dialogsBeforeSubmit = countPayUniDialogsBeforeSubmit(page);
@@ -2825,6 +2848,7 @@ export async function defaultSubscriptionBrowserSubmit(input, dependencies = {})
       : "PAYMENT_ATTEMPT_REJECTED";
 
     stage = "PAYMENT_PAGE_UNREACHED";
+    await guard?.beforeRequest("upp-post");
     apiPostSeen = true;
     const paymentDocument = await context.request.post(PAYUNI_UPP_URL, {
       form: formPayload,
@@ -2833,6 +2857,7 @@ export async function defaultSubscriptionBrowserSubmit(input, dependencies = {})
       timeout: REQUEST_TIMEOUT_MS,
     });
     apiStatus = paymentDocument.status();
+    guard?.recordResponse(apiStatus, "upp-post");
     if (!paymentDocument.ok()) throw new Error("PAYMENT_PROVIDER_HTTP_REJECTED");
     await page.route(PAYUNI_UPP_URL, (route) => route.fulfill({ response: paymentDocument }), { times: 1 });
     paymentPageOpened = true;
@@ -2850,6 +2875,8 @@ export async function defaultSubscriptionBrowserSubmit(input, dependencies = {})
       throw new Error("PAYMENT_FIELDS_UNSETTLED");
     }
     stage = "PAYMENT_SUBMIT_REJECTED";
+    // The one card submission counts as one PayUni hit; a refused budget stops before the submission is marked.
+    await guard?.beforeRequest("card-submit");
     if (input.markPaymentSubmission?.() !== true) return "PAYMENT_SUBMIT_REJECTED";
     markPayUniBrowserStep(input.diagnostic, "SUBMIT");
     dialogsBeforeSubmit.markSubmitted();
@@ -2877,6 +2904,7 @@ export async function defaultSubscriptionBrowserSubmit(input, dependencies = {})
     // reconciliation operations provide the trusted paid/refund evidence.
     return true;
   } catch (error) {
+    if (isPayuniRateLimitError(error) || guardWatch.tripped()) return PAYUNI_LOCAL_RATE_LIMIT_CODE;
     await recordPayUniBrowserFailure(page, input.diagnostic, error, input.previewHost);
     if (stage !== "PAYMENT_PAGE_UNREACHED") return stage;
     if (!apiPostSeen) return "PAYMENT_FORM_NOT_SUBMITTED";

@@ -20,7 +20,7 @@ function fixture({ available = true, status = "1", tradeNo = "synthetic_trade", 
       abort: async () => {}, continue: async () => { throw new Error("replacement must not be sent"); },
     });
   } };
-  const page = { setDefaultTimeout() {}, route: async () => {}, goto: async () => {},
+  const page = { setDefaultTimeout() {}, on() {}, route: async () => {}, goto: async () => {},
     url: () => prepared.checkout.formAction, getByText: () => locator, getByRole: () => submit,
     getByPlaceholder: (label, options) => {
       state.lookups.push({ label, exact: options?.exact === true });
@@ -31,7 +31,7 @@ function fixture({ available = true, status = "1", tradeNo = "synthetic_trade", 
     },
     locator: () => ({ ...locator, filter: () => ({ count: async () => 0 }) }), waitForTimeout: async () => {} };
   const context = { route: async (pattern, handler) => { routeHandler = handler; }, addCookies: async () => {}, newPage: async () => page,
-    request: { post: async () => { state.uppPosts++; return { ok: () => httpOk }; } } };
+    request: { post: async () => { state.uppPosts++; return { ok: () => httpOk, status: () => (httpOk ? 200 : 500) }; } } };
   const chromium = { launch: async input => { state.launch = input; return { newContext: async () => context,
     close: async () => { state.closed++; } }; } };
   const queryProvider = async () => {
@@ -97,6 +97,30 @@ test("rejects Production invocation before launching a browser", async () => {
   await assert.rejects(observeIssuedRecoveryBrowser(f.input, f.dependencies), /BROWSER_REJECTED/);
   assert.equal(f.state.launch, null);
 });
+test("rate guard: the UPP post and each card submit are counted, and a refused budget stops before the click", async () => {
+  const counted = fixture();
+  const calls = [];
+  await observeIssuedRecoveryBrowser(counted.input, { ...counted.dependencies, rateGuard: {
+    beforeRequest: async (label) => { calls.push(label); }, recordResponse: (status, label) => { calls.push(`${label}:${status}`); }, tripped: null } });
+  assert.deepEqual(calls, ["upp-post", "upp-post:200", "card-submit", "card-submit"]);
+  assert.equal(counted.state.cardSubmissions, 2);
+
+  const limit = Object.assign(new Error("blocked"), { code: "PAYUNI_LOCAL_RATE_LIMIT", reason: "PER_RUN" });
+  const refused = fixture();
+  await assert.rejects(observeIssuedRecoveryBrowser(refused.input, { ...refused.dependencies, rateGuard: {
+    beforeRequest: async (label) => { if (label === "card-submit") throw limit; }, recordResponse() {}, tripped: null } }), (error) => error === limit);
+  assert.equal(refused.state.cardSubmissions, 0);
+  assert.equal(refused.state.closed, 1);
+});
+
+test("rate guard: a 403 from PayUni stops the original-page observation without any retry", async () => {
+  const limit = Object.assign(new Error("blocked"), { code: "PAYUNI_LOCAL_RATE_LIMIT", reason: "HTTP_403" });
+  const f = fixture();
+  await assert.rejects(observeIssuedRecoveryBrowser(f.input, { ...f.dependencies, rateGuard: {
+    beforeRequest: async () => {}, recordResponse: (status) => { if (status === 200) throw limit; }, tripped: null } }), (error) => error === limit);
+  assert.equal(f.state.cardSubmissions, 0);
+});
+
 test("blocks a provider retry that attempts to rebuild the UPP checkout", async () => {
   const f = fixture({ replacementUpp: true });
   await assert.rejects(observeIssuedRecoveryBrowser(f.input, f.dependencies), /BROWSER_REJECTED/);
