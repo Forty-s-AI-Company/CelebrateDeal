@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   affiliateFindMany: vi.fn(),
   teamMembershipFindMany: vi.fn(),
   partnerFunnelPageFindMany: vi.fn(),
+  automationRuleFindMany: vi.fn(),
   draftFindFirst: vi.fn(),
   liveStepperForm: vi.fn(() => null),
   notFound: vi.fn(() => { throw new Error("NOT_FOUND"); }),
@@ -38,6 +39,7 @@ vi.mock("@/lib/db", () => ({
     affiliate: { findMany: mocks.affiliateFindMany },
     teamMembership: { findMany: mocks.teamMembershipFindMany },
     partnerFunnelPage: { findMany: mocks.partnerFunnelPageFindMany },
+    automationRule: { findMany: mocks.automationRuleFindMany },
     liveStudioDraft: { findFirst: mocks.draftFindFirst },
     liveInteractionRun: { count: async () => 0 },
   }),
@@ -110,6 +112,7 @@ beforeEach(() => {
   mocks.affiliateFindMany.mockResolvedValue([]);
   mocks.teamMembershipFindMany.mockResolvedValue([]);
   mocks.partnerFunnelPageFindMany.mockResolvedValue([]);
+  mocks.automationRuleFindMany.mockResolvedValue([]);
   mocks.draftFindFirst.mockResolvedValue(null);
 });
 

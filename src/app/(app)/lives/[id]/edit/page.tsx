@@ -7,6 +7,7 @@ import { requireVendorManagerContext } from "@/lib/auth";
 import { isFeatureEnabled } from "@/lib/feature-gates";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { loadFollowupTrioState } from "@/lib/automation-followup-trio";
 import { LiveStudioDraftPayloadSchema, parseStoredLiveStudioDraft, type LiveStudioDraftPayload } from "@/lib/live-studio-draft";
 import { LIVE_STUDIO_FIRST_STEP_INDEX, liveStudioStepSummary } from "@/lib/live-studio-steps";
 import { parseLiveQuotaPolicy } from "@/lib/live-quota-policy";
@@ -494,6 +495,7 @@ export default async function EditLivePage({
         projectId={scope.projectId}
         currentStatus={live.status}
         timeZone={vendor.timezone}
+        followupTrio={await loadFollowupTrioState(db, vendor)}
         fixedSessionSummaries={fixedSessionSummaries}
       />
     </>

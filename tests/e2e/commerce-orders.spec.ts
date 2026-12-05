@@ -18,7 +18,7 @@ import { PaymentWebhookPayload, processPaymentWebhook } from "../../src/lib/paym
 import { getRuntimeLivePublishReadiness } from "../../src/lib/live-runtime-readiness";
 import { publicLiveAvailabilityWhere } from "../../src/lib/sellable-live";
 import { navigateAndAssertDirectUrlGuard } from "./helpers/direct-url-guard";
-import { openLiveStudioAdvancedSettings } from "../fixtures/live-studio";
+import { openLiveStudioAdvancedSettings, openLiveStudioNotificationRules } from "../fixtures/live-studio";
 import { formatSanitizedAxeBlockingError } from "../../scripts/playwright-ci-reporter";
 import { seedBetaAgreementForLogin } from "./helpers/beta-agreement";
 import { enterLiveWithNickname } from "./helpers/live-viewer-nickname";
@@ -2164,6 +2164,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await expect(registrationTemplate.locator(`option[value="${fixture.reminderTemplateId}"]`)).toHaveCount(0);
     await registrationTemplate.selectOption(fixture.registrationTemplateId);
 
+    await openLiveStudioNotificationRules(page);
     const notificationEditor = emailPanel.getByRole("region", { name: "選配通知規則" });
     await notificationEditor.getByRole("button", { name: "新增開播前通知", exact: true }).click();
     const reminderTemplate = notificationEditor.getByRole("combobox", { name: "開播前第 1 則 Email 模板", exact: true });

@@ -96,7 +96,7 @@ beforeEach(() => {
   mocks.runWatchProgressAutomation.mockResolvedValue({ vendors: 1, candidates: 4, examined: 4, completed: 3, skipped: 0, failed: 0, duplicate: 1, duplicatePerson: 2, errors: 0, scanCutShort: false, backlogNearLookback: false });
 });
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 function request(secret?: string, method = "POST") {
   return new Request("https://app.example.test/api/jobs/email-deliveries", {
@@ -243,7 +243,7 @@ describe("POST /api/jobs/email-deliveries", () => {
 
   it("fails closed without leaking processing errors", async () => {
     const error = new Error("provider-secret-response");
-    mocks.processDueEmailDeliveries.mockRejectedValue(error);
+    mocks.processLegacyReminderCutovers.mockRejectedValue(error);
     const response = await POST(request("g7-07-job-secret"));
     const body = await response.json();
 
@@ -255,6 +255,20 @@ describe("POST /api/jobs/email-deliveries", () => {
       operation: "process_due",
       status: "failed",
     });
+  });
+
+  it("does not let a failing time-bound dispatch abort LINE, learner notifications or the sequence work (WO-B10 review m1)", async () => {
+    const error = new Error("dispatch-private-detail");
+    mocks.processDueEmailDeliveries.mockRejectedValue(error);
+    const response = await POST(request("g7-07-job-secret"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, processed: 0, results: [], sequenceSkipped: false });
+    expect(mocks.processDueLineDeliveries).toHaveBeenCalledOnce();
+    expect(mocks.processDueLearnerNotifications).toHaveBeenCalledOnce();
+    expect(mocks.processDueSequenceEmailDeliveries).toHaveBeenCalledOnce();
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(error, { source: "email_delivery_job", operation: "time_bound_dispatch", status: "failed" });
+    expect(JSON.stringify(body)).not.toContain("private-detail");
   });
 
   it("does not let bounded future repair failure block already due dispatch", async () => {
@@ -512,9 +526,59 @@ describe("GET /api/jobs/email-deliveries", () => {
     expect(mocks.processDueLearnerNotifications).not.toHaveBeenCalled();
     expect(mocks.processDueEmailDeliveries).not.toHaveBeenCalled();
 
+    const before = Date.now();
     const response = await GET(request("g7-21-cron-secret", "GET"));
     expect(response.status).toBe(200);
-    expect(mocks.processDueEmailDeliveries).toHaveBeenCalledExactlyOnceWith();
+    // WO-B10: the time-bound pass gets a deadline inside the round's budget.
+    expect(mocks.processDueEmailDeliveries).toHaveBeenCalledExactlyOnceWith({ deadline: expect.any(Number) });
+    const { deadline } = mocks.processDueEmailDeliveries.mock.calls[0]![0] as { deadline: number };
+    expect(deadline).toBeGreaterThanOrEqual(before + 10_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 25_000);
+  });
+
+  it("leaves the sequence work its start even when the dispatch uses its whole budget (WO-B10 review M2)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2026-12-06T00:00:00.000Z").getTime();
+    vi.setSystemTime(start);
+    // A large EMAIL_DELIVERY_BATCH_LIMIT: the pass runs to its deadline and
+    // its last provider call takes the full 10 s.
+    mocks.processDueEmailDeliveries.mockImplementationOnce(async ({ deadline }: { deadline: number }) => {
+      vi.setSystemTime(deadline + 10_000);
+      return [];
+    });
+    // LINE takes 5 s and learner notifications their whole 20 s deadline.
+    mocks.processDueLineDeliveries.mockImplementationOnce(async () => {
+      vi.setSystemTime(Date.now() + 5_000);
+      return [];
+    });
+    mocks.processDueLearnerNotifications.mockImplementationOnce(async () => {
+      vi.setSystemTime(Date.now() + 20_000);
+      return { results: [], backlog: null };
+    });
+    const body = await (await GET(request("g7-21-cron-secret", "GET"))).json();
+    const { deadline } = mocks.processDueEmailDeliveries.mock.calls[0]![0] as { deadline: number };
+    expect(deadline).toBe(start + 25_000);
+    expect(body.sequenceSkipped).toBe(false);
+    expect(mocks.processDueDelayedStepRuns).toHaveBeenCalledWith(expect.objectContaining({ deadline: start + 100_000 }));
+    expect(mocks.processDueSequenceEmailDeliveries).toHaveBeenCalledOnce();
+  });
+
+  it("reports a daily-limit skip and a single-row dispatch error as allowed statuses", async () => {
+    mocks.processDueEmailDeliveries.mockResolvedValue([
+      { deliveryId: "private-skipped", status: "skipped_daily_limit" },
+      { deliveryId: "private-error", status: "dispatch_error" },
+    ]);
+    const body = await (await GET(request("g7-21-cron-secret", "GET"))).json();
+    expect(body.results).toEqual([{ status: "skipped_daily_limit" }, { status: "dispatch_error" }]);
+    expect(JSON.stringify(body)).not.toContain("private-");
+  });
+
+  it("reports a daily-limit deferral as an allowed status, without tenant data", async () => {
+    mocks.processDueEmailDeliveries.mockResolvedValue([{ deliveryId: "private-deferred", status: "deferred_daily_limit" }]);
+    const response = await GET(request("g7-21-cron-secret", "GET"));
+    const body = await response.json();
+    expect(body.results).toEqual([{ status: "deferred_daily_limit" }]);
+    expect(JSON.stringify(body)).not.toContain("private-deferred");
   });
 
   it("fails closed when CRON_SECRET is not configured", async () => {

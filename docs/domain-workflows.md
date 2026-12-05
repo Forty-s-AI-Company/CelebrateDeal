@@ -167,6 +167,32 @@
 
 回歸測試：`src/lib/safe-recipient-name.test.ts`、`src/lib/email-delivery-recipient-name.test.ts`、`src/lib/commerce-order-email.test.ts`、`src/lib/automation-generic-email.test.ts`，以及 DB 測試 `src/lib/sequence-email-dispatch.db.test.ts`（經真正的寄送流程檢查 HTML 與純文字）、`src/lib/live-notification-delivery.db.test.ts`、`src/lib/live-session-switch.db.test.ts`（經報名 API：已驗證報名的「你已報名」通知帶它自己存的姓名，不帶這次請求填的姓名）；共用案例在 `src/test/recipient-name-cases.ts`。
 
+### 寄送吞吐、每日上限與失敗原因（WO-B10，2026-12）
+
+設定都在 `src/lib/email-delivery-limits.ts`，部署前由 `getEnvCheckReport` 檢查；值不合法時 preflight 失敗，執行時退回預設值。
+
+- **每輪吞吐**：`EMAIL_DELIVERY_BATCH_LIMIT`（1–500，未設定＝20，與先前相同）是 `/api/jobs/email-deliveries` 每輪處理的有時效信件數（序列信與自動化延遲信另有自己的額度）。這一段從整輪開始算 25 秒後不再開始新的寄送，前面的段落跑太久時至少保留 10 秒（`emailDeliveryDispatchDeadline`）。25 秒＋最後一封的供應商呼叫上限 10 秒＋後面 LINE、學員通知（自己 20 秒截止）、未來提醒修復、草稿清除的保留 25 秒＝序列工作的 60 秒起跑門檻（`email-delivery-limits.test.ts` 檢查這個加總，route 測試模擬整段用滿時序列工作仍會執行）。所以批次數字調多大都不會把序列與延遲步驟擠出這一輪；前面段落本身超過 15 秒時，最短保留的 10 秒可能讓序列工作延到下一輪（有時效的信優先，序列本來就是最可延後的一段，會回報 `email_sequences_skipped`）。每封仍走 `dispatchEmailDelivery` 的 compare-and-set 租約，兩輪同時跑也不會重複寄。
+- **單封失敗不中斷整輪**：`dispatchDueBatch` 逐封 try/catch，一封的 transaction 逾時、deadlock 或查詢錯誤只回報監控（`source: "email_delivery"`、`operation: "dispatch"`）並在結果記 `dispatch_error`，同一輪繼續寄其他封；錯誤發生在租約 transaction 內時已回滾，維持 `queued`／`failed`，下一輪再試；發生在搶到租約之後時，那封維持 `sending`，等租約逾時回收成 `failed` 後再試。整段失敗時 route 回報 `time_bound_dispatch`，LINE、學員通知與序列工作照常執行。
+- **每商家每日上限**：`EMAIL_DAILY_LIMIT_PER_VENDOR`（未設定＝1,000，owner 尚未定 D-3）、`EMAIL_DAILY_LIMIT_ENFORCED`（只有 `true` 才強制；未設定＝只統計）。用量＝這家商家台灣時間當天已寄出（`sentAt`）＋正在寄送中（`sending`）的封數，用 `EmailDelivery` 依 `vendorId` 計數，不加資料表。
+- **強制時依信件種類處理**（`dailyLimitClass`）：
+  - **交易與驗證類**（報名成功、付款收據 `order_paid`、手動票券、指定場次取消與已報名通知、立即執行的自動化信（含諮詢預約確認）、學員登入連結、Email 驗證信；未列出的 trigger 也算這類）：一律照常寄出，只計入用量。
+  - **會過期的提醒**（`live_reminder`、`before_live`、`during_live`）：用量達上限時這封和這家商家其他已到期的提醒（每次最多 500 封）直接結束為 `suppressed`、`lastErrorCode = daily_limit_skipped`，寄送紀錄顯示「因每日上限未寄出」，不偽裝成被新排程取代；不用 `superseded` 是因為被取代的提醒會被重新排程救回。
+  - **行銷類**（追銷序列、自動化延遲信、課後通知）：用量達上限的 80%（`EMAIL_DAILY_LIMIT_MARKETING_SHARE`）就先延後，把剩下的額度留給提醒。這封和這家商家其他已到期的行銷信（每次最多 500 封）一起把 `nextAttemptAt` 延到隔天台灣時間 0 點，不搶租約、不用掉重試次數、狀態不變（`queued` 或 `failed`），不算失敗。
+  - 用量檢查與搶租約在同一個 transaction 內、以商家層 advisory lock 排隊，多個 job 或寄送掛勾同時跑也不會超過門檻；一次處理整批也讓這家商家不佔用其他商家這一輪的名額。延後與略過都寫稽核紀錄（`email_delivery_deferred_daily_limit`／`email_delivery_skipped_daily_limit`，含延後前的失敗代碼）。
+- **延後標記**：`lastErrorCode` 為 `daily_limit_deferred`，原本已有失敗原因時寫成 `daily_limit_deferred:<原代碼>`，不覆蓋原本的失敗原因；寄送紀錄同時顯示延後說明與「延後前的狀況」。搶到租約時才清掉。
+- **延後中的信不開放「重新排程」**（複審 R-m2）：`canManuallyRequeueEmailDelivery` 對帶延後標記的信一律回 false，畫面不顯示按鈕，`requeueEmailDelivery` 也回 `ineligible`、不改資料；它會在預計處理時間自動寄出，手動重排會繞過每日上限。
+- **隔天恢復**：每頁先取一般到期的信，再取被延後的積壓，所以隔天 0 點放出的積壓不會排在新的提醒與確認信前面；積壓照當天的門檻繼續寄。序列信與延遲自動化信的寄送前檢查會取代建立超過 6 小時的信，被延後的信以放出時間（`nextAttemptAt`）代替建立時間計算，不會因延後被丟掉。
+- **放出時間跟著信走**（複審 R-m1）：序列信與延遲自動化信搶到租約時，延後標記換成 `daily_limit_released:<放出時間毫秒>`；之後失敗寫成 `daily_limit_released:<毫秒>:<失敗代碼>`，租約逾時回收、手動重新排程也都保留這段時間，所以重試時的 6 小時判斷一直用放出時間，不會改回建立時間把信丟掉。寄出成功時清掉。寄送紀錄只顯示標記後面的失敗原因（沒有失敗時不顯示），可否重排也看那個失敗原因。其他種類的信沒有 6 小時判斷，不寫這個標記。
+- **回滾**：把 `EMAIL_DAILY_LIMIT_ENFORCED` 移除或設 `false` 後，每輪寄信工作開始時 `releaseDailyLimitDeferrals` 把還在等隔天的信放出到現在（保留標記，讓上一點的時間計算照樣成立），不用等到隔天。
+- 延遲步驟 worker 計算待寄序列信（`countPendingSequenceEmails`）時不算被延到之後的信，一家商家的積壓不會佔掉所有商家建立新步驟信的額度。
+- **寄送紀錄頁**（`/messages/deliveries`）：未強制時只顯示「今日已寄 X 封」並說明尚未設定每日上限（不顯示預設的 1,000）；強制時顯示「今日已寄 X／上限 Y」、因上限延後與今日因上限未寄出的提醒封數，並逐類說明上面的規則，達 80% 與達上限各有提示。失敗原因由 `describeEmailDeliveryReason`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話與色調：寄送問題紅色、延後藍色、因上限未寄出橘色，退訂、黑名單、被新設定取代、場次取消或改報（`session_cancelled`／`session_changed`）、收件人已購買而停止序列或自動化延遲步驟（`sequence_recipient_purchased`／`automation_recipient_purchased`，後者由 B5 寫入）等正常結果灰色；未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。一個原始碼掃描測試確認寫進 `EmailDelivery.lastErrorCode` 的代碼都有白話說明，另一個掃描 `src/lib` 所有匯出的 `*_SUPERSEDED_CODE` 常數。
+- **開啟強制前**：
+  - 上線後 `EmailDelivery` 變大時，用量計數需要 `(vendorId, status, sentAt)` 索引（目前沒有，交易逾時 15 秒）；要另開 migration 加並登記 `PRISMA_INVARIANTS.md`，不在本次範圍（複審 R-m4）。
+  - 同一序列的後一步可能在前一步被延後時先建立、先寄出，造成順序顛倒；商家長期超過行銷門檻時，延遲步驟 worker 仍會為它建立新步驟信，積壓越堆越多。開啟前要讓 worker 跳過超過行銷門檻的商家（複審 R-m3）。
+- 退信與投訴不在此範圍（D4）。
+
+回歸測試：`src/lib/email-delivery.db.test.ts`（交易類不延後、行銷類 80% 延後並保留原失敗原因、提醒達上限略過、跨商家隔離、隔天新信先於積壓並以放出時間計算、放出後失敗重試／租約回收／手動重排仍用放出時間、延後中的信不能重排、關閉強制後下一輪放出、單封 transaction 失敗不中斷且可重試、同一刻多封寄送不超過門檻、兩輪並發不重複搶、未強制不延後）、`src/lib/email-delivery-limits.test.ts`（分類、門檻、標記、時間預算加總）、`src/lib/email-delivery-error-reasons.test.ts`（含代碼覆蓋掃描與色調）、`src/components/email-delivery-operations-workbench.test.tsx`、`src/app/api/jobs/email-deliveries/route.test.ts`（時間預算、單段失敗不中斷）、`src/lib/env.test.ts`。
+
 ### 自動化規則（F-4：既有缺口、延遲步驟、付款完成）
 
 設計見 `docs/product/delayed-steps-design.md` 第 8 節。規則在 `/settings/automations`（全商家）與漏斗編輯器（只限該漏斗頁的 `form_registered`＋貼標籤）管理；事件發生時，規則的「立即執行」動作在同一個 request 內同步執行（`src/lib/automation-workflow.ts`；`payment_paid` 例外，在付款 webhook 回應之後執行，見下方「付款完成」；`form_no_show` 由 Email job 在場次結束後執行，見下方「報名後未出席直播」），延遲步驟由 job 之後執行（見下方「延遲步驟」）。
@@ -273,7 +299,31 @@
   - **停用規則**：`/settings/automations` 與漏斗編輯器的停用都在同一個交易內先鎖住規則（`lock_timeout` 5 秒，逾時回「規則正在被其他人修改或執行」；PostgreSQL 以每次取鎖分別計時，排在另一個等待者後面時要先等列的 tuple 鎖、再等持有者的交易，所以最多約 10 秒，仍在交易的 15 秒上限內），再把這條規則所有進行中的進度標成停止（`definition_paused`），所以停用後在下一步到期前又啟用，也不會繼續執行。worker 執行每一步前會再確認規則仍啟用，停用剛好發生在執行途中時，已建立的信在寄送前被略過。
   - **Email**：沿用立即動作的規則（行銷信、附退訂連結、建立時查退訂與黑名單、寄送前再查）。延遲步驟只寄給已確認的地址：報名要已完成 Email 驗證；諮詢預約的地址是公開表單填的，要本商家有同一個 Email（忽略大小寫與前後空白後完全相同）的已驗證報名才寄（比對走 partial index `FormSubmission_verified_email_normalized_idx`，Q-12）；訂單的買家 Email 要有同樣的已驗證報名，或登入過本商家學員專區（Q-09，見上方「付款完成」）。沒有確認時這一步的 Email 記為略過（`recipient_unverified`，日誌說明欄顯示「收件人的 Email 尚未在本商家完成驗證」），其他動作照做；立即動作不受影響。這些信是 `automation_step`，與序列信共用每輪 20 封的寄送額度、佇列上限與商家間的公平分配（一步的 Email 放不進這一輪剩下的額度就整步等下一輪），所以不會繞過序列信的全平台上限；建立超過 6 小時仍未寄出，或寄送前規則已停用、那個人的進度已停止，就略過。續跑中的步驟依第一次執行時記下的動作判斷要不要佔寄送額度。沒有 Email 的步驟（只貼標籤、LINE、派券）不受寄送額度影響，佇列滿或沒有設定寄信服務時照常執行；這一段每輪最多 200 個進度（也受這一輪剩下的 run 預算限制），在商家之間輪流（每家最早到期的一筆先，再輪第二筆），單一商家大量到期時不會佔滿整輪（Q-12）。已知限制：輪流的查詢要先取出全部到期、下一步不含 Email 的進度才能排名次，積壓量大時成本線性成長（合成資料 10 萬筆約 0.5 秒），正式開放給一般商家前需觀察。退訂只會讓之後的 Email 被略過，不會停止整條進度。寄送紀錄頁的類型篩選可選「自動化延遲信」。
   - **修改**：owner 與 admin 在規則下方新增、修改、刪除步驟（每個 Server Action 都綁目前商家，修改時先鎖住規則；含 LINE 推播或會發派券 LINE 通知的規則 admin 只能刪除步驟，見上方「LINE 推播」）。修改的步驟保留原本的 id；有人跑到一半時，比他目前進度早的新步驟不補做、停用或刪除的步驟直接跳過、改延遲的步驟照新時間，已執行過的那一步改了時間也不會再執行一次。觸發條件被隱藏的規則只能刪除步驟。
-  - **不做**：視覺化流程編輯器；「到現在還沒買」條件；修改規則的立即動作（照舊只能在建立時設定）。（`payment_paid` 的延遲步驟已在 Q-09 完成，見上方「付款完成」。）
+  - **不做**：視覺化流程編輯器；後台可自選的「到現在還沒買」條件（唯一例外是追單三件套「看過沒買」的 `stopOnPurchase`，只能由一鍵套用建立，見下方「追單三件套」）；修改規則的立即動作（照舊只能在建立時設定）。（`payment_paid` 的延遲步驟已在 Q-09 完成，見上方「付款完成」。）
+
+### 追單三件套（WO-B5，2026-12）
+
+直播精靈「通知」步驟的「追單三件套」一鍵建立三條自動化規則。程式在 `src/lib/automation-followup-trio.ts`（定義、冪等建立、狀態）、`src/lib/automation-followup-trio-content.ts`（預設文案與畫面文字）、`src/app/actions/automation-followup-trio-actions.ts`（Server Action）、`src/components/live-followup-trio.tsx`（精靈區塊）。
+
+- **三條規則**（預設值是程式常數，沒有 migration）：
+  - **未到場**：`form_no_show`，條件 `always`，立即寄平台內建回放信 `webinar_replay`（場次結束約 30 分鐘後，由「報名後未出席直播」的 job 判斷；直播沒開回放時不寄）。內容不能改。需要 `automation_form_no_show`。
+  - **看過沒買**：`viewer_watch_progress`，條件 `{ type: "watch_percent_gte", percent: 50, stopOnPurchase: true }`；立即動作只有貼標籤「看過直播」，一個延遲步驟 1440 分鐘（1 天）後寄 `generic_message` 追蹤信。需要 `automation_watch_progress` 與 `automation_delayed_steps`。
+  - **已購買**：`payment_paid`，條件 `order_amount_gte` 100 分（NT$1），立即寄 `generic_message` 感謝與入門信。不需要封測授權。這條對商家**所有訂單**觸發（不只直播的商品），精靈畫面寫明。
+- **一律建立為停用**：三條都是 `isActive: false`，商家到 `/settings/automations` 逐條啟用；啟用時照既有規則再查一次授權（`trigger_unavailable`）。有 `stopOnPurchase` 的規則另外要有 `automation_delayed_steps`（`automationRuleBlockedWithoutDelayedSteps`）：沒有時設定頁不顯示「啟用」並說明原因，直接送出也會被擋（`delayed_steps_unavailable`），因為追蹤信放在延遲步驟裡，沒有授權只會貼標籤、不會寄信。已啟用的規則在授權收回後照舊只貼標籤。`payment_paid` 規則停用期間付款的訂單不會補寄（owner 2026-11-14 決定）。
+- **封測授權**：精靈不會開通任何授權。商家缺授權的規則顯示「需由平台開通：…」，套用時不建立（`needs_platform`），其他規則照建；平台開通後再按一次就補上。全部規則都不能建立時不顯示按鈕。
+- **全有全無與冪等**：三條規則在**同一個交易**裡建立（`applyFollowupTrio`），稽核紀錄也在交易內寫；任何一步失敗整次都不建立。規則 id 由商家與種類決定（`followupTrioRuleId`：`aft_` + sha256 前 32 字元），以 `createMany … skipDuplicates`（`ON CONFLICT DO NOTHING`）寫入，寫入成功才建延遲步驟。所以連按兩次、兩個分頁同時按，都只有一條規則、一個步驟；商家刪掉的規則下次套用會重建。每條規則回報一個結果：`created`、`step_restored`、`exists`、`needs_platform`、`skipped`，畫面照實際結果顯示。
+- **補回延遲步驟**：「看過沒買」規則還在、但延遲步驟被商家刪光時，精靈顯示「只會貼標籤、不會寄信」。規則**停用中**時，再按一次一鍵套用會在鎖住該規則（`FOR UPDATE`）後補回 1 天後的追蹤信步驟、重排進行中的進度，並寫 `restore_automation_followup_trio_step` AuditLog。規則**啟用中**時不補回（結果 `step_missing_active`）：補回會立刻開始寄信，商家沒有另外確認；精靈說明要先到自動化設定停用再按（複審 R-1）。鎖住規則後才讀啟用狀態，所以和同時切換開關不會錯開。已有步驟時不動。
+- **等鎖上限**：套用交易一開始設 `SET LOCAL lock_timeout = '5s'`（與步驟編輯、開關相同）。規則被 worker、步驟編輯或開關鎖住超過 5 秒時整次不寫入，回「規則正在被其他人修改或執行，這次沒有建立或補回任何規則」（複審 N-1）。
+- **已有付款完成規則**：商家已有其他 `payment_paid` 規則時，精靈提示兩條都啟用可能寄兩封感謝信，預設不建立「已購買」（結果 `skipped`），商家勾選「也建立「已購買」規則」才建立。精靈只有在商家勾選時才送 `purchased_choice=create`，其他情況不送，由伺服器在交易內依當下的規則判斷，所以頁面載入後另一個分頁新增的付款規則也會算進去（複審 R-2）。伺服器仍接受 `skip`。
+- **租戶邊界**：請求只帶兩封信的主旨與內容，不帶任何 id；商家是 session 的，所有讀寫都綁 `vendorId`。owner 與 admin 可用（`requireVendorManagerMember`，與 `/settings/automations` 相同），驗 CSRF，每條新建規則在同一個交易內寫一筆 `create_automation_followup_trio` AuditLog。
+- **信件內容**：套用前可在精靈修改「看過沒買」與「已購買」的主旨與內容，伺服器照 `generic_message` 規則驗證（不能有連結或網址、主旨一行、只能用該觸發條件提供的變數：看過沒買是 `{{name}}`、`{{live_title}}`、`{{vendor_name}}`，已購買只有 `{{vendor_name}}`）；不符時整次不建立並標出哪一封。這些欄位沒有 `name`、change 事件在區塊內停止，不進直播草稿也不隨直播送出。
+- **買了就停（`stopOnPurchase`）**：只有 `watch_percent_gte` 與 `watch_minutes_gte` 接受 `stopOnPurchase: true`（`automationConditionStopsOnPurchase`）。「購買」與 Email 序列的「買了就停」相同（`hasSubjectPurchasedSince`）：本商家、同一個客戶鍵（`automationCustomerKeyHash`）、非測試單、狀態 `paid`／`partially_refunded`／`refunded`、付款時間不早於報名時間；任何商品都算，退款不恢復（owner 2026-11-17 決定）。**起算點是同一場直播、同一 Email（去空白、不分大小寫）最早的那筆報名**（`hasRegistrantPurchasedSinceRegistering`）：用兩個表單報名同一場時，第一次報名後的購買就會停止。報名這場直播之前的購買不算：以前買過的老客戶，這次看過但沒買，照樣收到追蹤信（owner 2026-12 決定，信追的是「這一場直播的報名之後有沒有買」），精靈與預設說明寫明。找不到報名時視為已購買（fail closed）。三個檢查點共用這個判斷：
+  1. **觸發時**（`runWatchProgressAutomation`）：候選事件的規則有 `stopOnPurchase` 時才查購買，事件帶 `hasPurchased`；條件要求 `hasPurchased === false`，查不到（`undefined`）時不成立（fail closed）。只因購買而不成立的事件記一筆 `skipped` 執行紀錄，所以不會被重新撈起，也不貼標籤、不建延遲步驟進度。
+  2. **步驟到點時**（`processClaimedAutomationRun`）：`automationRunStoppedByPurchase` 為真就停止進度（`cancelled / purchased`），不寄信。進度缺報名或客戶鍵、報名已不屬於本商家時同樣停止。
+  3. **寄送前**（`dispatchEmailDelivery`）：已排隊的延遲步驟信再查一次，收件者已購買就改 `superseded`、`lastErrorCode: automation_recipient_purchased`（寄送營運台顯示說明）。
+- **規則套用到全部直播**：自動化規則是全商家的，精靈畫面寫明「規則套用到你所有的直播」。
+- **未到場誤判**：精靈在「未到場」下方顯示只能辨識報名驗證裝置的說明（見上方「報名後未出席直播」的「涵蓋不到的情況」）。
+- **選配通知規則收合**：同一步驟的「選配通知規則」（直播本身的開播前／直播中／課後通知）改成預設收合的 `<details data-notification-rules>`，摘要顯示「已設定 N 條」或「尚未設定」；焦點移進去（例如建立模板後）會自動展開。
 
 ### 單場報表的出席區塊（WO-D3，2026-12）
 

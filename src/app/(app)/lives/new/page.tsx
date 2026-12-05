@@ -8,6 +8,7 @@ import { ProjectBoundNotice, ProjectUnboundNotice } from "@/components/project-u
 import { resolveBoundProjectName, resolveDefaultProjectCandidate } from "@/lib/sales-project-scope";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { loadFollowupTrioState } from "@/lib/automation-followup-trio";
 import { LiveStudioDraftPayloadSchema, parseStoredLiveStudioDraft } from "@/lib/live-studio-draft";
 import { liveStudioStepAt, liveStudioStepSummary } from "@/lib/live-studio-steps";
 import { liveReadyVideoWhere } from "@/lib/live-video-readiness";
@@ -210,6 +211,7 @@ export default async function NewLivePage({ searchParams }: { searchParams: Prom
         invalidField={invalidField}
         initialDraft={initialDraft}
         timeZone={vendor.timezone}
+        followupTrio={await loadFollowupTrioState(db, vendor)}
       />
     </>
   );

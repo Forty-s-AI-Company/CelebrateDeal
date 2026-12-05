@@ -4,6 +4,7 @@ import {
   AUTOMATION_EXECUTION_RECLAIM_AFTER_MS,
   AUTOMATION_WATCH_DURATION_FEATURE,
   AUTOMATION_WATCH_PROGRESS_FEATURE,
+  automationConditionStopsOnPurchase,
   automationCustomerKeyHash,
   dispatchAutomationEvent,
   parseAutomationRule,
@@ -11,7 +12,7 @@ import {
   watchProgressRulePercent,
 } from "@/lib/automation-workflow";
 import { getDb } from "@/lib/db";
-import { utcTimestamp } from "@/lib/delayed-step-runs";
+import { hasRegistrantPurchasedSinceRegistering, utcTimestamp } from "@/lib/delayed-step-runs";
 import { WATCH_PROGRESS_LIVE_SELECT, watchProgressLengthSeconds, watchProgressPercent } from "@/lib/live-watch-progress";
 import { captureOperationalError } from "@/lib/monitoring";
 
@@ -157,7 +158,8 @@ type WatchTrigger = "viewer_watch_progress" | "webinar_attended_duration_gte";
 
 type PercentRule = { id: string; percent: number };
 type MinutesRule = { id: string; minutes: number };
-type RunnableRules = { percent: PercentRule[]; minutes: MinutesRule[] };
+/** `stopOnPurchase`: ids of the rules whose condition stops on a purchase (WO-B5, automationConditionStopsOnPurchase). */
+type RunnableRules = { percent: PercentRule[]; minutes: MinutesRule[]; stopOnPurchase: string[] };
 
 type Candidate = {
   vendorId: string;
@@ -217,7 +219,7 @@ async function vendorsWithRules(db: Db, now: Date, onlyVendorIds: string[] | und
     // An unparseable rule, or one with the old watch-seconds condition, never
     // writes a log, so it would be chosen again every run: leave it out.
     if (!parseAutomationRule(rule)) continue;
-    const entry = byVendor.get(rule.vendorId) ?? { percent: [], minutes: [] };
+    const entry = byVendor.get(rule.vendorId) ?? { percent: [], minutes: [], stopOnPurchase: [] };
     if (rule.trigger === "viewer_watch_progress") {
       const percent = watchProgressRulePercent(rule.condition);
       if (percent === null) continue;
@@ -227,13 +229,14 @@ async function vendorsWithRules(db: Db, now: Date, onlyVendorIds: string[] | und
       if (minutes === null) continue;
       entry.minutes.push({ id: rule.id, minutes });
     }
+    if (automationConditionStopsOnPurchase(rule.condition)) entry.stopOnPurchase.push(rule.id);
     byVendor.set(rule.vendorId, entry);
   }
   const vendors = [...byVendor.keys()];
   const offset = vendors.length ? Math.floor(now.getTime() / 60_000) % vendors.length : 0;
   return [...vendors.slice(offset), ...vendors.slice(0, offset)]
     .slice(0, WATCH_PROGRESS_VENDOR_LIMIT)
-    .map((vendorId) => ({ vendorId, rules: byVendor.get(vendorId) ?? { percent: [], minutes: [] } }));
+    .map((vendorId) => ({ vendorId, rules: byVendor.get(vendorId) ?? { percent: [], minutes: [], stopOnPurchase: [] } }));
 }
 
 /** Earliest first (orderAt); then registration, trigger and threshold, so the order is stable. */
@@ -559,6 +562,7 @@ export async function runWatchProgressAutomation(options: {
   const scanStop = () => clock() - startedAt >= deadlineMs * SCAN_SHARE_OF_DEADLINE;
 
   const vendors = await vendorsWithRules(db, now, options.vendorIds);
+  const stopOnPurchaseRuleIds = new Set(vendors.flatMap(({ rules }) => rules.stopOnPurchase));
   const perVendor: Candidate[][] = [];
   for (const { vendorId, rules } of vendors) {
     if (scanStop()) {
@@ -588,6 +592,12 @@ export async function runWatchProgressAutomation(options: {
     try {
       // Read right before the dispatch, after every earlier event of this round ran.
       const samePersonRan = await rulesSamePersonRan(db, candidate);
+      const subjectKeyHash = automationCustomerKeyHash(candidate.vendorId, candidate.email);
+      // WO-B5: only read when one of the event's rules stops on a purchase
+      // (bound to this vendor and this person's key, paid since first registering for this Live).
+      const hasPurchased = candidate.ruleIds.some((ruleId) => stopOnPurchaseRuleIds.has(ruleId))
+        ? await hasRegistrantPurchasedSinceRegistering(db, { vendorId: candidate.vendorId, formSubmissionId: candidate.submissionId, subjectKeyHash })
+        : undefined;
       const results = await dispatchAutomationEvent(db, {
         vendorId: candidate.vendorId,
         eventId: candidateEventId(candidate),
@@ -595,8 +605,9 @@ export async function runWatchProgressAutomation(options: {
         liveId: candidate.liveId,
         subjectType: "buyer_registration",
         subjectId: candidate.submissionId,
-        subjectKeyHash: automationCustomerKeyHash(candidate.vendorId, candidate.email),
+        subjectKeyHash,
         recipientEmail: candidate.email,
+        ...(hasPurchased === undefined ? {} : { hasPurchased }),
         // Server-counted seconds: watch_minutes_gte compares them with minutes × 60.
         watchSecondsTotal: candidate.watchedSeconds,
         ...(candidate.trigger === "viewer_watch_progress" && candidate.lengthSec

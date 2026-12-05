@@ -172,6 +172,15 @@ export async function openLiveStudioAdvancedSettings(page: Page, step: "content"
   await expect(details).toHaveAttribute("open", "");
 }
 
+/** Opens the 通知 step's collapsed 「選配通知規則」 (a native <details>, WO-B5) if it is still closed. */
+export async function openLiveStudioNotificationRules(page: Page) {
+  const details = page.locator("details[data-notification-rules]");
+  if (!await details.evaluate((element) => (element as HTMLDetailsElement).open)) {
+    await details.locator(":scope > summary").click();
+  }
+  await expect(details).toHaveAttribute("open", "");
+}
+
 /** The single step navigation button for a step (its accessible name also carries the step status). */
 export function liveStudioStepButton(page: Page, step: "content" | "sales" | "notifications" | "publish") {
   return page.locator(`button[aria-controls="live-step-panel-${step}"]`);

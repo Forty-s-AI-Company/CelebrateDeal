@@ -18,6 +18,7 @@ const SCREEN_TEXT_TS_FILES = [
   "src/lib/analytics-funnel.ts",
   "src/lib/metric-definitions.ts",
   "src/lib/live-attendance-analytics.ts",
+  "src/lib/automation-followup-trio-content.ts",
 ];
 
 const EXEMPTIONS: Exemption[] = [

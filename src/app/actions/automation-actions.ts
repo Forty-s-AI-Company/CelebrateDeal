@@ -11,6 +11,7 @@ import {
   AUTOMATION_DELAYED_STEPS_FEATURE,
   AUTOMATION_EMAIL_TEMPLATES,
   automationActionsEmailTemplatesUsable,
+  automationRuleBlockedWithoutDelayedSteps,
   automationTriggerNeedsThreshold,
   dryRunAutomationRule,
   isAutomationRuleRunnableForVendor,
@@ -262,6 +263,8 @@ export async function toggleAutomationRuleAction(formData: FormData) {
   // watch-percent or watch-minutes condition (Q-11): a rule saved with the old
   // watch-seconds condition would never run.
   if (!existing.isActive && !isAutomationRuleRunnableForVendor(existing, vendor)) fail("condition_unsupported");
+  // WO-B5 review m-1: a stop-on-purchase rule sends only from its delayed steps.
+  if (!existing.isActive && automationRuleBlockedWithoutDelayedSteps(existing, vendor)) fail("delayed_steps_unavailable");
   let outcome: ToggleOutcome;
   try {
     outcome = await toggleRule(vendor.id, existing, mayConfigureAutomationLinePush(member.role));

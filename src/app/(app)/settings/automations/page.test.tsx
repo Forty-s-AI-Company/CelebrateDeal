@@ -55,6 +55,23 @@ describe("AutomationSettingsPage", () => {
     expect(html).toContain("停用後才能刪除。");
   });
 
+  it("WO-B5 review m-1: does not offer switching on a stop-on-purchase rule without the delayed-step grant, and says why", async () => {
+    mocks.manager.mockResolvedValue({ vendor: { id: "v1", betaFeatureGrants: ["automation_watch_progress"] }, user: { id: "u1" }, member: { role: "owner" } });
+    mocks.rules.mockResolvedValue([
+      rule({ id: "trio", name: "追單三件套：看過沒買", trigger: "viewer_watch_progress", condition: { type: "watch_percent_gte", percent: 50, stopOnPurchase: true }, actions: [{ type: "add_customer_tag", tag: "看過直播" }], isActive: false }),
+    ]);
+    const html = await render({ error: "delayed_steps_unavailable" });
+    expect(html).toContain("「延遲寄送」目前是封測功能，尚未對你的商家開放：規則不會寄信，所以不能啟用（已啟用的只會貼標籤）。");
+    expect(html).toContain("啟用後只會貼標籤、不會寄信，所以不能啟用。");
+    expect(html).toContain("且報名這場直播後尚未在你的商店購買（購買即停止，退款不恢復）");
+    expect(html).not.toContain(">啟用<");
+
+    mocks.manager.mockResolvedValue({ vendor: { id: "v1", betaFeatureGrants: ["automation_watch_progress", "automation_delayed_steps"] }, user: { id: "u1" }, member: { role: "owner" } });
+    const granted = await render();
+    expect(granted).toContain(">啟用<");
+    expect(granted).not.toContain("規則不會寄信，所以不能啟用");
+  });
+
   it("keeps a rule with history from being deleted and shows why an e-mail was skipped", async () => {
     mocks.rules.mockResolvedValue([rule({ isActive: false, _count: { executionLogs: 3 } })]);
     mocks.logs.mockResolvedValue([{ id: "l2", eventId: "delayed-step:run-1:s1", rule: { name: "報名回購" }, trigger: "consultation_booked", subjectKeyHash: "abcdefgh12345678", status: "completed", errorCode: null, actionResults: [{ type: "send_email_notification", status: "skipped", reason: "recipient_blacklisted", template: "consultation_confirmation" }], createdAt: new Date("2026-01-02") }]);
