@@ -6,7 +6,7 @@ import { requireVendorManagerContext } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { isCardBindingRequired } from "@/lib/feature-gates";
 import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
-import { parseSalesWorkspaceQuestionnaire, projectOnboardingTasks, recommendSalesWorkspaceMode, SalesProjectCreateSchema, WORKSPACE_ONBOARDING_TASKS, type SalesWorkspaceQuestionnaire } from "@/lib/sales-workspace";
+import { parseSalesWorkspaceQuestionnaire, projectOnboardingTasks, recommendSalesWorkspaceMode, SalesProjectCreateSchema, WORKSPACE_ONBOARDING_TASKS, type SalesWorkspaceMode, type SalesWorkspaceQuestionnaire } from "@/lib/sales-workspace";
 import { assertServerActionOrigin, assertServerActionSecurity } from "@/lib/csrf";
 import { ONBOARDING_HOME_PATH } from "@/lib/onboarding-entry";
 
@@ -29,15 +29,51 @@ export async function saveOnboardingAnswerAction(answers: SalesWorkspaceQuestion
   });
 }
 
+type WorkspaceTx = Parameters<Parameters<ReturnType<typeof getDb>["$transaction"]>[0]>[0];
+
+/**
+ * Makes sure the vendor has the workspace task rows and at least one sales
+ * project. Shared by finishing and skipping the questionnaire. The vendor row
+ * is locked FOR UPDATE first so two concurrent calls (a double click) cannot
+ * both see an empty project list and create two projects; the count and the
+ * insert then run inside the same transaction and every write carries vendorId.
+ */
+async function ensureDefaultSalesProject(tx: WorkspaceTx, input: { userId: string; vendorId: string; mode: SalesWorkspaceMode }) {
+  const { userId, vendorId, mode } = input;
+  await tx.$queryRaw`SELECT "id" FROM "Vendor" WHERE "id" = ${vendorId} FOR UPDATE`;
+  // Inside the lock, so two first-time calls cannot both try to insert the preference row.
+  await tx.userOnboardingPreference.upsert({
+    where: { userId_vendorId: { userId, vendorId } },
+    create: { userId, vendorId, taskPanelCollapsed: true },
+    update: {},
+  });
+  await tx.onboardingTaskState.createMany({ data: WORKSPACE_ONBOARDING_TASKS.map((task) => ({ vendorId, scopeKey: "workspace", taskKey: task.key, status: "not_started" })), skipDuplicates: true });
+  const projectCount = await tx.salesProject.count({ where: { vendorId } });
+  if (projectCount !== 0) return null;
+  const flow = mode === "consulting" ? "consultation" : "live";
+  const project = await tx.salesProject.create({ data: { vendorId, name: mode === "consulting" ? "我的諮詢專案" : "我的第一個銷售專案", slug: "first-sales-project", mode, primaryFlow: flow, onboardingEnabled: true } });
+  await tx.userOnboardingPreference.upsert({
+    where: { userId_vendorId: { userId, vendorId } },
+    create: { userId, vendorId, taskPanelCollapsed: true, selectedProjectId: project.id },
+    update: { selectedProjectId: project.id },
+  });
+  await tx.onboardingTaskState.createMany({ data: projectOnboardingTasks(flow).map((task) => ({ vendorId, projectId: project.id, scopeKey: project.id, taskKey: task.key, status: "not_started" })), skipDuplicates: true });
+  return project;
+}
+
+/**
+ * 「稍後再填」: the questionnaire stays unfinished (questionnaireDoneAt and
+ * guideDismissedAt are left alone, so /welcome still opens and the guide stays
+ * visible), but the vendor still gets a default live project.
+ */
 export async function skipPersonalizedOnboardingAction(formData: FormData) {
   await assertServerActionSecurity(formData);
   const { auth, vendor } = await requireVendorManagerContext();
-  await getDb().userOnboardingPreference.upsert({
-    where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } },
-    create: { userId: auth.user.id, vendorId: vendor.id, questionnaireStep: 4, questionnaireDoneAt: new Date(), guideDismissedAt: new Date(), taskPanelCollapsed: true },
-    update: { questionnaireStep: 4, questionnaireDoneAt: new Date(), guideDismissedAt: new Date(), taskPanelCollapsed: true },
+  await getDb().$transaction(async (tx) => {
+    await ensureDefaultSalesProject(tx, { userId: auth.user.id, vendorId: vendor.id, mode: "live_course" });
   });
-  redirect("/dashboard");
+  revalidatePath("/", "layout");
+  redirect(ONBOARDING_HOME_PATH);
 }
 
 export async function completePersonalizedOnboardingAction() {
@@ -49,14 +85,7 @@ export async function completePersonalizedOnboardingAction() {
   const mode = recommendSalesWorkspaceMode(answers);
   await getDb().$transaction(async (tx) => {
     await tx.userOnboardingPreference.update({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, data: { questionnaireStep: 4, questionnaireDoneAt: new Date(), recommendedMode: mode, selectedMode: mode, guideDismissedAt: null } });
-    await tx.onboardingTaskState.createMany({ data: WORKSPACE_ONBOARDING_TASKS.map((task) => ({ vendorId: vendor.id, scopeKey: "workspace", taskKey: task.key, status: "not_started" })), skipDuplicates: true });
-    const projectCount = await tx.salesProject.count({ where: { vendorId: vendor.id } });
-    if (projectCount === 0) {
-      const flow = mode === "consulting" ? "consultation" : "live";
-      const project = await tx.salesProject.create({ data: { vendorId: vendor.id, name: mode === "consulting" ? "我的諮詢專案" : "我的第一個銷售專案", slug: "first-sales-project", mode, primaryFlow: flow, onboardingEnabled: true } });
-      await tx.userOnboardingPreference.update({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, data: { selectedProjectId: project.id } });
-      await tx.onboardingTaskState.createMany({ data: projectOnboardingTasks(flow).map((task) => ({ vendorId: vendor.id, projectId: project.id, scopeKey: project.id, taskKey: task.key, status: "not_started" })), skipDuplicates: true });
-    }
+    await ensureDefaultSalesProject(tx, { userId: auth.user.id, vendorId: vendor.id, mode });
   });
   // The questionnaire's next step is the unified 上線任務 list (no separate interstitial).
   redirect(ONBOARDING_HOME_PATH);

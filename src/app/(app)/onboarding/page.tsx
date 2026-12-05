@@ -5,6 +5,7 @@ import { SettingsBackLink } from "@/components/settings-back-link";
 import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { isCardBindingRequired } from "@/lib/feature-gates";
+import { getDb } from "@/lib/db";
 import { getOnboardingChecklist, trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
 
 /** The complete 上線任務 list; the sidebar panel and the dashboard show the same steps. */
@@ -20,6 +21,10 @@ export default async function OnboardingPage() {
     isCardBindingRequired(vendor),
   );
 
+  // 「稍後再填」leaves the questionnaire unfinished; /welcome only opens while it is.
+  const preference = await getDb().userOnboardingPreference.findUnique({ where: { userId_vendorId: { userId: auth.user.id, vendorId: vendor.id } }, select: { questionnaireDoneAt: true } });
+  const questionnairePending = !preference?.questionnaireDoneAt;
+
   return (
     <>
       <SettingsBackLink />
@@ -30,6 +35,12 @@ export default async function OnboardingPage() {
           <ButtonLink href={progress.nextStep.href} tone="cta">繼續：{progress.nextStep.actionLabel}</ButtonLink>
         ) : undefined}
       />
+
+      {questionnairePending ? (
+        <p className="mb-4 text-sm text-slate-600">
+          還沒填銷售方式問卷？<Link href="/welcome" className="font-semibold text-primary underline underline-offset-2 hover:text-primary-dark">回到問卷</Link>
+        </p>
+      ) : null}
 
       <Card>
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
