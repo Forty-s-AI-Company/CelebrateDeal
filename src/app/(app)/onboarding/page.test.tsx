@@ -211,4 +211,9 @@ describe("/onboarding route", () => {
     expect(html).toContain("4 / 5");
     expect(html).toContain("繼續：建立諮詢服務");
   });
+  it("links back to the questionnaire only while it is unfinished (稍後再填)", async () => {
+    expect(renderToStaticMarkup(await OnboardingPage())).toContain('href="/welcome"');
+    mocks.preference.mockResolvedValue({ questionnaireDoneAt: new Date(), selectedProjectId: null });
+    expect(renderToStaticMarkup(await OnboardingPage())).not.toContain('href="/welcome"');
+  });
 });

@@ -34,6 +34,7 @@ beforeEach(() => {
     userOnboardingPreference: { update: mocks.preferenceUpdate, upsert: mocks.preferenceUpsert },
     salesProject: { count: mocks.count, create: mocks.create },
     onboardingTaskState: { createMany: mocks.tasks },
+    $queryRaw: vi.fn(),
   }));
 });
 

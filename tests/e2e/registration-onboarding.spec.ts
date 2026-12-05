@@ -51,3 +51,26 @@ for(const width of [1440,390])test(`registration and questionnaire round trip at
   await page.goto('/welcome');await expect(page).toHaveURL(/\/dashboard$/u);expect(await db.salesProject.count({where:{vendorId:vendor.id}})).toBe(1);
  }finally{const users=await db.user.findMany({where:{email},select:{id:true}});const vendors=await db.vendor.findMany({where:{email},select:{id:true}});await db.auditLog.deleteMany({where:{OR:[{actorId:{in:users.map(u=>u.id)}},{vendorId:{in:vendors.map(v=>v.id)}}]}});await db.vendor.deleteMany({where:{email}});await db.user.deleteMany({where:{email}});}
 });
+
+// WO-B3: 「稍後再填」creates the default project, keeps the guide and leaves the questionnaire open.
+test('skipping the questionnaire with 稍後再填 keeps the guide and the questionnaire open',async({page})=>{
+ await page.setViewportSize({width:1280,height:1000});const email=`onboarding-skip-${randomUUID()}@example.test`;const password="SyntheticBrowserPassword123!";
+ try{
+  const {token}=createMerchantRegistrationInvite({email});
+  await page.goto(`/register?invite=${encodeURIComponent(token)}`);
+  await page.locator('input[name="name"]').fill('Synthetic owner');await page.locator('input[name="workspaceName"]').fill('Synthetic skip workspace');await page.locator('input[name="password"]').fill(password);
+  await page.getByRole('checkbox',{name:/我已閱讀並同意/u}).check();await page.locator('form').getByRole('button').click();
+  await expect(page).toHaveURL(/\/beta-agreement\?next=%2Fwelcome$/u);await acceptBetaAgreementInBrowser(page);await expect(page).toHaveURL(/\/welcome$/u);
+  await expect(page.getByText('我是老使用者')).toHaveCount(0);
+  await page.getByRole('button',{name:'稍後再填',exact:true}).click();
+  await expect(page).toHaveURL(/\/onboarding$/u);await expect(page.getByRole('heading',{name:'上線導引',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'步驟 6. 發布專案「我的第一個銷售專案」',exact:true})).toBeVisible();
+  const user=await db.user.findUniqueOrThrow({where:{email}});const vendor=await db.vendor.findUniqueOrThrow({where:{email}});
+  const preference=await db.userOnboardingPreference.findUniqueOrThrow({where:{userId_vendorId:{userId:user.id,vendorId:vendor.id}}});
+  expect(preference.guideDismissedAt).toBeNull();expect(preference.questionnaireDoneAt).toBeNull();expect(preference.selectedProjectId).not.toBeNull();expect(await db.salesProject.count({where:{vendorId:vendor.id}})).toBe(1);
+  // The questionnaire is still reachable from the guide and no second project appears.
+  await page.getByRole('link',{name:'回到問卷'}).click();await expect(page).toHaveURL(/\/welcome$/u);await expect(page.getByRole('button',{name:'稍後再填',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'稍後再填',exact:true}).click();await expect(page).toHaveURL(/\/onboarding$/u);expect(await db.salesProject.count({where:{vendorId:vendor.id}})).toBe(1);
+  await page.goto('/landing-pages');await expect(page).toHaveURL(/\/landing-pages/u);
+ }finally{const users=await db.user.findMany({where:{email},select:{id:true}});const vendors=await db.vendor.findMany({where:{email},select:{id:true}});await db.auditLog.deleteMany({where:{OR:[{actorId:{in:users.map(u=>u.id)}},{vendorId:{in:vendors.map(v=>v.id)}}]}});await db.vendor.deleteMany({where:{email}});await db.user.deleteMany({where:{email}});}
+});
