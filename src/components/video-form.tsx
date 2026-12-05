@@ -25,7 +25,7 @@ export function VideoForm({ video, error, thumbnailPreviewUrl }: {
         <MediaUploadField
           kind="video"
           label={video ? "替換影片檔案" : "影片檔案"}
-          description="檔案會直接送往 Cloudflare Stream；應用程式不會接觸影片服務的金鑰。上傳完成後仍要按下儲存，才會套用名稱與縮圖。"
+          description="檔案會直接送往影片服務；應用程式不會接觸影片服務的金鑰。上傳完成後仍要按下儲存，才會套用名稱與縮圖。"
           defaultResourceId={video?.id}
           resourceIdInputName="id"
           titleInputName="title"
@@ -64,7 +64,7 @@ export function VideoForm({ video, error, thumbnailPreviewUrl }: {
           <Field label="估算用量分鐘" name="estimatedMinutes" type="number" defaultValue={video?.estimatedMinutes ?? 0} readOnly />
           {video?.liveStreamKey || video?.sourceType === "cloudflare_live" ? (
             <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3">
-              <p className="text-sm font-semibold text-slate-700">Stream Key</p>
+              <p className="text-sm font-semibold text-slate-700">直播串流金鑰</p>
               <p className="mt-1 text-xs text-slate-500">
                 {video.liveStreamKey ? `已安全保存（編號 ${video.id}）` : "即時直播目前由平台協助開通，需要請聯絡客服。"}
               </p>

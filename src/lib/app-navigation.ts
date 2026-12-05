@@ -157,13 +157,13 @@ const platformGroup: NavGroup = {
   items: [
     { href: "/admin/billing/dashboard", label: "平台財務管理", icon: Landmark, adminOnly: true },
     { href: "/admin/billing/refunds", label: "退款搜尋", icon: RotateCcw, adminOnly: true },
-    { href: "/admin/billing/stream-reconciliation", label: "Stream 用量對帳", icon: GitCompareArrows, adminOnly: true },
+    { href: "/admin/billing/stream-reconciliation", label: "影片服務用量對帳", icon: GitCompareArrows, adminOnly: true },
     { href: "/admin/billing/webhooks", label: "系統通知對帳", icon: Webhook, adminOnly: true },
     { href: "/admin/support-cases", label: "退款客服交接", icon: LifeBuoy, adminOnly: true },
     { href: "/admin/vendor-features", label: "商家封測模組", icon: FlaskConical, adminOnly: true },
     { href: "/admin/merchant-invitations", label: "商家邀請", icon: UserPlus, adminOnly: true },
     { href: "/admin/account-holds", label: "帳號安全暫停", icon: ShieldAlert, adminOnly: true },
-    { href: "/admin/cloudflare/videos", label: "Stream 檢查", icon: Cloud, adminOnly: true },
+    { href: "/admin/cloudflare/videos", label: "影片服務檢查", icon: Cloud, adminOnly: true },
     { href: "/mfa/setup", label: "MFA 安全設定", icon: Lock, adminOnly: true },
   ],
 };

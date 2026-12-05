@@ -42,7 +42,7 @@ test("diagnostic: isolated operations save without prior editor transitions", as
     const operationsResponse = await page.goto(operationsPath);
     expect(operationsResponse?.status()).toBe(200);
     await expect(page).toHaveURL(new RegExp(`${operationsPath}$`, "u"));
-    await expect(page.getByRole("heading", { name: "無法開啟 Funnel", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "無法開啟一頁式網站", exact: true })).toHaveCount(0);
     const panel = page.getByRole("region", { name: "一頁式網站管理", exact: true });
     await expect(panel).toBeVisible();
     for (let index = 1; index <= 3; index++) {

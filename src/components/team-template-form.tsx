@@ -9,8 +9,8 @@ const locks = [
   ["HEADLINE", "主標題"],
   ["SUBHEADLINE", "副標題"],
   ["BODY", "內容說明"],
-  ["CTA_LABEL", "CTA 按鈕文字"],
-  ["CTA_URL", "CTA 連結"],
+  ["CTA_LABEL", "按鈕文字"],
+  ["CTA_URL", "按鈕連結"],
   ["PRODUCT_SLOTS", "商品槽"],
 ] as const;
 const dynamicFields = ["partner.name", "partner.displayName", "partner.phone", "partner.email", "webinar.title", "webinar.startAt", "webinar.hostName", "webinar.registrationUrl"];
@@ -142,8 +142,8 @@ export function TeamTemplateForm({
             </div>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
-            <Field id="team-template-ctaLabel" label="CTA 按鈕文字" name="ctaLabel" required defaultValue={template?.ctaLabel} onFocus={() => setActiveField("ctaLabel")} />
-            <Field id="team-template-ctaUrl" label="CTA 連結" name="ctaUrl" type="url" defaultValue={template?.ctaUrl ?? ""} onFocus={() => setActiveField("ctaUrl")} placeholder="https://..." />
+            <Field id="team-template-ctaLabel" label="按鈕文字" name="ctaLabel" required defaultValue={template?.ctaLabel} onFocus={() => setActiveField("ctaLabel")} />
+            <Field id="team-template-ctaUrl" label="按鈕連結" name="ctaUrl" type="url" defaultValue={template?.ctaUrl ?? ""} onFocus={() => setActiveField("ctaUrl")} placeholder="https://..." />
           </div>
         </div>
 

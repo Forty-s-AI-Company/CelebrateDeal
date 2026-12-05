@@ -19,7 +19,7 @@ it("renders a generic unavailable state without loading reports or exposing edit
   mocks.load.mockRejectedValue(new FunnelOperationsError("foreign private name"));
   const html = renderToStaticMarkup(await Page({ params: Promise.resolve({ id: "foreign" }), searchParams: Promise.resolve({}) }));
   expect(mocks.requireVendorManager).toHaveBeenCalledOnce();
-  expect(html).toContain("無法開啟 Funnel");
+  expect(html).toContain("無法開啟一頁式網站");
   expect(html).not.toContain("foreign private name");
   expect(html).not.toContain("private editor");
   expect(mocks.csrf).not.toHaveBeenCalled();

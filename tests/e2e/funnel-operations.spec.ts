@@ -319,9 +319,9 @@ test("Funnel secondary tabs persist settings and enforce the public deadline", a
   await expect(db.funnelVisit.create({ data: { vendorId: fixture.vendor.id, pageId: foreignPage.id, stepId: "test_step", logicalStepId: "test_step", visitorId: "test-only-visitor" } })).rejects.toMatchObject({ code: "P2003" });
   stage = "expected-foreign-unavailable";
   await page.goto(`/landing-pages/${foreignPage.id}/operations`);
-  await expect(page.getByRole("heading", { name: "無法開啟 Funnel", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "無法開啟一頁式網站", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "一頁式網站管理", exact: true })).toHaveCount(0);
   await expect(page.getByText("TEST ONLY Foreign Funnel", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "返回 Funnel 列表", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "返回一頁式網站列表", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });

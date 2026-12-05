@@ -97,7 +97,7 @@ export function AppShell({
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-sm font-semibold tracking-tight text-slate-900">CelebrateDeal</span>
-            <span className="mt-0.5 block truncate text-[11px] font-medium text-slate-600">Live Commerce OS</span>
+            <span className="mt-0.5 block truncate text-[11px] font-medium text-slate-600">直播成交平台</span>
           </span>
           <span className="rounded-md border border-blue-100 bg-blue-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-blue-700">Beta</span>
         </Link>

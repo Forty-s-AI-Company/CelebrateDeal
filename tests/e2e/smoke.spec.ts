@@ -1770,7 +1770,7 @@ test("team-funnel browser acceptance covers leader publishing, partner modes, at
     await leaderPage.getByRole("textbox", { name: "主標題" }).fill("TEST ONLY A 模板主標題");
     await leaderPage.getByRole("textbox", { name: "副標題" }).fill("TEST ONLY 可由 B 編輯的副標題");
     await leaderPage.getByRole("textbox", { name: "內容說明" }).fill("TEST ONLY 鎖定的內容說明");
-    await leaderPage.getByRole("textbox", { name: "CTA 按鈕文字" }).fill("TEST ONLY 立即參加");
+    await leaderPage.getByRole("textbox", { name: "按鈕文字", exact: true }).fill("TEST ONLY 立即參加");
     await leaderPage.locator('input[name="lockedFields"][value="BODY"]').check();
     await leaderPage.locator('select[name="product_main_product"]').selectOption(fixture.product.id);
     const createTemplateForm = leaderPage.locator('form:has(input[name="operation"][value="create"])');

@@ -45,7 +45,7 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
     seo = page.content.data.root.props;
     socialImage = page.content.data.root.props?.shareImage;
   }
-  const title = seo?.title || "Webinar 活動";
+  const title = seo?.title || "線上講座活動";
   const settings = funnelDocument?.settings.seo;
   return { title, description: seo?.description, keywords: settings?.keywords, authors: settings?.author ? [{ name: settings.author }] : undefined, robots: settings?.hideFromSearch ? { index: false, follow: false } : undefined, openGraph: { title, description: seo?.description, ...(socialImage ? { images: [socialImage] } : {}) } };
 }

@@ -200,7 +200,7 @@ test("video library displays thumbnails and protects archive/restore with confir
   // state instead of relying on an in-flight streamed RSC response.
   await page.reload({ waitUntil: "load" });
   await expect(page.getByRole("form", { name: "影片縮圖 E2E恢復" })).toBeVisible();
-  expect(confirmations.at(-1)).toContain("Cloudflare Stream 資源不會被刪除");
+  expect(confirmations.at(-1)).toContain("影片服務上的檔案不會被刪除");
   const restoreForm = page.getByRole("form", { name: "影片縮圖 E2E恢復" });
   await restoreForm.getByRole("button", { name: "恢復" }).click();
   await acceptConfirmation();
@@ -303,8 +303,8 @@ test("new video browser flow exposes metadata, timeline, crop controls and mocke
   await expect(page.getByText("縮圖上傳完成，儲存表單後即會套用。")).toBeVisible();
 
   await page.getByRole("button", { name: "開始上傳" }).first().click();
-  await expect(page.getByText("檔案已送達 Cloudflare Stream，正在處理，尚未可播放；儲存表單後會套用。")).toBeVisible();
-  await expect(page.getByRole("status").filter({ hasText: "檔案已送達 Cloudflare Stream" })).toBeVisible();
+  await expect(page.getByText("檔案已送達影片服務，正在處理，尚未可播放；儲存表單後會套用。")).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "檔案已送達影片服務" })).toBeVisible();
 
   // The provider mock has finished processing before the server action is
   // submitted. This keeps the browser test local while still exercising the
@@ -420,7 +420,7 @@ test("mobile video flow keeps metadata, thumbnail controls and loading feedback 
   await expect(page.getByText("縮圖上傳完成，儲存表單後即會套用。")).toBeVisible();
 
   await page.getByRole("button", { name: "開始上傳" }).first().click();
-  await expect(page.getByRole("status").filter({ hasText: "檔案已送達 Cloudflare Stream" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "檔案已送達影片服務" })).toBeVisible();
   const layout = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
     clientWidth: document.documentElement.clientWidth,

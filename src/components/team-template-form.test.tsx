@@ -131,8 +131,8 @@ describe("TeamTemplateForm", () => {
     for (const [id, name, label, required] of [
       ["team-template-headline", "headline", "主標題", true],
       ["team-template-subheadline", "subheadline", "副標題", false],
-      ["team-template-ctaLabel", "ctaLabel", "CTA 按鈕文字", true],
-      ["team-template-ctaUrl", "ctaUrl", "CTA 連結", false],
+      ["team-template-ctaLabel", "ctaLabel", "按鈕文字", true],
+      ["team-template-ctaUrl", "ctaUrl", "按鈕連結", false],
     ] as const) {
       expect(html).toContain(`<label class="grid gap-1.5 text-sm font-medium text-slate-700" for="${id}">${label}`);
       const input = new RegExp(`<input[^>]*id="${id}"[^>]*>`, "u").exec(html)?.[0] ?? "";

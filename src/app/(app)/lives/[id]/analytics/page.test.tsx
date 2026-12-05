@@ -139,10 +139,10 @@ describe("/lives/[id]/analytics route", () => {
     expect(mocks.formSubmissionCount).toHaveBeenNthCalledWith(2, { where: { liveId: live.id, verificationStatus: "VERIFIED", form: { vendorId: "vendor-current" } } });
     expect(html).toMatch(/觀看人次<\/p><p[^>]*>40<\/p>/);
     expect(html).toMatch(/商品點擊<\/p><p[^>]*>8<\/p>/);
-    expect(html).toMatch(/CTA 點擊<\/p><p[^>]*>6<\/p>/);
+    expect(html).toMatch(/按鈕點擊<\/p><p[^>]*>6<\/p>/);
     expect(html).toMatch(/播放進度<\/p><p[^>]*>5<\/p>/);
     expect(html).toContain('aria-label="商品點擊：8，相對觀看轉換率 20%"');
-    expect(html).toContain('aria-label="CTA 點擊：6，相對觀看轉換率 15%"');
+    expect(html).toContain('aria-label="按鈕點擊：6，相對觀看轉換率 15%"');
     expect(html).toMatch(/報名<\/p><p[^>]*>6<\/p>/);
     expect(html).toMatch(/Email 已驗證<\/p><p[^>]*>4<\/p>/);
     expect(html).toContain('aria-label="名單：4，相對觀看轉換率 10%"');

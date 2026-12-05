@@ -7,7 +7,7 @@ describe("statusLabel", () => {
     expect(statusLabel("live", "scheduled")).toBe("已排程");
     expect(statusLabel("live", "live")).toBe("直播中");
     expect(statusLabel("live", "ended")).toBe("已結束");
-    expect(statusLabel("streamMode", "vod")).toContain("VOD");
+    expect(statusLabel("streamMode", "vod")).toBe("預錄影片");
   });
 
   it("never exposes raw English values and has a neutral fallback", () => {

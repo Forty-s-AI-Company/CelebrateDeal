@@ -668,12 +668,12 @@ export function VideoQuickCreateDrawer({
         <MediaUploadField
           kind="video"
           label="上傳影片檔"
-          description="檔案會直接送往 Cloudflare Stream。上傳完成後通常要幾分鐘轉檔；轉檔期間可以先繼續設定其他步驟。"
+          description="檔案會直接送往影片服務。上傳完成後通常要幾分鐘轉檔；轉檔期間可以先繼續設定其他步驟。"
           titleInputName="title"
           durationInputName="durationSec"
           estimatedMinutesInputName="estimatedMinutes"
           allowFrameCapture={false}
-          successMessage="檔案已送達 Cloudflare Stream，正在轉檔。"
+          successMessage="檔案已送達影片服務，正在轉檔。"
           onPhaseChange={handleUploadPhase}
         />
         <details ref={urlSectionRef} className="rounded-lg border border-border bg-white p-3">

@@ -90,7 +90,7 @@ test("active accountant is denied same-vendor tracking settings through direct U
     expect(finalResponse?.status()).toBe(200);
     await expect(page).toHaveURL("/dashboard?error=insufficient_role");
 
-    for (const name of ["追蹤設定", "Facebook Pixel ID", "TikTok Pixel ID", "Google Tag Manager ID", "記錄頁面瀏覽", "記錄名單送出", "記錄商品 CTA"]) {
+    for (const name of ["追蹤設定", "Facebook Pixel ID", "TikTok Pixel ID", "Google Tag Manager ID", "記錄頁面瀏覽", "記錄名單送出", "記錄商品按鈕點擊"]) {
       await expect(page.getByText(name, { exact: true })).toHaveCount(0);
     }
     await expect(page.getByRole("button", { name: /儲存|提交|送出/ })).toHaveCount(0);

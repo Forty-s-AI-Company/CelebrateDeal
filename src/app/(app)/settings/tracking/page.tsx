@@ -53,7 +53,7 @@ export default async function TrackingSettingsPage({ searchParams }: { searchPar
             {[
               ["enablePageView", "記錄頁面瀏覽", tracking?.enablePageView ?? true],
               ["enableLeadEvent", "記錄名單送出", tracking?.enableLeadEvent ?? true],
-              ["enablePurchaseEvent", "記錄商品 CTA 與已確認付款事件", tracking?.enablePurchaseEvent ?? true],
+              ["enablePurchaseEvent", "記錄商品按鈕點擊與已確認付款事件", tracking?.enablePurchaseEvent ?? true],
             ].map(([name, label, checked]) => (
               <label key={String(name)} className="flex items-center justify-between gap-3 text-sm font-medium text-slate-700">
                 {label}

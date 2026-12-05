@@ -147,7 +147,7 @@ function InteractionRoleUsageImpact({
       {!isActive && affectedPublicMessages > 0 ? (
         <p role="alert" className="mt-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold leading-6 text-amber-900">
           <AlertTriangle className="mt-0.5 shrink-0" size={17} aria-hidden="true" />
-          停用後，下列腳本中 {affectedPublicMessages} 個留言／提醒事件不會出現在公開直播。商品聚焦與 CTA 仍依各自腳本規則執行。
+          停用後，下列腳本中 {affectedPublicMessages} 個留言／提醒事件不會出現在公開直播。商品聚焦與按鈕仍依各自腳本規則執行。
         </p>
       ) : null}
 

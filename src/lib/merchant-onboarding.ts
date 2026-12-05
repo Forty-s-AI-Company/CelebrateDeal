@@ -122,7 +122,7 @@ export function merchantOnboardingProgress(signals: MerchantOnboardingSignals) {
     key: "payment",
     title: "平台服務付款驗證",
     // Same wording as /billing/payment-methods: this is not customer checkout collection.
-    description: "確認平台方案與 Stream 用量的付款驗證；這不是顧客結帳收款設定，完成後也不代表顧客收款已啟用，顧客收款設定需另外確認。專案發布仍需有效驗證。",
+    description: "確認平台方案與影片用量的付款驗證；這不是顧客結帳收款設定，完成後也不代表顧客收款已啟用，顧客收款設定需另外確認。專案發布仍需有效驗證。",
     href: "/billing/payment-methods",
     actionLabel: "設定平台付款方式",
     deferred: true,

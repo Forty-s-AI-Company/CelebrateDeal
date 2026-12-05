@@ -189,7 +189,7 @@ describe("/onboarding route", () => {
     }
     expect(mocks.taskStates).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: vendor.id, scopeKey: "project-onboarding" } }));
     expect(html).toContain("5 / 6");
-    expect(html).toContain("Step 6. 發布專案「春季講座」");
+    expect(html).toContain("步驟 6. 發布專案「春季講座」");
     expect(html).toContain("建立報名表單");
     expect(html).not.toContain("選擇漏斗頁模板");
     expect(html).toContain("繼續：建立報名表單");
