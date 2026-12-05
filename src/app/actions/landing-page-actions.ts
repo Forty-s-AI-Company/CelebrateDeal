@@ -95,12 +95,12 @@ function failure(error: unknown): LandingPageActionState {
     return { status: "error", message: "找不到這個一頁式網站，或你沒有管理它的權限。" };
   }
   if (error instanceof LandingPageInputError) {
-    if (error.message === "landing_page_operations_reference_invalid") return { status: "error", message: "這個步驟仍被 A/B、期限導向或報表設定使用。請先在 Funnel 管理調整設定，再移除或改名路徑。" };
+    if (error.message === "landing_page_operations_reference_invalid") return { status: "error", message: "這個步驟仍被 A/B、期限導向或報表設定使用。請先在一頁式網站管理調整設定，再移除或改名路徑。" };
     if (error.message === "landing_page_commerce_invalid") return { status: "error", message: "已綁定的商品必須屬於目前銷售專案，且目前可販售、有庫存、已確認交付設定，並且不能使用外部結帳連結。請重新選擇商品或調整商品設定後再試。" };
-    if (error.message === "landing_page_webinar_direct_media_forbidden") return { status: "error", message: "請移除 Webinar 播放頁與彈出視窗中的直接影片元件，並綁定 Live，透過授權播放入口觀看。" };
-    if (error.message === "landing_page_webinar_steps_required") return { status: "error", message: "Webinar 必須各有一個報名頁、感謝頁與播放頁，請先補齊必要步驟再發布。" };
-    if (error.message === "landing_page_webinar_resources_required") return { status: "error", message: "Webinar 尚未具備可發布的資源。請選擇同專案的報名表與 Live，確認 Live 使用相同表單，且來源影片已處理完成。" };
-    if (error.message === "landing_page_webinar_schedule_required") return { status: "error", message: "請先設定 Webinar 的開始與結束時間，再重新發布。" };
+    if (error.message === "landing_page_webinar_direct_media_forbidden") return { status: "error", message: "請移除線上講座播放頁與彈出視窗中的直接影片元件，並綁定 Live，透過授權播放入口觀看。" };
+    if (error.message === "landing_page_webinar_steps_required") return { status: "error", message: "線上講座必須各有一個報名頁、感謝頁與播放頁，請先補齊必要步驟再發布。" };
+    if (error.message === "landing_page_webinar_resources_required") return { status: "error", message: "線上講座尚未具備可發布的資源。請選擇同專案的報名表與 Live，確認 Live 使用相同表單，且來源影片已處理完成。" };
+    if (error.message === "landing_page_webinar_schedule_required") return { status: "error", message: "請先設定線上講座的開始與結束時間，再重新發布。" };
     if (error.message === "landing_page_audience_live_requires_project") return { status: "error", message: "這個名單型一頁式網站綁定了直播，直播要等所屬專案發布後才能公開。請先移除直播綁定，或先發布專案，再發布網站。" };
     if (error.message === "landing_page_live_form_mismatch") return { status: "error", message: "這個頁面已綁定活動場次，所有報名按鈕都必須使用該場次的報名表。請把按鈕改成該場次的報名表，或在頁面設定改選場次後再試。" };
     if (error.message === "landing_page_lead_form_retry") return { status: "error", message: "建立名單表單時剛好與另一個操作衝突，網站尚未發布。請再按一次發布。" };
@@ -151,7 +151,7 @@ async function publishWithDiagnosis(id: string, expectedRevision: number): Promi
     const publication = await getLandingPagePublicationStatus(id).catch(() => undefined);
     return { ...failureWithCode(error), ...(publication ? { publication } : {}) };
   }
-  return { ...await successWithPublication(`Funnel 版本 v${published.version} 已儲存為發布版本。`, published), formId: published.formId, version: published.version };
+  return { ...await successWithPublication(`一頁式網站版本 v${published.version} 已儲存為發布版本。`, published), formId: published.formId, version: published.version };
 }
 
 /**
@@ -233,7 +233,7 @@ export async function landingPageAction(
       return success(
         result.archived
           ? "這個一頁式網站已發布過或已有造訪紀錄，已改為封存：公開網址不再開啟，造訪與名單來源紀錄會保留。"
-          : "Funnel 與草稿已刪除。",
+          : "一頁式網站與草稿已刪除。",
         result,
       );
     }

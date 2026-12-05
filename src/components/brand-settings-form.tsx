@@ -165,7 +165,7 @@ export function BrandSettingsForm({
           <input name="primaryColor" type="color" value={values.primaryColor} onChange={updateValue("primaryColor")} className="h-11 w-full rounded-md border border-border-control bg-white p-1" />
         </label>
         <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-          CTA 色
+          按鈕顏色
           <input name="ctaColor" type="color" value={values.ctaColor} onChange={updateValue("ctaColor")} className="h-11 w-full rounded-md border border-border-control bg-white p-1" />
         </label>
         <Field label="時區" name="timezone" required value={values.timezone} onChange={updateValue("timezone")} hint="請使用 IANA 時區，例如 Asia/Taipei。" />

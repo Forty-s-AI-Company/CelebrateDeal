@@ -1770,7 +1770,7 @@ test("team-funnel browser acceptance covers leader publishing, partner modes, at
     await leaderPage.getByRole("textbox", { name: "主標題" }).fill("TEST ONLY A 模板主標題");
     await leaderPage.getByRole("textbox", { name: "副標題" }).fill("TEST ONLY 可由 B 編輯的副標題");
     await leaderPage.getByRole("textbox", { name: "內容說明" }).fill("TEST ONLY 鎖定的內容說明");
-    await leaderPage.getByRole("textbox", { name: "CTA 按鈕文字" }).fill("TEST ONLY 立即參加");
+    await leaderPage.getByRole("textbox", { name: "按鈕文字", exact: true }).fill("TEST ONLY 立即參加");
     await leaderPage.locator('input[name="lockedFields"][value="BODY"]').check();
     await leaderPage.locator('select[name="product_main_product"]').selectOption(fixture.product.id);
     const createTemplateForm = leaderPage.locator('form:has(input[name="operation"][value="create"])');
@@ -1824,7 +1824,7 @@ test("team-funnel browser acceptance covers leader publishing, partner modes, at
     // though production browsers normally block this required field first.
     await partnerPage.locator('input[name="headline"]').evaluate((input) => input.removeAttribute("required"));
     await partnerSaveForm.getByRole("button", { name: "儲存可編輯內容", exact: true }).click();
-    await expect(partnerPage.getByRole("alert").filter({ hasText: "主標題與 CTA 按鈕文字不可留白" })).toBeVisible();
+    await expect(partnerPage.getByRole("alert").filter({ hasText: "主標題與按鈕文字不可留白" })).toBeVisible();
     await partnerPage.getByLabel("主標題").fill("TEST ONLY B 的公開主標題");
     await partnerSaveForm.getByRole("button", { name: "儲存可編輯內容", exact: true }).click();
     await expect(partnerSaveForm.locator('p[role="status"]')).toHaveText("夥伴頁已儲存。");

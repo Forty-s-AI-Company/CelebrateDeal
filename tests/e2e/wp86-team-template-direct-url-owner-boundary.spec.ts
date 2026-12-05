@@ -52,7 +52,7 @@ test("same-team non-owner cannot read another member's template edit URL", async
     await ownerPage.getByLabel("原始頁網址").fill(`wp86-b-source-${runKey}`.toLowerCase());
     await ownerPage.getByLabel("綁定 webinar").selectOption(ownerWebinar.id);
     await ownerPage.getByRole("textbox", { name: "主標題" }).fill("TEST ONLY WP86 B 私有主標題");
-    await ownerPage.getByRole("textbox", { name: "CTA 按鈕文字" }).fill("TEST ONLY WP86 B CTA");
+    await ownerPage.getByRole("textbox", { name: "按鈕文字", exact: true }).fill("TEST ONLY WP86 B CTA");
     await ownerPage.getByRole("button", { name: "建立原始頁" }).click();
     await expect(ownerPage.getByRole("status").filter({ hasText: "原始頁與第一個模板版本已建立" })).toBeVisible();
 

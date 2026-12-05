@@ -67,7 +67,7 @@ export default async function OnboardingPage() {
               )}
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-semibold text-slate-950">Step {index + 1}. {step.title}</h2>
+                  <h2 className="font-semibold text-slate-950">步驟 {index + 1}. {step.title}</h2>
                   <Badge tone={step.done ? "green" : step.notApplicable ? "gray" : step.deferred ? "orange" : "gray"}>
                     {step.done ? "已完成" : step.notApplicable ?? (step.deferred ? "外部驗證，可稍後" : "待完成")}
                   </Badge>
@@ -124,7 +124,7 @@ export default async function OnboardingPage() {
         <Card>
           <h2 className="font-semibold text-slate-950">成長追蹤（不阻擋販售）</h2>
           <p className="mt-2 text-sm leading-6 text-slate-600">
-            Pixel／GTM 是選配；未設定不會讓核心 onboarding 假裝失敗，也不影響平台內部事件紀錄。
+            Pixel／GTM（廣告與網站追蹤碼）是選配；未設定不會讓核心上線導引假裝失敗，也不影響平台內部事件紀錄。
           </p>
           <div className="mt-4 flex items-center justify-between gap-3">
             <Badge tone={progress.trackingConfigured ? "green" : "gray"}>{progress.trackingConfigured ? "已設定" : "選配"}</Badge>

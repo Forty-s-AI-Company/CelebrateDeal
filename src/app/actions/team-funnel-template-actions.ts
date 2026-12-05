@@ -55,12 +55,12 @@ function contentFrom(formData: FormData): TeamFunnelPageContent {
 
 function validationMessage(formData: FormData, content: TeamFunnelPageContent) {
   if (!value(formData, "teamId")) return "請選擇團隊後再繼續。";
-  if (!content.headline || !content.ctaLabel) return "請填寫標題與 CTA 按鈕文字。";
+  if (!content.headline || !content.ctaLabel) return "請填寫標題與按鈕文字。";
   if (content.ctaUrl) {
     try {
       new URL(content.ctaUrl);
     } catch {
-      return "CTA 連結必須是有效的完整網址。";
+      return "按鈕連結必須是有效的完整網址。";
     }
   }
   return null;

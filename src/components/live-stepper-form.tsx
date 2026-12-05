@@ -949,15 +949,15 @@ function NotificationRulesEditor({
         const group = rules.filter((rule) => rule.trigger === trigger);
         const availableTemplates = templates.filter((template) => template.trigger === expectedTemplateTrigger(trigger));
         const missingTemplateReason = trigger === "post_live_followup"
-          ? "需要啟用中的課後 Email 模板（post_live_followup）才能新增。"
-          : "需要啟用中的 Email 開播提醒模板（live_reminder）才能新增。";
+          ? "需要啟用中的課後 Email 模板才能新增。"
+          : "需要啟用中的 Email 開播提醒模板才能新增。";
         const addButtonDescriptionId = `notification-rule-${trigger}-add-description`;
         return (
           <fieldset key={trigger} className="grid gap-3 rounded-lg border border-border p-4">
             <legend className="px-1 font-semibold text-slate-900">
               {notificationRuleGroupCopy[trigger].title} {group.length}/{LIVE_NOTIFICATION_RULE_LIMITS[trigger]}
             </legend>
-            {trigger === "post_live_followup" ? <p className="text-xs text-slate-500">常青 Webinar 生效期間，在同一個瀏覽器完成 Email 驗證並進入觀看頁的觀眾，會在自己的場次結束後依設定時間收到課後通知；驗證與觀看不在同一個瀏覽器的報名者，常青期間不會收到；有設定共用開場時間時，看過直播的報名者會在共用場次結束後收到，沒看過的不寄。常青場結束或改回草稿後，會依原開播時間補寄給還沒收過、且看過直播的報名者。</p> : null}
+            {trigger === "post_live_followup" ? <p className="text-xs text-slate-500">常青線上講座生效期間，在同一個瀏覽器完成 Email 驗證並進入觀看頁的觀眾，會在自己的場次結束後依設定時間收到課後通知；驗證與觀看不在同一個瀏覽器的報名者，常青期間不會收到；有設定共用開場時間時，看過直播的報名者會在共用場次結束後收到，沒看過的不寄。常青場結束或改回草稿後，會依原開播時間補寄給還沒收過、且看過直播的報名者。</p> : null}
             {group.length === 0 ? <p className="text-sm text-slate-500">尚未設定通知。</p> : null}
             {group.map((rule, index) => (
               <div key={rule.id} className="grid gap-3 rounded-md bg-slate-50 p-3 lg:grid-cols-[auto_minmax(0,1fr)_150px_auto] lg:items-end">
@@ -1277,7 +1277,7 @@ function renderLiveStudioNotificationsStep(input: LiveStudioNotificationsStepOpt
             {/* Controlled, so a template created in the drawer can be selected; the draft still serializes the DOM value. */}
             <select name="messageTemplateId" value={input.selectedTemplateId} onChange={(event) => input.onTemplateChange(event.target.value)} className="h-11 rounded-md border border-border px-3">
               <option value="">不綁定模板</option>
-              {input.registrationTemplates.map((template) => <option key={template.id} value={template.id}>{template.name} · {template.channel}</option>)}
+              {input.registrationTemplates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}
             </select>
           </label>
         </div>

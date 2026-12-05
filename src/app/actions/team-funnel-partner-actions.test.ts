@@ -210,7 +210,7 @@ describe("savePartnerPageAction", () => {
       pageFormData({ ctaUrl: "not-a-url" }),
     );
 
-    expect(result).toEqual({ status: "error", message: "CTA 連結必須是有效的完整網址。" });
+    expect(result).toEqual({ status: "error", message: "按鈕連結必須是有效的完整網址。" });
     expect(mocks.partnerFunnelPageUpdateMany).not.toHaveBeenCalled();
     expect(mocks.prepareTeamFunnelPartnerProductSlotOverride).not.toHaveBeenCalled();
     expect(mocks.transaction).not.toHaveBeenCalled();

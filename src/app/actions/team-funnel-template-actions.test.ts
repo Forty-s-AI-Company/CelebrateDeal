@@ -80,7 +80,7 @@ describe("manageTeamFunnelTemplateAction", () => {
     });
     await expect(manageTeamFunnelTemplateAction(initialState, formData({ teamId: "team-1", slug: "valid-slug", ctaLabel: "立即了解" }))).resolves.toEqual({
       status: "error",
-      message: "請填寫標題與 CTA 按鈕文字。",
+      message: "請填寫標題與按鈕文字。",
     });
     expect(mocks.createShare).not.toHaveBeenCalled();
     expect(mocks.disableShare).not.toHaveBeenCalled();
@@ -123,7 +123,7 @@ describe("manageTeamFunnelTemplateAction", () => {
   it("rejects invalid CTA URLs and slugs without reading a database", async () => {
     await expect(manageTeamFunnelTemplateAction(initialState, formData({ teamId: "team-1", slug: "valid-slug", headline: "標題", ctaLabel: "立即了解", ctaUrl: "not-a-url" }))).resolves.toEqual({
       status: "error",
-      message: "CTA 連結必須是有效的完整網址。",
+      message: "按鈕連結必須是有效的完整網址。",
     });
     await expect(manageTeamFunnelTemplateAction(initialState, formData({ teamId: "team-1", slug: "../unsafe", headline: "標題", ctaLabel: "立即了解" }))).resolves.toEqual({
       status: "error",

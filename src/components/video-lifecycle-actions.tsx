@@ -32,7 +32,7 @@ export function VideoLifecycleActions({
   const action = archived ? restoreAction : archiveAction;
   const confirmMessage = archived
     ? `確定要恢復「${title}」嗎？\n\n恢復後會回到封存前的狀態；Cloudflare 資源不會因恢復動作重新建立。`
-    : `確定要封存「${title}」嗎？\n\n目前引用：${references.liveCount} 個直播場次、${references.registrationPageCount} 個報名頁。\n既有回放與關聯不會被刪除，封存只會隱藏並停止新的綁定。\nCloudflare Stream 資源不會被刪除。`;
+    : `確定要封存「${title}」嗎？\n\n目前引用：${references.liveCount} 個直播場次、${references.registrationPageCount} 個報名頁。\n既有回放與關聯不會被刪除，封存只會隱藏並停止新的綁定。\n影片服務上的檔案不會被刪除。`;
 
   return (
     <form action={action} className="flex flex-wrap gap-2" aria-label={`${title}${actionLabel}`}>

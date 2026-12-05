@@ -682,7 +682,7 @@ const ownRows: Row[] = [
       expect(await outcome(() => landingPageAction(pageIdle, pageOperation("duplicate", f.a.c.funnelPageId)))).toBe("state:success:已建立草稿副本。");
       return landingPageAction(pageIdle, pageOperation("delete", f.a.c.funnelPageId, { revision: "2" }));
     },
-    expected: "state:success:Funnel 與草稿已刪除。",
+    expected: "state:success:一頁式網站與草稿已刪除。",
     verify: async (f) => {
       expect(await db.landingPage.count({ where: { id: f.a.c.funnelPageId } })).toBe(0);
     },

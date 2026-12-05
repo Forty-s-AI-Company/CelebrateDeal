@@ -215,7 +215,7 @@ test("active accountant is denied the videos index before video data is queried 
       "長度秒數",
       "估算用量分鐘",
       "狀態",
-      "Stream Key",
+      "直播串流金鑰",
       "Cloudflare 播放來源",
     ]) {
       await expect(page.getByText(label, { exact: true })).toHaveCount(0);

@@ -14,7 +14,7 @@ export default async function NewInteractionScriptPage({ searchParams }: { searc
   ]);
   return (
     <>
-      <PageHeader title="新增互動腳本" description="以秒數時間軸編排官方互動、商品浮出與 CTA 節奏。" />
+      <PageHeader title="新增互動腳本" description="以秒數時間軸編排官方互動、商品浮出與按鈕節奏。" />
       <InteractionScriptForm key="new-script" roles={roles} products={products} csrfToken={csrfToken} error={error} />
     </>
   );

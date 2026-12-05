@@ -380,7 +380,7 @@ function uploadErrorMessage(kind: MediaUploadKind, code: string, allowExternalUr
   const imageStorageHint = allowExternalUrlFallback ? "可先使用進階 URL。" : "請稍後重試。";
   const messages: Record<string, string> = {
     cancelled: "已暫停上傳，檔案與續傳進度仍保留，可再次重試。",
-    configuration: kind === "image" ? `R2 圖片儲存尚未完成設定，${imageStorageHint}` : "Cloudflare Stream 尚未完成設定。",
+    configuration: kind === "image" ? `R2 圖片儲存尚未完成設定，${imageStorageHint}` : "影片服務尚未完成設定。",
     empty_file: "這個檔案沒有內容，請重新選擇。",
     image_too_large: "圖片不可超過 15 MB。",
     image_object_mismatch: "R2 驗證到的圖片大小或格式不一致，請重新選擇並上傳。",
@@ -406,11 +406,11 @@ function uploadErrorMessage(kind: MediaUploadKind, code: string, allowExternalUr
     video_too_large: "影片不可超過 30 GB。",
     video_not_found: "找不到目前商家的影片，請重新整理後再試。",
     video_archived: "這支影片已封存，請先恢復影片後再替換檔案。",
-    video_upload_setup_failed: "暫時無法建立 Stream 上傳，請稍後重試。",
+    video_upload_setup_failed: "暫時無法建立影片服務上傳，請稍後重試。",
     video_resumable_upload_setup_failed: "暫時無法建立大型影片續傳，請稍後重試。",
-    video_upload_complete_failed: "影片已傳送，但 Stream 完成確認失敗；請按重試繼續確認。",
-    video_upload_failed: "Stream 無法處理這個影片；舊影片未被替換，請重新選擇檔案。",
-    video_upload_not_complete: "Stream 尚在確認最後一段資料，請稍後按重試繼續確認。",
+    video_upload_complete_failed: "影片已傳送，但影片服務完成確認失敗；請按重試繼續確認。",
+    video_upload_failed: "影片服務無法處理這個影片；舊影片未被替換，請重新選擇檔案。",
+    video_upload_not_complete: "影片服務尚在確認最後一段資料，請稍後按重試繼續確認。",
   };
   return messages[code] ?? (allowExternalUrlFallback ? "上傳未完成，請重試或改用進階 URL。" : "上傳未完成，請重試。");
 }
@@ -704,7 +704,7 @@ function MediaUploadStatus({
           <p className="flex items-center gap-2 text-xs text-slate-600"><LoaderCircle size={14} className={isBusy ? "animate-spin" : ""} aria-hidden="true" />{isBusy ? `上傳中 ${state.progress}%` : `已上傳 ${state.progress}%`}</p>
         </div>
       ) : null}
-      {state.phase === "success" ? <p role="status" className="flex items-center gap-2 text-sm font-semibold text-emerald-700"><CheckCircle2 size={16} aria-hidden="true" />{props.successMessage ?? (props.kind === "video" ? "檔案已送達 Cloudflare Stream，正在處理，尚未可播放；儲存表單後會套用。" : "縮圖上傳完成，儲存表單後即會套用。")}</p> : null}
+      {state.phase === "success" ? <p role="status" className="flex items-center gap-2 text-sm font-semibold text-emerald-700"><CheckCircle2 size={16} aria-hidden="true" />{props.successMessage ?? (props.kind === "video" ? "檔案已送達影片服務，正在處理，尚未可播放；儲存表單後會套用。" : "縮圖上傳完成，儲存表單後即會套用。")}</p> : null}
       {state.errorCode ? <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{uploadErrorMessage(props.kind, state.errorCode, props.allowExternalUrlFallback === true)}</p> : null}
     </>
   );

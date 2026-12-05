@@ -30,7 +30,7 @@ export function calculateAnalyticsFunnel({
   return [
     { key: "views", label: "觀看", count: views, percentage: percentageOfViews(views, views) },
     { key: "productClicks", label: "商品點擊", count: productClicks, percentage: percentageOfViews(productClicks, views) },
-    { key: "ctaClicks", label: "CTA 點擊", count: ctaClicks, percentage: percentageOfViews(ctaClicks, views) },
+    { key: "ctaClicks", label: "按鈕點擊", count: ctaClicks, percentage: percentageOfViews(ctaClicks, views) },
     { key: "submissions", label: "名單", count: submissions, percentage: percentageOfViews(submissions, views) },
   ];
 }

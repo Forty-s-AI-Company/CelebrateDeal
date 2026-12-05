@@ -306,7 +306,7 @@ describe("mediaUploadReducer", () => {
 });
 
 describe("MediaUploadField video upload (real component)", () => {
-  const defaultSuccess = "檔案已送達 Cloudflare Stream，正在處理，尚未可播放；儲存表單後會套用。";
+  const defaultSuccess = "檔案已送達影片服務，正在處理，尚未可播放；儲存表單後會套用。";
   let host: HTMLDivElement;
   let root: Root;
   let phases: Array<[MediaUploadPhase, string]>;

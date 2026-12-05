@@ -187,7 +187,7 @@ describe("PartnerPageEditor", () => {
     tree = renderEditor({ headline: "", subheadline: null, body: null, ctaLabel: "", partner: { name: "", email: "" } });
     (findElements(tree, (element) => element.type === "button" && textContent(element) === "預覽")[0].props.onClick as () => void)();
     tree = renderEditor({ headline: "", subheadline: null, body: null, ctaLabel: "", partner: { name: "", email: "" } });
-    expect(textContent(findElements(tree, (element) => element.props["aria-label"] === "夥伴頁預覽")[0])).toContain("尚未填寫主標題尚未填寫 CTA聯絡夥伴：尚未填寫名稱");
+    expect(textContent(findElements(tree, (element) => element.props["aria-label"] === "夥伴頁預覽")[0])).toContain("尚未填寫主標題尚未填寫按鈕聯絡夥伴：尚未填寫名稱");
   });
 
   it("copies the SSR path or same-origin URL and exposes copied lifecycle cleanup", async () => {

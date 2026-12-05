@@ -2160,7 +2160,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     const emailPanel = await openWizardPanelForControl(page, "messageTemplateId");
 
     const registrationTemplate = emailPanel.locator('select[name="messageTemplateId"]');
-    await expect(registrationTemplate.locator(`option[value="${fixture.registrationTemplateId}"]`)).toHaveText("G7-21 合成報名成功 Email · email");
+    await expect(registrationTemplate.locator(`option[value="${fixture.registrationTemplateId}"]`)).toHaveText("G7-21 合成報名成功 Email");
     await expect(registrationTemplate.locator(`option[value="${fixture.reminderTemplateId}"]`)).toHaveCount(0);
     await registrationTemplate.selectOption(fixture.registrationTemplateId);
 
@@ -2306,7 +2306,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await expect(page.getByRole("link", { name: "繼續：啟用報名表單", exact: true })).toHaveAttribute("href", "/forms/new");
     await expect(page.getByRole("link", { name: "設定平台付款方式", exact: true })).toHaveAttribute("href", "/billing/payment-methods");
 
-    const launchHeading = page.getByRole("heading", { name: "Step 5. 準備第一場可販售直播", exact: true });
+    const launchHeading = page.getByRole("heading", { name: "步驟 5. 準備第一場可販售直播", exact: true });
     const launchStep = page.locator("li").filter({ has: launchHeading });
     await expect(launchStep).toContainText("準備可播放媒體");
     await expect(launchStep).toContainText("準備有效報名表單");
@@ -2319,7 +2319,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
       .getByRole("link", { name: action, exact: true });
     await expect(requirementLink("準備可播放媒體", "新增影片或即時直播")).toHaveAttribute("href", "/videos/new");
     await expect(requirementLink("準備有效報名表單", "建立報名表單")).toHaveAttribute("href", "/forms/new");
-    const journeyStep = page.locator("li").filter({ has: page.getByRole("heading", { name: "Step 4. 完成報名流程", exact: true }) });
+    const journeyStep = page.locator("li").filter({ has: page.getByRole("heading", { name: "步驟 4. 完成報名流程", exact: true }) });
     await expect(journeyStep).toContainText("建議（選配，不影響完成度）");
     await expect(journeyStep.locator("li").filter({ hasText: "發布互動腳本" }).getByRole("link", { name: "建立互動腳本", exact: true })).toHaveAttribute("href", "/interaction-scripts/new");
     await expect(requirementLink("完成直播綁定並進入可販售狀態", "建立或繼續直播")).toHaveAttribute("href", "/lives/new");
@@ -2334,7 +2334,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/onboarding");
-    await expect(page.getByRole("heading", { name: "Step 5. 準備第一場可販售直播", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "步驟 5. 準備第一場可販售直播", exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
     await expectNoBlockingAxeViolations(page);
     await captureIfRequested(page, "onboarding-mobile.png");
@@ -2355,7 +2355,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await expect(page.getByText("核心流程完成", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "繼續：啟用報名表單", exact: true })).toHaveAttribute("href", "/forms/new");
     await expect(page.getByText("外部驗證，可稍後", { exact: true })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Step 5. 準備第一場可販售直播", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "步驟 5. 準備第一場可販售直播", exact: true })).toBeVisible();
 
     await db.paymentMethodReference.delete({ where: { id: paymentOnlyReference.id } });
     await page.goto("/onboarding");

@@ -57,7 +57,7 @@ test("member A cannot publish a template bound to member B's webinar through DOM
     await page.getByLabel("原始頁網址").fill(`wp25-a-source-${runKey}`.toLowerCase());
     await page.getByLabel("綁定 webinar").selectOption(fixture.seminar.id);
     await page.getByRole("textbox", { name: "主標題" }).fill("TEST ONLY WP25 A 主標題");
-    await page.getByRole("textbox", { name: "CTA 按鈕文字" }).fill("TEST ONLY WP25 CTA");
+    await page.getByRole("textbox", { name: "按鈕文字", exact: true }).fill("TEST ONLY WP25 CTA");
     await page.getByRole("button", { name: "建立原始頁" }).click();
     await expect(page.getByRole("status").filter({ hasText: "原始頁與第一個模板版本已建立" })).toBeVisible();
 

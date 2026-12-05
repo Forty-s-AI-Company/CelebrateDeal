@@ -24,7 +24,7 @@ const modes = [
   { value: "BLANK_PAGE_BOUND_TO_A_WEBINAR", title: "空白頁綁定研討會", description: "從空白頁開始，保留 A 的 webinar 歸屬與報名流程。", icon: RectangleEllipsis },
 ] as const;
 
-const fieldLabels: Record<string, string> = { HEADLINE: "主標題", SUBHEADLINE: "副標題", BODY: "內容說明", CTA_LABEL: "CTA 文字", CTA_URL: "CTA 連結", PRODUCT_SLOTS: "商品槽" };
+const fieldLabels: Record<string, string> = { HEADLINE: "主標題", SUBHEADLINE: "副標題", BODY: "內容說明", CTA_LABEL: "按鈕文字", CTA_URL: "按鈕連結", PRODUCT_SLOTS: "商品槽" };
 
 export function TeamTemplateClaimError({ state }: { state: "expired" | "disabled" | "not_team" }) {
   const message = {

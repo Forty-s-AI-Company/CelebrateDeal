@@ -1,6 +1,6 @@
 # 使用者可見詞彙表
 
-講師與買家看到的畫面不使用工程術語。下表是「工程詞 → 畫面用語」的對照；`src/lib/ui-copy-glossary.test.ts` 會掃描 `src/components/**` 與 `src/app/**` 的可見字串，出現左欄詞彙就會失敗。
+講師與買家看到的畫面不使用工程術語。下表是「工程詞 → 畫面用語」的對照；`src/lib/ui-copy-glossary.test.ts` 會掃描 `src/components/**`、`src/app/**` 的可見字串，以及白名單內會輸出畫面文字的 `.ts`（`merchant-onboarding.ts`、`status-labels.ts`、`app-navigation.ts`、`analytics-funnel.ts`），出現左欄詞彙就會失敗。
 
 | 工程詞 | 畫面用語 | 備註 |
 |---|---|---|
@@ -22,6 +22,14 @@
 | release gate／release owner／SLA | 上線前確認／上線負責人／回覆時限 | |
 | Workspace | 商家工作區 | |
 | CTA | 按鈕 | |
+| Stream／Cloudflare Stream | 影片服務 | 直播串流金鑰另寫「直播串流金鑰」 |
+| Webinar | 線上講座 | |
+| Funnel | 一頁式網站 | |
+| Studio | 直播設定 | |
+| onboarding | 上線導引 | |
+| stepper／Step N | 步驟精靈／步驟 N | |
+| post_live_followup／live_reminder | 課後通知／開播提醒 | 內部代碼不顯示在畫面 |
+| Live Commerce OS | 直播成交平台 | |
 
 ## 例外
 
