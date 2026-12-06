@@ -109,7 +109,7 @@ function sourceRow(partial: Record<string, unknown>) {
     kind: "direct",
     rank: null,
     promoKey: null,
-    promoCode: null,
+    promoName: null,
     utmSource: null,
     utmCampaign: null,
     registrations: 0,
@@ -327,12 +327,12 @@ describe("/lives/[id]/analytics route", () => {
       expect(section).toContain("還沒有資料");
       expect(section).not.toContain("<table");
       expect(section).toContain('aria-label="來源成效怎麼算"');
-      expect(section).toContain("依連結參數，可能不完整");
+      expect(section).toContain("連結參數是瀏覽器自己帶的字串");
     });
 
     it("來源列帶可信度標示、金額格式與合計；查詢綁目前商家與這場直播", async () => {
       sourceRows = [
-        sourceRow({ kind: "promo", rank: 1, promoKey: "summer-partner", promoCode: "summer-partner", registrations: 8, verified: 6, attended: 5, paidOrders: 2, paidCents: 300_000 }),
+        sourceRow({ kind: "promo", rank: 1, promoKey: "summer-partner", promoName: "summer-partner", registrations: 8, verified: 6, attended: 5, paidOrders: 2, paidCents: 300_000 }),
         sourceRow({ kind: "utm", rank: 2, utmSource: "newsletter", utmCampaign: "spring", registrations: 5, verified: 4, attended: 0, paidOrders: 1, paidCents: 100_000 }),
         sourceRow({ kind: "direct", registrations: 3, verified: 2, attended: 0 }),
       ];
@@ -365,19 +365,39 @@ describe("/lives/[id]/analytics route", () => {
       expect(section).toContain("&lt;img src=x onerror=alert(1)&gt;");
     });
 
-    it("出席被隱藏的來源不顯示人數，並說明原因；合併的來源說明列數上限", async () => {
+    it("出席被隱藏的來源不顯示人數（0 人也一樣），並說明原因；合併的來源與無法對應的訂單另有說明", async () => {
       sourceRows = [
-        sourceRow({ kind: "promo", rank: 1, promoCode: "tiny", registrations: 3, verified: 3, attended: 2 }),
+        sourceRow({ kind: "promo", rank: 1, promoName: "tiny", registrations: 3, verified: 3, attended: 2 }),
         sourceRow({ kind: "direct", registrations: 20, verified: 15, attended: 9 }),
-        sourceRow({ kind: "other", registrations: 4, verified: 2, groupCount: 3 }),
+        sourceRow({ kind: "other", registrations: 4, verified: 2, attended: 0, groupCount: 3, utmGroups: 2 }),
+        sourceRow({ kind: "unmatched", paidOrders: 1, paidCents: 50_000 }),
       ];
 
       const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
 
-      expect(section.match(/為保護隱私不顯示/g)).toHaveLength(2);
+      expect(section.match(/人數太少，不顯示/g)).toHaveLength(3);
+      expect(section).not.toMatch(/為保護隱私不顯示/);
       expect(section).toContain("其他（3 個來源）");
+      expect(section).toContain("多個來源合併，含連結參數");
+      expect(section).toContain("無法對應報名的訂單");
+      expect(section).toContain("訂單沒有對應報名");
+      expect(section).toContain("整場出席見上方出席區塊");
       expect(section).toContain("其餘合併為「其他」");
-      expect(section).toContain("某來源出席只有 1 到 4 人時不顯示人數");
+      expect(section).toContain("0 人也一樣");
+      expect(section).toContain("NT$500");
+    });
+
+    it("人數夠多的來源照常顯示出席人數", async () => {
+      sourceRows = [
+        sourceRow({ kind: "promo", rank: 1, promoName: "a", registrations: 14, verified: 12, attended: 6 }),
+        sourceRow({ kind: "direct", registrations: 14, verified: 12, attended: 7 }),
+      ];
+
+      const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).not.toContain("人數太少，不顯示");
+      expect(section).toMatch(/<td[^>]*>6<\/td>/);
+      expect(section).toMatch(/<td[^>]*>7<\/td>/);
     });
   });
 

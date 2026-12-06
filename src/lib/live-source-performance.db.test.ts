@@ -52,6 +52,23 @@ async function tenant() {
 
 type Tenant = Awaited<ReturnType<typeof tenant>>;
 
+/** 同一個商家的第二場直播。 */
+async function live2(t: Tenant) {
+  const video = await db.video.findFirstOrThrow({ where: { vendorId: t.vendor.id } });
+  return db.live.create({
+    data: {
+      vendorId: t.vendor.id,
+      formId: t.form.id,
+      videoId: video.id,
+      title: "另一場直播",
+      slug: `source-live2-${randomUUID().slice(0, 12)}`,
+      scheduledAt: now,
+      status: "scheduled",
+      streamMode: "vod",
+    },
+  });
+}
+
 function scope(t: Tenant) {
   return { vendorId: t.vendor.id, liveId: t.live.id };
 }
@@ -200,39 +217,87 @@ describe("loadLiveSourcePerformance（PostgreSQL）", () => {
     expect(result.totalPaidAmountCents).toBe(230_000);
   });
 
-  it("出席沿用 D3 的條件：只算已驗證且有出席紀錄的報名，同一人只算一次", async () => {
+  it("出席沿用 D3 的條件：只算已驗證且有出席紀錄的報名，同一人只算一次；人數夠多的來源才顯示", async () => {
     const t = await tenant();
     const code = await click(t, "attend-code");
-    for (let index = 0; index < 6; index += 1) await register(t, { affiliateClickId: code.id, attended: true });
-    await register(t, { affiliateClickId: code.id });
+    const other = await click(t, "other-code");
+    // 兩個來源各有 6 人出席、6 人未出席，都符合雙向門檻。
+    for (const target of [code, other]) {
+      for (let index = 0; index < 6; index += 1) await register(t, { affiliateClickId: target.id, attended: true });
+      for (let index = 0; index < 6; index += 1) await register(t, { affiliateClickId: target.id });
+    }
     // 未驗證卻有出席紀錄：不算出席（與 D3 的分母與分子一致）。
     await register(t, { affiliateClickId: code.id, verified: false, attended: true });
 
     const result = await loadLiveSourcePerformance(db, scope(t));
 
-    expect(result.rows).toHaveLength(1);
-    expect(result.rows[0]).toMatchObject({ kind: "promo", registrations: 8, verified: 7, attendees: 6, attendanceWithheld: false });
+    expect(result.rows).toHaveLength(2);
+    for (const row of result.rows) {
+      expect(row).toMatchObject({ kind: "promo", verified: 12, attendees: 6, attendanceWithheld: false });
+    }
+    expect(result.rows.reduce((sum, row) => sum + row.registrations, 0)).toBe(25);
+    expect(result.attendanceWithheld).toBe(false);
   });
 
-  it("出席隱私門檻：來源只有 1 到 4 人出席時不回傳人數，且不能用整場出席總數反推", async () => {
+  it("出席隱私（審查 MAJOR-1 三種反推情境）：一個來源出席 3 人、其他為 0，全部隱藏，連 0 也不顯示", async () => {
     const t = await tenant();
-    const big = await click(t, "big-code");
-    const small = await click(t, "small-code");
-    for (let index = 0; index < 6; index += 1) await register(t, { affiliateClickId: big.id, attended: true });
-    await register(t, { affiliateClickId: small.id, attended: true });
-    await register(t, { affiliateClickId: small.id });
+    const solo = await click(t, "solo-code");
+    for (let index = 0; index < 3; index += 1) await register(t, { affiliateClickId: solo.id, attended: true });
+    await register(t, { affiliateClickId: solo.id });
     await register(t, { attribution: utm("podcast", "ep1") });
+    await register(t);
 
     const result = await loadLiveSourcePerformance(db, scope(t));
-    const byLabel = new Map(result.rows.map((row) => [row.label, row]));
 
-    // 只有 1 人出席的來源被隱藏；隱藏合計不到 5 人，所以連出席最少的另一列（6 人）一起隱藏。
-    expect(byLabel.get("small-code")).toMatchObject({ attendees: null, attendanceWithheld: true, registrations: 2 });
-    expect(byLabel.get("big-code")).toMatchObject({ attendees: null, attendanceWithheld: true });
-    // 沒有人出席的列照常顯示 0。
-    expect(byLabel.get("podcast / ep1")).toMatchObject({ attendees: 0, attendanceWithheld: false });
+    expect(result.rows.length).toBeGreaterThanOrEqual(3);
+    for (const row of result.rows) expect(row, row.label).toMatchObject({ attendees: null, attendanceWithheld: true });
     expect(result.attendanceWithheld).toBe(true);
+    expect(JSON.stringify(result)).not.toMatch(/"attendees":\d/u);
     expect(JSON.stringify(result)).not.toMatch(/王小明|@example\.test/u);
+  });
+
+  it("出席隱私：已驗證只有 1 人的來源，不論這個人有沒有出席都不顯示", async () => {
+    for (const attended of [true, false]) {
+      const t = await tenant();
+      const big = await click(t, "big-code");
+      const big2 = await click(t, "big2-code");
+      for (const target of [big, big2]) {
+        for (let index = 0; index < 5; index += 1) await register(t, { affiliateClickId: target.id, attended: true });
+        for (let index = 0; index < 5; index += 1) await register(t, { affiliateClickId: target.id });
+      }
+      await register(t, { attribution: utm("podcast", "ep1"), attended });
+
+      const result = await loadLiveSourcePerformance(db, scope(t));
+      const tiny = result.rows.find((row) => row.label === "podcast / ep1");
+
+      expect(tiny, String(attended)).toMatchObject({ attendees: null, attendanceWithheld: true });
+      // 隱藏的合計只有 0 或 1 人出席，不夠門檻，所以最小的可顯示列也一併隱藏；剩一列時也隱藏。
+      expect(result.rows.every((row) => row.attendanceWithheld)).toBe(true);
+    }
+  });
+
+  it("出席隱私：用已驗證人數當上限反推（1/1 與 4/4）也推不出，被隱藏列的出席合計與未出席合計都 ≥ 5", async () => {
+    const t = await tenant();
+    const a = await click(t, "a-code");
+    const b = await click(t, "b-code");
+    const big = await click(t, "big-code");
+    await register(t, { affiliateClickId: a.id, attended: true });
+    for (let index = 0; index < 4; index += 1) await register(t, { affiliateClickId: b.id, attended: true });
+    for (let index = 0; index < 8; index += 1) await register(t, { affiliateClickId: big.id, attended: true });
+    for (let index = 0; index < 8; index += 1) await register(t, { affiliateClickId: big.id });
+    for (let index = 0; index < 9; index += 1) await register(t, { attribution: utm("tv", "x"), attended: index < 5 });
+
+    const result = await loadLiveSourcePerformance(db, scope(t));
+    const hidden = result.rows.filter((row) => row.attendanceWithheld);
+    const shown = result.rows.filter((row) => !row.attendanceWithheld);
+
+    expect(result.rows.find((row) => row.label === "a-code")?.attendanceWithheld).toBe(true);
+    expect(result.rows.find((row) => row.label === "b-code")?.attendanceWithheld).toBe(true);
+    // 隱藏的列：出席合計 ≥ 5 且（已驗證 − 出席）合計 ≥ 5；沒有只剩一列可顯示。
+    const hiddenVerified = hidden.reduce((sum, row) => sum + row.verified, 0);
+    expect(hiddenVerified).toBeGreaterThanOrEqual(10);
+    expect(shown.length).not.toBe(1);
+    for (const row of shown) expect(row.attendees).toBeGreaterThanOrEqual(5);
   });
 
   it("惡意或超長的連結參數：安全顯示、截長、不含控制字元，並與其他來源分開計算", async () => {
@@ -280,6 +345,74 @@ describe("loadLiveSourcePerformance（PostgreSQL）", () => {
     expect(result.rows.reduce((sum, row) => sum + row.registrations, 0)).toBe(total);
     // 「直接或未標記」永遠獨立一列，不會被合併進「其他」。
     expect(result.rows.find((row) => row.kind === "direct")).toMatchObject({ registrations: 1 });
+  });
+
+  it("推廣碼與「聯盟來源」表同一口徑：同一位推廣夥伴的多個推廣碼合成一列、顯示夥伴名稱；別場的點擊不算推廣碼", async () => {
+    const t = await tenant();
+    const affiliate = await db.affiliate.create({ data: { vendorId: t.vendor.id, name: "王推廣", code: `aff-${randomUUID().slice(0, 10)}` } });
+    const first = await db.affiliateClick.create({ data: { vendorId: t.vendor.id, liveId: t.live.id, affiliateId: affiliate.id, referralCode: "code-one", visitorId: "v1", landingPath: "/form/x" } });
+    const second = await db.affiliateClick.create({ data: { vendorId: t.vendor.id, liveId: t.live.id, affiliateId: affiliate.id, referralCode: "code-two", visitorId: "v2", landingPath: "/form/x" } });
+    const noCode = await db.affiliateClick.create({ data: { vendorId: t.vendor.id, liveId: t.live.id, visitorId: "v3", landingPath: "/form/x" } });
+    const otherLive = await live2(t);
+    const elsewhere = await db.affiliateClick.create({ data: { vendorId: t.vendor.id, liveId: otherLive.id, referralCode: "elsewhere", visitorId: "v4", landingPath: "/form/x" } });
+    await register(t, { affiliateClickId: first.id });
+    await register(t, { affiliateClickId: second.id });
+    await register(t, { affiliateClickId: noCode.id });
+    await register(t, { affiliateClickId: elsewhere.id });
+
+    const result = await loadLiveSourcePerformance(db, scope(t));
+    const byLabel = new Map(result.rows.map((row) => [row.label, row]));
+
+    expect(byLabel.get("王推廣")).toMatchObject({ kind: "promo", registrations: 2 });
+    expect(byLabel.get("未知推廣來源")).toMatchObject({ kind: "promo", registrations: 1 });
+    // 別場直播的點擊不算推廣碼（與聯盟來源表只算本場點擊一致），這筆歸直接。
+    expect(byLabel.get(DIRECT_SOURCE_LABEL)).toMatchObject({ kind: "direct", registrations: 1 });
+    expect(result.totalRegistrations).toBe(4);
+    expect(byLabel.has("elsewhere")).toBe(false);
+  });
+
+  it("前 40 字相同的長連結參數併成同一列，不會出現兩列一模一樣的標籤", async () => {
+    const t = await tenant();
+    const prefix = "p".repeat(60);
+    await register(t, { attribution: utm(`${prefix}-one`, "c") });
+    await register(t, { attribution: utm(`${prefix}-two`, "c") });
+
+    const result = await loadLiveSourcePerformance(db, scope(t));
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ kind: "utm", registrations: 2 });
+    expect(result.rows[0]?.label).toBe(`${"p".repeat(MAX_LABEL_CHARS)}… / c`);
+  });
+
+  it("合計與上方卡片一致：沒有對應到本場報名的已付款訂單另列「無法對應報名的訂單」", async () => {
+    const t = await tenant();
+    const code = await click(t, "paid-code");
+    const buyer = await register(t, { affiliateClickId: code.id });
+    await order(t, buyer.id, { amount: 100_000 });
+    // 本場的付款交易，但沒有報名 id 或指向不存在的報名。
+    await order(t, "no-such-registration", { amount: 40_000 });
+    await order(t, "", { amount: 5_000 });
+    await order(t, buyer.id, { amount: 9_999, paymentStatus: "pending", orderStatus: "pending_payment" });
+
+    const result = await loadLiveSourcePerformance(db, scope(t));
+
+    const unmatched = result.rows.find((row) => row.kind === "unmatched");
+    expect(unmatched).toMatchObject({ label: "無法對應報名的訂單", registrations: 0, paidOrders: 2, paidAmountCents: 45_000, attendees: null, attendanceWithheld: false });
+    expect(result.rows.at(-1)?.kind).toBe("unmatched");
+    expect(result.hasUnmatchedOrders).toBe(true);
+    expect(result.totalPaidOrders).toBe(3);
+    expect(result.totalPaidAmountCents).toBe(145_000);
+    expect(result.totalRegistrations).toBe(1);
+  });
+
+  it("「其他」合併了連結參數來源時標示含自報資料", async () => {
+    const t = await tenant();
+    for (let source = 0; source < 3; source += 1) await register(t, { attribution: utm(`s-${source}`, "c") });
+
+    const result = await loadLiveSourcePerformance(db, scope(t), 1);
+
+    expect(result.rows.find((row) => row.kind === "other")).toMatchObject({ mergedSources: 2, includesSelfReported: true });
+    expect(result.totalRegistrations).toBe(3);
   });
 
   it("跨租戶：別的商家的報名、推廣點擊、出席與訂單都不會混入", async () => {

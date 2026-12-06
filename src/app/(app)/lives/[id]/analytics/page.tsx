@@ -520,6 +520,7 @@ const SOURCE_TRUST: Record<LiveSourcePerformanceRow["kind"], { text: string; ton
   utm: { text: "依連結參數，可能不完整", tone: "orange" },
   direct: { text: "沒有來源資料", tone: "gray" },
   other: { text: "多個來源合併", tone: "gray" },
+  unmatched: { text: "訂單沒有對應報名", tone: "gray" },
 };
 
 /**
@@ -548,13 +549,15 @@ function SourcePerformanceSection({ performance }: { performance: LiveSourcePerf
             <th scope="col" className="p-2">已付款金額</th>
           </tr></thead>
           <tbody>{rows.map((row) => {
-            const trust = SOURCE_TRUST[row.kind];
+            const trust = row.kind === "other" && row.includesSelfReported
+              ? { text: "多個來源合併，含連結參數", tone: "orange" as const }
+              : SOURCE_TRUST[row.kind];
             return <tr key={row.key} className="border-b border-border last:border-0">
-              <th scope="row" className="p-2 font-medium text-slate-900 break-words">{row.label}</th>
+              <th scope="row" className="max-w-xs overflow-hidden p-2 font-medium text-slate-900 break-words">{row.label}</th>
               <td className="p-2"><Badge tone={trust.tone}>{trust.text}</Badge></td>
               <td className="p-2 text-slate-800">{row.registrations}</td>
               <td className="p-2 text-slate-800">{row.verified}</td>
-              <td className="p-2 text-slate-800">{row.attendees === null ? <span className="text-slate-600">為保護隱私不顯示</span> : row.attendees}</td>
+              <td className="p-2 text-slate-800">{row.kind === "unmatched" ? <span className="text-slate-600">—</span> : row.attendees === null ? <span className="text-slate-600">人數太少，不顯示</span> : row.attendees}</td>
               <td className="p-2 text-slate-800">{row.paidOrders}</td>
               <td className="p-2 text-slate-800">{formatTwd(row.paidAmountCents)}</td>
             </tr>;
@@ -564,17 +567,17 @@ function SourcePerformanceSection({ performance }: { performance: LiveSourcePerf
             <td className="p-2" />
             <td className="p-2">{performance.totalRegistrations}</td>
             <td className="p-2">{performance.totalVerified}</td>
-            <td className="p-2" />
+            <td className="p-2 text-xs font-normal text-slate-600">整場出席見上方出席區塊</td>
             <td className="p-2">{performance.totalPaidOrders}</td>
             <td className="p-2">{formatTwd(performance.totalPaidAmountCents)}</td>
           </tr></tfoot>
         </table>
       </div>}
       <ul className="mt-4 grid gap-1 text-sm text-slate-600">
-        <li>推廣碼是系統記錄；連結參數是瀏覽器自己帶的字串，依連結參數，可能不完整，也可能被亂填。</li>
-        <li>已付款訂單只算能對應到報名的訂單；直接開啟結帳頁的訂單不會出現在這裡。</li>
+        <li>推廣碼是系統記錄，只算本場直播的點擊，與下方「聯盟來源」同一口徑；連結參數是瀏覽器自己帶的字串，可能不完整，也可能被亂填。</li>
+        <li>已付款訂單的合計與上方「直播來源已付款訂單」相同；沒有對應到本場報名的訂單，另列在「無法對應報名的訂單」。{performance.hasUnmatchedOrders ? "這場有這類訂單。" : null}</li>
         {performance.hasMergedSources ? <li>來源太多時只列前面幾個，其餘合併為「其他」。</li> : null}
-        {performance.attendanceWithheld ? <li>某來源出席只有 1 到 4 人時不顯示人數；為避免用總數反推，出席較少的其他來源也可能一併不顯示。</li> : null}
+        <li>某來源出席或沒出席的人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人時（0 人也一樣），為保護觀眾隱私不顯示該來源的出席人數；為避免用整場出席總數反推，其他來源也可能一併不顯示。</li>
       </ul>
     </Card>
   </section>;
