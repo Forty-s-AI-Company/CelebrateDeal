@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { RegistrationUtmCapture } from "@/components/registration-utm-fields";
 import { FunnelCustomCodeRuntime } from "@/components/landing-pages/funnel-custom-code-runtime";
 import { PublicTrackingTagScripts } from "@/components/landing-pages/public-tracking-tags";
 import { requestCspNonce } from "@/lib/csp-nonce-server";
@@ -12,6 +13,7 @@ export default async function PublicFunnelLayout({ children, params }: { childre
   const tags = await loadPublicFunnelTrackingTags((await params).slug);
   const nonce = await requestCspNonce();
   return <FunnelCustomCodeRuntime allowPopups>
+    <RegistrationUtmCapture />
     {children}
     <PublicTrackingTagScripts tags={tags} nonce={nonce} />
   </FunnelCustomCodeRuntime>;

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const REGISTRATION_FORM_FIELD_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath"]);
+export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content"]);
 
 const RegistrationFormField = z.object({
   key: z.string().regex(REGISTRATION_FORM_FIELD_KEY),

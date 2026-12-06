@@ -138,6 +138,45 @@ it("retains native fields after a queue 503 and resubmits without a duplicate re
   expect(await getDb().automationExecutionLog.count({ where: { ruleId: rule.id } })).toBe(1);
 });
 
+describe("UTM link parameters", () => {
+  async function seedForm(label: string) {
+    const suffix = `utm-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const vendor = await getDb().vendor.create({ data: { name: "Synthetic UTM", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+    createdVendorIds.push(vendor.id);
+    const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic UTM", slug: suffix, headline: "Synthetic UTM", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
+    return { suffix, form };
+  }
+  const sourceRows = (formId: string) => getDb().$queryRaw<{ source: string | null; campaign: string | null }[]>`
+    SELECT attribution->'utm'->>'source' AS source, attribution->'utm'->>'campaign' AS campaign FROM "FormSubmission" WHERE "formId" = ${formId}`;
+
+  it("makes a JSON registration's attribution.utm readable by the source report SQL", async () => {
+    const { suffix, form } = await seedForm("json");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
+      body: JSON.stringify({ formId: form.id, payload: { name: "Synthetic", email: `${suffix}@example.test` }, utm: { source: "line", campaign: "autumn", gclid: "dropped" } }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await sourceRows(form.id)).toEqual([{ source: "line", campaign: "autumn" }]);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "line", campaign: "autumn" } });
+  });
+
+  it("reads a native POST's hidden UTM fields without storing them as answers", async () => {
+    const { suffix, form } = await seedForm("native");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { origin: "https://app.example.test", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ formId: form.id, name: "Synthetic", email: `${suffix}@example.test`, __utm_source: "newsletter", __utm_medium: "email", __utm_campaign: "" }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await sourceRows(form.id)).toEqual([{ source: "newsletter", campaign: null }]);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true, answers: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "newsletter", medium: "email" } });
+    expect(Object.keys(stored.answers as object).some((key) => key.startsWith("__utm"))).toBe(false);
+  });
+});
+
 it("deletes retry drafts with their form's tenant", async () => {
   const suffix = `wp05-cascade-${Date.now()}`;
   const vendor = await getDb().vendor.create({ data: { name: "Synthetic Cascade", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });

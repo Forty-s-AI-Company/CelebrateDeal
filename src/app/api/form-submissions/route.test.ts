@@ -160,6 +160,42 @@ describe("team lead attribution", () => {
     expect(db.teamLeadAttribution.upsert).not.toHaveBeenCalled();
   });
 
+  describe("UTM link parameters (client reported)", () => {
+    const lead = { name: "Lead", email: "lead@example.test" };
+    async function submit(extra: Record<string, unknown>) {
+      db.formSubmission.create.mockClear();
+      const response = await POST(jsonRequest({ formId: "form-1", liveId: "live-a", payload: lead, ...extra }));
+      expect(response.status).toBe(200);
+      return db.formSubmission.create.mock.calls[0]?.[0]?.data;
+    }
+
+    it("stores whitelisted UTM values next to the page hint", async () => {
+      db.landingPage.findFirst.mockResolvedValueOnce({ id: "page-1" });
+      const data = await submit({ landingPageId: "page-1", utm: { source: " line ", medium: "social", campaign: "autumn", term: "webinar", content: "hero" } });
+      expect(data.attribution).toEqual({ landingPageId: "page-1", evidence: "client_reported", utm: { source: "line", medium: "social", campaign: "autumn", term: "webinar", content: "hero" } });
+    });
+
+    it("stores UTM without a landing page and omits empty keys", async () => {
+      const data = await submit({ utm: { source: "newsletter", medium: "   ", campaign: "" } });
+      expect(data.attribution).toEqual({ evidence: "client_reported", utm: { source: "newsletter" } });
+    });
+
+    it("drops unknown keys, non-string values and any other client attribution keys", async () => {
+      const data = await submit({ attribution: { landingPageId: "forged", evidence: "server_verified" }, utm: { source: "x", gclid: "abc", medium: 5, campaign: { a: 1 }, term: ["t"], content: null } });
+      expect(data.attribution).toEqual({ evidence: "client_reported", utm: { source: "x" } });
+    });
+
+    it("strips control and bidirectional characters, truncates to 100 and keeps HTML as inert text", async () => {
+      const data = await submit({ utm: { source: "‮ev\u0000il​\n⁦x", campaign: "a".repeat(250), content: "<script>alert(1)</script>" } });
+      expect(data.attribution.utm).toEqual({ source: "evilx", campaign: "a".repeat(100), content: "<script>alert(1)</script>" });
+    });
+
+    it.each([undefined, {}, { source: "" }, { gclid: "x" }, "source=x", ["a"], null, 7])("does not write attribution when there is no usable UTM: %j", async (utm) => {
+      const data = await submit(utm === undefined ? {} : { utm });
+      expect(data).not.toHaveProperty("attribution");
+    });
+  });
+
   it("keeps A's webinar/form but assigns B-promoted lead using server-resolved lineage", async () => {
     db.partnerFunnelPage.findFirst.mockResolvedValue({
       id: "page-b", teamId: "team-1", templateVersionId: "version-a", promoterMembershipId: "member-b", contentOwnerMembershipId: "member-a",
