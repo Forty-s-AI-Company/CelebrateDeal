@@ -8,7 +8,8 @@ export function utmFromSearch(search: string): RegistrationUtm | undefined {
   const found: Record<string, string> = {};
   for (const key of REGISTRATION_UTM_KEYS) {
     const values = query.getAll(`utm_${key}`);
-    if (values.length === 1) found[key] = values[0];
+    const [only] = values;
+    if (values.length === 1 && only !== undefined) found[key] = only;
   }
   return normalizeRegistrationUtm(found);
 }
