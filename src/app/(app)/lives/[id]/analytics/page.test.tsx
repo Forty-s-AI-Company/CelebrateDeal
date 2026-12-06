@@ -93,8 +93,38 @@ const verifiedAnalyticsSessions = [
   ...Array.from({ length: 5 }, (_, index) => ({ eventType: "play_progress", visitorId: `progress-session-${index}` })),
 ];
 
+const affiliateRows = [{
+  attributionKey: "summer-partner",
+  name: "summer-partner",
+  clicks: 1,
+  registrations: 0,
+  confirmedOrders: 0,
+  pendingOrders: 0,
+  confirmedGrossCents: 0,
+}];
+let sourceRows: Record<string, unknown>[] = [];
+
+function sourceRow(partial: Record<string, unknown>) {
+  return {
+    kind: "direct",
+    rank: null,
+    promoKey: null,
+    promoName: null,
+    utmSource: null,
+    utmCampaign: null,
+    registrations: 0,
+    verified: 0,
+    attended: 0,
+    paidOrders: 0,
+    paidCents: 0,
+    groupCount: 1,
+    ...partial,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  sourceRows = [];
   mocks.requireVendor.mockResolvedValue({ id: "vendor-current" });
   mocks.requireVendorManagerContext.mockResolvedValue({
     auth: { user: { id: "user-current" } },
@@ -118,15 +148,10 @@ beforeEach(() => {
   mocks.liveInteractionResponseFindMany.mockResolvedValue([]);
   mocks.liveQuestionGroupBy.mockResolvedValue([]);
   mocks.liveQuestionFindMany.mockResolvedValue([]);
-  mocks.queryRaw.mockResolvedValue([{
-    attributionKey: "summer-partner",
-    name: "summer-partner",
-    clicks: 1,
-    registrations: 0,
-    confirmedOrders: 0,
-    pendingOrders: 0,
-    confirmedGrossCents: 0,
-  }]);
+  // Two raw queries share $queryRaw: the affiliate table (scoped_clicks) and WO-D2 source performance.
+  mocks.queryRaw.mockImplementation(async (query: { sql: string }) => (
+    query.sql.includes("scoped_clicks") ? affiliateRows : sourceRows
+  ));
   mocks.emailDeliveryGroupBy.mockResolvedValue([
     { status: "sent", _count: { _all: 12 } },
     { status: "failed", _count: { _all: 1 } },
@@ -286,6 +311,98 @@ describe("/lives/[id]/analytics route", () => {
 
     expect(html).toContain("目前沒有推廣夥伴歸因資料。");
     expect(html).not.toContain("summer-partner");
+  });
+
+  describe("來源成效（WO-D2）", () => {
+    function sourceSection(html: string) {
+      const match = html.match(/<section[^>]*aria-labelledby="source-performance-title"[\s\S]*?<\/section>/);
+      expect(match).not.toBeNull();
+      return match![0];
+    }
+
+    it("沒有報名時顯示「還沒有資料」，並附上怎麼算與可信度說明", async () => {
+      const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).toContain("來源成效");
+      expect(section).toContain("還沒有資料");
+      expect(section).not.toContain("<table");
+      expect(section).toContain('aria-label="來源成效怎麼算"');
+      expect(section).toContain("連結參數是瀏覽器自己帶的字串");
+    });
+
+    it("來源列帶可信度標示、金額格式與合計；查詢綁目前商家與這場直播", async () => {
+      sourceRows = [
+        sourceRow({ kind: "promo", rank: 1, promoKey: "summer-partner", promoName: "summer-partner", registrations: 8, verified: 6, attended: 5, paidOrders: 2, paidCents: 300_000 }),
+        sourceRow({ kind: "utm", rank: 2, utmSource: "newsletter", utmCampaign: "spring", registrations: 5, verified: 4, attended: 0, paidOrders: 1, paidCents: 100_000 }),
+        sourceRow({ kind: "direct", registrations: 3, verified: 2, attended: 0 }),
+      ];
+
+      const html = renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) }));
+      const section = sourceSection(html);
+
+      const sourceQuery = mocks.queryRaw.mock.calls.map(([query]) => query as { sql: string; values: unknown[] }).find((query) => !query.sql.includes("scoped_clicks"));
+      expect(sourceQuery?.values).toEqual(expect.arrayContaining(["vendor-current", live.id]));
+      expect(section).toContain(">summer-partner</th>");
+      expect(section).toContain("系統紀錄");
+      expect(section).toContain(">newsletter / spring</th>");
+      expect(section).toContain("依連結參數，可能不完整");
+      expect(section).toContain(">直接或未標記</th>");
+      expect(section).toContain("沒有來源資料");
+      expect(section).toMatch(/<tfoot>[\s\S]*合計[\s\S]*>16<\/td>/);
+      expect(section).toContain("NT$3,000");
+      expect(section).toContain("NT$4,000");
+    });
+
+    it("連結參數含 HTML 或腳本時以文字顯示（被跳脫），不會變成標籤", async () => {
+      sourceRows = [
+        sourceRow({ kind: "utm", rank: 1, utmSource: "<img src=x onerror=alert(1)>", utmCampaign: "\"><script>alert(2)</script>", registrations: 1, verified: 1 }),
+      ];
+
+      const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).not.toContain("<img");
+      expect(section).not.toContain("<script");
+      expect(section).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    });
+
+    it("出席被隱藏的來源不顯示人數（0 人也一樣），並說明原因；合併的來源與無法對應的訂單另有說明", async () => {
+      sourceRows = [
+        sourceRow({ kind: "promo", rank: 1, promoName: "tiny", registrations: 3, verified: 3, attended: 2 }),
+        sourceRow({ kind: "direct", registrations: 20, verified: 15, attended: 9 }),
+        sourceRow({ kind: "other", registrations: 4, verified: 2, attended: 0, groupCount: 3, utmGroups: 2 }),
+        sourceRow({ kind: "unmatched", paidOrders: 1, paidCents: 50_000 }),
+      ];
+
+      const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section.match(/人數太少，不顯示/g)).toHaveLength(3);
+      expect(section).toContain("所以整欄出席都不顯示");
+      expect(section).toContain("有來源人數太少時整欄不顯示");
+      expect(section).not.toMatch(/為保護隱私不顯示/);
+      expect(section).toContain("其他（3 個來源）");
+      expect(section).toContain("多個來源合併，含連結參數");
+      expect(section).toContain("無法對應報名的訂單");
+      expect(section).toContain("訂單沒有對應報名");
+      expect(section).toContain("整場出席見上方出席區塊");
+      expect(section).toContain("其餘合併為「其他」");
+      expect(section).toContain("0 人也一樣");
+      expect(section).toContain("含「其他」與「直接或未標記」");
+      expect(section).toContain("NT$500");
+    });
+
+    it("人數夠多的來源照常顯示出席人數", async () => {
+      sourceRows = [
+        sourceRow({ kind: "promo", rank: 1, promoName: "a", registrations: 14, verified: 12, attended: 6 }),
+        sourceRow({ kind: "direct", registrations: 14, verified: 12, attended: 7 }),
+      ];
+
+      const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
+
+      expect(section).not.toContain("人數太少，不顯示");
+      expect(section).not.toContain("所以整欄出席都不顯示");
+      expect(section).toMatch(/<td[^>]*>6<\/td>/);
+      expect(section).toMatch(/<td[^>]*>7<\/td>/);
+    });
   });
 
   describe("出席區塊（WO-D3）", () => {

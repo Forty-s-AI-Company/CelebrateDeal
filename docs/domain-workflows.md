@@ -366,6 +366,24 @@
 - **沒有資料**：沒有任何出席者時整個區塊顯示「還沒有資料」，不顯示 0%（功能上線前的直播沒有出席紀錄，0% 會誤導）。
 - **固定附註**：「出席與觀看時間以報名時使用的瀏覽器為準；在其他裝置觀看的人不會被計入，實際數字可能較高。」定義與注意事項在 `src/lib/metric-definitions.ts` 的 `attendance`、`attendanceRate`、`watchTime`、`watchTimeDistribution`。
 
+### 單場報表的來源成效（WO-D2，2026-12）
+
+`/lives/[id]/analytics` 的「來源成效」區塊，程式在 `src/lib/live-source-performance.ts`（單一 `$queryRaw`，在資料庫內以 `vendorId`、`liveId` 聚合）。
+
+- **每筆報名只歸一個來源**，所以各列報名數加總等於整場報名數：先看推廣碼（`FormSubmission.affiliateClickId` → 同商家的 `AffiliateClick`，系統紀錄），再看 `attribution.utm` 的 source／campaign（客戶端自報），都沒有就是「直接或未標記」。同時有兩種時以推廣碼為準。
+- **欄位**：報名、已驗證（與「Email 已驗證」同條件）、出席（已驗證且有 `LiveRegistrationAttendance`，與 D3 同一份資料）、已付款訂單與金額（交易 `paid` 且訂單 `paid`／`partially_refunded`，`metadata.sourceLiveId` 為這場、`metadata.formSubmissionId` 指向這場報名；金額取 `grossAmountCents`）。沒有對應到本場報名的訂單（例如直接開結帳頁）另列「無法對應報名的訂單」，合計與上方卡片一致。
+- **盤點結果**：報名 API 的 payload 雖然驗證 `utm`（source／medium／campaign／content／term），但**目前沒有寫進 `attribution`，前端也沒有送**；寫入點只有 `landingPageId`＋`evidence: "client_reported"`。所以現有資料沒有 UTM 列，只有推廣碼與直接；寫入端補上（要動公開報名路徑，另開工單）後，這裡不用改就會出現 UTM 列。`customer-crm.ts` 也是讀同一個 `attribution.utm` 形狀。
+- **安全**：UTM 在 SQL 先轉小寫、截到 40 字（超過加「…」），只取字串型別的值；回傳前再移除控制、方向與不可見填充字元、限制連續組合字元，清理後標籤相同的列併成一列；頁面以一般文字輸出（React 跳脫），不用 `dangerouslySetInnerHTML`。列數上限 `MAX_SOURCE_ROWS`（10，推廣碼與 UTM 合計），其餘合併為「其他」；「直接或未標記」永遠獨立一列。
+- **出席隱私規則：全有或全無（D2 審查 MAJOR-1 與複查 MAJOR-1R，負責人決定）**：門檻與 D3 同一個 `ATTENDANCE_PRIVACY_MIN_COUNT`（5），規則在 `attendanceColumnWithheld`。
+  - 所有來源列（含「其他」與「直接或未標記」）都滿足「出席 ≥ 5」且「已驗證但未出席 ≥ 5」時才顯示整欄出席；只要有一列不滿足（0 人、全員出席也算不滿足），整欄都不顯示，每列寫「人數太少，不顯示」，欄位下方說明原因。「無法對應報名的訂單」沒有報名與出席欄，不參與判斷。
+  - 為什麼不逐列隱藏：隱藏規則是公開的，攻擊者能自己重跑規則，從「哪幾列被隱藏」反推（複查實例：已驗證 12／11／20／1、出席 6／5／4／1，舊的連帶隱藏規則仍能推出最後一列那位確定出席）。整欄一起隱藏時，隱藏樣式只透露「至少有一列人數太少」。
+  - 驗證：`live-source-performance.test.ts` 的 `exhaustLeaks` 對小範圍的所有已驗證人數與所有真實出席組合窮舉（2 列已驗證 0 到 22、3 列 0 到 12，門檻 5；4 列 0 到 6，門檻縮成 2），攻擊者知道規則並看得到所有可見欄位與 D3 總數，證明被隱藏的列推不出確切值、也排除不了「有人出席」或「全員出席」；同一支測試證明舊規則會被抓到洩漏。DB 測試涵蓋三種反推情境、複查反例，以及「其他」與「直接或未標記」不達標時整欄隱藏。範圍外（更多列、更大人數）的保證來自規則本身的結構（隱藏樣式只依「是否每列達標」），不是窮舉。
+  - 報名、已驗證與已付款欄位不做門檻（與既有「聯盟來源」表一致）。**殘餘風險**：只有 1 筆報名的來源，其報名與付款欄位仍可能對上個人；前後兩次查看的相減（出席者陸續進場）與灌假出席者，與 D3 相同，已列在給律師的隱私清單。
+- **口徑與「聯盟來源」表一致**：推廣碼只認 `liveId` 為本場的點擊，依 `COALESCE(affiliateId, referralCode)` 分組，名稱取推廣夥伴名稱（沒有才用推廣碼）。
+- **合計與卡片**：沒有對應到本場報名的已付款訂單另列「無法對應報名的訂單」（沒有報名與出席欄），所以合計等於上方「直播來源已付款訂單」。
+- **後續項目（不在本工單）**：報名寫入端補存 UTM（另開工單）；`order_totals` 依商家掃描付款交易，量大時可加 `("vendorId", ("metadata"->>'sourceLiveId'))` 運算式索引（需 migration 並登記 `PRISMA_INVARIANTS.md`）。
+- **範圍**：只做單場；商家層的跨場彙總另開工單。
+
 ## 商家上線任務（onboarding）
 
 權威實作是 `src/lib/merchant-onboarding.ts`；側欄、`/onboarding`、儀表板卡片與公開指南都渲染同一份 `buildOnboardingChecklist`，狀態只來自已保存的商家資料，沒有手動勾選。
