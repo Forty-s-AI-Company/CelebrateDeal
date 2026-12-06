@@ -239,7 +239,7 @@ describe("loadLiveSourcePerformance（PostgreSQL）", () => {
     expect(result.attendanceWithheld).toBe(false);
   });
 
-  it("出席隱私（審查 MAJOR-1 三種反推情境）：一個來源出席 3 人、其他為 0，全部隱藏，連 0 也不顯示", async () => {
+  it("出席隱私（全有或全無）：一個來源出席 3 人、其他為 0，整欄隱藏，連 0 也不顯示", async () => {
     const t = await tenant();
     const solo = await click(t, "solo-code");
     for (let index = 0; index < 3; index += 1) await register(t, { affiliateClickId: solo.id, attended: true });
@@ -256,7 +256,7 @@ describe("loadLiveSourcePerformance（PostgreSQL）", () => {
     expect(JSON.stringify(result)).not.toMatch(/王小明|@example\.test/u);
   });
 
-  it("出席隱私：已驗證只有 1 人的來源，不論這個人有沒有出席都不顯示", async () => {
+  it("出席隱私：已驗證只有 1 人的來源，不論這個人有沒有出席，整欄都隱藏", async () => {
     for (const attended of [true, false]) {
       const t = await tenant();
       const big = await click(t, "big-code");
@@ -268,36 +268,64 @@ describe("loadLiveSourcePerformance（PostgreSQL）", () => {
       await register(t, { attribution: utm("podcast", "ep1"), attended });
 
       const result = await loadLiveSourcePerformance(db, scope(t));
-      const tiny = result.rows.find((row) => row.label === "podcast / ep1");
 
-      expect(tiny, String(attended)).toMatchObject({ attendees: null, attendanceWithheld: true });
-      // 隱藏的合計只有 0 或 1 人出席，不夠門檻，所以最小的可顯示列也一併隱藏；剩一列時也隱藏。
-      expect(result.rows.every((row) => row.attendanceWithheld)).toBe(true);
+      expect(result.attendanceWithheld, String(attended)).toBe(true);
+      expect(result.rows.every((row) => row.attendanceWithheld && row.attendees === null)).toBe(true);
     }
   });
 
-  it("出席隱私：用已驗證人數當上限反推（1/1 與 4/4）也推不出，被隱藏列的出席合計與未出席合計都 ≥ 5", async () => {
+  it("出席隱私：複查反例（已驗證 12／11／20／1，出席 6／5／4／1）整欄隱藏，看不出推廣 D 那位有沒有出席", async () => {
     const t = await tenant();
-    const a = await click(t, "a-code");
-    const b = await click(t, "b-code");
-    const big = await click(t, "big-code");
-    await register(t, { affiliateClickId: a.id, attended: true });
-    for (let index = 0; index < 4; index += 1) await register(t, { affiliateClickId: b.id, attended: true });
-    for (let index = 0; index < 8; index += 1) await register(t, { affiliateClickId: big.id, attended: true });
-    for (let index = 0; index < 8; index += 1) await register(t, { affiliateClickId: big.id });
-    for (let index = 0; index < 9; index += 1) await register(t, { attribution: utm("tv", "x"), attended: index < 5 });
+    const plan: [string, number, number][] = [["code-a", 12, 6], ["code-b", 11, 5], ["code-c", 20, 4], ["code-d", 1, 1]];
+    for (const [code, verified, attended] of plan) {
+      const target = await click(t, code);
+      for (let index = 0; index < verified; index += 1) await register(t, { affiliateClickId: target.id, attended: index < attended });
+    }
 
     const result = await loadLiveSourcePerformance(db, scope(t));
-    const hidden = result.rows.filter((row) => row.attendanceWithheld);
-    const shown = result.rows.filter((row) => !row.attendanceWithheld);
 
-    expect(result.rows.find((row) => row.label === "a-code")?.attendanceWithheld).toBe(true);
-    expect(result.rows.find((row) => row.label === "b-code")?.attendanceWithheld).toBe(true);
-    // 隱藏的列：出席合計 ≥ 5 且（已驗證 − 出席）合計 ≥ 5；沒有只剩一列可顯示。
-    const hiddenVerified = hidden.reduce((sum, row) => sum + row.verified, 0);
-    expect(hiddenVerified).toBeGreaterThanOrEqual(10);
-    expect(shown.length).not.toBe(1);
-    for (const row of shown) expect(row.attendees).toBeGreaterThanOrEqual(5);
+    expect(result.rows).toHaveLength(4);
+    expect(result.attendanceWithheld).toBe(true);
+    for (const row of result.rows) expect(row, row.label).toMatchObject({ attendees: null, attendanceWithheld: true });
+  });
+
+  it("出席隱私：「直接或未標記」與「其他」也算在內，任何一列不達標就整欄隱藏；全部達標才顯示", async () => {
+    const t = await tenant();
+    const code = await click(t, "good-code");
+    const fill = async (attribution: Prisma.InputJsonValue | undefined, verified: number, attended: number, clickId?: string) => {
+      for (let index = 0; index < verified; index += 1) {
+        await register(t, { ...(clickId ? { affiliateClickId: clickId } : {}), ...(attribution ? { attribution } : {}), attended: index < attended });
+      }
+    };
+    await fill(undefined, 10, 5, code.id);
+    await fill(undefined, 10, 5); // 直接或未標記：達標
+    await fill(utm("s1", "c"), 10, 5);
+    await fill(utm("s2", "c"), 10, 5);
+
+    const allGood = await loadLiveSourcePerformance(db, scope(t), 3);
+    expect(allGood.rows.map((row) => row.kind)).toEqual(["promo", "utm", "utm", "direct"]);
+    expect(allGood.attendanceWithheld).toBe(false);
+    expect(allGood.rows.map((row) => row.attendees)).toEqual([5, 5, 5, 5]);
+
+    // 列數上限壓到 1：連結參數來源被併進「其他」，把它換成人數太少的來源，「其他」列不達標，整欄隱藏。
+    const t3 = await tenant();
+    const code3 = await click(t3, "good-code");
+    for (let index = 0; index < 10; index += 1) await register(t3, { affiliateClickId: code3.id, attended: index < 5 });
+    for (let index = 0; index < 10; index += 1) await register(t3, { attended: index < 5 });
+    for (let index = 0; index < 4; index += 1) await register(t3, { attribution: utm("s1", "c"), attended: index < 1 });
+    const weakOther = await loadLiveSourcePerformance(db, scope(t3), 1);
+    expect(weakOther.rows.map((row) => row.kind)).toEqual(["promo", "direct", "other"]);
+    expect(weakOther.attendanceWithheld).toBe(true);
+    expect(weakOther.rows.every((row) => row.attendees === null && row.attendanceWithheld)).toBe(true);
+
+    // 「直接或未標記」不達標，也一樣整欄隱藏。
+    const t2 = await tenant();
+    const code2 = await click(t2, "good-code");
+    for (let index = 0; index < 10; index += 1) await register(t2, { affiliateClickId: code2.id, attended: index < 5 });
+    for (let index = 0; index < 3; index += 1) await register(t2, { attended: true });
+    const weakDirect = await loadLiveSourcePerformance(db, scope(t2));
+    expect(weakDirect.rows.map((row) => row.kind)).toEqual(["promo", "direct"]);
+    expect(weakDirect.rows.every((row) => row.attendees === null && row.attendanceWithheld)).toBe(true);
   });
 
   it("惡意或超長的連結參數：安全顯示、截長、不含控制字元，並與其他來源分開計算", async () => {

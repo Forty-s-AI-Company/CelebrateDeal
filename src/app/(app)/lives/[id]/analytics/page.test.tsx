@@ -376,6 +376,8 @@ describe("/lives/[id]/analytics route", () => {
       const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
 
       expect(section.match(/人數太少，不顯示/g)).toHaveLength(3);
+      expect(section).toContain("所以整欄出席都不顯示");
+      expect(section).toContain("有來源人數太少時整欄不顯示");
       expect(section).not.toMatch(/為保護隱私不顯示/);
       expect(section).toContain("其他（3 個來源）");
       expect(section).toContain("多個來源合併，含連結參數");
@@ -384,6 +386,7 @@ describe("/lives/[id]/analytics route", () => {
       expect(section).toContain("整場出席見上方出席區塊");
       expect(section).toContain("其餘合併為「其他」");
       expect(section).toContain("0 人也一樣");
+      expect(section).toContain("含「其他」與「直接或未標記」");
       expect(section).toContain("NT$500");
     });
 
@@ -396,6 +399,7 @@ describe("/lives/[id]/analytics route", () => {
       const section = sourceSection(renderToStaticMarkup(await LiveAnalyticsPage({ params: Promise.resolve({ id: live.id }) })));
 
       expect(section).not.toContain("人數太少，不顯示");
+      expect(section).not.toContain("所以整欄出席都不顯示");
       expect(section).toMatch(/<td[^>]*>6<\/td>/);
       expect(section).toMatch(/<td[^>]*>7<\/td>/);
     });

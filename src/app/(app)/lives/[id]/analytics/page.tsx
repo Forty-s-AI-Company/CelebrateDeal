@@ -544,7 +544,7 @@ function SourcePerformanceSection({ performance }: { performance: LiveSourcePerf
             <th scope="col" className="p-2">資料可信度</th>
             <th scope="col" className="p-2">報名</th>
             <th scope="col" className="p-2">已驗證</th>
-            <th scope="col" className="p-2">出席</th>
+            <th scope="col" className="p-2">出席<span className="block text-xs font-normal text-slate-600">有來源人數太少時整欄不顯示</span></th>
             <th scope="col" className="p-2">已付款訂單</th>
             <th scope="col" className="p-2">已付款金額</th>
           </tr></thead>
@@ -577,7 +577,10 @@ function SourcePerformanceSection({ performance }: { performance: LiveSourcePerf
         <li>推廣碼是系統記錄，只算本場直播的點擊，與下方「聯盟來源」同一口徑；連結參數是瀏覽器自己帶的字串，可能不完整，也可能被亂填。</li>
         <li>已付款訂單的合計與上方「直播來源已付款訂單」相同；沒有對應到本場報名的訂單，另列在「無法對應報名的訂單」。{performance.hasUnmatchedOrders ? "這場有這類訂單。" : null}</li>
         {performance.hasMergedSources ? <li>來源太多時只列前面幾個，其餘合併為「其他」。</li> : null}
-        <li>某來源出席或沒出席的人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人時（0 人也一樣），為保護觀眾隱私不顯示該來源的出席人數；為避免用整場出席總數反推，其他來源也可能一併不顯示。</li>
+        <li>
+          {performance.attendanceWithheld ? `這場有來源出席或沒出席的人數少於 ${ATTENDANCE_PRIVACY_MIN_COUNT} 人，所以整欄出席都不顯示。` : null}
+          只要有任何一個來源（含「其他」與「直接或未標記」）出席或沒出席的人數少於 {ATTENDANCE_PRIVACY_MIN_COUNT} 人（0 人也一樣），整欄出席都不顯示；這是為了保護觀眾隱私，避免從哪些來源被隱藏、哪些沒有，反推出誰有來。整場出席人數請看上方出席區塊。
+        </li>
       </ul>
     </Card>
   </section>;

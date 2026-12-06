@@ -7,7 +7,7 @@ import { ATTENDANCE_PRIVACY_MIN_COUNT } from "@/lib/live-attendance-analytics";
  *
  * 來源怎麼判斷（由先到後，第一個符合就用）：
  * 1. 推廣碼（kind = "promo"）：報名帶有伺服器端的推廣點擊紀錄（FormSubmission.affiliateClickId →
- *    AffiliateClick，且點擊屬於同一個商家）。這是系統紀錄，可信度高。
+ *    AffiliateClick，且點擊屬於同一個商家、liveId 是本場）。這是系統紀錄，可信度高。
  * 2. 連結參數（kind = "utm"）：報名的 attribution.utm 內的 source／campaign（客戶端自報）。
  *    可信度較低：瀏覽器送什麼就記什麼，也可能根本沒有帶。
  *    注意：目前報名 API 雖然驗證 utm 欄位，卻還沒有把它寫進 attribution（也沒有任何前端送出），
@@ -20,7 +20,7 @@ import { ATTENDANCE_PRIVACY_MIN_COUNT } from "@/lib/live-attendance-analytics";
  * - 已付款訂單與金額：只認伺服器紀錄。付款交易已付款、訂單狀態為 paid 或 partially_refunded，
  *   交易 metadata 的 sourceLiveId 是這場直播，且 formSubmissionId 指向這場的報名（兩者都是伺服器
  *   在結帳時寫入）。金額取交易的 grossAmountCents，與單場報表其他已付款數字同一口徑。
- *   沒有對應到報名的訂單（例如直接開結帳頁）無法歸到來源，不會出現在任何一列。
+ *   沒有對應到本場報名的訂單（例如直接開結帳頁）無法歸到來源，另列在「無法對應報名的訂單」。
  *
  * 安全與隱私：
  * - 全部在資料庫內以 vendorId 與 liveId 聚合；報名表、點擊、出席、付款交易與訂單都各自帶 vendorId。
@@ -29,10 +29,10 @@ import { ATTENDANCE_PRIVACY_MIN_COUNT } from "@/lib/live-attendance-analytics";
  * - 連結參數是客戶端自報字串：SQL 先轉小寫並截到 MAX_LABEL_CHARS 字（超過加「…」，與畫面同一長度，
  *   所以不會出現標籤一模一樣的兩列），列數只取前 MAX_SOURCE_ROWS 列，其餘合併成「其他」；回傳前再
  *   移除控制、方向與不可見填充字元，並限制連續組合字元。頁面一律以一般文字輸出（React 會跳脫）。
- * - 出席人數（D2 審查 MAJOR-1，負責人決定採保守做法）：一列只有在「出席 ≥ 5」且「已驗證但未出席 ≥ 5」
- *   時才顯示（雙向都要滿足，看不出某一位有沒有出席）；0 人也隱藏，因為「隱藏」不能等於「至少 1 人」。
- *   被隱藏的列合計也要滿足出席 ≥ 5 且未出席 ≥ 5，不滿足就從可顯示的列挑最小的一起隱藏；最後如果只剩
- *   一列可顯示，連它也隱藏（D3 區塊一定顯示整場出席總數，單獨一列可被減出來）。見 attendanceWithheldFlags。
+ * - 出席人數（D2 審查 MAJOR-1 與複查 MAJOR-1R，負責人決定採「全有或全無」）：所有來源列（含「其他」與
+ *   「直接或未標記」）都滿足「出席 ≥ 5」且「已驗證但未出席 ≥ 5」時才顯示整欄；只要有一列不滿足，整欄
+ *   都不顯示。隱藏規則是公開的，若只隱藏不達標的列，攻擊者可以重跑規則，從「哪幾列被隱藏」反推確切值；
+ *   整欄一起隱藏時，隱藏樣式只透露「至少有一列人數太少」。見 attendanceColumnWithheld 與它的窮舉測試。
  * - 已付款訂單沒有對應到這場報名的部分（例如直接開結帳頁但帶有本場來源）另列「無法對應報名的訂單」，
  *   讓合計與上方「直播來源已付款訂單」卡片一致。
  *
@@ -118,7 +118,8 @@ export function sanitizeSourceText(value: string | null | undefined, maxChars = 
     .replace(EXCESS_COMBINING_MARKS, "$1")
     .replace(/\s+/gu, " ")
     .trim();
-  if (!cleaned) return null;
+  // 只剩組合字元或標點以外的空白時（沒有任何可見的字）當作沒有值。
+  if (!cleaned || !/[^\p{M}\p{Z}\p{C}]/u.test(cleaned)) return null;
   const chars = Array.from(cleaned);
   return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : cleaned;
 }
@@ -136,62 +137,62 @@ function labelFor(row: SourceQueryRow, kind: SourceKind): string {
 }
 
 /**
- * 出席隱私規則（D2 審查 MAJOR-1）。每一列給「已驗證」與「出席」，回傳每一列是否隱藏。
- * - 一列只有「出席 ≥ minCount」且「已驗證但未出席 ≥ minCount」才顯示；0 人、人數太少、全員出席都隱藏。
- *   這樣顯示的數字不會讓人推出某一位有沒有出席，而「隱藏」本身也不代表「至少 1 人」。
- * - 被隱藏的列合計也要滿足出席 ≥ minCount 且未出席 ≥ minCount（否則 D3 的出席總數減去可見的列，
- *   就能推回被隱藏列的確切數字）；不滿足就從可顯示的列挑最小（已驗證人數最少）的一起隱藏，
- *   直到滿足或全部隱藏。
- * - 有隱藏的列、而可顯示的只剩一列時，連它也隱藏（它可被總數減出來）。
- * - 完全沒有隱藏的列時全部顯示（它們的加總就是 D3 的出席總數，沒有新資訊）。
+ * 出席隱私規則：全有或全無。回傳 true 表示整欄出席都不顯示。
+ * 每一列給「已驗證」與「出席」；所有列都滿足「出席 ≥ minCount」且「已驗證但未出席 ≥ minCount」時
+ * 才顯示（雙向都要滿足，看不出某一位有沒有出席；0 人與全員出席都不滿足）。
+ * 不做逐列隱藏或連帶隱藏：規則是公開的，攻擊者能重跑規則，從哪幾列被隱藏反推確切人數
+ * （複查 MAJOR-1R）。沒有任何來源列時回傳 false（沒有東西可顯示）。
  */
-export function attendanceWithheldFlags(
+export function attendanceColumnWithheld(
   rows: readonly { verified: number; attended: number }[],
   minCount = ATTENDANCE_PRIVACY_MIN_COUNT,
-): boolean[] {
-  const notAttended = (row: { verified: number; attended: number }) => Math.max(row.verified - row.attended, 0);
-  const withheld = rows.map((row) => !(row.attended >= minCount && notAttended(row) >= minCount));
-  if (!withheld.some(Boolean)) return withheld;
-  const hiddenEnough = () => {
-    let attended = 0;
-    let absent = 0;
-    rows.forEach((row, index) => {
-      if (!withheld[index]) return;
-      attended += row.attended;
-      absent += notAttended(row);
-    });
-    return attended >= minCount && absent >= minCount;
-  };
-  const candidates = rows
-    .map((row, index) => ({ index, verified: row.verified }))
-    .filter((item) => !withheld[item.index])
-    .sort((a, b) => a.verified - b.verified || a.index - b.index);
-  for (const candidate of candidates) {
-    if (hiddenEnough()) break;
-    withheld[candidate.index] = true;
-  }
-  const visible = withheld.flatMap((flag, index) => (flag ? [] : [index]));
-  if (visible.length === 1) withheld[visible[0]!] = true;
-  return withheld;
+): boolean {
+  return rows.some((row) => !(row.attended >= minCount && Math.max(row.verified - row.attended, 0) >= minCount));
 }
 
 /** 純計算：把資料庫的來源列轉成畫面用的列，並套用清理與出席隱私門檻。 */
-export function buildSourcePerformance(rows: readonly SourceQueryRow[]): LiveSourcePerformance {
+/**
+ * 資料庫依清理前的字串分組；兩個只差在零寬字元、控制字元或多餘組合字元的連結參數，清理後標籤
+ * 一模一樣，這裡併成同一列（複查 NIT-2）。報名數等欄位相加，所以加總不變。
+ */
+function mergeSameLabelUtmRows(rows: readonly SourceQueryRow[]): SourceQueryRow[] {
+  const merged = new Map<string, SourceQueryRow>();
+  const others: SourceQueryRow[] = [];
+  for (const row of rows) {
+    if (row.kind !== "utm") {
+      others.push(row);
+      continue;
+    }
+    const label = labelFor(row, "utm");
+    const existing = merged.get(label);
+    if (!existing) {
+      merged.set(label, { ...row });
+      continue;
+    }
+    existing.rank = Math.min(count(existing.rank), count(row.rank));
+    for (const field of ["registrations", "verified", "attended", "paidOrders", "paidCents"] as const) {
+      existing[field] = count(existing[field]) + count(row[field]);
+    }
+  }
+  return [...others, ...merged.values()];
+}
+
+export function buildSourcePerformance(input: readonly SourceQueryRow[]): LiveSourcePerformance {
+  const rows = mergeSameLabelUtmRows(input);
   const rankOf = (row: SourceQueryRow) => {
     if (row.kind === "direct") return Number.MAX_SAFE_INTEGER - 2;
-    if (row.kind === "unmatched") return Number.MAX_SAFE_INTEGER - 1;
-    if (row.kind === "other") return Number.MAX_SAFE_INTEGER;
+    if (row.kind === "other") return Number.MAX_SAFE_INTEGER - 1;
+    if (row.kind === "unmatched") return Number.MAX_SAFE_INTEGER;
     return count(row.rank);
   };
   const ordered = [...rows].sort((a, b) => rankOf(a) - rankOf(b));
   // 「無法對應報名的訂單」沒有報名與出席，不參與出席隱私判斷。
   const judged = ordered.filter((row) => row.kind !== "unmatched");
-  const judgedFlags = attendanceWithheldFlags(judged.map((row) => ({ verified: count(row.verified), attended: count(row.attended) })));
-  const flagByRow = new Map(judged.map((row, index) => [row, judgedFlags[index] === true]));
+  const columnWithheld = attendanceColumnWithheld(judged.map((row) => ({ verified: count(row.verified), attended: count(row.attended) })));
   const result: LiveSourcePerformanceRow[] = ordered.map((row, index) => {
     const kind: SourceKind = row.kind === "promo" || row.kind === "utm" || row.kind === "other" || row.kind === "unmatched" ? row.kind : "direct";
     const noAttendanceColumn = kind === "unmatched";
-    const withheld = flagByRow.get(row) === true;
+    const withheld = columnWithheld && !noAttendanceColumn;
     return {
       key: `${kind}-${index}`,
       kind,
@@ -214,7 +215,7 @@ export function buildSourcePerformance(rows: readonly SourceQueryRow[]): LiveSou
     totalPaidAmountCents: result.reduce((sum, row) => sum + row.paidAmountCents, 0),
     hasMergedSources: result.some((row) => row.kind === "other"),
     hasUnmatchedOrders: result.some((row) => row.kind === "unmatched"),
-    attendanceWithheld: result.some((row) => row.attendanceWithheld),
+    attendanceWithheld: columnWithheld,
   };
 }
 
