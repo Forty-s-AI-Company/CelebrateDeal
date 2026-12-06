@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDb } from "@/lib/db";
 import { hashBuyerSupportToken, issueBuyerSupportGrant, type BuyerSupportCookie } from "@/lib/buyer-support-access";
@@ -54,6 +55,51 @@ function heldAfterFirstRead(gate: Promise<void>, onRead: () => void): GrantDb {
   return { $transaction: db.$transaction.bind(db), buyerSupportOrderGrant: held } as GrantDb;
 }
 
+/** The real client, counting every grant transaction attempt (retries included). */
+function countingAttempts(counter: { attempts: number }): GrantDb {
+  const db = getDb();
+  const $transaction = ((...args: Parameters<typeof db.$transaction>) => {
+    counter.attempts += 1;
+    return db.$transaction(...args);
+  }) as typeof db.$transaction;
+  return { $transaction, buyerSupportOrderGrant: db.buyerSupportOrderGrant } as GrantDb;
+}
+
+/**
+ * The real client, except that the grant lookup inside each transaction waits
+ * on `gate` after reading, so two requests both read the same rotationCount
+ * before either writes. Every transaction attempt is counted.
+ */
+function heldInsideTransaction(gate: Promise<void>, onRead: () => void, counter: { attempts: number }): GrantDb {
+  const db = getDb();
+  const holdLookup = (tx: Prisma.TransactionClient) => new Proxy(tx, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (property !== "buyerSupportOrderGrant") return value;
+      const delegate = value as Prisma.TransactionClient["buyerSupportOrderGrant"];
+      return new Proxy(delegate, {
+        get(inner, method) {
+          if (method === "findUnique") {
+            return async (args: Parameters<typeof delegate.findUnique>[0]) => {
+              const row = await inner.findUnique(args);
+              onRead();
+              await gate;
+              return row;
+            };
+          }
+          const member = Reflect.get(inner, method, inner);
+          return typeof member === "function" ? member.bind(inner) : member;
+        },
+      });
+    },
+  });
+  const $transaction = (async (operation: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: object) => {
+    counter.attempts += 1;
+    return db.$transaction((tx) => operation(holdLookup(tx)), options as never);
+  }) as unknown as GrantDb["$transaction"];
+  return { $transaction, buyerSupportOrderGrant: db.buyerSupportOrderGrant } as GrantDb;
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => { resolve = done; });
@@ -86,6 +132,23 @@ describe("issueBuyerSupportGrant on PostgreSQL", () => {
       expect(grant.rotationCount).toBe(0);
       expect(grant.tokenHash).toBe(hashBuyerSupportToken(cookie.value));
       expect(cookie.name).toBe(`celebrate_support_${grant.cookieKey}`);
+    }
+  });
+
+  it("issues concurrent grants for different orders of one vendor without aborting each other", async () => {
+    // Under Serializable, each lookup of a not-yet-existing grant locked the
+    // whole unique-index leaf page that the other orders insert into, so most
+    // of these attempts failed with P2034 and some exhausted the retries.
+    for (let round = 0; round < 3; round += 1) {
+      const { vendorId, orderIds } = await fixture(12);
+      const counter = { attempts: 0 };
+
+      const results = await Promise.allSettled(orderIds.map((orderId) => issueBuyerSupportGrant(countingAttempts(counter), {
+        request: request(), vendorId, orderId,
+      })));
+
+      expect(results.map((result) => result.status)).toEqual(orderIds.map(() => "fulfilled"));
+      expect(counter.attempts).toBe(orderIds.length);
     }
   });
 
@@ -147,6 +210,51 @@ describe("issueBuyerSupportGrant on PostgreSQL", () => {
       for (const result of results) {
         if (result.status === "rejected") expect(result.reason).toEqual(new Error("buyer_support_conflict"));
       }
+    }
+  });
+
+  it("lets only one of two requests that both read the same rotationCount rotate, and the other fails without retrying", async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const { vendorId, orderIds: [orderId] } = await fixture(1);
+      const original = await issueBuyerSupportGrant(getDb(), { request: request(), vendorId, orderId });
+      const gate = deferred();
+      let reads = 0;
+      const bothRead = () => { reads += 1; if (reads === 2) gate.resolve(); };
+      const counters = [{ attempts: 0 }, { attempts: 0 }];
+
+      // Neither request carries the cookie, so both decide to rotate grant
+      // rotationCount 0 and reach the compare-and-set together.
+      const results = await Promise.allSettled(counters.map((counter) => issueBuyerSupportGrant(
+        heldInsideTransaction(gate.promise, bothRead, counter), { request: request(), vendorId, orderId },
+      )));
+
+      const succeeded = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+      const rejected = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+      expect(succeeded).toHaveLength(1);
+      expect(rejected).toEqual([new Error("buyer_support_conflict")]);
+      expect(counters.map((counter) => counter.attempts)).toEqual([1, 1]);
+      const grant = await grantFor(vendorId, orderId);
+      expect(grant.rotationCount).toBe(1);
+      expect(grant.tokenHash).toBe(hashBuyerSupportToken(succeeded[0].value));
+      expect(grant.tokenHash).not.toBe(hashBuyerSupportToken(original.value));
+      expect(succeeded[0].name).toBe(original.name);
+    }
+  });
+
+  it("settles a same-order race on the first attempt of each request instead of through serialization retries", async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const { vendorId, orderIds: [orderId] } = await fixture(1);
+      const counters = [{ attempts: 0 }, { attempts: 0 }];
+
+      const results = await Promise.allSettled(counters.map((counter) => issueBuyerSupportGrant(countingAttempts(counter), {
+        request: request(), vendorId, orderId,
+      })));
+
+      expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+      for (const result of results) {
+        if (result.status === "rejected") expect(result.reason).toEqual(new Error("buyer_support_conflict"));
+      }
+      expect(counters.map((counter) => counter.attempts)).toEqual([1, 1]);
     }
   });
 });
