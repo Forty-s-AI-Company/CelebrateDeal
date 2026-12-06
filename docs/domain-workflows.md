@@ -406,6 +406,14 @@
 | Settlement lock | reconciliation 乾淨、核准期間 | 不可變 settlement snapshot；vendor＋period |
 | Payout | 已鎖定且 eligible 的 settlement、核准帳戶 | batch／item state；batch＋settlement |
 
+**報名的 UTM 連結參數**（來源成效報表的資料來源）：報名時瀏覽器把進站網址的 `utm_source`／`utm_medium`／`utm_campaign`／`utm_term`／`utm_content` 帶給 `/api/form-submissions`，伺服器寫入 `FormSubmission.attribution.utm = { source, medium?, campaign?, term?, content? }`，與 `customer-crm.ts` 讀取的格式相同；同一筆 `attribution` 仍保留 `landingPageId`（有效的已發布頁面才寫）與 `evidence: "client_reported"`。
+
+- **可信度**：只是訪客端自行回報的行銷標記，任何人都能改網址，所以只能用於來源成效統計，不得拿來授權權限、佣金、自動化對象或金額。佣金與團隊歸因仍只看簽章 cookie 與伺服器解析的結果。
+- **清理規則**（`src/lib/registration-utm.ts`）：只收 `source`、`medium`、`campaign`、`term`、`content` 五個鍵，值必須是字串；移除控制字元、雙向與零寬格式字元，去頭尾空白、截到 100 個字元（以 code point 計），空值省略；沒有任何有效值就不寫 `utm`。其他客戶端送來的 attribution 鍵一律丟掉；格式不符的 `utm` 只是被忽略，不會讓報名失敗。HTML 不轉義、原樣存成純文字，顯示端一律以文字輸出。
+- **前端**：進站時 `RegistrationUtmCapture`（`/lp/*` layout）與各報名表單把網址上的 UTM 連同頁面範圍（`/lp/{slug}` 或 `/form/{slug}`）存進 `sessionStorage`（`celebratedeal_utm`）；同一個頁面範圍內換步驟再報名也帶得到，換到另一個頁面（可能是另一個商家）就不沿用，避免 A 商家的活動標記出現在 B 商家的報名；網址沒有 UTM 且範圍相同時用先前記下的，都沒有就不送。一頁式網站連到 `/form/...` 的連結本來就帶著網址上的 `utm_*`。JS 送出走 JSON 的 `utm`；原生 POST（一頁式網站的網路研討會表單等）走隱藏欄位 `__utm_*`，這些欄位名稱列為保留欄位，不會進報名答案。隱藏欄位要等瀏覽器 hydrate 後才由 JS 填值，所以沒有 JS 或尚未載入完成就送出時不會帶 UTM。
+- **範圍**：只在建立報名時寫入；重複報名命中既有紀錄不會改寫原本的來源。
+- **給報表的注意**：`attribution` 不為空不代表有頁面提示。受信任漏斗（一頁式網站、網路研討會）的報名可能只有 `utm` 與 `evidence`、沒有 `landingPageId`，頁面歸屬要看 `FunnelSubmission.pageId`。報表要用 `attribution->'utm'` 取 UTM、用 `FunnelSubmission` 或 `attribution->>'landingPageId'` 判斷頁面，不能把「有 attribution」當成「有 landingPageId」。輸出成試算表時，`=`、`+`、`-`、`@` 開頭的值要另外防公式注入（清理函式只處理純文字顯示）。
+
 對帳必須一致：`refundedAmount = sum(valid RefundRecord)`；`net commission = positive commission + void/negative adjustments`；`settlement payable = collected - refunds - fees + adjustments`（D-31 A：聯盟佣金由商家自付，月結**不扣**佣金；`calculateSettlement` 的 `affiliateCommissionCents` 只回報、不扣除，規則與改成平台代扣代付前要補的項目見 `docs/operations/affiliate-commission-settlement-runbook.md`）。以目前資料模型的單位與唯一鍵實作，不用文字公式取代 ledger 驗證。
 
 未知訂單或未驗證 webhook 不可產生權威付款與佣金；client price／vendor／affiliate／rate 不可覆寫 server records。結算鎖定後只追加 adjustment，不改舊 ledger 掩蓋修正。Chargeback／拒付也須核對原交易、佣金與結算調整，不能未經 provider 證據就當成普通退款或重複扣除。回歸涵蓋重複、部分退款、亂序、重複／亂序拒付、過期連結、無效 affiliate、self-referral 政策、provider retry、併發與跨租戶；click-through 不能宣稱收入。

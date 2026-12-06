@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { registrationUtmPayload } from "@/lib/registration-utm-client";
 import type { FunnelSubmissionContext } from "./funnel-page-document-renderer";
 
 export function FunnelSurvey({ nodeId, question, options, multiple, required, fieldKey, submission }: { nodeId: string; question: string; options: string[]; multiple: boolean; required: boolean; fieldKey: string; submission?: FunnelSubmissionContext }) {
@@ -17,7 +18,7 @@ export function FunnelSurvey({ nodeId, question, options, multiple, required, fi
     const payload = Object.fromEntries(submission!.form.fields.map((field) => [field.key, field.key === fieldKey ? selected.join(", ") : String(data.get(field.key) ?? "")]));
     setStatus("submitting"); setMessage("");
     try {
-      const response = await fetch("/api/form-submissions", { method: "POST", headers: { "Content-Type": "application/json", "X-CelebrateDeal-Client": "web" }, body: JSON.stringify({ formId: submission!.form.id, landingPageId: submission!.landingPageId, funnelStepId: submission!.funnelStepId, liveId: submission!.liveId ?? null, payload }) });
+      const response = await fetch("/api/form-submissions", { method: "POST", headers: { "Content-Type": "application/json", "X-CelebrateDeal-Client": "web" }, body: JSON.stringify({ formId: submission!.form.id, landingPageId: submission!.landingPageId, funnelStepId: submission!.funnelStepId, liveId: submission!.liveId ?? null, payload, ...registrationUtmPayload() }) });
       if (!response.ok) { setStatus("error"); setMessage(response.status === 429 ? "送出次數過多，請稍後再試。" : "答案未能保存，請檢查後再試。"); return; }
       setStatus("success"); setMessage(submission!.form.successMessage);
     } catch { setStatus("error"); setMessage("連線中斷，答案尚未保存。"); }

@@ -11,6 +11,8 @@ import { LandingPageLink } from "@/components/landing-page-link";
 import { useFunnelRegistrationLinks } from "./funnel-registration-links";
 import { funnelRegistrationHref } from "@/lib/funnel-registration-action";
 import { confirmedSessionFromResponse, describeLiveSessionFailure, LIVE_SESSION_CHECK_EMAIL_MESSAGE, LiveSessionPicker, useLiveSessionForm, type LiveSessionsData } from "@/components/landing-pages/live-session-picker";
+import { RegistrationUtmFields } from "@/components/registration-utm-fields";
+import { registrationUtmPayload } from "@/lib/registration-utm-client";
 import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission } from "@/lib/registration-submission-client";
 import type { RegistrationFormFieldSpec } from "@/lib/registration-form-fields";
 import type { FunnelCommerceBinding, FunnelCommerceView } from "@/lib/funnel-commerce";
@@ -505,7 +507,7 @@ function PublicSubmissionForm({ submission, label, requireConsent, design, idSco
     try {
       const values = new FormData(event.currentTarget);
       const payload = Object.fromEntries(submission.form.fields.map((field) => [field.key, String(values.get(field.key) ?? "")]));
-      const response = await postRegistrationSubmission({ formId: submission.form.id, landingPageId: submission.landingPageId, funnelStepId: submission.funnelStepId, liveId: submission.liveId ?? null, ...sessionPayload, payload, ...referral });
+      const response = await postRegistrationSubmission({ formId: submission.form.id, landingPageId: submission.landingPageId, funnelStepId: submission.funnelStepId, liveId: submission.liveId ?? null, ...sessionPayload, payload, ...referral, ...registrationUtmPayload() });
       if (!response.ok) {
         submissionInFlight.current = false;
         const known = fixed ? await describeLiveSessionFailure(response) : null;
@@ -532,6 +534,7 @@ function PublicSubmissionForm({ submission, label, requireConsent, design, idSco
     {/* Validated server attribution (draft or page query), as LeadForm sends it. */}
     <input type="hidden" name="referralCode" value={referral.referralCode ?? ""} />
     <input type="hidden" name="shareCode" value={referral.shareCode ?? ""} />
+    <RegistrationUtmFields />
     <input type="hidden" name="redirectTo" value={submission.redirectTo ?? retry?.sourcePath ?? ""} />
     {retry ? <input type="hidden" name="__registrationReturnPath" value={retry.sourcePath} /> : null}
     {design

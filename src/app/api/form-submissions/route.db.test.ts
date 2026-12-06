@@ -138,6 +138,57 @@ it("retains native fields after a queue 503 and resubmits without a duplicate re
   expect(await getDb().automationExecutionLog.count({ where: { ruleId: rule.id } })).toBe(1);
 });
 
+describe("UTM link parameters", () => {
+  async function seedForm(label: string) {
+    const suffix = `utm-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const vendor = await getDb().vendor.create({ data: { name: "Synthetic UTM", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+    createdVendorIds.push(vendor.id);
+    const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic UTM", slug: suffix, headline: "Synthetic UTM", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
+    return { suffix, form };
+  }
+  const sourceRows = (formId: string) => getDb().$queryRaw<{ source: string | null; campaign: string | null }[]>`
+    SELECT attribution->'utm'->>'source' AS source, attribution->'utm'->>'campaign' AS campaign FROM "FormSubmission" WHERE "formId" = ${formId}`;
+
+  it("makes a JSON registration's attribution.utm readable by the source report SQL", async () => {
+    const { suffix, form } = await seedForm("json");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
+      body: JSON.stringify({ formId: form.id, payload: { name: "Synthetic", email: `${suffix}@example.test` }, utm: { source: "line", campaign: "autumn", gclid: "dropped" } }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await sourceRows(form.id)).toEqual([{ source: "line", campaign: "autumn" }]);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "line", campaign: "autumn" } });
+  });
+
+  it("registers successfully when the UTM carries lone surrogates", async () => {
+    const { suffix, form } = await seedForm("surrogate");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
+      body: JSON.stringify({ formId: form.id, payload: { name: "Synthetic", email: `${suffix}@example.test` }, utm: { source: "\ud800ok\udc00", campaign: "\ud800" } }),
+    }));
+    expect(response.status).toBe(200);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "ok" } });
+  });
+
+  it("reads a native POST's hidden UTM fields without storing them as answers", async () => {
+    const { suffix, form } = await seedForm("native");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { origin: "https://app.example.test", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ formId: form.id, name: "Synthetic", email: `${suffix}@example.test`, __utm_source: "newsletter", __utm_medium: "email", __utm_campaign: "" }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await sourceRows(form.id)).toEqual([{ source: "newsletter", campaign: null }]);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true, answers: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "newsletter", medium: "email" } });
+    expect(Object.keys(stored.answers as object).some((key) => key.startsWith("__utm"))).toBe(false);
+  });
+});
+
 it("deletes retry drafts with their form's tenant", async () => {
   const suffix = `wp05-cascade-${Date.now()}`;
   const vendor = await getDb().vendor.create({ data: { name: "Synthetic Cascade", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
@@ -168,10 +219,10 @@ describe("form_registered automation on existing submissions", () => {
     const ruleB = await rule("funnel-b", pageB.id);
     vi.mocked(funnelVisitorIdFromRequest).mockReturnValue("synthetic-visitor-123456789012345678901234");
     vi.mocked(resolveTrustedFunnelSubmission).mockImplementation(async (input) => ({ vendorId: vendor.id, projectId: project.id, projectPublished: false, pageId: input.pageId, stepId: input.stepId, visitId: null as unknown as string }));
-    const submit = (pageId: string) => POST(new Request("https://app.example.test/api/form-submissions", {
+    const submit = (pageId: string, utm?: unknown) => POST(new Request("https://app.example.test/api/form-submissions", {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
-      body: JSON.stringify({ formId: form.id, landingPageId: pageId, funnelStepId: "opt_in", payload: { name: "Synthetic", email: `${suffix}@example.test` } }),
+      body: JSON.stringify({ formId: form.id, landingPageId: pageId, funnelStepId: "opt_in", payload: { name: "Synthetic", email: `${suffix}@example.test` }, ...(utm === undefined ? {} : { utm }) }),
     }));
     const executions = async (ruleId: string) => db.automationExecutionLog.count({ where: { ruleId } });
     const actual = await vi.importActual<typeof import("@/lib/funnel-runtime")>("@/lib/funnel-runtime");
@@ -183,6 +234,19 @@ describe("form_registered automation on existing submissions", () => {
     };
     return { form, pageA, pageB, ruleA, ruleB, submit, executions, cleanup };
   }
+
+  it("stores UTM for a trusted funnel registration without a landing page hint, keeps funnel provenance, and never rewrites it on a duplicate", async () => {
+    const fixture = await funnelFixture("utm");
+    try {
+      expect((await fixture.submit(fixture.pageA.id, { source: "line", campaign: "autumn" })).status).toBe(200);
+      const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: fixture.form.id }, select: { id: true, attribution: true } });
+      expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "line", campaign: "autumn" } });
+      expect(await getDb().funnelSubmission.count({ where: { submissionId: stored.id, pageId: fixture.pageA.id } })).toBe(1);
+      expect((await fixture.submit(fixture.pageA.id, { source: "other" })).status).toBe(200);
+      const again = await getDb().formSubmission.findUniqueOrThrow({ where: { id: stored.id }, select: { attribution: true } });
+      expect(again.attribution).toEqual(stored.attribution);
+    } finally { await fixture.cleanup(); }
+  });
 
   it("does not fire a funnel-B rule for a registration that came from funnel A", async () => {
     const fixture = await funnelFixture("ab");

@@ -22,6 +22,7 @@ import {
   REGISTRATION_FORM_RESERVED_FIELDS,
 } from "@/lib/registration-form-fields";
 import { normalizeBlacklistIdentifier } from "@/lib/blacklist-identifiers";
+import { normalizeRegistrationUtm, REGISTRATION_UTM_NATIVE_FIELDS, type RegistrationUtm } from "@/lib/registration-utm";
 import { allowsLegacyAffiliateAttribution, defaultAffiliateCode } from "@/lib/live-quota-policy";
 import { validateRegistrationFormAnswers } from "@/lib/registration-form-answers";
 import { ensureFixedSessionAlreadyRegisteredDelivery, ensureFormSubmissionVerificationDelivery } from "@/lib/email-delivery";
@@ -76,13 +77,8 @@ const SubmissionPayload = z.object({
   referralCode: z.string().min(1).max(80).nullable().optional(),
   shareCode: z.string().regex(/^tls1\.[A-Za-z0-9_-]{32,155}$/u).max(160).nullable().optional(),
   redirectTo: z.string().max(2_048).optional(),
-  utm: z.object({
-    source: z.string().trim().max(120).optional(),
-    medium: z.string().trim().max(120).optional(),
-    campaign: z.string().trim().max(160).optional(),
-    content: z.string().trim().max(160).optional(),
-    term: z.string().trim().max(160).optional(),
-  }).strict().optional(),
+  /** 訪客自報、不可信；只經 normalizeRegistrationUtm 白名單清理後保存，格式不符時丟棄而不拒絕報名。 */
+  utm: z.unknown().optional(),
 });
 
 function stableSubmissionId(formId: string, liveId: string | null, email: string) {
@@ -323,13 +319,18 @@ async function formProjectGate(input: {
 }
 
 /** Marketing hints never authorize access, commissions or automation targeting. */
-async function resolveMarketingPageHint(pageId: string | undefined, vendorId: string, source: TrustedFunnelSource | null) {
-  if (source || !pageId) return {};
-  const page = await getDb().landingPage.findFirst({
-    where: { id: pageId, vendorId, status: "published", publishedAt: { not: null }, publishedVersionId: { not: null }, archivedAt: null },
-    select: { id: true },
-  });
-  return page ? { attribution: { landingPageId: page.id, evidence: "client_reported" } } : {};
+async function resolveMarketingPageHint(pageId: string | undefined, vendorId: string, source: TrustedFunnelSource | null, utm?: RegistrationUtm) {
+  let landingPageId: string | undefined;
+  if (!source && pageId) {
+    const page = await getDb().landingPage.findFirst({
+      where: { id: pageId, vendorId, status: "published", publishedAt: { not: null }, publishedVersionId: { not: null }, archivedAt: null },
+      select: { id: true },
+    });
+    landingPageId = page?.id;
+  }
+  // UTM 是訪客自報的來源標記（client_reported）；只寫入白名單清理後的五個鍵，不收其他客戶端 attribution 鍵。
+  if (!landingPageId && !utm) return {};
+  return { attribution: { ...(landingPageId ? { landingPageId } : {}), ...(utm ? { utm } : {}), evidence: "client_reported" } };
 }
 
 const verifiableSubmissionSelect = {
@@ -839,7 +840,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
     email,
     ...(fieldSpecs.data.some((field) => field.key === "phone") ? { phone: phone ?? "" } : {}),
   };
-  const marketingAttribution = await resolveMarketingPageHint(parsed.data.landingPageId, form.vendorId, funnelSource);
+  const marketingAttribution = await resolveMarketingPageHint(parsed.data.landingPageId, form.vendorId, funnelSource, normalizeRegistrationUtm(parsed.data.utm));
   const verificationExpiresAt = new Date(Date.now() + FORM_SUBMISSION_VERIFICATION_TTL_MS);
   let submission: VerifiableSubmission;
   try {
@@ -982,6 +983,7 @@ function nativeFormPayload(formData: FormData | null) {
   }
 
   const liveId = formData.get("liveId");
+  const nativeUtm = Object.fromEntries(REGISTRATION_UTM_NATIVE_FIELDS.map(([key, field]) => [key, formData.get(field)]));
   const landingPageId = formData.get("landingPageId");
   const funnelStepId = formData.get("funnelStepId");
   const referralCode = formData.get("referralCode");
@@ -994,6 +996,7 @@ function nativeFormPayload(formData: FormData | null) {
     liveId: typeof liveId === "string" && liveId ? liveId : null,
     liveSessionId: nativeOptionalText(formData, "liveSessionId"),
     payload,
+    utm: nativeUtm,
     referralCode: typeof referralCode === "string" && referralCode ? referralCode : null,
     shareCode: typeof shareCode === "string" && shareCode ? shareCode : null,
     redirectTo: typeof redirectTo === "string" && redirectTo.startsWith("/") ? redirectTo : undefined,
