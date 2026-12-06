@@ -13,6 +13,7 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const COOKIE_KEY_PATTERN = /^[a-f0-9]{32}$/u;
 const MAX_SUPPORT_COOKIES = 50;
 const BUYER_SUPPORT_GRANT_RETRY = { attempts: 5, retryOn: isTransientTransactionConflict } as const;
+const BUYER_SUPPORT_GRANT_TRANSACTION = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted } as const;
 
 type BuyerSupportDatabase = Pick<PrismaClient, "$transaction" | "buyerSupportOrderGrant">;
 type CookieSource = { getAll(): Array<{ name: string; value: string }> };
@@ -189,15 +190,23 @@ export async function issueBuyerSupportGrant(
   const tokenHash = hashBuyerSupportToken(token);
   const expiresAt = new Date(now.getTime() + BUYER_SUPPORT_TTL_SECONDS * 1000);
   const cookieKey = existing?.cookieKey ?? randomBytes(16).toString("hex");
-  // Concurrent checkouts insert grants into the same unique-index page, so
-  // PostgreSQL can abort one Serializable side (P2034) after its order has
-  // already committed. Re-running is safe only while the grant row is still
-  // the one this request decided on above: if another request for the same
-  // order created or rotated it since, that request's cookie is now the live
-  // one, and rotating again would silently revoke it (both responses set the
-  // same cookie name, so the browser may keep either). That case fails with
-  // buyer_support_conflict, which is not retried; only conflicts caused by
-  // other orders sharing an index page succeed on retry.
+  // The grant row is only written if it is still the one this request decided
+  // on above: if another request for the same order created or rotated it
+  // since, that request's cookie is now the live one, and rotating again would
+  // silently revoke it (both responses set the same cookie name, so the
+  // browser may keep either). That case fails with buyer_support_conflict,
+  // which is not retried.
+  //
+  // READ COMMITTED, not Serializable: every guarantee here comes from the
+  // (vendorId, orderId) unique index (a concurrent insert for the same order
+  // waits for the other side and then fails with P2002) and from the
+  // rotationCount compare-and-set in updateMany (re-checked against the newest
+  // committed row after any wait). Serializable added nothing to that, but its
+  // predicate locks are page-level: the lookup for a not-yet-existing grant
+  // locks the whole unique-index leaf page, and concurrent checkouts of other
+  // orders of the same vendor insert into that page, so PostgreSQL aborted
+  // most of them (P2034) and a busy vendor could exhaust the retries, leaving
+  // a placed order without its buyer cookie. The retry is kept for deadlocks.
   const decidedOn = existing ? { id: existing.id, rotationCount: existing.rotationCount } : null;
   const grant = await withSerializableRetry(() => db.$transaction(async (tx) => {
     const current = await tx.buyerSupportOrderGrant.findUnique({
@@ -234,7 +243,7 @@ export async function issueBuyerSupportGrant(
     });
     if (claimed.count !== 1) throw new Error("buyer_support_conflict");
     return { cookieKey: current.cookieKey };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), BUYER_SUPPORT_GRANT_RETRY);
+  }, BUYER_SUPPORT_GRANT_TRANSACTION), BUYER_SUPPORT_GRANT_RETRY);
 
   return { name: cookieName(grant.cookieKey), value: token, expiresAt };
 }

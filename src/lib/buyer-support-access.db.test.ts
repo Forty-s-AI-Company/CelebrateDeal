@@ -54,6 +54,16 @@ function heldAfterFirstRead(gate: Promise<void>, onRead: () => void): GrantDb {
   return { $transaction: db.$transaction.bind(db), buyerSupportOrderGrant: held } as GrantDb;
 }
 
+/** The real client, counting every grant transaction attempt (retries included). */
+function countingAttempts(counter: { attempts: number }): GrantDb {
+  const db = getDb();
+  const $transaction = ((...args: Parameters<typeof db.$transaction>) => {
+    counter.attempts += 1;
+    return db.$transaction(...args);
+  }) as typeof db.$transaction;
+  return { $transaction, buyerSupportOrderGrant: db.buyerSupportOrderGrant } as GrantDb;
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => { resolve = done; });
@@ -86,6 +96,23 @@ describe("issueBuyerSupportGrant on PostgreSQL", () => {
       expect(grant.rotationCount).toBe(0);
       expect(grant.tokenHash).toBe(hashBuyerSupportToken(cookie.value));
       expect(cookie.name).toBe(`celebrate_support_${grant.cookieKey}`);
+    }
+  });
+
+  it("issues concurrent grants for different orders of one vendor without aborting each other", async () => {
+    // Under Serializable, each lookup of a not-yet-existing grant locked the
+    // whole unique-index leaf page that the other orders insert into, so most
+    // of these attempts failed with P2034 and some exhausted the retries.
+    for (let round = 0; round < 3; round += 1) {
+      const { vendorId, orderIds } = await fixture(12);
+      const counter = { attempts: 0 };
+
+      const results = await Promise.allSettled(orderIds.map((orderId) => issueBuyerSupportGrant(countingAttempts(counter), {
+        request: request(), vendorId, orderId,
+      })));
+
+      expect(results.map((result) => result.status)).toEqual(orderIds.map(() => "fulfilled"));
+      expect(counter.attempts).toBe(orderIds.length);
     }
   });
 
@@ -147,6 +174,23 @@ describe("issueBuyerSupportGrant on PostgreSQL", () => {
       for (const result of results) {
         if (result.status === "rejected") expect(result.reason).toEqual(new Error("buyer_support_conflict"));
       }
+    }
+  });
+
+  it("settles a same-order race on the first attempt of each request instead of through serialization retries", async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const { vendorId, orderIds: [orderId] } = await fixture(1);
+      const counters = [{ attempts: 0 }, { attempts: 0 }];
+
+      const results = await Promise.allSettled(counters.map((counter) => issueBuyerSupportGrant(countingAttempts(counter), {
+        request: request(), vendorId, orderId,
+      })));
+
+      expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+      for (const result of results) {
+        if (result.status === "rejected") expect(result.reason).toEqual(new Error("buyer_support_conflict"));
+      }
+      expect(counters.map((counter) => counter.attempts)).toEqual([1, 1]);
     }
   });
 });

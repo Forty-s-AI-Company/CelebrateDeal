@@ -53,6 +53,11 @@ describe("buyer support order capability", () => {
     expect(JSON.stringify(stored)).not.toContain(cookie.value);
     expect(stored.vendorId).toBe("vendor-1");
     expect(stored.orderId).toBe("order-1");
+    // Serializable page-level predicate locks made other orders' checkouts
+    // abort each other; the unique index and rotationCount CAS are enough.
+    expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    });
   });
 
   it("re-runs the grant transaction after a serialization failure instead of failing a placed order", async () => {
