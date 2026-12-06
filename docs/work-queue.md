@@ -134,19 +134,44 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 
 | # | ID | 項目 | 風險 | 狀態 |
 |---|---|---|---|---|
-| 1 | A5-A4 | 「AI 主持人」改名為「自動主持（預寫腳本）」並在角色表單加說明 | 一般 | 待做 |
-| 2 | A5-A5 | 結帳頁發票欄位說明（決策 6 預設甲） | 一般 | 待做 |
-| 3 | A5-A10 | 單場報表「建立待付款訂單」標籤與查詢一致；首頁總覽比率口徑加註 | 一般 | 待做 |
-| 4 | A5-A1a | 預覽頁：繼續編輯、前往發布、移除工程欄位、可複製連結 | 一般 | 待做 |
-| 5 | A5-A1b | 專案發布檢查：列出缺哪一項、確認直播真的可公開、成功後顯示連結 | 一般 | 待做 |
-| 6 | A5-A3 | 「即時直播」選項隱藏（決策 4 預設甲），接在 A4 之後 | 一般 | 待做 |
-| 7 | A5-A1c | 精靈發布步驟說明與專案發布的關係，接在 A3 之後 | 一般 | 待做 |
+| 0 | A5-DEP | 相依套件安全更新（Dependabot：cross-spawn critical、ws high、terser、minimatch、glob） | 一般 | 已完成 [#757](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/757)（以 overrides 修補）；Dependabot #745、#748–#750 已關閉 |
+| 1 | A5-A4 | 「AI 主持人」改名為「自動主持（預寫腳本）」並在角色表單加說明 | 一般 | 已完成 [#754](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/754) |
+| 2 | A5-A5 | 結帳頁發票欄位說明（決策 6 預設甲） | 一般 | 已完成 [#753](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/753) |
+| 3 | A5-A10 | 單場報表「建立待付款訂單」標籤與查詢一致；首頁總覽比率口徑加註 | 一般 | 已完成 [#752](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/752) |
+| 4 | A5-A1a | 預覽頁：繼續編輯、前往發布、移除工程欄位、可複製連結 | 一般 | 已完成 [#755](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/755) |
+| 5 | A5-A1b | 專案發布檢查：列出缺哪一項、確認直播真的可公開、成功後顯示連結 | 一般 | 已完成 [#756](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/756) |
+| 6 | A5-A3 | 「即時直播」選項隱藏（決策 4 預設甲），接在 A4 之後 | 一般 | 已完成 [#754](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/754) |
+| 7 | A5-A1c | 精靈發布步驟說明與專案發布的關係，接在 A3 之後 | 一般 | 已完成 [#754](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/754) |
 | 8 | A5-A2 | 封測協議第 5 條與觀眾端一致 | 一般＋審查 | 需 owner：決策 2 與律師看過的最終文字，記到 C 段 |
-| 9 | A5-A9a | 財務操作統一要求 15 分鐘內重新驗證 | 高 | 待做 |
-| 10 | A5-A8 | 付款通知失敗告警、人工對帳結案 | 高 | 待做 |
-| 11 | A5-A6 | 退款搜尋頁與處理中退款清單 | 高 | 待做 |
-| 12 | A5-A7 | 付款後售完的處理 | 高 | 待做 |
-| 13 | A5-A9b | 商家擁有者與會計強制雙重驗證（預設旗標關） | 高 | 待做 |
+| 9 | A5-A9a | 財務操作統一要求 15 分鐘內重新驗證 | 高 | 已完成 [#759](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/759)（已獨立審查） |
+| 10 | A5-A8 | 付款通知失敗告警、人工對帳結案 | 高 | 已完成 [#765](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/765)（已獨立審查）。結案後被保留的庫存要靠過期清理工作釋放，Production 沒有這個排程（見 C 段）。後續：瀏覽器實測結案表單 |
+| 11 | A5-A6 | 退款搜尋頁與處理中退款清單 | 高 | 已完成 [#764](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/764)（已獨立審查；4 個 CONCURRENTLY 索引）。後續：Playwright 退款流程、`domain-workflows.md` 補退款搜尋段落 |
+| 12 | A5-A7 | 付款後售完的處理 | 高 | 已完成（三個 PR）。設計在 `docs/review-2026-12/a7-oversold-design.md`。① 已完成 [#766](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/766)：PayUni 10 分鐘付款期限，Sandbox run 47412654494 證實 PayUni 接受（`PAID_CALLBACK_WITHHELD`）；未驗證：付款頁是否顯示期限、超過 600 秒送出、舊表單重送、方案結帳超過 10 分鐘恢復（舊表單結果決定是否要做設計 §11 的重送防護）。② 已完成 [#767](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/767)（已獨立審查；合併後 staging f915f7eb Sandbox 演練 pay run 47456357751 `PAID_CALLBACK_WITHHELD`、verify run 47460798241 `RECONCILED_ONCE`，補單入帳、訂單 paid、保留 committed）：記帳、標記售完、退款工作、跳過佣金與通知；已知：大量搶購時晚到付款可能先記為處理失敗、等重試排程或人工重送才入帳。③ 已完成 [#769](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/769)（已獨立審查）：買家、商家、平台財務呈現與統計排除；售完退款時金流費與平台費全數退回商家（2026-12-05 主對話代 owner 決定，平台吸收金流手續費）。未驗證：staging 瀏覽器 QA（需在 staging 造一筆售完訂單）。後續：以「已在金流後台退款」結案時月結費用未調整（與商家不負擔費用不一致）、`executePayUniRefund` 先呼叫 PayUni 退款才檢查訂單能否退款（審查 MINOR-3，既有問題）、月結鎖定檢查售完事件、`Product.inventory` 沒有非負限制、已取消訂單收到付款會失敗、直播限時搶購名額與晚到付款 |
+| 13 | A5-A9b | 商家擁有者與會計強制雙重驗證（預設旗標關） | 高 | 第一部分已完成 [#760](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/760)（旗標預設關）。第二部分已完成 [#772](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/772)（已獨立審查兩輪）：沒有雙重驗證的帳號，首次登記與變更登入 Email 前都要輸入寄到目前登入 Email 的一次性碼；登記與解除暫停寄通知信；重設密碼清除驗證碼與每日上限；MFA preflight 改回 pass（寄信設定不完整時 fail）。未驗證：Playwright e2e、實際寄信、瀏覽器畫面。開啟強制登記前 owner 要知道：登入信箱失效又沒有雙重驗證的帳號只能照 `docs/launch/account-security-hold-runbook.md` 人工處理，沒有客服變更登入 Email 工具。後續：帳號層級猜碼鎖、過期碼清理、部署後作廢未確認的 Email 變更請求、客服變更登入 Email 工具 |
+
+## A6. 第六批（2026-12-05，上線前審查改善類工作單 `docs/review-2026-12/workorders-2-improvements.md`）
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | WO-B2 | 畫面用語改成詞彙表用語並加入自動檢查 | 已完成 [#770](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/770)。後續：admin／billing／affiliates／LINE 設定頁的既有豁免、白名單外 `.ts`（如 `funnel-flow.ts`「Webinar 播放頁」）仍有舊詞 |
+| 2 | WO-X2 | 觀看頁等候室倒數改成時:分:秒 | 已完成 [#771](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/771)。未驗證：瀏覽器實看 |
+| 3 | WO-X1 | 就地新增商品必須選交付方式（決策：不預設，必選） | 已完成 [#774](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/774) |
+| 4 | WO-B7 | 未儲存離開提醒 | 已完成 [#773](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/773) |
+| 5 | WO-B3 | 「略過設定」改「稍後再填」並建預設專案 | 已完成 [#775](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/775) |
+| 6 | WO-B8 | 複製連結與網址代稱說明 | 已完成 [#776](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/776)。後續：品牌／團隊設定的代稱自動帶入 |
+| 7 | WO-B9 | 指標定義說明 | 已完成 [#777](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/777) |
+| 8 | WO-B1 | 上線導引合併重複項、進度數字一致、首頁主按鈕 | 已完成 [#778](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/778)。後續：手機版面板預設展開可能太佔空間 |
+| 9 | WO-B6 | 常青場開關放進建立精靈 | 已完成 [#779](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/779)。後續：從精靈建立時沒寫常青場稽核紀錄 |
+| 10 | WO-B4 | 直播預覽改活動總覽 | 已完成 [#780](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/780) |
+| 11 | WO-B5 | 追單三件套預設內容 | 已完成 [#781](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/781)。決策（代 owner）：之前買過的人仍會收到「看過沒買」，只算這場最早報名之後的購買 |
+| 12 | WO-B10 | 寄送吞吐可調、每商家每日上限、白話失敗原因 | 已完成 [#783](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/783)。決策：每日上限預設只統計不擋；交易信一律寄、提醒信到上限略過、行銷信 80% 延後。後續：強制上限前先加 `(vendorId,status,sentAt)` 索引；調大批次前先在 staging 量測 |
+| 13 | WO-D3 | 出席與觀看時間分析 | 已完成 [#782](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/782)。決策：少於 5 人不顯示觀看時間、小於 5 的分組合併、平均與中位數取整分鐘；殘餘風險已列入律師問題 L-6(8) |
+| 14 | WO-D5 | 平台稽核紀錄查詢頁 | 已完成 [#784](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/784)。後續：少見寫法的電話（如 `0912.345.678`）在操作者篩選仍可能存原文；部分正常 id 被誤遮；`[vendorId, createdAt, id]` 索引；商家清單只列前 500 家 |
+| 15 | WO-D1 | 報名、學員、訂單 CSV 匯出 | 已完成 [#785](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/785)。後續見 PR 描述（學員超過 1 萬無法匯出、訂單解密失敗未計數、電子發票匯出缺稽核與限流等） |
+| 16 | WO-D4 | Resend 退信與投訴回寫 | 已完成 [#786](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/786)（含 `providerMessageId` 索引 migration）。決策：登入連結與 Email 驗證信不受停止寄送名單影響；Production 缺密鑰只警告不擋部署。需要 owner 設定密鑰才會生效（見 C 段）。後續：`email.failed`／`email.suppressed` 事件、回報早於寄送編號寫回的情況 |
+| 17 | WO-D2 | 來源成效分析 | 已完成 [#788](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/788)。決策：出席欄「全有或全無」，任一來源出席或未出席少於 5 人就整欄不顯示（窮舉測試證明推不回個人） |
+| 18 | D2 後續 | 報名時保存 UTM 連結參數 | 已完成 [#789](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/789)。決策：UTM 格式不符只丟掉參數，報名照常成功 |
+| — | 偶發測試 | `buyer-support-access.db.test.ts` 併發發放客服權限偶發一筆被拒 | 已修 [#787](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/787)：根因是正式程式用 Serializable 造成同商家不同訂單互相中止（結帳 API 回 503），改 READ COMMITTED。`payment-webhooks.test.ts` 負載下 5 秒逾時仍待查 |
 
 ## B. 需要 owner 先做產品決定
 
@@ -180,10 +205,12 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | ~~外部排程生效（R-07）~~ | ✅ 2026-11-23 Worker 已部署並驗證 |
 | CSP 轉強制（R-01） | 網域不經 Cloudflare（O-7＝否），改等 A4-03 應用層限流；累積違規報告 |
 | 封測協議第 5 條與觀眾端一致（A5-A2） | 決策 2 與律師看過的最終文字 |
+| Production 過期保留清理排程（A8 結案後釋放庫存；R-02） | Production 沒有排 `/api/jobs/webhook-retry`；要排程或手動觸發需 owner 授權 |
 | 政策頁內容、F-103「部分互動」字樣 | O-9～O-11 法定資料與律師意見 |
 | 資料保存排程啟用（R-09） | 確認 `scheduled-jobs.yml` 的觸發方式後由 owner 同意開啟 |
 | staging 合成資料清理（R-08） | 備份與 owner 同意 |
 | 首次成功路徑 runner 的刪除模式（R-10） | 備份與 owner 同意（#543：封測期間合成資料不刪） |
+| D4 退信回寫實際生效 | 在 Resend 為 staging 與 Production 各建一個 webhook endpoint（訂閱 delivered、delivery_delayed、bounced、complained），把 `RESEND_WEBHOOK_SECRET` 設到 Vercel；未設定前路由一律拒絕，不影響部署 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
