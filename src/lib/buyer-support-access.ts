@@ -179,10 +179,11 @@ export async function issueBuyerSupportGrant(
     && incoming
     && hashBuyerSupportToken(incoming) === existing.tokenHash
   ) {
-    await db.buyerSupportOrderGrant.update({
-      where: { id: existing.id },
+    const touched = await db.buyerSupportOrderGrant.updateMany({
+      where: { id: existing.id, vendorId: input.vendorId, orderId: input.orderId },
       data: { lastAccessedAt: now },
     });
+    if (touched.count !== 1) throw new Error("buyer_support_unavailable");
     return { name: cookieName(existing.cookieKey), value: incoming, expiresAt: existing.expiresAt };
   }
 
@@ -205,8 +206,13 @@ export async function issueBuyerSupportGrant(
   // predicate locks are page-level: the lookup for a not-yet-existing grant
   // locks the whole unique-index leaf page, and concurrent checkouts of other
   // orders of the same vendor insert into that page, so PostgreSQL aborted
-  // most of them (P2034) and a busy vendor could exhaust the retries, leaving
-  // a placed order without its buyer cookie. The retry is kept for deadlocks.
+  // most of them (P2034) and a busy vendor could exhaust the retries. The
+  // checkout route answers that with a 503, so the buyer got neither the
+  // payment redirect nor the support cookie. The retry is kept for deadlocks.
+  //
+  // Rotation un-revokes the grant (revokedAt: null) and only checks
+  // rotationCount, so any future revocation path must also increment
+  // rotationCount; otherwise a replayed checkout would silently lift it.
   const decidedOn = existing ? { id: existing.id, rotationCount: existing.rotationCount } : null;
   const grant = await withSerializableRetry(() => db.$transaction(async (tx) => {
     const current = await tx.buyerSupportOrderGrant.findUnique({
@@ -235,7 +241,7 @@ export async function issueBuyerSupportGrant(
       }
     }
     const claimed = await tx.buyerSupportOrderGrant.updateMany({
-      where: { id: current.id, rotationCount: current.rotationCount },
+      where: { id: current.id, vendorId: input.vendorId, orderId: input.orderId, rotationCount: current.rotationCount },
       data: {
         tokenHash, expiresAt, revokedAt: null, lastAccessedAt: now,
         rotationCount: { increment: 1 }, updatedAt: now,

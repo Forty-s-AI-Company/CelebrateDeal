@@ -184,12 +184,76 @@ describe("buyer support order capability", () => {
       expect(cookie.name).toBe(`${BUYER_SUPPORT_COOKIE_PREFIX}${existing.cookieKey}`);
       expect(updateMany).toHaveBeenCalledTimes(1);
       expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: { id: "grant-1", rotationCount: 2 },
+        where: { id: "grant-1", vendorId: "vendor-1", orderId: "order-1", rotationCount: 2 },
         data: expect.objectContaining({
           tokenHash: hashBuyerSupportToken(cookie.value),
           rotationCount: { increment: 1 },
         }),
       }));
+    });
+
+    it("fails with a conflict without retrying when a concurrent rotation wins the compare-and-set", async () => {
+      // Under READ COMMITTED both requests can read rotationCount 2; the loser's
+      // UPDATE waits for the winner, is re-checked against rotationCount 3 and
+      // matches no row.
+      const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+      const existing = {
+        id: "grant-1", cookieKey: "a".repeat(32), tokenHash: hashBuyerSupportToken("x".repeat(43)),
+        expiresAt: new Date("2027-01-01T00:00:00.000Z"), revokedAt: null, rotationCount: 2,
+      };
+      const tx = { buyerSupportOrderGrant: {
+        findUnique: vi.fn().mockResolvedValue({ id: "grant-1", cookieKey: existing.cookieKey, rotationCount: 2 }),
+        updateMany,
+      } };
+      const $transaction = vi.fn(async (callback) => callback(tx));
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(existing) }, $transaction };
+
+      await expect(issue(db)).rejects.toThrow("buyer_support_conflict");
+      expect($transaction).toHaveBeenCalledTimes(1);
+      expect(updateMany).toHaveBeenCalledTimes(1);
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: "grant-1", vendorId: "vendor-1", orderId: "order-1", rotationCount: 2 },
+      }));
+    });
+  });
+
+  describe("request that already holds the live cookie", () => {
+    const token = "t".repeat(43);
+    const existing = {
+      id: "grant-1", cookieKey: "a".repeat(32), tokenHash: hashBuyerSupportToken(token),
+      expiresAt: new Date("2027-01-01T00:00:00.000Z"), revokedAt: null, rotationCount: 2,
+    };
+    const issueWithCookie = (db: unknown) => issueBuyerSupportGrant(db as never, {
+      request: new Request("https://example.test/checkout", {
+        headers: { cookie: `${BUYER_SUPPORT_COOKIE_PREFIX}${existing.cookieKey}=${token}` },
+      }),
+      vendorId: "vendor-1",
+      orderId: "order-1",
+      now: new Date("2026-08-08T12:00:00.000Z"),
+    });
+
+    it("keeps the cookie and touches only the vendor's grant for that order", async () => {
+      const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+      const $transaction = vi.fn();
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(existing), updateMany }, $transaction };
+
+      const cookie = await issueWithCookie(db);
+
+      expect(cookie).toEqual({
+        name: `${BUYER_SUPPORT_COOKIE_PREFIX}${existing.cookieKey}`, value: token, expiresAt: existing.expiresAt,
+      });
+      expect(updateMany).toHaveBeenCalledWith({
+        where: { id: "grant-1", vendorId: "vendor-1", orderId: "order-1" },
+        data: { lastAccessedAt: new Date("2026-08-08T12:00:00.000Z") },
+      });
+      expect($transaction).not.toHaveBeenCalled();
+    });
+
+    it("fails instead of returning the cookie when the grant disappeared", async () => {
+      const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+      const db = { buyerSupportOrderGrant: { findUnique: vi.fn().mockResolvedValue(existing), updateMany }, $transaction: vi.fn() };
+
+      await expect(issueWithCookie(db)).rejects.toThrow("buyer_support_unavailable");
     });
   });
 
