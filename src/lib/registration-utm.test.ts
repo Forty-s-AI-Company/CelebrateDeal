@@ -16,6 +16,10 @@ describe("registration UTM", () => {
     expect(sanitizeUtmValue("‮a\u0007b‏c d")).toBe("abcd");
     expect(sanitizeUtmValue("😀".repeat(150))).toBe("😀".repeat(100));
     expect(sanitizeUtmValue("   ‮ ")).toBeUndefined();
+    expect(sanitizeUtmValue("\ud800x")).toBe("x");
+    expect(sanitizeUtmValue("a\udc00b\ud83d")).toBe("ab");
+    expect(sanitizeUtmValue("priv")).toBe("priv");
+    expect(sanitizeUtmValue("😀ok")).toBe("😀ok");
     expect(sanitizeUtmValue("<b onclick=1>")).toBe("<b onclick=1>");
   });
 
@@ -32,6 +36,17 @@ describe("registration UTM", () => {
       expect(captureRegistrationUtm()).toEqual({ source: "line", campaign: "autumn" });
       window.history.replaceState(null, "", "/lp/shop/step-2");
       expect(registrationUtmPayload()).toEqual({ utm: { source: "line", campaign: "autumn" } });
+    });
+
+    it("does not carry the UTM to a different page (another merchant) but keeps it within the same page's steps", () => {
+      window.history.replaceState(null, "", "/lp/merchant-a?utm_campaign=a-vip");
+      captureRegistrationUtm();
+      window.history.replaceState(null, "", "/lp/merchant-b/step");
+      expect(registrationUtmPayload()).toEqual({});
+      window.history.replaceState(null, "", "/form/merchant-b");
+      expect(registrationUtmPayload()).toEqual({});
+      window.history.replaceState(null, "", "/lp/merchant-a/thanks");
+      expect(registrationUtmPayload()).toEqual({ utm: { campaign: "a-vip" } });
     });
 
     it("a new UTM replaces the stored one and no UTM means no key", () => {

@@ -162,6 +162,18 @@ describe("UTM link parameters", () => {
     expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "line", campaign: "autumn" } });
   });
 
+  it("registers successfully when the UTM carries lone surrogates", async () => {
+    const { suffix, form } = await seedForm("surrogate");
+    const response = await POST(new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
+      body: JSON.stringify({ formId: form.id, payload: { name: "Synthetic", email: `${suffix}@example.test` }, utm: { source: "\ud800ok\udc00", campaign: "\ud800" } }),
+    }));
+    expect(response.status).toBe(200);
+    const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: form.id }, select: { attribution: true } });
+    expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "ok" } });
+  });
+
   it("reads a native POST's hidden UTM fields without storing them as answers", async () => {
     const { suffix, form } = await seedForm("native");
     const response = await POST(new Request("https://app.example.test/api/form-submissions", {
@@ -207,10 +219,10 @@ describe("form_registered automation on existing submissions", () => {
     const ruleB = await rule("funnel-b", pageB.id);
     vi.mocked(funnelVisitorIdFromRequest).mockReturnValue("synthetic-visitor-123456789012345678901234");
     vi.mocked(resolveTrustedFunnelSubmission).mockImplementation(async (input) => ({ vendorId: vendor.id, projectId: project.id, projectPublished: false, pageId: input.pageId, stepId: input.stepId, visitId: null as unknown as string }));
-    const submit = (pageId: string) => POST(new Request("https://app.example.test/api/form-submissions", {
+    const submit = (pageId: string, utm?: unknown) => POST(new Request("https://app.example.test/api/form-submissions", {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://app.example.test", "x-celebratedeal-client": "web" },
-      body: JSON.stringify({ formId: form.id, landingPageId: pageId, funnelStepId: "opt_in", payload: { name: "Synthetic", email: `${suffix}@example.test` } }),
+      body: JSON.stringify({ formId: form.id, landingPageId: pageId, funnelStepId: "opt_in", payload: { name: "Synthetic", email: `${suffix}@example.test` }, ...(utm === undefined ? {} : { utm }) }),
     }));
     const executions = async (ruleId: string) => db.automationExecutionLog.count({ where: { ruleId } });
     const actual = await vi.importActual<typeof import("@/lib/funnel-runtime")>("@/lib/funnel-runtime");
@@ -222,6 +234,19 @@ describe("form_registered automation on existing submissions", () => {
     };
     return { form, pageA, pageB, ruleA, ruleB, submit, executions, cleanup };
   }
+
+  it("stores UTM for a trusted funnel registration without a landing page hint, keeps funnel provenance, and never rewrites it on a duplicate", async () => {
+    const fixture = await funnelFixture("utm");
+    try {
+      expect((await fixture.submit(fixture.pageA.id, { source: "line", campaign: "autumn" })).status).toBe(200);
+      const stored = await getDb().formSubmission.findFirstOrThrow({ where: { formId: fixture.form.id }, select: { id: true, attribution: true } });
+      expect(stored.attribution).toEqual({ evidence: "client_reported", utm: { source: "line", campaign: "autumn" } });
+      expect(await getDb().funnelSubmission.count({ where: { submissionId: stored.id, pageId: fixture.pageA.id } })).toBe(1);
+      expect((await fixture.submit(fixture.pageA.id, { source: "other" })).status).toBe(200);
+      const again = await getDb().formSubmission.findUniqueOrThrow({ where: { id: stored.id }, select: { attribution: true } });
+      expect(again.attribution).toEqual(stored.attribution);
+    } finally { await fixture.cleanup(); }
+  });
 
   it("does not fire a funnel-B rule for a registration that came from funnel A", async () => {
     const fixture = await funnelFixture("ab");

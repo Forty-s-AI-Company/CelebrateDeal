@@ -1,6 +1,7 @@
 "use client";
 
 import { registrationAttributionFromSearchParams, type RegistrationAttribution } from "@/lib/registration-attribution";
+import { REGISTRATION_FORM_RESERVED_FIELDS } from "@/lib/registration-form-fields";
 import { useRegistrationRetry } from "@/components/registration-retry-context";
 import { useRef, useState } from "react";
 import { RegistrationSubmissionFeedback } from "@/components/registration-submission-feedback";
@@ -185,7 +186,7 @@ export function LeadForm({
       const formData = new FormData(form);
       const submittedLiveId = getSubmittedLiveId(formData, liveId);
       const payload = Object.fromEntries(
-        [...formData.entries()].filter(([key]) => !["formId", "liveId", "liveSessionId", "referralCode", "shareCode", "landingPageId", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content"].includes(key)),
+        [...formData.entries()].filter(([key]) => !REGISTRATION_FORM_RESERVED_FIELDS.has(key)),
       );
       // 舊有無 boundary 的互動式 caller 只在事件中讀網址，避免 SSR 初始畫面分歧。
       const query = new URLSearchParams(window.location.search);

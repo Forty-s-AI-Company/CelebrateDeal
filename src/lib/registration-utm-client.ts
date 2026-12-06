@@ -13,21 +13,35 @@ export function utmFromSearch(search: string): RegistrationUtm | undefined {
   return normalizeRegistrationUtm(found);
 }
 
-function readStored(): RegistrationUtm | undefined {
+/**
+ * 所有商家共用同一個網域，記下的 UTM 必須綁定進站的公開頁面（`/lp/{slug}` 或 `/form/{slug}`），
+ * 換到另一個頁面（可能是另一個商家）就不沿用，避免把 A 商家的活動帶進 B 商家的報名。
+ * 一頁式網站內換步驟仍在同一個 `/lp/{slug}` 範圍內；跨頁的連結本來就會帶著網址上的 utm_*。
+ */
+export function utmScope(pathname: string): string {
+  const match = /^\/(lp|form)\/([^/?#]+)/u.exec(pathname);
+  return match ? `${match[1]}/${match[2]}` : pathname;
+}
+
+function readStored(scope: string): RegistrationUtm | undefined {
   try {
     const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    return raw ? normalizeRegistrationUtm(JSON.parse(raw)) : undefined;
+    if (!raw) return undefined;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || (parsed as { scope?: unknown }).scope !== scope) return undefined;
+    return normalizeRegistrationUtm((parsed as { utm?: unknown }).utm);
   } catch {
     return undefined;
   }
 }
 
-/** 進站時記下網址上的 UTM（換頁後仍可帶到報名）；網址沒有 UTM 時保留先前記下的。 */
+/** 進站時記下網址上的 UTM（同一頁面範圍內換頁後仍可帶到報名）；網址沒有 UTM 時沿用同範圍先前記下的。 */
 export function captureRegistrationUtm(): RegistrationUtm | undefined {
   if (typeof window === "undefined") return undefined;
+  const scope = utmScope(window.location.pathname);
   const fromUrl = utmFromSearch(window.location.search);
-  if (!fromUrl) return readStored();
-  try { window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(fromUrl)); } catch { /* 隱私模式或儲存空間停用時，只用目前網址。 */ }
+  if (!fromUrl) return readStored(scope);
+  try { window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ scope, utm: fromUrl })); } catch { /* 隱私模式或儲存空間停用時，只用目前網址。 */ }
   return fromUrl;
 }
 
