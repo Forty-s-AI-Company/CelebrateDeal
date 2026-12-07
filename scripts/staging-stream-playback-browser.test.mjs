@@ -1054,7 +1054,7 @@ test("manual: the poster and the waiting loop fixtures are small, pinned and doc
 });
 
 test("request policy: the owner may PUT the poster only to the staging R2 bucket; the viewer never", () => {
-  const r2 = `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/images/01234567-89ab-cdef-0123-456789abcdef.jpg`;
+  const r2 = `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/uploads/01234567-89ab-cdef-0123-456789abcdef.jpg`;
   const signed = `${r2}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${"b".repeat(64)}`;
   const req = (url, method) => ({ url, method, postData: null });
   assert.equal(classifyRequest(req(signed, "PUT"), "owner"), "WRITE");
@@ -1065,7 +1065,9 @@ test("request policy: the owner may PUT the poster only to the staging R2 bucket
   assert.equal(classifyRequest(req(signed, "PUT"), "viewer"), "EXTERNAL");
   assert.equal(classifyRequest(req(signed.replace("celebrate-deal-staging", "celebrate-deal-production"), "PUT"), "owner"), "EXTERNAL");
   assert.equal(classifyRequest(req(signed.replace(".jpg", ".png"), "PUT"), "owner"), "EXTERNAL");
-  assert.equal(classifyRequest(req(signed.replace("/images/", "/other/"), "PUT"), "owner"), "EXTERNAL");
+  assert.equal(classifyRequest(req(signed.replace("/uploads/", "/other/"), "PUT"), "owner"), "EXTERNAL");
+  // SEC-07: the published image key is written by the server only, never PUT from the page.
+  assert.equal(classifyRequest(req(signed.replace("/uploads/", "/images/"), "PUT"), "owner"), "EXTERNAL");
   for (const path of ["/api/media/images/presign", "/api/media/images/complete"]) {
     assert.equal(classifyRequest(req(`${ORIGIN}${path}`, "POST"), "owner"), "WRITE", path);
     assert.equal(classifyRequest(req(`${ORIGIN}${path}`, "POST"), "viewer"), "BLOCK", path);
@@ -1137,7 +1139,7 @@ test("diagnostics: external requests are told apart by fixed host class and reso
   assert.equal(classifyConsoleRefusal(undefined), null);
 });
 
-const R2_PUT_URL = (query) => `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/images/01234567-89ab-cdef-0123-456789abcdef.jpg?${query}`;
+const R2_PUT_URL = (query) => `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/uploads/01234567-89ab-cdef-0123-456789abcdef.jpg?${query}`;
 const SIGNED_QUERY = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"
   + `&X-Amz-Credential=AKIDSYNTHETIC%2F20261130%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261130T010000Z&X-Amz-Expires=600`
   + `&X-Amz-Signature=${"b".repeat(64)}&X-Amz-SignedHeaders=host&x-id=PutObject`;
@@ -1180,6 +1182,9 @@ test("poster PUT diagnosis: R2 answers become fixed enums, never URL, key, crede
   assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY), now - 5 * 60_000).signatureAge, "FUTURE");
   const withChecksum = SIGNED_QUERY.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=content-type%3Bhost&x-amz-checksum-crc32=AAAAAA%3D%3D&x-amz-sdk-checksum-algorithm=CRC32");
   assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(withChecksum), now), { signedHeaders: "HOST_AND_CONTENT_TYPE", checksum: "PRESENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
+  // SEC-07: what the app signs now (size and type bound, still no checksum).
+  const sizeBound = SIGNED_QUERY.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost");
+  assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(sizeBound), now), { signedHeaders: "HOST_CONTENT_LENGTH_AND_TYPE", checksum: "ABSENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
   assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY.replace("%2Fauto%2F", "%2Fus-east-1%2F")), now).credentialScope, "OTHER");
   assert.equal(describeSignedPutUrl("not a url", now).signedHeaders, "INVALID_URL");
 

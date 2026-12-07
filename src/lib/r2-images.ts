@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 export const IMAGE_UPLOAD_EXPIRES_IN_SECONDS = 10 * 60;
@@ -89,9 +89,35 @@ export function isSupportedImageUpload(mimeType: string, sizeBytes: number): mim
     && sizeBytes <= MAX_IMAGE_UPLOAD_BYTES;
 }
 
-/** This key deliberately contains no vendor or client-controlled path segment. */
-export function createImageObjectKey(mimeType: ImageMimeType) {
-  return `images/${randomUUID()}.${extensionForMimeType[mimeType]}`;
+/**
+ * SEC-07: the browser only ever receives a signed PUT for a key under
+ * `uploads/`. The image people see lives under `images/` and is written by the
+ * server alone (a copy made at completion), so a signed URL that is still
+ * valid cannot overwrite a confirmed, referenced image. Both keys share one
+ * server-generated UUID and deliberately contain no vendor or client-controlled
+ * path segment.
+ */
+export const IMAGE_UPLOAD_KEY_PREFIX = "uploads/";
+export const IMAGE_PUBLISHED_KEY_PREFIX = "images/";
+
+const UPLOAD_KEY_PATTERN = /^uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(jpg|png|webp|gif|avif)$/;
+
+export function createImageObjectKeys(mimeType: ImageMimeType) {
+  const name = `${randomUUID()}.${extensionForMimeType[mimeType]}`;
+  return {
+    uploadKey: `${IMAGE_UPLOAD_KEY_PREFIX}${name}`,
+    publishedKey: `${IMAGE_PUBLISHED_KEY_PREFIX}${name}`,
+  };
+}
+
+/**
+ * The published key for a server-generated upload key, or null for anything
+ * else (a legacy `images/` key, or a value createImageObjectKeys did not
+ * produce). Never maps a key onto itself.
+ */
+export function publishedKeyForUploadKey(uploadKey: string) {
+  const match = UPLOAD_KEY_PATTERN.exec(uploadKey);
+  return match ? `${IMAGE_PUBLISHED_KEY_PREFIX}${match[1]}.${match[2]}` : null;
 }
 
 export function publicUrlForObject(config: R2ImageConfig, objectKey: string) {
@@ -113,18 +139,35 @@ function createR2Client(config: R2ImageConfig) {
   });
 }
 
+/**
+ * Signs one PUT of exactly `sizeBytes` bytes of `mimeType` to an upload key.
+ * Content-Length and Content-Type are both signed headers (the presigner
+ * leaves Content-Type unsigned unless asked), so R2 refuses a body of another
+ * size or type. The browser sets Content-Length from the File itself and sends
+ * the Content-Type the presign response names, so no extra CORS-allowed
+ * header is needed. No checksum is signed (#739): the browser cannot send one.
+ */
 export async function createImagePutPresignedUrl(input: {
   config: R2ImageConfig;
   objectKey: string;
   mimeType: ImageMimeType;
+  sizeBytes: number;
 }) {
+  if (publishedKeyForUploadKey(input.objectKey) === null) {
+    throw new Error("Only server-generated upload keys may be presigned.");
+  }
+  if (!isSupportedImageUpload(input.mimeType, input.sizeBytes)) {
+    throw new Error("Unsupported image upload.");
+  }
   const command = new PutObjectCommand({
     Bucket: input.config.bucket,
     Key: input.objectKey,
     ContentType: input.mimeType,
+    ContentLength: input.sizeBytes,
   });
   const uploadUrl = await getSignedUrl(createR2Client(input.config), command, {
     expiresIn: IMAGE_UPLOAD_EXPIRES_IN_SECONDS,
+    signableHeaders: new Set(["content-length", "content-type"]),
   });
   return { uploadUrl, expiresIn: IMAGE_UPLOAD_EXPIRES_IN_SECONDS };
 }
@@ -138,4 +181,29 @@ export async function headImageObject(config: R2ImageConfig, objectKey: string):
     contentLength: response.ContentLength,
     contentType: response.ContentType,
   };
+}
+
+/**
+ * Server-side copy from an upload key to its published key; the copy keeps
+ * the source's Content-Type. The published key is never presigned, so only
+ * this call writes it.
+ */
+export async function publishImageObject(config: R2ImageConfig, uploadKey: string) {
+  const publishedKey = publishedKeyForUploadKey(uploadKey);
+  if (!publishedKey) throw new Error("Only server-generated upload keys may be published.");
+  await createR2Client(config).send(new CopyObjectCommand({
+    Bucket: config.bucket,
+    Key: publishedKey,
+    CopySource: `${config.bucket}/${uploadKey}`,
+    MetadataDirective: "COPY",
+  }));
+  return publishedKey;
+}
+
+/** Deleting a missing key succeeds (S3 and R2 answer 204), so a retry is safe. */
+export async function deleteImageObject(config: R2ImageConfig, objectKey: string) {
+  await createR2Client(config).send(new DeleteObjectCommand({
+    Bucket: config.bucket,
+    Key: objectKey,
+  }));
 }

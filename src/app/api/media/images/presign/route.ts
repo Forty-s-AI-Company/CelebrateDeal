@@ -1,11 +1,12 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { z } from "zod";
 import { readJsonBody } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
+import { IMAGE_ASSET_STATUS, limitImagePresign, sweepStaleImageUploads } from "@/lib/image-upload-lifecycle";
 import { requireMerchantApiActor } from "@/lib/merchant-api-security";
 import {
   ALLOWED_IMAGE_MIME_TYPES,
-  createImageObjectKey,
+  createImageObjectKeys,
   createImagePutPresignedUrl,
   getR2ImageConfig,
   isSupportedImageUpload,
@@ -13,6 +14,9 @@ import {
 } from "@/lib/r2-images";
 
 export const runtime = "nodejs";
+// The stale-upload sweep runs in after() within this limit (at most 5 rows,
+// two R2 deletes each); same literal as the other after() entries.
+export const maxDuration = 60;
 
 const requestSchema = z.object({
   fileName: z.string().trim().min(1).max(255).refine((value) => !/[\u0000-\u001f]/.test(value)),
@@ -23,6 +27,11 @@ const requestSchema = z.object({
 export async function POST(request: Request) {
   const authorization = await requireMerchantApiActor(request);
   if (authorization.response) return authorization.response;
+  const { vendorId } = authorization.actor;
+
+  // Counted before the body is read, so malformed requests use up the limit too.
+  const limited = await limitImagePresign(authorization.actor);
+  if (limited) return limited;
 
   const parsed = requestSchema.safeParse(await readJsonBody(request, 8 * 1024));
   if (!parsed.success || !isSupportedImageUpload(parsed.data.mimeType, parsed.data.sizeBytes)) {
@@ -32,33 +41,40 @@ export async function POST(request: Request) {
   const config = getR2ImageConfig();
   if (!config) return error("MEDIA_STORAGE_UNAVAILABLE", 503);
 
-  const objectKey = createImageObjectKey(parsed.data.mimeType);
-  const publicUrl = publicUrlForObject(config, objectKey);
+  // The browser is signed for the upload key only; the public URL names the
+  // published key, which only completion writes (server-side copy).
+  const { uploadKey, publishedKey } = createImageObjectKeys(parsed.data.mimeType);
+  const publicUrl = publicUrlForObject(config, publishedKey);
 
   try {
-    const asset = await getDb().imageAsset.create({
+    const db = getDb();
+    const asset = await db.imageAsset.create({
       data: {
-        vendorId: authorization.actor.vendorId,
-        objectKey,
+        vendorId,
+        objectKey: uploadKey,
         originalFilename: parsed.data.fileName,
         mimeType: parsed.data.mimeType,
         sizeBytes: parsed.data.sizeBytes,
         publicUrl,
-        status: "pending",
+        status: IMAGE_ASSET_STATUS.pending,
       },
       select: { id: true },
     });
     const signed = await createImagePutPresignedUrl({
       config,
-      objectKey,
+      objectKey: uploadKey,
       mimeType: parsed.data.mimeType,
+      sizeBytes: parsed.data.sizeBytes,
     });
+    // This vendor's abandoned uploads are cleaned up here instead of on a schedule.
+    after(() => sweepStaleImageUploads({ db, config, vendorId }));
 
     return NextResponse.json({
       assetId: asset.id,
       uploadUrl: signed.uploadUrl,
       publicUrl,
       method: "PUT",
+      // The browser adds Content-Length from the file; both are signed.
       headers: { "content-type": parsed.data.mimeType },
       expiresIn: signed.expiresIn,
     });
