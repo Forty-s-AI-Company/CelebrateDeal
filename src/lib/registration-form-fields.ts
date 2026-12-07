@@ -1,7 +1,21 @@
 import { z } from "zod";
 
 export const REGISTRATION_FORM_FIELD_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content"]);
+/**
+ * A7-02 (SEC-09): a text field people never see (RegistrationHoneypotField).
+ * Scripts that fill every input fill it; a submission carrying a value is
+ * answered as a success but nothing is stored or sent. The leading `__`
+ * cannot collide with a form field key (those start with a letter), and the
+ * name avoids words browser autofill or password managers recognise.
+ */
+export const REGISTRATION_HONEYPOT_FIELD = "__registration_note";
+export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content", REGISTRATION_HONEYPOT_FIELD]);
+
+/** The honeypot for a JSON submission; empty (no key) when the field was left alone. */
+export function registrationHoneypotPayload(formData: FormData): Record<string, string> {
+  const value = formData.get(REGISTRATION_HONEYPOT_FIELD);
+  return typeof value === "string" && value ? { [REGISTRATION_HONEYPOT_FIELD]: value.slice(0, 2_000) } : {};
+}
 
 const RegistrationFormField = z.object({
   key: z.string().regex(REGISTRATION_FORM_FIELD_KEY),

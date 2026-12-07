@@ -20,6 +20,8 @@ import {
   parseRegistrationFormFields,
   REGISTRATION_FORM_FIELD_KEY,
   REGISTRATION_FORM_RESERVED_FIELDS,
+  REGISTRATION_HONEYPOT_FIELD,
+  type RegistrationFormFieldSpec,
 } from "@/lib/registration-form-fields";
 import { normalizeBlacklistIdentifier } from "@/lib/blacklist-identifiers";
 import { normalizeRegistrationUtm, REGISTRATION_UTM_NATIVE_FIELDS, type RegistrationUtm } from "@/lib/registration-utm";
@@ -79,6 +81,8 @@ const SubmissionPayload = z.object({
   redirectTo: z.string().max(2_048).optional(),
   /** 訪客自報、不可信；只經 normalizeRegistrationUtm 白名單清理後保存，格式不符時丟棄而不拒絕報名。 */
   utm: z.unknown().optional(),
+  /** A7-02: the off-screen honeypot (RegistrationHoneypotField); people leave it empty. */
+  [REGISTRATION_HONEYPOT_FIELD]: z.string().max(2_000).optional(),
 });
 
 function stableSubmissionId(formId: string, liveId: string | null, email: string) {
@@ -675,7 +679,13 @@ async function enqueueSubmissionVerificationSafely({
     // after this response instead of waiting for the email job. A duplicate
     // still-queued row is dispatched at most once by the shared claim.
     scheduleImmediateEmailDispatch([deliveryIdForStatuses(delivery, ["queued", "duplicate"])]);
-    return delivery.status !== "suppressed";
+    // A7-02 (SEC-09): an e-mail the per-mailbox cap held back
+    // (`recipient_limited`, recorded on its delivery row) counts as handled:
+    // the registration succeeds and the response is the same, so it never
+    // tells a stranger how many e-mails an address has been sent. Any other
+    // suppression keeps the 503 retry contract.
+    const status: string = delivery.status;
+    return status !== "suppressed";
   } catch (error) {
     try {
       captureOperationalError(error, {
@@ -694,6 +704,31 @@ async function enqueueSubmissionVerificationSafely({
 function availablePublicForm<T extends { isActive: boolean; vendor: VendorSuspensionState }>(form: T | null): T | null {
   if (!form || !form.isActive || isVendorSuspended(form.vendor)) return null;
   return form;
+}
+
+/**
+ * The normalized answers, or the response to send instead: a 400 for answers
+ * the form does not accept, or the honeypot's answer (A7-02, SEC-09). Only a
+ * script fills the off-screen honeypot; it gets the ordinary success answer
+ * (same status, body and redirect) so it cannot tell it was caught, but
+ * nothing is stored, e-mailed or dispatched. Runs after the checks every
+ * submission gets and before the first write.
+ */
+function validatedAnswersOrResponse(input: {
+  request: Request;
+  specs: RegistrationFormFieldSpec[];
+  submission: z.infer<typeof SubmissionPayload>;
+  liveId: string | null;
+  email: string;
+  isNativeFormPost: boolean;
+}): { data: Record<string, string> } | { response: NextResponse } {
+  const answers = validateRegistrationFormAnswers(input.specs, input.submission.payload);
+  if (!answers.success) return { response: NextResponse.json({ error: "Invalid form answers" }, { status: 400 }) };
+  if (input.submission[REGISTRATION_HONEYPOT_FIELD]?.trim()) {
+    const decoyId = stableSubmissionId(input.submission.formId, input.liveId, input.email);
+    return { response: submissionResponse(input.request, input.submission.redirectTo, input.isNativeFormPost, decoyId) };
+  }
+  return { data: answers.data };
 }
 
 const NATIVE_FORM_CONTENT_TYPE = /application\/x-www-form-urlencoded|multipart\/form-data/i;
@@ -756,10 +791,8 @@ async function processSubmission(request: Request, native?: { formData: FormData
   if (!fieldSpecs.success) {
     return NextResponse.json({ error: "Form configuration unavailable" }, { status: 503 });
   }
-  const normalizedFieldAnswers = validateRegistrationFormAnswers(fieldSpecs.data, parsed.data.payload);
-  if (!normalizedFieldAnswers.success) {
-    return NextResponse.json({ error: "Invalid form answers" }, { status: 400 });
-  }
+  const normalizedFieldAnswers = validatedAnswersOrResponse({ request, specs: fieldSpecs.data, submission: parsed.data, liveId: submittedLiveId, email, isNativeFormPost });
+  if ("response" in normalizedFieldAnswers) return normalizedFieldAnswers.response;
 
   const missingLiveResponse = await missingLiveSelectionResponse({ submittedLiveId, formId: form.id, vendorId: form.vendorId, hideExpiredSessions: form.hideExpiredSessions });
   if (missingLiveResponse) return missingLiveResponse;
@@ -997,6 +1030,7 @@ function nativeFormPayload(formData: FormData | null) {
     liveSessionId: nativeOptionalText(formData, "liveSessionId"),
     payload,
     utm: nativeUtm,
+    [REGISTRATION_HONEYPOT_FIELD]: nativeOptionalText(formData, REGISTRATION_HONEYPOT_FIELD) ?? undefined,
     referralCode: typeof referralCode === "string" && referralCode ? referralCode : null,
     shareCode: typeof shareCode === "string" && shareCode ? shareCode : null,
     redirectTo: typeof redirectTo === "string" && redirectTo.startsWith("/") ? redirectTo : undefined,

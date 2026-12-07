@@ -7,6 +7,7 @@ import { sendTransactionalEmail, TransactionalEmailError } from "@/lib/email";
 import { richTextToEmailHtml, richTextToPlainText } from "@/lib/rich-text";
 import {
   createEmailUnsubscribeUrl,
+  createPlatformRecipientHash,
   protectEmailDeliveryPayload,
   revealEmailDeliveryPayload,
   type VendorEmailBrandSource,
@@ -82,6 +83,9 @@ import {
   emailDailyLimitPolicy,
   emailDeliveryBatchLimit,
   parseDailyLimitReleasedCode,
+  REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT,
+  REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT,
+  REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
   taipeiDayWindow,
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
@@ -1096,9 +1100,15 @@ const SYSTEM_NOTICE_GREETING = "您好";
  * Queues one platform-owned ownership verification email. The raw token only
  * exists inside the encrypted delivery envelope and is never stored in a
  * searchable database column or monitoring context.
+ *
+ * A7-02 (SEC-09): over the per-mailbox cap the row is still written, as
+ * `suppressed` / REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE (the merchant's
+ * delivery log shows why), and the result is `recipient_limited`; the caller
+ * answers the registration exactly as if the e-mail had been queued.
  */
 export async function ensureFormSubmissionVerificationDelivery(
   input: FormSubmissionVerificationDeliveryInput,
+  now = new Date(),
 ) {
   const db = getDb();
   const deliveryId = stableVerificationDeliveryId(input);
@@ -1124,29 +1134,65 @@ export async function ensureFormSubmissionVerificationDelivery(
   });
   // 使用者主動要求的驗證信不受行銷退訂影響；寄送時仍檢查期限與版本。
   const idempotencyKey = `form-submission-verification/${deliveryId}`;
+  // A7-02 (SEC-09): one cap per mailbox across every vendor (see
+  // REGISTRATION_VERIFICATION_RECIPIENT_*); the address is never stored in clear.
+  const platformRecipientHash = createPlatformRecipientHash(input.recipientEmail);
 
   try {
-    const delivery = await db.emailDelivery.create({
-      data: {
-        id: deliveryId,
-        vendorId: input.vendorId,
-        sourceTemplateId: "system_form_submission_verification_v1",
-        sourceLiveId: input.liveId,
-        sourceFormSubmissionId: input.formSubmissionId,
-        trigger: "form_submission_verification",
-        ...protectedPayload,
-        idempotencyKey,
-        status: "queued",
-        maxAttempts: MAX_ATTEMPTS,
-        nextAttemptAt: new Date(),
-        lastErrorCode: null,
-      },
-      select: { id: true, status: true },
+    return await db.$transaction(async (tx) => {
+      // Serializes this mailbox only, so two concurrent registrations cannot
+      // both take its last slot. One delivery id always belongs to one
+      // mailbox, so a concurrent duplicate of this delivery waits here too.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${VERIFICATION_RECIPIENT_LOCK_NAMESPACE + platformRecipientHash}, 0))`;
+      const existing = await tx.emailDelivery.findUnique({
+        where: { id: deliveryId },
+        select: { id: true, vendorId: true, status: true, lastErrorCode: true },
+      });
+      if (existing) {
+        // The cap held this e-mail back earlier: the registrant submitting
+        // again sends it, once the mailbox is under the cap.
+        if (
+          existing.vendorId === input.vendorId
+          && existing.status === "suppressed"
+          && existing.lastErrorCode === REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE
+          && !await verificationRecipientCapReached(tx, platformRecipientHash, now)
+        ) {
+          const released = await tx.emailDelivery.updateMany({
+            where: { id: deliveryId, vendorId: input.vendorId, status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE },
+            // createdAt moves to now: the cap counts rows by it, and this
+            // e-mail is queued now (its old time would let it escape the count).
+            data: { status: "queued", nextAttemptAt: now, lastErrorCode: null, platformRecipientHash, createdAt: now },
+          });
+          if (released.count === 1) return { status: "queued" as const, deliveryId };
+        }
+        return { status: "duplicate" as const, deliveryId: existing.id, deliveryStatus: existing.status };
+      }
+      const capped = await verificationRecipientCapReached(tx, platformRecipientHash, now);
+      const delivery = await tx.emailDelivery.create({
+        data: {
+          id: deliveryId,
+          vendorId: input.vendorId,
+          sourceTemplateId: "system_form_submission_verification_v1",
+          sourceLiveId: input.liveId,
+          sourceFormSubmissionId: input.formSubmissionId,
+          trigger: "form_submission_verification",
+          ...protectedPayload,
+          idempotencyKey,
+          status: capped ? "suppressed" : "queued",
+          maxAttempts: MAX_ATTEMPTS,
+          nextAttemptAt: capped ? null : now,
+          lastErrorCode: capped ? REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE : null,
+          // Only e-mails actually queued carry the hash, so the cap reads at
+          // most the daily limit of rows per mailbox, however many held-back
+          // attempts someone makes.
+          platformRecipientHash: capped ? null : platformRecipientHash,
+          // The same clock as the cap.
+          createdAt: now,
+        },
+        select: { id: true },
+      });
+      return { status: capped ? "recipient_limited" as const : "queued" as const, deliveryId: delivery.id };
     });
-    return {
-      status: delivery.status === "suppressed" ? "suppressed" as const : "queued" as const,
-      deliveryId: delivery.id,
-    };
   } catch (error) {
     if (!isUniqueConflict(error)) throw error;
     const existing = await db.emailDelivery.findUnique({
@@ -1156,6 +1202,32 @@ export async function ensureFormSubmissionVerificationDelivery(
     if (!existing) throw error;
     return { status: "duplicate" as const, deliveryId: existing.id, deliveryStatus: existing.status };
   }
+}
+
+const VERIFICATION_RECIPIENT_LOCK_NAMESPACE = "registration-verification-recipient:";
+const HOUR_MS = 60 * 60_000;
+
+/**
+ * Whether this mailbox was already sent REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT
+ * verification e-mails in the last hour, or the daily limit in the last 24
+ * hours, under any vendor. Reads at most the daily limit of rows through the
+ * partial index "EmailDelivery_platformRecipientHash_createdAt_idx" (only
+ * queued verification e-mails carry the hash).
+ */
+async function verificationRecipientCapReached(
+  tx: Pick<Prisma.TransactionClient, "emailDelivery">,
+  platformRecipientHash: string,
+  now: Date,
+) {
+  const recent = await tx.emailDelivery.findMany({
+    where: { platformRecipientHash, createdAt: { gt: new Date(now.getTime() - 24 * HOUR_MS) } },
+    orderBy: { createdAt: "desc" },
+    take: REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT,
+    select: { createdAt: true },
+  });
+  if (recent.length >= REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT) return true;
+  const hourAgo = now.getTime() - HOUR_MS;
+  return recent.filter((row) => row.createdAt.getTime() > hourAgo).length >= REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT;
 }
 
 export type FixedSessionCancelledDeliveryInput = {

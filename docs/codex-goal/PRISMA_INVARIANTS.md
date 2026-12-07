@@ -1181,3 +1181,20 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 部署順序：migration 先於程式。舊程式不讀這個索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54387）從空庫 forward-apply 全部 migration，索引 `indisvalid = true`。測試：`src/lib/email-delivery-provider-message-index-contract.test.ts`（檔案只有這一句、`schema.prisma` 有對應的非 unique `@@index`）、`src/lib/email-delivery.db.test.ts`（webhook 事件以 id 找寄送紀錄）。
 - 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+
+## 2026-12-08 `EmailDelivery.platformRecipientHash`：報名驗證信的每信箱上限（A7-02，SEC-09）
+
+公開報名表任何人都能填任何 Email。原本只有每 IP 每分鐘 10 次與「同表單＋場次＋Email 只寄一封」，沒有跨表單、跨商家的收件者上限，可以拿別人的信箱在很多表單／商家報名，讓平台對同一個信箱大量寄驗證信。既有的 `recipientHash` 綁商家（HMAC 含 `vendorId`），`FormSubmission.email` 也沒有跨商家的一般索引，所以新增一個全平台一致的雜湊欄位與部分索引，不新增資料表。
+
+- `20261208120000_email_delivery_platform_recipient_hash`：forward-only、純新增，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。交易層級 `lock_timeout = 5s`；只有 `ALTER TABLE "EmailDelivery" ADD COLUMN "platformRecipientHash" TEXT`（nullable、無 default，只改 catalog、不重寫表；ACCESS EXCLUSIVE 只持有一瞬間）。
+- `20261208120100_email_delivery_platform_recipient_hash_idx`：只有一句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS "EmailDelivery_platformRecipientHash_createdAt_idx" ON "EmailDelivery" ("platformRecipientHash", "createdAt") WHERE "platformRecipientHash" IS NOT NULL`（沒有 DO block、沒有 set_config），寫法比照 `20261206120000`。建失敗或被取消會留下 INVALID 索引，重試前先 `DROP INDEX CONCURRENTLY IF EXISTS "EmailDelivery_platformRecipientHash_createdAt_idx";` 再 `migrate resolve --rolled-back`（runbook §5.2 第 3 步）。
+- 部分索引 Prisma 6 無法表達：`schema.prisma` 只加欄位與註解；索引列在 `scripts/prisma-drift-allowlist.json` 的 `notComparedByPrismaDiff.partialIndexes`（`scripts/prisma-drift-check.test.mjs` 同步），完整定義由 `src/lib/prisma-unmanaged-indexes.db.test.ts` 斷言。
+- 欄位內容：`createPlatformRecipientHash`（`src/lib/email-delivery-pii.ts`）＝ HMAC-SHA256（衍生金鑰用途 `email-delivery-platform-recipient-hash-v1`，和綁商家的 `recipientHash` 用不同金鑰，兩者無法互相對應）over 信箱鍵 `recipientMailboxKey`：小寫、去頭尾空白、去掉 `+tag`（所有網域），Gmail／googlemail 另去掉點並統一成 `gmail.com`。只用來算上限，不作為任何查詢或身分依據。金鑰輪替只會讓計數歸零（窗口最長 24 小時）。
+- 只有「真的排入寄送」的報名驗證信（`trigger = form_submission_verification`、`status = queued`）會寫這個欄位；其他信與被上限擋下的列都是 NULL，所以部分索引每個信箱每 24 小時最多只有上限數量的列，攻擊者再怎麼送也不會讓這個查詢變慢。
+- 上限（`src/lib/email-delivery-limits.ts`）：同一信箱跨所有商家、表單，滾動 1 小時 5 封、滾動 24 小時 20 封。`ensureFormSubmissionVerificationDelivery` 在交易內先取 `pg_advisory_xact_lock(hashtextextended('registration-verification-recipient:' || hash, 0))`（只序列化同一信箱），再以 `WHERE "platformRecipientHash" = $1 AND "createdAt" > now-24h ORDER BY "createdAt" DESC LIMIT 20` 讀最多 20 列（走上述部分索引，有 EXPLAIN 測試），然後寫入。
+- 超過上限：照樣建立寄送紀錄，但 `status = suppressed`、`lastErrorCode = recipient_verification_limit`、`nextAttemptAt = NULL`、`platformRecipientHash = NULL`；函式回 `recipient_limited`，報名照常成功、回應與一般成功相同。商家寄信紀錄以 `src/lib/email-delivery-error-reasons.ts` 的中文說明顯示原因。`suppressed` 不會被派送，也不能手動重排。
+- 同一筆報名（同一驗證版本）之後再送出一次、而信箱已低於上限時：同一列以 `updateMany`（條件 `id`、`vendorId`、`status = suppressed`、`lastErrorCode = recipient_verification_limit`）改回 `queued`，並把 `createdAt` 設為現在、補上 `platformRecipientHash`——上限以 `createdAt` 計數，沿用舊時間會讓補寄的信逃過計數。
+- 不改既有列、constraint 或 RLS。部署順序：migration 必須先於程式（新程式會寫入這個欄位，欄位不存在時驗證信排入失敗、報名回 503）。回滾程式不需回滾 migration：舊程式不讀這個欄位與索引。
+- 測試：`src/lib/email-delivery-verification-recipient-cap.db.test.ts`（跨商家與不同寫法的同一信箱、Gmail 點與 googlemail、24 小時上限、被擋的信低於上限後補寄並以補寄時間計數、12 個並行請求只排入 5 封、被擋的列不會派送、EXPLAIN 走部分索引）、`src/app/api/form-submissions/registration-abuse.db.test.ts`（經路由：超過上限報名照常成功且回應相同；蜜罐在 JSON／原生表單都回成功但不寫入、不寄信；UTM 照常保存）、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`src/lib/email-delivery-pii.test.ts`。
+- 目前 174 models、180 forward migrations（含本次兩條）；既有 SQL／checksum 不變。

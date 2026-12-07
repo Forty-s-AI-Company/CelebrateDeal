@@ -16,6 +16,7 @@ const KNOWN_CODES = [
   "internal",
   "stale_delivery_lease",
   "recipient_suppressed",
+  "recipient_verification_limit",
   "recipient_blacklisted",
   "config_superseded",
   "config_not_deliverable",
@@ -104,6 +105,8 @@ describe("describeEmailDeliveryError", () => {
       "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
       // WO-D4: the provider webhook writes these through constants.
       "provider_delivery_delayed", "provider_bounced_temporary", "provider_bounced_permanent", "provider_complained",
+      // A7-02: the per-mailbox cap on registration verification e-mails.
+      "recipient_verification_limit",
     ];
     for (const code of [...written, ...viaVariables]) {
       expect(EMAIL_DELIVERY_DESCRIBED_CODES, code).toContain(code);

@@ -68,6 +68,23 @@ export const EMAIL_DAILY_LIMIT_MARKETING_SHARE = 0.8;
 export const EMAIL_DAILY_LIMIT_DEFERRED_CODE = "daily_limit_deferred";
 /** Final `lastErrorCode` (status `suppressed`) of a reminder not sent because the limit was reached. */
 export const EMAIL_DAILY_LIMIT_SKIPPED_CODE = "daily_limit_skipped";
+
+/**
+ * A7-02 (SEC-09): registration verification e-mails one mailbox may be sent
+ * across every vendor and form, in a rolling hour and a rolling 24 hours.
+ * Anyone can type any address into a public form, so without a cap the
+ * platform could be used to flood someone's inbox. A real person registers
+ * for a handful of events at a time, and a repeated submission of the same
+ * registration never sends a second e-mail, so 5 and 20 leave ample room.
+ */
+export const REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT = 5;
+export const REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT = 20;
+/**
+ * Final `lastErrorCode` (status `suppressed`) of a verification e-mail the cap
+ * held back. The registration itself succeeds; submitting it again once the
+ * mailbox is under the cap sends this same e-mail.
+ */
+export const REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE = "recipient_verification_limit";
 /** dispatchEmailDelivery results (also allowed job response statuses). */
 export const EMAIL_DAILY_LIMIT_DEFERRED_STATUS = "deferred_daily_limit" as const;
 export const EMAIL_DAILY_LIMIT_SKIPPED_STATUS = "skipped_daily_limit" as const;
