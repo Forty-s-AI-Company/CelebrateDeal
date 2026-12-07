@@ -23,9 +23,16 @@ import { publishSalesProjectAction } from "@/app/actions/sales-workspace-actions
 import { createFunnelFlow } from "@/lib/funnel-flow";
 import { createFunnelStepPages } from "@/lib/funnel-step-pages";
 import { applyFunnelTemplateChange } from "@/lib/funnel-template-transaction";
-import type { PageDocument } from "@/lib/funnel-page-document";
+import { createEmptyPageDocument, type PageDocument } from "@/lib/funnel-page-document";
 import { publishLandingPage, unpublishLandingPage } from "@/lib/landing-page-service";
-import { recordLivePublicationSafely, recordVendorFirstPublished, recordVendorOnboardingCompleted } from "@/lib/vendor-activation-milestones";
+import {
+  ACTIVATION_MILESTONES_MIGRATION,
+  loadActivationTrackingSince,
+  loadVendorActivationSummary,
+  recordLivePublicationSafely,
+  recordVendorFirstPublished,
+  recordVendorOnboardingCompleted,
+} from "@/lib/vendor-activation-milestones";
 
 const db = getDb();
 const vendorIds: string[] = [];
@@ -152,6 +159,39 @@ describe("independent audience page publish (PostgreSQL)", () => {
   });
 });
 
+describe("project page publish (PostgreSQL)", () => {
+  async function publishProjectPage(tenant: Tenant) {
+    actAs(tenant);
+    const page = await db.landingPage.create({ data: {
+      vendorId: tenant.vendorId, projectId: tenant.projectId, name: "合成專案頁", slug: `a708-page-${randomUUID()}`,
+      draftContent: createEmptyPageDocument("a708-page", "合成專案頁") as unknown as Prisma.InputJsonValue,
+    } });
+    await publishLandingPage(page.id, page.revision);
+    return db.landingPage.findUniqueOrThrow({ where: { id: page.id }, select: { status: true, publishedAt: true } });
+  }
+
+  it("does not count a page of a draft project: it is not public until the project is", async () => {
+    const tenant = await createTenant("page-draft-project");
+    const other = await createTenant("page-draft-other");
+    await expect(publishProjectPage(tenant)).resolves.toMatchObject({ status: "published" });
+    await expect(milestones(tenant.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
+    await expect(milestones(other.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
+  });
+
+  it("records the page's publish time when its project is already published, once", async () => {
+    const tenant = await createTenant("page-published-project");
+    const other = await createTenant("page-published-other");
+    await db.salesProject.update({ where: { id: tenant.projectId }, data: { status: "published", publishedAt: new Date("2026-10-01T00:00:00.000Z") } });
+    const first = await publishProjectPage(tenant);
+    expect(first.publishedAt).toBeInstanceOf(Date);
+    await expect(milestones(tenant.vendorId)).resolves.toMatchObject({ firstPublishedAt: first.publishedAt });
+
+    await publishProjectPage(tenant);
+    await expect(milestones(tenant.vendorId)).resolves.toMatchObject({ firstPublishedAt: first.publishedAt });
+    await expect(milestones(other.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
+  });
+});
+
 describe("live publication (PostgreSQL)", () => {
   it("records a scheduled live without a project, and only for the live's own vendor", async () => {
     const a = await createTenant("live-a");
@@ -159,12 +199,12 @@ describe("live publication (PostgreSQL)", () => {
     const live = await addLive(a, { status: "scheduled", projectId: null });
     const at = new Date("2026-12-01T00:00:00.000Z");
     // Vendor B handing over vendor A's live id finds nothing and writes nothing.
-    await expect(recordLivePublicationSafely(db, { vendorId: b.vendorId, liveId: live.id, at })).resolves.toBe(false);
+    await expect(recordLivePublicationSafely(db, { vendorId: b.vendorId, liveId: live.id, previousLive: null, requestedStatus: "scheduled", at })).resolves.toBe(false);
     await expect(milestones(b.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
     await expect(milestones(a.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
-    await expect(recordLivePublicationSafely(db, { vendorId: a.vendorId, liveId: live.id, at })).resolves.toBe(true);
+    await expect(recordLivePublicationSafely(db, { vendorId: a.vendorId, liveId: live.id, previousLive: null, requestedStatus: "scheduled", at })).resolves.toBe(true);
     await expect(milestones(a.vendorId)).resolves.toMatchObject({ firstPublishedAt: at });
-    await expect(recordLivePublicationSafely(db, { vendorId: a.vendorId, liveId: live.id, at: new Date() })).resolves.toBe(false);
+    await expect(recordLivePublicationSafely(db, { vendorId: a.vendorId, liveId: live.id, previousLive: null, requestedStatus: "scheduled", at: new Date() })).resolves.toBe(false);
     await expect(milestones(a.vendorId)).resolves.toMatchObject({ firstPublishedAt: at });
   });
 
@@ -172,8 +212,8 @@ describe("live publication (PostgreSQL)", () => {
     const tenant = await createTenant("live-gated");
     const draft = await addLive(tenant, { status: "draft", projectId: null });
     const gated = await addLive(tenant, { status: "scheduled" });
-    await expect(recordLivePublicationSafely(db, { vendorId: tenant.vendorId, liveId: draft.id, at: new Date() })).resolves.toBe(false);
-    await expect(recordLivePublicationSafely(db, { vendorId: tenant.vendorId, liveId: gated.id, at: new Date() })).resolves.toBe(false);
+    await expect(recordLivePublicationSafely(db, { vendorId: tenant.vendorId, liveId: draft.id, previousLive: null, requestedStatus: "scheduled", at: new Date() })).resolves.toBe(false);
+    await expect(recordLivePublicationSafely(db, { vendorId: tenant.vendorId, liveId: gated.id, previousLive: null, requestedStatus: "scheduled", at: new Date() })).resolves.toBe(false);
     await expect(milestones(tenant.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
   });
 });
@@ -214,10 +254,58 @@ describe("migration backfill", () => {
     await db.salesProject.update({ where: { id: kept.projectId }, data: { status: "published", publishedAt: t1 } });
     await db.vendor.update({ where: { id: kept.vendorId }, data: { firstPublishedAt: t2 } });
 
-    await db.$executeRawUnsafe(backfill);
+    // The backfill updates every vendor of the shared test database, so it runs
+    // in a transaction that is always rolled back: only this test's own three
+    // vendors are read, and nothing else in the database is left changed.
+    const rolledBack = new Error("a708-backfill-rollback");
+    const seen: Record<string, unknown> = {};
+    await expect(db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(backfill);
+      const own = await tx.vendor.findMany({
+        where: { id: { in: [earliest.vendorId, kept.vendorId, none.vendorId] } },
+        select: { id: true, firstPublishedAt: true, onboardingCompletedAt: true },
+      });
+      for (const row of own) seen[row.id] = { firstPublishedAt: row.firstPublishedAt, onboardingCompletedAt: row.onboardingCompletedAt };
+      throw rolledBack;
+    })).rejects.toBe(rolledBack);
 
-    await expect(milestones(earliest.vendorId)).resolves.toEqual({ firstPublishedAt: t1, onboardingCompletedAt: null });
-    await expect(milestones(kept.vendorId)).resolves.toEqual({ firstPublishedAt: t2, onboardingCompletedAt: null });
-    await expect(milestones(none.vendorId)).resolves.toEqual({ firstPublishedAt: null, onboardingCompletedAt: null });
+    expect(seen[earliest.vendorId]).toEqual({ firstPublishedAt: t1, onboardingCompletedAt: null });
+    expect(seen[kept.vendorId]).toEqual({ firstPublishedAt: t2, onboardingCompletedAt: null });
+    expect(seen[none.vendorId]).toEqual({ firstPublishedAt: null, onboardingCompletedAt: null });
+    // Rolled back: the earliest vendor is back to no value.
+    await expect(milestones(earliest.vendorId)).resolves.toMatchObject({ firstPublishedAt: null });
+  });
+});
+
+describe("activation summary over every vendor (PostgreSQL)", () => {
+  it("counts and takes medians only for vendors registered from the tracking start", async () => {
+    // A far-future tracking start isolates this test's vendors from any other
+    // vendor in the shared database; every other vendor is "untracked".
+    const since = new Date("2099-01-01T00:00:00.000Z");
+    const hour = 60 * 60 * 1000;
+    const tenants = await Promise.all(["sum-a", "sum-b", "sum-c"].map((label) => createTenant(label)));
+    const signup = (offsetHours: number) => new Date(since.getTime() + offsetHours * hour);
+    await db.vendor.update({ where: { id: tenants[0]!.vendorId }, data: { createdAt: signup(0), firstPublishedAt: signup(2), onboardingCompletedAt: signup(1) } });
+    await db.vendor.update({ where: { id: tenants[1]!.vendorId }, data: { createdAt: signup(0), firstPublishedAt: signup(6) } });
+    await db.vendor.update({ where: { id: tenants[2]!.vendorId }, data: { createdAt: signup(0) } });
+
+    const summary = await loadVendorActivationSummary(db, since);
+    expect(summary).toEqual({
+      since,
+      trackedTotal: 3,
+      untrackedTotal: expect.any(Number),
+      publishedCount: 2,
+      medianToFirstPublishMs: 4 * hour,
+      onboardingCompletedCount: 1,
+      medianToOnboardingCompletedMs: hour,
+    });
+    // At least the vendors created by the other tests in this file are older.
+    expect(summary.untrackedTotal).toBeGreaterThanOrEqual(1);
+  });
+
+  it("reads the tracking start from this environment's applied migration", async () => {
+    const [row] = await db.$queryRaw<Array<{ finished_at: Date }>>`SELECT finished_at FROM "_prisma_migrations" WHERE migration_name = ${ACTIVATION_MILESTONES_MIGRATION}`;
+    expect(row?.finished_at).toBeInstanceOf(Date);
+    await expect(loadActivationTrackingSince(db)).resolves.toEqual(row!.finished_at);
   });
 });
