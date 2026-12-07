@@ -91,7 +91,7 @@ export async function GET(request: Request) {
   const identity = liveViewerPassRateLimitIdentity(request, {
     vendorId: searchParams?.get("vendorId") ?? null,
     liveId: searchParams?.get("liveId") ?? null,
-    admissionToken: liveViewerTokenFromRequest(request),
+    admissionToken: liveViewerTokenFromRequest(request, searchParams?.get("liveId") ?? ""),
   }) ?? clientIp;
   const limited = await checkRateLimit(request, "live-updates-read", LIVE_UPDATES_READ_LIMIT, 60_000, { clientIp: identity });
   if (limited) return noStore(limited);
@@ -107,8 +107,8 @@ export async function GET(request: Request) {
     const admission = await resolveViewerAdmissionContext(db, {
       vendorId: query.vendorId,
       liveId: query.liveId,
-      admissionToken: liveViewerTokenFromRequest(request),
-    }, liveViewerPassFromRequest(request));
+      admissionToken: liveViewerTokenFromRequest(request, query.liveId),
+    }, liveViewerPassFromRequest(request, query.liveId));
     const [chat, interactions] = await Promise.all([
       query.chat
         ? listViewerChatUpdates(db, {

@@ -18,7 +18,7 @@ export async function GET(request: Request) {
   if ([...query.keys()].some(key => query.getAll(key).length !== 1)) return json({ error: "Invalid broadcast scope" }, 400);
   const parsed = LivePurchaseBroadcastQuery.safeParse(Object.fromEntries(query));
   if (!parsed.success) return json({ error: "Invalid broadcast scope" }, 400);
-  const token = liveViewerTokenFromRequest(request);
+  const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
   if (!token) return json({ error: "Viewer admission required" }, 401);
   const trustedIp = getRequestClientIp(request, liveChatIpTrustConfig());
   const limited = await checkRateLimit(request, "live-purchase-broadcasts", 120, 60_000, { clientIp: trustedIp });

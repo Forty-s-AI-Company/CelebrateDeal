@@ -5,8 +5,8 @@ import * as dbModule from "@/lib/db";
 import { consumeCheckoutVoucherClaim, VoucherClaimConflictError } from "@/lib/checkout-voucher-claim";
 import { resolveEligibleVoucherClaim, LiveVoucherAlreadyUsedError } from "@/lib/live-interaction";
 import { createFormSubmissionVerificationToken } from "@/lib/form-submission-verification";
-import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
+import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 // 只驗證註冊身分與資料庫狀態，不排程或寄送郵件。
@@ -247,5 +247,78 @@ describe("advanced interactions isolated PostgreSQL", () => {
     await db.liveInteractionRun.update({ where: { id: run.id }, data: { status: "active", startsAt: new Date(Date.now() + 30000) } });
     expect((await respond(tokens[0]!)).status).toBe(409);
     expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(0);
+  });
+});
+
+describe("lucky draw entry identity (A7-06)", () => {
+  async function drawFixture(eligibility: "slogan" | "all_viewers") {
+    const { db, run } = await fixture();
+    await db.liveInteractionRun.update({ where: { id: run.id }, data: { eventType: "lucky_draw", configuration: { kind: "lucky_draw", durationSec: 60, eligibility, slogan: "entry" } } });
+    const newViewer = async () => {
+      const token = randomBytes(32).toString("base64url");
+      await db.liveViewerSession.create({ data: { vendorId: run.vendorId, liveId: run.liveId, tokenHash: hashLiveViewerToken(token), lastSeenAt: new Date(), expiresAt: new Date(Date.now() + 60000) } });
+      return token;
+    };
+    const enter = (token: string, extra: { ip?: string; userAgent?: string; registration?: string } = {}) => POST(new Request("https://app.example.test/api/live-interactions", {
+      method: "POST",
+      headers: {
+        origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web",
+        "x-forwarded-for": extra.ip ?? "203.0.113.10", "user-agent": extra.userAgent ?? "Mozilla/5.0 synthetic",
+        // The per-Live cookie, as /api/live-admission now issues it.
+        cookie: [`${liveViewerSessionCookieName(run.liveId)}=${token}`, extra.registration ? `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${extra.registration}` : null].filter(Boolean).join("; "),
+      },
+      body: JSON.stringify({ action: "respond", vendorId: run.vendorId, liveId: run.liveId, runId: run.id, value: "entry" }),
+    }));
+    const registrant = async () => {
+      const live = await db.live.findUniqueOrThrow({ where: { id: run.liveId } });
+      const submission = await db.formSubmission.create({ data: { formId: live.formId!, liveId: live.id, name: "Synthetic registrant", email: `${randomUUID()}@example.test`, verificationStatus: "VERIFIED" } });
+      return { id: submission.id, cookie: createFormSubmissionChatSessionToken({ submissionId: submission.id }) };
+    };
+    return { db, run, newViewer, enter, registrant };
+  }
+
+  it("lets one verified registration enter a draw once, even after the admission cookie is cleared", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("all_viewers");
+    const person = await registrant();
+    expect((await enter(await newViewer(), { registration: person.cookie })).status).toBe(200);
+    // Cleared cookies: a brand-new admission token, but the same signed registration.
+    expect((await enter(await newViewer(), { registration: person.cookie })).status).toBe(409);
+    expect(await db.liveInteractionResponse.findMany({ where: { runId: run.id }, select: { formSubmissionId: true } })).toEqual([{ formSubmissionId: person.id }]);
+  });
+
+  it("lets different verified registrants enter from the same network", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("slogan");
+    for (let index = 0; index < 5; index += 1) {
+      const person = await registrant();
+      expect((await enter(await newViewer(), { registration: person.cookie })).status).toBe(200);
+    }
+    expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(5);
+  });
+
+  it("caps anonymous entries per network and browser but lets other viewers in", async () => {
+    const { db, run, newViewer, enter } = await drawFixture("all_viewers");
+    // Three anonymous viewers behind one NAT and one browser build all get in.
+    for (let index = 0; index < 3; index += 1) expect((await enter(await newViewer())).status).toBe(200);
+    // A fourth admission token (cookies cleared again) from the same network and browser is refused.
+    const blocked = await enter(await newViewer());
+    expect(blocked.status).toBe(429);
+    // A different network, or a different browser, is a different viewer.
+    expect((await enter(await newViewer(), { ip: "203.0.113.77" })).status).toBe(200);
+    expect((await enter(await newViewer(), { userAgent: "Mozilla/5.0 another browser" })).status).toBe(200);
+    expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(5);
+    // Only a hash is stored: no raw address or User-Agent in the limiter table.
+    const buckets = await db.$queryRaw<Array<{ keyHash: string }>>`SELECT "keyHash" FROM "AccountRateLimitBucket" WHERE "scope" = 'live_draw_entry_source'`;
+    expect(buckets.length).toBeGreaterThanOrEqual(3);
+    expect(JSON.stringify(buckets)).not.toContain("203.0.113");
+  });
+
+  it("does not count a viewer who retries after already entering", async () => {
+    const { newViewer, enter } = await drawFixture("all_viewers");
+    const token = await newViewer();
+    expect((await enter(token)).status).toBe(200);
+    for (let attempt = 0; attempt < 5; attempt += 1) expect((await enter(token)).status).toBe(409);
+    // The retries did not use up the network allowance: two more viewers still fit.
+    expect((await enter(await newViewer())).status).toBe(200);
+    expect((await enter(await newViewer())).status).toBe(200);
   });
 });

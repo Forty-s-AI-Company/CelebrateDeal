@@ -63,7 +63,7 @@ export async function POST(request: Request) {
   if (!parsed.success) return NextResponse.json({ error: "Invalid usage event" }, { status: 400 });
 
   try {
-    const token = liveViewerTokenFromRequest(request);
+    const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
     if (!token) return admissionRequiredResponse();
 
     const admitted = await hasActiveLiveViewerSession(getDb(), {

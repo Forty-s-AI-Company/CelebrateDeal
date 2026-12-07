@@ -64,7 +64,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
   }
 
-  const token = liveViewerTokenFromRequest(request);
+  const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
   if (!token) {
     return NextResponse.json(
       { error: "Verified playback session required" },

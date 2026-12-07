@@ -19,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   findSpotlight: vi.fn(),
   countQuestions: vi.fn(),
   createQuestion: vi.fn(),
+  checkAccountRateLimit: vi.fn(),
+  findResponseByRegistration: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({ getDb: () => ({
@@ -30,6 +32,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({
     findMany: mocks.findManualRuns,
   },
   liveInteractionResponse: { count: mocks.countResponses, findUnique: mocks.findResponse, groupBy: mocks.groupResponses, create: mocks.createResponse },
+  formSubmission: { findFirst: mocks.findRegistration },
   live: { findFirst: mocks.findLive },
   liveQuestion: { findFirst: mocks.findSpotlight, count: mocks.countQuestions, create: mocks.createQuestion },
   $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback({
@@ -37,7 +40,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({
     formSubmission: { findFirst: mocks.findRegistration },
     paymentTransaction: { findFirst: mocks.findPaidTransaction },
     liveQuestion: { count: mocks.countQuestions, create: mocks.createQuestion },
-    liveInteractionResponse: { count: mocks.countResponses, create: mocks.createResponse },
+    liveInteractionResponse: { count: mocks.countResponses, create: mocks.createResponse, findFirst: mocks.findResponseByRegistration },
   }),
 }) }));
 vi.mock("@/lib/live-quota-admission", async (original) => ({
@@ -46,6 +49,7 @@ vi.mock("@/lib/live-quota-admission", async (original) => ({
   hasActiveLiveViewerSession: mocks.activeViewer,
 }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
+vi.mock("@/lib/account-rate-limit", () => ({ checkAccountRateLimit: mocks.checkAccountRateLimit }));
 vi.mock("@/lib/form-submission-chat-session", () => ({
   FORM_SUBMISSION_CHAT_SESSION_COOKIE: "celebratedeal_form_submission_chat_session",
   verifyFormSubmissionChatSessionToken: mocks.verifyRegistrationSession,
@@ -86,6 +90,8 @@ beforeEach(() => {
   mocks.upsertRun.mockResolvedValue({ id: "run-1" });
   mocks.countResponses.mockResolvedValue(1);
   mocks.findResponse.mockResolvedValue(null);
+  mocks.findResponseByRegistration.mockReset().mockResolvedValue(null);
+  mocks.checkAccountRateLimit.mockReset().mockResolvedValue(null);
   mocks.groupResponses.mockResolvedValue([{ value: "option-1", _count: { _all: 1 } }]);
   mocks.createResponse.mockResolvedValue({ id: "response-1" });
   mocks.findRegistration.mockResolvedValue({ id: "submission-1" });

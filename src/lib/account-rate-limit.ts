@@ -50,6 +50,12 @@ export const ACCOUNT_RATE_LIMITS = {
   // WO-D1: registrant, customer and order CSV downloads per account, shared
   // across the three exports (src/lib/personal-data-export.ts).
   personal_data_export: { limit: 5, windowMs: 60_000 },
+  // A7-06, not an account limit: entries into one lucky draw run from one
+  // network + browser (keyed by run and a hash of IP and User-Agent) for a
+  // viewer with no verified registration. It bounds repeat entries after the
+  // admission cookie is cleared, while still letting a few viewers behind one
+  // NAT share it. Nothing but the hash is stored.
+  live_draw_entry_source: { limit: 3, windowMs: 60 * 60_000 },
   // Not account limits: the Cloudflare Stream ready fallback
   // (src/lib/cloudflare-stream-ready-sync.ts) reuses this table as a
   // cross-instance throttle on its outbound `GET /stream/{uid}` calls, keyed

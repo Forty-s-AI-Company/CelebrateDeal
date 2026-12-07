@@ -12,6 +12,12 @@ import { assertStreamQuotaAvailable } from "@/lib/stream-quota";
 import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
 import { readVendorStreamUsageSeconds } from "@/lib/stream-usage-counter";
 
+/**
+ * Legacy single-cookie name. Every Live shared it, so two Lives open in one
+ * browser overwrote each other's admission token (A7-06). It is now only
+ * read as a fallback so a viewer admitted before the rollout is not dropped;
+ * new admissions write `liveViewerSessionCookieName(liveId)`.
+ */
 export const LIVE_VIEWER_SESSION_COOKIE = "celebratedeal_live_viewer";
 export const LIVE_VIEWER_SESSION_TTL_MS = 90_000;
 const LIVE_ADMISSION_MAX_ATTEMPTS = 3;
@@ -81,9 +87,23 @@ function readCookieValue(header: string | null, name: string) {
   return null;
 }
 
-export function liveViewerTokenFromRequest(request: Request) {
-  const token = readCookieValue(request.headers.get("cookie"), LIVE_VIEWER_SESSION_COOKIE);
-  return isValidViewerToken(token) ? token : null;
+/** Per-Live admission cookie name; the Live id is hashed so any id shape is a legal cookie name. */
+export function liveViewerSessionCookieName(liveId: string) {
+  return `${LIVE_VIEWER_SESSION_COOKIE}_${createHash("sha256").update(`live-viewer-cookie:${liveId}`).digest("hex").slice(0, 24)}`;
+}
+
+/**
+ * The admission token this browser holds for `liveId`: the per-Live cookie,
+ * else the legacy shared cookie (issued before A7-06). The legacy token is only
+ * a candidate: every consumer still checks its session row against the exact
+ * vendor/live, so another Live's legacy token simply fails there.
+ */
+export function liveViewerTokenFromRequest(request: Request, liveId: string) {
+  const header = request.headers.get("cookie");
+  const scoped = readCookieValue(header, liveViewerSessionCookieName(liveId));
+  if (isValidViewerToken(scoped)) return scoped;
+  const legacy = readCookieValue(header, LIVE_VIEWER_SESSION_COOKIE);
+  return isValidViewerToken(legacy) ? legacy : null;
 }
 
 /** Returns true only when an opaque viewer session is active for this exact vendor/live pair. */

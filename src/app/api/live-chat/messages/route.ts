@@ -76,6 +76,15 @@ function rawScope(request: Request) {
   return { vendorId: searchParams.get("vendorId"), liveId: searchParams.get("liveId") };
 }
 
+/** Read-poll limiter identity from the signed pass of the Live named in the query (A7-06: per-Live cookies). */
+function readIdentity(request: Request) {
+  const scope = rawScope(request);
+  return liveViewerPassRateLimitIdentity(request, {
+    ...scope,
+    admissionToken: scope.liveId ? liveViewerTokenFromRequest(request, scope.liveId) : null,
+  });
+}
+
 /**
  * A4-03 MAJOR-A: two buckets, both must pass.
  * - Identity: a verified viewer pass for reads, a verified chat session
@@ -100,7 +109,7 @@ async function securityGate(request: Request, mode: "read" | "write"): Promise<S
 
   const identity = mode === "write"
     ? chatSpeakerRateLimitIdentity(chatSessionTokenFromRequest(request))
-    : liveViewerPassRateLimitIdentity(request, { ...rawScope(request), admissionToken: liveViewerTokenFromRequest(request) });
+    : readIdentity(request);
   const limited = await checkRateLimit(
     request,
     mode === "write" ? "live-chat-write" : "live-chat-read",
@@ -123,9 +132,9 @@ export async function GET(request: Request) {
     const result = await listViewerChatMessages(getDb(), {
       ...parsed.data,
       chatSessionToken: chatSessionTokenFromRequest(request),
-      admissionToken: liveViewerTokenFromRequest(request),
+      admissionToken: liveViewerTokenFromRequest(request, parsed.data.liveId),
       // Read poll: a signed pass skips the per-poll viewer session read.
-      viewerPass: liveViewerPassFromRequest(request),
+      viewerPass: liveViewerPassFromRequest(request, parsed.data.liveId),
       ipAddress: security.clientIp,
     });
     return json(result);
@@ -145,7 +154,7 @@ export async function POST(request: Request) {
     const result = await createViewerChatMessage(getDb(), {
       ...parsed.data,
       chatSessionToken: chatSessionTokenFromRequest(request),
-      admissionToken: liveViewerTokenFromRequest(request),
+      admissionToken: liveViewerTokenFromRequest(request, parsed.data.liveId),
       profileToken: liveViewerProfileTokenFromRequest(request),
       ipAddress: security.clientIp,
     });
