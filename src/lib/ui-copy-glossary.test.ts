@@ -14,6 +14,7 @@ import { type Exemption, scanSource } from "./ui-copy-glossary-scan";
 const SCREEN_TEXT_TS_FILES = [
   "src/lib/merchant-onboarding.ts",
   "src/lib/status-labels.ts",
+  "src/lib/buyer-support-labels.ts",
   "src/lib/app-navigation.ts",
   "src/lib/analytics-funnel.ts",
   "src/lib/metric-definitions.ts",
