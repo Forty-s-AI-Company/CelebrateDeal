@@ -33,6 +33,8 @@ test("a merchant without a form or template creates both in the studio's drawers
   try {
     fixture = await createLiveStudioFixtureWithoutRegistrationResources(db);
     const slug = `inline-create-${fixture.id.slice(0, 8)}`;
+    // No workspace project is selected, so the drawer asks which project the form belongs to.
+    const project = await db.salesProject.create({ data: { vendorId: fixture.vendor.id, name: "合成專案", slug: `inline-${fixture.id}`, mode: "live_course", primaryFlow: "live", status: "draft" } });
     await loginLiveStudioOwner(page, fixture);
     await page.goto("/lives/new");
     documentNavigations.length = 0;
@@ -50,6 +52,8 @@ test("a merchant without a form or template creates both in the studio's drawers
     const formDrawer = page.getByRole("dialog", { name: "新增報名表" });
     await expect(formDrawer).toBeVisible();
     await expect(formDrawer.getByLabel("表單名稱")).toBeFocused();
+    await expect(formDrawer.getByLabel("所屬專案")).toHaveValue(project.id);
+    await expect(formDrawer.getByText("專案發布後，這張報名表的報名頁才會公開。")).toBeVisible();
     await expect(formDrawer.getByLabel("表單名稱")).toHaveValue("就地建立的週五講座 報名表");
     // A missing name keeps the drawer open with the field message.
     await formDrawer.getByLabel("表單名稱").fill("");
@@ -64,7 +68,7 @@ test("a merchant without a form or template creates both in the studio's drawers
     const formSelect = page.locator("select[name=formId]");
     await expect(formSelect).toBeFocused();
     const createdForm = await db.registrationForm.findFirstOrThrow({ where: { vendorId: fixture.vendor.id } });
-    expect(createdForm).toMatchObject({ name: "週五講座報名表", headline: "就地建立的週五講座", isActive: true });
+    expect(createdForm).toMatchObject({ name: "週五講座報名表", headline: "就地建立的週五講座", isActive: true, projectId: project.id });
     await expect(formSelect).toHaveValue(createdForm.id);
     // The form create revalidates the page; the studio keeps its DOM and edits.
     expect(await titleNode!.evaluate((node) => node.isConnected)).toBe(true);

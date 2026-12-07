@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   requireVendorManager: vi.fn(),
   requireVendorManagerContext: vi.fn(),
   getSalesProjectScope: vi.fn(),
+  listSelectableSalesProjects: vi.fn(),
   getCsrfToken: vi.fn(),
   liveFindFirst: vi.fn(),
   videoFindMany: vi.fn(),
@@ -26,7 +27,7 @@ vi.mock("@/lib/auth", () => ({
   requireVendorManager: mocks.requireVendorManager,
   requireVendorManagerContext: mocks.requireVendorManagerContext,
 }));
-vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSalesProjectScope }));
+vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSalesProjectScope, listSelectableSalesProjects: mocks.listSelectableSalesProjects }));
 vi.mock("@/lib/csrf", () => ({ getCsrfToken: mocks.getCsrfToken }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -102,6 +103,7 @@ beforeEach(() => {
     vendor: { id: "vendor-1", timezone: "Asia/Taipei" },
   });
   mocks.getSalesProjectScope.mockResolvedValue({ projectId: null });
+  mocks.listSelectableSalesProjects.mockResolvedValue([]);
   mocks.getCsrfToken.mockResolvedValue("csrf-token");
   mocks.liveFindFirst.mockResolvedValue(live);
   mocks.videoFindMany.mockResolvedValue([]);
@@ -179,6 +181,17 @@ describe("EditLivePage unified Live Studio", () => {
       where: { vendorId: "vendor-1", isActive: true, projectId: "project-1" },
     }));
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: "project-1" }), undefined);
+  });
+
+  it("offers the vendor's projects to the form drawer when the workspace has no project in scope", async () => {
+    mocks.listSelectableSalesProjects.mockResolvedValue([{ id: "project-9", name: "春季專案" }]);
+    renderToStaticMarkup(await EditLivePage({
+      params: Promise.resolve({ id: "live-1" }),
+      searchParams: Promise.resolve({}),
+    }));
+
+    expect(mocks.listSelectableSalesProjects).toHaveBeenCalledWith("vendor-1");
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: null, projectChoices: [{ id: "project-9", name: "春季專案" }] }), undefined);
   });
 
   it("formats the same UTC instant using another merchant timezone", async () => {

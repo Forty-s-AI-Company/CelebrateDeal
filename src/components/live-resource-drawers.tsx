@@ -149,6 +149,7 @@ function DrawerActions({ formId, pending, submitLabel, pendingLabel, onCancel }:
 export function RegistrationFormQuickCreateDrawer({
   csrfToken,
   projectId,
+  projectChoices = [],
   defaultTitle,
   onClose,
   onCreated,
@@ -156,6 +157,8 @@ export function RegistrationFormQuickCreateDrawer({
 }: {
   csrfToken: string;
   projectId?: string | null;
+  /** Projects the merchant may pick when no project is in scope (all-projects overview or an older account). */
+  projectChoices?: Array<{ id: string; name: string }>;
   defaultTitle: string;
   onClose: () => void;
   onCreated: (option: LiveQuickFormOption) => void;
@@ -221,6 +224,23 @@ export function RegistrationFormQuickCreateDrawer({
         <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
         {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
         <RootError message={message} detail={errors.root} />
+        {!projectId ? (
+          projectChoices.length > 0 ? (
+            <div className="grid gap-1.5">
+              <label htmlFor={`${formId}-project`} className="text-sm font-medium text-slate-700">所屬專案</label>
+              <select id={`${formId}-project`} name="projectId" required defaultValue={projectChoices[0]?.id} disabled={pending} className={inputClass}>
+                {projectChoices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+              </select>
+              <span className="text-xs text-slate-600">專案發布後，這張報名表的報名頁才會公開。</span>
+            </div>
+          ) : (
+            <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+              報名表要掛在專案底下，專案發布後報名頁才會公開。你目前還沒有可用的專案，請先建立專案再回來新增報名表。
+            </p>
+          )
+        ) : (
+          <p className="text-xs text-slate-600">這張報名表會屬於目前的專案；專案發布後報名頁才會公開。</p>
+        )}
         <DrawerTextField
           label="表單名稱"
           name="name"

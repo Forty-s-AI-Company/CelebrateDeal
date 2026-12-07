@@ -1598,6 +1598,7 @@ function useLiveResourceDrawers(input: {
   templates: LiveTemplateOption[];
   csrfToken: string;
   projectId?: string | null;
+  projectChoices?: Array<{ id: string; name: string }>;
   liveTitle: string;
   submitBusy: boolean;
   selectedVideoId: string;
@@ -1856,7 +1857,7 @@ function useLiveResourceDrawers(input: {
     );
   } else if (drawer?.kind === "form") {
     drawerElement = (
-      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={input.projectId} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
+      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={input.projectId} projectChoices={input.projectChoices} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
     );
   } else if (drawer?.kind === "template") {
     drawerElement = (
@@ -2003,6 +2004,8 @@ type LiveStepperFormProps = {
   initialValues?: LiveStudioDraftPayload;
   liveId?: string;
   projectId?: string | null;
+  /** Projects offered by the 新增報名表 drawer when no project is in scope. */
+  projectChoices?: Array<{ id: string; name: string }>;
   currentStatus?: string;
   timeZone: string;
   /** Stored 指定場次 of an existing Live, with their registration counts. */
@@ -2027,7 +2030,7 @@ export function LiveStudioStepperForm({
   initialDraft,
   initialValues: suppliedInitialValues,
   liveId = "",
-  projectId,
+  projectId, projectChoices,
   currentStatus = "draft",
   timeZone,
   fixedSessionSummaries = [], followupTrio,
@@ -2085,7 +2088,7 @@ export function LiveStudioStepperForm({
     formRef,
     videos, products, forms, templates,
     csrfToken,
-    projectId,
+    projectId, projectChoices,
     liveTitle: previewTitle,
     submitBusy: submitFlush.busy, selectedVideoId, selectedProductIds,
     scheduleSave: draft.scheduleSave,

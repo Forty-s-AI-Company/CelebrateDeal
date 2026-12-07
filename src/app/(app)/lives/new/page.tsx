@@ -5,7 +5,7 @@ import { LiveStepperForm } from "@/components/live-stepper-form";
 import { PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { ProjectBoundNotice, ProjectUnboundNotice } from "@/components/project-unbound-notice";
-import { resolveBoundProjectName, resolveDefaultProjectCandidate } from "@/lib/sales-project-scope";
+import { listSelectableSalesProjects, resolveBoundProjectName, resolveDefaultProjectCandidate } from "@/lib/sales-project-scope";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { loadFollowupTrioState } from "@/lib/automation-followup-trio";
@@ -206,6 +206,7 @@ export default async function NewLivePage({ searchParams }: { searchParams: Prom
         }))}
         streamPages={streamQuotaPages.map((page) => ({ id: page.id, label: `${page.headline || "未命名推廣頁"} · /${page.slug}` }))}
         projectId={projectId}
+        projectChoices={projectId ? undefined : await listSelectableSalesProjects(vendor.id)}
         csrfToken={csrfToken}
         error={error}
         invalidField={invalidField}

@@ -699,6 +699,31 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     await settle();
   }
 
+  it("asks which project a new registration form belongs to when no project is in scope", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} projectId={null} projectChoices={[{ id: "project-a", name: "春季專案" }, { id: "project-b", name: "夏季專案" }]} />); });
+    await act(async () => { button("新增報名表").click(); });
+
+    const projectSelect = drawerControl<HTMLSelectElement>('select[name="projectId"]');
+    expect(projectSelect.required).toBe(true);
+    expect(projectSelect.value).toBe("project-a");
+    expect(dialog()!.textContent).toContain("專案發布後，這張報名表的報名頁才會公開。");
+    projectSelect.value = "project-b";
+    await type(drawerControl('[name="name"]'), "夏季報名表");
+    await type(drawerControl('[name="headline"]'), "夏季講座");
+    mocks.createRegistrationFormQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "form-quick", name: "夏季報名表" } });
+    await submitDrawer();
+
+    expect((mocks.createRegistrationFormQuickAction.mock.calls[0]![0] as FormData).get("projectId")).toBe("project-b");
+  });
+
+  it("explains that a project is needed when no project is in scope and none exists", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} projectId={null} projectChoices={[]} />); });
+    await act(async () => { button("新增報名表").click(); });
+
+    expect(dialog()!.querySelector('select[name="projectId"]')).toBeNull();
+    expect(dialog()!.textContent).toContain("請先建立專案");
+  });
+
   it("creates a registration form in the drawer without touching the studio form, then selects and saves it", async () => {
     await act(async () => { root.render(emptyStudio()); });
     const studioForm = control<HTMLFormElement>("form");

@@ -79,10 +79,18 @@ describe("createRegistrationFormQuickAction", () => {
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/(app)", "layout");
   });
 
+  it("refuses a form without a project (overview or older account) before touching the core", async () => {
+    const result = await createRegistrationFormQuickAction(formInput({ name: "A", headline: "B" }));
+
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(mocks.saveRegistrationForm).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
+  });
+
   it("retries a taken public address with a random suffix instead of failing", async () => {
     mocks.saveRegistrationForm.mockResolvedValueOnce(slugTaken);
 
-    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer" }));
+    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer", projectId: "project-1" }));
 
     expect(result.status).toBe("success");
     expect(mocks.saveRegistrationForm).toHaveBeenCalledTimes(2);
@@ -93,7 +101,7 @@ describe("createRegistrationFormQuickAction", () => {
   it("gives up after four taken addresses without revalidating", async () => {
     mocks.saveRegistrationForm.mockResolvedValue(slugTaken);
 
-    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer" }));
+    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer", projectId: "project-1" }));
 
     expect(result).toEqual({ status: "error", message: expect.stringContaining("公開網址"), fieldErrors: { root: "公開網址產生失敗。" } });
     expect(mocks.saveRegistrationForm).toHaveBeenCalledTimes(4);
@@ -101,7 +109,7 @@ describe("createRegistrationFormQuickAction", () => {
   });
 
   it("always suffixes a name without address characters", async () => {
-    await createRegistrationFormQuickAction(formInput({ name: "！！！", headline: "Summer" }));
+    await createRegistrationFormQuickAction(formInput({ name: "！！！", headline: "Summer", projectId: "project-1" }));
     expect(submitted(0).slug).toMatch(/^form-[0-9a-f]{6}$/u);
   });
 
@@ -110,7 +118,7 @@ describe("createRegistrationFormQuickAction", () => {
       ok: false,
       state: { status: "error", message: "有幾個欄位需要調整；內容仍保留在畫面上。", fieldErrors: { name: "請填寫表單名稱。", headline: "請填寫公開標題。" } },
     });
-    expect(await createRegistrationFormQuickAction(formInput({ name: "", headline: "" }))).toEqual({
+    expect(await createRegistrationFormQuickAction(formInput({ name: "", headline: "", projectId: "project-1" }))).toEqual({
       status: "error",
       message: "有幾個欄位需要調整；內容仍保留在畫面上。",
       fieldErrors: { name: "請填寫表單名稱。", headline: "請填寫公開標題。" },

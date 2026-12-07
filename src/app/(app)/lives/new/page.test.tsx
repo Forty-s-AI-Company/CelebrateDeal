@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   projectFindFirst: vi.fn(),
+  projectFindMany: vi.fn(),
   requireVendorManager: vi.fn(),
   prefFindUnique: vi.fn(),
   getCsrfToken: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock("@/lib/csrf", () => ({
 }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    salesProject: { findFirst: mocks.projectFindFirst },
+    salesProject: { findFirst: mocks.projectFindFirst, findMany: mocks.projectFindMany },
     userOnboardingPreference: { findUnique: mocks.prefFindUnique },
     video: { findMany: mocks.videoFindMany },
     product: { findMany: mocks.productFindMany },
@@ -72,6 +73,7 @@ describe("NewLivePage data minimization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.projectFindFirst.mockResolvedValue(null);
+    mocks.projectFindMany.mockResolvedValue([]);
     mocks.prefFindUnique.mockResolvedValue(null);
     mocks.requireVendorManager.mockResolvedValue({ id: "vendor-1", timezone: "Asia/Taipei" });
     mocks.getCsrfToken.mockResolvedValue("csrf-token");
@@ -181,6 +183,22 @@ describe("NewLivePage data minimization", () => {
     expect(mocks.projectFindFirst).not.toHaveBeenCalled();
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: null }), undefined);
     expect(html).toContain("全部專案總覽");
+  });
+
+  it("offers the vendor's own non-archived projects to the form drawer when no project is in scope", async () => {
+    mocks.prefFindUnique.mockResolvedValue({ selectedProjectId: null, selectedProject: null });
+    mocks.projectFindMany.mockResolvedValue([{ id: "project-1", name: "原型食物" }]);
+    renderToStaticMarkup(await NewLivePage({ searchParams: Promise.resolve({}) }));
+    expect(mocks.projectFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", status: { not: "archived" } } }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: null, projectChoices: [{ id: "project-1", name: "原型食物" }] }), undefined);
+  });
+
+  it("does not offer project choices when a project is already in scope", async () => {
+    mocks.prefFindUnique.mockResolvedValue({ selectedProjectId: "project-1", selectedProject: { id: "project-1", name: "原型食物", status: "active" } });
+    mocks.projectFindFirst.mockResolvedValue({ id: "project-1" });
+    renderToStaticMarkup(await NewLivePage({ searchParams: Promise.resolve({}) }));
+    expect(mocks.projectFindMany).not.toHaveBeenCalled();
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project-1", projectChoices: undefined }), undefined);
   });
 
   it("rejects a scoped default that is not owned by the current vendor", async () => {

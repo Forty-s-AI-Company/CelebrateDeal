@@ -118,6 +118,13 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
   if (projectId === null) {
     return quickFormError("找不到目前商家可用的專案，未儲存本次變更。", { root: "請重新整理頁面後再建立。" });
   }
+  // A form without a project is public the moment it exists, so the studio never
+  // creates one: it always belongs to a project and follows that project's publish state.
+  if (!projectId) {
+    return quickFormError("請先選擇報名表所屬的專案，未儲存本次變更。", {
+      root: "報名表要掛在專案底下，專案發布後報名頁才會公開。若還沒有專案，請先建立專案。",
+    });
+  }
 
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt += 1) {
     const data = new FormData();
@@ -132,7 +139,7 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
     data.set("hideExpiredSessions", "on");
     data.set("isActive", "on");
     // Never trusted: the core binds it to this vendor inside the create transaction.
-    if (projectId) data.set("projectId", projectId);
+    data.set("projectId", projectId);
 
     const result = await saveRegistrationForm(vendor.id, data);
     if (result.ok) {
