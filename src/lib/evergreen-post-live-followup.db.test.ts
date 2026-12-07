@@ -688,11 +688,9 @@ describe("evergreen per-registrant post_live_followup", () => {
     const db = getDb();
     const { vendor, live, submission } = await createFixture({ isEvergreen: true });
     const form = await db.registrationForm.findFirstOrThrow({ where: { vendorId: vendor.id } });
-    // Two pages with a remainder (20 + 10). Every recipient is its own serializable
-    // transaction of about eight round trips, so the earlier 100 + 50 took more than
-    // the 5 s test timeout on a loaded machine without testing anything more.
-    const TOTAL = 30;
-    const PAGE = 20;
+    // Two pages with a remainder: the default page size of 100, then the other 50.
+    const TOTAL = 150;
+    const PAGE = 100;
     const suffix = randomUUID();
     await db.formSubmission.createMany({
       data: Array.from({ length: TOTAL - 1 }, (_, index) => ({
