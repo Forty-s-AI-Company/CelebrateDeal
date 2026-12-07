@@ -1139,11 +1139,7 @@ export async function upsertLiveAction(formData: FormData) {
   await queueFixedSessionCancellationNoticesSafely({ vendorId: vendor.id, liveId: committed.id, fixedSessions: schedule.fixedSessions !== null });
   await dispatchLiveStartedLineNotificationsSafely(db, vendor.id, committed);
   try {
-    await materializeLiveNotificationRules({
-      vendorId: vendor.id,
-      liveId: committed.id,
-      ruleIds: committed.notificationRuleIds,
-    });
+    await materializeLiveNotificationRules({ vendorId: vendor.id, liveId: committed.id, ruleIds: committed.notificationRuleIds });
   } catch (error) {
     try {
       captureOperationalError(error, { source: "live_notification", operation: "rule_materialize", status: "failed" });
