@@ -461,7 +461,7 @@ export default async function EditLivePage({
         notice={notice}
         value={evergreenSettings}
       />
-      {chatModeration?.open ? <LiveChatModeration liveId={live.id} csrfToken={csrfToken} initialMessages={chatModeration.messages} /> : null}
+      {chatModeration && chatModeration.phase !== "draft" ? <LiveChatModeration liveId={live.id} csrfToken={csrfToken} initialPhase={chatModeration.phase} initialMessages={chatModeration.messages} /> : null}
       <LiveInteractionStudio
         liveId={live.id}
         csrfToken={csrfToken}

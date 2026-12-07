@@ -187,7 +187,8 @@ describe("live chat moderation on PostgreSQL", () => {
     runtime.vendorId = seed.vendor.id;
     const old = await seed.message(seed.live.id, "三小時前", { createdAt: new Date(Date.now() - 3 * 60 * 60_000) });
     const recent = await seed.message(seed.live.id, "剛剛");
-    const otherLiveRow = await db.liveChatMessage.create({ data: { vendorId: seed.vendor.id, liveId: seed.otherLive.id, formSubmissionId: null, authorName: "x", body: "別場", status: "hidden", source: "staff", roleId: (await db.interactionRole.create({ data: { vendorId: seed.vendor.id, name: "staff" } })).id } });
+    const otherSubmission = await db.formSubmission.create({ data: { formId: seed.form.id, liveId: seed.otherLive.id, name: "Other", email: `o-${randomUUID()}@example.test`, verificationStatus: "VERIFIED" } });
+    const otherLiveRow = await db.liveChatMessage.create({ data: { vendorId: seed.vendor.id, liveId: seed.otherLive.id, formSubmissionId: otherSubmission.id, authorName: "x", body: "別場", status: "hidden", source: "viewer" } });
     const foreign = await other.message(other.live.id, "他家", { status: "hidden" });
 
     expect((await setLiveChatMessageHiddenAction(idle, input({ messageId: old.id, liveId: seed.live.id, hidden: "true" }))).status).toBe("success");
@@ -259,7 +260,7 @@ describe("live chat moderation snapshot on PostgreSQL", () => {
     await theirs.message(theirs.live.id, "他家");
 
     const own = await loadLiveChatModeration(db, { vendorId: mine.vendor.id, liveId: mine.live.id });
-    expect(own?.open).toBe(true);
+    expect(own?.phase).toBe("open");
     expect(own?.messages.map((item) => item.body)).toEqual(["我的"]);
     expect(await loadLiveChatModeration(db, { vendorId: mine.vendor.id, liveId: theirs.live.id })).toBeNull();
   });
@@ -268,8 +269,8 @@ describe("live chat moderation snapshot on PostgreSQL", () => {
     const seed = await seedVendor();
     await seed.message(seed.live.id, "留言");
     await db.live.update({ where: { id: seed.live.id }, data: { isEvergreen: true, status: "scheduled" } });
-    expect((await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id }))?.open).toBe(true);
+    expect((await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id }))?.phase).toBe("open");
     await db.live.update({ where: { id: seed.live.id }, data: { status: "draft" } });
-    expect(await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id })).toEqual({ open: false, messages: [] });
+    expect(await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id })).toEqual({ phase: "draft", messages: [] });
   });
 });

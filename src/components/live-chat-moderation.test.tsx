@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ hide: vi.fn() }));
 vi.mock("@/app/actions/live-chat-moderation-actions", () => ({ setLiveChatMessageHiddenAction: mocks.hide }));
 
-import { fetchLiveChatModeration, LIVE_CHAT_MODERATION_REFRESH_MS, LiveChatModeration } from "./live-chat-moderation";
+import { fetchLiveChatModeration, LIVE_CHAT_MODERATION_REFRESH_MS, LIVE_CHAT_MODERATION_WAITING_REFRESH_MS, LiveChatModeration } from "./live-chat-moderation";
 
 const initialMessages = [
   { id: "m1", authorName: "小安", body: "你好", status: "visible" as const, createdAt: "2026-12-01T00:00:00.000Z" },
@@ -40,8 +40,8 @@ afterEach(async () => {
 });
 
 const items = () => [...container.querySelectorAll<HTMLElement>('[data-testid="live-chat-moderation-item"]')];
-const render = () => act(async () => root.render(<LiveChatModeration liveId="live-1" csrfToken="token" initialMessages={initialMessages} />));
-const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(LIVE_CHAT_MODERATION_REFRESH_MS); });
+const render = (initialPhase: "waiting" | "open" | "over" = "open") => act(async () => root.render(<LiveChatModeration liveId="live-1" csrfToken="token" initialMessages={initialMessages} initialPhase={initialPhase} />));
+const tick = (ms = LIVE_CHAT_MODERATION_REFRESH_MS) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
 describe("LiveChatModeration", () => {
   it("offers hide on visible rows and unhide on hidden, greyed-out rows", async () => {
@@ -72,7 +72,7 @@ describe("LiveChatModeration", () => {
   });
 
   it("replaces the list with the server's rows on each poll", async () => {
-    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ open: true, messages: [{ ...initialMessages[0], status: "hidden" }] }) });
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "open", messages: [{ ...initialMessages[0], status: "hidden" }] }) });
     await render();
     await tick();
     expect(fetchMock).toHaveBeenCalledWith("/api/live-chat/moderation?liveId=live-1", expect.objectContaining({ cache: "no-store" }));
@@ -80,7 +80,7 @@ describe("LiveChatModeration", () => {
   });
 
   it("does not poll while the tab is in the background and polls again when it returns", async () => {
-    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ open: true, messages: [] }) });
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "open", messages: [] }) });
     setVisibility("hidden");
     await render();
     await tick();
@@ -90,13 +90,42 @@ describe("LiveChatModeration", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("stops polling once the chat room is closed and says so", async () => {
-    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ open: false, messages: [] }) });
+  it("slows down to 30 seconds when the room closes and speeds up again once it opens", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "waiting", messages: [] }) });
     await render();
     await tick();
-    expect(container.textContent).toContain("聊天室已關閉");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("聊天室尚未開放");
+    expect(items()).toHaveLength(2);
     await tick();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await tick(LIVE_CHAT_MODERATION_WAITING_REFRESH_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "open", messages: [initialMessages[0]] }) });
+    await tick(LIVE_CHAT_MODERATION_WAITING_REFRESH_MS);
+    expect(container.textContent).not.toContain("聊天室尚未開放");
+    expect(items()).toHaveLength(1);
     await tick();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("starts in the waiting message and slow polling when the room is not open yet", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "waiting", messages: [] }) });
+    await render("waiting");
+    expect(container.textContent).toContain("聊天室尚未開放");
+    await tick();
+    expect(fetchMock).not.toHaveBeenCalled();
+    await tick(LIVE_CHAT_MODERATION_WAITING_REFRESH_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops for good once the Live is over without a replay", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ phase: "over", messages: initialMessages }) });
+    await render();
+    await tick();
+    expect(container.textContent).toContain("聊天室已結束");
+    await tick(LIVE_CHAT_MODERATION_WAITING_REFRESH_MS * 2);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

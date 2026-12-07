@@ -10,9 +10,16 @@ export type LiveChatModerationItem = {
   createdAt: string;
 };
 
+/**
+ * draft: not published, no panel. waiting: published but the chat room is not
+ * open (yet, or again). open: viewers can chat. over: the Live ended and has
+ * no replay, so the room will not reopen (the panel stops polling).
+ */
+export type LiveChatPhase = "draft" | "waiting" | "open" | "over";
+
 export type LiveChatModerationSnapshot = {
-  /** False once the viewer chat room is closed; the panel stops polling. */
-  open: boolean;
+  phase: LiveChatPhase;
+  /** Rows are listed while the room is open or over; empty otherwise. */
   messages: LiveChatModerationItem[];
 };
 
@@ -34,16 +41,18 @@ type ModerationLive = {
 const PER_VISITOR_OPEN_STATUSES = new Set(["scheduled", "live", "ended"]);
 
 /**
- * Whether viewers can currently be in the chat room. Admission lets a viewer
- * in only while the runtime is playing or replay, so a shared-schedule Live
- * uses that same runtime state. Evergreen and fixed-session Lives run a
- * separate session per visitor, which the merchant cannot resolve, so they
- * count as open for as long as they are published.
+ * Where the viewer chat room stands. Admission lets a viewer in only while the
+ * runtime is playing or replay, so a shared-schedule Live uses that same
+ * runtime state. Evergreen and fixed-session Lives run a separate session per
+ * visitor, which the merchant cannot resolve, so they count as open for as
+ * long as they are published.
  */
-export function isLiveChatOpen(live: ModerationLive, now: Date) {
-  if (live.isEvergreen || isFixedSessionLive(live)) return PER_VISITOR_OPEN_STATUSES.has(live.status);
+export function liveChatPhase(live: ModerationLive, now: Date): LiveChatPhase {
+  if (live.status === "draft") return "draft";
+  if (live.isEvergreen || isFixedSessionLive(live)) return PER_VISITOR_OPEN_STATUSES.has(live.status) ? "open" : "draft";
   const state = resolveLiveRuntimeState({ ...live, now }, now);
-  return state === "playing" || state === "replay";
+  if (state === "playing" || state === "replay") return "open";
+  return live.status === "ended" ? "over" : "waiting";
 }
 
 type ModerationDatabase = Pick<PrismaClient, "live" | "liveChatMessage">;
@@ -51,7 +60,7 @@ type ModerationDatabase = Pick<PrismaClient, "live" | "liveChatMessage">;
 /**
  * The moderation view of one live, bound to the vendor: null when the live is
  * not this vendor's. Messages are only the real viewer rows (never scripted or
- * simulated ones) and are only read while the chat room is open.
+ * simulated ones) and are only read while the chat room is open or over.
  */
 export async function loadLiveChatModeration(
   database: ModerationDatabase,
@@ -74,7 +83,8 @@ export async function loadLiveChatModeration(
     },
   });
   if (!live) return null;
-  if (!isLiveChatOpen(live, now)) return { open: false, messages: [] };
+  const phase = liveChatPhase(live, now);
+  if (phase === "draft" || phase === "waiting") return { phase, messages: [] };
   const rows = await database.liveChatMessage.findMany({
     where: { vendorId: input.vendorId, liveId: input.liveId, source: "viewer", isSimulated: false },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -82,7 +92,7 @@ export async function loadLiveChatModeration(
     select: { id: true, authorName: true, body: true, status: true, createdAt: true, viewerProfile: { select: { nickname: true } } },
   });
   return {
-    open: true,
+    phase,
     messages: rows.map((row) => ({
       id: row.id,
       authorName: row.viewerProfile?.nickname ?? row.authorName,

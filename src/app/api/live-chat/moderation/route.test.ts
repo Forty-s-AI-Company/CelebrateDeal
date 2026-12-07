@@ -20,7 +20,7 @@ beforeEach(() => {
   mocks.auth.mockResolvedValue(actor);
   mocks.db.mockReturnValue({});
   mocks.rate.mockResolvedValue(null);
-  mocks.load.mockResolvedValue({ open: true, messages: [] });
+  mocks.load.mockResolvedValue({ phase: "open", messages: [] });
 });
 
 it("answers 401 without a session and 403 for non-manager or inactive members, before any read", async () => {
@@ -49,7 +49,7 @@ it("binds the read to the session vendor, never to a query vendor, and keeps the
   const response = await GET(request());
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toContain("no-store");
-  expect(await response.json()).toEqual({ open: true, messages: [] });
+  expect(await response.json()).toEqual({ phase: "open", messages: [] });
   expect(mocks.load).toHaveBeenCalledWith({}, { vendorId: "tenant-a", liveId: "live-a" });
   expect(mocks.rate).toHaveBeenCalledWith(expect.anything(), "live-chat-moderation:user-a", 60, 60_000, { clientIp: null });
 });

@@ -3,10 +3,12 @@
 import { useActionState, useEffect, useState } from "react";
 import { setLiveChatMessageHiddenAction, type LiveChatModerationState } from "@/app/actions/live-chat-moderation-actions";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
-import type { LiveChatModerationItem, LiveChatModerationSnapshot } from "@/lib/live-chat-moderation";
+import type { LiveChatModerationItem, LiveChatModerationSnapshot, LiveChatPhase } from "@/lib/live-chat-moderation";
 
 const initialState: LiveChatModerationState = { status: "idle", message: "" };
 export const LIVE_CHAT_MODERATION_REFRESH_MS = 5_000;
+/** While the room is not open yet (or again) the panel only checks now and then. */
+export const LIVE_CHAT_MODERATION_WAITING_REFRESH_MS = 30_000;
 
 /** Reads one snapshot; the string is a notice for the merchant, never a redirect. */
 export async function fetchLiveChatModeration(
@@ -30,13 +32,15 @@ export function LiveChatModeration({
   liveId,
   csrfToken,
   initialMessages,
+  initialPhase = "open",
 }: {
   liveId: string;
   csrfToken: string;
   initialMessages: LiveChatModerationItem[];
+  initialPhase?: LiveChatPhase;
 }) {
   const [messages, setMessages] = useState(initialMessages);
-  const [open, setOpen] = useState(true);
+  const [phase, setPhase] = useState<LiveChatPhase>(initialPhase);
   const [notice, setNotice] = useState<string | null>(null);
   const [state, action, pending] = useActionState(setLiveChatMessageHiddenAction, initialState);
 
@@ -51,9 +55,8 @@ export function LiveChatModeration({
   }
 
   useEffect(() => {
-    if (!open) return;
+    if (phase === "over") return;
     let active = true;
-    let stopped = false;
     const refresh = async () => {
       if (document.visibilityState === "hidden") return;
       const result = await fetchLiveChatModeration(liveId);
@@ -63,13 +66,13 @@ export function LiveChatModeration({
         return;
       }
       setNotice(null);
-      setMessages(result.snapshot.messages);
-      if (!result.snapshot.open && !stopped) {
-        stopped = true;
-        setOpen(false);
-      }
+      setPhase(result.snapshot.phase);
+      if (result.snapshot.phase === "open" || result.snapshot.phase === "over") setMessages(result.snapshot.messages);
     };
-    const timer = window.setInterval(() => void refresh(), LIVE_CHAT_MODERATION_REFRESH_MS);
+    const timer = window.setInterval(
+      () => void refresh(),
+      phase === "open" ? LIVE_CHAT_MODERATION_REFRESH_MS : LIVE_CHAT_MODERATION_WAITING_REFRESH_MS,
+    );
     const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -77,13 +80,14 @@ export function LiveChatModeration({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [liveId, open]);
+  }, [liveId, phase]);
 
   return (
     <section className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-labelledby="live-chat-moderation-title">
       <h2 id="live-chat-moderation-title" className="text-lg font-black text-slate-950">觀眾留言管理</h2>
       <p className="mt-1 text-sm text-slate-600">顯示最新 50 則觀眾留言。隱藏後，觀眾端會在稍後的更新中移除這則留言；隨時可以取消隱藏。封鎖名單與關鍵字只擋之後的新留言。</p>
-      {!open ? <p role="status" className="mt-2 text-sm font-semibold text-slate-700">聊天室已關閉，清單不再自動更新。</p> : null}
+      {phase === "waiting" || phase === "draft" ? <p role="status" className="mt-2 text-sm font-semibold text-slate-700">聊天室尚未開放，開放後這裡會自動出現留言。</p> : null}
+      {phase === "over" ? <p role="status" className="mt-2 text-sm font-semibold text-slate-700">聊天室已結束，清單不再自動更新。</p> : null}
       {notice ? <p role="alert" className="mt-2 text-sm font-semibold text-red-700">{notice}</p> : null}
       {state.message ? (
         <p role={state.status === "error" ? "alert" : "status"} className={`mt-2 text-sm font-semibold ${state.status === "error" ? "text-red-700" : "text-emerald-700"}`}>{state.message}</p>

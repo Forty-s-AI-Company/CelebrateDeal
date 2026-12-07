@@ -489,12 +489,17 @@ type BlacklistRows = Array<{ identifier: string; identifierType: string }>;
 
 const blacklistCache = new Map<string, { expiresAt: number; rows: Promise<BlacklistRows> }>();
 
+/** JSON keeps ids that contain a separator character from colliding. */
+function hiddenCacheKey(vendorId: string, liveId: string) {
+  return JSON.stringify([vendorId, liveId]);
+}
+
 const hiddenCache = new Map<string, { expiresAt: number; ids: Promise<string[]> }>();
 
 /** Drop one live's cached hidden ids (the moderation action) or all of them (tests). */
 export function invalidateLiveHiddenMessageCache(vendorId?: string, liveId?: string) {
   if (vendorId === undefined || liveId === undefined) hiddenCache.clear();
-  else hiddenCache.delete(`${vendorId}:${liveId}`);
+  else hiddenCache.delete(hiddenCacheKey(vendorId, liveId));
 }
 
 /**
@@ -504,7 +509,7 @@ export function invalidateLiveHiddenMessageCache(vendorId?: string, liveId?: str
  * index range over that live's rows per TTL, shared by every viewer poll.
  */
 async function cachedHiddenMessageIds(database: LiveChatModels, vendorId: string, liveId: string, now: number) {
-  const key = `${vendorId}:${liveId}`;
+  const key = hiddenCacheKey(vendorId, liveId);
   const cached = hiddenCache.get(key);
   if (cached && cached.expiresAt > now) return cached.ids;
   hiddenCache.delete(key);
