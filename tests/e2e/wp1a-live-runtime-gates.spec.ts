@@ -122,13 +122,22 @@ test("uses the canonical runtime gates for VOD playback and invalid Live Input m
   ]);
   expect(pageResponse?.status()).toBe(200);
   expect(admissionResponse.status()).toBe(200);
+  // A7-06: admission cookies are per Live (`celebratedeal_live_viewer_<24 hex>`); the
+  // legacy shared names are no longer written.
   await expect.poll(async () => page.context().cookies()).toEqual(expect.arrayContaining([
     expect.objectContaining({
-      name: "celebratedeal_live_viewer",
+      name: expect.stringMatching(/^celebratedeal_live_viewer_[0-9a-f]{24}$/u),
       value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
       httpOnly: true,
     }),
+    expect.objectContaining({
+      name: expect.stringMatching(/^celebratedeal_live_pass_[0-9a-f]{24}$/u),
+      httpOnly: true,
+    }),
   ]));
+  const cookieNames = (await page.context().cookies()).map((cookie) => cookie.name);
+  expect(cookieNames).not.toContain("celebratedeal_live_viewer");
+  expect(cookieNames).not.toContain("celebratedeal_live_pass");
   await expect(page.locator("main").first()).toBeVisible();
 
   const playingSource = await getPlaybackSource(page);

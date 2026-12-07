@@ -391,6 +391,8 @@ describe("DELETE /api/live-admission", () => {
     expect(db.liveViewerSession.deleteMany).toHaveBeenCalledOnce();
     const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(cleared).toMatch(/Max-Age=0/iu);
+    // A pass issued before per-Live cookies is cleared on leaving too.
+    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
     expect(JSON.stringify(db.liveViewerSession.deleteMany.mock.calls)).not.toContain(token);
   });
 });

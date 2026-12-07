@@ -16,7 +16,7 @@ vi.mock("@/lib/rate-limit", () => rateLimit);
 import { GET, PUT } from "@/app/api/live-viewer-profile/route";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 import { interactionRoleAvatarUrl } from "@/lib/interaction-role";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { hashLiveViewerProfileKey, LIVE_VIEWER_PROFILE_COOKIE } from "@/lib/live-viewer-profile";
 
 const ORIGIN = "https://app.example.test";
@@ -33,11 +33,11 @@ function headers(cookie: string | null, extra: Record<string, string> = {}) {
   };
 }
 
-function getRequest(query = "vendorId=vendor-1&liveId=live-1", cookie: string | null = `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}`, extra: Record<string, string> = {}) {
+function getRequest(query = "vendorId=vendor-1&liveId=live-1", cookie: string | null = `${liveViewerSessionCookieName("live-1")}=${ADMISSION}`, extra: Record<string, string> = {}) {
   return new Request(`${ORIGIN}/api/live-viewer-profile?${query}`, { headers: headers(cookie, extra) });
 }
 
-function putRequest(body: unknown, cookie: string | null = `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}`) {
+function putRequest(body: unknown, cookie: string | null = `${liveViewerSessionCookieName("live-1")}=${ADMISSION}`) {
   return new Request(`${ORIGIN}/api/live-viewer-profile`, { method: "PUT", headers: headers(cookie), body: JSON.stringify(body) });
 }
 
@@ -83,7 +83,7 @@ describe("GET /api/live-viewer-profile", () => {
 
   it("returns the viewer's own profile, private and uncached", async () => {
     db.liveViewerProfile.findUnique.mockResolvedValue({ id: "profile-1", nickname: "小明", avatarSeed: "care-teal", normalizedNickname: "小明", lastActiveAt: new Date() });
-    const response = await GET(getRequest(undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
+    const response = await GET(getRequest(undefined, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toEqual({
@@ -99,7 +99,7 @@ describe("GET /api/live-viewer-profile", () => {
   it("suggests the verified registrant's own name when no profile exists", async () => {
     const chat = createFormSubmissionChatSessionToken({ submissionId: "submission-1", now: new Date() });
     db.formSubmission.findFirst.mockResolvedValue({ id: "submission-1", name: "王大明", email: "a@example.test", phone: null, formId: "form-1", live: { formId: "form-1" } });
-    const response = await GET(getRequest(undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(chat)}`));
+    const response = await GET(getRequest(undefined, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(chat)}`));
     expect(await response.json()).toEqual({ profile: null, suggestedNickname: "王大明", canSetNickname: true });
     expect(db.formSubmission.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ id: "submission-1", liveId: "live-1", verificationStatus: "VERIFIED", form: { vendorId: "vendor-1" } }),
@@ -110,14 +110,14 @@ describe("GET /api/live-viewer-profile", () => {
     db.liveViewerProfile.findUnique.mockResolvedValue({ id: "profile-1", nickname: "小雨", avatarSeed: "care-teal", normalizedNickname: null, lastActiveAt: new Date(0) });
     db.formSubmission.findFirst.mockResolvedValue({ id: "submission-1", name: "王大明", email: "a@example.test", phone: null, formId: "form-1", live: { formId: "form-1" } });
     const chat = createFormSubmissionChatSessionToken({ submissionId: "submission-1", now: new Date() });
-    const response = await GET(getRequest(undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(chat)}`));
+    const response = await GET(getRequest(undefined, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(chat)}`));
     expect(await response.json()).toEqual({ profile: null, suggestedNickname: "小雨", canSetNickname: true });
   });
 
   it("tells a blacklisted viewer the nickname step is unavailable, without saying why", async () => {
     db.blacklist.findMany.mockResolvedValue([{ identifier: hashLiveViewerToken(ADMISSION), identifierType: "visitor_id" }]);
     db.liveViewerProfile.findUnique.mockResolvedValue({ id: "profile-1", nickname: "小明", avatarSeed: "care-teal", normalizedNickname: "小明", lastActiveAt: new Date() });
-    const response = await GET(getRequest(undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
+    const response = await GET(getRequest(undefined, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
     expect(response.status).toBe(200);
     const payload = await response.json();
     expect(payload).toEqual({ profile: null, suggestedNickname: null, canSetNickname: false, reason: "unavailable" });
@@ -152,7 +152,7 @@ describe("PUT /api/live-viewer-profile", () => {
   });
 
   it("does not reissue the cookie for a returning viewer", async () => {
-    const response = await PUT(putRequest(body, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
+    const response = await PUT(putRequest(body, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
     expect(response.status).toBe(200);
     expect(setCookie(response, LIVE_VIEWER_PROFILE_COOKIE)).toBeNull();
   });
@@ -210,7 +210,7 @@ describe("PUT /api/live-viewer-profile", () => {
     expect(db.liveViewerProfile.upsert).not.toHaveBeenCalled();
 
     db.liveViewerProfile.findUnique.mockResolvedValue({ id: "profile-1" });
-    const renamed = await PUT(putRequest(body, `${LIVE_VIEWER_SESSION_COOKIE}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
+    const renamed = await PUT(putRequest(body, `${liveViewerSessionCookieName("live-1")}=${ADMISSION}; ${LIVE_VIEWER_PROFILE_COOKIE}=${PROFILE}`));
     expect(renamed.status).toBe(200);
   });
 

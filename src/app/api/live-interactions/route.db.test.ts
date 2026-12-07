@@ -321,4 +321,52 @@ describe("lucky draw entry identity (A7-06)", () => {
     expect((await enter(await newViewer())).status).toBe(200);
     expect((await enter(await newViewer())).status).toBe(200);
   });
+
+  it("lets many different verified registrants enter at the same moment, none told they already entered", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("slogan");
+    const entrants = await Promise.all(Array.from({ length: 12 }, async () => ({ person: await registrant(), token: await newViewer() })));
+    const replies = await Promise.all(entrants.map(({ person, token }) => enter(token, { registration: person.cookie })));
+    expect(replies.map((reply) => reply.status)).toEqual(Array<number>(12).fill(200));
+    expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(12);
+  });
+
+  it("keeps one entry when the same registration is sent from several admissions at once", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("all_viewers");
+    const person = await registrant();
+    const tokens = await Promise.all([newViewer(), newViewer(), newViewer()]);
+    const replies = await Promise.all(tokens.map((token) => enter(token, { registration: person.cookie })));
+    expect(replies.filter((reply) => reply.status === 200)).toHaveLength(1);
+    // The others are told they already entered (retried after the conflict), never "busy".
+    expect(replies.filter((reply) => reply.status === 409)).toHaveLength(2);
+    expect(await db.liveInteractionResponse.count({ where: { runId: run.id, formSubmissionId: person.id } })).toBe(1);
+  });
+
+  it("hands the anonymous allowance back for a double submit, so it only counts the entry that happened", async () => {
+    const { newViewer, enter } = await drawFixture("all_viewers");
+    const token = await newViewer();
+    const statuses = (await Promise.all([enter(token), enter(token)])).map((reply) => reply.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    // One entry used one of the 3: two more viewers fit and the next one does not.
+    expect((await enter(await newViewer())).status).toBe(200);
+    expect((await enter(await newViewer())).status).toBe(200);
+    expect((await enter(await newViewer())).status).toBe(429);
+  });
+
+  it("answers an exhausted allowance with a dedicated code", async () => {
+    const { newViewer, enter } = await drawFixture("all_viewers");
+    for (let index = 0; index < 3; index += 1) expect((await enter(await newViewer())).status).toBe(200);
+    const blocked = await enter(await newViewer());
+    expect(blocked.status).toBe(429);
+    expect(await blocked.json()).toMatchObject({ code: "draw_source_full" });
+  });
+
+  it("still caps one network when every request changes its User-Agent", async () => {
+    const { db, run, newViewer, enter } = await drawFixture("all_viewers");
+    for (let index = 0; index < 20; index += 1) expect((await enter(await newViewer(), { userAgent: `rotating-agent-${index}` })).status).toBe(200);
+    const blocked = await enter(await newViewer(), { userAgent: "rotating-agent-20" });
+    expect(blocked.status).toBe(429);
+    expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(20);
+    // Another network is unaffected.
+    expect((await enter(await newViewer(), { ip: "203.0.113.200", userAgent: "rotating-agent-21" })).status).toBe(200);
+  });
 });

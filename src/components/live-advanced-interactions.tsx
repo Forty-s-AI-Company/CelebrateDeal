@@ -45,9 +45,16 @@ function metadata(value: unknown): AdvancedInteractionMetadata | null {
   return value as AdvancedInteractionMetadata;
 }
 
+function interactionErrorMessage(status: number, code: string | null) {
+  if (code === "draw_source_full") return "這個網路本輪參加人數已滿，完成報名驗證後即可參加。";
+  if (code === "busy") return "目前參加人數較多，請再按一次。";
+  if (status === 409) return "這個互動已結束，或你已經參加過了。";
+  return "互動連線暫時忙碌，請再試一次。";
+}
+
 class InteractionRequestError extends Error {
-  constructor(public status: number) {
-    super(status === 409 ? "這個互動已結束，或你已經參加過了。" : "互動連線暫時忙碌，請再試一次。");
+  constructor(public status: number, code: string | null = null) {
+    super(interactionErrorMessage(status, code));
   }
 }
 
@@ -58,7 +65,10 @@ async function interactionRequest(body: Record<string, unknown>, signal?: AbortS
     headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
     body: JSON.stringify(body),
   });
-  if (!response.ok) throw new InteractionRequestError(response.status);
+  if (!response.ok) {
+    const failure = await response.json().catch(() => null) as { code?: unknown } | null;
+    throw new InteractionRequestError(response.status, typeof failure?.code === "string" ? failure.code : null);
+  }
   return await response.json() as { run?: PublicRun | null };
 }
 

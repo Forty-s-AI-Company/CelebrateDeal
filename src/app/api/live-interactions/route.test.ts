@@ -19,7 +19,8 @@ const mocks = vi.hoisted(() => ({
   findSpotlight: vi.fn(),
   countQuestions: vi.fn(),
   createQuestion: vi.fn(),
-  checkAccountRateLimit: vi.fn(),
+  consumeAccountRateLimit: vi.fn(),
+  refundAccountRateLimit: vi.fn(),
   findResponseByRegistration: vi.fn(),
 }));
 
@@ -39,6 +40,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({
     liveInteractionRun: { findFirst: mocks.findTransactionRun },
     formSubmission: { findFirst: mocks.findRegistration },
     paymentTransaction: { findFirst: mocks.findPaidTransaction },
+    $executeRaw: vi.fn(async () => 1),
     liveQuestion: { count: mocks.countQuestions, create: mocks.createQuestion },
     liveInteractionResponse: { count: mocks.countResponses, create: mocks.createResponse, findFirst: mocks.findResponseByRegistration },
   }),
@@ -49,7 +51,7 @@ vi.mock("@/lib/live-quota-admission", async (original) => ({
   hasActiveLiveViewerSession: mocks.activeViewer,
 }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
-vi.mock("@/lib/account-rate-limit", () => ({ checkAccountRateLimit: mocks.checkAccountRateLimit }));
+vi.mock("@/lib/account-rate-limit", () => ({ consumeAccountRateLimit: mocks.consumeAccountRateLimit, refundAccountRateLimit: mocks.refundAccountRateLimit }));
 vi.mock("@/lib/form-submission-chat-session", () => ({
   FORM_SUBMISSION_CHAT_SESSION_COOKIE: "celebratedeal_form_submission_chat_session",
   verifyFormSubmissionChatSessionToken: mocks.verifyRegistrationSession,
@@ -91,7 +93,8 @@ beforeEach(() => {
   mocks.countResponses.mockResolvedValue(1);
   mocks.findResponse.mockResolvedValue(null);
   mocks.findResponseByRegistration.mockReset().mockResolvedValue(null);
-  mocks.checkAccountRateLimit.mockReset().mockResolvedValue(null);
+  mocks.consumeAccountRateLimit.mockReset().mockResolvedValue({ allowed: true, count: 1, retryAfterSeconds: 1 });
+  mocks.refundAccountRateLimit.mockReset().mockResolvedValue(undefined);
   mocks.groupResponses.mockResolvedValue([{ value: "option-1", _count: { _all: 1 } }]);
   mocks.createResponse.mockResolvedValue({ id: "response-1" });
   mocks.findRegistration.mockResolvedValue({ id: "submission-1" });
@@ -156,7 +159,13 @@ describe("live interaction public contract", () => {
     if (failure === "changed") mocks.findTransactionRun.mockResolvedValue(null);
     else mocks.findTransactionRun.mockRejectedValue({ code: "P2034" });
     const response = await POST(request({ action: "respond", vendorId: "vendor-1", liveId: "live-1", runId: "run-poll", value: "option-1" }));
-    expect(response.status).toBe(409);
+    // A changed run is final (409). A serialization conflict is retried three times, then
+    // reported as busy (503, retryable) and never as "already responded".
+    expect(response.status).toBe(failure === "changed" ? 409 : 503);
+    if (failure === "serialization") {
+      expect(mocks.findTransactionRun).toHaveBeenCalledTimes(3);
+      expect(await response.json()).toMatchObject({ code: "busy" });
+    }
     expect(mocks.createResponse).not.toHaveBeenCalled();
     expect(mocks.findTransactionRun).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: "run-poll", vendorId: "vendor-1", liveId: "live-1", updatedAt, status: "active", startsAt: { lte: expect.any(Date) }, endsAt: { gt: expect.any(Date) } }) }));
   });
@@ -424,5 +433,69 @@ describe("live interaction public contract", () => {
     mocks.findSpotlight.mockResolvedValue({ id: "q-1", body: "精選問題", displayName: null, spotlightedAt: new Date() });
     const response = await GET(new Request("https://app.example.test/api/live-interactions?vendorId=vendor-1&liveId=live-1"));
     await expect(response.json()).resolves.toMatchObject({ runs: [], spotlight: { id: "q-1", body: "精選問題", displayName: null } });
+  });
+});
+
+describe("anonymous lucky draw allowance (A7-06)", () => {
+  function enter(headers: Record<string, string> = {}) {
+    mocks.verifyRegistrationSession.mockReturnValue(null);
+    mocks.findRun.mockResolvedValue({ id: "run-draw", vendorId: "vendor-1", liveId: "live-1", eventType: "lucky_draw", status: "active", updatedAt: new Date(), endsAt: new Date(Date.now() + 60_000), configuration: { kind: "lucky_draw", durationSec: 60, eligibility: "all_viewers", slogan: "" } });
+    return POST(new Request("https://app.example.test/api/live-interactions", {
+      method: "POST",
+      headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", ...headers },
+      body: JSON.stringify({ action: "respond", vendorId: "vendor-1", liveId: "live-1", runId: "run-draw", value: "entry" }),
+    }));
+  }
+
+  it("skips the allowance when no trusted client IP can be resolved", async () => {
+    const response = await enter();
+    expect(response.status).toBe(200);
+    expect(mocks.consumeAccountRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("counts a per network + browser bucket and a looser per network bucket, keyed by hashes only", async () => {
+    const response = await enter({ "x-forwarded-for": "203.0.113.9", "user-agent": "synthetic-agent" });
+    expect(response.status).toBe(200);
+    expect(mocks.consumeAccountRateLimit.mock.calls.map(([scope]) => scope)).toEqual(["live_draw_entry_source", "live_draw_entry_ip"]);
+    const subjects = mocks.consumeAccountRateLimit.mock.calls.map(([, subject]) => String(subject));
+    for (const subject of subjects) {
+      expect(subject).toMatch(/^run-draw:[0-9a-f]{64}$/u);
+      expect(subject).not.toContain("203.0.113.9");
+    }
+    expect(subjects[0]).not.toBe(subjects[1]);
+    expect(mocks.refundAccountRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("refuses with a dedicated code and hands the counts back when the allowance is used up", async () => {
+    mocks.consumeAccountRateLimit.mockResolvedValue({ allowed: false, count: 4, retryAfterSeconds: 60 });
+    const response = await enter({ "x-forwarded-for": "203.0.113.9" });
+    expect(response.status).toBe(429);
+    expect(await response.json()).toMatchObject({ code: "draw_source_full" });
+    expect(mocks.createResponse).not.toHaveBeenCalled();
+    expect(mocks.refundAccountRateLimit).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands the counts back when the entry itself fails", async () => {
+    mocks.createResponse.mockRejectedValue({ code: "P2002" });
+    const response = await enter({ "x-forwarded-for": "203.0.113.9" });
+    expect(response.status).toBe(409);
+    expect(mocks.consumeAccountRateLimit).toHaveBeenCalledTimes(2);
+    expect(mocks.refundAccountRateLimit).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not count a viewer who already entered", async () => {
+    mocks.findResponse.mockResolvedValue({ id: "earlier" });
+    mocks.createResponse.mockRejectedValue({ code: "P2002" });
+    expect((await enter({ "x-forwarded-for": "203.0.113.9" })).status).toBe(409);
+    expect(mocks.consumeAccountRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("fails closed and hands counts back when the limiter store is unavailable", async () => {
+    mocks.consumeAccountRateLimit.mockResolvedValueOnce({ allowed: true, count: 1, retryAfterSeconds: 1 }).mockRejectedValueOnce(new Error("db down"));
+    const response = await enter({ "x-forwarded-for": "203.0.113.9" });
+    expect(response.status).toBe(503);
+    expect(mocks.createResponse).not.toHaveBeenCalled();
+    // Only the count that was actually taken is handed back.
+    expect(mocks.refundAccountRateLimit).toHaveBeenCalledTimes(1);
   });
 });

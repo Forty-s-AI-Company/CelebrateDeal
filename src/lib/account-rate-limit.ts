@@ -56,6 +56,10 @@ export const ACCOUNT_RATE_LIMITS = {
   // admission cookie is cleared, while still letting a few viewers behind one
   // NAT share it. Nothing but the hash is stored.
   live_draw_entry_source: { limit: 3, windowMs: 60 * 60_000 },
+  // Looser cap on the same entries per run and network only (no User-Agent),
+  // so changing the User-Agent per request does not lift the limit entirely.
+  // Viewers behind one NAT share it, hence far above the per-browser cap.
+  live_draw_entry_ip: { limit: 20, windowMs: 60 * 60_000 },
   // Not account limits: the Cloudflare Stream ready fallback
   // (src/lib/cloudflare-stream-ready-sync.ts) reuses this table as a
   // cross-instance throttle on its outbound `GET /stream/{uid}` calls, keyed
@@ -153,6 +157,17 @@ export async function consumeAccountRateLimit(
     count,
     retryAfterSeconds: Math.max(1, Math.ceil(Number(row.retryAfterSeconds))),
   };
+}
+
+/**
+ * Gives back one attempt counted by `consumeAccountRateLimit`, for work that
+ * was counted up front but did not complete (best effort, never goes below
+ * zero; a bucket that held a single attempt is removed).
+ */
+export async function refundAccountRateLimit(scope: AccountRateLimitScope, subject: string, db: RawClient = getDb()) {
+  const keyHash = accountRateLimitKeyHash(scope, subject);
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
+  await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
 }
 
 /**
