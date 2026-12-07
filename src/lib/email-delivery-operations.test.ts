@@ -168,7 +168,12 @@ describe("email delivery merchant operations", () => {
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", OR: expect.any(Array) }) });
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: { startsWith: "daily_limit_deferred" } }) });
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: "daily_limit_skipped" }) });
-    expect(database.emailDelivery.count).toHaveBeenCalledTimes(4);
+    // A7-02 recheck R-4: held-back verification e-mails not resent yet, for this vendor only.
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", status: "suppressed", lastErrorCode: "recipient_verification_limit", manualRetryCount: 0 },
+    });
+    expect(result.counts.recipientLimitHeld).toBe(51);
+    expect(database.emailDelivery.count).toHaveBeenCalledTimes(5);
     expect(database.emailDelivery.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],

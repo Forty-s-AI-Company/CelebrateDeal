@@ -212,7 +212,10 @@ export function EmailDeliveryOperationsWorkbench({
   }
 
   const criteria = result.criteria;
-  const attentionCount = (result.counts.failed ?? 0) + (result.counts.exhausted ?? 0);
+  // A7-02 recheck R-4: the same rows as the 需要注意 filter, including
+  // verification e-mails the platform's abuse protection held back.
+  const recipientLimitHeld = result.counts.recipientLimitHeld ?? 0;
+  const attentionCount = (result.counts.failed ?? 0) + (result.counts.exhausted ?? 0) + recipientLimitHeld;
   const filterKey = `${criteria.query}:${criteria.status}:${criteria.trigger}:${state.status}:${state.message}`;
 
   return (
@@ -305,7 +308,9 @@ export function EmailDeliveryOperationsWorkbench({
       {attentionCount > 0 && criteria.status === "ALL" ? (
         <div className="flex items-start gap-2 rounded-md border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-900">
           <AlertTriangle className="mt-0.5 shrink-0" size={17} aria-hidden="true" />
-          <p>目前有 {attentionCount} 筆需要注意。可切換「需要注意」查看；系統不會因手動操作繞過退訂或新版排程。</p>
+          <p>
+            目前有 {attentionCount} 筆需要注意{recipientLimitHeld > 0 ? `，其中 ${recipientLimitHeld} 封驗證信因平台防濫用保護暫未寄出，可按「補寄一次」` : ""}。可切換「需要注意」查看；系統不會因手動操作繞過退訂或新版排程。
+          </p>
         </div>
       ) : null}
 

@@ -180,7 +180,7 @@ export async function loadEmailDeliverySearchResult(
   dailyLimitPolicy?: EmailDailyLimitPolicy,
 ): Promise<EmailDeliverySearchResult> {
   const where = buildEmailDeliveryWhere(vendorId, criteria);
-  const [totalItems, grouped, activeSuppressionCount, dailyUsage] = await Promise.all([
+  const [totalItems, grouped, activeSuppressionCount, recipientLimitHeldCount, dailyUsage] = await Promise.all([
     database.emailDelivery.count({ where }),
     database.emailDelivery.groupBy({
       by: ["status"],
@@ -189,6 +189,11 @@ export async function loadEmailDeliverySearchResult(
     }),
     database.emailSuppression.count({
       where: { vendorId, resubscribedAt: null },
+    }),
+    // A7-02 recheck R-4: held-back verification e-mails not resent yet count
+    // as needing attention, as in the ATTENTION filter.
+    database.emailDelivery.count({
+      where: { vendorId, status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE, manualRetryCount: 0 },
     }),
     loadEmailDailyUsage(database, vendorId, now, dailyLimitPolicy),
   ]);
@@ -236,6 +241,7 @@ export async function loadEmailDeliverySearchResult(
     counts: {
       ...Object.fromEntries(grouped.map((entry) => [entry.status, entry._count._all])),
       activeSuppressions: activeSuppressionCount,
+      recipientLimitHeld: recipientLimitHeldCount,
     },
     dailyUsage,
     totalItems,

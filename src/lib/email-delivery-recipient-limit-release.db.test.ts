@@ -229,6 +229,31 @@ describe("one-time resend of a held-back verification e-mail (A7-02 review M-1 C
     await expect(release(other.vendor.id, other.deliveryId)).resolves.toEqual({ status: "released" });
   });
 
+  it("never lets concurrent resends to different mailboxes exceed the vendor's daily total (recheck2)", async () => {
+    const vendor = await createVendor();
+    const room = 2;
+    // Earlier resends to other mailboxes leave room for two more today.
+    const resent = [];
+    for (let index = 0; index < RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY - room; index += 1) {
+      resent.push((await ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_race_prev_${unique()}`, `race-prev-${index}-${unique()}@example.test`))).deliveryId);
+    }
+    await getDb().emailDelivery.updateMany({ where: { id: { in: resent } }, data: { manualRetryCount: 1 } });
+    // Five held-back e-mails, each to its own mailbox.
+    const held = [];
+    for (let mailboxIndex = 0; mailboxIndex < 5; mailboxIndex += 1) {
+      const mailbox = `race-${mailboxIndex}-${unique()}@example.test`;
+      for (let index = 0; index < REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT; index += 1) {
+        await ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_race_fill_${unique()}`, mailbox));
+      }
+      held.push(await heldRow(vendor, mailbox));
+    }
+
+    const results = await Promise.all(held.map((id) => release(vendor.id, id)));
+    expect(results.filter((result) => result.status === "released")).toHaveLength(room);
+    expect(results.filter((result) => result.status === "vendor_release_limited")).toHaveLength(held.length - room);
+    expect(await getDb().emailDelivery.count({ where: { vendorId: vendor.id, manualRetryCount: { gt: 0 } } })).toBe(RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY);
+  });
+
   it("lets each vendor resend once to the same mailbox (recheck R-1)", async () => {
     const { vendor, mailbox, deliveryId } = await heldBackVerification();
     const other = await createVendor();

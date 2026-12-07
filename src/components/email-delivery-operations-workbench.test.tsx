@@ -142,6 +142,22 @@ describe("EmailDeliveryOperationsWorkbench", () => {
     expect(renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />)).not.toContain("release:");
   });
 
+  it("counts held-back verification e-mails as needing attention, even with no failed mail (A7-02 recheck R-4)", () => {
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, counts: { recipientLimitHeld: 2, activeSuppressions: 0 } } };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(html).toMatch(/需要注意<\/p><p class="[^"]*">2<\/p>/u);
+    expect(html).toContain("目前有 2 筆需要注意，其中 2 封驗證信因平台防濫用保護暫未寄出，可按「補寄一次」。");
+
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, counts: { failed: 1, exhausted: 1, recipientLimitHeld: 1, activeSuppressions: 0 } } };
+    expect(renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />)).toContain("目前有 3 筆需要注意，其中 1 封驗證信");
+
+    // Without held-back e-mails the hint stays as before.
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, counts: { failed: 1, activeSuppressions: 0 } } };
+    const plain = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(plain).toContain("目前有 1 筆需要注意。可切換");
+    expect(plain).not.toContain("平台防濫用保護");
+  });
+
   it("explains a sequence e-mail held back because the recipient bought (「買了就停」)", () => {
     const item = {
       id: "email_sequence_purchased",
