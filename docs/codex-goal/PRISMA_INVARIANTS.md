@@ -1186,7 +1186,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 為了量「註冊到首次發布要多久」「多少商家完成上線導引、花多久」，在 `Vendor` 記兩個時間點。
 
-- `20261208120000_vendor_activation_milestones`：forward-only、純新增，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
+- `20261208121000_vendor_activation_milestones`：forward-only、純新增，排在 master 的 `20261206120000_email_delivery_provider_message_id_idx` 之後，也排在同批 A7 分支的 `20261208120000`～`20261208120700` 之後（為避免與 a7-02 的 `20261208120000_email_delivery_platform_recipient_hash` 同時間戳，改名為 `121000`）；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
 - 回填（同一個 migration，保守）：只回填 `firstPublishedAt`，取該商家所有專案（含封存）`SalesProject.publishedAt` 的最小值，條件是 `Vendor.firstPublishedAt IS NULL`。專案重新發布會覆寫 `publishedAt`，所以回填值只可能比實際首次發布晚、不會更早。只發布過獨立名單一頁式網站或沒有專案的直播的商家，沒有可靠的歷史時間，保持 NULL；`onboardingCompletedAt` 全部保持 NULL（完成狀態是即時計算、從未存過）。raw SQL 不動 `Vendor.updatedAt`。
 - 寫入（`src/lib/vendor-activation-milestones.ts`）：一律 `vendor.updateMany({ where: { id: vendorId, <欄位>: null } })`，只在第一次寫入；之後再次發布、取消發布、導引退回未完成都不覆寫、不清除。`vendorId` 只來自已驗證的商家 context。寫入點都在主要寫入 commit 之後，經 `...Safely` 包裝：失敗只回報 `captureOperationalError`（`source: activation_milestone`），不會讓發布或頁面失敗。
   - `firstPublishedAt`：`publishSalesProjectAction`（更新成功後）；`publishLandingPage`（交易內判斷「現在就能公開」＝獨立名單一頁式網站或專案已發布，commit 後寫入；專案未發布時由專案發布負責）；直播儲存（`commitLiveDraft` 之後，只在這次儲存把直播從非公開狀態改成 `scheduled`／`live`，且沒有未發布的專案擋住時；直播以 `{ id, vendorId }` 重讀）。

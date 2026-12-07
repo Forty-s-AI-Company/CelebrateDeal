@@ -193,7 +193,7 @@ describe("conditional writes", () => {
 });
 
 describe("migration backfill", () => {
-  const migration = readFileSync(path.join(process.cwd(), "prisma/migrations/20261208120000_vendor_activation_milestones/migration.sql"), "utf8");
+  const migration = readFileSync(path.join(process.cwd(), "prisma/migrations/20261208121000_vendor_activation_milestones/migration.sql"), "utf8");
   const backfill = migration.slice(migration.indexOf("UPDATE \"Vendor\""));
 
   it("is forward-only: two nullable columns and one conditional UPDATE, nothing dropped", () => {
