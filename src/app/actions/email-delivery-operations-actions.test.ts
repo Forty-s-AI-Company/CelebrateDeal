@@ -166,6 +166,8 @@ describe("manageEmailDeliveriesAction", () => {
   it.each([
     ["ineligible", "error", "尚未補寄過"],
     ["recipient_suppressed", "error", "退信或檢舉"],
+    ["recipient_release_limited", "error", "24 小時內已補寄過"],
+    ["vendor_release_limited", "error", "補寄次數已達上限"],
     ["stale", "success", "不會補寄"],
     ["conflict", "error", "重新整理"],
     ["missing", "error", "找不到這筆寄送紀錄"],

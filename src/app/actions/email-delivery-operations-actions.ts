@@ -102,6 +102,10 @@ function releaseOutcomeMessage(
       return { status: "success", message: "已補寄這封驗證信，背景工作稍後寄出。每封只能補寄一次。" };
     case "stale":
       return { status: "success", message: "這筆報名已驗證、已更新或連結已過期，舊信已停止，不會補寄。" };
+    case "recipient_release_limited":
+      return { status: "error", message: "這個收件者 24 小時內已補寄過一封驗證信，請明天再試。" };
+    case "vendor_release_limited":
+      return { status: "error", message: "24 小時內的補寄次數已達上限（20 封），請明天再試。" };
     case "recipient_suppressed":
       return { status: "error", message: "這個收件者曾退信或檢舉，為保護寄信信譽，不能補寄。" };
     case "conflict":

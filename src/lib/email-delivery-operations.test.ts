@@ -112,7 +112,11 @@ describe("email delivery merchant operations", () => {
     expect(vendorA).toMatchObject({
       vendorId: "vendor-a",
       recipientHash: expect.any(String),
-      status: { in: ["failed", "exhausted"] },
+      // A7-02 recheck R-2: a verification e-mail the cap held back needs attention too.
+      OR: [
+        { status: { in: ["failed", "exhausted"] } },
+        { status: "suppressed", lastErrorCode: "recipient_verification_limit", manualRetryCount: 0 },
+      ],
     });
     expect(vendorA.recipientHash).not.toBe(vendorB.recipientHash);
     expect(JSON.stringify(vendorA)).not.toContain("Lead@Example.Test");

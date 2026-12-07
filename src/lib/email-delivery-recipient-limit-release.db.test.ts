@@ -7,10 +7,12 @@ vi.mock("@/lib/email", async (importOriginal) => ({
   sendTransactionalEmail: provider.send,
 }));
 
+import { Prisma } from "@prisma/client";
 import { getDb } from "@/lib/db";
 import { dispatchEmailDelivery, ensureFormSubmissionVerificationDelivery } from "@/lib/email-delivery";
 import { createEmailRecipientHash, createPlatformRecipientHash } from "@/lib/email-delivery-pii";
 import {
+  RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY,
   REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT,
   REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
 } from "@/lib/email-delivery-limits";
@@ -66,6 +68,27 @@ function verification(vendor: { id: string; name: string }, submissionId: string
   };
 }
 
+/** A pending registration of `email` whose verification e-mail the cap holds back. */
+async function heldRow(vendor: { id: string; name: string }, email: string, options: { expired?: boolean } = {}) {
+  const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic", slug: `a7-02-release-${unique()}`, headline: "Synthetic", fields: [] } });
+  const submissionId = `formsub_release_${unique()}`;
+  await getDb().formSubmission.create({
+    data: {
+      id: submissionId,
+      formId: form.id,
+      name: "Synthetic",
+      email,
+      verificationStatus: "UNVERIFIED",
+      verificationVersion: 1,
+      verificationExpiresAt: new Date(Date.now() + (options.expired ? -HOUR : 48 * HOUR)),
+    },
+  });
+  const held = await ensureFormSubmissionVerificationDelivery(verification(vendor, submissionId, email));
+  expect(held.status).toBe("recipient_limited");
+  auditTargets.push(held.deliveryId);
+  return held.deliveryId;
+}
+
 /** A pending registration whose verification e-mail the cap held back. */
 async function heldBackVerification(options: { expired?: boolean } = {}) {
   const vendor = await createVendor();
@@ -92,8 +115,8 @@ async function heldBackVerification(options: { expired?: boolean } = {}) {
   return { vendor, mailbox, deliveryId: held.deliveryId };
 }
 
-function release(vendorId: string, deliveryId: string, actorId = "member_owner") {
-  return releaseRecipientLimitedVerification({ vendorId, deliveryId, actorId, actorLabel: "owner", ipAddress: "127.0.0.1", userAgent: "synthetic" });
+function release(vendorId: string, deliveryId: string, actorId = "member_owner", now?: Date) {
+  return releaseRecipientLimitedVerification({ vendorId, deliveryId, actorId, actorLabel: "owner", ipAddress: "127.0.0.1", userAgent: "synthetic", now });
 }
 
 describe("one-time resend of a held-back verification e-mail (A7-02 review M-1 C)", () => {
@@ -168,6 +191,70 @@ describe("one-time resend of a held-back verification e-mail (A7-02 review M-1 C
     expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: deliveryId }, select: { status: true, lastErrorCode: true } }))
       .toEqual({ status: "superseded", lastErrorCode: "verification_superseded" });
     expect(await getDb().auditLog.count({ where: { targetId: deliveryId, action: "email_delivery_retry_rejected_stale" } })).toBe(1);
+  });
+
+  it("resends to one mailbox at most once a day per vendor, whatever spelling each row has (recheck R-1)", async () => {
+    const { vendor, mailbox, deliveryId } = await heldBackVerification();
+    // More registrations of the same mailbox with +tag spellings: each a new row the cap holds back.
+    const tagged = [
+      await heldRow(vendor, mailbox.replace("@", "+1@")),
+      await heldRow(vendor, mailbox.replace("@", "+2@").toUpperCase()),
+    ];
+    await expect(release(vendor.id, deliveryId)).resolves.toEqual({ status: "released" });
+    for (const id of tagged) {
+      await expect(release(vendor.id, id)).resolves.toEqual({ status: "recipient_release_limited" });
+      expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id }, select: { status: true, manualRetryCount: true } }))
+        .toEqual({ status: "suppressed", manualRetryCount: 0 });
+    }
+    expect(await getDb().auditLog.count({ where: { targetId: { in: tagged } } })).toBe(0);
+    // A day after the resend the vendor may resend to that mailbox again.
+    await expect(release(vendor.id, tagged[0]!, "member_owner", new Date(Date.now() + 24 * HOUR + 60_000)))
+      .resolves.toEqual({ status: "released" });
+  });
+
+  it("caps a vendor's resends in any 24 hours, and another vendor keeps its own count (recheck R-1)", async () => {
+    const { vendor, deliveryId } = await heldBackVerification();
+    // The vendor already resent the daily total to other mailboxes (simulated
+    // as resent rows: hash, manualRetryCount > 0, createdAt within the day).
+    const resent = [];
+    for (let index = 0; index < RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY; index += 1) {
+      resent.push((await ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_total_${unique()}`, `total-${index}-${unique()}@example.test`))).deliveryId);
+    }
+    await getDb().emailDelivery.updateMany({ where: { id: { in: resent } }, data: { manualRetryCount: 1 } });
+    await expect(release(vendor.id, deliveryId)).resolves.toEqual({ status: "vendor_release_limited" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: deliveryId }, select: { status: true } })).toEqual({ status: "suppressed" });
+
+    // Another vendor's resends are counted separately.
+    const other = await heldBackVerification();
+    await expect(release(other.vendor.id, other.deliveryId)).resolves.toEqual({ status: "released" });
+  });
+
+  it("lets each vendor resend once to the same mailbox (recheck R-1)", async () => {
+    const { vendor, mailbox, deliveryId } = await heldBackVerification();
+    const other = await createVendor();
+    // The other vendor's first e-mail goes out (its daily guarantee); its second is held back.
+    await expect(ensureFormSubmissionVerificationDelivery(verification(other, `formsub_other_${unique()}`, mailbox))).resolves.toMatchObject({ status: "queued" });
+    const otherHeld = await heldRow(other, mailbox.replace("@", "+other@"));
+    await expect(release(vendor.id, deliveryId)).resolves.toEqual({ status: "released" });
+    await expect(release(other.id, otherHeld)).resolves.toEqual({ status: "released" });
+  });
+
+  it("reads a vendor's earlier resend to the mailbox through the partial index (recheck R-1)", async () => {
+    const vendor = await createVendor();
+    for (let index = 0; index < 30; index += 1) {
+      await ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_rplan_${unique()}`, `rplan-${index}-${unique()}@example.test`));
+    }
+    await getDb().$executeRawUnsafe(`ANALYZE "EmailDelivery"`);
+    const hash = createPlatformRecipientHash(`rplan-target-${unique()}@example.test`);
+    const plan = await getDb().$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
+      return tx.$queryRaw<Array<{ "QUERY PLAN": string }>>(Prisma.sql`
+        EXPLAIN SELECT "id" FROM "EmailDelivery"
+        WHERE "platformRecipientHash" = ${hash} AND "vendorId" = ${vendor.id} AND "manualRetryCount" > 0
+          AND "createdAt" > ${new Date(Date.now() - 24 * HOUR)}
+        LIMIT 1`);
+    });
+    expect(plan.map((row) => row["QUERY PLAN"]).join("\n")).toContain("EmailDelivery_platformRecipientHash_createdAt_idx");
   });
 
   it("never touches a row the cap did not hold back", async () => {

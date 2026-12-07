@@ -10,6 +10,8 @@ import {
   isDailyLimitDeferredCode,
   loadEmailDailyUsage,
   parseDailyLimitReleasedCode,
+  RECIPIENT_LIMIT_RELEASES_PER_MAILBOX_PER_VENDOR_DAILY,
+  RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY,
   REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
   underlyingDeliveryErrorCode,
   type EmailDailyLimitPolicy,
@@ -157,7 +159,14 @@ export function buildEmailDeliveryWhere(
       where.id = criteria.query;
     }
   }
-  if (criteria.status === "ATTENTION") where.status = { in: ["failed", "exhausted"] };
+  if (criteria.status === "ATTENTION") {
+    // A7-02 recheck R-2: a verification e-mail the per-mailbox cap held back
+    // and nobody has resent yet also needs the merchant's attention.
+    where.OR = [
+      { status: { in: ["failed", "exhausted"] } },
+      { status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE, manualRetryCount: 0 },
+    ];
+  }
   else if (criteria.status !== "ALL") where.status = criteria.status;
   if (criteria.trigger !== "ALL") where.trigger = criteria.trigger;
   return where;
@@ -405,9 +414,20 @@ export function canReleaseRecipientLimitedVerification(delivery: {
     && delivery.manualRetryCount === 0;
 }
 
+const RELEASE_VENDOR_LOCK_NAMESPACE = "registration-verification-release-vendor:";
+
 export type ReleaseRecipientLimitedVerificationResult =
   | { status: "released" }
-  | { status: "missing" | "ineligible" | "recipient_suppressed" | "stale" | "conflict" };
+  | {
+    status:
+      | "missing"
+      | "ineligible"
+      | "recipient_suppressed"
+      | "recipient_release_limited"
+      | "vendor_release_limited"
+      | "stale"
+      | "conflict";
+  };
 
 /**
  * A7-02 review M-1 (C): the vendor's owner or admin sends one verification
@@ -416,9 +436,24 @@ export type ReleaseRecipientLimitedVerificationResult =
  *
  * - Once: only a row with no manual action yet qualifies, and the update
  *   counts one, so the same row never qualifies again.
- * - Verification e-mails ignore unsubscribes (`isSuppressionExempt`), but a
- *   hand resend never goes to an address this vendor has a bounce or
- *   complaint suppression for (any reason other than an unsubscribe).
+ * - Recheck R-1: each resend bypasses the per-mailbox cap, so resends have
+ *   their own caps: one per mailbox per vendor in any 24 hours (a vendor
+ *   cannot resend `victim+1@…`, `victim+2@…` rows one after another) and
+ *   RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY per vendor in any 24 hours.
+ *   A resent row carries the platform hash, `manualRetryCount > 0` and its
+ *   resend time as `createdAt`, so the first is read through the partial
+ *   index "EmailDelivery_platformRecipientHash_createdAt_idx" and the second
+ *   through `[vendorId, trigger, createdAt]`. A per-vendor advisory lock,
+ *   taken before the mailbox lock (the order is always vendor, then mailbox;
+ *   registrations take only the mailbox lock), keeps concurrent resends to
+ *   different mailboxes within the vendor's total.
+ * - Recheck R-3: this is the only bounce / complaint check a verification
+ *   e-mail ever gets: dispatch exempts verification e-mails from every
+ *   suppression (`isSuppressionExempt`). It reads only this vendor's
+ *   suppression list (rows are per vendor and recipient hash), so a bounce or
+ *   complaint recorded under another vendor is not seen, nor is one that
+ *   arrives between this check and the send. Unsubscribes do not stop it
+ *   (any reason other than `recipient_request` does).
  * - The resent e-mail bypasses the cap but counts towards it, like the
  *   per-vendor first e-mail (it carries the platform hash from now on).
  * - The audit row holds ids and statuses only, never the address.
@@ -472,7 +507,31 @@ export async function releaseRecipientLimitedVerification(input: {
   } satisfies Prisma.EmailDeliveryWhereInput;
 
   return database.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${RELEASE_VENDOR_LOCK_NAMESPACE + input.vendorId}, 0))`;
     await lockVerificationRecipient(tx, platformRecipientHash);
+    const dayAgo = new Date(now.getTime() - 24 * 60 * 60_000);
+    const releasedToMailbox = await tx.emailDelivery.findMany({
+      where: { platformRecipientHash, vendorId: input.vendorId, manualRetryCount: { gt: 0 }, createdAt: { gt: dayAgo } },
+      select: { id: true },
+      take: RECIPIENT_LIMIT_RELEASES_PER_MAILBOX_PER_VENDOR_DAILY,
+    });
+    if (releasedToMailbox.length >= RECIPIENT_LIMIT_RELEASES_PER_MAILBOX_PER_VENDOR_DAILY) {
+      return { status: "recipient_release_limited" as const };
+    }
+    const releasedByVendor = await tx.emailDelivery.findMany({
+      where: {
+        vendorId: input.vendorId,
+        trigger: "form_submission_verification",
+        createdAt: { gt: dayAgo },
+        manualRetryCount: { gt: 0 },
+        platformRecipientHash: { not: null },
+      },
+      select: { id: true },
+      take: RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY,
+    });
+    if (releasedByVendor.length >= RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY) {
+      return { status: "vendor_release_limited" as const };
+    }
     const suppression = await tx.emailSuppression.findUnique({
       where: { vendorId_recipientHash: { vendorId: input.vendorId, recipientHash: candidate.recipientHash } },
       select: { reason: true, resubscribedAt: true },
