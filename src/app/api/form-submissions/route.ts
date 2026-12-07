@@ -682,10 +682,9 @@ async function enqueueSubmissionVerificationSafely({
     // A7-02 (SEC-09): an e-mail the per-mailbox cap held back
     // (`recipient_limited`, recorded on its delivery row) counts as handled:
     // the registration succeeds and the response is the same, so it never
-    // tells a stranger how many e-mails an address has been sent. Any other
-    // suppression keeps the 503 retry contract.
-    const status: string = delivery.status;
-    return status !== "suppressed";
+    // tells a stranger how many e-mails an address has been sent. A result
+    // this route does not know keeps the 503 retry contract.
+    return HANDLED_VERIFICATION_RESULTS.has(delivery.status);
   } catch (error) {
     try {
       captureOperationalError(error, {
@@ -697,6 +696,21 @@ async function enqueueSubmissionVerificationSafely({
       // Monitoring must not expose contact data or change the durable state.
     }
     return false;
+  }
+}
+
+const HANDLED_VERIFICATION_RESULTS: ReadonlySet<string> = new Set(["queued", "duplicate", "recipient_limited"]);
+
+/**
+ * A7-02 review m-3: one line per honeypot hit, so a merchant whose real
+ * registrants are caught (an autofill that fills hidden fields) shows up in
+ * the logs. Only ids and the time: never the name, address or the field's text.
+ */
+function logHoneypotHit(vendorId: string, formId: string) {
+  try {
+    console.info(JSON.stringify({ event: "registration_honeypot_hit_v1", vendorId, formId, at: new Date().toISOString() }));
+  } catch {
+    // Observability must not change the response.
   }
 }
 
@@ -716,6 +730,7 @@ function availablePublicForm<T extends { isActive: boolean; vendor: VendorSuspen
  */
 function validatedAnswersOrResponse(input: {
   request: Request;
+  vendorId: string;
   specs: RegistrationFormFieldSpec[];
   submission: z.infer<typeof SubmissionPayload>;
   liveId: string | null;
@@ -725,6 +740,15 @@ function validatedAnswersOrResponse(input: {
   const answers = validateRegistrationFormAnswers(input.specs, input.submission.payload);
   if (!answers.success) return { response: NextResponse.json({ error: "Invalid form answers" }, { status: 400 }) };
   if (input.submission[REGISTRATION_HONEYPOT_FIELD]?.trim()) {
+    logHoneypotHit(input.vendorId, input.submission.formId);
+    // The decoy id is the id a real registration of this form, Live and
+    // address has (or would have). Status, body and redirect match a real
+    // success; the cookies and the order of checks differ on purpose
+    // (review m-4). In particular no LINE binding capability is issued for
+    // the decoy: it may be a real person's registration, and the capability
+    // would let whoever filled the honeypot bind their LINE to it. The raw
+    // submission cookie it gets is no credential (as on a repeated
+    // registration). A real registrant never fills the hidden field.
     const decoyId = stableSubmissionId(input.submission.formId, input.liveId, input.email);
     return { response: submissionResponse(input.request, input.submission.redirectTo, input.isNativeFormPost, decoyId) };
   }
@@ -791,7 +815,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
   if (!fieldSpecs.success) {
     return NextResponse.json({ error: "Form configuration unavailable" }, { status: 503 });
   }
-  const normalizedFieldAnswers = validatedAnswersOrResponse({ request, specs: fieldSpecs.data, submission: parsed.data, liveId: submittedLiveId, email, isNativeFormPost });
+  const normalizedFieldAnswers = validatedAnswersOrResponse({ request, vendorId: form.vendorId, specs: fieldSpecs.data, submission: parsed.data, liveId: submittedLiveId, email, isNativeFormPost });
   if ("response" in normalizedFieldAnswers) return normalizedFieldAnswers.response;
 
   const missingLiveResponse = await missingLiveSelectionResponse({ submittedLiveId, formId: form.id, vendorId: form.vendorId, hideExpiredSessions: form.hideExpiredSessions });

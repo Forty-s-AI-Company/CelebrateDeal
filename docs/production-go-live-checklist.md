@@ -68,6 +68,7 @@
 - [ ] Production migration 前備份已建立（Supabase managed snapshot 或已簽核的加密自管邏輯備份）
 - [ ] `npm run db:migrate:deploy` 對 production DB 成功
 - [ ] `npm run db:migrate:status` 顯示 up to date
+- [ ] **先 migrate、再部署程式**（A7-02 起特別注意）：`EmailDelivery.platformRecipientHash`（`20261208120000`／`20261208120100`）還沒套用到 Production 時就上新程式，Prisma 查詢會找不到欄位，**全平台寄信都會失敗、報名回 503**。Production 必須先跑 Production migrate；staging 由 build 指令先 migrate，不需特別處理。套索引前先查 `pg_relation_size('"EmailDelivery"')` 與資料列數，`MIGRATION_SESSION_OPTIONS` 的 `statement_timeout` 是 60 秒（細節見 `docs/codex-goal/PRISMA_INVARIANTS.md` 2026-12-08 段落）
 - [ ] `SEED_MODE=production-bootstrap npm run db:seed` 成功
 - [ ] `npm run preflight` 通過
 - [ ] CI `lint / typecheck / test / e2e:smoke / build / preflight` 全部通過

@@ -1105,6 +1105,11 @@ const SYSTEM_NOTICE_GREETING = "您好";
  * `suppressed` / REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE (the merchant's
  * delivery log shows why), and the result is `recipient_limited`; the caller
  * answers the registration exactly as if the e-mail had been queued.
+ *
+ * A7-02 review M-1 (A): each vendor may still queue one verification e-mail
+ * per mailbox in any 24 hours over the cap, so someone spraying an address
+ * across many vendors cannot stop a real registrant's e-mail elsewhere. That
+ * e-mail still carries the hash and counts towards the cap.
  */
 export async function ensureFormSubmissionVerificationDelivery(
   input: FormSubmissionVerificationDeliveryInput,
@@ -1143,7 +1148,7 @@ export async function ensureFormSubmissionVerificationDelivery(
       // Serializes this mailbox only, so two concurrent registrations cannot
       // both take its last slot. One delivery id always belongs to one
       // mailbox, so a concurrent duplicate of this delivery waits here too.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${VERIFICATION_RECIPIENT_LOCK_NAMESPACE + platformRecipientHash}, 0))`;
+      await lockVerificationRecipient(tx, platformRecipientHash);
       const existing = await tx.emailDelivery.findUnique({
         where: { id: deliveryId },
         select: { id: true, vendorId: true, status: true, lastErrorCode: true },
@@ -1155,7 +1160,7 @@ export async function ensureFormSubmissionVerificationDelivery(
           existing.vendorId === input.vendorId
           && existing.status === "suppressed"
           && existing.lastErrorCode === REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE
-          && !await verificationRecipientCapReached(tx, platformRecipientHash, now)
+          && !await verificationRecipientCapReached(tx, platformRecipientHash, input.vendorId, now)
         ) {
           const released = await tx.emailDelivery.updateMany({
             where: { id: deliveryId, vendorId: input.vendorId, status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE },
@@ -1167,7 +1172,7 @@ export async function ensureFormSubmissionVerificationDelivery(
         }
         return { status: "duplicate" as const, deliveryId: existing.id, deliveryStatus: existing.status };
       }
-      const capped = await verificationRecipientCapReached(tx, platformRecipientHash, now);
+      const capped = await verificationRecipientCapReached(tx, platformRecipientHash, input.vendorId, now);
       const delivery = await tx.emailDelivery.create({
         data: {
           id: deliveryId,
@@ -1182,9 +1187,10 @@ export async function ensureFormSubmissionVerificationDelivery(
           maxAttempts: MAX_ATTEMPTS,
           nextAttemptAt: capped ? null : now,
           lastErrorCode: capped ? REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE : null,
-          // Only e-mails actually queued carry the hash, so the cap reads at
-          // most the daily limit of rows per mailbox, however many held-back
-          // attempts someone makes.
+          // Only e-mails actually queued carry the hash, so the rows the cap
+          // reads per mailbox stay bounded (the daily limit, plus at most one
+          // per vendor and the merchants' one-time resends), however many
+          // held-back attempts someone makes.
           platformRecipientHash: capped ? null : platformRecipientHash,
           // The same clock as the cap.
           createdAt: now,
@@ -1208,26 +1214,54 @@ const VERIFICATION_RECIPIENT_LOCK_NAMESPACE = "registration-verification-recipie
 const HOUR_MS = 60 * 60_000;
 
 /**
- * Whether this mailbox was already sent REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT
+ * A7-02: serializes every change to one mailbox's verification e-mail count
+ * until the transaction ends. Must be the first statement of a READ COMMITTED
+ * transaction (Prisma's default here); 不可改成更高隔離層級. Under REPEATABLE
+ * READ or SERIALIZABLE the snapshot is taken when this statement starts,
+ * before the lock is granted, so the count read after it would miss the rows
+ * the previous lock holder just committed and two registrations could share
+ * the last slot.
+ */
+export async function lockVerificationRecipient(
+  tx: Pick<Prisma.TransactionClient, "$executeRaw">,
+  platformRecipientHash: string,
+) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${VERIFICATION_RECIPIENT_LOCK_NAMESPACE + platformRecipientHash}, 0))`;
+}
+
+/**
+ * Whether this vendor's next verification e-mail to this mailbox is held back:
+ * the mailbox was already sent REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT
  * verification e-mails in the last hour, or the daily limit in the last 24
- * hours, under any vendor. Reads at most the daily limit of rows through the
+ * hours, under any vendor, and this vendor already queued one in the last 24
+ * hours (review M-1 A: each vendor's first one goes out). Both queries use the
  * partial index "EmailDelivery_platformRecipientHash_createdAt_idx" (only
- * queued verification e-mails carry the hash).
+ * queued verification e-mails carry the hash): the first reads at most the
+ * daily limit of rows; the second runs only over the cap and filters that
+ * mailbox's last-24-hour rows by vendor.
  */
 async function verificationRecipientCapReached(
   tx: Pick<Prisma.TransactionClient, "emailDelivery">,
   platformRecipientHash: string,
+  vendorId: string,
   now: Date,
 ) {
+  const dayAgo = new Date(now.getTime() - 24 * HOUR_MS);
   const recent = await tx.emailDelivery.findMany({
-    where: { platformRecipientHash, createdAt: { gt: new Date(now.getTime() - 24 * HOUR_MS) } },
+    where: { platformRecipientHash, createdAt: { gt: dayAgo } },
     orderBy: { createdAt: "desc" },
     take: REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT,
     select: { createdAt: true },
   });
-  if (recent.length >= REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT) return true;
   const hourAgo = now.getTime() - HOUR_MS;
-  return recent.filter((row) => row.createdAt.getTime() > hourAgo).length >= REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT;
+  const overCap = recent.length >= REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT
+    || recent.filter((row) => row.createdAt.getTime() > hourAgo).length >= REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT;
+  if (!overCap) return false;
+  const vendorAlreadySent = await tx.emailDelivery.findFirst({
+    where: { platformRecipientHash, vendorId, createdAt: { gt: dayAgo } },
+    select: { id: true },
+  });
+  return vendorAlreadySent !== null;
 }
 
 export type FixedSessionCancelledDeliveryInput = {

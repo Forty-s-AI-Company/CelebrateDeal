@@ -57,6 +57,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
           lastManualRetryAtLabel: null,
           lastErrorCode: "network",
           canRetry: true,
+          canReleaseRecipientLimit: false,
         }],
         counts: { failed: 1, activeSuppressions: 0 },
         dailyUsage: { usedToday: 0, limit: null, enforced: false, deferred: 0, skippedToday: 0 },
@@ -103,11 +104,42 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       lastManualRetryAtLabel: null,
       lastErrorCode: "recipient_blacklisted",
       canRetry: false,
+      canReleaseRecipientLimit: false,
     };
     hookState.actionState = { status: "success", message: "找到 1 筆寄送紀錄。", result: { ...trusted.result!, items: [item], totalItems: 1 } };
     const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
     expect(html).toContain("收件者在本商家黑名單中，此信（含學員登入信）不會寄送。");
     expect(html).not.toContain("寄送未完成，請稍後再查看狀態。");
+  });
+
+  it("offers a one-time resend of a verification e-mail the platform's abuse protection held back (A7-02 review M-1 C, m-5)", () => {
+    const item = {
+      id: "email_held_back_verification",
+      recipientMaskedEmail: "v***@example.test",
+      status: "suppressed",
+      trigger: "form_submission_verification",
+      attemptCount: 0,
+      maxAttempts: 5,
+      manualRetryCount: 0,
+      createdAtLabel: "2026/12/08 06:00",
+      sentAtLabel: null,
+      nextAttemptAtLabel: null,
+      lastManualRetryAtLabel: null,
+      lastErrorCode: "recipient_verification_limit",
+      canRetry: false,
+      canReleaseRecipientLimit: true,
+    };
+    hookState.actionState = { status: "success", message: "找到 1 筆寄送紀錄。", result: { ...trusted.result!, items: [item], totalItems: 1 } };
+    const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
+    expect(html).toContain("平台防濫用保護，這封暫未寄出。");
+    // Neutral: nothing about how many e-mails the address got elsewhere.
+    expect(html).not.toMatch(/太多|短時間|全平台|其他商家/u);
+    expect(html).toContain('value="release:email_held_back_verification"');
+    expect(html).toMatch(/補寄一次<\/button>/u);
+    expect(html).not.toMatch(/重新排程<\/button>/u);
+
+    hookState.actionState = { status: "success", message: "", result: { ...trusted.result!, items: [{ ...item, manualRetryCount: 1, canReleaseRecipientLimit: false }], totalItems: 1 } };
+    expect(renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />)).not.toContain("release:");
   });
 
   it("explains a sequence e-mail held back because the recipient bought (「買了就停」)", () => {
@@ -125,6 +157,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       lastManualRetryAtLabel: null,
       lastErrorCode: "sequence_recipient_purchased",
       canRetry: false,
+      canReleaseRecipientLimit: false,
     };
     hookState.actionState = { status: "success", message: "找到 1 筆寄送紀錄。", result: { ...trusted.result!, items: [item], totalItems: 1 } };
     const html = renderToStaticMarkup(<EmailDeliveryOperationsWorkbench initialState={trusted} csrfField={null} />);
@@ -145,6 +178,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       nextAttemptAtLabel: null,
       lastManualRetryAtLabel: null,
       canRetry: true,
+      canReleaseRecipientLimit: false,
     };
     hookState.actionState = {
       status: "success",
@@ -200,6 +234,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       lastManualRetryAtLabel: null,
       lastErrorCode: "daily_limit_deferred:network",
       canRetry: false,
+      canReleaseRecipientLimit: false,
     };
     const skippedItem = {
       ...deferredItem,
@@ -259,6 +294,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       nextAttemptAtLabel: null,
       lastManualRetryAtLabel: null,
       canRetry: false,
+      canReleaseRecipientLimit: false,
     };
     hookState.actionState = {
       status: "success",
@@ -298,6 +334,7 @@ describe("EmailDeliveryOperationsWorkbench", () => {
       nextAttemptAtLabel: null,
       lastManualRetryAtLabel: null,
       canRetry: false,
+      canReleaseRecipientLimit: false,
     };
     const items = [
       { ...base, id: "email_delivered", status: "delivered", lastErrorCode: null },

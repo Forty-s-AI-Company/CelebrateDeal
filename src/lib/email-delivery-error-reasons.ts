@@ -70,7 +70,7 @@ const REASONS: Readonly<Record<string, Reason>> = {
   [EMAIL_PROVIDER_COMPLAINED_CODE]: error("收件者把這封信回報為垃圾信。之後不會再寄到這個地址。"),
   // A7-02 (SEC-09): the platform-wide cap per mailbox, not this merchant's limit.
   [REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE]: {
-    text: "這個信箱短時間內收到太多報名驗證信，為防止有人冒用他人 Email 大量報名，這封先不寄出。報名仍然有效；對方稍後再送出一次同樣的報名，就會補寄這封驗證信。",
+    text: "平台防濫用保護，這封暫未寄出。報名仍然有效；對方稍後再送出一次同樣的報名就會寄出，或可在這裡按「補寄一次」。",
     tone: "warning",
   },
   [EMAIL_DAILY_LIMIT_SKIPPED_CODE]: {

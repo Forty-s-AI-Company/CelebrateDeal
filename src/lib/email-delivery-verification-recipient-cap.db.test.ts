@@ -163,14 +163,64 @@ describe("registration verification e-mails per mailbox (A7-02)", () => {
   });
 
   it("never lets concurrent registrations of one mailbox exceed the hourly limit", async () => {
-    const vendors = [await createVendor(), await createVendor(), await createVendor()];
+    // One vendor, so its once-a-day e-mail over the cap (review M-1 A) is not in play.
+    const vendor = await createVendor();
     const mailbox = `burst-${unique()}@example.test`;
     const results = await Promise.all(Array.from({ length: 12 }, (_, index) => ensureFormSubmissionVerificationDelivery(
-      verification(vendors[index % vendors.length]!, `formsub_burst_${index}`, mailbox),
+      verification(vendor, `formsub_burst_${index}`, mailbox),
     )));
     expect(results.filter((result) => result.status === "queued")).toHaveLength(REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT);
     expect(results.filter((result) => result.status === "recipient_limited")).toHaveLength(12 - REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT);
     expect(await getDb().emailDelivery.count({ where: { platformRecipientHash: createPlatformRecipientHash(mailbox) } })).toBe(REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT);
+  });
+
+  it("still queues each other vendor's first e-mail of the day over the cap, and counts it (review M-1 A)", async () => {
+    const [a, b, c] = [await createVendor(), await createVendor(), await createVendor()];
+    const mailbox = `guarantee-${unique()}@example.test`;
+    const t0 = new Date(Date.now() - 2 * HOUR);
+    const at = (offsetMs: number) => new Date(t0.getTime() + offsetMs);
+    // Vendor a fills the hourly cap; its next one is held back.
+    for (let index = 0; index < REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT; index += 1) {
+      await ensureFormSubmissionVerificationDelivery(verification(a, `formsub_guarantee_a_${index}`, mailbox), at(index));
+    }
+    await expect(ensureFormSubmissionVerificationDelivery(verification(a, "formsub_guarantee_a_over", mailbox), at(10)))
+      .resolves.toMatchObject({ status: "recipient_limited" });
+
+    // Vendor b has sent none: its first goes out, its second is held back.
+    await expect(ensureFormSubmissionVerificationDelivery(verification(b, "formsub_guarantee_b_1", mailbox.toUpperCase()), at(20)))
+      .resolves.toMatchObject({ status: "queued" });
+    await expect(ensureFormSubmissionVerificationDelivery(verification(b, "formsub_guarantee_b_2", mailbox), at(30)))
+      .resolves.toMatchObject({ status: "recipient_limited" });
+    // The same for vendor c.
+    await expect(ensureFormSubmissionVerificationDelivery(verification(c, "formsub_guarantee_c_1", mailbox), at(40)))
+      .resolves.toMatchObject({ status: "queued" });
+    await expect(ensureFormSubmissionVerificationDelivery(verification(c, "formsub_guarantee_c_2", mailbox), at(50)))
+      .resolves.toMatchObject({ status: "recipient_limited" });
+
+    // The guaranteed e-mails count towards the cap: they carry the hash.
+    const hash = createPlatformRecipientHash(mailbox);
+    expect(await getDb().emailDelivery.count({ where: { platformRecipientHash: hash } })).toBe(REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT + 2);
+    expect(await getDb().emailDelivery.count({ where: { vendorId: { in: [b.id, c.id] }, platformRecipientHash: hash, status: "queued" } })).toBe(2);
+
+    // A day later the earlier e-mails no longer count.
+    const nextDay = at(24 * HOUR + 30);
+    await expect(ensureFormSubmissionVerificationDelivery(verification(b, "formsub_guarantee_b_next_day", mailbox), nextDay))
+      .resolves.toMatchObject({ status: "queued" });
+  });
+
+  it("queues exactly one e-mail per vendor when several vendors race over a full cap (review M-1 A)", async () => {
+    const [a, ...others] = [await createVendor(), await createVendor(), await createVendor(), await createVendor()];
+    const mailbox = `guarantee-burst-${unique()}@example.test`;
+    for (let index = 0; index < REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT; index += 1) {
+      await ensureFormSubmissionVerificationDelivery(verification(a!, `formsub_gburst_a_${index}`, mailbox));
+    }
+    const results = await Promise.all(others.flatMap((vendor, vendorIndex) => Array.from({ length: 3 }, (_, index) => (
+      ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_gburst_${vendorIndex}_${index}`, mailbox))
+    ))));
+    expect(results.filter((result) => result.status === "queued")).toHaveLength(others.length);
+    for (const vendor of others) {
+      expect(await getDb().emailDelivery.count({ where: { vendorId: vendor.id, status: "queued" } })).toBe(1);
+    }
   });
 
   it("reads the cap through the partial index, not the whole table", async () => {
@@ -184,6 +234,25 @@ describe("registration verification e-mails per mailbox (A7-02)", () => {
         EXPLAIN SELECT "createdAt" FROM "EmailDelivery"
         WHERE "platformRecipientHash" = ${hash} AND "createdAt" > ${new Date(Date.now() - 24 * HOUR)}
         ORDER BY "createdAt" DESC LIMIT ${REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT}`);
+    });
+    expect(plan.map((row) => row["QUERY PLAN"]).join("\n")).toContain("EmailDelivery_platformRecipientHash_createdAt_idx");
+  });
+
+  it("reads a vendor's guaranteed e-mail through the same partial index (review M-1 A)", async () => {
+    const vendor = await createVendor();
+    const hash = createPlatformRecipientHash(`plan-vendor-${unique()}@example.test`);
+    // Other vendors' verification e-mails, so the vendor-only indexes are not
+    // the obvious choice for a planner that sees real statistics.
+    for (let index = 0; index < 30; index += 1) {
+      await ensureFormSubmissionVerificationDelivery(verification(vendor, `formsub_plan_${index}`, `plan-other-${index}-${unique()}@example.test`));
+    }
+    await getDb().$executeRawUnsafe(`ANALYZE "EmailDelivery"`);
+    const plan = await getDb().$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
+      return tx.$queryRaw<Array<{ "QUERY PLAN": string }>>(Prisma.sql`
+        EXPLAIN SELECT "id" FROM "EmailDelivery"
+        WHERE "platformRecipientHash" = ${hash} AND "vendorId" = ${vendor.id} AND "createdAt" > ${new Date(Date.now() - 24 * HOUR)}
+        LIMIT 1`);
     });
     expect(plan.map((row) => row["QUERY PLAN"]).join("\n")).toContain("EmailDelivery_platformRecipientHash_createdAt_idx");
   });

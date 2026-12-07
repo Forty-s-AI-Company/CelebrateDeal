@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   parseEmailDeliverySearchInput: vi.fn(),
   loadEmailDeliverySearchResult: vi.fn(),
   requeueEmailDelivery: vi.fn(),
+  releaseRecipientLimitedVerification: vi.fn(),
 }));
 
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertServerActionSecurity }));
@@ -16,6 +17,7 @@ vi.mock("@/lib/email-delivery-operations", () => ({
   parseEmailDeliverySearchInput: mocks.parseEmailDeliverySearchInput,
   loadEmailDeliverySearchResult: mocks.loadEmailDeliverySearchResult,
   requeueEmailDelivery: mocks.requeueEmailDelivery,
+  releaseRecipientLimitedVerification: mocks.releaseRecipientLimitedVerification,
 }));
 
 import { manageEmailDeliveriesAction, type EmailDeliveryOperationsActionState } from "./email-delivery-operations-actions";
@@ -44,9 +46,20 @@ beforeEach(() => {
     success: true,
     data: { query: "", status: "ALL", trigger: "ALL", page: 1 },
     retryDeliveryId: null,
+    releaseDeliveryId: null,
   });
   mocks.loadEmailDeliverySearchResult.mockResolvedValue(result);
 });
+
+const HELD_ID = "email_fedcba9876543210fedcba9876543210";
+function releaseRequest() {
+  mocks.parseEmailDeliverySearchInput.mockReturnValue({
+    success: true,
+    data: { query: "", status: "ALL", trigger: "ALL", page: 1 },
+    retryDeliveryId: null,
+    releaseDeliveryId: HELD_ID,
+  });
+}
 
 describe("manageEmailDeliveriesAction", () => {
   it("fails CSRF before authentication or database work", async () => {
@@ -120,5 +133,45 @@ describe("manageEmailDeliveriesAction", () => {
       status: "error",
       message: expect.stringContaining("不能手動重試"),
     });
+  });
+
+  it("resends a held-back verification e-mail for the session's vendor and actor only (A7-02 review M-1 C)", async () => {
+    releaseRequest();
+    mocks.releaseRecipientLimitedVerification.mockResolvedValue({ status: "released" });
+
+    const response = await manageEmailDeliveriesAction(previous, new FormData());
+    expect(response).toMatchObject({ status: "success", message: expect.stringContaining("每封只能補寄一次") });
+    expect(mocks.releaseRecipientLimitedVerification).toHaveBeenCalledWith({
+      vendorId: "vendor-1",
+      deliveryId: HELD_ID,
+      actorId: "member-1",
+      actorLabel: "owner",
+      ipAddress: "127.0.0.1",
+      userAgent: "synthetic",
+    });
+    expect(mocks.requeueEmailDelivery).not.toHaveBeenCalled();
+  });
+
+  it("never resends without CSRF or a manager role (A7-02 review M-1 C)", async () => {
+    releaseRequest();
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("expired"));
+    await expect(manageEmailDeliveriesAction(previous, new FormData())).resolves.toMatchObject({ status: "error", result: null });
+
+    // requireVendorManagerContext redirects anyone but an active owner/admin.
+    mocks.requireVendorManagerContext.mockRejectedValueOnce(new Error("NEXT_REDIRECT"));
+    await expect(manageEmailDeliveriesAction(previous, new FormData())).rejects.toThrow("NEXT_REDIRECT");
+    expect(mocks.releaseRecipientLimitedVerification).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ineligible", "error", "尚未補寄過"],
+    ["recipient_suppressed", "error", "退信或檢舉"],
+    ["stale", "success", "不會補寄"],
+    ["conflict", "error", "重新整理"],
+    ["missing", "error", "找不到這筆寄送紀錄"],
+  ])("reports a %s resend truthfully", async (outcome, status, text) => {
+    releaseRequest();
+    mocks.releaseRecipientLimitedVerification.mockResolvedValue({ status: outcome });
+    await expect(manageEmailDeliveriesAction(previous, new FormData())).resolves.toMatchObject({ status, message: expect.stringContaining(text) });
   });
 });

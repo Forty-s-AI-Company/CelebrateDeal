@@ -32,10 +32,10 @@ function unique() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function seedForm(label: string) {
+async function seedForm(label: string, existingVendor?: { id: string }) {
   const suffix = `a7-02-${label}-${unique()}`;
-  const vendor = await getDb().vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
-  createdVendorIds.push(vendor.id);
+  const vendor = existingVendor ?? await getDb().vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+  if (!existingVendor) createdVendorIds.push(vendor.id);
   const form = await getDb().registrationForm.create({
     data: { vendorId: vendor.id, name: "Synthetic", slug: suffix, headline: "Synthetic", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] },
   });
@@ -107,7 +107,9 @@ describe("honeypot", () => {
 
 describe("verification e-mails per mailbox across forms and vendors", () => {
   it("keeps registering after the cap, answers every request the same, and records the held-back e-mail", async () => {
-    const forms = await Promise.all(Array.from({ length: REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT + 2 }, (_, index) => seedForm(`cap-${index}`)));
+    // One vendor's forms fill the cap; another vendor's first e-mail still goes out (review M-1 A).
+    const first = await seedForm("cap-0");
+    const forms = [first, ...await Promise.all(Array.from({ length: REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT + 1 }, (_, index) => seedForm(`cap-${index + 1}`, first.vendor)))];
     const victim = `victim-${unique()}@example.test`;
     const spelling = (index: number) => index % 2 === 0 ? victim.toUpperCase() : victim.replace("@", `+${index}@`);
     const bodies = [];
@@ -120,14 +122,13 @@ describe("verification e-mails per mailbox across forms and vendors", () => {
     }
     expect(bodies).toEqual(Array(forms.length).fill({ ok: true, verificationRequired: true }));
     // Every registration exists; only the first five e-mails were queued.
-    const vendorIds = forms.map(({ vendor }) => vendor.id);
     expect(await getDb().formSubmission.count({ where: { formId: { in: forms.map(({ form }) => form.id) } } })).toBe(forms.length);
     const deliveries = await getDb().emailDelivery.findMany({
-      where: { vendorId: { in: vendorIds }, trigger: "form_submission_verification" },
-      select: { vendorId: true, status: true, lastErrorCode: true },
+      where: { vendorId: first.vendor.id, trigger: "form_submission_verification" },
+      orderBy: { createdAt: "asc" },
+      select: { status: true, lastErrorCode: true },
     });
-    const byVendor = new Map(deliveries.map((row) => [row.vendorId, { status: row.status, lastErrorCode: row.lastErrorCode }]));
-    expect(vendorIds.map((id) => byVendor.get(id))).toEqual([
+    expect(deliveries).toEqual([
       ...Array(REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT).fill({ status: "queued", lastErrorCode: null }),
       { status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE },
       { status: "suppressed", lastErrorCode: REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE },
@@ -137,6 +138,18 @@ describe("verification e-mails per mailbox across forms and vendors", () => {
     const again = await POST(jsonRequest({ formId: forms.at(-1)!.form.id, payload: { name: "Typed By Someone", email: spelling(forms.length - 1) } }));
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({ ok: true, verificationRequired: true });
-    expect(await getDb().emailDelivery.count({ where: { vendorId: { in: vendorIds }, trigger: "form_submission_verification" } })).toBe(forms.length);
+    expect(await getDb().emailDelivery.count({ where: { vendorId: first.vendor.id, trigger: "form_submission_verification" } })).toBe(forms.length);
+
+    // A vendor that has not sent this mailbox anything today still can, once.
+    const other = await seedForm("cap-other");
+    for (const label of ["first", "second"]) {
+      const response = await POST(jsonRequest({ formId: other.form.id, payload: { name: `Typed ${label}`, email: label === "first" ? victim : victim.replace("@", "+second@") } }));
+      expect(response.status).toBe(200);
+    }
+    expect(await getDb().emailDelivery.findMany({
+      where: { vendorId: other.vendor.id, trigger: "form_submission_verification" },
+      orderBy: { createdAt: "asc" },
+      select: { status: true },
+    })).toEqual([{ status: "queued" }, { status: "suppressed" }]);
   });
 });

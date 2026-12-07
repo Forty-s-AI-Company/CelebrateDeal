@@ -175,6 +175,18 @@ function ResultRows({ result }: { result: NonNullable<EmailDeliveryOperationsAct
                 <RotateCcw size={16} aria-hidden="true" />重新排程
               </FormSubmitButton>
             ) : null}
+            {delivery.canReleaseRecipientLimit ? (
+              <FormSubmitButton
+                name="operation"
+                value={`release:${delivery.id}`}
+                pendingChildren="補寄中…"
+                pendingMessage="正在安全地補寄這封驗證信。"
+                confirmMessage="要補寄這封驗證信嗎？每封只能補寄一次；收件者曾退信或檢舉時不會寄出。"
+                className={retryButtonClass}
+              >
+                <RotateCcw size={16} aria-hidden="true" />補寄一次
+              </FormSubmitButton>
+            ) : null}
           </div>
         </article>
       ))}
