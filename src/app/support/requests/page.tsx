@@ -11,6 +11,12 @@ import {
   buyerVisibleSupportCaseScopes,
   resolveBuyerSupportGrants,
 } from "@/lib/buyer-support-access";
+import {
+  buyerOrderStatusLabel,
+  buyerSupportCategoryLabel,
+  buyerSupportPriorityLabel,
+  buyerSupportStatusLabel,
+} from "@/lib/buyer-support-labels";
 import { getDb } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -75,7 +81,7 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
                       <h2 className="font-semibold text-slate-950">{grant.order.vendor.name}</h2>
                       <p className="mt-1 text-sm text-slate-600">訂單 {grant.order.orderNumber} · {grant.order.buyerMaskedName} · {grant.order.buyerMaskedEmail}</p>
                     </div>
-                    <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">{grant.order.status}</span>
+                    <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">{buyerOrderStatusLabel(grant.order.status)}</span>
                   </div>
 
                   {orderCases.length > 0 ? (
@@ -83,7 +89,7 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
                       <h3 className="text-sm font-semibold text-slate-900">既有案件</h3>
                       {orderCases.map((supportCase) => (
                         <Link key={supportCase.id} href={`/support/requests/${encodeURIComponent(supportCase.id)}`} className="rounded-md border border-border p-3 text-sm hover:bg-slate-50">
-                          <b>{supportCase.caseNumber}</b><span className="ml-2 text-slate-600">{supportCase.category} · {supportCase.status} · {supportCase.priority.toUpperCase()}</span>
+                          <b>{supportCase.caseNumber}</b><span className="ml-2 text-slate-600">{buyerSupportCategoryLabel(supportCase.category)} · {buyerSupportStatusLabel(supportCase.status)} · {buyerSupportPriorityLabel(supportCase.priority)}</span>
                         </Link>
                       ))}
                     </div>
