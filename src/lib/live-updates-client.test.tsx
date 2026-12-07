@@ -57,6 +57,8 @@ describe("live updates payload parsing", () => {
     expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: "no", viewer } }))).toBeNull();
     expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: false, viewer: { canPost: true, displayName: 1, reason: null } } }))).toBeNull();
     expect(parseLiveUpdatesPayload(payload({ interactions: { runs: "none" } }))).toBeNull();
+    expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: false, hiddenIds: ["m1", 5], viewer } }))?.chat?.hiddenIds).toEqual(["m1"]);
+    expect(parseLiveUpdatesPayload(payload())?.chat?.hiddenIds).toEqual([]);
     expect(parseLiveUpdatesPayload({ cursor: 1, nextPollMs: 3_000 })).toBeNull();
     expect(parseLiveUpdatesPayload(null)).toBeNull();
   });
