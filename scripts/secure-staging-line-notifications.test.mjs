@@ -230,3 +230,41 @@ test("only the Supabase transaction pooler gets Prisma pgbouncer mode", () => {
   assert.equal(new URL(prismaDatabaseUrl(pgUrl("postgres.ref:pw@aws-0-x.pooler.supabase.com:5432/postgres"))).searchParams.get("pgbouncer"), null);
   assert.equal(new URL(prismaDatabaseUrl(pgUrl("u:pw@staging.invalid:6543/postgres"))).searchParams.get("pgbouncer"), null);
 });
+
+test("names the sentinel vendor after the challenge it sends to the runtime-binding route (SEC-08)", async () => {
+  const created = [];
+  const db = {
+    lineOfficialAccount: { count: async () => 0 }, lineUserIdentity: { count: async () => 0 }, lineDelivery: { count: async () => 0 },
+    vendor: { create: async ({ data }) => { created.push(data); return { id: data.id }; } },
+    // Stop right after the binding proof; cleanup failing here is not under test.
+    registrationForm: { create: async () => { throw new Error("STOP_AFTER_BINDING"); } },
+    $transaction: async () => { throw new Error("cleanup not under test"); }, $disconnect: async () => undefined,
+  };
+  const requests = [];
+  // Credentials are sealed with the CSRF_SECRET-derived key when DATA_ENCRYPTION_KEYRING is unset, as in the workflow.
+  const originalCsrf = process.env.CSRF_SECRET;
+  process.env.CSRF_SECRET = source.CSRF_SECRET;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const sentinelId = init.headers["x-line-staging-sentinel-id"];
+    const challenge = init.headers["x-line-staging-sentinel-challenge"];
+    requests.push({ url: String(url), sentinelId, challenge });
+    const proof = crypto.createHmac("sha256", source.CRON_SECRET).update(`line-staging-runtime-binding:v1:${sentinelId}:${challenge}`).digest("hex");
+    return Response.json({ ok: true, proof });
+  };
+  try {
+    const receipt = await runLineStagingValidation(source, { ...attestedDeps, createDb: () => db });
+    assert.equal(receipt.checks.runtimeDatabaseBound, true);
+    assert.equal(receipt.failureCode, "STOP_AFTER_BINDING");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalCsrf === undefined) delete process.env.CSRF_SECRET; else process.env.CSRF_SECRET = originalCsrf;
+  }
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /\/api\/cron\/line-notifications\/runtime-binding$/u);
+  assert.match(requests[0].challenge, /^[a-f0-9]{64}$/u);
+  const sentinel = created.find((data) => data.id === requests[0].sentinelId);
+  // The literal pins the contract with route.ts (route.test.ts asserts the same string).
+  assert.equal(sentinel?.name, `LINE staging runtime binding ${requests[0].challenge}`);
+  assert.equal("passwordHash" in sentinel, false);
+});

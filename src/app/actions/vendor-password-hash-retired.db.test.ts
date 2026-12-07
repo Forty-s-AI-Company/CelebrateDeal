@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import nodePath from "node:path";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -28,6 +30,18 @@ import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content"
 import { createMerchantRegistrationInvite } from "@/lib/merchant-registration-invite";
 
 const RETIRED = "!retired:vendor-password-hash";
+// The data conversion is read from the migration file and run unchanged, so the
+// test and the deployed SQL are one text (same approach as
+// src/lib/course-lesson-chapter-not-null-migration.db.test.ts).
+const MIGRATION_SQL = readFileSync(nodePath.resolve(__dirname, "../../../prisma/migrations/20261208120700_vendor_password_hash_retired/migration.sql"), "utf8");
+const MIGRATION_STATEMENTS = MIGRATION_SQL.split(/\r?\n/u).filter((line) => !line.trim().startsWith("--")).join("\n");
+function migrationStatement(pattern: RegExp) {
+  const matches = MIGRATION_STATEMENTS.match(pattern) ?? [];
+  if (matches.length !== 1) throw new Error(`Expected one statement matching ${pattern} in the migration, found ${matches.length}.`);
+  return matches[0]!;
+}
+const CONVERT_EXISTING_ROWS = migrationStatement(/^UPDATE "Vendor" [^;]+;/gmu);
+const ADD_RETIRED_CHECK = migrationStatement(/^ALTER TABLE "Vendor" ADD CONSTRAINT "Vendor_passwordHash_retired_check"[^;]+;/gmu);
 const PASSWORD = "SyntheticPassword123!";
 const NEW_PASSWORD = "AnotherSyntheticPassword456!";
 const policy = merchantRegistrationPolicyVersions();
@@ -136,6 +150,51 @@ describe("Vendor.passwordHash is retired (SEC-08)", () => {
     } finally {
       await db.vendor.deleteMany({ where: { id: legacyId } });
     }
+  });
+
+  it("the migration converts vendor rows that already hold a password hash", async () => {
+    // Recreate the pre-migration state inside one transaction (no CHECK,
+    // trigger off, legacy rows with hashes), run the migration's own UPDATE and
+    // ADD CONSTRAINT text, then roll everything back.
+    const rollback = new Error("rollback");
+    const suffix = randomUUID();
+    const legacy = [
+      { id: `legacy-a-${suffix}`, hash: `scrypt:${"a".repeat(32)}:${"b".repeat(128)}` },
+      { id: `legacy-b-${suffix}`, hash: `$2b$10$${"s".repeat(53)}` },
+    ];
+    let converted: { id: string; passwordHash: string }[] = [];
+    let remaining: number | undefined;
+    let checkValidated: boolean | undefined;
+    await expect(db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`ALTER TABLE "Vendor" DROP CONSTRAINT "Vendor_passwordHash_retired_check"`);
+      await tx.$executeRawUnsafe(`ALTER TABLE "Vendor" DISABLE TRIGGER vendor_password_hash_retired`);
+      for (const row of legacy) {
+        await tx.$executeRaw`INSERT INTO "Vendor" ("id", "name", "slug", "email", "passwordHash", "updatedAt")
+          VALUES (${row.id}, 'Legacy synthetic vendor', ${row.id}, ${`${row.id}@example.test`}, ${row.hash}, CURRENT_TIMESTAMP)`;
+      }
+      const stored = await tx.$queryRaw<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM "Vendor" WHERE "id" IN (${Prisma.join(legacy.map((row) => row.id))}) AND "passwordHash" <> ${RETIRED}`;
+      if (stored[0]?.n !== legacy.length) throw new Error("legacy rows were not stored with their hashes");
+      await tx.$executeRawUnsafe(CONVERT_EXISTING_ROWS);
+      await tx.$executeRawUnsafe(ADD_RETIRED_CHECK);
+      converted = await tx.$queryRaw<{ id: string; passwordHash: string }[]>`
+        SELECT "id", "passwordHash" FROM "Vendor" WHERE "id" IN (${Prisma.join(legacy.map((row) => row.id))}) ORDER BY "id"`;
+      remaining = (await tx.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Vendor" WHERE "passwordHash" <> ${RETIRED}`)[0]?.n;
+      checkValidated = (await tx.$queryRaw<{ validated: boolean }[]>`
+        SELECT convalidated AS validated FROM pg_constraint
+        WHERE conname = 'Vendor_passwordHash_retired_check' AND conrelid = '"Vendor"'::regclass`)[0]?.validated;
+      throw rollback;
+    }, { timeout: 30_000 })).rejects.toBe(rollback);
+    expect(converted).toEqual(legacy.map((row) => ({ id: row.id, passwordHash: RETIRED })));
+    expect(remaining).toBe(0);
+    expect(checkValidated).toBe(true);
+    // The rollback restored the guards and left no legacy row behind.
+    expect(await db.vendor.count({ where: { id: { in: legacy.map((row) => row.id) } } })).toBe(0);
+    const [guards] = await db.$queryRaw<{ trigger: boolean; check: boolean }[]>`
+      SELECT
+        EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'vendor_password_hash_retired' AND tgrelid = '"Vendor"'::regclass AND tgenabled = 'O') AS trigger,
+        EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'Vendor_passwordHash_retired_check' AND conrelid = '"Vendor"'::regclass AND convalidated) AS check`;
+    expect(guards).toEqual({ trigger: true, check: true });
   });
 
   it("keeps the retired column guarded by default, trigger and CHECK", async () => {

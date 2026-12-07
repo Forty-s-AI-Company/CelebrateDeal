@@ -2,15 +2,10 @@ import { createHmac } from "node:crypto";
 import { NextResponse } from "next/server";
 import { requireCronSecret, unauthorizedJson } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
+import { lineStagingSentinelName } from "@/lib/line-staging-sentinel";
 
 const SENTINEL_ID = /^line-e2e-v-[a-f0-9]{24}$/u;
 const SENTINEL_CHALLENGE = /^[a-f0-9]{64}$/u;
-/**
- * The runner (scripts/secure-staging-line-notifications.mjs) names the sentinel
- * vendor after its one-time challenge. It used to store the challenge in
- * Vendor.passwordHash, which is retired (SEC-08).
- */
-const LINE_STAGING_SENTINEL_NAME_PREFIX = "LINE staging runtime binding ";
 
 /**
  * Proves that an exact Preview runtime and the trusted runner see the same DB.
@@ -27,7 +22,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ ok: false }, { status: 400 });
   }
   const sentinel = await getDb().vendor.findFirst({
-    where: { id: sentinelId, name: `${LINE_STAGING_SENTINEL_NAME_PREFIX}${challenge}` },
+    // The runner names the sentinel vendor after the one-time challenge (src/lib/line-staging-sentinel.ts).
+    // The challenge is not a secret; the proof below is an HMAC under CRON_SECRET.
+    where: { id: sentinelId, name: lineStagingSentinelName(challenge) },
     select: { id: true },
   });
   if (!sentinel) return NextResponse.json({ ok: false }, { status: 404 });

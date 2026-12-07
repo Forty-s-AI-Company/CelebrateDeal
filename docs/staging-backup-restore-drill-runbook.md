@@ -100,7 +100,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 REVOKE ALL ON TABLES FROM PUBLIC;
 ```
 
-5. 以單一 transaction 還原 roles、schema、data。任何一個 SQL error 都要停止，不能略過。`data.sql` 已含 Prisma 的 `_prisma_migrations`。
+5. 以單一 transaction 還原 roles、schema、data。任何一個 SQL error 都要停止，不能略過。`data.sql` 已含 Prisma 的 `_prisma_migrations`。`data.sql` 只能載入**同一份備份**的 `schema.sql`：replica 模式不觸發 trigger，但 CHECK 仍有效，例如 `20261208120700_vendor_password_hash_retired` 之前的 data 載入之後的 schema 會因 `Vendor_passwordHash_retired_check` 整批失敗。要用較新的 schema，先還原備份當時的 schema＋data，再往前套 migration。
 
 ```bash
 psql --single-transaction --variable ON_ERROR_STOP=1 \
