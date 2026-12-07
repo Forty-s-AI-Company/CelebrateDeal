@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { requireVendorManager, requireVendorManagerContext } from "@/lib/auth";
 import { assertServerActionSecurity } from "@/lib/csrf";
+import { getDb } from "@/lib/db";
 import { toSlug } from "@/lib/format";
 import { SUPPORTED_CHECKOUT_CURRENCY } from "@/lib/checkout-currency";
 import {
@@ -87,8 +88,8 @@ function productSlugCandidate(name: string, attempt: number) {
 }
 
 /** The single submitted project id, "" when none, or null when the value is malformed. */
-function singleProjectId(formData: FormData) {
-  const projectValues = formData.getAll("projectId");
+function singleProjectId(formData: FormData, key = "projectId") {
+  const projectValues = formData.getAll(key);
   if (projectValues.length > 1 || (projectValues[0] !== undefined && typeof projectValues[0] !== "string")) return null;
   return typeof projectValues[0] === "string" ? projectValues[0] : "";
 }
@@ -114,10 +115,28 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
   const vendor = await requireVendorManager();
   const name = boundedText(formData, "name", LIVE_QUICK_FORM_LIMITS.name).trim();
   const headline = boundedText(formData, "headline", LIVE_QUICK_FORM_LIMITS.headline).trim();
-  const projectId = singleProjectId(formData);
-  if (projectId === null) {
+  const postedProjectId = singleProjectId(formData);
+  if (postedProjectId === null) {
     return quickFormError("找不到目前商家可用的專案，未儲存本次變更。", { root: "請重新整理頁面後再建立。" });
   }
+  // The form joins the live's own project. For an existing live the server reads that
+  // project itself and ignores the posted one; only a legacy live without a project
+  // keeps the old unbound behaviour (public as soon as it exists). A vendor with no project
+  // at all is allowed unbound by the core itself.
+  const liveId = singleProjectId(formData, "liveId");
+  let projectId = postedProjectId;
+  let allowUnboundProject = false;
+  if (liveId === null) {
+    return quickFormError("找不到這場直播，未儲存本次變更。", { root: "請重新整理頁面後再建立。" });
+  }
+  if (liveId) {
+    const live = await getDb().live.findFirst({ where: { id: liveId, vendorId: vendor.id }, select: { projectId: true } });
+    if (!live) return quickFormError("找不到這場直播，未儲存本次變更。", { root: "請重新整理頁面後再建立。" });
+    projectId = live.projectId ?? "";
+    allowUnboundProject = !live.projectId;
+  }
+  // Without a project and without a legacy live, the core decides: it only accepts an
+  // unbound form when this vendor has no selectable project at all.
 
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt += 1) {
     const data = new FormData();
@@ -134,7 +153,7 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
     // Never trusted: the core binds it to this vendor inside the create transaction.
     if (projectId) data.set("projectId", projectId);
 
-    const result = await saveRegistrationForm(vendor.id, data);
+    const result = await saveRegistrationForm(vendor.id, data, { allowUnboundProject });
     if (result.ok) {
       // Same refresh as the form builder (project task counts).
       revalidatePath("/(app)", "layout");
