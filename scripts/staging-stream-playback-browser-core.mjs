@@ -666,7 +666,8 @@ const OWNER_WRITE_PATHS = [
 ];
 /** The poster's one signed PUT goes only to one synthetic object in the dedicated staging bucket. */
 const R2_STAGING_UPLOAD_HOST = /^celebrate-deal-staging\.[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/u;
-const R2_IMAGE_OBJECT_PATH = /^\/images\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
+// SEC-07: the browser is signed only for `uploads/`; the server copies it to the public `images/` key.
+const R2_IMAGE_OBJECT_PATH = /^\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
 /** The viewer's own playback writes: admission (and its release) and the usage heartbeat. */
 const VIEWER_WRITE = [
   { method: "POST", path: /^\/api\/live-admission$/u },
@@ -865,7 +866,10 @@ export function describeSignedPutUrl(value, nowMs) {
   const signed = params.get("X-Amz-SignedHeaders");
   if (signed !== null) {
     const names = signed.toLowerCase().split(";").filter(Boolean).sort().join(";");
-    result.signedHeaders = names === "host" ? "HOST_ONLY" : names === "content-type;host" ? "HOST_AND_CONTENT_TYPE" : "OTHER";
+    // SEC-07: the app signs Content-Length and Content-Type as well as the host.
+    result.signedHeaders = names === "host" ? "HOST_ONLY"
+      : names === "content-type;host" ? "HOST_AND_CONTENT_TYPE"
+        : names === "content-length;content-type;host" ? "HOST_CONTENT_LENGTH_AND_TYPE" : "OTHER";
   }
   if ([...params.keys()].some((name) => /^x-amz-(?:checksum-|sdk-checksum-algorithm$)/iu.test(name))) result.checksum = "PRESENT";
   const credential = params.get("X-Amz-Credential");
