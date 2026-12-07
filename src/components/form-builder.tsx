@@ -65,12 +65,14 @@ function formBuilderInitialValues(form?: RegistrationForm): FormBuilderValues {
 export function FormBuilder({
   form,
   projectId,
+  projectChoices,
   error,
   draftScope,
   promoVideos = [],
 }: {
   form?: RegistrationForm;
   projectId?: string | null;
+  projectChoices?: Array<{ id: string; name: string }>;
   error?: string;
   draftScope: string;
   promoVideos?: FormPromoVideoOption[];
@@ -86,6 +88,7 @@ export function FormBuilder({
         legacyFieldsInvalid={Boolean(form && !parsedFields.success)}
         legacyRouteError={error}
         projectId={projectId}
+        projectChoices={projectChoices}
         {...registrationFormDraftScopes(draftScope, projectId)}
         promoVideos={promoVideos}
         initialUpdatedAt={form?.updatedAt.toISOString() ?? null}

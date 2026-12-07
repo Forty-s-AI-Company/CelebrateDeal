@@ -36,6 +36,8 @@ const fields = [
 function formData(id?: string) {
   const data = new FormData();
   data.set("_csrf", "synthetic");
+  // A new form must name a project; editing never carries one.
+  if (!id) data.set("projectId", "project-1");
   if (id) {
     data.set("id", id);
     data.set("expectedUpdatedAt", "2026-08-10T01:02:03.000Z");
@@ -53,7 +55,7 @@ function formData(id?: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.db.salesProject.findFirst.mockResolvedValue(null);
+  mocks.db.salesProject.findFirst.mockResolvedValue({ id: "project-1" });
   mocks.db.$transaction.mockImplementation((callback: (tx: typeof mocks.db) => unknown) => callback(mocks.db));
   mocks.getDb.mockReset();
   mocks.imageAssetFindFirst.mockReset();
@@ -84,7 +86,16 @@ describe("upsertFormBuilderAction", () => {
     expect(mocks.create).toHaveBeenCalledWith({ data: expect.objectContaining({ vendorId: "vendor-1", projectId: "project-1" }) });
   });
 
+  it("rejects a new form without a project before writing anything", async () => {
+    const data = formData(); data.delete("projectId");
+    const result = await upsertFormBuilderAction(idleState, data);
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
+  });
+
   it("rejects foreign project scope before creating the form", async () => {
+    mocks.db.salesProject.findFirst.mockResolvedValue(null);
     const data = formData(); data.set("projectId", "foreign-project");
     const result = await upsertFormBuilderAction(idleState, data);
     expect(result.status).toBe("error");

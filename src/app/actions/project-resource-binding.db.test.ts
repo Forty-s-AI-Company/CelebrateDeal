@@ -16,6 +16,7 @@ import { upsertLiveAction } from "@/app/actions";
 import { liveStudioDraftFromFormData } from "@/lib/live-studio-draft-client";
 import { LIVE_STUDIO_LAST_STEP_INDEX } from "@/lib/live-studio-steps";
 import { mutateProduct } from "@/lib/product-save";
+import { loadPublicRegistrationForm } from "@/lib/public-registration-form";
 import { upsertFormBuilderAction } from "./form-actions";
 import { initialProductActionState } from "@/lib/product-action-state";
 
@@ -71,6 +72,22 @@ describe("project resource binding PostgreSQL transactions", () => {
     expect(await db.product.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
     expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
     expect(await db.salesProjectProduct.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("refuses a new builder form without a project and writes nothing", async () => {
+    const result = await upsertFormBuilderAction({ status: "idle", message: "" }, registrationForm(""));
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("keeps a builder form unreadable publicly until its project is published", async () => {
+    const selected = await project(runtime.vendorId);
+    const data = registrationForm(selected.id);
+    await expect(upsertFormBuilderAction({ status: "idle", message: "" }, data)).rejects.toThrow("redirect:/forms");
+    const slug = String(data.get("slug"));
+    expect(await loadPublicRegistrationForm(slug)).toBeNull();
+    await db.salesProject.update({ where: { id: selected.id }, data: { status: "published", publishedAt: new Date() } });
+    expect(await loadPublicRegistrationForm(slug)).not.toBeNull();
   });
 
   it("persists the form relation to the validated current tenant project", async () => {

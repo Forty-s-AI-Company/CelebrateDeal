@@ -320,9 +320,30 @@ function FormBuilderPublicSettings({
   );
 }
 
+/** New forms always belong to a project and become public only once that project is published. */
+function ProjectPicker({ projectChoices, disabled }: { projectChoices: Array<{ id: string; name: string }>; disabled: boolean }) {
+  if (projectChoices.length === 0) {
+    return (
+      <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+        報名表要掛在專案底下，專案發布後報名頁才會公開。你目前還沒有可用的專案，請先建立專案再回來新增報名表。
+      </p>
+    );
+  }
+  return (
+    <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+      所屬專案
+      <select name="projectId" required defaultValue={projectChoices[0]?.id} disabled={disabled} className={inputClass}>
+        {projectChoices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <span className="text-xs font-normal text-slate-600">專案發布後，這張報名表的報名頁才會公開。</span>
+    </label>
+  );
+}
+
 export function FormBuilderClient({
   values: initialValues,
   projectId,
+  projectChoices,
   initialFields,
   legacyFieldsInvalid,
   legacyRouteError,
@@ -334,6 +355,8 @@ export function FormBuilderClient({
 }: {
   values: FormBuilderValues;
   projectId?: string | null;
+  /** Projects a new form can belong to when no project is in scope (all-projects overview or an older account). */
+  projectChoices?: Array<{ id: string; name: string }>;
   initialFields: RegistrationFormBuilderField[];
   legacyFieldsInvalid: boolean;
   legacyRouteError?: string;
@@ -448,6 +471,7 @@ export function FormBuilderClient({
     <form action={formAction} onSubmit={handleSubmit} aria-busy={pending} className="grid gap-6">
       {csrfField}
       {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
+      {!projectId && !values.id ? <ProjectPicker projectChoices={projectChoices ?? []} disabled={pending} /> : null}
       {values.id ? <input type="hidden" name="id" value={values.id} /> : null}
       {values.id && initialUpdatedAt ? <input type="hidden" name="expectedUpdatedAt" value={initialUpdatedAt} /> : null}
       <input type="hidden" name="fields" value={JSON.stringify(fields)} />

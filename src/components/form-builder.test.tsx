@@ -148,6 +148,23 @@ describe("FormBuilder", () => {
     expect(html).toContain("重建安全欄位");
   });
 
+  it("asks a new form's project when none is in scope, and hides the picker when one is or when editing", () => {
+    const choices = [{ id: "project-a", name: "春季專案" }, { id: "project-b", name: "夏季專案" }];
+    const html = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={choices} />);
+    expect(html).toContain("所屬專案");
+    expect(html).toContain('name="projectId"');
+    expect(html).toContain("春季專案");
+    expect(html).toContain("專案發布後，這張報名表的報名頁才會公開。");
+
+    const empty = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={[]} />);
+    expect(empty).not.toContain('<select name="projectId"');
+    expect(empty).toContain("請先建立專案");
+
+    const scoped = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectId="project-a" projectChoices={choices} />);
+    expect(scoped).toContain('type="hidden" name="projectId" value="project-a"');
+    expect(scoped).not.toContain("所屬專案");
+  });
+
   it("explains the public address rules next to the slug input", () => {
     const html = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" />);
     expect(html).toContain("只能用英文小寫、數字與連字號（-）。輸入中文時，系統會自動改用英文代稱，你也可以自己改。");
