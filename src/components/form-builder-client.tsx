@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { Plus, RotateCcw, Save } from "lucide-react";
 import { useActionState, useCallback, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
@@ -320,9 +321,32 @@ function FormBuilderPublicSettings({
   );
 }
 
+/** A new form joins a project and is public only once that project is published; with no project yet it stays unbound, as before. */
+function ProjectPicker({ projectId, formId, projectChoices, disabled }: { projectId?: string | null; formId?: string; projectChoices: Array<{ id: string; name: string }>; disabled: boolean }) {
+  if (projectId || formId) return null;
+  if (projectChoices.length === 0) {
+    return (
+      <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+        目前還沒有專案，報名頁會在建立後立即公開。想先放進專案、等專案發布才公開的話，可以先<Link href="/projects/new" className="font-semibold text-primary underline">建立專案</Link>再回來新增報名表。
+      </p>
+    );
+  }
+  return (
+    <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+      所屬專案
+      <select name="projectId" required defaultValue="" disabled={disabled} className={inputClass}>
+        <option value="">請選擇專案</option>
+        {projectChoices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <span className="text-xs font-normal text-slate-600">專案發布後，這張報名表的報名頁才會公開。</span>
+    </label>
+  );
+}
+
 export function FormBuilderClient({
   values: initialValues,
   projectId,
+  projectChoices,
   initialFields,
   legacyFieldsInvalid,
   legacyRouteError,
@@ -334,6 +358,8 @@ export function FormBuilderClient({
 }: {
   values: FormBuilderValues;
   projectId?: string | null;
+  /** Projects a new form can belong to when no project is in scope (all-projects overview or an older account). */
+  projectChoices?: Array<{ id: string; name: string }>;
   initialFields: RegistrationFormBuilderField[];
   legacyFieldsInvalid: boolean;
   legacyRouteError?: string;
@@ -444,10 +470,13 @@ export function FormBuilderClient({
     setAnnouncement(`已將「${field.label}」${direction === -1 ? "上移" : "下移"}。`);
   }
 
+  const saveBlocked = pending || legacyNeedsReset || mediaBlocked;
+
   return (
     <form action={formAction} onSubmit={handleSubmit} aria-busy={pending} className="grid gap-6">
       {csrfField}
       {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
+      <ProjectPicker projectId={projectId} formId={values.id} projectChoices={projectChoices ?? []} disabled={pending} />
       {values.id ? <input type="hidden" name="id" value={values.id} /> : null}
       {values.id && initialUpdatedAt ? <input type="hidden" name="expectedUpdatedAt" value={initialUpdatedAt} /> : null}
       <input type="hidden" name="fields" value={JSON.stringify(fields)} />
@@ -602,7 +631,7 @@ export function FormBuilderClient({
             {formDraftStatusMessage(draft.saveStatus)}
           </p>
         </div>
-        <button type="submit" disabled={pending || legacyNeedsReset || mediaBlocked} aria-disabled={pending || legacyNeedsReset || mediaBlocked} aria-busy={pending} className="inline-flex min-h-11 min-w-36 items-center justify-center gap-2 rounded-md bg-primary px-5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60">
+        <button type="submit" disabled={saveBlocked} aria-disabled={saveBlocked} aria-busy={pending} className="inline-flex min-h-11 min-w-36 items-center justify-center gap-2 rounded-md bg-primary px-5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60">
           <Save size={16} aria-hidden="true" />{pending ? "儲存中…" : "儲存表單"}
         </button>
       </div>

@@ -16,6 +16,7 @@ import { upsertLiveAction } from "@/app/actions";
 import { liveStudioDraftFromFormData } from "@/lib/live-studio-draft-client";
 import { LIVE_STUDIO_LAST_STEP_INDEX } from "@/lib/live-studio-steps";
 import { mutateProduct } from "@/lib/product-save";
+import { loadPublicRegistrationForm } from "@/lib/public-registration-form";
 import { upsertFormBuilderAction } from "./form-actions";
 import { initialProductActionState } from "@/lib/product-action-state";
 
@@ -73,6 +74,37 @@ describe("project resource binding PostgreSQL transactions", () => {
     expect(await db.salesProjectProduct.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
   });
 
+  it("refuses a new builder form without a project and writes nothing when the vendor has a project", async () => {
+    await project(runtime.vendorId);
+    const result = await upsertFormBuilderAction({ status: "idle", message: "" }, registrationForm(""));
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("an archived project does not count: a vendor with only archived projects still creates an unbound form", async () => {
+    await project(runtime.vendorId, true);
+    const data = registrationForm("");
+    await expect(upsertFormBuilderAction({ status: "idle", message: "" }, data)).rejects.toThrow("redirect:/forms");
+    expect(await db.registrationForm.findMany({ where: { vendorId: runtime.vendorId }, select: { projectId: true } })).toEqual([{ projectId: null }]);
+    expect(await loadPublicRegistrationForm(String(data.get("slug")))).not.toBeNull();
+  });
+
+  it("only another vendor's projects do not make this vendor pick one", async () => {
+    await project(await owner());
+    await expect(upsertFormBuilderAction({ status: "idle", message: "" }, registrationForm(""))).rejects.toThrow("redirect:/forms");
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId, projectId: null } })).toBe(1);
+  });
+
+  it("keeps a builder form unreadable publicly until its project is published", async () => {
+    const selected = await project(runtime.vendorId);
+    const data = registrationForm(selected.id);
+    await expect(upsertFormBuilderAction({ status: "idle", message: "" }, data)).rejects.toThrow("redirect:/forms");
+    const slug = String(data.get("slug"));
+    expect(await loadPublicRegistrationForm(slug)).toBeNull();
+    await db.salesProject.update({ where: { id: selected.id }, data: { status: "published", publishedAt: new Date() } });
+    expect(await loadPublicRegistrationForm(slug)).not.toBeNull();
+  });
+
   it("persists the form relation to the validated current tenant project", async () => {
     const selected = await project(runtime.vendorId);
     await expect(upsertFormBuilderAction({ status: "idle", message: "" }, registrationForm(selected.id))).rejects.toThrow("redirect:/forms");
@@ -80,10 +112,10 @@ describe("project resource binding PostgreSQL transactions", () => {
   });
 });
 
-async function liveDraft(projectId?: string) {
+async function liveDraft(projectId?: string, extra: Record<string, string> = {}, liveId?: string) {
   const data = new FormData();
-  for (const [key, value] of Object.entries({ title: "Synthetic live", slug: randomUUID(), scheduledAt: "2026-12-01T12:00", streamMode: "vod", affiliateMode: "disabled", maxConcurrentViewers: "500", stopWhenCreditsBelow: "300", usageAttributionMode: "PROMOTER", quotaPayerScope: "VENDOR", splitOwnerBps: "3000", splitPromoterBps: "7000", status: "draft", ...(projectId ? { projectId } : {}) })) data.set(key, value);
-  const saved = await db.liveStudioDraft.create({ data: { vendorId: runtime.vendorId, updatedByMemberId: "synthetic-member", payload: liveStudioDraftFromFormData(data, LIVE_STUDIO_LAST_STEP_INDEX), expiresAt: new Date(Date.now() + 60_000) } });
+  for (const [key, value] of Object.entries({ title: "Synthetic live", slug: randomUUID(), scheduledAt: "2026-12-01T12:00", streamMode: "vod", affiliateMode: "disabled", maxConcurrentViewers: "500", stopWhenCreditsBelow: "300", usageAttributionMode: "PROMOTER", quotaPayerScope: "VENDOR", splitOwnerBps: "3000", splitPromoterBps: "7000", status: "draft", ...(projectId ? { projectId } : {}), ...extra })) data.set(key, value);
+  const saved = await db.liveStudioDraft.create({ data: { vendorId: runtime.vendorId, ...(liveId ? { liveId } : {}), updatedByMemberId: "synthetic-member", payload: liveStudioDraftFromFormData(data, LIVE_STUDIO_LAST_STEP_INDEX), expiresAt: new Date(Date.now() + 60_000) } });
   data.set("liveDraftId", saved.id); data.set("liveDraftRevision", String(saved.revision));
   return { data, id: saved.id };
 }
@@ -124,6 +156,51 @@ describe("live project binding PostgreSQL draft atomicity", () => {
     await expect(upsertLiveAction(draft.data)).rejects.toThrow("error=draft_conflict");
     expect((await db.liveStudioDraft.findUniqueOrThrow({ where: { id: draft.id } })).consumedAt).toBeNull();
     expect(await db.live.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("requires a project for a new live once the vendor has one, and writes nothing", async () => {
+    await project(runtime.vendorId);
+    const draft = await liveDraft();
+    await expect(upsertLiveAction(draft.data)).rejects.toThrow("error=project_required");
+    expect((await db.liveStudioDraft.findUniqueOrThrow({ where: { id: draft.id } })).consumedAt).toBeNull();
+    expect(await db.live.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("rejects a form from another project than the live's, and accepts one from the same project", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const registration = (projectId: string) => db.registrationForm.create({ data: { vendorId: runtime.vendorId, projectId, name: "Synthetic form", slug: randomUUID(), headline: "Register", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }], submitLabel: "Submit", successMessage: "Saved" } });
+    const foreignForm = await registration(otherProject.id);
+    const mismatched = await liveDraft(liveProject.id, { formId: foreignForm.id });
+    await expect(upsertLiveAction(mismatched.data)).rejects.toThrow("error=form_project_mismatch");
+    expect((await db.liveStudioDraft.findUniqueOrThrow({ where: { id: mismatched.id } })).consumedAt).toBeNull();
+    expect(await db.live.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+
+    const sameForm = await registration(liveProject.id);
+    const matched = await liveDraft(liveProject.id, { formId: sameForm.id });
+    await expect(upsertLiveAction(matched.data)).rejects.toThrow(/redirect:\/lives\/[^/]+\/preview/u);
+    expect(await db.live.count({ where: { vendorId: runtime.vendorId, projectId: liveProject.id, formId: sameForm.id } })).toBe(1);
+  });
+
+  it("also rejects switching an existing live to a form of another project", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const existing = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: liveProject.id, title: "Existing", slug: randomUUID(), scheduledAt: new Date("2026-12-01T12:00:00Z"), status: "draft" } });
+    const foreignForm = await db.registrationForm.create({ data: { vendorId: runtime.vendorId, projectId: otherProject.id, name: "Other project form", slug: randomUUID(), headline: "Register", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }], submitLabel: "Submit", successMessage: "Saved" } });
+    const draft = await liveDraft(undefined, { formId: foreignForm.id, id: existing.id }, existing.id);
+    await expect(upsertLiveAction(draft.data)).rejects.toThrow(`error=form_project_mismatch`);
+    expect((await db.live.findUniqueOrThrow({ where: { id: existing.id } })).formId).toBeNull();
+  });
+
+  it("lets an existing live whose form already sits in another project be saved when the form is unchanged", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const oldForm = await db.registrationForm.create({ data: { vendorId: runtime.vendorId, projectId: otherProject.id, name: "Old form", slug: randomUUID(), headline: "Register", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }], submitLabel: "Submit", successMessage: "Saved" } });
+    const existing = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: liveProject.id, formId: oldForm.id, title: "Existing", slug: randomUUID(), scheduledAt: new Date("2026-12-01T12:00:00Z"), status: "draft" } });
+    const draft = await liveDraft(undefined, { formId: oldForm.id, id: existing.id, title: "Only the title changed" }, existing.id);
+    await expect(upsertLiveAction(draft.data)).rejects.toThrow("redirect:");
+    const saved = await db.live.findUniqueOrThrow({ where: { id: existing.id } });
+    expect(saved).toMatchObject({ title: "Only the title changed", formId: oldForm.id, projectId: liveProject.id });
   });
 
   it("still consumes legacy drafts without a project field", async () => {

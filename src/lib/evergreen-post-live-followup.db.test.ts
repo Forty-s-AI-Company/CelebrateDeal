@@ -687,30 +687,43 @@ describe("evergreen per-registrant post_live_followup", () => {
     const db = getDb();
     const { vendor, live, submission } = await createFixture({ isEvergreen: true });
     const form = await db.registrationForm.findFirstOrThrow({ where: { vendorId: vendor.id } });
+    // Two pages with a remainder: the default page size of 100, then the other 50.
+    const TOTAL = 150;
+    const PAGE = 100;
     const suffix = randomUUID();
     await db.formSubmission.createMany({
-      data: Array.from({ length: 149 }, (_, index) => ({
+      data: Array.from({ length: TOTAL - 1 }, (_, index) => ({
         formId: form.id, liveId: live.id, name: `Bulk ${index}`, email: `bulk-${index}-${suffix}@example.test`, verificationStatus: "VERIFIED" as const,
       })),
     });
     const registrants = await db.formSubmission.findMany({ where: { liveId: live.id }, select: { id: true } });
-    expect(registrants).toHaveLength(150);
-    for (const [index, registrant] of registrants.entries()) {
-      await assign(vendor.id, live.id, registrant.id, new Date(before(3 * HOUR).getTime() + index * 1_000));
-    }
+    expect(registrants).toHaveLength(TOTAL);
+    // One bulk insert instead of sequential recordEvergreenSessionAssignment
+    // round trips (about 1.5 s on a loaded machine); the row shape is exactly
+    // what that function writes, and its own behaviour is covered above.
+    await db.evergreenSessionAssignment.createMany({
+      data: registrants.map((registrant, index) => ({
+        vendorId: vendor.id,
+        liveId: live.id,
+        formSubmissionId: registrant.id,
+        sessionStartAt: new Date(before(3 * HOUR).getTime() + index * 1_000),
+        scheduleFingerprint: FINGERPRINT,
+        assignedAt: now,
+      })),
+    });
     expect(registrants.map((registrant) => registrant.id)).toContain(submission.id);
 
-    const first = await processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: 100 });
-    expect(first).toHaveLength(100);
+    const first = await processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: PAGE });
+    expect(first).toHaveLength(PAGE);
     expect(first.every((result) => result.status === "queued")).toBe(true);
-    const second = await processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: 100 });
-    expect(second).toHaveLength(50);
+    const second = await processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: PAGE });
+    expect(second).toHaveLength(TOTAL - PAGE);
     expect(second.every((result) => result.status === "queued")).toBe(true);
     const deliveries = await followupDeliveries(vendor.id, live.id);
     expect(new Set(deliveries.map((delivery) => delivery.sourceFormSubmissionId))).toEqual(new Set(registrants.map((registrant) => registrant.id)));
     // A third run hands nobody to ensurePostLiveFollowupDelivery.
-    await expect(processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: 100 })).resolves.toEqual([]);
-    expect(await db.emailDelivery.count({ where: { vendorId: vendor.id, sourceLiveId: live.id } })).toBe(150);
+    await expect(processDuePostLiveFollowups({ now, vendorId: vendor.id, recipientLimitPerRule: PAGE })).resolves.toEqual([]);
+    expect(await db.emailDelivery.count({ where: { vendorId: vendor.id, sourceLiveId: live.id } })).toBe(TOTAL);
   });
 
   it("does not let unsendable addresses at the head of the queue starve later registrants", async () => {

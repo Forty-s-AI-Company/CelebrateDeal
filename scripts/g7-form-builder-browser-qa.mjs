@@ -433,6 +433,9 @@ async function keyboardReachable(page: Page, names: string[]) { const found = ne
       db.userSession.create({ data: { userId: user.id, vendorId: vendor.id, tokenHash: sessionTokenHash, expiresAt: new Date("2030-01-01T00:00:00.000Z") } }),
       db.userSession.create({ data: { userId: foreignUser.id, vendorId: foreign.id, tokenHash: foreignSessionTokenHash, expiresAt: new Date("2030-01-01T00:00:00.000Z") } }),
     ]);
+    // A new form must belong to a project, so the synthetic owner works inside one (selected like the sidebar switcher does).
+    const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "G7-05 合成專案", slug: "g7-05-project-" + runId, mode: "live_course", primaryFlow: "live", status: "draft" } });
+    await db.userOnboardingPreference.create({ data: { userId: user.id, vendorId: vendor.id, taskPanelCollapsed: false, selectedProjectId: project.id } });
     await db.userPolicyConsent.create({ data: { userId: user.id, vendorId: vendor.id, context: "beta_agreement", agreementVersion: (await import("../../src/lib/beta-agreement-content")).BETA_AGREEMENT_VERSION } });
     await db.userPolicyConsent.create({ data: { userId: foreignUser.id, vendorId: foreign.id, context: "beta_agreement", agreementVersion: (await import("../../src/lib/beta-agreement-content")).BETA_AGREEMENT_VERSION } });
     const [valid, invalid, foreignForm] = await Promise.all([

@@ -90,6 +90,8 @@ const EXPECTED_ENTRIES = [
   "src/app/api/jobs/email-deliveries/route.ts",
   "src/app/api/jobs/payment-reconcile/route.ts",
   "src/app/api/jobs/webhook-retry/route.ts",
+  // A7-01: the stale image upload sweep runs in after().
+  "src/app/api/media/images/presign/route.ts",
   "src/app/api/webhooks/payments/route.ts",
   "src/app/lp/[slug]/[stepPath]/page.tsx",
   "src/app/lp/[slug]/page.tsx",
