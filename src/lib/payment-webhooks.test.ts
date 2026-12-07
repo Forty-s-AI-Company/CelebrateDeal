@@ -71,7 +71,6 @@ async function createFixture(suffix: string) {
       name: `Webhook Vendor ${suffix}`,
       slug: `webhook-vendor-${suffix}`,
       email: `webhook-${suffix}@example.com`,
-      passwordHash: "test",
       subscriptions: {
         create: {
           planId: plan.id,

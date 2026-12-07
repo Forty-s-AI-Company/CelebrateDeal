@@ -25,7 +25,7 @@ function token() {
 async function vendorWithLive(label: string, options: { vendorName?: string } = {}) {
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: options.vendorName ?? `Synthetic ${label}`, slug: `nick-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: options.vendorName ?? `Synthetic ${label}`, slug: `nick-${suffix}`, email: `${suffix}@example.test` },
   });
   vendors.push(vendor.id);
   const form = await db.registrationForm.create({

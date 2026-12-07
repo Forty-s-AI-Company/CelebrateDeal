@@ -12,7 +12,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("active accountant is denied the platform finance route through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const vendor = await db.vendor.create({
-    data: { name: `WP30 Accountant Vendor ${suffix}`, slug: `wp30-accountant-${suffix}`, email: `wp30-accountant-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } },
+    data: { name: `WP30 Accountant Vendor ${suffix}`, slug: `wp30-accountant-${suffix}`, email: `wp30-accountant-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } },
   });
   const user = await db.user.create({
     data: { email: `wp30-accountant-user-${suffix}@celebratedeal.test`, name: "WP30 Active Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "accountant", status: "active" } } },

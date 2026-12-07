@@ -22,7 +22,6 @@ test("active accountant is denied interaction-script creation before tenant data
       name: `WP72 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

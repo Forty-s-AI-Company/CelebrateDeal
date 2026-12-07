@@ -20,7 +20,6 @@ export async function createLandingPageFixture(db: PrismaClient, runKey: string)
       name: "TEST ONLY Landing Page 商家",
       slug: `${key}-vendor`,
       email: `${key}@landing-page.test`,
-      passwordHash,
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       timezone: "Asia/Taipei",

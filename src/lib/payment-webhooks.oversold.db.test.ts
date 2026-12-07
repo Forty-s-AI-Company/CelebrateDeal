@@ -156,7 +156,7 @@ afterEach(async () => {
 async function tenant(label: string, inventory = 1) {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `超賣 ${label}`, slug: `oversold-${key}`, email: `oversold-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `超賣 ${label}`, slug: `oversold-${key}`, email: `oversold-${key}@example.test` },
   });
   vendorIds.push(vendor.id);
   const product = await db.product.create({

@@ -18,7 +18,6 @@ test("active admin can reach the vendor manager route through direct URL navigat
       name: `WP29 Admin Vendor ${suffix}`,
       slug: `wp29-admin-${suffix}`,
       email: `wp29-admin-${suffix}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

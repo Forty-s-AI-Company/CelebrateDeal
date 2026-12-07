@@ -12,10 +12,10 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test.setTimeout(180000);
 test("owner sets fee; partner submits, receives approval, signs and exports; refund/revoke stay isolated", async ({ page, browser, baseURL }) => {
   const db = new PrismaClient(), suffix = randomUUID(), password = "SyntheticRemuneration!";
-  const vendor = await db.vendor.create({ data: { name: "合成提領商家", slug: `remuneration-${suffix}`, email: `${suffix}@example.test`, passwordHash: hashPassword(password), tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: "合成提領商家", slug: `remuneration-${suffix}`, email: `${suffix}@example.test`, tracking: { create: {} } } });
   const manager = await db.user.create({ data: { email: `owner-${suffix}@example.test`, name: "合成管理員", passwordHash: hashPassword(password), memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   const partner = await db.user.create({ data: { email: `payee-${suffix}@example.test`, name: "合成收款夥伴", passwordHash: hashPassword(password), memberships: { create: { vendorId: vendor.id, role: "partner", status: "active" } } }, include: { memberships: true } });
-  const other = await db.vendor.create({ data: { name: "合成外租戶", slug: `other-${suffix}`, email: `other-${suffix}@example.test`, passwordHash: hashPassword(password), tracking: { create: {} } } });
+  const other = await db.vendor.create({ data: { name: "合成外租戶", slug: `other-${suffix}`, email: `other-${suffix}@example.test`, tracking: { create: {} } } });
   const outsider = await db.user.create({ data: { email: `foreign-${suffix}@example.test`, name: "合成外部管理員", passwordHash: hashPassword(password), memberships: { create: { vendorId: other.id, role: "owner", status: "active" } } } });
   const affiliate = await db.affiliate.create({ data: { vendorId: vendor.id, name: "合成合作夥伴", code: `PAYEE-${suffix}` } });
   await db.affiliatePortalAccess.create({ data: { vendorId: vendor.id, affiliateId: affiliate.id, vendorMemberId: partner.memberships[0]!.id } });

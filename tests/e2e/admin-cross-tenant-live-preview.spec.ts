@@ -13,8 +13,8 @@ test.setTimeout(60_000);
 test("admin cannot open another vendor live preview through direct URL navigation", async ({ page, baseURL }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP41 Owner ${suffix}`, slug: `wp41-owner-${suffix}`, email: `wp41-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP41 Foreign ${suffix}`, slug: `wp41-foreign-${suffix}`, email: `wp41-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP41 Owner ${suffix}`, slug: `wp41-owner-${suffix}`, email: `wp41-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP41 Foreign ${suffix}`, slug: `wp41-foreign-${suffix}`, email: `wp41-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownLive, foreignLive] = await Promise.all([
     db.user.create({ data: { email: `wp41-admin-${suffix}@celebratedeal.test`, name: "WP41 Admin", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "admin", status: "active" } } } }),

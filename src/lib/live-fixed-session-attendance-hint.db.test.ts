@@ -66,7 +66,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function fixture(options: { sessionMode?: "fixed_sessions" | "single" } = {}) {
   const key = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `指定場次提示 ${key}`, slug: `fixed-hint-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" },
+    data: { name: `指定場次提示 ${key}`, slug: `fixed-hint-${key}`, email: `vendor-${key}@example.test`, timezone: "Asia/Taipei" },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

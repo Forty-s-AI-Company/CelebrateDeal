@@ -63,7 +63,7 @@ type Trail = { vendorIds: string[]; userIds: string[] };
 async function createTenant(db: PrismaClient, label: string, trail: Trail): Promise<TenantData> {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Tenant ${label} ${key.slice(0, 6)}`, slug: `two-tenant-${key}`, email: `${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Tenant ${label} ${key.slice(0, 6)}`, slug: `two-tenant-${key}`, email: `${key}@example.test` },
   });
   trail.vendorIds.push(vendor.id);
   const actors = {} as Record<TenantRole, TenantActor>;

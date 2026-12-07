@@ -28,6 +28,8 @@ describe("workspace registration boundaries (REGISTRATION_MODE=open keeps the or
   await expect(registerAction(form())).rejects.toThrow("redirect:/welcome");
   expect(mocks.hash).toHaveBeenCalledWith("synthetic password");
   expect(mocks.user).toHaveBeenCalledWith({data:{name:"Owner",email:"owner@example.test",passwordHash:"synthetic-hash"}});
+  // SEC-08: the password hash is stored on the User only, never on the tenant row.
+  expect(mocks.vendor).toHaveBeenCalledWith({data:{name:"Workspace",slug:expect.stringMatching(/^workspace-[0-9a-f-]{36}$/u),email:"owner@example.test"}});
   expect(mocks.member).toHaveBeenCalledWith({data:{vendorId:"vendor-1",userId:"user-1",role:"owner",status:"active"}});
   expect(mocks.preference).toHaveBeenCalledWith({data:expect.objectContaining({taskPanelCollapsed:false})}); expect(mocks.preference).toHaveBeenCalledOnce(); expect(mocks.audit).toHaveBeenCalledOnce();
   expect(mocks.audit.mock.invocationCallOrder[0]).toBeLessThan(mocks.session.mock.invocationCallOrder[0]);

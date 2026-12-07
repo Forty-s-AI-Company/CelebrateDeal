@@ -422,8 +422,8 @@ async function keyboardReachable(page: Page, names: string[]) { const found = ne
   test.describe("G7-05 視覺化表單 builder", () => {
   test.beforeAll(async () => {
     const [vendor, foreign] = await Promise.all([
-      db.vendor.create({ data: { name: "G7-05 合成 Owner", slug: "g7-05-owner-" + runId, email: "g7-05-owner-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
-      db.vendor.create({ data: { name: "G7-05 合成 Foreign", slug: "g7-05-foreign-" + runId, email: "g7-05-foreign-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
+      db.vendor.create({ data: { name: "G7-05 合成 Owner", slug: "g7-05-owner-" + runId, email: "g7-05-owner-" + runId + "@example.test", tracking: { create: {} } } }),
+      db.vendor.create({ data: { name: "G7-05 合成 Foreign", slug: "g7-05-foreign-" + runId, email: "g7-05-foreign-" + runId + "@example.test", tracking: { create: {} } } }),
     ]);
     const [user, foreignUser] = await Promise.all([
       db.user.create({ data: { email: "g7-05-user-" + runId + "@example.test", name: "G7-05 Owner", passwordHash: "synthetic", status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } }),
@@ -534,8 +534,8 @@ async function assertNoAxeBlockers(page: Page) { const result = await new AxeBui
 test.describe("G7-54 報名名單查找與管理", () => {
   test.beforeAll(async () => {
     const [vendor, foreignVendor] = await Promise.all([
-      db.vendor.create({ data: { name: "G7-54 合成商家", slug: "g7-54-owner-" + runId, email: "g7-54-owner-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
-      db.vendor.create({ data: { name: "G7-54 外部商家", slug: "g7-54-foreign-" + runId, email: "g7-54-foreign-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
+      db.vendor.create({ data: { name: "G7-54 合成商家", slug: "g7-54-owner-" + runId, email: "g7-54-owner-" + runId + "@example.test", tracking: { create: {} } } }),
+      db.vendor.create({ data: { name: "G7-54 外部商家", slug: "g7-54-foreign-" + runId, email: "g7-54-foreign-" + runId + "@example.test", tracking: { create: {} } } }),
     ]);
     const user = await db.user.create({ data: { email: "g7-54-user-" + runId + "@example.test", name: "G7-54 Owner", passwordHash: "synthetic", status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
     await db.userSession.create({ data: { userId: user.id, vendorId: vendor.id, tokenHash: sessionTokenHash, expiresAt: new Date("2030-01-01T00:00:00.000Z") } });

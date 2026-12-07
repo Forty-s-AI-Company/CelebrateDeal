@@ -23,7 +23,7 @@ async function createFixture() {
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
     data: { name: "Synthetic setup tenant", slug: `setup-${suffix}`,
-      email: `setup-${suffix}@example.test`, passwordHash: "synthetic-only" },
+      email: `setup-${suffix}@example.test` },
   });
   const user = await db.user.create({
     data: { name: "Synthetic setup actor", email: `actor-${suffix}@example.test`, passwordHash: "synthetic-only" },

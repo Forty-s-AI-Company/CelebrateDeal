@@ -74,7 +74,7 @@ async function selectProject(userId: string, vendorId: string, projectId: string
 async function createTenant(label: string): Promise<Tenant> {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Template ${label}`, slug: `template-${label}-${suffix}`, email: `template-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Template ${label}`, slug: `template-${label}-${suffix}`, email: `template-${suffix}@example.test` } });
   created.vendorIds.push(vendor.id);
   const owner = await createUser(`owner-${label}`);
   await db.vendorMember.create({ data: { vendorId: vendor.id, userId: owner.id, role: "owner" } });

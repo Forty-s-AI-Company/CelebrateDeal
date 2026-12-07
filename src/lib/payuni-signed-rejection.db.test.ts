@@ -43,7 +43,7 @@ describe("F-047 signed non-SUCCESS PayUni callback", () => {
     stubPayUniSandbox();
     const suffix = randomUUID();
     const vendor = await db.vendor.create({
-      data: { name: "Rejected", slug: `rejected-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" },
+      data: { name: "Rejected", slug: `rejected-${suffix}`, email: `${suffix}@example.test` },
     });
     vendorIds.push(vendor.id);
     const product = await db.product.create({

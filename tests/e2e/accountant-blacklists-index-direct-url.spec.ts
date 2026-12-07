@@ -20,7 +20,6 @@ test("active accountant is denied the blacklist index before identifiers or acti
       name: `WP62 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

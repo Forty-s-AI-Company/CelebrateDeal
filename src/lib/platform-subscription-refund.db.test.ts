@@ -7,7 +7,7 @@ import { reconcilePayUniRefund } from "./payuni-refund-reconciliation";
 const db = getDb(), vendors: string[] = [], plans: string[] = [];
 async function fixture() {
  const suffix = randomUUID();
- const vendor = await db.vendor.create({ data: { name: "Synthetic subscription", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } }); vendors.push(vendor.id);
+ const vendor = await db.vendor.create({ data: { name: "Synthetic subscription", slug: suffix, email: `${suffix}@example.test` } }); vendors.push(vendor.id);
  const plan = await db.billingPlan.create({ data: { code: suffix, name: "Synthetic plan", monthlyPriceCents: 100, includedStreamMinutes: 10 } }); plans.push(plan.id);
  const subscription = await db.vendorSubscription.create({ data: { vendorId: vendor.id, planId: plan.id, status: "active", paymentMode: "platform" } });
  await db.vendorUsageLimit.create({ data: { vendorId: vendor.id, billingPlanId: plan.id, streamMinutesLimit: 10, streamMinutesUsed: 4, creditsLimit: 50, creditsUsed: 3, resetAt: new Date("2026-11-01Z") } });

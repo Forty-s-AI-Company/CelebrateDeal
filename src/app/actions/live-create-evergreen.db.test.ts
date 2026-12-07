@@ -40,7 +40,7 @@ const vendors: string[] = [];
 
 async function createVendor() {
   const id = randomUUID();
-  const vendor = await prisma.vendor.create({ data: { name: "Synthetic evergreen studio", slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" } });
+  const vendor = await prisma.vendor.create({ data: { name: "Synthetic evergreen studio", slug: id, email: `${id}@example.test`, timezone: "Asia/Taipei" } });
   vendors.push(vendor.id);
   return vendor.id;
 }

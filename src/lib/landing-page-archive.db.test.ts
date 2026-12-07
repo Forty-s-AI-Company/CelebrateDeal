@@ -25,7 +25,7 @@ async function createTenant(label: string): Promise<Tenant> {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic funnel ${label}`, slug: `funnel-${label}-${suffix}`, email: `funnel-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic funnel ${label}`, slug: `funnel-${label}-${suffix}`, email: `funnel-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const user = await db.user.create({

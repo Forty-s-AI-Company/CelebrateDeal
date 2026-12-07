@@ -91,7 +91,7 @@ async function createUser(label: string, options: { platformRole?: string } = {}
 async function createTenant(label: string) {
   const suffix = randomUUID();
   const vendor = await getDb().vendor.create({
-    data: { name: `A7 ${label}`, slug: `a7-ui-${label}-${suffix}`, email: `a7-ui-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `A7 ${label}`, slug: `a7-ui-${label}-${suffix}`, email: `a7-ui-${suffix}@example.test` },
   });
   created.vendorIds.push(vendor.id);
   const owner = await createUser(`${label}-owner`);

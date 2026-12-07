@@ -25,7 +25,6 @@ async function createFixture(inventory = 2) {
       name: `Inventory Vendor ${suffix}`,
       slug: `inventory-vendor-${suffix}`,
       email: `inventory-${suffix}@example.test`,
-      passwordHash: "test",
     },
   });
   createdVendorIds.push(vendor.id);

@@ -100,7 +100,6 @@ async function tenant(label: string, options: { grant?: boolean } = {}) {
       name: `買了就停 ${label} ${key}`,
       slug: `stop-on-purchase-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: options.grant === false ? [] : ["email_sequences"],
     },
   });

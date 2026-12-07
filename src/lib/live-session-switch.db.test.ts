@@ -41,7 +41,7 @@ async function fixture(label: string) {
   const db = getDb();
   const suffix = `${label}-${randomUUID()}`;
   const vendor = await db.vendor.create({
-    data: { name: `Switch ${label}`, slug: `switch-${suffix}`, email: `switch-${suffix}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" },
+    data: { name: `Switch ${label}`, slug: `switch-${suffix}`, email: `switch-${suffix}@example.test`, timezone: "Asia/Taipei" },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

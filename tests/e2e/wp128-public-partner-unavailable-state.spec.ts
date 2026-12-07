@@ -19,7 +19,6 @@ test.beforeAll(async () => {
       name: `WP128 Unpublished Vendor ${runId}`,
       slug: `wp128-vendor-${runId}`,
       email: `wp128-vendor-${runId}@celebratedeal.test`,
-      passwordHash,
     },
   });
   const user = await db.user.create({

@@ -30,7 +30,7 @@ afterEach(async () => {
 async function fixture() {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Interaction fixture", slug: suffix, email: `${suffix}@example.test`, passwordHash: "disposable-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Interaction fixture", slug: suffix, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Fixture", slug: suffix, headline: "Fixture", fields: [] } });
   const live = await db.live.create({ data: { vendorId: vendor.id, formId: form.id, title: "Fixture", slug: suffix, scheduledAt: new Date(), status: "live" } });

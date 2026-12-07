@@ -36,7 +36,7 @@ async function createTenant(label: string, options: { ownerHasFactor: boolean })
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Step-up ${label}`, slug: `step-up-${label}-${suffix}`, email: `step-up-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Step-up ${label}`, slug: `step-up-${label}-${suffix}`, email: `step-up-${suffix}@example.test` },
   });
   const owner = await db.user.create({ data: { name: `Owner ${label}`, email: `owner-${suffix}@example.test`, passwordHash: "synthetic-only" } });
   const memberEmail = `member-${suffix}@example.test`;

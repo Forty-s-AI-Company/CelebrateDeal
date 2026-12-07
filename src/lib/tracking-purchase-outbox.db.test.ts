@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); monitoring.captureOperationalError.mockReset(); });
 async function fixture() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic tracking shop", slug: `outbox-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic tracking shop", slug: `outbox-${id}`, email: `${id}@example.test` } });
   await saveTrackingCredentialConfiguration(vendor.id, { expectedRevision: 0, token: "synthetic-meta-outbox-token", testEventCode: "TEST_SYNTHETIC", clearToken: false });
   await db.trackingSetting.update({ where: { vendorId: vendor.id }, data: { facebookPixelId: "123456789" } });
   const payment = await db.paymentTransaction.create({ data: { vendorId: vendor.id, providerName: "demo", status: "paid", grossAmountCents: 12345, currency: "TWD" } });

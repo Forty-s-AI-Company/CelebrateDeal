@@ -241,8 +241,8 @@ async function keyboard(page: Page, expected: string[]) { const found = new Set<
 test.beforeEach(async ({ page }) => { await page.route("**/*", async (route) => { const url = new URL(route.request().url()); if (["127.0.0.1", "localhost"].includes(url.hostname)) return route.continue(); return route.abort(); }); });
 test.beforeAll(async () => {
   const [vendor, foreign] = await Promise.all([
-    db.vendor.create({ data: { name: "G7-06 合成商家", slug: "g7-06-owner-" + runId, email: "g7-06-owner-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: "G7-06 Foreign", slug: "g7-06-foreign-" + runId, email: "g7-06-foreign-" + runId + "@example.test", passwordHash: "synthetic", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: "G7-06 合成商家", slug: "g7-06-owner-" + runId, email: "g7-06-owner-" + runId + "@example.test", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: "G7-06 Foreign", slug: "g7-06-foreign-" + runId, email: "g7-06-foreign-" + runId + "@example.test", tracking: { create: {} } } }),
   ]);
   const user = await db.user.create({ data: { email: "g7-06-manager-" + runId + "@example.test", name: "G7-06 Manager", passwordHash: "synthetic", status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   await db.userSession.create({ data: { userId: user.id, vendorId: vendor.id, tokenHash, expiresAt: new Date("2030-01-01T00:00:00.000Z") } });

@@ -15,7 +15,7 @@ const ids: string[] = [];
 beforeAll(async () => {
   await db.vendor.upsert({ where: { id: WP4_SANDBOX_FIXTURE.vendorId }, update: {}, create: {
     id: WP4_SANDBOX_FIXTURE.vendorId, name: "Synthetic refund proof vendor", slug: WP4_SANDBOX_FIXTURE.vendorSlug,
-    email: WP4_SANDBOX_FIXTURE.vendorEmail, passwordHash: "synthetic-disabled-login",
+    email: WP4_SANDBOX_FIXTURE.vendorEmail,
   } });
 });
 afterAll(async () => {

@@ -24,7 +24,7 @@ async function createVendorFixture(label: string) {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic privacy ${label}`, slug: `privacy-${label}-${suffix}`, email: `privacy-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic privacy ${label}`, slug: `privacy-${label}-${suffix}`, email: `privacy-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

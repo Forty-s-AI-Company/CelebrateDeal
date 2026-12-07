@@ -12,7 +12,7 @@ const token = "synthetic-meta-token-for-isolated-database-tests";
 const input = { expectedRevision: 0, token, testEventCode: "SYNTHETIC_TEST", clearToken: false };
 async function vendor() {
   const suffix = randomUUID();
-  return db.vendor.create({ data: { name: "Synthetic tracking shop", slug: `tracking-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  return db.vendor.create({ data: { name: "Synthetic tracking shop", slug: `tracking-${suffix}`, email: `${suffix}@example.test` } });
 }
 // All rows belong to this disposable database; the runner destroys it after tests.
 it("stores tenant-bound ciphertext and preserves it when the password field is blank", async () => {

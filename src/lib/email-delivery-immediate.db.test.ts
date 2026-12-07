@@ -61,7 +61,6 @@ async function createVendor() {
       name: `Immediate Dispatch Vendor ${suffix}`,
       slug: `immediate-dispatch-${suffix}`,
       email: `immediate-dispatch-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

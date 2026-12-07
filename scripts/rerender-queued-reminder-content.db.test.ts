@@ -122,7 +122,7 @@ async function fixture(label: string, options: { names?: readonly string[]; sche
   const names = options.names ?? [...PHISHING, NORMAL];
   const suffix = `${label}-${randomUUID()}`;
   const vendor = await db.vendor.create({
-    data: { name: `Rerender ${label}`, slug: `rerender-${suffix}`, email: `rerender-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Rerender ${label}`, slug: `rerender-${suffix}`, email: `rerender-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Form", slug: `rerender-form-${suffix}`, headline: "Synthetic", fields: [] } });
@@ -290,7 +290,7 @@ describe("scripts/rerender-queued-reminder-content (PostgreSQL, A3-03)", () => {
   it("re-renders fixed-session rows anchored on the registrant's own session", async () => {
     const suffix = randomUUID();
     const vendor = await db.vendor.create({
-      data: { name: "Rerender fixed", slug: `rerender-fixed-${suffix}`, email: `rerender-fixed-${suffix}@example.test`, passwordHash: "synthetic-only" },
+      data: { name: "Rerender fixed", slug: `rerender-fixed-${suffix}`, email: `rerender-fixed-${suffix}@example.test` },
     });
     vendorIds.push(vendor.id);
     const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Form", slug: `rerender-fixed-form-${suffix}`, headline: "Synthetic", fields: [] } });

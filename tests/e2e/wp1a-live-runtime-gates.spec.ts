@@ -19,7 +19,6 @@ test.beforeAll(async () => {
       name: `WP1A Runtime Vendor ${runId}`,
       slug: `wp1a-runtime-vendor-${runId}`,
       email: `wp1a-runtime-vendor-${runId}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   const video = await db.video.create({

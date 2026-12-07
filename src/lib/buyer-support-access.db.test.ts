@@ -15,7 +15,7 @@ async function fixture(orderCount: number) {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: {
-    name: "Buyer support race fixture", slug: `bs-race-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic",
+    name: "Buyer support race fixture", slug: `bs-race-${suffix}`, email: `${suffix}@example.test`,
   } });
   vendors.push(vendor.id);
   const orderIds: string[] = [];

@@ -12,7 +12,7 @@ test.setTimeout(60_000);
 test("active accountant is denied same-vendor brand settings through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const tag = `wp58-${suffix}`;
-  const vendor = await db.vendor.create({ data: { name: `Brand ${tag}`, slug: tag, email: `${tag}@celebratedeal.test`, passwordHash: hashPassword(password), logoUrl: `https://${tag}.invalid/logo.png`, primaryColor: "#123456", ctaColor: "#654321", timezone: "Asia/Taipei", supportEmail: `support-${tag}@example.test`, tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: `Brand ${tag}`, slug: tag, email: `${tag}@celebratedeal.test`, logoUrl: `https://${tag}.invalid/logo.png`, primaryColor: "#123456", ctaColor: "#654321", timezone: "Asia/Taipei", supportEmail: `support-${tag}@example.test`, tracking: { create: {} } } });
   const user = await db.user.create({ data: { email: `accountant-${tag}@celebratedeal.test`, name: "WP58 Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "accountant", status: "active" } } } });
   const before = await db.vendor.findUniqueOrThrow({ where: { id: vendor.id } });
   const vendorCountBefore = await db.vendor.count();

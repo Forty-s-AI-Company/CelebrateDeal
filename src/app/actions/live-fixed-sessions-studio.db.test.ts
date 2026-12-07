@@ -30,7 +30,7 @@ beforeEach(async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://fixed-sessions-studio.example.test");
   db.client = prisma;
   const id = randomUUID();
-  const vendor = await prisma.vendor.create({ data: { name: "Synthetic sessions studio", slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" } });
+  const vendor = await prisma.vendor.create({ data: { name: "Synthetic sessions studio", slug: id, email: `${id}@example.test`, timezone: "Asia/Taipei" } });
   vendors.push(vendor.id);
   runtime.vendorId = vendor.id;
 });

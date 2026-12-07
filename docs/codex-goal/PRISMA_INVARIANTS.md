@@ -1181,3 +1181,21 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 部署順序：migration 先於程式。舊程式不讀這個索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54387）從空庫 forward-apply 全部 migration，索引 `indisvalid = true`。測試：`src/lib/email-delivery-provider-message-index-contract.test.ts`（檔案只有這一句、`schema.prisma` 有對應的非 unique `@@index`）、`src/lib/email-delivery.db.test.ts`（webhook 事件以 id 找寄送紀錄）。
 - 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-08 停用 `Vendor.passwordHash`（A7-07，SEC-08）
+
+註冊時把建立者第一次的密碼雜湊同時寫進 `User` 與 `Vendor`；之後改密碼、重設、Email 還原、客服移除 MFA 都只改 `User.passwordHash`，登入也只比對 `User`，所以 `Vendor` 上那份舊雜湊永遠留著，還跟著每個載入 vendor 列的 auth 物件流動。唯一讀取是 Preview 專用的 LINE 測試哨兵（`/api/cron/line-notifications/runtime-binding`）拿它當挑戰值。
+
+- `20261208120700_vendor_password_hash_retired`：forward-only，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。
+  - 既有值全部改成固定字串 `!retired:vendor-password-hash`（不是雜湊：沒有演算法前綴、沒有 salt、所有商家都一樣）。
+  - 欄位 `DEFAULT '!retired:vendor-password-hash'`；`schema.prisma` 以 `@ignore` 標記，Prisma Client 不產生這個欄位，新程式無法讀寫，include／整列查詢也不會帶出（`authenticateUser`、`getCurrentAuth` 的 vendor 不需改 select）。
+  - trigger `vendor_password_hash_retired`（`BEFORE INSERT OR UPDATE OF "passwordHash"`）把寫入的任何值改成固定字串：部署過渡期（migration 已套用、新程式還沒上線）與回滾到舊版時，舊程式註冊仍會送出真實雜湊，trigger 讓它不落地。
+  - CHECK `Vendor_passwordHash_retired_check`：`"passwordHash" = '!retired:vendor-password-hash'`。
+  - **刻意保留 NOT NULL**：舊版 Prisma Client 把它宣告為必填 String，讀到 NULL 會丟 P2032，等於每次載入 vendor（含登入）都失敗。
+- LINE 測試哨兵改用 `Vendor.name`：runner（`scripts/secure-staging-line-notifications.mjs`）建立 `name = "LINE staging runtime binding <challenge>"` 的哨兵商家，route 以 `id`＋這個 `name` 比對；proof 格式（`line-staging-runtime-binding:v1:...`）不變。哨兵仍只在 `VERCEL_ENV=preview` 且 `LINE_STAGING_VALIDATION_ENABLED=true`、帶 cron 密鑰時可用。
+- 腳本：`scripts/staging-payuni-test-vendor.ts`、`scripts/staging-payuni-management-prepare.ts` 不再為 vendor 產生隨機密碼雜湊；`prisma/seed.ts`、測試 fixture 與 QA runner 的 Prisma `vendor.create` 移除 `passwordHash`。仍以 raw SQL 寫入此欄的拋棄式 QA 腳本（`scripts/g7-*-disposable-qa.mjs`、`scripts/wp2[6-9]-*.mjs`）只寫合成字串、且可能在較舊的 migration 狀態執行，所以不改；trigger 會把值換掉。
+- 鎖：`SET DEFAULT`、`ADD CONSTRAINT CHECK` 取 ACCESS EXCLUSIVE、`UPDATE` 重寫全部商家列、`CREATE TRIGGER` 取 SHARE ROW EXCLUSIVE，都持有到 COMMIT。`Vendor` 每個商家一列，掃描與重寫很短；`lock_timeout` 5s。不改 index、RLS 或其他表。
+- 部署順序：migration 先於程式（舊程式讀到固定字串仍正常；新程式不認得這個欄位）。回滾程式不需回滾 migration。
+- 之後刪欄：等本次程式已部署到 Production、且不會再回滾到本次之前的版本後，另開 migration `DROP TRIGGER`、`DROP FUNCTION`、`ALTER TABLE "Vendor" DROP COLUMN "passwordHash"`（CHECK 隨欄位刪除），同時從 `schema.prisma` 拿掉 `@ignore` 欄位；刪欄前先把上述 raw SQL 拋棄式腳本的欄位一併移除。
+- 驗證：loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 55477）先套用到前一條 migration、插入兩筆帶合成雜湊的舊商家，再 `migrate deploy` 本次：兩筆都變成固定字串；之後以 raw SQL 模擬舊程式 INSERT／UPDATE 真實雜湊，都被 trigger 換掉。`scripts/prisma-drift-check.mjs` 99/99（allowlist 不變；Prisma 不 diff trigger／CHECK）、`scripts/migration-order-check.mjs` 通過。測試：`src/app/actions/vendor-password-hash-retired.db.test.ts`（註冊後 raw 欄位是固定字串、雜湊只在 `User` 表；`authenticateUser` 的 vendor 不含雜湊；改密碼後舊雜湊不在任何表；舊程式寫入被 trigger 丟棄；欄位 default／NOT NULL、trigger 啟用、CHECK 已驗證）、`src/app/actions/registration-actions.test.ts`、`src/app/api/cron/line-notifications/runtime-binding/route.test.ts`、`scripts/staging-payuni-test-vendor.test.ts`、`scripts/staging-payuni-management-prepare.test.ts`。
+- 目前 174 models、179 forward migrations（含本次一條）；既有 SQL／checksum 不變。

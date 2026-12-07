@@ -36,7 +36,7 @@ async function createTenant(): Promise<Tenant> {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Export roles ${suffix.slice(0, 6)}`, slug: `export-roles-${suffix}`, email: `export-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Export roles ${suffix.slice(0, 6)}`, slug: `export-roles-${suffix}`, email: `export-${suffix}@example.test` },
   });
   const owner = await db.user.create({ data: { name: "Owner", email: `owner-${suffix}@example.test`, passwordHash: "synthetic-only" } });
   await db.vendorMember.create({ data: { vendorId: vendor.id, userId: owner.id, role: "owner" } });

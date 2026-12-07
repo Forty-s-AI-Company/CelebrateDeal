@@ -28,7 +28,6 @@ async function vendorWithPlatformPlan() {
       name: "Settlement Revenue",
       slug: `settlement-revenue-${suffix}`,
       email: `${suffix}@example.test`,
-      passwordHash: "synthetic-only",
       subscriptions: {
         create: { planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") },
       },

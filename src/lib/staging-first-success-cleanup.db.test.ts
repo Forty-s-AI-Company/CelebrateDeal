@@ -83,7 +83,7 @@ async function createRunnerTenant(options: {
   const user = await db.user.create({ data: { name: `Synthetic owner ${short}`, email, passwordHash: "synthetic-only" } });
   userIds.push(user.id);
   const vendor = await db.vendor.create({
-    data: { name: options.name ?? `Synthetic workspace ${short}`, slug: options.slug ?? `synthetic-workspace-${short}-${randomUUID()}`, email, passwordHash: "synthetic-only" },
+    data: { name: options.name ?? `Synthetic workspace ${short}`, slug: options.slug ?? `synthetic-workspace-${short}-${randomUUID()}`, email },
   });
   vendorIds.push(vendor.id);
   await db.vendorMember.create({ data: { vendorId: vendor.id, userId: user.id, role: "owner", status: "active" } });

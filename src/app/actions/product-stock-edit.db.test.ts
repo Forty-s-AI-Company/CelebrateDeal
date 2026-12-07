@@ -27,7 +27,7 @@ afterEach(async () => {
 async function fixture(inventory: number) {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic stock edit", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic stock edit", slug: suffix, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const product = await db.product.create({ data: {
     vendorId: vendor.id, name: "Synthetic product", slug: `stock-${suffix}`, priceCents: 1200, inventory,

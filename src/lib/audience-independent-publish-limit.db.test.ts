@@ -37,7 +37,7 @@ async function createTenant(label: string, { emailVerified = true } = {}): Promi
   const suffix = randomUUID();
   const email = `limit-${suffix}@example.test`;
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic limit ${label}`, slug: `limit-${label}-${suffix}`, email, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic limit ${label}`, slug: `limit-${label}-${suffix}`, email },
   });
   vendorIds.push(vendor.id);
   const user = await db.user.create({ data: {
@@ -430,7 +430,7 @@ describe("merchant email verification gate on independent publication (PostgreSQ
   it("falls back to an active verified owner for a vendor without an active founding account", async () => {
     const db = getDb();
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic fixture vendor", slug: `limit-fixture-${suffix}`, email: `limit-fixture-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic fixture vendor", slug: `limit-fixture-${suffix}`, email: `limit-fixture-${suffix}@example.test` } });
     vendorIds.push(vendor.id);
     const owner = await db.user.create({ data: { name: "Synthetic fixture owner", email: `limit-fixture-owner-${suffix}@example.test`, passwordHash: "synthetic-only", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
     userIds.push(owner.id);

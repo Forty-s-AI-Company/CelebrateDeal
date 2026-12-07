@@ -66,7 +66,7 @@ async function createSession(userId: string) {
 }
 
 async function createVendor(email: string) {
-  const vendor = await getDb().vendor.create({ data: { name: "Synthetic vendor", slug: `change-vendor-${randomUUID()}`, email, passwordHash: "synthetic-only" } });
+  const vendor = await getDb().vendor.create({ data: { name: "Synthetic vendor", slug: `change-vendor-${randomUUID()}`, email } });
   created.vendorIds.push(vendor.id);
   return vendor;
 }

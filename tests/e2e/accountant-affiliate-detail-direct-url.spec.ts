@@ -21,7 +21,6 @@ test("active accountant is denied a same-tenant affiliate detail before sensitiv
       name: `WP75 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

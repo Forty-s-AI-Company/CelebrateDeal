@@ -30,7 +30,6 @@ function fixture(): PrepareInput {
       "staging-payuni-growth": ids[6],
       "staging-payuni-team-pro": ids[7],
     },
-    vendorPasswordHash: `scrypt:${"a".repeat(32)}:${"b".repeat(128)}`,
     userPasswordHash: `scrypt:${"c".repeat(32)}:${"d".repeat(128)}`,
   };
 }
@@ -114,10 +113,16 @@ describe("fixed staging PAYUNi Management API prepare", () => {
     expect(sql.trimEnd()).toMatch(/COMMIT;$/u);
   });
 
-  it("rejects reused IDs, malformed hashes, and equal hashes", () => {
+  it("rejects reused IDs and malformed hashes", () => {
     const input = fixture();
     expect(() => buildPrepareSql({ ...input, userId: input.vendorId })).toThrow("PREPARE_INPUT_INVALID");
-    expect(() => buildPrepareSql({ ...input, vendorPasswordHash: "plaintext" })).toThrow("PREPARE_INPUT_INVALID");
-    expect(() => buildPrepareSql({ ...input, userPasswordHash: input.vendorPasswordHash })).toThrow("PREPARE_INPUT_INVALID");
+    expect(() => buildPrepareSql({ ...input, userPasswordHash: "plaintext" })).toThrow("PREPARE_INPUT_INVALID");
+  });
+
+  it("never writes a password hash to the vendor row (SEC-08)", () => {
+    const input = fixture();
+    const sql = buildPrepareSql(input);
+    expect(sql).toMatch(/INSERT INTO public\."Vendor" \("id", "name", "slug", "email", "updatedAt"\)/u);
+    expect(sql.split(input.userPasswordHash)).toHaveLength(2);
   });
 });

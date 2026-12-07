@@ -21,7 +21,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 async function fixture() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic source shop", slug: `source-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic source shop", slug: `source-${id}`, email: `${id}@example.test` } });
   await saveTrackingCredentialConfiguration(vendor.id, { expectedRevision: 0, token: "synthetic-meta-source-token", testEventCode: "TEST_SOURCES", clearToken: false });
   await db.trackingSetting.update({ where: { vendorId: vendor.id }, data: { facebookPixelId: "123456789" } });
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic form", slug: `source-form-${id}`, headline: "Synthetic only", fields: [] } });

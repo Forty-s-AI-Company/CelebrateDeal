@@ -92,7 +92,6 @@ async function fixture(options: { trigger?: Trigger; grants?: string[]; tag?: st
       name: `存檔鎖商家 ${suffix}`,
       slug: `automation-dispatch-lock-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: options.grants ?? ["automation_delayed_steps"],
     },
   });

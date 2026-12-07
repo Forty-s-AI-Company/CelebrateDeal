@@ -50,8 +50,8 @@ async function load() {
 }
 
 beforeAll(async () => {
-  const vendorA = await db.vendor.create({ data: { name: "Synthetic onboarding A", slug: `onb-a-${suffix}`, email: `onb-a-${suffix}@example.test`, passwordHash: "synthetic-only" } });
-  const vendorB = await db.vendor.create({ data: { name: "Synthetic onboarding B", slug: `onb-b-${suffix}`, email: `onb-b-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendorA = await db.vendor.create({ data: { name: "Synthetic onboarding A", slug: `onb-a-${suffix}`, email: `onb-a-${suffix}@example.test` } });
+  const vendorB = await db.vendor.create({ data: { name: "Synthetic onboarding B", slug: `onb-b-${suffix}`, email: `onb-b-${suffix}@example.test` } });
   ids.vendors.push(vendorA.id, vendorB.id);
   const user = await db.user.create({ data: { email: `onb-owner-${suffix}@example.test`, name: "Synthetic owner", passwordHash: "synthetic-only", memberships: { create: { vendorId: vendorA.id, role: "owner", status: "active" } } } });
   ids.users.push(user.id);

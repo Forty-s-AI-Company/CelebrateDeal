@@ -25,7 +25,6 @@ async function createVendor(label: string) {
       name: `Synthetic ${label}`,
       slug: `wp02-${label}-${suffix}`,
       email: `wp02-${label}-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

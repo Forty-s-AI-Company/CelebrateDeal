@@ -42,7 +42,6 @@ async function vendorWithPlatformPlan() {
       name: "Merchant Paid Commission",
       slug: `merchant-paid-commission-${suffix}`,
       email: `${suffix}@example.test`,
-      passwordHash: "synthetic-only",
       subscriptions: {
         create: { planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") },
       },

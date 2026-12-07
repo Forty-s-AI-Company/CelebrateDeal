@@ -27,7 +27,6 @@ test("active member is denied billing usage before finance queries or MFA", asyn
       name: `WP77 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

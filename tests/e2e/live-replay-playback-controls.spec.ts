@@ -18,7 +18,7 @@ test("replay viewers can reach play/pause above the chat and tabs, and the timed
   const db = new PrismaClient({ log: [] });
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "合成回放工作室", slug: `replay-controls-${suffix}`,
-    email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    email: `${suffix}@example.test` } });
   try {
     const product = await db.product.create({ data: { vendorId: vendor.id, name: "回放合成商品", slug: `replay-product-${suffix}`,
       priceCents: 990, isActive: true, fulfillmentTypeConfirmed: true, fulfillmentType: "physical", commerceDomain: "merchant" } });

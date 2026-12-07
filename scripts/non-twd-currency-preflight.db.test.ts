@@ -8,7 +8,7 @@ const db = getDb();
 describe("non-TWD currency preflight (F-041)", () => {
   it("lists non-TWD products and groups without changing any record", async () => {
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic currency shop", slug: `currency-${suffix}`, email: `currency-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic currency shop", slug: `currency-${suffix}`, email: `currency-${suffix}@example.test` } });
     // A price that cannot appear inside a cuid (lower-case base 36 with a leading letter).
     const marker = 123456789;
     const usd = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic USD", slug: `usd-${suffix}`, priceCents: marker, compareAtCents: marker, currency: "USD", isActive: false } });
