@@ -1181,3 +1181,17 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 部署順序：migration 先於程式。舊程式不讀這個索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54387）從空庫 forward-apply 全部 migration，索引 `indisvalid = true`。測試：`src/lib/email-delivery-provider-message-index-contract.test.ts`（檔案只有這一句、`schema.prisma` 有對應的非 unique `@@index`）、`src/lib/email-delivery.db.test.ts`（webhook 事件以 id 找寄送紀錄）。
 - 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-08 商家上線里程碑：首次發布與上線導引完成時間（A7-08，審查報告 11.3／17 第二階段）
+
+為了量「註冊到首次發布要多久」「多少商家完成上線導引、花多久」，在 `Vendor` 記兩個時間點。
+
+- `20261208120000_vendor_activation_milestones`：forward-only、純新增，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
+- 回填（同一個 migration，保守）：只回填 `firstPublishedAt`，取該商家所有專案（含封存）`SalesProject.publishedAt` 的最小值，條件是 `Vendor.firstPublishedAt IS NULL`。專案重新發布會覆寫 `publishedAt`，所以回填值只可能比實際首次發布晚、不會更早。只發布過獨立名單一頁式網站或沒有專案的直播的商家，沒有可靠的歷史時間，保持 NULL；`onboardingCompletedAt` 全部保持 NULL（完成狀態是即時計算、從未存過）。raw SQL 不動 `Vendor.updatedAt`。
+- 寫入（`src/lib/vendor-activation-milestones.ts`）：一律 `vendor.updateMany({ where: { id: vendorId, <欄位>: null } })`，只在第一次寫入；之後再次發布、取消發布、導引退回未完成都不覆寫、不清除。`vendorId` 只來自已驗證的商家 context。寫入點都在主要寫入 commit 之後，經 `...Safely` 包裝：失敗只回報 `captureOperationalError`（`source: activation_milestone`），不會讓發布或頁面失敗。
+  - `firstPublishedAt`：`publishSalesProjectAction`（更新成功後）；`publishLandingPage`（交易內判斷「現在就能公開」＝獨立名單一頁式網站或專案已發布，commit 後寫入；專案未發布時由專案發布負責）；直播儲存（`commitLiveDraft` 之後，只在這次儲存把直播從非公開狀態改成 `scheduled`／`live`，且沒有未發布的專案擋住時；直播以 `{ id, vendorId }` 重讀）。
+  - `onboardingCompletedAt`：`getOnboardingChecklist` 算出的 `complete`（側欄、`/onboarding`、總覽頁共用同一個值）為 true 且商家還沒有這個時間時，以 `after()` 在回應後寫入。完成狀態依成員選的專案計算，所以是「第一位看到全部完成的管理者」那次的時間。
+- 顯示：`/admin/vendor-features`（平台管理員的商家清單）每家商家顯示註冊、首次發布、上線導引完成的時間與「註冊後 N 小時／天」，頁首顯示本頁列出商家（最多 100 家）的完成數與中位數。
+- 部署順序：migration 先於程式。舊程式不讀這兩欄。回滾程式不需回滾 migration：欄位留著不被讀寫。
+- 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 55478）從空庫 forward-apply 全部 migration；`scripts/prisma-drift-check.mjs` 99/99，allowlist 不變；`scripts/migration-order-check.mjs` 通過。測試：`src/lib/vendor-activation-milestones.db.test.ts`（專案發布寫一次、重新發布不覆寫、被拒的發布不寫、獨立名單網站發布／取消發布／再發布、無專案直播、草稿直播與未發布專案的直播不算、跨商家不互寫、回填取最早值且不覆蓋既有值）、`src/lib/vendor-activation-milestones.test.ts`、`src/lib/merchant-onboarding-data.activation.test.ts`（只在 `complete` 為 true 時寫、已有值不寫、寫入失敗不影響清單）、`src/app/admin/vendor-features/page.test.tsx`。
+- 目前 174 models、179 forward migrations（含本次一條）；既有 SQL／checksum 不變。

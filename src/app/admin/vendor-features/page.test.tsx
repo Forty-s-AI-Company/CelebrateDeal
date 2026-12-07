@@ -107,6 +107,26 @@ describe("/admin/vendor-features route", () => {
     expect(html).toContain("有 3 筆已付款但尚未開通的權限");
   });
 
+  it("shows signup to first publish and onboarding completion per vendor, with a summary over the listed vendors (A7-08)", async () => {
+    const signup = new Date("2026-12-01T00:00:00.000Z");
+    const day = 24 * 60 * 60 * 1000;
+    mocks.findMany.mockResolvedValue([
+      { id: "vendor-1", name: "商家甲", slug: "a", betaFeatureGrants: [], createdAt: signup, firstPublishedAt: new Date(signup.getTime() + 2.5 * day), onboardingCompletedAt: new Date(signup.getTime() + 3 * 60 * 60 * 1000) },
+      { id: "vendor-2", name: "商家乙", slug: "b", betaFeatureGrants: [], createdAt: signup, firstPublishedAt: null, onboardingCompletedAt: null },
+    ]);
+    const html = await render({});
+    expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ createdAt: true, firstPublishedAt: true, onboardingCompletedAt: true }) }));
+    expect(html).toContain("上線成效（本頁列出的 2 家商家）");
+    expect(html).toContain("已首次發布 1 家；從註冊到首次發布的中位數：2.5 天");
+    expect(html).toContain("已完成上線導引 1 家；從註冊到完成的中位數：3 小時");
+    const first = html.slice(html.indexOf('id="vendor-vendor-1"'), html.indexOf('id="vendor-vendor-2"'));
+    expect(first).toContain("（註冊後 2.5 天）");
+    expect(first).toContain("（註冊後 3 小時）");
+    const second = html.slice(html.indexOf('id="vendor-vendor-2"'));
+    expect(second).toContain("首次發布：尚未發布");
+    expect(second).toContain("上線導引完成：尚未完成");
+  });
+
   it("shows a suspension result inside the focused vendor's card without the beta-module feedback", async () => {
     const html = await render({ suspension: "suspended", vendor: "vendor-1" });
     expect(html).toContain("已凍結商家");

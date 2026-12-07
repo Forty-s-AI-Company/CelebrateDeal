@@ -44,6 +44,7 @@ import { independentPublishAllowance, independentPublishLimitMessage, INDEPENDEN
 import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { isCardBindingRequiredForVendor, isVendorFeatureEnabled } from "@/lib/feature-gates";
 import { canPublishSalesProject } from "@/lib/sales-workspace";
+import { recordVendorFirstPublishedSafely } from "@/lib/vendor-activation-milestones";
 import { isFunnelDeadlineExpired } from "@/lib/funnel-runtime";
 import { publicFunnelRouteOutcome, representativeFunnelVisitorIds } from "@/lib/public-landing-page-status";
 import type { FunnelCommerceProduct, FunnelCommerceView } from "@/lib/funnel-commerce";
@@ -787,8 +788,10 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
   const id = identifier(pageId);
   const revision = positiveRevision(expectedRevision);
   if (!id || !revision) throw new LandingPageInputError();
+  const publishedAt = new Date();
+  let result: PublishResult & { publiclyVisible: boolean };
   try {
-    return await db().$transaction(async (transaction) => {
+    result = await db().$transaction(async (transaction) => {
       // First statement: serialise this vendor's publishes before anything is
       // read, so the independent-slot count below sees every publish that
       // committed while this one waited. This relies on READ COMMITTED (set
@@ -802,11 +805,16 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
       });
       const updated = await transaction.landingPage.updateMany({
         where: { id, vendorId: scope.vendorId, projectId: scope.projectId, revision },
-        data: { status: "published", publishedVersionId: version.id, publishedAt: new Date(), unpublishedAt: null, ...(formId !== page.draftFormId ? { draftFormId: formId } : {}), revision: { increment: 1 } },
+        data: { status: "published", publishedVersionId: version.id, publishedAt, unpublishedAt: null, ...(formId !== page.draftFormId ? { draftFormId: formId } : {}), revision: { increment: 1 } },
       });
       if (updated.count !== 1) throw new LandingPageConflictError();
       if (publishesCustomCode) await recordFunnelCustomCodePublish(transaction, { vendorId: scope.vendorId, actorId: actor.userId, pageId: id, version: version.version, content });
-      return { id, revision: revision + 1, version: version.version, formId };
+      // Visitors can open the page now when it is an independent audience
+      // Funnel or its project is published; otherwise it becomes public with
+      // the project, whose publish records the milestone itself.
+      const publiclyVisible = isIndependentlyPublishedFunnel(content)
+        || isPublishedSalesProject(await transaction.salesProject.findFirst({ where: { id: scope.projectId, vendorId: scope.vendorId }, select: { status: true, publishedAt: true } }));
+      return { id, revision: revision + 1, version: version.version, formId, publiclyVisible };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   } catch (error) {
     // Concurrent publishers can both read the next version number. The unique
@@ -814,6 +822,10 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
     if (databaseErrorCode(error) === "P2002") throw new LandingPageConflictError();
     throw error;
   }
+  const { publiclyVisible, ...published } = result;
+  // Activation milestone, after the publish committed; it never fails the publish.
+  if (publiclyVisible) await recordVendorFirstPublishedSafely(db(), scope.vendorId, publishedAt);
+  return published;
 }
 
 /**

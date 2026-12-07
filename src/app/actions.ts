@@ -67,6 +67,7 @@ import { captureOperationalError } from "@/lib/monitoring";
 import { recordLearnerLiveStartedSources } from "@/lib/learner-live-notifications";
 import { replaceLiveProductBindings } from "@/lib/live-product-bindings";
 import { dispatchLiveStartedLineNotificationsSafely } from "@/lib/line-live-started";
+import { recordLivePublicationSafely } from "@/lib/vendor-activation-milestones";
 import { assertPaymentMethodReferenceForQuota, PaymentMethodReferenceRequiredError } from "@/lib/payment-method-reference";
 import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
 import {
@@ -1098,6 +1099,8 @@ export async function upsertLiveAction(formData: FormData) {
     fixedSessions: schedule.fixedSessions,
   }, invalidReferencePath, slugTakenPath, parsedSubmission.invalidDraftPath);
   if (!committed) redirect(draftClaim.conflictPath);
+  // Activation milestone, after the save committed; it never fails the save.
+  await recordLivePublicationSafely(db, { vendorId: vendor.id, liveId: committed.id, previousLive: existingLive, requestedStatus, at: new Date() });
   await queueFixedSessionCancellationNoticesSafely({ vendorId: vendor.id, liveId: committed.id, fixedSessions: schedule.fixedSessions !== null });
   await dispatchLiveStartedLineNotificationsSafely(db, vendor.id, committed);
   try {

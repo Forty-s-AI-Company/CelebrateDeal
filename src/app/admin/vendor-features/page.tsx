@@ -9,6 +9,7 @@ import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { BETA_FEATURE_LABELS, BETA_GATED_FEATURES, normalizeBetaFeatureGrants } from "@/lib/vendor-feature-toggles";
+import { formatMilestoneElapsed, milestoneElapsedMs, summarizeVendorActivation } from "@/lib/vendor-activation-milestones";
 import { countHeldEntitlements } from "@/lib/vendor-suspension";
 import { VENDOR_SUSPENSION_REASON_MAX_LENGTH } from "@/lib/vendor-suspension-state";
 
@@ -37,7 +38,37 @@ const SUSPENSION_ERRORS: Record<string, string> = {
   conflict: "狀態在你送出前已被其他人更新，請重新整理後再試。",
 };
 
-type SearchParams = { q?: string; saved?: string; error?: string; vendor?: string; suspension?: string; suspensionError?: string };
+function elapsedText(ms: number | null) {
+  return ms === null ? "—" : formatMilestoneElapsed(ms);
+}
+
+/** 本頁列出的商家（最多 100 家）的上線成效：審查報告 11.3 的前兩項指標。 */
+function ActivationSummary({ summary }: { summary: ReturnType<typeof summarizeVendorActivation> }) {
+  return (
+    <section aria-label="上線成效" className="mb-4 rounded-lg border border-border bg-white p-4 text-sm text-slate-700 shadow-sm">
+      <h2 className="font-semibold text-slate-950">上線成效（本頁列出的 {summary.total} 家商家）</h2>
+      <p className="mt-1">已首次發布 {summary.publishedCount} 家；從註冊到首次發布的中位數：{elapsedText(summary.medianToFirstPublishMs)}。</p>
+      <p className="mt-1">已完成上線導引 {summary.onboardingCompletedCount} 家；從註冊到完成的中位數：{elapsedText(summary.medianToOnboardingCompletedMs)}。</p>
+      <p className="mt-2 text-xs text-slate-500">首次發布指專案、可公開的一頁式網站或直播第一次對外公開；之後取消發布也不會清除。這項紀錄上線前已發布的商家，時間取自專案的發布時間，可能比實際晚。上線導引完成時間是商家在後台第一次看到全部完成時記錄；這項紀錄上線前就已完成的商家，會記成上線後第一次開啟後台的時間。</p>
+    </section>
+  );
+}
+
+function VendorActivationLine({ createdAt, firstPublishedAt, onboardingCompletedAt }: { createdAt: Date; firstPublishedAt: Date | null; onboardingCompletedAt: Date | null }) {
+  const toPublish = milestoneElapsedMs(createdAt, firstPublishedAt);
+  const toOnboarded = milestoneElapsedMs(createdAt, onboardingCompletedAt);
+  return (
+    <p className="mt-1 text-sm text-slate-600">
+      註冊：{formatDateTime(createdAt)}
+      <span aria-hidden="true">｜</span>
+      首次發布：{firstPublishedAt && toPublish !== null ? `${formatDateTime(firstPublishedAt)}（註冊後 ${formatMilestoneElapsed(toPublish)}）` : "尚未發布"}
+      <span aria-hidden="true">｜</span>
+      上線導引完成：{onboardingCompletedAt && toOnboarded !== null ? `${formatDateTime(onboardingCompletedAt)}（註冊後 ${formatMilestoneElapsed(toOnboarded)}）` : "尚未完成"}
+    </p>
+  );
+}
+
+type SearchParams ={ q?: string; saved?: string; error?: string; vendor?: string; suspension?: string; suspensionError?: string };
 
 export default async function AdminVendorFeaturesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const { user, session } = await requireFinanceAdmin();
@@ -47,8 +78,14 @@ export default async function AdminVendorFeaturesPage({ searchParams }: { search
     where: search ? { OR: [{ name: { contains: search, mode: "insensitive" } }, { slug: { contains: search, mode: "insensitive" } }] } : {},
     orderBy: { createdAt: "asc" },
     take: 100,
-    select: { id: true, name: true, slug: true, betaFeatureGrants: true, suspendedAt: true, suspendedReason: true },
+    select: { id: true, name: true, slug: true, betaFeatureGrants: true, suspendedAt: true, suspendedReason: true, createdAt: true, firstPublishedAt: true, onboardingCompletedAt: true },
   });
+  const activationRows = vendors.flatMap((vendor) => vendor.createdAt instanceof Date ? [{
+    createdAt: vendor.createdAt,
+    firstPublishedAt: vendor.firstPublishedAt instanceof Date ? vendor.firstPublishedAt : null,
+    onboardingCompletedAt: vendor.onboardingCompletedAt instanceof Date ? vendor.onboardingCompletedAt : null,
+  }] : []);
+  const activation = summarizeVendorActivation(activationRows);
   const message = params.saved ? "已儲存，商家下次載入頁面即生效。" : params.error ? MESSAGES[params.error] ?? MESSAGES.invalid : null;
   const suspensionMessage = params.suspension ? SUSPENSION_MESSAGES[params.suspension] ?? null
     : params.suspensionError ? SUSPENSION_ERRORS[params.suspensionError] ?? SUSPENSION_ERRORS.invalid : null;
@@ -70,6 +107,7 @@ export default async function AdminVendorFeaturesPage({ searchParams }: { search
         <label className="text-sm font-semibold text-slate-700">搜尋商家<input name="q" defaultValue={search} maxLength={120} className="mt-1 block min-h-11 rounded-md border border-border px-3" /></label>
         <button className="min-h-11 self-end rounded-md border border-border px-4 text-sm font-semibold">搜尋</button>
       </form>
+      {activation.total > 0 ? <ActivationSummary summary={activation} /> : null}
       {vendors.length === 0 ? <EmptyState title="沒有符合的商家" description="請換個關鍵字再搜尋。" /> : (
         <div className="grid gap-3">
           {vendors.map((vendor) => {
@@ -91,6 +129,13 @@ export default async function AdminVendorFeaturesPage({ searchParams }: { search
                     {vendor.name} <span className="text-sm font-normal text-slate-500">／{vendor.slug}</span>
                     {suspendedAt ? <span className="ml-2 rounded bg-red-50 px-2 py-0.5 text-xs font-semibold text-red-700">已凍結</span> : null}
                   </h2>
+                  {vendor.createdAt instanceof Date ? (
+                    <VendorActivationLine
+                      createdAt={vendor.createdAt}
+                      firstPublishedAt={vendor.firstPublishedAt instanceof Date ? vendor.firstPublishedAt : null}
+                      onboardingCompletedAt={vendor.onboardingCompletedAt instanceof Date ? vendor.onboardingCompletedAt : null}
+                    />
+                  ) : null}
                   <fieldset className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
                     <legend className="sr-only">開啟的模組</legend>
                     {BETA_GATED_FEATURES.map((feature) => (
