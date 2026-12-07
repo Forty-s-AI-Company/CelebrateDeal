@@ -20,9 +20,9 @@ vi.mock("@/lib/live-chat", async () => {
   };
 });
 
-import { LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
-import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
 import { LiveChatError } from "@/lib/live-chat";
 import { LIVE_VIEWER_PROFILE_COOKIE } from "@/lib/live-viewer-profile";
 import { GET, POST } from "@/app/api/live-chat/messages/route";
@@ -31,7 +31,7 @@ const admissionToken = "A".repeat(43);
 const chatToken = "fss1.submission-1.1784332800." + "a".repeat(43);
 const ingressSecret = "route-test-live-chat-ingress-secret-value-longer-than-32";
 
-function headers(cookie = `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${chatToken}; ${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}`) {
+function headers(cookie = `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${chatToken}; ${liveViewerSessionCookieName("l1")}=${admissionToken}`) {
   return {
     origin: "https://app.example.test",
     "x-celebratedeal-client": "web",
@@ -96,7 +96,7 @@ describe("live chat route", () => {
   it("allows an admitted viewer to read without fss1 and forwards a posting token only when present", async () => {
     const response = await GET(request(
       "/api/live-chat/messages?vendorId=v1&liveId=l1",
-      { headers: { cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}` } },
+      { headers: { cookie: `${liveViewerSessionCookieName("l1")}=${admissionToken}` } },
     ));
     expect(response.status).toBe(200);
     expect(mocks.listViewerChatMessages).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
@@ -126,7 +126,7 @@ describe("live chat route", () => {
       headers: { cookie },
       body: JSON.stringify({ vendorId: "v1", liveId: "l1", clientMessageId: crypto.randomUUID(), body: "hello" }),
     }));
-    const base = `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${chatToken}; ${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}`;
+    const base = `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${chatToken}; ${liveViewerSessionCookieName("l1")}=${admissionToken}`;
     expect((await post(`${base}; ${LIVE_VIEWER_PROFILE_COOKIE}=${profileToken}`)).status).toBe(201);
     expect(mocks.createViewerChatMessage).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ profileToken }));
     expect((await post(base)).status).toBe(201);
@@ -265,8 +265,8 @@ describe("live chat limiter buckets (A4-03 MAJOR-A / MINOR-C)", () => {
       body: JSON.stringify({ vendorId: "v1", liveId: "l1", clientMessageId: crypto.randomUUID(), body: "hello" }),
     });
   }
-  const admissionCookie = `${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}`;
-  const passCookie = (value: string) => `${LIVE_VIEWER_PASS_COOKIE}=${encodeURIComponent(value)}`;
+  const admissionCookie = `${liveViewerSessionCookieName("l1")}=${admissionToken}`;
+  const passCookie = (value: string) => `${liveViewerPassCookieName("l1")}=${encodeURIComponent(value)}`;
   const speakerCookie = (submissionId: string) =>
     `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId })}`;
 

@@ -44,7 +44,8 @@ vi.mock("@/lib/live-quota-admission", async (original) => {
 });
 
 import { DELETE, POST } from "@/app/api/live-admission/route";
-import { LIVE_VIEWER_PASS_COOKIE, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
+import { LIVE_VIEWER_PASS_COOKIE, liveViewerPassCookieName, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
+import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 
 function setCookieValue(response: Response, name: string) {
@@ -108,10 +109,10 @@ describe("POST /api/live-admission", () => {
   it("issues an httpOnly viewer pass that expires with the new session and is bound to the admission cookie", async () => {
     const response = await POST(request());
 
-    const admissionToken = setCookieValue(response, "celebratedeal_live_viewer");
-    const pass = setCookieValue(response, LIVE_VIEWER_PASS_COOKIE);
+    const admissionToken = setCookieValue(response, liveViewerSessionCookieName("live-1"));
+    const pass = setCookieValue(response, liveViewerPassCookieName("live-1"));
     expect(admissionToken).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-    const passHeader = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${LIVE_VIEWER_PASS_COOKIE}=`));
+    const passHeader = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(passHeader).toMatch(/HttpOnly/iu);
     expect(passHeader).toMatch(/Max-Age=90/iu);
     expect(verifyLiveViewerPass(pass, { vendorId: "vendor-1", liveId: "live-1", admissionToken })).toMatchObject({
@@ -124,25 +125,85 @@ describe("POST /api/live-admission", () => {
     tx.liveViewerSession.count.mockResolvedValue(2);
     const response = await POST(request());
     expect(response.status).toBe(429);
-    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
-    const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${LIVE_VIEWER_PASS_COOKIE}=`));
+    expect(setCookieValue(response, liveViewerPassCookieName("live-1"))).toBe("");
+    const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(cleared).toMatch(/Max-Age=0/iu);
+    // A pass issued before per-Live cookies must not survive a refusal either.
+    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
   });
 
   it("refreshes an existing same-live cookie session", async () => {
     const token = "A".repeat(43);
     tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1" });
 
-    const response = await POST(request("POST", undefined, `celebratedeal_live_viewer=${token}`));
+    const response = await POST(request("POST", undefined, `${liveViewerSessionCookieName("live-1")}=${token}`));
 
     expect(response.status).toBe(200);
     expect(tx.liveViewerSession.update).toHaveBeenCalledOnce();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
-    expect(verifyLiveViewerPass(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE), {
+    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
+    expect(verifyLiveViewerPass(setCookieValue(response, liveViewerPassCookieName("live-1")), {
       vendorId: "vendor-1",
       liveId: "live-1",
       admissionToken: token,
     })).toMatchObject({ viewerSessionId: "session-1" });
+  });
+
+  it("keeps a viewer admitted before per-Live cookies: the legacy cookie token is reused, not replaced (A7-06)", async () => {
+    const token = "L".repeat(43);
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1" });
+
+    const response = await POST(request("POST", undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${token}`));
+
+    expect(response.status).toBe(200);
+    expect(tx.liveViewerSession.update).toHaveBeenCalledOnce();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+    // Same token, now under this Live's own cookie; the legacy cookie is left untouched.
+    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
+    expect(setCookieValue(response, LIVE_VIEWER_SESSION_COOKIE)).toBeNull();
+  });
+
+  it("does not reuse a legacy cookie token that belongs to another Live", async () => {
+    const token = "M".repeat(43);
+    // The legacy cookie holds the session of live-2 (the last Live this browser admitted to).
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-2", vendorId: "vendor-1", liveId: "live-2" });
+
+    const response = await POST(request("POST", undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${token}`));
+
+    expect(response.status).toBe(200);
+    expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
+    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).not.toBe(token);
+  });
+
+  it("keeps two Lives in one browser on their own tokens and cookies (A7-06)", async () => {
+    const tokenOne = "P".repeat(43);
+    const tokenTwo = "Q".repeat(43);
+    tx.liveViewerSession.findUnique.mockImplementation(async ({ where }: { where: { tokenHash: string } }) => {
+      const byHash = new Map([
+        [hashLiveViewerToken(tokenOne), { id: "session-1", vendorId: "vendor-1", liveId: "live-1" }],
+        [hashLiveViewerToken(tokenTwo), { id: "session-2", vendorId: "vendor-1", liveId: "live-2" }],
+      ]);
+      return byHash.get(where.tokenHash) ?? null;
+    });
+    tx.live.findFirst.mockImplementation(async ({ where }: { where: { id: string } }) => ({
+      id: where.id,
+      vendorId: "vendor-1",
+      quotaPolicy: { version: 1, affiliateMode: "enabled", maxConcurrentViewers: 2, stopWhenCreditsBelow: 100 },
+      ...runtimeReadyContent,
+    }));
+    const both = `${liveViewerSessionCookieName("live-1")}=${tokenOne}; ${liveViewerSessionCookieName("live-2")}=${tokenTwo}`;
+
+    const first = await POST(request("POST", { vendorId: "vendor-1", liveId: "live-1" }, both));
+    const second = await POST(request("POST", { vendorId: "vendor-1", liveId: "live-2" }, both));
+
+    expect(setCookieValue(first, liveViewerSessionCookieName("live-1"))).toBe(tokenOne);
+    expect(setCookieValue(second, liveViewerSessionCookieName("live-2"))).toBe(tokenTwo);
+    // Neither admission wrote the other Live's cookie, and both renewed instead of creating a new session.
+    expect(setCookieValue(first, liveViewerSessionCookieName("live-2"))).toBeNull();
+    expect(setCookieValue(second, liveViewerSessionCookieName("live-1"))).toBeNull();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.update).toHaveBeenCalledTimes(2);
   });
 
   it("maps viewer and credits quota failures to a bounded unavailable response", async () => {
@@ -315,7 +376,7 @@ describe("POST /api/live-admission", () => {
       const response = await POST(request("POST", undefined, registrationCookie()));
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toEqual({ ok: true });
-      expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBeTruthy();
+      expect(setCookieValue(response, liveViewerPassCookieName("live-1"))).toBeTruthy();
     });
   });
 });
@@ -323,13 +384,15 @@ describe("POST /api/live-admission", () => {
 describe("DELETE /api/live-admission", () => {
   it("releases the server-side session by hashed cookie token", async () => {
     const token = "B".repeat(43);
-    const response = await DELETE(request("DELETE", undefined, `celebratedeal_live_viewer=${token}`));
+    const response = await DELETE(request("DELETE", undefined, `${liveViewerSessionCookieName("live-1")}=${token}`));
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ ok: true });
     expect(db.liveViewerSession.deleteMany).toHaveBeenCalledOnce();
-    const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${LIVE_VIEWER_PASS_COOKIE}=`));
+    const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(cleared).toMatch(/Max-Age=0/iu);
+    // A pass issued before per-Live cookies is cleared on leaving too.
+    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
     expect(JSON.stringify(db.liveViewerSession.deleteMany.mock.calls)).not.toContain(token);
   });
 });

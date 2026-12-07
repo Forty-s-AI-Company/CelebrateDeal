@@ -88,10 +88,12 @@ export async function GET(request: Request) {
   const ipLimited = await checkRateLimit(request, "live-updates-read-ip", LIVE_UPDATES_READ_IP_LIMIT, 60_000, { clientIp });
   if (ipLimited) return noStore(ipLimited);
   const searchParams = request.url.length > MAX_QUERY_LENGTH ? null : new URL(request.url).searchParams;
+  const queryLiveId = searchParams?.get("liveId") ?? null;
   const identity = liveViewerPassRateLimitIdentity(request, {
     vendorId: searchParams?.get("vendorId") ?? null,
-    liveId: searchParams?.get("liveId") ?? null,
-    admissionToken: liveViewerTokenFromRequest(request),
+    liveId: queryLiveId,
+    // Without a Live in the query there is no cookie to look for: fall back to the IP bucket.
+    admissionToken: queryLiveId ? liveViewerTokenFromRequest(request, queryLiveId) : null,
   }) ?? clientIp;
   const limited = await checkRateLimit(request, "live-updates-read", LIVE_UPDATES_READ_LIMIT, 60_000, { clientIp: identity });
   if (limited) return noStore(limited);
@@ -107,8 +109,8 @@ export async function GET(request: Request) {
     const admission = await resolveViewerAdmissionContext(db, {
       vendorId: query.vendorId,
       liveId: query.liveId,
-      admissionToken: liveViewerTokenFromRequest(request),
-    }, liveViewerPassFromRequest(request));
+      admissionToken: liveViewerTokenFromRequest(request, query.liveId),
+    }, liveViewerPassFromRequest(request, query.liveId));
     const [chat, interactions] = await Promise.all([
       query.chat
         ? listViewerChatUpdates(db, {

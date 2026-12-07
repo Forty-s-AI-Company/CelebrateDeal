@@ -4106,7 +4106,11 @@ model LiveInteractionResponse {
   liveId                           String
   runId                            String
   participantHash                  String
-  /// Server-verified registration identity for purchased-only draw entries.
+  /// Server-verified registration identity of a lucky-draw entry: every draw mode
+  /// stores it when the viewer holds a verified registration session (A7-06), and the
+  /// purchased-only mode requires it. One entry per registration per run. It is
+  /// referenced by a NoAction foreign key and shown in the customer's CRM history, so
+  /// deleting a registration (personal-data erasure) must first clear these entries.
   /// Never accept this from the browser request body.
   formSubmissionId                 String?
   eventType                        String
