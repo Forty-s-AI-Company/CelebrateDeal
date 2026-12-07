@@ -148,6 +148,32 @@ describe("FormBuilder", () => {
     expect(html).toContain("重建安全欄位");
   });
 
+  it("asks a new form's project when none is in scope, and hides the picker when one is or when editing", () => {
+    const choices = [{ id: "project-a", name: "春季專案" }, { id: "project-b", name: "夏季專案" }];
+    const html = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={choices} />);
+    expect(html).toContain("所屬專案");
+    expect(html).toContain('name="projectId"');
+    expect(html).toContain("春季專案");
+    expect(html).toContain("專案發布後，這張報名表的報名頁才會公開。");
+    // A blank "請選擇專案" is the selected default, so `required` really makes the merchant choose.
+    expect(html).toMatch(/<select name="projectId" required="" class="[^"]*"><option value="" selected="">請選擇專案<\/option>/u);
+    expect(html).not.toMatch(/<option value="project-a" selected/u);
+    expect(html).not.toMatch(/<button type="submit" disabled=""/u);
+
+    // No project at all: the old behavior stays (no picker, saving allowed) with a notice and a link to create one.
+    const empty = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={[]} />);
+    expect(empty).not.toContain("春季專案");
+    expect(empty).not.toContain('name="projectId"');
+    expect(empty).toContain("目前還沒有專案，報名頁會在建立後立即公開");
+    expect(empty).toContain('href="/projects/new"');
+    expect(empty).not.toMatch(/<button type="submit" disabled=""/u);
+
+    const scoped = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectId="project-a" projectChoices={choices} />);
+    expect(scoped).toContain('type="hidden" name="projectId" value="project-a"');
+    expect(scoped).not.toContain("所屬專案");
+    expect(scoped).not.toMatch(/<button type="submit" disabled=""/u);
+  });
+
   it("explains the public address rules next to the slug input", () => {
     const html = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" />);
     expect(html).toContain("只能用英文小寫、數字與連字號（-）。輸入中文時，系統會自動改用英文代稱，你也可以自己改。");

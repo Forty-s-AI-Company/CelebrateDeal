@@ -1,15 +1,12 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { type Prisma } from "@prisma/client";
 import { requireVendorManager, requireVendorManagerContext } from "@/lib/auth";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
-import { toSlug } from "@/lib/format";
 import { type MessageTemplateActionState } from "@/lib/message-template";
 import { saveMessageTemplate } from "@/lib/message-template-save";
-import { parseRegistrationFormFields } from "@/lib/registration-form-fields";
 import { saveVideo, type VideoSaveFailure } from "@/lib/video-save";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -153,41 +150,6 @@ export async function archiveVideoAction(formData: FormData) {
 
 export async function restoreVideoAction(formData: FormData) {
   return mutateVideoArchiveState(formData, "restore");
-}
-
-export async function upsertFormAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
-  const vendor = await requireVendorManager();
-  const id = optionalText(formData, "id");
-  let rawFields: unknown;
-  try {
-    rawFields = JSON.parse(text(formData, "fields", "[]"));
-  } catch {
-    redirect(id ? `/forms/${encodeURIComponent(id)}/edit?error=invalid_fields` : "/forms/new?error=invalid_fields");
-  }
-  const fields = parseRegistrationFormFields(rawFields);
-  if (!fields.success) {
-    redirect(id ? `/forms/${encodeURIComponent(id)}/edit?error=invalid_fields` : "/forms/new?error=invalid_fields");
-  }
-
-  const data = {
-    name: text(formData, "name"),
-    slug: toSlug(text(formData, "slug")),
-    headline: text(formData, "headline"),
-    description: optionalText(formData, "description"),
-    submitLabel: text(formData, "submitLabel", "送出報名"),
-    fields: fields.data as Prisma.InputJsonValue,
-    successMessage: text(formData, "successMessage", "已收到你的資料，開播前會再提醒你。"),
-    isActive: formData.get("isActive") === "on",
-  };
-
-  if (id) {
-    await getDb().registrationForm.update({ where: { id, vendorId: vendor.id }, data });
-  } else {
-    await getDb().registrationForm.create({ data: { ...data, vendorId: vendor.id } });
-  }
-
-  redirect("/forms");
 }
 
 export async function upsertTemplateAction(
