@@ -8,7 +8,7 @@ import {
   classifyStoredThumbnail, classifyStreamUrl, createReceipt, decodeStreamTokenClaims, finalVerdict,
   formatReceiptLines, receiptLeaks, redactStreamUrl, renewalDelaySeconds, replayDeadline,
   replayDeadlineMinutes, routeCategory, safariCoverage, setStep, skippedStepsFor, taipeiDateTimeLocal,
-  describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
+  checkScopedFormProject, chooseFormProject, classifyFormNotPublic, describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
   formatManualLine, parseManualHours, parseManualMode, parseManualStartsAt, manualLiveSchedule, videoFixtureFor,
   POSTER_FIXTURE, WAITING_LOOP_FIXTURE, MANUAL_STARTS_AT_MIN_LEAD_MINUTES,
   classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass, BLOCKED_ROUTE_KEY_LIMIT,
@@ -1302,5 +1302,44 @@ test("poster PUT diagnosis: without the presigned bytes the page sends the PUT i
   assert.equal(failing.calls.abort, 1);
   assert.equal(receipt.posterUpload.putReplay.outcome, "FETCH_FAILED");
   assert.equal(receipt.posterUpload.putReplay.fetchFailure, "ERR_CONNECTION_RESET");
+  assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
+});
+
+test("the fixture form joins a project: a scoped builder keeps it, the overview accepts only the fixed-name project", () => {
+  assert.deepEqual(chooseFormProject({ scoped: true }), { source: "scope", value: null });
+  const options = [
+    { value: "", text: "請選擇專案", disabled: false },
+    { value: "p-1", text: "其他專案", disabled: false },
+    { value: "p-2", text: FIXTURE.formProjectName, disabled: false },
+  ];
+  assert.deepEqual(chooseFormProject({ options }), { source: "named", value: "p-2" });
+  // No first-option fallback: another project could be unpublished, which would hide the form.
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 2) }), { source: "none", value: null });
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 1) }), { source: "none", value: null });
+  assert.deepEqual(chooseFormProject({ options: [{ value: "p-9", text: "x", disabled: true }] }), { source: "none", value: null });
+});
+
+test("a scoped builder must be bound to the published Stream QA project, before anything is created", () => {
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: ` ${FIXTURE.formProjectName} `, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: false }), "STREAM_QA_PROJECT_NOT_PUBLISHED");
+  assert.equal(checkScopedFormProject({ boundName: "其他專案", published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject({ boundName: null, published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject(), "STREAM_QA_PROJECT_MISSING");
+});
+
+test("a form that is not public is told apart: suspended vendor, switched off, or project not published", () => {
+  assert.equal(classifyFormNotPublic({ vendorSuspended: true, listed: true, active: true }), "VENDOR_SUSPENDED");
+  assert.equal(classifyFormNotPublic({ listed: true, active: false }), "FORM_INACTIVE");
+  assert.equal(classifyFormNotPublic({ listed: true, active: true }), "FORM_PROJECT_NOT_PUBLISHED");
+  assert.equal(classifyFormNotPublic({ listed: false }), "FORM_NOT_PUBLIC");
+  assert.equal(classifyFormNotPublic(), "FORM_NOT_PUBLIC");
+});
+
+test("the receipt records where the fixture form's project came from and no longer tracks a scope switch", () => {
+  const receipt = createReceipt({ CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "full" });
+  assert.equal(receipt.fixture.formProjectSource, null);
+  assert.equal("formScopeSwitched" in receipt.fixture, false);
+  assert.equal("formScopeRestored" in receipt.fixture, false);
   assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
 });

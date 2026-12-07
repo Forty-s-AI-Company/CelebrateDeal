@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   saveMessageTemplate: vi.fn(),
   saveVideo: vi.fn(),
   mutateProduct: vi.fn(),
+  liveFindFirst: vi.fn(),
 }));
 
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertSecurity }));
@@ -19,6 +20,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
 vi.mock("@/lib/registration-form-save", () => ({ saveRegistrationForm: mocks.saveRegistrationForm }));
 vi.mock("@/lib/message-template-save", () => ({ saveMessageTemplate: mocks.saveMessageTemplate }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ live: { findFirst: mocks.liveFindFirst } }) }));
 vi.mock("@/lib/video-save", () => ({ saveVideo: mocks.saveVideo }));
 vi.mock("@/lib/product-save", () => ({ mutateProduct: mocks.mutateProduct }));
 
@@ -40,6 +42,7 @@ const slugTaken = { ok: false, reason: "slug_taken", state: { status: "error", m
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.assertSecurity.mockResolvedValue(undefined);
+  mocks.liveFindFirst.mockResolvedValue({ projectId: "project-of-live" });
   mocks.requireVendorManager.mockResolvedValue({ id: "vendor-session" });
   mocks.requireVendorManagerContext.mockResolvedValue({ auth: { user: { id: "user-1" }, member: { role: "owner" } }, vendor: { id: "vendor-session" } });
   mocks.saveRegistrationForm.mockResolvedValue({ ok: true, form: { id: "form-new", name: "週五講座報名表" } });
@@ -79,10 +82,51 @@ describe("createRegistrationFormQuickAction", () => {
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/(app)", "layout");
   });
 
+  it("leaves a project-less request to the core, which only accepts it for a vendor with no project", async () => {
+    mocks.saveRegistrationForm.mockResolvedValue({
+      ok: false,
+      state: { status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。", fieldErrors: { root: "請選專案。" } },
+    });
+    const result = await createRegistrationFormQuickAction(formInput({ name: "A", headline: "B" }));
+
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(submitted(0).projectId).toBeUndefined();
+    expect(mocks.saveRegistrationForm.mock.calls[0]![2]).toEqual({ allowUnboundProject: false });
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it("puts the form in the project of the live being edited and ignores a different posted project", async () => {
+    const result = await createRegistrationFormQuickAction(formInput({ name: "A", headline: "B", liveId: "live-1", projectId: "project-other" }));
+
+    expect(result.status).toBe("success");
+    expect(mocks.liveFindFirst).toHaveBeenCalledWith({ where: { id: "live-1", vendorId: "vendor-session" }, select: { projectId: true } });
+    expect(submitted(0).projectId).toBe("project-of-live");
+    expect(mocks.saveRegistrationForm.mock.calls[0]![2]).toEqual({ allowUnboundProject: false });
+  });
+
+  it("keeps the old unbound behaviour only for a legacy live that has no project", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ projectId: null });
+
+    const result = await createRegistrationFormQuickAction(formInput({ name: "A", headline: "B", liveId: "live-legacy", projectId: "project-forged" }));
+
+    expect(result.status).toBe("success");
+    expect(submitted(0)).not.toHaveProperty("projectId");
+    expect(mocks.saveRegistrationForm.mock.calls[0]![2]).toEqual({ allowUnboundProject: true });
+  });
+
+  it("refuses a live that is not the session vendor's", async () => {
+    mocks.liveFindFirst.mockResolvedValue(null);
+
+    const result = await createRegistrationFormQuickAction(formInput({ name: "A", headline: "B", liveId: "foreign-live", projectId: "project-1" }));
+
+    expect(result).toMatchObject({ status: "error", message: "找不到這場直播，未儲存本次變更。" });
+    expect(mocks.saveRegistrationForm).not.toHaveBeenCalled();
+  });
+
   it("retries a taken public address with a random suffix instead of failing", async () => {
     mocks.saveRegistrationForm.mockResolvedValueOnce(slugTaken);
 
-    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer" }));
+    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer", projectId: "project-1" }));
 
     expect(result.status).toBe("success");
     expect(mocks.saveRegistrationForm).toHaveBeenCalledTimes(2);
@@ -93,7 +137,7 @@ describe("createRegistrationFormQuickAction", () => {
   it("gives up after four taken addresses without revalidating", async () => {
     mocks.saveRegistrationForm.mockResolvedValue(slugTaken);
 
-    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer" }));
+    const result = await createRegistrationFormQuickAction(formInput({ name: "Summer Launch", headline: "Summer", projectId: "project-1" }));
 
     expect(result).toEqual({ status: "error", message: expect.stringContaining("公開網址"), fieldErrors: { root: "公開網址產生失敗。" } });
     expect(mocks.saveRegistrationForm).toHaveBeenCalledTimes(4);
@@ -101,7 +145,7 @@ describe("createRegistrationFormQuickAction", () => {
   });
 
   it("always suffixes a name without address characters", async () => {
-    await createRegistrationFormQuickAction(formInput({ name: "！！！", headline: "Summer" }));
+    await createRegistrationFormQuickAction(formInput({ name: "！！！", headline: "Summer", projectId: "project-1" }));
     expect(submitted(0).slug).toMatch(/^form-[0-9a-f]{6}$/u);
   });
 
@@ -110,7 +154,7 @@ describe("createRegistrationFormQuickAction", () => {
       ok: false,
       state: { status: "error", message: "有幾個欄位需要調整；內容仍保留在畫面上。", fieldErrors: { name: "請填寫表單名稱。", headline: "請填寫公開標題。" } },
     });
-    expect(await createRegistrationFormQuickAction(formInput({ name: "", headline: "" }))).toEqual({
+    expect(await createRegistrationFormQuickAction(formInput({ name: "", headline: "", projectId: "project-1" }))).toEqual({
       status: "error",
       message: "有幾個欄位需要調整；內容仍保留在畫面上。",
       fieldErrors: { name: "請填寫表單名稱。", headline: "請填寫公開標題。" },
