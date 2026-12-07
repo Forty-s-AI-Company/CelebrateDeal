@@ -217,6 +217,28 @@ function resumedEditDraft(
   };
 }
 
+/** Which saved selections point at a script or template the editor can no longer offer. */
+function unavailableEditorSelections(
+  live: { interactionScriptId: string | null; messageTemplateId: string | null; liveReminderTemplateId: string | null },
+  scripts: ReadonlyArray<{ id: string }>,
+  templates: ReadonlyArray<{ id: string; trigger: string }>,
+  notificationRules: ReadonlyArray<{ trigger: string; messageTemplateId: string }>,
+) {
+  const isMissingTemplate = (id: string | null) => Boolean(id && !templates.some((template) => template.id === id));
+  return {
+    hasUnavailableScript: Boolean(
+      live.interactionScriptId && !scripts.some((script) => script.id === live.interactionScriptId),
+    ),
+    hasUnavailableTemplate: isMissingTemplate(live.messageTemplateId),
+    hasUnavailableReminderTemplate: isMissingTemplate(live.liveReminderTemplateId),
+    hasUnavailableNotificationRuleTemplate: notificationRules.some((rule) => {
+      const template = templates.find((candidate) => candidate.id === rule.messageTemplateId);
+      const expectedTrigger = rule.trigger === "post_live_followup" ? "post_live_followup" : "live_reminder";
+      return !template || template.trigger !== expectedTrigger;
+    }),
+  };
+}
+
 export default async function EditLivePage({
   params,
   searchParams,
@@ -317,20 +339,12 @@ export default async function EditLivePage({
   const { forms, templates } = preparedResources;
   const notificationRules = live.notificationRules ?? [];
   const quotaPolicy = parseLiveQuotaPolicy(live.quotaPolicy);
-  const hasUnavailableScript = Boolean(
-    live.interactionScriptId && !scripts.some((script) => script.id === live.interactionScriptId),
-  );
-  const hasUnavailableTemplate = Boolean(
-    live.messageTemplateId && !templates.some((template) => template.id === live.messageTemplateId),
-  );
-  const hasUnavailableReminderTemplate = Boolean(
-    live.liveReminderTemplateId && !templates.some((template) => template.id === live.liveReminderTemplateId),
-  );
-  const hasUnavailableNotificationRuleTemplate = notificationRules.some((rule) => {
-    const template = templates.find((candidate) => candidate.id === rule.messageTemplateId);
-    const expectedTrigger = rule.trigger === "post_live_followup" ? "post_live_followup" : "live_reminder";
-    return !template || template.trigger !== expectedTrigger;
-  });
+  const {
+    hasUnavailableScript,
+    hasUnavailableTemplate,
+    hasUnavailableReminderTemplate,
+    hasUnavailableNotificationRuleTemplate,
+  } = unavailableEditorSelections(live, scripts, templates, notificationRules);
   const fixedSessionStudio = prepareFixedSessionStudio(live, vendor.timezone);
   const waitingVideo = prepareWaitingVideoForEditor(live, videos);
   const hasUnavailableWaitingVideo = waitingVideo.unavailable;
