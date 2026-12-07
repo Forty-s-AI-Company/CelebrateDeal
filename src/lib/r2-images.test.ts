@@ -160,4 +160,22 @@ describe("R2 image uploads", () => {
       responseChecksumValidation: "WHEN_REQUIRED",
     });
   });
+
+  it("gives every server-side R2 call a connection and request timeout that throws", async () => {
+    const config = getR2ImageConfig(runtimeConfig)!;
+    mocks.s3Client.mockClear();
+    mocks.send.mockReset().mockResolvedValue({ ContentLength: 1, ContentType: "image/png" });
+
+    await headImageObject(config, uploadKey);
+    await publishImageObject(config, uploadKey);
+    await deleteImageObject(config, uploadKey);
+
+    expect(mocks.s3Client).toHaveBeenCalledTimes(3);
+    for (const [options] of mocks.s3Client.mock.calls) {
+      expect(options).toMatchObject({
+        maxAttempts: 2,
+        requestHandler: { connectionTimeout: 5_000, requestTimeout: 20_000, throwOnRequestTimeout: true },
+      });
+    }
+  });
 });

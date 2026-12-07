@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 export const IMAGE_UPLOAD_EXPIRES_IN_SECONDS = 10 * 60;
@@ -125,8 +125,26 @@ export function publicUrlForObject(config: R2ImageConfig, objectKey: string) {
   return new URL(objectKey, baseUrl).toString();
 }
 
-function createR2Client(config: R2ImageConfig) {
-  return new S3Client({
+/**
+ * A7-01 review MINOR-3: every server-side R2 call (HEAD, Copy, Delete) gives
+ * up instead of hanging until the platform kills the function, so complete
+ * always reaches its catch and hands a claimed asset back to pending. The
+ * request timeout only throws with throwOnRequestTimeout (otherwise the SDK
+ * merely logs a warning). Two attempts at most keep the worst case of one
+ * call near 50 s, well inside the platform's 300 s default.
+ */
+export const R2_CLIENT_TIMEOUTS = {
+  connectionTimeout: 5_000,
+  requestTimeout: 20_000,
+} as const;
+export const R2_CLIENT_MAX_ATTEMPTS = 2;
+
+/** S3 client options for R2; `timeouts` is overridable for tests only. */
+export function r2ClientConfig(
+  config: R2ImageConfig,
+  timeouts: { connectionTimeout: number; requestTimeout: number } = R2_CLIENT_TIMEOUTS,
+): S3ClientConfig {
+  return {
     region: "auto",
     // 瀏覽器直傳的簽章網址不能夾帶空檔的 CRC32 checksum，否則 R2 會拒絕實際檔案。
     requestChecksumCalculation: "WHEN_REQUIRED",
@@ -136,7 +154,13 @@ function createR2Client(config: R2ImageConfig) {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
     },
-  });
+    maxAttempts: R2_CLIENT_MAX_ATTEMPTS,
+    requestHandler: { ...timeouts, throwOnRequestTimeout: true },
+  };
+}
+
+function createR2Client(config: R2ImageConfig) {
+  return new S3Client(r2ClientConfig(config));
 }
 
 /**

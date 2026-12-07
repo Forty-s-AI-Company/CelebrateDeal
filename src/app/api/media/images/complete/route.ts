@@ -52,6 +52,9 @@ export async function POST(request: Request) {
     });
     // Missing and foreign assets deliberately share the same response.
     if (!asset) return error("IMAGE_ASSET_NOT_FOUND", 404);
+    // Idempotent: a retried completion (for example after the first response
+    // was lost) gets the same answer and touches no object.
+    if (asset.status === IMAGE_ASSET_STATUS.ready) return readyResponse(asset);
     if (asset.status !== IMAGE_ASSET_STATUS.pending) return error("IMAGE_ASSET_NOT_PENDING", 409);
 
     // A legacy `images/` key (presigned before SEC-07) or a late completion is
@@ -99,7 +102,7 @@ export async function POST(request: Request) {
     // on `uploads/` removes whatever a failed delete or a replay leaves.
     await deleteImageObjectsQuietly(config, [asset.objectKey], "upload_key_delete");
 
-    return NextResponse.json({ assetId: asset.id, status: IMAGE_ASSET_STATUS.ready, publicUrl: asset.publicUrl });
+    return readyResponse(asset);
   } catch {
     if (claimed) {
       // Hand the asset back so the same upload can be completed again; the
@@ -119,6 +122,10 @@ async function reject(config: R2ImageConfig, vendorId: string, asset: Asset, obj
     data: { status: IMAGE_ASSET_STATUS.rejected },
   });
   if (rejected.count === 1) await deleteImageObjectsQuietly(config, objectKeys, "rejected_upload_delete");
+}
+
+function readyResponse(asset: { id: string; publicUrl: string }) {
+  return NextResponse.json({ assetId: asset.id, status: IMAGE_ASSET_STATUS.ready, publicUrl: asset.publicUrl });
 }
 
 function error(code: string, status: number) {

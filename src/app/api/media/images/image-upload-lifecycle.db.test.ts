@@ -126,9 +126,10 @@ describe("image upload lifecycle (PostgreSQL)", () => {
     const swapped = "X".repeat(64);
     expect(browserPut(provision.uploadUrl, { bytes: swapped, type: "image/png" })).toBe(200);
     expect(bucket.get(publishedKey)?.bytes).toBe(original);
-    // A second completion cannot republish it either.
+    // A retried completion is idempotent: same answer, nothing republished.
     const again = await complete(jsonRequest("/api/media/images/complete", { assetId: provision.assetId }));
-    expect(again.status).toBe(409);
+    expect(again.status).toBe(200);
+    await expect(again.json()).resolves.toMatchObject({ status: "ready", publicUrl: provision.publicUrl });
     expect(bucket.get(publishedKey)?.bytes).toBe(original);
     // And the signed URL never names the published key.
     expect(mocks.signed.some((grant) => grant.objectKey === publishedKey)).toBe(false);

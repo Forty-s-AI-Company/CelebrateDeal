@@ -83,15 +83,36 @@ describe("POST /api/media/images/complete", () => {
     expect(mocks.imageAssetUpdateMany).not.toHaveBeenCalled();
   });
 
-  it("refuses an asset that is already ready, so a confirmed image is never reprocessed", async () => {
+  it("answers a retried completion of the vendor's ready asset with the same result and never reprocesses it", async () => {
     mocks.imageAssetFindFirst.mockResolvedValue({ ...pendingAsset(), status: "ready", objectKey: publishedKey });
+
+    const response = await post();
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      assetId: "asset-1",
+      status: "ready",
+      publicUrl: `https://assets.example.test/${publishedKey}`,
+    });
+    expect(mocks.imageAssetFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "asset-1", vendorId: "session-vendor" },
+    }));
+    expect(mocks.getR2ImageConfig).not.toHaveBeenCalled();
+    expect(mocks.headImageObject).not.toHaveBeenCalled();
+    expect(mocks.publishImageObject).not.toHaveBeenCalled();
+    expect(mocks.deleteImageObject).not.toHaveBeenCalled();
+    expect(mocks.imageAssetUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(["verifying", "rejected", "expired"])("refuses a %s asset without touching R2", async (status) => {
+    mocks.imageAssetFindFirst.mockResolvedValue({ ...pendingAsset(), status });
 
     const response = await post();
 
     expect(response.status).toBe(409);
     await expect(response.json()).resolves.toEqual({ error: { code: "IMAGE_ASSET_NOT_PENDING" } });
-    expect(mocks.publishImageObject).not.toHaveBeenCalled();
-    expect(mocks.deleteImageObject).not.toHaveBeenCalled();
+    expect(mocks.headImageObject).not.toHaveBeenCalled();
+    expect(mocks.imageAssetUpdateMany).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -195,6 +216,25 @@ describe("POST /api/media/images/complete", () => {
     expect(response.status).toBe(502);
     expect(body).toContain("IMAGE_VERIFICATION_FAILED");
     expect(body).not.toContain("provider-secret-response");
+    expect(updates().at(-1)).toEqual({
+      where: { id: "asset-1", vendorId: "session-vendor", status: "verifying" },
+      data: { status: "pending" },
+    });
+  });
+
+  it.each([
+    ["the upload HEAD", () => mocks.headImageObject.mockRejectedValueOnce(Object.assign(new Error("socket hang"), { name: "TimeoutError" }))],
+    ["the copy", () => mocks.publishImageObject.mockRejectedValueOnce(Object.assign(new Error("socket hang"), { name: "TimeoutError" }))],
+    ["the published HEAD", () => mocks.headImageObject
+      .mockResolvedValueOnce({ contentLength: 1_024, contentType: "image/png" })
+      .mockRejectedValueOnce(Object.assign(new Error("socket hang"), { name: "TimeoutError" }))],
+  ])("hands the asset back to pending when %s times out", async (_step, arrange) => {
+    arrange();
+
+    const response = await post();
+
+    expect(response.status).toBe(502);
+    expect(updates().some((update) => update.data.status === "ready")).toBe(false);
     expect(updates().at(-1)).toEqual({
       where: { id: "asset-1", vendorId: "session-vendor", status: "verifying" },
       data: { status: "pending" },

@@ -22,6 +22,8 @@ const MESSAGES: Readonly<Record<string, string>> = {
   unsupported_image_type: "只支援 JPG、PNG、WebP、GIF 或 AVIF 圖片。",
   media_storage_unavailable: "圖片儲存空間暫時無法使用，請改填圖片網址。",
   image_upload_rate_limited: "圖片上傳次數太多，請稍等幾分鐘再試，或改填圖片網址。",
+  image_upload_unavailable: "暫時無法建立圖片上傳，請稍後再試，或改填圖片網址。",
+  image_upload_expired: "這次上傳已逾時，請重新選擇圖片上傳。",
 };
 
 function uploadErrorMessage(error: unknown): string {
