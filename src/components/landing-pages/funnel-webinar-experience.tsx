@@ -8,6 +8,7 @@ import { PublicFunnelDocument } from "@/components/landing-pages/public-funnel-d
 import { getFunnelWebinarState, type FunnelEvergreenSession } from "@/lib/funnel-webinar";
 import { EVERGREEN_SESSION_ENDPOINT, evergreenSessionTimeLabel } from "@/components/live-evergreen";
 import { RegistrationUtmFields } from "@/components/registration-utm-fields";
+import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
 import { hasDirectWebinarVideo } from "@/lib/funnel-webinar-media";
 import type { FunnelStepPages } from "@/lib/funnel-step-pages";
 import type { FunnelRenderEvent, FunnelSubmissionContext, FunnelViewport } from "@/components/landing-pages/funnel-page-document-renderer";
@@ -192,6 +193,7 @@ function WebinarRegistrationForm({ resource, source, redirectTo, preview }: {
     <input type="hidden" name="referralCode" value={retry?.attribution?.referralCode ?? ""} />
     <input type="hidden" name="shareCode" value={retry?.attribution?.shareCode ?? ""} />
     <RegistrationUtmFields />
+    <RegistrationHoneypotField />
     <input type="hidden" name="redirectTo" value={redirectTo} />
     {resource.form.fields.map((field) => <label key={field.key} className="grid gap-1 text-sm">{field.label}<input name={field.key} defaultValue={retry?.draft?.answers[field.key] ?? ""} type={["email", "tel", "number", "url"].includes(field.type ?? "") ? field.type : "text"} required={field.required} className="min-h-11 rounded-lg border px-3" /></label>)}
     {sessions.active ? <LiveSessionPicker selection={sessions} locked={preview || pending} accentStyle={WEBINAR_SESSION_ACCENT} /> : null}

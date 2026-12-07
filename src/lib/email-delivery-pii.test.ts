@@ -4,7 +4,9 @@ import {
   createEmailRecipientHash,
   createEmailUnsubscribeToken,
   createEmailUnsubscribeUrl,
+  createPlatformRecipientHash,
   protectEmailDeliveryPayload,
+  recipientMailboxKey,
   revealEmailDeliveryPayload,
   sanitizeEmailBrandSnapshot,
   verifyEmailUnsubscribeToken,
@@ -134,5 +136,24 @@ describe("email delivery PII", () => {
     expect(() => protectEmailDeliveryPayload({ recipientEmail: "not-an-email", subject: "Subject", body: "Body" }, { vendorId: "vendor-1", deliveryId: "delivery-1" })).toThrow("Invalid email delivery recipient");
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "");
     expect(() => createEmailUnsubscribeUrl("delivery-1")).toThrow("Public application URL is not configured");
+  });
+});
+
+describe("platform recipient hash (A7-02)", () => {
+  it("hashes the mailbox: case, spaces, +tags and Gmail dots do not make a new one", () => {
+    expect(recipientMailboxKey(" Victim+Promo@Example.TEST ")).toBe("victim@example.test");
+    expect(recipientMailboxKey("v.ic.tim+1@googlemail.com")).toBe("victim@gmail.com");
+    // Dots matter outside Gmail; a leading + is kept rather than emptying the local part.
+    expect(recipientMailboxKey("v.ictim@example.test")).toBe("v.ictim@example.test");
+    expect(recipientMailboxKey("+x@example.test")).toBe("+x@example.test");
+    expect(createPlatformRecipientHash("V.ictim+a@gmail.com")).toBe(createPlatformRecipientHash("victim@gmail.com"));
+    expect(createPlatformRecipientHash("victim@example.test")).not.toBe(createPlatformRecipientHash("victim2@example.test"));
+  });
+
+  it("is the same for every vendor and cannot be linked to the vendor-bound hash", () => {
+    const hash = createPlatformRecipientHash("lead@example.test");
+    expect(hash).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(hash).not.toBe(createEmailRecipientHash("lead@example.test", "vendor-1"));
+    expect(() => createPlatformRecipientHash("not-an-email")).toThrow("Invalid email delivery recipient");
   });
 });

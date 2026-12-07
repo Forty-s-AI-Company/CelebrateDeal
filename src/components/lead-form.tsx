@@ -1,11 +1,12 @@
 "use client";
 
 import { registrationAttributionFromSearchParams, type RegistrationAttribution } from "@/lib/registration-attribution";
-import { REGISTRATION_FORM_RESERVED_FIELDS } from "@/lib/registration-form-fields";
+import { REGISTRATION_FORM_RESERVED_FIELDS, registrationHoneypotPayload } from "@/lib/registration-form-fields";
 import { useRegistrationRetry } from "@/components/registration-retry-context";
 import { useRef, useState } from "react";
 import { RegistrationSubmissionFeedback } from "@/components/registration-submission-feedback";
 import { RegistrationUtmFields } from "@/components/registration-utm-fields";
+import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
 import type { RegistrationUtm } from "@/lib/registration-utm";
 import { registrationUtmPayload } from "@/lib/registration-utm-client";
 import { LineLoginButton } from "@/components/line-login-button";
@@ -191,7 +192,7 @@ export function LeadForm({
       // 舊有無 boundary 的互動式 caller 只在事件中讀網址，避免 SSR 初始畫面分歧。
       const query = new URLSearchParams(window.location.search);
       const source = attributionFields(attribution ?? registrationAttributionFromSearchParams(query));
-      const response = await postRegistrationSubmission(buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }));
+      const response = await postRegistrationSubmission({ ...buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }), ...registrationHoneypotPayload(formData) });
 
       if (response.ok) {
         // Only the session the server confirmed is shown, never the tap alone.
@@ -226,6 +227,7 @@ export function LeadForm({
       <input type="hidden" name="referralCode" value={nativeAttribution.referralCode} />
       <input type="hidden" name="landingPageId" value={nativeAttribution.landingPageId} />
       <RegistrationUtmFields />
+      <RegistrationHoneypotField />
       {redirectTo || retry?.sourcePath ? <input type="hidden" name="redirectTo" value={redirectTo || retry?.sourcePath} /> : null}
 
       {sessions.length > 0 ? (
