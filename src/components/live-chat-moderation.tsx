@@ -1,16 +1,30 @@
 "use client";
 
 import { useActionState, useEffect, useState } from "react";
-import {
-  listLiveChatModerationMessagesAction,
-  setLiveChatMessageHiddenAction,
-  type LiveChatModerationItem,
-  type LiveChatModerationState,
-} from "@/app/actions/live-chat-moderation-actions";
+import { setLiveChatMessageHiddenAction, type LiveChatModerationState } from "@/app/actions/live-chat-moderation-actions";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
+import type { LiveChatModerationItem, LiveChatModerationSnapshot } from "@/lib/live-chat-moderation";
 
 const initialState: LiveChatModerationState = { status: "idle", message: "" };
-const REFRESH_MS = 5_000;
+export const LIVE_CHAT_MODERATION_REFRESH_MS = 5_000;
+
+/** Reads one snapshot; the string is a notice for the merchant, never a redirect. */
+export async function fetchLiveChatModeration(
+  liveId: string,
+  fetcher: typeof fetch = fetch,
+): Promise<{ snapshot: LiveChatModerationSnapshot } | { notice: string }> {
+  try {
+    const response = await fetcher(`/api/live-chat/moderation?liveId=${encodeURIComponent(liveId)}`, {
+      cache: "no-store",
+      headers: { "x-celebratedeal-client": "web" },
+    });
+    if (response.status === 401 || response.status === 403) return { notice: "登入已過期或沒有權限，請重新整理頁面並重新登入後再管理留言。" };
+    if (!response.ok) return { notice: "留言清單讀取失敗，稍後會自動重試。" };
+    return { snapshot: await response.json() as LiveChatModerationSnapshot };
+  } catch {
+    return { notice: "留言清單讀取失敗，稍後會自動重試。" };
+  }
+}
 
 export function LiveChatModeration({
   liveId,
@@ -22,9 +36,11 @@ export function LiveChatModeration({
   initialMessages: LiveChatModerationItem[];
 }) {
   const [messages, setMessages] = useState(initialMessages);
+  const [open, setOpen] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
   const [state, action, pending] = useActionState(setLiveChatMessageHiddenAction, initialState);
 
-  // Reflect a finished hide/unhide right away; the periodic refresh then confirms it.
+  // Reflect a finished hide/unhide right away; the periodic read then confirms it.
   const [appliedState, setAppliedState] = useState(state);
   if (state !== appliedState) {
     setAppliedState(state);
@@ -35,32 +51,46 @@ export function LiveChatModeration({
   }
 
   useEffect(() => {
+    if (!open) return;
     let active = true;
+    let stopped = false;
     const refresh = async () => {
-      try {
-        const next = await listLiveChatModerationMessagesAction(liveId);
-        if (!active) return;
-        setMessages(next);
-      } catch {
-        // Keep the current list; the next tick retries.
+      if (document.visibilityState === "hidden") return;
+      const result = await fetchLiveChatModeration(liveId);
+      if (!active) return;
+      if ("notice" in result) {
+        setNotice(result.notice);
+        return;
+      }
+      setNotice(null);
+      setMessages(result.snapshot.messages);
+      if (!result.snapshot.open && !stopped) {
+        stopped = true;
+        setOpen(false);
       }
     };
-    const timer = window.setInterval(() => void refresh(), REFRESH_MS);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [liveId]);
-
-  const shown = messages;
+    const timer = window.setInterval(() => void refresh(), LIVE_CHAT_MODERATION_REFRESH_MS);
+    const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [liveId, open]);
 
   return (
     <section className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-labelledby="live-chat-moderation-title">
       <h2 id="live-chat-moderation-title" className="text-lg font-black text-slate-950">觀眾留言管理</h2>
-      <p className="mt-1 text-sm text-slate-600">顯示最新 50 則觀眾留言。隱藏後，觀眾端下次更新時就會看不到；隨時可以取消隱藏。封鎖名單與關鍵字只擋之後的新留言。</p>
+      <p className="mt-1 text-sm text-slate-600">顯示最新 50 則觀眾留言。隱藏後，觀眾端會在稍後的更新中移除這則留言；隨時可以取消隱藏。封鎖名單與關鍵字只擋之後的新留言。</p>
+      {!open ? <p role="status" className="mt-2 text-sm font-semibold text-slate-700">聊天室已關閉，清單不再自動更新。</p> : null}
+      {notice ? <p role="alert" className="mt-2 text-sm font-semibold text-red-700">{notice}</p> : null}
       {state.message ? (
         <p role={state.status === "error" ? "alert" : "status"} className={`mt-2 text-sm font-semibold ${state.status === "error" ? "text-red-700" : "text-emerald-700"}`}>{state.message}</p>
       ) : null}
-      {shown.length === 0 ? <p className="mt-3 text-sm text-slate-500">目前還沒有觀眾留言。</p> : (
+      {messages.length === 0 ? <p className="mt-3 text-sm text-slate-500">目前還沒有觀眾留言。</p> : (
         <ul className="mt-3 grid gap-2">
-          {shown.map((message) => {
+          {messages.map((message) => {
             const hidden = message.status === "hidden";
             return (
               <li key={message.id} data-testid="live-chat-moderation-item" data-status={message.status} className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border p-3 text-sm ${hidden ? "border-slate-200 bg-slate-100 text-slate-500" : "border-slate-200 bg-white text-slate-900"}`}>

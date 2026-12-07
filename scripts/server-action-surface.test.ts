@@ -118,7 +118,6 @@ const EXPECTED_SURFACE: readonly string[] = [
   "instantiateStepTemplateAction",
   "landingPageAction",
   "listFunnelAutomationRulesAction",
-  "listLiveChatModerationMessagesAction",
   "listLiveInteractionScriptsAction",
   "lockSettlementAction",
   "loginAction",

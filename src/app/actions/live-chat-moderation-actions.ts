@@ -1,9 +1,10 @@
 "use server";
 
-import { requireVendorManager, requireVendorManagerContext } from "@/lib/auth";
+import { requireVendorManagerContext } from "@/lib/auth";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { invalidateLiveHiddenMessageCache } from "@/lib/live-chat";
 
 export type LiveChatModerationState = {
   status: "idle" | "success" | "error";
@@ -12,15 +13,6 @@ export type LiveChatModerationState = {
   hidden?: boolean;
 };
 
-export type LiveChatModerationItem = {
-  id: string;
-  authorName: string;
-  body: string;
-  status: "visible" | "hidden";
-  createdAt: string;
-};
-
-const MODERATION_LIST_SIZE = 50;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 
 function field(formData: FormData, key: string) {
@@ -31,8 +23,9 @@ function field(formData: FormData, key: string) {
 /**
  * Hide ("hidden") or restore ("visible") one chat row. Same role gate as the
  * live interaction studio (vendor managers); the write itself is bound to the
- * current vendor and live, so a foreign id matches nothing. The table only
- * allows "visible" and "hidden" (status check constraint).
+ * current vendor and live and to real viewer rows, so a foreign id, a scripted
+ * row or a simulated row matches nothing. The table only allows "visible" and
+ * "hidden" (status check constraint).
  */
 export async function setLiveChatMessageHiddenAction(
   _previous: LiveChatModerationState,
@@ -47,11 +40,19 @@ export async function setLiveChatMessageHiddenAction(
     return { status: "error", message: "留言或操作無效。" };
   }
   const nextStatus = hide === "true" ? "hidden" : "visible";
+  // Only real viewer rows of this vendor and live; a row already in the target
+  // state matches nothing here, so repeating a click writes no second audit row.
+  const scope = { id: messageId, vendorId: vendor.id, liveId, source: "viewer", isSimulated: false } as const;
   const result = await getDb().liveChatMessage.updateMany({
-    where: { id: messageId, vendorId: vendor.id, liveId },
+    where: { ...scope, status: { not: nextStatus } },
     data: { status: nextStatus },
   });
-  if (result.count === 0) return { status: "error", message: "找不到這則留言。" };
+  invalidateLiveHiddenMessageCache(vendor.id, liveId);
+  if (result.count === 0) {
+    const current = await getDb().liveChatMessage.findFirst({ where: { ...scope, status: nextStatus }, select: { id: true } });
+    if (!current) return { status: "error", message: "找不到這則留言。" };
+    return { status: "success", message: hide === "true" ? "這則留言已經是隱藏的。" : "這則留言已經是顯示的。", messageId, hidden: hide === "true" };
+  }
   await writeAuditLog({
     vendorId: vendor.id,
     actorId: auth.user.id,
@@ -59,31 +60,15 @@ export async function setLiveChatMessageHiddenAction(
     action: hide === "true" ? "live_chat_message_hidden" : "live_chat_message_unhidden",
     targetType: "LiveChatMessage",
     targetId: messageId,
+    before: auditSnapshot({ status: nextStatus === "hidden" ? "visible" : "hidden" }),
     after: auditSnapshot({ liveId, status: nextStatus }),
   });
   return {
     status: "success",
-    message: hide === "true" ? "已隱藏，觀眾端下次更新時就會看不到這則留言。" : "已取消隱藏，這則留言會重新顯示。",
+    message: hide === "true"
+      ? "已隱藏。觀眾端會在稍後的更新中移除這則留言，可能需要幾秒。"
+      : "已取消隱藏。重新整理頁面的觀眾會再看到它，正在觀看的觀眾可能要重新整理才會看到。",
     messageId,
     hidden: hide === "true",
   };
-}
-
-/** Latest real viewer messages of one live, newest first, for the moderation list. */
-export async function listLiveChatModerationMessagesAction(liveId: string): Promise<LiveChatModerationItem[]> {
-  const vendor = await requireVendorManager();
-  if (!ID_PATTERN.test(liveId)) return [];
-  const rows = await getDb().liveChatMessage.findMany({
-    where: { vendorId: vendor.id, liveId, source: "viewer", isSimulated: false },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: MODERATION_LIST_SIZE,
-    select: { id: true, authorName: true, body: true, status: true, createdAt: true, viewerProfile: { select: { nickname: true } } },
-  });
-  return rows.map((row) => ({
-    id: row.id,
-    authorName: row.viewerProfile?.nickname ?? row.authorName,
-    body: row.body,
-    status: row.status === "hidden" ? "hidden" : "visible",
-    createdAt: row.createdAt.toISOString(),
-  }));
 }

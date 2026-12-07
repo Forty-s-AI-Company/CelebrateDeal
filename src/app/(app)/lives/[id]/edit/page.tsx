@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { LiveStepperForm } from "@/components/live-stepper-form";
 import { LiveChatModeration } from "@/components/live-chat-moderation";
 import { LiveInteractionStudio } from "@/components/live-interaction-studio";
+import { loadLiveChatModeration } from "@/lib/live-chat-moderation";
 import { EvergreenWebinarSettings, type EvergreenWebinarSettingsValue } from "@/components/evergreen-webinar-settings";
 import { ButtonLink, PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
@@ -421,12 +422,7 @@ export default async function EditLivePage({
     take: 100,
     select: { id: true, body: true, displayName: true, status: true, createdAt: true },
   }) : [];
-  const chatModerationRows = live.status === "live" ? await db.liveChatMessage.findMany({
-    where: { vendorId: vendor.id, liveId: live.id, source: "viewer", isSimulated: false },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: 50,
-    select: { id: true, authorName: true, body: true, status: true, createdAt: true, viewerProfile: { select: { nickname: true } } },
-  }) : [];
+  const chatModeration = await loadLiveChatModeration(db, { vendorId: vendor.id, liveId: live.id });
 
   return (
     <>
@@ -465,19 +461,7 @@ export default async function EditLivePage({
         notice={notice}
         value={evergreenSettings}
       />
-      {live.status === "live" ? (
-        <LiveChatModeration
-          liveId={live.id}
-          csrfToken={csrfToken}
-          initialMessages={chatModerationRows.map((row) => ({
-            id: row.id,
-            authorName: row.viewerProfile?.nickname ?? row.authorName,
-            body: row.body,
-            status: row.status === "hidden" ? "hidden" as const : "visible" as const,
-            createdAt: row.createdAt.toISOString(),
-          }))}
-        />
-      ) : null}
+      {chatModeration?.open ? <LiveChatModeration liveId={live.id} csrfToken={csrfToken} initialMessages={chatModeration.messages} /> : null}
       <LiveInteractionStudio
         liveId={live.id}
         csrfToken={csrfToken}

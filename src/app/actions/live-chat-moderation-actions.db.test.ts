@@ -26,9 +26,10 @@ vi.mock("@/lib/csrf", () => ({
 }));
 
 import { createFormSubmissionChatSessionToken } from "@/lib/form-submission-chat-session";
-import { listViewerChatMessages, listViewerChatUpdates, encodeLiveUpdatesCursor } from "@/lib/live-chat";
+import { encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, listViewerChatMessages, listViewerChatUpdates, LIVE_UPDATES_HIDDEN_MAX } from "@/lib/live-chat";
+import { loadLiveChatModeration } from "@/lib/live-chat-moderation";
 import { hashLiveViewerToken } from "@/lib/live-quota-admission";
-import { listLiveChatModerationMessagesAction, setLiveChatMessageHiddenAction } from "./live-chat-moderation-actions";
+import { setLiveChatMessageHiddenAction } from "./live-chat-moderation-actions";
 
 // Real PostgreSQL; only the session, role gate and CSRF boundary are synthetic.
 const db = new PrismaClient();
@@ -61,6 +62,7 @@ beforeEach(async () => {
   runtime.database = db;
   runtime.allowed = true;
   runtime.csrfOk = true;
+  invalidateLiveHiddenMessageCache();
 });
 afterEach(async () => {
   await db.vendor.deleteMany({ where: { id: { in: vendors.splice(0) } } });
@@ -101,8 +103,8 @@ describe("live chat moderation on PostgreSQL", () => {
     const cursor = encodeLiveUpdatesCursor({ liveId: seed.live.id, createdAt: keep.createdAt, id: keep.id });
     const sincePoll = await publicView(seed, cursor);
     expect(sincePoll.updates.hiddenIds).toEqual([target.id]);
-    // A first snapshot has nothing on screen to retract.
-    expect(afterHide.updates.hiddenIds).toEqual([]);
+    // A snapshot reports it too: a resync poll still has the row on screen.
+    expect(afterHide.updates.hiddenIds).toEqual([target.id]);
 
     const restored = await setLiveChatMessageHiddenAction(idle, input({ messageId: target.id, liveId: seed.live.id, hidden: "false" }));
     expect(restored).toMatchObject({ status: "success", hidden: false });
@@ -145,17 +147,77 @@ describe("live chat moderation on PostgreSQL", () => {
     expect((await db.liveChatMessage.findUniqueOrThrow({ where: { id: row.id } })).status).toBe("visible");
   });
 
-  it("applies to a scripted role row as well", async () => {
+  it("only moderates real viewer rows: scripted and simulated rows are not found", async () => {
     runtime.userId = randomUUID();
     const seed = await seedVendor();
     runtime.vendorId = seed.vendor.id;
     const role = await db.interactionRole.create({ data: { vendorId: seed.vendor.id, name: "助教" } });
     const scripted = await seed.message(seed.live.id, "腳本留言", { source: "scheduled", roleId: role.id, formSubmissionId: null });
+    const simulated = await seed.message(seed.live.id, "模擬", { isSimulated: true });
 
-    const hidden = await setLiveChatMessageHiddenAction(idle, input({ messageId: scripted.id, liveId: seed.live.id, hidden: "true" }));
+    for (const row of [scripted, simulated]) {
+      const result = await setLiveChatMessageHiddenAction(idle, input({ messageId: row.id, liveId: seed.live.id, hidden: "true" }));
+      expect(result).toEqual({ status: "error", message: "找不到這則留言。" });
+      expect((await db.liveChatMessage.findUniqueOrThrow({ where: { id: row.id } })).status).toBe("visible");
+    }
+    expect(await db.auditLog.count({ where: { vendorId: seed.vendor.id, targetType: "LiveChatMessage" } })).toBe(0);
+  });
 
-    expect(hidden.status).toBe("success");
-    expect((await db.liveChatMessage.findUniqueOrThrow({ where: { id: scripted.id } })).status).toBe("hidden");
+  it("repeating a hide succeeds without a second audit row or a status change", async () => {
+    runtime.userId = randomUUID();
+    const seed = await seedVendor();
+    runtime.vendorId = seed.vendor.id;
+    const row = await seed.message(seed.live.id, "留言");
+    const hide = () => setLiveChatMessageHiddenAction(idle, input({ messageId: row.id, liveId: seed.live.id, hidden: "true" }));
+
+    expect((await hide()).status).toBe("success");
+    const again = await hide();
+    expect(again).toMatchObject({ status: "success", hidden: true });
+    expect(await db.auditLog.count({ where: { vendorId: seed.vendor.id, targetType: "LiveChatMessage", targetId: row.id } })).toBe(1);
+    // Unhiding something already visible is a no-op too, and a foreign id still is not found.
+    const visible = await seed.message(seed.live.id, "可見");
+    expect((await setLiveChatMessageHiddenAction(idle, input({ messageId: visible.id, liveId: seed.live.id, hidden: "false" }))).status).toBe("success");
+    expect(await db.auditLog.count({ where: { vendorId: seed.vendor.id, targetId: visible.id } })).toBe(0);
+  });
+
+  it("keeps retracting a hidden message that is hours old, with and without since, and never leaks other lives or vendors", async () => {
+    runtime.userId = randomUUID();
+    const seed = await seedVendor();
+    const other = await seedVendor();
+    runtime.vendorId = seed.vendor.id;
+    const old = await seed.message(seed.live.id, "三小時前", { createdAt: new Date(Date.now() - 3 * 60 * 60_000) });
+    const recent = await seed.message(seed.live.id, "剛剛");
+    const otherLiveRow = await db.liveChatMessage.create({ data: { vendorId: seed.vendor.id, liveId: seed.otherLive.id, formSubmissionId: null, authorName: "x", body: "別場", status: "hidden", source: "staff", roleId: (await db.interactionRole.create({ data: { vendorId: seed.vendor.id, name: "staff" } })).id } });
+    const foreign = await other.message(other.live.id, "他家", { status: "hidden" });
+
+    expect((await setLiveChatMessageHiddenAction(idle, input({ messageId: old.id, liveId: seed.live.id, hidden: "true" }))).status).toBe("success");
+
+    const snapshot = await publicView(seed);
+    expect(snapshot.updates.hiddenIds).toEqual([old.id]);
+    expect(snapshot.list.messages.map((message) => message.id)).toEqual([recent.id]);
+    const cursor = encodeLiveUpdatesCursor({ liveId: seed.live.id, createdAt: recent.createdAt, id: recent.id });
+    expect((await publicView(seed, cursor)).updates.hiddenIds).toEqual([old.id]);
+    expect([otherLiveRow.id, foreign.id].some((id) => snapshot.updates.hiddenIds.includes(id))).toBe(false);
+  });
+
+  it("caps hiddenIds at the limit, most recently hidden first", async () => {
+    runtime.userId = randomUUID();
+    const seed = await seedVendor();
+    runtime.vendorId = seed.vendor.id;
+    const base = Date.now() - 60_000;
+    await db.liveChatMessage.createMany({
+      data: Array.from({ length: LIVE_UPDATES_HIDDEN_MAX + 2 }, (_, index) => ({
+        id: `cap-${seed.live.id}-${String(index).padStart(4, "0")}`,
+        vendorId: seed.vendor.id, liveId: seed.live.id, formSubmissionId: seed.submission.id, authorName: "v", body: `b${index}`,
+        status: "hidden", createdAt: new Date(base + index), updatedAt: new Date(base + index),
+      })),
+    });
+
+    const { updates } = await publicView(seed);
+
+    expect(updates.hiddenIds).toHaveLength(LIVE_UPDATES_HIDDEN_MAX);
+    expect(updates.hiddenIds[0]).toBe(`cap-${seed.live.id}-${String(LIVE_UPDATES_HIDDEN_MAX + 1).padStart(4, "0")}`);
+    expect(updates.hiddenIds).not.toContain(`cap-${seed.live.id}-0000`);
   });
 
   it("rejects callers without the manager role and bad CSRF before touching data", async () => {
@@ -166,7 +228,6 @@ describe("live chat moderation on PostgreSQL", () => {
 
     runtime.allowed = false;
     await expect(setLiveChatMessageHiddenAction(idle, input({ messageId: row.id, liveId: seed.live.id, hidden: "true" }))).rejects.toThrow("NEXT_REDIRECT");
-    await expect(listLiveChatModerationMessagesAction(seed.live.id)).rejects.toThrow("NEXT_REDIRECT");
     runtime.allowed = true;
     runtime.csrfOk = false;
     await expect(setLiveChatMessageHiddenAction(idle, input({ messageId: row.id, liveId: seed.live.id, hidden: "true" }))).rejects.toThrow("CSRF");
@@ -174,19 +235,41 @@ describe("live chat moderation on PostgreSQL", () => {
     expect((await db.liveChatMessage.findUniqueOrThrow({ where: { id: row.id } })).status).toBe("visible");
   });
 
-  it("rejects malformed input and lists only this vendor's real viewer rows", async () => {
+  it("rejects malformed input", async () => {
     runtime.userId = randomUUID();
     const mine = await seedVendor();
-    const theirs = await seedVendor();
     runtime.vendorId = mine.vendor.id;
     const row = await mine.message(mine.live.id, "我的");
-    await mine.message(mine.live.id, "模擬", { isSimulated: true });
-    await theirs.message(theirs.live.id, "他家");
 
     expect(await setLiveChatMessageHiddenAction(idle, input({ messageId: row.id, liveId: mine.live.id, hidden: "maybe" }))).toMatchObject({ status: "error" });
     expect(await setLiveChatMessageHiddenAction(idle, input({ messageId: "", liveId: mine.live.id, hidden: "true" }))).toMatchObject({ status: "error" });
+  });
+});
 
-    expect((await listLiveChatModerationMessagesAction(mine.live.id)).map((item) => item.body)).toEqual(["我的"]);
-    expect(await listLiveChatModerationMessagesAction(theirs.live.id)).toEqual([]);
+describe("live chat moderation snapshot on PostgreSQL", () => {
+  const liveRuntime = (offsetMs: number) => ({ scheduledAt: new Date(Date.now() + offsetMs) });
+
+  it("lists only this vendor's real viewer rows and is not found for another vendor's live", async () => {
+    const mine = await seedVendor();
+    const theirs = await seedVendor();
+    await db.live.update({ where: { id: mine.live.id }, data: { status: "live", streamMode: "live", startedAt: new Date(Date.now() - 60_000), ...liveRuntime(-60_000) } });
+    await db.live.update({ where: { id: theirs.live.id }, data: { status: "live", streamMode: "live", startedAt: new Date(Date.now() - 60_000), ...liveRuntime(-60_000) } });
+    await mine.message(mine.live.id, "我的");
+    await mine.message(mine.live.id, "模擬", { isSimulated: true });
+    await theirs.message(theirs.live.id, "他家");
+
+    const own = await loadLiveChatModeration(db, { vendorId: mine.vendor.id, liveId: mine.live.id });
+    expect(own?.open).toBe(true);
+    expect(own?.messages.map((item) => item.body)).toEqual(["我的"]);
+    expect(await loadLiveChatModeration(db, { vendorId: mine.vendor.id, liveId: theirs.live.id })).toBeNull();
+  });
+
+  it("is open for an evergreen or fixed-session Live that is published, even when its status is not live, and closed for a draft", async () => {
+    const seed = await seedVendor();
+    await seed.message(seed.live.id, "留言");
+    await db.live.update({ where: { id: seed.live.id }, data: { isEvergreen: true, status: "scheduled" } });
+    expect((await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id }))?.open).toBe(true);
+    await db.live.update({ where: { id: seed.live.id }, data: { status: "draft" } });
+    expect(await loadLiveChatModeration(db, { vendorId: seed.vendor.id, liveId: seed.live.id })).toEqual({ open: false, messages: [] });
   });
 });

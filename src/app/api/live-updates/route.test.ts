@@ -49,7 +49,7 @@ vi.mock("@/lib/live-quota-admission", async (original) => ({
   hasActiveLiveViewerSession: mocks.hasActiveLiveViewerSession,
 }));
 
-import { clearLiveChatBlacklistCache, encodeLiveChatCursor, encodeLiveUpdatesCursor } from "@/lib/live-chat";
+import { clearLiveChatBlacklistCache, encodeLiveChatCursor, encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, LIVE_UPDATES_HIDDEN_CACHE_TTL_MS } from "@/lib/live-chat";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 import { LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
 import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE } from "@/lib/live-viewer-pass";
@@ -112,6 +112,7 @@ function request(query: string, init: { headers?: Record<string, string>; cookie
 beforeEach(() => {
   vi.clearAllMocks();
   clearLiveChatBlacklistCache();
+  invalidateLiveHiddenMessageCache();
   store = [];
   vi.stubEnv("NODE_ENV", "production");
   vi.stubEnv("CSRF_SECRET", "route-test-secret-longer-than-thirty-two-bytes");
@@ -397,6 +398,52 @@ describe("GET /api/live-updates", () => {
     });
   });
 
+  describe("hiddenIds", () => {
+    const longAgo = new Date(t0.getTime() - 3 * 60 * 60_000);
+
+    it("lists hidden viewer rows of any age, with and without since, and never other lives, simulated or scripted rows", async () => {
+      store = [
+        row("visible", { createdAt: new Date(t0.getTime() + 1_000) }),
+        row("old-hidden", { createdAt: longAgo, status: "hidden" }),
+        row("other-live", { createdAt: longAgo, status: "hidden", liveId: "l2" }),
+        row("other-vendor", { createdAt: longAgo, status: "hidden", vendorId: "v2" }),
+        row("simulated", { createdAt: longAgo, status: "hidden", isSimulated: true }),
+        row("scripted", { createdAt: longAgo, status: "hidden", source: "scheduled", roleId: "role-1", formSubmissionId: null }),
+      ];
+      const snapshot = await (await GET(request("vendorId=v1&liveId=l1&include=chat"))).json();
+      expect(snapshot.chat.messages.map((message: { id: string }) => message.id)).toEqual(["visible"]);
+      expect(snapshot.chat.hiddenIds).toEqual(["old-hidden"]);
+
+      const since = encodeLiveUpdatesCursor({ liveId: "l1", createdAt: new Date(t0.getTime() + 1_000), id: "visible" });
+      const next = await (await GET(request(`vendorId=v1&liveId=l1&include=chat&since=${since}`))).json();
+      expect(next.chat.hiddenIds).toEqual(["old-hidden"]);
+    });
+
+    it("reads the hidden ids once per cache window across viewers, then again after it", async () => {
+      store = [row("hidden-1", { status: "hidden" })];
+      const hiddenReads = () => mocks.findMessages.mock.calls.filter(([args]) => (args as FindManyArgs).where.status === "hidden").length;
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      expect(hiddenReads()).toBe(1);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(Date.now() + LIVE_UPDATES_HIDDEN_CACHE_TTL_MS + 1));
+        await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(hiddenReads()).toBe(2);
+    });
+
+    it("sends at most 500 ids, most recently hidden first", async () => {
+      store = Array.from({ length: 3 }, (_, index) => row(`h${index}`, { status: "hidden" }));
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      const hiddenCall = mocks.findMessages.mock.calls.find(([args]) => (args as FindManyArgs).where.status === "hidden")?.[0] as { take: number; orderBy: unknown };
+      expect(hiddenCall.take).toBe(500);
+      expect(hiddenCall.orderBy).toEqual([{ updatedAt: "desc" }, { id: "desc" }]);
+    });
+  });
+
   it("never returns scripted-role, simulated, hidden or other-live rows and exposes no viewer count (D-10)", async () => {
     store = [
       row("real", { createdAt: new Date(t0.getTime() + 1) }),
@@ -441,7 +488,8 @@ describe("GET /api/live-updates", () => {
     it("reads only the requested halves", async () => {
       const chatOnly = await GET(request("vendorId=v1&liveId=l1&include=chat"));
       expect(chatOnly.status).toBe(200);
-      expect(mocks.findMessages).toHaveBeenCalledTimes(1);
+      // The message page and the (cached) hidden-id read.
+      expect(mocks.findMessages).toHaveBeenCalledTimes(2);
       expect(mocks.findRuns).not.toHaveBeenCalled();
       expect(mocks.findSpotlight).not.toHaveBeenCalled();
 
