@@ -71,7 +71,7 @@ function browserPut(uploadUrl: string, body: { bytes: string; type: string }) {
 async function vendorWithMember(label: string) {
   const suffix = `${label}-${randomUUID()}`;
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic ${label}`, slug: `a701-${suffix}`, email: `a701-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic ${label}`, slug: `a701-${suffix}`, email: `a701-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const memberId = `member-${suffix}`;
