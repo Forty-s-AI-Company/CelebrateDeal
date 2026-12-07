@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ScheduledRuntimeMessage, ViewerRuntimeMessage } from "@/lib/live-chat-contract";
-import { isRetryableChatStatus, LiveChatPanel, mergeViewerMessages, parseChatListPayload, parseViewerRuntimeMessage, postErrorMessage, sortScheduledMessages } from "./live-chat-panel";
+import { applyViewerUpdate, isRetryableChatStatus, LiveChatPanel, mergeViewerMessages, parseChatListPayload, parseViewerRuntimeMessage, postErrorMessage, sortScheduledMessages } from "./live-chat-panel";
 
 const viewer = (id: string, createdAt: string, body = id): ViewerRuntimeMessage => ({
   id,
@@ -28,6 +28,14 @@ const audienceScheduled = (id: string, triggerSec: number): ScheduledRuntimeMess
 });
 
 describe("LiveChatPanel message contracts", () => {
+  it("drops rows the merchant hid from the open list and keeps the rest", () => {
+    const current = [viewer("a", "2026-01-01T00:00:01.000Z"), viewer("b", "2026-01-01T00:00:02.000Z")];
+    const next = applyViewerUpdate(current, { messages: [viewer("c", "2026-01-01T00:00:03.000Z")], reset: false, hiddenIds: ["b"] });
+    expect(next.map((message) => message.id)).toEqual(["a", "c"]);
+    expect(applyViewerUpdate(current, { messages: [], reset: false, hiddenIds: [] })).toEqual(current);
+    expect(applyViewerUpdate(current, { messages: [viewer("z", "2026-01-01T00:00:09.000Z")], reset: true, hiddenIds: ["z"] })).toEqual([]);
+  });
+
   it("deduplicates a POST result when a late poll includes the same viewer message", () => {
     const posted = viewer("viewer-2", "2026-08-17T10:00:01.000Z", "剛剛送出");
     const merged = mergeViewerMessages(

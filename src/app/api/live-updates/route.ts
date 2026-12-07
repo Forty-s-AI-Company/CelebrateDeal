@@ -132,7 +132,7 @@ export async function GET(request: Request) {
     return json({
       cursor: chat?.cursor ?? null,
       nextPollMs: interactionActive ? ACTIVE_POLL_MS : IDLE_POLL_MS,
-      ...(chat ? { chat: { messages: chat.messages, reset: chat.reset, viewer: chat.viewer } } : {}),
+      ...(chat ? { chat: { messages: chat.messages, reset: chat.reset, hiddenIds: chat.hiddenIds, viewer: chat.viewer } } : {}),
       ...(interactions ? { interactions } : {}),
     });
   } catch (error) {

@@ -212,6 +212,14 @@ const LIVE_UPDATES_CURSOR_VERSION = 2;
 export const LIVE_UPDATES_CURSOR_MAX_LENGTH = 320;
 /** A since poll re-reads this much history; clients dedupe by id. */
 export const LIVE_UPDATES_LOOKBACK_MS = 5_000;
+/**
+ * A since poll also reports viewer rows the merchant hid within this window
+ * (by createdAt, a range on the (vendorId, liveId, createdAt) index), so open
+ * viewer pages drop them on their next poll. Older hidden rows only vanish on
+ * reload; a viewer page never keeps rows that old in practice.
+ */
+export const LIVE_UPDATES_HIDDEN_WINDOW_MS = 30 * 60_000;
+export const LIVE_UPDATES_HIDDEN_MAX = 100;
 
 /**
  * Forward ("since") cursor for the merged live poll (F-091 (2)). Unlike the
@@ -666,6 +674,8 @@ export type ViewerChatUpdatesResult = {
   cursor: string | null;
   /** True when more than one page arrived after `since`: replace, do not merge. */
   reset: boolean;
+  /** Ids the merchant hid recently; clients remove them from the open list. */
+  hiddenIds: string[];
   viewer: ViewerChatListResult["viewer"];
 };
 
@@ -720,6 +730,22 @@ export async function listViewerChatUpdates(
     take: since ? LIVE_CHAT_PAGE_SIZE * 2 : LIVE_CHAT_PAGE_SIZE,
   }) as unknown as StoredViewerMessage[];
 
+  // Only a since poll can have rows on screen to retract; a snapshot has none.
+  const hiddenRows = since
+    ? await database.liveChatMessage.findMany({
+        where: {
+          vendorId: input.vendorId,
+          liveId: input.liveId,
+          source: "viewer",
+          status: "hidden",
+          createdAt: { gte: new Date((input.now ?? new Date()).getTime() - LIVE_UPDATES_HIDDEN_WINDOW_MS) },
+        },
+        select: { id: true },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: LIVE_UPDATES_HIDDEN_MAX,
+      })
+    : [];
+
   const isAfterCursor = (row: StoredViewerMessage) => since === null
     || row.createdAt.getTime() > since.createdAt.getTime()
     || (row.createdAt.getTime() === since.createdAt.getTime() && row.id > since.id);
@@ -740,6 +766,7 @@ export async function listViewerChatUpdates(
       ? encodeLiveUpdatesCursor({ liveId: input.liveId, createdAt: newest.createdAt, id: newest.id })
       : input.since ?? null,
     reset,
+    hiddenIds: hiddenRows.map((row) => row.id),
     viewer: {
       canPost: Boolean(context && !blocked),
       displayName: context ? normalizeDisplayName(context.submission.name) : null,
