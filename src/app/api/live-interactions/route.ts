@@ -2,7 +2,7 @@ import { createHmac, randomInt } from "node:crypto";
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { consumeAccountRateLimit, refundAccountRateLimit, type AccountRateLimitScope } from "@/lib/account-rate-limit";
+import { consumeAccountRateLimit, refundAccountRateLimit, type RefundableAccountRateLimitScope } from "@/lib/account-rate-limit";
 import { DERIVED_KEY_ROTATIONS } from "@/lib/derived-key-rotation";
 import { deriveSensitiveDataKey } from "@/lib/sensitive-data";
 import { requireSameOriginRequest, readJsonBody } from "@/lib/api-security";
@@ -125,7 +125,7 @@ async function registrationPurchasedInLive(
   return purchase ? registrationId : null;
 }
 
-type DrawCharge = { scope: AccountRateLimitScope; subject: string };
+type DrawCharge = { scope: RefundableAccountRateLimitScope; subject: string };
 
 /** Keyed (HMAC) so the stored bucket key cannot be brute-forced back to an IP address. */
 function drawEntrySourceKey(message: string) {

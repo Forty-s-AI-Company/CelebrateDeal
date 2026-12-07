@@ -163,8 +163,15 @@ export async function consumeAccountRateLimit(
  * Gives back one attempt counted by `consumeAccountRateLimit`, for work that
  * was counted up front but did not complete (best effort, never goes below
  * zero; a bucket that held a single attempt is removed).
+ *
+ * Never use this for a security limit (login, MFA, recovery, magic links ...):
+ * refunding would let failed attempts go uncounted. The type therefore only
+ * accepts the two lucky-draw entry scopes, whose attempts are meant to count
+ * entries that happened, not tries.
  */
-export async function refundAccountRateLimit(scope: AccountRateLimitScope, subject: string, db: RawClient = getDb()) {
+export type RefundableAccountRateLimitScope = "live_draw_entry_source" | "live_draw_entry_ip";
+
+export async function refundAccountRateLimit(scope: RefundableAccountRateLimitScope, subject: string, db: RawClient = getDb()) {
   const keyHash = accountRateLimitKeyHash(scope, subject);
   await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
   await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
