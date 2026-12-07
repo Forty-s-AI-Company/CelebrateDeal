@@ -122,10 +122,51 @@ function FullEditorLink({ href }: { href: string }) {
   );
 }
 
+/** The project picked in the studio's own 所屬專案 field (a new live opened without a project scope), or null. */
+function pickedLiveProjectId(form: HTMLFormElement | null) {
+  const control = form?.elements.namedItem("projectId");
+  return control instanceof HTMLSelectElement && control.value ? control.value : null;
+}
+
+/**
+ * Which project a NEW live belongs to: fixed (hidden) when one is in scope, a required
+ * pick otherwise. The live and every form created from its drawer share this project.
+ * An existing live never changes project here.
+ */
+/**
+ * Client-only state for the 所屬專案 pick: whether the checklist still lacks it, and whether the
+ * merchant has any project to pick from at all. The server readiness has no project rule.
+ */
+function useLiveProjectPick(input: { liveId: string; projectId?: string | null; projectChoices?: Array<{ id: string; name: string }> }) {
+  const [picked, setPicked] = useState(false);
+  const hasProjects = (input.projectChoices?.length ?? 0) > 0;
+  const missing = !input.liveId && !input.projectId && hasProjects && !picked;
+  return { hasProjects, missing, onChange: (value: string) => setPicked(Boolean(value)) };
+}
+
+function LiveProjectField({ liveId, projectId, choices = [] }: { liveId: string; projectId?: string | null; choices?: Array<{ id: string; name: string }> }) {
+  if (liveId) return null;
+  if (projectId) return <input type="hidden" name="projectId" value={projectId} />;
+  // A vendor with no project yet keeps the old flow: the live stays unbound (public as soon as scheduled).
+  if (choices.length === 0) return null;
+  return (
+    <div className="grid gap-1.5 rounded-lg border border-blue-100 bg-white px-4 py-3">
+      <label htmlFor="live-project-field" className="text-sm font-semibold text-slate-800">所屬專案</label>
+      <select id="live-project-field" name="projectId" required defaultValue="" className="h-11 rounded-md border border-border-control bg-white px-3 text-sm">
+        <option value="">請選擇專案</option>
+        {choices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <p className="text-xs text-slate-600">
+        這場直播和你在這裡新增的報名表會放進同一個專案；專案發布後報名頁才會公開。
+      </p>
+    </div>
+  );
+}
+
 /** Which 「就地建立」 drawer is open; a template drawer remembers the rule group it was opened from. */
 type LiveResourceDrawer =
   | { kind: "video" }
-  | { kind: "form" }
+  | { kind: "form"; projectId?: string | null }
   | { kind: "product" }
   | { kind: "template"; trigger: LiveQuickTemplateTrigger; ruleTrigger?: LiveNotificationRuleTrigger };
 
@@ -398,6 +439,8 @@ function LiveReviewPanel({
   onFix,
   onFixEvergreen,
   projectId,
+  projectMissing = false,
+  onFixProject,
 }: {
   preview: ReturnType<typeof buildLivePreview>;
   readiness: ReturnType<typeof getLivePublishReadiness>;
@@ -406,7 +449,11 @@ function LiveReviewPanel({
   onFixEvergreen: (code: EvergreenWizardRequirementCode) => void;
   /** 由伺服器端 props 傳入；有值代表這場直播掛在某個銷售專案下。 */
   projectId?: string | null;
+  /** 新直播還沒選所屬專案：只在前端補進檢查清單。 */
+  projectMissing?: boolean;
+  onFixProject?: () => void;
 }) {
+  const allReady = readiness.ready && !projectMissing;
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
       <div className="grid content-start gap-5">
@@ -423,7 +470,7 @@ function LiveReviewPanel({
         <section
           aria-labelledby="live-publish-readiness-title"
           aria-live="polite"
-          className={`rounded-xl border p-4 ${readiness.ready ? "border-emerald-200 bg-emerald-50" : "border-amber-200 bg-amber-50"}`}
+          className={`rounded-xl border p-4 ${allReady ? "border-emerald-200 bg-emerald-50" : "border-amber-200 bg-amber-50"}`}
         >
           <h3 id="live-publish-readiness-title" className="font-semibold text-slate-950">
             {readiness.mode === "commerce" ? "銷售型直播發布檢查" : "內容直播發布檢查"}
@@ -433,10 +480,16 @@ function LiveReviewPanel({
               ? "已選擇商品。公開前需要播放、商品、報名與報名成功 Email；互動腳本是選配，建議準備但不會擋住發布。"
               : "目前沒有選擇商品，會以內容直播發布；公開前仍需播放、報名與報名成功 Email。"}
           </p>
-          <p className={`mt-3 text-sm font-semibold ${readiness.ready ? "text-emerald-800" : "text-amber-900"}`}>
-            {readiness.ready ? "發布條件已完成" : `還有 ${readiness.blockers.length} 項需要完成`}
+          <p className={`mt-3 text-sm font-semibold ${allReady ? "text-emerald-800" : "text-amber-900"}`}>
+            {allReady ? "發布條件已完成" : `還有 ${readiness.blockers.length + (projectMissing ? 1 : 0)} 項需要完成`}
           </p>
           <ul className="mt-3 grid gap-2">
+            {projectMissing ? (
+              <li data-testid="live-project-requirement" className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/80 px-3 py-2 text-sm">
+                <span className="font-medium text-amber-950">待完成 · 選擇所屬專案</span>
+                <button type="button" onClick={onFixProject} className="min-h-9 rounded-md border border-amber-300 bg-white px-3 font-semibold text-amber-900">選擇專案</button>
+              </li>
+            ) : null}
             {readiness.requirements.map((requirement) => {
               const copy = readinessCopy[requirement.code];
               return (
@@ -728,6 +781,8 @@ function liveFormError(error?: string, invalidFieldLabel?: string) {
   const messages: Record<string, string> = {
     invalid_reference: "直播關聯資料無效，請重新選擇目前商店的影片、表單、模板、腳本與商品。",
     invalid_policy: "用量或聯盟來源規則無效，請確認模式、推廣碼與數值範圍。",
+    project_required: "請先選擇這場直播的所屬專案；內容沒有發布，草稿已保留。",
+    form_project_mismatch: "這張報名表屬於另一個專案，和直播的專案不同；內容沒有發布，草稿已保留。請改選同一個專案的報名表，或直接新增一張。",
     payment_method_required: "啟用成員／推廣頁的影片額度前，必須先由付款服務驗證付款方式；目前不會自動扣款。",
     draft_conflict: "這份直播草稿已有較新的版本；系統沒有覆蓋它。請確認目前載入內容後再繼續。",
     fixed_sessions_manual_start: "指定場次的直播會在每個場次時間自動播放，不需要手動開始直播；請保留「已排程」狀態。",
@@ -1598,6 +1653,10 @@ function useLiveResourceDrawers(input: {
   templates: LiveTemplateOption[];
   csrfToken: string;
   projectId?: string | null;
+  liveId?: string;
+  /** The vendor has projects to pick from; false means forms stay unbound as before. */
+  hasProjects: boolean;
+  projectArchived: boolean;
   liveTitle: string;
   submitBusy: boolean;
   selectedVideoId: string;
@@ -1690,7 +1749,8 @@ function useLiveResourceDrawers(input: {
   function open(next: LiveResourceDrawer) {
     if (studioSubmitting()) return;
     setAnnouncement("");
-    setDrawer(next);
+    // A new form joins the live's project: the one it was opened with, or the one picked in the studio just now.
+    setDrawer(next.kind === "form" ? { kind: "form", projectId: input.projectId || pickedLiveProjectId(formRef.current) } : next);
   }
 
   function addVideoOption(option: LiveQuickVideoOption) {
@@ -1856,7 +1916,7 @@ function useLiveResourceDrawers(input: {
     );
   } else if (drawer?.kind === "form") {
     drawerElement = (
-      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={input.projectId} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
+      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={drawer.projectId} liveId={input.liveId} hasProjects={input.hasProjects} projectArchived={input.projectArchived} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
     );
   } else if (drawer?.kind === "template") {
     drawerElement = (
@@ -2003,6 +2063,10 @@ type LiveStepperFormProps = {
   initialValues?: LiveStudioDraftPayload;
   liveId?: string;
   projectId?: string | null;
+  /** Projects offered by the 所屬專案 field when no project is in scope. */
+  projectChoices?: Array<{ id: string; name: string }>;
+  /** The edited live's own project is archived: new forms cannot join it. */
+  projectArchived?: boolean;
   currentStatus?: string;
   timeZone: string;
   /** Stored 指定場次 of an existing Live, with their registration counts. */
@@ -2027,7 +2091,7 @@ export function LiveStudioStepperForm({
   initialDraft,
   initialValues: suppliedInitialValues,
   liveId = "",
-  projectId,
+  projectId, projectChoices, projectArchived = false,
   currentStatus = "draft",
   timeZone,
   fixedSessionSummaries = [], followupTrio,
@@ -2080,12 +2144,12 @@ export function LiveStudioStepperForm({
   useReportedDraft(draft.draftId, draft.revision, onDraftSaved);
   const unsaved = unsavedDraftStatuses.has(draft.status);
   useRevealTakenSlug(formRef, error === "slug_taken" || Boolean(draft.slugTaken));
-  const submitFlush = useSubmitFlushGuard();
+  const submitFlush = useSubmitFlushGuard(); const livePick = useLiveProjectPick({ liveId, projectId, projectChoices });
   const resources = useLiveResourceDrawers({
     formRef,
     videos, products, forms, templates,
     csrfToken,
-    projectId,
+    projectId, liveId, hasProjects: livePick.hasProjects, projectArchived,
     liveTitle: previewTitle,
     submitBusy: submitFlush.busy, selectedVideoId, selectedProductIds,
     scheduleSave: draft.scheduleSave,
@@ -2180,7 +2244,7 @@ export function LiveStudioStepperForm({
       className="grid gap-5"
       onChange={(event) => {
         const target = event?.target as EventTarget as HTMLInputElement | HTMLSelectElement | undefined;
-        if (target?.name === "streamMode") setStreamMode(target.value === "live" ? "live" : "vod");
+        if (target?.name === "streamMode") setStreamMode(target.value === "live" ? "live" : "vod"); if (target?.name === "projectId") livePick.onChange(target.value);
         draft.scheduleSave();
       }}
       onInvalid={(event) => handleLiveFormInvalid(event, invalidFocusPendingRef, setActiveStepKey, setValidationMessage)}
@@ -2188,7 +2252,7 @@ export function LiveStudioStepperForm({
     >
       <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
       <LiveFormPendingLock formRef={formRef} />
-      {!liveId && projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
+      <LiveProjectField liveId={liveId} projectId={projectId} choices={projectChoices} />
       {liveId ? <input type="hidden" name="id" value={liveId} /> : null}
       <input type="hidden" name="liveDraftId" value={draft.draftId} readOnly />
       <input type="hidden" name="liveDraftRevision" value={draft.revision ?? ""} readOnly />
@@ -2299,7 +2363,7 @@ export function LiveStudioStepperForm({
           })}
 
           <StepPanel active={onPublishStep} step="publish">
-            <LiveReviewPanel preview={preview} readiness={publishReadiness} evergreenReadiness={evergreen.readiness} onFix={fixReadinessRequirement} onFixEvergreen={(code) => fixRequirement("content", evergreenRequirementCopy[code].focus)} projectId={projectId} />
+            <LiveReviewPanel preview={preview} readiness={publishReadiness} evergreenReadiness={evergreen.readiness} onFix={fixReadinessRequirement} onFixEvergreen={(code) => fixRequirement("content", evergreenRequirementCopy[code].focus)} projectId={projectId} projectMissing={livePick.missing} onFixProject={() => formRef.current?.querySelector<HTMLSelectElement>("#live-project-field")?.focus()} />
           </StepPanel>
 
           <div className="flex flex-wrap justify-between gap-3">
@@ -2316,7 +2380,7 @@ export function LiveStudioStepperForm({
                 savingBeforeSubmit={submitFlush.busy}
                 currentStatus={currentStatus}
                 liveId={liveId}
-                publishReady={publishReadiness.ready}
+                publishReady={publishReadiness.ready && !livePick.missing}
                 replayEnabled={replayEnabled}
                 statusAction={statusAction}
               />

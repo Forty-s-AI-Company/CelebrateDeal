@@ -158,6 +158,12 @@ async function main() {
     },
   });
 
+  // New registration forms and lives must belong to a project, so the demo merchant has a
+  // published one (synthetic). No workspace preference is saved, so the seeded unattached demo data stays visible.
+  await prisma.salesProject.create({
+    data: { vendorId: vendor.id, name: "示範專案", slug: "demo-project", mode: "live_course", primaryFlow: "live", status: "published", publishedAt: new Date() },
+  });
+
   await prisma.vendorSubscription.create({
     data: {
       vendorId: vendor.id,

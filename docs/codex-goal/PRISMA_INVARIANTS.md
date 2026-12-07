@@ -1183,6 +1183,20 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。
 
 
+## 2026-12-08 圖片上傳（R2 預簽網址）安全強化（A7-01，SEC-07；無 migration）
+
+`/api/media/images/presign` → 瀏覽器 PUT → `/api/media/images/complete`。不新增 model、欄位或 migration；`ImageAsset.status` 是字串（沒有 CHECK），本次多了三個值。
+
+- 物件 key：預簽只會簽 `uploads/<uuid>.<ext>`；公開網址（`publicUrl`）指向同一個 UUID 的 `images/<uuid>.<ext>`，只由 complete 以伺服器端 CopyObject 寫入（`publishImageObject`），從不預簽。所以預簽網址在 10 分鐘內被重放，只會寫到 `uploads/`，不會覆寫已確認、已被引用的圖片。`publishedKeyForUploadKey` 只接受 `createImageObjectKeys` 產生的格式（UUID＋允許的副檔名），其他一律 null。
+- 預簽同時簽入 `Content-Length` 與 `Content-Type`（`signableHeaders`；SDK 預設不簽 Content-Type），大小或型別不同的 PUT 會被 R2 以簽章不符拒絕。仍不簽 checksum（#739）。瀏覽器只送 Content-Type（CORS 允許的唯一 header），Content-Length 由瀏覽器依檔案自動帶入。
+- `ImageAsset.status`：`pending`（已預簽，`objectKey` 是 `uploads/` key）→ `verifying`（一次 complete 以 `updateMany where { id, vendorId, status: "pending" }` 取得，其他同時進來的 complete 得到 409）→ `ready`（上傳與公開副本都以 HEAD 比對大小與型別後，`updateMany where { id, vendorId, status: "verifying" }` 寫入 `status: "ready", objectKey: <images/ key>`）。比對不符改 `rejected` 並刪除物件；R2 或資料庫錯誤時把 `verifying` 還回 `pending`（伺服器端 R2 呼叫有連線 5 秒、請求 20 秒逾時、最多 2 次嘗試，卡住時一定會拋錯走到這一步）。對本商家已 `ready` 的資產再次 complete 回 200（冪等，不碰 R2、不寫 DB）。超過 2 小時仍未完成的 `pending`／`verifying` 被清理成 `expired`。只有 `ready` 能被引用（`resolveReadyImageAsset`），不變。
+- complete 只接受建立 30 分鐘內、key 在 `uploads/` 的 `pending` 資產（舊格式 `images/` key 的 pending 資產回 `IMAGE_UPLOAD_EXPIRED`，請使用者重傳）。所有物件 key 都來自以 `vendorId` 查到的資料列，不來自請求。
+- 清理（不新增排程）：complete 成功後刪 `uploads/` key；比對不符時刪上傳與公開副本；預簽回應後以 `after()` 清理**同一個 vendor** 最多 5 筆超過 2 小時的未完成資產（先以 `updateMany` 依 vendor、id、狀態、時間 claim 成 `expired`，成功才刪物件；舊格式 `images/` key 的資產只標 `expired`、不刪物件）。刪除失敗只記錄。**建議 owner 在 R2 bucket 加 lifecycle rule：`uploads/` 前綴 1 天後刪除**，處理重放的 PUT 與刪除失敗留下的物件。
+- 限流：`AccountRateLimitBucket` 新 scope `image_upload_presign_member`（每位成員 10 分鐘 30 次）與 `image_upload_presign_vendor`（每個商家 1 小時 120 次），在讀 body 前計數；超過回 429 `IMAGE_UPLOAD_RATE_LIMITED`（含白話訊息與 Retry-After），計數失敗回 503（fail closed）。
+- 部署：無 migration。部署瞬間已預簽但尚未 complete 的舊資產會收到「上傳已逾時」，重傳即可。R2 金鑰需要物件讀寫權限（Copy／Delete；現行 staging 金鑰為物件讀寫）。
+- 測試：`src/lib/r2-images.signing.test.ts`（真實 SDK 簽章＋獨立的 SigV4 驗算：瀏覽器的 PUT 通過；大小、型別、方法或 key 不同都不通過；URL 沒有 checksum）、`src/lib/r2-images.test.ts`、`src/lib/image-upload-lifecycle.test.ts`、兩個 route 的 `route.test.ts`、`src/app/api/media/images/image-upload-lifecycle.db.test.ts`（PostgreSQL：重放 PUT 不影響已上線圖片、跨商家 complete 404 且不動物件、第 31 次預簽 429、清理只動同一商家的過期資產）。
+- 目前 174 models、178 forward migrations（本次無新增）；既有 SQL／checksum 不變。
+
 ## 2026-12-08 `EmailDelivery.platformRecipientHash`：報名驗證信的每信箱上限（A7-02，SEC-09）
 
 公開報名表任何人都能填任何 Email。原本只有每 IP 每分鐘 10 次與「同表單＋場次＋Email 只寄一封」，沒有跨表單、跨商家的收件者上限，可以拿別人的信箱在很多表單／商家報名，讓平台對同一個信箱大量寄驗證信。既有的 `recipientHash` 綁商家（HMAC 含 `vendorId`），`FormSubmission.email` 也沒有跨商家的一般索引，所以新增一個全平台一致的雜湊欄位與部分索引，不新增資料表。
