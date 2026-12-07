@@ -41,7 +41,6 @@
 | `deleteInteractionScriptAction` | 同上 | C `interaction script:` | `missing_script` |
 | `upsertVideoAction` | `src/app/actions/webinar-resource-actions.ts` | C `video:`（B 的影片、B 的縮圖資產） | `/videos?error=not_found`／`invalid_image_asset` |
 | `archiveVideoAction`、`restoreVideoAction` | 同上 | C `video:` | `/videos?error=not_found` |
-| `upsertFormAction` | 同上 | C `registration form (legacy editor):` | P2025，與不存在的 ID 相同 |
 | `upsertTemplateAction` | 同上 | C `message template:`（帶 B 自己的版本戳記） | `missing_template` |
 | `upsertFormBuilderAction` | `src/app/actions/form-actions.ts` | C `registration form (builder):`（B 的表單與版本戳記、B 的主視覺資產、B 的宣傳影片） | 版本衝突或已不存在／欄位錯誤 |
 | `createAutomationRecipeAction`、`createAutomationRuleAction` | `src/app/actions/automation-actions.ts` | C `automation recipe:`、`automation rule:`（B 的商品） | `?error=invalid_product` |
@@ -125,7 +124,7 @@ Server Action 已全部有 DB 層回歸。下列 route 都已綁定 vendor（見
 
 ## 觀察（不是租戶漏洞）
 
-- `upsertAffiliateAction`、`unblockBlacklistAction`、`upsertFormAction` 遇到別家或不存在的 ID 直接丟出 Prisma P2025（錯誤頁），沒有轉成乾淨的 not-found 回應。兩者結果相同，不洩漏存在與否（本 PR 有測試鎖住）；`unblockBlacklistAction` 也沒有寫稽核紀錄。
+- `upsertAffiliateAction`、`unblockBlacklistAction` 遇到別家或不存在的 ID 直接丟出 Prisma P2025（錯誤頁），沒有轉成乾淨的 not-found 回應。兩者結果相同，不洩漏存在與否（本 PR 有測試鎖住）；`unblockBlacklistAction` 也沒有寫稽核紀錄。
 - `Affiliate.code`、`RegistrationForm.slug`、`Vendor.slug`、`Live.slug` 是全站唯一，用別家已存在的代碼新增會得到 P2002，可以探測代碼是否已被使用，但拿不到任何資料。
 - `grantCommerceEntitlementAction`、`transitionServiceFulfillmentAction`、`completeShippingFulfillment`：同一商家內「A 訂單號＋同商家另一張訂單的權益／出貨 ID」會先提交狀態變更，事後才以訂單號不符回 `fulfillment_conflict`。只影響同一商家內的畫面一致性，不跨租戶。
 - `reserveConsultationBooking` 從 `"use server"` 檔 export，會成為可呼叫的 Server Action；參數需要 database 物件，瀏覽器無法序列化，實際無法利用，但建議移到 lib。

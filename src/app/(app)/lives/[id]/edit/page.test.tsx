@@ -168,8 +168,9 @@ describe("EditLivePage unified Live Studio", () => {
     }), undefined);
   });
 
-  it("hands the project scope to the studio so a form created in its drawer stays listed", async () => {
+  it("lists the scoped project's forms and hands the studio the live's own project so a form created in its drawer stays listed", async () => {
     mocks.getSalesProjectScope.mockResolvedValue({ projectId: "project-1" });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-1" });
     renderToStaticMarkup(await EditLivePage({
       params: Promise.resolve({ id: "live-1" }),
       searchParams: Promise.resolve({}),
@@ -179,6 +180,41 @@ describe("EditLivePage unified Live Studio", () => {
       where: { vendorId: "vendor-1", isActive: true, projectId: "project-1" },
     }));
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: "project-1" }), undefined);
+  });
+
+  it("gives the studio the live's own project, not the workspace scope, in the all-projects overview", async () => {
+    mocks.getSalesProjectScope.mockResolvedValue({ projectId: null, isAggregate: true });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live" });
+    renderToStaticMarkup(await EditLivePage({
+      params: Promise.resolve({ id: "live-1" }),
+      searchParams: Promise.resolve({}),
+    }));
+
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: "project-of-live" }), undefined);
+    expect((mocks.liveStepperForm.mock.calls as unknown[][])[0]![0]).not.toHaveProperty("projectChoices");
+  });
+
+  it("keeps a different workspace project out of the way: the live's project wins", async () => {
+    mocks.getSalesProjectScope.mockResolvedValue({ projectId: "project-scope" });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live" });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project-of-live" }), undefined);
+  });
+
+  it("passes no project for a legacy live that has none", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: null });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: null }), undefined);
+  });
+
+  it("tells the studio when the live's own project is archived", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live", salesProject: { status: "archived" } });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project-of-live", projectArchived: true }), undefined);
+    mocks.liveStepperForm.mockClear();
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live", salesProject: { status: "published" } });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectArchived: false }), undefined);
   });
 
   it("formats the same UTC instant using another merchant timezone", async () => {

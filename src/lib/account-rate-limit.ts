@@ -50,6 +50,11 @@ export const ACCOUNT_RATE_LIMITS = {
   // WO-D1: registrant, customer and order CSV downloads per account, shared
   // across the three exports (src/lib/personal-data-export.ts).
   personal_data_export: { limit: 5, windowMs: 60_000 },
+  // A7-01 (SEC-07): image upload presigns per member and per vendor
+  // (src/lib/image-upload-lifecycle.ts). Generous for building a page with
+  // many pictures, but bounds unconfirmed uploads and storage cost.
+  image_upload_presign_member: { limit: 30, windowMs: 10 * 60_000 },
+  image_upload_presign_vendor: { limit: 120, windowMs: 60 * 60_000 },
   // Not account limits: the Cloudflare Stream ready fallback
   // (src/lib/cloudflare-stream-ready-sync.ts) reuses this table as a
   // cross-instance throttle on its outbound `GET /stream/{uid}` calls, keyed
