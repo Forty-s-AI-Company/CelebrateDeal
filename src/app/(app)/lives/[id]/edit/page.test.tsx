@@ -5,7 +5,6 @@ const mocks = vi.hoisted(() => ({
   requireVendorManager: vi.fn(),
   requireVendorManagerContext: vi.fn(),
   getSalesProjectScope: vi.fn(),
-  listSelectableSalesProjects: vi.fn(),
   getCsrfToken: vi.fn(),
   liveFindFirst: vi.fn(),
   videoFindMany: vi.fn(),
@@ -27,7 +26,7 @@ vi.mock("@/lib/auth", () => ({
   requireVendorManager: mocks.requireVendorManager,
   requireVendorManagerContext: mocks.requireVendorManagerContext,
 }));
-vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSalesProjectScope, listSelectableSalesProjects: mocks.listSelectableSalesProjects }));
+vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSalesProjectScope }));
 vi.mock("@/lib/csrf", () => ({ getCsrfToken: mocks.getCsrfToken }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -103,7 +102,6 @@ beforeEach(() => {
     vendor: { id: "vendor-1", timezone: "Asia/Taipei" },
   });
   mocks.getSalesProjectScope.mockResolvedValue({ projectId: null });
-  mocks.listSelectableSalesProjects.mockResolvedValue([]);
   mocks.getCsrfToken.mockResolvedValue("csrf-token");
   mocks.liveFindFirst.mockResolvedValue(live);
   mocks.videoFindMany.mockResolvedValue([]);
@@ -170,8 +168,9 @@ describe("EditLivePage unified Live Studio", () => {
     }), undefined);
   });
 
-  it("hands the project scope to the studio so a form created in its drawer stays listed", async () => {
+  it("lists the scoped project's forms and hands the studio the live's own project so a form created in its drawer stays listed", async () => {
     mocks.getSalesProjectScope.mockResolvedValue({ projectId: "project-1" });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-1" });
     renderToStaticMarkup(await EditLivePage({
       params: Promise.resolve({ id: "live-1" }),
       searchParams: Promise.resolve({}),
@@ -183,15 +182,29 @@ describe("EditLivePage unified Live Studio", () => {
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: "project-1" }), undefined);
   });
 
-  it("offers the vendor's projects to the form drawer when the workspace has no project in scope", async () => {
-    mocks.listSelectableSalesProjects.mockResolvedValue([{ id: "project-9", name: "春季專案" }]);
+  it("gives the studio the live's own project, not the workspace scope, in the all-projects overview", async () => {
+    mocks.getSalesProjectScope.mockResolvedValue({ projectId: null, isAggregate: true });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live" });
     renderToStaticMarkup(await EditLivePage({
       params: Promise.resolve({ id: "live-1" }),
       searchParams: Promise.resolve({}),
     }));
 
-    expect(mocks.listSelectableSalesProjects).toHaveBeenCalledWith("vendor-1");
-    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: null, projectChoices: [{ id: "project-9", name: "春季專案" }] }), undefined);
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: "project-of-live" }), undefined);
+    expect((mocks.liveStepperForm.mock.calls as unknown[][])[0]![0]).not.toHaveProperty("projectChoices");
+  });
+
+  it("keeps a different workspace project out of the way: the live's project wins", async () => {
+    mocks.getSalesProjectScope.mockResolvedValue({ projectId: "project-scope" });
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live" });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project-of-live" }), undefined);
+  });
+
+  it("passes no project for a legacy live that has none", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: null });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: null }), undefined);
   });
 
   it("formats the same UTC instant using another merchant timezone", async () => {

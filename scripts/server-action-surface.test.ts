@@ -228,7 +228,6 @@ const EXPECTED_SURFACE: readonly string[] = [
   "updateVendorBetaFeatureGrantsAction",
   "upsertAffiliateAction",
   "upsertBlacklistAction",
-  "upsertFormAction",
   "upsertFormBuilderAction",
   "upsertInteractionRoleAction",
   "upsertInteractionRoleActionState",

@@ -129,11 +129,11 @@ function RootError({ message, detail }: { message: string; detail?: string }) {
   );
 }
 
-function DrawerActions({ formId, pending, submitLabel, pendingLabel, onCancel }: { formId: string; pending: boolean; submitLabel: string; pendingLabel: string; onCancel: () => void }) {
+function DrawerActions({ formId, pending, submitLabel, pendingLabel, onCancel, blocked = false }: { formId: string; pending: boolean; submitLabel: string; pendingLabel: string; onCancel: () => void; blocked?: boolean }) {
   return (
     <div className="flex flex-wrap justify-end gap-2">
       <button type="button" onClick={onCancel} disabled={pending} className={secondaryButtonClass}>取消</button>
-      <button type="submit" form={formId} disabled={pending} aria-disabled={pending} className={primaryButtonClass}>
+      <button type="submit" form={formId} disabled={pending || blocked} aria-disabled={pending || blocked} className={primaryButtonClass}>
         {pending ? pendingLabel : submitLabel}
       </button>
     </div>
@@ -149,7 +149,7 @@ function DrawerActions({ formId, pending, submitLabel, pendingLabel, onCancel }:
 export function RegistrationFormQuickCreateDrawer({
   csrfToken,
   projectId,
-  projectChoices = [],
+  liveId,
   defaultTitle,
   onClose,
   onCreated,
@@ -157,8 +157,8 @@ export function RegistrationFormQuickCreateDrawer({
 }: {
   csrfToken: string;
   projectId?: string | null;
-  /** Projects the merchant may pick when no project is in scope (all-projects overview or an older account). */
-  projectChoices?: Array<{ id: string; name: string }>;
+  /** The live being edited; its own project (read again on the server) decides where the form goes. */
+  liveId?: string;
   defaultTitle: string;
   onClose: () => void;
   onCreated: (option: LiveQuickFormOption) => void;
@@ -174,6 +174,7 @@ export function RegistrationFormQuickCreateDrawer({
   const [errorVersion, setErrorVersion] = useState(0);
   useFocusFirstError(formRef, errorVersion, pending);
   const trimmedTitle = defaultTitle.trim();
+  const noProjectYet = !projectId && !liveId;
 
   function fail(nextMessage: string, nextErrors: FieldErrors<LiveQuickFormField>) {
     setMessage(nextMessage);
@@ -218,29 +219,22 @@ export function RegistrationFormQuickCreateDrawer({
       busy={pending}
       onClose={onClose}
       initialFocusRef={nameRef}
-      footer={<DrawerActions formId={formId} pending={pending} submitLabel="建立並選取" pendingLabel="建立中…" onCancel={onClose} />}
+      footer={<DrawerActions formId={formId} pending={pending} submitLabel="建立並選取" pendingLabel="建立中…" onCancel={onClose} blocked={noProjectYet} />}
     >
       <form id={formId} ref={formRef} noValidate onSubmit={submit} aria-busy={pending} className="grid gap-4">
         <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
         {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
+        {liveId ? <input type="hidden" name="liveId" value={liveId} /> : null}
         <RootError message={message} detail={errors.root} />
-        {!projectId ? (
-          projectChoices.length > 0 ? (
-            <div className="grid gap-1.5">
-              <label htmlFor={`${formId}-project`} className="text-sm font-medium text-slate-700">所屬專案</label>
-              <select id={`${formId}-project`} name="projectId" required defaultValue={projectChoices[0]?.id} disabled={pending} className={inputClass}>
-                {projectChoices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-              </select>
-              <span className="text-xs text-slate-600">專案發布後，這張報名表的報名頁才會公開。</span>
-            </div>
-          ) : (
-            <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
-              報名表要掛在專案底下，專案發布後報名頁才會公開。你目前還沒有可用的專案，請先建立專案再回來新增報名表。
-            </p>
-          )
-        ) : (
-          <p className="text-xs text-slate-600">這張報名表會屬於目前的專案；專案發布後報名頁才會公開。</p>
-        )}
+        {projectId ? <p className="text-xs text-slate-600">這張報名表會放進這場直播的專案；專案發布後報名頁才會公開。</p> : null}
+        {!projectId && liveId ? (
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">這場直播還沒放進專案，報名頁會在建立後立即公開。</p>
+        ) : null}
+        {noProjectYet ? (
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+            報名表會放進這場直播的專案，專案發布後報名頁才會公開。請先在上方選好這場直播的「所屬專案」，再回來建立報名表。
+          </p>
+        ) : null}
         <DrawerTextField
           label="表單名稱"
           name="name"

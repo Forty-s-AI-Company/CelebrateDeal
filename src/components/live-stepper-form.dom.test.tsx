@@ -46,12 +46,14 @@ const resources = {
   streamMembers: [],
   streamPages: [],
   csrfToken: "test-fixture-csrf-token",
+  projectId: "project-1",
   timeZone: "Asia/Taipei",
 };
 
 /** The staging state from 2026-10-29: every select, checkbox, slug and replay deadline filled. */
 const reportedPayload: LiveStudioDraftPayload = LiveStudioDraftPayloadSchema.parse({
   flowVersion: 3,
+  projectId: "project-1",
   title: "我吃原型食物就好!?",
   slug: "whole-food-live",
   description: "原型食物入門。",
@@ -681,9 +683,11 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     return document.body.querySelector<HTMLElement>('[role="dialog"]');
   }
 
-  function drawerControl<T extends Element = HTMLInputElement>(selector: string) {
-    const element = dialog()?.querySelector<T>(selector);
-    if (!element) throw new Error(`missing drawer ${selector}`);
+  function drawerControl<T extends Element = HTMLInputElement>(selector: string): T;
+  function drawerControl<T extends Element = HTMLInputElement>(selector: string, allowMissing: true): T | null;
+  function drawerControl<T extends Element = HTMLInputElement>(selector: string, allowMissing = false) {
+    const element = dialog()?.querySelector<T>(selector) ?? null;
+    if (!element && !allowMissing) throw new Error(`missing drawer ${selector}`);
     return element;
   }
 
@@ -699,29 +703,62 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     await settle();
   }
 
-  it("asks which project a new registration form belongs to when no project is in scope", async () => {
+  it("asks which project a new live belongs to when no project is in scope, and the form drawer follows that pick", async () => {
     await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} projectId={null} projectChoices={[{ id: "project-a", name: "春季專案" }, { id: "project-b", name: "夏季專案" }]} />); });
-    await act(async () => { button("新增報名表").click(); });
+    const picker = control<HTMLSelectElement>('select[name="projectId"]');
+    expect(picker.required).toBe(true);
+    expect(picker.value).toBe("");
+    expect([...picker.options].map((option) => option.textContent)).toEqual(["請選擇專案", "春季專案", "夏季專案"]);
 
-    const projectSelect = drawerControl<HTMLSelectElement>('select[name="projectId"]');
-    expect(projectSelect.required).toBe(true);
-    expect(projectSelect.value).toBe("project-a");
-    expect(dialog()!.textContent).toContain("專案發布後，這張報名表的報名頁才會公開。");
-    projectSelect.value = "project-b";
+    // Nothing picked yet: the drawer explains why and cannot create anything.
+    await act(async () => { button("新增報名表").click(); });
+    expect(drawerControl('select[name="projectId"]', true)).toBeNull();
+    expect(dialog()!.textContent).toContain("請先在上方選好這場直播的「所屬專案」");
+    expect(document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.disabled).toBe(true);
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[role="dialog"] button')!.click(); });
+    await settle();
+
+    picker.value = "project-b";
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    await act(async () => { button("新增報名表").click(); });
+    // The drawer has no project picker of its own; the form joins the live's project.
+    expect(dialog()!.querySelector('select[name="projectId"]')).toBeNull();
+    expect(dialog()!.textContent).toContain("專案發布後報名頁才會公開");
     await type(drawerControl('[name="name"]'), "夏季報名表");
     await type(drawerControl('[name="headline"]'), "夏季講座");
     mocks.createRegistrationFormQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "form-quick", name: "夏季報名表" } });
     await submitDrawer();
 
-    expect((mocks.createRegistrationFormQuickAction.mock.calls[0]![0] as FormData).get("projectId")).toBe("project-b");
+    const sent = mocks.createRegistrationFormQuickAction.mock.calls[0]![0] as FormData;
+    expect(sent.get("projectId")).toBe("project-b");
+    expect(sent.get("liveId")).toBeNull();
   });
 
-  it("explains that a project is needed when no project is in scope and none exists", async () => {
+  it("tells a merchant with no project at all to create one, with a link", async () => {
     await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} projectId={null} projectChoices={[]} />); });
-    await act(async () => { button("新增報名表").click(); });
+    expect([...control<HTMLSelectElement>('select[name="projectId"]').options].map((option) => option.textContent)).toEqual(["請選擇專案"]);
+    expect(container.querySelector('a[href="/projects/new"]')?.textContent).toBe("建立專案");
+  });
 
-    expect(dialog()!.querySelector('select[name="projectId"]')).toBeNull();
-    expect(dialog()!.textContent).toContain("請先建立專案");
+  it("edits a live inside the live's own project: no studio picker, and the drawer sends the live id", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} liveId="live-1" projectId="project-live" />); });
+    expect(container.querySelector('select[name="projectId"]')).toBeNull();
+    await act(async () => { button("新增報名表").click(); });
+    expect(dialog()!.textContent).toContain("這張報名表會放進這場直播的專案");
+    await type(drawerControl('[name="name"]'), "編輯中表單");
+    await type(drawerControl('[name="headline"]'), "編輯中");
+    mocks.createRegistrationFormQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "form-quick", name: "編輯中表單" } });
+    await submitDrawer();
+    const sent = mocks.createRegistrationFormQuickAction.mock.calls[0]![0] as FormData;
+    expect(sent.get("liveId")).toBe("live-1");
+    expect(sent.get("projectId")).toBe("project-live");
+  });
+
+  it("warns that a legacy live without a project makes the form public at once", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} liveId="live-legacy" projectId={null} />); });
+    await act(async () => { button("新增報名表").click(); });
+    expect(dialog()!.textContent).toContain("這場直播還沒放進專案，報名頁會在建立後立即公開。");
+    expect(document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.disabled).toBe(false);
   });
 
   it("creates a registration form in the drawer without touching the studio form, then selects and saves it", async () => {

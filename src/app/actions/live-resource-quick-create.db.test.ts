@@ -94,6 +94,29 @@ describe("live studio quick create on PostgreSQL", () => {
     expect(await loadPublicRegistrationForm(form.slug)).not.toBeNull();
   });
 
+  it("puts a form made while editing a live into that live's project, whatever project is posted", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const live = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: liveProject.id, title: "Synthetic live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+
+    const result = await createRegistrationFormQuickAction(input({ name: `直播專案表單 ${randomUUID()}`, headline: "x", liveId: live.id, projectId: otherProject.id }));
+
+    expect(result.status).toBe("success");
+    expect(await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).toMatchObject({ projectId: liveProject.id });
+  });
+
+  it("lets a legacy live without a project keep creating an unbound form, but never for another vendor's live", async () => {
+    const legacy = await db.live.create({ data: { vendorId: runtime.vendorId, title: "Legacy live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    expect((await createRegistrationFormQuickAction(input({ name: `舊直播表單 ${randomUUID()}`, headline: "x", liveId: legacy.id }))).status).toBe("success");
+    expect((await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).projectId).toBeNull();
+
+    const otherVendorId = await vendor();
+    const foreignLive = await db.live.create({ data: { vendorId: otherVendorId, title: "Foreign live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    const refused = await createRegistrationFormQuickAction(input({ name: "跨商家直播", headline: "x", liveId: foreignLive.id }));
+    expect(refused).toMatchObject({ status: "error", message: "找不到這場直播，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: { in: [runtime.vendorId, otherVendorId] } } })).toBe(1);
+  });
+
   it("refuses another vendor's project and writes nothing for either vendor", async () => {
     const otherVendorId = await vendor();
     const foreign = await project(otherVendorId);

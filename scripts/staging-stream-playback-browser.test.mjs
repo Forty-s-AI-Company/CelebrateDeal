@@ -8,7 +8,7 @@ import {
   classifyStoredThumbnail, classifyStreamUrl, createReceipt, decodeStreamTokenClaims, finalVerdict,
   formatReceiptLines, receiptLeaks, redactStreamUrl, renewalDelaySeconds, replayDeadline,
   replayDeadlineMinutes, routeCategory, safariCoverage, setStep, skippedStepsFor, taipeiDateTimeLocal,
-  describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
+  chooseFormProject, describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
   formatManualLine, parseManualHours, parseManualMode, parseManualStartsAt, manualLiveSchedule, videoFixtureFor,
   POSTER_FIXTURE, WAITING_LOOP_FIXTURE, MANUAL_STARTS_AT_MIN_LEAD_MINUTES,
   classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass, BLOCKED_ROUTE_KEY_LIMIT,
@@ -1302,5 +1302,26 @@ test("poster PUT diagnosis: without the presigned bytes the page sends the PUT i
   assert.equal(failing.calls.abort, 1);
   assert.equal(receipt.posterUpload.putReplay.outcome, "FETCH_FAILED");
   assert.equal(receipt.posterUpload.putReplay.fetchFailure, "ERR_CONNECTION_RESET");
+  assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
+});
+
+test("the fixture form joins a project: a scoped builder keeps it, the picker prefers the fixed-name project, then the first", () => {
+  assert.deepEqual(chooseFormProject({ scoped: true }), { source: "scope", value: null });
+  const options = [
+    { value: "", text: "請選擇專案", disabled: false },
+    { value: "p-1", text: "其他專案", disabled: false },
+    { value: "p-2", text: FIXTURE.formProjectName, disabled: false },
+  ];
+  assert.deepEqual(chooseFormProject({ options }), { source: "named", value: "p-2" });
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 2) }), { source: "first", value: "p-1" });
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 1) }), { source: "none", value: null });
+  assert.deepEqual(chooseFormProject({ options: [{ value: "p-9", text: "x", disabled: true }] }), { source: "none", value: null });
+});
+
+test("the receipt records where the fixture form's project came from and no longer tracks a scope switch", () => {
+  const receipt = createReceipt({ CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "full" });
+  assert.equal(receipt.fixture.formProjectSource, null);
+  assert.equal("formScopeSwitched" in receipt.fixture, false);
+  assert.equal("formScopeRestored" in receipt.fixture, false);
   assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
 });

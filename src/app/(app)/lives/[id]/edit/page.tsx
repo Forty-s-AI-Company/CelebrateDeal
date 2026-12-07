@@ -21,7 +21,7 @@ import {
   REGISTRATION_CONFIRMATION_EMAIL_TEMPLATE_WHERE,
 } from "@/lib/message-template";
 import { parseRegistrationFormFields } from "@/lib/registration-form-fields";
-import { getSalesProjectScope, listSelectableSalesProjects } from "@/lib/sales-project-scope";
+import { getSalesProjectScope } from "@/lib/sales-project-scope";
 
 // The evergreen settings Server Action re-materializes reminders with `after()`
 // (reminder reconciliation job + notification rules, bounded batches), so this
@@ -490,10 +490,10 @@ export default async function EditLivePage({
         initialDraft={initialDraft}
         initialValues={basePayload}
         liveId={live.id}
-        // The editor lists only this project's forms; a form created in the
-        // studio's drawer is bound to it (re-checked on the server) so it stays listed.
-        projectId={scope.projectId}
-        projectChoices={scope.projectId ? undefined : await listSelectableSalesProjects(vendor.id)}
+        // A form created in the studio's drawer joins this live's own project, never the
+        // workspace scope (the server reads the live's project again). A legacy live
+        // without a project keeps creating unbound forms, with a notice in the drawer.
+        projectId={live.projectId}
         currentStatus={live.status}
         timeZone={vendor.timezone}
         followupTrio={await loadFollowupTrioState(db, vendor)}

@@ -93,7 +93,12 @@ async function resolveFormMedia(
  * are those of the form builder; the caller decides whether to revalidate and
  * redirect. No CSRF or session check happens here.
  */
-export async function saveRegistrationForm(vendorId: string, formData: FormData): Promise<RegistrationFormSaveResult> {
+export async function saveRegistrationForm(
+  vendorId: string,
+  formData: FormData,
+  // Only for a legacy live that predates projects: its form keeps the old unbound behavior.
+  options: { allowUnboundProject?: boolean } = {},
+): Promise<RegistrationFormSaveResult> {
   const parsed = parseRegistrationFormInput(formData);
   if (!parsed.success) {
     return {
@@ -167,21 +172,25 @@ export async function saveRegistrationForm(vendorId: string, formData: FormData)
       // A form without a project would be public the moment it exists, so a new form
       // always needs one; it is then public only after that project is published.
       if (projectValue === null || projectValue === "") {
-        return {
-          ok: false,
-          state: {
-            status: "error",
-            message: "請先選擇報名表所屬的專案，未儲存本次變更。",
-            fieldErrors: { root: "報名表要掛在專案底下，專案發布後報名頁才會公開。若還沒有專案，請先建立專案。" },
-          },
-        };
+        if (!options.allowUnboundProject) {
+          return {
+            ok: false,
+            state: {
+              status: "error",
+              message: "請先選擇報名表所屬的專案，未儲存本次變更。",
+              fieldErrors: { root: "報名表要掛在專案底下，專案發布後報名頁才會公開。若還沒有專案，請先建立專案。" },
+            },
+          };
+        }
+        savedId = (await db.registrationForm.create({ data: { ...data, vendorId } })).id;
+      } else {
+        // Resolve tenant ownership and persist the relation atomically.
+        savedId = await db.$transaction(async (tx) => {
+          const projectId = await resolveSalesProjectBinding(tx, vendorId, projectValue);
+          const created = await tx.registrationForm.create({ data: { ...data, vendorId, projectId } });
+          return created.id;
+        });
       }
-      // Resolve tenant ownership and persist the relation atomically.
-      savedId = await db.$transaction(async (tx) => {
-        const projectId = await resolveSalesProjectBinding(tx, vendorId, projectValue);
-        const created = await tx.registrationForm.create({ data: { ...data, vendorId, projectId } });
-        return created.id;
-      });
     }
   } catch (error) {
     if (error instanceof SalesProjectBindingError) {

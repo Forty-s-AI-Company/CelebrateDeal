@@ -122,10 +122,41 @@ function FullEditorLink({ href }: { href: string }) {
   );
 }
 
+/** The project picked in the studio's own 所屬專案 field (a new live opened without a project scope), or null. */
+function pickedLiveProjectId(form: HTMLFormElement | null) {
+  const control = form?.elements.namedItem("projectId");
+  return control instanceof HTMLSelectElement && control.value ? control.value : null;
+}
+
+/**
+ * Which project a NEW live belongs to: fixed (hidden) when one is in scope, a required
+ * pick otherwise. The live and every form created from its drawer share this project.
+ * An existing live never changes project here.
+ */
+function LiveProjectField({ liveId, projectId, choices = [] }: { liveId: string; projectId?: string | null; choices?: Array<{ id: string; name: string }> }) {
+  if (liveId) return null;
+  if (projectId) return <input type="hidden" name="projectId" value={projectId} />;
+  return (
+    <div className="grid gap-1.5 rounded-lg border border-blue-100 bg-white px-4 py-3">
+      <label htmlFor="live-project-field" className="text-sm font-semibold text-slate-800">所屬專案</label>
+      <select id="live-project-field" name="projectId" required defaultValue="" className="h-11 rounded-md border border-border-control bg-white px-3 text-sm">
+        <option value="">請選擇專案</option>
+        {choices.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <p className="text-xs text-slate-600">
+        {choices.length > 0
+          ? "這場直播和你在這裡新增的報名表會放進同一個專案；專案發布後報名頁才會公開。"
+          : "你目前還沒有可用的專案，請先建立專案才能建立直播。"}
+        {choices.length === 0 ? <> <Link href="/projects/new" className="font-semibold text-primary underline">建立專案</Link></> : null}
+      </p>
+    </div>
+  );
+}
+
 /** Which 「就地建立」 drawer is open; a template drawer remembers the rule group it was opened from. */
 type LiveResourceDrawer =
   | { kind: "video" }
-  | { kind: "form" }
+  | { kind: "form"; projectId?: string | null }
   | { kind: "product" }
   | { kind: "template"; trigger: LiveQuickTemplateTrigger; ruleTrigger?: LiveNotificationRuleTrigger };
 
@@ -1598,7 +1629,7 @@ function useLiveResourceDrawers(input: {
   templates: LiveTemplateOption[];
   csrfToken: string;
   projectId?: string | null;
-  projectChoices?: Array<{ id: string; name: string }>;
+  liveId?: string;
   liveTitle: string;
   submitBusy: boolean;
   selectedVideoId: string;
@@ -1691,7 +1722,8 @@ function useLiveResourceDrawers(input: {
   function open(next: LiveResourceDrawer) {
     if (studioSubmitting()) return;
     setAnnouncement("");
-    setDrawer(next);
+    // A new form joins the live's project: the one it was opened with, or the one picked in the studio just now.
+    setDrawer(next.kind === "form" ? { kind: "form", projectId: input.projectId || pickedLiveProjectId(formRef.current) } : next);
   }
 
   function addVideoOption(option: LiveQuickVideoOption) {
@@ -1857,7 +1889,7 @@ function useLiveResourceDrawers(input: {
     );
   } else if (drawer?.kind === "form") {
     drawerElement = (
-      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={input.projectId} projectChoices={input.projectChoices} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
+      <RegistrationFormQuickCreateDrawer csrfToken={input.csrfToken} projectId={drawer.projectId} liveId={input.liveId} defaultTitle={input.liveTitle} onClose={close} onCreated={formCreated} onInFlightChange={trackInFlight} />
     );
   } else if (drawer?.kind === "template") {
     drawerElement = (
@@ -2088,7 +2120,7 @@ export function LiveStudioStepperForm({
     formRef,
     videos, products, forms, templates,
     csrfToken,
-    projectId, projectChoices,
+    projectId, liveId,
     liveTitle: previewTitle,
     submitBusy: submitFlush.busy, selectedVideoId, selectedProductIds,
     scheduleSave: draft.scheduleSave,
@@ -2191,7 +2223,7 @@ export function LiveStudioStepperForm({
     >
       <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
       <LiveFormPendingLock formRef={formRef} />
-      {!liveId && projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
+      <LiveProjectField liveId={liveId} projectId={projectId} choices={projectChoices} />
       {liveId ? <input type="hidden" name="id" value={liveId} /> : null}
       <input type="hidden" name="liveDraftId" value={draft.draftId} readOnly />
       <input type="hidden" name="liveDraftRevision" value={draft.revision ?? ""} readOnly />

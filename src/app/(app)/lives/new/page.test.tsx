@@ -177,12 +177,12 @@ describe("NewLivePage data minimization", () => {
     expect(html).not.toContain("全部專案總覽");
   });
 
-  it("keeps the live unattached in the aggregate overview and explains it", async () => {
+  it("leaves the project to be picked in the studio in the aggregate overview, without the old unattached notice", async () => {
     mocks.prefFindUnique.mockResolvedValue({ selectedProjectId: null, selectedProject: null });
     const html = renderToStaticMarkup(await NewLivePage({ searchParams: Promise.resolve({}) }));
     expect(mocks.projectFindFirst).not.toHaveBeenCalled();
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: null }), undefined);
-    expect(html).toContain("全部專案總覽");
+    expect(html).not.toContain("不會歸屬任何專案");
   });
 
   it("offers the vendor's own non-archived projects to the form drawer when no project is in scope", async () => {

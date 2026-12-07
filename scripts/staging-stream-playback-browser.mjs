@@ -14,7 +14,7 @@ import {
   POSTER_UPLOAD_STAGE_BY_ROUTE, classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass,
   comparePosterPutBody, comparePosterPutContentType, describePosterPutReplay, describePreflightProbe, describeSignedPutUrl,
   posterPutFulfillHeaders, readPosterPresignRequest,
-  describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
+  chooseFormProject, describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
 } from "./staging-stream-playback-browser-core.mjs";
 
 /**
@@ -581,65 +581,42 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
         return response.status === 200;
       } catch { return false; }
     };
-    const FORM_BUILDER_PROJECT = 'form:has(select[name="promoVideoId"]) input[name="projectId"]';
-    const SWITCHER_BUTTON = '[data-workspace-switcher] button[aria-haspopup="menu"]';
+    const FORM_BUILDER_PROJECT_FIELD = 'form:has(select[name="promoVideoId"]) [name="projectId"]';
     const openFormBuilder = async () => {
       await owner.goto(`${ORIGIN}/forms/new`, { waitUntil: "domcontentloaded", timeout: 30_000 });
       await owner.waitForFunction(elementHydratedInPage, 'select[name="promoVideoId"]', { timeout: HYDRATION_TIMEOUT_MS });
     };
-    /** The sidebar project switcher, as a merchant uses it; `target` null is 全部專案總覽. */
-    const switchProjectScope = async (target) => {
-      await owner.waitForFunction(elementHydratedInPage, SWITCHER_BUTTON, { timeout: HYDRATION_TIMEOUT_MS });
-      const button = owner.locator("[data-workspace-switcher]").filter({ visible: true }).first().locator('button[aria-haspopup="menu"]');
-      await button.click({ timeout: 10_000 });
-      const item = target === null
-        ? owner.getByRole("menuitemradio", { name: /^全部專案總覽/u })
-        : owner.getByRole("menuitemradio", { name: target, exact: true });
-      await item.first().click({ timeout: 10_000 });
-      const wanted = target ?? "全部專案總覽";
-      for (let tries = 0; tries < 60; tries += 1) {
-        if (await button.isEnabled() && ((await button.textContent()) ?? "").trim() === wanted) return true;
-        await wait(250);
-      }
-      return false;
-    };
     await step("FIXTURE_FORM", async () => {
       await ensureOwnerSession();
       if (await formIsPublic()) { receipt.fixture.formReused = true; receipt.fixture.formPublic = true; return; }
+      // A form from an earlier run that exists but is not public sits in an unpublished project:
+      // creating it again would only hit the taken address, so say what to fix instead.
+      await owner.goto(`${ORIGIN}/forms`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      ensure(!(await visible(owner.getByText(FIXTURE.formName, { exact: true }), 5_000)), "FORM_PROJECT_NOT_PUBLISHED");
       await openFormBuilder();
-      // A new form joins the merchant's selected sales project, and a project form is public only
-      // once that project is published (src/lib/public-registration-form.ts). In 全部專案總覽 a new
-      // form stays unattached and is public at once, so create it there and switch back after.
-      let previousScope = null;
-      if (await owner.locator(FORM_BUILDER_PROJECT).count() > 0) {
-        await owner.waitForFunction(elementHydratedInPage, SWITCHER_BUTTON, { timeout: HYDRATION_TIMEOUT_MS });
-        previousScope = ((await owner.locator("[data-workspace-switcher]").filter({ visible: true }).first()
-          .locator('button[aria-haspopup="menu"]').textContent()) ?? "").trim();
-        ensure(previousScope.length > 0 && previousScope !== "全部專案總覽", "PROJECT_SCOPE_UNKNOWN");
-        ensure(await switchProjectScope(null), "SCOPE_SWITCH_FAILED");
-        receipt.fixture.formScopeSwitched = true;
-        await openFormBuilder();
-        ensure(await owner.locator(FORM_BUILDER_PROJECT).count() === 0, "FORM_STILL_PROJECT_BOUND");
-      }
-      try {
-        await owner.locator('input[name="name"]').fill(FIXTURE.formName);
-        await owner.locator('input[name="slug"]').fill(FIXTURE.formSlug);
-        await owner.locator('input[name="headline"]').fill(FIXTURE.formHeadline);
-        ensure(await selectOptionByText(owner.locator('select[name="promoVideoId"]'), VIDEO.videoTitle), "PROMO_VIDEO_OPTION");
-        await owner.getByRole("button", { name: "儲存表單", exact: true }).click({ timeout: 10_000 });
-        await owner.waitForURL((url) => url.pathname === "/forms", { timeout: 30_000 });
-        receipt.sideEffects.formCreates += 1;
-      } finally {
-        if (previousScope) {
-          // Restore the synthetic owner's previous project scope for the other staging runners.
-          receipt.fixture.formScopeRestored = false;
-          await openFormBuilder().catch(() => {});
-          receipt.fixture.formScopeRestored = await switchProjectScope(previousScope).catch(() => false);
-        }
-      }
-      ensure(receipt.fixture.formScopeRestored !== false, "SCOPE_NOT_RESTORED");
+      // A new form always belongs to a project and is public only once that project is published
+      // (src/lib/public-registration-form.ts). With a project selected in the sidebar the builder
+      // is bound to it; in 全部專案總覽 it shows a required 所屬專案 picker, where the fixed-name
+      // project (or else the first one) is chosen. The synthetic owner's project must be published.
+      const picker = owner.locator(`form:has(select[name="promoVideoId"]) select[name="projectId"]`);
+      const scoped = await picker.count() === 0;
+      ensure(scoped ? await owner.locator(FORM_BUILDER_PROJECT_FIELD).count() > 0 : true, "FORM_PROJECT_FIELD_MISSING");
+      const chosen = chooseFormProject({
+        scoped,
+        options: scoped ? [] : await picker.evaluate((element) => [...element.options].map((option) => ({ value: option.value, text: option.textContent ?? "", disabled: option.disabled }))),
+      });
+      ensure(chosen.source !== "none", "NO_PROJECT_FOR_FORM");
+      receipt.fixture.formProjectSource = chosen.source;
+      if (chosen.value) await picker.selectOption(chosen.value);
+      await owner.locator('input[name="name"]').fill(FIXTURE.formName);
+      await owner.locator('input[name="slug"]').fill(FIXTURE.formSlug);
+      await owner.locator('input[name="headline"]').fill(FIXTURE.formHeadline);
+      ensure(await selectOptionByText(owner.locator('select[name="promoVideoId"]'), VIDEO.videoTitle), "PROMO_VIDEO_OPTION");
+      await owner.getByRole("button", { name: "儲存表單", exact: true }).click({ timeout: 10_000 });
+      await owner.waitForURL((url) => url.pathname === "/forms", { timeout: 30_000 });
+      receipt.sideEffects.formCreates += 1;
       receipt.fixture.formPublic = await formIsPublic();
-      ensure(receipt.fixture.formPublic, "FORM_NOT_PUBLIC");
+      ensure(receipt.fixture.formPublic, "FORM_PROJECT_NOT_PUBLISHED");
     });
 
     await step("FIXTURE_TEMPLATE", async () => {

@@ -32,11 +32,29 @@ export const FIXTURE = Object.freeze({
   formName: "Stream Playback QA 報名表 v2",
   formSlug: "wp4-stream-playback-qa-v2",
   formHeadline: "Stream Playback QA 合成報名頁",
+  // A new registration form must belong to a sales project and is public only once that project
+  // is published. The runner prefers a project with this name when the owner has several.
+  formProjectName: "Stream Playback QA 專案",
   templateName: "Stream Playback QA 報名成功信 v1",
   scriptName: "Stream Playback QA 互動腳本 v1",
   liveTitlePrefix: "Stream Playback QA Replay",
   manualLiveTitlePrefix: "Stream Playback QA Manual",
 });
+
+/**
+ * Which project the fixture registration form is created in, from the form builder's project
+ * <select> (blank placeholder first). `scoped` is true when the builder is already bound to the
+ * selected workspace project (no picker). A fixed-name project wins; otherwise the first real
+ * option. Returns { source, value } with source one of "scope" | "named" | "first" | "none".
+ */
+export function chooseFormProject({ scoped = false, options = [], wantedName = FIXTURE.formProjectName } = {}) {
+  if (scoped) return { source: "scope", value: null };
+  const real = options.filter((option) => option && option.value && !option.disabled);
+  const named = real.find((option) => String(option.text ?? "").trim() === wantedName);
+  if (named) return { source: "named", value: named.value };
+  if (real.length > 0) return { source: "first", value: real[0].value };
+  return { source: "none", value: null };
+}
 
 /**
  * Recognisable fixture used only by the manual scenario (full/quick keep FIXTURE above): 59 minutes,
@@ -953,7 +971,7 @@ export function createReceipt(env = {}) {
         : manualMode === "live"
         ? Math.round((manualLiveSchedule(0, manualHours ?? MANUAL_HOURS_DEFAULT).replayUntil.getTime()) / 60_000)
         : replayDeadlineMinutes(scenario, manualHours ?? MANUAL_HOURS_DEFAULT), formPublic: null,
-      formScopeSwitched: false, formScopeRestored: null,
+      formProjectSource: null,
       // Manual only: the waiting-room poster and loop bound to the Live (owner 2026-11-27).
       posterUploaded: false, waitingVideoReused: false, waitingVideoUploaded: false, waitingVideoBound: false,
     },

@@ -4,7 +4,7 @@ import { resolveSalesProjectBinding, SalesProjectBindingError } from "@/lib/sale
 import { LiveStepperForm } from "@/components/live-stepper-form";
 import { PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
-import { ProjectBoundNotice, ProjectUnboundNotice } from "@/components/project-unbound-notice";
+import { ProjectBoundNotice } from "@/components/project-unbound-notice";
 import { listSelectableSalesProjects, resolveBoundProjectName, resolveDefaultProjectCandidate } from "@/lib/sales-project-scope";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
@@ -185,7 +185,6 @@ export default async function NewLivePage({ searchParams }: { searchParams: Prom
     <>
       <PageHeader title="建立直播間" description={`用 ${liveStudioStepSummary()}完成設定；每次變更都會建立可復原、具版本保護的伺服器草稿。`} />
       <ProjectBoundNotice name={projectName} />
-      {!projectId && defaultProject.isAggregate ? <ProjectUnboundNotice resource="直播" /> : null}
       {draft && !initialDraft ? (
         <p role="alert" className="mb-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
           指定的直播草稿已失效、已完成或不屬於目前商店。系統沒有載入任何內容，你可以改選下方仍有效的草稿。

@@ -155,14 +155,22 @@ describe("FormBuilder", () => {
     expect(html).toContain('name="projectId"');
     expect(html).toContain("春季專案");
     expect(html).toContain("專案發布後，這張報名表的報名頁才會公開。");
+    // A blank "請選擇專案" is the selected default, so `required` really makes the merchant choose.
+    expect(html).toMatch(/<select name="projectId" required="" class="[^"]*"><option value="" selected="">請選擇專案<\/option>/u);
+    expect(html).not.toMatch(/<option value="project-a" selected/u);
+    expect(html).not.toMatch(/<button type="submit" disabled=""/u);
 
+    // No project at all: the save button is disabled and there is a link to create one.
     const empty = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={[]} />);
-    expect(empty).not.toContain('<select name="projectId"');
-    expect(empty).toContain("請先建立專案");
+    expect(empty).not.toContain("春季專案");
+    expect(empty).toContain('href="/projects/new"');
+    expect(empty).toContain("請先");
+    expect(empty).toMatch(/<button type="submit" disabled="" aria-disabled="true"/u);
 
     const scoped = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectId="project-a" projectChoices={choices} />);
     expect(scoped).toContain('type="hidden" name="projectId" value="project-a"');
     expect(scoped).not.toContain("所屬專案");
+    expect(scoped).not.toMatch(/<button type="submit" disabled=""/u);
   });
 
   it("explains the public address rules next to the slug input", () => {
