@@ -160,12 +160,13 @@ describe("FormBuilder", () => {
     expect(html).not.toMatch(/<option value="project-a" selected/u);
     expect(html).not.toMatch(/<button type="submit" disabled=""/u);
 
-    // No project at all: the save button is disabled and there is a link to create one.
+    // No project at all: the old behavior stays (no picker, saving allowed) with a notice and a link to create one.
     const empty = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectChoices={[]} />);
     expect(empty).not.toContain("春季專案");
+    expect(empty).not.toContain('name="projectId"');
+    expect(empty).toContain("目前還沒有專案，報名頁會在建立後立即公開");
     expect(empty).toContain('href="/projects/new"');
-    expect(empty).toContain("請先");
-    expect(empty).toMatch(/<button type="submit" disabled="" aria-disabled="true"/u);
+    expect(empty).not.toMatch(/<button type="submit" disabled=""/u);
 
     const scoped = renderToStaticMarkup(<FormBuilder draftScope="vendor-1" projectId="project-a" projectChoices={choices} />);
     expect(scoped).toContain('type="hidden" name="projectId" value="project-a"');

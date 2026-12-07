@@ -207,6 +207,16 @@ describe("EditLivePage unified Live Studio", () => {
     expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ liveId: "live-1", projectId: null }), undefined);
   });
 
+  it("tells the studio when the live's own project is archived", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live", salesProject: { status: "archived" } });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project-of-live", projectArchived: true }), undefined);
+    mocks.liveStepperForm.mockClear();
+    mocks.liveFindFirst.mockResolvedValue({ ...live, projectId: "project-of-live", salesProject: { status: "published" } });
+    renderToStaticMarkup(await EditLivePage({ params: Promise.resolve({ id: "live-1" }), searchParams: Promise.resolve({}) }));
+    expect(mocks.liveStepperForm).toHaveBeenCalledWith(expect.objectContaining({ projectArchived: false }), undefined);
+  });
+
   it("formats the same UTC instant using another merchant timezone", async () => {
     mocks.requireVendorManagerContext.mockResolvedValue({
       auth: { user: { id: "user-1" } },

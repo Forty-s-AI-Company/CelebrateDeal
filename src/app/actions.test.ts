@@ -143,6 +143,7 @@ const mocks = vi.hoisted(() => ({
   teamMembershipFindMany: vi.fn(),
   teamMembershipRelationshipFindMany: vi.fn(),
   projectFindFirst: vi.fn(),
+  projectCount: vi.fn(),
   transaction: vi.fn(),
   refundSettlementMonthKey: vi.fn(),
   assertSettlementInputsUnchanged: vi.fn(),
@@ -351,7 +352,7 @@ vi.mock("@/lib/db", () => ({
       deleteMany: mocks.liveNotificationRuleDeleteMany,
     },
     emailDelivery: { updateMany: mocks.emailDeliveryUpdateMany },
-    salesProject: { findFirst: mocks.projectFindFirst },
+    salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
     product: { findMany: mocks.productFindMany },
     video: {
@@ -842,6 +843,7 @@ beforeEach(() => {
   mocks.liveFindFirst.mockResolvedValue(null);
   mocks.liveFindMany.mockResolvedValue([]);
   mocks.projectFindFirst.mockResolvedValue(null);
+  mocks.projectCount.mockResolvedValue(0);
   mocks.liveStudioDraftUpdateMany.mockResolvedValue({ count: 1 });
   mocks.liveStudioDraftFindFirst.mockResolvedValue({ id: "draft-1" });
   mocks.liveUpdate.mockResolvedValue({ id: "live-1" });
@@ -933,7 +935,7 @@ beforeEach(() => {
       update: mocks.interactionScriptUpdate,
     },
     auditLog: { create: mocks.auditLogCreate },
-    salesProject: { findFirst: mocks.projectFindFirst },
+    salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
     live: { create: mocks.liveCreate, findFirst: mocks.liveFindFirst, findMany: mocks.liveFindMany, update: mocks.liveUpdate, updateMany: mocks.liveUpdateMany },
     messageTemplate: { create: mocks.messageTemplateCreate, update: mocks.messageTemplateUpdate },

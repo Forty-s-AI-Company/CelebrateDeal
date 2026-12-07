@@ -734,10 +734,39 @@ describe("LiveStepperForm 就地建立 drawers", () => {
     expect(sent.get("liveId")).toBeNull();
   });
 
-  it("tells a merchant with no project at all to create one, with a link", async () => {
+  it("keeps the old flow for a merchant with no project at all: no picker, and the drawer form stays unbound", async () => {
     await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} projectId={null} projectChoices={[]} />); });
-    expect([...control<HTMLSelectElement>('select[name="projectId"]').options].map((option) => option.textContent)).toEqual(["請選擇專案"]);
-    expect(container.querySelector('a[href="/projects/new"]')?.textContent).toBe("建立專案");
+    expect(container.querySelector('select[name="projectId"]')).toBeNull();
+    expect(container.querySelector('input[name="projectId"]')).toBeNull();
+    await act(async () => { button("新增報名表").click(); });
+    expect(dialog()!.textContent).toContain("目前還沒有專案，報名頁會在建立後立即公開");
+    expect(document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.disabled).toBe(false);
+    await type(drawerControl('[name="name"]'), "第一張報名表");
+    await type(drawerControl('[name="headline"]'), "第一場講座");
+    mocks.createRegistrationFormQuickAction.mockResolvedValueOnce({ status: "success", option: { id: "form-quick", name: "第一張報名表" } });
+    await submitDrawer();
+    const sent = mocks.createRegistrationFormQuickAction.mock.calls[0]![0] as FormData;
+    expect(sent.get("projectId")).toBeNull();
+  });
+
+  it("lists 選擇所屬專案 on the publish step until a project is picked", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} projectId={null} projectChoices={[{ id: "project-a", name: "春季專案" }]} />); });
+    for (let step = 0; step < 3; step += 1) await act(async () => { button("下一步").click(); });
+    const readiness = () => container.querySelector<HTMLElement>("#live-publish-readiness-title")!.parentElement!;
+    expect(readiness().textContent).toContain("待完成 · 選擇所屬專案");
+    expect(readiness().textContent).not.toContain("發布條件已完成");
+    const picker = control<HTMLSelectElement>('select[name="projectId"]');
+    picker.value = "project-a";
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(readiness().textContent).not.toContain("選擇所屬專案");
+  });
+
+  it("tells the merchant a live in an archived project cannot get a new form", async () => {
+    await act(async () => { root.render(<LiveStepperForm {...resources} forms={[]} templates={[]} liveId="live-1" projectId="project-live" projectArchived />); });
+    await act(async () => { button("新增報名表").click(); });
+    expect(dialog()!.textContent).toContain("這場直播所在的專案已封存，無法再新增報名表");
+    expect(dialog()!.textContent).not.toContain("專案發布後報名頁才會公開");
+    expect(document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.disabled).toBe(true);
   });
 
   it("edits a live inside the live's own project: no studio picker, and the drawer sends the live id", async () => {

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   const db = {
     $transaction: vi.fn(),
-    salesProject: { findFirst: vi.fn() },
+    salesProject: { findFirst: vi.fn(), count: vi.fn() },
     registrationForm: { create: vi.fn(), updateMany: vi.fn() },
     imageAsset: { findFirst: vi.fn() },
     video: { findFirst: vi.fn() },
@@ -37,6 +37,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.db.$transaction.mockImplementation((callback: (tx: typeof mocks.db) => unknown) => callback(mocks.db));
   mocks.db.salesProject.findFirst.mockResolvedValue(null);
+  mocks.db.salesProject.count.mockResolvedValue(1);
   mocks.db.registrationForm.create.mockResolvedValue({ id: "form-created" });
   mocks.db.registrationForm.updateMany.mockResolvedValue({ count: 1 });
   mocks.db.imageAsset.findFirst.mockResolvedValue(null);
@@ -52,10 +53,17 @@ describe("saveRegistrationForm", () => {
     });
   });
 
-  it.each([undefined, ""])("refuses a new form without a project (%j) so it can never be public unpublished", async (projectId) => {
+  it.each([undefined, ""])("refuses a new form without a project (%j) when the vendor has a project to pick", async (projectId) => {
     const result = await saveRegistrationForm("vendor-1", formData(projectId === undefined ? {} : { projectId }));
     expect(result).toMatchObject({ ok: false, state: { status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" } });
     expect(mocks.db.registrationForm.create).not.toHaveBeenCalled();
+    expect(mocks.db.salesProject.count).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", status: { not: "archived" } } });
+  });
+
+  it("creates an unbound form when the vendor has no selectable project at all", async () => {
+    mocks.db.salesProject.count.mockResolvedValue(0);
+    await expect(saveRegistrationForm("vendor-1", formData())).resolves.toMatchObject({ ok: true });
+    expect(mocks.db.registrationForm.create).toHaveBeenCalledWith({ data: expect.not.objectContaining({ projectId: expect.anything() }) });
   });
 
   it("binds a project of the same vendor inside the create transaction", async () => {

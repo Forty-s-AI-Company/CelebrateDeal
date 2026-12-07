@@ -205,6 +205,36 @@ async function requireLiveQuotaPaymentMethod(
   }
 }
 
+/**
+ * Where a live and its registration form must agree: a new live needs a project
+ * once the vendor has one to choose, and a form that already sits in one project
+ * cannot be attached to a live in another. Returns the `?error=` code, or null.
+ */
+async function redirectOnLiveProjectViolation(input: {
+  db: ReturnType<typeof getDb>;
+  vendorId: string;
+  liveId: string | null;
+  submittedProjectId: string | undefined;
+  existingLive: { projectId: string | null } | null;
+  registrationForm: { projectId: string | null } | null;
+  createDraftSuffix: string;
+}) {
+  const isCreate = input.liveId === null;
+  const liveProjectId = isCreate ? input.submittedProjectId : input.existingLive?.projectId;
+  let violation: "project_required" | "form_project_mismatch" | null = null;
+  if (isCreate && !liveProjectId) {
+    // A vendor with no selectable project at all keeps creating unbound lives.
+    const selectable = await input.db.salesProject.count({ where: { vendorId: input.vendorId, status: { not: "archived" } } });
+    if (selectable > 0) violation = "project_required";
+  }
+  const formProjectId = input.registrationForm?.projectId;
+  if (formProjectId && liveProjectId && formProjectId !== liveProjectId) violation = "form_project_mismatch";
+  if (!violation) return;
+  redirect(input.liveId
+    ? `/lives/${encodeURIComponent(input.liveId)}/edit?error=${violation}`
+    : `/lives/new?error=${violation}${input.createDraftSuffix}`);
+}
+
 function hasInvalidLiveReferences(input: {
   liveMissing: boolean;
   productCount: number;
@@ -621,6 +651,7 @@ async function resolveSubmittedLiveReferences(input: {
             scheduledAt: true,
             liveReminderTemplateId: true,
             liveReminderOffsetMinutes: true,
+            projectId: true,
           },
         })
       : Promise.resolve(null),
@@ -630,7 +661,7 @@ async function resolveSubmittedLiveReferences(input: {
     input.videoId ? input.db.video.findFirst({ where: liveReadyVideoWhere(input.vendorId, input.videoId), select: { id: true, durationSec: true } }) : Promise.resolve(null),
     input.formId ? input.db.registrationForm.findFirst({
       where: { id: input.formId, vendorId: input.vendorId, isActive: true },
-      select: { id: true, fields: true },
+      select: { id: true, fields: true, projectId: true },
     }) : Promise.resolve(null),
     input.messageTemplateId ? input.db.messageTemplate.findFirst({
       where: {
@@ -987,6 +1018,7 @@ export async function upsertLiveAction(formData: FormData) {
   if (hasInvalidReference) {
     redirect(invalidReferencePath);
   }
+  await redirectOnLiveProjectViolation({ db, vendorId: vendor.id, liveId: id, submittedProjectId: submittedDraft.projectId, existingLive, registrationForm, createDraftSuffix });
   const requestedStatus = requestedLiveStatus(formData, id, draftClaim.draftId, existingLive?.status ?? null);
   const schedule = submittedLiveSchedule(await resolveSubmittedFixedSessions({
     db,

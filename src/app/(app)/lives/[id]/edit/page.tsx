@@ -237,6 +237,7 @@ export default async function EditLivePage({
         products: { orderBy: [{ sortOrder: "asc" }, { id: "asc" }] },
         notificationRules: { orderBy: [{ trigger: "asc" }, { sortOrder: "asc" }, { id: "asc" }] },
         sessions: { orderBy: [{ startAt: "asc" }, { id: "asc" }], select: { startAt: true, capacity: true, registeredCount: true, status: true } },
+        salesProject: { select: { status: true } },
       },
     }),
     db.video.findMany({
@@ -494,6 +495,7 @@ export default async function EditLivePage({
         // workspace scope (the server reads the live's project again). A legacy live
         // without a project keeps creating unbound forms, with a notice in the drawer.
         projectId={live.projectId}
+        projectArchived={live.salesProject?.status === "archived"}
         currentStatus={live.status}
         timeZone={vendor.timezone}
         followupTrio={await loadFollowupTrioState(db, vendor)}

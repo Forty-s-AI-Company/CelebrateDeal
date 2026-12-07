@@ -33,7 +33,7 @@ export const FIXTURE = Object.freeze({
   formSlug: "wp4-stream-playback-qa-v2",
   formHeadline: "Stream Playback QA 合成報名頁",
   // A new registration form must belong to a sales project and is public only once that project
-  // is published. The runner prefers a project with this name when the owner has several.
+  // is published. In 全部專案總覽 the runner needs a published project with exactly this name.
   formProjectName: "Stream Playback QA 專案",
   templateName: "Stream Playback QA 報名成功信 v1",
   scriptName: "Stream Playback QA 互動腳本 v1",
@@ -44,16 +44,27 @@ export const FIXTURE = Object.freeze({
 /**
  * Which project the fixture registration form is created in, from the form builder's project
  * <select> (blank placeholder first). `scoped` is true when the builder is already bound to the
- * selected workspace project (no picker). A fixed-name project wins; otherwise the first real
- * option. Returns { source, value } with source one of "scope" | "named" | "first" | "none".
+ * selected workspace project (no picker). In the overview only the fixed-name project is accepted:
+ * any other project may be unpublished, so there is deliberately no first-option fallback.
+ * Returns { source, value } with source one of "scope" | "named" | "none".
  */
 export function chooseFormProject({ scoped = false, options = [], wantedName = FIXTURE.formProjectName } = {}) {
   if (scoped) return { source: "scope", value: null };
   const real = options.filter((option) => option && option.value && !option.disabled);
   const named = real.find((option) => String(option.text ?? "").trim() === wantedName);
   if (named) return { source: "named", value: named.value };
-  if (real.length > 0) return { source: "first", value: real[0].value };
   return { source: "none", value: null };
+}
+
+/**
+ * Why the fixture form is not publicly readable, from what the owner can see: a suspended vendor,
+ * a form switched off, or (the form is listed and active) a project that is not published yet.
+ * An anonymous request only ever sees 404, so these three need this separate look at the owner side.
+ */
+export function classifyFormNotPublic({ vendorSuspended = false, listed = false, active = false } = {}) {
+  if (vendorSuspended) return "VENDOR_SUSPENDED";
+  if (!listed) return "FORM_NOT_PUBLIC";
+  return active ? "FORM_PROJECT_NOT_PUBLISHED" : "FORM_INACTIVE";
 }
 
 /**

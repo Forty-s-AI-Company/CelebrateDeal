@@ -121,7 +121,8 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
   }
   // The form joins the live's own project. For an existing live the server reads that
   // project itself and ignores the posted one; only a legacy live without a project
-  // keeps the old unbound behaviour (public as soon as it exists).
+  // keeps the old unbound behaviour (public as soon as it exists). A vendor with no project
+  // at all is allowed unbound by the core itself.
   const liveId = singleProjectId(formData, "liveId");
   let projectId = postedProjectId;
   let allowUnboundProject = false;
@@ -134,11 +135,8 @@ export async function createRegistrationFormQuickAction(formData: FormData): Pro
     projectId = live.projectId ?? "";
     allowUnboundProject = !live.projectId;
   }
-  if (!projectId && !allowUnboundProject) {
-    return quickFormError("請先選擇報名表所屬的專案，未儲存本次變更。", {
-      root: "報名表要掛在專案底下，專案發布後報名頁才會公開。若還沒有專案，請先建立專案。",
-    });
-  }
+  // Without a project and without a legacy live, the core decides: it only accepts an
+  // unbound form when this vendor has no selectable project at all.
 
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt += 1) {
     const data = new FormData();

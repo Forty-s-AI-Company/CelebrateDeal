@@ -74,10 +74,27 @@ describe("live studio quick create on PostgreSQL", () => {
     expect(result).toEqual({ status: "success", option: { id: rows[0]!.id, name } });
   });
 
-  it("refuses to create a form without a project (all-projects overview or older account) and writes nothing", async () => {
+  it("refuses to create a form without a project when the vendor has a project to pick, and writes nothing", async () => {
+    await project(runtime.vendorId);
     const result = await createRegistrationFormQuickAction(input({ name: "無專案報名表", headline: "x" }));
 
     expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("keeps the old unbound form for a vendor that has no project at all", async () => {
+    const result = await createRegistrationFormQuickAction(input({ name: "第一張報名表", headline: "x" }));
+
+    expect(result.status).toBe("success");
+    expect((await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).projectId).toBeNull();
+  });
+
+  it("refuses a form for a live whose project is archived", async () => {
+    const archived = await db.salesProject.create({ data: { vendorId: runtime.vendorId, name: "Archived", slug: randomUUID(), mode: "live_course", primaryFlow: "live", status: "archived" } });
+    const live = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: archived.id, title: "Archived project live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    const result = await createRegistrationFormQuickAction(input({ name: "封存專案表單", headline: "x", liveId: live.id }));
+
+    expect(result.status).toBe("error");
     expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
   });
 

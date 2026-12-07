@@ -172,7 +172,11 @@ export async function saveRegistrationForm(
       // A form without a project would be public the moment it exists, so a new form
       // always needs one; it is then public only after that project is published.
       if (projectValue === null || projectValue === "") {
-        if (!options.allowUnboundProject) {
+        // A vendor with no selectable project at all keeps the old behavior: nothing to attach to.
+        const hasSelectableProject = options.allowUnboundProject
+          ? true
+          : (await db.salesProject.count({ where: { vendorId, status: { not: "archived" } } })) > 0;
+        if (!options.allowUnboundProject && hasSelectableProject) {
           return {
             ok: false,
             state: {

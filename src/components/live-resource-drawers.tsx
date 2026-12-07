@@ -150,6 +150,8 @@ export function RegistrationFormQuickCreateDrawer({
   csrfToken,
   projectId,
   liveId,
+  hasProjects = true,
+  projectArchived = false,
   defaultTitle,
   onClose,
   onCreated,
@@ -159,6 +161,10 @@ export function RegistrationFormQuickCreateDrawer({
   projectId?: string | null;
   /** The live being edited; its own project (read again on the server) decides where the form goes. */
   liveId?: string;
+  /** False when the vendor has no project at all: the form then stays unbound, as before projects existed. */
+  hasProjects?: boolean;
+  /** The live's project is archived, so a form cannot join it. */
+  projectArchived?: boolean;
   defaultTitle: string;
   onClose: () => void;
   onCreated: (option: LiveQuickFormOption) => void;
@@ -174,7 +180,9 @@ export function RegistrationFormQuickCreateDrawer({
   const [errorVersion, setErrorVersion] = useState(0);
   useFocusFirstError(formRef, errorVersion, pending);
   const trimmedTitle = defaultTitle.trim();
-  const noProjectYet = !projectId && !liveId;
+  // Create mode with projects to choose from but none picked yet: pick one in the studio first.
+  const noProjectYet = !projectId && !liveId && hasProjects;
+  const noProjectsAtAll = !projectId && !liveId && !hasProjects;
 
   function fail(nextMessage: string, nextErrors: FieldErrors<LiveQuickFormField>) {
     setMessage(nextMessage);
@@ -219,14 +227,20 @@ export function RegistrationFormQuickCreateDrawer({
       busy={pending}
       onClose={onClose}
       initialFocusRef={nameRef}
-      footer={<DrawerActions formId={formId} pending={pending} submitLabel="建立並選取" pendingLabel="建立中…" onCancel={onClose} blocked={noProjectYet} />}
+      footer={<DrawerActions formId={formId} pending={pending} submitLabel="建立並選取" pendingLabel="建立中…" onCancel={onClose} blocked={noProjectYet || projectArchived} />}
     >
       <form id={formId} ref={formRef} noValidate onSubmit={submit} aria-busy={pending} className="grid gap-4">
         <input type="hidden" name={CSRF_FIELD_NAME} value={csrfToken} />
         {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
         {liveId ? <input type="hidden" name="liveId" value={liveId} /> : null}
         <RootError message={message} detail={errors.root} />
-        {projectId ? <p className="text-xs text-slate-600">這張報名表會放進這場直播的專案；專案發布後報名頁才會公開。</p> : null}
+        {projectId && !projectArchived ? <p className="text-xs text-slate-600">這張報名表會放進這場直播的專案；專案發布後報名頁才會公開。</p> : null}
+        {projectArchived ? (
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">這場直播所在的專案已封存，無法再新增報名表。請先到專案頁恢復專案，或改選已有的報名表。</p>
+        ) : null}
+        {noProjectsAtAll ? (
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">目前還沒有專案，報名頁會在建立後立即公開。</p>
+        ) : null}
         {!projectId && liveId ? (
           <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">這場直播還沒放進專案，報名頁會在建立後立即公開。</p>
         ) : null}

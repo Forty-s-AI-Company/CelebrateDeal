@@ -321,19 +321,13 @@ function FormBuilderPublicSettings({
   );
 }
 
-/** A new form (no id) with no scoped project and nothing to pick cannot be saved. */
-function hasNoProjectToPick(projectId: string | null | undefined, formId: string | undefined, choices: Array<{ id: string }> | undefined) {
-  if (projectId || formId) return false;
-  return !choices || choices.length === 0;
-}
-
-/** New forms always belong to a project and become public only once that project is published. */
+/** A new form joins a project and is public only once that project is published; with no project yet it stays unbound, as before. */
 function ProjectPicker({ projectId, formId, projectChoices, disabled }: { projectId?: string | null; formId?: string; projectChoices: Array<{ id: string; name: string }>; disabled: boolean }) {
   if (projectId || formId) return null;
   if (projectChoices.length === 0) {
     return (
       <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
-        報名表要掛在專案底下，專案發布後報名頁才會公開。你目前還沒有可用的專案，請先<Link href="/projects/new" className="font-semibold text-primary underline">建立專案</Link>再回來新增報名表。
+        目前還沒有專案，報名頁會在建立後立即公開。想先放進專案、等專案發布才公開的話，可以先<Link href="/projects/new" className="font-semibold text-primary underline">建立專案</Link>再回來新增報名表。
       </p>
     );
   }
@@ -476,8 +470,7 @@ export function FormBuilderClient({
     setAnnouncement(`已將「${field.label}」${direction === -1 ? "上移" : "下移"}。`);
   }
 
-  // A new form needs a project; with none to pick, saving would only fail on the server.
-  const saveBlocked = pending || legacyNeedsReset || mediaBlocked || hasNoProjectToPick(projectId, values.id, projectChoices);
+  const saveBlocked = pending || legacyNeedsReset || mediaBlocked;
 
   return (
     <form action={formAction} onSubmit={handleSubmit} aria-busy={pending} className="grid gap-6">

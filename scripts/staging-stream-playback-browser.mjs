@@ -14,7 +14,7 @@ import {
   POSTER_UPLOAD_STAGE_BY_ROUTE, classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass,
   comparePosterPutBody, comparePosterPutContentType, describePosterPutReplay, describePreflightProbe, describeSignedPutUrl,
   posterPutFulfillHeaders, readPosterPresignRequest,
-  chooseFormProject, describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
+  chooseFormProject, classifyFormNotPublic, describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
 } from "./staging-stream-playback-browser-core.mjs";
 
 /**
@@ -589,10 +589,21 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
     await step("FIXTURE_FORM", async () => {
       await ensureOwnerSession();
       if (await formIsPublic()) { receipt.fixture.formReused = true; receipt.fixture.formPublic = true; return; }
-      // A form from an earlier run that exists but is not public sits in an unpublished project:
-      // creating it again would only hit the taken address, so say what to fix instead.
-      await owner.goto(`${ORIGIN}/forms`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-      ensure(!(await visible(owner.getByText(FIXTURE.formName, { exact: true }), 5_000)), "FORM_PROJECT_NOT_PUBLISHED");
+      // A form from an earlier run that exists but is not public is switched off, in an unpublished
+      // project, or the vendor is suspended: creating it again would only hit the taken address,
+      // so say which one it is instead.
+      const diagnose = async () => {
+        await owner.goto(`${ORIGIN}/forms`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        const vendorSuspended = new URL(owner.url()).pathname.startsWith("/vendor-suspended");
+        const row = owner.getByText(FIXTURE.formName, { exact: true }).locator("xpath=ancestor::div[contains(@class,'grid')][1]");
+        const listed = !vendorSuspended && await visible(owner.getByText(FIXTURE.formName, { exact: true }), 5_000);
+        const rowText = listed ? await row.first().innerText({ timeout: 5_000 }).catch(() => "") : "";
+        const active = /啟用/u.test(rowText) && !/停用/u.test(rowText);
+        return classifyFormNotPublic({ vendorSuspended, listed, active });
+      };
+      const existing = await diagnose();
+      // "FORM_NOT_PUBLIC" here only means the form is not listed at all, so it is created below.
+      ensure(existing === "FORM_NOT_PUBLIC", existing);
       await openFormBuilder();
       // A new form always belongs to a project and is public only once that project is published
       // (src/lib/public-registration-form.ts). With a project selected in the sidebar the builder
@@ -600,12 +611,16 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
       // project (or else the first one) is chosen. The synthetic owner's project must be published.
       const picker = owner.locator(`form:has(select[name="promoVideoId"]) select[name="projectId"]`);
       const scoped = await picker.count() === 0;
-      ensure(scoped ? await owner.locator(FORM_BUILDER_PROJECT_FIELD).count() > 0 : true, "FORM_PROJECT_FIELD_MISSING");
+      // No picker and no hidden project field means the merchant has no project at all: the form
+      // would then be public at once and prove nothing about the project, so stop explicitly.
+      ensure(scoped ? await owner.locator(FORM_BUILDER_PROJECT_FIELD).count() > 0 : true, "STREAM_QA_PROJECT_MISSING");
       const chosen = chooseFormProject({
         scoped,
         options: scoped ? [] : await picker.evaluate((element) => [...element.options].map((option) => ({ value: option.value, text: option.textContent ?? "", disabled: option.disabled }))),
       });
-      ensure(chosen.source !== "none", "NO_PROJECT_FOR_FORM");
+      // Overview scope: a published project named exactly 「Stream Playback QA 專案」 must exist;
+      // no other project is picked in its place.
+      ensure(chosen.source !== "none", "STREAM_QA_PROJECT_MISSING");
       receipt.fixture.formProjectSource = chosen.source;
       if (chosen.value) await picker.selectOption(chosen.value);
       await owner.locator('input[name="name"]').fill(FIXTURE.formName);
@@ -616,7 +631,10 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
       await owner.waitForURL((url) => url.pathname === "/forms", { timeout: 30_000 });
       receipt.sideEffects.formCreates += 1;
       receipt.fixture.formPublic = await formIsPublic();
-      ensure(receipt.fixture.formPublic, "FORM_PROJECT_NOT_PUBLISHED");
+      if (!receipt.fixture.formPublic) {
+        const why = await diagnose();
+        ensure(false, why === "FORM_NOT_PUBLIC" ? "FORM_PROJECT_NOT_PUBLISHED" : why);
+      }
     });
 
     await step("FIXTURE_TEMPLATE", async () => {
