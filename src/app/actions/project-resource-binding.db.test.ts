@@ -192,6 +192,17 @@ describe("live project binding PostgreSQL draft atomicity", () => {
     expect((await db.live.findUniqueOrThrow({ where: { id: existing.id } })).formId).toBeNull();
   });
 
+  it("lets an existing live whose form already sits in another project be saved when the form is unchanged", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const oldForm = await db.registrationForm.create({ data: { vendorId: runtime.vendorId, projectId: otherProject.id, name: "Old form", slug: randomUUID(), headline: "Register", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }], submitLabel: "Submit", successMessage: "Saved" } });
+    const existing = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: liveProject.id, formId: oldForm.id, title: "Existing", slug: randomUUID(), scheduledAt: new Date("2026-12-01T12:00:00Z"), status: "draft" } });
+    const draft = await liveDraft(undefined, { formId: oldForm.id, id: existing.id, title: "Only the title changed" }, existing.id);
+    await expect(upsertLiveAction(draft.data)).rejects.toThrow("redirect:");
+    const saved = await db.live.findUniqueOrThrow({ where: { id: existing.id } });
+    expect(saved).toMatchObject({ title: "Only the title changed", formId: oldForm.id, projectId: liveProject.id });
+  });
+
   it("still consumes legacy drafts without a project field", async () => {
     const draft = await liveDraft();
     await expect(upsertLiveAction(draft.data)).rejects.toThrow(/redirect:\/lives\/[^/]+\/preview/u);

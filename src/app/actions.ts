@@ -215,8 +215,8 @@ async function redirectOnLiveProjectViolation(input: {
   vendorId: string;
   liveId: string | null;
   submittedProjectId: string | undefined;
-  existingLive: { projectId: string | null } | null;
-  registrationForm: { projectId: string | null } | null;
+  existingLive: { projectId: string | null; formId: string | null } | null;
+  registrationForm: { id: string; projectId: string | null } | null;
   createDraftSuffix: string;
 }) {
   const isCreate = input.liveId === null;
@@ -227,8 +227,10 @@ async function redirectOnLiveProjectViolation(input: {
     const selectable = await input.db.salesProject.count({ where: { vendorId: input.vendorId, status: { not: "archived" } } });
     if (selectable > 0) violation = "project_required";
   }
+  // Only a new live or a changed form is compared: older data that already disagrees stays editable.
+  const formChanged = isCreate || input.existingLive?.formId !== input.registrationForm?.id;
   const formProjectId = input.registrationForm?.projectId;
-  if (formProjectId && liveProjectId && formProjectId !== liveProjectId) violation = "form_project_mismatch";
+  if (formChanged && formProjectId && liveProjectId && formProjectId !== liveProjectId) violation = "form_project_mismatch";
   if (!violation) return;
   redirect(input.liveId
     ? `/lives/${encodeURIComponent(input.liveId)}/edit?error=${violation}`
@@ -652,6 +654,7 @@ async function resolveSubmittedLiveReferences(input: {
             liveReminderTemplateId: true,
             liveReminderOffsetMinutes: true,
             projectId: true,
+            formId: true,
           },
         })
       : Promise.resolve(null),

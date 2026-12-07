@@ -57,6 +57,16 @@ export function chooseFormProject({ scoped = false, options = [], wantedName = F
 }
 
 /**
+ * When the builder is already bound to the selected workspace project, that project must be the
+ * published 「Stream Playback QA 專案」; any other scope would make the form's visibility depend
+ * on an unrelated project. Returns a failure code, or null when the scope is acceptable.
+ */
+export function checkScopedFormProject({ boundName = null, published = false, wantedName = FIXTURE.formProjectName } = {}) {
+  if (String(boundName ?? "").trim() !== wantedName) return "STREAM_QA_PROJECT_MISSING";
+  return published ? null : "STREAM_QA_PROJECT_NOT_PUBLISHED";
+}
+
+/**
  * Why the fixture form is not publicly readable, from what the owner can see: a suspended vendor,
  * a form switched off, or (the form is listed and active) a project that is not published yet.
  * An anonymous request only ever sees 404, so these three need this separate look at the owner side.

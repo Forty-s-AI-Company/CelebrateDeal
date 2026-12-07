@@ -8,7 +8,7 @@ import {
   classifyStoredThumbnail, classifyStreamUrl, createReceipt, decodeStreamTokenClaims, finalVerdict,
   formatReceiptLines, receiptLeaks, redactStreamUrl, renewalDelaySeconds, replayDeadline,
   replayDeadlineMinutes, routeCategory, safariCoverage, setStep, skippedStepsFor, taipeiDateTimeLocal,
-  chooseFormProject, classifyFormNotPublic, describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
+  checkScopedFormProject, chooseFormProject, classifyFormNotPublic, describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
   formatManualLine, parseManualHours, parseManualMode, parseManualStartsAt, manualLiveSchedule, videoFixtureFor,
   POSTER_FIXTURE, WAITING_LOOP_FIXTURE, MANUAL_STARTS_AT_MIN_LEAD_MINUTES,
   classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass, BLOCKED_ROUTE_KEY_LIMIT,
@@ -1317,6 +1317,15 @@ test("the fixture form joins a project: a scoped builder keeps it, the overview 
   assert.deepEqual(chooseFormProject({ options: options.slice(0, 2) }), { source: "none", value: null });
   assert.deepEqual(chooseFormProject({ options: options.slice(0, 1) }), { source: "none", value: null });
   assert.deepEqual(chooseFormProject({ options: [{ value: "p-9", text: "x", disabled: true }] }), { source: "none", value: null });
+});
+
+test("a scoped builder must be bound to the published Stream QA project, before anything is created", () => {
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: ` ${FIXTURE.formProjectName} `, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: false }), "STREAM_QA_PROJECT_NOT_PUBLISHED");
+  assert.equal(checkScopedFormProject({ boundName: "其他專案", published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject({ boundName: null, published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject(), "STREAM_QA_PROJECT_MISSING");
 });
 
 test("a form that is not public is told apart: suspended vendor, switched off, or project not published", () => {

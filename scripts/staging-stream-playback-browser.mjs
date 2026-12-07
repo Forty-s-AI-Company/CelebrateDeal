@@ -14,7 +14,7 @@ import {
   POSTER_UPLOAD_STAGE_BY_ROUTE, classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass,
   comparePosterPutBody, comparePosterPutContentType, describePosterPutReplay, describePreflightProbe, describeSignedPutUrl,
   posterPutFulfillHeaders, readPosterPresignRequest,
-  chooseFormProject, classifyFormNotPublic, describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
+  checkScopedFormProject, chooseFormProject, classifyFormNotPublic, describeErrorSample, streamRequestOrigin, streamSegmentIdentity, summarizeStreamErrors, tallyStreamRequest, taipeiDateTimeLocal, validUploadUrl, withCorruptedSignature,
 } from "./staging-stream-playback-browser-core.mjs";
 
 /**
@@ -614,6 +614,16 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
       // No picker and no hidden project field means the merchant has no project at all: the form
       // would then be public at once and prove nothing about the project, so stop explicitly.
       ensure(scoped ? await owner.locator(FORM_BUILDER_PROJECT_FIELD).count() > 0 : true, "STREAM_QA_PROJECT_MISSING");
+      if (scoped) {
+        // The selected project must be the published QA project, checked before anything is created.
+        const boundName = await owner.getByText(/^將建立於專案：/u).first().innerText({ timeout: 5_000 }).then((text) => text.replace(/^將建立於專案：/u, "")).catch(() => null);
+        const projectIdValue = await owner.locator(FORM_BUILDER_PROJECT_FIELD).first().inputValue();
+        await owner.goto(`${ORIGIN}/projects/${encodeURIComponent(projectIdValue)}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        const published = await visible(owner.locator("span, div").filter({ hasText: /^已發布$/u }).first(), 5_000);
+        const scopeProblem = checkScopedFormProject({ boundName, published });
+        ensure(scopeProblem === null, scopeProblem ?? "STREAM_QA_PROJECT_MISSING");
+        await openFormBuilder();
+      }
       const chosen = chooseFormProject({
         scoped,
         options: scoped ? [] : await picker.evaluate((element) => [...element.options].map((option) => ({ value: option.value, text: option.textContent ?? "", disabled: option.disabled }))),

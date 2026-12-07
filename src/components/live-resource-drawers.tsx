@@ -236,7 +236,7 @@ export function RegistrationFormQuickCreateDrawer({
         <RootError message={message} detail={errors.root} />
         {projectId && !projectArchived ? <p className="text-xs text-slate-600">這張報名表會放進這場直播的專案；專案發布後報名頁才會公開。</p> : null}
         {projectArchived ? (
-          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">這場直播所在的專案已封存，無法再新增報名表。請先到專案頁恢復專案，或改選已有的報名表。</p>
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">這場直播所在的專案已封存，無法再新增報名表。</p>
         ) : null}
         {noProjectsAtAll ? (
           <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">目前還沒有專案，報名頁會在建立後立即公開。</p>
