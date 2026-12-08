@@ -187,7 +187,7 @@
 - 延遲步驟 worker 計算待寄序列信（`countPendingSequenceEmails`）時不算被延到之後的信，一家商家的積壓不會佔掉所有商家建立新步驟信的額度。
 - **寄送紀錄頁**（`/messages/deliveries`）：未強制時只顯示「今日已寄 X 封」並說明尚未設定每日上限（不顯示預設的 1,000）；強制時顯示「今日已寄 X／上限 Y」、因上限延後與今日因上限未寄出的提醒封數，並逐類說明上面的規則，達 80% 與達上限各有提示。失敗原因由 `describeEmailDeliveryReason`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話與色調：寄送問題紅色、延後藍色、因上限未寄出橘色，退訂、黑名單、被新設定取代、場次取消或改報（`session_cancelled`／`session_changed`）、收件人已購買而停止序列或自動化延遲步驟（`sequence_recipient_purchased`／`automation_recipient_purchased`，後者由 B5 寫入）等正常結果灰色；未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。一個原始碼掃描測試確認寫進 `EmailDelivery.lastErrorCode` 的代碼都有白話說明，另一個掃描 `src/lib` 所有匯出的 `*_SUPERSEDED_CODE` 常數。
 - **開啟強制前**：
-  - 上線後 `EmailDelivery` 變大時，用量計數需要 `(vendorId, status, sentAt)` 索引（目前沒有，交易逾時 15 秒）；要另開 migration 加並登記 `PRISMA_INVARIANTS.md`，不在本次範圍（複審 R-m4）。
+  - ~~用量計數需要 `(vendorId, status, sentAt)` 索引~~：A8-05 已加（`20261209101000_email_delivery_vendor_status_sent_at_idx`，`CONCURRENTLY`）；用量計數只讀當天各狀態的索引範圍加上 `sending`（複審 R-m4 已處理）。
   - 同一序列的後一步可能在前一步被延後時先建立、先寄出，造成順序顛倒；商家長期超過行銷門檻時，延遲步驟 worker 仍會為它建立新步驟信，積壓越堆越多。開啟前要讓 worker 跳過超過行銷門檻的商家（複審 R-m3）。
 - 退信與投訴見下一節（WO-D4）。
 
@@ -638,7 +638,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 `/admin/audit-logs` 只給平台管理員（`requireFinanceAdmin`），並要求 15 分鐘內通過 MFA（`requireRecentMfa`）。讀取模型在 `src/lib/audit-log-search.ts`，顯示端遮蔽在 `src/lib/audit-redaction.ts`，動作白話對照在 `src/lib/audit-action-labels.ts`（未列入的動作顯示原字串）。
 
-- **一定有界**：必須選一個商家或「平台層級紀錄」（`vendorId IS NULL`；`AuditLog.vendor` 是 `onDelete: SetNull`，已刪除商家的紀錄也會出現在這裡），加上台灣時間的日期範圍（預設最近 7 天，最長 90 天）；缺任何一個都不查詢。查詢走 `[vendorId, createdAt]` 索引，以 `(createdAt, id)` 游標分頁，每頁 50 筆。
+- **一定有界**：必須選一個商家或「平台層級紀錄」（`vendorId IS NULL`；`AuditLog.vendor` 是 `onDelete: SetNull`，已刪除商家的紀錄也會出現在這裡），加上台灣時間的日期範圍（預設最近 7 天，最長 90 天）；缺任何一個都不查詢。查詢走 `[vendorId, createdAt, id]` 索引（A8-05，`20261209101100_audit_log_vendor_created_at_id_idx`；索引順序就是分頁順序，不必再排序），以 `(createdAt, id)` 游標分頁，每頁 50 筆；游標條件另加 `createdAt <= 游標時間`，讓索引從游標位置開始讀。「平台層級紀錄」（`vendorId IS NULL`）PostgreSQL 不會把 `IS NULL` 當成等值條件，所以這個範圍仍是讀出日期範圍內的列再取前 51 筆排序（合成資料 7 天 1.2 萬列約 16 ms）；量大時再考慮 `("createdAt","id") WHERE "vendorId" IS NULL` 部分索引。
 - **列表不含敏感值**：只回遮罩後的 IP（IPv4 留前三段、IPv6 留前三組），`actorLabel`／`targetId` 不是單純識別碼時當自由文字遮蔽（Email、手機、市話、身分證字號、長數字、像密碼的長字串），`targetType = Auth`（登入表單輸入的內容）一律顯示「[已遮蔽]」；不讀 `before`／`after`／`userAgent`。
 - **展開詳情**：以同一個商家範圍與日期範圍綁定 id 查詢（他商家或範圍外的 id 回「找不到」）；顯示完整 IP 與 `before`／`after`，但 `before`／`after` 只顯示白名單鍵（id、狀態、時間、金額分、次數、布林等），其他鍵與敏感鍵（email、phone、token、secret、address、LINE user id、ip 開頭等，黑名單優先）一律顯示「[已遮蔽]」，白名單字串再做同樣的自由文字遮蔽；本身是 Email、電話或非一般欄位名的鍵名改成「[鍵名已遮蔽 #n]」，每個物件最多顯示 100 個欄位。
 - **查詢本身也留稽核**：每次查詢寫 `platform_audit_log_searched`（條件與筆數；查單一商家時 `targetType = Vendor`、`targetId` = 商家 id，可用索引反查誰看過某商家；操作者篩選只有單純識別碼會原樣保存，其他值只存第一個字與長度），每次展開寫 `platform_audit_log_detail_viewed`，都在顯示資料前寫入；寫入失敗就不顯示。

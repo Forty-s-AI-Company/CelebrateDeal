@@ -39,6 +39,8 @@ const QuerySchema = z.object({
   vendorId: Identifier,
   liveId: Identifier,
   since: z.string().trim().min(1).max(320).optional(),
+  // A8-05: the previous response's chat.hiddenSince (epoch ms, digits only).
+  hiddenSince: z.string().regex(/^\d{1,13}$/u).transform(Number).optional(),
   include: z.string().max(64).optional(),
 }).strict();
 
@@ -54,7 +56,7 @@ function json(data: unknown, status = 200) {
 function parseQuery(request: Request) {
   if (request.url.length > MAX_QUERY_LENGTH) return null;
   const searchParams = new URL(request.url).searchParams;
-  const allowed = new Set(["vendorId", "liveId", "since", "include"]);
+  const allowed = new Set(["vendorId", "liveId", "since", "hiddenSince", "include"]);
   for (const key of searchParams.keys()) {
     if (!allowed.has(key)) return null;
   }
@@ -65,6 +67,7 @@ function parseQuery(request: Request) {
     vendorId: searchParams.get("vendorId") ?? "",
     liveId: searchParams.get("liveId") ?? "",
     since: searchParams.get("since") ?? undefined,
+    hiddenSince: searchParams.get("hiddenSince") ?? undefined,
     include: searchParams.get("include") ?? undefined,
   });
   if (!parsed.success) return null;
@@ -117,6 +120,7 @@ export async function GET(request: Request) {
             vendorId: query.vendorId,
             liveId: query.liveId,
             since: query.since,
+            hiddenSince: query.hiddenSince,
             admission,
             chatSessionToken: chatSessionTokenFromRequest(request),
             ipAddress: clientIp,
@@ -134,7 +138,7 @@ export async function GET(request: Request) {
     return json({
       cursor: chat?.cursor ?? null,
       nextPollMs: interactionActive ? ACTIVE_POLL_MS : IDLE_POLL_MS,
-      ...(chat ? { chat: { messages: chat.messages, reset: chat.reset, hiddenIds: chat.hiddenIds, viewer: chat.viewer } } : {}),
+      ...(chat ? { chat: { messages: chat.messages, reset: chat.reset, hiddenIds: chat.hiddenIds, hiddenSince: chat.hiddenSince, viewer: chat.viewer } } : {}),
       ...(interactions ? { interactions } : {}),
     });
   } catch (error) {

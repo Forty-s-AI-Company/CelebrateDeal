@@ -101,11 +101,13 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
   // A2-01: the watch pass's same-person check (registrations of one Live by e-mail).
   // A-2 05: the pending-payment reconciler's scan (undecided PayUni payments by createdAt).
   // A7-02: the per-mailbox cap on registration verification e-mails (queued rows only).
+  // A8-05: the viewer poll's hidden chat ids (hidden rows only).
   assert.deepEqual(allowlist.notComparedByPrismaDiff.partialIndexes, [
     "AutomationExecutionLog_delayed_steps_pending_idx",
     "EmailDelivery_platformRecipientHash_createdAt_idx",
     "FormSubmission_live_email_normalized_idx",
     "FormSubmission_verified_email_normalized_idx",
+    "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx",
     "PaymentTransaction_payuni_reconcilable_createdAt_idx",
   ]);
 });

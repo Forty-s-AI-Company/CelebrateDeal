@@ -12,6 +12,7 @@ type Row = {
   status: string;
   isSimulated: boolean;
   createdAt: Date;
+  updatedAt: Date;
 };
 
 type FindManyArgs = {
@@ -49,7 +50,14 @@ vi.mock("@/lib/live-quota-admission", async (original) => ({
   hasActiveLiveViewerSession: mocks.hasActiveLiveViewerSession,
 }));
 
-import { clearLiveChatBlacklistCache, encodeLiveChatCursor, encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, LIVE_UPDATES_HIDDEN_CACHE_TTL_MS } from "@/lib/live-chat";
+import {
+  clearLiveChatBlacklistCache,
+  encodeLiveChatCursor,
+  encodeLiveUpdatesCursor,
+  invalidateLiveHiddenMessageCache,
+  LIVE_UPDATES_HIDDEN_CACHE_TTL_MS,
+  LIVE_UPDATES_HIDDEN_LOOKBACK_MS,
+} from "@/lib/live-chat";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 import { LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
@@ -72,6 +80,7 @@ function row(id: string, overrides: Partial<Row> = {}): Row {
     isSimulated: false,
     createdAt: t0,
     ...overrides,
+    updatedAt: overrides.updatedAt ?? overrides.createdAt ?? t0,
   };
 }
 
@@ -162,6 +171,12 @@ describe("GET /api/live-updates", () => {
     "vendorId=v1&liveId=l1&include=chat,presence",
     "vendorId=v1&liveId=l1&include=",
     "vendorId=v1&liveId=l1&since=not-a-cursor",
+    "vendorId=v1&liveId=l1&hiddenSince=-1",
+    "vendorId=v1&liveId=l1&hiddenSince=1.5",
+    "vendorId=v1&liveId=l1&hiddenSince=12345678901234",
+    "vendorId=v1&liveId=l1&hiddenSince=1e12",
+    "vendorId=v1&liveId=l1&hiddenSince=",
+    "vendorId=v1&liveId=l1&hiddenSince=1&hiddenSince=2",
   ])("rejects the malformed query %s with 400 and no data", async (query) => {
     const response = await GET(request(query));
     expect(response.status).toBe(400);
@@ -448,6 +463,37 @@ describe("GET /api/live-updates", () => {
         vi.useRealTimers();
       }
       expect(hiddenReads()).toBe(2);
+    });
+
+    it("returns a watermark and, when it comes back, only the hides since then (A8-05)", async () => {
+      const now = Date.now();
+      store = [
+        row("hidden-old", { createdAt: longAgo, status: "hidden", updatedAt: new Date(now - 10 * 60_000) }),
+        row("hidden-in-lookback", { createdAt: longAgo, status: "hidden", updatedAt: new Date(now - LIVE_UPDATES_HIDDEN_LOOKBACK_MS + 5_000) }),
+        row("hidden-new", { createdAt: longAgo, status: "hidden", updatedAt: new Date(now) }),
+      ];
+      const full = await (await GET(request("vendorId=v1&liveId=l1&include=chat"))).json();
+      expect(full.chat.hiddenIds.sort()).toEqual(["hidden-in-lookback", "hidden-new", "hidden-old"]);
+      expect(typeof full.chat.hiddenSince).toBe("number");
+      expect(full.chat.hiddenSince).toBeGreaterThanOrEqual(now);
+
+      const incremental = await (await GET(request(`vendorId=v1&liveId=l1&include=chat&hiddenSince=${full.chat.hiddenSince}`))).json();
+      expect(incremental.chat.hiddenIds.sort()).toEqual(["hidden-in-lookback", "hidden-new"]);
+      // The watermark comes from the cached read, not from the request.
+      expect(incremental.chat.hiddenSince).toBe(full.chat.hiddenSince);
+
+      // A watermark from far ahead returns nothing; it never widens what is read.
+      const ahead = await (await GET(request("vendorId=v1&liveId=l1&include=chat&hiddenSince=9999999999999"))).json();
+      expect(ahead.chat.hiddenIds).toEqual([]);
+      expect(mocks.findMessages.mock.calls.filter(([args]) => (args as FindManyArgs).where.status === "hidden")).toHaveLength(1);
+    });
+
+    it("ignores the hidden watermark when chat is not requested", async () => {
+      store = [row("hidden-1", { status: "hidden" })];
+      const response = await GET(request("vendorId=v1&liveId=l1&include=interactions&hiddenSince=1"));
+      expect(response.status).toBe(200);
+      expect((await response.json()).chat).toBeUndefined();
+      expect(mocks.findMessages).not.toHaveBeenCalled();
     });
 
     it("sends at most 500 ids, most recently hidden first", async () => {
