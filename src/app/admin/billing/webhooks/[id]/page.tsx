@@ -355,6 +355,11 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
   );
 }
 
+/** A8-04: the oversold payment belongs to an order that was cancelled before it was paid. */
+function isCancelledOrderPayment(payment: { primaryCommerceOrder: { status: string } | null } | null) {
+  return oversoldOrderReason(payment?.primaryCommerceOrder?.status ?? "") === "order_cancelled";
+}
+
 export default async function AdminBillingWebhookDetailPage({
   params,
   searchParams,
@@ -398,7 +403,7 @@ export default async function AdminBillingWebhookDetailPage({
       },
     })
     : null;
-  const oversoldForCancelledOrder = oversoldOrderReason(oversoldPayment?.primaryCommerceOrder?.status ?? "") === "order_cancelled";
+  const oversoldForCancelledOrder = isCancelledOrderPayment(oversoldPayment);
   // A7 review M-1: an oversold refund returns the remaining amount and both remaining fees.
   const oversoldDefaults = oversoldPayment && event.status === MANUAL_RECONCILIATION_STATUS
     ? (await loadOversoldRefundDefaults(getDb(), [oversoldPayment])).get(oversoldPayment.id)
