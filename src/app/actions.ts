@@ -6,10 +6,8 @@ import { resolveSalesProjectBinding, SalesProjectBindingError } from "@/lib/sale
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
-import {
-  requireVendorFinance,
-  requireVendorManager,
-} from "@/lib/auth";
+import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
+import { evergreenAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
 import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
@@ -347,6 +345,7 @@ async function commitLiveDraft(input: {
   expectedLegacyBinding: { templateId: string | null; offsetMinutes: number } | null;
   /** Validated 指定場次 rows, or null for a Live with one shared start. */
   fixedSessions: ParsedFixedSession[] | null;
+  evergreenAuditActor?: EvergreenAuditActor | null;
 }) {
   const transitionAt = new Date();
   if (input.liveId) {
@@ -486,6 +485,7 @@ async function commitLiveDraft(input: {
         },
       },
     });
+    if (input.evergreenAuditActor) await writeEvergreenCreateAudit(tx, { vendorId: input.vendorId, liveId: live.id, data: input.data, sourceVideoId: live.videoId, actor: input.evergreenAuditActor });
     if (input.fixedSessions) {
       await syncLiveSessions(tx, { vendorId: input.vendorId, liveId: live.id, sessions: input.fixedSessions });
     }
@@ -1133,6 +1133,7 @@ export async function upsertLiveAction(formData: FormData) {
       offsetMinutes: existingLive.liveReminderOffsetMinutes,
     } : null,
     fixedSessions: schedule.fixedSessions,
+    evergreenAuditActor: await evergreenAuditActor(evergreenData.isEvergreen),
   }, invalidReferencePath, slugTakenPath, parsedSubmission.invalidDraftPath);
   if (!committed) redirect(draftClaim.conflictPath);
   // Activation milestone, after the save committed; it never fails the save.

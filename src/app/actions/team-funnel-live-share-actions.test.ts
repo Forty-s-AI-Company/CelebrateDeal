@@ -58,7 +58,7 @@ describe("team Live share server actions", () => {
 
     expect(result).toEqual({
       status: "success",
-      message: "Live 分享連結已建立；請在這次畫面中複製，之後不會再次顯示完整 token。",
+      message: "Live 分享連結已建立；請在這次畫面中複製，之後不會再次顯示完整連結。",
       shareUrl: "/live/summer?share=tls1.synthetic-token",
       pageId: "page-1",
       promoterMembershipId: "membership-b",

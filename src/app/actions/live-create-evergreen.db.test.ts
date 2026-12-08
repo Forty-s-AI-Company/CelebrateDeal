@@ -153,6 +153,27 @@ describe("creating a live with 常青自動場 from the studio", () => {
       .toEqual({ isEvergreen: true, evergreenScheduleMode: "just_in_time", evergreenIntervalMinutes: 15 });
   });
 
+  it("writes the same audit row as the edit-page switch, in the create transaction", async () => {
+    const res = await resources();
+    const draft = await savedDraft(res, evergreenOn("recurring_daily", "30", ["20:00", "10:00"]));
+    await expect(upsertLiveAction(draft.data)).rejects.toThrow(/redirect:\/lives\/[^/]+\/preview/u);
+    const live = await prisma.live.findFirstOrThrow({ where: { vendorId: runtime.vendorId } });
+    const rows = await prisma.auditLog.findMany({ where: { vendorId: runtime.vendorId, action: "evergreen_webinar_settings_updated" } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ actorId: "synthetic-user", actorLabel: "owner", targetType: "Live", targetId: live.id });
+    expect(rows[0].after).toMatchObject({
+      isEvergreen: true, scheduleMode: "recurring_daily", intervalMinutes: 30, dailyTimes: ["10:00", "20:00"],
+      sessionStartAt: null, previewEnabled: false, previewRate: 1, sourceVideoId: res.video.id,
+    });
+  });
+
+  it("writes no evergreen audit row when the switch is off or the create is refused", async () => {
+    const res = await resources();
+    await expectRefused(await savedDraft(res, evergreenOn(), { streamMode: "live" }), "evergreen_vod_required");
+    await expect(upsertLiveAction((await savedDraft(res)).data)).rejects.toThrow(/redirect:\/lives\/[^/]+\/preview/u);
+    expect(await prisma.auditLog.count({ where: { vendorId: runtime.vendorId, action: "evergreen_webinar_settings_updated" } })).toBe(0);
+  });
+
   it("creates an ordinary live when the switch is off", async () => {
     const res = await resources();
     const draft = await savedDraft(res);

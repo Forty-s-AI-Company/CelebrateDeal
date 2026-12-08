@@ -172,10 +172,10 @@ function normalizeCtaEvent({
   const rawCtaUrl = input.ctaUrl?.trim() ?? "";
   const ctaUrl = parseSafeExternalHttpUrl(rawCtaUrl);
   if (!ctaLabel || ctaLabel.length > 120) {
-    return { success: false, error: `${eventLabel}必須有 1～120 字的 CTA 文字。` };
+    return { success: false, error: `${eventLabel}必須有 1～120 字的按鈕文字。` };
   }
   if (!ctaUrl || rawCtaUrl.length > 2_048) {
-    return { success: false, error: `${eventLabel}的 CTA 必須是安全的 HTTP 或 HTTPS 完整網址。` };
+    return { success: false, error: `${eventLabel}的按鈕必須是安全的 HTTP 或 HTTPS 完整網址。` };
   }
   const titleResult = validatedTitle(suppliedTitle, ctaLabel, eventLabel);
   if (!titleResult.success) return titleResult;
@@ -352,7 +352,7 @@ export function interactionEventTypeLabel(eventType: string) {
   if (eventType === "chat_message") return "官方留言";
   if (eventType === "reminder") return "提醒訊息";
   if (eventType === "product_spotlight") return "商品聚焦";
-  if (eventType === "cta_switch") return "CTA 切換";
+  if (eventType === "cta_switch") return "按鈕切換";
   if (eventType === "lucky_draw") return "幸運大抽獎";
   if (eventType === "poll") return "即時投票";
   if (eventType === "flash_voucher") return "空投限時紅包";

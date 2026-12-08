@@ -172,7 +172,7 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain('name="_csrf" value="csrf-affiliate"');
     expect(html).toContain('name="outcomeReference"');
     expect(html).toContain("人工出款 reference");
-    expect(html).toContain("查看 ledger 與 payout 明細");
+    expect(html).toContain("查看帳目與 payout 明細");
     expect(html).toContain("/affiliates/commissions/affiliate-payout-pending");
     expect(html).toContain('name="reason"');
   });
@@ -192,7 +192,7 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain("尚無分潤資料");
     expect(html).toContain("affiliate-transfer-reference");
     expect(html).toContain("synthetic merchant transfer note");
-    expect(html).toContain("查看 ledger 與 payout 明細");
+    expect(html).toContain("查看帳目與 payout 明細");
   });
 
   it("does not render outcome controls for a paid, void, or linked payout", async () => {
