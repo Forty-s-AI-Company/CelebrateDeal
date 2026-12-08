@@ -63,10 +63,6 @@ import { PAYMENT_PAID_CATCHUP_MIN_AGE_MS, runPaymentPaidAutomationCatchup } from
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { consumeStudentPortalAccessToken, createStudentPortalAccessToken } from "@/lib/student-portal-auth";
 
-// Each case pays orders through the real webhook path (a Serializable
-// transaction each); give slow shared runners room instead of the 5 s default.
-vi.setConfig({ testTimeout: 30_000 });
-
 const db = getDb();
 const vendorIds: string[] = [];
 const extraClients: PrismaClient[] = [];

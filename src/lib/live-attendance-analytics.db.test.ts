@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { getDb } from "@/lib/db";
 import { loadLiveAttendanceSummary } from "@/lib/live-attendance-analytics";
 
 // WO-D3 單場報表「出席」區塊的彙總，跑在可拋棄的 PostgreSQL：商家、報名表、直播、
 // 報名、出席與觀看進度都是真的資料列（合成資料）。不呼叫任何外部服務。
-
-vi.setConfig({ testTimeout: 30_000 });
 
 const db = getDb();
 const vendorIds: string[] = [];

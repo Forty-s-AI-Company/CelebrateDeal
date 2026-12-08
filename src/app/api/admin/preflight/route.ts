@@ -4,7 +4,7 @@ import { getCloudflareStreamDiagnostics } from "@/lib/cloudflare-diagnostics";
 import { getStagingDatabaseIdentityReport } from "@/lib/database-identity";
 import { getDb } from "@/lib/db";
 import { getEnvCheckReport } from "@/lib/env";
-import { getRateLimitProviderStatus } from "@/lib/rate-limit";
+import { getRateLimitMemoryFallbackStatus, getRateLimitProviderStatus } from "@/lib/rate-limit";
 import { clientIpTrustConfig } from "@/lib/request-client-ip";
 
 export async function GET(request: Request) {
@@ -36,6 +36,8 @@ export async function GET(request: Request) {
     all_passed: allPassed,
     // Names only: the provider (rateLimit.provider) and the source-IP trust mode.
     rateLimit: getRateLimitProviderStatus(),
+    // Whether THIS instance currently counts in memory because Upstash failed (status and start time only).
+    rateLimitMemoryFallback: getRateLimitMemoryFallbackStatus(),
     clientIpTrust: clientIpTrustConfig().trustMode,
     cloudflare: getCloudflareStreamDiagnostics(),
   });

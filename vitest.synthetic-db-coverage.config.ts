@@ -93,6 +93,7 @@ export default defineConfig({
         resolve,
         test: {
           name: "wp18-main",
+          setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
           exclude: [...testExclude, "src/app/actions.mfa-db.test.ts"],
           env: {
             DATABASE_URL: wp18.databaseUrl,
@@ -106,6 +107,7 @@ export default defineConfig({
         resolve,
         test: {
           name: "wp17-db",
+          setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
           include: ["src/app/actions.mfa-db.test.ts"],
           exclude: testExclude,
           env: {
