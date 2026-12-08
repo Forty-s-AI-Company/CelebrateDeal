@@ -57,6 +57,7 @@ async function sidebarOnboardingTasks(vendor: Awaited<ReturnType<typeof requireV
       Boolean(vendor.supportEmail?.trim()),
       trackingConfiguredFor(vendor.tracking),
       isCardBindingRequired(vendor),
+      vendor.onboardingCompletedAt instanceof Date,
     ));
   } catch (error) {
     captureOperationalError(error, { source: "app-layout", operation: "onboarding-checklist" }, { level: "warning" });

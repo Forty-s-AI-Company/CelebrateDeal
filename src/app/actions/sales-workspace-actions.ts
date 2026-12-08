@@ -9,6 +9,7 @@ import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { parseSalesWorkspaceQuestionnaire, projectOnboardingTasks, recommendSalesWorkspaceMode, SalesProjectCreateSchema, WORKSPACE_ONBOARDING_TASKS, type SalesWorkspaceMode, type SalesWorkspaceQuestionnaire } from "@/lib/sales-workspace";
 import { assertServerActionOrigin, assertServerActionSecurity } from "@/lib/csrf";
 import { ONBOARDING_HOME_PATH } from "@/lib/onboarding-entry";
+import { recordVendorFirstPublishedSafely } from "@/lib/vendor-activation-milestones";
 
 function nextQuestionnaireStep(answers: SalesWorkspaceQuestionnaire) {
   if (!answers.sellingApproach) return 0;
@@ -160,7 +161,9 @@ export async function publishSalesProjectAction(formData: FormData) {
     const missing = readiness.missing.map((item) => item.code).join(",");
     redirect(`/projects/${encodeURIComponent(projectId)}?error=not_ready${missing ? `&missing=${missing}` : ""}`);
   }
-  await db.salesProject.updateMany({ where: { id: projectId, vendorId: vendor.id, status: { not: "archived" } }, data: { status: "published", publishedAt: now } });
+  const published = await db.salesProject.updateMany({ where: { id: projectId, vendorId: vendor.id, status: { not: "archived" } }, data: { status: "published", publishedAt: now } });
+  // Activation milestone, after the publish is written; it never fails the publish.
+  if (published.count === 1) await recordVendorFirstPublishedSafely(db, vendor.id, now);
   revalidatePath("/", "layout");
   revalidatePath(`/projects/${projectId}`);
   redirect(`/projects/${encodeURIComponent(projectId)}?published=1`);

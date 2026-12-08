@@ -18,6 +18,8 @@ export type DashboardOnboardingProps = {
   supportEmailConfigured: boolean;
   trackingConfigured: boolean;
   cardBindingRequired: boolean;
+  /** `Vendor.onboardingCompletedAt` is already set (activation milestone recorded). */
+  onboardingCompletionRecorded: boolean;
 };
 
 /**
@@ -27,7 +29,7 @@ export type DashboardOnboardingProps = {
 async function loadManagerChecklist(props: DashboardOnboardingProps): Promise<OnboardingChecklist | null> {
   if (!isDashboardManagerRole(props.memberRole)) return null;
   try {
-    return await getOnboardingChecklist(props.vendorId, props.userId, props.supportEmailConfigured, props.trackingConfigured, props.cardBindingRequired);
+    return await getOnboardingChecklist(props.vendorId, props.userId, props.supportEmailConfigured, props.trackingConfigured, props.cardBindingRequired, props.onboardingCompletionRecorded);
   } catch (error) {
     captureOperationalError(error, { source: "dashboard", operation: "onboarding-checklist" }, { level: "warning" });
     return null;

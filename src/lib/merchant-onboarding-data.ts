@@ -1,6 +1,9 @@
 import { cache } from "react";
+import { after } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { getDb } from "@/lib/db";
+import { captureOperationalError } from "@/lib/monitoring";
+import { recordVendorOnboardingCompletedSafely } from "@/lib/vendor-activation-milestones";
 import { liveReadyVideoWhere } from "@/lib/live-video-readiness";
 import {
   buildOnboardingChecklist,
@@ -187,13 +190,36 @@ export const getOnboardingChecklist = cache(async (
   supportEmailConfigured: boolean,
   trackingConfigured: boolean,
   cardBindingRequired: boolean,
+  /** `Vendor.onboardingCompletedAt` is already set: skip the milestone write. */
+  onboardingCompletionRecorded: boolean,
 ) => {
   const db = getDb();
-  return loadOnboardingChecklist(db, {
+  const checklist = await loadOnboardingChecklist(db, {
     vendorId,
     supportEmailConfigured,
     trackingConfigured,
     cardBindingRequired,
     selectedProject: await findSelectedOnboardingProject(db, vendorId, userId),
   });
+  if (checklist.complete && !onboardingCompletionRecorded) scheduleOnboardingCompletionRecord(db, vendorId, new Date());
+  return checklist;
 });
+
+/**
+ * Activation milestone: the first render that sees the whole checklist
+ * complete records the time once (`complete` is the same value every view of
+ * the list shows). The write runs after the response through `after()`, so a
+ * read never waits on it and a failure never breaks the page.
+ */
+function scheduleOnboardingCompletionRecord(db: Db, vendorId: string, at: Date) {
+  try {
+    after(() => recordVendorOnboardingCompletedSafely(db, vendorId, at));
+  } catch (error) {
+    // Outside a request scope there is nothing to defer to; skip the metric.
+    try {
+      captureOperationalError(error, { source: "activation_milestone", operation: "schedule_onboarding_completed" }, { level: "warning" });
+    } catch {
+      // Monitoring must never break the page.
+    }
+  }
+}

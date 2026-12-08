@@ -45,6 +45,7 @@ export default async function DashboardPage({ searchParams }: {
     supportEmailConfigured: Boolean(vendor.supportEmail?.trim()),
     trackingConfigured: trackingConfiguredFor(vendor.tracking),
     cardBindingRequired: isCardBindingRequired(vendor),
+    onboardingCompletionRecorded: vendor.onboardingCompletedAt instanceof Date,
   };
   return (
     <>
