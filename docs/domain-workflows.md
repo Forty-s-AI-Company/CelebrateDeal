@@ -484,15 +484,17 @@
 
 訂單已是 `cancelled` 時才到的已驗證付款，以前在訂單轉換丟「Cancelled orders cannot be paid」，整筆回滾、付款通知一直失敗重試（錢已被金流收走）。A8-04 起比照「付款後商品已售完」記帳，售完原因為 `order_cancelled`：
 
-- 判斷在庫存步驟之前（`applyCancelledOrderPaidInventory`，以 `vendorId`＋`primaryPaymentTransactionId` 讀訂單）：訂單是 `cancelled` 就**不重扣庫存**；保留若還持有庫存（`reserved`／`committed`），在同一交易釋放回可售（`releaseReason = order_cancelled`，之後不能被結帳恢復重新取得）；已釋放的保留不動。
-- 其餘與售完相同：交易 `paid`（金額取伺服器紀錄）、`paymentOversold` marker（`cause: order_cancelled`）、`payment.oversold` 訂單事件（訂單維持 `cancelled`）、一筆 `manual:oversold:<交易 id>` 待退款工作（`payload.reconciliation.cause = order_cancelled`）、AuditLog、所有「交易 paid」的下游都跳過、提交後告警一次（訊息 `Paid checkout for a cancelled order`、`status=order_cancelled`、fingerprint `payment-paid-order-cancelled`）。付款事件本身標 `processed`，回呼回 200，不再重試；重送與重複事件只確保工作存在。
+- 只有「這次通知讓交易從未付款變成 `paid`」才走這個分支（交易原本的狀態不是 `paid`）。交易早已 `paid`、訂單之後才被改成 `cancelled` 的重播照既有冪等路徑：同一個 eventId 的重播什麼都不改，不同 eventId 的重播在訂單轉換被拒（「Cancelled orders cannot be paid」）並整筆回滾；兩者都不寫 marker、不開退款工作、不動庫存。
+- 判斷在庫存步驟之前（`applyCancelledOrderPaidInventory`，以 `vendorId`＋`primaryPaymentTransactionId` 讀訂單）：訂單是 `cancelled` 就**不重扣庫存**；保留若還是 `reserved`，在同一交易釋放回可售（`releaseReason = order_cancelled`，之後不能被結帳恢復重新取得：`reacquireReleasedCheckoutInventory` 的允許清單不含它）；已釋放的保留不動。保留若是 `committed`（已交付）**一律拒絕**，丟 `Inventory reservation changed concurrently.`（歸類 `inventory_conflict`、整筆回滾），不會把已交付的件數加回庫存。
+- 其餘與售完相同：交易 `paid`（金額取伺服器紀錄）、`paymentOversold` marker（`cause: order_cancelled`）、`payment.oversold` 訂單事件（訂單維持 `cancelled`）、一筆 `manual:oversold:<交易 id>` 待退款工作（`payload.reconciliation.cause = order_cancelled`）、AuditLog、所有「交易 paid」的下游都跳過、提交後告警一次（訊息 `Paid checkout for a cancelled order`、`operation=paid_after_order_cancelled`、`status=order_cancelled`、fingerprint `payment-paid-order-cancelled`；`operation` 與 fingerprint 都和售完的 `oversold_after_expiry` 分開，監控依任一欄位分組都不會混在一起）。付款事件本身標 `processed`，回呼回 200，不再重試；重送與重複事件只確保工作存在。
 - 退款：`reconcileCommerceOrderRefundForPayment` 對帶 `payment.oversold` 事件的 `cancelled` 訂單也走售完分支（記 `refund.oversold`、不寫 `CommerceOrderRefund`）；全額退款自動結案；手續費政策同售完（不是成立的銷售）。
-- 呈現：同一套售完狀態判斷（`oversold-payment-state.ts` 把 `cancelled` 納入），文字依訂單狀態切換——買家「已收款・訂單已取消」／「已退款（訂單已取消）」，商家「取消後收款待處理」／「取消後收款已退款」，時間軸「訂單已取消後才收到款項（待平台退款）」；A8 詳細頁標題「訂單取消後才收到款項」。商家 `status=oversold` 篩選與 A8／A6 的「超賣待退款」計數也包含這些訂單。
-- 目前系統沒有把訂單改成 `cancelled` 的功能（只有資料修正或日後的功能會產生），這是防禦性處理。`draft` 訂單收到付款仍維持既有失敗路徑。
+- 呈現：同一套售完狀態判斷（`oversold-payment-state.ts` 把 `cancelled` 納入），文字依訂單狀態切換——買家「已收款・訂單已取消」／「已退款（訂單已取消）」，商家「取消後收款待處理」／「取消後收款已退款」，時間軸「訂單已取消後才收到款項（待平台退款）」；A8 詳細頁標題「訂單取消後才收到款項」。三處都依**訂單狀態**判斷（`oversoldOrderReason`；A8 詳細頁讀這筆交易經 vendor 綁定關聯的 `primaryCommerceOrder.status`），不看工作項目的 `cause`，所以同一筆款項在各頁說法一致。商家 `status=oversold` 篩選與 A8／A6 的「超賣待退款」計數也包含這些訂單。
+- 目前系統沒有把訂單改成 `cancelled` 的功能（只有資料修正或日後的功能會產生），這是防禦性處理。`draft` 訂單收到付款仍維持既有失敗路徑（「Order cannot accept this payment transition.」、整筆回滾），有測試鎖住。
+- 尚未處理（後續）：已取消後才收到款項的訂單，折扣碼使用（`confirmDiscountCodeRedemption`／`releaseDiscountCodeRedemption`）與加購抵扣（post-purchase credit）都不會被確認或釋放，因為訂單沒有轉 `paid`、也沒有走過期釋放。日後加入取消功能時，應在取消當下一併釋放保留的庫存、折扣碼使用與加購抵扣。
 
 ### 庫存不可為負（A8-04）
 
-`Product.inventory` 有資料庫限制 `Product_inventory_nonnegative_check`（`inventory >= 0`，欄位 NOT NULL）。所有扣庫存的寫入原本就帶 `inventory >= 數量` 條件，限制不會在正常流程觸發；若觸發（未來的寫入或觸發器），結帳與結帳恢復得到 `InventoryUnavailableError`（結帳回 409「售完」），晚到付款的重扣得到既有的 `inventory_conflict` 失敗（整筆回滾、重試），都不會把含資料列內容的資料庫錯誤往外傳。Migration 把既有負庫存改成 0 並逐筆寫 AuditLog（`product_inventory_negative_reset`，只有前後數值）。
+`Product.inventory` 有資料庫限制 `Product_inventory_nonnegative_check`（`inventory >= 0`，欄位 NOT NULL）。所有扣庫存的寫入原本就帶 `inventory >= 數量` 條件，限制不會在正常流程觸發；若觸發（未來的寫入或觸發器），結帳與結帳恢復得到 `InventoryUnavailableError`（結帳回 409「售完」），晚到付款的重扣得到既有的 `inventory_conflict` 失敗（整筆回滾、重試），都不會把含資料列內容的資料庫錯誤往外傳。Migration 把既有負庫存改成 0 並逐筆寫 AuditLog（`product_inventory_negative_reset`，只有前後數值，以及當下仍被保留佔住的件數 `committedReservationUnits`／`heldReservationUnits`）。這些件數在之後退款或保留釋放時會照原本的保留加回庫存，但它們早已算在被歸零的負值裡；請商家等那些退款處理完再調一次庫存（runbook：`docs/operations/prisma-migration-guards-runbook.md` §9）。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 

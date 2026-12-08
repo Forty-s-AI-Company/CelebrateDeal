@@ -558,8 +558,11 @@ function lockedInventoryChanged() {
  * Returns null when the order is not cancelled (or there is none), so the
  * normal paid transition runs. Otherwise the order will never be fulfilled:
  * stock is never re-acquired, and a reservation that still holds stock
- * (`reserved`, or `committed`) is released back on sale with reason
- * `order_cancelled`, in the caller's transaction. The result is the same
+ * (`reserved`) is released back on sale with reason `order_cancelled`, in the
+ * caller's transaction. A `committed` reservation belongs to a payment that
+ * was already paid and delivered: its stock is never added back, and this
+ * call throws (classified `inventory_conflict`). The caller only reaches this
+ * for the event that moves the payment from unpaid to paid. The result is the same
  * "unavailable" outcome as a sold-out late payment, so the caller records the
  * money and the refund work item the same way. `releaseReason` is the earlier
  * release that let the order lapse, when there was one.
@@ -576,8 +579,11 @@ export async function applyCancelledOrderPaidInventory(
   if (reservation && reservation.vendorId !== transaction.vendorId) {
     throw new Error("Inventory reservation tenant mismatch.");
   }
+  if (reservation?.status === "committed") throw new Error("Inventory reservation changed concurrently.");
   const releaseReason = paidInventoryReleaseReason(reservation?.status === "released" ? reservation.releaseReason : null);
-  if (reservation) await releaseReservation(tx, reservation, "order_cancelled", now);
+  if (reservation?.status === "reserved" && !await releaseReservation(tx, reservation, "order_cancelled", now)) {
+    throw new Error("Inventory reservation changed concurrently.");
+  }
   return { kind: "unavailable", cause: "order_cancelled", releaseReason };
 }
 

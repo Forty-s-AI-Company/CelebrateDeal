@@ -24,7 +24,8 @@ import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webh
  *   query and from raw SQL.
  * - The migration's own SQL (read from the file, run unchanged inside a
  *   transaction that is always rolled back) resets negative rows to 0 and
- *   writes one AuditLog row per product.
+ *   writes one AuditLog row per product, with the units still held by
+ *   committed and reserved reservations.
  * - Concurrent buyers never drive stock below 0.
  * - If the CHECK ever fires on a stock decrement, each path gets its own
  *   handled error (checkout and recovery: sold out; late paid re-acquire: the
@@ -129,7 +130,7 @@ describe("A8-04 Product.inventory CHECK", () => {
     expect(isProductInventoryCheckViolation(new Error(PRODUCT_INVENTORY_NONNEGATIVE_CHECK))).toBe(false);
   });
 
-  it("the migration SQL resets negative stock to 0 with one audit row per product and leaves other rows alone", async () => {
+  it("the migration SQL resets negative stock to 0 with one audit row per product (held units included) and leaves other rows alone", async () => {
     const a = await tenant("fix-a", 4);
     const b = await tenant("fix-b", 0);
     const fixStatements = statements(FIX_MIGRATION);
@@ -145,6 +146,25 @@ describe("A8-04 Product.inventory CHECK", () => {
       await tx.$executeRawUnsafe(`ALTER TABLE "Product" DROP CONSTRAINT "${PRODUCT_INVENTORY_NONNEGATIVE_CHECK}"`);
       const negativeA = await tx.product.create({ data: { vendorId: a.vendor.id, name: "超賣 A", slug: `fix-a-${randomUUID()}`, priceCents: 1, inventory: -3, revision: 7 } });
       const negativeB = await tx.product.create({ data: { vendorId: b.vendor.id, name: "超賣 B", slug: `fix-b-${randomUUID()}`, priceCents: 1, inventory: -1 } });
+      // Units still held for negativeA: committed 2 (legacy, no snapshot) + 1
+      // (in a two-product snapshot), reserved 4; released and other-product
+      // units are not counted.
+      const hold = async (status: string, productId: string, quantity: number, items?: Prisma.InputJsonValue) => {
+        const transaction = await tx.paymentTransaction.create({ data: {
+          vendorId: a.vendor.id, providerName: "demo", orderNumber: `FIX-${randomUUID()}`, paymentMode: "platform",
+          grossAmountCents: 1, netAmountCents: 1, currency: "TWD", status: status === "committed" ? "paid" : "pending",
+        } });
+        await tx.inventoryReservation.create({ data: {
+          vendorId: a.vendor.id, productId, paymentTransactionId: transaction.id, quantity, status,
+          expiresAt: new Date(Date.now() + 60_000), ...(items === undefined ? {} : { items }),
+          ...(status === "released" ? { releasedAt: new Date(), releaseReason: "expired" } : {}),
+        } });
+      };
+      await hold("committed", negativeA.id, 2);
+      await hold("committed", a.product.id, 5, [{ productId: a.product.id, quantity: 5 }, { productId: negativeA.id, quantity: 1 }]);
+      await hold("reserved", negativeA.id, 4, [{ productId: negativeA.id, quantity: 4 }]);
+      await hold("released", negativeA.id, 9);
+      await hold("committed", a.product.id, 3);
 
       for (const statement of [...fixStatements, ...validateStatements]) await tx.$executeRawUnsafe(statement);
 
@@ -176,8 +196,8 @@ describe("A8-04 Product.inventory CHECK", () => {
     expect(byId.get(a.product.id)).toMatchObject({ inventory: 4 });
     expect(byId.get(b.product.id)).toMatchObject({ inventory: 0 });
     expect(outcome.audits.sort((left, right) => String(left.targetId).localeCompare(String(right.targetId)))).toEqual([
-      { vendorId: a.vendor.id, targetType: "Product", targetId: outcome.ids.negativeA, actorLabel: "migration:20261209100000", before: { inventory: -3 }, after: { inventory: 0 } },
-      { vendorId: b.vendor.id, targetType: "Product", targetId: outcome.ids.negativeB, actorLabel: "migration:20261209100000", before: { inventory: -1 }, after: { inventory: 0 } },
+      { vendorId: a.vendor.id, targetType: "Product", targetId: outcome.ids.negativeA, actorLabel: "migration:20261209100000", before: { inventory: -3, committedReservationUnits: 3, heldReservationUnits: 4 }, after: { inventory: 0 } },
+      { vendorId: b.vendor.id, targetType: "Product", targetId: outcome.ids.negativeB, actorLabel: "migration:20261209100000", before: { inventory: -1, committedReservationUnits: 0, heldReservationUnits: 0 }, after: { inventory: 0 } },
     ].sort((left, right) => left.targetId.localeCompare(right.targetId)));
     expect(outcome.constraint).toEqual({ convalidated: true });
 

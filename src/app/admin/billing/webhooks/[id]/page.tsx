@@ -17,10 +17,10 @@ import {
   MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH,
   MANUAL_RECONCILIATION_CLOSE_REASONS,
   OVERSOLD_CLOSE_REASONS,
-  reconciliationForCancelledOrder,
   reconciliationMatchedTransactionId,
 } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
+import { oversoldOrderReason } from "@/lib/oversold-payment-state";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { redactSensitivePayload } from "@/lib/redaction";
@@ -153,7 +153,11 @@ function OversoldRefundCard({ eventId, open, payment, defaults, cancelledOrder }
   open: boolean;
   payment: OversoldPayment | null;
   defaults: RefundFormDefaults | undefined;
-  /** A8-04: the order was cancelled before the payment arrived (same refund work, different wording). */
+  /**
+   * A8-04: the payment's order is cancelled (same refund work, different
+   * wording). Read from the order status, the same basis as the buyer and
+   * merchant pages (oversoldOrderReason).
+   */
   cancelledOrder: boolean;
 }) {
   const subject = cancelledOrder ? "訂單取消後才收到款項" : "付款後商品已售完";
@@ -306,9 +310,12 @@ export default async function AdminBillingWebhookDetailPage({
         id: true, vendorId: true, status: true, orderNumber: true, providerName: true, currency: true,
         grossAmountCents: true, refundedAmountCents: true, gatewayFeeCents: true, platformFeeCents: true,
         _count: { select: { refunds: { where: { status: "pending" } } } },
+        // The order is reached through the payment's vendor-bound relation.
+        primaryCommerceOrder: { select: { status: true } },
       },
     })
     : null;
+  const oversoldForCancelledOrder = oversoldOrderReason(oversoldPayment?.primaryCommerceOrder?.status ?? "") === "order_cancelled";
   // A7 review M-1: an oversold refund returns the remaining amount and both remaining fees.
   const oversoldDefaults = oversoldPayment && event.status === MANUAL_RECONCILIATION_STATUS
     ? (await loadOversoldRefundDefaults(getDb(), [oversoldPayment])).get(oversoldPayment.id)
@@ -375,7 +382,7 @@ export default async function AdminBillingWebhookDetailPage({
         <p role="alert" data-testid="webhook-refund-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{refundError}</p>
       ) : null}
 
-      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} cancelledOrder={reconciliationForCancelledOrder(event.payload)} /> : null}
+      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} cancelledOrder={oversoldForCancelledOrder} /> : null}
 
       {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} oversold={oversold} /> : null}
 

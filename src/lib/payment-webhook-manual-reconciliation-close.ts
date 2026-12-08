@@ -105,11 +105,6 @@ export function reconciliationMatchedTransactionId(payload: Prisma.JsonValue) {
   return boundedId(jsonObject(jsonObject(payload).reconciliation).matchedTransaction);
 }
 
-/** A8-04: whether an oversold work item is for an order that was cancelled before it was paid (display only). */
-export function reconciliationForCancelledOrder(payload: Prisma.JsonValue) {
-  return jsonObject(jsonObject(payload).reconciliation).cause === "order_cancelled";
-}
-
 const TRANSACTION_SELECT = { id: true, vendorId: true, status: true, metadata: true } as const;
 
 /**

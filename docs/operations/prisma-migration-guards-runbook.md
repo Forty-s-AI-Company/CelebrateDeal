@@ -384,7 +384,7 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 
 | Migration | 內容 | 鎖 |
 |---|---|---|
-| `20261209100000_product_inventory_nonnegative` | 依序：`ADD CONSTRAINT "Product_inventory_nonnegative_check" CHECK ("inventory" >= 0) NOT VALID`（不掃表）→ 每個負庫存商品寫一筆 AuditLog（`product_inventory_negative_reset`，`before`／`after` 只有庫存數值）→ `UPDATE "Product" SET "inventory" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "inventory" < 0`。 | `Product` ACCESS EXCLUSIVE，從 ALTER 持有到本檔 commit（UPDATE 只掃一次 `Product`；商品頁與結帳的讀寫在這段時間排隊）；`lock_timeout = 5s` |
+| `20261209100000_product_inventory_nonnegative` | 依序：`ADD CONSTRAINT "Product_inventory_nonnegative_check" CHECK ("inventory" >= 0) NOT VALID`（這一步本身不檢查既有資料）→ 每個負庫存商品寫一筆 AuditLog（`product_inventory_negative_reset`；`before` 有原本的庫存數值，以及這個商品當下仍被保留佔住的件數：`committedReservationUnits` 已付款交付、`heldReservationUnits` 仍在保留中；`after` 只有庫存數值；沒有買家資料）→ `UPDATE "Product" SET "inventory" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "inventory" < 0`。 | `Product` ACCESS EXCLUSIVE，從 ALTER 持有到本檔 commit。這段時間會全表掃描 `Product` **兩次**（寫 AuditLog 的 SELECT 一次、UPDATE 一次；`inventory` 沒有索引），另外只讀負庫存商品所屬商家的 `InventoryReservation`。`Product` 表很小，影響可忽略，但商品頁與結帳的讀寫會在這段時間排隊，請在離峰時部署；`lock_timeout = 5s` |
 | `20261209100100_product_inventory_nonnegative_validate` | 只有 `VALIDATE CONSTRAINT`。上一檔已把負值改成 0，且之後的寫入都已被檢查，所以不會因資料失敗。 | SHARE UPDATE EXCLUSIVE，讀寫照常 |
 
 為什麼把負值改成 0 而不是保留：庫存數不是帳本，付款、訂單、退款與佣金各有自己的金額，不受影響；0 代表「售完」，是最保守的解讀（商家重新填庫存前不再賣）。保留負值反而會讓之後退款或逾期釋放的「加回庫存」（例如 -3 + 1 = -2）違反限制，整筆退款或釋放回滾，所以必須修正。
@@ -400,6 +400,20 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
    ```
 
 2. 把結果記在下方表格後部署。大於 0 時不需要事先處理：migration 會改成 0 並留 AuditLog；部署後可在受控環境內用 `SELECT "vendorId", "targetId", "before" FROM "AuditLog" WHERE "action" = 'product_inventory_negative_reset'`（不貼到外部）找出相關商家，請他們重新確認庫存。
+   - **退款會把件數加回來**：`before.committedReservationUnits`／`heldReservationUnits` 大於 0 的商品，之後那些訂單退款（或保留到期釋放）時，系統會照原本的保留件數把庫存加回去；但這些件數早已算在被歸零的負值裡，加回來的是不存在的庫存。請商家**等這些訂單的退款處理完之後再調一次庫存**（只在部署當下重新確認一次擋不住之後的加回）。staging 若查到大於 0，在 PR 上記錄筆數。
+   - 部署前想先知道有多少件會這樣加回，可用唯讀查詢（只回傳總量；舊保留沒有 `items` 時以 `productId`／`quantity` 計）：
+
+     ```sql
+     SELECT r."status", coalesce(sum(CASE
+              WHEN jsonb_typeof(r."items") = 'array' THEN (
+                SELECT sum((item ->> 'quantity')::numeric) FROM jsonb_array_elements(r."items") item
+                 WHERE item ->> 'productId' = p."id" AND jsonb_typeof(item -> 'quantity') = 'number')
+              WHEN r."productId" = p."id" THEN r."quantity" END), 0) AS units
+       FROM "Product" p
+       JOIN "InventoryReservation" r ON r."vendorId" = p."vendorId"
+      WHERE p."inventory" < 0 AND r."status" IN ('committed', 'reserved')
+      GROUP BY r."status";
+     ```
 3. 部署時出現 `lock_timeout`（SQLSTATE 55P03）：有長交易持有 `Product` 的鎖，檔案已 rollback、沒有變更。等它結束後執行 `npx prisma migrate resolve --rolled-back <失敗的 migration 名稱>` 再部署（`DATABASE_URL` 與 `DIRECT_URL` 都指向目標庫）。
 4. 部署後確認：`SELECT conname, convalidated FROM pg_constraint WHERE conrelid = '"Product"'::regclass AND conname = 'Product_inventory_nonnegative_check';` 預期一列、`convalidated = true`。
 
@@ -409,6 +423,6 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 
 | 環境 | 日期 | `negative_products` | 執行者 | 備註 |
 |---|---|---|---|---|
-| loopback disposable（PG17，合成資料） | 2026-12-08 | 合成 2 筆（-3、-1）於一律 rollback 的交易內改為 0、各一筆 AuditLog，VALIDATE 通過 | engineer-hard | `src/lib/product-inventory-guard.db.test.ts`；只證明 migration 行為 |
+| loopback disposable（PG17，合成資料） | 2026-12-08 | 合成 2 筆（-3、-1）於一律 rollback 的交易內改為 0、各一筆 AuditLog（-3 那筆記下已交付 3 件、保留中 4 件，含 `items` 快照與舊保留；已釋放與其他商品不計），VALIDATE 通過 | engineer-hard | `src/lib/product-inventory-guard.db.test.ts`；只證明 migration 行為 |
 | staging | 待執行 | — | 主對話（唯讀） | 部署前補記 |
 | production | 待執行 | — | owner | 部署前補記 |
