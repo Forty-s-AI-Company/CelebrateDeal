@@ -69,9 +69,14 @@ export async function startMfaEnrollment(formData: FormData): Promise<MfaEnrollm
 /** Where the setup page goes after an e-mail code step, and the fixed query it shows. */
 export type MfaEnrollmentEmailStepResult = { destination: string; query: string };
 
-type EmailCodeOutcome = "sent" | "has_factor" | "session_stale" | "rate_limited" | "locked" | "failed" | "verified" | "invalid" | "invalid_near_lock" | "expired";
-/** A8-06 review NIT-3: at or below this many wrong codes left before an account lock, a wrong code says so. */
+type EmailCodeOutcome = "sent" | "has_factor" | "session_stale" | "rate_limited" | "locked" | "failed" | "verified" | "invalid" | "invalid_near_lock" | "invalid_near_daily_lock" | "expired";
+/**
+ * A8-06 review NIT-3: at or below this many wrong codes left before an
+ * account lock, a wrong code says so, naming the hour or the 24-hour lock by
+ * whichever would be set first (recheck NIT-B).
+ */
 const EMAIL_CODE_LOCK_WARNING_AT = 3;
+const DAILY_LOCK_SECONDS = 24 * 60 * 60;
 
 /** Fixed result queries per purpose; enrolment keeps its original names. */
 const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcome, string>> = {
@@ -86,6 +91,7 @@ const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcom
     verified: "updated=mfa_email_verified",
     invalid: "error=mfa_email_code",
     invalid_near_lock: "error=mfa_email_code_near_lock",
+    invalid_near_daily_lock: "error=mfa_email_code_near_daily_lock",
     expired: "error=mfa_email_expired",
   },
   email_change: {
@@ -98,6 +104,7 @@ const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcom
     verified: "updated=email_change_otp_verified",
     invalid: "error=email_change_otp_code",
     invalid_near_lock: "error=email_change_otp_code_near_lock",
+    invalid_near_daily_lock: "error=email_change_otp_code_near_daily_lock",
     expired: "error=email_change_otp_expired",
   },
 };
@@ -127,7 +134,12 @@ export async function confirmMfaEnrollmentEmailCode(formData: FormData): Promise
   const auth = await requireAuth();
   const purpose = parseAccountEmailCodePurpose(formData.get("purpose"));
   const result = await verifyAccountEmailCode(auth, purpose, formData.get("emailCode"));
-  const outcome: EmailCodeOutcome = result.status === "invalid" && result.accountAttemptsLeft <= EMAIL_CODE_LOCK_WARNING_AT ? "invalid_near_lock" : result.status;
+  const outcome: EmailCodeOutcome =
+    result.status === "invalid" && result.accountAttemptsLeft <= EMAIL_CODE_LOCK_WARNING_AT
+      ? result.nextLockSeconds >= DAILY_LOCK_SECONDS
+        ? "invalid_near_daily_lock"
+        : "invalid_near_lock"
+      : result.status;
   return { destination: emailCodeDestination(purpose, auth), query: EMAIL_CODE_QUERIES[purpose][outcome] };
 }
 

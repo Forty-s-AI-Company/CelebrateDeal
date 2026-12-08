@@ -362,9 +362,11 @@ export type MfaEnrollmentEmailVerifyResult =
   | { status: "verified" }
   /**
    * `attemptsLeft` is for this code; `accountAttemptsLeft` is how many more
-   * wrong codes the account can take before a lock (A8-06).
+   * wrong codes the account can take before a lock (A8-06), and
+   * `nextLockSeconds` how long the lock reached first would last (1 h or
+   * 24 h; recheck NIT-B).
    */
-  | { status: "invalid"; attemptsLeft: number; accountAttemptsLeft: number }
+  | { status: "invalid"; attemptsLeft: number; accountAttemptsLeft: number; nextLockSeconds: number }
   /** No open code for this session and purpose: never sent, expired, superseded, used up or already verified. */
   | { status: "expired" }
   /** The sign-in ended (logout, password change, revert) or the account is no longer active. */
@@ -376,7 +378,7 @@ export type MfaEnrollmentEmailVerifyResult =
 type VerifyTx = Pick<Prisma.TransactionClient, "userMfaEnrollmentEmailChallenge" | "$queryRaw" | "$executeRaw">;
 
 type WrongCodeOutcome =
-  | { locked: false; accountAttemptsLeft: number }
+  | { locked: false; accountAttemptsLeft: number; nextLockSeconds: number }
   | { locked: true; retryAfterSeconds: number; failures: number; dailyFailures: number; locks: string[] };
 
 /**
@@ -392,7 +394,15 @@ async function recordWrongAccountEmailCode(tx: VerifyTx, userId: string, now: Da
   for (const { failures } of FAILURE_LIMITS) counts.push((await consumeAccountRateLimit(failures, userId, tx, { sweepStale: false })).count);
   const left = FAILURE_LIMITS.map(({ failures }, index) => ACCOUNT_RATE_LIMITS[failures].limit - counts[index]!);
   const reached = FAILURE_LIMITS.filter((_, index) => left[index]! <= 0);
-  if (reached.length === 0) return { locked: false, accountAttemptsLeft: Math.min(...left) };
+  if (reached.length === 0) {
+    // The layer with the fewest tries left locks first; when both run out on
+    // the same try, both locks are set and the longer one is what counts.
+    const accountAttemptsLeft = Math.min(...left);
+    const nextLockSeconds = Math.max(
+      ...FAILURE_LIMITS.filter((_, index) => left[index] === accountAttemptsLeft).map(({ lock }) => ACCOUNT_LOCKS[lock].durationMs / 1_000),
+    );
+    return { locked: false, accountAttemptsLeft, nextLockSeconds };
+  }
 
   for (const { lock } of reached) await lockAccount(lock, userId, tx);
   // A reached count starts again from zero once its lock ends. The 24-hour
@@ -466,7 +476,7 @@ export async function verifyAccountEmailCode(auth: MfaEnrollmentEmailAuth, purpo
     const wrong = await recordWrongAccountEmailCode(tx, userId, now);
     if (wrong.locked) return { status: "locked_now" as const, challengeId: challenge.id, exhausted, ...wrong };
     if (exhausted) return { status: "exhausted" as const, challengeId: challenge.id };
-    return { status: "invalid" as const, attemptsLeft: MFA_ENROLLMENT_EMAIL_MAX_ATTEMPTS - attempts, accountAttemptsLeft: wrong.accountAttemptsLeft };
+    return { status: "invalid" as const, attemptsLeft: MFA_ENROLLMENT_EMAIL_MAX_ATTEMPTS - attempts, accountAttemptsLeft: wrong.accountAttemptsLeft, nextLockSeconds: wrong.nextLockSeconds };
   }, CREDENTIAL_TRANSACTION_OPTIONS);
 
   if (outcome.status === "locked_now") {

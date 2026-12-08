@@ -48,8 +48,10 @@ export const ACCOUNT_RATE_LIMITS = {
   // together. The tenth within 15 minutes locks code entry and sending for
   // an hour (`account_email_code_lock`); the twentieth within 24 hours locks
   // them for 24 hours (`account_email_code_daily_lock`), so a guesser who
-  // paces below the short limit still gets at most 20 tries a day. A correct
-  // code clears both counts.
+  // paces below the short limit gets at most 20 tries per 24-hour window.
+  // Both are fixed windows: across the edge of two daily windows, any 24
+  // hours can hold about 39 tries (19 + 19 + the locking one), still about
+  // 20 a day on average. A correct code clears both counts.
   account_email_code_failures: { limit: 10, windowMs: 15 * 60_000 },
   account_email_code_failures_daily: { limit: 20, windowMs: 24 * 60 * 60_000 },
   // Failed TOTP/recovery-code verifications per account per day; beyond the
@@ -95,8 +97,9 @@ export const ACCOUNT_LOCKS = {
   // A8-06: e-mail code entry and sending for an account without a factor,
   // after `account_email_code_failures` (1 h) or
   // `account_email_code_failures_daily` (24 h) was reached. A password reset
-  // lifts both. The daily lock is no longer than the idle-bucket sweep age,
-  // so the sweep only ever removes it once it has expired.
+  // lifts both. No lock may outlast the idle-bucket sweep age
+  // (`STALE_BUCKET_MS`), or the sweep would delete it early; a unit test
+  // asserts this for every lock.
   account_email_code_lock: { durationMs: 60 * 60_000 },
   account_email_code_daily_lock: { durationMs: 24 * 60 * 60_000 },
   // Not an account lock: the Cloudflare Stream ready job stops asking about a
@@ -109,7 +112,7 @@ export type AccountLockScope = keyof typeof ACCOUNT_LOCKS;
 
 // Buckets idle for a day are deleted a few at a time whenever a new bucket is
 // created, so the table cannot grow without bound from random subjects.
-const STALE_BUCKET_MS = 24 * 60 * 60_000;
+export const STALE_BUCKET_MS = 24 * 60 * 60_000;
 const STALE_BUCKET_SWEEP = 50;
 
 export type AccountRateLimitDecision = { allowed: boolean; count: number; retryAfterSeconds: number };
