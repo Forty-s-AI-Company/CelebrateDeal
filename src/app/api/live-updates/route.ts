@@ -6,6 +6,7 @@ import {
   chatSessionTokenFromRequest,
   decodeLiveUpdatesCursor,
   LiveChatError,
+  LIVE_UPDATES_HIDDEN_SINCE_MAX,
   listViewerChatUpdates,
   resolveViewerAdmissionContext,
 } from "@/lib/live-chat";
@@ -39,8 +40,10 @@ const QuerySchema = z.object({
   vendorId: Identifier,
   liveId: Identifier,
   since: z.string().trim().min(1).max(320).optional(),
-  // A8-05: the previous response's chat.hiddenSince (epoch ms, digits only).
-  hiddenSince: z.string().regex(/^\d{1,13}$/u).transform(Number).optional(),
+  // A8-05: the previous response's chat.hiddenSince (epoch ms, digits only);
+  // the bound is shared with the client (live-chat-contract).
+  hiddenSince: z.string().regex(/^\d{1,13}$/u).transform(Number)
+    .pipe(z.number().int().min(0).max(LIVE_UPDATES_HIDDEN_SINCE_MAX)).optional(),
   include: z.string().max(64).optional(),
 }).strict();
 

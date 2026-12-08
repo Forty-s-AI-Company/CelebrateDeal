@@ -243,6 +243,24 @@ describe("shared live updates channel", () => {
     afterReject();
   });
 
+  it("keeps the hidden watermark through 5xx, network errors and a response without chat (A8-05)", async () => {
+    fetchMock
+      .mockResolvedValueOnce(okResponse(payload({ chat: { messages: [], reset: false, hiddenIds: [], hiddenSince: 5_000, viewer } })))
+      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(okResponse(payload({ chat: undefined })))
+      .mockResolvedValue(okResponse(payload({ chat: { messages: [], reset: false, hiddenIds: [], hiddenSince: 6_000, viewer } })));
+    const stop = subscribeLiveUpdates(scope, { include: { chat: true, interactions: true }, onUpdate: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    for (let poll = 0; poll < 4; poll += 1) await vi.advanceTimersByTimeAsync(10_000);
+    const sent = requestedUrls().slice(0, 5).map((url) => url.searchParams.get("hiddenSince"));
+    // Only a successful response that carried chat moves the watermark.
+    expect(sent).toEqual([null, "5000", "5000", "5000", "5000"]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requestedUrls()[5]!.searchParams.get("hiddenSince")).toBe("6000");
+    stop();
+  });
+
   it("backs off after failures, recovers, and reports status to subscribers", async () => {
     const statuses: LiveUpdatesStatus[] = [];
     fetchMock

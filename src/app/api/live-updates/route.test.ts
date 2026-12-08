@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   getRequestClientIp: vi.fn(),
   hasActiveLiveViewerSession: vi.fn(),
   findMessages: vi.fn(),
+  queryHidden: vi.fn(),
   findSubmission: vi.fn(),
   findBlacklist: vi.fn(),
   findRuns: vi.fn(),
@@ -57,6 +58,7 @@ import {
   invalidateLiveHiddenMessageCache,
   LIVE_UPDATES_HIDDEN_CACHE_TTL_MS,
   LIVE_UPDATES_HIDDEN_LOOKBACK_MS,
+  selectHiddenIdsSince,
 } from "@/lib/live-chat";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 import { LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
@@ -85,6 +87,23 @@ function row(id: string, overrides: Partial<Row> = {}): Row {
 }
 
 let store: Row[] = [];
+
+type RawQuery = { sql: string; values: unknown[] };
+
+/**
+ * The hidden-id read is raw SQL (A8-05 review MINOR-1): the status, source and
+ * simulated filters are literals in the SQL text, vendor and live are bound.
+ */
+function runHiddenQuery(query: RawQuery) {
+  const [vendorId, liveId] = query.values;
+  const limit = Number(/LIMIT (\d+)/u.exec(query.sql)?.[1]);
+  return store
+    .filter((message) => message.vendorId === vendorId && message.liveId === liveId
+      && message.status === "hidden" && message.source === "viewer" && !message.isSimulated)
+    .sort((left, right) => right.updatedAt.getTime() - left.updatedAt.getTime() || (left.id < right.id ? 1 : -1))
+    .slice(0, limit)
+    .map((message) => ({ id: message.id, updatedAt: message.updatedAt }));
+}
 
 /** Evaluates the route's real createdAt range filter against the in-memory rows. */
 function runFindMany({ where, take }: FindManyArgs) {
@@ -129,6 +148,7 @@ beforeEach(() => {
   vi.stubEnv("LIVE_CHAT_INGRESS_SECRET", "route-test-live-chat-ingress-secret-value-longer-than-32");
   mocks.getDb.mockReturnValue({
     liveChatMessage: { findMany: mocks.findMessages },
+    $queryRaw: mocks.queryHidden,
     formSubmission: { findFirst: mocks.findSubmission },
     blacklist: { findMany: mocks.findBlacklist },
     liveInteractionRun: { findMany: mocks.findRuns, findUnique: vi.fn() },
@@ -139,6 +159,7 @@ beforeEach(() => {
   mocks.getRequestClientIp.mockReturnValue("203.0.113.5");
   mocks.hasActiveLiveViewerSession.mockResolvedValue(true);
   mocks.findMessages.mockImplementation(async (args: FindManyArgs) => runFindMany(args));
+  mocks.queryHidden.mockImplementation(async (query: RawQuery) => runHiddenQuery(query));
   mocks.findSubmission.mockResolvedValue(null);
   mocks.findBlacklist.mockResolvedValue([]);
   mocks.findRuns.mockResolvedValue([]);
@@ -451,7 +472,7 @@ describe("GET /api/live-updates", () => {
 
     it("reads the hidden ids once per cache window across viewers, then again after it", async () => {
       store = [row("hidden-1", { status: "hidden" })];
-      const hiddenReads = () => mocks.findMessages.mock.calls.filter(([args]) => (args as FindManyArgs).where.status === "hidden").length;
+      const hiddenReads = () => mocks.queryHidden.mock.calls.length;
       await GET(request("vendorId=v1&liveId=l1&include=chat"));
       await GET(request("vendorId=v1&liveId=l1&include=chat"));
       expect(hiddenReads()).toBe(1);
@@ -485,7 +506,26 @@ describe("GET /api/live-updates", () => {
       // A watermark from far ahead returns nothing; it never widens what is read.
       const ahead = await (await GET(request("vendorId=v1&liveId=l1&include=chat&hiddenSince=9999999999999"))).json();
       expect(ahead.chat.hiddenIds).toEqual([]);
-      expect(mocks.findMessages.mock.calls.filter(([args]) => (args as FindManyArgs).where.status === "hidden")).toHaveLength(1);
+      expect(mocks.queryHidden).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a hide exactly at the lookback floor and drops one a millisecond older", async () => {
+      const watermark = t0.getTime();
+      const floor = watermark - LIVE_UPDATES_HIDDEN_LOOKBACK_MS;
+      store = [
+        row("at-floor", { createdAt: longAgo, status: "hidden", updatedAt: new Date(floor) }),
+        row("just-before", { createdAt: longAgo, status: "hidden", updatedAt: new Date(floor - 1) }),
+      ];
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(t0);
+        const body = await (await GET(request(`vendorId=v1&liveId=l1&include=chat&hiddenSince=${watermark}`))).json();
+        expect(body.chat.hiddenIds).toEqual(["at-floor"]);
+        expect(body.chat.hiddenSince).toBe(watermark);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(selectHiddenIdsSince({ readAt: watermark, rows: [{ id: "a", hiddenAt: floor }, { id: "b", hiddenAt: floor - 1 }] }, watermark)).toEqual(["a"]);
     });
 
     it("ignores the hidden watermark when chat is not requested", async () => {
@@ -499,9 +539,12 @@ describe("GET /api/live-updates", () => {
     it("sends at most 500 ids, most recently hidden first", async () => {
       store = Array.from({ length: 3 }, (_, index) => row(`h${index}`, { status: "hidden" }));
       await GET(request("vendorId=v1&liveId=l1&include=chat"));
-      const hiddenCall = mocks.findMessages.mock.calls.find(([args]) => (args as FindManyArgs).where.status === "hidden")?.[0] as { take: number; orderBy: unknown };
-      expect(hiddenCall.take).toBe(500);
-      expect(hiddenCall.orderBy).toEqual([{ updatedAt: "desc" }, { id: "desc" }]);
+      const hiddenCall = mocks.queryHidden.mock.calls[0]?.[0] as RawQuery;
+      const sql = hiddenCall.sql.replace(/\s+/gu, " ");
+      expect(sql).toContain('ORDER BY "updatedAt" DESC, "id" DESC LIMIT 500');
+      // Literals, not bound parameters, so a generic plan can still use the partial index.
+      expect(sql).toContain(`"status" = 'hidden' AND "source" = 'viewer' AND "isSimulated" = false`);
+      expect(hiddenCall.values).toEqual(["v1", "l1"]);
     });
   });
 
@@ -550,7 +593,8 @@ describe("GET /api/live-updates", () => {
       const chatOnly = await GET(request("vendorId=v1&liveId=l1&include=chat"));
       expect(chatOnly.status).toBe(200);
       // The message page and the (cached) hidden-id read.
-      expect(mocks.findMessages).toHaveBeenCalledTimes(2);
+      expect(mocks.findMessages).toHaveBeenCalledTimes(1);
+      expect(mocks.queryHidden).toHaveBeenCalledTimes(1);
       expect(mocks.findRuns).not.toHaveBeenCalled();
       expect(mocks.findSpotlight).not.toHaveBeenCalled();
 
@@ -562,6 +606,7 @@ describe("GET /api/live-updates", () => {
       const body = await interactionsOnly.json();
       expect(interactionsOnly.status).toBe(200);
       expect(mocks.findMessages).not.toHaveBeenCalled();
+      expect(mocks.queryHidden).not.toHaveBeenCalled();
       expect(body).toEqual({ cursor: null, nextPollMs: 3_000, interactions: { runs: [], spotlight: null } });
     });
 

@@ -168,7 +168,13 @@ Prisma 把整份 `migration.sql` 以單一多語句查詢送出，PostgreSQL 會
    ```
 
    常見原因：migration 內的 preflight `RAISE EXCEPTION`（資料不符合前提，例如重複訂單號、明文撥款帳號）、`lock_timeout`（55P03，熱表有長交易）、`statement_timeout`（57014，大表掃描）。
-3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前有 `20261119090000_form_submission_live_email_index`、`20261119110100_payment_transaction_payuni_reconcile_idx`，以及 A6 的 `20261205120000`～`20261205120300` 四條），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。
+3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前有 `20261119090000_form_submission_live_email_index`、`20261119110100_payment_transaction_payuni_reconcile_idx`、A6 的 `20261205120000`～`20261205120300` 四條、WO-D4 的 `20261206120000_email_delivery_provider_message_id_idx`、A7-02 的 `20261208120100_email_delivery_platform_recipient_hash_idx`，以及 A8-05 的 `20261209101000_email_delivery_vendor_status_sent_at_idx`、`20261209101100_audit_log_vendor_created_at_id_idx`、`20261209101200_live_chat_message_hidden_updated_at_idx` 三條），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。
+
+   **`CREATE INDEX CONCURRENTLY` 的部署前與部署後檢查**（A8-05 審查 MINOR-2；部署連線固定 `lock_timeout=5s`、`statement_timeout=60s`）：
+   - 部署前（唯讀）：查要建索引的表大小與列數，例如 `SELECT relname, pg_size_pretty(pg_relation_size(oid)), reltuples::bigint FROM pg_class WHERE relname IN ('EmailDelivery','AuditLog','LiveChatMessage');`。整個建立過程要掃表兩次，表越大越可能超過 60 秒（57014）。
+   - 部署前（唯讀）：查是否有超過 5 秒的交易，`SELECT pid, now() - xact_start AS age, state FROM pg_stat_activity WHERE xact_start < now() - interval '5 seconds' ORDER BY xact_start;`。CIC 要取得 `SHARE UPDATE EXCLUSIVE`（會和 autovacuum／analyze 衝突），建立過程中還會等待整個資料庫裡比它舊的交易結束，任何一筆超過 5 秒都會讓它 55P03。有長交易就等它結束或換時段。
+   - 選低流量時段部署；同一批有多條 CIC 時一條失敗就會停在那一條，其餘不會執行。
+   - 部署後（唯讀）：`SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` 必須是空的。有列就依本步驟 `DROP INDEX CONCURRENTLY IF EXISTS` 後，第 5 步 `resolve --rolled-back` 再重跑；**不要跳過 DROP**：`IF NOT EXISTS` 會讓重跑「成功」但留下永遠不會被使用的 INVALID 索引。
 4. **修正原因**：處理資料（依該 migration 的 runbook 段落，需 owner 授權）、或在低流量時段重試以避開鎖。
 5. **標記為已回滾**（owner 在受控環境執行，指向 Production 的 `DIRECT_URL`）：
 

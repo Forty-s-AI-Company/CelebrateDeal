@@ -7,7 +7,9 @@
 -- The only matching index was ("vendorId", "liveId", "createdAt"), so each
 -- read visited every chat row of the live and filtered status on the heap,
 -- then sorted. Hidden rows are a small subset: the partial index holds only
--- them, and the backward scan stops after the newest 500.
+-- them, and the backward scan stops after the newest 500. The read is raw SQL
+-- with 'hidden' as a literal (hiddenMessagesSql), so a generic plan can still
+-- prove this predicate; a bound parameter could not.
 --
 -- Forward-only and additive: one partial b-tree index, no column, constraint
 -- or data change.

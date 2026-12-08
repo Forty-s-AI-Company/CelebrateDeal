@@ -1,5 +1,5 @@
 import { isCanonicalInteractionRolePresetUrl } from "@/lib/interaction-role";
-import type { ViewerRuntimeMessage } from "@/lib/live-chat-contract";
+import { LIVE_UPDATES_HIDDEN_SINCE_MAX, type ViewerRuntimeMessage } from "@/lib/live-chat-contract";
 
 /**
  * One shared poll per viewer page for chat and interaction state (F-091 (2)).
@@ -123,7 +123,7 @@ export function errorPollInterval(consecutiveErrors: number) {
 
 /** A hidden watermark the server accepts back: a non-negative integer of at most 13 digits. */
 function isHiddenSince(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 9_999_999_999_999;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= LIVE_UPDATES_HIDDEN_SINCE_MAX;
 }
 
 export function liveUpdatesUrl(input: {

@@ -1,9 +1,9 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { BlacklistIdentifierType, matchesBlacklistKeyword, normalizeBlacklistIdentifier } from "@/lib/blacklist-identifiers";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE, verifyFormSubmissionChatSessionToken } from "@/lib/form-submission-chat-session";
-import type { ViewerRuntimeMessage as ContractViewerRuntimeMessage } from "@/lib/live-chat-contract";
+import { LIVE_UPDATES_HIDDEN_SINCE_MAX, type ViewerRuntimeMessage as ContractViewerRuntimeMessage } from "@/lib/live-chat-contract";
 import { hashLiveViewerToken, hasActiveLiveViewerSession } from "@/lib/live-quota-admission";
 import { verifyLiveViewerPass } from "@/lib/live-viewer-pass";
 import { findActiveLiveViewerProfile, liveViewerAvatarUrl, touchLiveViewerProfile, type LiveViewerProfileModeration } from "@/lib/live-viewer-profile";
@@ -99,7 +99,7 @@ type LiveChatModels = Pick<
   "formSubmission" | "liveViewerSession" | "blacklist" | "liveChatMessage" | "liveViewerProfile"
 >;
 
-type LiveChatDatabase = LiveChatModels & Pick<PrismaClient, "$transaction">;
+type LiveChatDatabase = LiveChatModels & Pick<PrismaClient, "$transaction" | "$queryRaw">;
 
 type ViewerChatContext = {
   submission: {
@@ -238,8 +238,7 @@ export const LIVE_UPDATES_HIDDEN_MAX = 500;
  * hide that one cached read just missed still reaches the next poll.
  */
 export const LIVE_UPDATES_HIDDEN_LOOKBACK_MS = SERVER_CLOCK_SKEW_MS + 60_000;
-/** Upper bound for a `hiddenSince` value (any epoch-ms timestamp up to year 2286). */
-export const LIVE_UPDATES_HIDDEN_SINCE_MAX = 9_999_999_999_999;
+export { LIVE_UPDATES_HIDDEN_SINCE_MAX };
 const LIVE_UPDATES_HIDDEN_CACHE_MAX_LIVES = 500;
 
 /**
@@ -527,6 +526,23 @@ export function invalidateLiveHiddenMessageCache(vendorId?: string, liveId?: str
 }
 
 /**
+ * The hidden-id read (A8-05 review MINOR-1). Raw SQL so that `"status" =
+ * 'hidden'` reaches PostgreSQL as a literal: only a literal lets the planner
+ * prove the partial index predicate in a generic plan (a Prisma `findMany`
+ * binds it as a parameter, which only a custom plan can match; same reason as
+ * the payment reconciler's scan). The other filters are literals too; only the
+ * vendor and live are bound. Exported for the query-plan test.
+ */
+export function hiddenMessagesSql(vendorId: string, liveId: string) {
+  return Prisma.sql`
+    SELECT "id", "updatedAt" FROM "LiveChatMessage"
+    WHERE "vendorId" = ${vendorId} AND "liveId" = ${liveId}
+      AND "status" = 'hidden' AND "source" = 'viewer' AND "isSimulated" = false
+    ORDER BY "updatedAt" DESC, "id" DESC
+    LIMIT ${Prisma.raw(String(LIVE_UPDATES_HIDDEN_MAX))}`;
+}
+
+/**
  * The viewer rows hidden in one live, newest hide first, cached per instance
  * for a few seconds and shared by every viewer poll. The read walks the
  * partial index ("vendorId", "liveId", "updatedAt") WHERE "status" = 'hidden'
@@ -535,17 +551,12 @@ export function invalidateLiveHiddenMessageCache(vendorId?: string, liveId?: str
  * moderation action is what changes a viewer row's status (another write to a
  * hidden row only makes it count as newly hidden, which sends its id again).
  */
-async function cachedHiddenMessages(database: LiveChatModels, vendorId: string, liveId: string, now: number) {
+async function cachedHiddenMessages(database: LiveChatDatabase, vendorId: string, liveId: string, now: number) {
   const key = hiddenCacheKey(vendorId, liveId);
   const cached = hiddenCache.get(key);
   if (cached && cached.expiresAt > now) return cached.snapshot;
   hiddenCache.delete(key);
-  const snapshot = database.liveChatMessage.findMany({
-    where: { vendorId, liveId, source: "viewer", isSimulated: false, status: "hidden" },
-    select: { id: true, updatedAt: true },
-    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-    take: LIVE_UPDATES_HIDDEN_MAX,
-  }).then((rows): HiddenSnapshot => ({
+  const snapshot = database.$queryRaw<Array<{ id: string; updatedAt: Date }>>(hiddenMessagesSql(vendorId, liveId)).then((rows): HiddenSnapshot => ({
     readAt: now,
     rows: rows.map((row) => ({ id: row.id, hiddenAt: row.updatedAt.getTime() })),
   }));
