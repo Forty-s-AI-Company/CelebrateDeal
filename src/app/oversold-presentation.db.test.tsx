@@ -502,8 +502,14 @@ describe("A7 PR ③ review: fees, provider-side refunds, partial refunds (Postgr
     expect(open).not.toContain("結案不會在本系統建立退款紀錄");
     const booked = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({ close: "refund_booked" }) }));
     expect(booked).toContain("並在本系統記下這筆金流後台退款");
+    // Review NIT-1: the refund is booked into this month (or the first open month after it), per D-32.
+    expect(booked).toContain("這筆退款記在本月的月結（本月已鎖定時記在之後第一個未鎖定的月份）");
     const refused = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({ closeError: "refund_in_progress" }) }));
     expect(refused).toContain("還有一筆平台退款在等金流結果");
+    // Review MINOR-4: the note is required for that close.
+    expect(open).toContain("備註（選「其他」或「已在金流後台全額退款」時必填）");
+    const noNote = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({ closeError: "note_required_provider_refund" }) }));
+    expect(noNote).toContain("請在備註填寫金流的退款編號或退款日期");
   });
 
   it("a partial refund keeps the order 待退款 for the buyer and the merchant with the partial amount, and the work item open", async () => {

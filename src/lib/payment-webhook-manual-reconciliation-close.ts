@@ -10,6 +10,7 @@ import {
   manualReconciliationCloseResolution,
   manualReconciliationHold,
   OVERSOLD_RECONCILIATION_REASON,
+  oversoldReconciliationEventId,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
   REFUND_COMPLETION_RECONCILIATION_REASON,
   withoutManualReconciliationHold,
@@ -17,6 +18,7 @@ import {
 import {
   bookOversoldProviderRefund,
   type OversoldProviderPostRefund,
+  type OversoldProviderRefundActor,
   type OversoldProviderRefundBooking,
   oversoldPaymentHasPendingRefund,
 } from "@/lib/oversold-provider-refund";
@@ -86,10 +88,11 @@ export type ManualReconciliationCloseResult =
     providerRefund?: OversoldProviderRefundBooking;
   }
   /**
-   * A9-01: an oversold payment closed as refunded at the provider still has a
-   * platform refund waiting for PayUni; nothing was written.
+   * A9-01: `refund_in_progress`: an oversold payment closed as refunded at the
+   * provider still has a platform refund waiting for PayUni. `note_required`:
+   * that close has no note (PayUni refund number or date). Nothing was written.
    */
-  | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" | "refund_in_progress" };
+  | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" | "refund_in_progress" | "note_required" };
 
 /**
  * A7 (R-08): an oversold payment was verified as collected, so "nothing was
@@ -230,7 +233,22 @@ function providerRefundTarget(
   reason: ManualReconciliationCloseReason,
 ) {
   if (!transaction || reason !== "refunded_at_provider" || !isOversoldReconciliationEvent(event)) return null;
+  // Review NIT-3: the payment must also be the one the work item's server-made
+  // id names, the same identification the settlement lock check uses.
+  if (event.eventId !== oversoldReconciliationEventId(transaction.id)) return null;
   return { vendorId: transaction.vendorId, paymentTransactionId: transaction.id };
+}
+
+/**
+ * A9-01 review MINOR-4: closing an oversold work item as refunded at the
+ * provider books a refund, so the note (the PayUni refund number or the
+ * refund date) is required to reconcile it later. Enforced on the server.
+ */
+function providerRefundNoteMissing(
+  event: { eventId: string; payload: Prisma.JsonValue },
+  input: { reason: ManualReconciliationCloseReason; note: string | null },
+) {
+  return input.reason === "refunded_at_provider" && isOversoldReconciliationEvent(event) && !input.note?.trim();
 }
 
 /** A9-01: books the provider-side refund of the close's target payment, if it has one. */
@@ -238,9 +256,10 @@ async function bookProviderRefundForClose(
   tx: Prisma.TransactionClient,
   target: { vendorId: string; paymentTransactionId: string } | null,
   now: Date,
+  actor: OversoldProviderRefundActor,
 ): Promise<{ providerRefund: OversoldProviderRefundBooking | undefined; postRefund: OversoldProviderPostRefund | null }> {
   if (!target) return { providerRefund: undefined, postRefund: null };
-  const booked = await bookOversoldProviderRefund(tx, { ...target, now });
+  const booked = await bookOversoldProviderRefund(tx, { ...target, now, actor });
   // The caller ruled this out in the same Serializable transaction.
   if (booked.status === "refund_in_progress") throw new ManualReconciliationCloseConflictError();
   return booked.status === "booked"
@@ -303,6 +322,7 @@ export async function closeManualReconciliationEvent(input: {
     if (!allowedManualReconciliationCloseReasons(event).includes(input.reason)) {
       return unchanged({ status: "reason_not_allowed" });
     }
+    if (providerRefundNoteMissing(event, input)) return unchanged({ status: "note_required" });
 
     const transaction = await findReconciledTransaction(tx, event);
     // A9-01: "refunded at the provider" on an oversold work item books that refund.
@@ -327,7 +347,9 @@ export async function closeManualReconciliationEvent(input: {
       ? await releaseHoldUnlessStillNeeded(tx, { eventId: event.id, transaction, hold })
       : "none";
 
-    const { providerRefund, postRefund } = await bookProviderRefundForClose(tx, providerRefundPayment, now);
+    const { providerRefund, postRefund } = await bookProviderRefundForClose(tx, providerRefundPayment, now, {
+      actorId: input.actorId, actorLabel: "platform_admin", ipAddress: meta.ipAddress, userAgent: meta.userAgent, note: input.note,
+    });
 
     await tx.auditLog.create({
       data: {

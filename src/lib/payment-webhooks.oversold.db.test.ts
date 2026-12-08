@@ -698,7 +698,11 @@ describe("退款收尾與 A8 結案", () => {
     expect((await oversoldState(t, c)).reconciliation[0]!.status).toBe(MANUAL_RECONCILIATION_STATUS);
     expect(await db.auditLog.count({ where: { targetId: work!.id, action: "payment_webhook_manual_reconciliation_closed" } })).toBe(0);
 
+    // A9-01 review MINOR-4: that close books a refund, so it needs the PayUni refund number or date.
     await expect(closeManualReconciliationEvent({ webhookEventId: work!.id, actorId: "synthetic-finance", reason: "refunded_at_provider", note: null }))
+      .resolves.toEqual({ status: "note_required" });
+    expect((await oversoldState(t, c)).reconciliation[0]!.status).toBe(MANUAL_RECONCILIATION_STATUS);
+    await expect(closeManualReconciliationEvent({ webhookEventId: work!.id, actorId: "synthetic-finance", reason: "refunded_at_provider", note: "合成：PayUni 退款日期" }))
       .resolves.toEqual({
         status: "closed", webhookEventId: work!.id, transactionId: c.transactionId, hold: "none",
         // A9-01: the provider-side full refund is booked from the server's payment record.

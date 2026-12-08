@@ -40,6 +40,8 @@ vi.mock("@/lib/csrf", async (original) => ({
   ...await original<typeof import("@/lib/csrf")>(),
   assertServerActionSecurity: vi.fn(async () => undefined),
 }));
+// The settlements page is rendered synchronously; its CSRF field reads cookies asynchronously.
+vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/lib/monitoring", async (original) => ({
   ...await original<typeof import("@/lib/monitoring")>(),
   captureOperationalError: vi.fn(),
@@ -63,7 +65,10 @@ vi.mock("@/lib/payment-providers", async (original) => {
   };
 });
 
+import { renderToStaticMarkup } from "react-dom/server";
 import { lockSettlementAction } from "@/app/actions";
+import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
+import AdminBillingSettlementsPage from "@/app/admin/billing/settlements/page";
 import { calculateSettlement } from "@/lib/billing";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
@@ -100,6 +105,8 @@ const PRICE_CENTS = 1_500;
 const GATEWAY_FEE_CENTS = 45;
 const PLATFORM_FEE_CENTS = 30;
 const finance = { id: "synthetic-finance", label: "platform_admin" };
+/** The actor of a direct (test-only) booking call. */
+const directActor = { actorId: finance.id, actorLabel: finance.label, ipAddress: null, userAgent: null, note: "合成：直接記帳" };
 
 beforeEach(() => {
   spies.token = "";
@@ -283,6 +290,61 @@ describe("A9-01 ① both ways of finishing an oversold refund settle the same", 
     expect(await db.product.findUniqueOrThrow({ where: { id: viaProvider.product.id }, select: { inventory: true } })).toEqual({ inventory: 0 });
     const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: provider.workItemId, action: "payment_webhook_manual_reconciliation_closed" } });
     expect(audit.after).toMatchObject({ closeReason: "refunded_at_provider", transactionStatus: "refunded", providerRefund: { refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: GATEWAY_FEE_CENTS, platformFeeRefundCents: PLATFORM_FEE_CENTS } });
+    // Review MINOR-4: the payment's own audit trail shows the refund, with the finance note.
+    const paymentAudit = await db.auditLog.findMany({ where: { targetType: "PaymentTransaction", targetId: provider.transactionId, action: "refund_payment_transaction" } });
+    expect(paymentAudit).toHaveLength(1);
+    expect(paymentAudit[0]).toMatchObject({ vendorId: viaProvider.vendor.id, actorId: finance.id, actorLabel: "platform_admin", userAgent: "synthetic-agent" });
+    expect(paymentAudit[0]!.before).toEqual({ status: "paid", grossAmountCents: PRICE_CENTS, refundedAmountCents: 0, gatewayFeeCents: GATEWAY_FEE_CENTS, platformFeeCents: PLATFORM_FEE_CENTS });
+    expect(paymentAudit[0]!.after).toMatchObject({
+      status: "refunded", refundedAmountCents: PRICE_CENTS, source: "oversold_refunded_at_provider_close", closeNote: "合成：PayUni 後台退款",
+      providerRefund: { refundRecordId: closed.status === "closed" ? closed.providerRefund?.refundRecordId : null, refundAmountCents: PRICE_CENTS, monthKey },
+    });
+  });
+
+  it("refuses a refunded-at-PayUni close without a note (refund number or date), and writes nothing", async () => {
+    const t = await tenant("no-note");
+    const o = await oversoldPayment(t);
+    for (const note of [null, "   "]) {
+      await expect(closeManualReconciliationEvent({ webhookEventId: o.workItemId, actorId: finance.id, reason: "refunded_at_provider", note }))
+        .resolves.toEqual({ status: "note_required" });
+    }
+    expect(await db.webhookEvent.findUniqueOrThrow({ where: { id: o.workItemId }, select: { status: true } })).toEqual({ status: MANUAL_RECONCILIATION_STATUS });
+    expect(await refundRows(o.transactionId)).toEqual([]);
+    expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: o.transactionId }, select: { status: true } })).toEqual({ status: "paid" });
+    expect(await db.auditLog.count({ where: { targetId: o.workItemId, action: "payment_webhook_manual_reconciliation_closed" } })).toBe(0);
+    expect(await db.auditLog.count({ where: { targetId: o.transactionId, action: "refund_payment_transaction" } })).toBe(0);
+  });
+
+  it("review MINOR-3: PayUni's own full-refund notice before the close also returns both fees, so all three ways settle the same", async () => {
+    const t = await tenant("notice-first");
+    const o = await oversoldPayment(t);
+    // PayUni reports no fee refund on its notice; the oversold policy still returns both remaining fees.
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "payuni", eventId: `refund-notice-${randomUUID()}`, eventType: "refunded", vendorId: t.vendor.id, orderNumber: o.orderNumber,
+      refundAmountCents: PRICE_CENTS, currency: "TWD",
+    }));
+
+    expect((await refundRows(o.transactionId)).map(({ refundAmountCents, gatewayFeeRefundCents, platformFeeRefundCents }) => ({ refundAmountCents, gatewayFeeRefundCents, platformFeeRefundCents })))
+      .toEqual([{ refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: GATEWAY_FEE_CENTS, platformFeeRefundCents: PLATFORM_FEE_CENTS }]);
+    expect(await merchantSettlement(t.vendor.id)).toEqual(NO_SALE_SETTLEMENT);
+    // The full refund finished the work item; a close afterwards books nothing more.
+    expect(await db.webhookEvent.findUniqueOrThrow({ where: { id: o.workItemId }, select: { status: true } })).toEqual({ status: MANUAL_RECONCILIATION_RESOLVED_STATUS });
+    await expect(closeAtProvider(o)).resolves.toEqual({ status: "already_closed" });
+    expect(await refundRows(o.transactionId)).toHaveLength(1);
+  });
+
+  it("a partial PayUni notice keeps its reported fees; the full refund of the rest returns whatever fee is left", async () => {
+    const t = await tenant("notice-partial");
+    const o = await oversoldPayment(t);
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "payuni", eventId: `refund-part-${randomUUID()}`, eventType: "partially_refunded", vendorId: t.vendor.id, orderNumber: o.orderNumber,
+      refundAmountCents: 500, currency: "TWD",
+    }));
+    await expect(closeAtProvider(o)).resolves.toMatchObject({
+      status: "closed",
+      providerRefund: { refundAmountCents: PRICE_CENTS - 500, gatewayFeeRefundCents: GATEWAY_FEE_CENTS, platformFeeRefundCents: PLATFORM_FEE_CENTS },
+    });
+    expect(await merchantSettlement(t.vendor.id)).toEqual(NO_SALE_SETTLEMENT);
   });
 
   it("returns only what is left after an earlier partial platform refund", async () => {
@@ -340,17 +402,25 @@ describe("A9-01 ① replay never books twice", { timeout: 60_000 }, () => {
     expect(settled).toEqual(NO_SALE_SETTLEMENT);
 
     await expect(closeAtProvider(o)).resolves.toEqual({ status: "already_closed" });
-    await expect(db.$transaction((tx) => bookOversoldProviderRefund(tx, { vendorId: t.vendor.id, paymentTransactionId: o.transactionId, now: new Date() })))
+    await expect(db.$transaction((tx) => bookOversoldProviderRefund(tx, { vendorId: t.vendor.id, paymentTransactionId: o.transactionId, now: new Date(), actor: directActor })))
       .resolves.toEqual({ status: "not_applicable" });
     // The same paid callback again (Return / Notify / reconciler) changes nothing.
     await processPaymentWebhook(PaymentWebhookPayload.parse({
       provider: "payuni", eventId: `${o.tradeNo}:1:replay`, eventType: "paid", vendorId: t.vendor.id, orderNumber: o.orderNumber,
       providerTradeNo: o.tradeNo, grossAmountCents: PRICE_CENTS, currency: "TWD",
     }));
-    // If PayUni ever notifies the back-office refund, it is refused instead of booked a second time.
+    // Review MINOR-3: if PayUni notifies the back-office refund afterwards, it is processed as a
+    // replay of the booked refund (twice, too): no second booking and no failed event to dismiss.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(processPaymentWebhook(PaymentWebhookPayload.parse({
+        provider: "payuni", eventId: `refund-late-${randomUUID()}`, eventType: "refunded", vendorId: t.vendor.id, orderNumber: o.orderNumber,
+        refundAmountCents: PRICE_CENTS, currency: "TWD",
+      }))).resolves.toBeDefined();
+    }
+    // A notice of some other amount is not that refund: it is still refused (nothing is left to refund).
     await expect(processPaymentWebhook(PaymentWebhookPayload.parse({
-      provider: "payuni", eventId: `refund-late-${randomUUID()}`, eventType: "refunded", vendorId: t.vendor.id, orderNumber: o.orderNumber,
-      refundAmountCents: PRICE_CENTS, currency: "TWD",
+      provider: "payuni", eventId: `refund-other-${randomUUID()}`, eventType: "partially_refunded", vendorId: t.vendor.id, orderNumber: o.orderNumber,
+      refundAmountCents: 500, currency: "TWD",
     }))).rejects.toThrow();
 
     expect(await refundRows(o.transactionId)).toHaveLength(1);
@@ -376,7 +446,7 @@ describe("A9-01 ① tenant isolation", { timeout: 60_000 }, () => {
       },
     });
 
-    await expect(closeManualReconciliationEvent({ webhookEventId: foreign.id, actorId: finance.id, reason: "refunded_at_provider", note: null }))
+    await expect(closeManualReconciliationEvent({ webhookEventId: foreign.id, actorId: finance.id, reason: "refunded_at_provider", note: "合成：PayUni 退款編號" }))
       .resolves.toEqual({ status: "closed", webhookEventId: foreign.id, transactionId: null, hold: "none" });
 
     expect(await refundRows(victim.transactionId)).toEqual([]);
@@ -385,7 +455,7 @@ describe("A9-01 ① tenant isolation", { timeout: 60_000 }, () => {
     expect(await merchantSettlement(a.vendor.id)).toEqual(aBefore);
     expect(await db.refundRecord.count({ where: { vendorId: b.vendor.id } })).toBe(0);
     // Booking is bound to the vendor it is called for.
-    await expect(db.$transaction((tx) => bookOversoldProviderRefund(tx, { vendorId: b.vendor.id, paymentTransactionId: victim.transactionId, now: new Date() })))
+    await expect(db.$transaction((tx) => bookOversoldProviderRefund(tx, { vendorId: b.vendor.id, paymentTransactionId: victim.transactionId, now: new Date(), actor: directActor })))
       .resolves.toEqual({ status: "not_applicable" });
     expect(await refundRows(victim.transactionId)).toEqual([]);
   });
@@ -440,7 +510,7 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
     const draft = await generateSettlementForVendor(t.vendor.id, monthKey);
     expect(draft.settlement.payoutableAmountCents).toBe(BigInt(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS));
 
-    expect(await lock(draft.settlement.id)).toBe("redirect:/admin/billing/settlements?error=oversold_refund_pending");
+    expect(await lock(draft.settlement.id)).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${draft.settlement.id}`);
     expect(await lockedAt(draft.settlement.id)).toBeNull();
     await expect(db.$transaction((tx) => assertSettlementLockable(tx, draft.settlement), { isolationLevel: "Serializable" }))
       .rejects.toBeInstanceOf(SettlementOversoldRefundPendingError);
@@ -466,8 +536,97 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
 
     expect(await lock(freeSettlement.id)).toBe("redirect:/admin/billing/settlements");
     expect(await lockedAt(freeSettlement.id)).toBeInstanceOf(Date);
-    expect(await lock(blockedSettlement.id)).toBe("redirect:/admin/billing/settlements?error=oversold_refund_pending");
+    expect(await lock(blockedSettlement.id)).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${blockedSettlement.id}`);
     expect(await lockedAt(blockedSettlement.id)).toBeNull();
+  });
+
+  it("review MAJOR-1 (D-32 kept): a payment collected last month blocks last month's lock until it is booked; then last month pays it out and this month deducts it", async () => {
+    await signInFinance();
+    const t = await tenant("lock-prev");
+    const o = await oversoldPayment(t);
+    const now = new Date();
+    const thisMonth = settlementMonthKeyOf(now);
+    const lastMonth = settlementMonthKeyOf(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15)));
+    // The money was collected in the middle of last month.
+    await db.paymentTransaction.update({ where: { id: o.transactionId }, data: { occurredAt: new Date(`${lastMonth}-15T03:00:00.000Z`) } });
+    const lastDraft = (await generateSettlementForVendor(t.vendor.id, lastMonth)).settlement;
+    expect(lastDraft.payoutableAmountCents).toBe(BigInt(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS));
+
+    // Still open: last month cannot be locked.
+    expect(await lock(lastDraft.id)).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${lastDraft.id}`);
+    expect(await lockedAt(lastDraft.id)).toBeNull();
+
+    // Finance refunds at PayUni and closes the work item this month: D-32 / F-039 book the refund into this month.
+    await expect(closeAtProvider(o)).resolves.toMatchObject({ status: "closed", providerRefund: { monthKey: thisMonth } });
+    // Last month's own refunds did not change, so it locks as generated, paying the payment out.
+    expect(await lock(lastDraft.id)).toBe("redirect:/admin/billing/settlements");
+    const lastLocked = await db.settlement.findUniqueOrThrow({ where: { id: lastDraft.id }, select: { lockedAt: true, refundAmountCents: true, payoutableAmountCents: true, finalPayoutAmountCents: true } });
+    expect(lastLocked).toEqual({
+      lockedAt: expect.any(Date), refundAmountCents: BigInt(0),
+      payoutableAmountCents: BigInt(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS), finalPayoutAmountCents: BigInt(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS),
+    });
+    // This month carries the matching deduction: the refund and both fees come back, nothing is earned.
+    expect(await merchantSettlement(t.vendor.id, thisMonth)).toMatchObject({
+      grossRevenueBeforeRefundCents: 0,
+      refundAmountCents: PRICE_CENTS,
+      gatewayFeeRefundCents: GATEWAY_FEE_CENTS,
+      platformFeeRefundCents: PLATFORM_FEE_CENTS,
+      payoutableAmountCents: -(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS),
+    });
+    const thisDraft = (await generateSettlementForVendor(t.vendor.id, thisMonth)).settlement;
+    expect(thisDraft).toMatchObject({ payoutableAmountCents: BigInt(-(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS)), finalPayoutAmountCents: BigInt(0) });
+  });
+
+  it("the close action sends a refunded-at-PayUni close without a note back to the work item, then books it with one", async () => {
+    await signInFinance();
+    const t = await tenant("action-note");
+    const o = await oversoldPayment(t);
+    const closeForm = (note: string) => {
+      const form = new FormData();
+      form.set("id", o.workItemId);
+      form.set("reason", "refunded_at_provider");
+      form.set("note", note);
+      form.set("confirm", "yes");
+      return form;
+    };
+    const run = async (form: FormData) => {
+      try {
+        await closeManualReconciliationAction(form);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      return "no-redirect";
+    };
+    expect(await run(closeForm(""))).toBe(`redirect:/admin/billing/webhooks/${o.workItemId}?closeError=note_required_provider_refund`);
+    expect(await refundRows(o.transactionId)).toEqual([]);
+    expect(await run(closeForm("合成：PayUni 退款編號 R-1"))).toBe(`redirect:/admin/billing/webhooks/${o.workItemId}?close=refund_booked`);
+    expect(await refundRows(o.transactionId)).toHaveLength(1);
+  });
+
+  it("the settlements page lists the work items that refused the lock, each linked to its page, and only this vendor's", async () => {
+    await signInFinance();
+    const blocked = await tenant("page-a");
+    const other = await tenant("page-b");
+    const first = await oversoldPayment(blocked);
+    // Restock the one unit so the same product can be oversold a second time.
+    await db.product.update({ where: { id: blocked.product.id }, data: { inventory: 1 } });
+    const second = await oversoldPayment(blocked);
+    const foreign = await oversoldPayment(other);
+    const settlement = (await generateSettlementForVendor(blocked.vendor.id, settlementMonthKeyOf(new Date()))).settlement;
+    const refused = await lock(settlement.id);
+    expect(refused).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${settlement.id}`);
+
+    const html = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ error: "oversold_refund_pending", settlement: settlement.id }) }));
+    expect(html).toContain('data-testid="oversold-lock-blockers"');
+    expect(html).toContain(`href="/admin/billing/webhooks/${first.workItemId}"`);
+    expect(html).toContain(`href="/admin/billing/webhooks/${second.workItemId}"`);
+    expect(html).not.toContain(`href="/admin/billing/webhooks/${foreign.workItemId}"`);
+    expect(html).toContain("（2 筆）");
+    // A malformed or unknown settlement id lists nothing.
+    for (const id of ["../x", "unknown-settlement"]) {
+      const plain = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ error: "oversold_refund_pending", settlement: id }) }));
+      expect(plain).not.toContain('data-testid="oversold-lock-blockers"');
+    }
   });
 
   it("counts open refunds collected in or before the month, never later ones or closed ones", async () => {

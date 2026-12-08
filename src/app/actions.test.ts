@@ -211,6 +211,10 @@ vi.mock("@/lib/settlement-period", () => ({
   settlementLockErrorCode: (error: unknown) => error instanceof mocks.SettlementInputsChangedError
     ? "stale_settlement"
     : error instanceof mocks.SettlementOversoldRefundPendingError ? "oversold_refund_pending" : null,
+  // Same paths as the real settlementLockErrorRedirect (settlement-period.test.ts).
+  settlementLockErrorRedirect: (error: unknown, settlementId: string) => error instanceof mocks.SettlementInputsChangedError
+    ? "/admin/billing/settlements?error=stale_settlement"
+    : `/admin/billing/settlements?error=oversold_refund_pending&settlement=${settlementId}`,
 }));
 // F-052: the withholding-snapshot proof has its own PostgreSQL contract
 // (src/lib/affiliate-remuneration.db.test.ts); the action tests below verify
@@ -7029,7 +7033,8 @@ describe("FIN-02 settlement mutation invariants", () => {
 
   it.each([
     ["refunds or carries changed after it was calculated (F-039)", () => new mocks.SettlementInputsChangedError(), "stale_settlement"],
-    ["vendor still has an open oversold refund (A9-01)", () => new mocks.SettlementOversoldRefundPendingError(), "oversold_refund_pending"],
+    // Review MINOR-1: the page lists this settlement's blocking work items.
+    ["vendor still has an open oversold refund (A9-01)", () => new mocks.SettlementOversoldRefundPendingError(), `oversold_refund_pending&settlement=${settlement.id}`],
   ])("refuses to lock a settlement whose %s", async (_label, error, code) => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
     mocks.assertSettlementLockable.mockRejectedValueOnce(error());

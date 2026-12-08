@@ -780,6 +780,33 @@ async function reconcilePlatformSubscription(
   return subscription;
 }
 
+/**
+ * The fee refunds a provider refund webhook books. Normally the provider's
+ * reported values. A9-01 review MINOR-3: a full refund of an oversold payment
+ * (`paymentOversold`, A7 / A8-04) returns both remaining fees instead, under
+ * the 2026-12-05 policy (an oversold payment was never a sale, so the merchant
+ * bears no fee): the same amounts the platform PayUni refund pre-fills and the
+ * provider-side close books. Read from server records only, never negative.
+ * A partial refund keeps the reported fees; the full refund of the rest then
+ * returns whatever is left.
+ */
+async function webhookRefundFeeRefunds(
+  db: Prisma.TransactionClient,
+  input: { payload: PaymentWebhookPayloadInput; vendorId: string; transaction: PaymentTransaction },
+) {
+  if (input.payload.eventType !== "refunded" || !paymentOversoldMarker(input.transaction.metadata)) {
+    return { gatewayFeeRefundCents: input.payload.gatewayFeeRefundCents, platformFeeRefundCents: input.payload.platformFeeRefundCents };
+  }
+  const processed = await db.refundRecord.aggregate({
+    where: { vendorId: input.vendorId, paymentTransactionId: input.transaction.id, status: "processed" },
+    _sum: { gatewayFeeRefundCents: true, platformFeeRefundCents: true },
+  });
+  return {
+    gatewayFeeRefundCents: Math.max(0, input.transaction.gatewayFeeCents - (processed._sum.gatewayFeeRefundCents ?? 0)),
+    platformFeeRefundCents: Math.max(0, input.transaction.platformFeeCents - (processed._sum.platformFeeRefundCents ?? 0)),
+  };
+}
+
 async function applyPaymentRefundsInWebhook(
   db: Prisma.TransactionClient,
   input: {
@@ -797,6 +824,7 @@ async function applyPaymentRefundsInWebhook(
   // F-039: the server's processing month (past any locked month), never
   // the provider-reported event time.
   const settlementMonthKey = await refundSettlementMonthKey(db, input.vendorId, new Date());
+  const feeRefunds = await webhookRefundFeeRefunds(db, input);
   const refundRecord = await db.refundRecord.create({
     data: {
       vendorId: input.vendorId,
@@ -804,8 +832,7 @@ async function applyPaymentRefundsInWebhook(
       providerEventId: input.payload.eventId,
       monthKey: settlementMonthKey,
       refundAmountCents: input.payload.refundAmountCents,
-      gatewayFeeRefundCents: input.payload.gatewayFeeRefundCents,
-      platformFeeRefundCents: input.payload.platformFeeRefundCents,
+      ...feeRefunds,
       reason: input.payload.refundReason,
     },
   });

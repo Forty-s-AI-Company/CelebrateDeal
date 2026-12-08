@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   nextSettlementMonthKey,
+  OPEN_OVERSOLD_LOCK_SCAN_LIMIT,
+  openOversoldRefundsBlockingLock,
+  oversoldRefundsBlockingLock,
   SettlementInputsChangedError,
   settlementLockErrorCode,
+  settlementLockErrorRedirect,
   SettlementOversoldRefundPendingError,
   splitNetPayable,
 } from "@/lib/settlement-period";
@@ -14,6 +18,56 @@ describe("settlementLockErrorCode (F-039, A9-01)", () => {
     expect(settlementLockErrorCode(new SettlementOversoldRefundPendingError())).toBe("oversold_refund_pending");
     expect(settlementLockErrorCode(new Error("oversold_refund_pending"))).toBeNull();
     expect(settlementLockErrorCode("stale_settlement")).toBeNull();
+  });
+
+  it("returns to the settlements page; an oversold refusal also names the settlement (review MINOR-1)", () => {
+    expect(settlementLockErrorRedirect(new SettlementInputsChangedError(), "settlement-1")).toBe("/admin/billing/settlements?error=stale_settlement");
+    expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "settlement-1"))
+      .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=settlement-1");
+    // The id is encoded, never spliced into the address as is.
+    expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "a&b=c"))
+      .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=a%26b%3Dc");
+    expect(settlementLockErrorRedirect(new Error("other"), "settlement-1")).toBe("/admin/billing/settlements");
+  });
+});
+
+describe("oversold refunds blocking a lock (A9-01)", () => {
+  const settlement = { vendorId: "vendor-a", monthKey: "2026-11" };
+
+  function fakeTx(eventCount: number, collectedLaterIds: string[] = []) {
+    const events = Array.from({ length: eventCount }, (_, index) => ({ id: `event-${index}`, eventId: `manual:oversold:payment-${index}` }));
+    const findMany = vi.fn(async ({ take }: { take: number }) => events.slice(0, take));
+    const paymentFindMany = vi.fn(async () => collectedLaterIds.map((id) => ({ id })));
+    return { tx: { webhookEvent: { findMany }, paymentTransaction: { findMany: paymentFindMany } } as never, findMany, paymentFindMany };
+  }
+
+  it("lists every open work item except payments collected after the month, bound to the vendor", async () => {
+    const { tx, findMany, paymentFindMany } = fakeTx(3, ["payment-2"]);
+    await expect(oversoldRefundsBlockingLock(tx, settlement)).resolves.toEqual({
+      items: [
+        { webhookEventId: "event-0", paymentTransactionId: "payment-0" },
+        { webhookEventId: "event-1", paymentTransactionId: "payment-1" },
+      ],
+      scanLimitReached: false,
+    });
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: "vendor-a" }), take: OPEN_OVERSOLD_LOCK_SCAN_LIMIT }));
+    expect(paymentFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-a", id: { in: ["payment-0", "payment-1", "payment-2"] }, occurredAt: { gte: new Date("2026-12-01T00:00:00.000Z") } },
+    }));
+    await expect(openOversoldRefundsBlockingLock(tx, settlement)).resolves.toBe(2);
+  });
+
+  it("fails closed at the scan limit, even when every read payment was collected later (review NIT-2)", async () => {
+    const later = Array.from({ length: OPEN_OVERSOLD_LOCK_SCAN_LIMIT }, (_, index) => `payment-${index}`);
+    const { tx } = fakeTx(OPEN_OVERSOLD_LOCK_SCAN_LIMIT, later);
+    await expect(oversoldRefundsBlockingLock(tx, settlement)).resolves.toEqual({ items: [], scanLimitReached: true });
+    await expect(openOversoldRefundsBlockingLock(tx, settlement)).resolves.toBe(OPEN_OVERSOLD_LOCK_SCAN_LIMIT);
+  });
+
+  it("does not block without open work items", async () => {
+    const { tx, paymentFindMany } = fakeTx(0);
+    await expect(openOversoldRefundsBlockingLock(tx, settlement)).resolves.toBe(0);
+    expect(paymentFindMany).not.toHaveBeenCalled();
   });
 });
 

@@ -10,6 +10,8 @@ type RefundSnapshot = {
 };
 
 export type ExistingPaymentSnapshot = {
+  /** The PaymentTransaction id; needed to recognise its A9-01 provider-side refund booking. */
+  id?: string;
   status: string;
   grossAmountCents: number;
   refundedAmountCents: number;
@@ -32,6 +34,29 @@ function hasAmbiguousPayUniRefundIdentity(input: PaymentWebhookInvariantInput, e
   const processed = existing.refunds.filter((refund) => refund.status === undefined || refund.status === "processed");
   return processed.some((refund) => refund.providerEventId === tradeNo)
     || (input.eventId === tradeNo && processed.length > 0);
+}
+
+/**
+ * A9-01: the RefundRecord.providerEventId under which closing an oversold
+ * refund work item as "refunded in the PayUni back office" books that refund
+ * (`manual-close:oversold:<PaymentTransaction id>`).
+ */
+export const OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX = "manual-close:oversold:";
+
+/**
+ * A9-01 review MINOR-3: platform finance already booked the PayUni back-office
+ * refund of this oversold payment when closing its work item, and PayUni then
+ * notifies that same refund. It carries the booking's own amount, on a payment
+ * the booking left fully refunded, so it is a replay of a booked refund: the
+ * event is processed as a duplicate (no second RefundRecord, no amount or
+ * status change) instead of failing and waiting for finance to dismiss it.
+ */
+function isOversoldProviderRefundReplay(input: PaymentWebhookInvariantInput, existing: ExistingPaymentSnapshot) {
+  if (!existing.id || existing.status !== "refunded") return false;
+  const bookingId = `${OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX}${existing.id}`;
+  return existing.refunds.some((refund) => refund.providerEventId === bookingId
+    && (refund.status === undefined || refund.status === "processed")
+    && refund.refundAmountCents === input.refundAmountCents);
 }
 
 type PaymentWebhookInvariantInput = {
@@ -101,6 +126,9 @@ export function validatePaymentWebhookInvariants(
     ) {
       throw new Error("退款 webhook 事件類型與既存退款紀錄不一致。");
     }
+    return { duplicateRefundEvent: true, remainingRefundableCents };
+  }
+  if (isOversoldProviderRefundReplay(input, existing)) {
     return { duplicateRefundEvent: true, remainingRefundableCents };
   }
 

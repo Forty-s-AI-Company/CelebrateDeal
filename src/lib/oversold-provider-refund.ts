@@ -1,6 +1,9 @@
 import type { Prisma } from "@prisma/client";
+import { auditSnapshot } from "@/lib/audit";
+import { SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
 import { applyPaymentRefundAccounting, calculateNetReferenceAmountCents } from "@/lib/payment-refund-accounting";
 import { applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
+import { OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX } from "@/lib/payment-webhook-invariants";
 import { paymentOversoldMarker } from "@/lib/payment-webhook-manual-reconciliation";
 import { refundSettlementMonthKey } from "@/lib/settlement-period";
 
@@ -17,20 +20,28 @@ import { refundSettlementMonthKey } from "@/lib/settlement-period";
  * the two ways of finishing the work item give the merchant the same
  * settlement.
  *
+ * The refund's settlement month follows D-32 / F-039 like every other refund:
+ * the month the close happens (past any locked month), not the month the money
+ * was collected. When the collection month was already locked and paid out,
+ * the merchant was paid for the payment then, and this month deducts it back
+ * (A9-01 review MAJOR-1, option B).
+ *
  * Every amount comes from server records: the payment row (bound to its
  * vendor) minus its processed refunds. Nothing is taken from the form and no
  * provider is called. One booking per payment: the RefundRecord's
  * `providerEventId` is keyed by the payment id under the partial unique index
  * ("paymentTransactionId","providerEventId"), and the caller only books while
  * closing a still-open work item, so a replay or a second close books nothing.
+ * A later PayUni notice of the same refund is a processed duplicate
+ * (payment-webhook-invariants.ts).
  */
-const PROVIDER_REFUND_EVENT_PREFIX = "manual-close:oversold:";
 const REFUND_REASON = "售完退款：已在金流後台全額退款（平台財務結案記帳）";
 const REFUNDABLE_STATUSES = new Set(["paid", "partially_refunded"]);
+export const OVERSOLD_PROVIDER_REFUND_AUDIT_ACTION = "refund_payment_transaction";
 
 /** The RefundRecord.providerEventId of the booking for one payment. */
 export function oversoldProviderRefundEventId(paymentTransactionId: string) {
-  return `${PROVIDER_REFUND_EVENT_PREFIX}${paymentTransactionId}`;
+  return `${OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX}${paymentTransactionId}`;
 }
 
 export type OversoldProviderRefundBooking = {
@@ -46,7 +57,7 @@ export type OversoldProviderRefundOutcome =
   | { status: "booked"; booking: OversoldProviderRefundBooking; postRefund: OversoldProviderPostRefund }
   /** A platform refund to this payment is still waiting for PayUni; nothing may be booked beside it. */
   | { status: "refund_in_progress" }
-  /** Not an oversold payment of this vendor, or nothing left to refund: nothing is booked. */
+  /** Not an oversold buyer-order payment of this vendor, or nothing left to refund: nothing is booked. */
   | { status: "not_applicable" };
 
 export type OversoldProviderPostRefund = {
@@ -57,6 +68,16 @@ export type OversoldProviderPostRefund = {
   refundAmountCents: number;
   previousRefundedAmountCents: number;
   commerceOrderRefund: PostRefundCommerceOrderRefund;
+};
+
+/** Who books the refund; written to the payment's own audit trail. */
+export type OversoldProviderRefundActor = {
+  actorId: string;
+  actorLabel: string;
+  ipAddress: string | null;
+  userAgent: string | null;
+  /** The finance note (PayUni refund number or date), required by the close. */
+  note: string | null;
 };
 
 export class OversoldProviderRefundConflictError extends Error {
@@ -76,6 +97,17 @@ export async function oversoldPaymentHasPendingRefund(
   }) > 0;
 }
 
+/** The fields of a payment its refund audit rows show (no buyer data). */
+function transactionAuditFields(transaction: { status: string; grossAmountCents: number; refundedAmountCents: number; gatewayFeeCents: number; platformFeeCents: number }) {
+  return {
+    status: transaction.status,
+    grossAmountCents: transaction.grossAmountCents,
+    refundedAmountCents: transaction.refundedAmountCents,
+    gatewayFeeCents: transaction.gatewayFeeCents,
+    platformFeeCents: transaction.platformFeeCents,
+  };
+}
+
 /**
  * Books the provider-side full refund of one oversold payment inside the
  * caller's Serializable transaction. Call it only while closing that payment's
@@ -83,10 +115,14 @@ export async function oversoldPaymentHasPendingRefund(
  */
 export async function bookOversoldProviderRefund(
   tx: Prisma.TransactionClient,
-  input: { vendorId: string; paymentTransactionId: string; now: Date },
+  input: { vendorId: string; paymentTransactionId: string; now: Date; actor: OversoldProviderRefundActor },
 ): Promise<OversoldProviderRefundOutcome> {
+  // Only a buyer-order payment is ever oversold (A7 / A8-04): the same filter
+  // the settlement uses for merchant revenue (a buyer order, or an unclassified
+  // payment with a commerce order). So no plan subscription refund projection
+  // is needed here; any other payment is refused.
   const transaction = await tx.paymentTransaction.findFirst({
-    where: { id: input.paymentTransactionId, vendorId: input.vendorId },
+    where: { id: input.paymentTransactionId, vendorId: input.vendorId, ...SETTLEMENT_REVENUE_TRANSACTION_WHERE },
   });
   // Only a payment the payment pipeline itself marked as oversold is refunded here.
   if (!transaction || !paymentOversoldMarker(transaction.metadata) || !REFUNDABLE_STATUSES.has(transaction.status)) {
@@ -106,7 +142,7 @@ export async function bookOversoldProviderRefund(
   // everything not yet returned is returned now (never negative).
   const gatewayFeeRefundCents = Math.max(0, transaction.gatewayFeeCents - (processed._sum.gatewayFeeRefundCents ?? 0));
   const platformFeeRefundCents = Math.max(0, transaction.platformFeeCents - (processed._sum.platformFeeRefundCents ?? 0));
-  // F-039: the server's completion month, past any locked month (same as every other refund path).
+  // D-32 / F-039: the server's completion month, past any locked month (same as every other refund path).
   const monthKey = await refundSettlementMonthKey(tx, transaction.vendorId, input.now);
   const eventIdentity = oversoldProviderRefundEventId(transaction.id);
 
@@ -170,9 +206,32 @@ export async function bookOversoldProviderRefund(
     occurredAt: input.now,
   });
 
+  const booking = { refundRecordId: refund.id, refundAmountCents, gatewayFeeRefundCents, platformFeeRefundCents, monthKey };
+  // A9-01 review MINOR-4: the payment's own audit trail shows this refund, like
+  // the platform PayUni refund's `refund_payment_transaction` row.
+  await tx.auditLog.create({
+    data: {
+      vendorId: transaction.vendorId,
+      actorId: input.actor.actorId,
+      actorLabel: input.actor.actorLabel,
+      action: OVERSOLD_PROVIDER_REFUND_AUDIT_ACTION,
+      targetType: "PaymentTransaction",
+      targetId: transaction.id,
+      before: auditSnapshot(transactionAuditFields(transaction)),
+      after: auditSnapshot({
+        ...transactionAuditFields({ ...transaction, status: "refunded", refundedAmountCents: transaction.grossAmountCents }),
+        source: "oversold_refunded_at_provider_close",
+        providerRefund: booking,
+        closeNote: input.actor.note,
+      }),
+      ipAddress: input.actor.ipAddress,
+      userAgent: input.actor.userAgent,
+    },
+  });
+
   return {
     status: "booked",
-    booking: { refundRecordId: refund.id, refundAmountCents, gatewayFeeRefundCents, platformFeeRefundCents, monthKey },
+    booking,
     postRefund: {
       vendorId: transaction.vendorId,
       paymentTransactionId: transaction.id,

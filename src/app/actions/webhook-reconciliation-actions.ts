@@ -72,6 +72,10 @@ export async function closeManualReconciliationAction(formData: FormData) {
   if (result.status === "refund_in_progress") {
     redirect(`${detailPath}?closeError=refund_in_progress`);
   }
+  // A9-01 review MINOR-4: booking that refund needs the PayUni refund number or date; nothing was written.
+  if (result.status === "note_required") {
+    redirect(`${detailPath}?closeError=note_required_provider_refund`);
+  }
 
   revalidatePath(WEBHOOKS_PATH);
   revalidatePath(detailPath);

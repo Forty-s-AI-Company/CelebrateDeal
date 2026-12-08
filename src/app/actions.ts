@@ -96,7 +96,7 @@ import {
   SettlementAdjustmentError,
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
-import { assertSettlementLockable, refundSettlementMonthKey, settlementLockErrorCode } from "@/lib/settlement-period";
+import { assertSettlementLockable, refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
@@ -1401,7 +1401,7 @@ export async function lockSettlementAction(formData: FormData) {
       return locked;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
-    if (settlementLockErrorCode(error)) redirect(`/admin/billing/settlements?error=${settlementLockErrorCode(error)}`);
+    if (settlementLockErrorCode(error)) redirect(settlementLockErrorRedirect(error, settlement.id));
     if (error instanceof SettlementMutationConflict || error instanceof CoursePayoutMutationConflict || isSettlementMutationConflict(error)) {
       redirect("/admin/billing/settlements?error=conflict");
     }

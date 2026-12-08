@@ -193,46 +193,82 @@ export class SettlementOversoldRefundPendingError extends Error {
   }
 }
 
-/** Bounded read: a vendor never has anywhere near this many open oversold work items. */
-const OPEN_OVERSOLD_LOCK_SCAN_LIMIT = 500;
+/**
+ * Bounded read: a vendor never has anywhere near this many open oversold work
+ * items. Reaching it blocks the lock outright (review NIT-2: fail closed), so
+ * the order of the read can never let an unread work item through.
+ */
+export const OPEN_OVERSOLD_LOCK_SCAN_LIMIT = 500;
+
+export type OversoldRefundsBlockingLock = {
+  /** The open work items (WebhookEvent id and the payment id its server-made id names) that block. */
+  items: Array<{ webhookEventId: string; paymentTransactionId: string }>;
+  /** The vendor has at least OPEN_OVERSOLD_LOCK_SCAN_LIMIT open work items: the lock is refused. */
+  scanLimitReached: boolean;
+};
 
 /**
- * A9-01: how many of the vendor's open oversold refund work items (A7 and
- * A8-04, `manual:oversold:<payment id>`) can affect this settlement month.
- * Each such payment is counted as merchant revenue (and its fees as merchant
- * cost) in the month it was collected, and its refund, which returns the
- * amount and both fees, is not booked yet. Locking now would pay the merchant
- * for an order that never happened and leave the refund to claw it back from
- * a later month.
+ * A9-01: the vendor's open oversold refund work items (A7 and A8-04,
+ * `manual:oversold:<payment id>`) that block locking this settlement month.
  *
- * Conservative on purpose: every open work item blocks unless its payment, read
- * for this vendor, was collected after this month ended (only those can
- * neither be in this month's revenue nor have their refund booked into it).
- * A work item from an earlier, possibly already locked month also blocks,
- * because its refund will be booked into the first unlocked month.
+ * What the check is for (review MAJOR-1, option B: D-32 / F-039 unchanged):
+ * such a payment is counted as merchant revenue in the month it was
+ * collected, and its refund, booked when finance finishes the work item, goes
+ * into the month the refund completes (past any locked month). The check makes
+ * finance book every oversold refund before a month that contains or follows
+ * its collection is locked, so the deduction is guaranteed to be in the next
+ * open month's settlement. It does NOT keep the money from being paid out
+ * first: when the collection month is locked after the refund is booked in a
+ * later month, that month pays the payment out and the refund month deducts it
+ * back (a negative month carries forward).
+ *
+ * Every open work item blocks unless its payment, read for this vendor, was
+ * collected after this month ended (it can affect neither this month's revenue
+ * nor, yet, a refund booked into it). A work item collected in an earlier,
+ * possibly already locked month also blocks (review MINOR-1: kept on purpose;
+ * the settlements page lists the blocking work items).
  */
+export async function oversoldRefundsBlockingLock(
+  tx: Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction">,
+  settlement: Pick<Settlement, "vendorId" | "monthKey">,
+): Promise<OversoldRefundsBlockingLock> {
+  const open = await tx.webhookEvent.findMany({
+    where: { vendorId: settlement.vendorId, ...openOversoldReconciliationWhere() },
+    select: { id: true, eventId: true },
+    orderBy: { createdAt: "asc" },
+    take: OPEN_OVERSOLD_LOCK_SCAN_LIMIT,
+  });
+  const scanLimitReached = open.length >= OPEN_OVERSOLD_LOCK_SCAN_LIMIT;
+  if (open.length === 0) return { items: [], scanLimitReached };
+  const candidates = open.map((event) => ({
+    webhookEventId: event.id,
+    paymentTransactionId: event.eventId.slice(OVERSOLD_RECONCILIATION_EVENT_PREFIX.length),
+  }));
+  const collectedLater = await tx.paymentTransaction.findMany({
+    where: {
+      vendorId: settlement.vendorId,
+      id: { in: candidates.map((item) => item.paymentTransactionId) },
+      occurredAt: { gte: monthRange(settlement.monthKey).end },
+    },
+    select: { id: true },
+  });
+  const later = new Set(collectedLater.map((payment) => payment.id));
+  return { items: candidates.filter((item) => !later.has(item.paymentTransactionId)), scanLimitReached };
+}
+
+/** How many open oversold refund work items block locking this month (the scan limit counts as blocking). */
 export async function openOversoldRefundsBlockingLock(
   tx: Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction">,
   settlement: Pick<Settlement, "vendorId" | "monthKey">,
 ) {
-  const open = await tx.webhookEvent.findMany({
-    where: { vendorId: settlement.vendorId, ...openOversoldReconciliationWhere() },
-    select: { eventId: true },
-    orderBy: { createdAt: "asc" },
-    take: OPEN_OVERSOLD_LOCK_SCAN_LIMIT,
-  });
-  if (open.length === 0) return 0;
-  const paymentIds = open.map((event) => event.eventId.slice(OVERSOLD_RECONCILIATION_EVENT_PREFIX.length));
-  const collectedLater = await tx.paymentTransaction.count({
-    where: { vendorId: settlement.vendorId, id: { in: paymentIds }, occurredAt: { gte: monthRange(settlement.monthKey).end } },
-  });
-  return paymentIds.length - collectedLater;
+  const blocking = await oversoldRefundsBlockingLock(tx, settlement);
+  return blocking.scanLimitReached ? Math.max(blocking.items.length, OPEN_OVERSOLD_LOCK_SCAN_LIMIT) : blocking.items.length;
 }
 
 /**
  * Every check a settlement must pass inside its Serializable lock
- * transaction: unchanged refunds and carries (F-039), and no unfinished
- * oversold refund that this month would pay out (A9-01).
+ * transaction: unchanged refunds and carries (F-039), and every oversold
+ * refund that this month could pay out already booked (A9-01).
  */
 export async function assertSettlementLockable(
   tx: LockGuardDb,
@@ -247,4 +283,18 @@ export function settlementLockErrorCode(error: unknown) {
   if (error instanceof SettlementInputsChangedError) return "stale_settlement" as const;
   if (error instanceof SettlementOversoldRefundPendingError) return "oversold_refund_pending" as const;
   return null;
+}
+
+/**
+ * Where a refused lock returns: the settlements page with the error code of
+ * `settlementLockErrorCode`. A lock refused over open oversold refunds also
+ * names the settlement, so the page can list the work items that block it
+ * (review MINOR-1). Call only when `settlementLockErrorCode(error)` is not null.
+ */
+export function settlementLockErrorRedirect(error: unknown, settlementId: string) {
+  const code = settlementLockErrorCode(error);
+  if (!code) return "/admin/billing/settlements";
+  const params = new URLSearchParams({ error: code });
+  if (code === "oversold_refund_pending") params.set("settlement", settlementId);
+  return `/admin/billing/settlements?${params.toString()}`;
 }
