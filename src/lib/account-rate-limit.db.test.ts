@@ -6,6 +6,7 @@ import {
   ACCOUNT_RATE_LIMITS,
   accountLockRemainingSeconds,
   accountRateLimitKeyHash,
+  clearAccountLimits,
   lockAccount,
   checkAccountRateLimit,
   consumeAccountRateLimit,
@@ -113,6 +114,44 @@ describe("account rate limit (PostgreSQL)", () => {
     await consumeAccountRateLimit("password_reset_request", track("password_reset_request", subject("fresh")));
 
     expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) } })).toBe(0);
+  });
+
+  it("A8-06: sweepStale false leaves idle buckets alone", async () => {
+    const stale = track("password_reset_request", subject("stale-kept"));
+    await consumeAccountRateLimit("password_reset_request", stale);
+    await getDb().accountRateLimitBucket.update({
+      where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) },
+      data: { updatedAt: new Date(Date.now() - 25 * 60 * 60_000), windowStartedAt: new Date(Date.now() - 25 * 60 * 60_000) },
+    });
+
+    const user = track("account_email_code_failures", subject("no-sweep"));
+    await expect(consumeAccountRateLimit("account_email_code_failures", user, getDb(), { sweepStale: false })).resolves.toMatchObject({ allowed: true, count: 1 });
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) } })).toBe(1);
+  });
+
+  it("A8-06: clearAccountLimits removes only the named scopes of one subject", async () => {
+    const user = track("account_email_code_failures", subject("clear"));
+    track("account_email_code_lock", user);
+    track("mfa_verification_failures", user);
+    const other = track("account_email_code_failures", subject("clear-other"));
+    track("account_email_code_lock", other);
+    for (const subjectId of [user, other]) {
+      await consumeAccountRateLimit("account_email_code_failures", subjectId);
+      await lockAccount("account_email_code_lock", subjectId);
+    }
+    await consumeAccountRateLimit("mfa_verification_failures", user);
+
+    await clearAccountLimits(["account_email_code_failures"], user);
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("account_email_code_failures", user) } })).toBe(0);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", user)).toBeGreaterThan(0);
+
+    await clearAccountLimits(["account_email_code_failures", "account_email_code_lock"], user);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", user)).toBe(0);
+    // Other scopes of the same subject and the same scopes of another subject stay.
+    expect((await consumeAccountRateLimit("mfa_verification_failures", user)).count).toBe(2);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", other)).toBeGreaterThan(0);
+    expect((await consumeAccountRateLimit("account_email_code_failures", other)).count).toBe(2);
+    await expect(clearAccountLimits(["account_email_code_lock"], "")).rejects.toThrow(/subject is required/u);
   });
 
   it("caps login attempts per address at 10 per 15 minutes (#462 m4)", async () => {

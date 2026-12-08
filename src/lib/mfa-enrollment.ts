@@ -69,7 +69,7 @@ export async function startMfaEnrollment(formData: FormData): Promise<MfaEnrollm
 /** Where the setup page goes after an e-mail code step, and the fixed query it shows. */
 export type MfaEnrollmentEmailStepResult = { destination: string; query: string };
 
-type EmailCodeOutcome = "sent" | "has_factor" | "session_stale" | "rate_limited" | "failed" | "verified" | "invalid" | "expired";
+type EmailCodeOutcome = "sent" | "has_factor" | "session_stale" | "rate_limited" | "locked" | "failed" | "verified" | "invalid" | "expired";
 
 /** Fixed result queries per purpose; enrolment keeps its original names. */
 const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcome, string>> = {
@@ -79,6 +79,7 @@ const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcom
     // n-5: the sign-in ended before a code was sent; nothing about enrolment failed.
     session_stale: "error=mfa_email_session_stale",
     rate_limited: "error=mfa_email_rate_limited",
+    locked: "error=mfa_email_locked",
     failed: "error=mfa_email_failed",
     verified: "updated=mfa_email_verified",
     invalid: "error=mfa_email_code",
@@ -89,6 +90,7 @@ const EMAIL_CODE_QUERIES: Record<AccountEmailCodePurpose, Record<EmailCodeOutcom
     has_factor: "updated=email_change_otp_not_required",
     session_stale: "error=email_change_otp_session_stale",
     rate_limited: "error=email_change_otp_rate_limited",
+    locked: "error=email_change_otp_locked",
     failed: "error=email_change_otp_failed",
     verified: "updated=email_change_otp_verified",
     invalid: "error=email_change_otp_code",

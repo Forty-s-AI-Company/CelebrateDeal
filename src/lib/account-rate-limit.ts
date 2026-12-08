@@ -44,6 +44,10 @@ export const ACCOUNT_RATE_LIMITS = {
   // guesses a day) is counted from UserMfaEnrollmentEmailChallenge rows
   // instead, so a password reset, which deletes them, lifts it.
   mfa_enrollment_email_code: { limit: 3, windowMs: 15 * 60_000 },
+  // A8-06: wrong e-mail codes per account, all sessions and purposes
+  // together. The tenth within the window locks code entry and sending for
+  // the account (`account_email_code_lock`); a correct code clears it.
+  account_email_code_failures: { limit: 10, windowMs: 15 * 60_000 },
   // Failed TOTP/recovery-code verifications per account per day; beyond the
   // limit each further failure locks verification for an hour (#462 m3).
   mfa_verification_failures: { limit: 50, windowMs: 24 * 60 * 60_000 },
@@ -84,6 +88,9 @@ export type AccountRateLimitScope = keyof typeof ACCOUNT_RATE_LIMITS;
 /** Time-boxed locks set after a limit is exceeded (same table, own scope). */
 export const ACCOUNT_LOCKS = {
   mfa_verification_lock: { durationMs: 60 * 60_000 },
+  // A8-06: e-mail code entry and sending for an account without a factor,
+  // after `account_email_code_failures` was reached. A password reset lifts it.
+  account_email_code_lock: { durationMs: 60 * 60_000 },
   // Not an account lock: the Cloudflare Stream ready job stops asking about a
   // video for 6 h after Cloudflare answered 404 (upload never finished, or
   // the direct-upload URL expired).
@@ -105,11 +112,17 @@ export function accountRateLimitKeyHash(scope: AccountRateLimitScope | AccountLo
   return createHash("sha256").update(`celebratedeal:account-rate-limit:v1\u0000${scope}\u0000${subject}`).digest("hex");
 }
 
-/** Counts one attempt for `subject` and reports whether it is within the limit. */
+/**
+ * Counts one attempt for `subject` and reports whether it is within the limit.
+ * `sweepStale: false` skips the best-effort sweep of idle buckets, for callers
+ * inside an interactive transaction: the sweep would hold other keys' rows
+ * until commit, and a failed statement there would abort the transaction.
+ */
 export async function consumeAccountRateLimit(
   scope: AccountRateLimitScope,
   subject: string,
   db: RawClient = getDb(),
+  options: { sweepStale?: boolean } = {},
 ): Promise<AccountRateLimitDecision> {
   if (!subject) throw new Error("account rate limit subject is required");
   const { limit, windowMs } = ACCOUNT_RATE_LIMITS[scope];
@@ -142,7 +155,7 @@ export async function consumeAccountRateLimit(
   if (!row) throw new Error("account rate limit returned no row");
   const count = Number(row.count);
 
-  if (row.created) {
+  if (row.created && options.sweepStale !== false) {
     try {
       await db.$executeRaw`
         DELETE FROM "AccountRateLimitBucket"
@@ -180,6 +193,20 @@ export async function refundAccountRateLimit(scope: RefundableAccountRateLimitSc
   const keyHash = accountRateLimitKeyHash(scope, subject);
   await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
   await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
+}
+
+/**
+ * Clears the A8-06 e-mail code failure count and lock of one account: a
+ * correct code clears the count, a completed password reset both. Only these
+ * scopes: clearing any other security limit would let failures go uncounted.
+ */
+export type ClearableAccountLimitScope = "account_email_code_failures" | "account_email_code_lock";
+
+export async function clearAccountLimits(scopes: readonly ClearableAccountLimitScope[], subject: string, db: RawClient = getDb()) {
+  if (!subject) throw new Error("account rate limit subject is required");
+  if (scopes.length === 0) return;
+  const keyHashes = scopes.map((scope) => accountRateLimitKeyHash(scope, subject));
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" IN (${Prisma.join(keyHashes)})`;
 }
 
 /**

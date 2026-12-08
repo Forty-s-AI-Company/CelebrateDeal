@@ -161,6 +161,7 @@ describe("completeMfaEnrollment", () => {
       // n-5: a sign-in that ended before the send says so, not "MFA was not enabled".
       [{ status: "session_stale" }, "error=mfa_email_session_stale"],
       [{ status: "rate_limited", retryAfterSeconds: 60 }, "error=mfa_email_rate_limited"],
+      [{ status: "locked", retryAfterSeconds: 3600 }, "error=mfa_email_locked"],
       [{ status: "failed" }, "error=mfa_email_failed"],
     ])("maps a send result %j to a fixed query", async (sendResult, query) => {
       mocks.sendAccountEmailCode.mockResolvedValue(sendResult);
@@ -178,6 +179,7 @@ describe("completeMfaEnrollment", () => {
       [{ status: "has_factor" }, "updated=mfa_exists"],
       [{ status: "invalid", attemptsLeft: 3 }, "error=mfa_email_code"],
       [{ status: "expired" }, "error=mfa_email_expired"],
+      [{ status: "locked", retryAfterSeconds: 3600 }, "error=mfa_email_locked"],
     ])("maps a verify result %j to a fixed query", async (verifyResult, query) => {
       mocks.verifyAccountEmailCode.mockResolvedValue(verifyResult);
       const form = new FormData();
@@ -200,6 +202,7 @@ describe("completeMfaEnrollment", () => {
       [{ status: "has_factor" }, "updated=email_change_otp_not_required"],
       [{ status: "session_stale" }, "error=email_change_otp_session_stale"],
       [{ status: "rate_limited", retryAfterSeconds: 60 }, "error=email_change_otp_rate_limited"],
+      [{ status: "locked", retryAfterSeconds: 3600 }, "error=email_change_otp_locked"],
       [{ status: "failed" }, "error=email_change_otp_failed"],
     ])("M-1: a login email change code (%j) returns to the security settings page", async (sendResult, query) => {
       mocks.sendAccountEmailCode.mockResolvedValue(sendResult);

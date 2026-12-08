@@ -37,6 +37,7 @@ vi.mock("next/server", async (importOriginal) => ({
 }));
 
 import { requestAccountEmailChangeAction } from "@/app/actions/account-email-change-actions";
+import { ACCOUNT_LOCKS, ACCOUNT_RATE_LIMITS, accountRateLimitKeyHash } from "@/lib/account-rate-limit";
 import { processAccountEmailChangeRequest } from "@/lib/account-email-change";
 import { ACCOUNT_SECURITY_HOLD_STATUS, releaseAccountSecurityHold } from "@/lib/account-security-hold";
 import { requireAuth, requireVendorContext } from "@/lib/auth";
@@ -56,7 +57,9 @@ import {
   mfaEnrollmentEmailCodeHash,
   mfaEnrollmentEmailState,
   sendMfaEnrollmentEmailCode,
+  verifyAccountEmailCode,
   verifyMfaEnrollmentEmailCode,
+  type AccountEmailCodePurpose,
 } from "@/lib/mfa-enrollment-email";
 import { MFA_ENROLLMENT_ENFORCED_ENV } from "@/lib/mfa-enrollment-enforcement";
 import { hashPasswordAsync } from "@/lib/password";
@@ -87,7 +90,7 @@ afterEach(async () => {
   await Promise.allSettled(deferred.tasks.splice(0));
   const ids = userIds.splice(0);
   // Keys hash (user, session) or the user, so clear these scopes outright; DB test files run one at a time.
-  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient"] } } });
+  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient", "account_email_code_failures", "account_email_code_lock"] } } });
   await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { in: ids } }, { targetId: { in: ids } }] } });
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   await db.user.deleteMany({ where: { id: { in: ids } } });
@@ -292,6 +295,184 @@ describe("SEC-01: only the password, no mailbox → no enrolment", () => {
     await signIn(user.id, vendor.id);
     const code = await requestCode(user.email);
     await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+  });
+});
+
+describe("A8-06: wrong codes lock the account, not just one code or sign-in", () => {
+  const LOCK_SECONDS = ACCOUNT_LOCKS.account_email_code_lock.durationMs / 1_000;
+  const failureKey = (userId: string) => accountRateLimitKeyHash("account_email_code_failures", userId);
+  const lockKey = (userId: string) => accountRateLimitKeyHash("account_email_code_lock", userId);
+  const bucket = (keyHash: string) => db.accountRateLimitBucket.findUnique({ where: { keyHash } });
+
+  function wrongFor(code: string) {
+    return code === "000000" ? "111111" : "000000";
+  }
+
+  /** Sends a code for `purpose` in the signed-in session, then types `misses` wrong codes. */
+  async function sendAndMiss(email: string, misses: number, purpose: AccountEmailCodePurpose = MFA_ENROLLMENT_EMAIL_PURPOSE) {
+    const sent = purpose === MFA_ENROLLMENT_EMAIL_PURPOSE ? "updated=mfa_email_sent" : "updated=email_change_otp_sent";
+    await expect(requestMfaEnrollmentEmailCode(form({ purpose }))).resolves.toMatchObject({ query: sent });
+    const code = mfaEnrollmentCodeFrom(mailbox.mails.filter((mail) => mail.to === email).at(-1)!);
+    const auth = await requireAuth();
+    const results = [];
+    for (let miss = 0; miss < misses; miss += 1) results.push(await verifyAccountEmailCode(auth, purpose, wrongFor(code)));
+    return { code, auth, results };
+  }
+
+  /** Ten wrong codes over two sign-ins and both purposes; returns the last (email change) code. */
+  async function lockByGuessing(email: string, userId: string, vendorId: string) {
+    const first = await sendAndMiss(email, 4);
+    await signIn(userId, vendorId);
+    const second = await sendAndMiss(email, 4);
+    const third = await sendAndMiss(email, 1, EMAIL_CHANGE_EMAIL_PURPOSE);
+    for (const result of [...first.results, ...second.results, ...third.results]) expect(result.status).toBe("invalid");
+    await expect(verifyAccountEmailCode(third.auth, EMAIL_CHANGE_EMAIL_PURPOSE, wrongFor(third.code))).resolves.toEqual({
+      status: "locked", retryAfterSeconds: LOCK_SECONDS,
+    });
+    return third;
+  }
+
+  it("the tenth wrong code across sign-ins and purposes locks; while locked even the right code gets the same answer and nothing is sent", async () => {
+    const { user, vendor } = await ownerOnlyPassword("lock");
+    expect(ACCOUNT_RATE_LIMITS.account_email_code_failures).toEqual({ limit: 10, windowMs: 15 * 60_000 });
+    const last = await lockByGuessing(user.email, user.id, vendor.id);
+    expect(await bucket(lockKey(user.id))).not.toBeNull();
+    // The count starts again after the lock, and every open code of the account is closed.
+    expect(await bucket(failureKey(user.id))).toBeNull();
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id, verifiedAt: null, revokedAt: null } })).toBe(0);
+
+    // Even an open code with the right digits is not compared while locked.
+    const row = await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE } });
+    await db.userMfaEnrollmentEmailChallenge.update({ where: { id: row.id }, data: { revokedAt: null } });
+    const right = await verifyAccountEmailCode(last.auth, EMAIL_CHANGE_EMAIL_PURPOSE, last.code);
+    const wrong = await verifyAccountEmailCode(last.auth, EMAIL_CHANGE_EMAIL_PURPOSE, wrongFor(last.code));
+    for (const result of [right, wrong]) {
+      expect(Object.keys(result).sort()).toEqual(["retryAfterSeconds", "status"]);
+      expect(result.status).toBe("locked");
+      expect((result as { retryAfterSeconds: number }).retryAfterSeconds).toBeGreaterThan(LOCK_SECONDS - 60);
+    }
+    expect(await db.userMfaEnrollmentEmailChallenge.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ verifiedAt: null, attemptCount: row.attemptCount });
+    await expect(confirmMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE, emailCode: last.code }))).resolves.toMatchObject({ query: "error=email_change_otp_locked" });
+
+    // No new code is sent for either purpose while locked.
+    const mailsBefore = mailbox.mails.length;
+    const rowsBefore = await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id } });
+    await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "error=mfa_email_locked" });
+    await expect(requestMfaEnrollmentEmailCode(form({ purpose: EMAIL_CHANGE_EMAIL_PURPOSE }))).resolves.toMatchObject({ query: "error=email_change_otp_locked" });
+    expect(mailbox.mails).toHaveLength(mailsBefore);
+    expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id } })).toBe(rowsBefore);
+    await expect(startMfaEnrollment(form())).resolves.toMatchObject({ error: "mfa_email_required" });
+
+    // One audit entry for the lock, with ids and the count only.
+    const audits = await db.auditLog.findMany({ where: { actorId: user.id, action: { endsWith: "_locked" } } });
+    expect(audits.map((audit) => audit.action)).toEqual(["email_change_email_locked"]);
+    expect(audits[0]!.vendorId).toBe(vendor.id);
+    expect(audits[0]!.after).toMatchObject({ failures: 10 });
+    expect(JSON.stringify(audits[0]!.after)).not.toContain(last.code);
+  });
+
+  it("concurrent wrong codes cannot get past the limit", async () => {
+    const { user, vendor } = await ownerOnlyPassword("lock-race");
+    await sendAndMiss(user.email, 4);
+    await signIn(user.id, vendor.id);
+    await sendAndMiss(user.email, 4);
+    const { auth, code } = await sendAndMiss(user.email, 0, EMAIL_CHANGE_EMAIL_PURPOSE);
+    const results = await Promise.all(Array.from({ length: 4 }, () => verifyAccountEmailCode(auth, EMAIL_CHANGE_EMAIL_PURPOSE, wrongFor(code))));
+    expect(results.filter((result) => result.status === "invalid")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "locked")).toHaveLength(3);
+    expect(await db.auditLog.count({ where: { actorId: user.id, action: "email_change_email_locked" } })).toBe(1);
+    expect((await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE } })).attemptCount).toBe(2);
+  });
+
+  it("after the lock ends codes work again and the count starts from zero", async () => {
+    const { user, vendor } = await ownerOnlyPassword("lock-expiry");
+    await lockByGuessing(user.email, user.id, vendor.id);
+    await db.accountRateLimitBucket.update({
+      where: { keyHash: lockKey(user.id) },
+      data: { windowStartedAt: new Date(Date.now() - ACCOUNT_LOCKS.account_email_code_lock.durationMs - 1_000) },
+    });
+    await signIn(user.id, vendor.id);
+    // Four more wrong codes would make 14 without the reset; the right code still verifies.
+    const { code, results } = await sendAndMiss(user.email, 4);
+    for (const result of results) expect(result.status).toBe("invalid");
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+    expect(await bucket(failureKey(user.id))).toBeNull();
+    expect((await enrolWithTotp()).completed).toMatchObject({ ok: true });
+  });
+
+  it("a right code clears the count", async () => {
+    const { user, vendor } = await ownerOnlyPassword("lock-reset");
+    const first = await sendAndMiss(user.email, 5);
+    expect(first.results.at(-1)).toEqual({ status: "expired" });
+    const second = await sendAndMiss(user.email, 4);
+    expect((await bucket(failureKey(user.id)))?.count).toBe(9);
+    await expect(verifyAccountEmailCode(second.auth, MFA_ENROLLMENT_EMAIL_PURPOSE, second.code)).resolves.toEqual({ status: "verified" });
+    expect(await bucket(failureKey(user.id))).toBeNull();
+
+    // Nine more wrong codes stay below the limit; the tenth since the right one locks.
+    await signIn(user.id, vendor.id);
+    const third = await sendAndMiss(user.email, 5);
+    const fourth = await sendAndMiss(user.email, 4);
+    expect([...third.results, ...fourth.results].some((result) => result.status === "locked")).toBe(false);
+    await expect(verifyAccountEmailCode(fourth.auth, MFA_ENROLLMENT_EMAIL_PURPOSE, wrongFor(fourth.code))).resolves.toMatchObject({ status: "locked" });
+  });
+
+  it("two tenants: one account's lock and wrong codes never touch another account", async () => {
+    const a = await ownerOnlyPassword("lock-tenant-a");
+    await lockByGuessing(a.user.email, a.user.id, a.vendor.id);
+
+    const b = await ownerOnlyPassword("lock-tenant-b");
+    const { code, results } = await sendAndMiss(b.user.email, 1);
+    expect(results).toEqual([{ status: "invalid", attemptsLeft: 4 }]);
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+    expect(await bucket(lockKey(b.user.id))).toBeNull();
+    expect(await bucket(failureKey(b.user.id))).toBeNull();
+    // B's code went to B only; A got just the three codes it asked for.
+    expect(mailbox.mails.filter((mail) => mail.to === a.user.email)).toHaveLength(3);
+    expect(mailbox.mails.filter((mail) => mail.to === b.user.email)).toHaveLength(1);
+
+    // B's activity neither lifted nor extended A's lock.
+    expect(await bucket(lockKey(a.user.id))).not.toBeNull();
+    useSession(a.token);
+    await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "error=mfa_email_locked" });
+    expect(await db.auditLog.count({ where: { actorId: b.user.id, action: { endsWith: "_locked" } } })).toBe(0);
+    expect(await db.auditLog.count({ where: { vendorId: b.vendor.id, actorId: a.user.id } })).toBe(0);
+  });
+
+  it("a completed password reset lifts the lock and clears the count", async () => {
+    const { user, vendor } = await ownerOnlyPassword("lock-password-reset");
+    await lockByGuessing(user.email, user.id, vendor.id);
+    // A count left from before (synthetic) goes too.
+    await db.accountRateLimitBucket.create({
+      data: { keyHash: failureKey(user.id), scope: "account_email_code_failures", windowStartedAt: new Date(), count: 3, updatedAt: new Date() },
+    });
+
+    const reset = await createPasswordResetToken({ email: user.email });
+    await expect(consumePasswordResetToken(reset!.token, "Synthetic-Reset-Passphrase-2026")).resolves.toMatchObject({ ok: true });
+    expect(await bucket(lockKey(user.id))).toBeNull();
+    expect(await bucket(failureKey(user.id))).toBeNull();
+
+    await signIn(user.id, vendor.id);
+    const code = await requestCode(user.email);
+    await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: code }))).resolves.toMatchObject({ query: "updated=mfa_email_verified" });
+  });
+
+  it("asking for a code deletes only this account's rows whose day has passed", async () => {
+    const a = await ownerOnlyPassword("retire-a");
+    const b = await ownerOnlyPassword("retire-b");
+    const dayAgo = Date.now() - 24 * 60 * 60_000;
+    const row = (userId: string, sessionId: string, createdAt: number) => db.userMfaEnrollmentEmailChallenge.create({
+      data: { userId, sessionId, purpose: MFA_ENROLLMENT_EMAIL_PURPOSE, codeHash: `v1:${"A".repeat(43)}`, createdAt: new Date(createdAt), expiresAt: new Date(createdAt + 10 * 60_000), verifiedAt: new Date(createdAt + 30_000), consumedAt: new Date(createdAt + 60_000) },
+    });
+    const oldA = await row(a.user.id, a.session.id, dayAgo - 60 * 60_000);
+    const recentA = await row(a.user.id, a.session.id, dayAgo + 60 * 60_000);
+    const oldB = await row(b.user.id, b.session.id, dayAgo - 60 * 60_000);
+
+    useSession(a.token);
+    await requestCode(a.user.email);
+    expect(await db.userMfaEnrollmentEmailChallenge.findUnique({ where: { id: oldA.id } })).toBeNull();
+    expect(await db.userMfaEnrollmentEmailChallenge.findUnique({ where: { id: recentA.id } })).not.toBeNull();
+    expect(await db.userMfaEnrollmentEmailChallenge.findUnique({ where: { id: oldB.id } })).not.toBeNull();
   });
 });
 

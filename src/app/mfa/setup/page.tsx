@@ -34,6 +34,7 @@ const errorMessages: Record<string, string> = {
   mfa_email_code: "Email 驗證碼不正確，請確認信裡的 6 位數數字後再試一次。",
   mfa_email_expired: "Email 驗證碼已過期、已重新寄送或輸入錯誤太多次，請重新寄一組。",
   mfa_email_rate_limited: "Email 驗證碼寄送次數太多，請 15 分鐘後再試。",
+  mfa_email_locked: "Email 驗證碼輸入錯誤太多次，這個帳號暫時不能寄送或輸入 Email 驗證碼（最長 1 小時）。若不是你本人操作，請立即重設密碼，重設後會解除。",
   mfa_email_failed: "Email 驗證碼寄送失敗，請稍後再試；一直失敗請聯絡客服。",
   mfa_email_session_stale: "這次登入已失效，沒有寄出驗證碼。請重新登入後再試。",
 };
