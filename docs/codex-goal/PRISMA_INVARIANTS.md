@@ -1181,3 +1181,84 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 部署順序：migration 先於程式。舊程式不讀這個索引；新程式在沒有索引時結果相同、只是較慢。索引不需要回滾。
 - 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 54387）從空庫 forward-apply 全部 migration，索引 `indisvalid = true`。測試：`src/lib/email-delivery-provider-message-index-contract.test.ts`（檔案只有這一句、`schema.prisma` 有對應的非 unique `@@index`）、`src/lib/email-delivery.db.test.ts`（webhook 事件以 id 找寄送紀錄）。
 - 目前 174 models、178 forward migrations（含本次一條）；既有 SQL／checksum 不變。
+
+
+## 2026-12-08 圖片上傳（R2 預簽網址）安全強化（A7-01，SEC-07；無 migration）
+
+`/api/media/images/presign` → 瀏覽器 PUT → `/api/media/images/complete`。不新增 model、欄位或 migration；`ImageAsset.status` 是字串（沒有 CHECK），本次多了三個值。
+
+- 物件 key：預簽只會簽 `uploads/<uuid>.<ext>`；公開網址（`publicUrl`）指向同一個 UUID 的 `images/<uuid>.<ext>`，只由 complete 以伺服器端 CopyObject 寫入（`publishImageObject`），從不預簽。所以預簽網址在 10 分鐘內被重放，只會寫到 `uploads/`，不會覆寫已確認、已被引用的圖片。`publishedKeyForUploadKey` 只接受 `createImageObjectKeys` 產生的格式（UUID＋允許的副檔名），其他一律 null。
+- 預簽同時簽入 `Content-Length` 與 `Content-Type`（`signableHeaders`；SDK 預設不簽 Content-Type），大小或型別不同的 PUT 會被 R2 以簽章不符拒絕。仍不簽 checksum（#739）。瀏覽器只送 Content-Type（CORS 允許的唯一 header），Content-Length 由瀏覽器依檔案自動帶入。
+- `ImageAsset.status`：`pending`（已預簽，`objectKey` 是 `uploads/` key）→ `verifying`（一次 complete 以 `updateMany where { id, vendorId, status: "pending" }` 取得，其他同時進來的 complete 得到 409）→ `ready`（上傳與公開副本都以 HEAD 比對大小與型別後，`updateMany where { id, vendorId, status: "verifying" }` 寫入 `status: "ready", objectKey: <images/ key>`）。比對不符改 `rejected` 並刪除物件；R2 或資料庫錯誤時把 `verifying` 還回 `pending`（伺服器端 R2 呼叫有連線 5 秒、請求 20 秒逾時、最多 2 次嘗試，卡住時一定會拋錯走到這一步）。對本商家已 `ready` 的資產再次 complete 回 200（冪等，不碰 R2、不寫 DB）。超過 2 小時仍未完成的 `pending`／`verifying` 被清理成 `expired`。只有 `ready` 能被引用（`resolveReadyImageAsset`），不變。
+- complete 只接受建立 30 分鐘內、key 在 `uploads/` 的 `pending` 資產（舊格式 `images/` key 的 pending 資產回 `IMAGE_UPLOAD_EXPIRED`，請使用者重傳）。所有物件 key 都來自以 `vendorId` 查到的資料列，不來自請求。
+- 清理（不新增排程）：complete 成功後刪 `uploads/` key；比對不符時刪上傳與公開副本；預簽回應後以 `after()` 清理**同一個 vendor** 最多 5 筆超過 2 小時的未完成資產（先以 `updateMany` 依 vendor、id、狀態、時間 claim 成 `expired`，成功才刪物件；舊格式 `images/` key 的資產只標 `expired`、不刪物件）。刪除失敗只記錄。**建議 owner 在 R2 bucket 加 lifecycle rule：`uploads/` 前綴 1 天後刪除**，處理重放的 PUT 與刪除失敗留下的物件。
+- 限流：`AccountRateLimitBucket` 新 scope `image_upload_presign_member`（每位成員 10 分鐘 30 次）與 `image_upload_presign_vendor`（每個商家 1 小時 120 次），在讀 body 前計數；超過回 429 `IMAGE_UPLOAD_RATE_LIMITED`（含白話訊息與 Retry-After），計數失敗回 503（fail closed）。
+- 部署：無 migration。部署瞬間已預簽但尚未 complete 的舊資產會收到「上傳已逾時」，重傳即可。R2 金鑰需要物件讀寫權限（Copy／Delete；現行 staging 金鑰為物件讀寫）。
+- 測試：`src/lib/r2-images.signing.test.ts`（真實 SDK 簽章＋獨立的 SigV4 驗算：瀏覽器的 PUT 通過；大小、型別、方法或 key 不同都不通過；URL 沒有 checksum）、`src/lib/r2-images.test.ts`、`src/lib/image-upload-lifecycle.test.ts`、兩個 route 的 `route.test.ts`、`src/app/api/media/images/image-upload-lifecycle.db.test.ts`（PostgreSQL：重放 PUT 不影響已上線圖片、跨商家 complete 404 且不動物件、第 31 次預簽 429、清理只動同一商家的過期資產）。
+- 目前 174 models、178 forward migrations（本次無新增）；既有 SQL／checksum 不變。
+
+## 2026-12-08 `EmailDelivery.platformRecipientHash`：報名驗證信的每信箱上限（A7-02，SEC-09）
+
+公開報名表任何人都能填任何 Email。原本只有每 IP 每分鐘 10 次與「同表單＋場次＋Email 只寄一封」，沒有跨表單、跨商家的收件者上限，可以拿別人的信箱在很多表單／商家報名，讓平台對同一個信箱大量寄驗證信。既有的 `recipientHash` 綁商家（HMAC 含 `vendorId`），`FormSubmission.email` 也沒有跨商家的一般索引，所以新增一個全平台一致的雜湊欄位與部分索引，不新增資料表。
+
+- `20261208120000_email_delivery_platform_recipient_hash`：forward-only、純新增，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。交易層級 `lock_timeout = 5s`；只有 `ALTER TABLE "EmailDelivery" ADD COLUMN "platformRecipientHash" TEXT`（nullable、無 default，只改 catalog、不重寫表；ACCESS EXCLUSIVE 只持有一瞬間）。
+- `20261208120100_email_delivery_platform_recipient_hash_idx`：只有一句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS "EmailDelivery_platformRecipientHash_createdAt_idx" ON "EmailDelivery" ("platformRecipientHash", "createdAt") WHERE "platformRecipientHash" IS NOT NULL`（沒有 DO block、沒有 set_config），寫法比照 `20261206120000`。建失敗或被取消會留下 INVALID 索引，重試前先 `DROP INDEX CONCURRENTLY IF EXISTS "EmailDelivery_platformRecipientHash_createdAt_idx";` 再 `migrate resolve --rolled-back`（runbook §5.2 第 3 步）。
+- 部分索引 Prisma 6 無法表達：`schema.prisma` 只加欄位與註解；索引列在 `scripts/prisma-drift-allowlist.json` 的 `notComparedByPrismaDiff.partialIndexes`（`scripts/prisma-drift-check.test.mjs` 同步），完整定義由 `src/lib/prisma-unmanaged-indexes.db.test.ts` 斷言。
+- 欄位內容：`createPlatformRecipientHash`（`src/lib/email-delivery-pii.ts`）＝ HMAC-SHA256（衍生金鑰用途 `email-delivery-platform-recipient-hash-v1`，和綁商家的 `recipientHash` 用不同金鑰，兩者無法互相對應）over 信箱鍵 `recipientMailboxKey`：小寫、去頭尾空白、去掉 `+tag`（所有網域），Gmail／googlemail 另去掉點並統一成 `gmail.com`。只用來算上限，不作為任何查詢或身分依據。金鑰輪替只會讓計數歸零（窗口最長 24 小時）。
+- 只有「真的排入寄送」的報名驗證信（`trigger = form_submission_verification`、`status = queued`）會寫這個欄位；其他信與被上限擋下的列都是 NULL。部分索引每個信箱每 24 小時的列數因此有上限：20 封上限，加上每個商家最多 1 封保底信與 1 封手動補寄（見下），也就是「20＋商家數×2」；攻擊者再怎麼送也不會讓查詢變慢。
+- 上限（`src/lib/email-delivery-limits.ts`）：同一信箱跨所有商家、表單，滾動 1 小時 5 封、滾動 24 小時 20 封。`ensureFormSubmissionVerificationDelivery` 在交易內先取 `pg_advisory_xact_lock(hashtextextended('registration-verification-recipient:' || hash, 0))`（`lockVerificationRecipient`，只序列化同一信箱；必須是 READ COMMITTED 交易的第一句，不可改成更高隔離層級，否則快照早於取得鎖），再以 `WHERE "platformRecipientHash" = $1 AND "createdAt" > now-24h ORDER BY "createdAt" DESC LIMIT 20` 讀最多 20 列（走上述部分索引，有 EXPLAIN 測試），然後寫入。
+- 每商家保底（審查 M-1 A）：全平台已達上限時，再以 `WHERE "platformRecipientHash" = $1 AND "vendorId" = $2 AND "createdAt" > now-24h LIMIT 1` 查這個商家 24 小時內是否已排入過這個信箱的驗證信（同一部分索引，vendorId 在 heap 過濾；有 EXPLAIN 測試）。沒有就照常排入（帶 hash，計入全平台上限），所以有人拿同一信箱在很多商家灌報名，也擋不掉真人在另一個商家的第一封驗證信。代價：一個信箱一天最多收到「20＋商家數×2」封（保底 1 封＋補寄 1 封）。
+- 超過上限：照樣建立寄送紀錄，但 `status = suppressed`、`lastErrorCode = recipient_verification_limit`、`nextAttemptAt = NULL`、`platformRecipientHash = NULL`；函式回 `recipient_limited`，報名照常成功、回應與一般成功相同。商家寄信紀錄顯示中性文字「平台防濫用保護，這封暫未寄出。」（審查 m-5，不透露這個信箱在其他商家收過多少信）。`suppressed` 不會被派送，一般「重新排程」也不適用。
+- 手動補寄一次（審查 M-1 C，`releaseRecipientLimitedVerification`，`src/lib/email-delivery-operations.ts`）：商家 owner／admin 在寄信紀錄可對 `status = suppressed`、`trigger = form_submission_verification`、`lastErrorCode = recipient_verification_limit`、`manualRetryCount = 0` 的列按「補寄一次」。Server Action 先驗 CSRF 與角色；函式以 `findFirst({ id, vendorId })` 綁商家，取同一信箱鎖後檢查本商家硬退信／投訴抑制（`reason` 不是 `recipient_request` 且未重新訂閱就拒絕）與報名是否仍有效（無效則改 `superseded`），再以 compare-and-set `updateMany`（`id`、`vendorId`、上述狀態、`manualRetryCount = 0`、`updatedAt`）改成 `queued`、`manualRetryCount + 1`、補上 hash、`createdAt` 設為現在；寫 `AuditLog`（`email_delivery_recipient_limit_released`，只有 id 與狀態，沒有信箱）。補寄不受全平台上限限制，但計入上限。
+- 補寄的上限（複查 R-1）：補寄會繞過全平台上限，所以另有兩個上限：同一商家對同一信箱 24 小時最多補寄 1 次（`WHERE "platformRecipientHash" = $1 AND "vendorId" = $2 AND "manualRetryCount" > 0 AND "createdAt" > now-24h`，走上述部分索引，有 EXPLAIN 測試；補寄過的列帶 hash、`manualRetryCount > 0`、`createdAt` 是補寄時間）；每個商家 24 小時最多補寄 20 次（`[vendorId, trigger, createdAt]` 索引，最多讀 20 列）。檢查前先取每商家的 advisory lock（`registration-verification-release-vendor:` ＋ vendorId），再取信箱鎖；順序固定為「商家→信箱」，報名只取信箱鎖，不會死鎖。一般「重新排程」過的驗證信（`manualRetryCount > 0`）也會被算成補寄過，只會更嚴。
+- 退信／投訴（複查 R-3）：派送時驗證信豁免所有抑制（`isSuppressionExempt`），所以補寄前這一次檢查是驗證信唯一的退信／投訴關卡，而且只看本商家的抑制紀錄（抑制名單以商家＋收件者雜湊為鍵）。
+- 寄信紀錄的「需要注意」篩選（複查 R-2）也包含 `status = suppressed`、`lastErrorCode = recipient_verification_limit`、`manualRetryCount = 0` 的列；工作台的「需要注意」數字與提示也算入這些列（第二次複查 R-4）。
+- 同一筆報名（同一驗證版本）之後再送出一次、而信箱已低於上限時：同一列以 `updateMany`（條件 `id`、`vendorId`、`status = suppressed`、`lastErrorCode = recipient_verification_limit`）改回 `queued`，並把 `createdAt` 設為現在、補上 `platformRecipientHash`——上限以 `createdAt` 計數，沿用舊時間會讓補寄的信逃過計數。
+- 不改既有列、constraint 或 RLS。**部署順序：migration 必須先於程式。** Prisma 的 `EmailDelivery` 查詢會列出所有欄位，所以程式先上、欄位還不存在時，**全平台所有 EmailDelivery 讀寫都會失敗（寄信全停、報名回 503）**，不只是驗證信。Production 必須先跑 Production migrate 再部署程式；staging 的 build 指令本來就先 migrate，不需特別處理。回滾程式不需回滾 migration：舊程式不讀這個欄位與索引。
+- Production 建索引前：先查 `SELECT pg_size_pretty(pg_relation_size('"EmailDelivery"'));` 與資料列數，評估 `CREATE INDEX CONCURRENTLY` 時間；`staging-migrate`／`production-migrate` 的 `MIGRATION_SESSION_OPTIONS` 設 `statement_timeout = 60s`，表很大時可能逾時而留下 INVALID 索引（處理方式見上）。
+- 保存期限：`platformRecipientHash` 只在 24 小時窗口內有用，目前不會自動清空（列為後續：可加進 `src/lib/data-retention.ts`，但那個工作由 `DATA_RETENTION_ENABLED` 控制、回應格式在 API 契約登記，需另開工作單）。
+- 測試：`src/lib/email-delivery-verification-recipient-cap.db.test.ts`（跨商家與不同寫法的同一信箱、Gmail 點與 googlemail、24 小時上限、被擋的信低於上限後補寄並以補寄時間計數、12 個並行請求只排入 5 封、每商家保底與其並行、被擋的列不會派送、兩個 EXPLAIN 走部分索引）、`src/lib/email-delivery-recipient-limit-release.db.test.ts`（補寄一次：只限一次與並行點擊、跨商家、退信／投訴、過期報名、稽核不含信箱、補寄後實際寄出；同商家同信箱 +tag 多列 24 小時只能補寄一次、隔天可再補、商家 24 小時總量上限、不同商家各自計算、EXPLAIN 走部分索引）、`src/app/api/form-submissions/registration-abuse.db.test.ts`（經路由：超過上限報名照常成功且回應相同、另一商家的第一封照寄；蜜罐在 JSON／原生表單都回成功但不寫入、不寄信；UTM 照常保存）、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`src/lib/email-delivery-pii.test.ts`。
+- 目前 174 models、180 forward migrations（含本次兩條）；既有 SQL／checksum 不變。
+
+## 2026-12-08 商家上線里程碑：首次發布與上線導引完成時間（A7-08，審查報告 11.3／17 第二階段）
+
+為了量「註冊到首次發布要多久」「多少商家完成上線導引、花多久」，在 `Vendor` 記兩個時間點。
+
+- `20261208121000_vendor_activation_milestones`：forward-only、純新增，排在 master 的 `20261206120000_email_delivery_provider_message_id_idx` 之後，也排在同批 A7 分支的 `20261208120000`～`20261208122000` 之後（為避免與 a7-02 的 `20261208120000_email_delivery_platform_recipient_hash` 同時間戳，改名為 `121000`）；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
+- 回填（同一個 migration，保守）：只回填 `firstPublishedAt`，取該商家所有專案（含封存）`SalesProject.publishedAt` 的最小值，條件是 `Vendor.firstPublishedAt IS NULL`。專案重新發布會覆寫 `publishedAt`，所以回填值只可能比實際首次發布晚、不會更早。只發布過獨立名單一頁式網站或沒有專案的直播的商家，沒有可靠的歷史時間，保持 NULL；`onboardingCompletedAt` 全部保持 NULL（完成狀態是即時計算、從未存過）。raw SQL 不動 `Vendor.updatedAt`。
+- 寫入（`src/lib/vendor-activation-milestones.ts`）：一律 `vendor.updateMany({ where: { id: vendorId, <欄位>: null } })`，只在第一次寫入；之後再次發布、取消發布、導引退回未完成都不覆寫、不清除。`vendorId` 只來自已驗證的商家 context。寫入點都在主要寫入 commit 之後，經 `...Safely` 包裝：失敗只回報 `captureOperationalError`（`source: activation_milestone`），不會讓發布或頁面失敗。
+  - `firstPublishedAt`：`publishSalesProjectAction`（更新成功後）；`publishLandingPage`（`publishedAt` 在拿到獨立發布鎖之後才取；發布交易本身不多做任何查詢，只帶出「是否為獨立名單一頁式網站」與 `publishedAt`。commit 之後才以 `{ id: projectId, vendorId }` 讀專案判斷「現在就能公開」＝獨立名單一頁式網站或專案已發布，讀取或寫入失敗都吞掉；專案未發布時由專案發布負責）；直播儲存（`commitLiveDraft` 之後，`previousLive`／`requestedStatus` 為必填參數，只在這次儲存把直播從非公開狀態改成 `scheduled`／`live`，且沒有未發布的專案擋住時；直播以 `{ id, vendorId }` 重讀）。
+  - `onboardingCompletedAt`：`getOnboardingChecklist` 算出的 `complete`（側欄、`/onboarding`、總覽頁共用同一個值）為 true 且商家還沒有這個時間時，以 `after()` 在回應後寫入。完成狀態依成員選的專案計算，所以是「第一位看到全部完成的管理者」那次的時間。
+- 統計起點：中位數只算「統計起點之後註冊」的商家。起點＝本環境 `_prisma_migrations` 中本 migration 的 `finished_at`（未回滾的最早一筆）；讀不到時退回常數 `2026-12-09T00:00:00+08:00`。起點之前註冊的商家（時間是回填或補記的）照常列出，但標示「紀錄開始前註冊，不列入統計」，頁首另列家數。
+- 顯示：`/admin/vendor-features`（平台管理員的商家清單）每家商家顯示註冊、首次發布、上線導引完成的時間與「註冊後 N 小時／天」。頁首統計用一條獨立的全體彙總 SQL（`count(*) FILTER`、`percentile_cont(0.5)`，對整張 `Vendor` 表，不受清單只列 100 家或搜尋條件影響）；彙總查詢失敗時只隱藏頁首統計，清單照常顯示。
+- 部署順序：migration 先於程式。舊程式不讀這兩欄。回滾程式不需回滾 migration：欄位留著不被讀寫。
+- 驗證：已在 loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 55478）從空庫 forward-apply 全部 migration；`scripts/prisma-drift-check.mjs` 99/99，allowlist 不變；`scripts/migration-order-check.mjs` 通過。測試：`src/lib/vendor-activation-milestones.db.test.ts`（專案發布寫一次、重新發布不覆寫、被拒的發布不寫、獨立名單網站發布／取消發布／再發布、專案頁在草稿專案發布不寫／在已發布專案發布寫一次、無專案直播、草稿直播與未發布專案的直播不算、跨商家不互寫、回填在一律 rollback 的交易內執行且只讀測試自己的商家、全體彙總只算起點後註冊的商家、統計起點讀到本 migration 的套用時間）、`src/app/actions/live-activation-milestone.db.test.ts`（真的 `upsertLiveAction`：草稿儲存不寫、草稿改排程寫入、已公開直播再編輯不寫、第二場直播不覆寫）、`src/lib/vendor-activation-milestones.test.ts`、`src/lib/merchant-onboarding-data.activation.test.ts`（只在 `complete` 為 true 時寫、已有值不寫、寫入失敗不影響清單）、`src/app/admin/vendor-features/page.test.tsx`。
+
+## 2026-12-08 停用 `Vendor.passwordHash`（A7-07，SEC-08）
+
+註冊時把建立者第一次的密碼雜湊同時寫進 `User` 與 `Vendor`；之後改密碼、重設、Email 還原、客服移除 MFA 都只改 `User.passwordHash`，登入也只比對 `User`，所以 `Vendor` 上那份舊雜湊永遠留著，還跟著每個載入 vendor 列的 auth 物件流動。唯一讀取是 Preview 專用的 LINE 測試哨兵（`/api/cron/line-notifications/runtime-binding`）拿它當挑戰值。
+
+- `20261208122000_vendor_password_hash_retired`：forward-only，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。
+  - 既有值全部改成固定字串 `!retired:vendor-password-hash`（不是雜湊：沒有演算法前綴、沒有 salt、所有商家都一樣）。
+  - 欄位 `DEFAULT '!retired:vendor-password-hash'`；`schema.prisma` 以 `@ignore` 標記，Prisma Client 不產生這個欄位，新程式無法讀寫，include／整列查詢也不會帶出（`authenticateUser`、`getCurrentAuth` 的 vendor 不需改 select）。
+  - trigger `vendor_password_hash_retired`（`BEFORE INSERT OR UPDATE OF "passwordHash"`）把寫入的任何值改成固定字串：部署過渡期（migration 已套用、新程式還沒上線）與回滾到舊版時，舊程式註冊仍會送出真實雜湊，trigger 讓它不落地。
+  - CHECK `Vendor_passwordHash_retired_check`：`"passwordHash" = '!retired:vendor-password-hash'`。
+  - **刻意保留 NOT NULL**：舊版 Prisma Client 把它宣告為必填 String，讀到 NULL 會丟 P2032，等於每次載入 vendor（含登入）都失敗。
+- LINE 測試哨兵改用 `Vendor.name`：runner（`scripts/secure-staging-line-notifications.mjs`）建立 `name = "LINE staging runtime binding <challenge>"` 的哨兵商家，route 以 `id`＋這個 `name` 比對；名稱由 `src/lib/line-staging-sentinel.ts` 單一來源產生（runner 經 tsx import，route 以 `@/lib` import），兩邊的測試另各自以字面字串斷言。proof 格式（`line-staging-runtime-binding:v1:...`）不變。哨兵仍只在 `VERCEL_ENV=preview` 且 `LINE_STAGING_VALIDATION_ENABLED=true`、帶 cron 密鑰時可用。challenge 不是秘密（執行期間約一分鐘會以商家名稱出現在 staging 畫面）；安全性來自 `CRON_SECRET` 的 HMAC 與 id／DB 綁定。
+  - 補修：runner 計算 proof 時呼叫了未 import 的 `createHmac`（自 2026-09-07 起），runtime binding 一定以 `UNCLASSIFIED_FAILURE` 失敗；改為 `crypto.createHmac`，並新增 runner 測試走到哨兵建立與 binding proof。
+  - 本 migration 套用到某個 DB 之後，對**本 PR 之前**的 SHA 跑 `line-notifications-e2e` 必定得到 `PREVIEW_DATABASE_BINDING_MISMATCH`：舊 runner 把 challenge 寫進 `passwordHash` 會被 trigger 換掉，舊 route 以 `passwordHash` 查不到。屬預期行為。
+  - LINE runner 的 DB（workflow 以 `LINE_STAGING_DATABASE_URL` 注入為 `STAGING_DATABASE_URL`）就是 staging alias 讀的 DB（runtime binding 證明兩者相同），由 staging 部署在 build 前自動 migrate，不需另外手動套用。
+- 腳本：`scripts/staging-payuni-test-vendor.ts`、`scripts/staging-payuni-management-prepare.ts` 不再為 vendor 產生隨機密碼雜湊；`prisma/seed.ts`、測試 fixture 與 QA runner 的 Prisma `vendor.create` 移除 `passwordHash`。仍以 raw SQL 寫入此欄的拋棄式 QA 腳本（`scripts/g7-*-disposable-qa.mjs`、`scripts/wp2[6-9]-*.mjs`）只寫合成字串、且可能在較舊的 migration 狀態執行，所以不改；trigger 會把值換掉。
+- 鎖：`SET DEFAULT`、`ADD CONSTRAINT CHECK` 取 ACCESS EXCLUSIVE、`UPDATE` 重寫全部商家列、`CREATE TRIGGER` 取 SHARE ROW EXCLUSIVE，都持有到 COMMIT。`Vendor` 每個商家一列，掃描與重寫很短；`lock_timeout` 5s。不改 index、RLS 或其他表。
+- 部署順序：migration 先於程式（舊程式讀到固定字串仍正常；新程式不認得這個欄位）。回滾程式不需回滾 migration。若程式先上線，`vendor.create` 會因沒有 DEFAULT 而 NOT NULL 失敗（只有註冊／建立商家，其他頁面正常）；`docs/launch/production-cutover-runbook.md` S7 已加「確認 `20261208122000` 已套用」。
+- 殘留（owner 知悉）：migration 只改寫線上資料列。以下地方在保留期內仍有建立者最初的雜湊，保留期過後自然消失，不需要也不應該去改寫備份：
+  - UPDATE 留下的舊 tuple 與 WAL：部署後可選擇在各環境執行一次 `VACUUM "Vendor";`（不能放進 migration 的 transaction；表小，幾秒內完成）。WAL 由 Supabase 依其設定回收。
+  - 自管加密邏輯備份（`docs/production-backup-restore-runbook.md`，7 daily／4 weekly／3 monthly）：最晚在本 migration 套用到該環境後約 3 個月，最後一份含舊雜湊的月備份過期。
+  - Production 備份 workflow artifact（`docs/launch/production-cutover-runbook.md` S2）：30 天後自動過期。
+  - Supabase 平台備份：目前未升 Pro（O-4，2026-11-20 owner 暫緩），沒有平台每日備份；日後升 Pro 為每日備份保留 7 天、未開 PITR。實際保留期以當時的 Supabase 方案為準。
+  - staging 還原演練留下的加密 source backup（`docs/staging-backup-restore-drill-runbook.md` 第 10 步「保留至保留週期結束」）：同自管備份的保留週期。
+  - 所有雜湊都是 scrypt；只有在上述備份外洩、且建立者從未改過密碼時才有意義（建立者改過密碼後，舊雜湊對應的是舊密碼）。
+- 還原：同一份備份的 schema＋data 還原不受影響（資料已是固定字串）；但本 migration 之前的 `data.sql` 不能以 replica 模式載入之後的 schema（CHECK 會讓整批失敗），已寫進 `docs/staging-backup-restore-drill-runbook.md` 第 5 步。
+- 之後刪欄：等本次程式已部署到 Production、且不會再回滾到本次之前的版本後，另開 migration `DROP TRIGGER`、`DROP FUNCTION`、`ALTER TABLE "Vendor" DROP COLUMN "passwordHash"`（CHECK 隨欄位刪除），同時從 `schema.prisma` 拿掉 `@ignore` 欄位；刪欄前先把上述 raw SQL 拋棄式腳本的欄位一併移除。
+- 驗證：loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 55477）先套用到前一條 migration、插入兩筆帶合成雜湊的舊商家，再 `migrate deploy` 本次：兩筆都變成固定字串；之後以 raw SQL 模擬舊程式 INSERT／UPDATE 真實雜湊，都被 trigger 換掉。`scripts/prisma-drift-check.mjs` 99/99（allowlist 不變；Prisma 不 diff trigger／CHECK）、`scripts/migration-order-check.mjs` 通過。測試：`src/app/actions/vendor-password-hash-retired.db.test.ts`（註冊後 raw 欄位是固定字串、雜湊只在 `User` 表；`authenticateUser` 的 vendor 不含雜湊；改密碼後舊雜湊不在任何表；舊程式寫入被 trigger 丟棄；欄位 default／NOT NULL、trigger 啟用、CHECK 已驗證）；審查 MINOR-1 後另加：在 transaction 內暫時移除 CHECK、停用 trigger、插入帶雜湊的舊列，執行從 migration 檔原文讀出的 UPDATE 與 ADD CONSTRAINT，斷言轉換結果與 CHECK 已驗證，最後 rollback）、`src/app/actions/registration-actions.test.ts`、`src/app/api/cron/line-notifications/runtime-binding/route.test.ts`、`scripts/secure-staging-line-notifications.test.mjs`（哨兵商家名稱＝送給 route 的 challenge）、`scripts/staging-payuni-test-vendor.test.ts`、`scripts/staging-payuni-management-prepare.test.ts`。
+- 目前 174 models、179 forward migrations（含本次一條）；既有 SQL／checksum 不變。

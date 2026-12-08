@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
-import { admitLiveViewer, LIVE_VIEWER_SESSION_TTL_MS, LiveQuotaAdmissionError, liveViewerCookieOptions, liveViewerTokenFromRequest, releaseLiveViewer } from "@/lib/live-quota-admission";
+import { admitLiveViewer, LIVE_VIEWER_SESSION_TTL_MS, LiveQuotaAdmissionError, liveViewerCookieOptions, liveViewerSessionCookieName, liveViewerTokenFromRequest, releaseLiveViewer } from "@/lib/live-quota-admission";
 import { getDb } from "@/lib/db";
 import { evergreenSessionTokenFromRequest } from "@/lib/evergreen-viewer-session";
 import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from "@/lib/live-fixed-sessions-store";
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
-import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE, liveViewerPassCookieOptions } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE, liveViewerPassCookieName, liveViewerPassCookieOptions } from "@/lib/live-viewer-pass";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const LiveAdmissionPayload = z.object({
@@ -25,8 +25,11 @@ function errorResponse(error: LiveQuotaAdmissionError) {
 }
 
 /** A refused or failed admission also ends read-poll access (R461-05). */
-function withoutViewerPass(request: Request, response: NextResponse) {
-  response.cookies.set(LIVE_VIEWER_PASS_COOKIE, "", liveViewerPassCookieOptions(request, 0));
+function withoutViewerPass(request: Request, response: NextResponse, liveId: string) {
+  const expired = liveViewerPassCookieOptions(request, 0);
+  response.cookies.set(liveViewerPassCookieName(liveId), "", expired);
+  // A pass issued before the per-Live cookie rollout must not outlive a refusal either.
+  response.cookies.set(LIVE_VIEWER_PASS_COOKIE, "", expired);
   return response;
 }
 
@@ -48,7 +51,7 @@ export async function POST(request: Request) {
   try {
     const result = await admitLiveViewer(getDb(), {
       ...payload,
-      token: liveViewerTokenFromRequest(request),
+      token: liveViewerTokenFromRequest(request, payload.liveId),
       evergreenToken: evergreenSessionTokenFromRequest(request, payload.liveId),
       registrationToken: registrationSessionTokenFromRequest(request),
       // A2-10: a personal watch link's device follows its registration's own fixed session.
@@ -67,10 +70,12 @@ export async function POST(request: Request) {
       playingFixedSessionId: result.fixedSessionId,
     });
     const response = NextResponse.json({ ok: true });
-    response.cookies.set("celebratedeal_live_viewer", result.token, liveViewerCookieOptions(request));
+    // Per-Live cookies (A7-06): another Live open in this browser keeps its own
+    // token. The legacy shared cookies are left to expire on their own.
+    response.cookies.set(liveViewerSessionCookieName(payload.liveId), result.token, liveViewerCookieOptions(request));
     // Renewed with every admission: read polls verify this signature instead
     // of reading the viewer session row (F-091).
-    response.cookies.set(LIVE_VIEWER_PASS_COOKIE, createLiveViewerPass({
+    response.cookies.set(liveViewerPassCookieName(payload.liveId), createLiveViewerPass({
       vendorId: payload.vendorId,
       liveId: payload.liveId,
       viewerSessionId: result.sessionId,
@@ -79,8 +84,8 @@ export async function POST(request: Request) {
     }), liveViewerPassCookieOptions(request, Math.ceil(LIVE_VIEWER_SESSION_TTL_MS / 1_000)));
     return response;
   } catch (error) {
-    if (error instanceof LiveQuotaAdmissionError) return withoutViewerPass(request, errorResponse(error));
-    return withoutViewerPass(request, NextResponse.json({ error: "Unable to admit playback" }, { status: 500 }));
+    if (error instanceof LiveQuotaAdmissionError) return withoutViewerPass(request, errorResponse(error), payload.liveId);
+    return withoutViewerPass(request, NextResponse.json({ error: "Unable to admit playback" }, { status: 500 }), payload.liveId);
   }
 }
 
@@ -93,9 +98,7 @@ export async function DELETE(request: Request) {
 
   await releaseLiveViewer(getDb(), {
     ...payload,
-    token: liveViewerTokenFromRequest(request),
+    token: liveViewerTokenFromRequest(request, payload.liveId),
   });
-  const response = NextResponse.json({ ok: true });
-  response.cookies.set(LIVE_VIEWER_PASS_COOKIE, "", liveViewerPassCookieOptions(request, 0));
-  return response;
+  return withoutViewerPass(request, NextResponse.json({ ok: true }), payload.liveId);
 }

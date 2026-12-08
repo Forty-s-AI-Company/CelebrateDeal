@@ -21,7 +21,7 @@ afterEach(async () => {
 
 async function heldRefund(input: { refundedAmountCents?: number } = {}) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Hold release", slug: `hold-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Hold release", slug: `hold-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const refundedAmountCents = input.refundedAmountCents ?? 0;
   const transaction = await db.paymentTransaction.create({

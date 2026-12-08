@@ -18,7 +18,7 @@ type Tenant = { vendorId: string; userId: string };
 const tenants: Tenant[] = [];
 
 async function createTenant(key: string): Promise<Tenant> {
-  const vendor = await db.vendor.create({ data: { name: `Synthetic ${key}`, slug: `b3-${key}-${suffix}`, email: `b3-${key}-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${key}`, slug: `b3-${key}-${suffix}`, email: `b3-${key}-${suffix}@example.test` } });
   const user = await db.user.create({ data: { email: `b3-user-${key}-${suffix}@example.test`, name: `User ${key}`, passwordHash: "synthetic-only" } });
   const tenant = { vendorId: vendor.id, userId: user.id };
   tenants.push(tenant);

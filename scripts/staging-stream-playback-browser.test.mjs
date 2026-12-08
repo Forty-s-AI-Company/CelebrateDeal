@@ -8,7 +8,7 @@ import {
   classifyStoredThumbnail, classifyStreamUrl, createReceipt, decodeStreamTokenClaims, finalVerdict,
   formatReceiptLines, receiptLeaks, redactStreamUrl, renewalDelaySeconds, replayDeadline,
   replayDeadlineMinutes, routeCategory, safariCoverage, setStep, skippedStepsFor, taipeiDateTimeLocal,
-  describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
+  checkScopedFormProject, chooseFormProject, classifyFormNotPublic, describeErrorSample, formatRenewalErrorsLine, streamSegmentIdentity, summarizeStreamErrors,
   formatManualLine, parseManualHours, parseManualMode, parseManualStartsAt, manualLiveSchedule, videoFixtureFor,
   POSTER_FIXTURE, WAITING_LOOP_FIXTURE, MANUAL_STARTS_AT_MIN_LEAD_MINUTES,
   classifyConsoleRefusal, classifyFailureText, countBlockedRoute, describeRequestClass, statusClass, BLOCKED_ROUTE_KEY_LIMIT,
@@ -1054,7 +1054,7 @@ test("manual: the poster and the waiting loop fixtures are small, pinned and doc
 });
 
 test("request policy: the owner may PUT the poster only to the staging R2 bucket; the viewer never", () => {
-  const r2 = `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/images/01234567-89ab-cdef-0123-456789abcdef.jpg`;
+  const r2 = `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/uploads/01234567-89ab-cdef-0123-456789abcdef.jpg`;
   const signed = `${r2}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${"b".repeat(64)}`;
   const req = (url, method) => ({ url, method, postData: null });
   assert.equal(classifyRequest(req(signed, "PUT"), "owner"), "WRITE");
@@ -1065,7 +1065,9 @@ test("request policy: the owner may PUT the poster only to the staging R2 bucket
   assert.equal(classifyRequest(req(signed, "PUT"), "viewer"), "EXTERNAL");
   assert.equal(classifyRequest(req(signed.replace("celebrate-deal-staging", "celebrate-deal-production"), "PUT"), "owner"), "EXTERNAL");
   assert.equal(classifyRequest(req(signed.replace(".jpg", ".png"), "PUT"), "owner"), "EXTERNAL");
-  assert.equal(classifyRequest(req(signed.replace("/images/", "/other/"), "PUT"), "owner"), "EXTERNAL");
+  assert.equal(classifyRequest(req(signed.replace("/uploads/", "/other/"), "PUT"), "owner"), "EXTERNAL");
+  // SEC-07: the published image key is written by the server only, never PUT from the page.
+  assert.equal(classifyRequest(req(signed.replace("/uploads/", "/images/"), "PUT"), "owner"), "EXTERNAL");
   for (const path of ["/api/media/images/presign", "/api/media/images/complete"]) {
     assert.equal(classifyRequest(req(`${ORIGIN}${path}`, "POST"), "owner"), "WRITE", path);
     assert.equal(classifyRequest(req(`${ORIGIN}${path}`, "POST"), "viewer"), "BLOCK", path);
@@ -1137,7 +1139,7 @@ test("diagnostics: external requests are told apart by fixed host class and reso
   assert.equal(classifyConsoleRefusal(undefined), null);
 });
 
-const R2_PUT_URL = (query) => `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/images/01234567-89ab-cdef-0123-456789abcdef.jpg?${query}`;
+const R2_PUT_URL = (query) => `https://celebrate-deal-staging.${"a".repeat(32)}.r2.cloudflarestorage.com/uploads/01234567-89ab-cdef-0123-456789abcdef.jpg?${query}`;
 const SIGNED_QUERY = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"
   + `&X-Amz-Credential=AKIDSYNTHETIC%2F20261130%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261130T010000Z&X-Amz-Expires=600`
   + `&X-Amz-Signature=${"b".repeat(64)}&X-Amz-SignedHeaders=host&x-id=PutObject`;
@@ -1180,6 +1182,9 @@ test("poster PUT diagnosis: R2 answers become fixed enums, never URL, key, crede
   assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY), now - 5 * 60_000).signatureAge, "FUTURE");
   const withChecksum = SIGNED_QUERY.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=content-type%3Bhost&x-amz-checksum-crc32=AAAAAA%3D%3D&x-amz-sdk-checksum-algorithm=CRC32");
   assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(withChecksum), now), { signedHeaders: "HOST_AND_CONTENT_TYPE", checksum: "PRESENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
+  // SEC-07: what the app signs now (size and type bound, still no checksum).
+  const sizeBound = SIGNED_QUERY.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost");
+  assert.deepEqual(describeSignedPutUrl(R2_PUT_URL(sizeBound), now), { signedHeaders: "HOST_CONTENT_LENGTH_AND_TYPE", checksum: "ABSENT", credentialScope: "AUTO_S3", signatureAge: "FRESH" });
   assert.equal(describeSignedPutUrl(R2_PUT_URL(SIGNED_QUERY.replace("%2Fauto%2F", "%2Fus-east-1%2F")), now).credentialScope, "OTHER");
   assert.equal(describeSignedPutUrl("not a url", now).signedHeaders, "INVALID_URL");
 
@@ -1302,5 +1307,44 @@ test("poster PUT diagnosis: without the presigned bytes the page sends the PUT i
   assert.equal(failing.calls.abort, 1);
   assert.equal(receipt.posterUpload.putReplay.outcome, "FETCH_FAILED");
   assert.equal(receipt.posterUpload.putReplay.fetchFailure, "ERR_CONNECTION_RESET");
+  assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
+});
+
+test("the fixture form joins a project: a scoped builder keeps it, the overview accepts only the fixed-name project", () => {
+  assert.deepEqual(chooseFormProject({ scoped: true }), { source: "scope", value: null });
+  const options = [
+    { value: "", text: "請選擇專案", disabled: false },
+    { value: "p-1", text: "其他專案", disabled: false },
+    { value: "p-2", text: FIXTURE.formProjectName, disabled: false },
+  ];
+  assert.deepEqual(chooseFormProject({ options }), { source: "named", value: "p-2" });
+  // No first-option fallback: another project could be unpublished, which would hide the form.
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 2) }), { source: "none", value: null });
+  assert.deepEqual(chooseFormProject({ options: options.slice(0, 1) }), { source: "none", value: null });
+  assert.deepEqual(chooseFormProject({ options: [{ value: "p-9", text: "x", disabled: true }] }), { source: "none", value: null });
+});
+
+test("a scoped builder must be bound to the published Stream QA project, before anything is created", () => {
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: ` ${FIXTURE.formProjectName} `, published: true }), null);
+  assert.equal(checkScopedFormProject({ boundName: FIXTURE.formProjectName, published: false }), "STREAM_QA_PROJECT_NOT_PUBLISHED");
+  assert.equal(checkScopedFormProject({ boundName: "其他專案", published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject({ boundName: null, published: true }), "STREAM_QA_PROJECT_MISSING");
+  assert.equal(checkScopedFormProject(), "STREAM_QA_PROJECT_MISSING");
+});
+
+test("a form that is not public is told apart: suspended vendor, switched off, or project not published", () => {
+  assert.equal(classifyFormNotPublic({ vendorSuspended: true, listed: true, active: true }), "VENDOR_SUSPENDED");
+  assert.equal(classifyFormNotPublic({ listed: true, active: false }), "FORM_INACTIVE");
+  assert.equal(classifyFormNotPublic({ listed: true, active: true }), "FORM_PROJECT_NOT_PUBLISHED");
+  assert.equal(classifyFormNotPublic({ listed: false }), "FORM_NOT_PUBLIC");
+  assert.equal(classifyFormNotPublic(), "FORM_NOT_PUBLIC");
+});
+
+test("the receipt records where the fixture form's project came from and no longer tracks a scope switch", () => {
+  const receipt = createReceipt({ CELEBRATEDEAL_STREAM_VIEWER_BROWSER: "chromium", CELEBRATEDEAL_STREAM_PLAYBACK_SCENARIO: "full" });
+  assert.equal(receipt.fixture.formProjectSource, null);
+  assert.equal("formScopeSwitched" in receipt.fixture, false);
+  assert.equal("formScopeRestored" in receipt.fixture, false);
   assert.equal(receiptLeaks(JSON.stringify(receipt)), false);
 });

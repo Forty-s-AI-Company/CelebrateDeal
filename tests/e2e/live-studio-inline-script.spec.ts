@@ -47,7 +47,7 @@ test("a merchant creates an interaction script in a new tab and the studio's sel
     // The fixture's published script is removed: this merchant starts without any.
     await db.interactionScript.delete({ where: { id: fixture.script.id } });
     const otherId = randomUUID();
-    const otherVendor = await db.vendor.create({ data: { name: "合成他家商店", slug: `inline-script-other-${otherId}`, email: `${otherId}@example.test`, passwordHash: "synthetic-only" } });
+    const otherVendor = await db.vendor.create({ data: { name: "合成他家商店", slug: `inline-script-other-${otherId}`, email: `${otherId}@example.test` } });
     otherVendorId = otherVendor.id;
     const foreignName = `他家腳本 ${otherId.slice(0, 6)}`;
     await db.interactionScript.create({ data: { vendorId: otherVendor.id, name: foreignName, status: "published" } });

@@ -34,7 +34,7 @@ async function seed() {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: "Synthetic reencrypt", slug: `reencrypt-${suffix}`, email: `reencrypt-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: "Synthetic reencrypt", slug: `reencrypt-${suffix}`, email: `reencrypt-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const user = await db.user.create({ data: { email: `reencrypt-${suffix}@example.test`, name: "Synthetic reencrypt", passwordHash: "synthetic-only" } });

@@ -99,7 +99,7 @@ async function signIn(userId: string, vendorId: string | null, ageMs = 0) {
 async function createTenant(label: string) {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `A8 ${label}`, slug: `a8-${label}-${key}`, email: `a8-vendor-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `A8 ${label}`, slug: `a8-${label}-${key}`, email: `a8-vendor-${key}@example.test` },
   });
   created.vendorIds.push(vendor.id);
   const owner = await createUser(`${label}-owner`);

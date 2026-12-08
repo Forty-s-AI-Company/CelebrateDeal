@@ -23,7 +23,7 @@ test.describe.configure({ mode: "serial" });
 
 test.beforeAll(async () => {
   const created = await db.vendor.create({ data: {
-    name: "WP05 合成商家", slug: `wp05-vendor-${runId}`, email: `wp05-vendor-${runId}@celebratedeal.local`, passwordHash: "synthetic-unused",
+    name: "WP05 合成商家", slug: `wp05-vendor-${runId}`, email: `wp05-vendor-${runId}@celebratedeal.local`,
   } });
   vendor.id = created.id;
   for (const entry of cases) {

@@ -20,7 +20,6 @@ test("active accountant is denied the affiliate operations index without data mu
       name: `WP61 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

@@ -12,8 +12,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("owner receives only its vendor blacklist entries from the blacklist index", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP38 Owner ${suffix}`, slug: `wp38-owner-${suffix}`, email: `wp38-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP38 Foreign ${suffix}`, slug: `wp38-foreign-${suffix}`, email: `wp38-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP38 Owner ${suffix}`, slug: `wp38-owner-${suffix}`, email: `wp38-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP38 Foreign ${suffix}`, slug: `wp38-foreign-${suffix}`, email: `wp38-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownBlacklist, foreignBlacklist] = await Promise.all([
     db.user.create({ data: { email: `wp38-owner-${suffix}@celebratedeal.test`, name: "WP38 Owner", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "owner", status: "active" } } } }),

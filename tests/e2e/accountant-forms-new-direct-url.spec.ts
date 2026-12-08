@@ -12,7 +12,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 
 test("active accountant is denied the forms-new route through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
-  const vendor = await db.vendor.create({ data: { name: `WP33 Vendor ${suffix}`, slug: `wp33-${suffix}`, email: `wp33-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: `WP33 Vendor ${suffix}`, slug: `wp33-${suffix}`, email: `wp33-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
   const user = await db.user.create({ data: { email: `wp33-accountant-${suffix}@celebratedeal.test`, name: "WP33 Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "accountant", status: "active" } } } });
   const formsBefore = await db.registrationForm.count({ where: { vendorId: vendor.id } });
   try {

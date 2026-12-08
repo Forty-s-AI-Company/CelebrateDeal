@@ -22,7 +22,6 @@ test("active accountant is denied the lives index before live relationships are 
       name: `WP66 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

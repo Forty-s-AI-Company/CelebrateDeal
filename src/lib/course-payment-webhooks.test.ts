@@ -17,7 +17,6 @@ async function createCourseFixture(suffix: string) {
       name: `Course Vendor ${suffix}`,
       slug: `course-vendor-${suffix}`,
       email: `course-vendor-${suffix}@example.test`,
-      passwordHash: "test",
       subscriptions: { create: { planId: plan.id, paymentMode: "platform", status: "active" } },
     },
   });

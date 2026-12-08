@@ -20,7 +20,7 @@ const vendors: string[] = [];
 
 async function vendor() {
   const id = randomUUID();
-  const created = await db.vendor.create({ data: { name: "Synthetic script list", slug: `script-list-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const created = await db.vendor.create({ data: { name: "Synthetic script list", slug: `script-list-${id}`, email: `${id}@example.test` } });
   vendors.push(created.id);
   return created.id;
 }

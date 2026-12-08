@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { NextResponse } from "next/server";
 import { requireCronSecret, unauthorizedJson } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
+import { lineStagingSentinelName } from "@/lib/line-staging-sentinel";
 
 const SENTINEL_ID = /^line-e2e-v-[a-f0-9]{24}$/u;
 const SENTINEL_CHALLENGE = /^[a-f0-9]{64}$/u;
@@ -21,7 +22,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ ok: false }, { status: 400 });
   }
   const sentinel = await getDb().vendor.findFirst({
-    where: { id: sentinelId, passwordHash: challenge },
+    // The runner names the sentinel vendor after the one-time challenge (src/lib/line-staging-sentinel.ts).
+    // The challenge is not a secret; the proof below is an HMAC under CRON_SECRET.
+    where: { id: sentinelId, name: lineStagingSentinelName(challenge) },
     select: { id: true },
   });
   if (!sentinel) return NextResponse.json({ ok: false }, { status: 404 });

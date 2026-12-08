@@ -20,7 +20,6 @@ test("active accountant is denied interaction scripts before nested data or muta
       name: `WP63 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

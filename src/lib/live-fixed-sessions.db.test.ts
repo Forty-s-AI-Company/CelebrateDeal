@@ -47,7 +47,7 @@ async function fixture(label: string, options: { sessionMode?: "single" | "fixed
   const db = getDb();
   const suffix = `${label}-${randomUUID()}`;
   const vendor = await db.vendor.create({
-    data: { name: `Sessions ${label}`, slug: `sessions-${suffix}`, email: `sessions-${suffix}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" },
+    data: { name: `Sessions ${label}`, slug: `sessions-${suffix}`, email: `sessions-${suffix}@example.test`, timezone: "Asia/Taipei" },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

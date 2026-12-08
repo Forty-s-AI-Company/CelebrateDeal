@@ -20,6 +20,7 @@ import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { toSlug } from "@/lib/format";
 import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { liveReadyVideoWhere } from "@/lib/live-video-readiness";
+import { loadPublicRegistrationForm } from "@/lib/public-registration-form";
 import { createMessageTemplateQuickAction, createProductQuickAction, createRegistrationFormQuickAction, createUrlVideoQuickAction } from "./live-resource-quick-create";
 
 // Actual PostgreSQL writes; only the request, CSRF and session boundaries are synthetic.
@@ -28,7 +29,7 @@ const vendors: string[] = [];
 
 async function vendor() {
   const id = randomUUID();
-  const created = await db.vendor.create({ data: { name: "Synthetic quick create", slug: `quick-create-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const created = await db.vendor.create({ data: { name: "Synthetic quick create", slug: `quick-create-${id}`, email: `${id}@example.test` } });
   vendors.push(created.id);
   return created.id;
 }
@@ -73,6 +74,66 @@ describe("live studio quick create on PostgreSQL", () => {
     expect(result).toEqual({ status: "success", option: { id: rows[0]!.id, name } });
   });
 
+  it("refuses to create a form without a project when the vendor has a project to pick, and writes nothing", async () => {
+    await project(runtime.vendorId);
+    const result = await createRegistrationFormQuickAction(input({ name: "無專案報名表", headline: "x" }));
+
+    expect(result).toMatchObject({ status: "error", message: "請先選擇報名表所屬的專案，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("keeps the old unbound form for a vendor that has no project at all", async () => {
+    const result = await createRegistrationFormQuickAction(input({ name: "第一張報名表", headline: "x" }));
+
+    expect(result.status).toBe("success");
+    expect((await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).projectId).toBeNull();
+  });
+
+  it("refuses a form for a live whose project is archived", async () => {
+    const archived = await db.salesProject.create({ data: { vendorId: runtime.vendorId, name: "Archived", slug: randomUUID(), mode: "live_course", primaryFlow: "live", status: "archived" } });
+    const live = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: archived.id, title: "Archived project live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    const result = await createRegistrationFormQuickAction(input({ name: "封存專案表單", headline: "x", liveId: live.id }));
+
+    expect(result.status).toBe("error");
+    expect(await db.registrationForm.count({ where: { vendorId: runtime.vendorId } })).toBe(0);
+  });
+
+  it("keeps the form unreadable publicly until its project is published", async () => {
+    const own = await project(runtime.vendorId);
+    const result = await createRegistrationFormQuickAction(input({ name: `公開前不可讀 ${randomUUID()}`, headline: "x", projectId: own.id }));
+    expect(result.status).toBe("success");
+    const form = await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } });
+    expect(form.projectId).toBe(own.id);
+
+    expect(await loadPublicRegistrationForm(form.slug)).toBeNull();
+
+    await db.salesProject.update({ where: { id: own.id }, data: { status: "published", publishedAt: new Date() } });
+    expect(await loadPublicRegistrationForm(form.slug)).not.toBeNull();
+  });
+
+  it("puts a form made while editing a live into that live's project, whatever project is posted", async () => {
+    const liveProject = await project(runtime.vendorId);
+    const otherProject = await project(runtime.vendorId);
+    const live = await db.live.create({ data: { vendorId: runtime.vendorId, projectId: liveProject.id, title: "Synthetic live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+
+    const result = await createRegistrationFormQuickAction(input({ name: `直播專案表單 ${randomUUID()}`, headline: "x", liveId: live.id, projectId: otherProject.id }));
+
+    expect(result.status).toBe("success");
+    expect(await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).toMatchObject({ projectId: liveProject.id });
+  });
+
+  it("lets a legacy live without a project keep creating an unbound form, but never for another vendor's live", async () => {
+    const legacy = await db.live.create({ data: { vendorId: runtime.vendorId, title: "Legacy live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    expect((await createRegistrationFormQuickAction(input({ name: `舊直播表單 ${randomUUID()}`, headline: "x", liveId: legacy.id }))).status).toBe("success");
+    expect((await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } })).projectId).toBeNull();
+
+    const otherVendorId = await vendor();
+    const foreignLive = await db.live.create({ data: { vendorId: otherVendorId, title: "Foreign live", slug: randomUUID(), scheduledAt: new Date(), streamMode: "vod" } });
+    const refused = await createRegistrationFormQuickAction(input({ name: "跨商家直播", headline: "x", liveId: foreignLive.id }));
+    expect(refused).toMatchObject({ status: "error", message: "找不到這場直播，未儲存本次變更。" });
+    expect(await db.registrationForm.count({ where: { vendorId: { in: [runtime.vendorId, otherVendorId] } } })).toBe(1);
+  });
+
   it("refuses another vendor's project and writes nothing for either vendor", async () => {
     const otherVendorId = await vendor();
     const foreign = await project(otherVendorId);
@@ -86,9 +147,10 @@ describe("live studio quick create on PostgreSQL", () => {
   it("adds a suffix when another merchant already uses the address derived from the name", async () => {
     const otherVendorId = await vendor();
     const name = `Summer Launch ${randomUUID().slice(0, 8)}`;
+    const own = await project(runtime.vendorId);
     await db.registrationForm.create({ data: { vendorId: otherVendorId, name: "taken", slug: toSlug(name), headline: "taken", fields: [] } });
 
-    const result = await createRegistrationFormQuickAction(input({ name, headline: "Summer" }));
+    const result = await createRegistrationFormQuickAction(input({ name, headline: "Summer", projectId: own.id }));
 
     expect(result.status).toBe("success");
     const created = await db.registrationForm.findFirstOrThrow({ where: { vendorId: runtime.vendorId } });

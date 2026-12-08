@@ -19,7 +19,7 @@ afterAll(async () => { await db.$disconnect(); });
 
 async function fixture() {
   const suffix = randomUUID(), now = new Date();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic broadcast vendor", slug: `broadcast-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-test-hash" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic broadcast vendor", slug: `broadcast-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "本場合成商品", slug: `product-${suffix}`, priceCents: 1200, isActive: true, fulfillmentTypeConfirmed: true, fulfillmentType: "physical", commerceDomain: "merchant" } });
   const live = await db.live.create({ data: { vendorId: vendor.id, title: "Synthetic live", slug: `live-${suffix}`, scheduledAt: now, status: "published" } });

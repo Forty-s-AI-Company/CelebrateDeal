@@ -92,7 +92,7 @@ export async function GET(request: Request) {
 
   try {
     const db = getDb();
-    const admissionToken = liveViewerTokenFromRequest(request);
+    const admissionToken = liveViewerTokenFromRequest(request, query.liveId);
     if (!admissionToken) throw new LiveViewerProfileError("access_denied");
     const result = await readLiveViewerProfile(db, { ...query, admissionToken, profileToken: liveViewerProfileTokenFromRequest(request) });
     // Everything below uses the admission session's scope, not the query.
@@ -129,7 +129,7 @@ export async function PUT(request: Request) {
   const parsed = LiveViewerProfileSaveSchema.safeParse(await readJsonBody(request, MAX_BODY_BYTES));
   if (!parsed.success) return json({ error: "invalid_request" }, 400);
 
-  const admissionToken = liveViewerTokenFromRequest(request);
+  const admissionToken = liveViewerTokenFromRequest(request, parsed.data.liveId);
   // One bucket per verified viewer pass so viewers behind one NAT do not
   // throttle each other; without a pass the trusted IP is the bucket.
   const identity = liveViewerPassRateLimitIdentity(request, {

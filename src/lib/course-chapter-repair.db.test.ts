@@ -15,7 +15,7 @@ const IDEOGRAPHIC_SPACE = String.fromCharCode(0x3000);
 
 async function vendor() {
   const suffix = randomUUID();
-  const row = await db.vendor.create({ data: { name: "Synthetic repair academy", slug: `repair-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const row = await db.vendor.create({ data: { name: "Synthetic repair academy", slug: `repair-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(row.id);
   return row;
 }

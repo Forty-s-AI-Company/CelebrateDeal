@@ -31,7 +31,7 @@ afterEach(async () => {
 async function fixture(configuration: Record<string, unknown> = {}, issueThroughViewer = false) {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic flash sale", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic flash sale", slug: suffix, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const live = await db.live.create({ data: { vendorId: vendor.id, title: "Synthetic live", slug: suffix, scheduledAt: new Date(), status: "live" } });
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic product", slug: suffix, priceCents: 2000, inventory: 5, fulfillmentTypeConfirmed: true } });

@@ -57,7 +57,6 @@ async function tenant(options: { lineAccount?: boolean } = {}) {
       name: `LINE 隔離商家 ${suffix}`,
       slug: `line-isolation-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: ["automation_delayed_steps"],
     },
   });

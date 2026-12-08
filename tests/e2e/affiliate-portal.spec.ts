@@ -10,7 +10,7 @@ import {seedBetaAgreementForLogin} from "./helpers/beta-agreement";
 test.use({trace:"off",screenshot:"off",video:"off"});test.setTimeout(120000);
 test("manager grants portal access; partner reads ledger refund net and loses access on revoke",async({page,browser,baseURL})=>{
  const db=new PrismaClient(),suffix=randomUUID(),password="SyntheticAffiliatePortal!";
- const vendor=await db.vendor.create({data:{name:"合成夥伴商家",slug:`affiliate-${suffix}`,email:`${suffix}@example.test`,passwordHash:hashPassword(password),tracking:{create:{}}}});
+ const vendor=await db.vendor.create({data:{name:"合成夥伴商家",slug:`affiliate-${suffix}`,email:`${suffix}@example.test`,tracking:{create:{}}}});
  const manager=await db.user.create({data:{email:`manager-${suffix}@example.test`,name:"合成商家管理員",passwordHash:hashPassword(password),memberships:{create:{vendorId:vendor.id,role:"admin",status:"active"}}}});
  const partner=await db.user.create({data:{email:`partner-${suffix}@example.test`,name:"合成推廣夥伴",passwordHash:hashPassword(password),memberships:{create:{id:`zz-${suffix}`,vendorId:vendor.id,role:"partner",status:"active"}}},include:{memberships:true}});
  const outsider=await db.user.create({data:{email:`outsider-${suffix}@example.test`,name:"合成未授權成員",passwordHash:hashPassword(password),memberships:{create:{vendorId:vendor.id,role:"partner",status:"active"}}}});

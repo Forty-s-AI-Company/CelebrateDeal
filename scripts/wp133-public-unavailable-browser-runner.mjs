@@ -196,7 +196,7 @@ await db.vendorMember.deleteMany({ where: { vendorId: vendorId } });
 await db.user.deleteMany({ where: { email: "wp128-owner@example.invalid" } });
 await db.vendor.deleteMany({ where: { slug: "wp128-fixture-vendor" } });`
     : `const user = await db.user.create({ data: { email: "wp128-owner@example.invalid", name: "WP128 Synthetic Owner", passwordHash: "synthetic-hash", status: "active" } });
-const vendor = await db.vendor.create({ data: { name: "WP128 Synthetic Vendor", slug: "wp128-fixture-vendor", email: "wp128-vendor@example.invalid", passwordHash: "synthetic-hash" } });
+const vendor = await db.vendor.create({ data: { name: "WP128 Synthetic Vendor", slug: "wp128-fixture-vendor", email: "wp128-vendor@example.invalid" } });
 const member = await db.vendorMember.create({ data: { vendorId: vendor.id, userId: user.id, role: "owner", status: "active" } });
 const team = await db.salesTeam.create({ data: { vendorId: vendor.id, name: "WP128 Synthetic Team", slug: "wp128-team" } });
 const membership = await db.teamMembership.create({ data: { vendorId: vendor.id, teamId: team.id, vendorMemberId: member.id, status: "ACTIVE" } });

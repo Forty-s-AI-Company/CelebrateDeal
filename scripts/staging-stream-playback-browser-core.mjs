@@ -32,11 +32,50 @@ export const FIXTURE = Object.freeze({
   formName: "Stream Playback QA 報名表 v2",
   formSlug: "wp4-stream-playback-qa-v2",
   formHeadline: "Stream Playback QA 合成報名頁",
+  // A new registration form must belong to a sales project and is public only once that project
+  // is published. In 全部專案總覽 the runner needs a published project with exactly this name.
+  formProjectName: "Stream Playback QA 專案",
   templateName: "Stream Playback QA 報名成功信 v1",
   scriptName: "Stream Playback QA 互動腳本 v1",
   liveTitlePrefix: "Stream Playback QA Replay",
   manualLiveTitlePrefix: "Stream Playback QA Manual",
 });
+
+/**
+ * Which project the fixture registration form is created in, from the form builder's project
+ * <select> (blank placeholder first). `scoped` is true when the builder is already bound to the
+ * selected workspace project (no picker). In the overview only the fixed-name project is accepted:
+ * any other project may be unpublished, so there is deliberately no first-option fallback.
+ * Returns { source, value } with source one of "scope" | "named" | "none".
+ */
+export function chooseFormProject({ scoped = false, options = [], wantedName = FIXTURE.formProjectName } = {}) {
+  if (scoped) return { source: "scope", value: null };
+  const real = options.filter((option) => option && option.value && !option.disabled);
+  const named = real.find((option) => String(option.text ?? "").trim() === wantedName);
+  if (named) return { source: "named", value: named.value };
+  return { source: "none", value: null };
+}
+
+/**
+ * When the builder is already bound to the selected workspace project, that project must be the
+ * published 「Stream Playback QA 專案」; any other scope would make the form's visibility depend
+ * on an unrelated project. Returns a failure code, or null when the scope is acceptable.
+ */
+export function checkScopedFormProject({ boundName = null, published = false, wantedName = FIXTURE.formProjectName } = {}) {
+  if (String(boundName ?? "").trim() !== wantedName) return "STREAM_QA_PROJECT_MISSING";
+  return published ? null : "STREAM_QA_PROJECT_NOT_PUBLISHED";
+}
+
+/**
+ * Why the fixture form is not publicly readable, from what the owner can see: a suspended vendor,
+ * a form switched off, or (the form is listed and active) a project that is not published yet.
+ * An anonymous request only ever sees 404, so these three need this separate look at the owner side.
+ */
+export function classifyFormNotPublic({ vendorSuspended = false, listed = false, active = false } = {}) {
+  if (vendorSuspended) return "VENDOR_SUSPENDED";
+  if (!listed) return "FORM_NOT_PUBLIC";
+  return active ? "FORM_PROJECT_NOT_PUBLISHED" : "FORM_INACTIVE";
+}
 
 /**
  * Recognisable fixture used only by the manual scenario (full/quick keep FIXTURE above): 59 minutes,
@@ -627,7 +666,8 @@ const OWNER_WRITE_PATHS = [
 ];
 /** The poster's one signed PUT goes only to one synthetic object in the dedicated staging bucket. */
 const R2_STAGING_UPLOAD_HOST = /^celebrate-deal-staging\.[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/u;
-const R2_IMAGE_OBJECT_PATH = /^\/images\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
+// SEC-07: the browser is signed only for `uploads/`; the server copies it to the public `images/` key.
+const R2_IMAGE_OBJECT_PATH = /^\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
 /** The viewer's own playback writes: admission (and its release) and the usage heartbeat. */
 const VIEWER_WRITE = [
   { method: "POST", path: /^\/api\/live-admission$/u },
@@ -826,7 +866,10 @@ export function describeSignedPutUrl(value, nowMs) {
   const signed = params.get("X-Amz-SignedHeaders");
   if (signed !== null) {
     const names = signed.toLowerCase().split(";").filter(Boolean).sort().join(";");
-    result.signedHeaders = names === "host" ? "HOST_ONLY" : names === "content-type;host" ? "HOST_AND_CONTENT_TYPE" : "OTHER";
+    // SEC-07: the app signs Content-Length and Content-Type as well as the host.
+    result.signedHeaders = names === "host" ? "HOST_ONLY"
+      : names === "content-type;host" ? "HOST_AND_CONTENT_TYPE"
+        : names === "content-length;content-type;host" ? "HOST_CONTENT_LENGTH_AND_TYPE" : "OTHER";
   }
   if ([...params.keys()].some((name) => /^x-amz-(?:checksum-|sdk-checksum-algorithm$)/iu.test(name))) result.checksum = "PRESENT";
   const credential = params.get("X-Amz-Credential");
@@ -953,7 +996,7 @@ export function createReceipt(env = {}) {
         : manualMode === "live"
         ? Math.round((manualLiveSchedule(0, manualHours ?? MANUAL_HOURS_DEFAULT).replayUntil.getTime()) / 60_000)
         : replayDeadlineMinutes(scenario, manualHours ?? MANUAL_HOURS_DEFAULT), formPublic: null,
-      formScopeSwitched: false, formScopeRestored: null,
+      formProjectSource: null,
       // Manual only: the waiting-room poster and loop bound to the Live (owner 2026-11-27).
       posterUploaded: false, waitingVideoReused: false, waitingVideoUploaded: false, waitingVideoBound: false,
     },

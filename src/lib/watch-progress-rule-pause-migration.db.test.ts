@@ -29,7 +29,7 @@ class Rollback extends Error {}
 
 async function vendor(client: Prisma.TransactionClient) {
   const suffix = randomUUID().slice(0, 12);
-  const row = await client.vendor.create({ data: { name: "Pause migration", slug: `pause-watch-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const row = await client.vendor.create({ data: { name: "Pause migration", slug: `pause-watch-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(row.id);
   return row;
 }

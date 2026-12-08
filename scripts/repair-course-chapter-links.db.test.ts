@@ -19,7 +19,7 @@ const confirmed = { REPAIR_CONFIRM: APPLY_CONFIRMATION };
  * NULL, so a stale link is the only kind left to repair.) */
 async function legacyCourse() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic repair script vendor", slug: `repair-cli-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic repair script vendor", slug: `repair-cli-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic course", slug: `course-${suffix}`, priceCents: 10000, commerceDomain: "course", fulfillmentType: "course" } });
   const previous = await db.courseChapter.create({ data: { vendorId: vendor.id, productId: product.id, title: "舊章節", position: 0 } });

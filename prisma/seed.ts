@@ -122,7 +122,6 @@ async function main() {
       name: "Wuhe Select",
       slug: "wuhe-select",
       email: "demo@celebratedeal.local",
-      passwordHash: hashPassword("demo1234"),
       logoUrl: "https://images.unsplash.com/photo-1556761175-b413da4baf72?q=80&w=400&auto=format&fit=crop",
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
@@ -156,6 +155,12 @@ async function main() {
         },
       },
     },
+  });
+
+  // New registration forms and lives must belong to a project, so the demo merchant has a
+  // published one (synthetic). No workspace preference is saved, so the seeded unattached demo data stays visible.
+  await prisma.salesProject.create({
+    data: { vendorId: vendor.id, name: "示範專案", slug: "demo-project", mode: "live_course", primaryFlow: "live", status: "published", publishedAt: new Date() },
   });
 
   await prisma.vendorSubscription.create({

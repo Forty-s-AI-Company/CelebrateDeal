@@ -22,7 +22,6 @@ test("active accountant is denied products/new before the product form is render
       name: `WP73 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

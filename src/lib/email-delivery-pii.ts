@@ -110,6 +110,36 @@ export function createEmailRecipientHash(email: string, vendorId: string) {
     .digest("base64url");
 }
 
+/**
+ * A7-02 (SEC-09): the same address under every vendor. Only the per-recipient
+ * cap on registration verification e-mails uses it (stored on the delivery
+ * rows it counts); never a lookup key for anything else. A different derived
+ * key from createEmailRecipientHash, so the two hashes cannot be linked.
+ *
+ * Hashed is the mailbox, not the literal address: a "+tag" suffix is dropped
+ * for every domain, and dots for Gmail, so `v.ictim+1@gmail.com` and
+ * `victim@gmail.com` share one cap. It only ever makes the cap stricter.
+ */
+const PLATFORM_RECIPIENT_HASH_PURPOSE = "email-delivery-platform-recipient-hash-v1";
+const DOTLESS_LOCAL_PART_DOMAINS = new Set(["gmail.com", "googlemail.com"]);
+
+export function recipientMailboxKey(email: string) {
+  const normalized = normalizedEmail(email);
+  const at = normalized.lastIndexOf("@");
+  const domain = normalized.slice(at + 1);
+  let local = normalized.slice(0, at);
+  const plus = local.indexOf("+");
+  if (plus > 0) local = local.slice(0, plus);
+  if (DOTLESS_LOCAL_PART_DOMAINS.has(domain)) local = local.replaceAll(".", "") || local;
+  return `${local}@${domain === "googlemail.com" ? "gmail.com" : domain}`;
+}
+
+export function createPlatformRecipientHash(email: string) {
+  return createHmac("sha256", deriveSensitiveDataKey(PLATFORM_RECIPIENT_HASH_PURPOSE))
+    .update(recipientMailboxKey(email))
+    .digest("base64url");
+}
+
 export function maskEmailRecipient(email: string) {
   const normalized = normalizedEmail(email);
   const [local, domain] = normalized.split("@");

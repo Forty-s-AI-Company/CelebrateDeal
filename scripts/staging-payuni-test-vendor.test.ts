@@ -52,9 +52,8 @@ describe("dedicated staging PAYUNi test vendor bootstrap", () => {
     expect(tx.vendor.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ slug: "payuni-plan-test", tracking: { create: {} } }) }));
     expect(tx.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ memberships: { create: { vendorId: "new-vendor", role: "owner", status: "active" } } }) }));
     expect(tx.auditLog.create).toHaveBeenCalledOnce();
-    expect(tx.vendor.create.mock.calls[0][0].data.passwordHash).toMatch(/^scrypt:/);
+    expect(tx.vendor.create.mock.calls[0][0].data).not.toHaveProperty("passwordHash");
     expect(tx.user.create.mock.calls[0][0].data.passwordHash).toMatch(/^scrypt:/);
-    expect(tx.vendor.create.mock.calls[0][0].data.passwordHash).not.toBe(tx.user.create.mock.calls[0][0].data.passwordHash);
   });
 
   it("fails closed if the designated vendor already exists", async () => {

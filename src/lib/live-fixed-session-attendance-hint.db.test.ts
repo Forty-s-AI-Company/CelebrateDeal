@@ -29,7 +29,7 @@ import {
   verifyLiveSessionHintToken,
 } from "@/lib/live-attendance-cookie";
 import { resolveViewerFixedSession } from "@/lib/live-fixed-sessions-store";
-import { LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -66,7 +66,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function fixture(options: { sessionMode?: "fixed_sessions" | "single" } = {}) {
   const key = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `指定場次提示 ${key}`, slug: `fixed-hint-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" },
+    data: { name: `指定場次提示 ${key}`, slug: `fixed-hint-${key}`, email: `vendor-${key}@example.test`, timezone: "Asia/Taipei" },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({
@@ -150,7 +150,7 @@ async function admit(fx: Fixture, cookies: string[]) {
     headers: viewerHeaders(cookies),
     body: JSON.stringify({ vendorId: fx.vendor.id, liveId: fx.live.id }),
   }));
-  const viewer = response.headers.getSetCookie().find((header) => header.startsWith(`${LIVE_VIEWER_SESSION_COOKIE}=`));
+  const viewer = response.headers.getSetCookie().find((header) => header.startsWith(`${liveViewerSessionCookieName(fx.live.id)}=`));
   return { status: response.status, viewerCookie: viewer ? viewer.split(";")[0]! : null };
 }
 

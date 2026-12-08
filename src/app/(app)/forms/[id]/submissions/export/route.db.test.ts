@@ -33,7 +33,7 @@ const users: string[] = [];
 
 async function tenant(label: string) {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `${label} ${id.slice(0, 6)}`, slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `${label} ${id.slice(0, 6)}`, slug: id, email: `${id}@example.test` } });
   vendors.push(vendor.id);
   const form = await db.registrationForm.create({
     data: { vendorId: vendor.id, name: `${label} form`, slug: randomUUID(), headline: "Register", fields: [{ key: "name", label: "姓名", type: "text", required: true }] },

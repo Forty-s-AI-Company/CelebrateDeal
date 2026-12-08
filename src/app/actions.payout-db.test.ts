@@ -180,7 +180,6 @@ describe("createPayoutBatchAction PostgreSQL conditional settlement claim", () =
         name: "WP18 Synthetic Vendor",
         slug: `wp18-${suffix}`,
         email: `wp18-${suffix}@invalid.test`,
-        passwordHash: "synthetic-password-hash",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -280,7 +279,6 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         name: "FIN04 Synthetic Vendor",
         slug: `fin04-${suffix}`,
         email: `fin04-${suffix}@invalid.test`,
-        passwordHash: "synthetic-password-hash",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -378,7 +376,6 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         name: "FIN84 Synthetic Vendor",
         slug: `fin84-${suffix}`,
         email: `fin84-${suffix}@invalid.test`,
-        passwordHash: "synthetic-password-hash",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -502,7 +499,6 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         name: "G7 Synthetic Vendor",
         slug: `g7-${suffix}`,
         email: `g7-${suffix}@invalid.test`,
-        passwordHash: "synthetic-password-hash",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -617,7 +613,6 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         name: "G7 Invalid Settlement Vendor",
         slug: `g7-invalid-${suffix}`,
         email: `g7-invalid-${suffix}@invalid.test`,
-        passwordHash: "synthetic-password-hash",
       },
     });
     createdVendorIds.push(vendor.id);

@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   db: {
     $transaction: vi.fn(),
     $executeRaw: vi.fn(),
-    emailDelivery: { create: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn(), count: vi.fn() },
+    emailDelivery: { create: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), count: vi.fn() },
     emailSuppression: { findUnique: vi.fn() },
     blacklist: { findFirst: vi.fn() },
     liveReminderReconciliationJob: { findFirst: vi.fn() },
@@ -78,6 +78,8 @@ beforeEach(() => {
   mocks.db.emailDelivery.findFirst.mockResolvedValue(null);
   mocks.db.emailDelivery.updateMany.mockResolvedValue({ count: 0 });
   mocks.db.emailDelivery.count.mockResolvedValue(0);
+  // A7-02: the per-mailbox cap of verification e-mails reads recent rows.
+  mocks.db.emailDelivery.findMany.mockResolvedValue([]);
   mocks.db.emailSuppression.findUnique.mockResolvedValue(null);
   mocks.db.blacklist.findFirst.mockResolvedValue(null);
   mocks.materializeLiveNotificationsForSubmission.mockResolvedValue([]);

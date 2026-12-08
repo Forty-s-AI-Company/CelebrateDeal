@@ -64,7 +64,6 @@ async function tenant(options: { grant?: boolean } = {}) {
       name: `序列商家 ${suffix}`,
       slug: `sequence-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: options.grant === false ? [] : ["email_sequences"],
     },
   });

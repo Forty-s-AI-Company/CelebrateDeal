@@ -33,6 +33,8 @@ test("a merchant without a form or template creates both in the studio's drawers
   try {
     fixture = await createLiveStudioFixtureWithoutRegistrationResources(db);
     const slug = `inline-create-${fixture.id.slice(0, 8)}`;
+    // No workspace project is selected, so the studio asks which project the live (and its forms) belong to.
+    const project = await db.salesProject.create({ data: { vendorId: fixture.vendor.id, name: "合成專案", slug: `inline-${fixture.id}`, mode: "live_course", primaryFlow: "live", status: "draft" } });
     await loginLiveStudioOwner(page, fixture);
     await page.goto("/lives/new");
     documentNavigations.length = 0;
@@ -45,11 +47,24 @@ test("a merchant without a form or template creates both in the studio's drawers
     await page.locator("select[name=videoId]").selectOption(fixture.video.id);
     await expect(page.getByText("目前沒有可用報名頁，可以在這裡直接建立。")).toBeVisible();
 
+    // Without a project the drawer cannot create a form; pick the live's project first.
+    const projectField = page.getByLabel("所屬專案", { exact: true });
+    await expect(projectField).toHaveValue("");
+    await page.getByRole("button", { name: "新增報名表", exact: true }).click();
+    const blockedDrawer = page.getByRole("dialog", { name: "新增報名表" });
+    await expect(blockedDrawer.getByText("請先在上方選好這場直播的「所屬專案」")).toBeVisible();
+    await expect(blockedDrawer.getByRole("button", { name: "建立並選取" })).toBeDisabled();
+    await blockedDrawer.getByRole("button", { name: "取消" }).click();
+    await projectField.selectOption(project.id);
+
     const openForm = page.getByRole("button", { name: "新增報名表", exact: true });
     await openForm.click();
     const formDrawer = page.getByRole("dialog", { name: "新增報名表" });
     await expect(formDrawer).toBeVisible();
     await expect(formDrawer.getByLabel("表單名稱")).toBeFocused();
+    // The drawer has no project picker: the form joins the live's project.
+    await expect(formDrawer.getByLabel("所屬專案")).toHaveCount(0);
+    await expect(formDrawer.getByText("專案發布後報名頁才會公開")).toBeVisible();
     await expect(formDrawer.getByLabel("表單名稱")).toHaveValue("就地建立的週五講座 報名表");
     // A missing name keeps the drawer open with the field message.
     await formDrawer.getByLabel("表單名稱").fill("");
@@ -64,7 +79,7 @@ test("a merchant without a form or template creates both in the studio's drawers
     const formSelect = page.locator("select[name=formId]");
     await expect(formSelect).toBeFocused();
     const createdForm = await db.registrationForm.findFirstOrThrow({ where: { vendorId: fixture.vendor.id } });
-    expect(createdForm).toMatchObject({ name: "週五講座報名表", headline: "就地建立的週五講座", isActive: true });
+    expect(createdForm).toMatchObject({ name: "週五講座報名表", headline: "就地建立的週五講座", isActive: true, projectId: project.id });
     await expect(formSelect).toHaveValue(createdForm.id);
     // The form create revalidates the page; the studio keeps its DOM and edits.
     expect(await titleNode!.evaluate((node) => node.isConnected)).toBe(true);
@@ -126,6 +141,12 @@ test("a merchant without a form or template creates both in the studio's drawers
     await expect(page).toHaveURL(/\/lives\/[^/]+\/preview$/u, { timeout: 60_000 });
     const live = await db.live.findFirstOrThrow({ where: { vendorId: fixture.vendor.id }, select: { title: true, formId: true, messageTemplateId: true, status: true } });
     expect(live).toEqual({ title: "就地建立的週五講座", formId: createdForm.id, messageTemplateId: createdTemplate.id, status: "scheduled" });
+    // The live and its form share one project, and the registration page follows that project's publish state.
+    expect((await db.live.findFirstOrThrow({ where: { vendorId: fixture.vendor.id }, select: { projectId: true } })).projectId).toBe(project.id);
+    const publicStatus = async () => (await fetch(`${new URL(page.url()).origin}/form/${createdForm.slug}`, { redirect: "manual" })).status;
+    expect(await publicStatus()).toBe(404);
+    await db.salesProject.update({ where: { id: project.id }, data: { status: "published", publishedAt: new Date() } });
+    expect(await publicStatus()).toBe(200);
     expect(nativeDialogs).toEqual([]);
   } finally {
     await deleteLiveStudioFixture(db, fixture);

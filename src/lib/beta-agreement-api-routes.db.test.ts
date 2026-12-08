@@ -57,7 +57,7 @@ afterAll(() => { vi.unstubAllEnvs(); });
 async function ownerSession() {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Beta API ${key}`, slug: `beta-api-${key}`, email: `beta-api-${key}@example.test`, passwordHash: "synthetic-only", betaFeatureGrants: BETA_GRANTS, enabledFeatureModules: MODULES },
+    data: { name: `Beta API ${key}`, slug: `beta-api-${key}`, email: `beta-api-${key}@example.test`, betaFeatureGrants: BETA_GRANTS, enabledFeatureModules: MODULES },
   });
   vendorIds.push(vendor.id);
   const owner = await db.user.create({ data: { name: "Owner", email: `beta-api-owner-${key}@example.test`, passwordHash: "synthetic-only" } });

@@ -19,7 +19,6 @@ test("active accountant is denied same-vendor tracking settings through direct U
       name: `WP57 ${suffix}`,
       slug: canary,
       email: `${canary}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

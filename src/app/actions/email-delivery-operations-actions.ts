@@ -6,6 +6,7 @@ import { assertServerActionSecurity } from "@/lib/csrf";
 import {
   loadEmailDeliverySearchResult,
   parseEmailDeliverySearchInput,
+  releaseRecipientLimitedVerification,
   requeueEmailDelivery,
   type EmailDeliverySearchResult,
 } from "@/lib/email-delivery-operations";
@@ -64,10 +65,23 @@ export async function manageEmailDeliveriesAction(
         status = "error";
         message = "找不到這筆寄送紀錄，或目前帳號沒有操作權限。";
       }
+    } else if (parsed.releaseDeliveryId) {
+      // A7-02 review M-1 (C): owner/admin only (requireVendorManagerContext),
+      // CSRF checked above, the row bound to this vendor in the lib.
+      const meta = await requestAuditMeta();
+      const release = await releaseRecipientLimitedVerification({
+        vendorId: vendor.id,
+        deliveryId: parsed.releaseDeliveryId,
+        actorId: auth.member!.id,
+        actorLabel: auth.member!.role,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      });
+      ({ status, message } = releaseOutcomeMessage(release.status));
     }
 
     const result = await loadEmailDeliverySearchResult(vendor.id, parsed.data);
-    if (!parsed.retryDeliveryId) {
+    if (!parsed.retryDeliveryId && !parsed.releaseDeliveryId) {
       message = result.totalItems === 0 ? "沒有符合目前條件的寄送紀錄。" : `找到 ${result.totalItems} 筆寄送紀錄。`;
     }
     return { status, message, result };
@@ -77,5 +91,28 @@ export async function manageEmailDeliveriesAction(
       message: "Email 營運服務暫時無法使用，請稍後重試。",
       result: null,
     };
+  }
+}
+
+function releaseOutcomeMessage(
+  outcome: Awaited<ReturnType<typeof releaseRecipientLimitedVerification>>["status"],
+): Pick<EmailDeliveryOperationsActionState, "status" | "message"> {
+  switch (outcome) {
+    case "released":
+      return { status: "success", message: "已補寄這封驗證信，背景工作稍後寄出。每封只能補寄一次。" };
+    case "stale":
+      return { status: "success", message: "這筆報名已驗證、已更新或連結已過期，舊信已停止，不會補寄。" };
+    case "recipient_release_limited":
+      return { status: "error", message: "這個收件者 24 小時內已補寄過一封驗證信，請明天再試。" };
+    case "vendor_release_limited":
+      return { status: "error", message: "24 小時內的補寄次數已達上限（20 封），請明天再試。" };
+    case "recipient_suppressed":
+      return { status: "error", message: "這個收件者曾退信或檢舉，為保護寄信信譽，不能補寄。" };
+    case "conflict":
+      return { status: "error", message: "這筆紀錄剛被其他操作更新，請重新整理後確認最新狀態。" };
+    case "ineligible":
+      return { status: "error", message: "這封信不能補寄：只有因平台防濫用保護暫未寄出、且尚未補寄過的驗證信可以補寄一次。" };
+    default:
+      return { status: "error", message: "找不到這筆寄送紀錄，或目前帳號沒有操作權限。" };
   }
 }

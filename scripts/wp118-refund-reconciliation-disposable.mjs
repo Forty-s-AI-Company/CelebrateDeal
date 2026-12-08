@@ -68,7 +68,7 @@ try {
     status: "refunded",
   };
   const vendor = await prisma.vendor.create({
-    data: { name: "WP-118 Synthetic Vendor", slug: `wp118-${runId}`, email: `wp118-${runId}@invalid.test`, passwordHash: "synthetic-only" },
+    data: { name: "WP-118 Synthetic Vendor", slug: `wp118-${runId}`, email: `wp118-${runId}@invalid.test` },
   });
   const transaction = await prisma.paymentTransaction.create({
     data: {

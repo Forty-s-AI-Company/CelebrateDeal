@@ -61,7 +61,6 @@ async function tenant(options: { grant?: boolean; noShow?: boolean } = {}) {
       name: `缺席商家 ${key}`,
       slug: `no-show-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: [
         ...(options.grant ? ["automation_delayed_steps"] : []),
         ...(options.noShow === false ? [] : ["automation_form_no_show"]),

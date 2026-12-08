@@ -17,7 +17,7 @@ function form(reference: RichMenuActionState["reference"] = null, intent = "save
 }
 async function vendor() {
   const suffix = crypto.randomUUID();
-  const row = await getDb().vendor.create({ data: { name: "Synthetic rich menu owner", slug: `menu-${suffix}`, email: `menu-${suffix}@example.test`, passwordHash: "synthetic-test-only" } });
+  const row = await getDb().vendor.create({ data: { name: "Synthetic rich menu owner", slug: `menu-${suffix}`, email: `menu-${suffix}@example.test` } });
   vendorIds.push(row.id);
   return row;
 }

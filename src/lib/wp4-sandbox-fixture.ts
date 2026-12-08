@@ -90,7 +90,6 @@ async function ensureVendor(db: FixtureDb) {
       name: "WP4 Synthetic Sandbox Vendor",
       slug: WP4_SANDBOX_FIXTURE.vendorSlug,
       email: WP4_SANDBOX_FIXTURE.vendorEmail,
-      passwordHash: "wp4-synthetic-login-disabled",
       betaFeatureGrants: [...WP4_SANDBOX_FIXTURE_FEATURE_GRANTS],
     },
   });

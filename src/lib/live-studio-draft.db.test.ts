@@ -18,7 +18,6 @@ describe("Live Studio draft disposable database invariants", () => {
         name: `G7-44 Live Studio ${suffix}`,
         slug: `g7-44-live-studio-${suffix}`,
         email: `g7-44-live-studio-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -66,7 +65,6 @@ describe("Live Studio draft disposable database invariants", () => {
         name: `G7-08 Live Studio ${suffix}`,
         slug: `g7-08-live-studio-${suffix}`,
         email: `g7-08-live-studio-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -128,7 +126,6 @@ describe("Live Studio draft disposable database invariants", () => {
         name: `G7-11 Stream allocation ${suffix}`,
         slug: `g7-11-stream-${suffix}`,
         email: `g7-11-stream-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);

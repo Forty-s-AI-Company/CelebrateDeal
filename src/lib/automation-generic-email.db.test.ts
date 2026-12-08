@@ -43,7 +43,6 @@ async function tenant(vendorName = "示範商家") {
       name: vendorName,
       slug: `generic-email-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: ["automation_watch_progress", "automation_watch_duration"],
     },
   });

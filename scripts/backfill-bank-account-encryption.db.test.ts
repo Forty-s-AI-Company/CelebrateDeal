@@ -10,7 +10,7 @@ const batchIds: string[] = [];
 async function createVendor() {
   const suffix = randomUUID();
   const vendor = await getDb().vendor.create({
-    data: { name: "Synthetic backfill", slug: `backfill-${suffix}`, email: `backfill-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: "Synthetic backfill", slug: `backfill-${suffix}`, email: `backfill-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   return vendor.id;

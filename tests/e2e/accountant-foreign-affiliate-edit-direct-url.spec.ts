@@ -13,8 +13,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("active accountant is denied a foreign affiliate editor before tenant lookup", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP36 Owner ${suffix}`, slug: `wp36-owner-${suffix}`, email: `wp36-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP36 Foreign ${suffix}`, slug: `wp36-foreign-${suffix}`, email: `wp36-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP36 Owner ${suffix}`, slug: `wp36-owner-${suffix}`, email: `wp36-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP36 Foreign ${suffix}`, slug: `wp36-foreign-${suffix}`, email: `wp36-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownAffiliate, foreignAffiliate] = await Promise.all([
     db.user.create({ data: { email: `wp47-accountant-${suffix}@celebratedeal.test`, name: "WP47 Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "accountant", status: "active" } } } }),

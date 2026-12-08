@@ -21,7 +21,6 @@ test.beforeAll(async () => {
       name: `WP1B Lifecycle Vendor ${runId}`,
       slug: `wp1b-lifecycle-vendor-${runId}`,
       email: `wp1b-lifecycle-vendor-${runId}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   fixture.vendorId = vendor.id;

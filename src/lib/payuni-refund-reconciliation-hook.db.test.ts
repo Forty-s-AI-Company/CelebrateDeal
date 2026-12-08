@@ -23,7 +23,7 @@ afterAll(async () => {
 /** A paid digital order with committed stock, like the full admin refund fixture. */
 async function paidDigitalOrder() {
   const vendor = await db.vendor.create({
-    data: { name: `Reconcile hook ${suffix}`, slug: `reconcile-hook-${suffix}`, email: `reconcile-hook-${suffix}@example.test`, passwordHash: "synthetic" },
+    data: { name: `Reconcile hook ${suffix}`, slug: `reconcile-hook-${suffix}`, email: `reconcile-hook-${suffix}@example.test` },
   });
   const vendorId = vendor.id;
   const product = await db.product.create({

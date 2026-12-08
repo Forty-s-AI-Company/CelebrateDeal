@@ -18,7 +18,6 @@ test("active accountant is denied the vendor manager route through direct URL na
       name: `WP28 Accountant Vendor ${suffix}`,
       slug: `wp28-accountant-${suffix}`,
       email: `wp28-accountant-${suffix}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

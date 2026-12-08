@@ -21,7 +21,6 @@ async function createFixture(suffix: string) {
       name: `G7-13B form verification ${suffix}`,
       slug: `g7-13b-form-${suffix}`,
       email: `g7-13b-form-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

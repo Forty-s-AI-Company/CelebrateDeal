@@ -24,7 +24,7 @@ async function inRollback(body: (tx: Prisma.TransactionClient, now: Date) => Pro
 async function createVendor(tx: Prisma.TransactionClient) {
   const suffix = randomUUID();
   const vendor = await tx.vendor.create({
-    data: { name: "Synthetic retention", slug: `retention-${suffix}`, email: `retention-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: "Synthetic retention", slug: `retention-${suffix}`, email: `retention-${suffix}@example.test` },
   });
   return vendor.id;
 }

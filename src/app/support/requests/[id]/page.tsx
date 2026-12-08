@@ -11,6 +11,7 @@ import {
   buyerVisibleSupportCaseScopes,
   resolveBuyerSupportGrants,
 } from "@/lib/buyer-support-access";
+import { buyerSupportPriorityLabel, buyerSupportStatusLabel } from "@/lib/buyer-support-labels";
 import { getDb } from "@/lib/db";
 import { revealSupportCaseContent, type SupportCaseContentKind } from "@/lib/support-case-pii";
 
@@ -81,7 +82,7 @@ export default async function BuyerSupportRequestDetailPage({ params, searchPara
             <h1 id="request-title" className="text-3xl font-bold tracking-tight text-slate-950">{supportCase.caseNumber}</h1>
             <p className="mt-2 text-sm text-slate-600">訂單 {supportCase.order.orderNumber} · {supportCase.order.buyerMaskedName} · {supportCase.order.buyerMaskedEmail}</p>
           </div>
-          <div className="flex gap-2"><Badge>{supportCase.status}</Badge><Badge tone={supportCase.priority === "p1" ? "orange" : "gray"}>{supportCase.priority.toUpperCase()}</Badge></div>
+          <div className="flex gap-2"><Badge>{buyerSupportStatusLabel(supportCase.status)}</Badge><Badge tone={supportCase.priority === "p1" ? "orange" : "gray"}>{buyerSupportPriorityLabel(supportCase.priority)}</Badge></div>
         </div>
         {updated ? <p role="status" className="mt-5 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">客服案件已更新。</p> : null}
 
