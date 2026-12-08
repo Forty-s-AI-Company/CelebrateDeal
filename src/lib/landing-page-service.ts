@@ -44,6 +44,7 @@ import { independentPublishAllowance, independentPublishLimitMessage, INDEPENDEN
 import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { isCardBindingRequiredForVendor, isVendorFeatureEnabled } from "@/lib/feature-gates";
 import { canPublishSalesProject } from "@/lib/sales-workspace";
+import { recordLandingPagePublicationSafely } from "@/lib/vendor-activation-milestones";
 import { isFunnelDeadlineExpired } from "@/lib/funnel-runtime";
 import { publicFunnelRouteOutcome, representativeFunnelVisitorIds } from "@/lib/public-landing-page-status";
 import type { FunnelCommerceProduct, FunnelCommerceView } from "@/lib/funnel-commerce";
@@ -787,13 +788,16 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
   const id = identifier(pageId);
   const revision = positiveRevision(expectedRevision);
   if (!id || !revision) throw new LandingPageInputError();
+  let result: PublishResult & { independent: boolean; publishedAt: Date };
   try {
-    return await db().$transaction(async (transaction) => {
+    result = await db().$transaction(async (transaction) => {
       // First statement: serialise this vendor's publishes before anything is
       // read, so the independent-slot count below sees every publish that
       // committed while this one waited. This relies on READ COMMITTED (set
       // explicitly below): a REPEATABLE READ snapshot could predate the lock.
       await lockIndependentPublishSlots(transaction, scope.vendorId);
+      // Taken once the vendor's publish lock is held, so concurrent publishes keep commit order.
+      const publishedAt = new Date();
       const { page, content, formId, publishesCustomCode } = await assertDraftPublishable(transaction, { scope, actor, id, revision }, { write: true });
       const nextVersion = await transaction.landingPageVersion.count({ where: { vendorId: scope.vendorId, pageId: id } }) + 1;
       const version = await transaction.landingPageVersion.create({
@@ -802,11 +806,13 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
       });
       const updated = await transaction.landingPage.updateMany({
         where: { id, vendorId: scope.vendorId, projectId: scope.projectId, revision },
-        data: { status: "published", publishedVersionId: version.id, publishedAt: new Date(), unpublishedAt: null, ...(formId !== page.draftFormId ? { draftFormId: formId } : {}), revision: { increment: 1 } },
+        data: { status: "published", publishedVersionId: version.id, publishedAt, unpublishedAt: null, ...(formId !== page.draftFormId ? { draftFormId: formId } : {}), revision: { increment: 1 } },
       });
       if (updated.count !== 1) throw new LandingPageConflictError();
       if (publishesCustomCode) await recordFunnelCustomCodePublish(transaction, { vendorId: scope.vendorId, actorId: actor.userId, pageId: id, version: version.version, content });
-      return { id, revision: revision + 1, version: version.version, formId };
+      // A pure check only: the project state is read after commit, so no extra
+      // statement inside this transaction can fail the publish.
+      return { id, revision: revision + 1, version: version.version, formId, independent: isIndependentlyPublishedFunnel(content), publishedAt };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   } catch (error) {
     // Concurrent publishers can both read the next version number. The unique
@@ -814,6 +820,10 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
     if (databaseErrorCode(error) === "P2002") throw new LandingPageConflictError();
     throw error;
   }
+  const { independent, publishedAt, ...published } = result;
+  // Activation milestone, after the publish committed; it never fails the publish.
+  await recordLandingPagePublicationSafely(db(), { vendorId: scope.vendorId, projectId: scope.projectId, independent, at: publishedAt });
+  return published;
 }
 
 /**

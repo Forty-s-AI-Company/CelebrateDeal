@@ -34,6 +34,7 @@ const props: DashboardOnboardingProps = {
   supportEmailConfigured: true,
   trackingConfigured: false,
   cardBindingRequired: true,
+  onboardingCompletionRecorded: false,
 };
 
 beforeEach(() => {
@@ -52,7 +53,7 @@ describe("DashboardPrimaryAction", () => {
     // Same label and link /onboarding uses for its main button.
     expect(incomplete.nextStep).toMatchObject({ href: "/forms/new", actionLabel: "啟用報名表單" });
     // Scoped to this vendor and member, with the same arguments the sidebar uses.
-    expect(mocks.load).toHaveBeenCalledExactlyOnceWith("vendor-synthetic", "user-synthetic", true, false, true);
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith("vendor-synthetic", "user-synthetic", true, false, true, false);
   });
 
   it("goes back to 建立直播 once onboarding is complete", async () => {

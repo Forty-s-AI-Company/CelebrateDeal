@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), findMany: vi.fn(), heldGroupBy: vi.fn() }));
+const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), findMany: vi.fn(), heldGroupBy: vi.fn(), queryRaw: vi.fn() }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ vendor: { findMany: mocks.findMany }, commerceEntitlement: { groupBy: mocks.heldGroupBy } }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ vendor: { findMany: mocks.findMany }, commerceEntitlement: { groupBy: mocks.heldGroupBy }, $queryRaw: mocks.queryRaw }) }));
 vi.mock("@/app/actions/vendor-beta-feature-actions", () => ({ updateVendorBetaFeatureGrantsAction: vi.fn() }));
 vi.mock("@/app/actions/vendor-suspension-actions", () => ({ suspendVendorAction: vi.fn(), resumeVendorAction: vi.fn(), releaseHeldEntitlementsAction: vi.fn() }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
@@ -22,6 +22,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ user: { id: "admin-1" } });
   mocks.heldGroupBy.mockResolvedValue([]);
+  mocks.queryRaw.mockReset();
   mocks.findMany.mockResolvedValue([
     { id: "vendor-1", name: "商家甲", slug: "a", betaFeatureGrants: [] },
     { id: "vendor-2", name: "商家乙", slug: "b", betaFeatureGrants: ["billing"] },
@@ -105,6 +106,41 @@ describe("/admin/vendor-features route", () => {
     expect(html).not.toContain('id="vendor-release-vendor-1"');
     expect(html).toContain('id="vendor-release-vendor-2"');
     expect(html).toContain("有 3 筆已付款但尚未開通的權限");
+  });
+
+  it("shows signup to first publish and onboarding completion per vendor, with an all-vendor summary from the tracking start (A7-08)", async () => {
+    const since = new Date("2026-12-09T04:00:00.000Z");
+    const signup = new Date("2026-12-10T00:00:00.000Z");
+    const day = 24 * 60 * 60 * 1000;
+    mocks.queryRaw.mockImplementation(async (query: { sql: string }) => query.sql.includes("_prisma_migrations")
+      ? [{ finished_at: since }]
+      : [{ tracked: 240, untracked: 7, published: 120, medianToFirstPublishMs: 2.5 * day, onboarded: 60, medianToOnboardingCompletedMs: 3 * 60 * 60 * 1000 }]);
+    mocks.findMany.mockResolvedValue([
+      { id: "vendor-1", name: "商家甲", slug: "a", betaFeatureGrants: [], createdAt: signup, firstPublishedAt: new Date(signup.getTime() + 2.5 * day), onboardingCompletedAt: new Date(signup.getTime() + 3 * 60 * 60 * 1000) },
+      { id: "vendor-2", name: "商家乙", slug: "b", betaFeatureGrants: [], createdAt: new Date("2026-11-01T00:00:00.000Z"), firstPublishedAt: null, onboardingCompletedAt: null },
+    ]);
+    const html = await render({});
+    expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ createdAt: true, firstPublishedAt: true, onboardingCompletedAt: true }) }));
+    // The counts come from the aggregate over every vendor, not from the 2 listed rows.
+    expect(html).toContain("起註冊的 240 家商家）");
+    expect(html).toContain("已首次發布 120 家；從註冊到首次發布的中位數：2.5 天");
+    expect(html).toContain("已完成上線導引 60 家；從註冊到完成的中位數：3 小時");
+    expect(html).toContain("另有 7 家在紀錄開始前註冊，不列入上面的統計。");
+    const first = html.slice(html.indexOf('id="vendor-vendor-1"'), html.indexOf('id="vendor-vendor-2"'));
+    expect(first).toContain("（註冊後 2.5 天）");
+    expect(first).toContain("（註冊後 3 小時）");
+    expect(first).not.toContain("不列入統計");
+    const second = html.slice(html.indexOf('id="vendor-vendor-2"'));
+    expect(second).toContain("（紀錄開始前註冊，不列入統計）");
+    expect(second).toContain("首次發布：尚未發布");
+    expect(second).toContain("上線導引完成：尚未完成");
+  });
+
+  it("still lists the vendors when the summary cannot be loaded", async () => {
+    mocks.queryRaw.mockRejectedValue(new Error("synthetic aggregate failure"));
+    const html = await render({});
+    expect(html).not.toContain("上線成效");
+    expect(html).toContain('id="vendor-vendor-1"');
   });
 
   it("shows a suspension result inside the focused vendor's card without the beta-module feedback", async () => {
