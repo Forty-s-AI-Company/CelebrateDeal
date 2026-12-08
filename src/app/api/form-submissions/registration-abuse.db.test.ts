@@ -34,7 +34,7 @@ function unique() {
 
 async function seedForm(label: string, existingVendor?: { id: string }) {
   const suffix = `a7-02-${label}-${unique()}`;
-  const vendor = existingVendor ?? await getDb().vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+  const vendor = existingVendor ?? await getDb().vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test` } });
   if (!existingVendor) createdVendorIds.push(vendor.id);
   const form = await getDb().registrationForm.create({
     data: { vendorId: vendor.id, name: "Synthetic", slug: suffix, headline: "Synthetic", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] },
