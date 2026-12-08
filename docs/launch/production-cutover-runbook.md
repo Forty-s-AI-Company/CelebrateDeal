@@ -157,7 +157,8 @@
   1. 取 master 目前的 HEAD（須已含 `b5ccee8c`，且所有 migration 已在 S6 套用完畢）。
   2. 建立 Production 部署，**必須是「不自動指派網域」的方式**：Vercel 對 Production 部署預設會把專案的 Production 網域（含 `*.vercel.app`）自動指向新部署，這會直接公開。用 CLI 的 `--skip-domain`（`vercel deploy --prod --skip-domain`，確切旗標以 `vercel deploy --help` 為準，**待操作者確認**），或在 Vercel 設定關閉自動指派。
   3. 部署完立刻從外部確認 `celebratedeal.carry-digital-nomad.in.net`、`celebrate-deal.vercel.app` 仍回 404、新部署網址仍在 Vercel Authentication 之後（403／302）。
-- **驗收證據**：部署 READY；build log 的 preflight 全 PASS（含 `DATABASE_REGION`），沒有 `[FAIL]`；部署的 git SHA 在 receipt；上述網址的外部探測結果。
+  4. 部署前先確認 `20261208122000_vendor_password_hash_retired` 已在 S6 套用（`npm run db:migrate:status` 或 `_prisma_migrations` 唯讀查詢）。新程式建立商家時依賴這條 migration 加的欄位預設值；沒有它，只有「註冊／建立商家」會失敗（NOT NULL），其他頁面看起來都正常，一般 smoke 測不到（A7-07）。
+- **驗收證據**：部署 READY；build log 的 preflight 全 PASS（含 `DATABASE_REGION`），沒有 `[FAIL]`；部署的 git SHA 在 receipt；上述網址的外部探測結果；`20261208122000_vendor_password_hash_retired` 已套用的查詢結果。
 - **回滾**：這個部署還沒有任何 alias，刪除或不理會即可；不需要動 DNS。**絕不**把舊的 07-24 部署重新掛網域。
 
 ## S8　設定 Production 專屬根金鑰與衍生金鑰

@@ -33,11 +33,9 @@ export async function createStagingPayUniTestVendor(
   db: PrismaClient,
   input: { email: string; name: string },
 ) {
-  // Random, undisclosed passwords ensure only the account owner's reset email can enable login.
-  const [vendorPasswordHash, userPasswordHash] = await Promise.all([
-    hashPasswordAsync(randomBytes(48).toString("base64url")),
-    hashPasswordAsync(randomBytes(48).toString("base64url")),
-  ]);
+  // A random, undisclosed password ensures only the account owner's reset email can enable login.
+  // The vendor row stores no password hash (SEC-08).
+  const userPasswordHash = await hashPasswordAsync(randomBytes(48).toString("base64url"));
   return db.$transaction(async (tx) => {
     const [existingVendor, existingUser] = await Promise.all([
       tx.vendor.findFirst({ where: { OR: [{ slug: TEST_VENDOR_SLUG }, { email: input.email }] }, select: { id: true } }),
@@ -50,7 +48,6 @@ export async function createStagingPayUniTestVendor(
       name: "PAYUNi Staging Plan Test",
       slug: TEST_VENDOR_SLUG,
       email: input.email,
-      passwordHash: vendorPasswordHash,
       tracking: { create: {} },
     }, select: { id: true } });
     const user = await tx.user.create({ data: {

@@ -40,7 +40,7 @@ async function createTenant(label: string, options: { projectPublished: boolean;
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic preflight ${label}`, slug: `preflight-${label}-${suffix}`, email: `preflight-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic preflight ${label}`, slug: `preflight-${label}-${suffix}`, email: `preflight-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   const user = await db.user.create({ data: {
@@ -340,7 +340,7 @@ describe("read-only publish preflight (PostgreSQL)", () => {
     const executeRawSpy = vi.spyOn(db, "$executeRaw");
     // A custom-code page (publish audit) in an unpublished project with the owner fallback (fallback audit).
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic fallback vendor", slug: `preflight-fallback-${suffix}`, email: `preflight-fallback-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic fallback vendor", slug: `preflight-fallback-${suffix}`, email: `preflight-fallback-${suffix}@example.test` } });
     vendorIds.push(vendor.id);
     const owner = await db.user.create({ data: { name: "Synthetic fallback owner", email: `preflight-fallback-owner-${suffix}@example.test`, passwordHash: "synthetic-only", emailVerifiedAt: new Date(), memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
     userIds.push(owner.id);

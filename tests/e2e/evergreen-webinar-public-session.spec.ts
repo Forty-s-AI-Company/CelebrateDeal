@@ -57,7 +57,6 @@ test.beforeAll(async () => {
       name: `Evergreen Vendor ${runId}`,
       slug: `evergreen-vendor-${runId}`,
       email: `evergreen-vendor-${runId}@example.test`,
-      passwordHash: "disposable-test-only",
       timezone: "Asia/Taipei",
     },
   });

@@ -24,7 +24,7 @@ afterEach(async () => {
 async function createVendor(label: string) {
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const vendor = await getDb().vendor.create({
-    data: { name: `${label} ${suffix}`, slug: `g7-23-${label}-${suffix}`, email: `g7-23-${label}-${suffix}@example.test`, passwordHash: "disposable-test-only" },
+    data: { name: `${label} ${suffix}`, slug: `g7-23-${label}-${suffix}`, email: `g7-23-${label}-${suffix}@example.test` },
   });
   createdVendorIds.push(vendor.id);
   return vendor;

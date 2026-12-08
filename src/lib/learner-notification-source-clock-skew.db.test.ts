@@ -15,7 +15,7 @@ let tenantA: Tenant, tenantB: Tenant;
 
 async function createTenant(label: string): Promise<Tenant> {
   const db = getDb(), suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: `source-skew-${label}-${suffix}`, email: `source-skew-${label}-${suffix}@invalid.example`, passwordHash: "synthetic-login-disabled" }, select: { id: true } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: `source-skew-${label}-${suffix}`, email: `source-skew-${label}-${suffix}@invalid.example` }, select: { id: true } });
   vendorIds.push(vendor.id);
   const course = await db.product.create({ data: { vendorId: vendor.id, name: "合成課程", slug: `source-skew-course-${suffix}`, priceCents: 1000, commerceDomain: "course", fulfillmentType: "course" }, select: { id: true } });
   return { vendorId: vendor.id, productId: course.id };

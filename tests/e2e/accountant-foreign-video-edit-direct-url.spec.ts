@@ -13,8 +13,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("active accountant is denied a foreign video editor before tenant lookup", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP45 Owner ${suffix}`, slug: `wp45-owner-${suffix}`, email: `wp45-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP45 Foreign ${suffix}`, slug: `wp45-foreign-${suffix}`, email: `wp45-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP45 Owner ${suffix}`, slug: `wp45-owner-${suffix}`, email: `wp45-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP45 Foreign ${suffix}`, slug: `wp45-foreign-${suffix}`, email: `wp45-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const ownVideoUrl = `https://wp45-own-${suffix}.invalid/video.mp4`;
   const foreignVideoUrl = `https://wp45-foreign-${suffix}.invalid/video.mp4`;

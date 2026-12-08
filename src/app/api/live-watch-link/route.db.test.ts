@@ -57,7 +57,6 @@ async function tenant() {
       name: `觀看連結商家 ${key}`,
       slug: `watch-link-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: ["automation_form_no_show"],
     },
   });

@@ -58,7 +58,7 @@ async function liveForeignKeys(client: Pick<Prisma.TransactionClient, "$queryRaw
 
 async function vendorWithLive(label: string) {
   const key = randomUUID().slice(0, 12);
-  const vendor = await db.vendor.create({ data: { name: `A3-02 ${label}`, slug: `a3-02-draft-${key}`, email: `a3-02-${key}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `A3-02 ${label}`, slug: `a3-02-draft-${key}`, email: `a3-02-${key}@example.test` } });
   vendorIds.push(vendor.id);
   const live = await db.live.create({ data: { vendorId: vendor.id, title: `合成直播 ${label}`, slug: `a3-02-live-${key}`, scheduledAt: new Date("2030-01-01T00:00:00.000Z") } });
   return { vendor, live };

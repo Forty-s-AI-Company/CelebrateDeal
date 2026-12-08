@@ -149,7 +149,6 @@ test.beforeAll(async () => {
       name: "Accessibility Test Vendor",
       slug: fixture.slug,
       email: fixture.email,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

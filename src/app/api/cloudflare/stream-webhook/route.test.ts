@@ -24,7 +24,6 @@ async function createProcessingVideo(uid: string) {
       name: "Stream Test Vendor",
       slug: `stream-test-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       email: `stream-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`,
-      passwordHash: "test",
     },
   });
   createdVendorIds.push(vendor.id);

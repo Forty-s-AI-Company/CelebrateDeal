@@ -19,7 +19,6 @@ test("active accountant is denied same-vendor live analytics through direct URL 
       name: `WP56 ${suffix}`,
       slug: canary,
       email: `${canary}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

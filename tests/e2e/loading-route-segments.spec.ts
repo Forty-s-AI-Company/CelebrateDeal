@@ -109,7 +109,6 @@ test.beforeAll(async () => {
       name: "Loading Segments Test Vendor",
       slug: fixture.slug,
       email: fixture.email,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

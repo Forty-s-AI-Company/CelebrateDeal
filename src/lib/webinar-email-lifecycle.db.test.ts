@@ -42,7 +42,6 @@ describe("webinar email lifecycle disposable database integration", () => {
         name: `Lifecycle Vendor ${suffix}`,
         slug: `lifecycle-vendor-${suffix}`,
         email: `merchant-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
         senderName: "Lifecycle Academy",
         supportEmail: "support@example.test",
         contactUrl: "https://webinar-lifecycle.example.test/contact",
@@ -225,7 +224,6 @@ describe("webinar email lifecycle disposable database integration", () => {
         name: `Canonical Lifecycle ${suffix}`,
         slug: `canonical-lifecycle-${suffix}`,
         email: `canonical-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);

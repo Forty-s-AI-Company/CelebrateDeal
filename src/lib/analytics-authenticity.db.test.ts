@@ -19,7 +19,6 @@ async function createLiveFixture(suffix: string) {
       name: `G7-13 Analytics authenticity ${suffix}`,
       slug: `g7-13-analytics-${suffix}`,
       email: `g7-13-analytics-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

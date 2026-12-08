@@ -39,7 +39,6 @@ async function createFixture() {
       name: `自動化商家 ${runId.slice(0, 8)}`,
       slug: `f4-steps-${runId}`,
       email: `f4-steps-vendor-${runId}@example.test`,
-      passwordHash: hashPassword(password),
       // Closed beta (review M3): the platform opened delayed steps for this vendor.
       betaFeatureGrants: ["automation_delayed_steps"],
     },

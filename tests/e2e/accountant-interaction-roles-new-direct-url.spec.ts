@@ -26,7 +26,6 @@ test("active accountant is denied interaction-role creation before role data, CS
       name: `WP71 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

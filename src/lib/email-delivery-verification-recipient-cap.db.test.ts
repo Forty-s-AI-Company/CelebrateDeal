@@ -45,7 +45,7 @@ function unique() {
 async function createVendor() {
   const suffix = unique();
   const vendor = await getDb().vendor.create({
-    data: { name: `A7-02 Vendor ${suffix}`, slug: `a7-02-${suffix}`, email: `a7-02-${suffix}@example.test`, passwordHash: "disposable-test-only" },
+    data: { name: `A7-02 Vendor ${suffix}`, slug: `a7-02-${suffix}`, email: `a7-02-${suffix}@example.test` },
   });
   createdVendorIds.push(vendor.id);
   return vendor;

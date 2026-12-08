@@ -18,7 +18,7 @@ afterEach(async () => {
 async function vendorWithLive(label: string) {
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic ${label}`, slug: `waiting-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic ${label}`, slug: `waiting-${suffix}`, email: `${suffix}@example.test` },
   });
   vendors.push(vendor.id);
   const main = await db.video.create({

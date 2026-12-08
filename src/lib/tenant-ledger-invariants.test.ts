@@ -23,7 +23,6 @@ async function vendorFixture(label: string) {
       name: `Tenant Invariant ${label}`,
       slug: `tenant-invariant-${suffix}`,
       email: `tenant-invariant-${suffix}@example.test`,
-      passwordHash: "test-only",
     },
   });
   createdVendorIds.push(vendor.id);

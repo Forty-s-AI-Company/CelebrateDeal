@@ -12,7 +12,7 @@ test("template owner cannot publish a payload tampered with another member's web
   const suffix = randomUUID().replace(/-/g, "");
   const canary = `wp53-${suffix}`;
   const vendor = await db.vendor.create({
-    data: { name: `WP53 ${suffix}`, slug: `wp53-${suffix}`, email: `wp53-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } },
+    data: { name: `WP53 ${suffix}`, slug: `wp53-${suffix}`, email: `wp53-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } },
   });
   const [actor, foreignUser] = await Promise.all([
     db.user.create({ data: { email: `wp53-a-${suffix}@celebratedeal.test`, name: "WP53 Member A", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } }),

@@ -140,7 +140,6 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
       name: `WP88 Guard Matrix ${suffix}`,
       slug: `wp88-guard-${suffix}`,
       email: `wp88-vendor-${suffix}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

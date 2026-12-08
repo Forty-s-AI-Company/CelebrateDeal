@@ -14,7 +14,7 @@ test('verified registration grants private sharing; query spoof and withdrawn fo
   const db = new PrismaClient();
   const suffix = randomUUID();
   try {
-    const vendor = await db.vendor.create({data:{name:'合成活動商家',slug:`share-${suffix}`,email:`vendor-${suffix}@example.test`,passwordHash:'synthetic-only'}});
+    const vendor = await db.vendor.create({data:{name:'合成活動商家',slug:`share-${suffix}`,email:`vendor-${suffix}@example.test`}});
     const form = await db.registrationForm.create({data:{vendorId:vendor.id,name:'合成分享活動',slug:`share-form-${suffix}`,headline:'合成分享活動',fields:[{key:'name',label:'姓名',type:'text',required:true},{key:'email',label:'Email',type:'email',required:true}]}});
     await db.live.create({data:{vendorId:vendor.id,formId:form.id,title:'合成分享場次',slug:`share-live-${suffix}`,status:'scheduled',scheduledAt:new Date('2030-01-01')}});
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000);

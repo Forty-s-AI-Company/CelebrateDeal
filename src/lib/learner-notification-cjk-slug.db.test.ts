@@ -52,7 +52,7 @@ async function sourcePath(productId: string, event: string, eventIdentity: strin
 
 beforeAll(async () => {
   const suffix = randomUUID();
-  vendor = await getDb().vendor.create({ data: { name: "Synthetic CJK notification owner", slug: cjkSlug, email: `cjk-${suffix}@invalid.example`, passwordHash: "synthetic-login-disabled" }, select: { id: true, slug: true } });
+  vendor = await getDb().vendor.create({ data: { name: "Synthetic CJK notification owner", slug: cjkSlug, email: `cjk-${suffix}@invalid.example` }, select: { id: true, slug: true } });
   vendorIds.push(vendor.id);
   expect(vendor.slug).toHaveLength(80);
   expect(`/portal/${encodeURIComponent(vendor.slug)}/notifications`.length).toBeGreaterThan(512);

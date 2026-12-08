@@ -12,7 +12,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await page.setViewportSize(viewport);
     const id = randomUUID(); const password = "SyntheticShellPassword!42";
     // A support email completes the first 上線任務 step, so the next one is the registration form.
-    const vendor = await db.vendor.create({ data: { name: "Synthetic shell workspace", slug: id, email: `${id}@example.test`, supportEmail: `support-${id}@example.test`, passwordHash: hashPassword(password) } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic shell workspace", slug: id, email: `${id}@example.test`, supportEmail: `support-${id}@example.test` } });
     const user = await db.user.create({ data: { email: `owner-${id}@example.test`, name: "Synthetic owner", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
     try {
       const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "Browser project", slug: id, mode: "live_course", primaryFlow: "live" } });

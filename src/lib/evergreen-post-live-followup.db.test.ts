@@ -50,7 +50,6 @@ async function createFixture(options: { isEvergreen: boolean }) {
       name: `Evergreen Followup ${suffix}`,
       slug: `evergreen-followup-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

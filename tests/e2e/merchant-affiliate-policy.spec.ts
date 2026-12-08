@@ -13,7 +13,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test.setTimeout(120000);
 test("manager publishes tiers; original checkout survives policy edit; partner reads paid/refund net", async ({ page, browser, baseURL }) => {
   const db = new PrismaClient(), suffix = randomUUID(), password = "SyntheticMerchantPolicy!";
-  const vendor = await db.vendor.create({ data: { name: "合成階梯商家", slug: `tier-${suffix}`, email: `${suffix}@example.test`, passwordHash: hashPassword(password), enabledFeatureModules: ["affiliate_program"], tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: "合成階梯商家", slug: `tier-${suffix}`, email: `${suffix}@example.test`, enabledFeatureModules: ["affiliate_program"], tracking: { create: {} } } });
   const manager = await db.user.create({ data: { name: "合成政策管理員", email: `manager-${suffix}@example.test`, passwordHash: hashPassword(password), memberships: { create: { vendorId: vendor.id, role: "admin", status: "active" } } } });
   const partner = await db.user.create({ data: { name: "合成階梯夥伴", email: `partner-${suffix}@example.test`, passwordHash: hashPassword(password), memberships: { create: { vendorId: vendor.id, role: "partner", status: "active" } } }, include: { memberships: true } });
   const affiliate = await db.affiliate.create({ data: { vendorId: vendor.id, name: "合成階梯合作", code: suffix.toUpperCase() } });

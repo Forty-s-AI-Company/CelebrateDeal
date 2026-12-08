@@ -46,7 +46,7 @@ function input(values: Record<string, string>) {
 
 async function seedVendor() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic chat moderation", slug: `chat-mod-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic chat moderation", slug: `chat-mod-${id}`, email: `${id}@example.test` } });
   vendors.push(vendor.id);
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "form", slug: `form-${id}`, headline: "h", fields: [] } });
   const live = await db.live.create({ data: { vendorId: vendor.id, formId: form.id, title: "live", slug: `live-${id}`, scheduledAt: new Date("2026-12-01T00:00:00Z") } });

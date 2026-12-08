@@ -35,7 +35,6 @@ test("active accountant is denied the products index before product data is quer
       name: `WP67 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

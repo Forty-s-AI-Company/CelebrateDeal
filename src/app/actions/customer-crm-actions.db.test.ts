@@ -45,7 +45,7 @@ const vendors: string[] = [];
 
 async function tenant() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Tenant ${id.slice(0, 6)}`, slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Tenant ${id.slice(0, 6)}`, slug: id, email: `${id}@example.test` } });
   vendors.push(vendor.id);
   return vendor.id;
 }

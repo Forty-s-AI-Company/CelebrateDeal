@@ -21,7 +21,7 @@ afterEach(async () => {
 async function tenant() {
   const key = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `出席報表商家 ${key}`, slug: `attendance-analytics-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `出席報表商家 ${key}`, slug: `attendance-analytics-${key}`, email: `vendor-${key}@example.test` },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

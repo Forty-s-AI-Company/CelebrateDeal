@@ -68,7 +68,7 @@ async function constraints(names: string[], client: Pick<Prisma.TransactionClien
 /** A vendor with a paid-shaped order (through the checkout path, so its envelopes are real). */
 async function vendorWithOrder(label: string) {
   const key = randomUUID().slice(0, 12);
-  const vendor = await db.vendor.create({ data: { name: `Q-09 ${label}`, slug: `q09-migration-${key}`, email: `${key}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Q-09 ${label}`, slug: `q09-migration-${key}`, email: `${key}@example.test` } });
   vendorIds.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "商品", slug: `q09-product-${key}`, priceCents: 1_000, currency: "TWD", inventory: 10, isActive: true, fulfillmentTypeConfirmed: true } });
   const orderNumber = `Q09-${randomUUID()}`;
@@ -99,7 +99,7 @@ async function vendorWithOrder(label: string) {
 /** Sequence runs and automation runs of a registration and a booking, written the way F-4 did (SQL, no order column). */
 async function f4Runs(client: Prisma.TransactionClient) {
   const suffix = randomUUID().slice(0, 12);
-  const vendor = await client.vendor.create({ data: { name: "F-4", slug: `q09-f4-${suffix}`, email: `f4-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await client.vendor.create({ data: { name: "F-4", slug: `q09-f4-${suffix}`, email: `f4-${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const form = await client.registrationForm.create({ data: { vendorId: vendor.id, name: "F", slug: `q09-f4-form-${suffix}`, headline: "H", fields: [] } });
   const live = await client.live.create({ data: { vendorId: vendor.id, formId: form.id, title: "L", slug: `q09-f4-live-${suffix}`, scheduledAt: new Date() } });

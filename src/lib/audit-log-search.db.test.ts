@@ -34,7 +34,7 @@ const BASE = new Date("2026-12-05T04:00:00.000Z");
 
 async function createVendor(label: string) {
   const vendor = await getDb().vendor.create({
-    data: { name: `D5 ${label} ${runId}`, slug: `d5-${label}-${runId}`, email: `d5-${label}-${runId}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `D5 ${label} ${runId}`, slug: `d5-${label}-${runId}`, email: `d5-${label}-${runId}@example.test` },
   });
   vendorIds.push(vendor.id);
   return vendor;

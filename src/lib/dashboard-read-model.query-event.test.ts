@@ -101,7 +101,6 @@ async function runDashboardKpiEvidence({ poolOne, expectedReadOperationCount }: 
         name: `dashboard-query-event-${suffix}`,
         slug: `dashboard-query-event-${suffix}`,
         email: `dashboard-query-event-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     vendorId = vendor.id;

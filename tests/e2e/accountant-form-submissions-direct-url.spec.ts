@@ -12,7 +12,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("active accountant is denied same-vendor form submissions through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const canary = `wp55-${suffix}`;
-  const vendor = await db.vendor.create({ data: { name: `WP55 ${suffix}`, slug: canary, email: `${canary}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: `WP55 ${suffix}`, slug: canary, email: `${canary}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
   const user = await db.user.create({ data: { email: `accountant-${canary}@celebratedeal.test`, name: "WP55 Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "accountant", status: "active" } } } });
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: `WP55 Form ${suffix}`, slug: `form-${canary}`, headline: "WP55", fields: [], isActive: true } });
   const submission = await db.formSubmission.create({ data: { formId: form.id, name: canary, email: `${canary}@example.test`, phone: "0900000055" } });

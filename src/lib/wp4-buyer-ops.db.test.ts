@@ -190,7 +190,7 @@ describe("fixed historical buyer PostgreSQL recovery", () => {
    if (typeof result === "object" && result !== null && "status" in result && result.status === "RESERVED") {
     await db.vendor.update({ where: { id: fixed.vendorId }, data: { slug: `${fixed.vendorSlug}-renamed` } });
     await db.vendor.create({ data: { id: raceVendorId, name: "Synthetic race vendor", slug: fixed.vendorSlug,
-     email: "synthetic-race-vendor@invalid.example", passwordHash: "synthetic-login-disabled" } });
+     email: "synthetic-race-vendor@invalid.example" } });
     reassigned = true;
    }
    return result;

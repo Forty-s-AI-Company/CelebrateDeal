@@ -10,7 +10,7 @@ test("actual live purchase panel shows only server-attributed paid purchases and
   const db = new PrismaClient({ log: [] });
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "合成廣播工作室", slug: `broadcast-ui-${suffix}`,
-    email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    email: `${suffix}@example.test` } });
   try {
     const product = await db.product.create({ data: { vendorId: vendor.id, name: "本場瀏覽器合成商品", slug: `broadcast-product-${suffix}`,
       priceCents: 1200, isActive: true, fulfillmentTypeConfirmed: true, fulfillmentType: "physical", commerceDomain: "merchant" } });

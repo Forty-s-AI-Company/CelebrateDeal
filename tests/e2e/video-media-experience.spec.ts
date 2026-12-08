@@ -27,7 +27,6 @@ test.beforeAll(async () => {
       name: "Video Media E2E Vendor",
       slug: fixture.slug,
       email: fixture.email,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#c2410c",
       tracking: { create: {} },

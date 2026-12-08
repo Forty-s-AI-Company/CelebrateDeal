@@ -31,8 +31,8 @@ test("admin cannot open another vendor interaction-script editor through direct 
     ctaUrl: `/wp42-foreign-${suffix}`,
   };
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP42 Owner ${suffix}`, slug: `wp42-owner-${suffix}`, email: `wp42-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP42 Foreign ${suffix}`, slug: `wp42-foreign-${suffix}`, email: `wp42-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP42 Owner ${suffix}`, slug: `wp42-owner-${suffix}`, email: `wp42-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP42 Foreign ${suffix}`, slug: `wp42-foreign-${suffix}`, email: `wp42-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownRole, foreignRole] = await Promise.all([
     db.user.create({ data: { email: `wp42-admin-${suffix}@celebratedeal.test`, name: "WP42 Admin", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "admin", status: "active" } } } }),

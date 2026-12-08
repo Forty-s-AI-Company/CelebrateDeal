@@ -13,8 +13,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("owner cannot open another vendor message-template edit route through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP37 Owner ${suffix}`, slug: `wp37-owner-${suffix}`, email: `wp37-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP37 Foreign ${suffix}`, slug: `wp37-foreign-${suffix}`, email: `wp37-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP37 Owner ${suffix}`, slug: `wp37-owner-${suffix}`, email: `wp37-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP37 Foreign ${suffix}`, slug: `wp37-foreign-${suffix}`, email: `wp37-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownTemplate, foreignTemplate] = await Promise.all([
     db.user.create({ data: { email: `wp37-owner-${suffix}@celebratedeal.test`, name: "WP37 Owner", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "owner", status: "active" } } } }),

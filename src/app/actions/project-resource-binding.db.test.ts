@@ -25,7 +25,7 @@ const db = new PrismaClient();
 const vendors: string[] = [];
 async function owner() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic binding", slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic binding", slug: id, email: `${id}@example.test` } });
   vendors.push(vendor.id);
   return vendor.id;
 }

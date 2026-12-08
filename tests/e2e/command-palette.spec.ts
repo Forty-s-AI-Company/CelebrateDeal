@@ -23,7 +23,7 @@ async function login(page: Page, email: string) {
 
 async function createMember(role: "owner" | "accountant", flow?: "live" | "consultation") {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Synthetic palette ${role}`, slug: id, email: `${id}@example.test`, passwordHash: hashPassword(password) } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic palette ${role}`, slug: id, email: `${id}@example.test` } });
   const user = await db.user.create({ data: { email: `${role}-${id}@example.test`, name: `Synthetic ${role}`, passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role, status: "active" } } } });
   if (flow) {
     const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "Palette project", slug: id, mode: flow === "live" ? "live_course" : "consulting", primaryFlow: flow } });

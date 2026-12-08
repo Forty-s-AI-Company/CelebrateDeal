@@ -50,7 +50,7 @@ beforeEach(async () => {
   db.client = prisma;
   runtime.stepperProps = [];
   const id = randomUUID();
-  const vendor = await prisma.vendor.create({ data: { name: "Synthetic pin order", slug: id, email: `${id}@example.test`, passwordHash: "synthetic-only", timezone: "Asia/Taipei" } });
+  const vendor = await prisma.vendor.create({ data: { name: "Synthetic pin order", slug: id, email: `${id}@example.test`, timezone: "Asia/Taipei" } });
   vendors.push(vendor.id);
   runtime.vendor = vendor;
 });
@@ -191,7 +191,7 @@ describe("live product pin order through the studio", () => {
     await expect(upsertLiveAction(await studioSubmit({ slug, res, productIds: [res.a.id] }))).rejects.toThrow(/redirect:\/lives\/[^/]+\/preview/u);
     const live = await prisma.live.findFirstOrThrow({ where: { vendorId: vendorId(), slug }, select: { id: true } });
     const otherId = randomUUID();
-    const other = await prisma.vendor.create({ data: { name: "Synthetic other", slug: otherId, email: `${otherId}@example.test`, passwordHash: "synthetic-only" } });
+    const other = await prisma.vendor.create({ data: { name: "Synthetic other", slug: otherId, email: `${otherId}@example.test` } });
     vendors.push(other.id);
     const foreign = await prisma.product.create({ data: {
       vendorId: other.id, name: "他家商品", slug: randomUUID(), priceCents: 1_000, inventory: 1,

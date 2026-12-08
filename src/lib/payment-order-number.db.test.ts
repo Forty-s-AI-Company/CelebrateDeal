@@ -12,7 +12,7 @@ afterEach(async () => {
 
 async function vendor(label: string) {
   const suffix = randomUUID();
-  const created = await getDb().vendor.create({ data: { name: `Order number ${label}`, slug: `order-number-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const created = await getDb().vendor.create({ data: { name: `Order number ${label}`, slug: `order-number-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(created.id);
   return created;
 }

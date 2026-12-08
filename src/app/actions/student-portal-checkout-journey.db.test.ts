@@ -39,7 +39,7 @@ const signInEmail = " learner.JOURNEY@example.test";
 
 async function courseVendor() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic journey academy", slug: `journey-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic journey academy", slug: `journey-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const product = await db.product.create({ data: {
     vendorId: vendor.id, name: "Synthetic journey course", slug: `journey-course-${suffix}`, priceCents: 2_400, currency: "TWD", inventory: 10,

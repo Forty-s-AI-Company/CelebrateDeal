@@ -11,7 +11,7 @@ for (const width of [1440, 390]) {
     // 包含真實入場、發券、授權、交易與重新載入；不呼叫外部金流或寄信。
     test.setTimeout(60_000);
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic sale vendor", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic sale vendor", slug: suffix, email: `${suffix}@example.test` } });
     try {
       const video = await db.video.create({ data: { vendorId: vendor.id, title: "Synthetic video", videoUrl: "https://video.example.test/sale.mp4", sourceType: "url", status: "ready", durationSec: 600 } });
       const product = await db.product.create({ data: { vendorId: vendor.id, name: "快閃測試商品", slug: suffix, priceCents: 2000, inventory: 5, fulfillmentTypeConfirmed: true } });

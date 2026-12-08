@@ -20,7 +20,7 @@ const now = new Date("2026-10-04T12:00:00Z");
 
 async function vendor() {
   const suffix = randomUUID();
-  const row = await db.vendor.create({ data: { name: "Synthetic portal owner", slug: `portal-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const row = await db.vendor.create({ data: { name: "Synthetic portal owner", slug: `portal-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(row.id);
   return row;
 }

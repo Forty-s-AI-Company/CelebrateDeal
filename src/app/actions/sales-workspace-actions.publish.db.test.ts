@@ -22,7 +22,7 @@ let a: Tenant;
 let b: Tenant;
 
 async function createTenant(key: string): Promise<Tenant> {
-  const vendor = await db.vendor.create({ data: { name: `Synthetic ${key}`, slug: `a1b-${key}-${suffix}`, email: `a1b-${key}-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${key}`, slug: `a1b-${key}-${suffix}`, email: `a1b-${key}-${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: `專案 ${key}`, slug: `a1b-${key}-${suffix}`, mode: "live_course", primaryFlow: "live" } });
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "合成商品", slug: `a1b-product-${key}-${suffix}`, priceCents: 1000, isActive: true } });
