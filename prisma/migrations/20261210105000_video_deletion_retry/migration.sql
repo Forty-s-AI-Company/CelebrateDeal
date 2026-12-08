@@ -28,3 +28,6 @@ ALTER TABLE "VideoDeletionRetry"
 ADD CONSTRAINT "VideoDeletionRetry_vendorId_videoId_fkey"
 FOREIGN KEY ("vendorId", "videoId") REFERENCES "Video"("vendorId", "id")
 ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- Same defense in depth as every other public table (20261020090000).
+ALTER TABLE "VideoDeletionRetry" ENABLE ROW LEVEL SECURITY;
