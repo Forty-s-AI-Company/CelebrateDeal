@@ -136,6 +136,11 @@ describe("/videos route", () => {
     expect(html.match(/已停止自動重試/g)).toHaveLength(1);
   });
 
+  it("explains that a deletion is already being handled when the lease is held (A9-06)", async () => {
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({ error: "video_delete_in_progress" }) }));
+    expect(html).toContain("系統正在處理這支影片的刪除");
+  });
+
   it("uses a neutral message when the video was already deleted (A9-06, NIT-C)", async () => {
     const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({ notice: "video_already_deleted" }) }));
     expect(html).toContain("這支影片已經永久刪除");

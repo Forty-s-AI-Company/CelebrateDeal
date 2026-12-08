@@ -104,7 +104,7 @@ function candidateWhere(now: Date, vendorIds: readonly string[] | undefined): Pr
  * 搶佔一次嘗試，回傳這次是第幾次；沒搶到（別人先搶、還沒到時間、已用盡、手動重試持有租約）回 null。
  * 沒有重試紀錄的舊影片先補一列（已到期），再用同一條 UPDATE 搶佔。
  */
-async function claimAttempt(db: RetryDb, candidate: Candidate, now: Date): Promise<number | null> {
+async function claimAttempt(db: RetryDb, candidate: Candidate, now: Date): Promise<{ attempts: number; lease: Date } | null> {
   await db.videoDeletionRetry.createMany({
     data: [{ vendorId: candidate.vendorId, videoId: candidate.id, nextAttemptAt: now }],
     skipDuplicates: true,
@@ -119,7 +119,7 @@ async function claimAttempt(db: RetryDb, candidate: Candidate, now: Date): Promi
       AND ("leaseUntil" IS NULL OR "leaseUntil" <= ${utcTimestamp(now)})
     RETURNING "attempts"
   `);
-  return rows.length === 1 ? Number(rows[0].attempts) : null;
+  return rows.length === 1 ? { attempts: Number(rows[0].attempts), lease } : null;
 }
 
 async function markExhausted(db: RetryDb, candidate: Candidate, attempts: number, errorCode: string, now: Date) {
@@ -141,11 +141,11 @@ async function markExhausted(db: RetryDb, candidate: Candidate, attempts: number
 }
 
 /** 固定 source／operation 與 fingerprint 的營運告警；告警失敗不能影響排程回應。 */
-function alert(operation: string, fingerprint: string[]) {
+function alert(operation: string, fingerprint: string[], status = "failed") {
   try {
     captureOperationalError(
       new Error(`video_delete_retry_${operation}`),
-      { source: "video_deletion_retry_job", operation, status: "failed" },
+      { source: "video_deletion_retry_job", operation, status },
       { level: "warning", fingerprint },
     );
   } catch {
@@ -153,12 +153,20 @@ function alert(operation: string, fingerprint: string[]) {
   }
 }
 
+/** 錯誤種類：Prisma 錯誤碼（P2034 之類）或錯誤類別名稱，只取固定字元。 */
+function errorKind(error: unknown) {
+  const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "";
+  const name = error instanceof Error ? error.name : "unknown";
+  const raw = /^P\d{4}$/.test(code) ? code : name;
+  return raw.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40) || "unknown";
+}
+
 type Outcome = "deleted" | "failed" | "exhausted" | "skipped";
 
 /** Cloudflare 沒設定是部署問題，不是影片的問題：退回這次搶佔，不消耗次數、不標記用盡。 */
-async function refundAttempt(db: RetryDb, candidate: Candidate, now: Date) {
+async function refundAttempt(db: RetryDb, candidate: Candidate, now: Date, lease: Date) {
   await db.videoDeletionRetry.updateMany({
-    where: { vendorId: candidate.vendorId, videoId: candidate.id, exhaustedAt: null, attempts: { gt: 0 } },
+    where: { vendorId: candidate.vendorId, videoId: candidate.id, exhaustedAt: null, attempts: { gt: 0 }, leaseUntil: lease },
     data: {
       attempts: { decrement: 1 },
       leaseUntil: null,
@@ -174,8 +182,9 @@ async function retryOne(
   now: Date,
   deleteFromStream: typeof deleteStreamVideo | undefined,
 ): Promise<Outcome> {
-  const attempts = await claimAttempt(db, candidate, now);
-  if (attempts === null) return "skipped";
+  const claim = await claimAttempt(db, candidate, now);
+  if (claim === null) return "skipped";
+  const { attempts } = claim;
   if (attempts > VIDEO_DELETE_RETRY_MAX_ATTEMPTS) {
     // 上一輪在最後一次嘗試途中中斷：沒有結果也不再呼叫，直接標記用盡。
     await markExhausted(db, candidate, attempts - 1, "interrupted", now);
@@ -215,7 +224,7 @@ async function retryOne(
 
   const errorCode = result.reason === "provider_failed" ? result.providerCode : "referenced";
   if (errorCode === "configuration") {
-    await refundAttempt(db, candidate, now);
+    await refundAttempt(db, candidate, now, claim.lease);
     return "skipped";
   }
   if (attempts >= VIDEO_DELETE_RETRY_MAX_ATTEMPTS) {
@@ -223,7 +232,7 @@ async function retryOne(
     return "exhausted";
   }
   await db.videoDeletionRetry.updateMany({
-    where: { vendorId: candidate.vendorId, videoId: candidate.id, exhaustedAt: null },
+    where: { vendorId: candidate.vendorId, videoId: candidate.id, exhaustedAt: null, leaseUntil: claim.lease },
     data: {
       nextAttemptAt: new Date(now.getTime() + videoDeleteRetryDelayMs(attempts)),
       lastErrorCode: errorCode.slice(0, 64),
@@ -261,13 +270,6 @@ export async function runVideoDeletionRetry(input: {
     remaining: false,
   };
 
-  // Cloudflare 沒設定：不搶佔、不消耗次數，只記一次可觀測的跳過。
-  const configured = input.providerConfigured ?? (input.deleteFromStream ? true : cloudflareStreamConfigured());
-  if (!configured) {
-    alert("not_configured", ["video-delete-retry-not-configured"]);
-    return { ...summary, skippedReason: "not_configured" };
-  }
-
   const candidates = await db.video.findMany({
     where: candidateWhere(clock(), input.vendorIds),
     select: { id: true, vendorId: true },
@@ -275,6 +277,14 @@ export async function runVideoDeletionRetry(input: {
     take: VIDEO_DELETE_RETRY_SCAN_LIMIT,
   });
   summary.scanned = candidates.length;
+
+  // Cloudflare 沒設定：不搶佔、不消耗次數；有影片在等時才記一次可觀測的跳過。
+  const configured = input.providerConfigured ?? (input.deleteFromStream ? true : cloudflareStreamConfigured());
+  if (!configured) {
+    if (candidates.length > 0) alert("not_configured", ["video-delete-retry-not-configured"]);
+    return { ...summary, skippedReason: "not_configured" };
+  }
+  const errorKinds = new Map<string, number>();
 
   for (const [index, candidate] of candidates.entries()) {
     if (summary.attempted >= batchLimit || Date.now() - startedAt >= deadlineMs) {
@@ -289,11 +299,16 @@ export async function runVideoDeletionRetry(input: {
       }
       summary.attempted += 1;
       summary[outcome] += 1;
-    } catch {
+    } catch (error) {
       summary.errors += 1;
+      const kind = errorKind(error);
+      errorKinds.set(kind, (errorKinds.get(kind) ?? 0) + 1);
     }
   }
-  // 整輪只送一則彙總告警（固定 fingerprint），不論幾支影片出錯。
-  if (summary.errors > 0) alert("retry", ["video-delete-retry-errors"]);
+  // 整輪只送一則彙總告警（固定 fingerprint），帶錯誤種類與數量（只有類別名稱與計數，不含訊息）。
+  if (summary.errors > 0) {
+    const status = [...errorKinds].map(([kind, count]) => `${kind}:${count}`).join("+").slice(0, 80);
+    alert("retry", ["video-delete-retry-errors"], status);
+  }
   return summary;
 }

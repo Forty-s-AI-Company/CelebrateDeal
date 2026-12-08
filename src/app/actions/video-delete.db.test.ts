@@ -141,6 +141,18 @@ describe("deleteVideoPermanentlyAction", () => {
     expect(await db.videoDeletionRetry.count({ where: { videoId: target.id } })).toBe(0);
   });
 
+  it("answers with a neutral in-progress message and does not call Cloudflare while the scheduler holds the lease (A9-06)", async () => {
+    const target = await archivedVideo(vendorA);
+    await db.video.update({ where: { id: target.id }, data: { status: "deleting" } });
+    await db.videoDeletionRetry.create({
+      data: { vendorId: vendorA, videoId: target.id, nextAttemptAt: new Date(), leaseUntil: new Date(Date.now() + 10 * 60_000) },
+    });
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?error=video_delete_in_progress");
+    expect(stream.delete).not.toHaveBeenCalled();
+    expect(await statusOf(target.id)).toBe("deleting");
+    expect(await db.auditLog.count({ where: { targetId: target.id } })).toBe(0);
+  });
+
   it("a restore that read the video as archived cannot undo a deletion that committed first", async () => {
     const target = await archivedVideo(vendorA);
     await db.videoArchiveState.create({ data: { vendorId: vendorA, videoId: target.id, previousStatus: "ready" } });

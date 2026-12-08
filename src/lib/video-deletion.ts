@@ -177,14 +177,22 @@ export async function permanentlyDeleteVideo(input: {
 
   // 商家手動重試與排程不同時呼叫 Cloudflare：先取得租約，對方持有時退讓。
   const needsProviderCall = Boolean(claimed.streamUid) && !claimed.shared;
-  const leased = Boolean(input.acquireLease) && needsProviderCall;
-  if (leased && !(await acquireVideoDeletionLease(db, { vendorId, videoId }))) {
-    return { ok: false, reason: "in_progress" };
+  let lease: Date | null = null;
+  if (input.acquireLease && needsProviderCall) {
+    const acquired = await acquireVideoDeletionLease(db, { vendorId, videoId });
+    if (acquired.status !== "acquired") {
+      // 沒取得：可能是排程持有租約，也可能是排程剛好刪完。重讀狀態再決定。
+      const latest = await db.video.findFirst({ where: { id: videoId, vendorId }, select: { status: true } });
+      if (latest?.status === VIDEO_DELETED_STATUS) return { ok: true, alreadyDeleted: true, provider: "skipped" };
+      if (latest?.status === VIDEO_DELETING_STATUS) return { ok: false, reason: "in_progress" };
+      return { ok: false, reason: latest ? "state_conflict" : "not_found" };
+    }
+    lease = acquired.leaseUntil;
   }
   try {
     return await completeDeletion({ db, vendorId, videoId, claimed, deleteFromStream });
   } finally {
-    if (leased) await releaseVideoDeletionLease(db, { vendorId, videoId });
+    if (lease) await releaseVideoDeletionLease(db, { vendorId, videoId, leaseUntil: lease });
   }
 }
 
