@@ -126,6 +126,37 @@ describe("captureOperationalError", () => {
     );
   });
 
+  it("keeps the rate limit provider alert fields and drops a key suffix passed by mistake (A8-02)", () => {
+    vi.stubEnv("SENTRY_DSN", "test-fixture-dsn");
+
+    captureOperationalError(new Error("The operation was aborted due to timeout"), {
+      source: "rate_limit",
+      provider: "upstash_redis",
+      status: "memory_fallback",
+      operation: "login-source-email",
+      suppressedEvents: 12,
+      key: "login-source-email:buyer.synthetic@example.test",
+    }, { fingerprint: ["rate-limit-provider-unavailable"], level: "error" });
+
+    expect(mocks.captureException).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ name: "OperationalError" }),
+      {
+        extra: {
+          event: "operational_error",
+          category: "network-timeout",
+          code: "unavailable",
+          source: "rate_limit",
+          provider: "upstash_redis",
+          status: "memory_fallback",
+          operation: "login-source-email",
+          suppressedEvents: 12,
+        },
+        fingerprint: ["rate-limit-provider-unavailable"],
+        level: "error",
+      },
+    );
+  });
+
   it("uses the same safe payload for the local fallback logger", () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("SENTRY_DSN", undefined);

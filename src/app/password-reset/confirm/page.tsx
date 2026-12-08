@@ -7,6 +7,8 @@ const errorMessages: Record<string, string> = {
   ...PASSWORD_POLICY_MESSAGES,
   mismatch: "兩次輸入的密碼不一致。",
   expired: "這個重設連結已失效，請重新申請。",
+  rate_limited: "嘗試次數過多，請稍候再試。",
+  temporarily_unavailable: "目前無法處理，請稍候再試。",
 };
 
 export default async function PasswordResetConfirmPage({

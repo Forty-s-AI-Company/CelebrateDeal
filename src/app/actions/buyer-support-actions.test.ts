@@ -123,6 +123,27 @@ describe("buyer support public actions", () => {
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
+  it("checks the per-grant limit only after the per-source limit passes (A8-02 MAJOR-1)", async () => {
+    mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    const data = form({
+      grantId: "grant-1", intakeKey: UUID, category: "general", summary: "需要協助",
+    });
+
+    await expect(createBuyerSupportCaseAction(data))
+      .rejects.toThrow("redirect:/support/requests?error=unavailable");
+    expect(mocks.checkRateLimit).toHaveBeenCalledExactlyOnceWith(expect.any(Request), "buyer-support-global", 30, 60_000);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+
+    mocks.checkRateLimit.mockReset();
+    mocks.checkRateLimit
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await expect(createBuyerSupportCaseAction(data))
+      .rejects.toThrow("redirect:/support/requests?error=unavailable");
+    expect(mocks.checkRateLimit).toHaveBeenNthCalledWith(2, expect.any(Request), "buyer-support-grant:grant-1", 10, 60_000);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
   it("accepts a durable production provider without rotating the validated capability", async () => {
     vi.stubEnv("NODE_ENV", "production");
     mocks.getRateLimitProviderStatus.mockReturnValue({ durable: true, configured: true });

@@ -52,11 +52,10 @@ async function allowPublicSupportMutation(grantId: string) {
   const provider = getRateLimitProviderStatus();
   if (process.env.NODE_ENV === "production" && (!provider.durable || !provider.configured)) return false;
   const request = await publicRequest();
-  const [globalLimit, grantLimit] = await Promise.all([
-    checkRateLimit(request, "buyer-support-global", 30, 60_000),
-    checkRateLimit(request, `buyer-support-grant:${grantId}`, 10, 60_000),
-  ]);
-  return !globalLimit && !grantLimit;
+  // A8-02 (MAJOR-1): the per-source limit first, so a source over it cannot
+  // open a new per-grant bucket with every request.
+  if (await checkRateLimit(request, "buyer-support-global", 30, 60_000)) return false;
+  return !await checkRateLimit(request, `buyer-support-grant:${grantId}`, 10, 60_000);
 }
 
 export async function createBuyerSupportCaseAction(formData: FormData) {

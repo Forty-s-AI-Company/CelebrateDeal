@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
+import { captureOperationalError } from "./monitoring";
 import { getTrustedClientIp, rateLimitIpBucket } from "./request-client-ip";
 
 export type RateLimitProviderId = "memory" | "cloudflare_waf" | "upstash_redis";
@@ -8,8 +10,147 @@ type Bucket = {
   resetAt: number;
 };
 
-const buckets = new Map<string, Bucket>();
-const UPSTASH_REQUEST_TIMEOUT_MS = 3_000;
+type ScopeStore = {
+  buckets: Map<string, Bucket>;
+  lastSweepAt: number;
+};
+
+/**
+ * In-memory buckets (memory provider and Upstash fallback), one store per
+ * scope so that filling one scope can never push out the counts of another.
+ */
+const scopeStores = new Map<string, ScopeStore>();
+
+/**
+ * A8-02 (R-14, SEC-04): a slow Upstash answer must not hold every request.
+ * Same-region REST calls answer in tens of milliseconds; anything past this
+ * is treated as an outage.
+ */
+export const UPSTASH_REQUEST_TIMEOUT_MS = 800;
+/**
+ * A timeout, or this many failures in a row, puts this instance into a
+ * cooldown: it stops calling Upstash for this long and uses the fallback, so
+ * an outage does not add the timeout to every request. A single other failure
+ * only sends that one request to the fallback. When the cooldown ends, exactly
+ * one request probes Upstash while the others stay on the fallback; a
+ * successful probe returns the instance to Upstash.
+ */
+export const UPSTASH_FAILURE_COOLDOWN_MS = 15_000;
+export const UPSTASH_FAILURES_BEFORE_COOLDOWN = 3;
+/** At most one alert per status per instance in this interval; the rest are counted. */
+export const RATE_LIMIT_ALERT_INTERVAL_MS = 5 * 60_000;
+/**
+ * Upper bound on in-memory buckets per scope and per instance. When a scope
+ * is full, its expired buckets are swept (at most once per
+ * MEMORY_SWEEP_INTERVAL_MS); if it is still full, a NEW key in that scope is
+ * refused as over the limit. Live buckets are never dropped, so nobody can
+ * reset their own or anyone else's count by flooding new keys.
+ */
+export const MEMORY_BUCKETS_PER_SCOPE = 5_000;
+/** Scopes are fixed literals (about 70); anything past this shares the "unknown" store. */
+const MAX_MEMORY_SCOPES = 200;
+const MEMORY_SWEEP_INTERVAL_MS = 1_000;
+/** Longer bucket keys are stored (and sent to Upstash) as a SHA-256, so one bucket cannot hold a large string. */
+const MAX_BUCKET_KEY_LENGTH = 200;
+/** Scope names are fixed literals; anything else is reported and stored as "unknown". */
+const SCOPE_PATTERN = /^[a-z0-9-]{1,64}$/;
+export const UNKNOWN_RATE_LIMIT_SCOPE = "unknown";
+
+/**
+ * Scopes (the key up to its first ":") that answer 503 instead of using the
+ * per-instance memory fallback while Upstash is unavailable. They are rare
+ * operations whose limit guards reset mail, password reset tokens, MFA
+ * recovery codes or payout-account changes; refusing them for a few minutes
+ * is cheaper than a per-instance limit that multiplies with the number of
+ * instances.
+ */
+export const FAIL_CLOSED_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
+  "password-reset-request",
+  "password-reset-confirm",
+  "password-reset-smoke",
+  "payout-account-step-up",
+  "mfa-recovery-regeneration",
+]);
+
+/**
+ * Scopes that keep working on the per-instance memory fallback while Upstash
+ * is unavailable (R-14): login, MFA verification, checkout, registration,
+ * live viewing and chat. Every scope a caller uses must be in exactly one of
+ * the two lists (src/lib/rate-limit.test.ts enforces it); a scope in neither
+ * list fails closed. Those without a second, PostgreSQL account-level limit
+ * (public form submissions, consultation booking, checkout, the registration
+ * retry draft) are listed in docs/production-rate-limit-runbook.md §7.
+ */
+export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
+  // Sign-in and account
+  "login-source",
+  "login-source-email",
+  "mfa-verification",
+  "line-login-start",
+  "line-login-callback",
+  "account-email-change-source",
+  "account-email-change-confirm",
+  "account-email-change-revert",
+  "merchant-email-verification-resend-source",
+  "merchant-email-verification-confirm",
+  "registration-source",
+  "student-portal-magic-link",
+  "vendor-member-invitation",
+  "vendor-member-invitation-accept",
+  "personal-data-export",
+  // Checkout and buyers
+  "checkout",
+  "checkout-admission",
+  "checkout-discount-code",
+  "checkout-recovery",
+  "post-purchase-upsell",
+  "automation-voucher-redeem",
+  "buyer-support-global",
+  "buyer-support-grant",
+  "consultation-booking",
+  "consultation-booking-source",
+  // Registration forms
+  "form-submissions",
+  "form-submissions-session",
+  "form-submission-verification",
+  "registration-retry-draft",
+  // Live viewing and chat
+  "live-admission",
+  "live-sessions",
+  "live-session-switch",
+  "live-evergreen-session",
+  "live-playback-source",
+  "live-waiting-source",
+  "live-watch-link",
+  "live-media",
+  "live-presenter",
+  "live-interactions",
+  "interaction-cards",
+  "live-danmaku",
+  "scripted-roles",
+  "live-purchase-broadcasts",
+  "live-updates-read",
+  "live-updates-read-ip",
+  "live-chat-read",
+  "live-chat-read-ip",
+  "live-chat-write",
+  "live-chat-write-ip",
+  "live-chat-moderation",
+  "private-live-chat-read",
+  "private-live-chat-write",
+  "private-instructor-chat",
+  "live-viewer-profile-read-ip",
+  "live-viewer-profile-write",
+  "live-viewer-profile-write-ip",
+  "live-viewer-profile-create",
+  "stream-usage",
+  // Tracking and reports
+  "analytics",
+  "affiliate-clicks",
+  "affiliate-attribution-direct-entry",
+  "csp-report",
+]);
+
 const UPSTASH_RATE_LIMIT_SCRIPT = `
 local current = redis.call("INCR", KEYS[1])
 if current == 1 then
@@ -22,7 +163,35 @@ return { current, ttl }
 type RateLimitDecision = {
   allowed: boolean;
   retryAfterSeconds?: number;
+  /** The scope's memory store was full and this was a new key. */
+  scopeFull?: boolean;
 };
+
+const UNAVAILABLE = "unavailable" as const;
+
+type UpstashConfig = { restUrl: string; token: string };
+
+/**
+ * Upstash answered but refused the command (HTTP 200 with an `error`, for
+ * example an exhausted quota or a size limit). That request goes to the
+ * fallback; it does not count towards the cooldown. The message is fixed so
+ * the provider's own text never reaches a log.
+ */
+class UpstashRejectedError extends Error {
+  constructor() {
+    super("provider_rejected: Upstash refused the rate limit command");
+    this.name = "UpstashRejectedError";
+  }
+}
+
+type ProviderProblem = "memory_fallback" | "fail_closed" | "misconfigured" | "memory_scope_full";
+type AlertState = { lastAt: number; suppressed: number };
+
+let cooldownUntil = 0;
+let consecutiveFailures = 0;
+let probeInFlight = false;
+let lastUpstashError: unknown = null;
+const alertStates = new Map<ProviderProblem, AlertState>();
 
 export type RateLimitOptions = {
   /**
@@ -45,13 +214,78 @@ function bucketIdentity(request: Request, options: RateLimitOptions | undefined)
   return identity === null ? "unknown" : rateLimitIpBucket(identity);
 }
 
-function cleanup(now: number) {
-  if (buckets.size < 1000) return;
-  for (const [key, bucket] of buckets) {
-    if (bucket.resetAt <= now) {
-      buckets.delete(key);
-    }
+/**
+ * The part of a limiter key before its first ":" (never the account, e-mail
+ * or id after it). A prefix that is not a plain lowercase slug is reported as
+ * "unknown", so a key built without a fixed prefix cannot leak into a log.
+ */
+export function rateLimitScope(key: string) {
+  const separator = key.indexOf(":");
+  const prefix = separator === -1 ? key : key.slice(0, separator);
+  return SCOPE_PATTERN.test(prefix) ? prefix : UNKNOWN_RATE_LIMIT_SCOPE;
+}
+
+/** True when `scope` answers 503 rather than using the memory fallback during an Upstash outage. */
+export function isFailClosedRateLimitScope(scope: string) {
+  return FAIL_CLOSED_RATE_LIMIT_SCOPES.has(scope) || !FALLBACK_RATE_LIMIT_SCOPES.has(scope);
+}
+
+function boundedBucketKey(scope: string, bucketKey: string) {
+  return bucketKey.length <= MAX_BUCKET_KEY_LENGTH
+    ? bucketKey
+    : `${scope}:sha256:${createHash("sha256").update(bucketKey).digest("hex")}`;
+}
+
+function scopeStore(scope: string) {
+  const existing = scopeStores.get(scope);
+  if (existing) return existing;
+  if (scopeStores.size >= MAX_MEMORY_SCOPES && scope !== UNKNOWN_RATE_LIMIT_SCOPE) {
+    return scopeStore(UNKNOWN_RATE_LIMIT_SCOPE);
   }
+  const created: ScopeStore = { buckets: new Map(), lastSweepAt: Number.NEGATIVE_INFINITY };
+  scopeStores.set(scope, created);
+  return created;
+}
+
+/** Room for one more bucket in this scope: sweeps expired buckets, never live ones. */
+function hasRoom(store: ScopeStore, now: number) {
+  if (store.buckets.size < MEMORY_BUCKETS_PER_SCOPE) return true;
+  if (now - store.lastSweepAt < MEMORY_SWEEP_INTERVAL_MS) return false;
+  store.lastSweepAt = now;
+  for (const [key, bucket] of store.buckets) {
+    if (bucket.resetAt <= now) store.buckets.delete(key);
+  }
+  return store.buckets.size < MEMORY_BUCKETS_PER_SCOPE;
+}
+
+function memoryDecision(identity: string, key: string, limit: number, windowMs: number): RateLimitDecision {
+  const now = Date.now();
+  const scope = rateLimitScope(key);
+  const store = scopeStore(scope);
+  const bucketKey = boundedBucketKey(scope, `${key}:${identity}`);
+  let bucket = store.buckets.get(bucketKey);
+  if (bucket && bucket.resetAt <= now) {
+    bucket.count = 0;
+    bucket.resetAt = now + windowMs;
+  } else if (!bucket) {
+    if (!hasRoom(store, now)) {
+      // Refuse a new key rather than drop a live count (A8-02 MAJOR-1).
+      return { allowed: false, retryAfterSeconds: windowMs / 1000, scopeFull: true };
+    }
+    bucket = { count: 0, resetAt: now + windowMs };
+    store.buckets.set(bucketKey, bucket);
+  }
+
+  bucket.count += 1;
+
+  if (bucket.count <= limit) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    retryAfterSeconds: (bucket.resetAt - now) / 1000,
+  };
 }
 
 export function getRateLimitProviderId(): RateLimitProviderId {
@@ -98,39 +332,50 @@ function serviceUnavailable() {
   );
 }
 
-async function memoryDecision(identity: string, key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
+/**
+ * Structured alert through the shared operational error path (Sentry when a
+ * DSN is set, otherwise one console line). Only the scope, the outcome and a
+ * fixed error category leave the process: never the key suffix (account id,
+ * e-mail), the client address or the provider's message. At most one alert
+ * per status per instance per RATE_LIMIT_ALERT_INTERVAL_MS; the next one of
+ * that status carries how many were held back.
+ */
+function reportProviderProblem(error: unknown, status: ProviderProblem, scope: string) {
   const now = Date.now();
-  cleanup(now);
-
-  const bucketKey = `${key}:${identity}`;
-  const current = buckets.get(bucketKey);
-  const bucket = current && current.resetAt > now ? current : { count: 0, resetAt: now + windowMs };
-
-  bucket.count += 1;
-  buckets.set(bucketKey, bucket);
-
-  if (bucket.count <= limit) {
-    return { allowed: true };
+  const state = alertStates.get(status) ?? { lastAt: Number.NEGATIVE_INFINITY, suppressed: 0 };
+  alertStates.set(status, state);
+  if (now - state.lastAt < RATE_LIMIT_ALERT_INTERVAL_MS) {
+    state.suppressed += 1;
+    return;
   }
-
-  return {
-    allowed: false,
-    retryAfterSeconds: (bucket.resetAt - now) / 1000,
-  };
+  const suppressedEvents = state.suppressed;
+  state.lastAt = now;
+  state.suppressed = 0;
+  captureOperationalError(
+    error,
+    {
+      source: "rate_limit",
+      provider: "upstash_redis",
+      status,
+      operation: rateLimitScope(scope),
+      suppressedEvents,
+    },
+    { fingerprint: ["rate-limit-provider-unavailable"], level: "error" },
+  );
 }
 
-async function upstashDecision(identity: string, key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
+function readUpstashConfig(): UpstashConfig | null {
   const restUrl = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!restUrl || !token) {
-    throw new Error("Upstash Redis REST env is not configured.");
-  }
+  return restUrl && token ? { restUrl, token } : null;
+}
 
-  const bucketKey = `celebratedeal:rl:${key}:${identity}`;
-  const response = await fetch(restUrl, {
+async function upstashDecision(config: UpstashConfig, identity: string, key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
+  const bucketKey = `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`;
+  const response = await fetch(config.restUrl, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${config.token}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, 1, bucketKey, String(limit), String(windowMs)]),
@@ -138,8 +383,11 @@ async function upstashDecision(identity: string, key: string, limit: number, win
     signal: AbortSignal.timeout(UPSTASH_REQUEST_TIMEOUT_MS),
   });
   const json = await response.json() as { result?: unknown; error?: string };
+  if (response.ok && json.error) {
+    throw new UpstashRejectedError();
+  }
   if (!response.ok || json.error) {
-    throw new Error(json.error ?? `Upstash Redis returned HTTP ${response.status}`);
+    throw new Error(`Upstash Redis returned HTTP ${response.status}`);
   }
 
   if (!Array.isArray(json.result) || json.result.length !== 2) {
@@ -157,6 +405,93 @@ async function upstashDecision(identity: string, key: string, limit: number, win
     allowed: count <= limit,
     retryAfterSeconds: Math.max(1, ttlMs / 1000),
   };
+}
+
+function isTimeout(error: unknown) {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+}
+
+function startCooldown() {
+  cooldownUntil = Date.now() + UPSTASH_FAILURE_COOLDOWN_MS;
+  consecutiveFailures = 0;
+}
+
+type Attempt = "call" | "probe" | "skip";
+
+function nextAttempt(): Attempt {
+  if (cooldownUntil === 0) return "call";
+  if (Date.now() >= cooldownUntil && !probeInFlight) return "probe";
+  return "skip";
+}
+
+function recordUpstashFailure(error: unknown, attempt: Attempt) {
+  lastUpstashError = error;
+  if (attempt === "probe") {
+    startCooldown();
+    return;
+  }
+  // A refusal is about this command, not reachability; a failure that lands
+  // after the cooldown started does not extend it.
+  if (error instanceof UpstashRejectedError || cooldownUntil !== 0) return;
+  consecutiveFailures += 1;
+  if (isTimeout(error) || consecutiveFailures >= UPSTASH_FAILURES_BEFORE_COOLDOWN) startCooldown();
+}
+
+function recordUpstashSuccess(attempt: Attempt) {
+  // Only the probe ends a cooldown; an older request that succeeds late does not.
+  if (attempt === "probe") cooldownUntil = 0;
+  if (cooldownUntil === 0) consecutiveFailures = 0;
+}
+
+/** Calls Upstash unless this instance is cooling down; null when the fallback must decide. */
+async function tryUpstash(config: UpstashConfig, identity: string, key: string, limit: number, windowMs: number) {
+  const attempt = nextAttempt();
+  if (attempt === "skip") return null;
+  if (attempt === "probe") probeInFlight = true;
+  try {
+    const decision = await upstashDecision(config, identity, key, limit, windowMs);
+    recordUpstashSuccess(attempt);
+    return decision;
+  } catch (error) {
+    recordUpstashFailure(error, attempt);
+    return null;
+  } finally {
+    if (attempt === "probe") probeInFlight = false;
+  }
+}
+
+/**
+ * Upstash first. When it fails, times out or refuses the command (or this
+ * instance is cooling down after an outage), the same key and limit are
+ * counted in this instance's memory, except for fail-closed scopes, which
+ * answer 503. Missing Upstash credentials are a configuration error, not an
+ * outage: they stay 503 for every scope (production preflight already fails
+ * that configuration).
+ */
+async function upstashWithFallback(
+  identity: string,
+  key: string,
+  limit: number,
+  windowMs: number,
+): Promise<RateLimitDecision | typeof UNAVAILABLE> {
+  const scope = rateLimitScope(key);
+  const config = readUpstashConfig();
+  if (!config) {
+    reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", scope);
+    return UNAVAILABLE;
+  }
+
+  const decision = await tryUpstash(config, identity, key, limit, windowMs);
+  if (decision) return decision;
+
+  if (isFailClosedRateLimitScope(scope)) {
+    reportProviderProblem(lastUpstashError, "fail_closed", scope);
+    return UNAVAILABLE;
+  }
+  reportProviderProblem(lastUpstashError, "memory_fallback", scope);
+  const fallback = memoryDecision(identity, key, limit, windowMs);
+  if (fallback.scopeFull) reportProviderProblem(lastUpstashError, "memory_scope_full", scope);
+  return fallback;
 }
 
 export async function checkRateLimit(
@@ -177,12 +512,11 @@ export async function checkRateLimit(
   }
 
   const identity = bucketIdentity(request, options);
-  let decision: RateLimitDecision;
-  try {
-    decision = provider === "upstash_redis"
-      ? await upstashDecision(identity, key, limit, windowMs)
-      : await memoryDecision(identity, key, limit, windowMs);
-  } catch {
+  const decision = provider === "upstash_redis"
+    ? await upstashWithFallback(identity, key, limit, windowMs)
+    : memoryDecision(identity, key, limit, windowMs);
+
+  if (decision === UNAVAILABLE) {
     return serviceUnavailable();
   }
 
@@ -194,5 +528,18 @@ export async function checkRateLimit(
 }
 
 export function resetInMemoryRateLimitForTests() {
-  buckets.clear();
+  scopeStores.clear();
+  cooldownUntil = 0;
+  consecutiveFailures = 0;
+  probeInFlight = false;
+  lastUpstashError = null;
+  alertStates.clear();
+}
+
+/** Buckets held in memory, for one scope or for all of them. */
+export function inMemoryRateLimitBucketCountForTests(scope?: string) {
+  if (scope !== undefined) return scopeStores.get(scope)?.buckets.size ?? 0;
+  let total = 0;
+  for (const store of scopeStores.values()) total += store.buckets.size;
+  return total;
 }

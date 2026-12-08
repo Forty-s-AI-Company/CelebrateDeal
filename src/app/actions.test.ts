@@ -457,6 +457,7 @@ import { upsertAffiliateAction } from "@/app/actions/affiliate-actions";
 import { saveBrandSettingsAction, saveBrandSettingsActionState, type BrandSettingsActionState } from "@/app/actions/brand-settings-actions";
 import { createVendorMemberAction, deactivateVendorMemberAction, resendVendorMemberInvitationAction, revokeVendorMemberInvitationAction } from "@/app/actions/vendor-member-actions";
 import { deleteInteractionRoleAction, deleteInteractionScriptAction, duplicateInteractionScriptAction, importSystemRolesAction, unbindInteractionScriptFromLiveAction, upsertBlacklistAction, upsertInteractionRoleAction, upsertInteractionRoleActionState, upsertInteractionScriptAction } from "@/app/actions/interaction-actions";
+import { loginSourceEmailRateLimitKey } from "@/lib/auth-rate-limits";
 import { loginAction, requestPasswordResetAction, confirmPasswordResetAction, regenerateRecoveryCodesAction, sendPasswordResetSmokeAction, updatePasswordAction, verifyMfaAction } from "@/app/actions/auth-security-actions";
 import { upsertTemplateAction, upsertVideoAction } from "@/app/actions/webinar-resource-actions";
 import { savePartnerPageAction } from "./actions/team-funnel-partner-actions";
@@ -1045,13 +1046,57 @@ describe("loginAction", () => {
     expect(mocks.checkRateLimit).toHaveBeenNthCalledWith(
       2,
       expect.any(Request),
-      "login-source-email:member@example.com",
+      loginSourceEmailRateLimitKey("member@example.com"),
       5,
       15 * 60 * 1000,
     );
     expect(mocks.authenticateUser).not.toHaveBeenCalled();
     expect(mocks.createUserSession).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("keys the source-and-email limit by a keyed hash, never the address itself (A8-02 MINOR-6)", async () => {
+    mocks.checkRateLimit
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(new Response(null, { status: 429 }));
+
+    await expect(loginAction(loginFormData())).rejects.toThrow("redirect:/login?error=rate_limited");
+
+    const key = mocks.checkRateLimit.mock.calls[1]?.[1] as string;
+    expect(key).toMatch(/^login-source-email:[0-9a-f]{32}$/);
+    expect(key).not.toContain("member");
+    vi.stubEnv("CSRF_SECRET", "another-synthetic-root-secret-0123456789");
+    expect(loginSourceEmailRateLimitKey("member@example.com")).not.toBe(key);
+  });
+
+  it("still checks the password of an address at the registration limit of 320 characters (A8-02 recheck MINOR-1)", async () => {
+    const longestEmail = `${"a".repeat(308)}@example.com`;
+    expect(longestEmail).toHaveLength(320);
+
+    await expect(loginAction(loginFormData(longestEmail))).rejects.toThrow("redirect:/login?error=1");
+
+    expect(mocks.checkRateLimit).toHaveBeenNthCalledWith(2, expect.any(Request), loginSourceEmailRateLimitKey(longestEmail), 5, 15 * 60 * 1000);
+    expect(mocks.checkAccountRateLimit).toHaveBeenCalledWith("login_account", longestEmail);
+    expect(mocks.authenticateUser).toHaveBeenCalledWith(longestEmail, "test-fixture-incorrect-password");
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ targetId: longestEmail, after: { email: longestEmail } }));
+  });
+
+  it("fails an over-long e-mail after the source limit, without a per-email key, account counter or credential check (A8-02 MAJOR-2)", async () => {
+    const longEmail = `${"a".repeat(400)}@example.com`;
+
+    await expect(loginAction(loginFormData(longEmail))).rejects.toThrow("redirect:/login?error=1");
+
+    expect(mocks.checkRateLimit).toHaveBeenCalledTimes(1);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(expect.any(Request), "login-source", 20, 15 * 60 * 1000);
+    expect(mocks.checkAccountRateLimit).not.toHaveBeenCalledWith("login_account", expect.anything());
+    expect(mocks.authenticateUser).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).toHaveBeenCalledExactlyOnceWith({
+      actorLabel: "anonymous",
+      action: "login_failed",
+      targetType: "Auth",
+      targetId: longEmail.slice(0, 320),
+      after: { email: longEmail.slice(0, 320), emailTruncated: true },
+    });
   });
 
   it("fails closed when the rate-limit service is unavailable without authenticating, creating a session, or auditing a failed login", async () => {
@@ -3423,7 +3468,8 @@ describe("requestPasswordResetAction", () => {
 });
 
 describe("confirmPasswordResetAction", () => {
-  const token = "synthetic-reset-reference";
+  // The issued format: randomBytes(32).toString("base64url"), 43 characters.
+  const token = "synthetic-reset-reference-0123456789abcdefg";
 
   function confirmFormData(password: string, confirmPassword = password) {
     const formData = new FormData();
@@ -3481,6 +3527,46 @@ describe("confirmPasswordResetAction", () => {
     await expect(confirmPasswordResetAction(confirmFormData("bluewhal", "bluewhale"))).rejects.toThrow(
       `redirect:/password-reset/confirm?token=${token}&error=mismatch`,
     );
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [429, "rate_limited"],
+    [503, "temporarily_unavailable"],
+  ] as const)("applies the password-reset-confirm source limit before any token lookup (%s, A8-02 MINOR-4)", async (status, error) => {
+    mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status }));
+
+    await expect(confirmPasswordResetAction(confirmFormData("bluewhal"))).rejects.toThrow(
+      `redirect:/password-reset/confirm?token=${token}&error=${error}`,
+    );
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(expect.any(Request), "password-reset-confirm", 10, 60_000);
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
+
+  it("never puts a token outside the issued format back into a redirect URL (A8-02 recheck NIT-3)", async () => {
+    const formData = confirmFormData("bluewhal");
+    formData.set("token", "x".repeat(5_000));
+
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(/^redirect:\/password-reset\/confirm\?error=expired$/);
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+
+    mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(/^redirect:\/password-reset\/confirm\?error=rate_limited$/);
+  });
+
+  it.each([
+    ["a mismatched confirmation", "bluewhal", "bluewhale", "mismatch"],
+    ["a too-short password", "bluewha", "bluewha", "short"],
+  ])("reports %s before an out-of-format token is called expired, without echoing it", async (_description, password, confirmation, error) => {
+    const formData = confirmFormData(password, confirmation);
+    formData.set("token", "e2e-invalid-reset-reference");
+
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(
+      new RegExp(`^redirect:/password-reset/confirm\\?error=${error}$`),
+    );
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
     expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
   });
 });

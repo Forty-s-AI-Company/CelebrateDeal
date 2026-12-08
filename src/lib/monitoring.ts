@@ -43,6 +43,9 @@ const SAFE_CONTEXT_KEYS = new Set([
   "providerResCode",
   "providerPaymentType",
   "webhookEventId",
+  // Rate limit provider alerts (A8-02): how many alerts this instance held
+  // back since the last one. A count only.
+  "suppressedEvents",
   // A8-03: server-generated RefundRecord id (cuid), so an unbooked PayUni
   // refund stays traceable even when its reconciliation event was not written.
   "refundRecordId",
