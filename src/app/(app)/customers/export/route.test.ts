@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({
   requireVendorManagerContext: vi.fn(),
   getSalesProjectScope: vi.fn(),
   memberFindMany: vi.fn(),
-  submissionGroupBy: vi.fn(),
+  submissionCount: vi.fn(),
   submissionFindMany: vi.fn(),
   orderGroupBy: vi.fn(),
   writeAuditLog: vi.fn(),
@@ -24,7 +24,7 @@ vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.getSal
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     salesProjectCustomer: { findMany: mocks.memberFindMany },
-    formSubmission: { groupBy: mocks.submissionGroupBy, findMany: mocks.submissionFindMany },
+    formSubmission: { count: mocks.submissionCount, findMany: mocks.submissionFindMany },
     commerceOrder: { groupBy: mocks.orderGroupBy },
   }),
 }));
@@ -47,12 +47,10 @@ beforeEach(() => {
   mocks.requireVendorManagerContext.mockResolvedValue(context());
   mocks.checkAccountRateLimit.mockResolvedValue(null);
   mocks.getSalesProjectScope.mockResolvedValue({ projectId: null });
-  mocks.submissionGroupBy.mockResolvedValue([{ customerKeyHash: "key-1", _max: { createdAt: new Date("2026-12-01T00:00:00.000Z") } }]);
-  mocks.submissionFindMany.mockImplementation(async ({ where }: { where: { customerKeyHash: unknown } }) => (
-    where.customerKeyHash === null
-      ? []
-      : [{ id: "s-1", createdAt: new Date("2026-12-01T00:00:00.000Z"), name: "+王", email: "a@example.test", phone: null, verificationStatus: "UNVERIFIED", source: "form", customerKeyHash: "key-1", live: null }]
-  ));
+  mocks.submissionCount.mockResolvedValue(1);
+  mocks.submissionFindMany.mockResolvedValue([
+    { id: "s-1", createdAt: new Date("2026-12-01T00:00:00.000Z"), name: "+王", email: "a@example.test", phone: null, verificationStatus: "UNVERIFIED", source: "form", customerKeyHash: "key-1", live: null },
+  ]);
   mocks.orderGroupBy.mockResolvedValue([{ automationCustomerKeyHash: "key-1", _count: { _all: 3 } }]);
 });
 
@@ -61,19 +59,19 @@ describe("GET /customers/export", () => {
     mocks.requireVendorManagerContext.mockResolvedValue(context(new Date(Date.now() - 16 * 60_000)));
     await expect(call()).rejects.toThrow("redirect:/mfa/verify?reason=step_up&next=%2Fcustomers");
     expect(mocks.requireVendorManagerContext).toHaveBeenCalledWith("/customers");
-    expect(mocks.submissionGroupBy).not.toHaveBeenCalled();
+    expect(mocks.submissionCount).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
   it("binds every registration and order query to the current vendor and audits only the count", async () => {
     const csv = await (await call()).text();
-    expect(mocks.submissionGroupBy.mock.calls[0][0].where).toMatchObject({ form: { vendorId: "vendor-1" }, customerKeyHash: { not: null } });
+    expect(mocks.submissionCount.mock.calls[0][0].where).toMatchObject({ form: { vendorId: "vendor-1" } });
     for (const [args] of mocks.submissionFindMany.mock.calls) expect(args.where.form).toEqual({ vendorId: "vendor-1" });
     expect(mocks.orderGroupBy.mock.calls[0][0].where).toMatchObject({ vendorId: "vendor-1", automationCustomerKeyHash: { in: ["key-1"] } });
     expect(csv).toContain("\"'+王\"");
     expect(csv).toContain("\"3\"");
     expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({
-      vendorId: "vendor-1", action: "download_customers_csv", after: { rowCount: 1, filters: { projectId: null } },
+      vendorId: "vendor-1", action: "download_customers_csv", after: { rowCount: 1, filters: { projectId: null, rowCountUnit: "registrations" } },
     }));
     expect(JSON.stringify(mocks.writeAuditLog.mock.calls)).not.toContain("example.test");
   });
@@ -83,16 +81,48 @@ describe("GET /customers/export", () => {
     mocks.memberFindMany.mockResolvedValue([{ customerKeyHash: "key-1" }]);
     await (await call()).text();
     expect(mocks.memberFindMany).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", projectId: "project-1" }, select: { customerKeyHash: true } });
-    expect(mocks.submissionGroupBy.mock.calls[0][0].where).toMatchObject({ form: { vendorId: "vendor-1", projectId: "project-1" }, customerKeyHash: { in: ["key-1"] } });
+    expect(mocks.submissionFindMany.mock.calls[0][0].where).toMatchObject({ form: { vendorId: "vendor-1", projectId: "project-1" }, customerKeyHash: { in: ["key-1"] } });
     expect(mocks.orderGroupBy.mock.calls[0][0].where).toMatchObject({ vendorId: "vendor-1", projectId: "project-1" });
   });
 
-  it("refuses more than 10,000 learners with 413", async () => {
-    mocks.submissionGroupBy.mockResolvedValue(Array.from({ length: 10_001 }, (_, index) => ({ customerKeyHash: `key-${index}`, _max: { createdAt: new Date() } })));
+  it("does not cap learners at 10,000: it streams them in batches without loading them whole (A9-03)", async () => {
+    mocks.submissionCount.mockResolvedValue(12_000);
+    const rows = Array.from({ length: 12_000 }, (_, index) => ({
+      id: `s-${String(index).padStart(5, "0")}`,
+      createdAt: new Date(Date.UTC(2026, 11, 1) - index * 1000),
+      name: `學員${index}`, email: `learner-${index}@example.test`, phone: null, verificationStatus: "UNVERIFIED", source: "form", customerKeyHash: `key-${index}`, live: null,
+    }));
+    mocks.submissionFindMany.mockImplementation(async ({ take }: { take: number }) => rows.splice(0, take));
+    mocks.orderGroupBy.mockResolvedValue([]);
+    const response = await call();
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(12_001);
+    // Never more than one batch per query.
+    for (const [args] of mocks.submissionFindMany.mock.calls) expect(args.take).toBeLessThanOrEqual(500);
+    expect(mocks.submissionFindMany.mock.calls.length).toBeGreaterThan(20);
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ after: { rowCount: 12_000, filters: { projectId: null, rowCountUnit: "registrations" } } }));
+  });
+
+  it("writes a learner once even when they registered in several batches", async () => {
+    const make = (id: string, at: string, name: string) => ({ id, createdAt: new Date(at), name, email: "same@example.test", phone: null, verificationStatus: "UNVERIFIED", source: "form", customerKeyHash: "key-1", live: null });
+    mocks.submissionCount.mockResolvedValue(3);
+    const pages = [[make("s-3", "2026-12-03T00:00:00.000Z", "最新"), make("s-2", "2026-12-02T00:00:00.000Z", "較舊")], [make("s-1", "2026-12-01T00:00:00.000Z", "最舊")]];
+    mocks.submissionFindMany.mockImplementation(async ({ take }: { take: number }) => (pages.shift() ?? []).slice(0, take));
+    const csv = await (await call()).text();
+    expect(csv).toContain("最新");
+    expect(csv).not.toContain("較舊");
+    expect(csv).not.toContain("最舊");
+  });
+
+  it("refuses more than 500,000 registrations with 413 before any audit row", async () => {
+    mocks.submissionCount.mockResolvedValue(500_001);
     const response = await call();
     expect(response.status).toBe(413);
+    expect(await response.text()).toContain("超過 500,000 筆");
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
+
   it.each([
     ["Sec-Fetch-Site: cross-site", { "sec-fetch-site": "cross-site" }],
     ["Sec-Fetch-Site: same-site", { "sec-fetch-site": "same-site" }],
@@ -106,7 +136,7 @@ describe("GET /customers/export", () => {
     expect(mocks.checkAccountRateLimit).not.toHaveBeenCalled();
     expect(mocks.getSalesProjectScope).not.toHaveBeenCalled();
     expect(mocks.memberFindMany).not.toHaveBeenCalled();
-    expect(mocks.submissionGroupBy).not.toHaveBeenCalled();
+    expect(mocks.submissionCount).not.toHaveBeenCalled();
     expect(mocks.submissionFindMany).not.toHaveBeenCalled();
     expect(mocks.orderGroupBy).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
@@ -121,10 +151,7 @@ describe("GET /customers/export", () => {
   });
 
   it("logs a mid-stream failure on the server without personal data and fails the download (review m5)", async () => {
-    mocks.submissionFindMany.mockImplementation(async ({ where }: { where: { customerKeyHash: unknown } }) => {
-      if (where.customerKeyHash === null) return [];
-      throw new Error("lost connection while reading a@example.test");
-    });
+    mocks.submissionFindMany.mockRejectedValue(new Error("lost connection while reading a@example.test"));
     const headers = {};
     const response = await GET(new Request("https://app.example.test/customers/export", { headers }));
     expect(response.status).toBe(200);

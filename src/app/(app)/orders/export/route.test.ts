@@ -21,7 +21,7 @@ vi.mock("@/lib/account-rate-limit", async (importOriginal) => ({
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
 vi.mock("@/lib/commerce-order-pii", () => ({
   revealCommerceOrderPii: (_pii: unknown, binding: { vendorId: string; orderId: string }) => {
-    if (binding.vendorId !== "vendor-1") throw new Error("wrong tenant");
+    if (binding.vendorId !== "vendor-1" || binding.orderId === "order-broken") throw new Error("wrong tenant");
     return { buyer: { name: "@買家", email: "buyer@example.test" }, shipping: null };
   },
 }));
@@ -98,6 +98,21 @@ describe("GET /orders/export", () => {
     expect(response.status).toBe(413);
     expect(await response.text()).toContain("超過 10,000 筆");
     expect(mocks.orderFindMany).not.toHaveBeenCalled();
+  });
+
+  it("ends the file with a count of the rows whose buyer envelope could not be opened and logs only the count (A9-03)", async () => {
+    mocks.orderFindMany.mockResolvedValue([
+      { id: "order-1", vendorId: "vendor-1", createdAt: new Date("2026-12-02T00:00:00.000Z"), orderNumber: "CD-1", status: "paid", currency: "TWD", totalAmountCents: 100, primaryPaymentTransactionId: null, buyerEncryptedEnvelope: "sealed", buyerMaskedName: "王*", buyerMaskedEmail: "b***@example.test", items: [{ productName: "課程", quantity: 1 }], events: [], primaryPaymentTransaction: null },
+      { id: "order-broken", vendorId: "vendor-1", createdAt: new Date("2026-12-01T00:00:00.000Z"), orderNumber: "CD-2", status: "paid", currency: "TWD", totalAmountCents: 100, primaryPaymentTransactionId: null, buyerEncryptedEnvelope: "sealed-secret-bytes", buyerMaskedName: "李*", buyerMaskedEmail: "c***@example.test", items: [{ productName: "課程", quantity: 1 }], events: [], primaryPaymentTransaction: null },
+    ]);
+    const csv = await (await call()).text();
+    const lines = csv.trimEnd().split("\r\n");
+    expect(lines).toHaveLength(4);
+    expect(lines[2]).toContain('"李*","c***@example.test"');
+    expect(lines[3]).toContain("有 1 筆訂單");
+    expect(csv).not.toContain("sealed-secret-bytes");
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.captureOperationalError.mock.calls[0]![1]).toEqual({ source: "personal_data_export", operation: "orders", status: "decrypt_failed", undecryptableCount: 1 });
   });
 
   it("rejects an inverted date range with 400", async () => {

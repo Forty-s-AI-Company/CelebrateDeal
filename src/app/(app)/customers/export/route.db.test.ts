@@ -137,7 +137,7 @@ describe("GET /customers/export", () => {
       actorLabel: "admin",
       action: "download_customers_csv",
       targetType: "CustomerExport",
-      after: { rowCount: 2, filters: { projectId: null } },
+      after: { rowCount: 3, filters: { projectId: null, rowCountUnit: "registrations" } },
     });
     expect(JSON.stringify(rows)).not.toMatch(/example\.test|重複學員|0911000111/u);
   });
@@ -161,7 +161,7 @@ describe("GET /customers/export", () => {
     const csv = await (await request()).text();
     expect(csv).toContain("Repeat@example.test");
     expect(csv).not.toContain("legacy@example.test");
-    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 1, filters: { projectId: project.id } });
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 2, filters: { projectId: project.id, rowCountUnit: "registrations" } });
   });
 
   it("sends a user without a factor to MFA setup and reads nothing", async () => {
@@ -176,18 +176,40 @@ describe("GET /customers/export", () => {
     expect(await auditRows()).toHaveLength(0);
   });
 
-  it("refuses with 413 above 10,000 learners instead of truncating", async () => {
+  it("exports more than 10,000 learners in batches instead of refusing (A9-03)", async () => {
     await db.formSubmission.createMany({
-      data: Array.from({ length: 9_999 }, (_, index) => ({
+      data: Array.from({ length: 12_000 }, (_, index) => ({
         formId: a.formId,
         name: `批量 ${index}`,
         email: `bulk-${index}@example.test`,
         customerKeyHash: `synthetic-key-${index}`,
+        createdAt: new Date(Date.UTC(2026, 11, 2) - (index + 1) * 1000),
       })),
     });
+    // The same learner registering again in a later batch is still one row.
+    await db.formSubmission.create({ data: { formId: a.formId, name: "批量 0 舊", email: "bulk-0@example.test", customerKeyHash: "synthetic-key-0", createdAt: new Date("2026-01-01T00:00:00.000Z") } });
     const response = await request();
-    expect(response.status).toBe(413);
-    expect(await response.text()).toContain("超過 10,000 筆");
-    expect(await auditRows()).toHaveLength(0);
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    // 12,000 bulk learners + the two from the fixture, plus the header.
+    expect(lines).toHaveLength(1 + 12_000 + 2);
+    expect(lines.filter((line) => line.includes("bulk-0@example.test"))).toHaveLength(1);
+    expect(lines.some((line) => line.includes("批量 0 舊"))).toBe(false);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.after).toMatchObject({ rowCount: 12_004, filters: { rowCountUnit: "registrations" } });
+  }, 120_000);
+
+  it("keeps one row per learner across batches when many registrations share one timestamp", async () => {
+    await db.formSubmission.createMany({
+      data: Array.from({ length: 1_203 }, (_, index) => ({
+        formId: a.formId, name: `同時 ${index}`, email: `tie-${index}@example.test`, customerKeyHash: `tie-key-${index}`, createdAt: new Date("2026-12-03T00:00:00.000Z"),
+      })),
+    });
+    const lines = (await (await request()).text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(1 + 1_203 + 2);
+    expect(new Set(lines.slice(1).map((line) => line.split(",")[2])).size).toBe(1_205);
   }, 60_000);
+
+
 });

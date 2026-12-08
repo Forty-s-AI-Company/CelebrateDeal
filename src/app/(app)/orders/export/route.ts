@@ -11,9 +11,11 @@ import {
   exportCreatedAtWhere,
   exportNotFoundResponse,
   keysetBatches,
+  logPersonalDataExportDecryptFailures,
   logPersonalDataExportStreamFailure,
   parseExportDateRange,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
+  personalDataExportDecryptNote,
   tooManyRowsResponse,
   writePersonalDataExportAudit,
 } from "@/lib/personal-data-export";
@@ -26,7 +28,9 @@ const ORDER_EXPORT_BATCH_SIZE = 200;
  * WO-D1: the order list as CSV, with the same filters as `/orders` plus an
  * optional date range. Amounts are the stored order totals; buyer name and
  * e-mail come from the order's tenant-bound encrypted envelope (masked values
- * if it cannot be opened). No payment method, card or transaction details.
+ * if it cannot be opened; the file ends with a note counting those rows and
+ * the count is logged without personal data, A9-03). No payment method, card
+ * or transaction details.
  * Gate and limits: src/lib/personal-data-export.ts.
  */
 export async function GET(request: Request) {
@@ -78,7 +82,8 @@ export async function GET(request: Request) {
     },
   });
 
-  const batches = keysetBatches(
+  let undecryptable = 0;
+  const orderBatches = keysetBatches(
     (after, take) => db.commerceOrder.findMany({
       where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -109,7 +114,9 @@ export async function GET(request: Request) {
           buyerName = pii.buyer.name;
           buyerEmail = pii.buyer.email;
         } catch {
-          // Fail closed to the stored masks, as the order detail page does.
+          // Fail closed to the stored masks, as the order detail page does,
+          // and count the row so the file can say so (never the ciphertext).
+          undecryptable += 1;
         }
         const oversold = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
         return [
@@ -127,5 +134,15 @@ export async function GET(request: Request) {
     { batchSize: ORDER_EXPORT_BATCH_SIZE },
   );
 
-  return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("orders") });
+  async function* batches() {
+    yield* orderBatches;
+    // A closing line only when something fell back to masks; the data rows
+    // above keep the same columns either way.
+    if (undecryptable > 0) {
+      logPersonalDataExportDecryptFailures("orders", undecryptable);
+      yield [[personalDataExportDecryptNote(undecryptable)]];
+    }
+  }
+
+  return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches: batches(), onError: logPersonalDataExportStreamFailure("orders") });
 }

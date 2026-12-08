@@ -97,6 +97,10 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   approve_affiliate_payee_profile: "核准推廣夥伴收款資料",
   void_affiliate_commission: "作廢佣金",
   download_vendor_invoice_csv: "下載平台帳單明細",
+  download_electronic_invoices_csv: "下載電子發票紀錄",
+  download_registrations_csv: "下載報名名單",
+  download_customers_csv: "下載學員名單",
+  download_orders_csv: "下載訂單名單",
   import_stream_usage_reconciliation: "匯入影片用量對帳",
   resolve_stream_usage_reconciliation: "處理影片用量對帳",
   // 內容、直播與行銷

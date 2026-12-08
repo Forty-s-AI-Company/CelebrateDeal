@@ -222,7 +222,7 @@ describe("enforced enrolment cannot be bypassed", () => {
   it("a finance export route stops before reading buyer data for a held accountant", async () => {
     enforce("true");
     await memberSession("accountant", false);
-    await expect(exportElectronicInvoices()).rejects.toThrow(`redirect:${GATE}&next=%2Fbilling%2Felectronic-invoices%2Fexport`);
+    await expect(exportElectronicInvoices(new Request("https://app.example.test/billing/electronic-invoices/export"))).rejects.toThrow(`redirect:${GATE}&next=%2Fbilling%2Felectronic-invoices%2Fexport`);
   });
 
   it("requireMerchantApiActor answers 403 MFA_ENROLLMENT_REQUIRED", async () => {

@@ -29,6 +29,8 @@ import { markCurrentSessionMfaVerified } from "@/lib/auth";
 import { deactivateVendorMemberAction } from "@/app/actions/vendor-member-actions";
 import { GET as exportElectronicInvoices } from "@/app/(app)/billing/electronic-invoices/export/route";
 
+const exportRequest = () => new Request("https://app.example.test/billing/electronic-invoices/export");
+
 type Tenant = { vendorId: string; ownerId: string; memberId: string; memberEmail: string; userIds: string[] };
 const tenants: Tenant[] = [];
 
@@ -145,12 +147,12 @@ describe("high-risk step-up with real sessions (PostgreSQL)", () => {
     const tenant = await createTenant("export", { ownerHasFactor: true });
     await signIn(tenant, new Date(Date.now() - 20 * 60_000));
 
-    await expect(exportElectronicInvoices()).rejects.toThrow(
+    await expect(exportElectronicInvoices(exportRequest())).rejects.toThrow(
       "redirect:/mfa/verify?reason=step_up&next=%2Fbilling%2Felectronic-invoices",
     );
 
     await getDb().userSession.updateMany({ where: { userId: tenant.ownerId }, data: { mfaVerifiedAt: new Date() } });
-    const response = await exportElectronicInvoices();
+    const response = await exportElectronicInvoices(exportRequest());
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store, max-age=0");
   });
