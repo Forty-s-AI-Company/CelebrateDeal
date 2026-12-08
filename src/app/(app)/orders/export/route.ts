@@ -4,7 +4,7 @@ import { csvStreamResponse, csvTaipeiDateTime, plainTextExportResponse } from "@
 import { getDb } from "@/lib/db";
 import { buildOrderListWhere, ORDER_STATUS_LABELS, parseOrderListFilters } from "@/lib/order-list-filters";
 import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
-import { OVERSOLD_MERCHANT_PRESENTATION, oversoldOrderSelect, oversoldOrderView } from "@/lib/oversold-payment-state";
+import { oversoldMerchantPresentation, oversoldOrderSelect, oversoldOrderView } from "@/lib/oversold-payment-state";
 import {
   authorizePersonalDataExport,
   createdAtDescAfter,
@@ -118,7 +118,7 @@ export async function GET(request: Request) {
           order.items.map((item) => `${item.productName} × ${item.quantity}`).join("、"),
           order.totalAmountCents / 100,
           order.currency,
-          oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold.state].label : ORDER_STATUS_LABELS[order.status],
+          oversold ? oversoldMerchantPresentation(oversold.state, order.status).label : ORDER_STATUS_LABELS[order.status],
           buyerName,
           buyerEmail,
         ];

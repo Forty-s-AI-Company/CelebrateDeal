@@ -707,9 +707,26 @@ export async function reconcileCommerceOrderPaymentTransition(
 }
 
 const OVERSOLD_ORDER_STATUSES = new Set<CommerceOrderStatus>(["expired", "payment_failed"]);
+/** A8-04: an order that may carry an unfulfilled paid payment (oversold or cancelled before payment). */
+const UNFULFILLED_PAID_ORDER_STATUSES = new Set<CommerceOrderStatus>([...OVERSOLD_ORDER_STATUSES, "cancelled"]);
 
 function oversoldEventDedupKey(paymentTransactionId: string) {
   return `${COMMERCE_ORDER_OVERSOLD_EVENT_TYPE}:${paymentTransactionId}`;
+}
+
+/**
+ * A8-04: whether this payment's canonical order is cancelled, read in the
+ * caller's transaction and bound to the vendor. A legacy transaction without
+ * an order is never cancelled.
+ */
+export async function commerceOrderCancelledForPayment(
+  tx: CommerceOrdersTransaction,
+  input: { vendorId: string; paymentTransactionId: string },
+) {
+  assertOpaqueId(input.vendorId, "vendorId");
+  assertOpaqueId(input.paymentTransactionId, "paymentTransactionId");
+  const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
+  return order?.status === "cancelled";
 }
 
 /**
@@ -718,9 +735,10 @@ function oversoldEventDedupKey(paymentTransactionId: string) {
  * never the order status, amounts, entitlements, shipping or services. One
  * event per payment (the dedup key is the server's transaction id), so every
  * replay of any source converges. A legacy transaction without an order
- * returns null; an order in any state other than expired or payment_failed
- * rolls the payment back (for example a cancelled order keeps the existing
- * failure path).
+ * returns null. A sold-out payment (`insufficient`/`inactive`) needs an
+ * expired or payment_failed order; A8-04: a payment for a cancelled order
+ * (`order_cancelled`) needs a cancelled one. Any other pairing rolls the
+ * payment back.
  */
 export async function recordCommerceOrderOversoldPayment(
   tx: CommerceOrdersTransaction,
@@ -738,7 +756,10 @@ export async function recordCommerceOrderOversoldPayment(
   assertNonNegativeAmount(input.paidAmountCents, "paidAmountCents");
   const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
   if (!order) return null;
-  if (!OVERSOLD_ORDER_STATUSES.has(order.status)) {
+  const statusMatchesCause = input.cause === "order_cancelled"
+    ? order.status === "cancelled"
+    : OVERSOLD_ORDER_STATUSES.has(order.status);
+  if (!statusMatchesCause) {
     throw new CommerceOrderValidationError("Order cannot record an oversold payment.");
   }
   const dedupKey = oversoldEventDedupKey(input.paymentTransactionId);
@@ -988,7 +1009,8 @@ export async function reconcileCommerceOrderRefundForPayment(
   // paid amount to refund against (CommerceOrderRefund stays empty and the
   // order unchanged). Only an order that carries this payment's oversold
   // event takes this branch; any other unpaid order still refuses a refund.
-  if (OVERSOLD_ORDER_STATUSES.has(order.status)
+  // A8-04: a cancelled order paid afterwards carries the same event.
+  if (UNFULFILLED_PAID_ORDER_STATUSES.has(order.status)
     && await eventExists(tx, input.vendorId, order.id, oversoldEventDedupKey(input.paymentTransactionId))) {
     await recordCommerceOrderOversoldRefund(tx, { ...input, order });
     return null;

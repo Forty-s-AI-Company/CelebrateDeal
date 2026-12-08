@@ -459,7 +459,7 @@
 
 - **先記帳**：交易照常變 `paid`，金額只取自伺服器的 `PaymentTransaction`；
 - 交易 metadata `paymentOversold`（原因、對帳事件 id、保留釋放原因、售完原因、付款事件 id、時間；無個資）；
-- 訂單事件 `payment.oversold`（dedupKey `payment.oversold:<交易 id>`），**訂單狀態、金額、權限、出貨、服務都不動**，維持 `expired`／`payment_failed`；訂單是其他狀態（例如 `cancelled`）時整筆回滾，沿用既有失敗路徑；
+- 訂單事件 `payment.oversold`（dedupKey `payment.oversold:<交易 id>`），**訂單狀態、金額、權限、出貨、服務都不動**，維持 `expired`／`payment_failed`（A8-04：已取消的訂單維持 `cancelled`，見下方〈已取消訂單收到付款〉）；訂單是其他狀態時整筆回滾，沿用既有失敗路徑；
 - 一筆 `needs_manual_reconciliation` 的 `WebhookEvent`（`eventId = manual:oversold:<交易 id>`，`payload.reconciliation.reason = oversold_after_expiry`、`matchedTransaction` 為交易 id）＝待退款工作，出現在 A8 待人工對帳清單；
 - AuditLog `payment_oversold_recorded`。
 
@@ -478,7 +478,21 @@
 - **手續費政策（2026-12-05 主對話代擁有者決定，審查 M-1）**：售完不是成立的銷售，商家不負擔任何費用。售完的退款把剩餘金額與剩餘的金流費、平台費全數退回商家（金流手續費由平台吸收）；A8 詳細頁與 A6 退款搜尋頁（有開啟中售完工作的交易）的退款表單都預填這三個值，由伺服器的交易紀錄減去已處理退款計算、不為負，送出後仍由退款動作驗證。月結（`calculateSettlement`）對這筆的金流費與平台費淨額因此為 0。限制：若財務是在金流後台退款並以「已在金流後台全額退款」結案，本系統沒有退款紀錄，這筆的費用仍會留在月結，需要另外調整。
 - **直播成效**（`/lives/<id>/analytics`）：已付款訂單數、直播／回放付費訂單與營收、聯盟來源的成交訂單與貢獻金額，都只算交易 `paid` **且**訂單 `paid`／`partially_refunded`；售完的付款歸在「未成交」。首頁總覽（以訂單 `paid` 計）、限時促購成交（已要求訂單 `paid`）、漏斗頁成交（訂單須有 `paidAt`）、客戶 CRM 與直播購買播報都以訂單狀態計，本來就不含售完。
 
-限制（主對話決定，見 work-queue）：月結鎖定前不檢查未處理的售完事件；提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；`Product.inventory` 沒有資料庫非負限制；直播限時名額與晚到付款的關係未涵蓋。
+限制（主對話決定，見 work-queue）：月結鎖定前不檢查未處理的售完事件；提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；直播限時名額與晚到付款的關係未涵蓋。
+
+### 已取消訂單收到付款（A8-04）
+
+訂單已是 `cancelled` 時才到的已驗證付款，以前在訂單轉換丟「Cancelled orders cannot be paid」，整筆回滾、付款通知一直失敗重試（錢已被金流收走）。A8-04 起比照「付款後商品已售完」記帳，售完原因為 `order_cancelled`：
+
+- 判斷在庫存步驟之前（`applyCancelledOrderPaidInventory`，以 `vendorId`＋`primaryPaymentTransactionId` 讀訂單）：訂單是 `cancelled` 就**不重扣庫存**；保留若還持有庫存（`reserved`／`committed`），在同一交易釋放回可售（`releaseReason = order_cancelled`，之後不能被結帳恢復重新取得）；已釋放的保留不動。
+- 其餘與售完相同：交易 `paid`（金額取伺服器紀錄）、`paymentOversold` marker（`cause: order_cancelled`）、`payment.oversold` 訂單事件（訂單維持 `cancelled`）、一筆 `manual:oversold:<交易 id>` 待退款工作（`payload.reconciliation.cause = order_cancelled`）、AuditLog、所有「交易 paid」的下游都跳過、提交後告警一次（訊息 `Paid checkout for a cancelled order`、`status=order_cancelled`、fingerprint `payment-paid-order-cancelled`）。付款事件本身標 `processed`，回呼回 200，不再重試；重送與重複事件只確保工作存在。
+- 退款：`reconcileCommerceOrderRefundForPayment` 對帶 `payment.oversold` 事件的 `cancelled` 訂單也走售完分支（記 `refund.oversold`、不寫 `CommerceOrderRefund`）；全額退款自動結案；手續費政策同售完（不是成立的銷售）。
+- 呈現：同一套售完狀態判斷（`oversold-payment-state.ts` 把 `cancelled` 納入），文字依訂單狀態切換——買家「已收款・訂單已取消」／「已退款（訂單已取消）」，商家「取消後收款待處理」／「取消後收款已退款」，時間軸「訂單已取消後才收到款項（待平台退款）」；A8 詳細頁標題「訂單取消後才收到款項」。商家 `status=oversold` 篩選與 A8／A6 的「超賣待退款」計數也包含這些訂單。
+- 目前系統沒有把訂單改成 `cancelled` 的功能（只有資料修正或日後的功能會產生），這是防禦性處理。`draft` 訂單收到付款仍維持既有失敗路徑。
+
+### 庫存不可為負（A8-04）
+
+`Product.inventory` 有資料庫限制 `Product_inventory_nonnegative_check`（`inventory >= 0`，欄位 NOT NULL）。所有扣庫存的寫入原本就帶 `inventory >= 數量` 條件，限制不會在正常流程觸發；若觸發（未來的寫入或觸發器），結帳與結帳恢復得到 `InventoryUnavailableError`（結帳回 409「售完」），晚到付款的重扣得到既有的 `inventory_conflict` 失敗（整筆回滾、重試），都不會把含資料列內容的資料庫錯誤往外傳。Migration 把既有負庫存改成 0 並逐筆寫 AuditLog（`product_inventory_negative_reset`，只有前後數值）。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 

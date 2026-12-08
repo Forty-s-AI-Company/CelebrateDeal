@@ -325,7 +325,20 @@ export function openOversoldReconciliationWhere() {
 export const PAYMENT_OVERSOLD_METADATA_KEY = "paymentOversold";
 
 export type PaymentOversoldReleaseReason = "expired" | "payment_failed" | "provider_checkout_failed" | "checkout_metadata_failed";
-export type PaymentOversoldCause = "insufficient" | "inactive";
+/**
+ * Why a verified paid payment is not fulfilled: its stock is gone
+ * (`insufficient`), its product was deactivated (`inactive`), or (A8-04) its
+ * order was already cancelled (`order_cancelled`). All three take the same
+ * path: money recorded, order unchanged, one refund work item.
+ */
+export type PaymentOversoldCause = "insufficient" | "inactive" | "order_cancelled";
+
+const PAYMENT_OVERSOLD_CAUSES = new Set<PaymentOversoldCause>(["insufficient", "inactive", "order_cancelled"]);
+
+/** The cause a stored marker or work item carries; an unknown value reads as `insufficient` (the A7 default). */
+export function paymentOversoldCause(value: unknown): PaymentOversoldCause {
+  return PAYMENT_OVERSOLD_CAUSES.has(value as PaymentOversoldCause) ? value as PaymentOversoldCause : "insufficient";
+}
 
 export type PaymentOversoldMarker = {
   reason: typeof OVERSOLD_RECONCILIATION_REASON;

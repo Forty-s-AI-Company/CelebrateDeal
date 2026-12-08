@@ -38,7 +38,12 @@ import { deliveryIdForStatuses, scheduleImmediateEmailDispatch } from "@/lib/ema
 import { enqueuePaidPurchaseTracking } from "@/lib/tracking-purchase-outbox";
 import { runPaymentPaidAutomationAfterCommit } from "@/lib/payment-paid-automation";
 import { getDb } from "@/lib/db";
-import { applyPaymentInventoryTransition, isPaidInventoryUnavailable, type PaidInventoryUnavailable } from "@/lib/inventory-reservations";
+import {
+  applyCancelledOrderPaidInventory,
+  applyPaymentInventoryTransition,
+  isPaidInventoryUnavailable,
+  type PaidInventoryUnavailable,
+} from "@/lib/inventory-reservations";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
 import {
   MANUAL_RECONCILIATION_EVENT_TYPE,
@@ -46,6 +51,7 @@ import {
   OVERSOLD_RECONCILIATION_REASON,
   oversoldReconciliationEventId,
   PAYMENT_OVERSOLD_METADATA_KEY,
+  paymentOversoldCause,
   paymentOversoldMarker,
   type PaymentOversoldCause,
   type PaymentOversoldMarker,
@@ -1026,6 +1032,10 @@ function shouldClearTransientCheckoutKey(eventType: PaymentWebhookPayloadInput["
  *   conversion, invoice and `payment_paid` automation (`fulfilsPaidOrder`);
  * - after commit, one alert for the first recording only.
  * Any later paid event for a marked payment repeats none of this (step E).
+ * A8-04: a verified paid event for an order that was already cancelled takes
+ * exactly this path with cause `order_cancelled` (the order stays cancelled;
+ * stock it still held is released instead of being kept), so the provider is
+ * answered with success instead of a rollback that it would retry forever.
  */
 type OversoldRecording = {
   reconciliationEventId: string;
@@ -1086,11 +1096,20 @@ async function applyLifecycleStockChange(tx: Prisma.TransactionClient, input: {
   if (marker) {
     await withPaymentWebhookStage("INVENTORY", () => ensureOversoldReconciliationEvent(tx, {
       provider: payload.provider, vendorId: input.vendorId, transaction: input.transaction,
-      releaseReason: marker.releaseReason ?? null, cause: marker.cause === "inactive" ? "inactive" : "insufficient",
+      releaseReason: marker.releaseReason ?? null, cause: paymentOversoldCause(marker.cause),
     }));
     return null;
   }
-  const inventory = await withPaymentWebhookStage("INVENTORY", () => applyLifecycleInventory(tx, input.transaction, eventType, input.existingMetadata, input.occurredAt));
+  // A8-04: a paid event for an order that was already cancelled is recorded
+  // exactly like an oversold one (cause `order_cancelled`): the money is kept,
+  // the order stays cancelled, any stock it still held goes back on sale, and
+  // the refund work item opens. Without this the cancelled order made the
+  // whole payment roll back and the provider retry forever.
+  const cancelled = eventType === "paid"
+    ? await withPaymentWebhookStage("INVENTORY", () => applyCancelledOrderPaidInventory(tx, { transaction: input.transaction, now: input.occurredAt }))
+    : null;
+  const inventory = cancelled
+    ?? await withPaymentWebhookStage("INVENTORY", () => applyLifecycleInventory(tx, input.transaction, eventType, input.existingMetadata, input.occurredAt));
   if (eventType !== "paid" || !isPaidInventoryUnavailable(inventory)) return null;
   // Steps F-1..F-4: the money stays recorded (`paid`, amount from the server
   // transaction); the order is not paid, and the refund work, marker, order
@@ -1191,14 +1210,15 @@ async function recordOversoldPayment(
 
 /** Allowlisted, PII-free context only; finance opens the A8 event for the rest. */
 function alertOversoldPayment(provider: string, recording: OversoldRecording) {
+  const cancelledOrder = recording.cause === "order_cancelled";
   try {
-    captureOperationalError(new Error("Paid checkout oversold after reservation release"), {
+    captureOperationalError(new Error(cancelledOrder ? "Paid checkout for a cancelled order" : "Paid checkout oversold after reservation release"), {
       source: "payment_webhook",
       operation: OVERSOLD_RECONCILIATION_REASON,
       provider,
-      status: recording.releaseReason ?? "none",
+      status: cancelledOrder ? "order_cancelled" : recording.releaseReason ?? "none",
       webhookEventId: recording.reconciliationEventId,
-    }, { level: "error", fingerprint: ["payment-oversold-after-expiry", provider] });
+    }, { level: "error", fingerprint: [cancelledOrder ? "payment-paid-order-cancelled" : "payment-oversold-after-expiry", provider] });
   } catch {
     // The alert never changes the committed payment or the response.
   }

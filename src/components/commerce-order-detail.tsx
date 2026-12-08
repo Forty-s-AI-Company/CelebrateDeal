@@ -12,8 +12,8 @@ import type { CommerceOrderDetailRecord } from "@/lib/commerce-order-read-model"
 import type { CustomCheckoutAnswers, CustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { formatCurrency } from "@/lib/format";
 import {
-  OVERSOLD_MERCHANT_PRESENTATION,
-  OVERSOLD_ORDER_EVENT_LABELS,
+  oversoldMerchantPresentation,
+  oversoldOrderEventLabel,
   oversoldRefundText,
   type OversoldOrderView,
 } from "@/lib/oversold-payment-state";
@@ -262,7 +262,7 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
   oversold?: OversoldOrderView | null;
 }) {
   const isFulfillable = order.status === "paid" || order.status === "partially_refunded";
-  const oversoldPresentation = oversold ? OVERSOLD_MERCHANT_PRESENTATION[oversold.state] : null;
+  const oversoldPresentation = oversold ? oversoldMerchantPresentation(oversold.state, order.status) : null;
   // The platform refunds the payment of an oversold order, never the order itself.
   const refundedText = oversold
     ? oversoldRefundText(oversold, (cents) => formatCurrency(cents, order.currency))
@@ -338,7 +338,7 @@ export function CommerceOrderDetail({ order, pii, customCheckoutAnswersByItemId 
         <h2 className="text-base font-semibold text-slate-950">退款與事件歷史</h2>
         <p className="mt-2 text-sm text-slate-600">正式退款仍由具備權限的平台財務流程執行；本頁只顯示已完成、可追溯的結果。</p>
         <ul className="mt-4 divide-y divide-slate-100 text-sm">
-          {order.events.map((event) => <li key={event.id} className="flex flex-wrap justify-between gap-2 py-3"><span>{Object.hasOwn(OVERSOLD_ORDER_EVENT_LABELS, event.eventType) ? OVERSOLD_ORDER_EVENT_LABELS[event.eventType] : event.eventType}</span><time className="text-slate-500">{localDate(event.occurredAt)}</time></li>)}
+          {order.events.map((event) => <li key={event.id} className="flex flex-wrap justify-between gap-2 py-3"><span>{oversoldOrderEventLabel(event.eventType, order.status) ?? event.eventType}</span><time className="text-slate-500">{localDate(event.occurredAt)}</time></li>)}
           {order.events.length === 0 ? <li className="py-3 text-slate-500">尚無事件</li> : null}
         </ul>
       </Card>

@@ -379,3 +379,36 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 | loopback disposable（PG16，合成資料） | 2026-11-19 | 160014 | 合成 1 筆時第二個檔案如預期失敗；刪除後通過 | engineer-hard | 只證明查詢與 migration 行為，不代表 staging／production |
 | staging | 待執行 | 17.6（2026-10-19 查證的版本） | — | 主對話（唯讀） | 部署前補記 |
 | production | 待執行 | 未查證 | — | owner | 部署前由 owner 查詢並補記；須 15 以上 |
+
+## 9. 部署前檢查：商品庫存不可為負（`20261209100000`／`20261209100100`，A8-04）
+
+| Migration | 內容 | 鎖 |
+|---|---|---|
+| `20261209100000_product_inventory_nonnegative` | 依序：`ADD CONSTRAINT "Product_inventory_nonnegative_check" CHECK ("inventory" >= 0) NOT VALID`（不掃表）→ 每個負庫存商品寫一筆 AuditLog（`product_inventory_negative_reset`，`before`／`after` 只有庫存數值）→ `UPDATE "Product" SET "inventory" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "inventory" < 0`。 | `Product` ACCESS EXCLUSIVE，從 ALTER 持有到本檔 commit（UPDATE 只掃一次 `Product`；商品頁與結帳的讀寫在這段時間排隊）；`lock_timeout = 5s` |
+| `20261209100100_product_inventory_nonnegative_validate` | 只有 `VALIDATE CONSTRAINT`。上一檔已把負值改成 0，且之後的寫入都已被檢查，所以不會因資料失敗。 | SHARE UPDATE EXCLUSIVE，讀寫照常 |
+
+為什麼把負值改成 0 而不是保留：庫存數不是帳本，付款、訂單、退款與佣金各有自己的金額，不受影響；0 代表「售完」，是最保守的解讀（商家重新填庫存前不再賣）。保留負值反而會讓之後退款或逾期釋放的「加回庫存」（例如 -3 + 1 = -2）違反限制，整筆退款或釋放回滾，所以必須修正。
+
+**步驟**
+
+1. 用唯讀連線在目標資料庫查負庫存筆數（只回傳筆數與總量，不輸出 id 或租戶）：
+
+   ```sql
+   SELECT count(*) AS negative_products, coalesce(sum("inventory"), 0) AS total_negative_units
+     FROM "Product"
+    WHERE "inventory" < 0;
+   ```
+
+2. 把結果記在下方表格後部署。大於 0 時不需要事先處理：migration 會改成 0 並留 AuditLog；部署後可在受控環境內用 `SELECT "vendorId", "targetId", "before" FROM "AuditLog" WHERE "action" = 'product_inventory_negative_reset'`（不貼到外部）找出相關商家，請他們重新確認庫存。
+3. 部署時出現 `lock_timeout`（SQLSTATE 55P03）：有長交易持有 `Product` 的鎖，檔案已 rollback、沒有變更。等它結束後執行 `npx prisma migrate resolve --rolled-back <失敗的 migration 名稱>` 再部署（`DATABASE_URL` 與 `DIRECT_URL` 都指向目標庫）。
+4. 部署後確認：`SELECT conname, convalidated FROM pg_constraint WHERE conrelid = '"Product"'::regclass AND conname = 'Product_inventory_nonnegative_check';` 預期一列、`convalidated = true`。
+
+部署順序：程式不依賴這兩個 migration，先後皆可（新程式在限制不存在時行為相同）；回滾程式不需要回滾 migration。
+
+**查詢紀錄**
+
+| 環境 | 日期 | `negative_products` | 執行者 | 備註 |
+|---|---|---|---|---|
+| loopback disposable（PG17，合成資料） | 2026-12-08 | 合成 2 筆（-3、-1）於一律 rollback 的交易內改為 0、各一筆 AuditLog，VALIDATE 通過 | engineer-hard | `src/lib/product-inventory-guard.db.test.ts`；只證明 migration 行為 |
+| staging | 待執行 | — | 主對話（唯讀） | 部署前補記 |
+| production | 待執行 | — | owner | 部署前補記 |
