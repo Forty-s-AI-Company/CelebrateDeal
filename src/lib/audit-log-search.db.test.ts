@@ -228,17 +228,24 @@ describe("audit entries written by the search page (PostgreSQL)", () => {
 });
 
 describe("query plan", () => {
-  it("reads the [vendorId, createdAt] index for the main vendor query", async () => {
+  it("reads the [vendorId, createdAt, id] index in page order for the main vendor query (A8-05)", async () => {
     const db = getDb();
     // Make the planner's choice representative rather than a seq scan on a tiny table.
     await db.$executeRawUnsafe('ANALYZE "AuditLog"');
     // SET LOCAL inside one transaction so the setting and the EXPLAIN share a connection.
     const plan = await db.$transaction(async (tx) => {
       await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+      // A test-sized table makes a bitmap scan plus sort the cheapest plan; with
+      // those discouraged the planner shows whether an index can return the page
+      // in order. Large-table plans are in the A8-05 PR description.
+      await tx.$executeRawUnsafe("SET LOCAL enable_bitmapscan = off");
+      await tx.$executeRawUnsafe("SET LOCAL enable_sort = off");
+      await tx.$executeRawUnsafe("SET LOCAL enable_incremental_sort = off");
       return tx.$queryRawUnsafe<Array<{ "QUERY PLAN": string }>>(
-        // Same shape as a later page: scope, range and the (createdAt, id) cursor bound.
+        // Same shape as a later page: scope, range, the index-usable `<=` bound
+        // and the (createdAt, id) cursor bound.
         `EXPLAIN SELECT "id" FROM "AuditLog" WHERE "vendorId" = $1 AND "createdAt" >= $2 AND "createdAt" < $3
-           AND ("createdAt" < $4 OR ("createdAt" = $4 AND "id" < $5))
+           AND "createdAt" <= $4 AND ("createdAt" < $4 OR ("createdAt" = $4 AND "id" < $5))
          ORDER BY "createdAt" DESC, "id" DESC LIMIT 51`,
         vendorA.id,
         new Date("2026-11-30T16:00:00.000Z"),
@@ -247,6 +254,9 @@ describe("query plan", () => {
         "log_zzz",
       );
     });
-    expect(plan.map((line) => line["QUERY PLAN"]).join(" | ")).toContain("AuditLog_vendorId_createdAt_idx");
+    const text = plan.map((line) => line["QUERY PLAN"]).join(" | ");
+    expect(text).toContain("Backward using \"AuditLog_vendorId_createdAt_id_idx\"");
+    // The index returns rows in (createdAt, id) order, so no sort step.
+    expect(text).not.toMatch(/Sort/u);
   });
 });
