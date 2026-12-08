@@ -22,8 +22,16 @@ import { requireRecentMfa } from "@/lib/recent-mfa";
  */
 export const PERSONAL_DATA_EXPORT_MAX_ROWS = 10_000;
 export const PERSONAL_DATA_EXPORT_BATCH_SIZE = 500;
+/**
+ * The customer export scans registrations (several per learner) and streams
+ * one row per learner, so its hard limit counts registrations read, not
+ * learners written. A vendor above it is told to export per form.
+ */
+export const PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS = 500_000;
+/** The electronic invoice export used to be unbounded; this is its fixed limit. */
+export const PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS = 50_000;
 
-export type PersonalDataExportOperation = "registrations" | "customers" | "orders";
+export type PersonalDataExportOperation = "registrations" | "customers" | "orders" | "electronic_invoices";
 
 /** Thrown mid-stream when the source holds more rows than one file may. */
 export class PersonalDataExportLimitError extends Error {
@@ -46,6 +54,23 @@ export type PersonalDataExportAuthorization =
   | { ok: false; response: Response };
 
 /**
+ * The shared download limit (5 a minute per account; IP layer and account
+ * layer) as a ready refusal, or null when the download may go on. Also used by
+ * the electronic invoice export, whose role guard is the finance one.
+ */
+export async function personalDataExportRateLimitResponse(request: Request, userId: string) {
+  const { limit, windowMs } = ACCOUNT_RATE_LIMITS.personal_data_export;
+  const limited = await checkRateLimit(request, `personal-data-export:${userId}`, limit, windowMs)
+    ?? await checkAccountRateLimit("personal_data_export", userId);
+  if (!limited) return null;
+  const retryAfter = limited.headers.get("Retry-After");
+  const message = limited.status === 429
+    ? "匯出太頻繁了，請等一分鐘後再試。"
+    : "暫時無法匯出，請稍後再試。";
+  return plainTextExportResponse(limited.status, message, retryAfter ? { "Retry-After": retryAfter } : {});
+}
+
+/**
  * Same-site check, role guard, step-up and rate limit, in that order. A
  * cross-site request is refused before the session is read, so it neither
  * reads data nor writes an audit row. A user who has not verified recently is
@@ -59,16 +84,8 @@ export async function authorizePersonalDataExport(request: Request, listPath: st
   const { auth, vendor } = await requireVendorManagerContext(listPath);
   requireRecentMfa(auth, { nextPath: listPath });
 
-  const { limit, windowMs } = ACCOUNT_RATE_LIMITS.personal_data_export;
-  const limited = await checkRateLimit(request, `personal-data-export:${auth.user.id}`, limit, windowMs)
-    ?? await checkAccountRateLimit("personal_data_export", auth.user.id);
-  if (limited) {
-    const retryAfter = limited.headers.get("Retry-After");
-    const message = limited.status === 429
-      ? "匯出太頻繁了，請等一分鐘後再試。"
-      : "暫時無法匯出，請稍後再試。";
-    return { ok: false, response: plainTextExportResponse(limited.status, message, retryAfter ? { "Retry-After": retryAfter } : {}) };
-  }
+  const limited = await personalDataExportRateLimitResponse(request, auth.user.id);
+  if (limited) return { ok: false, response: limited };
 
   return {
     ok: true,
@@ -83,10 +100,10 @@ export function exportNotFoundResponse(message: string) {
 }
 
 /** More rows than one file may hold: refuse instead of silently truncating. */
-export function tooManyRowsResponse(narrowingHint: string) {
+export function tooManyRowsResponse(narrowingHint: string, maxRows = PERSONAL_DATA_EXPORT_MAX_ROWS) {
   return plainTextExportResponse(
     413,
-    `這次要匯出的資料超過 ${PERSONAL_DATA_EXPORT_MAX_ROWS.toLocaleString("en-US")} 筆，無法一次下載。${narrowingHint}`,
+    `這次要匯出的資料超過 ${maxRows.toLocaleString("en-US")} 筆，無法一次下載。${narrowingHint}`,
   );
 }
 
@@ -193,7 +210,7 @@ export async function* keysetBatches<T extends KeysetCursor, R>(
  */
 export async function writePersonalDataExportAudit(input: {
   actor: PersonalDataExportActor;
-  action: "download_registrations_csv" | "download_customers_csv" | "download_orders_csv";
+  action: "download_registrations_csv" | "download_customers_csv" | "download_orders_csv" | "download_electronic_invoices_csv";
   targetType: string;
   targetId?: string | null;
   rowCount: number;
@@ -223,4 +240,24 @@ export function logPersonalDataExportStreamFailure(operation: PersonalDataExport
       status: error instanceof PersonalDataExportLimitError ? "row_limit_exceeded" : "stream_failed",
     });
   };
+}
+
+/**
+ * The orders export falls back to the stored masks when a buyer envelope
+ * cannot be opened (wrong key or damaged data). The file says how many rows
+ * that affected; this records the same count for operators. Only the fixed
+ * labels and the count are sent: no order id, name, address or ciphertext.
+ */
+export function logPersonalDataExportDecryptFailures(operation: PersonalDataExportOperation, count: number) {
+  captureOperationalError(new Error("personal_data_export_decrypt_failed"), {
+    source: "personal_data_export",
+    operation,
+    status: "decrypt_failed",
+    undecryptableCount: count,
+  });
+}
+
+/** The closing line of a file that contains masked rows (no ciphertext, no ids). */
+export function personalDataExportDecryptNote(count: number) {
+  return `# 注意：有 ${count} 筆訂單的顧客姓名與 Email 無法解開，該列已改用遮罩值；請聯絡客服確認加密金鑰與資料。`;
 }

@@ -7,7 +7,9 @@ const runtime = vi.hoisted(() => ({
   vendorId: "",
   userId: "",
   mfaVerifiedAt: null as Date | null,
+  captureOperationalError: vi.fn(),
 }));
+vi.mock("@/lib/monitoring", () => ({ captureOperationalError: runtime.captureOperationalError }));
 vi.mock("@/lib/auth", () => ({
   requireVendorManagerContext: async () => ({
     auth: {
@@ -75,6 +77,7 @@ let b: Tenant;
 beforeEach(async () => {
   vi.stubEnv("CSRF_SECRET", SYNTHETIC_CSRF_SECRET);
   resetInMemoryRateLimitForTests();
+  runtime.captureOperationalError.mockClear();
   a = await tenant("甲方");
   b = await tenant("乙方");
   runtime.vendorId = a.vendorId;
@@ -159,11 +162,43 @@ describe("GET /orders/export", () => {
     expect(await auditRows()).toHaveLength(0);
   });
 
-  it("falls back to the stored masks when a buyer envelope cannot be opened", async () => {
+  it("falls back to the stored masks when a buyer envelope cannot be opened, and says how many rows (A9-03)", async () => {
     await db.commerceOrder.updateMany({ where: { vendorId: a.vendorId, orderNumber: "CD-A-2" }, data: { buyerEncryptedEnvelope: "not-a-valid-envelope" } });
     const csv = await (await request()).text();
     expect(csv).not.toContain("buyer-a2@example.test");
+    expect(csv).not.toContain("not-a-valid-envelope");
     expect(csv).toMatch(/"CD-A-2",.*"[^"]*\*[^"]*@example\.test"/u);
+    const lines = csv.trimEnd().split("\r\n");
+    // Data rows keep their columns; one closing line counts the masked rows.
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe('"# 注意：有 1 筆訂單的顧客姓名與 Email 無法解開，該列已改用遮罩值；請聯絡客服確認加密金鑰與資料。"');
+    expect(runtime.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [, logged] = runtime.captureOperationalError.mock.calls[0]!;
+    expect(logged).toEqual({ source: "personal_data_export", operation: "orders", status: "decrypt_failed", undecryptableCount: 1 });
+  });
+
+  it("adds no closing line and logs nothing when every envelope opens", async () => {
+    const csv = await (await request()).text();
+    expect(csv).not.toContain("# 注意");
+    expect(csv.trimEnd().split("\r\n")).toHaveLength(3);
+    expect(runtime.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("counts every unreadable row across batches and never writes ciphertext", async () => {
+    const template = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: a.vendorId, orderNumber: "CD-A-1" } });
+    await db.commerceOrder.createMany({
+      data: Array.from({ length: 450 }, (_, index) => ({
+        vendorId: a.vendorId, orderNumber: `BAD-${index}`, checkoutIdempotencyKey: `bad-${index}-${randomUUID()}`, checkoutIdentityHash: template.checkoutIdentityHash,
+        status: "pending_payment" as const, subtotalAmountCents: 100, totalAmountCents: 100, createdAt: new Date(Date.UTC(2026, 10, 1) + index * 1000),
+        buyerEncryptedEnvelope: "ciphertext-that-cannot-open", buyerMaskedName: "王*", buyerMaskedEmail: "b***@example.test",
+      })),
+    });
+    const csv = await (await request()).text();
+    expect(csv).not.toContain("ciphertext-that-cannot-open");
+    const lines = csv.trimEnd().split("\r\n");
+    expect(lines).toHaveLength(1 + 2 + 450 + 1);
+    expect(lines.at(-1)).toContain("有 450 筆訂單");
+    expect(runtime.captureOperationalError.mock.calls[0]![1]).toMatchObject({ undecryptableCount: 450 });
   });
 
   it("refuses with 413 above 10,000 orders instead of truncating", async () => {
