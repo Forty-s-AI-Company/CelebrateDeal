@@ -109,11 +109,18 @@ Prisma 會把失敗的 migration 記在 `_prisma_migrations`（`finished_at` 為
 staging 部署也都會被擋住**，直到把它標成已回滾。步驟與 `docs/production-database-runbook.md` §5.2、
 `docs/operations/prisma-migration-guards-runbook.md`、`docs/codex-goal/PRISMA_INVARIANTS.md` 各 migration 的回滾策略相同：
 
-1. 由主對話（staging 已授權）跑 `gh workflow run staging-migrate.yml --ref master -f mode=status`，從 log 取得失敗的
+1. 先確認失敗的那筆 run 已經結束（Actions 顯示 failed／cancelled，不是 in progress），而且沒有其他地方在跑
+   migrate：Prisma 分不出「正在執行」與「失敗」，兩者在 status 都列為 failed。
+   再由主對話（staging 已授權）跑 `gh workflow run staging-migrate.yml --ref master -f mode=status`，從 log 取得失敗的
    migration 名稱（`MIGRATION_FAILED <name>` 或 `Following migration have failed:` 下一行）與 SQLSTATE。
-2. 確認物件真的已回滾：一般 migration 在交易內，失敗時整個檔案回滾。含 `CREATE INDEX CONCURRENTLY` 的 migration 不會
-   回滾，要依 production runbook 步驟 3 檢查並清除殘留的 INVALID 索引（staging 需要時由主對話請 owner 處理，不在本 workflow）。
-   資料不符前提的失敗（例如 23514）要先依該 migration 的 runbook 段落修資料。
+2. 確認物件真的已回滾：一般 migration 在交易內，失敗時整個檔案回滾。資料不符前提的失敗（例如 23514）要先依該
+   migration 的 runbook 段落修資料。
+   **含 `CONCURRENTLY` 的 migration（例如 `CREATE INDEX CONCURRENTLY`）失敗一律交給 owner**：它不在交易內，會留下
+   INVALID 索引，之後 `IF NOT EXISTS` 會跳過它、Prisma 卻記為成功。必須先請 owner 用 SQL 以
+   `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;` 確認，並
+   `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 刪掉（production runbook §5.2 步驟 3），再由 owner 標記為已回滾。
+   **主對話不得自行 resolve**；腳本讀到 `migration.sql` 含 `CONCURRENTLY` 時會在連線前拒絕
+   （`STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER`）。
 3. 鎖逾時：等造成長交易的工作結束（不要強制終止別人的連線），選低流量時段。
 4. 由主對話執行（staging 已授權，不需要本機連線字串）：
 
@@ -121,8 +128,14 @@ staging 部署也都會被擋住**，直到把它標成已回滾。步驟與 `do
    gh workflow run staging-migrate.yml --ref master -f mode=resolve-rolled-back -f migration=<name> -f confirm=resolve-<name>
    ```
 
-   腳本只在名稱格式正確、存在於 master 的 `prisma/migrations`、`confirm` 相符，而且 status 確實把**這一支**列為失敗、
-   沒有其他 divergence 時，才執行 `prisma migrate resolve --rolled-back <name>`；成功印 `STAGING_MIGRATION_ROLLED_BACK <name>`。
+   腳本只在名稱格式正確、存在於 master 的 `prisma/migrations`、`migration.sql` 不含 `CONCURRENTLY`、`confirm` 相符，
+   而且 status 確實把**這一支**列為失敗、沒有其他 divergence 時，才執行 `prisma migrate resolve --rolled-back <name>`；
+   成功後再跑一次 status（同樣只印允許的摘要行，應看到這支回到「not yet applied」），最後印
+   `STAGING_MIGRATION_ROLLED_BACK <name>`。status 本身連線失敗時回 `STAGING_STATUS_FAILED`，不會 resolve。
+
+   `confirm` 只是防止選錯模式或打錯名稱，**不是授權**：它可以從名稱推出，任何有 repo write 權限的人都能觸發這個
+   workflow（`Preview – celebrate-deal-staging` 沒有 required reviewer），和 ledger remediation 相同
+   （`docs/operations/prisma-migration-guards-runbook.md` §7）。授權來自 repo 權限與受保護 master。
 5. 用 **Actions → Staging auto deploy → Run workflow** 重跑；`migrate` 會重新套用這支 migration 再部署。
 
 第 1～5 步之間不要合併 PR（見上方 concurrency 說明）。`staging-ledger-remediation.yml` 的 `resolve-rolled-back` 只處理

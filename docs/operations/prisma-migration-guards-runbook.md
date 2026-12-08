@@ -322,7 +322,7 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 - 步驟 2 的 `FIXES` PR 合併時，自動部署的 `migrate` 會因 migration 仍是 failed 而回 `STAGING_RESOLVE_REQUIRED`、不部署，這是預期的；staging 部署會停到步驟 5 完成。
 - 步驟 4 之後任何一次合併都會立刻重套這支 migration，等同提前執行步驟 5。所以**步驟 3 確認 `violations_after 0` 之前不要做步驟 4，整個修復期間（步驟 1～5）不要合併其他 PR**。
 - 這幾個 workflow 與自動部署共用 concurrency group：排隊中的 remediation run 可能被自動部署的 `migrate` 取消（run 顯示 cancelled），重新觸發即可。
-- 其他 migration 套用失敗（不是 `20261103090200`）時，改用 `staging-migrate.yml` 的 `mode=resolve-rolled-back`（`-f migration=<name> -f confirm=resolve-<name>`），步驟見 `docs/launch/staging-auto-deploy.md`「migration 套用失敗後」。
+- 其他 migration 套用失敗（不是 `20261103090200`）時，改用 `staging-migrate.yml` 的 `mode=resolve-rolled-back`（`-f migration=<name> -f confirm=resolve-<name>`），步驟見 `docs/launch/staging-auto-deploy.md`「migration 套用失敗後」。含 `CONCURRENTLY` 的 migration 例外：一律先請 owner 以 SQL 刪掉 INVALID 索引並由 owner 標記，主對話不得自行 resolve（腳本會拒絕）。
 
 **查詢紀錄**
 

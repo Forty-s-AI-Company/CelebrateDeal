@@ -22,8 +22,10 @@ name: Staging migrate
 # (STAGING_RESOLVE_REQUIRED). After checking the objects really rolled back
 # (docs/production-database-runbook.md section 5.2 steps 2-4),
 # "resolve-rolled-back" runs prisma migrate resolve --rolled-back for that one
-# migration: it must exist in prisma/migrations, status must list it as failed,
-# and confirm must be resolve-<migration>.
+# migration: it must exist in prisma/migrations without CONCURRENTLY (those
+# need the owner to drop the INVALID index first), status must list it as
+# failed, and confirm must be resolve-<migration>. confirm only prevents a
+# mistaken dispatch; it is not an authorisation.
 on:
   workflow_dispatch:
     inputs:

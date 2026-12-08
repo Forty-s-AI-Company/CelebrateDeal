@@ -71,8 +71,10 @@ gh repo edit Forty-s-AI-Company/CelebrateDeal --visibility public --accept-visib
    - 修不完 → 關閉該 PR（分支保留），放回待送清單並寫明原因，不要拖住整個窗口。
 5. 等所有已合併 commit 觸發的 `staging-auto-deploy` 跑完：`gh run list --status in_progress` 與 `--status queued` 都是空的。
 6. 本批有 migration 時：`staging-auto-deploy` 的 `migrate` job 會在部署前自動套用 pending migration（A8-01；用 `staging-migrate` 同一套腳本與 secret），套用成功才部署，不用再手動跑。只有 `migrate` job 失敗（`STAGING_HISTORY_DIVERGED`、`STAGING_RESOLVE_REQUIRED`、`PRISMA_ERROR P3018`、`STAGING_STATUS_FAILED`）或被取消時，新程式不會上 staging：
-   - 先跑 `gh workflow run staging-migrate.yml --ref master -f mode=status` 看狀態，依 `docs/launch/staging-auto-deploy.md` 的失敗表處理（staging 已授權）。
-   - **P3018（含鎖逾時 55P03、statement_timeout 57014）不能直接重跑**：Prisma 已把那支 migration 記為失敗，重跑只會得到 `STAGING_RESOLVE_REQUIRED`，之後每次合併的 staging 部署都會被擋。依該文件「migration 套用失敗後」確認物件已回滾（含 CONCURRENTLY 殘留索引；需要 SQL 時請 owner），再由主對話跑 `gh workflow run staging-migrate.yml --ref master -f mode=resolve-rolled-back -f migration=<name> -f confirm=resolve-<name>`。
+   - 先確認失敗的那筆 run 已經結束（不是 in progress）、沒有其他地方在跑 migrate，再跑 `gh workflow run staging-migrate.yml --ref master -f mode=status` 看狀態，依 `docs/launch/staging-auto-deploy.md` 的失敗表處理（staging 已授權）。
+   - **P3018（含鎖逾時 55P03、statement_timeout 57014）不能直接重跑**：Prisma 已把那支 migration 記為失敗，重跑只會得到 `STAGING_RESOLVE_REQUIRED`，之後每次合併的 staging 部署都會被擋。依該文件「migration 套用失敗後」確認物件已回滾，再由主對話跑 `gh workflow run staging-migrate.yml --ref master -f mode=resolve-rolled-back -f migration=<name> -f confirm=resolve-<name>`。
+   - **含 `CONCURRENTLY` 的 migration 失敗一律交給 owner**：先請 owner 用 SQL 確認並 `DROP INDEX CONCURRENTLY` 刪掉 INVALID 索引、再由 owner 標記已回滾；**主對話不得自行 resolve**（腳本也會回 `STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER` 拒絕）。
+   - `confirm` 只防誤操作，不是授權；不要把它當成 owner 已同意。
    - 再用 `gh workflow run staging-auto-deploy.yml --ref master` 重新部署，之後才做 staging 驗證。
    - 處理期間（以及任何多步驟 staging remediation 期間）**先暫停合併**：每次合併都會觸發自動 `migrate`，可能提前重套剛 resolve 的 migration，也會取消排隊中的手動 migrate／remediation run。
 

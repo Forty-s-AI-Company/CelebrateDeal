@@ -196,27 +196,42 @@ export function failedMigrations(text) {
     const failed = FAILED_HEADER.exec(lines[index]);
     if (failed) names.add(failed[1]);
     if (!/^Following migrations? have failed:$/u.test(lines[index])) continue;
+    // The list is consecutive names right under the header: skip blank lines
+    // before the first name, stop at the first blank or other line after it.
+    let collected = 0;
     for (let next = index + 1; next < lines.length; next += 1) {
       const name = lines[next].replace(/^[└├│─\s]+/u, "").replace(/\/$/u, "");
-      if (MIGRATION_NAME.test(name)) names.add(name);
-      else if (lines[next]) break;
+      if (MIGRATION_NAME.test(name)) {
+        names.add(name);
+        collected += 1;
+      } else if (lines[next] || collected > 0) break;
     }
   }
   return [...names];
 }
 
-function migrationDirectoryExists(name) {
-  return fs.existsSync(path.join(ROOT, "prisma", "migrations", name, "migration.sql"));
+/** This checkout's migration.sql for a validated name, or null when it does not exist. */
+function readMigrationSqlFromCheckout(name) {
+  const file = path.join(ROOT, "prisma", "migrations", name, "migration.sql");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
 }
+
+// CREATE INDEX CONCURRENTLY cannot run in a transaction, so a failed run leaves an
+// INVALID index that IF NOT EXISTS later skips and Prisma records as success.
+const CONCURRENTLY = /\bCONCURRENTLY\b/iu;
 
 /**
  * resolve-rolled-back takes the migration name and a confirmation from the
  * workflow inputs (MIGRATE_MIGRATION_NAME, MIGRATE_CONFIRM = resolve-<name>).
- * The name must be a migration of this checkout; checked before any connection.
+ * The name must be a migration of this checkout without CONCURRENTLY (that one
+ * needs the owner to drop the INVALID index first); checked before any connection.
+ * confirm only guards against a mistaken dispatch; it is not an authorisation.
  */
-export function resolveRequestFailure(name, confirm, exists = migrationDirectoryExists) {
+export function resolveRequestFailure(name, confirm, readMigrationSql = readMigrationSqlFromCheckout) {
   if (typeof name !== "string" || name.length > 200 || !MIGRATION_NAME.test(name)) return "STAGING_RESOLVE_MIGRATION_NAME_INVALID";
-  if (!exists(name)) return "STAGING_RESOLVE_MIGRATION_NOT_FOUND";
+  const sql = readMigrationSql(name);
+  if (typeof sql !== "string") return "STAGING_RESOLVE_MIGRATION_NOT_FOUND";
+  if (CONCURRENTLY.test(sql)) return "STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER";
   if (confirm !== `${RESOLVE_CONFIRM_PREFIX}${name}`) return "STAGING_RESOLVE_CONFIRM_MISMATCH";
   return null;
 }
@@ -234,18 +249,22 @@ function migrate(mode, runner, childEnv) {
 /**
  * Marks one failed migration as rolled back, only when `migrate status` names
  * exactly that migration as failed and the history has no other mismatch.
- * Whether the database objects really rolled back (CONCURRENTLY index
- * leftovers) is checked by a person first: docs/production-database-runbook.md
- * section 5.2, steps 2-4.
+ * The failed run must have finished (Prisma cannot tell running from failed)
+ * and the objects must really have rolled back: docs/production-database-runbook.md
+ * section 5.2, steps 2-4. On success, status runs again so the log shows the
+ * migration as pending (same allowlist).
  */
 function resolveRolledBack(name, status, runner, childEnv) {
   if (status.mismatched) return { code: 1, lines: [...status.lines, "STAGING_HISTORY_DIVERGED"] };
+  if (status.errored && status.failed.length === 0) return { code: status.code || 1, lines: [...status.lines, "STAGING_STATUS_FAILED"] };
   if (!status.failed.includes(name)) return { code: 1, lines: [...status.lines, "STAGING_RESOLVE_MIGRATION_NOT_FAILED"] };
   const resolve = runner(["migrate", "resolve", "--rolled-back", name], childEnv);
   if (resolve.error) return { code: 1, lines: ["PRISMA_SPAWN_FAILED"] };
   const code = resolve.status ?? 1;
   const lines = sanitizePrismaOutput(resolve.output);
-  return { code, lines: code === 0 ? [...lines, `STAGING_MIGRATION_ROLLED_BACK ${name}`] : [...lines, "STAGING_RESOLVE_FAILED"] };
+  if (code !== 0) return { code, lines: [...lines, "STAGING_RESOLVE_FAILED"] };
+  const after = migrate("status", runner, childEnv);
+  return { code: 0, lines: [...lines, ...after.lines, `STAGING_MIGRATION_ROLLED_BACK ${name}`] };
 }
 
 /**
@@ -254,11 +273,11 @@ function resolveRolledBack(name, status, runner, childEnv) {
  * failed, or status itself errored.
  * resolve-rolled-back: see resolveRolledBack.
  */
-export function run(mode, env = process.env, { runner = spawnPrisma, emit = console.log, migrationExists = migrationDirectoryExists } = {}) {
+export function run(mode, env = process.env, { runner = spawnPrisma, emit = console.log, readMigrationSql = readMigrationSqlFromCheckout } = {}) {
   if (!MODES.has(mode)) return { code: 2, lines: ["STAGING_MIGRATE_MODE_INVALID"] };
   const resolveName = env.MIGRATE_MIGRATION_NAME;
   if (mode === RESOLVE_MODE) {
-    const failure = resolveRequestFailure(resolveName, env.MIGRATE_CONFIRM, migrationExists);
+    const failure = resolveRequestFailure(resolveName, env.MIGRATE_CONFIRM, readMigrationSql);
     if (failure) return { code: 2, lines: [failure] };
   }
   const target = parseStagingDatabaseUrl(env.STAGING_DATABASE_URL);
