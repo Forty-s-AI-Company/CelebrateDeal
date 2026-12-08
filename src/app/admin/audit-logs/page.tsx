@@ -6,12 +6,18 @@ import {
   AUDIT_LOG_MAX_RANGE_DAYS,
   AUDIT_LOG_PAGE_SIZE,
   AUDIT_LOG_PLATFORM_SCOPE,
+  AUDIT_LOG_VENDOR_PAGE_SIZE,
+  AUDIT_LOG_VENDOR_PAGE_PARAM,
+  AUDIT_LOG_VENDOR_QUERY_PARAM,
   AUDIT_LOGS_PATH,
   auditLogReturnPath,
   auditLogSearchHref,
   getAuditLogDetail,
+  getAuditLogVendorName,
+  isAuditLogVendorBrowse,
   listAuditLogVendorOptions,
   parseAuditLogSearchParams,
+  parseAuditLogVendorBrowse,
   recordAuditLogDetailView,
   recordAuditLogSearch,
   searchAuditLogs,
@@ -19,6 +25,7 @@ import {
   type AuditLogFilterError,
   type AuditLogFilters,
   type AuditLogListRow,
+  type AuditLogVendorBrowse,
 } from "@/lib/audit-log-search";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
@@ -47,12 +54,66 @@ function vendorValue(filters: AuditLogFilters) {
   return filters.vendor.kind === "platform" ? AUDIT_LOG_PLATFORM_SCOPE : filters.vendor.vendorId;
 }
 
-function SearchForm({ filters, vendors }: { filters: AuditLogFilters; vendors: { id: string; name: string }[] }) {
+type VendorPicker = {
+  vendors: { id: string; name: string }[];
+  page: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+  /** Name of the vendor already chosen when it is not on this picker page. */
+  selectedName: string | null;
+};
+
+function vendorBrowseHref(filters: AuditLogFilters, browse: AuditLogVendorBrowse, page: number) {
+  const params = new URLSearchParams();
+  params.set("from", filters.from);
+  params.set("to", filters.to);
+  if (filters.action) params.set("action", filters.action);
+  // Always present (even empty) so the URL stays a "browse the picker" request.
+  params.set(AUDIT_LOG_VENDOR_QUERY_PARAM, browse.query);
+  if (page > 1) params.set(AUDIT_LOG_VENDOR_PAGE_PARAM, String(page));
+  return `${AUDIT_LOGS_PATH}?${params.toString()}`;
+}
+
+/** Finds a vendor by name, slug or id before choosing it; a separate GET form so it never runs an audit search. */
+function VendorFinder({ filters, browse, picker }: { filters: AuditLogFilters; browse: AuditLogVendorBrowse; picker: VendorPicker }) {
+  return (
+    <div className="grid gap-2 rounded-lg border border-border bg-white p-5">
+      <form method="get" action={AUDIT_LOGS_PATH} role="search" aria-label="搜尋商家" className="flex flex-wrap items-end gap-3">
+        <input type="hidden" name="from" value={filters.from} />
+        <input type="hidden" name="to" value={filters.to} />
+        {filters.action ? <input type="hidden" name="action" value={filters.action} /> : null}
+        <div className="grid min-w-60 flex-1 gap-1">
+          <label htmlFor="audit-vendor-search" className="text-sm font-semibold text-slate-800">搜尋商家（名稱、網址代稱或商家 ID）</label>
+          <input id="audit-vendor-search" name={AUDIT_LOG_VENDOR_QUERY_PARAM} type="search" defaultValue={browse.query} maxLength={100} autoComplete="off" className={FIELD} />
+        </div>
+        <button type="submit" className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-border px-5 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700">
+          <Search size={16} aria-hidden="true" />
+          搜尋商家
+        </button>
+      </form>
+      <p role="status" className="text-sm text-slate-700">
+        {browse.query ? `「${browse.query}」` : "全部商家"}第 {picker.page} 頁，列出 {picker.vendors.length} 家（每頁 {AUDIT_LOG_VENDOR_PAGE_SIZE} 家，依名稱排序）。
+        {picker.hasNext ? "還有更多商家，請縮小搜尋或翻到下一頁。" : "已列出全部符合的商家。"}
+      </p>
+      {picker.hasPrev || picker.hasNext ? (
+        <nav aria-label="商家清單分頁" className="flex flex-wrap gap-2">
+          {picker.hasPrev ? <Link href={vendorBrowseHref(filters, browse, picker.page - 1)} prefetch={false} className={LINK_BUTTON}>上一頁商家</Link> : null}
+          {picker.hasNext ? <Link href={vendorBrowseHref(filters, browse, picker.page + 1)} prefetch={false} className={LINK_BUTTON}>下一頁商家</Link> : null}
+        </nav>
+      ) : null}
+    </div>
+  );
+}
+
+function SearchForm({ filters, picker, browse }: { filters: AuditLogFilters; picker: VendorPicker; browse: AuditLogVendorBrowse }) {
   const selectedVendor = vendorValue(filters);
+  const vendors = picker.vendors;
   const actionOptions = auditActionOptions();
   const unlistedAction = filters.action && !Object.hasOwn(AUDIT_ACTION_LABELS, filters.action) ? filters.action : null;
   return (
     <form method="get" action={AUDIT_LOGS_PATH} role="search" aria-label="查詢稽核紀錄" className="grid gap-4 rounded-lg border border-border bg-white p-5">
+      {browse.query ? <input type="hidden" name={AUDIT_LOG_VENDOR_QUERY_PARAM} value={browse.query} /> : null}
+      {browse.page > 1 ? <input type="hidden" name={AUDIT_LOG_VENDOR_PAGE_PARAM} value={browse.page} /> : null}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <div className="grid gap-1 lg:col-span-1">
           <label htmlFor="audit-search-vendor" className="text-sm font-semibold text-slate-800">商家（必填）</label>
@@ -60,7 +121,7 @@ function SearchForm({ filters, vendors }: { filters: AuditLogFilters; vendors: {
             <option value="">請選擇商家</option>
             <option value={AUDIT_LOG_PLATFORM_SCOPE}>平台層級紀錄（不屬於任何商家，含已刪除商家）</option>
             {filters.vendor?.kind === "vendor" && !vendors.some((vendor) => vendor.id === selectedVendor) ? (
-              <option value={selectedVendor}>商家 ID：{selectedVendor}</option>
+              <option value={selectedVendor}>{picker.selectedName ?? `商家 ID：${selectedVendor}`}</option>
             ) : null}
             {vendors.map((vendor) => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}
           </select>
@@ -197,17 +258,23 @@ export default async function AdminAuditLogsPage({ searchParams }: { searchParam
   // Parsing is pure (no database): it only lets the MFA step-up return to the same search.
   const raw = await searchParams;
   const { filters, errors } = parseAuditLogSearchParams(raw);
-  const pristine = !raw || Object.keys(raw).length === 0;
+  // Only browsing the vendor picker (no vendor chosen): show the form, read no audit rows.
+  const browsingVendors = isAuditLogVendorBrowse(raw);
+  const pristine = !raw || Object.keys(raw).length === 0 || browsingVendors;
   requireRecentMfa({ user, session }, { nextPath: auditLogReturnPath(filters, !pristine) });
 
   const db = getDb();
   // Sequential reads: the staging Transaction Pooler runs a single connection.
-  const vendors = await listAuditLogVendorOptions(db);
+  const browse = parseAuditLogVendorBrowse(raw);
+  const vendorList = await listAuditLogVendorOptions(db, browse);
+  const chosen = filters.vendor?.kind === "vendor" ? filters.vendor.vendorId : null;
+  const selectedName = chosen && !vendorList.vendors.some((vendor) => vendor.id === chosen) ? await getAuditLogVendorName(db, chosen) : null;
+  const picker = { ...vendorList, selectedName };
 
   let result: Awaited<ReturnType<typeof searchAuditLogs>> | null = null;
   let detail: AuditLogDetail | null = null;
   let detailMissing = false;
-  if (errors.length === 0) {
+  if (errors.length === 0 && !browsingVendors) {
     result = await searchAuditLogs(db, filters);
     await recordAuditLogSearch({ userId: user.id }, filters, result.rows.length);
     if (filters.detailId) {
@@ -227,7 +294,8 @@ export default async function AdminAuditLogsPage({ searchParams }: { searchParam
         description="處理客訴或查核時，依商家與時間查詢誰在什麼時候做了什麼操作。列表只顯示遮罩後的 IP；展開單筆才會看到完整 IP 與變更前後的允許欄位。"
       />
       <div className="grid gap-5">
-        <SearchForm filters={filters} vendors={vendors} />
+        <VendorFinder filters={filters} browse={browse} picker={picker} />
+        <SearchForm filters={filters} picker={picker} browse={browse} />
 
         {visibleErrors.length > 0 ? (
           <div role="alert" className="rounded-md bg-red-50 px-4 py-3 text-sm text-red-800">

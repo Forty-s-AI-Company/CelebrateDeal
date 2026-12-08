@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { getDb } from "@/lib/db";
 import {
@@ -12,8 +12,6 @@ import {
 
 // WO-D2 單場報表「來源成效」，跑在可拋棄的 PostgreSQL：商家、報名表、直播、報名、推廣點擊、
 // 出席、付款交易與訂單都是真的資料列（合成資料）。不呼叫任何外部服務。
-
-vi.setConfig({ testTimeout: 30_000 });
 
 const db = getDb();
 const vendorIds: string[] = [];

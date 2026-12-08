@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   recordSearch: vi.fn(),
   recordDetail: vi.fn(),
   vendors: vi.fn(),
+  vendorName: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -24,6 +25,7 @@ vi.mock("@/lib/audit-log-search", async (importOriginal) => ({
   recordAuditLogSearch: mocks.recordSearch,
   recordAuditLogDetailView: mocks.recordDetail,
   listAuditLogVendorOptions: mocks.vendors,
+  getAuditLogVendorName: mocks.vendorName,
 }));
 
 import AdminAuditLogsPage from "./page";
@@ -54,7 +56,8 @@ beforeEach(() => {
   mocks.detail.mockReset().mockResolvedValue(null);
   mocks.recordSearch.mockReset().mockResolvedValue(undefined);
   mocks.recordDetail.mockReset().mockResolvedValue(undefined);
-  mocks.vendors.mockReset().mockResolvedValue([{ id: "vendor_a", name: "Synthetic Vendor A" }]);
+  mocks.vendors.mockReset().mockResolvedValue({ vendors: [{ id: "vendor_a", name: "Synthetic Vendor A" }], page: 1, hasPrev: false, hasNext: false });
+  mocks.vendorName.mockReset().mockResolvedValue(null);
 });
 
 describe("/admin/audit-logs guard", () => {
@@ -178,5 +181,40 @@ describe("/admin/audit-logs detail", () => {
     const text = html.replace(/<[^>]+>/gu, " ").replace(row.action, "");
     expect(text).not.toMatch(/CTA|Stream|Webinar|Funnel|Studio|Pixel|onboarding|stepper|Step \d/iu);
     expect(html).not.toMatch(/text-slate-(?:[1-5]00|400)\b/u);
+  });
+});
+
+describe("/admin/audit-logs vendor picker (A9-04)", () => {
+  it("passes the vendor search and page to the list and never reads audit rows while browsing", async () => {
+    mocks.vendors.mockResolvedValue({ vendors: [{ id: "vendor_b", name: "Beta Shop" }], page: 2, hasPrev: true, hasNext: true });
+    const html = await render({ vendorQ: "beta", vendorPage: "2", from: "2026-12-01", to: "2026-12-05" });
+    expect(mocks.vendors).toHaveBeenCalledWith({ synthetic: true }, { query: "beta", page: 2 });
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.recordSearch).not.toHaveBeenCalled();
+    expect(html).not.toContain('role="alert"');
+    expect(html).toContain("Beta Shop");
+    expect(html).toContain("第 2 頁");
+    expect(html).toContain("還有更多商家");
+    expect(html).toContain("上一頁商家");
+    expect(html).toContain("下一頁商家");
+    expect(html).toContain("vendorPage=3");
+  });
+
+  it("says when every matching vendor is listed and offers no paging for a single page", async () => {
+    const html = await render();
+    expect(html).toContain("已列出全部符合的商家");
+    expect(html).not.toContain("下一頁商家");
+  });
+
+  it("keeps the chosen vendor selectable by name when it is not on the picker page", async () => {
+    mocks.vendorName.mockResolvedValue("Gamma Studio");
+    const html = await render({ vendor: "vendor_g", vendorQ: "alpha" });
+    expect(mocks.vendorName).toHaveBeenCalledWith({ synthetic: true }, "vendor_g");
+    expect(html).toContain("Gamma Studio");
+    expect(mocks.search).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the vendor id when the chosen vendor no longer exists", async () => {
+    expect(await render({ vendor: "vendor_gone" })).toContain("商家 ID：vendor_gone");
   });
 });
