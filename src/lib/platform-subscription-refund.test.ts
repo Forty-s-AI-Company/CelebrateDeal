@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
-import { applyPlatformSubscriptionRefundProjection } from "./platform-subscription-refund";
+import { applyPlatformSubscriptionRefundProjection, assertPlatformSubscriptionRefundProjectable } from "./platform-subscription-refund";
 const payment = { id: "synthetic-payment", vendorId: "synthetic-vendor", paymentMode: "platform", status: "refunded", grossAmountCents: 100, refundedAmountCents: 100,
  metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: "subscription-A", billingPlanId: "plan-A" } };
 function db(otherActive = false) {
@@ -26,6 +26,30 @@ describe("native subscription full refund projection", () => {
  });
  it("partial refund cannot revoke subscription", async () => {
   const { mocks, client } = db(); expect(await applyPlatformSubscriptionRefundProjection(client, { ...payment, status: "partially_refunded", refundedAmountCents: 50 }, new Date())).toBeNull();
+  expect(mocks.vendorSubscription.findFirst).not.toHaveBeenCalled();
+ });
+});
+describe("platform subscription refund pre-provider check (A8-03 review m-4)", () => {
+ const paid = { ...payment, status: "paid", refundedAmountCents: 0 };
+ it("passes a full refund whose subscription and processed refunds will match, without writing anything", async () => {
+  const { mocks, client } = db(); mocks.refundRecord.aggregate.mockResolvedValue({ _sum: { refundAmountCents: null } });
+  await expect(assertPlatformSubscriptionRefundProjectable(client, paid, 100)).resolves.toBeUndefined();
+  expect(mocks.vendorSubscription.findFirst).toHaveBeenCalledWith({ where: { id: "subscription-A", vendorId: payment.vendorId, planId: "plan-A" } });
+  expect(mocks.refundRecord.aggregate).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: payment.vendorId, paymentTransactionId: payment.id, status: "processed" } }));
+  expect(mocks.vendorSubscription.update).not.toHaveBeenCalled(); expect(mocks.vendorUsageLimit.upsert).not.toHaveBeenCalled();
+ });
+ it("refuses a full refund whose subscription is missing", async () => {
+  const { mocks, client } = db(); mocks.vendorSubscription.findFirst.mockReset().mockResolvedValue(null); mocks.refundRecord.aggregate.mockResolvedValue({ _sum: { refundAmountCents: null } });
+  await expect(assertPlatformSubscriptionRefundProjectable(client, paid, 100)).rejects.toThrow("可信付款");
+ });
+ it("skips a partial refund, which never runs the projection", async () => {
+  const { mocks, client } = db();
+  await expect(assertPlatformSubscriptionRefundProjectable(client, paid, 50)).resolves.toBeUndefined();
+  expect(mocks.vendorSubscription.findFirst).not.toHaveBeenCalled(); expect(mocks.refundRecord.aggregate).not.toHaveBeenCalled();
+ });
+ it("skips a payment that is not a platform subscription checkout", async () => {
+  const { mocks, client } = db();
+  await expect(assertPlatformSubscriptionRefundProjectable(client, { ...paid, paymentMode: "vendor", metadata: {} }, 100)).resolves.toBeUndefined();
   expect(mocks.vendorSubscription.findFirst).not.toHaveBeenCalled();
  });
 });

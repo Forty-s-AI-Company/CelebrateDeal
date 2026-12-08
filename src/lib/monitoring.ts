@@ -43,6 +43,9 @@ const SAFE_CONTEXT_KEYS = new Set([
   "providerResCode",
   "providerPaymentType",
   "webhookEventId",
+  // A8-03: server-generated RefundRecord id (cuid), so an unbooked PayUni
+  // refund stays traceable even when its reconciliation event was not written.
+  "refundRecordId",
 ]);
 const SAFE_CONTEXT_VALUE = /^[A-Za-z0-9_.:@+-]{1,80}$/;
 

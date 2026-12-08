@@ -9,6 +9,12 @@ name: Staging auto deploy
 #   preflight   BLOCKED when VERCEL_STAGING_DEPLOY_TOKEN is missing. Otherwise outputs master's
 #               tip at this moment (proved on protected master); every later job uses that sha.
 #   create-ref  refs/heads/staging-deploy/<sha8> at that exact commit (contents: write).
+#   migrate     Applies pending forward migrations of that exact commit to the fixed staging
+#               database with the same script, guard tests, environment and secret as the manual
+#               staging-migrate.yml (scripts/staging-migrate.mjs deploy). Up to date: Prisma
+#               reports nothing to apply. Divergence, a failed migration (P3009) or any apply
+#               error fails this job, and deploy (which needs it) never runs. A failed apply
+#               stays failed until staging-migrate.yml mode=resolve-rolled-back.
 #   deploy      Skips when master already moved on (e.g. "Re-run failed jobs" of an old run).
 #               POST /v13/deployments for project celebrate-deal-staging with gitSource ref
 #               staging-deploy/<sha8>: always a Preview, never production. Waits for READY,
@@ -19,8 +25,12 @@ name: Staging auto deploy
 #
 # The token lives only in the dedicated `staging-auto-deploy` environment (branch policy: master).
 #
-# Migrations: the staging build command (vercel.staging.json) applies pending forward migrations
-# to the staging database before it builds, so the alias only moves after they ran.
+# Migrations: deployments created by this workflow did not apply them at build time (staging fell
+# 10 migrations behind, 2026-12-05..08), so the migrate job applies them before deploy instead of
+# relying on vercel.staging.json's buildCommand. Repository convention (PRISMA_INVARIANTS.md) is
+# migration before code and backward compatible, so the current alias keeps working against the
+# migrated schema until it moves; nothing here enforces that, and if deploy fails the old code
+# keeps running on the new schema until a later deploy succeeds.
 on:
   push:
     branches:
@@ -96,8 +106,55 @@ jobs:
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
         run: node scripts/staging-auto-deploy.mjs create-ref
 
-  deploy:
+  migrate:
     needs: [preflight, create-ref]
+    # preflight already requires protected master; checked again here because this job holds the DB secret.
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    # Same as staging-migrate.yml: above two 15-minute Prisma calls plus setup.
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    # Same environment, secret and concurrency group as staging-migrate.yml: one staging
+    # migration job at a time across every workflow that writes the staging schema. GitHub keeps
+    # one pending job per group, so this job cancels a manual migrate/remediation still waiting
+    # (and vice versa); the group does not keep a multi-step remediation from being interleaved.
+    environment:
+      name: Preview – celebrate-deal-staging
+      deployment: false
+    concurrency:
+      group: fixed-staging-migration-apply
+      cancel-in-progress: false
+    steps:
+      - name: Checkout the exact master commit being deployed
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked tooling without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Preload Prisma schema engine before staging credentials
+        run: node node_modules/@prisma/engines/scripts/postinstall.js
+
+      - name: Verify migrate guard contract
+        run: node --test scripts/staging-migrate.test.mjs
+
+      # Prints only fixed codes and allowlisted Prisma summary lines, never the URL.
+      - name: Apply pending migrations on the fixed staging project
+        env:
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+        run: node scripts/staging-migrate.mjs deploy
+
+  deploy:
+    needs: [preflight, create-ref, migrate]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

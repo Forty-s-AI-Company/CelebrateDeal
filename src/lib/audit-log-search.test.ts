@@ -201,6 +201,8 @@ describe("searchAuditLogs", () => {
     expect(firstCall(findMany).where.AND).toContainEqual({
       OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: "log_5" } }],
     });
+    // A8-05: an index-usable upper bound that starts the scan at the cursor.
+    expect(firstCall(findMany).where.AND).toContainEqual({ createdAt: { lte: cursor.createdAt } });
   });
 
   it("masks e-mail addresses in actor labels and target ids and shows unknown actions raw", async () => {
