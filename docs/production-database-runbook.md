@@ -123,6 +123,15 @@ Staging 由 `vercel.staging.json` 的 buildCommand 執行
 `DIRECT_URL="${STAGING_DATABASE_URL:?...}" ALLOW_REMOTE_MIGRATE_DEPLOY=1 MIGRATE_DEPLOY_WORKFLOW=vercel-staging-build npm run db:migrate:deploy`：
 `STAGING_DATABASE_URL` 未設定或為空時 build 直接失敗，不會退回 `DATABASE_URL`。
 `.github/workflows/staging-migrate.yml` 仍走 `scripts/staging-migrate.mjs` 自己的 staging 守門。
+實際上 `staging-auto-deploy.yml` 建立的部署沒有在 build 時套用 migration（2026-12-05～12-08 staging 落後 10 支），
+所以自動部署在 `deploy` 之前另有 `migrate` job：用與 `staging-migrate.yml` 相同的 environment、secret、
+守門測試與 `scripts/staging-migrate.mjs deploy`（同一個 concurrency group `fixed-staging-migration-apply`），
+套用成功才部署；divergence、P3009 或套用失敗時整個 run 失敗、不部署。手動 `staging-migrate.yml` 只在失敗時才需要。
+staging 套用失敗（P3018）後的恢復與下方 §5.2 相同，但第 5 步「標記為已回滾」在 staging 由主對話以
+`staging-migrate.yml -f mode=resolve-rolled-back -f migration=<name> -f confirm=resolve-<name>` 執行，不需要本機連線字串
+（細節見 `docs/launch/staging-auto-deploy.md`「migration 套用失敗後」）。含 `CONCURRENTLY` 的 migration 例外：
+第 3 步的 INVALID 索引一律由 owner 以 SQL 刪除並由 owner 標記，主對話不得自行 resolve（腳本會以
+`STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER` 拒絕）。
 
 ### 5.1 Production migrate workflow（F-064，D-41）
 
