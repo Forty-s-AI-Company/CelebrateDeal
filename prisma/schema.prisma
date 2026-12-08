@@ -257,6 +257,7 @@ model User {
   acceptedMemberInvitations    VendorMemberInvitation[] @relation("VendorMemberInvitationAcceptedBy")
   passwordResetTokens          PasswordResetToken[]
   emailChangeRequests          UserEmailChangeRequest[]
+  supportLoginEmailChanges     SupportLoginEmailChangeRequest[]
   mfaFactor                    UserMfaFactor?
   mfaEnrollmentEmailChallenges UserMfaEnrollmentEmailChallenge[]
   recoveryCodes                UserRecoveryCode[]
@@ -433,6 +434,12 @@ model UserEmailChangeRequest {
   /// neither (CHECK).
   initiatingSessionId        String?
   initiatingSessionCreatedAt DateTime?
+  /// How the requester proved they may move the account (A9-02):
+  /// "recent_mfa" (a recent MFA step-up) or "email_code" (a code e-mailed to
+  /// the current address, A9-b ②). NULL on rows stored before 20261210101000
+  /// or by code without that check: such a row is never confirmed, see
+  /// `confirmAccountEmailChange` (CHECK limits the values).
+  verifiedBy                 String?
   createdAt       DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -441,6 +448,39 @@ model UserEmailChangeRequest {
   @@index([expiresAt])
   @@index([previousEmail])
   @@index([userId, revertedAt])
+}
+
+/// A9-02: a login email change by platform support, waiting for a second
+/// platform admin (two-person rule, src/lib/account-login-email-support.ts).
+/// One admin stores it (reason and ticket / identity-check note required);
+/// a DIFFERENT platform admin approves it before `expiresAt`, which applies
+/// the change, or any platform admin cancels it. At most one open row per
+/// user, kept under the user's row lock and backed by the partial unique
+/// index "SupportLoginEmailChangeRequest_one_open_per_user" (in the migration
+/// only; Prisma cannot express it). The admin ids
+/// are references only (no FK); CHECKs in migration 20261210101100 keep
+/// approval and cancellation exclusive and the approver distinct.
+model SupportLoginEmailChangeRequest {
+  id               String    @id @default(cuid())
+  userId           String
+  /// The account's login email when the request was stored; approval requires it unchanged.
+  previousEmail    String
+  newEmail         String
+  reason           String
+  verificationNote String
+  requestedById    String
+  createdAt        DateTime  @default(now())
+  expiresAt        DateTime
+  approvedAt       DateTime?
+  approvedById     String?
+  cancelledAt      DateTime?
+  /// NULL with `cancelledAt` set: expired and closed when a newer request was stored.
+  cancelledById    String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
 }
 
 model PasswordResetToken {

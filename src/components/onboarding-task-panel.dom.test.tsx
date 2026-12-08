@@ -50,6 +50,51 @@ function renderPanel(items: ReturnType<typeof onboardingChecklistItems>) {
   act(() => root.render(<OnboardingTaskPanel title="上線任務" tasks={items} initiallyCollapsed={false} persistCollapsed={async () => {}} />));
 }
 
+describe("mobile variant (WO-B1 follow-up)", () => {
+  const checklist = buildOnboardingChecklist(merchantOnboardingProgress(signals));
+  const items = onboardingChecklistItems(checklist);
+  const toggleButton = () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+
+  function renderMobile(persistCollapsed = vi.fn(async () => {}), initiallyCollapsed = false) {
+    act(() => root.render(<OnboardingTaskPanel title="上線任務" tasks={items} initiallyCollapsed={initiallyCollapsed} persistCollapsed={persistCollapsed} variant="mobile" />));
+    return persistCollapsed;
+  }
+
+  it("starts collapsed even when the saved preference is expanded, with a progress summary and the next step", () => {
+    renderMobile();
+    expect(toggleButton().getAttribute("aria-expanded")).toBe("false");
+    expect(toggleButton().textContent).toContain(`上線任務 ${checklist.completedSteps}/${checklist.totalSteps}`);
+    const summary = container.querySelector('[data-testid="onboarding-mobile-summary"]')!;
+    expect(summary.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe(String(checklist.percentage));
+    // One tap continues to the next task even while collapsed.
+    const continueLink = summary.querySelector<HTMLAnchorElement>("a")!;
+    expect(continueLink.textContent).toBe(`繼續：${checklist.nextStep!.title}`);
+    expect(continueLink.getAttribute("href")).toBe(items.find((item) => item.title === checklist.nextStep!.title)!.href);
+    // The full content (links, guide options) is not rendered until expanded.
+    expect(container.textContent).not.toContain("查看全部任務");
+  });
+
+  it("can be expanded for this visit without overwriting the saved sidebar preference", () => {
+    const persist = renderMobile();
+    act(() => toggleButton().click());
+    expect(toggleButton().getAttribute("aria-expanded")).toBe("true");
+    expect(container.textContent).toContain("查看全部任務");
+    expect(container.querySelector('[data-testid="onboarding-mobile-summary"]')).toBeNull();
+    act(() => toggleButton().click());
+    expect(toggleButton().getAttribute("aria-expanded")).toBe("false");
+    expect(persist).not.toHaveBeenCalled();
+  });
+
+  it("the sidebar (desktop) variant is unchanged: it follows the saved preference and persists toggles", () => {
+    const persist = vi.fn(async () => {});
+    act(() => root.render(<OnboardingTaskPanel title="上線任務" tasks={items} initiallyCollapsed={false} persistCollapsed={persist} />));
+    expect(toggleButton().getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[data-testid="onboarding-mobile-summary"]')).toBeNull();
+    act(() => toggleButton().click());
+    expect(persist).toHaveBeenCalledWith(true);
+  });
+});
+
 describe("every entry point shows the same onboarding steps and status", () => {
   const checklist = buildOnboardingChecklist(merchantOnboardingProgress(signals));
   const items = onboardingChecklistItems(checklist);

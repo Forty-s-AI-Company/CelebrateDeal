@@ -53,6 +53,11 @@ vi.mock("react", async (importOriginal) => {
 });
 
 vi.mock("@/app/actions/brand-settings-actions", () => ({ saveBrandSettingsActionState: vi.fn() }));
+// 這個測試直接呼叫元件函式（沒有 React renderer），所以替換掉用到 useRef／useEffect 的自動帶入 hook；
+// hook 與品牌表單的整合行為由 brand-settings-form.dom.test.tsx 在真實 DOM 中驗證。
+vi.mock("@/components/use-slug-autofill", () => ({
+  useSlugAutoFill: () => ({ touched: true, markTouched: vi.fn(), usedFallback: false }),
+}));
 vi.mock("@/components/media-upload-field", () => ({
   MediaUploadField: (props: {
     kind: string;

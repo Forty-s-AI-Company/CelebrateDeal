@@ -37,6 +37,8 @@ export default defineConfig({
     },
   },
   test: {
+    // 所有 *.db.test.ts 統一使用較大的 testTimeout／hookTimeout（見該檔）。
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     exclude: [
       ...configDefaults.exclude,
       "tests/e2e/**",

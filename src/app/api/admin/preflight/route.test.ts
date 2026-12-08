@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
   getEnvCheckReport: vi.fn(),
   getRateLimitProviderStatus: vi.fn(),
+  getRateLimitMemoryFallbackStatus: vi.fn(),
   getCloudflareStreamDiagnostics: vi.fn(),
   queryRaw: vi.fn(),
 }));
@@ -18,6 +19,7 @@ vi.mock("@/lib/env", () => ({
 
 vi.mock("@/lib/rate-limit", () => ({
   getRateLimitProviderStatus: mocks.getRateLimitProviderStatus,
+  getRateLimitMemoryFallbackStatus: mocks.getRateLimitMemoryFallbackStatus,
 }));
 
 vi.mock("@/lib/cloudflare-diagnostics", () => ({
@@ -37,6 +39,7 @@ const rateLimit = {
   externalRequired: true,
   configured: true,
 };
+const memoryFallback = { active: false, since: null };
 const cloudflare = {
   ok: true,
   accountId: { configured: true, length: 24 },
@@ -68,6 +71,7 @@ beforeEach(() => {
   mocks.queryRaw.mockResolvedValue([{ "?column?": 1 }]);
   mocks.getEnvCheckReport.mockReturnValue(environment);
   mocks.getRateLimitProviderStatus.mockReturnValue(rateLimit);
+  mocks.getRateLimitMemoryFallbackStatus.mockReturnValue(memoryFallback);
   mocks.getCloudflareStreamDiagnostics.mockReturnValue(cloudflare);
 });
 
@@ -88,6 +92,7 @@ describe("GET /api/admin/preflight", () => {
     expect(mocks.getDb).not.toHaveBeenCalled();
     expect(mocks.queryRaw).not.toHaveBeenCalled();
     expect(mocks.getRateLimitProviderStatus).not.toHaveBeenCalled();
+    expect(mocks.getRateLimitMemoryFallbackStatus).not.toHaveBeenCalled();
     expect(mocks.getCloudflareStreamDiagnostics).not.toHaveBeenCalled();
   });
 
@@ -102,6 +107,7 @@ describe("GET /api/admin/preflight", () => {
     expect(mocks.getDb).not.toHaveBeenCalled();
     expect(mocks.queryRaw).not.toHaveBeenCalled();
     expect(mocks.getRateLimitProviderStatus).not.toHaveBeenCalled();
+    expect(mocks.getRateLimitMemoryFallbackStatus).not.toHaveBeenCalled();
     expect(mocks.getCloudflareStreamDiagnostics).not.toHaveBeenCalled();
   });
 
@@ -120,6 +126,7 @@ describe("GET /api/admin/preflight", () => {
       staging_database_url_match: true,
       all_passed: true,
       rateLimit,
+      rateLimitMemoryFallback: memoryFallback,
       clientIpTrust: "local-forwarded",
       cloudflare,
     });
@@ -148,11 +155,23 @@ describe("GET /api/admin/preflight", () => {
       staging_database_url_match: true,
       all_passed: false,
       rateLimit,
+      rateLimitMemoryFallback: memoryFallback,
       clientIpTrust: "local-forwarded",
       cloudflare,
     });
     expect(JSON.stringify(body)).not.toContain("test-fixture-sensitive database failure");
     expect(mocks.getRateLimitProviderStatus).toHaveBeenCalledOnce();
     expect(mocks.getCloudflareStreamDiagnostics).toHaveBeenCalledOnce();
+  });
+
+  it("shows whether this instance is on the rate limit memory fallback and since when, without secrets", async () => {
+    mocks.getRateLimitMemoryFallbackStatus.mockReturnValue({ active: true, since: "2026-12-09T01:02:03.000Z" });
+
+    const response = await GET(requestWithAuthorization(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.rateLimitMemoryFallback).toEqual({ active: true, since: "2026-12-09T01:02:03.000Z" });
+    expect(JSON.stringify(body.rateLimitMemoryFallback)).not.toMatch(/https?:|token|key/i);
   });
 });

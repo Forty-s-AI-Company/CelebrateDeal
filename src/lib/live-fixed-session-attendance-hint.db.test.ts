@@ -32,8 +32,6 @@ import { resolveViewerFixedSession } from "@/lib/live-fixed-sessions-store";
 import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 
-vi.setConfig({ testTimeout: 30_000 });
-
 const db = getDb();
 const vendorIds: string[] = [];
 const MINUTE = 60_000;
