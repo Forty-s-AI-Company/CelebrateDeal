@@ -55,7 +55,9 @@ export function OnboardingTaskPanel({ title, tasks, initiallyCollapsed, persistC
     </button>
     {isMobile && effectiveCollapsed ? <div className="px-3 pb-3" data-testid="onboarding-mobile-summary">
       <div className="h-1.5 overflow-hidden rounded-full bg-slate-200" role="progressbar" aria-label={`${title}完成進度`} aria-valuenow={percentage} aria-valuemin={0} aria-valuemax={100} aria-valuetext={`${completed}/${tasks.length} 已完成`}><div className="h-full rounded-full bg-primary" style={{ width: `${percentage}%` }} /></div>
-      <p className="mt-1.5 truncate text-xs text-slate-600">{allComplete ? "所有任務已完成" : next ? `下一步：${next.title}` : `已完成 ${percentage}%`}</p>
+      {!allComplete && next && next.href.split("?")[0] !== pathname
+        ? <Link href={next.href} className="mt-1 flex min-h-11 items-center truncate text-sm font-semibold text-primary hover:underline">繼續：{next.title}</Link>
+        : <p className="mt-1.5 truncate text-xs text-slate-600">{allComplete ? "所有任務已完成" : next ? `下一步：${next.title}` : `已完成 ${percentage}%`}</p>}
     </div> : null}
     {!effectiveCollapsed ? <div id={contentId} className="border-t border-border px-3 pb-3 pt-3">
       <div className="h-2 overflow-hidden rounded-full bg-slate-200" role="progressbar" aria-label={`${title}完成進度`} aria-valuenow={percentage} aria-valuemin={0} aria-valuemax={100} aria-valuetext={`${completed}/${tasks.length} 已完成`}><div className="h-full rounded-full bg-primary transition-[width] motion-reduce:transition-none" style={{ width: `${percentage}%` }} /></div>

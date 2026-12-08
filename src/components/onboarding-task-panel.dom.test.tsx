@@ -66,7 +66,10 @@ describe("mobile variant (WO-B1 follow-up)", () => {
     expect(toggleButton().textContent).toContain(`上線任務 ${checklist.completedSteps}/${checklist.totalSteps}`);
     const summary = container.querySelector('[data-testid="onboarding-mobile-summary"]')!;
     expect(summary.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe(String(checklist.percentage));
-    expect(summary.textContent).toContain(`下一步：${checklist.nextStep!.title}`);
+    // One tap continues to the next task even while collapsed.
+    const continueLink = summary.querySelector<HTMLAnchorElement>("a")!;
+    expect(continueLink.textContent).toBe(`繼續：${checklist.nextStep!.title}`);
+    expect(continueLink.getAttribute("href")).toBe(items.find((item) => item.title === checklist.nextStep!.title)!.href);
     // The full content (links, guide options) is not rendered until expanded.
     expect(container.textContent).not.toContain("查看全部任務");
   });
