@@ -229,7 +229,7 @@ describe("/billing/usage route", () => {
 
     const html = renderToStaticMarkup(await BillingUsagePage());
 
-    expect(html).toContain("Stream 額度已達 80%");
+    expect(html).toContain("影片服務額度已達 80%");
     expect(html).toContain("請通知付款人與相關成員");
   });
 

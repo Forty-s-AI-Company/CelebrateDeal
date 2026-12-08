@@ -213,7 +213,7 @@ const termsChapters: PolicyChapter[] = [
 export const FUNCTIONAL_PAGE_TEMPLATES: readonly FunctionalPageDefinition[] = Object.freeze([
   {
     id: "webinar-thank-you-v2", referenceId: "celebratedeal-webinar-thank-you-v2", goal: "webinar", category: "報名完成", name: "報名完成頁",
-    description: "成功狀態、三步驟行動清單、活動資訊與加入行事曆，適用任何 Webinar 報名範本。",
+    description: "成功狀態、三步驟行動清單、活動資訊與加入行事曆，適用任何 線上講座 報名範本。",
     replaces: "webinar-thank-you", tags: { purposes: ["webinar"], styles: ["minimal"] },
     preview: { eyebrow: "Webinar", headline: "報名完成頁", summary: "三步驟參與提醒與加入行事曆", palette: [T.pageBackground, T.accent, T.card], sectionCount: 5 },
     theme: theme(1.75), build: buildThankYou,

@@ -22,7 +22,7 @@ describe("announcement feed", () => {
     expect(latest.summary).toContain("已通過桌機與手機煙測");
     expect(latest.incomplete).toEqual(expect.arrayContaining([
       expect.stringContaining("付款確認狀態未明"),
-      expect.stringContaining("Funnel 建立與公開"),
+      expect.stringContaining("一頁式網站建立與公開"),
     ]));
     expect(history.every((item) => item.title.startsWith("歷史紀錄：")
       && item.summary.includes("不代表目前 staging 驗收"))).toBe(true);
