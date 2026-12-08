@@ -285,17 +285,20 @@ export async function confirmPasswordResetAction(formData: FormData) {
   if (rateLimited) {
     redirect(`/password-reset/confirm?${tokenInUrl}error=${rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
   }
-  if (!tokenInUrl) redirect("/password-reset/confirm?error=expired");
   const password = text(formData, "password");
   const confirmPassword = text(formData, "confirmPassword");
   const { consumePasswordResetToken, findPasswordResetTokenAccount } = await import("@/lib/password-reset");
-  // An unusable token yields no account (8-character rule); consumePasswordResetToken still refuses it below.
-  const policy = validateNewPassword(password, await findPasswordResetTokenAccount(token) ?? {});
-  if (!policy.ok) redirect(`/password-reset/confirm?token=${encodeURIComponent(token)}&error=${passwordPolicyErrorCode(policy)}`);
-  if (password !== confirmPassword) redirect(`/password-reset/confirm?token=${encodeURIComponent(token)}&error=mismatch`);
+  // An unusable token yields no account (8-character rule); a token outside the
+  // issued format is never looked up. Form errors (policy, mismatch) still come
+  // first, so the user sees what to fix before learning the link is unusable.
+  const account = tokenInUrl ? await findPasswordResetTokenAccount(token) : null;
+  const policy = validateNewPassword(password, account ?? {});
+  if (!policy.ok) redirect(`/password-reset/confirm?${tokenInUrl}error=${passwordPolicyErrorCode(policy)}`);
+  if (password !== confirmPassword) redirect(`/password-reset/confirm?${tokenInUrl}error=mismatch`);
+  if (!tokenInUrl) redirect("/password-reset/confirm?error=expired");
 
   const result = await consumePasswordResetToken(token, password);
-  if (!result.ok) redirect(`/password-reset/confirm?token=${encodeURIComponent(token)}&error=expired`);
+  if (!result.ok) redirect(`/password-reset/confirm?${tokenInUrl}error=expired`);
   redirect("/login?reset=1");
 }
 

@@ -28,11 +28,12 @@ export function getLoginSourceLimit(env: NodeJS.ProcessEnv) {
 
 /**
  * Limiter key for one source and one normalized login e-mail (A8-02 MAJOR-2,
- * MINOR-6). The address is an HMAC under a purpose key derived from
- * CSRF_SECRET, so Upstash holds neither the address nor anything a dictionary
- * of addresses could reverse, and the key length is fixed. Without the secret
- * (local development only) it falls back to an unkeyed SHA-256; a deployment
- * without it fails here, as every other keyed hash does.
+ * MINOR-6). The address is an HMAC under a purpose key from the shared KDF
+ * (`deriveSensitiveDataKey`; the root secret itself never reaches this
+ * module), so Upstash holds neither the address nor anything a dictionary of
+ * addresses could reverse, and the key length is fixed. Without a configured
+ * root secret (local development only) it falls back to an unkeyed SHA-256; a
+ * deployment without it fails here, as every other keyed hash does.
  */
 export function loginSourceEmailRateLimitKey(normalizedEmail: string, env: NodeJS.ProcessEnv = process.env) {
   let digest: string;

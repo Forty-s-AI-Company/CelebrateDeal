@@ -3521,6 +3521,20 @@ describe("confirmPasswordResetAction", () => {
     mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status: 429 }));
     await expect(confirmPasswordResetAction(formData)).rejects.toThrow(/^redirect:\/password-reset\/confirm\?error=rate_limited$/);
   });
+
+  it.each([
+    ["a mismatched confirmation", "bluewhal", "bluewhale", "mismatch"],
+    ["a too-short password", "bluewha", "bluewha", "short"],
+  ])("reports %s before an out-of-format token is called expired, without echoing it", async (_description, password, confirmation, error) => {
+    const formData = confirmFormData(password, confirmation);
+    formData.set("token", "e2e-invalid-reset-reference");
+
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(
+      new RegExp(`^redirect:/password-reset/confirm\\?error=${error}$`),
+    );
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
 });
 
 describe("sendPasswordResetSmokeAction", () => {
