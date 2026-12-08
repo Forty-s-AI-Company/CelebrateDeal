@@ -7,6 +7,7 @@ import { saveVideo } from "./video-save";
 import { estimateVendorUsage } from "./usage-estimation";
 import { liveWaitingVideoWhere } from "./live-waiting-video";
 import { permanentlyDeleteVideo } from "./video-deletion";
+import { waitForLockWaiter } from "@/test/db-lock-wait";
 
 // A8-09：真實 PostgreSQL；Cloudflare 以 mock 取代，不會呼叫任何真的 API。
 const db = new PrismaClient();
@@ -171,7 +172,8 @@ async function withHeldVideo<T>(hold: (tx: Parameters<Parameters<typeof db.$tran
   }, { timeout: 20_000 });
   await ready;
   const pending = during();
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  // 確定性同步：等到對方真的卡在鎖上才放開（不再用固定等待時間）。
+  await waitForLockWaiter(db, pending);
   release();
   await holder;
   return pending;

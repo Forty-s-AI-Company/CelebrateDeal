@@ -29,6 +29,7 @@ vi.mock("@/lib/cloudflare-stream", async (importOriginal) => ({
 }));
 
 import { CloudflareStreamError } from "@/lib/cloudflare-stream";
+import { waitForLockWaiter } from "@/test/db-lock-wait";
 import { deleteVideoPermanentlyAction, restoreVideoAction } from "./webinar-resource-actions";
 
 const db = new PrismaClient();
@@ -132,9 +133,24 @@ describe("deleteVideoPermanentlyAction", () => {
     await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?error=video_delete_provider_failed");
     expect(await statusOf(target.id)).toBe("deleting");
     expect((await db.auditLog.findMany({ where: { targetId: target.id } })).map((log) => log.action)).toEqual(["video_delete_failed"]);
+    // A9-06：失敗留下自動重試紀錄（不增加自動重試次數），成功刪除後清掉。
+    await expect(db.videoDeletionRetry.findFirst({ where: { vendorId: vendorA, videoId: target.id } })).resolves.toMatchObject({ attempts: 0, lastErrorCode: "network", exhaustedAt: null });
 
     await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_deleted");
     expect(await statusOf(target.id)).toBe("deleted");
+    expect(await db.videoDeletionRetry.count({ where: { videoId: target.id } })).toBe(0);
+  });
+
+  it("answers with a neutral in-progress message and does not call Cloudflare while the scheduler holds the lease (A9-06)", async () => {
+    const target = await archivedVideo(vendorA);
+    await db.video.update({ where: { id: target.id }, data: { status: "deleting" } });
+    await db.videoDeletionRetry.create({
+      data: { vendorId: vendorA, videoId: target.id, nextAttemptAt: new Date(), leaseUntil: new Date(Date.now() + 10 * 60_000) },
+    });
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?error=video_delete_in_progress");
+    expect(stream.delete).not.toHaveBeenCalled();
+    expect(await statusOf(target.id)).toBe("deleting");
+    expect(await db.auditLog.count({ where: { targetId: target.id } })).toBe(0);
   });
 
   it("a restore that read the video as archived cannot undo a deletion that committed first", async () => {
@@ -151,7 +167,7 @@ describe("deleteVideoPermanentlyAction", () => {
     }, { timeout: 20_000 });
     await ready;
     const restore = restoreVideoAction(form(target.id, ""));
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await waitForLockWaiter(db, restore);
     release();
     await holder;
     await expect(restore).rejects.toThrow("redirect:/videos");
@@ -163,7 +179,8 @@ describe("deleteVideoPermanentlyAction", () => {
   it("does not audit a second deleted record when the video is already deleted", async () => {
     const target = await archivedVideo(vendorA);
     await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("video_deleted");
-    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_deleted_record_only");
+    // NIT-C：重按時用中性訊息，不能說「沒有刪除影片服務上的檔案」。
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_already_deleted");
     expect(await db.auditLog.count({ where: { targetId: target.id, action: "video_deleted" } })).toBe(1);
   });
 

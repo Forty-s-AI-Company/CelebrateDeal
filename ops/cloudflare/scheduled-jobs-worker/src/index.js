@@ -16,6 +16,7 @@ export const FREQUENT_JOBS = Object.freeze([
 ]);
 export const DAILY_JOBS = Object.freeze([
   Object.freeze({ name: "electronic-invoices", path: "/api/jobs/electronic-invoices" }),
+  Object.freeze({ name: "video-deletion-retry", path: "/api/jobs/video-deletion-retry" }),
 ]);
 
 export function jobsForCron(cron) {

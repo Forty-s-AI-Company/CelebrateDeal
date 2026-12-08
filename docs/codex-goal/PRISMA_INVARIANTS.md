@@ -1337,3 +1337,13 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 部署順序：production **先跑 migration 再部署程式**（程式會寫新欄位與新表）。migration 之後、新程式上線之前由舊程式建立的請求 `verifiedBy` 為 NULL，新程式上線後一律不能完成（舊程式在上線前自己完成的則無法攔截）。回滾程式時不需回滾 migration（舊程式不讀新欄位、不碰新表）。
 - 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a9-02`，`celebratedeal_test`，port 55432）從空庫 forward-apply 全部 migration。測試：`src/lib/account-email-change-legacy-void.db.test.ts`（新請求依驗證方式寫入 `verifiedBy`、CHECK 拒絕其他值；`verifiedBy` 為 NULL 的開放請求在確認時被拒並作廢、寫一筆稽核、第二次不重複寫、還原連結仍可取消；從 migration 檔原文讀出的作廢語句只作廢開放且無驗證的列、每筆一筆稽核、過期／已完成／已作廢／有驗證的列不動、重跑不再寫入）、`src/lib/account-login-email-support.db.test.ts`（兩人核准全流程、爭議、過期、取消、商家未同步）、`src/lib/account-login-email-support-concurrency.db.test.ts`（兩位管理員同時核准、與本人確認／還原／重設同時、兩帳號同時改成同一 Email）、`src/lib/account-email-change.db.test.ts`。
 - 目前 175 models、189 個 migration 目錄（含本次兩條）；既有 SQL／checksum 不變。
+
+## 2026-12-10 影片永久刪除自動重試（A9-06）
+
+- 新 model `VideoDeletionRetry`（migration `20261210105000_video_deletion_retry`，forward-only、新空表，所以一般 `CREATE INDEX`）：`(vendorId, videoId)` 唯一，並以複合外鍵 `(vendorId, videoId) → Video(vendorId, id) ON DELETE CASCADE` 綁定租戶，別家影片建不出重試列（DB 測試涵蓋）。欄位：`attempts`（`CHECK >= 0`）、`lastAttemptAt`、`nextAttemptAt`、`leaseUntil`（排程與商家手動重試共用的租約）、`lastErrorCode`（固定代碼，如 `network`、`provider_rejected`、`referenced`）、`exhaustedAt`。索引 `(exhaustedAt, nextAttemptAt)` 給排程挑選。
+- 寫入者只有兩處：`src/lib/video-deletion-retry.ts`（排程）與 `recordManualDeletionFailure`（商家手動重試失敗時補一列，`attempts` 不增加）；`permanentlyDeleteVideo` 最後一步成功時刪除該列。影片狀態不離開 `deleting` 時列一直在。
+- 排程 `POST /api/jobs/video-deletion-retry`（每日）：資格＝`Video.status = deleting` 且（無重試列、進入刪除超過 1 小時〔`Video.updatedAt`，刪除中的影片不可編輯〕，或重試列 `exhaustedAt IS NULL` 且 `nextAttemptAt <= now`）。搶佔用單一 `UPDATE … WHERE exhaustedAt IS NULL AND nextAttemptAt <= now RETURNING attempts`（`attempts + 1`、`nextAttemptAt` 推到 15 分鐘租約之後），READ COMMITTED 下兩個同時進來的 run 只有一個能搶到，沒搶到的不呼叫 Cloudflare；商家手動重試呼叫 Cloudflare 前也要先用條件式 UPDATE 取得 `leaseUntil`（不加 `attempts`），取得租約的 INSERT 與 UPDATE 都要求影片仍是 `deleting`，釋放只釋放自己的 `leaseUntil`；對方持有未到期租約時回 `in_progress`（中性訊息），所以排程與手動不會同時呼叫。raw SQL 的時間參數一律經 `utcTimestamp`（DB 測試以 `Asia/Taipei` session 驗證租約仍是 15 分鐘）。失敗退避 1h×2^(n-1)（上限 24h）；最多 6 次，第 6 次失敗寫 `exhaustedAt`、稽核 `video_delete_retry_exhausted`、營運告警；用盡後排程不再碰，商家仍可手動按「重試永久刪除」。最後一次嘗試途中程序中斷（`attempts` 超過上限）時，下次只標記用盡，不再呼叫。
+- 自動重試走 `permanentlyDeleteVideo({ confirmTitle: null })`：只接續 `deleting`，不會把 `archived` 影片推進刪除流程（商家的名稱確認早已完成）；引用檢查、共用 uid 檢查、「只有 404＋錯誤碼 10003 才算已刪除」的規則都不變。
+- 驗證：`src/lib/video-deletion-retry.db.test.ts`（挑選條件、退避、次數上限、跨商家、並發）、`src/app/api/jobs/video-deletion-retry/route.test.ts`。
+- 同 PR 的測試同步：`withHeldVideo` 與 restore 交錯測試改用 `src/test/db-lock-wait.ts`（輪詢 `pg_stat_activity` 等到對方真的卡在鎖上；對方沒有等鎖就結束時測試失敗），取代固定 400 ms 等待（A8-09 NIT-D）。
+- 目前 175 models、188 個 migration 目錄（含本次一條）。

@@ -10,6 +10,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   video_deleted: "永久刪除影片",
   video_delete_failed: "永久刪除影片失敗（可重試）",
   video_delete_conflict: "永久刪除影片衝突（狀態被改動）",
+  video_delete_retry_exhausted: "永久刪除影片：自動重試已用盡",
   login_success: "登入成功",
   login_failed: "登入失敗",
   login_without_active_vendor: "登入（沒有可用商家）",
@@ -160,6 +161,7 @@ const ACTOR_LABELS: Readonly<Record<string, string>> = {
   platform_admin: "平台管理員",
   finance_admin: "平台財務",
   system: "系統",
+  scheduled_retry: "系統（自動重試）",
   anonymous: "未登入訪客",
 };
 

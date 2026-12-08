@@ -68,7 +68,7 @@ describe("/videos route", () => {
       },
       orderBy: { createdAt: "desc" },
       take: 100,
-      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } } },
+      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } }, deletionRetry: { select: { exhaustedAt: true } } },
     });
     expect(html).toContain("夏季研討會");
     expect(html).toContain("尚無縮圖");
@@ -99,7 +99,7 @@ describe("/videos route", () => {
       where: { vendorId: "vendor-1", status: { not: "deleted" } },
       orderBy: { createdAt: "desc" },
       take: 100,
-      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } } },
+      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } }, deletionRetry: { select: { exhaustedAt: true } } },
     });
     expect(html).toContain("還沒有影片");
     expect(html).toContain("/videos/new");
@@ -121,6 +121,30 @@ describe("/videos route", () => {
     expect(mocks.liveFindMany).toHaveBeenCalledTimes(2);
     expect(mocks.liveFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", videoId: { in: ["video-archived"] } } }));
     expect(mocks.formFindMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the merchant whether automatic deletion retries are still running or have stopped (A9-06)", async () => {
+    mocks.findMany.mockResolvedValue([
+      { ...videos[0], id: "video-retrying", title: "重試中影片", status: "deleting", deletionRetry: null },
+      { ...videos[1], id: "video-stopped", title: "已停止影片", status: "deleting", deletionRetry: { exhaustedAt: new Date("2030-01-01T00:00:00.000Z") } },
+    ]);
+    mocks.liveFindMany.mockResolvedValue([]);
+    mocks.formFindMany.mockResolvedValue([]);
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({}) }));
+    expect(html).toContain("系統會自動重試");
+    expect(html).toContain("已停止自動重試");
+    expect(html.match(/已停止自動重試/g)).toHaveLength(1);
+  });
+
+  it("explains that a deletion is already being handled when the lease is held (A9-06)", async () => {
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({ error: "video_delete_in_progress" }) }));
+    expect(html).toContain("系統正在處理這支影片的刪除");
+  });
+
+  it("uses a neutral message when the video was already deleted (A9-06, NIT-C)", async () => {
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({ notice: "video_already_deleted" }) }));
+    expect(html).toContain("這支影片已經永久刪除");
+    expect(html).not.toContain("沒有刪除影片服務上的任何檔案");
   });
 
   it("shows a plain message after a failed Cloudflare deletion (A8-09)", async () => {

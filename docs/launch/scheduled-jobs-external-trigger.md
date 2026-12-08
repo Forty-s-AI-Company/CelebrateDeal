@@ -28,6 +28,7 @@ GitHub Actions 的 `*/5 * * * *` 排程實測約每 2～5 小時才跑一次（1
 | 名稱 | 方法與路徑 | 說明 | 預設 |
 |---|---|---|---|
 | electronic-invoices | `POST /api/jobs/electronic-invoices` | 電子發票；fiscal adapter 未接時回 202，視為成功 | 啟用 |
+| video-deletion-retry | `POST /api/jobs/video-deletion-retry` | 重試卡在「刪除中」的影片永久刪除（A9-06）；回應 `exhausted` 大於 0 代表有影片用盡自動重試 | 啟用 |
 | billing-cycle | `POST /api/jobs/billing-cycle` | 開立月費帳單並標記逾期；封測期間 billing 隱藏（D-02、D-16） | **不要建立** |
 | data-retention | `POST /api/cron/data-retention` | 個資保存期限清理；O-21 未定案、部署環境也需 `DATA_RETENTION_ENABLED=true` | **不要建立** |
 
@@ -91,6 +92,7 @@ GitHub Actions 的 `*/5 * * * *` 排程實測約每 2～5 小時才跑一次（1
 | celebratedeal-staging-line-notifications | `<STAGING>/api/cron/line-notifications` | POST | 每 5 分鐘 | 同上 |
 | celebratedeal-staging-webhook-retry | `<STAGING>/api/jobs/webhook-retry` | POST | 每 5 分鐘 | 同上 |
 | celebratedeal-staging-electronic-invoices | `<STAGING>/api/jobs/electronic-invoices` | POST | 每日 01:22（時區選 Asia/Taipei；若服務只支援 UTC 則 17:22） | 同上 |
+| celebratedeal-staging-video-deletion-retry | `<STAGING>/api/jobs/video-deletion-retry` | POST | 每日 01:22（同上） | 同上 |
 
 設定要點：
 
@@ -131,7 +133,7 @@ const FREQUENT = [
   "/api/cron/line-notifications",
   "/api/jobs/webhook-retry",
 ];
-const DAILY = ["/api/jobs/electronic-invoices"];
+const DAILY = ["/api/jobs/electronic-invoices", "/api/jobs/video-deletion-retry"];
 
 async function callJob(env, path) {
   try {
