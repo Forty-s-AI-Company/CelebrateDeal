@@ -120,11 +120,13 @@ function containerAllowed(key: string) {
 
 // Unicode-aware (中文網域), plus the "name [at] domain" / "name (at) domain" spelling.
 const EMAIL_PATTERN = /[\p{L}\p{N}._%+-]+(?:@|\s*[[(]\s*at\s*[\])]\s*)[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/giu;
-// Digit lookarounds instead of \b so "tel0912345678" is still caught.
-// Taiwan mobile: 09xx, +886 9xx, 886 9xx.
-const TW_MOBILE_PATTERN = /(?<!\d)(?:\+?886[-\s]?|0)9\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)/gu;
-// Taiwan landline: 02-2345-6789, (02)2345-6789, 037-123456, +886 2 2345 6789.
-const TW_LANDLINE_PATTERN = /(?<!\d)(?:\+?886[-\s]?\(?|\(?0)[2-8]\d{0,2}\)?[-\s]?\d{3,4}[-\s]?\d{3,4}(?!\d)/gu;
+// Digit lookarounds instead of word boundaries so "tel0912345678" is still caught.
+// Taiwan mobile: 09xx, +886 9xx, 886 9xx, +886 (0)9xx. The nine digits after the
+// 0 or 886 may be split by any mix of "-", "." and spaces ("0912.345.678",
+// "0912 345 678", "+886-912-345-678").
+const TW_MOBILE_PATTERN = /(?<!\d)(?:\+?886[-.\s]?\(?0?\)?[-.\s]?|0)9(?:[-.\s]?\d){8}(?!\d)/gu;
+// Taiwan landline: 02-2345-6789, (02)2345-6789, 037-123456, 02.2345.6789, +886 2 2345 6789.
+const TW_LANDLINE_PATTERN = /(?<!\d)(?:\+?886[-.\s]?\(?|\(?0)[2-8]\d{0,2}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}(?!\d)/gu;
 // Other international numbers written with a leading +.
 const INTL_PHONE_PATTERN = /\+\d{8,15}(?!\d)/gu;
 // 13–19 digit runs that could be card or bank numbers.
@@ -135,6 +137,35 @@ const TW_NATIONAL_ID_PATTERN = /(?<![A-Za-z0-9])[A-Za-z][12890]\d{8}(?![A-Za-z0-
 // without whitespace, mixing lower and upper case plus a digit or symbol.
 // ISO timestamps, uuids, cuids and order numbers are single-case, so they stay.
 const TOKEN_CANDIDATE_PATTERN = /[^\s]{12,}/gu;
+
+// System identifiers that must not be mistaken for personal data: a uuid or
+// cuid can hold a run of 13+ digits (or hyphen-split digits) that looks like a
+// card number. Matched only as a whole token, never inside an e-mail address
+// or a longer word, and only when the id is not built around a phone-length
+// digit run. E-mail addresses are removed before this runs.
+// Alternatives: uuid v1-v8 (8-4-4-4-12, RFC 4122 variant); cuid (Prisma
+// `cuid()`: "c" + 24 lowercase base36); ULID (26 Crockford base32, first <= 7).
+const SYSTEM_ID_PATTERN =
+  /(?<![\p{L}\p{N}_@.+%-])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|c[a-z0-9]{24}|[0-7][0-9A-HJKMNP-TV-Z]{25})(?![\p{L}\p{N}_@%+-])(?!\.[\p{L}\p{N}])(?!\s*[[(]\s*at\s*[\])])/gu;
+const PHONE_LENGTH_DIGIT_RUN = /\d{9,}/u;
+
+function isSystemId(candidate: string) {
+  // uuids are fixed-format; a cuid or ULID that carries a long digit run is
+  // not trusted as an id and goes through the normal scrubbing.
+  return candidate.includes("-") || !PHONE_LENGTH_DIGIT_RUN.test(candidate);
+}
+
+/** Applies `scrub` to the text between system ids and leaves the ids untouched. */
+function scrubAroundSystemIds(value: string, scrub: (segment: string) => string): string {
+  let result = "";
+  let last = 0;
+  for (const match of value.matchAll(SYSTEM_ID_PATTERN)) {
+    if (!isSystemId(match[0])) continue;
+    result += scrub(value.slice(last, match.index)) + match[0];
+    last = match.index + match[0].length;
+  }
+  return result + scrub(value.slice(last));
+}
 
 function looksLikeSecretToken(token: string) {
   return /[a-z]/u.test(token) && /[A-Z]/u.test(token) && /[\d\W_]/u.test(token);
@@ -151,14 +182,18 @@ export function looksLikeSecret(value: string) {
  * free text.
  */
 export function scrubSensitiveText(value: string): string {
-  return scrubPersonalData(value)
-    .replace(TOKEN_CANDIDATE_PATTERN, (token) => (looksLikeSecretToken(token) ? REDACTED_VALUE : token));
+  return scrubAroundSystemIds(value.replace(EMAIL_PATTERN, REDACTED_EMAIL), (segment) =>
+    scrubNumbers(segment).replace(TOKEN_CANDIDATE_PATTERN, (token) => (looksLikeSecretToken(token) ? REDACTED_VALUE : token)),
+  );
 }
 
 /** The personal-data part of `scrubSensitiveText`, without the password-like token rule (used for key names). */
 function scrubPersonalData(value: string): string {
+  return scrubAroundSystemIds(value.replace(EMAIL_PATTERN, REDACTED_EMAIL), scrubNumbers);
+}
+
+function scrubNumbers(value: string): string {
   return value
-    .replace(EMAIL_PATTERN, REDACTED_EMAIL)
     .replace(TW_NATIONAL_ID_PATTERN, REDACTED_NUMBER)
     .replace(TW_MOBILE_PATTERN, REDACTED_NUMBER)
     .replace(TW_LANDLINE_PATTERN, REDACTED_NUMBER)

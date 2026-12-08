@@ -385,7 +385,60 @@ export async function recordAuditLogDetailView(viewer: AuditViewer, detail: Pick
   });
 }
 
-/** Vendors for the scope picker, by name. */
-export async function listAuditLogVendorOptions(db: Db) {
-  return db.vendor.findMany({ orderBy: [{ name: "asc" }, { id: "asc" }], take: 500, select: { id: true, name: true } });
+export const AUDIT_LOG_VENDOR_PAGE_SIZE = 50;
+export const AUDIT_LOG_VENDOR_QUERY_PARAM = "vendorQ";
+export const AUDIT_LOG_VENDOR_PAGE_PARAM = "vendorPage";
+const MAX_VENDOR_QUERY_LENGTH = 100;
+const MAX_VENDOR_PAGE = 1000;
+
+export type AuditLogVendorBrowse = { query: string; page: number };
+
+/** True when the URL only asks to browse the vendor picker: no vendor chosen, so no audit search runs. */
+export function isAuditLogVendorBrowse(raw: RawParams): boolean {
+  return !one(raw?.vendor)?.trim() && (raw?.[AUDIT_LOG_VENDOR_QUERY_PARAM] !== undefined || raw?.[AUDIT_LOG_VENDOR_PAGE_PARAM] !== undefined);
+}
+
+/** The vendor picker's own search text and page (1-based), tolerant of junk input. */
+export function parseAuditLogVendorBrowse(raw: RawParams): AuditLogVendorBrowse {
+  const query = (one(raw?.[AUDIT_LOG_VENDOR_QUERY_PARAM]) ?? "").replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, MAX_VENDOR_QUERY_LENGTH).trim();
+  const pageText = one(raw?.[AUDIT_LOG_VENDOR_PAGE_PARAM])?.trim() ?? "";
+  const page = /^\d{1,4}$/u.test(pageText) ? Math.min(Math.max(Number(pageText), 1), MAX_VENDOR_PAGE) : 1;
+  return { query, page };
+}
+
+/**
+ * Vendors for the scope picker: 50 per page, by name, optionally narrowed by a
+ * name / slug fragment or an exact vendor id. `hasNext` is read from one extra
+ * row, so the picker never silently cuts the list off.
+ */
+export async function listAuditLogVendorOptions(db: Db, browse: AuditLogVendorBrowse = { query: "", page: 1 }) {
+  const where: Prisma.VendorWhereInput = browse.query
+    ? {
+        OR: [
+          { name: { contains: browse.query, mode: "insensitive" } },
+          { slug: { contains: browse.query, mode: "insensitive" } },
+          ...(RECORD_ID.test(browse.query) ? [{ id: browse.query }] : []),
+        ],
+      }
+    : {};
+  const rows = await db.vendor.findMany({
+    where,
+    orderBy: [{ name: "asc" }, { id: "asc" }],
+    skip: (browse.page - 1) * AUDIT_LOG_VENDOR_PAGE_SIZE,
+    take: AUDIT_LOG_VENDOR_PAGE_SIZE + 1,
+    select: { id: true, name: true },
+  });
+  return {
+    vendors: rows.slice(0, AUDIT_LOG_VENDOR_PAGE_SIZE),
+    page: browse.page,
+    hasPrev: browse.page > 1,
+    hasNext: rows.length > AUDIT_LOG_VENDOR_PAGE_SIZE,
+  };
+}
+
+/** Name of the vendor already chosen in the filters, so it stays selectable when it is not on the current picker page. */
+export async function getAuditLogVendorName(db: Db, vendorId: string): Promise<string | null> {
+  if (!RECORD_ID.test(vendorId)) return null;
+  const vendor = await db.vendor.findUnique({ where: { id: vendorId }, select: { name: true } });
+  return vendor?.name ?? null;
 }
