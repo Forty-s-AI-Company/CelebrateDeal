@@ -13,7 +13,8 @@ name: Staging auto deploy
 #               database with the same script, guard tests, environment and secret as the manual
 #               staging-migrate.yml (scripts/staging-migrate.mjs deploy). Up to date: Prisma
 #               reports nothing to apply. Divergence, a failed migration (P3009) or any apply
-#               error fails this job, and deploy (which needs it) never runs.
+#               error fails this job, and deploy (which needs it) never runs. A failed apply
+#               stays failed until staging-migrate.yml mode=resolve-rolled-back.
 #   deploy      Skips when master already moved on (e.g. "Re-run failed jobs" of an old run).
 #               POST /v13/deployments for project celebrate-deal-staging with gitSource ref
 #               staging-deploy/<sha8>: always a Preview, never production. Waits for READY,
@@ -26,8 +27,10 @@ name: Staging auto deploy
 #
 # Migrations: deployments created by this workflow did not apply them at build time (staging fell
 # 10 migrations behind, 2026-12-05..08), so the migrate job applies them before deploy instead of
-# relying on vercel.staging.json's buildCommand. Migrations are forward-compatible additions, so
-# the current alias keeps working against the migrated schema until it moves.
+# relying on vercel.staging.json's buildCommand. Repository convention (PRISMA_INVARIANTS.md) is
+# migration before code and backward compatible, so the current alias keeps working against the
+# migrated schema until it moves; nothing here enforces that, and if deploy fails the old code
+# keeps running on the new schema until a later deploy succeeds.
 on:
   push:
     branches:
@@ -105,13 +108,17 @@ jobs:
 
   migrate:
     needs: [preflight, create-ref]
-    if: ${{ needs.preflight.outputs.sha != '' }}
+    # preflight already requires protected master; checked again here because this job holds the DB secret.
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Same as staging-migrate.yml: above two 15-minute Prisma calls plus setup.
+    timeout-minutes: 40
     permissions:
       contents: read
     # Same environment, secret and concurrency group as staging-migrate.yml: one staging
-    # migration at a time across every workflow that writes the staging schema.
+    # migration job at a time across every workflow that writes the staging schema. GitHub keeps
+    # one pending job per group, so this job cancels a manual migrate/remediation still waiting
+    # (and vice versa); the group does not keep a multi-step remediation from being interleaved.
     environment:
       name: Preview – celebrate-deal-staging
       deployment: false

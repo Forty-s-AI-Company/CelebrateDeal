@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  FIXED_STAGING_REF, MIGRATION_SESSION_OPTIONS, classifyPrismaOutput, maskCommands,
-  parseStagingDatabaseUrl, run, sanitizePrismaOutput, stagingDatabaseFailureCode,
+  FIXED_STAGING_REF, MIGRATION_SESSION_OPTIONS, RESOLVE_MODE, classifyPrismaOutput, failedMigrations, maskCommands,
+  parseStagingDatabaseUrl, resolveRequestFailure, run, sanitizePrismaOutput, stagingDatabaseFailureCode,
 } from "./staging-migrate.mjs";
 
 // Built from parts so the repository secret scan does not see a literal database URL.
@@ -331,4 +331,104 @@ test("classifier never treats plain pending output as divergence", () => {
   assert.equal(classifyPrismaOutput(STATUS_DIVERGED).diverged, true);
   assert.equal(classifyPrismaOutput(P3018).diverged, false);
   assert.equal(classifyPrismaOutput(P3018).errored, true);
+});
+
+// Prisma records a migration that failed to apply (P3018, e.g. lock_timeout 55P03) as failed;
+// every later status lists it here until `migrate resolve --rolled-back <name>`.
+const FAILED = "20261018090000_post_purchase_recovery_guard";
+const STATUS_FAILED = [
+  "101 migrations found in prisma/migrations",
+  "Following migration have failed:",
+  FAILED,
+  "",
+  "The failed migration(s) can be marked as rolled back or applied:",
+  "",
+  "- If you rolled back the migration(s) manually:",
+  `prisma migrate resolve --rolled-back "${FAILED}"`,
+].join("\n");
+const resolveEnv = (name = FAILED, confirm = `resolve-${name}`) => ({
+  STAGING_DATABASE_URL: pooler, MIGRATE_MIGRATION_NAME: name, MIGRATE_CONFIRM: confirm,
+});
+const known = (name) => name === FAILED;
+
+test("after a failed apply, rerunning deploy refuses before migrate deploy and asks for a resolve", () => {
+  assert.deepEqual(failedMigrations(STATUS_FAILED), [FAILED]);
+  assert.deepEqual(failedMigrations(P3009), [FAILED]);
+  assert.deepEqual(failedMigrations(STATUS_PENDING), []);
+  const { calls, runner } = fakeRunner([{ status: 1, output: STATUS_FAILED }]);
+  const result = run("deploy", { STAGING_DATABASE_URL: pooler }, { runner, emit: () => {} });
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.lines.slice(-2), ["STAGING_RESOLVE_REQUIRED", "STAGING_HISTORY_DIVERGED"]);
+  assert.ok(result.lines.includes(FAILED));
+  assert.deepEqual(calls.map((call) => call.args), [["migrate", "status"]]);
+  // Real divergence (a database migration missing locally) is not something resolve fixes.
+  const diverged = fakeRunner([{ status: 1, output: STATUS_DIVERGED }]);
+  assert.ok(!run("deploy", { STAGING_DATABASE_URL: pooler }, { runner: diverged.runner, emit: () => {} }).lines.includes("STAGING_RESOLVE_REQUIRED"));
+});
+
+test("resolve-rolled-back validates the name, the checkout and the confirmation before connecting", () => {
+  const cases = [
+    [resolveEnv("../../etc/passwd"), "STAGING_RESOLVE_MIGRATION_NAME_INVALID"],
+    [resolveEnv(`${FAILED} --schema=x`), "STAGING_RESOLVE_MIGRATION_NAME_INVALID"],
+    [resolveEnv("20261018090000_Upper"), "STAGING_RESOLVE_MIGRATION_NAME_INVALID"],
+    [{ STAGING_DATABASE_URL: pooler }, "STAGING_RESOLVE_MIGRATION_NAME_INVALID"],
+    [resolveEnv("20261018090001_not_in_checkout"), "STAGING_RESOLVE_MIGRATION_NOT_FOUND"],
+    [resolveEnv(FAILED, ""), "STAGING_RESOLVE_CONFIRM_MISMATCH"],
+    [resolveEnv(FAILED, FAILED), "STAGING_RESOLVE_CONFIRM_MISMATCH"],
+    [resolveEnv(FAILED, "resolve-20261018100000_checkout_recovery"), "STAGING_RESOLVE_CONFIRM_MISMATCH"],
+  ];
+  for (const [env, code] of cases) {
+    const { calls, runner } = fakeRunner([]);
+    const emitted = [];
+    assert.deepEqual(run(RESOLVE_MODE, env, { runner, emit: (line) => emitted.push(line), migrationExists: known }), { code: 2, lines: [code] });
+    assert.equal(calls.length, 0);
+    assert.deepEqual(emitted, []);
+  }
+  // The default check reads this checkout's prisma/migrations.
+  assert.equal(resolveRequestFailure("20261208122000_vendor_password_hash_retired", "resolve-20261208122000_vendor_password_hash_retired"), null);
+  assert.equal(resolveRequestFailure("20261208122001_vendor_password_hash_retired", "resolve-20261208122001_vendor_password_hash_retired"), "STAGING_RESOLVE_MIGRATION_NOT_FOUND");
+});
+
+test("resolve-rolled-back resolves only the migration status reports as failed", () => {
+  const { calls, runner } = fakeRunner([
+    { status: 1, output: STATUS_FAILED },
+    { status: 0, output: `Migration ${FAILED} marked as rolled back.` },
+  ]);
+  const emitted = [];
+  const result = run(RESOLVE_MODE, resolveEnv(), { runner, emit: (line) => emitted.push(line), migrationExists: known });
+  assert.equal(result.code, 0);
+  assert.equal(result.lines.at(-1), `STAGING_MIGRATION_ROLLED_BACK ${FAILED}`);
+  assert.deepEqual(calls.map((call) => call.args), [["migrate", "status"], ["migrate", "resolve", "--rolled-back", FAILED]]);
+  assert.deepEqual(emitted, ["::add-mask::synthetic-password", `::add-mask::${poolerHost}`]);
+  assert.deepEqual(Object.keys(calls[1].env).sort(), ["CHECKPOINT_DISABLE", "DATABASE_URL", "DIRECT_URL", "HOME", "PATH", "PRISMA_HIDE_UPDATE_MESSAGE"]);
+
+  // Not failed (pending, applied or another migration failed), a real divergence or a status error: refuse.
+  const other = "20261018100000_checkout_recovery";
+  for (const [output, code] of [
+    [STATUS_PENDING, "STAGING_RESOLVE_MIGRATION_NOT_FAILED"],
+    ["101 migrations found in prisma/migrations\n\nDatabase schema is up to date!", "STAGING_RESOLVE_MIGRATION_NOT_FAILED"],
+    [STATUS_FAILED.replaceAll(FAILED, other), "STAGING_RESOLVE_MIGRATION_NOT_FAILED"],
+    [`${STATUS_DIVERGED}\nFollowing migration have failed:\n${FAILED}`, "STAGING_HISTORY_DIVERGED"],
+    ["Error: P1001: Can't reach database server", "STAGING_RESOLVE_MIGRATION_NOT_FAILED"],
+  ]) {
+    const refused = fakeRunner([{ status: 1, output }]);
+    const outcome = run(RESOLVE_MODE, resolveEnv(), { runner: refused.runner, emit: () => {}, migrationExists: known });
+    assert.equal(outcome.code, 1);
+    assert.equal(outcome.lines.at(-1), code);
+    assert.equal(refused.calls.length, 1, "never calls migrate resolve");
+  }
+
+  const failedResolve = fakeRunner([{ status: 1, output: STATUS_FAILED }, { status: 1, output: "Error: P3012\nMigration is not in a failed state." }]);
+  assert.deepEqual(run(RESOLVE_MODE, resolveEnv(), { runner: failedResolve.runner, emit: () => {}, migrationExists: known }), {
+    code: 1, lines: ["PRISMA_ERROR P3012", "STAGING_RESOLVE_FAILED"],
+  });
+});
+
+test("after resolve the next deploy applies the migration again", () => {
+  const { calls, runner } = fakeRunner([
+    { status: 1, output: `101 migrations found in prisma/migrations\nFollowing migration have not yet been applied:\n${FAILED}` },
+    { status: 0, output: `The following migration(s) have been applied:\n\nmigrations/\n  └─ ${FAILED}/\nAll migrations have been successfully applied.` },
+  ]);
+  assert.equal(run("deploy", { STAGING_DATABASE_URL: pooler }, { runner, emit: () => {} }).code, 0);
+  assert.deepEqual(calls.map((call) => call.args), [["migrate", "status"], ["migrate", "deploy"]]);
 });

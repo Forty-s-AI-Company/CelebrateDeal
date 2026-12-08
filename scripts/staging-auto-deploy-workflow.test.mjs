@@ -3,6 +3,8 @@ import fs from "node:fs";
 import test from "node:test";
 import yaml from "js-yaml";
 
+import { PRISMA_TIMEOUT_MS } from "./staging-migrate.mjs";
+
 const source = fs.readFileSync(new URL("../.github/workflows/staging-auto-deploy.yml", import.meta.url), "utf8");
 const workflow = yaml.load(source);
 const { preflight, "create-ref": createRef, migrate, deploy, prune } = workflow.jobs;
@@ -26,9 +28,24 @@ test("runs on master pushes and manual dispatch only, one deploy at a time", () 
   assert.equal(createRef.if, "${{ needs.preflight.outputs.sha != '' }}");
   assert.deepEqual(preflight.outputs, { sha: "${{ steps.preflight.outputs.sha }}" });
   assert.deepEqual(migrate.needs, ["preflight", "create-ref"]);
-  assert.equal(migrate.if, "${{ needs.preflight.outputs.sha != '' }}");
+  // The job holding the staging DB secret checks protected master itself, not only through preflight.
+  assert.equal(migrate.if, "${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}");
   assert.deepEqual(deploy.needs, ["preflight", "create-ref", "migrate"]);
   assert.equal(deploy.if, undefined, "deploy only runs after create-ref and migrate succeeded");
+});
+
+test("every job runs on a fresh GitHub-hosted runner", () => {
+  // A self-hosted runner could keep the staging DB secret or the Vercel token on disk between jobs.
+  for (const [id, job] of Object.entries(workflow.jobs)) assert.equal(job["runs-on"], "ubuntu-latest", id);
+});
+
+test("the Vercel token and the staging DB secret live in different environments and jobs", () => {
+  // Merging the two environments would hand both secrets to every job that names either one.
+  assert.notDeepEqual(DEPLOY_ENVIRONMENT.name, MIGRATE_ENVIRONMENT.name);
+  assert.equal(migrate.environment.name, MIGRATE_ENVIRONMENT.name);
+  for (const job of [preflight, deploy]) assert.equal(job.environment.name, DEPLOY_ENVIRONMENT.name);
+  assert.ok(!secretNames(migrate).includes("VERCEL_STAGING_DEPLOY_TOKEN"));
+  for (const job of [preflight, deploy]) assert.ok(!secretNames(job).includes("STAGING_DATABASE_URL"));
 });
 
 test("permissions are least privilege and contents: write never shares a job with the Vercel token", () => {
@@ -85,11 +102,15 @@ test("pending migrations are applied before deploy with the manual staging-migra
   const manual = manualMigrate.jobs.migrate;
   assert.deepEqual(migrate.environment, MIGRATE_ENVIRONMENT);
   assert.deepEqual(manual.environment, MIGRATE_ENVIRONMENT);
-  // Same concurrency group as every workflow that writes the staging schema, so a manual
-  // staging-migrate (or migration-apply/ledger remediation) never runs at the same time.
+  // Same concurrency group as every workflow that writes the staging schema, so no two of their
+  // jobs run at the same time. It does not order multi-step remediations, and a newer pending job
+  // in the group cancels an older pending one (docs/launch/staging-auto-deploy.md).
   assert.deepEqual(migrate.concurrency, manualMigrate.concurrency);
   assert.deepEqual(migrate.concurrency, { group: "fixed-staging-migration-apply", "cancel-in-progress": false });
+  // Above status + deploy at PRISMA_TIMEOUT_MS each plus setup, as in the manual workflow, so the
+  // script's own timeout fires before GitHub kills the job mid-migration.
   assert.equal(migrate["timeout-minutes"], manual["timeout-minutes"]);
+  assert.ok(migrate["timeout-minutes"] >= (2 * PRISMA_TIMEOUT_MS) / 60_000 + 5);
   const setupNode = (job) => job.steps.find((step) => /actions\/setup-node@/u.test(step.uses ?? ""));
   assert.deepEqual(setupNode(migrate), setupNode(manual));
 
@@ -103,7 +124,10 @@ test("pending migrations are applied before deploy with the manual staging-migra
   ]);
   assert.deepEqual(runs(migrate), [...runs(manual).slice(0, -1), MIGRATE_STEP_RUN]);
 
-  // Only the last step sees the database secret, after install, engine preload and guard tests.
+  // Only the last step references the database secret, after install, engine preload and guard
+  // tests. This is not an isolation boundary: code run earlier in the same job (the Prisma engine
+  // postinstall, test imports) shares the runner and could tamper with that step, so the trust
+  // root is package-lock.json plus dependency review, exactly as for the manual workflow.
   const secretSteps = migrate.steps.filter((step) => secretNames(step).length > 0);
   assert.equal(secretSteps.length, 1);
   assert.equal(secretSteps[0], migrate.steps.at(-1));

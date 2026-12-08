@@ -127,6 +127,9 @@ Staging 由 `vercel.staging.json` 的 buildCommand 執行
 所以自動部署在 `deploy` 之前另有 `migrate` job：用與 `staging-migrate.yml` 相同的 environment、secret、
 守門測試與 `scripts/staging-migrate.mjs deploy`（同一個 concurrency group `fixed-staging-migration-apply`），
 套用成功才部署；divergence、P3009 或套用失敗時整個 run 失敗、不部署。手動 `staging-migrate.yml` 只在失敗時才需要。
+staging 套用失敗（P3018）後的恢復與下方 §5.2 相同，但第 5 步「標記為已回滾」在 staging 由主對話以
+`staging-migrate.yml -f mode=resolve-rolled-back -f migration=<name> -f confirm=resolve-<name>` 執行，不需要本機連線字串
+（細節見 `docs/launch/staging-auto-deploy.md`「migration 套用失敗後」）。
 
 ### 5.1 Production migrate workflow（F-064，D-41）
 

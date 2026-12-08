@@ -15,16 +15,36 @@ name: Staging migrate
 # connect_timeout, pool_timeout, socket_timeout, statement_cache_size), which
 # are dropped before Prisma runs. The repository is public, so the script
 # prints only fixed codes and allowlisted Prisma summary lines.
+#
+# staging-auto-deploy.yml runs the same script in deploy mode before every
+# staging deploy. A migration that failed to apply (P3018, e.g. lock_timeout
+# 55P03) stays recorded as failed and blocks every later deploy
+# (STAGING_RESOLVE_REQUIRED). After checking the objects really rolled back
+# (docs/production-database-runbook.md section 5.2 steps 2-4),
+# "resolve-rolled-back" runs prisma migrate resolve --rolled-back for that one
+# migration: it must exist in prisma/migrations, status must list it as failed,
+# and confirm must be resolve-<migration>.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: status (read-only) or deploy
+        description: status (read-only), deploy or resolve-rolled-back
         required: true
         type: choice
         options:
           - status
           - deploy
+          - resolve-rolled-back
+      migration:
+        description: resolve-rolled-back only, the failed migration name
+        required: false
+        default: ""
+        type: string
+      confirm:
+        description: resolve-rolled-back only, resolve-<migration>
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -39,7 +59,9 @@ jobs:
   migrate:
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Above two 15-minute Prisma calls (status, then deploy or resolve) plus setup,
+    # so the script's own timeout fires first.
+    timeout-minutes: 40
     environment:
       name: Preview – celebrate-deal-staging
       deployment: false
@@ -68,4 +90,6 @@ jobs:
         env:
           STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
           MIGRATE_MODE: ${{ inputs.mode }}
+          MIGRATE_MIGRATION_NAME: ${{ inputs.migration }}
+          MIGRATE_CONFIRM: ${{ inputs.confirm }}
         run: node scripts/staging-migrate.mjs "$MIGRATE_MODE"

@@ -1,17 +1,21 @@
 // Applies (or reports) the current master migration chain on the fixed,
-// non-Production staging Supabase project. Run only from the protected
-// "Staging migrate" workflow; the database URL comes from that GitHub
+// non-Production staging Supabase project, or marks one failed migration as
+// rolled back so deploy can retry it. Run only from the protected "Staging
+// migrate" and "Staging auto deploy" workflows; the database URL comes from that GitHub
 // environment and is never printed. The repository is public, so every line
 // this script prints is public: only fixed codes and allowlisted Prisma
 // summary lines ever reach stdout.
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const FIXED_STAGING_REF = "ocbugvgojrunvenozsbx";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MODES = new Set(["status", "deploy"]);
+export const RESOLVE_MODE = "resolve-rolled-back";
+export const RESOLVE_CONFIRM_PREFIX = "resolve-";
+const MODES = new Set(["status", "deploy", RESOLVE_MODE]);
 // Mirrors scripts/staging-migration-apply.mjs. Runtime pool hints are accepted
 // within the same bounds (the shared runtime secret carries them) and then
 // dropped, since a migration connection never needs them. Every other key
@@ -28,7 +32,8 @@ const MIGRATION = "\\d{12,14}_[a-z0-9_]+";
 const MIGRATION_NAME = new RegExp(`^${MIGRATION}$`, "u");
 // Prisma's migration engine ignores PGOPTIONS; bound lock and statement time in its URL.
 export const MIGRATION_SESSION_OPTIONS = "-c lock_timeout=5000 -c statement_timeout=60000";
-const PRISMA_TIMEOUT_MS = 15 * 60 * 1000;
+// Per Prisma call. Both workflow jobs allow two calls plus setup (contract tested).
+export const PRISMA_TIMEOUT_MS = 15 * 60 * 1000;
 
 function decode(value) {
   try { return decodeURIComponent(value); } catch { return null; }
@@ -179,19 +184,83 @@ function prismaEnv(env, url) {
   };
 }
 
+/**
+ * Names of migrations Prisma reports as failed (finished_at empty, not rolled
+ * back): the list under "Following migration(s) have failed:" in `migrate
+ * status`, plus the P3009 "The `<name>` migration started at ... failed" header.
+ */
+export function failedMigrations(text) {
+  const lines = String(text ?? "").replace(ANSI, "").split(/\r?\n/u).map((line) => line.trim());
+  const names = new Set();
+  for (let index = 0; index < lines.length; index += 1) {
+    const failed = FAILED_HEADER.exec(lines[index]);
+    if (failed) names.add(failed[1]);
+    if (!/^Following migrations? have failed:$/u.test(lines[index])) continue;
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const name = lines[next].replace(/^[└├│─\s]+/u, "").replace(/\/$/u, "");
+      if (MIGRATION_NAME.test(name)) names.add(name);
+      else if (lines[next]) break;
+    }
+  }
+  return [...names];
+}
+
+function migrationDirectoryExists(name) {
+  return fs.existsSync(path.join(ROOT, "prisma", "migrations", name, "migration.sql"));
+}
+
+/**
+ * resolve-rolled-back takes the migration name and a confirmation from the
+ * workflow inputs (MIGRATE_MIGRATION_NAME, MIGRATE_CONFIRM = resolve-<name>).
+ * The name must be a migration of this checkout; checked before any connection.
+ */
+export function resolveRequestFailure(name, confirm, exists = migrationDirectoryExists) {
+  if (typeof name !== "string" || name.length > 200 || !MIGRATION_NAME.test(name)) return "STAGING_RESOLVE_MIGRATION_NAME_INVALID";
+  if (!exists(name)) return "STAGING_RESOLVE_MIGRATION_NOT_FOUND";
+  if (confirm !== `${RESOLVE_CONFIRM_PREFIX}${name}`) return "STAGING_RESOLVE_CONFIRM_MISMATCH";
+  return null;
+}
+
 function migrate(mode, runner, childEnv) {
   const result = runner(["migrate", mode], childEnv);
   if (result.error) return { code: 1, spawnFailed: true, lines: ["PRISMA_SPAWN_FAILED"] };
-  return { code: result.status ?? 1, lines: sanitizePrismaOutput(result.output), ...classifyPrismaOutput(result.output) };
+  return {
+    code: result.status ?? 1, lines: sanitizePrismaOutput(result.output), ...classifyPrismaOutput(result.output),
+    failed: failedMigrations(result.output),
+    mismatched: /not found locally|migrations table from your database are different/u.test(String(result.output ?? "")),
+  };
+}
+
+/**
+ * Marks one failed migration as rolled back, only when `migrate status` names
+ * exactly that migration as failed and the history has no other mismatch.
+ * Whether the database objects really rolled back (CONCURRENTLY index
+ * leftovers) is checked by a person first: docs/production-database-runbook.md
+ * section 5.2, steps 2-4.
+ */
+function resolveRolledBack(name, status, runner, childEnv) {
+  if (status.mismatched) return { code: 1, lines: [...status.lines, "STAGING_HISTORY_DIVERGED"] };
+  if (!status.failed.includes(name)) return { code: 1, lines: [...status.lines, "STAGING_RESOLVE_MIGRATION_NOT_FAILED"] };
+  const resolve = runner(["migrate", "resolve", "--rolled-back", name], childEnv);
+  if (resolve.error) return { code: 1, lines: ["PRISMA_SPAWN_FAILED"] };
+  const code = resolve.status ?? 1;
+  const lines = sanitizePrismaOutput(resolve.output);
+  return { code, lines: code === 0 ? [...lines, `STAGING_MIGRATION_ROLLED_BACK ${name}`] : [...lines, "STAGING_RESOLVE_FAILED"] };
 }
 
 /**
  * status: read-only report; pending migrations are a normal state (exit 0).
  * deploy: runs status first and refuses when history diverged, a migration
  * failed, or status itself errored.
+ * resolve-rolled-back: see resolveRolledBack.
  */
-export function run(mode, env = process.env, { runner = spawnPrisma, emit = console.log } = {}) {
+export function run(mode, env = process.env, { runner = spawnPrisma, emit = console.log, migrationExists = migrationDirectoryExists } = {}) {
   if (!MODES.has(mode)) return { code: 2, lines: ["STAGING_MIGRATE_MODE_INVALID"] };
+  const resolveName = env.MIGRATE_MIGRATION_NAME;
+  if (mode === RESOLVE_MODE) {
+    const failure = resolveRequestFailure(resolveName, env.MIGRATE_CONFIRM, migrationExists);
+    if (failure) return { code: 2, lines: [failure] };
+  }
   const target = parseStagingDatabaseUrl(env.STAGING_DATABASE_URL);
   if (target.failure) return { code: 1, lines: [target.failure] };
   for (const line of maskCommands(target)) emit(line);
@@ -199,7 +268,12 @@ export function run(mode, env = process.env, { runner = spawnPrisma, emit = cons
 
   const status = migrate("status", runner, childEnv);
   if (status.spawnFailed) return { code: status.code, lines: status.lines };
-  if (status.diverged) return { code: status.code || 1, lines: [...status.lines, "STAGING_HISTORY_DIVERGED"] };
+  if (mode === RESOLVE_MODE) return resolveRolledBack(resolveName, status, runner, childEnv);
+  if (status.diverged) {
+    // A failed migration blocks every later deploy until it is resolved (docs/launch/staging-auto-deploy.md).
+    const hint = status.failed.length > 0 && !status.mismatched ? ["STAGING_RESOLVE_REQUIRED"] : [];
+    return { code: status.code || 1, lines: [...status.lines, ...hint, "STAGING_HISTORY_DIVERGED"] };
+  }
   const pendingOnly = status.code === 1 && status.pending && !status.errored;
   if (status.code !== 0 && !pendingOnly) {
     return { code: status.code, lines: mode === "deploy" ? [...status.lines, "STAGING_STATUS_FAILED"] : status.lines };
