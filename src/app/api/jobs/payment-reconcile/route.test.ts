@@ -3,10 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   captureOperationalError: vi.fn(),
   runPendingPaymentReconciliation: vi.fn(),
+  alertStalePayUniRefundReservations: vi.fn(),
 }));
 
 vi.mock("@/lib/payment-pending-reconciliation", () => ({
   runPendingPaymentReconciliation: mocks.runPendingPaymentReconciliation,
+}));
+vi.mock("@/lib/payuni-refund-stale-reservations", () => ({
+  alertStalePayUniRefundReservations: mocks.alertStalePayUniRefundReservations,
 }));
 vi.mock("@/lib/monitoring", () => ({
   captureOperationalError: mocks.captureOperationalError,
@@ -34,6 +38,7 @@ beforeEach(() => {
   vi.stubEnv("JOB_SECRET", jobSecret);
   vi.stubEnv("CRON_SECRET", cronSecret);
   mocks.runPendingPaymentReconciliation.mockResolvedValue(SUMMARY);
+  mocks.alertStalePayUniRefundReservations.mockResolvedValue({ alerted: 0 });
 });
 
 afterEach(() => {
@@ -57,6 +62,7 @@ describe("/api/jobs/payment-reconcile", () => {
     expect(response.status).toBe(401);
     await expect(response.json()).resolves.toEqual({ error: "Unauthorized" });
     expect(mocks.runPendingPaymentReconciliation).not.toHaveBeenCalled();
+    expect(mocks.alertStalePayUniRefundReservations).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -71,6 +77,21 @@ describe("/api/jobs/payment-reconcile", () => {
     expect(mocks.runPendingPaymentReconciliation).toHaveBeenCalledOnce();
     // The route passes no caller input into the pass.
     expect(mocks.runPendingPaymentReconciliation).toHaveBeenCalledWith();
+    // A8-03 recheck r-2: the stale refund reservation warning runs once per pass, also without caller input.
+    expect(mocks.alertStalePayUniRefundReservations).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("still reconciles payments and answers 200 when the stale refund reservation scan fails", async () => {
+    mocks.alertStalePayUniRefundReservations.mockRejectedValue(new Error("synthetic scan failure"));
+
+    const response = await POST(request("POST", `Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true, ...SUMMARY });
+    expect(mocks.runPendingPaymentReconciliation).toHaveBeenCalledOnce();
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), {
+      source: "payment_reconcile_job", operation: "stale_refund_scan", status: "failed",
+    });
   });
 
   it.each(["disabled", "provider_unavailable"])("reports a skipped pass (%s) as a success", async (skipped) => {

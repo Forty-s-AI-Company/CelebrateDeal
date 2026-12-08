@@ -54,6 +54,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await db.auditLog.deleteMany({ where: { vendorId } });
+  await db.webhookEvent.deleteMany({ where: { vendorId } });
   await db.refundRecord.deleteMany({ where: { paymentTransactionId: transactionId } });
   await db.paymentTransaction.delete({ where: { id: transactionId } });
   await db.vendor.delete({ where: { id: vendorId } });
@@ -63,6 +64,7 @@ afterAll(async () => {
 describe("PayUni refund accounting identity on disposable PostgreSQL", () => {
   const base = {
     db,
+    vendorId,
     transactionId,
     gatewayFeeRefundCents: 0,
     platformFeeRefundCents: 0,
@@ -127,6 +129,13 @@ describe("PayUni refund accounting identity on disposable PostgreSQL", () => {
       { providerEventId: `close-${suffix}`, refundAmountCents: 1_000, status: "processed" },
       { providerEventId: expect.stringMatching(/^request:[0-9a-f]{32}$/), refundAmountCents: 500, status: "pending" },
     ]);
+    // A8-03: PayUni moved money that was not booked: an A8 manual reconciliation item names the reservation.
+    const pending = await db.refundRecord.findFirstOrThrow({ where: { paymentTransactionId: transactionId, status: "pending" } });
+    await expect(db.webhookEvent.findMany({ where: { vendorId }, select: { eventId: true, status: true, payload: true } })).resolves.toEqual([{
+      eventId: `manual:refund-completion:${pending.id}`,
+      status: "needs_manual_reconciliation",
+      payload: { reconciliation: expect.objectContaining({ failure: "provider_event_already_booked", matchedTransaction: transactionId, refundRecordId: pending.id, refundAmountCents: 500 }) },
+    }]);
     // Only the first refund is booked on the payment.
     await expect(db.paymentTransaction.findUnique({ where: { id: transactionId } })).resolves.toMatchObject({
       status: "partially_refunded",
