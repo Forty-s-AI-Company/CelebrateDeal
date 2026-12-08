@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { CloudflareStreamError, deleteStreamVideo } from "@/lib/cloudflare-stream";
 import { VIDEO_DELETED_STATUS, VIDEO_DELETING_STATUS } from "@/lib/video-deletion-status";
+import { acquireVideoDeletionLease, releaseVideoDeletionLease } from "@/lib/video-deletion-lease";
 
 /**
  * A8-09（R-20）：商家永久刪除「已封存且沒有任何引用」的影片。
@@ -23,7 +24,9 @@ export type VideoDeleteFailureReason =
   | "title_mismatch"
   | "referenced"
   | "state_conflict"
-  | "provider_failed";
+  | "provider_failed"
+  /** 排程或另一個重試正在呼叫影片服務；稍後再看結果即可。 */
+  | "in_progress";
 
 export type VideoDeleteResult =
   /** `shared`：另有其他影片列使用同一個 Stream uid，所以沒有呼叫 Cloudflare，只標記本列已刪除。 */
@@ -32,7 +35,7 @@ export type VideoDeleteResult =
   | { ok: false; reason: "referenced"; references: VideoReferences }
   | { ok: false; reason: "provider_failed"; providerCode: string; providerStatus: number | null };
 
-type Db = Pick<PrismaClient, "$transaction" | "video" | "videoDeletionRetry">;
+type Db = Pick<PrismaClient, "$transaction" | "video" | "videoDeletionRetry" | "$executeRaw">;
 
 const REFERENCE_LIST_LIMIT = 20;
 
@@ -125,6 +128,8 @@ export async function permanentlyDeleteVideo(input: {
    * 不會把「已封存」的影片推進刪除流程。
    */
   confirmTitle: string | null;
+  /** 商家手動重試用：呼叫 Cloudflare 前先取得與排程共用的租約（排程自己已持有租約，不需要）。 */
+  acquireLease?: boolean;
   deleteFromStream?: typeof deleteStreamVideo;
 }): Promise<VideoDeleteResult> {
   const { db, vendorId, videoId } = input;
@@ -170,6 +175,27 @@ export async function permanentlyDeleteVideo(input: {
   if (claimed.kind === "failure") return claimed.result;
   if (claimed.kind === "already_deleted") return { ok: true, alreadyDeleted: true, provider: "skipped" };
 
+  // 商家手動重試與排程不同時呼叫 Cloudflare：先取得租約，對方持有時退讓。
+  const needsProviderCall = Boolean(claimed.streamUid) && !claimed.shared;
+  const leased = Boolean(input.acquireLease) && needsProviderCall;
+  if (leased && !(await acquireVideoDeletionLease(db, { vendorId, videoId }))) {
+    return { ok: false, reason: "in_progress" };
+  }
+  try {
+    return await completeDeletion({ db, vendorId, videoId, claimed, deleteFromStream });
+  } finally {
+    if (leased) await releaseVideoDeletionLease(db, { vendorId, videoId });
+  }
+}
+
+async function completeDeletion(input: {
+  db: Db;
+  vendorId: string;
+  videoId: string;
+  claimed: Extract<Claimed, { kind: "claimed" }>;
+  deleteFromStream: typeof deleteStreamVideo;
+}): Promise<VideoDeleteResult> {
+  const { db, vendorId, videoId, claimed, deleteFromStream } = input;
   // 2) Cloudflare Stream：失敗就停在「刪除中」，之後可以重試。
   let provider: "deleted" | "not_found" | "skipped" | "shared" = claimed.shared ? "shared" : "skipped";
   if (claimed.streamUid && !claimed.shared) {

@@ -10,6 +10,7 @@ CREATE TABLE "VideoDeletionRetry" (
     "nextAttemptAt" TIMESTAMP(3) NOT NULL,
     "lastErrorCode" TEXT,
     "exhaustedAt" TIMESTAMP(3),
+    "leaseUntil" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 

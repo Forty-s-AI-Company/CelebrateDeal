@@ -27,6 +27,7 @@ const pageMessages: Record<string, { tone: "success" | "error"; text: string }> 
   video_deleted: { tone: "success", text: "影片已永久刪除，影片服務上的檔案也已移除。" },
   video_deleted_record_only: { tone: "success", text: "影片已從本平台永久移除；沒有刪除影片服務上的任何檔案。" },
   video_already_deleted: { tone: "success", text: "這支影片已經永久刪除。" },
+  video_delete_in_progress: { tone: "error", text: "系統正在處理這支影片的刪除，請稍後重新整理確認結果。" },
   video_delete_conflict: { tone: "error", text: "影片狀態剛好被其他操作改動，沒有完成刪除。請重新整理後再確認。" },
   video_delete_referenced: { tone: "error", text: "這支影片仍被直播或報名頁使用，請先解除綁定再刪除。" },
   video_delete_not_archived: { tone: "error", text: "只有已封存的影片可以永久刪除，請先封存。" },

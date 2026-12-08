@@ -173,7 +173,7 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
 
   const db = getDb();
   const before = await db.video.findFirst({ where: { id, vendorId: vendor.id }, select: { status: true } });
-  const result = await permanentlyDeleteVideo({ db, vendorId: vendor.id, videoId: id, confirmTitle });
+  const result = await permanentlyDeleteVideo({ db, vendorId: vendor.id, videoId: id, confirmTitle, acquireLease: true });
 
   if (!result.ok) {
     if (result.reason === "state_conflict") {
@@ -204,6 +204,7 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
       : result.reason === "title_mismatch" ? "video_delete_title_mismatch"
       : result.reason === "referenced" ? "video_delete_referenced"
       : result.reason === "state_conflict" ? "video_delete_conflict"
+      : result.reason === "in_progress" ? "video_delete_in_progress"
       : "video_delete_provider_failed";
     redirect(`/videos?error=${code}`);
   }

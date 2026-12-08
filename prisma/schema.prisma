@@ -641,6 +641,8 @@ model VideoDeletionRetry {
   nextAttemptAt DateTime
   lastErrorCode String?
   exhaustedAt   DateTime?
+  /// Set while a scheduled run or a merchant retry is calling Cloudflare; the other side backs off.
+  leaseUntil    DateTime?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 

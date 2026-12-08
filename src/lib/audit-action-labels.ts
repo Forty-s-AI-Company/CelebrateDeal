@@ -157,6 +157,7 @@ const ACTOR_LABELS: Readonly<Record<string, string>> = {
   platform_admin: "平台管理員",
   finance_admin: "平台財務",
   system: "系統",
+  scheduled_retry: "系統（自動重試）",
   anonymous: "未登入訪客",
 };
 
