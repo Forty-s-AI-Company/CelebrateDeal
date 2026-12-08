@@ -855,6 +855,26 @@ async function convergeFullRefundFulfillment(
   };
 }
 
+/**
+ * A8-03: the order-side rule of one refund. The booking below and the PayUni
+ * pre-provider check (assertCommerceOrderAcceptsPaymentRefund) both call it,
+ * so a refund the booking would refuse is refused before PayUni is called.
+ */
+function nextCommerceOrderRefundState(order: OrderRecord, amountCents: number) {
+  assertNonNegativeAmount(order.refundedAmountCents, "stored refunded amount");
+  const nextRefundedAmount = order.refundedAmountCents + amountCents;
+  if (!Number.isSafeInteger(nextRefundedAmount)) throw new CommerceOrderValidationError("Refund amount is too large.");
+  const nextStatus = deriveRefundOrderStatus({
+    paidAmountCents: order.paidAmountCents,
+    totalAmountCents: order.totalAmountCents,
+    refundedAmountCents: nextRefundedAmount,
+  });
+  if (order.status !== "paid" && order.status !== "partially_refunded") {
+    throw new CommerceOrderValidationError("Order cannot accept a refund.");
+  }
+  return { nextStatus, nextRefundedAmount };
+}
+
 /** Records an immutable provider refund after a guarded cumulative-order update. */
 export async function reconcileCommerceOrderRefund(
   tx: CommerceOrdersTransaction,
@@ -892,17 +912,7 @@ export async function reconcileCommerceOrderRefund(
   if (input.paymentTransactionId && order.primaryPaymentTransactionId !== input.paymentTransactionId) {
     throw new CommerceOrderValidationError("Refund payment transaction does not match order.");
   }
-  assertNonNegativeAmount(order.refundedAmountCents, "stored refunded amount");
-  const nextRefundedAmount = order.refundedAmountCents + input.amountCents;
-  if (!Number.isSafeInteger(nextRefundedAmount)) throw new CommerceOrderValidationError("Refund amount is too large.");
-  const nextStatus = deriveRefundOrderStatus({
-    paidAmountCents: order.paidAmountCents,
-    totalAmountCents: order.totalAmountCents,
-    refundedAmountCents: nextRefundedAmount,
-  });
-  if (order.status !== "paid" && order.status !== "partially_refunded") {
-    throw new CommerceOrderValidationError("Order cannot accept a refund.");
-  }
+  const { nextStatus, nextRefundedAmount } = nextCommerceOrderRefundState(order, input.amountCents);
 
   const updated = await tx.commerceOrder.updateMany({
     where: { id: order.id, vendorId: input.vendorId, status: order.status, refundedAmountCents: order.refundedAmountCents },
@@ -984,12 +994,7 @@ export async function reconcileCommerceOrderRefundForPayment(
   assertOpaqueId(input.paymentTransactionId, "paymentTransactionId");
   const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
   if (!order) return null;
-  // A7 (R-08): an oversold payment's order never became paid, so it has no
-  // paid amount to refund against (CommerceOrderRefund stays empty and the
-  // order unchanged). Only an order that carries this payment's oversold
-  // event takes this branch; any other unpaid order still refuses a refund.
-  if (OVERSOLD_ORDER_STATUSES.has(order.status)
-    && await eventExists(tx, input.vendorId, order.id, oversoldEventDedupKey(input.paymentTransactionId))) {
+  if (await isOversoldRefundOrder(tx, input.vendorId, order, input.paymentTransactionId)) {
     await recordCommerceOrderOversoldRefund(tx, { ...input, order });
     return null;
   }
@@ -998,4 +1003,33 @@ export async function reconcileCommerceOrderRefundForPayment(
     orderId: order.id,
     paymentTransactionId: input.paymentTransactionId,
   });
+}
+
+/**
+ * A7 (R-08): an oversold payment's order never became paid, so it has no
+ * paid amount to refund against (CommerceOrderRefund stays empty and the
+ * order unchanged). Only an order that carries this payment's oversold event
+ * takes this branch; any other unpaid order still refuses a refund.
+ */
+async function isOversoldRefundOrder(tx: CommerceOrdersTransaction, vendorId: string, order: OrderRecord, paymentTransactionId: string) {
+  return OVERSOLD_ORDER_STATUSES.has(order.status)
+    && Boolean(await eventExists(tx, vendorId, order.id, oversoldEventDedupKey(paymentTransactionId)));
+}
+
+/**
+ * A8-03: the same order-side decision as reconcileCommerceOrderRefundForPayment,
+ * without writing anything. The PayUni refund calls it before the provider
+ * request; it throws exactly when the booking after the provider would.
+ */
+export async function assertCommerceOrderAcceptsPaymentRefund(
+  tx: CommerceOrdersTransaction,
+  input: { vendorId: string; paymentTransactionId: string; amountCents: number },
+) {
+  assertOpaqueId(input.vendorId, "vendorId");
+  assertOpaqueId(input.paymentTransactionId, "paymentTransactionId");
+  assertPositiveAmount(input.amountCents, "amountCents");
+  const order = await canonicalOrderForPayment(tx, input.vendorId, input.paymentTransactionId);
+  if (!order) return;
+  if (await isOversoldRefundOrder(tx, input.vendorId, order, input.paymentTransactionId)) return;
+  nextCommerceOrderRefundState(order, input.amountCents);
 }
