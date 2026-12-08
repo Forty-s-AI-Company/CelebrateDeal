@@ -8,16 +8,21 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
 
+import { loginSourceEmailRateLimitKey } from "@/lib/auth-rate-limits";
+import { DISCOUNT_CODE_IP_RATE_LIMIT } from "@/lib/discount-code-lookup-throttle";
 import {
   checkRateLimit,
   FAIL_CLOSED_RATE_LIMIT_SCOPES,
+  FALLBACK_RATE_LIMIT_SCOPES,
   getRateLimitProviderStatus,
   inMemoryRateLimitBucketCountForTests,
-  MEMORY_BUCKET_CAPACITY,
+  isFailClosedRateLimitScope,
+  MEMORY_BUCKETS_PER_SCOPE,
   RATE_LIMIT_ALERT_INTERVAL_MS,
   rateLimitScope,
   resetInMemoryRateLimitForTests,
   UPSTASH_FAILURE_COOLDOWN_MS,
+  UPSTASH_FAILURES_BEFORE_COOLDOWN,
   UPSTASH_REQUEST_TIMEOUT_MS,
 } from "@/lib/rate-limit";
 
@@ -47,6 +52,25 @@ function failingFetch() {
   return vi.fn(async (): Promise<Response> => {
     throw new Error("network unavailable");
   });
+}
+
+/** Rejects like AbortSignal.timeout does, without waiting for it. */
+function timingOutFetch() {
+  return vi.fn(async (): Promise<Response> => {
+    throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  });
+}
+
+function useFakeClock() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
+}
+
+/** Puts this instance into the Upstash cooldown with one timed-out call. */
+async function enterCooldown() {
+  vi.stubGlobal("fetch", timingOutFetch());
+  await checkRateLimit(request("198.51.100.250"), "analytics", 1_000, 60_000);
+  vi.unstubAllGlobals();
 }
 
 beforeEach(() => {
@@ -94,6 +118,18 @@ describe("rate limit providers", () => {
     expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
+  it("sends a long key to Upstash as a fixed-length hash under its scope", async () => {
+    configureUpstash();
+    const fetchMock = vi.fn(async () => upstashResult(1));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await checkRateLimit(request(), `login-source-email:${"a".repeat(5_000)}`, 5, 60_000);
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const sentKey = JSON.parse(String(init?.body))[3] as string;
+    expect(sentKey).toMatch(/^celebratedeal:rl:login-source-email:sha256:[0-9a-f]{64}$/);
+  });
+
   it.each([
     ["REST URL", upstashRestUrlEnvKey],
     ["REST credential", upstashRestCredentialEnvKey],
@@ -117,8 +153,7 @@ describe("rate limit providers", () => {
 
   it("falls back to the per-instance memory limiter when the Upstash request fails, and still blocks past the limit", async () => {
     configureUpstash();
-    const fetchMock = failingFetch();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", failingFetch());
 
     expect(await checkRateLimit(request(), "checkout", 2, 60_000)).toBeNull();
     expect(await checkRateLimit(request(), "checkout", 2, 60_000)).toBeNull();
@@ -130,9 +165,49 @@ describe("rate limit providers", () => {
     expect(await checkRateLimit(request("203.0.113.11"), "checkout", 2, 60_000)).toBeNull();
   });
 
+  it("sends a single failed request to the fallback without a cooldown, and cools down after consecutive failures (MINOR-2)", async () => {
+    useFakeClock();
+    configureUpstash();
+    const fetchMock = failingFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (let attempt = 1; attempt < UPSTASH_FAILURES_BEFORE_COOLDOWN; attempt += 1) {
+      expect(await checkRateLimit(request(), "checkout", 100, 60_000)).toBeNull();
+    }
+    // One success in between resets the count of consecutive failures.
+    fetchMock.mockImplementationOnce(async () => upstashResult(1));
+    expect(await checkRateLimit(request(), "checkout", 100, 60_000)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN);
+
+    for (let attempt = 1; attempt <= UPSTASH_FAILURES_BEFORE_COOLDOWN; attempt += 1) {
+      await checkRateLimit(request(), "checkout", 100, 60_000);
+    }
+    const callsBeforeCooldown = fetchMock.mock.calls.length;
+    await checkRateLimit(request(), "checkout", 100, 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeCooldown);
+  });
+
+  it("does not let a request-specific refusal put the instance into a cooldown", async () => {
+    configureUpstash();
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: "ERR max requests limit exceeded" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (let attempt = 0; attempt < UPSTASH_FAILURES_BEFORE_COOLDOWN + 2; attempt += 1) {
+      expect(await checkRateLimit(request(), "checkout", 100, 60_000)).toBeNull();
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN + 2);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: expect.stringMatching(/^provider_rejected:/) }),
+      expect.objectContaining({ status: "memory_fallback", operation: "checkout" }),
+      expect.anything(),
+    );
+    expect(JSON.stringify(mocks.captureOperationalError.mock.calls)).not.toContain("max requests");
+  });
+
   it.each([
     ["an HTTP failure", () => new Response(JSON.stringify({ result: [1, 60_000] }), { status: 500 })],
-    ["an error payload", () => new Response(JSON.stringify({ error: "rate limiter failed" }), { status: 200 })],
+    ["an error payload with an HTTP error", () => new Response(JSON.stringify({ error: "rate limiter failed" }), { status: 500 })],
     ["malformed JSON", () => new Response("{", { status: 200 })],
     ["a malformed result type", () => new Response(JSON.stringify({ result: "invalid" }), { status: 200 })],
     ["a malformed result tuple", () => new Response(JSON.stringify({ result: [1] }), { status: 200 })],
@@ -144,7 +219,7 @@ describe("rate limit providers", () => {
 
     expect(await checkRateLimit(request(), "checkout", 1, 60_000)).toBeNull();
     expect((await checkRateLimit(request(), "checkout", 1, 60_000))?.status).toBe(429);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(mocks.captureOperationalError).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ status: "memory_fallback", operation: "checkout" }),
@@ -152,7 +227,7 @@ describe("rate limit providers", () => {
     );
   });
 
-  it("falls back to memory when Upstash does not answer within the timeout", async () => {
+  it("falls back to memory and cools down at once when Upstash does not answer within the timeout", async () => {
     configureUpstash();
     const fetchMock = vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
@@ -177,12 +252,11 @@ describe("rate limit providers", () => {
   });
 
   it("skips Upstash during the cooldown and returns to it once it answers again", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
+    useFakeClock();
     configureUpstash();
     let healthy = false;
     const fetchMock = vi.fn(async () => {
-      if (!healthy) throw new Error("network unavailable");
+      if (!healthy) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       return upstashResult(7, 30_000);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -205,11 +279,55 @@ describe("rate limit providers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("alerts at most once per interval per instance and reports how many alerts it held back, without personal data", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
+  it("lets exactly one request probe Upstash when the cooldown ends; the others stay on the fallback (MINOR-1)", async () => {
+    useFakeClock();
     configureUpstash();
-    vi.stubGlobal("fetch", failingFetch());
+    await enterCooldown();
+    vi.advanceTimersByTime(UPSTASH_FAILURE_COOLDOWN_MS);
+
+    let answerProbe: (response: Response) => void = () => undefined;
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { answerProbe = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const probe = checkRateLimit(request(), "live-updates-read", 100, 60_000);
+    const others = await Promise.all(Array.from({ length: 20 }, (_, index) => (
+      checkRateLimit(request(`198.51.100.${index + 1}`), "live-updates-read", 100, 60_000)
+    )));
+    expect(others.every((response) => response === null)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    answerProbe(upstashResult(1));
+    expect(await probe).toBeNull();
+
+    fetchMock.mockImplementation(async () => upstashResult(1));
+    await checkRateLimit(request(), "live-updates-read", 100, 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not end a cooldown when a request that started before it succeeds late (MINOR-1)", async () => {
+    useFakeClock();
+    configureUpstash();
+    let answerSlow: (response: Response) => void = () => undefined;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { answerSlow = resolve; }))
+      .mockImplementationOnce(async () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const slow = checkRateLimit(request(), "checkout", 100, 60_000);
+    await checkRateLimit(request(), "checkout", 100, 60_000);
+    answerSlow(upstashResult(1));
+    expect(await slow).toBeNull();
+
+    await checkRateLimit(request(), "checkout", 100, 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("alerts at most once per status and interval per instance, reports how many it held back, and carries no personal data", async () => {
+    useFakeClock();
+    configureUpstash();
+    vi.stubGlobal("fetch", timingOutFetch());
 
     for (let index = 0; index < 5; index += 1) {
       await checkRateLimit(request(), `login-source-email:${syntheticEmail}`, 100, 60_000);
@@ -221,47 +339,79 @@ describe("rate limit providers", () => {
       { fingerprint: ["rate-limit-provider-unavailable"], level: "error" },
     );
 
+    // Another status has its own interval.
+    await checkRateLimit(request(), "password-reset-request", 5, 60_000);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(2);
+    expect(mocks.captureOperationalError).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: "fail_closed", operation: "password-reset-request" }),
+      expect.anything(),
+    );
+
     vi.advanceTimersByTime(RATE_LIMIT_ALERT_INTERVAL_MS - 1);
     await checkRateLimit(request(), "login-source", 100, 60_000);
-    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(2);
 
     vi.advanceTimersByTime(1);
     await checkRateLimit(request(), "login-source", 100, 60_000);
-    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(2);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(3);
     expect(mocks.captureOperationalError).toHaveBeenLastCalledWith(
       expect.any(Error),
       expect.objectContaining({ status: "memory_fallback", operation: "login-source", suppressedEvents: 5 }),
       expect.anything(),
     );
 
+    // The error argument is only classified into a fixed category by
+    // captureOperationalError (monitoring.test.ts covers that); the context
+    // and options are what this module controls.
     const reported = JSON.stringify(mocks.captureOperationalError.mock.calls.map((call) => call.slice(1)));
     expect(reported).not.toContain(syntheticEmail);
     expect(reported).not.toContain(syntheticIp);
     expect(reported).not.toContain(upstashCredential);
   });
 
+  it("reports and fails closed a key whose prefix is not a plain scope (NIT-1)", async () => {
+    useFakeClock();
+    configureUpstash();
+    vi.stubGlobal("fetch", timingOutFetch());
+
+    const unavailable = await checkRateLimit(request(), syntheticEmail, 5, 60_000);
+
+    expect(unavailable?.status).toBe(503);
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: "fail_closed", operation: "unknown" }),
+      expect.anything(),
+    );
+    expect(JSON.stringify(mocks.captureOperationalError.mock.calls.map((call) => call.slice(1)))).not.toContain(syntheticEmail);
+  });
+
   it.each([...FAIL_CLOSED_RATE_LIMIT_SCOPES])("keeps the high-risk scope %s fail-closed while Upstash is unavailable", async (scope) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
+    useFakeClock();
     configureUpstash();
     const fetchMock = failingFetch();
     vi.stubGlobal("fetch", fetchMock);
     const key = `${scope}:user-synthetic`;
 
+    // A single failure already refuses this request.
     const unavailable = await checkRateLimit(request(), key, 5, 60_000);
     expect(unavailable?.status).toBe(503);
     expect(unavailable?.headers.get("Retry-After")).toBe("30");
-    // Still refused during the cooldown, without another Upstash call.
-    expect((await checkRateLimit(request(), key, 5, 60_000))?.status).toBe(503);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
       expect.any(Error),
       expect.objectContaining({ status: "fail_closed", operation: scope }),
       expect.anything(),
     );
+
+    for (let attempt = 1; attempt < UPSTASH_FAILURES_BEFORE_COOLDOWN; attempt += 1) {
+      expect((await checkRateLimit(request(), key, 5, 60_000))?.status).toBe(503);
+    }
+    // Cooling down now: still refused, without another Upstash call.
+    expect((await checkRateLimit(request(), key, 5, 60_000))?.status).toBe(503);
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN);
     expect(inMemoryRateLimitBucketCountForTests()).toBe(0);
 
-    // A low-risk scope on the same instance keeps working on the fallback.
+    // A fallback scope on the same instance keeps working.
     expect(await checkRateLimit(request(), "checkout", 5, 60_000)).toBeNull();
 
     // Back on Upstash after the cooldown.
@@ -270,50 +420,54 @@ describe("rate limit providers", () => {
     expect(await checkRateLimit(request(), key, 5, 60_000)).toBeNull();
   });
 
-  it("names only fail-closed scopes that a caller actually uses", () => {
-    const sourceRoot = path.join(process.cwd(), "src");
-    const sources = readdirSync(sourceRoot, { recursive: true, encoding: "utf8" })
-      .filter((file) => /\.(ts|tsx)$/.test(file) && !/\.test\.tsx?$/.test(file) && !file.endsWith(path.join("lib", "rate-limit.ts")))
-      .map((file) => readFileSync(path.join(sourceRoot, file), "utf8"))
-      .filter((source) => source.includes("checkRateLimit("));
-    for (const scope of FAIL_CLOSED_RATE_LIMIT_SCOPES) {
-      const used = sources.some((source) => source.includes(`"${scope}"`) || source.includes(`\`${scope}:`));
-      expect(used, scope).toBe(true);
+  it("does not let a flood of new keys in one scope reset counts in another scope or in its own (MAJOR-1)", async () => {
+    useFakeClock();
+    configureUpstash();
+    await enterCooldown();
+
+    // The attacker's own login source is over its limit on the fallback.
+    expect(await checkRateLimit(request(), "login-source", 2, 15 * 60_000)).toBeNull();
+    expect(await checkRateLimit(request(), "login-source", 2, 15 * 60_000)).toBeNull();
+    expect((await checkRateLimit(request(), "login-source", 2, 15 * 60_000))?.status).toBe(429);
+
+    // Then floods one scope with fresh keys (as forged grant ids would).
+    const firstGrant = "buyer-support-grant:grant-0";
+    expect(await checkRateLimit(request(), firstGrant, 1, 60_000)).toBeNull();
+    for (let index = 1; index < MEMORY_BUCKETS_PER_SCOPE + 100; index += 1) {
+      await checkRateLimit(request(), `buyer-support-grant:grant-${index}`, 10, 60_000);
     }
+
+    expect(inMemoryRateLimitBucketCountForTests("buyer-support-grant")).toBe(MEMORY_BUCKETS_PER_SCOPE);
+    // A new key in the full scope is refused instead of evicting a live count.
+    const refused = await checkRateLimit(request(), "buyer-support-grant:grant-new", 10, 60_000);
+    expect(refused?.status).toBe(429);
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: "memory_scope_full", operation: "buyer-support-grant" }),
+      expect.anything(),
+    );
+    // Earlier counts survive: the first grant and the login source still block.
+    expect((await checkRateLimit(request(), firstGrant, 1, 60_000))?.status).toBe(429);
+    expect((await checkRateLimit(request(), "login-source", 2, 15 * 60_000))?.status).toBe(429);
+    // Other scopes still take new keys.
+    expect(await checkRateLimit(request("198.51.100.77"), "login-source", 2, 15 * 60_000)).toBeNull();
   });
 
-  it("derives the alert scope from the key prefix only", () => {
-    expect(rateLimitScope(`login-source-email:${syntheticEmail}`)).toBe("login-source-email");
-    expect(rateLimitScope("checkout")).toBe("checkout");
-  });
-
-  it("keeps the in-memory buckets under the capacity when every window is live", async () => {
+  it("sweeps expired buckets of a full scope before refusing a new key", async () => {
+    useFakeClock();
     vi.stubEnv("RATE_LIMIT_PROVIDER", "memory");
 
-    for (let index = 0; index < MEMORY_BUCKET_CAPACITY + 50; index += 1) {
-      await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: `client-${index}` });
-    }
-    expect(inMemoryRateLimitBucketCountForTests()).toBeLessThanOrEqual(MEMORY_BUCKET_CAPACITY);
-    // The newest window survived the eviction and still counts.
-    const last = `client-${MEMORY_BUCKET_CAPACITY + 49}`;
-    expect((await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: last }))?.status).toBe(429);
-  });
-
-  it("sweeps expired windows before evicting live ones when the memory limiter is full", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
-    vi.stubEnv("RATE_LIMIT_PROVIDER", "memory");
-
-    for (let index = 0; index < MEMORY_BUCKET_CAPACITY - 1; index += 1) {
+    for (let index = 0; index < MEMORY_BUCKETS_PER_SCOPE - 1; index += 1) {
       await checkRateLimit(request(), "unit", 1, 1_000, { clientIp: `short-${index}` });
     }
     await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: "long-lived" });
-    expect(inMemoryRateLimitBucketCountForTests()).toBe(MEMORY_BUCKET_CAPACITY);
+    expect(inMemoryRateLimitBucketCountForTests("unit")).toBe(MEMORY_BUCKETS_PER_SCOPE);
+    expect((await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: "too-early" }))?.status).toBe(429);
 
     vi.advanceTimersByTime(1_000);
     expect(await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: "client-new" })).toBeNull();
-    expect(inMemoryRateLimitBucketCountForTests()).toBe(2);
-    // The live window was not evicted: it still blocks.
+    expect(inMemoryRateLimitBucketCountForTests("unit")).toBe(2);
+    // The live window was not dropped: it still blocks.
     expect((await checkRateLimit(request(), "unit", 1, 60_000, { clientIp: "long-lived" }))?.status).toBe(429);
   });
 
@@ -324,6 +478,14 @@ describe("rate limit providers", () => {
     expect(await checkRateLimit(request(), longKey, 1, 60_000)).toBeNull();
     expect((await checkRateLimit(request(), longKey, 1, 60_000))?.status).toBe(429);
     expect(inMemoryRateLimitBucketCountForTests()).toBe(1);
+  });
+
+  it("derives the alert scope from a fixed key prefix only (NIT-1)", () => {
+    expect(rateLimitScope("login-source-email:0123abcd")).toBe("login-source-email");
+    expect(rateLimitScope("checkout")).toBe("checkout");
+    expect(rateLimitScope(syntheticEmail)).toBe("unknown");
+    expect(rateLimitScope(`${syntheticEmail}:x`)).toBe("unknown");
+    expect(rateLimitScope("Login-Source:x")).toBe("unknown");
   });
 
   it("allows an Upstash result within the limit", async () => {
@@ -385,5 +547,128 @@ describe("rate limit providers", () => {
       externalRequired: true,
       configured: true,
     });
+  });
+});
+
+/**
+ * MINOR-3: every scope a caller passes to checkRateLimit must be classified
+ * as fail-closed or fallback, so a new scope cannot ship without that
+ * decision. The scan is static: it reads the key argument (the second one) of
+ * every call in src/ and takes the string literals and template prefixes in it.
+ */
+describe("rate limit scope classification", () => {
+  const SRC = path.join(process.cwd(), "src");
+  /** Key expressions that are not literals, resolved here. */
+  const RESOLVED_KEY_EXPRESSIONS: Record<string, string> = {
+    "DISCOUNT_CODE_IP_RATE_LIMIT.key": DISCOUNT_CODE_IP_RATE_LIMIT.key,
+    "loginSourceEmailRateLimitKey(email)": loginSourceEmailRateLimitKey("synthetic@example.test"),
+  };
+
+  function sourceFiles() {
+    return readdirSync(SRC, { recursive: true, encoding: "utf8" })
+      .filter((file) => /\.(ts|tsx)$/.test(file) && !/\.test\.tsx?$/.test(file))
+      .map((file) => ({ file: file.split(path.sep).join("/"), source: readFileSync(path.join(SRC, file), "utf8") }))
+      .filter(({ file, source }) => file !== "lib/rate-limit.ts" && source.includes("checkRateLimit("));
+  }
+
+  function skipQuoted(source: string, start: number) {
+    const quote = source[start];
+    for (let index = start + 1; index < source.length; index += 1) {
+      if (source[index] === "\\") index += 1;
+      else if (quote === "`" && source.startsWith("${", index)) index = skipBraces(source, index + 1);
+      else if (source[index] === quote) return index;
+    }
+    throw new Error("unterminated string");
+  }
+
+  function skipBraces(source: string, open: number) {
+    let depth = 0;
+    for (let index = open; index < source.length; index += 1) {
+      const char = source[index];
+      if (char === "\"" || char === "'" || char === "`") index = skipQuoted(source, index);
+      else if (char === "{") depth += 1;
+      else if (char === "}" && (depth -= 1) === 0) return index;
+    }
+    throw new Error("unbalanced braces");
+  }
+
+  /** Top-level arguments of the call whose "(" is at `open`. */
+  function callArguments(source: string, open: number) {
+    const args: string[] = [];
+    let depth = 0;
+    let start = open + 1;
+    for (let index = open + 1; index < source.length; index += 1) {
+      const char = source[index];
+      if (char === "\"" || char === "'" || char === "`") index = skipQuoted(source, index);
+      else if ("([{".includes(char)) depth += 1;
+      else if (")]}".includes(char)) {
+        if (depth === 0) {
+          args.push(source.slice(start, index).trim());
+          return args;
+        }
+        depth -= 1;
+      } else if (char === "," && depth === 0) {
+        args.push(source.slice(start, index).trim());
+        start = index + 1;
+      }
+    }
+    throw new Error("unterminated call");
+  }
+
+  function scopesOf(keyExpression: string) {
+    const resolved = RESOLVED_KEY_EXPRESSIONS[keyExpression];
+    if (resolved) return [rateLimitScope(resolved)];
+    const scopes: string[] = [];
+    for (const match of keyExpression.matchAll(/(===|!==)?\s*"([^"]*)"/g)) {
+      if (!match[1]) scopes.push(rateLimitScope(match[2]));
+    }
+    for (const match of keyExpression.matchAll(/`([^`]*)`/g)) scopes.push(rateLimitScope(match[1].split("${")[0]));
+    return scopes;
+  }
+
+  function usedScopes() {
+    const found = new Map<string, string[]>();
+    const unresolved: string[] = [];
+    for (const { file, source } of sourceFiles()) {
+      for (const match of source.matchAll(/\bcheckRateLimit\(/g)) {
+        const keyExpression = callArguments(source, match.index + match[0].length - 1)[1] ?? "";
+        const scopes = scopesOf(keyExpression);
+        if (scopes.length === 0) unresolved.push(`${file}: ${keyExpression}`);
+        for (const scope of scopes) found.set(scope, [...(found.get(scope) ?? []), file]);
+      }
+    }
+    return { found, unresolved };
+  }
+
+  it("finds every call and resolves its key", () => {
+    const { found, unresolved } = usedScopes();
+    expect(unresolved).toEqual([]);
+    // Sanity: the scan sees the callers named in the review (about 60 scopes in 50+ files).
+    expect(found.size).toBeGreaterThan(50);
+    expect(found.has("login-source-email")).toBe(true);
+    expect(found.has("checkout-discount-code")).toBe(true);
+    expect(found.has("live-chat-write")).toBe(true);
+  });
+
+  it("classifies every scope a caller uses as fail-closed or fallback, never both", () => {
+    const { found } = usedScopes();
+    const unclassified = [...found.entries()]
+      .filter(([scope]) => !FAIL_CLOSED_RATE_LIMIT_SCOPES.has(scope) && !FALLBACK_RATE_LIMIT_SCOPES.has(scope))
+      .map(([scope, files]) => `${scope} (${[...new Set(files)].join(", ")})`);
+    expect(unclassified).toEqual([]);
+    expect([...FAIL_CLOSED_RATE_LIMIT_SCOPES].filter((scope) => FALLBACK_RATE_LIMIT_SCOPES.has(scope))).toEqual([]);
+  });
+
+  it("lists no scope that no caller uses", () => {
+    const { found } = usedScopes();
+    const stale = [...FAIL_CLOSED_RATE_LIMIT_SCOPES, ...FALLBACK_RATE_LIMIT_SCOPES].filter((scope) => !found.has(scope));
+    expect(stale).toEqual([]);
+  });
+
+  it("fails closed a scope that is in neither list", () => {
+    expect(isFailClosedRateLimitScope("not-classified")).toBe(true);
+    expect(isFailClosedRateLimitScope("unknown")).toBe(true);
+    expect(isFailClosedRateLimitScope("password-reset-confirm")).toBe(true);
+    expect(isFailClosedRateLimitScope("login-source")).toBe(false);
   });
 });

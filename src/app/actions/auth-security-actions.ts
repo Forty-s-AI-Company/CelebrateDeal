@@ -17,7 +17,7 @@ import { clearSessionCookies, writeSessionCookie } from "@/lib/session-cookie";
 import { accountSecurityPath, signedInHomePath } from "@/lib/vendor-roles";
 import { getCanonicalAppUrl } from "@/lib/app-url";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
-import { getLoginSourceLimit } from "@/lib/auth-rate-limits";
+import { getLoginSourceLimit, loginAuditEmail, loginSourceEmailRateLimitKey, MAX_LOGIN_EMAIL_LENGTH } from "@/lib/auth-rate-limits";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { isAllowedSmokeTestRecipient } from "@/lib/email";
@@ -81,26 +81,33 @@ export async function loginAction(formData: FormData) {
     redirect(`/login?error=${sourceRateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
   }
 
-  const sourceEmailRateLimited = await checkRateLimit(
-    rateLimitRequest,
-    `login-source-email:${email}`,
-    LOGIN_SOURCE_EMAIL_LIMIT,
-    LOGIN_RATE_LIMIT_WINDOW_MS,
-  );
-  if (sourceEmailRateLimited) {
-    redirect(`/login?error=${sourceEmailRateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
-  }
-  // Account layer (#462 m4): bounds password guessing against one address
-  // across any number of source IPs, independent of RATE_LIMIT_PROVIDER. Keyed
-  // by the submitted address, so the answer does not reveal whether it exists.
-  const accountRateLimited = email ? await checkAccountRateLimit("login_account", email) : null;
-  if (accountRateLimited) {
-    redirect(`/login?error=${accountRateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
+  // A8-02 (MAJOR-2): no address is longer than this. An over-long value is a
+  // failed login before it reaches a limiter key, the account counter or the
+  // credential check; the source limit above has already counted it.
+  const emailTooLong = email.length > MAX_LOGIN_EMAIL_LENGTH;
+  if (!emailTooLong) {
+    const sourceEmailRateLimited = await checkRateLimit(
+      rateLimitRequest,
+      loginSourceEmailRateLimitKey(email),
+      LOGIN_SOURCE_EMAIL_LIMIT,
+      LOGIN_RATE_LIMIT_WINDOW_MS,
+    );
+    if (sourceEmailRateLimited) {
+      redirect(`/login?error=${sourceEmailRateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
+    }
+    // Account layer (#462 m4): bounds password guessing against one address
+    // across any number of source IPs, independent of RATE_LIMIT_PROVIDER. Keyed
+    // by the submitted address, so the answer does not reveal whether it exists.
+    const accountRateLimited = email ? await checkAccountRateLimit("login_account", email) : null;
+    if (accountRateLimited) {
+      redirect(`/login?error=${accountRateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
+    }
   }
 
-  const auth = await authenticateUser(email, password);
+  const auth = emailTooLong ? null : await authenticateUser(email, password);
   if (!auth) {
-    await writeAuditLog({ actorLabel: "anonymous", action: "login_failed", targetType: "Auth", targetId: email, after: { email } });
+    const audited = loginAuditEmail(email);
+    await writeAuditLog({ actorLabel: "anonymous", action: "login_failed", targetType: "Auth", targetId: audited.email, after: audited });
     redirect("/login?error=1");
   }
   // #462 M1: an account without an active membership (for example a member
@@ -261,6 +268,17 @@ export async function requestPasswordResetAction(formData: FormData) {
 export async function confirmPasswordResetAction(formData: FormData) {
   await assertServerActionSecurity(formData);
   const token = text(formData, "token");
+  // A8-02 (MINOR-4): the same source limit as /api/auth/password-reset/confirm,
+  // before any token lookup or password hashing (fail-closed scope).
+  const rateLimited = await checkRateLimit(
+    new Request(getCanonicalAppUrl(), { headers: forwardedRequestHeaders(await headers()) }),
+    "password-reset-confirm",
+    10,
+    60_000,
+  );
+  if (rateLimited) {
+    redirect(`/password-reset/confirm?token=${encodeURIComponent(token)}&error=${rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
+  }
   const password = text(formData, "password");
   const confirmPassword = text(formData, "confirmPassword");
   const { consumePasswordResetToken, findPasswordResetTokenAccount } = await import("@/lib/password-reset");

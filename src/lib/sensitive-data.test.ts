@@ -120,6 +120,7 @@ describe("deriveSensitiveDataKey compatibility", () => {
     ["live-draw-entry-source:r2:6f1c0d94b7a35e28", "e599a1d3275373b020722ccd0bbf6ece588b78cf5cb9d1625be4a9d2d4660b47"],
     ["discount-code-preview:r2:d8bba2d4622a57ff", "807af66062ba480a7ebc512a41f65f677175cdd4c38eea96f8cc393dc2d4dfd7"],
     ["mfa-enrollment-email-code:r2:c572729e0643518c", "b438363dda36428c4f5d82bba1ee23355faa63cb3f69092c2ce2c4fd574eec16"],
+    ["login-source-email-rate-limit:r2:c40a9ad0ddf0bb43", "ee47d757bed7ec4ea504782e697c8afa1dbb793445a0ecb5d30f12bb0199df64"],
   ];
 
   it.each(GOLDEN_KEYS)("keeps the %s key byte-identical", (purpose, expectedHex) => {

@@ -146,15 +146,29 @@ Production：
 `checkRateLimit`（`src/lib/rate-limit.ts`）在 `RATE_LIMIT_PROVIDER=upstash_redis` 時：
 
 1. **逾時**：每次呼叫 Upstash 最多等 800 毫秒（`UPSTASH_REQUEST_TIMEOUT_MS`）。
-2. **備援**：Upstash 拋錯、逾時、回 HTTP 錯誤或格式不對時，改用同一個 key 與同樣的上限在這個執行個體的記憶體計數，超過上限一樣回 429。
-3. **冷卻與恢復**：失敗後這個執行個體 15 秒內（`UPSTASH_FAILURE_COOLDOWN_MS`）不再呼叫 Upstash，直接用備援，避免每個請求都等逾時；15 秒後的下一個請求再試 Upstash，成功就回到 Upstash。
-4. **容量上限**：記憶體最多 10,000 個計數桶（`MEMORY_BUCKET_CAPACITY`）；滿了先清過期的，仍滿就丟最舊的 1,000 個。超過 200 字的 key 以 SHA-256 存放。
-5. **故障時仍拒絕（503）的高風險 scope**（`FAIL_CLOSED_RATE_LIMIT_SCOPES`，key 第一個 `:` 前面的部分）：
-   - `password-reset-request`、`password-reset-confirm`、`password-reset-smoke`：重設密碼信與重設 token，少量、可稍後再試；備援是每個執行個體各自計數，等於把寄信與猜 token 的上限放大。
+2. **什麼算故障**：連線失敗、逾時、HTTP 錯誤、回應格式不對，以及 Upstash 回 200 但拒絕執行（例如**額度用完、儲存空間滿**、指令太大）。這些都會讓那個請求改用備援。
+3. **備援**：同一個 key、同樣的上限，在這個執行個體的記憶體計數，超過上限一樣回 429。
+4. **冷卻**：逾時一次，或連續 3 次其他失敗（`UPSTASH_FAILURES_BEFORE_COOLDOWN`），這個執行個體就 15 秒內（`UPSTASH_FAILURE_COOLDOWN_MS`）不再呼叫 Upstash，直接用備援，避免每個請求都等逾時。單次的其他失敗只讓那一個請求走備援；Upstash 回 200 但拒絕執行不算進連續失敗。
+5. **恢復**：冷卻結束時只讓**一個**請求去試 Upstash，其他請求繼續用備援；這個請求成功才回到 Upstash，失敗就再冷卻 15 秒。冷卻開始前就送出、之後才成功的請求不會結束冷卻。
+6. **容量上限（依 scope 分開）**：每個 scope 在每個執行個體最多 5,000 個計數桶（`MEMORY_BUCKETS_PER_SCOPE`）。滿了先清掉過期的（每秒最多清一次）；還是滿的話，這個 scope 的**新 key 直接回 429**，不會丟掉還在計時的桶，所以灌大量不同的 key 也清不掉自己或別人的計數。最多 200 個 scope，其餘併入 `unknown`。超過 200 字的 key 以 SHA-256 存放；送到 Upstash 的 key 也一樣。
+7. **故障時仍拒絕（503）的高風險 scope**（`FAIL_CLOSED_RATE_LIMIT_SCOPES`，key 第一個 `:` 前面的部分）：
+   - `password-reset-request`、`password-reset-confirm`、`password-reset-smoke`：重設密碼信與設定新密碼。少量、可稍後再試；備援是每個執行個體各自計數，會把寄信次數的上限放大。`password-reset-confirm` 的 API 與畫面實際使用的 Server Action（`confirmPasswordResetAction`）用同一個 scope、同樣每分鐘 10 次，兩個入口一致。
    - `payout-account-step-up`：商家收款帳戶變更的再次驗證（財務）。
    - `mfa-recovery-regeneration`：重新產生 MFA 復原碼。
-   登入、MFA 驗證、結帳、報名、聊天、直播觀看都不在清單上，故障時照常運作。平台財務操作目前沒有呼叫 `checkRateLimit`，不受影響。
-6. **Upstash 變數未設定**（`UPSTASH_REDIS_REST_URL`／`UPSTASH_REDIS_REST_TOKEN`）是設定錯誤而不是故障：所有 scope 都回 503。Production 的 preflight 本來就會讓這種設定 FAIL，這項要求不變；`memory` 也仍然不能用在 Production。
-7. **告警**：走 `captureOperationalError`（有 DSN 時送 Sentry，否則一行 `operational_error` log），fingerprint `rate-limit-provider-unavailable`，level `error`。內容只有 `source=rate_limit`、`provider=upstash_redis`、`status`（`memory_fallback`／`fail_closed`／`misconfigured`）、`operation`（scope）、固定的錯誤分類與 `suppressedEvents`（這段期間被壓下的次數）；不含 IP、Email、帳號 id、Upstash 錯誤原文。每個執行個體每 5 分鐘最多一則。
+8. **其他 scope 都要明確列在 `FALLBACK_RATE_LIMIT_SCOPES`**：`src/lib/rate-limit.test.ts` 會掃出所有呼叫點的 scope，沒有歸類就測試失敗；執行時兩邊都沒列的 scope 一律當成故障時拒絕。格式不是小寫英數與 `-` 的 key 前綴，告警與記憶體一律記為 `unknown`。平台財務操作目前沒有呼叫 `checkRateLimit`，不受影響。
+9. **備援時只剩 IP 層、沒有第二層的 scope**：登入、MFA 驗證、magic link、重設密碼信、Email 驗證信、成員邀請在 PostgreSQL 還有以帳號計數的第二層，故障時不受影響。下面這些沒有第二層，故障期間上限會變成「上限 × 執行個體數」，我們接受這個取捨，因為擋下它們等於整個報名與結帳停擺：
+   - `form-submissions`、`form-submissions-session`、`form-submission-verification`：公開報名。報名會寄確認信或驗證信給填寫的 Email，故障期間可能被用來多寄信；每個信箱的驗證信仍有 PostgreSQL 的每日上限（A7-02），寄信額度也有服務商上限。
+   - `consultation-booking`：公開預約。
+   - `checkout`、`checkout-admission`、`checkout-discount-code`、`checkout-recovery`：結帳。金額一律以伺服器紀錄為準，濫用的影響是多建待付款訂單，不會改變金額；折扣碼猜測仍有 PostgreSQL 的猜測上限。
+   - `registration-retry-draft`：報名重試草稿。
+10. **Upstash 變數未設定**（`UPSTASH_REDIS_REST_URL`／`UPSTASH_REDIS_REST_TOKEN`）是設定錯誤而不是故障：所有 scope 都回 503。Production 的 preflight 本來就會讓這種設定 FAIL，這項要求不變；`memory` 也仍然不能用在 Production。
+11. **告警**：走 `captureOperationalError`（有 DSN 時送 Sentry，否則一行 `operational_error` log），fingerprint `rate-limit-provider-unavailable`，level `error`。內容只有 `source=rate_limit`、`provider=upstash_redis`、`status`（`memory_fallback`／`fail_closed`／`misconfigured`／`memory_scope_full`）、`operation`（scope）、固定的錯誤分類（例如 `network-timeout`、`provider-rejected`）與 `suppressedEvents`（這段期間被壓下的次數）；不含 IP、Email、帳號 id、Upstash 錯誤原文。每個 status 在每個執行個體每 5 分鐘最多一則。
+12. **登入的 Email**：超過 254 字元直接當成登入失敗，不進入「來源＋Email」限流、帳號計數與密碼比對；失敗稽核紀錄裡的 Email 最多存 254 字元並標記 `emailTruncated`。`login-source-email` 的 key 是 Email 的 HMAC（用 `CSRF_SECRET` 衍生、用途 `login-source-email-rate-limit`），Upstash 不會存 Email 原文，key 長度固定。
 
-收到這個告警時：先看 Upstash status 與 dashboard；確認 Vercel 上兩個 Upstash 變數沒被改動；故障期間告知商家「重設密碼與收款帳戶變更暫時無法使用，請稍後再試」。
+收到這個告警時：
+
+- `provider-rejected`：先看 Upstash dashboard 的**每月指令額度與儲存空間**是否用完（額度用完同樣會觸發備援）；需要時升級方案或調高預算上限。
+- `network-timeout`／`connection-refused`：看 Upstash status 頁。
+- `misconfigured`：確認 Vercel 上兩個 Upstash 變數沒被改動。
+- `memory_scope_full`：某個 scope 在某個執行個體的新 key 正被拒絕，通常代表有人在灌不同的 key；看同時段的存取紀錄。
+- 故障期間告知商家「重設密碼與收款帳戶變更暫時無法使用，請稍後再試」。

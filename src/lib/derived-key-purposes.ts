@@ -142,6 +142,13 @@ export const DERIVED_KEY_ROTATIONS = Object.freeze({
    * new purpose, so no legacy key.
    */
   mfaEnrollmentEmailCode: rotation("mfa-enrollment-email-code", "mfa-enrollment-email-code:r2:c572729e0643518c"),
+  /**
+   * A8-02 (MAJOR-2, MINOR-6): keyed hash of the normalized login e-mail in the
+   * `login-source-email:` limiter key, so Upstash never stores the address
+   * (or a password typed into the e-mail field). Counts live 15 minutes; a new
+   * key only restarts them. New purpose, so no legacy key.
+   */
+  loginSourceEmailRateLimit: rotation("login-source-email-rate-limit", "login-source-email-rate-limit:r2:c40a9ad0ddf0bb43"),
 
   // Tier 3: long-lived links and cookies. New key signs; legacy still verifies.
   emailUnsubscribe: rotation(
