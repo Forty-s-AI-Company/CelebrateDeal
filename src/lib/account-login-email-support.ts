@@ -1,14 +1,17 @@
 import { Prisma } from "@prisma/client";
 import { normalizeLoginEmail } from "@/lib/account-email-change-token";
-import { isTransientTransactionError } from "@/lib/account-email-change";
+import { accountEmailChangeLockedUntil, isTransientTransactionError } from "@/lib/account-email-change";
+import { ACCOUNT_MFA_REMOVED_AUDIT_ACTION, ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION } from "@/lib/account-security-hold";
 import { auditSnapshot } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import {
   sendAccountLoginEmailChangedBySupportNewNoticeEmail,
   sendAccountLoginEmailChangedBySupportPreviousNoticeEmail,
+  sendAccountLoginEmailSupportChangeRequestedNoticeEmail,
   TransactionalEmailError,
 } from "@/lib/email";
 import { maskEmailRecipient } from "@/lib/email-delivery-pii";
+import { revokeUserLineAccess } from "@/lib/line-user-access";
 import { lockLoginEmails, loginEmailReservedForAnother } from "@/lib/login-email-reservation";
 import { unusablePasswordHash } from "@/lib/password";
 
@@ -18,36 +21,61 @@ import { unusablePasswordHash } from "@/lib/password";
  * For an active account without MFA whose login mailbox no longer receives
  * mail (expired company domain, closed mailbox). After A9-b ② such an owner
  * cannot change the address themselves (the change needs a code sent to the
- * old address) nor reset the password (the reset goes there too). Platform
- * admins only, with a recent MFA step-up, after verifying the owner as
- * docs/launch/account-security-hold-runbook.md says.
+ * old address) nor reset the password (the reset goes there too). Handing an
+ * account to a new mailbox is a takeover if the caller is not the owner, so
+ * (review MAJOR-1) it takes two platform admins, each with a recent MFA
+ * step-up, after the owner is verified as
+ * docs/launch/account-security-hold-runbook.md says:
  *
- * The admin finds the account by its login email (audited), sees only the
- * masked address, retypes it, types the new address twice, and writes a
- * reason and a ticket / identity-check note that the audit entry keeps. Never
- * for the admin's own account, an account with a platform role, an account
- * that is not active, or an account with an MFA factor (its owner changes the
- * address themselves after the MFA step-up).
+ * 1. `requestSupportLoginEmailChange`: one admin finds the account (audited
+ *    lookup), retypes its masked address, types the new address twice and
+ *    writes a reason and a ticket / identity-check note. Stored as a
+ *    `SupportLoginEmailChangeRequest` for 24 hours; a notice without a link
+ *    goes to the CURRENT address (an owner who still reads it can object).
+ * 2. `approveSupportLoginEmailChange`: a DIFFERENT platform admin retypes the
+ *    masked new address; every condition is checked again under the user's
+ *    row lock and the advisory locks on both addresses, then the change is
+ *    applied. `cancelSupportLoginEmailChange`: any platform admin closes it.
  *
- * A phone call can be social engineering, so the change never hands over a
- * working account: the password stops working, every session, unused reset
- * link, pending email change and revert link ends, and the new address counts
- * as unverified. Only whoever holds the NEW mailbox gets in, through 忘記密碼
+ * Never for an admin's own account, an account with a platform role, an
+ * account that is not active or has an MFA factor (its owner changes the
+ * address after the MFA step-up), nor for an account in dispute: support
+ * removed its MFA within 7 days (removal tool or hold release), it still has
+ * a usable revert / cancel link, or it is in the 7-day change lock after a
+ * revert. Those wait, so a caller cannot chain "remove my MFA" with "move my
+ * mailbox", nor take a revert window away from the owner.
+ *
+ * Applying the change never hands over a working account: the password
+ * stops working, every session, unused reset link, pending change, revert
+ * link and LINE Login identity ends, and the new address counts as
+ * unverified. Only whoever holds the NEW mailbox gets in, through 忘記密碼
  * (which verifies it). Both mailboxes get a notice without a link.
  *
- * Nothing here reads or returns a code, a token, a hash or a full address to
- * the page: lookups return an account id, descriptions a masked address.
+ * Nothing here returns a code, a token, a hash or a full address to the page:
+ * lookups return an account id, descriptions masked addresses.
  */
 
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_LOOKUP_AUDIT_ACTION = "account_login_email_support_lookup";
+export const ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUESTED_AUDIT_ACTION = "account_login_email_support_change_requested";
+export const ACCOUNT_LOGIN_EMAIL_SUPPORT_CANCELLED_AUDIT_ACTION = "account_login_email_support_change_cancelled";
 export const ACCOUNT_LOGIN_EMAIL_CHANGED_BY_SUPPORT_AUDIT_ACTION = "account_login_email_changed_by_support";
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTICE_FAILED_AUDIT_ACTION = "account_login_email_support_notice_failed";
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH = 10;
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH = 500;
+export const ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS = 24;
+/** How long after support removed an account's MFA this tool refuses it. */
+export const ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS = 7;
+const REQUEST_TTL_MS = ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS * 60 * 60 * 1_000;
+const MFA_REMOVAL_COOLDOWN_MS = ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS * 24 * 60 * 60 * 1_000;
+const PENDING_LIST_LIMIT = 50;
 const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
 
 type Tx = Prisma.TransactionClient;
 type AuditMeta = { ipAddress?: string | null; userAgent?: string | null };
+type DisputeReader = Pick<Prisma.TransactionClient, "auditLog" | "userEmailChangeRequest">;
+
+/** Why an account is in dispute and must wait. */
+export type AccountLoginEmailSupportDispute = "recent_mfa_removal" | "revert_window_open" | "change_locked";
 
 export type AccountLoginEmailSupportTarget = {
   userId: string;
@@ -55,26 +83,60 @@ export type AccountLoginEmailSupportTarget = {
   status: string;
   hasMfaFactor: boolean;
   isPlatformAdmin: boolean;
+  dispute: AccountLoginEmailSupportDispute | null;
+  hasOpenRequest: boolean;
 };
 
-export type AccountLoginEmailSupportStatus =
-  | "changed"
-  | "not_found"
-  | "not_active"
-  | "self"
-  | "platform_role"
-  | "has_mfa"
+export type PendingSupportLoginEmailChange = {
+  id: string;
+  userId: string;
+  maskedCurrentEmail: string;
+  maskedNewEmail: string;
+  /** The account's address moved since the request: approval will refuse it. */
+  accountChanged: boolean;
+  requestedById: string;
+  reason: string;
+  verificationNote: string;
+  createdAt: Date;
+  expiresAt: Date;
+};
+
+type TargetRefusal = "not_found" | "not_active" | "platform_role" | "has_mfa";
+type InputRefusal = "self" | "invalid_reason" | "invalid_note" | "invalid_email" | "email_mismatch";
+
+export type SupportLoginEmailRequestStatus =
+  | "requested"
+  | TargetRefusal
+  | InputRefusal
+  | AccountLoginEmailSupportDispute
   | "actor_not_allowed"
   | "confirmation_mismatch"
-  | "invalid_reason"
-  | "invalid_note"
-  | "invalid_email"
-  | "email_mismatch"
   | "same_email"
   | "email_taken"
+  | "pending_exists"
   | "retry";
 
-export type AccountLoginEmailSupportResult = { status: AccountLoginEmailSupportStatus };
+export type SupportLoginEmailApproveStatus =
+  | "changed"
+  | TargetRefusal
+  | AccountLoginEmailSupportDispute
+  | "not_pending"
+  | "own_request"
+  | "actor_not_allowed"
+  | "requester_not_allowed"
+  | "confirmation_mismatch"
+  | "account_changed"
+  | "email_taken"
+  | "vendor_email_taken"
+  | "retry";
+
+export type SupportLoginEmailCancelStatus = "cancelled" | "not_pending" | "actor_not_allowed" | "retry";
+
+export type SupportLoginEmailApproveResult = {
+  status: SupportLoginEmailApproveStatus;
+  /** The founder's workspace kept its old address (another workspace uses the new one): support follows up. */
+  vendorNotSynced?: boolean;
+};
 
 function maskedOrPlaceholder(email: string) {
   try {
@@ -112,20 +174,83 @@ export async function lookupAccountForLoginEmailChange(input: { email: unknown; 
   return user?.id ?? null;
 }
 
-/** What the support page shows before the change: masked address and flags only. */
-export async function describeAccountForLoginEmailChange(userId: string): Promise<AccountLoginEmailSupportTarget | null> {
-  const user = await getDb().user.findUnique({
+/**
+ * Whether the account is in dispute (see the module comment). Read under the
+ * user's row lock by the request and the approval; the page reads it without
+ * a lock for display only.
+ */
+export async function loginEmailSupportDispute(db: DisputeReader, userId: string, now = new Date()): Promise<AccountLoginEmailSupportDispute | null> {
+  const since = new Date(now.getTime() - MFA_REMOVAL_COOLDOWN_MS);
+  const removal = await db.auditLog.findFirst({
+    where: {
+      targetType: "User",
+      targetId: userId,
+      createdAt: { gte: since },
+      OR: [
+        { action: ACCOUNT_MFA_REMOVED_AUDIT_ACTION },
+        { action: ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION, after: { path: ["factorsRemoved"], gt: 0 } },
+      ],
+    },
+    select: { id: true },
+  });
+  if (removal) return "recent_mfa_removal";
+  // A pending change's cancel link counts too: its owner may still use it.
+  const revertLink = await db.userEmailChangeRequest.findFirst({
+    where: { userId, revertedAt: null, revertRevokedAt: null, revertExpiresAt: { gt: now } },
+    select: { id: true },
+  });
+  if (revertLink) return "revert_window_open";
+  if (await accountEmailChangeLockedUntil(db, userId, now)) return "change_locked";
+  return null;
+}
+
+function openRequestWhere(userId: string) {
+  return { userId, approvedAt: null, cancelledAt: null } satisfies Prisma.SupportLoginEmailChangeRequestWhereInput;
+}
+
+/** What the support page shows before a request: masked address and flags only. */
+export async function describeAccountForLoginEmailChange(userId: string, now = new Date()): Promise<AccountLoginEmailSupportTarget | null> {
+  const db = getDb();
+  const user = await db.user.findUnique({
     where: { id: userId },
     select: { id: true, email: true, status: true, platformRole: true, mfaFactor: { select: { id: true } } },
   });
   if (!user) return null;
+  const open = await db.supportLoginEmailChangeRequest.findFirst({ where: { ...openRequestWhere(user.id), expiresAt: { gt: now } }, select: { id: true } });
   return {
     userId: user.id,
     maskedEmail: maskedOrPlaceholder(user.email),
     status: user.status,
     hasMfaFactor: Boolean(user.mfaFactor),
     isPlatformAdmin: hasPlatformRole(user.platformRole),
+    dispute: await loginEmailSupportDispute(db, user.id, now),
+    hasOpenRequest: Boolean(open),
   };
+}
+
+/** Requests waiting for a second admin, oldest first, with masked addresses only. */
+export async function listPendingSupportLoginEmailChanges(now = new Date()): Promise<PendingSupportLoginEmailChange[]> {
+  const rows = await getDb().supportLoginEmailChangeRequest.findMany({
+    where: { approvedAt: null, cancelledAt: null, expiresAt: { gt: now } },
+    orderBy: { createdAt: "asc" },
+    take: PENDING_LIST_LIMIT,
+    select: {
+      id: true, userId: true, previousEmail: true, newEmail: true, requestedById: true, reason: true, verificationNote: true, createdAt: true, expiresAt: true,
+      user: { select: { email: true } },
+    },
+  });
+  return rows.map((row) => ({
+    id: row.id,
+    userId: row.userId,
+    maskedCurrentEmail: maskedOrPlaceholder(row.user.email),
+    maskedNewEmail: maskedOrPlaceholder(row.newEmail),
+    accountChanged: row.user.email !== row.previousEmail,
+    requestedById: row.requestedById,
+    reason: row.reason,
+    verificationNote: row.verificationNote,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+  }));
 }
 
 /** The trimmed reason or ticket note, or null when it is missing, too short or too long. */
@@ -136,8 +261,9 @@ export function normalizeLoginEmailSupportNote(value: unknown): string | null {
   return length >= ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH && length <= ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH ? note : null;
 }
 
-/** The typed confirmation must equal the masked login email the page showed (case and spaces ignored). */
-function confirmationMatches(confirmation: string, email: string) {
+/** The typed confirmation must equal the masked address the page showed (case and spaces ignored). */
+function confirmationMatches(confirmation: unknown, email: string) {
+  if (typeof confirmation !== "string") return false;
   try {
     return confirmation.trim().toLowerCase() === maskEmailRecipient(email);
   } catch {
@@ -149,26 +275,65 @@ function isUniqueViolation(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
-/** Thrown inside the transaction to roll it back. */
+/** A unique violation raised by the founder's `Vendor.email` update (another workspace took the address meanwhile). */
+function isVendorUniqueViolation(error: unknown) {
+  return isUniqueViolation(error) && (error as Prisma.PrismaClientKnownRequestError).meta?.modelName === "Vendor";
+}
+
+/** Thrown inside a transaction to roll it back. */
 class SupportChangeRollback extends Error {}
 
-type ChangeInput = {
+/** The acting (or requesting) account, re-read inside the transaction: an active platform admin with a factor. */
+async function isActivePlatformAdmin(tx: Tx, userId: string) {
+  const user = await tx.user.findUnique({ where: { id: userId }, select: { status: true, platformRole: true, mfaFactor: { select: { id: true } } } });
+  return Boolean(user && user.status === "active" && user.platformRole === "platform_admin" && user.mfaFactor);
+}
+
+async function lockUser(tx: Tx, userId: string) {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+  return rows.length === 1;
+}
+
+/** The target under its row lock: its current address, or why the tool refuses it. */
+async function readTarget(tx: Tx, userId: string): Promise<{ refusal: TargetRefusal } | { refusal: null; email: string }> {
+  const user = await tx.user.findUnique({
+    where: { id: userId },
+    select: { email: true, status: true, platformRole: true, mfaFactor: { select: { id: true } } },
+  });
+  if (!user) return { refusal: "not_found" };
+  if (user.status !== "active") return { refusal: "not_active" };
+  if (hasPlatformRole(user.platformRole)) return { refusal: "platform_role" };
+  if (user.mfaFactor) return { refusal: "has_mfa" };
+  return { refusal: null, email: user.email };
+}
+
+/** Whether another account uses or has reserved `email`; takes the address locks in the shared order first. */
+async function addressTaken(tx: Tx, userId: string, emails: { current: string; next: string }, now: Date) {
+  await lockLoginEmails(tx, [emails.current, emails.next]);
+  return Boolean(await tx.user.findFirst({ where: { email: emails.next, id: { not: userId } }, select: { id: true } }))
+    || await loginEmailReservedForAnother(tx, emails.next, userId, now);
+}
+
+/* ------------------------------------------------------------------ */
+/* Step 1: request                                                     */
+/* ------------------------------------------------------------------ */
+
+type RequestInput = {
   userId: string;
   actorId: string;
   /** The masked current address as the admin retyped it. */
-  confirmation: string;
+  confirmation: unknown;
   newEmail: unknown;
   newEmailRepeat: unknown;
   reason: unknown;
   verificationNote: unknown;
 } & AuditMeta;
 
-type Validated = { newEmail: string; reason: string; verificationNote: string };
-type Notice = { previousEmail: string; newEmail: string; auditId: string };
-type Outcome = { result: AccountLoginEmailSupportResult; notice: Notice | null };
+type ValidatedRequest = { newEmail: string; reason: string; verificationNote: string };
+type RequestedNotice = { to: string; newEmail: string; auditId: string };
 
 /** Form checks that need no database. */
-function validateInput(input: ChangeInput): { status: AccountLoginEmailSupportStatus } | Validated {
+function validateRequest(input: RequestInput): { status: InputRefusal } | ValidatedRequest {
   if (input.userId === input.actorId) return { status: "self" };
   const reason = normalizeLoginEmailSupportNote(input.reason);
   if (!reason) return { status: "invalid_reason" };
@@ -181,112 +346,177 @@ function validateInput(input: ChangeInput): { status: AccountLoginEmailSupportSt
   return { newEmail, reason, verificationNote };
 }
 
-/** The acting account, re-read inside the transaction: an active platform admin with a factor. */
-async function actorAllowed(tx: Tx, actorId: string) {
-  const actor = await tx.user.findUnique({ where: { id: actorId }, select: { status: true, platformRole: true, mfaFactor: { select: { id: true } } } });
-  return Boolean(actor && actor.status === "active" && actor.platformRole === "platform_admin" && actor.mfaFactor);
+/**
+ * Stores a support login email change for a second admin to approve. Under
+ * the user's row lock: the acting admin, the account (active, no platform
+ * role, no factor, not in dispute), the retyped masked address, no other open
+ * request (an expired one is closed), and the new address (not the current
+ * one, not used or reserved by another account; approval checks it again).
+ * Audited with the reason and note, never an address. After the commit a
+ * notice without a link goes to the current address.
+ */
+export async function requestSupportLoginEmailChange(input: RequestInput): Promise<{ status: SupportLoginEmailRequestStatus; requestId?: string }> {
+  const validated = validateRequest(input);
+  if ("status" in validated) return { status: validated.status };
+  let outcome: { status: SupportLoginEmailRequestStatus; requestId?: string; notice?: RequestedNotice };
+  try {
+    outcome = await getDb().$transaction((tx) => storeRequest(tx, input, validated), TRANSACTION_OPTIONS);
+  } catch (error) {
+    if (isTransientTransactionError(error)) return { status: "retry" };
+    throw error;
+  }
+  if (outcome.notice) {
+    const notice = outcome.notice;
+    await sendNotice(input, notice.auditId, "requested", () => sendAccountLoginEmailSupportChangeRequestedNoticeEmail({
+      to: notice.to,
+      maskedNewEmail: maskEmailRecipient(notice.newEmail),
+      idempotencyKey: `account-login-email-support-requested:${notice.auditId}`,
+    }));
+  }
+  return { status: outcome.status, requestId: outcome.requestId };
 }
 
-/** Everything about the target that must hold under its row lock, or the refusal. */
-async function targetRefusal(tx: Tx, userId: string, confirmation: string, newEmail: string) {
-  const user = await tx.user.findUnique({
-    where: { id: userId },
-    select: { email: true, status: true, platformRole: true, mfaFactor: { select: { id: true } } },
+async function storeRequest(tx: Tx, input: RequestInput, validated: ValidatedRequest) {
+  const done = (status: SupportLoginEmailRequestStatus) => ({ status });
+  if (!await isActivePlatformAdmin(tx, input.actorId)) return done("actor_not_allowed");
+  if (!await lockUser(tx, input.userId)) return done("not_found");
+  const target = await readTarget(tx, input.userId);
+  if (target.refusal) return done(target.refusal);
+  if (!confirmationMatches(input.confirmation, target.email)) return done("confirmation_mismatch");
+  if (target.email === validated.newEmail) return done("same_email");
+  const now = new Date();
+  const dispute = await loginEmailSupportDispute(tx, input.userId, now);
+  if (dispute) return done(dispute);
+  const open = await tx.supportLoginEmailChangeRequest.findFirst({ where: openRequestWhere(input.userId), select: { id: true, expiresAt: true } });
+  if (open && open.expiresAt > now) return done("pending_exists");
+  if (open) await tx.supportLoginEmailChangeRequest.update({ where: { id: open.id }, data: { cancelledAt: now } });
+  if (await addressTaken(tx, input.userId, { current: target.email, next: validated.newEmail }, now)) return done("email_taken");
+
+  const expiresAt = new Date(now.getTime() + REQUEST_TTL_MS);
+  const request = await tx.supportLoginEmailChangeRequest.create({
+    data: {
+      userId: input.userId,
+      previousEmail: target.email,
+      newEmail: validated.newEmail,
+      reason: validated.reason,
+      verificationNote: validated.verificationNote,
+      requestedById: input.actorId,
+      createdAt: now,
+      expiresAt,
+    },
+    select: { id: true },
   });
-  if (!user) return { refusal: "not_found" as const };
-  if (user.status !== "active") return { refusal: "not_active" as const };
-  if (hasPlatformRole(user.platformRole)) return { refusal: "platform_role" as const };
-  if (user.mfaFactor) return { refusal: "has_mfa" as const };
-  if (!confirmationMatches(confirmation, user.email)) return { refusal: "confirmation_mismatch" as const };
-  if (user.email === newEmail) return { refusal: "same_email" as const };
-  return { refusal: null, currentEmail: user.email };
+  const audit = await tx.auditLog.create({
+    data: {
+      actorId: input.actorId,
+      actorLabel: "platform_admin",
+      action: ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUESTED_AUDIT_ACTION,
+      targetType: "User",
+      targetId: input.userId,
+      after: auditSnapshot({
+        requestId: request.id,
+        reason: validated.reason,
+        verificationNote: validated.verificationNote,
+        expiresAt: expiresAt.toISOString(),
+        expiredRequestClosed: Boolean(open),
+      }),
+      ipAddress: input.ipAddress ?? null,
+      userAgent: input.userAgent ?? null,
+    },
+    select: { id: true },
+  });
+  return { status: "requested" as const, requestId: request.id, notice: { to: target.email, newEmail: validated.newEmail, auditId: audit.id } };
 }
+
+/* ------------------------------------------------------------------ */
+/* Step 2: approve or cancel                                           */
+/* ------------------------------------------------------------------ */
+
+type DecisionInput = { requestId: string; actorId: string } & AuditMeta;
+type ChangedNotice = { previousEmail: string; newEmail: string; auditId: string; userId: string };
+type ApproveOutcome = { result: SupportLoginEmailApproveResult; notice: ChangedNotice | null };
 
 /**
- * Changes the login email of an active account without MFA, in one
- * transaction under the user's row lock and advisory locks on both addresses
- * (the order every login email writer uses): re-checks the acting admin, the
- * account and the confirmation, refuses an address another account uses or
- * has reserved, then sets the address (unverified), disables the password,
- * moves the founder's `Vendor.email` along like a self-service change, ends
- * every session, unused reset link, pending change and revert link, and
- * audits the reason and note (no address). After the commit both mailboxes
- * get a notice without a link; a failed send is audited and does not undo
- * the change.
+ * A second platform admin approves a stored request and the change applies,
+ * all in one transaction under the user's row lock, then the request row's
+ * lock, then the advisory locks on both addresses (the order every login
+ * email writer uses). Everything is checked again: the approver (an active
+ * platform admin with a factor, not the requester), the requester (still
+ * one), the request (open, not expired), the retyped masked new address, the
+ * account (same address as when requested, active, no platform role, no
+ * factor, not in dispute) and the new address (not used or reserved by
+ * another account). Then: the address (unverified), an unusable password,
+ * the founder's `Vendor.email` like a self-service change, every session,
+ * unused reset link, pending change, revert link and LINE Login identity end,
+ * and an audit entry keeps the reason, note and counts (no address). After the
+ * commit both mailboxes get a notice without a link; a failed send is audited
+ * and does not undo the change.
  */
-export async function changeAccountLoginEmailBySupport(input: ChangeInput): Promise<AccountLoginEmailSupportResult> {
-  const validated = validateInput(input);
-  if ("status" in validated) return { status: validated.status };
-  let outcome: Outcome;
+export async function approveSupportLoginEmailChange(input: DecisionInput & { confirmation: unknown }): Promise<SupportLoginEmailApproveResult> {
+  let outcome: ApproveOutcome;
   try {
-    outcome = await getDb().$transaction((tx) => changeInTransaction(tx, input, validated), TRANSACTION_OPTIONS);
+    outcome = await getDb().$transaction((tx) => approveInTransaction(tx, input), TRANSACTION_OPTIONS);
   } catch (error) {
+    if (isVendorUniqueViolation(error)) return { status: "vendor_email_taken" };
     if (isUniqueViolation(error)) return { status: "email_taken" };
     if (error instanceof SupportChangeRollback || isTransientTransactionError(error)) return { status: "retry" };
     throw error;
   }
-  if (outcome.notice) await sendSupportChangeNotices(outcome.notice, input);
+  if (outcome.notice) await sendChangedNotices(outcome.notice, input);
   return outcome.result;
 }
 
-async function changeInTransaction(tx: Tx, input: ChangeInput, validated: Validated): Promise<Outcome> {
-  const done = (status: AccountLoginEmailSupportStatus): Outcome => ({ result: { status }, notice: null });
-  if (!await actorAllowed(tx, input.actorId)) return done("actor_not_allowed");
-  const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "User" WHERE "id" = ${input.userId} FOR UPDATE`;
-  if (locked.length !== 1) return done("not_found");
-  const target = await targetRefusal(tx, input.userId, input.confirmation, validated.newEmail);
-  if (target.refusal) return done(target.refusal);
-  const currentEmail = target.currentEmail!;
-  const { newEmail } = validated;
-  await lockLoginEmails(tx, [currentEmail, newEmail]);
+async function lockOpenRequest(tx: Tx, requestId: string) {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "SupportLoginEmailChangeRequest" WHERE "id" = ${requestId} FOR UPDATE`;
+  if (rows.length !== 1) return null;
+  const request = await tx.supportLoginEmailChangeRequest.findUnique({ where: { id: requestId } });
+  return request && !request.approvedAt && !request.cancelledAt ? request : null;
+}
+
+async function approveInTransaction(tx: Tx, input: DecisionInput & { confirmation: unknown }): Promise<ApproveOutcome> {
+  const done = (status: SupportLoginEmailApproveStatus): ApproveOutcome => ({ result: { status }, notice: null });
+  const first = await tx.supportLoginEmailChangeRequest.findUnique({ where: { id: input.requestId }, select: { userId: true, requestedById: true } });
+  if (!first) return done("not_pending");
+  if (first.requestedById === input.actorId) return done("own_request");
+  if (!await isActivePlatformAdmin(tx, input.actorId)) return done("actor_not_allowed");
+  // The user's row first, as every login email writer does, then the request.
+  if (!await lockUser(tx, first.userId)) return done("not_found");
+  const request = await lockOpenRequest(tx, input.requestId);
   const now = new Date();
-  const taken = Boolean(await tx.user.findFirst({ where: { email: newEmail, id: { not: input.userId } }, select: { id: true } }))
-    || await loginEmailReservedForAnother(tx, newEmail, input.userId, now);
-  if (taken) return done("email_taken");
+  if (!request || request.expiresAt <= now) return done("not_pending");
+  if (!await isActivePlatformAdmin(tx, request.requestedById)) return done("requester_not_allowed");
+  if (!confirmationMatches(input.confirmation, request.newEmail)) return done("confirmation_mismatch");
+  const target = await readTarget(tx, request.userId);
+  if (target.refusal) return done(target.refusal);
+  if (target.email !== request.previousEmail) return done("account_changed");
+  const dispute = await loginEmailSupportDispute(tx, request.userId, now);
+  if (dispute) return done(dispute);
+  if (await addressTaken(tx, request.userId, { current: target.email, next: request.newEmail }, now)) return done("email_taken");
 
-  // Same rule as a self-service change: the founding account keeps its
-  // workspace's address while it is still an active owner of it and no
-  // other workspace already uses the new address.
-  const founded = await tx.vendor.findFirst({
-    where: { email: currentEmail, members: { some: { userId: input.userId, status: "active", role: "owner" } } },
-    select: { id: true },
+  const applied = await applyChange(tx, { userId: request.userId, currentEmail: target.email, newEmail: request.newEmail }, now);
+  const approved = await tx.supportLoginEmailChangeRequest.updateMany({
+    where: { id: request.id, approvedAt: null, cancelledAt: null },
+    data: { approvedAt: now, approvedById: input.actorId },
   });
-  const syncVendor = Boolean(founded) && !await tx.vendor.findUnique({ where: { email: newEmail }, select: { id: true } });
-
-  // Bound to the id, address and status read under the lock. A unique
-  // violation here rolls everything back and reports email_taken.
-  const updated = await tx.user.updateMany({
-    where: { id: input.userId, email: currentEmail, status: "active" },
-    data: { email: newEmail, emailVerifiedAt: null, passwordHash: unusablePasswordHash("support_email_change") },
-  });
-  if (updated.count !== 1) throw new SupportChangeRollback();
-  if (syncVendor) await tx.vendor.update({ where: { id: founded!.id }, data: { email: newEmail } });
-
-  const sessions = await tx.userSession.updateMany({ where: { userId: input.userId, revokedAt: null }, data: { revokedAt: now } });
-  const resetLinks = await tx.passwordResetToken.updateMany({ where: { userId: input.userId, usedAt: null }, data: { usedAt: now } });
-  const pending = await tx.userEmailChangeRequest.updateMany({ where: { userId: input.userId, consumedAt: null, revokedAt: null }, data: { revokedAt: now } });
-  // No older revert link may move the account back to a mailbox its owner no longer holds.
-  const revertLinks = await tx.userEmailChangeRequest.updateMany({
-    where: { userId: input.userId, revertedAt: null, revertRevokedAt: null },
-    data: { revertRevokedAt: now },
-  });
+  if (approved.count !== 1) throw new SupportChangeRollback();
 
   const audit = await tx.auditLog.create({
     data: {
-      vendorId: syncVendor ? founded!.id : null,
+      // Like a self-service change: the founder's workspace, synced or not.
+      vendorId: applied.founderVendorId,
       actorId: input.actorId,
       actorLabel: "platform_admin",
       action: ACCOUNT_LOGIN_EMAIL_CHANGED_BY_SUPPORT_AUDIT_ACTION,
       targetType: "User",
-      targetId: input.userId,
+      targetId: request.userId,
       after: auditSnapshot({
-        reason: validated.reason,
-        verificationNote: validated.verificationNote,
-        sessionsRevoked: sessions.count,
-        resetLinksRevoked: resetLinks.count,
-        pendingCancelled: pending.count,
-        revertLinksRevoked: revertLinks.count,
-        founderVendorUpdated: syncVendor,
+        requestId: request.id,
+        requestedById: request.requestedById,
+        reason: request.reason,
+        verificationNote: request.verificationNote,
+        ...applied.counts,
+        founderVendorUpdated: applied.vendorSynced,
+        founderVendorNotSynced: applied.vendorNotSynced,
         loginCredentialDisabled: true,
         loginVerificationCleared: true,
       }),
@@ -295,45 +525,123 @@ async function changeInTransaction(tx: Tx, input: ChangeInput, validated: Valida
     },
     select: { id: true },
   });
-  return { result: { status: "changed" }, notice: { previousEmail: currentEmail, newEmail, auditId: audit.id } };
+  return {
+    result: { status: "changed", vendorNotSynced: applied.vendorNotSynced },
+    notice: { previousEmail: target.email, newEmail: request.newEmail, auditId: audit.id, userId: request.userId },
+  };
 }
 
-/** After the commit: tell both mailboxes. Never throws; each failure is audited for support. */
-async function sendSupportChangeNotices(notice: Notice, input: { userId: string; actorId: string } & AuditMeta) {
-  const attempts: Array<{ recipient: "previous" | "new"; send: () => Promise<unknown> }> = [
-    {
-      recipient: "previous",
-      send: () => sendAccountLoginEmailChangedBySupportPreviousNoticeEmail({
-        to: notice.previousEmail,
-        maskedNewEmail: maskEmailRecipient(notice.newEmail),
-        idempotencyKey: `account-login-email-support-previous:${notice.auditId}`,
-      }),
+/** The writes of an approved change, under all locks. */
+async function applyChange(tx: Tx, change: { userId: string; currentEmail: string; newEmail: string }, now: Date) {
+  const { userId, currentEmail, newEmail } = change;
+  // Same rule as a self-service change: the founding account keeps its
+  // workspace's address while it is still an active owner of it and no
+  // other workspace already uses the new address.
+  const founded = await tx.vendor.findFirst({
+    where: { email: currentEmail, members: { some: { userId, status: "active", role: "owner" } } },
+    select: { id: true },
+  });
+  const vendorSynced = Boolean(founded) && !await tx.vendor.findUnique({ where: { email: newEmail }, select: { id: true } });
+
+  // Bound to the id, address and status read under the lock. A unique
+  // violation here rolls everything back.
+  const updated = await tx.user.updateMany({
+    where: { id: userId, email: currentEmail, status: "active" },
+    data: { email: newEmail, emailVerifiedAt: null, passwordHash: unusablePasswordHash("support_email_change") },
+  });
+  if (updated.count !== 1) throw new SupportChangeRollback();
+  if (vendorSynced) await tx.vendor.update({ where: { id: founded!.id }, data: { email: newEmail } });
+
+  const sessions = await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+  const resetLinks = await tx.passwordResetToken.updateMany({ where: { userId, usedAt: null }, data: { usedAt: now } });
+  const pending = await tx.userEmailChangeRequest.updateMany({ where: { userId, consumedAt: null, revokedAt: null }, data: { revokedAt: now } });
+  // The dispute check refused any usable one; expired ones end here too, so no older link can move the account back.
+  const revertLinks = await tx.userEmailChangeRequest.updateMany({ where: { userId, revertedAt: null, revertRevokedAt: null }, data: { revertRevokedAt: now } });
+  // A LINE Login identity signs in without the password; whoever linked it may not be the owner (review MINOR-1).
+  const line = await revokeUserLineAccess(tx, userId, now);
+  return {
+    founderVendorId: founded?.id ?? null,
+    vendorSynced,
+    vendorNotSynced: Boolean(founded) && !vendorSynced,
+    counts: {
+      sessionsRevoked: sessions.count,
+      resetLinksRevoked: resetLinks.count,
+      pendingCancelled: pending.count,
+      revertLinksRevoked: revertLinks.count,
+      lineIdentitiesRevoked: line.identities,
+      lineStatesConsumed: line.states,
     },
-    {
-      recipient: "new",
-      send: () => sendAccountLoginEmailChangedBySupportNewNoticeEmail({
-        to: notice.newEmail,
-        idempotencyKey: `account-login-email-support-new:${notice.auditId}`,
-      }),
-    },
-  ];
-  for (const attempt of attempts) {
-    try {
-      await attempt.send();
-    } catch (error) {
-      await getDb().auditLog.create({
+  };
+}
+
+/** Any platform admin (the requester included) closes an open request; nothing else changes. Audited. */
+export async function cancelSupportLoginEmailChange(input: DecisionInput): Promise<{ status: SupportLoginEmailCancelStatus }> {
+  try {
+    return await getDb().$transaction(async (tx) => {
+      if (!await isActivePlatformAdmin(tx, input.actorId)) return { status: "actor_not_allowed" as const };
+      const request = await lockOpenRequest(tx, input.requestId);
+      if (!request) return { status: "not_pending" as const };
+      const now = new Date();
+      await tx.supportLoginEmailChangeRequest.update({ where: { id: request.id }, data: { cancelledAt: now, cancelledById: input.actorId } });
+      await tx.auditLog.create({
         data: {
           actorId: input.actorId,
           actorLabel: "platform_admin",
-          action: ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTICE_FAILED_AUDIT_ACTION,
+          action: ACCOUNT_LOGIN_EMAIL_SUPPORT_CANCELLED_AUDIT_ACTION,
           targetType: "User",
-          targetId: input.userId,
-          // `notice` names which mailbox, never its address.
-          after: auditSnapshot({ changeAuditId: notice.auditId, notice: attempt.recipient, errorCode: error instanceof TransactionalEmailError ? error.code : "unknown" }),
+          targetId: request.userId,
+          after: auditSnapshot({ requestId: request.id, requestedById: request.requestedById, expired: request.expiresAt <= now }),
           ipAddress: input.ipAddress ?? null,
           userAgent: input.userAgent ?? null,
         },
-      }).catch(() => undefined);
-    }
+      });
+      return { status: "cancelled" as const };
+    }, TRANSACTION_OPTIONS);
+  } catch (error) {
+    if (isTransientTransactionError(error)) return { status: "retry" };
+    throw error;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Notices                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Sends one notice; never throws. A failure is audited (which mailbox, never its address). */
+async function sendNotice(
+  context: { actorId: string; userId: string } & AuditMeta,
+  auditId: string,
+  recipient: "requested" | "previous" | "new",
+  send: () => Promise<unknown>,
+) {
+  try {
+    await send();
+  } catch (error) {
+    await getDb().auditLog.create({
+      data: {
+        actorId: context.actorId,
+        actorLabel: "platform_admin",
+        action: ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTICE_FAILED_AUDIT_ACTION,
+        targetType: "User",
+        targetId: context.userId,
+        after: auditSnapshot({ auditId, notice: recipient, errorCode: error instanceof TransactionalEmailError ? error.code : "unknown" }),
+        ipAddress: context.ipAddress ?? null,
+        userAgent: context.userAgent ?? null,
+      },
+    }).catch(() => undefined);
+  }
+}
+
+/** After an approval commits: tell both mailboxes. */
+async function sendChangedNotices(notice: ChangedNotice, input: DecisionInput) {
+  const context = { actorId: input.actorId, userId: notice.userId, ipAddress: input.ipAddress, userAgent: input.userAgent };
+  await sendNotice(context, notice.auditId, "previous", () => sendAccountLoginEmailChangedBySupportPreviousNoticeEmail({
+    to: notice.previousEmail,
+    maskedNewEmail: maskEmailRecipient(notice.newEmail),
+    idempotencyKey: `account-login-email-support-previous:${notice.auditId}`,
+  }));
+  await sendNotice(context, notice.auditId, "new", () => sendAccountLoginEmailChangedBySupportNewNoticeEmail({
+    to: notice.newEmail,
+    idempotencyKey: `account-login-email-support-new:${notice.auditId}`,
+  }));
 }

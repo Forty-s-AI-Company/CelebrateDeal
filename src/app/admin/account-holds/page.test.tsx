@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), list: vi.fn(), describe: vi.fn(), describeEmail: vi.fn() }));
+const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), list: vi.fn(), describe: vi.fn(), describeEmail: vi.fn(), pendingEmail: vi.fn() }));
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/account-security-hold", () => ({
   ACCOUNT_SECURITY_HOLDS_PATH: "/admin/account-holds",
@@ -19,11 +19,16 @@ vi.mock("@/app/actions/account-security-hold-actions", () => ({
 vi.mock("@/lib/account-login-email-support", () => ({
   ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH: 10,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH: 500,
+  ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS: 24,
+  ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS: 7,
   describeAccountForLoginEmailChange: mocks.describeEmail,
+  listPendingSupportLoginEmailChanges: mocks.pendingEmail,
 }));
 vi.mock("@/app/actions/account-login-email-support-actions", () => ({
   lookupAccountForLoginEmailChangeAction: vi.fn(),
-  changeAccountLoginEmailBySupportAction: vi.fn(),
+  requestSupportLoginEmailChangeAction: vi.fn(),
+  approveSupportLoginEmailChangeAction: vi.fn(),
+  cancelSupportLoginEmailChangeAction: vi.fn(),
 }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => <input type="hidden" name="_csrf" value="synthetic" /> }));
 
@@ -38,6 +43,7 @@ beforeEach(() => {
   mocks.list.mockReset().mockResolvedValue([]);
   mocks.describe.mockReset().mockResolvedValue(null);
   mocks.describeEmail.mockReset().mockResolvedValue(null);
+  mocks.pendingEmail.mockReset().mockResolvedValue([]);
 });
 
 const target = { userId: "user-9", maskedEmail: "t***@example.test", status: "active", hasMfaFactor: true, recoveryCodeCount: 8, isPlatformAdmin: false };
@@ -115,18 +121,31 @@ describe("/admin/account-holds", () => {
   });
 });
 
-const emailTarget = { userId: "user-7", maskedEmail: "s***@example.test", status: "active", hasMfaFactor: false, isPlatformAdmin: false };
+const emailTarget = {
+  userId: "user-7", maskedEmail: "s***@example.test", status: "active", hasMfaFactor: false, isPlatformAdmin: false,
+  dispute: null as null | "recent_mfa_removal" | "revert_window_open" | "change_locked", hasOpenRequest: false,
+};
+
+function pendingRequest(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "req-1", userId: "user-7", maskedCurrentEmail: "s***@example.test", maskedNewEmail: "n***@example.test", accountChanged: false,
+    requestedById: "admin-2", reason: "Company domain expired; owner cannot receive mail.", verificationNote: "Ticket CS-1024; owner approval OA-77.",
+    createdAt: new Date("2026-12-09T02:00:00Z"), expiresAt: new Date("2026-12-10T02:00:00Z"), ...overrides,
+  };
+}
 
 describe("/admin/account-holds login email change (A9-02)", () => {
   it("offers the lookup without a target and never reads an account for a malformed id", async () => {
     const html = await render({ emailUser: "../x" });
     expect(html).toContain("客服變更登入 Email");
     expect(html).toContain('id="login-email-change"');
+    expect(html).toContain("另一位平台管理員");
     expect(html).not.toContain('name="newEmail"');
+    expect(html).toContain("目前沒有等待核准的申請");
     expect(mocks.describeEmail).not.toHaveBeenCalled();
   });
 
-  it("shows a looked-up account masked, with a form that asks for the new address twice, a reason, a ticket note and the retyped masked address", async () => {
+  it("shows a looked-up account masked, with a request form that asks for the new address twice, a reason, a ticket note and the retyped masked address", async () => {
     mocks.describeEmail.mockResolvedValue(emailTarget);
     const html = await render({ emailUser: "user-7" });
     expect(mocks.describeEmail).toHaveBeenCalledWith("user-7");
@@ -137,8 +156,9 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     expect(html).toMatch(/<input(?=[^>]*name="newEmailRepeat")(?=[^>]*required)[^>]*>/u);
     expect(html).toMatch(/<textarea[^>]*name="reason"[^>]*required/u);
     expect(html).toMatch(/<textarea[^>]*name="verificationNote"[^>]*required/u);
+    expect(html).toContain("負責人書面核准編號");
     expect(html).toContain('name="confirmation"');
-    expect(html).toContain("確認身分後變更登入 Email");
+    expect(html).toContain("確認身分後送出變更申請");
     // Only the masked address appears; never a code or hash field.
     expect(html.replaceAll("s***@example.test", "")).not.toContain("@example.test");
     expect(html).not.toMatch(/name="(code|token|tokenHash|codeHash)"/u);
@@ -149,27 +169,72 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     ["a platform admin", { isPlatformAdmin: true }, "平台管理員帳號不能用這個工具"],
     ["an account that is not active", { status: "security_hold" }, "不是使用中狀態"],
     ["an account with MFA", { hasMfaFactor: true }, "請本人通過驗證後自行變更登入 Email"],
-  ] as Array<[string, Partial<typeof emailTarget>, string]>)("offers no change form for %s", async (_label, override, text) => {
+    ["an account whose MFA support removed recently", { dispute: "recent_mfa_removal" }, "7 天內由客服移除過兩步驟驗證"],
+    ["an account with a usable revert link", { dispute: "revert_window_open" }, "還有可以使用的「不是我操作，還原 Email」連結"],
+    ["an account in the change lock", { dispute: "change_locked" }, "7 天變更鎖定期內"],
+    ["an account with an open request", { hasOpenRequest: true }, "已有一筆等待核准的申請"],
+  ] as Array<[string, Partial<typeof emailTarget>, string]>)("offers no request form for %s", async (_label, override, text) => {
     mocks.describeEmail.mockResolvedValue({ ...emailTarget, ...override });
     const html = await render({ emailUser: override.userId ?? "user-7" });
     expect(html).toContain(text);
     expect(html).not.toContain('name="newEmail"');
   });
 
+  it("lists another admin's pending request with an approve form that asks for the masked new address, and a cancel form", async () => {
+    mocks.pendingEmail.mockResolvedValue([pendingRequest()]);
+    const html = await render();
+    expect(mocks.pendingEmail).toHaveBeenCalledOnce();
+    expect(html).toContain("s***@example.test → n***@example.test");
+    expect(html).toContain("Ticket CS-1024; owner approval OA-77.");
+    expect(html).toContain('name="requestId" value="req-1"');
+    expect(html).toContain("輸入遮罩後的新 Email 核准");
+    expect(html).toContain("核准並變更登入 Email");
+    expect(html).toContain("取消這筆申請");
+    expect(html.replaceAll("s***@example.test", "").replaceAll("n***@example.test", "")).not.toContain("@example.test");
+  });
+
+  it("never offers the requester an approve form for their own request, nor anyone else one for an account that moved", async () => {
+    mocks.pendingEmail.mockResolvedValue([pendingRequest({ requestedById: "admin-1" })]);
+    let html = await render();
+    expect(html).toContain("需由另一位平台管理員核准");
+    expect(html).not.toContain("核准並變更登入 Email");
+    expect(html).toContain("取消這筆申請");
+
+    mocks.pendingEmail.mockResolvedValue([pendingRequest({ accountChanged: true })]);
+    html = await render();
+    expect(html).toContain("這筆申請無法核准，請取消");
+    expect(html).not.toContain("核准並變更登入 Email");
+  });
+
   it.each([
     ["email_taken", "已被其他帳號使用或保留"],
+    ["vendor_email_taken", "剛被另一個商家設為商家 Email"],
     ["email_mismatch", "兩次輸入的新登入 Email 不一致"],
     ["has_mfa", "已設定兩步驟驗證"],
     ["invalid_note", "請填寫工單編號與身分核對方式（10–500 字）"],
     ["actor_not_allowed", "你的帳號目前不能執行這個操作"],
-    ["unexpected", "找不到這個登入 Email 的帳號"],
+    ["own_request", "不能核准自己提出的申請"],
+    ["requester_not_allowed", "提出申請的管理員目前已不是有效的平台管理員"],
+    ["not_pending", "這筆申請已核准、取消或過期"],
+    ["pending_exists", "已有一筆等待核准的申請"],
+    ["account_changed", "申請後帳號的登入 Email 已經變了"],
+    ["recent_mfa_removal", "7 天內由客服移除過兩步驟驗證"],
+    ["revert_window_open", "還原 Email」連結"],
+    ["change_locked", "變更鎖定期內"],
+    ["unexpected", "找不到這個帳號"],
   ])("explains the %s result", async (emailError, text) => {
-    expect(await render({ emailError })).toContain(text);
+    const html = await render({ emailError });
+    expect(html).toContain(text);
+    expect(html).toContain("未做任何變更");
   });
 
-  it("confirms a change", async () => {
-    const html = await render({ emailChanged: "1" });
-    expect(html).toContain("已變更登入 Email、停用密碼並登出該帳號所有裝置");
-    expect(html).toContain("忘記密碼");
+  it("confirms a request, a cancellation and a change, and asks for a follow-up when the founder's vendor email was not synced", async () => {
+    expect(await render({ emailRequested: "1" })).toContain("需由另一位平台管理員在 24 小時內核准才會生效");
+    expect(await render({ emailCancelled: "1" })).toContain("已取消這筆申請");
+    const changed = await render({ emailChanged: "1" });
+    expect(changed).toContain("已核准並變更登入 Email、停用密碼、解除 LINE 登入並登出該帳號所有裝置");
+    expect(changed).toContain("忘記密碼");
+    expect(changed).not.toContain("商家 Email 仍是舊信箱");
+    expect(await render({ emailChanged: "1", vendorNotSynced: "1" })).toContain("商家 Email 仍是舊信箱，請另開工單處理商家 Email");
   });
 });

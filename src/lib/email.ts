@@ -356,6 +356,37 @@ export async function sendAccountMfaRemovedBySupportNoticeEmail({
 }
 
 /**
+ * A9-02: notice to the CURRENT login email when platform support stores a
+ * request to change it (a second admin must still approve it). Names the new
+ * address only masked and carries no link: an owner who still receives mail
+ * here and did not ask contacts support before the approval.
+ */
+export async function sendAccountLoginEmailSupportChangeRequestedNoticeEmail({
+  to,
+  maskedNewEmail,
+  idempotencyKey,
+}: {
+  to: string;
+  maskedNewEmail: string;
+  idempotencyKey?: string;
+}) {
+  const notice = `客服收到把你的 CelebrateDeal 登入 Email 更換為 ${maskedNewEmail} 的申請，經另一位管理員核准後才會生效；若不是你申請的，請立即聯絡客服。`;
+  return sendTransactionalEmail({
+    to,
+    subject: "CelebrateDeal｜客服收到更換你登入 Email 的申請",
+    idempotencyKey,
+    text: `${notice}\n\n生效時所有裝置都會登出，原本的密碼會停用，LINE 登入會解除綁定。`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
+        <h2 style="margin:0 0 12px">客服收到更換你登入 Email 的申請</h2>
+        <p>${escapeHtml(notice)}</p>
+        <p>生效時所有裝置都會登出，原本的密碼會停用，LINE 登入會解除綁定。</p>
+      </div>
+    `,
+  });
+}
+
+/**
  * A9-02: notice to the PREVIOUS login email after platform support changed
  * the login email (its holder could no longer receive mail there). Names the
  * new address only masked and carries no link: someone who did not ask for it
@@ -375,12 +406,12 @@ export async function sendAccountLoginEmailChangedBySupportPreviousNoticeEmail({
     to,
     subject: "CelebrateDeal｜你的登入 Email 已由客服更換",
     idempotencyKey,
-    text: `${notice}\n\n所有裝置都已登出，原本的密碼已停用。`,
+    text: `${notice}\n\n所有裝置都已登出，原本的密碼已停用，LINE 登入已解除綁定。`,
     html: `
       <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
         <h2 style="margin:0 0 12px">你的登入 Email 已由客服更換</h2>
         <p>${escapeHtml(notice)}</p>
-        <p>所有裝置都已登出，原本的密碼已停用。</p>
+        <p>所有裝置都已登出，原本的密碼已停用，LINE 登入已解除綁定。</p>
       </div>
     `,
   });

@@ -15,7 +15,10 @@
 --     ("revokedAt") with an audit entry instead, so a request stored by older
 --     code between this migration and the deployment cannot complete either.
 --   * Open requests (not completed, not revoked, not expired) are voided here
---     at once: "revokedAt" is set, nothing is deleted. Each gets an AuditLog
+--     at once. No existing row has "verifiedBy", so this voids EVERY open
+--     request, including ones stored after #772 with the code (they cannot be
+--     told apart); their requesters ask again. "revokedAt" is set, nothing is
+--     deleted. Each gets an AuditLog
 --     entry ("account_email_change_legacy_request_voided", the request id
 --     only, no address or token hash). Expired rows are left alone: a
 --     confirmation already refuses them.

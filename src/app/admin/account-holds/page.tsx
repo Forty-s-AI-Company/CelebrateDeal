@@ -3,7 +3,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { EmptyState, PageHeader } from "@/components/ui";
-import { describeAccountForLoginEmailChange } from "@/lib/account-login-email-support";
+import { describeAccountForLoginEmailChange, listPendingSupportLoginEmailChanges } from "@/lib/account-login-email-support";
 import {
   ACCOUNT_MFA_REMOVAL_REASON_MAX_LENGTH,
   ACCOUNT_MFA_REMOVAL_REASON_MIN_LENGTH,
@@ -50,6 +50,9 @@ type SearchParams = {
   emailUser?: string;
   emailError?: string;
   emailChanged?: string;
+  emailRequested?: string;
+  emailCancelled?: string;
+  vendorNotSynced?: string;
 };
 
 /**
@@ -71,6 +74,7 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
     : params.mfaError ? MFA_ERRORS[params.mfaError] ?? MFA_ERRORS.not_found : null;
   const ownAccount = target?.userId === user.id;
   const emailTarget = typeof params.emailUser === "string" && USER_ID.test(params.emailUser) ? await describeAccountForLoginEmailChange(params.emailUser) : null;
+  const pendingEmailChanges = await listPendingSupportLoginEmailChanges();
 
   return (
     <>
@@ -193,9 +197,15 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
 
       <LoginEmailChangeSection
         target={emailTarget}
-        ownAccount={emailTarget?.userId === user.id}
-        changed={Boolean(params.emailChanged)}
-        error={typeof params.emailError === "string" ? params.emailError : null}
+        viewerId={user.id}
+        pending={pendingEmailChanges}
+        flags={{
+          requested: Boolean(params.emailRequested),
+          changed: Boolean(params.emailChanged),
+          vendorNotSynced: Boolean(params.vendorNotSynced),
+          cancelled: Boolean(params.emailCancelled),
+          error: typeof params.emailError === "string" ? params.emailError : null,
+        }}
       />
     </>
   );
