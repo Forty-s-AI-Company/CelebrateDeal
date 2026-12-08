@@ -13,6 +13,7 @@ import {
   OVERSOLD_PROVIDER_REFUND_BOOKING_PREFIX,
   OVERSOLD_WORK_ITEM_PREFIX,
   readUnbookedOversoldCloses,
+  reportOutcome,
   RESOLVED_STATUS,
 } from "./oversold-unbooked-provider-closes";
 
@@ -117,6 +118,14 @@ describe("oversold work items closed without a booked refund (A9-01 review MINOR
     await expect(readUnbookedOversoldCloses({ $transaction: transaction } as never)).resolves.toMatchObject({ items: [], truncated: false });
     expect(statements).toEqual(["SET TRANSACTION READ ONLY", "webhookEvent.findMany"]);
     expect(transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "RepeatableRead", timeout: 30_000 });
+  });
+
+  it("sets exit code 1 only for unbooked refunded-at-provider closes or a truncated scan (recheck NIT-2)", () => {
+    expect(reportOutcome({ counts: { refunded_at_provider: 0, other: 0 }, truncated: false })).toEqual({ status: "CLEAN", exitCode: 0 });
+    // "other" closes are listed for review but never keep the monthly check failing.
+    expect(reportOutcome({ counts: { refunded_at_provider: 0, other: 3 }, truncated: false })).toEqual({ status: "CLEAN_OTHER_CLOSES_LISTED", exitCode: 0 });
+    expect(reportOutcome({ counts: { refunded_at_provider: 1, other: 0 }, truncated: false })).toEqual({ status: "UNBOOKED_PROVIDER_REFUND_CLOSES_FOUND", exitCode: 1 });
+    expect(reportOutcome({ counts: { refunded_at_provider: 0, other: 0 }, truncated: true })).toEqual({ status: "UNBOOKED_PROVIDER_REFUND_CLOSES_FOUND", exitCode: 1 });
   });
 
   it("refuses to run without an injected DATABASE_URL", async () => {

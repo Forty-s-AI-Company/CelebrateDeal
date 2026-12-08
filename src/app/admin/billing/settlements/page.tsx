@@ -71,6 +71,14 @@ async function loadOversoldLockBlockers(settlementId: string | undefined) {
 }
 
 function OversoldLockBlockers({ blockers }: { blockers: NonNullable<Awaited<ReturnType<typeof loadOversoldLockBlockers>>> }) {
+  // Re-read on every load: the work items may have been finished since the refusal (recheck NIT-1).
+  if (blockers.items.length === 0 && !blockers.scanLimitReached) {
+    return (
+      <p className="mb-6 rounded-md border border-green-200 bg-white px-3 py-2 text-sm text-slate-800" data-testid="oversold-lock-blockers-cleared">
+        {blockers.vendorName} {blockers.monthKey} 月結目前已沒有擋住的售完退款工作，請再鎖定一次。
+      </p>
+    );
+  }
   return (
     <div className="mb-6 rounded-md border border-red-200 bg-white px-3 py-2 text-sm text-slate-800" data-testid="oversold-lock-blockers">
       <p className="font-semibold">{blockers.vendorName} {blockers.monthKey} 月結被這些售完退款工作擋住（{blockers.items.length} 筆）：</p>

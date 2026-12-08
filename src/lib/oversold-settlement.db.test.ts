@@ -622,6 +622,16 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
     expect(html).toContain(`href="/admin/billing/webhooks/${second.workItemId}"`);
     expect(html).not.toContain(`href="/admin/billing/webhooks/${foreign.workItemId}"`);
     expect(html).toContain("（2 筆）");
+    expect(html).not.toContain('data-testid="oversold-lock-blockers-cleared"');
+    // Recheck NIT-1: once both are finished, the same address says so instead of an empty list.
+    for (const work of [first, second]) {
+      await closeManualReconciliationEvent({ webhookEventId: work.workItemId, actorId: finance.id, reason: "other", note: "合成：線下處理" });
+    }
+    const cleared = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ error: "oversold_refund_pending", settlement: settlement.id }) }));
+    expect(cleared).toContain('data-testid="oversold-lock-blockers-cleared"');
+    expect(cleared).toContain("目前已沒有擋住的售完退款工作，請再鎖定一次");
+    expect(cleared).not.toContain('data-testid="oversold-lock-blockers"');
+    expect(cleared).not.toContain("（0 筆）");
     // A malformed or unknown settlement id lists nothing.
     for (const id of ["../x", "unknown-settlement"]) {
       const plain = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ error: "oversold_refund_pending", settlement: id }) }));

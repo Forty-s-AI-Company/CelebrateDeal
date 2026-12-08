@@ -26,7 +26,9 @@
  *
  *   node --import tsx scripts/oversold-unbooked-provider-closes.ts
  *
- * Exit code 0 = nothing found, 1 = work items found (resolve them, see
+ * Exit code 0 = no unbooked `refunded_at_provider` close (`other` closes may
+ * still be listed for review), 1 = unbooked `refunded_at_provider` closes
+ * found or the scan was truncated (resolve them, see
  * docs/launch/payuni-payment-callback-runbook.md), 2 = configuration or
  * database failure.
  */
@@ -126,6 +128,20 @@ export async function readUnbookedOversoldCloses(db: ReadDb): Promise<UnbookedOv
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000 });
 }
 
+/**
+ * Recheck NIT-2: only a `refunded_at_provider` close without a booking needs
+ * action, so only it (or a truncated scan, which may hide one) sets exit code
+ * 1. `other` closes are listed for review but never change the exit code:
+ * after A9-01 a legitimate "other" close never books a refund, so counting it
+ * would keep the monthly check at 1 forever.
+ */
+export function reportOutcome(report: Pick<UnbookedOversoldCloseReport, "counts" | "truncated">) {
+  if (report.counts.refunded_at_provider > 0 || report.truncated) {
+    return { status: "UNBOOKED_PROVIDER_REFUND_CLOSES_FOUND", exitCode: 1 } as const;
+  }
+  return { status: report.counts.other > 0 ? "CLEAN_OTHER_CLOSES_LISTED" : "CLEAN", exitCode: 0 } as const;
+}
+
 export async function main(env: Record<string, string | undefined> = process.env) {
   if (!env.DATABASE_URL) {
     console.error(JSON.stringify({ status: "BLOCKED", reason: "DATABASE_URL must be injected; .env files are not read." }));
@@ -134,14 +150,14 @@ export async function main(env: Record<string, string | undefined> = process.env
   const db = new PrismaClient({ datasources: { db: { url: env.DATABASE_URL } } });
   try {
     const report = await readUnbookedOversoldCloses(db);
-    const found = report.items.length > 0 || report.truncated;
+    const outcome = reportOutcome(report);
     console.log(JSON.stringify({
       schemaVersion: "celebratedeal-oversold-unbooked-provider-closes/v1",
-      status: found ? "UNBOOKED_OVERSOLD_CLOSES_FOUND" : "CLEAN",
+      status: outcome.status,
       databaseWrites: false,
       ...report,
     }, null, 2));
-    return found ? 1 : 0;
+    return outcome.exitCode;
   } catch {
     // Never print the connection string or a driver message that may echo it.
     console.error(JSON.stringify({ status: "FAILED", reason: "database read failed" }));

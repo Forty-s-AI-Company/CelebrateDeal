@@ -70,7 +70,7 @@
   DATABASE_URL=<由核准的 shell 注入> node --import tsx scripts/oversold-unbooked-provider-closes.ts
   ```
 
-  結束碼 0＝沒有，1＝有需要處理的項目（`items`；`refunded_at_provider` 是確定要補記退款的，`other` 要逐筆人工判斷是否其實也在後台退過款），2＝設定或資料庫錯誤。腳本不讀 `.env`。結果記到 work-queue。**補記退款不在這次做**：會改動月結金額，需要 owner 另外授權（後續項目）。
+  結束碼**只看「已在金流後台全額退款」結案卻沒記退款的工作**：0＝沒有（`status` 是 `CLEAN`，或 `CLEAN_OTHER_CLOSES_LISTED`），1＝有（`counts.refunded_at_provider` 大於 0，`status` 為 `UNBOOKED_PROVIDER_REFUND_CLOSES_FOUND`；讀取數量達 5000 筆上限、可能漏看時也回 1），2＝設定或資料庫錯誤。`items` 裡 `closeReason` 是 `refunded_at_provider` 的是確定要補記退款的；`other` 的只列出來供第一次清查時逐筆人工判斷（是否其實也在後台退過款），**不影響結束碼**，因為 A9-01 之後正當的「其他」結案本來就不記帳，每月例行檢查只看結束碼或 `counts.refunded_at_provider`。腳本不讀 `.env`。結果記到 work-queue。**補記退款不在這次做**：會改動月結金額，需要 owner 另外授權（後續項目）。
 
 ### 訂單已取消後才收到款項（A8-04，`paid_after_order_cancelled`）
 
