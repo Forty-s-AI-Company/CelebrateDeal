@@ -187,7 +187,7 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | 6 | A7-06 | 觀眾入場 cookie 依場次區分、抽獎去重與匿名限流 | 已完成 [#799](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/799)（已審查＋複查）。後續：移除舊 cookie 相容、歷屆得主排除改用 token hash、個人資料 cookie 跨場共用 |
 | 7 | A7-04 | 表單必須屬於專案；直播與表單專案一致 | 已完成 [#800](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/800)（已審查＋兩次複查）。staging 腳本需要已發布的「Stream Playback QA 專案」。後續：NIT-D |
 | 8 | A7-08 | 商家啟用里程碑（首次發布、完成導引時間）與平台管理頁 | 已完成 [#801](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/801)（已審查；migration `20261208121000`）。Production 先 migrate |
-| 9 | A7-07 | 退役 `Vendor.passwordHash`（改成固定值並以 trigger／CHECK 鎖住） | 已完成 [#802](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/802)（已審查；migration `20261208120700`）。Production 先 migrate；舊雜湊仍存在既有備份。後續：之後另開 migration 刪除欄位 |
+| 9 | A7-07 | 退役 `Vendor.passwordHash`（改成固定值並以 trigger／CHECK 鎖住） | 已完成 [#802](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/802)（已審查；migration `20261208122000`）。Production 先 migrate；舊雜湊仍存在既有備份。後續：之後另開 migration 刪除欄位 |
 | — | 窗口流程 | CI 公開窗口改由 Claude 直接切換、不問 owner | 已完成 [#793](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/793) |
 
 ## B. 需要 owner 先做產品決定
