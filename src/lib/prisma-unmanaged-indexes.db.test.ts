@@ -42,6 +42,10 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
     // (hasVerifiedRegistration); expression and predicate must match the query.
     FormSubmission_verified_email_normalized_idx:
       `CREATE INDEX "FormSubmission_verified_email_normalized_idx" ON ${schema}."FormSubmission" USING btree (lower(btrim(email))) WHERE ("verificationStatus" = 'VERIFIED'::"FormSubmissionVerificationStatus")`,
+    // A8-05 (A7-03 review MINOR-B): the viewer poll's hidden-id read
+    // (cachedHiddenMessages in src/lib/live-chat.ts); the predicate must match its status literal.
+    LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx:
+      `CREATE INDEX "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx" ON ${schema}."LiveChatMessage" USING btree ("vendorId", "liveId", "updatedAt") WHERE (status = 'hidden'::text)`,
     LiveQuestion_one_spotlight_per_live_key:
       `CREATE UNIQUE INDEX "LiveQuestion_one_spotlight_per_live_key" ON ${schema}."LiveQuestion" USING btree ("liveId") WHERE (status = 'spotlight'::"LiveQuestionStatus")`,
     RefundRecord_paymentTransactionId_providerEventId_key:

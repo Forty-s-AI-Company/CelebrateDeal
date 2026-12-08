@@ -100,6 +100,7 @@ import {
 } from "@/lib/settlement-adjustment";
 import { assertSettlementInputsUnchanged, refundSettlementMonthKey, SettlementInputsChangedError } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
+import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -467,7 +468,7 @@ async function commitLiveDraft(input: {
       data: { consumedAt: transitionAt },
     });
     if (claimedDraft.count !== 1) return null; await requireBindableVideos(tx, input.vendorId, [input.data.videoId, input.data.waitingVideoId]);
-    const live =await tx.live.create({
+    const live = await tx.live.create({
       data: {
         ...input.data,
         ...(projectId ? { projectId } : {}),
@@ -1853,6 +1854,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
   if (providerTransaction?.providerName === "payuni") {
     const result = await executePayUniRefund({
       db,
+      vendorId: providerTransaction.vendorId, // A8-03: server record's vendor binds every refund read/write
       transactionId: id,
       refundAmountCents,
       gatewayFeeRefundCents,
@@ -1864,10 +1866,8 @@ export async function refundPaymentTransactionAction(formData: FormData) {
       revalidateRefundPages();
       redirect(refundReturnPathWithSuccess(returnPath));
     }
-    if (result.disposition === "provider_result_ambiguous") {
-      redirect(refundReturnPathWithError(returnPath, "refund_reconciliation_required"));
-    }
-    redirect(refundReturnPathWithError(returnPath, "refund"));
+    // A8-03 (review M-1): "PayUni refunded, not booked" never reads "refund not created".
+    redirect(refundReturnPathWithError(returnPath, payUniRefundErrorCode(result)));
   }
 
   // F-003: below this point a refund is only booked locally, no provider is

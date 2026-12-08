@@ -101,6 +101,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "deleteInteractionRoleAction",
   "deleteInteractionScriptAction",
   "deleteLandingPageTemplateAction",
+  "deleteVideoPermanentlyAction",
   "disableTeamLiveShareAction",
   "dismissRecoveryCodesAction",
   "drawLiveInteractionWinnerAction",

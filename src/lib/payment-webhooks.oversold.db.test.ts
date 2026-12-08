@@ -610,7 +610,7 @@ describe("退款收尾與 A8 結案", () => {
     spies.invoice.mockClear();
 
     const result = await executePayUniRefund({
-      db, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      db, vendorId: t.vendor.id, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
       reason: "合成：商品已售完", actor: { id: "synthetic-finance", label: "platform_admin" },
     });
 
@@ -633,7 +633,7 @@ describe("退款收尾與 A8 結案", () => {
   it("a partial refund keeps the work item open; the provider's full-refund webhook then closes it", async () => {
     const { t, c } = await oversoldPayUni("refund-webhook");
     await expect(executePayUniRefund({
-      db, transactionId: c.transactionId, refundAmountCents: 500, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      db, vendorId: t.vendor.id, transactionId: c.transactionId, refundAmountCents: 500, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
       reason: "合成：部分退款", actor: { id: "synthetic-finance", label: "platform_admin" },
     })).resolves.toMatchObject({ disposition: "completed", transaction: { status: "partially_refunded" } });
     expect((await oversoldState(t, c)).reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_STATUS })]);
@@ -659,7 +659,7 @@ describe("退款收尾與 A8 結案", () => {
     expect(oversoldAlerts()).toHaveLength(1);
   });
 
-  it("an expired order without an oversold event still refuses a refund", async () => {
+  it("an expired order without an oversold event still refuses a refund, before PayUni is called (A8-03)", async () => {
     const t = await tenant("refund-guard");
     const c = await checkout(t, { provider: "payuni" });
     await expire();
@@ -667,9 +667,12 @@ describe("退款收尾與 A8 結案", () => {
     await db.paymentTransaction.update({ where: { id: c.transactionId }, data: { status: "paid", providerTradeNo: c.tradeNo } });
 
     await expect(executePayUniRefund({
-      db, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      db, vendorId: t.vendor.id, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
       reason: "合成", actor: { id: "synthetic-finance", label: "platform_admin" },
-    })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+    })).resolves.toEqual({ disposition: "validation_failed", reason: "order_not_refundable" });
+    // #769 MINOR-3: the order rule used to fail only after PayUni had refunded.
+    expect(spies.refundPayment).not.toHaveBeenCalled();
+    expect(await db.refundRecord.count({ where: { paymentTransactionId: c.transactionId } })).toBe(0);
     expect(await db.commerceOrderEvent.count({ where: { vendorId: t.vendor.id, eventType: "refund.oversold" } })).toBe(0);
   });
 

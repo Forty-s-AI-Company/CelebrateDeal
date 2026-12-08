@@ -1,0 +1,36 @@
+-- A8-05 (A7-03 review MINOR-B): every viewer poll reports the chat rows the
+-- merchant hid in that live (src/lib/live-chat.ts cachedHiddenMessages, one
+-- read per live per instance every 5 seconds):
+--   WHERE "vendorId" = $1 AND "liveId" = $2 AND "status" = 'hidden'
+--     AND "source" = 'viewer' AND "isSimulated" = false
+--   ORDER BY "updatedAt" DESC, "id" DESC LIMIT 500
+-- The only matching index was ("vendorId", "liveId", "createdAt"), so each
+-- read visited every chat row of the live and filtered status on the heap,
+-- then sorted. Hidden rows are a small subset: the partial index holds only
+-- them, and the backward scan stops after the newest 500. The read is raw SQL
+-- with 'hidden' as a literal (hiddenMessagesSql), so a generic plan can still
+-- prove this predicate; a bound parameter could not.
+--
+-- Forward-only and additive: one partial b-tree index, no column, constraint
+-- or data change.
+--
+-- Partial (WHERE "status" = 'hidden'): Prisma 6 cannot express it, so it is
+-- not in schema.prisma; it is listed under
+-- notComparedByPrismaDiff.partialIndexes in scripts/prisma-drift-allowlist.json
+-- and its definition is asserted by src/lib/prisma-unmanaged-indexes.db.test.ts.
+--
+-- LiveChatMessage is written by every viewer post during a live, so the index
+-- is built CONCURRENTLY: chat keeps running while it builds. CONCURRENTLY
+-- cannot run inside a transaction, and Prisma sends a migration file as one
+-- batch, which PostgreSQL runs as one implicit transaction when it holds more
+-- than one statement; so this file holds this single statement and nothing
+-- else (no DO block, no set_config), same as 20261208120100. lock_timeout
+-- therefore comes from the deploy session. IF NOT EXISTS makes a retry a
+-- no-op only once the index is valid: a failed or cancelled build leaves an
+-- INVALID index of this name, which must be dropped first (runbook §5.2,
+-- step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx"
+  ON "LiveChatMessage" ("vendorId", "liveId", "updatedAt")
+  WHERE "status" = 'hidden';

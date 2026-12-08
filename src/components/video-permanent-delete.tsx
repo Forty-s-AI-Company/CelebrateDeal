@@ -20,7 +20,7 @@ type VideoPermanentDeleteProps = {
 /** 只在「已封存」的影片上顯示：輸入影片名稱確認後，永久刪除影片與影片服務上的檔案。 */
 function consequenceText(sourceType: string) {
   if (sourceType === "cloudflare_stream") {
-    return "會連同影片服務（Cloudflare Stream）上的檔案一起刪除，無法復原。刪除後仍會保留一筆已刪除的紀錄供稽核。";
+    return "會連同影片服務上的檔案一起刪除，無法復原。刪除後仍會保留一筆已刪除的紀錄供稽核。";
   }
   if (sourceType === "cloudflare_live") {
     return "只會從本平台永久移除這筆直播輸入的紀錄，無法復原；Cloudflare 上的直播輸入與錄影檔不會被刪除，舊的推流金鑰也仍然有效。";

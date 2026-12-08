@@ -1522,6 +1522,10 @@ model LiveChatMessage {
   @@index([liveId, createdAt])
   @@index([vendorId, formSubmissionId, createdAt])
   @@index([viewerProfileId])
+  // A8-05: the viewer poll's hidden-id read uses the partial index
+  // "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx"
+  // ("vendorId", "liveId", "updatedAt") WHERE "status" = 'hidden', which lives
+  // in its migration only (Prisma 6 cannot express a partial index).
 }
 
 model LiveNotificationRule {
@@ -1590,6 +1594,8 @@ model EmailDelivery {
   @@index([vendorId, sourceFormSubmissionId])
   // WO-D4: provider webhook events find their delivery by provider message id.
   @@index([providerMessageId])
+  // A8-05: the per-vendor daily limit counts today's sends by status and sentAt.
+  @@index([vendorId, status, sentAt])
 }
 
 /// Durable, tenant-scoped cursor for bringing already verified registrations
@@ -3144,6 +3150,8 @@ model AuditLog {
   vendor Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
 
   @@index([vendorId, createdAt])
+  // A8-05: the platform audit log search pages by (createdAt, id) per vendor scope.
+  @@index([vendorId, createdAt, id])
   @@index([action, createdAt])
   @@index([targetType, targetId])
 }
