@@ -7,7 +7,8 @@ import {
   transferTeamMemberAction,
 } from "@/app/actions/team-membership-actions";
 import { CsrfField } from "@/components/csrf-field";
-import { Badge, Card, DangerButton, Field, PageHeader, SelectField, SubmitButton } from "@/components/ui";
+import { TeamCreateFields } from "@/components/team-create-fields";
+import { Badge, Card, DangerButton, PageHeader, SelectField, SubmitButton } from "@/components/ui";
 import { requireVendorOwner } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 
@@ -127,8 +128,7 @@ export default async function TeamSettingsPage({
         <p className="mb-4 text-sm text-slate-600">建立後 擁有者會自動加入，網址只用於內部識別。</p>
         <form action={createSalesTeamAction} className="grid gap-4 md:grid-cols-[1fr_1fr_auto] md:items-end">
           <CsrfField />
-          <Field label="團隊名稱" name="name" placeholder="例如：北區夥伴團隊" required maxLength={80} />
-          <Field label="網址（可留白自動產生）" name="slug" placeholder="north-partners" maxLength={80} />
+          <TeamCreateFields />
           <SubmitButton>建立團隊</SubmitButton>
         </form>
       </Card>

@@ -8,6 +8,8 @@ import { Field } from "@/components/ui";
 import { MediaUploadField, type MediaUploadPersistedValue } from "@/components/media-upload-field";
 // Same rules as the server check in contact-url-safety.ts (#655 review).
 import { parseSafeContactUrlInBrowser } from "@/lib/contact-url-rules";
+import { SLUG_AUTO_NOTICE, SLUG_RULE_HELP } from "@/lib/live-slug";
+import { useSlugAutoFill } from "@/components/use-slug-autofill";
 
 const SAFE_PRIMARY_COLOR = "#2563eb";
 const SAFE_CTA_COLOR = "#f97316";
@@ -141,6 +143,15 @@ export function BrandSettingsForm({
   // local edits overlay only the field currently being changed, so every input
   // remains controlled without an effect-driven cascading render.
   const values = { ...state.values, ...editedValues };
+  // 品牌網址在使用者自己改過之前跟著品牌名稱自動帶入；已有網址的既有品牌不會被覆蓋。
+  // 唯一性與格式仍由伺服器檢查。
+  const { markTouched: markSlugTouched, usedFallback: slugUsedFallback } = useSlugAutoFill({
+    source: values.name,
+    value: values.slug,
+    initialTouched: Boolean(initialValues.slug),
+    fallbackBase: "brand",
+    onAutoValue: (next) => setEditedValues((current) => ({ ...current, slug: next })),
+  });
 
   function updateValue(key: keyof BrandSettingsFormValues) {
     return (event: ChangeEvent<HTMLInputElement>) => {
@@ -159,7 +170,17 @@ export function BrandSettingsForm({
 
       <div className="grid gap-4 md:grid-cols-2">
         <Field label="品牌名稱" name="name" required value={values.name} onChange={updateValue("name")} />
-        <Field label="品牌網址" name="slug" required value={values.slug} onChange={updateValue("slug")} />
+        <Field
+          label="品牌網址"
+          name="slug"
+          required
+          value={values.slug}
+          hint={slugUsedFallback ? `${SLUG_RULE_HELP} ${SLUG_AUTO_NOTICE}。` : SLUG_RULE_HELP}
+          onChange={(event) => {
+            markSlugTouched();
+            updateValue("slug")(event);
+          }}
+        />
         <label className="grid gap-1.5 text-sm font-medium text-slate-700">
           主要色
           <input name="primaryColor" type="color" value={values.primaryColor} onChange={updateValue("primaryColor")} className="h-11 w-full rounded-md border border-border-control bg-white p-1" />

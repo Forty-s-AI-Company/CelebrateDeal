@@ -14,6 +14,7 @@ import {
   checkRateLimit,
   FAIL_CLOSED_RATE_LIMIT_SCOPES,
   FALLBACK_RATE_LIMIT_SCOPES,
+  getRateLimitMemoryFallbackStatus,
   getRateLimitProviderStatus,
   inMemoryRateLimitBucketCountForTests,
   isFailClosedRateLimitScope,
@@ -277,6 +278,34 @@ describe("rate limit providers", () => {
     fetchMock.mockImplementation(async () => upstashResult(1));
     expect(await checkRateLimit(request(), "live-chat-write", 5, 60_000)).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports whether this instance is on the memory fallback, since when, and clears it when Upstash answers (A8-02 NIT-4)", async () => {
+    useFakeClock();
+    configureUpstash();
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: false, since: null });
+
+    let healthy = false;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      if (!healthy) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      return upstashResult(1, 30_000);
+    }));
+
+    await checkRateLimit(request(), "live-chat-write", 5, 60_000);
+    const since = new Date("2026-12-08T00:00:00.000Z").toISOString();
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: true, since });
+
+    // Later fallback requests keep the original start time.
+    vi.advanceTimersByTime(UPSTASH_FAILURE_COOLDOWN_MS - 1);
+    await checkRateLimit(request(), "live-chat-write", 5, 60_000);
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: true, since });
+
+    healthy = true;
+    vi.advanceTimersByTime(1);
+    await checkRateLimit(request(), "live-chat-write", 5, 60_000);
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: false, since: null });
+    // Status only: nothing from the provider configuration or error text.
+    expect(Object.keys(getRateLimitMemoryFallbackStatus()).sort()).toEqual(["active", "since"]);
   });
 
   it("lets exactly one request probe Upstash when the cooldown ends; the others stay on the fallback (MINOR-1)", async () => {

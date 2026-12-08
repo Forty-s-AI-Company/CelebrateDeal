@@ -192,7 +192,7 @@ export function AppShell({
       <main id="main-content" tabIndex={-1} className="px-4 pb-24 pt-6 lg:ml-72 lg:px-8 lg:pb-6 xl:px-10">
         {/* Place mobile guidance in normal document flow, outside the sticky header. */}
         <div className="lg:hidden">
-        {!isPlatformAdmin && persistTaskPanelCollapsed ? <OnboardingTaskPanel title="上線任務" tasks={onboardingTasks} initiallyCollapsed={taskPanelCollapsed} persistCollapsed={persistTaskPanelCollapsed} /> : null}
+        {!isPlatformAdmin && persistTaskPanelCollapsed ? <OnboardingTaskPanel title="上線任務" tasks={onboardingTasks} initiallyCollapsed={taskPanelCollapsed} persistCollapsed={persistTaskPanelCollapsed} variant="mobile" /> : null}
         </div>
         <FeatureAccessBoundary enabledModules={enabledModules}>{children}</FeatureAccessBoundary>
         <footer className="mx-auto mt-12 max-w-5xl border-t border-border pt-5">

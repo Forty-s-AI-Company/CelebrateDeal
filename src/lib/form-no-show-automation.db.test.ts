@@ -29,8 +29,6 @@ import {
 } from "@/lib/form-no-show-automation";
 import { LIVE_REGISTRATION_ATTENDANCE_REFRESH_MS, recordLiveRegistrationAttendance } from "@/lib/live-registration-attendance";
 
-vi.setConfig({ testTimeout: 30_000 });
-
 const db = getDb();
 const vendorIds: string[] = [];
 const MINUTE = 60_000;
