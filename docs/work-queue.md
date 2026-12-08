@@ -173,6 +173,23 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | 18 | D2 後續 | 報名時保存 UTM 連結參數 | 已完成 [#789](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/789)。決策：UTM 格式不符只丟掉參數，報名照常成功 |
 | — | 偶發測試 | `buyer-support-access.db.test.ts` 併發發放客服權限偶發一筆被拒 | 已修 [#787](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/787)：根因是正式程式用 Serializable 造成同商家不同訂單互相中止（結帳 API 回 503），改 READ COMMITTED。`payment-webhooks.test.ts` 負載下 5 秒逾時仍待查 |
 
+## A7. 第七批（2026-12-08，上線前審查剩餘的安全與資料工作單）
+
+本批在私人期間逐項於本機驗證與獨立審查，2026-12-08 公開窗口一次送 CI 合併。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A7-05 | 買家客服頁狀態標籤改白話 | 已完成 [#794](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/794) |
+| 2 | A7-09 | DB 測試偶發逾時（常青場測試改 createMany，覆蓋維持 150 人） | 已完成 [#795](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/795)。後續：其他偶發逾時仍待查 |
+| 3 | A7-01 | R2 圖片上傳強化（SEC-07）：預簽簽入大小與型別、先傳 `uploads/` 再由伺服器複製到 `images/`、狀態機、每成員／每商家限流、清理、逾時 | 已完成 [#796](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/796)（已獨立審查）。上 Production 前要在 staging 跑 r2 smoke 與海報上傳。後續：全平台孤兒物件清理；R2 `uploads/` 生命週期規則見 C 段 |
+| 4 | A7-02 | 公開報名防濫用（SEC-09）：蜜罐欄位、同信箱驗證信跨商家每小時 5 封／每天 20 封、每商家保底 1 封、商家可手動補寄一次 | 已完成 [#797](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/797)（已審查＋兩次複查；2 支 migration）。**Production 必須先 migrate 再部署程式**。後續：`platformRecipientHash` 保存期限、Turnstile、最短填寫時間 |
+| 5 | A7-03 | 直播聊天訊息隱藏／取消隱藏，觀眾端同步移除 | 已完成 [#798](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/798)（已審查＋複查）。後續：MINOR-B 索引 |
+| 6 | A7-06 | 觀眾入場 cookie 依場次區分、抽獎去重與匿名限流 | 已完成 [#799](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/799)（已審查＋複查）。後續：移除舊 cookie 相容、歷屆得主排除改用 token hash、個人資料 cookie 跨場共用 |
+| 7 | A7-04 | 表單必須屬於專案；直播與表單專案一致 | 已完成 [#800](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/800)（已審查＋兩次複查）。staging 腳本需要已發布的「Stream Playback QA 專案」。後續：NIT-D |
+| 8 | A7-08 | 商家啟用里程碑（首次發布、完成導引時間）與平台管理頁 | 已完成 [#801](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/801)（已審查；migration `20261208121000`）。Production 先 migrate |
+| 9 | A7-07 | 退役 `Vendor.passwordHash`（改成固定值並以 trigger／CHECK 鎖住） | 已完成 [#802](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/802)（已審查；migration `20261208120700`）。Production 先 migrate；舊雜湊仍存在既有備份。後續：之後另開 migration 刪除欄位 |
+| — | 窗口流程 | CI 公開窗口改由 Claude 直接切換、不問 owner | 已完成 [#793](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/793) |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -211,6 +228,9 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | staging 合成資料清理（R-08） | 備份與 owner 同意 |
 | 首次成功路徑 runner 的刪除模式（R-10） | 備份與 owner 同意（#543：封測期間合成資料不刪） |
 | D4 退信回寫實際生效 | 在 Resend 為 staging 與 Production 各建一個 webhook endpoint（訂閱 delivered、delivery_delayed、bounced、complained），把 `RESEND_WEBHOOK_SECRET` 設到 Vercel；未設定前路由一律拒絕，不影響部署 |
+| A7-01 上傳暫存檔自動清除 | 在 Cloudflare R2 的 staging 與 Production bucket 各加一條生命週期規則：前綴 `uploads/` 的物件 1 天後刪除（程式已清理大部分，這是保險） |
+| A7-02／A7-07／A7-08 上 Production | 三支以上 migration 必須先跑完 Production migrate 才能部署新程式（否則寄信與商家讀寫會失敗）；隨 Production 部署授權一起處理 |
+| A7-07 舊密碼雜湊 | 欄位已改固定值，但既有資料庫備份仍含舊雜湊；備份到期輪替後才完全消失，不需動作，只需知悉 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷

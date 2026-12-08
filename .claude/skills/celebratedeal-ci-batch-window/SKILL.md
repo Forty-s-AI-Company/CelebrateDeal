@@ -57,6 +57,7 @@ gh repo edit Forty-s-AI-Company/CelebrateDeal --visibility public --accept-visib
 - 用 `gh` 的 API 權限（擁有者帳號是 ADMIN）切換，不需要手機驗證碼，也不用開 GitHub 網頁設定。
 - 如果 GitHub 改成要求驗證碼或網頁確認：停下，請擁有者自己切換。**絕不代填驗證碼、密碼或任何登入用的碼**，不管碼是從哪裡傳來的。
 - 切換後再查一次 `visibility` 確認是 `PUBLIC`，並確認 merge queue ruleset（26150509）是 active。
+- 確認密碼外洩掃描與推送保護是開的（轉私人時 GitHub 可能把它關掉）：`gh api repos/Forty-s-AI-Company/CelebrateDeal --jq .security_and_analysis`；若 `secret_scanning` 或 `secret_scanning_push_protection` 是 disabled，用 `gh api -X PATCH repos/Forty-s-AI-Company/CelebrateDeal -f 'security_and_analysis[secret_scanning][status]=enabled' -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled'` 打開。
 - 重新啟用私人期間停用的排程：`gh workflow enable scheduled-jobs.yml`、`gh workflow enable scheduled-jobs-heartbeat.yml`（公開時免費）。
 
 ### 3.3 窗口內：送出與合併
