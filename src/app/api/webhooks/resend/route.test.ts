@@ -10,6 +10,7 @@ type DeliveryRow = {
   status: string;
   lastErrorCode: string | null;
   providerMessageId: string | null;
+  claimedAt?: Date | null;
   recipientHash: string;
   recipientMaskedEmail: string;
 };
@@ -49,6 +50,9 @@ function fakeDatabase() {
     emailDelivery: {
       findMany: vi.fn(async ({ where, take }: { where: { providerMessageId: string }; take: number }) =>
         state.deliveries.filter((row) => row.providerMessageId === where.providerMessageId).slice(0, take).map((row) => ({ ...row }))),
+      count: vi.fn(async ({ where }: { where: { status: string; providerMessageId: null; claimedAt: { gte: Date } } }) =>
+        state.deliveries.filter((row) => row.status === where.status && row.providerMessageId === where.providerMessageId
+          && row.claimedAt != null && row.claimedAt >= where.claimedAt.gte).length),
       updateMany: vi.fn(async ({ where, data }: { where: Partial<DeliveryRow>; data: Partial<DeliveryRow> }) => {
         const row = state.deliveries.find((candidate) => candidate.id === where.id && candidate.vendorId === where.vendorId
           && candidate.status === where.status && candidate.lastErrorCode === where.lastErrorCode);
@@ -355,6 +359,76 @@ describe("POST /api/webhooks/resend: events", () => {
     expect(await response.json()).toEqual({ ok: true, handled: true, result: "not_provider_accepted" });
     expect(state.deliveries[0]!.status).toBe("failed");
     expect(state.suppressions).toEqual([]);
+  });
+
+  it("records a provider failure as a status and a plain reason, without suppressing the address", async () => {
+    const response = await POST(signedRequest(eventBody("email.failed", "re_message_own", { failed: { reason: "synthetic reason" } })));
+    expect(await response.json()).toEqual({ ok: true, handled: true, result: "applied" });
+    expect(state.deliveries[0]).toMatchObject({ status: "provider_failed", lastErrorCode: "provider_failed" });
+    expect(state.suppressions).toEqual([]);
+    expect(state.audits).toHaveLength(1);
+    expect(JSON.stringify(state.audits)).not.toContain("synthetic reason");
+  });
+
+  it("records a provider-side suppression without copying it into the vendor's stop list", async () => {
+    const response = await POST(signedRequest(eventBody("email.suppressed", "re_message_own", { suppressed: { type: "OnAccountSuppressionList" } })));
+    expect(await response.json()).toEqual({ ok: true, handled: true, result: "applied" });
+    expect(state.deliveries[0]).toMatchObject({ status: "provider_suppressed", lastErrorCode: "provider_suppressed" });
+    expect(state.suppressions).toEqual([]);
+  });
+
+  it("is idempotent and ordered for failed and suppressed events", async () => {
+    await POST(signedRequest(eventBody("email.suppressed", "re_message_own")));
+    await POST(signedRequest(eventBody("email.suppressed", "re_message_own")));
+    expect(state.audits).toHaveLength(1);
+    // A late delivered or delayed never overwrites it; a failure moves on from it.
+    await POST(signedRequest(eventBody("email.delivered", "re_message_own")));
+    await POST(signedRequest(eventBody("email.delivery_delayed", "re_message_own")));
+    expect(state.deliveries[0]!.status).toBe("provider_suppressed");
+    await POST(signedRequest(eventBody("email.failed", "re_message_own")));
+    expect(state.deliveries[0]!.status).toBe("provider_failed");
+    await POST(signedRequest(eventBody("email.suppressed", "re_message_own")));
+    expect(state.deliveries[0]!.status).toBe("provider_failed");
+    // A bounce on the same message still outranks both.
+    await POST(signedRequest(eventBody("email.bounced", "re_message_own", { bounce: { type: "Permanent" } })));
+    expect(state.deliveries[0]!.status).toBe("bounced");
+    expect(state.suppressions).toHaveLength(1);
+  });
+
+  it("handles a failed event that arrives out of order after delayed", async () => {
+    await POST(signedRequest(eventBody("email.failed", "re_message_own")));
+    await POST(signedRequest(eventBody("email.delivery_delayed", "re_message_own")));
+    expect(state.deliveries[0]!.status).toBe("provider_failed");
+  });
+
+  it("asks for a redelivery (503) while a send is still waiting for its message id, then applies it", async () => {
+    state.deliveries = [sentDelivery({ id: "delivery-inflight", status: "sending", providerMessageId: null, claimedAt: new Date() })];
+    const early = await POST(signedRequest(eventBody("email.delivered", "re_message_early")));
+    expect(early.status).toBe(503);
+    expect(loggedText()).toContain("awaiting_send_record");
+    expect(loggedText()).not.toContain("re_message_early");
+    expect(state.deliveries[0]).toMatchObject({ status: "sending", providerMessageId: null });
+    expect(state.audits).toEqual([]);
+    // The dispatcher writes the id back; the provider redelivers the same event.
+    Object.assign(state.deliveries[0]!, { status: "sent", providerMessageId: "re_message_early", claimedAt: null });
+    const retry = await POST(signedRequest(eventBody("email.delivered", "re_message_early")));
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ ok: true, handled: true, result: "applied" });
+    expect(state.deliveries[0]!.status).toBe("delivered");
+  });
+
+  it("stops asking for redelivery once the claim is older than its lease", async () => {
+    state.deliveries = [sentDelivery({ status: "sending", providerMessageId: null, claimedAt: new Date(Date.now() - 11 * 60_000) })];
+    const response = await POST(signedRequest(eventBody("email.delivered", "re_message_unrelated")));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, handled: true, result: "unknown_delivery" });
+  });
+
+  it("still rejects a bad signature with 401 while a send is in flight", async () => {
+    state.deliveries = [sentDelivery({ status: "sending", providerMessageId: null, claimedAt: new Date() })];
+    const response = await POST(signedRequest(eventBody("email.delivered", "re_message_early"), { secretKey: Buffer.alloc(24, 9) }));
+    expect(response.status).toBe(401);
+    expect(state.getDb).not.toHaveBeenCalled();
   });
 
   it("acknowledges event types it does not handle without touching the database", async () => {

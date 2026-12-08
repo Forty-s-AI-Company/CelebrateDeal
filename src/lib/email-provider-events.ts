@@ -5,6 +5,9 @@ import {
   EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE,
   EMAIL_PROVIDER_COMPLAINED_CODE,
   EMAIL_PROVIDER_DELIVERY_DELAYED_CODE,
+  EMAIL_PROVIDER_FAILED_CODE,
+  EMAIL_PROVIDER_SUPPRESSED_CODE,
+  EMAIL_DELIVERY_LEASE_MS,
   type EmailDeliveryProviderOutcomeStatus,
 } from "@/lib/email-delivery-status";
 import {
@@ -27,6 +30,16 @@ import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/ser
  * - One-way state machine (no event-id table, no migration): a status only
  *   moves forward, so a redelivered event changes nothing and a late
  *   `delivered` never overwrites `bounced` or `complained`.
+ * - A9-05: `email.failed` and `email.suppressed` (the provider's own do-not-send
+ *   list) only change the delivery's status and reason. They never write the
+ *   vendor's `EmailSuppression`: the provider's list is shared by every
+ *   tenant, so copying it would let one tenant's bounce block another's mail,
+ *   and the provider already refuses those sends on its own. Only this
+ *   vendor's own hard bounces and complaints stop its later mail.
+ * - A9-05: an event can arrive before `dispatchEmailDelivery` has written the
+ *   provider message id back. While a claimed send is still in flight the
+ *   result says so (`awaiting_send_record`) and the route answers 503, so the
+ *   provider redelivers the same event a few seconds later; no event is stored.
  * - Only provider-accepted rows (`sent` or a later outcome) are touched; a
  *   queued, failed, suppressed or superseded row is never changed here.
  */
@@ -42,6 +55,8 @@ const EVENT_STATUS: Readonly<Record<string, EmailDeliveryProviderOutcomeStatus>>
   "email.delivery_delayed": "delivery_delayed",
   "email.bounced": "bounced",
   "email.complained": "complained",
+  "email.failed": "provider_failed",
+  "email.suppressed": "provider_suppressed",
 };
 
 export type EmailProviderOutcome = {
@@ -78,6 +93,8 @@ export function outcomeForEvent(type: string, data: Record<string, unknown>): Em
   if (!status) return null;
   if (status === "delivered") return { status, lastErrorCode: null, suppressionReason: null };
   if (status === "delivery_delayed") return { status, lastErrorCode: EMAIL_PROVIDER_DELIVERY_DELAYED_CODE, suppressionReason: null };
+  if (status === "provider_failed") return { status, lastErrorCode: EMAIL_PROVIDER_FAILED_CODE, suppressionReason: null };
+  if (status === "provider_suppressed") return { status, lastErrorCode: EMAIL_PROVIDER_SUPPRESSED_CODE, suppressionReason: null };
   if (status === "complained") {
     return { status, lastErrorCode: EMAIL_PROVIDER_COMPLAINED_CODE, suppressionReason: EMAIL_SUPPRESSION_COMPLAINT_REASON };
   }
@@ -114,6 +131,10 @@ export function providerOutcomeRank(status: string, lastErrorCode: string | null
     case "sent": return 0;
     case "delivery_delayed": return 10;
     case "delivered": return 20;
+    // The provider never sent it (or skipped it): ahead of a late
+    // delivered/delayed, behind a bounce or complaint on the same message.
+    case "provider_suppressed": return 25;
+    case "provider_failed": return 26;
     case "bounced": return lastErrorCode === EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE ? 30 : 40;
     case "complained": return 50;
     default: return null;
@@ -122,6 +143,9 @@ export function providerOutcomeRank(status: string, lastErrorCode: string | null
 
 export type EmailProviderEventResult =
   | { status: "unknown_delivery" }
+  // No delivery has this id yet, but a claimed send is still waiting for its
+  // provider message id to be written back: the caller must ask for a redelivery.
+  | { status: "awaiting_send_record" }
   | { status: "ambiguous_delivery" }
   | {
     status: "applied" | "unchanged" | "not_provider_accepted";
@@ -239,7 +263,16 @@ export async function applyEmailProviderOutcome(input: {
       },
       take: 2,
     });
-    if (matches.length === 0) return { status: "unknown_delivery" as const };
+    if (matches.length === 0) {
+      // Mail not sent through EmailDelivery (sign-in codes, other environments)
+      // never has a row, so only an in-flight claim (younger than its lease)
+      // makes a missing id worth a redelivery; after the lease the dispatcher
+      // recovers the claim and the id is written by the resend.
+      const inFlight = await tx.emailDelivery.count({
+        where: { status: "sending", providerMessageId: null, claimedAt: { gte: new Date(now.getTime() - EMAIL_DELIVERY_LEASE_MS) } },
+      });
+      return inFlight > 0 ? { status: "awaiting_send_record" as const } : { status: "unknown_delivery" as const };
+    }
     if (matches.length > 1) return { status: "ambiguous_delivery" as const };
     const delivery = matches[0]!;
     const vendorId = delivery.vendorId;

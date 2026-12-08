@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
-import { EMAIL_DELIVERY_SENT_STATUSES, isEmailDeliverySentStatus } from "@/lib/email-delivery-status";
+import { EMAIL_DELIVERY_LEASE_MS, EMAIL_DELIVERY_SENT_STATUSES, isEmailDeliverySentStatus } from "@/lib/email-delivery-status";
 import { sendTransactionalEmail, TransactionalEmailError } from "@/lib/email";
 import { richTextToEmailHtml, richTextToPlainText } from "@/lib/rich-text";
 import {
@@ -90,7 +90,7 @@ import {
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
 
-const DELIVERY_LEASE_MS = 10 * 60 * 1_000;
+const DELIVERY_LEASE_MS = EMAIL_DELIVERY_LEASE_MS;
 const MAX_ATTEMPTS = 5;
 
 export type RegistrationConfirmationInput = {

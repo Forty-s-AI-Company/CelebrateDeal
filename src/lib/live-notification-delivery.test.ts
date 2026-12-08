@@ -571,7 +571,7 @@ describe("canonical materialization and send-time snapshot", () => {
     expect(mocks.db.emailDelivery.create).not.toHaveBeenCalled();
 
     // WO-D4: a row the provider later reported on (delivered, bounced, ...) was sent too.
-    for (const status of ["delivered", "delivery_delayed", "bounced", "complained"]) {
+    for (const status of ["delivered", "delivery_delayed", "bounced", "complained", "provider_failed", "provider_suppressed"]) {
       mocks.db.emailDelivery.findFirst.mockImplementation(async ({ where }: { where: { id?: string } }) =>
         where.id ? { id: "existing", status, updatedAt: now } : null);
       await expect(ensureLiveNotificationDelivery({ vendorId: "vendor-1", liveId: "live-1", ruleId: "rule-1", submissionId: "submission-1" }, now))
@@ -720,7 +720,7 @@ describe("legacy cutover safety", () => {
     await expect(processLegacyReminderCutovers({ now, vendorId: "vendor-1" }))
       .resolves.toEqual([{ status: "legacy_sent_or_sending" }]);
     expect(mocks.db.emailDelivery.count).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ status: { in: ["sent", "delivered", "delivery_delayed", "bounced", "complained", "sending"] } }),
+      where: expect.objectContaining({ status: { in: ["sent", "delivered", "delivery_delayed", "bounced", "complained", "provider_failed", "provider_suppressed", "sending"] } }),
     }));
     expect(mocks.db.live.updateMany).not.toHaveBeenCalled();
   });

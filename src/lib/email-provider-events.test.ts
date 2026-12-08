@@ -47,6 +47,8 @@ describe("parseResendEmailEvent (WO-D4)", () => {
     expect(outcomeForEvent("email.bounced", { bounce: { type: " permanent " } })).toMatchObject({ suppressionReason: "bounce" });
     expect(outcomeForEvent("email.bounced", { bounce: { type: "Undetermined" } })).toMatchObject({ lastErrorCode: "provider_bounced_temporary", suppressionReason: null });
     expect(outcomeForEvent("email.complained", {})).toMatchObject({ status: "complained", suppressionReason: "complaint" });
+    expect(outcomeForEvent("email.failed", { failed: { reason: "x" } })).toEqual({ status: "provider_failed", lastErrorCode: "provider_failed", suppressionReason: null });
+    expect(outcomeForEvent("email.suppressed", {})).toEqual({ status: "provider_suppressed", lastErrorCode: "provider_suppressed", suppressionReason: null });
     expect(outcomeForEvent("email.sent", {})).toBeNull();
   });
 
@@ -58,6 +60,8 @@ describe("parseResendEmailEvent (WO-D4)", () => {
       providerOutcomeRank("sent", null),
       providerOutcomeRank("delivery_delayed", "provider_delivery_delayed"),
       providerOutcomeRank("delivered", null),
+      providerOutcomeRank("provider_suppressed", "provider_suppressed"),
+      providerOutcomeRank("provider_failed", "provider_failed"),
       providerOutcomeRank("bounced", "provider_bounced_temporary"),
       providerOutcomeRank("bounced", "provider_bounced_permanent"),
       providerOutcomeRank("complained", "provider_complained"),
