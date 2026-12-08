@@ -33,7 +33,7 @@ const RETIRED = "!retired:vendor-password-hash";
 // The data conversion is read from the migration file and run unchanged, so the
 // test and the deployed SQL are one text (same approach as
 // src/lib/course-lesson-chapter-not-null-migration.db.test.ts).
-const MIGRATION_SQL = readFileSync(nodePath.resolve(__dirname, "../../../prisma/migrations/20261208120700_vendor_password_hash_retired/migration.sql"), "utf8");
+const MIGRATION_SQL = readFileSync(nodePath.resolve(__dirname, "../../../prisma/migrations/20261208122000_vendor_password_hash_retired/migration.sql"), "utf8");
 const MIGRATION_STATEMENTS = MIGRATION_SQL.split(/\r?\n/u).filter((line) => !line.trim().startsWith("--")).join("\n");
 function migrationStatement(pattern: RegExp) {
   const matches = MIGRATION_STATEMENTS.match(pattern) ?? [];

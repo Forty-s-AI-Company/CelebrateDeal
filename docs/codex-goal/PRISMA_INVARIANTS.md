@@ -1224,7 +1224,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 為了量「註冊到首次發布要多久」「多少商家完成上線導引、花多久」，在 `Vendor` 記兩個時間點。
 
-- `20261208121000_vendor_activation_milestones`：forward-only、純新增，排在 master 的 `20261206120000_email_delivery_provider_message_id_idx` 之後，也排在同批 A7 分支的 `20261208120000`～`20261208120700` 之後（為避免與 a7-02 的 `20261208120000_email_delivery_platform_recipient_hash` 同時間戳，改名為 `121000`）；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
+- `20261208121000_vendor_activation_milestones`：forward-only、純新增，排在 master 的 `20261206120000_email_delivery_provider_message_id_idx` 之後，也排在同批 A7 分支的 `20261208120000`～`20261208122000` 之後（為避免與 a7-02 的 `20261208120000_email_delivery_platform_recipient_hash` 同時間戳，改名為 `121000`）；交易層級 `lock_timeout = 5s`。`Vendor` 新增可為 NULL 的 `firstPublishedAt TIMESTAMP(3)` 與 `onboardingCompletedAt TIMESTAMP(3)`（無預設值，只改 metadata、不重寫表）。沒有新 model、索引、CHECK 或 RLS 變更。
 - 回填（同一個 migration，保守）：只回填 `firstPublishedAt`，取該商家所有專案（含封存）`SalesProject.publishedAt` 的最小值，條件是 `Vendor.firstPublishedAt IS NULL`。專案重新發布會覆寫 `publishedAt`，所以回填值只可能比實際首次發布晚、不會更早。只發布過獨立名單一頁式網站或沒有專案的直播的商家，沒有可靠的歷史時間，保持 NULL；`onboardingCompletedAt` 全部保持 NULL（完成狀態是即時計算、從未存過）。raw SQL 不動 `Vendor.updatedAt`。
 - 寫入（`src/lib/vendor-activation-milestones.ts`）：一律 `vendor.updateMany({ where: { id: vendorId, <欄位>: null } })`，只在第一次寫入；之後再次發布、取消發布、導引退回未完成都不覆寫、不清除。`vendorId` 只來自已驗證的商家 context。寫入點都在主要寫入 commit 之後，經 `...Safely` 包裝：失敗只回報 `captureOperationalError`（`source: activation_milestone`），不會讓發布或頁面失敗。
   - `firstPublishedAt`：`publishSalesProjectAction`（更新成功後）；`publishLandingPage`（`publishedAt` 在拿到獨立發布鎖之後才取；發布交易本身不多做任何查詢，只帶出「是否為獨立名單一頁式網站」與 `publishedAt`。commit 之後才以 `{ id: projectId, vendorId }` 讀專案判斷「現在就能公開」＝獨立名單一頁式網站或專案已發布，讀取或寫入失敗都吞掉；專案未發布時由專案發布負責）；直播儲存（`commitLiveDraft` 之後，`previousLive`／`requestedStatus` 為必填參數，只在這次儲存把直播從非公開狀態改成 `scheduled`／`live`，且沒有未發布的專案擋住時；直播以 `{ id, vendorId }` 重讀）。
@@ -1238,7 +1238,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 註冊時把建立者第一次的密碼雜湊同時寫進 `User` 與 `Vendor`；之後改密碼、重設、Email 還原、客服移除 MFA 都只改 `User.passwordHash`，登入也只比對 `User`，所以 `Vendor` 上那份舊雜湊永遠留著，還跟著每個載入 vendor 列的 auth 物件流動。唯一讀取是 Preview 專用的 LINE 測試哨兵（`/api/cron/line-notifications/runtime-binding`）拿它當挑戰值。
 
-- `20261208120700_vendor_password_hash_retired`：forward-only，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。
+- `20261208122000_vendor_password_hash_retired`：forward-only，排在 `20261206120000_email_delivery_provider_message_id_idx` 之後。
   - 既有值全部改成固定字串 `!retired:vendor-password-hash`（不是雜湊：沒有演算法前綴、沒有 salt、所有商家都一樣）。
   - 欄位 `DEFAULT '!retired:vendor-password-hash'`；`schema.prisma` 以 `@ignore` 標記，Prisma Client 不產生這個欄位，新程式無法讀寫，include／整列查詢也不會帶出（`authenticateUser`、`getCurrentAuth` 的 vendor 不需改 select）。
   - trigger `vendor_password_hash_retired`（`BEFORE INSERT OR UPDATE OF "passwordHash"`）把寫入的任何值改成固定字串：部署過渡期（migration 已套用、新程式還沒上線）與回滾到舊版時，舊程式註冊仍會送出真實雜湊，trigger 讓它不落地。
@@ -1250,7 +1250,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
   - LINE runner 的 DB（workflow 以 `LINE_STAGING_DATABASE_URL` 注入為 `STAGING_DATABASE_URL`）就是 staging alias 讀的 DB（runtime binding 證明兩者相同），由 staging 部署在 build 前自動 migrate，不需另外手動套用。
 - 腳本：`scripts/staging-payuni-test-vendor.ts`、`scripts/staging-payuni-management-prepare.ts` 不再為 vendor 產生隨機密碼雜湊；`prisma/seed.ts`、測試 fixture 與 QA runner 的 Prisma `vendor.create` 移除 `passwordHash`。仍以 raw SQL 寫入此欄的拋棄式 QA 腳本（`scripts/g7-*-disposable-qa.mjs`、`scripts/wp2[6-9]-*.mjs`）只寫合成字串、且可能在較舊的 migration 狀態執行，所以不改；trigger 會把值換掉。
 - 鎖：`SET DEFAULT`、`ADD CONSTRAINT CHECK` 取 ACCESS EXCLUSIVE、`UPDATE` 重寫全部商家列、`CREATE TRIGGER` 取 SHARE ROW EXCLUSIVE，都持有到 COMMIT。`Vendor` 每個商家一列，掃描與重寫很短；`lock_timeout` 5s。不改 index、RLS 或其他表。
-- 部署順序：migration 先於程式（舊程式讀到固定字串仍正常；新程式不認得這個欄位）。回滾程式不需回滾 migration。若程式先上線，`vendor.create` 會因沒有 DEFAULT 而 NOT NULL 失敗（只有註冊／建立商家，其他頁面正常）；`docs/launch/production-cutover-runbook.md` S7 已加「確認 `20261208120700` 已套用」。
+- 部署順序：migration 先於程式（舊程式讀到固定字串仍正常；新程式不認得這個欄位）。回滾程式不需回滾 migration。若程式先上線，`vendor.create` 會因沒有 DEFAULT 而 NOT NULL 失敗（只有註冊／建立商家，其他頁面正常）；`docs/launch/production-cutover-runbook.md` S7 已加「確認 `20261208122000` 已套用」。
 - 殘留（owner 知悉）：migration 只改寫線上資料列。以下地方在保留期內仍有建立者最初的雜湊，保留期過後自然消失，不需要也不應該去改寫備份：
   - UPDATE 留下的舊 tuple 與 WAL：部署後可選擇在各環境執行一次 `VACUUM "Vendor";`（不能放進 migration 的 transaction；表小，幾秒內完成）。WAL 由 Supabase 依其設定回收。
   - 自管加密邏輯備份（`docs/production-backup-restore-runbook.md`，7 daily／4 weekly／3 monthly）：最晚在本 migration 套用到該環境後約 3 個月，最後一份含舊雜湊的月備份過期。
