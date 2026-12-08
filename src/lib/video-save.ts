@@ -4,6 +4,7 @@ import { getDb } from "@/lib/db";
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 import { resolveReadyImageAsset } from "@/lib/image-assets";
 import { isLiveVideoReady } from "@/lib/live-video-readiness";
+import { isVideoInDeletion, VIDEO_DELETION_STATUSES } from "@/lib/video-deletion-status";
 
 /**
  * Why one video write did not happen, as the video editor reports it:
@@ -108,7 +109,7 @@ export async function saveVideo(vendorId: string, formData: FormData): Promise<V
         liveInputStatus: true,
       },
     });
-    if (!existingVideo) return { ok: false, reason: "not_found" };
+    if (!existingVideo || isVideoInDeletion(existingVideo.status)) return { ok: false, reason: "not_found" };
     if (existingVideo.sourceType !== "url" && !isLiveVideoReady(existingVideo)) {
       return { ok: false, reason: "video_processing" };
     }
@@ -123,10 +124,13 @@ export async function saveVideo(vendorId: string, formData: FormData): Promise<V
         videoUrl: requiredExternalUrl(formData, "videoUrl", "影片網址"),
         status,
       };
-      await db.video.update({ where: { id, vendorId }, data });
+      // A8-09：條件式寫入，剛好進入永久刪除流程的影片不能被編輯表單復原。
+      const saved = await db.video.updateMany({ where: { id, vendorId, status: { notIn: [...VIDEO_DELETION_STATUSES] } }, data });
+      if (saved.count !== 1) return { ok: false, reason: "not_found" };
       return { ok: true, video: { id, title: editableData.title, created: false, liveReady: status === "ready" } };
     }
-    await db.video.update({ where: { id, vendorId }, data: editableData });
+    const saved = await db.video.updateMany({ where: { id, vendorId, status: { notIn: [...VIDEO_DELETION_STATUSES] } }, data: editableData });
+    if (saved.count !== 1) return { ok: false, reason: "not_found" };
     return { ok: true, video: { id, title: editableData.title, created: false, liveReady: true } };
   }
 

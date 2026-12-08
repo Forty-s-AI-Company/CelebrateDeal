@@ -1159,14 +1159,14 @@ const MAX_NAMED_BLOCKERS = 5;
 function blockerLabel(blocker: IndependentPublishBlocker) {
   if (blocker.kind === "commerce") return `頁面『${blocker.stepName}』含${blocker.commerce.map((kind) => COMMERCE_KIND_LABELS[kind]).join("、")}`;
   const typeLabel = STEP_LABELS.get(blocker.stepType) ?? blocker.stepType;
-  const group = blocker.group === "webinar" ? "Webinar 流程" : "銷售流程";
+  const group = blocker.group === "webinar" ? "線上講座 流程" : "銷售流程";
   return `步驟『${blocker.stepName}』${blocker.stepName === typeLabel ? "" : `（${typeLabel}）`}屬於${group}`;
 }
 
 /** Names the steps and pages that keep an audience Funnel behind its project. */
 function audienceProjectRequiredNote(content: FunnelStepPages) {
   const labels = independentPublishBlockers(content).map(blockerLabel);
-  if (!labels.length) return "這個名單網站含有銷售、結帳或 Webinar 內容，需要所屬專案發布後才能公開。";
+  if (!labels.length) return "這個名單網站含有銷售、結帳或 線上講座 內容，需要所屬專案發布後才能公開。";
   const named = labels.slice(0, MAX_NAMED_BLOCKERS).join("；");
   const more = labels.length > MAX_NAMED_BLOCKERS ? `；另有 ${labels.length - MAX_NAMED_BLOCKERS} 項` : "";
   return `這個名單網站需要所屬專案發布後才能公開，因為${named}${more}。若要不發布專案就直接公開，請移除這些步驟或元件後重新發布。`;

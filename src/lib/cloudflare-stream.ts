@@ -64,6 +64,9 @@ export function cloudflareStreamConfigured(env: Readonly<Record<string, string |
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const STREAM_VIDEO_UID_PATTERN = /^[a-f0-9]{32}$/i;
+/** Cloudflare Stream 回報「影片不存在」的錯誤碼；上線前須在 staging 以已刪除的 uid 實測確認（見 runbook）。 */
+const STREAM_VIDEO_NOT_FOUND_CODE = 10003;
 
 function cloudflareEnv() {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -191,6 +194,47 @@ export async function getStreamVideoStatus(uid: string, options: { timeoutMs?: n
     throw new CloudflareStreamError("invalid_response", 200);
   }
   return parsed.data;
+}
+
+/**
+ * `DELETE /stream/{uid}`：永久刪除 Stream 上的影片檔案（不可復原）。
+ * 成功回覆可能沒有 JSON 內容，所以不走 `cloudflareRequest` 的 `result` 檢查；
+ * 404 代表檔案已不存在，回傳 `not_found` 讓呼叫端視為已刪除。其他失敗一律丟出
+ * `CloudflareStreamError`（逾時與網路錯誤為 `network`），呼叫端可重試。
+ */
+export async function deleteStreamVideo(
+  uid: string,
+  { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: { timeoutMs?: number } = {},
+): Promise<"deleted" | "not_found"> {
+  const { accountId, token } = cloudflareEnv();
+  // 真正的 Stream uid 是 32 位十六進位；其他格式不可能對應到檔案，不必送出請求。
+  if (!STREAM_VIDEO_UID_PATTERN.test(uid)) return "not_found";
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream/${encodeURIComponent(uid)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+  } catch {
+    throw new CloudflareStreamError("network");
+  }
+  if (response.status === 404) {
+    // 帳號 ID 錯誤、路徑錯誤、閘道或代理也會回 404。只有回應本文明確帶著
+    // 「影片不存在」的錯誤碼才算已刪除；空本文、非 JSON 或其他錯誤碼一律當失敗（可重試），
+    // 寧可讓商家重試，也不要在檔案其實還在時把紀錄標成已刪除。
+    const body = await response.json().catch(() => null) as { errors?: Array<{ code?: unknown }> } | null;
+    const errors = Array.isArray(body?.errors) ? body.errors : [];
+    if (errors.some((error) => error.code === STREAM_VIDEO_NOT_FOUND_CODE)) return "not_found";
+    throw new CloudflareStreamError("provider_rejected", 404);
+  }
+  if (!response.ok) throw new CloudflareStreamError("provider_rejected", response.status);
+  const json = await response.json().catch(() => null) as { success?: unknown } | null;
+  if (json && json.success === false) throw new CloudflareStreamError("provider_rejected", response.status);
+  return "deleted";
 }
 
 export async function createLiveInput(name: string) {

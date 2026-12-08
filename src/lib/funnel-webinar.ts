@@ -103,7 +103,7 @@ export function getFunnelWebinarState(
   if (resources.evergreen === true) return evergreenResourcesState(resources, now);
   const settings = parseFunnelWebinarSettings(value);
   const missing: string[] = [];
-  if (!settings) missing.push("請設定有效的 Webinar 時區與日期");
+  if (!settings) missing.push("請設定有效的 線上講座 時區與日期");
   else {
     if (!settings.startsAt) missing.push("請設定開始時間");
     if (!settings.endsAt) missing.push("請設定結束時間");

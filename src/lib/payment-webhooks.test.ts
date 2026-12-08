@@ -10,6 +10,14 @@ import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { processDueWebhookRetries } from "@/lib/webhook-retry";
 import { protectProductDeliveryConfig, validateProductDeliveryDraft } from "@/lib/product-delivery";
 
+// Every test here is a PostgreSQL integration test: a fixture (6-20 inserts), a
+// serializable webhook transaction and an afterEach that deletes in FK order
+// (~20 round trips). That is ~0.2-0.7 s on an idle machine but scales with CPU
+// and disk load, so under a busy CI runner the 5 s unit-test default is crossed
+// by the heaviest cases and one timeout also leaves locks that stall the
+// following hook (10 s default). Same convention as the other *.db tests.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
+
 const createdVendorIds: string[] = [];
 const createdBillingPlanIds: string[] = [];
 const createdWebhookEventIds: string[] = [];
@@ -176,10 +184,15 @@ afterEach(async () => {
   const vendorIds = createdVendorIds.splice(0);
   const billingPlanIds = createdBillingPlanIds.splice(0);
   const userIds = createdUserIds.splice(0);
+  const payoutIds = createdPlatformReferralPayoutIds.splice(0);
+  const payoutBatchIds = createdPlatformReferralPayoutBatchIds.splice(0);
+  const webhookEventIds = createdWebhookEventIds.splice(0);
   vi.unstubAllEnvs();
-  await db.platformReferralPayout.deleteMany({ where: { id: { in: createdPlatformReferralPayoutIds.splice(0) } } });
-  await db.platformReferralPayoutBatch.deleteMany({ where: { id: { in: createdPlatformReferralPayoutBatchIds.splice(0) } } });
-  await db.webhookEvent.deleteMany({ where: { id: { in: createdWebhookEventIds.splice(0) } } });
+  // Most tests register none of the optional fixtures; an empty `in` list is
+  // still a database round trip, so only issue the deletes that can match.
+  if (payoutIds.length) await db.platformReferralPayout.deleteMany({ where: { id: { in: payoutIds } } });
+  if (payoutBatchIds.length) await db.platformReferralPayoutBatch.deleteMany({ where: { id: { in: payoutBatchIds } } });
+  if (webhookEventIds.length) await db.webhookEvent.deleteMany({ where: { id: { in: webhookEventIds } } });
   await db.teamConversionAttribution.deleteMany({ where: { vendorId: { in: vendorIds } } });
   await db.teamLeadAttribution.deleteMany({ where: { vendorId: { in: vendorIds } } });
   await db.partnerFunnelPage.deleteMany({ where: { vendorId: { in: vendorIds } } });
@@ -209,11 +222,13 @@ afterEach(async () => {
   // Platform referral fixtures are owned by synthetic users rather than a
   // vendor. Remove the non-accounting rows before deleting those users so a
   // failed-payment test cannot leak a referral code into the next test.
-  await db.platformReferralAttribution.deleteMany({ where: { ownerUserId: { in: userIds } } });
-  await db.platformReferralClick.deleteMany({ where: { referralCode: { ownerUserId: { in: userIds } } } });
-  await db.platformReferralCode.deleteMany({ where: { ownerUserId: { in: userIds } } });
+  if (userIds.length) {
+    await db.platformReferralAttribution.deleteMany({ where: { ownerUserId: { in: userIds } } });
+    await db.platformReferralClick.deleteMany({ where: { referralCode: { ownerUserId: { in: userIds } } } });
+    await db.platformReferralCode.deleteMany({ where: { ownerUserId: { in: userIds } } });
+  }
   await db.billingPlan.deleteMany({ where: { id: { in: billingPlanIds } } });
-  await db.user.deleteMany({ where: { id: { in: userIds } } });
+  if (userIds.length) await db.user.deleteMany({ where: { id: { in: userIds } } });
 });
 
 describe("payment webhook processing", () => {

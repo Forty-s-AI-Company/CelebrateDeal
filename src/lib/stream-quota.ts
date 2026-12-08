@@ -28,9 +28,9 @@ export function streamQuotaNotification(input: { used: number; limit: number; wa
   if (input.limit <= 0) return null;
   const used = Math.max(0, input.used);
   const warningPercent = input.warningPercent ?? 80;
-  if (used >= input.limit) return "Stream 額度已用完：新播放已暫停，請通知付款人與相關成員。";
+  if (used >= input.limit) return "影片服務額度已用完：新播放已暫停，請通知付款人與相關成員。";
   if (used * 100 >= input.limit * warningPercent) {
-    return `Stream 額度已達 ${warningPercent}%：請通知付款人與相關成員。`;
+    return `影片服務額度已達 ${warningPercent}%：請通知付款人與相關成員。`;
   }
   return null;
 }

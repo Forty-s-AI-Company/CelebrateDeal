@@ -5,15 +5,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireVendorManager: vi.fn(),
   findMany: vi.fn(),
+  liveFindMany: vi.fn(),
+  formFindMany: vi.fn(),
 }));
 
 vi.mock("next/link", () => ({
   default: ({ href, children, ...props }: { href: string; children: ReactNode }) => <a href={href} {...props}>{children}</a>,
 }));
-vi.mock("lucide-react", () => ({ Plus: () => <span>plus</span>, Film: () => <span>film</span>, Archive: () => <span>archive</span>, RotateCcw: () => <span>restore</span> }));
+vi.mock("lucide-react", () => ({ Plus: () => <span>plus</span>, Film: () => <span>film</span>, Archive: () => <span>archive</span>, RotateCcw: () => <span>restore</span>, Trash2: () => <span>trash</span> }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/lib/auth", () => ({ requireVendorManager: mocks.requireVendorManager }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ video: { findMany: mocks.findMany } }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ video: { findMany: mocks.findMany }, live: { findMany: mocks.liveFindMany }, registrationForm: { findMany: mocks.formFindMany } }) }));
 vi.mock("@/components/ui", () => ({
   Badge: ({ children }: { children: ReactNode }) => <span>{children}</span>,
   ButtonLink: ({ href, children }: { href: string; children: ReactNode }) => <a href={href}>{children}</a>,
@@ -48,6 +50,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireVendorManager.mockResolvedValue({ id: "vendor-1" });
   mocks.findMany.mockResolvedValue(videos);
+  mocks.liveFindMany.mockResolvedValue([]);
+  mocks.formFindMany.mockResolvedValue([]);
 });
 
 describe("/videos route", () => {
@@ -80,6 +84,7 @@ describe("/videos route", () => {
     await VideosPage({ searchParams: Promise.resolve({ q: [longQuery, "ignored"], status: ["deleted", "ready"] }) });
     expect(mocks.findMany.mock.calls[0][0].where).toEqual({
       vendorId: "vendor-1",
+      status: { not: "deleted" },
       OR: [
         { title: { contains: "x".repeat(128), mode: "insensitive" } },
         { description: { contains: "x".repeat(128), mode: "insensitive" } },
@@ -91,7 +96,7 @@ describe("/videos route", () => {
     mocks.findMany.mockResolvedValue([]);
     const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({}) }));
     expect(mocks.findMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-1" },
+      where: { vendorId: "vendor-1", status: { not: "deleted" } },
       orderBy: { createdAt: "desc" },
       take: 100,
       include: { _count: { select: { lives: true, registrationFormPromoVideos: true } } },
@@ -99,6 +104,28 @@ describe("/videos route", () => {
     expect(html).toContain("還沒有影片");
     expect(html).toContain("/videos/new");
     expect(html).not.toContain("找不到符合條件的影片");
+  });
+
+  it("offers permanent deletion only on archived videos and lists what still references them (A8-09)", async () => {
+    mocks.findMany.mockResolvedValue([
+      { ...videos[0], id: "video-archived", title: "舊影片", status: "archived" },
+      { ...videos[1], id: "video-ready", title: "上線中影片", status: "ready" },
+    ]);
+    mocks.liveFindMany.mockResolvedValueOnce([{ id: "live-1", title: "夏季直播", videoId: "video-archived" }]).mockResolvedValue([]);
+    mocks.formFindMany.mockResolvedValue([]);
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({}) }));
+    expect(html).toContain("永久刪除");
+    expect(html).toContain("直播：夏季直播");
+    expect(html).not.toContain('<form action="" class="mt-2 grid gap-2" aria-label="永久刪除上線中影片"');
+    // 一次批次查詢，不是每支影片各查一次，且綁 vendorId。
+    expect(mocks.liveFindMany).toHaveBeenCalledTimes(2);
+    expect(mocks.liveFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", videoId: { in: ["video-archived"] } } }));
+    expect(mocks.formFindMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a plain message after a failed Cloudflare deletion (A8-09)", async () => {
+    const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({ error: "video_delete_provider_failed" }) }));
+    expect(html).toContain("影片服務暫時沒有回應");
   });
 
   it("distinguishes a filtered empty result and offers clear filters", async () => {

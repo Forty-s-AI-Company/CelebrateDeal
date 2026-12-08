@@ -8,6 +8,8 @@ import { getDb } from "@/lib/db";
 import { type MessageTemplateActionState } from "@/lib/message-template";
 import { saveMessageTemplate } from "@/lib/message-template-save";
 import { saveVideo, type VideoSaveFailure } from "@/lib/video-save";
+import { permanentlyDeleteVideo } from "@/lib/video-deletion";
+import { isVideoInDeletion } from "@/lib/video-deletion-status";
 
 function text(formData: FormData, key: string, fallback = "") {
   const value = formData.get(key);
@@ -98,8 +100,15 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
     if (!video) return { kind: "missing" as const };
 
     if (action === "archive") {
-      if (video.status === "archived") return { kind: "noop" as const };
+      if (video.status === "archived" || isVideoInDeletion(video.status)) return { kind: "noop" as const };
 
+      // A8-09：只在狀態仍是剛讀到的（且不是 archived／deleting／deleted）時才寫入；
+      // 讀取之後剛好進入永久刪除流程的影片不能被封存蓋回，0 筆就當作沒有動作。
+      const archived = await tx.video.updateMany({
+        where: { id: video.id, vendorId: vendor.id, status: video.status },
+        data: { status: "archived" },
+      });
+      if (archived.count !== 1) return { kind: "noop" as const };
       await tx.videoArchiveState.upsert({
         where: { vendorId_videoId: { vendorId: vendor.id, videoId: video.id } },
         create: {
@@ -108,10 +117,6 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
           previousStatus: video.status,
         },
         update: { previousStatus: video.status },
-      });
-      await tx.video.update({
-        where: { id: video.id, vendorId: vendor.id },
-        data: { status: "archived" },
       });
       return { kind: "updated" as const, previousStatus: video.status, nextStatus: "archived" };
     }
@@ -122,10 +127,12 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
       select: { previousStatus: true },
     });
     const nextStatus = restoredVideoStatus(video, archiveState?.previousStatus);
-    await tx.video.update({
-      where: { id: video.id, vendorId: vendor.id },
+    // A8-09：只在仍是 archived 時才寫入；剛好進入永久刪除流程的影片不能被恢復蓋回。
+    const restored = await tx.video.updateMany({
+      where: { id: video.id, vendorId: vendor.id, status: "archived" },
       data: { status: nextStatus },
     });
+    if (restored.count !== 1) return { kind: "noop" as const };
     return { kind: "updated" as const, previousStatus: "archived", nextStatus };
   });
 
@@ -150,6 +157,67 @@ export async function archiveVideoAction(formData: FormData) {
 
 export async function restoreVideoAction(formData: FormData) {
   return mutateVideoArchiveState(formData, "restore");
+}
+
+/**
+ * 永久刪除已封存、沒有任何引用的影片，並一併刪除 Cloudflare Stream 上的檔案。
+ * 只有 owner／admin（requireVendorManagerContext）可以執行；必須輸入影片名稱確認。
+ */
+export async function deleteVideoPermanentlyAction(formData: FormData) {
+  await assertServerActionSecurity(formData);
+  const { auth, vendor } = await requireVendorManagerContext();
+  const id = optionalText(formData, "id");
+  if (!id || id.length > 128) redirect("/videos?error=not_found");
+  const confirmTitle = text(formData, "confirmTitle");
+
+  const db = getDb();
+  const before = await db.video.findFirst({ where: { id, vendorId: vendor.id }, select: { status: true } });
+  const result = await permanentlyDeleteVideo({ db, vendorId: vendor.id, videoId: id, confirmTitle });
+
+  if (!result.ok) {
+    if (result.reason === "state_conflict") {
+      await writeAuditLog({
+        vendorId: vendor.id,
+        ...managerAuditIdentity(auth),
+        action: "video_delete_conflict",
+        targetType: "Video",
+        targetId: id,
+        before: auditSnapshot({ status: before?.status ?? null }),
+        after: null,
+      });
+    }
+    if (result.reason === "provider_failed") {
+      await writeAuditLog({
+        vendorId: vendor.id,
+        ...managerAuditIdentity(auth),
+        action: "video_delete_failed",
+        targetType: "Video",
+        targetId: id,
+        before: auditSnapshot({ status: before?.status ?? null }),
+        after: auditSnapshot({ status: "deleting", errorCode: result.providerCode, providerStatus: result.providerStatus }),
+      });
+    }
+    const code = result.reason === "not_found" ? "not_found"
+      : result.reason === "not_archived" ? "video_delete_not_archived"
+      : result.reason === "title_mismatch" ? "video_delete_title_mismatch"
+      : result.reason === "referenced" ? "video_delete_referenced"
+      : result.reason === "state_conflict" ? "video_delete_conflict"
+      : "video_delete_provider_failed";
+    redirect(`/videos?error=${code}`);
+  }
+
+  if (!result.alreadyDeleted) {
+    await writeAuditLog({
+      vendorId: vendor.id,
+      ...managerAuditIdentity(auth),
+      action: "video_deleted",
+      targetType: "Video",
+      targetId: id,
+      before: auditSnapshot({ status: before?.status ?? null }),
+      after: auditSnapshot({ status: "deleted", provider: result.provider }),
+    });
+  }
+  redirect(`/videos?notice=${result.provider === "deleted" || result.provider === "not_found" ? "video_deleted" : "video_deleted_record_only"}`);
 }
 
 export async function upsertTemplateAction(

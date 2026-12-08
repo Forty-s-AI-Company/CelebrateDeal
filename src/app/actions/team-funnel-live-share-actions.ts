@@ -78,7 +78,7 @@ export async function createTeamLiveShareAction(
     revalidatePath("/partner-pages");
     return {
       status: "success",
-      message: "Live 分享連結已建立；請在這次畫面中複製，之後不會再次顯示完整 token。",
+      message: "Live 分享連結已建立；請在這次畫面中複製，之後不會再次顯示完整連結。",
       shareUrl: result.shareUrl,
       pageId,
       promoterMembershipId,

@@ -19,6 +19,10 @@ describe("resolveCloudflareVideoStatusTransition", () => {
     ["archived", "processing"],
     ["archived", "ready"],
     ["archived", "error"],
+    ["deleting", "ready"],
+    ["deleting", "processing"],
+    ["deleted", "ready"],
+    ["deleted", "error"],
   ] as const)("rejects stale %s -> %s", (current, incoming) => {
     expect(resolveCloudflareVideoStatusTransition(current, incoming)).toBeNull();
   });

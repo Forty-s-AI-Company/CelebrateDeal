@@ -1296,6 +1296,10 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - `AccountRateLimitBucket` 的閒置清理（建立新 bucket 時順便刪 24 小時沒動的列）在交易內呼叫時以 `sweepStale: false` 關閉。
 - 閒置清理不會刪掉仍有效的鎖：鎖列的 `updatedAt` 就是上鎖時間，所有鎖都不超過 24 小時（有單元斷言），所以只有鎖已到期才會符合「24 小時沒動」。另一個情況是清理和「對同一筆閒置舊鎖列重新上鎖」同時發生：清理的 DELETE 依舊快照挑中這列、等重新上鎖的交易 commit 後，READ COMMITTED 只會用新版本重新檢查外層 WHERE。因此「24 小時沒動」的條件同時寫在外層（不只在子查詢），重新上鎖的列會被保留。這個修正同時適用既有的 `mfa_verification_lock`（TOTP 鎖），DB 測試以兩條連線重現這個時序。
 
+## 2026-12-08 影片永久刪除狀態（A8-09）
+
+- 2026-12-08 A8-09（無 migration、無 schema 變更）：`Video.status` 是字串欄位，新增兩個應用層狀態值 `deleting`（已封存影片進入永久刪除、尚在呼叫 Cloudflare Stream）與 `deleted`（Stream 檔案已刪或 404，保留資料列與 `cloudflareStreamUid` 供稽核與統計）。轉換只由 `src/lib/video-deletion.ts` 的 `permanentlyDeleteVideo` 做：`SELECT … FOR UPDATE` 鎖列、確認 `archived`、確認同 vendor 沒有 `Live.videoId`／`Live.waitingVideoId`／`RegistrationForm.promoVideoId` 引用後才標 `deleting`。`liveReadyVideoWhere`、`isLiveVideoReady`、`isExistingLiveVideoReady`、`resolveCloudflareVideoStatusTransition`、Stream 狀態同步、`cloudflare-ops` 上傳／替換與 `saveVideo` 都把這兩個狀態視為不可綁定、不可被回呼或編輯復原。綁定與刪除的互斥：刪除交易對 `Video` 列取 `FOR UPDATE`；寫入 `Live.videoId`／`waitingVideoId` 與 `RegistrationForm.promoVideoId` 的交易先用 `lockVideosForBinding`（`FOR SHARE` 並重驗狀態）。還原、影片編輯、轉成直播輸入、刪除最後一步都用帶狀態條件的 `updateMany` 並檢查寫入筆數。刪除前若其他列（任何商家）使用同一個 Stream uid，不呼叫 Cloudflare，只標記本列。`estimateVendorUsage` 的儲存分鐘排除 `deleted`（`deleting` 仍計入）。鎖定失敗時用 `requireBindableVideos` 丟 `VideoUnavailableForBindingError` 讓整個交易回復（Live Studio 草稿不會被消耗），再導向「引用無效」；`createLiveInputMapping` 的 `Live.videoId` 綁定也在同一個交易內先鎖影片列。封存只在狀態仍是剛讀到的值時寫入（`updateMany`，0 筆不動作）。Cloudflare 回 404 時只有本文帶 Stream「影片不存在」錯誤碼（10003）才視為已刪除，其餘 404 當失敗可重試；該錯誤碼須在 staging 實測確認。殘餘：卡在 `deleting` 的影片靠商家手動重試，尚無排程自動重試。
+
 ## 2026-12-09 商品庫存不可為負、已取消訂單收到付款（A8-04）
 
 `Product.inventory`（`Int NOT NULL DEFAULT 0`）以前只靠程式條件（`inventory >= 數量` 的條件式扣減）保持非負；資料庫沒有限制。

@@ -3,6 +3,7 @@ import { PromoVideoPlayer } from "@/components/promo-video-player";
 import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { isVideoInDeletion } from "@/lib/video-deletion-status";
 import { signedVideoUrlOrNull } from "@/lib/cloudflare-stream-signing";
 
 const statusLabels: Record<string, string> = {
@@ -23,7 +24,7 @@ export default async function VideoPreviewPage({ params }: { params: Promise<{ i
   const vendor = await requireVendorManager();
   const { id } = await params;
   const video = await getDb().video.findFirst({ where: { id, vendorId: vendor.id } });
-  if (!video) notFound();
+  if (!video || isVideoInDeletion(video.status)) notFound();
 
   // F-093: a Cloudflare video gets a short-lived token bound to this vendor's own row.
   const playbackUrl = signedVideoUrlOrNull({ ...video, videoUrl: video.videoUrl.trim() }, { vendorId: vendor.id }) ?? "";

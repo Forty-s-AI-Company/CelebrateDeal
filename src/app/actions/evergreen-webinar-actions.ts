@@ -4,7 +4,8 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { requireVendorManagerContext } from "@/lib/auth";
-import { auditSnapshot, writeAuditLog } from "@/lib/audit";
+import { writeAuditLog } from "@/lib/audit";
+import { EVERGREEN_SETTINGS_AUDIT_ACTION, evergreenSettingsAuditAfter } from "@/lib/evergreen-audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { scheduleEvergreenRematerialization } from "@/lib/evergreen-rematerialization";
@@ -253,21 +254,10 @@ export async function updateEvergreenWebinarSettingsAction(formData: FormData) {
     vendorId: vendor.id,
     actorId: auth.user.id,
     actorLabel: auth.member?.role ?? "vendor_manager",
-    action: "evergreen_webinar_settings_updated",
+    action: EVERGREEN_SETTINGS_AUDIT_ACTION,
     targetType: "Live",
     targetId: live.id,
-    after: auditSnapshot({
-      isEvergreen: data.isEvergreen,
-      scheduleMode: data.evergreenScheduleMode,
-      intervalMinutes: data.evergreenIntervalMinutes,
-      dailyTimes: data.evergreenDailyTimes,
-      sessionStartAt: data.evergreenSessionStartAt?.toISOString() ?? null,
-      pitchAtSeconds: data.evergreenPitchAtSeconds,
-      consultationAtSeconds: data.evergreenConsultationAtSeconds,
-      previewEnabled: data.evergreenPreviewEnabled,
-      previewRate: data.evergreenPreviewRate,
-      sourceVideoId: live.videoId,
-    }),
+    after: evergreenSettingsAuditAfter(data, live.videoId),
   });
 
   revalidatePath("/lives");

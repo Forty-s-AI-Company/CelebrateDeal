@@ -3,12 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   videoFindFirst: vi.fn(),
   videoUpdate: vi.fn(),
+  videoUpdateMany: vi.fn(),
   videoCreate: vi.fn(),
   resolveReadyImageAsset: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ video: { findFirst: mocks.videoFindFirst, update: mocks.videoUpdate, create: mocks.videoCreate } }),
+  getDb: () => ({ video: { findFirst: mocks.videoFindFirst, update: mocks.videoUpdate, updateMany: mocks.videoUpdateMany, create: mocks.videoCreate } }),
 }));
 vi.mock("@/lib/image-assets", () => ({ resolveReadyImageAsset: mocks.resolveReadyImageAsset }));
 
@@ -34,6 +35,7 @@ beforeEach(() => {
   mocks.resolveReadyImageAsset.mockResolvedValue(null);
   mocks.videoCreate.mockResolvedValue(createdUrlRow);
   mocks.videoUpdate.mockResolvedValue({ id: "video-1" });
+  mocks.videoUpdateMany.mockResolvedValue({ count: 1 });
 });
 
 describe("saveVideo", () => {
@@ -111,6 +113,7 @@ describe("saveVideo", () => {
     expect(result).toEqual({ ok: false, reason: "not_found" });
     expect(mocks.videoFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "video-foreign", vendorId: "vendor-1" } }));
     expect(mocks.videoUpdate).not.toHaveBeenCalled();
+    expect(mocks.videoUpdateMany).not.toHaveBeenCalled();
     expect(mocks.videoCreate).not.toHaveBeenCalled();
   });
 
@@ -119,6 +122,7 @@ describe("saveVideo", () => {
     mocks.videoFindFirst.mockResolvedValueOnce({ id: "video-1", sourceType: "cloudflare_stream", status: "processing", cloudflareReadyToStream: false, cloudflareLiveInputUid: null, liveInputStatus: null });
     expect(await saveVideo("vendor-1", input({ id: "video-1", title: "x" }))).toEqual({ ok: false, reason: "video_processing" });
     expect(mocks.videoUpdate).not.toHaveBeenCalled();
+    expect(mocks.videoUpdateMany).not.toHaveBeenCalled();
   });
 
   it("archives an external URL video and reports it as not live ready", async () => {
@@ -127,9 +131,24 @@ describe("saveVideo", () => {
     const result = await saveVideo("vendor-1", input({ id: "video-1", title: "x", videoUrl: "https://media.example.test/b.mp4", status: "archived" }));
 
     expect(result).toEqual({ ok: true, video: { id: "video-1", title: "x", created: false, liveReady: false } });
-    expect(mocks.videoUpdate).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["deleting", "deleted"] } },
       data: expect.objectContaining({ status: "archived", videoUrl: "https://media.example.test/b.mp4" }),
     });
+  });
+
+  it("does not write when the video entered permanent deletion after it was read (A8-09)", async () => {
+    mocks.videoFindFirst.mockResolvedValueOnce({ id: "video-1", sourceType: "url", status: "archived", cloudflareReadyToStream: false, cloudflareLiveInputUid: null, liveInputStatus: null });
+    mocks.videoUpdateMany.mockResolvedValueOnce({ count: 0 });
+
+    const result = await saveVideo("vendor-1", input({ id: "video-1", title: "x", videoUrl: "https://media.example.test/b.mp4", status: "ready" }));
+
+    expect(result).toEqual({ ok: false, reason: "not_found" });
+  });
+
+  it.each(["deleting", "deleted"])("refuses to edit a %s video (A8-09)", async (status) => {
+    mocks.videoFindFirst.mockResolvedValueOnce({ id: "video-1", sourceType: "url", status, cloudflareReadyToStream: false, cloudflareLiveInputUid: null, liveInputStatus: null });
+    await expect(saveVideo("vendor-1", input({ id: "video-1", title: "x", videoUrl: "https://media.example.test/b.mp4" }))).resolves.toEqual({ ok: false, reason: "not_found" });
+    expect(mocks.videoUpdateMany).not.toHaveBeenCalled();
   });
 });

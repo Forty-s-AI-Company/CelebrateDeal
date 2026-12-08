@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   redirect: vi.fn((path: string) => { throw new Error(`redirect:${path}`); }),
   db: {
     $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
     salesProject: { findFirst: vi.fn(), count: vi.fn() },
     registrationForm: { create: vi.fn(), updateMany: vi.fn() },
     imageAsset: { findFirst: vi.fn() },
@@ -74,6 +75,8 @@ beforeEach(() => {
   mocks.updateMany.mockResolvedValue({ count: 1 });
   mocks.imageAssetFindFirst.mockResolvedValue(null);
   mocks.videoFindFirst.mockResolvedValue(null);
+  mocks.db.$queryRaw.mockReset();
+  mocks.db.$queryRaw.mockResolvedValue([]);
 });
 
 describe("upsertFormBuilderAction", () => {
@@ -148,6 +151,8 @@ describe("upsertFormBuilderAction", () => {
       .mockResolvedValueOnce({ id: "hero-asset-1", publicUrl: "https://media.example.test/server-hero.webp" })
       .mockResolvedValueOnce({ id: "background-asset-1", publicUrl: "https://media.example.test/server-background.webp" });
     mocks.videoFindFirst.mockResolvedValue({ id: "promo-video-1" });
+    // A8-09: the save locks the promo video row (FOR SHARE) in the same transaction.
+    mocks.db.$queryRaw.mockResolvedValueOnce([{ id: "promo-video-1" }]);
     const data = formData();
     data.set("heroImageAssetId", "hero-asset-1");
     data.set("heroImageUrl", "javascript:alert(1)");
@@ -169,6 +174,14 @@ describe("upsertFormBuilderAction", () => {
       where: { id: "promo-video-1", vendorId: "vendor-1", status: "ready" },
       select: { id: true },
     });
+    // A8-09: the promo video is re-checked under FOR SHARE, scoped to the session
+    // vendor, inside the transaction and before the form row is written.
+    expect(mocks.db.$queryRaw).toHaveBeenCalledTimes(1);
+    const lockQuery = mocks.db.$queryRaw.mock.calls[0][0] as { sql: string; values: unknown[] };
+    expect(lockQuery.sql).toContain("FOR SHARE");
+    expect(lockQuery.sql).toContain(`"vendorId" = `);
+    expect(lockQuery.values).toEqual(["vendor-1", "promo-video-1"]);
+    expect(mocks.db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(mocks.create.mock.invocationCallOrder[0]);
     expect(mocks.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         heroImageAssetId: "hero-asset-1",

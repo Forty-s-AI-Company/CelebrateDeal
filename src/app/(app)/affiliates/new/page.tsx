@@ -6,7 +6,7 @@ export default async function NewAffiliatePage() {
   await requireVendorManager();
   return (
     <>
-      <PageHeader title="新增聯盟夥伴" description="建立推廣碼與來源設定，前台會記錄 ref 來源。" />
+      <PageHeader title="新增聯盟夥伴" description="建立推廣碼與來源設定，前台會記錄推薦連結來源。" />
       <AffiliateForm />
     </>
   );

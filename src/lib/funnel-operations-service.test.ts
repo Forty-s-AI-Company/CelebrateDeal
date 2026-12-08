@@ -32,7 +32,7 @@ describe("Funnel operations tenant/CAS boundary",()=>{
   mocks.update.mockResolvedValue({count:0});await expect(saveFunnelOperations(input())).rejects.toThrow("版本衝突");
  });
  it("does not silently change a published slug",async()=>{
-  mocks.find.mockResolvedValue({...page(),status:"published"});await expect(saveFunnelOperations(input())).rejects.toThrow("slug");
+  mocks.find.mockResolvedValue({...page(),status:"published"});await expect(saveFunnelOperations(input())).rejects.toThrow("網址已鎖定");
  });
  it("refuses changing to a reserved platform-like slug but keeps an existing one",async()=>{
   await expect(saveFunnelOperations({...input(),slug:"login"})).rejects.toThrow("保留給平台");
