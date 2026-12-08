@@ -166,7 +166,7 @@ RUN_DEMO_PAYMENT_WEBHOOK_SMOKE=true SMOKE_VENDOR_SLUG=your-vendor npm run extern
      3. 確認 production 資料庫沒有需要保留的加密欄位、雜湊索引或 MFA（第 1、2 點的禁令針對「已有資料」的環境）；有的話先停下來決定。
      4. **owner** 在 Vercel production 環境設定新的 `CSRF_SECRET`（至少 32 bytes 隨機值，且與 staging 不同）。Claude 不輸入、不產生、不經手這個值。`JOB_SECRET` 若曾是退回用的根金鑰，一併由 owner 更換。
      5. 重新部署 production，讓新值生效；依第 3 點記錄「此日之後的備份對應新根金鑰」，舊備份對應舊根金鑰。
-     6. **重新註冊 production 管理員 MFA**：換根金鑰後，舊 MFA secret 無法解密，管理員會無法通過 `/mfa/verify`。目前沒有「管理員重設他人 MFA」或「已有 MFA 的使用者自行更換 authenticator」的功能（`startMfaEnrollment` 遇到既有 factor 會回 `mfa_exists`），所以要由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor` 與 `UserRecoveryCode` 列，再由管理員到 `/mfa/setup` 重新註冊並保存新的復原碼。
+     6. **重新註冊 production 管理員 MFA**：換根金鑰後，舊 MFA secret 無法解密，管理員會無法通過 `/mfa/verify`。目前沒有「管理員重設他人 MFA」或「已有 MFA 的使用者自行更換 authenticator」的功能（`startMfaEnrollment` 遇到既有 factor 會回 `mfa_exists`），所以要由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor` 與 `UserRecoveryCode` 列，再由管理員到 `/mfa/setup` 重新註冊並保存新的復原碼。**必做**：刪除時在同一個交易內為每個帳號寫一筆 `action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <userId>` 的 `AuditLog`（範本見 `docs/admin-mfa-recovery-sop.md` §5 第 5 步）；沒寫的話，「客服變更登入 Email」工具不會對這個帳號套用 7 天冷卻。
      7. 之後才把公開網域 alias 到新部署。
 
    **已輪替的用途**
@@ -210,7 +210,7 @@ RUN_DEMO_PAYMENT_WEBHOOK_SMOKE=true SMOKE_VENDOR_SLUG=your-vendor npm run extern
    3. MFA：staging 與 production 都跑完下方腳本且 `remainingLegacy: 0`，並連續 14 天沒有 `key: "mfa-encryption"` 的 log 後，才把 `mfaEncryption.legacy` 改為 `null`。復原碼 v1：以 `SELECT count(*) FROM "UserRecoveryCode" WHERE "usedAt" IS NULL AND "codeHash" LIKE 'hmac-sha256-v1:%'` 確認歸零（或請仍有 v1 的使用者重產復原碼）後，才把 `mfaRecoveryCode.legacy` 改為 `null`。
    4. 舊鑰永遠能從同一個根金鑰重新衍生，「停用」的意思是程式不再接受。部署前的資料庫備份仍含舊格式密文，備份的保存與銷毀照第 3 點。
    5. **MFA 重新加密不會更換 TOTP seed**：只是把同一個 seed 改用新鑰包起來。部署前的資料庫備份仍含舊格式密文；若舊衍生金鑰真的外洩，拿到舊備份的人仍可解出目前仍在使用的 seed。因此建議（operator 執行、owner 決定時程）：
-      - **platform admin 與財務（finance）帳號強制重新註冊 MFA 並重產復原碼**。復原碼可由本人在 `/settings/security` 重產（`src/lib/mfa-recovery-regeneration.ts`，需目前的 TOTP）。更換 TOTP seed 目前**沒有**自助或管理員重設功能（`startMfaEnrollment` 遇到既有 factor 回 `mfa_exists`），只能由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor`／`UserRecoveryCode` 列，再由本人到 `/mfa/setup` 重新註冊。後續可另開工作補「step-up 後更換 authenticator」功能。
+      - **platform admin 與財務（finance）帳號強制重新註冊 MFA 並重產復原碼**。復原碼可由本人在 `/settings/security` 重產（`src/lib/mfa-recovery-regeneration.ts`，需目前的 TOTP）。更換 TOTP seed 目前**沒有**自助或管理員重設功能（`startMfaEnrollment` 遇到既有 factor 回 `mfa_exists`），只能由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor`／`UserRecoveryCode` 列，再由本人到 `/mfa/setup` 重新註冊。**必做**：刪除時在同一個交易內為每個帳號（含不是平台管理員的財務帳號）寫一筆 `action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <userId>` 的 `AuditLog`（範本見 `docs/admin-mfa-recovery-sop.md` §5 第 5 步），否則「客服變更登入 Email」工具不會對這些帳號套用 7 天冷卻。後續可另開工作補「step-up 後更換 authenticator」功能。
       - staging QA 財務帳號的 TOTP seed 由 `PAYUNI_QA_FINANCE_TOTP_SECRET` 提供（`src/lib/staging-qa-finance-bootstrap.ts`），更換時需由 owner 同步更新該 secret。
 
    **在 staging 執行 MFA 重新加密（owner／operator）**

@@ -94,6 +94,17 @@ import { unusablePasswordHash } from "@/lib/password";
 export const ACCOUNT_EMAIL_CHANGE_LOCK_DAYS = 7;
 const LOCK_MS = ACCOUNT_EMAIL_CHANGE_LOCK_DAYS * 24 * 60 * 60 * 1_000;
 
+/**
+ * A9-02: how the requester proved they may move the account, stored on every
+ * request (`UserEmailChangeRequest.verifiedBy`, CHECK in migration
+ * 20261210101000). A row without it was stored before A9-b ② (#772) or by a
+ * release without that check, when an account without a factor needed only
+ * its password: such a row is never confirmed.
+ */
+export const ACCOUNT_EMAIL_CHANGE_VERIFIED_BY = { recentMfa: "recent_mfa", emailCode: "email_code" } as const;
+/** Same action the migration writes for the open rows it voided. */
+export const ACCOUNT_EMAIL_CHANGE_LEGACY_VOIDED_AUDIT_ACTION = "account_email_change_legacy_request_voided";
+
 export type AccountEmailChangeRequestOutcome =
   | "sent"
   | "target_unavailable"
@@ -144,6 +155,37 @@ function revokeOpenRequests(tx: Tx, userId: string, now: Date) {
   return tx.userEmailChangeRequest.updateMany({
     where: { userId, consumedAt: null, revokedAt: null },
     data: { revokedAt: now },
+  });
+}
+
+/**
+ * A9-02: voids one open request that carries no verification (see
+ * `ACCOUNT_EMAIL_CHANGE_VERIFIED_BY`) and audits it like migration
+ * 20261210101000 does: request id only, no address or hash. Only `revokedAt`
+ * changes; nothing is deleted.
+ */
+async function voidLegacyRequest(
+  tx: Tx,
+  request: { id: string; userId: string },
+  now: Date,
+  meta: { ipAddress?: string | null; userAgent?: string | null },
+) {
+  const voided = await tx.userEmailChangeRequest.updateMany({
+    where: { id: request.id, userId: request.userId, consumedAt: null, revokedAt: null, verifiedBy: null },
+    data: { revokedAt: now },
+  });
+  if (voided.count !== 1) return;
+  await tx.auditLog.create({
+    data: {
+      actorId: null,
+      actorLabel: "account_email_change",
+      action: ACCOUNT_EMAIL_CHANGE_LEGACY_VOIDED_AUDIT_ACTION,
+      targetType: "User",
+      targetId: request.userId,
+      after: auditSnapshot({ requestId: request.id, source: "confirmation" }),
+      ipAddress: meta.ipAddress ?? null,
+      userAgent: meta.userAgent ?? null,
+    },
   });
 }
 
@@ -228,7 +270,8 @@ export async function processAccountEmailChangeRequest(input: RequestInput): Pro
       // may move the account; the verified code of this session is consumed
       // here, so it requests one change.
       const factor = await tx.userMfaFactor.findUnique({ where: { userId: input.userId }, select: { id: true } });
-      if ((input.emailCodeRequired || !factor)
+      const emailCodeUsed = input.emailCodeRequired || !factor;
+      if (emailCodeUsed
         && !await consumeVerifiedAccountEmailCode(tx, { userId: input.userId, sessionId: session.id, purpose: EMAIL_CHANGE_EMAIL_PURPOSE }, now)) {
         return { kind: "email_code_required" };
       }
@@ -251,6 +294,8 @@ export async function processAccountEmailChangeRequest(input: RequestInput): Pro
           revertExpiresAt: link.expiresAt,
           initiatingSessionId: session.id,
           initiatingSessionCreatedAt: session.createdAt,
+          // A9-02: only a row that says how the requester was verified can be confirmed.
+          verifiedBy: emailCodeUsed ? ACCOUNT_EMAIL_CHANGE_VERIFIED_BY.emailCode : ACCOUNT_EMAIL_CHANGE_VERIFIED_BY.recentMfa,
           createdAt: now,
         },
         select: { id: true },
@@ -340,9 +385,11 @@ export async function describeAccountEmailChangeLink(token: unknown, now = new D
   if (!candidate || typeof token !== "string") return null;
   const request = await getDb().userEmailChangeRequest.findUnique({
     where: { tokenHash: accountEmailChangeTokenHash(token) },
-    select: { userId: true, previousEmail: true, newEmail: true, consumedAt: true, revokedAt: true, expiresAt: true, user: { select: { email: true, status: true } } },
+    select: { userId: true, previousEmail: true, newEmail: true, consumedAt: true, revokedAt: true, expiresAt: true, verifiedBy: true, user: { select: { email: true, status: true } } },
   });
   if (!request || request.userId !== candidate.userId || request.consumedAt || request.revokedAt || request.expiresAt <= now) return null;
+  // A9-02: a request stored without the requester's verification is refused (and voided) by the confirmation.
+  if (!request.verifiedBy) return null;
   if (request.user.status !== "active" || request.user.email !== request.previousEmail) return null;
   if (!verifyAccountEmailChangeToken(token, request.newEmail, now)) return null;
   return { maskedCurrentEmail: maskEmailRecipient(request.previousEmail) };
@@ -382,9 +429,16 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
       // Re-read under the locks: a concurrent request, revert or password change may have revoked it.
       const open = await tx.userEmailChangeRequest.findFirst({
         where: { id: request.id, userId: request.userId, consumedAt: null, revokedAt: null, expiresAt: { gt: now } },
-        select: { id: true },
+        select: { id: true, verifiedBy: true },
       });
       if (!open) return { status: "invalid" };
+      if (!open.verifiedBy) {
+        // A9-02: stored before A9-b ② (or by a release without it), when the
+        // password alone could ask. Voided, never completed; the revert link
+        // keeps working like that of any superseded request.
+        await voidLegacyRequest(tx, { id: request.id, userId: request.userId }, now, meta);
+        return { status: "invalid" };
+      }
 
       const taken = Boolean(await tx.user.findFirst({ where: { email: request.newEmail, id: { not: request.userId } }, select: { id: true } }))
         || await loginEmailReservedForAnother(tx, request.newEmail, request.userId, now);
