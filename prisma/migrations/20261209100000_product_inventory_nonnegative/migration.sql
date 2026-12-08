@@ -31,7 +31,10 @@
 --    though they were already counted in the negative value reset here. The
 --    merchant re-checks the stock count after those refunds are processed
 --    (runbook section 9). Units are read from the item snapshot (`items`), or
---    from productId/quantity for legacy reservations without one.
+--    from productId/quantity for legacy reservations without one. A malformed
+--    snapshot (an object or string instead of an array) is also estimated from
+--    productId/quantity here, where the application would reject it; the
+--    numbers are audit reference only and change nothing.
 --    "Product" is scanned twice while ACCESS EXCLUSIVE is held (the INSERT
 --    below and the UPDATE; "inventory" has no index). The table is small;
 --    deploy off-peak (runbook section 9).

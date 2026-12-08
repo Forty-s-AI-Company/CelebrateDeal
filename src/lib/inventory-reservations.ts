@@ -548,6 +548,14 @@ async function lockPaidInventory(
   return locked.some((row) => row.inventory < row.quantity) ? "insufficient" : null;
 }
 
+/**
+ * A8-04: a cancelled order's first paid event found its reservation already
+ * `committed` (delivered). Only a manual data change produces this; it is
+ * permanent until someone fixes the data, so it is not reported as a race.
+ * Classified `inventory_conflict`; the payment rolls back.
+ */
+export const CANCELLED_ORDER_COMMITTED_RESERVATION = "Cancelled order payment has a committed reservation; manual review required.";
+
 /** A broken invariant of the paid re-acquire (classified `inventory_conflict`; the payment rolls back). */
 function lockedInventoryChanged() {
   return new Error("Locked inventory changed during the paid transition.");
@@ -561,7 +569,8 @@ function lockedInventoryChanged() {
  * (`reserved`) is released back on sale with reason `order_cancelled`, in the
  * caller's transaction. A `committed` reservation belongs to a payment that
  * was already paid and delivered: its stock is never added back, and this
- * call throws (classified `inventory_conflict`). The caller only reaches this
+ * call throws CANCELLED_ORDER_COMMITTED_RESERVATION (classified
+ * `inventory_conflict`, needs manual review). The caller only reaches this
  * for the event that moves the payment from unpaid to paid. The result is the same
  * "unavailable" outcome as a sold-out late payment, so the caller records the
  * money and the refund work item the same way. `releaseReason` is the earlier
@@ -579,7 +588,8 @@ export async function applyCancelledOrderPaidInventory(
   if (reservation && reservation.vendorId !== transaction.vendorId) {
     throw new Error("Inventory reservation tenant mismatch.");
   }
-  if (reservation?.status === "committed") throw new Error("Inventory reservation changed concurrently.");
+  // Data inconsistency, not a race: a retry gives the same result (NIT-A).
+  if (reservation?.status === "committed") throw new Error(CANCELLED_ORDER_COMMITTED_RESERVATION);
   const releaseReason = paidInventoryReleaseReason(reservation?.status === "released" ? reservation.releaseReason : null);
   if (reservation?.status === "reserved" && !await releaseReservation(tx, reservation, "order_cancelled", now)) {
     throw new Error("Inventory reservation changed concurrently.");

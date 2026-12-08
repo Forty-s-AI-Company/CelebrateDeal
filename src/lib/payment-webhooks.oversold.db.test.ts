@@ -103,6 +103,7 @@ import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
 import {
   applyCancelledOrderPaidInventory,
+  CANCELLED_ORDER_COMMITTED_RESERVATION,
   createReservedPaymentTransaction,
   INVENTORY_RESERVATION_TTL_MS,
   InventoryReservationInputError,
@@ -1050,7 +1051,7 @@ describe("A8-04：已取消訂單收到付款", () => {
     ).catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe("Inventory reservation changed concurrently.");
+    expect((error as Error).message).toBe(CANCELLED_ORDER_COMMITTED_RESERVATION);
     expect(classifyPaymentWebhookFailure(error)).toBe("inventory_conflict");
     expect((await oversoldState(t, c)).reservation).toMatchObject({ status: "committed", releaseReason: null });
     expect(await stock(t.product.id)).toBe(0);
