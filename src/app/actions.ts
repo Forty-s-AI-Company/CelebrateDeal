@@ -67,6 +67,7 @@ import { captureOperationalError } from "@/lib/monitoring";
 import { recordLearnerLiveStartedSources } from "@/lib/learner-live-notifications";
 import { replaceLiveProductBindings } from "@/lib/live-product-bindings";
 import { dispatchLiveStartedLineNotificationsSafely } from "@/lib/line-live-started";
+import { recordLivePublicationSafely } from "@/lib/vendor-activation-milestones";
 import { assertPaymentMethodReferenceForQuota, PaymentMethodReferenceRequiredError } from "@/lib/payment-method-reference";
 import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
 import {
@@ -203,6 +204,38 @@ async function requireLiveQuotaPaymentMethod(
     );
     throw error;
   }
+}
+
+/**
+ * Where a live and its registration form must agree: a new live needs a project
+ * once the vendor has one to choose, and a form that already sits in one project
+ * cannot be attached to a live in another. Returns the `?error=` code, or null.
+ */
+async function redirectOnLiveProjectViolation(input: {
+  db: ReturnType<typeof getDb>;
+  vendorId: string;
+  liveId: string | null;
+  submittedProjectId: string | undefined;
+  existingLive: { projectId: string | null; formId: string | null } | null;
+  registrationForm: { id: string; projectId: string | null } | null;
+  createDraftSuffix: string;
+}) {
+  const isCreate = input.liveId === null;
+  const liveProjectId = isCreate ? input.submittedProjectId : input.existingLive?.projectId;
+  let violation: "project_required" | "form_project_mismatch" | null = null;
+  if (isCreate && !liveProjectId) {
+    // A vendor with no selectable project at all keeps creating unbound lives.
+    const selectable = await input.db.salesProject.count({ where: { vendorId: input.vendorId, status: { not: "archived" } } });
+    if (selectable > 0) violation = "project_required";
+  }
+  // Only a new live or a changed form is compared: older data that already disagrees stays editable.
+  const formChanged = isCreate || input.existingLive?.formId !== input.registrationForm?.id;
+  const formProjectId = input.registrationForm?.projectId;
+  if (formChanged && formProjectId && liveProjectId && formProjectId !== liveProjectId) violation = "form_project_mismatch";
+  if (!violation) return;
+  redirect(input.liveId
+    ? `/lives/${encodeURIComponent(input.liveId)}/edit?error=${violation}`
+    : `/lives/new?error=${violation}${input.createDraftSuffix}`);
 }
 
 function hasInvalidLiveReferences(input: {
@@ -621,6 +654,8 @@ async function resolveSubmittedLiveReferences(input: {
             scheduledAt: true,
             liveReminderTemplateId: true,
             liveReminderOffsetMinutes: true,
+            projectId: true,
+            formId: true,
           },
         })
       : Promise.resolve(null),
@@ -630,7 +665,7 @@ async function resolveSubmittedLiveReferences(input: {
     input.videoId ? input.db.video.findFirst({ where: liveReadyVideoWhere(input.vendorId, input.videoId), select: { id: true, durationSec: true } }) : Promise.resolve(null),
     input.formId ? input.db.registrationForm.findFirst({
       where: { id: input.formId, vendorId: input.vendorId, isActive: true },
-      select: { id: true, fields: true },
+      select: { id: true, fields: true, projectId: true },
     }) : Promise.resolve(null),
     input.messageTemplateId ? input.db.messageTemplate.findFirst({
       where: {
@@ -987,6 +1022,7 @@ export async function upsertLiveAction(formData: FormData) {
   if (hasInvalidReference) {
     redirect(invalidReferencePath);
   }
+  await redirectOnLiveProjectViolation({ db, vendorId: vendor.id, liveId: id, submittedProjectId: submittedDraft.projectId, existingLive, registrationForm, createDraftSuffix });
   const requestedStatus = requestedLiveStatus(formData, id, draftClaim.draftId, existingLive?.status ?? null);
   const schedule = submittedLiveSchedule(await resolveSubmittedFixedSessions({
     db,
@@ -1098,14 +1134,12 @@ export async function upsertLiveAction(formData: FormData) {
     fixedSessions: schedule.fixedSessions,
   }, invalidReferencePath, slugTakenPath, parsedSubmission.invalidDraftPath);
   if (!committed) redirect(draftClaim.conflictPath);
+  // Activation milestone, after the save committed; it never fails the save.
+  await recordLivePublicationSafely(db, { vendorId: vendor.id, liveId: committed.id, previousLive: existingLive, requestedStatus, at: new Date() });
   await queueFixedSessionCancellationNoticesSafely({ vendorId: vendor.id, liveId: committed.id, fixedSessions: schedule.fixedSessions !== null });
   await dispatchLiveStartedLineNotificationsSafely(db, vendor.id, committed);
   try {
-    await materializeLiveNotificationRules({
-      vendorId: vendor.id,
-      liveId: committed.id,
-      ruleIds: committed.notificationRuleIds,
-    });
+    await materializeLiveNotificationRules({ vendorId: vendor.id, liveId: committed.id, ruleIds: committed.notificationRuleIds });
   } catch (error) {
     try {
       captureOperationalError(error, { source: "live_notification", operation: "rule_materialize", status: "failed" });

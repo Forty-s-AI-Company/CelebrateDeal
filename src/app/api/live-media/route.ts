@@ -19,7 +19,7 @@ const json = (value: unknown, status = 200) => Response.json(value, { status, he
 
 async function authorize(request: Request, input: z.infer<typeof schema>, db: ReturnType<typeof getDb>) {
   if (input.direction === "read") {
-    const token = liveViewerTokenFromRequest(request);
+    const token = liveViewerTokenFromRequest(request, input.liveId);
     if (!input.vendorId || !token || !await hasActiveLiveViewerSession(db, { vendorId: input.vendorId, liveId: input.liveId, token })) return json({ error: "請重新取得觀眾入場資格。" }, 401);
     return { vendorId: input.vendorId, principal: `viewer:${hashLiveViewerToken(token)}` };
   }

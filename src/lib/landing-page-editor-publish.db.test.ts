@@ -42,7 +42,7 @@ async function createTenant(label: string, options: { projectPublished: boolean 
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic editor publish ${label}`, slug: `editor-publish-${label}-${suffix}`, email: `editor-publish-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic editor publish ${label}`, slug: `editor-publish-${label}-${suffix}`, email: `editor-publish-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   // The verified founding account (same email, active owner), as independent publication requires.
@@ -171,7 +171,7 @@ describe("editor publish check (PostgreSQL)", () => {
     const db = getDb();
     const suffix = randomUUID();
     // No founding account (no user with the vendor's email): an active verified owner decides, and that pass is audited.
-    const vendor = await db.vendor.create({ data: { name: "Synthetic fallback vendor", slug: `editor-fallback-${suffix}`, email: `editor-fallback-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic fallback vendor", slug: `editor-fallback-${suffix}`, email: `editor-fallback-${suffix}@example.test` } });
     vendorIds.push(vendor.id);
     const owner = await db.user.create({ data: { name: "Synthetic fallback owner", email: `editor-fallback-owner-${suffix}@example.test`, passwordHash: "synthetic-only", emailVerifiedAt: new Date(), memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
     userIds.push(owner.id);

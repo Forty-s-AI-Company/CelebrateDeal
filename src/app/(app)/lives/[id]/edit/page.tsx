@@ -1,6 +1,8 @@
 import { notFound } from "next/navigation";
 import { LiveStepperForm } from "@/components/live-stepper-form";
+import { LiveChatModeration } from "@/components/live-chat-moderation";
 import { LiveInteractionStudio } from "@/components/live-interaction-studio";
+import { loadLiveChatModeration } from "@/lib/live-chat-moderation";
 import { EvergreenWebinarSettings, type EvergreenWebinarSettingsValue } from "@/components/evergreen-webinar-settings";
 import { ButtonLink, PageHeader } from "@/components/ui";
 import { requireVendorManagerContext } from "@/lib/auth";
@@ -215,6 +217,28 @@ function resumedEditDraft(
   };
 }
 
+/** Which saved selections point at a script or template the editor can no longer offer. */
+function unavailableEditorSelections(
+  live: { interactionScriptId: string | null; messageTemplateId: string | null; liveReminderTemplateId: string | null },
+  scripts: ReadonlyArray<{ id: string }>,
+  templates: ReadonlyArray<{ id: string; trigger: string }>,
+  notificationRules: ReadonlyArray<{ trigger: string; messageTemplateId: string }>,
+) {
+  const isMissingTemplate = (id: string | null) => Boolean(id && !templates.some((template) => template.id === id));
+  return {
+    hasUnavailableScript: Boolean(
+      live.interactionScriptId && !scripts.some((script) => script.id === live.interactionScriptId),
+    ),
+    hasUnavailableTemplate: isMissingTemplate(live.messageTemplateId),
+    hasUnavailableReminderTemplate: isMissingTemplate(live.liveReminderTemplateId),
+    hasUnavailableNotificationRuleTemplate: notificationRules.some((rule) => {
+      const template = templates.find((candidate) => candidate.id === rule.messageTemplateId);
+      const expectedTrigger = rule.trigger === "post_live_followup" ? "post_live_followup" : "live_reminder";
+      return !template || template.trigger !== expectedTrigger;
+    }),
+  };
+}
+
 export default async function EditLivePage({
   params,
   searchParams,
@@ -237,6 +261,7 @@ export default async function EditLivePage({
         products: { orderBy: [{ sortOrder: "asc" }, { id: "asc" }] },
         notificationRules: { orderBy: [{ trigger: "asc" }, { sortOrder: "asc" }, { id: "asc" }] },
         sessions: { orderBy: [{ startAt: "asc" }, { id: "asc" }], select: { startAt: true, capacity: true, registeredCount: true, status: true } },
+        salesProject: { select: { status: true } },
       },
     }),
     db.video.findMany({
@@ -314,20 +339,12 @@ export default async function EditLivePage({
   const { forms, templates } = preparedResources;
   const notificationRules = live.notificationRules ?? [];
   const quotaPolicy = parseLiveQuotaPolicy(live.quotaPolicy);
-  const hasUnavailableScript = Boolean(
-    live.interactionScriptId && !scripts.some((script) => script.id === live.interactionScriptId),
-  );
-  const hasUnavailableTemplate = Boolean(
-    live.messageTemplateId && !templates.some((template) => template.id === live.messageTemplateId),
-  );
-  const hasUnavailableReminderTemplate = Boolean(
-    live.liveReminderTemplateId && !templates.some((template) => template.id === live.liveReminderTemplateId),
-  );
-  const hasUnavailableNotificationRuleTemplate = notificationRules.some((rule) => {
-    const template = templates.find((candidate) => candidate.id === rule.messageTemplateId);
-    const expectedTrigger = rule.trigger === "post_live_followup" ? "post_live_followup" : "live_reminder";
-    return !template || template.trigger !== expectedTrigger;
-  });
+  const {
+    hasUnavailableScript,
+    hasUnavailableTemplate,
+    hasUnavailableReminderTemplate,
+    hasUnavailableNotificationRuleTemplate,
+  } = unavailableEditorSelections(live, scripts, templates, notificationRules);
   const fixedSessionStudio = prepareFixedSessionStudio(live, vendor.timezone);
   const waitingVideo = prepareWaitingVideoForEditor(live, videos);
   const hasUnavailableWaitingVideo = waitingVideo.unavailable;
@@ -420,6 +437,7 @@ export default async function EditLivePage({
     take: 100,
     select: { id: true, body: true, displayName: true, status: true, createdAt: true },
   }) : [];
+  const chatModeration = await loadLiveChatModeration(db, { vendorId: vendor.id, liveId: live.id });
 
   return (
     <>
@@ -458,6 +476,7 @@ export default async function EditLivePage({
         notice={notice}
         value={evergreenSettings}
       />
+      {chatModeration && chatModeration.phase !== "draft" ? <LiveChatModeration liveId={live.id} csrfToken={csrfToken} initialPhase={chatModeration.phase} initialMessages={chatModeration.messages} /> : null}
       <LiveInteractionStudio
         liveId={live.id}
         csrfToken={csrfToken}
@@ -490,9 +509,11 @@ export default async function EditLivePage({
         initialDraft={initialDraft}
         initialValues={basePayload}
         liveId={live.id}
-        // The editor lists only this project's forms; a form created in the
-        // studio's drawer is bound to it (re-checked on the server) so it stays listed.
-        projectId={scope.projectId}
+        // A form created in the studio's drawer joins this live's own project, never the
+        // workspace scope (the server reads the live's project again). A legacy live
+        // without a project keeps creating unbound forms, with a notice in the drawer.
+        projectId={live.projectId}
+        projectArchived={live.salesProject?.status === "archived"}
         currentStatus={live.status}
         timeZone={vendor.timezone}
         followupTrio={await loadFollowupTrioState(db, vendor)}

@@ -14,7 +14,7 @@ import { POST } from "@/app/api/live-presenter/route";
 
 async function fixture() {
   const db = getDb(); const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic presenter", slug: `presenter-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic presenter", slug: `presenter-${suffix}`, email: `${suffix}@example.test` } });
   // The vendor's owner accepted the 封測合作協議 earlier (O-11); the gate is covered by beta-agreement-api-routes.db.test.ts.
   const owner = await db.user.create({ data: { name: "Synthetic owner", email: `owner-${suffix}@example.test`, passwordHash: "synthetic", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });

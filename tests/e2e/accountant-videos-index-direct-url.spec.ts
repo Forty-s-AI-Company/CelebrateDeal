@@ -24,7 +24,6 @@ test("active accountant is denied the videos index before video data is queried 
       name: `WP68 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

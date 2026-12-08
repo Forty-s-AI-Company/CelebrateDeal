@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   materializeLiveNotificationsForSubmission: vi.fn(),
   db: {
     $transaction: vi.fn(),
+    $executeRaw: vi.fn(),
     emailDelivery: {
       create: vi.fn(),
       findUnique: vi.fn(),
@@ -89,6 +90,9 @@ beforeEach(() => {
   mocks.db.emailDelivery.findFirst.mockResolvedValue(null);
   mocks.db.emailDelivery.updateMany.mockResolvedValue({ count: 1 });
   mocks.db.$transaction.mockImplementation(async (callback: (db: typeof mocks.db) => unknown) => callback(mocks.db));
+  // A7-02: the verification enqueue takes a per-mailbox advisory lock and reads the cap.
+  mocks.db.$executeRaw.mockResolvedValue(1);
+  mocks.db.emailDelivery.findMany.mockResolvedValue([]);
   mocks.writeAuditLog.mockResolvedValue(undefined);
   mocks.materializeLiveNotificationsForSubmission.mockResolvedValue([]);
 });
@@ -1193,6 +1197,8 @@ describe("email delivery outbox", () => {
   it.each(["valid", "expired", "new-version"])("keeps marketing opt-out separate from %s registration verification", async (state) => {
     mocks.db.emailSuppression.findUnique.mockResolvedValue({ resubscribedAt: null });
     mocks.db.emailDelivery.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => data);
+    // A7-02: the enqueue now looks for an existing row first; none exists yet.
+    mocks.db.emailDelivery.findUnique.mockResolvedValueOnce(null);
     const expiresAt = new Date(Date.now() + 60_000);
     const queued = await ensureFormSubmissionVerificationDelivery({
       ...input, verificationVersion: 1, verificationExpiresAt: expiresAt,

@@ -25,7 +25,6 @@ test.beforeAll(async () => {
       name: `WP2 Spotlight Vendor ${runId}`,
       slug: `wp2-spotlight-vendor-${runId}`,
       email: `wp2-spotlight-${runId}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   fixture.vendorId = vendor.id;

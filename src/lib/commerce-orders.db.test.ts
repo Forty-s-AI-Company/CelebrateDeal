@@ -37,7 +37,6 @@ async function createVendor() {
       name: `G7 Commerce ${suffix}`,
       slug: `g7-commerce-${suffix}`,
       email: `g7-commerce-${suffix}@example.test`,
-      passwordHash: "synthetic-test-hash",
     },
   });
   vendorIds.push(vendor.id);

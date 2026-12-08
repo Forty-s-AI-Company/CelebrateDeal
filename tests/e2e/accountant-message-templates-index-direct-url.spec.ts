@@ -26,7 +26,6 @@ test("active accountant is denied the message-templates index before template da
       name: `WP69 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

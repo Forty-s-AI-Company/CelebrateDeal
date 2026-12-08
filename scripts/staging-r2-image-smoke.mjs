@@ -5,7 +5,10 @@ import { classifyBrowserRequest, validateBrowserSmokeBinding, verifyStagingAlias
 import { verifyMvpPayUniLineage } from "./mvp-payuni-sandbox-e2e.mjs";
 
 const ALIAS = "celebrate-deal-staging.carry-digital-nomad.in.net";
-const OBJECT_PATH = /^\/images\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
+// SEC-07: the browser PUTs to `uploads/<uuid>.jpg`; completion copies it to the
+// server-only `images/<uuid>.jpg`, which is the public URL.
+const UPLOAD_OBJECT_PATH = /^\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
+const PUBLIC_OBJECT_PATH = /^\/images\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/u;
 const R2_UPLOAD_HOST = /^celebrate-deal-staging\.[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/u;
 const SYNTHETIC_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==", "base64");
 
@@ -25,9 +28,16 @@ export function isStagingR2UploadUrl(value) {
   try {
     const url = new URL(value);
     return url.protocol === "https:" && !url.username && !url.password
-      && R2_UPLOAD_HOST.test(url.hostname) && OBJECT_PATH.test(url.pathname)
+      && R2_UPLOAD_HOST.test(url.hostname) && UPLOAD_OBJECT_PATH.test(url.pathname)
       && url.searchParams.has("X-Amz-Signature");
   } catch { return false; }
+}
+
+/** The public path the server publishes an upload path to (same UUID), or null. */
+export function publishedPathForUploadPath(uploadPath) {
+  return typeof uploadPath === "string" && UPLOAD_OBJECT_PATH.test(uploadPath)
+    ? uploadPath.replace(/^\/uploads\//u, "/images/")
+    : null;
 }
 
 export function isSyntheticPublicR2Url(value) {
@@ -35,7 +45,7 @@ export function isSyntheticPublicR2Url(value) {
     const url = new URL(value);
     return url.protocol === "https:" && !url.username && !url.password
       && /^pub-[a-z0-9-]+\.r2\.dev$/u.test(url.hostname)
-      && OBJECT_PATH.test(url.pathname) && !url.search && !url.hash;
+      && PUBLIC_OBJECT_PATH.test(url.pathname) && !url.search && !url.hash;
   } catch { return false; }
 }
 
@@ -102,7 +112,7 @@ export async function runStagingR2ImageSmoke(env = process.env, dependencies = {
         uploadedDigest = body ? createHash("sha256").update(body).digest("hex") : null;
         return route.continue();
       }
-      if (R2_UPLOAD_HOST.test(url.hostname) && method === "OPTIONS" && OBJECT_PATH.test(url.pathname)) return route.continue();
+      if (R2_UPLOAD_HOST.test(url.hostname) && method === "OPTIONS" && UPLOAD_OBJECT_PATH.test(url.pathname)) return route.continue();
       if (/^pub-[a-z0-9-]+\.r2\.dev$/u.test(url.hostname) && method === "GET") return route.continue();
       if (url.hostname === ALIAS && method === "POST" && url.pathname === "/api/media/images/presign" && !url.search) {
         receipt.sideEffects.presignPosts += 1;
@@ -157,7 +167,7 @@ export async function runStagingR2ImageSmoke(env = process.env, dependencies = {
     await page.getByText("縮圖上傳完成，儲存表單後即會套用。", { exact: true }).waitFor({ state: "visible", timeout: 30_000 });
     const publicUrl = await page.locator('input[name="imageUrl"]').inputValue();
     const assetId = await page.locator('input[name="imageAssetId"]').inputValue();
-    if (!assetId || !isSyntheticPublicR2Url(publicUrl) || new URL(publicUrl).pathname !== uploadedObjectPath) {
+    if (!assetId || !isSyntheticPublicR2Url(publicUrl) || new URL(publicUrl).pathname !== publishedPathForUploadPath(uploadedObjectPath)) {
       receipt.reason = "PUBLIC_URL_INVALID";
       return receipt;
     }

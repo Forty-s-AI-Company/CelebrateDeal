@@ -14,7 +14,7 @@ test("owner downloads the registrant CSV with the expected header and an audit r
   const db = new PrismaClient();
   const suffix = randomUUID();
   const password = "SyntheticCsvExport!";
-  const vendor = await db.vendor.create({ data: { name: "合成匯出商家", slug: `csv-export-${suffix}`, email: `${suffix}@example.test`, passwordHash: hashPassword(password), tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: "合成匯出商家", slug: `csv-export-${suffix}`, email: `${suffix}@example.test`, tracking: { create: {} } } });
   const owner = await db.user.create({ data: { email: `owner-${suffix}@example.test`, name: "合成管理員", passwordHash: hashPassword(password), memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   const form = await db.registrationForm.create({
     data: { vendorId: vendor.id, name: "合成報名表", slug: `csv-form-${suffix}`, headline: "報名", fields: [{ key: "name", label: "姓名", type: "text", required: true }] },

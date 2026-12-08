@@ -28,7 +28,6 @@ export type PrepareInput = {
   memberId: string;
   auditId: string;
   planIds: Record<keyof typeof PAYUNI_STAGING_PLAN_PRICES_CENTS, string>;
-  vendorPasswordHash: string;
   userPasswordHash: string;
 };
 
@@ -41,9 +40,7 @@ function sqlLiteral(value: string) {
 export function buildPrepareSql(input: PrepareInput) {
   const ids = [input.vendorId, input.userId, input.trackingId, input.memberId, input.auditId, ...PLAN_CODES.map((code) => input.planIds[code])];
   if (ids.some((id) => !ID_PATTERN.test(id)) || new Set(ids).size !== 8
-    || !HASH_PATTERN.test(input.vendorPasswordHash)
-    || !HASH_PATTERN.test(input.userPasswordHash)
-    || input.vendorPasswordHash === input.userPasswordHash) {
+    || !HASH_PATTERN.test(input.userPasswordHash)) {
     throw new Error("PREPARE_INPUT_INVALID");
   }
 
@@ -83,8 +80,9 @@ BEGIN
     WHERE "code" IN ('starter', 'growth', 'team-pro') AND "isActive" = true;
   IF matched <> 3 THEN RAISE EXCEPTION 'PREPARE_ORIGINAL_PLANS_INVALID'; END IF;
 
-  INSERT INTO public."Vendor" ("id", "name", "slug", "email", "passwordHash", "updatedAt")
-    VALUES (${sqlLiteral(input.vendorId)}, ${sqlLiteral(TEST_VENDOR_NAME)}, ${sqlLiteral(TEST_VENDOR_SLUG)}, ${sqlLiteral(TEST_ACCOUNT_EMAIL)}, ${sqlLiteral(input.vendorPasswordHash)}, CURRENT_TIMESTAMP);
+  -- Vendor."passwordHash" is retired (SEC-08); the column default fills it.
+  INSERT INTO public."Vendor" ("id", "name", "slug", "email", "updatedAt")
+    VALUES (${sqlLiteral(input.vendorId)}, ${sqlLiteral(TEST_VENDOR_NAME)}, ${sqlLiteral(TEST_VENDOR_SLUG)}, ${sqlLiteral(TEST_ACCOUNT_EMAIL)}, CURRENT_TIMESTAMP);
   GET DIAGNOSTICS affected = ROW_COUNT;
   IF affected <> 1 THEN RAISE EXCEPTION 'PREPARE_VENDOR_COUNT'; END IF;
 
@@ -219,16 +217,13 @@ export function restrictToCurrentUser(target: string, sid: string, directory: bo
 }
 
 async function generatedInput(): Promise<PrepareInput> {
-  // The raw passwords are independently random and are never retained in SQL.
-  const [vendorPasswordHash, userPasswordHash] = await Promise.all([
-    hashPasswordAsync(randomBytes(48).toString("base64url")),
-    hashPasswordAsync(randomBytes(48).toString("base64url")),
-  ]);
+  // The raw password is random and is never retained in SQL.
+  const userPasswordHash = await hashPasswordAsync(randomBytes(48).toString("base64url"));
   return {
     vendorId: randomUUID(), userId: randomUUID(), trackingId: randomUUID(),
     memberId: randomUUID(), auditId: randomUUID(),
     planIds: Object.fromEntries(PLAN_CODES.map((code) => [code, randomUUID()])) as PrepareInput["planIds"],
-    vendorPasswordHash, userPasswordHash,
+    userPasswordHash,
   };
 }
 

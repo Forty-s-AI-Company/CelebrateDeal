@@ -19,7 +19,7 @@ async function grant(f: Awaited<ReturnType<typeof fixture>>, role = "partner") {
 }
 async function fixture() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic payee shop", slug: `payee-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic payee shop", slug: `payee-${suffix}`, email: `${suffix}@example.test` } });
   const affiliate = await db.affiliate.create({ data: { vendorId: vendor.id, name: "Synthetic payee", code: `PAYEE-${suffix}` } });
   const payout = await db.affiliatePayout.create({ data: { vendorId: vendor.id, affiliateId: affiliate.id, monthKey: "2026-10", finalAmountCents: 3_000_000 } });
   const profile = { vendorId: vendor.id, affiliateId: affiliate.id, bankEncrypted: "synthetic-envelope", taxIdentityEncrypted: "synthetic-envelope", recipientType: "resident_individual", nhiTreatment: "subject_execution_business" };

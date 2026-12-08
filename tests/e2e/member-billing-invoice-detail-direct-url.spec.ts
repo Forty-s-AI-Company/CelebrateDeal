@@ -23,7 +23,6 @@ test("active member is denied a billing invoice detail before params, tenant que
       name: `WP80 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

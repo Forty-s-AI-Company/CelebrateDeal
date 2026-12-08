@@ -97,7 +97,7 @@ afterAll(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 async function createVendor(label: string) {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `SEC-01 ${label}`, slug: `sec01-${label}-${key}`, email: `sec01-vendor-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `SEC-01 ${label}`, slug: `sec01-${label}-${key}`, email: `sec01-vendor-${key}@example.test` },
   });
   vendorIds.push(vendor.id);
   return vendor;

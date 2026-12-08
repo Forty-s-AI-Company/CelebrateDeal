@@ -21,7 +21,7 @@ const vendors: string[] = [];
 /** A vendor, a course and one learner with a granted entitlement. */
 async function course() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic chapter academy", slug: `chapter-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic chapter academy", slug: `chapter-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic course", slug: `course-${suffix}`, priceCents: 10000, commerceDomain: "course", fulfillmentType: "course", isActive: true } });
   const orderId = randomUUID();

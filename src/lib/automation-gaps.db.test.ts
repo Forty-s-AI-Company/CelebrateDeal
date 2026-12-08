@@ -51,7 +51,7 @@ afterEach(async () => {
 async function tenant() {
   const suffix = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `自動化商家 ${suffix}`, slug: `automation-gaps-${suffix}`, email: `merchant-${suffix}@example.test`, passwordHash: "disposable-test-only" },
+    data: { name: `自動化商家 ${suffix}`, slug: `automation-gaps-${suffix}`, email: `merchant-${suffix}@example.test` },
   });
   createdVendorIds.push(vendor.id);
   const rule = await db.automationRule.create({

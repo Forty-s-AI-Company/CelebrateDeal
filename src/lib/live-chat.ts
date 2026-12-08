@@ -212,6 +212,18 @@ const LIVE_UPDATES_CURSOR_VERSION = 2;
 export const LIVE_UPDATES_CURSOR_MAX_LENGTH = 320;
 /** A since poll re-reads this much history; clients dedupe by id. */
 export const LIVE_UPDATES_LOOKBACK_MS = 5_000;
+/**
+ * Every poll (with or without `since`) reports the viewer rows the merchant
+ * hid in this live, so open viewer pages drop them whatever their age. The
+ * ids come from a short per-instance cache (one read per live per TTL, not one
+ * per viewer poll). At most LIVE_UPDATES_HIDDEN_MAX ids are sent, the most
+ * recently hidden first; beyond that the oldest hides stop being retracted on
+ * pages that already show them (a reload still hides them, the list read only
+ * returns visible rows).
+ */
+export const LIVE_UPDATES_HIDDEN_CACHE_TTL_MS = 5_000;
+export const LIVE_UPDATES_HIDDEN_MAX = 500;
+const LIVE_UPDATES_HIDDEN_CACHE_MAX_LIVES = 500;
 
 /**
  * Forward ("since") cursor for the merged live poll (F-091 (2)). Unlike the
@@ -477,6 +489,49 @@ type BlacklistRows = Array<{ identifier: string; identifierType: string }>;
 
 const blacklistCache = new Map<string, { expiresAt: number; rows: Promise<BlacklistRows> }>();
 
+/** JSON keeps ids that contain a separator character from colliding. */
+function hiddenCacheKey(vendorId: string, liveId: string) {
+  return JSON.stringify([vendorId, liveId]);
+}
+
+const hiddenCache = new Map<string, { expiresAt: number; ids: Promise<string[]> }>();
+
+/** Drop one live's cached hidden ids (the moderation action) or all of them (tests). */
+export function invalidateLiveHiddenMessageCache(vendorId?: string, liveId?: string) {
+  if (vendorId === undefined || liveId === undefined) hiddenCache.clear();
+  else hiddenCache.delete(hiddenCacheKey(vendorId, liveId));
+}
+
+/**
+ * Ids of the viewer rows hidden in one live, cached per instance for a few
+ * seconds. The read is `vendorId + liveId` (the prefix of the
+ * (vendorId, liveId, createdAt) index) filtered on status, so it costs one
+ * index range over that live's rows per TTL, shared by every viewer poll.
+ */
+async function cachedHiddenMessageIds(database: LiveChatModels, vendorId: string, liveId: string, now: number) {
+  const key = hiddenCacheKey(vendorId, liveId);
+  const cached = hiddenCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.ids;
+  hiddenCache.delete(key);
+  const ids = database.liveChatMessage.findMany({
+    where: { vendorId, liveId, source: "viewer", isSimulated: false, status: "hidden" },
+    select: { id: true },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    take: LIVE_UPDATES_HIDDEN_MAX,
+  }).then((rows) => rows.map((row) => row.id));
+  hiddenCache.set(key, { expiresAt: now + LIVE_UPDATES_HIDDEN_CACHE_TTL_MS, ids });
+  // A failed read must not be cached.
+  ids.catch(() => {
+    if (hiddenCache.get(key)?.ids === ids) hiddenCache.delete(key);
+  });
+  while (hiddenCache.size > LIVE_UPDATES_HIDDEN_CACHE_MAX_LIVES) {
+    const oldest = hiddenCache.keys().next().value;
+    if (oldest === undefined) break;
+    hiddenCache.delete(oldest);
+  }
+  return ids;
+}
+
 /** Test hook: drop every cached vendor blacklist. */
 export function clearLiveChatBlacklistCache() {
   blacklistCache.clear();
@@ -666,6 +721,8 @@ export type ViewerChatUpdatesResult = {
   cursor: string | null;
   /** True when more than one page arrived after `since`: replace, do not merge. */
   reset: boolean;
+  /** Ids the merchant hid recently; clients remove them from the open list. */
+  hiddenIds: string[];
   viewer: ViewerChatListResult["viewer"];
 };
 
@@ -720,6 +777,8 @@ export async function listViewerChatUpdates(
     take: since ? LIVE_CHAT_PAGE_SIZE * 2 : LIVE_CHAT_PAGE_SIZE,
   }) as unknown as StoredViewerMessage[];
 
+  const hiddenIds = await cachedHiddenMessageIds(database, input.vendorId, input.liveId, (input.now ?? new Date()).getTime());
+
   const isAfterCursor = (row: StoredViewerMessage) => since === null
     || row.createdAt.getTime() > since.createdAt.getTime()
     || (row.createdAt.getTime() === since.createdAt.getTime() && row.id > since.id);
@@ -740,6 +799,7 @@ export async function listViewerChatUpdates(
       ? encodeLiveUpdatesCursor({ liveId: input.liveId, createdAt: newest.createdAt, id: newest.id })
       : input.since ?? null,
     reset,
+    hiddenIds,
     viewer: {
       canPost: Boolean(context && !blocked),
       displayName: context ? normalizeDisplayName(context.submission.name) : null,

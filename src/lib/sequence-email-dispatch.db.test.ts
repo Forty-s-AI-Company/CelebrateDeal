@@ -46,7 +46,7 @@ afterEach(async () => {
 async function fixture() {
   const suffix = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `寄送 ${suffix}`, slug: `seq-dispatch-${suffix}`, email: `d-${suffix}@example.test`, passwordHash: "disposable", betaFeatureGrants: ["email_sequences"] },
+    data: { name: `寄送 ${suffix}`, slug: `seq-dispatch-${suffix}`, email: `d-${suffix}@example.test`, betaFeatureGrants: ["email_sequences"] },
   });
   createdVendorIds.push(vendor.id);
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "表", slug: `seq-dispatch-form-${suffix}`, headline: "表", fields: [] } });

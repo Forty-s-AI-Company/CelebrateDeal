@@ -36,7 +36,6 @@ beforeAll(async () => {
       name: "Synthetic refund identity vendor",
       slug: `refund-identity-${suffix}`,
       email: `refund-identity-${suffix}@example.test`,
-      passwordHash: "synthetic",
     },
   });
   await db.paymentTransaction.create({

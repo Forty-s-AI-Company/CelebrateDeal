@@ -64,6 +64,9 @@ const ALLOWED_UNREGISTERED: Record<string, string> = {
   "lib/commerce-order-pii.ts envelopePurpose(BUYER_ENVELOPE_PURPOSE, safeBinding)": AT_REST,
   "lib/commerce-order-pii.ts envelopePurpose(SHIPPING_ENVELOPE_PURPOSE, safeBinding)": AT_REST,
   "lib/email-delivery-pii.ts RECIPIENT_HASH_PURPOSE": HASH_INDEX,
+  // A7-02: counts verification e-mails per mailbox over at most 24 hours; a
+  // renamed or rotated purpose only restarts those counts, nothing to recompute.
+  "lib/email-delivery-pii.ts PLATFORM_RECIPIENT_HASH_PURPOSE": "第 4 級：每信箱報名驗證信上限的計數雜湊（最多看 24 小時）；換金鑰只會讓計數重新開始，不需重算既有資料",
   "lib/email-delivery-pii.ts recipientPurpose(binding)": AT_REST,
   "lib/learner-notification-contract.ts \"learner-notification-destination-index-v1\"": HASH_INDEX,
   "lib/learner-notification-contract.ts \"learner-notification-destination-rate-v1\"": HASH_INDEX,

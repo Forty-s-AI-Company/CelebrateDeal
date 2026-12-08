@@ -26,7 +26,7 @@ function unique(prefix: string) {
 async function createVendor(label: string) {
   const key = randomUUID();
   const vendor = await getDb().vendor.create({
-    data: { name: `B4 ${label} ${key.slice(0, 6)}`, slug: `b4-${key}`, email: `b4-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `B4 ${label} ${key.slice(0, 6)}`, slug: `b4-${key}`, email: `b4-${key}@example.test` },
   });
   created.vendorIds.push(vendor.id);
   return vendor;

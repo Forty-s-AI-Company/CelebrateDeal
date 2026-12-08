@@ -19,7 +19,7 @@ test("verified viewer and actual instructor exchange private messages; other vie
   const db = new PrismaClient({ log: [] });
   const suffix = randomUUID(), password = "SyntheticPrivateManagerPassword!";
   const vendor = await db.vendor.create({ data: { name: "合成私訊工作室", slug: `private-browser-${suffix}`,
-    email: `vendor-${suffix}@example.test`, passwordHash: hashPassword(password) } });
+    email: `vendor-${suffix}@example.test` } });
   const user = await db.user.create({ data: { name: "合成講師", email: `teacher-${suffix}@example.test`,
     passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   const contexts = [];

@@ -17,7 +17,7 @@ afterEach(async () => {
 async function vendor(data: { betaFeatureGrants?: string[]; enabledFeatureModules?: string[] } = {}) {
   const suffix = randomUUID();
   const created = await db.vendor.create({
-    data: { name: "Beta gate", slug: `beta-gate-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only", ...data },
+    data: { name: "Beta gate", slug: `beta-gate-${suffix}`, email: `${suffix}@example.test`, ...data },
   });
   vendorIds.push(created.id);
   return created;

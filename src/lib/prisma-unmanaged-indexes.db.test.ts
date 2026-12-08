@@ -22,6 +22,10 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
     // Q-13: execution logs that still owe a delayed-step run (startPendingAutomationRuns).
     AutomationExecutionLog_delayed_steps_pending_idx:
       `CREATE INDEX "AutomationExecutionLog_delayed_steps_pending_idx" ON ${schema}."AutomationExecutionLog" USING btree ("completedAt") WHERE ("delayedStepsPendingSubjectId" IS NOT NULL)`,
+    // A7-02 (SEC-09): the per-mailbox cap on registration verification e-mails
+    // (verificationRecipientCapReached); only queued verification e-mails carry the hash.
+    EmailDelivery_platformRecipientHash_createdAt_idx:
+      `CREATE INDEX "EmailDelivery_platformRecipientHash_createdAt_idx" ON ${schema}."EmailDelivery" USING btree ("platformRecipientHash", "createdAt") WHERE ("platformRecipientHash" IS NOT NULL)`,
     ConsultationBooking_active_slot_key:
       `CREATE UNIQUE INDEX "ConsultationBooking_active_slot_key" ON ${schema}."ConsultationBooking" USING btree ("vendorId", "eventId", "startTime") WHERE (status = 'scheduled'::"ConsultationBookingStatus")`,
     FormSubmission_email_trgm_idx:

@@ -94,7 +94,6 @@ async function createVendor(label: string, options: { suspended?: boolean } = {}
       name: `Enrol ${label}`,
       slug: `enrol-${label}-${key}`,
       email: `enrol-${key}@example.test`,
-      passwordHash: "synthetic-only",
       ...(options.suspended ? { suspendedAt: new Date(), suspendedReason: "Synthetic suspension" } : {}),
     },
   });

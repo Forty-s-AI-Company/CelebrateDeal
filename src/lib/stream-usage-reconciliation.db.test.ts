@@ -18,7 +18,6 @@ async function createVendorWithUsage(suffix: string, watchSeconds: number) {
       name: `G7-12 Stream reconciliation ${suffix}`,
       slug: `g7-12-stream-${suffix}`,
       email: `g7-12-stream-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

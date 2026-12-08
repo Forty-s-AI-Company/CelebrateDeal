@@ -78,7 +78,7 @@ async function materializeClaimAndDispatch(customerKeyHash: string, materializeA
 beforeAll(async () => {
   vi.stubEnv("CSRF_SECRET", "synthetic-clock-skew-db-test-secret-over-32-bytes");
   const db = getDb(), suffix = randomUUID();
-  vendor = await db.vendor.create({ data: { name: "Synthetic clock skew owner", slug: `clock-skew-${suffix}`, email: `clock-skew-${suffix}@invalid.example`, passwordHash: "synthetic-login-disabled" }, select: { id: true } });
+  vendor = await db.vendor.create({ data: { name: "Synthetic clock skew owner", slug: `clock-skew-${suffix}`, email: `clock-skew-${suffix}@invalid.example` }, select: { id: true } });
   vendorIds.push(vendor.id);
   course = await db.product.create({ data: { vendorId: vendor.id, name: "合成課程", slug: `clock-skew-course-${suffix}`, priceCents: 1000, commerceDomain: "course", fulfillmentType: "course" }, select: { id: true } });
   const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "合成諮詢", slug: `clock-skew-project-${suffix}`, mode: "consulting", primaryFlow: "consultation", status: "published", publishedAt: new Date() } });

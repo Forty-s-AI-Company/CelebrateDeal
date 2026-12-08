@@ -3,6 +3,7 @@ import {
   EMAIL_DAILY_LIMIT_SKIPPED_CODE,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
+  REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
 import {
@@ -67,6 +68,11 @@ const REASONS: Readonly<Record<string, Reason>> = {
   },
   [EMAIL_PROVIDER_BOUNCED_PERMANENT_CODE]: error("這封信被退回：收件地址不存在或無法收信。之後不會再寄到這個地址。"),
   [EMAIL_PROVIDER_COMPLAINED_CODE]: error("收件者把這封信回報為垃圾信。之後不會再寄到這個地址。"),
+  // A7-02 (SEC-09): the platform-wide cap per mailbox, not this merchant's limit.
+  [REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE]: {
+    text: "平台防濫用保護，這封暫未寄出。報名仍然有效；對方稍後再送出一次同樣的報名就會寄出，或可在這裡按「補寄一次」。",
+    tone: "warning",
+  },
   [EMAIL_DAILY_LIMIT_SKIPPED_CODE]: {
     text: "因每日上限未寄出：今天的寄信量已達上限，這封提醒過了時間就沒有意義，所以不會補寄。",
     tone: "warning",

@@ -25,7 +25,7 @@ const fixtureHash = () => createHash("sha256").update(randomUUID()).digest("hex"
 
 async function tenantForm(label: string) {
   const suffix = `wp05-${label}-${randomUUID()}`;
-  const vendor = await db.vendor.create({ data: { name: "Synthetic Retry", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic Retry", slug: suffix, email: `${suffix}@example.test` } });
   createdVendorIds.push(vendor.id);
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic Retry", slug: suffix, headline: "Synthetic Retry", fields: [{ key: "name", label: "Name", type: "text", required: true }] } });
   return { vendorId: vendor.id, formId: form.id };

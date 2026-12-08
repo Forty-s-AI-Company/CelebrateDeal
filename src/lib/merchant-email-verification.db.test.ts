@@ -168,7 +168,7 @@ describe("other links the platform e-mailed also prove the mailbox (PostgreSQL)"
   async function createVendorWithOwner() {
     const owner = await createUser();
     const suffix = randomUUID();
-    const vendor = await getDb().vendor.create({ data: { name: "Synthetic vendor", slug: `verify-vendor-${suffix}`, email: owner.email, passwordHash: "synthetic-only" } });
+    const vendor = await getDb().vendor.create({ data: { name: "Synthetic vendor", slug: `verify-vendor-${suffix}`, email: owner.email } });
     created.vendorIds.push(vendor.id);
     await getDb().vendorMember.create({ data: { vendorId: vendor.id, userId: owner.id, role: "owner", status: "active" } });
     return { vendor, owner };

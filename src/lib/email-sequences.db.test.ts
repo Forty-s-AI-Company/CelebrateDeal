@@ -31,7 +31,7 @@ const now = new Date("2026-12-01T00:00:00.000Z");
 async function tenant() {
   const suffix = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `序列 ${suffix}`, slug: `seq-svc-${suffix}`, email: `svc-${suffix}@example.test`, passwordHash: "disposable", betaFeatureGrants: ["email_sequences"] },
+    data: { name: `序列 ${suffix}`, slug: `seq-svc-${suffix}`, email: `svc-${suffix}@example.test`, betaFeatureGrants: ["email_sequences"] },
   });
   createdVendorIds.push(vendor.id);
   const live = await db.live.create({

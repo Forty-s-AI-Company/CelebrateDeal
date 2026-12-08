@@ -14,7 +14,10 @@ const db = {
   teamMembership: { findMany: vi.fn() },
   teamMembershipRelationship: { findMany: vi.fn() },
   teamLeadAttribution: { upsert: vi.fn() },
-  emailDelivery: { create: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(async (): Promise<{ id: string } | null> => ({ id: "prior-verification" })) },
+  emailDelivery: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(async () => []), updateMany: vi.fn(), findFirst: vi.fn(async (): Promise<{ id: string } | null> => ({ id: "prior-verification" })) },
+  // The verification enqueue runs in a transaction under a per-mailbox advisory lock (A7-02).
+  $executeRaw: vi.fn(async () => 0),
+  $transaction: vi.fn(async (run: (tx: unknown) => unknown) => run(db)),
   funnelSubmission: { findFirst: vi.fn(async (): Promise<{ pageId: string } | null> => null) },
   emailSuppression: { findUnique: vi.fn() },
   automationRule: { findMany: vi.fn(async () => []) },
@@ -404,13 +407,64 @@ describe("team lead attribution", () => {
     expect(immediateEmail.schedule.mock.calls.flatMap(([ids]) => ids).filter(Boolean)).toEqual(["email_existing_verification"]);
   });
 
-  it("does not dispatch a suppressed verification email and keeps the 503 retry contract", async () => {
+  it("keeps the 503 retry contract for a verification result it does not know, and dispatches nothing", async () => {
     immediateEmail.ensureVerification.mockResolvedValueOnce({ status: "suppressed", deliveryId: "email_suppressed_verification" });
 
     const response = await POST(jsonRequest({ formId: "form-1", liveId: "live-a", payload: { name: "Lead", email: "lead@example.test" } }));
 
     expect(response.status).toBe(503);
     expect(immediateEmail.schedule.mock.calls.flatMap(([ids]) => ids).filter(Boolean)).toEqual([]);
+  });
+
+  it("answers a registration whose verification e-mail the per-mailbox cap held back like any other, and dispatches nothing (A7-02)", async () => {
+    immediateEmail.ensureVerification.mockResolvedValueOnce({ status: "recipient_limited", deliveryId: "email_held_back_verification" });
+
+    const response = await POST(jsonRequest({ formId: "form-1", liveId: "live-a", payload: { name: "Lead", email: "lead@example.test" } }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, verificationRequired: true });
+    expect(db.formSubmission.create).toHaveBeenCalledTimes(1);
+    expect(immediateEmail.schedule.mock.calls.flatMap(([ids]) => ids).filter(Boolean)).toEqual([]);
+  });
+
+  it.each([
+    ["JSON", (formId: string) => jsonRequest({ formId, liveId: "live-a", payload: { name: "Bot", email: "bot@example.test" }, __registration_note: "https://spam.example.test" })],
+    ["native", (formId: string) => new Request("https://app.example.test/api/form-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://app.example.test" },
+      body: new URLSearchParams({ formId, liveId: "live-a", name: "Bot", email: "bot@example.test", redirectTo: "/form/summer", __registration_note: "spam" }),
+    })],
+  ])("answers a filled honeypot (%s) as a success without writing, e-mailing or dispatching anything (A7-02)", async (kind, request) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const response = await POST(request("form-1"));
+
+    // Review m-3: one count line per hit, with ids and the time only.
+    const lines = info.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("registration_honeypot_hit_v1"));
+    expect(lines).toHaveLength(1);
+    expect(Object.keys(JSON.parse(lines[0]!)).sort()).toEqual(["at", "event", "formId", "vendorId"]);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ vendorId: "vendor-1", formId: "form-1" });
+    expect(lines[0]).not.toMatch(/bot@example\.test|spam|Bot/u);
+    info.mockRestore();
+
+    if (kind === "JSON") {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, verificationRequired: true });
+    } else {
+      expect(response.status).toBe(303);
+      expect(response.headers.get("location")).toBe("https://app.example.test/form/summer?submitted=verification_required");
+    }
+    expect(db.formSubmission.create).not.toHaveBeenCalled();
+    expect(db.formSubmission.findFirst).not.toHaveBeenCalled();
+    expect(db.blacklist.findFirst).not.toHaveBeenCalled();
+    expect(immediateEmail.ensureVerification).not.toHaveBeenCalled();
+    expect(db.teamLeadAttribution.upsert).not.toHaveBeenCalled();
+    expect(immediateEmail.schedule).not.toHaveBeenCalled();
+    expect(retryStorage.save).not.toHaveBeenCalled();
+  });
+
+  it("still validates a honeypot submission like any other: a bad email is a 400 (A7-02)", async () => {
+    const response = await POST(jsonRequest({ formId: "form-1", payload: { name: "Bot", email: "not-an-email" }, __registration_note: "x" }));
+    expect(response.status).toBe(400);
   });
 
   it("does not dispatch anything when enqueueing the verification email fails", async () => {

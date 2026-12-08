@@ -34,7 +34,7 @@ allowUnlinkedCourseLessons(db);
 
 async function vendorWithCourses(courseCount: number) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic chapter academy", slug: `chapters-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic chapter academy", slug: `chapters-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const courses = [];
   for (let index = 0; index < courseCount; index += 1) {

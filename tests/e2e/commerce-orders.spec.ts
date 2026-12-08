@@ -412,7 +412,6 @@ test.describe.serial("G7-04 商家訂單 UI", () => {
           slug: `g7-04-owner-${runId}`,
           email: `g7-04-owner-${runId}@celebratedeal.local`,
           supportEmail: `g7-49-support-${runId}@celebratedeal.local`,
-          passwordHash: "g7-04-synthetic-password-hash",
         },
       }),
       db.vendor.create({
@@ -421,7 +420,6 @@ test.describe.serial("G7-04 商家訂單 UI", () => {
           name: `G7-04 跨租戶商家 ${runId}`,
           slug: `g7-04-foreign-${runId}`,
           email: `g7-04-foreign-${runId}@celebratedeal.local`,
-          passwordHash: "g7-04-synthetic-password-hash",
         },
       }),
     ]);

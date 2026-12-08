@@ -57,7 +57,6 @@ async function createVendor() {
       name: "Stream Ready Sync Vendor",
       slug: unique("stream-ready"),
       email: `${unique("stream-ready")}@example.test`,
-      passwordHash: "test",
     },
   });
   createdVendorIds.push(vendor.id);

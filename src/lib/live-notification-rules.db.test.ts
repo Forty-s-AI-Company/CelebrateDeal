@@ -17,7 +17,6 @@ async function createVendor(label: string) {
       name: `${label} ${suffix}`,
       slug: `notification-rules-${label}-${suffix}`,
       email: `notification-rules-${label}-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

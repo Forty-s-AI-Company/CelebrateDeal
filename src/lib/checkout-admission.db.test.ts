@@ -26,7 +26,6 @@ describe("checkout admission disposable PostgreSQL invariants", () => {
         name: `Admission Vendor ${suffix}`,
         slug: `admission-vendor-${suffix}`,
         email: `admission-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);

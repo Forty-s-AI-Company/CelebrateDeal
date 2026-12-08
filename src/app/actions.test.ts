@@ -143,6 +143,7 @@ const mocks = vi.hoisted(() => ({
   teamMembershipFindMany: vi.fn(),
   teamMembershipRelationshipFindMany: vi.fn(),
   projectFindFirst: vi.fn(),
+  projectCount: vi.fn(),
   transaction: vi.fn(),
   refundSettlementMonthKey: vi.fn(),
   assertSettlementInputsUnchanged: vi.fn(),
@@ -351,7 +352,7 @@ vi.mock("@/lib/db", () => ({
       deleteMany: mocks.liveNotificationRuleDeleteMany,
     },
     emailDelivery: { updateMany: mocks.emailDeliveryUpdateMany },
-    salesProject: { findFirst: mocks.projectFindFirst },
+    salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
     product: { findMany: mocks.productFindMany },
     video: {
@@ -445,7 +446,7 @@ import { saveBrandSettingsAction, saveBrandSettingsActionState, type BrandSettin
 import { createVendorMemberAction, deactivateVendorMemberAction, resendVendorMemberInvitationAction, revokeVendorMemberInvitationAction } from "@/app/actions/vendor-member-actions";
 import { deleteInteractionRoleAction, deleteInteractionScriptAction, duplicateInteractionScriptAction, importSystemRolesAction, unbindInteractionScriptFromLiveAction, upsertBlacklistAction, upsertInteractionRoleAction, upsertInteractionRoleActionState, upsertInteractionScriptAction } from "@/app/actions/interaction-actions";
 import { loginAction, requestPasswordResetAction, confirmPasswordResetAction, regenerateRecoveryCodesAction, sendPasswordResetSmokeAction, updatePasswordAction, verifyMfaAction } from "@/app/actions/auth-security-actions";
-import { upsertFormAction, upsertTemplateAction, upsertVideoAction } from "@/app/actions/webinar-resource-actions";
+import { upsertTemplateAction, upsertVideoAction } from "@/app/actions/webinar-resource-actions";
 import { savePartnerPageAction } from "./actions/team-funnel-partner-actions";
 import { RefundProviderError } from "@/lib/payment-providers/types";
 import SecuritySettingsPage from "./(app)/settings/security/page";
@@ -541,15 +542,6 @@ function updatePasswordFormData({
   formData.set("currentPassword", currentPassword);
   formData.set("password", password);
   formData.set("confirmPassword", confirmPassword);
-  return formData;
-}
-
-function registrationFormData(fields: string) {
-  const formData = new FormData();
-  formData.set("name", "測試表單");
-  formData.set("slug", "test-form");
-  formData.set("headline", "測試標題");
-  formData.set("fields", fields);
   return formData;
 }
 
@@ -851,6 +843,7 @@ beforeEach(() => {
   mocks.liveFindFirst.mockResolvedValue(null);
   mocks.liveFindMany.mockResolvedValue([]);
   mocks.projectFindFirst.mockResolvedValue(null);
+  mocks.projectCount.mockResolvedValue(0);
   mocks.liveStudioDraftUpdateMany.mockResolvedValue({ count: 1 });
   mocks.liveStudioDraftFindFirst.mockResolvedValue({ id: "draft-1" });
   mocks.liveUpdate.mockResolvedValue({ id: "live-1" });
@@ -942,7 +935,7 @@ beforeEach(() => {
       update: mocks.interactionScriptUpdate,
     },
     auditLog: { create: mocks.auditLogCreate },
-    salesProject: { findFirst: mocks.projectFindFirst },
+    salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
     live: { create: mocks.liveCreate, findFirst: mocks.liveFindFirst, findMany: mocks.liveFindMany, update: mocks.liveUpdate, updateMany: mocks.liveUpdateMany },
     messageTemplate: { create: mocks.messageTemplateCreate, update: mocks.messageTemplateUpdate },
@@ -1275,51 +1268,6 @@ describe("savePartnerPageAction", () => {
       data: { headline: "更新後的主標題", subheadline: null, body: null, ctaLabel: "立即報名", ctaUrl: null },
     }));
     expect(mocks.userUpdate).not.toHaveBeenCalled();
-  });
-});
-
-describe("upsertFormAction", () => {
-  it("stores only a validated field definition and scopes edits to the current vendor", async () => {
-    mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
-    const formData = registrationFormData(JSON.stringify([
-      { key: "name", label: " 姓名 ", type: "text", required: true },
-      { key: "email", label: "Email", type: "email", required: true },
-    ]));
-    formData.set("id", "form-1");
-
-    await expect(upsertFormAction(formData)).rejects.toThrow("redirect:/forms");
-
-    expect(mocks.registrationFormUpdate).toHaveBeenCalledWith({
-      where: { id: "form-1", vendorId: "vendor-1" },
-      data: expect.objectContaining({
-        fields: [
-          { key: "name", label: "姓名", type: "text", required: true },
-          { key: "email", label: "Email", type: "email", required: true },
-        ],
-      }),
-    });
-    expect(mocks.registrationFormCreate).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["malformed JSON", "{not-json}"],
-    ["missing required email field", JSON.stringify([
-      { key: "name", label: "姓名", type: "text", required: true },
-    ])],
-    ["unsupported sensitive field type", JSON.stringify([
-      { key: "name", label: "姓名", type: "text", required: true },
-      { key: "email", label: "Email", type: "email", required: true },
-      { key: "password", label: "密碼", type: "password", required: false },
-    ])],
-  ])("rejects %s before any form persistence", async (_name, fields) => {
-    await expect(upsertFormAction(registrationFormData(fields))).rejects.toThrow(
-      "redirect:/forms/new?error=invalid_fields",
-    );
-
-    expect(mocks.assertServerActionSecurity).toHaveBeenCalledOnce();
-    expect(mocks.requireVendor).toHaveBeenCalledOnce();
-    expect(mocks.registrationFormCreate).not.toHaveBeenCalled();
-    expect(mocks.registrationFormUpdate).not.toHaveBeenCalled();
   });
 });
 

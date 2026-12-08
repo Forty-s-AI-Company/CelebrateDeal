@@ -70,7 +70,10 @@ model Vendor {
   name         String
   slug         String   @unique
   email        String   @unique
-  passwordHash String
+  /// SEC-08（A7-07）已停用：登入密碼只存在 `User.passwordHash`。此欄只剩固定的不可用值
+  /// （DEFAULT＋trigger `vendor_password_hash_retired`＋CHECK `Vendor_passwordHash_retired_check`），
+  /// `@ignore` 讓 Prisma Client 不產生此欄位，程式無法讀寫。只為部署過渡期的舊程式保留，之後另以 migration 刪除。
+  passwordHash String   @default("!retired:vendor-password-hash") @ignore
   logoUrl      String?
   primaryColor String   @default("#2563eb")
   ctaColor     String   @default("#f97316")
@@ -87,6 +90,11 @@ model Vendor {
   suspendedAt           DateTime?
   /// 凍結原因（平台內部紀錄，只在 /admin 顯示；商家暫停頁與公開頁都不顯示）；只在 suspendedAt 有值時存在（CHECK `Vendor_suspension_check`）。
   suspendedReason       String?
+  /// 成功指標（審查報告 11.3）：第一次有內容對外公開的時間（專案發布、可公開的漏斗頁發布、或不受未發布專案擋住的直播排程）。
+  /// 只在第一次寫入（`src/lib/vendor-activation-milestones.ts`，`firstPublishedAt IS NULL` 條件更新），取消發布不清除、之後不覆寫。
+  firstPublishedAt      DateTime?
+  /// 成功指標（審查報告 11.3）：上線任務清單（`loadOnboardingChecklist`）第一次全部完成的時間；只寫一次，之後退回未完成也不清除。
+  onboardingCompletedAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
@@ -1560,6 +1568,13 @@ model EmailDelivery {
   lastErrorCode            String?
   manualRetryCount         Int       @default(0)
   lastManualRetryAt        DateTime?
+  /// A7-02 (SEC-09): HMAC of the recipient mailbox, the same under every
+  /// vendor (createPlatformRecipientHash). Set only on registration
+  /// verification e-mails that were queued; the per-mailbox cap counts them
+  /// through the partial index "EmailDelivery_platformRecipientHash_createdAt_idx"
+  /// (WHERE "platformRecipientHash" IS NOT NULL), which lives in its migration
+  /// because Prisma 6 cannot express a partial index.
+  platformRecipientHash    String?
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 
@@ -4106,7 +4121,11 @@ model LiveInteractionResponse {
   liveId                           String
   runId                            String
   participantHash                  String
-  /// Server-verified registration identity for purchased-only draw entries.
+  /// Server-verified registration identity of a lucky-draw entry: every draw mode
+  /// stores it when the viewer holds a verified registration session (A7-06), and the
+  /// purchased-only mode requires it. One entry per registration per run. It is
+  /// referenced by a NoAction foreign key and shown in the customer's CRM history, so
+  /// deleting a registration (personal-data erasure) must first clear these entries.
   /// Never accept this from the browser request body.
   formSubmissionId                 String?
   eventType                        String

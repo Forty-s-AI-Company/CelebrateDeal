@@ -16,7 +16,7 @@ test.afterAll(async () => db.$disconnect());
 
 async function tenant(tag: string) {
   const vendor = await db.vendor.create({
-    data: { name: `封測商家 ${tag}`, slug: `beta-agreement-${tag}`, email: `beta-agreement-${tag}@celebratedeal.test`, passwordHash: hashPassword(password), tracking: { create: {} } },
+    data: { name: `封測商家 ${tag}`, slug: `beta-agreement-${tag}`, email: `beta-agreement-${tag}@celebratedeal.test`, tracking: { create: {} } },
   });
   const member = async (role: string) => db.user.create({
     data: {

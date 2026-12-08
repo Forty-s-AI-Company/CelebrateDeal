@@ -120,7 +120,6 @@ async function tenant(label: string, options: { grant?: boolean } = {}) {
       name: `付款延遲步驟 ${label}`,
       slug: `paid-steps-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: options.grant === false ? [] : [GRANT],
     },
   });

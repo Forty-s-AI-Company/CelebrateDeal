@@ -127,7 +127,7 @@ async function insert(tx: Tx, table: string, values: Record<string, Value>) {
 async function seedTenant(tag: string) {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Synthetic ${tag}`, slug: `all-targets-${suffix}`, email: `all-targets-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${tag}`, slug: `all-targets-${suffix}`, email: `all-targets-${suffix}@example.test` } });
   const user = await db.user.create({ data: { email: `all-targets-${suffix}@example.test`, name: "Synthetic", passwordHash: "synthetic-only" } });
   created.vendorIds.push(vendor.id);
   created.userIds.push(user.id);

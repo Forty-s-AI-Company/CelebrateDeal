@@ -8,7 +8,7 @@ const db = getDb();
 describe("unsupported-currency audit throttle on PostgreSQL (F-041)", () => {
   it("records one row per target and action per hour and leaves other targets alone", async () => {
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic audit shop", slug: `currency-audit-${suffix}`, email: `currency-audit-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic audit shop", slug: `currency-audit-${suffix}`, email: `currency-audit-${suffix}@example.test` } });
     const productId = `synthetic-product-${suffix}`;
     const otherProductId = `synthetic-other-${suffix}`;
     const refusal = (targetId: string) => ({ vendorId: vendor.id, targetType: "Product" as const, targetId, currency: "USD", surface: "checkout_product" as const });

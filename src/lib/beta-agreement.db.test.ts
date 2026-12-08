@@ -64,7 +64,7 @@ async function createUser(label: string) {
 
 async function createVendor(label: string) {
   const key = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Beta ${label}`, slug: `beta-${label.toLowerCase()}-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Beta ${label}`, slug: `beta-${label.toLowerCase()}-${key}`, email: `vendor-${key}@example.test` } });
   vendorIds.push(vendor.id);
   return vendor;
 }

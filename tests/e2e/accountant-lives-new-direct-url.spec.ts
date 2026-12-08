@@ -20,7 +20,6 @@ test("active accountant is denied live creation before related assets are expose
       name: `WP60 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

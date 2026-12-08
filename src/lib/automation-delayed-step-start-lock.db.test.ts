@@ -76,7 +76,6 @@ async function fixture(options: { grants?: string[]; trigger?: "form_registered"
       name: `鎖等待商家 ${suffix}`,
       slug: `automation-lock-gap-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: options.grants ?? [DELAYED_STEPS_GRANT],
     },
   });

@@ -102,7 +102,6 @@ async function tenant() {
       name: `LINE 權限商家 ${suffix}`,
       slug: `line-owner-only-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: ["automation_delayed_steps"],
     },
   });

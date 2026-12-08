@@ -24,7 +24,6 @@ async function createVendorWithLive(streamMinutesLimit: number) {
       name: `F-092 stream counter ${suffix}`,
       slug: `f092-stream-${suffix}`,
       email: `f092-stream-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

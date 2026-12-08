@@ -11,7 +11,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 
 test("admin cannot open another vendor form submissions through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
-  const createVendor = (kind: string) => db.vendor.create({ data: { name: `WP32 ${kind} ${suffix}`, slug: `wp32-${kind}-${suffix}`, email: `wp32-${kind}-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
+  const createVendor = (kind: string) => db.vendor.create({ data: { name: `WP32 ${kind} ${suffix}`, slug: `wp32-${kind}-${suffix}`, email: `wp32-${kind}-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
   const [ownerVendor, foreignVendor] = await Promise.all([createVendor("owner"), createVendor("foreign")]);
   const [user, ownForm, foreignForm] = await Promise.all([
     db.user.create({ data: { email: `wp32-admin-${suffix}@celebratedeal.test`, name: "WP32 Admin", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "admin", status: "active" } } } }),

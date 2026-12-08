@@ -122,7 +122,6 @@ import { publishSalesProjectAction, selectSalesProjectAction } from "./sales-wor
 import {
   archiveVideoAction,
   restoreVideoAction,
-  upsertFormAction,
   upsertTemplateAction,
   upsertVideoAction,
 } from "./webinar-resource-actions";
@@ -250,7 +249,6 @@ const videoForm = (id: string, extra: Record<string, string> = {}) => formData({
   id, title: "改名影片", videoUrl: "https://video.example.test/edited.m3u8", durationSec: "120", estimatedMinutes: "2", ...extra,
 });
 const formFields = JSON.stringify([{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }]);
-const resourceForm = (id: string) => formData({ id, name: "改名表單", slug: `edited-${randomUUID()}`, headline: "Register", fields: formFields, isActive: "on" });
 const builderForm = (fields: Record<string, string>) => formData({
   name: "合成表單", slug: `builder-${randomUUID()}`, headline: "Register", description: "Synthetic", submitLabel: "Submit", successMessage: "Saved", isActive: "on", fields: formFields, ...fields,
 });
@@ -433,11 +431,6 @@ const foreignRows: Row[] = [
     name: "video: restore tenant B's archived video",
     run: (f) => restoreVideoAction(formData({ id: f.b.c.archivedVideoId })),
     expected: "redirect:/videos?error=not_found",
-  },
-  {
-    name: "registration form (legacy editor): overwrite tenant B's form",
-    run: (f) => upsertFormAction(resourceForm(f.b.formId)),
-    expected: "prisma:P2025",
   },
   {
     name: "registration form (builder): overwrite tenant B's form with B's own version stamp",
@@ -628,11 +621,8 @@ const ownRows: Row[] = [
     },
   },
   {
-    name: "registration form: edit own form in both editors",
-    run: async (f) => {
-      expect(await outcome(() => upsertFormBuilderAction(idle, builderForm({ id: f.a.formId, expectedUpdatedAt: f.a.c.formUpdatedAt, heroImageAssetId: f.a.c.imageAssetId, promoVideoId: f.a.c.videoId })))).toBe("redirect:/forms");
-      return upsertFormAction(resourceForm(f.a.formId));
-    },
+    name: "registration form: edit own form in the builder",
+    run: (f) => upsertFormBuilderAction(idle, builderForm({ id: f.a.formId, expectedUpdatedAt: f.a.c.formUpdatedAt, heroImageAssetId: f.a.c.imageAssetId, promoVideoId: f.a.c.videoId, name: "改名表單" })),
     expected: "redirect:/forms",
     verify: async (f) => {
       expect((await db.registrationForm.findUniqueOrThrow({ where: { id: f.a.formId } })).name).toBe("改名表單");
@@ -820,7 +810,6 @@ describe("second-tenant matrix (content and settings): foreign identifiers are r
     const same = async (foreign: () => Promise<unknown>, absent: () => Promise<unknown>) => {
       expect(await outcome(foreign)).toBe(await outcome(absent));
     };
-    await same(() => upsertFormAction(resourceForm(f.b.formId)), () => upsertFormAction(resourceForm(missing)));
     await same(() => upsertVideoAction(videoForm(f.b.c.videoId)), () => upsertVideoAction(videoForm(missing)));
     await same(() => deleteInteractionRoleAction(formData({ id: f.b.c.roleId })), () => deleteInteractionRoleAction(formData({ id: missing })));
     await same(() => deleteInteractionScriptAction(formData({ id: f.b.c.scriptId })), () => deleteInteractionScriptAction(formData({ id: missing })));

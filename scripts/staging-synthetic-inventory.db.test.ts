@@ -9,8 +9,8 @@ describe("staging synthetic inventory", () => {
   it("lists vendors with allowed keys only and never prints e-mail, name or amounts", async () => {
     const suffix = randomUUID();
     const personalEmail = `owner+demo-${suffix}@example.test`;
-    const synthetic = await db.vendor.create({ data: { name: `Synthetic Inventory ${suffix}`, slug: `inv-a-${suffix}`, email: personalEmail, passwordHash: "synthetic-only" } });
-    const real = await db.vendor.create({ data: { name: `Beta Shop ${suffix}`, slug: `shop-${suffix}`, email: `beta-${suffix}@customer-mail.io`, passwordHash: "synthetic-only" } });
+    const synthetic = await db.vendor.create({ data: { name: `Synthetic Inventory ${suffix}`, slug: `inv-a-${suffix}`, email: personalEmail } });
+    const real = await db.vendor.create({ data: { name: `Beta Shop ${suffix}`, slug: `shop-${suffix}`, email: `beta-${suffix}@customer-mail.io` } });
     const marker = 987654321;
     await db.product.create({ data: { vendorId: synthetic.id, name: "Inventory product", slug: `p-${suffix}`, priceCents: marker } });
     await db.video.create({ data: { vendorId: synthetic.id, title: "Inventory video", videoUrl: "https://example.test/v", cloudflareStreamUid: `uid-${suffix}` } });

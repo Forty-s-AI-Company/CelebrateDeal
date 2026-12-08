@@ -60,7 +60,7 @@ const runRepair = () => db.$executeRawUnsafe(REPAIR);
 
 async function vendor(label: string) {
   const suffix = randomUUID();
-  const row = await db.vendor.create({ data: { name: `Synthetic ${label} academy`, slug: `q14-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const row = await db.vendor.create({ data: { name: `Synthetic ${label} academy`, slug: `q14-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(row.id);
   return row.id;
 }

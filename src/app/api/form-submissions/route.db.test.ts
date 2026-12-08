@@ -59,7 +59,6 @@ describe("form submission database invariants", () => {
         name: `Concurrent Form Vendor ${suffix}`,
         slug: `concurrent-form-vendor-${suffix}`,
         email: `concurrent-form-vendor-${suffix}@example.test`,
-        passwordHash: "test-only",
       },
     });
     createdVendorIds.push(vendor.id);
@@ -99,9 +98,25 @@ describe("form submission database invariants", () => {
   });
 });
 
+it("rejects a registration for a form of an unpublished project with 404 and accepts it once the project is published", async () => {
+  const suffix = `a704-gate-${Date.now()}`;
+  const db = getDb();
+  const vendor = await db.vendor.create({ data: { name: "Synthetic Gate", slug: suffix, email: `${suffix}@example.test` } });
+  createdVendorIds.push(vendor.id);
+  const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "Synthetic", slug: suffix, mode: "live_course", primaryFlow: "live", status: "draft" } });
+  const form = await db.registrationForm.create({ data: { vendorId: vendor.id, projectId: project.id, name: "Synthetic", slug: suffix, headline: "Synthetic", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
+
+  expect((await POST(submissionRequest(form.id, `${suffix}@example.test`))).status).toBe(404);
+  expect(await db.formSubmission.count({ where: { formId: form.id } })).toBe(0);
+
+  await db.salesProject.update({ where: { id: project.id }, data: { status: "published", publishedAt: new Date() } });
+  expect((await POST(submissionRequest(form.id, `${suffix}@example.test`))).status).toBe(200);
+  expect(await db.formSubmission.count({ where: { formId: form.id } })).toBe(1);
+});
+
 it("retains native fields after a queue 503 and resubmits without a duplicate registration", async () => {
   const suffix = `wp05-retry-${Date.now()}`;
-  const vendor = await getDb().vendor.create({ data: { name: "Synthetic Retry", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+  const vendor = await getDb().vendor.create({ data: { name: "Synthetic Retry", slug: suffix, email: `${suffix}@example.test` } });
   createdVendorIds.push(vendor.id);
   const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic Retry", slug: suffix, headline: "Synthetic Retry", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
   const rule = await getDb().automationRule.create({ data: { vendorId: vendor.id, name: "Synthetic registration tag", trigger: "form_registered", condition: { type: "always" }, actions: [{ type: "add_customer_tag", tag: "wp05-synthetic" }] } });
@@ -141,7 +156,7 @@ it("retains native fields after a queue 503 and resubmits without a duplicate re
 describe("UTM link parameters", () => {
   async function seedForm(label: string) {
     const suffix = `utm-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const vendor = await getDb().vendor.create({ data: { name: "Synthetic UTM", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+    const vendor = await getDb().vendor.create({ data: { name: "Synthetic UTM", slug: suffix, email: `${suffix}@example.test` } });
     createdVendorIds.push(vendor.id);
     const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic UTM", slug: suffix, headline: "Synthetic UTM", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
     return { suffix, form };
@@ -191,7 +206,7 @@ describe("UTM link parameters", () => {
 
 it("deletes retry drafts with their form's tenant", async () => {
   const suffix = `wp05-cascade-${Date.now()}`;
-  const vendor = await getDb().vendor.create({ data: { name: "Synthetic Cascade", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+  const vendor = await getDb().vendor.create({ data: { name: "Synthetic Cascade", slug: suffix, email: `${suffix}@example.test` } });
   const form = await getDb().registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic Cascade", slug: suffix, headline: "Synthetic Cascade", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
   const response = await POST(new Request("https://app.example.test/api/form-submissions", {
     method: "POST",
@@ -208,7 +223,7 @@ describe("form_registered automation on existing submissions", () => {
   async function funnelFixture(label: string) {
     const suffix = `wp05-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const db = getDb();
-    const vendor = await db.vendor.create({ data: { name: "Synthetic Funnel", slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-unused" } });
+    const vendor = await db.vendor.create({ data: { name: "Synthetic Funnel", slug: suffix, email: `${suffix}@example.test` } });
     createdVendorIds.push(vendor.id);
     const project = await db.salesProject.create({ data: { vendorId: vendor.id, name: "Synthetic", slug: suffix, mode: "live_course", primaryFlow: "live" } });
     const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Synthetic", slug: suffix, headline: "Synthetic", fields: [{ key: "name", label: "Name", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });

@@ -35,7 +35,7 @@ test("a merchant without a listed product creates one in the studio's drawer, it
   try {
     fixture = await createLiveStudioFixtureWithoutListedProducts(db);
     const otherId = randomUUID();
-    const otherVendor = await db.vendor.create({ data: { name: "合成他家商店", slug: `inline-product-other-${otherId}`, email: `${otherId}@example.test`, passwordHash: "synthetic-only" } });
+    const otherVendor = await db.vendor.create({ data: { name: "合成他家商店", slug: `inline-product-other-${otherId}`, email: `${otherId}@example.test` } });
     otherVendorId = otherVendor.id;
     const foreignProject = await db.salesProject.create({ data: { vendorId: otherVendor.id, name: "合成他家專案", slug: `other-${otherId}`, mode: "live_course", primaryFlow: "live", status: "draft" } });
     const slug = `inline-product-${fixture.id.slice(0, 8)}`;

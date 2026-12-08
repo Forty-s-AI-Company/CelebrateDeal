@@ -18,7 +18,6 @@ export async function createLiveStudioFixture(db: PrismaClient) {
     name: "合成原型食物工作室",
     slug: `live-studio-${id}`,
     email: `${id}@example.test`,
-    passwordHash: hashPassword(password),
   } });
   const user = await db.user.create({ data: {
     email: `owner-${id}@example.test`,

@@ -20,6 +20,7 @@ export default async function OnboardingPage() {
     trackingConfiguredFor(vendor.tracking),
     // While funnel_binding is closed no card can be bound, so the payment step does not apply (F-002).
     isCardBindingRequired(vendor),
+    vendor.onboardingCompletedAt instanceof Date,
   );
 
   // 「稍後再填」leaves the questionnaire unfinished; /welcome only opens while it is.
