@@ -59,8 +59,16 @@ Audit log：
 2. 匯出最近登入與 audit log。
 3. 在 DB 中人工停用或刪除該 user 的 `UserMfaFactor` 與 `UserRecoveryCode`。
 4. revoke 該 user 所有 active sessions。
-5. 要求使用者重新登入並完成 `/mfa/setup`。
-6. 在 `audit_logs` 手動補記或透過後續 admin tool 記錄 `mfa_admin_reset`。
+5. **必做：在第 3、4 步的同一個交易內**寫一筆 `AuditLog` 稽核，`action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <該 user 的 id>`、`actorId = <執行的 operator 帳號 id>`、`actorLabel = 'platform_admin'`，`after` 只放工單與核准編號（不放 Email、密碼、secret 或驗證碼）。範本：
+
+   ```sql
+   INSERT INTO "AuditLog" ("id", "actorId", "actorLabel", "action", "targetType", "targetId", "after")
+   VALUES ('manual_' || replace(gen_random_uuid()::text, '-', ''), '<OPERATOR_USER_ID>', 'platform_admin', 'mfa_admin_reset', 'User', '<USER_ID>',
+           jsonb_build_object('ticket', '<TICKET_REF>', 'approval', '<APPROVAL_REF>'));
+   ```
+
+   **不可省略**：「客服變更登入 Email」工具靠這筆稽核判斷「7 天內被移除過 MFA」並拒絕換信箱（A9-02）。沒寫的話，這個帳號移除 MFA 當天就能被換成別的信箱，等於少了一道防線。
+6. 要求使用者重新登入並完成 `/mfa/setup`。
 
 正式版建議：
 

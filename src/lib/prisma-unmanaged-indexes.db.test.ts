@@ -8,7 +8,8 @@ import { getDb } from "@/lib/db";
  * rebuilds one. These indexes carry business invariants (one active booking
  * per slot, one spotlight per live, one active credit per source order, one
  * active upline, one pending settlement adjustment, one open login email
- * change per user, one refund row per provider event of a payment, one payout
+ * change per user, one open support login email change per user (A9-02),
+ * one refund row per provider event of a payment, one payout
  * item per settlement) or keep buyer search and the consultation step's
  * verified-address lookup (Q-12), the owed delayed-step runs (Q-13) and the
  * watch pass's same-person check (A2-01) off full-table scans, so assert the
@@ -60,6 +61,8 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
       `CREATE UNIQUE INDEX "PayoutItem_vendorId_settlementId_key" ON ${schema}."PayoutItem" USING btree ("vendorId", "settlementId") WHERE ("settlementId" IS NOT NULL)`,
     PostPurchaseCredit_vendorId_sourceOrderId_active_key:
       `CREATE UNIQUE INDEX "PostPurchaseCredit_vendorId_sourceOrderId_active_key" ON ${schema}."PostPurchaseCredit" USING btree ("vendorId", "sourceOrderId") WHERE ("releasedAt" IS NULL)`,
+    SupportLoginEmailChangeRequest_one_open_per_user:
+      `CREATE UNIQUE INDEX "SupportLoginEmailChangeRequest_one_open_per_user" ON ${schema}."SupportLoginEmailChangeRequest" USING btree ("userId") WHERE (("approvedAt" IS NULL) AND ("cancelledAt" IS NULL))`,
     TeamMembershipRelationship_one_active_upline:
       `CREATE UNIQUE INDEX "TeamMembershipRelationship_one_active_upline" ON ${schema}."TeamMembershipRelationship" USING btree ("downlineMembershipId") WHERE ("endedAt" IS NULL)`,
     UserEmailChangeRequest_one_open_per_user:

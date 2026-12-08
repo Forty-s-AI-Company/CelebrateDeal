@@ -184,7 +184,7 @@
 
 - **誰做**：owner 授權；operator 執行資料庫刪除；每位平台管理員本人重新登記。
 - **在哪裡**：Production 資料庫（一次性受控 SQL）；部署網址的 `/mfa/setup`（用 Vercel 授權過的網址）。
-- **為什麼**：換根金鑰後，舊 MFA secret 無法解密，管理員無法通過 `/mfa/verify`。目前沒有「管理員重設他人 MFA」的功能（`startMfaEnrollment` 遇到既有 factor 回 `mfa_exists`），所以要由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor` 與 `UserRecoveryCode` 列，再由本人到 `/mfa/setup` 重新註冊並保存新的復原碼（`admin-mfa-recovery-sop.md`、§7 第 6 點）。
+- **為什麼**：換根金鑰後，舊 MFA secret 無法解密，管理員無法通過 `/mfa/verify`。目前沒有「管理員重設他人 MFA」的功能（`startMfaEnrollment` 遇到既有 factor 回 `mfa_exists`），所以要由 operator 在 owner 授權下刪除該使用者的 `UserMfaFactor` 與 `UserRecoveryCode` 列，再由本人到 `/mfa/setup` 重新註冊並保存新的復原碼（`admin-mfa-recovery-sop.md`、§7 第 6 點）。**必做**：刪除時在同一個交易內為每個帳號寫一筆 `action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <userId>` 的 `AuditLog`（範本見 `admin-mfa-recovery-sop.md` §5 第 5 步）；「客服變更登入 Email」工具靠它對剛移除 MFA 的帳號套用 7 天冷卻。
 - **前置**：S0 G-0.5 的 `platform_admin` 清單；Production 是否已有可登入的平台管理員帳號（`prisma/seed.ts` 在遠端被守門擋住，首位管理員需 bootstrap 流程）——**待 owner 說明 Production 現有管理員帳號與初始密碼處理方式**。O-3 的「換掉 bootstrap 密碼」在 Production 也要做。
 - **驗收證據**：每位管理員通過 `/mfa/verify` 並能進入 `/admin/finance`；`AuditLog` 有 MFA 登記紀錄；復原碼已由本人保存（不貼到任何地方）。
 - **回滾**：被刪除的 MFA 資料無法還原（也不需要還原）；若本人無法登記，走 recovery SOP，由 operator 再次在 owner 授權下清除該使用者的 factor。
