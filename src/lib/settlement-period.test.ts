@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import { nextSettlementMonthKey, splitNetPayable } from "@/lib/settlement-period";
+import {
+  nextSettlementMonthKey,
+  SettlementInputsChangedError,
+  settlementLockErrorCode,
+  SettlementOversoldRefundPendingError,
+  splitNetPayable,
+} from "@/lib/settlement-period";
+
+describe("settlementLockErrorCode (F-039, A9-01)", () => {
+  it("maps only the two lock refusals to their settlements page codes", () => {
+    expect(settlementLockErrorCode(new SettlementInputsChangedError())).toBe("stale_settlement");
+    expect(settlementLockErrorCode(new SettlementOversoldRefundPendingError())).toBe("oversold_refund_pending");
+    expect(settlementLockErrorCode(new Error("oversold_refund_pending"))).toBeNull();
+    expect(settlementLockErrorCode("stale_settlement")).toBeNull();
+  });
+});
 
 describe("splitNetPayable (F-039, review m-1)", () => {
   it.each([

@@ -438,40 +438,72 @@ describe("A7 PR ③ review: fees, provider-side refunds, partial refunds (Postgr
   it("M-2: a work item closed as refunded at the provider shows as refunded to the buyer and the merchant; closing as other does not", async () => {
     const atProvider = await createOrder(tenantA.vendor.id, "oversold");
     const asOther = await createOrder(tenantA.vendor.id, "oversold");
+    // Closed as refunded at the provider before A9-01, when the close booked nothing.
+    const legacy = await createOrder(tenantA.vendor.id, "oversold");
     expect(await closeManualReconciliationEvent({ webhookEventId: atProvider.workItem!.id, actorId: adminId, reason: "refunded_at_provider", note: "PayUni 後台退款 合成" }))
-      .toMatchObject({ status: "closed" });
+      .toMatchObject({ status: "closed", providerRefund: { refundAmountCents: AMOUNT_CENTS } });
     expect(await closeManualReconciliationEvent({ webhookEventId: asOther.workItem!.id, actorId: adminId, reason: "other", note: "合成其他原因" }))
       .toMatchObject({ status: "closed" });
-    // The payment stays paid locally; only the work item is closed.
-    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: atProvider.payment.id }, select: { status: true } })).toEqual({ status: "paid" });
+    await getDb().webhookEvent.update({
+      where: { id: legacy.workItem!.id },
+      data: { status: MANUAL_RECONCILIATION_RESOLVED_STATUS, processedAt: new Date(), errorMessage: "Closed manually by platform finance (refunded_at_provider)" },
+    });
+    // A9-01: the provider-side refund is booked, so the payment is refunded locally; "other" books nothing.
+    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: atProvider.payment.id }, select: { status: true, refundedAmountCents: true } }))
+      .toEqual({ status: "refunded", refundedAmountCents: AMOUNT_CENTS });
+    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: asOther.payment.id }, select: { status: true } })).toEqual({ status: "paid" });
+    expect(await getDb().paymentTransaction.findUniqueOrThrow({ where: { id: legacy.payment.id }, select: { status: true } })).toEqual({ status: "paid" });
 
-    const cookies = await Promise.all([atProvider, asOther].map((entry) => issueBuyerSupportGrant(getDb(), { request: new Request("https://buyer.example.test/"), vendorId: tenantA.vendor.id, orderId: entry.order.id })));
+    const cookies = await Promise.all([atProvider, asOther, legacy].map((entry) => issueBuyerSupportGrant(getDb(), { request: new Request("https://buyer.example.test/"), vendorId: tenantA.vendor.id, orderId: entry.order.id })));
     state.buyerCookies = cookies.map((cookie) => ({ name: cookie.name, value: cookie.value }));
     const buyer = renderToStaticMarkup(await PaymentResultPage({}));
-    expect(buyer.match(/已退款（商品售完）/gu)).toHaveLength(1);
+    expect(buyer.match(/已退款（商品售完）/gu)).toHaveLength(2);
     expect(buyer.match(/已收款・商品已售完/gu)).toHaveLength(1);
+    expect(buyer).toMatch(/退款金額<\/dt><dd[^>]*>NT\$100<\/dd>/u);
     expect(buyer).toMatch(/退款金額<\/dt><dd[^>]*>已由金流退款<\/dd>/u);
-    const [atProviderGrant] = (await resolveBuyerSupportGrants(getDb(), { getAll: () => state.buyerCookies })).filter((grant) => grant.orderId === atProvider.order.id);
-    const buyerOrder = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: atProviderGrant.id }) }));
+    const grants = await resolveBuyerSupportGrants(getDb(), { getAll: () => state.buyerCookies });
+    const grantOf = (orderId: string) => grants.find((grant) => grant.orderId === orderId)!.id;
+    const buyerOrder = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: grantOf(atProvider.order.id) }) }));
     expect(buyerOrder).toContain("已退款（商品售完）");
-    expect(buyerOrder).toContain("已由金流退款");
+    expect(buyerOrder).toContain("NT$100");
+    const legacyBuyerOrder = renderToStaticMarkup(await BuyerOrderDetailPage({ params: Promise.resolve({ grantId: grantOf(legacy.order.id) }) }));
+    expect(legacyBuyerOrder).toContain("已退款（商品售完）");
+    expect(legacyBuyerOrder).toContain("已由金流退款");
 
     await signIn(tenantA.owner.id, tenantA.vendor.id);
     const list = renderToStaticMarkup(await OrdersPage({}));
     expect(list).toMatch(new RegExp(`${atProvider.order.orderNumber}[\\s\\S]*?超賣已退款`, "u"));
+    expect(list).toMatch(new RegExp(`${legacy.order.orderNumber}[\\s\\S]*?超賣已退款`, "u"));
     expect(list).toMatch(new RegExp(`${asOther.order.orderNumber}[\\s\\S]*?超賣待處理`, "u"));
     const filtered = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) }));
     expect(filtered).not.toContain(`href="/orders/${atProvider.order.id}"`);
+    expect(filtered).not.toContain(`href="/orders/${legacy.order.id}"`);
     expect(filtered).toContain(`href="/orders/${asOther.order.id}"`);
     const detail = renderToStaticMarkup(await OrderDetailPage({ params: Promise.resolve({ id: atProvider.order.id }), searchParams: Promise.resolve({}) }));
     expect(detail).toContain("超賣已退款");
-    expect(detail).toMatch(/累計退款<\/p><p[^>]*>已由金流退款<\/p>/u);
+    expect(detail).toMatch(/累計退款<\/p><p[^>]*>NT\$100<\/p>/u);
+    const legacyDetail = renderToStaticMarkup(await OrderDetailPage({ params: Promise.resolve({ id: legacy.order.id }), searchParams: Promise.resolve({}) }));
+    expect(legacyDetail).toContain("超賣已退款");
+    expect(legacyDetail).toMatch(/累計退款<\/p><p[^>]*>已由金流退款<\/p>/u);
 
-    // Two-tenant negative: vendor B sees neither order, closed or not.
+    // Two-tenant negative: vendor B sees none of the orders, closed or not.
     await signIn(tenantB.owner.id, tenantB.vendor.id);
     const listB = renderToStaticMarkup(await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) }));
     expect(listB).not.toContain(atProvider.order.orderNumber);
     expect(listB).not.toContain(asOther.order.orderNumber);
+    expect(listB).not.toContain(legacy.order.orderNumber);
+  });
+
+  it("A9-01: the work item page says a provider-side close books the refund, and confirms it after closing", async () => {
+    const oversold = await createOrder(tenantA.vendor.id, "oversold");
+    await signIn(adminId, null);
+    const open = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({}) }));
+    expect(open).toContain('data-testid="close-books-provider-refund"');
+    expect(open).not.toContain("結案不會在本系統建立退款紀錄");
+    const booked = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({ close: "refund_booked" }) }));
+    expect(booked).toContain("並在本系統記下這筆金流後台退款");
+    const refused = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: oversold.workItem!.id }), searchParams: Promise.resolve({ closeError: "refund_in_progress" }) }));
+    expect(refused).toContain("還有一筆平台退款在等金流結果");
   });
 
   it("a partial refund keeps the order 待退款 for the buyer and the merchant with the partial amount, and the work item open", async () => {

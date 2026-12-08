@@ -14,6 +14,13 @@ import {
   REFUND_COMPLETION_RECONCILIATION_REASON,
   withoutManualReconciliationHold,
 } from "@/lib/payment-webhook-manual-reconciliation";
+import {
+  bookOversoldProviderRefund,
+  type OversoldProviderPostRefund,
+  type OversoldProviderRefundBooking,
+  oversoldPaymentHasPendingRefund,
+} from "@/lib/oversold-provider-refund";
+import { applyPostRefundAfterCommit } from "@/lib/payment-post-refund";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
 /**
@@ -28,8 +35,11 @@ import { isTransientTransactionConflict, runSerializable } from "@/lib/serializa
  * job finishes the unpaid checkout exactly as it would have without the hold
  * (reservation released, payment and order expired, upgrade credit returned),
  * when the reservation's own expiry has passed (A8 review M-1). Closing never
- * changes an amount, the payment status, refund records, the order or
- * commissions, and never calls a payment provider.
+ * calls a payment provider. It never changes an amount, the payment status,
+ * refund records, the order or commissions, with one exception (A9-01):
+ * closing an oversold refund work item as `refunded_at_provider` books that
+ * provider-side full refund (oversold-provider-refund.ts), so the merchant's
+ * settlement matches a platform refund of the same payment.
  */
 export const MANUAL_RECONCILIATION_CLOSE_REASONS = {
   provider_not_collected: "已向金流確認沒有收款（或授權已取消）",
@@ -67,8 +77,19 @@ export function validateManualReconciliationCloseInput(input: { reason: unknown;
 export type ManualReconciliationHoldOutcome = "removed" | "kept" | "none";
 
 export type ManualReconciliationCloseResult =
-  | { status: "closed"; webhookEventId: string; transactionId: string | null; hold: ManualReconciliationHoldOutcome }
-  | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" };
+  | {
+    status: "closed";
+    webhookEventId: string;
+    transactionId: string | null;
+    hold: ManualReconciliationHoldOutcome;
+    /** A9-01: present only when closing booked the provider-side refund of an oversold payment. */
+    providerRefund?: OversoldProviderRefundBooking;
+  }
+  /**
+   * A9-01: an oversold payment closed as refunded at the provider still has a
+   * platform refund waiting for PayUni; nothing was written.
+   */
+  | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" | "refund_in_progress" };
 
 /**
  * A7 (R-08): an oversold payment was verified as collected, so "nothing was
@@ -163,6 +184,101 @@ async function findReconciledTransaction(tx: Prisma.TransactionClient, event: { 
   return holders.length === 1 ? holders[0]! : null;
 }
 
+/**
+ * Removes the hold a pending payment carries for manual reconciliation, unless
+ * another open reconciliation for the same payment still needs it.
+ */
+async function releaseHoldUnlessStillNeeded(
+  tx: Prisma.TransactionClient,
+  input: {
+    eventId: string;
+    transaction: { id: string; vendorId: string; metadata: Prisma.JsonValue };
+    hold: Record<string, unknown>;
+  },
+): Promise<ManualReconciliationHoldOutcome> {
+  const { eventId, transaction, hold } = input;
+  const holdEventIds = [boundedId(hold.webhookEventId), boundedId(hold.lastWebhookEventId)]
+    .filter((id): id is string => id !== null && id !== eventId);
+  const otherOpen = await tx.webhookEvent.count({
+    where: {
+      id: { not: eventId },
+      vendorId: transaction.vendorId,
+      status: MANUAL_RECONCILIATION_STATUS,
+      OR: [
+        { payload: { path: ["reconciliation", "matchedTransaction"], equals: transaction.id } },
+        ...(holdEventIds.length > 0 ? [{ id: { in: holdEventIds } }] : []),
+      ],
+    },
+  });
+  if (otherOpen > 0) return "kept";
+  const released = await tx.paymentTransaction.updateMany({
+    where: { id: transaction.id, vendorId: transaction.vendorId, status: "pending" },
+    data: { metadata: withoutManualReconciliationHold(jsonObject(transaction.metadata)) as Prisma.InputJsonObject },
+  });
+  if (released.count !== 1) throw new ManualReconciliationCloseConflictError();
+  return "removed";
+}
+
+/**
+ * A9-01: the payment whose provider-side full refund this close books: only
+ * for an oversold refund work item closed as `refunded_at_provider`, and only
+ * the payment already bound to the event's vendor.
+ */
+function providerRefundTarget(
+  event: { eventId: string; payload: Prisma.JsonValue },
+  transaction: { id: string; vendorId: string } | null,
+  reason: ManualReconciliationCloseReason,
+) {
+  if (!transaction || reason !== "refunded_at_provider" || !isOversoldReconciliationEvent(event)) return null;
+  return { vendorId: transaction.vendorId, paymentTransactionId: transaction.id };
+}
+
+/** A9-01: books the provider-side refund of the close's target payment, if it has one. */
+async function bookProviderRefundForClose(
+  tx: Prisma.TransactionClient,
+  target: { vendorId: string; paymentTransactionId: string } | null,
+  now: Date,
+): Promise<{ providerRefund: OversoldProviderRefundBooking | undefined; postRefund: OversoldProviderPostRefund | null }> {
+  if (!target) return { providerRefund: undefined, postRefund: null };
+  const booked = await bookOversoldProviderRefund(tx, { ...target, now });
+  // The caller ruled this out in the same Serializable transaction.
+  if (booked.status === "refund_in_progress") throw new ManualReconciliationCloseConflictError();
+  return booked.status === "booked"
+    ? { providerRefund: booked.booking, postRefund: booked.postRefund }
+    : { providerRefund: undefined, postRefund: null };
+}
+
+/** The before/after audit snapshots of one close (no payload, no buyer data). */
+function closeAuditSnapshots(input: {
+  event: { status: string; provider: string };
+  input: { reason: ManualReconciliationCloseReason; note: string | null };
+  transaction: { id: string; status: string } | null;
+  held: boolean;
+  reservationBefore: { status: string } | null;
+  holdOutcome: ManualReconciliationHoldOutcome;
+  providerRefund: OversoldProviderRefundBooking | undefined;
+}) {
+  const { event, transaction, providerRefund } = input;
+  return {
+    before: auditSnapshot({
+      eventStatus: event.status,
+      provider: event.provider,
+      transactionId: transaction?.id ?? null,
+      transactionStatus: transaction?.status ?? null,
+      held: input.held,
+      reservationStatus: input.reservationBefore?.status ?? null,
+    }),
+    after: auditSnapshot({
+      eventStatus: MANUAL_RECONCILIATION_RESOLVED_STATUS,
+      closeReason: input.input.reason,
+      closeNote: input.input.note,
+      transactionStatus: providerRefund ? "refunded" : transaction?.status ?? null,
+      hold: input.holdOutcome,
+      ...(providerRefund ? { providerRefund } : {}),
+    }),
+  };
+}
+
 export async function closeManualReconciliationEvent(input: {
   webhookEventId: string;
   actorId: string;
@@ -171,21 +287,29 @@ export async function closeManualReconciliationEvent(input: {
   now?: Date;
 }): Promise<ManualReconciliationCloseResult> {
   const meta = await requestAuditMeta();
-  return runSerializable(getDb(), async (tx): Promise<ManualReconciliationCloseResult> => {
+  const db = getDb();
+  type Outcome = { result: ManualReconciliationCloseResult; postRefund: OversoldProviderPostRefund | null };
+  const unchanged = (result: ManualReconciliationCloseResult): Outcome => ({ result, postRefund: null });
+  const outcome = await runSerializable(db, async (tx): Promise<Outcome> => {
     const now = input.now ?? new Date();
     const event = await tx.webhookEvent.findUnique({
       where: { id: input.webhookEventId },
       select: { id: true, vendorId: true, provider: true, eventId: true, status: true, payload: true },
     });
-    if (!event) return { status: "not_found" };
+    if (!event) return unchanged({ status: "not_found" });
     // Idempotent: a second close reports the earlier result and writes nothing.
-    if (event.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) return { status: "already_closed" };
-    if (event.status !== MANUAL_RECONCILIATION_STATUS) return { status: "not_pending" };
+    if (event.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) return unchanged({ status: "already_closed" });
+    if (event.status !== MANUAL_RECONCILIATION_STATUS) return unchanged({ status: "not_pending" });
     if (!allowedManualReconciliationCloseReasons(event).includes(input.reason)) {
-      return { status: "reason_not_allowed" };
+      return unchanged({ status: "reason_not_allowed" });
     }
 
     const transaction = await findReconciledTransaction(tx, event);
+    // A9-01: "refunded at the provider" on an oversold work item books that refund.
+    const providerRefundPayment = providerRefundTarget(event, transaction, input.reason);
+    if (providerRefundPayment && await oversoldPaymentHasPendingRefund(tx, providerRefundPayment)) {
+      return unchanged({ status: "refund_in_progress" });
+    }
     const hold = transaction ? manualReconciliationHold(transaction.metadata) : null;
     const reservationBefore = transaction
       ? await tx.inventoryReservation.findUnique({ where: { paymentTransactionId: transaction.id }, select: { vendorId: true, status: true } })
@@ -199,33 +323,11 @@ export async function closeManualReconciliationEvent(input: {
     );
     if (closed.count !== 1) throw new ManualReconciliationCloseConflictError();
 
-    let holdOutcome: ManualReconciliationHoldOutcome = "none";
-    if (transaction && hold && transaction.status === "pending") {
-      // Another open reconciliation for the same payment still needs the hold.
-      const holdEventIds = [boundedId(hold.webhookEventId), boundedId(hold.lastWebhookEventId)]
-        .filter((id): id is string => id !== null && id !== event.id);
-      const otherOpen = await tx.webhookEvent.count({
-        where: {
-          id: { not: event.id },
-          vendorId: transaction.vendorId,
-          status: MANUAL_RECONCILIATION_STATUS,
-          OR: [
-            { payload: { path: ["reconciliation", "matchedTransaction"], equals: transaction.id } },
-            ...(holdEventIds.length > 0 ? [{ id: { in: holdEventIds } }] : []),
-          ],
-        },
-      });
-      if (otherOpen === 0) {
-        const released = await tx.paymentTransaction.updateMany({
-          where: { id: transaction.id, vendorId: transaction.vendorId, status: "pending" },
-          data: { metadata: withoutManualReconciliationHold(jsonObject(transaction.metadata)) as Prisma.InputJsonObject },
-        });
-        if (released.count !== 1) throw new ManualReconciliationCloseConflictError();
-        holdOutcome = "removed";
-      } else {
-        holdOutcome = "kept";
-      }
-    }
+    const holdOutcome = transaction && hold && transaction.status === "pending"
+      ? await releaseHoldUnlessStillNeeded(tx, { eventId: event.id, transaction, hold })
+      : "none";
+
+    const { providerRefund, postRefund } = await bookProviderRefundForClose(tx, providerRefundPayment, now);
 
     await tx.auditLog.create({
       data: {
@@ -235,26 +337,24 @@ export async function closeManualReconciliationEvent(input: {
         action: MANUAL_RECONCILIATION_CLOSE_AUDIT_ACTION,
         targetType: "WebhookEvent",
         targetId: event.id,
-        before: auditSnapshot({
-          eventStatus: event.status,
-          provider: event.provider,
-          transactionId: transaction?.id ?? null,
-          transactionStatus: transaction?.status ?? null,
-          held: Boolean(hold),
-          reservationStatus: reservationBefore?.status ?? null,
-        }),
-        after: auditSnapshot({
-          eventStatus: MANUAL_RECONCILIATION_RESOLVED_STATUS,
-          closeReason: input.reason,
-          closeNote: input.note,
-          transactionStatus: transaction?.status ?? null,
-          hold: holdOutcome,
-        }),
+        ...closeAuditSnapshots({ event, input, transaction, held: Boolean(hold), reservationBefore, holdOutcome, providerRefund }),
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
     });
 
-    return { status: "closed", webhookEventId: event.id, transactionId: transaction?.id ?? null, hold: holdOutcome };
+    return {
+      result: {
+        status: "closed",
+        webhookEventId: event.id,
+        transactionId: transaction?.id ?? null,
+        hold: holdOutcome,
+        ...(providerRefund ? { providerRefund } : {}),
+      },
+      postRefund,
+    };
   }, { attempts: 5, retryOn: isTransientTransactionConflict });
+  // The same after-commit half as every other refund path (F-045); it never throws.
+  if (outcome.postRefund) await applyPostRefundAfterCommit(db, outcome.postRefund);
+  return outcome.result;
 }

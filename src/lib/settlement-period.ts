@@ -1,7 +1,11 @@
 import type { Prisma, Settlement } from "@prisma/client";
 
-import { SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
+import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import {
+  OVERSOLD_RECONCILIATION_EVENT_PREFIX,
+  openOversoldReconciliationWhere,
+} from "@/lib/payment-webhook-manual-reconciliation";
 
 /**
  * F-039 / B03-03 (owner decision D-32): which settlement month a refund
@@ -20,6 +24,7 @@ import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 type SettlementPeriodDb = Pick<Prisma.TransactionClient, "settlement">;
 type CarryForwardDb = Pick<Prisma.TransactionClient, "settlement" | "settlementAdjustmentLedgerEntry">;
 type LockInputsDb = Pick<Prisma.TransactionClient, "refundRecord" | "settlementAdjustmentLedgerEntry">;
+type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction">;
 
 export const NEGATIVE_BALANCE_CARRY_FORWARD = "negative_balance_carry_forward";
 
@@ -177,4 +182,69 @@ export async function assertSettlementInputsUnchanged(
     || carriedInCents !== ledgerCentsToNumber(settlement.carriedInCents)) {
     throw new SettlementInputsChangedError();
   }
+}
+
+export class SettlementOversoldRefundPendingError extends Error {
+  readonly code = "oversold_refund_pending" as const;
+
+  constructor() {
+    super("oversold_refund_pending");
+    this.name = "SettlementOversoldRefundPendingError";
+  }
+}
+
+/** Bounded read: a vendor never has anywhere near this many open oversold work items. */
+const OPEN_OVERSOLD_LOCK_SCAN_LIMIT = 500;
+
+/**
+ * A9-01: how many of the vendor's open oversold refund work items (A7 and
+ * A8-04, `manual:oversold:<payment id>`) can affect this settlement month.
+ * Each such payment is counted as merchant revenue (and its fees as merchant
+ * cost) in the month it was collected, and its refund, which returns the
+ * amount and both fees, is not booked yet. Locking now would pay the merchant
+ * for an order that never happened and leave the refund to claw it back from
+ * a later month.
+ *
+ * Conservative on purpose: every open work item blocks unless its payment, read
+ * for this vendor, was collected after this month ended (only those can
+ * neither be in this month's revenue nor have their refund booked into it).
+ * A work item from an earlier, possibly already locked month also blocks,
+ * because its refund will be booked into the first unlocked month.
+ */
+export async function openOversoldRefundsBlockingLock(
+  tx: Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction">,
+  settlement: Pick<Settlement, "vendorId" | "monthKey">,
+) {
+  const open = await tx.webhookEvent.findMany({
+    where: { vendorId: settlement.vendorId, ...openOversoldReconciliationWhere() },
+    select: { eventId: true },
+    orderBy: { createdAt: "asc" },
+    take: OPEN_OVERSOLD_LOCK_SCAN_LIMIT,
+  });
+  if (open.length === 0) return 0;
+  const paymentIds = open.map((event) => event.eventId.slice(OVERSOLD_RECONCILIATION_EVENT_PREFIX.length));
+  const collectedLater = await tx.paymentTransaction.count({
+    where: { vendorId: settlement.vendorId, id: { in: paymentIds }, occurredAt: { gte: monthRange(settlement.monthKey).end } },
+  });
+  return paymentIds.length - collectedLater;
+}
+
+/**
+ * Every check a settlement must pass inside its Serializable lock
+ * transaction: unchanged refunds and carries (F-039), and no unfinished
+ * oversold refund that this month would pay out (A9-01).
+ */
+export async function assertSettlementLockable(
+  tx: LockGuardDb,
+  settlement: Parameters<typeof assertSettlementInputsUnchanged>[1],
+) {
+  await assertSettlementInputsUnchanged(tx, settlement);
+  if (await openOversoldRefundsBlockingLock(tx, settlement) > 0) throw new SettlementOversoldRefundPendingError();
+}
+
+/** The settlements page error code of a refused lock, or null for any other error. */
+export function settlementLockErrorCode(error: unknown) {
+  if (error instanceof SettlementInputsChangedError) return "stale_settlement" as const;
+  if (error instanceof SettlementOversoldRefundPendingError) return "oversold_refund_pending" as const;
+  return null;
 }

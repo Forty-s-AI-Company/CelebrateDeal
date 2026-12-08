@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
+import { OversoldProviderRefundConflictError } from "@/lib/oversold-provider-refund";
 import {
   closeManualReconciliationEvent,
   ManualReconciliationCloseConflictError,
@@ -52,7 +53,9 @@ export async function closeManualReconciliationAction(formData: FormData) {
   } catch (error) {
     // A concurrent callback or close won the race and the retries ran out:
     // nothing was written; the operator reloads and tries again.
-    if (error instanceof ManualReconciliationCloseConflictError || isTransientTransactionConflict(error)) {
+    if (error instanceof ManualReconciliationCloseConflictError
+      || error instanceof OversoldProviderRefundConflictError
+      || isTransientTransactionConflict(error)) {
       redirect(`${detailPath}?closeError=conflict`);
     }
     throw error;
@@ -65,9 +68,19 @@ export async function closeManualReconciliationAction(formData: FormData) {
   if (result.status === "reason_not_allowed") {
     redirect(`${detailPath}?closeError=reason_not_allowed`);
   }
+  // A9-01: a platform refund of this oversold payment is still waiting for PayUni; nothing was written.
+  if (result.status === "refund_in_progress") {
+    redirect(`${detailPath}?closeError=refund_in_progress`);
+  }
 
   revalidatePath(WEBHOOKS_PATH);
   revalidatePath(detailPath);
   revalidatePath("/admin/billing/dashboard");
+  if (result.status === "closed" && result.providerRefund) {
+    // A9-01: closing booked the provider-side refund; the refund pages and settlements changed too.
+    revalidatePath("/admin/billing/refunds");
+    revalidatePath("/admin/billing/settlements");
+    redirect(`${detailPath}?close=refund_booked`);
+  }
   redirect(result.status === "closed" ? `${detailPath}?close=closed&hold=${result.hold}` : `${detailPath}?close=${result.status}`);
 }
