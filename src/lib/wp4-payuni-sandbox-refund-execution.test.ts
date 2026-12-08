@@ -89,6 +89,11 @@ describe("WP4 fixed refund execution", () => {
   it.each([
     ["provider_unavailable", "PROVIDER_UNAVAILABLE", false],
     ["provider_request_rejected", "PROVIDER_REJECTED", true],
+    ["provider_result_ambiguous", "RECONCILIATION_REQUIRED", true],
+    ["completion_pending_reconciliation", "RECONCILIATION_REQUIRED", true],
+    // A8-03 (recheck r-1): refused before PayUni, nothing was sent.
+    ["validation_failed", "REFUND_NOT_ELIGIBLE", false],
+    // An unknown disposition fails closed as "PayUni may have moved money".
     ["reconciliation_required", "RECONCILIATION_REQUIRED", true],
   ])("returns a closed provider disposition for %s", async (disposition, status, providerWriteAttempted) => {
     findMany.mockResolvedValue([row({

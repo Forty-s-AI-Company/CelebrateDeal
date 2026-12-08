@@ -12,7 +12,8 @@ import { writeAuditLog } from "@/lib/audit";
  * recent MFA verification. The page is platform-wide on purpose, but every
  * query is bounded: it needs a vendor scope (one vendor, or platform-level
  * rows without a vendor) and a Taipei calendar-day range of at most 90 days,
- * so it always reads the `[vendorId, createdAt]` index and never scans the
+ * so it always reads the `[vendorId, createdAt, id]` index (A8-05; it also
+ * returns a page in cursor order) and never scans the
  * whole table. Rows come back with the IP masked and without `before`/`after`;
  * only the detail lookup returns those, allowlist-redacted.
  */
@@ -273,6 +274,9 @@ export async function searchAuditLogs(db: Db, filters: AuditLogFilters): Promise
   if (filters.action) and.push({ action: filters.action });
   if (filters.actor) and.push({ OR: [{ actorId: filters.actor }, { actorLabel: filters.actor }] });
   if (filters.cursor) {
+    // The redundant `lte` bound lets the ("vendorId", "createdAt", "id") index
+    // start the scan at the cursor instead of filtering the newer rows (A8-05).
+    and.push({ createdAt: { lte: filters.cursor.createdAt } });
     and.push({
       OR: [
         { createdAt: { lt: filters.cursor.createdAt } },

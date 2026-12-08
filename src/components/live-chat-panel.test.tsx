@@ -36,6 +36,15 @@ describe("LiveChatPanel message contracts", () => {
     expect(applyViewerUpdate(current, { messages: [viewer("z", "2026-01-01T00:00:09.000Z")], reset: true, hiddenIds: ["z"] })).toEqual([]);
   });
 
+  it("treats hiddenIds as removals only: a later empty delta never brings a hidden row back (A8-05)", () => {
+    const shown = [viewer("m1", "2026-01-01T00:00:01.000Z"), viewer("m2", "2026-01-01T00:00:02.000Z")];
+    const afterHide = applyViewerUpdate(shown, { messages: [], reset: false, hiddenIds: ["m1"] });
+    expect(afterHide.map((message) => message.id)).toEqual(["m2"]);
+    // The next incremental poll no longer lists m1 (outside the watermark window).
+    const nextPoll = applyViewerUpdate(afterHide, { messages: [viewer("m3", "2026-01-01T00:00:03.000Z")], reset: false, hiddenIds: [] });
+    expect(nextPoll.map((message) => message.id)).toEqual(["m2", "m3"]);
+  });
+
   it("deduplicates a POST result when a late poll includes the same viewer message", () => {
     const posted = viewer("viewer-2", "2026-08-17T10:00:01.000Z", "剛剛送出");
     const merged = mergeViewerMessages(

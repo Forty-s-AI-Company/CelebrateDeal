@@ -97,6 +97,7 @@ const mocks = vi.hoisted(() => ({
   payoutBatchUpdate: vi.fn(),
   redirect: vi.fn(),
   refundRecordAggregate: vi.fn(),
+  assertPayUniRefundBookable: vi.fn(),
   refundRecordCount: vi.fn(),
   refundRecordCreate: vi.fn(),
   refundRecordUpdate: vi.fn(),
@@ -439,6 +440,12 @@ vi.mock("@/lib/payment-providers", () => ({ getPaymentProvider: mocks.getPayment
 vi.mock("@/lib/commerce-orders", () => ({
   reconcileCommerceOrderRefundForPayment: mocks.reconcileCommerceOrderRefundForPayment,
 }));
+// A8-03: the PayUni refund rules run against PostgreSQL in
+// src/lib/payuni-refund-precheck.db.test.ts; these action tests drive their outcome.
+vi.mock("@/lib/payuni-refund-eligibility", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/payuni-refund-eligibility")>()),
+  assertPayUniRefundBookable: mocks.assertPayUniRefundBookable,
+}));
 
 import { createPayoutBatchAction, generateSettlementAction, lockSettlementAction, markPayoutBatchExportedAction, refundPaymentTransactionAction, updateSettlementAdjustmentAction, approveSettlementAdjustmentAction, rejectSettlementAdjustmentAction, recordAffiliatePayoutOutcomeAction, updatePayoutItemStatusAction, upsertLiveAction } from "./actions";
 import { upsertAffiliateAction } from "@/app/actions/affiliate-actions";
@@ -459,8 +466,17 @@ import { AffiliatePayoutMutationConflict } from "@/lib/affiliate-payout-accounti
 import { AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { SettlementAdjustmentError } from "@/lib/settlement-adjustment";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction } from "@/lib/payment-post-refund";
+import { PayUniRefundIneligibleError } from "@/lib/payuni-refund-eligibility";
 import { initialMessageTemplateActionState } from "@/lib/message-template";
 import type { InteractionRoleActionState } from "@/lib/interaction-role-action-state";
+
+/**
+ * A8-03 (recheck n-2): the whole redirect, not a prefix. `toThrow("...error=refund")`
+ * would also accept `error=refund_completion_pending`, the opposite instruction.
+ */
+function exactRedirect(path: string) {
+  return new RegExp(`^redirect:${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+}
 
 const transaction = {
   id: "payment-1",
@@ -759,6 +775,11 @@ beforeEach(() => {
     _sum: { gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 },
   });
   mocks.refundRecordCount.mockResolvedValue(0);
+  mocks.assertPayUniRefundBookable.mockImplementation(async (tx: { paymentTransaction: { findUnique: (args: unknown) => Promise<unknown> } }, input: { transactionId: string }) => {
+    const found = await tx.paymentTransaction.findUnique({ where: { id: input.transactionId } });
+    if (!found) throw new PayUniRefundIneligibleError("transaction_not_found");
+    return found;
+  });
   mocks.refundRecordCreate.mockResolvedValue({ id: "refund-1" });
   mocks.refundRecordUpdate.mockResolvedValue({ id: "refund-1", status: "processed" });
   mocks.vendorFindUnique.mockResolvedValue({ id: "vendor-1", slug: "vendor", betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"] });
@@ -5841,7 +5862,7 @@ describe("refundPaymentTransactionAction", () => {
       .map(([args]) => args as { where: { providerEventId: string }; data: { status?: string; providerEventId?: string } })
       .find((args) => args.data.status === "processed");
     expect(completion).toEqual({
-      where: { id: "refund-1", status: "pending", providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/) },
+      where: { id: "refund-1", vendorId: transaction.vendorId, status: "pending", providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/) },
       data: { status: "processed", providerEventId: completion?.where.providerEventId, monthKey: "2026-10", processedAt: expect.any(Date) },
     });
   });
@@ -5867,10 +5888,20 @@ describe("refundPaymentTransactionAction", () => {
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
       data: { status: "processed", providerEventId: "refund-456", monthKey: "2026-10", processedAt: expect.any(Date) },
+    });
+    // A8-03: the same rules before the provider call and at completion, bound to the payment's vendor.
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenCalledTimes(2);
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenNthCalledWith(1, expect.any(Object), {
+      vendorId: transaction.vendorId, transactionId: transaction.id, refundAmountCents: 4_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+    });
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenNthCalledWith(2, expect.any(Object), {
+      vendorId: transaction.vendorId, transactionId: transaction.id, refundAmountCents: 4_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      ownReservationId: "refund-1",
     });
     // F-062: the provider event id is first checked against this payment's other refunds, vendor-bound.
     expect(mocks.refundRecordCount).toHaveBeenCalledWith({
@@ -5879,7 +5910,7 @@ describe("refundPaymentTransactionAction", () => {
     // F-039: the month is resolved from the completion time inside the completion transaction.
     expect(mocks.refundSettlementMonthKey).toHaveBeenCalledWith(expect.any(Object), transaction.vendorId, expect.any(Date));
     expect(mocks.paymentTransactionUpdate).toHaveBeenCalledWith({
-      where: { id: transaction.id },
+      where: { id: transaction.id, vendorId: transaction.vendorId },
       data: expect.objectContaining({ status: "refunded", refundedAmountCents: 10_000 }),
     });
   });
@@ -5890,12 +5921,13 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockRejectedValue(new RefundProviderError("request_contract")) });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
@@ -5914,7 +5946,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockRejectedValue(providerError) });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_reconciliation_required",
+      exactRedirect("/admin/billing/dashboard?error=refund_reconciliation_required"),
     );
 
     expect(mocks.refundRecordCreate).toHaveBeenCalledWith({
@@ -5923,6 +5955,7 @@ describe("refundPaymentTransactionAction", () => {
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
@@ -5937,8 +5970,9 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockResolvedValue({ providerEventId: "refund-456" }) });
     mocks.refundRecordUpdate.mockRejectedValueOnce(new Error("reservation state changed"));
 
+    // A8-03 review M-1: PayUni refunded; the page must not say "refund not created".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
 
     expect(mocks.paymentTransactionUpdate).not.toHaveBeenCalled();
@@ -6020,7 +6054,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
 
     await expect(refundPaymentTransactionAction(refundFormData(""))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_already_processed",
+      exactRedirect("/admin/billing/dashboard?error=refund_already_processed"),
     );
 
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
@@ -6044,7 +6078,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.findUnique.mockResolvedValue({ ...transaction, providerName });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_provider_unsupported",
+      exactRedirect("/admin/billing/dashboard?error=refund_provider_unsupported"),
     );
 
     expect(mocks.transaction).not.toHaveBeenCalled();
@@ -6054,7 +6088,7 @@ describe("refundPaymentTransactionAction", () => {
 
   it.each(["1e3", "12abc", "40.5", "-5", "0", ""])("rejects a malformed refund amount %j before reading or reserving anything (F-049)", async (amount) => {
     await expect(refundPaymentTransactionAction(refundFormData(amount))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
     expect(mocks.transaction).not.toHaveBeenCalled();
@@ -6062,14 +6096,14 @@ describe("refundPaymentTransactionAction", () => {
 
   it.each(["1e1", "4.001", "abc"])("rejects a malformed fee refund %j", async (fee) => {
     await expect(refundPaymentTransactionAction(refundFormData("1", fee))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
   it("rejects a refund that exceeds the remaining refundable amount without writing records or updating the transaction", async () => {
     await expect(refundPaymentTransactionAction(refundFormData("41"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.findUnique).toHaveBeenCalledWith({ where: { id: transaction.id } });
@@ -6125,7 +6159,7 @@ describe("refundPaymentTransactionAction", () => {
     ["platform", "0", "-0.01"],
   ])("rejects a refund with a negative %s fee without writing records or updating the transaction", async (_feeType, gatewayFeeRefund, platformFeeRefund) => {
     await expect(refundPaymentTransactionAction(refundFormData("1", gatewayFeeRefund, platformFeeRefund))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordAggregate).not.toHaveBeenCalled();
@@ -6140,7 +6174,7 @@ describe("refundPaymentTransactionAction", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("1", "4.01", "0"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordAggregate).toHaveBeenCalledWith({
@@ -6294,7 +6328,7 @@ describe("refundPaymentTransactionAction", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(attemptedRefundRecords).toHaveLength(3);
@@ -7702,17 +7736,16 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
 
 describe("FIN-07 refund reconciliation closure", () => {
   it("does not call PayUni again while a pending refund reservation exists", async () => {
-    mocks.refundRecordAggregate.mockReset();
     const payUniTransaction = { ...transaction, providerName: "payuni", providerTradeNo: "trade-123" };
     const providerRefund = vi.fn();
     mocks.findUnique.mockResolvedValue(payUniTransaction);
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
-    mocks.refundRecordAggregate
-      .mockResolvedValueOnce({ _sum: { refundAmountCents: 0, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 } })
-      .mockResolvedValueOnce({ _count: { _all: 1 } });
+    // The pending-reservation rule itself is proven on PostgreSQL (payuni-refund-precheck.db.test.ts).
+    mocks.assertPayUniRefundBookable.mockRejectedValueOnce(new PayUniRefundIneligibleError("refund_in_progress"));
 
+    // A8-03 review n-3: the fixed reason reaches the page as its own code.
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund_in_progress"),
     );
     expect(providerRefund).not.toHaveBeenCalled();
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
@@ -7759,7 +7792,7 @@ describe("FIN-07 refund reconciliation closure", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
     expect(transactionAttempts).toBe(2);
     expect(providerRefund).toHaveBeenCalledOnce();

@@ -2117,9 +2117,9 @@ async function claimWithinDailyLimit(
         AND "status" IN ('queued', 'failed')`;
     return { outcome: "deferred" as const, rows: 1 + backlog, used, resumeAt };
   }, {
-    // Waiting for the vendor's lock counts toward the timeout; the count can be
-    // slow for a vendor with a long history (no (vendorId, status, sentAt)
-    // index yet). A failure here rolls the whole claim back (review m1).
+    // Waiting for the vendor's lock counts toward the timeout; the usage count
+    // reads only today's rows through the (vendorId, status, sentAt) index
+    // (A8-05). A failure here rolls the whole claim back (review m1).
     maxWait: 5_000,
     timeout: 15_000,
   });

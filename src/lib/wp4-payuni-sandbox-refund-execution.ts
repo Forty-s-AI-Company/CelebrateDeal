@@ -92,6 +92,7 @@ export async function executeNextWp4PayUniSandboxRefund(
     }
     const result = await executePayUniRefund({
       db: db as PrismaClient,
+      vendorId: candidate.vendorId,
       transactionId: candidate.id,
       refundAmountCents: fixed.refundAmountCents,
       gatewayFeeRefundCents: fixed.gatewayFeeRefundCents,
@@ -108,6 +109,13 @@ export async function executeNextWp4PayUniSandboxRefund(
     if (result.disposition === "provider_request_rejected") {
       return { status: "PROVIDER_REJECTED", purpose, phase, providerWriteAttempted: true };
     }
+    // A8-03 (recheck r-1): refused by the pre-provider check, so PayUni was
+    // never called and there is nothing to reconcile.
+    if (result.disposition === "validation_failed") {
+      return { status: "REFUND_NOT_ELIGIBLE", purpose, phase, providerWriteAttempted: false };
+    }
+    // provider_result_ambiguous / completion_pending_reconciliation (and any
+    // future disposition, fail closed): PayUni may have moved money.
     return { status: "RECONCILIATION_REQUIRED", purpose, phase, providerWriteAttempted: true };
   }
   return { status: "FIXTURE_UNAVAILABLE", purpose: null, phase: null, providerWriteAttempted: false };
