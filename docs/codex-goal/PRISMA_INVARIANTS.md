@@ -1280,6 +1280,22 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 驗證：loopback 拋棄式 PostgreSQL 17（自己的容器，port 55485）從空庫 forward-apply 全部 migration；`scripts/prisma-drift-check.mjs` 99/99（allowlist 只多一個 partial index 名稱）、`scripts/migration-order-check.mjs` 通過。合成資料（`EmailDelivery` 60 萬列／200 家、`AuditLog` 60 萬列、`LiveChatMessage` 40 萬列，其中一場 20 萬列、1% 隱藏）上的 `EXPLAIN ANALYZE`：用量計數由 Bitmap Heap Scan 讀 3,000 個 heap block（約 70 ms）變成新索引兩段 Bitmap Index Scan（12 個 buffer，約 1 ms）；隱藏 id 由掃整場 20 萬列（第一次約 2.7 秒、之後約 40–70 ms）變成部分索引倒序讀 504 列（第一次約 19 ms、之後約 4 ms）；稽核查詢由 `(vendorId, createdAt)` 加 Incremental Sort 變成新索引 Index Scan Backward、沒有排序步驟。測試：`src/lib/query-plan-indexes.db.test.ts`（用量計數以 Prisma 送出的 `IN (...)` 形狀、隱藏 id 以應用程式實際的 SQL，custom 與 generic plan 都用到新索引）、`src/lib/audit-log-search.db.test.ts`（稽核查詢以新索引倒序讀、無排序）、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`src/app/actions/live-chat-moderation-actions.db.test.ts`（帶 watermark 只回新隱藏、不帶回全部、取消隱藏不變）。
 - 目前 174 models、185 個 migration（`prisma/migrations/*/migration.sql` 的數量，含本次三條；前幾段寫的數字與這個算法不一致，以這裡為準）；既有 SQL／checksum 不變。
 
+## 2026-12-08 Email 一次性驗證碼：帳號層級猜碼鎖與過期列清理（A8-06）
+
+本次沒有新增 model、欄位或 migration，只記錄 `UserMfaEnrollmentEmailChallenge`（`20261205130000`）與 `AccountRateLimitBucket` 的新不變式。
+
+- 帳號層級猜碼鎖（兩層，同一套機制）：同一帳號（不分 session、用途）的錯誤碼同時記兩個計數，key 都是 userId 的 SHA-256，在驗證交易的 `User` 列鎖內累加，所以同一帳號的並行錯誤不會超過上限。
+  - 15 分鐘內累計 10 次（`account_email_code_failures`）：鎖定 Email 驗證碼的輸入與寄送 1 小時（`account_email_code_lock`）；只清 15 分鐘計數，24 小時計數繼續累加。
+  - 24 小時內累計 20 次（`account_email_code_failures_daily`）：鎖定 24 小時（`account_email_code_daily_lock`），清兩個計數。24 小時計數是固定窗口（從窗口內第一次錯誤起算），所以每個窗口最多 20 次，長期平均每天不超過約 20 次（原本 #772 的上限是每天 10 組碼 × 每組 5 次 = 50 次）；但跨兩個窗口的交界時，任意連續 24 小時最多約 39 次（前一窗口末尾 19 次、新窗口 19 次後第 20 次上鎖）。要讓「任意 24 小時 20 次」字面成立需改滑動窗口，本次不做。
+  - 帳號剩 3 次以內就會上鎖時，錯誤提示依「先達到的是哪一層」寫 1 小時（`*_near_lock`）或 24 小時（`*_near_daily_lock`）；兩層同一次達到時以 24 小時為準。
+  - 兩種鎖的長度都不得超過閒置清理門檻（`STALE_BUCKET_MS`，24 小時），否則清理會在鎖到期前刪掉它；`src/lib/account-rate-limit.test.ts` 以斷言鎖住這個關係。
+  - 格式不對的輸入也算一次錯誤；沒有可用的碼時送出不計數（沒有東西可猜）。
+  - 上鎖時撤銷該帳號所有未驗證、未過期的碼（已過期的留給清理，避免和每日清理碰到同一批列）；鎖定期間不讀任何碼，正確碼與錯誤碼得到一樣的回應，也不寄新碼。
+  - 正確碼清除兩個計數；完成重設密碼時在同一交易清除兩個計數與兩個鎖（與既有刪除驗證碼列的行為一起）。
+- 過期列清理：建立時間與到期時間都早於 24 小時前的列可以刪除（不論已用、作廢或未用）。24 小時內的列一律保留，因為每帳號每日 10 組的寄送上限是用這些列計數，刪掉會放寬上限。帳號寄新碼時在列鎖內順便刪自己的舊列；`purgeExpiredData`（`/api/cron/data-retention`）每次最多 20 批 × 1000 列刪除所有帳號的舊列（`src/lib/account-email-code-retention.ts`，走 `expiresAt` 索引）。該排程目前仍受 `DATA_RETENTION_ENABLED` 與 `SCHEDULED_JOBS_ENABLE_DATA_RETENTION` 控制。
+- `AccountRateLimitBucket` 的閒置清理（建立新 bucket 時順便刪 24 小時沒動的列）在交易內呼叫時以 `sweepStale: false` 關閉。
+- 閒置清理不會刪掉仍有效的鎖：鎖列的 `updatedAt` 就是上鎖時間，所有鎖都不超過 24 小時（有單元斷言），所以只有鎖已到期才會符合「24 小時沒動」。另一個情況是清理和「對同一筆閒置舊鎖列重新上鎖」同時發生：清理的 DELETE 依舊快照挑中這列、等重新上鎖的交易 commit 後，READ COMMITTED 只會用新版本重新檢查外層 WHERE。因此「24 小時沒動」的條件同時寫在外層（不只在子查詢），重新上鎖的列會被保留。這個修正同時適用既有的 `mfa_verification_lock`（TOTP 鎖），DB 測試以兩條連線重現這個時序。
+
 ## 2026-12-08 影片永久刪除狀態（A8-09）
 
 - 2026-12-08 A8-09（無 migration、無 schema 變更）：`Video.status` 是字串欄位，新增兩個應用層狀態值 `deleting`（已封存影片進入永久刪除、尚在呼叫 Cloudflare Stream）與 `deleted`（Stream 檔案已刪或 404，保留資料列與 `cloudflareStreamUid` 供稽核與統計）。轉換只由 `src/lib/video-deletion.ts` 的 `permanentlyDeleteVideo` 做：`SELECT … FOR UPDATE` 鎖列、確認 `archived`、確認同 vendor 沒有 `Live.videoId`／`Live.waitingVideoId`／`RegistrationForm.promoVideoId` 引用後才標 `deleting`。`liveReadyVideoWhere`、`isLiveVideoReady`、`isExistingLiveVideoReady`、`resolveCloudflareVideoStatusTransition`、Stream 狀態同步、`cloudflare-ops` 上傳／替換與 `saveVideo` 都把這兩個狀態視為不可綁定、不可被回呼或編輯復原。綁定與刪除的互斥：刪除交易對 `Video` 列取 `FOR UPDATE`；寫入 `Live.videoId`／`waitingVideoId` 與 `RegistrationForm.promoVideoId` 的交易先用 `lockVideosForBinding`（`FOR SHARE` 並重驗狀態）。還原、影片編輯、轉成直播輸入、刪除最後一步都用帶狀態條件的 `updateMany` 並檢查寫入筆數。刪除前若其他列（任何商家）使用同一個 Stream uid，不呼叫 Cloudflare，只標記本列。`estimateVendorUsage` 的儲存分鐘排除 `deleted`（`deleting` 仍計入）。鎖定失敗時用 `requireBindableVideos` 丟 `VideoUnavailableForBindingError` 讓整個交易回復（Live Studio 草稿不會被消耗），再導向「引用無效」；`createLiveInputMapping` 的 `Live.videoId` 綁定也在同一個交易內先鎖影片列。封存只在狀態仍是剛讀到的值時寫入（`updateMany`，0 筆不動作）。Cloudflare 回 404 時只有本文帶 Stream「影片不存在」錯誤碼（10003）才視為已刪除，其餘 404 當失敗可重試；該錯誤碼須在 staging 實測確認。殘餘：卡在 `deleting` 的影片靠商家手動重試，尚無排程自動重試。

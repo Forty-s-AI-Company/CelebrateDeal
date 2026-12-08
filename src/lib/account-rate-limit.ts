@@ -44,6 +44,16 @@ export const ACCOUNT_RATE_LIMITS = {
   // guesses a day) is counted from UserMfaEnrollmentEmailChallenge rows
   // instead, so a password reset, which deletes them, lifts it.
   mfa_enrollment_email_code: { limit: 3, windowMs: 15 * 60_000 },
+  // A8-06: wrong e-mail codes per account, all sessions and purposes
+  // together. The tenth within 15 minutes locks code entry and sending for
+  // an hour (`account_email_code_lock`); the twentieth within 24 hours locks
+  // them for 24 hours (`account_email_code_daily_lock`), so a guesser who
+  // paces below the short limit gets at most 20 tries per 24-hour window.
+  // Both are fixed windows: across the edge of two daily windows, any 24
+  // hours can hold about 39 tries (19 + 19 + the locking one), still about
+  // 20 a day on average. A correct code clears both counts.
+  account_email_code_failures: { limit: 10, windowMs: 15 * 60_000 },
+  account_email_code_failures_daily: { limit: 20, windowMs: 24 * 60 * 60_000 },
   // Failed TOTP/recovery-code verifications per account per day; beyond the
   // limit each further failure locks verification for an hour (#462 m3).
   mfa_verification_failures: { limit: 50, windowMs: 24 * 60 * 60_000 },
@@ -84,6 +94,14 @@ export type AccountRateLimitScope = keyof typeof ACCOUNT_RATE_LIMITS;
 /** Time-boxed locks set after a limit is exceeded (same table, own scope). */
 export const ACCOUNT_LOCKS = {
   mfa_verification_lock: { durationMs: 60 * 60_000 },
+  // A8-06: e-mail code entry and sending for an account without a factor,
+  // after `account_email_code_failures` (1 h) or
+  // `account_email_code_failures_daily` (24 h) was reached. A password reset
+  // lifts both. No lock may outlast the idle-bucket sweep age
+  // (`STALE_BUCKET_MS`), or the sweep would delete it early; a unit test
+  // asserts this for every lock.
+  account_email_code_lock: { durationMs: 60 * 60_000 },
+  account_email_code_daily_lock: { durationMs: 24 * 60 * 60_000 },
   // Not an account lock: the Cloudflare Stream ready job stops asking about a
   // video for 6 h after Cloudflare answered 404 (upload never finished, or
   // the direct-upload URL expired).
@@ -94,7 +112,7 @@ export type AccountLockScope = keyof typeof ACCOUNT_LOCKS;
 
 // Buckets idle for a day are deleted a few at a time whenever a new bucket is
 // created, so the table cannot grow without bound from random subjects.
-const STALE_BUCKET_MS = 24 * 60 * 60_000;
+export const STALE_BUCKET_MS = 24 * 60 * 60_000;
 const STALE_BUCKET_SWEEP = 50;
 
 export type AccountRateLimitDecision = { allowed: boolean; count: number; retryAfterSeconds: number };
@@ -105,11 +123,17 @@ export function accountRateLimitKeyHash(scope: AccountRateLimitScope | AccountLo
   return createHash("sha256").update(`celebratedeal:account-rate-limit:v1\u0000${scope}\u0000${subject}`).digest("hex");
 }
 
-/** Counts one attempt for `subject` and reports whether it is within the limit. */
+/**
+ * Counts one attempt for `subject` and reports whether it is within the limit.
+ * `sweepStale: false` skips the best-effort sweep of idle buckets, for callers
+ * inside an interactive transaction: the sweep would hold other keys' rows
+ * until commit, and a failed statement there would abort the transaction.
+ */
 export async function consumeAccountRateLimit(
   scope: AccountRateLimitScope,
   subject: string,
   db: RawClient = getDb(),
+  options: { sweepStale?: boolean } = {},
 ): Promise<AccountRateLimitDecision> {
   if (!subject) throw new Error("account rate limit subject is required");
   const { limit, windowMs } = ACCOUNT_RATE_LIMITS[scope];
@@ -142,11 +166,16 @@ export async function consumeAccountRateLimit(
   if (!row) throw new Error("account rate limit returned no row");
   const count = Number(row.count);
 
-  if (row.created) {
+  if (row.created && options.sweepStale !== false) {
     try {
+      // The idle condition is repeated outside the subquery (A8-06 review
+      // MINOR-2): when a row picked from the old snapshot was just re-locked
+      // by a transaction this DELETE waited for, READ COMMITTED re-checks only
+      // the outer WHERE against the new row version, which then keeps it.
       await db.$executeRaw`
         DELETE FROM "AccountRateLimitBucket"
-         WHERE "keyHash" IN (
+         WHERE "updatedAt" < (now() AT TIME ZONE 'UTC') - (${STALE_BUCKET_MS}::double precision * interval '1 millisecond')
+           AND "keyHash" IN (
            SELECT "keyHash" FROM "AccountRateLimitBucket"
             WHERE "updatedAt" < (now() AT TIME ZONE 'UTC') - (${STALE_BUCKET_MS}::double precision * interval '1 millisecond')
             ORDER BY "updatedAt"
@@ -180,6 +209,27 @@ export async function refundAccountRateLimit(scope: RefundableAccountRateLimitSc
   const keyHash = accountRateLimitKeyHash(scope, subject);
   await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
   await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
+}
+
+/**
+ * Clears A8-06 e-mail code failure counts and locks of one account: a
+ * correct code clears the counts, a completed password reset all four. Only
+ * these scopes: clearing any other security limit would let failures go
+ * uncounted.
+ */
+export const ACCOUNT_EMAIL_CODE_LIMIT_SCOPES = [
+  "account_email_code_failures",
+  "account_email_code_failures_daily",
+  "account_email_code_lock",
+  "account_email_code_daily_lock",
+] as const;
+export type ClearableAccountLimitScope = (typeof ACCOUNT_EMAIL_CODE_LIMIT_SCOPES)[number];
+
+export async function clearAccountLimits(scopes: readonly ClearableAccountLimitScope[], subject: string, db: RawClient = getDb()) {
+  if (!subject) throw new Error("account rate limit subject is required");
+  if (scopes.length === 0) return;
+  const keyHashes = scopes.map((scope) => accountRateLimitKeyHash(scope, subject));
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" IN (${Prisma.join(keyHashes)})`;
 }
 
 /**
