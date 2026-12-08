@@ -26,6 +26,14 @@ export const ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION = "account_security_hol
 export const ACCOUNT_SECURITY_HOLDS_PATH = "/admin/account-holds";
 export const ACCOUNT_MFA_REMOVED_AUDIT_ACTION = "account_mfa_removed_by_support";
 export const ACCOUNT_MFA_REMOVED_NOTICE_FAILED_AUDIT_ACTION = "account_mfa_removed_notice_failed";
+/**
+ * Written by hand when an operator deletes an account's MFA factor in the
+ * database (docs/admin-mfa-recovery-sop.md §5, the root key rotation
+ * runbooks), with `targetType = "User"` and `targetId = <userId>`. The
+ * support login email tool treats it like the two removal paths in this file
+ * (a 7-day cooldown, src/lib/account-login-email-support.ts).
+ */
+export const ACCOUNT_MFA_ADMIN_RESET_AUDIT_ACTION = "mfa_admin_reset";
 export const ACCOUNT_MFA_REMOVAL_LOOKUP_AUDIT_ACTION = "account_mfa_removal_lookup";
 export const ACCOUNT_MFA_REMOVAL_REASON_MIN_LENGTH = 10;
 export const ACCOUNT_MFA_REMOVAL_REASON_MAX_LENGTH = 500;
