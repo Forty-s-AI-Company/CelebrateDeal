@@ -9,6 +9,8 @@ import {
   getStreamVideoStatus,
 } from "@/lib/cloudflare-stream";
 import { getDb } from "@/lib/db";
+import { isUnavailableVideoStatus } from "@/lib/video-deletion-status";
+import { requireBindableVideos, VideoUnavailableForBindingError } from "@/lib/live-video-readiness";
 import { DERIVED_KEY_ROTATIONS, decryptWithRotation, encryptWithRotation, expiryFitsPreRotationIssue } from "@/lib/derived-key-rotation";
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 
@@ -152,7 +154,7 @@ async function requireCloudflareMappingResources({
 
   if (!vendor) throw new CloudflareResourceError("vendor_not_found");
   if (videoId && !video) throw new CloudflareResourceError("video_not_found");
-  if (videoId && rejectArchivedVideo && video?.status === "archived") {
+  if (videoId && rejectArchivedVideo && isUnavailableVideoStatus(video?.status)) {
     throw new CloudflareResourceError("video_archived");
   }
   if (liveId && !live) throw new CloudflareResourceError("live_not_found");
@@ -181,7 +183,7 @@ async function withVideoUploadLock<T>(
     `);
     const video = rows[0];
     if (!video) throw new CloudflareResourceError("video_not_found");
-    if (video.status === "archived") throw new CloudflareResourceError("video_archived");
+    if (isUnavailableVideoStatus(video.status)) throw new CloudflareResourceError("video_archived");
     return operation(transaction);
   }, VIDEO_UPLOAD_TRANSACTION_OPTIONS);
 }
@@ -273,7 +275,7 @@ export async function completeResumableUploadMapping({
   if (ticket.mode === "replace" && !existingVideo) {
     throw new CloudflareResourceError("video_not_found");
   }
-  if (ticket.mode === "replace" && existingVideo?.status === "archived") {
+  if (ticket.mode === "replace" && isUnavailableVideoStatus(existingVideo?.status)) {
     throw new CloudflareResourceError("video_archived");
   }
   if (ticket.mode === "create" && existingVideo && existingVideo.cloudflareStreamUid !== ticket.uid) {
@@ -323,7 +325,7 @@ async function persistStreamVideo({
   const videoUrl = `https://videodelivery.net/${uid}/manifest/video.m3u8`;
   if (existingVideo) {
     const updated = await db.video.updateMany({
-      where: { id: existingVideo.id, vendorId: input.vendorId, status: { not: "archived" } },
+      where: { id: existingVideo.id, vendorId: input.vendorId, status: { notIn: ["archived", "deleting", "deleted"] } },
       data: {
         title: input.title,
         sourceType: "cloudflare_stream",
@@ -372,8 +374,9 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
     ? encryptSensitiveValue(liveInput.rtmps.streamKey, CLOUDFLARE_STREAM_KEY_PURPOSE)
     : null;
   const video = existingVideo
-    ? await db.video.update({
-        where: { id: existingVideo.id, vendorId: input.vendorId },
+    ? await db.video.updateMany({
+        // A8-09: createLiveInput 之後才寫入，期間影片可能已被封存並進入永久刪除流程。
+        where: { id: existingVideo.id, vendorId: input.vendorId, status: { notIn: ["archived", "deleting", "deleted"] } },
         data: {
           title: input.name,
           sourceType: "cloudflare_live",
@@ -388,6 +391,11 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
           liveStreamKey: encryptedStreamKey,
           liveInputStatus: "created",
         },
+      }).then(async (updated) => {
+        if (updated.count !== 1) throw new CloudflareResourceError("video_archived");
+        const row = await db.video.findFirst({ where: { id: existingVideo.id, vendorId: input.vendorId } });
+        if (!row) throw new CloudflareResourceError("video_not_found");
+        return row;
       })
     : await db.video.create({
         data: {
@@ -404,13 +412,21 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
       });
 
   if (input.liveId) {
-    await db.live.updateMany({
-      where: { id: input.liveId, vendorId: input.vendorId },
-      data: {
-        videoId: video.id,
-        streamMode: "live",
-        cloudflareLiveInputUid: liveInput.uid,
-      },
+    // A8-09：綁定與影片列鎖在同一個交易；影片在這一刻已進入永久刪除流程就放棄綁定。
+    const liveId = input.liveId;
+    await db.$transaction(async (tx) => {
+      await requireBindableVideos(tx, input.vendorId, [video.id]);
+      await tx.live.updateMany({
+        where: { id: liveId, vendorId: input.vendorId },
+        data: {
+          videoId: video.id,
+          streamMode: "live",
+          cloudflareLiveInputUid: liveInput.uid,
+        },
+      });
+    }).catch((error: unknown) => {
+      if (error instanceof VideoUnavailableForBindingError) throw new CloudflareResourceError("video_archived");
+      throw error;
     });
   }
 

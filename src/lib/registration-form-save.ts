@@ -9,6 +9,7 @@ import {
   type RegistrationFormInput,
   type RegistrationFormInputErrors,
 } from "@/lib/registration-form-input";
+import { lockVideosForBinding } from "@/lib/live-video-readiness";
 import { resolveSalesProjectBinding, SalesProjectBindingError } from "@/lib/sales-project-binding";
 
 export type FormBuilderActionState = {
@@ -86,6 +87,22 @@ async function resolveFormMedia(
   return { success: true, heroImageUrl, backgroundImageUrl };
 }
 
+class PromoVideoUnavailableError extends Error {}
+
+/** A8-09：有宣傳影片時，在同一個交易內鎖住影片列（FOR SHARE）後才寫入表單。 */
+async function withPromoVideoLock<T>(
+  db: ReturnType<typeof getDb>,
+  vendorId: string,
+  promoVideoId: string | null | undefined,
+  write: (client: Prisma.TransactionClient | ReturnType<typeof getDb>) => Promise<T>,
+): Promise<T> {
+  if (!promoVideoId) return write(db);
+  return db.$transaction(async (tx) => {
+    if (!await lockVideosForBinding(tx, vendorId, [promoVideoId])) throw new PromoVideoUnavailableError();
+    return write(tx);
+  });
+}
+
 /**
  * Creates or updates one registration form for `vendorId`, which the caller
  * must take from the authenticated session. Validation, the optimistic
@@ -152,10 +169,10 @@ export async function saveRegistrationForm(
     };
 
     if (id) {
-      const updated = await db.registrationForm.updateMany({
+      const updated = await withPromoVideoLock(db, vendorId, input.promoVideoId, (client) => client.registrationForm.updateMany({
         where: { id, vendorId, updatedAt: expectedUpdatedAt! },
         data,
-      });
+      }));
       if (updated.count !== 1) {
         return {
           ok: false,
@@ -186,17 +203,28 @@ export async function saveRegistrationForm(
             },
           };
         }
-        savedId = (await db.registrationForm.create({ data: { ...data, vendorId } })).id;
+        savedId = (await withPromoVideoLock(db, vendorId, input.promoVideoId, (client) => client.registrationForm.create({ data: { ...data, vendorId } }))).id;
       } else {
         // Resolve tenant ownership and persist the relation atomically.
         savedId = await db.$transaction(async (tx) => {
           const projectId = await resolveSalesProjectBinding(tx, vendorId, projectValue);
+          if (!await lockVideosForBinding(tx, vendorId, [input.promoVideoId])) throw new PromoVideoUnavailableError();
           const created = await tx.registrationForm.create({ data: { ...data, vendorId, projectId } });
           return created.id;
         });
       }
     }
   } catch (error) {
+    if (error instanceof PromoVideoUnavailableError) {
+      return {
+        ok: false,
+        state: {
+          status: "error",
+          message: "有幾個欄位需要調整；內容仍保留在畫面上。",
+          fieldErrors: { promoVideoId: "宣傳影片不存在、尚未就緒或不屬於目前商家。" },
+        },
+      };
+    }
     if (error instanceof SalesProjectBindingError) {
       return {
         ok: false,

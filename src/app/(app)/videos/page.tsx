@@ -1,16 +1,18 @@
 import Link from "next/link";
 import { Plus } from "lucide-react";
-import { archiveVideoAction, restoreVideoAction } from "@/app/actions/webinar-resource-actions";
+import { archiveVideoAction, deleteVideoPermanentlyAction, restoreVideoAction } from "@/app/actions/webinar-resource-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { Badge, ButtonLink, Card, EmptyState, PageHeader } from "@/components/ui";
 import { VideoLifecycleActions } from "@/components/video-lifecycle-actions";
+import { VideoPermanentDelete } from "@/components/video-permanent-delete";
 import { VideoThumbnail } from "@/components/video-thumbnail";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { signedVideoUrlOrNull } from "@/lib/cloudflare-stream-signing";
+import { findVideoReferenceNames } from "@/lib/video-deletion";
 import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
 
-const videoStatuses = ["ready", "processing", "error", "archived"] as const;
+const videoStatuses = ["ready", "processing", "error", "archived", "deleting"] as const;
 type VideoStatus = (typeof videoStatuses)[number];
 
 const statusLabels: Record<VideoStatus, string> = {
@@ -18,6 +20,18 @@ const statusLabels: Record<VideoStatus, string> = {
   processing: "處理中",
   error: "處理失敗",
   archived: "已封存",
+  deleting: "刪除中",
+};
+
+const pageMessages: Record<string, { tone: "success" | "error"; text: string }> = {
+  video_deleted: { tone: "success", text: "影片已永久刪除，影片服務上的檔案也已移除。" },
+  video_deleted_record_only: { tone: "success", text: "影片已從本平台永久移除；沒有刪除影片服務上的任何檔案。" },
+  video_delete_conflict: { tone: "error", text: "影片狀態剛好被其他操作改動，沒有完成刪除。請重新整理後再確認。" },
+  video_delete_referenced: { tone: "error", text: "這支影片仍被直播或報名頁使用，請先解除綁定再刪除。" },
+  video_delete_not_archived: { tone: "error", text: "只有已封存的影片可以永久刪除，請先封存。" },
+  video_delete_title_mismatch: { tone: "error", text: "輸入的影片名稱與目前名稱不符，沒有刪除任何東西。" },
+  video_delete_provider_failed: { tone: "error", text: "影片服務暫時沒有回應，檔案尚未刪除。影片已停止使用，請稍後在該影片上按「重試永久刪除」。" },
+  not_found: { tone: "error", text: "找不到這支影片。" },
 };
 
 function firstQueryValue(value: string | string[] | undefined) {
@@ -50,7 +64,7 @@ function statusTone(status: string): "blue" | "orange" | "gray" | "green" | "red
 export default async function VideosPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string | string[]; status?: string | string[] }>;
+  searchParams: Promise<{ q?: string | string[]; status?: string | string[]; error?: string | string[]; notice?: string | string[] }>;
 }) {
   await applyE2eLoadingDelay();
   const vendor = await requireVendorManager();
@@ -66,7 +80,8 @@ export default async function VideosPage({
           { description: { contains: search, mode: "insensitive" } },
         ],
       } : {}),
-      ...(status ? { status } : {}),
+      // 已永久刪除的影片只留稽核紀錄，不出現在清單。
+      ...(status ? { status } : { status: { not: "deleted" } }),
     },
     orderBy: { createdAt: "desc" },
     take: 100,
@@ -80,10 +95,17 @@ export default async function VideosPage({
     },
   });
   const hasFilters = Boolean(search || status);
+  const message = pageMessages[firstQueryValue(query.error) ?? firstQueryValue(query.notice) ?? ""];
+  const retiredReferences = await findVideoReferenceNames(
+    getDb(),
+    vendor.id,
+    videos.filter((video) => video.status === "archived" || video.status === "deleting").map((video) => video.id),
+  );
 
   return (
     <>
       <PageHeader title="影片素材" description="管理直播回放、預錄影片與可綁定到直播間的播放素材。" action={<ButtonLink href="/videos/new"><Plus size={16} />新增影片</ButtonLink>} />
+      {message ? <div role={message.tone === "error" ? "alert" : "status"} className={`mb-5 rounded-md border px-3 py-2 text-sm font-medium ${message.tone === "error" ? "border-red-200 bg-red-50 text-red-800" : "border-green-200 bg-green-50 text-green-800"}`}>{message.text}</div> : null}
       <Card className="mb-5">
         <form method="get" className="grid gap-3 md:grid-cols-[minmax(0,1fr)_220px_auto_auto] md:items-end">
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
@@ -136,9 +158,9 @@ export default async function VideosPage({
                     </dl>
                   </div>
                   <div className="flex flex-wrap gap-2 sm:justify-end">
-                    <Link href={`/videos/${encodeURIComponent(video.id)}/edit`} className="inline-flex min-h-10 items-center justify-center rounded-md bg-primary px-3 text-sm font-semibold text-white transition hover:bg-primary-dark">編輯</Link>
-                    <Link href={`/videos/${encodeURIComponent(video.id)}/preview`} className="inline-flex min-h-10 items-center justify-center rounded-md border border-border bg-white px-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50">預覽</Link>
-                    <VideoLifecycleActions
+                    {video.status === "deleting" ? null : <><Link href={`/videos/${encodeURIComponent(video.id)}/edit`} className="inline-flex min-h-10 items-center justify-center rounded-md bg-primary px-3 text-sm font-semibold text-white transition hover:bg-primary-dark">編輯</Link>
+                    <Link href={`/videos/${encodeURIComponent(video.id)}/preview`} className="inline-flex min-h-10 items-center justify-center rounded-md border border-border bg-white px-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50">預覽</Link></>}
+                    {video.status === "deleting" ? null : <VideoLifecycleActions
                       archiveAction={archiveVideoAction}
                       restoreAction={restoreVideoAction}
                       csrfField={<CsrfField />}
@@ -149,8 +171,21 @@ export default async function VideosPage({
                         liveCount: video._count.lives,
                         registrationPageCount: video._count.registrationFormPromoVideos,
                       }}
-                    />
+                    />}
                   </div>
+                  {video.status === "archived" || video.status === "deleting" ? (
+                    <div className="sm:col-span-3">
+                      <VideoPermanentDelete
+                        deleteAction={deleteVideoPermanentlyAction}
+                        csrfField={<CsrfField />}
+                        id={video.id}
+                        title={video.title}
+                        sourceType={video.sourceType}
+                        references={retiredReferences.get(video.id) ?? []}
+                        retrying={video.status === "deleting"}
+                      />
+                    </div>
+                  ) : null}
                 </article>
               );
             })}

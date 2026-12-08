@@ -36,6 +36,18 @@ describe("live video readiness", () => {
     });
   });
 
+  it("never offers a video in the permanent-deletion flow to new bindings (A8-09)", () => {
+    for (const status of ["deleting", "deleted"]) {
+      expect(isLiveVideoReady({ ...base, sourceType: "cloudflare_stream", status, cloudflareReadyToStream: true })).toBe(false);
+      expect(isLiveVideoReady({ ...base, sourceType: "cloudflare_live", status, cloudflareLiveInputUid: "input-1", liveInputStatus: "created" })).toBe(false);
+      expect(isExistingLiveVideoReady({ ...base, sourceType: "cloudflare_stream", status, cloudflareReadyToStream: true })).toBe(false);
+      expect(isExistingLiveVideoReady({ ...base, sourceType: "cloudflare_live", status, cloudflareLiveInputUid: "input-1", liveInputStatus: "created" })).toBe(false);
+    }
+    expect(liveReadyVideoWhere("vendor-1")).toMatchObject({
+      OR: expect.arrayContaining([expect.objectContaining({ sourceType: "cloudflare_live", status: { notIn: ["archived", "deleting", "deleted"] } })]),
+    });
+  });
+
   it("builds the same current-vendor fail-closed query used by forms and actions", () => {
     expect(liveReadyVideoWhere("vendor-1", "video-1")).toMatchObject({
       id: "video-1",

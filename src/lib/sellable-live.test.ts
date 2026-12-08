@@ -66,7 +66,8 @@ describe("sellable live readiness", () => {
               { sourceType: "cloudflare_stream", status: "ready", cloudflareReadyToStream: true },
               {
                 sourceType: "cloudflare_live",
-                status: { not: "archived" },
+                // A8-09：刪除中與已刪除的直播輸入影片和封存一樣不可販售。
+                status: { notIn: ["archived", "deleting", "deleted"] },
                 cloudflareLiveInputUid: { not: null },
                 liveInputStatus: "created",
               },

@@ -122,6 +122,8 @@ export async function backfillStreamSignedUrls(
     where: {
       vendorId: input.vendorId,
       sourceType: { in: CLOUDFLARE_SOURCE_TYPES },
+      // A8-09：已永久刪除的影片在 Cloudflare 上已不存在；`deleting` 仍要處理。
+      status: { not: "deleted" },
       ...(input.cursor ? { id: { gt: input.cursor } } : {}),
       OR: [
         { cloudflareStreamUid: { not: null } },

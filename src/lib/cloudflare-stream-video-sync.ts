@@ -220,6 +220,10 @@ export async function applyCloudflareStreamProviderState({
   const vendorId = match.vendorId;
   const uidMatch = assetMatch(payload.uid, expectedUpload ? "current_stream_upload" : "any_provider_uid");
 
+  if (match.status === "deleting" || match.status === "deleted") {
+    return { outcome: "unchanged", status, updated: 0 };
+  }
+
   if (match.status === "archived") {
     // Keep the application-owned archive state terminal while still
     // accepting authoritative provider metadata from a ready state.
