@@ -614,7 +614,8 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 | 4. 通知 | 登記成功後寄「你的帳號已開啟雙重驗證」到登入 Email：不含驗證碼、密鑰或任何連結，附「不是你本人操作」的處理步驟（換信箱密碼、聯絡客服移除、用忘記密碼重設）。寄送失敗只寫稽核 `mfa_enabled_notice_failed`，不影響登記。變更登入 Email 原本就會寄通知與還原連結到目前的 Email。 |
 
 - 移除 factor 的通知：客服移除工具（`removeAccountMfaBySupport`）原本就寄；解除帳號安全暫停並勾選刪除 factor（`releaseAccountSecurityHold`）現在也寄同一封無連結通知。使用者目前沒有自行移除 factor 的入口。
-- 登入信箱已失效、又沒有 factor 的帳號無法自行登記或改 Email，目前也沒有客服變更登入 Email 的工具；人工程序見 `docs/launch/account-security-hold-runbook.md`「登入信箱已失效、且沒有雙重驗證」。開啟強制登記前要先通知負責人確認信箱收得到信。
+- 登入信箱已失效、又沒有 factor 的帳號無法自行登記或改 Email：平台管理員在 `/admin/account-holds` 用「客服變更登入 Email」工具處理（A9-02，`src/lib/account-login-email-support.ts`）。只限平台管理員且需 15 分鐘內 MFA step-up（伺服器另在交易內確認操作者是有 factor 的 active 平台管理員）；只處理 active、沒有平台角色、沒有 factor、不是自己的帳號；必填新 Email（兩次）、處理原因與工單／身分核對備註、遮罩後的目前 Email；新 Email 不得被其他帳號使用或在還原期內保留。變更後密碼停用、新 Email 視為未驗證、撤銷所有 session、作廢密碼重設連結、未完成的變更與還原連結，寫 `account_login_email_changed_by_support`（不含 Email），並寄無連結通知到新舊信箱；本人用「忘記密碼」從新信箱回來。程序見 `docs/launch/account-security-hold-runbook.md`「登入信箱已失效、且沒有雙重驗證」。開啟強制登記前要先通知負責人確認信箱收得到信。
+- A9-02：每筆登入 Email 變更請求記錄 `verifiedBy`（`email_code` 或 `recent_mfa`）。#772 之前（只憑密碼）建立、尚未確認的請求由 migration `20261210101000` 作廢並稽核（`account_email_change_legacy_request_voided`）；之後仍沒有 `verifiedBy` 的請求在確認時被拒絕並作廢，帳號不變；還原連結照常可用。
 - 不受影響：已有 factor 的帳號（不寄碼、不檢查；登記與變更 Email 照舊走 step-up 與 `/mfa/verify`）；備用碼與重設流程；觀眾端與公開頁。強制登記被擋的 owner／accountant 走同一組只需 `requireAuth` 的頁面與 POST，不會死循環。
 - 寄信走既有 `sendTransactionalEmail`（Resend，`RESEND_API_KEY`、`EMAIL_FROM`）。沒有寄信設定時驗證碼寄不出去，畫面顯示「寄送失敗」，沒有 factor 的帳號無法登記雙重驗證、也無法變更登入 Email；已有 factor 的帳號不受影響。各環境怎麼處理：
   - **preflight（審查 m-2）**：`MFA_ENROLLMENT_ENFORCED=true` 而寄信設定不完整時直接 fail（訊息說明驗證碼寄不出去、會把 owner／accountant 擋在後台外）；未開啟強制時不檢查寄信。

@@ -433,6 +433,12 @@ model UserEmailChangeRequest {
   /// neither (CHECK).
   initiatingSessionId        String?
   initiatingSessionCreatedAt DateTime?
+  /// How the requester proved they may move the account (A9-02):
+  /// "recent_mfa" (a recent MFA step-up) or "email_code" (a code e-mailed to
+  /// the current address, A9-b ②). NULL on rows stored before 20261210101000
+  /// or by code without that check: such a row is never confirmed, see
+  /// `confirmAccountEmailChange` (CHECK limits the values).
+  verifiedBy                 String?
   createdAt       DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

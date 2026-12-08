@@ -3,6 +3,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { EmptyState, PageHeader } from "@/components/ui";
+import { describeAccountForLoginEmailChange } from "@/lib/account-login-email-support";
 import {
   ACCOUNT_MFA_REMOVAL_REASON_MAX_LENGTH,
   ACCOUNT_MFA_REMOVAL_REASON_MIN_LENGTH,
@@ -13,6 +14,7 @@ import {
 } from "@/lib/account-security-hold";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { recentMfaStatus } from "@/lib/recent-mfa";
+import { LoginEmailChangeSection } from "./login-email-change-section";
 
 export const dynamic = "force-dynamic";
 
@@ -39,12 +41,22 @@ function statusLabel(status: string) {
   return "停用";
 }
 
-type SearchParams = { released?: string; error?: string; mfaUser?: string; mfaError?: string; mfaRemoved?: string };
+type SearchParams = {
+  released?: string;
+  error?: string;
+  mfaUser?: string;
+  mfaError?: string;
+  mfaRemoved?: string;
+  emailUser?: string;
+  emailError?: string;
+  emailChanged?: string;
+};
 
 /**
  * 帳號安全暫停: accounts a login email change revert or cancel put on hold
- * because an MFA factor was enabled within its window, plus the support tool
- * that removes MFA from an active account. Platform admins only; addresses
+ * because an MFA factor was enabled within its window, plus the support tools
+ * that remove MFA from an active account and (A9-02) change the login email
+ * of an active account without MFA whose mailbox no longer receives mail. Platform admins only; addresses
  * are masked. Act only after verifying the owner as the runbook says.
  */
 export default async function AdminAccountHoldsPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
@@ -58,6 +70,7 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
     ? "已移除兩步驟驗證與備用碼、停用密碼並登出該帳號所有裝置，登入 Email 會收到通知。請對方用「忘記密碼」重新設定密碼，登入後再設定兩步驟驗證。"
     : params.mfaError ? MFA_ERRORS[params.mfaError] ?? MFA_ERRORS.not_found : null;
   const ownAccount = target?.userId === user.id;
+  const emailTarget = typeof params.emailUser === "string" && USER_ID.test(params.emailUser) ? await describeAccountForLoginEmailChange(params.emailUser) : null;
 
   return (
     <>
@@ -65,7 +78,7 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
         title="帳號安全暫停"
         description="舊信箱用「不是我操作」連結還原登入 Email 或取消變更時，若帳號在變更前後一天內新設定了兩步驟驗證，系統無法判斷是誰設定的，會暫停帳號（不能登入、不能重設密碼），等客服確認身分。只顯示遮罩後的 Email。"
       />
-      <div className="mb-4"><StepUpMfaNotice status={mfaStatus} nextPath={ACCOUNT_SECURITY_HOLDS_PATH} operation="恢復暫停的帳號或移除兩步驟驗證" /></div>
+      <div className="mb-4"><StepUpMfaNotice status={mfaStatus} nextPath={ACCOUNT_SECURITY_HOLDS_PATH} operation="恢復暫停的帳號、移除兩步驟驗證或變更登入 Email" /></div>
       {message ? <p role={params.released ? "status" : "alert"} className={`mb-4 rounded-md px-3 py-2 text-sm ${params.released ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>{message}</p> : null}
       {holds.length === 0 ? <EmptyState title="目前沒有暫停的帳號" description="被暫停的帳號會列在這裡。" /> : (
         <div className="overflow-x-auto rounded-lg border border-border bg-white">
@@ -177,6 +190,13 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
           </div>
         ) : null}
       </section>
+
+      <LoginEmailChangeSection
+        target={emailTarget}
+        ownAccount={emailTarget?.userId === user.id}
+        changed={Boolean(params.emailChanged)}
+        error={typeof params.emailError === "string" ? params.emailError : null}
+      />
     </>
   );
 }

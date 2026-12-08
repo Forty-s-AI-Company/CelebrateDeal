@@ -356,6 +356,65 @@ export async function sendAccountMfaRemovedBySupportNoticeEmail({
 }
 
 /**
+ * A9-02: notice to the PREVIOUS login email after platform support changed
+ * the login email (its holder could no longer receive mail there). Names the
+ * new address only masked and carries no link: someone who did not ask for it
+ * contacts support.
+ */
+export async function sendAccountLoginEmailChangedBySupportPreviousNoticeEmail({
+  to,
+  maskedNewEmail,
+  idempotencyKey,
+}: {
+  to: string;
+  maskedNewEmail: string;
+  idempotencyKey?: string;
+}) {
+  const notice = `你的 CelebrateDeal 登入 Email 已依客服程序更換為 ${maskedNewEmail}，這個信箱已不再是登入帳號；若不是你申請的，請立即聯絡客服。`;
+  return sendTransactionalEmail({
+    to,
+    subject: "CelebrateDeal｜你的登入 Email 已由客服更換",
+    idempotencyKey,
+    text: `${notice}\n\n所有裝置都已登出，原本的密碼已停用。`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
+        <h2 style="margin:0 0 12px">你的登入 Email 已由客服更換</h2>
+        <p>${escapeHtml(notice)}</p>
+        <p>所有裝置都已登出，原本的密碼已停用。</p>
+      </div>
+    `,
+  });
+}
+
+/**
+ * A9-02: notice to the NEW login email after platform support changed the
+ * login email to it. Carries no link: the owner goes to the sign-in page and
+ * uses 忘記密碼 (the reset mail goes to this address and verifies it).
+ */
+export async function sendAccountLoginEmailChangedBySupportNewNoticeEmail({
+  to,
+  idempotencyKey,
+}: {
+  to: string;
+  idempotencyKey?: string;
+}) {
+  const notice = "你的 CelebrateDeal 帳號登入 Email 已依客服程序更換為這個信箱。原本的密碼已停用，請到登入頁使用「忘記密碼」設定新密碼；若不是你申請的，請立即聯絡客服。";
+  return sendTransactionalEmail({
+    to,
+    subject: "CelebrateDeal｜你的登入 Email 已由客服更換為這個信箱",
+    idempotencyKey,
+    text: `${notice}\n\n登入後請盡快設定兩步驟驗證並保存備用碼。`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.7;color:#0f172a">
+        <h2 style="margin:0 0 12px">你的登入 Email 已由客服更換為這個信箱</h2>
+        <p>${escapeHtml(notice)}</p>
+        <p>登入後請盡快設定兩步驟驗證並保存備用碼。</p>
+      </div>
+    `,
+  });
+}
+
+/**
  * A9-b ② (SEC-01): the one-time code an account without an MFA factor must
  * type before it enrols one (`mfa_enrollment`) or asks to change its login
  * email (`email_change`). The code is the only secret in the mail; there is
