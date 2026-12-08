@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api-security";
 import { captureOperationalError } from "@/lib/monitoring";
 import { runPendingPaymentReconciliation } from "@/lib/payment-pending-reconciliation";
+import { alertStalePayUniRefundReservations } from "@/lib/payuni-refund-stale-reservations";
 
 // A-2 05: asks PayUni about payments whose callback never arrived (at most 20
 // per run, round-robin across vendors, no new query after 40 s, each query at
@@ -13,7 +14,21 @@ import { runPendingPaymentReconciliation } from "@/lib/payment-pending-reconcili
 // (scripts/scheduled-jobs-runner.mjs), above the run's own budget.
 export const maxDuration = 300;
 
+/** A8-03 (recheck r-2): neutral warnings only; never changes the response of this job. */
+async function alertStaleRefundReservations() {
+  try {
+    await alertStalePayUniRefundReservations();
+  } catch (error) {
+    try {
+      captureOperationalError(error, { source: "payment_reconcile_job", operation: "stale_refund_scan", status: "failed" });
+    } catch {
+      // Monitoring unavailable: the payment reconciliation below still runs.
+    }
+  }
+}
+
 async function reconcilePendingPayments() {
+  await alertStaleRefundReservations();
   try {
     const summary = await runPendingPaymentReconciliation();
     return NextResponse.json({ ok: true, ...summary }, { headers: { "Cache-Control": "no-store" } });

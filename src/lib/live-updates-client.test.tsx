@@ -59,6 +59,11 @@ describe("live updates payload parsing", () => {
     expect(parseLiveUpdatesPayload(payload({ interactions: { runs: "none" } }))).toBeNull();
     expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: false, hiddenIds: ["m1", 5], viewer } }))?.chat?.hiddenIds).toEqual(["m1"]);
     expect(parseLiveUpdatesPayload(payload())?.chat?.hiddenIds).toEqual([]);
+    // A8-05: the hidden watermark is optional; anything but a plain epoch-ms integer becomes null.
+    expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: false, hiddenSince: 1_786_000_000_000, viewer } }))?.chat?.hiddenSince).toBe(1_786_000_000_000);
+    for (const bad of [undefined, "1786000000000", -1, 1.5, Number.NaN, 10_000_000_000_000]) {
+      expect(parseLiveUpdatesPayload(payload({ chat: { messages: [], reset: false, hiddenSince: bad, viewer } }))?.chat?.hiddenSince).toBeNull();
+    }
     expect(parseLiveUpdatesPayload({ cursor: 1, nextPollMs: 3_000 })).toBeNull();
     expect(parseLiveUpdatesPayload(null)).toBeNull();
   });
@@ -73,6 +78,13 @@ describe("live updates payload parsing", () => {
   it("only sends since when chat is requested", () => {
     expect(liveUpdatesUrl({ ...scope, since: "abc", include: { chat: true, interactions: true } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=chat%2Cinteractions&since=abc");
     expect(liveUpdatesUrl({ ...scope, since: "abc", include: { chat: false, interactions: true } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=interactions");
+  });
+
+  it("only sends the hidden watermark with chat, and only a valid one", () => {
+    expect(liveUpdatesUrl({ ...scope, since: null, hiddenSince: 42, include: { chat: true, interactions: false } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=chat&hiddenSince=42");
+    expect(liveUpdatesUrl({ ...scope, since: null, hiddenSince: 42, include: { chat: false, interactions: true } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=interactions");
+    expect(liveUpdatesUrl({ ...scope, since: null, hiddenSince: null, include: { chat: true, interactions: false } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=chat");
+    expect(liveUpdatesUrl({ ...scope, since: null, hiddenSince: -5, include: { chat: true, interactions: false } })).toBe("/api/live-updates?vendorId=v1&liveId=l1&include=chat");
   });
 });
 
@@ -188,6 +200,64 @@ describe("shared live updates channel", () => {
       const sinceExpected = index !== 0 && index !== LIVE_UPDATES_RESYNC_EVERY - 1;
       expect(url.searchParams.get("since") !== null).toBe(sinceExpected);
     });
+    stop();
+  });
+
+  it("sends back the hidden watermark, and drops it on resync, after a 400 and when it starts over (A8-05)", async () => {
+    let watermark = 1_000;
+    const chatPayload = () => payload({ chat: { messages: [], reset: false, hiddenIds: [], hiddenSince: (watermark += 1), viewer } });
+    fetchMock.mockImplementation(async () => okResponse(chatPayload()));
+    const stop = subscribeLiveUpdates(scope, { include: { chat: true, interactions: false }, onUpdate: vi.fn() });
+    await vi.advanceTimersByTimeAsync(3_000 * LIVE_UPDATES_RESYNC_EVERY + 1);
+    const urls = requestedUrls();
+    expect(urls.length).toBeGreaterThan(LIVE_UPDATES_RESYNC_EVERY);
+    // First poll: no watermark yet. Then each poll echoes the previous response's value,
+    // except the resync poll, which asks for every hidden id again.
+    expect(urls[0]!.searchParams.get("hiddenSince")).toBeNull();
+    expect(urls[1]!.searchParams.get("hiddenSince")).toBe("1001");
+    expect(urls[2]!.searchParams.get("hiddenSince")).toBe("1002");
+    expect(urls[LIVE_UPDATES_RESYNC_EVERY - 1]!.searchParams.get("hiddenSince")).toBeNull();
+    expect(urls[LIVE_UPDATES_RESYNC_EVERY]!.searchParams.get("hiddenSince")).toBe(String(1_000 + LIVE_UPDATES_RESYNC_EVERY));
+    stop();
+
+    const again = subscribeLiveUpdates(scope, { include: { chat: true, interactions: false }, onUpdate: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestedUrls().at(-1)!.searchParams.get("hiddenSince")).toBeNull();
+    again();
+
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(okResponse(chatPayload()))
+      .mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({}) })
+      // A server without the watermark (for example after a rollback) keeps it off.
+      .mockResolvedValue(okResponse(payload()));
+    const afterReject = subscribeLiveUpdates(scope, { include: { chat: true, interactions: false }, onUpdate: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(3_000);
+    const lastUrls = requestedUrls();
+    expect(lastUrls[1]!.searchParams.get("hiddenSince")).toBe(String(watermark));
+    expect(lastUrls[2]!.searchParams.get("hiddenSince")).toBeNull();
+    expect(lastUrls[3]!.searchParams.get("hiddenSince")).toBeNull();
+    afterReject();
+  });
+
+  it("keeps the hidden watermark through 5xx, network errors and a response without chat (A8-05)", async () => {
+    fetchMock
+      .mockResolvedValueOnce(okResponse(payload({ chat: { messages: [], reset: false, hiddenIds: [], hiddenSince: 5_000, viewer } })))
+      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(okResponse(payload({ chat: undefined })))
+      .mockResolvedValue(okResponse(payload({ chat: { messages: [], reset: false, hiddenIds: [], hiddenSince: 6_000, viewer } })));
+    const stop = subscribeLiveUpdates(scope, { include: { chat: true, interactions: true }, onUpdate: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    for (let poll = 0; poll < 4; poll += 1) await vi.advanceTimersByTimeAsync(10_000);
+    const sent = requestedUrls().slice(0, 5).map((url) => url.searchParams.get("hiddenSince"));
+    // Only a successful response that carried chat moves the watermark.
+    expect(sent).toEqual([null, "5000", "5000", "5000", "5000"]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requestedUrls()[5]!.searchParams.get("hiddenSince")).toBe("6000");
     stop();
   });
 

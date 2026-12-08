@@ -1,0 +1,28 @@
+-- A8-05 (WO-B10 review R-m4): the per-vendor daily e-mail limit counts what a
+-- vendor sent today (Taiwan day) plus what is being sent right now
+-- (src/lib/email-delivery-limits.ts dailyUsageWhere), inside the claim
+-- transaction, under the vendor's advisory lock:
+--   WHERE "vendorId" = $1
+--     AND (("status" IN ('sent','delivered',...) AND "sentAt" >= $2 AND "sentAt" < $3)
+--          OR "status" = 'sending')
+-- The existing indexes stop at ("vendorId", "status", "createdAt"), so the
+-- count read every sent row of the vendor's history and checked sentAt on
+-- the heap. With this index each status is one range on today's sentAt, and
+-- 'sending' is a prefix lookup on the same index.
+--
+-- Forward-only and additive: one plain b-tree index, no column, constraint or
+-- data change. schema.prisma declares it as @@index([vendorId, status, sentAt]).
+--
+-- EmailDelivery is written by every send, so the index is built CONCURRENTLY:
+-- sending keeps running while it builds. CONCURRENTLY cannot run inside a
+-- transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261206120000. lock_timeout therefore comes
+-- from the deploy session. IF NOT EXISTS makes a retry a no-op only once the
+-- index is valid: a failed or cancelled build leaves an INVALID index of this
+-- name, which must be dropped first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "EmailDelivery_vendorId_status_sentAt_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "EmailDelivery_vendorId_status_sentAt_idx"
+  ON "EmailDelivery" ("vendorId", "status", "sentAt");

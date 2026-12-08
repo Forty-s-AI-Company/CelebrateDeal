@@ -26,7 +26,7 @@ vi.mock("@/lib/csrf", () => ({
 }));
 
 import { createFormSubmissionChatSessionToken } from "@/lib/form-submission-chat-session";
-import { encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, listViewerChatMessages, listViewerChatUpdates, LIVE_UPDATES_HIDDEN_MAX } from "@/lib/live-chat";
+import { encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, listViewerChatMessages, listViewerChatUpdates, LIVE_UPDATES_HIDDEN_LOOKBACK_MS, LIVE_UPDATES_HIDDEN_MAX } from "@/lib/live-chat";
 import { loadLiveChatModeration } from "@/lib/live-chat-moderation";
 import { hashLiveViewerToken } from "@/lib/live-quota-admission";
 import { setLiveChatMessageHiddenAction } from "./live-chat-moderation-actions";
@@ -69,7 +69,7 @@ afterEach(async () => {
 });
 afterAll(async () => db.$disconnect());
 
-async function publicView(seed: Awaited<ReturnType<typeof seedVendor>>, since?: string) {
+async function publicView(seed: Awaited<ReturnType<typeof seedVendor>>, since?: string, hiddenSince?: number) {
   const now = new Date();
   await db.liveViewerSession.upsert({
     where: { tokenHash: hashLiveViewerToken(admissionToken) },
@@ -79,7 +79,7 @@ async function publicView(seed: Awaited<ReturnType<typeof seedVendor>>, since?: 
   const chatSessionToken = createFormSubmissionChatSessionToken({ submissionId: seed.submission.id, now: new Date(now.getTime() - 1_000) });
   const list = await listViewerChatMessages(db, { vendorId: seed.vendor.id, liveId: seed.live.id, chatSessionToken, admissionToken, now });
   const updates = await listViewerChatUpdates(db, {
-    vendorId: seed.vendor.id, liveId: seed.live.id, since, admission: { admissionToken }, chatSessionToken, now,
+    vendorId: seed.vendor.id, liveId: seed.live.id, since, hiddenSince, admission: { admissionToken }, chatSessionToken, now,
   });
   return { list, updates };
 }
@@ -199,6 +199,39 @@ describe("live chat moderation on PostgreSQL", () => {
     const cursor = encodeLiveUpdatesCursor({ liveId: seed.live.id, createdAt: recent.createdAt, id: recent.id });
     expect((await publicView(seed, cursor)).updates.hiddenIds).toEqual([old.id]);
     expect([otherLiveRow.id, foreign.id].some((id) => snapshot.updates.hiddenIds.includes(id))).toBe(false);
+  });
+
+  it("sends only hides newer than the returned watermark once the poll echoes it, and every hide without it (A8-05)", async () => {
+    runtime.userId = randomUUID();
+    const seed = await seedVendor();
+    runtime.vendorId = seed.vendor.id;
+    const longHidden = await seed.message(seed.live.id, "早就隱藏");
+    // Hidden well before the lookback window (updatedAt set explicitly, as an old hide).
+    await db.liveChatMessage.update({ where: { id: longHidden.id }, data: { status: "hidden", updatedAt: new Date(Date.now() - LIVE_UPDATES_HIDDEN_LOOKBACK_MS - 60_000) } });
+    const fresh = await seed.message(seed.live.id, "等一下隱藏");
+
+    const full = await publicView(seed);
+    expect(full.updates.hiddenIds).toEqual([longHidden.id]);
+    const watermark = full.updates.hiddenSince;
+    expect(Number.isSafeInteger(watermark)).toBe(true);
+
+    // Echoing the watermark: the old hide is no longer resent.
+    expect((await publicView(seed, undefined, watermark)).updates.hiddenIds).toEqual([]);
+
+    expect((await setLiveChatMessageHiddenAction(idle, input({ messageId: fresh.id, liveId: seed.live.id, hidden: "true" }))).status).toBe("success");
+    // The action's updateMany moves updatedAt, which stands for the hide time.
+    expect((await db.liveChatMessage.findUniqueOrThrow({ where: { id: fresh.id } })).updatedAt.getTime()).toBeGreaterThanOrEqual(watermark);
+    const incremental = await publicView(seed, undefined, watermark);
+    expect(incremental.updates.hiddenIds).toEqual([fresh.id]);
+    expect(incremental.updates.hiddenSince).toBeGreaterThanOrEqual(watermark);
+    // A poll without the watermark (resync, new page) still gets both.
+    expect((await publicView(seed)).updates.hiddenIds).toEqual([fresh.id, longHidden.id]);
+
+    // Unhiding is unchanged: the row leaves the hidden list and is back in the reads.
+    expect((await setLiveChatMessageHiddenAction(idle, input({ messageId: fresh.id, liveId: seed.live.id, hidden: "false" }))).status).toBe("success");
+    const restored = await publicView(seed, undefined, watermark);
+    expect(restored.updates.hiddenIds).toEqual([]);
+    expect(restored.list.messages.map((message) => message.id)).toEqual([fresh.id]);
   });
 
   it("caps hiddenIds at the limit, most recently hidden first", async () => {

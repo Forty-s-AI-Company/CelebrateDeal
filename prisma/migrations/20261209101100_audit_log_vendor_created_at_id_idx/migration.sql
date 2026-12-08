@@ -1,0 +1,29 @@
+-- A8-05 (WO-D5 follow-up): the platform audit log search (/admin/audit-logs,
+-- src/lib/audit-log-search.ts searchAuditLogs) pages one vendor scope (or the
+-- platform rows, "vendorId" IS NULL) in a Taiwan day range, newest first, with
+-- a (createdAt, id) keyset cursor:
+--   WHERE "vendorId" = $1 (or IS NULL) AND "createdAt" >= $2 AND "createdAt" < $3
+--     [AND "createdAt" <= $c AND ("createdAt" < $c OR ("createdAt" = $c AND "id" < $i))]
+--   ORDER BY "createdAt" DESC, "id" DESC LIMIT 51
+-- ("vendorId", "createdAt") gives the range but not the id order, so rows
+-- sharing a timestamp were sorted after the scan. With "id" in the index the
+-- backward scan returns the page in order and stops after 51 rows.
+--
+-- Forward-only and additive: one plain b-tree index, no column, constraint or
+-- data change. schema.prisma declares it as @@index([vendorId, createdAt, id]).
+-- The older ("vendorId", "createdAt") index stays: it is a prefix of this one
+-- and could be dropped later, but this migration only adds.
+--
+-- AuditLog is written by most admin and vendor actions, so the index is built
+-- CONCURRENTLY: writes keep running while it builds. CONCURRENTLY cannot run
+-- inside a transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261206120000. lock_timeout therefore comes
+-- from the deploy session. IF NOT EXISTS makes a retry a no-op only once the
+-- index is valid: a failed or cancelled build leaves an INVALID index of this
+-- name, which must be dropped first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_id_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "AuditLog_vendorId_createdAt_id_idx"
+  ON "AuditLog" ("vendorId", "createdAt", "id");
