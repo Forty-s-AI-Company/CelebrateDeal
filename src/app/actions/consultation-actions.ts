@@ -551,7 +551,11 @@ export async function createConsultationBookingAction(formData: FormData): Promi
     answers: rawAnswers,
   });
   if (!parsed.success) return { status: "unavailable" };
-  const limited = await checkRateLimit(await publicBookingRequest(), `consultation-booking:${parsed.data.eventId}`, 8, 15 * 60 * 1000);
+  // A8-02 recheck MINOR-2: a per-source cap first, so one source cannot open a
+  // new per-event bucket (in Upstash or the memory fallback) with every request.
+  const bookingRequest = await publicBookingRequest();
+  if (await checkRateLimit(bookingRequest, "consultation-booking-source", 20, 15 * 60 * 1000)) return { status: "unavailable" };
+  const limited = await checkRateLimit(bookingRequest, `consultation-booking:${parsed.data.eventId}`, 8, 15 * 60 * 1000);
   if (limited) return { status: "unavailable" };
   // The event decides the vendor; a closed consultation_booking module takes no bookings (F-001).
   const owner = await getDb().consultationEvent.findFirst({ where: { id: parsed.data.eventId }, select: { vendorId: true } });

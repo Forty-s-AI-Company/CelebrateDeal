@@ -1040,8 +1040,20 @@ describe("loginAction", () => {
     expect(loginSourceEmailRateLimitKey("member@example.com")).not.toBe(key);
   });
 
+  it("still checks the password of an address at the registration limit of 320 characters (A8-02 recheck MINOR-1)", async () => {
+    const longestEmail = `${"a".repeat(308)}@example.com`;
+    expect(longestEmail).toHaveLength(320);
+
+    await expect(loginAction(loginFormData(longestEmail))).rejects.toThrow("redirect:/login?error=1");
+
+    expect(mocks.checkRateLimit).toHaveBeenNthCalledWith(2, expect.any(Request), loginSourceEmailRateLimitKey(longestEmail), 5, 15 * 60 * 1000);
+    expect(mocks.checkAccountRateLimit).toHaveBeenCalledWith("login_account", longestEmail);
+    expect(mocks.authenticateUser).toHaveBeenCalledWith(longestEmail, "test-fixture-incorrect-password");
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ targetId: longestEmail, after: { email: longestEmail } }));
+  });
+
   it("fails an over-long e-mail after the source limit, without a per-email key, account counter or credential check (A8-02 MAJOR-2)", async () => {
-    const longEmail = `${"a".repeat(300)}@example.com`;
+    const longEmail = `${"a".repeat(400)}@example.com`;
 
     await expect(loginAction(loginFormData(longEmail))).rejects.toThrow("redirect:/login?error=1");
 
@@ -1053,8 +1065,8 @@ describe("loginAction", () => {
       actorLabel: "anonymous",
       action: "login_failed",
       targetType: "Auth",
-      targetId: longEmail.slice(0, 254),
-      after: { email: longEmail.slice(0, 254), emailTruncated: true },
+      targetId: longEmail.slice(0, 320),
+      after: { email: longEmail.slice(0, 320), emailTruncated: true },
     });
   });
 
@@ -3401,7 +3413,8 @@ describe("requestPasswordResetAction", () => {
 });
 
 describe("confirmPasswordResetAction", () => {
-  const token = "synthetic-reset-reference";
+  // The issued format: randomBytes(32).toString("base64url"), 43 characters.
+  const token = "synthetic-reset-reference-0123456789abcdefg";
 
   function confirmFormData(password: string, confirmPassword = password) {
     const formData = new FormData();
@@ -3474,6 +3487,18 @@ describe("confirmPasswordResetAction", () => {
     expect(mocks.checkRateLimit).toHaveBeenCalledWith(expect.any(Request), "password-reset-confirm", 10, 60_000);
     expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
     expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
+
+  it("never puts a token outside the issued format back into a redirect URL (A8-02 recheck NIT-3)", async () => {
+    const formData = confirmFormData("bluewhal");
+    formData.set("token", "x".repeat(5_000));
+
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(/^redirect:\/password-reset\/confirm\?error=expired$/);
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+
+    mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await expect(confirmPasswordResetAction(formData)).rejects.toThrow(/^redirect:\/password-reset\/confirm\?error=rate_limited$/);
   });
 });
 

@@ -14,9 +14,12 @@ const runtime = vi.hoisted(() => ({
   bookingFindMany: vi.fn(),
   bookingUpdateMany: vi.fn(),
   transaction: vi.fn(),
+  checkRateLimit: vi.fn(),
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: runtime.revalidate }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-forwarded-for": "203.0.113.10" }) }));
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: runtime.checkRateLimit }));
 vi.mock("next/navigation", () => ({ redirect: runtime.redirect }));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: runtime.security }));
 vi.mock("@/lib/auth", () => ({ requireVendorManagerContext: runtime.manager }));
@@ -68,6 +71,7 @@ beforeEach(() => {
   runtime.bookingUpdateMany.mockResolvedValue({ count: 1 });
   runtime.eventFindFirst.mockResolvedValue(event);
   runtime.bookingFindMany.mockResolvedValue([]);
+  runtime.checkRateLimit.mockResolvedValue(null);
 });
 
 describe("consultation management actions", () => {
@@ -156,6 +160,35 @@ describe("public consultation slots", () => {
   it("fails closed before booking when an anonymous payload uses an invalid event", async () => {
     const result = await createConsultationBookingAction(form({ eventId: "", startTime: "2026-09-07T01:00:00.000Z", clientName: "林小安", clientEmail: "a@example.test", clientPhone: "0912345678", vendorId: "attacker-vendor" }));
     expect(result).toEqual({ status: "unavailable" });
+    expect(runtime.transaction).not.toHaveBeenCalled();
+  });
+
+  function bookingForm(eventId: string) {
+    return form({ eventId, startTime: "2026-09-07T01:00:00.000Z", clientName: "林小安", clientEmail: "a@example.test", clientPhone: "0912345678" });
+  }
+
+  it("checks the per-source cap before opening a per-event bucket (A8-02 recheck MINOR-2)", async () => {
+    runtime.checkRateLimit.mockResolvedValueOnce(new Response(null, { status: 429 }));
+
+    expect(await createConsultationBookingAction(bookingForm("forged-event-1"))).toEqual({ status: "unavailable" });
+
+    expect(runtime.checkRateLimit).toHaveBeenCalledExactlyOnceWith(expect.any(Request), "consultation-booking-source", 20, 15 * 60 * 1000);
+    expect(runtime.eventFindFirst).not.toHaveBeenCalled();
+    expect(runtime.transaction).not.toHaveBeenCalled();
+  });
+
+  it("checks the per-event limit only after the per-source cap passes", async () => {
+    runtime.checkRateLimit
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+
+    expect(await createConsultationBookingAction(bookingForm("event-1"))).toEqual({ status: "unavailable" });
+
+    expect(runtime.checkRateLimit).toHaveBeenNthCalledWith(1, expect.any(Request), "consultation-booking-source", 20, 15 * 60 * 1000);
+    expect(runtime.checkRateLimit).toHaveBeenNthCalledWith(2, expect.any(Request), "consultation-booking:event-1", 8, 15 * 60 * 1000);
+    const [sourceRequest] = runtime.checkRateLimit.mock.calls[0] as [Request];
+    expect(sourceRequest.headers.get("x-forwarded-for")).toBe("203.0.113.10");
+    expect(runtime.eventFindFirst).not.toHaveBeenCalled();
     expect(runtime.transaction).not.toHaveBeenCalled();
   });
 });

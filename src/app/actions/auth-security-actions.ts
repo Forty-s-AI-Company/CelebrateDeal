@@ -265,9 +265,15 @@ export async function requestPasswordResetAction(formData: FormData) {
   redirect("/password-reset/request?updated=sent");
 }
 
+// randomBytes(32).toString("base64url") in src/lib/password-reset.ts.
+const PASSWORD_RESET_TOKEN_FORMAT = /^[A-Za-z0-9_-]{43}$/;
+
 export async function confirmPasswordResetAction(formData: FormData) {
   await assertServerActionSecurity(formData);
   const token = text(formData, "token");
+  // Only a token in the issued format goes back into a redirect URL
+  // (A8-02 recheck NIT-3); anything else is an unusable link.
+  const tokenInUrl = PASSWORD_RESET_TOKEN_FORMAT.test(token) ? `token=${token}&` : "";
   // A8-02 (MINOR-4): the same source limit as /api/auth/password-reset/confirm,
   // before any token lookup or password hashing (fail-closed scope).
   const rateLimited = await checkRateLimit(
@@ -277,8 +283,9 @@ export async function confirmPasswordResetAction(formData: FormData) {
     60_000,
   );
   if (rateLimited) {
-    redirect(`/password-reset/confirm?token=${encodeURIComponent(token)}&error=${rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
+    redirect(`/password-reset/confirm?${tokenInUrl}error=${rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}`);
   }
+  if (!tokenInUrl) redirect("/password-reset/confirm?error=expired");
   const password = text(formData, "password");
   const confirmPassword = text(formData, "confirmPassword");
   const { consumePasswordResetToken, findPasswordResetTokenAccount } = await import("@/lib/password-reset");

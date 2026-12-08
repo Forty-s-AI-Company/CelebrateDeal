@@ -108,6 +108,7 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   "buyer-support-global",
   "buyer-support-grant",
   "consultation-booking",
+  "consultation-booking-source",
   // Registration forms
   "form-submissions",
   "form-submissions-session",
