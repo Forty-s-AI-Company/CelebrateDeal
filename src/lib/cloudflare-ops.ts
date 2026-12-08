@@ -10,6 +10,7 @@ import {
 } from "@/lib/cloudflare-stream";
 import { getDb } from "@/lib/db";
 import { isUnavailableVideoStatus } from "@/lib/video-deletion-status";
+import { requireBindableVideos, VideoUnavailableForBindingError } from "@/lib/live-video-readiness";
 import { DERIVED_KEY_ROTATIONS, decryptWithRotation, encryptWithRotation, expiryFitsPreRotationIssue } from "@/lib/derived-key-rotation";
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 
@@ -411,13 +412,21 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
       });
 
   if (input.liveId) {
-    await db.live.updateMany({
-      where: { id: input.liveId, vendorId: input.vendorId },
-      data: {
-        videoId: video.id,
-        streamMode: "live",
-        cloudflareLiveInputUid: liveInput.uid,
-      },
+    // A8-09：綁定與影片列鎖在同一個交易；影片在這一刻已進入永久刪除流程就放棄綁定。
+    const liveId = input.liveId;
+    await db.$transaction(async (tx) => {
+      await requireBindableVideos(tx, input.vendorId, [video.id]);
+      await tx.live.updateMany({
+        where: { id: liveId, vendorId: input.vendorId },
+        data: {
+          videoId: video.id,
+          streamMode: "live",
+          cloudflareLiveInputUid: liveInput.uid,
+        },
+      });
+    }).catch((error: unknown) => {
+      if (error instanceof VideoUnavailableForBindingError) throw new CloudflareResourceError("video_archived");
+      throw error;
     });
   }
 

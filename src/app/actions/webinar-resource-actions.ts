@@ -102,6 +102,13 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
     if (action === "archive") {
       if (video.status === "archived" || isVideoInDeletion(video.status)) return { kind: "noop" as const };
 
+      // A8-09：只在狀態仍是剛讀到的（且不是 archived／deleting／deleted）時才寫入；
+      // 讀取之後剛好進入永久刪除流程的影片不能被封存蓋回，0 筆就當作沒有動作。
+      const archived = await tx.video.updateMany({
+        where: { id: video.id, vendorId: vendor.id, status: video.status },
+        data: { status: "archived" },
+      });
+      if (archived.count !== 1) return { kind: "noop" as const };
       await tx.videoArchiveState.upsert({
         where: { vendorId_videoId: { vendorId: vendor.id, videoId: video.id } },
         create: {
@@ -110,10 +117,6 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
           previousStatus: video.status,
         },
         update: { previousStatus: video.status },
-      });
-      await tx.video.update({
-        where: { id: video.id, vendorId: vendor.id },
-        data: { status: "archived" },
       });
       return { kind: "updated" as const, previousStatus: video.status, nextStatus: "archived" };
     }

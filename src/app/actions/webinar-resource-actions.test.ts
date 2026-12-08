@@ -100,8 +100,8 @@ describe("video archive/restore server actions", () => {
       create: { vendorId: "vendor-1", videoId: "video-1", previousStatus: "ready" },
       update: { previousStatus: "ready" },
     });
-    expect(mocks.tx.video.update).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.tx.video.updateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: "ready" },
       data: { status: "archived" },
     });
     expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({
@@ -109,6 +109,32 @@ describe("video archive/restore server actions", () => {
       action: "video_archived",
       targetId: "video-1",
     }));
+  });
+
+  it("does not archive, save archive state or audit when the status changed after the read (A8-09 MINOR-B)", async () => {
+    mocks.tx.video.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    await expect(archiveVideoAction(formData())).rejects.toThrow("redirect:/videos");
+
+    expect(mocks.tx.videoArchiveState.upsert).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it.each(["deleting", "deleted"])("never writes when the video is already %s", async (status) => {
+    mocks.tx.video.findFirst.mockResolvedValue({
+      id: "video-1",
+      status,
+      sourceType: "cloudflare_stream",
+      cloudflareReadyToStream: true,
+      cloudflareLiveInputUid: null,
+      liveInputStatus: null,
+    });
+
+    await expect(archiveVideoAction(formData())).rejects.toThrow("redirect:/videos");
+
+    expect(mocks.tx.video.updateMany).not.toHaveBeenCalled();
+    expect(mocks.tx.videoArchiveState.upsert).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
   it("restores the archived tenant video to its captured provider status", async () => {

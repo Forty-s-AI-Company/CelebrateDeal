@@ -65,6 +65,8 @@ export function cloudflareStreamConfigured(env: Readonly<Record<string, string |
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const STREAM_VIDEO_UID_PATTERN = /^[a-f0-9]{32}$/i;
+/** Cloudflare Stream 回報「影片不存在」的錯誤碼；上線前須在 staging 以已刪除的 uid 實測確認（見 runbook）。 */
+const STREAM_VIDEO_NOT_FOUND_CODE = 10003;
 
 function cloudflareEnv() {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -221,13 +223,12 @@ export async function deleteStreamVideo(
     throw new CloudflareStreamError("network");
   }
   if (response.status === 404) {
-    // 帳號 ID 或路徑錯誤也會回 404；回應若帶有「不是影片不存在」的錯誤，不能當成已刪除。
-    const body = await response.json().catch(() => null) as { errors?: Array<{ code?: unknown; message?: unknown }> } | null;
+    // 帳號 ID 錯誤、路徑錯誤、閘道或代理也會回 404。只有回應本文明確帶著
+    // 「影片不存在」的錯誤碼才算已刪除；空本文、非 JSON 或其他錯誤碼一律當失敗（可重試），
+    // 寧可讓商家重試，也不要在檔案其實還在時把紀錄標成已刪除。
+    const body = await response.json().catch(() => null) as { errors?: Array<{ code?: unknown }> } | null;
     const errors = Array.isArray(body?.errors) ? body.errors : [];
-    const videoMissing = errors.length === 0 || errors.some((error) => (
-      error.code === 10003 || (typeof error.message === "string" && /not\s*found|does not exist/i.test(error.message))
-    ));
-    if (videoMissing) return "not_found";
+    if (errors.some((error) => error.code === STREAM_VIDEO_NOT_FOUND_CODE)) return "not_found";
     throw new CloudflareStreamError("provider_rejected", 404);
   }
   if (!response.ok) throw new CloudflareStreamError("provider_rejected", response.status);

@@ -86,3 +86,20 @@ export async function lockVideosForBinding(
   `);
   return rows.length === ids.length;
 }
+
+/** 影片在綁定前一刻已不可綁定（正在或已被永久刪除，或不屬於此商家）；丟出讓交易整個回復。 */
+export class VideoUnavailableForBindingError extends Error {
+  constructor() {
+    super("video_unavailable_for_binding");
+    this.name = "VideoUnavailableForBindingError";
+  }
+}
+
+/** `lockVideosForBinding` 的丟例外版本：鎖定失敗時不能 commit 任何已寫入的列（例如已消耗的草稿）。 */
+export async function requireBindableVideos(
+  tx: Pick<Prisma.TransactionClient, "$queryRaw">,
+  vendorId: string,
+  videoIds: ReadonlyArray<string | null | undefined>,
+): Promise<void> {
+  if (!(await lockVideosForBinding(tx, vendorId, videoIds))) throw new VideoUnavailableForBindingError();
+}
