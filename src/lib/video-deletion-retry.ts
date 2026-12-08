@@ -119,7 +119,8 @@ async function claimAttempt(db: RetryDb, candidate: Candidate, now: Date): Promi
       AND ("leaseUntil" IS NULL OR "leaseUntil" <= ${utcTimestamp(now)})
     RETURNING "attempts"
   `);
-  return rows.length === 1 ? { attempts: Number(rows[0].attempts), lease } : null;
+  const row = rows.length === 1 ? rows[0] : undefined;
+  return row ? { attempts: Number(row.attempts), lease } : null;
 }
 
 async function markExhausted(db: RetryDb, candidate: Candidate, attempts: number, errorCode: string, now: Date) {
