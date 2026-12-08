@@ -4,6 +4,13 @@ import { normalizePresentationRole } from "@/lib/interaction-role";
 export type ScheduledPresentationRole = "official" | "audience";
 
 /**
+ * A8-05: largest `hiddenSince` watermark the live poll accepts (epoch ms, at
+ * most 13 digits, up to year 2286). Shared by the server check and the
+ * client so a value the client sends is never one the server rejects.
+ */
+export const LIVE_UPDATES_HIDDEN_SINCE_MAX = 9_999_999_999_999;
+
+/**
  * The minimum role projection accepted by the scheduled-message boundary.
  * Keep this structural instead of accepting a Prisma model so callers cannot
  * accidentally pass database-only fields through to the public DTO.

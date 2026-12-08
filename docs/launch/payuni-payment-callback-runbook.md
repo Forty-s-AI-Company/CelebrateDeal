@@ -55,6 +55,27 @@
 
 A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。
 
+### 平台退款：PayUni 已退款但本系統沒有記帳（A8-03，`refund_completed_at_provider_not_booked`）
+
+平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟／課程分潤紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示沒有送出的原因。極少數情況下，PayUni 接受退款後、本系統記帳時失敗，例如資料庫同時有其他處理一直衝突（重試 3 次仍失敗）、PayUni 回覆的退款序號已記在另一筆退款上、送出後訂單狀態或課程分潤（拒付沖銷）被改掉，或資料庫暫時錯誤。（同一筆交易有處理中的退款時，PayUni 的退款通知會被擋下等候對帳，不會在這段期間先記帳。）此時退款頁會顯示「PayUni 已退款、尚未記帳，請勿再退」，並且：
+
+- 這筆退款保留維持「處理中」（`RefundRecord` 為 `pending`），同一筆交易在處理完之前不能再退款；交易、訂單與佣金都還沒扣掉這筆退款。
+- 建立一筆待人工對帳事件 `manual:refund-completion:<退款保留 id>`（reason `refund_completed_at_provider_not_booked`，`failure` 寫失敗原因，`matchedTransaction` 是交易 id），並送一次 Sentry error（fingerprint `payuni-refund-completion-failed` + 失敗原因，只有 `provider`、`status`＝失敗原因、`refundRecordId`＝退款保留 id，以及寫入事件成功時的 `webhookEventId`）。A8 詳細頁會用白話顯示失敗原因，並提醒：結案不會解除退款保留，這筆交易在退款對帳記帳或解除保留前仍不能再退款。
+
+處理步驟：
+
+1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，按「開啟退款對帳」。告警沒有 `webhookEventId`（寫入對帳事件也失敗）時，沒有事件可開：到退款頁「處理中的退款」找告警時間前後送出的那筆（畫面不顯示保留 id；需要時工程可用告警的 `refundRecordId` 直接查到交易），開該交易的退款對帳（系統不會自動補建事件）。
+2. 看 A8 詳細頁上「沒有記帳的原因」。交易衝突或系統錯誤通常可以直接在退款對帳頁向 PayUni 查詢、確認退款金額後記帳；訂單不能收退款、訂閱／佣金／課程分潤無法承接或退款序號重複時，退款對帳通常也記不進去，先查明原因並找工程協助。不論哪一種，**不要再送一次退款**。
+3. 處理完回到事件頁結案：只能選「其他（請在備註說明）」，備註寫下處理方式與 PayUni 退款編號；其他原因會被拒絕（`closeError=reason_not_allowed`）。結案不會改任何金額或退款紀錄。
+
+#### 中性告警：退款送出 30 分鐘後仍在處理中（`payuni-refund-reservation-stale`）
+
+平台退款在等 PayUni 回應時，如果程式被中斷（平台逾時、當機），不會留下上面的對帳事件或 error 告警，只剩一筆「處理中的退款」。payment-reconcile 排程（每 5 分鐘）會對送出 30～45 分鐘、仍在處理中的這種保留送一則 **warning**（`operation=refund_reservation_stale`、`status=result_unknown`、`refundRecordId`），每筆只在這段時間內報幾次。它的意思是「**結果未知**」，不是「PayUni 已退款」：
+
+1. 到退款頁「處理中的退款」找告警時間前約 30 分鐘送出的那筆，開該交易的退款對帳，向 PayUni 查詢。
+2. PayUni 有退款就在退款對帳頁記帳；確認沒有退款，依退款對帳頁的規則（多次查詢確認後）解除保留。
+3. 這段期間**不要再送一次退款**（系統也會擋下：同一筆交易有處理中的退款時不能再退）。
+
 ### 告警設定（A8-a）
 
 付款通知處理失敗（`operation=processing_failed`）、需要人工對帳（`payment-webhook-manual-reconciliation`）與重試用盡（webhook-retry `exhausted`）都送到 Sentry，同一個供應商＋錯誤碼歸在同一個 issue。**Sentry 的通知規則要設為「每次事件」或「依頻率（例如 1 小時內 N 次）」，不能只設「新 issue」**，否則同一類錯誤第二次以後不會再通知。處理失敗只在事件第一次被處理時告警，PayUni 重送同一筆不再告警；之後靠 webhook-retry job 重試並在用盡時告警，而**正式環境目前沒有重試排程（R-02）**，所以收到處理失敗告警時要人工到 Webhook 對帳中心確認並按「手動重送」。
