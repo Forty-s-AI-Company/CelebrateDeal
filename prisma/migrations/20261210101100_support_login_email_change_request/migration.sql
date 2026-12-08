@@ -9,9 +9,12 @@
 --     the outcome: approved (by whom) or cancelled (by whom; NULL cancelledBy
 --     = expired and closed when a newer request was stored). Nothing is
 --     deleted; a user's rows go with the user (CASCADE).
---   * At most one open row (neither approved nor cancelled) per user is kept
---     by the application under the user's row lock, the lock every login email
---     writer takes first; no partial index.
+--   * At most one open row (neither approved nor cancelled) per user: the
+--     application keeps it under the user's row lock, the lock every login
+--     email writer takes first, and the partial unique index
+--     "SupportLoginEmailChangeRequest_one_open_per_user" backs it up for any
+--     other writer. An expired open row still counts until a newer request
+--     closes it (sets "cancelledAt") in the same transaction.
 --   * "requestedById", "approvedById", "cancelledById" are references only
 --     (no FK): an admin account may be removed later; the audit log keeps who
 --     acted.
@@ -69,6 +72,10 @@ CREATE INDEX "SupportLoginEmailChangeRequest_userId_createdAt_idx" ON "SupportLo
 
 -- CreateIndex
 CREATE INDEX "SupportLoginEmailChangeRequest_expiresAt_idx" ON "SupportLoginEmailChangeRequest"("expiresAt");
+
+-- One open request per user (Prisma cannot express a partial index; asserted
+-- by src/lib/prisma-unmanaged-indexes.db.test.ts).
+CREATE UNIQUE INDEX "SupportLoginEmailChangeRequest_one_open_per_user" ON "SupportLoginEmailChangeRequest"("userId") WHERE "approvedAt" IS NULL AND "cancelledAt" IS NULL;
 
 -- AddForeignKey
 ALTER TABLE "SupportLoginEmailChangeRequest" ADD CONSTRAINT "SupportLoginEmailChangeRequest_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;

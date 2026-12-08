@@ -1,7 +1,11 @@
 import { Prisma } from "@prisma/client";
 import { normalizeLoginEmail } from "@/lib/account-email-change-token";
 import { accountEmailChangeLockedUntil, isTransientTransactionError } from "@/lib/account-email-change";
-import { ACCOUNT_MFA_REMOVED_AUDIT_ACTION, ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION } from "@/lib/account-security-hold";
+import {
+  ACCOUNT_MFA_ADMIN_RESET_AUDIT_ACTION,
+  ACCOUNT_MFA_REMOVED_AUDIT_ACTION,
+  ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION,
+} from "@/lib/account-security-hold";
 import { auditSnapshot } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import {
@@ -40,7 +44,8 @@ import { unusablePasswordHash } from "@/lib/password";
  * Never for an admin's own account, an account with a platform role, an
  * account that is not active or has an MFA factor (its owner changes the
  * address after the MFA step-up), nor for an account in dispute: support
- * removed its MFA within 7 days (removal tool or hold release), it still has
+ * removed its MFA within 7 days (removal tool, hold release, or an operator's
+ * manual reset recorded as `mfa_admin_reset`), it still has
  * a usable revert / cancel link, or it is in the 7-day change lock after a
  * revert. Those wait, so a caller cannot chain "remove my MFA" with "move my
  * mailbox", nor take a revert window away from the owner.
@@ -188,6 +193,8 @@ export async function loginEmailSupportDispute(db: DisputeReader, userId: string
       createdAt: { gte: since },
       OR: [
         { action: ACCOUNT_MFA_REMOVED_AUDIT_ACTION },
+        // An operator's manual factor deletion; the SOPs require this entry.
+        { action: ACCOUNT_MFA_ADMIN_RESET_AUDIT_ACTION },
         { action: ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION, after: { path: ["factorsRemoved"], gt: 0 } },
       ],
     },
@@ -363,6 +370,8 @@ export async function requestSupportLoginEmailChange(input: RequestInput): Promi
     outcome = await getDb().$transaction((tx) => storeRequest(tx, input, validated), TRANSACTION_OPTIONS);
   } catch (error) {
     if (isTransientTransactionError(error)) return { status: "retry" };
+    // The partial unique index on open requests; the user's row lock normally prevents this.
+    if (isUniqueViolation(error)) return { status: "pending_exists" };
     throw error;
   }
   if (outcome.notice) {
@@ -389,7 +398,10 @@ async function storeRequest(tx: Tx, input: RequestInput, validated: ValidatedReq
   if (dispute) return done(dispute);
   const open = await tx.supportLoginEmailChangeRequest.findFirst({ where: openRequestWhere(input.userId), select: { id: true, expiresAt: true } });
   if (open && open.expiresAt > now) return done("pending_exists");
-  if (open) await tx.supportLoginEmailChangeRequest.update({ where: { id: open.id }, data: { cancelledAt: now } });
+  // Conditional: an admin who cancelled it meanwhile keeps their cancellation time.
+  const closed = open
+    ? (await tx.supportLoginEmailChangeRequest.updateMany({ where: { id: open.id, approvedAt: null, cancelledAt: null }, data: { cancelledAt: now } })).count
+    : 0;
   if (await addressTaken(tx, input.userId, { current: target.email, next: validated.newEmail }, now)) return done("email_taken");
 
   const expiresAt = new Date(now.getTime() + REQUEST_TTL_MS);
@@ -418,7 +430,7 @@ async function storeRequest(tx: Tx, input: RequestInput, validated: ValidatedReq
         reason: validated.reason,
         verificationNote: validated.verificationNote,
         expiresAt: expiresAt.toISOString(),
-        expiredRequestClosed: Boolean(open),
+        expiredRequestClosed: closed === 1,
       }),
       ipAddress: input.ipAddress ?? null,
       userAgent: input.userAgent ?? null,

@@ -455,7 +455,9 @@ model UserEmailChangeRequest {
 /// One admin stores it (reason and ticket / identity-check note required);
 /// a DIFFERENT platform admin approves it before `expiresAt`, which applies
 /// the change, or any platform admin cancels it. At most one open row per
-/// user, enforced under the user's row lock (no partial index). The admin ids
+/// user, kept under the user's row lock and backed by the partial unique
+/// index "SupportLoginEmailChangeRequest_one_open_per_user" (in the migration
+/// only; Prisma cannot express it). The admin ids
 /// are references only (no FK); CHECKs in migration 20261210101100 keep
 /// approval and cancellation exclusive and the approver distinct.
 model SupportLoginEmailChangeRequest {

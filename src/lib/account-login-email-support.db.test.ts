@@ -20,7 +20,14 @@ import {
   lookupAccountForLoginEmailChange,
   requestSupportLoginEmailChange,
 } from "@/lib/account-login-email-support";
-import { ACCOUNT_MFA_REMOVED_AUDIT_ACTION, ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION, ACCOUNT_SECURITY_HOLD_STATUS } from "@/lib/account-security-hold";
+import {
+  ACCOUNT_MFA_ADMIN_RESET_AUDIT_ACTION,
+  ACCOUNT_MFA_REMOVED_AUDIT_ACTION,
+  ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION,
+  ACCOUNT_SECURITY_HOLD_STATUS,
+  releaseAccountSecurityHold,
+  removeAccountMfaBySupport,
+} from "@/lib/account-security-hold";
 import { authenticateUser } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { maskEmailRecipient } from "@/lib/email-delivery-pii";
@@ -397,6 +404,7 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
   it.each([
     ["support removed its MFA within 7 days", "recent_mfa_removal"],
     ["a security hold release removed its factor within 7 days", "recent_mfa_removal"],
+    ["an operator reset its MFA by hand within 7 days (mfa_admin_reset)", "recent_mfa_removal"],
     ["a completed change can still be reverted", "revert_window_open"],
     ["a pending self-service change still has its cancel link", "revert_window_open"],
     ["a revert happened within the 7-day change lock", "change_locked"],
@@ -410,6 +418,8 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
       switch (dispute) {
         case "support removed its MFA within 7 days": return supportAudit(user.id, ACCOUNT_MFA_REMOVED_AUDIT_ACTION, { factorRemoved: true });
         case "a security hold release removed its factor within 7 days": return supportAudit(user.id, ACCOUNT_SECURITY_HOLD_RELEASED_AUDIT_ACTION, { factorsRemoved: 1 });
+        // As docs/admin-mfa-recovery-sop.md §5 tells the operator to write it.
+        case "an operator reset its MFA by hand within 7 days (mfa_admin_reset)": return supportAudit(user.id, ACCOUNT_MFA_ADMIN_RESET_AUDIT_ACTION, { ticket: "CS-1024" });
         case "a completed change can still be reverted": return createChangeRow(user.id, syntheticEmail("support-before"), user.email, { consumed: true });
         case "a pending self-service change still has its cancel link": return createChangeRow(user.id, user.email, syntheticEmail("support-self"));
         case "a revert happened within the 7-day change lock": return createChangeRow(user.id, user.email, syntheticEmail("support-reverted"), { expired: true, revertedAt: new Date(Date.now() - DAY_MS) });
@@ -426,6 +436,46 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     // At request time.
     await expect(cancelSupportLoginEmailChange({ requestId, actorId: approver.id })).resolves.toEqual({ status: "cancelled" });
     await expect(requestChange(user, requester.id, newEmail)).resolves.toEqual({ status });
+  });
+
+  it("backs the one-open-request rule with a partial unique index that closed requests do not count against", async () => {
+    const requester = await createAdmin();
+    const user = await createUser();
+    const requestId = await storedRequest(user, requester.id, syntheticEmail("support-new"));
+    const row = (newEmail: string) => ({
+      userId: user.id, previousEmail: user.email, newEmail, reason: REASON, verificationNote: NOTE, requestedById: requester.id, expiresAt: new Date(Date.now() + HOUR_MS),
+    });
+    // A second open row written around the application (a script, say) is refused by the database.
+    await expect(getDb().supportLoginEmailChangeRequest.create({ data: row(syntheticEmail("support-direct")) })).rejects.toMatchObject({ code: "P2002" });
+    await expect(cancelSupportLoginEmailChange({ requestId, actorId: requester.id })).resolves.toEqual({ status: "cancelled" });
+    await expect(getDb().supportLoginEmailChangeRequest.create({ data: row(syntheticEmail("support-direct")) })).resolves.toMatchObject({ userId: user.id });
+  });
+
+  it("refuses an account right after the MFA removal tool removed its factor (the real path, not a stand-in audit row)", async () => {
+    const requester = await createAdmin();
+    const user = await createUser();
+    await withFactor(user.id);
+    await expect(removeAccountMfaBySupport({
+      userId: user.id, actorId: requester.id, confirmation: maskEmailRecipient(user.email), reason: "Owner lost the phone; identity checked on CS-1024.",
+    })).resolves.toEqual({ status: "removed" });
+    expect(await getDb().userMfaFactor.count({ where: { userId: user.id } })).toBe(0);
+
+    await expect(describeAccountForLoginEmailChange(user.id)).resolves.toMatchObject({ hasMfaFactor: false, dispute: "recent_mfa_removal" });
+    await expect(requestChange(user, requester.id, syntheticEmail("support-new"))).resolves.toEqual({ status: "recent_mfa_removal" });
+    expect(await getDb().supportLoginEmailChangeRequest.count({ where: { userId: user.id } })).toBe(0);
+  });
+
+  it("refuses an account right after a security hold release removed its factor (the real path)", async () => {
+    const requester = await createAdmin();
+    const user = await createUser({ status: ACCOUNT_SECURITY_HOLD_STATUS });
+    await withFactor(user.id);
+    await expect(releaseAccountSecurityHold({ userId: user.id, actorId: requester.id, removeMfaFactor: true })).resolves.toEqual({ status: "released" });
+    expect(await getDb().user.findUniqueOrThrow({ where: { id: user.id } })).toMatchObject({ status: "active" });
+    expect(await getDb().userMfaFactor.count({ where: { userId: user.id } })).toBe(0);
+
+    await expect(describeAccountForLoginEmailChange(user.id)).resolves.toMatchObject({ hasMfaFactor: false, dispute: "recent_mfa_removal" });
+    await expect(requestChange(user, requester.id, syntheticEmail("support-new"))).resolves.toEqual({ status: "recent_mfa_removal" });
+    expect(await getDb().supportLoginEmailChangeRequest.count({ where: { userId: user.id } })).toBe(0);
   });
 
   it("does not count an MFA removal older than 7 days or a hold release that removed no factor", async () => {

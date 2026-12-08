@@ -147,6 +147,24 @@ describe("support login email change races (PostgreSQL)", () => {
     expect(sent.filter((mail) => mail.to === newEmail)).toHaveLength(1);
   }, 30_000);
 
+  it("two admins requesting a change for the same account at once store exactly one request", async () => {
+    const admins = [await createAdmin(), await createAdmin()];
+    const user = await createUser();
+    const results = await Promise.all(admins.map((admin) => requestSupportLoginEmailChange({
+      userId: user.id,
+      actorId: admin.id,
+      confirmation: maskEmailRecipient(user.email),
+      newEmail: syntheticEmail("support-new"),
+      newEmailRepeat: created.emails.at(-1),
+      reason: REASON,
+      verificationNote: NOTE,
+    })));
+    expect(results.map((result) => result.status).sort()).toEqual(["pending_exists", "requested"]);
+    expect(await getDb().supportLoginEmailChangeRequest.count({ where: { userId: user.id, approvedAt: null, cancelledAt: null } })).toBe(1);
+    // Only the stored request notified the current mailbox.
+    expect(sent.filter((mail) => mail.to === user.email)).toHaveLength(1);
+  }, 30_000);
+
   it("an approval racing the owner's own confirmation never moves the account to the support address", async () => {
     const requester = await createAdmin();
     const approver = await createAdmin();
