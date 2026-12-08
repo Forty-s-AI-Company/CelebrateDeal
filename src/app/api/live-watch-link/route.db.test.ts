@@ -26,8 +26,6 @@ import { LIVE_REGISTRATION_ATTENDANCE_REFRESH_MS, recordAttendanceForAdmission }
 import { createLiveWatchLinkToken, createLiveWatchLinkUrl, verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import { resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
 
-vi.setConfig({ testTimeout: 30_000 });
-
 const db = getDb();
 const vendorIds: string[] = [];
 const MINUTE = 60_000;

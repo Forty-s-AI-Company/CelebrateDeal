@@ -191,6 +191,8 @@ let cooldownUntil = 0;
 let consecutiveFailures = 0;
 let probeInFlight = false;
 let lastUpstashError: unknown = null;
+/** When this instance started answering from memory because Upstash failed; null while Upstash answers. */
+let memoryFallbackSince: number | null = null;
 const alertStates = new Map<ProviderProblem, AlertState>();
 
 export type RateLimitOptions = {
@@ -306,6 +308,16 @@ export function getRateLimitProviderStatus() {
     // configuration signal; external WAF evidence remains a release concern.
     configured: provider === "upstash_redis" ? upstashConfigured : true,
   };
+}
+
+/**
+ * Whether this instance is answering from its per-instance memory because
+ * Upstash failed, and since when (ISO time). Status only: no URL, key or
+ * provider error text. Per instance: another instance may still use Upstash.
+ */
+export function getRateLimitMemoryFallbackStatus(): { active: boolean; since: string | null } {
+  if (memoryFallbackSince === null) return { active: false, since: null };
+  return { active: true, since: new Date(memoryFallbackSince).toISOString() };
 }
 
 function tooManyRequests(retryAfterSeconds: number) {
@@ -440,7 +452,10 @@ function recordUpstashFailure(error: unknown, attempt: Attempt) {
 function recordUpstashSuccess(attempt: Attempt) {
   // Only the probe ends a cooldown; an older request that succeeds late does not.
   if (attempt === "probe") cooldownUntil = 0;
-  if (cooldownUntil === 0) consecutiveFailures = 0;
+  if (cooldownUntil === 0) {
+    consecutiveFailures = 0;
+    memoryFallbackSince = null;
+  }
 }
 
 /** Calls Upstash unless this instance is cooling down; null when the fallback must decide. */
@@ -488,6 +503,7 @@ async function upstashWithFallback(
     reportProviderProblem(lastUpstashError, "fail_closed", scope);
     return UNAVAILABLE;
   }
+  memoryFallbackSince ??= Date.now();
   reportProviderProblem(lastUpstashError, "memory_fallback", scope);
   const fallback = memoryDecision(identity, key, limit, windowMs);
   if (fallback.scopeFull) reportProviderProblem(lastUpstashError, "memory_scope_full", scope);
@@ -533,6 +549,7 @@ export function resetInMemoryRateLimitForTests() {
   consecutiveFailures = 0;
   probeInFlight = false;
   lastUpstashError = null;
+  memoryFallbackSince = null;
   alertStates.clear();
 }
 

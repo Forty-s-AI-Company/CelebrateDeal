@@ -29,8 +29,6 @@ import {
 } from "@/lib/live-watch-progress";
 import { runWatchProgressAutomation, watchProgressEventId } from "@/lib/watch-progress-automation";
 
-vi.setConfig({ testTimeout: 30_000 });
-
 const db = getDb();
 const vendorIds: string[] = [];
 const SECOND = 1_000;
