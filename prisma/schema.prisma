@@ -603,6 +603,7 @@ model Video {
   vendor                      Vendor             @relation(fields: [vendorId], references: [id], onDelete: Cascade)
   thumbnailAsset              ImageAsset?        @relation("VideoThumbnailImageAsset", fields: [vendorId, thumbnailAssetId], references: [vendorId, id], onDelete: Restrict)
   archiveState                VideoArchiveState?
+  deletionRetry               VideoDeletionRetry?
   lives                       Live[]
   waitingRoomLives            Live[]             @relation("LiveWaitingVideo")
   registrationFormPromoVideos RegistrationForm[] @relation("RegistrationFormPromoVideo")
@@ -625,6 +626,28 @@ model VideoArchiveState {
 
   @@unique([vendorId, videoId])
   @@index([vendorId, previousStatus])
+}
+
+/// Automatic retry bookkeeping for a video stuck in `deleting` (A9-06). The
+/// scheduled job claims a row by moving `nextAttemptAt` forward (lease), counts
+/// each claimed attempt, and sets `exhaustedAt` after the last allowed failure
+/// so the merchant can see that automatic retries stopped.
+model VideoDeletionRetry {
+  id            String    @id @default(cuid())
+  vendorId      String
+  videoId       String
+  attempts      Int       @default(0)
+  lastAttemptAt DateTime?
+  nextAttemptAt DateTime
+  lastErrorCode String?
+  exhaustedAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  video Video @relation(fields: [vendorId, videoId], references: [vendorId, id], onDelete: Cascade)
+
+  @@unique([vendorId, videoId])
+  @@index([exhaustedAt, nextAttemptAt])
 }
 
 /// A community belongs to a specific purchased course. Compound keys keep

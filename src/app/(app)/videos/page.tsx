@@ -26,6 +26,7 @@ const statusLabels: Record<VideoStatus, string> = {
 const pageMessages: Record<string, { tone: "success" | "error"; text: string }> = {
   video_deleted: { tone: "success", text: "影片已永久刪除，影片服務上的檔案也已移除。" },
   video_deleted_record_only: { tone: "success", text: "影片已從本平台永久移除；沒有刪除影片服務上的任何檔案。" },
+  video_already_deleted: { tone: "success", text: "這支影片已經永久刪除。" },
   video_delete_conflict: { tone: "error", text: "影片狀態剛好被其他操作改動，沒有完成刪除。請重新整理後再確認。" },
   video_delete_referenced: { tone: "error", text: "這支影片仍被直播或報名頁使用，請先解除綁定再刪除。" },
   video_delete_not_archived: { tone: "error", text: "只有已封存的影片可以永久刪除，請先封存。" },
@@ -92,6 +93,7 @@ export default async function VideosPage({
           registrationFormPromoVideos: true,
         },
       },
+      deletionRetry: { select: { exhaustedAt: true } },
     },
   });
   const hasFilters = Boolean(search || status);
@@ -156,6 +158,13 @@ export default async function VideosPage({
                       <div><dt className="inline">影片長度：</dt><dd className="inline">{formatDuration(video.durationSec)}</dd></div>
                       <div><dt className="inline">來源：</dt><dd className="inline">{video.sourceType === "cloudflare_stream" ? "Cloudflare Stream" : "外部影片"}</dd></div>
                     </dl>
+                    {video.status === "deleting" ? (
+                      <p role="status" className={`mt-2 text-sm ${video.deletionRetry?.exhaustedAt ? "font-medium text-red-700" : "text-slate-600"}`}>
+                        {video.deletionRetry?.exhaustedAt
+                          ? "系統已多次自動重試仍無法刪除影片服務上的檔案，已停止自動重試。請按「重試永久刪除」再試一次；仍失敗請聯絡客服。"
+                          : "影片服務上的檔案尚未刪除完成，系統會自動重試；你也可以按「重試永久刪除」。"}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap gap-2 sm:justify-end">
                     {video.status === "deleting" ? null : <><Link href={`/videos/${encodeURIComponent(video.id)}/edit`} className="inline-flex min-h-10 items-center justify-center rounded-md bg-primary px-3 text-sm font-semibold text-white transition hover:bg-primary-dark">編輯</Link>

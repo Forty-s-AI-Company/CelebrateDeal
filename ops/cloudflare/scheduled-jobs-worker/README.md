@@ -9,7 +9,7 @@
 | cron（UTC） | 台灣時間 | 呼叫（POST，依序） |
 |---|---|---|
 | `*/5 * * * *` | 每 5 分鐘 | `/api/jobs/email-deliveries`、`/api/cron/line-notifications`、`/api/jobs/webhook-retry`、`/api/jobs/payment-reconcile`、`/api/jobs/stream-ready-sync` |
-| `22 17 * * *` | 每日 01:22 | `/api/jobs/electronic-invoices` |
+| `22 17 * * *` | 每日 01:22 | `/api/jobs/electronic-invoices`、`/api/jobs/video-deletion-retry` |
 
 `/api/jobs/payment-reconcile` 只有在 staging 的 Vercel 環境變數 `PAYMENT_RECONCILE_ENABLED=true` 時才會真的向 PayUni 查詢；沒設時一樣回 200（`skipped: "disabled"`），所以 Worker 照常呼叫即可，開關在 Vercel，不在這裡。
 

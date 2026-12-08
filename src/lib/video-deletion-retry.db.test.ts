@@ -1,0 +1,345 @@
+import { randomUUID } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CloudflareStreamError } from "@/lib/cloudflare-stream";
+import { permanentlyDeleteVideo } from "./video-deletion";
+import {
+  recordManualDeletionFailure,
+  runVideoDeletionRetry,
+  VIDEO_DELETE_RETRY_BASE_DELAY_MS,
+  VIDEO_DELETE_RETRY_LEASE_MS,
+  VIDEO_DELETE_RETRY_MAX_ATTEMPTS,
+  VIDEO_DELETE_RETRY_MIN_AGE_MS,
+  videoDeleteRetryDelayMs,
+} from "./video-deletion-retry";
+
+// A9-06：真實 PostgreSQL；Cloudflare 以 mock 取代，不會呼叫任何真的 API。
+// 時間用注入的時鐘推進，不用等待。
+const db = new PrismaClient();
+const vendors: string[] = [];
+const deleteFromStream = vi.fn();
+const HOUR = 60 * 60_000;
+
+async function tenant() {
+  const id = randomUUID();
+  const vendor = await db.vendor.create({ data: { name: `Tenant ${id.slice(0, 6)}`, slug: id, email: `${id}@example.test` } });
+  vendors.push(vendor.id);
+  return vendor.id;
+}
+
+async function video(vendorId: string, data: Partial<{ status: string; cloudflareStreamUid: string | null; sourceType: string }> = {}) {
+  const key = randomUUID();
+  return db.video.create({
+    data: {
+      vendorId,
+      title: `影片 ${key.slice(0, 6)}`,
+      sourceType: data.sourceType ?? "cloudflare_stream",
+      status: data.status ?? "deleting",
+      videoUrl: `https://videodelivery.net/${key}/manifest/video.m3u8`,
+      cloudflareStreamUid: data.cloudflareStreamUid === undefined ? `uid-${key}` : data.cloudflareStreamUid,
+      cloudflareReadyToStream: true,
+    },
+  });
+}
+
+/** 讓影片「進入刪除中」的時間（updatedAt）停在過去，以符合「超過 1 小時」。 */
+async function enteredDeletingAt(videoId: string, at: Date) {
+  await db.$executeRaw`UPDATE "Video" SET "updatedAt" = ${at} WHERE "id" = ${videoId}`;
+}
+
+const t0 = new Date("2030-01-01T00:00:00.000Z");
+const at = (offsetMs: number) => () => new Date(t0.getTime() + offsetMs);
+function run(offsetMs: number, extra: Partial<Parameters<typeof runVideoDeletionRetry>[0]> = {}) {
+  return runVideoDeletionRetry({ db, now: at(offsetMs), deleteFromStream, ...extra });
+}
+const retryRow = (videoId: string) => db.videoDeletionRetry.findFirst({ where: { videoId } });
+const statusOf = async (id: string) => (await db.video.findUniqueOrThrow({ where: { id } })).status;
+const countOf = (summary: { scanned: number }) => summary.scanned;
+
+let vendorA = "";
+let vendorB = "";
+beforeEach(async () => {
+  deleteFromStream.mockReset().mockResolvedValue("deleted");
+  vendorA = await tenant();
+  vendorB = await tenant();
+});
+afterEach(async () => {
+  const ids = vendors.splice(0);
+  await db.auditLog.deleteMany({ where: { vendorId: { in: ids } } });
+  await db.vendor.deleteMany({ where: { id: { in: ids } } });
+});
+afterAll(async () => db.$disconnect());
+
+describe("videoDeleteRetryDelayMs", () => {
+  it("doubles from one hour and caps at one day", () => {
+    expect([1, 2, 3, 4, 5].map((n) => videoDeleteRetryDelayMs(n) / HOUR)).toEqual([1, 2, 4, 8, 16]);
+    expect(videoDeleteRetryDelayMs(6) / HOUR).toBe(24);
+    expect(videoDeleteRetryDelayMs(50) / HOUR).toBe(24);
+    expect(videoDeleteRetryDelayMs(0)).toBe(VIDEO_DELETE_RETRY_BASE_DELAY_MS);
+  });
+});
+
+describe("runVideoDeletionRetry selection", () => {
+  it("picks only deleting videos that have been stuck for more than an hour", async () => {
+    const stuck = await video(vendorA);
+    const fresh = await video(vendorA);
+    const archived = await video(vendorA, { status: "archived" });
+    const ready = await video(vendorA, { status: "ready" });
+    const deleted = await video(vendorA, { status: "deleted" });
+    const old = new Date(t0.getTime() - 2 * HOUR);
+    for (const row of [stuck, archived, ready, deleted]) await enteredDeletingAt(row.id, old);
+    await enteredDeletingAt(fresh.id, new Date(t0.getTime() - 10 * 60_000));
+
+    const summary = await run(0);
+
+    expect(summary).toMatchObject({ scanned: 1, attempted: 1, deleted: 1, failed: 0, exhausted: 0, errors: 0, remaining: false });
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+    expect(deleteFromStream).toHaveBeenCalledWith(stuck.cloudflareStreamUid);
+    expect(await statusOf(stuck.id)).toBe("deleted");
+    expect(await statusOf(fresh.id)).toBe("deleting");
+    expect(await statusOf(archived.id)).toBe("archived");
+    expect(await statusOf(ready.id)).toBe("ready");
+    expect(await statusOf(deleted.id)).toBe("deleted");
+  });
+
+  it("is not due at exactly one hour minus a moment and is due at one hour", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, t0);
+    expect(countOf(await run(VIDEO_DELETE_RETRY_MIN_AGE_MS - 1))).toBe(0);
+    expect(countOf(await run(VIDEO_DELETE_RETRY_MIN_AGE_MS))).toBe(1);
+  });
+
+  it("a manual failure record delays the first automatic attempt by an hour and does not count as an attempt", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 5 * HOUR));
+    await recordManualDeletionFailure(db, { vendorId: vendorA, videoId: target.id, errorCode: "network", now: t0 });
+    expect(await retryRow(target.id)).toMatchObject({ attempts: 0, lastErrorCode: "network", exhaustedAt: null });
+
+    expect(countOf(await run(30 * 60_000))).toBe(0);
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect(await run(HOUR)).toMatchObject({ attempted: 1, deleted: 1 });
+  });
+
+  it("stops at the batch limit and reports that more remain", async () => {
+    const rows = [await video(vendorA), await video(vendorA), await video(vendorA)];
+    for (const row of rows) await enteredDeletingAt(row.id, new Date(t0.getTime() - 2 * HOUR));
+    const first = await run(0, { batchLimit: 2 });
+    expect(first).toMatchObject({ scanned: 3, attempted: 2, deleted: 2, remaining: true });
+    const second = await run(0, { batchLimit: 2 });
+    expect(second).toMatchObject({ scanned: 1, attempted: 1, deleted: 1, remaining: false });
+    expect(deleteFromStream).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("runVideoDeletionRetry back-off and attempt cap", () => {
+  it("backs off after each failure and succeeds once Cloudflare recovers", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockRejectedValue(new CloudflareStreamError("provider_rejected", 500));
+
+    expect(await run(0)).toMatchObject({ attempted: 1, failed: 1, deleted: 0 });
+    expect(await retryRow(target.id)).toMatchObject({
+      attempts: 1,
+      lastErrorCode: "provider_rejected",
+      exhaustedAt: null,
+      nextAttemptAt: new Date(t0.getTime() + 1 * HOUR),
+    });
+    expect(await statusOf(target.id)).toBe("deleting");
+
+    // 退避期間內不會被挑中，也不會再呼叫 Cloudflare。
+    expect(countOf(await run(HOUR - 1))).toBe(0);
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+
+    expect(await run(HOUR)).toMatchObject({ attempted: 1, failed: 1 });
+    expect(await retryRow(target.id)).toMatchObject({ attempts: 2, nextAttemptAt: new Date(t0.getTime() + HOUR + 2 * HOUR) });
+    expect(countOf(await run(3 * HOUR - 1))).toBe(0);
+
+    deleteFromStream.mockResolvedValue("deleted");
+    expect(await run(3 * HOUR)).toMatchObject({ attempted: 1, deleted: 1, failed: 0 });
+    expect(await statusOf(target.id)).toBe("deleted");
+    expect(await retryRow(target.id)).toBeNull();
+    const logs = await db.auditLog.findMany({ where: { targetId: target.id } });
+    expect(logs.map((log) => [log.action, log.actorLabel])).toEqual([["video_deleted", "scheduled_retry"]]);
+  });
+
+  it("stops after the attempt limit, leaves an alert state, and never calls Cloudflare again", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockRejectedValue(new CloudflareStreamError("network"));
+
+    let offset = 0;
+    for (let attempt = 1; attempt <= VIDEO_DELETE_RETRY_MAX_ATTEMPTS; attempt += 1) {
+      const summary = await run(offset);
+      expect(summary).toMatchObject({ attempted: 1, failed: attempt < VIDEO_DELETE_RETRY_MAX_ATTEMPTS ? 1 : 0, exhausted: attempt < VIDEO_DELETE_RETRY_MAX_ATTEMPTS ? 0 : 1 });
+      offset += videoDeleteRetryDelayMs(attempt);
+    }
+    expect(deleteFromStream).toHaveBeenCalledTimes(VIDEO_DELETE_RETRY_MAX_ATTEMPTS);
+    const row = await retryRow(target.id);
+    expect(row).toMatchObject({ attempts: VIDEO_DELETE_RETRY_MAX_ATTEMPTS, lastErrorCode: "network" });
+    expect(row?.exhaustedAt).toBeInstanceOf(Date);
+    expect(await statusOf(target.id)).toBe("deleting");
+
+    const exhaustedLogs = await db.auditLog.findMany({ where: { targetId: target.id, action: "video_delete_retry_exhausted" } });
+    expect(exhaustedLogs).toHaveLength(1);
+    expect(exhaustedLogs[0]).toMatchObject({ vendorId: vendorA, actorLabel: "scheduled_retry" });
+
+    // 之後怎麼跑都不再碰這支影片。
+    expect(countOf(await run(offset + 400 * HOUR))).toBe(0);
+    expect(deleteFromStream).toHaveBeenCalledTimes(VIDEO_DELETE_RETRY_MAX_ATTEMPTS);
+
+    // 商家手動重試仍然可用，成功後清掉重試紀錄。
+    deleteFromStream.mockResolvedValue("deleted");
+    const title = (await db.video.findUniqueOrThrow({ where: { id: target.id } })).title;
+    await expect(permanentlyDeleteVideo({ db, vendorId: vendorA, videoId: target.id, confirmTitle: title, deleteFromStream }))
+      .resolves.toMatchObject({ ok: true, alreadyDeleted: false });
+    expect(await statusOf(target.id)).toBe("deleted");
+    expect(await retryRow(target.id)).toBeNull();
+  });
+
+  it("marks a row exhausted without calling Cloudflare when an earlier run died during the last attempt", async () => {
+    const target = await video(vendorA);
+    await db.videoDeletionRetry.create({
+      data: { vendorId: vendorA, videoId: target.id, attempts: VIDEO_DELETE_RETRY_MAX_ATTEMPTS, nextAttemptAt: t0 },
+    });
+    expect(await run(0)).toMatchObject({ attempted: 1, exhausted: 1 });
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect((await retryRow(target.id))?.exhaustedAt).toBeInstanceOf(Date);
+    expect(await db.auditLog.count({ where: { targetId: target.id, action: "video_delete_retry_exhausted" } })).toBe(1);
+  });
+
+  it("a video that became referenced is not deleted and counts as a failed attempt", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    await db.live.create({ data: { vendorId: vendorA, title: "後來綁上的直播", slug: randomUUID(), scheduledAt: new Date("2099-01-01T00:00:00.000Z"), videoId: target.id } });
+    expect(await run(0)).toMatchObject({ attempted: 1, failed: 1 });
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect(await retryRow(target.id)).toMatchObject({ attempts: 1, lastErrorCode: "referenced" });
+    expect(await statusOf(target.id)).toBe("deleting");
+  });
+
+  it("only a 404 with the not-found code is treated as deleted; any other provider answer keeps the video deleting", async () => {
+    const gone = await video(vendorA);
+    const other404 = await video(vendorA);
+    for (const row of [gone, other404]) await enteredDeletingAt(row.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockImplementation(async (uid: string) => {
+      if (uid === gone.cloudflareStreamUid) return "not_found";
+      throw new CloudflareStreamError("provider_rejected", 404);
+    });
+    expect(await run(0)).toMatchObject({ attempted: 2, deleted: 1, failed: 1 });
+    expect(await statusOf(gone.id)).toBe("deleted");
+    expect(await statusOf(other404.id)).toBe("deleting");
+  });
+
+  it("never pushes an archived video into deletion (system retry needs the deleting state)", async () => {
+    const archived = await video(vendorA, { status: "archived" });
+    await expect(permanentlyDeleteVideo({ db, vendorId: vendorA, videoId: archived.id, confirmTitle: null, deleteFromStream }))
+      .resolves.toEqual({ ok: false, reason: "not_archived" });
+    expect(await statusOf(archived.id)).toBe("archived");
+    expect(deleteFromStream).not.toHaveBeenCalled();
+  });
+});
+
+describe("runVideoDeletionRetry tenant isolation", () => {
+  it("handles each vendor's videos with that vendor's own rows and never touches other videos", async () => {
+    const a = await video(vendorA);
+    const b = await video(vendorB);
+    const bArchived = await video(vendorB, { status: "archived" });
+    for (const row of [a, b]) await enteredDeletingAt(row.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockImplementation(async (uid: string) => {
+      if (uid === b.cloudflareStreamUid) throw new CloudflareStreamError("network");
+      return "deleted";
+    });
+
+    expect(await run(0)).toMatchObject({ scanned: 2, attempted: 2, deleted: 1, failed: 1 });
+
+    expect(await statusOf(a.id)).toBe("deleted");
+    expect(await retryRow(a.id)).toBeNull();
+    expect(await statusOf(b.id)).toBe("deleting");
+    expect(await retryRow(b.id)).toMatchObject({ vendorId: vendorB, attempts: 1 });
+    expect(await statusOf(bArchived.id)).toBe("archived");
+    expect(await db.auditLog.count({ where: { vendorId: vendorA, targetId: a.id, action: "video_deleted" } })).toBe(1);
+    expect(await db.auditLog.count({ where: { vendorId: vendorB } })).toBe(0);
+    expect(await db.auditLog.count({ where: { vendorId: vendorA, targetId: b.id } })).toBe(0);
+  });
+
+  it("does not call Cloudflare for a Stream uid that another vendor's live row still uses", async () => {
+    const a = await video(vendorA);
+    await video(vendorB, { status: "ready", cloudflareStreamUid: a.cloudflareStreamUid });
+    await enteredDeletingAt(a.id, new Date(t0.getTime() - 2 * HOUR));
+    expect(await run(0)).toMatchObject({ attempted: 1, deleted: 1 });
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect(await statusOf(a.id)).toBe("deleted");
+  });
+
+  it("a retry row cannot be created for a video of another vendor (composite foreign key)", async () => {
+    const b = await video(vendorB);
+    await expect(db.videoDeletionRetry.create({ data: { vendorId: vendorA, videoId: b.id, nextAttemptAt: t0 } })).rejects.toThrow();
+  });
+});
+
+describe("runVideoDeletionRetry concurrency", () => {
+  it("two simultaneous runs call Cloudflare once per video", async () => {
+    const rows = [await video(vendorA), await video(vendorA), await video(vendorB), await video(vendorB)];
+    for (const row of rows) await enteredDeletingAt(row.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return "deleted";
+    });
+
+    const [first, second] = await Promise.all([run(0), run(0)]);
+
+    expect(first.attempted + second.attempted).toBe(rows.length);
+    expect(first.deleted + second.deleted).toBe(rows.length);
+    expect(first.errors + second.errors).toBe(0);
+    expect(deleteFromStream).toHaveBeenCalledTimes(rows.length);
+    for (const row of rows) {
+      expect(deleteFromStream.mock.calls.filter(([uid]) => uid === row.cloudflareStreamUid)).toHaveLength(1);
+      expect(await statusOf(row.id)).toBe("deleted");
+    }
+  });
+
+  it("two simultaneous failing runs count one attempt per video and set one lease", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    deleteFromStream.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      throw new CloudflareStreamError("network");
+    });
+    await Promise.all([run(0), run(0), run(0)]);
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+    expect(await retryRow(target.id)).toMatchObject({ attempts: 1, nextAttemptAt: new Date(t0.getTime() + HOUR) });
+  });
+
+  it("a run that is still in flight holds a lease, so a later run does not repeat the call", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    deleteFromStream.mockImplementationOnce(async () => {
+      entered();
+      await gate;
+      return "deleted";
+    });
+
+    const inFlight = run(0);
+    await started;
+    expect(await retryRow(target.id)).toMatchObject({ attempts: 1, nextAttemptAt: new Date(t0.getTime() + VIDEO_DELETE_RETRY_LEASE_MS) });
+    expect(countOf(await run(60_000))).toBe(0);
+    release();
+    expect(await inFlight).toMatchObject({ deleted: 1 });
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("an interrupted attempt is retried only after its lease expires", async () => {
+    const target = await video(vendorA);
+    await enteredDeletingAt(target.id, new Date(t0.getTime() - 2 * HOUR));
+    await db.videoDeletionRetry.create({
+      data: { vendorId: vendorA, videoId: target.id, attempts: 1, nextAttemptAt: new Date(t0.getTime() + VIDEO_DELETE_RETRY_LEASE_MS) },
+    });
+    expect(countOf(await run(VIDEO_DELETE_RETRY_LEASE_MS - 1))).toBe(0);
+    expect(await run(VIDEO_DELETE_RETRY_LEASE_MS)).toMatchObject({ attempted: 1, deleted: 1 });
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+  });
+});

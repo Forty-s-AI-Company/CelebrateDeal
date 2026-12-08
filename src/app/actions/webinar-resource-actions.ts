@@ -9,6 +9,7 @@ import { type MessageTemplateActionState } from "@/lib/message-template";
 import { saveMessageTemplate } from "@/lib/message-template-save";
 import { saveVideo, type VideoSaveFailure } from "@/lib/video-save";
 import { permanentlyDeleteVideo } from "@/lib/video-deletion";
+import { recordManualDeletionFailure } from "@/lib/video-deletion-retry";
 import { isVideoInDeletion } from "@/lib/video-deletion-status";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -187,6 +188,7 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
       });
     }
     if (result.reason === "provider_failed") {
+      await recordManualDeletionFailure(db, { vendorId: vendor.id, videoId: id, errorCode: result.providerCode });
       await writeAuditLog({
         vendorId: vendor.id,
         ...managerAuditIdentity(auth),
@@ -206,17 +208,17 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
     redirect(`/videos?error=${code}`);
   }
 
-  if (!result.alreadyDeleted) {
-    await writeAuditLog({
-      vendorId: vendor.id,
-      ...managerAuditIdentity(auth),
-      action: "video_deleted",
-      targetType: "Video",
-      targetId: id,
-      before: auditSnapshot({ status: before?.status ?? null }),
-      after: auditSnapshot({ status: "deleted", provider: result.provider }),
-    });
-  }
+  // 重按或同時送出的另一個請求先完成：檔案已由前一個請求處理，這裡不能再說「沒有刪除檔案」。
+  if (result.alreadyDeleted) redirect("/videos?notice=video_already_deleted");
+  await writeAuditLog({
+    vendorId: vendor.id,
+    ...managerAuditIdentity(auth),
+    action: "video_deleted",
+    targetType: "Video",
+    targetId: id,
+    before: auditSnapshot({ status: before?.status ?? null }),
+    after: auditSnapshot({ status: "deleted", provider: result.provider }),
+  });
   redirect(`/videos?notice=${result.provider === "deleted" || result.provider === "not_found" ? "video_deleted" : "video_deleted_record_only"}`);
 }
 

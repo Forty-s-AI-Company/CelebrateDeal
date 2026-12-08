@@ -7,7 +7,8 @@ import { VIDEO_DELETED_STATUS, VIDEO_DELETING_STATUS } from "@/lib/video-deletio
  *
  * 狀態流程：archived -> deleting（先標記，之後不能被新直播／報名頁引用）
  *   -> 呼叫 Cloudflare Stream 刪除 -> deleted（保留資料列供稽核與統計）。
- * Cloudflare 失敗時留在 deleting，商家可以再按一次重試；404 視為已刪除。
+ * Cloudflare 失敗時留在 deleting，商家可以再按一次重試，排程也會自動重試
+ * （`video-deletion-retry.ts`，A9-06）；只有帶「影片不存在」錯誤碼的 404 視為已刪除。
  */
 export type VideoReference = { id: string; title: string };
 export type VideoReferences = {
@@ -31,7 +32,7 @@ export type VideoDeleteResult =
   | { ok: false; reason: "referenced"; references: VideoReferences }
   | { ok: false; reason: "provider_failed"; providerCode: string; providerStatus: number | null };
 
-type Db = Pick<PrismaClient, "$transaction" | "video">;
+type Db = Pick<PrismaClient, "$transaction" | "video" | "videoDeletionRetry">;
 
 const REFERENCE_LIST_LIMIT = 20;
 
@@ -118,8 +119,12 @@ export async function permanentlyDeleteVideo(input: {
   db: Db & Pick<PrismaClient, "live" | "registrationForm">;
   vendorId: string;
   videoId: string;
-  /** 商家輸入的影片名稱，必須與目前名稱完全相同。 */
-  confirmTitle: string;
+  /**
+   * 商家輸入的影片名稱，必須與目前名稱完全相同。
+   * `null` 只給排程自動重試：商家早已確認過，這裡只接續「刪除中」的影片，
+   * 不會把「已封存」的影片推進刪除流程。
+   */
+  confirmTitle: string | null;
   deleteFromStream?: typeof deleteStreamVideo;
 }): Promise<VideoDeleteResult> {
   const { db, vendorId, videoId } = input;
@@ -142,7 +147,9 @@ export async function permanentlyDeleteVideo(input: {
     if (video.status !== "archived" && video.status !== VIDEO_DELETING_STATUS) {
       return { kind: "failure", result: { ok: false, reason: "not_archived" } };
     }
-    if (input.confirmTitle.trim() !== video.title.trim() || video.title.trim().length === 0) {
+    if (input.confirmTitle === null) {
+      if (video.status !== VIDEO_DELETING_STATUS) return { kind: "failure", result: { ok: false, reason: "not_archived" } };
+    } else if (input.confirmTitle.trim() !== video.title.trim() || video.title.trim().length === 0) {
       return { kind: "failure", result: { ok: false, reason: "title_mismatch" } };
     }
     const references = await findVideoReferences(tx, vendorId, videoId);
@@ -182,7 +189,10 @@ export async function permanentlyDeleteVideo(input: {
     data: { status: VIDEO_DELETED_STATUS, cloudflareReadyToStream: false },
   });
   // 寫入 0 筆代表狀態在途中被改走；不能回報「已刪除」。
-  if (finished.count !== 1) {
+  if (finished.count === 1) {
+    // 自動重試的記錄已經用不到（影片列與 Stream uid 仍保留供稽核）。
+    await db.videoDeletionRetry.deleteMany({ where: { vendorId, videoId } });
+  } else {
     // 另一個同時送出的刪除請求先完成了：結果相同，只是稽核由它負責。
     const latest = await db.video.findFirst({ where: { id: videoId, vendorId }, select: { status: true } });
     if (latest?.status === VIDEO_DELETED_STATUS) return { ok: true, alreadyDeleted: true, provider: "skipped" };
