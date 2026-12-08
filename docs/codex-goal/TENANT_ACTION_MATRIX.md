@@ -41,6 +41,7 @@
 | `deleteInteractionScriptAction` | 同上 | C `interaction script:` | `missing_script` |
 | `upsertVideoAction` | `src/app/actions/webinar-resource-actions.ts` | C `video:`（B 的影片、B 的縮圖資產） | `/videos?error=not_found`／`invalid_image_asset` |
 | `archiveVideoAction`、`restoreVideoAction` | 同上 | C `video:` | `/videos?error=not_found` |
+| `deleteVideoPermanentlyAction`（A8-09 新增） | 同上 | `src/app/actions/video-delete.db.test.ts`「refuses another tenant's video」（B 的已封存影片；不呼叫 Cloudflare、狀態不變、不寫稽核） | `/videos?error=not_found` |
 | `upsertTemplateAction` | 同上 | C `message template:`（帶 B 自己的版本戳記） | `missing_template` |
 | `upsertFormBuilderAction` | `src/app/actions/form-actions.ts` | C `registration form (builder):`（B 的表單與版本戳記、B 的主視覺資產、B 的宣傳影片） | 版本衝突或已不存在／欄位錯誤 |
 | `createAutomationRecipeAction`、`createAutomationRuleAction` | `src/app/actions/automation-actions.ts` | C `automation recipe:`、`automation rule:`（B 的商品） | `?error=invalid_product` |

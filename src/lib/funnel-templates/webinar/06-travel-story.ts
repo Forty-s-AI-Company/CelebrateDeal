@@ -180,7 +180,7 @@ export const template: WebinarTemplateDefinition = {
   id: "webinar-travel-story",
   number: 6,
   name: "旅遊長篇故事銷講頁",
-  description: "用第一人稱故事建立信任的長篇銷講頁：手繪路線分隔、5 個轉折、參加禮與多段 CTA。",
+  description: "用第一人稱故事建立信任的長篇銷講頁：手繪路線分隔、5 個轉折、參加禮與多個行動按鈕。",
   category: "生活轉型講座",
   purposes: ["webinar", "sales"],
   styles: ["warm"],

@@ -57,6 +57,7 @@ const mocks = vi.hoisted(() => ({
   liveUpdateMany: vi.fn(),
   liveUpdate: vi.fn(),
   liveCreate: vi.fn(),
+  videoLock: { unavailable: false },
   liveStudioDraftUpdateMany: vi.fn(),
   liveStudioDraftFindFirst: vi.fn(),
   liveProductDeleteMany: vi.fn(),
@@ -76,6 +77,7 @@ const mocks = vi.hoisted(() => ({
   videoFindFirst: vi.fn(),
   videoCreate: vi.fn(),
   videoUpdate: vi.fn(),
+  videoUpdateMany: vi.fn(),
   registrationFormFindFirst: vi.fn(),
   messageTemplateFindFirst: vi.fn(),
   messageTemplateFindMany: vi.fn(),
@@ -355,11 +357,14 @@ vi.mock("@/lib/db", () => ({
     emailDelivery: { updateMany: mocks.emailDeliveryUpdateMany },
     salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
+    // A8-09: lockVideosForBinding 的 FOR SHARE 查詢；每個要綁定的影片 id 回一列。
+    $queryRaw: async (query: { values: unknown[] }) => (mocks.videoLock.unavailable ? [] : query.values.slice(1).map((id) => ({ id }))),
     product: { findMany: mocks.productFindMany },
     video: {
       create: mocks.videoCreate,
       findFirst: mocks.videoFindFirst,
       update: mocks.videoUpdate,
+      updateMany: mocks.videoUpdateMany,
     },
     messageTemplate: {
       create: mocks.messageTemplateCreate,
@@ -712,6 +717,7 @@ beforeEach(() => {
   // transaction fixtures, so retaining an unconsumed mockResolvedValueOnce
   // would leak one case's database shape into the next case.
   vi.resetAllMocks();
+  mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
   mocks.assertSettlementInputsUnchanged.mockResolvedValue(undefined);
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
@@ -959,6 +965,8 @@ beforeEach(() => {
     auditLog: { create: mocks.auditLogCreate },
     salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
+    // A8-09: lockVideosForBinding 的 FOR SHARE 查詢；每個要綁定的影片 id 回一列。
+    $queryRaw: async (query: { values: unknown[] }) => (mocks.videoLock.unavailable ? [] : query.values.slice(1).map((id) => ({ id }))),
     live: { create: mocks.liveCreate, findFirst: mocks.liveFindFirst, findMany: mocks.liveFindMany, update: mocks.liveUpdate, updateMany: mocks.liveUpdateMany },
     messageTemplate: { create: mocks.messageTemplateCreate, update: mocks.messageTemplateUpdate },
     // F-3: the template save refuses to switch off a template an active sequence step sends.
@@ -2208,6 +2216,31 @@ describe("upsertLiveAction", () => {
     expect(mocks.liveCreate).not.toHaveBeenCalled();
   });
 
+  it("rolls the whole creation back to an invalid reference when the video entered permanent deletion before the binding lock (A8-09)", async () => {
+    allowCurrentVendorLiveReferences();
+    mocks.liveStudioDraftUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.videoLock.unavailable = true;
+
+    // Not draft_conflict: the draft is consumed inside the same transaction, which must roll back
+    // (the thrown error is what rolls it back; a plain `return null` would commit the claimed draft).
+    await expect(upsertLiveAction(liveFormData())).rejects.toThrow("redirect:/lives/new?error=invalid_reference&draft=draft-1");
+
+    expect(mocks.liveCreate).not.toHaveBeenCalled();
+  });
+
+  it("rolls an edit back to an invalid reference when the video entered permanent deletion before the binding lock (A8-09)", async () => {
+    allowCurrentVendorLiveReferences();
+    mocks.liveStudioDraftUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.videoLock.unavailable = true;
+    const formData = liveFormData();
+    formData.set("id", "live-1");
+
+    await expect(upsertLiveAction(formData)).rejects.toThrow("error=invalid_reference");
+
+    expect(mocks.liveUpdate).not.toHaveBeenCalled();
+    expect(mocks.liveCreate).not.toHaveBeenCalled();
+  });
+
   it("returns a field-level slug_taken error before touching the draft when the address is already used", async () => {
     allowCurrentVendorLiveReferences();
     mocks.liveFindFirst.mockImplementation(async ({ where }: { where: { slug?: string } }) => (where.slug !== undefined ? { id: "someone-elses-live" } : null));
@@ -3163,7 +3196,7 @@ describe("upsertLiveAction", () => {
           { sourceType: "cloudflare_stream", status: "ready", cloudflareReadyToStream: true },
           {
             sourceType: "cloudflare_live",
-            status: { not: "archived" },
+            status: { notIn: ["archived", "deleting", "deleted"] },
             cloudflareLiveInputUid: { not: null },
             liveInputStatus: "created",
           },
@@ -3251,6 +3284,7 @@ describe("upsertVideoAction", () => {
     mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
     mocks.videoCreate.mockResolvedValue({ id: "video-1" });
     mocks.videoUpdate.mockResolvedValue({ id: "video-1" });
+    mocks.videoUpdateMany.mockResolvedValue({ count: 1 });
   });
 
   it("creates only an external URL video and ignores forged provider-owned fields", async () => {
@@ -3297,7 +3331,7 @@ describe("upsertVideoAction", () => {
         liveInputStatus: true,
       },
     });
-    const data = mocks.videoUpdate.mock.calls[0]?.[0]?.data;
+    const data = mocks.videoUpdateMany.mock.calls[0]?.[0]?.data;
     for (const providerOwnedField of [
       "sourceType",
       "videoUrl",
@@ -3319,8 +3353,8 @@ describe("upsertVideoAction", () => {
 
     await expect(upsertVideoAction(formData)).rejects.toThrow("redirect:/videos");
 
-    expect(mocks.videoUpdate).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["deleting", "deleted"] } },
       data: expect.objectContaining({
         videoUrl: "https://media.example.test/video.mp4",
         status: "archived",
@@ -3344,8 +3378,8 @@ describe("upsertVideoAction", () => {
 
     await expect(upsertVideoAction(formData)).rejects.toThrow("redirect:/videos");
 
-    expect(mocks.videoUpdate).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["deleting", "deleted"] } },
       data: expect.objectContaining({
         thumbnailAssetId: "asset-1",
         thumbnailUrl: "https://media.example.test/thumbnail.webp",

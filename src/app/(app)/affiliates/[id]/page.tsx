@@ -86,6 +86,7 @@ export default async function AffiliateDetailPage({ params }: { params: Promise<
               <div className="flex justify-between gap-4"><dt className="text-slate-500">狀態</dt><dd><Badge tone={affiliate.isActive ? "green" : "gray"}>{affiliate.isActive ? "啟用" : "停用"}</Badge></dd></div>
               <div className="flex justify-between gap-4"><dt className="text-slate-500">佣金比例</dt><dd className="font-semibold">{affiliate.commissionRateBps / 100}%</dd></div>
               <div className="flex justify-between gap-4"><dt className="text-slate-500">聯絡 Email</dt><dd className="font-semibold">{affiliate.contactEmail ?? "-"}</dd></div>
+              {/* glossary-allow: 實際網址參數名稱 */}
               <div className="flex justify-between gap-4"><dt className="text-slate-500">追蹤連結</dt><dd className="font-mono text-primary">?ref={affiliate.code}</dd></div>
             </dl>
           </Card>

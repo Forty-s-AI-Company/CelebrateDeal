@@ -314,6 +314,17 @@ describe("pollCloudflareStreamVideoReady", () => {
   });
 });
 
+describe("applyCloudflareStreamProviderState permanent deletion (A8-09)", () => {
+  it.each(["deleting", "deleted"])("never revives a %s video from a provider callback", async (status) => {
+    const video = await createProcessingVideo({ status });
+    const payload = CloudflareStreamProviderPayload.parse(readyDetails(video.cloudflareStreamUid));
+
+    await expect(applyCloudflareStreamProviderState({ db: getDb(), payload })).resolves
+      .toEqual({ outcome: "unchanged", status: "ready", updated: 0 });
+    await expect(readSynced(video.id)).resolves.toMatchObject({ status, cloudflareReadyToStream: false });
+  });
+});
+
 describe("applyCloudflareStreamProviderState lost race", () => {
   it("settles without a second write when another delivery made the row ready between read and claim", async () => {
     const video = await createProcessingVideo();

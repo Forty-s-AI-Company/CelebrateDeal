@@ -69,7 +69,8 @@ export async function estimateVendorUsage(vendorId: string, monthKey: string): P
       where: { vendorId, isActive: true, createdAt: { lt: end } },
     }),
     db.video.aggregate({
-      where: { vendorId, createdAt: { lt: end }, estimatedMinutes: { gt: 0 } },
+      // A8-09：已永久刪除的影片不再佔儲存；`deleting` 的檔案可能還在，仍計入。
+      where: { vendorId, createdAt: { lt: end }, estimatedMinutes: { gt: 0 }, status: { not: "deleted" } },
       _sum: { estimatedMinutes: true },
     }),
   ]);

@@ -80,15 +80,15 @@ const STEPS: Record<FunnelStepType, { group: FunnelStepGroup; label: string }> =
   link_in_bio: { group: "audience", label: "個人簡介連結頁" },
   info_page: { group: "general", label: "資訊頁" },
   contact_us_page: { group: "general", label: "聯絡我們" },
-  webinar_registration_page: { group: "webinar", label: "Webinar 報名頁" },
-  webinar_thank_you_page: { group: "webinar", label: "Webinar 感謝頁" },
-  webinar_broadcast_page: { group: "webinar", label: "Webinar 播放頁" },
+  webinar_registration_page: { group: "webinar", label: "線上講座報名頁" },
+  webinar_thank_you_page: { group: "webinar", label: "線上講座感謝頁" },
+  webinar_broadcast_page: { group: "webinar", label: "線上講座播放頁" },
   inactive_page: { group: "system", label: "停用頁" },
 };
 
 const webinarAvailable: FunnelCapability = {
   status: "available",
-  reason: "固定場次 Webinar，依排程導向已綁定的 Live。",
+  reason: "固定場次線上講座，依排程導向已綁定的 Live。",
 };
 const available: FunnelCapability = { status: "available", reason: "在一頁式網站管理中編輯、儲存與查看可信來源資料。" };
 
@@ -121,9 +121,9 @@ function inactiveStep(): FunnelStep {
 
 function defaultSteps(goal: FunnelGoal): FunnelStep[] {
   if (goal === "webinar") return [
-    makeStep("webinar_registration", "Webinar 報名頁", "registration", "webinar_registration_page", { source: "template", templateId: "webinar-saas-split" }),
-    makeStep("webinar_thank_you", "Webinar 感謝頁", "thank-you", "webinar_thank_you_page", { source: "template", templateId: "webinar-thank-you-v2" }),
-    makeStep("webinar_broadcast", "Webinar 播放頁", "broadcast", "webinar_broadcast_page", { source: "template", templateId: "webinar-broadcast-v2" }),
+    makeStep("webinar_registration", "線上講座報名頁", "registration", "webinar_registration_page", { source: "template", templateId: "webinar-saas-split" }),
+    makeStep("webinar_thank_you", "線上講座感謝頁", "thank-you", "webinar_thank_you_page", { source: "template", templateId: "webinar-thank-you-v2" }),
+    makeStep("webinar_broadcast", "線上講座播放頁", "broadcast", "webinar_broadcast_page", { source: "template", templateId: "webinar-broadcast-v2" }),
     inactiveStep(),
   ];
   if (goal === "audience") return [
@@ -197,7 +197,7 @@ export function parseFunnelFlow(value: unknown): FunnelFlow | null {
 /** The only supported serialize boundary for the no-migration flow document. */
 export function serializeFunnelFlow(flow: FunnelFlow): string {
   const parsed = parseFunnelFlow(flow);
-  if (!parsed) throw new Error("無法序列化不符合規格的 FunnelFlow");
+  if (!parsed) throw new Error("無法序列化不符合規格的一頁式網站流程");
   return JSON.stringify(parsed);
 }
 
@@ -262,7 +262,7 @@ export function isFunnelStepTypeAddableForGoal(goal: FunnelGoal, type: FunnelSte
 }
 
 function stepNotAddableError(goal: FunnelGoal, type: FunnelStepType) {
-  if (STEPS[type].group === "webinar") return "Webinar 步驟只能新增至 Webinar 一頁式網站";
+  if (STEPS[type].group === "webinar") return "線上講座步驟只能新增至線上講座一頁式網站";
   if (goal === "audience") return `建立名單網站只能新增名單或資訊步驟；「${STEPS[type].label}」屬於${STEPS[type].group === "sales" ? "銷售流程" : "其他流程"}`;
   return "此步驟類型不可新增至這個一頁式網站";
 }

@@ -88,7 +88,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
     <>
       <PageHeader
         title={`聯盟月結 ${payout.monthKey}`}
-        description="以商家、推廣者、月份與 append-only ledger 核對佣金、退款、dispute 與 payout 結果。"
+        description="以商家、推廣者、月份與 只增不改的帳目 核對佣金、退款、dispute 與 payout 結果。"
       />
       <div className="mb-4">
         <Link href="/affiliates/commissions" className="text-sm font-semibold text-primary hover:underline">← 返回聯盟分潤</Link>
@@ -117,17 +117,17 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
       </Card>
 
       {!monthIsValid ? (
-        <p role="alert" className="mb-6 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">此 payout 的月份格式無效，已停止 ledger 查詢並保留摘要供財務追查。</p>
+        <p role="alert" className="mb-6 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">此 payout 的月份格式無效，已停止 帳目查詢並保留摘要供財務追查。</p>
       ) : (
         <p role={reconciled ? "status" : "alert"} className={`mb-6 rounded-md border px-3 py-2 text-sm ${reconciled ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-700"}`}>
-          Ledger balance {formatCurrency(ledgerBalance)}，目前狀態預期 {formatCurrency(expectedLedgerBalance)}。{reconciled ? "金額一致。" : "金額不一致，請先核對退款、爭議或已付款後回沖，再處理後續追償。"}
+          帳目餘額 {formatCurrency(ledgerBalance)}，目前狀態預期 {formatCurrency(expectedLedgerBalance)}。{reconciled ? "金額一致。" : "金額不一致，請先核對退款、爭議或已付款後回沖，再處理後續追償。"}
         </p>
       )}
-      {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">Ledger 明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}
+      {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}
       {commissionTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">Commission 超過 250 筆；金額仍由完整 aggregate 對帳，此頁只顯示最近 250 筆 commission。</p> : null}
 
       {commissions.length === 0 ? (
-        <EmptyState title="此月份沒有 commission ledger" description="目前沒有符合商家、推廣者與月份的佣金資料。" />
+        <EmptyState title="此月份沒有 佣金帳目" description="目前沒有符合商家、推廣者與月份的佣金資料。" />
       ) : (
         <div className="grid gap-4">
           {commissions.map((commission) => {
@@ -149,7 +149,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
                 </dl>
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full min-w-[840px] text-sm">
-                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">Provider</th><th className="px-3 py-2">Reference</th><th className="px-3 py-2">Dispute case</th></tr></thead>
+                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">Reference</th><th className="px-3 py-2">Dispute case</th></tr></thead>
                     <tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : entry.amountCents > 0 ? "green" : "blue"}>{entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents)}</td><td className="px-3 py-2">{entry.providerName}</td><td className="break-all px-3 py-2 text-slate-600">{entry.eventIdentity}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody>
                   </table>
                 </div>

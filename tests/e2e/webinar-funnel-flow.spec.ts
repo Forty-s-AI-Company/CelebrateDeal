@@ -47,7 +47,7 @@ test("Webinar owner saves settings, resolves publish validation and opens every 
   const operationsPath = new URL(page.url()).pathname;
   const createdId = operationsPath.split("/").at(-2)!;
   const management = page.getByRole("region", { name: "一頁式網站管理", exact: true });
-  await expect(management.getByLabel("網站步驟")).toContainText("Webinar 播放頁");
+  await expect(management.getByLabel("網站步驟")).toContainText("線上講座播放頁");
   await management.getByLabel("名稱 *", { exact: true }).fill("TEST ONLY Webinar 報名頁");
   await management.getByLabel("名稱 *", { exact: true }).press("Tab");
   await expect(management.getByRole("status")).toContainText("步驟設定已自動儲存");
@@ -88,7 +88,7 @@ test("Webinar owner saves settings, resolves publish validation and opens every 
   await expect(page.getByRole("status").filter({ hasText: /草稿已儲存|已儲存/u }).first()).toBeVisible();
   await toolbar.getByRole("button", { name: "返回管理頁", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`${operationsPath.replaceAll("/", "\\/")}\\?step=`, "u"));
-  await management.getByLabel("網站步驟").getByRole("button", { name: /Webinar 感謝頁 線上講座感謝頁$/u }).click();
+  await management.getByLabel("網站步驟").getByRole("button", { name: /線上講座感謝頁 線上講座感謝頁$/u }).click();
   await management.getByRole("button", { name: "編輯頁面", exact: true }).click();
   await expect(headline).not.toHaveText(editedHeadline);
   await toolbar.getByRole("button", { name: "返回管理頁", exact: true }).click();

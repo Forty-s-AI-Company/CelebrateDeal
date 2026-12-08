@@ -321,7 +321,7 @@ export async function drawLiveInteractionWinnerAction(
         : "所有參與者皆已在先前場次中過獎，無其他符合資格之參與者。",
     };
   }
-  if (outcome.status === "conflict") return { status: "error", message: "另一個 Studio 已完成抽獎，請重新整理。" };
+  if (outcome.status === "conflict") return { status: "error", message: "另一個視窗 已完成抽獎，請重新整理。" };
   await writeAuditLog({
     vendorId: vendor.id,
     ...managerAuditIdentity(auth),

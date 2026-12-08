@@ -83,6 +83,7 @@ beforeEach(() => {
       updateMany: mocks.videoUpdateMany,
       findFirst: mocks.videoFindFirst,
     },
+    live: { updateMany: mocks.liveUpdateMany },
   }));
   mocks.liveUpdateMany.mockResolvedValue({ count: 1 });
 });
@@ -159,6 +160,44 @@ describe("Cloudflare tenant resource preflight", () => {
     expect(mocks.createDirectCreatorUpload).not.toHaveBeenCalled();
   });
 
+  it("does not turn a video into a live input when it was archived or deleted during the Cloudflare call (A8-09)", async () => {
+    mocks.videoFindFirst.mockResolvedValue({ id: "video-1", status: "ready" });
+    mocks.videoUpdateMany.mockResolvedValue({ count: 0 });
+
+    await expect(createLiveInputMapping({ vendorId: "vendor-1", videoId: "video-1", name: "Test live" }))
+      .rejects.toMatchObject({ code: "video_archived" });
+
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
+    }));
+    expect(mocks.videoUpdate).not.toHaveBeenCalled();
+  });
+
+  it("binds the live to the new live-input video under the video row lock (A8-09)", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ id: "live-1" });
+    mocks.videoCreate.mockResolvedValue({ id: "video-new" });
+    mocks.videoLockQueryRaw.mockResolvedValue([{ id: "video-new" }]);
+
+    await createLiveInputMapping({ vendorId: "vendor-1", liveId: "live-1", name: "Test live" });
+
+    expect(mocks.videoLockQueryRaw).toHaveBeenCalled();
+    expect(mocks.liveUpdateMany).toHaveBeenCalledWith({
+      where: { id: "live-1", vendorId: "vendor-1" },
+      data: { videoId: "video-new", streamMode: "live", cloudflareLiveInputUid: "live-input-1" },
+    });
+  });
+
+  it("does not bind the live when the video entered permanent deletion before the binding step (A8-09)", async () => {
+    mocks.liveFindFirst.mockResolvedValue({ id: "live-1" });
+    mocks.videoCreate.mockResolvedValue({ id: "video-new" });
+    mocks.videoLockQueryRaw.mockResolvedValue([]);
+
+    await expect(createLiveInputMapping({ vendorId: "vendor-1", liveId: "live-1", name: "Test live" }))
+      .rejects.toMatchObject({ code: "video_archived" });
+
+    expect(mocks.liveUpdateMany).not.toHaveBeenCalled();
+  });
+
   it("does not create an external live input when the requested live belongs to another tenant", async () => {
     await expect(createLiveInputMapping({
       vendorId: "vendor-1",
@@ -184,7 +223,7 @@ describe("Cloudflare tenant resource preflight", () => {
     })).resolves.toMatchObject({ video: { id: "video-1" } });
 
     expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "video-1", vendorId: "vendor-1", status: { not: "archived" } },
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
     }));
     expect(mocks.videoCreate).not.toHaveBeenCalled();
   });
@@ -224,7 +263,7 @@ describe("Cloudflare tenant resource preflight", () => {
 
     expect(mocks.getStreamVideoStatus).toHaveBeenCalledWith("resumable-1");
     expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "video-1", vendorId: "vendor-1", status: { not: "archived" } },
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
       data: expect.objectContaining({
         cloudflareStreamUid: "resumable-1",
         status: "processing",

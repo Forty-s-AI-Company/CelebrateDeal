@@ -3,13 +3,14 @@ import { VideoForm } from "@/components/video-form";
 import { PageHeader } from "@/components/ui";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { isVideoInDeletion } from "@/lib/video-deletion-status";
 import { signedVideoUrlOrNull } from "@/lib/cloudflare-stream-signing";
 
 export default async function EditVideoPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ error?: string }> }) {
   const vendor = await requireVendorManager();
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const video = await getDb().video.findFirst({ where: { id, vendorId: vendor.id } });
-  if (!video) notFound();
+  if (!video || isVideoInDeletion(video.status)) notFound();
 
   return (
     <>

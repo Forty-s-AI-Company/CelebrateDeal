@@ -469,8 +469,8 @@ const definitionsList: BlockDefinition[] = [
     ["testimonials-wall-dark", "testimonials", "reviews", "兩排自動捲動評價牆", "頭像、驗證勾、日期、星等；可暫停，滑鼠移上停止。"],
     ["content-articles-cream", "content_showcase", "journal", "文章卡片網格", "縮圖、分類標籤、日期、標題與 READ MORE。"],
     ["content-videos-dark", "content_showcase", "videos", "影片牆", "播放鍵縮圖；YouTube 以隱私模式在點擊後載入。"],
-    ["cta-gold-frame", "call_to_action", "cta", "背景照上的金框 CTA", "雙線金框盒疊在暗色背景照上，置中標題與按鈕。"],
-    ["cta-gold-corners", "call_to_action", "ctaCorners", "四角框線 CTA", "深色底上的四角金色框線盒，置中標題與按鈕。"],
+    ["cta-gold-frame", "call_to_action", "cta", "背景照上的金框按鈕", "雙線金框盒疊在暗色背景照上，置中標題與按鈕。"],
+    ["cta-gold-corners", "call_to_action", "ctaCorners", "四角框線按鈕", "深色底上的四角金色框線盒，置中標題與按鈕。"],
     ["footer-dark-centered", "page_footers", "footer", "黑金置中頁尾", "品牌名稱、頁內連結與版權宣告。"],
   ]),
   // 講座報名：C-05 首屏三型與 webinar 元件組合（`funnel-block-library-webinar.ts`）。
@@ -500,7 +500,7 @@ const CATEGORY_TEXT: Readonly<Record<FunnelBlockCategory, { label: string; descr
   testimonials: { label: "客戶見證", description: "引言、頭像與身分資訊" },
   social_proof: { label: "信任背書", description: "媒體 Logo 列與數據統計" },
   content_showcase: { label: "內容展示", description: "文章卡片與影片牆" },
-  call_to_action: { label: "行動呼籲", description: "疊在背景照上的 CTA 盒" },
+  call_to_action: { label: "行動呼籲", description: "疊在背景照上的 按鈕盒" },
   webinar_sections: { label: "講座報名", description: "首屏報名區、講者、議程、價值清單與活動狀態" },
 };
 

@@ -5,10 +5,13 @@ import {
   createDirectCreatorUpload,
   createLiveInput,
   createResumableCreatorUpload,
+  deleteStreamVideo,
   getStreamVideoStatus,
   updateLiveInputRecordingSecurity,
   updateStreamVideoPlaybackSecurity,
 } from "./cloudflare-stream";
+
+const STREAM_UID = "0123456789abcdef0123456789abcdef";
 
 beforeEach(() => {
   vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", "test-fixture-account");
@@ -411,5 +414,57 @@ describe("Cloudflare Stream signed playback settings (F-093)", () => {
       requireSignedURLs: true,
       allowedOrigins: [],
     })).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 404 });
+  });
+  it("deletes a Stream video with DELETE and a timeout, and tolerates an empty success body (A8-09)", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(deleteStreamVideo(STREAM_UID, { timeoutMs: 4_000 })).resolves.toBe("deleted");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`https://api.cloudflare.com/client/v4/accounts/test-fixture-account/stream/${STREAM_UID}`);
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
+    expect(timeout).toHaveBeenCalledWith(4_000);
+  });
+
+  it("treats only a confirmed Stream video-not-found 404 as already deleted and surfaces other failures (A8-09)", async () => {
+    // An empty, non-JSON or message-only 404 (gateway, wrong account, wrong route) is NOT proof the file is gone.
+    for (const body of ["{}", "", "<html>Not Found</html>", JSON.stringify({ success: false, errors: [] }), JSON.stringify({ success: false, errors: [{ code: 1234, message: "Video not found" }] })]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status: 404 })));
+      await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 404 });
+    }
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: false, errors: [{ code: 10003, message: "Video not found" }] }), { status: 404 })));
+    await expect(deleteStreamVideo(STREAM_UID)).resolves.toBe("not_found");
+
+    // A wrong account id or route also answers 404, but not with a missing-video error.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: false, errors: [{ code: 7003, message: "Could not route to /accounts/x" }] }), { status: 404 })));
+    await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 404 });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 500 })));
+    await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 500 });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: false }), { status: 200 })));
+    await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "provider_rejected" });
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("timeout")));
+    await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "network" });
+  });
+
+  it("does not send a request for an id that cannot be a Stream uid (A8-09)", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(deleteStreamVideo("seed-uid-1")).resolves.toBe("not_found");
+    await expect(deleteStreamVideo("../live_inputs")).resolves.toBe("not_found");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not call Cloudflare without credentials (A8-09)", async () => {
+    vi.stubEnv("CLOUDFLARE_STREAM_TOKEN", "");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "configuration" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

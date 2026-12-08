@@ -72,7 +72,7 @@ describe("normalizeInteractionEventDraft", () => {
       triggerSec: 45,
       ctaLabel: "危險連結",
       ctaUrl: "javascript:alert(1)",
-    })).toEqual({ success: false, error: "第 1 個事件的 CTA 必須是安全的 HTTP 或 HTTPS 完整網址。" });
+    })).toEqual({ success: false, error: "第 1 個事件的按鈕必須是安全的 HTTP 或 HTTPS 完整網址。" });
   });
 
   it("rejects unsupported types, empty messages, and invalid time", () => {
@@ -101,7 +101,7 @@ describe("normalizeInteractionEventDraft", () => {
   it("uses transparent merchant-facing event labels", () => {
     expect(interactionEventTypeLabel("chat_message")).toBe("官方留言");
     expect(interactionEventTypeLabel("product_spotlight")).toBe("商品聚焦");
-    expect(interactionEventTypeLabel("cta_switch")).toBe("CTA 切換");
+    expect(interactionEventTypeLabel("cta_switch")).toBe("按鈕切換");
     expect(interactionEventTypeLabel("lucky_draw")).toBe("幸運大抽獎");
     expect(interactionEventTypeLabel("poll")).toBe("即時投票");
     expect(interactionEventTypeLabel("flash_voucher")).toBe("空投限時紅包");

@@ -40,7 +40,7 @@ export default async function AffiliatesPage() {
         }
       />
       {affiliates.length === 0 ? (
-        <EmptyState title="還沒有聯盟夥伴" description="建立推廣碼後，公開直播頁可透過 ref 參數追蹤來源。" action={<ButtonLink href="/affiliates/new">新增夥伴</ButtonLink>} />
+        <EmptyState title="還沒有聯盟夥伴" description="建立推廣碼後，公開直播頁可透過推薦連結參數追蹤來源。" action={<ButtonLink href="/affiliates/new">新增夥伴</ButtonLink>} />
       ) : (
         <Card className="overflow-hidden p-0">
           <div className="overflow-x-auto">

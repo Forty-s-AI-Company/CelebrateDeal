@@ -157,7 +157,7 @@ export const FUNNEL_TEMPLATE_TRANSACTION_TEMPLATES: Readonly<Record<FunnelTempla
   audience: { id: "audience", name: "名單收集", description: "標題、說明與基本資料表單。", status: "available", reason: "可安全套用", build: audienceTemplate },
   sell: { id: "sell", name: "方案介紹", description: "方案重點與行動按鈕。", status: "available", reason: "可安全套用；不建立假的付款流程", build: sellTemplate },
   "custom-info": { id: "custom-info", name: "自訂資訊", description: "可收集姓名、Email 與需求說明。", status: "available", reason: "可安全套用", build: customInfoTemplate },
-  webinar: unavailableTemplate("webinar", "Webinar", "Webinar 模板目前尚未完成可驗證的直播、報名與排程整合，因此維持 unverified，禁止套用。"),
+  webinar: unavailableTemplate("webinar", "線上講座", "線上講座模板目前尚未完成可驗證的直播、報名與排程整合，因此維持 unverified，禁止套用。"),
 };
 
 let transactionSequence = 0;

@@ -21,12 +21,25 @@ const SCREEN_TEXT_TS_FILES = [
   "src/lib/live-attendance-analytics.ts",
   "src/lib/live-source-performance.ts",
   "src/lib/automation-followup-trio-content.ts",
+  "src/lib/funnel-flow.ts",
+  "src/lib/funnel-webinar.ts",
+  "src/lib/funnel-block-library.ts",
+  "src/lib/funnel-operations-service.ts",
+  "src/lib/funnel-template-functional-pages.ts",
+  "src/lib/funnel-template-gallery.ts",
+  "src/lib/funnel-template-transaction.ts",
+  "src/lib/funnel-templates/webinar/06-travel-story.ts",
+  "src/lib/landing-page-service.ts",
+  "src/lib/announcement-feed.ts",
+  "src/lib/interaction-event.ts",
+  "src/lib/stream-quota.ts",
+  "src/app/actions/interaction-actions.ts",
+  "src/app/actions/team-funnel-live-share-actions.ts",
 ];
 
 const EXEMPTIONS: Exemption[] = [
   { path: "src/app/admin/", reason: "平台營運人員專用後台，不是講師或買家看到的頁面" },
   { path: "src/app/(app)/billing/", reason: "封測期間隱藏的帳務模組；開放前與帳務文案一併改寫" },
-  { path: "src/app/(app)/affiliates/", reason: "封測期間隱藏的聯盟模組；開放前一併改寫" },
   {
     path: "src/components/line-official-account-form.tsx",
     reason: "對照 LINE Developers Console 的英文欄位名稱，詞彙表規定此頁保留並說明",

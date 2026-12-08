@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "@/lib/db";
 import {
@@ -6,6 +7,7 @@ import {
   ACCOUNT_RATE_LIMITS,
   accountLockRemainingSeconds,
   accountRateLimitKeyHash,
+  clearAccountLimits,
   lockAccount,
   checkAccountRateLimit,
   consumeAccountRateLimit,
@@ -24,6 +26,16 @@ function subject(label: string) {
 function track(scope: keyof typeof ACCOUNT_RATE_LIMITS | keyof typeof ACCOUNT_LOCKS, value: string) {
   keys.push(accountRateLimitKeyHash(scope, value));
   return value;
+}
+
+// A8-06 recheck NIT-D: the code compares bucket times with the database
+// clock, so tests move them back on that clock too (no host/VM clock skew).
+// `idle` also backdates `updatedAt`, which the idle-bucket sweep reads.
+function backdateBucket(keyHash: string, ms: number, { idle = false } = {}) {
+  const at = Prisma.sql`(now() AT TIME ZONE 'UTC') - (${ms}::double precision * interval '1 millisecond')`;
+  return idle
+    ? getDb().$executeRaw`UPDATE "AccountRateLimitBucket" SET "windowStartedAt" = ${at}, "updatedAt" = ${at} WHERE "keyHash" = ${keyHash}`
+    : getDb().$executeRaw`UPDATE "AccountRateLimitBucket" SET "windowStartedAt" = ${at} WHERE "keyHash" = ${keyHash}`;
 }
 
 afterEach(async () => {
@@ -63,10 +75,7 @@ describe("account rate limit (PostgreSQL)", () => {
     for (let attempt = 0; attempt < 4; attempt += 1) await consumeAccountRateLimit("mfa_recovery_regeneration", user);
     expect((await consumeAccountRateLimit("mfa_recovery_regeneration", user)).allowed).toBe(false);
 
-    await getDb().accountRateLimitBucket.update({
-      where: { keyHash: accountRateLimitKeyHash("mfa_recovery_regeneration", user) },
-      data: { windowStartedAt: new Date(Date.now() - ACCOUNT_RATE_LIMITS.mfa_recovery_regeneration.windowMs - 1_000) },
-    });
+    expect(await backdateBucket(accountRateLimitKeyHash("mfa_recovery_regeneration", user), ACCOUNT_RATE_LIMITS.mfa_recovery_regeneration.windowMs + 1_000)).toBe(1);
 
     expect(await consumeAccountRateLimit("mfa_recovery_regeneration", user)).toMatchObject({ allowed: true, count: 1 });
   });
@@ -105,14 +114,85 @@ describe("account rate limit (PostgreSQL)", () => {
   it("sweeps buckets idle for more than a day when a new bucket is created", async () => {
     const stale = track("password_reset_request", subject("stale"));
     await consumeAccountRateLimit("password_reset_request", stale);
-    await getDb().accountRateLimitBucket.update({
-      where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) },
-      data: { updatedAt: new Date(Date.now() - 25 * 60 * 60_000), windowStartedAt: new Date(Date.now() - 25 * 60 * 60_000) },
-    });
+    expect(await backdateBucket(accountRateLimitKeyHash("password_reset_request", stale), 25 * 60 * 60_000, { idle: true })).toBe(1);
 
     await consumeAccountRateLimit("password_reset_request", track("password_reset_request", subject("fresh")));
 
     expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) } })).toBe(0);
+  });
+
+  it.each(["account_email_code_lock", "mfa_verification_lock"] as const)("A8-06 review MINOR-2: a sweep racing a re-lock of an idle %s row keeps the new lock", async (scope) => {
+    const user = track(scope, subject("relock-race"));
+    const keyHash = accountRateLimitKeyHash(scope, user);
+    // A lock from more than a day ago: the row is still there and idle.
+    await lockAccount(scope, user);
+    expect(await backdateBucket(keyHash, 25 * 60 * 60_000, { idle: true })).toBe(1);
+
+    // A new lock is written but not yet committed...
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let locked!: () => void;
+    const lockWritten = new Promise<void>((resolve) => { locked = resolve; });
+    const relock = getDb().$transaction(async (tx) => {
+      await lockAccount(scope, user, tx);
+      locked();
+      await gate;
+    }, { timeout: 30_000 });
+    await lockWritten;
+
+    // ...while a new bucket elsewhere sweeps idle rows: its DELETE picked the
+    // row from the old snapshot and waits for the lock's transaction.
+    const sweep = consumeAccountRateLimit("password_reset_request", track("password_reset_request", subject("sweeper")));
+    let waiting = false;
+    for (let poll = 0; poll < 100 && !waiting; poll += 1) {
+      const [row] = await getDb().$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS "count" FROM pg_stat_activity
+         WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%DELETE FROM "AccountRateLimitBucket"%'`;
+      waiting = (row?.count ?? 0) > 0;
+      if (!waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(waiting).toBe(true);
+    release();
+    await relock;
+    await sweep;
+
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash } })).toBe(1);
+    expect(await accountLockRemainingSeconds(scope, user)).toBeGreaterThan(ACCOUNT_LOCKS[scope].durationMs / 1_000 - 60);
+  });
+
+  it("A8-06: sweepStale false leaves idle buckets alone", async () => {
+    const stale = track("password_reset_request", subject("stale-kept"));
+    await consumeAccountRateLimit("password_reset_request", stale);
+    expect(await backdateBucket(accountRateLimitKeyHash("password_reset_request", stale), 25 * 60 * 60_000, { idle: true })).toBe(1);
+
+    const user = track("account_email_code_failures", subject("no-sweep"));
+    await expect(consumeAccountRateLimit("account_email_code_failures", user, getDb(), { sweepStale: false })).resolves.toMatchObject({ allowed: true, count: 1 });
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) } })).toBe(1);
+  });
+
+  it("A8-06: clearAccountLimits removes only the named scopes of one subject", async () => {
+    const user = track("account_email_code_failures", subject("clear"));
+    track("account_email_code_lock", user);
+    track("mfa_verification_failures", user);
+    const other = track("account_email_code_failures", subject("clear-other"));
+    track("account_email_code_lock", other);
+    for (const subjectId of [user, other]) {
+      await consumeAccountRateLimit("account_email_code_failures", subjectId);
+      await lockAccount("account_email_code_lock", subjectId);
+    }
+    await consumeAccountRateLimit("mfa_verification_failures", user);
+
+    await clearAccountLimits(["account_email_code_failures"], user);
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("account_email_code_failures", user) } })).toBe(0);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", user)).toBeGreaterThan(0);
+
+    await clearAccountLimits(["account_email_code_failures", "account_email_code_lock"], user);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", user)).toBe(0);
+    // Other scopes of the same subject and the same scopes of another subject stay.
+    expect((await consumeAccountRateLimit("mfa_verification_failures", user)).count).toBe(2);
+    expect(await accountLockRemainingSeconds("account_email_code_lock", other)).toBeGreaterThan(0);
+    expect((await consumeAccountRateLimit("account_email_code_failures", other)).count).toBe(2);
+    await expect(clearAccountLimits(["account_email_code_lock"], "")).rejects.toThrow(/subject is required/u);
   });
 
   it("caps login attempts per address at 10 per 15 minutes (#462 m4)", async () => {
@@ -136,10 +216,7 @@ describe("account rate limit (PostgreSQL)", () => {
     expect(remaining).toBeLessThanOrEqual(3600);
 
     // An expired lock no longer applies.
-    await getDb().accountRateLimitBucket.update({
-      where: { keyHash: accountRateLimitKeyHash("mfa_verification_lock", user) },
-      data: { windowStartedAt: new Date(Date.now() - ACCOUNT_LOCKS.mfa_verification_lock.durationMs - 1_000) },
-    });
+    expect(await backdateBucket(accountRateLimitKeyHash("mfa_verification_lock", user), ACCOUNT_LOCKS.mfa_verification_lock.durationMs + 1_000)).toBe(1);
     expect(await accountLockRemainingSeconds("mfa_verification_lock", user)).toBe(0);
   });
 

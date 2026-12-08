@@ -16,7 +16,7 @@ describe("固定場次 Webinar", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(result.error);
     const loaded = deserializeFunnelStepPages(serializeFunnelStepPages(result.state))!;
-    expect(loaded.flow.steps[0]).toMatchObject({ name: "Webinar 報名頁", path: "registration", template: { templateId: "webinar-thank-you" } });
+    expect(loaded.flow.steps[0]).toMatchObject({ name: "線上講座報名頁", path: "registration", template: { templateId: "webinar-thank-you" } });
     expect(loaded.pages.webinar_registration!.id).toBe(before.pages.webinar_registration!.id);
     expect(loaded.pages.webinar_broadcast).toEqual(before.pages.webinar_broadcast);
   });

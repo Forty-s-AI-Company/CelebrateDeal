@@ -9,6 +9,6 @@ describe("billing usage loading UI", () => {
     expect(html).toContain('aria-busy="true"');
     expect(html).toContain('role="status"');
     expect(html).toContain("正在載入用量資料");
-    expect(html).not.toContain("Stream 額度已用完");
+    expect(html).not.toContain("影片服務額度已用完");
   });
 });

@@ -16,7 +16,7 @@ export async function requestAuditMeta() {
   }
 }
 
-export async function writeAuditLog(input: {
+type AuditLogInput = {
   vendorId?: string | null;
   actorId?: string | null;
   actorLabel?: string | null;
@@ -25,22 +25,31 @@ export async function writeAuditLog(input: {
   targetId?: string | null;
   before?: Prisma.InputJsonValue | null;
   after?: Prisma.InputJsonValue | null;
-}) {
+};
+
+async function auditLogData(input: AuditLogInput) {
   const meta = await requestAuditMeta();
-  await getDb().auditLog.create({
-    data: {
-      vendorId: input.vendorId ?? null,
-      actorId: input.actorId ?? null,
-      actorLabel: input.actorLabel ?? null,
-      action: input.action,
-      targetType: input.targetType,
-      targetId: input.targetId ?? null,
-      before: input.before ?? undefined,
-      after: input.after ?? undefined,
-      ipAddress: meta.ipAddress,
-      userAgent: meta.userAgent,
-    },
-  });
+  return {
+    vendorId: input.vendorId ?? null,
+    actorId: input.actorId ?? null,
+    actorLabel: input.actorLabel ?? null,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId ?? null,
+    before: input.before ?? undefined,
+    after: input.after ?? undefined,
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+  };
+}
+
+export async function writeAuditLog(input: AuditLogInput) {
+  await getDb().auditLog.create({ data: await auditLogData(input) });
+}
+
+/** Same row as writeAuditLog, written inside the caller's transaction so it commits or rolls back with the change. */
+export async function writeAuditLogInTransaction(tx: Pick<Prisma.TransactionClient, "auditLog">, input: AuditLogInput) {
+  await tx.auditLog.create({ data: await auditLogData(input) });
 }
 
 export function auditSnapshot<T>(value: T): Prisma.InputJsonValue {

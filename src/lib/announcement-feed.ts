@@ -37,14 +37,14 @@ export const ANNOUNCEMENT_FEED: readonly Announcement[] = [
     ],
     incomplete: [
       "PayUni Sandbox 測試停在付款確認狀態未明，尚未證明本版付款、callback 或已付款訂單。",
-      "Funnel 建立與公開、圖片上傳後讀取、影片處理及寄信流程仍待完整驗證；請勿使用真實客戶資料。",
+      "一頁式網站建立與公開、圖片上傳後讀取、影片處理及寄信流程仍待完整驗證；請勿使用真實客戶資料。",
     ],
     changes: [
       "更新測試站與驗收證據，修正過時的 Dashboard 阻擋說明；仍不使用無法證實的完成率。",
     ],
     nextSteps: [
       "先唯讀釐清 Sandbox 未明交易，再驗證目前版本的付款與訂單閉環。",
-      "完成 Funnel 公開旅程、圖片上傳與 Stream 資源範圍檢查後更新此公告。",
+      "完成一頁式網站公開旅程、圖片上傳與影片服務資源範圍檢查後更新此公告。",
     ],
   },
   {
@@ -72,7 +72,7 @@ export const ANNOUNCEMENT_FEED: readonly Announcement[] = [
     ],
     incomplete: [
       "Vercel 今日額度已滿，本次變更尚未推送或部署 staging。",
-      "正式寄信服務、Cloudflare Live Input 與外部媒體服務仍需 staging 沙盒驗證；本輪使用合成 Email／媒體資料。",
+      "正式寄信服務、Cloudflare 即時直播與外部媒體服務仍需 staging 沙盒驗證；本輪使用合成 Email／媒體資料。",
       "正式金流仍排除於本階段驗證。",
     ],
     changes: [
@@ -92,7 +92,7 @@ export const ANNOUNCEMENT_FEED: readonly Announcement[] = [
     ],
     nextSteps: [
       "Vercel 額度恢復且取得授權後，部署 staging，使用測試信箱與 staging 媒體服務驗證外部流程。",
-      "staging 驗收通過後，再決定正式寄信、Live Input 與正式金流的上線設定。",
+      "staging 驗收通過後，再決定正式寄信、即時直播與正式金流的上線設定。",
     ],
   },
   {
