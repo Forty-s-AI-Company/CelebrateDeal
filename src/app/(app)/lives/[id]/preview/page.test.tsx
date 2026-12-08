@@ -108,6 +108,23 @@ async function render() {
   return renderToStaticMarkup(await LivePreviewPage({ params: Promise.resolve({ id: "live-1" }) }));
 }
 
+/**
+ * The preview player's token URL carries a signature made with the signing key
+ * generated for each run, so its base64url text is random and can spell a short
+ * word such as "VOD", "UID" or "CTA" by chance (a flaky CI failure). It is not page
+ * text: it is checked on its own (exactly one signed URL, never the raw video uid),
+ * and the word checks run on the page with only that URL replaced.
+ */
+function withoutPlayerTokenUrl(rendered: string) {
+  const urls = [...rendered.matchAll(/data-src="(https:\/\/videodelivery\.net\/[\w-]+\.[\w-]+\.[\w-]+\/manifest\/video\.m3u8)"/g)].map((match) => match[1]!);
+  expect(urls).toHaveLength(1);
+  const tokenUrl = urls[0]!;
+  expect(tokenUrl).not.toContain(uid);
+  const html = rendered.replace(tokenUrl, "TOKEN-URL");
+  expect(html.match(/TOKEN-URL/g)).toHaveLength(1);
+  return { tokenUrl, html };
+}
+
 describe("live overview page (WO-B4)", () => {
   it("loads the live in the vendor scope and previews its own Cloudflare video through a token URL", async () => {
     mocks.findFirst.mockResolvedValue(liveRecord());
@@ -272,7 +289,8 @@ describe("live overview page (WO-B4)", () => {
 
   it("keeps engineering fields out of the default view", async () => {
     mocks.findFirst.mockResolvedValue(liveRecord({ cloudflareLiveInputUid: "LIVE-INPUT-UID" }, { cloudflareLiveInputUid: "LIVE-INPUT-UID" }));
-    const html = await render();
+    const { tokenUrl, html } = withoutPlayerTokenUrl(await render());
+    expect(tokenUrl).not.toContain("LIVE-INPUT-UID");
     for (const forbidden of ["Cloudflare", "VOD", "UID", "串流模式", "預錄影片", "公開 1×", "evergreenScheduleMode", "recurring_daily", "LIVE-INPUT-UID"]) {
       expect(html).not.toContain(forbidden);
     }
@@ -281,7 +299,7 @@ describe("live overview page (WO-B4)", () => {
 
   it("keeps banned jargon and low-contrast slate text out of the page", async () => {
     mocks.findFirst.mockResolvedValue(liveRecord({}, { status: "draft" }));
-    const html = await render();
+    const { html } = withoutPlayerTokenUrl(await render());
     for (const banned of ["CTA", "Stream", "Webinar", "Funnel", "Studio", "Pixel", "onboarding", "stepper", "Step "]) {
       expect(html).not.toContain(banned);
     }
