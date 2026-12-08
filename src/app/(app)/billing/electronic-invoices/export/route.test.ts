@@ -93,9 +93,19 @@ describe("GET electronic invoice CSV", () => {
   });
 
   it("is limited to 5 downloads a minute per account like the other exports", async () => {
+    // The account layer counts in PostgreSQL (mocked here as a counter), so this
+    // holds under every RATE_LIMIT_PROVIDER, including CI's cloudflare_waf where
+    // the IP layer is skipped.
+    let used = 0;
+    mocks.checkAccountRateLimit.mockImplementation(async () => {
+      used += 1;
+      return used > 5 ? new Response("limited", { status: 429, headers: { "Retry-After": "60" } }) : null;
+    });
     for (let index = 0; index < 5; index += 1) expect((await call()).status).toBe(200);
     const limited = await call();
     expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(mocks.checkAccountRateLimit).toHaveBeenLastCalledWith("personal_data_export", "user-1");
     expect(mocks.writeAuditLog).toHaveBeenCalledTimes(5);
   });
 
