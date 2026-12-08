@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX,
   resolvePaymentStatus,
   validatePaymentWebhookInvariants,
   type ExistingPaymentSnapshot,
@@ -108,6 +109,34 @@ describe("payment webhook invariants", () => {
       eventType: "partially_refunded",
       refundAmountCents: 30_000,
     }, existing)).toThrow("事件金額");
+  });
+
+  it("A9-01 review MINOR-3: PayUni's notice of a refund booked by the oversold provider-side close is a replay, not a failure", () => {
+    const booked = payment({
+      id: "payment-1",
+      status: "refunded",
+      refundedAmountCents: 100_000,
+      refunds: [
+        { providerEventId: "request-partial", refundAmountCents: 30_000, status: "processed" },
+        { providerEventId: `${OVERSOLD_PROVIDER_REFUND_EVENT_PREFIX}payment-1`, refundAmountCents: 70_000, status: "processed" },
+      ],
+    });
+    for (const eventType of ["refunded", "partially_refunded"] as const) {
+      expect(validatePaymentWebhookInvariants({ eventId: "payuni-refund-late", eventType, refundAmountCents: 70_000 }, booked))
+        .toEqual({ duplicateRefundEvent: true, remainingRefundableCents: 0 });
+    }
+    // Another amount is not that refund: nothing is left to refund, so it is still refused.
+    expect(() => validatePaymentWebhookInvariants({ eventId: "payuni-refund-late", eventType: "refunded", refundAmountCents: 100_000 }, booked))
+      .toThrow("不可退款");
+    // Only the booking of this very payment counts, and only once the payment is fully refunded.
+    expect(() => validatePaymentWebhookInvariants({ eventId: "payuni-refund-late", eventType: "refunded", refundAmountCents: 70_000 }, { ...booked, id: "payment-2" }))
+      .toThrow("不可退款");
+    expect(() => validatePaymentWebhookInvariants({ eventId: "payuni-refund-late", eventType: "refunded", refundAmountCents: 70_000 }, { ...booked, id: undefined }))
+      .toThrow("不可退款");
+    expect(validatePaymentWebhookInvariants(
+      { eventId: "payuni-refund-late", eventType: "refunded", refundAmountCents: 70_000 },
+      { ...booked, status: "partially_refunded", refundedAmountCents: 30_000 },
+    )).toEqual({ duplicateRefundEvent: false, remainingRefundableCents: 70_000 });
   });
 
   it("rejects a duplicate whose partial/full event type conflicts with the current state", () => {

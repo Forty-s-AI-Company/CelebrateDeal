@@ -96,7 +96,7 @@ import {
   SettlementAdjustmentError,
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
-import { assertSettlementInputsUnchanged, refundSettlementMonthKey, SettlementInputsChangedError } from "@/lib/settlement-period";
+import { assertSettlementLockable, refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
@@ -1294,8 +1294,8 @@ export async function lockSettlementAction(formData: FormData) {
 
       const locked = await tx.settlement.findUnique({ where: { id } });
       if (!locked) throw new SettlementMutationConflict();
-      // F-039: refunds or carries booked after the calculation need a regeneration.
-      await assertSettlementInputsUnchanged(tx, locked);
+      // F-039: refunds or carries booked after the calculation need a regeneration; A9-01: open oversold refunds block.
+      await assertSettlementLockable(tx, locked);
       // F-049 (review m-4): a pending large adjustment can no longer be approved.
       await closePendingAdjustmentsOnLock(tx, { settlement: locked, actor: { id: member.id, label: member.role }, now: lockedAt });
       await tx.affiliateCommission.updateMany({
@@ -1401,7 +1401,7 @@ export async function lockSettlementAction(formData: FormData) {
       return locked;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
-    if (error instanceof SettlementInputsChangedError) redirect("/admin/billing/settlements?error=stale_settlement");
+    if (settlementLockErrorCode(error)) redirect(settlementLockErrorRedirect(error, settlement.id));
     if (error instanceof SettlementMutationConflict || error instanceof CoursePayoutMutationConflict || isSettlementMutationConflict(error)) {
       redirect("/admin/billing/settlements?error=conflict");
     }

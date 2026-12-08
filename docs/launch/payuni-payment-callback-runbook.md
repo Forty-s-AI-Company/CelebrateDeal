@@ -50,8 +50,27 @@
 
 1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，payload 的 `reconciliation.matchedTransaction` 是交易 id。
 2. 到平台退款頁對這筆交易做**全額退款**。退款完成時系統在同一個交易內自動把這筆事件結案（`Resolved by full refund of the oversold payment`），不用另外按結案；訂單不會出現訂單退款紀錄（訂單本來就沒成立），改記訂單事件 `refund.oversold`；不會加回庫存。部分退款時事件維持開啟。
-3. 若已直接在 PayUni 後台退款（本系統沒有退款紀錄），在事件詳細頁結案，原因只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」；選「已向金流確認沒有收款」或「重複或測試通知」會被拒絕（`closeError=reason_not_allowed`），因為這筆款已經驗證收到。
+3. 若已直接在 PayUni 後台**全額**退款，在事件詳細頁結案，原因只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」；選「已向金流確認沒有收款」或「重複或測試通知」會被拒絕（`closeError=reason_not_allowed`），因為這筆款已經驗證收到。A9-01 起選「已在金流後台全額退款給買家」會在本系統記下這筆退款（剩餘款項、金流費、平台費全數退回商家，交易變成已退款，月結和平台退款一樣扣回，不呼叫 PayUni）；確認 PayUni 後台真的已全額退款再選，**備註必填 PayUni 的退款編號或退款日期**（沒填會被退回 `closeError=note_required_provider_refund`，什麼都不寫）。只有部分退款或其他處理方式時選「其他」並寫備註（不記帳）。這筆交易若還有處理中的平台退款，結案會被拒絕（`closeError=refund_in_progress`），先到退款對帳頁確認那筆退款。之後 PayUni 若對這筆後台退款送來退款通知，系統當成已記帳退款的重送處理完成，不會再記一次，也不會變成待處理的失敗事件。PayUni 的全額退款通知若在結案**之前**就到，系統照通知記帳並自動結案，兩項費用一樣全數退回商家。
 4. 不要人工把訂單改成已付款或照樣出貨（產品決定：售完一律退款）。
+5. 這個商家有開啟中的售完退款工作、而款項是在要鎖的月份或更早收的，月結無法鎖定（`error=oversold_refund_pending`）；月結頁會列出擋住的每一筆工作，點進去處理。處理完再鎖一次；若回 `stale_settlement`，先重新產生月結再鎖。注意：退款記在處理當月（D-32），所以「月初鎖上個月」時，上個月會照原數字撥出這筆款項，本月月結再扣回（本月不夠扣就轉成負餘額結轉）。這個檢查只保證扣回一定會進月結，不保證款項不先付出去。
+
+**部署 A9-01 前（與之後每月鎖定前）的清查**：
+
+- 開啟中的售完工作會擋住該商家之後每個月的鎖定。部署前先列出各商家還沒處理的件數，請財務先處理（Production 需 owner 授權，以唯讀方式跑）：
+
+  ```sql
+  SELECT "vendorId", count(*) FROM "WebhookEvent"
+  WHERE "eventId" LIKE 'manual:oversold:%' AND status = 'needs_manual_reconciliation'
+  GROUP BY 1;
+  ```
+
+- A9-01 之前以「已在金流後台全額退款」結案、沒有記退款的舊工作，月結仍把那筆款項算成商家營收，鎖定檢查也抓不到。用唯讀腳本列出（只輸出 id、結案原因代碼、交易狀態、收款月份與數量，沒有個資或金額；整段在資料庫的唯讀交易內，不會寫入）：
+
+  ```sh
+  DATABASE_URL=<由核准的 shell 注入> node --import tsx scripts/oversold-unbooked-provider-closes.ts
+  ```
+
+  結束碼**只看「已在金流後台全額退款」結案卻沒記退款的工作**：0＝沒有（`status` 是 `CLEAN`，或 `CLEAN_OTHER_CLOSES_LISTED`），1＝有（`counts.refunded_at_provider` 大於 0，`status` 為 `UNBOOKED_PROVIDER_REFUND_CLOSES_FOUND`；讀取數量達 5000 筆上限、可能漏看時也回 1），2＝設定或資料庫錯誤。`items` 裡 `closeReason` 是 `refunded_at_provider` 的是確定要補記退款的；`other` 的只列出來供第一次清查時逐筆人工判斷（是否其實也在後台退過款），**不影響結束碼**，因為 A9-01 之後正當的「其他」結案本來就不記帳，每月例行檢查只看結束碼或 `counts.refunded_at_provider`。腳本不讀 `.env`。結果記到 work-queue。**補記退款不在這次做**：會改動月結金額，需要 owner 另外授權（後續項目）。
 
 ### 訂單已取消後才收到款項（A8-04，`paid_after_order_cancelled`）
 
@@ -60,7 +79,7 @@
 - 交易記為 `paid`（金額取自伺服器的交易紀錄），**訂單維持「已取消」**，不開通、不出貨、不寄成交信、不開發票、不算佣金或推廣成交、不跑付款完成自動化。不重扣庫存；保留若還佔著名額，就放回可售。
 - 一樣寫下 `paymentOversold`（`cause: order_cancelled`）、訂單事件 `payment.oversold`，以及一筆待退款工作 `manual:oversold:<交易 id>`（reason 仍是 `oversold_after_expiry`，`reconciliation.cause = order_cancelled`）。付款通知回 200，PayUni 不會一直重送。
 - Sentry 送一次 error：訊息 `Paid checkout for a cancelled order`、`operation=paid_after_order_cancelled`、fingerprint `payment-paid-order-cancelled`、`status=order_cancelled`、`webhookEventId`＝待退款工作的事件 id（沒有商家、訂單編號、金額或買家資料）。`operation` 和 fingerprint 都與售完告警分開；Sentry 的通知規則若依 `operation` 或 fingerprint 篩選，要把這一個也加進去。
-- 處理步驟同上面 1～4：開啟事件、到平台退款頁**全額退款**（完成後自動結案，訂單不出現訂單退款紀錄），或已在 PayUni 後台退款時以允許的原因結案。**不要人工把訂單改成已付款或出貨。** A8 詳細頁的標題會是「訂單取消後才收到款項」。
+- 處理步驟同上面 1～5：開啟事件、到平台退款頁**全額退款**（完成後自動結案，訂單不出現訂單退款紀錄），或已在 PayUni 後台退款時以允許的原因結案。**不要人工把訂單改成已付款或出貨。** A8 詳細頁的標題會是「訂單取消後才收到款項」。
 - 另一種相關失敗：已付款、已交付的訂單事後被手動改成「已取消」，又收到新的付款事件 id（重試、補單）時，付款處理會失敗並回滾（`Cancelled orders cannot be paid.`，或 `Cancelled order payment has a committed reservation; manual review required.`），歸類 `inventory_conflict`／`processing_failed`。這是資料不一致，重送也不會好：請確認訂單實際狀態並修正資料，不要為了讓通知成功而改動庫存。PayUni 對同一筆的重送（同一事件 id）會直接回 200，不受影響。
 
 A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。

@@ -403,7 +403,7 @@
 | Provider paid | 簽章有效、已知 pending order、幣別及金額相符 | paid 與 eligible commission；provider＋event ID、conversion unique key |
 | Partial／full refund | 已知交易、有效退款事件及剩餘可退金額 | RefundRecord 與冪等 void／append-only 負向 adjustment；provider＋refund event ID |
 | Chargeback／拒付 | 已驗證 provider 拒付事件、已知原交易與金額 | 冪等 commission void／append-only 負向 adjustment；provider＋chargeback event ID，已鎖結算另追加 adjustment |
-| Settlement lock | reconciliation 乾淨、核准期間 | 不可變 settlement snapshot；vendor＋period |
+| Settlement lock | reconciliation 乾淨、核准期間；退款與結轉與計算時相同（F-039）；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
 | Payout | 已鎖定且 eligible 的 settlement、核准帳戶 | batch／item state；batch＋settlement |
 
 **報名的 UTM 連結參數**（來源成效報表的資料來源）：報名時瀏覽器把進站網址的 `utm_source`／`utm_medium`／`utm_campaign`／`utm_term`／`utm_content` 帶給 `/api/form-submissions`，伺服器寫入 `FormSubmission.attribution.utm = { source, medium?, campaign?, term?, content? }`，與 `customer-crm.ts` 讀取的格式相同；同一筆 `attribution` 仍保留 `landingPageId`（有效的已發布頁面才寫）與 `evidence: "client_reported"`。
@@ -476,11 +476,24 @@
 - **買家**（`/checkout/result`、`/support/orders`、`/support/orders/<grantId>`）：待退款時橘色徽章「已收款・商品已售完」並說明「不會出貨或開通、客服會聯絡並全額退款、請勿重新付款」；退款後徽章「已退款（商品售完）」，退款金額取交易的 `refundedAmountCents`（訂單的已退金額一直是 0）。兩種狀態都不顯示重新付款、恢復加購、購買後加購、學員中心與 LINE 開播提醒入口，也不顯示品項的履約／內容入口；保留訂單進度與客服案件連結。
 - **商家**（`/orders`、`/orders/<id>`）：「超賣待處理」（紅）／「超賣已退款」（灰）與副標，詳情頁說明「不要出貨或開通、平台會退款、不會寄信或推播」，時間軸 `payment.oversold`、`refund.oversold` 顯示中文；列表可用狀態篩選「超賣待處理」（`status=oversold`）。查詢與事件子查詢都綁目前 `vendorId`；不寄信、不推 LINE。
 - **平台財務**：A8 列表 `filter=oversold`（開啟中且 `eventId` 以 `manual:oversold:` 開頭）；A8 詳細頁對售完事件顯示說明、交易金額（以事件的 `vendorId` 綁 `matchedTransaction`）、「前往退款」（A6 退款搜尋頁，以訂單編號查詢）、可直接全額預填的退款表單（退款後回到本頁，`refund-return-path.ts` 只接受 `/admin/billing/webhooks/<id>`、id 為 1–64 個英數 `_-`、不保留任何參數），結案表單只列允許的兩個原因。A6 退款頁頁首在有開啟中的售完工作時顯示「超賣待退款 N 筆 →」連到 A8 篩選頁；「處理中的退款」仍只放已送出金流的 `RefundRecord`。
-- **以「已在金流後台全額退款」結案**（審查 M-2）：交易在本系統仍是 `paid`，但買家、商家頁一律顯示「已退款」，退款金額寫「已由金流退款」；商家 `status=oversold` 篩選排除這些訂單。判斷只讀 `manual:oversold:<交易 id>` 事件的狀態與結案註記（`manualReconciliationCloseResolution("refunded_at_provider")`），綁訂單的 `vendorId`。以「其他」結案維持原判斷。
-- **手續費政策（2026-12-05 主對話代擁有者決定，審查 M-1）**：售完不是成立的銷售，商家不負擔任何費用。售完的退款把剩餘金額與剩餘的金流費、平台費全數退回商家（金流手續費由平台吸收）；A8 詳細頁與 A6 退款搜尋頁（有開啟中售完工作的交易）的退款表單都預填這三個值，由伺服器的交易紀錄減去已處理退款計算、不為負，送出後仍由退款動作驗證。月結（`calculateSettlement`）對這筆的金流費與平台費淨額因此為 0。限制：若財務是在金流後台退款並以「已在金流後台全額退款」結案，本系統沒有退款紀錄，這筆的費用仍會留在月結，需要另外調整。
+- **以「已在金流後台全額退款」結案**（審查 M-2；A9-01 起會記帳）：買家、商家頁一律顯示「已退款」；商家 `status=oversold` 篩選排除這些訂單。判斷只讀 `manual:oversold:<交易 id>` 事件的狀態與結案註記（`manualReconciliationCloseResolution("refunded_at_provider")`），綁訂單的 `vendorId`。A9-01 之後結案會同時記下退款（見下方〈售完退款與月結〉），交易變成 `refunded`，頁面顯示實際退款金額；A9-01 之前這樣結案的舊資料沒有退款紀錄、交易仍是 `paid`，頁面的退款金額寫「已由金流退款」。以「其他」結案維持原判斷。
+- **手續費政策（2026-12-05 主對話代擁有者決定，審查 M-1）**：售完不是成立的銷售，商家不負擔任何費用。售完的退款把剩餘金額與剩餘的金流費、平台費全數退回商家（金流手續費由平台吸收）；A8 詳細頁與 A6 退款搜尋頁（有開啟中售完工作的交易）的退款表單都預填這三個值，由伺服器的交易紀錄減去已處理退款計算、不為負，送出後仍由退款動作驗證。月結（`calculateSettlement`）對這筆的金流費與平台費淨額因此為 0。以「已在金流後台全額退款」結案，或 PayUni 自己送來全額退款通知時，A9-01 起同樣退回這兩筆剩餘費用。
 - **直播成效**（`/lives/<id>/analytics`）：已付款訂單數、直播／回放付費訂單與營收、聯盟來源的成交訂單與貢獻金額，都只算交易 `paid` **且**訂單 `paid`／`partially_refunded`；售完的付款歸在「未成交」。首頁總覽（以訂單 `paid` 計）、限時促購成交（已要求訂單 `paid`）、漏斗頁成交（訂單須有 `paidAt`）、客戶 CRM 與直播購買播報都以訂單狀態計，本來就不含售完。
 
-限制（主對話決定，見 work-queue）：月結鎖定前不檢查未處理的售完事件；提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；直播限時名額與晚到付款的關係未涵蓋。
+限制（主對話決定，見 work-queue）：提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；直播限時名額與晚到付款的關係未涵蓋。（「月結鎖定前不檢查未處理的售完事件」已由 A9-01 補上，見下節。）
+
+### 售完退款與月結（A9-01）
+
+售完（含 A8-04 已取消訂單收到付款）的款項在收款當月先算成商家營收、金流費與平台費算成商家成本，退款時再扣回。A9-01 讓三種結束方式（平台 PayUni 退款、PayUni 自己送來的全額退款通知、以「已在金流後台全額退款」結案）對商家的月結結果相同，並在退款記帳前擋下月結鎖定。退款記在哪個月份維持 D-32／F-039（審查 MAJOR-1 選 B，主對話 2026-12-09）：記帳當月、跳過已鎖定的月份，不改記到收款月份。
+
+- **以「已在金流後台全額退款」結案會記帳**（`src/lib/oversold-provider-refund.ts`，由 `closeManualReconciliationEvent` 在同一個 Serializable 交易內呼叫）。條件：事件是售完退款工作、備註必填（PayUni 退款編號或退款日期，伺服器驗證，沒填回 `closeError=note_required_provider_refund`、不寫任何資料）、找得到這筆事件**同一商家**的交易（`matchedTransaction` 以事件的 `vendorId` 綁定），而且事件 id 正是 `manual:oversold:<這筆交易 id>`（與月結鎖定檢查認定交易的方式相同）、交易是買家訂單的付款（與月結營收相同的條件 `SETTLEMENT_REVENUE_TRANSACTION_WHERE`，所以不需要方案費的退款投影）、帶有付款管線寫下的 `paymentOversold` 標記、狀態 `paid`／`partially_refunded`。記一筆 `processed` 的 `RefundRecord`：金額＝付款金額減交易已退金額，金流費、平台費＝交易紀錄的費用減已處理退款已退的費用（不為負），全部只取伺服器紀錄，不看表單、不呼叫金流；`providerEventId = manual-close:oversold:<交易 id>`（受 `("paymentTransactionId","providerEventId")` 部分唯一索引保護），月份照 F-039 取記帳當下、跳過已鎖定的月份。交易改成 `refunded`（以原狀態與原已退金額為條件更新，被改過就整筆重試或回 `closeError=conflict`），再走和平台退款相同的 `applyPaymentRefundAccounting`（售完訂單只記 `refund.oversold` 事件、不寫 `CommerceOrderRefund`、訂單維持原狀態）與 `applyPostRefundInTransaction`（庫存不變），提交後同樣呼叫 `applyPostRefundAfterCommit`。結果與平台 PayUni 全額退款（表單預填值）相同：當月營收、金流費、平台費淨額都是 0。稽核兩筆：事件的結案稽核 `after` 帶 `providerRefund`（退款紀錄 id、金額、兩項費用、月份）；交易本身另有一筆 `refund_payment_transaction`（`targetType: "PaymentTransaction"`，和平台退款同一個 action，`before`／`after` 為交易狀態、金額與費用，`after` 另帶 `source: "oversold_refunded_at_provider_close"`、`providerRefund` 與財務備註）。A8 詳細頁顯示「已結案，並在本系統記下這筆金流後台退款」（`close=refund_booked`），並說明退款記在本月（本月已鎖定時記在之後第一個未鎖定的月份）。
+- **冪等**：只有「開啟中的工作被這次結案」才會記帳，第二次結案回 `already_closed`；同時兩次結案只有一次成功（另一次看到已結案或序列化衝突、不寫任何資料）；交易已是 `refunded` 時不再記帳；之後的已付款重送不變。若 PayUni 之後對這筆後台退款送來退款通知（審查 MINOR-3）：交易已是 `refunded`、有這筆 `manual-close:oversold:<交易 id>` 的已處理退款，而通知金額等於那筆退款時，`validatePaymentWebhookInvariants` 把它當成已記帳退款的重送（`duplicateRefundEvent`），事件照常處理完成（`processed`，原始通知留在 `WebhookEvent`），不新增退款、不改任何金額或狀態，也不變成要財務手動略過的失敗事件。金額不同的通知不是這筆退款，交易已沒有可退金額，照舊被拒。
+- **PayUni 的退款通知先到（結案前）**（審查 MINOR-3）：webhook 全額退款（`refunded`）遇到帶 `paymentOversold` 標記的交易時，金流費、平台費不取通知帶的值（PayUni 通常不帶平台費），改成和上面相同的「交易費用減已處理退款已退的費用」，所以商家同樣不負擔費用；這筆全額退款也照既有規則自動把售完工作結案。部分退款通知仍用通知帶的費用，之後的全額退款（任何一種方式）會退回剩下的費用。
+- **不記帳的情況**：以「其他」結案（只結案）；交易還有 `pending` 的平台退款保留時拒絕結案、不寫任何資料（`refund_in_progress`，A8 詳細頁提示先到退款對帳頁確認）；已全額退款（`RefundRecord` 金額必須大於 0，所以不另記只有費用的退款）；事件的商家找不到這筆交易、事件 id 不是這筆交易的、交易不是買家訂單或沒有售完標記（照舊只結案，不碰任何金額）。
+- **A9-01 之前結案的舊資料**（審查 MINOR-2）：A9-01 之前以「已在金流後台全額退款」結案的工作沒有退款紀錄，交易仍是 `paid`，月結仍把它算成商家營收；鎖定檢查只看開啟中的工作，抓不到它們。唯讀偵測腳本 `scripts/oversold-unbooked-provider-closes.ts` 列出這些工作（另列以「其他」結案、交易仍未退款的工作供人工判斷；結束碼只由前者決定），只輸出 id、結案原因代碼、交易狀態、收款月份與數量，用法見 runbook。**補記退款不在 A9-01 做**：會動到月結金額，需要 owner 授權（後續項目）。
+- **月結鎖定**：`lockSettlementAction` 在同一個 Serializable 鎖定交易內呼叫 `assertSettlementLockable`（`src/lib/settlement-period.ts`）：先檢查退款與結轉沒變（F-039），再數這個商家開啟中的售完退款工作，只要有一筆的款項是在這個月份結束前收的（或讀不到這個商家的這筆交易）就拒絕鎖定，回 `/admin/billing/settlements?error=oversold_refund_pending&settlement=<月結 id>`；月結頁說明原因，並列出擋住這筆月結的每一筆售完工作，各自連到 `/admin/billing/webhooks/<事件 id>`（審查 MINOR-1；網址的月結 id 只用來查詢，商家與月份取自月結紀錄）。這個商家開啟中的售完工作達到 500 筆讀取上限時直接拒絕鎖定並提示（審查 NIT-2，fail closed）。只擋鎖定，不擋產生月結草稿（讓財務先看到數字）。以「其他」結案的工作不再擋。
+  - **這個檢查的目的**（審查 MAJOR-1，選 B）：逼財務先把售完退款記帳，讓之後的月結一定扣回；它**不保證款項不先付出去**。退款記在記帳當月，所以常見的「月初鎖上個月」流程是：上個月收的售完款項先擋住上個月的鎖定 → 財務本月退款或結案，退款記進本月 → 上個月的退款沒變，不必重新產生就能鎖定，並照原數字撥出這筆款項 → 本月月結出現對應的扣回（退款金額與兩項費用；本月不夠扣時轉成負餘額結轉，見 F-039）。商家之後沒有營收或停用時，扣回可能收不回來，這是維持 D-32 的已知風險。付款與退款在同一個未鎖定月份時，退款直接抵掉營收，該月要先重新產生（否則 `stale_settlement`）再鎖定。
+  - **擋的範圍**（審查 MINOR-1，主對話決定維持）：之前月份（甚至已鎖定月份）收的款項也會擋之後每個月的鎖定，直到工作處理完；只有月份結束後才收的款項不擋。代價是一筆沒處理的售完工作會延後這個商家之後所有月份的撥款，所以月結頁直接列出要處理的工作，runbook 也要求部署前先清查。
 
 ### 已取消訂單收到付款（A8-04）
 

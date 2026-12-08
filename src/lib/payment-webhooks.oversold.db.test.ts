@@ -698,15 +698,25 @@ describe("退款收尾與 A8 結案", () => {
     expect((await oversoldState(t, c)).reconciliation[0]!.status).toBe(MANUAL_RECONCILIATION_STATUS);
     expect(await db.auditLog.count({ where: { targetId: work!.id, action: "payment_webhook_manual_reconciliation_closed" } })).toBe(0);
 
+    // A9-01 review MINOR-4: that close books a refund, so it needs the PayUni refund number or date.
     await expect(closeManualReconciliationEvent({ webhookEventId: work!.id, actorId: "synthetic-finance", reason: "refunded_at_provider", note: null }))
-      .resolves.toEqual({ status: "closed", webhookEventId: work!.id, transactionId: c.transactionId, hold: "none" });
+      .resolves.toEqual({ status: "note_required" });
+    expect((await oversoldState(t, c)).reconciliation[0]!.status).toBe(MANUAL_RECONCILIATION_STATUS);
+    await expect(closeManualReconciliationEvent({ webhookEventId: work!.id, actorId: "synthetic-finance", reason: "refunded_at_provider", note: "合成：PayUni 退款日期" }))
+      .resolves.toEqual({
+        status: "closed", webhookEventId: work!.id, transactionId: c.transactionId, hold: "none",
+        // A9-01: the provider-side full refund is booked from the server's payment record.
+        providerRefund: { refundRecordId: expect.any(String), refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0, monthKey: expect.stringMatching(/^\d{4}-\d{2}$/u) },
+      });
     const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: work!.id, action: "payment_webhook_manual_reconciliation_closed" } });
-    expect(audit.after).toMatchObject({ closeReason: "refunded_at_provider", transactionStatus: "paid", hold: "none" });
-    // Closing never changes the payment, the order or stock.
+    expect(audit.after).toMatchObject({ closeReason: "refunded_at_provider", transactionStatus: "refunded", hold: "none" });
+    // Closing books the refund (A9-01) but never fulfils the order or touches stock.
     const state = await oversoldState(t, c);
-    expect(state.transaction.status).toBe("paid");
-    expect(state.order.status).toBe("expired");
+    expect(state.transaction).toMatchObject({ status: "refunded", refundedAmountCents: PRICE_CENTS });
+    expect(state.order).toMatchObject({ status: "expired", paidAmountCents: 0, refundedAmountCents: 0 });
+    expect(state.reservation.status).toBe("released");
     expect(await stock(t.product.id)).toBe(0);
+    expect(spies.refundPayment).not.toHaveBeenCalled();
   });
 });
 

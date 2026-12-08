@@ -149,8 +149,9 @@ const mocks = vi.hoisted(() => ({
   projectCount: vi.fn(),
   transaction: vi.fn(),
   refundSettlementMonthKey: vi.fn(),
-  assertSettlementInputsUnchanged: vi.fn(),
+  assertSettlementLockable: vi.fn(),
   SettlementInputsChangedError: class SettlementInputsChangedError extends Error {},
+  SettlementOversoldRefundPendingError: class SettlementOversoldRefundPendingError extends Error {},
   userCreate: vi.fn(),
   userFindUnique: vi.fn(),
   userMfaFactorUpdate: vi.fn(),
@@ -205,8 +206,15 @@ vi.mock("@/lib/settlement-period", () => ({
   // F-039: the settlement month of a refund comes from the server, not the form.
   refundSettlementMonthKey: mocks.refundSettlementMonthKey,
   settlementMonthKeyOf: (date: Date) => date.toISOString().slice(0, 7),
-  assertSettlementInputsUnchanged: mocks.assertSettlementInputsUnchanged,
-  SettlementInputsChangedError: mocks.SettlementInputsChangedError,
+  assertSettlementLockable: mocks.assertSettlementLockable,
+  // Same mapping as the real settlementLockErrorCode (settlement-period.test.ts), over the mocked error classes.
+  settlementLockErrorCode: (error: unknown) => error instanceof mocks.SettlementInputsChangedError
+    ? "stale_settlement"
+    : error instanceof mocks.SettlementOversoldRefundPendingError ? "oversold_refund_pending" : null,
+  // Same paths as the real settlementLockErrorRedirect (settlement-period.test.ts).
+  settlementLockErrorRedirect: (error: unknown, settlementId: string) => error instanceof mocks.SettlementInputsChangedError
+    ? "/admin/billing/settlements?error=stale_settlement"
+    : `/admin/billing/settlements?error=oversold_refund_pending&settlement=${settlementId}`,
 }));
 // F-052: the withholding-snapshot proof has its own PostgreSQL contract
 // (src/lib/affiliate-remuneration.db.test.ts); the action tests below verify
@@ -719,7 +727,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
-  mocks.assertSettlementInputsUnchanged.mockResolvedValue(undefined);
+  mocks.assertSettlementLockable.mockResolvedValue(undefined);
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
   mocks.authenticateUser.mockResolvedValue(null);
   mocks.cookies.mockResolvedValue({ delete: vi.fn(), set: vi.fn() });
@@ -7018,21 +7026,25 @@ describe("FIN-02 settlement mutation invariants", () => {
     expect(mocks.settlementAdjustmentRequestFindMany).toHaveBeenCalledWith({
       where: { vendorId: settlement.vendorId, settlementId: settlement.id, status: "pending" },
     });
-    // F-039: the lock re-checks refunds and carries in a Serializable transaction.
-    expect(mocks.assertSettlementInputsUnchanged).toHaveBeenCalledWith(expect.any(Object), lockedSettlement);
+    // F-039 / A9-01: the lock re-checks refunds, carries and open oversold refunds in a Serializable transaction.
+    expect(mocks.assertSettlementLockable).toHaveBeenCalledWith(expect.any(Object), lockedSettlement);
     expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
   });
 
-  it("refuses to lock a settlement whose refunds or carries changed after it was calculated (F-039)", async () => {
+  it.each([
+    ["refunds or carries changed after it was calculated (F-039)", () => new mocks.SettlementInputsChangedError(), "stale_settlement"],
+    // Review MINOR-1: the page lists this settlement's blocking work items.
+    ["vendor still has an open oversold refund (A9-01)", () => new mocks.SettlementOversoldRefundPendingError(), `oversold_refund_pending&settlement=${settlement.id}`],
+  ])("refuses to lock a settlement whose %s", async (_label, error, code) => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
-    mocks.assertSettlementInputsUnchanged.mockRejectedValueOnce(new mocks.SettlementInputsChangedError());
+    mocks.assertSettlementLockable.mockRejectedValueOnce(error());
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
     }));
 
     await expect(lockSettlementAction(lockFormData())).rejects.toThrow(
-      "redirect:/admin/billing/settlements?error=stale_settlement",
+      `redirect:/admin/billing/settlements?error=${code}`,
     );
 
     expect(mocks.affiliateCommissionUpdateMany).not.toHaveBeenCalled();

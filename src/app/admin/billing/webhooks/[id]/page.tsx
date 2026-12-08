@@ -52,6 +52,8 @@ const CLOSED_HOLD_MESSAGES = {
 const CLOSE_RESULT_MESSAGES = {
   already_closed: "這筆事件先前已經結案，這次沒有再做任何變更。",
   not_pending: "這筆事件目前不在「待人工對帳」狀態，沒有變更。",
+  // A9-01: closing an oversold work item as refunded at the provider books that refund.
+  refund_booked: "已結案，並在本系統記下這筆金流後台退款：剩餘款項、金流費與平台費全數退回商家（商家不負擔售完訂單的費用），交易標為已退款。這筆退款記在本月的月結（本月已鎖定時記在之後第一個未鎖定的月份）；若收款月份已經撥款給商家，會從記帳的這個月扣回。",
 } as const;
 
 const CLOSE_ERROR_MESSAGES = {
@@ -62,6 +64,9 @@ const CLOSE_ERROR_MESSAGES = {
   reason_not_allowed: "這筆是「付款後商品已售完」的退款工作，款項已確認收到，只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」。",
   reason_not_allowed_refund_completion: "這筆是「金流已退款、本系統沒有記帳」的對帳工作，錢已經退出去了，只能選「其他（請在備註說明）」並寫下處理方式。",
   conflict: "結案時剛好有其他處理（例如金流重送同一筆通知）在更新同一筆資料，這次沒有任何變更。請重新整理頁面確認狀態後再試一次。",
+  refund_in_progress: "這筆交易還有一筆平台退款在等金流結果，這次沒有結案也沒有記帳。請先到退款對帳頁確認那筆退款的結果，再回來處理。",
+  // A9-01 review MINOR-4: this close books a refund, so it needs something to reconcile it with.
+  note_required_provider_refund: "選「已在金流後台全額退款給買家」會在本系統記下這筆退款，請在備註填寫金流的退款編號或退款日期，方便之後對帳。這次沒有結案也沒有記帳。",
 } as const;
 
 /** Outcome codes `refundPaymentTransactionAction` adds when it returns to this page (A7). */
@@ -83,7 +88,12 @@ function lookupMessage<T extends Record<string, string>>(messages: T, value: unk
   return typeof value === "string" && Object.hasOwn(messages, value) ? messages[value as keyof T] : null;
 }
 
-function ManualReconciliationCloseCard({ eventId, allowedReasons }: { eventId: string; allowedReasons: readonly ManualReconciliationCloseReason[] }) {
+function ManualReconciliationCloseCard({ eventId, allowedReasons, oversold }: {
+  eventId: string;
+  allowedReasons: readonly ManualReconciliationCloseReason[];
+  /** A9-01: closing an oversold work item as refunded at the provider books that refund. */
+  oversold: boolean;
+}) {
   // A7 / A8-03: only the reasons that fit this kind of event are offered
   // (the close action enforces the same list).
   const reasons = Object.entries(MANUAL_RECONCILIATION_CLOSE_REASONS)
@@ -93,11 +103,15 @@ function ManualReconciliationCloseCard({ eventId, allowedReasons }: { eventId: s
       <h2 className="font-semibold text-red-900">待人工對帳：結案</h2>
       <p className="mt-1 text-sm text-red-800">
         先在金流後台確認並處理完這筆交易，再回來結案。結案只會把這筆事件移出待處理清單，並在同一筆交易沒有其他待處理事件時移除人工對帳保留；
-        不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。被保留的庫存之後由系統的逾期清理依未付款流程釋放。
+        {oversold ? "除了下方「已在金流後台全額退款」的記帳之外，" : ""}不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。被保留的庫存之後由系統的逾期清理依未付款流程釋放。
       </p>
       <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-red-800">
         <li>若金流之後又送來同一筆通知、或補單排程再次查到同樣的異常，系統會重新列入待人工對帳（可能是同一筆或另開一筆），屆時需要再處理一次。</li>
-        <li>選「已在金流後台全額退款給買家」時：結案不會在本系統建立退款紀錄、也不會把交易標成已退款；請確認退款已在金流後台完成，並在備註記下退款日期或金流的退款編號。</li>
+        {oversold ? (
+          <li data-testid="close-books-provider-refund">選「已在金流後台全額退款給買家」時：結案會在本系統記下這筆全額退款（剩餘款項、金流費與平台費全數退回商家），交易標為已退款，月結照平台退款一樣扣回；不會呼叫金流。請確認退款已在金流後台完成，並在備註<strong>必填</strong>退款日期或金流的退款編號。選「其他」不會記帳。</li>
+        ) : (
+          <li>選「已在金流後台全額退款給買家」時：結案不會在本系統建立退款紀錄、也不會把交易標成已退款；請確認退款已在金流後台完成，並在備註記下退款日期或金流的退款編號。</li>
+        )}
       </ul>
       <form action={closeManualReconciliationAction} className="mt-4 grid gap-4 md:max-w-xl">
         <CsrfField />
@@ -112,7 +126,7 @@ function ManualReconciliationCloseCard({ eventId, allowedReasons }: { eventId: s
           </select>
         </label>
         <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-          備註（選填，選「其他」時必填）
+          {oversold ? "備註（選「其他」或「已在金流後台全額退款」時必填）" : "備註（選填，選「其他」時必填）"}
           <textarea
             name="note"
             rows={3}
@@ -474,7 +488,7 @@ export default async function AdminBillingWebhookDetailPage({
 
       {refundCompletion ? <RefundCompletionCard open={event.status === MANUAL_RECONCILIATION_STATUS} payment={refundCompletionPayment} failure={refundCompletionFailureCategory(event.payload)} /> : null}
 
-      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} /> : null}
+      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} /> : null}
 
       {event.status === "failed" ? (
         <Card className="mb-6 border-orange-200 bg-orange-50">
