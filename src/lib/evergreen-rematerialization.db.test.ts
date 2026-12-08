@@ -62,7 +62,7 @@ async function createFixture(label: string, options: { legacyReminder: boolean; 
   const db = getDb();
   const suffix = `${label}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const vendor = await db.vendor.create({
-    data: { name: `Evergreen ${suffix}`, slug: `evergreen-remat-${suffix}`, email: `evergreen-remat-${suffix}@example.test`, passwordHash: "disposable-test-only" },
+    data: { name: `Evergreen ${suffix}`, slug: `evergreen-remat-${suffix}`, email: `evergreen-remat-${suffix}@example.test` },
   });
   createdVendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

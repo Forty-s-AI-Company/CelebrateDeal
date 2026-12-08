@@ -27,7 +27,6 @@ async function seed() {
       name: "G7-07 合成商家",
       slug: vendorSlug,
       email: `g707-vendor-${runId}@example.test`,
-      passwordHash: "synthetic-vendor-only",
       tracking: { create: {} },
     },
   });

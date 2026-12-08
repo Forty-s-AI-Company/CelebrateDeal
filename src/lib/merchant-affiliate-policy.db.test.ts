@@ -18,7 +18,7 @@ const db = getDb();
 const terms = { schemaVersion: 1, currency: "TWD", maxTotalBps: 10000, tiers: [{ minQuantity: 1, maxQuantity: 1, rateBps: 1000 }, { minQuantity: 2, maxQuantity: null, rateBps: 2000 }], uplines: [], productOverrides: [] };
 async function fixture() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic policy shop", slug: `policy-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only", enabledFeatureModules: ["affiliate_program"] } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic policy shop", slug: `policy-${id}`, email: `${id}@example.test`, enabledFeatureModules: ["affiliate_program"] } });
   const user = await db.user.create({ data: { name: "Synthetic owner", email: `owner-${id}@example.test`, passwordHash: "synthetic-only", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } } });
   const affiliate = await db.affiliate.create({ data: { vendorId: vendor.id, name: "Synthetic promoter", code: id } });
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic physical", slug: id, priceCents: 1000, currency: "TWD", inventory: 10, isActive: true, fulfillmentTypeConfirmed: true, commerceDomain: "merchant", fulfillmentType: "physical" } });

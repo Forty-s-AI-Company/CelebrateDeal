@@ -23,7 +23,6 @@ test("active member is denied billing invoice export before tenant query, CSV, a
       name: `WP83 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

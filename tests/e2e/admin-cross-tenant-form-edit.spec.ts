@@ -14,8 +14,8 @@ test("admin cannot open another vendor form edit route through direct URL naviga
   const suffix = randomUUID().replace(/-/g, "");
   const fields = [{ key: "name", label: "姓名", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }];
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP34 Owner ${suffix}`, slug: `wp34-owner-${suffix}`, email: `wp34-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP34 Foreign ${suffix}`, slug: `wp34-foreign-${suffix}`, email: `wp34-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP34 Owner ${suffix}`, slug: `wp34-owner-${suffix}`, email: `wp34-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP34 Foreign ${suffix}`, slug: `wp34-foreign-${suffix}`, email: `wp34-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const [user, ownForm, foreignForm] = await Promise.all([
     db.user.create({ data: { email: `wp34-admin-${suffix}@celebratedeal.test`, name: "WP34 Admin", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: ownerVendor.id, role: "admin", status: "active" } } } }),

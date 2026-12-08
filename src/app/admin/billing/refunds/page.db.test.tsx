@@ -70,7 +70,7 @@ async function createUser(label: string, options: { platformRole?: string; mfa?:
 async function createVendor(label: string) {
   const suffix = randomUUID();
   const vendor = await getDb().vendor.create({
-    data: { name: `A6 ${label}`, slug: `a6-${label}-${suffix}`, email: `a6-vendor-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `A6 ${label}`, slug: `a6-${label}-${suffix}`, email: `a6-vendor-${suffix}@example.test` },
   });
   created.vendorIds.push(vendor.id);
   return vendor;

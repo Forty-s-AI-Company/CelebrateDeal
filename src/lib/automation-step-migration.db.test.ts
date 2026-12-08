@@ -57,7 +57,7 @@ async function constraints(names: string[], client: Pick<Prisma.TransactionClien
 /** A vendor with one Live, one active sequence and `count` registrations, written the way F-3 did. */
 async function sequenceFixture(client: Prisma.TransactionClient, count: number) {
   const suffix = randomUUID().slice(0, 12);
-  const vendor = await client.vendor.create({ data: { name: "Migration", slug: `f4-migration-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await client.vendor.create({ data: { name: "Migration", slug: `f4-migration-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const form = await client.registrationForm.create({ data: { vendorId: vendor.id, name: "F", slug: `f4-migration-form-${suffix}`, headline: "H", fields: [] } });
   const live = await client.live.create({ data: { vendorId: vendor.id, formId: form.id, title: "L", slug: `f4-migration-live-${suffix}`, scheduledAt: new Date() } });
@@ -159,7 +159,7 @@ describe("F-4 PR 2 DelayedStepRun constraints", () => {
 
   it("rejects runs that name no definition or an incomplete automation reference", async () => {
     const suffix = randomUUID().slice(0, 12);
-    const vendor = await db.vendor.create({ data: { name: "Checks", slug: `f4-checks-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Checks", slug: `f4-checks-${suffix}`, email: `${suffix}@example.test` } });
     vendorIds.push(vendor.id);
     const base = { vendorId: vendor.id, anchorAt: new Date(), nextRunAt: new Date() };
     await expect(db.delayedStepRun.create({ data: base })).rejects.toThrow(/DelayedStepRun_definition_exactly_one_check/u);

@@ -54,7 +54,6 @@ test.beforeAll(async () => {
       name: `WP7 One-stop Vendor ${runId}`,
       slug: `wp7-one-stop-vendor-${runId}`,
       email: `wp7-merchant-${runId}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   fixture.vendorId = vendor.id;

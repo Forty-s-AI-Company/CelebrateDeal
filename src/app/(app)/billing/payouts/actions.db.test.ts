@@ -44,7 +44,6 @@ async function createTenant(label: string): Promise<Tenant> {
       name: `Synthetic payout ${label}`,
       slug: `payout-${label}-${suffix}`,
       email: `payout-${suffix}@example.test`,
-      passwordHash: "synthetic-only",
     },
   });
   const email = `owner-${suffix}@example.test`;

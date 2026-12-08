@@ -29,7 +29,7 @@ test("actual video create/edit/reload retains data and rejects foreign tenant re
     for (const side of ["owner", "foreign"]) {
       const email = `${side}-${key}@synthetic-video.test`;
       const vendor = await db.vendor.create({ data: { name: `Synthetic ${side}`, slug: `${side}-${key}`,
-        email, passwordHash: hashPassword(password), tracking: { create: {} } } });
+        email, tracking: { create: {} } } });
       vendors.push(vendor.id);
       const user = await db.user.create({ data: { email, name: `Synthetic ${side}`,
         status: "active", passwordHash: hashPassword(password),

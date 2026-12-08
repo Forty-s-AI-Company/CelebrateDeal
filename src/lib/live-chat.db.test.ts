@@ -26,7 +26,6 @@ describe.skipIf(!enabled || !databaseIsDisposable)("RT-01 D2 disposable database
         name: `RT01 D2 ${suffix}`,
         slug: `rt01-d2-${suffix}`,
         email: `rt01-d2-${suffix}@example.test`,
-        passwordHash: "disposable-test-only",
       },
     });
     createdVendorIds.push(vendor.id);

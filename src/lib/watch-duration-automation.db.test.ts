@@ -51,7 +51,7 @@ type Tenant = Awaited<ReturnType<typeof tenant>>;
 async function tenant(grants: string[] = ["automation_watch_duration"]) {
   const key = randomUUID().slice(0, 12);
   const vendor = await db.vendor.create({
-    data: { name: `觀看時長商家 ${key}`, slug: `watch-duration-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only", betaFeatureGrants: grants },
+    data: { name: `觀看時長商家 ${key}`, slug: `watch-duration-${key}`, email: `vendor-${key}@example.test`, betaFeatureGrants: grants },
   });
   vendorIds.push(vendor.id);
   const form = await db.registrationForm.create({

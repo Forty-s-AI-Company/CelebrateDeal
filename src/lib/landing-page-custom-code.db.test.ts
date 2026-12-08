@@ -32,7 +32,7 @@ function codeDocument(js: string): PageDocument {
 async function tenant(verified: boolean) {
   const db = getDb();
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic custom code", slug: `custom-code-${suffix}`, email: `custom-code-${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic custom code", slug: `custom-code-${suffix}`, email: `custom-code-${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const user = await db.user.create({ data: {
     name: "Synthetic owner", email: `custom-code-${suffix}@example.test`, passwordHash: "synthetic-only", emailVerifiedAt: verified ? new Date() : null,

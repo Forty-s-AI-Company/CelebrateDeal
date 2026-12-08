@@ -32,7 +32,6 @@ async function baseline() {
       name: "WP87 Synthetic Vendor",
       slug: "wp87-synthetic-vendor",
       email: "wp87-vendor@celebratedeal.test",
-      passwordHash: "wp87-synthetic-password-hash",
     },
   });
   await db.user.upsert({

@@ -68,7 +68,7 @@ async function fixture(stock = 5) {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "Post purchase fixture", slug: `ppu-${suffix}`,
-    email: `${suffix}@example.test`, passwordHash: "synthetic" } });
+    email: `${suffix}@example.test` } });
   ownedVendors.push(vendor.id);
   const target = await db.product.create({ data: { vendorId: vendor.id, name: "Digital upgrade", slug: `upgrade-${suffix}`,
     priceCents: 20_000, inventory: stock, fulfillmentType: "digital", fulfillmentTypeConfirmed: true } });

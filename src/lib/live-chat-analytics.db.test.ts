@@ -14,7 +14,7 @@ describe("live chat analytics on a disposable database", () => {
   it("counts only the real viewer message when a virtual-user message exists in the same live", async () => {
     const db = getDb();
     const suffix = randomUUID();
-    const vendor = await db.vendor.create({ data: { name: "Chat analytics fixture", slug: suffix, email: `${suffix}@example.test`, passwordHash: "disposable-only" } });
+    const vendor = await db.vendor.create({ data: { name: "Chat analytics fixture", slug: suffix, email: `${suffix}@example.test` } });
     vendorIds.push(vendor.id);
     const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: "Fixture", slug: suffix, headline: "Fixture", fields: [] } });
     const live = await db.live.create({ data: { vendorId: vendor.id, formId: form.id, title: "Fixture", slug: suffix, scheduledAt: new Date(), status: "live" } });

@@ -122,7 +122,6 @@ async function main() {
       name: "Wuhe Select",
       slug: "wuhe-select",
       email: "demo@celebratedeal.local",
-      passwordHash: hashPassword("demo1234"),
       logoUrl: "https://images.unsplash.com/photo-1556761175-b413da4baf72?q=80&w=400&auto=format&fit=crop",
       primaryColor: "#2563eb",
       ctaColor: "#f97316",

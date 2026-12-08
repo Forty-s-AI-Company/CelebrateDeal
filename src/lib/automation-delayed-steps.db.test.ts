@@ -110,7 +110,6 @@ async function tenant(options: { line?: boolean; grant?: boolean } = {}) {
       name: `延遲步驟商家 ${suffix}`,
       slug: `automation-steps-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       // Closed beta (review M3): every test vendor holds the grant unless a test says otherwise.
       betaFeatureGrants: options.grant === false ? [] : ["automation_delayed_steps"],
     },

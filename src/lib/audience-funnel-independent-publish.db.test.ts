@@ -40,7 +40,7 @@ async function createTenant(label: string): Promise<Tenant> {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Synthetic audience ${label}`, slug: `audience-${label}-${suffix}`, email: `audience-${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Synthetic audience ${label}`, slug: `audience-${label}-${suffix}`, email: `audience-${suffix}@example.test` },
   });
   vendorIds.push(vendor.id);
   // The manager is the vendor's verified founding account (same email, active member), which independent publication requires.

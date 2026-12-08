@@ -12,7 +12,7 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("active accountant is denied a same-vendor form edit route through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const fields = [{ key: "name", label: "姓名", type: "text", required: true }];
-  const vendor = await db.vendor.create({ data: { name: `WP54 Vendor ${suffix}`, slug: `wp54-${suffix}`, email: `wp54-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
+  const vendor = await db.vendor.create({ data: { name: `WP54 Vendor ${suffix}`, slug: `wp54-${suffix}`, email: `wp54-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } });
   const user = await db.user.create({ data: { email: `wp54-accountant-${suffix}@celebratedeal.test`, name: "WP54 Accountant", passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "accountant", status: "active" } } } });
   const form = await db.registrationForm.create({ data: { vendorId: vendor.id, name: `WP54 Form ${suffix}`, slug: `wp54-form-${suffix}`, headline: `WP54 Headline ${suffix}`, description: `WP54 Description ${suffix}`, submitLabel: "送出", fields, isActive: true } });
   const before = await db.registrationForm.findUniqueOrThrow({ where: { id: form.id } });

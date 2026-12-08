@@ -14,7 +14,7 @@ vi.stubEnv("CSRF_SECRET", SYNTHETIC_CSRF_SECRET);
 beforeEach(() => { vi.stubEnv("CSRF_SECRET", SYNTHETIC_CSRF_SECRET); });
 const db=getDb();
 async function fixture(){
- const suffix=randomUUID();const vendor=await db.vendor.create({data:{name:"Synthetic partner shop",slug:`partner-${suffix}`,email:`${suffix}@example.test`,passwordHash:"synthetic-only"}});
+ const suffix=randomUUID();const vendor=await db.vendor.create({data:{name:"Synthetic partner shop",slug:`partner-${suffix}`,email:`${suffix}@example.test`}});
  const user=await db.user.create({data:{email:`partner-${suffix}@example.test`,name:"Synthetic partner",passwordHash:"synthetic-only",memberships:{create:{vendorId:vendor.id,role:"partner",status:"active"}}},include:{memberships:true}});
  const affiliate=await db.affiliate.create({data:{vendorId:vendor.id,name:"Synthetic affiliate",code:`PARTNER-${suffix}`}});
  return {vendor,user,affiliate,member:user.memberships[0],manager:{vendorId:vendor.id,role:"owner"},input:{affiliateId:affiliate.id,vendorMemberId:user.memberships[0].id,active:true,expectedRevision:0}};
@@ -24,7 +24,7 @@ async function fixture(){
  * through the real checkout freeze and accrual. */
 async function teamFixture(){
  const suffix=randomUUID();
- const vendor=await db.vendor.create({data:{name:"Synthetic team portal",slug:`team-portal-${suffix}`,email:`team-${suffix}@example.test`,passwordHash:"synthetic-only",enabledFeatureModules:["affiliate_program"]}});
+ const vendor=await db.vendor.create({data:{name:"Synthetic team portal",slug:`team-portal-${suffix}`,email:`team-${suffix}@example.test`,enabledFeatureModules:["affiliate_program"]}});
  const owner=await db.user.create({data:{name:"Synthetic owner",email:`owner-${suffix}@example.test`,passwordHash:"synthetic-only",memberships:{create:{vendorId:vendor.id,role:"owner",status:"active"}}}});
  const team=await db.salesTeam.create({data:{vendorId:vendor.id,name:"Synthetic team",slug:suffix}});
  const product=await db.product.create({data:{vendorId:vendor.id,name:"Synthetic physical",slug:suffix,priceCents:1000,currency:"TWD",inventory:10,isActive:true,fulfillmentTypeConfirmed:true,commerceDomain:"merchant",fulfillmentType:"physical"}});

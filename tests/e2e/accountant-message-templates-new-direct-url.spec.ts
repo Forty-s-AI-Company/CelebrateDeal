@@ -26,7 +26,6 @@ test("active accountant is denied message-template creation before the form is r
       name: `WP70 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: {

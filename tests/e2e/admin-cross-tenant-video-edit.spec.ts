@@ -13,8 +13,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("admin cannot open another vendor video edit route through direct URL navigation", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP40 Owner ${suffix}`, slug: `wp40-owner-${suffix}`, email: `wp40-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP40 Foreign ${suffix}`, slug: `wp40-foreign-${suffix}`, email: `wp40-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP40 Owner ${suffix}`, slug: `wp40-owner-${suffix}`, email: `wp40-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP40 Foreign ${suffix}`, slug: `wp40-foreign-${suffix}`, email: `wp40-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const ownVideoUrl = `https://wp40-own-${suffix}.invalid/video.mp4`;
   const ownThumbnailUrl = `https://wp40-own-${suffix}.invalid/thumbnail.jpg`;

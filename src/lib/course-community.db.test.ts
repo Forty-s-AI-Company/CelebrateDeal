@@ -16,7 +16,7 @@ const db = getDb();
 const vendors: string[] = [];
 async function fixture() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic academy", slug: `course-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic academy", slug: `course-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic course", slug: `course-${suffix}`, priceCents: 10000, commerceDomain: "course", fulfillmentType: "course", isActive: true } });
   const orderId = randomUUID();

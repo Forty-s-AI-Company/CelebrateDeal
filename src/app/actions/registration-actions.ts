@@ -117,7 +117,8 @@ export async function registerAction(formData: FormData) {
       if (inviteOnly || turnstileExempt) await assertInviteNotRevoked(usedInvite, tx);
       await assertLoginEmailAvailableForNewAccount(tx, input.email);
       const user = await tx.user.create({ data: { name: input.name, email: input.email, passwordHash } });
-      const vendor = await tx.vendor.create({ data: { name: input.workspaceName, slug: `${slugBase}-${randomUUID()}`, email: input.email, passwordHash } });
+      // The password hash lives only on the User (SEC-08); Vendor.passwordHash is retired.
+      const vendor = await tx.vendor.create({ data: { name: input.workspaceName, slug: `${slugBase}-${randomUUID()}`, email: input.email } });
       await tx.vendorMember.create({ data: { vendorId: vendor.id, userId: user.id, role: "owner", status: "active" } });
       await tx.userOnboardingPreference.create({ data: { userId: user.id, vendorId: vendor.id, questionnaireStep: 0, taskPanelCollapsed: false } });
       await tx.userPolicyConsent.create({ data: { userId: user.id, vendorId: vendor.id, context: "merchant_registration", termsVersion: policyVersions.termsVersion, privacyVersion: policyVersions.privacyVersion } });

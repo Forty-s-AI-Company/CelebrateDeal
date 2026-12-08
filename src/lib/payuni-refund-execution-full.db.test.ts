@@ -39,7 +39,6 @@ describe("PayUni repeated provider ID with real order accounting", () => {
         name: `Synthetic refund ${suffix}`,
         slug: `refund-full-${suffix}`,
         email: `refund-full-${suffix}@example.test`,
-        passwordHash: "synthetic",
       },
     });
     vendorId = vendor.id;

@@ -21,7 +21,6 @@ test("active member is denied affiliate commissions before finance queries or MF
       name: `WP76 Vendor ${suffix}`,
       slug: tag,
       email: `${tag}@celebratedeal.test`,
-      passwordHash: hashPassword(password),
       primaryColor: "#2563eb",
       ctaColor: "#f97316",
       tracking: { create: {} },

@@ -27,7 +27,7 @@ const applyOptions = { ...planOptions, apply: true } as const;
 
 async function vendor() {
   const suffix = randomUUID();
-  const row = await db.vendor.create({ data: { name: "Synthetic backfill vendor", slug: `backfill-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const row = await db.vendor.create({ data: { name: "Synthetic backfill vendor", slug: `backfill-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(row.id);
   return row.id;
 }

@@ -30,7 +30,7 @@ type Tenant = Awaited<ReturnType<typeof tenant>>;
 
 async function tenant() {
   const id = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic team binding", slug: `bind-${id}`, email: `${id}@example.test`, passwordHash: "synthetic-only", enabledFeatureModules: ["affiliate_program"] } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic team binding", slug: `bind-${id}`, email: `${id}@example.test`, enabledFeatureModules: ["affiliate_program"] } });
   const owner = await db.user.create({ data: { name: "Synthetic owner", email: `owner-${id}@example.test`, passwordHash: "synthetic-only", memberships: { create: { vendorId: vendor.id, role: "owner", status: "active" } } }, include: { memberships: true } });
   const team = await db.salesTeam.create({ data: { vendorId: vendor.id, name: "Synthetic team", slug: id } });
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic physical", slug: id, priceCents: 1000, currency: "TWD", inventory: 10, isActive: true, fulfillmentTypeConfirmed: true, commerceDomain: "merchant", fulfillmentType: "physical" } });

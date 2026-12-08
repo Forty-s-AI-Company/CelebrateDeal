@@ -25,7 +25,7 @@ afterAll(async () => { await db.$disconnect(); });
 
 async function fixture() {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Synthetic private chat", slug: `private-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic" } });
+  const vendor = await db.vendor.create({ data: { name: "Synthetic private chat", slug: `private-${suffix}`, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const user = await db.user.create({ data: { name: "Synthetic manager", email: `manager-${suffix}@example.test`, passwordHash: "synthetic" } });
   users.push(user.id);

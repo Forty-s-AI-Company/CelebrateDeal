@@ -62,7 +62,6 @@ async function tenant(options: { watch?: boolean; steps?: boolean } = {}) {
       name: `觀看進度商家 ${key}`,
       slug: `watch-progress-${key}`,
       email: `vendor-${key}@example.test`,
-      passwordHash: "synthetic-only",
       betaFeatureGrants: [
         ...(options.steps ? ["automation_delayed_steps"] : []),
         ...(options.watch === false ? [] : ["automation_watch_progress"]),

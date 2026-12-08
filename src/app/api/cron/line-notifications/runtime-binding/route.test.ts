@@ -31,7 +31,7 @@ describe("LINE staging runtime binding", () => {
     } }));
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, proof: expect.stringMatching(/^[a-f0-9]{64}$/u) });
-    expect(findFirst).toHaveBeenCalledWith({ where: { id, passwordHash: challenge }, select: { id: true } });
+    expect(findFirst).toHaveBeenCalledWith({ where: { id, name: `LINE staging runtime binding ${challenge}` }, select: { id: true } });
   });
 
   it("is unavailable outside an explicitly enabled Preview", async () => {

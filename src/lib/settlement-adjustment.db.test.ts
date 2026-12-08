@@ -22,7 +22,7 @@ afterEach(async () => {
 
 async function settlement(payoutableAmountCents = 1_000_000) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Adjustment", slug: `adjustment-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Adjustment", slug: `adjustment-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   return db.settlement.create({
     data: { vendorId: vendor.id, monthKey: "2026-09", payoutableAmountCents, finalPayoutAmountCents: payoutableAmountCents },

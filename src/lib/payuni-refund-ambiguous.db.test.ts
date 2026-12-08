@@ -53,7 +53,6 @@ beforeAll(async () => {
       name: "G7-56 synthetic vendor",
       slug: `g7-56-${suffix}`,
       email: `g7-56-${suffix}@example.test`,
-      passwordHash: "synthetic",
     },
   });
 });

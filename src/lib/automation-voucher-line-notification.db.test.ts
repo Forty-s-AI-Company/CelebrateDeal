@@ -99,7 +99,6 @@ async function tenant() {
       name: `派券 LINE 商家 ${suffix}`,
       slug: `voucher-line-${suffix}`,
       email: `merchant-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
       betaFeatureGrants: ["automation_delayed_steps"],
     },
   });

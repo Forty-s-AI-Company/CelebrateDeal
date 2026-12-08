@@ -95,7 +95,7 @@ afterEach(async () => {
 async function createTenant(label: string): Promise<Tenant> {
   const key = randomUUID();
   const vendor = await db.vendor.create({
-    data: { name: `Suspension ${label}`, slug: `suspension-${label.toLowerCase()}-${key}`, email: `vendor-${key}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: `Suspension ${label}`, slug: `suspension-${label.toLowerCase()}-${key}`, email: `vendor-${key}@example.test` },
   });
   vendorIds.push(vendor.id);
   const owner = await db.user.create({ data: { name: `Owner ${label}`, email: `owner-${key}@example.test`, passwordHash: "synthetic-only" } });

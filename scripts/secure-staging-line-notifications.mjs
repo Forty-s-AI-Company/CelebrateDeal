@@ -12,6 +12,7 @@ import {
   protectLineProfileValue,
 } from "../src/lib/line-credentials.ts";
 import { inspectDataEncryptionKeyring } from "../src/lib/sensitive-data.ts";
+import { lineStagingSentinelName } from "../src/lib/line-staging-sentinel.ts";
 import { STAGING_ALIAS_HOST, verifyAliasAttestation, verifyShaOnProtectedMaster } from "./secure-staging-runner.mjs";
 
 export const TASK = "line-notifications-e2e";
@@ -246,7 +247,7 @@ async function proveRuntimeDatabaseBinding(source, operationHost, sentinelId, ch
   });
   if (response.status !== 200) return false;
   const body = await response.json().catch(() => null);
-  const expected = createHmac("sha256", source.CRON_SECRET).update(`line-staging-runtime-binding:v1:${sentinelId}:${challenge}`).digest("hex");
+  const expected = crypto.createHmac("sha256", source.CRON_SECRET).update(`line-staging-runtime-binding:v1:${sentinelId}:${challenge}`).digest("hex");
   return body?.ok === true && typeof body.proof === "string" && body.proof.length === expected.length
     && crypto.timingSafeEqual(Buffer.from(body.proof), Buffer.from(expected));
 }
@@ -327,7 +328,9 @@ export async function runLineStagingValidation(source = process.env, dependencie
       loginChannelId: null, loginChannelSecret: null,
     });
     const runtimeChallenge = crypto.randomBytes(32).toString("hex");
-    await db.vendor.create({ data: { id: ids.vendorId, name: "LINE staging validation", slug: `line-e2e-${runKey}`, email: `line-e2e-${runKey}@example.invalid`, passwordHash: runtimeChallenge } });
+    // The Preview route matches the sentinel by id and this one-time name (SEC-08 retired Vendor.passwordHash).
+    // The challenge is not a secret: the proof is an HMAC under CRON_SECRET bound to this id and challenge.
+    await db.vendor.create({ data: { id: ids.vendorId, name: lineStagingSentinelName(runtimeChallenge), slug: `line-e2e-${runKey}`, email: `line-e2e-${runKey}@example.invalid` } });
     receipt.checks.runtimeDatabaseBound = await proveRuntimeDatabaseBinding(source, operationHost, ids.vendorId, runtimeChallenge);
     if (!receipt.checks.runtimeDatabaseBound) throw new Error("PREVIEW_DATABASE_BINDING_MISMATCH");
     await db.registrationForm.create({ data: { id: ids.formId, vendorId: ids.vendorId, name: "LINE staging form", slug: `line-e2e-form-${runKey}`, headline: "LINE staging", fields: [] } });
@@ -335,7 +338,7 @@ export async function runLineStagingValidation(source = process.env, dependencie
     await db.formSubmission.create({ data: { id: ids.submissionId, formId: ids.formId, liveId: ids.liveId, name: "LINE staging recipient", email: `line-recipient-${runKey}@example.invalid`, verificationStatus: "VERIFIED", verifiedAt: startedAt } });
     await db.lineOfficialAccount.create({ data: { id: ids.accountId, vendorId: ids.vendorId, ...credentials, status: "active" } });
     await db.lineUserIdentity.create({ data: { id: ids.identityId, vendorId: ids.vendorId, subjectType: "buyer_registration", subjectId: ids.submissionId, lineUserIdHash: lineUserIdHash(ids.vendorId, source.LINE_STAGING_USER_ID), lineUserIdEncrypted: protectLineProfileValue(ids.vendorId, "userId", source.LINE_STAGING_USER_ID) } });
-    await db.vendor.create({ data: { id: ids.decoyVendorId, name: "LINE tenant isolation decoy", slug: `line-e2e-decoy-${runKey}`, email: `line-decoy-${runKey}@example.invalid`, passwordHash: "staging-only-no-login" } });
+    await db.vendor.create({ data: { id: ids.decoyVendorId, name: "LINE tenant isolation decoy", slug: `line-e2e-decoy-${runKey}`, email: `line-decoy-${runKey}@example.invalid` } });
     const decoyCredentials = protectLineOfficialAccountCredentials(ids.decoyVendorId, {
       messagingChannelId: source.LINE_STAGING_MESSAGING_CHANNEL_ID,
       messagingChannelSecret: source.LINE_STAGING_MESSAGING_CHANNEL_SECRET,

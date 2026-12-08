@@ -45,7 +45,7 @@ afterEach(async () => {
 
 async function vendorWithProducts(label: string) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test` } });
   vendors.push(vendor.id);
   const product = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic course box", slug: `p-${suffix}`, priceCents: 100_000, inventory: 20, fulfillmentTypeConfirmed: true } });
   const bump = await db.product.create({ data: { vendorId: vendor.id, name: "Synthetic bump", slug: `b-${suffix}`, priceCents: 30_000, inventory: 20, fulfillmentTypeConfirmed: true } });

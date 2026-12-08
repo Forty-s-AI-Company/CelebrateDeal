@@ -49,7 +49,7 @@ describe("original audit SQL against real migrated PostgreSQL", () => {
       { ...row, vendorId: null, targetId: `${prefix}_different`, createdAt: new Date("2026-10-10T06:43:38Z") },
     ] });
     // The fixture owner already exists. A distinct synthetic tenant proves SQL filtering.
-    const other = await db.vendor.create({ data: { id: `${prefix}_foreign`, name: "Synthetic audit tenant", slug: `${prefix}-foreign`, email: `${prefix}@invalid.example`, passwordHash: "synthetic-disabled-audit-tenant" } });
+    const other = await db.vendor.create({ data: { id: `${prefix}_foreign`, name: "Synthetic audit tenant", slug: `${prefix}-foreign`, email: `${prefix}@invalid.example` } });
     try {
       await db.auditLog.create({ data: { ...row, vendorId: other.id, createdAt: new Date("2026-10-10T06:43:38Z") } });
       const result = await readOriginalRetryAudit(db);

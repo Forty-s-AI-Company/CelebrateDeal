@@ -35,7 +35,7 @@ afterAll(async () => {
 async function vendor() {
   const suffix = randomUUID();
   const created = await db.vendor.create({
-    data: { name: "Ledger integrity", slug: `ledger-integrity-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" },
+    data: { name: "Ledger integrity", slug: `ledger-integrity-${suffix}`, email: `${suffix}@example.test` },
   });
   vendorIds.push(created.id);
   return created;
@@ -343,7 +343,6 @@ describe("F-068 aggregate amounts above int4", () => {
         name: "Ledger large month",
         slug: `ledger-large-${suffix}`,
         email: `large-${suffix}@example.test`,
-        passwordHash: "synthetic-only",
         subscriptions: { create: { planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } },
       },
     });

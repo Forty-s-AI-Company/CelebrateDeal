@@ -61,7 +61,6 @@ async function createVendor() {
       name: `G7-07 Email Vendor ${suffix}`,
       slug: `g7-07-email-${suffix}`,
       email: `g7-07-${suffix}@example.test`,
-      passwordHash: "disposable-test-only",
     },
   });
   createdVendorIds.push(vendor.id);

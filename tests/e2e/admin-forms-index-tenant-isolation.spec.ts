@@ -12,8 +12,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 test("admin forms index does not expose another vendor forms or submission counts", async ({ page }) => {
   const suffix = randomUUID().replace(/-/g, "");
   const [ownerVendor, foreignVendor] = await Promise.all([
-    db.vendor.create({ data: { name: `WP35 Owner ${suffix}`, slug: `wp35-owner-${suffix}`, email: `wp35-owner-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
-    db.vendor.create({ data: { name: `WP35 Foreign ${suffix}`, slug: `wp35-foreign-${suffix}`, email: `wp35-foreign-${suffix}@celebratedeal.test`, passwordHash: hashPassword(password), primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP35 Owner ${suffix}`, slug: `wp35-owner-${suffix}`, email: `wp35-owner-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
+    db.vendor.create({ data: { name: `WP35 Foreign ${suffix}`, slug: `wp35-foreign-${suffix}`, email: `wp35-foreign-${suffix}@celebratedeal.test`, primaryColor: "#2563eb", ctaColor: "#f97316", tracking: { create: {} } } }),
   ]);
   const fields = [{ key: "name", label: "姓名", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }];
   const [user, ownForm, foreignForm] = await Promise.all([

@@ -15,7 +15,7 @@ afterEach(async () => {
 
 async function pendingPayUniCheckout(grossAmountCents: number) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: "Fee", slug: `fee-${suffix}`, email: `${suffix}@example.test`, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: "Fee", slug: `fee-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const transaction = await db.paymentTransaction.create({
     data: {

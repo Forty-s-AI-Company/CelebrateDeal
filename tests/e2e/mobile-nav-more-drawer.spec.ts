@@ -31,7 +31,6 @@ test.beforeAll(async () => {
       name: `E2E Mobile Nav ${runId}`,
       slug: `e2e-mobile-nav-${runId}`,
       email: `e2e-mobile-nav-${runId}@celebratedeal.local`,
-      passwordHash: "e2e-not-a-login-credential",
       // /billing/plans is a closed-beta module, as on the staging smoke vendor.
       betaFeatureGrants: ["billing"],
       tracking: { create: {} },

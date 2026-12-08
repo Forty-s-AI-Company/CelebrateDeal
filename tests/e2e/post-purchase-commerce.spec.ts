@@ -13,7 +13,7 @@ test("merchant configures offers; buyer declines, upgrades once, resumes and los
   const db = new PrismaClient({ log: [] }); const suffix = randomUUID();
   const password = "SyntheticPostPurchaseManager!";
   const vendor = await db.vendor.create({ data: { name: "合成加購商家", slug: `ppu-browser-${suffix}`,
-    email: `${suffix}@example.test`, passwordHash: hashPassword(password) } });
+    email: `${suffix}@example.test` } });
   const user = await db.user.create({ data: { name: "合成商家管理員", email: `manager-${suffix}@example.test`,
     passwordHash: hashPassword(password), status: "active", memberships: { create: { vendorId: vendor.id, role: "admin", status: "active" } } } });
   const buyerContext = await browser.newContext(); const anonymousContext = await browser.newContext();

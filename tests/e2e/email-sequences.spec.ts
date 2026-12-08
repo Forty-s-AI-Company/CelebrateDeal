@@ -39,7 +39,6 @@ async function createFixture() {
       name: `序列商家 ${runId.slice(0, 8)}`,
       slug: `f3-sequence-${runId}`,
       email: `f3-sequence-vendor-${runId}@example.test`,
-      passwordHash: hashPassword(password),
       betaFeatureGrants: ["email_sequences"],
     },
   });
