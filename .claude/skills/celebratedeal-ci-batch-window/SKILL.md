@@ -70,6 +70,7 @@ gh repo edit Forty-s-AI-Company/CelebrateDeal --visibility public --accept-visib
    - 程式問題且預估 1 小時內修得好 → 派 `engineer`／`engineer-hard` 修，再跑。
    - 修不完 → 關閉該 PR（分支保留），放回待送清單並寫明原因，不要拖住整個窗口。
 5. 等所有已合併 commit 觸發的 `staging-auto-deploy` 跑完：`gh run list --status in_progress` 與 `--status queued` 都是空的。
+6. 本批有 migration 時：`staging-auto-deploy` **不會**套用 migration（2026-12-08 發現 staging 落後 10 支）。部署完先跑 `gh workflow run staging-migrate.yml --ref master -f mode=status`，有 pending 就跑 `-f mode=deploy`（staging 已授權），再做 staging 驗證。
 
 ## 4. 關窗：轉回私人
 

@@ -181,13 +181,14 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 |---|---|---|---|
 | 1 | A7-05 | 買家客服頁狀態標籤改白話 | 已完成 [#794](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/794) |
 | 2 | A7-09 | DB 測試偶發逾時（常青場測試改 createMany，覆蓋維持 150 人） | 已完成 [#795](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/795)。後續：其他偶發逾時仍待查 |
-| 3 | A7-01 | R2 圖片上傳強化（SEC-07）：預簽簽入大小與型別、先傳 `uploads/` 再由伺服器複製到 `images/`、狀態機、每成員／每商家限流、清理、逾時 | 已完成 [#796](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/796)（已獨立審查）。上 Production 前要在 staging 跑 r2 smoke 與海報上傳。後續：全平台孤兒物件清理；R2 `uploads/` 生命週期規則見 C 段 |
+| 3 | A7-01 | R2 圖片上傳強化（SEC-07）：預簽簽入大小與型別、先傳 `uploads/` 再由伺服器複製到 `images/`、狀態機、每成員／每商家限流、清理、逾時 | 已完成 [#796](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/796)（已獨立審查）。2026-12-08 staging（55a2fa2c）r2 smoke run 47964963976 PASS（瀏覽器實際上傳、公開讀取、0 錯誤）；海報上傳未另外手動測。後續：全平台孤兒物件清理；R2 `uploads/` 生命週期規則見 C 段 |
 | 4 | A7-02 | 公開報名防濫用（SEC-09）：蜜罐欄位、同信箱驗證信跨商家每小時 5 封／每天 20 封、每商家保底 1 封、商家可手動補寄一次 | 已完成 [#797](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/797)（已審查＋兩次複查；2 支 migration）。**Production 必須先 migrate 再部署程式**。後續：`platformRecipientHash` 保存期限、Turnstile、最短填寫時間 |
 | 5 | A7-03 | 直播聊天訊息隱藏／取消隱藏，觀眾端同步移除 | 已完成 [#798](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/798)（已審查＋複查）。後續：MINOR-B 索引 |
 | 6 | A7-06 | 觀眾入場 cookie 依場次區分、抽獎去重與匿名限流 | 已完成 [#799](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/799)（已審查＋複查）。後續：移除舊 cookie 相容、歷屆得主排除改用 token hash、個人資料 cookie 跨場共用 |
 | 7 | A7-04 | 表單必須屬於專案；直播與表單專案一致 | 已完成 [#800](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/800)（已審查＋兩次複查）。staging 腳本需要已發布的「Stream Playback QA 專案」。後續：NIT-D |
 | 8 | A7-08 | 商家啟用里程碑（首次發布、完成導引時間）與平台管理頁 | 已完成 [#801](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/801)（已審查；migration `20261208121000`）。Production 先 migrate |
 | 9 | A7-07 | 退役 `Vendor.passwordHash`（改成固定值並以 trigger／CHECK 鎖住） | 已完成 [#802](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/802)（已審查；migration `20261208122000`）。Production 先 migrate；舊雜湊仍存在既有備份。後續：之後另開 migration 刪除欄位 |
+| — | staging migration | 發現 `staging-auto-deploy` 不會套用 migration，staging 落後 12-05 起 10 支 | 2026-12-08 已以 `staging-migrate` deploy（run 47965218832）全部套用；skill 已補步驟。後續：讓自動部署偵測到 pending migration 時失敗或自動套用 |
 | — | 窗口流程 | CI 公開窗口改由 Claude 直接切換、不問 owner | 已完成 [#793](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/793) |
 
 ## B. 需要 owner 先做產品決定
