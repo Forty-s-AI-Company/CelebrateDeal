@@ -5,6 +5,7 @@ import {
   type PaymentOversoldReleaseReason,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import {
+  commerceOrderCancelledForPayment,
   expireCommerceOrderForPayment,
   reconcileCommerceOrderPaymentTransition,
 } from "@/lib/commerce-orders";
@@ -69,6 +70,39 @@ export class InventoryReservationInputError extends Error {
   constructor(message = "Inventory reservation input is invalid.") {
     super(message);
     this.name = "InventoryReservationInputError";
+  }
+}
+
+/**
+ * A8-04: the database CHECK that keeps `Product.inventory` at 0 or more
+ * (migration 20261209102000_product_inventory_nonnegative).
+ */
+export const PRODUCT_INVENTORY_NONNEGATIVE_CHECK = "Product_inventory_nonnegative_check";
+
+/**
+ * Whether a Prisma error is that CHECK refusing a stock write. Prisma reports a
+ * CHECK violation of a model query as an unknown request error and of a raw
+ * query as P2010; both name the constraint. The message also carries the
+ * failing row, so callers replace the error instead of passing it on.
+ */
+export function isProductInventoryCheckViolation(error: unknown) {
+  return (error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError)
+    && error.message.includes(PRODUCT_INVENTORY_NONNEGATIVE_CHECK);
+}
+
+/**
+ * Every conditional decrement below already requires `inventory >= quantity`,
+ * so the CHECK cannot fire on them; if it ever does (a future writer, a
+ * trigger), the caller gets its own handled error instead of a raw database
+ * error. The PostgreSQL transaction is aborted either way, so the replacement
+ * is always thrown, never swallowed.
+ */
+async function guardedStockWrite<T>(write: () => Promise<T>, replacement: () => Error): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    if (isProductInventoryCheckViolation(error)) throw replacement();
+    throw error;
   }
 }
 
@@ -276,7 +310,7 @@ export async function createReservedPaymentTransaction({
         // The revision condition rejects stale content (price, terms); the
         // inventory condition alone guards stock. Stock-only writes leave the
         // content revision unchanged, so other admitted buyers stay valid.
-        const reserved = await tx.product.updateManyAndReturn({
+        const reserved = await guardedStockWrite(() => tx.product.updateManyAndReturn({
           where: {
             id: item.productId,
             vendorId,
@@ -286,7 +320,7 @@ export async function createReservedPaymentTransaction({
           },
           data: { inventory: { decrement: item.quantity } },
           select: { inventory: true },
-        });
+        }), () => new InventoryUnavailableError());
         if (reserved.length === 1) {
           inventoryAfter.set(item.productId, reserved[0]!.inventory);
           continue;
@@ -388,11 +422,11 @@ export async function reacquireReleasedCheckoutInventory(
     throw new InventoryReservationInputError();
   }
   for (const item of items) {
-    const reserved = await tx.product.updateMany({
+    const reserved = await guardedStockWrite(() => tx.product.updateMany({
       where: { id: item.productId, vendorId: input.vendorId, isActive: true,
         fulfillmentTypeConfirmed: true, inventory: { gte: item.quantity } },
       data: { inventory: { decrement: item.quantity } },
-    });
+    }), () => new InventoryUnavailableError());
     if (reserved.count !== 1) throw new InventoryUnavailableError();
   }
   const changed = await tx.inventoryReservation.updateMany({
@@ -460,7 +494,9 @@ function paidInventoryReleaseReason(value: string | null | undefined): PaymentOv
 /**
  * A7 (R-08): a paid event whose reservation was already released, and whose
  * stock is now gone (`insufficient`) or whose product was deactivated
- * (`inactive`). No stock and no reservation were written.
+ * (`inactive`). No stock and no reservation were written. A8-04: also a paid
+ * event for a cancelled order (`order_cancelled`), whose held stock, if any,
+ * was released (applyCancelledOrderPaidInventory).
  */
 export type PaidInventoryUnavailable = {
   kind: "unavailable";
@@ -510,6 +546,55 @@ async function lockPaidInventory(
   }
   if (locked.some((row) => !row.isActive)) return "inactive";
   return locked.some((row) => row.inventory < row.quantity) ? "insufficient" : null;
+}
+
+/**
+ * A8-04: a cancelled order's first paid event found its reservation already
+ * `committed` (delivered). Only a manual data change produces this; it is
+ * permanent until someone fixes the data, so it is not reported as a race.
+ * Classified `inventory_conflict`; the payment rolls back.
+ */
+export const CANCELLED_ORDER_COMMITTED_RESERVATION = "Cancelled order payment has a committed reservation; manual review required.";
+
+/** A broken invariant of the paid re-acquire (classified `inventory_conflict`; the payment rolls back). */
+function lockedInventoryChanged() {
+  return new Error("Locked inventory changed during the paid transition.");
+}
+
+/**
+ * A8-04: a verified paid event whose canonical order is already cancelled.
+ * Returns null when the order is not cancelled (or there is none), so the
+ * normal paid transition runs. Otherwise the order will never be fulfilled:
+ * stock is never re-acquired, and a reservation that still holds stock
+ * (`reserved`) is released back on sale with reason `order_cancelled`, in the
+ * caller's transaction. A `committed` reservation belongs to a payment that
+ * was already paid and delivered: its stock is never added back, and this
+ * call throws CANCELLED_ORDER_COMMITTED_RESERVATION (classified
+ * `inventory_conflict`, needs manual review). The caller only reaches this
+ * for the event that moves the payment from unpaid to paid. The result is the same
+ * "unavailable" outcome as a sold-out late payment, so the caller records the
+ * money and the refund work item the same way. `releaseReason` is the earlier
+ * release that let the order lapse, when there was one.
+ */
+export async function applyCancelledOrderPaidInventory(
+  tx: Prisma.TransactionClient,
+  { transaction, now }: { transaction: Pick<PaymentTransaction, "id" | "vendorId">; now: Date },
+): Promise<PaidInventoryUnavailable | null> {
+  if (!await commerceOrderCancelledForPayment(tx, { vendorId: transaction.vendorId, paymentTransactionId: transaction.id })) return null;
+  const reservation = await tx.inventoryReservation.findUnique({
+    where: { paymentTransactionId: transaction.id },
+    select: { id: true, vendorId: true, productId: true, quantity: true, status: true, items: true, releaseReason: true },
+  });
+  if (reservation && reservation.vendorId !== transaction.vendorId) {
+    throw new Error("Inventory reservation tenant mismatch.");
+  }
+  // Data inconsistency, not a race: a retry gives the same result (NIT-A).
+  if (reservation?.status === "committed") throw new Error(CANCELLED_ORDER_COMMITTED_RESERVATION);
+  const releaseReason = paidInventoryReleaseReason(reservation?.status === "released" ? reservation.releaseReason : null);
+  if (reservation?.status === "reserved" && !await releaseReservation(tx, reservation, "order_cancelled", now)) {
+    throw new Error("Inventory reservation changed concurrently.");
+  }
+  return { kind: "unavailable", cause: "order_cancelled", releaseReason };
 }
 
 export async function applyPaymentInventoryTransition(
@@ -573,7 +658,7 @@ export async function applyPaymentInventoryTransition(
     }
 
     for (const item of orderedItems) {
-      const reacquired = await tx.product.updateMany({
+      const reacquired = await guardedStockWrite(() => tx.product.updateMany({
         where: {
           id: item.productId,
           vendorId: transaction.vendorId,
@@ -581,10 +666,10 @@ export async function applyPaymentInventoryTransition(
           inventory: { gte: item.quantity },
         },
         data: { inventory: { decrement: item.quantity } },
-      });
+      }), lockedInventoryChanged);
       // The rows are locked and were checked above: a miss here is a broken
       // invariant, so the whole transaction rolls back.
-      if (reacquired.count !== 1) throw new Error("Locked inventory changed during the paid transition.");
+      if (reacquired.count !== 1) throw lockedInventoryChanged();
     }
 
     if (reservation) {

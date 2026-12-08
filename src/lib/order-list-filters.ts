@@ -57,7 +57,8 @@ export function parseOrderListFilters(input: {
  */
 export function oversoldPendingWhere(vendorId: string, closedAtProvider: string[]): Prisma.CommerceOrderWhereInput {
   return {
-    status: { in: ["expired", "payment_failed"] },
+    // A8-04: a cancelled order paid afterwards is the same refund work.
+    status: { in: ["expired", "payment_failed", "cancelled"] },
     events: { some: { vendorId, eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } },
     primaryPaymentTransaction: {
       is: {

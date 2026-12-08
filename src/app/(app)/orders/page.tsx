@@ -14,6 +14,7 @@ import {
 } from "@/lib/order-list-filters";
 import {
   OVERSOLD_MERCHANT_PRESENTATION,
+  oversoldMerchantPresentation,
   oversoldOrderSelect,
   oversoldOrderView,
 } from "@/lib/oversold-payment-state";
@@ -79,7 +80,7 @@ export default async function OrdersPage({ searchParams }: {
         <div className="grid gap-3">
           {orders.map((order) => {
             const view = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
-            const presentation = view ? OVERSOLD_MERCHANT_PRESENTATION[view.state] : null;
+            const presentation = view ? oversoldMerchantPresentation(view.state, order.status) : null;
             return (
             <Link key={order.id} href={`/orders/${encodeURIComponent(order.id)}`} className="rounded-lg border border-border bg-white p-4 shadow-sm transition hover:bg-slate-50">
               <div className="flex flex-wrap items-start justify-between gap-3">

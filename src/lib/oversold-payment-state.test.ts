@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CANCELLED_ORDER_PAID_BUYER_PRESENTATION,
+  CANCELLED_ORDER_PAID_EVENT_LABELS,
+  CANCELLED_ORDER_PAID_MERCHANT_PRESENTATION,
   COMMERCE_ORDER_OVERSOLD_EVENT_TYPE,
   OVERSOLD_BUYER_PRESENTATION,
   OVERSOLD_MERCHANT_PRESENTATION,
   OVERSOLD_ORDER_EVENT_LABELS,
   orderOversoldPaymentState,
+  oversoldBuyerPresentation,
+  oversoldMerchantPresentation,
+  oversoldOrderEventLabel,
+  oversoldOrderReason,
   oversoldOrderSelect,
   oversoldOrderView,
   oversoldRefundText,
@@ -24,9 +31,51 @@ describe("oversoldPaymentState (A7)", () => {
   it("is null without the event, for a fulfilled order, or without a collected payment", () => {
     expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: false, paymentStatus: "paid" })).toBeNull();
     expect(oversoldPaymentState({ orderStatus: "paid", hasOversoldEvent: true, paymentStatus: "paid" })).toBeNull();
-    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: true, paymentStatus: "paid" })).toBeNull();
+    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: false, paymentStatus: "paid" })).toBeNull();
+    expect(oversoldPaymentState({ orderStatus: "draft", hasOversoldEvent: true, paymentStatus: "paid" })).toBeNull();
+    expect(oversoldPaymentState({ orderStatus: "refunded", hasOversoldEvent: true, paymentStatus: "refunded" })).toBeNull();
     expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: true, paymentStatus: "expired" })).toBeNull();
     expect(oversoldPaymentState({ orderStatus: "expired", hasOversoldEvent: true, paymentStatus: null })).toBeNull();
+  });
+});
+
+describe("a cancelled order paid afterwards (A8-04)", () => {
+  it("takes the oversold states, from the same event and payment status", () => {
+    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: true, paymentStatus: "paid" })).toBe("pending_refund");
+    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: true, paymentStatus: "refunded" })).toBe("refunded");
+    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: true, paymentStatus: "paid", closedAtProvider: true })).toBe("refunded");
+    expect(oversoldPaymentState({ orderStatus: "cancelled", hasOversoldEvent: true, paymentStatus: "expired" })).toBeNull();
+    expect(oversoldOrderReason("cancelled")).toBe("order_cancelled");
+    expect(oversoldOrderReason("expired")).toBe("sold_out");
+    expect(oversoldOrderReason("payment_failed")).toBe("sold_out");
+  });
+
+  it("is worded as a cancelled order for the buyer, the merchant and the timeline; a sold-out order keeps its wording", () => {
+    expect(oversoldBuyerPresentation("pending_refund", "cancelled")).toEqual(CANCELLED_ORDER_PAID_BUYER_PRESENTATION.pending_refund);
+    expect(oversoldBuyerPresentation("pending_refund", "cancelled").label).toBe("已收款・訂單已取消");
+    expect(oversoldBuyerPresentation("pending_refund", "cancelled").message).toContain("請勿重新付款");
+    expect(oversoldBuyerPresentation("refunded", "cancelled").label).toBe("已退款（訂單已取消）");
+    expect(oversoldBuyerPresentation("pending_refund", "expired")).toEqual(OVERSOLD_BUYER_PRESENTATION.pending_refund);
+    expect(oversoldMerchantPresentation("pending_refund", "cancelled")).toEqual({ label: "取消後收款待處理", detail: "訂單已取消但仍收到款項，平台將退款，不需出貨", tone: "red" });
+    expect(oversoldMerchantPresentation("refunded", "cancelled")).toMatchObject({ label: "取消後收款已退款", tone: "gray" });
+    expect(oversoldMerchantPresentation("refunded", "payment_failed")).toEqual(OVERSOLD_MERCHANT_PRESENTATION.refunded);
+    expect(oversoldOrderEventLabel("payment.oversold", "cancelled")).toBe("訂單已取消後才收到款項（待平台退款）");
+    expect(oversoldOrderEventLabel("refund.oversold", "cancelled")).toBe("平台退款（已取消訂單）");
+    expect(oversoldOrderEventLabel("payment.oversold", "expired")).toBe(OVERSOLD_ORDER_EVENT_LABELS["payment.oversold"]);
+    expect(oversoldOrderEventLabel("payment.paid", "cancelled")).toBeNull();
+    expect(oversoldOrderEventLabel("toString", "expired")).toBeNull();
+    // Every cancelled-order text is distinct from the sold-out text (no "售完" on a cancelled order).
+    for (const text of [
+      ...Object.values(CANCELLED_ORDER_PAID_BUYER_PRESENTATION).flatMap((entry) => [entry.label, entry.message]),
+      ...Object.values(CANCELLED_ORDER_PAID_MERCHANT_PRESENTATION).flatMap((entry) => [entry.label, entry.detail]),
+      ...Object.values(CANCELLED_ORDER_PAID_EVENT_LABELS),
+    ]) expect(text).not.toMatch(/售完|超賣/u);
+  });
+
+  it("the view of a cancelled paid order carries the payment's refund like a sold-out one", () => {
+    expect(oversoldOrderView({ status: "cancelled", events: [{ id: "e" }], primaryPaymentTransaction: { status: "refunded", refundedAmountCents: 1_500 } }))
+      .toEqual({ state: "refunded", refund: { kind: "platform", cents: 1_500 } });
+    expect(oversoldOrderView({ status: "cancelled", events: [], primaryPaymentTransaction: { status: "paid", refundedAmountCents: 0 } })).toBeNull();
   });
 });
 
