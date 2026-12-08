@@ -14,13 +14,14 @@
 
 ## 流程
 
-workflow 有四個 job，同一時間只跑一個（`concurrency: staging-auto-deploy`，不中斷進行中的部署；排隊時 GitHub
+workflow 有五個 job，同一時間只跑一個（`concurrency: staging-auto-deploy`，不中斷進行中的部署；排隊時 GitHub
 只保留最新一筆，所以中間的 commit 會被略過，固定網址最後一定停在最新的 master）。
 
 | job | 權限 | 做什麼 |
 |---|---|---|
 | `preflight` | `contents: read`；environment `staging-auto-deploy` | 先跑 `scripts/staging-auto-deploy.test.mjs`（此時還沒有任何 secret）；檢查 `VERCEL_STAGING_DEPLOY_TOKEN` 是否存在（只取「有／沒有」，不取值）；沒有就 **BLOCKED** 並在 run summary 寫出 owner 要做的事。有的話讀取**當下** master 最新的 commit、確認它在受保護 master 上，輸出給後面的 job；觸發這次的 commit 已經不是最新時，就改部署最新的那個 |
 | `create-ref` | `contents: write`；沒有 Vercel token | 建立 `staging-deploy/<sha 前 8 碼>` 分支，指向 preflight 選的 commit。已存在且指向同一個 commit 時沿用，指向別的 commit 就失敗 |
+| `migrate` | `contents: read`；environment `Preview – celebrate-deal-staging`；只有最後一步拿到 `STAGING_DATABASE_URL` | checkout preflight 選的 commit，照 `staging-migrate.yml` 的步驟（`npm ci --ignore-scripts`、預載 Prisma engine、`scripts/staging-migrate.test.mjs`）後跑 `node scripts/staging-migrate.mjs deploy`，把測試站資料庫的 pending migration 套用完（見下方「Migration」） |
 | `deploy` | `contents: read`、`deployments: read`；environment `staging-auto-deploy` | 呼叫 Vercel `POST /v13/deployments`，等 READY，驗證來源，確認 alias 只會往前移，切 alias，再驗證 alias（見下） |
 | `prune` | `contents: write`；沒有 Vercel token | 只保留最新 10 個 `staging-deploy/*` 分支（依 master 歷史排序，本次的一定保留；每次最多刪 25 個）。只刪名稱是 8 碼 hex 且等於所指 commit 前 8 碼的分支，其他形式的分支不碰，也不算進保留數 |
 
@@ -71,8 +72,23 @@ log 只輸出固定代碼、部署 id 與網址；token 與 Vercel 的原始回�
 
 ### Migration
 
-測試站的 build 指令（`vercel.staging.json`）會先對測試站資料庫跑 `db:migrate:deploy` 再 build，所以部署 READY
-時 migration 已套用完成，alias 才會被切換。migration 失敗會讓 build 失敗，alias 留在舊部署。
+原本以為測試站的 build 指令（`vercel.staging.json`）會在 build 前套用 migration，但這個 workflow 建立的部署實際上
+沒有套用（2026-12-05～12-08 staging 落後 10 支，新程式讀到不存在的欄位）。所以 `deploy` 之前多了 `migrate` job：
+
+- 重用手動 `staging-migrate.yml` 的同一套東西：environment `Preview – celebrate-deal-staging`、secret
+  `STAGING_DATABASE_URL`、`scripts/staging-migrate.mjs`（固定 staging 專案 ref、session port 5432、`lock_timeout=5000`、
+  `statement_timeout=60000`、log 只印固定代碼與允許的 Prisma 摘要行）。合約測試
+  `scripts/staging-auto-deploy-workflow.test.mjs` 比對兩個 workflow 的步驟、environment 與 concurrency 必須一致。
+- 先 migrate 再部署：migration 都是往前相容的新增，舊部署在新 schema 上照常運作，直到 alias 切到新部署。
+- checkout 的是 preflight 選的 commit（與要部署的相同），所以套用的 migration 清單就是要上線的那一版。
+- 沒有 pending 時 Prisma 回「No pending migrations to apply.」，接著照常部署，行為與以前相同。
+- 有 divergence（資料庫有本地沒有的 migration）、P3009（之前失敗的 migration 未處理）、status 查詢失敗或套用失敗
+  時，`migrate` 失敗，`deploy` 不會執行，alias 留在舊部署。
+- 與 `staging-migrate.yml`、`staging-migration-apply.yml`、`staging-ledger-remediation.yml` 共用 concurrency group
+  `fixed-staging-migration-apply`，不會同時改 staging schema。GitHub 每個 group 只保留一筆排隊中的工作：若兩筆同時
+  排隊，較舊的那筆會被取消；被取消的是自動部署時，`deploy` 也不會執行，之後用 Run workflow 重跑即可。
+
+`vercel.staging.json` 的 buildCommand 保留不動；若 build 時真的有跑，它看到的是已套用完成的資料庫，不會再做任何事。
 
 ### 為什麼 lineage 不需要放寬
 
@@ -116,7 +132,12 @@ Vercel token 的範圍是整個 team（含正式專案），無法只限單一�
 | `ALIAS_ALREADY_NEWER`（notice） | 固定網址已經是較新的 commit | 不用處理 |
 | `VERCEL_DEPLOY_CREATE_REJECTED (status=401/403)` | token 無效、過期或 scope 不對 | 重建 token |
 | `VERCEL_DEPLOY_CREATE_REJECTED (status=429)` | Vercel Hobby build 速率上限（O-24） | 一小時後用 Run workflow 開新的執行；alias 仍是舊版 |
-| `VERCEL_DEPLOY_NOT_READY (readyState=ERROR)` | build 失敗（含 migration 失敗） | 看 Vercel 部署 log；alias 仍是舊版 |
+| `VERCEL_DEPLOY_NOT_READY (readyState=ERROR)` | build 失敗 | 看 Vercel 部署 log；alias 仍是舊版 |
+| `migrate` job：`STAGING_HISTORY_DIVERGED` | staging 有本地沒有的 migration，或有失敗未處理的 migration（P3009） | 不部署；依 `docs/operations/prisma-migration-guards-runbook.md` 處理後用 Run workflow 重跑 |
+| `migrate` job：`STAGING_STATUS_FAILED`、`PRISMA_ERROR P1xxx` | 連不上或驗證失敗 | 檢查 `Preview – celebrate-deal-staging` 的 `STAGING_DATABASE_URL`；修好後用 Run workflow 重跑 |
+| `migrate` job：`PRISMA_ERROR P3018`（`Database error code: 55P03` 為 lock_timeout） | 套用 migration 失敗 | 不部署；鎖逾時可直接重跑，其他錯誤先手動 `staging-migrate.yml -f mode=status` 確認狀態再處理 |
+| `migrate` job：`STAGING_*` 網址代碼（如 `STAGING_PROJECT_MISMATCH`） | secret 不是固定的 staging 專案或格式不允許 | 修正 secret；腳本未連線 |
+| `migrate` job 被取消 | 同一 concurrency group 有其他 staging migration 排隊 | 等那筆跑完後用 Run workflow 重跑 |
 | `VERCEL_DEPLOY_READ_FAILED` | 查詢部署狀態一直失敗（重試到期限） | 看 Vercel 狀態頁；稍後用 Run workflow 開新的執行 |
 | `STAGING_DEPLOY_LINEAGE_UNVERIFIED` | 5 分鐘內找不到 `vercel[bot]` 的 GitHub 部署紀錄 | 確認 Vercel GitHub app 仍連著 repo；alias 未切換 |
 | `STAGING_ALIAS_CURRENT_UNKNOWN` | 讀不到 alias 目前指向的部署或它的 commit | alias 未切換；在 Vercel 確認 alias 存在、指向測試站專案中由 Git 建立的部署 |

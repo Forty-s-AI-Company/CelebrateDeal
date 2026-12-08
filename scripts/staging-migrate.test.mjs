@@ -262,6 +262,30 @@ test("deploy runs status first, then deploy with a hardened child environment", 
   assert.equal(new URL(env.DATABASE_URL).searchParams.has("pgbouncer"), false);
 });
 
+// staging-auto-deploy.yml runs `deploy` on every master push and only deploys the new
+// code when this exits 0, so a failed apply must stay red and up to date must stay green.
+test("deploy keeps a failed apply red so the auto deploy stops", () => {
+  const { calls, runner } = fakeRunner([{ status: 1, output: STATUS_PENDING }, { status: 1, output: P3018 }]);
+  assert.deepEqual(run("deploy", { STAGING_DATABASE_URL: pooler }, { runner, emit: () => {} }), {
+    code: 1,
+    lines: ["PRISMA_ERROR P3018", "Migration name: 20261018090000_post_purchase_recovery_guard", "Database error code: 23505"],
+  });
+  assert.deepEqual(calls.map((call) => call.args), [["migrate", "status"], ["migrate", "deploy"]]);
+  const lockTimeout = fakeRunner([{ status: 1, output: STATUS_PENDING }, { status: 1, output: "Error: P3018\nDatabase error code: 55P03" }]);
+  assert.equal(run("deploy", { STAGING_DATABASE_URL: pooler }, { runner: lockTimeout.runner, emit: () => {} }).code, 1);
+});
+
+test("deploy with nothing pending succeeds without changing the schema", () => {
+  const { calls, runner } = fakeRunner([
+    { status: 0, output: "101 migrations found in prisma/migrations\n\nDatabase schema is up to date!" },
+    { status: 0, output: "101 migrations found in prisma/migrations\n\nNo pending migrations to apply." },
+  ]);
+  assert.deepEqual(run("deploy", { STAGING_DATABASE_URL: pooler }, { runner, emit: () => {} }), {
+    code: 0, lines: ["101 migrations found in prisma/migrations", "No pending migrations to apply."],
+  });
+  assert.deepEqual(calls.map((call) => call.args), [["migrate", "status"], ["migrate", "deploy"]]);
+});
+
 test("deploy refuses when the status probe itself errors", () => {
   const { calls, runner } = fakeRunner([{ status: 1, output: `Error: P1001: Can't reach database server at \`${poolerHost}:5432\`` }]);
   assert.deepEqual(run("deploy", { STAGING_DATABASE_URL: pooler }, { runner, emit: () => {} }), {

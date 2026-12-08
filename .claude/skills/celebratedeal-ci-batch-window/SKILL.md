@@ -70,7 +70,7 @@ gh repo edit Forty-s-AI-Company/CelebrateDeal --visibility public --accept-visib
    - 程式問題且預估 1 小時內修得好 → 派 `engineer`／`engineer-hard` 修，再跑。
    - 修不完 → 關閉該 PR（分支保留），放回待送清單並寫明原因，不要拖住整個窗口。
 5. 等所有已合併 commit 觸發的 `staging-auto-deploy` 跑完：`gh run list --status in_progress` 與 `--status queued` 都是空的。
-6. 本批有 migration 時：`staging-auto-deploy` **不會**套用 migration（2026-12-08 發現 staging 落後 10 支）。部署完先跑 `gh workflow run staging-migrate.yml --ref master -f mode=status`，有 pending 就跑 `-f mode=deploy`（staging 已授權），再做 staging 驗證。
+6. 本批有 migration 時：`staging-auto-deploy` 的 `migrate` job 會在部署前自動套用 pending migration（A8-01；用 `staging-migrate` 同一套腳本與 secret），套用成功才部署，不用再手動跑。只有 `migrate` job 失敗（`STAGING_HISTORY_DIVERGED`、`PRISMA_ERROR P3018`、`STAGING_STATUS_FAILED`）或被取消時，新程式不會上 staging：先跑 `gh workflow run staging-migrate.yml --ref master -f mode=status` 看狀態，依 `docs/launch/staging-auto-deploy.md` 的失敗表處理（staging 已授權；鎖逾時可直接 `-f mode=deploy`），再用 `gh workflow run staging-auto-deploy.yml --ref master` 重新部署，之後才做 staging 驗證。
 
 ## 4. 關窗：轉回私人
 
