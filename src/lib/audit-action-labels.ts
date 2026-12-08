@@ -22,6 +22,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   mfa_enabled_notice_failed: "兩步驟驗證開啟通知寄送失敗",
   mfa_verify_failed: "兩步驟驗證失敗",
   mfa_verification_locked: "兩步驟驗證暫時鎖定",
+  mfa_enrollment_email_locked: "Email 驗證碼錯誤過多，暫停驗證（登記雙重驗證）",
+  email_change_email_locked: "Email 驗證碼錯誤過多，暫停驗證（變更登入 Email）",
   mfa_recovery_codes_regenerated: "重新產生備用碼",
   mfa_recovery_codes_regeneration_failed: "重新產生備用碼失敗",
   account_email_changed: "變更登入 Email",

@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
+import { purgeExpiredAccountEmailCodes } from "@/lib/account-email-code-retention";
 import { reconcileLiveRuntimeState, type LiveRuntimeDatabase } from "@/lib/live-runtime-state";
 import { captureOperationalError } from "@/lib/monitoring";
 
@@ -22,6 +23,10 @@ import { captureOperationalError } from "@/lib/monitoring";
  *   The same statement clears the messages' viewerProfileId and stamps
  *   viewerProfileRemovedAt, so the room shows "觀眾" for them, never the
  *   registration name; the message rows themselves stay.
+ * - UserMfaEnrollmentEmailChallenge (A8-06, e-mail one-time codes): rows
+ *   created and expired more than a day ago are deleted, used or not; they
+ *   can no longer be used nor count towards the daily code cap (fixed window,
+ *   see account-email-code-retention.ts).
  *
  * The windows are provisional defaults (180 / 365 / 365 days) until the owner
  * fixes them on legal advice; each can be overridden by an environment
@@ -92,6 +97,7 @@ export type DataRetentionResult = {
   analyticsEventsDeleted: number;
   auditLogIpsCleared: number;
   liveViewerProfilesDeleted: number;
+  accountEmailCodesDeleted: number;
   /** True when a category hit the per-run batch cap and needs another run. */
   remaining: boolean;
 };
@@ -218,11 +224,14 @@ export async function purgeExpiredData(
     return row?.count ?? 0;
   }, batchSize, maxBatches);
 
+  const emailCodes = await purgeExpiredAccountEmailCodes(db, { now, batchSize, maxBatches });
+
   return {
     webhookPayloadsPurged: webhook.total,
     analyticsEventsDeleted: analytics.total,
     auditLogIpsCleared: audit.total,
     liveViewerProfilesDeleted: profiles.total,
-    remaining: webhook.remaining || analytics.remaining || audit.remaining || profiles.remaining,
+    accountEmailCodesDeleted: emailCodes.deleted,
+    remaining: webhook.remaining || analytics.remaining || audit.remaining || profiles.remaining || emailCodes.remaining,
   };
 }
