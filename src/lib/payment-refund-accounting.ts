@@ -9,12 +9,9 @@ import {
   appendCommissionLedgerEntry,
   commissionLedgerBalance,
 } from "@/lib/affiliate-commission-accounting";
-import {
-  appendCourseCommissionLedgerEntry,
-  courseCommissionLedgerBalance,
-} from "@/lib/course-commission-accounting";
+import { appendCourseCommissionLedgerEntry } from "@/lib/course-commission-accounting";
 import { reconcileCoursePayoutForAllocation } from "@/lib/course-payout-accounting";
-import { calculateCourseRefundDistribution } from "@/lib/course-commission";
+import { courseRefundDistribution } from "@/lib/course-refund-distribution";
 import {
   reconcileCommerceOrderRefundForPayment,
   type CommerceOrdersTransaction,
@@ -160,48 +157,23 @@ async function applyRefundToCourseAllocations(
   db: PaymentRefundAccountingDb,
   input: PaymentRefundAccountingInput,
 ) {
-  const allocations = await db.courseCommissionAllocation.findMany({
-    where: { vendorId: input.vendorId, paymentTransactionId: input.transactionId },
-    orderBy: { recipientRole: "asc" },
+  const distribution = await courseRefundDistribution(db, {
+    vendorId: input.vendorId,
+    transactionId: input.transactionId,
+    refundAmountCents: input.refundAmountCents,
+    isFullRefund: input.isFullRefund,
   });
-  if (allocations.length === 0) return [];
-
-  const withBalances = [];
-  for (const allocation of allocations) {
-    withBalances.push({
-      allocation,
-      currentBalanceCents: await courseCommissionLedgerBalance(
-        db,
-        input.vendorId,
-        allocation.id,
-      ),
-    });
-  }
-
-  const distribution = calculateCourseRefundDistribution(
-    input.isFullRefund
-      ? withBalances.reduce((sum, item) => sum + item.currentBalanceCents, 0)
-      : input.refundAmountCents,
-    withBalances.map((item) => ({
-      recipientRole: item.allocation.recipientRole === "content_owner" || item.allocation.recipientRole === "promoter"
-        ? item.allocation.recipientRole
-        : (() => { throw new Error("課程分潤 recipient role 不合法。 "); })(),
-      shareBps: item.allocation.shareBps,
-      currentBalanceCents: item.currentBalanceCents,
-    })),
-  );
 
   const adjusted = [];
-  for (const [index, item] of distribution.entries()) {
-    if (item.amountCents === 0) continue;
-    const allocationId = withBalances[index]!.allocation.id;
+  for (const { allocationId, amountCents } of distribution) {
+    if (amountCents === 0) continue;
     adjusted.push(await appendCourseCommissionLedgerEntry(db, {
       vendorId: input.vendorId,
       courseCommissionAllocationId: allocationId,
       entryType: "refund",
       providerName: input.providerName,
       eventIdentity: input.eventIdentity,
-      amountCents: -item.amountCents,
+      amountCents: -amountCents,
       occurredAt: input.occurredAt,
     }));
     const period = monthBounds(input.transactionOccurredAt);

@@ -57,15 +57,15 @@ A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUn
 
 ### 平台退款：PayUni 已退款但本系統沒有記帳（A8-03，`refund_completed_at_provider_not_booked`）
 
-平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示退款沒有建立。極少數情況下，PayUni 接受退款後、本系統記帳前狀態被其他處理改掉（例如同時收到退款通知），記帳會失敗。此時：
+平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟／課程分潤紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示沒有送出的原因。極少數情況下，PayUni 接受退款後、本系統記帳時失敗，例如資料庫同時有其他處理一直衝突（重試 3 次仍失敗）、PayUni 回覆的退款序號已記在另一筆退款上、送出後訂單狀態或課程分潤（拒付沖銷）被改掉，或資料庫暫時錯誤。（同一筆交易有處理中的退款時，PayUni 的退款通知會被擋下等候對帳，不會在這段期間先記帳。）此時退款頁會顯示「PayUni 已退款、尚未記帳，請勿再退」，並且：
 
 - 這筆退款保留維持「處理中」（`RefundRecord` 為 `pending`），同一筆交易在處理完之前不能再退款；交易、訂單與佣金都還沒扣掉這筆退款。
-- 建立一筆待人工對帳事件 `manual:refund-completion:<退款保留 id>`（reason `refund_completed_at_provider_not_booked`，`failure` 寫失敗原因，`matchedTransaction` 是交易 id），並送一次 Sentry error（fingerprint `payuni-refund-completion-failed` + 失敗原因，只有 `provider`、`status`＝失敗原因、`webhookEventId`）。
+- 建立一筆待人工對帳事件 `manual:refund-completion:<退款保留 id>`（reason `refund_completed_at_provider_not_booked`，`failure` 寫失敗原因，`matchedTransaction` 是交易 id），並送一次 Sentry error（fingerprint `payuni-refund-completion-failed` + 失敗原因，只有 `provider`、`status`＝失敗原因、`refundRecordId`＝退款保留 id，以及寫入事件成功時的 `webhookEventId`）。A8 詳細頁會用白話顯示失敗原因，並提醒：結案不會解除退款保留，這筆交易在退款對帳記帳或解除保留前仍不能再退款。
 
 處理步驟：
 
-1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，按「開啟退款對帳」。
-2. 在退款對帳頁向 PayUni 查詢，確認退款金額後記帳；若記帳仍被拒（例如同一筆退款已由退款通知記過，兩邊重複），先查明原因並找工程協助，**不要再送一次退款**。
+1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，按「開啟退款對帳」。告警沒有 `webhookEventId`（寫入對帳事件也失敗）時，沒有事件可開：到退款頁「處理中的退款」找告警時間前後送出的那筆（畫面不顯示保留 id；需要時工程可用告警的 `refundRecordId` 直接查到交易），開該交易的退款對帳（目前沒有排程自動補建事件）。
+2. 看 A8 詳細頁上「沒有記帳的原因」。交易衝突或系統錯誤通常可以直接在退款對帳頁向 PayUni 查詢、確認退款金額後記帳；訂單不能收退款、訂閱／佣金／課程分潤無法承接或退款序號重複時，退款對帳通常也記不進去，先查明原因並找工程協助。不論哪一種，**不要再送一次退款**。
 3. 處理完回到事件頁結案：只能選「其他（請在備註說明）」，備註寫下處理方式與 PayUni 退款編號；其他原因會被拒絕（`closeError=reason_not_allowed`）。結案不會改任何金額或退款紀錄。
 
 ### 告警設定（A8-a）

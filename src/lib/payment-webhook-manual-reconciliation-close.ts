@@ -93,10 +93,20 @@ export function isOversoldReconciliationEvent(event: { eventId: string; payload:
  */
 export const REFUND_COMPLETION_CLOSE_REASONS: readonly ManualReconciliationCloseReason[] = ["other"];
 
-/** Whether an event is an unbooked PayUni refund (by its reason or its server-made id). */
+/**
+ * Whether an event is an unbooked PayUni refund: both its server-made id
+ * (`manual:refund-completion:<RefundRecord id>`) and its recorded reason
+ * must match (review n-4), so no other event is offered only "other".
+ */
 export function isRefundCompletionReconciliationEvent(event: { eventId: string; payload: Prisma.JsonValue }) {
   return jsonObject(jsonObject(event.payload).reconciliation).reason === REFUND_COMPLETION_RECONCILIATION_REASON
-    || isRefundCompletionReconciliationEventId(event.eventId);
+    && isRefundCompletionReconciliationEventId(event.eventId);
+}
+
+/** The recorded completion failure category of such an event, or null when absent or not a short code. */
+export function refundCompletionFailureCategory(payload: Prisma.JsonValue) {
+  const failure = jsonObject(jsonObject(payload).reconciliation).failure;
+  return typeof failure === "string" && /^[a-z_]{1,64}$/.test(failure) ? failure : null;
 }
 
 /** The close reasons offered for an event; the close action enforces the same list. */

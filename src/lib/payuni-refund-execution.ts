@@ -22,6 +22,7 @@ import {
   type PayUniRefundEligibilityInput,
 } from "@/lib/payuni-refund-eligibility";
 import { recordPayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
+import type { PayUniRefundValidationReason } from "@/lib/payuni-refund-outcome";
 
 export type PayUniRefundExecutionInput = {
   db: PrismaClient;
@@ -41,13 +42,16 @@ export type PayUniRefundExecutionInput = {
 
 export type PayUniRefundExecutionResult =
   | { disposition: "completed"; transaction: PaymentTransaction }
-  | { disposition: "validation_failed" }
+  /** Refused before PayUni was called; `reason` is a fixed code the refund pages explain. */
+  | { disposition: "validation_failed"; reason: PayUniRefundValidationReason }
   | { disposition: "provider_unavailable" }
   | { disposition: "provider_request_rejected"; category: RefundFailureCategory }
   | { disposition: "provider_result_ambiguous"; category: RefundFailureCategory }
   | { disposition: "completion_pending_reconciliation" };
 
 const MAX_COMPLETION_ATTEMPTS = 3;
+/** A8-03 (review n-3): a serialization abort before PayUni is retried; nothing was sent yet. */
+const MAX_RESERVATION_ATTEMPTS = 3;
 
 /** F-062: the provider answered with a refund serial already booked on this payment. */
 class PayUniRefundEventAlreadyBookedError extends Error {
@@ -66,6 +70,55 @@ function isSerializationConflict(error: unknown) {
   return typeof error === "object" && error !== null && "code" in error && error.code === "P2034";
 }
 
+type PayUniRefundReservation = { transaction: PaymentTransaction; refundId: string };
+
+/**
+ * A8-03: checks every rule the completion books with and reserves the refund
+ * as a pending RefundRecord, before PayUni is asked to move money.
+ */
+async function reservePayUniRefund(
+  input: PayUniRefundExecutionInput,
+  eligibility: PayUniRefundEligibilityInput,
+  requestReservationEventId: string,
+): Promise<PayUniRefundReservation | Extract<PayUniRefundExecutionResult, { disposition: "validation_failed" }>> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await input.db.$transaction(async (tx) => {
+        const transaction = await assertPayUniRefundBookable(tx, eligibility);
+        const refund = await tx.refundRecord.create({
+          data: {
+            vendorId: transaction.vendorId,
+            paymentTransactionId: transaction.id,
+            providerEventId: requestReservationEventId,
+            // Provisional: pending reservations are never settled. The month is
+            // fixed from the server completion time when it becomes processed.
+            monthKey: settlementMonthKeyOf(new Date()),
+            refundAmountCents: input.refundAmountCents,
+            gatewayFeeRefundCents: input.gatewayFeeRefundCents,
+            platformFeeRefundCents: input.platformFeeRefundCents,
+            reason: input.reason,
+            status: "pending",
+          },
+        });
+        return { transaction, refundId: refund.id };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      // A concurrent reservation of the same payment either is seen as pending
+      // (refund_in_progress) or aborts this Serializable transaction (P2034):
+      // at most one request per payment reaches PayUni at a time. An aborted
+      // attempt committed nothing, so it is re-checked from the start.
+      if (error instanceof PayUniRefundIneligibleError) {
+        return { disposition: "validation_failed", reason: error.reason };
+      }
+      if (isSerializationConflict(error) && attempt < MAX_RESERVATION_ATTEMPTS) continue;
+      if (isDatabaseTransactionConflict(error)) {
+        return { disposition: "validation_failed", reason: "transaction_conflict" };
+      }
+      throw error;
+    }
+  }
+}
+
 /**
  * Executes the only provider-writing PayUni refund path. It deliberately
  * accepts a server-owned transaction id and validated integer amounts; HTTP
@@ -76,7 +129,7 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
   if (!Number.isSafeInteger(input.refundAmountCents) || input.refundAmountCents <= 0
     || !Number.isSafeInteger(input.gatewayFeeRefundCents) || input.gatewayFeeRefundCents < 0
     || !Number.isSafeInteger(input.platformFeeRefundCents) || input.platformFeeRefundCents < 0) {
-    return { disposition: "validation_failed" };
+    return { disposition: "validation_failed", reason: "invalid_amount" };
   }
   const provider = getPaymentProvider("payuni");
   if (!provider.refundPayment) return { disposition: "provider_unavailable" };
@@ -91,38 +144,9 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
   const requestId = randomBytes(16).toString("hex");
   const requestReservationEventId = `request:${requestId}`;
   const ambiguousReservationEventId = `ambiguous:${requestId}`;
-  let reserved: { transaction: PaymentTransaction; refundId: string };
-  try {
-    reserved = await input.db.$transaction(async (tx) => {
-      // A8-03: every rule the completion below books with, checked before
-      // PayUni is asked to move money (payuni-refund-eligibility.ts).
-      const transaction = await assertPayUniRefundBookable(tx, eligibility);
-      const refund = await tx.refundRecord.create({
-        data: {
-          vendorId: transaction.vendorId,
-          paymentTransactionId: transaction.id,
-          providerEventId: requestReservationEventId,
-          // Provisional: pending reservations are never settled. The month is
-          // fixed from the server completion time when it becomes processed.
-          monthKey: settlementMonthKeyOf(new Date()),
-          refundAmountCents: input.refundAmountCents,
-          gatewayFeeRefundCents: input.gatewayFeeRefundCents,
-          platformFeeRefundCents: input.platformFeeRefundCents,
-          reason: input.reason,
-          status: "pending",
-        },
-      });
-      return { transaction, refundId: refund.id };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    // A concurrent reservation of the same payment either is seen as pending
-    // (refund_in_progress) or aborts this Serializable transaction (P2034):
-    // at most one request per payment reaches PayUni at a time.
-    if (error instanceof PayUniRefundIneligibleError || isDatabaseTransactionConflict(error)) {
-      return { disposition: "validation_failed" };
-    }
-    throw error;
-  }
+  const reservation = await reservePayUniRefund(input, eligibility, requestReservationEventId);
+  if ("disposition" in reservation) return reservation;
+  const reserved = reservation;
 
   let providerResult: Awaited<ReturnType<NonNullable<typeof provider.refundPayment>>>;
   try {
@@ -135,7 +159,12 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
     const category = error instanceof RefundProviderError ? error.category : "unknown";
     const ambiguous = category !== "request_contract";
     await input.db.refundRecord.update({
-      where: { id: reserved.refundId, status: "pending", providerEventId: requestReservationEventId },
+      where: {
+        id: reserved.refundId,
+        vendorId: reserved.transaction.vendorId,
+        status: "pending",
+        providerEventId: requestReservationEventId,
+      },
       data: ambiguous ? { providerEventId: ambiguousReservationEventId } : { status: "failed" },
     });
     return ambiguous
@@ -203,7 +232,7 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
             },
           });
           const refundedFeeTotals = await tx.refundRecord.aggregate({
-            where: { paymentTransactionId: transaction.id, status: "processed" },
+            where: { vendorId: transaction.vendorId, paymentTransactionId: transaction.id, status: "processed" },
             _sum: { gatewayFeeRefundCents: true, platformFeeRefundCents: true },
           });
           // A provider response may identify only the trade, so it is not a

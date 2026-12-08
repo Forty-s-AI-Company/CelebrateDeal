@@ -1,6 +1,7 @@
 import type { PaymentTransaction, Prisma } from "@prisma/client";
 
 import { assertCommerceOrderAcceptsPaymentRefund } from "@/lib/commerce-orders";
+import { courseRefundDistribution } from "@/lib/course-refund-distribution";
 import { merchantAffiliateCalculationForRefund } from "@/lib/merchant-affiliate-refund-scope";
 import { assertPlatformSubscriptionRefundProjectable } from "@/lib/platform-subscription-refund";
 
@@ -22,7 +23,8 @@ import { assertPlatformSubscriptionRefundProjectable } from "@/lib/platform-subs
  * Amounts are the server-validated integers of the request; nothing here
  * reads a client value. A failed rule throws PayUniRefundIneligibleError
  * with a fixed reason; a failing accounting precondition (order, platform
- * subscription, merchant affiliate calculation) maps to its own reason.
+ * subscription, merchant affiliate calculation, course commission ledger)
+ * maps to its own reason.
  *
  * Not covered here (they never refuse a refund, or only on data corruption
  * that the completion still reports for manual reconciliation): a locked
@@ -38,7 +40,8 @@ export type PayUniRefundIneligibleReason =
   | "fee_exceeds_remaining"
   | "order_not_refundable"
   | "platform_subscription_mismatch"
-  | "affiliate_calculation_mismatch";
+  | "affiliate_calculation_mismatch"
+  | "course_allocation_mismatch";
 
 export class PayUniRefundIneligibleError extends Error {
   constructor(public readonly reason: PayUniRefundIneligibleReason) {
@@ -130,5 +133,13 @@ export async function assertPayUniRefundBookable(
       merchantCalculationId,
     }));
   }
+  // Review m-1: a course allocation already reversed (dispute_lost) cannot
+  // absorb the refund; the accounting would throw after PayUni refunded.
+  await accountingPrecondition("course_allocation_mismatch", () => courseRefundDistribution(tx, {
+    vendorId: transaction.vendorId,
+    transactionId: transaction.id,
+    refundAmountCents: input.refundAmountCents,
+    isFullRefund: transaction.refundedAmountCents + input.refundAmountCents >= transaction.grossAmountCents,
+  }));
   return transaction;
 }

@@ -101,6 +101,7 @@ export async function recordPayUniRefundCompletionFailure(
       operation: REFUND_COMPLETION_RECONCILIATION_REASON,
       provider: "payuni",
       status: failure,
+      refundRecordId: input.refundRecordId,
       ...(webhookEventId ? { webhookEventId } : {}),
     }, { level: "error", fingerprint: ["payuni-refund-completion-failed", failure] });
   } catch {

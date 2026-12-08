@@ -61,4 +61,32 @@ describe("RefundResultNotice", () => {
     expect(html).toContain("系統已保留退款 reservation 並停止重送");
     expect(html).toContain("退款終態對帳");
   });
+
+  it("tells finance not to refund again when PayUni refunded but this system has not booked it (A8-03 review M-1)", () => {
+    searchParams.get.mockReturnValue("refund_completion_pending");
+
+    const html = renderToStaticMarkup(<RefundResultNotice />);
+
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('data-testid="billing-refund-completion-pending"');
+    expect(html).toContain("PayUni 已退款、尚未記帳，請勿再退");
+    expect(html).toContain("對帳事件");
+    expect(html).not.toContain("退款沒有建立");
+  });
+
+  it.each([
+    ["refund_in_progress", "處理中的退款"],
+    ["refund_retry_later", "請重新整理頁面後再試一次"],
+    ["refund_not_refundable", "不能退款"],
+    ["refund_order_not_refundable", "訂單目前不能收這筆退款"],
+    ["refund_accounting_mismatch", "課程分潤"],
+  ])("explains the fixed pre-provider refusal %s in plain language", (code, text) => {
+    searchParams.get.mockReturnValue(code);
+
+    const html = renderToStaticMarkup(<RefundResultNotice />);
+
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(`data-testid="billing-${code.replaceAll("_", "-")}"`);
+    expect(html).toContain(text);
+  });
 });

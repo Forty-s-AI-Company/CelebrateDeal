@@ -5847,6 +5847,7 @@ describe("refundPaymentTransactionAction", () => {
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
@@ -5874,6 +5875,7 @@ describe("refundPaymentTransactionAction", () => {
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
@@ -5888,8 +5890,9 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockResolvedValue({ providerEventId: "refund-456" }) });
     mocks.refundRecordUpdate.mockRejectedValueOnce(new Error("reservation state changed"));
 
+    // A8-03 review M-1: PayUni refunded; the page must not say "refund not created".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      "redirect:/admin/billing/dashboard?error=refund_completion_pending",
     );
 
     expect(mocks.paymentTransactionUpdate).not.toHaveBeenCalled();
@@ -7660,8 +7663,9 @@ describe("FIN-07 refund reconciliation closure", () => {
     // The pending-reservation rule itself is proven on PostgreSQL (payuni-refund-precheck.db.test.ts).
     mocks.assertPayUniRefundBookable.mockRejectedValueOnce(new PayUniRefundIneligibleError("refund_in_progress"));
 
+    // A8-03 review n-3: the fixed reason reaches the page as its own code.
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      "redirect:/admin/billing/dashboard?error=refund_in_progress",
     );
     expect(providerRefund).not.toHaveBeenCalled();
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
@@ -7708,7 +7712,7 @@ describe("FIN-07 refund reconciliation closure", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      "redirect:/admin/billing/dashboard?error=refund_completion_pending",
     );
     expect(transactionAttempts).toBe(2);
     expect(providerRefund).toHaveBeenCalledOnce();

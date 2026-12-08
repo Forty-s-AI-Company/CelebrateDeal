@@ -1,14 +1,84 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const providerMocks = vi.hoisted(() => ({
   getPaymentProvider: vi.fn(),
+  refundPayment: vi.fn(),
+  captureOperationalError: vi.fn(),
 }));
 
 vi.mock("@/lib/payment-providers", () => ({
   getPaymentProvider: providerMocks.getPaymentProvider,
 }));
+vi.mock("@/lib/monitoring", () => ({
+  captureOperationalError: providerMocks.captureOperationalError,
+}));
 
+import { RefundProviderError } from "@/lib/payment-providers/types";
+import { recordPayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
+import { PayUniRefundIneligibleError } from "@/lib/payuni-refund-eligibility";
+
+const input = {
+  vendorId: "synthetic-vendor",
+  transactionId: "synthetic-transaction",
+  refundAmountCents: 100,
+  gatewayFeeRefundCents: 0,
+  platformFeeRefundCents: 0,
+  reason: "synthetic",
+  actor: { id: "synthetic-actor", label: "synthetic" },
+};
+
+const reservedTransaction = {
+  id: "synthetic-transaction",
+  vendorId: "synthetic-vendor",
+  orderNumber: "SYNTHETIC-ORDER",
+  providerTradeNo: "SYNTHETIC-TRADE",
+};
+
+function prismaError(code: string) {
+  return Object.assign(new Error(`synthetic ${code}`), { code });
+}
+
+/**
+ * A database double. `$transaction` never runs its callback: each call
+ * resolves or rejects with the next scripted outcome, so the reservation and
+ * completion transactions can be driven one by one.
+ */
+function fakeDb(options: {
+  transactions: Array<{ resolve: unknown } | { reject: unknown }>;
+  stillPending?: boolean;
+  eventWriteError?: unknown;
+}) {
+  const $transaction = vi.fn();
+  for (const outcome of options.transactions) {
+    if ("resolve" in outcome) $transaction.mockResolvedValueOnce(outcome.resolve);
+    else $transaction.mockRejectedValueOnce(outcome.reject);
+  }
+  const mocks = {
+    $transaction,
+    refundRecord: {
+      update: vi.fn().mockResolvedValue({}),
+      findFirst: vi.fn().mockResolvedValue(options.stillPending === false ? null : { id: "synthetic-refund" }),
+    },
+    webhookEvent: {
+      createMany: options.eventWriteError
+        ? vi.fn().mockRejectedValue(options.eventWriteError)
+        : vi.fn().mockResolvedValue({ count: 1 }),
+      findUnique: vi.fn().mockResolvedValue({ id: "synthetic-event" }),
+    },
+  };
+  return { mocks, db: mocks as never };
+}
+
+const reservation = { resolve: { transaction: reservedTransaction, refundId: "synthetic-refund" } };
+
+beforeEach(() => {
+  providerMocks.getPaymentProvider.mockReset();
+  providerMocks.refundPayment.mockReset();
+  providerMocks.captureOperationalError.mockReset();
+  providerMocks.getPaymentProvider.mockReturnValue({ refundPayment: providerMocks.refundPayment });
+  providerMocks.refundPayment.mockResolvedValue({ providerEventId: "SYNTHETIC-REFUND-NO" });
+});
 
 describe("PayUni refund amount boundary", () => {
   it.each([
@@ -20,23 +90,176 @@ describe("PayUni refund amount boundary", () => {
     { platformFeeRefundCents: -1 },
     { platformFeeRefundCents: Number.POSITIVE_INFINITY },
   ])("rejects invalid money before a provider call or reservation: %j", async (override) => {
-    providerMocks.getPaymentProvider.mockClear();
     const transaction = vi.fn();
 
     const result = await executePayUniRefund({
       db: { $transaction: transaction } as never,
-      vendorId: "synthetic-vendor",
-      transactionId: "synthetic-transaction",
-      refundAmountCents: 100,
-      gatewayFeeRefundCents: 0,
-      platformFeeRefundCents: 0,
-      reason: "synthetic",
-      actor: { id: "synthetic-actor", label: "synthetic" },
+      ...input,
       ...override,
     });
 
-    expect(result).toEqual({ disposition: "validation_failed" });
+    expect(result).toEqual({ disposition: "validation_failed", reason: "invalid_amount" });
     expect(providerMocks.getPaymentProvider).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe("PayUni refund reservation conflicts (A8-03 review n-3)", () => {
+  it("re-checks after a serialization conflict and returns the fixed reason it then finds, without calling PayUni", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      { reject: prismaError("P2034") },
+      { reject: prismaError("P2034") },
+      { reject: new PayUniRefundIneligibleError("refund_in_progress") },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "validation_failed", reason: "refund_in_progress" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(3);
+    expect(providerMocks.refundPayment).not.toHaveBeenCalled();
+  });
+
+  it("gives up after three serialization conflicts with transaction_conflict, without calling PayUni", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      { reject: prismaError("P2034") },
+      { reject: prismaError("P2034") },
+      { reject: prismaError("P2034") },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_conflict" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(3);
+    expect(providerMocks.refundPayment).not.toHaveBeenCalled();
+  });
+
+  it("does not retry a missing-row conflict (P2025)", async () => {
+    const { mocks, db } = fakeDb({ transactions: [{ reject: prismaError("P2025") }] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_conflict" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(1);
+    expect(providerMocks.refundPayment).not.toHaveBeenCalled();
+  });
+});
+
+describe("PayUni refund provider failure (A8-03 review n-2)", () => {
+  it.each([
+    ["request_contract", { status: "failed" }, "provider_request_rejected"],
+    ["network", { providerEventId: expect.stringMatching(/^ambiguous:[0-9a-f]{32}$/) }, "provider_result_ambiguous"],
+  ] as const)("binds the reservation update to the payment's vendor (%s)", async (category, data, disposition) => {
+    const { mocks, db } = fakeDb({ transactions: [reservation] });
+    providerMocks.refundPayment.mockRejectedValue(new RefundProviderError(category));
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition, category });
+
+    expect(mocks.refundRecord.update).toHaveBeenCalledWith({
+      where: {
+        id: "synthetic-refund",
+        vendorId: "synthetic-vendor",
+        status: "pending",
+        providerEventId: expect.stringMatching(/^request:[0-9a-f]{32}$/),
+      },
+      data,
+    });
+  });
+});
+
+describe("PayUni refunded but the completion could not book it (A8-03 review m-4)", () => {
+  it("retries a serialization conflict three times, then records a transaction_conflict reconciliation item and alert", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      reservation,
+      { reject: prismaError("P2034") },
+      { reject: prismaError("P2034") },
+      { reject: prismaError("P2034") },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(providerMocks.refundPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.$transaction).toHaveBeenCalledTimes(4);
+    expect(mocks.webhookEvent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({
+        provider: "payuni",
+        eventId: "manual:refund-completion:synthetic-refund",
+        vendorId: "synthetic-vendor",
+        status: "needs_manual_reconciliation",
+        payload: { reconciliation: expect.objectContaining({ failure: "transaction_conflict", refundRecordId: "synthetic-refund" }) },
+      })],
+      skipDuplicates: true,
+    });
+    expect(providerMocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), {
+      source: "payuni_refund",
+      operation: "refund_completed_at_provider_not_booked",
+      provider: "payuni",
+      status: "transaction_conflict",
+      refundRecordId: "synthetic-refund",
+      webhookEventId: "synthetic-event",
+    }, { level: "error", fingerprint: ["payuni-refund-completion-failed", "transaction_conflict"] });
+  });
+
+  it("still answers completion_pending_reconciliation and alerts with the refund id when the reconciliation item cannot be written", async () => {
+    const { mocks, db } = fakeDb({
+      transactions: [reservation, { reject: new PayUniRefundIneligibleError("order_not_refundable") }],
+      eventWriteError: new Error("synthetic database outage"),
+    });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(mocks.webhookEvent.createMany).toHaveBeenCalledTimes(1);
+    expect(mocks.webhookEvent.findUnique).not.toHaveBeenCalled();
+    expect(providerMocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), {
+      source: "payuni_refund",
+      operation: "refund_completed_at_provider_not_booked",
+      provider: "payuni",
+      status: "order_not_refundable",
+      refundRecordId: "synthetic-refund",
+    }, expect.anything());
+  });
+
+  it("still answers completion_pending_reconciliation when the alert transport fails as well", async () => {
+    const { db } = fakeDb({
+      transactions: [reservation, { reject: new Error("synthetic unexpected") }],
+      eventWriteError: new Error("synthetic database outage"),
+    });
+    providerMocks.captureOperationalError.mockImplementation(() => { throw new Error("synthetic alert outage"); });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+    expect(providerMocks.captureOperationalError).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes no item and no alert when another path already booked or released the reservation", async () => {
+    const { mocks, db } = fakeDb({
+      transactions: [reservation, { reject: prismaError("P2025") }],
+      stillPending: false,
+    });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(mocks.refundRecord.findFirst).toHaveBeenCalledWith({
+      where: { id: "synthetic-refund", vendorId: "synthetic-vendor", paymentTransactionId: "synthetic-transaction", status: "pending" },
+      select: { id: true },
+    });
+    expect(mocks.webhookEvent.createMany).not.toHaveBeenCalled();
+    expect(providerMocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+});
+
+describe("recordPayUniRefundCompletionFailure", () => {
+  it("reports recorded: false and still alerts when the pending check itself fails", async () => {
+    const { mocks, db } = fakeDb({ transactions: [] });
+    mocks.refundRecord.findFirst.mockRejectedValue(new Error("synthetic database outage"));
+
+    await expect(recordPayUniRefundCompletionFailure(db, {
+      vendorId: "synthetic-vendor",
+      transaction: reservedTransaction,
+      refundRecordId: "synthetic-refund",
+      refundAmountCents: 100,
+      error: new Error("payuni_refund_event_already_booked"),
+    })).resolves.toEqual({ recorded: false, failure: "provider_event_already_booked", webhookEventId: null });
+
+    expect(mocks.webhookEvent.createMany).not.toHaveBeenCalled();
+    expect(providerMocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+      status: "provider_event_already_booked",
+      refundRecordId: "synthetic-refund",
+    }), expect.anything());
   });
 });

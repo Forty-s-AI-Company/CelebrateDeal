@@ -669,7 +669,7 @@ describe("退款收尾與 A8 結案", () => {
     await expect(executePayUniRefund({
       db, vendorId: t.vendor.id, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
       reason: "合成", actor: { id: "synthetic-finance", label: "platform_admin" },
-    })).resolves.toEqual({ disposition: "validation_failed" });
+    })).resolves.toEqual({ disposition: "validation_failed", reason: "order_not_refundable" });
     // #769 MINOR-3: the order rule used to fail only after PayUni had refunded.
     expect(spies.refundPayment).not.toHaveBeenCalled();
     expect(await db.refundRecord.count({ where: { paymentTransactionId: c.transactionId } })).toBe(0);

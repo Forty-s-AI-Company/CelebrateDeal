@@ -28,6 +28,7 @@ import { applyPaymentInventoryTransition, createReservedPaymentTransaction } fro
 import { createCommerceOrderForCheckout, reconcileCommerceOrderPaymentTransition } from "@/lib/commerce-orders";
 import { allowedManualReconciliationCloseReasons, closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
+import { appendCourseCommissionLedgerEntry, appendCourseDisputeLedgerEntry } from "@/lib/course-commission-accounting";
 
 const db = getDb();
 const PRICE_CENTS = 10_000;
@@ -83,7 +84,7 @@ async function payUniPayment(vendorId: string, options: { paid?: boolean } = {})
     });
   });
   const order = await db.commerceOrder.findFirstOrThrow({ where: { vendorId, primaryPaymentTransactionId: payment.id } });
-  return { transactionId: payment.id, orderId: order.id };
+  return { transactionId: payment.id, orderId: order.id, productId: product.id };
 }
 
 function refund(vendorId: string, transactionId: string, refundAmountCents: number, fees = { gateway: 0, platform: 0 }) {
@@ -91,6 +92,38 @@ function refund(vendorId: string, transactionId: string, refundAmountCents: numb
     db, vendorId, transactionId, refundAmountCents,
     gatewayFeeRefundCents: fees.gateway, platformFeeRefundCents: fees.platform,
     reason: "合成退款", actor,
+  });
+}
+
+/** A course commission allocation of the whole payment, accrued like the paid webhook does. */
+async function courseAllocation(vendorId: string, payment: { transactionId: string; productId: string }) {
+  const key = randomUUID();
+  const user = await db.user.create({
+    data: { name: "合成課程分潤", email: `precheck-course-${key}@example.test`, passwordHash: "disposable-test-only" },
+  });
+  const member = await db.vendorMember.create({ data: { vendorId, userId: user.id, role: "member" } });
+  const team = await db.salesTeam.create({ data: { vendorId, name: "合成團隊", slug: `precheck-team-${key}` } });
+  const membership = await db.teamMembership.create({ data: { vendorId, teamId: team.id, vendorMemberId: member.id } });
+  const allocation = await db.courseCommissionAllocation.create({
+    data: {
+      vendorId, paymentTransactionId: payment.transactionId, productId: payment.productId,
+      recipientMembershipId: membership.id, recipientRole: "content_owner", policyVersion: 1,
+      grossAmountCents: PRICE_CENTS, shareBps: 10_000, amountCents: PRICE_CENTS, currency: "TWD",
+      deduplicationKey: `course-allocation:v1:${payment.transactionId}:content_owner`,
+    },
+  });
+  await appendCourseCommissionLedgerEntry(db, {
+    vendorId, courseCommissionAllocationId: allocation.id, entryType: "accrual", providerName: "payuni",
+    eventIdentity: `paid:${payment.transactionId}`, amountCents: PRICE_CENTS, occurredAt: new Date(),
+  });
+  return allocation.id;
+}
+
+async function courseLedger(vendorId: string, allocationId: string) {
+  return db.courseCommissionLedgerEntry.findMany({
+    where: { vendorId, courseCommissionAllocationId: allocationId },
+    orderBy: { createdAt: "asc" },
+    select: { entryType: true, amountCents: true },
   });
 }
 
@@ -135,7 +168,7 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     // Money recorded as paid, but the canonical order never became paid.
     const payment = await payUniPayment(owner.id, { paid: false });
 
-    await expect(refund(owner.id, payment.transactionId, 4_000)).resolves.toEqual({ disposition: "validation_failed" });
+    await expect(refund(owner.id, payment.transactionId, 4_000)).resolves.toEqual({ disposition: "validation_failed", reason: "order_not_refundable" });
 
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
     expect(await refundRows(payment.transactionId)).toEqual([]);
@@ -144,18 +177,18 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
   });
 
   it.each([
-    ["an amount above the remaining refundable amount", 4_000, { gateway: 0, platform: 0 }, 6_001],
-    ["a gateway fee above the remaining fee", 1_000, { gateway: 301, platform: 0 }, 0],
-    ["a platform fee above the remaining fee", 1_000, { gateway: 0, platform: 201 }, 0],
-  ])("refuses %s before PayUni is called", async (_label, firstAmount, fees, secondAmount) => {
+    ["an amount above the remaining refundable amount", 4_000, { gateway: 0, platform: 0 }, 6_001, "amount_exceeds_remaining"],
+    ["a gateway fee above the remaining fee", 1_000, { gateway: 301, platform: 0 }, 0, "fee_exceeds_remaining"],
+    ["a platform fee above the remaining fee", 1_000, { gateway: 0, platform: 201 }, 0, "fee_exceeds_remaining"],
+  ] as const)("refuses %s before PayUni is called", async (_label, firstAmount, fees, secondAmount, reason) => {
     const owner = await vendor("amount");
     const payment = await payUniPayment(owner.id);
     if (secondAmount > 0) {
       expect((await refund(owner.id, payment.transactionId, firstAmount)).disposition).toBe("completed");
       spies.refundPayment.mockClear();
-      await expect(refund(owner.id, payment.transactionId, secondAmount)).resolves.toEqual({ disposition: "validation_failed" });
+      await expect(refund(owner.id, payment.transactionId, secondAmount)).resolves.toEqual({ disposition: "validation_failed", reason });
     } else {
-      await expect(refund(owner.id, payment.transactionId, firstAmount, fees)).resolves.toEqual({ disposition: "validation_failed" });
+      await expect(refund(owner.id, payment.transactionId, firstAmount, fees)).resolves.toEqual({ disposition: "validation_failed", reason });
     }
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
     expect((await refundRows(payment.transactionId)).filter((row) => row.status === "pending")).toEqual([]);
@@ -167,7 +200,7 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     expect((await refund(owner.id, payment.transactionId, PRICE_CENTS)).disposition).toBe("completed");
     spies.refundPayment.mockClear();
 
-    await expect(refund(owner.id, payment.transactionId, 1)).resolves.toEqual({ disposition: "validation_failed" });
+    await expect(refund(owner.id, payment.transactionId, 1)).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_not_refundable" });
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
   });
 
@@ -181,7 +214,7 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
       },
     });
 
-    await expect(refund(owner.id, transaction.id, 3_000)).resolves.toEqual({ disposition: "validation_failed" });
+    await expect(refund(owner.id, transaction.id, 3_000)).resolves.toEqual({ disposition: "validation_failed", reason: "platform_subscription_mismatch" });
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
     expect(await refundRows(transaction.id)).toEqual([]);
   });
@@ -213,7 +246,8 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     const other = await vendor("other");
     const payment = await payUniPayment(owner.id);
 
-    await expect(refund(other.id, payment.transactionId, 1_000)).resolves.toEqual({ disposition: "validation_failed" });
+    // Indistinguishable from a missing payment: nothing about the other vendor leaks.
+    await expect(refund(other.id, payment.transactionId, 1_000)).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_not_found" });
 
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
     expect(await refundRows(payment.transactionId)).toEqual([]);
@@ -246,7 +280,13 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     expect(othersFinished).toBe(true);
     expect(spies.refundPayment).toHaveBeenCalledTimes(1);
     expect(results.filter((result) => result.disposition === "completed")).toHaveLength(1);
-    expect(results.filter((result) => result.disposition === "validation_failed")).toHaveLength(3);
+    const refused = results.filter((result) => result.disposition === "validation_failed");
+    expect(refused).toHaveLength(3);
+    // Each refusal is a fixed reason: another reservation is pending, or the
+    // serialization conflict outlasted the retries. Never a PayUni call.
+    for (const result of refused) {
+      expect(["refund_in_progress", "transaction_conflict"]).toContain(result.reason);
+    }
     expect(await refundRows(payment.transactionId)).toEqual([
       expect.objectContaining({ status: "processed", refundAmountCents: 1_000 }),
     ]);
@@ -258,7 +298,8 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     const owner = await vendor("completion");
     const payment = await payUniPayment(owner.id);
     // While PayUni processes this refund, another path refunds the payment in full
-    // (for example a provider refund notification): the completion check now fails.
+    // (simulated directly; for example finance booked it on the refund
+    // reconciliation page meanwhile): the completion check now fails.
     spies.refundPayment.mockImplementation(async () => {
       await db.paymentTransaction.update({
         where: { id: payment.transactionId },
@@ -296,6 +337,7 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
       operation: "refund_completed_at_provider_not_booked",
       provider: "payuni",
       status: "transaction_not_refundable",
+      refundRecordId: rows[0]!.id,
       webhookEventId: events[0]!.id,
     }, { level: "error", fingerprint: ["payuni-refund-completion-failed", "transaction_not_refundable"] });
     // Nothing of this refund was booked on the order.
@@ -314,7 +356,50 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
     // The pending reservation blocks every further refund of this payment before PayUni.
     spies.refundPayment.mockClear();
     await db.paymentTransaction.update({ where: { id: payment.transactionId }, data: { status: "partially_refunded", refundedAmountCents: 0 } });
-    await expect(refund(owner.id, payment.transactionId, 1_000)).resolves.toEqual({ disposition: "validation_failed" });
+    await expect(refund(owner.id, payment.transactionId, 1_000)).resolves.toEqual({ disposition: "validation_failed", reason: "refund_in_progress" });
     expect(spies.refundPayment).toHaveBeenCalledTimes(0);
+  });
+
+  it("books a partial refund against a course commission allocation that still has a balance", async () => {
+    const owner = await vendor("course-ok");
+    const payment = await payUniPayment(owner.id);
+    const allocationId = await courseAllocation(owner.id, payment);
+
+    await expect(refund(owner.id, payment.transactionId, 4_000)).resolves.toMatchObject({ disposition: "completed" });
+
+    expect(spies.refundPayment).toHaveBeenCalledTimes(1);
+    const ledger = await courseLedger(owner.id, allocationId);
+    expect(ledger).toHaveLength(2);
+    expect(ledger).toEqual(expect.arrayContaining([
+      { entryType: "accrual", amountCents: PRICE_CENTS },
+      { entryType: "refund", amountCents: -4_000 },
+    ]));
+  });
+
+  it.each([
+    ["a partial refund", 4_000],
+    ["a full refund", PRICE_CENTS],
+  ])("refuses %s of a course allocation a lost dispute already reversed, before PayUni is called (review m-1)", async (_label, amount) => {
+    const owner = await vendor("course-dispute");
+    const payment = await payUniPayment(owner.id);
+    const allocationId = await courseAllocation(owner.id, payment);
+    await appendCourseDisputeLedgerEntry(db, {
+      vendorId: owner.id, courseCommissionAllocationId: allocationId, entryType: "dispute_opened",
+      providerName: "payuni", eventIdentity: "synthetic-dispute-opened", disputeCaseId: "synthetic-case", occurredAt: new Date(),
+    });
+    await appendCourseDisputeLedgerEntry(db, {
+      vendorId: owner.id, courseCommissionAllocationId: allocationId, entryType: "dispute_lost",
+      providerName: "payuni", eventIdentity: "synthetic-dispute-lost", disputeCaseId: "synthetic-case", occurredAt: new Date(),
+    });
+
+    await expect(refund(owner.id, payment.transactionId, amount))
+      .resolves.toEqual({ disposition: "validation_failed", reason: "course_allocation_mismatch" });
+
+    expect(spies.refundPayment).toHaveBeenCalledTimes(0);
+    expect(await refundRows(payment.transactionId)).toEqual([]);
+    expect(await db.webhookEvent.count({ where: { vendorId: owner.id } })).toBe(0);
+    // The ledger is unchanged by the refused refund: accrual, opened and lost only.
+    expect((await courseLedger(owner.id, allocationId)).map((entry) => entry.entryType).sort())
+      .toEqual(["accrual", "dispute_lost", "dispute_opened"]);
   });
 });

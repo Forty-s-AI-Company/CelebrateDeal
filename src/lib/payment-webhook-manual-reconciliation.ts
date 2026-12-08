@@ -366,6 +366,9 @@ export function refundCompletionReconciliationEventId(refundRecordId: string) {
   return `${REFUND_COMPLETION_RECONCILIATION_EVENT_PREFIX}${refundRecordId}`;
 }
 
+/** The prefix followed by exactly one RefundRecord id (Prisma cuid), nothing else (review n-4). */
+const REFUND_COMPLETION_RECONCILIATION_EVENT_ID = /^manual:refund-completion:[a-z0-9]{20,40}$/;
+
 export function isRefundCompletionReconciliationEventId(eventId: string) {
-  return eventId.startsWith(REFUND_COMPLETION_RECONCILIATION_EVENT_PREFIX);
+  return REFUND_COMPLETION_RECONCILIATION_EVENT_ID.test(eventId);
 }
