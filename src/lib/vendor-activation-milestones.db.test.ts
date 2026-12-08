@@ -42,7 +42,7 @@ type Tenant = { vendorId: string; userId: string; projectId: string; formId: str
 async function createTenant(label: string): Promise<Tenant> {
   const suffix = randomUUID();
   const email = `a708-${label}-${suffix}@example.test`;
-  const vendor = await db.vendor.create({ data: { name: `Synthetic A7-08 ${label}`, slug: `a708-${label}-${suffix}`, email, passwordHash: "synthetic-only" } });
+  const vendor = await db.vendor.create({ data: { name: `Synthetic A7-08 ${label}`, slug: `a708-${label}-${suffix}`, email } });
   vendorIds.push(vendor.id);
   // Verified founding owner: independent audience publication requires it.
   const user = await db.user.create({ data: {
