@@ -75,7 +75,7 @@ export class InventoryReservationInputError extends Error {
 
 /**
  * A8-04: the database CHECK that keeps `Product.inventory` at 0 or more
- * (migration 20261209100000_product_inventory_nonnegative).
+ * (migration 20261209102000_product_inventory_nonnegative).
  */
 export const PRODUCT_INVENTORY_NONNEGATIVE_CHECK = "Product_inventory_nonnegative_check";
 

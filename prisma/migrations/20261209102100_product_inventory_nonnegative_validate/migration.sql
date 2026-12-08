@@ -1,5 +1,5 @@
 -- A8-04: validate Product_inventory_nonnegative_check, added NOT VALID by
--- 20261209100000_product_inventory_nonnegative after that migration reset
+-- 20261209102000_product_inventory_nonnegative after that migration reset
 -- every negative row to 0 under the same ACCESS EXCLUSIVE lock.
 --
 -- Separate migration so the scan runs in its own transaction under SHARE

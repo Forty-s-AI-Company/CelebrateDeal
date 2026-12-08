@@ -39,7 +39,7 @@
 --    below and the UPDATE; "inventory" has no index). The table is small;
 --    deploy off-peak (runbook section 9).
 -- 3. The scan that validates existing rows is the separate migration
---    20261209100100_product_inventory_nonnegative_validate, which only takes
+--    20261209102100_product_inventory_nonnegative_validate, which only takes
 --    SHARE UPDATE EXCLUSIVE.
 SELECT pg_catalog.set_config('lock_timeout', '5s', true);
 
@@ -70,7 +70,7 @@ WITH "negative" AS (
 INSERT INTO "AuditLog" ("id", "vendorId", "actorLabel", "action", "targetType", "targetId", "before", "after", "createdAt")
 SELECT 'mig_' || replace(gen_random_uuid()::text, '-', ''),
        n."vendorId",
-       'migration:20261209100000',
+       'migration:20261209102000',
        'product_inventory_negative_reset',
        'Product',
        n."id",

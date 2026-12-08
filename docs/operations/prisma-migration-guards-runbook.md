@@ -387,12 +387,12 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 | staging | 待執行 | 17.6（2026-10-19 查證的版本） | — | 主對話（唯讀） | 部署前補記 |
 | production | 待執行 | 未查證 | — | owner | 部署前由 owner 查詢並補記；須 15 以上 |
 
-## 9. 部署前檢查：商品庫存不可為負（`20261209100000`／`20261209100100`，A8-04）
+## 9. 部署前檢查：商品庫存不可為負（`20261209102000`／`20261209102100`，A8-04）
 
 | Migration | 內容 | 鎖 |
 |---|---|---|
-| `20261209100000_product_inventory_nonnegative` | 依序：`ADD CONSTRAINT "Product_inventory_nonnegative_check" CHECK ("inventory" >= 0) NOT VALID`（這一步本身不檢查既有資料）→ 每個負庫存商品寫一筆 AuditLog（`product_inventory_negative_reset`；`before` 有原本的庫存數值，以及這個商品當下仍被保留佔住的件數：`committedReservationUnits` 已付款交付、`heldReservationUnits` 仍在保留中；`after` 只有庫存數值；沒有買家資料）→ `UPDATE "Product" SET "inventory" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "inventory" < 0`。 | `Product` ACCESS EXCLUSIVE，從 ALTER 持有到本檔 commit。這段時間會全表掃描 `Product` **兩次**（寫 AuditLog 的 SELECT 一次、UPDATE 一次；`inventory` 沒有索引），另外只讀負庫存商品所屬商家的 `InventoryReservation`。`Product` 表很小，影響可忽略，但商品頁與結帳的讀寫會在這段時間排隊，請在離峰時部署；`lock_timeout = 5s` |
-| `20261209100100_product_inventory_nonnegative_validate` | 只有 `VALIDATE CONSTRAINT`。上一檔已把負值改成 0，且之後的寫入都已被檢查，所以不會因資料失敗。 | SHARE UPDATE EXCLUSIVE，讀寫照常 |
+| `20261209102000_product_inventory_nonnegative` | 依序：`ADD CONSTRAINT "Product_inventory_nonnegative_check" CHECK ("inventory" >= 0) NOT VALID`（這一步本身不檢查既有資料）→ 每個負庫存商品寫一筆 AuditLog（`product_inventory_negative_reset`；`before` 有原本的庫存數值，以及這個商品當下仍被保留佔住的件數：`committedReservationUnits` 已付款交付、`heldReservationUnits` 仍在保留中；`after` 只有庫存數值；沒有買家資料）→ `UPDATE "Product" SET "inventory" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "inventory" < 0`。 | `Product` ACCESS EXCLUSIVE，從 ALTER 持有到本檔 commit。這段時間會全表掃描 `Product` **兩次**（寫 AuditLog 的 SELECT 一次、UPDATE 一次；`inventory` 沒有索引），另外只讀負庫存商品所屬商家的 `InventoryReservation`。`Product` 表很小，影響可忽略，但商品頁與結帳的讀寫會在這段時間排隊，請在離峰時部署；`lock_timeout = 5s` |
+| `20261209102100_product_inventory_nonnegative_validate` | 只有 `VALIDATE CONSTRAINT`。上一檔已把負值改成 0，且之後的寫入都已被檢查，所以不會因資料失敗。 | SHARE UPDATE EXCLUSIVE，讀寫照常 |
 
 為什麼把負值改成 0 而不是保留：庫存數不是帳本，付款、訂單、退款與佣金各有自己的金額，不受影響；0 代表「售完」，是最保守的解讀（商家重新填庫存前不再賣）。保留負值反而會讓之後退款或逾期釋放的「加回庫存」（例如 -3 + 1 = -2）違反限制，整筆退款或釋放回滾，所以必須修正。
 

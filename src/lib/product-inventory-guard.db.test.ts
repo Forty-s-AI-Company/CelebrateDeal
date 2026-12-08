@@ -38,8 +38,8 @@ import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webh
  */
 const MIGRATIONS = path.resolve(__dirname, "../../prisma/migrations");
 const read = (name: string) => readFileSync(path.join(MIGRATIONS, name, "migration.sql"), "utf8");
-const FIX_MIGRATION = read("20261209100000_product_inventory_nonnegative");
-const VALIDATE_MIGRATION = read("20261209100100_product_inventory_nonnegative_validate");
+const FIX_MIGRATION = read("20261209102000_product_inventory_nonnegative");
+const VALIDATE_MIGRATION = read("20261209102100_product_inventory_nonnegative_validate");
 /** Statements of a migration file, comments removed. */
 const statements = (sql: string) => sql.split(/\r?\n/u)
   .filter((line) => !line.trim().startsWith("--"))
@@ -196,8 +196,8 @@ describe("A8-04 Product.inventory CHECK", () => {
     expect(byId.get(a.product.id)).toMatchObject({ inventory: 4 });
     expect(byId.get(b.product.id)).toMatchObject({ inventory: 0 });
     expect(outcome.audits.sort((left, right) => String(left.targetId).localeCompare(String(right.targetId)))).toEqual([
-      { vendorId: a.vendor.id, targetType: "Product", targetId: outcome.ids.negativeA, actorLabel: "migration:20261209100000", before: { inventory: -3, committedReservationUnits: 3, heldReservationUnits: 4 }, after: { inventory: 0 } },
-      { vendorId: b.vendor.id, targetType: "Product", targetId: outcome.ids.negativeB, actorLabel: "migration:20261209100000", before: { inventory: -1, committedReservationUnits: 0, heldReservationUnits: 0 }, after: { inventory: 0 } },
+      { vendorId: a.vendor.id, targetType: "Product", targetId: outcome.ids.negativeA, actorLabel: "migration:20261209102000", before: { inventory: -3, committedReservationUnits: 3, heldReservationUnits: 4 }, after: { inventory: 0 } },
+      { vendorId: b.vendor.id, targetType: "Product", targetId: outcome.ids.negativeB, actorLabel: "migration:20261209102000", before: { inventory: -1, committedReservationUnits: 0, heldReservationUnits: 0 }, after: { inventory: 0 } },
     ].sort((left, right) => left.targetId.localeCompare(right.targetId)));
     expect(outcome.constraint).toEqual({ convalidated: true });
 
