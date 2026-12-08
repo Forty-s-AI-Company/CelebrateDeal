@@ -18,7 +18,7 @@ export function liveReadyVideoWhere(vendorId: string, id?: string): Prisma.Video
       { sourceType: "cloudflare_stream", status: "ready", cloudflareReadyToStream: true },
       {
         sourceType: "cloudflare_live",
-        status: { not: "archived" },
+        status: { notIn: ["archived", "deleting", "deleted"] },
         cloudflareLiveInputUid: { not: null },
         liveInputStatus: "created",
       },
@@ -35,6 +35,8 @@ export function isLiveVideoReady(video: LiveVideoReadiness | null | undefined) {
   }
   if (video.sourceType === "cloudflare_live") {
     return video.status !== "archived"
+      && video.status !== "deleting"
+      && video.status !== "deleted"
       && Boolean(video.cloudflareLiveInputUid)
       && video.liveInputStatus === "created";
   }
@@ -53,7 +55,10 @@ export function isExistingLiveVideoReady(video: LiveVideoReadiness | null | unde
     return (video.status === "ready" || video.status === "archived") && video.cloudflareReadyToStream;
   }
   if (video.sourceType === "cloudflare_live") {
-    return Boolean(video.cloudflareLiveInputUid) && video.liveInputStatus === "created";
+    return video.status !== "deleting"
+      && video.status !== "deleted"
+      && Boolean(video.cloudflareLiveInputUid)
+      && video.liveInputStatus === "created";
   }
   if (video.sourceType === "browser_live") return video.status === "ready";
   return false;

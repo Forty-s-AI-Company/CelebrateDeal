@@ -5,6 +5,7 @@ import {
   createDirectCreatorUpload,
   createLiveInput,
   createResumableCreatorUpload,
+  deleteStreamVideo,
   getStreamVideoStatus,
   updateLiveInputRecordingSecurity,
   updateStreamVideoPlaybackSecurity,
@@ -411,5 +412,39 @@ describe("Cloudflare Stream signed playback settings (F-093)", () => {
       requireSignedURLs: true,
       allowedOrigins: [],
     })).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 404 });
+  });
+  it("deletes a Stream video with DELETE and a timeout, and tolerates an empty success body (A8-09)", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(deleteStreamVideo("uid/1", { timeoutMs: 4_000 })).resolves.toBe("deleted");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.cloudflare.com/client/v4/accounts/test-fixture-account/stream/uid%2F1");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
+    expect(timeout).toHaveBeenCalledWith(4_000);
+  });
+
+  it("treats a Stream 404 as already deleted and surfaces other failures (A8-09)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 404 })));
+    await expect(deleteStreamVideo("uid-1")).resolves.toBe("not_found");
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 500 })));
+    await expect(deleteStreamVideo("uid-1")).rejects.toMatchObject({ code: "provider_rejected", providerStatus: 500 });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: false }), { status: 200 })));
+    await expect(deleteStreamVideo("uid-1")).rejects.toMatchObject({ code: "provider_rejected" });
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("timeout")));
+    await expect(deleteStreamVideo("uid-1")).rejects.toMatchObject({ code: "network" });
+  });
+
+  it("does not call Cloudflare without credentials (A8-09)", async () => {
+    vi.stubEnv("CLOUDFLARE_STREAM_TOKEN", "");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(deleteStreamVideo("uid-1")).rejects.toMatchObject({ code: "configuration" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -4,6 +4,7 @@ import { getDb } from "@/lib/db";
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 import { resolveReadyImageAsset } from "@/lib/image-assets";
 import { isLiveVideoReady } from "@/lib/live-video-readiness";
+import { isVideoInDeletion } from "@/lib/video-deletion-status";
 
 /**
  * Why one video write did not happen, as the video editor reports it:
@@ -108,7 +109,7 @@ export async function saveVideo(vendorId: string, formData: FormData): Promise<V
         liveInputStatus: true,
       },
     });
-    if (!existingVideo) return { ok: false, reason: "not_found" };
+    if (!existingVideo || isVideoInDeletion(existingVideo.status)) return { ok: false, reason: "not_found" };
     if (existingVideo.sourceType !== "url" && !isLiveVideoReady(existingVideo)) {
       return { ok: false, reason: "video_processing" };
     }

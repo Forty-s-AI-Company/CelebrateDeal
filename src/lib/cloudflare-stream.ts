@@ -193,6 +193,37 @@ export async function getStreamVideoStatus(uid: string, options: { timeoutMs?: n
   return parsed.data;
 }
 
+/**
+ * `DELETE /stream/{uid}`：永久刪除 Stream 上的影片檔案（不可復原）。
+ * 成功回覆可能沒有 JSON 內容，所以不走 `cloudflareRequest` 的 `result` 檢查；
+ * 404 代表檔案已不存在，回傳 `not_found` 讓呼叫端視為已刪除。其他失敗一律丟出
+ * `CloudflareStreamError`（逾時與網路錯誤為 `network`），呼叫端可重試。
+ */
+export async function deleteStreamVideo(
+  uid: string,
+  { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: { timeoutMs?: number } = {},
+): Promise<"deleted" | "not_found"> {
+  const { accountId, token } = cloudflareEnv();
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream/${encodeURIComponent(uid)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+  } catch {
+    throw new CloudflareStreamError("network");
+  }
+  if (response.status === 404) return "not_found";
+  if (!response.ok) throw new CloudflareStreamError("provider_rejected", response.status);
+  const json = await response.json().catch(() => null) as { success?: unknown } | null;
+  if (json && json.success === false) throw new CloudflareStreamError("provider_rejected", response.status);
+  return "deleted";
+}
+
 export async function createLiveInput(name: string) {
   const security = getStreamPlaybackSecurity();
   const result = await cloudflareRequest("/stream/live_inputs", {

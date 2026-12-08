@@ -9,6 +9,7 @@ import {
   getStreamVideoStatus,
 } from "@/lib/cloudflare-stream";
 import { getDb } from "@/lib/db";
+import { isUnavailableVideoStatus } from "@/lib/video-deletion-status";
 import { DERIVED_KEY_ROTATIONS, decryptWithRotation, encryptWithRotation, expiryFitsPreRotationIssue } from "@/lib/derived-key-rotation";
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 
@@ -152,7 +153,7 @@ async function requireCloudflareMappingResources({
 
   if (!vendor) throw new CloudflareResourceError("vendor_not_found");
   if (videoId && !video) throw new CloudflareResourceError("video_not_found");
-  if (videoId && rejectArchivedVideo && video?.status === "archived") {
+  if (videoId && rejectArchivedVideo && isUnavailableVideoStatus(video?.status)) {
     throw new CloudflareResourceError("video_archived");
   }
   if (liveId && !live) throw new CloudflareResourceError("live_not_found");
@@ -181,7 +182,7 @@ async function withVideoUploadLock<T>(
     `);
     const video = rows[0];
     if (!video) throw new CloudflareResourceError("video_not_found");
-    if (video.status === "archived") throw new CloudflareResourceError("video_archived");
+    if (isUnavailableVideoStatus(video.status)) throw new CloudflareResourceError("video_archived");
     return operation(transaction);
   }, VIDEO_UPLOAD_TRANSACTION_OPTIONS);
 }
@@ -273,7 +274,7 @@ export async function completeResumableUploadMapping({
   if (ticket.mode === "replace" && !existingVideo) {
     throw new CloudflareResourceError("video_not_found");
   }
-  if (ticket.mode === "replace" && existingVideo?.status === "archived") {
+  if (ticket.mode === "replace" && isUnavailableVideoStatus(existingVideo?.status)) {
     throw new CloudflareResourceError("video_archived");
   }
   if (ticket.mode === "create" && existingVideo && existingVideo.cloudflareStreamUid !== ticket.uid) {
@@ -323,7 +324,7 @@ async function persistStreamVideo({
   const videoUrl = `https://videodelivery.net/${uid}/manifest/video.m3u8`;
   if (existingVideo) {
     const updated = await db.video.updateMany({
-      where: { id: existingVideo.id, vendorId: input.vendorId, status: { not: "archived" } },
+      where: { id: existingVideo.id, vendorId: input.vendorId, status: { notIn: ["archived", "deleting", "deleted"] } },
       data: {
         title: input.title,
         sourceType: "cloudflare_stream",

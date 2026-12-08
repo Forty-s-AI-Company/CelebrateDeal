@@ -8,6 +8,8 @@ import { getDb } from "@/lib/db";
 import { type MessageTemplateActionState } from "@/lib/message-template";
 import { saveMessageTemplate } from "@/lib/message-template-save";
 import { saveVideo, type VideoSaveFailure } from "@/lib/video-save";
+import { permanentlyDeleteVideo } from "@/lib/video-deletion";
+import { isVideoInDeletion } from "@/lib/video-deletion-status";
 
 function text(formData: FormData, key: string, fallback = "") {
   const value = formData.get(key);
@@ -98,7 +100,7 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
     if (!video) return { kind: "missing" as const };
 
     if (action === "archive") {
-      if (video.status === "archived") return { kind: "noop" as const };
+      if (video.status === "archived" || isVideoInDeletion(video.status)) return { kind: "noop" as const };
 
       await tx.videoArchiveState.upsert({
         where: { vendorId_videoId: { vendorId: vendor.id, videoId: video.id } },
@@ -150,6 +152,55 @@ export async function archiveVideoAction(formData: FormData) {
 
 export async function restoreVideoAction(formData: FormData) {
   return mutateVideoArchiveState(formData, "restore");
+}
+
+/**
+ * 永久刪除已封存、沒有任何引用的影片，並一併刪除 Cloudflare Stream 上的檔案。
+ * 只有 owner／admin（requireVendorManagerContext）可以執行；必須輸入影片名稱確認。
+ */
+export async function deleteVideoPermanentlyAction(formData: FormData) {
+  await assertServerActionSecurity(formData);
+  const { auth, vendor } = await requireVendorManagerContext();
+  const id = optionalText(formData, "id");
+  if (!id || id.length > 128) redirect("/videos?error=not_found");
+  const confirmTitle = text(formData, "confirmTitle");
+
+  const db = getDb();
+  const before = await db.video.findFirst({ where: { id, vendorId: vendor.id }, select: { status: true } });
+  const result = await permanentlyDeleteVideo({ db, vendorId: vendor.id, videoId: id, confirmTitle });
+
+  if (!result.ok) {
+    if (result.reason === "provider_failed") {
+      await writeAuditLog({
+        vendorId: vendor.id,
+        ...managerAuditIdentity(auth),
+        action: "video_delete_failed",
+        targetType: "Video",
+        targetId: id,
+        before: auditSnapshot({ status: before?.status ?? null }),
+        after: auditSnapshot({ status: "deleting", providerCode: result.providerCode, providerStatus: result.providerStatus }),
+      });
+    }
+    const code = result.reason === "not_found" ? "not_found"
+      : result.reason === "not_archived" ? "video_delete_not_archived"
+      : result.reason === "title_mismatch" ? "video_delete_title_mismatch"
+      : result.reason === "referenced" ? "video_delete_referenced"
+      : "video_delete_provider_failed";
+    redirect(`/videos?error=${code}`);
+  }
+
+  if (!result.alreadyDeleted) {
+    await writeAuditLog({
+      vendorId: vendor.id,
+      ...managerAuditIdentity(auth),
+      action: "video_deleted",
+      targetType: "Video",
+      targetId: id,
+      before: auditSnapshot({ status: before?.status ?? null }),
+      after: auditSnapshot({ status: "deleted", provider: result.provider }),
+    });
+  }
+  redirect("/videos?notice=video_deleted");
 }
 
 export async function upsertTemplateAction(

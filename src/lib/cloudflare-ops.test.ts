@@ -184,7 +184,7 @@ describe("Cloudflare tenant resource preflight", () => {
     })).resolves.toMatchObject({ video: { id: "video-1" } });
 
     expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "video-1", vendorId: "vendor-1", status: { not: "archived" } },
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
     }));
     expect(mocks.videoCreate).not.toHaveBeenCalled();
   });
@@ -224,7 +224,7 @@ describe("Cloudflare tenant resource preflight", () => {
 
     expect(mocks.getStreamVideoStatus).toHaveBeenCalledWith("resumable-1");
     expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "video-1", vendorId: "vendor-1", status: { not: "archived" } },
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
       data: expect.objectContaining({
         cloudflareStreamUid: "resumable-1",
         status: "processing",
