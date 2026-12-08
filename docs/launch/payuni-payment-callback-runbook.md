@@ -55,6 +55,19 @@
 
 A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。
 
+### 平台退款：PayUni 已退款但本系統沒有記帳（A8-03，`refund_completed_at_provider_not_booked`）
+
+平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示退款沒有建立。極少數情況下，PayUni 接受退款後、本系統記帳前狀態被其他處理改掉（例如同時收到退款通知），記帳會失敗。此時：
+
+- 這筆退款保留維持「處理中」（`RefundRecord` 為 `pending`），同一筆交易在處理完之前不能再退款；交易、訂單與佣金都還沒扣掉這筆退款。
+- 建立一筆待人工對帳事件 `manual:refund-completion:<退款保留 id>`（reason `refund_completed_at_provider_not_booked`，`failure` 寫失敗原因，`matchedTransaction` 是交易 id），並送一次 Sentry error（fingerprint `payuni-refund-completion-failed` + 失敗原因，只有 `provider`、`status`＝失敗原因、`webhookEventId`）。
+
+處理步驟：
+
+1. 從告警的 `webhookEventId` 或「Webhook 對帳中心」的待人工對帳清單開啟事件，按「開啟退款對帳」。
+2. 在退款對帳頁向 PayUni 查詢，確認退款金額後記帳；若記帳仍被拒（例如同一筆退款已由退款通知記過，兩邊重複），先查明原因並找工程協助，**不要再送一次退款**。
+3. 處理完回到事件頁結案：只能選「其他（請在備註說明）」，備註寫下處理方式與 PayUni 退款編號；其他原因會被拒絕（`closeError=reason_not_allowed`）。結案不會改任何金額或退款紀錄。
+
 ### 告警設定（A8-a）
 
 付款通知處理失敗（`operation=processing_failed`）、需要人工對帳（`payment-webhook-manual-reconciliation`）與重試用盡（webhook-retry `exhausted`）都送到 Sentry，同一個供應商＋錯誤碼歸在同一個 issue。**Sentry 的通知規則要設為「每次事件」或「依頻率（例如 1 小時內 N 次）」，不能只設「新 issue」**，否則同一類錯誤第二次以後不會再通知。處理失敗只在事件第一次被處理時告警，PayUni 重送同一筆不再告警；之後靠 webhook-retry job 重試並在用盡時告警，而**正式環境目前沒有重試排程（R-02）**，所以收到處理失敗告警時要人工到 Webhook 對帳中心確認並按「手動重送」。

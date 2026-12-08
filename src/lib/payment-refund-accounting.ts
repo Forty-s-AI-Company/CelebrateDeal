@@ -1,5 +1,6 @@
 import { reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { calculateMerchantAffiliateRefundTargets } from "@/lib/affiliate-tier-policy";
+import { merchantAffiliateCalculationForRefund } from "@/lib/merchant-affiliate-refund-scope";
 import { Prisma, type AffiliateCommission } from "@prisma/client";
 import {
   commissionAmountCents,
@@ -88,8 +89,11 @@ async function applyRefundToAffiliateCommission(
   if (commission.merchantCalculationId) {
     // The immutable plan, not a mutable rate, determines every beneficiary's
     // cumulative refund. The exact canonical refund record is already persisted.
-    const calculation = await db.merchantAffiliateCalculation.findFirst({ where: { id: commission.merchantCalculationId, vendorId: input.vendorId }, include: { checkout: true } });
-    if (!calculation || calculation.checkout.paymentTransactionId !== input.transactionId) throw new Error("退款不符合原始佣金計算。");
+    const calculation = await merchantAffiliateCalculationForRefund(db, {
+      vendorId: input.vendorId,
+      transactionId: input.transactionId,
+      merchantCalculationId: commission.merchantCalculationId,
+    });
     const records = await db.refundRecord.findMany({ where: { vendorId: input.vendorId, paymentTransactionId: input.transactionId, status: "processed" }, select: { id: true, refundAmountCents: true } });
     if (!input.refundRecordId || !records.some(record => record.id === input.refundRecordId && record.refundAmountCents === input.refundAmountCents)) throw new Error("退款缺少精確已處理記錄。");
     const beneficiaries = await db.affiliateCommission.findMany({ where: { vendorId: input.vendorId, merchantCalculationId: calculation.id }, orderBy: { merchantLevel: "asc" } });

@@ -1853,6 +1853,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
   if (providerTransaction?.providerName === "payuni") {
     const result = await executePayUniRefund({
       db,
+      vendorId: providerTransaction.vendorId, // A8-03: server record's vendor binds every refund read/write
       transactionId: id,
       refundAmountCents,
       gatewayFeeRefundCents,

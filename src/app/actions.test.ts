@@ -97,6 +97,7 @@ const mocks = vi.hoisted(() => ({
   payoutBatchUpdate: vi.fn(),
   redirect: vi.fn(),
   refundRecordAggregate: vi.fn(),
+  assertPayUniRefundBookable: vi.fn(),
   refundRecordCount: vi.fn(),
   refundRecordCreate: vi.fn(),
   refundRecordUpdate: vi.fn(),
@@ -439,6 +440,12 @@ vi.mock("@/lib/payment-providers", () => ({ getPaymentProvider: mocks.getPayment
 vi.mock("@/lib/commerce-orders", () => ({
   reconcileCommerceOrderRefundForPayment: mocks.reconcileCommerceOrderRefundForPayment,
 }));
+// A8-03: the PayUni refund rules run against PostgreSQL in
+// src/lib/payuni-refund-precheck.db.test.ts; these action tests drive their outcome.
+vi.mock("@/lib/payuni-refund-eligibility", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/payuni-refund-eligibility")>()),
+  assertPayUniRefundBookable: mocks.assertPayUniRefundBookable,
+}));
 
 import { createPayoutBatchAction, generateSettlementAction, lockSettlementAction, markPayoutBatchExportedAction, refundPaymentTransactionAction, updateSettlementAdjustmentAction, approveSettlementAdjustmentAction, rejectSettlementAdjustmentAction, recordAffiliatePayoutOutcomeAction, updatePayoutItemStatusAction, upsertLiveAction } from "./actions";
 import { upsertAffiliateAction } from "@/app/actions/affiliate-actions";
@@ -458,6 +465,7 @@ import { AffiliatePayoutMutationConflict } from "@/lib/affiliate-payout-accounti
 import { AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { SettlementAdjustmentError } from "@/lib/settlement-adjustment";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction } from "@/lib/payment-post-refund";
+import { PayUniRefundIneligibleError } from "@/lib/payuni-refund-eligibility";
 import { initialMessageTemplateActionState } from "@/lib/message-template";
 import type { InteractionRoleActionState } from "@/lib/interaction-role-action-state";
 
@@ -758,6 +766,11 @@ beforeEach(() => {
     _sum: { gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 },
   });
   mocks.refundRecordCount.mockResolvedValue(0);
+  mocks.assertPayUniRefundBookable.mockImplementation(async (tx: { paymentTransaction: { findUnique: (args: unknown) => Promise<unknown> } }, input: { transactionId: string }) => {
+    const found = await tx.paymentTransaction.findUnique({ where: { id: input.transactionId } });
+    if (!found) throw new PayUniRefundIneligibleError("transaction_not_found");
+    return found;
+  });
   mocks.refundRecordCreate.mockResolvedValue({ id: "refund-1" });
   mocks.refundRecordUpdate.mockResolvedValue({ id: "refund-1", status: "processed" });
   mocks.vendorFindUnique.mockResolvedValue({ id: "vendor-1", slug: "vendor", betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"] });
@@ -5769,7 +5782,7 @@ describe("refundPaymentTransactionAction", () => {
       .map(([args]) => args as { where: { providerEventId: string }; data: { status?: string; providerEventId?: string } })
       .find((args) => args.data.status === "processed");
     expect(completion).toEqual({
-      where: { id: "refund-1", status: "pending", providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/) },
+      where: { id: "refund-1", vendorId: transaction.vendorId, status: "pending", providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/) },
       data: { status: "processed", providerEventId: completion?.where.providerEventId, monthKey: "2026-10", processedAt: expect.any(Date) },
     });
   });
@@ -5795,10 +5808,20 @@ describe("refundPaymentTransactionAction", () => {
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
       where: {
         id: "refund-1",
+        vendorId: transaction.vendorId,
         status: "pending",
         providerEventId: expect.stringMatching(/^request:[a-f0-9]{32}$/),
       },
       data: { status: "processed", providerEventId: "refund-456", monthKey: "2026-10", processedAt: expect.any(Date) },
+    });
+    // A8-03: the same rules before the provider call and at completion, bound to the payment's vendor.
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenCalledTimes(2);
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenNthCalledWith(1, expect.any(Object), {
+      vendorId: transaction.vendorId, transactionId: transaction.id, refundAmountCents: 4_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+    });
+    expect(mocks.assertPayUniRefundBookable).toHaveBeenNthCalledWith(2, expect.any(Object), {
+      vendorId: transaction.vendorId, transactionId: transaction.id, refundAmountCents: 4_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      ownReservationId: "refund-1",
     });
     // F-062: the provider event id is first checked against this payment's other refunds, vendor-bound.
     expect(mocks.refundRecordCount).toHaveBeenCalledWith({
@@ -5807,7 +5830,7 @@ describe("refundPaymentTransactionAction", () => {
     // F-039: the month is resolved from the completion time inside the completion transaction.
     expect(mocks.refundSettlementMonthKey).toHaveBeenCalledWith(expect.any(Object), transaction.vendorId, expect.any(Date));
     expect(mocks.paymentTransactionUpdate).toHaveBeenCalledWith({
-      where: { id: transaction.id },
+      where: { id: transaction.id, vendorId: transaction.vendorId },
       data: expect.objectContaining({ status: "refunded", refundedAmountCents: 10_000 }),
     });
   });
@@ -7630,14 +7653,12 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
 
 describe("FIN-07 refund reconciliation closure", () => {
   it("does not call PayUni again while a pending refund reservation exists", async () => {
-    mocks.refundRecordAggregate.mockReset();
     const payUniTransaction = { ...transaction, providerName: "payuni", providerTradeNo: "trade-123" };
     const providerRefund = vi.fn();
     mocks.findUnique.mockResolvedValue(payUniTransaction);
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
-    mocks.refundRecordAggregate
-      .mockResolvedValueOnce({ _sum: { refundAmountCents: 0, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 } })
-      .mockResolvedValueOnce({ _count: { _all: 1 } });
+    // The pending-reservation rule itself is proven on PostgreSQL (payuni-refund-precheck.db.test.ts).
+    mocks.assertPayUniRefundBookable.mockRejectedValueOnce(new PayUniRefundIneligibleError("refund_in_progress"));
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
       "redirect:/admin/billing/dashboard?error=refund",

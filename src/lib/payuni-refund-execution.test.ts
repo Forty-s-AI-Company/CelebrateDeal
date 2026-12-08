@@ -25,6 +25,7 @@ describe("PayUni refund amount boundary", () => {
 
     const result = await executePayUniRefund({
       db: { $transaction: transaction } as never,
+      vendorId: "synthetic-vendor",
       transactionId: "synthetic-transaction",
       refundAmountCents: 100,
       gatewayFeeRefundCents: 0,

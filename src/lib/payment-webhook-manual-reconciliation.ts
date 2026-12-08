@@ -351,3 +351,21 @@ export function manualReconciliationHold(metadata: unknown) {
   const hold = metadataObject(metadata)[PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY];
   return hold && typeof hold === "object" && !Array.isArray(hold) ? hold as Record<string, unknown> : null;
 }
+
+/**
+ * A8-03: PayUni accepted a platform refund but this system could not book it
+ * (payuni-refund-completion-failure.ts). One event per refund reservation,
+ * keyed by the server's RefundRecord id, never by a provider string. The
+ * pending reservation stays until the PayUni refund reconciliation books it
+ * or finance releases it; finance then closes this event.
+ */
+export const REFUND_COMPLETION_RECONCILIATION_REASON = "refund_completed_at_provider_not_booked";
+export const REFUND_COMPLETION_RECONCILIATION_EVENT_PREFIX = `${MANUAL_RECONCILIATION_EVENT_PREFIX}refund-completion:`;
+
+export function refundCompletionReconciliationEventId(refundRecordId: string) {
+  return `${REFUND_COMPLETION_RECONCILIATION_EVENT_PREFIX}${refundRecordId}`;
+}
+
+export function isRefundCompletionReconciliationEventId(eventId: string) {
+  return eventId.startsWith(REFUND_COMPLETION_RECONCILIATION_EVENT_PREFIX);
+}

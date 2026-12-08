@@ -13,11 +13,13 @@ import { refundSearchHref } from "@/lib/admin-refund-search";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { MANUAL_RECONCILIATION_RESOLVED_STATUS, MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
 import {
+  allowedManualReconciliationCloseReasons,
   isOversoldReconciliationEvent,
+  isRefundCompletionReconciliationEvent,
   MANUAL_RECONCILIATION_CLOSE_NOTE_MAX_LENGTH,
   MANUAL_RECONCILIATION_CLOSE_REASONS,
-  OVERSOLD_CLOSE_REASONS,
   reconciliationMatchedTransactionId,
+  type ManualReconciliationCloseReason,
 } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
@@ -54,6 +56,7 @@ const CLOSE_ERROR_MESSAGES = {
   note_required: "選擇「其他」時請在備註說明原因。",
   confirm: "請勾選確認後再結案。",
   reason_not_allowed: "這筆是「付款後商品已售完」的退款工作，款項已確認收到，只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」。",
+  reason_not_allowed_refund_completion: "這筆是「金流已退款、本系統沒有記帳」的對帳工作，錢已經退出去了，只能選「其他（請在備註說明）」並寫下處理方式。",
   conflict: "結案時剛好有其他處理（例如金流重送同一筆通知）在更新同一筆資料，這次沒有任何變更。請重新整理頁面確認狀態後再試一次。",
 } as const;
 
@@ -74,11 +77,11 @@ function lookupMessage<T extends Record<string, string>>(messages: T, value: unk
   return typeof value === "string" && Object.hasOwn(messages, value) ? messages[value as keyof T] : null;
 }
 
-function ManualReconciliationCloseCard({ eventId, oversold }: { eventId: string; oversold: boolean }) {
-  // A7: an oversold payment was verified as collected; only the reasons that fit it are offered
+function ManualReconciliationCloseCard({ eventId, allowedReasons }: { eventId: string; allowedReasons: readonly ManualReconciliationCloseReason[] }) {
+  // A7 / A8-03: only the reasons that fit this kind of event are offered
   // (the close action enforces the same list).
   const reasons = Object.entries(MANUAL_RECONCILIATION_CLOSE_REASONS)
-    .filter(([value]) => !oversold || (OVERSOLD_CLOSE_REASONS as readonly string[]).includes(value));
+    .filter(([value]) => allowedReasons.includes(value as ManualReconciliationCloseReason));
   return (
     <Card className="mb-6 border-red-200 bg-red-50">
       <h2 className="font-semibold text-red-900">待人工對帳：結案</h2>
@@ -202,6 +205,47 @@ function OversoldRefundCard({ eventId, open, payment, defaults }: {
   );
 }
 
+/**
+ * A8-03: PayUni accepted a platform refund that this system could not book.
+ * The payment is read from server records bound to the event's vendor.
+ */
+function RefundCompletionCard({ open, payment }: { open: boolean; payment: { id: string; orderNumber: string | null } | null }) {
+  return (
+    <Card className="mb-6 border-red-200 bg-red-50">
+      <h2 className="font-semibold text-red-950">{open ? "金流已退款，本系統尚未記帳" : "金流已退款、本系統未記帳（已結案）"}</h2>
+      <p className="mt-1 text-sm leading-6 text-red-900">
+        平台退款送出後，PayUni 已接受退款，但本系統記帳時檢查沒有通過（例如同時有其他退款或訂單狀態已改變），所以交易、訂單與佣金都還沒有扣掉這筆退款。
+        這筆退款保留在「處理中的退款」，同一筆交易在處理完之前不能再退款。請到退款對帳頁向 PayUni 查詢後記帳；處理完再回到這裡，以「其他」並在備註寫下處理方式結案。
+      </p>
+      {payment ? (
+        <div className="mt-3 flex flex-wrap gap-4 text-sm">
+          <span className="text-red-900">訂單編號：<span className="font-semibold text-slate-950 [overflow-wrap:anywhere]">{payment.orderNumber ?? "-"}</span></span>
+          <Link href={`/admin/billing/refund-reconciliation/${encodeURIComponent(payment.id)}`} className="inline-flex min-h-11 items-center font-semibold text-primary hover:underline">開啟退款對帳 →</Link>
+        </div>
+      ) : (
+        <p className="mt-3 text-sm text-red-900">找不到這筆事件對應的交易，請從退款搜尋頁以訂單編號查詢。</p>
+      )}
+    </Card>
+  );
+}
+
+/** A8-03: the unbooked refund's payment, bound to the event's own vendor (no vendor, no payment). */
+async function loadRefundCompletionPayment(event: { vendorId: string | null; payload: Parameters<typeof reconciliationMatchedTransactionId>[0] }) {
+  const transactionId = reconciliationMatchedTransactionId(event.payload);
+  if (!transactionId || !event.vendorId) return null;
+  return getDb().paymentTransaction.findFirst({
+    where: { id: transactionId, vendorId: event.vendorId },
+    select: { id: true, orderNumber: true },
+  });
+}
+
+function closeErrorMessage(closeError: string | undefined, refundCompletion: boolean) {
+  return lookupMessage(
+    CLOSE_ERROR_MESSAGES,
+    refundCompletion && closeError === "reason_not_allowed" ? "reason_not_allowed_refund_completion" : closeError,
+  );
+}
+
 function JsonBlock({ value }: { value: unknown }) {
   return (
     <pre className="max-h-[520px] overflow-auto rounded-lg bg-slate-950 p-4 text-xs leading-6 text-slate-100">
@@ -275,7 +319,6 @@ export default async function AdminBillingWebhookDetailPage({
   const { id } = await params;
   const query = await searchParams;
   const closeResult = closeResultMessage(query);
-  const closeError = lookupMessage(CLOSE_ERROR_MESSAGES, query?.closeError);
   const event = await getDb().webhookEvent.findUnique({
     where: { id },
     include: { vendor: true },
@@ -291,6 +334,9 @@ export default async function AdminBillingWebhookDetailPage({
 
   const payload = event.payload as { raw?: unknown; normalized?: unknown; diagnostics?: unknown };
   const oversold = isOversoldReconciliationEvent(event);
+  const refundCompletion = isRefundCompletionReconciliationEvent(event);
+  const closeError = closeErrorMessage(query?.closeError, refundCompletion);
+  const refundCompletionPayment = refundCompletion ? await loadRefundCompletionPayment(event) : null;
   // A7: the payment named by the event, bound to the event's own vendor (no vendor, no payment).
   const matchedTransactionId = oversold ? reconciliationMatchedTransactionId(event.payload) : null;
   const oversoldPayment = matchedTransactionId && event.vendorId
@@ -371,7 +417,9 @@ export default async function AdminBillingWebhookDetailPage({
 
       {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} /> : null}
 
-      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} oversold={oversold} /> : null}
+      {refundCompletion ? <RefundCompletionCard open={event.status === MANUAL_RECONCILIATION_STATUS} payment={refundCompletionPayment} /> : null}
+
+      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} /> : null}
 
       {event.status === "failed" ? (
         <Card className="mb-6 border-orange-200 bg-orange-50">

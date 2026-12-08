@@ -4,12 +4,14 @@ import { getDb } from "@/lib/db";
 import {
   closeManualReconciliationEvents,
   isOversoldReconciliationEventId,
+  isRefundCompletionReconciliationEventId,
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
   MANUAL_RECONCILIATION_STATUS,
   manualReconciliationCloseResolution,
   manualReconciliationHold,
   OVERSOLD_RECONCILIATION_REASON,
   PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY,
+  REFUND_COMPLETION_RECONCILIATION_REASON,
   withoutManualReconciliationHold,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
@@ -82,6 +84,28 @@ export function isOversoldReconciliationEvent(event: { eventId: string; payload:
     || isOversoldReconciliationEventId(event.eventId);
 }
 
+/**
+ * A8-03: PayUni accepted a platform refund that this system could not book.
+ * The money has already left, so "nothing collected", "duplicate or test" and
+ * "refunded in the PayUni back office" all misdescribe it. Finance books the
+ * refund through the PayUni refund reconciliation and closes the event with
+ * an explained other reason.
+ */
+export const REFUND_COMPLETION_CLOSE_REASONS: readonly ManualReconciliationCloseReason[] = ["other"];
+
+/** Whether an event is an unbooked PayUni refund (by its reason or its server-made id). */
+export function isRefundCompletionReconciliationEvent(event: { eventId: string; payload: Prisma.JsonValue }) {
+  return jsonObject(jsonObject(event.payload).reconciliation).reason === REFUND_COMPLETION_RECONCILIATION_REASON
+    || isRefundCompletionReconciliationEventId(event.eventId);
+}
+
+/** The close reasons offered for an event; the close action enforces the same list. */
+export function allowedManualReconciliationCloseReasons(event: { eventId: string; payload: Prisma.JsonValue }): readonly ManualReconciliationCloseReason[] {
+  if (isRefundCompletionReconciliationEvent(event)) return REFUND_COMPLETION_CLOSE_REASONS;
+  if (isOversoldReconciliationEvent(event)) return OVERSOLD_CLOSE_REASONS;
+  return Object.keys(MANUAL_RECONCILIATION_CLOSE_REASONS) as ManualReconciliationCloseReason[];
+}
+
 export class ManualReconciliationCloseConflictError extends Error {
   constructor() {
     super("Manual reconciliation event changed while closing.");
@@ -147,7 +171,7 @@ export async function closeManualReconciliationEvent(input: {
     // Idempotent: a second close reports the earlier result and writes nothing.
     if (event.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) return { status: "already_closed" };
     if (event.status !== MANUAL_RECONCILIATION_STATUS) return { status: "not_pending" };
-    if (isOversoldReconciliationEvent(event) && !OVERSOLD_CLOSE_REASONS.includes(input.reason)) {
+    if (!allowedManualReconciliationCloseReasons(event).includes(input.reason)) {
       return { status: "reason_not_allowed" };
     }
 

@@ -322,3 +322,55 @@ describe("/admin/billing/webhooks/[id] oversold refund work item (A7 PR ③)", (
     expect(html).toContain('value="provider_not_collected"');
   });
 });
+
+describe("/admin/billing/webhooks/[id] PayUni refund not booked (A8-03)", () => {
+  const completionEvent = {
+    ...event,
+    id: "webhook-refund-completion",
+    vendorId: "vendor-a",
+    eventId: "manual:refund-completion:refund-1",
+    status: "needs_manual_reconciliation",
+    errorMessage: "Manual reconciliation required: refund_completed_at_provider_not_booked (transaction_not_refundable)",
+    payload: { reconciliation: { reason: "refund_completed_at_provider_not_booked", failure: "transaction_not_refundable", matchedTransaction: "payment-1", refundRecordId: "refund-1", refundAmountCents: 4000 } },
+  };
+
+  async function render(query: Record<string, string> = {}) {
+    return renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: completionEvent.id }),
+      searchParams: Promise.resolve(query),
+    }));
+  }
+
+  beforeEach(() => {
+    mocks.findUnique.mockResolvedValue(completionEvent);
+    mocks.paymentFindFirst.mockResolvedValue({ id: "payment-1", orderNumber: "CD-REFUND-1" });
+  });
+
+  it("explains the unbooked refund, links the refund reconciliation of the vendor-bound payment and offers only an explained close", async () => {
+    const html = await render();
+    expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith({
+      where: { id: "payment-1", vendorId: "vendor-a" },
+      select: { id: true, orderNumber: true },
+    });
+    expect(html).toContain("金流已退款，本系統尚未記帳");
+    expect(html).toContain("CD-REFUND-1");
+    expect(html).toContain('href="/admin/billing/refund-reconciliation/payment-1"');
+    expect(html).not.toContain("付款後商品已售完");
+    expect(html).toContain('value="other"');
+    expect(html).not.toContain('value="refunded_at_provider"');
+    expect(html).not.toContain('value="provider_not_collected"');
+    expect(html).not.toContain('value="duplicate_or_test"');
+    expect(await render({ closeError: "reason_not_allowed" })).toContain("只能選「其他（請在備註說明）」");
+  });
+
+  it("never reads a payment without a vendor, and keeps the card after close without the close form", async () => {
+    mocks.findUnique.mockResolvedValue({ ...completionEvent, vendorId: null });
+    expect(await render()).toContain("找不到這筆事件對應的交易");
+    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
+
+    mocks.findUnique.mockResolvedValue({ ...completionEvent, status: "manual_reconciliation_resolved" });
+    const closed = await render();
+    expect(closed).toContain("金流已退款、本系統未記帳（已結案）");
+    expect(closed).not.toContain("待人工對帳：結案");
+  });
+});

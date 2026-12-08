@@ -92,6 +92,7 @@ export async function executeNextWp4PayUniSandboxRefund(
     }
     const result = await executePayUniRefund({
       db: db as PrismaClient,
+      vendorId: candidate.vendorId,
       transactionId: candidate.id,
       refundAmountCents: fixed.refundAmountCents,
       gatewayFeeRefundCents: fixed.gatewayFeeRefundCents,

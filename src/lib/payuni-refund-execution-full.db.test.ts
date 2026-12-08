@@ -193,6 +193,7 @@ describe("PayUni repeated provider ID with real order accounting", () => {
 
     const base = {
       db,
+      vendorId,
       transactionId: payment.id,
       gatewayFeeRefundCents: 0,
       platformFeeRefundCents: 0,
