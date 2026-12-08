@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 
 export type LiveVideoReadiness = {
   sourceType: string;
@@ -62,4 +62,27 @@ export function isExistingLiveVideoReady(video: LiveVideoReadiness | null | unde
   }
   if (video.sourceType === "browser_live") return video.status === "ready";
   return false;
+}
+
+/**
+ * A8-09：在「寫入綁定」的同一個交易內，對要綁定的影片列取 `FOR SHARE` 並重新確認狀態。
+ * 永久刪除交易取的是 `FOR UPDATE`，兩者互斥：綁定先拿到鎖，刪除就看得到新引用；
+ * 刪除先 commit，這裡會讀到 `deleting`／`deleted` 而回傳 false，呼叫端必須放棄寫入。
+ * 空值與重複的 id 會被忽略；每個 id 都綁 vendorId。
+ */
+export async function lockVideosForBinding(
+  tx: Pick<Prisma.TransactionClient, "$queryRaw">,
+  vendorId: string,
+  videoIds: ReadonlyArray<string | null | undefined>,
+): Promise<boolean> {
+  const ids = [...new Set(videoIds.filter((id): id is string => typeof id === "string" && id.length > 0))];
+  if (ids.length === 0) return true;
+  const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT "id" FROM "Video"
+    WHERE "vendorId" = ${vendorId}
+      AND "id" IN (${Prisma.join(ids)})
+      AND "status" NOT IN ('deleting', 'deleted')
+    FOR SHARE
+  `);
+  return rows.length === ids.length;
 }

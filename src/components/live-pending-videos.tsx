@@ -93,7 +93,7 @@ function usePendingVideoPoll(videoId: string, enabled: boolean, onReady: () => v
         if (controller.signal.aborted) return;
         if (isVideoProviderReady(snapshot)) return finish("ready");
         if (isVideoProviderError(snapshot)) return finish("failed");
-        if (snapshot.status === "archived") return finish("archived");
+        if (snapshot.status === "archived" || snapshot.status === "deleting" || snapshot.status === "deleted") return finish("archived");
       } catch (reason) {
         if (controller.signal.aborted) return;
         if (reason instanceof VideoProviderStatusError && reason.httpStatus === 404) return finish("missing");

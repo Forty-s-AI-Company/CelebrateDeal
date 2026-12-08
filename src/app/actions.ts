@@ -82,7 +82,7 @@ import {
   requiresLivePublishReadiness,
 } from "@/lib/live-publish-readiness";
 import { resolveReadyImageAsset } from "@/lib/image-assets";
-import { liveReadyVideoWhere } from "@/lib/live-video-readiness";
+import { liveReadyVideoWhere, lockVideosForBinding } from "@/lib/live-video-readiness";
 import { isRefusedSelfReportedWaitingUrl, liveWaitingVideoWhere } from "@/lib/live-waiting-video";
 import { parseZonedDateTimeLocal } from "@/lib/zoned-date-time";
 import { canMarkPayoutBatchExported, canTransitionPayoutItem, derivePayoutBatchStatus, PayoutItemTargetStatus } from "@/lib/payout-state";
@@ -363,7 +363,7 @@ async function commitLiveDraft(input: {
         },
         data: { revision: { increment: 1 } },
       });
-      if (claimedDraft.count !== 1) return null;
+      if (claimedDraft.count !== 1 || !await lockVideosForBinding(tx, input.vendorId, [input.data.videoId, input.data.waitingVideoId])) return null;
       const expectedBinding = input.expectedLegacyBinding;
       if (!expectedBinding) throw new LiveLegacyBindingConflict();
       const bindingClaim = await tx.live.updateMany({
@@ -466,7 +466,7 @@ async function commitLiveDraft(input: {
       },
       data: { consumedAt: transitionAt },
     });
-    if (claimedDraft.count !== 1) return null;
+    if (claimedDraft.count !== 1 || !await lockVideosForBinding(tx, input.vendorId, [input.data.videoId, input.data.waitingVideoId])) return null;
     const live = await tx.live.create({
       data: {
         ...input.data,

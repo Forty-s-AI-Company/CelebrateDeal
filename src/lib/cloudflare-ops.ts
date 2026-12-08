@@ -373,8 +373,9 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
     ? encryptSensitiveValue(liveInput.rtmps.streamKey, CLOUDFLARE_STREAM_KEY_PURPOSE)
     : null;
   const video = existingVideo
-    ? await db.video.update({
-        where: { id: existingVideo.id, vendorId: input.vendorId },
+    ? await db.video.updateMany({
+        // A8-09: createLiveInput 之後才寫入，期間影片可能已被封存並進入永久刪除流程。
+        where: { id: existingVideo.id, vendorId: input.vendorId, status: { notIn: ["archived", "deleting", "deleted"] } },
         data: {
           title: input.name,
           sourceType: "cloudflare_live",
@@ -389,6 +390,11 @@ export async function createLiveInputMapping(input: z.infer<typeof LiveInputRequ
           liveStreamKey: encryptedStreamKey,
           liveInputStatus: "created",
         },
+      }).then(async (updated) => {
+        if (updated.count !== 1) throw new CloudflareResourceError("video_archived");
+        const row = await db.video.findFirst({ where: { id: existingVideo.id, vendorId: input.vendorId } });
+        if (!row) throw new CloudflareResourceError("video_not_found");
+        return row;
       })
     : await db.video.create({
         data: {

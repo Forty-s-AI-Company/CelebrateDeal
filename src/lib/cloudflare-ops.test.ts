@@ -159,6 +159,19 @@ describe("Cloudflare tenant resource preflight", () => {
     expect(mocks.createDirectCreatorUpload).not.toHaveBeenCalled();
   });
 
+  it("does not turn a video into a live input when it was archived or deleted during the Cloudflare call (A8-09)", async () => {
+    mocks.videoFindFirst.mockResolvedValue({ id: "video-1", status: "ready" });
+    mocks.videoUpdateMany.mockResolvedValue({ count: 0 });
+
+    await expect(createLiveInputMapping({ vendorId: "vendor-1", videoId: "video-1", name: "Test live" }))
+      .rejects.toMatchObject({ code: "video_archived" });
+
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["archived", "deleting", "deleted"] } },
+    }));
+    expect(mocks.videoUpdate).not.toHaveBeenCalled();
+  });
+
   it("does not create an external live input when the requested live belongs to another tenant", async () => {
     await expect(createLiveInputMapping({
       vendorId: "vendor-1",

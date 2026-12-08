@@ -64,6 +64,7 @@ export function cloudflareStreamConfigured(env: Readonly<Record<string, string |
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const STREAM_VIDEO_UID_PATTERN = /^[a-f0-9]{32}$/i;
 
 function cloudflareEnv() {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -204,6 +205,8 @@ export async function deleteStreamVideo(
   { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<"deleted" | "not_found"> {
   const { accountId, token } = cloudflareEnv();
+  // 真正的 Stream uid 是 32 位十六進位；其他格式不可能對應到檔案，不必送出請求。
+  if (!STREAM_VIDEO_UID_PATTERN.test(uid)) return "not_found";
   let response: Response;
   try {
     response = await fetch(
@@ -217,7 +220,16 @@ export async function deleteStreamVideo(
   } catch {
     throw new CloudflareStreamError("network");
   }
-  if (response.status === 404) return "not_found";
+  if (response.status === 404) {
+    // 帳號 ID 或路徑錯誤也會回 404；回應若帶有「不是影片不存在」的錯誤，不能當成已刪除。
+    const body = await response.json().catch(() => null) as { errors?: Array<{ code?: unknown; message?: unknown }> } | null;
+    const errors = Array.isArray(body?.errors) ? body.errors : [];
+    const videoMissing = errors.length === 0 || errors.some((error) => (
+      error.code === 10003 || (typeof error.message === "string" && /not\s*found|does not exist/i.test(error.message))
+    ));
+    if (videoMissing) return "not_found";
+    throw new CloudflareStreamError("provider_rejected", 404);
+  }
   if (!response.ok) throw new CloudflareStreamError("provider_rejected", response.status);
   const json = await response.json().catch(() => null) as { success?: unknown } | null;
   if (json && json.success === false) throw new CloudflareStreamError("provider_rejected", response.status);

@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => {
     video: {
       findFirst: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     videoArchiveState: {
       upsert: vi.fn(),
@@ -82,6 +83,7 @@ beforeEach(() => {
     liveInputStatus: null,
   });
   mocks.tx.video.update.mockResolvedValue({ id: "video-1" });
+  mocks.tx.video.updateMany.mockResolvedValue({ count: 1 });
   mocks.tx.videoArchiveState.upsert.mockResolvedValue({ id: "archive-1" });
   mocks.tx.videoArchiveState.findUnique.mockResolvedValue({ previousStatus: "ready" });
 });
@@ -125,10 +127,26 @@ describe("video archive/restore server actions", () => {
       where: { vendorId_videoId: { vendorId: "vendor-1", videoId: "video-1" } },
       select: { previousStatus: true },
     });
-    expect(mocks.tx.video.update).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.tx.video.updateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: "archived" },
       data: { status: "ready" },
     });
+  });
+
+  it("does not restore or audit when the video left the archived state before the write (A8-09)", async () => {
+    mocks.tx.video.findFirst.mockResolvedValue({
+      id: "video-1",
+      status: "archived",
+      sourceType: "cloudflare_stream",
+      cloudflareReadyToStream: true,
+      cloudflareLiveInputUid: null,
+      liveInputStatus: null,
+    });
+    mocks.tx.video.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    await expect(restoreVideoAction(formData())).rejects.toThrow("redirect:/videos");
+
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
   it("does not mutate a cross-tenant video", async () => {

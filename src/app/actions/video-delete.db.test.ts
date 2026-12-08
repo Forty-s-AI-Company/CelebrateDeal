@@ -29,7 +29,7 @@ vi.mock("@/lib/cloudflare-stream", async (importOriginal) => ({
 }));
 
 import { CloudflareStreamError } from "@/lib/cloudflare-stream";
-import { deleteVideoPermanentlyAction } from "./webinar-resource-actions";
+import { deleteVideoPermanentlyAction, restoreVideoAction } from "./webinar-resource-actions";
 
 const db = new PrismaClient();
 const vendors: string[] = [];
@@ -135,5 +135,42 @@ describe("deleteVideoPermanentlyAction", () => {
 
     await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_deleted");
     expect(await statusOf(target.id)).toBe("deleted");
+  });
+
+  it("a restore that read the video as archived cannot undo a deletion that committed first", async () => {
+    const target = await archivedVideo(vendorA);
+    await db.videoArchiveState.create({ data: { vendorId: vendorA, videoId: target.id, previousStatus: "ready" } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    const holder = db.$transaction(async (tx) => {
+      await tx.video.update({ where: { id: target.id }, data: { status: "deleting" } });
+      entered();
+      await gate;
+    }, { timeout: 20_000 });
+    await ready;
+    const restore = restoreVideoAction(form(target.id, ""));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    release();
+    await holder;
+    await expect(restore).rejects.toThrow("redirect:/videos");
+
+    expect(await statusOf(target.id)).toBe("deleting");
+    expect(await db.auditLog.count({ where: { targetId: target.id, action: "video_restored" } })).toBe(0);
+  });
+
+  it("does not audit a second deleted record when the video is already deleted", async () => {
+    const target = await archivedVideo(vendorA);
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("video_deleted");
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_deleted_record_only");
+    expect(await db.auditLog.count({ where: { targetId: target.id, action: "video_deleted" } })).toBe(1);
+  });
+
+  it("says the platform record only was removed when no Stream file was involved", async () => {
+    const target = await archivedVideo(vendorA, "外部網址影片");
+    await db.video.update({ where: { id: target.id }, data: { sourceType: "url", cloudflareStreamUid: null } });
+    await expect(deleteVideoPermanentlyAction(form(target.id, target.title))).rejects.toThrow("redirect:/videos?notice=video_deleted_record_only");
+    expect(stream.delete).not.toHaveBeenCalled();
   });
 });

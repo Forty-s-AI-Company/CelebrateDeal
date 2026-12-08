@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   const db = {
     $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
     salesProject: { findFirst: vi.fn(), count: vi.fn() },
     registrationForm: { create: vi.fn(), updateMany: vi.fn() },
     imageAsset: { findFirst: vi.fn() },
@@ -42,6 +43,43 @@ beforeEach(() => {
   mocks.db.registrationForm.updateMany.mockResolvedValue({ count: 1 });
   mocks.db.imageAsset.findFirst.mockResolvedValue(null);
   mocks.db.video.findFirst.mockResolvedValue(null);
+  mocks.db.$queryRaw.mockResolvedValue([{ id: "video-1" }]);
+});
+
+describe("saveRegistrationForm promo video (A8-09)", () => {
+  const writes = [
+    ["create (unbound)", { }, async () => { mocks.db.salesProject.count.mockResolvedValue(0); }],
+    ["create (project)", { projectId: "project-1" }, async () => { mocks.db.salesProject.findFirst.mockResolvedValue({ id: "project-1" }); }],
+    ["update", { id: "form-1", expectedUpdatedAt: "2026-08-10T01:02:03.000Z" }, async () => undefined],
+  ] as const;
+
+  it.each(writes)("locks the promo video row before the %s write", async (_label, fields, arrange) => {
+    await arrange();
+    mocks.db.video.findFirst.mockResolvedValue({ id: "video-1" });
+    await expect(saveRegistrationForm("vendor-1", formData({ ...fields, promoVideoId: "video-1" }))).resolves.toMatchObject({ ok: true });
+    expect(mocks.db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(mocks.db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      Math.min(...[mocks.db.registrationForm.create, mocks.db.registrationForm.updateMany].flatMap((fn) => fn.mock.invocationCallOrder)),
+    );
+  });
+
+  it.each(writes)("refuses the %s write when the promo video entered deletion after validation", async (_label, fields, arrange) => {
+    await arrange();
+    mocks.db.video.findFirst.mockResolvedValue({ id: "video-1" });
+    mocks.db.$queryRaw.mockResolvedValue([]);
+    const result = await saveRegistrationForm("vendor-1", formData({ ...fields, promoVideoId: "video-1" }));
+    expect(result).toMatchObject({ ok: false, state: { fieldErrors: { promoVideoId: "宣傳影片不存在、尚未就緒或不屬於目前商家。" } } });
+    expect(mocks.db.registrationForm.create).not.toHaveBeenCalled();
+    expect(mocks.db.registrationForm.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("only accepts a ready promo video of the same vendor", async () => {
+    mocks.db.video.findFirst.mockResolvedValue(null);
+    const result = await saveRegistrationForm("vendor-1", formData({ projectId: "project-1", promoVideoId: "video-deleting" }));
+    expect(mocks.db.video.findFirst).toHaveBeenCalledWith({ where: { id: "video-deleting", vendorId: "vendor-1", status: "ready" }, select: { id: true } });
+    expect(result).toMatchObject({ ok: false, state: { fieldErrors: { promoVideoId: expect.any(String) } } });
+    expect(mocks.db.registrationForm.create).not.toHaveBeenCalled();
+  });
 });
 
 describe("saveRegistrationForm", () => {

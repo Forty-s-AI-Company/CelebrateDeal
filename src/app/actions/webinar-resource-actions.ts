@@ -124,10 +124,12 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
       select: { previousStatus: true },
     });
     const nextStatus = restoredVideoStatus(video, archiveState?.previousStatus);
-    await tx.video.update({
-      where: { id: video.id, vendorId: vendor.id },
+    // A8-09：只在仍是 archived 時才寫入；剛好進入永久刪除流程的影片不能被恢復蓋回。
+    const restored = await tx.video.updateMany({
+      where: { id: video.id, vendorId: vendor.id, status: "archived" },
       data: { status: nextStatus },
     });
+    if (restored.count !== 1) return { kind: "noop" as const };
     return { kind: "updated" as const, previousStatus: "archived", nextStatus };
   });
 
@@ -170,6 +172,17 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
   const result = await permanentlyDeleteVideo({ db, vendorId: vendor.id, videoId: id, confirmTitle });
 
   if (!result.ok) {
+    if (result.reason === "state_conflict") {
+      await writeAuditLog({
+        vendorId: vendor.id,
+        ...managerAuditIdentity(auth),
+        action: "video_delete_conflict",
+        targetType: "Video",
+        targetId: id,
+        before: auditSnapshot({ status: before?.status ?? null }),
+        after: null,
+      });
+    }
     if (result.reason === "provider_failed") {
       await writeAuditLog({
         vendorId: vendor.id,
@@ -178,13 +191,14 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
         targetType: "Video",
         targetId: id,
         before: auditSnapshot({ status: before?.status ?? null }),
-        after: auditSnapshot({ status: "deleting", providerCode: result.providerCode, providerStatus: result.providerStatus }),
+        after: auditSnapshot({ status: "deleting", errorCode: result.providerCode, providerStatus: result.providerStatus }),
       });
     }
     const code = result.reason === "not_found" ? "not_found"
       : result.reason === "not_archived" ? "video_delete_not_archived"
       : result.reason === "title_mismatch" ? "video_delete_title_mismatch"
       : result.reason === "referenced" ? "video_delete_referenced"
+      : result.reason === "state_conflict" ? "video_delete_conflict"
       : "video_delete_provider_failed";
     redirect(`/videos?error=${code}`);
   }
@@ -200,7 +214,7 @@ export async function deleteVideoPermanentlyAction(formData: FormData) {
       after: auditSnapshot({ status: "deleted", provider: result.provider }),
     });
   }
-  redirect("/videos?notice=video_deleted");
+  redirect(`/videos?notice=${result.provider === "deleted" || result.provider === "not_found" ? "video_deleted" : "video_deleted_record_only"}`);
 }
 
 export async function upsertTemplateAction(

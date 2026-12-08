@@ -76,6 +76,7 @@ const mocks = vi.hoisted(() => ({
   videoFindFirst: vi.fn(),
   videoCreate: vi.fn(),
   videoUpdate: vi.fn(),
+  videoUpdateMany: vi.fn(),
   registrationFormFindFirst: vi.fn(),
   messageTemplateFindFirst: vi.fn(),
   messageTemplateFindMany: vi.fn(),
@@ -354,11 +355,14 @@ vi.mock("@/lib/db", () => ({
     emailDelivery: { updateMany: mocks.emailDeliveryUpdateMany },
     salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
+    // A8-09: lockVideosForBinding 的 FOR SHARE 查詢；每個要綁定的影片 id 回一列。
+    $queryRaw: async (query: { values: unknown[] }) => query.values.slice(1).map((id) => ({ id })),
     product: { findMany: mocks.productFindMany },
     video: {
       create: mocks.videoCreate,
       findFirst: mocks.videoFindFirst,
       update: mocks.videoUpdate,
+      updateMany: mocks.videoUpdateMany,
     },
     messageTemplate: {
       create: mocks.messageTemplateCreate,
@@ -937,6 +941,8 @@ beforeEach(() => {
     auditLog: { create: mocks.auditLogCreate },
     salesProject: { findFirst: mocks.projectFindFirst, count: mocks.projectCount },
     liveStudioDraft: { updateMany: mocks.liveStudioDraftUpdateMany, findFirst: mocks.liveStudioDraftFindFirst },
+    // A8-09: lockVideosForBinding 的 FOR SHARE 查詢；每個要綁定的影片 id 回一列。
+    $queryRaw: async (query: { values: unknown[] }) => query.values.slice(1).map((id) => ({ id })),
     live: { create: mocks.liveCreate, findFirst: mocks.liveFindFirst, findMany: mocks.liveFindMany, update: mocks.liveUpdate, updateMany: mocks.liveUpdateMany },
     messageTemplate: { create: mocks.messageTemplateCreate, update: mocks.messageTemplateUpdate },
     // F-3: the template save refuses to switch off a template an active sequence step sends.
@@ -3097,7 +3103,7 @@ describe("upsertLiveAction", () => {
           { sourceType: "cloudflare_stream", status: "ready", cloudflareReadyToStream: true },
           {
             sourceType: "cloudflare_live",
-            status: { not: "archived" },
+            status: { notIn: ["archived", "deleting", "deleted"] },
             cloudflareLiveInputUid: { not: null },
             liveInputStatus: "created",
           },
@@ -3185,6 +3191,7 @@ describe("upsertVideoAction", () => {
     mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
     mocks.videoCreate.mockResolvedValue({ id: "video-1" });
     mocks.videoUpdate.mockResolvedValue({ id: "video-1" });
+    mocks.videoUpdateMany.mockResolvedValue({ count: 1 });
   });
 
   it("creates only an external URL video and ignores forged provider-owned fields", async () => {
@@ -3231,7 +3238,7 @@ describe("upsertVideoAction", () => {
         liveInputStatus: true,
       },
     });
-    const data = mocks.videoUpdate.mock.calls[0]?.[0]?.data;
+    const data = mocks.videoUpdateMany.mock.calls[0]?.[0]?.data;
     for (const providerOwnedField of [
       "sourceType",
       "videoUrl",
@@ -3253,8 +3260,8 @@ describe("upsertVideoAction", () => {
 
     await expect(upsertVideoAction(formData)).rejects.toThrow("redirect:/videos");
 
-    expect(mocks.videoUpdate).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["deleting", "deleted"] } },
       data: expect.objectContaining({
         videoUrl: "https://media.example.test/video.mp4",
         status: "archived",
@@ -3278,8 +3285,8 @@ describe("upsertVideoAction", () => {
 
     await expect(upsertVideoAction(formData)).rejects.toThrow("redirect:/videos");
 
-    expect(mocks.videoUpdate).toHaveBeenCalledWith({
-      where: { id: "video-1", vendorId: "vendor-1" },
+    expect(mocks.videoUpdateMany).toHaveBeenCalledWith({
+      where: { id: "video-1", vendorId: "vendor-1", status: { notIn: ["deleting", "deleted"] } },
       data: expect.objectContaining({
         thumbnailAssetId: "asset-1",
         thumbnailUrl: "https://media.example.test/thumbnail.webp",

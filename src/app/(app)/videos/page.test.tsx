@@ -111,13 +111,16 @@ describe("/videos route", () => {
       { ...videos[0], id: "video-archived", title: "舊影片", status: "archived" },
       { ...videos[1], id: "video-ready", title: "上線中影片", status: "ready" },
     ]);
-    mocks.liveFindMany.mockResolvedValueOnce([{ id: "live-1", title: "夏季直播" }]).mockResolvedValue([]);
+    mocks.liveFindMany.mockResolvedValueOnce([{ id: "live-1", title: "夏季直播", videoId: "video-archived" }]).mockResolvedValue([]);
     mocks.formFindMany.mockResolvedValue([]);
     const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("永久刪除");
     expect(html).toContain("直播：夏季直播");
     expect(html).not.toContain('<form action="" class="mt-2 grid gap-2" aria-label="永久刪除上線中影片"');
-    expect(mocks.liveFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", videoId: "video-archived" } }));
+    // 一次批次查詢，不是每支影片各查一次，且綁 vendorId。
+    expect(mocks.liveFindMany).toHaveBeenCalledTimes(2);
+    expect(mocks.liveFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", videoId: { in: ["video-archived"] } } }));
+    expect(mocks.formFindMany).toHaveBeenCalledTimes(1);
   });
 
   it("shows a plain message after a failed Cloudflare deletion (A8-09)", async () => {

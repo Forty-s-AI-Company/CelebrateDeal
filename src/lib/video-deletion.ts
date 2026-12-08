@@ -21,10 +21,12 @@ export type VideoDeleteFailureReason =
   | "not_archived"
   | "title_mismatch"
   | "referenced"
+  | "state_conflict"
   | "provider_failed";
 
 export type VideoDeleteResult =
-  | { ok: true; alreadyDeleted: boolean; provider: "deleted" | "not_found" | "skipped" }
+  /** `shared`：另有其他影片列使用同一個 Stream uid，所以沒有呼叫 Cloudflare，只標記本列已刪除。 */
+  | { ok: true; alreadyDeleted: boolean; provider: "deleted" | "not_found" | "skipped" | "shared" }
   | { ok: false; reason: Exclude<VideoDeleteFailureReason, "referenced" | "provider_failed"> }
   | { ok: false; reason: "referenced"; references: VideoReferences }
   | { ok: false; reason: "provider_failed"; providerCode: string; providerStatus: number | null };
@@ -66,12 +68,49 @@ export async function findVideoReferences(
   };
 }
 
+/** 清單頁用：一次查出多支影片的引用名稱（每個查詢都綁 vendorId），回傳 videoId -> 名稱清單。 */
+export async function findVideoReferenceNames(
+  db: Pick<PrismaClient, "live" | "registrationForm">,
+  vendorId: string,
+  videoIds: readonly string[],
+): Promise<Map<string, Array<{ id: string; label: string }>>> {
+  const names = new Map<string, Array<{ id: string; label: string }>>(videoIds.map((id) => [id, []]));
+  if (videoIds.length === 0) return names;
+  const ids = [...videoIds];
+  const [lives, waiting, forms] = await Promise.all([
+    db.live.findMany({ where: { vendorId, videoId: { in: ids } }, select: { id: true, title: true, videoId: true } }),
+    db.live.findMany({ where: { vendorId, waitingVideoId: { in: ids } }, select: { id: true, title: true, waitingVideoId: true } }),
+    db.registrationForm.findMany({ where: { vendorId, promoVideoId: { in: ids } }, select: { id: true, name: true, promoVideoId: true } }),
+  ]);
+  for (const live of lives) if (live.videoId) names.get(live.videoId)?.push({ id: `live-${live.id}`, label: `直播：${live.title}` });
+  for (const live of waiting) if (live.waitingVideoId) names.get(live.waitingVideoId)?.push({ id: `waiting-${live.id}`, label: `直播等待室：${live.title}` });
+  for (const form of forms) if (form.promoVideoId) names.get(form.promoVideoId)?.push({ id: `form-${form.id}`, label: `報名頁：${form.name}` });
+  return names;
+}
+
 export function hasVideoReferences(references: VideoReferences) {
   return references.lives.length + references.waitingRoomLives.length + references.registrationForms.length > 0;
 }
 
+/**
+ * Stream uid 沒有 unique 約束。若任何商家的另一列（未刪除）也使用同一個 uid，
+ * 刪除 Cloudflare 檔案會弄壞別人的影片，所以改成只標記本列。
+ * 這裡刻意不綁 vendorId，但只回傳「有沒有」，不洩漏其他商家的任何資料。
+ */
+async function streamUidUsedElsewhere(tx: Pick<PrismaClient, "video">, videoId: string, uid: string) {
+  const other = await tx.video.findFirst({
+    where: {
+      id: { not: videoId },
+      status: { not: VIDEO_DELETED_STATUS },
+      OR: [{ cloudflareStreamUid: uid }, { cloudflarePlaybackId: uid }, { cloudflareLiveInputUid: uid }],
+    },
+    select: { id: true },
+  });
+  return other !== null;
+}
+
 type Claimed =
-  | { kind: "claimed"; streamUid: string | null }
+  | { kind: "claimed"; streamUid: string | null; shared: boolean }
   | { kind: "already_deleted" }
   | { kind: "failure"; result: Extract<VideoDeleteResult, { ok: false }> };
 
@@ -117,18 +156,16 @@ export async function permanentlyDeleteVideo(input: {
       });
       if (updated.count !== 1) return { kind: "failure", result: { ok: false, reason: "not_archived" } };
     }
-    return {
-      kind: "claimed",
-      streamUid: video.sourceType === "cloudflare_stream" ? video.cloudflareStreamUid : null,
-    };
+    const streamUid = video.sourceType === "cloudflare_stream" ? video.cloudflareStreamUid : null;
+    return { kind: "claimed", streamUid, shared: streamUid ? await streamUidUsedElsewhere(tx, videoId, streamUid) : false };
   });
 
   if (claimed.kind === "failure") return claimed.result;
   if (claimed.kind === "already_deleted") return { ok: true, alreadyDeleted: true, provider: "skipped" };
 
   // 2) Cloudflare Stream：失敗就停在「刪除中」，之後可以重試。
-  let provider: "deleted" | "not_found" | "skipped" = "skipped";
-  if (claimed.streamUid) {
+  let provider: "deleted" | "not_found" | "skipped" | "shared" = claimed.shared ? "shared" : "skipped";
+  if (claimed.streamUid && !claimed.shared) {
     try {
       provider = await deleteFromStream(claimed.streamUid);
     } catch (error) {
@@ -140,9 +177,16 @@ export async function permanentlyDeleteVideo(input: {
   }
 
   // 3) 標記已刪除；保留資料列與 Stream uid 供稽核與統計，但不再視為可播放。
-  await db.video.updateMany({
+  const finished = await db.video.updateMany({
     where: { id: videoId, vendorId, status: VIDEO_DELETING_STATUS },
     data: { status: VIDEO_DELETED_STATUS, cloudflareReadyToStream: false },
   });
+  // 寫入 0 筆代表狀態在途中被改走；不能回報「已刪除」。
+  if (finished.count !== 1) {
+    // 另一個同時送出的刪除請求先完成了：結果相同，只是稽核由它負責。
+    const latest = await db.video.findFirst({ where: { id: videoId, vendorId }, select: { status: true } });
+    if (latest?.status === VIDEO_DELETED_STATUS) return { ok: true, alreadyDeleted: true, provider: "skipped" };
+    return { ok: false, reason: "state_conflict" };
+  }
   return { ok: true, alreadyDeleted: false, provider };
 }

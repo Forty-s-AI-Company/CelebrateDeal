@@ -55,6 +55,11 @@ describe("estimateVendorUsage", () => {
       totalStorageMinutes: 125,
     });
 
+    // A8-09：已永久刪除的影片不計入儲存分鐘；deleting 仍計入。
+    expect(mocks.videoAggregate).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", createdAt: { lt: new Date("2026-08-01T00:00:00.000Z") }, estimatedMinutes: { gt: 0 }, status: { not: "deleted" } },
+      _sum: { estimatedMinutes: true },
+    });
     expect(mocks.streamAggregate).toHaveBeenCalledWith({
       where: { vendorId: "vendor-1", monthKey: "2026-07" },
       _sum: { watchSeconds: true },

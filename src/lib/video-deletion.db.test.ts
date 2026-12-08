@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudflareStreamError } from "@/lib/cloudflare-stream";
-import { liveReadyVideoWhere } from "./live-video-readiness";
+import { liveReadyVideoWhere, lockVideosForBinding } from "./live-video-readiness";
+import { saveVideo } from "./video-save";
+import { estimateVendorUsage } from "./usage-estimation";
 import { liveWaitingVideoWhere } from "./live-waiting-video";
 import { permanentlyDeleteVideo } from "./video-deletion";
 
@@ -153,5 +155,116 @@ describe("permanentlyDeleteVideo", () => {
     await db.live.create({ data: { vendorId: vendorA, title: "後來綁上的直播", slug: randomUUID(), scheduledAt: new Date("2099-01-01T00:00:00.000Z"), videoId: target.id } });
     await expect(run(vendorA, target)).resolves.toMatchObject({ ok: false, reason: "referenced" });
     expect(deleteFromStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** 讓另一個連線在交易內持有影片列的鎖，期間執行 `during`，放開後回傳 `during` 的結果。 */
+async function withHeldVideo<T>(hold: (tx: Parameters<Parameters<typeof db.$transaction>[0]>[0]) => Promise<void>, during: () => Promise<T>) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const ready = new Promise<void>((resolve) => { entered = resolve; });
+  const holder = db.$transaction(async (tx) => {
+    await hold(tx);
+    entered();
+    await gate;
+  }, { timeout: 20_000 });
+  await ready;
+  const pending = during();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  release();
+  await holder;
+  return pending;
+}
+
+function videoForm(id: string) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries({ id, title: "改名影片", videoUrl: "https://video.example.test/edited.m3u8", durationSec: "120", estimatedMinutes: "2", status: "ready" })) form.set(key, value);
+  return form;
+}
+
+describe("A8-09 review fixes", () => {
+  it("does not call Cloudflare when another video row (any tenant) uses the same Stream uid", async () => {
+    const target = await video(vendorA);
+    await video(vendorB, { status: "ready", cloudflareStreamUid: target.cloudflareStreamUid });
+
+    await expect(run(vendorA, target)).resolves.toEqual({ ok: true, alreadyDeleted: false, provider: "shared" });
+
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: target.id } })).status).toBe("deleted");
+    expect(await db.video.count({ where: { vendorId: vendorB, status: "ready", cloudflareStreamUid: target.cloudflareStreamUid } })).toBe(1);
+  });
+
+  it("ignores an already deleted row that has the same uid", async () => {
+    const target = await video(vendorA);
+    await video(vendorB, { status: "deleted", cloudflareStreamUid: target.cloudflareStreamUid });
+    await expect(run(vendorA, target)).resolves.toEqual({ ok: true, alreadyDeleted: false, provider: "deleted" });
+    expect(deleteFromStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report success when the row changed state before the final write", async () => {
+    const target = await video(vendorA);
+    deleteFromStream.mockImplementationOnce(async () => {
+      await db.video.update({ where: { id: target.id }, data: { status: "ready" } });
+      return "deleted";
+    });
+    await expect(run(vendorA, target)).resolves.toEqual({ ok: false, reason: "state_conflict" });
+    expect((await db.video.findUniqueOrThrow({ where: { id: target.id } })).status).toBe("ready");
+  });
+
+  it("two simultaneous deletions both end as deleted without a false conflict", async () => {
+    const target = await video(vendorA);
+    const results = await Promise.all([run(vendorA, target), run(vendorA, target)]);
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect((await db.video.findUniqueOrThrow({ where: { id: target.id } })).status).toBe("deleted");
+  });
+
+  it("an edit that read the video before it entered deletion cannot revive it", async () => {
+    const target = await video(vendorA, { sourceType: "url", cloudflareStreamUid: null });
+    const result = await withHeldVideo(
+      async (tx) => { await tx.video.update({ where: { id: target.id }, data: { status: "deleting" } }); },
+      () => saveVideo(vendorA, videoForm(target.id)),
+    );
+    expect(result).toEqual({ ok: false, reason: "not_found" });
+    const row = await db.video.findUniqueOrThrow({ where: { id: target.id } });
+    expect(row).toMatchObject({ status: "deleting", title: target.title });
+  });
+
+  it("a binding transaction that holds the video lock makes the deletion see the new reference", async () => {
+    const target = await video(vendorA);
+    const result = await withHeldVideo(
+      async (tx) => {
+        expect(await lockVideosForBinding(tx, vendorA, [target.id])).toBe(true);
+        await tx.live.create({ data: { vendorId: vendorA, title: "剛綁上", slug: randomUUID(), scheduledAt: new Date("2099-01-01T00:00:00.000Z"), videoId: target.id } });
+      },
+      () => run(vendorA, target),
+    );
+    expect(result).toMatchObject({ ok: false, reason: "referenced" });
+    expect(deleteFromStream).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: target.id } })).status).toBe("archived");
+  });
+
+  it("lockVideosForBinding refuses deleting, deleted and other-tenant videos and ignores empty ids", async () => {
+    const ready = await video(vendorA, { status: "ready" });
+    const deleting = await video(vendorA, { status: "deleting" });
+    const deleted = await video(vendorA, { status: "deleted" });
+    const foreign = await video(vendorB, { status: "ready" });
+    await db.$transaction(async (tx) => {
+      expect(await lockVideosForBinding(tx, vendorA, [])).toBe(true);
+      expect(await lockVideosForBinding(tx, vendorA, [null, undefined, ""])).toBe(true);
+      expect(await lockVideosForBinding(tx, vendorA, [ready.id, ready.id])).toBe(true);
+      expect(await lockVideosForBinding(tx, vendorA, [ready.id, deleting.id])).toBe(false);
+      expect(await lockVideosForBinding(tx, vendorA, [deleted.id])).toBe(false);
+      expect(await lockVideosForBinding(tx, vendorA, [foreign.id])).toBe(false);
+    });
+  });
+
+  it("storage minutes exclude deleted videos and keep deleting ones", async () => {
+    for (const [status, estimatedMinutes] of [["ready", 10], ["archived", 5], ["deleting", 7], ["deleted", 100]] as const) {
+      const created = await video(vendorA, { status });
+      await db.video.update({ where: { id: created.id }, data: { estimatedMinutes } });
+    }
+    const usage = await estimateVendorUsage(vendorA, new Date().toISOString().slice(0, 7));
+    expect(usage.totalStorageMinutes).toBe(22);
   });
 });
