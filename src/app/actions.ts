@@ -345,7 +345,6 @@ async function commitLiveDraft(input: {
   expectedLegacyBinding: { templateId: string | null; offsetMinutes: number } | null;
   /** Validated 指定場次 rows, or null for a Live with one shared start. */
   fixedSessions: ParsedFixedSession[] | null;
-  /** Set when the Studio switches 常青自動場 on; its audit row is written in the create transaction. */
   evergreenAuditActor?: EvergreenAuditActor | null;
 }) {
   const transitionAt = new Date();
