@@ -71,6 +71,8 @@ describe("RefundResultNotice", () => {
     expect(html).toContain('data-testid="billing-refund-completion-pending"');
     expect(html).toContain("PayUni 已退款、尚未記帳，請勿再退");
     expect(html).toContain("對帳事件");
+    // Recheck n-1: the reconciliation item may not exist; the pending refunds list always does.
+    expect(html).toContain("若清單中找不到，請到退款頁的「處理中的退款」");
     expect(html).not.toContain("退款沒有建立");
   });
 

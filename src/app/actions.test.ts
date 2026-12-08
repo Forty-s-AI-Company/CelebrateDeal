@@ -469,6 +469,14 @@ import { PayUniRefundIneligibleError } from "@/lib/payuni-refund-eligibility";
 import { initialMessageTemplateActionState } from "@/lib/message-template";
 import type { InteractionRoleActionState } from "@/lib/interaction-role-action-state";
 
+/**
+ * A8-03 (recheck n-2): the whole redirect, not a prefix. `toThrow("...error=refund")`
+ * would also accept `error=refund_completion_pending`, the opposite instruction.
+ */
+function exactRedirect(path: string) {
+  return new RegExp(`^redirect:${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+}
+
 const transaction = {
   id: "payment-1",
   vendorId: "vendor-1",
@@ -5841,7 +5849,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockRejectedValue(new RefundProviderError("request_contract")) });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordUpdate).toHaveBeenCalledWith({
@@ -5866,7 +5874,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: vi.fn().mockRejectedValue(providerError) });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_reconciliation_required",
+      exactRedirect("/admin/billing/dashboard?error=refund_reconciliation_required"),
     );
 
     expect(mocks.refundRecordCreate).toHaveBeenCalledWith({
@@ -5892,7 +5900,7 @@ describe("refundPaymentTransactionAction", () => {
 
     // A8-03 review M-1: PayUni refunded; the page must not say "refund not created".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_completion_pending",
+      exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
 
     expect(mocks.paymentTransactionUpdate).not.toHaveBeenCalled();
@@ -5974,7 +5982,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
 
     await expect(refundPaymentTransactionAction(refundFormData(""))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_already_processed",
+      exactRedirect("/admin/billing/dashboard?error=refund_already_processed"),
     );
 
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
@@ -5998,7 +6006,7 @@ describe("refundPaymentTransactionAction", () => {
     mocks.findUnique.mockResolvedValue({ ...transaction, providerName });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_provider_unsupported",
+      exactRedirect("/admin/billing/dashboard?error=refund_provider_unsupported"),
     );
 
     expect(mocks.transaction).not.toHaveBeenCalled();
@@ -6008,7 +6016,7 @@ describe("refundPaymentTransactionAction", () => {
 
   it.each(["1e3", "12abc", "40.5", "-5", "0", ""])("rejects a malformed refund amount %j before reading or reserving anything (F-049)", async (amount) => {
     await expect(refundPaymentTransactionAction(refundFormData(amount))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
     expect(mocks.transaction).not.toHaveBeenCalled();
@@ -6016,14 +6024,14 @@ describe("refundPaymentTransactionAction", () => {
 
   it.each(["1e1", "4.001", "abc"])("rejects a malformed fee refund %j", async (fee) => {
     await expect(refundPaymentTransactionAction(refundFormData("1", fee))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
   it("rejects a refund that exceeds the remaining refundable amount without writing records or updating the transaction", async () => {
     await expect(refundPaymentTransactionAction(refundFormData("41"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.findUnique).toHaveBeenCalledWith({ where: { id: transaction.id } });
@@ -6079,7 +6087,7 @@ describe("refundPaymentTransactionAction", () => {
     ["platform", "0", "-0.01"],
   ])("rejects a refund with a negative %s fee without writing records or updating the transaction", async (_feeType, gatewayFeeRefund, platformFeeRefund) => {
     await expect(refundPaymentTransactionAction(refundFormData("1", gatewayFeeRefund, platformFeeRefund))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordAggregate).not.toHaveBeenCalled();
@@ -6094,7 +6102,7 @@ describe("refundPaymentTransactionAction", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("1", "4.01", "0"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(mocks.refundRecordAggregate).toHaveBeenCalledWith({
@@ -6248,7 +6256,7 @@ describe("refundPaymentTransactionAction", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund",
+      exactRedirect("/admin/billing/dashboard?error=refund"),
     );
 
     expect(attemptedRefundRecords).toHaveLength(3);
@@ -7665,7 +7673,7 @@ describe("FIN-07 refund reconciliation closure", () => {
 
     // A8-03 review n-3: the fixed reason reaches the page as its own code.
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_in_progress",
+      exactRedirect("/admin/billing/dashboard?error=refund_in_progress"),
     );
     expect(providerRefund).not.toHaveBeenCalled();
     expect(mocks.refundRecordCreate).not.toHaveBeenCalled();
@@ -7712,7 +7720,7 @@ describe("FIN-07 refund reconciliation closure", () => {
     });
 
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard?error=refund_completion_pending",
+      exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
     expect(transactionAttempts).toBe(2);
     expect(providerRefund).toHaveBeenCalledOnce();

@@ -10,7 +10,7 @@ import type { PayUniRefundIneligibleReason } from "@/lib/payuni-refund-eligibili
  * was not created", or finance may refund the buyer a second time.
  */
 export const PAYUNI_REFUND_ERROR_MESSAGES = {
-  refund_completion_pending: "PayUni 已退款、尚未記帳，請勿再退（包括 PayUni 後台）；請到 Webhook 對帳中心的待人工對帳事件處理。",
+  refund_completion_pending: "PayUni 已退款、尚未記帳，請勿再退（包括 PayUni 後台）；請到 Webhook 對帳中心的待人工對帳事件處理。若清單中找不到，請到退款頁的「處理中的退款」找這筆並開啟退款對帳。",
   refund_in_progress: "這筆交易有處理中的退款，結果確認前不能再送出新的退款；請到退款對帳頁處理。",
   refund_retry_later: "同時有其他處理在更新這筆交易，退款沒有送出、也沒有呼叫 PayUni；請重新整理頁面後再試一次。",
   refund_not_refundable: "這筆交易目前的狀態不能退款，系統沒有送出退款。",

@@ -118,6 +118,24 @@ describe("PayUni refund reservation conflicts (A8-03 review n-3)", () => {
     expect(providerMocks.refundPayment).not.toHaveBeenCalled();
   });
 
+  it("sends PayUni exactly one request, for the reservation that finally committed (recheck n-3)", async () => {
+    const { mocks, db } = fakeDb({ transactions: [{ reject: prismaError("P2034") }, reservation] });
+    providerMocks.refundPayment.mockRejectedValue(new RefundProviderError("network"));
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "provider_result_ambiguous", category: "network" });
+
+    // One aborted and one committed reservation; no completion after a provider failure.
+    expect(mocks.$transaction).toHaveBeenCalledTimes(2);
+    expect(providerMocks.refundPayment).toHaveBeenCalledOnce();
+    const { requestId } = providerMocks.refundPayment.mock.calls[0]![0] as { requestId: string };
+    expect(requestId).toMatch(/^[0-9a-f]{32}$/);
+    // The request PayUni received is the committed reservation's identity.
+    expect(mocks.refundRecord.update).toHaveBeenCalledExactlyOnceWith({
+      where: { id: "synthetic-refund", vendorId: "synthetic-vendor", status: "pending", providerEventId: `request:${requestId}` },
+      data: { providerEventId: `ambiguous:${requestId}` },
+    });
+  });
+
   it("gives up after three serialization conflicts with transaction_conflict, without calling PayUni", async () => {
     const { mocks, db } = fakeDb({ transactions: [
       { reject: prismaError("P2034") },
