@@ -8,7 +8,7 @@ import { Badge, Card } from "@/components/ui";
 import { resolveBuyerOrderDetail } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
+import { oversoldBuyerPresentation, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
 import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
@@ -180,7 +180,7 @@ export default async function BuyerOrderDetailPage({ params }: {
             <p className="mt-2 text-sm text-slate-600">{order.buyerMaskedName} · {order.buyerMaskedEmail}{order.buyerMaskedPhone ? ` · ${order.buyerMaskedPhone}` : ""}</p>
           </div>
           {oversold ? (
-            <Badge tone={oversold === "pending_refund" ? "orange" : "gray"}>{OVERSOLD_BUYER_PRESENTATION[oversold].label}</Badge>
+            <Badge tone={oversold === "pending_refund" ? "orange" : "gray"}>{oversoldBuyerPresentation(oversold, order.status).label}</Badge>
           ) : (
             <Badge tone={order.status === "paid" ? "green" : order.status === "pending_payment" || order.status === "partially_refunded" ? "orange" : "gray"}>
               {orderStatusLabels[order.status] ?? "訂單處理中"}
@@ -190,7 +190,7 @@ export default async function BuyerOrderDetailPage({ params }: {
 
         {oversold ? (
           <p role="status" className={`mt-6 rounded-lg border p-4 text-sm leading-6 ${oversold === "pending_refund" ? "border-orange-200 bg-orange-50 text-orange-950" : "border-slate-200 bg-slate-50 text-slate-800"}`}>
-            {OVERSOLD_BUYER_PRESENTATION[oversold].message}
+            {oversoldBuyerPresentation(oversold, order.status).message}
           </p>
         ) : null}
 

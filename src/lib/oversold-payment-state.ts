@@ -3,6 +3,8 @@
  * reservation was released and found the product sold out. The payment is
  * recorded as collected, the order stays expired/payment_failed and is never
  * fulfilled, and the money is refunded through the A8 refund work item.
+ * A8-04: a payment for an order that was already cancelled is the same case
+ * (the order stays cancelled), shown with its own wording.
  *
  * Kept free of database imports so pages and the buyer access module can use
  * it without loading the order domain.
@@ -16,7 +18,16 @@ export const COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE = "refund.oversold";
 
 export type OversoldPaymentState = "pending_refund" | "refunded";
 
-const UNPAID_ORDER_STATUSES = new Set(["expired", "payment_failed"]);
+// A8-04: a cancelled order whose payment arrived afterwards takes the same
+// path (same event, work item and refund flow); only its wording differs.
+const UNPAID_ORDER_STATUSES = new Set(["expired", "payment_failed", "cancelled"]);
+
+/** Why an unfulfilled paid order was not fulfilled, from its own status. */
+export type OversoldOrderReason = "sold_out" | "order_cancelled";
+
+export function oversoldOrderReason(orderStatus: string): OversoldOrderReason {
+  return orderStatus === "cancelled" ? "order_cancelled" : "sold_out";
+}
 const COLLECTED_PAYMENT_STATUSES = new Set(["paid", "partially_refunded"]);
 
 /**
@@ -139,3 +150,43 @@ export const OVERSOLD_ORDER_EVENT_LABELS: Record<string, string> = {
   // One event per refund, full or partial.
   [COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE]: "平台退款（售完訂單）",
 };
+
+/** A8-04: buyer wording for a cancelled order whose payment arrived afterwards. */
+export const CANCELLED_ORDER_PAID_BUYER_PRESENTATION: Record<OversoldPaymentState, { label: string; message: string }> = {
+  pending_refund: {
+    label: "已收款・訂單已取消",
+    message: "我們已收到這筆款項，但這筆訂單在付款完成前已取消，不會出貨或開通。客服會與你聯絡並全額退款，請勿重新付款。",
+  },
+  refunded: {
+    label: "已退款（訂單已取消）",
+    message: "這筆訂單在付款完成前已取消，款項已退款，訂單不會出貨或開通。實際入帳時間依你的付款方式而定；如有疑問請聯絡客服。",
+  },
+};
+
+/** A8-04: merchant wording for a cancelled order whose payment arrived afterwards. */
+export const CANCELLED_ORDER_PAID_MERCHANT_PRESENTATION: Record<OversoldPaymentState, { label: string; detail: string; tone: "red" | "gray" }> = {
+  pending_refund: { label: "取消後收款待處理", detail: "訂單已取消但仍收到款項，平台將退款，不需出貨", tone: "red" },
+  refunded: { label: "取消後收款已退款", detail: "平台已退款，不需出貨", tone: "gray" },
+};
+
+/** A8-04: timeline labels of the same events on a cancelled order. */
+export const CANCELLED_ORDER_PAID_EVENT_LABELS: Record<string, string> = {
+  [COMMERCE_ORDER_OVERSOLD_EVENT_TYPE]: "訂單已取消後才收到款項（待平台退款）",
+  [COMMERCE_ORDER_OVERSOLD_REFUND_EVENT_TYPE]: "平台退款（已取消訂單）",
+};
+
+/** Buyer badge and explanation for an unfulfilled paid order, by why it was not fulfilled. */
+export function oversoldBuyerPresentation(state: OversoldPaymentState, orderStatus: string) {
+  return (oversoldOrderReason(orderStatus) === "order_cancelled" ? CANCELLED_ORDER_PAID_BUYER_PRESENTATION : OVERSOLD_BUYER_PRESENTATION)[state];
+}
+
+/** Merchant badge and subtitle for an unfulfilled paid order, by why it was not fulfilled. */
+export function oversoldMerchantPresentation(state: OversoldPaymentState, orderStatus: string) {
+  return (oversoldOrderReason(orderStatus) === "order_cancelled" ? CANCELLED_ORDER_PAID_MERCHANT_PRESENTATION : OVERSOLD_MERCHANT_PRESENTATION)[state];
+}
+
+/** Timeline label of an A7 event on an order of the given status, or null for any other event type. */
+export function oversoldOrderEventLabel(eventType: string, orderStatus: string): string | null {
+  const labels = oversoldOrderReason(orderStatus) === "order_cancelled" ? CANCELLED_ORDER_PAID_EVENT_LABELS : OVERSOLD_ORDER_EVENT_LABELS;
+  return Object.hasOwn(labels, eventType) ? labels[eventType]! : null;
+}

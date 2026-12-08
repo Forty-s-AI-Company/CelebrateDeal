@@ -264,6 +264,21 @@ describe("/admin/billing/webhooks/[id] oversold refund work item (A7 PR ③)", (
     expect(html).toContain("NT$1,200");
   });
 
+  it("words a cancelled order's payment from the order status, the same basis as the buyer and merchant pages (A8-04)", async () => {
+    mocks.paymentFindFirst.mockResolvedValue({ ...payment, primaryCommerceOrder: { status: "cancelled" } });
+    const cancelled = await render();
+    expect(JSON.stringify(mocks.paymentFindFirst.mock.calls[0][0].select)).toContain("primaryCommerceOrder");
+    expect(cancelled).toContain("訂單取消後才收到款項：待退款");
+    expect(cancelled).not.toContain("付款後商品已售完：待退款");
+
+    // The work item's cause does not decide the wording: an expired order reads as sold out.
+    mocks.findUnique.mockResolvedValue({ ...oversoldEvent, payload: { reconciliation: { ...oversoldEvent.payload.reconciliation, cause: "order_cancelled" } } });
+    mocks.paymentFindFirst.mockResolvedValue({ ...payment, primaryCommerceOrder: { status: "expired" } });
+    const expired = await render();
+    expect(expired).toContain("付款後商品已售完：待退款");
+    expect(expired).not.toContain("訂單取消後才收到款項");
+  });
+
   it("offers only the close reasons that fit a verified collection", async () => {
     const html = await render();
     expect(html).toContain('value="refunded_at_provider"');

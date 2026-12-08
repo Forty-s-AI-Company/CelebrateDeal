@@ -7,7 +7,7 @@ import { Card } from "@/components/ui";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
+import { oversoldBuyerPresentation, oversoldOrderView, oversoldRefundText } from "@/lib/oversold-payment-state";
 import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
@@ -66,14 +66,14 @@ export default async function BuyerOrdersPage() {
                     <p className="mt-1 text-sm text-slate-600">訂單 {grant.order.orderNumber} · {grant.order.buyerMaskedEmail}</p>
                   </div>
                   <span className={`rounded-full px-3 py-1 text-xs font-semibold ${oversold === "pending_refund" ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700"}`}>
-                    {oversold ? OVERSOLD_BUYER_PRESENTATION[oversold].label : statusLabels[grant.order.status] ?? "訂單處理中"}
+                    {oversold ? oversoldBuyerPresentation(oversold, grant.order.status).label : statusLabels[grant.order.status] ?? "訂單處理中"}
                   </span>
                 </div>
                 <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{view ? oversoldRefundText(view, (cents) => formatAmount(cents, grant.order.currency)) : formatAmount(grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
                 </dl>
-                {oversold ? <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{OVERSOLD_BUYER_PRESENTATION[oversold].message}</p> : null}
+                {oversold ? <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{oversoldBuyerPresentation(oversold, grant.order.status).message}</p> : null}
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
                   <Link href={`/support/orders/${encodeURIComponent(grant.id)}`} className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看商品與履約進度 →</Link>
                   <Link href="/support/requests" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看客服案件 →</Link>

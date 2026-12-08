@@ -33,6 +33,8 @@ const KNOWN_FAILURES = new Map<string, PaymentWebhookFailureCode>([
   ["Inventory reservation product is unavailable.", "inventory_conflict"],
   ["Locked inventory changed during the paid transition.", "inventory_conflict"],
   ["Oversold payment changed while recording.", "inventory_conflict"],
+  // A8-04: a cancelled order's reservation is already delivered (data inconsistency).
+  ["Cancelled order payment has a committed reservation; manual review required.", "inventory_conflict"],
   ["付款 webhook 事件處理權已變更。", "processing_claim_lost"],
 ]);
 

@@ -49,7 +49,8 @@ describe("/orders oversold presentation (A7 PR ③)", () => {
     await OrdersPage({ searchParams: Promise.resolve({ status: "oversold" }) });
     expect(mocks.findMany.mock.calls[0][0].where).toEqual({
       vendorId: "vendor-1",
-      status: { in: ["expired", "payment_failed"] },
+      // A8-04: a cancelled order paid afterwards is the same refund work.
+      status: { in: ["expired", "payment_failed", "cancelled"] },
       events: { some: { vendorId: "vendor-1", eventType: "payment.oversold" } },
       primaryPaymentTransaction: { is: { vendorId: "vendor-1", status: { in: ["paid", "partially_refunded"] } } },
     });

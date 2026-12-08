@@ -34,6 +34,7 @@ describe("payment webhook failure classification", () => {
     ["付款 webhook 訂單金額與既存交易不一致。", "amount_mismatch"],
     ["付款 webhook 訂單幣別與既存交易不一致。", "amount_mismatch"],
     ["Inventory reservation item snapshot is invalid.", "inventory_conflict"],
+    ["Cancelled order payment has a committed reservation; manual review required.", "inventory_conflict"],
   ])("classifies the actual guard message %s", (message, expected) => {
     expect(classifyPaymentWebhookFailure(new Error(message))).toBe(expected);
   });

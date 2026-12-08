@@ -102,12 +102,16 @@ import { POST as paymentWebhookRoute } from "@/app/api/webhooks/payments/route";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
 import {
+  applyCancelledOrderPaidInventory,
+  CANCELLED_ORDER_COMMITTED_RESERVATION,
   createReservedPaymentTransaction,
   INVENTORY_RESERVATION_TTL_MS,
   InventoryReservationInputError,
+  reacquireReleasedCheckoutInventory,
   releaseExpiredInventoryReservations,
 } from "@/lib/inventory-reservations";
 import { freezeMerchantAffiliateCheckout } from "@/lib/merchant-affiliate-policy-service";
+import { classifyPaymentWebhookFailure } from "@/lib/payment-webhook-errors";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import {
   MANUAL_RECONCILIATION_RESOLVED_STATUS,
@@ -249,8 +253,11 @@ async function oversoldState(t: Tenant, c: Checkout) {
   return { transaction, order, reservation, orderEvents, reconciliation };
 }
 
+/** Both alerts of a recorded unfulfilled payment: A7 sold out and A8-04 cancelled order. */
+const OVERSOLD_ALERT_OPERATIONS = new Set(["oversold_after_expiry", "paid_after_order_cancelled"]);
+
 function oversoldAlerts() {
-  return spies.captureOperationalError.mock.calls.filter(([, context]) => (context as { operation?: string } | undefined)?.operation === "oversold_after_expiry");
+  return spies.captureOperationalError.mock.calls.filter(([, context]) => OVERSOLD_ALERT_OPERATIONS.has((context as { operation?: string } | undefined)?.operation ?? ""));
 }
 
 /** Everything a fulfilled paid order creates downstream, counted for one vendor. */
@@ -746,22 +753,22 @@ describe("審查補充（MINOR-2）", () => {
     expect(oversoldAlerts()[0]![1]).toMatchObject({ status: "payment_failed" });
   });
 
-  it("a cancelled order rolls the whole oversold payment back (existing failure path, unchanged)", async () => {
+  it("A8-04: a cancelled order's sold-out late payment is recorded as a cancelled-order payment, not rolled back", async () => {
     const t = await tenant("cancelled");
     const c = await checkout(t);
     await expire();
     await db.commerceOrder.update({ where: { id: c.orderId }, data: { status: "cancelled" } });
     await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
 
-    await expect(processPaymentWebhook(paid(t, c))).rejects.toThrow("Order cannot record an oversold payment.");
+    await expect(processPaymentWebhook(paid(t, c))).resolves.toMatchObject({ transaction: { status: "paid" } });
 
     const state = await oversoldState(t, c);
-    expect(state.transaction.status).toBe("expired");
-    expect(state.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(state.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS });
+    expect(state.transaction.metadata).toMatchObject({ paymentOversold: { cause: "order_cancelled", releaseReason: "expired" } });
     expect(state.order.status).toBe("cancelled");
-    expect(state.reconciliation).toHaveLength(0);
-    expect(state.orderEvents.some((event) => event.eventType === "payment.oversold")).toBe(false);
-    expect(oversoldAlerts()).toHaveLength(0);
+    expect(state.reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_STATUS })]);
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toHaveLength(1);
+    expect(oversoldAlerts()).toHaveLength(1);
   });
 
   it("an ambiguous PayUni full refund settled by refund reconciliation closes the work item", async () => {
@@ -826,5 +833,305 @@ describe("審查補充（MINOR-2）", () => {
       await db.userMfaFactor.deleteMany({ where: { userId: admin.id } });
       await db.user.delete({ where: { id: admin.id } });
     }
+  });
+});
+
+describe("A8-04：已取消訂單收到付款", () => {
+  function deliverer(t: Tenant, c: Checkout, vendorId = t.vendor.id) {
+    const body = JSON.stringify({ provider: "demo", eventId: `${c.tradeNo}:1`, eventType: "paid", vendorId, orderNumber: c.orderNumber, providerTradeNo: c.tradeNo, grossAmountCents: PRICE_CENTS, currency: "TWD" });
+    return (source: string) => paymentWebhookRoute(new Request(`http://127.0.0.1:31041/api/webhooks/payments?provider=demo&source=${source}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body,
+    }));
+  }
+
+  async function cancel(c: Checkout) {
+    await db.commerceOrder.update({ where: { id: c.orderId }, data: { status: "cancelled" } });
+  }
+
+  it("the callback succeeds, the money is recorded, the order stays cancelled and one refund work item and alert open, even with stock left", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "demo");
+    const t = await tenant("cancelled-route", 5);
+    const c = await checkout(t, { referral: true });
+    await expire();
+    await cancel(c);
+    expect(await stock(t.product.id)).toBe(5);
+
+    const response = await deliverer(t, c)("notify");
+
+    expect(response.status).toBe(200);
+    expect(await db.webhookEvent.findFirstOrThrow({ where: { vendorId: t.vendor.id, eventId: `${c.tradeNo}:1` } })).toMatchObject({ status: "processed" });
+    const state = await oversoldState(t, c);
+    expect(state.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS, providerTradeNo: c.tradeNo });
+    expect(state.order).toMatchObject({ status: "cancelled", paidAmountCents: 0, refundedAmountCents: 0, paidAt: null });
+    // Stock is never re-acquired for a cancelled order.
+    expect(state.reservation).toMatchObject({ status: "released", releaseReason: "expired", committedAt: null });
+    expect(await stock(t.product.id)).toBe(5);
+
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toEqual([
+      expect.objectContaining({ dedupKey: `payment.oversold:${c.transactionId}`, sanitizedData: expect.objectContaining({
+        paymentTransactionId: c.transactionId, paidAmountCents: PRICE_CENTS, releaseReason: "expired", cause: "order_cancelled", status: "cancelled",
+      }) }),
+    ]);
+    expect(state.orderEvents.some((event) => event.eventType === "payment.paid")).toBe(false);
+    expect(state.reconciliation).toHaveLength(1);
+    const work = state.reconciliation[0]!;
+    expect(work).toMatchObject({ provider: "demo", vendorId: t.vendor.id, status: MANUAL_RECONCILIATION_STATUS, maxRetries: 0 });
+    expect(work.payload).toEqual({ reconciliation: {
+      reason: "oversold_after_expiry", orderNumber: c.orderNumber, providerTradeNo: c.tradeNo, tradeStatus: "1",
+      paymentType: null, matchedTransaction: c.transactionId, releaseReason: "expired", cause: "order_cancelled",
+    } });
+    expect(state.transaction.metadata).toMatchObject({
+      paymentOversold: { reason: "oversold_after_expiry", webhookEventId: work.id, releaseReason: "expired", cause: "order_cancelled", paidEventId: `${c.tradeNo}:1` },
+    });
+    expect(await db.auditLog.count({ where: { vendorId: t.vendor.id, action: "payment_oversold_recorded", targetId: c.transactionId } })).toBe(1);
+    expect(await fulfilmentCounts(t, c)).toEqual(NOTHING_FULFILLED);
+    expect(await db.affiliateClick.findUniqueOrThrow({ where: { id: c.clickId! } })).toMatchObject({ convertedAt: null });
+    expect(spies.stages.filter((stage) => (FULFILMENT_STAGES as readonly string[]).includes(stage))).toEqual([]);
+    expect(spies.automation).not.toHaveBeenCalled();
+    expect(spies.invoice).not.toHaveBeenCalled();
+
+    expect(oversoldAlerts()).toHaveLength(1);
+    const [error, context, options] = oversoldAlerts()[0]!;
+    expect((error as Error).message).toBe("Paid checkout for a cancelled order");
+    expect(context).toEqual({ source: "payment_webhook", operation: "paid_after_order_cancelled", provider: "demo", status: "order_cancelled", webhookEventId: work.id });
+    expect(options).toEqual({ level: "error", fingerprint: ["payment-paid-order-cancelled", "demo"] });
+  });
+
+  it("a cancelled order that still held its stock gives it back, once", async () => {
+    const t = await tenant("cancelled-held", 1);
+    // Still inside the payment window: the reservation holds the only unit.
+    const c = await checkout(t, { createdAt: new Date() });
+    expect(await stock(t.product.id)).toBe(0);
+    await cancel(c);
+
+    await processPaymentWebhook(paid(t, c));
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("paid");
+    expect(state.order.status).toBe("cancelled");
+    expect(state.reservation).toMatchObject({ status: "released", releaseReason: "order_cancelled" });
+    expect(await stock(t.product.id)).toBe(1);
+    expect(state.transaction.metadata).toMatchObject({ paymentOversold: { cause: "order_cancelled", releaseReason: null } });
+    expect(state.reconciliation).toHaveLength(1);
+
+    // Replays and the expiry job change nothing: the unit is not returned twice.
+    await processPaymentWebhook(paid(t, c, "cancelled-held-replay"));
+    await releaseExpiredInventoryReservations(500, new Date(Date.now() + INVENTORY_RESERVATION_TTL_MS + 60_000));
+    expect(await stock(t.product.id)).toBe(1);
+    expect((await oversoldState(t, c)).reservation).toMatchObject({ status: "released", releaseReason: "order_cancelled" });
+    expect(oversoldAlerts()).toHaveLength(1);
+  });
+
+  it("is idempotent: route redeliveries and direct replays leave one payment, one work item, one order event, one audit row and one alert", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "demo");
+    const t = await tenant("cancelled-replay", 2);
+    const c = await checkout(t);
+    await expire();
+    await cancel(c);
+    const deliver = deliverer(t, c);
+
+    const concurrent = await Promise.all([deliver("notify"), deliver("return")]);
+    expect(concurrent.every((response) => response.status === 200 || response.status === 503)).toBe(true);
+    for (const source of ["notify", "return", "notify"]) expect((await deliver(source)).status).toBe(200);
+    for (const eventId of [`${c.tradeNo}:1`, "retry-replay", "reconcile-replay"]) {
+      await processPaymentWebhook(paid(t, c, eventId));
+    }
+    // Two unclaimed deliveries at once still converge.
+    await Promise.all([processPaymentWebhook(paid(t, c)), processPaymentWebhook(paid(t, c))]);
+
+    const state = await oversoldState(t, c);
+    expect(await db.paymentTransaction.count({ where: { vendorId: t.vendor.id } })).toBe(1);
+    expect(state.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS });
+    expect(state.order.status).toBe("cancelled");
+    expect(state.reconciliation).toHaveLength(1);
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toHaveLength(1);
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.paid")).toHaveLength(0);
+    expect(await db.auditLog.count({ where: { vendorId: t.vendor.id, action: "payment_oversold_recorded" } })).toBe(1);
+    expect(await db.webhookEvent.count({ where: { vendorId: t.vendor.id, eventId: `${c.tradeNo}:1`, status: "processed" } })).toBe(1);
+    expect(await stock(t.product.id)).toBe(2);
+    expect(oversoldAlerts()).toHaveLength(1);
+  });
+
+  it("stays inside its tenant: another vendor cannot claim the cancelled order's payment, and each vendor's record is its own", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "demo");
+    const a = await tenant("cancelled-tenant-a", 1);
+    const b = await tenant("cancelled-tenant-b", 1);
+    const ca = await checkout(a);
+    const cb = await checkout(b);
+    await expire();
+    await cancel(ca);
+    await cancel(cb);
+
+    // A callback naming vendor B for A's order number is not A's payment.
+    const crossed = await deliverer(a, ca, b.vendor.id)("notify");
+    expect(crossed.status).not.toBe(200);
+    const aBefore = await oversoldState(a, ca);
+    expect(aBefore.transaction.status).toBe("expired");
+    expect(aBefore.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(aBefore.reconciliation).toHaveLength(0);
+    expect(oversoldAlerts()).toHaveLength(0);
+
+    await processPaymentWebhook(paid(a, ca));
+    await processPaymentWebhook(paid(b, cb));
+
+    const [aState, bState] = await Promise.all([oversoldState(a, ca), oversoldState(b, cb)]);
+    expect(aState.reconciliation).toEqual([expect.objectContaining({ vendorId: a.vendor.id })]);
+    expect(bState.reconciliation).toEqual([expect.objectContaining({ vendorId: b.vendor.id })]);
+    for (const [t, c] of [[a, ca], [b, cb]] as const) {
+      expect(await db.commerceOrderEvent.count({ where: { vendorId: t.vendor.id, eventType: "payment.oversold" } })).toBe(1);
+      const work = await db.webhookEvent.findMany({ where: { vendorId: t.vendor.id, eventId: { startsWith: "manual:oversold:" } } });
+      expect(work.map((event) => event.eventId)).toEqual([oversoldReconciliationEventId(c.transactionId)]);
+    }
+    expect([await stock(a.product.id), await stock(b.product.id)]).toEqual([1, 1]);
+  });
+
+  it("a full PayUni refund closes the work item; the order stays cancelled with no order refund and no stock change", async () => {
+    const t = await tenant("cancelled-refund", 3);
+    const c = await checkout(t, { provider: "payuni" });
+    await expire();
+    await cancel(c);
+    await processPaymentWebhook(paid(t, c));
+    expect((await oversoldState(t, c)).reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_STATUS })]);
+
+    await expect(executePayUniRefund({
+      db, vendorId: t.vendor.id, transactionId: c.transactionId, refundAmountCents: PRICE_CENTS, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      reason: "合成：訂單已取消", actor: { id: "synthetic-finance", label: "platform_admin" },
+    })).resolves.toMatchObject({ disposition: "completed", transaction: { status: "refunded", refundedAmountCents: PRICE_CENTS } });
+
+    const state = await oversoldState(t, c);
+    expect(state.order).toMatchObject({ status: "cancelled", paidAmountCents: 0, refundedAmountCents: 0 });
+    expect(await db.commerceOrderRefund.count({ where: { vendorId: t.vendor.id } })).toBe(0);
+    expect(state.orderEvents.filter((event) => event.eventType === "refund.oversold")).toEqual([
+      expect.objectContaining({ sanitizedData: expect.objectContaining({ paymentTransactionId: c.transactionId, amountCents: PRICE_CENTS, cumulativeAmountCents: PRICE_CENTS }) }),
+    ]);
+    expect(state.reconciliation).toEqual([expect.objectContaining({ status: MANUAL_RECONCILIATION_RESOLVED_STATUS, errorMessage: "Resolved by full refund of the oversold payment" })]);
+    expect(state.reservation.status).toBe("released");
+    expect(await stock(t.product.id)).toBe(3);
+  });
+
+  it("an order already paid and delivered, then cancelled by a data fix: paid replays change nothing and delivered stock is not returned", async () => {
+    const t = await tenant("cancelled-after-paid", 1);
+    // Paid inside the payment window: the reservation is committed, stock 0.
+    const c = await checkout(t, { createdAt: new Date() });
+    await processPaymentWebhook(paid(t, c));
+    const before = await oversoldState(t, c);
+    expect(before.order.status).toBe("paid");
+    expect(before.reservation.status).toBe("committed");
+    expect(await stock(t.product.id)).toBe(0);
+    const fulfilledBefore = await fulfilmentCounts(t, c);
+    await cancel(c);
+
+    // The same event again takes the existing idempotent path (the order event
+    // already exists); another event id for the paid payment is refused by
+    // the cancelled order and rolls back, as before A8-04.
+    await processPaymentWebhook(paid(t, c));
+    for (const eventId of ["retry-replay", "reconcile-replay"]) {
+      await expect(processPaymentWebhook(paid(t, c, eventId))).rejects.toThrow("Cancelled orders cannot be paid.");
+    }
+
+    const after = await oversoldState(t, c);
+    expect(after.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS });
+    expect(after.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(after.order.status).toBe("cancelled");
+    expect(after.reservation).toMatchObject({ status: "committed", releaseReason: null });
+    expect(after.reconciliation).toHaveLength(0);
+    expect(after.orderEvents.map((event) => event.eventType)).toEqual(before.orderEvents.map((event) => event.eventType));
+    expect(await stock(t.product.id)).toBe(0);
+    expect(await fulfilmentCounts(t, c)).toEqual(fulfilledBefore);
+    expect(await db.auditLog.count({ where: { vendorId: t.vendor.id, action: "payment_oversold_recorded" } })).toBe(0);
+    expect(oversoldAlerts()).toHaveLength(0);
+  });
+
+  it("refuses to release a committed reservation: delivered stock is never added back (classified inventory_conflict)", async () => {
+    const t = await tenant("cancelled-committed", 1);
+    const c = await checkout(t, { createdAt: new Date() });
+    await processPaymentWebhook(paid(t, c));
+    await cancel(c);
+
+    const error = await db.$transaction(
+      (tx) => applyCancelledOrderPaidInventory(tx, { transaction: { id: c.transactionId, vendorId: t.vendor.id }, now: new Date() }),
+      { isolationLevel: "Serializable" },
+    ).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(CANCELLED_ORDER_COMMITTED_RESERVATION);
+    expect(classifyPaymentWebhookFailure(error)).toBe("inventory_conflict");
+    expect((await oversoldState(t, c)).reservation).toMatchObject({ status: "committed", releaseReason: null });
+    expect(await stock(t.product.id)).toBe(0);
+  });
+
+  it("a reservation released by order_cancelled cannot be re-acquired by checkout recovery", async () => {
+    const t = await tenant("cancelled-no-reacquire", 1);
+    const c = await checkout(t, { createdAt: new Date() });
+    await cancel(c);
+    await processPaymentWebhook(paid(t, c));
+    expect((await oversoldState(t, c)).reservation).toMatchObject({ status: "released", releaseReason: "order_cancelled" });
+    expect(await stock(t.product.id)).toBe(1);
+
+    const error = await db.$transaction(
+      (tx) => reacquireReleasedCheckoutInventory(tx, { vendorId: t.vendor.id, transactionId: c.transactionId, productId: t.product.id }),
+      { isolationLevel: "Serializable" },
+    ).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(InventoryReservationInputError);
+    expect(await stock(t.product.id)).toBe(1);
+    expect((await oversoldState(t, c)).reservation).toMatchObject({ status: "released", releaseReason: "order_cancelled" });
+  });
+
+  it("two paid notifications at once while the reservation still holds stock: the unit comes back once, one work item, one alert", async () => {
+    const t = await tenant("cancelled-held-race", 1);
+    const c = await checkout(t, { createdAt: new Date() });
+    expect(await stock(t.product.id)).toBe(0);
+    await cancel(c);
+
+    // No WebhookEvent claim: both enter the Serializable payment transaction.
+    const results = await Promise.allSettled([
+      processPaymentWebhook(paid(t, c)),
+      processPaymentWebhook(paid(t, c, "cancelled-held-race-2")),
+    ]);
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("paid");
+    expect(state.order.status).toBe("cancelled");
+    expect(state.reservation).toMatchObject({ status: "released", releaseReason: "order_cancelled" });
+    expect(await stock(t.product.id)).toBe(1);
+    expect(state.reconciliation).toHaveLength(1);
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toHaveLength(1);
+    expect(await db.auditLog.count({ where: { vendorId: t.vendor.id, action: "payment_oversold_recorded" } })).toBe(1);
+    expect(oversoldAlerts()).toHaveLength(1);
+  });
+
+  it("a draft order receiving a paid event still fails and rolls back (not recorded as a cancelled-order payment)", async () => {
+    const t = await tenant("draft-paid", 1);
+    const c = await checkout(t, { createdAt: new Date() });
+    await db.commerceOrder.update({ where: { id: c.orderId }, data: { status: "draft" } });
+
+    await expect(processPaymentWebhook(paid(t, c))).rejects.toThrow("Order cannot accept this payment transition.");
+
+    const state = await oversoldState(t, c);
+    expect(state.transaction.status).toBe("pending");
+    expect(state.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(state.order.status).toBe("draft");
+    expect(state.reservation.status).toBe("reserved");
+    expect(state.reconciliation).toHaveLength(0);
+    expect(state.orderEvents.some((event) => event.eventType === "payment.oversold")).toBe(false);
+    expect(await stock(t.product.id)).toBe(0);
+    expect(oversoldAlerts()).toHaveLength(0);
+  });
+
+  it("an order that is not cancelled still takes the normal paid path (control)", async () => {
+    const t = await tenant("cancelled-control", 2);
+    const c = await checkout(t);
+    await expire();
+
+    await processPaymentWebhook(paid(t, c));
+
+    const state = await oversoldState(t, c);
+    expect(state.order.status).toBe("paid");
+    expect(state.reservation.status).toBe("committed");
+    expect(state.reconciliation).toHaveLength(0);
+    expect(state.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(await stock(t.product.id)).toBe(1);
   });
 });
