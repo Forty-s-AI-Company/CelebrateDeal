@@ -24,6 +24,7 @@ import {
 } from "@/lib/payment-webhook-manual-reconciliation-close";
 import type { PayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
+import { oversoldOrderReason } from "@/lib/oversold-payment-state";
 import { PAYUNI_REFUND_ERROR_MESSAGES } from "@/lib/payuni-refund-outcome";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
@@ -155,12 +156,19 @@ type OversoldPayment = {
  * refund itself goes through the one platform refund action, which re-reads
  * and validates everything and returns here.
  */
-function OversoldRefundCard({ eventId, open, payment, defaults }: {
+function OversoldRefundCard({ eventId, open, payment, defaults, cancelledOrder }: {
   eventId: string;
   open: boolean;
   payment: OversoldPayment | null;
   defaults: RefundFormDefaults | undefined;
+  /**
+   * A8-04: the payment's order is cancelled (same refund work, different
+   * wording). Read from the order status, the same basis as the buyer and
+   * merchant pages (oversoldOrderReason).
+   */
+  cancelledOrder: boolean;
 }) {
+  const subject = cancelledOrder ? "訂單取消後才收到款項" : "付款後商品已售完";
   const refundSearch = refundSearchHref({ query: payment?.orderNumber ?? null });
   const remainingCents = payment ? payment.grossAmountCents - payment.refundedAmountCents : 0;
   const refundable = Boolean(payment)
@@ -170,10 +178,12 @@ function OversoldRefundCard({ eventId, open, payment, defaults }: {
     && remainingCents > 0;
   return (
     <Card className="mb-6 border-orange-200 bg-orange-50">
-      <h2 className="font-semibold text-orange-950">{open ? "付款後商品已售完：待退款" : "付款後商品已售完（已結案）"}</h2>
+      <h2 className="font-semibold text-orange-950">{open ? `${subject}：待退款` : `${subject}（已結案）`}</h2>
       {open ? (
         <p className="mt-1 text-sm leading-6 text-orange-900">
-          買家的款項已確認收到，但商品在付款完成前已售完，訂單不會成立、不會出貨或開通。請把款項全額退給買家。
+          {cancelledOrder
+            ? "買家的款項已確認收到，但這筆訂單在付款完成前已取消，不會出貨或開通。請把款項全額退給買家。"
+            : "買家的款項已確認收到，但商品在付款完成前已售完，訂單不會成立、不會出貨或開通。請把款項全額退給買家。"}
           在本系統完成全額退款後，這筆事件會自動結案；若是在金流後台退款，請回到這裡用「已在金流後台全額退款給買家」結案。
         </p>
       ) : (
@@ -197,7 +207,7 @@ function OversoldRefundCard({ eventId, open, payment, defaults }: {
       {refundable && payment ? (
         <div className="mt-2 md:max-w-xl">
           <p className="text-sm font-medium text-orange-950">
-            也可以直接在這裡退款，完成後會回到本頁。已預填全額退款，金流費與平台費也全數退回商家（售完不是成立的銷售，商家不負擔任何費用）。
+            也可以直接在這裡退款，完成後會回到本頁。已預填全額退款，金流費與平台費也全數退回商家（{cancelledOrder ? "已取消的訂單" : "售完"}不是成立的銷售，商家不負擔任何費用）。
           </p>
           <RefundTransactionForm
             transactionId={payment.id}
@@ -345,6 +355,11 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
   );
 }
 
+/** A8-04: the oversold payment belongs to an order that was cancelled before it was paid. */
+function isCancelledOrderPayment(payment: { primaryCommerceOrder: { status: string } | null } | null) {
+  return oversoldOrderReason(payment?.primaryCommerceOrder?.status ?? "") === "order_cancelled";
+}
+
 export default async function AdminBillingWebhookDetailPage({
   params,
   searchParams,
@@ -383,9 +398,12 @@ export default async function AdminBillingWebhookDetailPage({
         id: true, vendorId: true, status: true, orderNumber: true, providerName: true, currency: true,
         grossAmountCents: true, refundedAmountCents: true, gatewayFeeCents: true, platformFeeCents: true,
         _count: { select: { refunds: { where: { status: "pending" } } } },
+        // The order is reached through the payment's vendor-bound relation.
+        primaryCommerceOrder: { select: { status: true } },
       },
     })
     : null;
+  const oversoldForCancelledOrder = isCancelledOrderPayment(oversoldPayment);
   // A7 review M-1: an oversold refund returns the remaining amount and both remaining fees.
   const oversoldDefaults = oversoldPayment && event.status === MANUAL_RECONCILIATION_STATUS
     ? (await loadOversoldRefundDefaults(getDb(), [oversoldPayment])).get(oversoldPayment.id)
@@ -452,7 +470,7 @@ export default async function AdminBillingWebhookDetailPage({
         <p role="alert" data-testid="webhook-refund-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">{refundError}</p>
       ) : null}
 
-      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} /> : null}
+      {oversold ? <OversoldRefundCard eventId={event.id} open={event.status === MANUAL_RECONCILIATION_STATUS} payment={oversoldPayment} defaults={oversoldDefaults} cancelledOrder={oversoldForCancelledOrder} /> : null}
 
       {refundCompletion ? <RefundCompletionCard open={event.status === MANUAL_RECONCILIATION_STATUS} payment={refundCompletionPayment} failure={refundCompletionFailureCategory(event.payload)} /> : null}
 

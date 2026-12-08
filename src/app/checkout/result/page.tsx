@@ -13,7 +13,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { enterStudentPortalFromCheckoutAction } from "@/app/actions/student-portal-actions";
 import { LineLoginButton } from "@/components/line-login-button";
 import { formatCurrency } from "@/lib/format";
-import { OVERSOLD_BUYER_PRESENTATION, oversoldOrderView, oversoldRefundText, type OversoldPaymentState } from "@/lib/oversold-payment-state";
+import { oversoldBuyerPresentation, oversoldOrderView, oversoldRefundText, type OversoldPaymentState } from "@/lib/oversold-payment-state";
 import { oversoldPaymentsClosedAtProvider } from "@/lib/oversold-order-read";
 
 export const dynamic = "force-dynamic";
@@ -149,7 +149,7 @@ export default async function PaymentResultPage({ searchParams }: {
                   </div>
                   {oversold ? (
                     <span className={`rounded-full px-3 py-1 text-xs font-semibold ${oversoldBadgeTone(oversold)}`}>
-                      {OVERSOLD_BUYER_PRESENTATION[oversold].label}
+                      {oversoldBuyerPresentation(oversold, grant.order.status).label}
                     </span>
                   ) : (
                     <span className={`rounded-full px-3 py-1 text-xs font-semibold ${orderStatusTone(grant.order.status)}`}>
@@ -159,7 +159,7 @@ export default async function PaymentResultPage({ searchParams }: {
                 </div>
                 {oversold ? (
                   <p role="status" className={`mt-4 rounded-lg border p-3 text-sm leading-6 ${oversold === "pending_refund" ? "border-orange-200 bg-orange-50 text-orange-950" : "border-slate-200 bg-slate-50 text-slate-800"}`}>
-                    {OVERSOLD_BUYER_PRESENTATION[oversold].message}
+                    {oversoldBuyerPresentation(oversold, grant.order.status).message}
                   </p>
                 ) : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
