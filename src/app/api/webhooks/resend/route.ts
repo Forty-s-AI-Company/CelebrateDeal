@@ -14,6 +14,10 @@ import { resendWebhookSecretFromEnv, verifyResendWebhookSignature } from "@/lib/
  * - A verified event that is unreadable, of another type, or for an unknown
  *   message is acknowledged with 200 so the provider does not retry it
  *   forever; only a processing failure is 500.
+ * - A9-05: an event that names no known message while a send is still waiting
+ *   for its message id to be written back answers 503, so the provider
+ *   redelivers it (Resend retries a non-2xx response: seconds, then minutes).
+ *   That window ends with the send, so the retries stop on their own.
  *
  * Logs carry the event type and outcome only: never the body, the address,
  * the signature or the secret.
@@ -76,6 +80,10 @@ export async function POST(request: Request) {
       outcome: event.outcome,
       occurredAt: event.occurredAt,
     });
+    if (result.status === "awaiting_send_record") {
+      logEvent({ outcome: result.status, type: event.type, status: 503 });
+      return respond(503, { error: "Delivery record is not ready, retry later" });
+    }
     if (result.status === "unknown_delivery" || result.status === "ambiguous_delivery" || result.status === "not_provider_accepted") {
       logEvent({ outcome: result.status, type: event.type, status: 200 });
     }

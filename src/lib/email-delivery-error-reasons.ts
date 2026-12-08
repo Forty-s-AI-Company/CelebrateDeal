@@ -11,6 +11,8 @@ import {
   EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE,
   EMAIL_PROVIDER_COMPLAINED_CODE,
   EMAIL_PROVIDER_DELIVERY_DELAYED_CODE,
+  EMAIL_PROVIDER_FAILED_CODE,
+  EMAIL_PROVIDER_SUPPRESSED_CODE,
 } from "@/lib/email-delivery-status";
 
 /**
@@ -68,6 +70,9 @@ const REASONS: Readonly<Record<string, Reason>> = {
   },
   [EMAIL_PROVIDER_BOUNCED_PERMANENT_CODE]: error("這封信被退回：收件地址不存在或無法收信。之後不會再寄到這個地址。"),
   [EMAIL_PROVIDER_COMPLAINED_CODE]: error("收件者把這封信回報為垃圾信。之後不會再寄到這個地址。"),
+  // A9-05: the provider could not send it, or skipped an address on its own list.
+  [EMAIL_PROVIDER_FAILED_CODE]: error("寄送服務未能寄出這封信（例如寄送額度已滿或寄送設定有問題），系統不會自動重寄。請確認寄送設定，或聯絡客服。"),
+  [EMAIL_PROVIDER_SUPPRESSED_CODE]: error("寄送服務判斷這個收件地址無法寄達（先前曾退信或被回報為垃圾信），這封信沒有寄出。請確認地址是否正確。"),
   // A7-02 (SEC-09): the platform-wide cap per mailbox, not this merchant's limit.
   [REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE]: {
     text: "平台防濫用保護，這封暫未寄出。報名仍然有效；對方稍後再送出一次同樣的報名就會寄出，或可在這裡按「補寄一次」。",

@@ -36,7 +36,9 @@ export type EmailDeliveryStatusFilter =
   | "delivered"
   | "delivery_delayed"
   | "bounced"
-  | "complained";
+  | "complained"
+  | "provider_failed"
+  | "provider_suppressed";
 
 export type EmailDeliveryTriggerFilter =
   | "ALL"
@@ -94,7 +96,7 @@ const DELIVERY_ID_PATTERN = /^[A-Za-z0-9_-]{1,160}$/u;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 const STATUS_FILTERS = new Set<EmailDeliveryStatusFilter>([
   "ALL", "ATTENTION", "queued", "sending", "sent", "failed", "exhausted", "suppressed", "superseded",
-  "delivered", "delivery_delayed", "bounced", "complained",
+  "delivered", "delivery_delayed", "bounced", "complained", "provider_failed", "provider_suppressed",
 ]);
 const TRIGGER_FILTERS = new Set<EmailDeliveryTriggerFilter>([
   "ALL", "registration_confirmed", "form_submission_verification", "live_reminder", "post_live_followup", "sequence_email", "automation_step",

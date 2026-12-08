@@ -38,6 +38,9 @@ const KNOWN_CODES = [
   "provider_bounced_temporary",
   "provider_bounced_permanent",
   "provider_complained",
+  // A9-05: the provider could not send it, or skipped an address on its own list.
+  "provider_failed",
+  "provider_suppressed",
 ];
 
 /** Normal outcomes: nothing went wrong, so they are not shown as red errors (review m3). */
@@ -105,6 +108,7 @@ describe("describeEmailDeliveryError", () => {
       "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
       // WO-D4: the provider webhook writes these through constants.
       "provider_delivery_delayed", "provider_bounced_temporary", "provider_bounced_permanent", "provider_complained",
+      "provider_failed", "provider_suppressed",
       // A7-02: the per-mailbox cap on registration verification e-mails.
       "recipient_verification_limit",
     ];
@@ -199,6 +203,16 @@ describe("provider delivery reports (WO-D4)", () => {
     expect(describeEmailDeliveryError("provider_bounced_temporary")).toContain("之後的信仍會照常寄出");
     expect(describeEmailDeliveryError("provider_bounced_temporary")).not.toContain("不會再寄");
     expect(describeEmailDeliveryReason("provider_delivery_delayed")).toMatchObject({ tone: "info" });
+  });
+
+  it("explains a provider failure or skip in plain words, without promising a stop list or naming the provider (A9-05)", () => {
+    for (const code of ["provider_failed", "provider_suppressed"]) {
+      expect(describeEmailDeliveryReason(code)).toMatchObject({ tone: "error" });
+      const text = describeEmailDeliveryError(code)!;
+      expect(text).not.toContain(code);
+      expect(text).not.toMatch(/resend/i);
+      expect(text).not.toContain("之後不會再寄");
+    }
   });
 
   it("does not call every stopped address an unsubscribe (review m3)", () => {

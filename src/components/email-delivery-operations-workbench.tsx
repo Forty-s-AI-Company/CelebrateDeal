@@ -33,6 +33,8 @@ const statusPresentation: Record<string, { label: string; tone: "blue" | "orange
   delivery_delayed: { label: "延遲", tone: "orange" },
   bounced: { label: "已退信", tone: "red" },
   complained: { label: "已投訴", tone: "red" },
+  provider_failed: { label: "未能寄出", tone: "red" },
+  provider_suppressed: { label: "寄送服務略過", tone: "red" },
 };
 
 const triggerLabel: Record<string, string> = {
@@ -268,6 +270,8 @@ export function EmailDeliveryOperationsWorkbench({
               <option value="delivery_delayed">延遲</option>
               <option value="bounced">已退信</option>
               <option value="complained">已投訴</option>
+              <option value="provider_failed">未能寄出</option>
+              <option value="provider_suppressed">寄送服務略過</option>
               <option value="failed">等待自動重試</option>
               <option value="exhausted">寄送失敗</option>
               <option value="suppressed">已停止通知</option>

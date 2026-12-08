@@ -13,6 +13,11 @@ export const EMAIL_DELIVERY_PROVIDER_OUTCOME_STATUSES = [
   "delivery_delayed",
   "bounced",
   "complained",
+  // A9-05: the provider reported it could not send the message (`email.failed`)
+  // or skipped it because the address is on its own do-not-send list
+  // (`email.suppressed`). Neither is retried or requeued from here.
+  "provider_failed",
+  "provider_suppressed",
 ] as const;
 
 export type EmailDeliveryProviderOutcomeStatus = (typeof EMAIL_DELIVERY_PROVIDER_OUTCOME_STATUSES)[number];
@@ -42,3 +47,12 @@ export const EMAIL_PROVIDER_DELIVERY_DELAYED_CODE = "provider_delivery_delayed";
 export const EMAIL_PROVIDER_BOUNCED_PERMANENT_CODE = "provider_bounced_permanent";
 export const EMAIL_PROVIDER_BOUNCED_TEMPORARY_CODE = "provider_bounced_temporary";
 export const EMAIL_PROVIDER_COMPLAINED_CODE = "provider_complained";
+export const EMAIL_PROVIDER_FAILED_CODE = "provider_failed";
+export const EMAIL_PROVIDER_SUPPRESSED_CODE = "provider_suppressed";
+
+/**
+ * How long a claimed (`sending`) delivery keeps its lease. The dispatcher
+ * recovers a claim older than this, and the provider webhook only waits for
+ * the write-back of a provider message id while the claim is younger.
+ */
+export const EMAIL_DELIVERY_LEASE_MS = 10 * 60 * 1_000;

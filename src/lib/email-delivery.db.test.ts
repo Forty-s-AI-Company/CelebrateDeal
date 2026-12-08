@@ -850,6 +850,76 @@ describe("provider bounce and complaint write-back (WO-D4)", () => {
     expect(await getDb().auditLog.count({ where: { action: "email_delivery_provider_event" } })).toBe(before);
   });
 
+  it("records a signed email.failed and email.suppressed without touching the vendor's stop list (A9-05)", async () => {
+    vi.stubEnv("RESEND_WEBHOOK_SECRET", `${["wh", "sec"].join("")}_${WEBHOOK_KEY.toString("base64")}`);
+    const vendor = await createVendor();
+    const failed = await sentConfirmation(vendor, "a9-failed");
+    const skipped = await sentConfirmation(vendor, "a9-skipped");
+    const failedBody = JSON.stringify({ type: "email.failed", created_at: new Date().toISOString(), data: { email_id: failed.providerMessageId, to: [LEAD_EMAIL], failed: { reason: "synthetic" } } });
+    const skippedBody = JSON.stringify({ type: "email.suppressed", created_at: new Date().toISOString(), data: { email_id: skipped.providerMessageId, to: [LEAD_EMAIL] } });
+    expect((await POST(signedResendRequest(failedBody))).status).toBe(200);
+    expect((await POST(signedResendRequest(skippedBody))).status).toBe(200);
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: failed.id } })).toMatchObject({ status: "provider_failed", lastErrorCode: "provider_failed" });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: skipped.id } })).toMatchObject({ status: "provider_suppressed", lastErrorCode: "provider_suppressed" });
+    expect(await suppressionOf(vendor.id)).toBeNull();
+
+    // Replays and a late delivered change nothing; one audit row each.
+    expect((await POST(signedResendRequest(failedBody))).status).toBe(200);
+    await applyEmailProviderOutcome({ providerMessageId: failed.providerMessageId, outcome: DELIVERED });
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: failed.id } })).toMatchObject({ status: "provider_failed" });
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_provider_event", targetId: failed.id } })).toBe(1);
+
+    // The address is not blocked: the next mail still goes out, a sign-in link too.
+    const [next] = await queueConfirmations(vendor, "a9-after-failed", 1);
+    expect(await dispatchEmailDelivery(next!)).toEqual({ status: "sent" });
+
+    // The merchant sees them under their own filter, and cannot requeue them.
+    const result = await loadEmailDeliverySearchResult(vendor.id, { query: "", status: "provider_failed", trigger: "ALL", page: 1 });
+    expect(result.items).toEqual([expect.objectContaining({ id: failed.id, status: "provider_failed", canRetry: false })]);
+    await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: skipped.id, actorId: "member-1", actorLabel: "owner" }))
+      .resolves.toEqual({ status: "ineligible" });
+  });
+
+  it("answers 503 for an event that beats the provider-id write-back, then applies the redelivery (A9-05)", async () => {
+    vi.stubEnv("RESEND_WEBHOOK_SECRET", `${["wh", "sec"].join("")}_${WEBHOOK_KEY.toString("base64")}`);
+    const vendor = await createVendor();
+    const [id] = await queueConfirmations(vendor, "a9-early", 1);
+    const providerMessageId = `re-a9-early-${id!.slice(-12)}`;
+    // Claimed and handed to the provider, but the id is not written back yet.
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "sending", claimedAt: new Date(), providerMessageId: null } });
+    const body = JSON.stringify({ type: "email.delivered", created_at: new Date().toISOString(), data: { email_id: providerMessageId, to: [LEAD_EMAIL] } });
+    expect((await POST(signedResendRequest(body))).status).toBe(503);
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: id! } })).toMatchObject({ status: "sending" });
+
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "sent", providerMessageId, claimedAt: null, sentAt: new Date() } });
+    expect((await POST(signedResendRequest(body))).status).toBe(200);
+    expect(await getDb().emailDelivery.findUniqueOrThrow({ where: { id: id! } })).toMatchObject({ status: "delivered" });
+    // Redelivered a second time: still 200, nothing more changes.
+    expect((await POST(signedResendRequest(body))).status).toBe(200);
+    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "email_delivery_provider_event", targetId: id! } })).toBe(1);
+
+    // A claim older than its lease no longer holds events back (it is recovered by the dispatcher).
+    const [stale] = await queueConfirmations(vendor, "a9-stale", 1);
+    await getDb().emailDelivery.update({ where: { id: stale! }, data: { status: "sending", claimedAt: new Date(Date.now() - 11 * 60_000), providerMessageId: null } });
+    const unrelated = JSON.stringify({ type: "email.delivered", created_at: new Date().toISOString(), data: { email_id: `re-a9-unrelated-${vendor.id}` } });
+    expect((await POST(signedResendRequest(unrelated))).status).toBe(200);
+  });
+
+  it("rejects a bad signature with 401 even while a send is in flight (A9-05)", async () => {
+    vi.stubEnv("RESEND_WEBHOOK_SECRET", `${["wh", "sec"].join("")}_${WEBHOOK_KEY.toString("base64")}`);
+    const vendor = await createVendor();
+    const [id] = await queueConfirmations(vendor, "a9-badsig", 1);
+    await getDb().emailDelivery.update({ where: { id: id! }, data: { status: "sending", claimedAt: new Date(), providerMessageId: null } });
+    const body = JSON.stringify({ type: "email.delivered", data: { email_id: "re-a9-badsig" } });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const forged = new Request("https://g7-07.example.test/api/webhooks/resend", {
+      method: "POST",
+      headers: { "svix-id": "msg_forged", "svix-timestamp": timestamp, "svix-signature": `v1,${signResendWebhookPayload(Buffer.alloc(24, 3), "msg_forged", timestamp, body)}` },
+      body,
+    });
+    expect((await POST(forged)).status).toBe(401);
+  });
+
   it("still counts reported mail as sent: daily usage, filters and no manual requeue", async () => {
     const vendor = await createVendor();
     const delivered = await sentConfirmation(vendor, "d4-usage-delivered");
