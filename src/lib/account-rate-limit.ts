@@ -50,6 +50,16 @@ export const ACCOUNT_RATE_LIMITS = {
   // WO-D1: registrant, customer and order CSV downloads per account, shared
   // across the three exports (src/lib/personal-data-export.ts).
   personal_data_export: { limit: 5, windowMs: 60_000 },
+  // A7-06, not an account limit: entries into one lucky draw run from one
+  // network + browser (keyed by run and a hash of IP and User-Agent) for a
+  // viewer with no verified registration. It bounds repeat entries after the
+  // admission cookie is cleared, while still letting a few viewers behind one
+  // NAT share it. Nothing but the hash is stored.
+  live_draw_entry_source: { limit: 3, windowMs: 60 * 60_000 },
+  // Looser cap on the same entries per run and network only (no User-Agent),
+  // so changing the User-Agent per request does not lift the limit entirely.
+  // Viewers behind one NAT share it, hence far above the per-browser cap.
+  live_draw_entry_ip: { limit: 20, windowMs: 60 * 60_000 },
   // A7-01 (SEC-07): image upload presigns per member and per vendor
   // (src/lib/image-upload-lifecycle.ts). Generous for building a page with
   // many pictures, but bounds unconfirmed uploads and storage cost.
@@ -152,6 +162,24 @@ export async function consumeAccountRateLimit(
     count,
     retryAfterSeconds: Math.max(1, Math.ceil(Number(row.retryAfterSeconds))),
   };
+}
+
+/**
+ * Gives back one attempt counted by `consumeAccountRateLimit`, for work that
+ * was counted up front but did not complete (best effort, never goes below
+ * zero; a bucket that held a single attempt is removed).
+ *
+ * Never use this for a security limit (login, MFA, recovery, magic links ...):
+ * refunding would let failed attempts go uncounted. The type therefore only
+ * accepts the two lucky-draw entry scopes, whose attempts are meant to count
+ * entries that happened, not tries.
+ */
+export type RefundableAccountRateLimitScope = "live_draw_entry_source" | "live_draw_entry_ip";
+
+export async function refundAccountRateLimit(scope: RefundableAccountRateLimitScope, subject: string, db: RawClient = getDb()) {
+  const keyHash = accountRateLimitKeyHash(scope, subject);
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
+  await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
 }
 
 /**

@@ -31,8 +31,8 @@ function failure(error: unknown) {
   if (error instanceof z.ZodError) return json({ error: "Invalid private chat request" }, 400);
   return json({ error: "Private chat unavailable" }, 500);
 }
-function proof(request: Request, ipAddress: string | null) {
-  return { admissionToken: liveViewerTokenFromRequest(request), chatSessionToken: chatSessionTokenFromRequest(request), ipAddress };
+function proof(request: Request, ipAddress: string | null, liveId: string) {
+  return { admissionToken: liveViewerTokenFromRequest(request, liveId), chatSessionToken: chatSessionTokenFromRequest(request), ipAddress };
 }
 
 export async function GET(request: Request) {
@@ -43,7 +43,7 @@ export async function GET(request: Request) {
   const parsed = PrivateViewerChatQuery.safeParse(Object.fromEntries(query));
   if (!parsed.success) return json({ error: "Invalid private chat request" }, 400);
   try {
-    const page = await listPrivateViewerChat(getDb(), { ...parsed.data, ...proof(request, gate.ipAddress) });
+    const page = await listPrivateViewerChat(getDb(), { ...parsed.data, ...proof(request, gate.ipAddress, parsed.data.liveId) });
     // Mint a write token only after this viewer's conversation was authorized.
     return json({ ...page, csrfToken: await getCsrfToken() });
   } catch (error) { return failure(error); }
@@ -54,7 +54,7 @@ export async function POST(request: Request) {
   if (!parsed.success) return json({ error: "Invalid private chat request" }, 400);
   if (!await verifyCsrfToken(parsed.data.csrfToken)) return json({ error: "Invalid private chat token" }, 403);
   try {
-    const result = await createPrivateViewerChat(getDb(), { ...parsed.data, ...proof(request, gate.ipAddress) });
+    const result = await createPrivateViewerChat(getDb(), { ...parsed.data, ...proof(request, gate.ipAddress, parsed.data.liveId) });
     return json(result.message, result.created ? 201 : 200);
   } catch (error) { return failure(error); }
 }

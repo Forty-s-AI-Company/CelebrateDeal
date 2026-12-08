@@ -68,6 +68,31 @@ export const EMAIL_DAILY_LIMIT_MARKETING_SHARE = 0.8;
 export const EMAIL_DAILY_LIMIT_DEFERRED_CODE = "daily_limit_deferred";
 /** Final `lastErrorCode` (status `suppressed`) of a reminder not sent because the limit was reached. */
 export const EMAIL_DAILY_LIMIT_SKIPPED_CODE = "daily_limit_skipped";
+
+/**
+ * A7-02 (SEC-09): registration verification e-mails one mailbox may be sent
+ * across every vendor and form, in a rolling hour and a rolling 24 hours.
+ * Anyone can type any address into a public form, so without a cap the
+ * platform could be used to flood someone's inbox. A real person registers
+ * for a handful of events at a time, and a repeated submission of the same
+ * registration never sends a second e-mail, so 5 and 20 leave ample room.
+ */
+export const REGISTRATION_VERIFICATION_RECIPIENT_HOURLY_LIMIT = 5;
+export const REGISTRATION_VERIFICATION_RECIPIENT_DAILY_LIMIT = 20;
+/**
+ * Final `lastErrorCode` (status `suppressed`) of a verification e-mail the cap
+ * held back. The registration itself succeeds; submitting it again once the
+ * mailbox is under the cap sends this same e-mail.
+ */
+export const REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE = "recipient_verification_limit";
+/**
+ * A7-02 recheck R-1: a vendor's hand resends ("補寄一次") of verification
+ * e-mails the cap held back. Each bypasses the per-mailbox cap, so they have
+ * their own: one per mailbox per vendor in any 24 hours, and this many per
+ * vendor in any 24 hours.
+ */
+export const RECIPIENT_LIMIT_RELEASES_PER_MAILBOX_PER_VENDOR_DAILY = 1;
+export const RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY = 20;
 /** dispatchEmailDelivery results (also allowed job response statuses). */
 export const EMAIL_DAILY_LIMIT_DEFERRED_STATUS = "deferred_daily_limit" as const;
 export const EMAIL_DAILY_LIMIT_SKIPPED_STATUS = "skipped_daily_limit" as const;

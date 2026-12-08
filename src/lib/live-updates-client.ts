@@ -29,7 +29,7 @@ export type LiveUpdatesViewer = {
 export type LiveUpdatesPayload = {
   cursor: string | null;
   nextPollMs: number;
-  chat?: { messages: ViewerRuntimeMessage[]; reset: boolean; viewer: LiveUpdatesViewer };
+  chat?: { messages: ViewerRuntimeMessage[]; reset: boolean; hiddenIds: string[]; viewer: LiveUpdatesViewer };
   interactions?: { runs: unknown[]; spotlight: unknown | null };
 };
 
@@ -87,7 +87,9 @@ export function parseLiveUpdatesPayload(value: unknown): LiveUpdatesPayload | nu
     if (messages.length !== chat.messages.length) return null;
     const viewer = parseLiveUpdatesViewer(chat.viewer);
     if (!viewer) return null;
-    payload.chat = { messages, reset: chat.reset, viewer };
+    // Optional so an older server payload still parses.
+    const hiddenIds = Array.isArray(chat.hiddenIds) ? chat.hiddenIds.filter((id): id is string => typeof id === "string") : [];
+    payload.chat = { messages, reset: chat.reset, hiddenIds, viewer };
   }
   if (value.interactions !== undefined) {
     const interactions = value.interactions;

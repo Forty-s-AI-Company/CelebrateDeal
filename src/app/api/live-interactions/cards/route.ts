@@ -37,7 +37,7 @@ async function handle(request: Request, writing: boolean) {
     const parsed = writing ? CardAnswerSchema.safeParse(await readJsonBody(request, 8192)) : CardScopeSchema.safeParse(Object.fromEntries(params));
     if (!parsed.success) return json({ error: "Invalid answer" }, 400);
     const scope = { vendorId: parsed.data.vendorId, liveId: parsed.data.liveId };
-    const token = liveViewerTokenFromRequest(request);
+    const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
     if (!token || !await hasActiveLiveViewerSession(getDb(), { ...scope, token })) return json({ error: "Viewer admission required" }, 401);
     const participant = hashLiveViewerToken(token);
     if (writing) {

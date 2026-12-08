@@ -109,6 +109,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   live_interaction_winner_claimed: "得獎者領獎",
   live_poll_ended: "結束投票",
   live_question_moderated: "審核觀眾提問",
+  live_chat_message_hidden: "隱藏直播留言",
+  live_chat_message_unhidden: "取消隱藏直播留言",
   email_delivery_sent: "寄出信件",
   email_delivery_requeued: "重新排入寄送",
   email_delivery_retry_rejected_stale: "拒絕重寄過期信件",

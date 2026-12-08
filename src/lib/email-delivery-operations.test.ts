@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildEmailDeliveryWhere,
   canManuallyRequeueEmailDelivery,
+  canReleaseRecipientLimitedVerification,
   loadEmailDeliverySearchResult,
   parseEmailDeliverySearchInput,
   requeueEmailDelivery,
@@ -31,6 +32,7 @@ describe("email delivery merchant operations", () => {
       success: true,
       data: { query: "Lead@Example.Test", status: "ATTENTION", trigger: "live_reminder", page: 3 },
       retryDeliveryId: "email_0123456789abcdef0123456789abcdef",
+      releaseDeliveryId: null,
     });
     expect(parseEmailDeliverySearchInput(formData({
       query: "lead@example.test",
@@ -42,8 +44,36 @@ describe("email delivery merchant operations", () => {
       success: true,
       data: { query: "", status: "ALL", trigger: "ALL", page: 1 },
       retryDeliveryId: null,
+      releaseDeliveryId: null,
     });
     expect(parseEmailDeliverySearchInput(formData({ query: "partial recipient" }))).toMatchObject({ success: false });
+  });
+
+  it("parses a one-time resend of a held-back verification e-mail and rejects a malformed id (A7-02 review M-1 C)", () => {
+    expect(parseEmailDeliverySearchInput(formData({
+      status: "suppressed",
+      trigger: "form_submission_verification",
+      operation: "release:email_0123456789abcdef0123456789abcdef",
+      currentPage: "2",
+      page: "7",
+    }))).toEqual({
+      success: true,
+      data: { query: "", status: "suppressed", trigger: "form_submission_verification", page: 2 },
+      retryDeliveryId: null,
+      releaseDeliveryId: "email_0123456789abcdef0123456789abcdef",
+    });
+    expect(parseEmailDeliverySearchInput(formData({ operation: "release:../other vendor" }))).toMatchObject({ success: false });
+  });
+
+  it("offers the one-time resend only for an untouched verification e-mail the per-mailbox cap held back", () => {
+    const held = { status: "suppressed", trigger: "form_submission_verification", lastErrorCode: "recipient_verification_limit", manualRetryCount: 0 };
+    expect(canReleaseRecipientLimitedVerification(held)).toBe(true);
+    expect(canReleaseRecipientLimitedVerification({ ...held, manualRetryCount: 1 })).toBe(false);
+    expect(canReleaseRecipientLimitedVerification({ ...held, status: "queued" })).toBe(false);
+    expect(canReleaseRecipientLimitedVerification({ ...held, trigger: "registration_confirmed" })).toBe(false);
+    expect(canReleaseRecipientLimitedVerification({ ...held, lastErrorCode: "recipient_suppressed" })).toBe(false);
+    // The ordinary retry never picks these rows up.
+    expect(canManuallyRequeueEmailDelivery(held.status, held.lastErrorCode)).toBe(false);
   });
 
   it("allows merchants to filter durable course follow-up deliveries", () => {
@@ -56,6 +86,7 @@ describe("email delivery merchant operations", () => {
       success: true,
       data: { query: "", status: "ALL", trigger: "post_live_followup", page: 1 },
       retryDeliveryId: null,
+      releaseDeliveryId: null,
     });
     expect(buildEmailDeliveryWhere("vendor-1", {
       query: "",
@@ -81,7 +112,11 @@ describe("email delivery merchant operations", () => {
     expect(vendorA).toMatchObject({
       vendorId: "vendor-a",
       recipientHash: expect.any(String),
-      status: { in: ["failed", "exhausted"] },
+      // A7-02 recheck R-2: a verification e-mail the cap held back needs attention too.
+      OR: [
+        { status: { in: ["failed", "exhausted"] } },
+        { status: "suppressed", lastErrorCode: "recipient_verification_limit", manualRetryCount: 0 },
+      ],
     });
     expect(vendorA.recipientHash).not.toBe(vendorB.recipientHash);
     expect(JSON.stringify(vendorA)).not.toContain("Lead@Example.Test");
@@ -133,7 +168,12 @@ describe("email delivery merchant operations", () => {
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", OR: expect.any(Array) }) });
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: { startsWith: "daily_limit_deferred" } }) });
     expect(database.emailDelivery.count).toHaveBeenCalledWith({ where: expect.objectContaining({ vendorId: "vendor-1", lastErrorCode: "daily_limit_skipped" }) });
-    expect(database.emailDelivery.count).toHaveBeenCalledTimes(4);
+    // A7-02 recheck R-4: held-back verification e-mails not resent yet, for this vendor only.
+    expect(database.emailDelivery.count).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", status: "suppressed", lastErrorCode: "recipient_verification_limit", manualRetryCount: 0 },
+    });
+    expect(result.counts.recipientLimitHeld).toBe(51);
+    expect(database.emailDelivery.count).toHaveBeenCalledTimes(5);
     expect(database.emailDelivery.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],

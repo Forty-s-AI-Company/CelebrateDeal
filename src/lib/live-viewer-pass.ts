@@ -20,6 +20,7 @@ import { SERVER_CLOCK_SKEW_SECONDS } from "@/lib/server-clock-skew";
  * usage heartbeats, purchases) keep the authoritative database check.
  */
 
+/** Legacy single-cookie name shared by every Live; now only a read fallback, see liveViewerPassCookieName. */
 export const LIVE_VIEWER_PASS_COOKIE = "celebratedeal_live_pass";
 /** Upper bound on any pass lifetime; the issued expiry is the session's. */
 export const LIVE_VIEWER_PASS_TTL_SECONDS = 2 * 60;
@@ -171,8 +172,15 @@ function readCookieValue(header: string | null, name: string) {
   return null;
 }
 
-export function liveViewerPassFromRequest(request: Request) {
-  const value = readCookieValue(request.headers.get("cookie"), LIVE_VIEWER_PASS_COOKIE);
+/** Per-Live pass cookie name (A7-06): two Lives in one browser no longer overwrite each other's pass. */
+export function liveViewerPassCookieName(liveId: string) {
+  return `${LIVE_VIEWER_PASS_COOKIE}_${createHash("sha256").update(`live-viewer-pass-cookie:${liveId}`).digest("hex").slice(0, 24)}`;
+}
+
+/** The per-Live pass cookie, else the legacy shared one; the pass itself binds vendor, live and admission cookie. */
+export function liveViewerPassFromRequest(request: Request, liveId: string) {
+  const header = request.headers.get("cookie");
+  const value = readCookieValue(header, liveViewerPassCookieName(liveId)) ?? readCookieValue(header, LIVE_VIEWER_PASS_COOKIE);
   return value && value.length <= MAX_PASS_LENGTH ? value : null;
 }
 
@@ -195,7 +203,7 @@ export function liveViewerPassRateLimitIdentity(
   input: { vendorId: string | null; liveId: string | null; admissionToken: string | null | undefined; now?: Date },
 ) {
   if (!input.vendorId || !input.liveId) return null;
-  const claim = verifyLiveViewerPass(liveViewerPassFromRequest(request), {
+  const claim = verifyLiveViewerPass(liveViewerPassFromRequest(request, input.liveId), {
     vendorId: input.vendorId,
     liveId: input.liveId,
     admissionToken: input.admissionToken,

@@ -83,6 +83,17 @@ export function mergeViewerMessages(
   ));
 }
 
+/** One poll's chat half applied to the open list: replace or merge, then drop rows the merchant hid. */
+export function applyViewerUpdate(
+  current: ViewerRuntimeMessage[],
+  update: { messages: ViewerRuntimeMessage[]; reset: boolean; hiddenIds: string[] },
+) {
+  const merged = update.reset ? mergeViewerMessages([], update.messages) : mergeViewerMessages(current, update.messages);
+  if (update.hiddenIds.length === 0) return merged;
+  const hidden = new Set(update.hiddenIds);
+  return merged.filter((message) => !hidden.has(message.id));
+}
+
 export function sortScheduledMessages(messages: ScheduledRuntimeMessage[]) {
   return [...messages].sort((left, right) => left.triggerSec - right.triggerSec || left.id.localeCompare(right.id));
 }
@@ -245,10 +256,11 @@ function LiveChatSession({
   const pollEnabled = enabled && admissionStatus === "admitted" && !paused;
   const handleUpdate = useCallback((payload: LiveUpdatesPayload) => {
     if (!payload.chat) return;
-    const { messages, reset, viewer: nextViewer } = payload.chat;
+    const { messages, reset, hiddenIds, viewer: nextViewer } = payload.chat;
     setViewer(nextViewer);
     // A gap longer than one page replaces the list; otherwise rows merge by id.
-    setViewerMessages((current) => reset ? mergeViewerMessages([], messages) : mergeViewerMessages(current, messages));
+    // Rows the merchant hid are dropped from what is already on screen.
+    setViewerMessages((current) => applyViewerUpdate(current, { messages, reset, hiddenIds }));
   }, []);
   const handleStatus = useCallback((status: LiveUpdatesStatus) => {
     if (status === "ok") {
