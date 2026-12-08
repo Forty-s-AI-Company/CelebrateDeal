@@ -1263,10 +1263,16 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 驗證：loopback 拋棄式 PostgreSQL 16（`celebratedeal_test`，port 55477）先套用到前一條 migration、插入兩筆帶合成雜湊的舊商家，再 `migrate deploy` 本次：兩筆都變成固定字串；之後以 raw SQL 模擬舊程式 INSERT／UPDATE 真實雜湊，都被 trigger 換掉。`scripts/prisma-drift-check.mjs` 99/99（allowlist 不變；Prisma 不 diff trigger／CHECK）、`scripts/migration-order-check.mjs` 通過。測試：`src/app/actions/vendor-password-hash-retired.db.test.ts`（註冊後 raw 欄位是固定字串、雜湊只在 `User` 表；`authenticateUser` 的 vendor 不含雜湊；改密碼後舊雜湊不在任何表；舊程式寫入被 trigger 丟棄；欄位 default／NOT NULL、trigger 啟用、CHECK 已驗證）；審查 MINOR-1 後另加：在 transaction 內暫時移除 CHECK、停用 trigger、插入帶雜湊的舊列，執行從 migration 檔原文讀出的 UPDATE 與 ADD CONSTRAINT，斷言轉換結果與 CHECK 已驗證，最後 rollback）、`src/app/actions/registration-actions.test.ts`、`src/app/api/cron/line-notifications/runtime-binding/route.test.ts`、`scripts/secure-staging-line-notifications.test.mjs`（哨兵商家名稱＝送給 route 的 challenge）、`scripts/staging-payuni-test-vendor.test.ts`、`scripts/staging-payuni-management-prepare.test.ts`。
 - 目前 174 models、179 forward migrations（含本次一條）；既有 SQL／checksum 不變。
 
-## 2026-12-09 Email 一次性驗證碼：帳號層級猜碼鎖與過期列清理（A8-06）
+## 2026-12-08 Email 一次性驗證碼：帳號層級猜碼鎖與過期列清理（A8-06）
 
-沒有新增 model、欄位或 migration（仍是 174 models、179 forward migrations），只記錄 `UserMfaEnrollmentEmailChallenge`（`20261205130000`）與 `AccountRateLimitBucket` 的新不變式。
+本次沒有新增 model、欄位或 migration，只記錄 `UserMfaEnrollmentEmailChallenge`（`20261205130000`）與 `AccountRateLimitBucket` 的新不變式。
 
-- 帳號層級猜碼鎖：同一帳號（不分 session、用途）15 分鐘內累計 10 次錯誤碼，就鎖定 Email 驗證碼的輸入與寄送 1 小時。計數與鎖存在既有的 `AccountRateLimitBucket`（scope `account_email_code_failures`／`account_email_code_lock`，key 是 userId 的 SHA-256），在驗證交易的 `User` 列鎖內累加，所以同一帳號的並行錯誤不會超過上限。上鎖時撤銷該帳號所有未驗證的碼；鎖定期間不讀任何碼，正確碼與錯誤碼得到一樣的回應。正確碼清除計數；完成重設密碼時在同一交易清除計數與鎖（與既有刪除驗證碼列的行為一起）。
+- 帳號層級猜碼鎖（兩層，同一套機制）：同一帳號（不分 session、用途）的錯誤碼同時記兩個計數，key 都是 userId 的 SHA-256，在驗證交易的 `User` 列鎖內累加，所以同一帳號的並行錯誤不會超過上限。
+  - 15 分鐘內累計 10 次（`account_email_code_failures`）：鎖定 Email 驗證碼的輸入與寄送 1 小時（`account_email_code_lock`）；只清 15 分鐘計數，24 小時計數繼續累加。
+  - 24 小時內累計 20 次（`account_email_code_failures_daily`）：鎖定 24 小時（`account_email_code_daily_lock`），清兩個計數。所以即使攻擊者每 15 分鐘只猜 9 次、永遠不碰到第一層，一天最多也只能猜 20 次（原本 #772 的上限是每天 10 組碼 × 每組 5 次 = 50 次）。
+  - 格式不對的輸入也算一次錯誤；沒有可用的碼時送出不計數（沒有東西可猜）。
+  - 上鎖時撤銷該帳號所有未驗證、未過期的碼（已過期的留給清理，避免和每日清理碰到同一批列）；鎖定期間不讀任何碼，正確碼與錯誤碼得到一樣的回應，也不寄新碼。
+  - 正確碼清除兩個計數；完成重設密碼時在同一交易清除兩個計數與兩個鎖（與既有刪除驗證碼列的行為一起）。
 - 過期列清理：建立時間與到期時間都早於 24 小時前的列可以刪除（不論已用、作廢或未用）。24 小時內的列一律保留，因為每帳號每日 10 組的寄送上限是用這些列計數，刪掉會放寬上限。帳號寄新碼時在列鎖內順便刪自己的舊列；`purgeExpiredData`（`/api/cron/data-retention`）每次最多 20 批 × 1000 列刪除所有帳號的舊列（`src/lib/account-email-code-retention.ts`，走 `expiresAt` 索引）。該排程目前仍受 `DATA_RETENTION_ENABLED` 與 `SCHEDULED_JOBS_ENABLE_DATA_RETENTION` 控制。
-- `AccountRateLimitBucket` 的閒置清理（建立新 bucket 時順便刪 24 小時沒動的列）在交易內呼叫時以 `sweepStale: false` 關閉；鎖最長 1 小時，遠小於 24 小時，不會被提前清掉。
+- `AccountRateLimitBucket` 的閒置清理（建立新 bucket 時順便刪 24 小時沒動的列）在交易內呼叫時以 `sweepStale: false` 關閉。
+- 閒置清理不會刪掉仍有效的鎖：鎖列的 `updatedAt` 就是上鎖時間，鎖最長 24 小時，所以只有鎖已到期才會符合「24 小時沒動」。另一個情況是清理和「對同一筆閒置舊鎖列重新上鎖」同時發生：清理的 DELETE 依舊快照挑中這列、等重新上鎖的交易 commit 後，READ COMMITTED 只會用新版本重新檢查外層 WHERE。因此「24 小時沒動」的條件同時寫在外層（不只在子查詢），重新上鎖的列會被保留。這個修正同時適用既有的 `mfa_verification_lock`（TOTP 鎖），DB 測試以兩條連線重現這個時序。

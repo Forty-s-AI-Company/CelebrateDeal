@@ -116,6 +116,46 @@ describe("account rate limit (PostgreSQL)", () => {
     expect(await getDb().accountRateLimitBucket.count({ where: { keyHash: accountRateLimitKeyHash("password_reset_request", stale) } })).toBe(0);
   });
 
+  it.each(["account_email_code_lock", "mfa_verification_lock"] as const)("A8-06 review MINOR-2: a sweep racing a re-lock of an idle %s row keeps the new lock", async (scope) => {
+    const user = track(scope, subject("relock-race"));
+    const keyHash = accountRateLimitKeyHash(scope, user);
+    // A lock from more than a day ago: the row is still there and idle.
+    await lockAccount(scope, user);
+    const dayAndAnHourAgo = new Date(Date.now() - 25 * 60 * 60_000);
+    await getDb().accountRateLimitBucket.update({ where: { keyHash }, data: { updatedAt: dayAndAnHourAgo, windowStartedAt: dayAndAnHourAgo } });
+
+    // A new lock is written but not yet committed...
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let locked!: () => void;
+    const lockWritten = new Promise<void>((resolve) => { locked = resolve; });
+    const relock = getDb().$transaction(async (tx) => {
+      await lockAccount(scope, user, tx);
+      locked();
+      await gate;
+    }, { timeout: 30_000 });
+    await lockWritten;
+
+    // ...while a new bucket elsewhere sweeps idle rows: its DELETE picked the
+    // row from the old snapshot and waits for the lock's transaction.
+    const sweep = consumeAccountRateLimit("password_reset_request", track("password_reset_request", subject("sweeper")));
+    let waiting = false;
+    for (let poll = 0; poll < 100 && !waiting; poll += 1) {
+      const [row] = await getDb().$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS "count" FROM pg_stat_activity
+         WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%DELETE FROM "AccountRateLimitBucket"%'`;
+      waiting = (row?.count ?? 0) > 0;
+      if (!waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(waiting).toBe(true);
+    release();
+    await relock;
+    await sweep;
+
+    expect(await getDb().accountRateLimitBucket.count({ where: { keyHash } })).toBe(1);
+    expect(await accountLockRemainingSeconds(scope, user)).toBeGreaterThan(ACCOUNT_LOCKS[scope].durationMs / 1_000 - 60);
+  });
+
   it("A8-06: sweepStale false leaves idle buckets alone", async () => {
     const stale = track("password_reset_request", subject("stale-kept"));
     await consumeAccountRateLimit("password_reset_request", stale);

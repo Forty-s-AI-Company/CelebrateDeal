@@ -177,7 +177,10 @@ describe("completeMfaEnrollment", () => {
     it.each([
       [{ status: "verified" }, "updated=mfa_email_verified"],
       [{ status: "has_factor" }, "updated=mfa_exists"],
-      [{ status: "invalid", attemptsLeft: 3 }, "error=mfa_email_code"],
+      [{ status: "invalid", attemptsLeft: 3, accountAttemptsLeft: 9 }, "error=mfa_email_code"],
+      [{ status: "invalid", attemptsLeft: 3, accountAttemptsLeft: 4 }, "error=mfa_email_code"],
+      [{ status: "invalid", attemptsLeft: 3, accountAttemptsLeft: 3 }, "error=mfa_email_code_near_lock"],
+      [{ status: "invalid", attemptsLeft: 4, accountAttemptsLeft: 1 }, "error=mfa_email_code_near_lock"],
       [{ status: "expired" }, "error=mfa_email_expired"],
       [{ status: "locked", retryAfterSeconds: 3600 }, "error=mfa_email_locked"],
     ])("maps a verify result %j to a fixed query", async (verifyResult, query) => {
@@ -210,6 +213,18 @@ describe("completeMfaEnrollment", () => {
       form.set("purpose", "email_change");
       await expect(requestMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query });
       expect(mocks.sendAccountEmailCode).toHaveBeenCalledWith(expect.anything(), "email_change");
+    });
+
+    it.each([
+      [{ status: "invalid", attemptsLeft: 2, accountAttemptsLeft: 5 }, "error=email_change_otp_code"],
+      [{ status: "invalid", attemptsLeft: 2, accountAttemptsLeft: 2 }, "error=email_change_otp_code_near_lock"],
+      [{ status: "locked", retryAfterSeconds: 86_400 }, "error=email_change_otp_locked"],
+    ])("A8-06: a login email change verify result %j warns before the account lock", async (verifyResult, query) => {
+      mocks.verifyAccountEmailCode.mockResolvedValue(verifyResult);
+      const form = new FormData();
+      form.set("purpose", "email_change");
+      form.set("emailCode", "123456");
+      await expect(confirmMfaEnrollmentEmailCode(form)).resolves.toEqual({ destination: "/settings/security", query });
     });
 
     it("an unknown purpose falls back to enrolment", async () => {
