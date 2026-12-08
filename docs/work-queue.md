@@ -188,8 +188,24 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | 7 | A7-04 | 表單必須屬於專案；直播與表單專案一致 | 已完成 [#800](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/800)（已審查＋兩次複查）。staging 腳本需要已發布的「Stream Playback QA 專案」。後續：NIT-D |
 | 8 | A7-08 | 商家啟用里程碑（首次發布、完成導引時間）與平台管理頁 | 已完成 [#801](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/801)（已審查；migration `20261208121000`）。Production 先 migrate |
 | 9 | A7-07 | 退役 `Vendor.passwordHash`（改成固定值並以 trigger／CHECK 鎖住） | 已完成 [#802](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/802)（已審查；migration `20261208122000`）。Production 先 migrate；舊雜湊仍存在既有備份。後續：之後另開 migration 刪除欄位 |
-| — | staging migration | 發現 `staging-auto-deploy` 不會套用 migration，staging 落後 12-05 起 10 支 | 2026-12-08 已以 `staging-migrate` deploy（run 47965218832）全部套用；skill 已補步驟。後續：讓自動部署偵測到 pending migration 時失敗或自動套用 |
+| — | staging migration | 發現 `staging-auto-deploy` 不會套用 migration，staging 落後 12-05 起 10 支 | 2026-12-08 已以 `staging-migrate` deploy（run 47965218832）全部套用；skill 已補步驟。~~後續：讓自動部署偵測到 pending migration 時失敗或自動套用~~ ✅ A8-01（#804）已完成 |
 | — | 窗口流程 | CI 公開窗口改由 Claude 直接切換、不問 owner | 已完成 [#793](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/793) |
+
+## A8. 第八批（2026-12-08，上線前審查與 A7 留下的後續）
+
+owner 2026-12-08 指示「接下來自動製作到完成」。本批在本機驗證、高風險項獨立審查後，同日公開窗口一次送 CI 合併。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A8-01 | 測試站自動部署先套用 pending migration 再部署 | 已完成 [#804](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/804)（已審查）。2026-12-08 run 48016586946 實際套用 A8-05 的 migration，之後各次部署回 `No pending migrations to apply.`。未驗證：`resolve-rolled-back` 未對真資料庫跑過。後續：暫停自動 migrate 的變數、Prisma 套件獨立分組 |
+| 2 | A8-05 | 寄送用量、稽核查詢、聊天隱藏 id 索引與增量隱藏清單（A7 MINOR-B） | 已完成 [#806](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/806)（3 支 `CONCURRENTLY` 索引 migration，已在 staging 套用）。未驗證：兩個分頁實際隱藏／取消隱藏、真實資料的 EXPLAIN。後續：穩定後刪除被取代的 `AuditLog_vendorId_createdAt_idx` |
+| 3 | A8-03 | PayUni 退款先檢查可退性再呼叫；已退未記帳留下對帳事件與告警 | 已完成 [#807](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/807)（已審查）。未驗證：PayUni Sandbox 實際退款、退款頁瀏覽器 QA、Sentry 實際收到告警 |
+| 4 | A8-06 | Email 一次性碼帳號層級猜碼鎖（15 分鐘 10 次鎖 1 小時、24 小時 20 次鎖 24 小時）與過期碼清理 | 已完成 [#809](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/809)（已審查＋複查）。後續：要嚴格「任意 24 小時」需改滑動窗口 |
+| 5 | A8-08 | payment-webhooks DB 測試負載下逾時 | 已完成 [#805](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/805)。後續：`*.db.test.ts` 統一逾時設定 |
+| 6 | A8-07 | 精靈建立常青場寫稽核紀錄；使用者可見舊用語改詞彙表用語（A7 MINOR-A 已由 #798 涵蓋） | 已完成 [#808](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/808)。未驗證：Playwright 名稱斷言未跑。後續：`admin/**`、`billing/**` 舊用語仍豁免 |
+| 7 | A8-09 | 商家可永久刪除已封存且未使用的影片（R-20） | 已完成 [#812](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/812)（已審查）。**未驗證：真的 Cloudflare 刪除與 404 錯誤碼 10003**，上正式站前要在 staging 實測（見 C 段）。後續：卡在「刪除中」的排程重試、直播輸入本身的刪除、用量對帳 |
+| 8 | A8-04 | 庫存不可為負（CHECK 兩段 migration）；已取消訂單收到付款改走售完退款流程 | 已完成 [#810](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/810)（已審查；migration `20261209102000`、`20261209102100`）。**Production 部署前先依 runbook §9 查負庫存，並先 migrate**。未驗證：PayUni Sandbox「已取消訂單收到付款」、瀏覽器 QA。後續：日後做「取消訂單」時要一併釋放庫存、折扣碼與加購抵扣；`draft` 訂單收到付款 |
+| 9 | A8-02 | 限流服務（Upstash）故障時改用記憶體備援並告警（R-14）；重設密碼等高風險動作改回 503 | 已完成 [#811](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/811)（已審查＋複查）。未驗證：staging 故障演練（見 C 段）。後續：preflight 顯示備援狀態、放寬同時在線人數時重估記憶體容量 |
 
 ## B. 需要 owner 先做產品決定
 
@@ -232,6 +248,10 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | A7-01 上傳暫存檔自動清除 | 在 Cloudflare R2 的 staging 與 Production bucket 各加一條生命週期規則：前綴 `uploads/` 的物件 1 天後刪除（程式已清理大部分，這是保險） |
 | A7-02／A7-07／A7-08 上 Production | 三支以上 migration 必須先跑完 Production migrate 才能部署新程式（否則寄信與商家讀寫會失敗）；隨 Production 部署授權一起處理 |
 | A7-07 舊密碼雜湊 | 欄位已改固定值，但既有資料庫備份仍含舊雜湊；備份到期輪替後才完全消失，不需動作，只需知悉 |
+| A8-04／A8-05 上 Production | 先依 `docs/operations/prisma-migration-guards-runbook.md` §9 唯讀查詢負庫存並記錄，再跑 Production migrate，最後部署程式；隨 Production 部署授權一起處理 |
+| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式；需要可刪的測試影片 |
+| A8-02 限流故障演練 | 在 staging 暫時把 `UPSTASH_REDIS_REST_URL` 改成無效值：確認登入、結帳可用、重設密碼回 503、Sentry 收到告警，再改回（Vercel 環境變數由 owner 或授權後操作）；Upstash 升付費方案並設用量告警；封測協議受託處理者清單補 Upstash |
+| A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
