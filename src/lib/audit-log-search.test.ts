@@ -298,6 +298,16 @@ describe("auditLogActorFilterSummary", () => {
     expect(auditLogActorFilterSummary("0912345678")).toEqual({ actorFilterKind: "masked", actorFilterMasked: "0***", actorFilterLength: 10 });
     expect(auditLogActorFilterSummary("王小明")).toEqual({ actorFilterKind: "masked", actorFilterMasked: "王***", actorFilterLength: 3 });
   });
+
+  it.each(["0912.345.678", "0912 345 678", "+886-912-345-678", "02.2345.6789", "owner@example.test"])("never stores %s as typed (A9-04)", (actor) => {
+    const summary = auditLogActorFilterSummary(actor);
+    expect(summary.actorFilterKind).toBe("masked");
+    expect(JSON.stringify(summary)).not.toContain(actor);
+  });
+
+  it.each(["550e8400-e29b-41d4-a716-446655440000", "20261209-1234-4567-8901-123456789012", "cmabc0def1ghi2jkl3mno4pqr"])("keeps the system id %s as typed (A9-04)", (actor) => {
+    expect(auditLogActorFilterSummary(actor)).toEqual({ actorFilterKind: "id", actorFilterId: actor });
+  });
 });
 
 describe("auditLogReturnPath", () => {

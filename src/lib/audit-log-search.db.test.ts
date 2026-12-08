@@ -10,7 +10,10 @@ import {
   AUDIT_LOG_DETAIL_AUDIT_ACTION,
   AUDIT_LOG_PAGE_SIZE,
   AUDIT_LOG_SEARCH_AUDIT_ACTION,
+  AUDIT_LOG_VENDOR_PAGE_SIZE,
   getAuditLogDetail,
+  getAuditLogVendorName,
+  listAuditLogVendorOptions,
   parseAuditLogSearchParams,
   recordAuditLogDetailView,
   recordAuditLogSearch,
@@ -224,6 +227,94 @@ describe("audit entries written by the search page (PostgreSQL)", () => {
     await recordAuditLogSearch(viewer, filtersFor({ vendor: "platform", from: "2026-12-05", to: "2026-12-05", actor: actorTag }), 0);
     const [written] = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
     expect(written).toMatchObject({ targetType: "AuditLog", targetId: null, after: { scope: "platform", actorFilterKind: "id", actorFilterId: actorTag } });
+  });
+});
+
+describe("actor filters in unusual phone spellings (A9-04, PostgreSQL)", () => {
+  it.each([["a", "0912.345.678"], ["b", "0912 345 678"], ["c", "+886-912-345-678"]])("never stores case %s (%s) as typed", async (tag, phone) => {
+    const db = getDb();
+    const viewer = { userId: `d5-admin-phone-${tag}-${runId}` };
+    const filters = filtersFor({ vendor: vendorA.id, from: "2026-12-05", to: "2026-12-05", actor: phone });
+    await recordAuditLogSearch(viewer, filters, 0);
+    const written = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
+    expect(written).toHaveLength(1);
+    expect(written[0]?.after).toMatchObject({ actorFilterKind: "masked", actorFilterLength: phone.length });
+    const stored = JSON.stringify(written);
+    expect(stored).not.toContain(phone);
+    expect(stored).not.toContain("345");
+    expect(stored).not.toContain("912");
+  });
+
+  it("keeps a uuid actor filter as typed", async () => {
+    const db = getDb();
+    const viewer = { userId: `d5-admin-uuid-${runId}` };
+    const actor = "20261209-1234-4567-8901-123456789012";
+    await recordAuditLogSearch(viewer, filtersFor({ vendor: "platform", from: "2026-12-05", to: "2026-12-05", actor }), 0);
+    const [written] = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
+    expect(written?.after).toMatchObject({ actorFilterKind: "id", actorFilterId: actor });
+  });
+});
+
+describe("vendor picker (A9-04, PostgreSQL)", () => {
+  const pickerTag = `d5pick${runId}`;
+  const pickerIds: string[] = [];
+
+  beforeAll(async () => {
+    const db = getDb();
+    // 120 vendors: more than two pages, so the old take-500-and-cut list
+    // pattern would be visible as a missing tail at a smaller scale.
+    await db.vendor.createMany({
+      data: Array.from({ length: 120 }, (_, index) => {
+        const n = String(index).padStart(3, "0");
+        return { name: `${pickerTag} Shop ${n}`, slug: `${pickerTag}-shop-${n}`, email: `${pickerTag}-${n}@example.test` };
+      }),
+    });
+    const created = await db.vendor.findMany({ where: { slug: { startsWith: `${pickerTag}-shop-` } }, select: { id: true } });
+    pickerIds.push(...created.map((vendor) => vendor.id));
+    vendorIds.push(...pickerIds);
+  });
+
+  it("lists every matching vendor across pages without duplicates or gaps", async () => {
+    const db = getDb();
+    const seen: string[] = [];
+    for (let page = 1; page <= 3; page += 1) {
+      const result = await listAuditLogVendorOptions(db, { query: pickerTag, page });
+      expect(result.hasPrev).toBe(page > 1);
+      expect(result.hasNext).toBe(page < 3);
+      expect(result.vendors.length).toBeLessThanOrEqual(AUDIT_LOG_VENDOR_PAGE_SIZE);
+      seen.push(...result.vendors.map((vendor) => vendor.id));
+    }
+    expect(seen).toHaveLength(120);
+    expect(new Set(seen).size).toBe(120);
+    expect([...seen].sort()).toEqual([...pickerIds].sort());
+  });
+
+  it("searches by name, slug fragment and exact id, case-insensitively", async () => {
+    const db = getDb();
+    const byName = await listAuditLogVendorOptions(db, { query: `${pickerTag.toUpperCase()} SHOP 007`, page: 1 });
+    expect(byName.vendors.map((vendor) => vendor.name)).toEqual([`${pickerTag} Shop 007`]);
+    const bySlug = await listAuditLogVendorOptions(db, { query: `${pickerTag}-shop-119`, page: 1 });
+    expect(bySlug.vendors.map((vendor) => vendor.name)).toEqual([`${pickerTag} Shop 119`]);
+    const someId = pickerIds[0] as string;
+    const byId = await listAuditLogVendorOptions(db, { query: someId, page: 1 });
+    expect(byId.vendors.map((vendor) => vendor.id)).toEqual([someId]);
+    const none = await listAuditLogVendorOptions(db, { query: `${pickerTag}-no-such`, page: 1 });
+    expect(none).toMatchObject({ vendors: [], hasNext: false, hasPrev: false });
+  });
+
+  it("does not return e-mail matches or other vendors' private fields", async () => {
+    const db = getDb();
+    const byEmail = await listAuditLogVendorOptions(db, { query: `${pickerTag}-007@example.test`, page: 1 });
+    expect(byEmail.vendors).toEqual([]);
+    const [first] = (await listAuditLogVendorOptions(db, { query: pickerTag, page: 1 })).vendors;
+    expect(Object.keys(first ?? {}).sort()).toEqual(["id", "name"]);
+  });
+
+  it("looks up the chosen vendor's name and rejects a malformed id", async () => {
+    const db = getDb();
+    expect(await getAuditLogVendorName(db, vendorA.id)).toBe(`D5 a ${runId}`);
+    expect(await getAuditLogVendorName(db, "no-such-vendor")).toBeNull();
+    expect(await getAuditLogVendorName(db, "bad id!")).toBeNull();
   });
 });
 

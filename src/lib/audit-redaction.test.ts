@@ -52,6 +52,80 @@ describe("scrubSensitiveText", () => {
   });
 });
 
+describe("scrubSensitiveText: phone numbers in less common spellings (A9-04)", () => {
+  it.each([
+    ["0912.345.678", "dots"],
+    ["0912 345 678", "spaces"],
+    ["0912-345-678", "hyphens"],
+    ["0912345678", "no separator"],
+    ["09 12 345 678", "pairs"],
+    ["+886-912-345-678", "+886 with hyphens"],
+    ["+886 912 345 678", "+886 with spaces"],
+    ["+886.912.345.678", "+886 with dots"],
+    ["886912345678", "886 without plus"],
+    ["+886 (0)912 345 678", "+886 with a bracketed trunk 0"],
+    ["02.2345.6789", "landline with dots"],
+    ["(02)2345-6789", "landline with brackets"],
+    ["+886 2 2345 6789", "landline with country code"],
+  ])("masks %s (%s)", (phone) => {
+    expect(scrubSensitiveText(`call ${phone} now`)).toBe(`call ${REDACTED_NUMBER} now`);
+    expect(isPlainIdentifier(phone)).toBe(false);
+    expect(maskIdentifier(phone)).toBe(REDACTED_NUMBER);
+  });
+});
+
+describe("scrubSensitiveText: system ids are kept, personal data is not (A9-04)", () => {
+  // Digit-heavy uuid groups used to be read as a 13+ digit card run.
+  const digitUuid = "20261209-1234-4567-8901-123456789012";
+  const uuid = "550e8400-e29b-41d4-a716-446655440000";
+  const cuid = "cmabc0def1ghi2jkl3mno4pqr";
+  const ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+  it.each([
+    ["uuid v4", uuid],
+    ["uuid with digit-only groups", digitUuid],
+    ["uppercase uuid", uuid.toUpperCase()],
+    ["cuid", cuid],
+    ["ULID", ulid],
+    ["id after a label", `payment-method-webhook:${cuid}`],
+    ["id in a sentence", `order ${digitUuid} paid by ${cuid}.`],
+    ["order number", "CD-261205-0001"],
+    ["ISO timestamp", "2026-12-05T10:00:00.000Z"],
+  ])("keeps %s", (_label, text) => {
+    expect(scrubSensitiveText(text)).toBe(text);
+    expect(maskIdentifier(text)).toBe(text);
+  });
+
+  it.each([
+    ["plain ids", uuid, true],
+    ["cuid", cuid, true],
+    ["label with id", `payment-method-webhook:${cuid}`, true],
+    ["phone", "0912.345.678", false],
+    ["e-mail", "owner@example.test", false],
+  ])("isPlainIdentifier: %s", (_label, text, expected) => {
+    expect(isPlainIdentifier(text)).toBe(expected);
+  });
+
+  it.each([
+    ["phone next to an id", `${cuid} 0912.345.678`, `${cuid} ${REDACTED_NUMBER}`],
+    ["phone right after a uuid", `${uuid}, 0912 345 678`, `${uuid}, ${REDACTED_NUMBER}`],
+    ["card number next to an id", `${cuid} 4111 1111 1111 1111`, `${cuid} ${REDACTED_NUMBER}`],
+    ["card number with hyphens", "4111-1111-1111-1111", REDACTED_NUMBER],
+    ["national id next to an id", `${uuid} A123456789`, `${uuid} ${REDACTED_NUMBER}`],
+    ["e-mail whose local part is a cuid", `${cuid}@example.test`, REDACTED_EMAIL],
+    ["e-mail whose local part is a uuid", `${uuid}@example.test`, REDACTED_EMAIL],
+    ["e-mail spelled with [at]", `${cuid} [at] example.test`, REDACTED_EMAIL],
+    ["cuid-shaped value built around a phone number", "c0912345678abcdefghijklmn", `c${REDACTED_NUMBER}abcdefghijklmn`],
+    ["id glued to a phone number", `${cuid}0912345678`, `${cuid}${REDACTED_NUMBER}`],
+  ])("still masks personal data: %s", (_label, text, expected) => {
+    expect(scrubSensitiveText(text)).toBe(expected);
+  });
+
+  it("still masks a password-like token next to an id", () => {
+    expect(scrubSensitiveText(`${cuid} Passw0rd-ABCdef12`)).toBe(`${cuid} ${REDACTED_VALUE}`);
+  });
+});
+
 describe("redactAuditSnapshotForDisplay", () => {
   it("shows allowlisted keys and hides every other value while keeping the key name", () => {
     const result = redactAuditSnapshotForDisplay({
