@@ -42,7 +42,7 @@ async function handle(request: Request, writing: boolean) {
     if (!parsed.success) return json({ error: "Invalid request" }, 400);
     const { vendorId, liveId, cursor, epoch, positionSeconds } = parsed.data;
     if (!await isVendorFeatureEnabled(getDb(), vendorId, "danmaku")) return featureDisabledResponse();
-    const token = liveViewerTokenFromRequest(request);
+    const token = liveViewerTokenFromRequest(request, liveId);
     if (!token || !await hasActiveLiveViewerSession(getDb(), { vendorId, liveId, token })) return json({ error: "Viewer admission required" }, 401);
     return json(await readDanmaku(getDb(), { vendorId, liveId }, cursor, epoch, positionSeconds));
   } catch (error) { return json({ error: "彈幕暫時無法同步，請稍後再試。" }, error instanceof CardError ? error.status : 500); }

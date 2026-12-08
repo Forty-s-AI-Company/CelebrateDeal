@@ -49,10 +49,10 @@ vi.mock("@/lib/live-quota-admission", async (original) => ({
   hasActiveLiveViewerSession: mocks.hasActiveLiveViewerSession,
 }));
 
-import { clearLiveChatBlacklistCache, encodeLiveChatCursor, encodeLiveUpdatesCursor } from "@/lib/live-chat";
+import { clearLiveChatBlacklistCache, encodeLiveChatCursor, encodeLiveUpdatesCursor, invalidateLiveHiddenMessageCache, LIVE_UPDATES_HIDDEN_CACHE_TTL_MS } from "@/lib/live-chat";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
-import { LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
-import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE } from "@/lib/live-viewer-pass";
+import { LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
 import { GET } from "./route";
 
 const admissionToken = "A".repeat(43);
@@ -92,9 +92,9 @@ function runFindMany({ where, take }: FindManyArgs) {
 
 function cookie(options: { chat?: boolean; admission?: boolean; pass?: string } = {}) {
   const parts: string[] = [];
-  if (options.admission !== false) parts.push(`${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}`);
+  if (options.admission !== false) parts.push(`${liveViewerSessionCookieName("l1")}=${admissionToken}`);
   if (options.chat) parts.push(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=fss1.submission-1.1784332800.${"a".repeat(43)}`);
-  if (options.pass) parts.push(`${LIVE_VIEWER_PASS_COOKIE}=${encodeURIComponent(options.pass)}`);
+  if (options.pass) parts.push(`${liveViewerPassCookieName("l1")}=${encodeURIComponent(options.pass)}`);
   return parts.join("; ");
 }
 
@@ -112,6 +112,7 @@ function request(query: string, init: { headers?: Record<string, string>; cookie
 beforeEach(() => {
   vi.clearAllMocks();
   clearLiveChatBlacklistCache();
+  invalidateLiveHiddenMessageCache();
   store = [];
   vi.stubEnv("NODE_ENV", "production");
   vi.stubEnv("CSRF_SECRET", "route-test-secret-longer-than-thirty-two-bytes");
@@ -179,7 +180,7 @@ describe("GET /api/live-updates", () => {
 
   it("rejects a viewer admitted to another live or tenant without reading chat or interactions", async () => {
     mocks.hasActiveLiveViewerSession.mockResolvedValue(false);
-    const response = await GET(request("vendorId=other-vendor&liveId=other-live"));
+    const response = await GET(request("vendorId=other-vendor&liveId=other-live", { cookie: `${liveViewerSessionCookieName("other-live")}=${admissionToken}` }));
     expect(response.status).toBe(401);
     expect(mocks.hasActiveLiveViewerSession).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       vendorId: "other-vendor",
@@ -189,6 +190,20 @@ describe("GET /api/live-updates", () => {
     expect(mocks.findMessages).not.toHaveBeenCalled();
     expect(mocks.findRuns).not.toHaveBeenCalled();
     expect(mocks.findSpotlight).not.toHaveBeenCalled();
+  });
+
+  it("uses only the cookie of the Live asked about: another Live's admission cookie is never presented (A7-06)", async () => {
+    // cookie() carries the admission cookie of live l1 only.
+    const response = await GET(request("vendorId=v1&liveId=l2"));
+    expect(response.status).toBe(401);
+    expect(mocks.hasActiveLiveViewerSession).not.toHaveBeenCalled();
+    expect(mocks.findMessages).not.toHaveBeenCalled();
+  });
+
+  it("still reads the legacy shared admission cookie issued before per-Live cookies", async () => {
+    const response = await GET(request("vendorId=v1&liveId=l1", { cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}` }));
+    expect(response.status).toBe(200);
+    expect(mocks.hasActiveLiveViewerSession).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ vendorId: "v1", liveId: "l1", token: admissionToken }));
   });
 
   it("accepts a valid signed pass without reading the session row", async () => {
@@ -213,7 +228,8 @@ describe("GET /api/live-updates", () => {
       sessionExpiresAt: new Date(Date.now() + 90_000),
     });
     mocks.hasActiveLiveViewerSession.mockResolvedValue(false);
-    const response = await GET(request("vendorId=v1&liveId=l2", { cookie: cookie({ pass }) }));
+    // The pass (legacy shared name, so it is presented for l2) is bound to l1.
+    const response = await GET(request("vendorId=v1&liveId=l2", { cookie: `${liveViewerSessionCookieName("l2")}=${admissionToken}; celebratedeal_live_pass=${encodeURIComponent(pass)}` }));
     expect(response.status).toBe(401);
     expect(mocks.hasActiveLiveViewerSession).toHaveBeenCalledTimes(1);
     expect(mocks.findMessages).not.toHaveBeenCalled();
@@ -397,6 +413,52 @@ describe("GET /api/live-updates", () => {
     });
   });
 
+  describe("hiddenIds", () => {
+    const longAgo = new Date(t0.getTime() - 3 * 60 * 60_000);
+
+    it("lists hidden viewer rows of any age, with and without since, and never other lives, simulated or scripted rows", async () => {
+      store = [
+        row("visible", { createdAt: new Date(t0.getTime() + 1_000) }),
+        row("old-hidden", { createdAt: longAgo, status: "hidden" }),
+        row("other-live", { createdAt: longAgo, status: "hidden", liveId: "l2" }),
+        row("other-vendor", { createdAt: longAgo, status: "hidden", vendorId: "v2" }),
+        row("simulated", { createdAt: longAgo, status: "hidden", isSimulated: true }),
+        row("scripted", { createdAt: longAgo, status: "hidden", source: "scheduled", roleId: "role-1", formSubmissionId: null }),
+      ];
+      const snapshot = await (await GET(request("vendorId=v1&liveId=l1&include=chat"))).json();
+      expect(snapshot.chat.messages.map((message: { id: string }) => message.id)).toEqual(["visible"]);
+      expect(snapshot.chat.hiddenIds).toEqual(["old-hidden"]);
+
+      const since = encodeLiveUpdatesCursor({ liveId: "l1", createdAt: new Date(t0.getTime() + 1_000), id: "visible" });
+      const next = await (await GET(request(`vendorId=v1&liveId=l1&include=chat&since=${since}`))).json();
+      expect(next.chat.hiddenIds).toEqual(["old-hidden"]);
+    });
+
+    it("reads the hidden ids once per cache window across viewers, then again after it", async () => {
+      store = [row("hidden-1", { status: "hidden" })];
+      const hiddenReads = () => mocks.findMessages.mock.calls.filter(([args]) => (args as FindManyArgs).where.status === "hidden").length;
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      expect(hiddenReads()).toBe(1);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(Date.now() + LIVE_UPDATES_HIDDEN_CACHE_TTL_MS + 1));
+        await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(hiddenReads()).toBe(2);
+    });
+
+    it("sends at most 500 ids, most recently hidden first", async () => {
+      store = Array.from({ length: 3 }, (_, index) => row(`h${index}`, { status: "hidden" }));
+      await GET(request("vendorId=v1&liveId=l1&include=chat"));
+      const hiddenCall = mocks.findMessages.mock.calls.find(([args]) => (args as FindManyArgs).where.status === "hidden")?.[0] as { take: number; orderBy: unknown };
+      expect(hiddenCall.take).toBe(500);
+      expect(hiddenCall.orderBy).toEqual([{ updatedAt: "desc" }, { id: "desc" }]);
+    });
+  });
+
   it("never returns scripted-role, simulated, hidden or other-live rows and exposes no viewer count (D-10)", async () => {
     store = [
       row("real", { createdAt: new Date(t0.getTime() + 1) }),
@@ -427,7 +489,7 @@ describe("GET /api/live-updates", () => {
     vi.stubEnv("CSRF_SECRET", "route-test-secret-longer-than-thirty-two-bytes");
     const { createFormSubmissionChatSessionToken } = await import("@/lib/form-submission-chat-session");
     const token = createFormSubmissionChatSessionToken({ submissionId: "submission-1" });
-    const headers = { cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(token)}` };
+    const headers = { cookie: `${liveViewerSessionCookieName("l1")}=${admissionToken}; ${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${encodeURIComponent(token)}` };
     const response = await GET(request("vendorId=v1&liveId=l1&include=chat", { headers, cookie: headers.cookie }));
     const body = await response.json();
     expect(body.chat.viewer).toEqual({ canPost: true, displayName: "王小明", reason: null });
@@ -441,7 +503,8 @@ describe("GET /api/live-updates", () => {
     it("reads only the requested halves", async () => {
       const chatOnly = await GET(request("vendorId=v1&liveId=l1&include=chat"));
       expect(chatOnly.status).toBe(200);
-      expect(mocks.findMessages).toHaveBeenCalledTimes(1);
+      // The message page and the (cached) hidden-id read.
+      expect(mocks.findMessages).toHaveBeenCalledTimes(2);
       expect(mocks.findRuns).not.toHaveBeenCalled();
       expect(mocks.findSpotlight).not.toHaveBeenCalled();
 

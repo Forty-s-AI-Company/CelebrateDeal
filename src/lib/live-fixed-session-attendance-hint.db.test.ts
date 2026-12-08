@@ -29,7 +29,7 @@ import {
   verifyLiveSessionHintToken,
 } from "@/lib/live-attendance-cookie";
 import { resolveViewerFixedSession } from "@/lib/live-fixed-sessions-store";
-import { LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -150,7 +150,7 @@ async function admit(fx: Fixture, cookies: string[]) {
     headers: viewerHeaders(cookies),
     body: JSON.stringify({ vendorId: fx.vendor.id, liveId: fx.live.id }),
   }));
-  const viewer = response.headers.getSetCookie().find((header) => header.startsWith(`${LIVE_VIEWER_SESSION_COOKIE}=`));
+  const viewer = response.headers.getSetCookie().find((header) => header.startsWith(`${liveViewerSessionCookieName(fx.live.id)}=`));
   return { status: response.status, viewerCookie: viewer ? viewer.split(";")[0]! : null };
 }
 

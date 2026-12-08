@@ -1563,6 +1563,13 @@ model EmailDelivery {
   lastErrorCode            String?
   manualRetryCount         Int       @default(0)
   lastManualRetryAt        DateTime?
+  /// A7-02 (SEC-09): HMAC of the recipient mailbox, the same under every
+  /// vendor (createPlatformRecipientHash). Set only on registration
+  /// verification e-mails that were queued; the per-mailbox cap counts them
+  /// through the partial index "EmailDelivery_platformRecipientHash_createdAt_idx"
+  /// (WHERE "platformRecipientHash" IS NOT NULL), which lives in its migration
+  /// because Prisma 6 cannot express a partial index.
+  platformRecipientHash    String?
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 
@@ -4109,7 +4116,11 @@ model LiveInteractionResponse {
   liveId                           String
   runId                            String
   participantHash                  String
-  /// Server-verified registration identity for purchased-only draw entries.
+  /// Server-verified registration identity of a lucky-draw entry: every draw mode
+  /// stores it when the viewer holds a verified registration session (A7-06), and the
+  /// purchased-only mode requires it. One entry per registration per run. It is
+  /// referenced by a NoAction foreign key and shown in the customer's CRM history, so
+  /// deleting a registration (personal-data erasure) must first clear these entries.
   /// Never accept this from the browser request body.
   formSubmissionId                 String?
   eventType                        String

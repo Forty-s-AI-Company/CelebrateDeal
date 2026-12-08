@@ -34,7 +34,7 @@ export async function GET(request: Request) {
   });
   if (!parsed.success) return NextResponse.json({ error: "Invalid playback request" }, { status: 400 });
 
-  const token = liveViewerTokenFromRequest(request);
+  const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
   if (!token) return unavailableResponse();
 
   const source = await resolveLivePlaybackSource(getDb(), {

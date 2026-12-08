@@ -89,6 +89,8 @@ export const DERIVED_KEY_ROTATIONS = Object.freeze({
   formSubmissionLineBinding: rotation("form-submission-line-binding", "form-submission-line-binding:r2:23b7ba098c10746d"),
   studentPortalAccessToken: rotation("student-portal-access-token", "student-portal-access-token:r2:5774306767daa6bc"),
   liveViewerPass: rotation("live-viewer-pass", "live-viewer-pass:r2:75b99acaa88645c2"),
+  /** Keyed hash of IP (and User-Agent) that buckets anonymous lucky-draw entries (A7-06); introduced under this name only, so no legacy key. */
+  liveDrawEntrySource: rotation("live-draw-entry-source", "live-draw-entry-source:r2:6f1c0d94b7a35e28"),
   liveChatCursor: rotation("live-chat-cursor", "live-chat-cursor:r2:98430ee0e284cf26"),
   /** Prefix: the private chat cursor purpose appends its JSON scope. */
   livePrivateChatCursor: rotation("live-private-chat-cursor", "live-private-chat-cursor:r2:408078b5f163410f"),

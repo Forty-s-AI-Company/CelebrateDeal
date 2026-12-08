@@ -191,6 +191,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "setAffiliatePortalAccessAction",
   "setDiscountCodeActiveAction",
   "setFunnelAutomationRuleEnabledAction",
+  "setLiveChatMessageHiddenAction",
   "setPartnerPagePublishAction",
   "setStudentPortalLocaleAction",
   "setTeamMembershipAffiliateAction",

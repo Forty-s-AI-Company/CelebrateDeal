@@ -1,7 +1,12 @@
+import { createHmac, randomInt } from "node:crypto";
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { consumeAccountRateLimit, refundAccountRateLimit, type RefundableAccountRateLimitScope } from "@/lib/account-rate-limit";
+import { DERIVED_KEY_ROTATIONS } from "@/lib/derived-key-rotation";
+import { deriveSensitiveDataKey } from "@/lib/sensitive-data";
 import { requireSameOriginRequest, readJsonBody } from "@/lib/api-security";
+import { getTrustedClientIp, rateLimitIpBucket } from "@/lib/request-client-ip";
 import { getDb } from "@/lib/db";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE, verifyFormSubmissionChatSessionToken } from "@/lib/form-submission-chat-session";
 import { normalizeInteractionEventDraft, type AdvancedInteractionMetadata } from "@/lib/interaction-event";
@@ -14,6 +19,7 @@ import {
 import {
   hasActiveLiveViewerSession,
   hashLiveViewerToken,
+  liveAdmissionRetryDelayMs,
   liveViewerTokenFromRequest,
 } from "@/lib/live-quota-admission";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -60,11 +66,13 @@ function requestCookie(request: Request, name: string) {
 }
 
 /**
- * Resolves a buyer only from the httpOnly, verified registration identity and
- * commerce records. Display names and viewer tokens are deliberately absent.
+ * The caller's verified registration for this Live, taken only from the signed,
+ * httpOnly registration session cookie and re-read from the database (the form
+ * must belong to this vendor and the registration must be VERIFIED). A display
+ * name or the viewer token is never an identity here.
  */
-async function verifiedPurchasedDrawRegistration(
-  tx: Prisma.TransactionClient,
+async function verifiedDrawRegistration(
+  db: Pick<Prisma.TransactionClient, "formSubmission">,
   request: Request,
   input: { vendorId: string; liveId: string },
 ) {
@@ -72,24 +80,30 @@ async function verifiedPurchasedDrawRegistration(
   const token = requestCookie(request, FORM_SUBMISSION_CHAT_SESSION_COOKIE);
   const claim = token ? verifyFormSubmissionChatSessionToken(token) : null;
   if (!claim) return null;
-  const formSubmissionId = claim.submissionId;
-
-  const registration = await tx.formSubmission.findFirst({
+  const registration = await db.formSubmission.findFirst({
     where: {
-      id: formSubmissionId,
+      id: claim.submissionId,
       liveId: input.liveId,
       verificationStatus: "VERIFIED",
       form: { vendorId: input.vendorId },
     },
     select: { id: true },
   });
-  if (!registration) return null;
+  return registration?.id ?? null;
+}
 
+/** Whether that registration paid for a product sold in this Live (purchased-only draws). */
+async function registrationPurchasedInLive(
+  tx: Prisma.TransactionClient,
+  registrationId: string | null,
+  input: { vendorId: string; liveId: string },
+) {
+  if (!registrationId) return null;
   const purchase = await tx.paymentTransaction.findFirst({
     where: {
       vendorId: input.vendorId,
       status: "paid",
-      metadata: { path: ["formSubmissionId"], equals: registration.id },
+      metadata: { path: ["formSubmissionId"], equals: registrationId },
       primaryCommerceOrder: {
         is: {
           vendorId: input.vendorId,
@@ -108,7 +122,127 @@ async function verifiedPurchasedDrawRegistration(
     },
     select: { id: true },
   });
-  return purchase ? registration.id : null;
+  return purchase ? registrationId : null;
+}
+
+type DrawCharge = { scope: RefundableAccountRateLimitScope; subject: string };
+
+/** Keyed (HMAC) so the stored bucket key cannot be brute-forced back to an IP address. */
+function drawEntrySourceKey(message: string) {
+  return createHmac("sha256", deriveSensitiveDataKey(DERIVED_KEY_ROTATIONS.liveDrawEntrySource.current)).update(message).digest("hex");
+}
+
+async function refundDrawCharges(charges: readonly DrawCharge[]) {
+  for (const charge of charges) {
+    try {
+      await refundAccountRateLimit(charge.scope, charge.subject);
+    } catch {
+      // Best effort: a failed refund leaves the viewer one attempt short, never over.
+    }
+  }
+}
+
+function drawSourceRefusal(status: number, code: string) {
+  const error = code === "busy" ? "Draw entry unavailable, retry" : "Draw entry limit reached for this network";
+  return NextResponse.json({ error, code }, { status, headers: { "Cache-Control": "private, no-store" } });
+}
+
+/**
+ * A7-06: a viewer with no verified registration is identified only by the
+ * admission cookie, which clearing the browser's cookies replaces. As weaker
+ * signals, entries into one draw run are counted per network + browser (3) and
+ * per network alone (20, so changing the User-Agent per request does not lift
+ * the limit). Keys are HMACs of run + IP bucket (+ User-Agent); the raw IP is
+ * never stored. The counts are taken up front and handed back by the caller if
+ * the entry does not succeed. A viewer who already entered is not counted
+ * again. With no trusted client IP there is nothing to key on, so the check is
+ * skipped rather than collapsing every viewer into one shared bucket.
+ */
+async function chargeAnonymousDrawEntry(
+  request: Request,
+  run: { id: string },
+  participantHash: string,
+): Promise<{ charges: DrawCharge[]; refusal: NextResponse | null }> {
+  const none = { charges: [] as DrawCharge[], refusal: null };
+  const existing = await getDb().liveInteractionResponse.findUnique({
+    where: { runId_participantHash: { runId: run.id, participantHash } },
+    select: { id: true },
+  });
+  const ip = existing ? null : getTrustedClientIp(request);
+  if (!ip) return none;
+  const bucket = rateLimitIpBucket(ip);
+  const userAgent = (request.headers.get("user-agent") ?? "").slice(0, 512);
+  const planned: DrawCharge[] = [
+    { scope: "live_draw_entry_source", subject: `${run.id}:${drawEntrySourceKey(`source\u0000${bucket}\u0000${userAgent}`)}` },
+    { scope: "live_draw_entry_ip", subject: `${run.id}:${drawEntrySourceKey(`ip\u0000${bucket}`)}` },
+  ];
+  const charges: DrawCharge[] = [];
+  try {
+    for (const charge of planned) {
+      const decision = await consumeAccountRateLimit(charge.scope, charge.subject);
+      charges.push(charge);
+      if (!decision.allowed) {
+        await refundDrawCharges(charges);
+        return { charges: [], refusal: drawSourceRefusal(429, "draw_source_full") };
+      }
+    }
+  } catch {
+    await refundDrawCharges(charges);
+    return { charges: [], refusal: drawSourceRefusal(503, "busy") };
+  }
+  return { charges, refusal: null };
+}
+
+/**
+ * A7-06: who is entering a lucky draw. A verified registration is a stable
+ * identity that survives clearing the admission cookie; without one, the entry
+ * is limited per network + browser instead. Purchased-only draws need the
+ * registration anyway, so they are refused inside the transaction.
+ */
+async function resolveDrawEntryIdentity(
+  request: Request,
+  run: { id: string; vendorId: string; liveId: string },
+  metadata: AdvancedInteractionMetadata,
+  participantHash: string,
+): Promise<{ registrationId: string | null; charges: DrawCharge[]; refusal: NextResponse | null }> {
+  if (metadata.kind !== "lucky_draw") return { registrationId: null, charges: [], refusal: null };
+  const registrationId = await verifiedDrawRegistration(getDb(), request, { vendorId: run.vendorId, liveId: run.liveId });
+  if (registrationId || metadata.eligibility === "purchased") return { registrationId, charges: [], refusal: null };
+  return { registrationId: null, ...await chargeAnonymousDrawEntry(request, run, participantHash) };
+}
+
+/** Inside the entry transaction: the purchased-only gate, and one entry per verified registration per run. */
+async function assertDrawEntryAllowed(
+  tx: Prisma.TransactionClient,
+  run: { id: string; vendorId: string; liveId: string },
+  metadata: AdvancedInteractionMetadata,
+  registrationId: string | null,
+) {
+  if (metadata.kind !== "lucky_draw") return;
+  if (metadata.eligibility === "purchased" && !await registrationPurchasedInLive(tx, registrationId, run)) {
+    throw new Error("PURCHASED_ELIGIBILITY_REQUIRED");
+  }
+  if (!registrationId) return;
+  // Lucky draws run at READ COMMITTED (see recordInteractionResponse): this per-registration
+  // lock makes a second concurrent entry of the SAME registration wait for the first to
+  // commit and then see its row. Different registrations take different locks and never wait.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`live-draw-entry:${run.id}:${registrationId}`}, 0))`;
+  const registrationEntry = await tx.liveInteractionResponse.findFirst({
+    where: { runId: run.id, vendorId: run.vendorId, liveId: run.liveId, formSubmissionId: registrationId },
+    select: { id: true },
+  });
+  if (registrationEntry) throw new Error("ALREADY_RESPONDED");
+}
+
+/** The verified registration an entry is stored with (lucky draws only, never from the request body). */
+function drawEntryRegistration(metadata: AdvancedInteractionMetadata, registrationId: string | null) {
+  return metadata.kind === "lucky_draw" && registrationId ? { formSubmissionId: registrationId } : {};
+}
+
+/** The per-participant unique key, or the per-registration check, found an earlier entry. */
+function isDuplicateResponse(error: unknown) {
+  const uniqueViolation = typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
+  return uniqueViolation || (error instanceof Error && error.message === "ALREADY_RESPONDED");
 }
 
 function scheduledInteractionWindow(
@@ -140,10 +274,10 @@ const configuration = interactionConfiguration;
  * the database session.
  */
 async function admittedViewer(request: Request, vendorId: string, liveId: string, options: { allowPass?: boolean } = {}) {
-  const token = liveViewerTokenFromRequest(request);
+  const token = liveViewerTokenFromRequest(request, liveId);
   if (!token) return null;
   const passValid = options.allowPass === true
-    && verifyLiveViewerPass(liveViewerPassFromRequest(request), { vendorId, liveId, admissionToken: token }) !== null;
+    && verifyLiveViewerPass(liveViewerPassFromRequest(request, liveId), { vendorId, liveId, admissionToken: token }) !== null;
   if (!passValid && !await hasActiveLiveViewerSession(getDb(), { vendorId, liveId, token })) return null;
   return { token, participantHash: hashLiveViewerToken(token) };
 }
@@ -308,6 +442,102 @@ async function issueFlashSaleClaim(tx: Prisma.TransactionClient, input: {
   return bearer;
 }
 
+const RESPONSE_TRANSACTION_ATTEMPTS = 3;
+
+function isSerializationConflict(error: unknown) {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "P2034";
+}
+
+/**
+ * Serializable entry transactions can be aborted when many viewers enter at
+ * once. Retry with a short jittered back-off; a retry re-reads everything, so
+ * a real duplicate or a closed run is then reported as such.
+ */
+async function recordWithRetry<T>(attempt: () => Promise<T>) {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!isSerializationConflict(error) || tries >= RESPONSE_TRANSACTION_ATTEMPTS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, liveAdmissionRetryDelayMs(tries, randomInt(0, 21))));
+    }
+  }
+}
+
+type RecordInput = {
+  run: NonNullable<Awaited<ReturnType<ReturnType<typeof getDb>["liveInteractionRun"]["findFirst"]>>>;
+  metadata: AdvancedInteractionMetadata;
+  viewer: { participantHash: string };
+  submittedValue: string[];
+  displayName: string | undefined;
+  drawRegistrationId: string | null;
+};
+
+/** Stores one entry in a Serializable transaction; returns the claim bearer for vouchers and flash sales. */
+async function recordInteractionResponse({ run, metadata, viewer, submittedValue, displayName, drawRegistrationId }: RecordInput) {
+  let bearer: string | null = null;
+  await getDb().$transaction(async (tx) => {
+    bearer = null;
+    // Recheck the exact run version inside the serializable transaction before accepting a response.
+    const currentRun = await tx.liveInteractionRun.findFirst({
+      where: { id: run.id, vendorId: run.vendorId, liveId: run.liveId, updatedAt: run.updatedAt, status: "active", startsAt: { lte: new Date() }, endsAt: { gt: new Date() } },
+      select: { id: true },
+    });
+    if (!currentRun) throw new Error("INTERACTION_CHANGED");
+    if (!await hasInteractionProductBinding(tx, metadata, run.vendorId, run.liveId)) throw new Error("INTERACTION_CHANGED");
+    if (metadata.kind === "flash_sale") {
+      bearer = await issueFlashSaleClaim(tx, { vendorId: run.vendorId, liveId: run.liveId, runId: run.id, productId: metadata.productId, participantHash: viewer.participantHash, endsAt: run.endsAt });
+      return;
+    }
+    await assertDrawEntryAllowed(tx, run, metadata, drawRegistrationId);
+    if (metadata.kind === "flash_voucher") {
+      const claimed = await tx.liveInteractionResponse.count({ where: { runId: run.id } });
+      if (claimed >= metadata.maxClaims) throw new Error("VOUCHER_SOLD_OUT");
+      bearer = createInteractionBearer();
+    }
+    await tx.liveInteractionResponse.create({
+      data: {
+        vendorId: run.vendorId,
+        liveId: run.liveId,
+        runId: run.id,
+        participantHash: viewer.participantHash,
+        eventType: run.eventType,
+        value: metadata.kind === "poll" && submittedValue.length > 1 ? JSON.stringify(submittedValue) : submittedValue[0]!,
+        displayName,
+        ...drawEntryRegistration(metadata, drawRegistrationId),
+        ...(bearer ? {
+          claimTokenHash: hashInteractionBearer(bearer),
+          productId: metadata.kind === "flash_voucher" ? metadata.productId : null,
+          expiresAt: new Date(Math.min(run.endsAt.getTime() + FLASH_VOUCHER_TTL_MS, Date.now() + FLASH_VOUCHER_TTL_MS)),
+        } : {}),
+      },
+    });
+  }, {
+    // A SERIALIZABLE read of the responses table (the duplicate-registration check) conflicts with
+    // every other entry's insert, so a crowd entering at once would abort one another. A lucky
+    // draw has no capacity to protect, so it uses READ COMMITTED plus the advisory lock above;
+    // vouchers (maxClaims), flash sales and polls keep SERIALIZABLE.
+    isolationLevel: metadata.kind === "lucky_draw" ? Prisma.TransactionIsolationLevel.ReadCommitted : Prisma.TransactionIsolationLevel.Serializable,
+  });
+  return bearer as string | null;
+}
+
+/** Maps a failed entry to its response. A conflict that outlasted the retries is "busy", never "already responded". */
+function failedResponseOutcome(error: unknown) {
+  if (error instanceof FlashSaleUnavailableError) return NextResponse.json({ error: "Flash sale unavailable" }, { status: 409 });
+  if (isSerializationConflict(error)) {
+    return NextResponse.json({ error: "Interaction busy, retry", code: "busy" }, { status: 503, headers: { "Retry-After": "1", "Cache-Control": "private, no-store" } });
+  }
+  const changedResponse = changedInteractionResponse(error);
+  if (changedResponse) return changedResponse;
+  if (isDuplicateResponse(error)) return NextResponse.json({ error: "Already responded" }, { status: 409 });
+  if (error instanceof Error && error.message === "VOUCHER_SOLD_OUT") return NextResponse.json({ error: "Voucher sold out" }, { status: 409 });
+  if (error instanceof Error && error.message === "PURCHASED_ELIGIBILITY_REQUIRED") {
+    return NextResponse.json({ error: "Purchased eligibility required" }, { status: 403 });
+  }
+  throw error;
+}
+
 export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
   if (sameOrigin) return sameOrigin;
@@ -353,63 +583,22 @@ export async function POST(request: Request) {
   const invalidValueResponse = invalidInteractionValueResponse(metadata, data.value, submittedValue);
   if (invalidValueResponse) return invalidValueResponse;
 
+  const drawIdentity = await resolveDrawEntryIdentity(request, run, metadata, viewer.participantHash);
+  if (drawIdentity.refusal) return drawIdentity.refusal;
+  const drawRegistrationId = drawIdentity.registrationId;
+
   let bearer: string | null = null;
+  let recorded = false;
   try {
-    await getDb().$transaction(async (tx) => {
-      // Recheck the exact run version inside the serializable transaction before accepting a response.
-      const currentRun = await tx.liveInteractionRun.findFirst({
-        where: { id: run.id, vendorId: run.vendorId, liveId: run.liveId, updatedAt: run.updatedAt, status: "active", startsAt: { lte: new Date() }, endsAt: { gt: new Date() } },
-        select: { id: true },
-      });
-      if (!currentRun) throw new Error("INTERACTION_CHANGED");
-      if (!await hasInteractionProductBinding(tx, metadata, run.vendorId, run.liveId)) throw new Error("INTERACTION_CHANGED");
-      if (metadata.kind === "flash_sale") {
-        bearer = await issueFlashSaleClaim(tx, { vendorId: run.vendorId, liveId: run.liveId, runId: run.id, productId: metadata.productId, participantHash: viewer.participantHash, endsAt: run.endsAt });
-        return;
-      }
-      const purchasedRegistrationId = metadata.kind === "lucky_draw" && metadata.eligibility === "purchased"
-        ? await verifiedPurchasedDrawRegistration(tx, request, { vendorId: run.vendorId, liveId: run.liveId })
-        : null;
-      if (metadata.kind === "lucky_draw" && metadata.eligibility === "purchased" && !purchasedRegistrationId) {
-        throw new Error("PURCHASED_ELIGIBILITY_REQUIRED");
-      }
-      if (metadata.kind === "flash_voucher") {
-        const claimed = await tx.liveInteractionResponse.count({ where: { runId: run.id } });
-        if (claimed >= metadata.maxClaims) throw new Error("VOUCHER_SOLD_OUT");
-        bearer = createInteractionBearer();
-      }
-      await tx.liveInteractionResponse.create({
-        data: {
-          vendorId: run.vendorId,
-          liveId: run.liveId,
-          runId: run.id,
-          participantHash: viewer.participantHash,
-          eventType: run.eventType,
-          value: metadata.kind === "poll" && submittedValue.length > 1 ? JSON.stringify(submittedValue) : submittedValue[0]!,
-          displayName: data.displayName,
-          ...(purchasedRegistrationId ? { formSubmissionId: purchasedRegistrationId } : {}),
-          ...(bearer ? {
-            claimTokenHash: hashInteractionBearer(bearer),
-            productId: metadata.kind === "flash_voucher" ? metadata.productId : null,
-            expiresAt: new Date(Math.min(run.endsAt.getTime() + FLASH_VOUCHER_TTL_MS, Date.now() + FLASH_VOUCHER_TTL_MS)),
-          } : {}),
-        },
-      });
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    bearer = await recordWithRetry(() => recordInteractionResponse({
+      run, metadata, viewer, submittedValue, displayName: data.displayName, drawRegistrationId,
+    }));
+    recorded = true;
   } catch (error) {
-    if (error instanceof FlashSaleUnavailableError) return NextResponse.json({ error: "Flash sale unavailable" }, { status: 409 });
-    const changedResponse = changedInteractionResponse(error);
-    if (changedResponse) return changedResponse;
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
-      return NextResponse.json({ error: "Already responded" }, { status: 409 });
-    }
-    if (error instanceof Error && error.message === "VOUCHER_SOLD_OUT") {
-      return NextResponse.json({ error: "Voucher sold out" }, { status: 409 });
-    }
-    if (error instanceof Error && error.message === "PURCHASED_ELIGIBILITY_REQUIRED") {
-      return NextResponse.json({ error: "Purchased eligibility required" }, { status: 403 });
-    }
-    throw error;
+    return failedResponseOutcome(error);
+  } finally {
+    // The anonymous allowance counts entries that happened, not attempts.
+    if (!recorded) await refundDrawCharges(drawIdentity.charges);
   }
   const response = NextResponse.json({ run: await projectRun(run.id, viewer.participantHash) }, { headers: { "Cache-Control": "private, no-store" } });
   if (bearer) response.cookies.set(metadata.kind === "flash_sale" ? FLASH_SALE_COOKIE : FLASH_VOUCHER_COOKIE, bearer, {
