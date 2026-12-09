@@ -397,4 +397,37 @@ describe("lucky draw entry identity (A7-06)", () => {
     expect(await previousLuckyDrawWinners(db, { vendorId: run.vendorId, liveId: randomUUID() })).toEqual([]);
     expect(await previousLuckyDrawWinners(db, { vendorId: randomUUID(), liveId: run.liveId })).toEqual([]);
   });
+
+  it("links an anonymous winner's token to the registration it later entered with (A10-03 review NIT-2)", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("all_viewers");
+    const lucky = await newViewer();
+    const bystander = await newViewer();
+    expect((await enter(lucky)).status).toBe(200);
+    const won = await db.liveInteractionResponse.findFirstOrThrow({ where: { runId: run.id, participantHash: hashLiveViewerToken(lucky) } });
+    await db.liveInteractionRun.update({ where: { id: run.id }, data: { winnerResponseId: won.id, status: "closed", endsAt: new Date() } });
+    const newRun = (title: string) => db.liveInteractionRun.create({ data: { vendorId: run.vendorId, liveId: run.liveId, source: "manual", eventType: "lucky_draw", title, startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 60000), configuration: { kind: "lucky_draw", durationSec: 60, eligibility: "all_viewers", slogan: "entry", excludePreviousWinners: true } } });
+
+    // Round two: the same token, now with a verified registration.
+    const person = await registrant();
+    const second = await newRun("Second draw");
+    expect((await enter(lucky, { registration: person.cookie, runId: second.id })).status).toBe(200);
+    await db.liveInteractionRun.update({ where: { id: second.id }, data: { status: "closed", endsAt: new Date() } });
+
+    // Round three: the token lapsed, a new one with the same registration.
+    const third = await newRun("Third draw");
+    expect((await enter(await newViewer(), { registration: person.cookie, runId: third.id })).status).toBe(200);
+    expect((await enter(bystander, { runId: third.id })).status).toBe(200);
+
+    const previous = await previousLuckyDrawWinners(db, { vendorId: run.vendorId, liveId: run.liveId });
+    expect(previous).toEqual(expect.arrayContaining([
+      { participantHash: won.participantHash, formSubmissionId: null },
+      { participantHash: won.participantHash, formSubmissionId: person.id },
+    ]));
+    expect(previous).toHaveLength(2);
+    const entries = await db.liveInteractionResponse.findMany({ where: { runId: third.id }, select: { participantHash: true, formSubmissionId: true } });
+    expect(excludeLuckyDrawWinners(entries, previous).map((entry) => entry.participantHash)).toEqual([hashLiveViewerToken(bystander)]);
+    // Another vendor's or another Live's scope sees no winners.
+    expect(await previousLuckyDrawWinners(db, { vendorId: run.vendorId, liveId: randomUUID() })).toEqual([]);
+    expect(await previousLuckyDrawWinners(db, { vendorId: randomUUID(), liveId: run.liveId })).toEqual([]);
+  });
 });

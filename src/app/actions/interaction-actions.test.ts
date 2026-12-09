@@ -173,7 +173,7 @@ describe("Live Studio advanced interaction actions", () => {
       { metadata: { formSubmissionId: "submission-eligible" } },
     ]);
     const findPreviousRuns = vi.fn().mockResolvedValueOnce([{ winnerResponseId: "old-winner-response" }]);
-    const findPreviousResponses = vi.fn().mockResolvedValueOnce([{ participantHash: "hash-previous" }]);
+    const findPreviousResponses = vi.fn().mockResolvedValueOnce([{ participantHash: "hash-previous" }]).mockResolvedValueOnce([]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
@@ -204,7 +204,7 @@ describe("Live Studio advanced interaction actions", () => {
     const findPreviousResponses = vi.fn().mockResolvedValueOnce([
       { participantHash: "hash-old-token", formSubmissionId: "submission-winner" },
       { participantHash: "hash-anonymous-winner", formSubmissionId: null },
-    ]);
+    ]).mockResolvedValueOnce([]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
@@ -223,6 +223,46 @@ describe("Live Studio advanced interaction actions", () => {
     }));
     expect(findPreviousResponses).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1", liveId: "live-1", id: { in: ["old-winner-response"] } },
+    }));
+    // The winners' tokens are also looked up for registrations they entered with (review NIT-2).
+    expect(findPreviousResponses).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        vendorId: "vendor-1",
+        liveId: "live-1",
+        participantHash: { in: ["hash-old-token", "hash-anonymous-winner"] },
+        formSubmissionId: { not: null },
+      },
+    }));
+  });
+
+  it("excludes the registration an anonymous winner later entered with under the same token (review NIT-2)", async () => {
+    mocks.findRun.mockResolvedValueOnce({
+      id: "run-4",
+      liveId: "live-1",
+      configuration: { kind: "lucky_draw", excludePreviousWinners: true },
+      responses: [
+        // A new token (the old one lapsed) but the registration linked to the winning token.
+        { id: "linked-registration", participantHash: "hash-third-token", formSubmissionId: "submission-linked" },
+        { id: "other-viewer", participantHash: "hash-other", formSubmissionId: "submission-other" },
+      ],
+    });
+    mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValueOnce([{ winnerResponseId: "anonymous-win" }]), updateMany: mocks.updateRun },
+      liveInteractionResponse: {
+        findFirst: mocks.findResponses,
+        findMany: vi.fn()
+          .mockResolvedValueOnce([{ participantHash: "hash-anonymous-winner", formSubmissionId: null }])
+          .mockResolvedValueOnce([{ participantHash: "hash-anonymous-winner", formSubmissionId: "submission-linked" }]),
+        updateMany: mocks.updateResponse,
+      },
+      paymentTransaction: { findMany: mocks.findPayments },
+    }));
+    const form = new FormData();
+    form.set("runId", "run-4");
+
+    await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form)).resolves.toMatchObject({ status: "success" });
+    expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ winnerResponseId: "other-viewer" }),
     }));
   });
 
@@ -243,7 +283,7 @@ describe("Live Studio advanced interaction actions", () => {
         findMany: vi.fn().mockResolvedValueOnce([
           { participantHash: "hash-winner", formSubmissionId: null },
           { participantHash: "hash-elsewhere", formSubmissionId: "submission-winner" },
-        ]),
+        ]).mockResolvedValueOnce([]),
         updateMany: mocks.updateResponse,
       },
       paymentTransaction: { findMany: mocks.findPayments },

@@ -161,9 +161,12 @@ export function LiveInteractionStudio({
             ) : null}
             <div className="md:col-span-2 pt-1">
               <label className="flex items-center gap-2 text-sm font-semibold text-slate-700 cursor-pointer">
-                <input type="checkbox" name="excludePreviousWinners" value="true" className="h-4 w-4 rounded text-violet-600 border-slate-300" />
-                排除本場直播先前已中獎者（防作弊、維護公平性）
+                <input type="checkbox" name="excludePreviousWinners" value="true" aria-describedby="exclude-previous-winners-help" className="h-4 w-4 rounded text-violet-600 border-slate-300" />
+                排除本場直播先前已中獎者
               </label>
+              <p id="exclude-previous-winners-help" className="mt-1 pl-6 text-xs leading-5 text-slate-600">
+                完成報名驗證的觀眾以報名辨識；沒有報名的觀眾只能以這次連線辨識，離開約 90 秒後回來、換瀏覽器或裝置就會被當成新觀眾。高價值獎品請把抽獎資格設為「限定已購課學員專屬」。
+              </p>
             </div>
           </div>
         ) : null}
