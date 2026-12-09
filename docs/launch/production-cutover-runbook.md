@@ -206,7 +206,7 @@
 | Resend | 寄一封測試信到受控信箱，SPF／DKIM／DMARC 通過（`SMOKE_TEST_EMAIL`） |
 | Sentry | production 專案出現一筆測試事件，tag `environment=production` |
 | PayUni | 路由存在（`HEAD /api/webhooks/payments` 回 405 並帶 `Allow: POST`）。**不做真實付款**，除非 owner 另行明確授權並採 `payuni-live-one-time-probe.md` 的受控流程；若 G-0.2／G-0.3 未完成，Production 不開放商家結帳 |
-| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制 |
+| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制。Production 用 Cloudflare Worker 的 `--env production`（含停擺告警 ping），部署順序與驗收見 `ops/cloudflare/scheduled-jobs-worker/README.md` 的「Production 排程與停擺告警」 |
 | `OPS_SMOKE_SECRET` | 另一條線正在新增獨立的維運 smoke 密鑰，名稱與用法**待該 PR 合併後確認**後再納入 |
 
 - **驗收證據**：`production-cutover-receipt` 的 smoke 表格（只寫通過／未通過與時間）。
