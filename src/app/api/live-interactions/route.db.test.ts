@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "@/lib/db";
 import * as dbModule from "@/lib/db";
 import { consumeCheckoutVoucherClaim, VoucherClaimConflictError } from "@/lib/checkout-voucher-claim";
-import { resolveEligibleVoucherClaim, LiveVoucherAlreadyUsedError } from "@/lib/live-interaction";
+import { excludeLuckyDrawWinners, previousLuckyDrawWinners, resolveEligibleVoucherClaim, LiveVoucherAlreadyUsedError } from "@/lib/live-interaction";
 import { createFormSubmissionVerificationToken } from "@/lib/form-submission-verification";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 // 只驗證註冊身分與資料庫狀態，不排程或寄送郵件。
@@ -37,7 +37,7 @@ async function fixture() {
   const run = await db.liveInteractionRun.create({ data: { vendorId: vendor.id, liveId: live.id, source: "manual", eventType: "flash_voucher", title: "One voucher", startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 60000), configuration: { kind: "flash_voucher", durationSec: 60, maxClaims: 1, discountType: "fixed", discountValue: 100, productId: null } } });
   const tokens = [randomBytes(32).toString("base64url"), randomBytes(32).toString("base64url")];
   await db.liveViewerSession.createMany({ data: tokens.map((token) => ({ vendorId: vendor.id, liveId: live.id, tokenHash: hashLiveViewerToken(token), lastSeenAt: new Date(), expiresAt: new Date(Date.now() + 60000) })) });
-  const respond = (token: string) => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${token}` }, body: JSON.stringify({ action: "respond", vendorId: vendor.id, liveId: live.id, runId: run.id, value: "claim" }) }));
+  const respond = (token: string) => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${liveViewerSessionCookieName(live.id)}=${token}` }, body: JSON.stringify({ action: "respond", vendorId: vendor.id, liveId: live.id, runId: run.id, value: "claim" }) }));
   return { db, run, tokens, respond };
 }
 
@@ -57,7 +57,7 @@ describe("advanced interactions isolated PostgreSQL", () => {
     expect(cookie?.value).toBeTruthy();
     expect((await db.formSubmission.findUniqueOrThrow({ where: { id: submission.id } })).verificationStatus).toBe("VERIFIED");
     await db.liveInteractionRun.update({ where: { id: run.id }, data: { eventType: "lucky_draw", configuration: { kind: "lucky_draw", durationSec: 60, eligibility: "purchased", slogan: "entry" } } });
-    const enter = (identityCookie: string) => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${tokens[0]}; ${identityCookie}` }, body: JSON.stringify({ action: "respond", vendorId: run.vendorId, liveId: run.liveId, runId: run.id, value: "entry" }) }));
+    const enter = (identityCookie: string) => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${liveViewerSessionCookieName(run.liveId)}=${tokens[0]}; ${identityCookie}` }, body: JSON.stringify({ action: "respond", vendorId: run.vendorId, liveId: run.liveId, runId: run.id, value: "entry" }) }));
     const identity = `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${cookie!.value}`;
     expect((await enter(identity)).status).toBe(403);
     const product = await db.product.create({ data: { vendorId: run.vendorId, name: "Purchased product", slug: randomUUID(), priceCents: 1000, inventory: 5 } });
@@ -164,7 +164,7 @@ describe("advanced interactions isolated PostgreSQL", () => {
     const script = await db.interactionScript.create({ data: { vendorId: run.vendorId, name: "Scoped script", status: "published" } });
     const event = await db.interactionEvent.create({ data: { scriptId: script.id, eventType: "flash_voucher", title: "Scoped voucher", productId: product.id, metadata: { kind: "flash_voucher", durationSec: 120, maxClaims: 2, discountType: "fixed", discountValue: 100, productId: product.id } } });
     await db.live.update({ where: { id: run.liveId }, data: { interactionScriptId: script.id, streamMode: "live", startedAt: new Date(Date.now() - 1000) } });
-    const open = () => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${tokens[0]}` }, body: JSON.stringify({ action: "open", vendorId: run.vendorId, liveId: run.liveId, eventId: event.id }) }));
+    const open = () => POST(new Request("https://app.example.test/api/live-interactions", { method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${liveViewerSessionCookieName(run.liveId)}=${tokens[0]}` }, body: JSON.stringify({ action: "open", vendorId: run.vendorId, liveId: run.liveId, eventId: event.id }) }));
     expect((await open()).status).toBe(409);
     expect(await db.liveInteractionRun.count({ where: { sourceEventId: event.id } })).toBe(0);
     await db.liveProduct.create({ data: { vendorId: run.vendorId, liveId: run.liveId, productId: product.id } });
@@ -259,7 +259,7 @@ describe("lucky draw entry identity (A7-06)", () => {
       await db.liveViewerSession.create({ data: { vendorId: run.vendorId, liveId: run.liveId, tokenHash: hashLiveViewerToken(token), lastSeenAt: new Date(), expiresAt: new Date(Date.now() + 60000) } });
       return token;
     };
-    const enter = (token: string, extra: { ip?: string; userAgent?: string; registration?: string } = {}) => POST(new Request("https://app.example.test/api/live-interactions", {
+    const enter = (token: string, extra: { ip?: string; userAgent?: string; registration?: string; runId?: string } = {}) => POST(new Request("https://app.example.test/api/live-interactions", {
       method: "POST",
       headers: {
         origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web",
@@ -267,7 +267,7 @@ describe("lucky draw entry identity (A7-06)", () => {
         // The per-Live cookie, as /api/live-admission now issues it.
         cookie: [`${liveViewerSessionCookieName(run.liveId)}=${token}`, extra.registration ? `${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${extra.registration}` : null].filter(Boolean).join("; "),
       },
-      body: JSON.stringify({ action: "respond", vendorId: run.vendorId, liveId: run.liveId, runId: run.id, value: "entry" }),
+      body: JSON.stringify({ action: "respond", vendorId: run.vendorId, liveId: run.liveId, runId: extra.runId ?? run.id, value: "entry" }),
     }));
     const registrant = async () => {
       const live = await db.live.findUniqueOrThrow({ where: { id: run.liveId } });
@@ -368,5 +368,33 @@ describe("lucky draw entry identity (A7-06)", () => {
     expect(await db.liveInteractionResponse.count({ where: { runId: run.id } })).toBe(20);
     // Another network is unaffected.
     expect((await enter(await newViewer(), { ip: "203.0.113.200", userAgent: "rotating-agent-21" })).status).toBe(200);
+  });
+
+  it("excludes a registered previous winner who comes back to the next draw with a new admission token (A10-03)", async () => {
+    const { db, run, newViewer, enter, registrant } = await drawFixture("all_viewers");
+    const winner = await registrant();
+    const bystander = await newViewer();
+    expect((await enter(await newViewer(), { registration: winner.cookie })).status).toBe(200);
+    expect((await enter(bystander)).status).toBe(200);
+    const won = await db.liveInteractionResponse.findFirstOrThrow({ where: { runId: run.id, formSubmissionId: winner.id } });
+    await db.liveInteractionRun.update({ where: { id: run.id }, data: { winnerResponseId: won.id, status: "closed", endsAt: new Date() } });
+
+    // The next draw of the same Live: the winner cleared cookies (new token), the bystander did not.
+    const next = await db.liveInteractionRun.create({ data: { vendorId: run.vendorId, liveId: run.liveId, source: "manual", eventType: "lucky_draw", title: "Second draw", startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 60000), configuration: { kind: "lucky_draw", durationSec: 60, eligibility: "all_viewers", slogan: "entry", excludePreviousWinners: true } } });
+    const rejoinToken = await newViewer();
+    expect((await enter(rejoinToken, { registration: winner.cookie, runId: next.id })).status).toBe(200);
+    expect((await enter(bystander, { runId: next.id })).status).toBe(200);
+
+    const entries = await db.liveInteractionResponse.findMany({ where: { runId: next.id }, select: { id: true, participantHash: true, formSubmissionId: true } });
+    expect(entries).toHaveLength(2);
+    // The rejoining winner's entry has a different token hash from the winning one.
+    expect(entries.map((entry) => entry.participantHash)).not.toContain(won.participantHash);
+    const previous = await previousLuckyDrawWinners(db, { vendorId: run.vendorId, liveId: run.liveId });
+    expect(previous).toEqual([{ participantHash: won.participantHash, formSubmissionId: winner.id }]);
+    expect(excludeLuckyDrawWinners(entries, previous).map((entry) => entry.participantHash)).toEqual([hashLiveViewerToken(bystander)]);
+
+    // Another vendor's or another Live's scope sees no winners.
+    expect(await previousLuckyDrawWinners(db, { vendorId: run.vendorId, liveId: randomUUID() })).toEqual([]);
+    expect(await previousLuckyDrawWinners(db, { vendorId: randomUUID(), liveId: run.liveId })).toEqual([]);
   });
 });

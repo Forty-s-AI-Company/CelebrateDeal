@@ -5,7 +5,7 @@ import { getDb } from "./db";
 import { BETA_AGREEMENT_CONTEXT, BETA_AGREEMENT_VERSION } from "./beta-agreement-content";
 import { answerCard, commandCard, viewerCardSnapshot } from "./interaction-card";
 import { GET, POST } from "@/app/api/live-interactions/cards/route";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE } from "./live-quota-admission";
+import { hashLiveViewerToken, liveViewerSessionCookieName } from "./live-quota-admission";
 
 const boundary = vi.hoisted(() => ({ auth: vi.fn() }));
 vi.mock("@/lib/auth", () => ({ getCurrentAuth: boundary.auth }));
@@ -28,7 +28,7 @@ async function fixture() {
 }
 function request(scope: { vendorId: string; liveId: string }, body?: object, token?: string) {
   const query = token ? new URLSearchParams(scope).toString() : `mode=instructor${body ? "" : `&liveId=${scope.liveId}`}`;
-  return new Request(`https://example.test/api/live-interactions/cards?${query}`, { method: body ? "POST" : "GET", headers: { origin: "https://example.test", "x-celebratedeal-client": "web", "content-type": "application/json", ...(token ? { cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  return new Request(`https://example.test/api/live-interactions/cards?${query}`, { method: body ? "POST" : "GET", headers: { origin: "https://example.test", "x-celebratedeal-client": "web", "content-type": "application/json", ...(token ? { cookie: `${liveViewerSessionCookieName(scope.liveId)}=${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
 }
 describe.skipIf(process.env.RT01_D2_DISPOSABLE_DB !== "true" || !classifyLocalTestDatabase(process.env.DATABASE_URL).safe)("timeline real database", () => {
   it("persists, edits and disables existing cards with duration validation", async () => {

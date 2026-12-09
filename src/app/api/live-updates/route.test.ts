@@ -61,7 +61,7 @@ import {
   selectHiddenIdsSince,
 } from "@/lib/live-chat";
 import { FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
-import { LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
 import { GET } from "./route";
 
@@ -236,10 +236,11 @@ describe("GET /api/live-updates", () => {
     expect(mocks.findMessages).not.toHaveBeenCalled();
   });
 
-  it("still reads the legacy shared admission cookie issued before per-Live cookies", async () => {
-    const response = await GET(request("vendorId=v1&liveId=l1", { cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${admissionToken}` }));
-    expect(response.status).toBe(200);
-    expect(mocks.hasActiveLiveViewerSession).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ vendorId: "v1", liveId: "l1", token: admissionToken }));
+  it("no longer reads the old shared admission cookie (A10-03)", async () => {
+    const response = await GET(request("vendorId=v1&liveId=l1", { cookie: `celebratedeal_live_viewer=${admissionToken}` }));
+    expect(response.status).toBe(401);
+    expect(mocks.hasActiveLiveViewerSession).not.toHaveBeenCalled();
+    expect(mocks.findMessages).not.toHaveBeenCalled();
   });
 
   it("accepts a valid signed pass without reading the session row", async () => {
@@ -264,8 +265,8 @@ describe("GET /api/live-updates", () => {
       sessionExpiresAt: new Date(Date.now() + 90_000),
     });
     mocks.hasActiveLiveViewerSession.mockResolvedValue(false);
-    // The pass (legacy shared name, so it is presented for l2) is bound to l1.
-    const response = await GET(request("vendorId=v1&liveId=l2", { cookie: `${liveViewerSessionCookieName("l2")}=${admissionToken}; celebratedeal_live_pass=${encodeURIComponent(pass)}` }));
+    // The pass, presented under l2's own cookie name, is bound to l1.
+    const response = await GET(request("vendorId=v1&liveId=l2", { cookie: `${liveViewerSessionCookieName("l2")}=${admissionToken}; ${liveViewerPassCookieName("l2")}=${encodeURIComponent(pass)}` }));
     expect(response.status).toBe(401);
     expect(mocks.hasActiveLiveViewerSession).toHaveBeenCalledTimes(1);
     expect(mocks.findMessages).not.toHaveBeenCalled();

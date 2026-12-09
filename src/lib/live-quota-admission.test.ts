@@ -6,7 +6,6 @@ import {
   hasActiveLiveViewerSession,
   hashLiveViewerToken,
   liveAdmissionRetryDelayMs,
-  LIVE_VIEWER_SESSION_COOKIE,
   LIVE_VIEWER_SESSION_TTL_MS,
   liveViewerSessionCookieName,
   liveViewerTokenFromRequest,
@@ -548,15 +547,17 @@ describe("the admitted fixed session (Q-11 viewer_watch_progress, review MINOR-C
   });
 });
 
-describe("per-Live admission cookie (A7-06)", () => {
+describe("per-Live admission cookie (A7-06, A10-03)", () => {
   const tokenOne = "A".repeat(43);
   const tokenTwo = "B".repeat(43);
   const legacy = "C".repeat(43);
+  /** The pre-A7-06 cookie every Live shared; no code writes it since #799. */
+  const LEGACY_SHARED_COOKIE = "celebratedeal_live_viewer";
   const requestWith = (cookie: string) => new Request("https://app.example.test/api/x", { headers: { cookie } });
 
-  it("names a different cookie for every Live, none equal to the legacy shared cookie", () => {
+  it("names a different cookie for every Live, none equal to the old shared cookie", () => {
     expect(liveViewerSessionCookieName("live-1")).not.toBe(liveViewerSessionCookieName("live-2"));
-    expect(liveViewerSessionCookieName("live-1")).not.toBe(LIVE_VIEWER_SESSION_COOKIE);
+    expect(liveViewerSessionCookieName("live-1")).not.toBe(LEGACY_SHARED_COOKIE);
     expect(liveViewerSessionCookieName("live-1")).toMatch(/^celebratedeal_live_viewer_[0-9a-f]{24}$/u);
   });
 
@@ -567,16 +568,20 @@ describe("per-Live admission cookie (A7-06)", () => {
     expect(liveViewerTokenFromRequest(request, "live-3")).toBeNull();
   });
 
-  it("falls back to the legacy shared cookie only when the Live has no cookie of its own", () => {
-    expect(liveViewerTokenFromRequest(requestWith(`${LIVE_VIEWER_SESSION_COOKIE}=${legacy}`), "live-1")).toBe(legacy);
-    const both = requestWith(`${LIVE_VIEWER_SESSION_COOKIE}=${legacy}; ${liveViewerSessionCookieName("live-1")}=${tokenOne}`);
+  it("no longer reads the old shared cookie (A10-03)", () => {
+    expect(liveViewerTokenFromRequest(requestWith(`${LEGACY_SHARED_COOKIE}=${legacy}`), "live-1")).toBeNull();
+    const both = requestWith(`${LEGACY_SHARED_COOKIE}=${legacy}; ${liveViewerSessionCookieName("live-1")}=${tokenOne}`);
     expect(liveViewerTokenFromRequest(both, "live-1")).toBe(tokenOne);
-    expect(liveViewerTokenFromRequest(both, "live-2")).toBe(legacy);
+    expect(liveViewerTokenFromRequest(both, "live-2")).toBeNull();
   });
 
-  it("ignores a malformed per-Live cookie and uses the legacy one", () => {
-    const request = requestWith(`${liveViewerSessionCookieName("live-1")}=short; ${LIVE_VIEWER_SESSION_COOKIE}=${legacy}`);
-    expect(liveViewerTokenFromRequest(request, "live-1")).toBe(legacy);
+  it("ignores a malformed per-Live cookie without falling back to the old shared one", () => {
+    const request = requestWith(`${liveViewerSessionCookieName("live-1")}=short; ${LEGACY_SHARED_COOKIE}=${legacy}`);
+    expect(liveViewerTokenFromRequest(request, "live-1")).toBeNull();
     expect(liveViewerTokenFromRequest(requestWith(`${liveViewerSessionCookieName("live-1")}=short`), "live-1")).toBeNull();
+  });
+
+  it("never takes another Live's cookie for this Live", () => {
+    expect(liveViewerTokenFromRequest(requestWith(`${liveViewerSessionCookieName("live-2")}=${tokenTwo}`), "live-1")).toBeNull();
   });
 });

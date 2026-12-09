@@ -44,9 +44,13 @@ vi.mock("@/lib/live-quota-admission", async (original) => {
 });
 
 import { DELETE, POST } from "@/app/api/live-admission/route";
-import { LIVE_VIEWER_PASS_COOKIE, liveViewerPassCookieName, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { liveViewerPassCookieName, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
+import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
+
+/** The pre-A7-06 cookies every Live shared; no code writes or reads them since A10-03. */
+const LEGACY_SHARED_SESSION_COOKIE = "celebratedeal_live_viewer";
+const LEGACY_SHARED_PASS_COOKIE = "celebratedeal_live_pass";
 
 function setCookieValue(response: Response, name: string) {
   const header = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${name}=`));
@@ -128,8 +132,8 @@ describe("POST /api/live-admission", () => {
     expect(setCookieValue(response, liveViewerPassCookieName("live-1"))).toBe("");
     const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(cleared).toMatch(/Max-Age=0/iu);
-    // A pass issued before per-Live cookies must not survive a refusal either.
-    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
+    // A10-03: the old shared pass cookie is never read, so it is not touched either.
+    expect(setCookieValue(response, LEGACY_SHARED_PASS_COOKIE)).toBeNull();
   });
 
   it("refreshes an existing same-live cookie session", async () => {
@@ -149,31 +153,22 @@ describe("POST /api/live-admission", () => {
     })).toMatchObject({ viewerSessionId: "session-1" });
   });
 
-  it("keeps a viewer admitted before per-Live cookies: the legacy cookie token is reused, not replaced (A7-06)", async () => {
+  it("admits a browser that only holds the old shared cookie afresh instead of reusing its token (A10-03)", async () => {
     const token = "L".repeat(43);
+    // Even a session row that would match this exact Live is never looked up by the old cookie.
     tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1" });
 
-    const response = await POST(request("POST", undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${token}`));
+    const response = await POST(request("POST", undefined, `${LEGACY_SHARED_SESSION_COOKIE}=${token}`));
 
     expect(response.status).toBe(200);
-    expect(tx.liveViewerSession.update).toHaveBeenCalledOnce();
-    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
-    // Same token, now under this Live's own cookie; the legacy cookie is left untouched.
-    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
-    expect(setCookieValue(response, LIVE_VIEWER_SESSION_COOKIE)).toBeNull();
-  });
-
-  it("does not reuse a legacy cookie token that belongs to another Live", async () => {
-    const token = "M".repeat(43);
-    // The legacy cookie holds the session of live-2 (the last Live this browser admitted to).
-    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-2", vendorId: "vendor-1", liveId: "live-2" });
-
-    const response = await POST(request("POST", undefined, `${LIVE_VIEWER_SESSION_COOKIE}=${token}`));
-
-    expect(response.status).toBe(200);
+    expect(tx.liveViewerSession.findUnique).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
-    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).not.toBe(token);
+    const issued = setCookieValue(response, liveViewerSessionCookieName("live-1"));
+    expect(issued).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(issued).not.toBe(token);
+    // The old cookie is neither renewed nor rewritten; it expires on its own.
+    expect(setCookieValue(response, LEGACY_SHARED_SESSION_COOKIE)).toBeNull();
   });
 
   it("keeps two Lives in one browser on their own tokens and cookies (A7-06)", async () => {
@@ -391,8 +386,14 @@ describe("DELETE /api/live-admission", () => {
     expect(db.liveViewerSession.deleteMany).toHaveBeenCalledOnce();
     const cleared = response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`));
     expect(cleared).toMatch(/Max-Age=0/iu);
-    // A pass issued before per-Live cookies is cleared on leaving too.
-    expect(setCookieValue(response, LIVE_VIEWER_PASS_COOKIE)).toBe("");
+    expect(setCookieValue(response, LEGACY_SHARED_PASS_COOKIE)).toBeNull();
     expect(JSON.stringify(db.liveViewerSession.deleteMany.mock.calls)).not.toContain(token);
+  });
+
+  it("does not release anything for the old shared cookie (A10-03)", async () => {
+    const response = await DELETE(request("DELETE", undefined, `${LEGACY_SHARED_SESSION_COOKIE}=${"B".repeat(43)}`));
+
+    expect(response.status).toBe(200);
+    expect(db.liveViewerSession.deleteMany).not.toHaveBeenCalled();
   });
 });

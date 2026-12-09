@@ -109,6 +109,47 @@ export function pickLuckyDrawWinner<T>(entries: readonly T[], randomIndex = rand
   return entries[randomIndex(entries.length)] ?? null;
 }
 
+type LuckyDrawEntryIdentity = { participantHash: string; formSubmissionId: string | null };
+
+/**
+ * 「排除本場直播先前已中獎者」(A10-03). An entry is excluded when it shares
+ * either identity key with an earlier winner of this Live:
+ * - `participantHash`: SHA-256 of the 256-bit admission token, never the token;
+ * - `formSubmissionId`: the verified registration the entry was stored with,
+ *   only ever taken from the signed registration cookie and re-checked
+ *   against this vendor/Live (never from the request body).
+ * A registered winner who clears the admission cookie gets a new token, but
+ * still enters under the same registration, so the second key excludes them.
+ */
+export function excludeLuckyDrawWinners<T extends LuckyDrawEntryIdentity>(
+  entries: readonly T[],
+  previousWinners: readonly LuckyDrawEntryIdentity[],
+) {
+  const hashes = new Set(previousWinners.map((winner) => winner.participantHash));
+  const registrations = new Set(previousWinners.flatMap((winner) => winner.formSubmissionId ? [winner.formSubmissionId] : []));
+  return entries.filter((entry) => (
+    !hashes.has(entry.participantHash)
+    && !(entry.formSubmissionId !== null && registrations.has(entry.formSubmissionId))
+  ));
+}
+
+/** Earlier winners of this exact vendor/Live, read inside the caller's draw transaction. */
+export async function previousLuckyDrawWinners(
+  db: Pick<PrismaClient, "liveInteractionRun" | "liveInteractionResponse">,
+  scope: { vendorId: string; liveId: string },
+): Promise<LuckyDrawEntryIdentity[]> {
+  const runs = await db.liveInteractionRun.findMany({
+    where: { vendorId: scope.vendorId, liveId: scope.liveId, eventType: "lucky_draw", winnerResponseId: { not: null } },
+    select: { winnerResponseId: true },
+  });
+  const winnerResponseIds = runs.flatMap((run) => run.winnerResponseId ? [run.winnerResponseId] : []);
+  if (winnerResponseIds.length === 0) return [];
+  return db.liveInteractionResponse.findMany({
+    where: { vendorId: scope.vendorId, liveId: scope.liveId, id: { in: winnerResponseIds } },
+    select: { participantHash: true, formSubmissionId: true },
+  });
+}
+
 export function pollPercentages(options: Array<{ id: string; label: string }>, values: readonly string[]) {
   const counts = new Map<string, number>();
   for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);

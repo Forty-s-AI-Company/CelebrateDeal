@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createLiveViewerPass,
-  LIVE_VIEWER_PASS_COOKIE,
   LIVE_VIEWER_PASS_TTL_SECONDS,
   liveViewerPassCookieName,
   liveViewerPassCookieOptions,
@@ -12,6 +11,8 @@ import {
 const now = new Date("2026-10-21T08:00:00.000Z");
 const admissionToken = "A".repeat(43);
 const scope = { vendorId: "vendor-1", liveId: "live-1", admissionToken, now };
+/** The pre-A7-06 pass cookie every Live shared; no code writes it since #799. */
+const LEGACY_SHARED_PASS_COOKIE = "celebratedeal_live_pass";
 
 function issue(overrides: Partial<Parameters<typeof createLiveViewerPass>[0]> = {}) {
   const issuedAt = overrides.now ?? now;
@@ -108,9 +109,8 @@ describe("signed live viewer pass", () => {
   it("reads only its own cookie and sets httpOnly, lax, secure-on-https options", () => {
     const pass = issue();
     const request = new Request("https://app.example.test/api/live-chat/messages", {
-      headers: { cookie: `other=1; ${LIVE_VIEWER_PASS_COOKIE}=${encodeURIComponent(pass)}` },
+      headers: { cookie: `other=1; ${liveViewerPassCookieName("live-1")}=${encodeURIComponent(pass)}` },
     });
-    // The legacy shared cookie is still read (passes issued before per-Live cookies).
     expect(liveViewerPassFromRequest(request, "live-1")).toBe(pass);
     expect(liveViewerPassFromRequest(new Request("https://app.example.test/"), "live-1")).toBeNull();
     expect(liveViewerPassCookieOptions(request)).toEqual({ httpOnly: true, sameSite: "lax", secure: true, path: "/", maxAge: 120 });
@@ -121,7 +121,8 @@ describe("signed live viewer pass", () => {
     const passOne = issue();
     const passTwo = issue({ liveId: "live-2", viewerSessionId: "session-2" });
     expect(liveViewerPassCookieName("live-1")).not.toBe(liveViewerPassCookieName("live-2"));
-    expect(liveViewerPassCookieName("live-1")).not.toBe(LIVE_VIEWER_PASS_COOKIE);
+    expect(liveViewerPassCookieName("live-1")).not.toBe(LEGACY_SHARED_PASS_COOKIE);
+    expect(liveViewerPassCookieName("live-1")).toMatch(/^celebratedeal_live_pass_[0-9a-f]{24}$/u);
     const request = new Request("https://app.example.test/api/live-updates", {
       headers: { cookie: `${liveViewerPassCookieName("live-1")}=${encodeURIComponent(passOne)}; ${liveViewerPassCookieName("live-2")}=${encodeURIComponent(passTwo)}` },
     });
@@ -130,12 +131,17 @@ describe("signed live viewer pass", () => {
     expect(liveViewerPassFromRequest(request, "live-3")).toBeNull();
   });
 
-  it("prefers the per-Live cookie over the legacy one", () => {
+  it("no longer reads the old shared pass cookie, even when it holds a valid pass (A10-03)", () => {
     const scoped = issue();
     const legacy = issue({ viewerSessionId: "session-legacy" });
-    const request = new Request("https://app.example.test/", {
-      headers: { cookie: `${LIVE_VIEWER_PASS_COOKIE}=${encodeURIComponent(legacy)}; ${liveViewerPassCookieName("live-1")}=${encodeURIComponent(scoped)}` },
+    const legacyOnly = new Request("https://app.example.test/", {
+      headers: { cookie: `${LEGACY_SHARED_PASS_COOKIE}=${encodeURIComponent(legacy)}` },
     });
-    expect(liveViewerPassFromRequest(request, "live-1")).toBe(scoped);
+    expect(liveViewerPassFromRequest(legacyOnly, "live-1")).toBeNull();
+    const both = new Request("https://app.example.test/", {
+      headers: { cookie: `${LEGACY_SHARED_PASS_COOKIE}=${encodeURIComponent(legacy)}; ${liveViewerPassCookieName("live-1")}=${encodeURIComponent(scoped)}` },
+    });
+    expect(liveViewerPassFromRequest(both, "live-1")).toBe(scoped);
+    expect(liveViewerPassFromRequest(both, "live-2")).toBeNull();
   });
 });

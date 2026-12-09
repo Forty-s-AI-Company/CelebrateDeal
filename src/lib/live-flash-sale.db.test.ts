@@ -12,7 +12,7 @@ import { POST as admitCheckout } from "@/app/api/payments/checkout/admission/rou
 import { POST as checkout } from "@/app/api/payments/checkout/route";
 import { processPaymentWebhook, PaymentWebhookPayload } from "@/lib/payment-webhooks";
 import { POST as respondToInteraction } from "@/app/api/live-interactions/route";
-import { hashLiveViewerToken, LIVE_VIEWER_SESSION_COOKIE } from "@/lib/live-quota-admission";
+import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import * as paymentProviders from "@/lib/payment-providers";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 
@@ -56,7 +56,7 @@ describe("flash sale authoritative price and reservation", () => {
     const viewer = createInteractionBearer();
     await f.db.liveViewerSession.create({ data: { vendorId: f.vendor.id, liveId: f.live.id, tokenHash: hashLiveViewerToken(viewer), lastSeenAt: new Date(), expiresAt: new Date(Date.now() + 60000) } });
     const response = await respondToInteraction(new Request("https://app.example.test/api/live-interactions", {
-      method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${viewer}` },
+      method: "POST", headers: { origin: "https://app.example.test", "content-type": "application/json", "x-celebratedeal-client": "web", cookie: `${liveViewerSessionCookieName(f.live.id)}=${viewer}` },
       body: JSON.stringify({ action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }),
     }));
     expect(response.status).toBe(409);
@@ -73,13 +73,13 @@ describe("flash sale authoritative price and reservation", () => {
     });
     const viewer = createInteractionBearer();
     await f.db.liveViewerSession.create({ data: { vendorId: f.vendor.id, liveId: f.live.id, tokenHash: hashLiveViewerToken(viewer), lastSeenAt: new Date(), expiresAt: new Date(Date.now() + 60000) } });
-    const issued = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${LIVE_VIEWER_SESSION_COOKIE}=${viewer}`));
+    const issued = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${liveViewerSessionCookieName(f.live.id)}=${viewer}`));
     expect(issued.status).toBe(200);
     expect(await issued.json()).toMatchObject({ run: { sale: { priceCents: 2000, salePriceCents: 1000, currency: "TWD" } } });
     const issuedCookie = issued.cookies.get(FLASH_SALE_COOKIE)!;
     expect(issuedCookie).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/" });
     expect((await f.db.liveInteractionResponse.findFirstOrThrow({ where: { runId: f.run.id } })).expiresAt).toEqual(f.run.endsAt);
-    const refreshed = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${LIVE_VIEWER_SESSION_COOKIE}=${viewer}`));
+    const refreshed = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${liveViewerSessionCookieName(f.live.id)}=${viewer}`));
     expect(refreshed.status).toBe(200);
     const refreshedCookie = refreshed.cookies.get(FLASH_SALE_COOKIE)!;
     expect(refreshedCookie.value).not.toBe(issuedCookie.value);
@@ -130,7 +130,7 @@ describe("flash sale authoritative price and reservation", () => {
       expect(await f.db.commerceOrder.findFirstOrThrow({ where: { vendorId: f.vendor.id } })).toMatchObject({ totalAmountCents: 1000, subtotalAmountCents: 2000 });
       expect(await f.db.commerceOrderItem.findFirstOrThrow({ where: { vendorId: f.vendor.id } })).toMatchObject({ nonSensitiveSnapshot: { discountAmountCents: 1000 } });
       expect(await f.db.liveInteractionResponse.count({ where: { runId: f.run.id, usedOrderId: { not: null } } })).toBe(1);
-      const usedAgain = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${LIVE_VIEWER_SESSION_COOKIE}=${viewer}`));
+      const usedAgain = await respondToInteraction(request("/api/live-interactions", { action: "respond", vendorId: f.vendor.id, liveId: f.live.id, runId: f.run.id, value: "buy" }, `${liveViewerSessionCookieName(f.live.id)}=${viewer}`));
       expect(usedAgain.status).toBe(200);
       expect(usedAgain.cookies.get(FLASH_SALE_COOKIE)).toBeUndefined();
       // 未確認付款時不可用新 key 避開核銷；確認 paid 後則可原價再購。

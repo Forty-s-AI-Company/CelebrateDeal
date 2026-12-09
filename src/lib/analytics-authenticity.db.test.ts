@@ -3,7 +3,7 @@ import { POST as postAnalytics } from "@/app/api/analytics/route";
 import { getDb } from "@/lib/db";
 import {
   hashLiveViewerToken,
-  LIVE_VIEWER_SESSION_COOKIE,
+  liveViewerSessionCookieName,
 } from "@/lib/live-quota-admission";
 
 const createdVendorIds: string[] = [];
@@ -57,7 +57,7 @@ describe("Analytics authenticity disposable database invariants", () => {
         "content-type": "application/json",
         origin: "http://127.0.0.1",
         "x-celebratedeal-client": "web",
-        cookie: `${LIVE_VIEWER_SESSION_COOKIE}=${token}`,
+        cookie: `${liveViewerSessionCookieName(live.id)}=${token}`,
       },
       body: JSON.stringify({
         vendorId: vendor.id,

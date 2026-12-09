@@ -6,7 +6,7 @@ import { getDb } from "@/lib/db";
 import { evergreenSessionTokenFromRequest } from "@/lib/evergreen-viewer-session";
 import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from "@/lib/live-fixed-sessions-store";
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
-import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE, liveViewerPassCookieName, liveViewerPassCookieOptions } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions } from "@/lib/live-viewer-pass";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const LiveAdmissionPayload = z.object({
@@ -26,10 +26,7 @@ function errorResponse(error: LiveQuotaAdmissionError) {
 
 /** A refused or failed admission also ends read-poll access (R461-05). */
 function withoutViewerPass(request: Request, response: NextResponse, liveId: string) {
-  const expired = liveViewerPassCookieOptions(request, 0);
-  response.cookies.set(liveViewerPassCookieName(liveId), "", expired);
-  // A pass issued before the per-Live cookie rollout must not outlive a refusal either.
-  response.cookies.set(LIVE_VIEWER_PASS_COOKIE, "", expired);
+  response.cookies.set(liveViewerPassCookieName(liveId), "", liveViewerPassCookieOptions(request, 0));
   return response;
 }
 
@@ -71,7 +68,8 @@ export async function POST(request: Request) {
     });
     const response = NextResponse.json({ ok: true });
     // Per-Live cookies (A7-06): another Live open in this browser keeps its own
-    // token. The legacy shared cookies are left to expire on their own.
+    // token. The pre-A7-06 shared cookies are no longer read (A10-03) and
+    // expire on their own within two minutes.
     response.cookies.set(liveViewerSessionCookieName(payload.liveId), result.token, liveViewerCookieOptions(request));
     // Renewed with every admission: read polls verify this signature instead
     // of reading the viewer session row (F-091).
