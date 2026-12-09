@@ -10,6 +10,7 @@ import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { signedVideoUrlOrNull } from "@/lib/cloudflare-stream-signing";
 import { findVideoReferenceNames } from "@/lib/video-deletion";
+import { findExhaustedDeletionVideoIds } from "@/lib/video-deletion-retry";
 import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
 
 const videoStatuses = ["ready", "processing", "error", "archived", "deleting"] as const;
@@ -94,11 +95,15 @@ export default async function VideosPage({
           registrationFormPromoVideos: true,
         },
       },
-      deletionRetry: { select: { exhaustedAt: true } },
     },
   });
   const hasFilters = Boolean(search || status);
   const message = pageMessages[firstQueryValue(query.error) ?? firstQueryValue(query.notice) ?? ""];
+  const exhaustedVideoIds = await findExhaustedDeletionVideoIds(
+    getDb(),
+    vendor.id,
+    videos.filter((video) => video.status === "deleting").map((video) => video.id),
+  );
   const retiredReferences = await findVideoReferenceNames(
     getDb(),
     vendor.id,
@@ -160,9 +165,9 @@ export default async function VideosPage({
                       <div><dt className="inline">來源：</dt><dd className="inline">{video.sourceType === "cloudflare_stream" ? "Cloudflare Stream" : "外部影片"}</dd></div>
                     </dl>
                     {video.status === "deleting" ? (
-                      <p role="status" className={`mt-2 text-sm ${video.deletionRetry?.exhaustedAt ? "font-medium text-red-700" : "text-slate-600"}`}>
-                        {video.deletionRetry?.exhaustedAt
-                          ? "系統已多次自動重試仍無法刪除影片服務上的檔案，已停止自動重試。請按「重試永久刪除」再試一次；仍失敗請聯絡客服。"
+                      <p role="status" className={`mt-2 text-sm ${exhaustedVideoIds.has(video.id) ? "font-medium text-red-700" : "text-slate-600"}`}>
+                        {exhaustedVideoIds.has(video.id)
+                          ? "這部影片自動刪除失敗，已停止自動重試。請按「重試永久刪除」，或聯絡我們。"
                           : "影片服務上的檔案尚未刪除完成，系統會自動重試；你也可以按「重試永久刪除」。"}
                       </p>
                     ) : null}
