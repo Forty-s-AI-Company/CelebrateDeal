@@ -9,6 +9,7 @@ import { CloudflareStreamError } from "@/lib/cloudflare-stream";
 import { utcTimestamp } from "@/lib/delayed-step-runs";
 import { permanentlyDeleteVideo } from "./video-deletion";
 import {
+  findExhaustedDeletionVideoIds,
   recordManualDeletionFailure,
   runVideoDeletionRetry,
   VIDEO_DELETE_RETRY_BASE_DELAY_MS,
@@ -568,7 +569,47 @@ describe("A9-06 review fixes", () => {
     deleteFromStream.mockRejectedValue(new CloudflareStreamError("network"));
     expect(await run(0)).toMatchObject({ exhausted: 1 });
     expect(monitoring.capture).toHaveBeenCalledTimes(1);
-    expect(monitoring.capture.mock.calls[0][2]).toEqual({ level: "warning", fingerprint: ["video-delete-retry-exhausted"] });
+    expect(monitoring.capture.mock.calls[0][2]).toEqual({ level: "error", fingerprint: ["video-delete-retry-exhausted"] });
+    // 事件只有固定文字與分類，不含商家、影片 ID 或標題。
+    const [error, context] = monitoring.capture.mock.calls[0];
+    expect(JSON.stringify({ message: (error as Error).message, context })).not.toMatch(new RegExp(`${vendorA}|${target.id}|${target.title}`));
+  });
+
+  it("reports the exhausted event only once per video, even if a later manual retry fails (A10-08)", async () => {
+    const target = await video(vendorA);
+    await db.videoDeletionRetry.create({
+      data: { vendorId: vendorA, videoId: target.id, attempts: VIDEO_DELETE_RETRY_MAX_ATTEMPTS - 1, nextAttemptAt: t0 },
+    });
+    deleteFromStream.mockRejectedValue(new CloudflareStreamError("network"));
+    expect(await run(0)).toMatchObject({ exhausted: 1 });
+    expect(await run(48 * HOUR)).toMatchObject({ attempted: 0 });
+    expect(monitoring.capture).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the exhausted state only to the owning vendor and clears it after a successful manual retry (A10-08)", async () => {
+    const target = await video(vendorA);
+    const other = await video(vendorB);
+    const healthy = await video(vendorA);
+    await db.videoDeletionRetry.createMany({
+      data: [
+        { vendorId: vendorA, videoId: target.id, attempts: VIDEO_DELETE_RETRY_MAX_ATTEMPTS, nextAttemptAt: t0, exhaustedAt: t0 },
+        { vendorId: vendorB, videoId: other.id, attempts: VIDEO_DELETE_RETRY_MAX_ATTEMPTS, nextAttemptAt: t0, exhaustedAt: t0 },
+        { vendorId: vendorA, videoId: healthy.id, attempts: 2, nextAttemptAt: t0 },
+      ],
+    });
+    const ids = [target.id, other.id, healthy.id];
+    expect([...(await findExhaustedDeletionVideoIds(db, vendorA, ids))]).toEqual([target.id]);
+    expect([...(await findExhaustedDeletionVideoIds(db, vendorB, ids))]).toEqual([other.id]);
+    expect((await findExhaustedDeletionVideoIds(db, vendorA, [])).size).toBe(0);
+
+    // 手動重試仍失敗：提示還在。
+    deleteFromStream.mockRejectedValueOnce(new CloudflareStreamError("network"));
+    await expect(manualDelete(target)).resolves.toMatchObject({ ok: false });
+    expect([...(await findExhaustedDeletionVideoIds(db, vendorA, ids))]).toEqual([target.id]);
+
+    // 手動重試成功：影片與重試紀錄都清掉，提示消失。
+    await expect(manualDelete(target)).resolves.toMatchObject({ ok: true });
+    expect((await findExhaustedDeletionVideoIds(db, vendorA, ids)).size).toBe(0);
   });
 
   it("does not claim, count an attempt or mark exhausted when Cloudflare is not configured (MINOR-4)", async () => {

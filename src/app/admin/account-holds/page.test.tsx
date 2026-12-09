@@ -21,6 +21,7 @@ vi.mock("@/lib/account-login-email-support", () => ({
   ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH: 500,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS: 24,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS: 7,
+  ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES: 30,
   describeAccountForLoginEmailChange: mocks.describeEmail,
   listPendingSupportLoginEmailChanges: mocks.pendingEmail,
 }));
@@ -130,7 +131,8 @@ function pendingRequest(overrides: Record<string, unknown> = {}) {
   return {
     id: "req-1", userId: "user-7", maskedCurrentEmail: "s***@example.test", maskedNewEmail: "n***@example.test", accountChanged: false,
     requestedById: "admin-2", reason: "Company domain expired; owner cannot receive mail.", verificationNote: "Ticket CS-1024; owner approval OA-77.",
-    createdAt: new Date("2026-12-09T02:00:00Z"), expiresAt: new Date("2026-12-10T02:00:00Z"), ...overrides,
+    createdAt: new Date("2026-12-09T02:00:00Z"), expiresAt: new Date("2026-12-10T02:00:00Z"),
+    earliestApprovalAt: new Date("2026-12-09T02:30:00Z"), waitMinutes: 0, noticeStatus: "sent", ...overrides,
   };
 }
 
@@ -169,7 +171,7 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     ["a platform admin", { isPlatformAdmin: true }, "平台管理員帳號不能用這個工具"],
     ["an account that is not active", { status: "security_hold" }, "不是使用中狀態"],
     ["an account with MFA", { hasMfaFactor: true }, "請本人通過驗證後自行變更登入 Email"],
-    ["an account whose MFA support removed recently", { dispute: "recent_mfa_removal" }, "7 天內由客服移除過兩步驟驗證"],
+    ["an account whose MFA support removed recently", { dispute: "recent_mfa_removal" }, "7 天內被移除過兩步驟驗證（客服工具或人工處理）"],
     ["an account with a usable revert link", { dispute: "revert_window_open" }, "還有可以使用的「不是我操作，還原 Email」連結"],
     ["an account in the change lock", { dispute: "change_locked" }, "7 天變更鎖定期內"],
     ["an account with an open request", { hasOpenRequest: true }, "已有一筆等待核准的申請"],
@@ -190,13 +192,50 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     expect(html).toContain("輸入遮罩後的新 Email 核准");
     expect(html).toContain("核准並變更登入 Email");
     expect(html).toContain("取消這筆申請");
+    expect(html).toContain("最早可核准時間");
+    expect(html).toContain("（已可核准）");
+    expect(html).toContain("寄件服務已接受（不代表本人已收到）");
+    expect(html).not.toContain("本人可能不知道有這筆申請");
     expect(html.replaceAll("s***@example.test", "").replaceAll("n***@example.test", "")).not.toContain("@example.test");
+  });
+
+  it.each([
+    ["failed", "寄送失敗"],
+    ["unknown", "沒有寄送紀錄"],
+  ])("warns the approver when the request notice was not sent (%s), and still lets them approve", async (noticeStatus, label) => {
+    mocks.pendingEmail.mockResolvedValue([pendingRequest({ noticeStatus })]);
+    const html = await render();
+    expect(html).toContain(`<dd class="text-slate-900">${label}</dd>`);
+    expect(html).toContain(`注意：申請通知${label}，本人可能不知道有這筆申請`);
+    expect(html).toContain("核准前請先用工單上已核對過的管道聯繫本人");
+    expect(html).toContain("核准並變更登入 Email");
+  });
+
+  it("offers no approve form before the 30-minute wait has passed, and says when it may be approved", async () => {
+    mocks.pendingEmail.mockResolvedValue([pendingRequest({ waitMinutes: 12 })]);
+    const html = await render();
+    expect(html).toContain("最早可核准時間");
+    expect(html).toContain("2026年12月9日 上午10:30（還要等大約 12 分鐘）");
+    expect(html).toContain("申請送出後要等滿 30 分鐘才能核准（讓本人收到通知後有時間提出異議）");
+    expect(html).not.toContain("核准並變更登入 Email");
+    expect(html).toContain("取消這筆申請");
+  });
+
+  it("tells the approver how many minutes are left when approving too early, and ignores a malformed minute count", async () => {
+    const html = await render({ emailError: "too_early", emailWait: "7" });
+    expect(html).toContain("還要再等大約 7 分鐘");
+    expect(html).toContain("未做任何變更");
+    for (const emailWait of ["0", "-1", "abc", "1000", "7<script>"]) {
+      const generic = await render({ emailError: "too_early", emailWait });
+      expect(generic).toContain("申請送出後要等滿 30 分鐘才能核准");
+      expect(generic).not.toContain("還要再等大約");
+    }
   });
 
   it("never offers the requester an approve form for their own request, nor anyone else one for an account that moved", async () => {
     mocks.pendingEmail.mockResolvedValue([pendingRequest({ requestedById: "admin-1" })]);
     let html = await render();
-    expect(html).toContain("需由另一位平台管理員核准");
+    expect(html).toContain("需由另一位平台管理員在 2026年12月9日 上午10:30 之後核准");
     expect(html).not.toContain("核准並變更登入 Email");
     expect(html).toContain("取消這筆申請");
 
@@ -214,11 +253,12 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     ["invalid_note", "請填寫工單編號與身分核對方式（10–500 字）"],
     ["actor_not_allowed", "你的帳號目前不能執行這個操作"],
     ["own_request", "不能核准自己提出的申請"],
+    ["too_early", "申請送出後要等滿 30 分鐘才能核准"],
     ["requester_not_allowed", "提出申請的管理員目前已不是有效的平台管理員"],
     ["not_pending", "這筆申請已核准、取消或過期"],
     ["pending_exists", "已有一筆等待核准的申請"],
     ["account_changed", "申請後帳號的登入 Email 已經變了"],
-    ["recent_mfa_removal", "7 天內由客服移除過兩步驟驗證"],
+    ["recent_mfa_removal", "7 天內被移除過兩步驟驗證（客服工具或人工處理）"],
     ["revert_window_open", "還原 Email」連結"],
     ["change_locked", "變更鎖定期內"],
     ["unexpected", "找不到這個帳號"],
@@ -229,7 +269,7 @@ describe("/admin/account-holds login email change (A9-02)", () => {
   });
 
   it("confirms a request, a cancellation and a change, and asks for a follow-up when the founder's vendor email was not synced", async () => {
-    expect(await render({ emailRequested: "1" })).toContain("需由另一位平台管理員在 24 小時內核准才會生效");
+    expect(await render({ emailRequested: "1" })).toContain("需由另一位平台管理員在 30 分鐘後、24 小時內核准才會生效");
     expect(await render({ emailCancelled: "1" })).toContain("已取消這筆申請");
     const changed = await render({ emailChanged: "1" });
     expect(changed).toContain("已核准並變更登入 Email、停用密碼、解除 LINE 登入並登出該帳號所有裝置");

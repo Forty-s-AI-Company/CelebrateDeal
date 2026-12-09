@@ -78,6 +78,23 @@ export async function recordManualDeletionFailure(
   });
 }
 
+/**
+ * 這些影片裡，哪些已用盡自動重試（商家畫面要顯示「已停止自動重試」）。
+ * 只看目前商家、而且影片仍在刪除中的紀錄；影片刪除成功後重試紀錄會被清掉，提示自然消失。
+ */
+export async function findExhaustedDeletionVideoIds(
+  db: Pick<PrismaClient, "videoDeletionRetry">,
+  vendorId: string,
+  videoIds: readonly string[],
+): Promise<Set<string>> {
+  if (videoIds.length === 0) return new Set();
+  const rows = await db.videoDeletionRetry.findMany({
+    where: { vendorId, videoId: { in: [...videoIds] }, exhaustedAt: { not: null }, video: { vendorId, status: VIDEO_DELETING_STATUS } },
+    select: { videoId: true },
+  });
+  return new Set(rows.map((row) => row.videoId));
+}
+
 type Candidate = { id: string; vendorId: string };
 
 function candidateWhere(now: Date, vendorIds: readonly string[] | undefined): Prisma.VideoWhereInput {
@@ -138,16 +155,17 @@ async function markExhausted(db: RetryDb, candidate: Candidate, attempts: number
     before: auditSnapshot({ status: VIDEO_DELETING_STATUS }),
     after: auditSnapshot({ status: VIDEO_DELETING_STATUS, attempts, errorCode }),
   });
-  alert("exhausted", ["video-delete-retry-exhausted"]);
+  // 只有搶到「標記用盡」的那一個 run 會走到這裡，所以每部影片只報一次；事件不含商家或影片資料。
+  alert("exhausted", ["video-delete-retry-exhausted"], "failed", "error");
 }
 
 /** 固定 source／operation 與 fingerprint 的營運告警；告警失敗不能影響排程回應。 */
-function alert(operation: string, fingerprint: string[], status = "failed") {
+function alert(operation: string, fingerprint: string[], status = "failed", level: "warning" | "error" = "warning") {
   try {
     captureOperationalError(
       new Error(`video_delete_retry_${operation}`),
       { source: "video_deletion_retry_job", operation, status },
-      { level: "warning", fingerprint },
+      { level, fingerprint },
     );
   } catch {
     // 稽核紀錄與商家畫面已經留下狀態。

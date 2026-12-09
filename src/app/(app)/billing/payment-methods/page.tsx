@@ -48,21 +48,21 @@ function errorMessage(error: string | undefined) {
     case "consent_required":
       return "請先確認付款方式綁定及未來扣款授權範圍。";
     case "provider_not_configured":
-      return "目前尚未設定可用的付款 provider。尚未完成前不會啟用扣款。";
+      return "目前尚未設定可用的付款服務。尚未完成前不會啟用扣款。";
     case "provider_setup_unsupported":
-      return "目前 provider 尚未提供安全的付款方式設定流程；不會要求 CelebrateDeal 儲存卡號或手動 token。";
+      return "目前付款服務尚未提供安全的付款方式設定流程；不會要求 CelebrateDeal 儲存卡號或手動輸入登入憑證。";
     case "provider_form_post_unsupported":
-      return "provider 要求表單導轉，但目前尚未完成安全的短期 session 保存；因此已停止導轉。";
+      return "付款服務要求表單導轉，但目前尚未完成安全的短期登入狀態保存；因此已停止導轉。";
     case "provider_setup_unavailable":
-      return "付款方式設定尚未完成，請依 provider 指示完成驗證後再回到這裡。";
+      return "付款方式設定尚未完成，請依付款服務的指示完成驗證後再回到這裡。";
     case "provider_setup_failed":
-      return "付款 provider 設定流程失敗，未建立或儲存任何付款資料；請稍後重試。";
+      return "付款服務設定流程失敗，未建立或儲存任何付款資料；請稍後重試。";
     case "invalid_reference":
-      return "找不到目前商家可管理的付款方式 reference。";
+      return "找不到目前商家可管理的付款方式紀錄。";
     case "provider_revoke_failed":
-      return "本機已先停用這個付款方式，provider 撤銷尚未確認；請依 provider／客服流程處理，不會自動重試。";
+      return "本機已先停用這個付款方式，付款服務撤銷尚未確認；請依付款服務／客服流程處理，不會自動重試。";
     case "local_revoked_provider_unsupported":
-      return "本機已停用這個付款方式，但目前 provider 沒有遠端撤銷 adapter；後續扣款會 fail closed。";
+      return "本機已停用這個付款方式，但目前付款服務無法遠端撤銷；後續扣款會被停止。";
     default:
       return null;
   }
@@ -99,7 +99,7 @@ function setupReturnSuccessMessage(setup: string | undefined) {
 
 function statusMessage(status: string | undefined) {
   if (status === "revoked") return "付款方式已撤銷；後續使用會停止。";
-  if (status === "already_revoked") return "這個付款方式先前已撤銷，沒有重複呼叫 provider。";
+  if (status === "already_revoked") return "這個付款方式先前已撤銷，沒有重複通知付款服務。";
   return null;
 }
 
@@ -179,7 +179,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
     <>
       <PageHeader
         title="平台服務付款方式"
-        description="管理平台方案與 Stream 用量的付款驗證；這不是顧客結帳收款設定。平台不保存卡號。"
+        description="管理平台方案與影片服務用量的付款驗證；這不是顧客結帳收款設定。平台不保存卡號。"
       />
       {message ? <p role="alert" className="mb-6 rounded-md bg-orange-50 px-4 py-3 text-sm font-medium text-orange-800">{message}</p> : null}
       {status ? <p role="status" className="mb-6 rounded-md bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{status}</p> : null}
@@ -188,7 +188,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
-          <p className="text-sm font-medium text-slate-500">目前 provider</p>
+          <p className="text-sm font-medium text-slate-500">目前付款服務</p>
           <p className="mt-2 text-xl font-semibold text-slate-950">{provider.id}</p>
           <div className="mt-2"><Badge tone={provider.available ? "green" : "orange"}>{provider.available ? "可發起設定" : "尚未提供設定流程"}</Badge></div>
         </Card>
@@ -223,7 +223,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
       <Card className="mt-6">
         <div className="mb-4">
           <h2 className="text-lg font-semibold text-slate-950">成員付款方式（平台服務）</h2>
-          <p className="mt-1 text-sm text-slate-500">需要由每位成員各自建立並驗證付款 reference；頁面不顯示 provider customer reference 或付款方式 reference。</p>
+          <p className="mt-1 text-sm text-slate-500">需要由每位成員各自建立並驗證付款方式紀錄；頁面不顯示付款服務的顧客編號或付款方式編號。</p>
         </div>
         {memberships.length > 0 ? (
           <div className="grid gap-3">
@@ -231,7 +231,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
               <div key={membership.id} className="flex flex-col gap-3 rounded-md border border-border p-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="font-medium text-slate-950">{membershipNames.get(membership.id)}</p>
-                  <p className="mt-1 text-xs text-slate-500">此成員的驗證狀態會獨立檢查，不會沿用商店 reference。</p>
+                  <p className="mt-1 text-xs text-slate-500">此成員的驗證狀態會獨立檢查，不會沿用商店的付款方式紀錄。</p>
                 </div>
                 {provider.available ? (
                   <PaymentMethodSetupStartForm
@@ -243,7 +243,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
                   />
                 ) : (
                   <p role="status" className="text-sm font-medium text-orange-800">
-                    等待 provider 提供安全設定流程
+                    等待付款服務提供安全設定流程
                   </p>
                 )}
               </div>
@@ -254,7 +254,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
 
       <Card className="mt-6">
         <h2 className="text-lg font-semibold text-slate-950">已保存的驗證狀態</h2>
-        <p className="mt-1 text-sm text-slate-500">以下只呈現必要的狀態與時間，不呈現任何 card number、token 或 provider opaque reference。</p>
+        <p className="mt-1 text-sm text-slate-500">以下只呈現必要的狀態與時間，不呈現任何卡號、登入憑證或付款服務的內部編號。</p>
         <div className="mt-4 grid gap-3">
           {references.length > 0 ? references.map((reference) => {
             const displayStatus = referenceDisplayStatus(reference, renderedAt);
@@ -262,7 +262,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
               <div key={reference.id} className="grid gap-2 rounded-md border border-border p-4 md:grid-cols-[1fr_auto] md:items-center">
                 <div>
                   <p className="font-medium text-slate-950">{reference.scopeType === "VENDOR" ? "商家平台服務付款方式" : membershipNames.get(reference.membershipId ?? "") ?? "成員付款方式"}</p>
-                  <p className="mt-1 text-xs text-slate-500">Provider：{reference.providerName} · 建立於 {formatDateTime(reference.createdAt)}</p>
+                  <p className="mt-1 text-xs text-slate-500">付款服務：{reference.providerName} · 建立於 {formatDateTime(reference.createdAt)}</p>
                   <p className="mt-1 text-xs text-slate-500">最近檢查時間：{reference.lastValidatedAt ? formatDateTime(reference.lastValidatedAt) : "尚無時間紀錄"}{reference.expiresAt ? ` · 到期 ${formatDateTime(reference.expiresAt)}` : ""}</p>
                 </div>
                 <div className="flex items-center gap-3">
@@ -271,7 +271,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
                     <form action={revokePaymentMethodReferenceAction}>
                       <CsrfField />
                       <input type="hidden" name="referenceId" value={reference.id} />
-                      <FormSubmitButton pendingChildren="撤銷中…" pendingMessage="正在撤銷付款方式並停用後續扣款，請勿重複送出。" confirmDestructive confirmMessage="確認撤銷這個付款方式？後續扣款會立即 fail closed。" className="min-h-10 rounded-md border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50">撤銷</FormSubmitButton>
+                      <FormSubmitButton pendingChildren="撤銷中…" pendingMessage="正在撤銷付款方式並停用後續扣款，請勿重複送出。" confirmDestructive confirmMessage="確認撤銷這個付款方式？後續扣款會立即停止。" className="min-h-10 rounded-md border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50">撤銷</FormSubmitButton>
                     </form>
                   ) : null}
                 </div>

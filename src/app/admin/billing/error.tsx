@@ -11,7 +11,7 @@ export default function AdminBillingError({ retry }: {
   return (
     <section role="alert" aria-labelledby="admin-billing-error-title" className="rounded-xl border border-red-200 bg-red-50 p-6 text-red-950">
       <h1 id="admin-billing-error-title" className="text-lg font-semibold">財務作業資料載入失敗</h1>
-      <p className="mt-2 text-sm leading-6 text-red-900">畫面沒有送出付款、退款、出款或 webhook 操作。請重新載入最新狀態後再決定下一步。</p>
+      <p className="mt-2 text-sm leading-6 text-red-900">畫面沒有送出付款、退款、出款或系統通知操作。請重新載入最新狀態後再決定下一步。</p>
       <button
         type="button"
         disabled={pending}

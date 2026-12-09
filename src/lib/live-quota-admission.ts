@@ -13,12 +13,12 @@ import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
 import { readVendorStreamUsageSeconds } from "@/lib/stream-usage-counter";
 
 /**
- * Legacy single-cookie name. Every Live shared it, so two Lives open in one
- * browser overwrote each other's admission token (A7-06). It is now only
- * read as a fallback so a viewer admitted before the rollout is not dropped;
- * new admissions write `liveViewerSessionCookieName(liveId)`.
+ * Prefix of the per-Live admission cookie, never a cookie name by itself.
+ * Before A7-06 every Live shared one cookie of exactly this name, so two Lives
+ * open in one browser overwrote each other's token. A10-03 stopped reading
+ * that shared cookie: a browser that still holds one is simply admitted afresh.
  */
-export const LIVE_VIEWER_SESSION_COOKIE = "celebratedeal_live_viewer";
+const LIVE_VIEWER_SESSION_COOKIE_PREFIX = "celebratedeal_live_viewer";
 export const LIVE_VIEWER_SESSION_TTL_MS = 90_000;
 const LIVE_ADMISSION_MAX_ATTEMPTS = 3;
 const LIVE_ADMISSION_RETRY_BASE_MS = 20;
@@ -89,21 +89,17 @@ function readCookieValue(header: string | null, name: string) {
 
 /** Per-Live admission cookie name; the Live id is hashed so any id shape is a legal cookie name. */
 export function liveViewerSessionCookieName(liveId: string) {
-  return `${LIVE_VIEWER_SESSION_COOKIE}_${createHash("sha256").update(`live-viewer-cookie:${liveId}`).digest("hex").slice(0, 24)}`;
+  return `${LIVE_VIEWER_SESSION_COOKIE_PREFIX}_${createHash("sha256").update(`live-viewer-cookie:${liveId}`).digest("hex").slice(0, 24)}`;
 }
 
 /**
- * The admission token this browser holds for `liveId`: the per-Live cookie,
- * else the legacy shared cookie (issued before A7-06). The legacy token is only
- * a candidate: every consumer still checks its session row against the exact
- * vendor/live, so another Live's legacy token simply fails there.
+ * The admission token this browser holds for `liveId`: only this Live's own
+ * cookie. Every consumer still checks the token's session row against the
+ * exact vendor/live.
  */
 export function liveViewerTokenFromRequest(request: Request, liveId: string) {
-  const header = request.headers.get("cookie");
-  const scoped = readCookieValue(header, liveViewerSessionCookieName(liveId));
-  if (isValidViewerToken(scoped)) return scoped;
-  const legacy = readCookieValue(header, LIVE_VIEWER_SESSION_COOKIE);
-  return isValidViewerToken(legacy) ? legacy : null;
+  const scoped = readCookieValue(request.headers.get("cookie"), liveViewerSessionCookieName(liveId));
+  return isValidViewerToken(scoped) ? scoped : null;
 }
 
 /** Returns true only when an opaque viewer session is active for this exact vendor/live pair. */

@@ -147,13 +147,18 @@ describe("approveSupportLoginEmailChangeAction", () => {
     await expect(approveSupportLoginEmailChangeAction(approveForm())).rejects.toThrow(`redirect:${BASE}?emailChanged=1&vendorNotSynced=1${SECTION}`);
   });
 
+  it("tells the admin how many minutes are left when approving too early (a number only)", async () => {
+    mocks.approve.mockResolvedValue({ status: "too_early", waitMinutes: 12 });
+    await expect(approveSupportLoginEmailChangeAction(approveForm())).rejects.toThrow(`redirect:${BASE}?emailError=too_early&emailWait=12${SECTION}`);
+  });
+
   it("refuses a malformed request id before the database", async () => {
     await expect(approveSupportLoginEmailChangeAction(approveForm({ requestId: "x' OR 1=1" }))).rejects.toThrow(`redirect:${BASE}?emailError=not_pending${SECTION}`);
     expect(mocks.approve).not.toHaveBeenCalled();
   });
 
   it.each([
-    "not_pending", "own_request", "actor_not_allowed", "requester_not_allowed", "confirmation_mismatch", "account_changed",
+    "not_pending", "own_request", "too_early", "actor_not_allowed", "requester_not_allowed", "confirmation_mismatch", "account_changed",
     "not_active", "platform_role", "has_mfa", "recent_mfa_removal", "revert_window_open", "change_locked",
     "email_taken", "vendor_email_taken", "retry",
   ] as const)("reports %s without any address in the URL", async (status) => {

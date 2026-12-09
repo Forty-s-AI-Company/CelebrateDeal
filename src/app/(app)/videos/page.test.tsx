@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   liveFindMany: vi.fn(),
   formFindMany: vi.fn(),
+  retryFindMany: vi.fn(),
 }));
 
 vi.mock("next/link", () => ({
@@ -15,7 +16,7 @@ vi.mock("next/link", () => ({
 vi.mock("lucide-react", () => ({ Plus: () => <span>plus</span>, Film: () => <span>film</span>, Archive: () => <span>archive</span>, RotateCcw: () => <span>restore</span>, Trash2: () => <span>trash</span> }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/lib/auth", () => ({ requireVendorManager: mocks.requireVendorManager }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ video: { findMany: mocks.findMany }, live: { findMany: mocks.liveFindMany }, registrationForm: { findMany: mocks.formFindMany } }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ video: { findMany: mocks.findMany }, live: { findMany: mocks.liveFindMany }, registrationForm: { findMany: mocks.formFindMany }, videoDeletionRetry: { findMany: mocks.retryFindMany } }) }));
 vi.mock("@/components/ui", () => ({
   Badge: ({ children }: { children: ReactNode }) => <span>{children}</span>,
   ButtonLink: ({ href, children }: { href: string; children: ReactNode }) => <a href={href}>{children}</a>,
@@ -52,6 +53,7 @@ beforeEach(() => {
   mocks.findMany.mockResolvedValue(videos);
   mocks.liveFindMany.mockResolvedValue([]);
   mocks.formFindMany.mockResolvedValue([]);
+  mocks.retryFindMany.mockResolvedValue([]);
 });
 
 describe("/videos route", () => {
@@ -68,7 +70,7 @@ describe("/videos route", () => {
       },
       orderBy: { createdAt: "desc" },
       take: 100,
-      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } }, deletionRetry: { select: { exhaustedAt: true } } },
+      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } } },
     });
     expect(html).toContain("夏季研討會");
     expect(html).toContain("尚無縮圖");
@@ -99,7 +101,7 @@ describe("/videos route", () => {
       where: { vendorId: "vendor-1", status: { not: "deleted" } },
       orderBy: { createdAt: "desc" },
       take: 100,
-      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } }, deletionRetry: { select: { exhaustedAt: true } } },
+      include: { _count: { select: { lives: true, registrationFormPromoVideos: true } } },
     });
     expect(html).toContain("還沒有影片");
     expect(html).toContain("/videos/new");
@@ -125,15 +127,19 @@ describe("/videos route", () => {
 
   it("tells the merchant whether automatic deletion retries are still running or have stopped (A9-06)", async () => {
     mocks.findMany.mockResolvedValue([
-      { ...videos[0], id: "video-retrying", title: "重試中影片", status: "deleting", deletionRetry: null },
-      { ...videos[1], id: "video-stopped", title: "已停止影片", status: "deleting", deletionRetry: { exhaustedAt: new Date("2030-01-01T00:00:00.000Z") } },
+      { ...videos[0], id: "video-retrying", title: "重試中影片", status: "deleting" },
+      { ...videos[1], id: "video-stopped", title: "已停止影片", status: "deleting" },
     ]);
+    mocks.retryFindMany.mockResolvedValue([{ videoId: "video-stopped" }]);
     mocks.liveFindMany.mockResolvedValue([]);
     mocks.formFindMany.mockResolvedValue([]);
     const html = renderToStaticMarkup(await VideosPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("系統會自動重試");
     expect(html).toContain("已停止自動重試");
     expect(html.match(/已停止自動重試/g)).toHaveLength(1);
+    expect(html).toContain("這部影片自動刪除失敗，已停止自動重試。請按「重試永久刪除」，或聯絡我們。");
+    // 只查目前商家、只查刪除中的影片。
+    expect(mocks.retryFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: "vendor-1", videoId: { in: ["video-retrying", "video-stopped"] } }) }));
   });
 
   it("explains that a deletion is already being handled when the lease is held (A9-06)", async () => {

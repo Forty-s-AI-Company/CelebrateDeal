@@ -158,6 +158,7 @@
   2. 建立 Production 部署，**必須是「不自動指派網域」的方式**：Vercel 對 Production 部署預設會把專案的 Production 網域（含 `*.vercel.app`）自動指向新部署，這會直接公開。用 CLI 的 `--skip-domain`（`vercel deploy --prod --skip-domain`，確切旗標以 `vercel deploy --help` 為準，**待操作者確認**），或在 Vercel 設定關閉自動指派。
   3. 部署完立刻從外部確認 `celebratedeal.carry-digital-nomad.in.net`、`celebrate-deal.vercel.app` 仍回 404、新部署網址仍在 Vercel Authentication 之後（403／302）。
   4. 部署前先確認 `20261208122000_vendor_password_hash_retired` 已在 S6 套用（`npm run db:migrate:status` 或 `_prisma_migrations` 唯讀查詢）。新程式建立商家時依賴這條 migration 加的欄位預設值；沒有它，只有「註冊／建立商家」會失敗（NOT NULL），其他頁面看起來都正常，一般 smoke 測不到（A7-07）。
+  5. **避開進行中的直播**（A10-03）：Production 從 2026-07 版直接跳到不讀舊共用入場 cookie（`celebratedeal_live_viewer`／`celebratedeal_live_pass`）的版本，跳過了 #799 的回退期。照本 runbook 在 S11 之前沒有公開入口，不會有觀眾；但如果部署時已經有任何可連線的入口而且有直播在進行，頁面開著的觀眾會在下一次入場續期（最多 30 秒）被當成新觀眾重新入場：互動面板會顯示「連線已中斷」要他們重新整理，舊 session 多佔名額最多 90 秒（接近人數上限的場次可能暫時被拒），匿名觀眾的抽獎身分換新一次。所以這次部署要選在沒有直播進行的時段。
 - **驗收證據**：部署 READY；build log 的 preflight 全 PASS（含 `DATABASE_REGION`），沒有 `[FAIL]`；部署的 git SHA 在 receipt；上述網址的外部探測結果；`20261208122000_vendor_password_hash_retired` 已套用的查詢結果。
 - **回滾**：這個部署還沒有任何 alias，刪除或不理會即可；不需要動 DNS。**絕不**把舊的 07-24 部署重新掛網域。
 
@@ -206,7 +207,7 @@
 | Resend | 寄一封測試信到受控信箱，SPF／DKIM／DMARC 通過（`SMOKE_TEST_EMAIL`） |
 | Sentry | production 專案出現一筆測試事件，tag `environment=production` |
 | PayUni | 路由存在（`HEAD /api/webhooks/payments` 回 405 並帶 `Allow: POST`）。**不做真實付款**，除非 owner 另行明確授權並採 `payuni-live-one-time-probe.md` 的受控流程；若 G-0.2／G-0.3 未完成，Production 不開放商家結帳 |
-| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制 |
+| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制。Production 用 Cloudflare Worker 的 `--env production`（含停擺告警 ping），部署順序與驗收見 `ops/cloudflare/scheduled-jobs-worker/README.md` 的「Production 排程與停擺告警」 |
 | `OPS_SMOKE_SECRET` | 另一條線正在新增獨立的維運 smoke 密鑰，名稱與用法**待該 PR 合併後確認**後再納入 |
 
 - **驗收證據**：`production-cutover-receipt` 的 smoke 表格（只寫通過／未通過與時間）。

@@ -49,7 +49,68 @@
 
 - 暫停（保留 Worker）：把 `wrangler.toml` 的 `SCHEDULED_JOBS_PAUSED` 改成 `"true"`，再 `npx wrangler deploy`。日誌會出現 `outcome=paused`。注意：repo variable `SCHEDULED_JOBS_PAUSED` 擋不住 Worker，要在這裡設定。
 - 立刻停止：Dashboard → Workers → 該 Worker → Triggers 刪除 cron，或 `npx wrangler delete`。
-- 之後要延伸到 Production：另建一個 Worker（複製此資料夾、改 `name` 與 `TARGET_ORIGIN`），使用 Production 自己的 `JOB_SECRET`；`webhook-retry` 在 B03-07 gate 完成前不要放進 Production 清單；`payment-reconcile` 會以 Production PayUni 商店查詢並入帳，Production 預設關閉（沒有 `PAYMENT_RECONCILE_ENABLED=true`）；放進 Production 清單或設這個值前需要 owner 同意。
+- Production 的暫停與移除用同樣方式，指令都加 `--env production`（例如 `npx wrangler delete --env production`）。見下一節。
+
+## Production 排程與停擺告警（A10-09，審查 R-02）
+
+同一份程式與 `wrangler.toml` 可部署成兩個互不相干的 Worker：
+
+| | staging（不加 `--env`） | production（加 `--env production`） |
+|---|---|---|
+| Worker 名稱 | `celebratedeal-scheduler-staging` | `celebratedeal-scheduler-production` |
+| 目標網址（`TARGET_ORIGIN`） | staging 固定網址 | `https://celebratedeal.carry-digital-nomad.in.net` |
+| 密鑰 | 該 Worker 自己的 `JOB_SECRET` | production 自己的 `JOB_SECRET`（與 staging 不同值） |
+
+兩邊的工作清單與 cron 完全相同，等於 App 的全部預設排程工作（與 `scripts/scheduled-jobs-runner.mjs` 一致，測試會逐一比對，且檢查 `src/app/api/jobs`、`src/app/api/cron` 底下沒有漏掉的路由）：每 5 分鐘 5 個、每日 2 個（含 `video-deletion-retry`）。`live-media`、`billing-cycle`、`data-retention` 仍是需要 owner 開啟的選用工作，不在清單內。
+
+**上線前要先確認兩件事（需 owner 同意）**
+
+- `webhook-retry` 受 B03-07 gate 限制（見 `docs/launch/scheduled-jobs-runbook.md` §3.1、`production-cutover-runbook.md` G-0.2）。它同時負責釋放過期的庫存保留，不呼叫它，沒付款的結帳會一直佔著庫存。若 gate 還沒確認完成，把 `wrangler.toml` 的 `[env.production.vars]` 裡 `SCHEDULED_JOBS_EXCLUDE` 改成 `"webhook-retry"` 再部署；確認後改回 `""` 重新部署。
+- `payment-reconcile` 只有在 production 的 Vercel 環境變數 `PAYMENT_RECONCILE_ENABLED=true` 時才會真的向 PayUni 查詢並入帳；沒設時照常回 200（`skipped: "disabled"`）。那個開關在 Vercel，要不要開由 owner 決定，不在這裡。
+
+### 停擺告警（Worker 主動回報）
+
+Worker 每次 cron 跑完，會對外部「停擺監控」服務（建議 Healthchecks.io，免費額度夠用；任何支援「成功 ping／`/fail` ping／超過寬限時間沒收到就通知」的服務都行）打一次 ping：
+
+- 該輪所有工作都回 2xx：GET 成功網址（也證明 Worker 還活著）。
+- 任一工作失敗（401、3xx、404、503、逾時、連線錯誤），或缺少設定：GET 網址加上 `/fail`，監控立即通知。
+- Worker 被刪、cron 沒觸發、Cloudflare 故障：沒有 ping，超過寬限時間後監控通知。這是「連續沒成功」的偵測，也是它比 App 內記錄可靠的原因（App 掛了也看得到）。
+- ping 網址本身視為密鑰（用 `wrangler secret put` 設定，不寫日誌）；ping 失敗不影響工作。沒設網址就不 ping（staging 可不設）。暫停時（`SCHEDULED_JOBS_PAUSED`）也不 ping，所以暫停前先到監控服務把檢查暫停，否則會誤報。
+
+在監控服務建立兩個檢查（名稱自訂）：
+
+| 檢查 | 預期週期 | 寬限時間 | 對應 secret |
+|---|---|---|---|
+| production 每 5 分鐘 | 5 分鐘 | 15～20 分鐘 | `HEARTBEAT_URL_FREQUENT` |
+| production 每日 | 1 天（cron 為台灣 01:22） | 2 小時 | `HEARTBEAT_URL_DAILY` |
+
+通知管道請設到你會即時看到的地方（Email 或 LINE）。
+
+### 部署步驟（負責人照做；順序重要）
+
+在這個資料夾執行，每個指令都要帶 `--env production`。**不要沿用 staging 的 `JOB_SECRET`。**
+
+1. **先決定 production 的 `JOB_SECRET`**，並確認 App 那邊（Vercel `celebrate-deal` 專案的 Production 環境變數）的 `JOB_SECRET` 是同一個值。若 production 還沒設，先設定好；值不要貼到聊天、截圖或 repo。
+2. 在監控服務建好上面兩個檢查，取得兩個 ping 網址。
+3. 設定三個 secret（各自提示後貼上值，不會顯示也不會寫入檔案）：
+   - `npx wrangler secret put JOB_SECRET --env production`
+   - `npx wrangler secret put HEARTBEAT_URL_FREQUENT --env production`
+   - `npx wrangler secret put HEARTBEAT_URL_DAILY --env production`
+4. 第一次先檢查設定：`npx wrangler deploy --dry-run --env production`，Worker 名稱應是 `celebratedeal-scheduler-production`、`TARGET_ORIGIN` 是正式網址。
+5. **先部署 Worker**：`npx wrangler deploy --env production`。這時正式站可能還是舊版或尚未啟用 App 路由，Worker 會收到 404／401 並對監控打 `/fail`，這是預期的（它證明告警有通）；此時監控應該通知你一次，作為「停擺告警實測」。
+6. **再部署 App**（依 `docs/launch/production-cutover-runbook.md`：備份、migration、部署），讓 `/api/jobs/*` 與 `/api/cron/*` 路由與 `JOB_SECRET` 都就緒。
+7. 部署 App 後等下一個 5 分鐘整點，照下面「確認有在運作」逐項檢查；監控兩個檢查都應轉為綠色。
+
+### 確認 production 有在運作
+
+- `npx wrangler tail celebratedeal-scheduler-production`，下一個 5 分鐘整點應看到 5 行 `scheduled-job name=… http=200 outcome=ok ms=…`，接著一行 `scheduled-heartbeat healthy=true outcome=sent`。
+- Cloudflare Dashboard → Workers → `celebratedeal-scheduler-production` → Triggers 有兩條 cron；Settings → Variables 裡 `JOB_SECRET`、`HEARTBEAT_URL_FREQUENT`、`HEARTBEAT_URL_DAILY` 都顯示為加密的 secret。
+- Vercel `celebrate-deal` Logs 裡 `POST /api/jobs/email-deliveries` 約每 5 分鐘一筆。
+- 監控服務的兩個檢查顯示最近一次 ping 時間。
+- **實測一次停擺告警**：用 `npx wrangler secret put JOB_SECRET --env production` 暫時貼一個錯誤值，Worker 會收到 401 並立刻對監控打 `/fail`，確認收到通知後，再把正確的 `JOB_SECRET` 貼回去並檢查 `outcome=ok`。要測「完全沒有 ping」的情況，就到 Dashboard 暫時刪除 cron，確認超過寬限時間（約 20 分鐘）後收到通知，再重新 `npx wrangler deploy --env production` 還原。
+- 每日工作：隔天台灣時間 01:22 之後看 `video-deletion-retry`、`electronic-invoices` 的日誌與監控的每日檢查。
+
+換 production 的 `JOB_SECRET` 時，Vercel `celebrate-deal` 的 Production 環境變數與這個 Worker 的 secret 必須同值（先設 Worker 再重新部署 App 的順序會有短暫 401，建議在低流量時一起做）。
 
 ## 測試
 

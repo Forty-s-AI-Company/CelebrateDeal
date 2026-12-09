@@ -63,6 +63,8 @@ async function storedRequest(target: { id: string; email: string }, actorId: str
     userId: target.id, actorId, confirmation: maskEmailRecipient(target.email), newEmail, newEmailRepeat: newEmail, reason: REASON, verificationNote: NOTE,
   });
   expect(result).toMatchObject({ status: "requested" });
+  // Past the 30-minute wait between request and approval, as if the admins had waited.
+  await getDb().supportLoginEmailChangeRequest.update({ where: { id: result.requestId! }, data: { createdAt: new Date(Date.now() - 31 * 60_000) } });
   return result.requestId!;
 }
 

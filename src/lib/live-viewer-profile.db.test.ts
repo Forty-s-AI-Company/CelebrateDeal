@@ -131,6 +131,36 @@ describe("LiveViewerProfile on PostgreSQL", () => {
     await expect(save({ vendorId: a.vendor.id, liveId: secondLiveOfA.id }, await admit(a.vendor.id, secondLiveOfA.id), null, "同名")).resolves.toBeTruthy();
   });
 
+  it("carries nothing to another vendor's live through the shared profile cookie (A10-03)", async () => {
+    const a = await vendorWithLive("cookie-a");
+    const b = await vendorWithLive("cookie-b");
+    const scopeA = { vendorId: a.vendor.id, liveId: a.live.id };
+    const scopeB = { vendorId: b.vendor.id, liveId: b.live.id };
+    const { issuedProfileToken } = await save(scopeA, await admit(a.vendor.id, a.live.id), null, "甲商家暱稱", "host-blue");
+    expect(issuedProfileToken).toBeTruthy();
+
+    // Same browser, same cookie, another vendor: no profile, and A's name is not even suggested.
+    const readInB = await readLiveViewerProfile(db, { ...scopeB, admissionToken: await admit(b.vendor.id, b.live.id), profileToken: issuedProfileToken, now: NOW });
+    expect(readInB).toEqual({ scope: scopeB, profile: null, previousNickname: null });
+
+    // Saving in B keeps the cookie and creates B's own unlinkable row; A's row is untouched.
+    const savedInB = await save(scopeB, await admit(b.vendor.id, b.live.id), issuedProfileToken, "乙商家暱稱", "support-green");
+    expect(savedInB.issuedProfileToken).toBeNull();
+    const rows = await db.liveViewerProfile.findMany({
+      where: { vendorId: { in: [a.vendor.id, b.vendor.id] } },
+      select: { vendorId: true, liveId: true, nickname: true, viewerKeyHash: true },
+    });
+    expect(rows).toHaveLength(2);
+    const [rowA, rowB] = [rows.find((row) => row.vendorId === a.vendor.id), rows.find((row) => row.vendorId === b.vendor.id)];
+    expect(rowA).toMatchObject({ liveId: a.live.id, nickname: "甲商家暱稱" });
+    expect(rowB).toMatchObject({ liveId: b.live.id, nickname: "乙商家暱稱" });
+    // Neither stored key equals the other or contains the cookie.
+    expect(rowA?.viewerKeyHash).not.toBe(rowB?.viewerKeyHash);
+    expect(JSON.stringify(rows)).not.toContain(issuedProfileToken!);
+    const readInA = await readLiveViewerProfile(db, { ...scopeA, admissionToken: await admit(a.vendor.id, a.live.id), profileToken: issuedProfileToken, now: NOW });
+    expect(readInA.profile?.nickname).toBe("甲商家暱稱");
+  });
+
   it("refuses client ids that differ from the admission session", async () => {
     const a = await vendorWithLive("scope-a");
     const b = await vendorWithLive("scope-b");

@@ -75,7 +75,7 @@ export default async function AdminSupportHandoffDetailPage({ params, searchPara
         <Badge tone={handoff.status === "completed" ? "green" : handoff.status === "declined" ? "red" : "orange"}>{handoff.status}</Badge>
       </div>
       {updated ? <p role="status" className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">交接狀態已更新：{updated}</p> : null}
-      {error ? <p role="alert" className="mb-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">操作未完成：{error}。請重新確認 ledger 與目前 revision。</p> : null}
+      {error ? <p role="alert" className="mb-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">操作未完成：{error}。請重新確認帳目與目前版本。</p> : null}
       <div className="grid gap-5 lg:grid-cols-2">
         <Card>
           <h2 className="font-semibold text-slate-950">交接摘要</h2>
@@ -142,7 +142,7 @@ export default async function AdminSupportHandoffDetailPage({ params, searchPara
                     currency={handoff.order.currency}
                   />
                 </form>
-              ) : <p className="text-sm text-slate-600">尚無可用的 processed CommerceOrderRefund。Provider request、pending reservation 與已被其他 handoff 綁定的退款都不能作為完成證據。</p>}
+              ) : <p className="text-sm text-slate-600">尚無可用的已處理訂單退款。付款服務的退款請求、待處理的退款預留與已被其他 handoff 綁定的退款都不能作為完成證據。</p>}
               <form action={reviewSupportRefundHandoffAction}>
                 <CsrfField />
                 <input type="hidden" name="handoffId" value={handoff.id} />

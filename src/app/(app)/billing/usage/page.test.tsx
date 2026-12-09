@@ -269,11 +269,11 @@ describe("/billing/usage route", () => {
       take: 10,
       select: { id: true, type: true, status: true, severity: true, message: true, createdAt: true },
     });
-    expect(html).toContain("Stream provider 對帳");
+    expect(html).toContain("影片服務對帳");
     expect(html).toContain("125 分鐘");
     expect(html).toContain("100 分鐘");
     expect(html).toContain("+25 分鐘");
-    expect(html).toContain("平台管理員核對的摘要雜湊（不是 provider 簽章）");
+    expect(html).toContain("平台管理員核對的摘要雜湊（不是影片服務的簽章）");
     expect(html).toContain("Provider delivered minutes differ from the internal ledger.");
     expect(html).toContain('role="alert"');
   });
@@ -283,7 +283,7 @@ describe("/billing/usage route", () => {
 
     expect(html).toContain("尚未匯入");
     expect(html).toContain("這不等同 Cloudflare 帳單已驗證");
-    expect(html).not.toContain("provider 對帳已通過");
+    expect(html).not.toContain("影片服務對帳已通過");
   });
 
   it("renders net revenue and never lets excessive processed refund platform fees make the estimate negative", async () => {
@@ -326,11 +326,11 @@ describe("/billing/usage route", () => {
 
     const html = renderToStaticMarkup(await BillingUsagePage());
 
-    expect(html).toContain("Stream 歸屬用量");
+    expect(html).toContain("影片服務歸屬用量");
     expect(html).toContain("推廣成員 A");
     expect(html).toContain("合作推廣頁");
     expect(html).toContain("直接播放（未指定推廣頁）");
     expect(html).toContain("120 秒（約 2 分鐘）");
-    expect(html).toContain("商家 vendor aggregate enforce");
+    expect(html).toContain("整個商家的合計為準");
   });
 });

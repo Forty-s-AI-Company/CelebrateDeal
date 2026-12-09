@@ -54,9 +54,9 @@ function StreamReconciliationCard({ latest }: { latest: StreamReconciliationSumm
     <Card className="mt-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <h2 className="text-lg font-semibold text-slate-950">Stream provider 對帳</h2>
+          <h2 className="text-lg font-semibold text-slate-950">影片服務對帳</h2>
           <p className="mt-1 text-sm leading-6 text-slate-500">
-            Provider 月度摘要與 server-owned playback ledger 分開保存；已知差異必須由平台財務處理，不會直接改動你的帳單或自動扣款。
+            影片服務的月度摘要與系統自己記錄的播放帳目分開保存；已知差異必須由平台財務處理，不會直接改動你的帳單或自動扣款。
           </p>
         </div>
         {latest ? <Badge tone={badgeTone}>{latest.status}</Badge> : <Badge tone="gray">尚未匯入</Badge>}
@@ -64,11 +64,11 @@ function StreamReconciliationCard({ latest }: { latest: StreamReconciliationSumm
       {latest ? (
         <div className="mt-4 grid gap-3 md:grid-cols-3">
           <div className="rounded-md border border-border p-3">
-            <p className="text-xs font-semibold uppercase text-slate-500">Provider</p>
+            <p className="text-xs font-semibold uppercase text-slate-500">影片服務</p>
             <p className="mt-1 font-semibold text-slate-950">{latest.providerWatchMinutes.toLocaleString()} 分鐘</p>
           </div>
           <div className="rounded-md border border-border p-3">
-            <p className="text-xs font-semibold uppercase text-slate-500">Internal ledger</p>
+            <p className="text-xs font-semibold uppercase text-slate-500">系統帳目</p>
             <p className="mt-1 font-semibold text-slate-950">{latest.internalWatchMinutes.toLocaleString()} 分鐘</p>
           </div>
           <div className="rounded-md border border-border p-3">
@@ -76,20 +76,20 @@ function StreamReconciliationCard({ latest }: { latest: StreamReconciliationSumm
             <p className="mt-1 font-semibold text-slate-950">{latest.differenceMinutes > 0 ? "+" : ""}{latest.differenceMinutes.toLocaleString()} 分鐘</p>
           </div>
           <div className="md:col-span-3 rounded-md bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">
-            證據等級：平台管理員核對的摘要雜湊（不是 provider 簽章）
+            證據等級：平台管理員核對的摘要雜湊（不是影片服務的簽章）
             {" · "}SHA-256 {latest.sourceDigest.slice(0, 12)}…
             {" · "}{formatDateTime(latest.capturedAt)}
             {latest.resolution ? ` · 處理：${latest.resolution}` : ""}
           </div>
           {latest.status === "MISMATCH" ? (
             <p role="alert" className="md:col-span-3 rounded-md bg-orange-50 px-3 py-2 text-sm font-medium text-orange-900">
-              Provider 與 internal ledger 尚有未處理差異；平台財務必須先完成 resolution，才能把這份證據用於月結判斷。
+              影片服務與系統帳目尚有未處理差異；平台財務必須先完成處理，才能把這份證據用於月結判斷。
             </p>
           ) : null}
         </div>
       ) : (
         <p className="mt-4 rounded-md bg-slate-50 px-3 py-3 text-sm text-slate-600">
-          本月尚無 provider 對帳摘要。現在顯示的用量仍來自 immutable internal ledger；這不等同 Cloudflare 帳單已驗證。
+          本月尚無影片服務對帳摘要。現在顯示的用量仍來自只增不改的系統帳目；這不等同 Cloudflare 帳單已驗證。
         </p>
       )}
     </Card>
@@ -101,7 +101,7 @@ function StreamOperationsAlertsCard({ alerts }: { alerts: StreamOperationsAlertS
 
   return (
     <Card className="mt-6">
-      <h2 className="text-lg font-semibold text-slate-950">需要處理的 Stream 通知</h2>
+      <h2 className="text-lg font-semibold text-slate-950">需要處理的影片服務通知</h2>
       <div className="mt-4 grid gap-3">
         {alerts.map((alert) => (
           <div key={alert.id} role={alert.severity === "CRITICAL" ? "alert" : "status"} className="rounded-md border border-orange-200 bg-orange-50 px-3 py-3">
@@ -247,7 +247,7 @@ export default async function BillingUsagePage() {
 
   return (
     <>
-       <PageHeader title="用量與扣點" description="追蹤 Cloudflare Stream 播放、活動場次、推廣者、儲存分鐘與交易服務費估算；Stream 額度用完後會暫停新播放。" />
+       <PageHeader title="用量與扣點" description="追蹤影片服務播放、活動場次、推廣者、儲存分鐘與交易服務費估算；影片服務額度用完後會暫停新播放。" />
       <div className="mb-6 grid gap-4 lg:grid-cols-4">
         <Card className="bg-gradient-to-br from-white to-blue-50">
           <p className="text-sm font-medium text-slate-500">目前方案</p>
@@ -283,7 +283,7 @@ export default async function BillingUsagePage() {
       ) : null}
       {limit && limit.streamMinutesLimit > 0 && streamMinutesUsed >= limit.streamMinutesLimit ? (
         <Card className="mt-6 border-orange-200 bg-orange-50/70">
-          <h2 className="text-lg font-semibold text-orange-950">Stream 額度已達上限</h2>
+          <h2 className="text-lg font-semibold text-orange-950">影片服務額度已達上限</h2>
           <p className="mt-2 text-sm leading-6 text-orange-900">
             新播放已安全暫停；目前不會自動超額扣款。月結流程會依 server-owned 用量產生帳單，請到帳單頁查看並手動完成付款；若帳單尚未出現，請由財務管理者依月結流程處理。
           </p>
@@ -322,9 +322,9 @@ export default async function BillingUsagePage() {
       {memberUsageRows.length > 0 || pageUsageRows.length > 0 ? (
         <Card className="mt-6">
           <div className="mb-4">
-            <h2 className="text-lg font-semibold text-slate-950">Stream 歸屬用量</h2>
+            <h2 className="text-lg font-semibold text-slate-950">影片服務歸屬用量</h2>
             <p className="mt-1 text-sm text-slate-500">
-              本月 immutable ledger 的成員／推廣頁歸屬明細；上方 Stream 上限仍以商家 vendor aggregate enforce，這裡不表示每位成員已有獨立額度或自動扣款。
+              本月只增不改帳目的成員／推廣頁歸屬明細；上方影片服務上限仍以整個商家的合計為準，這裡不表示每位成員已有獨立額度或自動扣款。
             </p>
           </div>
           <div className="grid gap-6 lg:grid-cols-2">
