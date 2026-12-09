@@ -30,6 +30,7 @@ import { lockLoginEmails, loginEmailReservedForAnother } from "@/lib/login-email
 import { consumeVerifiedAccountEmailCode, EMAIL_CHANGE_EMAIL_PURPOSE } from "@/lib/mfa-enrollment-email";
 import { revokeUserLineAccess } from "@/lib/line-user-access";
 import { unusablePasswordHash } from "@/lib/password";
+import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 
 /**
  * Login email change (account settings → 安全性 → 變更登入 Email).
@@ -410,8 +411,9 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
   if (!candidate || typeof token !== "string") return { status: "invalid" };
   const tokenHash = accountEmailChangeTokenHash(token);
   const meta = await requestAuditMeta();
+  let changedUserId: string | null = null;
   try {
-    return await getDb().$transaction(async (tx): Promise<AccountEmailChangeConfirmation> => {
+    const result = await getDb().$transaction(async (tx): Promise<AccountEmailChangeConfirmation> => {
       const request = await tx.userEmailChangeRequest.findUnique({
         where: { tokenHash },
         select: { id: true, userId: true, previousEmail: true, newEmail: true },
@@ -499,8 +501,13 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
           userAgent: meta.userAgent,
         },
       });
+      changedUserId = request.userId;
       return { status: "changed" };
     }, TRANSACTION_OPTIONS);
+    // A10-07: the new login address is verified; any terms copy the account
+    // still owes goes there (once per consent; never throws).
+    if (result.status === "changed" && changedUserId) scheduleRegistrationPolicyConsentCopies(changedUserId);
+    return result;
   } catch (error) {
     if (isUniqueViolation(error)) return { status: "email_taken" };
     if (error instanceof ConfirmRollback) return { status: "invalid" };

@@ -299,19 +299,26 @@ model UserPolicyConsent {
 /// unique `consentId` is the claim: whoever inserts the row sends, so a
 /// repeated or concurrent submission never sends a second copy. `status` is
 /// `sending`, `sent` or `failed` (CHECK); only the masked address is kept.
+/// The email-deliveries job sends `failed` rows and `sending` rows older than
+/// 15 minutes again (`retryCount`, at most 3 rounds, within 23 hours so the
+/// provider idempotency key still holds); `exhaustedAt` ends the retries.
 model PolicyConsentCopyEmail {
   id                   String    @id @default(cuid())
   consentId            String    @unique
   status               String
   attemptCount         Int       @default(0)
+  retryCount           Int       @default(0)
   recipientMaskedEmail String
   providerMessageId    String?
   lastErrorCode        String?
   sentAt               DateTime?
+  exhaustedAt          DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
 
   consent UserPolicyConsent @relation(fields: [consentId], references: [id], onDelete: Cascade)
+
+  @@index([status, updatedAt])
 }
 
 model UserSession {

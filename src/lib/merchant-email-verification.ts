@@ -153,8 +153,13 @@ export async function confirmMerchantEmailVerification(
       targetId: claim.userId,
       after: auditSnapshot({ method: "verification_link", jti: claim.jti }),
     }).catch(() => undefined);
-    // Only the open that verified the address (A10-07: the terms copy goes out then).
-    hooks.onVerified?.(claim.userId);
+    // Only the open that verified the address (A10-07: the terms copy goes out
+    // then). The verification has committed: a failing hook never changes that.
+    try {
+      hooks.onVerified?.(claim.userId);
+    } catch {
+      // The hook reports its own failures.
+    }
     return { status: "verified" };
   }
   // Nothing changed: already verified, or the account changed in between.

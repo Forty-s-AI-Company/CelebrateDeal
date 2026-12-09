@@ -68,9 +68,10 @@ export async function acceptVendorMemberInvitationAction(formData: FormData) {
 
   const result = await acceptVendorMemberInvitation(getDb(), { token, actorUserId: auth?.user.id ?? null, newAccount });
   if (!result.ok) redirect(acceptPath(token, result.reason));
-  // A10-07: a new account accepted the terms here and its address is proven by
-  // the e-mailed invitation, so its copy of the accepted versions goes out now.
-  if (result.createdAccount) scheduleRegistrationPolicyConsentCopies(result.userId);
+  // A10-07: the e-mailed invitation proves the address (a new account accepted
+  // the terms here; an existing one may have been unverified until now), so
+  // any copy of accepted terms the account still owes goes out now.
+  scheduleRegistrationPolicyConsentCopies(result.userId);
   // A partner membership never opens the merchant back office (see auth.chooseVendor).
   redirect(result.createdAccount ? "/login?invited=1" : isVendorPartnerRole(result.role) ? PARTNER_PORTAL_PATH : "/dashboard");
 }

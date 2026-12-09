@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // address, with nothing from another tenant. Only the request boundary
 // (cookies, navigation, CSRF, `after`) is synthetic; the Resend provider is a
 // stubbed `fetch`.
-const state = vi.hoisted(() => ({ token: "", deferred: [] as Array<() => Promise<void> | void> }));
+const state = vi.hoisted(() => ({ token: "", afterThrows: false, deferred: [] as Array<() => Promise<void> | void> }));
+const monitoring = vi.hoisted(() => ({ capture: vi.fn() }));
 
 vi.mock("next/headers", () => ({
   cookies: vi.fn(async () => ({
@@ -23,7 +24,14 @@ vi.mock("next/navigation", () => ({
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/server", async (importOriginal) => ({
   ...await importOriginal<typeof import("next/server")>(),
-  after: (callback: () => Promise<void> | void) => { state.deferred.push(callback); },
+  after: (callback: () => Promise<void> | void) => {
+    if (state.afterThrows) throw new Error("synthetic: after() outside a request scope");
+    state.deferred.push(callback);
+  },
+}));
+vi.mock("@/lib/monitoring", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/monitoring")>(),
+  captureOperationalError: monitoring.capture,
 }));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined), getCsrfToken: vi.fn(async () => "synthetic-csrf"), CSRF_FIELD_NAME: "csrfToken" }));
 
@@ -34,8 +42,13 @@ import { BETA_AGREEMENT_CONTEXT, BETA_AGREEMENT_VERSION, betaAgreement } from "@
 import { getDb } from "@/lib/db";
 import { createMerchantEmailVerificationToken } from "@/lib/merchant-email-verification-token";
 import { confirmMerchantEmailVerification } from "@/lib/merchant-email-verification";
+import { createPasswordResetToken, consumePasswordResetToken } from "@/lib/password-reset";
 import {
   POLICY_CONSENT_COPY_MAX_ATTEMPTS,
+  POLICY_CONSENT_COPY_MAX_RETRIES,
+  POLICY_CONSENT_COPY_RETRY_DELAY_MS,
+  retryPolicyConsentCopies,
+  scheduleBetaAgreementCopy,
   scheduleRegistrationPolicyConsentCopies,
   sendBetaAgreementCopy,
   sendRegistrationPolicyConsentCopies,
@@ -49,6 +62,8 @@ type SentMail = { to: string; subject: string; text: string; html: string };
 const sent: SentMail[] = [];
 const idempotencyKeys: Array<string | null> = [];
 const providerFailures: number[] = [];
+const noSleep = vi.fn<(ms: number) => Promise<void>>(async () => undefined);
+const MINUTE = 60_000;
 const provider = vi.fn(async (_url: string, init: RequestInit) => {
   const failure = providerFailures.shift();
   if (failure !== undefined) return new Response("synthetic provider failure", { status: failure });
@@ -62,7 +77,10 @@ beforeEach(() => {
   idempotencyKeys.length = 0;
   providerFailures.length = 0;
   provider.mockClear();
+  noSleep.mockClear();
   state.deferred.length = 0;
+  state.afterThrows = false;
+  monitoring.capture.mockReset();
   vi.stubEnv("CSRF_SECRET", "ci-csrf-fixture-32-bytes-safe-key");
   vi.stubEnv("JOB_SECRET", "ci-job-secret-123456");
   vi.stubEnv("RESEND_API_KEY", "synthetic-resend-key");
@@ -133,7 +151,7 @@ describe("封測合作協議 copy after acceptance", () => {
   it("e-mails the owner one copy with the version, time, account and full text, and nothing from another vendor", async () => {
     const vendor = await createVendor("合成商家 甲");
     const other = await createVendor("其他商家 CANARY");
-    const owner = await createUser("Owner");
+    const owner = await createUser("Owner", { emailVerifiedAt: new Date() });
     const otherOwner = await createUser("OtherOwner");
     await addOwner(vendor.id, owner.id);
     await addOwner(other.id, otherOwner.id);
@@ -155,6 +173,7 @@ describe("封測合作協議 copy after acceptance", () => {
     const acceptedAt = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "long", timeStyle: "medium" }).format(consent.acceptedAt);
     for (const body of [mail.text, mail.html]) {
       expect(body).toContain("這是你同意的內容副本，請保存。");
+      expect(body).toContain("如果這不是你本人的操作，請忽略這封信並聯絡我們");
       expect(body).toContain(BETA_AGREEMENT_VERSION);
       expect(body).toContain(`${acceptedAt}（台灣時間）`);
       expect(body).toContain(owner.email);
@@ -221,18 +240,92 @@ describe("封測合作協議 copy after acceptance", () => {
     providerFailures.push(503, 503);
 
     await expect(outcome(() => acceptBetaAgreementAction(acceptForm(vendor.id, { next: "/welcome" })))).resolves.toBe("redirect:/welcome");
+    const started = Date.now();
     await runDeferred();
+    // The second call waits a moment first.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(POLICY_CONSENT_COPY_RETRY_DELAY_MS - 50);
 
     expect(provider).toHaveBeenCalledTimes(POLICY_CONSENT_COPY_MAX_ATTEMPTS);
     expect(sent).toHaveLength(0);
     const consent = await db.userPolicyConsent.findFirstOrThrow({ where: { userId: owner.id, vendorId: vendor.id } });
     expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "failed", attemptCount: 2, lastErrorCode: "provider_rejected", sentAt: null });
     expect(await db.auditLog.count({ where: { targetId: consent.id, action: "policy_consent_copy_failed" } })).toBe(1);
+    // No alert for one failed send: the job retries it first.
+    expect(monitoring.capture).not.toHaveBeenCalled();
     // The gate is open: the acceptance itself stands.
     expect(await db.userPolicyConsent.count({ where: { vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION } })).toBe(1);
 
     await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION })).resolves.toEqual({ status: "already_handled" });
     expect(provider).toHaveBeenCalledTimes(POLICY_CONSENT_COPY_MAX_ATTEMPTS);
+  });
+
+  it("names no vendor while the login address is unverified, and opens with what to do if it was not you", async () => {
+    const vendor = await createVendor("攻擊者填的名稱 https://evil.example");
+    const owner = await createUser("Unverified");
+    await addOwner(vendor.id, owner.id);
+    await signIn(owner.id, vendor.id);
+
+    await expect(outcome(() => acceptBetaAgreementAction(acceptForm(vendor.id)))).resolves.toBe("redirect:/dashboard");
+    await runDeferred();
+
+    expect(sent).toHaveLength(1);
+    const mail = sent[0]!;
+    expect(mail.text.split("\n")[0]).toBe("如果這不是你本人的操作，請忽略這封信並聯絡我們（a88221144@gmail.com）。");
+    for (const body of [mail.text, mail.html]) {
+      expect(body).toContain("乙方（商家）");
+      expect(body).toContain("你的商家帳號");
+      expect(body).not.toContain("攻擊者填的名稱");
+      expect(body).not.toContain("evil.example");
+      expect(body).toContain(owner.email);
+    }
+  });
+
+  it("keeps a typed vendor name on one line in the text and escaped in the HTML", async () => {
+    const vendor = await createVendor("合成<script>alert(1)</script>\n版本：偽造-1\r\n同意時間：偽造\u0007\u2028尾");
+    const owner = await createUser("Escape", { emailVerifiedAt: new Date() });
+    await addOwner(vendor.id, owner.id);
+    await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+
+    await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep)).resolves.toEqual({ status: "sent" });
+    const mail = sent[0]!;
+    const lines = mail.text.split("\n");
+    expect(lines).toContain("乙方（商家）：合成<script>alert(1)</script> 版本：偽造-1 同意時間：偽造 尾");
+    expect(lines.filter((line) => line.startsWith("版本："))).toEqual([`版本：${BETA_AGREEMENT_VERSION}`]);
+    expect(lines.filter((line) => line.startsWith("同意時間："))).toHaveLength(1);
+    expect(mail.text).not.toMatch(/[\u0007\u2028\r]/u);
+    expect(mail.html).toContain("合成&lt;script&gt;alert(1)&lt;/script&gt; 版本：偽造-1");
+    expect(mail.html).not.toContain("<script>");
+  });
+
+  it("treats a 409 on the idempotency key as already sent, and waits before retrying a 429", async () => {
+    const vendor = await createVendor("409 商家");
+    const owner = await createUser("Conflict");
+    await addOwner(vendor.id, owner.id);
+    await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+    providerFailures.push(429, 409);
+
+    await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep)).resolves.toEqual({ status: "sent" });
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(noSleep).toHaveBeenCalledTimes(1);
+    expect(noSleep).toHaveBeenCalledWith(POLICY_CONSENT_COPY_RETRY_DELAY_MS);
+    const consent = await db.userPolicyConsent.findFirstOrThrow({ where: { userId: owner.id, vendorId: vendor.id } });
+    expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "sent", attemptCount: 2, providerMessageId: null, sentAt: expect.any(Date) });
+  });
+
+  it("never fails the caller when scheduling fails", async () => {
+    state.afterThrows = true;
+    expect(() => scheduleBetaAgreementCopy({ userId: "u", vendorId: "v", agreementVersion: BETA_AGREEMENT_VERSION })).not.toThrow();
+    expect(() => scheduleRegistrationPolicyConsentCopies("u")).not.toThrow();
+    expect(monitoring.capture).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(monitoring.capture.mock.calls)).not.toMatch(/"u"|"v"/u);
+
+    // The acceptance itself still completes and is recorded.
+    const vendor = await createVendor("排程失敗商家");
+    const owner = await createUser("ScheduleFail");
+    await addOwner(vendor.id, owner.id);
+    await signIn(owner.id, vendor.id);
+    await expect(outcome(() => acceptBetaAgreementAction(acceptForm(vendor.id)))).resolves.toBe("redirect:/dashboard");
+    expect(await db.userPolicyConsent.count({ where: { vendorId: vendor.id } })).toBe(1);
   });
 
   it("does not retry a permanent provider rejection", async () => {
@@ -302,6 +395,32 @@ describe("terms and privacy copy after registration", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("keeps the verification when the copy hook throws", async () => {
+    const user = await createUser("HookThrows", { emailVerifiedAt: null });
+    const { token } = createMerchantEmailVerificationToken({ userId: user.id, email: user.email });
+    await expect(confirmMerchantEmailVerification(token, new Date(), { onVerified: () => { throw new Error("synthetic hook failure"); } })).resolves.toEqual({ status: "verified" });
+    expect((await db.user.findUniqueOrThrow({ where: { id: user.id } })).emailVerifiedAt).toBeInstanceOf(Date);
+  });
+
+  it("sends the copy when a completed password reset is what verifies the address", async () => {
+    const versions = merchantRegistrationPolicyVersions();
+    const vendor = await createVendor("重設商家");
+    const user = await createUser("Reset", { emailVerifiedAt: null });
+    await db.userPolicyConsent.create({ data: { userId: user.id, vendorId: vendor.id, context: "merchant_registration", termsVersion: versions.termsVersion, privacyVersion: versions.privacyVersion } });
+    const reset = await createPasswordResetToken({ email: user.email });
+
+    await expect(consumePasswordResetToken(reset!.token, "synthetic-new-password-123")).resolves.toMatchObject({ ok: true });
+    await runDeferred();
+
+    const copies = sent.filter((mail) => mail.subject === "CelebrateDeal｜你已同意的使用條款與隱私通知版本");
+    expect(copies.map((mail) => mail.to)).toEqual([user.email]);
+    // A second reset sends nothing more.
+    const again = await createPasswordResetToken({ email: user.email });
+    await expect(consumePasswordResetToken(again!.token, "synthetic-new-password-456")).resolves.toMatchObject({ ok: true });
+    await runDeferred();
+    expect(sent.filter((mail) => mail.subject === "CelebrateDeal｜你已同意的使用條款與隱私通知版本")).toHaveLength(1);
+  });
+
   it("never sends one account's consent to another account", async () => {
     const versions = merchantRegistrationPolicyVersions();
     const vendor = await createVendor("兩人商家");
@@ -341,5 +460,89 @@ describe("terms and privacy copy after registration", () => {
     expect(copies[0]!.text).toContain(`版本 ${versions.termsVersion}`);
     const user = await db.user.findUniqueOrThrow({ where: { email }, select: { id: true } });
     expect(await db.policyConsentCopyEmail.count({ where: { consent: { userId: user.id, context: "vendor_member_invitation" } } })).toBe(1);
+  });
+});
+
+describe("retry pass of the email-deliveries job", () => {
+  async function failedCopy(label: string, status = 503) {
+    const vendor = await createVendor(`重寄 ${label}`);
+    const owner = await createUser(label);
+    await addOwner(vendor.id, owner.id);
+    const consent = await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+    providerFailures.push(status, status);
+    await sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep);
+    providerFailures.length = 0;
+    provider.mockClear();
+    return { consent, owner };
+  }
+
+  const copyOf = (consentId: string) => db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId } });
+
+  it("sends a failed copy again under the same idempotency key", async () => {
+    const { consent, owner } = await failedCopy("RetryOk");
+    const summary = await retryPolicyConsentCopies({ sleep: noSleep });
+    expect(summary).toMatchObject({ skipped: false, sent: 1, failed: 0, exhausted: 0 });
+    expect(sent.map((mail) => mail.to)).toEqual([owner.email]);
+    expect(idempotencyKeys).toEqual([`policy-consent-copy:${consent.id}`]);
+    expect(await copyOf(consent.id)).toMatchObject({ status: "sent", retryCount: 1, attemptCount: 3, exhaustedAt: null });
+    expect(await db.auditLog.findFirst({ where: { targetId: consent.id, action: "policy_consent_copy_sent" } })).toMatchObject({ after: expect.objectContaining({ retry: 1 }) });
+    // Nothing is left to do.
+    await expect(retryPolicyConsentCopies({ sleep: noSleep })).resolves.toMatchObject({ sent: 0 });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("picks up a copy left in sending only after 15 minutes", async () => {
+    const vendor = await createVendor("卡住商家");
+    const owner = await createUser("Stuck");
+    await addOwner(vendor.id, owner.id);
+    const consent = await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+    // As if the after-response send died between its claim and the provider call.
+    await db.policyConsentCopyEmail.create({ data: { consentId: consent.id, status: "sending", recipientMaskedEmail: "c***@example.test" } });
+
+    await expect(retryPolicyConsentCopies({ sleep: noSleep, now: new Date(Date.now() + 10 * MINUTE) })).resolves.toMatchObject({ examined: 0 });
+    expect(provider).not.toHaveBeenCalled();
+    await retryPolicyConsentCopies({ sleep: noSleep, now: new Date(Date.now() + 16 * MINUTE) });
+    expect(sent.map((mail) => mail.to)).toEqual([owner.email]);
+    expect(await copyOf(consent.id)).toMatchObject({ status: "sent", retryCount: 1 });
+  });
+
+  it("stops after three rounds with exactly one alert", async () => {
+    const { consent } = await failedCopy("RetryFail");
+    for (let round = 1; round <= POLICY_CONSENT_COPY_MAX_RETRIES + 2; round += 1) {
+      providerFailures.push(503, 503);
+      await retryPolicyConsentCopies({ sleep: noSleep });
+      providerFailures.length = 0;
+    }
+    expect(sent).toHaveLength(0);
+    expect(provider).toHaveBeenCalledTimes(POLICY_CONSENT_COPY_MAX_RETRIES * POLICY_CONSENT_COPY_MAX_ATTEMPTS);
+    expect(await copyOf(consent.id)).toMatchObject({ status: "failed", retryCount: POLICY_CONSENT_COPY_MAX_RETRIES, exhaustedAt: expect.any(Date) });
+    const alerts = monitoring.capture.mock.calls.filter(([, context]) => (context as { operation?: string }).operation === "retry_exhausted");
+    expect(alerts).toHaveLength(1);
+    expect(JSON.stringify(alerts)).not.toContain(consent.id);
+    expect(await db.auditLog.count({ where: { targetId: consent.id, action: "policy_consent_copy_exhausted" } })).toBe(1);
+  });
+
+  it("does not resend once the provider's idempotency window may have passed", async () => {
+    const { consent } = await failedCopy("TooOld");
+    await expect(retryPolicyConsentCopies({ sleep: noSleep, now: new Date(Date.now() + 24 * 60 * MINUTE) })).resolves.toMatchObject({ sent: 0, exhausted: 1 });
+    expect(provider).not.toHaveBeenCalled();
+    expect(await copyOf(consent.id)).toMatchObject({ exhaustedAt: expect.any(Date) });
+  });
+
+  it("lets only one of two overlapping rounds send a row", async () => {
+    const { consent } = await failedCopy("Overlap");
+    const [a, b] = await Promise.all([retryPolicyConsentCopies({ sleep: noSleep }), retryPolicyConsentCopies({ sleep: noSleep })]);
+    expect(a.sent + b.sent).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(await copyOf(consent.id)).toMatchObject({ status: "sent", retryCount: 1 });
+  });
+
+  it("does nothing and alerts nothing while the mail provider is not configured", async () => {
+    const { consent } = await failedCopy("NoProvider");
+    vi.stubEnv("RESEND_API_KEY", "");
+    await expect(retryPolicyConsentCopies({ sleep: noSleep })).resolves.toEqual({ skipped: true, examined: 0, sent: 0, failed: 0, exhausted: 0 });
+    expect(provider).not.toHaveBeenCalled();
+    expect(monitoring.capture).not.toHaveBeenCalled();
+    expect(await copyOf(consent.id)).toMatchObject({ status: "failed", retryCount: 0 });
   });
 });

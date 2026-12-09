@@ -6,6 +6,7 @@ import { getDb } from "@/lib/db";
 import { sendPasswordResetEmail } from "@/lib/email";
 import { revokeUserLineAccess } from "@/lib/line-user-access";
 import { hashPasswordAsync } from "@/lib/password";
+import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 
 const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
 
@@ -240,6 +241,9 @@ export async function consumePasswordResetToken(token: string, password: string)
     targetId: consumed.tokenId,
     after: auditSnapshot({ userId: consumed.userId }),
   });
+  // A10-07: a completed reset proves the login mailbox; an account that had
+  // not verified it yet gets its terms copy now (once per consent; never throws).
+  scheduleRegistrationPolicyConsentCopies(consumed.userId);
 
   return { ok: true as const, userId: consumed.userId };
 }

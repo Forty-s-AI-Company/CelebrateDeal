@@ -25,6 +25,7 @@ import { runDelayedStepWorker, startPendingAutomationRuns } from "@/lib/automati
 import { formNoShowDeadline, runFormNoShowAutomation, type FormNoShowSummary } from "@/lib/form-no-show-automation";
 import { runWatchProgressAutomation, watchProgressDeadline, type WatchProgressSummary } from "@/lib/watch-progress-automation";
 import { deferredDispatchDeadline, runDeferredAutomationDispatches, type DeferredDispatchSummary } from "@/lib/automation-deferred-dispatch";
+import { retryPolicyConsentCopies, type PolicyConsentCopyRetrySummary } from "@/lib/policy-consent-copy";
 
 const SAFE_STATUSES = new Set([
   "sent",
@@ -269,6 +270,31 @@ async function processDeferredAutomationDispatches(startedAt: number): Promise<D
   }
 }
 
+/** A10-07: the copy pass starts no later than this into the round… */
+export const POLICY_CONSENT_COPY_START_CUTOFF_MS = 150_000;
+/** …and starts no new send after this (one send takes at most ~22 s). */
+export const POLICY_CONSENT_COPY_DEADLINE_MS = 180_000;
+
+/**
+ * A10-07 review MINOR-2: copies of accepted agreements and terms that the
+ * after-response send left `failed` or abandoned in `sending`, at the very end
+ * of the round (they are not time-bound). Bounded by its own deadline,
+ * skipped once the round ran too long, and never changes the rest of the round.
+ */
+async function processPolicyConsentCopies(startedAt: number): Promise<PolicyConsentCopyRetrySummary | null> {
+  if (Date.now() - startedAt > POLICY_CONSENT_COPY_START_CUTOFF_MS) return null;
+  try {
+    return await retryPolicyConsentCopies({ deadline: startedAt + POLICY_CONSENT_COPY_DEADLINE_MS });
+  } catch (error) {
+    try {
+      captureOperationalError(error, { source: "email_delivery_job", operation: "policy_consent_copies", status: "failed" });
+    } catch {
+      // Monitoring must never change the job outcome.
+    }
+    return null;
+  }
+}
+
 async function processEmailDeliveries() {
   const startedAt = Date.now();
   try {
@@ -350,6 +376,7 @@ async function processEmailDeliveries() {
     }
     // F-3: last, after every time-bound pass of the round.
     const sequences = await processEmailSequences(startedAt);
+    const policyConsentCopies = await processPolicyConsentCopies(startedAt);
     return NextResponse.json({
       ok: true,
       cutovers: cutovers.length,
@@ -428,6 +455,14 @@ async function processEmailDeliveries() {
         deferred: deferredDispatches.results.filter((result) => result.status === "deferred").length,
         failed: deferredDispatches.results.filter((result) => result.status === "failed").length,
         runningElsewhere: deferredDispatches.results.filter((result) => result.status === "running_elsewhere").length,
+      } : null,
+      // A10-07: counts only.
+      policyConsentCopies: policyConsentCopies ? {
+        skipped: policyConsentCopies.skipped,
+        examined: safeCount(policyConsentCopies.examined),
+        sent: safeCount(policyConsentCopies.sent),
+        failed: safeCount(policyConsentCopies.failed),
+        exhausted: safeCount(policyConsentCopies.exhausted),
       } : null,
     });
   } catch (error) {
