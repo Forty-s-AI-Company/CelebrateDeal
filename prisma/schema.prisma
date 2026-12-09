@@ -267,6 +267,7 @@ model User {
   supportLoginEmailChanges     SupportLoginEmailChangeRequest[]
   mfaFactor                    UserMfaFactor?
   mfaEnrollmentEmailChallenges UserMfaEnrollmentEmailChallenge[]
+  accountEmailCodeFailures     AccountEmailCodeFailure[]
   recoveryCodes                UserRecoveryCode[]
   platformReferralCodes        PlatformReferralCode[]
   platformReferralAttributions PlatformReferralAttribution[]
@@ -368,6 +369,26 @@ model UserMfaEnrollmentEmailChallenge {
   @@index([userId, createdAt])
   @@index([sessionId, purpose, createdAt])
   @@index([expiresAt])
+}
+
+/// A10-02: one row per wrong e-mail code (A8-06) of an account, all sessions
+/// and purposes together, so the 24-hour guessing limit is a sliding window:
+/// any 24 hours with 20 wrong codes lock code entry and sending for 24 hours
+/// (src/lib/account-email-code-failures.ts). Only the user and the time are
+/// stored, on the database clock (UTC); no code, session or address. Written
+/// in the verification transaction after the `User` row lock. A correct
+/// code, the 24-hour lock and a completed password reset delete the rows
+/// still inside the window; older rows are deleted by the account's next
+/// wrong code and by the data retention sweep.
+model AccountEmailCodeFailure {
+  id       String   @id @default(cuid())
+  userId   String
+  failedAt DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, failedAt])
+  @@index([failedAt])
 }
 
 model UserRecoveryCode {

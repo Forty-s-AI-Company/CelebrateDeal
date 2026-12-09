@@ -11,6 +11,7 @@ import {
   lockAccount,
   checkAccountRateLimit,
   consumeAccountRateLimit,
+  refundAccountRateLimit,
 } from "@/lib/account-rate-limit";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -193,6 +194,63 @@ describe("account rate limit (PostgreSQL)", () => {
     expect(await accountLockRemainingSeconds("account_email_code_lock", other)).toBeGreaterThan(0);
     expect((await consumeAccountRateLimit("account_email_code_failures", other)).count).toBe(2);
     await expect(clearAccountLimits(["account_email_code_lock"], "")).rejects.toThrow(/subject is required/u);
+  });
+
+  it("A7-06 recheck NIT-1: concurrent refunds each give back one attempt; the last one removes the bucket", async () => {
+    const source = track("live_draw_entry_source", subject("refund"));
+    const other = track("live_draw_entry_source", subject("refund-other"));
+    for (let attempt = 0; attempt < 5; attempt += 1) await consumeAccountRateLimit("live_draw_entry_source", source);
+    await consumeAccountRateLimit("live_draw_entry_source", other);
+    const bucket = (value: string) => getDb().accountRateLimitBucket.findUnique({ where: { keyHash: accountRateLimitKeyHash("live_draw_entry_source", value) } });
+
+    // Four refunds at once on separate connections: the row lock queues the
+    // UPDATEs and each re-checks the newest count, so all four apply.
+    await Promise.all(Array.from({ length: 4 }, () => refundAccountRateLimit("live_draw_entry_source", source)));
+    expect((await bucket(source))?.count).toBe(1);
+    // The fifth (two at once: one finds the row, the other finds it gone) removes it.
+    await Promise.all([refundAccountRateLimit("live_draw_entry_source", source), refundAccountRateLimit("live_draw_entry_source", source)]);
+    expect(await bucket(source)).toBeNull();
+    // A missing bucket is no error and nothing is created.
+    await expect(refundAccountRateLimit("live_draw_entry_ip", subject("refund-none"))).resolves.toBeUndefined();
+    // Another subject's bucket is untouched; the removed one counts from one again.
+    expect((await bucket(other))?.count).toBe(1);
+    await expect(consumeAccountRateLimit("live_draw_entry_source", source)).resolves.toMatchObject({ allowed: true, count: 1 });
+  });
+
+  it("A7-06 recheck NIT-1: two refunds queued behind a writer both apply to the count it committed", async () => {
+    // Deterministic interleaving: another transaction holds the row while it
+    // sets the count to 2; both refunds start and wait on it. The first UPDATE
+    // takes 2 to 1; the second re-checks `count > 1` against 1, changes
+    // nothing, and its DELETE (a new statement, so it sees the 1) removes the
+    // row. The pre-A10-02 order (DELETE first, then UPDATE) lost one here:
+    // both DELETEs saw the old count and skipped.
+    const source = track("live_draw_entry_source", subject("refund-queued"));
+    for (let attempt = 0; attempt < 5; attempt += 1) await consumeAccountRateLimit("live_draw_entry_source", source);
+    const keyHash = accountRateLimitKeyHash("live_draw_entry_source", source);
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    const writer = getDb().$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = 2 WHERE "keyHash" = ${keyHash}`;
+      held();
+      await released;
+    }, { timeout: 20_000 });
+    await holding;
+    const refunds = Promise.all([refundAccountRateLimit("live_draw_entry_source", source), refundAccountRateLimit("live_draw_entry_source", source)]);
+    let waiters = 0;
+    for (let poll = 0; poll < 200 && waiters < 2; poll += 1) {
+      const [row] = await getDb().$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS "count" FROM pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'`;
+      waiters = row?.count ?? 0;
+      if (waiters < 2) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(waiters).toBe(2);
+    release();
+    await writer;
+    await refunds;
+    expect(await getDb().accountRateLimitBucket.findUnique({ where: { keyHash } })).toBeNull();
   });
 
   it("caps login attempts per address at 10 per 15 minutes (#462 m4)", async () => {

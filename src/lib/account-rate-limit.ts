@@ -45,15 +45,13 @@ export const ACCOUNT_RATE_LIMITS = {
   // instead, so a password reset, which deletes them, lifts it.
   mfa_enrollment_email_code: { limit: 3, windowMs: 15 * 60_000 },
   // A8-06: wrong e-mail codes per account, all sessions and purposes
-  // together. The tenth within 15 minutes locks code entry and sending for
-  // an hour (`account_email_code_lock`); the twentieth within 24 hours locks
-  // them for 24 hours (`account_email_code_daily_lock`), so a guesser who
-  // paces below the short limit gets at most 20 tries per 24-hour window.
-  // Both are fixed windows: across the edge of two daily windows, any 24
-  // hours can hold about 39 tries (19 + 19 + the locking one), still about
-  // 20 a day on average. A correct code clears both counts.
+  // together. The tenth within 15 minutes (fixed window) locks code entry and
+  // sending for an hour (`account_email_code_lock`). The 24-hour limit is not
+  // counted here (A10-02): it is a sliding window over one row per wrong code
+  // (`src/lib/account-email-code-failures.ts`), so any 24 hours with 20 wrong
+  // codes lock them for 24 hours (`account_email_code_daily_lock`). A correct
+  // code clears both counts.
   account_email_code_failures: { limit: 10, windowMs: 15 * 60_000 },
-  account_email_code_failures_daily: { limit: 20, windowMs: 24 * 60 * 60_000 },
   // Failed TOTP/recovery-code verifications per account per day; beyond the
   // limit each further failure locks verification for an hour (#462 m3).
   mfa_verification_failures: { limit: 50, windowMs: 24 * 60 * 60_000 },
@@ -95,11 +93,10 @@ export type AccountRateLimitScope = keyof typeof ACCOUNT_RATE_LIMITS;
 export const ACCOUNT_LOCKS = {
   mfa_verification_lock: { durationMs: 60 * 60_000 },
   // A8-06: e-mail code entry and sending for an account without a factor,
-  // after `account_email_code_failures` (1 h) or
-  // `account_email_code_failures_daily` (24 h) was reached. A password reset
-  // lifts both. No lock may outlast the idle-bucket sweep age
-  // (`STALE_BUCKET_MS`), or the sweep would delete it early; a unit test
-  // asserts this for every lock.
+  // after `account_email_code_failures` (1 h) or 20 wrong codes within any 24
+  // hours (24 h, A10-02) were reached. A password reset lifts both. No lock
+  // may outlast the idle-bucket sweep age (`STALE_BUCKET_MS`), or the sweep
+  // would delete it early; a unit test asserts this for every lock.
   account_email_code_lock: { durationMs: 60 * 60_000 },
   account_email_code_daily_lock: { durationMs: 24 * 60 * 60_000 },
   // Not an account lock: the Cloudflare Stream ready job stops asking about a
@@ -194,32 +191,50 @@ export async function consumeAccountRateLimit(
 }
 
 /**
- * Gives back one attempt counted by `consumeAccountRateLimit`, for work that
- * was counted up front but did not complete (best effort, never goes below
- * zero; a bucket that held a single attempt is removed).
- *
- * Never use this for a security limit (login, MFA, recovery, magic links ...):
- * refunding would let failed attempts go uncounted. The type therefore only
- * accepts the two lucky-draw entry scopes, whose attempts are meant to count
- * entries that happened, not tries.
+ * The only scopes `refundAccountRateLimit` accepts: the two lucky-draw entry
+ * caps, whose attempts are meant to count entries that happened, not tries.
+ * Never add a security limit (login, MFA, recovery, magic links ...) here:
+ * refunding would let failed attempts go uncounted (A7-06 recheck NIT-1).
  */
-export type RefundableAccountRateLimitScope = "live_draw_entry_source" | "live_draw_entry_ip";
+export const REFUNDABLE_ACCOUNT_RATE_LIMIT_SCOPES = ["live_draw_entry_source", "live_draw_entry_ip"] as const satisfies readonly AccountRateLimitScope[];
+export type RefundableAccountRateLimitScope = (typeof REFUNDABLE_ACCOUNT_RATE_LIMIT_SCOPES)[number];
 
+/**
+ * Gives back one attempt counted by `consumeAccountRateLimit`, for work that
+ * was counted up front but did not complete (best effort). A bucket that held
+ * a single attempt is removed (CHECK "count" >= 1 rules out keeping it at 0).
+ *
+ * Two autocommit statements, no transaction (A10-02 review MINOR-1: a
+ * transaction held the hot per-network draw bucket across round trips):
+ * 1. take one off where more than one is counted; a concurrent writer's row
+ *    lock makes it wait and re-check `count > 1` against the newest version,
+ *    so refunds queued behind each other each apply;
+ * 2. only when (1) changed nothing, delete the bucket if it holds exactly one.
+ * The one gap is an attempt counted between (1) and (2): the bucket then
+ * holds two, (2) deletes nothing and this refund is lost. That errs towards
+ * refunding too little, never too much: the count never drops below the
+ * entries that happened.
+ */
 export async function refundAccountRateLimit(scope: RefundableAccountRateLimitScope, subject: string, db: RawClient = getDb()) {
+  if (!subject) throw new Error("account rate limit subject is required");
+  // Checked at run time too, so a cast cannot widen it to a security scope.
+  if (!(REFUNDABLE_ACCOUNT_RATE_LIMIT_SCOPES as readonly string[]).includes(scope)) throw new Error("account rate limit scope is not refundable");
   const keyHash = accountRateLimitKeyHash(scope, subject);
-  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" <= 1`;
-  await db.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
+  const decremented = await db.$executeRaw`
+    UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
+  if (decremented > 0) return;
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" = 1`;
 }
 
 /**
  * Clears A8-06 e-mail code failure counts and locks of one account: a
- * correct code clears the counts, a completed password reset all four. Only
- * these scopes: clearing any other security limit would let failures go
- * uncounted.
+ * correct code clears the 15-minute count, a completed password reset all
+ * three. Only these scopes: clearing any other security limit would let
+ * failures go uncounted. (The 24-hour wrong codes are rows of their own,
+ * cleared by `clearAccountEmailCodeFailures`.)
  */
 export const ACCOUNT_EMAIL_CODE_LIMIT_SCOPES = [
   "account_email_code_failures",
-  "account_email_code_failures_daily",
   "account_email_code_lock",
   "account_email_code_daily_lock",
 ] as const;

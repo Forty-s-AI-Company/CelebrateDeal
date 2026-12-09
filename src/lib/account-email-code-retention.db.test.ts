@@ -128,4 +128,32 @@ describe("purgeExpiredAccountEmailCodes (PostgreSQL)", () => {
       expect(capped.remaining).toBe(true);
     });
   });
+
+  it("A10-02: also deletes wrong-code records past the sliding window and its margin, for every account, never those still counted", async () => {
+    await inRollback(async (tx, now) => {
+      await purgeExpiredAccountEmailCodes(tx, { now });
+      const a = await tenantOwner(tx, "failures-a");
+      const b = await tenantOwner(tx, "failures-b");
+      const failure = (owner: Owner, ageMs: number) => tx.accountEmailCodeFailure.create({ data: { userId: owner.user.id, failedAt: new Date(now.getTime() - ageMs) } });
+      const doomed: string[] = [];
+      const kept: string[] = [];
+      for (const owner of [a, b]) {
+        doomed.push((await failure(owner, 3 * DAY)).id, (await failure(owner, DAY + HOUR + 60_000)).id);
+        // Within the window, or past it by less than the margin: kept.
+        kept.push((await failure(owner, DAY - 60_000)).id, (await failure(owner, DAY + 30 * 60_000)).id, (await failure(owner, 60_000)).id);
+      }
+
+      await expect(purgeExpiredAccountEmailCodes(tx, { now })).resolves.toEqual({ deleted: doomed.length, remaining: false });
+      expect(await tx.accountEmailCodeFailure.count({ where: { id: { in: doomed } } })).toBe(0);
+      expect(await tx.accountEmailCodeFailure.count({ where: { id: { in: kept } } })).toBe(kept.length);
+      for (const owner of [a, b]) expect(await tx.user.count({ where: { id: owner.user.id } })).toBe(1);
+
+      // Same batch caps, reported as remaining work.
+      await failure(a, 4 * DAY);
+      await failure(b, 5 * DAY);
+      await expect(purgeExpiredAccountEmailCodes(tx, { now, batchSize: 1, maxBatches: 1 })).resolves.toEqual({ deleted: 1, remaining: true });
+      await expect(purgeExpiredAccountEmailCodes(tx, { now, batchSize: 1, maxBatches: 1 })).resolves.toEqual({ deleted: 1, remaining: true });
+      await expect(purgeExpiredAccountEmailCodes(tx, { now, batchSize: 1, maxBatches: 1 })).resolves.toEqual({ deleted: 0, remaining: false });
+    });
+  });
 });

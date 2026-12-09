@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { after } from "next/server";
+import { clearAccountEmailCodeFailures } from "@/lib/account-email-code-failures";
 import { ACCOUNT_EMAIL_CODE_LIMIT_SCOPES, clearAccountLimits, consumeAccountRateLimit } from "@/lib/account-rate-limit";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
@@ -217,8 +218,10 @@ export async function consumePasswordResetToken(token: string, password: string)
       // the daily code cap, so the owner who locked an intruder out can ask
       // for a code at once.
       await tx.userMfaEnrollmentEmailChallenge.deleteMany({ where: { userId: resetToken.userId } });
-      // A8-06: likewise the account's wrong-code counts and code locks.
+      // A8-06: likewise the account's wrong-code counts and code locks
+      // (A10-02: the 24-hour count is rows of its own).
       await clearAccountLimits(ACCOUNT_EMAIL_CODE_LIMIT_SCOPES, resetToken.userId, tx);
+      await clearAccountEmailCodeFailures(tx, resetToken.userId);
 
       return {
         tokenId: resetToken.id,
