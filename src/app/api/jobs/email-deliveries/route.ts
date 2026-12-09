@@ -271,9 +271,9 @@ async function processDeferredAutomationDispatches(startedAt: number): Promise<D
 }
 
 /** A10-07: the copy pass starts no later than this into the round… */
-export const POLICY_CONSENT_COPY_START_CUTOFF_MS = 150_000;
+const POLICY_CONSENT_COPY_START_CUTOFF_MS = 150_000;
 /** …and starts no new send after this (one send takes at most ~22 s). */
-export const POLICY_CONSENT_COPY_DEADLINE_MS = 180_000;
+const POLICY_CONSENT_COPY_DEADLINE_MS = 180_000;
 
 /**
  * A10-07 review MINOR-2: copies of accepted agreements and terms that the
