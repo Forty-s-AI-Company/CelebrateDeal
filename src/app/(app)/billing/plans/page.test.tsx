@@ -253,7 +253,7 @@ describe("/billing/plans route", () => {
     expect(html).toContain('name="planId" value="plan-active"');
     expect(html).toContain('name="_csrf" value="csrf-test-token"');
     expect(html).toContain("pending 交易");
-    expect(html).toContain("Stream 包含額度用完後會暫停新播放");
+    expect(html).toContain("影片服務包含額度用完後會暫停新播放");
     expect(html).toContain("未啟用自動超額扣款");
     expect(html).toContain("儲存每 100 分鐘 NT$3");
   });

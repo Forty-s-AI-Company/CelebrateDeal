@@ -137,7 +137,7 @@ export default async function AdminBillingDashboardPage() {
           <p className="mt-2 text-3xl font-bold text-slate-950">{failedPayoutCount}</p>
         </Card>
         <Card>
-          <p className="flex items-center gap-2 text-sm font-medium text-slate-500"><AlertTriangle size={16} />Webhook 異常</p>
+          <p className="flex items-center gap-2 text-sm font-medium text-slate-500"><AlertTriangle size={16} />系統通知異常</p>
           <p className="mt-2 text-3xl font-bold text-slate-950">{failedWebhookCount}</p>
         </Card>
       </div>
@@ -226,7 +226,7 @@ export default async function AdminBillingDashboardPage() {
                     <CsrfField />
                     <input type="hidden" name="id" value={commission.id} />
                     <input name="reason" placeholder="作廢原因" className="h-9 rounded-md border border-border px-2 text-xs" />
-                    <FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢聯盟佣金並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆聯盟佣金？系統會依 immutable ledger 寫入沖回紀錄。" className="h-9 rounded-md border border-orange-200 px-3 text-xs font-semibold text-orange-700 hover:bg-orange-50">作廢佣金</FormSubmitButton>
+                    <FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢聯盟佣金並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆聯盟佣金？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md border border-orange-200 px-3 text-xs font-semibold text-orange-700 hover:bg-orange-50">作廢佣金</FormSubmitButton>
                   </form>
                 </div>
               ))}
@@ -237,14 +237,14 @@ export default async function AdminBillingDashboardPage() {
 
       <Card className="mt-6">
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-slate-950">Webhook 事件監控</h2>
+          <h2 className="text-lg font-semibold text-slate-950">系統通知事件監控</h2>
           <Link href="/admin/billing/webhooks" className="text-sm font-semibold text-primary hover:underline">完整對帳中心</Link>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[920px] text-sm">
             <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
               <tr>
-                <th className="px-4 py-3">Provider</th>
+                <th className="px-4 py-3">付款服務</th>
                 <th className="px-4 py-3">Event</th>
                 <th className="px-4 py-3">商家</th>
                 <th className="px-4 py-3">狀態</th>
@@ -273,7 +273,7 @@ export default async function AdminBillingDashboardPage() {
                       <form action={retryWebhookEventAction}>
                         <CsrfField />
                         <input type="hidden" name="id" value={event.id} />
-                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理 webhook，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">Retry</FormSubmitButton>
+                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">Retry</FormSubmitButton>
                       </form>
                     ) : (
                       <span className="text-xs text-slate-500">-</span>

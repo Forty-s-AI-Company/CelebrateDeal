@@ -26,7 +26,7 @@ export default async function AdminCloudflareVideosPage() {
     <>
       <PageHeader
         title="Cloudflare 影片檢查"
-        description="檢查 Stream UID、Live Input UID、ready 狀態與播放 URL；stream key 只顯示 reference。"
+        description="檢查影片 UID、即時直播 UID、ready 狀態與播放 URL；直播串流金鑰只顯示紀錄編號。"
         action={<Link href="/videos" className="text-sm font-semibold text-primary hover:underline">返回影片庫</Link>}
       />
 
@@ -40,7 +40,7 @@ export default async function AdminCloudflareVideosPage() {
           <p className="mt-2 text-2xl font-bold text-slate-950">{videos.filter((video) => video.cloudflareReadyToStream).length}</p>
         </Card>
         <Card>
-          <p className="text-sm text-slate-500">Live Input</p>
+          <p className="text-sm text-slate-500">即時直播</p>
           <p className="mt-2 text-2xl font-bold text-slate-950">{videos.filter((video) => video.cloudflareLiveInputUid).length}</p>
         </Card>
         <Card>
@@ -53,7 +53,7 @@ export default async function AdminCloudflareVideosPage() {
         <div className="grid gap-5 xl:grid-cols-[0.9fr_1.1fr]">
           <div>
             <div className="mb-3 flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-slate-950">Cloudflare Stream diagnostics</h2>
+              <h2 className="text-lg font-semibold text-slate-950">影片服務診斷</h2>
               <Badge tone={diagnostics.ok ? "green" : "orange"}>{diagnostics.ok ? "env ready" : "env incomplete"}</Badge>
             </div>
             <div className="grid gap-2 text-sm">
@@ -62,15 +62,15 @@ export default async function AdminCloudflareVideosPage() {
                 <span className="font-mono text-slate-800">{diagnostics.accountId.configured ? `${diagnostics.accountId.length} chars` : "missing"}</span>
               </div>
               <div className="flex justify-between gap-4 rounded-md bg-white/70 px-3 py-2">
-                <span className="text-slate-500">Stream token</span>
+                <span className="text-slate-500">影片服務登入憑證</span>
                 <span className="font-mono text-slate-800">{diagnostics.streamToken.shape}</span>
               </div>
               <div className="flex justify-between gap-4 rounded-md bg-white/70 px-3 py-2">
-                <span className="text-slate-500">Webhook secret</span>
+                <span className="text-slate-500">系統通知密鑰</span>
                 <span className="font-mono text-slate-800">{diagnostics.webhookSecret.shape}</span>
               </div>
               <div className="rounded-md bg-white/70 px-3 py-2">
-                <p className="text-slate-500">Webhook mode</p>
+                <p className="text-slate-500">系統通知模式</p>
                 <div className="mt-2 grid gap-2">
                   {diagnostics.webhookModes.map((mode) => (
                     <div key={mode.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-blue-100 bg-white px-2 py-1.5">
@@ -117,8 +117,8 @@ export default async function AdminCloudflareVideosPage() {
               <tr>
                 <th className="px-4 py-3">影片</th>
                 <th className="px-4 py-3">狀態</th>
-                <th className="px-4 py-3">Stream UID</th>
-                <th className="px-4 py-3">Live Input</th>
+                <th className="px-4 py-3">影片 UID</th>
+                <th className="px-4 py-3">即時直播</th>
                 <th className="px-4 py-3">Playback</th>
                 <th className="px-4 py-3">更新</th>
               </tr>
@@ -138,7 +138,7 @@ export default async function AdminCloudflareVideosPage() {
                   <td className="px-4 py-4 font-mono text-xs text-slate-600">{video.cloudflareStreamUid ?? "-"}</td>
                   <td className="px-4 py-4">
                     <p className="font-mono text-xs text-slate-600">{video.cloudflareLiveInputUid ?? "-"}</p>
-                    {video.liveStreamKey ? <p className="mt-1 text-xs text-slate-500">streamKeyRef: {video.id}</p> : null}
+                    {video.liveStreamKey ? <p className="mt-1 text-xs text-slate-500">直播串流金鑰紀錄：{video.id}</p> : null}
                   </td>
                   <td className="px-4 py-4">
                     {video.cloudflarePlaybackId ? (

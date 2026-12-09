@@ -86,7 +86,7 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain("確認作廢這筆聯盟佣金");
     expect(html).toContain("event-1");
     expect(html).toContain("Retry");
-    expect(html).toContain("正在重新處理 webhook");
+    expect(html).toContain("正在重新處理系統通知");
     expect(html).toContain("refund");
     expect(html).toContain('name="_csrf" value="csrf-admin"');
   });

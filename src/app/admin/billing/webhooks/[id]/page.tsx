@@ -428,7 +428,7 @@ export default async function AdminBillingWebhookDetailPage({
   return (
     <>
       <PageHeader
-        title="Webhook 詳情"
+        title="系統通知詳情"
         description={`${event.provider} · ${event.eventId}`}
         action={(
           <div className="flex flex-wrap items-center gap-4">
@@ -500,7 +500,7 @@ export default async function AdminBillingWebhookDetailPage({
             <form action={retryWebhookEventAction}>
               <CsrfField />
               <input type="hidden" name="id" value={event.id} />
-              <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理這筆 webhook，請勿重複送出。" className="inline-flex h-10 items-center gap-2 rounded-md bg-orange-600 px-4 text-sm font-semibold text-white hover:bg-orange-700">
+              <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理這筆系統通知，請勿重複送出。" className="inline-flex h-10 items-center gap-2 rounded-md bg-orange-600 px-4 text-sm font-semibold text-white hover:bg-orange-700">
                 <RotateCcw size={16} />
                 手動重送
               </FormSubmitButton>
@@ -513,11 +513,11 @@ export default async function AdminBillingWebhookDetailPage({
 
       <div className="grid gap-6 xl:grid-cols-2">
         <Card>
-          <h2 className="mb-4 text-lg font-semibold text-slate-950">Raw Payload</h2>
+          <h2 className="mb-4 text-lg font-semibold text-slate-950">原始資料</h2>
           <JsonBlock value={payload.raw ?? event.payload} />
         </Card>
         <Card>
-          <h2 className="mb-4 text-lg font-semibold text-slate-950">Normalized Payload</h2>
+          <h2 className="mb-4 text-lg font-semibold text-slate-950">整理後資料</h2>
           <JsonBlock value={payload.normalized ?? event.payload} />
         </Card>
       </div>

@@ -65,7 +65,7 @@ describe("/admin/billing/webhooks route", () => {
     });
     expect(mocks.count).toHaveBeenNthCalledWith(1, { where: { status: "failed" } });
     expect(mocks.count).toHaveBeenNthCalledWith(2, { where: { nextRetryAt: { not: null } } });
-    expect(html).toContain("Webhook 對帳中心");
+    expect(html).toContain("系統通知對帳中心");
     expect(html).toContain("payuni");
     expect(html).toContain("synthetic validation failure");
     expect(html).toContain("Retry");
