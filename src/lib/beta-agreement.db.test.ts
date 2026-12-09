@@ -21,6 +21,9 @@ vi.mock("next/navigation", () => ({
   notFound: (): never => { throw new Error("not_found"); },
 }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+// A10-07: the copy e-mail runs after the response and is not part of these
+// tests (src/lib/policy-consent-copy.db.test.ts covers it).
+vi.mock("next/server", async (importOriginal) => ({ ...await importOriginal<typeof import("next/server")>(), after: vi.fn() }));
 // verifyCsrfToken fails so the API check below stops right after the agreement check.
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined), verifyCsrfToken: vi.fn(async () => false) }));
 // A later agreement version is simulated by swapping the server's current version.
@@ -40,7 +43,7 @@ import { getDb } from "@/lib/db";
 import { requireMerchantApiActor } from "@/lib/merchant-api-security";
 
 const db = getDb();
-const ORIGINAL_VERSION = "beta-2026.11.24";
+const ORIGINAL_VERSION = "beta-2026.12.09";
 const vendorIds: string[] = [];
 const userIds: string[] = [];
 

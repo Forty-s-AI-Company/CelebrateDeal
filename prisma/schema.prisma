@@ -285,12 +285,33 @@ model UserPolicyConsent {
   agreementVersion String?
   acceptedAt       DateTime @default(now())
 
-  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  vendor Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  user      User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vendor    Vendor?                 @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  copyEmail PolicyConsentCopyEmail?
 
   @@unique([userId, context, termsVersion, privacyVersion], map: "UserPolicyConsent_user_context_versions_key")
   @@unique([userId, vendorId, context, agreementVersion], map: "UserPolicyConsent_user_vendor_agreement_key")
   @@index([vendorId, acceptedAt])
+}
+
+/// A10-07 (owner 2026-12-09): the one e-mailed copy of a consent, sent to the
+/// consenting account's login address (src/lib/policy-consent-copy.ts). The
+/// unique `consentId` is the claim: whoever inserts the row sends, so a
+/// repeated or concurrent submission never sends a second copy. `status` is
+/// `sending`, `sent` or `failed` (CHECK); only the masked address is kept.
+model PolicyConsentCopyEmail {
+  id                   String    @id @default(cuid())
+  consentId            String    @unique
+  status               String
+  attemptCount         Int       @default(0)
+  recipientMaskedEmail String
+  providerMessageId    String?
+  lastErrorCode        String?
+  sentAt               DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  consent UserPolicyConsent @relation(fields: [consentId], references: [id], onDelete: Cascade)
 }
 
 model UserSession {

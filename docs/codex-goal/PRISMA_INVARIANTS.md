@@ -1347,3 +1347,14 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 驗證：`src/lib/video-deletion-retry.db.test.ts`（挑選條件、退避、次數上限、跨商家、並發）、`src/app/api/jobs/video-deletion-retry/route.test.ts`。
 - 同 PR 的測試同步：`withHeldVideo` 與 restore 交錯測試改用 `src/test/db-lock-wait.ts`（輪詢 `pg_stat_activity` 等到對方真的卡在鎖上；對方沒有等鎖就結束時測試失敗），取代固定 400 ms 等待（A8-09 NIT-D）。
 - 目前 175 models、188 個 migration 目錄（含本次一條）。
+
+## 2026-12-11 同意副本寄送紀錄（A10-07）
+
+- 新 model `PolicyConsentCopyEmail`（migration `20261211103000_policy_consent_copy_email`，forward-only、新空表，所以一般 `CREATE INDEX`）：每筆 `UserPolicyConsent` 最多一列（`consentId` 唯一，FK → `UserPolicyConsent(id) ON DELETE CASCADE`；同意列隨 `User` 刪除時一起刪）。`UserPolicyConsent.copyEmail` 為反向關聯；同意列本身仍是 append-only，不新增欄位。
+- 欄位：`status`（CHECK `sending`／`sent`／`failed`）、`attemptCount`（CHECK `>= 0`）、`recipientMaskedEmail`（只存遮罩後的收件地址）、`providerMessageId`、`lastErrorCode`（`network`／`provider_rejected`／`configuration`／`invalid_response`／`unknown`）、`sentAt`（CHECK：`status = 'sent'` 時且只有那時有值）。不存完整地址、信件內容或商家資料。
+- 唯一寫入者 `src/lib/policy-consent-copy.ts`：`createMany(skipDuplicates)` 插入 `sending` 列即取得寄送權（並行或重複送出只有一個插得進去），寄送後 `update` 成 `sent` 或 `failed`。程序在插入後、寄出前中斷時列會停在 `sending`，目前不自動重寄（後續若加排程重試，以 `status in ('sending','failed')` 加時間條件挑選，寄信服務的 idempotency key `policy-consent-copy:<consentId>` 可避免 24 小時內重複寄出）。
+- 啟用 RLS（與其他公開表相同，無 policy）。ADD FOREIGN KEY 在 commit 前持有 `UserPolicyConsent` 的 SHARE ROW EXCLUSIVE（表小，同意與註冊會等這個短 migration）；新表為空，驗證 FK 不掃描資料。
+- 部署順序：**先跑 migration 再部署程式**（程式會寫新表）。回滾程式不需回滾 migration（舊程式不碰新表）。
+- 同 PR 的非 schema 變更：封測合作協議版本 `beta-2026.11.24` → `beta-2026.12.09`（第 5 條），`UserPolicyConsent_version_check` 允許這個字串；既有同意列不動，閘門依新版本要求重新同意。
+- 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a10-07`，`celebratedeal_test`，port 55507）從空庫 forward-apply 全部 migration。測試：`src/lib/policy-consent-copy.db.test.ts`（同意後一封、收件人是同意者登入信箱、版本與全文正確、沒有其他商家資料；重複與並行送出不重寄；失敗不影響同意、暫時性錯誤重試一次、之後不重寄；舊版本同意不寄；註冊條款副本等信箱驗證後才寄且只寄一次；不會寄到別的帳號；成員邀請建立的帳號收到副本）、`src/lib/rls-catalog.db.test.ts`。
+- 目前 177 models、191 個 migration 目錄（含本次一條）；既有 SQL／checksum 不變。

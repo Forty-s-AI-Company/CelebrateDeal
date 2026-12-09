@@ -4,6 +4,7 @@ import { readFormDataBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getBrowserReturnAppUrl } from "@/lib/app-url";
 import { confirmMerchantEmailVerification } from "@/lib/merchant-email-verification";
 import { MERCHANT_EMAIL_VERIFICATION_MAX_LENGTH } from "@/lib/merchant-email-verification-token";
+import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const ConfirmationForm = z.object({
@@ -36,7 +37,9 @@ export async function POST(request: Request) {
   const parsed = ConfirmationForm.safeParse({ token: formData?.get("token") });
   if (!parsed.success) return redirectResult(request, "invalid");
   try {
-    const result = await confirmMerchantEmailVerification(parsed.data.token);
+    // A10-07: once the address is proven, the account gets its copy of the
+    // terms and privacy versions it accepted at registration (after the response).
+    const result = await confirmMerchantEmailVerification(parsed.data.token, new Date(), { onVerified: scheduleRegistrationPolicyConsentCopies });
     return redirectResult(request, result.status);
   } catch {
     return redirectResult(request, "invalid");

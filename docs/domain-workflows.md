@@ -608,7 +608,9 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - 等待頁（非 owner）有「切換商家」，與 `/vendor-suspended` 共用 `src/lib/session-vendor-switch.ts`；稽核 `before.from = beta_agreement_pending`。
 - 平台管理員本人是 owner 時不受閘門限制，但可自己開 `/beta-agreement` 為該商家同意。沒有 active owner 的商家見 `docs/goal-beta-prep-2026Q4/BETA-OPS.md`。
 - 條文全文的 sha256 綁在版本號上（`src/lib/beta-agreement.test.ts`），audit `after.agreementSha256` 記錄同意當下的全文 hash；甲方名稱與信箱寫死在協議模組，不隨客服信箱變動。
-- 判斷依據：這個 vendor 有沒有 `UserPolicyConsent(context = beta_agreement, agreementVersion = 現行版本)`；任何 owner 的同意都算，別的 vendor 的不算。條文實質變動時換版本號，所有商家下一次進後台都要重新同意。
+- 判斷依據：這個 vendor 有沒有 `UserPolicyConsent(context = beta_agreement, agreementVersion = 現行版本)`；任何 owner 的同意都算，別的 vendor 的不算。條文實質變動時換版本號，所有商家下一次進後台都要重新同意。現行版本 `beta-2026.12.09`（2026-12-09 第 5 條改成「平台不在觀眾頁另外標示腳本」，對齊 D-47）。
+- 同意副本（A10-07，owner 2026-12-09）：同意成功後（`after()`，不拖慢導頁）寄一封 Email 到同意者帳號的登入信箱：協議版本、同意時間（台灣時間）、同意者帳號、乙方商家名稱、全文 sha256 與完整條文，以及「這是你同意的內容副本，請保存」。全部由伺服器紀錄帶入（同意列 → 帳號、商家），不讀表單。每筆同意列最多一封：`PolicyConsentCopyEmail.consentId` 唯一，插入即取得寄送權，重複送出或並行都不重寄；寄信服務 idempotency key 是 `policy-consent-copy:<consentId>`。屬平台交易信，直接走 `sendTransactionalEmail`（與帳號安全通知相同），不進商家的 `EmailDelivery` 佇列、不受每日上限。寄信失敗不影響同意：網路錯誤、5xx、429 當下重試一次，仍失敗就記 `failed`、稽核 `policy_consent_copy_failed` 並發營運告警，之後不自動重寄（後續可加排程）。同意列的版本與程式目前條文不同時（部署剛好換版）不寄，不會寄出錯的全文。
+- 註冊條款副本（同 PR）：`merchant_registration` 與 `vendor_member_invitation` 的使用條款／隱私通知同意，在登入信箱驗證後才寄（不寄給未驗證地址）：商家註冊在點驗證連結成功那一次（`/api/auth/email-verification/confirm`），成員邀請建立的新帳號在接受邀請後（邀請連結已證明信箱）。內容是同意時間、帳號、兩份條款的版本與連結。同樣每筆同意列一封。
 - 新註冊：註冊頁只提示「進入後台前會請你閱讀並同意」並連到公開頁；`registerAction` 不寫協議同意，註冊後第一次進後台（`/welcome`）走同一個彈窗，同意後回 `/welcome`，同一人只同意一次。
 - 測試與 fixture：e2e 以 `tests/e2e/helpers/beta-agreement.ts` 的 `seedBetaAgreementForLogin` 在登入前寫入同一種同意列（fixture，閘門照常檢查）；閘門本身由 `tests/e2e/beta-agreement.spec.ts` 與 `registration-onboarding.spec.ts` 用鍵盤操作驗證。staging WP4 合成商家由 `ensureWp4SandboxFixture` 寫入同意列；`staging-first-success.mjs` 在註冊後走 `BETA_AGREEMENT` 步驟。
 

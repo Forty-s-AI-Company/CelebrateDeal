@@ -13,8 +13,8 @@ import {
 import { BETA_AGREEMENT_VERSION, betaAgreement } from "@/lib/beta-agreement-content";
 
 describe("封測合作協議 content", () => {
-  it("has a database-safe version and the owner's 2026-11-20 and 2026-11-24 decisions", () => {
-    expect(BETA_AGREEMENT_VERSION).toBe("beta-2026.11.24");
+  it("has a database-safe version and the owner's 2026-11-20, 2026-11-24 and 2026-12-09 decisions", () => {
+    expect(BETA_AGREEMENT_VERSION).toBe("beta-2026.12.09");
     // UserPolicyConsent_version_check
     expect(BETA_AGREEMENT_VERSION).toMatch(/^[0-9A-Za-z._-]{1,32}$/u);
     // Written into the module, not read from publicSupportContact (review m-1).
@@ -25,14 +25,21 @@ describe("封測合作協議 content", () => {
     expect(item(11, 3)).toBe("本協議以乙方在本平台勾選同意的方式簽署，本平台記錄同意的帳號、商家、協議版本與時間。");
     expect(item(11, 1)).toBe("本協議以中華民國法律為準據法。如有爭議，雙方同意以臺灣臺中地方法院為第一審管轄法院。");
     expect(betaAgreement.sections.map((section) => section.number)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // 2026-12-09: clause 5 follows the product. The viewer page carries no
+    // script notice since owner decision D-47 (2026-11-26); the merchant's
+    // duties and indemnity stay.
+    expect(item(5, 1)).toBe("本平台的直播與回放可以顯示乙方預先設定的互動腳本，例如預設留言、購買提示、倒數。本平台不會在觀眾頁另外標示哪些互動是腳本；是否以及如何向觀眾說明，由乙方自行決定。");
+    expect(item(5, 2)).toBe("乙方不得把腳本內容設定為冒充真實消費者的評價、虛構銷量、虛構限量或其他可能構成不實廣告、違反公平交易法的內容。");
+    expect(item(5, 3)).toBe("腳本內容由乙方設定並自負法律責任。因乙方違反本條，使甲方受第三人請求或受主管機關處分時，乙方應負責處理，並賠償甲方因此受到的損害。");
+    expect(JSON.stringify(betaAgreement)).not.toContain("部分互動為商家預先設定的腳本");
   });
 
   it("binds the full text to its version: changing a word without a new version fails here", () => {
     // When the text changes on purpose: give it a new BETA_AGREEMENT_VERSION (every
     // merchant accepts again) and record the new pair below in the same commit.
     expect({ version: BETA_AGREEMENT_VERSION, sha256: betaAgreementTextSha256() }).toEqual({
-      version: "beta-2026.11.24",
-      sha256: "4825bbfef0f10a82775afb013035d2c6ad23b8ffca64234df32fb75f1bad4911",
+      version: "beta-2026.12.09",
+      sha256: "38afa86e41a9e4378f9df026153b82b2e9755cf13071a94eee65022eb4dd89fa",
     });
   });
 

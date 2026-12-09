@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   switchVendor: vi.fn(),
   capture: vi.fn(),
   security: vi.fn(async () => undefined),
+  scheduleCopy: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ redirect: (path: string): never => { throw new Error(`redirect:${path}`); } }));
@@ -23,6 +24,7 @@ vi.mock("@/lib/session-vendor-switch", async (importOriginal) => ({
   switchSessionVendor: mocks.switchVendor,
 }));
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.capture }));
+vi.mock("@/lib/policy-consent-copy", () => ({ scheduleBetaAgreementCopy: mocks.scheduleCopy }));
 
 import { acceptBetaAgreementAction, switchFromBetaAgreementGateAction } from "./beta-agreement-actions";
 
@@ -77,6 +79,21 @@ describe("acceptBetaAgreementAction", () => {
     expect(mocks.security).toHaveBeenCalledOnce();
     expect(mocks.record).toHaveBeenCalledWith({ synthetic: true }, { userId: "user-1", vendorId: "vendor-1", vendorName: "合成商家" });
     await expect(outcome(form({ next: "https://evil.example" }))).resolves.toBe("redirect:/dashboard");
+  });
+
+  it("A10-07: schedules the copy for the session's account, vendor and the server's version", async () => {
+    await expect(outcome(form({ agreementVersion: BETA_AGREEMENT_VERSION, vendorId: "vendor-1", userId: "user-2" } as Record<string, string>))).resolves.toBe("redirect:/dashboard");
+    expect(mocks.scheduleCopy).toHaveBeenCalledTimes(1);
+    expect(mocks.scheduleCopy).toHaveBeenCalledWith({ userId: "user-1", vendorId: "vendor-1", agreementVersion: BETA_AGREEMENT_VERSION });
+  });
+
+  it("A10-07: schedules no copy when nothing was accepted", async () => {
+    mocks.record.mockResolvedValue("not_owner");
+    await expect(outcome(form())).resolves.toBe("redirect:/beta-agreement?error=owner_required");
+    mocks.record.mockRejectedValue(new Error("synthetic database failure"));
+    await expect(outcome(form())).resolves.toBe("redirect:/beta-agreement?error=temporarily_unavailable");
+    await expect(outcome(form({ acceptBetaAgreement: undefined }))).resolves.toBe("redirect:/beta-agreement?error=consent_required");
+    expect(mocks.scheduleCopy).not.toHaveBeenCalled();
   });
 
   it("is idempotent for the caller: an earlier acceptance also continues", async () => {
