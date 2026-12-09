@@ -2015,7 +2015,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     const pendingKind = await pendingState();
     if (pendingKind === "button") {
       await expect(page.locator('button[aria-busy="true"]:disabled')).toContainText("建立中…");
-      await expect(page.getByRole("status").filter({ hasText: "正在同步平台推薦 ledger 並建立 payout batch" })).toContainText("正在同步平台推薦 ledger 並建立 payout batch");
+      await expect(page.getByRole("status").filter({ hasText: "正在同步平台推薦帳目並建立 payout batch" })).toContainText("正在同步平台推薦帳目並建立 payout batch");
     } else {
       await expect(page.getByRole("heading", { name: "正在載入財務作業資料", exact: true })).toBeVisible();
       await expect(page.locator('section[aria-busy="true"]')).toContainText("完成前不會送出任何財務操作");
