@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("next/headers", () => ({
@@ -28,12 +28,19 @@ import {
  * snapshots in the list, binds the detail lookup to the same scope, and
  * writes its own audit entries. Synthetic data only.
  */
-const runId = randomUUID().slice(0, 8);
+// Letters only: the run id is embedded in actor ids the page must store "as typed",
+// and a hex id made of digits (e.g. "08254747") looks like a phone number to the
+// masker, while "912" or "345" inside it would trip the phone-leak checks below.
+const runId = Array.from(randomBytes(8), (byte) => String.fromCharCode(97 + (byte % 26))).join("");
 const vendorIds: string[] = [];
 const actorTag = `d5-actor-${runId}`;
 // 2026-12-06 09:00 Taipei.
 const NOW = new Date("2026-12-06T01:00:00.000Z");
 const BASE = new Date("2026-12-05T04:00:00.000Z");
+
+function withoutGeneratedIds(text: string, ids: string[]) {
+  return ids.reduce((acc, id) => acc.split(id).join("<id>"), text);
+}
 
 async function createVendor(label: string) {
   const vendor = await getDb().vendor.create({
@@ -239,7 +246,9 @@ describe("actor filters in unusual phone spellings (A9-04, PostgreSQL)", () => {
     const written = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
     expect(written).toHaveLength(1);
     expect(written[0]?.after).toMatchObject({ actorFilterKind: "masked", actorFilterLength: phone.length });
-    const stored = JSON.stringify(written);
+    // Generated cuids (row id, vendor id) are random base36 and can contain "912" or
+    // "345" by chance; strip those ids so only what the page itself stored is checked.
+    const stored = withoutGeneratedIds(JSON.stringify(written), [vendorA.id, ...written.map((row) => row.id)]);
     expect(stored).not.toContain(phone);
     expect(stored).not.toContain("345");
     expect(stored).not.toContain("912");
