@@ -39,7 +39,7 @@ export default async function AdminBillingPayoutsPage({
       <PageHeader
         title="平台批次出款"
         description="覆核銀行批次轉帳檔、記錄出款成功或失敗，並保留重送狀態。"
-        action={<div className="flex flex-wrap gap-4"><Link href="/admin/billing/settlements" className="text-sm font-semibold text-primary hover:underline">回月結管理</Link><Link href="/admin/billing/course-payouts" className="text-sm font-semibold text-primary hover:underline">課程 F/G payable</Link><Link href="/admin/billing/platform-referral-payouts" className="text-sm font-semibold text-primary hover:underline">Platform referral payable</Link></div>}
+        action={<div className="flex flex-wrap gap-4"><Link href="/admin/billing/settlements" className="text-sm font-semibold text-primary hover:underline">回月結管理</Link><Link href="/admin/billing/course-payouts" className="text-sm font-semibold text-primary hover:underline">課程分潤應付</Link><Link href="/admin/billing/platform-referral-payouts" className="text-sm font-semibold text-primary hover:underline">Platform referral payable</Link></div>}
       />
       {error ? (
         <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">

@@ -19,6 +19,8 @@ import { LoginEmailChangeSection } from "./login-email-change-section";
 export const dynamic = "force-dynamic";
 
 const USER_ID = /^[A-Za-z0-9_-]{1,64}$/u;
+/** Minutes left before a support login email change may be approved (1–999). */
+const WAIT_MINUTES = /^[1-9][0-9]{0,2}$/u;
 const INPUT = "h-10 w-full rounded-md border border-border bg-white px-3 text-sm";
 
 const MFA_ERRORS: Record<string, string> = {
@@ -53,6 +55,7 @@ type SearchParams = {
   emailRequested?: string;
   emailCancelled?: string;
   vendorNotSynced?: string;
+  emailWait?: string;
 };
 
 /**
@@ -205,6 +208,7 @@ export default async function AdminAccountHoldsPage({ searchParams }: { searchPa
           vendorNotSynced: Boolean(params.vendorNotSynced),
           cancelled: Boolean(params.emailCancelled),
           error: typeof params.emailError === "string" ? params.emailError : null,
+          waitMinutes: typeof params.emailWait === "string" && WAIT_MINUTES.test(params.emailWait) ? Number(params.emailWait) : null,
         }}
       />
     </>

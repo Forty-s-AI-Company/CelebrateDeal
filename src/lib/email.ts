@@ -359,18 +359,22 @@ export async function sendAccountMfaRemovedBySupportNoticeEmail({
  * A9-02: notice to the CURRENT login email when platform support stores a
  * request to change it (a second admin must still approve it). Names the new
  * address only masked and carries no link: an owner who still receives mail
- * here and did not ask contacts support before the approval.
+ * here and did not ask contacts support before the approval, which comes no
+ * earlier than `minWaitMinutes` after the request.
  */
 export async function sendAccountLoginEmailSupportChangeRequestedNoticeEmail({
   to,
   maskedNewEmail,
+  minWaitMinutes,
   idempotencyKey,
 }: {
   to: string;
   maskedNewEmail: string;
+  /** The shortest time before a second admin may approve it (A10-01). */
+  minWaitMinutes: number;
   idempotencyKey?: string;
 }) {
-  const notice = `客服收到把你的 CelebrateDeal 登入 Email 更換為 ${maskedNewEmail} 的申請，經另一位管理員核准後才會生效；若不是你申請的，請立即聯絡客服。`;
+  const notice = `客服收到把你的 CelebrateDeal 登入 Email 更換為 ${maskedNewEmail} 的申請，經另一位管理員核准後才會生效，最快 ${minWaitMinutes} 分鐘後生效。若不是你本人申請的，請在這之前立即聯絡 CelebrateDeal 客服。`;
   return sendTransactionalEmail({
     to,
     subject: "CelebrateDeal｜客服收到更換你登入 Email 的申請",

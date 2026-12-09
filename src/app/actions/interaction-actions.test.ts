@@ -173,7 +173,7 @@ describe("Live Studio advanced interaction actions", () => {
       { metadata: { formSubmissionId: "submission-eligible" } },
     ]);
     const findPreviousRuns = vi.fn().mockResolvedValueOnce([{ winnerResponseId: "old-winner-response" }]);
-    const findPreviousResponses = vi.fn().mockResolvedValueOnce([{ participantHash: "hash-previous" }]);
+    const findPreviousResponses = vi.fn().mockResolvedValueOnce([{ participantHash: "hash-previous" }]).mockResolvedValueOnce([]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
@@ -186,6 +186,113 @@ describe("Live Studio advanced interaction actions", () => {
     expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ winnerResponseId: "eligible-response" }),
     }));
+  });
+
+  it("excludes a registered previous winner who re-entered with a new admission token (A10-03)", async () => {
+    mocks.findRun.mockResolvedValueOnce({
+      id: "run-2",
+      liveId: "live-1",
+      configuration: { kind: "lucky_draw", eligibility: "slogan", excludePreviousWinners: true },
+      responses: [
+        // Same registration as the earlier winner, new token after clearing cookies.
+        { id: "rejoined-winner", participantHash: "hash-new-token", formSubmissionId: "submission-winner" },
+        // Anonymous entries: a null registration never matches a winner's null registration.
+        { id: "anonymous-entry", participantHash: "hash-anonymous", formSubmissionId: null },
+      ],
+    });
+    const findPreviousRuns = vi.fn().mockResolvedValueOnce([{ winnerResponseId: "old-winner-response" }]);
+    const findPreviousResponses = vi.fn().mockResolvedValueOnce([
+      { participantHash: "hash-old-token", formSubmissionId: "submission-winner" },
+      { participantHash: "hash-anonymous-winner", formSubmissionId: null },
+    ]).mockResolvedValueOnce([]);
+    mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
+      liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
+      paymentTransaction: { findMany: mocks.findPayments },
+    }));
+    const form = new FormData();
+    form.set("runId", "run-2");
+
+    await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form)).resolves.toMatchObject({ status: "success" });
+    expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ winnerResponseId: "anonymous-entry" }),
+    }));
+    // Both reads stay inside this vendor and this Live.
+    expect(findPreviousRuns).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ vendorId: "vendor-1", liveId: "live-1", eventType: "lucky_draw" }),
+    }));
+    expect(findPreviousResponses).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-1", liveId: "live-1", id: { in: ["old-winner-response"] } },
+    }));
+    // The winners' tokens are also looked up for registrations they entered with (review NIT-2).
+    expect(findPreviousResponses).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        vendorId: "vendor-1",
+        liveId: "live-1",
+        participantHash: { in: ["hash-old-token", "hash-anonymous-winner"] },
+        formSubmissionId: { not: null },
+      },
+    }));
+  });
+
+  it("excludes the registration an anonymous winner later entered with under the same token (review NIT-2)", async () => {
+    mocks.findRun.mockResolvedValueOnce({
+      id: "run-4",
+      liveId: "live-1",
+      configuration: { kind: "lucky_draw", excludePreviousWinners: true },
+      responses: [
+        // A new token (the old one lapsed) but the registration linked to the winning token.
+        { id: "linked-registration", participantHash: "hash-third-token", formSubmissionId: "submission-linked" },
+        { id: "other-viewer", participantHash: "hash-other", formSubmissionId: "submission-other" },
+      ],
+    });
+    mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValueOnce([{ winnerResponseId: "anonymous-win" }]), updateMany: mocks.updateRun },
+      liveInteractionResponse: {
+        findFirst: mocks.findResponses,
+        findMany: vi.fn()
+          .mockResolvedValueOnce([{ participantHash: "hash-anonymous-winner", formSubmissionId: null }])
+          .mockResolvedValueOnce([{ participantHash: "hash-anonymous-winner", formSubmissionId: "submission-linked" }]),
+        updateMany: mocks.updateResponse,
+      },
+      paymentTransaction: { findMany: mocks.findPayments },
+    }));
+    const form = new FormData();
+    form.set("runId", "run-4");
+
+    await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form)).resolves.toMatchObject({ status: "success" });
+    expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ winnerResponseId: "other-viewer" }),
+    }));
+  });
+
+  it("reports no eligible entry when every entry is a previous winner by token or registration", async () => {
+    mocks.findRun.mockResolvedValueOnce({
+      id: "run-3",
+      liveId: "live-1",
+      configuration: { kind: "lucky_draw", excludePreviousWinners: true },
+      responses: [
+        { id: "same-token", participantHash: "hash-winner", formSubmissionId: null },
+        { id: "same-registration", participantHash: "hash-other", formSubmissionId: "submission-winner" },
+      ],
+    });
+    mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValueOnce([{ winnerResponseId: "w1" }, { winnerResponseId: "w2" }]), updateMany: mocks.updateRun },
+      liveInteractionResponse: {
+        findFirst: mocks.findResponses,
+        findMany: vi.fn().mockResolvedValueOnce([
+          { participantHash: "hash-winner", formSubmissionId: null },
+          { participantHash: "hash-elsewhere", formSubmissionId: "submission-winner" },
+        ]).mockResolvedValueOnce([]),
+        updateMany: mocks.updateResponse,
+      },
+      paymentTransaction: { findMany: mocks.findPayments },
+    }));
+    const form = new FormData();
+    form.set("runId", "run-3");
+
+    await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form)).resolves.toMatchObject({ status: "error" });
+    expect(mocks.updateRun).not.toHaveBeenCalled();
   });
 
   it("starts a flash sale interaction for a live product", async () => {

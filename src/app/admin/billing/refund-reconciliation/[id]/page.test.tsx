@@ -219,7 +219,7 @@ describe("/admin/billing/refund-reconciliation/[id] route", () => {
     }));
 
     expect(html).toContain("退款終態對帳不可用");
-    expect(html).toContain("尚未支援的付款 provider");
+    expect(html).toContain("尚未支援的付款服務");
     expect(html).not.toContain("執行 Sandbox 終態對帳");
     expect(mocks.getPaymentProvider).not.toHaveBeenCalled();
   });

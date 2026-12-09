@@ -184,9 +184,11 @@ describe("/mfa/setup Email 驗證碼步驟（A9-b ②，SEC-01）", () => {
     ["mfa_email_expired", "請重新寄一組"],
     ["mfa_email_rate_limited", "請 15 分鐘後再試"],
     ["mfa_email_locked", "重設密碼"],
-    ["mfa_email_locked", "24 小時"],
+    // A10-02: the 24-hour layer is a sliding window, not "today".
+    ["mfa_email_locked", "24 小時內錯誤太多次會暫停 24 小時"],
     ["mfa_email_code_near_lock", "暫停 Email 驗證 1 小時"],
     ["mfa_email_code_near_daily_lock", "暫停 Email 驗證 24 小時"],
+    ["mfa_email_code_near_daily_lock", "最近 24 小時內已錯很多次"],
     ["mfa_email_failed", "寄送失敗"],
   ])("錯誤碼 %s 對應白話文案", async (error, text) => {
     mocks.emailState = { status: "required", maskedEmail: "o***@example.com" };

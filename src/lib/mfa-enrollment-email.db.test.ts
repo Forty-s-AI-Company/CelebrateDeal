@@ -37,6 +37,11 @@ vi.mock("next/server", async (importOriginal) => ({
 }));
 
 import { requestAccountEmailChangeAction } from "@/app/actions/account-email-change-actions";
+import {
+  ACCOUNT_EMAIL_CODE_DAILY_FAILURE_LIMIT,
+  ACCOUNT_EMAIL_CODE_FAILURE_WINDOW_MS,
+  countAccountEmailCodeFailures,
+} from "@/lib/account-email-code-failures";
 import { ACCOUNT_LOCKS, ACCOUNT_RATE_LIMITS, accountRateLimitKeyHash } from "@/lib/account-rate-limit";
 import { processAccountEmailChangeRequest } from "@/lib/account-email-change";
 import { ACCOUNT_SECURITY_HOLD_STATUS, releaseAccountSecurityHold } from "@/lib/account-security-hold";
@@ -90,7 +95,7 @@ afterEach(async () => {
   await Promise.allSettled(deferred.tasks.splice(0));
   const ids = userIds.splice(0);
   // Keys hash (user, session) or the user, so clear these scopes outright; DB test files run one at a time.
-  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient", "account_email_code_failures", "account_email_code_lock", "account_email_code_failures_daily", "account_email_code_daily_lock"] } } });
+  await db.accountRateLimitBucket.deleteMany({ where: { scope: { in: ["mfa_enrollment_email_code", "account_email_change_request", "account_email_change_pair", "account_email_change_recipient", "account_email_code_failures", "account_email_code_lock", "account_email_code_daily_lock"] } } });
   await db.auditLog.deleteMany({ where: { OR: [{ vendorId: { in: vendorIds } }, { actorId: { in: ids } }, { targetId: { in: ids } }] } });
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   await db.user.deleteMany({ where: { id: { in: ids } } });
@@ -302,7 +307,6 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
   const LOCK_SECONDS = ACCOUNT_LOCKS.account_email_code_lock.durationMs / 1_000;
   const failureKey = (userId: string) => accountRateLimitKeyHash("account_email_code_failures", userId);
   const lockKey = (userId: string) => accountRateLimitKeyHash("account_email_code_lock", userId);
-  const dailyKey = (userId: string) => accountRateLimitKeyHash("account_email_code_failures_daily", userId);
   const dailyLockKey = (userId: string) => accountRateLimitKeyHash("account_email_code_daily_lock", userId);
   const bucket = (keyHash: string) => db.accountRateLimitBucket.findUnique({ where: { keyHash } });
   // Recheck NIT-D: the code compares bucket starts with the database clock,
@@ -311,6 +315,14 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     UPDATE "AccountRateLimitBucket"
        SET "windowStartedAt" = (now() AT TIME ZONE 'UTC') - (${ms}::double precision * interval '1 millisecond')
      WHERE "keyHash" = ${keyHash}`;
+  // A10-02: wrong codes within the sliding 24 hours, and all rows kept for the account.
+  const dailyCount = (userId: string) => countAccountEmailCodeFailures(db, userId);
+  const failureRows = (userId: string) => db.accountEmailCodeFailure.count({ where: { userId } });
+  /** `count` wrong codes recorded `agoMs` before now, on the database clock. */
+  const addPastFailures = (userId: string, count: number, agoMs: number) => db.$executeRaw`
+    INSERT INTO "AccountEmailCodeFailure" ("id", "userId", "failedAt")
+    SELECT gen_random_uuid()::text, ${userId}, (now() AT TIME ZONE 'UTC') - (${agoMs}::double precision * interval '1 millisecond')
+      FROM generate_series(1, ${count})`;
 
   function wrongFor(code: string) {
     return code === "000000" ? "111111" : "000000";
@@ -353,7 +365,7 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     expect(await bucket(dailyLockKey(user.id))).toBeNull();
     // The 15-minute count starts again after the lock; the 24-hour count keeps running.
     expect(await bucket(failureKey(user.id))).toBeNull();
-    expect((await bucket(dailyKey(user.id)))?.count).toBe(10);
+    expect(await dailyCount(user.id)).toBe(10);
     // Every open, unexpired code of the account is closed.
     expect(await db.userMfaEnrollmentEmailChallenge.count({ where: { userId: user.id, verifiedAt: null, revokedAt: null, expiresAt: { gt: new Date() } } })).toBe(0);
     expect((await db.userMfaEnrollmentEmailChallenge.findUniqueOrThrow({ where: { id: expired.id } })).revokedAt).toBeNull();
@@ -422,7 +434,8 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     expect((await bucket(failureKey(user.id)))?.count).toBe(9);
     await expect(verifyAccountEmailCode(second.auth, MFA_ENROLLMENT_EMAIL_PURPOSE, second.code)).resolves.toEqual({ status: "verified" });
     expect(await bucket(failureKey(user.id))).toBeNull();
-    expect(await bucket(dailyKey(user.id))).toBeNull();
+    expect(await dailyCount(user.id)).toBe(0);
+    expect(await failureRows(user.id)).toBe(0);
 
     // Nine more wrong codes stay below the limit; the tenth since the right one locks.
     await signIn(user.id, vendor.id);
@@ -467,11 +480,12 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     await db.accountRateLimitBucket.create({
       data: { keyHash: dailyLockKey(user.id), scope: "account_email_code_daily_lock", windowStartedAt: new Date(), count: 1, updatedAt: new Date() },
     });
-    expect((await bucket(dailyKey(user.id)))?.count).toBe(10);
+    expect(await dailyCount(user.id)).toBe(10);
 
     const reset = await createPasswordResetToken({ email: user.email });
     await expect(consumePasswordResetToken(reset!.token, "Synthetic-Reset-Passphrase-2026")).resolves.toMatchObject({ ok: true });
-    for (const key of [lockKey, failureKey, dailyKey, dailyLockKey]) expect(await bucket(key(user.id))).toBeNull();
+    for (const key of [lockKey, failureKey, dailyLockKey]) expect(await bucket(key(user.id))).toBeNull();
+    expect(await dailyCount(user.id)).toBe(0);
 
     await signIn(user.id, vendor.id);
     const code = await requestCode(user.email);
@@ -480,7 +494,8 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
 
   it("review MINOR-1: pacing below the 15-minute limit still locks for 24 hours at the twentieth wrong code of the day", async () => {
     const { user, vendor } = await ownerOnlyPassword("lock-daily");
-    expect(ACCOUNT_RATE_LIMITS.account_email_code_failures_daily).toEqual({ limit: 20, windowMs: 24 * 60 * 60_000 });
+    expect(ACCOUNT_EMAIL_CODE_DAILY_FAILURE_LIMIT).toBe(20);
+    expect(ACCOUNT_EMAIL_CODE_FAILURE_WINDOW_MS).toBe(24 * 60 * 60_000);
     const dailyLockSeconds = ACCOUNT_LOCKS.account_email_code_daily_lock.durationMs / 1_000;
     expect(dailyLockSeconds).toBe(24 * 60 * 60);
     // The guesser waits out each 15-minute window (simulated) before reaching ten.
@@ -495,13 +510,15 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     const last = await sendAndMiss(user.email, 3);
     results.push(...last.results);
     expect(results.map((result) => result.status)).toEqual(Array.from({ length: 19 }, () => "invalid"));
-    expect((await bucket(dailyKey(user.id)))?.count).toBe(19);
+    expect(await dailyCount(user.id)).toBe(19);
     expect(results.at(-1)).toEqual({ status: "invalid", attemptsLeft: 2, accountAttemptsLeft: 1, nextLockSeconds: 86_400 });
 
     await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: wrongFor(last.code) }))).resolves.toMatchObject({ query: "error=mfa_email_locked" });
     expect(await bucket(dailyLockKey(user.id))).not.toBeNull();
     expect(await bucket(lockKey(user.id))).toBeNull();
-    for (const key of [failureKey, dailyKey]) expect(await bucket(key(user.id))).toBeNull();
+    // The lock clears both counts: it starts again from zero once the day is over.
+    expect(await bucket(failureKey(user.id))).toBeNull();
+    expect(await dailyCount(user.id)).toBe(0);
     const audit = await db.auditLog.findFirstOrThrow({ where: { actorId: user.id, action: "mfa_enrollment_email_locked" } });
     expect(audit.after).toMatchObject({ failures: 4, dailyFailures: 20, locks: ["account_email_code_daily_lock"] });
 
@@ -537,13 +554,11 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
   it("recheck NIT-B: when the 24-hour count is the one about to lock, the warning names 24 hours", async () => {
     const { user } = await ownerOnlyPassword("lock-warning-daily");
     // 16 wrong codes earlier today, none in the last 15 minutes.
-    await db.accountRateLimitBucket.create({
-      data: { keyHash: dailyKey(user.id), scope: "account_email_code_failures_daily", windowStartedAt: new Date(), count: 16, updatedAt: new Date() },
-    });
+    expect(await addPastFailures(user.id, 16, 2 * 60 * 60_000)).toBe(16);
     const { code } = await sendAndMiss(user.email, 0);
     // The 17th leaves 3 of the day but 9 of the 15 minutes.
     await expect(confirmMfaEnrollmentEmailCode(form({ emailCode: wrongFor(code) }))).resolves.toMatchObject({ query: "error=mfa_email_code_near_daily_lock" });
-    expect((await bucket(dailyKey(user.id)))?.count).toBe(17);
+    expect(await dailyCount(user.id)).toBe(17);
     expect((await bucket(failureKey(user.id)))?.count).toBe(1);
   });
 
@@ -554,7 +569,7 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, "123456")).resolves.toEqual({ status: "expired" });
     await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, "abc")).resolves.toEqual({ status: "expired" });
     expect(await bucket(failureKey(user.id))).toBeNull();
-    expect(await bucket(dailyKey(user.id))).toBeNull();
+    expect(await failureRows(user.id)).toBe(0);
 
     await requestCode(user.email);
     for (const [index, input] of ["abc", "", "12345", "1234567"].entries()) {
@@ -562,10 +577,95 @@ describe("A8-06: wrong codes lock the account, not just one code or sign-in", ()
     }
     await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, null)).resolves.toEqual({ status: "expired" });
     expect((await bucket(failureKey(user.id)))?.count).toBe(5);
-    expect((await bucket(dailyKey(user.id)))?.count).toBe(5);
+    expect(await dailyCount(user.id)).toBe(5);
     // The code is used up now; further tries find no open code and do not count.
     await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, "abc")).resolves.toEqual({ status: "expired" });
     expect((await bucket(failureKey(user.id)))?.count).toBe(5);
+  });
+
+  describe("A10-02: the 24-hour limit is a sliding window (recheck NIT-A)", () => {
+    const MINUTE = 60_000;
+    const HOUR = 60 * MINUTE;
+    const DAY_SECONDS = ACCOUNT_LOCKS.account_email_code_daily_lock.durationMs / 1_000;
+
+    it("wrong codes from late in an old fixed window still count: the 20th within any 24 hours locks, not the 39th", async () => {
+      const { user, vendor } = await ownerOnlyPassword("sliding-edge");
+      // 19 wrong codes 23 h 45 min to 23 h 30 min ago, paced below the 15-minute
+      // limit. A fixed 24-hour count started at the first of them would end in
+      // 15 minutes and let another 19 through before locking.
+      expect(await addPastFailures(user.id, 10, 23 * HOUR + 45 * MINUTE)).toBe(10);
+      expect(await addPastFailures(user.id, 9, 23 * HOUR + 30 * MINUTE)).toBe(9);
+      expect(await dailyCount(user.id)).toBe(19);
+
+      const { auth, code } = await sendAndMiss(user.email, 0);
+      await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, wrongFor(code))).resolves.toEqual({ status: "locked", retryAfterSeconds: DAY_SECONDS });
+      expect(await bucket(dailyLockKey(user.id))).not.toBeNull();
+      expect(await bucket(lockKey(user.id))).toBeNull();
+      // The lock forgets the counted wrong codes, so the count starts from zero once it ends.
+      expect(await failureRows(user.id)).toBe(0);
+      expect(await bucket(failureKey(user.id))).toBeNull();
+      const audit = await db.auditLog.findFirstOrThrow({ where: { actorId: user.id, action: "mfa_enrollment_email_locked" } });
+      expect(audit.after).toMatchObject({ failures: 1, dailyFailures: 20, locks: ["account_email_code_daily_lock"] });
+
+      // Locked for the day: the right code gets the same answer, and no new code is sent.
+      const row = await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id }, orderBy: { createdAt: "desc" } });
+      await db.userMfaEnrollmentEmailChallenge.update({ where: { id: row.id }, data: { revokedAt: null } });
+      await expect(verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, code)).resolves.toMatchObject({ status: "locked" });
+      await expect(requestMfaEnrollmentEmailCode(form())).resolves.toMatchObject({ query: "error=mfa_email_locked" });
+
+      // Once the day is over, an earlier day's wrong codes do not carry over.
+      expect(await backdateBucket(dailyLockKey(user.id), ACCOUNT_LOCKS.account_email_code_daily_lock.durationMs + 1_000)).toBe(1);
+      await signIn(user.id, vendor.id);
+      const after = await sendAndMiss(user.email, 1);
+      expect(after.results).toEqual([{ status: "invalid", attemptsLeft: 4, accountAttemptsLeft: 9, nextLockSeconds: 3600 }]);
+      expect(await dailyCount(user.id)).toBe(1);
+    });
+
+    it("wrong codes older than 24 hours stop counting; long-past rows are deleted with the account's next wrong code", async () => {
+      const { user } = await ownerOnlyPassword("sliding-expired");
+      const other = await createUser("sliding-expired-other");
+      expect(await addPastFailures(user.id, 19, 24 * HOUR + MINUTE)).toBe(19);
+      expect(await addPastFailures(user.id, 1, 24 * HOUR - 2 * MINUTE)).toBe(1);
+      expect(await addPastFailures(user.id, 3, 26 * HOUR)).toBe(3);
+      expect(await addPastFailures(other.id, 3, 26 * HOUR)).toBe(3);
+      expect(await dailyCount(user.id)).toBe(1);
+
+      // 2 within 24 hours: far from the 24-hour limit, so the 15-minute one is named.
+      const { results } = await sendAndMiss(user.email, 1);
+      expect(results).toEqual([{ status: "invalid", attemptsLeft: 4, accountAttemptsLeft: 9, nextLockSeconds: 3600 }]);
+      expect(await dailyCount(user.id)).toBe(2);
+      // Rows past 25 hours went; those just past 24 hours stay until then. Another account's rows are untouched.
+      expect(await failureRows(user.id)).toBe(19 + 1 + 1);
+      expect(await failureRows(other.id)).toBe(3);
+    });
+
+    it("concurrent wrong codes at the 24-hour limit: one locks, none goes uncounted", async () => {
+      const { user } = await ownerOnlyPassword("sliding-race");
+      expect(await addPastFailures(user.id, 18, 2 * HOUR)).toBe(18);
+      const { auth, code } = await sendAndMiss(user.email, 0);
+      const results = await Promise.all(Array.from({ length: 4 }, () => verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, wrongFor(code))));
+      // The 19th is told the 24-hour lock is next; the 20th sets it; the other two find it set.
+      expect(results.filter((result) => result.status === "invalid")).toEqual([{ status: "invalid", attemptsLeft: 4, accountAttemptsLeft: 1, nextLockSeconds: DAY_SECONDS }]);
+      expect(results.filter((result) => result.status === "locked")).toHaveLength(3);
+      expect(await db.auditLog.count({ where: { actorId: user.id, action: "mfa_enrollment_email_locked" } })).toBe(1);
+      const audit = await db.auditLog.findFirstOrThrow({ where: { actorId: user.id, action: "mfa_enrollment_email_locked" } });
+      expect(audit.after).toMatchObject({ failures: 2, dailyFailures: 20, locks: ["account_email_code_daily_lock"] });
+      expect((await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id } })).attemptCount).toBe(2);
+      expect(await bucket(dailyLockKey(user.id))).not.toBeNull();
+      expect(await failureRows(user.id)).toBe(0);
+    });
+
+    it("concurrent wrong codes below the limits are each counted once", async () => {
+      const { user } = await ownerOnlyPassword("sliding-count-race");
+      const { auth, code } = await sendAndMiss(user.email, 0);
+      const results = await Promise.all(Array.from({ length: 4 }, () => verifyAccountEmailCode(auth, MFA_ENROLLMENT_EMAIL_PURPOSE, wrongFor(code))));
+      expect(results.map((result) => result.status)).toEqual(["invalid", "invalid", "invalid", "invalid"]);
+      const left = results.map((result) => (result as { accountAttemptsLeft: number }).accountAttemptsLeft).sort((a, b) => a - b);
+      expect(left).toEqual([6, 7, 8, 9]);
+      expect(await dailyCount(user.id)).toBe(4);
+      expect((await bucket(failureKey(user.id)))?.count).toBe(4);
+      expect((await db.userMfaEnrollmentEmailChallenge.findFirstOrThrow({ where: { userId: user.id } })).attemptCount).toBe(4);
+    });
   });
 
   it("asking for a code deletes only this account's rows whose day has passed", async () => {

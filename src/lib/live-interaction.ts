@@ -109,6 +109,74 @@ export function pickLuckyDrawWinner<T>(entries: readonly T[], randomIndex = rand
   return entries[randomIndex(entries.length)] ?? null;
 }
 
+type LuckyDrawEntryIdentity = { participantHash: string; formSubmissionId: string | null };
+
+/**
+ * 「排除本場直播先前已中獎者」(A10-03). An entry is excluded when it shares
+ * either identity key with an earlier winner of this Live:
+ * - `participantHash`: SHA-256 of the 256-bit admission token, never the token;
+ * - `formSubmissionId`: a verified registration the winner used. It is only
+ *   ever taken from the signed registration cookie (never from the request
+ *   body): the entry route looks it up before the entry transaction (this
+ *   vendor's form, this Live, VERIFIED), and the composite foreign key
+ *   (liveId, formSubmissionId) keeps the stored entry on the same Live.
+ * A registered winner who clears the admission cookie gets a new token, but
+ * still enters under the same registration, so the second key excludes them.
+ * Entrants without a registration are only known by their admission token,
+ * which lapses 90 seconds after they leave; see docs/domain-workflows.md.
+ */
+export function excludeLuckyDrawWinners<T extends LuckyDrawEntryIdentity>(
+  entries: readonly T[],
+  previousWinners: readonly LuckyDrawEntryIdentity[],
+) {
+  const hashes = new Set(previousWinners.map((winner) => winner.participantHash));
+  const registrations = new Set(previousWinners.flatMap((winner) => winner.formSubmissionId ? [winner.formSubmissionId] : []));
+  return entries.filter((entry) => (
+    !hashes.has(entry.participantHash)
+    && !(entry.formSubmissionId !== null && registrations.has(entry.formSubmissionId))
+  ));
+}
+
+/**
+ * Identities of earlier winners of this exact vendor/Live, read inside the
+ * caller's draw transaction: each winning entry, plus every entry of this
+ * Live sent with a winner's admission token and a registration. So a viewer
+ * who won anonymously and later entered with the same token and a
+ * registration is excluded by that registration too, even after the token
+ * lapses (A10-03 review NIT-2). Every read is bound to vendorId + liveId.
+ */
+export async function previousLuckyDrawWinners(
+  db: Pick<PrismaClient, "liveInteractionRun" | "liveInteractionResponse">,
+  scope: { vendorId: string; liveId: string },
+): Promise<LuckyDrawEntryIdentity[]> {
+  const runs = await db.liveInteractionRun.findMany({
+    where: { vendorId: scope.vendorId, liveId: scope.liveId, eventType: "lucky_draw", winnerResponseId: { not: null } },
+    select: { winnerResponseId: true },
+  });
+  const winnerResponseIds = runs.flatMap((run) => run.winnerResponseId ? [run.winnerResponseId] : []);
+  if (winnerResponseIds.length === 0) return [];
+  const winners = await db.liveInteractionResponse.findMany({
+    where: { vendorId: scope.vendorId, liveId: scope.liveId, id: { in: winnerResponseIds } },
+    select: { participantHash: true, formSubmissionId: true },
+  });
+  if (winners.length === 0) return [];
+  const linked = await db.liveInteractionResponse.findMany({
+    where: {
+      vendorId: scope.vendorId,
+      liveId: scope.liveId,
+      participantHash: { in: [...new Set(winners.map((winner) => winner.participantHash))] },
+      formSubmissionId: { not: null },
+    },
+    distinct: ["participantHash", "formSubmissionId"],
+    select: { participantHash: true, formSubmissionId: true },
+  });
+  const identities = new Map<string, LuckyDrawEntryIdentity>();
+  for (const identity of [...winners, ...linked]) {
+    identities.set(JSON.stringify([identity.participantHash, identity.formSubmissionId]), identity);
+  }
+  return [...identities.values()];
+}
+
 export function pollPercentages(options: Array<{ id: string; label: string }>, values: readonly string[]) {
   const counts = new Map<string, number>();
   for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);

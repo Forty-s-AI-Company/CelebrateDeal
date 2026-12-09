@@ -13,7 +13,7 @@ import { formatDateTime } from "@/lib/format";
 const inputClassName = "h-10 rounded-md border border-border-control bg-white px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-blue-100";
 
 const feedbackMessages: Record<string, string> = {
-  imported: "已匯入經過遮罩處理的 provider 使用量證據，請覆核對帳結果。",
+  imported: "已匯入經過遮罩處理的影片服務使用量證據，請覆核對帳結果。",
   duplicate: "相同摘要的證據已存在，未重複建立對帳紀錄。",
   resolved: "已記錄對帳決策；不會自動扣款或變更已鎖定帳務，未鎖定月結會依決策選用用量基準。",
 };
@@ -43,7 +43,7 @@ function alertTone(severity: string) {
 function alertTypeLabel(type: string) {
   if (type === "QUOTA_WARNING") return "用量配額警示";
   if (type === "QUOTA_EXHAUSTED") return "用量配額已用盡";
-  return "Provider 對帳差異";
+  return "影片服務對帳差異";
 }
 
 function currentMonthKey() {
@@ -109,8 +109,8 @@ export default async function AdminStreamReconciliationPage({
   return (
     <>
       <PageHeader
-        title="Stream 使用量對帳"
-        description="匯入已去識別化的 provider 使用量證據，與平台內部帳本比對並保留人工決策。"
+        title="影片服務使用量對帳"
+        description="匯入已去識別化的影片服務使用量證據，與平台內部帳本比對並保留人工決策。"
       />
 
       {feedback ? <p className="mb-6 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800" role="status">{feedback}</p> : null}
@@ -120,8 +120,8 @@ export default async function AdminStreamReconciliationPage({
         <div className="flex items-start gap-3">
           <FileCheck2 className="mt-0.5 text-primary" size={20} aria-hidden="true" />
           <div>
-            <h2 className="text-lg font-semibold text-slate-950">匯入 sanitized provider evidence</h2>
-            <p className="mt-1 text-sm text-slate-600">請勿貼上 raw provider payload、帳號 ID、API key、secret 或其他憑證；只匯入彙總分鐘數與報表摘要。</p>
+            <h2 className="text-lg font-semibold text-slate-950">匯入已去識別化的影片服務使用量證據</h2>
+            <p className="mt-1 text-sm text-slate-600">請勿貼上影片服務的原始資料、帳號 ID、API key、secret 或其他憑證；只匯入彙總分鐘數與報表摘要。</p>
           </div>
         </div>
         <form action={importStreamUsageReconciliationAction} className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -134,7 +134,7 @@ export default async function AdminStreamReconciliationPage({
             </select>
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-            Provider
+            影片服務
             <input name="provider" value="CLOUDFLARE" readOnly aria-readonly="true" className={`${inputClassName} bg-slate-50`} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
@@ -142,7 +142,7 @@ export default async function AdminStreamReconciliationPage({
             <input name="monthKey" type="month" required defaultValue={currentMonthKey()} className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-            Provider delivered minutes
+            影片服務送達分鐘數
             <input name="providerWatchMinutes" type="number" required min="0" step="1" inputMode="numeric" className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
@@ -173,15 +173,15 @@ export default async function AdminStreamReconciliationPage({
       <Card className="mb-6 overflow-hidden p-0">
         <div className="border-b border-border px-5 py-4">
           <h2 className="text-lg font-semibold text-slate-950">最新 reconciliation</h2>
-          <p className="mt-1 text-sm text-slate-600">匯入本身不會自動扣款；人工決策可影響未鎖定月結採用的 Stream 用量基準，但不能變更已鎖定帳務。</p>
+          <p className="mt-1 text-sm text-slate-600">匯入本身不會自動扣款；人工決策可影響未鎖定月結採用的影片服務用量基準，但不能變更已鎖定帳務。</p>
         </div>
         {reconciliations.length === 0 ? (
-          <div className="p-5"><EmptyState title="尚無對帳紀錄" description="尚未匯入任何已去識別化的 provider 使用量證據。" /></div>
+          <div className="p-5"><EmptyState title="尚無對帳紀錄" description="尚未匯入任何已去識別化的影片服務使用量證據。" /></div>
         ) : (
-          <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Stream 使用量對帳表格，可水平捲動">
+          <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="影片服務使用量對帳表格，可水平捲動">
             <table className="w-full min-w-[1120px] text-sm">
               <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                <tr><th className="px-5 py-3">商家／月份</th><th className="px-5 py-3">Provider</th><th className="px-5 py-3">分鐘（provider／internal／差異）</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">Digest</th><th className="px-5 py-3">Captured／imported</th><th className="px-5 py-3">人工決策</th></tr>
+                <tr><th className="px-5 py-3">商家／月份</th><th className="px-5 py-3">影片服務</th><th className="px-5 py-3">分鐘（影片服務／系統帳目／差異）</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">Digest</th><th className="px-5 py-3">Captured／imported</th><th className="px-5 py-3">人工決策</th></tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {reconciliations.map((item) => (
@@ -190,7 +190,7 @@ export default async function AdminStreamReconciliationPage({
                     <td className="px-5 py-4">{item.provider}</td>
                     <td className="px-5 py-4 tabular-nums">{item.providerWatchMinutes}／{item.internalWatchMinutes}／{item.differenceMinutes}</td>
                     <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{item.status}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{item.resolution}</span> : null}</td>
-                    <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 digest 前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "admin attested（非 provider 簽章）" : item.evidenceKind}</span></td>
+                    <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 digest 前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "管理員核對（非影片服務簽章）" : item.evidenceKind}</span></td>
                     <td className="px-5 py-4 text-xs text-slate-600">{formatDateTime(item.capturedAt)}<span className="mt-1 block">匯入 {formatDateTime(item.createdAt)}</span></td>
                     <td className="px-5 py-4">
                       {item.status === "MISMATCH" ? (
@@ -199,11 +199,11 @@ export default async function AdminStreamReconciliationPage({
                           <input type="hidden" name="id" value={item.id} />
                           <label className="sr-only" htmlFor={`resolution-${item.id}`}>處理決策</label>
                           <select id={`resolution-${item.id}`} name="resolution" required defaultValue="" className={inputClassName}>
-                            <option value="" disabled>選擇決策</option><option value="ACCEPT_INTERNAL">ACCEPT_INTERNAL</option><option value="ACCEPT_PROVIDER">ACCEPT_PROVIDER</option><option value="ESCALATED">ESCALATED</option>
+                            <option value="" disabled>選擇決策</option><option value="ACCEPT_INTERNAL">ACCEPT_INTERNAL</option><option value="ACCEPT_PROVIDER">採用影片服務數據</option><option value="ESCALATED">ESCALATED</option>
                           </select>
                           <label className="sr-only" htmlFor={`note-${item.id}`}>決策備註</label>
                           <textarea id={`note-${item.id}`} name="note" required minLength={10} maxLength={500} rows={3} placeholder="10–500 字人工覆核備註" className="rounded-md border border-border px-3 py-2 text-sm" />
-                          <FormSubmitButton confirmMessage="這項決策可能影響未鎖定月結的 Stream 用量基準。確認已核對摘要雜湊與分鐘數？" pendingChildren="記錄中…" pendingMessage="正在記錄人工決策，請勿重複送出。" className="inline-flex h-9 items-center justify-center rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">記錄決策</FormSubmitButton>
+                          <FormSubmitButton confirmMessage="這項決策可能影響未鎖定月結的影片服務用量基準。確認已核對摘要雜湊與分鐘數？" pendingChildren="記錄中…" pendingMessage="正在記錄人工決策，請勿重複送出。" className="inline-flex h-9 items-center justify-center rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">記錄決策</FormSubmitButton>
                         </form>
                       ) : <span className="text-xs text-slate-500">不需要處理</span>}
                     </td>
@@ -218,10 +218,10 @@ export default async function AdminStreamReconciliationPage({
       <Card>
         <div className="flex items-start gap-3">
           <ShieldAlert className="mt-0.5 text-orange-600" size={20} aria-hidden="true" />
-          <div><h2 className="text-lg font-semibold text-slate-950">OPEN StreamOperationsAlert</h2><p className="mt-1 text-sm text-slate-600">僅列出配額與 provider 差異的待處理警示。</p></div>
+          <div><h2 className="text-lg font-semibold text-slate-950">OPEN StreamOperationsAlert</h2><p className="mt-1 text-sm text-slate-600">僅列出配額與影片服務差異的待處理警示。</p></div>
         </div>
         {openAlerts.length === 0 ? <p className="mt-4 rounded-md bg-slate-50 px-3 py-3 text-sm text-slate-600">目前沒有開放中的配額或差異警示。</p> : (
-          <ul className="mt-4 grid gap-3" aria-label="開放中的 Stream 操作警示">
+          <ul className="mt-4 grid gap-3" aria-label="開放中的影片服務操作警示">
             {openAlerts.map((alert) => <li key={alert.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"><div><p className="font-semibold text-slate-950">{alert.vendor.name} · {alertTypeLabel(alert.type)}</p><p className="mt-1 text-sm text-slate-700">{alert.message}</p><p className="mt-1 text-xs text-slate-500">{alert.monthKey} · {alert.provider ?? "內部使用量"} · 建立 {formatDateTime(alert.createdAt)}</p></div><Badge tone={alertTone(alert.severity)}>{alert.severity}</Badge></li>)}
           </ul>
         )}

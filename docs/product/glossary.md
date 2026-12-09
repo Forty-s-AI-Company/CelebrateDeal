@@ -33,7 +33,7 @@
 
 ## 例外
 
-- 平台營運人員專用的 `src/app/admin/**`、封測期間隱藏的 `src/app/(app)/billing/**`，暫列於測試的 EXEMPTIONS（含理由），開放給講師前要一併改寫（聯盟 `affiliates` 已改寫並移除例外）。
+- `src/app/admin/**` 與 `src/app/(app)/billing/**` 已改寫並移除整區豁免，與其他畫面一樣受測試掃描（聯盟 `affiliates` 先前也已改寫）。
 - 以下 `.ts` 的文字是系統內部或維運人員看的（錯誤訊息、環境檢查、對帳、金流 webhook），不在白名單：`env.ts`、`payment-webhook*.ts`、`*-commission*.ts`、`*-payout*.ts`、`cloudflare-*.ts`、`usage-estimation.ts`。新增會顯示給講師或買家的 `.ts` 時請加入白名單。
 - LINE 官方帳號設定頁需對照 LINE Developers Console 的英文欄位名稱，保留 Webhook／Provider／Token 並附說明。
 - 單行例外可在該行或上一行加註解 `glossary-allow: 理由`。

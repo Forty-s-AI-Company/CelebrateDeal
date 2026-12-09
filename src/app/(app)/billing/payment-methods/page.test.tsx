@@ -85,8 +85,8 @@ describe("/billing/payment-methods route", () => {
       searchParams: Promise.resolve({ error: "provider_setup_unsupported" }),
     }));
 
-    expect(html).toContain("目前 provider 尚未提供安全的付款方式設定流程");
-    expect(html).toContain("不會要求 CelebrateDeal 儲存卡號或手動 token");
+    expect(html).toContain("目前付款服務尚未提供安全的付款方式設定流程");
+    expect(html).toContain("不會要求 CelebrateDeal 儲存卡號或手動輸入登入憑證");
   });
 
   it("does not present clickable setup actions when the provider has no setup adapter", async () => {
@@ -97,7 +97,7 @@ describe("/billing/payment-methods route", () => {
     expect(html).not.toContain("開始商店驗證");
     expect(html).not.toContain("開始成員驗證");
     expect(html).toContain("目前沒有可用的安全設定流程");
-    expect(html).toContain("等待 provider 提供安全設定流程");
+    expect(html).toContain("等待付款服務提供安全設定流程");
   });
 
   it("queries references and active memberships in the current vendor scope", async () => {
@@ -116,12 +116,12 @@ describe("/billing/payment-methods route", () => {
   it("covers every sanitized setup failure and status message without exposing provider data", async () => {
     const errorMessages = [
       ["invalid_scope", "付款方式設定對象無效"],
-      ["provider_not_configured", "目前尚未設定可用的付款 provider"],
-      ["provider_form_post_unsupported", "provider 要求表單導轉"],
+      ["provider_not_configured", "目前尚未設定可用的付款服務"],
+      ["provider_form_post_unsupported", "付款服務要求表單導轉"],
       ["provider_setup_unavailable", "付款方式設定尚未完成"],
-      ["provider_setup_failed", "付款 provider 設定流程失敗"],
-      ["invalid_reference", "找不到目前商家可管理的付款方式 reference"],
-      ["provider_revoke_failed", "provider 撤銷尚未確認"],
+      ["provider_setup_failed", "付款服務設定流程失敗"],
+      ["invalid_reference", "找不到目前商家可管理的付款方式紀錄"],
+      ["provider_revoke_failed", "付款服務撤銷尚未確認"],
       ["local_revoked_provider_unsupported", "本機已停用這個付款方式"],
     ] as const;
 

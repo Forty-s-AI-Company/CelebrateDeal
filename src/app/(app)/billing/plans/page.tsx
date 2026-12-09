@@ -209,7 +209,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   return (
     <>
       <DirectEntryAttributionReset isDirectEntry={referralPresentation.status !== "recorded"} />
-       <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；Stream 包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
+       <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
       {canManageBilling ? <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(finance)} nextPath="/billing/plans" operation="選擇付費方案" /></div> : null}
       {status === "changed" ? (
         <p role="status" className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
@@ -281,7 +281,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
           </>
         )}
         <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-          推薦佣金規則：每個新訂閱只計首次成功付款；續費不重複計算，退款／拒付依帳務 ledger 回沖。
+          推薦佣金規則：每個新訂閱只計首次成功付款；續費不重複計算，退款／拒付依帳目回沖。
         </p>
       </Card>
       <div className="grid gap-4 lg:grid-cols-3">
@@ -304,7 +304,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <PlanRow label="交易服務費" value={`${plan.transactionFeeRateBps / 100}%`} />
             </div>
             <div className="rounded-lg bg-white p-3 text-xs text-slate-500 shadow-sm">
-              <p>超額：Stream 包含額度用完後暫停新播放；月結帳單會依實際用量產生，目前未啟用自動超額扣款。</p>
+              <p>超額：影片服務包含額度用完後暫停新播放；月結帳單會依實際用量產生，目前未啟用自動超額扣款。</p>
               <p className="mt-1">月結參考單價：播放每 100 小時 {formatPlanCurrency(plan.overflowWatchHourPriceCents)}、活動每 10 場 {formatPlanCurrency(plan.overflowEventUnitPriceCents)}、推廣者每 10 人 {formatPlanCurrency(plan.overflowAffiliateUnitPriceCents)}、儲存每 100 分鐘 {formatPlanCurrency(plan.overflowStorageMinutePriceCents * 100)}。帳單可從帳單頁手動完成付款。</p>
             </div>
             {currentSubscription?.planId === plan.id ? (

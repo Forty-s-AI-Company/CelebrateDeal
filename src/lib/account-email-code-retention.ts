@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import { purgeExpiredAccountEmailCodeFailures } from "@/lib/account-email-code-failures";
 
 /**
  * A8-06: when an e-mail code row (`UserMfaEnrollmentEmailChallenge`, A9-b ②)
@@ -26,6 +27,10 @@ export function retiredAccountEmailCodeWhere(now: Date) {
  * `maxBatches` x `batchSize` per run; `remaining` says the cap was hit.
  * Global by design: the rows belong to users, not vendors, and only their age
  * decides. Accepts a client or an interactive transaction.
+ *
+ * A10-02: then the accounts' wrong-code records (`AccountEmailCodeFailure`)
+ * older than the sliding window plus its margin, under the same caps;
+ * `deleted` counts both kinds of rows.
  */
 export async function purgeExpiredAccountEmailCodes(
   db: Pick<Prisma.TransactionClient, "$executeRaw">,
@@ -36,6 +41,7 @@ export async function purgeExpiredAccountEmailCodes(
   const maxBatches = options.maxBatches ?? ACCOUNT_EMAIL_CODE_PURGE_MAX_BATCHES;
   const { createdAt, expiresAt } = retiredAccountEmailCodeWhere(now);
   let deleted = 0;
+  let remaining = true;
   for (let batch = 0; batch < maxBatches; batch += 1) {
     const affected = await db.$executeRaw`
       DELETE FROM "UserMfaEnrollmentEmailChallenge"
@@ -47,7 +53,12 @@ export async function purgeExpiredAccountEmailCodes(
           LIMIT ${batchSize}
        )`;
     deleted += affected;
-    if (affected < batchSize) return { deleted, remaining: false };
+    if (affected < batchSize) {
+      remaining = false;
+      break;
+    }
   }
-  return { deleted, remaining: true };
+  // A10-02: the account wrong-code records past the sliding window, same caps.
+  const failures = await purgeExpiredAccountEmailCodeFailures(db, { now, batchSize, maxBatches });
+  return { deleted: deleted + failures.deleted, remaining: remaining || failures.remaining };
 }
