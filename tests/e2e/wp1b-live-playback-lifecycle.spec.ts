@@ -200,6 +200,12 @@ test("keeps one persistent video node from waiting through playing into replay",
     get scheduledAtMsAfterGoto() { return scheduledAtMs - gotoStartedAt; },
   };
 
+  // The first request to a freshly started production server can take ~6 s in CI (cold
+  // Prisma connection and first render). Pay that cost before the 5 s countdown starts;
+  // otherwise the countdown is already over when the page first loads, the source is
+  // fetched before the nickname step, and the assertion below fails on attempt 1 only.
+  expect((await page.request.get(livePath)).status()).toBe(200);
+
   const scheduledAt = new Date(Date.now() + 5_000);
   await db.live.update({
     where: { id: fixture.liveId },
