@@ -13,7 +13,9 @@ import {
 } from "@/lib/beta-agreement";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { BETA_AGREEMENT_VERSION } from "@/lib/beta-agreement-content";
 import { captureOperationalError } from "@/lib/monitoring";
+import { scheduleBetaAgreementCopy } from "@/lib/policy-consent-copy";
 import { switchSessionVendor, switchTargetVendorId } from "@/lib/session-vendor-switch";
 import { isVendorBackofficeRole, signedInHomePath } from "@/lib/vendor-roles";
 import { VENDOR_SUSPENDED_PATH } from "@/lib/vendor-suspension-state";
@@ -54,6 +56,10 @@ export async function acceptBetaAgreementAction(formData: FormData) {
     redirect(back("temporarily_unavailable"));
   }
   if (result === "not_owner") redirect(back("owner_required"));
+  // A10-07: the account's copy of what it accepted, after the response. Once
+  // per consent row (a repeated submission sends nothing more); a failed send
+  // never undoes the acceptance.
+  scheduleBetaAgreementCopy({ userId: auth.user.id, vendorId: auth.vendor.id, agreementVersion: BETA_AGREEMENT_VERSION });
   redirect(next);
 }
 

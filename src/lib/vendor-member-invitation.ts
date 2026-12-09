@@ -119,7 +119,16 @@ export async function revokeVendorMemberInvitation(db: Db, input: { vendorId: st
 }
 
 export type AcceptVendorMemberInvitationResult =
-  | { ok: true; vendorId: string; userId: string; membershipId: string; createdAccount: boolean; role: string }
+  | {
+      ok: true;
+      vendorId: string;
+      userId: string;
+      membershipId: string;
+      createdAccount: boolean;
+      role: string;
+      /** This acceptance is what verified the account's login address (a new account, or an existing unverified one). */
+      verifiedNow: boolean;
+    }
   | { ok: false; reason: "invalid" | "login_required" | "wrong_account" | "account_exists" | "last_owner" | "retry" };
 
 class AcceptAbort extends Error {
@@ -156,13 +165,15 @@ export async function acceptVendorMemberInvitation(
 
       let userId: string;
       let createdAccount = false;
+      let verifiedNow = false;
       if (existing) {
         if (!input.actorUserId) throw new AcceptAbort("login_required");
         if (input.actorUserId !== existing.id) throw new AcceptAbort("wrong_account");
         userId = existing.id;
         // The platform e-mailed this token to the address and its owner opened
         // it while signed in: proof of mailbox possession (bound to the address).
-        await tx.user.updateMany({ where: { id: existing.id, email: invitation.email, emailVerifiedAt: null }, data: { emailVerifiedAt: now } });
+        const verified = await tx.user.updateMany({ where: { id: existing.id, email: invitation.email, emailVerifiedAt: null }, data: { emailVerifiedAt: now } });
+        verifiedNow = verified.count === 1;
       } else {
         // A signed-in user cannot claim an invitation for another address.
         if (input.actorUserId) throw new AcceptAbort("wrong_account");
@@ -190,6 +201,7 @@ export async function acceptVendorMemberInvitation(
         });
         userId = user.id;
         createdAccount = true;
+        verifiedNow = true;
       }
 
       const membership = await tx.vendorMember.findUnique({
@@ -227,7 +239,7 @@ export async function acceptVendorMemberInvitation(
           after: { role: invitation.role, status: "active", invitationId: invitation.id, createdAccount },
         },
       });
-      return { ok: true as const, vendorId: invitation.vendorId, userId, membershipId: saved.id, createdAccount, role: invitation.role };
+      return { ok: true as const, vendorId: invitation.vendorId, userId, membershipId: saved.id, createdAccount, role: invitation.role, verifiedNow };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof AcceptAbort) return { ok: false, reason: error.reason };

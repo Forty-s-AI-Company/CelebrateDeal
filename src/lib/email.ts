@@ -44,7 +44,7 @@ export function isAllowedSmokeTestRecipient(email: string) {
   return configuredRecipient !== null && normalizedEmail(email) === configuredRecipient;
 }
 
-function escapeHtml(value: string) {
+export function escapeHtml(value: string) {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

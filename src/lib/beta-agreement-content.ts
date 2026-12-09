@@ -4,7 +4,9 @@
  * 條文依 `docs/goal-beta-prep-2026Q4/beta-merchant-agreement.md`，不含其中的
  * 「使用說明」區塊；owner 已決定第 1 條第 1 項的期間、第 8 條第 2 項的上限，
  * 第 11 條第 3 項改為網頁內勾選同意（clickwrap）；2026-11-24 決定第 11 條第 1 項
- * 管轄法院為臺灣臺中地方法院（版本 beta-2026.11.24）。
+ * 管轄法院為臺灣臺中地方法院（版本 beta-2026.11.24）；2026-12-09 依實際產品行為改寫
+ * 第 5 條：觀眾頁不再標示腳本互動（owner 2026-11-26 D-47 已移除標示），責任與
+ * 賠償條款不變（版本 beta-2026.12.09）。
  *
  * 版本號是伺服器的唯一事實：彈窗、公開頁 `/policies/beta-agreement` 與
  * `UserPolicyConsent.agreementVersion` 都讀這裡。條文有任何實質變動時必須
@@ -12,7 +14,7 @@
  * CHECK `^[0-9A-Za-z._-]{1,32}$`。`src/lib/beta-agreement.test.ts` 把全文的
  * sha256 綁在版本號上：文字改了而版本沒換，測試就會失敗。
  */
-export const BETA_AGREEMENT_VERSION = "beta-2026.11.24";
+export const BETA_AGREEMENT_VERSION = "beta-2026.12.09";
 /** `UserPolicyConsent.context` of an acceptance (CHECK UserPolicyConsent_context_check). */
 export const BETA_AGREEMENT_CONTEXT = "beta_agreement";
 
@@ -83,8 +85,8 @@ export const betaAgreement = {
       number: 5,
       heading: "互動腳本與「虛擬使用者」",
       items: [
-        "本平台的直播與回放可以顯示乙方預先設定的互動腳本，例如預設留言、購買提示、倒數。有互動腳本時，觀眾頁會標示「部分互動為商家預先設定的腳本，不代表即時真人留言、真實購買或觀看人數」。",
-        "乙方不得移除或遮蔽前項標示，也不得把腳本內容設定為冒充真實消費者的評價、虛構銷量、虛構限量或其他可能構成不實廣告、違反公平交易法的內容。",
+        "本平台的直播與回放可以顯示乙方預先設定的互動腳本，例如預設留言、購買提示、倒數。本平台不會在觀眾頁另外標示哪些互動是腳本；是否以及如何向觀眾說明，由乙方自行決定。",
+        "乙方不得把腳本內容設定為冒充真實消費者的評價、虛構銷量、虛構限量或其他可能構成不實廣告、違反公平交易法的內容。",
         "腳本內容由乙方設定並自負法律責任。因乙方違反本條，使甲方受第三人請求或受主管機關處分時，乙方應負責處理，並賠償甲方因此受到的損害。",
       ],
     },

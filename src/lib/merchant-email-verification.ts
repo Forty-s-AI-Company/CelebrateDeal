@@ -126,8 +126,13 @@ export type MerchantEmailVerificationConfirmation = { status: "verified" | "alre
  * final update stays bound to id and that address, so a link sent to an
  * earlier address, to another account or to a suspended account changes
  * nothing. Idempotent: opening a link again reports `already_verified`.
+ * `hooks.onVerified` runs once, for the open that set `emailVerifiedAt`.
  */
-export async function confirmMerchantEmailVerification(token: unknown, now = new Date()): Promise<MerchantEmailVerificationConfirmation> {
+export async function confirmMerchantEmailVerification(
+  token: unknown,
+  now = new Date(),
+  hooks: { onVerified?: (userId: string) => void } = {},
+): Promise<MerchantEmailVerificationConfirmation> {
   const candidate = readMerchantEmailVerificationToken(token, now);
   if (!candidate) return { status: "invalid" };
   const db = getDb();
@@ -148,6 +153,13 @@ export async function confirmMerchantEmailVerification(token: unknown, now = new
       targetId: claim.userId,
       after: auditSnapshot({ method: "verification_link", jti: claim.jti }),
     }).catch(() => undefined);
+    // Only the open that verified the address (A10-07: the terms copy goes out
+    // then). The verification has committed: a failing hook never changes that.
+    try {
+      hooks.onVerified?.(claim.userId);
+    } catch {
+      // The hook reports its own failures.
+    }
     return { status: "verified" };
   }
   // Nothing changed: already verified, or the account changed in between.

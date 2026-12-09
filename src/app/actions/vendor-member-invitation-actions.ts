@@ -8,6 +8,7 @@ import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { hashPasswordAsync } from "@/lib/password";
 import { passwordPolicyErrorCode, validateNewPassword } from "@/lib/password-policy";
+import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { copyTrustedClientIpHeaders } from "@/lib/request-client-ip";
@@ -67,6 +68,11 @@ export async function acceptVendorMemberInvitationAction(formData: FormData) {
 
   const result = await acceptVendorMemberInvitation(getDb(), { token, actorUserId: auth?.user.id ?? null, newAccount });
   if (!result.ok) redirect(acceptPath(token, result.reason));
+  // A10-07: the e-mailed invitation proves the address. Only when this
+  // acceptance is what verified it (a new account, or an existing one that was
+  // unverified until now) does the account get its terms copy; an account
+  // verified earlier gets no old copy (recheck MINOR-N1).
+  if (result.verifiedNow) scheduleRegistrationPolicyConsentCopies(result.userId);
   // A partner membership never opens the merchant back office (see auth.chooseVendor).
   redirect(result.createdAccount ? "/login?invited=1" : isVendorPartnerRole(result.role) ? PARTNER_PORTAL_PATH : "/dashboard");
 }

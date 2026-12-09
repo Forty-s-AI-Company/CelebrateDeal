@@ -30,6 +30,7 @@ import { lockLoginEmails, loginEmailReservedForAnother } from "@/lib/login-email
 import { consumeVerifiedAccountEmailCode, EMAIL_CHANGE_EMAIL_PURPOSE } from "@/lib/mfa-enrollment-email";
 import { revokeUserLineAccess } from "@/lib/line-user-access";
 import { unusablePasswordHash } from "@/lib/password";
+import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 
 /**
  * Login email change (account settings → 安全性 → 變更登入 Email).
@@ -410,8 +411,9 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
   if (!candidate || typeof token !== "string") return { status: "invalid" };
   const tokenHash = accountEmailChangeTokenHash(token);
   const meta = await requestAuditMeta();
+  let newlyVerifiedUserId: string | null = null;
   try {
-    return await getDb().$transaction(async (tx): Promise<AccountEmailChangeConfirmation> => {
+    const result = await getDb().$transaction(async (tx): Promise<AccountEmailChangeConfirmation> => {
       const request = await tx.userEmailChangeRequest.findUnique({
         where: { tokenHash },
         select: { id: true, userId: true, previousEmail: true, newEmail: true },
@@ -422,7 +424,7 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
       if (!claim) return { status: "invalid" };
 
       if (!await lockUser(tx, request.userId)) return { status: "invalid" };
-      const user = await tx.user.findUnique({ where: { id: request.userId }, select: { email: true, status: true } });
+      const user = await tx.user.findUnique({ where: { id: request.userId }, select: { email: true, status: true, emailVerifiedAt: true } });
       // The request was made from the address the account still has.
       if (!user || user.status !== "active" || user.email !== request.previousEmail) return { status: "invalid" };
       await lockLoginEmails(tx, [user.email, request.newEmail]);
@@ -499,8 +501,14 @@ export async function confirmAccountEmailChange(token: unknown, now = new Date()
           userAgent: meta.userAgent,
         },
       });
+      if (!user.emailVerifiedAt) newlyVerifiedUserId = request.userId;
       return { status: "changed" };
     }, TRANSACTION_OPTIONS);
+    // A10-07: only an account whose address was unverified until this change
+    // gets its terms copy, at the new verified address (once per consent;
+    // never throws). One verified earlier gets no old copy (recheck MINOR-N1).
+    if (result.status === "changed" && newlyVerifiedUserId) scheduleRegistrationPolicyConsentCopies(newlyVerifiedUserId);
+    return result;
   } catch (error) {
     if (isUniqueViolation(error)) return { status: "email_taken" };
     if (error instanceof ConfirmRollback) return { status: "invalid" };

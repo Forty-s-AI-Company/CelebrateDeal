@@ -21,7 +21,9 @@ const mocks = vi.hoisted(() => ({
   runFormNoShowAutomation: vi.fn(),
   runWatchProgressAutomation: vi.fn(),
   runDeferredAutomationDispatches: vi.fn(),
+  retryPolicyConsentCopies: vi.fn(),
 }));
+vi.mock("@/lib/policy-consent-copy", () => ({ retryPolicyConsentCopies: mocks.retryPolicyConsentCopies }));
 vi.mock("@/lib/delayed-step-runs", () => ({
   backfillEmailSequenceEnrollments: mocks.backfillEmailSequenceEnrollments,
   processDueDelayedStepRuns: mocks.processDueDelayedStepRuns,
@@ -91,6 +93,7 @@ beforeEach(() => {
   mocks.processDueDelayedStepRuns.mockResolvedValue([]);
   mocks.startPendingAutomationRuns.mockResolvedValue([]);
   mocks.processDueSequenceEmailDeliveries.mockResolvedValue([]);
+  mocks.retryPolicyConsentCopies.mockResolvedValue({ skipped: false, examined: 3, sent: 1, failed: 1, exhausted: 1 });
   mocks.runFormNoShowAutomation.mockResolvedValue({ vendors: 1, candidates: 3, examined: 2, completed: 2, skipped: 0, failed: 1, duplicate: 0, errors: 0 });
   mocks.runDeferredAutomationDispatches.mockResolvedValue({ expired: 1, results: [{ status: "dispatched" }, { status: "settled" }, { status: "deferred" }, { status: "dispatched" }, { status: "failed" }, { status: "running_elsewhere" }] });
   mocks.runWatchProgressAutomation.mockResolvedValue({ vendors: 1, candidates: 4, examined: 4, completed: 3, skipped: 0, failed: 0, duplicate: 1, duplicatePerson: 2, errors: 0, scanCutShort: false, backlogNearLookback: false });
@@ -141,6 +144,16 @@ describe("POST /api/jobs/email-deliveries", () => {
       { status: "unknown" },
     ]);
     expect(body.liveNotificationResults).toEqual([{ status: "reactivated" }, { status: "unknown" }]);
+  });
+
+  it("A10-07: a failing copy retry pass is reported and leaves the round's response intact", async () => {
+    mocks.retryPolicyConsentCopies.mockRejectedValue(new Error("synthetic copy failure"));
+    const response = await POST(request("g7-07-job-secret"));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.policyConsentCopies).toBeNull();
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), { source: "email_delivery_job", operation: "policy_consent_copies", status: "failed" });
   });
 
   it("returns only bounded status evidence without delivery identifiers", async () => {
@@ -202,8 +215,13 @@ describe("POST /api/jobs/email-deliveries", () => {
       formNoShow: { candidates: 3, examined: 2, completed: 2, failed: 1, errors: 0 },
       watchProgress: { candidates: 4, examined: 4, completed: 3, duplicatePerson: 2, failed: 0, errors: 0 },
       automationDeferred: { expired: 1, dispatched: 2, settled: 1, deferred: 1, failed: 1, runningElsewhere: 1 },
+      policyConsentCopies: { skipped: false, examined: 3, sent: 1, failed: 1, exhausted: 1 },
     });
     expect(JSON.stringify(body)).not.toContain("private-notice");
+    // A10-07: the copy retries run last, with their own deadline inside the round.
+    expect(mocks.retryPolicyConsentCopies).toHaveBeenCalledWith({ deadline: expect.any(Number) });
+    expect(mocks.processDueSequenceEmailDeliveries.mock.invocationCallOrder[0])
+      .toBeLessThan(mocks.retryPolicyConsentCopies.mock.invocationCallOrder[0]!);
     // Seats and notices are handled before this round's dispatch sends anything.
     expect(mocks.releaseExpiredFixedSessionSeats.mock.invocationCallOrder[0])
       .toBeLessThan(mocks.processDueEmailDeliveries.mock.invocationCallOrder[0]!);
