@@ -221,6 +221,22 @@ owner 2026-12-09 指示「繼續做下一批」。本批在本機驗證、高風
 | 6 | A9-06 | 卡在「刪除中」的影片每日自動重試（退避、6 次上限、與商家手動重試共用租約） | 已完成 [#820](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/820)（已審查＋複查；migration `20261210105000`）。需部署新版排程 Worker 才會在 Production 執行（見 C 段）。後續：用盡時主動通知商家（需決定） |
 | 7 | A9-07 | DB 測試逾時統一 30 秒；preflight 顯示限流備援狀態；品牌與團隊網址代稱自動帶入；手機版上線導引預設收合（收合時仍有「繼續」連結） | 已完成 [#819](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/819)。未驗證：真實手機瀏覽器 |
 
+## A10. 第十批（2026-12-09，先前各批留下的小後續與上線準備）
+
+owner 2026-12-09 指示「繼續第十批，其他能自動的都處理」，並決定：法務不必看太重，以產品實際行為為準；商家同意後寄一份同意書副本到信箱。高風險項獨立審查＋複查後，同日公開窗口送 CI。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A10-01 | 客服變更登入 Email：申請後至少 30 分鐘才能核准（程式＋DB CHECK）；新欄位 `User.mfaRemovedAt`（刪除 MFA factor 的 trigger 寫入）；等待清單顯示通知狀態並遮蔽全形 Email | 已完成 [#822](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/822)（已審查＋複查；migration `20261211100000`，staging 已套用）。未驗證：瀏覽器、實際寄信。部署期間不要使用這個工具。後續：`verifiedBy` CHECK |
+| 2 | A10-02 | Email 一次性碼 24 小時 20 次改成滑動窗口（新表 `AccountEmailCodeFailure`）；抽獎額度退回只允許抽獎 scope | 已完成 [#823](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/823)（已審查；migration `20261211101000`）。部署當下舊計數歸零一次（最多多 19 次嘗試，已接受） |
+| 3 | A10-03 | 停止讀取舊的共用入場 cookie；歷屆得主改以入場憑證或已驗證報名辨識排除 | 已完成 [#824](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/824)（已審查）。正式站第一次部署要避開進行中的直播（runbook S7 已加）。已知限制：未報名觀眾換裝置即為新身分（Studio 已說明）。後續：同場兩輪同時開獎的錯誤訊息 |
+| 4 | A10-04 | 封存專案提示改白話；staging 播放診斷不限前 100 筆（MINOR-D、MINOR-B' 已在 master） | 已完成 [#825](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/825) |
+| 5 | A10-05 | `admin/**`、`billing/**` 畫面改用詞彙表用語並納入自動檢查 | 已完成 [#826](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/826)。後續：payable、void 等未列入詞彙表的工程用語 |
+| 6 | A10-06 | 偶發失敗測試：隨機 id 剛好像電話或含 `912`、e2e 冷啟動 | 已完成 [#827](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/827)。後續：Playwright CI reporter 輸出失敗的檔名 |
+| 7 | A10-07 | 同意封測協議後寄副本（版本、時間、全文）；註冊條款在信箱驗證後寄版本與連結；失敗由 email 排程補寄；協議第 5 條改成與實際一致，版本 `beta-2026.12.09` | PR [#828](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/828)（已審查＋複查；migration `20261211103000`）；合併狀態見 `.claude/ci-batch/state.md`。Production 要先 migrate 再部署。未驗證：真實信件外觀。條文未經律師審閱（owner 決定） |
+| 8 | A10-08 | 影片自動刪除重試用盡後，影片列表提示商家並回報一次 error 告警 | 已完成 [#829](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/829)。後續：要不要寄 Email |
+| 9 | A10-09 | 正式站排程 Worker 設定（`[env.production]`）與停擺告警（heartbeat ping） | 已完成 [#830](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/830)。只有設定與文件，尚未部署（見 C 段）。`webhook-retry` 是否排入要看 B03-07 gate |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -270,6 +286,9 @@ owner 2026-12-09 指示「繼續做下一批」。本批在本機驗證、高風
 | A9-05 新寄信事件 | Resend 後台的 webhook 加訂 `email.failed` 與 `email.suppressed`（與 D4 的 webhook 設定一起做） |
 | A9-02 兩人核准 | owner 確認 Production 平台管理員是否至少兩位不同的人；只有一位時不得使用客服變更 Email 工具 |
 | A9-01 上 Production | 部署前依 runbook 唯讀查詢開啟中的售完工作與舊方式結案資料；偵測腳本對 Production 唯讀執行需 owner 授權 |
+| A10-09 正式站排程 | 確認正式站網域；在停擺監控服務（例如 Healthchecks.io）建兩個檢查並把網址設成 Worker secret；`wrangler deploy --env production`（步驟在 `ops/cloudflare/scheduled-jobs-worker/README.md`） |
+| A10-07 同意書副本 | staging 實際勾一次同意，確認收到的信排版正常 |
+| A10-03 正式站部署 | 第一次部署這一版時避開進行中的直播 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
