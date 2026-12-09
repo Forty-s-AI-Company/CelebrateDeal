@@ -29,6 +29,8 @@ import { captureOperationalError } from "@/lib/monitoring";
  *   account-email-code-retention.ts). With them go the accounts' wrong-code
  *   records (AccountEmailCodeFailure, A10-02) older than 25 hours, past the
  *   sliding 24-hour guessing window; `accountEmailCodesDeleted` counts both.
+ *   (This sweep is not enabled in production yet, O-21; until then an
+ *   account's own next wrong code is what deletes its past records.)
  *
  * The windows are provisional defaults (180 / 365 / 365 days) until the owner
  * fixes them on legal advice; each can be overridden by an environment

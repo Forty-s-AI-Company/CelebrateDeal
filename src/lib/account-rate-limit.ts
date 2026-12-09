@@ -204,30 +204,26 @@ export type RefundableAccountRateLimitScope = (typeof REFUNDABLE_ACCOUNT_RATE_LI
  * was counted up front but did not complete (best effort). A bucket that held
  * a single attempt is removed (CHECK "count" >= 1 rules out keeping it at 0).
  *
- * Atomic as one short transaction, not one statement: it locks the bucket row
- * (`FOR UPDATE`, which under READ COMMITTED returns the newest committed
- * count), then deletes it or takes one off. Concurrent refunds of one bucket
- * therefore apply one after another and none is lost (the former pair of
- * unlocked statements could skip one). A single statement cannot do both arms
- * against the newest row version without relying on data-modifying CTEs
- * touching the same row, which PostgreSQL leaves unspecified.
+ * Two autocommit statements, no transaction (A10-02 review MINOR-1: a
+ * transaction held the hot per-network draw bucket across round trips):
+ * 1. take one off where more than one is counted; a concurrent writer's row
+ *    lock makes it wait and re-check `count > 1` against the newest version,
+ *    so refunds queued behind each other each apply;
+ * 2. only when (1) changed nothing, delete the bucket if it holds exactly one.
+ * The one gap is an attempt counted between (1) and (2): the bucket then
+ * holds two, (2) deletes nothing and this refund is lost. That errs towards
+ * refunding too little, never too much: the count never drops below the
+ * entries that happened.
  */
-export async function refundAccountRateLimit(scope: RefundableAccountRateLimitScope, subject: string, db: Pick<ReturnType<typeof getDb>, "$transaction"> = getDb()) {
+export async function refundAccountRateLimit(scope: RefundableAccountRateLimitScope, subject: string, db: RawClient = getDb()) {
   if (!subject) throw new Error("account rate limit subject is required");
   // Checked at run time too, so a cast cannot widen it to a security scope.
   if (!(REFUNDABLE_ACCOUNT_RATE_LIMIT_SCOPES as readonly string[]).includes(scope)) throw new Error("account rate limit scope is not refundable");
   const keyHash = accountRateLimitKeyHash(scope, subject);
-  await db.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<Array<{ count: number }>>`
-      SELECT "count" FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} FOR UPDATE`;
-    const current = rows[0];
-    if (!current) return;
-    if (Number(current.count) <= 1) {
-      await tx.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash}`;
-    } else {
-      await tx.$executeRaw`UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash}`;
-    }
-  });
+  const decremented = await db.$executeRaw`
+    UPDATE "AccountRateLimitBucket" SET "count" = "count" - 1 WHERE "keyHash" = ${keyHash} AND "count" > 1`;
+  if (decremented > 0) return;
+  await db.$executeRaw`DELETE FROM "AccountRateLimitBucket" WHERE "keyHash" = ${keyHash} AND "count" = 1`;
 }
 
 /**

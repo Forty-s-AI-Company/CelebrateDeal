@@ -203,8 +203,8 @@ describe("account rate limit (PostgreSQL)", () => {
     await consumeAccountRateLimit("live_draw_entry_source", other);
     const bucket = (value: string) => getDb().accountRateLimitBucket.findUnique({ where: { keyHash: accountRateLimitKeyHash("live_draw_entry_source", value) } });
 
-    // Four refunds at once on separate connections: the row lock queues them
-    // and each reads the newest count, so all four apply.
+    // Four refunds at once on separate connections: the row lock queues the
+    // UPDATEs and each re-checks the newest count, so all four apply.
     await Promise.all(Array.from({ length: 4 }, () => refundAccountRateLimit("live_draw_entry_source", source)));
     expect((await bucket(source))?.count).toBe(1);
     // The fifth (two at once: one finds the row, the other finds it gone) removes it.
@@ -219,9 +219,11 @@ describe("account rate limit (PostgreSQL)", () => {
 
   it("A7-06 recheck NIT-1: two refunds queued behind a writer both apply to the count it committed", async () => {
     // Deterministic interleaving: another transaction holds the row while it
-    // sets the count to 2; both refunds start and wait on it. The former two
-    // unlocked statements lost one here (both DELETEs saw the old count and
-    // skipped; the second UPDATE re-checked `count > 1` against 1 and skipped).
+    // sets the count to 2; both refunds start and wait on it. The first UPDATE
+    // takes 2 to 1; the second re-checks `count > 1` against 1, changes
+    // nothing, and its DELETE (a new statement, so it sees the 1) removes the
+    // row. The pre-A10-02 order (DELETE first, then UPDATE) lost one here:
+    // both DELETEs saw the old count and skipped.
     const source = track("live_draw_entry_source", subject("refund-queued"));
     for (let attempt = 0; attempt < 5; attempt += 1) await consumeAccountRateLimit("live_draw_entry_source", source);
     const keyHash = accountRateLimitKeyHash("live_draw_entry_source", source);
