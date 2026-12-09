@@ -132,7 +132,7 @@ function pendingRequest(overrides: Record<string, unknown> = {}) {
     id: "req-1", userId: "user-7", maskedCurrentEmail: "s***@example.test", maskedNewEmail: "n***@example.test", accountChanged: false,
     requestedById: "admin-2", reason: "Company domain expired; owner cannot receive mail.", verificationNote: "Ticket CS-1024; owner approval OA-77.",
     createdAt: new Date("2026-12-09T02:00:00Z"), expiresAt: new Date("2026-12-10T02:00:00Z"),
-    earliestApprovalAt: new Date("2026-12-09T02:30:00Z"), waitMinutes: 0, ...overrides,
+    earliestApprovalAt: new Date("2026-12-09T02:30:00Z"), waitMinutes: 0, noticeStatus: "sent", ...overrides,
   };
 }
 
@@ -194,7 +194,21 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     expect(html).toContain("取消這筆申請");
     expect(html).toContain("最早可核准時間");
     expect(html).toContain("（已可核准）");
+    expect(html).toContain("已送出到目前的登入 Email");
+    expect(html).not.toContain("本人可能不知道有這筆申請");
     expect(html.replaceAll("s***@example.test", "").replaceAll("n***@example.test", "")).not.toContain("@example.test");
+  });
+
+  it.each([
+    ["failed", "寄送失敗"],
+    ["unknown", "沒有寄送紀錄"],
+  ])("warns the approver when the request notice was not sent (%s), and still lets them approve", async (noticeStatus, label) => {
+    mocks.pendingEmail.mockResolvedValue([pendingRequest({ noticeStatus })]);
+    const html = await render();
+    expect(html).toContain(`<dd class="text-slate-900">${label}</dd>`);
+    expect(html).toContain(`注意：申請通知${label}，本人可能不知道有這筆申請`);
+    expect(html).toContain("核准前請先用工單上已核對過的管道聯繫本人");
+    expect(html).toContain("核准並變更登入 Email");
   });
 
   it("offers no approve form before the 30-minute wait has passed, and says when it may be approved", async () => {

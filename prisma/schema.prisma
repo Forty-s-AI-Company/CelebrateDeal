@@ -468,7 +468,7 @@ model UserEmailChangeRequest {
 /// are references only (no FK); CHECKs in migration 20261210101100 keep
 /// approval and cancellation exclusive and the approver distinct; the CHECK
 /// in 20261211100000 keeps an approval at least 30 minutes after `createdAt`
-/// and before `expiresAt`.
+/// and before `expiresAt` (requests stored before that migration exempt).
 model SupportLoginEmailChangeRequest {
   id               String    @id @default(cuid())
   userId           String
@@ -485,6 +485,10 @@ model SupportLoginEmailChangeRequest {
   cancelledAt      DateTime?
   /// NULL with `cancelledAt` set: expired and closed when a newer request was stored.
   cancelledById    String?
+  /// A10-01: the notice to the current mailbox reached the provider (written after the commit).
+  requestNoticeSentAt   DateTime?
+  /// A10-01: sending that notice failed. Both NULL: no record (shown as such to the approver).
+  requestNoticeFailedAt DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

@@ -28,6 +28,10 @@ describe("support login email change helpers", () => {
     ["請寄到owner@example.test。", "請***@example.test。"],
     ["broken@nodot and @handle", "*** and @handle"],
     ["Ticket CS-1024; owner approval OA-77.", "Ticket CS-1024; owner approval OA-77."],
+    // Full-width "＠" from a Chinese input method, the small "﹫", and full-width letters (NFKC).
+    ["本人來信 owner＠example.test", "本人來信 o***@example.test"],
+    ["本人來信 owner﹫example.test", "本人來信 o***@example.test"],
+    ["本人來信 ｏｗｎｅｒ＠ｅｘａｍｐｌｅ．ｔｅｓｔ。", "本人來信 o***@example.test。"],
   ])("masks the addresses in %j", (input, output) => {
     expect(maskEmailsInSupportNote(input)).toBe(output);
   });

@@ -56,7 +56,8 @@ const created = { userIds: [] as string[], vendorIds: [] as string[], emails: []
 const REASON = "Company domain expired; owner cannot receive mail any more.";
 const NOTE = "Ticket CS-1024; owner approval OA-77; matched beta agreement signer.";
 const PASSWORD = "Synthetic-Owner-Passphrase-2026";
-const HOUR_MS = 60 * 60_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const sent: Array<{ to: string; subject: string; text: string; html: string }> = [];
 let providerFails = false;
@@ -253,14 +254,14 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     expect(row.expiresAt.getTime() - row.createdAt.getTime()).toBe(DAY_MS);
     expect((await getDb().user.findUniqueOrThrow({ where: { id: user.id } })).email).toBe(previousEmail);
     expect(sent.map((mail) => mail.to)).toEqual([previousEmail]);
-    expect(sent[0]!.text).toContain(`更換為 ${maskEmailRecipient(newEmail)} 的申請，經另一位管理員核准後才會生效`);
+    expect(sent[0]!.text).toContain(`更換為 ${maskEmailRecipient(newEmail)} 的申請，經另一位管理員核准後才會生效，最快 30 分鐘後生效`);
     expect(`${sent[0]!.text}${sent[0]!.html}`).not.toContain(newEmail);
     expect(sent[0]!.html).not.toMatch(/<a\s|https?:\/\//u);
     const requestAudit = await getDb().auditLog.findFirstOrThrow({ where: { targetId: user.id, action: ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUESTED_AUDIT_ACTION } });
     expect(requestAudit).toMatchObject({ actorId: requester.id, actorLabel: "platform_admin", ipAddress: "203.0.113.7" });
     expect(requestAudit.after).toEqual({ requestId, reason: REASON, verificationNote: NOTE, expiresAt: row.expiresAt.toISOString(), expiredRequestClosed: false });
     await expect(listPendingSupportLoginEmailChanges()).resolves.toContainEqual(expect.objectContaining({
-      id: requestId, userId: user.id, maskedCurrentEmail: maskEmailRecipient(previousEmail), maskedNewEmail: maskEmailRecipient(newEmail), accountChanged: false, requestedById: requester.id,
+      id: requestId, userId: user.id, maskedCurrentEmail: maskEmailRecipient(previousEmail), maskedNewEmail: maskEmailRecipient(newEmail), accountChanged: false, requestedById: requester.id, noticeStatus: "sent",
     }));
     expect(JSON.stringify(await listPendingSupportLoginEmailChanges())).not.toContain(newEmail);
 
@@ -635,6 +636,9 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     const newEmail = syntheticEmail("support-new");
     providerFails = true;
     const requestId = await storedRequest(user, requester.id, newEmail);
+    // The approver sees that the owner was not told (review MINOR-2).
+    expect(await getDb().supportLoginEmailChangeRequest.findUniqueOrThrow({ where: { id: requestId } })).toMatchObject({ requestNoticeSentAt: null, requestNoticeFailedAt: expect.any(Date) });
+    await expect(listPendingSupportLoginEmailChanges()).resolves.toContainEqual(expect.objectContaining({ id: requestId, noticeStatus: "failed" }));
     await expect(approve(requestId, approver.id, newEmail)).resolves.toEqual({ status: "changed", vendorNotSynced: false });
     expect((await getDb().user.findUniqueOrThrow({ where: { id: user.id } })).email).toBe(newEmail);
     const requested = await getDb().auditLog.findFirstOrThrow({ where: { targetId: user.id, action: ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUESTED_AUDIT_ACTION } });
@@ -688,6 +692,9 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     expect(requested).toMatchObject({ status: "requested" });
     const requestId = requested.requestId!;
 
+    // The database refuses an early approval written around the application too.
+    await expect(getDb().supportLoginEmailChangeRequest.update({ where: { id: requestId }, data: { approvedAt: new Date(), approvedById: approver.id } })).rejects.toThrow();
+
     // 29 minutes in: one minute left, and the pending list says when.
     await ageRequest(requestId, 29);
     await expect(approve(requestId, approver.id, newEmail)).resolves.toEqual({ status: "too_early", waitMinutes: 1 });
@@ -696,9 +703,6 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     await expect(listPendingSupportLoginEmailChanges()).resolves.toContainEqual(expect.objectContaining({ id: requestId, earliestApprovalAt: earliest, waitMinutes: 1 }));
     await expectUnchanged(user, session.id);
     expect(row).toMatchObject({ approvedAt: null, approvedById: null, cancelledAt: null });
-
-    // The database refuses an early approval written around the application too.
-    await expect(getDb().supportLoginEmailChangeRequest.update({ where: { id: requestId }, data: { approvedAt: new Date(), approvedById: approver.id } })).rejects.toThrow();
 
     // Once the 30 minutes have passed the second admin can approve.
     await ageRequest(requestId);
@@ -713,17 +717,83 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     const requester = await createAdmin();
     const approver = await createAdmin();
     const user = await createUser();
-    const expired = await getDb().supportLoginEmailChangeRequest.create({
+    // Times after the migration's cutoff (requests from before it are exempt), so the CHECK applies.
+    const createdAt = new Date(Date.now() + MINUTE_MS);
+    const request = await getDb().supportLoginEmailChangeRequest.create({
       data: {
         userId: user.id, previousEmail: user.email, newEmail: syntheticEmail("support-new"), reason: REASON, verificationNote: NOTE, requestedById: requester.id,
-        createdAt: new Date(Date.now() - 26 * HOUR_MS), expiresAt: new Date(Date.now() - 2 * HOUR_MS),
+        createdAt, expiresAt: new Date(createdAt.getTime() + 50 * MINUTE_MS),
       },
     });
-    await expect(getDb().supportLoginEmailChangeRequest.update({ where: { id: expired.id }, data: { approvedAt: new Date(), approvedById: approver.id } })).rejects.toThrow();
+    const approveAt = (minutes: number) => getDb().supportLoginEmailChangeRequest.update({
+      where: { id: request.id }, data: { approvedAt: new Date(createdAt.getTime() + minutes * MINUTE_MS), approvedById: approver.id },
+    });
+    await expect(approveAt(29)).rejects.toThrow();
+    await expect(approveAt(50)).rejects.toThrow();
     // Inside the window (30 minutes after the request, before it expires) the same write is allowed.
-    await expect(getDb().supportLoginEmailChangeRequest.update({
-      where: { id: expired.id }, data: { approvedAt: new Date(Date.now() - 3 * HOUR_MS), approvedById: approver.id },
-    })).resolves.toMatchObject({ approvedById: approver.id });
+    await expect(approveAt(40)).resolves.toMatchObject({ approvedById: approver.id });
+  });
+
+  it("shows the approver when a request has no notice record", async () => {
+    const requester = await createAdmin();
+    const user = await createUser();
+    const row = await getDb().supportLoginEmailChangeRequest.create({
+      data: {
+        userId: user.id, previousEmail: user.email, newEmail: syntheticEmail("support-new"), reason: REASON, verificationNote: NOTE, requestedById: requester.id,
+        expiresAt: new Date(Date.now() + HOUR_MS),
+      },
+    });
+    await expect(listPendingSupportLoginEmailChanges()).resolves.toContainEqual(expect.objectContaining({ id: row.id, noticeStatus: "unknown" }));
+  });
+
+  it("validates the approval-window CHECK in the migration even when an older request was approved within 30 minutes (migration replay)", async () => {
+    const add = /DO \$\$\nDECLARE[\s\S]*?END\n\$\$;/u.exec(MFA_REMOVED_AT_MIGRATION_SQL)?.[0];
+    const validate = /ALTER TABLE "SupportLoginEmailChangeRequest" VALIDATE CONSTRAINT[^;]*;/u.exec(MFA_REMOVED_AT_MIGRATION_SQL)?.[0];
+    expect(add).toContain("SupportLoginEmailChangeRequest_approval_window_check");
+    expect(validate).toBeDefined();
+    const requester = await createAdmin();
+    const approver = await createAdmin();
+    const oldUser = await createUser();
+    const newUser = await createUser();
+    const rollback = new Error("rollback the replay");
+    await expect(getDb().$transaction(async (tx) => {
+      // As before the migration: no CHECK, and a request approved one minute after it was stored (staging QA).
+      await tx.$executeRawUnsafe(`ALTER TABLE "SupportLoginEmailChangeRequest" DROP CONSTRAINT "SupportLoginEmailChangeRequest_approval_window_check"`);
+      const oldCreatedAt = new Date(Date.now() - 2 * HOUR_MS);
+      await tx.supportLoginEmailChangeRequest.create({
+        data: {
+          userId: oldUser.id, previousEmail: oldUser.email, newEmail: syntheticEmail("support-old"), reason: REASON, verificationNote: NOTE, requestedById: requester.id,
+          createdAt: oldCreatedAt, expiresAt: new Date(oldCreatedAt.getTime() + DAY_MS),
+          approvedAt: new Date(oldCreatedAt.getTime() + MINUTE_MS), approvedById: approver.id,
+        },
+      });
+      // The migration's statements: the constraint is added and validated without tripping over that row.
+      await tx.$executeRawUnsafe(add!);
+      await tx.$executeRawUnsafe(validate!);
+      const state = await tx.$queryRaw<Array<{ validated: boolean }>>`
+        SELECT convalidated AS validated FROM pg_constraint
+        WHERE conname = 'SupportLoginEmailChangeRequest_approval_window_check' AND conrelid = '"SupportLoginEmailChangeRequest"'::regclass`;
+      expect(state).toEqual([{ validated: true }]);
+      // The old row can still be updated (a later masking batch, say).
+      await tx.supportLoginEmailChangeRequest.updateMany({ where: { userId: oldUser.id }, data: { reason: `${REASON} (masked)` } });
+      // A request stored after the migration is still checked.
+      const createdAt = new Date(Date.now() + MINUTE_MS);
+      const fresh = await tx.supportLoginEmailChangeRequest.create({
+        data: {
+          userId: newUser.id, previousEmail: newUser.email, newEmail: syntheticEmail("support-new"), reason: REASON, verificationNote: NOTE, requestedById: requester.id,
+          createdAt, expiresAt: new Date(createdAt.getTime() + DAY_MS),
+        },
+      });
+      await tx.$executeRawUnsafe("SAVEPOINT early_approval");
+      await expect(tx.$executeRaw`UPDATE "SupportLoginEmailChangeRequest" SET "approvedAt" = ${new Date(createdAt.getTime() + MINUTE_MS)}, "approvedById" = ${approver.id} WHERE "id" = ${fresh.id}`).rejects.toThrow();
+      await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT early_approval");
+      throw rollback;
+    }, { timeout: 30_000 })).rejects.toBe(rollback);
+    // Everything above was rolled back: the migrated constraint is in place again.
+    const after = await getDb().$queryRaw<Array<{ validated: boolean }>>`
+      SELECT convalidated AS validated FROM pg_constraint
+      WHERE conname = 'SupportLoginEmailChangeRequest_approval_window_check' AND conrelid = '"SupportLoginEmailChangeRequest"'::regclass`;
+    expect(after).toEqual([{ validated: true }]);
   });
 
   it("masks addresses typed into the reason or note before other admins see the pending list (the audit keeps the text)", async () => {

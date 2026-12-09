@@ -123,7 +123,15 @@ export type PendingSupportLoginEmailChange = {
   earliestApprovalAt: Date;
   /** Whole minutes (rounded up) until `earliestApprovalAt`; 0 when it may be approved now. */
   waitMinutes: number;
+  /**
+   * Whether the request notice reached the provider: `sent`, `failed`, or
+   * `unknown` (no record: the process ended before sending, or the request
+   * predates A10-01). The 30-minute wait only helps when the owner was told.
+   */
+  noticeStatus: SupportLoginEmailNoticeStatus;
 };
+
+export type SupportLoginEmailNoticeStatus = "sent" | "failed" | "unknown";
 
 type TargetRefusal = "not_found" | "not_active" | "platform_role" | "has_mfa";
 type InputRefusal = "self" | "invalid_reason" | "invalid_note" | "invalid_email" | "email_mismatch";
@@ -179,11 +187,13 @@ export function supportLoginEmailWaitMinutes(createdAt: Date, now: Date) {
 /**
  * Masks every address-like word in a reason or note before the pending list
  * shows it to other platform admins (the form asks for no full address, but
- * nothing stops one being typed). The stored text and the audit entry keep
- * what was typed.
+ * nothing stops one being typed). The text is NFKC-normalized first, so the
+ * shown text may differ in width from what was typed. The stored text and the
+ * audit entry keep what was typed.
  */
 export function maskEmailsInSupportNote(text: string) {
-  return text.replace(/[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+@[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+/gu, (match) => {
+  // NFKC first: a full-width "＠" (Chinese input methods) or "﹫" becomes "@", full-width letters ASCII (review MINOR-3).
+  return text.normalize("NFKC").replace(/[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+@[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+/gu, (match) => {
     const trimmed = match.replace(/[.!?。！？]+$/u, "");
     return `${maskedOrPlaceholder(trimmed)}${match.slice(trimmed.length)}`;
   });
@@ -293,6 +303,7 @@ export async function listPendingSupportLoginEmailChanges(now = new Date()): Pro
     take: PENDING_LIST_LIMIT,
     select: {
       id: true, userId: true, previousEmail: true, newEmail: true, requestedById: true, reason: true, verificationNote: true, createdAt: true, expiresAt: true,
+      requestNoticeSentAt: true, requestNoticeFailedAt: true,
       user: { select: { email: true } },
     },
   });
@@ -309,6 +320,7 @@ export async function listPendingSupportLoginEmailChanges(now = new Date()): Pro
     expiresAt: row.expiresAt,
     earliestApprovalAt: supportLoginEmailEarliestApprovalAt(row.createdAt),
     waitMinutes: supportLoginEmailWaitMinutes(row.createdAt, now),
+    noticeStatus: row.requestNoticeSentAt ? "sent" : row.requestNoticeFailedAt ? "failed" : "unknown",
   }));
 }
 
@@ -426,13 +438,20 @@ export async function requestSupportLoginEmailChange(input: RequestInput): Promi
     if (isUniqueViolation(error)) return { status: "pending_exists" };
     throw error;
   }
-  if (outcome.notice) {
+  if (outcome.notice && outcome.requestId) {
     const notice = outcome.notice;
-    await sendNotice(input, notice.auditId, "requested", () => sendAccountLoginEmailSupportChangeRequestedNoticeEmail({
+    const delivered = await sendNotice(input, notice.auditId, "requested", () => sendAccountLoginEmailSupportChangeRequestedNoticeEmail({
       to: notice.to,
       maskedNewEmail: maskEmailRecipient(notice.newEmail),
+      minWaitMinutes: ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES,
       idempotencyKey: `account-login-email-support-requested:${notice.auditId}`,
     }));
+    // The approver sees whether the owner was told (review MINOR-2); never throws.
+    const now = new Date();
+    await getDb().supportLoginEmailChangeRequest.updateMany({
+      where: { id: outcome.requestId },
+      data: delivered ? { requestNoticeSentAt: now } : { requestNoticeFailedAt: now },
+    }).catch(() => undefined);
   }
   return { status: outcome.status, requestId: outcome.requestId };
 }
@@ -675,15 +694,16 @@ export async function cancelSupportLoginEmailChange(input: DecisionInput): Promi
 /* Notices                                                             */
 /* ------------------------------------------------------------------ */
 
-/** Sends one notice; never throws. A failure is audited (which mailbox, never its address). */
+/** Sends one notice; never throws, returns whether the provider accepted it. A failure is audited (which mailbox, never its address). */
 async function sendNotice(
   context: { actorId: string; userId: string } & AuditMeta,
   auditId: string,
   recipient: "requested" | "previous" | "new",
   send: () => Promise<unknown>,
-) {
+): Promise<boolean> {
   try {
     await send();
+    return true;
   } catch (error) {
     await getDb().auditLog.create({
       data: {
@@ -697,6 +717,7 @@ async function sendNotice(
         userAgent: context.userAgent ?? null,
       },
     }).catch(() => undefined);
+    return false;
   }
 }
 

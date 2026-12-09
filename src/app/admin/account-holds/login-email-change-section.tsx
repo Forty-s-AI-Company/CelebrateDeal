@@ -15,6 +15,7 @@ import {
   type AccountLoginEmailSupportDispute,
   type AccountLoginEmailSupportTarget,
   type PendingSupportLoginEmailChange,
+  type SupportLoginEmailNoticeStatus,
 } from "@/lib/account-login-email-support";
 
 const INPUT = "h-10 w-full rounded-md border border-border bg-white px-3 text-sm";
@@ -50,6 +51,12 @@ const ERRORS: Record<string, string> = {
   requester_not_allowed: `提出申請的管理員目前已不是有效的平台管理員，請取消這筆申請後重新提出，${UNCHANGED}`,
   account_changed: `申請後帳號的登入 Email 已經變了，請取消這筆申請後重新查詢，${UNCHANGED}`,
   retry: `系統忙碌，${UNCHANGED}請稍後再試一次。`,
+};
+
+const NOTICE_STATUS: Record<SupportLoginEmailNoticeStatus, string> = {
+  sent: "已送出到目前的登入 Email",
+  failed: "寄送失敗",
+  unknown: "沒有寄送紀錄",
 };
 
 function statusLabel(status: string) {
@@ -138,6 +145,7 @@ function PendingRequest({ request, viewerId }: { request: PendingSupportLoginEma
         <div><dt className="text-slate-500">目前登入 Email → 新登入 Email（遮罩）</dt><dd className="font-mono text-slate-900">{request.maskedCurrentEmail} → {request.maskedNewEmail}</dd></div>
         <div><dt className="text-slate-500">提出的管理員</dt><dd className="break-all font-mono text-slate-900">{request.requestedById}{own ? "（你）" : ""}</dd></div>
         <div><dt className="text-slate-500">提出時間／到期時間</dt><dd className="text-slate-900">{formatTime(request.createdAt)}／{formatTime(request.expiresAt)}</dd></div>
+        <div><dt className="text-slate-500">申請通知</dt><dd className="text-slate-900">{NOTICE_STATUS[request.noticeStatus]}</dd></div>
         <div><dt className="text-slate-500">最早可核准時間</dt><dd className="text-slate-900">{formatTime(request.earliestApprovalAt)}{request.waitMinutes > 0 ? `（還要等大約 ${request.waitMinutes} 分鐘）` : "（已可核准）"}</dd></div>
         <div className="sm:col-span-2"><dt className="text-slate-500">處理原因</dt><dd className="whitespace-pre-wrap text-slate-900">{request.reason}</dd></div>
         <div className="sm:col-span-2"><dt className="text-slate-500">工單與身分核對</dt><dd className="whitespace-pre-wrap text-slate-900">{request.verificationNote}</dd></div>
@@ -148,6 +156,12 @@ function PendingRequest({ request, viewerId }: { request: PendingSupportLoginEma
       ) : request.accountChanged ? null : request.waitMinutes > 0 ? (
         <p className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">申請送出後要等滿 {ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘才能核准（讓本人收到通知後有時間提出異議）。請在 {formatTime(request.earliestApprovalAt)} 之後重新整理這一頁，先確認沒有收到本人的異議再核准。</p>
       ) : (
+        <>
+        {request.noticeStatus === "sent" ? null : (
+          <p role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            注意：申請通知{request.noticeStatus === "failed" ? "寄送失敗" : "沒有寄送紀錄"}，本人可能不知道有這筆申請，{ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘的異議時間等於沒有作用。核准前請先用工單上已核對過的管道聯繫本人，確認確實是本人申請，並記在工單；無法確認就取消這筆申請。
+          </p>
+        )}
         <form action={approveSupportLoginEmailChangeAction} className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
           <CsrfField />
           <input type="hidden" name="requestId" value={request.id} />
@@ -163,6 +177,7 @@ function PendingRequest({ request, viewerId }: { request: PendingSupportLoginEma
             核准並變更登入 Email
           </FormSubmitButton>
         </form>
+        </>
       )}
       <form action={cancelSupportLoginEmailChangeAction}>
         <CsrfField />

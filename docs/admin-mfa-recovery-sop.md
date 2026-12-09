@@ -59,7 +59,7 @@ Audit log：
 2. 匯出最近登入與 audit log。
 3. 在 DB 中人工停用或刪除該 user 的 `UserMfaFactor` 與 `UserRecoveryCode`。
 4. revoke 該 user 所有 active sessions。
-5. （A10-01 起，刪除 `UserMfaFactor` 時資料庫 trigger 會自動把 `User.mfaRemovedAt` 設為當下時間，「客服變更登入 Email」工具靠它套用 7 天冷卻；不要手動清掉這個欄位。稽核仍然必寫，用來留下執行者與工單。）**必做：在第 3、4 步的同一個交易內**寫一筆 `AuditLog` 稽核，`action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <該 user 的 id>`、`actorId = <執行的 operator 帳號 id>`、`actorLabel = 'platform_admin'`，`after` 只放工單與核准編號（不放 Email、密碼、secret 或驗證碼）。範本：
+5. （A10-01 起，刪除 `UserMfaFactor` 時資料庫 trigger 會自動把 `User.mfaRemovedAt` 設為當下時間，「客服變更登入 Email」工具靠它套用 7 天冷卻；不要手動清掉這個欄位。**刪除時不得用 `TRUNCATE`，也不得在 `session_replication_role = replica` 的 session 裡刪除**：這兩種方式都會略過 trigger，欄位不會更新，冷卻也就失效。稽核仍然必寫，用來留下執行者與工單。）**必做：在第 3、4 步的同一個交易內**寫一筆 `AuditLog` 稽核，`action = 'mfa_admin_reset'`、`targetType = 'User'`、`targetId = <該 user 的 id>`、`actorId = <執行的 operator 帳號 id>`、`actorLabel = 'platform_admin'`，`after` 只放工單與核准編號（不放 Email、密碼、secret 或驗證碼）。範本：
 
    ```sql
    INSERT INTO "AuditLog" ("id", "actorId", "actorLabel", "action", "targetType", "targetId", "after")
