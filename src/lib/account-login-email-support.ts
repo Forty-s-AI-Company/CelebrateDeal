@@ -37,15 +37,20 @@ import { unusablePasswordHash } from "@/lib/password";
  *    `SupportLoginEmailChangeRequest` for 24 hours; a notice without a link
  *    goes to the CURRENT address (an owner who still reads it can object).
  * 2. `approveSupportLoginEmailChange`: a DIFFERENT platform admin retypes the
- *    masked new address; every condition is checked again under the user's
- *    row lock and the advisory locks on both addresses, then the change is
- *    applied. `cancelSupportLoginEmailChange`: any platform admin closes it.
+ *    masked new address, no earlier than 30 minutes after the request (the
+ *    notice must leave its owner time to object; A9-02 recheck NIT-5, also a
+ *    CHECK in the database); every condition is checked again under the
+ *    user's row lock and the advisory locks on both addresses, then the
+ *    change is applied. `cancelSupportLoginEmailChange`: any platform admin
+ *    closes it.
  *
  * Never for an admin's own account, an account with a platform role, an
  * account that is not active or has an MFA factor (its owner changes the
- * address after the MFA step-up), nor for an account in dispute: support
- * removed its MFA within 7 days (removal tool, hold release, or an operator's
- * manual reset recorded as `mfa_admin_reset`), it still has
+ * address after the MFA step-up), nor for an account in dispute: its MFA
+ * factor was removed within 7 days (`User.mfaRemovedAt`, stamped by a
+ * database trigger on every factor deletion, manual SQL included; or an
+ * audit entry of the removal tool, a hold release or an operator's manual
+ * reset recorded as `mfa_admin_reset`, for removals before that column), it still has
  * a usable revert / cancel link, or it is in the 7-day change lock after a
  * revert. Those wait, so a caller cannot chain "remove my MFA" with "move my
  * mailbox", nor take a revert window away from the owner.
@@ -68,16 +73,25 @@ export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTICE_FAILED_AUDIT_ACTION = "account_l
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH = 10;
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH = 500;
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS = 24;
+/**
+ * The shortest time between a request and its approval, so the owner who
+ * still reads the current mailbox can object to the notice. The CHECK
+ * "SupportLoginEmailChangeRequest_approval_window_check" (migration
+ * 20261211100000) repeats this value.
+ */
+export const ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES = 30;
 /** How long after support removed an account's MFA this tool refuses it. */
 export const ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS = 7;
 const REQUEST_TTL_MS = ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS * 60 * 60 * 1_000;
+const MINUTE_MS = 60 * 1_000;
+const MIN_WAIT_MS = ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES * MINUTE_MS;
 const MFA_REMOVAL_COOLDOWN_MS = ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS * 24 * 60 * 60 * 1_000;
 const PENDING_LIST_LIMIT = 50;
 const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
 
 type Tx = Prisma.TransactionClient;
 type AuditMeta = { ipAddress?: string | null; userAgent?: string | null };
-type DisputeReader = Pick<Prisma.TransactionClient, "auditLog" | "userEmailChangeRequest">;
+type DisputeReader = Pick<Prisma.TransactionClient, "auditLog" | "user" | "userEmailChangeRequest">;
 
 /** Why an account is in dispute and must wait. */
 export type AccountLoginEmailSupportDispute = "recent_mfa_removal" | "revert_window_open" | "change_locked";
@@ -100,10 +114,15 @@ export type PendingSupportLoginEmailChange = {
   /** The account's address moved since the request: approval will refuse it. */
   accountChanged: boolean;
   requestedById: string;
+  /** Free text with every address-like word masked (review NIT-4). */
   reason: string;
   verificationNote: string;
   createdAt: Date;
   expiresAt: Date;
+  /** `createdAt` plus the minimum wait: no approval before it. */
+  earliestApprovalAt: Date;
+  /** Whole minutes (rounded up) until `earliestApprovalAt`; 0 when it may be approved now. */
+  waitMinutes: number;
 };
 
 type TargetRefusal = "not_found" | "not_active" | "platform_role" | "has_mfa";
@@ -127,6 +146,7 @@ export type SupportLoginEmailApproveStatus =
   | AccountLoginEmailSupportDispute
   | "not_pending"
   | "own_request"
+  | "too_early"
   | "actor_not_allowed"
   | "requester_not_allowed"
   | "confirmation_mismatch"
@@ -141,7 +161,33 @@ export type SupportLoginEmailApproveResult = {
   status: SupportLoginEmailApproveStatus;
   /** The founder's workspace kept its old address (another workspace uses the new one): support follows up. */
   vendorNotSynced?: boolean;
+  /** With `too_early`: whole minutes (rounded up, at least 1) until the request may be approved. */
+  waitMinutes?: number;
 };
+
+/** The earliest moment a request stored at `createdAt` may be approved. */
+export function supportLoginEmailEarliestApprovalAt(createdAt: Date) {
+  return new Date(createdAt.getTime() + MIN_WAIT_MS);
+}
+
+/** Whole minutes (rounded up) from `now` until the request may be approved; 0 when it may be now. */
+export function supportLoginEmailWaitMinutes(createdAt: Date, now: Date) {
+  const remaining = supportLoginEmailEarliestApprovalAt(createdAt).getTime() - now.getTime();
+  return remaining > 0 ? Math.ceil(remaining / MINUTE_MS) : 0;
+}
+
+/**
+ * Masks every address-like word in a reason or note before the pending list
+ * shows it to other platform admins (the form asks for no full address, but
+ * nothing stops one being typed). The stored text and the audit entry keep
+ * what was typed.
+ */
+export function maskEmailsInSupportNote(text: string) {
+  return text.replace(/[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+@[^\s@<>()[\]{}"'`,;:，。、：；（）「」]+/gu, (match) => {
+    const trimmed = match.replace(/[.!?。！？]+$/u, "");
+    return `${maskedOrPlaceholder(trimmed)}${match.slice(trimmed.length)}`;
+  });
+}
 
 function maskedOrPlaceholder(email: string) {
   try {
@@ -186,6 +232,10 @@ export async function lookupAccountForLoginEmailChange(input: { email: unknown; 
  */
 export async function loginEmailSupportDispute(db: DisputeReader, userId: string, now = new Date()): Promise<AccountLoginEmailSupportDispute | null> {
   const since = new Date(now.getTime() - MFA_REMOVAL_COOLDOWN_MS);
+  // Stamped by the database on every factor deletion, a hand-made one included.
+  const stamped = await db.user.findUnique({ where: { id: userId }, select: { mfaRemovedAt: true } });
+  if (stamped?.mfaRemovedAt && stamped.mfaRemovedAt >= since) return "recent_mfa_removal";
+  // Removals from before the column existed are known from the audit log only.
   const removal = await db.auditLog.findFirst({
     where: {
       targetType: "User",
@@ -253,10 +303,12 @@ export async function listPendingSupportLoginEmailChanges(now = new Date()): Pro
     maskedNewEmail: maskedOrPlaceholder(row.newEmail),
     accountChanged: row.user.email !== row.previousEmail,
     requestedById: row.requestedById,
-    reason: row.reason,
-    verificationNote: row.verificationNote,
+    reason: maskEmailsInSupportNote(row.reason),
+    verificationNote: maskEmailsInSupportNote(row.verificationNote),
     createdAt: row.createdAt,
     expiresAt: row.expiresAt,
+    earliestApprovalAt: supportLoginEmailEarliestApprovalAt(row.createdAt),
+    waitMinutes: supportLoginEmailWaitMinutes(row.createdAt, now),
   }));
 }
 
@@ -454,7 +506,8 @@ type ApproveOutcome = { result: SupportLoginEmailApproveResult; notice: ChangedN
  * lock, then the advisory locks on both addresses (the order every login
  * email writer uses). Everything is checked again: the approver (an active
  * platform admin with a factor, not the requester), the requester (still
- * one), the request (open, not expired), the retyped masked new address, the
+ * one), the request (open, not expired, stored at least 30 minutes ago:
+ * `too_early` with the minutes left otherwise), the retyped masked new address, the
  * account (same address as when requested, active, no platform role, no
  * factor, not in dispute) and the new address (not used or reserved by
  * another account). Then: the address (unverified), an unusable password,
@@ -496,6 +549,9 @@ async function approveInTransaction(tx: Tx, input: DecisionInput & { confirmatio
   const request = await lockOpenRequest(tx, input.requestId);
   const now = new Date();
   if (!request || request.expiresAt <= now) return done("not_pending");
+  // The owner gets the request notice first and needs time to object.
+  const waitMinutes = supportLoginEmailWaitMinutes(request.createdAt, now);
+  if (waitMinutes > 0) return { result: { status: "too_early", waitMinutes }, notice: null };
   if (!await isActivePlatformAdmin(tx, request.requestedById)) return done("requester_not_allowed");
   if (!confirmationMatches(input.confirmation, request.newEmail)) return done("confirmation_mismatch");
   const target = await readTarget(tx, request.userId);
