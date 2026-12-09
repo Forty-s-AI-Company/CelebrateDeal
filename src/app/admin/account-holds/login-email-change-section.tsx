@@ -54,7 +54,7 @@ const ERRORS: Record<string, string> = {
 };
 
 const NOTICE_STATUS: Record<SupportLoginEmailNoticeStatus, string> = {
-  sent: "已送出到目前的登入 Email",
+  sent: "寄件服務已接受（不代表本人已收到）",
   failed: "寄送失敗",
   unknown: "沒有寄送紀錄",
 };

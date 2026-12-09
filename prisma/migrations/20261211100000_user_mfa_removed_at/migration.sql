@@ -31,7 +31,8 @@
 --    release that removes the factor, and manual SQL (TRUNCATE and sessions
 --    in `session_replication_role = replica` skip row triggers; the SOP says
 --    so). The audit check stays as well (rows from before this migration have
---    no stamp). SECURITY INVOKER, with a fixed search_path.
+--    no stamp). SECURITY INVOKER, with a fixed search_path; nothing in this
+--    file names a schema (A10-01 recheck BLOCKER-1).
 --
 --    Backfill, conservative: an account that has no factor now but whose
 --    audit log shows it once enrolled one (`mfa_enabled`) lost that factor at
@@ -48,7 +49,11 @@
 -- ACCESS EXCLUSIVE on "User" until COMMIT, so sign-ins wait for the backfill,
 -- which updates only accounts without a factor that once enrolled one (few
 -- rows). lock_timeout 5s bounds every wait; a timeout rolls everything back
--- and the migration can be run again.
+-- and the migration can be run again. A support login email request stored
+-- while this runs locks its "User" row before the request table, the reverse
+-- of this file, so PostgreSQL may abort one side as a deadlock: do not use
+-- that tool during the deployment, and if the migration is the one aborted,
+-- `migrate resolve --rolled-back` and run it again.
 --
 -- Forward-only and additive: three nullable columns, one function, one
 -- trigger, one CHECK; the backfill only sets the new column.
@@ -81,13 +86,19 @@ ALTER TABLE "SupportLoginEmailChangeRequest" VALIDATE CONSTRAINT "SupportLoginEm
 -- AlterTable
 ALTER TABLE "User" ADD COLUMN "mfaRemovedAt" TIMESTAMP(3);
 
+-- "User" is looked up in the schema of the table that fired the trigger
+-- (TG_TABLE_SCHEMA): migrations run in whatever schema DATABASE_URL names
+-- (`public` on staging/Production, `wp18_ci`/`wp17_ci` in CI), and
+-- "UserMfaFactor" always sits next to "User". search_path is fixed to
+-- pg_catalog and pg_temp, so no other schema is consulted.
 CREATE FUNCTION mark_user_mfa_removed() RETURNS TRIGGER LANGUAGE plpgsql
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   -- When the user itself is being deleted (ON DELETE CASCADE) the row is
   -- already gone and this updates nothing.
-  UPDATE public."User" SET "mfaRemovedAt" = (pg_catalog.now() AT TIME ZONE 'UTC') WHERE "id" = OLD."userId";
+  EXECUTE pg_catalog.format('UPDATE %I."User" SET "mfaRemovedAt" = $1 WHERE "id" = $2', TG_TABLE_SCHEMA)
+    USING (pg_catalog.now() AT TIME ZONE 'UTC'), OLD."userId";
   RETURN OLD;
 END $$;
 

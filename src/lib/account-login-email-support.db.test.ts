@@ -852,6 +852,46 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     await storedRequest(user, requester.id, syntheticEmail("support-new"));
   });
 
+  it("stamps the account in the schema of the factor table that fired the trigger, whatever the caller's search_path", async () => {
+    // CI deploys the migrations into wp18_ci / wp17_ci, not public (A10-01 recheck BLOCKER-1).
+    const [fn] = await getDb().$queryRaw<Array<{ config: string[] | null; source: string; schema: string }>>`
+      SELECT p.proconfig AS config, p.prosrc AS source, n.nspname AS schema
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE p.proname = 'mark_user_mfa_removed' AND n.nspname = current_schema()`;
+    expect(fn).toBeDefined();
+    expect(fn!.config).toEqual(["search_path=pg_catalog, pg_temp"]);
+    expect(fn!.source).not.toMatch(/public/u);
+    expect(fn!.source).toContain("TG_TABLE_SCHEMA");
+    expect(fn!.schema).toMatch(/^[a-z0-9_]+$/u);
+    expect(MFA_REMOVED_AT_MIGRATION_SQL).not.toMatch(/\bpublic\./u);
+
+    const user = await createUser();
+    const probe = `a10_probe_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const home = `"${fn!.schema}"`;
+    const rollback = new Error("rollback the probe schema");
+    await expect(getDb().$transaction(async (tx) => {
+      // A second schema holding its own "User" and "UserMfaFactor", wired to the same function.
+      await tx.$executeRawUnsafe(`CREATE SCHEMA "${probe}"`);
+      await tx.$executeRawUnsafe(`CREATE TABLE "${probe}"."User" ("id" TEXT PRIMARY KEY, "mfaRemovedAt" TIMESTAMP(3))`);
+      await tx.$executeRawUnsafe(`CREATE TABLE "${probe}"."UserMfaFactor" ("userId" TEXT NOT NULL)`);
+      await tx.$executeRawUnsafe(`CREATE TRIGGER probe_marks AFTER DELETE ON "${probe}"."UserMfaFactor" FOR EACH ROW EXECUTE FUNCTION ${home}.mark_user_mfa_removed()`);
+      await tx.$executeRawUnsafe(`INSERT INTO "${probe}"."User" ("id") VALUES ($1)`, user.id);
+      await tx.$executeRawUnsafe(`INSERT INTO "${probe}"."UserMfaFactor" ("userId") VALUES ($1)`, user.id);
+      // The caller's search_path names neither schema.
+      await tx.$executeRawUnsafe("SET LOCAL search_path = pg_catalog");
+      await tx.$executeRawUnsafe(`DELETE FROM "${probe}"."UserMfaFactor" WHERE "userId" = $1`, user.id);
+      const rows = await tx.$queryRawUnsafe<Array<{ probe: Date | null; home: Date | null }>>(
+        `SELECT (SELECT "mfaRemovedAt" FROM "${probe}"."User" WHERE "id" = $1) AS probe,
+                (SELECT "mfaRemovedAt" FROM ${home}."User" WHERE "id" = $1) AS home`,
+        user.id,
+      );
+      expect(rows[0]!.probe).toBeInstanceOf(Date);
+      expect(rows[0]!.home).toBeNull();
+      throw rollback;
+    }, { timeout: 30_000 })).rejects.toBe(rollback);
+    expect(await mfaRemovedAt(user.id)).toBeNull();
+  });
+
   it("still deletes an account that has a factor (the cascade leaves the trigger nothing to stamp)", async () => {
     const user = await createUser();
     await withFactor(user.id);

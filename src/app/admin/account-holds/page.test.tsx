@@ -194,7 +194,7 @@ describe("/admin/account-holds login email change (A9-02)", () => {
     expect(html).toContain("取消這筆申請");
     expect(html).toContain("最早可核准時間");
     expect(html).toContain("（已可核准）");
-    expect(html).toContain("已送出到目前的登入 Email");
+    expect(html).toContain("寄件服務已接受（不代表本人已收到）");
     expect(html).not.toContain("本人可能不知道有這筆申請");
     expect(html.replaceAll("s***@example.test", "").replaceAll("n***@example.test", "")).not.toContain("@example.test");
   });
