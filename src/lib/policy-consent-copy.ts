@@ -25,10 +25,14 @@ import { publicPolicies } from "@/lib/public-policy-content";
  * - Terms and privacy notice (`merchant_registration`,
  *   `vendor_member_invitation`): the accepted versions and links, only once
  *   the account's login address is verified, so nothing goes to an
- *   unverified address. Every path that sets `User.emailVerifiedAt`
- *   schedules it: the verification link, a completed password reset, an
- *   accepted member invitation (new or existing account) and a completed
- *   login email change.
+ *   unverified address. It is scheduled when an action verifies the address
+ *   for the first time: the verification link, a completed password reset,
+ *   an accepted member invitation (new account, or an existing one that was
+ *   unverified) and a completed login email change of an unverified
+ *   account. An account verified earlier gets no copy of an old consent
+ *   from a later reset, invitation or email change (recheck MINOR-N1); nor
+ *   does the email-change revert link, which restores an address the
+ *   account already had.
  *
  * Everything comes from server records: the consent row names the account,
  * vendor and versions; the recipient is that account's current login address
@@ -42,7 +46,10 @@ import { publicPolicies } from "@/lib/public-policy-content";
  * is transactional platform mail sent directly (like the account security
  * notices), outside the vendor e-mail queue and its daily limit. A failed send
  * never undoes the consent: a transient failure is retried once after a short
- * pause, then the row is left `failed`. The email-deliveries job
+ * pause, then the row is left `failed`. A 409 on the idempotency key is
+ * uncertain (the provider may still be handling an earlier call, or that call
+ * may later fail), so it is left `failed` with `lastErrorCode = "uncertain"`
+ * rather than recorded as sent (recheck NIT-N1). The email-deliveries job
  * (`retryPolicyConsentCopies`) sends `failed` rows and `sending` rows idle for
  * 15 minutes again, at most 3 rounds and only within 23 hours (inside the
  * provider's 24-hour idempotency window); after that it marks the row
@@ -261,10 +268,12 @@ function isRetryable(error: unknown) {
 }
 
 /**
- * 409 on this idempotency key: the provider already has (or is still
- * handling) a request with it, i.e. an earlier call of ours went through.
+ * 409 on this idempotency key: the provider is still handling an earlier call
+ * with it, or that call carried another body. Whether a mail went out is
+ * unknown, so the job asks again later under the same key, which either
+ * returns the earlier result or sends once.
  */
-function isAlreadyAccepted(error: unknown) {
+function isIdempotencyConflict(error: unknown) {
   return error instanceof TransactionalEmailError && error.code === "provider_rejected" && error.providerStatus === 409;
 }
 
@@ -288,7 +297,7 @@ async function deliver(consent: ConsentForCopy, message: CopyMessage, sleep: Sle
       });
       return { sent: true, providerMessageId: sent.id, attempts };
     } catch (error) {
-      if (isAlreadyAccepted(error)) return { sent: true, providerMessageId: null, attempts };
+      if (isIdempotencyConflict(error)) return { sent: false, errorCode: "uncertain", attempts };
       lastError = error;
       if (!isRetryable(error)) break;
     }

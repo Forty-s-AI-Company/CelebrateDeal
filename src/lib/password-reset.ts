@@ -224,6 +224,8 @@ export async function consumePasswordResetToken(token: string, password: string)
       return {
         tokenId: resetToken.id,
         userId: resetToken.userId,
+        // This reset is what proves the mailbox (the update above set it).
+        verifiedNow: !resetToken.user.emailVerifiedAt,
       };
     },
     PASSWORD_RESET_TRANSACTION_OPTIONS,
@@ -241,9 +243,11 @@ export async function consumePasswordResetToken(token: string, password: string)
     targetId: consumed.tokenId,
     after: auditSnapshot({ userId: consumed.userId }),
   });
-  // A10-07: a completed reset proves the login mailbox; an account that had
-  // not verified it yet gets its terms copy now (once per consent; never throws).
-  scheduleRegistrationPolicyConsentCopies(consumed.userId);
+  // A10-07 (recheck MINOR-N1): only when this reset is what verified the
+  // login address does the account get its terms copy (once per consent;
+  // never throws). An account verified earlier was sent its copy then, or
+  // accepted before copies existed, and gets no old copy out of the blue.
+  if (consumed.verifiedNow) scheduleRegistrationPolicyConsentCopies(consumed.userId);
 
   return { ok: true as const, userId: consumed.userId };
 }

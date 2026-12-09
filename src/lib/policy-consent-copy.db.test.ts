@@ -297,19 +297,38 @@ describe("封測合作協議 copy after acceptance", () => {
     expect(mail.html).not.toContain("<script>");
   });
 
-  it("treats a 409 on the idempotency key as already sent, and waits before retrying a 429", async () => {
+  it("leaves a 409 on the idempotency key to the job as uncertain, and waits before retrying a 429", async () => {
     const vendor = await createVendor("409 商家");
     const owner = await createUser("Conflict");
     await addOwner(vendor.id, owner.id);
-    await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+    const consent = await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
     providerFailures.push(429, 409);
 
-    await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep)).resolves.toEqual({ status: "sent" });
+    await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep)).resolves.toEqual({ status: "failed", errorCode: "uncertain" });
     expect(provider).toHaveBeenCalledTimes(2);
     expect(noSleep).toHaveBeenCalledTimes(1);
     expect(noSleep).toHaveBeenCalledWith(POLICY_CONSENT_COPY_RETRY_DELAY_MS);
-    const consent = await db.userPolicyConsent.findFirstOrThrow({ where: { userId: owner.id, vendorId: vendor.id } });
-    expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "sent", attemptCount: 2, providerMessageId: null, sentAt: expect.any(Date) });
+    // Not recorded as sent: whether the earlier call went out is unknown.
+    expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "failed", attemptCount: 2, lastErrorCode: "uncertain", providerMessageId: null, sentAt: null });
+    expect(monitoring.capture).not.toHaveBeenCalled();
+
+    // The job asks again under the same key; the provider answers it once.
+    await expect(retryPolicyConsentCopies({ sleep: noSleep })).resolves.toMatchObject({ sent: 1, failed: 0, exhausted: 0 });
+    expect(sent.map((mail) => mail.to)).toEqual([owner.email]);
+    expect(idempotencyKeys).toEqual([`policy-consent-copy:${consent.id}`]);
+    expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "sent", retryCount: 1, lastErrorCode: null, sentAt: expect.any(Date) });
+  });
+
+  it("does not call the provider a second time in the same send after a 409", async () => {
+    const vendor = await createVendor("409 首次商家");
+    const owner = await createUser("ConflictFirst");
+    await addOwner(vendor.id, owner.id);
+    await db.userPolicyConsent.create({ data: { userId: owner.id, vendorId: vendor.id, context: BETA_AGREEMENT_CONTEXT, agreementVersion: BETA_AGREEMENT_VERSION } });
+    providerFailures.push(409);
+
+    await expect(sendBetaAgreementCopy({ userId: owner.id, vendorId: vendor.id, agreementVersion: BETA_AGREEMENT_VERSION }, db, noSleep)).resolves.toEqual({ status: "failed", errorCode: "uncertain" });
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(noSleep).not.toHaveBeenCalled();
   });
 
   it("never fails the caller when scheduling fails", async () => {
@@ -421,6 +440,22 @@ describe("terms and privacy copy after registration", () => {
     expect(sent.filter((mail) => mail.subject === "CelebrateDeal｜你已同意的使用條款與隱私通知版本")).toHaveLength(1);
   });
 
+  it("sends no copy of an old consent when an account verified earlier resets its password", async () => {
+    const versions = merchantRegistrationPolicyVersions();
+    const vendor = await createVendor("已驗證重設商家");
+    // Verified long ago; its consent predates copies, so it has no copy row.
+    const user = await createUser("ResetVerified", { emailVerifiedAt: new Date(Date.now() - 30 * 24 * 60 * MINUTE) });
+    const consent = await db.userPolicyConsent.create({ data: { userId: user.id, vendorId: vendor.id, context: "merchant_registration", termsVersion: versions.termsVersion, privacyVersion: versions.privacyVersion } });
+    const reset = await createPasswordResetToken({ email: user.email });
+
+    await expect(consumePasswordResetToken(reset!.token, "synthetic-new-password-123")).resolves.toMatchObject({ ok: true });
+    expect(state.deferred).toHaveLength(0);
+    await runDeferred();
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(await db.policyConsentCopyEmail.count({ where: { consentId: consent.id } })).toBe(0);
+  });
+
   it("never sends one account's consent to another account", async () => {
     const versions = merchantRegistrationPolicyVersions();
     const vendor = await createVendor("兩人商家");
@@ -460,6 +495,48 @@ describe("terms and privacy copy after registration", () => {
     expect(copies[0]!.text).toContain(`版本 ${versions.termsVersion}`);
     const user = await db.user.findUniqueOrThrow({ where: { email }, select: { id: true } });
     expect(await db.policyConsentCopyEmail.count({ where: { consent: { userId: user.id, context: "vendor_member_invitation" } } })).toBe(1);
+  });
+
+  /** An existing account (owner of its own workspace, with a registration consent and no copy yet) signed in and invited to another vendor. */
+  async function inviteExistingAccount(label: string, emailVerifiedAt: Date | null) {
+    const versions = merchantRegistrationPolicyVersions();
+    const vendor = await createVendor(`${label} 邀請方`);
+    const inviter = await createUser(`${label}Inviter`, { emailVerifiedAt: new Date() });
+    await addOwner(vendor.id, inviter.id);
+    const home = await createVendor(`${label} 自家`);
+    const invitee = await createUser(label, { emailVerifiedAt });
+    await addOwner(home.id, invitee.id);
+    const consent = await db.userPolicyConsent.create({ data: { userId: invitee.id, vendorId: home.id, context: "merchant_registration", termsVersion: versions.termsVersion, privacyVersion: versions.privacyVersion } });
+    const invitation = await createVendorMemberInvitation(db, { vendorId: vendor.id, invitedByUserId: inviter.id, email: invitee.email, name: label, role: "support" });
+    await signIn(invitee.id, home.id);
+    const form = new FormData();
+    form.set("token", invitation.token);
+    sent.length = 0;
+    provider.mockClear();
+    return { invitee, consent, form };
+  }
+
+  it("sends no copy of an old consent when an account verified earlier accepts an invitation", async () => {
+    const { consent, form } = await inviteExistingAccount("InviteVerified", new Date(Date.now() - 30 * 24 * 60 * MINUTE));
+
+    await expect(outcome(() => acceptVendorMemberInvitationAction(form))).resolves.toBe("redirect:/dashboard");
+    expect(state.deferred).toHaveLength(0);
+    await runDeferred();
+
+    expect(provider).not.toHaveBeenCalled();
+    expect(await db.policyConsentCopyEmail.count({ where: { consentId: consent.id } })).toBe(0);
+  });
+
+  it("sends exactly one copy when accepting an invitation is what verifies an existing account", async () => {
+    const { invitee, consent, form } = await inviteExistingAccount("InviteUnverified", null);
+
+    await expect(outcome(() => acceptVendorMemberInvitationAction(form))).resolves.toBe("redirect:/dashboard");
+    await runDeferred();
+
+    expect((await db.user.findUniqueOrThrow({ where: { id: invitee.id } })).emailVerifiedAt).toBeInstanceOf(Date);
+    const copies = sent.filter((mail) => mail.subject === "CelebrateDeal｜你已同意的使用條款與隱私通知版本");
+    expect(copies.map((mail) => mail.to)).toEqual([invitee.email]);
+    expect(await db.policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "sent" });
   });
 });
 

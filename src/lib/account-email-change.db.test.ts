@@ -11,6 +11,12 @@ import { getDb } from "@/lib/db";
  * Resend provider is a stubbed `fetch`.
  */
 const auth = vi.hoisted(() => ({ requireAuth: vi.fn() }));
+// A10-07: work scheduled with `after()` is collected here and run by the test that checks it.
+const deferred = vi.hoisted(() => [] as Array<() => Promise<void> | void>);
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(),
+  after: (callback: () => Promise<void> | void) => { deferred.push(callback); },
+}));
 vi.mock("next/headers", () => ({
   headers: vi.fn(async () => new Headers({ "user-agent": "synthetic-agent" })),
   cookies: vi.fn(async () => ({ get: () => undefined, set: vi.fn(), delete: vi.fn() })),
@@ -40,6 +46,7 @@ import { hashPasswordAsync, isUnusablePasswordHash, verifyPasswordAsync } from "
 import { consumePasswordResetToken, createPasswordResetToken, sendPasswordResetLink } from "@/lib/password-reset";
 import { acceptVendorMemberInvitation, createVendorMemberInvitation } from "@/lib/vendor-member-invitation";
 import { EMAIL_CHANGE_EMAIL_PURPOSE } from "@/lib/mfa-enrollment-email";
+import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content";
 
 const created = { userIds: [] as string[], vendorIds: [] as string[], emails: [] as string[] };
 const sent: Array<{ to: string; subject: string; text: string; html: string }> = [];
@@ -171,6 +178,7 @@ async function usableResetTokens(userId: string) {
 
 beforeEach(() => {
   sent.length = 0;
+  deferred.length = 0;
   provider.mockClear();
   auth.requireAuth.mockReset();
   // Signing secrets are stubbed here, never inherited from the shell.
@@ -1210,3 +1218,41 @@ describe("reverting a login email change (PostgreSQL)", () => {
   });
 });
 
+describe("terms copy after a login email change (A10-07)", () => {
+  const COPY_SUBJECT = "CelebrateDeal｜你已同意的使用條款與隱私通知版本";
+
+  /** A founder with a registration consent that has no copy yet. */
+  async function founderWithConsent(emailVerifiedAt: Date | null) {
+    const user = await createUser({ emailVerifiedAt });
+    const vendor = await createFounderVendor(user);
+    const versions = merchantRegistrationPolicyVersions();
+    const consent = await getDb().userPolicyConsent.create({
+      data: { userId: user.id, vendorId: vendor.id, context: "merchant_registration", termsVersion: versions.termsVersion, privacyVersion: versions.privacyVersion },
+    });
+    return { user, consent };
+  }
+
+  async function runDeferred() {
+    for (const callback of deferred.splice(0)) await callback();
+  }
+
+  it("sends the copy once, to the new address, when the change is what verifies the account", async () => {
+    const { user, consent } = await founderWithConsent(null);
+    const newEmail = syntheticEmail("copy-new");
+    await changeEmail(user, newEmail);
+    await runDeferred();
+
+    expect(sent.filter((mail) => mail.subject === COPY_SUBJECT).map((mail) => mail.to)).toEqual([newEmail]);
+    expect(await getDb().policyConsentCopyEmail.findUniqueOrThrow({ where: { consentId: consent.id } })).toMatchObject({ status: "sent" });
+  });
+
+  it("sends no copy of an old consent when an account verified earlier changes its address", async () => {
+    const { user, consent } = await founderWithConsent(new Date(Date.now() - 30 * DAY_MS));
+    await changeEmail(user, syntheticEmail("copy-verified"));
+    expect(deferred).toHaveLength(0);
+    await runDeferred();
+
+    expect(sent.filter((mail) => mail.subject === COPY_SUBJECT)).toEqual([]);
+    expect(await getDb().policyConsentCopyEmail.count({ where: { consentId: consent.id } })).toBe(0);
+  });
+});
