@@ -65,7 +65,7 @@ describe("course payout page source attribution", () => {
         recipient: { include: { vendorMember: { include: { user: true } } } },
       },
     });
-    expect(html).toContain("課程 F/G payable");
+    expect(html).toContain("課程分潤應付");
     expect(html).toContain("待處理筆數");
     expect(html).toContain("$50");
     expect(html).toContain("$100");

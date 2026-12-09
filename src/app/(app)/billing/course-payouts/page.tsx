@@ -30,7 +30,7 @@ export default async function MerchantCoursePayoutsPage() {
     <>
       <PageHeader
         title="課程分潤"
-        description="檢視課程分潤的 gross、net reference、應付金額、退款／dispute ledger 與人工出款結果。此頁為商家唯讀對帳，不會執行付款。"
+        description="檢視課程分潤的銷售總額、淨額參考、應付金額、退款／爭議帳目與人工出款結果。此頁為商家唯讀對帳，不會執行付款。"
       />
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card><p className="text-sm font-medium text-slate-500">最近月結</p><p className="mt-2 text-3xl font-bold text-slate-950">{payouts.length}</p><p className="mt-1 text-xs text-slate-500">最多顯示最近 100 筆</p></Card>
@@ -39,7 +39,7 @@ export default async function MerchantCoursePayoutsPage() {
       </div>
 
       {payouts.length === 0 ? (
-        <EmptyState title="尚無課程分潤月結" description="含有 F/G allocation 的課程交易完成月結後，商家財務可在這裡檢視對帳資料。" />
+        <EmptyState title="尚無課程分潤月結" description="含有課程分潤的課程交易完成月結後，商家財務可在這裡檢視對帳資料。" />
       ) : (
         <Card className="overflow-x-auto p-0">
           <table className="w-full min-w-[1120px] text-sm">
@@ -56,7 +56,7 @@ export default async function MerchantCoursePayoutsPage() {
                   <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</td>
                   <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{payout.status}</Badge></td>
                   <td className="px-5 py-4 text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? "尚未記錄"}</td>
-                  <td className="px-5 py-4"><Link href={`/billing/course-payouts/${encodeURIComponent(payout.id)}`} className="font-semibold text-primary hover:underline">查看 ledger</Link></td>
+                  <td className="px-5 py-4"><Link href={`/billing/course-payouts/${encodeURIComponent(payout.id)}`} className="font-semibold text-primary hover:underline">查看帳目</Link></td>
                 </tr>
               ))}
             </tbody>

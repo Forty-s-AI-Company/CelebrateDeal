@@ -57,7 +57,7 @@ async function findPendingInvoiceCheckout(
 }
 
 const paymentMessages: Record<string, string> = {
-  checkout: "付款交易已建立，請依下方付款方式完成付款；系統只會在收到可信 webhook 後標記已付款。",
+  checkout: "付款交易已建立，請依下方付款方式完成付款；系統只會在收到可信的系統通知後標記已付款。",
   paid: "已收到付款通知，這筆帳單已更新為已付款。",
   not_payable: "這筆帳單目前不是可付款狀態。",
   conflict: "付款交易狀態與帳單不一致，系統已停止建立新交易，請交由客服處理。",

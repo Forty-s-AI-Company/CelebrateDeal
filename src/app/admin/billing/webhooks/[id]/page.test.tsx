@@ -85,7 +85,7 @@ describe("/admin/billing/webhooks/[id] route", () => {
       take: 20,
     });
     expect(mocks.reconcileWebhookEvent).toHaveBeenCalledExactlyOnceWith(event);
-    expect(html).toContain("Webhook 詳情");
+    expect(html).toContain("系統通知詳情");
     expect(html).toContain("匯出對帳 JSON");
     // A9-a: a plain navigation (no `download`) so a stale step-up can reach
     // /mfa/verify; the route itself sends content-disposition: attachment.

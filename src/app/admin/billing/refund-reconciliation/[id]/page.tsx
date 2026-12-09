@@ -77,7 +77,7 @@ export default async function AdminBillingRefundReconciliationPage({
         />
         <Card>
           <p className="text-sm leading-6 text-slate-600">
-            此交易使用尚未支援的付款 provider，系統不會顯示或執行 PayUni Sandbox 對帳操作。
+            此交易使用尚未支援的付款服務，系統不會顯示或執行 PayUni Sandbox 對帳操作。
           </p>
         </Card>
       </>
@@ -214,7 +214,7 @@ export default async function AdminBillingRefundReconciliationPage({
           <dl className="mt-4 grid gap-3 text-sm">
             <div className="flex justify-between gap-4"><dt className="text-slate-500">商家</dt><dd className="font-semibold text-slate-950">{transaction.vendor.name}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">訂單編號</dt><dd className="font-mono text-xs text-slate-950">{transaction.orderNumber ?? "-"}</dd></div>
-            <div className="flex justify-between gap-4"><dt className="text-slate-500">Provider 交易序號</dt><dd className="text-slate-950">{transaction.providerTradeNo ? "已保存（不在此頁顯示）" : "缺少"}</dd></div>
+            <div className="flex justify-between gap-4"><dt className="text-slate-500">付款服務交易序號</dt><dd className="text-slate-950">{transaction.providerTradeNo ? "已保存（不在此頁顯示）" : "缺少"}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">原始金額</dt><dd className="font-semibold text-slate-950">{formatCurrency(transaction.grossAmountCents)}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">本機已退</dt><dd className="font-semibold text-slate-950">{formatCurrency(transaction.refundedAmountCents)}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">Pending reservation</dt><dd className="font-semibold text-orange-700">{formatCurrency(pendingAmountCents)} · {transaction.refunds.length} 筆</dd></div>
@@ -225,7 +225,7 @@ export default async function AdminBillingRefundReconciliationPage({
         <Card>
           <h2 className="text-lg font-semibold text-slate-950">受控操作</h2>
           <p className="mt-3 text-sm leading-6 text-slate-600">
-            送出後只會對 PayUni Sandbox 做一次 provider query。退款已成立時完成本機帳務；PayUni 明確顯示未退款時安全釋放 reservation；任何識別或金額不一致都不寫入。
+            送出後只會對 PayUni Sandbox 做一次付款服務查詢。退款已成立時完成本機帳務；PayUni 明確顯示未退款時安全釋放 reservation；任何識別或金額不一致都不寫入。
           </p>
           <form action={reconcileAction} className="mt-5 grid gap-3">
             <CsrfField />
@@ -242,7 +242,7 @@ export default async function AdminBillingRefundReconciliationPage({
             )}
           </form>
           <p className="mt-3 text-xs leading-5 text-slate-500">
-            沒有 pending reservation、provider 回應未驗證、金額不一致或環境不是 Sandbox 時，系統會 fail closed，不寫入資料。
+            沒有待處理的退款預留、付款服務回應未驗證、金額不一致或環境不是 Sandbox 時，系統會直接停止，不寫入資料。
           </p>
 
           {heldRefund && holdNextCountableAt && holdEarliestReleaseAt ? (

@@ -3,7 +3,7 @@ import { Card, PageHeader } from "@/components/ui";
 export default function BillingUsageLoading() {
   return (
     <div aria-busy="true" aria-live="polite">
-      <PageHeader title="用量與扣點" description="正在載入本月 Stream 用量、分配與對帳狀態。" />
+      <PageHeader title="用量與扣點" description="正在載入本月影片服務用量、分配與對帳狀態。" />
       <span role="status" className="sr-only">正在載入用量資料，請稍候。</span>
       <div className="grid gap-4 lg:grid-cols-4">
         {Array.from({ length: 4 }, (_, index) => (

@@ -28,7 +28,7 @@ describe("/admin/billing/stream-reconciliation", () => {
     expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
     expect(mocks.vendorFindMany).toHaveBeenCalledWith({ orderBy: { name: "asc" }, select: { id: true, name: true } });
     expect(mocks.reconciliationFindMany).toHaveBeenCalledWith(expect.objectContaining({ take: 50, select: expect.objectContaining({ sourceDigest: true, vendor: { select: { name: true } } }) }));
-    expect(html).toContain("測試商家"); expect(html).toContain("CLOUDFLARE"); expect(html).toContain("Provider 對帳差異"); expect(html).toContain("非 provider 簽章");
+    expect(html).toContain("測試商家"); expect(html).toContain("CLOUDFLARE"); expect(html).toContain("影片服務對帳差異"); expect(html).toContain("非影片服務簽章");
     expect(html).not.toContain("raw-provider-secret");
   });
 
