@@ -245,6 +245,13 @@ model User {
   /// or a completed login email change, which sets `email` and this together).
   /// NULL = not verified; existing accounts were not backfilled.
   emailVerifiedAt DateTime?
+  /// When the account's MFA factor was last removed. Written only by the
+  /// database trigger "UserMfaFactor_delete_marks_user_mfa_removed" on every
+  /// deletion of a `UserMfaFactor` row (support tool, hold release, manual
+  /// SQL); the support login email change tool waits 7 days after it.
+  /// NULL = never removed since 20261211100000 (accounts that had once
+  /// enrolled and had no factor then were stamped with the migration time).
+  mfaRemovedAt DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -459,7 +466,9 @@ model UserEmailChangeRequest {
 /// index "SupportLoginEmailChangeRequest_one_open_per_user" (in the migration
 /// only; Prisma cannot express it). The admin ids
 /// are references only (no FK); CHECKs in migration 20261210101100 keep
-/// approval and cancellation exclusive and the approver distinct.
+/// approval and cancellation exclusive and the approver distinct; the CHECK
+/// in 20261211100000 keeps an approval at least 30 minutes after `createdAt`
+/// and before `expiresAt` (requests stored before that migration exempt).
 model SupportLoginEmailChangeRequest {
   id               String    @id @default(cuid())
   userId           String
@@ -476,6 +485,10 @@ model SupportLoginEmailChangeRequest {
   cancelledAt      DateTime?
   /// NULL with `cancelledAt` set: expired and closed when a newer request was stored.
   cancelledById    String?
+  /// A10-01: the notice to the current mailbox reached the provider (written after the commit).
+  requestNoticeSentAt   DateTime?
+  /// A10-01: sending that notice failed. Both NULL: no record (shown as such to the approver).
+  requestNoticeFailedAt DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

@@ -68,7 +68,8 @@ export async function requestSupportLoginEmailChangeAction(formData: FormData) {
 
 /**
  * Step 2: a DIFFERENT platform admin approves a stored request (retyping the
- * masked new address), which applies the change. Every condition is checked
+ * masked new address) at least 30 minutes after it was stored, which applies
+ * the change. Every condition is checked
  * again by `approveSupportLoginEmailChange` under the locks.
  */
 export async function approveSupportLoginEmailChangeAction(formData: FormData) {
@@ -77,6 +78,8 @@ export async function approveSupportLoginEmailChangeAction(formData: FormData) {
   if (typeof requestId !== "string" || !ID.test(requestId)) redirect(sectionPath({ emailError: "not_pending" }));
   const result = await approveSupportLoginEmailChange({ requestId, confirmation: formData.get("confirmation"), ...actor });
   revalidatePath(ACCOUNT_SECURITY_HOLDS_PATH);
+  // Too early: the page says how many minutes are left (a number, nothing else).
+  if (result.status === "too_early" && result.waitMinutes) redirect(sectionPath({ emailError: result.status, emailWait: String(result.waitMinutes) }));
   if (result.status !== "changed") redirect(sectionPath({ emailError: result.status }));
   redirect(sectionPath(result.vendorNotSynced ? { emailChanged: "1", vendorNotSynced: "1" } : { emailChanged: "1" }));
 }

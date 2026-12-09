@@ -8,12 +8,14 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import {
   ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS,
+  ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MAX_LENGTH,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH,
   ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS,
   type AccountLoginEmailSupportDispute,
   type AccountLoginEmailSupportTarget,
   type PendingSupportLoginEmailChange,
+  type SupportLoginEmailNoticeStatus,
 } from "@/lib/account-login-email-support";
 
 const INPUT = "h-10 w-full rounded-md border border-border bg-white px-3 text-sm";
@@ -21,7 +23,7 @@ const NOTE_LENGTH = `${ACCOUNT_LOGIN_EMAIL_SUPPORT_NOTE_MIN_LENGTH}–${ACCOUNT_
 const UNCHANGED = "未做任何變更。";
 
 const DISPUTES: Record<AccountLoginEmailSupportDispute, string> = {
-  recent_mfa_removal: `這個帳號在 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天內由客服移除過兩步驟驗證，期間不能再由客服更換登入 Email，請等滿 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天後再處理。`,
+  recent_mfa_removal: `這個帳號在 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天內被移除過兩步驟驗證（客服工具或人工處理），期間不能再由客服更換登入 Email，請等滿 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天後再處理。`,
   revert_window_open: "這個帳號還有可以使用的「不是我操作，還原 Email」連結（或本人正在自行變更），帳號可能有爭議，請等連結失效後再處理。",
   change_locked: "這個帳號剛用還原連結把登入 Email 改回，目前在 7 天變更鎖定期內，請等鎖定結束後再處理。",
 };
@@ -45,9 +47,16 @@ const ERRORS: Record<string, string> = {
   pending_exists: `這個帳號已有一筆等待核准的申請，${UNCHANGED}請先核准或取消那一筆。`,
   not_pending: `這筆申請已核准、取消或過期，${UNCHANGED}`,
   own_request: `不能核准自己提出的申請，請由另一位平台管理員核准，${UNCHANGED}`,
+  too_early: `申請送出後要等滿 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘才能核准（讓本人收到通知後有時間提出異議），請稍後再核准，${UNCHANGED}`,
   requester_not_allowed: `提出申請的管理員目前已不是有效的平台管理員，請取消這筆申請後重新提出，${UNCHANGED}`,
   account_changed: `申請後帳號的登入 Email 已經變了，請取消這筆申請後重新查詢，${UNCHANGED}`,
   retry: `系統忙碌，${UNCHANGED}請稍後再試一次。`,
+};
+
+const NOTICE_STATUS: Record<SupportLoginEmailNoticeStatus, string> = {
+  sent: "寄件服務已接受（不代表本人已收到）",
+  failed: "寄送失敗",
+  unknown: "沒有寄送紀錄",
 };
 
 function statusLabel(status: string) {
@@ -71,7 +80,11 @@ function blockedReason(target: AccountLoginEmailSupportTarget, ownAccount: boole
   return null;
 }
 
-type Flags = { requested: boolean; changed: boolean; vendorNotSynced: boolean; cancelled: boolean; error: string | null };
+type Flags = { requested: boolean; changed: boolean; vendorNotSynced: boolean; cancelled: boolean; error: string | null; waitMinutes?: number | null };
+
+function tooEarlyMessage(waitMinutes: number) {
+  return `申請送出後要等滿 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘才能核准（讓本人收到通知後有時間提出異議），還要再等大約 ${waitMinutes} 分鐘，${UNCHANGED}`;
+}
 
 function resultMessage(flags: Flags) {
   if (flags.changed) {
@@ -80,8 +93,9 @@ function resultMessage(flags: Flags) {
       : "";
     return { ok: true, text: `已核准並變更登入 Email、停用密碼、解除 LINE 登入並登出該帳號所有裝置，新舊信箱都會收到通知。請對方到登入頁用「忘記密碼」（寄到新信箱）設定密碼，登入後再設定兩步驟驗證。${vendor}` };
   }
-  if (flags.requested) return { ok: true, text: `已送出申請，目前登入 Email 會收到通知。需由另一位平台管理員在 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS} 小時內核准才會生效。` };
+  if (flags.requested) return { ok: true, text: `已送出申請，目前登入 Email 會收到通知。需由另一位平台管理員在 ${ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘後、${ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS} 小時內核准才會生效。` };
   if (flags.cancelled) return { ok: true, text: "已取消這筆申請，帳號沒有任何變更。" };
+  if (flags.error === "too_early" && flags.waitMinutes) return { ok: false, text: tooEarlyMessage(flags.waitMinutes) };
   if (flags.error) return { ok: false, text: ERRORS[flags.error] ?? ERRORS.not_found! };
   return null;
 }
@@ -131,13 +145,23 @@ function PendingRequest({ request, viewerId }: { request: PendingSupportLoginEma
         <div><dt className="text-slate-500">目前登入 Email → 新登入 Email（遮罩）</dt><dd className="font-mono text-slate-900">{request.maskedCurrentEmail} → {request.maskedNewEmail}</dd></div>
         <div><dt className="text-slate-500">提出的管理員</dt><dd className="break-all font-mono text-slate-900">{request.requestedById}{own ? "（你）" : ""}</dd></div>
         <div><dt className="text-slate-500">提出時間／到期時間</dt><dd className="text-slate-900">{formatTime(request.createdAt)}／{formatTime(request.expiresAt)}</dd></div>
+        <div><dt className="text-slate-500">申請通知</dt><dd className="text-slate-900">{NOTICE_STATUS[request.noticeStatus]}</dd></div>
+        <div><dt className="text-slate-500">最早可核准時間</dt><dd className="text-slate-900">{formatTime(request.earliestApprovalAt)}{request.waitMinutes > 0 ? `（還要等大約 ${request.waitMinutes} 分鐘）` : "（已可核准）"}</dd></div>
         <div className="sm:col-span-2"><dt className="text-slate-500">處理原因</dt><dd className="whitespace-pre-wrap text-slate-900">{request.reason}</dd></div>
         <div className="sm:col-span-2"><dt className="text-slate-500">工單與身分核對</dt><dd className="whitespace-pre-wrap text-slate-900">{request.verificationNote}</dd></div>
       </dl>
       {request.accountChanged ? <p role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">申請後帳號的登入 Email 已經變了，這筆申請無法核准，請取消。</p> : null}
       {own ? (
-        <p className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">這是你提出的申請，需由另一位平台管理員核准。</p>
-      ) : request.accountChanged ? null : (
+        <p className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">這是你提出的申請，需由另一位平台管理員在 {formatTime(request.earliestApprovalAt)} 之後核准。</p>
+      ) : request.accountChanged ? null : request.waitMinutes > 0 ? (
+        <p className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-700">申請送出後要等滿 {ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘才能核准（讓本人收到通知後有時間提出異議）。請在 {formatTime(request.earliestApprovalAt)} 之後重新整理這一頁，先確認沒有收到本人的異議再核准。</p>
+      ) : (
+        <>
+        {request.noticeStatus === "sent" ? null : (
+          <p role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            注意：申請通知{request.noticeStatus === "failed" ? "寄送失敗" : "沒有寄送紀錄"}，本人可能不知道有這筆申請，{ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘的異議時間等於沒有作用。核准前請先用工單上已核對過的管道聯繫本人，確認確實是本人申請，並記在工單；無法確認就取消這筆申請。
+          </p>
+        )}
         <form action={approveSupportLoginEmailChangeAction} className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
           <CsrfField />
           <input type="hidden" name="requestId" value={request.id} />
@@ -153,6 +177,7 @@ function PendingRequest({ request, viewerId }: { request: PendingSupportLoginEma
             核准並變更登入 Email
           </FormSubmitButton>
         </form>
+        </>
       )}
       <form action={cancelSupportLoginEmailChangeAction}>
         <CsrfField />
@@ -193,7 +218,7 @@ export function LoginEmailChangeSection({
     <section id="login-email-change" aria-labelledby="login-email-change-title" className="mt-8 rounded-lg border border-border bg-white p-4 sm:p-6">
       <h2 id="login-email-change-title" className="text-lg font-semibold text-slate-950">客服變更登入 Email</h2>
       <p className="mt-1 text-sm leading-6 text-slate-600">
-        給登入信箱已經收不到信、而且沒有設定兩步驟驗證的使用中帳號。依客服手冊確認本人身分並取得負責人書面核准後，由一位平台管理員送出申請，另一位平台管理員在 {ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS} 小時內核准才會生效。生效時會把登入 Email 改成新信箱、停用密碼、解除 LINE 登入、登出所有裝置、作廢未完成的變更與還原連結，並寄沒有連結的通知到新舊信箱；對方之後只能用「忘記密碼」從新信箱重新設定密碼。不能用在自己的帳號、平台管理員帳號、已設定兩步驟驗證的帳號，或有爭議的帳號（近 {ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天內由客服移除過兩步驟驗證、還有可用的還原連結、或在變更鎖定期內）。
+        給登入信箱已經收不到信、而且沒有設定兩步驟驗證的使用中帳號。依客服手冊確認本人身分並取得負責人書面核准後，由一位平台管理員送出申請，另一位平台管理員在送出 {ACCOUNT_LOGIN_EMAIL_SUPPORT_MIN_WAIT_MINUTES} 分鐘後、{ACCOUNT_LOGIN_EMAIL_SUPPORT_REQUEST_TTL_HOURS} 小時內核准才會生效（中間的等待讓本人收到通知後有時間提出異議）。生效時會把登入 Email 改成新信箱、停用密碼、解除 LINE 登入、登出所有裝置、作廢未完成的變更與還原連結，並寄沒有連結的通知到新舊信箱；對方之後只能用「忘記密碼」從新信箱重新設定密碼。不能用在自己的帳號、平台管理員帳號、已設定兩步驟驗證的帳號，或有爭議的帳號（近 {ACCOUNT_LOGIN_EMAIL_SUPPORT_MFA_REMOVAL_COOLDOWN_DAYS} 天內被移除過兩步驟驗證、還有可用的還原連結、或在變更鎖定期內）。
       </p>
       {message ? <p role={message.ok ? "status" : "alert"} className={`mt-4 rounded-md px-3 py-2 text-sm ${message.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>{message.text}</p> : null}
 
