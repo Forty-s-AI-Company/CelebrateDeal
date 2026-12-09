@@ -207,6 +207,20 @@ owner 2026-12-08 指示「接下來自動製作到完成」。本批在本機驗
 | 8 | A8-04 | 庫存不可為負（CHECK 兩段 migration）；已取消訂單收到付款改走售完退款流程 | 已完成 [#810](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/810)（已審查；migration `20261209102000`、`20261209102100`）。**Production 部署前先依 runbook §9 查負庫存，並先 migrate**。未驗證：PayUni Sandbox「已取消訂單收到付款」、瀏覽器 QA。後續：日後做「取消訂單」時要一併釋放庫存、折扣碼與加購抵扣；`draft` 訂單收到付款 |
 | 9 | A8-02 | 限流服務（Upstash）故障時改用記憶體備援並告警（R-14）；重設密碼等高風險動作改回 503 | 已完成 [#811](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/811)（已審查＋複查）。未驗證：staging 故障演練（見 C 段）。後續：preflight 顯示備援狀態、放寬同時在線人數時重估記憶體容量 |
 
+## A9. 第九批（2026-12-09，先前各批留下、不需 owner 的後續）
+
+owner 2026-12-09 指示「繼續做下一批」。本批在本機驗證、高風險項獨立審查＋複查後，同日公開窗口一次送 CI 合併。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A9-02 | 客服變更登入 Email 工具（兩位平台管理員核准、有爭議帳號一律拒絕、生效時撤銷 session 與 LINE 登入）；作廢 #772 之前的 Email 變更請求 | 已完成 [#814](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/814)（已審查＋兩次複查；migration `20261210101000`、`20261210101100`，staging 已套用）。主對話決定：MAJOR 改成兩人核准。未驗證：瀏覽器、實際寄信。後續：申請到核准的最短等待、`mfaRemovedAt` 欄位 |
+| 2 | A9-01 | 售完工作以「已在金流後台全額退款」結案時記全額退款（費用全退商家，與 PayUni 退款按鈕一致）；有未結售完退款時擋月結鎖定；舊方式結案的唯讀偵測腳本 | 已完成 [#815](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/815)（已審查＋複查）。主對話決定：維持 D-32（退款記在結案當月、之後月結扣回），鎖定檢查只保證扣回、不保證不先撥款。未驗證：PayUni Sandbox 後台退款會不會送通知及金額。後續：舊方式結案資料的補記（需 owner 授權）、`domain-workflows.md` 退款搜尋段落 |
+| 3 | A9-03 | 學員匯出分批串流（不再限 1 萬人）、訂單解密失敗計數、電子發票匯出補稽核與限流 | 已完成 [#816](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/816)。後續：訂單與名單匯出 1 萬筆上限是否放寬、大量時背景產檔（需決定） |
+| 4 | A9-04 | 稽核頁：電話少見寫法遮罩、系統 id 不誤遮、商家清單可搜尋分頁 | 已完成 [#817](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/817)。索引已由 #806 涵蓋，未新增 |
+| 5 | A9-05 | Resend `email.failed`／`email.suppressed` 事件；回報早於寄送編號寫回時回 503 讓 Resend 重送 | 已完成 [#818](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/818)。需在 Resend 後台加訂這兩個事件（見 C 段） |
+| 6 | A9-06 | 卡在「刪除中」的影片每日自動重試（退避、6 次上限、與商家手動重試共用租約） | 已完成 [#820](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/820)（已審查＋複查；migration `20261210105000`）。需部署新版排程 Worker 才會在 Production 執行（見 C 段）。後續：用盡時主動通知商家（需決定） |
+| 7 | A9-07 | DB 測試逾時統一 30 秒；preflight 顯示限流備援狀態；品牌與團隊網址代稱自動帶入；手機版上線導引預設收合（收合時仍有「繼續」連結） | 已完成 [#819](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/819)。未驗證：真實手機瀏覽器 |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -252,6 +266,10 @@ owner 2026-12-08 指示「接下來自動製作到完成」。本批在本機驗
 | A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式；需要可刪的測試影片 |
 | A8-02 限流故障演練 | 在 staging 暫時把 `UPSTASH_REDIS_REST_URL` 改成無效值：確認登入、結帳可用、重設密碼回 503、Sentry 收到告警，再改回（Vercel 環境變數由 owner 或授權後操作）；Upstash 升付費方案並設用量告警；封測協議受託處理者清單補 Upstash |
 | A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
+| A9-06 影片自動重試在 Production 執行 | 部署新版排程 Worker（先部署 Worker、再部署 App），Worker 會每日呼叫 `/api/jobs/video-deletion-retry` |
+| A9-05 新寄信事件 | Resend 後台的 webhook 加訂 `email.failed` 與 `email.suppressed`（與 D4 的 webhook 設定一起做） |
+| A9-02 兩人核准 | owner 確認 Production 平台管理員是否至少兩位不同的人；只有一位時不得使用客服變更 Email 工具 |
+| A9-01 上 Production | 部署前依 runbook 唯讀查詢開啟中的售完工作與舊方式結案資料；偵測腳本對 Production 唯讀執行需 owner 授權 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
