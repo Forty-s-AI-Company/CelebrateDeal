@@ -15,3 +15,23 @@ SCHEDULED_JOBS_PAUSED = "false"
 # 這兩條必須與 scripts/scheduled-jobs-runner.mjs 的 SCHEDULE_FREQUENT / SCHEDULE_DAILY 相同。
 [triggers]
 crons = ["*/5 * * * *", "22 17 * * *"]
+
+# ---------------------------------------------------------------------------
+# Production：同一份程式的第二個獨立 Worker（`npx wrangler deploy --env production`）。
+# wrangler 的 [vars] 與 [triggers] 不會從上面繼承，所以這裡完整重寫一次。
+# JOB_SECRET、HEARTBEAT_URL_FREQUENT、HEARTBEAT_URL_DAILY 都用
+# `npx wrangler secret put <名稱> --env production` 設定，不寫在這個檔案；
+# secret 也不會跟 staging 共用。
+[env.production]
+name = "celebratedeal-scheduler-production"
+workers_dev = false
+
+[env.production.vars]
+TARGET_ORIGIN = "https://celebratedeal.carry-digital-nomad.in.net"
+SCHEDULED_JOBS_PAUSED = "false"
+# 以逗號分隔的 job 名稱，不呼叫這些工作（例如 "webhook-retry"）；空字串＝全部呼叫。
+SCHEDULED_JOBS_EXCLUDE = ""
+
+# 與上面 staging 的 cron 相同（UTC）。
+[env.production.triggers]
+crons = ["*/5 * * * *", "22 17 * * *"]
