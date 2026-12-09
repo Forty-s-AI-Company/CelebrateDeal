@@ -8,6 +8,7 @@ vi.mock("@/lib/sensitive-data", () => ({
 import {
   calculateVoucherDiscount,
   createLuckyDrawClaimCode,
+  excludeLuckyDrawWinners,
   filterEligibleLuckyDrawEntries,
   hashLuckyDrawClaimCode,
   isLuckyDrawClaimCode,
@@ -67,6 +68,21 @@ describe("advanced live interaction algorithms", () => {
   it("selects only an existing draw entry and handles an empty draw", () => {
     expect(pickLuckyDrawWinner(["a", "b", "c"], () => 1)).toBe("b");
     expect(pickLuckyDrawWinner([], () => 0)).toBeNull();
+  });
+
+  it("excludes previous winners by admission-token hash or by verified registration, never by a missing one (A10-03)", () => {
+    const entries = [
+      { id: "same-token", participantHash: "hash-winner", formSubmissionId: null },
+      { id: "same-registration-new-token", participantHash: "hash-new", formSubmissionId: "submission-winner" },
+      { id: "anonymous", participantHash: "hash-anonymous", formSubmissionId: null },
+      { id: "other-registration", participantHash: "hash-other", formSubmissionId: "submission-other" },
+    ];
+    const winners = [
+      { participantHash: "hash-winner", formSubmissionId: null },
+      { participantHash: "hash-elsewhere", formSubmissionId: "submission-winner" },
+    ];
+    expect(excludeLuckyDrawWinners(entries, winners).map((entry) => entry.id)).toEqual(["anonymous", "other-registration"]);
+    expect(excludeLuckyDrawWinners(entries, []).map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
   });
 
   it("creates CSPRNG-shaped claim codes that are verifiable only by their stored hash", () => {

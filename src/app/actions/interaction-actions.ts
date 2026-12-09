@@ -24,6 +24,7 @@ import { parseInteractionTriggerSeconds } from "@/lib/interaction-timeline";
 import { isEligibleScheduledRole } from "@/lib/live-chat-contract";
 import {
   createLuckyDrawClaimCode,
+  excludeLuckyDrawWinners,
   hashLuckyDrawClaimCode,
   interactionEndsAt,
   isLuckyDrawClaimCode,
@@ -31,6 +32,7 @@ import {
   luckyDrawClaimEnvelopePurpose,
   pickLuckyDrawWinner,
   pollPercentagesFromCounts,
+  previousLuckyDrawWinners,
 } from "@/lib/live-interaction";
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 import { revokeStudentPortalSessions } from "@/lib/student-portal-auth";
@@ -274,19 +276,10 @@ export async function drawLiveInteractionWinnerAction(
       ));
     }
     if (Boolean(runConfig.excludePreviousWinners)) {
-      const previousWinnerRuns = await tx.liveInteractionRun.findMany({
-        where: { liveId: run.liveId, vendorId: vendor.id, eventType: "lucky_draw", winnerResponseId: { not: null } },
-        select: { winnerResponseId: true },
-      });
-      const previousWinnerResponseIds = previousWinnerRuns.map((item) => item.winnerResponseId).filter((id): id is string => id !== null);
-      if (previousWinnerResponseIds.length > 0) {
-        const winnerResponses = await tx.liveInteractionResponse.findMany({
-          where: { vendorId: vendor.id, id: { in: previousWinnerResponseIds } },
-          select: { participantHash: true },
-        });
-        const excludedHashes = new Set(winnerResponses.map((item) => item.participantHash));
-        eligibleResponses = eligibleResponses.filter((item) => !excludedHashes.has(item.participantHash));
-      }
+      eligibleResponses = excludeLuckyDrawWinners(
+        eligibleResponses,
+        await previousLuckyDrawWinners(tx, { vendorId: vendor.id, liveId: run.liveId }),
+      );
     }
 
     const winner = pickLuckyDrawWinner(eligibleResponses);

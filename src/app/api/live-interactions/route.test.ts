@@ -62,7 +62,8 @@ vi.mock("@/lib/sensitive-data", async (original) => ({
 }));
 
 import { GET, POST } from "./route";
-import { createLiveViewerPass, LIVE_VIEWER_PASS_COOKIE } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
+import { liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 
 function passCookie(overrides: Partial<Parameters<typeof createLiveViewerPass>[0]> = {}) {
   const pass = createLiveViewerPass({
@@ -73,7 +74,7 @@ function passCookie(overrides: Partial<Parameters<typeof createLiveViewerPass>[0
     sessionExpiresAt: new Date(Date.now() + 90_000),
     ...overrides,
   });
-  return `${LIVE_VIEWER_PASS_COOKIE}=${encodeURIComponent(pass)}`;
+  return `${liveViewerPassCookieName("live-1")}=${encodeURIComponent(pass)}`;
 }
 
 function request(body: unknown) {
@@ -360,7 +361,7 @@ describe("live interaction public contract", () => {
       .mockResolvedValueOnce({ id: "other-response", value: "口號" })
       .mockResolvedValueOnce({ id: "winner-response", displayName: "中獎者", winnerClaimCodeEncryptedEnvelope: "v1.envelope" });
     const nonWinner = await GET(new Request("https://app.example.test/api/live-interactions?vendorId=vendor-1&liveId=live-1", {
-      headers: { cookie: "celebratedeal_live_viewer=" + "A".repeat(43) },
+      headers: { cookie: `${liveViewerSessionCookieName("live-1")}=${"A".repeat(43)}` },
     }));
     await expect(nonWinner.json()).resolves.toMatchObject({ runs: [{ winnerIsViewer: false, winnerClaimCode: null }] });
 
@@ -368,7 +369,7 @@ describe("live interaction public contract", () => {
       .mockResolvedValueOnce({ id: "winner-response", value: "口號" })
       .mockResolvedValueOnce({ id: "winner-response", displayName: "中獎者", winnerClaimCodeEncryptedEnvelope: "v1.envelope" });
     const winner = await GET(new Request("https://app.example.test/api/live-interactions?vendorId=vendor-1&liveId=live-1", {
-      headers: { cookie: "celebratedeal_live_viewer=" + "A".repeat(43) },
+      headers: { cookie: `${liveViewerSessionCookieName("live-1")}=${"A".repeat(43)}` },
     }));
     await expect(winner.json()).resolves.toMatchObject({ runs: [{ winnerIsViewer: true, winnerClaimCode: "CD-WIN-ABCD-1234" }] });
   });
