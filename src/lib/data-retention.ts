@@ -25,8 +25,10 @@ import { captureOperationalError } from "@/lib/monitoring";
  *   registration name; the message rows themselves stay.
  * - UserMfaEnrollmentEmailChallenge (A8-06, e-mail one-time codes): rows
  *   created and expired more than a day ago are deleted, used or not; they
- *   can no longer be used nor count towards the daily code cap (fixed window,
- *   see account-email-code-retention.ts).
+ *   can no longer be used nor count towards the daily code cap (see
+ *   account-email-code-retention.ts). With them go the accounts' wrong-code
+ *   records (AccountEmailCodeFailure, A10-02) older than 25 hours, past the
+ *   sliding 24-hour guessing window; `accountEmailCodesDeleted` counts both.
  *
  * The windows are provisional defaults (180 / 365 / 365 days) until the owner
  * fixes them on legal advice; each can be overridden by an environment

@@ -1,5 +1,10 @@
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Prisma } from "@prisma/client";
+import {
+  ACCOUNT_EMAIL_CODE_DAILY_FAILURE_LIMIT,
+  clearAccountEmailCodeFailures,
+  recordAccountEmailCodeFailure,
+} from "@/lib/account-email-code-failures";
 import { retiredAccountEmailCodeWhere } from "@/lib/account-email-code-retention";
 import {
   ACCOUNT_LOCKS,
@@ -50,15 +55,18 @@ import { deriveSensitiveDataKey } from "@/lib/sensitive-data";
  * the account (review m-A), so an owner who locked an intruder out can ask
  * for codes again at once.
  *
- * A8-06: wrong codes also count per account, across sessions and purposes,
- * in `AccountRateLimitBucket`: 10 within 15 minutes lock the account's code
- * entry and sending for an hour, and 20 within 24 hours (review MINOR-1: a
- * guesser pacing below the short limit) lock them for 24 hours. Every lock
- * closes the account's open codes; while locked no code is compared, so the
- * answer is the same whether the code was right. Malformed input counts as
- * a wrong code; a try with no open code does not (nothing can be guessed).
- * A correct code clears both counts; a password reset clears counts and
- * locks along with the rows. Rows whose day has passed are deleted when the
+ * A8-06: wrong codes also count per account, across sessions and purposes:
+ * 10 within 15 minutes (a fixed window in `AccountRateLimitBucket`) lock the
+ * account's code entry and sending for an hour, and 20 within any 24 hours
+ * (review MINOR-1: a guesser pacing below the short limit) lock them for 24
+ * hours. The 24 hours are a sliding window (A10-02): one
+ * `AccountEmailCodeFailure` row per wrong code, counted back 24 hours from
+ * each try (`src/lib/account-email-code-failures.ts`). Every lock closes the
+ * account's open codes; while locked no code is compared, so the answer is
+ * the same whether the code was right. Malformed input counts as a wrong
+ * code; a try with no open code does not (nothing can be guessed). A correct
+ * code clears both counts; a password reset clears counts and locks along
+ * with the rows. Rows whose day has passed are deleted when the
  * account asks for a new code and by the data retention sweep
  * (`src/lib/account-email-code-retention.ts`).
  *
@@ -75,18 +83,15 @@ export const MFA_ENROLLMENT_EMAIL_MAX_ATTEMPTS = 5;
 /** Codes per account per rolling 24 hours, all purposes and sign-ins together. */
 export const MFA_ENROLLMENT_EMAIL_DAILY_LIMIT = 10;
 const DAY_MS = 24 * 60 * 60_000;
-/** A8-06: each failure count and the lock it sets once reached. */
-const FAILURE_LIMITS = [
-  { failures: "account_email_code_failures", lock: "account_email_code_lock" },
-  { failures: "account_email_code_failures_daily", lock: "account_email_code_daily_lock" },
-] as const;
+/** A8-06: the account locks, the hour one first (15-minute count), then the 24-hour one (sliding count). */
+const ACCOUNT_EMAIL_CODE_LOCKS = ["account_email_code_lock", "account_email_code_daily_lock"] as const;
 
 type RawTx = Pick<Prisma.TransactionClient, "$queryRaw" | "$executeRaw">;
 
 /** Seconds left on the longer of the account's e-mail code locks, or 0. */
 async function accountEmailCodeLockedFor(userId: string, db?: RawTx) {
   let longest = 0;
-  for (const { lock } of FAILURE_LIMITS) longest = Math.max(longest, await accountLockRemainingSeconds(lock, userId, db));
+  for (const lock of ACCOUNT_EMAIL_CODE_LOCKS) longest = Math.max(longest, await accountLockRemainingSeconds(lock, userId, db));
   return longest;
 }
 
@@ -382,25 +387,29 @@ type WrongCodeOutcome =
   | { locked: true; retryAfterSeconds: number; failures: number; dailyFailures: number; locks: string[] };
 
 /**
- * A8-06: counts a wrong code against the account (15-minute and 24-hour
- * counts), inside the verification transaction after the `User` row lock, so
- * tries of one account cannot race past a limit. Reaching a limit sets its
- * lock and closes every open, unexpired code of the account, so no code sent
- * before the lock can be tried after it either. (Expired codes are left to
- * the retention sweep, review NIT-2.)
+ * A8-06: counts a wrong code against the account (the 15-minute count and,
+ * A10-02, the sliding 24-hour count), inside the verification transaction
+ * after the `User` row lock, so tries of one account are counted one after
+ * another and cannot race past a limit. Reaching a limit sets its lock and
+ * closes every open, unexpired code of the account, so no code sent before
+ * the lock can be tried after it either. (Expired codes are left to the
+ * retention sweep, review NIT-2.)
  */
 async function recordWrongAccountEmailCode(tx: VerifyTx, userId: string, now: Date): Promise<WrongCodeOutcome> {
-  const counts: number[] = [];
-  for (const { failures } of FAILURE_LIMITS) counts.push((await consumeAccountRateLimit(failures, userId, tx, { sweepStale: false })).count);
-  const left = FAILURE_LIMITS.map(({ failures }, index) => ACCOUNT_RATE_LIMITS[failures].limit - counts[index]!);
-  const reached = FAILURE_LIMITS.filter((_, index) => left[index]! <= 0);
+  const failures = (await consumeAccountRateLimit("account_email_code_failures", userId, tx, { sweepStale: false })).count;
+  const dailyFailures = await recordAccountEmailCodeFailure(tx, userId);
+  const layers = [
+    { lock: "account_email_code_lock", left: ACCOUNT_RATE_LIMITS.account_email_code_failures.limit - failures },
+    { lock: "account_email_code_daily_lock", left: ACCOUNT_EMAIL_CODE_DAILY_FAILURE_LIMIT - dailyFailures },
+  ] as const;
+  const lockSeconds = (lock: (typeof layers)[number]["lock"]) => ACCOUNT_LOCKS[lock].durationMs / 1_000;
+  const reached = layers.filter(({ left }) => left <= 0);
   if (reached.length === 0) {
-    // The layer with the fewest tries left locks first; when both run out on
-    // the same try, both locks are set and the longer one is what counts.
-    const accountAttemptsLeft = Math.min(...left);
-    const nextLockSeconds = Math.max(
-      ...FAILURE_LIMITS.filter((_, index) => left[index] === accountAttemptsLeft).map(({ lock }) => ACCOUNT_LOCKS[lock].durationMs / 1_000),
-    );
+    // The layer with the fewest tries left locks first, and the warning names
+    // its lock (recheck NIT-B); when both run out on the same try, both locks
+    // are set and the longer one is what counts.
+    const accountAttemptsLeft = Math.min(...layers.map(({ left }) => left));
+    const nextLockSeconds = Math.max(...layers.filter(({ left }) => left === accountAttemptsLeft).map(({ lock }) => lockSeconds(lock)));
     return { locked: false, accountAttemptsLeft, nextLockSeconds };
   }
 
@@ -408,17 +417,17 @@ async function recordWrongAccountEmailCode(tx: VerifyTx, userId: string, now: Da
   // A reached count starts again from zero once its lock ends. The 24-hour
   // lock outlasts both windows, so it clears both; the hour lock leaves the
   // 24-hour count running, which is the point of it.
-  const dailyReached = reached.some(({ lock }) => lock === "account_email_code_daily_lock");
-  await clearAccountLimits(dailyReached ? FAILURE_LIMITS.map(({ failures }) => failures) : ["account_email_code_failures"], userId, tx);
+  await clearAccountLimits(["account_email_code_failures"], userId, tx);
+  if (reached.some(({ lock }) => lock === "account_email_code_daily_lock")) await clearAccountEmailCodeFailures(tx, userId);
   await tx.userMfaEnrollmentEmailChallenge.updateMany({
     where: { userId, verifiedAt: null, consumedAt: null, revokedAt: null, expiresAt: { gt: now } },
     data: { revokedAt: now },
   });
   return {
     locked: true,
-    retryAfterSeconds: Math.max(...reached.map(({ lock }) => ACCOUNT_LOCKS[lock].durationMs / 1_000)),
-    failures: counts[0]!,
-    dailyFailures: counts[1]!,
+    retryAfterSeconds: Math.max(...reached.map(({ lock }) => lockSeconds(lock))),
+    failures,
+    dailyFailures,
     locks: reached.map(({ lock }) => lock),
   };
 }
@@ -469,7 +478,8 @@ export async function verifyAccountEmailCode(auth: MfaEnrollmentEmailAuth, purpo
       data: { attemptCount: attempts, ...(matches ? { verifiedAt: now } : {}), ...(exhausted ? { revokedAt: now } : {}) },
     });
     if (matches) {
-      await clearAccountLimits(FAILURE_LIMITS.map(({ failures }) => failures), userId, tx);
+      await clearAccountLimits(["account_email_code_failures"], userId, tx);
+      await clearAccountEmailCodeFailures(tx, userId);
       return { status: "verified" as const, challengeId: challenge.id };
     }
     // Malformed input (`code === null`) is a wrong code like any other.

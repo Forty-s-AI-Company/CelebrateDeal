@@ -1286,7 +1286,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 
 - 帳號層級猜碼鎖（兩層，同一套機制）：同一帳號（不分 session、用途）的錯誤碼同時記兩個計數，key 都是 userId 的 SHA-256，在驗證交易的 `User` 列鎖內累加，所以同一帳號的並行錯誤不會超過上限。
   - 15 分鐘內累計 10 次（`account_email_code_failures`）：鎖定 Email 驗證碼的輸入與寄送 1 小時（`account_email_code_lock`）；只清 15 分鐘計數，24 小時計數繼續累加。
-  - 24 小時內累計 20 次（`account_email_code_failures_daily`）：鎖定 24 小時（`account_email_code_daily_lock`），清兩個計數。24 小時計數是固定窗口（從窗口內第一次錯誤起算），所以每個窗口最多 20 次，長期平均每天不超過約 20 次（原本 #772 的上限是每天 10 組碼 × 每組 5 次 = 50 次）；但跨兩個窗口的交界時，任意連續 24 小時最多約 39 次（前一窗口末尾 19 次、新窗口 19 次後第 20 次上鎖）。要讓「任意 24 小時 20 次」字面成立需改滑動窗口，本次不做。
+  - 24 小時內累計 20 次（`account_email_code_failures_daily`）：鎖定 24 小時（`account_email_code_daily_lock`），清兩個計數。24 小時計數是固定窗口（從窗口內第一次錯誤起算），所以每個窗口最多 20 次，長期平均每天不超過約 20 次（原本 #772 的上限是每天 10 組碼 × 每組 5 次 = 50 次）；但跨兩個窗口的交界時，任意連續 24 小時最多約 39 次（前一窗口末尾 19 次、新窗口 19 次後第 20 次上鎖）。要讓「任意 24 小時 20 次」字面成立需改滑動窗口，本次不做（A10-02 已改成滑動窗口，見 2026-12-11 節）。
   - 帳號剩 3 次以內就會上鎖時，錯誤提示依「先達到的是哪一層」寫 1 小時（`*_near_lock`）或 24 小時（`*_near_daily_lock`）；兩層同一次達到時以 24 小時為準。
   - 兩種鎖的長度都不得超過閒置清理門檻（`STALE_BUCKET_MS`，24 小時），否則清理會在鎖到期前刪掉它；`src/lib/account-rate-limit.test.ts` 以斷言鎖住這個關係。
   - 格式不對的輸入也算一次錯誤；沒有可用的碼時送出不計數（沒有東西可猜）。
@@ -1347,3 +1347,15 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 驗證：`src/lib/video-deletion-retry.db.test.ts`（挑選條件、退避、次數上限、跨商家、並發）、`src/app/api/jobs/video-deletion-retry/route.test.ts`。
 - 同 PR 的測試同步：`withHeldVideo` 與 restore 交錯測試改用 `src/test/db-lock-wait.ts`（輪詢 `pg_stat_activity` 等到對方真的卡在鎖上；對方沒有等鎖就結束時測試失敗），取代固定 400 ms 等待（A8-09 NIT-D）。
 - 目前 175 models、188 個 migration 目錄（含本次一條）。
+
+## 2026-12-11 Email 一次性驗證碼 24 小時猜碼上限改成滑動窗口（A10-02）
+
+- 新 model `AccountEmailCodeFailure`（migration `20261211101000_account_email_code_failure`，forward-only、純新增；新空表，所以一般 `CREATE INDEX`；交易層級 `lock_timeout = 5s`；啟用 RLS、無 policy）：每一次 Email 一次性碼輸入錯誤一列，只有 `userId`（FK → `User`，ON DELETE CASCADE）與 `failedAt`（資料庫時鐘、UTC、截到毫秒）；沒有碼、session、Email。索引 `(userId, failedAt)`（計數）與 `(failedAt)`（清理）。ADD FOREIGN KEY 在 commit 前持有 `User` 的 SHARE ROW EXCLUSIVE（登入與帳號寫入會等這個短 migration）。
+- 取代 A8-06 的固定窗口 bucket `account_email_code_failures_daily`（已從 `ACCOUNT_RATE_LIMITS` 移除；production 舊列不再被讀，由閒置清理刪除）。原本「任意連續 24 小時」最多約 39 次（A8-06 複查 NIT-A），現在任意連續 24 小時內第 20 次錯誤就鎖 24 小時（`account_email_code_daily_lock`，不變）。15 分鐘 10 次鎖 1 小時（`account_email_code_failures` bucket、固定窗口）不變。部署當下已累計的 24 小時計數（最多 19 次）不會帶過來，等於一次歸零。
+- 計數：`src/lib/account-email-code-failures.ts` 的 `recordAccountEmailCodeFailure` 在驗證交易的 `User` 列鎖（`lockUserForCredentialWrite`，`FOR UPDATE`）之後插入一列，再數該帳號 `failedAt > now() - 24h` 的列（含這一列）。同一帳號的嘗試排隊，READ COMMITTED 下拿到列鎖後的語句看得到前一位已 commit 的列，所以兩個並行錯誤不會互相漏算；`now()` 是交易開始時間，插入與計數用同一個值。
+- 清除（只刪窗口內的列）：正確碼、24 小時上鎖（鎖到期後從 0 開始算）、完成重設密碼（`src/lib/password-reset.ts`，與既有清 bucket、刪驗證碼列同一交易）。1 小時鎖不清這些列（這正是第二層要擋的情況）。
+- 清理：超過 25 小時（窗口＋1 小時餘裕）的列，(1) 帳號下一次輸入錯誤時順便刪自己的（子查詢 `FOR UPDATE SKIP LOCKED`，不等排程清理正在刪的列）；(2) `purgeExpiredAccountEmailCodes`（`purgeExpiredData`／`/api/cron/data-retention`）在刪完過期驗證碼列後，以同樣的批次上限刪所有帳號的舊列，筆數併入 `accountEmailCodesDeleted`。清除只碰窗口內、清理只碰 25 小時前，兩者不重疊，不會互等。
+- 提示文案（A8-06 複查 NIT-B，原本已做）：剩 3 次以內時依先到上限的那一層顯示 `*_near_lock`（1 小時）或 `*_near_daily_lock`（24 小時）；24 小時那層改用滑動計數後判斷方式不變。
+- `refundAccountRateLimit`（A7-06 複查 NIT-1）：型別只接受 `REFUNDABLE_ACCOUNT_RATE_LIMIT_SCOPES`（兩個抽獎 scope），執行時也再檢查一次。改成一個短交易：先 `SELECT … FOR UPDATE` 鎖住 bucket 列（READ COMMITTED 下拿到最新的 count），再依 count 刪除（剩 1）或減 1；並行退回在列鎖下逐一套用，不會漏退（舊的兩條無鎖語句在 count = 2 時同時退回會少退一次）。沒有做成單一語句：`CHECK ("count" >= 1)` 不允許留下 0，而「刪除或減 1」兩個分支要在同一語句裡都對最新列版本生效，得靠同一列的 data-modifying CTE，PostgreSQL 不保證其行為。
+- 驗證：loopback 拋棄式 PostgreSQL 17（自己的容器，`celebratedeal_test`）從空庫 forward-apply 全部 migration；`scripts/prisma-drift-check.mjs` 99/99、`scripts/migration-order-check.mjs` 通過。測試見 PR 描述。
+- 目前 schema 有 177 個 `model`（以 `^model ` 計）、191 個 `prisma/migrations/*/migration.sql`（含本次一條）；既有 SQL／checksum 不變。
