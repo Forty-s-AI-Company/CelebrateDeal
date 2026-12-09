@@ -593,7 +593,8 @@ export async function runStreamPlaybackBrowser(env = process.env, dependencies =
       // project, or the vendor is suspended: creating it again would only hit the taken address,
       // so say which one it is instead.
       const diagnose = async () => {
-        await owner.goto(`${ORIGIN}/forms`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        // Searched by the fixed address so the row is found however many forms the owner has (the list shows 100 at most).
+        await owner.goto(`${ORIGIN}/forms?q=${encodeURIComponent(FIXTURE.formSlug)}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
         const vendorSuspended = new URL(owner.url()).pathname.startsWith("/vendor-suspended");
         const row = owner.getByText(FIXTURE.formName, { exact: true }).locator("xpath=ancestor::div[contains(@class,'grid')][1]");
         const listed = !vendorSuspended && await visible(owner.getByText(FIXTURE.formName, { exact: true }), 5_000);
