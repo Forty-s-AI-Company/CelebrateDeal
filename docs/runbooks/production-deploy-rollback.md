@@ -1,0 +1,204 @@
+# 正式站部署與程式回滾 Runbook
+
+- 建立：2026-12-12（A12-01）
+- Workflow：
+  - `.github/workflows/production-deploy.yml`（Actions 名稱「Production deploy」）
+  - `.github/workflows/production-rollback.yml`（Actions 名稱「Production rollback」）
+  - `.github/workflows/production-backup.yml`（加上每日排程，預設關閉，見第 6 節）
+- 腳本：`scripts/production-deploy.mjs`（測試：`scripts/production-deploy.test.mjs`、`scripts/production-deploy-workflow.test.mjs`）
+- 相關文件：`docs/launch/production-cutover-runbook.md`（第一次切換的 S0～S11）、`docs/runbooks/release-rehearsal.md`（測試站演練）、`docs/operations/production-backup-restore-runbook.md`（備份）、`docs/production-database-runbook.md` §5、§8（migration 與資料庫回滾）
+
+## 這份文件在做什麼
+
+以前正式站要部署或回滾，都要有人登入 Vercel 手動操作，沒有核准紀錄，也沒有固定的檢查。現在改成兩個 GitHub Actions workflow：
+
+- **部署**：把指定的 master commit 建成正式站部署；選 `switch` 時再把正式網址切過去並檢查。
+- **回滾**：把正式網址切回之前的某個部署並檢查。**只回滾程式，不回滾資料庫。**
+
+兩個 workflow 都只能由人手動觸發、只能從受保護的 `master` 跑，而且每次都要 owner 在 GitHub 按【核准】才會動正式環境。workflow 檔案本身無法略過這個核准。
+
+畫面與紀錄只會出現固定代碼、commit SHA、Vercel 部署 ID 與部署網址；不會出現 token、連線字串或資料。
+
+## 1. 名詞
+
+| 名詞 | 意思 |
+|---|---|
+| 正式網址（固定網址） | `celebratedeal.carry-digital-nomad.in.net`。寫死在 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`；要換網域必須開 PR |
+| 部署 | Vercel 正式專案 `celebrate-deal` 裡的一次建置，ID 長得像 `dpl_…`。建好不代表有人看得到；正式網址指向它才算上線 |
+| 切換 | 把正式網址指到某個部署。部署和回滾 workflow 都是用「切換」完成的 |
+| 【核准】 | GitHub `production` environment 的 required reviewer（owner）在 run 頁面按 **Review deployments → Approve** |
+| 可回滾的部署 | Vercel 正式專案中、建置成功（READY）、由「Production deploy」建立（分支 `production-deploy/<8 碼>`）、commit 在受保護 master 上且包含 #485 的部署。2026-07-24 的舊部署（`dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`）永遠不行 |
+
+## 2. owner 一次性設定
+
+主對話與工程代理**不能**代為設定；值只由 owner 輸入。
+
+| # | 項目 | 在哪裡 | 說明 |
+|---|---|---|---|
+| 1 | environment secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` | GitHub → Settings → Environments → `production` → Environment secrets | Vercel → Account Settings → Tokens → Create，Scope 選 `a25814740s-projects`，設到期日（建議 1 年）。**請另外建一把，不要沿用測試站的 `VERCEL_STAGING_DEPLOY_TOKEN`**，方便之後單獨撤銷。不要設成 repository secret |
+| 2 | environment variable `VERCEL_PRODUCTION_PROJECT_ID` | 同上 → Environment variables | Vercel → `celebrate-deal` → Settings → General → Project ID（`prj_…`）。腳本會再向 Vercel 查一次專案名稱 `celebrate-deal` 的 ID，兩者不同就停止，所以填錯不會部署到別的專案 |
+| 3 | `production` environment 的 required reviewer | 同上 → Deployment protection rules | 已於 2026-10-27 設為 a25814740（O-20(a)），branch policy 為 protected branches。請確認仍然有效：沒有 reviewer 時 workflow 不會停下來等核准 |
+| 4 | （建議）關閉 Vercel 自動指派正式網域 | Vercel → `celebrate-deal` → Settings → Environments → Production（以畫面實際名稱為準，例如「Auto-assign Custom Production Domains」） | 部署請求已帶 `autoAssignCustomDomains: false`（等同 CLI 的 `--skip-domain`），這是雙重保險：萬一 Vercel 忽略這個欄位，也不會在建置完成時自動公開。workflow 在建置完成後會檢查新部署除了 Vercel 自己產生、受登入保護的網址以外沒有任何網域，有就以 `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED` 停止 |
+| 5 | 確認正式網域 | — | 若正式網域不是 `celebratedeal.carry-digital-nomad.in.net`，告訴主對話開 PR 更新 `PRODUCTION_ALIAS_HOST`（切換手冊第 3 節第 5 項） |
+| 6 | （選用）repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` | GitHub → Settings → Secrets and variables → Actions → Variables（repository，不是 environment） | 設成 `true` 才會開始每日自動備份，見第 6 節 |
+
+`PRODUCTION_DATABASE_URL`（`production` environment secret）沿用備份與 migration 的設定，部署 workflow 只用它做唯讀的 migration 狀態檢查。
+
+沒有設定 #1 或 #2 時，部署與回滾會以 `BLOCKED_PRODUCTION_DEPLOY_TOKEN_MISSING`／`BLOCKED_PRODUCTION_PROJECT_ID_MISSING` 停止，什麼都不會變。
+
+## 3. 部署（Production deploy）
+
+### 3.1 什麼時候用哪個模式
+
+| 模式 | 用在哪裡 | 結果 |
+|---|---|---|
+| `skip`（預設） | 第一次切換（切換手冊 S7、S8 重新部署）；或想先建好、晚點再切 | 建立正式站部署並確認建置成功、沒有被自動掛上網域。**正式網址不變，沒有對外檢查**（部署自己的網址在 Vercel 登入保護之後）。之後要切過去用「Production rollback」，`target` 填這次的部署 ID |
+| `switch` | 正式網址公開之後（S11 之後）的例行部署 | 記下正式網址目前指向的部署 → 建置 → 切換正式網址 → 檢查；檢查失敗就自動切回原本的部署 |
+
+`switch` 不會做「第一次公開」：正式網址還不存在（S11 之前）時，會在建置前以 `PRODUCTION_ALIAS_NOT_PUBLISHED` 停止。第一次公開照切換手冊 S11 由 owner 處理。
+
+### 3.2 步驟
+
+| # | 誰 | 做什麼 | 預期看到 |
+|---|---|---|---|
+| 1 | 主對話 | 確認要部署的 commit：必須在 master 上、包含 #485。若這個 commit 帶有新的 migration，先照 `docs/production-database-runbook.md` §5.1 跑「Production backup」→「Production migrate」（status → deploy → status） | — |
+| 2 | 主對話或 owner | Actions → Production deploy → Run workflow，branch 選 `master`，`sha` 填完整 40 碼，`alias_mode` 選 `skip` 或 `switch` | run 開始；`preflight` job 約 30 秒，印 `PRODUCTION_PREFLIGHT_OK sha=… ref=production-deploy/…` |
+| 3 | **owner【核准 1】** | `migration-check` job 停在「Waiting for review」→ Approve | 約 2～4 分鐘（含安裝）。最後一行 `PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE`。這一步只讀資料庫，不會套用任何 migration |
+| 4 | — | `create-ref` 自動執行 | `PRODUCTION_DEPLOY_REF_READY ref=production-deploy/<8 碼> created=true`（重跑時 `created=false`） |
+| 5 | **owner【核准 2】** | `deploy` job 停在「Waiting for review」→ Approve | 見下方 |
+| 6 | 主對話 | 看 run 頁面的 Summary「正式站部署」，把結果記到第 7 節的紀錄表 | — |
+
+`deploy` job 依序：
+
+1. 確認 Vercel 專案 ID、`production-deploy/<8 碼>` 分支指向這個 commit、commit 在受保護 master 上且包含 #485。
+2. （`switch`）讀正式網址目前指向的部署，確認這次的 commit 不比它舊（要退回舊版請用回滾 workflow）。**這時就把「切換前指向的部署 ID」寫進 log（`PRODUCTION_PREVIOUS_DEPLOYMENT dpl_… <commit>`）、Summary 與收據**，之後才開始建置。
+3. 建立正式站部署（不自動掛網域），每 15 秒查一次，最多 40 分鐘，直到 READY。每次 Vercel 的回答都要是正式專案、`target=production`、這個 commit、這個分支，不是就立刻取消那個部署並停止。
+4. 確認新部署沒有被 Vercel 自動掛上任何公開網域。Vercel 自己產生的部署網址與分支網址（`celebrate-deal-…-a25814740s-projects.vercel.app`，在登入保護之後）不算；`celebrate-deal.vercel.app`、正式網址或其他網域都算，有就停止。
+5. `skip`：到此結束，結果 `DEPLOYED_ALIAS_SKIPPED`。
+6. `switch`：再讀一次正式網址（建置期間不能有人動過）→ 切換 → 向 Vercel 回讀確認正式網址指向新部署 → 對正式網址檢查 `/api/health`（200、資料庫 ok；最多等 3 分鐘）與 `/login`（200）。結果 `DEPLOYED_ALIAS_SWITCHED`。
+7. 檢查失敗：自動把正式網址切回第 2 步記下的部署，再檢查一次 `/api/health`，失敗代碼後面附 `revert=REVERTED`（已切回且正常）、`revert=REVERTED_SMOKE_FAILED`（已切回但舊版也不正常）、`revert=ALIAS_NOT_MOVED`（根本沒切過去）或 `revert=REVERT_FAILED`（切回失敗，見 5.2）。
+
+注意：正式站的 `/api/health` 目前不回報 commit 與部署 ID（`src/app/api/health/route.ts` 只對 Preview 回報），所以「正式網址真的在服務新部署」是以 Vercel 回讀的部署 ID 為準，Summary 會寫「正式站 `/api/health` 不回報部署身分」。如果之後改成回報，腳本會自動嚴格比對。
+
+收據：artifact `production-deploy-<run id>`（`production-deploy-receipt.json`，保留 90 天），內容只有 commit、部署 ID、部署網址、結果代碼與秒數。失敗、逾時或被取消也會上傳。
+
+### 3.3 部署失敗時
+
+只要失敗在「切換」之前，正式網址都沒有被動過。
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `BLOCKED_PRODUCTION_DEPLOY_TOKEN_MISSING`、`BLOCKED_PRODUCTION_PROJECT_ID_MISSING` | 第 2 節 #1、#2 沒設 | owner 設定後重跑 |
+| `PRODUCTION_PROJECT_ID_MISMATCH`、`PRODUCTION_PROJECT_ID_INVALID`、`PRODUCTION_RELEASE_GUARD_STAGING_PROJECT` | 填的 project ID 不是 `celebrate-deal` 的 | owner 修正 variable |
+| `PRODUCTION_SOURCE_NOT_ON_PROTECTED_MASTER`、`PRODUCTION_SOURCE_MISSING_REQUIRED_FIX`、`PRODUCTION_SOURCE_SHA_INVALID` | commit 不在 master、不含 #485，或格式不對 | 改用正確的 master commit |
+| migration-check：`PRODUCTION_DEPLOY_MIGRATIONS_NOT_UP_TO_DATE`（前面有 `PRODUCTION_MIGRATIONS_PENDING`） | 這個 commit 的 migration 還沒套到正式庫 | 先跑 Production backup → Production migrate，再重跑部署 |
+| migration-check：只有 `PRODUCTION_DEPLOY_MIGRATIONS_NOT_UP_TO_DATE`，或 `PRISMA_ERROR P3009` | 正式庫有這個 commit 沒有的 migration（commit 比資料庫舊），或有卡住的失敗 migration | 前者：改部署較新的 commit；後者照 `docs/production-database-runbook.md` §5.2，由 owner 處理 |
+| migration-check：`PRODUCTION_DATABASE_*`、`PRODUCTION_PROJECT_MISMATCH`、`PRISMA_ERROR P1xxx` | 連線字串或連線問題 | owner 檢查 `PRODUCTION_DATABASE_URL` |
+| `PRODUCTION_DEPLOY_REF_CONFLICT`、`PRODUCTION_DEPLOY_REF_MISSING` | `production-deploy/<8 碼>` 分支指向別的 commit 或不見了 | 交給工程確認；不要手動改分支 |
+| `PRODUCTION_ALIAS_NOT_PUBLISHED` | `switch` 但正式網址還沒公開 | S11 之前改用 `skip` |
+| `PRODUCTION_DEPLOY_OLDER_THAN_ALIAS`、`PRODUCTION_ALIAS_NOT_ANCESTOR` | 這次的 commit 比正式網址目前的舊，或不在同一條歷史上 | 要退回舊版改用回滾 workflow；後者交給工程 |
+| `PRODUCTION_ALIAS_CURRENT_UNKNOWN`、`PRODUCTION_ALIAS_STATE_INVALID` | 讀不到正式網址目前的部署或它的 commit；或正式網址不屬於正式專案、是轉址 | 在 Vercel 確認網域設定，交給工程 |
+| `VERCEL_DEPLOY_CREATE_REJECTED (status=401/403)` | token 無效、過期或權限不足 | owner 重建 token |
+| `VERCEL_DEPLOY_CREATE_REJECTED (status=429)` | Vercel 建置次數上限 | 稍後重跑 |
+| `VERCEL_DEPLOY_NOT_READY (readyState=ERROR)` | 建置失敗 | 看 Vercel 的建置 log（例如 `scripts/preflight.ts` 的 `[FAIL]`，通常是正式環境變數沒填齊） |
+| `VERCEL_DEPLOY_READY_TIMEOUT`、`VERCEL_DEPLOY_READ_FAILED` | 等太久或一直讀不到 | 看 Vercel 狀態頁，稍後重跑 |
+| `PRODUCTION_DEPLOY_GUARD_*`（detail 有 `cancel=…`） | Vercel 回答的不是預期的正式部署，已嘗試取消 | **不要重跑**，交給工程；`cancel=FAILED` 時到 Vercel 手動取消那個部署 |
+| `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED (aliases=N)` | Vercel 建置完成時自己幫新部署掛了網域 | **立刻處理**：到 Vercel → `celebrate-deal` → Domains／該部署的 Domains，確認哪些網址指向了新部署；S11 之前要把它們移除（回到 404），S11 之後用回滾 workflow 切回 Summary 記下的部署。然後做第 2 節 #4 |
+| `PRODUCTION_ALIAS_CHANGED_DURING_DEPLOY` | 建置期間有人動了正式網址 | 沒有切換；先問清楚是誰動的，再決定要不要重跑 |
+| `PRODUCTION_ALIAS_MOVE_FAILED …` | Vercel 拒絕切換或回讀不符 | 看 `revert=`；`ALIAS_NOT_MOVED` 代表沒變。token 權限或網域設定問題交給 owner |
+| `PRODUCTION_SMOKE_*`（`HEALTH_FAILED`、`HEALTH_DATABASE`、`PAGE_FAILED`、`IDENTITY_MISMATCH`、`UNREACHABLE` 等）＋ `revert=REVERTED` | 新部署檢查失敗，已自動切回原本的部署 | 正式網址回到舊版，服務正常；看 Vercel 的 runtime log 找原因，修好後重新部署 |
+| 同上 ＋ `revert=REVERTED_SMOKE_FAILED` | 切回舊版了，但舊版也檢查失敗 | 多半是資料庫或共用服務（Supabase、網域）的問題，不是程式；看 `/api/health`、Supabase 狀態，必要時 owner 決定是否進入事故流程 |
+| 同上 ＋ `revert=REVERT_FAILED`，或 run 被取消／逾時 | 正式網址狀態不明 | 見 5.2 |
+
+## 4. 程式回滾（Production rollback）
+
+### 4.1 什麼時候用
+
+- 例行部署之後發現新版有問題（自動檢查沒抓到的）。
+- `skip` 模式建好的部署要正式上線時（`target` 填那個部署 ID；名字叫回滾，其實就是「把正式網址指到指定的部署」）。
+- 撤銷一次回滾（`target` 填回滾前的部署 ID）。
+
+### 4.2 步驟
+
+| # | 誰 | 做什麼 | 預期看到 |
+|---|---|---|---|
+| 1 | 主對話 | 決定目標：優先用部署 Summary 的「切換前固定網址指向」那個 ID；也可以填 `previous` | — |
+| 2 | 主對話或 owner | Actions → Production rollback → Run workflow，branch 選 `master`，`target` 填 `dpl_…` 或 `previous` | — |
+| 3 | **owner【核准】** | `rollback` job → Approve | 約 1～4 分鐘 |
+| 4 | 主對話 | 看 Summary「正式站程式回滾」，記到第 7 節 | 結果 `ROLLED_BACK`（已切換並檢查通過）或 `ALREADY_ON_TARGET`（本來就指向它，只做檢查） |
+
+`job` 會先把「回滾前正式網址指向的部署」寫進 log（`PRODUCTION_ALIAS_BEFORE dpl_…`）、Summary 與收據，再切換。
+
+`previous` 的規則：在正式網址目前指向的部署**之前**建立的部署裡，挑最新的一個「可回滾的部署」（第 1 節）。不符合條件的（例如有人在 Vercel 手動建的部署）會跳過，Summary 記跳過幾個。**每成功跑一次 `previous` 就會再往前一版**，所以要重跑同一次回滾時，請改填 Summary 印出的部署 ID。填部署 ID 重跑是安全的：已經指向它時只做檢查。
+
+回滾檢查失敗時，**不會自動切回**原本的部署（原本的部署就是有問題才要回滾），只會在 Summary 寫清楚正式網址最後指向哪裡（`結束時固定網址指向`），由主對話與 owner 決定下一步。
+
+收據：artifact `production-rollback-<run id>`（`production-rollback-receipt.json`，保留 90 天）。
+
+### 4.3 回滾失敗時
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `PRODUCTION_ROLLBACK_TARGET_INVALID` | `target` 不是 `dpl_…` 也不是 `previous` | 修正輸入 |
+| `PRODUCTION_DEPLOY_GUARD_FORBIDDEN_BUILD` | 目標是 2026-07-24 的舊部署 | 不允許（舊金鑰）。改選其他部署 |
+| `PRODUCTION_TARGET_NOT_ELIGIBLE (…)` | 目標不是正式專案的正式部署、不是 Production deploy 建的，或 commit 對不上 | 選第 1 節定義的「可回滾的部署」 |
+| `PRODUCTION_TARGET_NOT_READY` | 目標沒有建置成功 | 選其他部署 |
+| `PRODUCTION_SOURCE_MISSING_REQUIRED_FIX`、`PRODUCTION_SOURCE_NOT_ON_PROTECTED_MASTER` | 目標的 commit 不含 #485 或不在 master 上 | 不允許，選其他部署 |
+| `PRODUCTION_DEPLOYMENT_NOT_FOUND` | 沒有這個部署 ID | 檢查 ID |
+| `PRODUCTION_ROLLBACK_NO_PREVIOUS (skipped=N)` | `previous` 找不到可回滾的部署 | 改填明確的部署 ID；沒有的話只能 forward fix |
+| `PRODUCTION_ALIAS_NOT_PUBLISHED` | 正式網址還沒公開 | S11 之前沒有可回滾的對象；照切換手冊「移除網域」或不處理 |
+| `PRODUCTION_ALIAS_MOVE_FAILED …` | Vercel 拒絕切換 | 看 Summary 的「結束時固定網址指向」；多半是 token 權限或網域設定，交給 owner |
+| `PRODUCTION_SMOKE_*`，Summary「結束時固定網址指向：回滾目標」 | 已切到目標，但目標也檢查失敗 | 多半是資料庫或共用服務問題；看 `/api/health` 與 Supabase。要回到原本的部署，用 `target=<回滾前的 ID>` 再跑一次 |
+| 結束時「無法確認」，或 run 被取消／逾時 | 正式網址狀態不明 | 見 5.2 |
+
+## 5. 資料庫與其他狀況
+
+### 5.1 資料庫不會跟著回滾
+
+兩個 workflow 都**只換程式**。資料庫的 migration 只能往前，舊版程式在新 schema 上可以運作（repo 慣例：migration 相容舊程式，見 `docs/codex-goal/PRISMA_INVARIANTS.md`）。
+
+真的需要讓資料庫回到之前的狀態（例如 migration 弄壞了帳務資料）時，**由 owner 處理**，照 `docs/production-database-runbook.md` §8：從 migration 前的備份還原到**新的** Supabase 專案 → 暫停 webhook → 換 Vercel 的 `DATABASE_URL`／`DIRECT_URL` → 重新部署 → 對帳。這需要 owner 的私鑰與另外的明確授權，workflow 不會做。
+
+### 5.2 正式網址狀態不明時
+
+出現 `revert=REVERT_FAILED`、Summary 寫「無法確認」，或部署／回滾 run 被取消、逾時：
+
+1. 從這次 run 的 log 或 Summary 找到「切換前指向」的部署 ID（`PRODUCTION_PREVIOUS_DEPLOYMENT`／`PRODUCTION_ALIAS_BEFORE` 那一行；它在切換前就寫好了，被取消也會在）。
+2. 跑 Production rollback，`target` 填那個 ID（填 ID，不要用 `previous`）。結果是 `ALREADY_ON_TARGET` 就代表本來就沒被切走。
+3. 回滾 workflow 也失敗時，owner 到 Vercel → `celebrate-deal` → Domains，把正式網址手動指回那個部署。
+
+### 5.3 同時只能跑一個
+
+部署與回滾共用排隊群組 `production-release`，同一時間只跑一個；GitHub 只保留一筆「排隊中」，新排進來的會取消舊的那筆。
+
+- 部署還在等【核准】時，那個 run 已經佔住群組，回滾會排在後面等。急著回滾時，先到那個部署 run 按 **Cancel workflow**（或在核准畫面 Reject），回滾就會開始。
+- 和「Production migrate」不是同一個群組：不要在部署 run 進行中跑 migration。
+
+## 6. 正式站備份排程（production-backup.yml）
+
+- 排程：每天台灣時間 03:17（UTC 19:17）。避開整點，GitHub 在整點常延遲。
+- **預設不會真的跑**：只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時，排程觸發的 run 才會執行；否則兩個 job 都被略過（run 列表會出現一筆 skipped，不佔 runner 時間）。手動 Run workflow 不受影響。
+- 開啟：owner 到 GitHub → Settings → Secrets and variables → Actions → Variables → New repository variable，名稱 `PRODUCTION_BACKUP_SCHEDULE_ENABLED`，值 `true`。關閉：刪除它或改成其他值。
+- **排程的 run 也要【核准】**：`backup` job 在 `production` environment，required reviewer 一樣要按 Approve，workflow 無法略過。沒人核准時 run 會一直等（最長 30 天後失效），也不會有備份。要「每天自動、不用按」，owner 需要另外決定 environment 的保護設定（例如另開一個只給備份用、沒有 reviewer 的 environment），這會降低保護，本次不做。
+- 等待核准中的排程 run 會佔住 `production-backup` 群組：這時手動觸發的備份會排在它後面。要手動備份前，先核准或取消那筆排程 run。
+- 費用：倉庫是私人時，每次真的執行的 run 都會用 Actions 分鐘（`contract` 約 2～3 分鐘＋`backup` 約 3～5 分鐘，一天約 5～8 分鐘，一個月約 150～250 分鐘）。公開倉庫不計費。
+- GitHub 會在倉庫 60 天沒有活動時自動停用排程，屆時要到 Actions 頁面重新啟用。
+- 排程產生的備份 run 一樣可以當 `Production migrate` 的 `backup_run_id`（`verifyBackupRun` 接受 `schedule`），但仍限 24 小時內。
+
+## 7. 紀錄
+
+每跑一次填一列（從 Summary 抄，不貼連線字串或資料）。
+
+| 日期 | workflow | run id | commit | 模式／目標 | 切換前部署 | 新部署／回滾目標 | 結果 | 核准者 | 備註 |
+|---|---|---|---|---|---|---|---|---|---|
+| （尚未執行） | | | | | | | | | |
+
+## 8. 已知限制與第一次執行要看的地方
+
+| 項目 | 說明 |
+|---|---|
+| `autoAssignCustomDomains: false` | 這是 Vercel CLI `--skip-domain` 送出的欄位，Vercel 公開 API 文件沒有明列。第一次以 `skip` 執行時，owner 要在 Vercel 確認新部署沒有掛上任何網域；workflow 也會檢查（`PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED`）。第 2 節 #4 是雙重保險 |
+| 正式站 `/api/health` 不回報部署身分 | 「正式網址在服務新部署」靠 Vercel 回讀的 alias 紀錄確認，HTTP 檢查只證明服務與資料庫正常。若要更嚴格，另開 PR 讓 production 也回報 `commitSha`（需評估公開部署網址的影響） |
+| 沒有比對 GitHub 上 Vercel 的部署紀錄 | 測試站會比對 `vercel[bot]` 在 GitHub 的部署紀錄；正式站的部署是這個 workflow 用自己的 token 向 Vercel 建立的，Vercel API 的回答（專案、target、commit、分支）就是依據，所以沒有再加這道 |
+| `production-deploy/*` 分支 | 和測試站的 `staging-deploy/*` 一樣，每次部署建立一個分支；目前不會自動清理（正式站部署次數少）。`vercel.json` 沒有關掉這種分支的 Git 自動部署，Vercel 可能替它多建一個 Preview（在登入保護之後，不公開），第一次執行時順便觀察 |
+| 第一次正式執行 | 以上都只有單元測試與結構測試；第一次在正式站執行（切換手冊 S7）時，主對話要和 owner 一起看每一步 |

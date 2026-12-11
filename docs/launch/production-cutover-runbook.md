@@ -152,16 +152,17 @@
 
 ## S7　部署含 #485 的 master（尚不公開）
 
-- **誰做**：owner 明確授權後，由 owner 或主對話（Vercel 連接器）執行。
-- **在哪裡**：Vercel → `celebrate-deal`。`vercel.json` 的 `git.deploymentEnabled` 已關掉 `master` 的自動部署，所以要手動建立 Production 部署。
+- **誰做**：owner 明確授權後，由主對話或 owner 觸發 workflow；owner【核准】兩次。
+- **在哪裡**：GitHub Actions → `Production deploy`（A12-01，`.github/workflows/production-deploy.yml`；操作細節與失敗代碼見 `docs/runbooks/production-deploy-rollback.md`）。`vercel.json` 的 `git.deploymentEnabled` 已關掉 `master` 的自動部署，Production 部署只由這個 workflow 建立。
+- **前置（一次性，owner）**：`production` environment 設好 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` 與 variable `VERCEL_PRODUCTION_PROJECT_ID`；建議在 Vercel 關閉「自動把正式網域指向新的 Production 部署」（runbook 第 2 節 #4）。
 - **做什麼**：
   1. 取 master 目前的 HEAD（須已含 `b5ccee8c`，且所有 migration 已在 S6 套用完畢）。
-  2. 建立 Production 部署，**必須是「不自動指派網域」的方式**：Vercel 對 Production 部署預設會把專案的 Production 網域（含 `*.vercel.app`）自動指向新部署，這會直接公開。用 CLI 的 `--skip-domain`（`vercel deploy --prod --skip-domain`，確切旗標以 `vercel deploy --help` 為準，**待操作者確認**），或在 Vercel 設定關閉自動指派。
+  2. Run workflow：branch `master`、`sha` 填完整 40 碼、**`alias_mode=skip`**。workflow 會：確認 commit 在受保護 master 且含 #485 → 【核准 1】唯讀確認這個 commit 的 migration 都已套用到正式庫（不是 `Database schema is up to date!` 就停，回 S6）→ 建 `production-deploy/<8 碼>` 分支 → 【核准 2】以「不自動指派網域」的方式（`autoAssignCustomDomains: false`，等同 CLI `--skip-domain`）建立 Production 部署、等到 READY，並確認新部署除了 Vercel 自己產生、受登入保護的網址以外沒有任何網域（有就以 `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED` 停止）。`skip` 模式不碰正式網址。
   3. 部署完立刻從外部確認 `celebratedeal.carry-digital-nomad.in.net`、`celebrate-deal.vercel.app` 仍回 404、新部署網址仍在 Vercel Authentication 之後（403／302）。
   4. 部署前先確認 `20261208122000_vendor_password_hash_retired` 已在 S6 套用（`npm run db:migrate:status` 或 `_prisma_migrations` 唯讀查詢）。新程式建立商家時依賴這條 migration 加的欄位預設值；沒有它，只有「註冊／建立商家」會失敗（NOT NULL），其他頁面看起來都正常，一般 smoke 測不到（A7-07）。
   5. **避開進行中的直播**（A10-03）：Production 從 2026-07 版直接跳到不讀舊共用入場 cookie（`celebratedeal_live_viewer`／`celebratedeal_live_pass`）的版本，跳過了 #799 的回退期。照本 runbook 在 S11 之前沒有公開入口，不會有觀眾；但如果部署時已經有任何可連線的入口而且有直播在進行，頁面開著的觀眾會在下一次入場續期（最多 30 秒）被當成新觀眾重新入場：互動面板會顯示「連線已中斷」要他們重新整理，舊 session 多佔名額最多 90 秒（接近人數上限的場次可能暫時被拒），匿名觀眾的抽獎身分換新一次。所以這次部署要選在沒有直播進行的時段。
-- **驗收證據**：部署 READY；build log 的 preflight 全 PASS（含 `DATABASE_REGION`），沒有 `[FAIL]`；部署的 git SHA 在 receipt；上述網址的外部探測結果；`20261208122000_vendor_password_hash_retired` 已套用的查詢結果。
-- **回滾**：這個部署還沒有任何 alias，刪除或不理會即可；不需要動 DNS。**絕不**把舊的 07-24 部署重新掛網域。
+- **驗收證據**：run 的 Summary「正式站部署」結果 `DEPLOYED_ALIAS_SKIPPED`、部署 ID 與 commit（artifact `production-deploy-<run id>`）；`migration-check` 的 `PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE`；build log 的 preflight 全 PASS（含 `DATABASE_REGION`），沒有 `[FAIL]`；上述網址的外部探測結果；`20261208122000_vendor_password_hash_retired` 已套用的查詢結果（`migration-check` 通過即代表已套用）。
+- **回滾**：這個部署還沒有任何 alias，刪除或不理會即可；不需要動 DNS。**絕不**把舊的 07-24 部署重新掛網域（`Production rollback` 也一律拒絕它）。
 
 ## S8　設定 Production 專屬根金鑰與衍生金鑰
 
@@ -176,7 +177,7 @@
 
 1. 確認 S7 的部署沒有任何公開入口、所有舊部署仍無法公開連線。
 2. owner 在 Vercel Production 環境設定新的 `CSRF_SECRET`（Claude 不輸入、不產生、不經手）；`JOB_SECRET` 若曾是退回用的根金鑰，一併由 owner 更換；`CRON_SECRET` 與前兩者都不同。
-3. 重新部署 Production（沿用 S7 的不掛網域方式），讓新值生效。
+3. 重新部署 Production（再跑一次 `Production deploy`，`alias_mode=skip`，同一個或更新的 master commit），讓新值生效。記下新的部署 ID，S11 要用。
 4. 在密碼管理器記錄「此日之後的備份對應新根金鑰」，舊備份對應舊根金鑰；金鑰與備份分開保管。
 5. 既有衍生用途（`DERIVED_KEY_ROTATIONS` 內各個 `…:r2:…` 名稱，含 `csrf-hmac:r2:…`、`merchant-registration-invite:r2:…`、`merchant-email-verification:r2:…`）都由 Production 自己的新根金鑰衍生，因此自動與 staging 獨立；不需要改程式。舊用途的「舊鑰後備驗證」只服務過去簽發的 token，Production 從未服務過新 build，沒有這類 token。
 - **驗收證據**：新部署的 `/api/admin/preflight`（Bearer，不貼值）回 `ok`，`CSRF_SECRET` 項為 pass；owner 回報「Production 的 `CSRF_SECRET` 與 staging 不同且已記錄備份對應」。
@@ -223,9 +224,10 @@
   3. O-26 Turnstile 正式金鑰已設定並實測；`REGISTRATION_MODE` 仍未設定。
   4. 邀請制：第一個邀請發出前確認跑的是含 #485 的版本（OWNER-ACTIONS O-25）。
   5. GO-NO-GO 的簽收表由 owner 簽 Go。
-- **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`）指向 S7／S8 的 Production 部署。
+- **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`，以及 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`）指向 S7／S8 的 Production 部署。這一步（第一次公開）由 owner 在 Vercel 手動做，workflow 不做：`Production deploy` 的 `switch` 與 `Production rollback` 都要求正式網址已經存在。
+- **公開之後**：例行部署用 `Production deploy`（`alias_mode=switch`，會先記下切換前的部署、檢查失敗自動切回）；程式回滾用 `Production rollback`（見 `docs/runbooks/production-deploy-rollback.md`）。
 - **驗收證據**：外部以 HTTPS 開啟首頁、`/login`、`/register`；憑證有效；`x-vercel-id` 區域符合 S4 的決定；Turnstile 元件出現；GO-NO-GO §0 的 Production 列由主對話更新。
-- **回滾**：移除該網域在 Vercel 的指派（網域回到 404），不涉及資料。**回滾只能退到「沒有公開入口」，不能退到舊 build。**
+- **回滾**：移除該網域在 Vercel 的指派（網域回到 404），不涉及資料。**回滾只能退到「沒有公開入口」，不能退到舊 build。** 公開後若有兩個以上含 #485 的部署，也可以用 `Production rollback` 切到較早的那一個。
 - 公開後第一週：每日看排程與 Sentry、`needs_manual_reconciliation` 筆數（`payuni-payment-callback-runbook.md` §3）。
 
 ---
@@ -237,10 +239,11 @@
 | S2／S3 | 備份或演練失敗 | 停止；修備份；不得進 S6 |
 | S6 | migration 失敗 | `production-database-runbook.md` §5.2；不做反向 migration |
 | S6 後 | 資料被破壞 | 從 migration 前備份還原到**新** Supabase 專案，再換連線字串（需 owner 授權） |
-| S7 | 部署有誤 | 刪除該部署；沒有 alias，無需 DNS 變更 |
+| S7 | 部署有誤（`Production deploy`，`alias_mode=skip`） | 刪除或不理會該部署；沒有 alias，無需 DNS 變更 |
 | S8 | 根金鑰設錯 | 尚無資料寫入時重設；有資料後只能 forward fix |
 | S10 | smoke 失敗 | 不進 S11 |
 | S11 | 公開後出事 | 移除網域指派，回到無公開入口；事故走 `payment-refund-support-incident-sop.md` |
+| S11 後 | 例行部署後新版有問題 | `Production rollback`，`target` 填部署 Summary 記下的切換前部署 ID（或 `previous`）；只換程式，資料庫不動（`docs/runbooks/production-deploy-rollback.md` 第 4、5 節） |
 
 ## 3. 需要 owner 補的資料（彙整）
 

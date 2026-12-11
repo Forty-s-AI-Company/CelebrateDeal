@@ -6,7 +6,13 @@ name: Production backup
 # PRODUCTION_BACKUP_WORKFLOW) whose commit is in master's history and whose
 # `backup` job (PRODUCTION_BACKUP_JOB) succeeded.
 #
-# - Manual only (workflow_dispatch, no inputs) and only from protected master.
+# - Manual (workflow_dispatch, no inputs) or the daily schedule below, and only
+#   from protected master. The schedule is off unless the owner sets the
+#   repository variable PRODUCTION_BACKUP_SCHEDULE_ENABLED to `true` (A12-01):
+#   until then a scheduled run skips both jobs and uses no runner minutes. A
+#   scheduled run still waits for the `production` environment's required
+#   reviewers like a manual one (this file cannot skip them), and on a private
+#   repository every run that does start costs Actions minutes.
 # - `contract` runs npm ci and the contract tests without any environment or
 #   secret. `backup` needs it, runs in the `production` GitHub environment
 #   (owner-configured required reviewers, secret PRODUCTION_DATABASE_URL,
@@ -27,6 +33,9 @@ name: Production backup
 # Runbook: docs/operations/production-backup-restore-runbook.md.
 on:
   workflow_dispatch:
+  schedule:
+    # 03:17 Asia/Taipei (19:17 UTC). Off the hour: GitHub delays top-of-hour schedules.
+    - cron: "17 19 * * *"
 
 permissions:
   contents: read
@@ -37,7 +46,7 @@ concurrency:
 
 jobs:
   contract:
-    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && (github.event_name == 'workflow_dispatch' || vars.PRODUCTION_BACKUP_SCHEDULE_ENABLED == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -60,7 +69,7 @@ jobs:
 
   backup:
     needs: contract
-    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && (github.event_name == 'workflow_dispatch' || vars.PRODUCTION_BACKUP_SCHEDULE_ENABLED == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production
