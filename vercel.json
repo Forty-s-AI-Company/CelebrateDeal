@@ -10,7 +10,8 @@
       "ai/**": false,
       "codex/**": false,
       "claude/**": false,
-      "worktree-*": false
+      "worktree-*": false,
+      "production-deploy/**": false
     }
   }
 }

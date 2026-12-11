@@ -143,15 +143,15 @@ export function assertStagingDeployment(deployment, sha) {
   return { id: deployment.id, host: deployment.url };
 }
 
-function githubHeaders(token) {
+export function githubHeaders(token) {
   return { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" };
 }
 
-function vercelHeaders(token) {
+export function vercelHeaders(token) {
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 }
 
-async function vercelFailureDetail(response) {
+export async function vercelFailureDetail(response) {
   let code = "";
   try {
     const body = await response.json();
@@ -249,7 +249,7 @@ export async function runCreateRef(env, { fetchImpl = fetch } = {}) {
   return { ref, created: false };
 }
 
-async function pollUntil(task, { timeoutMs, intervalMs, sleep, now }) {
+export async function pollUntil(task, { timeoutMs, intervalMs, sleep, now }) {
   const deadline = now() + timeoutMs;
   while (true) {
     try {
@@ -262,7 +262,7 @@ async function pollUntil(task, { timeoutMs, intervalMs, sleep, now }) {
 }
 
 /** Best effort; a failed cancel is reported as a fixed code next to the original refusal. */
-async function cancelDeployment(token, id, fetchImpl) {
+export async function cancelDeployment(token, id, fetchImpl) {
   if (!DEPLOYMENT_ID.test(String(id ?? ""))) return "cancel=SKIPPED_NO_ID";
   try {
     const response = await fetchImpl(`${VERCEL_API_ORIGIN}/v12/deployments/${id}/cancel?slug=${VERCEL_SCOPE}`, {
@@ -315,8 +315,14 @@ async function waitForReady(token, sha, created, { fetchImpl, sleep, now }) {
   }
 }
 
-async function readAliasRecord(token, deps) {
-  const response = await vercelReadWithRetry(`${VERCEL_API_ORIGIN}/v4/aliases/${STAGING_ALIAS_HOST}?slug=${VERCEL_SCOPE}`, token, {
+/**
+ * The fixed host and the project it must belong to. Staging callers use the default; the
+ * Production release script (scripts/production-deploy.mjs) passes its own binding.
+ */
+export const STAGING_ALIAS_BINDING = Object.freeze({ host: STAGING_ALIAS_HOST, projectId: VERCEL_STAGING_PROJECT_ID });
+
+async function readAliasRecord(token, deps, binding = STAGING_ALIAS_BINDING) {
+  const response = await vercelReadWithRetry(`${VERCEL_API_ORIGIN}/v4/aliases/${binding.host}?slug=${VERCEL_SCOPE}`, token, {
     ...deps, deadline: deps.now() + VERCEL_READ_TIMEOUT_MS, exceptionCode: "VERCEL_ALIAS_READ_FAILED",
   });
   if (response.status !== 200) fail("VERCEL_ALIAS_READ_FAILED", await vercelFailureDetail(response));
@@ -354,17 +360,17 @@ async function aliasDirection(currentSha, sha, githubToken, fetchImpl) {
   fail("STAGING_ALIAS_NOT_ANCESTOR", `status=${String(body?.status ?? "").replace(/[^a-z]/gu, "")}`);
 }
 
-export async function assignAlias(token, deployment, deps) {
+export async function assignAlias(token, deployment, deps, binding = STAGING_ALIAS_BINDING) {
   const response = await deps.fetchImpl(`${VERCEL_API_ORIGIN}/v2/deployments/${deployment.id}/aliases?slug=${VERCEL_SCOPE}`, {
-    method: "POST", headers: vercelHeaders(token), body: JSON.stringify({ alias: STAGING_ALIAS_HOST }), redirect: "manual", signal: AbortSignal.timeout(30_000),
+    method: "POST", headers: vercelHeaders(token), body: JSON.stringify({ alias: binding.host }), redirect: "manual", signal: AbortSignal.timeout(30_000),
   });
   if (response.status !== 200 && response.status !== 201) fail("VERCEL_ALIAS_ASSIGN_REJECTED", await vercelFailureDetail(response));
   const body = await response.json();
-  if (body?.alias !== STAGING_ALIAS_HOST) fail("VERCEL_ALIAS_ASSIGN_INVALID");
-  const alias = await readAliasRecord(token, deps);
-  if (alias?.alias !== STAGING_ALIAS_HOST || alias.deploymentId !== deployment.id || alias.projectId !== VERCEL_STAGING_PROJECT_ID
+  if (body?.alias !== binding.host) fail("VERCEL_ALIAS_ASSIGN_INVALID");
+  const alias = await readAliasRecord(token, deps, binding);
+  if (alias?.alias !== binding.host || alias.deploymentId !== deployment.id || alias.projectId !== binding.projectId
     || alias.redirect || alias.deletedAt) fail("VERCEL_ALIAS_BINDING_MISMATCH");
-  return { alias: STAGING_ALIAS_HOST, deploymentId: deployment.id };
+  return { alias: binding.host, deploymentId: deployment.id };
 }
 
 /**
