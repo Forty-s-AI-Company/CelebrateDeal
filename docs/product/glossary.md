@@ -30,6 +30,9 @@
 | stepper／Step N | 步驟精靈／步驟 N | |
 | post_live_followup／live_reminder | 課後通知／開播提醒 | 內部代碼不顯示在畫面 |
 | Live Commerce OS | 直播成交平台 | |
+| payable／read model | 應付款／彙總資料 | 後台帳務頁 |
+| payout／outcome／batch | 出款／結果／批次 | |
+| paid／void（畫面按鈕與狀態） | 已付款／作廢 | 資料庫值不變，畫面一律透過 `statusLabel("finance", …)` 轉換，不直接顯示原始狀態 |
 
 ## 例外
 

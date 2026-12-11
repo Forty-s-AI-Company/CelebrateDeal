@@ -58,7 +58,7 @@ describe("platform referral payout page source attribution", () => {
       orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
       include: { owner: true, payoutBatch: true },
     });
-    expect(html).toContain("Platform referral payable");
+    expect(html).toContain("平台推薦應付款");
     expect(html).toContain("待處理筆數");
     expect(html).toContain("$60");
     expect(html).toContain("推薦人");
@@ -67,8 +67,8 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("transfer-ref-1");
     expect(html).toContain("owner verification failed");
     expect(html).toContain("建立 batch");
-    expect(html).toContain("記錄 paid");
-    expect(html).toContain("記錄 void");
+    expect(html).toContain("記錄已付款");
+    expect(html).toContain("記錄作廢");
     expect(html).toContain('name="monthKey"');
     expect(html).toContain('name="batchNumber"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(4);
@@ -83,10 +83,10 @@ describe("platform referral payout page source attribution", () => {
     }));
 
     expect(html).toContain('role="alert"');
-    expect(html).toContain("平台推薦 payout 操作未完成");
+    expect(html).toContain("平台推薦出款操作未完成");
     expect(html).not.toContain("raw-provider-error");
-    expect(html).toContain("尚無 platform referral payable");
+    expect(html).toContain("尚無平台推薦應付款");
     expect(html).toContain("建立 batch");
-    expect(html).not.toContain("記錄 paid");
+    expect(html).not.toContain("記錄已付款");
   });
 });

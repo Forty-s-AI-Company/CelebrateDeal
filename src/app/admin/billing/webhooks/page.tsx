@@ -5,6 +5,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { MANUAL_RECONCILIATION_STATUS, openOversoldReconciliationWhere } from "@/lib/payment-webhook-manual-reconciliation";
@@ -150,7 +151,7 @@ export default async function AdminBillingWebhooksPage({
                     <p className="mt-1 text-xs text-slate-500">{event.eventType}</p>
                   </td>
                   <td className="px-5 py-4">{event.vendor?.name ?? "-"}</td>
-                  <td className="px-5 py-4"><Badge tone={statusTone(event.status)}>{event.status}</Badge></td>
+                  <td className="px-5 py-4"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">
                     {event.retryCount} / {event.maxRetries}
                     {event.nextRetryAt ? <p className="mt-1 text-xs">next {formatDateTime(event.nextRetryAt)}</p> : null}
