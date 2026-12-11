@@ -13,12 +13,17 @@
  * Every row is marked as ours: vendor slug `synthetic-loadtest-<run id>` and
  * e-mail `loadtest-<run id>@loadtest.example.test` (the staging inventory
  * flags both as synthetic). Cleanup only ever touches a vendor whose slug AND
- * e-mail match that pattern: this run's vendor, plus earlier load-test vendors
- * older than STALE_FIXTURE_MS that a cancelled run left behind. Deleting the
- * vendor cascades to its live, viewer sessions, usage ledger, questions,
- * submissions, orders and pending payment rows. If a delete is refused, the
+ * e-mail match that pattern: first this run's vendor (by its exact markers, so
+ * leftovers can never crowd it out), then earlier load-test vendors older than
+ * STALE_FIXTURE_MS that a cancelled run left behind. Deleting the vendor
+ * cascades to its live, viewer sessions, usage ledger, questions, submissions,
+ * queued mail, orders and pending payment rows. If a delete is refused, the
  * vendor is suspended instead (public pages, checkout and mail jobs skip a
- * suspended vendor) and the receipt says so.
+ * suspended vendor) and the cleanup exits non-zero so someone looks: see
+ * docs/runbooks/staging-load-test.md. A vendor an earlier cleanup already
+ * suspended is tried again on every run and, while still refused, only
+ * counted (`alreadySuspended`, a warning), so one stuck vendor does not turn
+ * every later run red.
  *
  * Database guard, checked before any query:
  * - staging: STAGING_DATABASE_URL must be the staging Supabase project
@@ -197,56 +202,75 @@ export async function createLoadTestFixture(db: PrismaClient, runId: string, now
   });
 }
 
-/** Only vendors carrying both markers: never a vendor matched by name or a looser pattern. */
-function ownFixtureWhere(runId: string, staleBefore: Date) {
-  return {
-    email: { endsWith: FIXTURE_EMAIL_DOMAIN },
-    OR: [
-      { slug: fixtureSlug(runId), email: fixtureEmail(runId) },
-      { slug: { startsWith: FIXTURE_SLUG_PREFIX }, createdAt: { lt: staleBefore } },
-    ],
-  };
-}
+/** Both markers, re-checked in every statement: never a vendor matched by name or a looser pattern. */
+const MARKERS = { slug: { startsWith: FIXTURE_SLUG_PREFIX }, email: { endsWith: FIXTURE_EMAIL_DOMAIN } } as const;
+/** Leftovers handled per run; more wait for the next run (this run's own vendor is never among them). */
+export const STALE_CLEANUP_BATCH = 50;
+
+type Outcome = "deleted" | "suspended" | "alreadySuspended" | "failed";
 
 export type CleanupReceipt = {
   schemaVersion: typeof FIXTURE_SCHEMA_VERSION;
   mode: "cleanup";
+  /** What happened to the vendor this run created; "absent" when it was never created or is already gone. */
+  thisRun: Outcome | "absent";
   found: number;
   deleted: number;
+  /** Suspended by this cleanup because the delete was refused: the cleanup fails so someone looks. */
   suspended: number;
+  /** Suspended by an earlier cleanup and still refused: a warning, the earlier run already failed for it. */
+  alreadySuspended: number;
   failed: number;
 };
 
-export async function cleanupLoadTestFixtures(db: PrismaClient, runId: string, now = new Date()): Promise<CleanupReceipt> {
-  fixtureSlug(runId);
-  const candidates = await db.vendor.findMany({
-    where: ownFixtureWhere(runId, new Date(now.getTime() - STALE_FIXTURE_MS)),
-    select: { id: true, slug: true, email: true },
-    orderBy: { createdAt: "asc" },
-    take: 50,
-  });
-  const receipt: CleanupReceipt = { schemaVersion: FIXTURE_SCHEMA_VERSION, mode: "cleanup", found: candidates.length, deleted: 0, suspended: 0, failed: 0 };
-  for (const vendor of candidates) {
-    // Re-check both markers in the statement itself.
-    const where = { id: vendor.id, slug: { startsWith: FIXTURE_SLUG_PREFIX }, email: { endsWith: FIXTURE_EMAIL_DOMAIN } };
-    try {
-      const removed = await db.vendor.deleteMany({ where });
-      if (removed.count === 1) {
-        receipt.deleted += 1;
-        continue;
-      }
-    } catch {
-      // A restrictive foreign key refused the delete: fall through to suspension.
-    }
-    try {
-      const suspended = await db.vendor.updateMany({ where: { ...where, suspendedAt: null }, data: { suspendedAt: now, suspendedReason: SUSPENDED_REASON } });
-      if (suspended.count === 1) receipt.suspended += 1;
-      else receipt.failed += 1;
-    } catch {
-      receipt.failed += 1;
-    }
+type Candidate = { id: string; suspendedAt: Date | null; suspendedReason: string | null };
+
+async function deleteOrSuspend(db: PrismaClient, vendor: Candidate, now: Date): Promise<Outcome> {
+  const where = { id: vendor.id, ...MARKERS };
+  try {
+    const removed = await db.vendor.deleteMany({ where });
+    if (removed.count === 1) return "deleted";
+  } catch {
+    // A restrictive foreign key refused the delete: fall through to suspension.
   }
+  if (vendor.suspendedAt && vendor.suspendedReason === SUSPENDED_REASON) return "alreadySuspended";
+  try {
+    const suspended = await db.vendor.updateMany({ where: { ...where, suspendedAt: null }, data: { suspendedAt: now, suspendedReason: SUSPENDED_REASON } });
+    return suspended.count === 1 ? "suspended" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+export async function cleanupLoadTestFixtures(db: PrismaClient, runId: string, now = new Date()): Promise<CleanupReceipt> {
+  const select = { id: true, suspendedAt: true, suspendedReason: true } as const;
+  const receipt: CleanupReceipt = { schemaVersion: FIXTURE_SCHEMA_VERSION, mode: "cleanup", thisRun: "absent", found: 0, deleted: 0, suspended: 0, alreadySuspended: 0, failed: 0 };
+  const record = (outcome: Outcome) => {
+    receipt.found += 1;
+    receipt[outcome] += 1;
+  };
+
+  // 1. This run's vendor first, by its exact markers.
+  const own = await db.vendor.findFirst({ where: { slug: fixtureSlug(runId), email: fixtureEmail(runId) }, select });
+  if (own) {
+    receipt.thisRun = await deleteOrSuspend(db, own, now);
+    record(receipt.thisRun);
+  }
+
+  // 2. Leftovers of earlier runs: never suspended ones first, oldest first.
+  const stale = await db.vendor.findMany({
+    where: { ...MARKERS, createdAt: { lt: new Date(now.getTime() - STALE_FIXTURE_MS) }, ...(own ? { id: { not: own.id } } : {}) },
+    select,
+    orderBy: [{ suspendedAt: { sort: "asc", nulls: "first" } }, { createdAt: "asc" }],
+    take: STALE_CLEANUP_BATCH,
+  });
+  for (const vendor of stale) record(await deleteOrSuspend(db, vendor, now));
   return receipt;
+}
+
+/** Red when this cleanup had to suspend or could not act; a vendor still stuck from an earlier run only warns. */
+export function cleanupExitCode(receipt: CleanupReceipt) {
+  return receipt.suspended > 0 || receipt.failed > 0 ? 1 : 0;
 }
 
 type CliOptions = { command: "create" | "cleanup"; target: FixtureTarget; runId: string; out: string | null };
@@ -286,7 +310,14 @@ export async function main(argv = process.argv.slice(2), env: Environment = proc
     }
     const receipt = await cleanupLoadTestFixtures(db, options.runId);
     console.log(JSON.stringify({ ...receipt, target: options.target }));
-    if (receipt.failed > 0) process.exitCode = 1;
+    const annotate = env.GITHUB_ACTIONS === "true";
+    if (receipt.suspended > 0 || receipt.failed > 0) {
+      console.log(`${annotate ? "::error::" : ""}load-test cleanup could not delete ${receipt.suspended + receipt.failed} synthetic vendor(s); ${receipt.suspended} suspended instead. See docs/runbooks/staging-load-test.md (cleanup failed).`);
+    }
+    if (receipt.alreadySuspended > 0) {
+      console.log(`${annotate ? "::warning::" : ""}${receipt.alreadySuspended} synthetic vendor(s) suspended by an earlier cleanup still cannot be deleted. See docs/runbooks/staging-load-test.md (cleanup failed).`);
+    }
+    if (cleanupExitCode(receipt) !== 0) process.exitCode = cleanupExitCode(receipt);
     return receipt;
   } finally {
     await db.$disconnect();

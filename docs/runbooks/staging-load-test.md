@@ -22,16 +22,17 @@
 - **每個請求都檢查網址**：不在測試站網域上的網址會直接被拒絕；不跟隨轉址。
 - **不付款**：結帳只做到伺服器回傳 PayUni Sandbox 付款表單為止，表單不會被送出。訂單停在「待付款」，清理時一起刪除。
 - **合成資料**：每次執行建立一個新的合成商家（`synthetic-loadtest-<12 碼>`，Email 網域 `loadtest.example.test`），沒有登入帳號、沒有收款設定。直播用的影片是 `video.example.test` 的網址，不會呼叫 Cloudflare。結帳與報名用的 Email 是 Resend 官方測試信箱（`delivered+…@resend.dev`），不會寄到真人。
-- **一定清理**：不論成功、失敗或中途取消，最後的 cleanup 都會刪除這次的合成商家，連帶刪掉觀眾紀錄、觀看分鐘、提問、報名、訂單與待付款紀錄。它也會順便清掉兩小時前留下的舊壓測商家。只有「slug 與 Email 兩個記號都相符」的商家會被動到。刪不掉時改成凍結商家：公開頁、結帳與寄信都會略過它，結果會寫在 log 裡。
-- **上限**：觀眾最多 300、結帳最多 30、報名最多 10、持續最多 600 秒、進場最多 300 秒；每台測試機最多 40 位觀眾、4 筆結帳、5 筆報名，並且有請求數上限。
-- **自動提早停止**：最近 30 秒內，伺服器錯誤（5xx、逾時、連線失敗）超過 10%，或被限流（429）超過 50%，那台測試機就停下。
+- **一定清理**：不論成功、失敗或中途取消，最後的 cleanup 都會**先**刪除這次的合成商家，連帶刪掉觀眾紀錄、觀看分鐘、提問、報名、待寄信件、訂單與待付款紀錄；之後才順便清兩小時前留下的舊壓測商家（每次最多 50 個）。只有「slug 與 Email 兩個記號都相符」的商家會被動到。刪不掉時改成凍結商家：公開頁、結帳與寄信都會略過它，**而且這次的 cleanup 會失敗（變紅）**，處理方式見下面「cleanup 失敗（變紅）」。
+- **上限**：觀眾最多 300、結帳最多 30、報名最多 10、持續最多 600 秒、進場最多 300 秒；每台測試機最多 40 位觀眾、4 筆結帳、5 筆報名，並且有請求數上限。**觀眾超過 50 位時，必須把 `upstash_isolated_confirmed` 設成 true**（見「觸發前檢查」第 3 點），否則規劃步驟直接失敗、不會送出任何請求。
+- **自動提早停止**：最近 30 秒內，伺服器錯誤（5xx、逾時、連線失敗）超過 10%，或被限流（429）達到一半；入場連續 30 次被 429；或測試站在壓測期間換了部署（每分鐘查一次 `/api/health`），那台測試機就停下。停下時還在路上的請求會立刻取消，不會再等它們逾時。
 - **權限最小**：只有建立與清理合成商家的兩個步驟拿得到 `STAGING_DATABASE_URL`；送壓測請求的測試機沒有任何密鑰。只能從受保護的 master 觸發，同時只會跑一次（`concurrency: staging-load-test`）。
 
 ## 觸發前檢查
 
 1. 測試站已經部署到要測的版本（`staging-auto-deploy.yml` 成功）。
 2. `/api/admin/preflight` 的 `rateLimit.provider` 是 `upstash_redis`（`docs/progress-overview.md` 的 owner 待辦第 10 項）。如果還是 `cloudflare_waf`，測試站的 App 不會計數，跑出來的 429 比例沒有意義，請先請 owner 修正。
-3. **Upstash 額度**：每位觀眾每分鐘約 33 次請求、約 60 次 Upstash 指令。估算（`plan` 指令會印出來）：
+3. **確認 staging 與 production 不共用同一個 Upstash 資料庫（由 owner 在 Upstash／Vercel 後台確認），未確認前只能跑觀眾 ≤50 的小規模。** 做法：在 Vercel 分別打開 `celebrate-deal-staging`（Preview）與正式站專案（Production）的環境變數，比對 `UPSTASH_REDIS_REST_URL` 指向的資料庫名稱或主機是否不同（只比對、不要把值貼到任何地方），再到 Upstash 後台確認兩個資料庫是分開的。原因：限流的 key 前綴固定是 `celebratedeal:rl:`、沒有分環境；如果共用，大規模壓測會吃掉正式站的每月額度，額度用完後**正式站**的限流會退回較弱的記憶體備援，而且壓測報告看不出來。確認之前 workflow 的 `upstash_isolated_confirmed` 保持預設 false，程式會拒絕超過 50 位觀眾的設定。
+4. **Upstash 額度**：每位觀眾每分鐘約 33 次請求、約 60 次 Upstash 指令。估算（`plan` 指令會印出來）：
 
    | 規模 | 測試機 | 總請求 | Upstash 指令 |
    |---|---:|---:|---:|
@@ -39,37 +40,42 @@
    | 觀眾 200、結帳 20、5 分鐘 | 5 | 約 37,000 | 約 71,000 |
    | 觀眾 300、結帳 30、10 分鐘 | 8 | 約 110,000 | 約 210,000 |
 
-   先到 Upstash 後台確認測試站資料庫的方案還有這麼多額度。額度用完時 Upstash 會拒絕指令，App 會改用記憶體備援（這本身也是 A8-02 的情境），但測試站在額度重置前都會一直在備援狀態。
-4. 測試期間不要同時做其他測試站驗收（browser smoke、付款 drill），避免互相影響結果。
+   先到 Upstash 後台確認測試站資料庫的方案還有這麼多額度。額度用完時 Upstash 會拒絕指令，App 會改用記憶體備援（這本身也是 A8-02 的情境），但測試站在額度重置前都會一直在備援狀態，而且壓測後半段量到的是備援、不是 Upstash（見「怎麼判讀」）。
+5. 測試期間不要同時做其他測試站驗收（browser smoke、付款 drill），避免互相影響結果。
+6. **壓測期間不要合併任何 PR**：合併到 master 會觸發 `staging-auto-deploy` 重新部署測試站（可能還會跑 migration），結果會混到兩個版本，migration 也會在壓力下執行。壓測程式偵測到部署換了會自動停下並判定 INCONCLUSIVE，但最好一開始就避開。
+7. 第一次（觀眾 50）跑完後，先到 Supabase 看壓測期間的連線數高峰，離上限還有餘裕才放大到 200 人以上。
 
 ## 怎麼觸發
 
-在 repo 公開的時段（見 `celebratedeal-ci-batch-window`）從受保護的 master 觸發。第一次先跑小規模：
+在 repo 公開的時段（見 `celebratedeal-ci-batch-window`）從受保護的 master 觸發。第一次先跑小規模（不需要 Upstash 確認）：
 
 ```
-gh workflow run staging-load-test.yml --ref master -f viewers=50 -f checkouts=10 -f registrations=0 -f duration_seconds=180 -f ramp_seconds=60
+gh workflow run staging-load-test.yml --ref master -f viewers=50 -f checkouts=10 -f registrations=0 -f duration_seconds=180 -f ramp_seconds=60 -f upstash_isolated_confirmed=false
 ```
 
-第一次通過（或判定原因清楚）後，再跑封測目標規模：
+第一次通過（或判定原因清楚），**而且 owner 已完成「觸發前檢查」第 3 點**之後，再跑封測目標規模：
 
 ```
-gh workflow run staging-load-test.yml --ref master -f viewers=200 -f checkouts=20 -f registrations=0 -f duration_seconds=300 -f ramp_seconds=60
+gh workflow run staging-load-test.yml --ref master -f viewers=200 -f checkouts=20 -f registrations=0 -f duration_seconds=300 -f ramp_seconds=60 -f upstash_isolated_confirmed=true
 ```
 
 需要時才跑上限：
 
 ```
-gh workflow run staging-load-test.yml --ref master -f viewers=300 -f checkouts=30 -f registrations=0 -f duration_seconds=600 -f ramp_seconds=120
+gh workflow run staging-load-test.yml --ref master -f viewers=300 -f checkouts=30 -f registrations=0 -f duration_seconds=600 -f ramp_seconds=120 -f upstash_isolated_confirmed=true
 ```
 
 報名（`registrations`）預設 0：每一筆報名都會讓測試站寄一封驗證信到 Resend 測試信箱，會用掉 Resend 的每日額度。要測報名時建議 5 以內。
+
+進場時間（`ramp_seconds`）建議 30 秒以上：設成 0 時，每台測試機的 40 位觀眾會在同一秒入場，第一分鐘的入場加續期大約 120 次，剛好碰到每 IP 每分鐘 120 次的上限，可能出現少量 429。
 
 ## 每一位模擬觀眾做什麼
 
 跟瀏覽器的觀看頁相同的節奏（`src/components/live-playback.tsx`、`src/lib/live-updates-client.ts`）：
 
 - 進場：`POST /api/live-admission`，之後每 30 秒續期一次。
-- 取得播放來源一次：`GET /api/live-playback-source`。
+- 入場或續期被拒（429、503 等）時，跟瀏覽器一樣暫停輪詢與回報，只重試入場，間隔依序 5、10、20、30 秒；輪詢收到 401（通行證失效）時立刻重新入場一次，連續失效才開始拉長間隔。
+- 每次成功進場（包含被拒後重新進場）取得播放來源一次：`GET /api/live-playback-source`。
 - 聊天與互動更新：`GET /api/live-updates`，依伺服器回的間隔（2～3 秒）輪詢。
 - 觀看分鐘回報：每 60 秒 `POST /api/stream-usage` 一次。
 - 每 5 位觀眾有 1 位每 2 分鐘提問一次（`POST /api/live-interactions` 的 `ask_question`）。
@@ -96,7 +102,16 @@ gh workflow run staging-load-test.yml --ref master -f viewers=300 -f checkouts=3
   - `P95_<項目>`：該項的 p95 延遲超過門檻。
   - `RATE_LIMIT_PROVIDER_UNAVAILABLE`：有請求收到「限流服務無法使用」的 503，代表 A8-02 的備援沒有生效（或 Upstash 變數沒設定）。
   - `SHARD_<n>_STOPPED_ON_ERRORS`：那台測試機因為錯誤太多提早停止。
-- **INCONCLUSIVE（無法判定）**：數字不能代表容量。看「無法判定原因」：測試機沒跑完（`SHARD_MISSING`）、健康檢查不是測試站（`PREFLIGHT_*`）、因為 429 太多或請求數到上限提早停止、沒有任何觀眾成功入場，或被 Vercel 防火牆擋下（`EDGE_BLOCKED`，回應有 `x-vercel-mitigated` 標頭）。
+- **INCONCLUSIVE（無法判定）**：數字不能代表容量。看「無法判定原因」：
+  - `SHARD_MISSING`：測試機沒跑完或沒有交回結果。
+  - `SHARD_<n>_PREFLIGHT_*`：健康檢查不是測試站。
+  - `SHARD_<n>_RATE_LIMITED`、`SHARD_<n>_ADMISSION_RATE_LIMITED`、`SHARD_<n>_REQUEST_BUDGET`：因為 429 太多、入場一直被 429，或請求數到上限提早停止。
+  - `SHARD_<n>_LATE_START`：那台測試機比約定的開始時間晚超過 30 秒（GitHub runner 排隊），它的進場與結帳時間跟其他台對不上。
+  - `PEAKS_NOT_OVERLAPPING`：各台測試機「全部觀眾都在線」的時段重疊不到設定持續時間的 80%，設定的總人數從來沒有同時在線過。
+  - `SHARD_<n>_DEPLOYMENT_CHANGED`：壓測期間或結束時，測試站回應的部署（commit、部署 ID、部署網址）跟開始時不同；`SHARD_<n>_DEPLOYMENT_UNVERIFIED`：結束時健康檢查連續 3 次都沒有回應，無法確認；`SHARDS_RAN_DIFFERENT_COMMITS`：各台測試機開始時看到的版本不同。這三種都請在測試站穩定後重跑。
+  - `NO_VIEWER_ADMITTED`：沒有任何觀眾成功入場。
+  - `EDGE_BLOCKED`：被 Vercel 防火牆擋下（回應有 `x-vercel-mitigated` 標頭）。
+- **Upstash 要人工確認**：壓測結束後到 Upstash 後台看測試站資料庫在壓測期間有沒有出現拒絕指令或超過額度。有的話，不論報告寫什麼，這次都當作 INCONCLUSIVE：後半段量到的是記憶體備援，不是 Upstash。
 
 p95 門檻（毫秒）：
 
@@ -113,7 +128,7 @@ p95 門檻（毫秒）：
 
 - 少量 429 是正常的：代表限流在運作（這也順便完成「staging 實測 429」）。
 - 429 集中在 `live-admission`、`checkout-admission`、`checkout`：多半是兩台測試機拿到同一個 IP。重跑一次；仍然集中就把觀眾或結帳數調低、讓測試機變多。
-- 429 比例超過一半會自動停止，結論是 INCONCLUSIVE。
+- 429 比例達到一半，或入場連續 30 次被 429，會自動停止，結論是 INCONCLUSIVE。
 
 ### 其他要一起看的地方
 
@@ -122,7 +137,8 @@ p95 門檻（毫秒）：
 - Supabase：資料庫連線數是否接近上限、CPU、慢查詢。
 - Vercel：函式錯誤、逾時、同時執行數。
 - Sentry：`rate-limit-provider-unavailable` 告警（正常壓測不應出現）、其他新錯誤。
-- Upstash：指令數與錯誤。
+- Upstash：指令數與錯誤、有沒有被拒絕或超額（見上面「Upstash 要人工確認」）。
+- 測試站的排程 job（`scheduled-jobs`、付款補單、寄信）：壓測期間因為資料庫忙而失敗屬於預期，壓測結束後確認下一輪有恢復成功。
 
 ## 何時停止
 
@@ -133,7 +149,17 @@ p95 門檻（毫秒）：
   gh workflow run staging-load-test.yml --ref master -f viewers=1 -f checkouts=0 -f registrations=0 -f duration_seconds=30 -f ramp_seconds=0
   ```
 
-- 看到下列任一情況請立刻 Cancel：Supabase 連線數接近上限、測試站其他頁面明顯變慢、Sentry 出現大量新錯誤。
+- 看到下列任一情況請立刻 Cancel：Supabase 連線數接近上限、測試站其他頁面明顯變慢、Sentry 出現大量新錯誤。壓測程式只看得到 HTTP 錯誤，看不到資料庫連線與排程 job，這些要靠人看後台。
+
+### cleanup 失敗（變紅）
+
+cleanup 刪不掉合成商家時（通常是有一筆 `onDelete: Restrict` 的關聯資料擋住，例如推廣者、佣金或 PayUni 驗證紀錄），會改成凍結它（`suspendedReason = staging_load_test_cleanup`），並讓這次的 cleanup job 失敗，log 會有一行 `::error::`。之後每次執行都會再試著刪除它；還是刪不掉時只會出現 `::warning::`（`alreadySuspended`），不會讓之後的執行變紅。
+
+處理方式（測試站，需要能連測試站資料庫的人）：
+
+1. 用 cleanup log 裡的數字確認有幾個商家被凍結；在測試站資料庫找 `slug` 以 `synthetic-loadtest-` 開頭、`email` 以 `@loadtest.example.test` 結尾、`suspendedReason = 'staging_load_test_cleanup'` 的商家。
+2. 找出擋住刪除的關聯資料（`onDelete: Restrict` 指到 Vendor 的表），確認它也是合成資料後刪掉。不確定是不是合成資料時先停下來問 owner。
+3. 不用手動刪商家：兩小時後的任何一次壓測（或上面的最小規模執行），cleanup 會把它當成舊資料刪掉。
 
 ## 限流故障演練（Upstash）
 
@@ -153,7 +179,7 @@ p95 門檻（毫秒）：
 
 1. 選一個沒有其他驗收的時段。
 2. 在 Vercel → `celebrate-deal-staging` → Settings → Environment Variables（Preview），記下 `UPSTASH_REDIS_REST_URL` 原值，改成 `https://upstash-outage-drill.invalid`，重新部署測試站。
-3. 跑一次小規模壓測（觀眾 50、結帳 10）。
+3. 跑一次小規模壓測（觀眾 50、結帳 10，`upstash_isolated_confirmed=false` 即可）。
 4. 預期：結論 PASS 或只有延遲類 FAIL，**不應出現 `RATE_LIMIT_PROVIDER_UNAVAILABLE`**；Sentry 收到 `rate-limit-provider-unavailable`（status `memory_fallback`）告警，每個執行個體每 5 分鐘最多一則。
 5. 把 `UPSTASH_REDIS_REST_URL` 改回原值並重新部署；用 `/api/admin/preflight` 確認 `rateLimit` 正常。
 

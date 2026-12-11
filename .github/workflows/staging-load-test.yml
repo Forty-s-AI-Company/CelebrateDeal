@@ -10,6 +10,9 @@ name: Staging load test
 #   deletes it (also when the run fails or is cancelled).
 # - The load shards hold no secret: they call public endpoints only.
 # - Checkout stops at the PayUni Sandbox payment form; nothing is paid.
+# - More than 50 viewers need upstash_isolated_confirmed: the owner has
+#   checked that staging and production use different Upstash databases, so
+#   the run cannot spend the production rate-limit quota.
 on:
   workflow_dispatch:
     inputs:
@@ -34,10 +37,15 @@ on:
         default: "180"
         type: string
       ramp_seconds:
-        description: Seconds over which viewers join (0-300)
+        description: Seconds over which viewers join (0-300; 30 or more recommended)
         required: true
         default: "60"
         type: string
+      upstash_isolated_confirmed:
+        description: Owner confirmed staging and production use different Upstash databases (needed above 50 viewers)
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -61,6 +69,7 @@ jobs:
       LOAD_REGISTRATIONS: ${{ inputs.registrations }}
       LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
       LOAD_RAMP_SECONDS: ${{ inputs.ramp_seconds }}
+      LOAD_UPSTASH_ISOLATED_CONFIRMED: ${{ inputs.upstash_isolated_confirmed }}
     steps:
       - name: Checkout protected load runner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,6 +91,7 @@ jobs:
           node scripts/staging-load-test.mjs plan
           --viewers "$LOAD_VIEWERS" --checkouts "$LOAD_CHECKOUTS" --registrations "$LOAD_REGISTRATIONS"
           --duration-seconds "$LOAD_DURATION_SECONDS" --ramp-seconds "$LOAD_RAMP_SECONDS"
+          --upstash-isolated-confirmed "$LOAD_UPSTASH_ISOLATED_CONFIRMED"
           --github-output
 
       - name: Pick the synthetic run id
@@ -125,13 +135,14 @@ jobs:
         run: |
           node --import tsx scripts/staging-load-test-fixture.ts create --target staging --run-id "$LOAD_RUN_ID" --out "$RUNNER_TEMP/fixture.json"
           echo "fixture=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' "$RUNNER_TEMP/fixture.json")" >> "$GITHUB_OUTPUT"
-          echo "start_at=$(( $(date +%s%3N) + 120000 ))" >> "$GITHUB_OUTPUT"
+          echo "start_at=$(( $(date +%s%3N) + 180000 ))" >> "$GITHUB_OUTPUT"
 
   load:
     needs: [plan, prepare]
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Up to 5 min waiting for the shared start, 5 min ramp, 10 min load, 1 min hard-stop margin, setup.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -146,6 +157,7 @@ jobs:
       LOAD_REGISTRATIONS: ${{ inputs.registrations }}
       LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
       LOAD_RAMP_SECONDS: ${{ inputs.ramp_seconds }}
+      LOAD_UPSTASH_ISOLATED_CONFIRMED: ${{ inputs.upstash_isolated_confirmed }}
     steps:
       - name: Checkout protected load runner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,6 +178,7 @@ jobs:
             --fixture-file "$RUNNER_TEMP/fixture.json" --shard-index "$LOAD_SHARD" --start-at "$LOAD_START_AT" \
             --viewers "$LOAD_VIEWERS" --checkouts "$LOAD_CHECKOUTS" --registrations "$LOAD_REGISTRATIONS" \
             --duration-seconds "$LOAD_DURATION_SECONDS" --ramp-seconds "$LOAD_RAMP_SECONDS" \
+            --upstash-isolated-confirmed "$LOAD_UPSTASH_ISOLATED_CONFIRMED" \
             --out "$RUNNER_TEMP/receipt/shard-$LOAD_SHARD.json"
 
       - name: Upload sanitized shard receipt
@@ -250,6 +263,7 @@ jobs:
           npm ci --ignore-scripts
           npx prisma generate
 
+      # Fails when this run had to suspend a vendor it could not delete (runbook: cleanup failed).
       - name: Delete the synthetic load-test merchant
         env:
           STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}

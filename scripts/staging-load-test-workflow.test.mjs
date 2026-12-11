@@ -17,14 +17,15 @@ test("the load test is manual, protected-master only, read-only and never queued
   for (const [id, job] of Object.entries(jobs)) {
     assert.match(job.if, PROTECTED, id);
     assert.equal(job.permissions, undefined, id);
-    assert.ok(job["timeout-minutes"] <= 20, id);
+    // A load shard may wait 5 min for the shared start, ramp 5 min and load 10 min; the rest are short.
+    assert.ok(job["timeout-minutes"] <= (id === "load" ? 25 : 20), id);
   }
 });
 
 test("inputs default to the small first run and reach scripts only through env", () => {
   const inputs = workflow.on.workflow_dispatch.inputs;
   assert.deepEqual(Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.default])), {
-    viewers: "50", checkouts: "10", registrations: "0", duration_seconds: "180", ramp_seconds: "60",
+    viewers: "50", checkouts: "10", registrations: "0", duration_seconds: "180", ramp_seconds: "60", upstash_isolated_confirmed: false,
   });
   for (const job of Object.values(jobs)) {
     for (const step of job.steps) {
@@ -33,6 +34,16 @@ test("inputs default to the small first run and reach scripts only through env",
   }
   assert.doesNotMatch(source, /--target local|--port/u);
   assert.equal((source.match(/--target staging/gu) ?? []).length, 3);
+});
+
+test("the Upstash isolation confirmation is required, off by default and reaches every scenario check", () => {
+  const input = workflow.on.workflow_dispatch.inputs.upstash_isolated_confirmed;
+  assert.deepEqual({ required: input.required, type: input.type, default: input.default }, { required: true, type: "boolean", default: false });
+  for (const id of ["plan", "load"]) {
+    assert.equal(jobs[id].env.LOAD_UPSTASH_ISOLATED_CONFIRMED, "${{ inputs.upstash_isolated_confirmed }}", id);
+    const step = jobs[id].steps.find((candidate) => /staging-load-test\.mjs (plan|run)/u.test(candidate.run ?? ""));
+    assert.match(step.run, /--upstash-isolated-confirmed "\$LOAD_UPSTASH_ISOLATED_CONFIRMED"/u, id);
+  }
 });
 
 test("only prepare and cleanup see a secret, and only STAGING_DATABASE_URL after installs", () => {

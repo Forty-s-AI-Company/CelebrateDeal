@@ -8,6 +8,7 @@
 //
 // Scenario options (totals over every shard): --viewers --checkouts --registrations
 //   --duration-seconds --ramp-seconds --stop-error-rate --stop-429-rate
+//   --upstash-isolated-confirmed true|false (more than 50 viewers need true)
 //
 // Safety, all enforced here and covered by scripts/staging-load-test.test.mjs:
 // - the only remote target is the fixed staging alias (written below, never an
@@ -19,8 +20,13 @@
 //   Production answers without a deployment identity and is refused;
 // - sizes are capped (300 viewers, 30 checkouts, 10 registrations, 600 s,
 //   10 shards of at most 40 viewers) and every shard has a request budget;
-// - a shard stops early when, over the last 30 s, server errors or 429s pass
-//   the stop rates;
+//   more than 50 viewers also need the owner's confirmation that staging and
+//   production use different Upstash databases (a shared one would spend the
+//   production rate-limit quota);
+// - a shard stops early when, over the last 30 s, server errors or 429s reach
+//   the stop rates, when admissions keep being rate limited, or when the
+//   staging deployment changes under it (health is checked again every minute
+//   and after the run);
 // - only Node built-ins: no package is installed in the load job.
 // The receipt holds endpoint labels, status categories, counts and latency
 // histograms. No cookie, token, URL, query, response body, e-mail or name.
@@ -51,6 +57,8 @@ export const LIMITS = Object.freeze({
   registrationsPerShard: 5,
   requestsPerShard: 60_000,
   startWaitMs: 5 * 60_000,
+  /** Until the owner confirms staging has its own Upstash database (docs/runbooks/staging-load-test.md). */
+  viewersWithoutUpstashConfirmation: 50,
 });
 
 export const DEFAULT_SCENARIO = Object.freeze({
@@ -61,6 +69,7 @@ export const DEFAULT_SCENARIO = Object.freeze({
   rampSeconds: 60,
   stopErrorRate: 0.1,
   stop429Rate: 0.5,
+  upstashIsolatedConfirmed: false,
 });
 
 /** Viewer cadence, mirrored from the browser client. */
@@ -91,6 +100,16 @@ export const MIN_ENDPOINT_FAILURES = 2;
 
 const WINDOW_MS = 30_000;
 const WINDOW_MIN_REQUESTS = 50;
+/** Consecutive rate-limited admissions that stop a shard: its viewers cannot get in, so polling on is noise. */
+export const ADMISSION_REJECTION_STOP = 30;
+/** After a failed admission a viewer waits this long before trying again (then holds at the last step). */
+export const ADMISSION_RETRY_MS = Object.freeze([5_000, 10_000, 20_000, 30_000]);
+/** Staging health is checked again this often during the run, to notice a new deployment. */
+export const HEALTH_RECHECK_MS = 60_000;
+/** A shard that starts later than this missed the shared start; its peak and checkouts no longer line up. */
+export const LATE_START_TOLERANCE_MS = 30_000;
+/** The shards' full-load windows must overlap for at least this share of the planned duration. */
+export const MIN_PEAK_OVERLAP_SHARE = 0.8;
 const REQUEST_TIMEOUT_MS = 15_000;
 const CHECKOUT_TIMEOUT_MS = 30_000;
 const USER_AGENT = "celebratedeal-staging-load-test/1";
@@ -131,8 +150,15 @@ function boundedRate(name, value, min, max) {
   return number;
 }
 
+function confirmation(name, value) {
+  if (value === true || value === "true") return true;
+  if (value === false || value === "false") return false;
+  throw new Error(`${name} must be true or false`);
+}
+
 export function parseScenario(input = {}) {
   const merged = { ...DEFAULT_SCENARIO, ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) };
+  const upstashIsolatedConfirmed = confirmation("upstash-isolated-confirmed", merged.upstashIsolatedConfirmed);
   const scenario = {
     viewers: boundedInteger("viewers", merged.viewers, 0, LIMITS.viewers),
     checkouts: boundedInteger("checkouts", merged.checkouts, 0, LIMITS.checkouts),
@@ -141,8 +167,12 @@ export function parseScenario(input = {}) {
     rampSeconds: boundedInteger("ramp-seconds", merged.rampSeconds, 0, LIMITS.rampSeconds),
     stopErrorRate: boundedRate("stop-error-rate", merged.stopErrorRate, 0.01, 0.5),
     stop429Rate: boundedRate("stop-429-rate", merged.stop429Rate, 0.05, 1),
+    upstashIsolatedConfirmed,
   };
   if (scenario.viewers + scenario.checkouts + scenario.registrations === 0) throw new Error("the scenario sends nothing");
+  if (!upstashIsolatedConfirmed && scenario.viewers > LIMITS.viewersWithoutUpstashConfirmation) {
+    throw new Error(`more than ${LIMITS.viewersWithoutUpstashConfirmation} viewers need upstash-isolated-confirmed true: the owner first confirms that staging and production use different Upstash databases (docs/runbooks/staging-load-test.md)`);
+  }
   return scenario;
 }
 
@@ -297,6 +327,7 @@ export class LoadStats {
     this.endpoints = new Map();
     this.requests = 0;
     this.window = [];
+    this.admissionRejections = 0;
     this.stopReason = null;
   }
 
@@ -328,7 +359,17 @@ export class LoadStats {
     const at = this.now();
     this.window.push({ at, failure: isServerFailure(outcome), limited: outcome === "rate_limited" });
     while (this.window.length && this.window[0].at < at - WINDOW_MS) this.window.shift();
+    if (label === "live-admission") this.trackAdmission(outcome);
     this.checkWindow();
+  }
+
+  /** Admissions that keep coming back 429 (e.g. two runners behind one IP) stop the shard, even while backing off. */
+  trackAdmission(outcome) {
+    if (outcome === "ok") this.admissionRejections = 0;
+    else if (outcome === "rate_limited") {
+      this.admissionRejections += 1;
+      if (this.admissionRejections >= ADMISSION_REJECTION_STOP) this.stop("ADMISSION_RATE_LIMITED");
+    }
   }
 
   checkWindow() {
@@ -336,7 +377,8 @@ export class LoadStats {
     const failures = this.window.filter((entry) => entry.failure).length;
     const limited = this.window.filter((entry) => entry.limited).length;
     if (failures / this.window.length > this.stopErrorRate) this.stop("ERROR_RATE");
-    else if (limited / this.window.length > this.stop429Rate) this.stop("RATE_LIMITED");
+    // Reaching the rate is enough: an admission 429 plus the 401 poll it causes is exactly one half.
+    else if (limited / this.window.length >= this.stop429Rate) this.stop("RATE_LIMITED");
   }
 
   stop(reason) {
@@ -414,9 +456,12 @@ export function createRequester({ origin, stats, fetchImpl = fetch, signal }) {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs),
+        // An early stop cancels requests still in flight instead of waiting out their timeout.
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       });
     } catch (error) {
+      // Cancelled by our own stop: not an answer from the target, so not counted.
+      if (signal.aborted) return { outcome: "skipped", status: null, json: null };
       const failure = error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "network";
       stats.record(label, classifyOutcome({ failure }), null);
       return { outcome: failure, status: null, json: null };
@@ -445,15 +490,30 @@ export function createRequester({ origin, stats, fetchImpl = fetch, signal }) {
 
 // ---------------------------------------------------------------- preflight
 
+/** Health answers that may pass on their own (overload, a blip); every other refusal means a different deployment. */
+export const TRANSIENT_HEALTH_REASONS = Object.freeze(["HEALTH_NOT_OK", "HEALTH_UNREACHABLE"]);
+
+/** Commit, deployment id and immutable host together: a redeploy of the same commit still changes it. Compared, never stored. */
+function deploymentKey(body) {
+  const deployment = body?.deployment ?? {};
+  return JSON.stringify([deployment.commitSha ?? null, deployment.deploymentId ?? null, deployment.vercelUrl ?? null]);
+}
+
 /** Staging must prove a Preview deployment of the staging project; local only needs a healthy server. */
 export function checkHealth(kind, status, body) {
   if (status !== 200 || body?.ok !== true) return { ok: false, reason: "HEALTH_NOT_OK" };
-  if (kind === "local") return { ok: true, sourceSha: null, clientIpTrust: typeof body.clientIpTrust === "string" ? body.clientIpTrust : null };
+  if (kind === "local") return { ok: true, sourceSha: null, clientIpTrust: typeof body.clientIpTrust === "string" ? body.clientIpTrust : null, deploymentKey: deploymentKey(body) };
   const deployment = body.deployment ?? {};
   if (!COMMIT_SHA.test(deployment.commitSha ?? "")) return { ok: false, reason: "NOT_A_PREVIEW_DEPLOYMENT" };
   if (!STAGING_IMMUTABLE_HOST.test(deployment.vercelUrl ?? "")) return { ok: false, reason: "NOT_THE_STAGING_PROJECT" };
   if (body.clientIpTrust !== "vercel-edge") return { ok: false, reason: "CLIENT_IP_TRUST_NOT_VERCEL_EDGE" };
-  return { ok: true, sourceSha: deployment.commitSha, clientIpTrust: body.clientIpTrust };
+  return { ok: true, sourceSha: deployment.commitSha, clientIpTrust: body.clientIpTrust, deploymentKey: deploymentKey(body) };
+}
+
+/** UNCHANGED, CHANGED, or null while health cannot answer (overloaded or unreachable). */
+export function compareDeployment(before, after) {
+  if (!after.ok) return TRANSIENT_HEALTH_REASONS.includes(after.reason) ? null : "CHANGED";
+  return after.deploymentKey === before.deploymentKey ? "UNCHANGED" : "CHANGED";
 }
 
 export function parseFixture(value) {
@@ -492,38 +552,54 @@ function liveQuery(fixture, extra = {}) {
 
 async function runViewer({ request, fixture, deadline, signal, asksQuestions, counters, random }) {
   const jar = new CookieJar();
+  const now = () => Date.now();
   counters.viewersStarted += 1;
+  // `admitted` means the viewer holds a pass right now. Like the browser, a viewer without one
+  // does not poll, report usage or ask; it only tries to get in again, backing off while refused.
+  let admitted = false;
+  let everAdmitted = false;
+  let refusals = 0;
+  let nextAdmission = now();
   const admit = async () => {
     const result = await request("live-admission", "POST", "/api/live-admission", { body: { vendorId: fixture.vendorId, liveId: fixture.liveId }, jar });
-    return result.outcome === "ok";
+    if (result.outcome === "ok") {
+      const rejoined = !admitted;
+      admitted = true;
+      refusals = 0;
+      nextAdmission = now() + VIEWER_CADENCE.admissionRenewMs;
+      if (!everAdmitted) {
+        everAdmitted = true;
+        counters.viewersAdmitted += 1;
+      }
+      if (rejoined) await request("live-playback-source", "GET", `/api/live-playback-source?${liveQuery(fixture)}`, { jar });
+      return;
+    }
+    // The server clears the viewer pass on any refused admission, so the viewer is out until one succeeds.
+    admitted = false;
+    nextAdmission = now() + ADMISSION_RETRY_MS[Math.min(refusals, ADMISSION_RETRY_MS.length - 1)];
+    refusals += 1;
   };
-  let admitted = await admit();
-  if (admitted) counters.viewersAdmitted += 1;
-  else counters.viewersNotAdmitted += 1;
-  if (admitted) await request("live-playback-source", "GET", `/api/live-playback-source?${liveQuery(fixture)}`, { jar });
 
-  const now = () => Date.now();
-  let nextAdmission = now() + VIEWER_CADENCE.admissionRenewMs;
   let nextUsage = now() + VIEWER_CADENCE.usageHeartbeatMs;
   let nextQuestion = asksQuestions ? now() + Math.floor(random() * VIEWER_CADENCE.questionEveryMs) : Number.POSITIVE_INFINITY;
   let cursor = null;
   let hiddenSince = null;
   let polls = 0;
+  let lostPasses = 0;
   while (!signal.aborted && now() < deadline) {
-    if (now() >= nextAdmission) {
-      const renewed = await admit();
-      if (renewed && !admitted) counters.viewersAdmitted += 1;
-      admitted = admitted || renewed;
-      nextAdmission = now() + VIEWER_CADENCE.admissionRenewMs;
+    if (now() >= nextAdmission) await admit();
+    if (!admitted) {
+      await sleep(Math.min(nextAdmission, deadline) - now(), signal);
+      continue;
     }
-    if (admitted && now() >= nextUsage) {
+    if (now() >= nextUsage) {
       await request("stream-usage", "POST", "/api/stream-usage", {
         body: { vendorId: fixture.vendorId, liveId: fixture.liveId, eventId: randomUUID(), watchSeconds: 60 },
         jar,
       });
       nextUsage = now() + VIEWER_CADENCE.usageHeartbeatMs;
     }
-    if (admitted && now() >= nextQuestion) {
+    if (now() >= nextQuestion) {
       await request("live-question", "POST", "/api/live-interactions", {
         body: { action: "ask_question", vendorId: fixture.vendorId, liveId: fixture.liveId, body: "壓力測試提問（合成資料）", displayName: "壓測觀眾" },
         jar,
@@ -536,17 +612,23 @@ async function runViewer({ request, fixture, deadline, signal, asksQuestions, co
     polls += 1;
     let waitMs = VIEWER_CADENCE.pollErrorMs;
     if (poll.outcome === "ok" && poll.json) {
+      lostPasses = 0;
       cursor = typeof poll.json.cursor === "string" ? poll.json.cursor : cursor;
       const hidden = poll.json.chat?.hiddenSince;
       hiddenSince = Number.isInteger(hidden) ? hidden : hiddenSince;
       const hint = Number(poll.json.nextPollMs);
       waitMs = Number.isFinite(hint) ? Math.min(VIEWER_CADENCE.pollMaxMs, Math.max(VIEWER_CADENCE.pollMinMs, hint)) : VIEWER_CADENCE.pollMinMs;
     } else if (poll.outcome === "unauthorized") {
-      // Like the client: a 401 poll admits again at once.
-      nextAdmission = now();
+      // Like the client: a 401 poll stops polling and admits again, at once the first time.
+      // A pass that keeps being refused right after a good admission backs off instead of spinning.
+      admitted = false;
+      nextAdmission = now() + (lostPasses === 0 ? 0 : ADMISSION_RETRY_MS[Math.min(lostPasses - 1, ADMISSION_RETRY_MS.length - 1)]);
+      lostPasses += 1;
+      continue;
     }
     await sleep(Math.min(waitMs, Math.max(0, deadline - now())), signal);
   }
+  if (!everAdmitted) counters.viewersNotAdmitted += 1;
   if (admitted) {
     await request("live-admission-release", "DELETE", "/api/live-admission", { body: { vendorId: fixture.vendorId, liveId: fixture.liveId }, jar, timeoutMs: 5_000 });
   }
@@ -615,6 +697,8 @@ export function emptyShardReceipt({ kind, runId, shard, shardCount, scenario }) 
     elapsedMs: 0,
     requestBudget: 0,
     stopReason: "NOT_STARTED",
+    // UNCHANGED, CHANGED (another deployment answered during or after the run) or UNVERIFIED.
+    deploymentCheck: null,
     counters: {
       viewersStarted: 0, viewersAdmitted: 0, viewersNotAdmitted: 0,
       checkoutsAttempted: 0, checkoutsPaymentFormIssued: 0, checkoutsFailed: 0,
@@ -638,7 +722,7 @@ export function seededRandom(seed) {
   };
 }
 
-export async function runShard({ kind, origin, fixture, shardIndex, scenario: scenarioInput, startAt, fetchImpl = fetch, log = () => {} }) {
+export async function runShard({ kind, origin, fixture, shardIndex, scenario: scenarioInput, startAt, fetchImpl = fetch, log = () => {}, healthRecheckMs = HEALTH_RECHECK_MS }) {
   const plan = planShards(scenarioInput);
   const { scenario } = plan;
   if (!Number.isInteger(shardIndex) || shardIndex < 0 || shardIndex >= plan.shardCount) throw new Error("--shard-index is outside the plan");
@@ -650,16 +734,18 @@ export async function runShard({ kind, origin, fixture, shardIndex, scenario: sc
   const controller = new AbortController();
   const request = createRequester({ origin, stats, fetchImpl, signal: controller.signal });
 
-  // Preflight, not counted in the budget or the endpoint stats.
-  let health;
-  try {
-    const response = await fetchImpl(assertSameOrigin(origin, "/api/health"), { headers: { "User-Agent": USER_AGENT }, redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    let body = null;
-    try { body = await response.json(); } catch { body = null; }
-    health = checkHealth(kind, response.status, body);
-  } catch {
-    health = { ok: false, reason: "HEALTH_UNREACHABLE" };
-  }
+  // Health checks are not counted in the budget or the endpoint stats.
+  const fetchHealth = async () => {
+    try {
+      const response = await fetchImpl(assertSameOrigin(origin, "/api/health"), { headers: { "User-Agent": USER_AGENT }, redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      let body = null;
+      try { body = await response.json(); } catch { body = null; }
+      return checkHealth(kind, response.status, body);
+    } catch {
+      return { ok: false, reason: "HEALTH_UNREACHABLE" };
+    }
+  };
+  const health = await fetchHealth();
   if (!health.ok) {
     receipt.stopReason = `PREFLIGHT_${health.reason}`;
     return receipt;
@@ -681,6 +767,18 @@ export async function runShard({ kind, origin, fixture, shardIndex, scenario: sc
   const deadline = started + rampMs + scenario.durationSeconds * 1_000;
   const hardStop = setTimeout(() => { stats.stop("DEADLINE"); controller.abort(); }, deadline - started + 60_000);
   const watcher = setInterval(() => { if (stats.stopReason) controller.abort(); }, 250);
+  // A merge to master redeploys staging (and may migrate it): mixed versions make the numbers meaningless.
+  let deploymentChanged = false;
+  let checkingHealth = false;
+  const healthWatcher = setInterval(async () => {
+    if (checkingHealth || controller.signal.aborted) return;
+    checkingHealth = true;
+    if (compareDeployment(health, await fetchHealth()) === "CHANGED") {
+      deploymentChanged = true;
+      stats.stop("DEPLOYMENT_CHANGED");
+    }
+    checkingHealth = false;
+  }, healthRecheckMs);
   const random = seededRandom(Number.parseInt(fixture.runId.slice(0, 8), 16) + shardIndex);
   const tasks = [];
 
@@ -705,7 +803,15 @@ export async function runShard({ kind, origin, fixture, shardIndex, scenario: sc
   await Promise.allSettled(tasks);
   clearTimeout(hardStop);
   clearInterval(watcher);
+  clearInterval(healthWatcher);
   receipt.elapsedMs = Date.now() - started;
+  // Postflight: the same deployment must still answer (a few tries, health can lag right after the load).
+  let after = deploymentChanged ? "CHANGED" : null;
+  for (let attempt = 0; after === null && attempt < 3; attempt += 1) {
+    if (attempt > 0) await sleep(2_000);
+    after = compareDeployment(health, await fetchHealth());
+  }
+  receipt.deploymentCheck = after ?? "UNVERIFIED";
   receipt.stopReason = stats.stopReason ?? "COMPLETED";
   receipt.requests = stats.requests;
   receipt.endpoints = stats.toJSON();
@@ -734,8 +840,13 @@ function mergeEndpoints(receipts) {
  *   overall or on one endpoint (at least MIN_ENDPOINT_FAILURES of them),
  *   any rate-limit-provider 503 (the A8-02 fallback did not hold), a p95 over
  *   its target, or a shard stopped by the error rate;
- * - INCONCLUSIVE: a shard is missing, failed its preflight, stopped on 429s or
- *   its budget, or no viewer was admitted;
+ * - INCONCLUSIVE: a shard is missing, failed its preflight, stopped on 429s,
+ *   its budget or a deployment change, started more than
+ *   LATE_START_TOLERANCE_MS late, could not confirm the same deployment after
+ *   the run, or no viewer was admitted; the shards ran different commits; or
+ *   the shards' full-load windows overlapped for less than
+ *   MIN_PEAK_OVERLAP_SHARE of the duration (the planned concurrency never
+ *   happened at once);
  * - PASS otherwise.
  */
 export function buildReport(receipts, { expectedShards = null } = {}) {
@@ -771,10 +882,30 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
   const doubts = [];
   const shardCount = expectedShards ?? shards[0]?.shard.count ?? 0;
   if (shards.length === 0 || shards.length < shardCount) doubts.push("SHARD_MISSING");
+  const started = [];
   for (const receipt of shards) {
-    if (receipt.stopReason.startsWith("PREFLIGHT_") || receipt.stopReason === "START_TOO_FAR" || receipt.stopReason === "NOT_STARTED") doubts.push(`SHARD_${receipt.shard.index}_${receipt.stopReason}`);
-    else if (receipt.stopReason === "ERROR_RATE") failures.push(`SHARD_${receipt.shard.index}_STOPPED_ON_ERRORS`);
-    else if (receipt.stopReason !== "COMPLETED") doubts.push(`SHARD_${receipt.shard.index}_${receipt.stopReason}`);
+    const name = `SHARD_${receipt.shard.index}`;
+    if (receipt.stopReason.startsWith("PREFLIGHT_") || receipt.stopReason === "START_TOO_FAR" || receipt.stopReason === "NOT_STARTED") {
+      doubts.push(`${name}_${receipt.stopReason}`);
+      continue;
+    }
+    if (receipt.stopReason === "ERROR_RATE") failures.push(`${name}_STOPPED_ON_ERRORS`);
+    else if (receipt.stopReason !== "COMPLETED") doubts.push(`${name}_${receipt.stopReason}`);
+    if (receipt.deploymentCheck === "CHANGED") doubts.push(`${name}_DEPLOYMENT_CHANGED`);
+    else if (receipt.deploymentCheck !== "UNCHANGED") doubts.push(`${name}_DEPLOYMENT_UNVERIFIED`);
+    if ((receipt.lateStartMs ?? 0) > LATE_START_TOLERANCE_MS) doubts.push(`${name}_LATE_START`);
+    const at = Date.parse(receipt.startedAt ?? "");
+    if (Number.isFinite(at)) started.push(at);
+    else doubts.push(`${name}_START_UNKNOWN`);
+  }
+  if (new Set(shards.map((receipt) => receipt.sourceSha).filter(Boolean)).size > 1) doubts.push("SHARDS_RAN_DIFFERENT_COMMITS");
+  // Each shard holds full load from startedAt + ramp for the duration; the planned total only exists where all overlap.
+  const scenarioForPeak = shards[0]?.scenario;
+  let peakOverlapMs = null;
+  if (scenarioForPeak && started.length > 0) {
+    const durationMs = scenarioForPeak.durationSeconds * 1_000;
+    peakOverlapMs = Math.max(0, Math.min(...started) + durationMs - Math.max(...started));
+    if (peakOverlapMs < durationMs * MIN_PEAK_OVERLAP_SHARE) doubts.push("PEAKS_NOT_OVERLAPPING");
   }
   const serverErrorRate = requests ? serverFailures / requests : 0;
   if (serverErrorRate > MAX_SERVER_ERROR_RATE) failures.push("SERVER_ERROR_RATE");
@@ -787,7 +918,8 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
   }
   if ((counters.viewersStarted ?? 0) > 0 && (counters.viewersAdmitted ?? 0) === 0) doubts.push("NO_VIEWER_ADMITTED");
   if (edgeBlocked > 0) doubts.push("EDGE_BLOCKED");
-  const verdict = failures.length ? "FAIL" : doubts.length ? "INCONCLUSIVE" : "PASS";
+  const uniqueDoubts = [...new Set(doubts)];
+  const verdict = failures.length ? "FAIL" : uniqueDoubts.length ? "INCONCLUSIVE" : "PASS";
 
   const target = shards[0]?.target ?? null;
   return {
@@ -796,10 +928,17 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
     target,
     sourceSha: shards.find((receipt) => receipt.sourceSha)?.sourceSha ?? null,
     scenario: shards[0]?.scenario ?? null,
-    shards: { expected: shardCount, received: shards.length, stopReasons: shards.map((receipt) => receipt.stopReason), maxLateStartMs: Math.max(0, ...shards.map((receipt) => receipt.lateStartMs)) },
+    shards: {
+      expected: shardCount,
+      received: shards.length,
+      stopReasons: shards.map((receipt) => receipt.stopReason),
+      maxLateStartMs: Math.max(0, ...shards.map((receipt) => receipt.lateStartMs ?? 0)),
+      peakOverlapMs,
+      deploymentChecks: shards.map((receipt) => receipt.deploymentCheck ?? null),
+    },
     verdict,
     failures,
-    doubts,
+    doubts: uniqueDoubts,
     totals: {
       requests,
       serverErrorRate: Number(serverErrorRate.toFixed(4)),
@@ -831,7 +970,7 @@ const ENDPOINT_NAMES = Object.freeze({
 const VERDICT_TEXT = Object.freeze({
   PASS: "通過：這個規模下延遲與錯誤率都在門檻內。",
   FAIL: "不通過：有錯誤率或延遲超過門檻，請看下面的原因。",
-  INCONCLUSIVE: "無法判定：有測試機沒跑完、被限流擋下或沒有觀眾成功入場，數字不能代表系統容量。",
+  INCONCLUSIVE: "無法判定：有測試機沒跑完、被限流擋下、太晚開始、各台高峰沒有重疊、測試站中途換了版本，或沒有觀眾成功入場，數字不能代表系統容量。",
 });
 
 export function renderMarkdown(report) {
@@ -840,8 +979,8 @@ export function renderMarkdown(report) {
     "",
     `- 結論：**${report.verdict}**。${VERDICT_TEXT[report.verdict]}`,
     `- 目標：${report.target ?? "未知"}；版本：${report.sourceSha ?? "未知"}`,
-    report.scenario ? `- 規模：觀眾 ${report.scenario.viewers}、結帳 ${report.scenario.checkouts}、報名 ${report.scenario.registrations}；進場 ${report.scenario.rampSeconds} 秒後持續 ${report.scenario.durationSeconds} 秒` : "- 規模：未知",
-    `- 測試機：預期 ${report.shards.expected} 台、收到 ${report.shards.received} 台；結束原因 ${report.shards.stopReasons.join("、") || "無"}`,
+    report.scenario ? `- 規模：觀眾 ${report.scenario.viewers}、結帳 ${report.scenario.checkouts}、報名 ${report.scenario.registrations}；進場 ${report.scenario.rampSeconds} 秒後持續 ${report.scenario.durationSeconds} 秒；Upstash 已確認與正式站分開：${report.scenario.upstashIsolatedConfirmed ? "是" : "否（觀眾上限 50）"}` : "- 規模：未知",
+    `- 測試機：預期 ${report.shards.expected} 台、收到 ${report.shards.received} 台；結束原因 ${report.shards.stopReasons.join("、") || "無"}；最晚開始延遲 ${Math.round(report.shards.maxLateStartMs / 1_000)} 秒；各台滿載重疊 ${report.shards.peakOverlapMs === null ? "未知" : `${Math.round(report.shards.peakOverlapMs / 1_000)} 秒`}；結束後部署版本 ${report.shards.deploymentChecks.map((check) => check ?? "未檢查").join("、") || "無"}`,
     `- 總請求 ${report.totals.requests}；伺服器錯誤率 ${(report.totals.serverErrorRate * 100).toFixed(2)}%；被限流（429）比例 ${(report.totals.rateLimitedRate * 100).toFixed(2)}%；限流服務無法使用（503）${report.totals.rateLimitProviderUnavailable} 次`,
     `- 觀眾：開始 ${report.counters.viewersStarted ?? 0}、成功入場 ${report.counters.viewersAdmitted ?? 0}；結帳：送出 ${report.counters.checkoutsAttempted ?? 0}、拿到付款頁 ${report.counters.checkoutsPaymentFormIssued ?? 0}；報名：送出 ${report.counters.registrationsAttempted ?? 0}、成功 ${report.counters.registrationsAccepted ?? 0}`,
     report.failures.length ? `- 不通過原因：${report.failures.join("、")}` : "- 不通過原因：無",
@@ -869,6 +1008,7 @@ const SCENARIO_FLAGS = Object.freeze({
   "--stop-error-rate": "stopErrorRate",
   "--stop-429-rate": "stop429Rate",
 });
+const SCENARIO_SWITCHES = Object.freeze({ "--upstash-isolated-confirmed": "upstashIsolatedConfirmed" });
 
 export function parseCommandLine(argv) {
   const [command, ...rest] = argv;
@@ -881,6 +1021,7 @@ export function parseCommandLine(argv) {
     if (value === undefined || value.startsWith("--")) throw new Error(`missing value for ${name}`);
     index += 1;
     if (SCENARIO_FLAGS[name]) options.scenario[SCENARIO_FLAGS[name]] = Number(value);
+    else if (SCENARIO_SWITCHES[name]) options.scenario[SCENARIO_SWITCHES[name]] = value; // "true" or "false", checked by parseScenario
     else if (name === "--target") options.target = value;
     else if (name === "--port") options.port = Number(value);
     else if (name === "--fixture-file") options.fixtureFile = value;
