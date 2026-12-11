@@ -15,12 +15,15 @@ import {
   PREFLIGHT_SQL,
   REHEARSAL_SNAPSHOT_SCRIPT,
   TABLE_COUNTS_SQL,
+  aliasSummary,
   parsePreflight,
   parseTableCounts,
   prepareTargetSql,
   restoreArgs,
   restoreContainerArgs,
+  restoreSummary,
   runAliasDrill,
+  runAliasRestore,
   runBackupRestore,
   tableCountDifferences,
   withVerificationQueries,
@@ -260,11 +263,20 @@ function deploymentBody(deployment, overrides = {}) {
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-function fakeAliasWorld({ previousOverrides = {}, aliasStart = NEW.id, unhealthy = new Set() } = {}) {
-  const byId = { [NEW.id]: NEW, [OLD.id]: OLD };
-  const state = { alias: aliasStart, assigned: [] };
+const OTHER = { id: "dpl_Other789", host: "celebrate-deal-staging-other-a25814740s-projects.vercel.app", sha: "3".repeat(40) };
+
+/**
+ * rejectAssign: deployment ids whose alias POST answers 500 (alias unchanged).
+ * ignoreAssign: deployment ids whose POST answers 200 but the alias does not move (read-back mismatch).
+ */
+function fakeAliasWorld({
+  previousOverrides = {}, aliasStart = NEW.id, unhealthy = new Set(), rejectAssign = new Set(), ignoreAssign = new Set(), previousSameCommit = false,
+} = {}) {
+  const byId = { [NEW.id]: NEW, [OLD.id]: previousSameCommit ? { ...OLD, sha: NEW.sha } : OLD, [OTHER.id]: OTHER };
+  const state = { alias: aliasStart, assigned: [], fetches: 0 };
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
+    state.fetches += 1;
     if (url.startsWith("https://api.vercel.com/v13/deployments/")) {
       const id = url.split("/v13/deployments/")[1].split("?")[0];
       if (!byId[id]) return json({}, 404);
@@ -276,7 +288,8 @@ function fakeAliasWorld({ previousOverrides = {}, aliasStart = NEW.id, unhealthy
     if (url.startsWith("https://api.vercel.com/v2/deployments/") && init.method === "POST") {
       const id = url.split("/v2/deployments/")[1].split("/")[0];
       state.assigned.push(id);
-      state.alias = id;
+      if (rejectAssign.has(id)) return json({ error: { code: "internal_server_error" } }, 500);
+      if (!ignoreAssign.has(id)) state.alias = id;
       return json({ alias: STAGING_ALIAS_HOST });
     }
     if (url.startsWith("https://api.github.com/repos/Forty-s-AI-Company/CelebrateDeal/compare/")) {
@@ -310,7 +323,107 @@ test("alias-drill rolls back to the previous deployment, smokes it and ends on t
   for (const line of ["REHEARSAL_SMOKE_NEW_PASS", "REHEARSAL_ROLLBACK_PASS", "REHEARSAL_ROLL_FORWARD_PASS", "REHEARSAL_ALIAS_DRILL_PASS"]) {
     assert.ok(result.lines.includes(line), line);
   }
+  assert.equal(result.receipt.previousSameCommit, false);
+  assert.ok(result.lines.includes("REHEARSAL_ROLLBACK_SAME_COMMIT false"));
   assert.ok(!JSON.stringify(result).includes("synthetic-vercel-token"));
+});
+
+test("alias-drill says plainly when the rollback target is the same commit as the new deployment", async () => {
+  const { deps } = fakeAliasWorld({ previousSameCommit: true });
+  const result = await runAliasDrill(aliasEnvironment(), deps);
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.equal(result.receipt.previousSameCommit, true);
+  assert.ok(result.lines.includes("REHEARSAL_ROLLBACK_SAME_COMMIT true"));
+  assert.match(aliasSummary(result.receipt), /同一個 commit：是：只驗證了切換機制與耗時/u);
+});
+
+test("alias-drill never reports a rollback when Vercel refuses or does not apply the move back", async () => {
+  for (const world of [{ rejectAssign: new Set([OLD.id]) }, { ignoreAssign: new Set([OLD.id]) }]) {
+    const { state, deps } = fakeAliasWorld(world);
+    const result = await runAliasDrill(aliasEnvironment(), deps);
+    assert.equal(result.code, 1);
+    assert.match(result.receipt.failure, /^REHEARSAL_ALIAS_MOVE_FAILED VERCEL_ALIAS_(?:ASSIGN_REJECTED|BINDING_MISMATCH)/u);
+    assert.ok(!result.lines.includes("REHEARSAL_ROLLBACK_PASS"));
+    assert.ok(!result.lines.includes("REHEARSAL_ALIAS_DRILL_PASS"));
+    // The finally block still pins the alias to the new deployment.
+    assert.ok(result.lines.includes("REHEARSAL_ALIAS_RESTORED_TO_NEW"));
+    assert.equal(state.alias, NEW.id);
+    assert.equal(result.receipt.finalAlias, "NEW_DEPLOYMENT");
+  }
+});
+
+test("alias-drill reports UNKNOWN when moving forward fails and its own restore fails too", async () => {
+  const { state, deps } = fakeAliasWorld({ rejectAssign: new Set([NEW.id]) });
+  const result = await runAliasDrill(aliasEnvironment(), deps);
+  assert.equal(result.code, 1);
+  assert.ok(result.lines.includes("REHEARSAL_ROLLBACK_PASS"));
+  assert.ok(!result.lines.includes("REHEARSAL_ROLL_FORWARD_PASS"));
+  assert.match(result.receipt.failure, /^REHEARSAL_ALIAS_MOVE_FAILED VERCEL_ALIAS_ASSIGN_REJECTED/u);
+  assert.ok(result.lines.includes("REHEARSAL_ALIAS_RESTORE_FAILED REHEARSAL_ALIAS_MOVE_FAILED"), result.lines.join(" | "));
+  assert.deepEqual(state.assigned, [OLD.id, NEW.id, NEW.id]);
+  assert.equal(state.alias, OLD.id, "the fake alias really is left on the previous deployment");
+  assert.equal(result.receipt.finalAlias, "UNKNOWN");
+  assert.equal(result.receipt.result, "FAILED");
+  assert.match(aliasSummary(result.receipt), /無法確認，可能停在上一個部署/u);
+});
+
+/* ---------------------------------------------------------------- */
+/* runAliasRestore: the always() step after a cancelled/timed-out drill */
+/* ---------------------------------------------------------------- */
+
+test("alias-restore moves the alias from the previous deployment back to the new one, and is idempotent", async () => {
+  const { state, deps } = fakeAliasWorld({ aliasStart: OLD.id });
+  const first = await runAliasRestore(aliasEnvironment(), deps);
+  assert.equal(first.code, 0, first.lines.join("\n"));
+  assert.equal(first.receipt.result, "RESTORED_TO_NEW");
+  assert.equal(first.receipt.aliasBefore, OLD.id);
+  assert.equal(first.receipt.finalAlias, "NEW_DEPLOYMENT");
+  assert.ok(first.lines.includes(`REHEARSAL_ALIAS_RESTORED_TO_NEW ${NEW.id}`));
+  assert.deepEqual(state.assigned, [NEW.id]);
+  assert.equal(state.alias, NEW.id);
+  assert.match(restoreSummary(first.receipt), /已切回新部署/u);
+
+  const second = await runAliasRestore(aliasEnvironment(), deps);
+  assert.equal(second.code, 0);
+  assert.equal(second.receipt.result, "ALREADY_ON_NEW");
+  assert.deepEqual(state.assigned, [NEW.id], "a second run changes nothing");
+  assert.ok(!JSON.stringify([first, second]).includes("synthetic-vercel-token"));
+});
+
+test("alias-restore leaves the alias alone on the new or any other deployment", async () => {
+  for (const [aliasStart, result, line] of [
+    [NEW.id, "ALREADY_ON_NEW", `REHEARSAL_ALIAS_ALREADY_ON_NEW ${NEW.id}`],
+    [OTHER.id, "OTHER_DEPLOYMENT", `REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT ${OTHER.id}`],
+  ]) {
+    const { state, deps } = fakeAliasWorld({ aliasStart });
+    const restored = await runAliasRestore(aliasEnvironment(), deps);
+    assert.equal(restored.code, 0);
+    assert.equal(restored.receipt.result, result);
+    assert.ok(restored.lines.includes(line), restored.lines.join(" | "));
+    assert.deepEqual(state.assigned, []);
+    assert.equal(state.alias, aliasStart);
+  }
+});
+
+test("alias-restore does nothing without the deploy outputs and fails loudly when the move back fails", async () => {
+  const idle = fakeAliasWorld({ aliasStart: OLD.id });
+  const skipped = await runAliasRestore(aliasEnvironment({ NEW_DEPLOYMENT_ID: "", PREVIOUS_DEPLOYMENT_ID: "" }), idle.deps);
+  assert.equal(skipped.code, 0);
+  assert.equal(skipped.receipt.result, "NOT_NEEDED");
+  assert.equal(idle.state.fetches, 0);
+
+  const refused = fakeAliasWorld({ aliasStart: OLD.id, rejectAssign: new Set([NEW.id]) });
+  const failed = await runAliasRestore(aliasEnvironment(), refused.deps);
+  assert.equal(failed.code, 1);
+  assert.equal(failed.receipt.result, "FAILED");
+  assert.equal(failed.receipt.finalAlias, "UNKNOWN");
+  assert.ok(failed.lines.some((line) => line.startsWith("REHEARSAL_ALIAS_RESTORE_FAILED REHEARSAL_ALIAS_MOVE_FAILED")));
+
+  // The new deployment must still be the run's staging Preview before the alias moves to it.
+  const wrongHost = fakeAliasWorld({ aliasStart: OLD.id });
+  const refusedHost = await runAliasRestore(aliasEnvironment({ NEW_DEPLOYMENT_HOST: OTHER.host }), wrongHost.deps);
+  assert.equal(refusedHost.code, 1);
+  assert.deepEqual(wrongHost.state.assigned, []);
 });
 
 test("alias-drill fails closed without moving the alias when the deploy did not alias or the target is not staging", async () => {

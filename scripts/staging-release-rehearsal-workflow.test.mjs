@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import yaml from "js-yaml";
 
+import { deployStepOutputs } from "./staging-auto-deploy.mjs";
 import { PRISMA_TIMEOUT_MS } from "./staging-migrate.mjs";
 
 const read = (name) => fs.readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
@@ -96,8 +97,11 @@ test("migrate runs status, deploy and status with the staging migrate script and
     "node scripts/staging-migrate.mjs deploy",
   ]);
   const after = migrate.steps.at(-1);
-  assert.match(after.run, /^set -euo pipefail\nnode scripts\/staging-migrate\.mjs status \| tee /u);
-  assert.match(after.run, /grep --quiet --line-regexp 'Database schema is up to date!'/u);
+  assert.match(after.run, /^set -euo pipefail\n/u);
+  assert.match(after.run, /output="\$\(node scripts\/staging-migrate\.mjs status\)" \|\| code=\$\?/u);
+  assert.match(after.run, /grep --quiet --line-regexp 'Database schema is up to date!' <<<"\$output"/u);
+  // The status output begins with ::add-mask:: lines; it must not be written to a file.
+  assert.doesNotMatch(after.run, /\btee\b|>\s*"?\$RUNNER_TEMP/u);
   for (const step of migrate.steps.filter((candidate) => secretNames(candidate).length > 0)) {
     assert.deepEqual(step.env, { STAGING_DATABASE_URL: "${{ secrets.STAGING_DATABASE_URL }}" });
   }
@@ -116,6 +120,9 @@ test("create-ref and deploy are the staging auto deploy steps; deploy exposes th
     deployment_host: "${{ steps.deploy.outputs.deployment_host }}",
     previous_deployment_id: "${{ steps.deploy.outputs.previous_deployment_id }}",
   });
+  // The keys staging-auto-deploy.mjs writes to GITHUB_OUTPUT are the ones this job exposes.
+  const written = deployStepOutputs({ deploymentId: "dpl_New123", deploymentHost: "celebrate-deal-staging-new.vercel.app", previousAliasDeploymentId: "dpl_Old456" });
+  assert.deepEqual(written.trimEnd().split("\n").map((line) => line.split("=", 1)[0]), Object.keys(deploy.outputs));
   const check = preflight.steps.find((step) => step.id === "preflight");
   sameStep(check, autoDeploy.jobs.preflight.steps.find((step) => step.id === "preflight"));
 });
@@ -133,6 +140,26 @@ test("alias-drill gets the deploy outputs and the token only as env", () => {
   });
 });
 
+test("alias-drill is cut by its own timeout and an always() step puts the alias back on the new deployment", () => {
+  const drillIndex = drill.steps.findIndex((step) => step.run === "node scripts/staging-release-rehearsal.mjs alias-drill");
+  const restoreIndex = drill.steps.findIndex((step) => step.run === "node scripts/staging-release-rehearsal.mjs alias-restore");
+  assert.ok(drillIndex !== -1 && restoreIndex === drillIndex + 1, "restore runs right after the drill");
+  const drillStep = drill.steps[drillIndex];
+  const restoreStep = drill.steps[restoreIndex];
+  assert.equal(drillStep["timeout-minutes"], 15);
+  const guards = drill.steps.findIndex((step) => step.id === "guards");
+  assert.ok(guards !== -1 && guards < drillIndex && /node --test /u.test(drill.steps[guards].run));
+  assert.equal(restoreStep.if, "${{ always() && steps.guards.outcome == 'success' && needs.deploy.outputs.deployment_id != '' }}");
+  assert.ok(restoreStep["timeout-minutes"] > 0);
+  // The job outlives a timed-out drill step plus the whole restore step and setup.
+  assert.ok(drill["timeout-minutes"] >= drillStep["timeout-minutes"] + restoreStep["timeout-minutes"] + 5);
+  const { GITHUB_TOKEN, ...restoreEnv } = drillStep.env;
+  assert.equal(GITHUB_TOKEN, "${{ github.token }}");
+  assert.deepEqual(restoreStep.env, restoreEnv);
+  assert.match(drill.steps.at(-1).uses, /actions\/upload-artifact@/u);
+  assert.equal(drill.steps.length, restoreIndex + 2, "the receipt upload is the last step");
+});
+
 test("actions are pinned, checkout keeps no credentials and receipts hold no data", () => {
   for (const [id, job] of Object.entries(workflow.jobs)) {
     for (const step of job.steps.filter((candidate) => candidate.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/u, `${id}: ${step.name}`);
@@ -143,5 +170,8 @@ test("actions are pinned, checkout keeps no credentials and receipts hold no dat
   }
   const uploads = [backup, drill].flatMap((job) => job.steps.filter((step) => /actions\/upload-artifact@/u.test(step.uses ?? "")));
   assert.equal(uploads.length, 2);
-  for (const upload of uploads) assert.equal(upload.with.path, "${{ runner.temp }}/staging-release-rehearsal/");
+  for (const upload of uploads) {
+    assert.equal(upload.with.path, "${{ runner.temp }}/staging-release-rehearsal/");
+    assert.equal(upload.if, "${{ always() }}", "a failed, timed-out or cancelled run still keeps its receipt");
+  }
 });

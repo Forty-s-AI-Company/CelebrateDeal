@@ -486,6 +486,19 @@ export async function runPrune(env, { fetchImpl = fetch } = {}) {
   return { kept: ownDeployRefs(refs).length - deleted.length, deleted };
 }
 
+/**
+ * Step outputs of a deploy that moved the alias, read by staging-release-rehearsal.yml (rollback
+ * drill). Every value already passed the deployment id / Preview host checks of runDeploy.
+ */
+export function deployStepOutputs(result) {
+  return [
+    `deployment_id=${result.deploymentId}`,
+    `deployment_host=${result.deploymentHost}`,
+    `previous_deployment_id=${result.previousAliasDeploymentId}`,
+    "",
+  ].join("\n");
+}
+
 function appendFile(file, text) {
   if (typeof file === "string" && file.length > 0) fs.appendFileSync(file, text);
 }
@@ -536,11 +549,7 @@ async function main() {
         return;
       }
       console.log(`STAGING_DEPLOY_DONE deployment=${result.deploymentId} url=https://${result.deploymentHost} alias=https://${result.alias} previous=${result.previousAliasDeploymentId}`);
-      // Read by staging-release-rehearsal.yml (rollback drill); every value passed the id/host checks above.
-      appendFile(env.GITHUB_OUTPUT, `deployment_id=${result.deploymentId}
-deployment_host=${result.deploymentHost}
-previous_deployment_id=${result.previousAliasDeploymentId}
-`);
+      appendFile(env.GITHUB_OUTPUT, deployStepOutputs(result));
       appendFile(env.GITHUB_STEP_SUMMARY, [
         "## 測試站自動部署：完成",
         "",

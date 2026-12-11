@@ -29,6 +29,18 @@
 //                   move the alias forward again and smoke once more. If the
 //                   drill fails after the alias moved back, it still tries to
 //                   move it forward before it exits.
+//   alias-restore   Idempotent safety net run by an `if: always()` step after
+//                   alias-drill, so a drill that was cancelled or timed out
+//                   (Node never reaches its `finally`) cannot leave the alias on
+//                   the older deployment: if the alias serves
+//                   PREVIOUS_DEPLOYMENT_ID it moves it back to NEW_DEPLOYMENT_ID
+//                   and proves it; on the new or any other deployment it changes
+//                   nothing and only prints a code.
+//
+// GitHub-hosted (one-off) runners only: a backup-restore killed by a timeout
+// or a cancel leaves its tmpfs directory and restore container behind until the
+// runner is destroyed, as the Production backup does. Never move this workflow
+// to a self-hosted runner.
 //
 // Only Node built-ins are imported (the jobs holding secrets install no npm
 // package). Every printed line is a fixed code, a count, a duration, a digest,
@@ -76,11 +88,13 @@ export const MIN_SERVER_VERSION_NUM = 150000;
 export const RECEIPT_DIRECTORY = "staging-release-rehearsal";
 export const BACKUP_RECEIPT_NAME = "backup-restore-receipt.json";
 export const ALIAS_RECEIPT_NAME = "alias-drill-receipt.json";
+export const RESTORE_RECEIPT_NAME = "alias-restore-receipt.json";
 export const BACKUP_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-backup/v1";
 export const ALIAS_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-alias/v1";
+export const RESTORE_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-alias-restore/v1";
 export const RESTORE_DATABASE = "celebratedeal_restore";
 export const CONTAINER_LABEL = "celebratedeal.release-rehearsal";
-const COMMANDS = new Set(["backup-restore", "alias-drill"]);
+const COMMANDS = new Set(["backup-restore", "alias-drill", "alias-restore"]);
 const DUMP_NAME = "production-public.dump";
 const CIPHER_NAME = "rehearsal-public.dump.age";
 const DECRYPTED_NAME = "rehearsal-restore.dump";
@@ -335,9 +349,8 @@ function restoreAndVerify(exec, baseEnv, plainDirectory, source, deps, timings) 
   const verifyStarted = deps.now();
   const migrations = rows(targetQuery(exec, baseEnv, containerId, MIGRATION_LIST_SQL, "REHEARSAL_VERIFY_QUERY_FAILED"));
   const tables = parseTableCounts(targetQuery(exec, baseEnv, containerId, TABLE_COUNTS_SQL, "REHEARSAL_VERIFY_QUERY_FAILED"));
-  const aggregates = source.aggregates === null
-    ? null
-    : rows(targetQuery(exec, baseEnv, containerId, AGGREGATES_SQL, "REHEARSAL_VERIFY_QUERY_FAILED"));
+  // Always present: the rehearsal requires the aggregates the Production backup treats as optional.
+  const aggregates = rows(targetQuery(exec, baseEnv, containerId, AGGREGATES_SQL, "REHEARSAL_VERIFY_QUERY_FAILED"));
   timings.verify = seconds(deps.now() - verifyStarted);
   const differences = tableCountDifferences(source.tables, tables);
   return {
@@ -587,6 +600,7 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
     alias: STAGING_ALIAS_HOST,
     current: null,
     previous: null,
+    previousSameCommit: null,
     finalAlias: "UNCHANGED",
     durationsSeconds: timings,
   };
@@ -616,7 +630,13 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
     }
     receipt.current = { deploymentId: current.id, host: current.host, sha: current.sha };
     receipt.previous = { deploymentId: previous.id, host: previous.host, sha: previous.sha };
-    lines.push(`REHEARSAL_ALIAS_CURRENT ${current.id} ${current.sha}`, `REHEARSAL_ALIAS_ROLLBACK_TARGET ${previous.id} ${previous.sha}`);
+    // Same commit: the drill proves the alias switch and its timing, not old code on the new schema.
+    receipt.previousSameCommit = previous.sha === current.sha;
+    lines.push(
+      `REHEARSAL_ALIAS_CURRENT ${current.id} ${current.sha}`,
+      `REHEARSAL_ALIAS_ROLLBACK_TARGET ${previous.id} ${previous.sha}`,
+      `REHEARSAL_ROLLBACK_SAME_COMMIT ${receipt.previousSameCommit}`,
+    );
 
     let aliasNow;
     try { aliasNow = await readAliasCommit(vercelToken, deps); } catch (error) { fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
@@ -665,12 +685,93 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
   return { code: receipt.result === "PASS" ? 0 : 1, lines, receipt };
 }
 
+/**
+ * alias-restore. Returns { code, lines, receipt }. Safe to run any number of
+ * times: it moves the alias only from PREVIOUS_DEPLOYMENT_ID to this run's
+ * deployment (a READY staging Preview of SOURCE_SHA), and leaves the alias
+ * alone when it already serves the new deployment or serves anything else.
+ */
+export async function runAliasRestore(env = process.env, overrides = {}) {
+  const deps = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...overrides };
+  const startedAt = deps.now();
+  const timings = {};
+  const lines = [];
+  const receipt = {
+    schemaVersion: RESTORE_RECEIPT_SCHEMA,
+    result: "FAILED",
+    failure: null,
+    runId: RUN_ID.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID : null,
+    alias: STAGING_ALIAS_HOST,
+    aliasBefore: null,
+    finalAlias: "UNKNOWN",
+    durationsSeconds: timings,
+  };
+  const sha = env.SOURCE_SHA ?? "";
+  const newId = env.NEW_DEPLOYMENT_ID ?? "";
+  const newHost = env.NEW_DEPLOYMENT_HOST ?? "";
+  const previousId = env.PREVIOUS_DEPLOYMENT_ID ?? "";
+  const vercelToken = env.VERCEL_STAGING_DEPLOY_TOKEN ?? "";
+  try {
+    if (!DEPLOYMENT_ID.test(newId) || !STAGING_PREVIEW_HOST.test(newHost) || !DEPLOYMENT_ID.test(previousId) || previousId === newId) {
+      // The deploy job did not move the alias, so the drill never moved it either.
+      receipt.result = "NOT_NEEDED";
+      receipt.finalAlias = "UNCHANGED";
+      lines.push("REHEARSAL_ALIAS_RESTORE_NOT_NEEDED");
+    } else {
+      if (!SAFE_SHA.test(sha)) fail("REHEARSAL_SOURCE_SHA_INVALID");
+      if (!vercelToken) fail("BLOCKED_DEPLOY_TOKEN_MISSING");
+      let aliasNow;
+      try { aliasNow = await readAliasCommit(vercelToken, deps); } catch (error) { fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
+      receipt.aliasBefore = aliasNow.deploymentId;
+      if (aliasNow.deploymentId === newId) {
+        receipt.result = "ALREADY_ON_NEW";
+        receipt.finalAlias = "NEW_DEPLOYMENT";
+        lines.push(`REHEARSAL_ALIAS_ALREADY_ON_NEW ${newId}`);
+      } else if (aliasNow.deploymentId !== previousId) {
+        // Not a state this drill creates: leave it for a person to look at.
+        receipt.result = "OTHER_DEPLOYMENT";
+        receipt.finalAlias = "OTHER_DEPLOYMENT";
+        lines.push(`REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT ${aliasNow.deploymentId}`);
+      } else {
+        const current = await readyStagingDeployment(vercelToken, newId, sha, deps);
+        if (current.host !== newHost) fail("REHEARSAL_DEPLOYMENT_NOT_STAGING");
+        const mark = deps.now();
+        await moveAlias(vercelToken, current, deps);
+        await pollAttestation(current, deps);
+        timings.restore = seconds(deps.now() - mark);
+        receipt.result = "RESTORED_TO_NEW";
+        receipt.finalAlias = "NEW_DEPLOYMENT";
+        lines.push(`REHEARSAL_ALIAS_RESTORED_TO_NEW ${newId}`);
+      }
+    }
+  } catch (error) {
+    receipt.failure = error instanceof RehearsalError ? [error.code, error.detail].filter(Boolean).join(" ") : "REHEARSAL_UNEXPECTED_FAILURE";
+    lines.push(`REHEARSAL_ALIAS_RESTORE_FAILED ${receipt.failure}`);
+  }
+  timings.total = seconds(deps.now() - startedAt);
+  lines.push(`REHEARSAL_DURATION_SECONDS ${formatTimings(timings)}`);
+  return { code: receipt.result === "FAILED" ? 1 : 0, lines, receipt };
+}
+
 /* ------------------------------------------------------------------ */
 /* CLI                                                                  */
 /* ------------------------------------------------------------------ */
 
 const BACKUP_SUMMARY_TITLE = "## 上線演練：備份 → 還原到一次性資料庫";
 const ALIAS_SUMMARY_TITLE = "## 上線演練：程式回滾（固定網址切回上一個部署再切回）";
+const RESTORE_SUMMARY_TITLE = "## 上線演練：結束前確認固定網址回到新部署";
+const FINAL_ALIAS_TEXT = {
+  UNCHANGED: "沒有被移動過",
+  NEW_DEPLOYMENT: "新部署",
+  OTHER_DEPLOYMENT: "其他部署（不是這次演練造成的，請人工確認）",
+  UNKNOWN: "**無法確認，可能停在上一個部署**：見 runbook 4.5",
+};
+
+function sameCommitText(receipt) {
+  if (receipt.previousSameCommit === true) return "是：只驗證了切換機制與耗時，沒有驗證「舊程式配新 schema」";
+  if (receipt.previousSameCommit === false) return "否：回滾時跑的是較舊的 commit，配上目前的 schema（兩個 commit 之間有 migration 時，才算驗到「舊程式配新 schema」）";
+  return "未取得";
+}
 
 export function backupSummary(receipt) {
   const t = receipt.durationsSeconds ?? {};
@@ -695,8 +796,27 @@ export function aliasSummary(receipt) {
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
     `- 新部署：\`${receipt.current?.deploymentId ?? "—"}\`（commit \`${receipt.current?.sha ?? "—"}\`）`,
     `- 回滾目標（上一個部署）：\`${receipt.previous?.deploymentId ?? "—"}\`（commit \`${receipt.previous?.sha ?? "—"}\`）`,
-    `- 結束時固定網址指向：${receipt.finalAlias}`,
+    `- 回滾目標與新部署是同一個 commit：${sameCommitText(receipt)}`,
+    `- 結束時固定網址指向：${FINAL_ALIAS_TEXT[receipt.finalAlias] ?? receipt.finalAlias}`,
     `- 耗時（秒）：新部署 smoke ${t.smokeNew ?? "—"}、回滾＋smoke ${t.rollback ?? "—"}、切回＋smoke ${t.rollForward ?? "—"}、合計 ${t.total ?? "—"}`,
+    "",
+  ].join("\n");
+}
+
+export function restoreSummary(receipt) {
+  const text = {
+    NOT_NEEDED: "不需要：部署那一步沒有切換固定網址",
+    ALREADY_ON_NEW: "固定網址已在新部署，沒有變更",
+    RESTORED_TO_NEW: "固定網址原本停在上一個部署，已切回新部署並確認",
+    OTHER_DEPLOYMENT: "固定網址指向其他部署，沒有變更，請人工確認",
+    FAILED: "失敗",
+  }[receipt.result] ?? receipt.result;
+  return [
+    RESTORE_SUMMARY_TITLE,
+    "",
+    `- 結果：**${text}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
+    `- 檢查時固定網址指向：\`${receipt.aliasBefore ?? "—"}\``,
+    `- 結束時固定網址指向：${FINAL_ALIAS_TEXT[receipt.finalAlias] ?? receipt.finalAlias}`,
     "",
   ].join("\n");
 }
@@ -729,6 +849,14 @@ async function main() {
     for (const line of result.lines) console.log(line);
     writeReceipt(env, BACKUP_RECEIPT_NAME, result.receipt);
     appendSummary(env, backupSummary(result.receipt));
+    process.exitCode = result.code;
+    return;
+  }
+  if (args[0] === "alias-restore") {
+    const result = await runAliasRestore(env);
+    for (const line of result.lines) console.log(line);
+    writeReceipt(env, RESTORE_RECEIPT_NAME, result.receipt);
+    appendSummary(env, restoreSummary(result.receipt));
     process.exitCode = result.code;
     return;
   }

@@ -28,7 +28,7 @@
 | 5 | 再看一次狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status after deploy must be up to date」 | 都必須看到 `Database schema is up to date!` | — |
 | 6 | 部署 | **沒有 workflow**：S7 手動在 Vercel 建 Production 部署（`--skip-domain`，旗標待確認） | `deploy` job（`scripts/staging-auto-deploy.mjs deploy`） | 都是「migration 先、程式後」；部署後都要確認新部署回應 `/api/health` | 缺口：正式站部署沒有 workflow、沒有核准紀錄；測試站是 Preview＋固定網址，正式站是 Production 部署＋網域，Vercel 上的操作不同 |
 | 7 | smoke | S10 清單手動 | `alias-drill` job：`/api/health`（資料庫 ok、commit 與部署正確）＋ `/login` 回 200 | `/api/health`、`/login` | 正式站 S10 還有管理員登入、寄信、Sentry、PayUni 路由等；測試站要更完整的話另跑 `staging-browser-smoke.yml`（見第 4 節） |
-| 8 | 程式回滾 | 手動：Vercel 上一個部署（`production-database-runbook.md` §8）或移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」，所以也驗證了「舊程式能在新 schema 上跑」 | 正式站沒有回滾 workflow，要在 Vercel 手動做（Instant Rollback 或重新指定網域） |
+| 8 | 程式回滾 | 手動：Vercel 上一個部署（`production-database-runbook.md` §8）或移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」。只有在上一個部署是較舊的 commit、而且兩者之間有 migration 時，才算驗證到「舊程式能在新 schema 上跑」；平常自動部署已把 master 部署好，上一個部署多半是同一個 commit，這時只驗證了切換機制與耗時（收據 `previousSameCommit` 會標示，見 4.5） | 正式站沒有回滾 workflow，要在 Vercel 手動做（Instant Rollback 或重新指定網域） |
 | 9 | 資料庫回到備份 | 還原到**新的** Supabase 專案、換 `DATABASE_URL`／`DIRECT_URL`、暫停 webhook、對帳（`production-database-runbook.md` §8） | 只還原到一次性容器並比對，**不覆蓋**測試站資料庫 | 備份能不能完整還原、筆數與帳務是否一致 | 「換連線字串後服務恢復」與「暫停 webhook」兩邊都沒演練 |
 
 ## 2. 演練前準備
@@ -62,8 +62,19 @@ SHOW server_version_num;
 ### 2.3 什麼時候跑
 
 - 倉庫是私人時，Actions 要計費。在主對話開「公開窗口」時再觸發（見 `.claude/skills/celebratedeal-ci-batch-window`）。
-- 不要和合併 PR 同時進行：演練和「Staging auto deploy」用同一個排隊群組。演練跑的時候合併 PR，自動部署會排隊等演練跑完；如果演練還在排隊時又有新的合併，排隊中的演練會被新的自動部署取代（被取消），之後重新觸發即可。
-- 避開測試站上正在進行的直播或封測示範：回滾演練期間，固定網址會有 1～3 分鐘指向上一個版本。
+- 不要和合併 PR 同時進行：演練和「Staging auto deploy」用同一個排隊群組，而這個群組同一時間只保留一個「排隊中」的 run。
+  - 演練跑的時候合併 PR：自動部署會排隊等演練跑完，沒問題。
+  - 演練還在排隊時又有合併：排隊中的演練會被新的自動部署取代（被取消），之後重新觸發即可。
+  - **觸發演練時已有自動部署在排隊**：那個自動部署會被演練取代（被取消）。演練成功的話，那次合併會由演練部署；但演練如果在部署之前就失敗（例如備份還原比對失敗），那次合併就**不會**部署到測試站。
+- 觸發前檢查（兩個指令都要是空的才觸發）：
+
+```bash
+gh run list --workflow staging-auto-deploy.yml --status queued
+gh run list --workflow staging-auto-deploy.yml --status in_progress
+```
+
+- 演練失敗而且 `deploy` job 沒有成功時：比對固定網址目前的 commit（`https://celebrate-deal-staging.carry-digital-nomad.in.net/api/health` 的 `deployment.commitSha`）和 master 最新 commit；不一致就到 Actions → Staging auto deploy → Run workflow（master）手動補部署。
+- 避開測試站上正在進行的直播或封測示範：回滾演練期間，固定網址會有 1～3 分鐘指向上一個版本。這段時間打到固定網址的排程工作、其他 staging smoke（例如 `staging-browser-smoke.yml`）也會看到舊版本或 `/api/health` 的 commit 不符，不要同時跑。
 
 ## 3. 觸發
 
@@ -79,7 +90,7 @@ gh run watch <run id>
 
 ## 4. 每一步：預期看到什麼、失敗怎麼辦
 
-每個 job 都會在 run 頁面的 Summary 寫一段繁中摘要；備份與回滾兩段另外上傳不含資料的收據（artifact `staging-release-rehearsal-backup-<run id>`、`staging-release-rehearsal-alias-<run id>`，保留 30 天）。
+`preflight`、`backup-restore`、`deploy`、`alias-drill` 會在 run 頁面的 Summary 寫繁中摘要；`migrate`、`create-ref` 沒有摘要，看 job 的輸出即可。備份與回滾兩段另外上傳不含資料的收據（artifact `staging-release-rehearsal-backup-<run id>`、`staging-release-rehearsal-alias-<run id>`，保留 30 天）。失敗、逾時或被取消時也會上傳已產生的收據。
 
 ### 4.1 `preflight`（約 30 秒）
 
@@ -129,7 +140,12 @@ gh run watch <run id>
   1. 確認固定網址正指向剛部署的版本，對它做 smoke（`/api/health` 回報資料庫 ok、commit 與部署正確；`/login` 回 200）。
   2. **回滾**：把固定網址切回上一個部署，等 `/api/health` 回報上一版，再 smoke。這一段的秒數就是「程式回滾要多久」。
   3. **切回**：把固定網址切回新部署，再 smoke。
-- 預期：`REHEARSAL_SMOKE_NEW_PASS`、`REHEARSAL_ROLLBACK_PASS`、`REHEARSAL_ROLL_FORWARD_PASS`、`REHEARSAL_DURATION_SECONDS smokeNew=… rollback=… rollForward=… total=…`、最後 `REHEARSAL_ALIAS_DRILL_PASS`。
+  4. **結束前確認**（step「Make sure the fixed alias ends on this run's deployment」）：不論前面成功、失敗、逾時或被取消都會跑。固定網址如果停在上一個部署，就切回新部署並確認；已經在新部署或在其他部署，就什麼都不改。可以重複執行。
+- 演練 step 自己最多跑 15 分鐘，結束前確認 step 最多 14 分鐘，整個 job 40 分鐘，所以演練逾時後仍有時間把固定網址切回。
+- 預期：
+  - `REHEARSAL_ROLLBACK_SAME_COMMIT true` 或 `false`。`true` 代表上一個部署和新部署是同一個 commit：這次只驗證了切換機制與耗時，**沒有**驗證「舊程式配新 schema」（Summary 也會用白話寫出來）。想真的驗到，要讓演練去部署一個「測試站還沒部署過、而且帶 migration」的 commit：合併一個帶 migration 的 PR 後，趁它的 Staging auto deploy 還在排隊或 `preflight` 階段（`migrate` job 開始前）取消那個 run，再立刻觸發演練；演練會負責套用 migration 與部署，回滾目標就是上一個 commit。這個做法會跳過那次自動部署，演練若在部署前失敗，要照 2.3 手動補部署。
+  - `REHEARSAL_SMOKE_NEW_PASS`、`REHEARSAL_ROLLBACK_PASS`、`REHEARSAL_ROLL_FORWARD_PASS`、`REHEARSAL_DURATION_SECONDS smokeNew=… rollback=… rollForward=… total=…`、最後 `REHEARSAL_ALIAS_DRILL_PASS`。
+  - 結束前確認：`REHEARSAL_ALIAS_ALREADY_ON_NEW dpl_…`（正常情況）。
 - 失敗：
 
 | 代碼 | 意思 | 怎麼辦 |
@@ -138,8 +154,11 @@ gh run watch <run id>
 | `REHEARSAL_NO_PREVIOUS_DEPLOYMENT` | 沒有可回滾的上一個部署 | 先讓自動部署至少跑過一次再演練 |
 | `REHEARSAL_DEPLOYMENT_NOT_STAGING …`、`REHEARSAL_DEPLOYMENT_NOT_READY`、`REHEARSAL_PREVIOUS_NOT_ON_PROTECTED_MASTER` | 上一個部署不是測試站專案、不是由 `staging-deploy/*` 建立、沒建置成功或不在 master 上 | 固定網址沒有被動過；在 Vercel 檢查上一個部署 |
 | `REHEARSAL_ALIAS_NOT_ON_NEW_DEPLOYMENT` | 開始前固定網址已經不是新部署（有人手動切過） | 固定網址沒有被動過；確認狀況後重跑 |
-| `REHEARSAL_ALIAS_ATTESTATION_FAILED …`、`REHEARSAL_SMOKE_PAGE_FAILED …` | 某個版本 smoke 失敗 | 腳本會自動切回新部署（看到 `REHEARSAL_ALIAS_RESTORED_TO_NEW`）。**如果失敗的是上一個部署，代表「舊程式不能在新 schema 上跑」，正式站的程式回滾也會失敗**，要交給工程 |
-| `REHEARSAL_ALIAS_RESTORE_FAILED` | 自動切回也失敗，固定網址可能停在舊版 | 立刻用 Actions → Staging auto deploy → Run workflow（master）重新部署，或在 Vercel 把 alias 手動指回 summary 列出的新部署 |
+| `REHEARSAL_ALIAS_ATTESTATION_FAILED …`、`REHEARSAL_SMOKE_PAGE_FAILED …` | 某個版本 smoke 失敗 | 腳本會自動切回新部署（看到 `REHEARSAL_ALIAS_RESTORED_TO_NEW`）。如果失敗的是上一個部署：`REHEARSAL_ROLLBACK_SAME_COMMIT false` 時，可能是「舊程式不能在新 schema 上跑」，**正式站的程式回滾也可能失敗**，要交給工程；`true` 時兩邊是同一份程式，比較可能是暫時性問題（Vercel、資料庫連線），先看 `/api/health` 再重跑 |
+| `REHEARSAL_ALIAS_MOVE_FAILED …` | Vercel 拒絕切換或切換後讀回不符 | 不會印 `REHEARSAL_ROLLBACK_PASS`；腳本與結束前確認 step 會把固定網址切回新部署 |
+| `REHEARSAL_ALIAS_RESTORE_FAILED`（演練 step 或結束前確認 step） | 自動切回也失敗，固定網址可能停在舊版（收據 `finalAlias: UNKNOWN`） | 立刻用 Actions → Staging auto deploy → Run workflow（master）重新部署，或在 Vercel 把 alias 手動指回 summary 列出的新部署 |
+| run 被取消，或演練 step 逾時（畫面顯示 cancelled／timed out，可能沒有演練收據） | 演練在回滾途中被中斷 | 看「Make sure the fixed alias ends on this run's deployment」step：`REHEARSAL_ALIAS_RESTORED_TO_NEW` 或 `REHEARSAL_ALIAS_ALREADY_ON_NEW` 代表固定網址已在新部署，不用處理；這個 step 失敗或沒跑到時，照上一列手動處理 |
+| `REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT dpl_…` | 結束前確認時，固定網址指向的既不是新部署也不是上一個部署 | 不是演練造成的；腳本不會動它。確認是誰切的，必要時手動補部署 |
 
 ### 4.6 想要更完整的畫面驗證（可選）
 
@@ -156,6 +175,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 | owner 的離線私鑰能解開正式站備份 | CI 不能拿 owner 私鑰；演練用的是臨時金鑰 | 正式站 S3：owner 用 `Invoke-CelebrateDealRestoreDrill.ps1` 解密還原 |
 | `production-migrate.yml` 的備份 run 檢查（`backup_run_id`） | 只寫死接受 `production-backup.yml` 的 run | 正式站 S6 第一次執行；失敗代碼見 `production-database-runbook.md` §5.1 |
 | 「不掛網域」的 Production 部署與 Vercel Instant Rollback | 測試站專案只有 Preview 部署 | 正式站 S7（owner 授權） |
+| 舊程式配新 schema（回滾時） | 只有回滾目標是較舊的 commit、且中間有 migration 時才驗得到；收據 `previousSameCommit: true` 時沒有驗到 | 合併帶 migration 的 PR 後，取消它還沒開始動測試站的自動部署，改由演練部署（做法見 4.5） |
 | 還原到新 Supabase 專案並換連線字串、暫停 webhook | 演練刻意不覆蓋測試站資料庫 | 另排；需要 owner 建立 restore-drill 專案 |
 | 加密欄位（MFA、銀行帳號等）還原後可讀 | 需要對應的 `CSRF_SECRET`／金鑰，不能進 CI 輸出 | 正式站 S3 第三欄（owner 授權） |
 | 172 個 migration 一次套到 07 月的舊資料庫 | 測試站一直是逐步套用 | 正式站 S6；若要事先演練，需要 owner 授權用正式站備份還原到隔離專案 |
@@ -164,9 +184,11 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 
 每跑一次填一列（從 run 頁面的 Summary 抄，不貼任何連線字串或資料）。
 
-| 日期 | run id | master commit | PG 版本（server_version_num） | 備份＋還原比對（秒） | migration（秒） | 部署（秒） | 程式回滾（秒） | 切回（秒） | 總耗時 | 結果 | 執行者 | 備註 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| （待執行） | | | | | | | | | | | | |
+| 日期 | run id | master commit | PG 版本（server_version_num） | 備份＋還原比對（秒） | migration（秒） | 部署（秒） | 程式回滾（秒） | 回滾目標同一個 commit？ | 切回（秒） | 總耗時 | 結果 | 執行者 | 備註 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| （待執行） | | | | | | | | | | | | | |
+
+欄位來源：備份＋還原比對、程式回滾、切回、回滾目標同一個 commit 取自 Summary 或收據；migration、部署兩欄 Summary 沒有，抄 run 頁面上 `migrate`、`deploy` 兩個 job 的執行時間；總耗時是整個 run 的時間。
 
 正式站前置查詢紀錄（owner 填）：
 

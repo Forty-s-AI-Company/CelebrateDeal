@@ -23,14 +23,23 @@ name: Staging release rehearsal
 #                   /api/health on the alias proves the new deployment.
 #   alias-drill     App rollback drill: smoke, move the fixed alias back to the
 #                   deployment it served before this run, smoke, move it forward
-#                   again, smoke. Ends on the new deployment.
+#                   again, smoke. The drill step has its own timeout, and an
+#                   always() step (alias-restore) runs after it even when it failed,
+#                   timed out or was cancelled: if the alias was left on the previous
+#                   deployment it moves it back to the new one, otherwise it changes
+#                   nothing. Receipts upload always().
 #
 # Manual only, protected master only. Never touches Production: no production
 # environment, no PRODUCTION_* secret, and the deploy and alias scripts refuse
 # any project but celebrate-deal-staging. Secrets reach steps only as env.
 # Shares the staging-auto-deploy concurrency group so a merge's auto deploy waits
-# instead of moving the alias in the middle of the drill (a newer pending run in
-# the group replaces this one if it is still waiting).
+# instead of moving the alias in the middle of the drill. The group keeps one
+# pending run: a merge while this run is still waiting cancels this run, and
+# dispatching this run while an auto deploy is waiting cancels that auto deploy
+# (if this run then fails before its deploy job, that merge is not deployed;
+# runbook 2.3 lists the check before dispatch and the manual redeploy).
+# GitHub-hosted runners only: a killed backup-restore leaves its tmpfs files and
+# restore container until the one-off runner is destroyed.
 on:
   workflow_dispatch:
 
@@ -136,7 +145,7 @@ jobs:
         run: node scripts/staging-release-rehearsal.mjs backup-restore
 
       - name: Upload sanitized backup and restore receipt
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: staging-release-rehearsal-backup-${{ github.run_id }}
@@ -196,8 +205,12 @@ jobs:
           STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
         run: |
           set -euo pipefail
-          node scripts/staging-migrate.mjs status | tee "$RUNNER_TEMP/migrate-status-after.txt"
-          grep --quiet --line-regexp 'Database schema is up to date!' "$RUNNER_TEMP/migrate-status-after.txt"
+          # Kept in a variable, never in a file: the output starts with the ::add-mask:: lines.
+          code=0
+          output="$(node scripts/staging-migrate.mjs status)" || code=$?
+          printf '%s\n' "$output"
+          test "$code" -eq 0
+          grep --quiet --line-regexp 'Database schema is up to date!' <<<"$output"
 
   create-ref:
     needs: [preflight, migrate]
@@ -260,7 +273,9 @@ jobs:
   alias-drill:
     needs: [preflight, deploy]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # setup (~3) + drill step (15) + alias-restore step (14) + upload (~1), so the
+    # always() restore still has its whole timeout after the drill step timed out.
+    timeout-minutes: 40
     permissions:
       contents: read
     environment:
@@ -279,9 +294,13 @@ jobs:
           package-manager-cache: false
 
       - name: Test rehearsal guards before the deploy token
+        id: guards
         run: node --test scripts/staging-release-rehearsal.test.mjs
 
+      # Worst case (slow Vercel reads, both smokes failing) is about 23 minutes; the
+      # step is cut at 15 and the restore step below puts the alias back.
       - name: Smoke, roll the alias back to the previous deployment, smoke, roll forward, smoke
+        timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
@@ -291,8 +310,22 @@ jobs:
           VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
         run: node scripts/staging-release-rehearsal.mjs alias-drill
 
+      # Idempotent: moves the alias only from the previous deployment back to this run's.
+      # Runs after a failed, timed-out or cancelled drill, but never with the token
+      # when the guard tests did not pass (then the drill never ran either).
+      - name: Make sure the fixed alias ends on this run's deployment
+        if: ${{ always() && steps.guards.outcome == 'success' && needs.deploy.outputs.deployment_id != '' }}
+        timeout-minutes: 14
+        env:
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+          NEW_DEPLOYMENT_ID: ${{ needs.deploy.outputs.deployment_id }}
+          NEW_DEPLOYMENT_HOST: ${{ needs.deploy.outputs.deployment_host }}
+          PREVIOUS_DEPLOYMENT_ID: ${{ needs.deploy.outputs.previous_deployment_id }}
+          VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
+        run: node scripts/staging-release-rehearsal.mjs alias-restore
+
       - name: Upload sanitized rollback receipt
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: staging-release-rehearsal-alias-${{ github.run_id }}
