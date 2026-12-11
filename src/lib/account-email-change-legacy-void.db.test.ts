@@ -47,10 +47,13 @@ const VOID_OPEN_LEGACY_REQUESTS = (() => {
  * A11-02: from migration 20261212100000 on, a row without `verifiedBy` must
  * have been stored before that migration ran (CHECK
  * "UserEmailChangeRequest_verifiedBy_required_check"). Rows standing for the
- * code before A9-02 are therefore stored with this `createdAt`, well before
- * any database the tests run against was migrated.
+ * code before A9-02 are therefore stored with this `createdAt`, years before
+ * any database the tests run against was migrated (even on a machine whose
+ * clock is off).
  */
-const LEGACY_CREATED_AT = new Date("2026-12-01T00:00:00.000Z");
+const LEGACY_CREATED_AT = new Date("2020-01-01T00:00:00.000Z");
+/** The cutoff is at least as late as the A9-02 migration that added `verifiedBy`. */
+const VERIFIED_BY_COLUMN_ADDED = new Date("2026-12-10T00:00:00.000Z");
 const VERIFIED_BY_REQUIRED_CHECK = "UserEmailChangeRequest_verifiedBy_required_check";
 const VERIFIED_BY_REQUIRED_MIGRATION_SQL = readFileSync(
   nodePath.resolve(__dirname, "../../prisma/migrations/20261212100000_user_email_change_request_verified_by_required/migration.sql"),
@@ -278,8 +281,9 @@ describe("login email change requests must record their verification from migrat
       .exec(rows[0]!.definition)?.[1];
     expect(cutoff, rows[0]!.definition).toBeDefined();
     const cutoffAt = new Date(`${cutoff!.replace(" ", "T")}Z`);
-    // After every row standing for the old code, and not in the future (a minute of clock skew allowed).
+    // After every row standing for the old code (and after the column existed), and not in the future (a minute of clock skew allowed).
     expect(cutoffAt.getTime()).toBeGreaterThan(LEGACY_CREATED_AT.getTime());
+    expect(cutoffAt.getTime()).toBeGreaterThan(VERIFIED_BY_COLUMN_ADDED.getTime());
     expect(cutoffAt.getTime()).toBeLessThanOrEqual(Date.now() + 60_000);
     expect(VERIFIED_BY_REQUIRED_MIGRATION_SQL).not.toMatch(/\bpublic\./u);
   });

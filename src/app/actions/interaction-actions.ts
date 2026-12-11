@@ -237,7 +237,7 @@ export async function moderateLiveQuestionAction(
  * round has just drawn (SSI still decides).
  */
 const LUCKY_DRAW_ATTEMPTS = 3;
-const LUCKY_DRAW_BUSY_MESSAGE = "同一場直播的另一輪抽獎正在開獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
+const LUCKY_DRAW_BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
 
 type LuckyDrawOutcome =
   | { status: "missing" }

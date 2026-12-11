@@ -186,12 +186,12 @@ describe("Live Studio advanced interaction actions", () => {
       expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "live_interaction_winner_drawn", targetId: "run-1" }));
     });
 
-    it("reports the other round as busy after three serialization failures, without an audit entry", async () => {
+    it("asks to try again after three serialization failures, without an audit entry", async () => {
       mocks.transaction.mockRejectedValue(serializationFailure());
 
       const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
 
-      expect(result).toEqual({ status: "error", message: "同一場直播的另一輪抽獎正在開獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
       expect(mocks.transaction).toHaveBeenCalledTimes(3);
       expect(mocks.audit).not.toHaveBeenCalled();
       expect(mocks.captureOperationalError).toHaveBeenCalledWith(
