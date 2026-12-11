@@ -11,8 +11,10 @@ name: Production rollback
 #                       back, so re-run with the deployment id the summary prints).
 # Eligible: a READY Production deployment of `celebrate-deal` built by
 # production-deploy.yml (production-deploy/<sha8>) from a protected master commit
-# that contains #485; never the 2026-07-24 build. Re-running with the same id is
-# safe: when the URL already serves it, it is only smoked.
+# that contains #485, created at or after PRODUCTION_ROLLBACK_NOT_BEFORE (owner-set
+# `production` variable, cutover S8: older builds carry the old keys; unset blocks
+# every rollback); never the 2026-07-24 build. Re-running with the same id is safe:
+# when the URL already serves it, it is only smoked.
 #
 # Manual only, protected master only, `production` environment (owner-configured
 # required reviewers; this file cannot skip them). One job, no npm package next to
@@ -64,6 +66,7 @@ jobs:
           ROLLBACK_TARGET: ${{ inputs.target }}
           VERCEL_PRODUCTION_DEPLOY_TOKEN: ${{ secrets.VERCEL_PRODUCTION_DEPLOY_TOKEN }}
           VERCEL_PRODUCTION_PROJECT_ID: ${{ vars.VERCEL_PRODUCTION_PROJECT_ID }}
+          PRODUCTION_ROLLBACK_NOT_BEFORE: ${{ vars.PRODUCTION_ROLLBACK_NOT_BEFORE }}
         run: node scripts/production-deploy.mjs rollback
 
       - name: Upload sanitized rollback receipt

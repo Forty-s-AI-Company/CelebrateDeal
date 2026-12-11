@@ -217,7 +217,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 | 3～5 migration | `Production migrate`：`mode=status` → `mode=deploy`（同一個 24 小時內的 `backup_run_id`）→ `mode=status` | **owner**：每次都要【核准】（共 3 次）；失敗時的 `prisma migrate resolve` 由 owner 在受控環境執行（目前沒有 workflow） |
 | 6 部署 | Actions → `Production deploy`（`sha`＝master commit；第一次切換用 `alias_mode=skip`，公開後的例行部署用 `switch`）。詳見 `docs/runbooks/production-deploy-rollback.md` | **owner**：每次【核准】兩次（`migration-check`、`deploy`）；一次性設定 `VERCEL_PRODUCTION_DEPLOY_TOKEN`、`VERCEL_PRODUCTION_PROJECT_ID`，並建議關閉 Vercel 自動指派正式網域 |
 | 7 smoke | 切換手冊 S10 清單 | owner 在場：管理員登入＋MFA、寄信、Sentry |
-| 8 程式回滾（需要時） | Actions → `Production rollback`（`target`＝部署 Summary 記下的切換前部署 ID，或 `previous`）；公開前則直接移除網域 | **owner**：【核准】；workflow 拒絕 07-24 的舊部署（舊金鑰）與不含 #485 的部署 |
+| 8 程式回滾（需要時） | Actions → `Production rollback`（`target`＝部署 Summary 記下的切換前部署 ID，或 `previous`）；公開前則直接移除網域 | **owner**：【核准】；S8 後設定 `PRODUCTION_ROLLBACK_NOT_BEFORE`（沒設時回滾一律停止）。workflow 拒絕 07-24 的舊部署、不含 #485 的部署，以及 S8 換金鑰前建的部署 |
 | 9 資料庫回到備份（需要時） | 從 migration 前的備份還原到**新的** Supabase 專案 → 換 `DATABASE_URL`／`DIRECT_URL` → 暫停 webhook → 對帳 | **owner**：建立新專案、換正式環境變數、授權暫停 webhook |
 
 和測試站演練相比，正式站的狀況（2026-12-12，A12-01 之後）：

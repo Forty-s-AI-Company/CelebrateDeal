@@ -3,7 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import yaml from "js-yaml";
 
-import { DEPLOY_TOKEN_SECRET, PROJECT_ID_VARIABLE, RECEIPT_DIRECTORY } from "./production-deploy.mjs";
+import { DEPLOY_TOKEN_SECRET, PROJECT_ID_VARIABLE, RECEIPT_DIRECTORY, ROLLBACK_FLOOR_VARIABLE } from "./production-deploy.mjs";
 
 // A12-01: locks the shape of the Production deploy and rollback workflows.
 const read = (name) => fs.readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
@@ -64,7 +64,7 @@ test("every job holding a Production secret is in the `production` environment, 
   // The database secret and the Vercel token never share a job.
   for (const job of [deploy, rollback]) {
     assert.deepEqual(secretNames(job), [DEPLOY_TOKEN_SECRET]);
-    assert.deepEqual(variableNames(job), [PROJECT_ID_VARIABLE]);
+    assert.deepEqual(variableNames(job), [PROJECT_ID_VARIABLE, ROLLBACK_FLOOR_VARIABLE]);
   }
   for (const source of [deploySource, rollbackSource]) {
     assert.doesNotMatch(source, /pull_request|schedule:|workflow_call|workflow_run|secrets:\s*inherit|toJSON\((?:secrets|vars)\)|continue-on-error|deployment:\s*false/iu);
@@ -106,14 +106,23 @@ test("secrets and inputs reach steps only as env, after the guard tests, and nev
   assert.deepEqual(preflight.steps.find((step) => step.id === "preflight").env, { GITHUB_TOKEN: "${{ github.token }}", SOURCE_SHA: "${{ inputs.sha }}" });
 });
 
-test("the migration check reads status of the exact commit and stops unless it is up to date", () => {
-  assert.equal(migrationCheck.steps[0].with.ref, TARGET_SHA);
-  assert.equal(runs(migrationCheck).length, 4);
+test("the migration check runs master's guards against the exact commit's migrations and stops unless it is up to date", () => {
+  const [tooling, target] = migrationCheck.steps;
+  assert.equal(tooling.with.ref, undefined, "scripts, Prisma CLI and guards come from the dispatched protected master");
+  assert.deepEqual(target.with, { ref: TARGET_SHA, path: ".release-target", "sparse-checkout": "prisma", "persist-credentials": false });
+  assert.equal(runs(migrationCheck).length, 5);
   assert.deepEqual(runs(migrationCheck).slice(0, 3), [
     "npm ci --ignore-scripts",
     "node node_modules/@prisma/engines/scripts/postinstall.js",
     "node --test scripts/staging-migrate.test.mjs scripts/production-migrate.test.mjs",
   ]);
+  const swap = migrationCheck.steps.at(-2);
+  assert.equal(secretNames(swap).length, 0);
+  assert.match(swap.run, /^set -euo pipefail\n/u);
+  assert.match(swap.run, /cp -R \.release-target\/prisma\/migrations prisma\/migrations\n/u);
+  assert.match(swap.run, /cp \.release-target\/prisma\/schema\.prisma prisma\/schema\.prisma\n/u);
+  assert.match(swap.run, /rm -rf \.release-target\n/u, "nothing else of the target commit stays in the workspace");
+  assert.doesNotMatch(swap.run, /scripts|node_modules|package|prisma\.config/u, "only migrations and schema move");
   const check = migrationCheck.steps.at(-1);
   assert.deepEqual(check.env, { PRODUCTION_DATABASE_URL: "${{ secrets.PRODUCTION_DATABASE_URL }}" });
   assert.match(check.run, /^set -euo pipefail\n/u);
@@ -138,6 +147,7 @@ test("create-ref, deploy and rollback run the protected master release script wi
     ALIAS_MODE: "${{ inputs.alias_mode }}",
     [DEPLOY_TOKEN_SECRET]: `\${{ secrets.${DEPLOY_TOKEN_SECRET} }}`,
     [PROJECT_ID_VARIABLE]: `\${{ vars.${PROJECT_ID_VARIABLE} }}`,
+    [ROLLBACK_FLOOR_VARIABLE]: `\${{ vars.${ROLLBACK_FLOOR_VARIABLE} }}`,
   });
   const rollbackStep = rollback.steps.find((step) => step.run === "node scripts/production-deploy.mjs rollback");
   assert.deepEqual(rollbackStep.env, {
@@ -145,10 +155,18 @@ test("create-ref, deploy and rollback run the protected master release script wi
     ROLLBACK_TARGET: "${{ inputs.target }}",
     [DEPLOY_TOKEN_SECRET]: `\${{ secrets.${DEPLOY_TOKEN_SECRET} }}`,
     [PROJECT_ID_VARIABLE]: `\${{ vars.${PROJECT_ID_VARIABLE} }}`,
+    [ROLLBACK_FLOOR_VARIABLE]: `\${{ vars.${ROLLBACK_FLOOR_VARIABLE} }}`,
   });
   for (const [job, step] of [[deploy, deployStep], [rollback, rollbackStep]]) {
     assert.ok(step["timeout-minutes"] > 0 && step["timeout-minutes"] + 5 <= job["timeout-minutes"], "the receipt upload still runs after a step timeout");
   }
+});
+
+test("production-deploy/* branches never trigger a Vercel Git deployment on their own", () => {
+  const config = JSON.parse(fs.readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
+  assert.equal(config.git?.deploymentEnabled?.["production-deploy/**"], false);
+  assert.equal(config.git?.deploymentEnabled?.master, false);
+  assert.equal(config.git?.deploymentEnabled?.["staging-deploy/**"], undefined, "staging deploy refs are unchanged");
 });
 
 test("actions are pinned, checkout keeps no credentials and receipts are uploaded always()", () => {
@@ -156,7 +174,7 @@ test("actions are pinned, checkout keeps no credentials and receipts are uploade
     for (const step of job.steps.filter((candidate) => candidate.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/u, `${id}: ${step.name}`);
     for (const step of job.steps.filter((candidate) => /actions\/checkout@/u.test(candidate.uses ?? ""))) {
       assert.equal(step.with["persist-credentials"], false, id);
-      if (id !== "migration-check") assert.equal(step.with.ref, undefined, `${id} runs the protected master scripts that were dispatched`);
+      if (step.with.path !== ".release-target") assert.equal(step.with.ref, undefined, `${id} runs the protected master scripts that were dispatched`);
     }
   }
   for (const job of [deploy, rollback]) {

@@ -177,7 +177,8 @@
 
 1. 確認 S7 的部署沒有任何公開入口、所有舊部署仍無法公開連線。
 2. owner 在 Vercel Production 環境設定新的 `CSRF_SECRET`（Claude 不輸入、不產生、不經手）；`JOB_SECRET` 若曾是退回用的根金鑰，一併由 owner 更換；`CRON_SECRET` 與前兩者都不同。
-3. 重新部署 Production（再跑一次 `Production deploy`，`alias_mode=skip`，同一個或更新的 master commit），讓新值生效。記下新的部署 ID，S11 要用。
+3. 重新部署 Production（再跑一次 `Production deploy`，`alias_mode=skip`，同一個或更新的 master commit），讓新值生效。記下新的部署 ID 與 Summary「新部署」那一行的**建立時間**，S11 要用。
+3a. 這個部署驗收（S10）通過後，owner 在 GitHub `production` environment 設定 variable `PRODUCTION_ROLLBACK_NOT_BEFORE`＝上一步的建立時間（照抄 `…Z`）。從此 S7 的部署與所有更早的部署（帶的是舊根金鑰）都不能再被回滾或自動切回；沒設定時回滾與 `switch` 部署一律停止（`docs/runbooks/production-deploy-rollback.md` 第 1、2 節）。也可以在 Vercel 刪除 S7 的部署，作為雙重保險。
 4. 在密碼管理器記錄「此日之後的備份對應新根金鑰」，舊備份對應舊根金鑰；金鑰與備份分開保管。
 5. 既有衍生用途（`DERIVED_KEY_ROTATIONS` 內各個 `…:r2:…` 名稱，含 `csrf-hmac:r2:…`、`merchant-registration-invite:r2:…`、`merchant-email-verification:r2:…`）都由 Production 自己的新根金鑰衍生，因此自動與 staging 獨立；不需要改程式。舊用途的「舊鑰後備驗證」只服務過去簽發的 token，Production 從未服務過新 build，沒有這類 token。
 - **驗收證據**：新部署的 `/api/admin/preflight`（Bearer，不貼值）回 `ok`，`CSRF_SECRET` 項為 pass；owner 回報「Production 的 `CSRF_SECRET` 與 staging 不同且已記錄備份對應」。
@@ -224,9 +225,14 @@
   3. O-26 Turnstile 正式金鑰已設定並實測；`REGISTRATION_MODE` 仍未設定。
   4. 邀請制：第一個邀請發出前確認跑的是含 #485 的版本（OWNER-ACTIONS O-25）。
   5. GO-NO-GO 的簽收表由 owner 簽 Go。
-- **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`，以及 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`）指向 S7／S8 的 Production 部署。這一步（第一次公開）由 owner 在 Vercel 手動做，workflow 不做：`Production deploy` 的 `switch` 與 `Production rollback` 都要求正式網址已經存在。
+- **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`，以及 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`）指向 **S8 的 Production 部署**。這一步（第一次公開）由 owner 在 Vercel 手動做，workflow 不做：`Production deploy` 的 `switch` 與 `Production rollback` 都要求正式網址已經存在。
+- **注意**：S7、S8 都是「不自動指派網域」建立的部署，在 Promote 之前不會成為專案的「目前 Production 部署」（Current）；Current 很可能**仍是 07-24 的舊部署**。如果從專案的 Domains 頁面新增網域、讓 Vercel 自動指派，網域會掛到 Current，也就是 07-24 的舊 build，直接違反第 0 節不變條件 1。所以照下面的順序：
+  1. 在 Vercel → `celebrate-deal` → Deployments 找到 **S8 的部署**（ID 對照 S8 的 Summary），按 **Promote to Production**；或在**該部署**的 Domains 頁面直接指派正式網域。不要從專案 Domains 頁面新增後讓 Vercel 自動指派。
+  2. **DNS 生效（Cloudflare）之前**，先確認正式網址指向的部署 ID 等於 S8 的部署 ID，而不是 `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`：在 Vercel 該網域的頁面看它指向哪個部署，或由主對話以唯讀方式查 `/v4/aliases/<正式網址>` 的 `deploymentId`。不相符就停止，先把網域移除。
+  3. Promote 也會把專案其他正式網域（例如 `celebrate-deal.vercel.app`）指向 S8；之後 workflow 只移動正式網址，那些網域不會跟著移動。建議同時把 `celebrate-deal.vercel.app` 從專案網域移除或改成轉址到正式網址（runbook 第 8 節）。
+  4. 第一次例行 `switch` 之前，確認 Cloudflare 不會挑戰 `/api/health`、`/login` 的檢查請求（runbook 第 8 節「Cloudflare」）。
 - **公開之後**：例行部署用 `Production deploy`（`alias_mode=switch`，會先記下切換前的部署、檢查失敗自動切回）；程式回滾用 `Production rollback`（見 `docs/runbooks/production-deploy-rollback.md`）。
-- **驗收證據**：外部以 HTTPS 開啟首頁、`/login`、`/register`；憑證有效；`x-vercel-id` 區域符合 S4 的決定；Turnstile 元件出現；GO-NO-GO §0 的 Production 列由主對話更新。
+- **驗收證據**：正式網址指向的部署 ID＝S8 的部署 ID（上面第 2 步的截圖或查詢結果，**不是** `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`）；`PRODUCTION_ROLLBACK_NOT_BEFORE` 已設定（S8 第 3a 步）；外部以 HTTPS 開啟首頁、`/login`、`/register`；憑證有效；`x-vercel-id` 區域符合 S4 的決定；Turnstile 元件出現；GO-NO-GO §0 的 Production 列由主對話更新。
 - **回滾**：移除該網域在 Vercel 的指派（網域回到 404），不涉及資料。**回滾只能退到「沒有公開入口」，不能退到舊 build。** 公開後若有兩個以上含 #485 的部署，也可以用 `Production rollback` 切到較早的那一個。
 - 公開後第一週：每日看排程與 Sentry、`needs_manual_reconciliation` 筆數（`payuni-payment-callback-runbook.md` §3）。
 
@@ -240,7 +246,7 @@
 | S6 | migration 失敗 | `production-database-runbook.md` §5.2；不做反向 migration |
 | S6 後 | 資料被破壞 | 從 migration 前備份還原到**新** Supabase 專案，再換連線字串（需 owner 授權） |
 | S7 | 部署有誤（`Production deploy`，`alias_mode=skip`） | 刪除或不理會該部署；沒有 alias，無需 DNS 變更 |
-| S8 | 根金鑰設錯 | 尚無資料寫入時重設；有資料後只能 forward fix |
+| S8 | 根金鑰設錯 | 尚無資料寫入時重設；有資料後只能 forward fix。重設後重新部署，並把 `PRODUCTION_ROLLBACK_NOT_BEFORE` 改成新部署的建立時間 |
 | S10 | smoke 失敗 | 不進 S11 |
 | S11 | 公開後出事 | 移除網域指派，回到無公開入口；事故走 `payment-refund-support-incident-sop.md` |
 | S11 後 | 例行部署後新版有問題 | `Production rollback`，`target` 填部署 Summary 記下的切換前部署 ID（或 `previous`）；只換程式，資料庫不動（`docs/runbooks/production-deploy-rollback.md` 第 4、5 節） |

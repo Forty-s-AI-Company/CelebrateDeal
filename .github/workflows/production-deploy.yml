@@ -7,19 +7,25 @@ name: Production deploy
 #   preflight        No environment, no secret. The requested commit is on protected
 #                    master and contains #485 (scripts/production-deploy.mjs preflight).
 #   migration-check  `production` environment (owner approval #1), PRODUCTION_DATABASE_URL.
-#                    Checks out that commit and runs its `scripts/production-migrate.mjs
-#                    status` (read-only): the output must be "Database schema is up to
-#                    date!", i.e. every migration of the commit is already applied to the
-#                    Production database. Anything else stops here: run Production migrate
-#                    (backup first) and dispatch again.
+#                    Runs protected master's `scripts/production-migrate.mjs status`
+#                    (read-only; the guards that hold the DB secret are always master's)
+#                    against the requested commit's prisma/migrations and schema: the
+#                    output must be "Database schema is up to date!", i.e. every
+#                    migration of that commit is already applied to the Production
+#                    database. Anything else stops here: run Production migrate (backup
+#                    first) and dispatch again.
 #   create-ref       refs/heads/production-deploy/<sha8> at that commit (contents: write).
 #   deploy           `production` environment (owner approval #2), VERCEL_PRODUCTION_DEPLOY_TOKEN
-#                    and VERCEL_PRODUCTION_PROJECT_ID. Production deployment with
+#                    and VERCEL_PRODUCTION_PROJECT_ID (+ PRODUCTION_ROLLBACK_NOT_BEFORE for
+#                    switch: the oldest deployment the alias may ever move back to,
+#                    cutover S8). Production deployment with
 #                    autoAssignCustomDomains=false, READY, no alias assigned by Vercel.
-#                    alias_mode=switch: the deployment the fixed alias serves now goes into
-#                    the summary and the receipt first, then the alias moves, /api/health and
-#                    /login are smoked through it, and a failed smoke moves it back.
-#                    alias_mode=skip (default): nothing public changes (cutover S7).
+#                    alias_mode=switch: the deployment the fixed alias serves now must be one
+#                    it may move back to (not 07-24, has #485, not before the floor) and
+#                    goes into the summary and the receipt first, then the alias moves,
+#                    /api/health and /login are smoked through it, and a failed smoke moves
+#                    it back. alias_mode=skip (default): only records what the alias
+#                    serves; nothing public changes (cutover S7/S8).
 #
 # Manual only, protected master only. The required reviewers of the `production`
 # environment are configured by the owner in GitHub; this file cannot skip them.
@@ -90,10 +96,17 @@ jobs:
       contents: read
     environment: production
     steps:
-      - name: Checkout the exact commit being deployed
+      - name: Checkout protected master migrate tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the migrations of the commit being deployed
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.sha }}
+          path: .release-target
+          sparse-checkout: prisma
           persist-credentials: false
 
       - name: Setup Node
@@ -110,6 +123,19 @@ jobs:
 
       - name: Verify migrate guard contract
         run: node --test scripts/staging-migrate.test.mjs scripts/production-migrate.test.mjs
+
+      # Only data files move: the scripts, Prisma CLI and guards stay protected master's.
+      - name: Compare against the deployed commit's migrations and schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .release-target/prisma/migrations
+          test -f .release-target/prisma/schema.prisma
+          rm -rf prisma/migrations
+          cp -R .release-target/prisma/migrations prisma/migrations
+          cp .release-target/prisma/schema.prisma prisma/schema.prisma
+          rm -rf .release-target
+          echo "PRODUCTION_DEPLOY_MIGRATIONS_FROM_TARGET"
 
       # Read-only. Prints only fixed codes and allowlisted Prisma summary lines.
       - name: Every migration of this commit must already be applied to Production
@@ -186,6 +212,7 @@ jobs:
           ALIAS_MODE: ${{ inputs.alias_mode }}
           VERCEL_PRODUCTION_DEPLOY_TOKEN: ${{ secrets.VERCEL_PRODUCTION_DEPLOY_TOKEN }}
           VERCEL_PRODUCTION_PROJECT_ID: ${{ vars.VERCEL_PRODUCTION_PROJECT_ID }}
+          PRODUCTION_ROLLBACK_NOT_BEFORE: ${{ vars.PRODUCTION_ROLLBACK_NOT_BEFORE }}
         run: node scripts/production-deploy.mjs deploy
 
       - name: Upload sanitized deploy receipt

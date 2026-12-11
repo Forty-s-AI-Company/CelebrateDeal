@@ -15,14 +15,23 @@
 //               Waits for READY, proves the deployment got no alias on its own,
 //               then (ALIAS_MODE=switch) records the deployment the fixed
 //               Production alias serves now (summary and receipt, before anything
-//               moves), moves the alias, smokes it, and moves the alias back to
-//               that previous deployment when the smoke fails.
-//               ALIAS_MODE=skip stops after READY (cutover S7: nothing public).
+//               moves; it must itself be a releasable deployment at or after the
+//               rollback floor, or nothing is built), moves the alias, smokes it,
+//               and moves the alias back to that previous deployment when the
+//               smoke fails. ALIAS_MODE=skip records what the alias serves (when
+//               it exists) and stops after READY (cutover S7: nothing public).
 //   rollback    Points the fixed alias at ROLLBACK_TARGET (a deployment id, or
 //               `previous`: the newest eligible Production deployment created
 //               before the one the alias serves now) and smokes it. Re-running with
 //               the same deployment id is safe: an alias already there is only
 //               smoked. App only; the database never moves back.
+//
+// Rollback floor (PRODUCTION_ROLLBACK_NOT_BEFORE, owner-set `production`
+// environment variable, UTC ISO 8601): deployments created before it carry
+// Production values that are no longer trusted (the keys before cutover S8, a
+// database before a restore) and are never served again: not as a rollback
+// target, not as `previous`, not as the deployment a failed switch moves back
+// to. Rollback and switch refuse to run while it is unset.
 //
 // Never staging, never a Preview: every request is built from fixed constants and
 // the Production project id the owner set (VERCEL_PRODUCTION_PROJECT_ID), which
@@ -40,7 +49,9 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { readBoundedAttestationBody, verifyShaOnProtectedMaster } from "./secure-staging-runner.mjs";
+// secure-staging-runner.mjs is imported, never edited: its git blob is pinned by
+// APPROVED_BACKUP_BLOBS (scripts/staging-backup-recovery-source.mjs).
+import { verifyShaOnProtectedMaster } from "./secure-staging-runner.mjs";
 import {
   GITHUB_REPOSITORY,
   GITHUB_REPOSITORY_ID,
@@ -66,6 +77,8 @@ export const FORBIDDEN_DEPLOYMENT_IDS = Object.freeze(["dpl_no9wQ7yn22bPjia7PKTh
 export const DEPLOY_REF_PREFIX = "production-deploy/";
 export const DEPLOY_TOKEN_SECRET = "VERCEL_PRODUCTION_DEPLOY_TOKEN";
 export const PROJECT_ID_VARIABLE = "VERCEL_PRODUCTION_PROJECT_ID";
+/** Owner-set UTC time: deployments created before it are never served again (see the header). */
+export const ROLLBACK_FLOOR_VARIABLE = "PRODUCTION_ROLLBACK_NOT_BEFORE";
 export const VERCEL_CREATE_DEPLOYMENT_URL = `${VERCEL_API_ORIGIN}/v13/deployments?slug=${VERCEL_SCOPE}`;
 export const RECEIPT_DIRECTORY = "production-release";
 export const DEPLOY_RECEIPT_NAME = "production-deploy-receipt.json";
@@ -85,6 +98,9 @@ const PROJECT_ID = /^prj_[A-Za-z0-9]{1,64}$/u;
 const PRODUCTION_DEPLOYMENT_HOST = /^celebrate-deal-(?!staging-)[a-z0-9](?:[a-z0-9-]{0,200}[a-z0-9])?\.vercel\.app$/u;
 const FIXED_CODE = /^[A-Z][A-Z0-9_]{2,80}$/u;
 const FORBIDDEN_ARGS = /^--(?:prod|production|target|preview)(?:=.*)?$/u;
+const FLOOR_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
+/** Sent with every smoke request so a Cloudflare rule or log can tell the probe apart. */
+export const SMOKE_USER_AGENT = "celebratedeal-production-smoke/1";
 const COMMANDS = new Set(["preflight", "create-ref", "deploy", "rollback"]);
 const REQUEST_KEYS = ["autoAssignCustomDomains", "gitSource", "name", "project", "target"];
 const GIT_SOURCE_KEYS = ["ref", "repoId", "sha", "type"];
@@ -96,6 +112,7 @@ const VERCEL_READ_TIMEOUT_MS = 2 * 60_000;
 const SMOKE_POLL_MS = 10_000;
 const SMOKE_TIMEOUT_MS = 3 * 60_000;
 const SMOKE_PAGE = "/login";
+const HEALTH_MAX_BYTES = 4096;
 
 export class ProductionReleaseError extends Error {
   constructor(code, detail = "") {
@@ -142,6 +159,16 @@ export function parseProjectId(value) {
   if (!PROJECT_ID.test(value)) fail("PRODUCTION_PROJECT_ID_INVALID");
   return value;
 }
+
+/** The rollback floor in epoch ms: a past UTC ISO 8601 time; missing blocks, anything else is invalid. */
+export function parseRollbackFloor(value, now) {
+  if (typeof value !== "string" || value.length === 0) fail("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING");
+  const ms = FLOOR_FORMAT.test(value) ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(ms) || ms > now) fail("PRODUCTION_ROLLBACK_FLOOR_INVALID");
+  return ms;
+}
+
+const isoOrNull = (ms) => (Number.isFinite(ms) && ms !== null ? new Date(ms).toISOString() : null);
 
 /** Refuses anything but a domain-less Production deployment of the Production project from a production-deploy/* ref. */
 export function assertProductionOnlyDeploymentRequest({ url, body } = {}, projectId) {
@@ -336,9 +363,10 @@ async function describeCurrent(token, id, deps) {
 /**
  * A deployment the alias may serve: READY Production deployment of this project,
  * built by this workflow (production-deploy/<sha8>) from a commit on protected
- * master that contains #485, and never the forbidden 07-24 build.
+ * master that contains #485, created at or after the rollback floor, and never
+ * the forbidden 07-24 build.
  */
-export async function eligibleDeployment(token, id, projectId, githubToken, deps) {
+export async function eligibleDeployment(token, id, projectId, githubToken, deps, floor) {
   if (FORBIDDEN_DEPLOYMENT_IDS.includes(id)) fail("PRODUCTION_DEPLOY_GUARD_FORBIDDEN_BUILD");
   const deployment = await readDeployment(token, id, deps);
   let checked;
@@ -348,6 +376,7 @@ export async function eligibleDeployment(token, id, projectId, githubToken, deps
     fail("PRODUCTION_TARGET_NOT_ELIGIBLE", fixedCode(error));
   }
   if (checked.id !== id) fail("PRODUCTION_TARGET_NOT_ELIGIBLE", "PRODUCTION_DEPLOY_RESPONSE_INVALID");
+  if (!Number.isFinite(floor) || checked.createdAt === null || checked.createdAt < floor) fail("PRODUCTION_TARGET_BEFORE_FLOOR");
   if (deployment.readyState !== "READY") fail("PRODUCTION_TARGET_NOT_READY");
   await assertReleasableCommit(checked.sha, githubToken, deps.fetchImpl);
   return checked;
@@ -394,7 +423,6 @@ async function waitForReady(token, sha, projectId, created, deps) {
   }
 }
 
-/** A domain-less deployment has no alias at all; anything else means Vercel assigned domains on its own. */
 /**
  * Vercel's own generated URLs for one deployment (`celebrate-deal-<hash>-<scope>`
  * and the branch URL `celebrate-deal-<branch words>-<scope>`) sit behind
@@ -425,11 +453,61 @@ async function assertNoAutoAssignedAlias(token, id, deps) {
 async function fetchAlias(pathname, accept, fetchImpl) {
   try {
     return await fetchImpl(`https://${PRODUCTION_ALIAS_HOST}${pathname}`, {
-      method: "GET", headers: { Accept: accept }, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
+      method: "GET", headers: { Accept: accept, "User-Agent": SMOKE_USER_AGENT }, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
     });
   } catch {
     return fail("PRODUCTION_SMOKE_UNREACHABLE");
   }
+}
+
+/**
+ * Cloudflare (orange-cloud proxy, O-7) answered instead of the app: a challenge
+ * or a block for the runner. Says nothing about the deployment, so it gets its
+ * own code (runbook: Cloudflare in front of the smoke).
+ */
+export function isEdgeChallenge(response) {
+  const headers = response?.headers;
+  if (!headers?.get || ![403, 429, 503].includes(response.status)) return false;
+  if (headers.get("cf-mitigated")) return true;
+  const type = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  return headers.get("server")?.toLowerCase() === "cloudflare" && type === "text/html";
+}
+
+/** /api/health body: JSON object, content type, declared and actual size bounded (same limits as the staging runner). */
+export async function readBoundedHealthBody(response) {
+  const invalid = () => fail("PRODUCTION_SMOKE_HEALTH_INVALID");
+  const type = response.headers?.get?.("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  const declared = response.headers?.get?.("content-length");
+  const reader = response.body?.getReader?.();
+  if (type !== "application/json" || !reader
+    || (declared !== null && declared !== undefined && (!/^\d{1,10}$/u.test(declared) || Number(declared) > HEALTH_MAX_BYTES))) {
+    await (reader ? reader.cancel() : response.body?.cancel?.())?.catch?.(() => undefined);
+    invalid();
+  }
+  const chunks = [];
+  let received = 0;
+  try {
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      received += part.value.byteLength;
+      if (received > HEALTH_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        invalid();
+      }
+      chunks.push(Buffer.from(part.value));
+    }
+  } catch {
+    invalid();
+  }
+  let body;
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { invalid(); }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) invalid();
+  return body;
+}
+
+async function refuseEdgeChallenge(response) {
+  if (!isEdgeChallenge(response)) return;
+  await response.body?.cancel?.().catch(() => undefined);
+  fail("PRODUCTION_SMOKE_EDGE_CHALLENGED", `status=${response.status}`);
 }
 
 /**
@@ -440,6 +518,7 @@ async function fetchAlias(pathname, accept, fetchImpl) {
  */
 async function healthOnce(expected, fetchImpl) {
   const response = await fetchAlias("/api/health", "application/json", fetchImpl);
+  await refuseEdgeChallenge(response);
   if (response.redirected === true || response.headers?.has?.("location") || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel?.().catch(() => undefined);
     fail("PRODUCTION_SMOKE_HEALTH_REDIRECTED");
@@ -449,7 +528,7 @@ async function healthOnce(expected, fetchImpl) {
     fail("PRODUCTION_SMOKE_HEALTH_FAILED", `status=${response.status}`);
   }
   let body;
-  try { body = await readBoundedAttestationBody(response); } catch { fail("PRODUCTION_SMOKE_HEALTH_INVALID"); }
+  try { body = await readBoundedHealthBody(response); } catch { fail("PRODUCTION_SMOKE_HEALTH_INVALID"); }
   if (body.ok !== true || body.database !== "ok") fail("PRODUCTION_SMOKE_HEALTH_DATABASE");
   const identity = body.deployment ?? {};
   const reported = [["commitSha", expected.sha], ["deploymentId", expected.id], ["vercelUrl", expected.host]]
@@ -462,6 +541,7 @@ async function healthOnce(expected, fetchImpl) {
 
 async function loginPage(fetchImpl) {
   const response = await fetchAlias(SMOKE_PAGE, "text/html", fetchImpl);
+  await refuseEdgeChallenge(response);
   const type = response.headers?.get?.("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   await response.body?.cancel?.().catch(() => undefined);
   if (response.status !== 200 || type !== "text/html") fail("PRODUCTION_SMOKE_PAGE_FAILED", `status=${response.status}`);
@@ -495,20 +575,63 @@ function parseAliasMode(value) {
   return value;
 }
 
-/** In switch mode: the alias must exist and the new commit must not be older than what it serves. */
-async function previousForDeploy(tokens, sha, projectId, deps) {
+/** Never moved back to: the 07-24 build, a deployment before the floor or of unknown age. */
+export const revertForbidden = (deployment, floor) => FORBIDDEN_DEPLOYMENT_IDS.includes(deployment.id)
+  || !Number.isFinite(floor) || deployment.createdAt === null || deployment.createdAt < floor;
+
+/**
+ * The deployment the alias serves must be one a failed switch may move back to.
+ * When it is not (the 07-24 build, no #485, older than the floor), that is an
+ * incident for the owner, not something a deploy run should build on.
+ */
+async function assertAliasServesReleasable(current, floor, githubToken, fetchImpl) {
+  if (FORBIDDEN_DEPLOYMENT_IDS.includes(current.id)) fail("PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD", "reason=FORBIDDEN_ID");
+  if (revertForbidden(current, floor)) fail("PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD", "reason=BEFORE_FLOOR");
+  try {
+    await assertReleasableCommit(current.sha, githubToken, fetchImpl);
+  } catch (error) {
+    fail("PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD", `reason=${fixedCode(error)}`);
+  }
+}
+
+/**
+ * In switch mode: the alias must exist, serve a deployment a failed switch may
+ * move back to, and the new commit must not be older than what it serves.
+ */
+async function previousForDeploy(tokens, sha, projectId, floor, deps) {
   const currentId = await readAliasCurrent(tokens.vercel, projectId, deps);
   if (currentId === null) fail("PRODUCTION_ALIAS_NOT_PUBLISHED");
   const current = await describeCurrent(tokens.vercel, currentId, deps);
   if (current.sha === null) fail("PRODUCTION_ALIAS_CURRENT_UNKNOWN");
+  await assertAliasServesReleasable(current, floor, tokens.github, deps.fetchImpl);
   const direction = await commitDirection(current.sha, sha, tokens.github, deps.fetchImpl);
   if (direction === "behind") fail("PRODUCTION_DEPLOY_OLDER_THAN_ALIAS");
   if (direction !== "forward") fail("PRODUCTION_ALIAS_NOT_ANCESTOR");
   return current;
 }
 
+/** In skip mode: only records what the alias serves (null before cutover S11); nothing is checked or moved. */
+async function aliasBeforeSkip(tokens, projectId, deps) {
+  const currentId = await readAliasCurrent(tokens.vercel, projectId, deps);
+  return currentId === null ? null : describeCurrent(tokens.vercel, currentId, deps);
+}
+
+/** Where the fixed alias points now, as a receipt label; UNKNOWN when it cannot be read. */
+async function observeAlias(tokens, projectId, deps, { newId, previousId }) {
+  try {
+    const now = await readAliasCurrent(tokens.vercel, projectId, deps);
+    if (now === null) return "NOT_PUBLISHED";
+    if (now === newId) return "NEW_DEPLOYMENT";
+    return now === previousId ? "UNCHANGED" : "OTHER_DEPLOYMENT";
+  } catch {
+    return "UNKNOWN";
+  }
+}
+
 /** After a failed switch: put the alias back on the deployment it served before, and say whether that worked. */
-async function revertAlias(tokens, previous, projectId, deps) {
+async function revertAlias(tokens, previous, projectId, deps, floor) {
+  // Defence in depth: previousForDeploy already refused these before anything was built.
+  if (revertForbidden(previous, floor)) return "REVERT_REFUSED";
   try {
     const now = await readAliasCurrent(tokens.vercel, projectId, deps);
     if (now === previous.id) return "ALIAS_NOT_MOVED";
@@ -531,6 +654,48 @@ async function revertAlias(tokens, previous, projectId, deps) {
  * receipt and summary at once, so the previous deployment id is on disk before
  * the alias moves. Returns the receipt fields of a finished run.
  */
+/** The deployment the alias served before this run, written to disk before anything is built. */
+async function recordPrevious(tokens, sha, projectId, aliasMode, floor, deps, report) {
+  // Read before building: a switch that cannot happen should not cost a Production build.
+  const previous = aliasMode === "switch"
+    ? await previousForDeploy(tokens, sha, projectId, floor, deps)
+    : await aliasBeforeSkip(tokens, projectId, deps);
+  if (previous === null) report.record({ aliasPublished: false });
+  else report.record({ previous: { deploymentId: previous.id, sha: previous.sha, host: previous.host, checked: aliasMode === "switch" } });
+  return previous;
+}
+
+/** Vercel gave the new deployment a public domain itself: record where the fixed alias ended up, then fail. */
+async function assertNoPublicDomain(tokens, ready, previous, projectId, deps, report) {
+  try {
+    await assertNoAutoAssignedAlias(tokens.vercel, ready.id, deps);
+  } catch (error) {
+    if (error?.code === "PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED") {
+      const finalAlias = await observeAlias(tokens, projectId, deps, { newId: ready.id, previousId: previous?.id ?? null });
+      report.record({ autoAssignedDomains: Number(String(error.detail).replace("aliases=", "")) || null, finalAlias });
+    }
+    throw error;
+  }
+}
+
+async function switchAlias(tokens, ready, previous, projectId, floor, deps, report) {
+  // Nothing else may have moved the alias while the build ran.
+  if (await readAliasCurrent(tokens.vercel, projectId, deps) !== previous.id) fail("PRODUCTION_ALIAS_CHANGED_DURING_DEPLOY");
+  const mark = deps.now();
+  try {
+    const identity = await moveAndSmoke(tokens.vercel, ready, projectId, deps);
+    report.record({ smoke: { identity }, timings: { switchAndSmoke: seconds(deps.now() - mark) } });
+    return { result: "DEPLOYED_ALIAS_SWITCHED", finalAlias: "NEW_DEPLOYMENT" };
+  } catch (error) {
+    const reverted = await revertAlias(tokens, previous, projectId, deps, floor);
+    const finalAlias = reverted === "REVERT_FAILED" || reverted === "REVERT_REFUSED"
+      ? await observeAlias(tokens, projectId, deps, { newId: ready.id, previousId: previous.id })
+      : "PREVIOUS_DEPLOYMENT";
+    report.record({ finalAlias, revert: reverted });
+    return fail(fixedCode(error), [error?.detail, `revert=${reverted}`].filter(Boolean).join(" "));
+  }
+}
+
 export async function runDeploy(env, deps = {}, report = { record: () => {} }) {
   const d = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...deps };
   const sha = String(env.SOURCE_SHA ?? "");
@@ -540,35 +705,23 @@ export async function runDeploy(env, deps = {}, report = { record: () => {} }) {
     vercel: requireValue(env[DEPLOY_TOKEN_SECRET], "BLOCKED_PRODUCTION_DEPLOY_TOKEN_MISSING"),
     github: requireValue(env.GITHUB_TOKEN, "PRODUCTION_GITHUB_TOKEN_MISSING"),
   };
+  // Only a switch can move the alias back to an older deployment; skip (cutover S7/S8) runs before the floor exists.
+  const floor = aliasMode === "switch" ? parseRollbackFloor(env[ROLLBACK_FLOOR_VARIABLE], d.now()) : null;
   report.record({ sha, ref, aliasMode });
   const projectId = await resolveProductionProject(tokens.vercel, env, d);
   if (await readDeployRef(tokens.github, ref, d.fetchImpl) !== sha) fail("PRODUCTION_DEPLOY_REF_MISSING");
   await assertReleasableCommit(sha, tokens.github, d.fetchImpl);
+  const previous = await recordPrevious(tokens, sha, projectId, aliasMode, floor, d, report);
 
-  // Read before building: a switch that cannot happen should not cost a Production build.
-  const previous = aliasMode === "switch" ? await previousForDeploy(tokens, sha, projectId, d) : null;
-  if (previous) report.record({ previous: { deploymentId: previous.id, sha: previous.sha, host: previous.host } });
-
-  let mark = d.now();
+  const mark = d.now();
   const created = await createDeployment(tokens.vercel, sha, projectId, d.fetchImpl);
   report.record({ deployment: { deploymentId: created.id, host: created.host, readyState: "BUILDING" } });
   const ready = await waitForReady(tokens.vercel, sha, projectId, created, d);
-  await assertNoAutoAssignedAlias(tokens.vercel, ready.id, d);
+  report.record({ deployment: { createdAtUtc: isoOrNull(ready.createdAt) } });
+  await assertNoPublicDomain(tokens, ready, previous, projectId, d, report);
   report.record({ deployment: { deploymentId: ready.id, host: ready.host, readyState: "READY" }, timings: { build: seconds(d.now() - mark) } });
   if (aliasMode === "skip") return { result: "DEPLOYED_ALIAS_SKIPPED", finalAlias: "UNCHANGED" };
-
-  // Nothing else may have moved the alias while the build ran.
-  if (await readAliasCurrent(tokens.vercel, projectId, d) !== previous.id) fail("PRODUCTION_ALIAS_CHANGED_DURING_DEPLOY");
-  mark = d.now();
-  try {
-    const identity = await moveAndSmoke(tokens.vercel, ready, projectId, d);
-    report.record({ smoke: { identity }, timings: { switchAndSmoke: seconds(d.now() - mark) } });
-    return { result: "DEPLOYED_ALIAS_SWITCHED", finalAlias: "NEW_DEPLOYMENT" };
-  } catch (error) {
-    const reverted = await revertAlias(tokens, previous, projectId, d);
-    report.record({ finalAlias: reverted === "REVERT_FAILED" ? "UNKNOWN" : "PREVIOUS_DEPLOYMENT", revert: reverted });
-    return fail(fixedCode(error), [error?.detail, `revert=${reverted}`].filter(Boolean).join(" "));
-  }
+  return switchAlias(tokens, ready, previous, projectId, floor, d, report);
 }
 
 /* ------------------------------------------------------------------ */
@@ -594,20 +747,22 @@ async function listOlderDeployments(token, projectId, before, deps) {
 }
 
 /** `previous`: the newest eligible deployment created before the one the alias serves now. */
-async function resolvePrevious(tokens, current, projectId, deps) {
+async function resolvePrevious(tokens, current, projectId, floor, deps) {
   if (current.createdAt === null) fail("PRODUCTION_ALIAS_CURRENT_UNKNOWN");
-  const candidates = (await listOlderDeployments(tokens.vercel, projectId, current.createdAt, deps))
-    .filter((item) => item.id !== current.id).slice(0, MAX_PREVIOUS_CANDIDATES);
+  const older = (await listOlderDeployments(tokens.vercel, projectId, current.createdAt, deps)).filter((item) => item.id !== current.id);
+  // Newest first: once one is before the floor, so is every later one.
+  const candidates = older.filter((item) => item.created >= floor).slice(0, MAX_PREVIOUS_CANDIDATES);
+  const beforeFloor = older.length - older.filter((item) => item.created >= floor).length;
   let skipped = 0;
   for (const candidate of candidates) {
     try {
-      return { target: await eligibleDeployment(tokens.vercel, candidate.id, projectId, tokens.github, deps), skipped };
+      return { target: await eligibleDeployment(tokens.vercel, candidate.id, projectId, tokens.github, deps, floor), skipped };
     } catch (error) {
-      if (!(error instanceof ProductionReleaseError) || !/^PRODUCTION_(?:TARGET_NOT_|SOURCE_|DEPLOY_GUARD_FORBIDDEN)/u.test(error.code)) throw error;
+      if (!(error instanceof ProductionReleaseError) || !/^PRODUCTION_(?:TARGET_NOT_|TARGET_BEFORE_FLOOR|SOURCE_|DEPLOY_GUARD_FORBIDDEN)/u.test(error.code)) throw error;
       skipped += 1;
     }
   }
-  return fail("PRODUCTION_ROLLBACK_NO_PREVIOUS", `skipped=${skipped}`);
+  return fail("PRODUCTION_ROLLBACK_NO_PREVIOUS", `skipped=${skipped} beforeFloor=${beforeFloor}`);
 }
 
 /**
@@ -623,7 +778,8 @@ export async function runRollback(env, deps = {}, report = { record: () => {} })
     vercel: requireValue(env[DEPLOY_TOKEN_SECRET], "BLOCKED_PRODUCTION_DEPLOY_TOKEN_MISSING"),
     github: requireValue(env.GITHUB_TOKEN, "PRODUCTION_GITHUB_TOKEN_MISSING"),
   };
-  report.record({ requested });
+  const floor = parseRollbackFloor(env[ROLLBACK_FLOOR_VARIABLE], d.now());
+  report.record({ requested, notBeforeUtc: isoOrNull(floor) });
   const projectId = await resolveProductionProject(tokens.vercel, env, d);
   const currentId = await readAliasCurrent(tokens.vercel, projectId, d);
   if (currentId === null) fail("PRODUCTION_ALIAS_NOT_PUBLISHED");
@@ -631,10 +787,10 @@ export async function runRollback(env, deps = {}, report = { record: () => {} })
   report.record({ aliasBefore: { deploymentId: current.id, sha: current.sha, host: current.host } });
 
   const resolved = requested === "previous"
-    ? await resolvePrevious(tokens, current, projectId, d)
-    : { target: await eligibleDeployment(tokens.vercel, requested, projectId, tokens.github, d), skipped: 0 };
+    ? await resolvePrevious(tokens, current, projectId, floor, d)
+    : { target: await eligibleDeployment(tokens.vercel, requested, projectId, tokens.github, d, floor), skipped: 0 };
   const { target } = resolved;
-  report.record({ target: { deploymentId: target.id, host: target.host, sha: target.sha }, skippedCandidates: resolved.skipped });
+  report.record({ target: { deploymentId: target.id, host: target.host, sha: target.sha, createdAtUtc: isoOrNull(target.createdAt) }, skippedCandidates: resolved.skipped });
 
   const mark = d.now();
   const alreadyThere = target.id === current.id;
@@ -670,6 +826,7 @@ const FINAL_ALIAS_TEXT = {
   UNCHANGED: "沒有變更",
   NEW_DEPLOYMENT: "新部署",
   PREVIOUS_DEPLOYMENT: "已自動切回切換前的部署",
+  NOT_PUBLISHED: "固定網址尚未公開（Vercel 找不到它）",
   TARGET: "回滾目標",
   OTHER_DEPLOYMENT: "其他部署（請人工確認）",
   UNKNOWN: "**無法確認**：照 runbook「固定網址狀態不明」處理",
@@ -680,6 +837,18 @@ const IDENTITY_TEXT = {
   NOT_REPORTED: "正式站 `/api/health` 不回報部署身分；以 Vercel 回讀固定網址指向的部署 ID 為準",
 };
 
+function previousText(receipt) {
+  const prev = receipt.previous;
+  if (prev) return `\`${prev.deploymentId}\`（commit \`${prev.sha ?? "—"}\`）${prev.checked ? "" : "（skip 模式只記錄，沒有檢查能不能回滾）"}`;
+  return receipt.aliasPublished === false ? "—（固定網址尚未公開）" : "—（尚未讀到）";
+}
+
+function deploymentText(deployment) {
+  if (!deployment) return "—";
+  const created = deployment.createdAtUtc ? `，建立時間 \`${deployment.createdAtUtc}\`` : "";
+  return `\`${deployment.deploymentId}\` https://${deployment.host}（${deployment.readyState}${created}）`;
+}
+
 export function deploySummary(receipt) {
   const prev = receipt.previous;
   return [
@@ -687,13 +856,14 @@ export function deploySummary(receipt) {
     "",
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
     `- commit：\`${receipt.sha ?? "—"}\`（分支 \`${receipt.ref ?? "—"}\`）；固定網址模式：\`${receipt.aliasMode ?? "—"}\``,
-    `- **切換前固定網址指向（回滾用）**：${prev ? `\`${prev.deploymentId}\`（commit \`${prev.sha ?? "—"}\`）` : "—（skip 模式不讀取，或尚未讀到）"}`,
-    `- 新部署：${receipt.deployment ? `\`${receipt.deployment.deploymentId}\` https://${receipt.deployment.host}（${receipt.deployment.readyState}）` : "—"}`,
+    `- **切換前固定網址指向（回滾用）**：${previousText(receipt)}`,
+    `- 新部署：${deploymentText(receipt.deployment)}`,
+    receipt.autoAssignedDomains ? `- **Vercel 自己把 ${receipt.autoAssignedDomains} 個公開網域掛到新部署**：照 runbook 3.3 \`PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED\` 立刻處理` : null,
     `- smoke：${receipt.smoke ? IDENTITY_TEXT[receipt.smoke.identity] ?? receipt.smoke.identity : "—"}`,
     `- 結束時固定網址 https://${PRODUCTION_ALIAS_HOST} 指向：${FINAL_ALIAS_TEXT[receipt.finalAlias] ?? receipt.finalAlias ?? "—"}${receipt.revert ? `（自動切回：\`${receipt.revert}\`）` : ""}`,
-    prev ? `- 需要回滾時：Actions → Production rollback → \`target=${prev.deploymentId}\`` : "",
+    prev?.checked ? `- 需要回滾時：Actions → Production rollback → \`target=${prev.deploymentId}\`` : null,
     "",
-  ].join("\n");
+  ].filter((line) => line !== null).join("\n");
 }
 
 export function rollbackSummary(receipt) {
@@ -701,7 +871,7 @@ export function rollbackSummary(receipt) {
     "## 正式站程式回滾",
     "",
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
-    `- 要求的目標：\`${receipt.requested ?? "—"}\``,
+    `- 要求的目標：\`${receipt.requested ?? "—"}\`；最早可回滾時間（\`${ROLLBACK_FLOOR_VARIABLE}\`）：\`${receipt.notBeforeUtc ?? "—"}\``,
     `- 回滾前固定網址指向：${receipt.aliasBefore ? `\`${receipt.aliasBefore.deploymentId}\`（commit \`${receipt.aliasBefore.sha ?? "—"}\`）` : "—"}`,
     `- 回滾目標：${receipt.target ? `\`${receipt.target.deploymentId}\`（commit \`${receipt.target.sha}\`）` : "—"}`,
     `- smoke：${receipt.smoke ? IDENTITY_TEXT[receipt.smoke.identity] ?? receipt.smoke.identity : "—"}`,
@@ -725,7 +895,8 @@ export function fileReport(env, name, receipt, summarize) {
   // Written the moment it is known, before the alias moves: a run cancelled mid-switch still shows it.
   const before = (label, value) => {
     console.log(`${label} ${value.deploymentId} ${value.sha ?? "unknown"}`);
-    summary(`> 固定網址切換前指向 \`${value.deploymentId}\`（commit \`${value.sha ?? "unknown"}\`）。需要回滾時用這個部署 ID。\n\n`);
+    const hint = value.checked === false ? "skip 模式只記錄，沒有檢查它能不能回滾。" : "需要回滾時用這個部署 ID。";
+    summary(`> 固定網址切換前指向 \`${value.deploymentId}\`（commit \`${value.sha ?? "unknown"}\`）。${hint}\n\n`);
   };
   return {
     record(patch) {
@@ -796,7 +967,9 @@ async function main() {
   } catch (error) {
     const code = fixedCode(error);
     const detail = typeof error?.detail === "string" && error.detail ? ` (${error.detail.replace(/[^A-Za-z0-9_=. -]/gu, "")})` : "";
-    if (code.startsWith("BLOCKED_")) {
+    if (code === "BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING") {
+      console.log(`::error title=BLOCKED: ${code}::Set ${ROLLBACK_FLOOR_VARIABLE} (variable, UTC ISO 8601, cutover S8) in the "production" environment before any switch or rollback. Nothing was deployed or moved. See docs/runbooks/production-deploy-rollback.md.`);
+    } else if (code.startsWith("BLOCKED_")) {
       console.log(`::error title=BLOCKED: ${code}::Set ${DEPLOY_TOKEN_SECRET} (secret) and ${PROJECT_ID_VARIABLE} (variable) in the "production" environment. Nothing was deployed or moved. See docs/runbooks/production-deploy-rollback.md.`);
     } else {
       console.log(`::error title=Production release failed::${code}${detail}`);

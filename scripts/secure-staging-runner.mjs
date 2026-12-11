@@ -455,8 +455,7 @@ export const ALIAS_ATTESTATION_FAILURES = Object.freeze([
   "ALIAS_ATTESTATION_FAILED",
 ]);
 
-/** Reads a small JSON object from /api/health (content type, declared and actual size are bounded). */
-export async function readBoundedAttestationBody(response) {
+async function readBoundedAttestationBody(response) {
   const contentType = response.headers?.get?.("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   if (contentType !== "application/json") throw new Error("ALIAS_ATTESTATION_RESPONSE_INVALID");
   const declaredLength = response.headers?.get?.("content-length");

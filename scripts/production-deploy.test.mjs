@@ -17,7 +17,11 @@ import {
   countPublicAliases,
   deploySummary,
   fileReport,
+  isEdgeChallenge,
   parseProjectId,
+  parseRollbackFloor,
+  readBoundedHealthBody,
+  revertForbidden,
   productionDeployRef,
   rollbackSummary,
   runCreateRef,
@@ -41,6 +45,10 @@ const OLD_ID = "dpl_OldProductionDeploy1";
 const OLDER_ID = "dpl_OlderProductionDepl1";
 const MANUAL_ID = "dpl_ManualCliDeployment1";
 const FORBIDDEN_ID = "dpl_no9wQ7yn22bPjia7PKThhPoEWM3h";
+const PRE_FIX_ID = "dpl_PreFixButRecentBuild";
+// Rollback floor (cutover S8): OLDER_ID (created 1_000) is exactly on it, FORBIDDEN_ID (500) is before it.
+const FLOOR = "1970-01-01T00:00:01Z";
+const LATER_FLOOR = "1970-01-01T00:00:01.500Z";
 const host = (id) => `celebrate-deal-${id.slice(4, 13).toLowerCase()}-a25814740s-projects.vercel.app`;
 const VERCEL_TOKEN = "vercel-production-test-token";
 const GITHUB_TOKEN = "github-test-token-value";
@@ -59,7 +67,7 @@ function productionDeployment(id, sha, overrides = {}) {
     url: host(id),
     target: "production",
     readyState: "READY",
-    createdAt: { [OLDER_ID]: 1_000, [MANUAL_ID]: 1_500, [OLD_ID]: 2_000, [NEW_ID]: 3_000 }[id] ?? 500,
+    createdAt: { [OLDER_ID]: 1_000, [MANUAL_ID]: 1_500, [OLD_ID]: 2_000, [PRE_FIX_ID]: 2_500, [NEW_ID]: 3_000 }[id] ?? 500,
     meta: { githubCommitSha: sha, githubCommitRef: `production-deploy/${sha.slice(0, 8)}` },
     ...overrides,
   };
@@ -76,6 +84,7 @@ function fakeWorld(options = {}) {
     [OLDER_ID]: productionDeployment(OLDER_ID, OLDER_SHA),
     [MANUAL_ID]: productionDeployment(MANUAL_ID, OLDER_SHA, { meta: { githubCommitSha: OLDER_SHA, githubCommitRef: "master" } }),
     [FORBIDDEN_ID]: productionDeployment(FORBIDDEN_ID, PRE_FIX_SHA),
+    [PRE_FIX_ID]: productionDeployment(PRE_FIX_ID, PRE_FIX_SHA),
     ...options.deployments,
   };
   const compare = (base, head) => {
@@ -112,6 +121,7 @@ function fakeWorld(options = {}) {
     if (deploymentRead && method === "GET") return deployments[deploymentRead[1]] ? json(200, deployments[deploymentRead[1]]) : json(404, {});
     if (url === `https://api.vercel.com/v2/deployments/${NEW_ID}/aliases?${SLUG}` && method === "GET") {
       const generated = [{ alias: "celebrate-deal-git-production-deploy-44444444-a25814740s-projects.vercel.app" }];
+      if (options.autoAssigned && options.autoAssignMovesAlias) state.alias = NEW_ID;
       return json(200, { aliases: options.autoAssigned ? [...generated, { alias: "celebrate-deal.vercel.app" }] : generated });
     }
     const aliasPost = /^https:\/\/api\.vercel\.com\/v2\/deployments\/(dpl_[A-Za-z0-9]+)\/aliases\?/u.exec(url);
@@ -131,6 +141,9 @@ function fakeWorld(options = {}) {
     throw new Error(`unexpected Vercel call ${method} ${url}`);
   };
   const site = (url) => {
+    if (options.edge?.(state.alias)) {
+      return new Response("<!doctype html><title>Just a moment...</title>", { status: 403, headers: { "content-type": "text/html", server: "cloudflare", "cf-mitigated": "challenge" } });
+    }
     if (url === `https://${PRODUCTION_ALIAS_HOST}/api/health`) {
       const healthy = options.healthy ? options.healthy(state.alias) : true;
       const deployment = options.identity ? options.identity(state.alias) : { commitSha: null, deploymentId: null, vercelUrl: null };
@@ -152,6 +165,7 @@ function fakeWorld(options = {}) {
       return vercel(url, method, init);
     }
     assert.equal(init.headers?.Authorization, undefined, "the public alias never gets a token");
+    assert.equal(init.headers?.["User-Agent"], "celebratedeal-production-smoke/1");
     return site(url);
   };
   let clock = 10_000;
@@ -168,12 +182,20 @@ function fakeWorld(options = {}) {
 }
 
 const deployEnv = (overrides = {}) => ({
-  SOURCE_SHA: SHA, ALIAS_MODE: "switch", GITHUB_TOKEN, VERCEL_PRODUCTION_DEPLOY_TOKEN: VERCEL_TOKEN, VERCEL_PRODUCTION_PROJECT_ID: PROJECT_ID, ...overrides,
+  SOURCE_SHA: SHA, ALIAS_MODE: "switch", GITHUB_TOKEN, VERCEL_PRODUCTION_DEPLOY_TOKEN: VERCEL_TOKEN, VERCEL_PRODUCTION_PROJECT_ID: PROJECT_ID,
+  PRODUCTION_ROLLBACK_NOT_BEFORE: FLOOR, ...overrides,
 });
 const rollbackEnv = (target, overrides = {}) => ({
-  ROLLBACK_TARGET: target, GITHUB_TOKEN, VERCEL_PRODUCTION_DEPLOY_TOKEN: VERCEL_TOKEN, VERCEL_PRODUCTION_PROJECT_ID: PROJECT_ID, ...overrides,
+  ROLLBACK_TARGET: target, GITHUB_TOKEN, VERCEL_PRODUCTION_DEPLOY_TOKEN: VERCEL_TOKEN, VERCEL_PRODUCTION_PROJECT_ID: PROJECT_ID,
+  PRODUCTION_ROLLBACK_NOT_BEFORE: FLOOR, ...overrides,
 });
-const merged = (world) => world.records.reduce((all, { patch }) => ({ ...all, ...patch }), {});
+// One level deep, like the receipt itself.
+const merged = (world) => world.records.reduce((all, { patch }) => {
+  for (const [key, value] of Object.entries(patch)) {
+    all[key] = value && typeof value === "object" && all[key] && typeof all[key] === "object" ? { ...all[key], ...value } : value;
+  }
+  return all;
+}, {});
 
 test("the deploy ref, command line and project id accept only the fixed shapes", () => {
   assert.equal(productionDeployRef(SHA), "production-deploy/44444444");
@@ -188,6 +210,50 @@ test("the deploy ref, command line and project id accept only the fixed shapes",
   assert.throws(() => parseProjectId(""), codeOf("BLOCKED_PRODUCTION_PROJECT_ID_MISSING"));
   assert.throws(() => parseProjectId(VERCEL_STAGING_PROJECT_ID), codeOf("PRODUCTION_RELEASE_GUARD_STAGING_PROJECT"));
   assert.throws(() => parseProjectId("celebrate-deal"), codeOf("PRODUCTION_PROJECT_ID_INVALID"));
+});
+
+test("the rollback floor is a past UTC ISO 8601 time; missing blocks, anything else is invalid", () => {
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  assert.equal(parseRollbackFloor("2027-01-05T03:00:00Z", now), Date.parse("2027-01-05T03:00:00Z"));
+  assert.equal(parseRollbackFloor("2027-01-05T03:00:00.123Z", now), Date.parse("2027-01-05T03:00:00.123Z"));
+  assert.throws(() => parseRollbackFloor(undefined, now), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
+  assert.throws(() => parseRollbackFloor("", now), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
+  for (const value of ["2027-01-05", "2027-01-05T03:00:00+08:00", "2027-01-05 03:00:00Z", "1700000000000", "2027-13-40T99:00:00Z", "2027-01-11T00:00:00Z"]) {
+    assert.throws(() => parseRollbackFloor(value, now), codeOf("PRODUCTION_ROLLBACK_FLOOR_INVALID"), value);
+  }
+});
+
+test("a failed switch never moves the alias back to the 07-24 build or a deployment before the floor", () => {
+  assert.equal(revertForbidden({ id: OLD_ID, createdAt: 2_000 }, 1_000), false);
+  assert.equal(revertForbidden({ id: OLDER_ID, createdAt: 1_000 }, 1_000), false, "the floor itself is allowed");
+  assert.equal(revertForbidden({ id: FORBIDDEN_ID, createdAt: 9_000 }, 1_000), true);
+  assert.equal(revertForbidden({ id: OLDER_ID, createdAt: 999 }, 1_000), true);
+  assert.equal(revertForbidden({ id: OLD_ID, createdAt: null }, 1_000), true);
+  assert.equal(revertForbidden({ id: OLD_ID, createdAt: 2_000 }, null), true, "no floor, no revert");
+});
+
+test("the health body is a small JSON object, nothing else", async () => {
+  const body = (text, headers = { "content-type": "application/json" }) => new Response(text, { status: 200, headers });
+  assert.deepEqual(await readBoundedHealthBody(body('{"ok":true}')), { ok: true });
+  for (const response of [
+    body('{"ok":true}', { "content-type": "text/html" }),
+    body('{"ok":true}', { "content-type": "application/json", "content-length": "99999" }),
+    body(`{"pad":"${"x".repeat(5000)}"}`),
+    body("[1,2]"),
+    body("null"),
+    body("not json"),
+  ]) {
+    await assert.rejects(readBoundedHealthBody(response), codeOf("PRODUCTION_SMOKE_HEALTH_INVALID"));
+  }
+});
+
+test("a Cloudflare challenge is told apart from an app failure", () => {
+  const response = (status, headers) => new Response("x", { status, headers });
+  assert.equal(isEdgeChallenge(response(403, { "cf-mitigated": "challenge" })), true);
+  assert.equal(isEdgeChallenge(response(503, { server: "cloudflare", "content-type": "text/html; charset=UTF-8" })), true);
+  assert.equal(isEdgeChallenge(response(503, { server: "cloudflare", "content-type": "application/json" })), false, "the app's own 503 JSON");
+  assert.equal(isEdgeChallenge(response(200, { "cf-mitigated": "challenge" })), false);
+  assert.equal(isEdgeChallenge(response(403, { server: "Vercel", "content-type": "text/html" })), false);
 });
 
 test("the request is a domain-less Production deployment of the Production project from production-deploy/<sha8>", () => {
@@ -270,8 +336,8 @@ test("deploy (switch) records the previous deployment before building, then move
   assert.equal(world.state.alias, NEW_ID);
   assert.deepEqual(world.aliasPosts(), [NEW_ID]);
   const receipt = merged(world);
-  assert.deepEqual(receipt.previous, { deploymentId: OLD_ID, sha: OLD_SHA, host: host(OLD_ID) });
-  assert.deepEqual(receipt.deployment, { deploymentId: NEW_ID, host: host(NEW_ID), readyState: "READY" });
+  assert.deepEqual(receipt.previous, { deploymentId: OLD_ID, sha: OLD_SHA, host: host(OLD_ID), checked: true });
+  assert.deepEqual(receipt.deployment, { deploymentId: NEW_ID, host: host(NEW_ID), readyState: "READY", createdAtUtc: new Date(3_000).toISOString() });
   assert.deepEqual(receipt.smoke, { identity: "NOT_REPORTED" });
 
   const index = (predicate) => world.calls.findIndex(predicate);
@@ -302,15 +368,39 @@ test("deploy (switch) checks a reported deployment identity strictly", async () 
   assert.equal(lying.state.alias, OLD_ID, "the alias went back to the previous deployment");
 });
 
-test("deploy (skip) builds the deployment and never reads or moves the alias", async () => {
+test("deploy (skip) builds the deployment, records what the alias serves and never moves it", async () => {
   const world = fakeWorld();
-  assert.deepEqual(await runDeploy(deployEnv({ ALIAS_MODE: "skip" }), world.deps, world.report), { result: "DEPLOYED_ALIAS_SKIPPED", finalAlias: "UNCHANGED" });
-  assert.equal(world.calls.some((c) => c.url.includes("/v4/aliases/")), false);
+  assert.deepEqual(await runDeploy(deployEnv({ ALIAS_MODE: "skip", PRODUCTION_ROLLBACK_NOT_BEFORE: "" }), world.deps, world.report), { result: "DEPLOYED_ALIAS_SKIPPED", finalAlias: "UNCHANGED" });
+  assert.deepEqual(merged(world).previous, { deploymentId: OLD_ID, sha: OLD_SHA, host: host(OLD_ID), checked: false }, "recorded, not judged");
+  assert.ok(world.records.find(({ patch }) => patch.previous).callsSoFar <= world.calls.findIndex((c) => c.url === VERCEL_CREATE_DEPLOYMENT_URL));
+  assert.equal(merged(world).deployment.createdAtUtc, new Date(3_000).toISOString());
   assert.deepEqual(world.aliasPosts(), []);
   assert.equal(world.calls.some((c) => !c.url.startsWith("https://api.")), false, "nothing public is probed");
   // Before the cutover the alias does not exist; skip mode does not care.
   const unpublished = fakeWorld({ aliasMissing: true });
-  assert.equal((await runDeploy(deployEnv({ ALIAS_MODE: "skip" }), unpublished.deps)).result, "DEPLOYED_ALIAS_SKIPPED");
+  assert.equal((await runDeploy(deployEnv({ ALIAS_MODE: "skip" }), unpublished.deps, unpublished.report)).result, "DEPLOYED_ALIAS_SKIPPED");
+  assert.equal(merged(unpublished).aliasPublished, false);
+  // Even the 07-24 build on the alias does not stop a skip build: it is recorded for the owner.
+  const stale = fakeWorld({ aliasStart: FORBIDDEN_ID });
+  assert.equal((await runDeploy(deployEnv({ ALIAS_MODE: "skip" }), stale.deps, stale.report)).result, "DEPLOYED_ALIAS_SKIPPED");
+  assert.equal(merged(stale).previous.deploymentId, FORBIDDEN_ID);
+});
+
+test("switch refuses to build while the alias serves a build it may never move back to (07-24, no #485, before the floor)", async () => {
+  const refused = async (options, env, reason) => {
+    const world = fakeWorld(options);
+    await assert.rejects(runDeploy(deployEnv(env), world.deps, world.report),
+      (error) => error.code === "PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD" && error.detail.includes(reason));
+    assert.equal(world.created(), false);
+    assert.deepEqual(world.aliasPosts(), []);
+    assert.equal(merged(world).previous, undefined, "nothing to offer as a rollback target");
+  };
+  await refused({ aliasStart: FORBIDDEN_ID }, {}, "reason=FORBIDDEN_ID");
+  await refused({ aliasStart: PRE_FIX_ID }, {}, "reason=PRODUCTION_SOURCE_MISSING_REQUIRED_FIX");
+  await refused({ aliasStart: OLDER_ID }, { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }, "reason=BEFORE_FLOOR");
+  const unset = fakeWorld();
+  await assert.rejects(runDeploy(deployEnv({ PRODUCTION_ROLLBACK_NOT_BEFORE: undefined }), unset.deps), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
+  assert.deepEqual(unset.calls, [], "blocked before any call");
 });
 
 test("deploy stops before building on missing settings, a wrong project or an alias it may not move", async () => {
@@ -327,13 +417,28 @@ test("deploy stops before building on missing settings, a wrong project or an al
   await before(deployEnv(), { refMissing: true }, "PRODUCTION_DEPLOY_REF_MISSING");
   await before(deployEnv(), { aliasMissing: true }, "PRODUCTION_ALIAS_NOT_PUBLISHED");
   await before(deployEnv(), { history: [PRE_FIX_SHA, REQUIRED_ANCESTOR_SHA, SHA, OLD_SHA] }, "PRODUCTION_DEPLOY_OLDER_THAN_ALIAS");
-  await before(deployEnv(), { history: [PRE_FIX_SHA, REQUIRED_ANCESTOR_SHA, SHA], deployments: { [OLD_ID]: productionDeployment(OLD_ID, SIDE_SHA) } }, "PRODUCTION_ALIAS_NOT_ANCESTOR");
+  // A commit off protected master on the alias: not a deployment a failed switch may move back to.
+  await before(deployEnv(), { history: [PRE_FIX_SHA, REQUIRED_ANCESTOR_SHA, SHA], deployments: { [OLD_ID]: productionDeployment(OLD_ID, SIDE_SHA) } }, "PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD");
+  await before(deployEnv({ PRODUCTION_ROLLBACK_NOT_BEFORE: "" }), {}, "BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING");
 });
 
 test("deploy fails without moving the alias when Vercel assigned a domain itself, the build failed or answered as staging", async () => {
   const auto = fakeWorld({ autoAssigned: true });
-  await assert.rejects(runDeploy(deployEnv(), auto.deps), (error) => error.code === "PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED" && error.detail === "aliases=1");
+  await assert.rejects(runDeploy(deployEnv(), auto.deps, auto.report), (error) => error.code === "PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED" && error.detail === "aliases=1");
   assert.deepEqual(auto.aliasPosts(), []);
+  assert.equal(merged(auto).finalAlias, "UNCHANGED");
+  assert.equal(merged(auto).autoAssignedDomains, 1);
+  // Vercel moved the fixed alias itself: the receipt says so, and still holds what it served before.
+  for (const mode of ["switch", "skip"]) {
+    const moved = fakeWorld({ autoAssigned: true, autoAssignMovesAlias: true });
+    await assert.rejects(runDeploy(deployEnv({ ALIAS_MODE: mode }), moved.deps, moved.report), codeOf("PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED"));
+    assert.equal(merged(moved).finalAlias, "NEW_DEPLOYMENT", mode);
+    assert.equal(merged(moved).previous.deploymentId, OLD_ID, mode);
+    assert.deepEqual(moved.aliasPosts(), [], mode);
+  }
+  const before = fakeWorld({ autoAssigned: true, aliasMissing: true });
+  await assert.rejects(runDeploy(deployEnv({ ALIAS_MODE: "skip" }), before.deps, before.report), codeOf("PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED"));
+  assert.equal(merged(before).finalAlias, "NOT_PUBLISHED");
   const broken = fakeWorld({ finalState: "ERROR" });
   await assert.rejects(runDeploy(deployEnv(), broken.deps), codeOf("VERCEL_DEPLOY_NOT_READY"));
   assert.deepEqual(broken.aliasPosts(), []);
@@ -353,6 +458,10 @@ test("deploy moves the alias back to the previous deployment when the new one fa
   assert.equal(world.state.alias, OLD_ID);
   assert.equal(merged(world).finalAlias, "PREVIOUS_DEPLOYMENT");
 
+  const edge = fakeWorld({ edge: (alias) => alias === NEW_ID });
+  await assert.rejects(runDeploy(deployEnv(), edge.deps, edge.report), (error) => error.code === "PRODUCTION_SMOKE_EDGE_CHALLENGED" && /revert=REVERTED$/u.test(error.detail));
+  assert.equal(edge.state.alias, OLD_ID);
+
   const refused = fakeWorld({ assignStatus: 403 });
   await assert.rejects(runDeploy(deployEnv(), refused.deps, refused.report), (error) => error.code === "PRODUCTION_ALIAS_MOVE_FAILED" && /revert=ALIAS_NOT_MOVED$/u.test(error.detail));
   assert.equal(refused.state.alias, OLD_ID);
@@ -364,7 +473,7 @@ test("rollback to a deployment id moves the alias and smokes it; re-running only
   assert.equal(world.state.alias, OLD_ID);
   const receipt = merged(world);
   assert.deepEqual(receipt.aliasBefore, { deploymentId: NEW_ID, sha: SHA, host: host(NEW_ID) });
-  assert.deepEqual(receipt.target, { deploymentId: OLD_ID, host: host(OLD_ID), sha: OLD_SHA });
+  assert.deepEqual(receipt.target, { deploymentId: OLD_ID, host: host(OLD_ID), sha: OLD_SHA, createdAtUtc: new Date(2_000).toISOString() });
   const aliasBefore = world.records.find(({ patch }) => patch.aliasBefore);
   assert.ok(aliasBefore.callsSoFar < world.calls.findIndex((c) => c.method === "POST"), "the deployment it leaves is recorded before the move");
 
@@ -400,6 +509,24 @@ test("rollback refuses the 07-24 build, builds without #485, unready, foreign or
   await refuse(OLDER_ID, { aliasMissing: true }, "PRODUCTION_ALIAS_NOT_PUBLISHED");
 });
 
+test("rollback never serves a deployment created before the floor (cutover S8 keys) and is blocked without one", async () => {
+  const early = fakeWorld({ aliasStart: OLD_ID });
+  await assert.rejects(runRollback(rollbackEnv(OLDER_ID, { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }), early.deps), codeOf("PRODUCTION_TARGET_BEFORE_FLOOR"));
+  assert.deepEqual(early.aliasPosts(), []);
+  const previous = fakeWorld({ aliasStart: OLD_ID });
+  await assert.rejects(runRollback(rollbackEnv("previous", { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }), previous.deps),
+    (error) => error.code === "PRODUCTION_ROLLBACK_NO_PREVIOUS" && error.detail === "skipped=1 beforeFloor=2");
+  assert.deepEqual(previous.aliasPosts(), []);
+  const unset = fakeWorld();
+  await assert.rejects(runRollback(rollbackEnv(OLD_ID, { PRODUCTION_ROLLBACK_NOT_BEFORE: undefined }), unset.deps), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
+  assert.deepEqual(unset.calls, [], "blocked before any call");
+  // Moving away from an alias that serves a pre-floor deployment is what rollback is for.
+  const forward = fakeWorld({ aliasStart: OLDER_ID });
+  const world = await runRollback(rollbackEnv(OLD_ID, { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }), forward.deps, forward.report);
+  assert.deepEqual(world, { result: "ROLLED_BACK", finalAlias: "TARGET" });
+  assert.equal(merged(forward).notBeforeUtc, "1970-01-01T00:00:01.500Z");
+});
+
 test("a rollback whose target fails its smoke says where the alias is and does not move it again", async () => {
   const world = fakeWorld({ healthy: (alias) => alias !== OLDER_ID });
   await assert.rejects(runRollback(rollbackEnv(OLDER_ID), world.deps, world.report), codeOf("PRODUCTION_SMOKE_HEALTH_FAILED"));
@@ -414,7 +541,7 @@ test("the receipt and summary keep the previous deployment id and hold no token"
     const receipt = { schemaVersion: "x", result: "FAILED" };
     const report = fileReport({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summaryFile }, DEPLOY_RECEIPT_NAME, receipt, deploySummary);
     report.record({ sha: SHA, aliasMode: "switch" });
-    report.record({ previous: { deploymentId: OLD_ID, sha: OLD_SHA } });
+    report.record({ previous: { deploymentId: OLD_ID, sha: OLD_SHA, checked: true } });
     let written = JSON.parse(fs.readFileSync(path.join(directory, RECEIPT_DIRECTORY, DEPLOY_RECEIPT_NAME), "utf8"));
     assert.equal(written.previous.deploymentId, OLD_ID, "on disk before the run finishes");
     assert.match(fs.readFileSync(summaryFile, "utf8"), new RegExp(OLD_ID, "u"), "in the summary before the run finishes");
@@ -427,6 +554,10 @@ test("the receipt and summary keep the previous deployment id and hold no token"
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+  const unchecked = deploySummary({ result: "DEPLOYED_ALIAS_SKIPPED", previous: { deploymentId: FORBIDDEN_ID, sha: PRE_FIX_SHA, checked: false }, finalAlias: "UNCHANGED" });
+  assert.doesNotMatch(unchecked, /target=/u, "an unchecked deployment is never offered as a rollback target");
+  assert.match(unchecked, /skip 模式只記錄/u);
+  assert.match(deploySummary({ result: "FAILED", autoAssignedDomains: 2, finalAlias: "NEW_DEPLOYMENT" }), /Vercel 自己把 2 個公開網域掛到新部署/u);
   const text = rollbackSummary({ result: "ROLLED_BACK", requested: "previous", target: { deploymentId: OLDER_ID, sha: OLDER_SHA }, finalAlias: "TARGET" });
   assert.match(text, /target=dpl_OlderProductionDepl1/u);
   assert.match(text, /資料庫沒有回滾/u);
