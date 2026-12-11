@@ -32,10 +32,15 @@
 //   alias-restore   Idempotent safety net run by an `if: always()` step after
 //                   alias-drill, so a drill that was cancelled or timed out
 //                   (Node never reaches its `finally`) cannot leave the alias on
-//                   the older deployment: if the alias serves
-//                   PREVIOUS_DEPLOYMENT_ID it moves it back to NEW_DEPLOYMENT_ID
-//                   and proves it; on the new or any other deployment it changes
-//                   nothing and only prints a code.
+//                   the older deployment. alias-drill writes a marker file under
+//                   RUNNER_TEMP right before it moves the alias back and removes
+//                   it once the alias is forward again. Only with that marker,
+//                   and only while the alias serves PREVIOUS_DEPLOYMENT_ID, does
+//                   alias-restore move it back to NEW_DEPLOYMENT_ID and prove it.
+//                   With the marker and the alias on the new deployment it reads
+//                   once more after a pause (a move-back request may still land).
+//                   Anything else changes nothing and only prints a code: a
+//                   person who rolled the alias back by hand is not overridden.
 //
 // GitHub-hosted (one-off) runners only: a backup-restore killed by a timeout
 // or a cancel leaves its tmpfs directory and restore container behind until the
@@ -115,6 +120,10 @@ const READY_ATTEMPTS = 60;
 const READY_INTERVAL_MS = 1_000;
 const ATTESTATION_POLL_MS = 10_000;
 const ATTESTATION_TIMEOUT_MS = 3 * 60_000;
+/** Pause before alias-restore re-reads an alias the interrupted drill may still have been moving back. */
+const RESTORE_RECHECK_MS = 15_000;
+/** Outside the uploaded receipt directory; one job's steps share RUNNER_TEMP. */
+export const ROLLBACK_MARKER_NAME = "staging-release-rehearsal-rollback-marker";
 const VERCEL_READ_TIMEOUT_MS = 2 * 60_000;
 const SMOKE_PAGE = "/login";
 
@@ -582,6 +591,32 @@ async function moveAlias(token, deployment, deps) {
   }
 }
 
+export function rollbackMarkerPath(env) {
+  return path.join(env.RUNNER_TEMP ?? os.tmpdir(), ROLLBACK_MARKER_NAME);
+}
+
+function writeRollbackMarker(env, previousId) {
+  try {
+    fs.writeFileSync(rollbackMarkerPath(env), `${previousId}\n`, { mode: 0o600 });
+  } catch {
+    fail("REHEARSAL_ROLLBACK_MARKER_FAILED");
+  }
+}
+
+function clearRollbackMarker(env) {
+  fs.rmSync(rollbackMarkerPath(env), { force: true });
+}
+
+/** The previous deployment id the drill was moving the alias back to, or null. */
+function readRollbackMarker(env) {
+  try {
+    const value = fs.readFileSync(rollbackMarkerPath(env), "utf8").trim();
+    return DEPLOYMENT_ID.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * alias-drill. Returns { code, lines, receipt }. The alias moves back only to
  * the deployment it served before this run's deploy (READY staging Preview on
@@ -648,6 +683,8 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
     lines.push("REHEARSAL_SMOKE_NEW_PASS");
 
     mark = deps.now();
+    // Written before the request: a run killed while the request is in flight still leaves it.
+    writeRollbackMarker(env, previous.id);
     rolledBack = true;
     await moveAlias(vercelToken, previous, deps);
     await smoke(previous, deps);
@@ -656,6 +693,7 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
 
     mark = deps.now();
     await moveAlias(vercelToken, current, deps);
+    clearRollbackMarker(env);
     await smoke(current, deps);
     rolledBack = false;
     receipt.finalAlias = "NEW_DEPLOYMENT";
@@ -670,6 +708,7 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
       // Never leave staging on the older deployment because the drill failed half-way.
       try {
         await moveAlias(vercelToken, current, deps);
+        clearRollbackMarker(env);
         await pollAttestation(current, deps);
         receipt.finalAlias = "NEW_DEPLOYMENT";
         lines.push("REHEARSAL_ALIAS_RESTORED_TO_NEW");
@@ -688,8 +727,10 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
 /**
  * alias-restore. Returns { code, lines, receipt }. Safe to run any number of
  * times: it moves the alias only from PREVIOUS_DEPLOYMENT_ID to this run's
- * deployment (a READY staging Preview of SOURCE_SHA), and leaves the alias
- * alone when it already serves the new deployment or serves anything else.
+ * deployment (a READY staging Preview of SOURCE_SHA), and only when the
+ * drill's rollback marker names that previous deployment. It leaves the alias
+ * alone when it already serves the new deployment, serves anything else, or
+ * serves the previous deployment without the marker.
  */
 export async function runAliasRestore(env = process.env, overrides = {}) {
   const deps = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...overrides };
@@ -702,6 +743,7 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
     failure: null,
     runId: RUN_ID.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID : null,
     alias: STAGING_ALIAS_HOST,
+    drillMarker: null,
     aliasBefore: null,
     finalAlias: "UNKNOWN",
     durationsSeconds: timings,
@@ -720,10 +762,22 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
     } else {
       if (!SAFE_SHA.test(sha)) fail("REHEARSAL_SOURCE_SHA_INVALID");
       if (!vercelToken) fail("BLOCKED_DEPLOY_TOKEN_MISSING");
-      let aliasNow;
-      try { aliasNow = await readAliasCommit(vercelToken, deps); } catch (error) { fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
+      const readAlias = async () => {
+        try { return await readAliasCommit(vercelToken, deps); } catch (error) { return fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
+      };
+      // Only a marker naming this run's rollback target means the drill itself moved (or was moving) the alias back.
+      const marked = readRollbackMarker(env) === previousId;
+      receipt.drillMarker = marked;
+      let aliasNow = await readAlias();
+      if (marked && aliasNow.deploymentId === newId) {
+        // The drill may have been killed with its move-back request still in flight: look once more.
+        await deps.sleep(RESTORE_RECHECK_MS);
+        aliasNow = await readAlias();
+        lines.push("REHEARSAL_ALIAS_RECHECKED");
+      }
       receipt.aliasBefore = aliasNow.deploymentId;
       if (aliasNow.deploymentId === newId) {
+        clearRollbackMarker(env);
         receipt.result = "ALREADY_ON_NEW";
         receipt.finalAlias = "NEW_DEPLOYMENT";
         lines.push(`REHEARSAL_ALIAS_ALREADY_ON_NEW ${newId}`);
@@ -732,11 +786,17 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
         receipt.result = "OTHER_DEPLOYMENT";
         receipt.finalAlias = "OTHER_DEPLOYMENT";
         lines.push(`REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT ${aliasNow.deploymentId}`);
+      } else if (!marked) {
+        // On the previous deployment, but not by this drill (e.g. a person rolled back by hand): keep it.
+        receipt.result = "PREVIOUS_NOT_BY_DRILL";
+        receipt.finalAlias = "PREVIOUS_DEPLOYMENT";
+        lines.push(`REHEARSAL_ALIAS_ON_PREVIOUS_NOT_BY_DRILL ${previousId}`);
       } else {
         const current = await readyStagingDeployment(vercelToken, newId, sha, deps);
         if (current.host !== newHost) fail("REHEARSAL_DEPLOYMENT_NOT_STAGING");
         const mark = deps.now();
         await moveAlias(vercelToken, current, deps);
+        clearRollbackMarker(env);
         await pollAttestation(current, deps);
         timings.restore = seconds(deps.now() - mark);
         receipt.result = "RESTORED_TO_NEW";
@@ -764,6 +824,7 @@ const FINAL_ALIAS_TEXT = {
   UNCHANGED: "沒有被移動過",
   NEW_DEPLOYMENT: "新部署",
   OTHER_DEPLOYMENT: "其他部署（不是這次演練造成的，請人工確認）",
+  PREVIOUS_DEPLOYMENT: "上一個部署（不是這次演練切的，沒有變更，請人工確認）",
   UNKNOWN: "**無法確認，可能停在上一個部署**：見 runbook 4.5",
 };
 
@@ -809,6 +870,7 @@ export function restoreSummary(receipt) {
     ALREADY_ON_NEW: "固定網址已在新部署，沒有變更",
     RESTORED_TO_NEW: "固定網址原本停在上一個部署，已切回新部署並確認",
     OTHER_DEPLOYMENT: "固定網址指向其他部署，沒有變更，請人工確認",
+    PREVIOUS_NOT_BY_DRILL: "固定網址在上一個部署，但不是這次演練切的（沒有演練標記），沒有變更，請人工確認",
     FAILED: "失敗",
   }[receipt.result] ?? receipt.result;
   return [

@@ -66,12 +66,13 @@ SHOW server_version_num;
   - 演練跑的時候合併 PR：自動部署會排隊等演練跑完，沒問題。
   - 演練還在排隊時又有合併：排隊中的演練會被新的自動部署取代（被取消），之後重新觸發即可。
   - **觸發演練時已有自動部署在排隊**：那個自動部署會被演練取代（被取消）。演練成功的話，那次合併會由演練部署；但演練如果在部署之前就失敗（例如備份還原比對失敗），那次合併就**不會**部署到測試站。
-- 觸發前檢查（兩個指令都要是空的才觸發）：
+- 觸發前檢查：「Staging auto deploy」所有還沒結束的 run 必須是 **0** 個才觸發。
 
 ```bash
-gh run list --workflow staging-auto-deploy.yml --status queued
-gh run list --workflow staging-auto-deploy.yml --status in_progress
+gh run list --workflow staging-auto-deploy.yml --limit 20 --json status --jq '[.[] | select(.status != "completed")] | length'
 ```
+
+  不要只查 `queued`／`in_progress`：被排隊群組擋住的 run 狀態是 `pending`（也可能是 `waiting`、`requested`），只查前兩種會漏掉，觸發後那個 run 一樣會被取消。這個指令把所有不是 `completed` 的狀態都算進去。
 
 - 演練失敗而且 `deploy` job 沒有成功時：比對固定網址目前的 commit（`https://celebrate-deal-staging.carry-digital-nomad.in.net/api/health` 的 `deployment.commitSha`）和 master 最新 commit；不一致就到 Actions → Staging auto deploy → Run workflow（master）手動補部署。
 - 避開測試站上正在進行的直播或封測示範：回滾演練期間，固定網址會有 1～3 分鐘指向上一個版本。這段時間打到固定網址的排程工作、其他 staging smoke（例如 `staging-browser-smoke.yml`）也會看到舊版本或 `/api/health` 的 commit 不符，不要同時跑。
@@ -140,10 +141,15 @@ gh run watch <run id>
   1. 確認固定網址正指向剛部署的版本，對它做 smoke（`/api/health` 回報資料庫 ok、commit 與部署正確；`/login` 回 200）。
   2. **回滾**：把固定網址切回上一個部署，等 `/api/health` 回報上一版，再 smoke。這一段的秒數就是「程式回滾要多久」。
   3. **切回**：把固定網址切回新部署，再 smoke。
-  4. **結束前確認**（step「Make sure the fixed alias ends on this run's deployment」）：不論前面成功、失敗、逾時或被取消都會跑。固定網址如果停在上一個部署，就切回新部署並確認；已經在新部署或在其他部署，就什麼都不改。可以重複執行。
+  4. **結束前確認**（step「Make sure the fixed alias ends on this run's deployment」）：不論前面成功、失敗、逾時或被取消都會跑，可以重複執行。
+     - 演練在「切回上一個部署」之前，會先在 runner 上留一個標記檔，固定網址回到新部署後才刪掉。
+     - 有標記、而且固定網址停在上一個部署：切回新部署並確認。
+     - 有標記、但固定網址讀到的是新部署：等 15 秒再讀一次（演練可能在切換請求送出後才被中斷，請求晚一點才生效），還是新部署就結束。
+     - 沒有標記：固定網址不管指向哪裡都不改，只記錄。所以演練期間如果有人在 Vercel 手動把固定網址切回上一個部署，這一步不會把它蓋掉。
+     - 已經在新部署或在其他部署：不改。
 - 演練 step 自己最多跑 15 分鐘，結束前確認 step 最多 14 分鐘，整個 job 40 分鐘，所以演練逾時後仍有時間把固定網址切回。
 - 預期：
-  - `REHEARSAL_ROLLBACK_SAME_COMMIT true` 或 `false`。`true` 代表上一個部署和新部署是同一個 commit：這次只驗證了切換機制與耗時，**沒有**驗證「舊程式配新 schema」（Summary 也會用白話寫出來）。想真的驗到，要讓演練去部署一個「測試站還沒部署過、而且帶 migration」的 commit：合併一個帶 migration 的 PR 後，趁它的 Staging auto deploy 還在排隊或 `preflight` 階段（`migrate` job 開始前）取消那個 run，再立刻觸發演練；演練會負責套用 migration 與部署，回滾目標就是上一個 commit。這個做法會跳過那次自動部署，演練若在部署前失敗，要照 2.3 手動補部署。
+  - `REHEARSAL_ROLLBACK_SAME_COMMIT true` 或 `false`。`true` 代表上一個部署和新部署是同一個 commit：這次只驗證了切換機制與耗時，**沒有**驗證「舊程式配新 schema」（Summary 也會用白話寫出來）。想真的驗到，要讓演練去部署一個「測試站還沒部署過、而且帶 migration」的 commit：合併一個帶 migration 的 PR 後，趁它的 Staging auto deploy 還沒開始動測試站（狀態是 `pending`／`queued`／`waiting`，或還在 `preflight` job、`migrate` job 開始前）取消那個 run，用 2.3 的指令確認結果是 0 後，再立刻觸發演練；演練會負責套用 migration 與部署，回滾目標就是上一個 commit。這個做法會跳過那次自動部署，演練若在部署前失敗，要照 2.3 手動補部署。
   - `REHEARSAL_SMOKE_NEW_PASS`、`REHEARSAL_ROLLBACK_PASS`、`REHEARSAL_ROLL_FORWARD_PASS`、`REHEARSAL_DURATION_SECONDS smokeNew=… rollback=… rollForward=… total=…`、最後 `REHEARSAL_ALIAS_DRILL_PASS`。
   - 結束前確認：`REHEARSAL_ALIAS_ALREADY_ON_NEW dpl_…`（正常情況）。
 - 失敗：
@@ -159,6 +165,8 @@ gh run watch <run id>
 | `REHEARSAL_ALIAS_RESTORE_FAILED`（演練 step 或結束前確認 step） | 自動切回也失敗，固定網址可能停在舊版（收據 `finalAlias: UNKNOWN`） | 立刻用 Actions → Staging auto deploy → Run workflow（master）重新部署，或在 Vercel 把 alias 手動指回 summary 列出的新部署 |
 | run 被取消，或演練 step 逾時（畫面顯示 cancelled／timed out，可能沒有演練收據） | 演練在回滾途中被中斷 | 看「Make sure the fixed alias ends on this run's deployment」step：`REHEARSAL_ALIAS_RESTORED_TO_NEW` 或 `REHEARSAL_ALIAS_ALREADY_ON_NEW` 代表固定網址已在新部署，不用處理；這個 step 失敗或沒跑到時，照上一列手動處理 |
 | `REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT dpl_…` | 結束前確認時，固定網址指向的既不是新部署也不是上一個部署 | 不是演練造成的；腳本不會動它。確認是誰切的，必要時手動補部署 |
+| `REHEARSAL_ALIAS_ON_PREVIOUS_NOT_BY_DRILL dpl_…` | 固定網址在上一個部署，但 runner 上沒有演練的標記，代表不是演練切的（多半是有人手動回滾） | 腳本不會動它。先問清楚是誰、為什麼回滾；確定要恢復時再手動補部署 |
+| `REHEARSAL_ALIAS_RECHECKED` | 有標記但固定網址讀到新部署，等了 15 秒又讀一次 | 正常的保護動作；看同一個 step 後面的結果代碼即可 |
 
 ### 4.6 想要更完整的畫面驗證（可選）
 
@@ -175,6 +183,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 | owner 的離線私鑰能解開正式站備份 | CI 不能拿 owner 私鑰；演練用的是臨時金鑰 | 正式站 S3：owner 用 `Invoke-CelebrateDealRestoreDrill.ps1` 解密還原 |
 | `production-migrate.yml` 的備份 run 檢查（`backup_run_id`） | 只寫死接受 `production-backup.yml` 的 run | 正式站 S6 第一次執行；失敗代碼見 `production-database-runbook.md` §5.1 |
 | 「不掛網域」的 Production 部署與 Vercel Instant Rollback | 測試站專案只有 Preview 部署 | 正式站 S7（owner 授權） |
+| 演練被中斷時，送出中的切換請求超過 15 秒才生效 | 結束前確認只會等 15 秒再讀一次；更晚才生效的切換不會被抓到。連按兩次取消（強制取消）時，結束前確認 step 也不會跑 | 已知限制：演練結束後看一次 `/api/health` 的 commit，不是新部署就照 4.5 手動處理 |
 | 舊程式配新 schema（回滾時） | 只有回滾目標是較舊的 commit、且中間有 migration 時才驗得到；收據 `previousSameCommit: true` 時沒有驗到 | 合併帶 migration 的 PR 後，取消它還沒開始動測試站的自動部署，改由演練部署（做法見 4.5） |
 | 還原到新 Supabase 專案並換連線字串、暫停 webhook | 演練刻意不覆蓋測試站資料庫 | 另排；需要 owner 建立 restore-drill 專案 |
 | 加密欄位（MFA、銀行帳號等）還原後可讀 | 需要對應的 `CSRF_SECRET`／金鑰，不能進 CI 輸出 | 正式站 S3 第三欄（owner 授權） |

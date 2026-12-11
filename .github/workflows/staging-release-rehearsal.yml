@@ -25,9 +25,11 @@ name: Staging release rehearsal
 #                   deployment it served before this run, smoke, move it forward
 #                   again, smoke. The drill step has its own timeout, and an
 #                   always() step (alias-restore) runs after it even when it failed,
-#                   timed out or was cancelled: if the alias was left on the previous
-#                   deployment it moves it back to the new one, otherwise it changes
-#                   nothing. Receipts upload always().
+#                   timed out or was cancelled: if the drill's rollback marker (a file
+#                   in RUNNER_TEMP written right before the move back) is there and
+#                   the alias is on the previous deployment, it moves it back to the
+#                   new one; otherwise it changes nothing, so a manual rollback by a
+#                   person is kept. Receipts upload always().
 #
 # Manual only, protected master only. Never touches Production: no production
 # environment, no PRODUCTION_* secret, and the deploy and alias scripts refuse
@@ -310,7 +312,8 @@ jobs:
           VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
         run: node scripts/staging-release-rehearsal.mjs alias-drill
 
-      # Idempotent: moves the alias only from the previous deployment back to this run's.
+      # Idempotent: moves the alias only from the previous deployment back to this run's,
+      # and only when the drill's rollback marker says the drill moved it there.
       # Runs after a failed, timed-out or cancelled drill, but never with the token
       # when the guard tests did not pass (then the drill never ran either).
       - name: Make sure the fixed alias ends on this run's deployment
