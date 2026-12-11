@@ -43,6 +43,23 @@ const VOID_OPEN_LEGACY_REQUESTS = (() => {
   return matches[0]!;
 })();
 
+/**
+ * A11-02: from migration 20261212100000 on, a row without `verifiedBy` must
+ * have been stored before that migration ran (CHECK
+ * "UserEmailChangeRequest_verifiedBy_required_check"). Rows standing for the
+ * code before A9-02 are therefore stored with this `createdAt`, years before
+ * any database the tests run against was migrated (even on a machine whose
+ * clock is off).
+ */
+const LEGACY_CREATED_AT = new Date("2020-01-01T00:00:00.000Z");
+/** The cutoff is at least as late as the A9-02 migration that added `verifiedBy`. */
+const VERIFIED_BY_COLUMN_ADDED = new Date("2026-12-10T00:00:00.000Z");
+const VERIFIED_BY_REQUIRED_CHECK = "UserEmailChangeRequest_verifiedBy_required_check";
+const VERIFIED_BY_REQUIRED_MIGRATION_SQL = readFileSync(
+  nodePath.resolve(__dirname, "../../prisma/migrations/20261212100000_user_email_change_request_verified_by_required/migration.sql"),
+  "utf8",
+);
+
 const created = { userIds: [] as string[], emails: [] as string[] };
 const sent: Array<{ to: string; subject: string; text: string; html: string }> = [];
 const provider = vi.fn(async (_url: string, init: RequestInit) => {
@@ -96,18 +113,23 @@ async function requestLinks(user: { id: string; email: string }, newEmail: strin
   return { change: linkFrom(mails.find((mail) => mail.to === newEmail)!, "/verify-email-change"), revert: linkFrom(mails.find((mail) => mail.to === user.email)!, "/revert-email-change") };
 }
 
-/** A row as the code before A9-b ② stored it: no `verifiedBy`. */
-async function legacyRow(userId: string, previousEmail: string, options: { createdAt?: Date; consumed?: boolean; revoked?: boolean } = {}) {
-  const createdAt = options.createdAt ?? new Date();
+/**
+ * A row as the code before A9-b ② stored it: no `verifiedBy`, stored before
+ * migration 20261212100000 (`LEGACY_CREATED_AT`). Its links expire an hour
+ * from now, or an hour ago when `expired`.
+ */
+async function legacyRow(userId: string, previousEmail: string, options: { expired?: boolean; consumed?: boolean; revoked?: boolean } = {}) {
+  const createdAt = LEGACY_CREATED_AT;
+  const expiresAt = new Date(Date.now() + (options.expired ? -1 : 1) * 60 * 60_000);
   return getDb().userEmailChangeRequest.create({
     data: {
       userId,
       previousEmail,
       newEmail: syntheticEmail("legacy-new"),
       tokenHash: hash(),
-      expiresAt: new Date(createdAt.getTime() + 60 * 60_000),
+      expiresAt,
       revertTokenHash: hash(),
-      revertExpiresAt: new Date(createdAt.getTime() + 60 * 60_000),
+      revertExpiresAt: expiresAt,
       consumedAt: options.consumed ? createdAt : null,
       revokedAt: options.revoked ? createdAt : null,
       createdAt,
@@ -167,8 +189,8 @@ describe("login email change requests without verification (A9-02, PostgreSQL)",
     const user = await createUser();
     const newEmail = syntheticEmail("legacy-target");
     const links = await requestLinks(user, newEmail);
-    // As stored by the code before A9-b ②.
-    await getDb().userEmailChangeRequest.updateMany({ where: { userId: user.id }, data: { verifiedBy: null } });
+    // As stored by the code before A9-b ② (and before migration 20261212100000, which refuses such rows since).
+    await getDb().userEmailChangeRequest.updateMany({ where: { userId: user.id }, data: { verifiedBy: null, createdAt: LEGACY_CREATED_AT } });
     const row = await getDb().userEmailChangeRequest.findFirstOrThrow({ where: { userId: user.id } });
 
     await expect(describeAccountEmailChangeLink(links.change)).resolves.toBeNull();
@@ -195,7 +217,7 @@ describe("login email change requests without verification (A9-02, PostgreSQL)",
     const user = await createUser();
     const open = await legacyRow(user.id, user.email);
     const other = await createUser();
-    const expired = await legacyRow(other.id, other.email, { createdAt: new Date(Date.now() - 2 * 60 * 60_000) });
+    const expired = await legacyRow(other.id, other.email, { expired: true });
     const completed = await legacyRow(other.id, other.email, { consumed: true });
     const revoked = await legacyRow(other.id, other.email, { revoked: true });
     const verified = await createUser();
@@ -228,5 +250,110 @@ describe("login email change requests without verification (A9-02, PostgreSQL)",
     // Running the statement again finds nothing left to void.
     await getDb().$executeRawUnsafe(VOID_OPEN_LEGACY_REQUESTS);
     expect(await getDb().auditLog.count({ where: { action: ACCOUNT_EMAIL_CHANGE_LEGACY_VOIDED_AUDIT_ACTION, targetId: user.id } })).toBe(1);
+  });
+});
+
+describe("login email change requests must record their verification from migration 20261212100000 on (A11-02, PostgreSQL)", () => {
+  function openRow(user: { id: string; email: string }, data: { verifiedBy?: string | null; createdAt?: Date } = {}) {
+    return {
+      userId: user.id,
+      previousEmail: user.email,
+      newEmail: syntheticEmail("required-new"),
+      tokenHash: hash(),
+      expiresAt: new Date(Date.now() + 60 * 60_000),
+      revertTokenHash: hash(),
+      revertExpiresAt: new Date(Date.now() + 60 * 60_000),
+      ...data,
+    };
+  }
+
+  async function constraintState() {
+    return getDb().$queryRaw<Array<{ validated: boolean; definition: string }>>`
+      SELECT convalidated AS validated, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+      WHERE conname = ${VERIFIED_BY_REQUIRED_CHECK} AND conrelid = '"UserEmailChangeRequest"'::regclass`;
+  }
+
+  it("is a validated CHECK whose cutoff is the time the migration ran, written without a schema name", async () => {
+    const rows = await constraintState();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.validated).toBe(true);
+    const cutoff = /^CHECK \(\(\("verifiedBy" IS NOT NULL\) OR \("createdAt" < '(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)'::timestamp\(3\) without time zone\)\)\)$/u
+      .exec(rows[0]!.definition)?.[1];
+    expect(cutoff, rows[0]!.definition).toBeDefined();
+    const cutoffAt = new Date(`${cutoff!.replace(" ", "T")}Z`);
+    // After every row standing for the old code (and after the column existed), and not in the future (a minute of clock skew allowed).
+    expect(cutoffAt.getTime()).toBeGreaterThan(LEGACY_CREATED_AT.getTime());
+    expect(cutoffAt.getTime()).toBeGreaterThan(VERIFIED_BY_COLUMN_ADDED.getTime());
+    expect(cutoffAt.getTime()).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(VERIFIED_BY_REQUIRED_MIGRATION_SQL).not.toMatch(/\bpublic\./u);
+  });
+
+  it("refuses a new row without verifiedBy, by model query, raw INSERT or by clearing it later", async () => {
+    const user = await createUser();
+    await expect(getDb().userEmailChangeRequest.create({ data: openRow(user) })).rejects.toThrow(VERIFIED_BY_REQUIRED_CHECK);
+    await expect(getDb().userEmailChangeRequest.create({ data: openRow(user, { verifiedBy: null, createdAt: new Date() }) })).rejects.toThrow(VERIFIED_BY_REQUIRED_CHECK);
+    const raw = openRow(user);
+    await expect(getDb().$executeRaw`
+      INSERT INTO "UserEmailChangeRequest" ("id", "userId", "previousEmail", "newEmail", "tokenHash", "expiresAt", "revertTokenHash", "revertExpiresAt")
+      VALUES (${randomUUID()}, ${raw.userId}, ${raw.previousEmail}, ${raw.newEmail}, ${raw.tokenHash}, ${raw.expiresAt}, ${raw.revertTokenHash}, ${raw.revertExpiresAt})`)
+      .rejects.toThrow(VERIFIED_BY_REQUIRED_CHECK);
+    expect(await getDb().userEmailChangeRequest.count({ where: { userId: user.id } })).toBe(0);
+
+    // The same row with a verification is accepted, and it cannot lose it afterwards.
+    const row = await getDb().userEmailChangeRequest.create({ data: openRow(user, { verifiedBy: "recent_mfa" }) });
+    await expect(getDb().userEmailChangeRequest.update({ where: { id: row.id }, data: { verifiedBy: null } })).rejects.toThrow(VERIFIED_BY_REQUIRED_CHECK);
+    expect((await getDb().userEmailChangeRequest.findUniqueOrThrow({ where: { id: row.id } })).verifiedBy).toBe("recent_mfa");
+  });
+
+  it("still lets rows stored before the migration be voided, by a newer request or by hand", async () => {
+    const user = await createUser();
+    const old = await legacyRow(user.id, user.email);
+    expect(old.verifiedBy).toBeNull();
+    // A newer request through the current code supersedes the old one (revokedAt) and records its own verification.
+    await requestLinks(user, syntheticEmail("required-target"));
+    const rows = await getDb().userEmailChangeRequest.findMany({ where: { userId: user.id }, orderBy: { createdAt: "asc" } });
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ id: old.id, verifiedBy: null, consumedAt: null });
+    expect(rows[0]!.revokedAt).toBeInstanceOf(Date);
+    expect(rows[1]).toMatchObject({ verifiedBy: "email_code", revokedAt: null });
+
+    // The revert side of an old row can be closed too.
+    await getDb().userEmailChangeRequest.update({ where: { id: old.id }, data: { revertRevokedAt: new Date() } });
+    expect((await getDb().userEmailChangeRequest.findUniqueOrThrow({ where: { id: old.id } })).revertRevokedAt).toBeInstanceOf(Date);
+  });
+
+  it("validates in the migration even when the previous release stored rows without verifiedBy after A9-02 (migration replay)", async () => {
+    const add = /DO \$\$\nDECLARE[\s\S]*?END\n\$\$;/u.exec(VERIFIED_BY_REQUIRED_MIGRATION_SQL)?.[0];
+    const validate = /ALTER TABLE "UserEmailChangeRequest" VALIDATE CONSTRAINT[^;]*;/u.exec(VERIFIED_BY_REQUIRED_MIGRATION_SQL)?.[0];
+    expect(add).toContain(VERIFIED_BY_REQUIRED_CHECK);
+    expect(add).toContain("NOT VALID");
+    expect(validate).toContain(VERIFIED_BY_REQUIRED_CHECK);
+    const before = await createUser();
+    const after = await createUser();
+    const rollback = new Error("rollback the replay");
+    await expect(getDb().$transaction(async (tx) => {
+      // As before the migration: no CHECK, and an open row stored a minute ago by code that did not write verifiedBy.
+      await tx.$executeRawUnsafe(`ALTER TABLE "UserEmailChangeRequest" DROP CONSTRAINT "${VERIFIED_BY_REQUIRED_CHECK}"`);
+      const stale = await tx.userEmailChangeRequest.create({ data: openRow(before, { createdAt: new Date(Date.now() - 60_000) }) });
+      expect(stale.verifiedBy).toBeNull();
+      // The migration's statements add and validate the constraint without tripping over that row.
+      await tx.$executeRawUnsafe(add!);
+      await tx.$executeRawUnsafe(validate!);
+      const state = await tx.$queryRaw<Array<{ validated: boolean }>>`
+        SELECT convalidated AS validated FROM pg_constraint
+        WHERE conname = ${VERIFIED_BY_REQUIRED_CHECK} AND conrelid = '"UserEmailChangeRequest"'::regclass`;
+      expect(state).toEqual([{ validated: true }]);
+      // The old row can still be voided.
+      await tx.userEmailChangeRequest.update({ where: { id: stale.id }, data: { revokedAt: new Date() } });
+      // A row stored after the migration without verifiedBy is refused; with it, accepted.
+      await tx.$executeRawUnsafe("SAVEPOINT missing_verified_by");
+      await expect(tx.userEmailChangeRequest.create({ data: openRow(after, { createdAt: new Date(Date.now() + 60_000) }) })).rejects.toThrow(VERIFIED_BY_REQUIRED_CHECK);
+      await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT missing_verified_by");
+      await tx.userEmailChangeRequest.create({ data: openRow(after, { verifiedBy: "email_code", createdAt: new Date(Date.now() + 60_000) }) });
+      throw rollback;
+    }, { timeout: 30_000 })).rejects.toBe(rollback);
+    // Everything above was rolled back: the migrated constraint is in place again.
+    expect((await constraintState()).map((row) => row.validated)).toEqual([true]);
+    expect(await getDb().userEmailChangeRequest.count({ where: { userId: { in: [before.id, after.id] } } })).toBe(0);
   });
 });

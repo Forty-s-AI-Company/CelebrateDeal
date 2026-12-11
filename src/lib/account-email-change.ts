@@ -100,7 +100,10 @@ const LOCK_MS = ACCOUNT_EMAIL_CHANGE_LOCK_DAYS * 24 * 60 * 60 * 1_000;
  * request (`UserEmailChangeRequest.verifiedBy`, CHECK in migration
  * 20261210101000). A row without it was stored before A9-b ② (#772) or by a
  * release without that check, when an account without a factor needed only
- * its password: such a row is never confirmed.
+ * its password: such a row is never confirmed. Since migration
+ * 20261212100000 (A11-02) the database refuses a row without it unless the
+ * row was stored before that migration ran, so a new code path that forgets
+ * it fails when it stores the request.
  */
 export const ACCOUNT_EMAIL_CHANGE_VERIFIED_BY = { recentMfa: "recent_mfa", emailCode: "email_code" } as const;
 /** Same action the migration writes for the open rows it voided. */
