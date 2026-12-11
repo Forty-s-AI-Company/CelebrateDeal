@@ -1,6 +1,6 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import SanitizedPlaywrightCiReporter, { classifySanitizedAxeError, classifySyntheticCheckoutError, formatSanitizedAxeBlockingError, formatSanitizedPlaywrightAnnotation } from "./playwright-ci-reporter";
+import SanitizedPlaywrightCiReporter, { sanitizedTestTitle, classifySanitizedAxeError, classifySyntheticCheckoutError, formatSanitizedAxeBlockingError, formatSanitizedPlaywrightAnnotation } from "./playwright-ci-reporter";
 
 const safeFile = path.join(process.cwd(), "tests", "e2e", "smoke.spec.ts");
 
@@ -268,6 +268,47 @@ describe("SanitizedPlaywrightCiReporter", () => {
     expect(output).toContain("::error file=tests/e2e/smoke.spec.ts,line=42::playwright status=failed retry=0 class=portal_push stage=delivered registration=11-none worker=activated/running push_events=1 show=ok notifications=0 waited_ms=29512");
     expect(output.match(/class=portal_push/gu)).toHaveLength(1);
     expect(output).not.toContain("secret-token-must-not-appear");
+  });
+
+  it("lists failed tests with file, line and a safe title at the end of the log", () => {
+    let output = "";
+    const reporter = new SanitizedPlaywrightCiReporter((value: string) => { output += value; });
+    const failed = testCase({ id: "titled", outcome: "unexpected", statuses: ["failed"] });
+    Object.assign(failed, { title: "買家可以完成結帳 (訂閱方案)" });
+    const hidden = testCase({ id: "hidden", outcome: "unexpected", statuses: ["timedOut"] });
+    const flaky = testCase({ id: "flaky-listed", outcome: "flaky", statuses: ["failed", "passed"] });
+    Object.assign(flaky, { title: "flaky title" });
+    reporter.onTestEnd(failed as never);
+    reporter.onTestEnd(hidden as never);
+    reporter.onTestEnd(flaky as never);
+    reporter.onEnd({ status: "failed" } as never);
+
+    expect(output).toContain("playwright failed tests (2):");
+    expect(output).toContain("  FAILED tests/e2e/smoke.spec.ts:42 買家可以完成結帳 (訂閱方案) [failed]");
+    expect(output).toContain("  FAILED tests/e2e/smoke.spec.ts:42 (title withheld) [timedout]");
+    expect(output).not.toContain("flaky title");
+    expect(output).not.toContain("secret-token-must-not-appear");
+    expect(output.indexOf("playwright failed tests")).toBeLessThan(output.indexOf("::notice::playwright status="));
+  });
+
+  it("prints no failure list when every test passed", () => {
+    let output = "";
+    const reporter = new SanitizedPlaywrightCiReporter((value: string) => { output += value; });
+    reporter.onTestEnd(testCase({ id: "ok", outcome: "expected", statuses: ["passed"] }) as never);
+    reporter.onEnd({ status: "passed" } as never);
+    expect(output).not.toContain("playwright failed tests");
+  });
+
+  it("shows only plain-prose titles", () => {
+    expect(sanitizedTestTitle("結帳頁顯示付款方式")).toBe("結帳頁顯示付款方式");
+    expect(sanitizedTestTitle("Authorization: Bearer abc")).toBeNull();
+    expect(sanitizedTestTitle("user a@b.co sees page")).toBeNull();
+    expect(sanitizedTestTitle("opens https://example.test/x")).toBeNull();
+    expect(sanitizedTestTitle("order abcdefghijklmnopqrstuvwxyz0123 shown")).toBeNull();
+    expect(sanitizedTestTitle("order 123456789012 shown")).toBeNull();
+    expect(sanitizedTestTitle("x".repeat(121))).toBeNull();
+    expect(sanitizedTestTitle("")).toBeNull();
+    expect(sanitizedTestTitle(42)).toBeNull();
   });
 
   it("counts an unsafe-path failure and emits a fixed global error without raw details", () => {
