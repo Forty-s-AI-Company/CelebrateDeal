@@ -5,6 +5,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { maskBankAccount } from "@/lib/bank-account";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -39,7 +40,7 @@ export default async function AdminBillingPayoutsPage({
       <PageHeader
         title="平台批次出款"
         description="覆核銀行批次轉帳檔、記錄出款成功或失敗，並保留重送狀態。"
-        action={<div className="flex flex-wrap gap-4"><Link href="/admin/billing/settlements" className="text-sm font-semibold text-primary hover:underline">回月結管理</Link><Link href="/admin/billing/course-payouts" className="text-sm font-semibold text-primary hover:underline">課程分潤應付</Link><Link href="/admin/billing/platform-referral-payouts" className="text-sm font-semibold text-primary hover:underline">Platform referral payable</Link></div>}
+        action={<div className="flex flex-wrap gap-4"><Link href="/admin/billing/settlements" className="text-sm font-semibold text-primary hover:underline">回月結管理</Link><Link href="/admin/billing/course-payouts" className="text-sm font-semibold text-primary hover:underline">課程分潤應付</Link><Link href="/admin/billing/platform-referral-payouts" className="text-sm font-semibold text-primary hover:underline">平台推薦應付款</Link></div>}
       />
       {error ? (
         <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -57,7 +58,7 @@ export default async function AdminBillingPayoutsPage({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-lg font-semibold text-slate-950">{batch.batchNumber}</h2>
-                    <Badge tone={statusTone(batch.status)}>{batch.status}</Badge>
+                    <Badge tone={statusTone(batch.status)}>{statusLabel("finance", batch.status)}</Badge>
                   </div>
                   <p className="mt-1 text-sm text-slate-500">
                     {formatDateTime(batch.batchDate)} · {batch.totalCount} 筆 · {formatCurrency(ledgerCentsToNumber(batch.totalAmountCents))}
@@ -120,7 +121,7 @@ export default async function AdminBillingPayoutsPage({
                         <td className="px-5 py-4">{bankAccount.accountName}</td>
                         <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(item.payoutAmountCents))}</td>
                         <td className="px-5 py-4">
-                          <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                          <Badge tone={statusTone(item.status)}>{statusLabel("finance", item.status)}</Badge>
                           {item.retryCount > 0 ? <p className="mt-1 text-xs text-slate-500"><RotateCcw className="mr-1 inline" size={12} />重送 {item.retryCount} 次</p> : null}
                         </td>
                         <td className="max-w-52 break-all px-5 py-4 text-xs text-slate-600">{item.outcomeReference ?? "-"}</td>
@@ -138,7 +139,7 @@ export default async function AdminBillingPayoutsPage({
                                     pendingChildren="更新中…"
                                     pendingMessage="正在記錄平台出款結果，請勿重複送出。"
                                     className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700"
-                                  >標記 paid</FormSubmitButton>
+                                  >標記已付款</FormSubmitButton>
                                 </form>
                                 <form action={updatePayoutItemStatusAction} className="flex flex-wrap gap-2">
                                   <CsrfField />

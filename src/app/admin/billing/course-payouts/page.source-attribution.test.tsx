@@ -72,13 +72,13 @@ describe("course payout page source attribution", () => {
     expect(html).toContain("$97");
     expect(html).toContain("Gross 分潤基礎");
     expect(html).toContain("Net 參考");
-    expect(html).toContain("Payable");
+    expect(html).toContain("應付款");
     expect(html).toContain("F 收款人");
     expect(html).toContain("f@example.test");
     expect(html).toContain("manual-ref-2026-07");
     expect(html).toContain("recipient verification failed");
-    expect(html).toContain("記錄 paid");
-    expect(html).toContain("記錄 void");
+    expect(html).toContain("記錄已付款");
+    expect(html).toContain("記錄作廢");
     expect(html).toContain('name="status" value="paid"');
     expect(html).toContain('name="status" value="void"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(2);
@@ -93,9 +93,9 @@ describe("course payout page source attribution", () => {
     }));
 
     expect(html).toContain('role="alert"');
-    expect(html).toContain("課程 payout 操作未完成");
+    expect(html).toContain("課程出款操作未完成");
     expect(html).not.toContain("raw-provider-error");
-    expect(html).toContain("尚無課程 payable");
-    expect(html).not.toContain("記錄 paid");
+    expect(html).toContain("尚無課程應付款");
+    expect(html).not.toContain("記錄已付款");
   });
 });

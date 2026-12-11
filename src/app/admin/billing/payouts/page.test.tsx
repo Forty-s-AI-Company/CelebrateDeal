@@ -83,7 +83,7 @@ describe("/admin/billing/payouts route", () => {
       },
     });
     expect(html).toContain("標記已匯出");
-    expect(html).toContain("標記 paid");
+    expect(html).toContain("標記已付款");
     expect(html).toContain("人工出款 reference");
     expect(html).toContain("標記 failed");
     expect(html).toContain("標記 retry");

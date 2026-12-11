@@ -11,7 +11,7 @@ export default function MerchantBillingError({ retry }: {
   return (
     <section role="alert" aria-labelledby="merchant-billing-error-title" className="rounded-xl border border-red-200 bg-red-50 p-6 text-red-950">
       <h1 id="merchant-billing-error-title" className="text-lg font-semibold">商家帳務資料載入失敗</h1>
-      <p className="mt-2 text-sm leading-6 text-red-900">畫面沒有建立付款、撤銷付款方式或變更 payout 狀態。請重新載入最新資料後再操作。</p>
+      <p className="mt-2 text-sm leading-6 text-red-900">畫面沒有建立付款、撤銷付款方式或變更出款狀態。請重新載入最新資料後再操作。</p>
       <button
         type="button"
         disabled={pending}

@@ -61,8 +61,8 @@ describe("/billing/course-payouts", () => {
     expect(html).toContain("$86");
     expect(html).toContain("$4");
     expect(html).toContain('href="/billing/course-payouts/payout-current"');
-    expect(html).not.toContain("記錄 paid");
-    expect(html).not.toContain("記錄 void");
+    expect(html).not.toContain("記錄已付款");
+    expect(html).not.toContain("記錄作廢");
     expect(html).not.toContain("<form");
   });
 });

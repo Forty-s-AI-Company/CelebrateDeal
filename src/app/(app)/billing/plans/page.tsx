@@ -224,7 +224,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
       {status === "checkout" && checkout ? (
         <Card className="mb-4 border-amber-200 bg-amber-50">
           <p role="status" className="text-sm font-medium text-amber-900">方案付款已建立，請完成付款以啟用新方案。</p>
-          <p className="mt-1 text-xs text-amber-800">付款交易由伺服器建立並綁定方案；只有驗證通過的 paid callback 會啟用訂閱與額度。</p>
+          <p className="mt-1 text-xs text-amber-800">付款交易由伺服器建立並綁定方案；只有驗證通過的已付款通知 會啟用訂閱與額度。</p>
           {formAction && Object.keys(checkout.formPayload).length > 0 ? (
             <ExternalPaymentForm action={formAction} payload={checkout.formPayload} />
           ) : checkoutUrl ? (
@@ -250,7 +250,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
         <p className="text-sm font-medium text-slate-600">目前方案</p>
         <p className="mt-1 text-xl font-semibold text-slate-950">{currentSubscription?.plan.name ?? "尚未選擇"}</p>
         <p className="mt-1 text-sm text-slate-500">
-          平台方案付款會建立一筆綁定方案的 pending 交易；收到可信 paid callback 前，不會啟用新方案。
+          平台方案付款會建立一筆綁定方案的待付款交易；收到可信的已付款通知前，不會啟用新方案。
         </p>
       </Card>
       {visible.unavailable ? (

@@ -8,6 +8,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { refundSearchHref } from "@/lib/admin-refund-search";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -450,7 +451,7 @@ export default async function AdminBillingWebhookDetailPage({
       <div className="mb-6 grid gap-4 md:grid-cols-4">
         <Card>
           <p className="text-sm text-slate-500">狀態</p>
-          <p className="mt-2"><Badge tone={statusTone(event.status)}>{event.status}</Badge></p>
+          <p className="mt-2"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></p>
         </Card>
         <Card>
           <p className="text-sm text-slate-500">商家</p>
@@ -530,7 +531,7 @@ export default async function AdminBillingWebhookDetailPage({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="font-semibold text-slate-950">{check.label}</p>
-                  <Badge tone={check.status === "pass" ? "green" : check.status === "warning" ? "orange" : "gray"}>{check.status}</Badge>
+                  <Badge tone={check.status === "pass" ? "green" : check.status === "warning" ? "orange" : "gray"}>{statusLabel("finance", check.status)}</Badge>
                 </div>
                 {check.detail ? <p className="mt-2 text-sm text-slate-500">{check.detail}</p> : null}
               </div>
