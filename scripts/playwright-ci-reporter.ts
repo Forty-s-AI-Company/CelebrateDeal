@@ -42,6 +42,24 @@ function sanitizedLine(value: unknown) {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 1_000_000 ? value : 1;
 }
 
+const maxSummaryTitleLength = 120;
+
+/**
+ * Test titles are author-written but may embed dynamic values, so one is shown
+ * only when it looks like plain prose: no key/value or URL punctuation, no
+ * long opaque runs and no long digit runs. Anything else is withheld.
+ */
+export function sanitizedTestTitle(value: unknown) {
+  if (typeof value !== "string") return null;
+  const title = value.replace(/\s+/gu, " ").trim();
+  if (title.length === 0 || title.length > maxSummaryTitleLength) return null;
+  if (/[:=@<>{}|`$;\\]|\/\//u.test(title)) return null;
+  if (/[A-Za-z0-9_-]{24,}/u.test(title) || /[0-9]{8,}/u.test(title)) return null;
+  if (/(?:secret|token|password|bearer|api[_ -]?key|cookie)/iu.test(title)) return null;
+  if (/[\u0000-\u001f\u007f]/u.test(title)) return null;
+  return title;
+}
+
 function sanitizedRetry(value: unknown) {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100 ? value : 0;
 }
@@ -144,7 +162,8 @@ function finalAnnotationStatus(test: TestCase): AnnotationStatus | null {
 }
 
 /**
- * CI-only reporter: never forwards test titles, error messages, stack traces,
+ * CI-only reporter: forwards a test title only in the final failure summary and
+ * only when it passes sanitizedTestTitle; never forwards error messages, stack traces,
  * body output, attachments, or arbitrary paths into GitHub annotations.
  */
 export default class SanitizedPlaywrightCiReporter implements Reporter {
@@ -185,6 +204,7 @@ export default class SanitizedPlaywrightCiReporter implements Reporter {
     let failed = 0;
     let timedout = 0;
     let flaky = 0;
+    const failures: string[] = [];
 
     for (const test of this.tests.values()) {
       const status = finalAnnotationStatus(test);
@@ -237,7 +257,19 @@ export default class SanitizedPlaywrightCiReporter implements Reporter {
       if (!annotation) continue;
       const first = test.results[0];
       const firstStatus = first && ["passed", "failed", "timedOut", "skipped", "interrupted"].includes(first.status) ? first.status : "unknown";
+      const summaryFile = sanitizedTestPath(test.location.file);
+      if (summaryFile && status !== "flaky") {
+        const title = sanitizedTestTitle(test.title) ?? "(title withheld)";
+        failures.push(`${summaryFile}:${sanitizedLine(test.location.line)} ${title} [${status}]`);
+      }
       this.write(`${annotation} first_status=${firstStatus} first_duration_ms=${sanitizedDuration(first?.duration)}\n`);
+    }
+
+    if (failures.length > 0) {
+      // Plain, greppable list at the end of the log (annotations can be collapsed).
+      this.write(`playwright failed tests (${failures.length}):
+${failures.map((entry) => `  FAILED ${entry}
+`).join("")}`);
     }
 
     const status = result.status === "passed" || result.status === "failed" || result.status === "timedout" || result.status === "interrupted"

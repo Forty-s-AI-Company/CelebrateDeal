@@ -5,6 +5,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
@@ -147,7 +148,7 @@ export default async function AffiliateCommissionsPage({
                       </td>
                       <td className="px-5 py-4">{commission.commissionRateBps / 100}%</td>
                       <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(commission.commissionAmountCents)}</td>
-                      <td className="px-5 py-4"><Badge tone={statusTone(commission.status)}>{commission.status}</Badge></td>
+                      <td className="px-5 py-4"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge></td>
                       <td className="px-5 py-4 text-slate-500">{formatDateTime(commission.attributedAt)}</td>
                       </tr>
                     );
@@ -159,7 +160,7 @@ export default async function AffiliateCommissionsPage({
       )}
 
       {payouts.length === 0 ? (
-        <div className="mt-6"><EmptyState title="尚無分潤月結" description="佣金進入鎖帳後，系統會依推廣者與月份建立可追蹤的 payout。" /></div>
+        <div className="mt-6"><EmptyState title="尚無分潤月結" description="佣金進入鎖帳後，系統會依推廣者與月份建立可追蹤的出款。" /></div>
       ) : (
           <Card className="mt-6">
             <h2 className="text-lg font-semibold text-slate-950">分潤月結</h2>
@@ -178,11 +179,11 @@ export default async function AffiliateCommissionsPage({
                     <p className="mt-1 text-xs text-slate-500">出款 reference：{payout.outcomeReference ?? "未記錄"}</p>
                     <p className="mt-1 text-xs text-slate-500">付款備註／作廢原因：{payout.outcomeReason ?? "未記錄"}</p>
                     <Link href={`/affiliates/commissions/${encodeURIComponent(payout.id)}`} className="mt-2 inline-flex text-sm font-semibold text-primary hover:underline">
-                      查看帳目與 payout 明細
+                      查看帳目與出款明細
                     </Link>
                   </div>
                   <div className="flex items-center gap-3">
-                    <Badge tone={statusTone(payout.status)}>{payout.status}</Badge>
+                    <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge>
                     {payout.heldAmountCents > 0 ? <p role="status">爭議暫扣：{formatCurrency(payout.heldAmountCents)}</p> : null}
                     <p className="text-lg font-bold text-slate-950">{formatCurrency(Math.max(0, payout.finalAmountCents - payout.heldAmountCents))}</p>
                   </div>

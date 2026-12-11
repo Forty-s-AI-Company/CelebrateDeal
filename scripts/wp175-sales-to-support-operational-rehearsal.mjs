@@ -10,7 +10,7 @@ const receiptPath = resolve(root, ".ai-team/reports/wp175-sales-to-support-opera
 
 const requiredPlanSignals = [
   "平台月費", "內含播放", "內含活動", "內含推廣者", "儲存額度",
-  "平台金流月費", "交易服務費", "超額：", "pending 交易",
+  "平台金流月費", "交易服務費", "超額：", "待付款交易",
 ];
 const forbiddenReceiptKeys = /^(?:email|name|token|cookie|secret|password|card|payload|authorization|environmentValue)$/i;
 

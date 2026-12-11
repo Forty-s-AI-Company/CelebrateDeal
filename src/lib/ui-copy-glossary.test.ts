@@ -72,6 +72,15 @@ describe("使用者可見文案不得使用工程術語", () => {
     expect(findViolations(files)).toEqual([]);
   });
 
+  it("後台與帳務頁的狀態標籤不直接顯示資料庫原始值", () => {
+    const roots = ["src/app/admin", "src/app/(app)/billing", "src/app/(app)/affiliates/commissions"];
+    const offenders = roots
+      .flatMap((root) => walk(path.join(process.cwd(), root)))
+      .filter((file) => />\{[\w.]+\.status\}\s*<\/Badge>/.test(readFileSync(file, "utf8")))
+      .map(rel);
+    expect(offenders).toEqual([]);
+  });
+
   it("白名單內的畫面用 .ts 沒有詞彙表禁用詞", () => {
     expect(findViolations(SCREEN_TEXT_TS_FILES)).toEqual([]);
   });

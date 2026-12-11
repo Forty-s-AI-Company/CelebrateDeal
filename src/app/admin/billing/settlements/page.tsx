@@ -12,6 +12,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -178,9 +179,9 @@ export default async function AdminBillingSettlementsPage({
         </div>
         <form action={generateSettlementAction} className="mt-4 grid gap-3 md:grid-cols-[1.4fr_1fr_auto] md:items-end">
           <CsrfField />
-          <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+          <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
             商家
-            <select name="vendorId" className="h-10 rounded-md border border-border-control bg-white px-3 text-sm">
+            <select name="vendorId" className="h-10 w-full min-w-0 max-w-full truncate rounded-md border border-border-control bg-white px-3 text-sm">
               {vendors.map((vendor) => (
                 <option key={vendor.id} value={vendor.id}>
                   {vendor.name} · {vendor.subscriptions[0]?.plan.name ?? "未設定方案"}
@@ -206,7 +207,7 @@ export default async function AdminBillingSettlementsPage({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-lg font-semibold text-slate-950">{settlement.vendor.name} · {settlement.monthKey}</h2>
-                  <Badge tone={statusTone(settlement.status)}>{settlement.status}</Badge>
+                  <Badge tone={statusTone(settlement.status)}>{statusLabel("finance", settlement.status)}</Badge>
                   {settlement.lockedAt ? <Badge tone="green"><LockKeyhole size={12} /> 已鎖單</Badge> : null}
                 </div>
                 <p className="mt-1 text-sm text-slate-500">

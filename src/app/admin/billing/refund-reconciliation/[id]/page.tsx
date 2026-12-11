@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { CsrfField } from "@/components/csrf-field";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { getDb } from "@/lib/db";
@@ -209,7 +210,7 @@ export default async function AdminBillingRefundReconciliationPage({
         <Card>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-semibold text-slate-950">本機交易</h2>
-            <Badge tone={transaction.status === "refunded" ? "green" : "orange"}>{transaction.status}</Badge>
+            <Badge tone={transaction.status === "refunded" ? "green" : "orange"}>{statusLabel("finance", transaction.status)}</Badge>
           </div>
           <dl className="mt-4 grid gap-3 text-sm">
             <div className="flex justify-between gap-4"><dt className="text-slate-500">商家</dt><dd className="font-semibold text-slate-950">{transaction.vendor.name}</dd></div>

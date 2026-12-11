@@ -1985,7 +1985,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await installOwnerSession(page);
     const response = await page.goto("/admin/billing/platform-referral-payouts");
     expect(response?.status()).toBe(200);
-    await expect(page.getByRole("heading", { name: "Platform referral payable", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "平台推薦應付款", exact: true })).toBeVisible();
 
     let releaseRequest: () => void = () => undefined;
     const requestGate = new Promise<void>((resolve) => { releaseRequest = resolve; });
@@ -2015,7 +2015,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     const pendingKind = await pendingState();
     if (pendingKind === "button") {
       await expect(page.locator('button[aria-busy="true"]:disabled')).toContainText("建立中…");
-      await expect(page.getByRole("status").filter({ hasText: "正在同步平台推薦帳目並建立 payout batch" })).toContainText("正在同步平台推薦帳目並建立 payout batch");
+      await expect(page.getByRole("status").filter({ hasText: "正在同步平台推薦帳目並建立出款批次" })).toContainText("正在同步平台推薦帳目並建立出款批次");
     } else {
       await expect(page.getByRole("heading", { name: "正在載入財務作業資料", exact: true })).toBeVisible();
       await expect(page.locator('section[aria-busy="true"]')).toContainText("完成前不會送出任何財務操作");
@@ -2025,7 +2025,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     releaseRequest();
     await submission;
     await page.waitForURL(/\/admin\/billing\/platform-referral-payouts\?error=conflict$/u);
-    await expect(page.locator('p[role="alert"]')).toContainText("平台推薦 payout 操作未完成");
+    await expect(page.locator('p[role="alert"]')).toContainText("平台推薦出款操作未完成");
     await expectNoBlockingAxeViolations(page);
   });
 

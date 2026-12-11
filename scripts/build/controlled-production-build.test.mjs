@@ -8,6 +8,7 @@ import {
   classifyBuildFailure,
   loadControlledEnvironment,
   nodeModulesSymlinkType,
+  redactBuildDiagnostics,
   runControlledProductionBuild,
   runChild,
   validateControlledEnvironment,
@@ -119,4 +120,39 @@ test("build diagnostics are reduced to fixed categories", () => {
   assert.equal(classifyBuildFailure("Cannot find module next"), "MIRROR_MODULE_RESOLUTION");
   assert.equal(classifyBuildFailure("unexpected output with host-only-sensitive-value"), "BUILD_FAILURE_UNCLASSIFIED");
   assert.equal(classifyBuildFailure("FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\nFailed to type check."), "BUILD_OUT_OF_MEMORY");
+});
+
+test("failed build returns the redacted output tail and a passing build returns none", async () => {
+  const failing = await runControlledProductionBuild({
+    createMirror: async () => join(tmpdir(), "celebratedeal-controlled-build-test-diag-mirror"),
+    run: async (invocation) => {
+      if (invocation.args[1]?.endsWith("preflight.ts")) return { code: 0, signal: null, output: "" };
+      return { code: 1, signal: null, output: `Failed to compile.\nType error: boom\nCRON_SECRET=${controlled.CRON_SECRET}\nleaked ${controlled.CSRF_SECRET} here\n` };
+    },
+  });
+  assert.equal(failing.exitCode, 1);
+  assert.match(failing.diagnosticTail, /Type error: boom/u);
+  assert.ok(!failing.diagnosticTail.includes(controlled.CRON_SECRET));
+  assert.ok(!failing.diagnosticTail.includes(controlled.CSRF_SECRET));
+  assert.match(failing.diagnosticTail, /line withheld/u);
+
+  const passing = await runControlledProductionBuild({
+    createMirror: async () => join(tmpdir(), "celebratedeal-controlled-build-test-pass-mirror"),
+    run: async () => ({ code: 0, signal: null, output: "lots of build output" }),
+  });
+  assert.equal(passing.diagnosticTail, "");
+});
+
+test("redactBuildDiagnostics keeps only the last 200 lines and strips colour codes", () => {
+  const output = Array.from({ length: 500 }, (_, index) => `line ${index}`).join("\n");
+  const tail = redactBuildDiagnostics(output, {}).split("\n");
+  assert.equal(tail.length, 200);
+  assert.equal(tail.at(0), "line 300");
+  assert.equal(tail.at(-1), "line 499");
+  assert.equal(redactBuildDiagnostics("\u001b[31merror\u001b[39m", {}), "error");
+  assert.equal(redactBuildDiagnostics("", {}), "");
+  assert.equal(
+    redactBuildDiagnostics("ok\nDATABASE_URL=postgresql://x\n[FAIL] CSRF_SECRET: missing", { A: "abcdefg" }),
+    "ok\n[line withheld: may contain configuration]\n[FAIL] CSRF_SECRET: missing",
+  );
 });

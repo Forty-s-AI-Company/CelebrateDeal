@@ -1,6 +1,7 @@
 import { LockKeyhole, WalletCards } from "lucide-react";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
@@ -64,7 +65,7 @@ export default async function BillingSettlementsPage() {
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-lg font-semibold text-slate-950">{settlement.monthKey} 月結</h2>
-                    <Badge tone={statusTone(settlement.status)}>{settlement.status}</Badge>
+                    <Badge tone={statusTone(settlement.status)}>{statusLabel("finance", settlement.status)}</Badge>
                     {settlement.lockedAt ? <Badge tone="green"><LockKeyhole size={12} /> 已鎖單</Badge> : null}
                   </div>
                   <p className="mt-1 text-sm text-slate-500">
@@ -89,7 +90,7 @@ export default async function BillingSettlementsPage() {
               {settlement.payoutBatch ? (
                 <div className="rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800">
                   <WalletCards className="mr-2 inline" size={16} />
-                  已連結出款批次 {settlement.payoutBatch.batchNumber}，狀態 {settlement.payoutBatch.status}。
+                  已連結出款批次 {settlement.payoutBatch.batchNumber}，狀態 {statusLabel("finance", settlement.payoutBatch.status)}。
                 </div>
               ) : null}
             </Card>

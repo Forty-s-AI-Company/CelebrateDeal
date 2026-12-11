@@ -8,6 +8,7 @@ import { SupportRefundSelection } from "@/components/support-refund-selection";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { refundSearchHref } from "@/lib/admin-refund-search";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
 import { revealSupportCaseContent } from "@/lib/support-case-pii";
@@ -72,7 +73,7 @@ export default async function AdminSupportHandoffDetailPage({ params, searchPara
       <PageHeader title={`退款交接 ${handoff.supportCase.caseNumber}`} description="此頁記錄 support handoff；實際退款仍由 canonical 退款流程執行。完成交接時可綁定一筆或多筆 processed CommerceOrderRefund。" />
       <div className="mb-4 flex flex-wrap justify-between gap-3">
         <Link href="/admin/support-cases" className="text-sm font-semibold text-primary hover:underline">← 返回退款客服交接</Link>
-        <Badge tone={handoff.status === "completed" ? "green" : handoff.status === "declined" ? "red" : "orange"}>{handoff.status}</Badge>
+        <Badge tone={handoff.status === "completed" ? "green" : handoff.status === "declined" ? "red" : "orange"}>{statusLabel("finance", handoff.status)}</Badge>
       </div>
       {updated ? <p role="status" className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">交接狀態已更新：{updated}</p> : null}
       {error ? <p role="alert" className="mb-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">操作未完成：{error}。請重新確認帳目與目前版本。</p> : null}
