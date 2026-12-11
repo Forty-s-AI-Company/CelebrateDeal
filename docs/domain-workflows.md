@@ -547,6 +547,22 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
     - 每次執行都印一行 `payuni_lost_callback_presubmit=`（WP4 是 `wp4_payuni_presubmit=`，只要頁面等待開始過就印，通過時也印）：`status`（`SETTLED`／`FIELDS_UNSETTLED`／`SUBMIT_DISABLED`／`NETWORK_BUSY`／`UNSTABLE`／`DIALOG_BEFORE_SUBMIT`）、`pageLoad`（`LOADED`／`DOM_ONLY`／`TIMEOUT`／`FAILED`）、四欄的 true/false、按鈕是否 enabled、進行中與被忽略的 PayUni 請求數（`payuniInflight`／`payuniIgnored`）、送出前的 dialog 數（`dialogsBeforeSubmit`）、「確定」是否可見（`confirmationVisible`）、等了幾毫秒與檢查次數，用來比較成功與失敗的 run。送出後遇到任何對話框仍然停下，不點「確定」、不重送。
 - **凍結商家**：與 PayUni 回呼完全相同——照常查詢與入帳（交易、訂單、佣金、月結資料），數位／課程權限留在 pending、`payment.paid` 事件標 `fulfillmentHeld`、不跑 `payment_paid` 自動化；解除凍結時由既有流程開通。理由：錢已經被收，凍結只擋交付，不能讓已付款的買家停在「未付款」。
 
+### 退款搜尋與處理中退款清單（A6 R-09）
+
+平台財務用 `/admin/billing/refunds` 找出任何日期的交易並建立退款，頁首另列所有尚未確認結果的退款。讀取邏輯在 `src/lib/admin-refund-search.ts`，頁面是 `src/app/admin/billing/refunds/page.tsx`。
+
+- **入口與權限**：頁面以 `requireFinanceAdmin()` 把關，只有平台管理員（`isPlatformAdmin`）且已設定 MFA 的人進得來；商家的 owner／admin／accountant 不行（他們用租戶範圍的 `/billing`）。這頁**刻意是跨商家的平台頁面**，查詢不綁單一商家；商家篩選只縮小清單，不授權。從財務總覽 `/admin/billing/dashboard` 連入。
+- **搜尋條件**（GET 參數）：
+  - `q`：訂單編號、金流交易編號（`providerTradeNo`）或客服案件編號，需完整輸入、最長 128 字元；訂單與案件編號系統產生的是大寫，貼上小寫會一併比對大寫版本。案件編號會帶出該案件的退款交接交易與訂單主要付款交易（案件最多取 10 筆）。
+  - `status`：只有 `paid`、`partially_refunded`、`refunded`；`vendor`：商家 id（最長 64 字元）；`from`／`to`：付款日期（台灣時間、含當日，格式 YYYY-MM-DD，不存在的日期會被忽略）。
+  - **必須至少有 `q`、`status`、`vendor` 其中之一才會讀資料庫**；只有日期時不查詢，頁面提示要搭配其他條件（沒有以 `occurredAt` 開頭的索引，只靠日期會掃全部商家的付款）。
+  - 結果依付款時間由新到舊，每頁 20 筆；商家下拉最多列 500 家，網址上不在清單內的商家 id 仍會當作有效篩選。
+- **處理中的退款**：`RefundRecord.status = "pending"`＝退款已送出給付款服務、結果尚未確認的保留紀錄；全平台、不限日期、依建立時間最舊的排最前，每頁 20 筆，分頁參數 `pendingPage`，與搜尋結果的 `page` 各自獨立。每筆顯示訂單編號（沒有則金流交易編號或交易 id）、商家、退款金額、建立時間與已等待時間，並連到 `/admin/billing/refund-reconciliation/<交易 id>` 的退款對帳頁。等待超過 24 小時（`PENDING_REFUND_OVERDUE_HOURS`）以紅色標示，**只是畫面標示**：正式環境沒有排程可以據此告警（R-02）。
+- **與退款流程的關係**：搜尋結果列中，交易有 `pending` 退款時不顯示退款表單（結果確認前不能再送新的退款），PayUni 交易另給「開啟退款對帳」連結；`paid`／`partially_refunded` 且已退金額小於付款金額才顯示退款表單（`RefundTransactionForm`）；其餘顯示「此交易目前不可建立新退款」。退款金額與費用的驗證、PayUni 退款與記帳都不在這頁，仍由退款動作與對帳頁處理，這頁只讀紀錄。付款後商品已售完的退款工作在 A8 待人工對帳清單，不在「處理中的退款」；頁首有開啟中的售完工作時顯示「超賣待退款 N 筆」連到 `/admin/billing/webhooks?filter=oversold`，該交易的結果列會預填全額退款與兩項費用（見〈付款後商品已售完〉、〈售完退款與月結〉）。
+- **索引與限制**：四個 CONCURRENTLY 索引各自是單一陳述式的 migration（`20261205120000`–`20261205120300`）：`PaymentTransaction(orderNumber)`、`PaymentTransaction(providerTradeNo)`、`RefundRecord(status, createdAt)`、`SupportCase(caseNumber)`，都不以 `vendorId` 開頭，因為這頁跨商家查詢；`schema.prisma` 有對應的 `@@index`，`src/lib/refund-search-index-schema-contract.test.ts` 鎖定 migration 與 schema 一致。分頁是 offset 式，頁碼上限 500；搜尋與清單各自另外 `count` 一次。頁面的資料庫讀取是依序執行，不平行（staging 的 Transaction Pooler 只有一條連線）。
+- **`pending` 怎麼結束**：PayUni 退款送出前先建立一筆 `pending` 退款保留（`request:` 事件 id）。PayUni 明確回成功時，同一交易內改成 `processed` 並更新交易為 `refunded`／`partially_refunded`（`src/lib/payuni-refund-execution.ts`）；PayUni 明確拒絕（請求格式類錯誤）改成 `failed`；逾時或結果不明時保留 `pending` 並改標 `ambiguous:`，等退款對帳（`reconcilePayUniRefund`）依 PayUni 查詢結果結案。若 PayUni 一再確認沒有退款，財務管理員可在保留建立 36 小時後（24 小時窗口加兩次間隔 6 小時的確認）手動釋放，改成 `failed`（`src/lib/payuni-refund-hold-release.ts`，F-046）。
+- **相關檔案**：`src/app/admin/billing/refunds/page.tsx`、`src/lib/admin-refund-search.ts`、`src/lib/oversold-refund-prefill.ts`、`src/app/admin/billing/refund-reconciliation/[id]/page.tsx`、`src/lib/refund-search-index-schema-contract.test.ts`、`prisma/migrations/20261205120000_payment_transaction_order_number_idx` 至 `20261205120300_support_case_case_number_idx`。
+
 ## 租戶與權限
 
 從已驗證使用者、active membership、current vendor、platform role 與 capability 追到最後一個 DB 操作。每個輸入 ID 及 relation connect 必須以 compound ownership predicate 或 server-side ownership check 綁定；不先做 global query 再於記憶體過濾。
