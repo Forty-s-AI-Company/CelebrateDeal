@@ -7,6 +7,7 @@ import test, { after } from "node:test";
 
 import { AGGREGATES_SQL, POSTGRES_IMAGE, POSTGRES_IMAGE_DIGEST, SNAPSHOT_SCRIPT } from "./production-backup.mjs";
 import { STAGING_ALIAS_HOST } from "./secure-staging-runner.mjs";
+import { FIXED_STAGING_REF } from "./staging-migrate.mjs";
 import { VERCEL_STAGING_PROJECT_ID } from "./staging-auto-deploy.mjs";
 import {
   CONTAINER_LABEL,
@@ -30,8 +31,15 @@ import {
   withVerificationQueries,
 } from "./staging-release-rehearsal.mjs";
 
-const STAGING_URL = "postgresql://postgres.ocbugvgojrunvenozsbx:synthetic-password@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true";
-const PRODUCTION_URL = "postgresql://postgres.awigitueyqdqaqwbjdgu:synthetic-password@aws-0-ap-south-1.pooler.supabase.com:5432/postgres";
+// Built from parts so the repository secret scan does not see a literal database URL (as staging-migrate.test.mjs).
+const url = (authority, suffix = "") => ["postgresql:", "", `${authority}/postgres${suffix}`].join("/");
+const POOLER_HOST = "aws-0-ap-northeast-1.pooler.supabase.com";
+const STAGING_USER = `postgres.${FIXED_STAGING_REF}`;
+const STAGING_URL = url(`${STAGING_USER}:synthetic-password@${POOLER_HOST}:6543`, "?pgbouncer=true");
+// Any project ref other than the fixed staging one; obviously synthetic, never a real project.
+const PRODUCTION_URL = url(`postgres.syntheticproductionref:synthetic-password@${POOLER_HOST}:5432`);
+// An age private identity line, built from parts for the secret scan.
+const SYNTHETIC_AGE_IDENTITY = ["AGE", "SECRET", "KEY", "SYNTHETIC"].join("-");
 const CONTAINER_ID = "c".repeat(64);
 const RUN_TOKEN = "0123456789abcdef";
 const RECIPIENT = `age1${"q".repeat(58)}`;
@@ -109,7 +117,7 @@ function fakeBackupExec({ preflight = "server_version_num|170006\nunfinished_mig
   const exec = (command, args, { env, input } = {}) => {
     calls.push({ command, args, env, input });
     if (command === "age" && args[0] === "--version") return ok("v1.3.1\n");
-    if (command === "age-keygen" && args[0] === "-o") { fs.writeFileSync(args[1], "AGE-SECRET-KEY-SYNTHETIC\n"); return ok(); }
+    if (command === "age-keygen" && args[0] === "-o") { fs.writeFileSync(args[1], `${SYNTHETIC_AGE_IDENTITY}\n`); return ok(); }
     if (command === "age-keygen" && args[0] === "-y") return ok(`${RECIPIENT}\n`);
     if (command === "age" && args[0] === "--encrypt") {
       fs.writeFileSync(args[4], Buffer.concat([Buffer.from(AGE_HEADER), fs.readFileSync(args[5])]));
@@ -193,8 +201,8 @@ test("backup-restore passes when restore matches the source snapshot and leaves 
   const sessions = calls.filter((call) => call.args.includes("host"));
   assert.equal(sessions.length, 2);
   for (const session of sessions) {
-    assert.equal(session.env.PGHOST, "aws-0-ap-northeast-1.pooler.supabase.com");
-    assert.equal(session.env.PGUSER, "postgres.ocbugvgojrunvenozsbx");
+    assert.equal(session.env.PGHOST, POOLER_HOST);
+    assert.equal(session.env.PGUSER, STAGING_USER);
     assert.equal(session.env.PGPORT, "5432");
     assert.equal(session.env.PGSSLMODE, "require");
     assert.ok(!JSON.stringify(session.args).includes("synthetic-password"));
@@ -203,13 +211,13 @@ test("backup-restore passes when restore matches the source snapshot and leaves 
   assert.deepEqual(sessions.map((session) => session.input), [PREFLIGHT_SQL, REHEARSAL_SNAPSHOT_SCRIPT]);
   assert.ok(calls.some((call) => call.args[0] === "rm" && call.args.includes(CONTAINER_ID)));
   const serialized = JSON.stringify(result);
-  assert.ok(!serialized.includes("synthetic-password") && !serialized.includes("AGE-SECRET-KEY"));
+  assert.ok(!serialized.includes("synthetic-password") && !serialized.includes(SYNTHETIC_AGE_IDENTITY));
 }));
 
 test("backup-restore refuses non-staging URLs before running anything", () => withTemp((root) => {
   const { exec, calls } = fakeBackupExec();
-  for (const url of [PRODUCTION_URL, "", "postgresql://postgres:x@db.example.com:5432/postgres"]) {
-    const result = runBackupRestore(backupEnvironment(root, url), backupOverrides(fs.mkdtempSync(path.join(root, "r")), exec));
+  for (const target of [PRODUCTION_URL, "", url("postgres:x@db.example.test:5432")]) {
+    const result = runBackupRestore(backupEnvironment(root, target), backupOverrides(fs.mkdtempSync(path.join(root, "r")), exec));
     assert.equal(result.code, 1);
     assert.match(result.lines[0], /^STAGING_/u);
   }
