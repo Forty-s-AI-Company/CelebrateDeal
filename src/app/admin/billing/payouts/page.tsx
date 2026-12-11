@@ -96,7 +96,7 @@ export default async function AdminBillingPayoutsPage({
                       <th className="px-5 py-3">戶名</th>
                       <th className="px-5 py-3">金額</th>
                       <th className="px-5 py-3">狀態</th>
-                      <th className="px-5 py-3">出款 reference</th>
+                      <th className="px-5 py-3">出款編號</th>
                       <th className="px-5 py-3">失敗原因</th>
                       <th className="px-5 py-3">操作</th>
                     </tr>
@@ -134,7 +134,7 @@ export default async function AdminBillingPayoutsPage({
                                   <CsrfField />
                                   <input type="hidden" name="id" value={item.id} />
                                   <input type="hidden" name="status" value="paid" />
-                                  <input name="outcomeReference" required maxLength={200} placeholder="人工出款 reference" className="h-9 w-44 rounded-md border border-border px-2 text-xs" />
+                                  <input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-44 rounded-md border border-border px-2 text-xs" />
                                   <FormSubmitButton
                                     pendingChildren="更新中…"
                                     pendingMessage="正在記錄平台出款結果，請勿重複送出。"

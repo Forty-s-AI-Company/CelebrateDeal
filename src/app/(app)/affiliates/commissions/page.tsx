@@ -115,8 +115,8 @@ export default async function AffiliateCommissionsPage({
                     <th className="px-5 py-3">推廣碼</th>
                     <th className="px-5 py-3">層級</th>
                     <th className="px-5 py-3">訂單</th>
-                    <th className="px-5 py-3">Gross 分潤基礎</th>
-                    <th className="px-5 py-3">Net reference</th>
+                    <th className="px-5 py-3">分潤基礎金額</th>
+                    <th className="px-5 py-3">參考淨額</th>
                     <th className="px-5 py-3">比例</th>
                     <th className="px-5 py-3">佣金</th>
                     <th className="px-5 py-3">狀態</th>
@@ -176,7 +176,7 @@ export default async function AffiliateCommissionsPage({
                     <p className="font-semibold text-slate-950">{payout.monthKey} · {payout.affiliate?.name ?? "未綁定推廣者"}</p>
                     <p className="mt-1 text-sm text-slate-500">調整 {formatCurrency(payout.adjustmentAmountCents)}</p>
                     {payout.paidNetAmountCents != null ? <p className="mt-1 text-sm">已記錄實領金額：{formatAffiliateRemuneration(payout.paidNetAmountCents)}</p> : null}
-                    <p className="mt-1 text-xs text-slate-500">出款 reference：{payout.outcomeReference ?? "未記錄"}</p>
+                    <p className="mt-1 text-xs text-slate-500">出款編號：{payout.outcomeReference ?? "未記錄"}</p>
                     <p className="mt-1 text-xs text-slate-500">付款備註／作廢原因：{payout.outcomeReason ?? "未記錄"}</p>
                     <Link href={`/affiliates/commissions/${encodeURIComponent(payout.id)}`} className="mt-2 inline-flex text-sm font-semibold text-primary hover:underline">
                       查看帳目與出款明細
@@ -194,7 +194,7 @@ export default async function AffiliateCommissionsPage({
                     && payout.finalAmountCents > 0
                     && payout.finalAmountCents === payout.commissionAmountCents + payout.adjustmentAmountCents ? (
                     <div className="grid gap-2 md:col-span-3 md:grid-cols-[1fr_auto] md:items-end">
-                      <p className="text-sm text-slate-600">商家完成自行付款後，請留下人工出款 reference 與付款備註；若作廢，系統會沖回尚未支付的佣金並同步更新聯盟月結狀態。</p>
+                      <p className="text-sm text-slate-600">商家完成自行付款後，請留下人工出款編號 與付款備註；若作廢，系統會沖回尚未支付的佣金並同步更新聯盟月結狀態。</p>
                       <div className="flex flex-wrap gap-2">
                         {canRecordPayment ? <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-end gap-2">
                           <CsrfField />
@@ -205,7 +205,7 @@ export default async function AffiliateCommissionsPage({
                             <input type="hidden" name="paidNetAmountCents" value={snapshot.netPayoutAmountCents} />
                             <label className="text-sm"><input type="checkbox" name="paidNetConfirmed" required /> 確認已實際支付實領金額 {formatAffiliateRemuneration(snapshot.netPayoutAmountCents)}</label>
                           </> : null}
-                          <input name="outcomeReference" required maxLength={200} placeholder="人工出款 reference" aria-label="人工出款 reference" className="h-9 w-40 rounded-md border border-border px-2 text-xs" />
+                          <input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" aria-label="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" />
                           <input name="reason" required maxLength={500} placeholder="付款備註" aria-label="付款備註" className="h-9 w-32 rounded-md border border-border px-2 text-xs" />
                           <FormSubmitButton
                             pendingChildren="記錄中…"

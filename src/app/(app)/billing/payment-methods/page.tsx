@@ -8,6 +8,7 @@ import { requireVendorFinance } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { getPaymentProvider } from "@/lib/payment-providers";
 import { formatDateTime } from "@/lib/format";
+import { paymentProviderLabel } from "@/lib/status-labels";
 import { hasPaymentMethodSetupCapability } from "@/lib/payment-method-setup";
 import { payUniLiveProbeAvailable } from "@/lib/payuni-live-probe";
 import { revokePaymentMethodReferenceAction } from "@/app/actions/payment-method-actions";
@@ -189,7 +190,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
           <p className="text-sm font-medium text-slate-500">目前付款服務</p>
-          <p className="mt-2 text-xl font-semibold text-slate-950">{provider.id}</p>
+          <p className="mt-2 text-xl font-semibold text-slate-950">{paymentProviderLabel(provider.id)}</p>
           <div className="mt-2"><Badge tone={provider.available ? "green" : "orange"}>{provider.available ? "可發起設定" : "尚未提供設定流程"}</Badge></div>
         </Card>
         <Card>
@@ -262,7 +263,7 @@ export default async function PaymentMethodsPage({ searchParams }: PaymentMethod
               <div key={reference.id} className="grid gap-2 rounded-md border border-border p-4 md:grid-cols-[1fr_auto] md:items-center">
                 <div>
                   <p className="font-medium text-slate-950">{reference.scopeType === "VENDOR" ? "商家平台服務付款方式" : membershipNames.get(reference.membershipId ?? "") ?? "成員付款方式"}</p>
-                  <p className="mt-1 text-xs text-slate-500">付款服務：{reference.providerName} · 建立於 {formatDateTime(reference.createdAt)}</p>
+                  <p className="mt-1 text-xs text-slate-500">付款服務：{paymentProviderLabel(reference.providerName)} · 建立於 {formatDateTime(reference.createdAt)}</p>
                   <p className="mt-1 text-xs text-slate-500">最近檢查時間：{reference.lastValidatedAt ? formatDateTime(reference.lastValidatedAt) : "尚無時間紀錄"}{reference.expiresAt ? ` · 到期 ${formatDateTime(reference.expiresAt)}` : ""}</p>
                 </div>
                 <div className="flex items-center gap-3">

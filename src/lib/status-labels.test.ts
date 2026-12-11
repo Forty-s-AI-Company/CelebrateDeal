@@ -17,7 +17,7 @@ describe("statusLabel", () => {
         expect(statusLabel(kind as keyof typeof STATUS_LABELS, value)).toBe(label);
       }
     }
-    expect(statusLabel("live", "weird_state")).toBe("未知狀態");
+    expect(statusLabel("live", "weird_state")).toBe("其他（weird_state）");
     expect(statusLabel("live", null)).toBe("—");
   });
 });

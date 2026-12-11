@@ -195,8 +195,8 @@ describe("/admin/billing/refund-reconciliation/[id] route", () => {
       searchParams: Promise.resolve({ status: "nothing_pending" }),
     }));
 
-    expect(html).toContain("目前沒有可執行的 pending reservation");
-    expect(html).toContain("目前沒有可安全對帳的 pending reservation");
+    expect(html).toContain("目前沒有可執行的 處理中退款保留金額");
+    expect(html).toContain("目前沒有可安全對帳的 處理中退款保留金額");
     expect(html).not.toContain("執行 Sandbox 終態對帳");
     expect(mocks.getPaymentProvider).not.toHaveBeenCalled();
   });
@@ -261,7 +261,7 @@ describe("/admin/billing/refund-reconciliation/[id] route", () => {
     expect(providerQuery).not.toHaveBeenCalled();
   });
 
-  it("does not query PayUni for a partially refunded transaction with no pending reservation", async () => {
+  it("does not query PayUni for a partially refunded transaction with no 處理中退款保留金額", async () => {
     const element = await AdminBillingRefundReconciliationPage({
       params: Promise.resolve({ id: transaction.id }),
       searchParams: Promise.resolve({}),

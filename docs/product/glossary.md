@@ -32,6 +32,11 @@
 | Live Commerce OS | 直播成交平台 | |
 | payable／read model | 應付款／彙總資料 | 後台帳務頁 |
 | payout／outcome／batch | 出款／結果／批次 | |
+| gross／net reference／snapshot | 銷售總額／參考淨額／出款當時的金額 | 課程出款、分潤頁；「Gross 分潤基礎」寫成「分潤基礎金額」 |
+| recipient／outcome／reference（出款） | 收款人／出款結果／出款編號 | 「人工 reference」寫成「人工出款編號」 |
+| confirmed／pending（訂單統計） | 已確認／待確認 | |
+| 付款服務代碼（demo、payuni…） | 示範付款（測試用）／統一金流 PAYUNi | 用 `paymentProviderLabel()`；找不到顯示「其他（代碼）」 |
+| 找不到對照的狀態值 | 其他（代碼） | `statusLabel()` 的回退；新增狀態請補對照 |
 | paid／void（畫面按鈕與狀態） | 已付款／作廢 | 資料庫值不變，畫面一律透過 `statusLabel("finance", …)` 轉換，不直接顯示原始狀態 |
 
 ## 例外

@@ -85,9 +85,9 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
       <PageHeader title={`課程分潤 ${payout.monthKey}`} description="以只增不改的分配紀錄與帳目核對課程分潤、退款、爭議與出款結果。" />
       <div className="mb-4"><Link href="/billing/course-payouts" className="text-sm font-semibold text-primary hover:underline">← 返回課程分潤</Link></div>
       <div className="mb-6 grid gap-4 md:grid-cols-4">
-        <Card><p className="text-sm text-slate-500">Recipient</p><p className="mt-2 font-semibold text-slate-950">{payout.recipient.vendorMember.user.name}</p></Card>
-        <Card><p className="text-sm text-slate-500">Gross</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p></Card>
-        <Card><p className="text-sm text-slate-500">Net reference</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p></Card>
+        <Card><p className="text-sm text-slate-500">收款人</p><p className="mt-2 font-semibold text-slate-950">{payout.recipient.vendorMember.user.name}</p></Card>
+        <Card><p className="text-sm text-slate-500">銷售總額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p></Card>
+        <Card><p className="text-sm text-slate-500">參考淨額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p></Card>
         <Card><p className="text-sm text-slate-500">應付款</p><p className="mt-2 text-xl font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</p><p className="mt-1 text-xs text-slate-500">分潤 {formatCurrency(payout.commissionAmountCents)} · 調整 {formatCurrency(payout.adjustmentAmountCents)}</p></Card>
       </div>
       <Card className="mb-6">
@@ -104,7 +104,7 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
       {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}
       {allocationTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">Allocation 超過 250 筆；金額仍由完整 aggregate 對帳，此頁只顯示最近 250 筆 allocation。</p> : null}
 
-      {allocations.length === 0 ? <EmptyState title="此月份沒有分配帳目" description="目前沒有符合 recipient、商家與交易月份的課程分潤資料。" /> : (
+      {allocations.length === 0 ? <EmptyState title="此月份沒有分配帳目" description="目前沒有符合收款人、商家與交易月份的課程分潤資料。" /> : (
         <div className="grid gap-4">
           {allocations.map((allocation) => {
             const balance = balancesByAllocation.get(allocation.id) ?? 0;
@@ -115,9 +115,9 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
                   <div><h2 className="font-semibold text-slate-950">{allocation.product.name}</h2><p className="mt-1 text-sm text-slate-600">訂單 {allocation.paymentTransaction.orderNumber} · {allocation.recipientRole} · {allocation.shareBps / 100}% · {formatDateTime(allocation.paymentTransaction.occurredAt)}</p></div>
                   <p className="font-bold text-slate-950">Balance {formatCurrency(balance, allocation.currency)}</p>
                 </div>
-                <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><div><dt className="text-slate-500">Gross base</dt><dd className="font-semibold">{formatCurrency(allocation.grossAmountCents, allocation.currency)}</dd></div><div><dt className="text-slate-500">Allocation snapshot</dt><dd className="font-semibold">{formatCurrency(allocation.amountCents, allocation.currency)}</dd></div><div><dt className="text-slate-500">Policy</dt><dd className="font-semibold">v{allocation.policyVersion}</dd></div></dl>
+                <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3"><div><dt className="text-slate-500">分潤基礎金額</dt><dd className="font-semibold">{formatCurrency(allocation.grossAmountCents, allocation.currency)}</dd></div><div><dt className="text-slate-500">分配金額</dt><dd className="font-semibold">{formatCurrency(allocation.amountCents, allocation.currency)}</dd></div><div><dt className="text-slate-500">政策版本</dt><dd className="font-semibold">v{allocation.policyVersion}</dd></div></dl>
                 <div className="mt-4 overflow-x-auto">
-                  <table className="w-full min-w-[840px] text-sm"><thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">Reference</th><th className="px-3 py-2">Dispute case</th></tr></thead><tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : "blue"}>{entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents, allocation.currency)}</td><td className="px-3 py-2">{entry.providerName}</td><td className="break-all px-3 py-2 text-slate-600">{entry.eventIdentity}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody></table>
+                  <table className="w-full min-w-[840px] text-sm"><thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">出款編號</th><th className="px-3 py-2">Dispute case</th></tr></thead><tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : "blue"}>{entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents, allocation.currency)}</td><td className="px-3 py-2">{entry.providerName}</td><td className="break-all px-3 py-2 text-slate-600">{entry.eventIdentity}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody></table>
                 </div>
               </Card>
             );

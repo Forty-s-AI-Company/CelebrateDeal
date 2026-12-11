@@ -7,7 +7,7 @@ import ts from "typescript";
 
 /** 不分大小寫的工程詞。 */
 const FORBIDDEN_INSENSITIVE =
-  /(provider|ledger|session|slug|payload|webhook|admission|heartbeat|fail[- ]closed|immutable|basis points?|workspace|release gate|release owner|\bSLA\b|streamKey|ISO 4217|\bref\b|\btoken\b|append-only|\bVOD\b|Live Input|\bF\/G\b|\bpayables?\b|\bvoid(?:ed)?\b|\bpaid\b|\bpayouts?\b|read model)/i;
+  /(provider|ledger|session|slug|payload|webhook|admission|heartbeat|fail[- ]closed|immutable|basis points?|workspace|release gate|release owner|\bSLA\b|streamKey|ISO 4217|\bref\b|\btoken\b|append-only|\bVOD\b|Live Input|\bF\/G\b|\bpayables?\b|\bvoid(?:ed)?\b|\bpaid\b|\bpayouts?\b|read model|\bgross\b|net reference|\brecipient\b|\boutcome\b|\breference\b|\bsnapshot\b|\bconfirmed\b|\bpending\b|\bbatch\b)/i;
 
 /**
  * 區分大小寫的新增詞（避免誤抓一般英文小寫字，例如識別字或 CSS 類別）。

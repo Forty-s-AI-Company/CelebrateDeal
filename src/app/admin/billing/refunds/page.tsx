@@ -20,17 +20,9 @@ import {
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { statusLabel } from "@/lib/status-labels";
 import { openOversoldReconciliationWhere } from "@/lib/payment-webhook-manual-reconciliation";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
-
-const STATUS_LABELS: Record<string, string> = {
-  paid: "已付款",
-  partially_refunded: "部分退款",
-  refunded: "已全額退款",
-  pending: "待付款",
-  failed: "付款失敗",
-  expired: "已逾時",
-};
 
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
@@ -113,7 +105,7 @@ function SearchForm({ filters, vendors }: { filters: RefundSearchFilters; vendor
           <label htmlFor="refund-search-status" className="text-xs font-medium text-slate-600">狀態</label>
           <select id="refund-search-status" name="status" defaultValue={filters.status ?? ""} className={fieldClass}>
             <option value="">全部</option>
-            {REFUND_SEARCH_STATUSES.map((status) => <option key={status} value={status}>{STATUS_LABELS[status]}</option>)}
+            {REFUND_SEARCH_STATUSES.map((status) => <option key={status} value={status}>{statusLabel("refundTransaction", status)}</option>)}
           </select>
         </div>
         <div className="grid gap-1">
@@ -249,7 +241,7 @@ export default async function AdminBillingRefundsPage({ searchParams }: {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="font-semibold text-slate-950 [overflow-wrap:anywhere]">{transaction.orderNumber ?? transaction.providerTradeNo ?? transaction.id}</p>
-                      <Badge tone={statusTone(transaction.status)}>{STATUS_LABELS[transaction.status] ?? transaction.status}</Badge>
+                      <Badge tone={statusTone(transaction.status)}>{statusLabel("refundTransaction", transaction.status)}</Badge>
                       {transaction._count.refunds > 0 ? <Badge tone="orange">有處理中退款</Badge> : null}
                     </div>
                     <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">

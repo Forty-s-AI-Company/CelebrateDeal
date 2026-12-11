@@ -40,7 +40,7 @@ export default async function AdminCoursePayoutsPage({
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card><p className="text-sm font-medium text-slate-500">待處理筆數</p><p className="mt-2 text-3xl font-bold text-slate-950">{pending.length}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">待處理金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(pendingAmount)}</p></Card>
-        <Card><p className="text-sm font-medium text-slate-500">資料邊界</p><p className="mt-2 text-sm text-slate-600">人工覆核／reference；不讀取或保存銀行密碼資料。</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">資料邊界</p><p className="mt-2 text-sm text-slate-600">人工覆核／出款編號；不讀取或保存銀行密碼資料。</p></Card>
       </div>
 
       {payouts.length === 0 ? (
@@ -48,7 +48,7 @@ export default async function AdminCoursePayoutsPage({
       ) : (
         <Card className="overflow-x-auto p-0">
           <table className="w-full min-w-[1280px] text-sm">
-            <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">月份／商家</th><th className="px-5 py-3">Recipient</th><th className="px-5 py-3">Gross 分潤基礎</th><th className="px-5 py-3">Net 參考</th><th className="px-5 py-3">應付款</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">Outcome</th><th className="px-5 py-3">操作</th></tr></thead>
+            <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">月份／商家</th><th className="px-5 py-3">收款人</th><th className="px-5 py-3">分潤基礎金額</th><th className="px-5 py-3">參考淨額</th><th className="px-5 py-3">應付款</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">出款結果</th><th className="px-5 py-3">操作</th></tr></thead>
             <tbody className="divide-y divide-border">
               {payouts.map((payout) => {
                 const recipient = payout.recipient.vendorMember.user;
@@ -64,7 +64,7 @@ export default async function AdminCoursePayoutsPage({
                     <td className="px-5 py-4">
                       {payout.status === "pending" ? (
                         <div className="grid gap-2">
-                          <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工 reference" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄課程出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆課程出款標記為已付款？" className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700">記錄已付款</FormSubmitButton></form>
+                          <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄課程出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆課程出款標記為已付款？" className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700">記錄已付款</FormSubmitButton></form>
                           <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢課程出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆課程出款？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-700">記錄作廢</FormSubmitButton></form>
                         </div>
                       ) : null}

@@ -393,11 +393,11 @@ export default async function LiveAnalyticsPage({ params }: { params: Promise<{ 
       <section className="mt-6" aria-labelledby="affiliate-attribution-title">
         <Card>
           <h2 id="affiliate-attribution-title" className="text-lg font-semibold text-slate-950">聯盟來源</h2>
-          <p className="mt-1 text-sm text-slate-500">只統計本場直播、目前商家的點擊、報名與伺服器歸因訂單。Confirmed 為已成交；Pending 為未成交（待付款、失敗、取消或售完退款）。</p>
+          <p className="mt-1 text-sm text-slate-500">只統計本場直播、目前商家的點擊、報名與伺服器歸因訂單。「已確認」為已成交；「待確認」為未成交（待付款、失敗、取消或售完退款）。</p>
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[760px] text-left text-sm">
               <thead><tr className="border-b border-border text-slate-500"><th className="p-2">推廣夥伴</th><th className="p-2">專屬點擊</th><th className="p-2">報名</th><th className="p-2">成交訂單</th><th className="p-2">貢獻金額</th><th className="p-2">轉換率</th><th className="p-2">對帳狀態</th></tr></thead>
-              <tbody>{affiliateAttribution.map((row) => <tr key={row.attributionKey} className="border-b border-border last:border-0"><td className="p-2 font-medium text-slate-900">{row.name}</td><td className="p-2">{row.clicks}</td><td className="p-2">{row.registrations}</td><td className="p-2">{row.confirmedOrders}</td><td className="p-2">{formatTwd(row.confirmedGrossCents)}</td><td className="p-2">{row.conversionRate}%</td><td className="p-2"><Badge tone={row.pendingOrders > 0 ? "orange" : "green"}>{row.confirmedOrders} Confirmed · {row.pendingOrders} Pending</Badge></td></tr>)}</tbody>
+              <tbody>{affiliateAttribution.map((row) => <tr key={row.attributionKey} className="border-b border-border last:border-0"><td className="p-2 font-medium text-slate-900">{row.name}</td><td className="p-2">{row.clicks}</td><td className="p-2">{row.registrations}</td><td className="p-2">{row.confirmedOrders}</td><td className="p-2">{formatTwd(row.confirmedGrossCents)}</td><td className="p-2">{row.conversionRate}%</td><td className="p-2"><Badge tone={row.pendingOrders > 0 ? "orange" : "green"}>{row.confirmedOrders} 已確認 · {row.pendingOrders} 待確認</Badge></td></tr>)}</tbody>
             </table>
             {affiliateAttribution.length === 0 ? <p role="status" className="py-4 text-sm text-slate-500">目前沒有推廣夥伴歸因資料。</p> : null}
           </div>
