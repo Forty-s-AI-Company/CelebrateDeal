@@ -1,0 +1,270 @@
+name: Staging load test
+
+# A12-02 (R-14 / OPS-10 / OPS-11): bounded load test of the live viewer and
+# buyer API on the fixed staging alias. Runbook: docs/runbooks/staging-load-test.md
+# - Manual only, from the protected master branch. Never Production: the
+#   runner's only remote target is the staging alias written in
+#   scripts/staging-load-test.mjs, and every shard first proves through
+#   /api/health that it reached a staging Preview deployment.
+# - prepare creates one synthetic merchant in the staging database; cleanup
+#   deletes it (also when the run fails or is cancelled).
+# - The load shards hold no secret: they call public endpoints only.
+# - Checkout stops at the PayUni Sandbox payment form; nothing is paid.
+# - More than 50 viewers need upstash_isolated_confirmed: the owner has
+#   checked that staging and production use different Upstash databases, so
+#   the run cannot spend the production rate-limit quota.
+on:
+  workflow_dispatch:
+    inputs:
+      viewers:
+        description: Simultaneous viewers (0-300; at most 40 per runner)
+        required: true
+        default: "50"
+        type: string
+      checkouts:
+        description: Simultaneous checkouts, stopped at the payment form (0-30)
+        required: true
+        default: "10"
+        type: string
+      registrations:
+        description: Registrations; each sends one mail to a Resend test address (0-10)
+        required: true
+        default: "0"
+        type: string
+      duration_seconds:
+        description: Seconds of full load after the ramp (30-600)
+        required: true
+        default: "180"
+        type: string
+      ramp_seconds:
+        description: Seconds over which viewers join (0-300; 30 or more recommended)
+        required: true
+        default: "60"
+        type: string
+      upstash_isolated_confirmed:
+        description: Owner confirmed staging and production use different Upstash databases (needed above 50 viewers)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-load-test
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shard_indexes: ${{ steps.plan.outputs.shard_indexes }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      run_id: ${{ steps.run_id.outputs.run_id }}
+    env:
+      LOAD_VIEWERS: ${{ inputs.viewers }}
+      LOAD_CHECKOUTS: ${{ inputs.checkouts }}
+      LOAD_REGISTRATIONS: ${{ inputs.registrations }}
+      LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+      LOAD_RAMP_SECONDS: ${{ inputs.ramp_seconds }}
+      LOAD_UPSTASH_ISOLATED_CONFIRMED: ${{ inputs.upstash_isolated_confirmed }}
+    steps:
+      - name: Checkout protected load runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Test the load runner's safety limits
+        run: node --test scripts/staging-load-test.test.mjs
+
+      - name: Plan bounded shards
+        id: plan
+        run: >-
+          node scripts/staging-load-test.mjs plan
+          --viewers "$LOAD_VIEWERS" --checkouts "$LOAD_CHECKOUTS" --registrations "$LOAD_REGISTRATIONS"
+          --duration-seconds "$LOAD_DURATION_SECONDS" --ramp-seconds "$LOAD_RAMP_SECONDS"
+          --upstash-isolated-confirmed "$LOAD_UPSTASH_ISOLATED_CONFIRMED"
+          --github-output
+
+      - name: Pick the synthetic run id
+        id: run_id
+        run: echo "run_id=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(6).toString("hex"))')" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: Preview – celebrate-deal-staging
+      deployment: false
+    outputs:
+      fixture: ${{ steps.fixture.outputs.fixture }}
+      start_at: ${{ steps.fixture.outputs.start_at }}
+    env:
+      LOAD_RUN_ID: ${{ needs.plan.outputs.run_id }}
+    steps:
+      - name: Checkout protected fixture script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install dependencies and Prisma client before secret injection
+        run: |
+          npm ci --ignore-scripts
+          npx prisma generate
+
+      - name: Create the synthetic load-test merchant
+        id: fixture
+        env:
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+        run: |
+          node --import tsx scripts/staging-load-test-fixture.ts create --target staging --run-id "$LOAD_RUN_ID" --out "$RUNNER_TEMP/fixture.json"
+          echo "fixture=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' "$RUNNER_TEMP/fixture.json")" >> "$GITHUB_OUTPUT"
+          echo "start_at=$(( $(date +%s%3N) + 180000 ))" >> "$GITHUB_OUTPUT"
+
+  load:
+    needs: [plan, prepare]
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    # Up to 5 min waiting for the shared start, 5 min ramp, 10 min load, 1 min hard-stop margin, setup.
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shard_indexes) }}
+    env:
+      LOAD_FIXTURE_JSON: ${{ needs.prepare.outputs.fixture }}
+      LOAD_START_AT: ${{ needs.prepare.outputs.start_at }}
+      LOAD_SHARD: ${{ matrix.shard }}
+      LOAD_VIEWERS: ${{ inputs.viewers }}
+      LOAD_CHECKOUTS: ${{ inputs.checkouts }}
+      LOAD_REGISTRATIONS: ${{ inputs.registrations }}
+      LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+      LOAD_RAMP_SECONDS: ${{ inputs.ramp_seconds }}
+      LOAD_UPSTASH_ISOLATED_CONFIRMED: ${{ inputs.upstash_isolated_confirmed }}
+    steps:
+      - name: Checkout protected load runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Run one shard against the fixed staging alias
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipt"
+          printf '%s' "$LOAD_FIXTURE_JSON" > "$RUNNER_TEMP/fixture.json"
+          node scripts/staging-load-test.mjs run --target staging \
+            --fixture-file "$RUNNER_TEMP/fixture.json" --shard-index "$LOAD_SHARD" --start-at "$LOAD_START_AT" \
+            --viewers "$LOAD_VIEWERS" --checkouts "$LOAD_CHECKOUTS" --registrations "$LOAD_REGISTRATIONS" \
+            --duration-seconds "$LOAD_DURATION_SECONDS" --ramp-seconds "$LOAD_RAMP_SECONDS" \
+            --upstash-isolated-confirmed "$LOAD_UPSTASH_ISOLATED_CONFIRMED" \
+            --out "$RUNNER_TEMP/receipt/shard-$LOAD_SHARD.json"
+
+      - name: Upload sanitized shard receipt
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: celebratedeal-staging-load-test-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    needs: [plan, load]
+    if: ${{ always() && github.ref == 'refs/heads/master' && github.ref_protected && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LOAD_SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+    steps:
+      - name: Checkout protected report script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      # No receipt at all (every shard failed to start) still produces an INCONCLUSIVE report.
+      - name: Download shard receipts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: celebratedeal-staging-load-test-shard-*
+          path: ${{ runner.temp }}/receipts
+
+      - name: Combine receipts into one verdict
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipts" "$RUNNER_TEMP/summary"
+          node scripts/staging-load-test.mjs report --dir "$RUNNER_TEMP/receipts" --expected-shards "$LOAD_SHARD_COUNT" \
+            --out-json "$RUNNER_TEMP/summary/summary.json" --out-md "$RUNNER_TEMP/summary/summary.md"
+          cat "$RUNNER_TEMP/summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload load test summary
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: celebratedeal-staging-load-test-summary
+          path: ${{ runner.temp }}/summary/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Fail unless the verdict is PASS
+        run: node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (r.verdict !== "PASS") { console.error(`verdict ${r.verdict}`); process.exit(1); }' "$RUNNER_TEMP/summary/summary.json"
+
+  cleanup:
+    needs: [plan, prepare, load]
+    if: ${{ always() && github.ref == 'refs/heads/master' && github.ref_protected && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: Preview – celebrate-deal-staging
+      deployment: false
+    env:
+      LOAD_RUN_ID: ${{ needs.plan.outputs.run_id }}
+    steps:
+      - name: Checkout protected fixture script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install dependencies and Prisma client before secret injection
+        run: |
+          npm ci --ignore-scripts
+          npx prisma generate
+
+      # Fails when this run had to suspend a vendor it could not delete (runbook: cleanup failed).
+      - name: Delete the synthetic load-test merchant
+        env:
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+        run: node --import tsx scripts/staging-load-test-fixture.ts cleanup --target staging --run-id "$LOAD_RUN_ID"
