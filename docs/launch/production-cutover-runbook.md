@@ -87,6 +87,7 @@
   - `payuni-payment-callback-runbook.md` §3 舊格式 PayUni paid 事件查詢（應 0 列）。
   - `pg_trgm` 所在 schema（`production-backup-restore-runbook.md` §D：Production 尚未查證）。
   - `_prisma_migrations` 中 `finished_at is null and rolled_back_at is null` 的列數：確認沒有卡住的 failed migration。
+  - `SHOW server_version_num;` 必須 ≥ `150000`：`20261119150000_live_studio_draft_live_vendor_fk` 在 PostgreSQL 15 以下會中止，之後所有 migration 被 P3009 擋住（`prisma-migration-guards-runbook.md` §8；測試站演練見 `docs/runbooks/release-rehearsal.md`）。
 - **驗收證據**：owner 回覆「通過」或貼出 owner 清單（不含資料）；主對話把日期與結果補進 guards runbook §4 與 §6 的表格（Production 列）與 `production-cutover-receipt`。
 - **回滾**：唯讀查詢，無需回滾。查詢不通過時依 runbook 指示處理，**不要部署**。
 

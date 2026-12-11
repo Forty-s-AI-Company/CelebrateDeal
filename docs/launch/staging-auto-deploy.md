@@ -201,3 +201,5 @@ Vercel token 的範圍是整個 team（含正式專案），無法只限單一�
 
 手動回滾：Vercel 測試站專案 → Deployments → 選上一個 READY 的部署 → 指定 alias；或請主對話用同一支 token 處理。
 回滾到較舊的 master commit 後，下一次合併仍會正常往前切換。
+
+`deploy` 成功切換後會把新部署 ID、host 與切換前的部署 ID 寫進 step output（`deployment_id`、`deployment_host`、`previous_deployment_id`）。這個 workflow 不使用它們；`staging-release-rehearsal.yml` 用它們做「切回上一個部署再切回」的回滾演練，見 `docs/runbooks/release-rehearsal.md`。
