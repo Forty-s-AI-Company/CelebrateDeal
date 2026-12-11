@@ -237,6 +237,18 @@ owner 2026-12-09 指示「繼續第十批，其他能自動的都處理」，並
 | 8 | A10-08 | 影片自動刪除重試用盡後，影片列表提示商家並回報一次 error 告警 | 已完成 [#829](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/829)。後續：要不要寄 Email |
 | 9 | A10-09 | 正式站排程 Worker 設定（`[env.production]`）與停擺告警（heartbeat ping） | 已完成 [#830](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/830)。只有設定與文件，尚未部署（見 C 段）。`webhook-retry` 是否排入要看 B03-07 gate |
 
+## A11. 第十一批（2026-12-12，上線演練與小後續）
+
+owner 2026-12-11「開始第十一批」。高風險項獨立審查（A11-01 含複查），同一公開窗口送 CI 並在 staging 實際演練。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A11-01 | 測試站上線流程演練（審查 R-03）：`staging-release-rehearsal.yml`（備份→隔離還原比對→migrate→部署→程式回滾與切回，中途取消會自動切回）＋ `docs/runbooks/release-rehearsal.md` | 已完成 [#833](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/833)（已審查＋複查）。2026-12-12 run 48857010377 全部 PASS：PG 17、179 表／3,502 列一致、回滾 4.9 秒、切回 1.1 秒。未驗證：回滾目標是同一個 commit（舊程式配新 schema 沒驗到）、取消 run 時的自動切回只有測試。後續：正式站部署／回滾 workflow、正式備份排程 |
+| 2 | A11-02 | 新的 Email 變更請求必須記錄驗證方式（DB CHECK，舊列豁免）；同場兩輪同時開獎自動重試 3 次，仍失敗顯示白話訊息 | 已完成 [#832](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/832)（已審查；migration `20261212100000`，staging 已套用） |
+| 3 | A11-03 | 後台與帳務頁狀態改白話（payable、void、paid 等列入詞彙表）；CI 失敗列出測試檔與行號；建置失敗顯示錯誤（遮掉密鑰行）；瀏覽器實測發現的英文標題與手機溢出 | 已完成 [#835](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/835)。後續：`affiliates/[id]` 佣金原始狀態、Reference／Gross 等英文欄位標籤 |
+| 4 | A11-04 | `domain-workflows.md` 補退款搜尋與處理中退款清單 | 已完成 [#834](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/834) |
+| 5 | A11-05 | 第十批功能本機瀏覽器實測（客服改 Email 等待、同意書副本信、影片刪除提示、後台用語、手機版） | 已完成（報告與截圖在本機 `docs/review-2026-12/a11-05-*`，不進 repo）。全部通過，5 個低嚴重度發現已在 A11-03 修掉 2 個（另 2 個為既定例外或資訊）。未驗證：staging、真實信箱、真實 Safari |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -289,6 +301,7 @@ owner 2026-12-09 指示「繼續第十批，其他能自動的都處理」，並
 | A10-09 正式站排程 | 確認正式站網域；在停擺監控服務（例如 Healthchecks.io）建兩個檢查並把網址設成 Worker secret；`wrangler deploy --env production`（步驟在 `ops/cloudflare/scheduled-jobs-worker/README.md`） |
 | A10-07 同意書副本 | staging 實際勾一次同意，確認收到的信排版正常 |
 | A10-03 正式站部署 | 第一次部署這一版時避開進行中的直播 |
+| A11-01 正式站切換前置 | 在 Supabase 正式專案查 `SHOW server_version_num;`（要 ≥ 150000），填 `docs/runbooks/release-rehearsal.md` 第 6 節 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷

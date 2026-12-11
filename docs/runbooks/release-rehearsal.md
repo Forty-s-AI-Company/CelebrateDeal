@@ -195,7 +195,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 
 | 日期 | run id | master commit | PG 版本（server_version_num） | 備份＋還原比對（秒） | migration（秒） | 部署（秒） | 程式回滾（秒） | 回滾目標同一個 commit？ | 切回（秒） | 總耗時 | 結果 | 執行者 | 備註 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| （待執行） | | | | | | | | | | | | | |
+| 2026-12-12 | 48857010377 | d80428b7 | 170006（PG 17） | 61（179 表、3,502 列、194 支 migration 全部一致） | 49（無待套用，`Database schema is up to date!`） | 88 | 4.9 | 是（同一個 commit，只驗證切換機制） | 1.1 | 約 4.5 分鐘 | PASS | Claude（主對話） | 第一次演練；alias-restore 判定已在新部署、未動作 |
 
 欄位來源：備份＋還原比對、程式回滾、切回、回滾目標同一個 commit 取自 Summary 或收據；migration、部署兩欄 Summary 沒有，抄 run 頁面上 `migrate`、`deploy` 兩個 job 的執行時間；總耗時是整個 run 的時間。
 
