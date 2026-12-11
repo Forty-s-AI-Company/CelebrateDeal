@@ -1386,3 +1386,17 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 同 PR 的非 schema 變更：封測合作協議版本 `beta-2026.11.24` → `beta-2026.12.09`（第 5 條），`UserPolicyConsent_version_check` 允許這個字串；既有同意列不動，閘門依新版本要求重新同意。
 - 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a10-07`，`celebratedeal_test`，port 55507）從空庫 forward-apply 全部 migration。測試：`src/lib/policy-consent-copy.db.test.ts`（同意後一封、收件人是同意者登入信箱、版本與全文正確、沒有其他商家資料；未驗證信箱不放商家名稱；商家名稱的換行與控制字元在純文字版變空白、HTML escape；重複與並行送出不重寄；失敗不影響同意、暫時性錯誤等一下再試一次；409 記成 `failed`／`uncertain` 不再當次重試，由排程以同一個 key 補寄；排程補寄、15 分鐘門檻、3 輪後只告警一次、超過 23 小時不補寄、兩輪重疊只寄一次、未設定寄信服務時不動作；舊版本同意不寄；註冊條款副本等信箱驗證後才寄且只寄一次、重設密碼把未驗證信箱變成已驗證時寄一次、早已驗證的帳號重設密碼不寄、hook 出錯不影響驗證；不會寄到別的帳號；成員邀請建立的帳號收到副本、未驗證的既有帳號接受邀請寄一次、早已驗證的既有帳號接受邀請不寄）、`src/lib/account-email-change.db.test.ts`（未驗證帳號變更登入 Email 後寄到新地址一次、早已驗證的帳號不寄）、`src/lib/rls-catalog.db.test.ts`。
 - 目前 177 models、191 個 migration 目錄（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-12 登入 Email 變更請求不得再新增沒有 `verifiedBy` 的列（A11-02，A9-02 review NIT-5）
+
+- `20261212100000_user_email_change_request_verified_by_required`：forward-only、只加一個 CHECK、不改資料，排在 master 最新的 `20261211103000_policy_consent_copy_email` 之後；交易層級 `lock_timeout = 5s`。整支不寫 schema 名稱（CI 在 `wp17_ci`／`wp18_ci` 跑）。
+  - CHECK `UserEmailChangeRequest_verifiedBy_required_check`：`"verifiedBy" IS NOT NULL OR "createdAt" < <cutoff>`。`<cutoff>` 是這支 migration 執行當下的 UTC 時間，由 `DO` 區塊以 `format(%L)` 寫成字面值（各環境的值不同，`pg_dump` 會帶出該字面值；做法同 A10-01 的 `SupportLoginEmailChangeRequest_approval_window_check`）。先 `ADD CONSTRAINT … NOT VALID`，同一檔案內再 `VALIDATE`；cutoff 之前的列一律豁免，所以 `VALIDATE` 一定成功，之後還原同一份備份或批次更新舊列也不會被擋。
+  - 為什麼不用 `NOT NULL` 或不帶時間條件的 `CHECK ("verifiedBy" IS NOT NULL)`：A9-02 之前（以及 A9-02 migration 到新程式上線之間由舊程式）建立的列 `verifiedBy` 為 NULL，之後仍要能被更新（新請求取代時設 `revokedAt`、客服變更登入 Email 設 `revokedAt`／`revertRevokedAt`、還原流程），整列重新檢查會失敗。
+  - 效果：之後新增的程式路徑若漏寫 `verifiedBy`，在建立請求時就失敗（不再只是到確認時才被作廢）；把新列的 `verifiedBy` 改回 NULL 也會失敗。`confirmAccountEmailChange` 的「NULL 就作廢」防線保留，處理 cutoff 之前的舊列。
+  - 限制：豁免條件看 `createdAt`，`createdAt` 由應用程式寫入（`processAccountEmailChangeRequest` 的 `createdAt: now`，與 `verifiedBy` 同一個 create）。**任何程式都不得更新 `UserEmailChangeRequest.createdAt`**（目前沒有這種路徑；只有測試會改）。CHECK 擋的是「漏寫欄位的程式路徑」，擋不住手寫 SQL 同時把 `createdAt` 改到 cutoff 之前。
+  - 鎖：`ADD CONSTRAINT … NOT VALID` 取 `UserEmailChangeRequest` 的 ACCESS EXCLUSIVE（不掃描），`VALIDATE` 掃描小表；兩者都持有到 commit，Email 變更請求的寫入會等這個短 migration。
+- Prisma 6 無法在 schema 表達 CHECK：`schema.prisma` 只更新 `verifiedBy` 的註解（不需重新產生 Prisma Client）；`scripts/prisma-drift-check.mjs` 不 diff CHECK。
+- 部署順序：程式不依賴這支 migration，先後皆可（現行程式本來就一律寫 `verifiedBy`）。回滾程式不需回滾 migration；但**不能回滾到 A9-02（#814）之前、不寫 `verifiedBy` 的版本**，否則建立請求會被 CHECK 擋下（A9-02 之前的版本早已不在任何環境）。
+- 測試同步：既有 DB 測試裡直接建立「沒有 `verifiedBy` 的舊列」的地方改成 `createdAt = 2026-12-01`（`src/lib/account-email-change-legacy-void.db.test.ts` 的 `LEGACY_CREATED_AT`），直接建立新列的測試補 `verifiedBy`（`src/lib/account-email-change.db.test.ts`）。
+- 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a11-02`，`celebratedeal_test`）從空庫 forward-apply 全部 migration。`src/lib/account-email-change-legacy-void.db.test.ts`〈A11-02〉：constraint 已驗證、cutoff 是 migration 執行時間、migration 不含 `public.`；新列缺 `verifiedBy`（model create、raw INSERT、事後改成 NULL）都被擋、帶值則可建立；cutoff 之前的舊列可被新請求取代（`revokedAt`）與手動設 `revertRevokedAt`；**migration 重放**：先拿掉 CHECK、塞一筆 1 分鐘前沒有 `verifiedBy` 的開放列，再執行 migration 原文的 `DO` 區塊與 `VALIDATE`，確認不失敗、舊列仍可作廢、之後的新列缺值被擋（整段 rollback）。既有 email change 相關 DB 測試全數通過。
+- 目前 schema 有 178 個 `model`（以 `^model ` 計）、194 個 `prisma/migrations/*/migration.sql`（含本次一條）；既有 SQL／checksum 不變。

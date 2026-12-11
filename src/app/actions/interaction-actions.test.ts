@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   findQuestion: vi.fn(),
   updateQuestions: vi.fn(),
   updateQuestion: vi.fn(),
+  captureOperationalError: vi.fn(),
 }));
 
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertSecurity }));
@@ -22,6 +24,10 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/auth", () => ({
   requireVendorManager: vi.fn(),
   requireVendorManagerContext: mocks.authContext,
+}));
+vi.mock("@/lib/monitoring", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/monitoring")>()),
+  captureOperationalError: mocks.captureOperationalError,
 }));
 vi.mock("@/lib/audit", () => ({ auditSnapshot: (value: unknown) => value, writeAuditLog: mocks.audit }));
 vi.mock("@/lib/sensitive-data", () => ({
@@ -132,6 +138,87 @@ describe("Live Studio advanced interaction actions", () => {
       where: expect.objectContaining({ id: "response-1", claimTokenHash: null }),
       data: expect.objectContaining({ claimTokenHash: expect.any(String), winnerClaimCodeEncryptedEnvelope: "v1.test.envelope" }),
     }));
+  });
+
+  describe("two rounds drawn at the same moment (A10-03 review NIT-4)", () => {
+    const serializationFailure = () => new Prisma.PrismaClientKnownRequestError(
+      "Transaction failed due to a write conflict or a deadlock. Please retry your transaction",
+      { code: "P2034", clientVersion: Prisma.prismaVersion.client },
+    );
+    const drawRun = (id: string) => ({
+      id,
+      liveId: "live-1",
+      configuration: { kind: "lucky_draw", excludePreviousWinners: false },
+      responses: [{ id: `${id}-response`, participantHash: `${id}-hash`, formSubmissionId: null }],
+    });
+    const drawForm = () => {
+      const form = new FormData();
+      form.set("runId", "run-1");
+      return form;
+    };
+    const runTransaction = (callback: (tx: unknown) => Promise<unknown>) => callback({
+      liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValue([]), updateMany: mocks.updateRun },
+      liveInteractionResponse: { findFirst: mocks.findResponses, findMany: mocks.findResponses, updateMany: mocks.updateResponse },
+      paymentTransaction: { findMany: mocks.findPayments },
+    });
+
+    it("re-runs the whole draw after a serialization failure and reports only the committed attempt", async () => {
+      mocks.findRun.mockResolvedValueOnce(drawRun("run-1")).mockResolvedValueOnce(drawRun("run-1"));
+      // First attempt: every statement runs, then PostgreSQL aborts it (nothing is committed).
+      mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => {
+        await runTransaction(callback);
+        throw serializationFailure();
+      });
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toMatchObject({ status: "success", runId: "run-1" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(2);
+      for (const call of mocks.transaction.mock.calls) {
+        expect(call[1]).toMatchObject({ isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      }
+      // Each attempt re-reads the run with the same vendor binding and an undrawn winner.
+      expect(mocks.findRun).toHaveBeenCalledTimes(2);
+      for (const call of mocks.findRun.mock.calls) {
+        expect(call[0]).toMatchObject({ where: { id: "run-1", vendorId: "vendor-1", eventType: "lucky_draw", winnerResponseId: null } });
+      }
+      expect(mocks.audit).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "live_interaction_winner_drawn", targetId: "run-1" }));
+    });
+
+    it("reports the other round as busy after three serialization failures, without an audit entry", async () => {
+      mocks.transaction.mockRejectedValue(serializationFailure());
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "同一場直播的另一輪抽獎正在開獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(3);
+      expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+        expect.objectContaining({ code: "P2034" }),
+        { source: "live_lucky_draw", operation: "draw", status: "conflict" },
+      );
+    });
+
+    it("answers \"already drawn\" when the retry finds the run drawn by the other window", async () => {
+      mocks.transaction.mockRejectedValueOnce(serializationFailure());
+      mocks.findRun.mockResolvedValueOnce(null);
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "抽獎場次不存在或已經抽過獎。" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(2);
+      expect(mocks.updateRun).not.toHaveBeenCalled();
+      expect(mocks.audit).not.toHaveBeenCalled();
+    });
+
+    it("does not retry other errors", async () => {
+      mocks.transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("Unique constraint failed", { code: "P2002", clientVersion: Prisma.prismaVersion.client }));
+
+      await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm())).rejects.toMatchObject({ code: "P2002" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).not.toHaveBeenCalled();
+    });
   });
 
   it("revalidates purchased eligibility at draw time and excludes unpaid entries", async () => {

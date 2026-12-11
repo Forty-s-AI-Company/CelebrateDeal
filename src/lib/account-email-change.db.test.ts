@@ -318,6 +318,8 @@ describe("requesting a login email change (PostgreSQL)", () => {
       expiresAt: new Date(now.getTime() + 60_000),
       revertTokenHash: hash(),
       revertExpiresAt: new Date(now.getTime() + 60_000),
+      // A11-02: a row stored after migration 20261212100000 must say how its requester was verified.
+      verifiedBy: "email_code",
     });
     await getDb().userEmailChangeRequest.create({ data: row(syntheticEmail("open-a")) });
     await expect(getDb().userEmailChangeRequest.create({ data: row(syntheticEmail("open-b")) })).rejects.toMatchObject({ code: "P2002" });
