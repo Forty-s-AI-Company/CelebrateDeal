@@ -13,6 +13,8 @@ import {
   AGE_VERSION, RECIPIENT_PIN_VARIABLE, SNAPSHOT_SCRIPT, classifyDumpFailure, parseRecipient, recipientFileSha256, run, sourceSessionArgs, trigramOperatorSchema,
 } from "./production-backup.mjs";
 
+// A12-01: repository variable the owner sets to `true` to let the daily schedule run.
+const SCHEDULE_FLAG_VARIABLE = "PRODUCTION_BACKUP_SCHEDULE_ENABLED";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Built from parts so the repository secret scan does not see a literal database URL.
 const url = (authority) => ["postgresql:", "", `${authority}/postgres`].join("/");
@@ -258,24 +260,28 @@ test("the backup script, which runs next to the Production secret, imports Node 
   assert.deepEqual([...seen].sort(), ["production-backup.mjs", "production-migrate.mjs", "staging-migrate.mjs"]);
 });
 
-test("workflow is the pinned backup path: manual, protected master, production environment, ciphertext artifact only", () => {
+test("workflow is the pinned backup path: manual or opt-in schedule, protected master, production environment, ciphertext artifact only", () => {
   const source = fs.readFileSync(path.join(root, PRODUCTION_BACKUP_WORKFLOW), "utf8");
   const workflow = yaml.load(source);
-  assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
+  assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch", "schedule"]);
   assert.equal(workflow.on.workflow_dispatch, null, "no inputs: the target cannot be redirected");
+  // A12-01: one daily schedule (03:17 Asia/Taipei), off until the owner sets the repository variable.
+  assert.deepEqual(workflow.on.schedule, [{ cron: "17 19 * * *" }]);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.equal(workflow.concurrency["cancel-in-progress"], false);
   assert.deepEqual(Object.keys(workflow.jobs), ["contract", PRODUCTION_BACKUP_JOB]);
   for (const job of Object.values(workflow.jobs)) {
-    assert.match(job.if, /github\.ref == 'refs\/heads\/master'/u);
-    assert.match(job.if, /github\.ref_protected/u);
+    // Exact: protected master, and a scheduled run only with the owner's opt-in variable.
+    assert.equal(job.if, `\${{ github.ref == 'refs/heads/master' && github.ref_protected && (github.event_name == 'workflow_dispatch' || vars.${SCHEDULE_FLAG_VARIABLE} == 'true') }}`);
     assert.equal(job.name, undefined, "the jobs API must report the job id that production-migrate checks");
   }
 
   // npm ci and third-party test dependencies run only in a job without environment or secrets.
   const contractJob = workflow.jobs.contract;
   assert.equal(contractJob.environment, undefined);
-  assert.doesNotMatch(JSON.stringify(contractJob), /secrets\.|vars\./u);
+  const { if: contractIf, ...contractBody } = contractJob;
+  assert.ok(contractIf, "the opt-in flag is read only by the job condition");
+  assert.doesNotMatch(JSON.stringify(contractBody), /secrets\.|vars\./u);
   assert.ok(contractJob.steps.some((step) => step.run === "npm ci --ignore-scripts"));
   assert.ok(contractJob.steps.some((step) => /^node --test .*scripts\/production-backup\.test\.mjs .*scripts\/production-migrate\.test\.mjs/u.test(step.run ?? "")));
 
@@ -295,7 +301,7 @@ test("workflow is the pinned backup path: manual, protected master, production e
   const secretRefs = [...source.matchAll(/secrets\.([A-Z0-9_]+)/gu)].map((match) => match[1]);
   assert.deepEqual([...new Set(secretRefs)], ["PRODUCTION_DATABASE_URL"]);
   const variableRefs = [...source.matchAll(/vars\.([A-Z0-9_]+)/gu)].map((match) => match[1]);
-  assert.deepEqual([...new Set(variableRefs)], [RECIPIENT_PIN_VARIABLE]);
+  assert.deepEqual([...new Set(variableRefs)].sort(), [SCHEDULE_FLAG_VARIABLE, RECIPIENT_PIN_VARIABLE].sort());
   const backupIndex = steps.findIndex((step) => step.run === "node scripts/production-backup.mjs");
   assert.ok(backupIndex > 0);
   assert.deepEqual(steps[backupIndex].env, {
@@ -322,5 +328,6 @@ test("workflow is the pinned backup path: manual, protected master, production e
 
   const actionUses = [...source.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+).*$/gmu)].map((match) => match[1]);
   assert.ok(actionUses.length >= 3 && actionUses.every((value) => /@[a-f0-9]{40}$/u.test(value)));
-  assert.doesNotMatch(source, /pull_request|schedule:|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall/iu);
+  assert.doesNotMatch(source, /pull_request|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall/iu);
+  assert.equal(source.match(/^\s*schedule:/gmu)?.length, 1, "the one opt-in schedule only");
 });
