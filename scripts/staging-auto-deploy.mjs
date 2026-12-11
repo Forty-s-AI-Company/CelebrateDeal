@@ -42,7 +42,7 @@ export const KEEP_DEPLOY_REFS = 10;
 export const MAX_PRUNE_PER_RUN = 25;
 
 const GITHUB_API_ORIGIN = "https://api.github.com";
-const VERCEL_API_ORIGIN = "https://api.vercel.com";
+export const VERCEL_API_ORIGIN = "https://api.vercel.com";
 export const VERCEL_CREATE_DEPLOYMENT_URL = `${VERCEL_API_ORIGIN}/v13/deployments?slug=${VERCEL_SCOPE}`;
 const SAFE_SHA = /^[0-9a-f]{40}$/u;
 const DEPLOY_REF = /^staging-deploy\/[0-9a-f]{8}$/u;
@@ -172,7 +172,7 @@ const transientStatus = (status) => status === 429 || status >= 500;
  * backoff until `deadline`. Returns the last response (which may still be 429/5xx) or throws
  * `exceptionCode` when the last attempt itself threw.
  */
-async function vercelReadWithRetry(url, token, { fetchImpl, sleep, now, deadline, exceptionCode }) {
+export async function vercelReadWithRetry(url, token, { fetchImpl, sleep, now, deadline, exceptionCode }) {
   let delay = RETRY_BASE_MS;
   while (true) {
     let response = null;
@@ -327,7 +327,7 @@ async function readAliasRecord(token, deps) {
  * Where the alias points now, as a commit sha. Fails closed when the alias, its deployment or the
  * deployment's commit cannot be read: without that the alias could be moved backwards.
  */
-async function readAliasCommit(token, deps) {
+export async function readAliasCommit(token, deps) {
   const alias = await readAliasRecord(token, deps);
   if (alias?.alias !== STAGING_ALIAS_HOST || alias.projectId !== VERCEL_STAGING_PROJECT_ID || alias.redirect || alias.deletedAt
     || !DEPLOYMENT_ID.test(String(alias.deploymentId ?? ""))) fail("STAGING_ALIAS_CURRENT_UNKNOWN");
@@ -354,7 +354,7 @@ async function aliasDirection(currentSha, sha, githubToken, fetchImpl) {
   fail("STAGING_ALIAS_NOT_ANCESTOR", `status=${String(body?.status ?? "").replace(/[^a-z]/gu, "")}`);
 }
 
-async function assignAlias(token, deployment, deps) {
+export async function assignAlias(token, deployment, deps) {
   const response = await deps.fetchImpl(`${VERCEL_API_ORIGIN}/v2/deployments/${deployment.id}/aliases?slug=${VERCEL_SCOPE}`, {
     method: "POST", headers: vercelHeaders(token), body: JSON.stringify({ alias: STAGING_ALIAS_HOST }), redirect: "manual", signal: AbortSignal.timeout(30_000),
   });
@@ -536,6 +536,11 @@ async function main() {
         return;
       }
       console.log(`STAGING_DEPLOY_DONE deployment=${result.deploymentId} url=https://${result.deploymentHost} alias=https://${result.alias} previous=${result.previousAliasDeploymentId}`);
+      // Read by staging-release-rehearsal.yml (rollback drill); every value passed the id/host checks above.
+      appendFile(env.GITHUB_OUTPUT, `deployment_id=${result.deploymentId}
+deployment_host=${result.deploymentHost}
+previous_deployment_id=${result.previousAliasDeploymentId}
+`);
       appendFile(env.GITHUB_STEP_SUMMARY, [
         "## 測試站自動部署：完成",
         "",

@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import yaml from "js-yaml";
+
+import { PRISMA_TIMEOUT_MS } from "./staging-migrate.mjs";
+
+const read = (name) => fs.readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
+const workflow = yaml.load(read("staging-release-rehearsal.yml"));
+const productionBackup = yaml.load(read("production-backup.yml"));
+const autoDeploy = yaml.load(read("staging-auto-deploy.yml"));
+const { preflight, "backup-restore": backup, migrate, "create-ref": createRef, deploy, "alias-drill": drill } = workflow.jobs;
+const STAGING_DB_ENVIRONMENT = { name: "Preview – celebrate-deal-staging", deployment: false };
+const DEPLOY_ENVIRONMENT = { name: "staging-auto-deploy", deployment: false };
+const PROTECTED = "github.ref == 'refs/heads/master' && github.ref_protected";
+const TARGET_SHA = "${{ needs.preflight.outputs.sha }}";
+const secretNames = (value) => [...JSON.stringify(value).matchAll(/secrets\.(\w+)/gu)].map((match) => match[1]);
+const runs = (job) => job.steps.filter((step) => step.run).map((step) => step.run);
+
+test("manual dispatch on protected master only, serialized with the staging auto deploy", () => {
+  assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
+  assert.equal(workflow.on.workflow_dispatch, null, "no inputs: the target is always the fixed staging project");
+  assert.deepEqual(workflow.permissions, {});
+  assert.deepEqual(workflow.concurrency, autoDeploy.concurrency);
+  assert.deepEqual(Object.keys(workflow.jobs), ["preflight", "backup-restore", "migrate", "create-ref", "deploy", "alias-drill"]);
+  assert.equal(preflight.if, `\${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && ${PROTECTED} }}`);
+  // Jobs holding the staging database secret check protected master themselves.
+  for (const job of [backup, migrate]) assert.equal(job.if, `\${{ ${PROTECTED} && needs.preflight.outputs.sha != '' }}`);
+  assert.equal(backup.needs, "preflight");
+  assert.deepEqual(migrate.needs, ["preflight", "backup-restore"], "no migration without a verified backup first");
+  assert.deepEqual(createRef.needs, ["preflight", "migrate"]);
+  assert.deepEqual(deploy.needs, ["preflight", "create-ref", "migrate"], "migration before code, like Production");
+  assert.deepEqual(drill.needs, ["preflight", "deploy"]);
+  for (const job of [createRef, deploy, drill]) assert.equal(job.if, undefined, "runs only after every earlier job succeeded");
+  for (const [id, job] of Object.entries(workflow.jobs)) assert.match(job["runs-on"], /^ubuntu-(?:latest|24\.04)$/u, id);
+});
+
+test("never Production: no production environment, no PRODUCTION secret, staging environments only", () => {
+  // Parsed workflow, so the header comment (which names what is excluded) is not scanned.
+  assert.doesNotMatch(JSON.stringify(workflow), /PRODUCTION_|--prod\b|vercel deploy|migrate reset|db push|--accept-data-loss|continue-on-error/u);
+  assert.deepEqual([...new Set(secretNames(workflow))].sort(), ["STAGING_DATABASE_URL", "VERCEL_STAGING_DEPLOY_TOKEN"]);
+  for (const job of [backup, migrate]) assert.deepEqual(job.environment, STAGING_DB_ENVIRONMENT);
+  for (const job of [preflight, deploy, drill]) assert.deepEqual(job.environment, DEPLOY_ENVIRONMENT);
+  assert.equal(createRef.environment, undefined);
+  // The database secret and the Vercel token never share a job.
+  for (const job of [backup, migrate]) assert.deepEqual([...new Set(secretNames(job))], ["STAGING_DATABASE_URL"]);
+  for (const job of [deploy, drill]) assert.deepEqual([...new Set(secretNames(job))], ["VERCEL_STAGING_DEPLOY_TOKEN"]);
+  assert.deepEqual(secretNames(createRef), []);
+});
+
+test("least-privilege token per job", () => {
+  assert.deepEqual(preflight.permissions, { contents: "read" });
+  assert.deepEqual(backup.permissions, { contents: "read" });
+  assert.deepEqual(migrate.permissions, { contents: "read" });
+  assert.deepEqual(createRef.permissions, { contents: "write" });
+  assert.deepEqual(deploy.permissions, { contents: "read", deployments: "read" });
+  assert.deepEqual(drill.permissions, { contents: "read" });
+});
+
+test("secrets and inputs reach steps only as env, after the guard tests", () => {
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    for (const step of job.steps) assert.doesNotMatch(step.run ?? "", /\$\{\{/u, `${id}: ${step.name}`);
+    const firstSecret = job.steps.findIndex((step) => secretNames(step).length > 0);
+    if (firstSecret === -1) continue;
+    const guard = job.steps.findIndex((step) => /node --test /u.test(step.run ?? ""));
+    // deploy runs the same staging-auto-deploy.mjs whose tests preflight (which it needs) already ran.
+    if (id === "deploy") assert.ok(preflight.steps.some((step) => /scripts\/staging-auto-deploy\.test\.mjs/u.test(step.run ?? "")));
+    else assert.ok(guard !== -1 && guard < firstSecret, `${id}: guard tests run before the secret`);
+    for (const step of job.steps.slice(firstSecret)) {
+      if (secretNames(step).length > 0) assert.ok(step.env && !step.with, `${id}: ${step.name}`);
+    }
+  }
+});
+
+test("backup-restore uses the Production backup's pinned image and age release", () => {
+  const preload = (job) => job.steps.find((step) => /^Preload pinned PostgreSQL client and age/u.test(step.name));
+  const ours = preload(backup);
+  const theirs = preload(productionBackup.jobs.backup);
+  assert.deepEqual(ours.env, theirs.env);
+  assert.equal(ours.run, theirs.run);
+  assert.deepEqual(runs(backup), [ours.run, "node --test scripts/staging-release-rehearsal.test.mjs", "node scripts/staging-release-rehearsal.mjs backup-restore"]);
+  const secretStep = backup.steps.find((step) => secretNames(step).length > 0);
+  assert.deepEqual(secretStep.env, { STAGING_DATABASE_URL: "${{ secrets.STAGING_DATABASE_URL }}" });
+  assert.equal(backup.steps.some((step) => /npm (?:ci|install)/u.test(step.run ?? "")), false, "no npm package next to the secret");
+});
+
+test("migrate runs status, deploy and status with the staging migrate script and its group", () => {
+  assert.deepEqual(migrate.concurrency, { group: "fixed-staging-migration-apply", "cancel-in-progress": false });
+  assert.ok(migrate["timeout-minutes"] >= (4 * PRISMA_TIMEOUT_MS) / 60_000 + 5);
+  assert.equal(migrate.steps[0].with.ref, TARGET_SHA);
+  assert.deepEqual(runs(migrate).slice(0, 5), [
+    "npm ci --ignore-scripts",
+    "node node_modules/@prisma/engines/scripts/postinstall.js",
+    "node --test scripts/staging-migrate.test.mjs",
+    "node scripts/staging-migrate.mjs status",
+    "node scripts/staging-migrate.mjs deploy",
+  ]);
+  const after = migrate.steps.at(-1);
+  assert.match(after.run, /^set -euo pipefail\nnode scripts\/staging-migrate\.mjs status \| tee /u);
+  assert.match(after.run, /grep --quiet --line-regexp 'Database schema is up to date!'/u);
+  for (const step of migrate.steps.filter((candidate) => secretNames(candidate).length > 0)) {
+    assert.deepEqual(step.env, { STAGING_DATABASE_URL: "${{ secrets.STAGING_DATABASE_URL }}" });
+  }
+});
+
+test("create-ref and deploy are the staging auto deploy steps; deploy exposes the rollback target", () => {
+  const sameStep = (ours, theirs) => {
+    assert.equal(ours.run, theirs.run);
+    assert.deepEqual(ours.env, theirs.env);
+  };
+  sameStep(createRef.steps.at(-1), autoDeploy.jobs["create-ref"].steps.at(-1));
+  sameStep(deploy.steps.at(-1), autoDeploy.jobs.deploy.steps.at(-1));
+  assert.equal(deploy.steps.at(-1).id, "deploy");
+  assert.deepEqual(deploy.outputs, {
+    deployment_id: "${{ steps.deploy.outputs.deployment_id }}",
+    deployment_host: "${{ steps.deploy.outputs.deployment_host }}",
+    previous_deployment_id: "${{ steps.deploy.outputs.previous_deployment_id }}",
+  });
+  const check = preflight.steps.find((step) => step.id === "preflight");
+  sameStep(check, autoDeploy.jobs.preflight.steps.find((step) => step.id === "preflight"));
+});
+
+test("alias-drill gets the deploy outputs and the token only as env", () => {
+  const step = drill.steps.find((candidate) => secretNames(candidate).length > 0);
+  assert.equal(step.run, "node scripts/staging-release-rehearsal.mjs alias-drill");
+  assert.deepEqual(step.env, {
+    GITHUB_TOKEN: "${{ github.token }}",
+    SOURCE_SHA: TARGET_SHA,
+    NEW_DEPLOYMENT_ID: "${{ needs.deploy.outputs.deployment_id }}",
+    NEW_DEPLOYMENT_HOST: "${{ needs.deploy.outputs.deployment_host }}",
+    PREVIOUS_DEPLOYMENT_ID: "${{ needs.deploy.outputs.previous_deployment_id }}",
+    VERCEL_STAGING_DEPLOY_TOKEN: "${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}",
+  });
+});
+
+test("actions are pinned, checkout keeps no credentials and receipts hold no data", () => {
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    for (const step of job.steps.filter((candidate) => candidate.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/u, `${id}: ${step.name}`);
+    for (const step of job.steps.filter((candidate) => /actions\/checkout@/u.test(candidate.uses ?? ""))) {
+      assert.equal(step.with["persist-credentials"], false, id);
+      if (id !== "migrate") assert.equal(step.with.ref, undefined, `${id} runs the protected master scripts that were dispatched`);
+    }
+  }
+  const uploads = [backup, drill].flatMap((job) => job.steps.filter((step) => /actions\/upload-artifact@/u.test(step.uses ?? "")));
+  assert.equal(uploads.length, 2);
+  for (const upload of uploads) assert.equal(upload.with.path, "${{ runner.temp }}/staging-release-rehearsal/");
+});

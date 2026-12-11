@@ -1,0 +1,198 @@
+# 上線流程演練（測試站）Runbook
+
+- 建立：2026-12-11（A11-01，對應審查報告 R-03／ENG-03／OPS-12）
+- Workflow：`.github/workflows/staging-release-rehearsal.yml`（Actions 名稱「Staging release rehearsal」）
+- 腳本：`scripts/staging-release-rehearsal.mjs`（備份還原、程式回滾演練），其餘沿用 `scripts/staging-migrate.mjs`、`scripts/staging-auto-deploy.mjs`
+
+## 這份文件在做什麼
+
+正式站目前停在 2026-07 的版本。正式上線要走的「備份 → 更新資料庫 → 部署 → 驗證 → 回滾」從來沒有完整跑過，第一次跑就在正式站上風險最高。
+
+這份 runbook 讓我們先在**測試站**用同一套步驟、同一批程式完整跑一次，記下每一步花多久、哪裡會卡，再排正式站切換。
+
+演練**不會**：
+
+- 碰正式站（沒有 `production` environment、沒有任何 `PRODUCTION_*` secret；部署與切換腳本只接受測試站專案）。
+- 覆寫測試站資料庫：備份只「讀」測試站資料庫，還原是還原到一個用完就丟、連不上網路的臨時資料庫。
+- 印出任何密碼、連線字串或資料內容：畫面上只有固定代碼、筆數、秒數、雜湊值與部署 ID。
+
+## 1. 正式站上線步驟對照（現在用什麼、測試站怎麼演、缺什麼）
+
+| # | 正式站步驟 | 正式站現在用什麼 | 測試站演練用什麼 | 兩邊一樣的部分 | 兩邊不一樣／目前的缺口 |
+|---|---|---|---|---|---|
+| 0 | 前置查詢 | owner 在 Supabase SQL editor 手動查（`docs/launch/production-cutover-runbook.md` S1） | `backup-restore` job 第一段自動查（唯讀） | 都查 `server_version_num`（要 ≥ 150000）、卡住的 migration 筆數、`pg_trgm`／`pgcrypto` 擴充所在位置 | 正式站另外要查的資料項目（重複訂單號、撥款帳號明文、帳務 CHECK 違規等，見 S1）仍是手動 |
+| 1 | 備份 | `production-backup.yml` → `scripts/production-backup.mjs` | `backup-restore` job | **同一份**快照腳本（`SNAPSHOT_SCRIPT`）、同一個釘選的 PostgreSQL 17.10 映像、同一個 age 版本、同樣的 `pg_dump` 參數與帳務彙總查詢 | 加密金鑰不同：正式站加密給 owner 離線保管的金鑰；演練在 CI 裡臨時產生一把、用完即刪（CI 拿不到 owner 的私鑰）。演練不上傳密文，只上傳不含資料的收據 |
+| 2 | 還原演練 | owner 在自己電腦用 `ops/backup/Invoke-CelebrateDealRestoreDrill.ps1` 還原到隔離資料庫 | `backup-restore` job 後半段：解密 → 還原到無網路的一次性容器 → 比對 | 都比對 migration 清單、各表筆數、帳務彙總 | 正式站要 owner 用私鑰解密（只有 owner 能做）；「加密欄位可讀」兩邊都還沒驗 |
+| 3 | migration 狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status before deploy」 | 同一套連線設定（`lock_timeout=5s`、`statement_timeout=60s`、強制 TLS）、同一套輸出過濾與 P3009 判斷 | 正式站會先用 GitHub API 檢查 `backup_run_id`（24 小時內、成功的 `Production backup`）；演練用「`migrate` 必須等 `backup-restore` 成功」代替，那道 GitHub API 檢查只有契約測試，第一次真的跑會是正式站 |
+| 4 | 套用 migration | `production-migrate.yml` `mode=deploy` | `migrate` job「Migrate deploy」 | 同上 | 測試站平常已由自動部署套用到最新，所以演練多半是「沒有要套用的」；「172 個 migration 一次套到 07 月舊資料庫」只有正式站會遇到 |
+| 5 | 再看一次狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status after deploy must be up to date」 | 都必須看到 `Database schema is up to date!` | — |
+| 6 | 部署 | **沒有 workflow**：S7 手動在 Vercel 建 Production 部署（`--skip-domain`，旗標待確認） | `deploy` job（`scripts/staging-auto-deploy.mjs deploy`） | 都是「migration 先、程式後」；部署後都要確認新部署回應 `/api/health` | 缺口：正式站部署沒有 workflow、沒有核准紀錄；測試站是 Preview＋固定網址，正式站是 Production 部署＋網域，Vercel 上的操作不同 |
+| 7 | smoke | S10 清單手動 | `alias-drill` job：`/api/health`（資料庫 ok、commit 與部署正確）＋ `/login` 回 200 | `/api/health`、`/login` | 正式站 S10 還有管理員登入、寄信、Sentry、PayUni 路由等；測試站要更完整的話另跑 `staging-browser-smoke.yml`（見第 4 節） |
+| 8 | 程式回滾 | 手動：Vercel 上一個部署（`production-database-runbook.md` §8）或移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」，所以也驗證了「舊程式能在新 schema 上跑」 | 正式站沒有回滾 workflow，要在 Vercel 手動做（Instant Rollback 或重新指定網域） |
+| 9 | 資料庫回到備份 | 還原到**新的** Supabase 專案、換 `DATABASE_URL`／`DIRECT_URL`、暫停 webhook、對帳（`production-database-runbook.md` §8） | 只還原到一次性容器並比對，**不覆蓋**測試站資料庫 | 備份能不能完整還原、筆數與帳務是否一致 | 「換連線字串後服務恢復」與「暫停 webhook」兩邊都沒演練 |
+
+## 2. 演練前準備
+
+### 2.1 前置查詢：PostgreSQL 版本（必查）
+
+`prisma/migrations/20261119150000_live_studio_draft_live_vendor_fk/migration.sql` 用到 PostgreSQL 15 才有的語法 `ON DELETE SET NULL ("liveId")`。資料庫低於 15 版時，這支 migration 會以 `A3-02 needs PostgreSQL 15+ …` 中止（P3018），之後所有 migration 都被 P3009 擋住。細節見 `docs/operations/prisma-migration-guards-runbook.md` §8。
+
+```sql
+SHOW server_version_num;
+-- 或 SELECT current_setting('server_version_num');
+```
+
+- 結果 **≥ 150000** 才能繼續（例：`170006` 代表 17.6）。
+- 測試站：演練的 `backup-restore` job 會自動查並印出 `REHEARSAL_SERVER_VERSION_NUM <數字>`，低於 150000 會以 `REHEARSAL_POSTGRES_TOO_OLD` 停止，不會備份也不會更新。
+- 正式站：由 owner 在 Supabase SQL editor 用唯讀方式查，把數字記到第 6 節與 guards runbook §8 的表格。低於 150000 不要部署，先升級資料庫。
+
+同一段自動前置查詢也會檢查：
+
+- `_prisma_migrations` 裡 `finished_at IS NULL AND rolled_back_at IS NULL` 的筆數必須是 0（有的話 deploy 一定 P3009；以 `REHEARSAL_UNFINISHED_MIGRATION_PRESENT` 停止）。
+- `pgcrypto`、`pg_trgm` 兩個擴充都在，且在 `public` 或 `extensions` schema（還原時要照原位置建立）。
+
+### 2.2 一次性設定（都已存在，演練前確認即可）
+
+| 項目 | 在哪裡 | 用途 |
+|---|---|---|
+| secret `STAGING_DATABASE_URL` | GitHub → Settings → Environments → `Preview – celebrate-deal-staging` | 備份（唯讀）與 migration |
+| secret `VERCEL_STAGING_DEPLOY_TOKEN` | GitHub → Environments → `staging-auto-deploy` | 部署與固定網址切換 |
+| master 分支保護仍有效 | GitHub → Settings → Branches | 所有 job 都要求 `github.ref_protected`；條件不成立時 job 會被「略過」而不是失敗，畫面看起來像沒事 |
+
+### 2.3 什麼時候跑
+
+- 倉庫是私人時，Actions 要計費。在主對話開「公開窗口」時再觸發（見 `.claude/skills/celebratedeal-ci-batch-window`）。
+- 不要和合併 PR 同時進行：演練和「Staging auto deploy」用同一個排隊群組。演練跑的時候合併 PR，自動部署會排隊等演練跑完；如果演練還在排隊時又有新的合併，排隊中的演練會被新的自動部署取代（被取消），之後重新觸發即可。
+- 避開測試站上正在進行的直播或封測示範：回滾演練期間，固定網址會有 1～3 分鐘指向上一個版本。
+
+## 3. 觸發
+
+```bash
+gh workflow run staging-release-rehearsal.yml --ref master
+gh run list --workflow staging-release-rehearsal.yml --limit 1   # 取得 run id
+gh run watch <run id>
+```
+
+沒有任何輸入參數：目標永遠是固定的測試站。必須從 `master` 觸發，其他分支會整個略過。
+
+預計總時間約 15～25 分鐘（大部分是 Vercel 建置）。
+
+## 4. 每一步：預期看到什麼、失敗怎麼辦
+
+每個 job 都會在 run 頁面的 Summary 寫一段繁中摘要；備份與回滾兩段另外上傳不含資料的收據（artifact `staging-release-rehearsal-backup-<run id>`、`staging-release-rehearsal-alias-<run id>`，保留 30 天）。
+
+### 4.1 `preflight`（約 30 秒）
+
+- 做什麼：確認部署 token 存在，取 master 目前最新的 commit，並確認它在受保護的 master 上。
+- 預期：`STAGING_DEPLOY_PREFLIGHT_OK sha=<40 碼> ref=staging-deploy/<8 碼>`。
+- 失敗：`BLOCKED_DEPLOY_TOKEN_MISSING` → 由 owner 補 token（`docs/launch/staging-auto-deploy.md`「owner 要做的事」）。其他代碼見同一份文件的失敗表。
+
+### 4.2 `backup-restore`（約 2～5 分鐘）
+
+- 做什麼：前置查詢 → 用正式站同一份快照腳本備份測試站 → 臨時金鑰加密再解密 → 還原到一次性資料庫 → 比對。
+- 預期（依序）：
+  - `REHEARSAL_SERVER_VERSION_NUM 170006`（數字 ≥ 150000）
+  - `REHEARSAL_UNFINISHED_MIGRATIONS 0`
+  - `REHEARSAL_BACKUP_ARCHIVE_SHA256 <64 碼>`、`REHEARSAL_BACKUP_TOC_ENTRIES <數字>`、`REHEARSAL_BACKUP_MIGRATIONS_APPLIED <數字>`
+  - `REHEARSAL_RESTORE_MIGRATIONS_MATCH true`、`REHEARSAL_RESTORE_TABLE_COUNTS_MATCH true`、`REHEARSAL_RESTORE_AGGREGATES_MATCH true`
+  - `REHEARSAL_DURATION_SECONDS preflight=… backup=… encryptionRoundTrip=… restore=… verify=… total=…`
+  - 最後一行 `REHEARSAL_BACKUP_RESTORE_PASS`
+- 失敗時（這一步失敗，後面的 migration、部署、回滾都不會跑；測試站沒有任何變更）：
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `STAGING_PROJECT_MISMATCH` 等 `STAGING_*` | secret 不是固定的測試站專案或格式不允許 | 修 secret；腳本沒有連線 |
+| `REHEARSAL_POSTGRES_TOO_OLD` | 資料庫低於 PostgreSQL 15 | 見 2.1；不要繼續 |
+| `REHEARSAL_UNFINISHED_MIGRATION_PRESENT` | 有卡住的失敗 migration | 依 `docs/launch/staging-auto-deploy.md`「migration 套用失敗後」處理，再重跑演練 |
+| `REHEARSAL_SOURCE_EXTENSIONS_UNSUPPORTED` | 擴充不在預期位置 | 交給工程確認（正式站備份收據的 `trigramOperatorSchema` 也要一起看） |
+| `REHEARSAL_PREFLIGHT_FAILED <類別>`、`REHEARSAL_BACKUP_DUMP_FAILED <類別>` | 連線或 `pg_dump` 失敗；類別是 `AUTHENTICATION`、`NETWORK`、`TLS`、`LOCK_TIMEOUT`、`SNAPSHOT`、`PERMISSION` 等 | `SNAPSHOT` 代表 Supabase 連線池不支援匯出快照：**正式站備份也會一樣失敗**，要記下來交給工程；其他依類別檢查 secret 或稍後重跑 |
+| `REHEARSAL_SOURCE_SNAPSHOT_INCOMPLETE` | 快照內的帳務彙總或比對查詢沒跑完 | 多半是正式站備份用的帳務彙總查詢與目前 schema 不符：**正式站備份會少一份彙總**，交給工程 |
+| `REHEARSAL_RESTORE_FAILED <類別>` | 還原到一次性資料庫失敗（例如缺擴充、缺角色、缺函式） | 這正是正式站還原時會遇到的問題；記下類別交給工程，不要改測試站 |
+| `REHEARSAL_RESTORE_MISMATCH`（前面有 `REHEARSAL_RESTORE_TABLE_MISMATCH <表名>`） | 還原後的筆數、migration 或帳務彙總和備份當下不同 | 備份不可信；停止演練，交給工程 |
+| `REHEARSAL_AGE_UNAVAILABLE`、`REHEARSAL_IMAGE_UNVERIFIED`、`REHEARSAL_TMPFS_UNAVAILABLE` | runner 工具或映像不符 | 重跑一次；仍失敗交給工程（正式站備份用同一套工具，也會受影響） |
+
+### 4.3 `migrate`（約 3～5 分鐘，含安裝）
+
+- 做什麼：`status` → `deploy` → `status`，和正式站 `production-migrate.yml` 的順序一樣。
+- 預期：第一次 status 列出 pending（或 `Database schema is up to date!`）；deploy 後列出套用的 migration 或 `No pending migrations to apply.`；最後一次 status **必須**是 `Database schema is up to date!`，否則這個 job 失敗。
+- 失敗：代碼與處理方式和自動部署的 `migrate` job 完全相同，見 `docs/launch/staging-auto-deploy.md`「失敗或略過時」與「migration 套用失敗後」。失敗後不會部署；已成功套用的 migration 不會倒退（只能往前）。
+
+### 4.4 `create-ref`、`deploy`（約 5～15 分鐘）
+
+- 做什麼：和每次合併後的自動部署一樣，部署測試站 Preview，確認來源後把固定網址往前切到新部署。
+- 預期：`STAGING_DEPLOY_DONE deployment=dpl_… url=https://celebrate-deal-staging-….vercel.app alias=https://celebrate-deal-staging.carry-digital-nomad.in.net previous=dpl_…`。`previous` 就是下一步要回滾的目標。
+- 失敗或略過：見 `docs/launch/staging-auto-deploy.md` 的失敗表。若是「略過切換」（master 已前進或固定網址已較新），下一步會以 `REHEARSAL_DEPLOY_NOT_ALIASED` 失敗；等沒有新合併時重跑演練。
+
+### 4.5 `alias-drill`（約 1～3 分鐘）
+
+- 做什麼：
+  1. 確認固定網址正指向剛部署的版本，對它做 smoke（`/api/health` 回報資料庫 ok、commit 與部署正確；`/login` 回 200）。
+  2. **回滾**：把固定網址切回上一個部署，等 `/api/health` 回報上一版，再 smoke。這一段的秒數就是「程式回滾要多久」。
+  3. **切回**：把固定網址切回新部署，再 smoke。
+- 預期：`REHEARSAL_SMOKE_NEW_PASS`、`REHEARSAL_ROLLBACK_PASS`、`REHEARSAL_ROLL_FORWARD_PASS`、`REHEARSAL_DURATION_SECONDS smokeNew=… rollback=… rollForward=… total=…`、最後 `REHEARSAL_ALIAS_DRILL_PASS`。
+- 失敗：
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `REHEARSAL_DEPLOY_NOT_ALIASED` | 上一步沒有切換固定網址（被略過） | 等沒有新合併時重跑 |
+| `REHEARSAL_NO_PREVIOUS_DEPLOYMENT` | 沒有可回滾的上一個部署 | 先讓自動部署至少跑過一次再演練 |
+| `REHEARSAL_DEPLOYMENT_NOT_STAGING …`、`REHEARSAL_DEPLOYMENT_NOT_READY`、`REHEARSAL_PREVIOUS_NOT_ON_PROTECTED_MASTER` | 上一個部署不是測試站專案、不是由 `staging-deploy/*` 建立、沒建置成功或不在 master 上 | 固定網址沒有被動過；在 Vercel 檢查上一個部署 |
+| `REHEARSAL_ALIAS_NOT_ON_NEW_DEPLOYMENT` | 開始前固定網址已經不是新部署（有人手動切過） | 固定網址沒有被動過；確認狀況後重跑 |
+| `REHEARSAL_ALIAS_ATTESTATION_FAILED …`、`REHEARSAL_SMOKE_PAGE_FAILED …` | 某個版本 smoke 失敗 | 腳本會自動切回新部署（看到 `REHEARSAL_ALIAS_RESTORED_TO_NEW`）。**如果失敗的是上一個部署，代表「舊程式不能在新 schema 上跑」，正式站的程式回滾也會失敗**，要交給工程 |
+| `REHEARSAL_ALIAS_RESTORE_FAILED` | 自動切回也失敗，固定網址可能停在舊版 | 立刻用 Actions → Staging auto deploy → Run workflow（master）重新部署，或在 Vercel 把 alias 手動指回 summary 列出的新部署 |
+
+### 4.6 想要更完整的畫面驗證（可選）
+
+演練結束、固定網址回到新部署後，可以接著跑既有的瀏覽器 smoke（`<sha>`、`<host>` 取自 `deploy` job 的摘要）：
+
+```bash
+gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f deployment_host=<host> -f surface=fixed_alias
+```
+
+## 5. 這次演練「沒有」證明的事
+
+| 項目 | 為什麼 | 什麼時候補 |
+|---|---|---|
+| owner 的離線私鑰能解開正式站備份 | CI 不能拿 owner 私鑰；演練用的是臨時金鑰 | 正式站 S3：owner 用 `Invoke-CelebrateDealRestoreDrill.ps1` 解密還原 |
+| `production-migrate.yml` 的備份 run 檢查（`backup_run_id`） | 只寫死接受 `production-backup.yml` 的 run | 正式站 S6 第一次執行；失敗代碼見 `production-database-runbook.md` §5.1 |
+| 「不掛網域」的 Production 部署與 Vercel Instant Rollback | 測試站專案只有 Preview 部署 | 正式站 S7（owner 授權） |
+| 還原到新 Supabase 專案並換連線字串、暫停 webhook | 演練刻意不覆蓋測試站資料庫 | 另排；需要 owner 建立 restore-drill 專案 |
+| 加密欄位（MFA、銀行帳號等）還原後可讀 | 需要對應的 `CSRF_SECRET`／金鑰，不能進 CI 輸出 | 正式站 S3 第三欄（owner 授權） |
+| 172 個 migration 一次套到 07 月的舊資料庫 | 測試站一直是逐步套用 | 正式站 S6；若要事先演練，需要 owner 授權用正式站備份還原到隔離專案 |
+
+## 6. 演練紀錄
+
+每跑一次填一列（從 run 頁面的 Summary 抄，不貼任何連線字串或資料）。
+
+| 日期 | run id | master commit | PG 版本（server_version_num） | 備份＋還原比對（秒） | migration（秒） | 部署（秒） | 程式回滾（秒） | 切回（秒） | 總耗時 | 結果 | 執行者 | 備註 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| （待執行） | | | | | | | | | | | | |
+
+正式站前置查詢紀錄（owner 填）：
+
+| 日期 | `server_version_num` | 卡住的 migration 筆數 | `pg_trgm` 位置 | 查詢者 |
+|---|---|---|---|---|
+| （待執行） | | | | owner |
+
+## 7. 正式站切換：同樣步驟換成 production 時
+
+順序完全照第 1 節；詳細操作在 `docs/launch/production-cutover-runbook.md`。標「owner」的每一項都要 owner 另外明確授權，主對話與工程代理不得代按。
+
+| 步驟 | 正式站怎麼做 | 需要 owner 的地方 |
+|---|---|---|
+| 0 前置查詢 | Supabase SQL editor 唯讀查詢：本文 2.1 的 `server_version_num`（≥ 150000）＋切換手冊 S1 全部項目 | **owner**：只有 owner 能連正式資料庫；把數字回報給主對話 |
+| 1 備份 | Actions → `Production backup` → Run workflow（master） | **owner**：`production` environment 的必要審核者按【核准】；確認 `PRODUCTION_DATABASE_URL`、`PRODUCTION_BACKUP_RECIPIENT_SHA256` 已設 |
+| 2 還原演練 | 下載 artifact → 驗 `SHA256SUMS` → 用私鑰解密 → 還原到隔離資料庫 → 比對 → 記 RTO | **owner**：私鑰只在 owner 手上；簽核 RTO 表 |
+| 3～5 migration | `Production migrate`：`mode=status` → `mode=deploy`（同一個 24 小時內的 `backup_run_id`）→ `mode=status` | **owner**：每次都要【核准】（共 3 次）；失敗時的 `prisma migrate resolve` 由 owner 在受控環境執行（目前沒有 workflow） |
+| 6 部署 | Vercel `celebrate-deal` 建 Production 部署，**不自動指派網域** | **owner**：授權部署；確認不掛網域的確切做法（`--skip-domain` 待確認） |
+| 7 smoke | 切換手冊 S10 清單 | owner 在場：管理員登入＋MFA、寄信、Sentry |
+| 8 程式回滾（需要時） | Vercel 上把流量切回上一個「S8 之後」的部署；公開前則直接刪掉該部署 | **owner**：授權；**絕不**回到 07-24 的舊部署（舊金鑰） |
+| 9 資料庫回到備份（需要時） | 從 migration 前的備份還原到**新的** Supabase 專案 → 換 `DATABASE_URL`／`DIRECT_URL` → 暫停 webhook → 對帳 | **owner**：建立新專案、換正式環境變數、授權暫停 webhook |
+
+和測試站演練相比，正式站目前還缺：
+
+1. 正式站部署與回滾沒有 workflow（每次靠人在 Vercel 操作，沒有自動紀錄）。
+2. migration 失敗後的 `resolve --rolled-back` 沒有正式站 workflow，要 owner 在自己電腦用正式連線字串操作。
+3. 備份只有手動觸發，沒有排程（上線後的每日備份靠人記得）。
+
+這三項列在 PR 的「後續」，不在本次範圍。

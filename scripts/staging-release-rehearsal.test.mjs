@@ -1,0 +1,343 @@
+// Node built-ins only: runs in the jobs that hold the staging secrets, where no npm package is installed.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { AGGREGATES_SQL, POSTGRES_IMAGE, POSTGRES_IMAGE_DIGEST, SNAPSHOT_SCRIPT } from "./production-backup.mjs";
+import { STAGING_ALIAS_HOST } from "./secure-staging-runner.mjs";
+import { VERCEL_STAGING_PROJECT_ID } from "./staging-auto-deploy.mjs";
+import {
+  CONTAINER_LABEL,
+  MIGRATION_LIST_SQL,
+  MIN_SERVER_VERSION_NUM,
+  PREFLIGHT_SQL,
+  REHEARSAL_SNAPSHOT_SCRIPT,
+  TABLE_COUNTS_SQL,
+  parsePreflight,
+  parseTableCounts,
+  prepareTargetSql,
+  restoreArgs,
+  restoreContainerArgs,
+  runAliasDrill,
+  runBackupRestore,
+  tableCountDifferences,
+  withVerificationQueries,
+} from "./staging-release-rehearsal.mjs";
+
+const STAGING_URL = "postgresql://postgres.ocbugvgojrunvenozsbx:synthetic-password@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true";
+const PRODUCTION_URL = "postgresql://postgres.awigitueyqdqaqwbjdgu:synthetic-password@aws-0-ap-south-1.pooler.supabase.com:5432/postgres";
+const CONTAINER_ID = "c".repeat(64);
+const RUN_TOKEN = "0123456789abcdef";
+const RECIPIENT = `age1${"q".repeat(58)}`;
+const AGE_HEADER = "age-encryption.org/v1\n";
+const MIGRATIONS = ["20260101000000_init|" + "a".repeat(64), "20261211103000_policy_consent_copy_email|" + "b".repeat(64)];
+const AGGREGATES = ["migrations|2|||", "PaymentTransaction:paid|3|3000|2900|0"];
+const TABLES = ["AuditLog|5", "Vendor|2", "_prisma_migrations|2"];
+
+test("the snapshot is the Production script unchanged, with the verification reads added before COMMIT", () => {
+  const head = SNAPSHOT_SCRIPT.slice(0, SNAPSHOT_SCRIPT.lastIndexOf("COMMIT;"));
+  assert.ok(REHEARSAL_SNAPSHOT_SCRIPT.startsWith(head));
+  const tail = REHEARSAL_SNAPSHOT_SCRIPT.slice(head.length);
+  assert.ok(tail.includes(MIGRATION_LIST_SQL));
+  assert.ok(tail.includes(TABLE_COUNTS_SQL));
+  assert.ok(tail.trimEnd().endsWith("\\! touch /out/verification.ok\nCOMMIT;"));
+  assert.equal(REHEARSAL_SNAPSHOT_SCRIPT.match(/^COMMIT;$/gmu).length, 1);
+  assert.throws(() => withVerificationQueries("SELECT 1;"), /REHEARSAL_SNAPSHOT_SCRIPT_SHAPE/u);
+  assert.throws(() => withVerificationQueries("COMMIT;\nCOMMIT;"), /REHEARSAL_SNAPSHOT_SCRIPT_SHAPE/u);
+});
+
+test("preflight and verification SQL only read", () => {
+  assert.match(PREFLIGHT_SQL, /BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;/u);
+  assert.match(PREFLIGHT_SQL, /server_version_num/u);
+  for (const sql of [PREFLIGHT_SQL, MIGRATION_LIST_SQL, TABLE_COUNTS_SQL]) {
+    assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY)\b/iu);
+  }
+  assert.equal(MIN_SERVER_VERSION_NUM, 150000);
+});
+
+test("parsePreflight reads prefixed rows and refuses unsupported extension placement", () => {
+  const ok = parsePreflight("server_version_num|170006\nunfinished_migrations|0\nextension|pg_trgm|public\nextension|pgcrypto|extensions\n");
+  assert.deepEqual(ok, { serverVersionNum: 170006, unfinishedMigrations: 0, extensions: { pg_trgm: "public", pgcrypto: "extensions" } });
+  assert.throws(() => parsePreflight("unfinished_migrations|0\n"), /REHEARSAL_PREFLIGHT_OUTPUT_INVALID/u);
+  assert.throws(() => parsePreflight("server_version_num|170006\nunfinished_migrations|0\nextension|pg_trgm|other\nextension|pgcrypto|public\n"), /REHEARSAL_SOURCE_EXTENSIONS_UNSUPPORTED/u);
+});
+
+test("table counts are parsed strictly and differences name only tables", () => {
+  const source = parseTableCounts("Vendor|2\nAuditLog|5\n");
+  assert.deepEqual(tableCountDifferences(source, parseTableCounts("AuditLog|5\nVendor|2\n")), []);
+  assert.deepEqual(tableCountDifferences(source, parseTableCounts("AuditLog|4\nVendor|2\nExtra|0\n")), ["AuditLog", "Extra"]);
+  assert.throws(() => parseTableCounts("bad name|1\n"), /REHEARSAL_TABLE_COUNTS_INVALID/u);
+  assert.throws(() => parseTableCounts("Vendor|x\n"), /REHEARSAL_TABLE_COUNTS_INVALID/u);
+  assert.throws(() => parseTableCounts(""), /REHEARSAL_TABLE_COUNTS_INVALID/u);
+});
+
+test("the restore target is the pinned image with no network, tmpfs data and a read-only archive", () => {
+  const args = restoreContainerArgs("celebratedeal-release-rehearsal-x", RUN_TOKEN, "/dev/shm/plain");
+  assert.equal(args[args.indexOf("--network") + 1], "none");
+  assert.ok(args.includes("--pull=never"));
+  assert.equal(args[args.indexOf("--tmpfs") + 1], "/var/lib/postgresql/data");
+  assert.equal(args[args.indexOf("--volume") + 1], "/dev/shm/plain:/in:ro");
+  assert.equal(args[args.indexOf("--label") + 1], `${CONTAINER_LABEL}=${RUN_TOKEN}`);
+  assert.equal(args.at(-1), POSTGRES_IMAGE);
+  assert.ok(!args.includes("host"));
+  const restore = restoreArgs(CONTAINER_ID);
+  for (const flag of ["--no-owner", "--no-privileges", "--exit-on-error", "--single-transaction"]) assert.ok(restore.includes(flag));
+  assert.throws(() => restoreArgs("not-a-container"), /REHEARSAL_CONTAINER_ID_INVALID/u);
+  assert.equal(prepareTargetSql({ pgcrypto: "extensions", pg_trgm: "public" }),
+    "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION pgcrypto WITH SCHEMA extensions; CREATE EXTENSION pg_trgm WITH SCHEMA public;");
+  assert.throws(() => prepareTargetSql({ pgcrypto: "x; DROP", pg_trgm: "public" }), /REHEARSAL_SOURCE_EXTENSIONS_UNSUPPORTED/u);
+});
+
+/* ---------------------------------------------------------------- */
+/* runBackupRestore with a fake docker/age                           */
+/* ---------------------------------------------------------------- */
+
+function mountedDirectory(args, suffix) {
+  const volume = args[args.indexOf("--volume") + 1];
+  return volume.slice(0, volume.lastIndexOf(suffix));
+}
+
+function fakeBackupExec({ preflight = "server_version_num|170006\nunfinished_migrations|0\nextension|pg_trgm|public\nextension|pgcrypto|extensions\n", restoredTables = TABLES, snapshotFails = false } = {}) {
+  const calls = [];
+  const ok = (stdout = "") => ({ status: 0, error: undefined, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) });
+  const exec = (command, args, { env, input } = {}) => {
+    calls.push({ command, args, env, input });
+    if (command === "age" && args[0] === "--version") return ok("v1.3.1\n");
+    if (command === "age-keygen" && args[0] === "-o") { fs.writeFileSync(args[1], "AGE-SECRET-KEY-SYNTHETIC\n"); return ok(); }
+    if (command === "age-keygen" && args[0] === "-y") return ok(`${RECIPIENT}\n`);
+    if (command === "age" && args[0] === "--encrypt") {
+      fs.writeFileSync(args[4], Buffer.concat([Buffer.from(AGE_HEADER), fs.readFileSync(args[5])]));
+      return ok();
+    }
+    if (command === "age" && args[0] === "--decrypt") {
+      fs.writeFileSync(args[4], fs.readFileSync(args[5]).subarray(AGE_HEADER.length));
+      return ok();
+    }
+    assert.equal(command, "docker");
+    if (args[0] === "image") return ok(`["public.ecr.aws/docker/library/postgres@${POSTGRES_IMAGE_DIGEST}"]`);
+    if (args.includes("--network") && args[args.indexOf("--network") + 1] === "host") {
+      if (input === PREFLIGHT_SQL) return ok(preflight);
+      assert.equal(input, REHEARSAL_SNAPSHOT_SCRIPT);
+      if (snapshotFails) return { status: 2, error: undefined, stdout: Buffer.alloc(0), stderr: Buffer.from("password authentication failed") };
+      const out = mountedDirectory(args, ":/out");
+      const files = {
+        "production-public.dump": "PGDMP synthetic", "pg_dump.ok": "", "migrations.txt": `2|20261211103000_policy_consent_copy_email\n`, "migrations.ok": "",
+        "aggregates.txt": `${AGGREGATES.join("\n")}\n`, "aggregates.ok": "", "migration-list.txt": `${MIGRATIONS.join("\n")}\n`,
+        "table-counts.txt": `${TABLES.join("\n")}\n`, "verification.ok": "",
+      };
+      for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(out, name), text);
+      return ok();
+    }
+    if (args[0] === "run" && args.includes("pg_dump")) return ok("pg_dump (PostgreSQL) 17.10\n");
+    if (args[0] === "run" && args.includes("--rm") && args.includes("--list")) return ok("1; 0 0 TABLE DATA public _prisma_migrations postgres\n2; 0 0 TABLE public Vendor postgres\n");
+    if (args[0] === "run" && args.includes("--schema-only")) return ok("CREATE INDEX x ON public.\"Vendor\" USING gin (name public.gin_trgm_ops);\n");
+    if (args[0] === "run" && args.includes("--detach")) return ok(`${CONTAINER_ID}\n`);
+    if (args[0] === "exec" && args.includes("pg_isready")) return ok();
+    if (args[0] === "exec" && args.includes("pg_restore") && args.includes("--list")) return ok("1; 2615 2200 SCHEMA - public postgres\n2; 0 0 TABLE DATA public _prisma_migrations postgres\n");
+    if (args[0] === "exec" && args.includes("tee")) return ok(input);
+    if (args[0] === "exec" && args.includes("pg_restore")) return ok();
+    if (args[0] === "exec" && args.includes("psql")) {
+      const sql = args.at(-1);
+      if (sql.startsWith("DROP SCHEMA public CASCADE;")) return ok();
+      // The target sorts differently from the source; comparison must not depend on order.
+      if (sql === MIGRATION_LIST_SQL) return ok(`${[...MIGRATIONS].reverse().join("\n")}\n`);
+      if (sql === TABLE_COUNTS_SQL) return ok(`${restoredTables.join("\n")}\n`);
+      if (sql === AGGREGATES_SQL) return ok(`${[...AGGREGATES].reverse().join("\n")}\n`);
+    }
+    if (args[0] === "inspect") return ok(`${RUN_TOKEN}\n`);
+    if (args[0] === "rm") return ok();
+    throw new Error(`unexpected docker ${args.join(" ")}`);
+  };
+  return { exec, calls };
+}
+
+function backupEnvironment(runnerTemp, url = STAGING_URL) {
+  return { STAGING_DATABASE_URL: url, GITHUB_RUN_ID: "46000000001", GITHUB_SHA: "f".repeat(40), RUNNER_TEMP: runnerTemp, PATH: "/usr/bin", HOME: "/home/runner" };
+}
+
+function withTemp(callback) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rehearsal-test-"));
+  try { return callback(root); } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+function backupOverrides(root, exec) {
+  const shmRoot = path.join(root, "shm");
+  fs.mkdirSync(shmRoot);
+  let clock = 1_000;
+  return {
+    exec, shmRoot, emit: () => {}, sleepSync: () => {}, randomId: () => RUN_TOKEN,
+    statfs: () => ({ type: 0x01021994, bavail: 1_000_000, bsize: 4096 }),
+    now: () => { clock += 500; return clock; },
+  };
+}
+
+test("backup-restore passes when restore matches the source snapshot and leaves nothing behind", () => withTemp((root) => {
+  const { exec, calls } = fakeBackupExec();
+  const overrides = backupOverrides(root, exec);
+  const result = runBackupRestore(backupEnvironment(root), overrides);
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.equal(result.lines.at(-1), "REHEARSAL_BACKUP_RESTORE_PASS");
+  assert.ok(result.lines.includes("REHEARSAL_SERVER_VERSION_NUM 170006"));
+  assert.ok(result.lines.includes("REHEARSAL_RESTORE_TABLE_COUNTS_MATCH true"));
+  assert.equal(result.receipt.result, "PASS");
+  assert.equal(result.receipt.backup.latestMigration, "20261211103000_policy_consent_copy_email");
+  assert.equal(result.receipt.restore.restoredRows, "9");
+  assert.deepEqual(fs.readdirSync(overrides.shmRoot), [], "plaintext tmpfs directory removed");
+  // Source sessions only ever see PG* variables of the staging host and the read-only/snapshot scripts.
+  const sessions = calls.filter((call) => call.args.includes("host"));
+  assert.equal(sessions.length, 2);
+  for (const session of sessions) {
+    assert.equal(session.env.PGHOST, "aws-0-ap-northeast-1.pooler.supabase.com");
+    assert.equal(session.env.PGUSER, "postgres.ocbugvgojrunvenozsbx");
+    assert.equal(session.env.PGPORT, "5432");
+    assert.equal(session.env.PGSSLMODE, "require");
+    assert.ok(!JSON.stringify(session.args).includes("synthetic-password"));
+  }
+  // Nothing writes to the source: every SQL sent to it is the read-only preflight or the snapshot.
+  assert.deepEqual(sessions.map((session) => session.input), [PREFLIGHT_SQL, REHEARSAL_SNAPSHOT_SCRIPT]);
+  assert.ok(calls.some((call) => call.args[0] === "rm" && call.args.includes(CONTAINER_ID)));
+  const serialized = JSON.stringify(result);
+  assert.ok(!serialized.includes("synthetic-password") && !serialized.includes("AGE-SECRET-KEY"));
+}));
+
+test("backup-restore refuses non-staging URLs before running anything", () => withTemp((root) => {
+  const { exec, calls } = fakeBackupExec();
+  for (const url of [PRODUCTION_URL, "", "postgresql://postgres:x@db.example.com:5432/postgres"]) {
+    const result = runBackupRestore(backupEnvironment(root, url), backupOverrides(fs.mkdtempSync(path.join(root, "r")), exec));
+    assert.equal(result.code, 1);
+    assert.match(result.lines[0], /^STAGING_/u);
+  }
+  assert.equal(calls.length, 0);
+}));
+
+test("backup-restore stops before the backup on PostgreSQL older than 15 or an unfinished migration", () => withTemp((root) => {
+  for (const [preflight, code] of [
+    ["server_version_num|140011\nunfinished_migrations|0\nextension|pg_trgm|public\nextension|pgcrypto|public\n", "REHEARSAL_POSTGRES_TOO_OLD"],
+    ["server_version_num|170006\nunfinished_migrations|1\nextension|pg_trgm|public\nextension|pgcrypto|public\n", "REHEARSAL_UNFINISHED_MIGRATION_PRESENT"],
+  ]) {
+    const { exec, calls } = fakeBackupExec({ preflight });
+    const overrides = backupOverrides(fs.mkdtempSync(path.join(root, "r")), exec);
+    const result = runBackupRestore(backupEnvironment(root), overrides);
+    assert.equal(result.code, 1);
+    assert.ok(result.lines.includes(code), result.lines.join("\n"));
+    assert.ok(!calls.some((call) => call.input === REHEARSAL_SNAPSHOT_SCRIPT), "no dump after a failed preflight");
+    assert.deepEqual(fs.readdirSync(overrides.shmRoot), []);
+  }
+}));
+
+test("backup-restore fails on a restored row count mismatch and names the table", () => withTemp((root) => {
+  const { exec } = fakeBackupExec({ restoredTables: ["AuditLog|4", "Vendor|2", "_prisma_migrations|2"] });
+  const result = runBackupRestore(backupEnvironment(root), backupOverrides(root, exec));
+  assert.equal(result.code, 1);
+  assert.ok(result.lines.includes("REHEARSAL_RESTORE_TABLE_MISMATCH AuditLog"));
+  assert.ok(result.lines.includes("REHEARSAL_RESTORE_MISMATCH"));
+  assert.equal(result.receipt.result, "FAILED");
+}));
+
+test("backup-restore reports a failed dump with a fixed category only", () => withTemp((root) => {
+  const { exec, calls } = fakeBackupExec({ snapshotFails: true });
+  const result = runBackupRestore(backupEnvironment(root), backupOverrides(root, exec));
+  assert.equal(result.code, 1);
+  assert.ok(result.lines.includes("REHEARSAL_BACKUP_DUMP_FAILED AUTHENTICATION"));
+  assert.ok(!calls.some((call) => call.args.includes("--detach")), "no restore target without an archive");
+}));
+
+/* ---------------------------------------------------------------- */
+/* runAliasDrill with a fake Vercel / GitHub / alias                 */
+/* ---------------------------------------------------------------- */
+
+const NEW = { id: "dpl_New123", host: "celebrate-deal-staging-new-a25814740s-projects.vercel.app", sha: "1".repeat(40) };
+const OLD = { id: "dpl_Old456", host: "celebrate-deal-staging-old-a25814740s-projects.vercel.app", sha: "2".repeat(40) };
+
+function deploymentBody(deployment, overrides = {}) {
+  return {
+    id: deployment.id, name: "celebrate-deal-staging", projectId: VERCEL_STAGING_PROJECT_ID, url: deployment.host, target: null,
+    readyState: "READY", meta: { githubCommitSha: deployment.sha, githubCommitRef: `staging-deploy/${deployment.sha.slice(0, 8)}` }, ...overrides,
+  };
+}
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+function fakeAliasWorld({ previousOverrides = {}, aliasStart = NEW.id, unhealthy = new Set() } = {}) {
+  const byId = { [NEW.id]: NEW, [OLD.id]: OLD };
+  const state = { alias: aliasStart, assigned: [] };
+  const fetchImpl = async (input, init = {}) => {
+    const url = String(input);
+    if (url.startsWith("https://api.vercel.com/v13/deployments/")) {
+      const id = url.split("/v13/deployments/")[1].split("?")[0];
+      if (!byId[id]) return json({}, 404);
+      return json(deploymentBody(byId[id], id === OLD.id ? previousOverrides : {}));
+    }
+    if (url.startsWith(`https://api.vercel.com/v4/aliases/${STAGING_ALIAS_HOST}`)) {
+      return json({ alias: STAGING_ALIAS_HOST, projectId: VERCEL_STAGING_PROJECT_ID, deploymentId: state.alias });
+    }
+    if (url.startsWith("https://api.vercel.com/v2/deployments/") && init.method === "POST") {
+      const id = url.split("/v2/deployments/")[1].split("/")[0];
+      state.assigned.push(id);
+      state.alias = id;
+      return json({ alias: STAGING_ALIAS_HOST });
+    }
+    if (url.startsWith("https://api.github.com/repos/Forty-s-AI-Company/CelebrateDeal/compare/")) {
+      const sha = url.split("/compare/")[1].split("...")[0];
+      return json({ status: "ahead", merge_base_commit: { sha } });
+    }
+    if (url === `https://${STAGING_ALIAS_HOST}/api/health`) {
+      const serving = byId[state.alias];
+      if (unhealthy.has(serving.id)) return json({ ok: false, database: "error" }, 503);
+      return json({ ok: true, database: "ok", deployment: { commitSha: serving.sha, deploymentId: serving.id, vercelUrl: serving.host } });
+    }
+    if (url === `https://${STAGING_ALIAS_HOST}/login`) return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  let clock = 0;
+  return { state, deps: { fetchImpl, sleep: async () => {}, now: () => { clock += 1_000; return clock; } } };
+}
+
+const aliasEnvironment = (overrides = {}) => ({
+  GITHUB_RUN_ID: "46000000001", GITHUB_TOKEN: "synthetic-github-token", VERCEL_STAGING_DEPLOY_TOKEN: "synthetic-vercel-token",
+  SOURCE_SHA: NEW.sha, NEW_DEPLOYMENT_ID: NEW.id, NEW_DEPLOYMENT_HOST: NEW.host, PREVIOUS_DEPLOYMENT_ID: OLD.id, ...overrides,
+});
+
+test("alias-drill rolls back to the previous deployment, smokes it and ends on the new deployment", async () => {
+  const { state, deps } = fakeAliasWorld();
+  const result = await runAliasDrill(aliasEnvironment(), deps);
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.deepEqual(state.assigned, [OLD.id, NEW.id]);
+  assert.equal(state.alias, NEW.id);
+  assert.equal(result.receipt.finalAlias, "NEW_DEPLOYMENT");
+  for (const line of ["REHEARSAL_SMOKE_NEW_PASS", "REHEARSAL_ROLLBACK_PASS", "REHEARSAL_ROLL_FORWARD_PASS", "REHEARSAL_ALIAS_DRILL_PASS"]) {
+    assert.ok(result.lines.includes(line), line);
+  }
+  assert.ok(!JSON.stringify(result).includes("synthetic-vercel-token"));
+});
+
+test("alias-drill fails closed without moving the alias when the deploy did not alias or the target is not staging", async () => {
+  const cases = [
+    [aliasEnvironment({ PREVIOUS_DEPLOYMENT_ID: "" }), {}, "REHEARSAL_DEPLOY_NOT_ALIASED"],
+    [aliasEnvironment({ PREVIOUS_DEPLOYMENT_ID: NEW.id }), {}, "REHEARSAL_NO_PREVIOUS_DEPLOYMENT"],
+    [aliasEnvironment(), { previousOverrides: { target: "production" } }, "REHEARSAL_DEPLOYMENT_NOT_STAGING STAGING_DEPLOY_GUARD_PRODUCTION_TARGET"],
+    [aliasEnvironment(), { previousOverrides: { readyState: "ERROR" } }, "REHEARSAL_DEPLOYMENT_NOT_READY"],
+    [aliasEnvironment(), { aliasStart: OLD.id }, "REHEARSAL_ALIAS_NOT_ON_NEW_DEPLOYMENT"],
+  ];
+  for (const [env, world, code] of cases) {
+    const { state, deps } = fakeAliasWorld(world);
+    const result = await runAliasDrill(env, deps);
+    assert.equal(result.code, 1);
+    assert.ok(result.lines.includes(code), `${code}: ${result.lines.join(" | ")}`);
+    assert.deepEqual(state.assigned, []);
+    assert.equal(result.receipt.finalAlias, "UNCHANGED");
+  }
+});
+
+test("alias-drill moves the alias forward again when the rolled-back deployment fails its smoke", async () => {
+  const { state, deps } = fakeAliasWorld({ unhealthy: new Set([OLD.id]) });
+  const result = await runAliasDrill(aliasEnvironment(), deps);
+  assert.equal(result.code, 1);
+  assert.ok(result.lines.some((line) => line.startsWith("REHEARSAL_ALIAS_ATTESTATION_FAILED")));
+  assert.ok(result.lines.includes("REHEARSAL_ALIAS_RESTORED_TO_NEW"));
+  assert.deepEqual(state.assigned, [OLD.id, NEW.id]);
+  assert.equal(state.alias, NEW.id);
+  assert.equal(result.receipt.finalAlias, "NEW_DEPLOYMENT");
+});
