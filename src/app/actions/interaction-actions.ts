@@ -35,7 +35,9 @@ import {
   previousLuckyDrawWinners,
 } from "@/lib/live-interaction";
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
+import { captureOperationalError } from "@/lib/monitoring";
 import { revokeStudentPortalSessions } from "@/lib/student-portal-auth";
+import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 import { canTransitionLiveQuestionStatus, LiveQuestionStatusSchema } from "@/lib/live-question";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -226,6 +228,103 @@ export async function moderateLiveQuestionAction(
   return { status: "success", message: nextStatus.data === "spotlight" ? "問題已精選上牆。" : "問題狀態已更新。" };
 }
 
+/**
+ * Total attempts of one draw. PostgreSQL aborts one side of a Serializable
+ * conflict (P2034), e.g. two rounds of the same live drawn at the same moment
+ * both read the earlier winners. The aborted transaction wrote nothing, and
+ * every attempt re-reads the run (`winnerResponseId: null`) and the earlier
+ * winners, so a retry can neither draw a run twice nor pick a winner the other
+ * round has just drawn (SSI still decides).
+ */
+const LUCKY_DRAW_ATTEMPTS = 3;
+const LUCKY_DRAW_BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
+
+type LuckyDrawOutcome =
+  | { status: "missing" }
+  | { status: "no_eligible"; responseCount: number }
+  | { status: "conflict" }
+  | { status: "drawn"; runId: string; winnerResponseId: string };
+
+/**
+ * One attempt of a draw. All eligibility reads, the draw CAS and the code
+ * material write share a serializable boundary. A stale Studio can therefore
+ * never publish an unbound winner or a public/deterministic redemption code.
+ * Every query is bound to the vendor.
+ */
+async function drawLuckyDrawWinnerInTransaction(
+  tx: Prisma.TransactionClient,
+  vendor: { id: string },
+  runId: string,
+): Promise<LuckyDrawOutcome> {
+  const vendorId = vendor.id;
+  const run = await tx.liveInteractionRun.findFirst({
+    where: { id: runId, vendorId, eventType: "lucky_draw", winnerResponseId: null },
+    include: { responses: { orderBy: { createdAt: "asc" }, select: { id: true, participantHash: true, formSubmissionId: true } } },
+  });
+  if (!run) return { status: "missing" as const };
+  const runConfig = typeof run.configuration === "object" && run.configuration !== null && !Array.isArray(run.configuration)
+    ? run.configuration as Record<string, unknown>
+    : {};
+  let eligibleResponses = run.responses;
+  if (runConfig.eligibility === "purchased") {
+    const submissionIds = [...new Set(run.responses.flatMap((response) => response.formSubmissionId ? [response.formSubmissionId] : []))];
+    const paidTransactions = submissionIds.length === 0 ? [] : await tx.paymentTransaction.findMany({
+      where: {
+        vendorId,
+        status: "paid",
+        OR: submissionIds.map((formSubmissionId) => ({
+          metadata: { path: ["formSubmissionId"], equals: formSubmissionId },
+        })),
+        primaryCommerceOrder: {
+          is: {
+            vendorId,
+            status: "paid",
+            items: { some: { product: { is: { liveProducts: { some: { vendorId, liveId: run.liveId } } } } } },
+          },
+        },
+      },
+      select: { metadata: true },
+    });
+    const paidSubmissionIds = new Set(paidTransactions.flatMap(({ metadata }) => {
+      if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
+      const formSubmissionId = (metadata as Record<string, unknown>).formSubmissionId;
+      return typeof formSubmissionId === "string" ? [formSubmissionId] : [];
+    }));
+    // Re-check at draw time so a stale or tampered enrollment can never win.
+    eligibleResponses = eligibleResponses.filter((response) => (
+      response.formSubmissionId !== null && paidSubmissionIds.has(response.formSubmissionId)
+    ));
+  }
+  if (Boolean(runConfig.excludePreviousWinners)) {
+    eligibleResponses = excludeLuckyDrawWinners(
+      eligibleResponses,
+      await previousLuckyDrawWinners(tx, { vendorId, liveId: run.liveId }),
+    );
+  }
+
+  const winner = pickLuckyDrawWinner(eligibleResponses);
+  if (!winner) return { status: "no_eligible" as const, responseCount: run.responses.length };
+
+  const claimCode = createLuckyDrawClaimCode();
+  const updated = await tx.liveInteractionRun.updateMany({
+    where: { id: run.id, vendorId, winnerResponseId: null },
+    data: { winnerResponseId: winner.id, status: "closed", endsAt: new Date() },
+  });
+  if (updated.count !== 1) return { status: "conflict" as const };
+  const claimStored = await tx.liveInteractionResponse.updateMany({
+    where: { id: winner.id, vendorId, runId: run.id, claimTokenHash: null, winnerClaimedAt: null },
+    data: {
+      claimTokenHash: hashLuckyDrawClaimCode(claimCode),
+      winnerClaimCodeEncryptedEnvelope: encryptSensitiveValue(
+        claimCode,
+        luckyDrawClaimEnvelopePurpose(vendor.id, winner.id),
+      ),
+    },
+  });
+  if (claimStored.count !== 1) throw new Error("LUCKY_DRAW_CLAIM_STORAGE_FAILED");
+  return { status: "drawn" as const, runId: run.id, winnerResponseId: winner.id };
+}
+
 export async function drawLiveInteractionWinnerAction(
   _previous: LiveInteractionStudioState,
   formData: FormData,
@@ -233,77 +332,22 @@ export async function drawLiveInteractionWinnerAction(
   await assertServerActionSecurity(formData);
   const { auth, vendor } = await requireVendorManagerContext();
   const runId = text(formData, "runId");
-  const outcome = await getDb().$transaction(async (tx) => {
-    // All eligibility reads, the draw CAS and the code material write share a
-    // serializable boundary. A stale Studio can therefore never publish an
-    // unbound winner or a public/deterministic redemption code.
-    const run = await tx.liveInteractionRun.findFirst({
-      where: { id: runId, vendorId: vendor.id, eventType: "lucky_draw", winnerResponseId: null },
-      include: { responses: { orderBy: { createdAt: "asc" }, select: { id: true, participantHash: true, formSubmissionId: true } } },
-    });
-    if (!run) return { status: "missing" as const };
-    const runConfig = typeof run.configuration === "object" && run.configuration !== null && !Array.isArray(run.configuration)
-      ? run.configuration as Record<string, unknown>
-      : {};
-    let eligibleResponses = run.responses;
-    if (runConfig.eligibility === "purchased") {
-      const submissionIds = [...new Set(run.responses.flatMap((response) => response.formSubmissionId ? [response.formSubmissionId] : []))];
-      const paidTransactions = submissionIds.length === 0 ? [] : await tx.paymentTransaction.findMany({
-        where: {
-          vendorId: vendor.id,
-          status: "paid",
-          OR: submissionIds.map((formSubmissionId) => ({
-            metadata: { path: ["formSubmissionId"], equals: formSubmissionId },
-          })),
-          primaryCommerceOrder: {
-            is: {
-              vendorId: vendor.id,
-              status: "paid",
-              items: { some: { product: { is: { liveProducts: { some: { vendorId: vendor.id, liveId: run.liveId } } } } } },
-            },
-          },
-        },
-        select: { metadata: true },
-      });
-      const paidSubmissionIds = new Set(paidTransactions.flatMap(({ metadata }) => {
-        if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
-        const formSubmissionId = (metadata as Record<string, unknown>).formSubmissionId;
-        return typeof formSubmissionId === "string" ? [formSubmissionId] : [];
-      }));
-      // Re-check at draw time so a stale or tampered enrollment can never win.
-      eligibleResponses = eligibleResponses.filter((response) => (
-        response.formSubmissionId !== null && paidSubmissionIds.has(response.formSubmissionId)
-      ));
+  let outcome: LuckyDrawOutcome;
+  try {
+    outcome = await runSerializable(
+      getDb(),
+      (tx) => drawLuckyDrawWinnerInTransaction(tx, vendor, runId),
+      { attempts: LUCKY_DRAW_ATTEMPTS, retryOn: isTransientTransactionConflict },
+    );
+  } catch (error) {
+    if (!isTransientTransactionConflict(error)) throw error;
+    try {
+      captureOperationalError(error, { source: "live_lucky_draw", operation: "draw", status: "conflict" });
+    } catch {
+      // Monitoring must never turn a retryable conflict into a 500.
     }
-    if (Boolean(runConfig.excludePreviousWinners)) {
-      eligibleResponses = excludeLuckyDrawWinners(
-        eligibleResponses,
-        await previousLuckyDrawWinners(tx, { vendorId: vendor.id, liveId: run.liveId }),
-      );
-    }
-
-    const winner = pickLuckyDrawWinner(eligibleResponses);
-    if (!winner) return { status: "no_eligible" as const, responseCount: run.responses.length };
-
-    const claimCode = createLuckyDrawClaimCode();
-    const updated = await tx.liveInteractionRun.updateMany({
-      where: { id: run.id, vendorId: vendor.id, winnerResponseId: null },
-      data: { winnerResponseId: winner.id, status: "closed", endsAt: new Date() },
-    });
-    if (updated.count !== 1) return { status: "conflict" as const };
-    const claimStored = await tx.liveInteractionResponse.updateMany({
-      where: { id: winner.id, vendorId: vendor.id, runId: run.id, claimTokenHash: null, winnerClaimedAt: null },
-      data: {
-        claimTokenHash: hashLuckyDrawClaimCode(claimCode),
-        winnerClaimCodeEncryptedEnvelope: encryptSensitiveValue(
-          claimCode,
-          luckyDrawClaimEnvelopePurpose(vendor.id, winner.id),
-        ),
-      },
-    });
-    if (claimStored.count !== 1) throw new Error("LUCKY_DRAW_CLAIM_STORAGE_FAILED");
-    return { status: "drawn" as const, runId: run.id, winnerResponseId: winner.id };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    return { status: "error", message: LUCKY_DRAW_BUSY_MESSAGE };
+  }
 
   if (outcome.status === "missing") return { status: "error", message: "抽獎場次不存在或已經抽過獎。" };
   if (outcome.status === "no_eligible") {

@@ -2,6 +2,7 @@ import Link from "next/link";
 
 import { Badge, EmptyState, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
 
@@ -31,7 +32,7 @@ export default async function AdminSupportCasesPage() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={handoff.supportCase.priority === "p0" ? "red" : handoff.supportCase.priority === "p1" ? "orange" : "gray"}>{handoff.supportCase.priority.toUpperCase()}</Badge>
-                  <Badge tone={handoff.status === "completed" ? "green" : handoff.status === "declined" ? "red" : "orange"}>{handoff.status}</Badge>
+                  <Badge tone={handoff.status === "completed" ? "green" : handoff.status === "declined" ? "red" : "orange"}>{statusLabel("finance", handoff.status)}</Badge>
                   <b>{formatCurrency(handoff.requestedAmountCents, handoff.order.currency)}</b>
                 </div>
               </div>

@@ -494,7 +494,9 @@ model UserEmailChangeRequest {
   /// "recent_mfa" (a recent MFA step-up) or "email_code" (a code e-mailed to
   /// the current address, A9-b ②). NULL on rows stored before 20261210101000
   /// or by code without that check: such a row is never confirmed, see
-  /// `confirmAccountEmailChange` (CHECK limits the values).
+  /// `confirmAccountEmailChange` (CHECK limits the values). Since
+  /// 20261212100000 a CHECK refuses NULL on rows created after that migration
+  /// ran (A11-02); older rows keep NULL and stay updatable.
   verifiedBy                 String?
   createdAt       DateTime  @default(now())
 

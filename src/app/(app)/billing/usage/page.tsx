@@ -1,6 +1,7 @@
 import { Card, PageHeader, Badge } from "@/components/ui";
 import Link from "next/link";
 import { requireVendorFinance } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { calculateStreamUsageMinutes, monthRange } from "@/lib/billing";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -59,7 +60,7 @@ function StreamReconciliationCard({ latest }: { latest: StreamReconciliationSumm
             影片服務的月度摘要與系統自己記錄的播放帳目分開保存；已知差異必須由平台財務處理，不會直接改動你的帳單或自動扣款。
           </p>
         </div>
-        {latest ? <Badge tone={badgeTone}>{latest.status}</Badge> : <Badge tone="gray">尚未匯入</Badge>}
+        {latest ? <Badge tone={badgeTone}>{statusLabel("finance", latest.status)}</Badge> : <Badge tone="gray">尚未匯入</Badge>}
       </div>
       {latest ? (
         <div className="mt-4 grid gap-3 md:grid-cols-3">

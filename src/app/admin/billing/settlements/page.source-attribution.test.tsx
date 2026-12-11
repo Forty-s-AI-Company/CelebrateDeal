@@ -88,8 +88,8 @@ describe("admin settlement source attribution", () => {
     expect(html).toContain("鎖定月結");
     expect(html).toContain("PAYOUT-2026-07");
     expect(html).toContain("退款手續費調整");
-    expect(html).toContain("paid");
-    expect(html).toContain("ready_for_payout");
+    expect(html).toContain("已付款");
+    expect(html).toContain("可出款");
     expect(html).toContain("reviewing");
     expect(html).toContain("failed");
     expect(html).toContain("draft");

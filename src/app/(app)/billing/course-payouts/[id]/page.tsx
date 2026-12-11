@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { monthRange } from "@/lib/billing";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -87,17 +88,17 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
         <Card><p className="text-sm text-slate-500">Recipient</p><p className="mt-2 font-semibold text-slate-950">{payout.recipient.vendorMember.user.name}</p></Card>
         <Card><p className="text-sm text-slate-500">Gross</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p></Card>
         <Card><p className="text-sm text-slate-500">Net reference</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p></Card>
-        <Card><p className="text-sm text-slate-500">Payable</p><p className="mt-2 text-xl font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</p><p className="mt-1 text-xs text-slate-500">分潤 {formatCurrency(payout.commissionAmountCents)} · 調整 {formatCurrency(payout.adjustmentAmountCents)}</p></Card>
+        <Card><p className="text-sm text-slate-500">應付款</p><p className="mt-2 text-xl font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</p><p className="mt-1 text-xs text-slate-500">分潤 {formatCurrency(payout.commissionAmountCents)} · 調整 {formatCurrency(payout.adjustmentAmountCents)}</p></Card>
       </div>
       <Card className="mb-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h2 className="font-semibold text-slate-950">Payout outcome</h2><p className="mt-1 text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? "尚未記錄"}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p></div>
-          <Badge tone={statusTone(payout.status)}>{payout.status}</Badge>
+          <div><h2 className="font-semibold text-slate-950">出款結果</h2><p className="mt-1 text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? "尚未記錄"}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p></div>
+          <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge>
         </div>
       </Card>
       {!period ? <p role="alert" className="mb-6 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">此出款的月份格式無效，已停止帳目查詢並保留摘要供財務追查。</p> : (
         <p role={reconciled ? "status" : "alert"} className={`mb-6 rounded-md border px-3 py-2 text-sm ${reconciled ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-700"}`}>
-          帳目餘額 {formatCurrency(ledgerBalance)}，出款分潤 {formatCurrency(payout.commissionAmountCents)}。{reconciled ? "金額一致。" : "金額不一致，請交由平台財務核對後再處理 payout。"}
+          帳目餘額 {formatCurrency(ledgerBalance)}，出款分潤 {formatCurrency(payout.commissionAmountCents)}。{reconciled ? "金額一致。" : "金額不一致，請交由平台財務核對後再處理出款。"}
         </p>
       )}
       {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}

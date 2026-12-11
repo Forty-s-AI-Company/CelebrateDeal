@@ -145,6 +145,28 @@ export function classifyBuildFailure(output) {
   return "BUILD_FAILURE_UNCLASSIFIED";
 }
 
+const diagnosticTailLines = 200;
+const minimumSensitiveValueLength = 6;
+const sensitiveAssignment = /^\s*(?:export\s+)?[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|DSN|DATABASE_URL|DIRECT_URL)[A-Za-z0-9_]*\s*=/i;
+
+/**
+ * Last lines of a failed child's output for the operator, minus anything that
+ * could carry configuration: any line containing a controlled-environment value
+ * or a secret-looking `NAME=value` assignment is replaced by a placeholder.
+ * Only called for a failure; a passing build prints nothing.
+ */
+export function redactBuildDiagnostics(output, environment = {}, maxLines = diagnosticTailLines) {
+  if (typeof output !== "string" || output.length === 0) return "";
+  const values = Object.values(environment)
+    .filter((value) => typeof value === "string" && value.length >= minimumSensitiveValueLength);
+  const lines = output.replace(/\r\n/gu, "\n").replace(/\u001b\[[0-9;]*[A-Za-z]/gu, "").split("\n");
+  while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
+  return lines
+    .slice(-maxLines)
+    .map((line) => (sensitiveAssignment.test(line) || values.some((value) => line.includes(value)) ? "[line withheld: may contain configuration]" : line))
+    .join("\n");
+}
+
 export async function runControlledProductionBuild({
   sourceRoot = defaultSourceRoot,
   configPath = defaultConfigPath,
@@ -175,6 +197,7 @@ export async function runControlledProductionBuild({
         nextBuildExitCode: null,
         inheritedApplicationEnvironment: false,
         controlledKeyNames: Object.keys(controlledEnvironment).sort(),
+        diagnosticTail: redactBuildDiagnostics(preflight.output, childEnvironment),
       };
     }
 
@@ -197,6 +220,7 @@ export async function runControlledProductionBuild({
       nextBuildExitCode: result.code,
       inheritedApplicationEnvironment: false,
       controlledKeyNames: Object.keys(controlledEnvironment).sort(),
+      diagnosticTail: result.code === 0 ? "" : redactBuildDiagnostics(result.output, childEnvironment),
     };
   } finally {
     await rm(mirrorRoot, { recursive: true, force: true });
@@ -230,8 +254,12 @@ async function main() {
     if (result.exitCode === 0) {
       console.log("controlled production build: PASS");
     } else {
-      // Fixed enum values only; the child output itself stays in memory.
+      // The receipt keeps fixed enum values only. stderr additionally gets the
+      // redacted tail of the failing step so a CI failure is diagnosable.
       console.error(`controlled production build: FAIL (exit ${result.exitCode}, category ${result.failureCategory}, preflight exit ${result.preflightExitCode}, next build exit ${result.nextBuildExitCode})`);
+      if (result.diagnosticTail) {
+        console.error(`--- last build output lines (redacted) ---\n${result.diagnosticTail}\n--- end of build output ---`);
+      }
     }
     process.exitCode = result.exitCode;
   } catch {

@@ -8,6 +8,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { ledgerCentsToNumber, sumLedgerCents } from "@/lib/ledger-cents";
@@ -143,7 +144,7 @@ export default async function AdminBillingDashboardPage() {
       </div>
 
       <div className="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
-        <Card className="overflow-hidden p-0">
+        <Card className="min-w-0 overflow-hidden p-0">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
             <h2 className="text-lg font-semibold text-slate-950">近 7 天金流交易</h2>
             <Link href="/admin/billing/refunds" data-testid="billing-search-all-refunds-link" className="text-sm font-semibold text-primary hover:underline">搜尋全部訂單／看處理中退款</Link>
@@ -159,7 +160,7 @@ export default async function AdminBillingDashboardPage() {
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="font-semibold text-slate-950">{transaction.orderNumber ?? transaction.providerTradeNo ?? transaction.id}</p>
-                    <Badge tone={statusTone(transaction.status)}>{transaction.status}</Badge>
+                    <Badge tone={statusTone(transaction.status)}>{statusLabel("finance", transaction.status)}</Badge>
                   </div>
                   <p className="mt-1 text-sm text-slate-500">
                     {transaction.vendor.name} · {formatDateTime(transaction.occurredAt)} · 已退 {formatCurrency(transaction.refundedAmountCents)}
@@ -202,7 +203,7 @@ export default async function AdminBillingDashboardPage() {
                     <p className="text-sm text-slate-500">{settlement.monthKey}</p>
                   </div>
                   <div className="text-right">
-                    <Badge tone={statusTone(settlement.status)}>{settlement.status}</Badge>
+                    <Badge tone={statusTone(settlement.status)}>{statusLabel("finance", settlement.status)}</Badge>
                     <p className="mt-1 text-sm font-semibold">{formatCurrency(ledgerCentsToNumber(settlement.finalPayoutAmountCents))}</p>
                   </div>
                 </div>
@@ -262,7 +263,7 @@ export default async function AdminBillingDashboardPage() {
                     <p className="mt-1 text-xs text-slate-500">{event.eventType}</p>
                   </td>
                   <td className="px-4 py-3">{event.vendor?.name ?? "-"}</td>
-                  <td className="px-4 py-3"><Badge tone={statusTone(event.status)}>{event.status}</Badge></td>
+                  <td className="px-4 py-3"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
                   <td className="px-4 py-3 text-slate-500">
                     {event.errorMessage ?? "-"}
                     {event.nextRetryAt ? <p className="mt-1 text-xs">next {formatDateTime(event.nextRetryAt)}</p> : null}

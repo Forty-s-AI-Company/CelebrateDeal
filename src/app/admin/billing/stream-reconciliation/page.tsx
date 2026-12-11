@@ -7,6 +7,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 
@@ -189,7 +190,7 @@ export default async function AdminStreamReconciliationPage({
                     <td className="px-5 py-4 font-semibold text-slate-950">{item.vendor.name}<span className="mt-1 block font-normal text-slate-500">{item.monthKey}</span></td>
                     <td className="px-5 py-4">{item.provider}</td>
                     <td className="px-5 py-4 tabular-nums">{item.providerWatchMinutes}／{item.internalWatchMinutes}／{item.differenceMinutes}</td>
-                    <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{item.status}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{item.resolution}</span> : null}</td>
+                    <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{statusLabel("finance", item.status)}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{item.resolution}</span> : null}</td>
                     <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 digest 前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "管理員核對（非影片服務簽章）" : item.evidenceKind}</span></td>
                     <td className="px-5 py-4 text-xs text-slate-600">{formatDateTime(item.capturedAt)}<span className="mt-1 block">匯入 {formatDateTime(item.createdAt)}</span></td>
                     <td className="px-5 py-4">
@@ -218,7 +219,7 @@ export default async function AdminStreamReconciliationPage({
       <Card>
         <div className="flex items-start gap-3">
           <ShieldAlert className="mt-0.5 text-orange-600" size={20} aria-hidden="true" />
-          <div><h2 className="text-lg font-semibold text-slate-950">OPEN StreamOperationsAlert</h2><p className="mt-1 text-sm text-slate-600">僅列出配額與影片服務差異的待處理警示。</p></div>
+          <div><h2 className="text-lg font-semibold text-slate-950">未處理的影片服務警示</h2><p className="mt-1 text-sm text-slate-600">僅列出配額與影片服務差異的待處理警示。</p></div>
         </div>
         {openAlerts.length === 0 ? <p className="mt-4 rounded-md bg-slate-50 px-3 py-3 text-sm text-slate-600">目前沒有開放中的配額或差異警示。</p> : (
           <ul className="mt-4 grid gap-3" aria-label="開放中的影片服務操作警示">

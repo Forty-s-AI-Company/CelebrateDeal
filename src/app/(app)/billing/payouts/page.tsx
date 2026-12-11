@@ -1,6 +1,7 @@
 import { Landmark } from "lucide-react";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
+import { statusLabel } from "@/lib/status-labels";
 import { maskBankAccount } from "@/lib/bank-account";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -87,7 +88,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-lg font-semibold text-slate-950">{batch.batchNumber}</h2>
-                    <Badge tone={statusTone(batch.status)}>{batch.status}</Badge>
+                    <Badge tone={statusTone(batch.status)}>{statusLabel("finance", batch.status)}</Badge>
                   </div>
                   <p className="mt-1 text-sm text-slate-500">
                     批次日 {formatDateTime(batch.batchDate)} · {batch.items.length} 筆 · {formatCurrency(ledgerCentsToNumber(sumLedgerCents(batch.items.map((item) => item.payoutAmountCents))))}
@@ -123,7 +124,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                         </td>
                         <td className="px-5 py-4">{bankAccount.accountName}</td>
                         <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(item.payoutAmountCents))}</td>
-                        <td className="px-5 py-4"><Badge tone={statusTone(item.status)}>{item.status}</Badge></td>
+                        <td className="px-5 py-4"><Badge tone={statusTone(item.status)}>{statusLabel("finance", item.status)}</Badge></td>
                         <td className="px-5 py-4 text-slate-500">{item.failReason ?? "-"}</td>
                       </tr>
                       );
