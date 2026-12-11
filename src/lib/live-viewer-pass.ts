@@ -208,8 +208,34 @@ export function liveViewerPassRateLimitIdentity(
     admissionToken: input.admissionToken,
     now: input.now,
   });
+  return claim ? viewerSessionRateLimitIdentity(claim.viewerSessionId) : null;
+}
+
+function viewerSessionRateLimitIdentity(viewerSessionId: string) {
+  return `viewer-session:${createHash("sha256").update(`${PASS_PURPOSE}:limit:${viewerSessionId}`).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * A12-05: an admission renewal is a request that still holds a correctly
+ * signed, unexpired pass for exactly this vendor/live, bound to the
+ * admission cookie it presents. Such a request is counted per viewer session
+ * (plus a loose per-IP cap) instead of in the per-IP first-entry bucket, so a
+ * classroom behind one address keeps renewing. The pass only selects the
+ * limiter bucket and the session the renewal may extend: the renewal itself
+ * re-checks the session row and every entitlement in the database, and a
+ * renewal whose row is gone or expired falls back to a counted first entry.
+ * Null for a missing, forged, expired, foreign-scope or foreign-cookie pass.
+ */
+export function liveViewerPassRenewal(
+  request: Request,
+  input: { vendorId: string; liveId: string; admissionToken: string | null | undefined; now?: Date },
+) {
+  const claim = verifyLiveViewerPass(liveViewerPassFromRequest(request, input.liveId), input);
   if (!claim) return null;
-  return `viewer-session:${createHash("sha256").update(`${PASS_PURPOSE}:limit:${claim.viewerSessionId}`).digest("hex").slice(0, 32)}`;
+  return {
+    viewerSessionId: claim.viewerSessionId,
+    rateLimitIdentity: viewerSessionRateLimitIdentity(claim.viewerSessionId),
+  };
 }
 
 export function liveViewerPassCookieOptions(request: Request, maxAge = LIVE_VIEWER_PASS_TTL_SECONDS) {

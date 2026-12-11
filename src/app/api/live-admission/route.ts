@@ -6,22 +6,87 @@ import { getDb } from "@/lib/db";
 import { evergreenSessionTokenFromRequest } from "@/lib/evergreen-viewer-session";
 import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from "@/lib/live-fixed-sessions-store";
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
-import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { StreamQuotaExceededError } from "@/lib/stream-quota";
 
 const LiveAdmissionPayload = z.object({
   vendorId: z.string().min(1).max(128),
   liveId: z.string().min(1).max(128),
 }).strict();
 
-function errorResponse(error: LiveQuotaAdmissionError) {
-  if (error.code === "live_not_found") {
-    return NextResponse.json({ error: "Playback source not found" }, { status: 404 });
+type LiveAdmissionPayload = z.infer<typeof LiveAdmissionPayload>;
+
+/** First entries (no verified viewer pass) per source IP each minute; unchanged by A12-05. */
+const FIRST_ENTRY_IP_LIMIT = 120;
+/**
+ * A12-05: renewals per viewer session each minute. A viewer renews every
+ * 30 s (2 a minute); the rest is room for the client's backoff retries after
+ * a transient failure and for reloads that keep the same cookies.
+ */
+const RENEWAL_SESSION_LIMIT = 12;
+/**
+ * A12-05: renewals per source IP each minute, about 1,000 viewers behind one
+ * NAT renewing every 30 s with some retries. It caps how far one address can
+ * multiply its allowance with many sessions; each of those sessions still had
+ * to pass the first-entry limit and the viewer cap to exist.
+ */
+const RENEWAL_IP_LIMIT = 2_400;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+/** Retry-After (seconds) for a transaction that stayed busy after every retry. */
+const ADMISSION_BUSY_RETRY_AFTER_SECONDS = 2;
+/** Retry-After (seconds) for an unexpected server error. */
+const UNEXPECTED_ERROR_RETRY_AFTER_SECONDS = 5;
+const UNAVAILABLE = "Playback temporarily unavailable";
+
+/**
+ * A12-05: `retryable` tells the viewer page whether to keep playing on the
+ * admission it already holds and retry (true), or to stop playback (false).
+ * The body never says why admission was refused (viewer cap, credits,
+ * payment method, entitlement): those stay one generic answer.
+ */
+function terminal(status: number, error: string) {
+  return NextResponse.json({ error, retryable: false }, { status });
+}
+
+function retryable(status: number, error: string, retryAfterSeconds: number) {
+  return NextResponse.json(
+    { error, retryable: true },
+    { status, headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) } },
+  );
+}
+
+/**
+ * A limiter refusal (429, or 503 while the limiter provider is unavailable)
+ * is transient: it keeps the viewer's cookies and passes on Retry-After.
+ */
+function rateLimited(limited: Response) {
+  const retryAfter = Number(limited.headers.get("Retry-After"));
+  return retryable(
+    limited.status,
+    limited.status === 429 ? "Too many requests" : UNAVAILABLE,
+    Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : RATE_LIMIT_WINDOW_MS / 1_000,
+  );
+}
+
+/** Refusals end the admission (and clear the read pass); a busy transaction or an unexpected error does not. */
+function errorResponse(error: unknown) {
+  if (error instanceof LiveQuotaAdmissionError) {
+    if (error.code === "live_not_found") return { response: terminal(404, "Playback source not found"), clearPass: true };
+    if (error.code === "admission_busy") {
+      return { response: retryable(503, UNAVAILABLE, ADMISSION_BUSY_RETRY_AFTER_SECONDS), clearPass: false };
+    }
+    return { response: terminal(429, UNAVAILABLE), clearPass: true };
   }
-  if (error.code === "admission_busy") {
-    return NextResponse.json({ error: "Playback temporarily unavailable" }, { status: 503 });
-  }
-  return NextResponse.json({ error: "Playback temporarily unavailable" }, { status: 429 });
+  // The vendor's included stream minutes are used up: a refusal like the others (was a 500).
+  if (error instanceof StreamQuotaExceededError) return { response: terminal(429, UNAVAILABLE), clearPass: true };
+  // A database outage or another unexpected error is not a refusal. The pass
+  // already issued still expires with its session (at most 90 s), so keeping
+  // it never extends access; clearing it would stop chat for every viewer at once.
+  return {
+    response: retryable(500, "Unable to admit playback", UNEXPECTED_ERROR_RETRY_AFTER_SECONDS),
+    clearPass: false,
+  };
 }
 
 /** A refused or failed admission also ends read-poll access (R461-05). */
@@ -35,25 +100,92 @@ async function readPayload(request: Request) {
   return parsed.success ? parsed.data : null;
 }
 
+/** A new viewer (no verified pass): the per-IP first-entry limit. */
+async function limitFirstEntry(request: Request) {
+  const limited = await checkRateLimit(request, "live-admission", FIRST_ENTRY_IP_LIMIT, RATE_LIMIT_WINDOW_MS);
+  return limited ? rateLimited(limited) : null;
+}
+
+/** A renewal: a loose per-IP cap, then one bucket per verified viewer session. Both must pass. */
+async function limitRenewal(request: Request, sessionIdentity: string) {
+  const ipLimited = await checkRateLimit(request, "live-admission-renewal-ip", RENEWAL_IP_LIMIT, RATE_LIMIT_WINDOW_MS);
+  if (ipLimited) return rateLimited(ipLimited);
+  const limited = await checkRateLimit(request, "live-admission-renewal", RENEWAL_SESSION_LIMIT, RATE_LIMIT_WINDOW_MS, {
+    clientIp: sessionIdentity,
+  });
+  return limited ? rateLimited(limited) : null;
+}
+
+function admissionInput(request: Request, payload: LiveAdmissionPayload, token: string | null) {
+  return {
+    ...payload,
+    token,
+    evergreenToken: evergreenSessionTokenFromRequest(request, payload.liveId),
+    registrationToken: registrationSessionTokenFromRequest(request),
+    // A2-10: a personal watch link's device follows its registration's own fixed session.
+    sessionHintToken: sessionHintTokenFromRequest(request, payload.liveId),
+  };
+}
+
+type AdmissionResult = Awaited<ReturnType<typeof admitLiveViewer>>;
+
+/**
+ * A12-05: a request with a verified pass renews its own session (never
+ * creates one). If that session is gone or expired it continues as a first
+ * entry, under the first-entry limit and the viewer cap like any new viewer.
+ */
+async function admit(request: Request, payload: LiveAdmissionPayload): Promise<AdmissionResult | Response> {
+  const token = liveViewerTokenFromRequest(request, payload.liveId);
+  const renewal = token ? liveViewerPassRenewal(request, { ...payload, admissionToken: token }) : null;
+  if (renewal) {
+    const limited = await limitRenewal(request, renewal.rateLimitIdentity);
+    if (limited) return limited;
+    try {
+      return await admitLiveViewer(getDb(), {
+        ...admissionInput(request, payload, token),
+        renewal: { viewerSessionId: renewal.viewerSessionId },
+      });
+    } catch (error) {
+      if (!(error instanceof LiveQuotaAdmissionError && error.code === "renewal_session_missing")) throw error;
+    }
+  }
+  const limited = await limitFirstEntry(request);
+  if (limited) return limited;
+  return admitLiveViewer(getDb(), admissionInput(request, payload, token));
+}
+
+function admittedResponse(request: Request, payload: LiveAdmissionPayload, result: AdmissionResult) {
+  // A12-05: how long this admission lasts, relative so the viewer's clock does not matter.
+  const response = NextResponse.json({ ok: true, expiresInMs: LIVE_VIEWER_SESSION_TTL_MS });
+  // Per-Live cookies (A7-06): another Live open in this browser keeps its own
+  // token. The pre-A7-06 shared cookies are no longer read (A10-03) and
+  // expire on their own within two minutes.
+  response.cookies.set(liveViewerSessionCookieName(payload.liveId), result.token, liveViewerCookieOptions(request));
+  // Renewed with every admission: read polls verify this signature instead
+  // of reading the viewer session row (F-091).
+  response.cookies.set(liveViewerPassCookieName(payload.liveId), createLiveViewerPass({
+    vendorId: payload.vendorId,
+    liveId: payload.liveId,
+    viewerSessionId: result.sessionId,
+    admissionToken: result.token,
+    sessionExpiresAt: result.expiresAt,
+  }), liveViewerPassCookieOptions(request, Math.ceil(LIVE_VIEWER_SESSION_TTL_MS / 1_000)));
+  return response;
+}
+
 export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
   if (sameOrigin) return sameOrigin;
 
-  const limited = await checkRateLimit(request, "live-admission", 120, 60_000);
-  if (limited) return limited;
-
   const payload = await readPayload(request);
-  if (!payload) return NextResponse.json({ error: "Invalid admission request" }, { status: 400 });
+  if (!payload) {
+    // A malformed request still counts against the first-entry limit.
+    return await limitFirstEntry(request) ?? terminal(400, "Invalid admission request");
+  }
 
   try {
-    const result = await admitLiveViewer(getDb(), {
-      ...payload,
-      token: liveViewerTokenFromRequest(request, payload.liveId),
-      evergreenToken: evergreenSessionTokenFromRequest(request, payload.liveId),
-      registrationToken: registrationSessionTokenFromRequest(request),
-      // A2-10: a personal watch link's device follows its registration's own fixed session.
-      sessionHintToken: sessionHintTokenFromRequest(request, payload.liveId),
-    });
+    const result = await admit(request, payload);
+    if (result instanceof Response) return result;
     // Q-11: a granted admission is the proof a registrant watched (form_no_show),
     // and while the viewer's own session plays (not the replay) each renewal
     // credits the registration's server-counted watch time
@@ -66,24 +198,10 @@ export async function POST(request: Request) {
       // A fixed-session Live credits only the registration whose own session is the one admitted.
       playingFixedSessionId: result.fixedSessionId,
     });
-    const response = NextResponse.json({ ok: true });
-    // Per-Live cookies (A7-06): another Live open in this browser keeps its own
-    // token. The pre-A7-06 shared cookies are no longer read (A10-03) and
-    // expire on their own within two minutes.
-    response.cookies.set(liveViewerSessionCookieName(payload.liveId), result.token, liveViewerCookieOptions(request));
-    // Renewed with every admission: read polls verify this signature instead
-    // of reading the viewer session row (F-091).
-    response.cookies.set(liveViewerPassCookieName(payload.liveId), createLiveViewerPass({
-      vendorId: payload.vendorId,
-      liveId: payload.liveId,
-      viewerSessionId: result.sessionId,
-      admissionToken: result.token,
-      sessionExpiresAt: result.expiresAt,
-    }), liveViewerPassCookieOptions(request, Math.ceil(LIVE_VIEWER_SESSION_TTL_MS / 1_000)));
-    return response;
+    return admittedResponse(request, payload, result);
   } catch (error) {
-    if (error instanceof LiveQuotaAdmissionError) return withoutViewerPass(request, errorResponse(error), payload.liveId);
-    return withoutViewerPass(request, NextResponse.json({ error: "Unable to admit playback" }, { status: 500 }), payload.liveId);
+    const { response, clearPass } = errorResponse(error);
+    return clearPass ? withoutViewerPass(request, response, payload.liveId) : response;
   }
 }
 

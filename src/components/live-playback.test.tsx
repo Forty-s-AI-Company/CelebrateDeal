@@ -237,6 +237,11 @@ async function flushHookEffects() {
   await Promise.resolve();
 }
 
+/** Lets an admission answer finish reading its body (A12-05) before the next render. */
+async function settleMicrotasks() {
+  for (let index = 0; index < 10; index += 1) await Promise.resolve();
+}
+
 function cleanupHookEffects() {
   for (const effect of hookState.effects) effect.cleanup?.();
   hookState.effects = [];
@@ -563,7 +568,7 @@ describe("LivePlayback checkout", () => {
     await flushHookEffects();
     initialAdmission.resolve({ ok: true });
     await initialAdmission.promise;
-    await Promise.resolve();
+    await settleMicrotasks();
 
     expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "admitted", playbackSource: null });
     await flushHookEffects();
@@ -586,12 +591,12 @@ describe("LivePlayback checkout", () => {
 
     renewal.resolve({ ok: false });
     await renewal.promise;
-    await Promise.resolve();
+    await settleMicrotasks();
     expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
     await flushHookEffects();
   });
 
-  it("removes the admitted playback source when background renewal throws", async () => {
+  it("removes the admitted playback source when background renewal throws and the server gave no admission lifetime", async () => {
     vi.useFakeTimers();
     hookState.effectsEnabled = true;
     vi.stubGlobal("window", { setInterval, clearInterval });
@@ -626,7 +631,7 @@ describe("LivePlayback checkout", () => {
     expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
     renewal.reject(new Error("synthetic renewal failure"));
     await expect(renewal.promise).rejects.toThrow("synthetic renewal failure");
-    await Promise.resolve();
+    await settleMicrotasks();
     expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
     await flushHookEffects();
   });
@@ -642,15 +647,144 @@ describe("LivePlayback checkout", () => {
 
     expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "checking", playbackSource: null });
     await flushHookEffects();
-    expect(vi.getTimerCount()).toBe(1);
+    // The renewal interval and the in-flight request's timeout (A12-05).
+    expect(vi.getTimerCount()).toBe(2);
 
     cleanupHookEffects();
     expect(vi.getTimerCount()).toBe(0);
     initialAdmission.resolve({ ok: true });
     await initialAdmission.promise;
-    await Promise.resolve();
+    await settleMicrotasks();
 
     expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "checking", playbackSource: null });
+  });
+
+  describe("transient renewal failures (A12-05)", () => {
+    const admittedSource = { playbackUrl: "https://video.example.test/admitted.mp4", playbackStartSeconds: 0 };
+    const granted = () => Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, expiresInMs: 90_000 }) });
+    const answer = (status: number, body: unknown, retryAfter?: string) => Promise.resolve({
+      ok: false,
+      status,
+      headers: { get: (name: string) => (name === "Retry-After" ? retryAfter ?? null : null) },
+      json: async () => body,
+    });
+
+    /** Admission answers come from `next`; the first admission is granted with a 90 s lifetime. */
+    function stubAdmission(next: (request: number, init: RequestInit) => Promise<unknown>) {
+      let admissionRequests = 0;
+      const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "DELETE") return Promise.resolve({ ok: true });
+        if (String(input).startsWith("/api/live-playback-source?")) {
+          return Promise.resolve({ ok: true, json: async () => ({ playbackUrl: admittedSource.playbackUrl }) });
+        }
+        admissionRequests += 1;
+        return admissionRequests === 1 ? granted() : next(admissionRequests, init ?? {});
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return () => fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length;
+    }
+
+    async function startAdmitted() {
+      vi.useFakeTimers();
+      hookState.effectsEnabled = true;
+      vi.stubGlobal("window", { setInterval, clearInterval });
+      renderAdmissionPlayback();
+      await flushHookEffects();
+      await settleMicrotasks();
+      renderAdmissionPlayback();
+      await flushHookEffects();
+      await settleMicrotasks();
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "admitted", playbackSource: admittedSource });
+    }
+
+    async function advance(ms: number) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await settleMicrotasks();
+    }
+
+    it("keeps playing through network errors, 429 and 5xx while the granted admission lasts, then stops at its expiry", async () => {
+      const failures = [
+        () => Promise.reject(new TypeError("synthetic network failure")),
+        () => answer(429, { error: "Too many requests", retryable: true }, "1"),
+        () => answer(503, { error: "Playback temporarily unavailable", retryable: true }, "2"),
+        () => answer(500, { error: "Unable to admit playback", retryable: true }, "5"),
+        // A proxy's 502 without the admission body is passing too.
+        () => answer(502, null),
+      ];
+      const postCount = stubAdmission((request) => (failures[(request - 2) % failures.length] ?? failures[0]!)());
+      await startAdmitted();
+
+      // The first renewal fails at 30 s; retries back off (about 2, 5, 10, 20 s) without stopping playback.
+      await advance(30_000);
+      expect(postCount()).toBe(2);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "admitted", playbackSource: admittedSource });
+      await advance(30_000);
+      expect(postCount()).toBeGreaterThanOrEqual(4);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "admitted", playbackSource: admittedSource });
+      // Still inside the 90 s lifetime minus the 10 s margin, counted from when the first request was sent.
+      await advance(19_000);
+      expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
+      await advance(1_500);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
+      cleanupHookEffects();
+    });
+
+    it("resumes on the next successful retry and extends the admission from it", async () => {
+      let failing = true;
+      stubAdmission(() => (failing ? Promise.reject(new TypeError("synthetic network failure")) : granted()));
+      await startAdmitted();
+
+      await advance(30_000);
+      expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
+      failing = false;
+      // The backoff retry (at most 2.4 s later) succeeds; the new lifetime runs from that request.
+      await advance(2_500);
+      await advance(75_000);
+      expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
+      cleanupHookEffects();
+    });
+
+    it("aborts a hung renewal and still stops playback when the granted admission ends", async () => {
+      stubAdmission((_request, init) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      await startAdmitted();
+
+      await advance(30_000);
+      // The renewal hangs past the 15 s request timeout: aborted and retried, playback continues.
+      await advance(16_000);
+      expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
+      await advance(35_000);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
+      cleanupHookEffects();
+    });
+
+    it.each([
+      ["a refusal marked not retryable (viewer cap, quota, entitlement)", () => answer(429, { error: "Playback temporarily unavailable", retryable: false })],
+      ["a Live that is gone", () => answer(404, { error: "Playback source not found", retryable: false })],
+      ["a 403 without a body", () => answer(403, null)],
+    ])("stops playback at once on %s even while the admission is still valid", async (_label, refusal) => {
+      stubAdmission(refusal);
+      await startAdmitted();
+
+      await advance(30_000);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
+      cleanupHookEffects();
+    });
+
+    it("never retries faster than the backoff, even when the server asks for a shorter Retry-After", async () => {
+      const postCount = stubAdmission(() => answer(503, { retryable: true }, "1"));
+      await startAdmitted();
+
+      await advance(30_000);
+      expect(postCount()).toBe(2);
+      // The first retry waits about 2 s (1.6-2.4 s with jitter), not the 1 s the server asked for.
+      await advance(1_500);
+      expect(postCount()).toBe(2);
+      await advance(1_000);
+      expect(postCount()).toBe(3);
+      cleanupHookEffects();
+    });
   });
 
   it("keeps refreshing a waiting brand room after zero until the server advances the lifecycle", async () => {
@@ -890,7 +1024,7 @@ describe("LivePlayback checkout", () => {
     await flushHookEffects();
     renewal.resolve({ ok: true });
     await renewal.promise;
-    await Promise.resolve();
+    await settleMicrotasks();
     tree = renderLive({ runtimeState: "playing", status: "live", admissionRequired: true });
     await flushHookEffects();
     tree = renderLive({ runtimeState: "playing", status: "live", admissionRequired: true });

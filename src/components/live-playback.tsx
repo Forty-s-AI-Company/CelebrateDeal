@@ -27,6 +27,14 @@ import { formatCurrency } from "@/lib/format";
 import { formatCountdownClock } from "@/lib/live-countdown";
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 import { postStreamUsageHeartbeat, type StreamUsageHeartbeat } from "@/lib/stream-usage-client";
+import {
+  LIVE_ADMISSION_RENEWAL_INTERVAL_MS,
+  LIVE_ADMISSION_REQUEST_TIMEOUT_MS,
+  liveAdmissionRetryDelay,
+  liveAdmissionValidUntil,
+  readLiveAdmissionOutcome,
+  type LiveAdmissionOutcome,
+} from "@/lib/live-admission-client";
 import { consumeSourceSwapPlay } from "@/lib/signed-playback-renewal";
 import { attachHlsPlayback } from "@/lib/hls-playback-attachment";
 import { getOrCreateVisitorId } from "@/lib/visitor-id";
@@ -398,12 +406,74 @@ export function useLiveAdmission({
     let disposed = false;
     let requestInFlight = false;
     let activeController: AbortController | null = null;
+    let status: LiveAdmissionStatus = "checking";
+    // A12-05: client-clock end of the admission the server last granted (0: none).
+    let validUntil = 0;
+    let consecutiveFailures = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+    let requestTimeout: ReturnType<typeof setTimeout> | undefined;
+    const publish = (next: LiveAdmissionStatus) => {
+      status = next;
+      setAdmission({ scope, status: next });
+    };
+    const clearRetry = () => {
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
+    // Even if every renewal hangs or fails, playback stops when the granted admission ends.
+    const armExpiry = () => {
+      if (expiryTimer !== undefined) clearTimeout(expiryTimer);
+      expiryTimer = validUntil > 0
+        ? setTimeout(() => {
+          expiryTimer = undefined;
+          if (!disposed && Date.now() >= validUntil) {
+            validUntil = 0;
+            publish("blocked");
+          }
+        }, Math.max(0, validUntil - Date.now()))
+        : undefined;
+    };
+    const applyOutcome = (outcome: LiveAdmissionOutcome, sentAt: number) => {
+      if (outcome.kind === "admitted") {
+        consecutiveFailures = 0;
+        validUntil = liveAdmissionValidUntil(sentAt, outcome);
+        armExpiry();
+        publish("admitted");
+        return;
+      }
+      if (outcome.kind === "refused") {
+        // A refusal (Live gone, viewer cap, quota, entitlement) stops playback at once;
+        // the regular renewal keeps asking in case a seat frees up.
+        consecutiveFailures = 0;
+        validUntil = 0;
+        armExpiry();
+        publish("blocked");
+        return;
+      }
+      consecutiveFailures += 1;
+      // A passing failure keeps a still-valid admission playing (chat keeps polling
+      // with the pass the server did not clear) and retries with backoff.
+      if (Date.now() >= validUntil && status !== "blocked") {
+        validUntil = 0;
+        publish("blocked");
+      }
+      clearRetry();
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void requestAdmission(false);
+      }, liveAdmissionRetryDelay(consecutiveFailures, outcome.retryAfterMs));
+    };
     const requestAdmission = async (showChecking: boolean) => {
       if (requestInFlight) return;
+      clearRetry();
       requestInFlight = true;
-      if (showChecking) setAdmission({ scope, status: "checking" });
+      if (showChecking) publish("checking");
       const controller = new AbortController();
       activeController = controller;
+      requestTimeout = setTimeout(() => controller.abort(), LIVE_ADMISSION_REQUEST_TIMEOUT_MS);
+      const sentAt = Date.now();
+      let outcome: LiveAdmissionOutcome;
       try {
         const response = await fetch("/api/live-admission", {
           method: "POST",
@@ -411,21 +481,27 @@ export function useLiveAdmission({
           body: JSON.stringify({ vendorId, liveId }),
           signal: controller.signal,
         });
-        if (!disposed) setAdmission({ scope, status: response.ok ? "admitted" : "blocked" });
+        outcome = await readLiveAdmissionOutcome(response);
       } catch {
-        if (!disposed) setAdmission({ scope, status: "blocked" });
+        // Network error, or the request timed out.
+        outcome = { kind: "transient", retryAfterMs: null };
       } finally {
+        clearTimeout(requestTimeout);
         if (activeController === controller) activeController = null;
         requestInFlight = false;
       }
+      if (!disposed) applyOutcome(outcome, sentAt);
     };
 
     void requestAdmission(true);
-    const interval = window.setInterval(() => void requestAdmission(false), 30_000);
+    const interval = window.setInterval(() => void requestAdmission(false), LIVE_ADMISSION_RENEWAL_INTERVAL_MS);
     return () => {
       disposed = true;
       activeController?.abort();
       window.clearInterval(interval);
+      clearRetry();
+      if (expiryTimer !== undefined) clearTimeout(expiryTimer);
+      clearTimeout(requestTimeout);
     };
   }, [admissionRequired, liveId, refreshKey, scope, vendorId]);
 

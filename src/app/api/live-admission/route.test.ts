@@ -5,7 +5,7 @@ const tx = {
   paymentMethodReference: { findFirst: vi.fn(), findMany: vi.fn() },
   vendor: { findUnique: async () => ({ betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"] }) },
   vendorUsageLimit: { findUnique: vi.fn() },
-  liveViewerSession: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn() },
+  liveViewerSession: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
 };
 const db = {
   live: { findFirst: vi.fn(), updateMany: vi.fn() },
@@ -33,7 +33,8 @@ const runtimeReadyContent = {
 };
 
 vi.mock("@/lib/db", () => ({ getDb: () => db }));
-vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
+const rateLimit = vi.hoisted(() => ({ checkRateLimit: vi.fn<(...args: unknown[]) => Promise<Response | null>>(async () => null) }));
+vi.mock("@/lib/rate-limit", () => rateLimit);
 // The real admission runs (against the mocked transaction) unless a test
 // replaces one result (review MINOR-C: the fixed session it admitted to).
 const admission = vi.hoisted(() => ({ admitLiveViewer: vi.fn() }));
@@ -44,7 +45,8 @@ vi.mock("@/lib/live-quota-admission", async (original) => {
 });
 
 import { DELETE, POST } from "@/app/api/live-admission/route";
-import { liveViewerPassCookieName, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
+import { createLiveViewerPass, liveViewerPassCookieName, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
+import { StreamQuotaExceededError } from "@/lib/stream-quota";
 import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 
@@ -93,6 +95,8 @@ beforeEach(() => {
   tx.liveViewerSession.count.mockResolvedValue(0);
   tx.liveViewerSession.create.mockResolvedValue({ id: "session-1" });
   tx.liveViewerSession.update.mockResolvedValue({ id: "session-1" });
+  tx.liveViewerSession.updateMany.mockResolvedValue({ count: 1 });
+  rateLimit.checkRateLimit.mockImplementation(async () => null);
   db.liveViewerSession.deleteMany.mockResolvedValue({ count: 1 });
   db.$queryRaw.mockResolvedValue([{ id: "attendance-1" }]);
 });
@@ -105,7 +109,8 @@ describe("POST /api/live-admission", () => {
 
     expect(response.status).toBe(200);
     const body = await response.json();
-    expect(body).toEqual({ ok: true });
+    // A12-05: the admission lifetime, relative so the viewer's clock does not matter.
+    expect(body).toEqual({ ok: true, expiresInMs: 90_000 });
     expect(response.headers.getSetCookie().join("\n")).toContain("HttpOnly");
     expect(JSON.stringify(body)).not.toContain("token");
   });
@@ -205,13 +210,13 @@ describe("POST /api/live-admission", () => {
     tx.liveViewerSession.count.mockResolvedValue(2);
     const viewerLimitResponse = await POST(request());
     expect(viewerLimitResponse.status).toBe(429);
-    await expect(viewerLimitResponse.json()).resolves.toEqual({ error: "Playback temporarily unavailable" });
+    await expect(viewerLimitResponse.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
 
     tx.liveViewerSession.count.mockResolvedValue(0);
     tx.vendorUsageLimit.findUnique.mockResolvedValue({ creditsLimit: 1000, creditsUsed: 950 });
     const creditsResponse = await POST(request());
     expect(creditsResponse.status).toBe(429);
-    await expect(creditsResponse.json()).resolves.toEqual({ error: "Playback temporarily unavailable" });
+    await expect(creditsResponse.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
   });
 
   it("does not expose playback when a configured quota has no payment owner", async () => {
@@ -230,7 +235,7 @@ describe("POST /api/live-admission", () => {
     const response = await POST(request());
 
     expect(response.status).toBe(429);
-    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable" });
+    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
   });
 
@@ -249,7 +254,7 @@ describe("POST /api/live-admission", () => {
     const response = await POST(request());
 
     expect(response.status).toBe(404);
-    await expect(response.json()).resolves.toEqual({ error: "Playback source not found" });
+    await expect(response.json()).resolves.toEqual({ error: "Playback source not found", retryable: false });
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
   });
 
@@ -277,24 +282,23 @@ describe("POST /api/live-admission", () => {
     const response = await POST(request());
 
     expect(response.status).toBe(404);
-    await expect(response.json()).resolves.toEqual({ error: "Playback source not found" });
+    await expect(response.json()).resolves.toEqual({ error: "Playback source not found", retryable: false });
     expect(db.live.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: { status: "ended", endedAt: completionAt },
     }));
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
   });
 
-  it("maps exhausted serializable admission conflicts to 503", async () => {
-    db.$transaction
-      .mockRejectedValueOnce({ code: "P2034" })
-      .mockRejectedValueOnce({ code: "P2034" })
-      .mockRejectedValueOnce({ code: "P2034" });
+  it("maps exhausted serializable admission conflicts to a retryable 503 that keeps the pass (A12-05)", async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) db.$transaction.mockRejectedValueOnce({ code: "P2034" });
 
     const response = await POST(request());
 
     expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable" });
-    expect(db.$transaction).toHaveBeenCalledTimes(3);
+    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: true });
+    expect(response.headers.get("Retry-After")).toBe("2");
+    expect(setCookieValue(response, liveViewerPassCookieName("live-1"))).toBeNull();
+    expect(db.$transaction).toHaveBeenCalledTimes(5);
   });
 
   describe("registration attendance (Q-11 form_no_show)", () => {
@@ -370,8 +374,187 @@ describe("POST /api/live-admission", () => {
       db.$queryRaw.mockRejectedValue(new Error("attendance-private-detail"));
       const response = await POST(request("POST", undefined, registrationCookie()));
       expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ ok: true });
+      await expect(response.json()).resolves.toEqual({ ok: true, expiresInMs: 90_000 });
       expect(setCookieValue(response, liveViewerPassCookieName("live-1"))).toBeTruthy();
+    });
+  });
+});
+
+describe("POST /api/live-admission renewals and transient failures (A12-05)", () => {
+  /** Admission + pass cookies of a viewer admitted earlier to `passLiveId` with `passToken`. */
+  function viewerCookies(options: { token: string; sessionId?: string; passLiveId?: string; passToken?: string; expiresInMs?: number } ) {
+    const pass = createLiveViewerPass({
+      vendorId: "vendor-1",
+      liveId: options.passLiveId ?? "live-1",
+      viewerSessionId: options.sessionId ?? "session-7",
+      admissionToken: options.passToken ?? options.token,
+      sessionExpiresAt: new Date(Date.now() + (options.expiresInMs ?? 60_000)),
+    });
+    return `${liveViewerSessionCookieName("live-1")}=${options.token}; ${liveViewerPassCookieName("live-1")}=${pass}`;
+  }
+
+  const scopesCalled = () => rateLimit.checkRateLimit.mock.calls.map((call) => call[1]);
+
+  it("renews a viewer with a verified pass in its own session bucket, never in the per-IP first-entry bucket", async () => {
+    const token = "R".repeat(43);
+    const response = await POST(request("POST", undefined, viewerCookies({ token })));
+
+    expect(response.status).toBe(200);
+    expect(rateLimit.checkRateLimit.mock.calls.map((call) => call.slice(1))).toEqual([
+      ["live-admission-renewal-ip", 2_400, 60_000],
+      ["live-admission-renewal", 12, 60_000, { clientIp: expect.stringMatching(/^viewer-session:[0-9a-f]{32}$/u) }],
+    ]);
+    // Only its own unexpired row is extended: no capacity count, no new row.
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "session-7", vendorId: "vendor-1", liveId: "live-1", tokenHash: hashLiveViewerToken(token) }),
+    }));
+    expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted" });
+    expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
+    expect(verifyLiveViewerPass(setCookieValue(response, liveViewerPassCookieName("live-1")), {
+      vendorId: "vendor-1", liveId: "live-1", admissionToken: token,
+    })).toMatchObject({ viewerSessionId: "session-7" });
+  });
+
+  it.each([
+    ["no pass", (token: string) => `${liveViewerSessionCookieName("live-1")}=${token}`],
+    ["a pass for another Live", (token: string) => viewerCookies({ token, passLiveId: "live-2" })],
+    ["a pass bound to another admission cookie", (token: string) => viewerCookies({ token, passToken: "Z".repeat(43) })],
+    ["a forged pass", (token: string) => `${liveViewerSessionCookieName("live-1")}=${token}; ${liveViewerPassCookieName("live-1")}=lvp1.e30.${"A".repeat(43)}`],
+  ])("counts a request with %s as a first entry under the per-IP limit", async (_label, cookies) => {
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1" });
+
+    const response = await POST(request("POST", undefined, cookies("R".repeat(43))));
+
+    expect(response.status).toBe(200);
+    expect(rateLimit.checkRateLimit.mock.calls.map((call) => call.slice(1))).toEqual([["live-admission", 120, 60_000]]);
+    expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "Serializable" });
+  });
+
+  it("falls back to a counted first entry when the renewing session is gone, under the viewer cap", async () => {
+    tx.liveViewerSession.updateMany.mockResolvedValue({ count: 0 });
+
+    const admitted = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+    expect(admitted.status).toBe(200);
+    expect(scopesCalled()).toEqual(["live-admission-renewal-ip", "live-admission-renewal", "live-admission"]);
+    expect(tx.liveViewerSession.count).toHaveBeenCalledOnce();
+    expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
+    expect(setCookieValue(admitted, liveViewerSessionCookieName("live-1"))).not.toBe("R".repeat(43));
+
+    // A full Live refuses it like any new viewer, and the old pass is cleared.
+    tx.liveViewerSession.count.mockResolvedValue(2);
+    const refused = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+    expect(refused.status).toBe(429);
+    await expect(refused.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
+    expect(refused.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`))).toMatch(/Max-Age=0/iu);
+  });
+
+  it("refuses a renewal at once when an entitlement ends, clearing the pass", async () => {
+    tx.vendorUsageLimit.findUnique.mockResolvedValue({ creditsLimit: 1000, creditsUsed: 950 });
+
+    const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
+    expect(response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`))).toMatch(/Max-Age=0/iu);
+    expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a limiter 429", 429, "17", { error: "Too many requests", retryable: true }, "17"],
+    ["an unavailable limiter provider", 503, "30", { error: "Playback temporarily unavailable", retryable: true }, "30"],
+  ])("answers %s as retryable and keeps the viewer's cookies", async (_label, status, retryAfter, body, expectedRetryAfter) => {
+    rateLimit.checkRateLimit.mockResolvedValueOnce(new Response(JSON.stringify({ error: "x" }), { status, headers: { "Retry-After": retryAfter } }));
+
+    const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+
+    expect(response.status).toBe(status);
+    await expect(response.json()).resolves.toEqual(body);
+    expect(response.headers.get("Retry-After")).toBe(expectedRetryAfter);
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("answers an unexpected server error as retryable without clearing the pass", async () => {
+    tx.live.findFirst.mockRejectedValueOnce(new Error("synthetic database outage"));
+
+    const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toEqual({ error: "Unable to admit playback", retryable: true });
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(response.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("refuses an exhausted stream-minute quota (was an unexpected 500) and clears the pass", async () => {
+    admission.admitLiveViewer.mockRejectedValueOnce(new StreamQuotaExceededError());
+
+    const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
+    expect(response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`))).toMatch(/Max-Age=0/iu);
+  });
+
+  it("still counts a malformed request against the first-entry limit", async () => {
+    const response = await POST(request("POST", { vendorId: "vendor-1" } as never));
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Invalid admission request", retryable: false });
+    expect(scopesCalled()).toEqual(["live-admission"]);
+  });
+
+  describe("with the real in-memory limiter", () => {
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("@/lib/rate-limit")>("@/lib/rate-limit");
+      actual.resetInMemoryRateLimitForTests();
+      vi.stubEnv("RATE_LIMIT_PROVIDER", "memory");
+      rateLimit.checkRateLimit.mockImplementation((...args: unknown[]) => (
+        actual.checkRateLimit as (...params: unknown[]) => Promise<Response | null>
+      )(...args));
+    });
+
+    function fromClassroom(cookie?: string) {
+      const base = request("POST", undefined, cookie);
+      const headers = new Headers(base.headers);
+      headers.set("x-forwarded-for", "203.0.113.50");
+      return new Request(base.url, { method: "POST", headers, body: JSON.stringify({ vendorId: "vendor-1", liveId: "live-1" }) });
+    }
+
+    it("lets 300 viewers behind one address renew twice a minute while first entries stay at 120", async () => {
+      const viewers = Array.from({ length: 300 }, (_unused, index) => viewerCookies({
+        token: `${String(index).padStart(3, "0")}${"v".repeat(40)}`,
+        sessionId: `session-${index}`,
+      }));
+      for (const round of [1, 2]) {
+        for (const [index, cookie] of viewers.entries()) {
+          const response = await POST(fromClassroom(cookie));
+          if (response.status !== 200) throw new Error(`viewer ${index} renewal ${round}: ${response.status}`);
+        }
+      }
+
+      // The same address is still held to 120 first entries a minute.
+      for (let entry = 0; entry < 120; entry += 1) {
+        expect((await POST(fromClassroom())).status).toBe(200);
+      }
+      const limited = await POST(fromClassroom());
+      expect(limited.status).toBe(429);
+      await expect(limited.json()).resolves.toEqual({ error: "Too many requests", retryable: true });
+      expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+    }, 60_000);
+
+    it("holds one viewer session to 12 renewals a minute", async () => {
+      const cookie = viewerCookies({ token: "S".repeat(43) });
+      for (let renewal = 0; renewal < 12; renewal += 1) {
+        expect((await POST(fromClassroom(cookie))).status).toBe(200);
+      }
+      const limited = await POST(fromClassroom(cookie));
+      expect(limited.status).toBe(429);
+      await expect(limited.json()).resolves.toMatchObject({ retryable: true });
+      // Another viewer on the same address is not affected.
+      expect((await POST(fromClassroom(viewerCookies({ token: "T".repeat(43), sessionId: "session-8" })))).status).toBe(200);
     });
   });
 });
