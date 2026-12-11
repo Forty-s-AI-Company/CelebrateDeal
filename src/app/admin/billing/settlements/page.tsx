@@ -179,9 +179,9 @@ export default async function AdminBillingSettlementsPage({
         </div>
         <form action={generateSettlementAction} className="mt-4 grid gap-3 md:grid-cols-[1.4fr_1fr_auto] md:items-end">
           <CsrfField />
-          <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+          <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
             商家
-            <select name="vendorId" className="h-10 rounded-md border border-border-control bg-white px-3 text-sm">
+            <select name="vendorId" className="h-10 w-full min-w-0 max-w-full truncate rounded-md border border-border-control bg-white px-3 text-sm">
               {vendors.map((vendor) => (
                 <option key={vendor.id} value={vendor.id}>
                   {vendor.name} · {vendor.subscriptions[0]?.plan.name ?? "未設定方案"}
