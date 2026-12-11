@@ -113,6 +113,9 @@ const SMOKE_POLL_MS = 10_000;
 const SMOKE_TIMEOUT_MS = 3 * 60_000;
 const SMOKE_PAGE = "/login";
 const HEALTH_MAX_BYTES = 4096;
+// The list's `created` and the deployment's `createdAt` may differ by milliseconds;
+// the list filter is that much looser and eligibleDeployment makes the final call.
+const FLOOR_LIST_TOLERANCE_MS = 5_000;
 
 export class ProductionReleaseError extends Error {
   constructor(code, detail = "") {
@@ -469,6 +472,9 @@ export function isEdgeChallenge(response) {
   const headers = response?.headers;
   if (!headers?.get || ![403, 429, 503].includes(response.status)) return false;
   if (headers.get("cf-mitigated")) return true;
+  // Behind the orange cloud every response says `server: cloudflare`; Vercel's and the
+  // app's own errors also carry Vercel headers, Cloudflare's challenge pages do not.
+  if (headers.get("x-vercel-id") || headers.get("x-vercel-error")) return false;
   const type = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   return headers.get("server")?.toLowerCase() === "cloudflare" && type === "text/html";
 }
@@ -598,10 +604,12 @@ async function assertAliasServesReleasable(current, floor, githubToken, fetchImp
  * In switch mode: the alias must exist, serve a deployment a failed switch may
  * move back to, and the new commit must not be older than what it serves.
  */
-async function previousForDeploy(tokens, sha, projectId, floor, deps) {
+async function previousForDeploy(tokens, sha, projectId, floor, deps, report) {
   const currentId = await readAliasCurrent(tokens.vercel, projectId, deps);
   if (currentId === null) fail("PRODUCTION_ALIAS_NOT_PUBLISHED");
   const current = await describeCurrent(tokens.vercel, currentId, deps);
+  // Recorded before it is judged, under its own key: never offered as a rollback target.
+  report.record({ aliasServing: { deploymentId: current.id, sha: current.sha, createdAtUtc: isoOrNull(current.createdAt) } });
   if (current.sha === null) fail("PRODUCTION_ALIAS_CURRENT_UNKNOWN");
   await assertAliasServesReleasable(current, floor, tokens.github, deps.fetchImpl);
   const direction = await commitDirection(current.sha, sha, tokens.github, deps.fetchImpl);
@@ -658,7 +666,7 @@ async function revertAlias(tokens, previous, projectId, deps, floor) {
 async function recordPrevious(tokens, sha, projectId, aliasMode, floor, deps, report) {
   // Read before building: a switch that cannot happen should not cost a Production build.
   const previous = aliasMode === "switch"
-    ? await previousForDeploy(tokens, sha, projectId, floor, deps)
+    ? await previousForDeploy(tokens, sha, projectId, floor, deps, report)
     : await aliasBeforeSkip(tokens, projectId, deps);
   if (previous === null) report.record({ aliasPublished: false });
   else report.record({ previous: { deploymentId: previous.id, sha: previous.sha, host: previous.host, checked: aliasMode === "switch" } });
@@ -751,8 +759,9 @@ async function resolvePrevious(tokens, current, projectId, floor, deps) {
   if (current.createdAt === null) fail("PRODUCTION_ALIAS_CURRENT_UNKNOWN");
   const older = (await listOlderDeployments(tokens.vercel, projectId, current.createdAt, deps)).filter((item) => item.id !== current.id);
   // Newest first: once one is before the floor, so is every later one.
-  const candidates = older.filter((item) => item.created >= floor).slice(0, MAX_PREVIOUS_CANDIDATES);
-  const beforeFloor = older.length - older.filter((item) => item.created >= floor).length;
+  const nearOrAfterFloor = older.filter((item) => item.created >= floor - FLOOR_LIST_TOLERANCE_MS);
+  const candidates = nearOrAfterFloor.slice(0, MAX_PREVIOUS_CANDIDATES);
+  const beforeFloor = older.length - nearOrAfterFloor.length;
   let skipped = 0;
   for (const candidate of candidates) {
     try {
@@ -857,6 +866,7 @@ export function deploySummary(receipt) {
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
     `- commit：\`${receipt.sha ?? "—"}\`（分支 \`${receipt.ref ?? "—"}\`）；固定網址模式：\`${receipt.aliasMode ?? "—"}\``,
     `- **切換前固定網址指向（回滾用）**：${previousText(receipt)}`,
+    receipt.aliasServing && !prev ? `- 固定網址目前指向（只供查詢，**不是**回滾建議）：\`${receipt.aliasServing.deploymentId}\`（commit \`${receipt.aliasServing.sha ?? "—"}\`，建立時間 \`${receipt.aliasServing.createdAtUtc ?? "—"}\`）` : null,
     `- 新部署：${deploymentText(receipt.deployment)}`,
     receipt.autoAssignedDomains ? `- **Vercel 自己把 ${receipt.autoAssignedDomains} 個公開網域掛到新部署**：照 runbook 3.3 \`PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED\` 立刻處理` : null,
     `- smoke：${receipt.smoke ? IDENTITY_TEXT[receipt.smoke.identity] ?? receipt.smoke.identity : "—"}`,

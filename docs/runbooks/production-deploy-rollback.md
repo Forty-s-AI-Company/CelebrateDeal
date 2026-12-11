@@ -92,7 +92,7 @@
 |---|---|---|
 | `BLOCKED_PRODUCTION_DEPLOY_TOKEN_MISSING`、`BLOCKED_PRODUCTION_PROJECT_ID_MISSING` | 第 2 節 #1、#2 沒設 | owner 設定後重跑 |
 | `BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING`、`PRODUCTION_ROLLBACK_FLOOR_INVALID` | `switch` 但第 2 節 #6a 沒設，或格式不對、是未來時間 | S8 之前本來就只能用 `skip`；S8 之後由 owner 設定或修正後重跑 |
-| `PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD (reason=…)` | **事故**：正式網址現在指向 07-24 的舊部署（`FORBIDDEN_ID`）、早於最早可回滾時間的部署（`BEFORE_FLOOR`），或不含 #485／不在 master 的部署 | 沒有建置、沒有切換。**這代表正式網址正在服務不該公開的 build**：立刻通知 owner；先用 Production rollback 把網址指到一個可回滾的部署（Summary 的錯誤之前已記下目前的部署 ID），或由 owner 在 Vercel 移除網域。處理完再部署 |
+| `PRODUCTION_ALIAS_SERVES_FORBIDDEN_BUILD (reason=…)` | **事故**：正式網址現在指向 07-24 的舊部署（`FORBIDDEN_ID`）、早於最早可回滾時間的部署（`BEFORE_FLOOR`），或不含 #485／不在 master 的部署 | 沒有建置、沒有切換。**這代表正式網址正在服務不該公開的 build**：立刻通知 owner；先用 Production rollback 把網址指到一個可回滾的部署（Summary「固定網址目前指向（只供查詢，不是回滾建議）」那一行記下了出事的部署 ID 與建立時間），或由 owner 在 Vercel 移除網域。處理完再部署 |
 | `PRODUCTION_PROJECT_ID_MISMATCH`、`PRODUCTION_PROJECT_ID_INVALID`、`PRODUCTION_RELEASE_GUARD_STAGING_PROJECT` | 填的 project ID 不是 `celebrate-deal` 的 | owner 修正 variable |
 | `PRODUCTION_SOURCE_NOT_ON_PROTECTED_MASTER`、`PRODUCTION_SOURCE_MISSING_REQUIRED_FIX`、`PRODUCTION_SOURCE_SHA_INVALID` | commit 不在 master、不含 #485，或格式不對 | 改用正確的 master commit |
 | migration-check：`PRODUCTION_DEPLOY_MIGRATIONS_NOT_UP_TO_DATE`（前面有 `PRODUCTION_MIGRATIONS_PENDING`） | 這個 commit 的 migration 還沒套到正式庫 | 先跑 Production backup → Production migrate，再重跑部署 |
@@ -101,16 +101,17 @@
 | `PRODUCTION_DEPLOY_REF_CONFLICT`、`PRODUCTION_DEPLOY_REF_MISSING` | `production-deploy/<8 碼>` 分支指向別的 commit 或不見了 | 交給工程確認；不要手動改分支 |
 | `PRODUCTION_ALIAS_NOT_PUBLISHED` | `switch` 但正式網址還沒公開 | S11 之前改用 `skip` |
 | `PRODUCTION_DEPLOY_OLDER_THAN_ALIAS`、`PRODUCTION_ALIAS_NOT_ANCESTOR` | 這次的 commit 比正式網址目前的舊，或不在同一條歷史上 | 要退回舊版改用回滾 workflow；後者交給工程 |
-| `PRODUCTION_ALIAS_CURRENT_UNKNOWN`、`PRODUCTION_ALIAS_STATE_INVALID` | 讀不到正式網址目前的部署或它的 commit；或正式網址不屬於正式專案、是轉址 | 在 Vercel 確認網域設定，交給工程 |
+| `PRODUCTION_ALIAS_CURRENT_UNKNOWN`、`PRODUCTION_ALIAS_STATE_INVALID`、`PRODUCTION_DEPLOYMENT_NOT_FOUND` | 讀不到正式網址目前的部署或它的 commit；或正式網址不屬於正式專案、是轉址；或它指向的部署已不存在。`skip` 模式（S7、S8）也會讀正式網址，遇到這些情況一樣會在建置前停止 | 在 Vercel 確認網域設定，交給工程。S11 之前正式網址應該不存在（404），有殘留的 alias 紀錄就由 owner 移除 |
 | `VERCEL_DEPLOY_CREATE_REJECTED (status=401/403)` | token 無效、過期或權限不足 | owner 重建 token |
 | `VERCEL_DEPLOY_CREATE_REJECTED (status=429)` | Vercel 建置次數上限 | 稍後重跑 |
+| `VERCEL_DEPLOY_NOT_READY (readyState=CANCELED)` | Vercel 接受了請求但取消了部署（例如有人在 Vercel 取消，或 `vercel.json` 的 `git.deploymentEnabled` 也擋到 API 建立的部署，見第 8 節） | 先看 Vercel 上這個部署的取消原因；若是 `deploymentEnabled`，照第 8 節處理 |
 | `VERCEL_DEPLOY_NOT_READY (readyState=ERROR)` | 建置失敗 | 看 Vercel 的建置 log（例如 `scripts/preflight.ts` 的 `[FAIL]`，通常是正式環境變數沒填齊） |
 | `VERCEL_DEPLOY_READY_TIMEOUT`、`VERCEL_DEPLOY_READ_FAILED` | 等太久或一直讀不到 | 看 Vercel 狀態頁，稍後重跑 |
 | `PRODUCTION_DEPLOY_GUARD_*`（detail 有 `cancel=…`） | Vercel 回答的不是預期的正式部署，已嘗試取消 | **不要重跑**，交給工程；`cancel=FAILED` 時到 Vercel 手動取消那個部署 |
 | `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED (aliases=N)` | Vercel 建置完成時自己幫新部署掛了 N 個公開網域 | **立刻處理**：Summary 會寫「Vercel 自己把 N 個公開網域掛到新部署」，「結束時固定網址指向」是回讀的實際結果（`新部署`＝正式網址已被 Vercel 切過去）。到 Vercel → `celebrate-deal` → 該部署的 Domains，確認哪些網址指向了新部署；S11 之前要把它們移除（回到 404），S11 之後用回滾 workflow 切回 Summary「切換前固定網址指向」記下的部署（`skip` 模式也會記；那個 ID 若被回滾 workflow 拒絕，由 owner 在 Vercel 指派）。然後做第 2 節 #4 |
 | `PRODUCTION_ALIAS_CHANGED_DURING_DEPLOY` | 建置期間有人動了正式網址 | 沒有切換；先問清楚是誰動的，再決定要不要重跑 |
 | `PRODUCTION_ALIAS_MOVE_FAILED …` | Vercel 拒絕切換或回讀不符 | 看 `revert=`；`ALIAS_NOT_MOVED` 代表沒變。token 權限或網域設定問題交給 owner |
-| `PRODUCTION_SMOKE_EDGE_CHALLENGED (status=…)` ＋ `revert=REVERTED_SMOKE_FAILED`（或 `REVERTED`） | Cloudflare（橘雲代理）把 GitHub runner 的檢查請求擋下或要求驗證，**不是程式的問題**；已自動切回原本的部署 | 見第 8 節「Cloudflare」：owner 在 Cloudflare 讓 `/api/health`、`/login` 不挑戰檢查請求後再部署。不要因此回滾或修程式 |
+| `PRODUCTION_SMOKE_EDGE_CHALLENGED (status=…)` ＋ `revert=REVERTED_SMOKE_FAILED`（或 `REVERTED`） | Cloudflare（橘雲代理）自己回了挑戰或封鎖頁（帶 `cf-mitigated`，或 `server: cloudflare` 加 HTML 且沒有任何 `x-vercel-*` 標頭），請求沒有到達 Vercel，**不是程式的問題**；已自動切回原本的部署 | 見第 8 節「Cloudflare」：owner 在 Cloudflare 讓 `/api/health`、`/login` 不挑戰檢查請求後再部署。不要因此回滾或修程式 |
 | `PRODUCTION_SMOKE_*`（`HEALTH_FAILED`、`HEALTH_DATABASE`、`PAGE_FAILED`、`IDENTITY_MISMATCH`、`UNREACHABLE` 等）＋ `revert=REVERTED` | 新部署檢查失敗，已自動切回原本的部署 | 正式網址回到舊版，服務正常；看 Vercel 的 runtime log 找原因，修好後重新部署 |
 | 同上 ＋ `revert=REVERTED_SMOKE_FAILED` | 切回舊版了，但舊版也檢查失敗 | 多半是資料庫或共用服務（Supabase、網域）的問題，不是程式；看 `/api/health`、Supabase 狀態，必要時 owner 決定是否進入事故流程 |
 | 同上 ＋ `revert=REVERT_REFUSED` | 切回目標不可公開，沒有切回；新部署仍在正式網址上 | 看「結束時固定網址指向」；通知 owner，用回滾 workflow 指到一個可回滾的部署 |
@@ -135,7 +136,7 @@
 
 `job` 會先把「回滾前正式網址指向的部署」寫進 log（`PRODUCTION_ALIAS_BEFORE dpl_…`）、Summary 與收據，再切換。
 
-`previous` 的規則：在正式網址目前指向的部署**之前**、而且不早於最早可回滾時間建立的部署裡，挑最新的一個「可回滾的部署」（第 1 節）。不符合條件的（例如有人在 Vercel 手動建的部署）會跳過，Summary 記跳過幾個。**每成功跑一次 `previous` 就會再往前一版**，所以要重跑同一次回滾時，請改填 Summary 印出的部署 ID。填部署 ID 重跑是安全的：已經指向它時只做檢查。
+`previous` 的規則：在正式網址目前指向的部署**之前**、而且不早於最早可回滾時間建立的部署裡，挑最新的一個「可回滾的部署」（第 1 節）。（Vercel 部署列表與單一部署的建立時間可能差幾毫秒，所以列表篩選放寬 5 秒，最後以單一部署的建立時間判斷。）不符合條件的（例如有人在 Vercel 手動建的部署）會跳過，Summary 記跳過幾個。**每成功跑一次 `previous` 就會再往前一版**，所以要重跑同一次回滾時，請改填 Summary 印出的部署 ID。填部署 ID 重跑是安全的：已經指向它時只做檢查。
 
 回滾檢查失敗時，**不會自動切回**原本的部署（原本的部署就是有問題才要回滾），只會在 Summary 寫清楚正式網址最後指向哪裡（`結束時固定網址指向`），由主對話與 owner 決定下一步。
 
@@ -215,8 +216,8 @@
 | `autoAssignCustomDomains: false` | 這是 Vercel CLI `--skip-domain` 送出的欄位，Vercel 公開 API 文件沒有明列。第一次以 `skip` 執行時，owner 要在 Vercel 確認新部署沒有掛上任何網域；workflow 也會檢查（`PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED`）。第 2 節 #4 是雙重保險 |
 | 正式站 `/api/health` 不回報部署身分 | 「正式網址在服務新部署」靠 Vercel 回讀的 alias 紀錄確認，HTTP 檢查只證明服務與資料庫正常。若要更嚴格，另開 PR 讓 production 也回報 `commitSha`（需評估公開部署網址的影響） |
 | 沒有比對 GitHub 上 Vercel 的部署紀錄 | 測試站會比對 `vercel[bot]` 在 GitHub 的部署紀錄；正式站的部署是這個 workflow 用自己的 token 向 Vercel 建立的，Vercel API 的回答（專案、target、commit、分支）就是依據，所以沒有再加這道 |
-| `production-deploy/*` 分支 | 和測試站的 `staging-deploy/*` 一樣，每次部署建立一個分支；目前不會自動清理（正式站部署次數少）。`vercel.json` 的 `git.deploymentEnabled` 已加上 `"production-deploy/**": false`，推這種分支不會讓 Vercel 用 Preview 環境變數自動建置（測試站的 `staging-deploy/*` 不受影響）。Vercel 文件說這個設定只管 Git push 觸發的自動部署，外部流程用 API 建的部署不受影響；若第一次 S7 反而在建立部署時就被拒絕（`VERCEL_DEPLOY_CREATE_REJECTED`，正式網址不受影響），把這一行拿掉即可 |
+| `production-deploy/*` 分支 | 和測試站的 `staging-deploy/*` 一樣，每次部署建立一個分支；目前不會自動清理（正式站部署次數少）。`vercel.json` 的 `git.deploymentEnabled` 已加上 `"production-deploy/**": false`，推這種分支不會讓 Vercel 用 Preview 環境變數自動建置（測試站的 `staging-deploy/*` 不受影響）。Vercel 文件說這個設定只管 Git push 觸發的自動部署，外部流程用 API 建的部署不受影響；若第一次 S7 反而在建立部署時就被拒絕（`VERCEL_DEPLOY_CREATE_REJECTED`），或請求被接受、部署卻被標成取消（`VERCEL_DEPLOY_NOT_READY (readyState=CANCELED)`），正式網址都不受影響，開 PR 把這一行拿掉即可。注意 `vercel.json` 是依「被部署的 commit」生效：部署這個設定合併前的 commit 時，Git Preview 仍可能被觸發 |
 | migration 檢查用哪一版的程式 | `migration-check` 拿著正式資料庫 secret，所以執行的檢查程式、Prisma CLI 與防護一律是受保護 master 最新版；只有 `prisma/migrations` 與 `prisma/schema.prisma` 取自要部署的 commit |
 | 「切換」不是 Vercel 的 Promote | workflow 只移動正式網址這一個 alias，Vercel 介面上的「目前 Production 部署」（Current）停在最後一次 Promote 的部署（S11 那個）。因此：(1) 之後在 Vercel 新增任何網域（例如 `www`），都要在**指定部署**的 Domains 頁面指派，不要從專案 Domains 新增後讓 Vercel 自動指向 Current；(2) 不要用 Vercel 介面的 Instant Rollback 或 Promote（它們以 Current 為準，也不會經過核准與檢查），一律用這兩個 workflow；(3) S11 Promote 時，專案其他正式網域（例如 `celebrate-deal.vercel.app`）也會指向 S8 部署，之後不會跟著 workflow 移動，建議 owner 在 S11 時把 `celebrate-deal.vercel.app` 從專案網域移除或改成轉址到正式網址 |
-| Cloudflare 擋檢查請求 | 正式網址經過 Cloudflare 橘雲代理（O-7）。GitHub runner 的 IP 打 `/api/health`、`/login` 可能被 Bot Fight Mode 或 WAF 挑戰（403／503 HTML），這會讓 `switch` 每次都檢查失敗並自動切回。workflow 把這種回應判成 `PRODUCTION_SMOKE_EDGE_CHALLENGED`（回應帶 `cf-mitigated`，或 `server: cloudflare` 加上 HTML），和程式本身的錯誤分開。檢查請求的 User-Agent 固定為 `celebratedeal-production-smoke/1`。**第一次 `switch` 之前**，owner 在 Cloudflare → Security → Events 確認這兩個路徑不會挑戰 GitHub runner；需要時加一條只針對這兩個路徑的略過規則（例如 URI Path 等於 `/api/health` 或 `/login`，且 User-Agent 等於上面的值）。User-Agent 可以被偽造，所以這條規則只放寬這兩個唯讀路徑，不要放寬整個網站 |
+| Cloudflare 擋檢查請求 | 正式網址經過 Cloudflare 橘雲代理（O-7）。GitHub runner 的 IP 打 `/api/health`、`/login` 可能被 Bot Fight Mode 或 WAF 挑戰（403／503 HTML），這會讓 `switch` 每次都檢查失敗並自動切回。workflow 把這種回應判成 `PRODUCTION_SMOKE_EDGE_CHALLENGED`（回應帶 `cf-mitigated`，或 `server: cloudflare` 加上 HTML 且沒有 `x-vercel-id`／`x-vercel-error`），和程式本身的錯誤分開。經過橘雲代理後所有回應都帶 `server: cloudflare`，所以 Vercel 或程式自己回的錯誤頁（帶 `x-vercel-*`）仍歸為一般的 smoke 失敗。檢查請求的 User-Agent 固定為 `celebratedeal-production-smoke/1`。**第一次 `switch` 之前**，owner 在 Cloudflare → Security → Events 確認這兩個路徑不會挑戰 GitHub runner；需要時加一條只針對這兩個路徑的略過規則（例如 URI Path 等於 `/api/health` 或 `/login`，且 User-Agent 等於上面的值）。User-Agent 可以被偽造，所以這條規則只放寬這兩個唯讀路徑，不要放寬整個網站 |
 | 第一次正式執行 | 以上都只有單元測試與結構測試；第一次在正式站執行（切換手冊 S7）時，主對話要和 owner 一起看每一步 |

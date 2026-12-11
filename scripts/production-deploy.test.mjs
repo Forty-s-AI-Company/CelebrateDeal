@@ -136,7 +136,8 @@ function fakeWorld(options = {}) {
       const query = new URL(url).searchParams;
       assert.equal(query.get("projectId"), PROJECT_ID);
       assert.equal(query.get("target"), "production");
-      return json(200, { deployments: [MANUAL_ID, OLDER_ID, FORBIDDEN_ID, OLD_ID].map((id) => ({ uid: id, created: deployments[id].createdAt })) });
+      const skew = options.listSkewMs ?? 0;
+      return json(200, { deployments: [MANUAL_ID, OLDER_ID, FORBIDDEN_ID, OLD_ID].map((id) => ({ uid: id, created: deployments[id].createdAt - skew })) });
     }
     throw new Error(`unexpected Vercel call ${method} ${url}`);
   };
@@ -254,6 +255,9 @@ test("a Cloudflare challenge is told apart from an app failure", () => {
   assert.equal(isEdgeChallenge(response(503, { server: "cloudflare", "content-type": "application/json" })), false, "the app's own 503 JSON");
   assert.equal(isEdgeChallenge(response(200, { "cf-mitigated": "challenge" })), false);
   assert.equal(isEdgeChallenge(response(403, { server: "Vercel", "content-type": "text/html" })), false);
+  // Behind the orange cloud Vercel's own error pages also say `server: cloudflare`.
+  assert.equal(isEdgeChallenge(response(503, { server: "cloudflare", "content-type": "text/html", "x-vercel-id": "hnd1::abc" })), false);
+  assert.equal(isEdgeChallenge(response(403, { server: "cloudflare", "content-type": "text/html", "x-vercel-error": "DEPLOYMENT_BLOCKED" })), false);
 });
 
 test("the request is a domain-less Production deployment of the Production project from production-deploy/<sha8>", () => {
@@ -394,9 +398,14 @@ test("switch refuses to build while the alias serves a build it may never move b
     assert.equal(world.created(), false);
     assert.deepEqual(world.aliasPosts(), []);
     assert.equal(merged(world).previous, undefined, "nothing to offer as a rollback target");
+    return merged(world);
   };
-  await refused({ aliasStart: FORBIDDEN_ID }, {}, "reason=FORBIDDEN_ID");
-  await refused({ aliasStart: PRE_FIX_ID }, {}, "reason=PRODUCTION_SOURCE_MISSING_REQUIRED_FIX");
+  const forbidden = await refused({ aliasStart: FORBIDDEN_ID }, {}, "reason=FORBIDDEN_ID");
+  assert.deepEqual(forbidden.aliasServing, { deploymentId: FORBIDDEN_ID, sha: PRE_FIX_SHA, createdAtUtc: new Date(500).toISOString() }, "the incident names the deployment");
+  const summary = deploySummary({ ...forbidden, result: "FAILED" });
+  assert.match(summary, /固定網址目前指向（只供查詢，\*\*不是\*\*回滾建議）：`dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`/u);
+  assert.doesNotMatch(summary, /target=/u);
+  assert.equal((await refused({ aliasStart: PRE_FIX_ID }, {}, "reason=PRODUCTION_SOURCE_MISSING_REQUIRED_FIX")).aliasServing.deploymentId, PRE_FIX_ID);
   await refused({ aliasStart: OLDER_ID }, { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }, "reason=BEFORE_FLOOR");
   const unset = fakeWorld();
   await assert.rejects(runDeploy(deployEnv({ PRODUCTION_ROLLBACK_NOT_BEFORE: undefined }), unset.deps), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
@@ -514,9 +523,26 @@ test("rollback never serves a deployment created before the floor (cutover S8 ke
   await assert.rejects(runRollback(rollbackEnv(OLDER_ID, { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }), early.deps), codeOf("PRODUCTION_TARGET_BEFORE_FLOOR"));
   assert.deepEqual(early.aliasPosts(), []);
   const previous = fakeWorld({ aliasStart: OLD_ID });
+  // Fixture times are milliseconds, inside the list's 5 s tolerance: every older deployment is
+  // inspected and refused one by one (MANUAL_ID by its ref, OLDER_ID and FORBIDDEN_ID by the floor).
   await assert.rejects(runRollback(rollbackEnv("previous", { PRODUCTION_ROLLBACK_NOT_BEFORE: LATER_FLOOR }), previous.deps),
-    (error) => error.code === "PRODUCTION_ROLLBACK_NO_PREVIOUS" && error.detail === "skipped=1 beforeFloor=2");
+    (error) => error.code === "PRODUCTION_ROLLBACK_NO_PREVIOUS" && error.detail === "skipped=3 beforeFloor=0");
+  // Well past the tolerance, the list alone drops them.
+  const far = fakeWorld({ aliasStart: OLD_ID });
+  await assert.rejects(runRollback(rollbackEnv("previous", { PRODUCTION_ROLLBACK_NOT_BEFORE: "1970-01-01T00:00:07.000Z" }), far.deps),
+    (error) => error.code === "PRODUCTION_ROLLBACK_NO_PREVIOUS" && error.detail === "skipped=0 beforeFloor=3");
+  assert.deepEqual(far.aliasPosts(), []);
   assert.deepEqual(previous.aliasPosts(), []);
+  // The list's `created` may be a few ms off the deployment's createdAt: a candidate just under
+  // the floor in the list is still checked, and eligibleDeployment's createdAt decides.
+  // Here the floor is exactly OLDER_ID's createdAt (the S8 deployment) while the list says 3 ms earlier.
+  const near = fakeWorld({ aliasStart: OLD_ID, listSkewMs: 3 });
+  assert.deepEqual(await runRollback(rollbackEnv("previous"), near.deps, near.report), { result: "ROLLED_BACK", finalAlias: "TARGET" });
+  assert.equal(near.state.alias, OLDER_ID, "the deployment on the floor is still found by `previous`");
+  const strict = fakeWorld({ aliasStart: MANUAL_ID, deployments: { [MANUAL_ID]: productionDeployment(MANUAL_ID, OLD_SHA) } });
+  await assert.rejects(runRollback(rollbackEnv("previous", { PRODUCTION_ROLLBACK_NOT_BEFORE: "1970-01-01T00:00:01.003Z" }), strict.deps),
+    (error) => error.code === "PRODUCTION_ROLLBACK_NO_PREVIOUS" && error.detail === "skipped=2 beforeFloor=0", "OLDER_ID (1_000) is inspected, then refused by its createdAt");
+  assert.deepEqual(strict.aliasPosts(), []);
   const unset = fakeWorld();
   await assert.rejects(runRollback(rollbackEnv(OLD_ID, { PRODUCTION_ROLLBACK_NOT_BEFORE: undefined }), unset.deps), codeOf("BLOCKED_PRODUCTION_ROLLBACK_FLOOR_MISSING"));
   assert.deepEqual(unset.calls, [], "blocked before any call");
