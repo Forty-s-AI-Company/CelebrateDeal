@@ -18,6 +18,7 @@ import {
   makeGit,
   parseNameStatus,
   parseRollbackRegistry,
+  uniqueIndexNamesIn,
 } from "./staging-rollback-compat.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,8 +37,31 @@ test("destructive statements are found outside comments, inside EXECUTE strings,
   assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD COLUMN "c" TEXT NOT NULL DEFAULT \'x\', ADD COLUMN "d" TEXT;'), []);
   assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD COLUMN "c" DECIMAL(10,2) NOT NULL DEFAULT 0;'), []);
   assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD COLUMN "c" DECIMAL(10,2) NOT NULL, ADD COLUMN "d" INTEGER NOT NULL DEFAULT 1;'), ["ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT"]);
-  // Additive constraints and data fixes are not flagged by pattern (the registry covers those that break old code).
-  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD CONSTRAINT "c" CHECK ("x" IS NOT NULL) NOT VALID; UPDATE "A" SET "x" = 1; DROP INDEX "i";'), []);
+  // Without the COLUMN keyword too, and only for ADD of a column (not of a constraint).
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD "b" TEXT NOT NULL;'), ["ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT"]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ALTER "b" TYPE BIGINT;'), ["COLUMN_TYPE_CHANGE"]);
+  // A13-01 review MAJOR-1: constraints, NULL/default/enum changes, triggers and functions are flagged.
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD CONSTRAINT "c" CHECK ("x" IS NOT NULL) NOT VALID;'), ["ADD_CONSTRAINT_EXISTING_TABLE"]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ADD COLUMN "n" TEXT, ADD UNIQUE ("n");'), ["ADD_CONSTRAINT_EXISTING_TABLE"]);
+  assert.deepEqual(destructiveFindings("DO $$ BEGIN EXECUTE format('ALTER TABLE \"A\" ADD CONSTRAINT \"c\" CHECK (%L)', 1); END $$;"), ["ADD_CONSTRAINT_EXISTING_TABLE"]);
+  assert.deepEqual(destructiveFindings('CREATE UNIQUE INDEX "A_x_key" ON "A"("x");'), ["ADD_UNIQUE_INDEX_EXISTING_TABLE"]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ALTER COLUMN "c" DROP NOT NULL;'), ["DROP_NOT_NULL"]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" ALTER COLUMN "c" DROP DEFAULT;'), ["DROP_DEFAULT"]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "A" DROP CONSTRAINT "A_x_key";'), ["DROP_CONSTRAINT"]);
+  assert.deepEqual(destructiveFindings('ALTER TYPE "Status" ADD VALUE \'archived\';'), ["ENUM_ADD_VALUE"]);
+  assert.deepEqual(destructiveFindings('CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;'), ["FUNCTION"]);
+  assert.deepEqual(destructiveFindings('CREATE TRIGGER "t" AFTER DELETE ON "A" FOR EACH ROW EXECUTE FUNCTION f();'), ["TRIGGER"]);
+  assert.deepEqual(destructiveFindings("DROP TRIGGER \"t\" ON \"A\"; DROP FUNCTION f();"), ["FUNCTION", "TRIGGER"]);
+  // DROP INDEX: unique (named in the history, or a Prisma `_key`) is flagged, non-unique is not on purpose.
+  assert.deepEqual(destructiveFindings('DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_idx";'), []);
+  assert.deepEqual(destructiveFindings('DROP INDEX "A_x_key";'), ["DROP_UNIQUE_INDEX"]);
+  assert.deepEqual(destructiveFindings('DROP INDEX "a_partial_unique";', { uniqueIndexNames: uniqueIndexNamesIn('CREATE UNIQUE INDEX "a_partial_unique" ON "A"("x") WHERE "x" IS NOT NULL;') }), ["DROP_UNIQUE_INDEX"]);
+  // A new table's own FKs and unique indexes, DO blocks that only check, and data fixes are not flagged.
+  assert.deepEqual(destructiveFindings('CREATE TABLE "N" ("id" TEXT NOT NULL); ALTER TABLE "N" ADD CONSTRAINT "N_a_fkey" FOREIGN KEY ("id") REFERENCES "A"("id"); CREATE UNIQUE INDEX "N_id_key" ON "N"("id");'), []);
+  assert.deepEqual(destructiveFindings("DO $$ BEGIN IF NOT FOUND THEN RAISE EXCEPTION 'missing index'; END IF; END $$; UPDATE \"A\" SET \"x\" = 1;"), []);
+  // A `--` inside a string is text, so the statement after it is still checked (review NIT-1).
+  assert.deepEqual(destructiveFindings("SELECT '--'; DROP TABLE \"T\";"), ["DROP_TABLE"]);
+  assert.deepEqual(destructiveFindings("SELECT 'it''s -- fine'; /* DROP TABLE x; */ SELECT 1;"), []);
 });
 
 const NAME_A = "20261201000000_a";
@@ -84,7 +108,7 @@ test("each migration gets one verdict and any BLOCKED_* blocks the rollback", ()
     { name: "20261206000000_f", sql: 'ALTER TABLE "A" RENAME TO "Z";' },
   ];
   const withA = evaluateRollbackMigrations(migrations, new Set([NAME_A]), registry);
-  assert.deepEqual(withA.migrations.map((item) => item.status), ["ADDITIVE", "BLOCKED_INCOMPATIBLE", "REVIEWED_COMPATIBLE", "REVIEWED_COMPATIBLE", "BLOCKED_UNREVIEWED"]);
+  assert.deepEqual(withA.migrations.map((item) => item.status), ["NOT_FLAGGED", "BLOCKED_INCOMPATIBLE", "REVIEWED_COMPATIBLE", "REVIEWED_COMPATIBLE", "BLOCKED_UNREVIEWED"]);
   assert.deepEqual(withA.migrations[4].findings, ["RENAME"]);
   assert.equal(withA.migrations[1].reason, "drops a column old code reads");
   assert.equal(withA.blocked, true);
@@ -111,20 +135,33 @@ test("only added migration files count; any change to existing history fails clo
   assert.throws(() => parseNameStatus(Buffer.from("A\0")), codeOf("REHEARSAL_ROLLBACK_GIT_OUTPUT_INVALID"));
 });
 
-test("the repository registry parses and every entry names a real migration", () => {
+/**
+ * Entries registered before their migration lands on master (A13-03, reviewed with A13-01). Once
+ * the migration exists the name can be dropped from this list; nothing else may name a missing one.
+ */
+const REGISTERED_AHEAD = new Set([
+  "20261212130000_audit_log_vendor_created_at_id_idx_preflight",
+  "20261212130100_audit_log_vendor_created_at_idx_drop",
+]);
+
+test("the repository registry parses, names real migrations, and covers every flagged migration", () => {
   const registry = parseRollbackRegistry(fs.readFileSync(path.join(ROOT, ROLLBACK_REGISTRY_PATH), "utf8"));
-  const directories = new Set(fs.readdirSync(path.join(ROOT, "prisma", "migrations")));
+  const migrationsDir = path.join(ROOT, "prisma", "migrations");
+  const directories = new Set(fs.readdirSync(migrationsDir).filter((name) => fs.statSync(path.join(migrationsDir, name)).isDirectory()));
   assert.ok(registry.size > 0);
   for (const [name, entry] of registry) {
-    assert.ok(directories.has(name), name);
+    assert.ok(directories.has(name) || REGISTERED_AHEAD.has(name), `${name} is not a migration`);
     if (entry.requiresTargetMigration) assert.ok(directories.has(entry.requiresTargetMigration), entry.requiresTargetMigration);
   }
-  // Every migration up to this change that the patterns flag has a reviewed entry (frozen list: a
-  // later migration is checked when a rehearsal rolls back across it, not by this test).
-  const flagged = [...directories].filter((name) => name >= "20261101000000" && name <= "20261212100000_user_email_change_request_verified_by_required")
-    .filter((name) => destructiveFindings(fs.readFileSync(path.join(ROOT, "prisma", "migrations", name, "migration.sql"), "utf8")).length > 0);
+  // No upper bound (review MINOR-1): a new migration the detection flags fails CI until its PR
+  // registers it, so every master commit from here on can be rehearsed. Before 2026-11-01 the
+  // migrations are far more than MAX_MIGRATIONS_BETWEEN behind and can no longer be crossed.
+  const sqlOf = (name) => fs.readFileSync(path.join(migrationsDir, name, "migration.sql"), "utf8");
+  const uniqueIndexNames = new Set([...directories].flatMap((name) => [...uniqueIndexNamesIn(sqlOf(name))]));
+  const flagged = [...directories].filter((name) => name >= "20261101000000").filter((name) => destructiveFindings(sqlOf(name), { uniqueIndexNames }).length > 0);
   assert.ok(flagged.length > 0);
-  for (const name of flagged) assert.ok(registry.has(name), name);
+  const missing = flagged.filter((name) => !registry.has(name));
+  assert.deepEqual(missing, [], "register these in prisma/rollback-compatibility.json (docs/runbooks/release-rehearsal.md 4.1a)");
 });
 
 /* ------------------------------------------------------------------ */
@@ -192,7 +229,7 @@ test("an older master commit with only additive migrations in between passes and
   const result = checkRollbackTarget({ sourceSha: world.additive, targetSha: world.base, git: world.git });
   assert.equal(result.blocked, false);
   assert.equal(result.masterSha, world.tip);
-  assert.deepEqual(result.migrations, [{ name: "20261201000000_add_table", status: "ADDITIVE", findings: [], reason: null, requiresTargetMigration: null }]);
+  assert.deepEqual(result.migrations, [{ name: "20261201000000_add_table", status: "NOT_FLAGGED", findings: [], reason: null, requiresTargetMigration: null }]);
   // Code-only history between the two commits: nothing to list, still a valid target.
   world.write("src/app.ts", "export const changed = true;\n");
   const codeOnly = world.commit("code only");
@@ -206,7 +243,7 @@ test("a destructive migration in between blocks unless the registry reviewed it"
   const blocked = checkRollbackTarget({ sourceSha: unreviewed.tip, targetSha: unreviewed.base, git: unreviewed.git });
   assert.equal(blocked.blocked, true);
   assert.deepEqual(blocked.migrations.map((item) => [item.name, item.status, item.findings]), [
-    ["20261201000000_add_table", "ADDITIVE", []],
+    ["20261201000000_add_table", "NOT_FLAGGED", []],
     ["20261202000000_drop_legacy", "BLOCKED_UNREVIEWED", ["DROP_COLUMN"]],
   ]);
 
@@ -231,7 +268,7 @@ test("a migration registered as incompatible, or needing a migration the target 
     registry: { "20261202000000_drop_legacy": { verdict: "requires-target-migration", requiresTargetMigration: "20261201000000_add_table", reason: "needs the code that stopped reading legacy" } },
   });
   const tooOld = checkRollbackTarget({ sourceSha: requires.tip, targetSha: requires.base, git: requires.git });
-  assert.deepEqual(tooOld.migrations.map((item) => item.status), ["ADDITIVE", "BLOCKED_REQUIRES"]);
+  assert.deepEqual(tooOld.migrations.map((item) => item.status), ["NOT_FLAGGED", "BLOCKED_REQUIRES"]);
   const recentEnough = checkRollbackTarget({ sourceSha: requires.tip, targetSha: requires.additive, git: requires.git });
   assert.equal(recentEnough.blocked, false);
   assert.deepEqual(recentEnough.migrations.map((item) => item.status), ["REVIEWED_COMPATIBLE"]);
@@ -256,6 +293,32 @@ test("only a 40-hex strict ancestor on master is accepted, checked before git se
   assert.throws(() => checkRollbackTarget({ sourceSha: world.side, targetSha: world.base, git: world.git }), codeOf("REHEARSAL_SOURCE_NOT_ON_MASTER"));
   world.run("update-ref", "-d", "refs/remotes/origin/master");
   assert.throws(() => checkRollbackTarget({ sourceSha: world.tip, targetSha: world.base, git: world.git }), codeOf("REHEARSAL_ROLLBACK_MASTER_UNAVAILABLE"));
+});
+
+test("a commit of a merged (not squashed) branch is an ancestor but not a master tip, so it is refused", () => {
+  const world = standardHistory({ destructiveSql: "SELECT 1;" });
+  world.run("merge", "--quiet", "--no-ff", "--no-edit", world.side);
+  const merged = world.run("rev-parse", "HEAD");
+  world.run("update-ref", "refs/remotes/origin/master", merged);
+  assert.throws(() => checkRollbackTarget({ sourceSha: merged, targetSha: world.side, git: world.git }), codeOf("REHEARSAL_ROLLBACK_TARGET_NOT_ON_MASTER", "not-first-parent"));
+  assert.equal(checkRollbackTarget({ sourceSha: merged, targetSha: world.tip, git: world.git }).blocked, false);
+});
+
+test("dropping a unique index created anywhere in the history blocks; a non-unique one does not", () => {
+  const world = standardHistory({ destructiveSql: "SELECT 1;" });
+  world.write(migration("20261203000000_indexes"), 'CREATE UNIQUE INDEX "vendor_slug_unique" ON "Vendor"("id");\nCREATE INDEX "Vendor_id_idx" ON "Vendor"("id");\n');
+  const indexed = world.commit("indexes");
+  world.write(migration("20261204000000_drop_plain"), 'DROP INDEX CONCURRENTLY IF EXISTS "Vendor_id_idx";\n');
+  const plain = world.commit("drop plain index");
+  world.write(migration("20261205000000_drop_unique"), 'DROP INDEX "vendor_slug_unique";\n');
+  const unique = world.commit("drop unique index");
+  world.run("update-ref", "refs/remotes/origin/master", unique);
+  const result = checkRollbackTarget({ sourceSha: unique, targetSha: indexed, git: world.git });
+  assert.deepEqual(result.migrations.map((item) => [item.name, item.status, item.findings]), [
+    ["20261204000000_drop_plain", "NOT_FLAGGED", []],
+    ["20261205000000_drop_unique", "BLOCKED_UNREVIEWED", ["DROP_UNIQUE_INDEX"]],
+  ]);
+  assert.equal(checkRollbackTarget({ sourceSha: plain, targetSha: indexed, git: world.git }).blocked, false);
 });
 
 test("a rewritten migration, a missing registry or too many migrations in between fail closed", () => {

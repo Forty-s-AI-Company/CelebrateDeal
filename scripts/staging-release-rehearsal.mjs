@@ -37,7 +37,8 @@
 //                   (scripts/staging-rollback-compat.mjs). Git only, no secret.
 //   rollback-build  Builds a staging Preview of that older commit (the same
 //                   guarded path as the auto deploy, without touching the
-//                   alias) before the rehearsed commit is deployed.
+//                   alias), in its own job before the backup, the migration
+//                   and the rehearsed commit's deploy.
 //   alias-restore   Idempotent safety net run by an `if: always()` step after
 //                   alias-drill, so a drill that was cancelled or timed out
 //                   (Node never reaches its `finally`) cannot leave the alias on
@@ -998,7 +999,7 @@ const MODE_TEXT = {
 };
 
 const MIGRATION_STATUS_TEXT = {
-  ADDITIVE: "未登記、沒有破壞性語句（新增表、欄位、索引等）",
+  NOT_FLAGGED: "未登記，自動偵測沒有命中（偵測只是盡力而為，以登記檔為準）",
   REVIEWED_COMPATIBLE: "已審查：舊程式可用",
   BLOCKED_INCOMPATIBLE: "已登記為舊程式不相容",
   BLOCKED_REQUIRES: "回滾目標太舊，缺少它需要的 migration",

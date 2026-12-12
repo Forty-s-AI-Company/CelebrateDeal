@@ -683,12 +683,15 @@ test("rollback-check is a no-op without a target and otherwise reports the check
   const listed = rollbackCheckSummary({
     result: "FAILED", failure: "REHEARSAL_ROLLBACK_SCHEMA_INCOMPATIBLE", sourceSha: NEW.sha, targetSha: ROLLBACK.sha,
     migrations: [
-      { name: "20261211103000_policy_consent_copy_email", status: "ADDITIVE", findings: [], reason: null, requiresTargetMigration: null },
+      { name: "20261211103000_policy_consent_copy_email", status: "NOT_FLAGGED", findings: [], reason: null, requiresTargetMigration: null },
       { name: "20261212100000_user_email_change_request_verified_by_required", status: "BLOCKED_REQUIRES", findings: [], reason: "needs A9-02", requiresTargetMigration: "20261210101000_user_email_change_request_verified_by" },
       { name: "20261213000000_drop_legacy", status: "BLOCKED_UNREVIEWED", findings: ["DROP_COLUMN"], reason: null, requiresTargetMigration: null },
     ],
   });
   assert.match(listed, /兩者之間新增的 migration：3 條/u);
+  // Not "no destructive statement": the detection is best effort (review MAJOR-1 (d)).
+  assert.match(listed, /`20261211103000_policy_consent_copy_email`：未登記，自動偵測沒有命中/u);
+  assert.doesNotMatch(listed, /沒有破壞性語句/u);
   assert.match(listed, /回滾目標太舊，缺少它需要的 migration；需要回滾目標已有 `20261210101000_user_email_change_request_verified_by`；登記說明：needs A9-02/u);
   assert.match(listed, /尚未審查登記；語句：DROP_COLUMN/u);
   assert.deepEqual(refused.outputs, { target_sha: "", migrations: "", migration_count: "0" });

@@ -12,6 +12,11 @@ name: Staging release rehearsal
 #                   run stops here when one is registered incompatible in
 #                   prisma/rollback-compatibility.json or has unreviewed DROP/RENAME/
 #                   type change/NOT NULL DDL (scripts/staging-rollback-compat.mjs).
+#   rollback-ref    Only with a rollback target (steps skip otherwise): staging-deploy/<sha8>
+#   rollback-build  for the older commit, then its staging Preview (same guarded build and
+#                   lineage checks as deploy, alias not touched). Both run before the backup
+#                   and the migration, so a failed build of the older commit leaves staging
+#                   exactly as it was (A13-01 review MINOR-2).
 #   backup-restore  Read-only preflight (server_version_num >= 150000, no unfinished
 #                   migration), then the snapshot script of scripts/production-backup.mjs
 #                   (same pinned PostgreSQL 17.10 image and age release, same pg_dump
@@ -24,13 +29,10 @@ name: Staging release rehearsal
 #                   "Database schema is up to date!"), the order production-migrate.yml
 #                   follows; same environment, secret and concurrency group as
 #                   staging-migrate.yml.
-#   create-ref      staging-deploy/<sha8>, as staging-auto-deploy.yml (and the same for
-#                   the older rollback target when one was asked for).
-#   deploy          With a rollback target: first a Preview of that older commit
-#                   (rollback-build: same guarded build and lineage checks, alias not
-#                   touched). Then scripts/staging-auto-deploy.mjs deploy: Preview of
-#                   celebrate-deal-staging only, lineage and protected-master checks,
-#                   alias moves forward, /api/health on the alias proves the new deployment.
+#   create-ref      staging-deploy/<sha8>, as staging-auto-deploy.yml.
+#   deploy          scripts/staging-auto-deploy.mjs deploy: Preview of celebrate-deal-staging
+#                   only, lineage and protected-master checks, alias moves forward,
+#                   /api/health on the alias proves the new deployment.
 #   alias-drill     App rollback drill: smoke, move the fixed alias back to the
 #                   rollback target (the older commit's Preview, else the deployment
 #                   it served before this run), smoke, move it forward
@@ -149,8 +151,79 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  backup-restore:
+  # Only with a rollback target; every step is skipped otherwise, so the job still succeeds and
+  # the jobs after it run as before. Same command as create-ref, for the checked older commit.
+  rollback-ref:
     needs: [preflight, rollback-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout protected deploy script
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Create staging-deploy branch at the older rollback target
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.rollback-check.outputs.target_sha }}
+        run: node scripts/staging-auto-deploy.mjs create-ref
+
+  # Before the backup and the migration (review MINOR-2): a failed or timed-out build of the older
+  # commit stops the run while staging still runs its previous code on its previous schema. Also
+  # before this run's deploy, so this run's deployment stays the newest staging record.
+  rollback-build:
+    needs: [preflight, rollback-check, rollback-ref]
+    runs-on: ubuntu-latest
+    # Build step (50) + setup.
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      deployments: read
+    environment:
+      name: staging-auto-deploy
+      deployment: false
+    outputs:
+      rollback_deployment_id: ${{ steps.rollback-build.outputs.rollback_deployment_id }}
+      rollback_deployment_host: ${{ steps.rollback-build.outputs.rollback_deployment_host }}
+    steps:
+      - name: Checkout protected rehearsal scripts
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Build the older rollback target as a staging Preview without moving the alias
+        id: rollback-build
+        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
+        timeout-minutes: 50
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+          ROLLBACK_TARGET_SHA: ${{ needs.rollback-check.outputs.target_sha }}
+          VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
+        run: node scripts/staging-release-rehearsal.mjs rollback-build
+
+  backup-restore:
+    needs: [preflight, rollback-check, rollback-build]
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -277,7 +350,7 @@ jobs:
           grep --quiet --line-regexp 'Database schema is up to date!' <<<"$output"
 
   create-ref:
-    needs: [preflight, migrate, rollback-check]
+    needs: [preflight, migrate]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -294,14 +367,6 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      # Same command for the older master commit the drill rolls back to (checked by rollback-check).
-      - name: Create staging-deploy branch at the older rollback target
-        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.rollback-check.outputs.target_sha }}
-        run: node scripts/staging-auto-deploy.mjs create-ref
-
       - name: Create staging-deploy branch at the exact master commit
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -309,10 +374,9 @@ jobs:
         run: node scripts/staging-auto-deploy.mjs create-ref
 
   deploy:
-    needs: [preflight, create-ref, migrate, rollback-check]
+    needs: [preflight, create-ref, migrate]
     runs-on: ubuntu-latest
-    # Older rollback target build (50) + this run's deploy (up to 60 as before) + setup.
-    timeout-minutes: 115
+    timeout-minutes: 60
     permissions:
       contents: read
       deployments: read
@@ -323,8 +387,6 @@ jobs:
       deployment_id: ${{ steps.deploy.outputs.deployment_id }}
       deployment_host: ${{ steps.deploy.outputs.deployment_host }}
       previous_deployment_id: ${{ steps.deploy.outputs.previous_deployment_id }}
-      rollback_deployment_id: ${{ steps.rollback-build.outputs.rollback_deployment_id }}
-      rollback_deployment_host: ${{ steps.rollback-build.outputs.rollback_deployment_host }}
     steps:
       - name: Checkout protected deploy script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -337,19 +399,6 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      # Before this run's deploy, so a failed build of the older commit stops the run with the
-      # alias untouched, and so this run's deployment stays the newest staging record.
-      - name: Build the older rollback target as a staging Preview without moving the alias
-        id: rollback-build
-        if: ${{ needs.rollback-check.outputs.target_sha != '' }}
-        timeout-minutes: 50
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
-          ROLLBACK_TARGET_SHA: ${{ needs.rollback-check.outputs.target_sha }}
-          VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
-        run: node scripts/staging-release-rehearsal.mjs rollback-build
-
       - name: Deploy staging Preview, verify lineage, then move the fixed alias forward
         id: deploy
         env:
@@ -359,7 +408,7 @@ jobs:
         run: node scripts/staging-auto-deploy.mjs deploy
 
   alias-drill:
-    needs: [preflight, deploy, rollback-check]
+    needs: [preflight, deploy, rollback-check, rollback-build]
     runs-on: ubuntu-latest
     # setup (~3) + drill step (15) + alias-restore step (14) + upload (~1), so the
     # always() restore still has its whole timeout after the drill step timed out.
@@ -396,8 +445,8 @@ jobs:
           NEW_DEPLOYMENT_HOST: ${{ needs.deploy.outputs.deployment_host }}
           PREVIOUS_DEPLOYMENT_ID: ${{ needs.deploy.outputs.previous_deployment_id }}
           ROLLBACK_TARGET_SHA: ${{ needs.rollback-check.outputs.target_sha }}
-          ROLLBACK_DEPLOYMENT_ID: ${{ needs.deploy.outputs.rollback_deployment_id }}
-          ROLLBACK_DEPLOYMENT_HOST: ${{ needs.deploy.outputs.rollback_deployment_host }}
+          ROLLBACK_DEPLOYMENT_ID: ${{ needs.rollback-build.outputs.rollback_deployment_id }}
+          ROLLBACK_DEPLOYMENT_HOST: ${{ needs.rollback-build.outputs.rollback_deployment_host }}
           ROLLBACK_MIGRATIONS: ${{ needs.rollback-check.outputs.migrations }}
           VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
         run: node scripts/staging-release-rehearsal.mjs alias-drill
@@ -415,8 +464,8 @@ jobs:
           NEW_DEPLOYMENT_HOST: ${{ needs.deploy.outputs.deployment_host }}
           PREVIOUS_DEPLOYMENT_ID: ${{ needs.deploy.outputs.previous_deployment_id }}
           ROLLBACK_TARGET_SHA: ${{ needs.rollback-check.outputs.target_sha }}
-          ROLLBACK_DEPLOYMENT_ID: ${{ needs.deploy.outputs.rollback_deployment_id }}
-          ROLLBACK_DEPLOYMENT_HOST: ${{ needs.deploy.outputs.rollback_deployment_host }}
+          ROLLBACK_DEPLOYMENT_ID: ${{ needs.rollback-build.outputs.rollback_deployment_id }}
+          ROLLBACK_DEPLOYMENT_HOST: ${{ needs.rollback-build.outputs.rollback_deployment_host }}
           ROLLBACK_MIGRATIONS: ${{ needs.rollback-check.outputs.migrations }}
           VERCEL_STAGING_DEPLOY_TOKEN: ${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}
         run: node scripts/staging-release-rehearsal.mjs alias-restore

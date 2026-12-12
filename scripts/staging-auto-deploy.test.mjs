@@ -18,6 +18,7 @@ import {
   VERCEL_CREATE_DEPLOYMENT_URL,
   VERCEL_STAGING_PROJECT_ID,
 } from "./staging-auto-deploy.mjs";
+import { runRollbackBuild } from "./staging-release-rehearsal.mjs";
 
 // Builtins only: the workflow runs this file before any secret is in the environment, without npm ci.
 const SHA = "884bddebceaeff66800ab796577eec913bdb134d";
@@ -347,6 +348,27 @@ test("buildStagingPreview builds and proves lineage without reading master's tip
   assert.deepEqual(vercelCalls(missing), []);
   const noLineage = fakeWorld({ noLineage: true });
   await assert.rejects(buildStagingPreview(SHA, tokens, noLineage.deps), codeOf("STAGING_DEPLOY_LINEAGE_UNVERIFIED"));
+});
+
+test("the release rehearsal's rollback-build hands the drill exactly the built Preview and never touches the alias", async () => {
+  // Same fake world: SHA is the older rollback target, OTHER_SHA the commit being rehearsed.
+  const world = fakeWorld({ masterHeads: [OTHER_SHA] });
+  const env = { SOURCE_SHA: OTHER_SHA, ROLLBACK_TARGET_SHA: SHA, VERCEL_STAGING_DEPLOY_TOKEN: VERCEL_TOKEN, GITHUB_TOKEN };
+  const result = await runRollbackBuild(env, world.deps);
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.outputs, { rollback_deployment_id: DEPLOYMENT_ID, rollback_deployment_host: HOST });
+  assert.deepEqual(result.lines, [`REHEARSAL_ROLLBACK_TARGET_BUILT ${DEPLOYMENT_ID} ${HOST} ${SHA}`]);
+  assert.equal(world.calls.some((c) => c.url.includes("/aliases") || c.url.endsWith("/api/health")), false);
+  assert.equal(world.aliasAssigned, false);
+  assert.ok(!JSON.stringify(result).includes(VERCEL_TOKEN) && !JSON.stringify(result).includes(GITHUB_TOKEN));
+
+  // A Preview of another commit (Vercel answered for the wrong source) is never handed to the drill.
+  const wrong = fakeWorld({ createOverride: { meta: { githubCommitSha: OTHER_SHA } }, pollOverride: { meta: { githubCommitSha: OTHER_SHA } } });
+  const refused = await runRollbackBuild(env, wrong.deps);
+  assert.equal(refused.code, 1);
+  assert.match(refused.lines[0], /^REHEARSAL_ROLLBACK_BUILD_FAILED /u);
+  assert.deepEqual(refused.outputs, { rollback_deployment_id: "", rollback_deployment_host: "" });
+  assert.equal(wrong.aliasAssigned, false);
 });
 
 test("deploy refuses before creating anything when the token or the deploy ref is missing", async () => {

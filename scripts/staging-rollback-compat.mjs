@@ -5,7 +5,8 @@
 //   2. the schema the old code would run against is one it can live with: every migration added
 //      between the target and the rehearsed commit is listed, and the check fails when one of them
 //      is registered as incompatible in prisma/rollback-compatibility.json, or carries DDL that
-//      usually breaks older code (DROP/RENAME/type change/NOT NULL ...) without a reviewed entry.
+//      often breaks older code (see DESTRUCTIVE_PATTERNS and destructiveFindings) without a
+//      reviewed entry.
 // Run by the `rollback-check` job of .github/workflows/staging-release-rehearsal.yml, which has no
 // secret and only `contents: read`; nothing here talks to Vercel, GitHub or a database.
 //
@@ -28,25 +29,6 @@ const MAX_REASON_LENGTH = 500;
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 
-/**
- * Statements that usually break code written for the schema before them: it reads or writes a
- * column, table or type that is gone or renamed, sends a value the new type rejects, or inserts
- * without a column that is now required. Best effort (a CHECK or unique index can break old writes
- * too); prisma/rollback-compatibility.json is the authoritative list.
- */
-export const DESTRUCTIVE_PATTERNS = Object.freeze([
-  ["DROP_TABLE", /\bDROP\s+TABLE\b/iu],
-  ["DROP_COLUMN", /\bDROP\s+COLUMN\b/iu],
-  ["DROP_TYPE", /\bDROP\s+TYPE\b/iu],
-  ["DROP_SCHEMA", /\bDROP\s+SCHEMA\b/iu],
-  ["TRUNCATE", /\bTRUNCATE\b/iu],
-  ["RENAME", /\bRENAME\b/iu],
-  ["COLUMN_TYPE_CHANGE", /\bALTER\s+COLUMN\s+(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+(?:SET\s+DATA\s+)?TYPE\b/iu],
-  ["SET_NOT_NULL", /\bSET\s+NOT\s+NULL\b/iu],
-]);
-/** One ADD COLUMN clause: up to the next top-level comma or semicolon (one level of parentheses). */
-const ADD_COLUMN_CLAUSE = /\bADD\s+COLUMN\b(?:[^,;()]|\([^()]*\))*/giu;
-
 export class RollbackCheckError extends Error {
   constructor(code, detail = "") {
     super(code);
@@ -57,18 +39,149 @@ export class RollbackCheckError extends Error {
 
 const fail = (code, detail) => { throw new RollbackCheckError(code, detail); };
 
-/** SQL without comments. String contents stay: DDL inside EXECUTE format('...') is still checked. */
-export function stripSqlComments(sql) {
-  return String(sql ?? "").replace(/\/\*[\s\S]*?\*\//gu, " ").replace(/--[^\r\n]*/gu, "");
+/**
+ * Statements that often break code written for the schema before them: it reads or writes a column,
+ * table or type that is gone or renamed, sends a value the new type or a new constraint rejects,
+ * inserts without a column that is now required or lost its default, reads a NULL or an enum value
+ * its Prisma Client does not expect, or runs into a trigger or function it does not know about.
+ * Best effort and deliberately broad (a hit is reviewed and registered, often as compatible);
+ * prisma/rollback-compatibility.json is the authoritative list.
+ *
+ * Deliberately NOT flagged: DROP INDEX of a non-unique index (Prisma Client never names an index,
+ * so older code only gets another query plan), plain CREATE INDEX, CREATE TABLE and nullable
+ * ADD COLUMN, DO blocks that only check or RAISE, and data fixes (UPDATE/INSERT/DELETE).
+ */
+export const DESTRUCTIVE_PATTERNS = Object.freeze([
+  ["DROP_TABLE", /\bDROP\s+TABLE\b/iu],
+  ["DROP_COLUMN", /\bDROP\s+COLUMN\b/iu],
+  ["DROP_TYPE", /\bDROP\s+TYPE\b/iu],
+  ["DROP_SCHEMA", /\bDROP\s+SCHEMA\b/iu],
+  ["TRUNCATE", /\bTRUNCATE\b/iu],
+  ["RENAME", /\bRENAME\b/iu],
+  ["SET_NOT_NULL", /\bSET\s+NOT\s+NULL\b/iu],
+  ["DROP_NOT_NULL", /\bDROP\s+NOT\s+NULL\b/iu],
+  ["DROP_DEFAULT", /\bDROP\s+DEFAULT\b/iu],
+  ["DROP_CONSTRAINT", /\bDROP\s+CONSTRAINT\b/iu],
+  ["ENUM_ADD_VALUE", /\bALTER\s+TYPE\b[^;]*?\bADD\s+VALUE\b/iu],
+  ["TRIGGER", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?|DROP\s+|ALTER\s+)TRIGGER\b/iu],
+  ["FUNCTION", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?|DROP\s+|ALTER\s+)(?:FUNCTION|PROCEDURE)\b/iu],
+]);
+
+const IDENT = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
+const QUALIFIED = String.raw`${IDENT}(?:\s*\.\s*${IDENT})?`;
+const CREATE_TABLE = new RegExp(String.raw`\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED})`, "giu");
+const ALTER_TABLE = new RegExp(String.raw`\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${QUALIFIED})`, "giu");
+const CREATE_UNIQUE_INDEX = new RegExp(String.raw`\bCREATE\s+UNIQUE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(${IDENT})\s+ON\s+(?:ONLY\s+)?(${QUALIFIED})`, "giu");
+const DROP_INDEX = new RegExp(String.raw`\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(${QUALIFIED}(?:\s*,\s*${QUALIFIED})*)`, "giu");
+const ADD_CONSTRAINT = /\bADD\s+(?:CONSTRAINT\b|CHECK\b|UNIQUE\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|EXCLUDE\b)/iu;
+/** One ADD [COLUMN] clause of ALTER TABLE, up to the next top-level comma (one level of parentheses). */
+const ADD_COLUMN_CLAUSE = new RegExp(String.raw`\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!(?:CONSTRAINT|CHECK|UNIQUE|PRIMARY|FOREIGN|EXCLUDE|VALUE)\b)${IDENT}(?:[^,()]|\([^()]*\))*`, "giu");
+const COLUMN_TYPE_CHANGE = new RegExp(String.raw`\bALTER\s+(?:COLUMN\s+)?(?!(?:TABLE|TYPE|INDEX|SEQUENCE|FUNCTION|TRIGGER)\b)${IDENT}\s+(?:SET\s+DATA\s+)?TYPE\b`, "iu");
+
+/** Unquoted names fold to lower case, quoted ones keep their case; the schema prefix is dropped. */
+function identifierKey(qualified) {
+  const parts = [...String(qualified).matchAll(new RegExp(IDENT, "gu"))].map((match) => match[0]);
+  const last = parts.at(-1) ?? "";
+  return last.startsWith('"') ? last.slice(1, -1).replaceAll('""', '"') : last.toLowerCase();
 }
 
-/** Sorted, unique codes of the DESTRUCTIVE_PATTERNS found in one migration's SQL. */
-export function destructiveFindings(sql) {
-  const text = stripSqlComments(sql);
+/**
+ * SQL without comments, split into statements at semicolons outside quotes. Text in single quotes
+ * stays (DDL inside EXECUTE format('...') is still checked) and a `--` or `/*` inside it is text,
+ * not a comment. Dollar-quoted bodies (DO $$ ... $$, function bodies) are scanned like plain SQL.
+ */
+export function sqlStatements(sql) {
+  const text = String(sql ?? "");
+  const statements = [];
+  let current = "";
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index];
+    const next = text[index + 1];
+    if (char === "-" && next === "-") {
+      const end = text.indexOf("\n", index);
+      index = end === -1 ? text.length : end;
+      current += " ";
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      const end = text.indexOf("*/", index + 2);
+      index = end === -1 ? text.length : end + 2;
+      current += " ";
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      // Doubled quotes stay inside the literal or identifier.
+      let end = index + 1;
+      for (;;) {
+        const close = text.indexOf(char, end);
+        if (close === -1) { end = text.length; break; }
+        if (text[close + 1] === char) { end = close + 2; continue; }
+        end = close + 1;
+        break;
+      }
+      current += text.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (char === ";") {
+      if (current.trim() !== "") statements.push(current);
+      current = "";
+      index += 1;
+      continue;
+    }
+    current += char;
+    index += 1;
+  }
+  if (current.trim() !== "") statements.push(current);
+  return statements;
+}
+
+/** SQL without comments (kept for callers that want one string). */
+export function stripSqlComments(sql) {
+  return sqlStatements(sql).join(";\n");
+}
+
+/** Names of unique indexes this SQL creates (CREATE UNIQUE INDEX), as identifierKey keys. */
+export function uniqueIndexNamesIn(sql) {
+  const names = new Set();
+  for (const statement of sqlStatements(sql)) {
+    for (const match of statement.matchAll(CREATE_UNIQUE_INDEX)) names.add(identifierKey(match[1]));
+  }
+  return names;
+}
+
+/**
+ * Sorted, unique finding codes for one migration's SQL. `uniqueIndexNames`: the unique indexes the
+ * history creates (DROP INDEX of one of them, or of a Prisma `_key` index, is flagged; a non-unique
+ * index is not).
+ */
+export function destructiveFindings(sql, { uniqueIndexNames = new Set() } = {}) {
+  const statements = sqlStatements(sql);
+  const created = new Set();
+  for (const statement of statements) for (const match of statement.matchAll(CREATE_TABLE)) created.add(identifierKey(match[1]));
   const found = new Set();
-  for (const [code, pattern] of DESTRUCTIVE_PATTERNS) if (pattern.test(text)) found.add(code);
-  for (const match of text.matchAll(ADD_COLUMN_CLAUSE)) {
-    if (/\bNOT\s+NULL\b/iu.test(match[0]) && !/\bDEFAULT\b/iu.test(match[0])) found.add("ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT");
+  for (const statement of statements) {
+    for (const [code, pattern] of DESTRUCTIVE_PATTERNS) if (pattern.test(statement)) found.add(code);
+    for (const match of statement.matchAll(DROP_INDEX)) {
+      for (const name of match[1].split(",")) {
+        const key = identifierKey(name.trim());
+        if (uniqueIndexNames.has(key) || key.endsWith("_key")) found.add("DROP_UNIQUE_INDEX");
+      }
+    }
+    for (const match of statement.matchAll(CREATE_UNIQUE_INDEX)) {
+      if (!created.has(identifierKey(match[2]))) found.add("ADD_UNIQUE_INDEX_EXISTING_TABLE");
+    }
+    const alters = [...statement.matchAll(ALTER_TABLE)];
+    for (const [position, match] of alters.entries()) {
+      const body = statement.slice(match.index + match[0].length, alters[position + 1]?.index ?? statement.length);
+      const existing = !created.has(identifierKey(match[1]));
+      if (existing && ADD_CONSTRAINT.test(body)) found.add("ADD_CONSTRAINT_EXISTING_TABLE");
+      if (COLUMN_TYPE_CHANGE.test(body)) found.add("COLUMN_TYPE_CHANGE");
+      for (const clause of body.matchAll(ADD_COLUMN_CLAUSE)) {
+        if (/\bNOT\s+NULL\b/iu.test(clause[0]) && !/\bDEFAULT\b/iu.test(clause[0])) found.add("ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT");
+      }
+    }
   }
   return [...found].sort();
 }
@@ -106,22 +219,23 @@ export function parseRollbackRegistry(text) {
 
 /**
  * One verdict per migration added between the rollback target and the rehearsed commit.
- *   ADDITIVE             no registry entry, none of the destructive patterns
+ *   NOT_FLAGGED          no registry entry and the best-effort detection found nothing (that is
+ *                        not proof of compatibility: the registry is authoritative)
  *   REVIEWED_COMPATIBLE  registry says compatible, or requires a migration the target already has
  *   BLOCKED_INCOMPATIBLE registry says incompatible
  *   BLOCKED_REQUIRES     registry requires a migration the target does not have
  *   BLOCKED_UNREVIEWED   destructive pattern found and no registry entry
  */
-export function evaluateRollbackMigrations(newMigrations, targetMigrations, registry) {
+export function evaluateRollbackMigrations(newMigrations, targetMigrations, registry, { uniqueIndexNames = new Set() } = {}) {
   const results = [];
   for (const { name, sql } of newMigrations) {
-    const findings = destructiveFindings(sql);
+    const findings = destructiveFindings(sql, { uniqueIndexNames });
     const entry = registry.get(name);
     let status;
     if (entry?.verdict === "incompatible") status = "BLOCKED_INCOMPATIBLE";
     else if (entry?.verdict === "requires-target-migration") status = targetMigrations.has(entry.requiresTargetMigration) ? "REVIEWED_COMPATIBLE" : "BLOCKED_REQUIRES";
     else if (entry?.verdict === "compatible") status = "REVIEWED_COMPATIBLE";
-    else status = findings.length > 0 ? "BLOCKED_UNREVIEWED" : "ADDITIVE";
+    else status = findings.length > 0 ? "BLOCKED_UNREVIEWED" : "NOT_FLAGGED";
     results.push({
       name,
       status,
@@ -185,6 +299,25 @@ function gitText(git, args, code) {
   return result.stdout;
 }
 
+/**
+ * Unique index names the rehearsed commit's migrations create (one `git grep`, not one read per
+ * file). Prisma writes CREATE UNIQUE INDEX "<name>" ON ... on one line; a `_key` suffix is
+ * treated as unique by destructiveFindings anyway.
+ */
+function uniqueIndexNamesAt(git, sha) {
+  const result = git(["grep", "-h", "-i", "-I", "-E", "-o", "CREATE[[:space:]]+UNIQUE[[:space:]]+INDEX[^;]*", sha, "--", "prisma/migrations"]);
+  if (result.status === 1) return new Set();
+  if (result.status !== 0) return fail("REHEARSAL_ROLLBACK_GIT_FAILED", "grep");
+  return uniqueIndexNamesIn(result.stdout.toString("utf8").split("\n").map((line) => `${line};`).join("\n"));
+}
+
+/** Whether `sha` is on the first-parent chain of `tip` (a commit master itself pointed at). */
+function onFirstParentChain(git, sha, tip) {
+  const result = git(["rev-list", "--first-parent", tip]);
+  if (result.status !== 0) return fail("REHEARSAL_ROLLBACK_GIT_FAILED", "rev-list");
+  return result.stdout.toString("utf8").split("\n").includes(sha);
+}
+
 /** 0 = ancestor, 1 = not an ancestor, anything else fails closed. */
 function isAncestor(git, ancestor, descendant) {
   const result = git(["merge-base", "--is-ancestor", ancestor, descendant]);
@@ -208,6 +341,9 @@ export function checkRollbackTarget({ sourceSha, targetSha, git }) {
   if (!SAFE_SHA.test(masterSha)) fail("REHEARSAL_ROLLBACK_MASTER_UNAVAILABLE");
   if (!isAncestor(git, sourceSha, masterSha)) fail("REHEARSAL_SOURCE_NOT_ON_MASTER");
   if (!isAncestor(git, targetSha, masterSha) || !isAncestor(git, targetSha, sourceSha)) fail("REHEARSAL_ROLLBACK_TARGET_NOT_ON_MASTER", "not-ancestor");
+  // A commit of a branch that was merged (not squashed) into master is an ancestor too, but master
+  // never pointed at it: only commits on the first-parent chain were ever deployable master tips.
+  if (!onFirstParentChain(git, targetSha, sourceSha)) fail("REHEARSAL_ROLLBACK_TARGET_NOT_ON_MASTER", "not-first-parent");
 
   const diff = gitText(git, ["diff", "--name-status", "--no-renames", "-z", targetSha, sourceSha, "--", "prisma/migrations"], "REHEARSAL_ROLLBACK_GIT_FAILED");
   const names = addedMigrations(parseNameStatus(diff));
@@ -226,6 +362,6 @@ export function checkRollbackTarget({ sourceSha, targetSha, git }) {
     name,
     sql: gitText(git, ["show", `${sourceSha}:prisma/migrations/${name}/migration.sql`], "REHEARSAL_ROLLBACK_GIT_FAILED").toString("utf8"),
   }));
-  const evaluated = evaluateRollbackMigrations(newMigrations, targetMigrations, registry);
+  const evaluated = evaluateRollbackMigrations(newMigrations, targetMigrations, registry, { uniqueIndexNames: uniqueIndexNamesAt(git, sourceSha) });
   return { sourceSha, targetSha, masterSha, ...evaluated };
 }
