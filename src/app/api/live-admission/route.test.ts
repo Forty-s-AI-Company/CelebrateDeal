@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
 
 const tx = {
   live: { findFirst: vi.fn(), updateMany: vi.fn() },
@@ -79,6 +80,7 @@ function request(method: "POST" | "DELETE" = "POST", payload = { vendorId: "vend
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetOperationalErrorThrottleForTests();
   // Self-contained: the pass HMAC key must not depend on the shell (R461-10).
   vi.stubEnv("CSRF_SECRET", "live-admission-route-test-secret-longer-than-32-bytes");
   db.live.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", ...runtimeReadyContent });
@@ -501,6 +503,17 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
       expect.any(Error),
       { source: "live_admission", operation: "admit", status: "failed" },
     );
+  });
+
+  it("reports a repeated unexpected error once per window but answers every request the same (A13-04)", async () => {
+    tx.live.findFirst.mockRejectedValue(new Error("synthetic database outage"));
+    for (let i = 0; i < 3; i += 1) {
+      const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+      expect(response.status).toBe(500);
+      await expect(response.json()).resolves.toEqual({ error: "Unable to admit playback", retryable: true });
+      expect(response.headers.get("Retry-After")).toBe("5");
+    }
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
   });
 
   it("does not report refusals, busy transactions or limiter answers to monitoring", async () => {

@@ -97,7 +97,8 @@ gh workflow run staging-load-test.yml --ref master -f viewers=300 -f checkouts=3
 
 - **PASS（通過）**：伺服器錯誤率（5xx、逾時、連線失敗）整體與每一項都在 1% 以內，限流服務沒有回 503，各項 p95 延遲都在門檻內。
 - **FAIL（不通過）**：至少一項超標。看「不通過原因」：
-  - `SERVER_ERROR_RATE`：整體伺服器錯誤率超過 1%。
+  - `SERVER_ERROR_RATE`：整體伺服器錯誤率超過 1%。回應帶 `retryable: true` 的 503（例如入場交易忙碌）會歸為「暫時無法服務」（`temporarily_unavailable`），不再叫 `server_error`，但仍算進伺服器錯誤率。
+  - 出現 5xx、逾時或連線失敗時，報告會附「失敗請求樣本」：UTC 時間、路徑（不含查詢字串）、狀態、分類與回應的 `x-vercel-id`（請求編號），每台測試機最多 20 筆，可直接拿去查 Vercel 紀錄；不會輸出 token 或 cookie。
   - `SERVER_ERRORS_<項目>`：某一項的伺服器錯誤率超過 1%（至少 2 次）。例如 `SERVER_ERRORS_live-admission` 代表觀眾入場或續期失敗；**續期失敗時觀眾的播放器會顯示無法播放，直到下一次續期（最多 30 秒）**，所以這一項要特別注意。
   - `P95_<項目>`：該項的 p95 延遲超過門檻。
   - `RATE_LIMIT_PROVIDER_UNAVAILABLE`：有請求收到「限流服務無法使用」的 503，代表 A8-02 的備援沒有生效（或 Upstash 變數沒設定）。
