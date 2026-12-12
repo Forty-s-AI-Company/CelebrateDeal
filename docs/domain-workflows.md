@@ -797,6 +797,8 @@ repo 改為私人（GitHub Team）後 merge queue 不再運作，PR 直接合併
 gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f deployment_host=<host> -f surface=fixed_alias
 ```
 
+要多檢查第十、十一批的商家可見功能，加上 `-f checks=merchant_a10`（預設 `core`，行為與以前完全相同）。額外檢查（`scripts/staging-browser-smoke-merchant.mjs`）只用同一個合成商家 session 唯讀開頁，桌機與 375px 各跑一次：影片列表（含「刪除重試用盡」提示的文案）與 `/billing/*` 八頁不得出現詞彙表禁用的英文字、不得有英文標題、不得出現錯誤頁；`/dashboard`、`/products` 與上述頁面在 375px 不得橫向溢出（超過 1px 視為失敗）。回執只記數量與固定代碼，不記頁面文字。管理員頁（`/admin/*`）、客服改 Email、同意書副本信需要兩位平台管理員或真實信箱，測試站 smoke 帳號沒有，只能用本機驗證（`docs/review-2026-12/a11-05-a10-browser-qa.md`）。
+
 lineage 步驟（`node scripts/mvp-payuni-sandbox-e2e.mjs --verify-lineage`）依序驗證：GitHub Deployment 紀錄（environment `Preview – celebrate-deal-staging`）的最新 success status 指向 `<host>` 且 SHA 完全相同（紀錄與該 status 都必須由 `vercel[bot]`（Bot）建立；其他人建立的 status 略過，若其他人的 success 指向不同 host 則以 `GITHUB_DEPLOYMENT_STATUS_CREATOR_UNTRUSTED` 擋下）；`<sha>` 為 `master` 本身或其祖先（GitHub compare API，不比對分支名稱，因此從 `staging-deploy/*` 分支（以前是 `gh-readonly-queue/*`）部署的 master commit 可通過；Vercel 的 GitHub 部署紀錄 ref 仍是完整 sha，不是分支名稱；所有 surface 都檢查）；alias 自證：對 alias `GET /api/health`，回應的 `deployment.commitSha` 必須等於 `<sha>`、`deployment.vercelUrl` 必須等於 `<host>`（兩者由 Vercel 注入，只在 Preview 回傳）。Vercel 防火牆會以 403 拒絕直接探測 immutable host，所以只有 `immutable_preview` 才探測該 host。下一步 `--verify-alias` 是獨立的 Vercel API 證明；token 無權限（401／403／缺少）時才退回同一個 master 檢查加 alias 自證——這和 lineage 步驟是同一道證明，不是第二道。自證只擋得住誠實但未審查的部署，擋不了偽造，長期應修好 `VERCEL_TOKEN` 權限。host 與 SHA 的綁定由前述 Deployment 紀錄證明。所有受保護 runner（WP2／WP4／LINE／funnel）同樣只在 alias 自證通過後打 alias，細節見 `docs/launch/secure-staging-runner.md`「固定 alias 自證」。
 
 ## 設計與互動

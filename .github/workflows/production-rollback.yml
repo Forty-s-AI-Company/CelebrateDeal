@@ -1,0 +1,79 @@
+name: Production rollback
+
+# A12-01: points the fixed Production URL back at an earlier Production deployment
+# and smokes it. App only: the database never moves back (restoring a backup is an
+# owner procedure, docs/production-database-runbook.md §8). Runbook:
+# docs/runbooks/production-deploy-rollback.md.
+#
+#   target = dpl_...    that deployment.
+#   target = previous   the newest eligible deployment created before the one the
+#                       fixed URL serves now (each successful run goes one further
+#                       back, so re-run with the deployment id the summary prints).
+# Eligible: a READY Production deployment of `celebrate-deal` built by
+# production-deploy.yml (production-deploy/<sha8>) from a protected master commit
+# that contains #485, created at or after PRODUCTION_ROLLBACK_NOT_BEFORE (owner-set
+# `production` variable, cutover S8: older builds carry the old keys; unset blocks
+# every rollback); never the 2026-07-24 build. Re-running with the same id is safe:
+# when the URL already serves it, it is only smoked.
+#
+# Manual only, protected master only, `production` environment (owner-configured
+# required reviewers; this file cannot skip them). One job, no npm package next to
+# the token, the input reaches the script only as env. Shares the concurrency group
+# of production-deploy.yml: a rollback waits for a running deploy (cancel a deploy
+# that is still waiting for approval to let the rollback start).
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment id to roll back to (dpl_...), or "previous"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment: production
+    steps:
+      - name: Checkout protected release script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Test Production release guards before the deploy token
+        run: node --test scripts/production-deploy.test.mjs
+
+      # Prints only fixed codes, commit SHAs and Vercel deployment ids and hosts.
+      - name: Move the fixed URL to the rollback target and smoke it
+        timeout-minutes: 12
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ROLLBACK_TARGET: ${{ inputs.target }}
+          VERCEL_PRODUCTION_DEPLOY_TOKEN: ${{ secrets.VERCEL_PRODUCTION_DEPLOY_TOKEN }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ vars.VERCEL_PRODUCTION_PROJECT_ID }}
+          PRODUCTION_ROLLBACK_NOT_BEFORE: ${{ vars.PRODUCTION_ROLLBACK_NOT_BEFORE }}
+        run: node scripts/production-deploy.mjs rollback
+
+      - name: Upload sanitized rollback receipt
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-rollback-${{ github.run_id }}
+          path: ${{ runner.temp }}/production-release/
+          if-no-files-found: warn
+          retention-days: 90

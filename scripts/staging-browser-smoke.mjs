@@ -9,6 +9,7 @@ import {
   MOBILE_NAV_PRODUCTS_LINK,
   waitForMobileNavHydration,
 } from "./staging-browser-hydration.mjs";
+import { CHECKS_MERCHANT_A10, isValidBrowserChecks, parseBrowserChecks, runMerchantA10PageChecks } from "./staging-browser-smoke-merchant.mjs";
 
 export { elementHydratedInPage, MOBILE_NAV_MORE_BUTTON, MOBILE_NAV_PRODUCTS_LINK, waitForMobileNavHydration };
 
@@ -146,6 +147,7 @@ function emptyReport(reason = "NOT_RUN", sourceSha = null) {
 export function validateBrowserSmokeBinding(env, secretName = "JOB_SECRET") {
   const secret = env[secretName];
   return ["fixed_alias", "immutable_preview"].includes(env.CELEBRATEDEAL_BROWSER_SURFACE ?? "fixed_alias")
+    && isValidBrowserChecks(env.CELEBRATEDEAL_BROWSER_CHECKS)
     && SOURCE_SHA.test(env.CELEBRATEDEAL_SOURCE_SHA ?? "")
     && PREVIEW_HOST.test(env.CELEBRATEDEAL_DEPLOYMENT_HOST ?? "")
     && typeof env.GITHUB_TOKEN === "string" && env.GITHUB_TOKEN.length > 0
@@ -592,6 +594,9 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
   const immutablePreview = env.CELEBRATEDEAL_BROWSER_SURFACE === "immutable_preview";
   const targetHost = immutablePreview ? env.CELEBRATEDEAL_DEPLOYMENT_HOST : STAGING_ALIAS;
   report.surface = immutablePreview ? "immutable_preview" : "fixed_alias";
+  // Optional extra read-only checks (workflow input `checks`); the default adds nothing to the receipt.
+  const merchantChecks = parseBrowserChecks(env.CELEBRATEDEAL_BROWSER_CHECKS) === CHECKS_MERCHANT_A10;
+  if (merchantChecks) report.merchantA10 = { checks: CHECKS_MERCHANT_A10, pages: [] };
   report.targetHost = targetHost;
   report.previewBinding = "NOT_VERIFIED";
   // A Preview result must never be mistaken for acceptance of the fixed alias.
@@ -893,6 +898,18 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
         if (navigationPassed) report.browser.navigationInteractionsPassed += 1;
         // The landed /products route must finish its chunks too, before the context closes.
         await waitForPageResources();
+        if (merchantChecks) {
+          report.browser.executionPhase = "MERCHANT_A10_CHECKS";
+          const runChecks = dependencies.merchantA10Checks ?? runMerchantA10PageChecks;
+          report.merchantA10.pages.push(...await runChecks(page, {
+            origin, targetHost, viewport, classifyFinalPath,
+            hooks: {
+              onRoute: (id) => { report.browser.activeRoute = id; },
+              afterNavigation: () => settleDocumentAborts(),
+              beforeLeave: waitForPageResources,
+            },
+          }));
+        }
       } catch (error) {
         // Capture while the page is still open; the context closes in finally.
         report.browser.failureStep = browserFailureStep(activeStep);
@@ -939,6 +956,11 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
       && report.browser.hydrationInteractionsPassed === 2
       && report.browser.unsafeRequestsBlocked === 0 && report.browser.webSocketsBlocked === 0
       && report.sideEffects.syntheticSessionCreated === report.sideEffects.syntheticSessionRevoked ? "PASS" : "BLOCKED";
+    if (merchantChecks) {
+      const extra = report.merchantA10.pages;
+      report.merchantA10.passed = extra.length > 0 && extra.every((item) => item.pass === true);
+      if (!report.merchantA10.passed) report.result = "BLOCKED";
+    }
     report.reason = report.result === "PASS" ? "NONE" : "BROWSER_JOURNEY_FAILED";
   } catch (error) {
     report.reason = "BROWSER_EXECUTION_FAILED";

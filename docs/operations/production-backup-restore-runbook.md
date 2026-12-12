@@ -62,6 +62,8 @@
 | Secret | `PRODUCTION_DATABASE_URL`：Production 的 Supavisor session（5432）或 transaction（6543）pooler 連線字串，使用者 `postgres.<固定 ref>`；與 `production-migrate.yml` 共用同一個 secret |
 | Variable | `PRODUCTION_BACKUP_RECIPIENT_SHA256`：`ops/backup/keys/production-backup.agepub` 的 SHA-256（64 個小寫十六進位字元）。owner 自行計算，例如 `git show origin/master:ops/backup/keys/production-backup.agepub \| sha256sum`（Git Bash／Linux／macOS 的 `shasum -a 256` 亦可），並先確認這把公鑰對應自己離線保管的私鑰（`age-keygen -y <identity>` 的輸出應等於檔案中的 `age1…` 行）。未設定或不符時備份一律拒絕。換公鑰時要同時開 PR 與更新這個 variable |
 
+**每日排程（A12-01，預設關閉）**：workflow 有 `schedule`（每天台灣時間 03:17，UTC 19:17），但只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時才會真的跑；沒設時排程的 run 兩個 job 都被略過。開啟後排程的 run 仍要 required reviewer【核准】（workflow 無法略過），沒核准就不會備份；倉庫是私人時每次執行都會用 Actions 分鐘（約 5～8 分鐘／天）。排程產生的 run 也能當 `backup_run_id`（24 小時內）。細節見 `docs/runbooks/production-deploy-rollback.md` 第 6 節。
+
 **每次執行**：
 
 1. Actions → `Production backup` → Run workflow，分支選 `master`。從其他分支觸發時兩個 job 都會因 `if` 被跳過，也拿不到 environment 的 secret；就算那個 run 顯示成功，`production-migrate` 也會因 `head_branch` 不是 `master`（以及 `backup` job 沒有成功）拒絕它。

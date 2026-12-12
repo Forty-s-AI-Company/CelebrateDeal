@@ -385,7 +385,7 @@ staging 沒有直接 SQL 存取權，步驟 1、3、4 在 staging 一律透過 `
 |---|---|---|---|---|---|
 | loopback disposable（PG16，合成資料） | 2026-11-19 | 160014 | 合成 1 筆時第二個檔案如預期失敗；刪除後通過 | engineer-hard | 只證明查詢與 migration 行為，不代表 staging／production |
 | staging | 待執行 | 17.6（2026-10-19 查證的版本） | — | 主對話（唯讀） | 部署前補記 |
-| production | 待執行 | 未查證 | — | owner | 部署前由 owner 查詢並補記；須 15 以上 |
+| production | 2026-12-12 | 170012（PG 17） | 未查（這次只查版本；`LiveStudioDraft` 由 `20260808094500` 建立，07 月版的正式庫預期還沒有這張表）。套用 `20261119150100` 前仍照步驟 1 查一次 | owner | 版本符合 15 以上；同次查詢：卡住的 migration 0 筆、擴充只有 `pgcrypto`（schema `extensions`），`pg_trgm` 尚未建立，會由 `20260810051000` 建立（`docs/runbooks/release-rehearsal.md` §6） |
 
 ## 9. 部署前檢查：商品庫存不可為負（`20261209102000`／`20261209102100`，A8-04）
 

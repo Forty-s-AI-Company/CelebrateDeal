@@ -1,0 +1,225 @@
+name: Production deploy
+
+# A12-01: deploys one protected master commit to the fixed Production Vercel
+# project `celebrate-deal`. Never runs on its own. Runbook:
+# docs/runbooks/production-deploy-rollback.md (cutover: docs/launch/production-cutover-runbook.md S7).
+#
+#   preflight        No environment, no secret. The requested commit is on protected
+#                    master and contains #485 (scripts/production-deploy.mjs preflight).
+#   migration-check  `production` environment (owner approval #1), PRODUCTION_DATABASE_URL.
+#                    Runs protected master's `scripts/production-migrate.mjs status`
+#                    (read-only; the guards that hold the DB secret are always master's)
+#                    against the requested commit's prisma/migrations and schema: the
+#                    output must be "Database schema is up to date!", i.e. every
+#                    migration of that commit is already applied to the Production
+#                    database. Anything else stops here: run Production migrate (backup
+#                    first) and dispatch again.
+#   create-ref       refs/heads/production-deploy/<sha8> at that commit (contents: write).
+#   deploy           `production` environment (owner approval #2), VERCEL_PRODUCTION_DEPLOY_TOKEN
+#                    and VERCEL_PRODUCTION_PROJECT_ID (+ PRODUCTION_ROLLBACK_NOT_BEFORE for
+#                    switch: the oldest deployment the alias may ever move back to,
+#                    cutover S8). Production deployment with
+#                    autoAssignCustomDomains=false, READY, no alias assigned by Vercel.
+#                    alias_mode=switch: the deployment the fixed alias serves now must be one
+#                    it may move back to (not 07-24, has #485, not before the floor) and
+#                    goes into the summary and the receipt first, then the alias moves,
+#                    /api/health and /login are smoked through it, and a failed smoke moves
+#                    it back. alias_mode=skip (default): only records what the alias
+#                    serves; nothing public changes (cutover S7/S8).
+#
+# Manual only, protected master only. The required reviewers of the `production`
+# environment are configured by the owner in GitHub; this file cannot skip them.
+# The database secret and the Vercel token never share a job, and the job holding
+# the token installs no npm package. Inputs reach steps only as env.
+# Shares its concurrency group with production-rollback.yml: one release at a time.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character master commit SHA to deploy
+        required: true
+        type: string
+      alias_mode:
+        description: skip = build only, the fixed Production URL does not change; switch = move the fixed URL to the new deployment and smoke it
+        required: true
+        type: choice
+        default: skip
+        options:
+          - skip
+          - switch
+
+permissions: {}
+
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.preflight.outputs.sha }}
+    steps:
+      - name: Checkout protected release script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Test Production release guards
+        run: node --test scripts/production-deploy.test.mjs
+
+      - name: Check the commit is on protected master and contains the CSRF key split
+        id: preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.sha }}
+        run: node scripts/production-deploy.mjs preflight
+
+  migration-check:
+    needs: preflight
+    # preflight already requires protected master; checked again here because this job holds the DB secret.
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    # One Prisma status call (15-minute limit in the script) plus setup.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    environment: production
+    steps:
+      - name: Checkout protected master migrate tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the migrations of the commit being deployed
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          path: .release-target
+          sparse-checkout: prisma
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked tooling without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Preload Prisma schema engine before Production credentials
+        run: node node_modules/@prisma/engines/scripts/postinstall.js
+
+      - name: Verify migrate guard contract
+        run: node --test scripts/staging-migrate.test.mjs scripts/production-migrate.test.mjs
+
+      # Only data files move: the scripts, Prisma CLI and guards stay protected master's.
+      - name: Compare against the deployed commit's migrations and schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .release-target/prisma/migrations
+          test -f .release-target/prisma/schema.prisma
+          rm -rf prisma/migrations
+          cp -R .release-target/prisma/migrations prisma/migrations
+          cp .release-target/prisma/schema.prisma prisma/schema.prisma
+          rm -rf .release-target
+          echo "PRODUCTION_DEPLOY_MIGRATIONS_FROM_TARGET"
+
+      # Read-only. Prints only fixed codes and allowlisted Prisma summary lines.
+      - name: Every migration of this commit must already be applied to Production
+        shell: bash
+        env:
+          PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          # Kept in a variable, never in a file: the output starts with the ::add-mask:: lines.
+          code=0
+          output="$(node scripts/production-migrate.mjs status)" || code=$?
+          printf '%s\n' "$output"
+          test "$code" -eq 0
+          if ! grep --quiet --line-regexp 'Database schema is up to date!' <<<"$output"; then
+            echo "::error title=Production migrations not applied::PRODUCTION_DEPLOY_MIGRATIONS_NOT_UP_TO_DATE. Run Production backup, then Production migrate (status, deploy, status) before deploying this commit."
+            exit 1
+          fi
+          echo "PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE"
+
+  create-ref:
+    needs: [preflight, migration-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout protected release script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Create production-deploy branch at the exact master commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+        run: node scripts/production-deploy.mjs create-ref
+
+  deploy:
+    needs: [preflight, migration-check, create-ref]
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    # Build wait (40) + Vercel reads + switch, smoke and a possible move back (about 10), plus setup.
+    timeout-minutes: 70
+    permissions:
+      contents: read
+    environment: production
+    steps:
+      - name: Checkout protected release script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Test Production release guards before the deploy token
+        run: node --test scripts/production-deploy.test.mjs
+
+      # Prints only fixed codes, commit SHAs and Vercel deployment ids and hosts.
+      - name: Deploy to Production, then (switch) move the fixed URL and smoke it
+        timeout-minutes: 60
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+          ALIAS_MODE: ${{ inputs.alias_mode }}
+          VERCEL_PRODUCTION_DEPLOY_TOKEN: ${{ secrets.VERCEL_PRODUCTION_DEPLOY_TOKEN }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ vars.VERCEL_PRODUCTION_PROJECT_ID }}
+          PRODUCTION_ROLLBACK_NOT_BEFORE: ${{ vars.PRODUCTION_ROLLBACK_NOT_BEFORE }}
+        run: node scripts/production-deploy.mjs deploy
+
+      - name: Upload sanitized deploy receipt
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-deploy-${{ github.run_id }}
+          path: ${{ runner.temp }}/production-release/
+          if-no-files-found: warn
+          retention-days: 90

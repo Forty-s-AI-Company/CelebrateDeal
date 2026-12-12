@@ -26,9 +26,9 @@
 | 3 | migration 狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status before deploy」 | 同一套連線設定（`lock_timeout=5s`、`statement_timeout=60s`、強制 TLS）、同一套輸出過濾與 P3009 判斷 | 正式站會先用 GitHub API 檢查 `backup_run_id`（24 小時內、成功的 `Production backup`）；演練用「`migrate` 必須等 `backup-restore` 成功」代替，那道 GitHub API 檢查只有契約測試，第一次真的跑會是正式站 |
 | 4 | 套用 migration | `production-migrate.yml` `mode=deploy` | `migrate` job「Migrate deploy」 | 同上 | 測試站平常已由自動部署套用到最新，所以演練多半是「沒有要套用的」；「172 個 migration 一次套到 07 月舊資料庫」只有正式站會遇到 |
 | 5 | 再看一次狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status after deploy must be up to date」 | 都必須看到 `Database schema is up to date!` | — |
-| 6 | 部署 | **沒有 workflow**：S7 手動在 Vercel 建 Production 部署（`--skip-domain`，旗標待確認） | `deploy` job（`scripts/staging-auto-deploy.mjs deploy`） | 都是「migration 先、程式後」；部署後都要確認新部署回應 `/api/health` | 缺口：正式站部署沒有 workflow、沒有核准紀錄；測試站是 Preview＋固定網址，正式站是 Production 部署＋網域，Vercel 上的操作不同 |
+| 6 | 部署 | `Production deploy` workflow（A12-01，`scripts/production-deploy.mjs deploy`）：先唯讀確認正式庫 migration 已是最新，再建 Production 部署（不自動掛網域）；`alias_mode=switch` 時切換固定網址並檢查，失敗自動切回 | `deploy` job（`scripts/staging-auto-deploy.mjs deploy`） | 都是「migration 先、程式後」；部署後都要確認新部署回應 `/api/health`；都先記下切換前的部署 | 測試站是 Preview＋固定網址、正式站是 Production 部署＋正式網址；正式站 `/api/health` 不回報部署身分，改以 Vercel 回讀的網址紀錄為準；正式站每次要 owner【核准】兩次（migration 狀態檢查、部署） |
 | 7 | smoke | S10 清單手動 | `alias-drill` job：`/api/health`（資料庫 ok、commit 與部署正確）＋ `/login` 回 200 | `/api/health`、`/login` | 正式站 S10 還有管理員登入、寄信、Sentry、PayUni 路由等；測試站要更完整的話另跑 `staging-browser-smoke.yml`（見第 4 節） |
-| 8 | 程式回滾 | 手動：Vercel 上一個部署（`production-database-runbook.md` §8）或移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」。只有在上一個部署是較舊的 commit、而且兩者之間有 migration 時，才算驗證到「舊程式能在新 schema 上跑」；平常自動部署已把 master 部署好，上一個部署多半是同一個 commit，這時只驗證了切換機制與耗時（收據 `previousSameCommit` 會標示，見 4.5） | 正式站沒有回滾 workflow，要在 Vercel 手動做（Instant Rollback 或重新指定網域） |
+| 8 | 程式回滾 | `Production rollback` workflow（A12-01）：`target` 填部署 ID 或 `previous`，切換正式網址並檢查；公開前（S11 之前）仍是移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」。只有在上一個部署是較舊的 commit、而且兩者之間有 migration 時，才算驗證到「舊程式能在新 schema 上跑」；平常自動部署已把 master 部署好，上一個部署多半是同一個 commit，這時只驗證了切換機制與耗時（收據 `previousSameCommit` 會標示，見 4.5） | 正式站回滾只接受由 `Production deploy` 建立、含 #485 的部署，永遠不回 07-24 的舊部署；檢查失敗不自動切回（由人決定），測試站演練會切回新部署 |
 | 9 | 資料庫回到備份 | 還原到**新的** Supabase 專案、換 `DATABASE_URL`／`DIRECT_URL`、暫停 webhook、對帳（`production-database-runbook.md` §8） | 只還原到一次性容器並比對，**不覆蓋**測試站資料庫 | 備份能不能完整還原、筆數與帳務是否一致 | 「換連線字串後服務恢復」與「暫停 webhook」兩邊都沒演練 |
 
 ## 2. 演練前準備
@@ -203,7 +203,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 
 | 日期 | `server_version_num` | 卡住的 migration 筆數 | `pg_trgm` 位置 | 查詢者 |
 |---|---|---|---|---|
-| （待執行） | | | | owner |
+| 2026-12-12 | 170012（PG 17） | 0 | 目前只有 `pgcrypto`（schema `extensions`）；`pg_trgm` 尚未建立，會由 migration `20260810051000` 建立 | owner |
 
 ## 7. 正式站切換：同樣步驟換成 production 時
 
@@ -215,15 +215,13 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 | 1 備份 | Actions → `Production backup` → Run workflow（master） | **owner**：`production` environment 的必要審核者按【核准】；確認 `PRODUCTION_DATABASE_URL`、`PRODUCTION_BACKUP_RECIPIENT_SHA256` 已設 |
 | 2 還原演練 | 下載 artifact → 驗 `SHA256SUMS` → 用私鑰解密 → 還原到隔離資料庫 → 比對 → 記 RTO | **owner**：私鑰只在 owner 手上；簽核 RTO 表 |
 | 3～5 migration | `Production migrate`：`mode=status` → `mode=deploy`（同一個 24 小時內的 `backup_run_id`）→ `mode=status` | **owner**：每次都要【核准】（共 3 次）；失敗時的 `prisma migrate resolve` 由 owner 在受控環境執行（目前沒有 workflow） |
-| 6 部署 | Vercel `celebrate-deal` 建 Production 部署，**不自動指派網域** | **owner**：授權部署；確認不掛網域的確切做法（`--skip-domain` 待確認） |
+| 6 部署 | Actions → `Production deploy`（`sha`＝master commit；第一次切換用 `alias_mode=skip`，公開後的例行部署用 `switch`）。詳見 `docs/runbooks/production-deploy-rollback.md` | **owner**：每次【核准】兩次（`migration-check`、`deploy`）；一次性設定 `VERCEL_PRODUCTION_DEPLOY_TOKEN`、`VERCEL_PRODUCTION_PROJECT_ID`，並建議關閉 Vercel 自動指派正式網域 |
 | 7 smoke | 切換手冊 S10 清單 | owner 在場：管理員登入＋MFA、寄信、Sentry |
-| 8 程式回滾（需要時） | Vercel 上把流量切回上一個「S8 之後」的部署；公開前則直接刪掉該部署 | **owner**：授權；**絕不**回到 07-24 的舊部署（舊金鑰） |
+| 8 程式回滾（需要時） | Actions → `Production rollback`（`target`＝部署 Summary 記下的切換前部署 ID，或 `previous`）；公開前則直接移除網域 | **owner**：【核准】；S8 後設定 `PRODUCTION_ROLLBACK_NOT_BEFORE`（沒設時回滾一律停止）。workflow 拒絕 07-24 的舊部署、不含 #485 的部署，以及 S8 換金鑰前建的部署 |
 | 9 資料庫回到備份（需要時） | 從 migration 前的備份還原到**新的** Supabase 專案 → 換 `DATABASE_URL`／`DIRECT_URL` → 暫停 webhook → 對帳 | **owner**：建立新專案、換正式環境變數、授權暫停 webhook |
 
-和測試站演練相比，正式站目前還缺：
+和測試站演練相比，正式站的狀況（2026-12-12，A12-01 之後）：
 
-1. 正式站部署與回滾沒有 workflow（每次靠人在 Vercel 操作，沒有自動紀錄）。
-2. migration 失敗後的 `resolve --rolled-back` 沒有正式站 workflow，要 owner 在自己電腦用正式連線字串操作。
-3. 備份只有手動觸發，沒有排程（上線後的每日備份靠人記得）。
-
-這三項列在 PR 的「後續」，不在本次範圍。
+1. ~~正式站部署與回滾沒有 workflow~~：已新增 `Production deploy`、`Production rollback`（A12-01），每次都有 owner 核准、Summary 與收據。**尚未在正式站實際跑過**，第一次執行（切換手冊 S7）時主對話與 owner 一起看每一步。
+2. migration 失敗後的 `resolve --rolled-back` 仍沒有正式站 workflow，要 owner 在自己電腦用正式連線字串操作（仍是後續項目）。
+3. ~~備份只有手動觸發~~：`Production backup` 加了每日 03:17（台灣時間）排程，預設關閉；owner 設定 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED=true` 才會跑，每次仍要【核准】。倉庫私人時每次執行都會用 Actions 分鐘（見 `docs/runbooks/production-deploy-rollback.md` 第 6 節）。

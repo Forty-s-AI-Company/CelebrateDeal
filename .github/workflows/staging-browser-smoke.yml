@@ -19,6 +19,14 @@ on:
         options:
           - fixed_alias
           - immutable_preview
+      checks:
+        description: core keeps the existing route checks; merchant_a10 adds read-only merchant page checks (video list, billing copy, 375px overflow)
+        required: false
+        default: core
+        type: choice
+        options:
+          - core
+          - merchant_a10
 
 permissions:
   contents: read
@@ -36,6 +44,7 @@ jobs:
       CELEBRATEDEAL_SOURCE_SHA: ${{ inputs.source_sha }}
       CELEBRATEDEAL_DEPLOYMENT_HOST: ${{ inputs.deployment_host }}
       CELEBRATEDEAL_BROWSER_SURFACE: ${{ inputs.surface }}
+      CELEBRATEDEAL_BROWSER_CHECKS: ${{ inputs.checks }}
     steps:
       - name: Checkout protected browser runner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
