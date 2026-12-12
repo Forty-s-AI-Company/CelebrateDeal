@@ -5,6 +5,8 @@ import {
   liveViewerPassCookieName,
   liveViewerPassCookieOptions,
   liveViewerPassFromRequest,
+  liveViewerPassRateLimitIdentity,
+  liveViewerPassRenewal,
   verifyLiveViewerPass,
 } from "@/lib/live-viewer-pass";
 
@@ -143,5 +145,37 @@ describe("signed live viewer pass", () => {
     });
     expect(liveViewerPassFromRequest(both, "live-1")).toBe(scoped);
     expect(liveViewerPassFromRequest(both, "live-2")).toBeNull();
+  });
+});
+
+describe("liveViewerPassRenewal (A12-05)", () => {
+  function requestWith(pass: string, liveId = "live-1") {
+    return new Request("https://app.example.test/api/live-admission", {
+      method: "POST",
+      headers: { cookie: `${liveViewerPassCookieName(liveId)}=${pass}` },
+    });
+  }
+
+  it("names the pass's own viewer session and the same limiter identity the viewer polls use", () => {
+    const pass = issue({ viewerSessionId: "session-9" });
+    const renewal = liveViewerPassRenewal(requestWith(pass), scope);
+    expect(renewal).toEqual({
+      viewerSessionId: "session-9",
+      rateLimitIdentity: liveViewerPassRateLimitIdentity(requestWith(pass), scope),
+    });
+    expect(renewal?.rateLimitIdentity).toMatch(/^viewer-session:[0-9a-f]{32}$/u);
+    expect(renewal?.rateLimitIdentity).not.toContain("session-9");
+  });
+
+  it("is null for another Live, another vendor, another admission cookie, an expired or a forged pass", () => {
+    const pass = issue();
+    expect(liveViewerPassRenewal(requestWith(pass), scope)).not.toBeNull();
+    expect(liveViewerPassRenewal(requestWith(pass), { ...scope, liveId: "live-2" })).toBeNull();
+    expect(liveViewerPassRenewal(requestWith(pass, "live-2"), { ...scope, liveId: "live-2" })).toBeNull();
+    expect(liveViewerPassRenewal(requestWith(pass), { ...scope, vendorId: "vendor-2" })).toBeNull();
+    expect(liveViewerPassRenewal(requestWith(pass), { ...scope, admissionToken: "B".repeat(43) })).toBeNull();
+    expect(liveViewerPassRenewal(requestWith(pass), { ...scope, now: new Date(now.getTime() + 91_000) })).toBeNull();
+    expect(liveViewerPassRenewal(requestWith(`${pass.slice(0, -1)}${pass.endsWith("A") ? "B" : "A"}`), scope)).toBeNull();
+    expect(liveViewerPassRenewal(new Request("https://app.example.test/api/live-admission"), scope)).toBeNull();
   });
 });

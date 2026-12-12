@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { resolveEvergreenViewerSession } from "@/lib/evergreen-viewer-session";
 import {
   admitLiveViewer,
   hasActiveLiveViewerSession,
   hashLiveViewerToken,
   liveAdmissionRetryDelayMs,
+  LIVE_ADMISSION_MAX_ATTEMPTS,
+  LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS,
   LIVE_VIEWER_SESSION_TTL_MS,
   liveViewerSessionCookieName,
   liveViewerTokenFromRequest,
@@ -19,7 +21,7 @@ const tx = {
   vendorUsageLimit: { findUnique: vi.fn() },
   streamUsageLedgerEntry: { aggregate: vi.fn() },
   streamUsageMonthlyCounter: { findUnique: vi.fn() },
-  liveViewerSession: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
+  liveViewerSession: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn() },
 };
 const deleteMany = vi.fn();
 const db = {
@@ -85,6 +87,7 @@ beforeEach(() => {
   tx.liveViewerSession.count.mockResolvedValue(0);
   tx.liveViewerSession.create.mockResolvedValue({ id: "session-1" });
   tx.liveViewerSession.update.mockResolvedValue({ id: "session-1" });
+  tx.liveViewerSession.updateMany.mockResolvedValue({ count: 1 });
   tx.live.updateMany.mockResolvedValue({ count: 1 });
   (db.liveViewerSession.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
     vendorId: "vendor-1",
@@ -114,7 +117,7 @@ describe("live quota admission", () => {
 
   it("refreshes an existing same-live session without consuming another slot", async () => {
     const token = "A".repeat(43);
-    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1" });
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 30_000) });
 
     const result = await admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now });
 
@@ -124,6 +127,60 @@ describe("live quota admission", () => {
       data: { lastSeenAt: now, expiresAt: result.expiresAt },
     });
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+  });
+
+  it("needs a free seat for its own session that ends within the safety margin, not counting itself (review m-1)", async () => {
+    const token = "M".repeat(43);
+    tx.liveViewerSession.findUnique.mockResolvedValue({
+      id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS),
+    });
+
+    tx.liveViewerSession.count.mockResolvedValue(1);
+    const result = await admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now });
+
+    expect(result).toMatchObject({ token, reused: true, sessionId: "session-1" });
+    expect(tx.liveViewerSession.count).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", liveId: "live-1", expiresAt: { gt: now }, tokenHash: { not: hashLiveViewerToken(token) } },
+    });
+    tx.liveViewerSession.count.mockResolvedValue(2);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+  });
+
+  it("decides the seat at a time read again inside the transaction, not at the request's start (review m-1)", async () => {
+    const token = "C".repeat(43);
+    // Alive when the request started, but ended before the decision.
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 30_000) });
+    const decidedAt = new Date(now.getTime() + 40_000);
+    tx.liveViewerSession.count.mockResolvedValue(2);
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now, clock: () => decidedAt }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+    expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+
+    // A clock behind the request's start never moves the decision earlier.
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 3_000) });
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now, clock: () => new Date(now.getTime() - 60_000) }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+  });
+
+  it("revives its own expired session only when a seat is free, keeping the token (A12-05)", async () => {
+    const token = "E".repeat(43);
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() - 1) });
+
+    tx.liveViewerSession.count.mockResolvedValue(2);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+    expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+
+    tx.liveViewerSession.count.mockResolvedValue(1);
+    const result = await admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now });
+    expect(result).toMatchObject({ token, reused: true, sessionId: "session-1" });
+    expect(tx.liveViewerSession.update).toHaveBeenCalledWith({
+      where: { id: "session-1" },
+      data: { lastSeenAt: now, expiresAt: result.expiresAt },
+    });
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
   });
 
@@ -322,17 +379,41 @@ describe("live quota admission", () => {
     expect(tx.liveViewerSession.create).toHaveBeenCalledTimes(1);
   });
 
-  it("maps three P2034 transaction failures to admission_busy", async () => {
-    (db.$transaction as ReturnType<typeof vi.fn>)
-      .mockRejectedValueOnce({ code: "P2034" })
-      .mockRejectedValueOnce({ code: "P2034" })
-      .mockRejectedValueOnce({ code: "P2034" });
+  it("maps five P2034 transaction failures to admission_busy (A12-05: was three)", async () => {
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    for (let attempt = 0; attempt < LIVE_ADMISSION_MAX_ATTEMPTS; attempt += 1) transaction.mockRejectedValueOnce({ code: "P2034" });
 
     await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now }))
       .rejects.toMatchObject({ code: "admission_busy" });
 
-    expect(db.$transaction).toHaveBeenCalledTimes(3);
+    expect(LIVE_ADMISSION_MAX_ATTEMPTS).toBe(5);
+    expect(db.$transaction).toHaveBeenCalledTimes(5);
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+  });
+
+  it("admits on the fifth attempt after four conflicts and retries a deadlock too", async () => {
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    transaction
+      .mockRejectedValueOnce({ code: "P2034" })
+      .mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("deadlock detected", { code: "P2010", clientVersion: "test", meta: { code: "40P01" } }))
+      .mockRejectedValueOnce({ code: "P2034" })
+      .mockRejectedValueOnce({ code: "P2034" });
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now }))
+      .resolves.toMatchObject({ reused: false });
+    expect(db.$transaction).toHaveBeenCalledTimes(5);
+    expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
+  });
+
+  it("runs a first entry Serializable and a renewal Read Committed", async () => {
+    await admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now });
+    await admitLiveViewer(db, {
+      vendorId: "vendor-1", liveId: "live-1", token: "A".repeat(43), renewal: { viewerSessionId: "session-1" }, now,
+    });
+
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    expect(transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "Serializable" });
+    expect(transaction.mock.calls[1]?.[1]).toEqual({ isolationLevel: "ReadCommitted" });
   });
 
   it("does not retry an unknown transaction error", async () => {
@@ -433,6 +514,74 @@ it("rejects refunded permission before creating viewer sessions even with unlimi
   tx.vendorUsageLimit.findUnique.mockResolvedValue({ entitlementStatus: "revoked", streamMinutesLimit: 0, creditsLimit: 0, creditsUsed: 0 });
   await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now })).rejects.toMatchObject({ code: "subscription_refunded" });
   expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+});
+
+describe("renewal with a verified pass (A12-05)", () => {
+  const token = "R".repeat(43);
+  const renewalInput = { vendorId: "vendor-1", liveId: "live-1", token, renewal: { viewerSessionId: "session-7" }, now };
+
+  it("extends only its own unexpired row of this vendor, live and token, without counting capacity", async () => {
+    const result = await admitLiveViewer(db, renewalInput);
+
+    expect(result).toMatchObject({ token, reused: true, sessionId: "session-7", runtimeState: "playing" });
+    expect(result.expiresAt).toEqual(new Date(now.getTime() + LIVE_VIEWER_SESSION_TTL_MS));
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: "session-7",
+        vendorId: "vendor-1",
+        liveId: "live-1",
+        tokenHash: hashLiveViewerToken(token),
+        // Review m-1: still more than the safety margin from its end.
+        expiresAt: { gt: new Date(now.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS) },
+      },
+      data: { lastSeenAt: now, expiresAt: result.expiresAt },
+    });
+    expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+  });
+
+  it("never creates a session when its own row is gone, expired or another one's", async () => {
+    tx.liveViewerSession.updateMany.mockResolvedValue({ count: 0 });
+
+    await expect(admitLiveViewer(db, renewalInput)).rejects.toMatchObject({ code: "renewal_session_missing" });
+    await expect(admitLiveViewer(db, { ...renewalInput, token: "not-a-token" })).rejects.toMatchObject({ code: "renewal_session_missing" });
+    expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+  });
+
+  it("checks the row against a time read again right before the update (review m-1)", async () => {
+    const decidedAt = new Date(now.getTime() + 2_500);
+    const result = await admitLiveViewer(db, { ...renewalInput, clock: () => decidedAt });
+
+    expect(result.expiresAt).toEqual(new Date(decidedAt.getTime() + LIVE_VIEWER_SESSION_TTL_MS));
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ expiresAt: { gt: new Date(decidedAt.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS) } }),
+      data: { lastSeenAt: decidedAt, expiresAt: result.expiresAt },
+    }));
+  });
+
+  it("re-checks every entitlement before extending the row", async () => {
+    tx.vendorUsageLimit.findUnique.mockResolvedValueOnce({ entitlementStatus: "revoked", creditsLimit: 0, creditsUsed: 0 });
+    await expect(admitLiveViewer(db, renewalInput)).rejects.toMatchObject({ code: "subscription_refunded" });
+
+    tx.vendorUsageLimit.findUnique.mockResolvedValueOnce({ creditsLimit: 1000, creditsUsed: 950 });
+    await expect(admitLiveViewer(db, renewalInput)).rejects.toMatchObject({ code: "credits_below_threshold" });
+
+    tx.live.findFirst.mockResolvedValueOnce(null);
+    await expect(admitLiveViewer(db, renewalInput)).rejects.toMatchObject({ code: "live_not_found" });
+
+    expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("retries a renewal conflict and maps an exhausted one to admission_busy", async () => {
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    transaction.mockRejectedValueOnce({ code: "P2034" });
+    await expect(admitLiveViewer(db, renewalInput)).resolves.toMatchObject({ sessionId: "session-7" });
+
+    for (let attempt = 0; attempt < LIVE_ADMISSION_MAX_ATTEMPTS; attempt += 1) transaction.mockRejectedValueOnce({ code: "P2034" });
+    await expect(admitLiveViewer(db, renewalInput)).rejects.toMatchObject({ code: "admission_busy" });
+  });
 });
 
 describe("evergreen live admission", () => {

@@ -116,6 +116,9 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   "registration-retry-draft",
   // Live viewing and chat
   "live-admission",
+  "live-admission-renewal",
+  "live-admission-renewal-ip",
+  "live-admission-renewal-live",
   "live-sessions",
   "live-session-switch",
   "live-evergreen-session",
