@@ -172,3 +172,5 @@ Production：
 - `misconfigured`：確認 Vercel 上兩個 Upstash 變數沒被改動。
 - `memory_scope_full`：某個 scope 在某個執行個體的新 key 正被拒絕，通常代表有人在灌不同的 key；看同時段的存取紀錄。必要時重新部署或擴充執行個體，可以清空記憶體裡的桶。
 - 故障期間告知商家「重設密碼與收款帳戶變更暫時無法使用，請稍後再試」。
+
+演練與壓測（A12-02）：本機以「接受連線但不回應」的假 Upstash 跑壓測，確認觀眾、結帳、報名沒有收到限流 503；測試站的壓測流程、判讀方式與（需 owner 同意的）測試站故障演練步驟見 `docs/runbooks/staging-load-test.md`。
