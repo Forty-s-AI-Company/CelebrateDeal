@@ -58,7 +58,7 @@
 | 項目 | 內容 |
 |---|---|
 | Environment | `production`（workflow 寫小寫；GitHub 的 environment 名稱不分大小寫，與 OWNER-ACTIONS 的 `Production` 是同一個） |
-| Required reviewer | 已於 2026-10-27 設定為 a25814740（O-20(a)）；deployment branch policy 為 protected branches（目前只有 `master` 受保護） |
+| Required reviewer | 2026-12-12 查證（A13-06）：**目前沒有** required reviewer，只有 branch policy。組織是 Team 方案、repo 平常為 private，GitHub 不提供這項保護；設定正式 secret 前要先決定替代做法（見 work-queue C 段 N-1）；deployment branch policy 為 protected branches（目前只有 `master` 受保護） |
 | Secret | `PRODUCTION_DATABASE_URL`：Production 的 Supavisor session（5432）或 transaction（6543）pooler 連線字串，使用者 `postgres.<固定 ref>`；與 `production-migrate.yml` 共用同一個 secret |
 | Variable | `PRODUCTION_BACKUP_RECIPIENT_SHA256`：`ops/backup/keys/production-backup.agepub` 的 SHA-256（64 個小寫十六進位字元）。owner 自行計算，例如 `git show origin/master:ops/backup/keys/production-backup.agepub \| sha256sum`（Git Bash／Linux／macOS 的 `shasum -a 256` 亦可），並先確認這把公鑰對應自己離線保管的私鑰（`age-keygen -y <identity>` 的輸出應等於檔案中的 `age1…` 行）。未設定或不符時備份一律拒絕。換公鑰時要同時開 PR 與更新這個 variable |
 
