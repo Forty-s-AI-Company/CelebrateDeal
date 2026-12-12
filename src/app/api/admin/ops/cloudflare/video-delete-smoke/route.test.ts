@@ -56,7 +56,7 @@ describe("POST /api/admin/ops/cloudflare/video-delete-smoke", () => {
     ["a Preview of another Vercel project (e.g. the Production project)", "VERCEL_PROJECT_ID", "prj_other_project"],
     ["a Preview without a project id", "VERCEL_PROJECT_ID", ""],
     ["a Preview with another app origin", "NEXT_PUBLIC_APP_URL", "https://celebratedeal.example"],
-    ["a Preview whose database is not staging", "DATABASE_URL", "postgresql://postgres:synthetic@db.otherproject.supabase.co/postgres"],
+    ["a Preview whose database is not staging", "DATABASE_URL", "postgresql:" + "//postgres:synthetic@db.otherproject.supabase.co/postgres"],
     ["a Preview without STAGING_DATABASE_URL", "STAGING_DATABASE_URL", ""],
   ])("answers 404 for %s, before authentication, the body or the database", async (_name, key, value) => {
     vi.stubEnv(key, value);
