@@ -25,18 +25,29 @@
 //                   receipt without data.
 //   alias-drill     App rollback drill on the fixed staging alias: smoke the
 //                   deployment this run created, move the alias back to the
-//                   deployment it served before (the rollback), smoke that,
+//                   deployment it served before, or to the rollback-build
+//                   deployment of the older commit (the rollback), smoke that,
 //                   move the alias forward again and smoke once more. If the
 //                   drill fails after the alias moved back, it still tries to
 //                   move it forward before it exits.
+//   rollback-check  Only when the workflow input rollback_target_sha is set:
+//                   the target must be a 40-hex strict ancestor of the rehearsed
+//                   commit and of origin/master, and every migration between the
+//                   two is listed and checked against prisma/rollback-compatibility.json
+//                   (scripts/staging-rollback-compat.mjs). Git only, no secret.
+//   rollback-build  Builds a staging Preview of that older commit (the same
+//                   guarded path as the auto deploy, without touching the
+//                   alias) before the rehearsed commit is deployed.
 //   alias-restore   Idempotent safety net run by an `if: always()` step after
 //                   alias-drill, so a drill that was cancelled or timed out
 //                   (Node never reaches its `finally`) cannot leave the alias on
 //                   the older deployment. alias-drill writes a marker file under
 //                   RUNNER_TEMP right before it moves the alias back and removes
 //                   it once the alias is forward again. Only with that marker,
-//                   and only while the alias serves PREVIOUS_DEPLOYMENT_ID, does
-//                   alias-restore move it back to NEW_DEPLOYMENT_ID and prove it.
+//                   and only while the alias serves the rollback target
+//                   (ROLLBACK_DEPLOYMENT_ID with an older-commit target, else
+//                   PREVIOUS_DEPLOYMENT_ID), does alias-restore move it back to
+//                   NEW_DEPLOYMENT_ID and prove it.
 //                   With the marker and the alias on the new deployment it reads
 //                   once more after a pause (a move-back request may still land).
 //                   Anything else changes nothing and only prints a code: a
@@ -80,13 +91,16 @@ import {
   verifyShaOnProtectedMaster,
 } from "./secure-staging-runner.mjs";
 import {
+  StagingDeployError,
   VERCEL_API_ORIGIN,
   VERCEL_SCOPE,
   assertStagingDeployment,
   assignAlias,
+  buildStagingPreview,
   readAliasCommit,
   vercelReadWithRetry,
 } from "./staging-auto-deploy.mjs";
+import { MIGRATION_NAME, RollbackCheckError, checkRollbackTarget, makeGit } from "./staging-rollback-compat.mjs";
 
 /** 20261119150000_live_studio_draft_live_vendor_fk raises on anything older (ON DELETE SET NULL (col)). */
 export const MIN_SERVER_VERSION_NUM = 150000;
@@ -94,12 +108,14 @@ export const RECEIPT_DIRECTORY = "staging-release-rehearsal";
 export const BACKUP_RECEIPT_NAME = "backup-restore-receipt.json";
 export const ALIAS_RECEIPT_NAME = "alias-drill-receipt.json";
 export const RESTORE_RECEIPT_NAME = "alias-restore-receipt.json";
+export const ROLLBACK_CHECK_RECEIPT_NAME = "rollback-check-receipt.json";
 export const BACKUP_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-backup/v1";
 export const ALIAS_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-alias/v1";
 export const RESTORE_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-alias-restore/v1";
+export const ROLLBACK_CHECK_RECEIPT_SCHEMA = "celebratedeal-staging-release-rehearsal-rollback-check/v1";
 export const RESTORE_DATABASE = "celebratedeal_restore";
 export const CONTAINER_LABEL = "celebratedeal.release-rehearsal";
-const COMMANDS = new Set(["backup-restore", "alias-drill", "alias-restore"]);
+const COMMANDS = new Set(["backup-restore", "rollback-check", "rollback-build", "alias-drill", "alias-restore"]);
 const DUMP_NAME = "production-public.dump";
 const CIPHER_NAME = "rehearsal-public.dump.age";
 const DECRYPTED_NAME = "rehearsal-restore.dump";
@@ -522,10 +538,94 @@ function formatTimings(timings) {
 }
 
 /* ------------------------------------------------------------------ */
-/* alias-drill                                                          */
+/* rollback-check / rollback-build (older-commit rollback target)       */
 /* ------------------------------------------------------------------ */
 
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const failureText = (error) => (error instanceof RehearsalError || error instanceof RollbackCheckError || error instanceof StagingDeployError
+  ? [error.code, error.detail].filter(Boolean).join(" ")
+  : "REHEARSAL_UNEXPECTED_FAILURE");
+
+/** Space-separated migration names handed from rollback-check to alias-drill; each one checked again. */
+export function parseMigrationList(value) {
+  const names = String(value ?? "").split(" ").filter(Boolean);
+  if (names.some((name) => !MIGRATION_NAME.test(name)) || new Set(names).size !== names.length) fail("REHEARSAL_ROLLBACK_MIGRATIONS_INVALID");
+  return names;
+}
+
+/**
+ * rollback-check. Returns { code, lines, receipt, outputs }. With ROLLBACK_TARGET_SHA empty the
+ * rehearsal keeps its previous-deployment drill and this only records NOT_REQUESTED.
+ */
+export function runRollbackCheck(env = process.env, overrides = {}) {
+  const git = overrides.git ?? makeGit(overrides.cwd ?? process.cwd(), env);
+  const target = env.ROLLBACK_TARGET_SHA ?? "";
+  const lines = [];
+  const receipt = {
+    schemaVersion: ROLLBACK_CHECK_RECEIPT_SCHEMA,
+    result: "FAILED",
+    failure: null,
+    runId: RUN_ID.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID : null,
+    sourceSha: SAFE_SHA.test(env.SOURCE_SHA ?? "") ? env.SOURCE_SHA : null,
+    targetSha: null,
+    migrations: [],
+  };
+  const outputs = { target_sha: "", migrations: "", migration_count: "0" };
+  if (target === "") {
+    receipt.result = "NOT_REQUESTED";
+    lines.push("REHEARSAL_ROLLBACK_TARGET_NOT_REQUESTED");
+    return { code: 0, lines, receipt, outputs };
+  }
+  try {
+    const checked = checkRollbackTarget({ sourceSha: env.SOURCE_SHA ?? "", targetSha: target, git });
+    receipt.targetSha = checked.targetSha;
+    receipt.migrations = checked.migrations;
+    lines.push(`REHEARSAL_ROLLBACK_TARGET ${checked.targetSha}`, `REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN ${checked.migrations.length}`);
+    for (const item of checked.migrations) {
+      lines.push(`REHEARSAL_ROLLBACK_MIGRATION ${item.name} ${item.status}${item.findings.length ? ` ${item.findings.join(",")}` : ""}`);
+    }
+    if (checked.blocked) fail("REHEARSAL_ROLLBACK_SCHEMA_INCOMPATIBLE");
+    receipt.result = "PASS";
+    outputs.target_sha = checked.targetSha;
+    outputs.migrations = checked.migrations.map((item) => item.name).join(" ");
+    outputs.migration_count = String(checked.migrations.length);
+    lines.push("REHEARSAL_ROLLBACK_CHECK_PASS");
+  } catch (error) {
+    receipt.failure = failureText(error);
+    lines.push(receipt.failure);
+  }
+  return { code: receipt.result === "PASS" ? 0 : 1, lines, receipt, outputs };
+}
+
+/**
+ * rollback-build. Builds and lineage-checks a staging Preview of ROLLBACK_TARGET_SHA (never the
+ * alias). Returns { code, lines, outputs }.
+ */
+export async function runRollbackBuild(env = process.env, overrides = {}) {
+  const deps = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...overrides };
+  const lines = [];
+  const outputs = { rollback_deployment_id: "", rollback_deployment_host: "" };
+  try {
+    const target = env.ROLLBACK_TARGET_SHA ?? "";
+    if (!SAFE_SHA.test(env.SOURCE_SHA ?? "")) fail("REHEARSAL_SOURCE_SHA_INVALID");
+    if (!SAFE_SHA.test(target) || target === env.SOURCE_SHA) fail("REHEARSAL_ROLLBACK_TARGET_INVALID");
+    if (!env.VERCEL_STAGING_DEPLOY_TOKEN) fail("BLOCKED_DEPLOY_TOKEN_MISSING");
+    if (!env.GITHUB_TOKEN) fail("REHEARSAL_GITHUB_TOKEN_MISSING");
+    const built = await buildStagingPreview(target, { vercelToken: env.VERCEL_STAGING_DEPLOY_TOKEN, githubToken: env.GITHUB_TOKEN }, deps);
+    if (built.sha !== target || !DEPLOYMENT_ID.test(built.deploymentId) || !STAGING_PREVIEW_HOST.test(built.deploymentHost)) fail("REHEARSAL_ROLLBACK_BUILD_INVALID");
+    outputs.rollback_deployment_id = built.deploymentId;
+    outputs.rollback_deployment_host = built.deploymentHost;
+    lines.push(`REHEARSAL_ROLLBACK_TARGET_BUILT ${built.deploymentId} ${built.deploymentHost} ${target}`);
+    return { code: 0, lines, outputs };
+  } catch (error) {
+    lines.push(`REHEARSAL_ROLLBACK_BUILD_FAILED ${failureText(error)}`);
+    return { code: 1, lines, outputs };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* alias-drill                                                          */
+/* ------------------------------------------------------------------ */
 
 async function readDeployment(token, id, deps) {
   const response = await vercelReadWithRetry(`${VERCEL_API_ORIGIN}/v13/deployments/${id}?slug=${VERCEL_SCOPE}`, token, {
@@ -618,24 +718,39 @@ function readRollbackMarker(env) {
 }
 
 /**
+ * Which deployment the drill rolls back to, and which one alias-restore may move the alias away
+ * from. With ROLLBACK_TARGET_SHA set (older-commit rehearsal) it is the rollback-build deployment
+ * of that commit; otherwise the deployment the alias served before this run's deploy.
+ */
+export function rollbackPlan(env) {
+  const targetSha = env.ROLLBACK_TARGET_SHA ?? "";
+  if (targetSha === "") return { mode: "PREVIOUS_DEPLOYMENT", targetSha: null, deploymentId: env.PREVIOUS_DEPLOYMENT_ID ?? "", host: null };
+  return { mode: "OLDER_COMMIT", targetSha, deploymentId: env.ROLLBACK_DEPLOYMENT_ID ?? "", host: env.ROLLBACK_DEPLOYMENT_HOST ?? "" };
+}
+
+/**
  * alias-drill. Returns { code, lines, receipt }. The alias moves back only to
- * the deployment it served before this run's deploy (READY staging Preview on
- * protected master), and only while it still serves this run's deployment.
+ * the rollback target (rollbackPlan: a READY staging Preview on protected
+ * master), and only while it still serves this run's deployment.
  */
 export async function runAliasDrill(env = process.env, overrides = {}) {
   const deps = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...overrides };
   const startedAt = deps.now();
   const timings = {};
   const lines = [];
+  const plan = rollbackPlan(env);
   const receipt = {
     schemaVersion: ALIAS_RECEIPT_SCHEMA,
     result: "FAILED",
     failure: null,
     runId: RUN_ID.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID : null,
     alias: STAGING_ALIAS_HOST,
+    rollbackMode: plan.mode,
     current: null,
     previous: null,
+    rollbackTarget: null,
     previousSameCommit: null,
+    migrationsBetween: null,
     finalAlias: "UNCHANGED",
     durationsSeconds: timings,
   };
@@ -651,27 +766,49 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
     if (!SAFE_SHA.test(sha)) fail("REHEARSAL_SOURCE_SHA_INVALID");
     // Empty when the deploy job skipped (master advanced or the alias was already newer).
     if (!DEPLOYMENT_ID.test(newId) || !STAGING_PREVIEW_HOST.test(newHost) || !DEPLOYMENT_ID.test(previousId)) fail("REHEARSAL_DEPLOY_NOT_ALIASED");
-    if (previousId === newId) fail("REHEARSAL_NO_PREVIOUS_DEPLOYMENT");
+    if (plan.mode === "OLDER_COMMIT") {
+      if (!SAFE_SHA.test(plan.targetSha) || plan.targetSha === sha) fail("REHEARSAL_ROLLBACK_TARGET_INVALID");
+      receipt.migrationsBetween = parseMigrationList(env.ROLLBACK_MIGRATIONS);
+      if (!DEPLOYMENT_ID.test(plan.deploymentId) || !STAGING_PREVIEW_HOST.test(plan.host) || plan.deploymentId === newId) fail("REHEARSAL_ROLLBACK_TARGET_NOT_BUILT");
+    } else if (previousId === newId) {
+      fail("REHEARSAL_NO_PREVIOUS_DEPLOYMENT");
+    }
     if (!vercelToken) fail("BLOCKED_DEPLOY_TOKEN_MISSING");
     if (!githubToken) fail("REHEARSAL_GITHUB_TOKEN_MISSING");
 
     current = await readyStagingDeployment(vercelToken, newId, sha, deps);
     if (current.host !== newHost) fail("REHEARSAL_DEPLOYMENT_NOT_STAGING");
-    const previous = await readyStagingDeployment(vercelToken, previousId, null, deps);
-    try {
-      await verifyShaOnProtectedMaster(previous.sha, githubToken, deps.fetchImpl);
-    } catch (error) {
-      fail("REHEARSAL_PREVIOUS_NOT_ON_PROTECTED_MASTER", fixedCode(error));
-    }
     receipt.current = { deploymentId: current.id, host: current.host, sha: current.sha };
-    receipt.previous = { deploymentId: previous.id, host: previous.host, sha: previous.sha };
+    let previous;
+    if (plan.mode === "OLDER_COMMIT") {
+      // Built by rollback-build from staging-deploy/<target8>: the commit must be exactly the target.
+      previous = await readyStagingDeployment(vercelToken, plan.deploymentId, plan.targetSha, deps);
+      if (previous.host !== plan.host) fail("REHEARSAL_DEPLOYMENT_NOT_STAGING");
+      try {
+        await verifyShaOnProtectedMaster(previous.sha, githubToken, deps.fetchImpl);
+      } catch (error) {
+        fail("REHEARSAL_ROLLBACK_TARGET_NOT_ON_PROTECTED_MASTER", fixedCode(error));
+      }
+      receipt.previous = { deploymentId: previousId };
+    } else {
+      previous = await readyStagingDeployment(vercelToken, previousId, null, deps);
+      try {
+        await verifyShaOnProtectedMaster(previous.sha, githubToken, deps.fetchImpl);
+      } catch (error) {
+        fail("REHEARSAL_PREVIOUS_NOT_ON_PROTECTED_MASTER", fixedCode(error));
+      }
+      receipt.previous = { deploymentId: previous.id, host: previous.host, sha: previous.sha };
+    }
+    receipt.rollbackTarget = { deploymentId: previous.id, host: previous.host, sha: previous.sha };
     // Same commit: the drill proves the alias switch and its timing, not old code on the new schema.
     receipt.previousSameCommit = previous.sha === current.sha;
     lines.push(
+      `REHEARSAL_ROLLBACK_MODE ${plan.mode}`,
       `REHEARSAL_ALIAS_CURRENT ${current.id} ${current.sha}`,
       `REHEARSAL_ALIAS_ROLLBACK_TARGET ${previous.id} ${previous.sha}`,
       `REHEARSAL_ROLLBACK_SAME_COMMIT ${receipt.previousSameCommit}`,
     );
+    if (receipt.migrationsBetween) lines.push(`REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN ${receipt.migrationsBetween.length}`);
 
     let aliasNow;
     try { aliasNow = await readAliasCommit(vercelToken, deps); } catch (error) { fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
@@ -726,23 +863,26 @@ export async function runAliasDrill(env = process.env, overrides = {}) {
 
 /**
  * alias-restore. Returns { code, lines, receipt }. Safe to run any number of
- * times: it moves the alias only from PREVIOUS_DEPLOYMENT_ID to this run's
- * deployment (a READY staging Preview of SOURCE_SHA), and only when the
- * drill's rollback marker names that previous deployment. It leaves the alias
- * alone when it already serves the new deployment, serves anything else, or
- * serves the previous deployment without the marker.
+ * times: it moves the alias only from the rollback target (rollbackPlan:
+ * ROLLBACK_DEPLOYMENT_ID for an older-commit rehearsal, else
+ * PREVIOUS_DEPLOYMENT_ID) to this run's deployment (a READY staging Preview of
+ * SOURCE_SHA), and only when the drill's rollback marker names that target. It
+ * leaves the alias alone when it already serves the new deployment, serves
+ * anything else, or serves the rollback target without the marker.
  */
 export async function runAliasRestore(env = process.env, overrides = {}) {
   const deps = { fetchImpl: fetch, sleep: realSleep, now: Date.now, ...overrides };
   const startedAt = deps.now();
   const timings = {};
   const lines = [];
+  const plan = rollbackPlan(env);
   const receipt = {
     schemaVersion: RESTORE_RECEIPT_SCHEMA,
     result: "FAILED",
     failure: null,
     runId: RUN_ID.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID : null,
     alias: STAGING_ALIAS_HOST,
+    rollbackMode: plan.mode,
     drillMarker: null,
     aliasBefore: null,
     finalAlias: "UNKNOWN",
@@ -751,11 +891,13 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
   const sha = env.SOURCE_SHA ?? "";
   const newId = env.NEW_DEPLOYMENT_ID ?? "";
   const newHost = env.NEW_DEPLOYMENT_HOST ?? "";
-  const previousId = env.PREVIOUS_DEPLOYMENT_ID ?? "";
+  // The deployment the drill moves the alias back to (the previous one, or the older commit's build).
+  const rollbackId = plan.deploymentId;
   const vercelToken = env.VERCEL_STAGING_DEPLOY_TOKEN ?? "";
   try {
-    if (!DEPLOYMENT_ID.test(newId) || !STAGING_PREVIEW_HOST.test(newHost) || !DEPLOYMENT_ID.test(previousId) || previousId === newId) {
-      // The deploy job did not move the alias, so the drill never moved it either.
+    if (!DEPLOYMENT_ID.test(newId) || !STAGING_PREVIEW_HOST.test(newHost) || !DEPLOYMENT_ID.test(rollbackId) || rollbackId === newId) {
+      // The deploy job did not move the alias (or the older commit was never built), so the drill
+      // refused before moving anything.
       receipt.result = "NOT_NEEDED";
       receipt.finalAlias = "UNCHANGED";
       lines.push("REHEARSAL_ALIAS_RESTORE_NOT_NEEDED");
@@ -766,7 +908,7 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
         try { return await readAliasCommit(vercelToken, deps); } catch (error) { return fail("REHEARSAL_ALIAS_READ_FAILED", fixedCode(error)); }
       };
       // Only a marker naming this run's rollback target means the drill itself moved (or was moving) the alias back.
-      const marked = readRollbackMarker(env) === previousId;
+      const marked = readRollbackMarker(env) === rollbackId;
       receipt.drillMarker = marked;
       let aliasNow = await readAlias();
       if (marked && aliasNow.deploymentId === newId) {
@@ -781,16 +923,16 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
         receipt.result = "ALREADY_ON_NEW";
         receipt.finalAlias = "NEW_DEPLOYMENT";
         lines.push(`REHEARSAL_ALIAS_ALREADY_ON_NEW ${newId}`);
-      } else if (aliasNow.deploymentId !== previousId) {
+      } else if (aliasNow.deploymentId !== rollbackId) {
         // Not a state this drill creates: leave it for a person to look at.
         receipt.result = "OTHER_DEPLOYMENT";
         receipt.finalAlias = "OTHER_DEPLOYMENT";
         lines.push(`REHEARSAL_ALIAS_ON_OTHER_DEPLOYMENT ${aliasNow.deploymentId}`);
       } else if (!marked) {
-        // On the previous deployment, but not by this drill (e.g. a person rolled back by hand): keep it.
+        // On the rollback target, but not by this drill (e.g. a person rolled back by hand): keep it.
         receipt.result = "PREVIOUS_NOT_BY_DRILL";
         receipt.finalAlias = "PREVIOUS_DEPLOYMENT";
-        lines.push(`REHEARSAL_ALIAS_ON_PREVIOUS_NOT_BY_DRILL ${previousId}`);
+        lines.push(`REHEARSAL_ALIAS_ON_PREVIOUS_NOT_BY_DRILL ${rollbackId}`);
       } else {
         const current = await readyStagingDeployment(vercelToken, newId, sha, deps);
         if (current.host !== newHost) fail("REHEARSAL_DEPLOYMENT_NOT_STAGING");
@@ -818,14 +960,15 @@ export async function runAliasRestore(env = process.env, overrides = {}) {
 /* ------------------------------------------------------------------ */
 
 const BACKUP_SUMMARY_TITLE = "## 上線演練：備份 → 還原到一次性資料庫";
-const ALIAS_SUMMARY_TITLE = "## 上線演練：程式回滾（固定網址切回上一個部署再切回）";
+const ALIAS_SUMMARY_TITLE = "## 上線演練：程式回滾（固定網址切回回滾目標再切回）";
+const ROLLBACK_CHECK_SUMMARY_TITLE = "## 上線演練：回滾目標檢查（舊程式配新 schema）";
 const RESTORE_SUMMARY_TITLE = "## 上線演練：結束前確認固定網址回到新部署";
 const FINAL_ALIAS_TEXT = {
   UNCHANGED: "沒有被移動過",
   NEW_DEPLOYMENT: "新部署",
   OTHER_DEPLOYMENT: "其他部署（不是這次演練造成的，請人工確認）",
-  PREVIOUS_DEPLOYMENT: "上一個部署（不是這次演練切的，沒有變更，請人工確認）",
-  UNKNOWN: "**無法確認，可能停在上一個部署**：見 runbook 4.5",
+  PREVIOUS_DEPLOYMENT: "回滾目標（不是這次演練切的，沒有變更，請人工確認）",
+  UNKNOWN: "**無法確認，可能停在回滾目標（上一個部署或指定的較舊 commit）**：見 runbook 4.5",
 };
 
 function sameCommitText(receipt) {
@@ -849,14 +992,33 @@ export function backupSummary(receipt) {
   ].join("\n");
 }
 
+const MODE_TEXT = {
+  PREVIOUS_DEPLOYMENT: "上一個部署（演練開始前固定網址指向的部署）",
+  OLDER_COMMIT: "指定的較舊 master commit（`rollback_target_sha`，這次演練另外建置）",
+};
+
+const MIGRATION_STATUS_TEXT = {
+  ADDITIVE: "只新增，舊程式不受影響",
+  REVIEWED_COMPATIBLE: "已審查：舊程式可用",
+  BLOCKED_INCOMPATIBLE: "已登記為舊程式不相容",
+  BLOCKED_REQUIRES: "回滾目標太舊，缺少它需要的 migration",
+  BLOCKED_UNREVIEWED: "有可能讓舊程式壞掉的語句，尚未審查登記",
+};
+
 export function aliasSummary(receipt) {
   const t = receipt.durationsSeconds ?? {};
+  const target = receipt.rollbackTarget ?? receipt.previous;
+  const between = Array.isArray(receipt.migrationsBetween)
+    ? [`- 兩個 commit 之間的 migration：${receipt.migrationsBetween.length} 條${receipt.migrationsBetween.length ? `（${receipt.migrationsBetween.map((name) => `\`${name}\``).join("、")}）` : "：沒有，這次只驗到舊程式本身，沒有驗到新 schema"}`]
+    : [];
   return [
     ALIAS_SUMMARY_TITLE,
     "",
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
+    `- 回滾方式：${MODE_TEXT[receipt.rollbackMode] ?? "—"}`,
     `- 新部署：\`${receipt.current?.deploymentId ?? "—"}\`（commit \`${receipt.current?.sha ?? "—"}\`）`,
-    `- 回滾目標（上一個部署）：\`${receipt.previous?.deploymentId ?? "—"}\`（commit \`${receipt.previous?.sha ?? "—"}\`）`,
+    `- 回滾目標：\`${target?.deploymentId ?? "—"}\`（commit \`${target?.sha ?? "—"}\`）`,
+    ...between,
     `- 回滾目標與新部署是同一個 commit：${sameCommitText(receipt)}`,
     `- 結束時固定網址指向：${FINAL_ALIAS_TEXT[receipt.finalAlias] ?? receipt.finalAlias}`,
     `- 耗時（秒）：新部署 smoke ${t.smokeNew ?? "—"}、回滾＋smoke ${t.rollback ?? "—"}、切回＋smoke ${t.rollForward ?? "—"}、合計 ${t.total ?? "—"}`,
@@ -868,9 +1030,9 @@ export function restoreSummary(receipt) {
   const text = {
     NOT_NEEDED: "不需要：部署那一步沒有切換固定網址",
     ALREADY_ON_NEW: "固定網址已在新部署，沒有變更",
-    RESTORED_TO_NEW: "固定網址原本停在上一個部署，已切回新部署並確認",
+    RESTORED_TO_NEW: "固定網址原本停在回滾目標，已切回新部署並確認",
     OTHER_DEPLOYMENT: "固定網址指向其他部署，沒有變更，請人工確認",
-    PREVIOUS_NOT_BY_DRILL: "固定網址在上一個部署，但不是這次演練切的（沒有演練標記），沒有變更，請人工確認",
+    PREVIOUS_NOT_BY_DRILL: "固定網址在回滾目標，但不是這次演練切的（沒有演練標記），沒有變更，請人工確認",
     FAILED: "失敗",
   }[receipt.result] ?? receipt.result;
   return [
@@ -883,6 +1045,28 @@ export function restoreSummary(receipt) {
   ].join("\n");
 }
 
+export function rollbackCheckSummary(receipt) {
+  if (receipt.result === "NOT_REQUESTED") {
+    return [ROLLBACK_CHECK_SUMMARY_TITLE, "", "- 沒有填 `rollback_target_sha`：回滾演練照舊切回上一個部署。", ""].join("\n");
+  }
+  const rows = (receipt.migrations ?? []).map((item) => {
+    const findings = item.findings?.length ? `；語句：${item.findings.join("、")}` : "";
+    const requires = item.requiresTargetMigration ? `；需要回滾目標已有 \`${item.requiresTargetMigration}\`` : "";
+    const reason = item.reason ? `；登記說明：${item.reason}` : "";
+    return `  - \`${item.name}\`：${MIGRATION_STATUS_TEXT[item.status] ?? item.status}${findings}${requires}${reason}`;
+  });
+  return [
+    ROLLBACK_CHECK_SUMMARY_TITLE,
+    "",
+    `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
+    `- 這次部署的 commit：\`${receipt.sourceSha ?? "—"}\``,
+    `- 回滾目標 commit：\`${receipt.targetSha ?? "—"}\``,
+    `- 兩者之間新增的 migration：${receipt.migrations?.length ?? 0} 條${rows.length ? "" : "（沒有：回滾只會驗到舊程式本身，沒有驗到新 schema）"}`,
+    ...rows,
+    "",
+  ].join("\n");
+}
+
 function writeReceipt(env, name, receipt) {
   const directory = path.join(env.RUNNER_TEMP ?? os.tmpdir(), RECEIPT_DIRECTORY);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -891,6 +1075,16 @@ function writeReceipt(env, name, receipt) {
 
 function appendSummary(env, text) {
   if (typeof env.GITHUB_STEP_SUMMARY === "string" && env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, text);
+}
+
+/** Step outputs; every value is a checked sha, deployment id/host, count or migration-name list. */
+function appendOutputs(env, outputs) {
+  if (typeof env.GITHUB_OUTPUT !== "string" || !env.GITHUB_OUTPUT) return;
+  const text = Object.entries(outputs).map(([key, value]) => {
+    if (/[\r\n]/u.test(String(value))) throw new RehearsalError("REHEARSAL_OUTPUT_INVALID");
+    return `${key}=${value}`;
+  }).join("\n");
+  fs.appendFileSync(env.GITHUB_OUTPUT, `${text}\n`);
 }
 
 async function main() {
@@ -911,6 +1105,30 @@ async function main() {
     for (const line of result.lines) console.log(line);
     writeReceipt(env, BACKUP_RECEIPT_NAME, result.receipt);
     appendSummary(env, backupSummary(result.receipt));
+    process.exitCode = result.code;
+    return;
+  }
+  if (args[0] === "rollback-check") {
+    const result = runRollbackCheck(env);
+    for (const line of result.lines) console.log(line);
+    writeReceipt(env, ROLLBACK_CHECK_RECEIPT_NAME, result.receipt);
+    appendSummary(env, rollbackCheckSummary(result.receipt));
+    if (result.code === 0) appendOutputs(env, result.outputs);
+    process.exitCode = result.code;
+    return;
+  }
+  if (args[0] === "rollback-build") {
+    const result = await runRollbackBuild(env);
+    for (const line of result.lines) console.log(line);
+    appendSummary(env, [
+      "## 上線演練：建置較舊 commit 作為回滾目標",
+      "",
+      result.code === 0
+        ? `- 已建置（固定網址沒有切換）：\`${result.outputs.rollback_deployment_id}\` https://${result.outputs.rollback_deployment_host}（commit \`${env.ROLLBACK_TARGET_SHA}\`）`
+        : `- 失敗：\`${result.lines.at(-1)}\`（固定網址沒有被動過，這次的新版本也不會部署）`,
+      "",
+    ].join("\n"));
+    if (result.code === 0) appendOutputs(env, result.outputs);
     process.exitCode = result.code;
     return;
   }

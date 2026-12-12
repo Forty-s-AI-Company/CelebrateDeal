@@ -1,0 +1,34 @@
+{
+  "$comment": "Can code from before a migration keep running after it (a program rollback without a database rollback)? Read by scripts/staging-rollback-compat.mjs before the staging release rehearsal rolls staging back to an older commit. Register every migration that older code cannot live with (incompatible, or requires-target-migration naming the migration whose code first copes with it), and review-and-register as compatible any migration with DROP/RENAME/type change/SET NOT NULL/NOT NULL without DEFAULT that older code still survives. Unregistered migrations with those statements block the rollback drill. See docs/codex-goal/PRISMA_INVARIANTS.md (2026-12-12 rollback registry) and docs/runbooks/release-rehearsal.md.",
+  "schemaVersion": "celebratedeal-rollback-compatibility/v1",
+  "migrations": {
+    "20261103090000_ledger_aggregate_amounts_bigint": {
+      "verdict": "compatible",
+      "reason": "INTEGER to BIGINT only widens; PR #540 review measured both directions (old client reads int8 as number). Only difference: old code's second partial refund with TradeNo only hits the unique index and ends completion_pending_reconciliation (fail closed)."
+    },
+    "20261117090000_course_lesson_chapter_repair": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "Adds the CourseLesson chapterId NOT NULL CHECK. Code before F-5 (#597) creates lessons without chapterId and is rejected."
+    },
+    "20261117090100_course_lesson_chapter_not_null_validate": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "Validates the chapterId NOT NULL CHECK. Code before F-5 (#597) creates lessons without chapterId and is rejected."
+    },
+    "20261117090200_course_lesson_chapter_not_null": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "CourseLesson.chapterId SET NOT NULL. Code before F-5 (#597) creates lessons without chapterId and is rejected; F-5 and later always write it."
+    },
+    "20261117170100_delayed_step_run_commerce_order_validate": {
+      "verdict": "compatible",
+      "reason": "RENAME CONSTRAINT only renames a CHECK no application code names; the replaced CHECK still accepts every run older code writes (PRISMA_INVARIANTS 2026-11-17)."
+    },
+    "20261212100000_user_email_change_request_verified_by_required": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261210101000_user_email_change_request_verified_by",
+      "reason": "CHECK verifiedBy IS NOT NULL for new rows. Code before A9-02 (#814) creates email change requests without verifiedBy and is rejected."
+    }
+  }
+}

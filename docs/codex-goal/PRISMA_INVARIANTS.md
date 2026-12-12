@@ -1400,3 +1400,14 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 測試同步：既有 DB 測試裡直接建立「沒有 `verifiedBy` 的舊列」的地方改成 `createdAt = 2020-01-01`（`src/lib/account-email-change-legacy-void.db.test.ts` 的 `LEGACY_CREATED_AT`，明顯早於任何環境的 cutoff；review NIT-3），直接建立新列的測試補 `verifiedBy`（`src/lib/account-email-change.db.test.ts`）。
 - 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a11-02`，`celebratedeal_test`）從空庫 forward-apply 全部 migration。`src/lib/account-email-change-legacy-void.db.test.ts`〈A11-02〉：constraint 已驗證、cutoff 是 migration 執行時間、migration 不含 `public.`；新列缺 `verifiedBy`（model create、raw INSERT、事後改成 NULL）都被擋、帶值則可建立；cutoff 之前的舊列可被新請求取代（`revokedAt`）與手動設 `revertRevokedAt`；**migration 重放**：先拿掉 CHECK、塞一筆 1 分鐘前沒有 `verifiedBy` 的開放列，再執行 migration 原文的 `DO` 區塊與 `VALIDATE`，確認不失敗、舊列仍可作廢、之後的新列缺值被擋（整段 rollback）。既有 email change 相關 DB 測試全數通過。
 - 目前 schema 有 178 個 `model`（以 `^model ` 計）、194 個 `prisma/migrations/*/migration.sql`（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-12 舊程式相容登記（A13-01，`prisma/rollback-compatibility.json`）
+
+- 沒有新增 model 或 migration；既有 SQL／checksum 不變。新增機器可讀的登記檔 `prisma/rollback-compatibility.json`（schema `celebratedeal-rollback-compatibility/v1`），回答「這條 migration 套用後，比它舊的程式還能不能跑」（只回滾程式、不回滾資料庫）。讀取者：`scripts/staging-rollback-compat.mjs`，由 `staging-release-rehearsal.yml` 的 `rollback-check` job 在把測試站回滾到較舊 commit（輸入 `rollback_target_sha`）之前執行，見 `docs/runbooks/release-rehearsal.md` 3.1／4.1a。
+- 每筆以 migration 目錄名為 key，`verdict` 三選一，`reason` 必填（≤ 500 字）：
+  - `incompatible`：任何比它舊的程式都不能在它之後跑，回滾演練跨過它一律失敗。
+  - `requires-target-migration`＋`requiresTargetMigration`：只有已經包含那條（較早的）migration 的程式才能跑；回滾目標沒有那條就失敗。
+  - `compatible`：有 `DROP TABLE`／`DROP COLUMN`／`DROP TYPE`／`DROP SCHEMA`／`TRUNCATE`／`RENAME`／改欄位型別／`SET NOT NULL`／沒有 `DEFAULT` 的 `ADD COLUMN … NOT NULL` 等語句，但審查後確認舊程式不受影響。
+- 沒有登記、卻有上述語句的 migration，回滾演練一律以 `BLOCKED_UNREVIEWED` 失敗（fail closed）；只新增表、欄位、索引的 migration 不需要登記。語句比對只是輔助：新 CHECK、唯一索引或觸發器也可能擋下舊程式的寫入（例如 `20261212100000`），這類要靠作者自己登記。
+- **新增 migration 時的規則**：在同一個 PR 裡判斷舊程式能否在它之後跑，需要時登記。登記檔從「要部署的 commit」讀，所以必須和 migration 一起合併；不能為了登記去改已合併的 migration SQL（checksum 會變）。「部署順序／回滾」段落寫「不能回滾到 X 之前」的，對應登記 `requires-target-migration`。
+- 目前登記（2026-12-12）：`20261103090000_ledger_aggregate_amounts_bigint`（compatible，int4→int8 兩向相容）、`20261117090000`／`090100`／`090200` 三條 `CourseLesson.chapterId` NOT NULL（requires `20261113120100_course_lesson_chapter_link`，F-5 #597 之前的程式新增單元會被擋）、`20261117170100_delayed_step_run_commerce_order_validate`（compatible，只改 CHECK 名稱）、`20261212100000_user_email_change_request_verified_by_required`（requires `20261210101000_user_email_change_request_verified_by`，A9-02 #814 之前的程式會被擋）。`scripts/staging-rollback-compat.test.mjs` 檢查登記格式、每筆都指向存在的 migration，以及 2026-11-01～`20261212100000` 之間被語句比對標出的 migration 全部已登記。

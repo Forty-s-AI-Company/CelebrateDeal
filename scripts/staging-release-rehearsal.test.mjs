@@ -22,11 +22,16 @@ import {
   prepareTargetSql,
   restoreArgs,
   restoreContainerArgs,
+  parseMigrationList,
   restoreSummary,
+  rollbackCheckSummary,
   rollbackMarkerPath,
+  rollbackPlan,
   runAliasDrill,
   runAliasRestore,
   runBackupRestore,
+  runRollbackBuild,
+  runRollbackCheck,
   tableCountDifferences,
   withVerificationQueries,
 } from "./staging-release-rehearsal.mjs";
@@ -273,6 +278,8 @@ function deploymentBody(deployment, overrides = {}) {
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 const OTHER = { id: "dpl_Other789", host: "celebrate-deal-staging-other-a25814740s-projects.vercel.app", sha: "3".repeat(40) };
+/** rollback-build's deployment of the older master commit (rollback_target_sha). */
+const ROLLBACK = { id: "dpl_Rollback321", host: "celebrate-deal-staging-rollback-a25814740s-projects.vercel.app", sha: "4".repeat(40) };
 
 /**
  * rejectAssign: deployment ids whose alias POST answers 500 (alias unchanged).
@@ -280,9 +287,9 @@ const OTHER = { id: "dpl_Other789", host: "celebrate-deal-staging-other-a2581474
  */
 function fakeAliasWorld({
   previousOverrides = {}, aliasStart = NEW.id, unhealthy = new Set(), rejectAssign = new Set(), ignoreAssign = new Set(), previousSameCommit = false,
-  flipAfterAliasReads = null,
+  flipAfterAliasReads = null, notOnMaster = new Set(),
 } = {}) {
-  const byId = { [NEW.id]: NEW, [OLD.id]: previousSameCommit ? { ...OLD, sha: NEW.sha } : OLD, [OTHER.id]: OTHER };
+  const byId = { [NEW.id]: NEW, [OLD.id]: previousSameCommit ? { ...OLD, sha: NEW.sha } : OLD, [OTHER.id]: OTHER, [ROLLBACK.id]: ROLLBACK };
   const state = { alias: aliasStart, assigned: [], fetches: 0, aliasReads: 0 };
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
@@ -290,7 +297,7 @@ function fakeAliasWorld({
     if (url.startsWith("https://api.vercel.com/v13/deployments/")) {
       const id = url.split("/v13/deployments/")[1].split("?")[0];
       if (!byId[id]) return json({}, 404);
-      return json(deploymentBody(byId[id], id === OLD.id ? previousOverrides : {}));
+      return json(deploymentBody(byId[id], id === OLD.id || id === ROLLBACK.id ? previousOverrides : {}));
     }
     if (url.startsWith(`https://api.vercel.com/v4/aliases/${STAGING_ALIAS_HOST}`)) {
       const body = { alias: STAGING_ALIAS_HOST, projectId: VERCEL_STAGING_PROJECT_ID, deploymentId: state.alias };
@@ -308,6 +315,7 @@ function fakeAliasWorld({
     }
     if (url.startsWith("https://api.github.com/repos/Forty-s-AI-Company/CelebrateDeal/compare/")) {
       const sha = url.split("/compare/")[1].split("...")[0];
+      if (notOnMaster.has(sha)) return json({ status: "diverged", merge_base_commit: { sha: "9".repeat(40) } });
       return json({ status: "ahead", merge_base_commit: { sha } });
     }
     if (url === `https://${STAGING_ALIAS_HOST}/api/health`) {
@@ -397,7 +405,7 @@ test("alias-drill reports UNKNOWN when moving forward fails and its own restore 
   assert.equal(state.alias, OLD.id, "the fake alias really is left on the previous deployment");
   assert.equal(result.receipt.finalAlias, "UNKNOWN");
   assert.equal(result.receipt.result, "FAILED");
-  assert.match(aliasSummary(result.receipt), /無法確認，可能停在上一個部署/u);
+  assert.match(aliasSummary(result.receipt), /無法確認，可能停在回滾目標/u);
 });
 
 /* ---------------------------------------------------------------- */
@@ -533,4 +541,166 @@ test("alias-drill moves the alias forward again when the rolled-back deployment 
   assert.deepEqual(state.assigned, [OLD.id, NEW.id]);
   assert.equal(state.alias, NEW.id);
   assert.equal(result.receipt.finalAlias, "NEW_DEPLOYMENT");
+});
+
+/* ---------------------------------------------------------------- */
+/* Older-commit rollback target (workflow input rollback_target_sha) */
+/* ---------------------------------------------------------------- */
+
+const MIGRATIONS_BETWEEN = "20261211103000_policy_consent_copy_email 20261212100000_user_email_change_request_verified_by_required";
+const olderEnvironment = (overrides = {}) => aliasEnvironment({
+  ROLLBACK_TARGET_SHA: ROLLBACK.sha, ROLLBACK_DEPLOYMENT_ID: ROLLBACK.id, ROLLBACK_DEPLOYMENT_HOST: ROLLBACK.host, ROLLBACK_MIGRATIONS: MIGRATIONS_BETWEEN, ...overrides,
+});
+
+test("the rollback target is the previous deployment by default and the older commit's build when one was asked for", () => {
+  assert.deepEqual(rollbackPlan(aliasEnvironment()), { mode: "PREVIOUS_DEPLOYMENT", targetSha: null, deploymentId: OLD.id, host: null });
+  assert.deepEqual(rollbackPlan(olderEnvironment()), { mode: "OLDER_COMMIT", targetSha: ROLLBACK.sha, deploymentId: ROLLBACK.id, host: ROLLBACK.host });
+  assert.deepEqual(parseMigrationList(MIGRATIONS_BETWEEN), MIGRATIONS_BETWEEN.split(" "));
+  assert.deepEqual(parseMigrationList(""), []);
+  for (const bad of ["../x", "20261211103000_a 20261211103000_a", "20261211103000_a\n20261212000000_b", "drop table"]) {
+    assert.throws(() => parseMigrationList(bad), /REHEARSAL_ROLLBACK_MIGRATIONS_INVALID/u, bad);
+  }
+});
+
+test("alias-drill rolls back to the older commit's deployment, smokes old code on the new schema and ends on the new deployment", async () => {
+  const { state, deps } = fakeAliasWorld();
+  const env = olderEnvironment();
+  const result = await runAliasDrill(env, deps);
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.deepEqual(state.assigned, [ROLLBACK.id, NEW.id], "the previous deployment is never used in this mode");
+  assert.equal(state.alias, NEW.id);
+  assert.equal(fs.existsSync(rollbackMarkerPath(env)), false);
+  assert.equal(result.receipt.rollbackMode, "OLDER_COMMIT");
+  assert.deepEqual(result.receipt.rollbackTarget, { deploymentId: ROLLBACK.id, host: ROLLBACK.host, sha: ROLLBACK.sha });
+  assert.deepEqual(result.receipt.previous, { deploymentId: OLD.id });
+  assert.equal(result.receipt.previousSameCommit, false);
+  assert.deepEqual(result.receipt.migrationsBetween, MIGRATIONS_BETWEEN.split(" "));
+  for (const line of ["REHEARSAL_ROLLBACK_MODE OLDER_COMMIT", `REHEARSAL_ALIAS_ROLLBACK_TARGET ${ROLLBACK.id} ${ROLLBACK.sha}`, "REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN 2", "REHEARSAL_ROLLBACK_PASS", "REHEARSAL_ALIAS_DRILL_PASS"]) {
+    assert.ok(result.lines.includes(line), line);
+  }
+  const summary = aliasSummary(result.receipt);
+  assert.match(summary, /指定的較舊 master commit/u);
+  assert.match(summary, /兩個 commit 之間的 migration：2 條/u);
+  assert.match(summary, /20261212100000_user_email_change_request_verified_by_required/u);
+});
+
+test("alias-drill in older-commit mode refuses before moving anything when the target build is missing or does not match", async () => {
+  const cases = [
+    [olderEnvironment({ ROLLBACK_DEPLOYMENT_ID: "" }), {}, "REHEARSAL_ROLLBACK_TARGET_NOT_BUILT"],
+    [olderEnvironment({ ROLLBACK_DEPLOYMENT_HOST: "celebrate-deal-rollback.vercel.app" }), {}, "REHEARSAL_ROLLBACK_TARGET_NOT_BUILT"],
+    [olderEnvironment({ ROLLBACK_DEPLOYMENT_ID: NEW.id }), {}, "REHEARSAL_ROLLBACK_TARGET_NOT_BUILT"],
+    [olderEnvironment({ ROLLBACK_TARGET_SHA: "master" }), {}, "REHEARSAL_ROLLBACK_TARGET_INVALID"],
+    [olderEnvironment({ ROLLBACK_TARGET_SHA: NEW.sha }), {}, "REHEARSAL_ROLLBACK_TARGET_INVALID"],
+    [olderEnvironment({ ROLLBACK_MIGRATIONS: "x;y" }), {}, "REHEARSAL_ROLLBACK_MIGRATIONS_INVALID"],
+    // The deployment id handed over must really be a build of the target commit, from its staging-deploy branch.
+    [olderEnvironment({ ROLLBACK_TARGET_SHA: OTHER.sha }), {}, "REHEARSAL_DEPLOYMENT_NOT_STAGING STAGING_DEPLOY_SOURCE_MISMATCH"],
+    [olderEnvironment({ ROLLBACK_DEPLOYMENT_HOST: OTHER.host }), {}, "REHEARSAL_DEPLOYMENT_NOT_STAGING"],
+    [olderEnvironment(), { previousOverrides: { target: "production" } }, "REHEARSAL_DEPLOYMENT_NOT_STAGING STAGING_DEPLOY_GUARD_PRODUCTION_TARGET"],
+    [olderEnvironment(), { notOnMaster: new Set([ROLLBACK.sha]) }, "REHEARSAL_ROLLBACK_TARGET_NOT_ON_PROTECTED_MASTER SOURCE_NOT_ON_PROTECTED_MASTER"],
+  ];
+  for (const [env, world, code] of cases) {
+    const { state, deps } = fakeAliasWorld(world);
+    const result = await runAliasDrill(env, deps);
+    assert.equal(result.code, 1, code);
+    assert.ok(result.lines.includes(code), `${code}: ${result.lines.join(" | ")}`);
+    assert.deepEqual(state.assigned, [], code);
+    assert.equal(fs.existsSync(rollbackMarkerPath(env)), false, code);
+    assert.equal(result.receipt.finalAlias, "UNCHANGED");
+  }
+});
+
+test("alias-drill moves the alias forward again when old code fails its smoke on the new schema", async () => {
+  const { state, deps } = fakeAliasWorld({ unhealthy: new Set([ROLLBACK.id]) });
+  const result = await runAliasDrill(olderEnvironment(), deps);
+  assert.equal(result.code, 1);
+  assert.ok(result.lines.some((line) => line.startsWith("REHEARSAL_ALIAS_ATTESTATION_FAILED")));
+  assert.ok(result.lines.includes("REHEARSAL_ALIAS_RESTORED_TO_NEW"));
+  assert.deepEqual(state.assigned, [ROLLBACK.id, NEW.id]);
+  assert.equal(state.alias, NEW.id);
+  assert.equal(result.receipt.finalAlias, "NEW_DEPLOYMENT");
+});
+
+test("alias-restore covers the older-commit path: it moves only from the older build, only with the drill's marker", async () => {
+  // A drill cancelled after it moved the alias to the older build.
+  const stuck = fakeAliasWorld({ aliasStart: ROLLBACK.id });
+  const env = olderEnvironment();
+  fs.writeFileSync(rollbackMarkerPath(env), `${ROLLBACK.id}\n`);
+  const restored = await runAliasRestore(env, stuck.deps);
+  assert.equal(restored.receipt.result, "RESTORED_TO_NEW", restored.lines.join(" | "));
+  assert.equal(restored.receipt.rollbackMode, "OLDER_COMMIT");
+  assert.deepEqual(stuck.state.assigned, [NEW.id]);
+  assert.equal(stuck.state.alias, NEW.id);
+  assert.equal(fs.existsSync(rollbackMarkerPath(env)), false);
+
+  // The drill failing half-way and the always() step picking it up, end to end.
+  const failing = fakeAliasWorld({ rejectAssign: new Set([NEW.id]) });
+  const halfway = olderEnvironment();
+  const drilled = await runAliasDrill(halfway, failing.deps);
+  assert.equal(drilled.receipt.finalAlias, "UNKNOWN");
+  assert.equal(failing.state.alias, ROLLBACK.id);
+  assert.equal(fs.readFileSync(rollbackMarkerPath(halfway), "utf8").trim(), ROLLBACK.id);
+  const healthy = fakeAliasWorld({ aliasStart: ROLLBACK.id });
+  assert.equal((await runAliasRestore(halfway, healthy.deps)).receipt.result, "RESTORED_TO_NEW");
+  assert.equal(healthy.state.alias, NEW.id);
+
+  for (const [aliasStart, marker, result] of [
+    // The pre-run deployment is not this mode's rollback target: someone else put it there.
+    [OLD.id, `${ROLLBACK.id}\n`, "OTHER_DEPLOYMENT"],
+    // On the older build without the marker (a person rolled back by hand): keep it.
+    [ROLLBACK.id, null, "PREVIOUS_NOT_BY_DRILL"],
+    // A marker naming the previous deployment does not count in this mode.
+    [ROLLBACK.id, `${OLD.id}\n`, "PREVIOUS_NOT_BY_DRILL"],
+  ]) {
+    const world = fakeAliasWorld({ aliasStart });
+    const other = olderEnvironment();
+    if (marker) fs.writeFileSync(rollbackMarkerPath(other), marker);
+    const kept = await runAliasRestore(other, world.deps);
+    assert.equal(kept.receipt.result, result, `${aliasStart} ${marker}`);
+    assert.deepEqual(world.state.assigned, []);
+  }
+
+  // The older commit was never built: the drill cannot have moved anything.
+  const idle = fakeAliasWorld({ aliasStart: OLD.id });
+  const skipped = await runAliasRestore(olderEnvironment({ ROLLBACK_DEPLOYMENT_ID: "" }), idle.deps);
+  assert.equal(skipped.receipt.result, "NOT_NEEDED");
+  assert.equal(idle.state.fetches, 0);
+});
+
+test("rollback-check is a no-op without a target and otherwise reports the check's result", () => {
+  const untouched = { git: () => { throw new Error("git must not run"); } };
+  const none = runRollbackCheck({ SOURCE_SHA: NEW.sha, ROLLBACK_TARGET_SHA: "" }, untouched);
+  assert.equal(none.code, 0);
+  assert.equal(none.receipt.result, "NOT_REQUESTED");
+  assert.deepEqual(none.outputs, { target_sha: "", migrations: "", migration_count: "0" });
+  assert.match(rollbackCheckSummary(none.receipt), /沒有填 `rollback_target_sha`/u);
+
+  const refused = runRollbackCheck({ SOURCE_SHA: NEW.sha, ROLLBACK_TARGET_SHA: "refs/pull/1/head" }, untouched);
+  assert.equal(refused.code, 1);
+  assert.equal(refused.receipt.failure, "REHEARSAL_ROLLBACK_TARGET_INVALID not-40-hex");
+  assert.deepEqual(refused.outputs, { target_sha: "", migrations: "", migration_count: "0" });
+});
+
+test("rollback-build validates its input before any network call", async () => {
+  let fetches = 0;
+  const deps = { fetchImpl: async () => { fetches += 1; throw new Error("no network in this test"); }, sleep: async () => {}, now: () => 0 };
+  const base = { SOURCE_SHA: NEW.sha, ROLLBACK_TARGET_SHA: ROLLBACK.sha, VERCEL_STAGING_DEPLOY_TOKEN: "synthetic-vercel-token", GITHUB_TOKEN: "synthetic-github-token" };
+  for (const [env, code] of [
+    [{ ...base, ROLLBACK_TARGET_SHA: "" }, "REHEARSAL_ROLLBACK_TARGET_INVALID"],
+    [{ ...base, ROLLBACK_TARGET_SHA: "master" }, "REHEARSAL_ROLLBACK_TARGET_INVALID"],
+    [{ ...base, ROLLBACK_TARGET_SHA: NEW.sha }, "REHEARSAL_ROLLBACK_TARGET_INVALID"],
+    [{ ...base, SOURCE_SHA: "" }, "REHEARSAL_SOURCE_SHA_INVALID"],
+    [{ ...base, VERCEL_STAGING_DEPLOY_TOKEN: "" }, "BLOCKED_DEPLOY_TOKEN_MISSING"],
+    [{ ...base, GITHUB_TOKEN: "" }, "REHEARSAL_GITHUB_TOKEN_MISSING"],
+  ]) {
+    const result = await runRollbackBuild(env, deps);
+    assert.equal(result.code, 1, code);
+    assert.deepEqual(result.lines, [`REHEARSAL_ROLLBACK_BUILD_FAILED ${code}`]);
+    assert.deepEqual(result.outputs, { rollback_deployment_id: "", rollback_deployment_host: "" });
+  }
+  assert.equal(fetches, 0);
+  // With valid input the first call is the staging-deploy ref read; a failure there is a fixed code, no token in it.
+  const failed = await runRollbackBuild(base, deps);
+  assert.equal(failed.code, 1);
+  assert.match(failed.lines[0], /^REHEARSAL_ROLLBACK_BUILD_FAILED /u);
+  assert.ok(!JSON.stringify(failed).includes("synthetic-"));
 });

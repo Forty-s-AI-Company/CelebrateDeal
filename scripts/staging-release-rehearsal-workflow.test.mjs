@@ -10,29 +10,47 @@ const read = (name) => fs.readFileSync(new URL(`../.github/workflows/${name}`, i
 const workflow = yaml.load(read("staging-release-rehearsal.yml"));
 const productionBackup = yaml.load(read("production-backup.yml"));
 const autoDeploy = yaml.load(read("staging-auto-deploy.yml"));
-const { preflight, "backup-restore": backup, migrate, "create-ref": createRef, deploy, "alias-drill": drill } = workflow.jobs;
+const { preflight, "rollback-check": rollbackCheck, "backup-restore": backup, migrate, "create-ref": createRef, deploy, "alias-drill": drill } = workflow.jobs;
 const STAGING_DB_ENVIRONMENT = { name: "Preview – celebrate-deal-staging", deployment: false };
 const DEPLOY_ENVIRONMENT = { name: "staging-auto-deploy", deployment: false };
 const PROTECTED = "github.ref == 'refs/heads/master' && github.ref_protected";
 const TARGET_SHA = "${{ needs.preflight.outputs.sha }}";
+const ROLLBACK_TARGET = "${{ needs.rollback-check.outputs.target_sha }}";
 const secretNames = (value) => [...JSON.stringify(value).matchAll(/secrets\.(\w+)/gu)].map((match) => match[1]);
 const runs = (job) => job.steps.filter((step) => step.run).map((step) => step.run);
 
 test("manual dispatch on protected master only, serialized with the staging auto deploy", () => {
   assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
-  assert.equal(workflow.on.workflow_dispatch, null, "no inputs: the target is always the fixed staging project");
+  // One optional input: an older master commit to roll back to. The deploy target stays the fixed staging project.
+  assert.deepEqual(workflow.on.workflow_dispatch, {
+    inputs: {
+      rollback_target_sha: {
+        description: workflow.on.workflow_dispatch.inputs.rollback_target_sha.description,
+        required: false,
+        default: "",
+        type: "string",
+      },
+    },
+  });
   assert.deepEqual(workflow.permissions, {});
   assert.deepEqual(workflow.concurrency, autoDeploy.concurrency);
-  assert.deepEqual(Object.keys(workflow.jobs), ["preflight", "backup-restore", "migrate", "create-ref", "deploy", "alias-drill"]);
+  assert.deepEqual(Object.keys(workflow.jobs), ["preflight", "rollback-check", "backup-restore", "migrate", "create-ref", "deploy", "alias-drill"]);
   assert.equal(preflight.if, `\${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && ${PROTECTED} }}`);
-  // Jobs holding the staging database secret check protected master themselves.
-  for (const job of [backup, migrate]) assert.equal(job.if, `\${{ ${PROTECTED} && needs.preflight.outputs.sha != '' }}`);
-  assert.equal(backup.needs, "preflight");
+  // Jobs holding the staging database secret, and the rollback check, check protected master themselves.
+  for (const job of [rollbackCheck, backup, migrate]) assert.equal(job.if, `\${{ ${PROTECTED} && needs.preflight.outputs.sha != '' }}`);
+  assert.equal(rollbackCheck.needs, "preflight");
+  assert.deepEqual(backup.needs, ["preflight", "rollback-check"], "an unacceptable rollback target stops the run before the backup");
   assert.deepEqual(migrate.needs, ["preflight", "backup-restore"], "no migration without a verified backup first");
-  assert.deepEqual(createRef.needs, ["preflight", "migrate"]);
-  assert.deepEqual(deploy.needs, ["preflight", "create-ref", "migrate"], "migration before code, like Production");
-  assert.deepEqual(drill.needs, ["preflight", "deploy"]);
+  assert.deepEqual(createRef.needs, ["preflight", "migrate", "rollback-check"]);
+  assert.deepEqual(deploy.needs, ["preflight", "create-ref", "migrate", "rollback-check"], "migration before code, like Production");
+  assert.deepEqual(drill.needs, ["preflight", "deploy", "rollback-check"]);
   for (const job of [createRef, deploy, drill]) assert.equal(job.if, undefined, "runs only after every earlier job succeeded");
+  // The input is read in exactly one place: the rollback check's env. Later jobs take its checked output.
+  const inputUses = [...JSON.stringify(workflow.jobs).matchAll(/inputs\.(\w+)/gu)].map((match) => match[1]);
+  assert.deepEqual(inputUses, ["rollback_target_sha"]);
+  const check = rollbackCheck.steps.find((step) => step.id === "check");
+  assert.deepEqual(check.env, { SOURCE_SHA: TARGET_SHA, ROLLBACK_TARGET_SHA: "${{ inputs.rollback_target_sha }}" });
+  assert.equal(check.run, "node scripts/staging-release-rehearsal.mjs rollback-check");
   for (const [id, job] of Object.entries(workflow.jobs)) assert.match(job["runs-on"], /^ubuntu-(?:latest|24\.04)$/u, id);
 });
 
@@ -43,6 +61,8 @@ test("never Production: no production environment, no PRODUCTION secret, staging
   for (const job of [backup, migrate]) assert.deepEqual(job.environment, STAGING_DB_ENVIRONMENT);
   for (const job of [preflight, deploy, drill]) assert.deepEqual(job.environment, DEPLOY_ENVIRONMENT);
   assert.equal(createRef.environment, undefined);
+  assert.equal(rollbackCheck.environment, undefined);
+  assert.deepEqual(secretNames(rollbackCheck), [], "the rollback check reads git history only");
   // The database secret and the Vercel token never share a job.
   for (const job of [backup, migrate]) assert.deepEqual([...new Set(secretNames(job))], ["STAGING_DATABASE_URL"]);
   for (const job of [deploy, drill]) assert.deepEqual([...new Set(secretNames(job))], ["VERCEL_STAGING_DEPLOY_TOKEN"]);
@@ -51,6 +71,7 @@ test("never Production: no production environment, no PRODUCTION secret, staging
 
 test("least-privilege token per job", () => {
   assert.deepEqual(preflight.permissions, { contents: "read" });
+  assert.deepEqual(rollbackCheck.permissions, { contents: "read" });
   assert.deepEqual(backup.permissions, { contents: "read" });
   assert.deepEqual(migrate.permissions, { contents: "read" });
   assert.deepEqual(createRef.permissions, { contents: "write" });
@@ -64,8 +85,9 @@ test("secrets and inputs reach steps only as env, after the guard tests", () => 
     const firstSecret = job.steps.findIndex((step) => secretNames(step).length > 0);
     if (firstSecret === -1) continue;
     const guard = job.steps.findIndex((step) => /node --test /u.test(step.run ?? ""));
-    // deploy runs the same staging-auto-deploy.mjs whose tests preflight (which it needs) already ran.
-    if (id === "deploy") assert.ok(preflight.steps.some((step) => /scripts\/staging-auto-deploy\.test\.mjs/u.test(step.run ?? "")));
+    // deploy runs staging-auto-deploy.mjs (and rollback-build of staging-release-rehearsal.mjs), whose
+    // tests preflight (which it needs) already ran.
+    if (id === "deploy") assert.ok(preflight.steps.some((step) => /scripts\/staging-auto-deploy\.test\.mjs scripts\/staging-release-rehearsal\.test\.mjs/u.test(step.run ?? "")));
     else assert.ok(guard !== -1 && guard < firstSecret, `${id}: guard tests run before the secret`);
     for (const step of job.steps.slice(firstSecret)) {
       if (secretNames(step).length > 0) assert.ok(step.env && !step.with, `${id}: ${step.name}`);
@@ -119,10 +141,40 @@ test("create-ref and deploy are the staging auto deploy steps; deploy exposes th
     deployment_id: "${{ steps.deploy.outputs.deployment_id }}",
     deployment_host: "${{ steps.deploy.outputs.deployment_host }}",
     previous_deployment_id: "${{ steps.deploy.outputs.previous_deployment_id }}",
+    rollback_deployment_id: "${{ steps.rollback-build.outputs.rollback_deployment_id }}",
+    rollback_deployment_host: "${{ steps.rollback-build.outputs.rollback_deployment_host }}",
   });
   // The keys staging-auto-deploy.mjs writes to GITHUB_OUTPUT are the ones this job exposes.
   const written = deployStepOutputs({ deploymentId: "dpl_New123", deploymentHost: "celebrate-deal-staging-new.vercel.app", previousAliasDeploymentId: "dpl_Old456" });
-  assert.deepEqual(written.trimEnd().split("\n").map((line) => line.split("=", 1)[0]), Object.keys(deploy.outputs));
+  assert.deepEqual(written.trimEnd().split("\n").map((line) => line.split("=", 1)[0]), Object.keys(deploy.outputs).slice(0, 3));
+
+  // The older rollback target: its branch is made by the same create-ref command, and it is built
+  // before this run's deploy, only when rollback-check passed a target on.
+  const targetRef = createRef.steps.at(-2);
+  assert.equal(targetRef.run, autoDeploy.jobs["create-ref"].steps.at(-1).run);
+  assert.equal(targetRef.if, "${{ needs.rollback-check.outputs.target_sha != '' }}");
+  assert.deepEqual(targetRef.env, { GITHUB_TOKEN: "${{ github.token }}", SOURCE_SHA: ROLLBACK_TARGET });
+  const build = deploy.steps.at(-2);
+  assert.equal(build.id, "rollback-build");
+  assert.equal(build.if, "${{ needs.rollback-check.outputs.target_sha != '' }}");
+  assert.equal(build.run, "node scripts/staging-release-rehearsal.mjs rollback-build");
+  assert.deepEqual(build.env, {
+    GITHUB_TOKEN: "${{ github.token }}",
+    SOURCE_SHA: TARGET_SHA,
+    ROLLBACK_TARGET_SHA: ROLLBACK_TARGET,
+    VERCEL_STAGING_DEPLOY_TOKEN: "${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}",
+  });
+  assert.ok(deploy["timeout-minutes"] >= build["timeout-minutes"] + 60, "the build of the older commit does not eat this run's deploy time");
+  assert.deepEqual(rollbackCheck.outputs, {
+    target_sha: "${{ steps.check.outputs.target_sha }}",
+    migrations: "${{ steps.check.outputs.migrations }}",
+    migration_count: "${{ steps.check.outputs.migration_count }}",
+  });
+  // Full history, so the ancestry and the migrations between the two commits can be read locally.
+  assert.equal(rollbackCheck.steps[0].with["fetch-depth"], 0);
+  const guard = rollbackCheck.steps.findIndex((step) => /node --test /u.test(step.run ?? ""));
+  assert.match(rollbackCheck.steps[guard].run, /scripts\/staging-rollback-compat\.test\.mjs/u);
+  assert.ok(guard < rollbackCheck.steps.findIndex((step) => step.id === "check"));
   const check = preflight.steps.find((step) => step.id === "preflight");
   sameStep(check, autoDeploy.jobs.preflight.steps.find((step) => step.id === "preflight"));
 });
@@ -136,6 +188,10 @@ test("alias-drill gets the deploy outputs and the token only as env", () => {
     NEW_DEPLOYMENT_ID: "${{ needs.deploy.outputs.deployment_id }}",
     NEW_DEPLOYMENT_HOST: "${{ needs.deploy.outputs.deployment_host }}",
     PREVIOUS_DEPLOYMENT_ID: "${{ needs.deploy.outputs.previous_deployment_id }}",
+    ROLLBACK_TARGET_SHA: ROLLBACK_TARGET,
+    ROLLBACK_DEPLOYMENT_ID: "${{ needs.deploy.outputs.rollback_deployment_id }}",
+    ROLLBACK_DEPLOYMENT_HOST: "${{ needs.deploy.outputs.rollback_deployment_host }}",
+    ROLLBACK_MIGRATIONS: "${{ needs.rollback-check.outputs.migrations }}",
     VERCEL_STAGING_DEPLOY_TOKEN: "${{ secrets.VERCEL_STAGING_DEPLOY_TOKEN }}",
   });
 });
@@ -168,8 +224,8 @@ test("actions are pinned, checkout keeps no credentials and receipts hold no dat
       if (id !== "migrate") assert.equal(step.with.ref, undefined, `${id} runs the protected master scripts that were dispatched`);
     }
   }
-  const uploads = [backup, drill].flatMap((job) => job.steps.filter((step) => /actions\/upload-artifact@/u.test(step.uses ?? "")));
-  assert.equal(uploads.length, 2);
+  const uploads = [rollbackCheck, backup, drill].flatMap((job) => job.steps.filter((step) => /actions\/upload-artifact@/u.test(step.uses ?? "")));
+  assert.equal(uploads.length, 3);
   for (const upload of uploads) {
     assert.equal(upload.with.path, "${{ runner.temp }}/staging-release-rehearsal/");
     assert.equal(upload.if, "${{ always() }}", "a failed, timed-out or cancelled run still keeps its receipt");
