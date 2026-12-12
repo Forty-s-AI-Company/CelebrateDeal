@@ -6,7 +6,8 @@ import { hasActiveLiveViewerSession, liveViewerTokenFromRequest } from "@/lib/li
 import { checkRateLimit } from "@/lib/rate-limit";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 import {
-  recordStreamUsageLedgerEntry,
+  prepareStreamUsageHeartbeat,
+  recordPreparedStreamUsage,
   StreamUsageValidationError,
   STREAM_USAGE_MAX_HEARTBEAT_SECONDS,
 } from "@/lib/stream-usage";
@@ -66,14 +67,22 @@ export async function POST(request: Request) {
     const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
     if (!token) return admissionRequiredResponse();
 
-    const admitted = await hasActiveLiveViewerSession(getDb(), {
-      vendorId: parsed.data.vendorId,
-      liveId: parsed.data.liveId,
-      token,
-    });
-    if (!admitted) return admissionRequiredResponse();
+    // A13-07: the admission check and the heartbeat's own reads are
+    // independent, so they run at once. Nothing is written, and no read
+    // result is answered, until the viewer's session is confirmed active.
+    const [admission, preparation] = await Promise.allSettled([
+      hasActiveLiveViewerSession(getDb(), {
+        vendorId: parsed.data.vendorId,
+        liveId: parsed.data.liveId,
+        token,
+      }),
+      prepareStreamUsageHeartbeat(parsed.data),
+    ]);
+    if (admission.status === "rejected") throw admission.reason;
+    if (!admission.value) return admissionRequiredResponse();
+    if (preparation.status === "rejected") throw preparation.reason;
 
-    const result = await recordStreamUsageLedgerEntry(parsed.data);
+    const result = await recordPreparedStreamUsage(preparation.value);
     return NextResponse.json({ ok: true, duplicate: result.duplicate });
   } catch (error) {
     if (error instanceof StreamUsageValidationError) return errorResponse(error);

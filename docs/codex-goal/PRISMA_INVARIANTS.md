@@ -1400,3 +1400,16 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 測試同步：既有 DB 測試裡直接建立「沒有 `verifiedBy` 的舊列」的地方改成 `createdAt = 2020-01-01`（`src/lib/account-email-change-legacy-void.db.test.ts` 的 `LEGACY_CREATED_AT`，明顯早於任何環境的 cutoff；review NIT-3），直接建立新列的測試補 `verifiedBy`（`src/lib/account-email-change.db.test.ts`）。
 - 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a11-02`，`celebratedeal_test`）從空庫 forward-apply 全部 migration。`src/lib/account-email-change-legacy-void.db.test.ts`〈A11-02〉：constraint 已驗證、cutoff 是 migration 執行時間、migration 不含 `public.`；新列缺 `verifiedBy`（model create、raw INSERT、事後改成 NULL）都被擋、帶值則可建立；cutoff 之前的舊列可被新請求取代（`revokedAt`）與手動設 `revertRevokedAt`；**migration 重放**：先拿掉 CHECK、塞一筆 1 分鐘前沒有 `verifiedBy` 的開放列，再執行 migration 原文的 `DO` 區塊與 `VALIDATE`，確認不失敗、舊列仍可作廢、之後的新列缺值被擋（整段 rollback）。既有 email change 相關 DB 測試全數通過。
 - 目前 schema 有 178 個 `model`（以 `^model ` 計）、194 個 `prisma/migrations/*/migration.sql`（含本次一條）；既有 SQL／checksum 不變。
+
+## 2026-12-12 串流用量心跳的計數列鎖只持有到 COMMIT（A13-07，無 migration）
+
+- 不新增 model 或 migration；改的是 F-092（`StreamUsageMonthlyCounter`）寫入交易內的語句順序。目前仍是 178 個 `model`、194 個 migration。
+- 原因：同一商家所有觀眾的心跳都要鎖同一列 `(vendorId, monthKey)` 計數列。舊順序是「預留計數 → 寫帳本 → 寫分配 → 讀回 → COMMIT」，鎖要持有 4 個資料庫往返；staging 壓測（2026-12-12，run 48912973683）心跳 p95 6 秒。本機以每個封包單向加 25 ms 延遲、每秒 5 個心跳重現：p50 5.7 秒、p95 9.7 秒。
+- 新順序（`src/lib/stream-usage.ts` 的 `recordInTransaction`）：
+  - 沒有成員或頁面額度（一般情況）：先寫不可變的帳本列與分配列，最後才做計數列的條件式 `UPDATE`，接著就是 COMMIT（只有跨過 80%／100% 門檻時多一筆提醒寫入）。額度不足仍拋 `StreamQuotaExceededError`，整筆交易回滾，帳本與分配列一起消失。
+  - 有成員或頁面額度：成員／頁面額度檢查要加總本月帳本，靠先拿到的計數列鎖排隊，所以維持「預留 → 檢查 → 寫入」。
+  - 月初第一個心跳的播種（`reserveVendorStreamSeconds` 的 `INSERT ... SELECT SUM(ledger)`）新增 `seedExcludingEventId`：同一交易已經寫入的本次帳本列不計入播種總和，本次秒數只加一次。
+- 交易外的讀取（`prepareStreamUsageHeartbeat`）：Live、同 eventId 的既有帳本列、`VendorUsageLimit` 同時讀取；交易本來就是 READ COMMITTED，這些讀取在交易內也沒有更強的保證。同 eventId 重送在讀取階段就回 `duplicate`，不開交易、不碰計數列；兩個同 eventId 併發時，後到者在帳本唯一索引上等前者 COMMIT 後得到 P2002，照舊以勝出列回答。錯誤順序不變（Live → 來源頁 → 重送比對 → 權益撤銷）。
+- `/api/stream-usage`：入場 session 檢查與上述讀取同時執行，但寫入（`recordPreparedStreamUsage`）只在 session 確認有效後才做；沒有有效 session 一律先回 403，不回讀取結果的錯誤。
+- 鎖順序：一般路徑是「帳本 eventId 唯一索引 → 計數列」，額度路徑是「計數列 → 帳本」。只有同一 eventId 剛好同時走兩種路徑（同一直播的額度設定在兩個請求之間被改）才可能死結；PostgreSQL 偵測後回 40P01，`runUsageTransaction` 重試，第二次會以重送處理。
+- 測試：`src/lib/stream-usage-lock-order.db.test.ts`（記錄實際 SQL：一般心跳的計數列 `UPDATE` 之後只剩 `COMMIT`、帳本 `INSERT` 在它之前、`BEGIN` 之前只有 `SELECT`；重送不開交易也不碰計數列；月初播種只算一次本次秒數；額度不足時帳本與分配列回滾；只有本次秒數只算一次才放得進額度的第一個心跳會被放行）、`src/lib/stream-usage-counter.db.test.ts`（既有 20 併發、恰好用完額度、播種、同 eventId 併發）、`src/lib/stream-usage.test.ts`、`src/app/api/stream-usage/route.test.ts`。
