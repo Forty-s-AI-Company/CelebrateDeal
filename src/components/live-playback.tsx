@@ -427,10 +427,14 @@ export function useLiveAdmission({
       expiryTimer = validUntil > 0
         ? setTimeout(() => {
           expiryTimer = undefined;
-          if (!disposed && Date.now() >= validUntil) {
-            validUntil = 0;
-            publish("blocked");
+          if (disposed) return;
+          // Fired early (a timer ahead of the wall clock, or the clock set back): wait again.
+          if (Date.now() < validUntil) {
+            armExpiry();
+            return;
           }
+          validUntil = 0;
+          publish("blocked");
         }, Math.max(0, validUntil - Date.now()))
         : undefined;
     };

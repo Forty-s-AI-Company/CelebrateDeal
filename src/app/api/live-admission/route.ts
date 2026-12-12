@@ -7,6 +7,7 @@ import { evergreenSessionTokenFromRequest } from "@/lib/evergreen-viewer-session
 import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from "@/lib/live-fixed-sessions-store";
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
 import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
+import { captureOperationalError } from "@/lib/monitoring";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 
@@ -26,12 +27,18 @@ const FIRST_ENTRY_IP_LIMIT = 120;
  */
 const RENEWAL_SESSION_LIMIT = 12;
 /**
- * A12-05: renewals per source IP each minute, about 1,000 viewers behind one
- * NAT renewing every 30 s with some retries. It caps how far one address can
- * multiply its allowance with many sessions; each of those sessions still had
- * to pass the first-entry limit and the viewer cap to exist.
+ * A12-05 (review m-4): renewals per source IP and Live each minute, about 200
+ * viewers of one Live behind one NAT (2 renewals a minute each, plus room for
+ * retries). Starting values: tune both IP limits after the staging load test.
  */
-const RENEWAL_IP_LIMIT = 2_400;
+const RENEWAL_IP_LIVE_LIMIT = 480;
+/**
+ * A12-05 (review m-4): renewals per source IP each minute across all Lives.
+ * Every renewal is still one database transaction, so this caps how far one
+ * address can multiply the first-entry allowance (120) with many sessions;
+ * each of those sessions had to pass the first-entry limit and a viewer cap.
+ */
+const RENEWAL_IP_LIMIT = 600;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 /** Retry-After (seconds) for a transaction that stayed busy after every retry. */
 const ADMISSION_BUSY_RETRY_AFTER_SECONDS = 2;
@@ -83,6 +90,9 @@ function errorResponse(error: unknown) {
   // A database outage or another unexpected error is not a refusal. The pass
   // already issued still expires with its session (at most 90 s), so keeping
   // it never extends access; clearing it would stop chat for every viewer at once.
+  // A12-05 review m-3: the viewer page rides these out for up to a minute, so
+  // they are reported (error class and Prisma code only, never cookies or ids).
+  captureOperationalError(error, { source: "live_admission", operation: "admit", status: "failed" });
   return {
     response: retryable(500, "Unable to admit playback", UNEXPECTED_ERROR_RETRY_AFTER_SECONDS),
     clearPass: false,
@@ -106,14 +116,20 @@ async function limitFirstEntry(request: Request) {
   return limited ? rateLimited(limited) : null;
 }
 
-/** A renewal: a loose per-IP cap, then one bucket per verified viewer session. Both must pass. */
-async function limitRenewal(request: Request, sessionIdentity: string) {
-  const ipLimited = await checkRateLimit(request, "live-admission-renewal-ip", RENEWAL_IP_LIMIT, RATE_LIMIT_WINDOW_MS);
-  if (ipLimited) return rateLimited(ipLimited);
-  const limited = await checkRateLimit(request, "live-admission-renewal", RENEWAL_SESSION_LIMIT, RATE_LIMIT_WINDOW_MS, {
+/**
+ * A renewal: its own viewer-session bucket first, so one session past its
+ * allowance never spends its network's shared allowance (review m-2); then
+ * the per-IP-and-Live and the per-IP caps. All three must pass.
+ */
+async function limitRenewal(request: Request, liveId: string, sessionIdentity: string) {
+  const sessionLimited = await checkRateLimit(request, "live-admission-renewal", RENEWAL_SESSION_LIMIT, RATE_LIMIT_WINDOW_MS, {
     clientIp: sessionIdentity,
   });
-  return limited ? rateLimited(limited) : null;
+  if (sessionLimited) return rateLimited(sessionLimited);
+  const liveLimited = await checkRateLimit(request, `live-admission-renewal-live:${liveId}`, RENEWAL_IP_LIVE_LIMIT, RATE_LIMIT_WINDOW_MS);
+  if (liveLimited) return rateLimited(liveLimited);
+  const ipLimited = await checkRateLimit(request, "live-admission-renewal-ip", RENEWAL_IP_LIMIT, RATE_LIMIT_WINDOW_MS);
+  return ipLimited ? rateLimited(ipLimited) : null;
 }
 
 function admissionInput(request: Request, payload: LiveAdmissionPayload, token: string | null) {
@@ -138,7 +154,7 @@ async function admit(request: Request, payload: LiveAdmissionPayload): Promise<A
   const token = liveViewerTokenFromRequest(request, payload.liveId);
   const renewal = token ? liveViewerPassRenewal(request, { ...payload, admissionToken: token }) : null;
   if (renewal) {
-    const limited = await limitRenewal(request, renewal.rateLimitIdentity);
+    const limited = await limitRenewal(request, payload.liveId, renewal.rateLimitIdentity);
     if (limited) return limited;
     try {
       return await admitLiveViewer(getDb(), {

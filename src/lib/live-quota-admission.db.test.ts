@@ -4,12 +4,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // A12-05 on the disposable PostgreSQL database: admission renewals run Read
 // Committed and only extend their own unexpired row, while first entries keep
 // the Serializable viewer cap. Vendors, Lives and viewer sessions are real;
-// the route runs end to end. Synthetic: rate limiting (counted in the unit
-// tests) and monitoring. No provider, e-mail or LINE call.
-vi.mock("@/lib/rate-limit", async (original) => ({
-  ...await original<typeof import("@/lib/rate-limit")>(),
-  checkRateLimit: vi.fn(async () => null),
-}));
+// the route runs end to end. Synthetic: monitoring (recorded, never sent),
+// and rate limiting lets everything through except where a test switches on
+// the real in-memory limiter. No provider, e-mail or LINE call.
+const limiter = vi.hoisted(() => ({ real: false }));
+vi.mock("@/lib/rate-limit", async (original) => {
+  const actual = await original<typeof import("@/lib/rate-limit")>();
+  return {
+    ...actual,
+    checkRateLimit: vi.fn((...args: Parameters<typeof actual.checkRateLimit>) => (
+      limiter.real ? actual.checkRateLimit(...args) : Promise.resolve(null)
+    )),
+  };
+});
 vi.mock("@/lib/monitoring", async (original) => ({
   ...await original<typeof import("@/lib/monitoring")>(),
   captureOperationalError: vi.fn(),
@@ -17,7 +24,9 @@ vi.mock("@/lib/monitoring", async (original) => ({
 
 import { POST } from "@/app/api/live-admission/route";
 import { getDb } from "@/lib/db";
-import { hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { admitLiveViewer, hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import { captureOperationalError } from "@/lib/monitoring";
+import { resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
 import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
 
 const db = getDb();
@@ -33,6 +42,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  limiter.real = false;
+  vi.mocked(captureOperationalError).mockClear();
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
 });
 
@@ -89,10 +100,37 @@ async function admit(live: Live, cookies: string[] = []) {
     body: JSON.stringify(live),
   }));
   const body = await response.json() as { retryable?: boolean };
-  // The admission and pass cookies it set, as the browser sends them back.
-  const set = response.headers.getSetCookie().map((header) => header.split(";")[0]!).filter((cookie) => !cookie.endsWith("="));
-  return { status: response.status, retryable: body.retryable, cookies: set };
+  const setCookies = response.headers.getSetCookie().map((header) => header.split(";")[0]!);
+  return {
+    status: response.status,
+    retryable: body.retryable,
+    // The admission and pass cookies it set, as the browser sends them back.
+    cookies: setCookies.filter((cookie) => !cookie.endsWith("=")),
+    clearedPass: setCookies.includes(`${liveViewerPassCookieName(live.liveId)}=`),
+  };
 }
+
+/**
+ * Opens the connection pool before a race (review m-3). On a cold pool, every
+ * racing request opens its own PostgreSQL connection at the same moment, and
+ * the Docker Desktop port forward on a developer machine now and then fails
+ * one of those connects (Prisma P1001, answered as a retryable 500). The race
+ * is about admission transactions, not about opening connections.
+ */
+async function warmConnectionPool(connections: number) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await Promise.all(Array.from({ length: connections }, () => db.$queryRaw`SELECT 1 AS opened FROM pg_sleep(0.05)`));
+      return;
+    } catch (error) {
+      if (attempt >= 3 || (error as { code?: unknown }).code !== "P1001") throw error;
+    }
+  }
+}
+
+/** Codes of the unexpected errors the route reported (and answered as a retryable 500). */
+const reportedErrorCodes = () => vi.mocked(captureOperationalError).mock.calls
+  .map(([error]) => String((error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name));
 
 const tokenOf = (live: Live, cookies: string[]) => cookies
   .find((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`))!
@@ -113,6 +151,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     expect(first.status).toBe(200);
     const token = tokenOf(live, first.cookies);
     const before = await sessionOf(token);
+    await warmConnectionPool(16);
 
     const [renewals, entries] = await Promise.all([
       Promise.all(Array.from({ length: 8 }, () => admit(live, first.cookies))),
@@ -125,6 +164,8 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     // At most the two free seats go to new viewers; the rest are refused or told to retry.
     const admitted = entries.filter((entry) => entry.status === 200);
     expect(admitted.length).toBeLessThanOrEqual(2);
+    // No unexpected error: a 500 here would show its Prisma code (review m-3).
+    expect(reportedErrorCodes()).toEqual([]);
     for (const entry of entries.filter((candidate) => candidate.status !== 200)) {
       expect([[429, false], [503, true]]).toContainEqual([entry.status, entry.retryable]);
     }
@@ -186,5 +227,87 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     const unchanged = await sessionOf(token);
     expect(unchanged.liveId).toBe(ownLive.liveId);
     expect(unchanged.expiresAt).toEqual(own.expiresAt);
+  });
+  it("does not extend a session that ended while its renewal was on the way, once its seat went to someone else (review m-1)", async () => {
+    const live = await playingLive(2);
+    const viewer = await admit(live);
+    expect((await admit(live)).status).toBe(200);
+    const token = tokenOf(live, viewer.cookies);
+    const row = await sessionOf(token);
+    // The viewer's row ended a moment ago; a new viewer takes the freed seat.
+    const endedAt = fromNow(-200);
+    await db.liveViewerSession.update({ where: { id: row.id }, data: { expiresAt: endedAt } });
+    expect((await admit(live)).status).toBe(200);
+
+    // The renewal started while the row was alive (its request time is before
+    // the end) but reaches the database only now.
+    const startedAt = new Date(endedAt.getTime() - 300);
+    await expect(admitLiveViewer(db, { ...live, token, renewal: { viewerSessionId: row.id }, now: startedAt, clock: () => new Date() }))
+      .rejects.toMatchObject({ code: "renewal_session_missing" });
+    expect((await sessionOf(token)).expiresAt).toEqual(endedAt);
+
+    // The route then counts it as a first entry: the Live is full, so it is refused.
+    expect(await admit(live, viewer.cookies)).toMatchObject({ status: 429, retryable: false, clearedPass: true });
+    expect(await activeSessions(live)).toBe(2);
+  });
+
+  it("lets a viewer whose session is about to end keep its seat when it is its own (review m-1)", async () => {
+    const live = await playingLive(2);
+    const viewer = await admit(live);
+    expect((await admit(live)).status).toBe(200);
+    const token = tokenOf(live, viewer.cookies);
+    // Within the safety margin: not extended as a holder, but its own seat is not counted against it.
+    await db.liveViewerSession.update({ where: { tokenHash: hashLiveViewerToken(token) }, data: { expiresAt: fromNow(2_000) } });
+
+    const renewal = await admit(live, viewer.cookies);
+
+    expect(renewal.status).toBe(200);
+    expect(tokenOf(live, renewal.cookies)).toBe(token);
+    expect((await sessionOf(token)).expiresAt.getTime()).toBeGreaterThan(Date.now() + 60_000);
+    expect(await activeSessions(live)).toBe(2);
+  });
+
+  it("refuses a renewal at once when the Live has just ended, clearing the pass and not extending the row (review m-5)", async () => {
+    const live = await playingLive(3);
+    const viewer = await admit(live);
+    const before = await sessionOf(tokenOf(live, viewer.cookies));
+    await db.live.update({ where: { id: live.liveId }, data: { status: "ended", endedAt: new Date(), replayEnabled: false } });
+
+    const renewal = await admit(live, viewer.cookies);
+
+    expect(renewal).toMatchObject({ status: 404, retryable: false, clearedPass: true });
+    expect((await sessionOf(tokenOf(live, viewer.cookies))).expiresAt).toEqual(before.expiresAt);
+  });
+
+  it("refuses a renewal at once when the vendor's entitlement has just been revoked (review m-5)", async () => {
+    const live = await playingLive(3);
+    const viewer = await admit(live);
+    const before = await sessionOf(tokenOf(live, viewer.cookies));
+    await db.vendorUsageLimit.create({ data: { vendorId: live.vendorId, entitlementStatus: "revoked", resetAt: fromNow(30 * 24 * 60 * MINUTE) } });
+
+    const renewal = await admit(live, viewer.cookies);
+
+    expect(renewal).toMatchObject({ status: 429, retryable: false, clearedPass: true });
+    expect((await sessionOf(tokenOf(live, viewer.cookies))).expiresAt).toEqual(before.expiresAt);
+  });
+
+  it("holds one session to 12 renewals a minute with the real in-memory limiter, keeping its seat and cookies (review m-5)", async () => {
+    vi.stubEnv("RATE_LIMIT_PROVIDER", "memory");
+    resetInMemoryRateLimitForTests();
+    limiter.real = true;
+    const live = await playingLive(3);
+    const viewer = await admit(live);
+    const other = await admit(live);
+
+    for (let renewal = 0; renewal < 12; renewal += 1) {
+      expect((await admit(live, viewer.cookies)).status).toBe(200);
+    }
+    const limited = await admit(live, viewer.cookies);
+
+    expect(limited).toMatchObject({ status: 429, retryable: true, clearedPass: false, cookies: [] });
+    expect((await sessionOf(tokenOf(live, viewer.cookies))).expiresAt.getTime()).toBeGreaterThan(Date.now());
+    // Another viewer of the same network keeps renewing; the seats are unchanged.
+    expect((await admit(live, other.cookies)).status).toBe(200);
+    expect(await activeSessions(live)).toBe(2);
   });
 });

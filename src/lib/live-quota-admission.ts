@@ -27,6 +27,17 @@ export const LIVE_VIEWER_SESSION_TTL_MS = 90_000;
  * series stays under about half a second of waiting inside one request.
  */
 export const LIVE_ADMISSION_MAX_ATTEMPTS = 5;
+/**
+ * A12-05 review m-1: a viewer session closer than this to its end no longer
+ * counts as "already holding a seat". Extending it then needs a free seat,
+ * checked in the Serializable first-entry transaction, like a new viewer.
+ * The time is read again right before that decision, so a request that
+ * started (or waited for a connection, or retried) while the row was still
+ * alive cannot extend it after it expired and a new viewer took the seat.
+ * The margin also absorbs clock differences between app instances up to
+ * this size.
+ */
+export const LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS = 5_000;
 const LIVE_ADMISSION_RETRY_BASE_DELAY_MS = 25;
 const LIVE_ADMISSION_RETRY_MAX_DELAY_MS = 200;
 /** Bounds of liveAdmissionRetryDelayMs, which /api/live-interactions still uses. */
@@ -75,7 +86,13 @@ type AdmissionInput = {
    * vendor/live and admission token, or throws `renewal_session_missing`.
    */
   renewal?: { viewerSessionId: string } | null;
+  /** When the request started; entitlement checks and the capacity count use it. */
   now?: Date;
+  /**
+   * Read again right before a seat decision (review m-1). Defaults to the
+   * system clock, or to `now` when a test fixes `now`; never earlier than `now`.
+   */
+  clock?: () => Date;
 };
 
 type LiveViewerSessionIdentity = {
@@ -84,6 +101,17 @@ type LiveViewerSessionIdentity = {
   liveId: string;
   expiresAt: Date;
 };
+
+/** The time of a seat decision: read again, never before the request's own `now`. */
+function seatDecisionTime(input: AdmissionInput, now: Date) {
+  const fresh = input.clock ? input.clock() : now;
+  return fresh > now ? fresh : now;
+}
+
+/** Whether a session row still holds its seat at `checkedAt`, with the safety margin (review m-1). */
+function holdsSeat(row: { expiresAt: Date }, checkedAt: Date) {
+  return row.expiresAt.getTime() > checkedAt.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS;
+}
 
 function isValidViewerToken(value: string | null | undefined): value is string {
   return Boolean(value && LIVE_VIEWER_TOKEN_PATTERN.test(value));
@@ -292,10 +320,11 @@ async function admitWithinTransaction(tx: Prisma.TransactionClient, input: Admis
 }
 
 /**
- * A browser without a verified pass. Its own unexpired session of this
- * vendor/live is extended as before; anything else takes a seat under the
- * viewer cap. A12-05: its own session row that already expired is no longer
- * revived for free; it needs a free seat like a new viewer, and then keeps
+ * A browser without a verified pass. Its own session of this vendor/live that
+ * still holds its seat is extended as before; anything else takes a seat
+ * under the viewer cap. A12-05: its own session row that already expired, or
+ * ends within the safety margin, is no longer extended for free; it needs a
+ * free seat like a new viewer (not counted against itself), and then keeps
  * its token (and so its interaction identity).
  */
 async function admitFirstEntry(tx: Prisma.TransactionClient, input: AdmissionInput, maxConcurrentViewers: number, now: Date) {
@@ -307,12 +336,14 @@ async function admitFirstEntry(tx: Prisma.TransactionClient, input: AdmissionInp
       }) as LiveViewerSessionIdentity | null
     : null;
   const ownRow = requestedToken && existing?.vendorId === input.vendorId && existing.liveId === input.liveId ? existing : null;
-  const expiresAt = new Date(now.getTime() + LIVE_VIEWER_SESSION_TTL_MS);
+  const checkedAt = seatDecisionTime(input, now);
+  const expiresAt = new Date(checkedAt.getTime() + LIVE_VIEWER_SESSION_TTL_MS);
 
-  if (!ownRow || !(ownRow.expiresAt > now)) {
-    // An expired own row is not active, so it is not counted here either.
+  if (!ownRow || !holdsSeat(ownRow, checkedAt)) {
+    // Counted at the request's own (earlier) time, so a session that ended
+    // meanwhile still counts. An own row taking a seat afresh is left out.
     const activeSessions = await tx.liveViewerSession.count({
-      where: activeSessionWhere(input.vendorId, input.liveId, now),
+      where: activeSessionWhere(input.vendorId, input.liveId, now, ownRow && requestedToken ? hashLiveViewerToken(requestedToken) : undefined),
     });
     if (activeSessions >= maxConcurrentViewers) {
       throw new LiveQuotaAdmissionError("viewer_limit_reached");
@@ -322,7 +353,7 @@ async function admitFirstEntry(tx: Prisma.TransactionClient, input: AdmissionInp
   if (requestedToken && ownRow) {
     await tx.liveViewerSession.update({
       where: { id: ownRow.id },
-      data: { lastSeenAt: now, expiresAt },
+      data: { lastSeenAt: checkedAt, expiresAt },
     });
     return { token: requestedToken, expiresAt, reused: true, sessionId: ownRow.id };
   }
@@ -333,7 +364,7 @@ async function admitFirstEntry(tx: Prisma.TransactionClient, input: AdmissionInp
       vendorId: input.vendorId,
       liveId: input.liveId,
       tokenHash: hashLiveViewerToken(token),
-      lastSeenAt: now,
+      lastSeenAt: checkedAt,
       expiresAt,
     },
     select: { id: true },
@@ -344,10 +375,11 @@ async function admitFirstEntry(tx: Prisma.TransactionClient, input: AdmissionInp
 /**
  * A12-05: the renewal of a viewer that holds a verified pass. One conditional
  * update of its own row: the pass's session id, this vendor/live, this
- * admission token, and still unexpired at `now`. It never counts capacity or
- * creates a row, so it cannot admit anyone new; a row that is gone (released)
- * or already expired is `renewal_session_missing`, and the route admits the
- * request afresh as a first entry with the usual capacity check.
+ * admission token, and still holding its seat (more than the safety margin
+ * from its end) at a time read right before the update (review m-1). It
+ * never counts capacity or creates a row; a row that is gone (released),
+ * expired or about to expire is `renewal_session_missing`, and the route
+ * admits the request afresh as a first entry with the usual capacity check.
  */
 async function renewOwnSession(
   tx: Prisma.TransactionClient,
@@ -357,16 +389,17 @@ async function renewOwnSession(
 ) {
   const token = isValidViewerToken(input.token) ? input.token : null;
   if (!token) throw new LiveQuotaAdmissionError("renewal_session_missing");
-  const expiresAt = new Date(now.getTime() + LIVE_VIEWER_SESSION_TTL_MS);
+  const checkedAt = seatDecisionTime(input, now);
+  const expiresAt = new Date(checkedAt.getTime() + LIVE_VIEWER_SESSION_TTL_MS);
   const renewed = await tx.liveViewerSession.updateMany({
     where: {
       id: renewal.viewerSessionId,
       vendorId: input.vendorId,
       liveId: input.liveId,
       tokenHash: hashLiveViewerToken(token),
-      expiresAt: { gt: now },
+      expiresAt: { gt: new Date(checkedAt.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS) },
     },
-    data: { lastSeenAt: now, expiresAt },
+    data: { lastSeenAt: checkedAt, expiresAt },
   });
   if (renewed.count !== 1) throw new LiveQuotaAdmissionError("renewal_session_missing");
   return { token, expiresAt, reused: true, sessionId: renewal.viewerSessionId };
@@ -395,7 +428,9 @@ function isAdmissionConflict(error: unknown) {
 
 export async function admitLiveViewer(db: PrismaClient, input: AdmissionInput) {
   const now = input.now ?? new Date();
-  const transactionInput = { ...input, now };
+  // Review m-1: the seat decision reads the clock again (each retry too).
+  const clock = input.clock ?? (input.now ? undefined : () => new Date());
+  const transactionInput = { ...input, now, clock };
 
   // This write must commit independently. If quota or payment admission later
   // fails, the natural VOD completion marker must remain durable.
@@ -407,9 +442,9 @@ export async function admitLiveViewer(db: PrismaClient, input: AdmissionInput) {
 
   // A first entry counts the active sessions and inserts one, so it needs
   // Serializable to keep the viewer cap. A renewal (A12-05) only reads
-  // entitlements and conditionally updates its own unexpired row, which
-  // already counts towards the cap; Read Committed takes it out of the
-  // Serializable conflicts with concurrent first entries (review A12-02 M-2).
+  // entitlements and conditionally updates its own row while it still holds
+  // its seat (so every first entry counts it); Read Committed takes it out of
+  // the Serializable conflicts with concurrent first entries (review A12-02 M-2).
   const isolationLevel = input.renewal
     ? Prisma.TransactionIsolationLevel.ReadCommitted
     : Prisma.TransactionIsolationLevel.Serializable;

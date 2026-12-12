@@ -7,6 +7,7 @@ import {
   hashLiveViewerToken,
   liveAdmissionRetryDelayMs,
   LIVE_ADMISSION_MAX_ATTEMPTS,
+  LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS,
   LIVE_VIEWER_SESSION_TTL_MS,
   liveViewerSessionCookieName,
   liveViewerTokenFromRequest,
@@ -127,6 +128,41 @@ describe("live quota admission", () => {
     });
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+  });
+
+  it("needs a free seat for its own session that ends within the safety margin, not counting itself (review m-1)", async () => {
+    const token = "M".repeat(43);
+    tx.liveViewerSession.findUnique.mockResolvedValue({
+      id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS),
+    });
+
+    tx.liveViewerSession.count.mockResolvedValue(1);
+    const result = await admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now });
+
+    expect(result).toMatchObject({ token, reused: true, sessionId: "session-1" });
+    expect(tx.liveViewerSession.count).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", liveId: "live-1", expiresAt: { gt: now }, tokenHash: { not: hashLiveViewerToken(token) } },
+    });
+    tx.liveViewerSession.count.mockResolvedValue(2);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+  });
+
+  it("decides the seat at a time read again inside the transaction, not at the request's start (review m-1)", async () => {
+    const token = "C".repeat(43);
+    // Alive when the request started, but ended before the decision.
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 30_000) });
+    const decidedAt = new Date(now.getTime() + 40_000);
+    tx.liveViewerSession.count.mockResolvedValue(2);
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now, clock: () => decidedAt }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
+    expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+
+    // A clock behind the request's start never moves the decision earlier.
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 3_000) });
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now, clock: () => new Date(now.getTime() - 60_000) }))
+      .rejects.toMatchObject({ code: "viewer_limit_reached" });
   });
 
   it("revives its own expired session only when a seat is free, keeping the token (A12-05)", async () => {
@@ -495,7 +531,8 @@ describe("renewal with a verified pass (A12-05)", () => {
         vendorId: "vendor-1",
         liveId: "live-1",
         tokenHash: hashLiveViewerToken(token),
-        expiresAt: { gt: now },
+        // Review m-1: still more than the safety margin from its end.
+        expiresAt: { gt: new Date(now.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS) },
       },
       data: { lastSeenAt: now, expiresAt: result.expiresAt },
     });
@@ -511,6 +548,17 @@ describe("renewal with a verified pass (A12-05)", () => {
     await expect(admitLiveViewer(db, { ...renewalInput, token: "not-a-token" })).rejects.toMatchObject({ code: "renewal_session_missing" });
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+  });
+
+  it("checks the row against a time read again right before the update (review m-1)", async () => {
+    const decidedAt = new Date(now.getTime() + 2_500);
+    const result = await admitLiveViewer(db, { ...renewalInput, clock: () => decidedAt });
+
+    expect(result.expiresAt).toEqual(new Date(decidedAt.getTime() + LIVE_VIEWER_SESSION_TTL_MS));
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ expiresAt: { gt: new Date(decidedAt.getTime() + LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS) } }),
+      data: { lastSeenAt: decidedAt, expiresAt: result.expiresAt },
+    }));
   });
 
   it("re-checks every entitlement before extending the row", async () => {

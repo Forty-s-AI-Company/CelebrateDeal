@@ -759,6 +759,20 @@ describe("LivePlayback checkout", () => {
       cleanupHookEffects();
     });
 
+    it("still stops at the admission's end when its expiry timer fires early, with no failure to notice it (review n-1)", async () => {
+      // The renewal never settles, even when aborted: no transient failure ever arrives.
+      stubAdmission(() => new Promise(() => undefined));
+      await startAdmitted();
+      // The wall clock is set back 20 s, so the expiry timer (80 s) fires before the admission's end.
+      vi.setSystemTime(Date.now() - 20_000);
+
+      await advance(81_000);
+      expect(renderAdmissionPlayback().admissionStatus).toBe("admitted");
+      await advance(20_000);
+      expect(renderAdmissionPlayback()).toEqual({ admissionStatus: "blocked", playbackSource: null });
+      cleanupHookEffects();
+    });
+
     it.each([
       ["a refusal marked not retryable (viewer cap, quota, entitlement)", () => answer(429, { error: "Playback temporarily unavailable", retryable: false })],
       ["a Live that is gone", () => answer(404, { error: "Playback source not found", retryable: false })],
