@@ -134,6 +134,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: "Not found" });
     expect(mocks.findMembership).not.toHaveBeenCalled();
+    expect(mocks.recordConsent).not.toHaveBeenCalled();
   });
 
   it("rejects a source SHA mismatch without DB access", async () => {
@@ -165,6 +166,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
 
     mocks.findMembership.mockClear();
     mocks.createSession.mockClear();
+    mocks.recordConsent.mockClear();
     const contentRequest = new Request(
       "https://celebrate-deal-staging.carry-digital-nomad.in.net/api/admin/ops/payuni/wp4-session",
       {
@@ -182,6 +184,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
     expect(response.status).toBe(404);
     expect(contentRequest.bodyUsed).toBe(true);
     expect(mocks.findMembership).not.toHaveBeenCalled();
+    expect(mocks.recordConsent).not.toHaveBeenCalled();
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
