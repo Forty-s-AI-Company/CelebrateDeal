@@ -270,14 +270,15 @@ owner 2026-12-12「要」（第十三批）。高風險項獨立審查，同一�
 
 | 序 | ID | 項目 | 狀態 |
 |---|---|---|---|
-| 1 | A13-01 | 上線演練可回滾到較舊的 commit（驗證舊程式配新 schema，A11-01 未驗證項） | 進行中 |
-| 2 | A13-02 | staging 影片永久刪除實測（Cloudflare 已刪除 uid 的 404／10003，A8-09 未驗證項） | 進行中 |
-| 3 | A13-03 | 寄信用量與稽核查詢索引；移除被取代的稽核索引（WO-B10、WO-D5、A8-05 後續） | 進行中 |
-| 4 | A13-04 | 觀眾入場錯誤監控節流（A12-05 NIT-2）；壓測腳本改讀 `retryable` 並輸出可查紀錄的資訊 | 進行中 |
-| 5 | A13-05 | 稽核紀錄電話遮蔽補齊、id 不誤遮、商家清單上限（WO-D5 後續） | 進行中 |
+| 1 | A13-01 | 上線演練可回滾到較舊的 commit（驗證舊程式配新 schema，A11-01 未驗證項） | 已完成 [#849](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/849)（已審查＋複查）。2026-12-13 run 49009491174 PASS：回滾目標 bbf239e4（#851，A13-03 兩支 migration 之前），中間 2 支登記為相容；舊程式在新 schema 健康檢查通過；回滾 25.2 秒、切回 1.5 秒；備份還原 179 表／3,532 列一致。後續：偵測盲點（REVOKE、FORCE RLS、CREATE POLICY、新表 RESTRICT 指向既有表，審查複查 MINOR-1）|
+| 2 | A13-02 | staging 影片永久刪除實測（Cloudflare 已刪除 uid 的 404／10003，A8-09 未驗證項） | 已完成 [#850](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/850)（已審查＋複查）。2026-12-13 run 49003788187 PASS：已刪除的 uid 讀取與再刪除都回 404＋10003、程式判為已不存在；錯誤帳號回 403＋10000、判為錯誤；成功刪除回 200 空 body、判為已刪除；測試影片已清除 |
+| 3 | A13-03 | 寄信用量與稽核查詢索引；移除被取代的稽核索引（WO-B10、WO-D5、A8-05 後續） | 已完成 [#848](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/848)（已審查）。前兩個索引 A8-05 已加；本次以 preflight＋`DROP INDEX CONCURRENTLY` 刪除舊稽核索引，staging 已套用（migration `20261212130000`、`20261212130100`）。**Production：部署前唯讀確認新索引 `indisvalid`；drop 失敗需 owner 手動 resolve** |
+| 4 | A13-04 | 觀眾入場錯誤監控節流（A12-05 NIT-2）；壓測腳本改讀 `retryable` 並輸出可查紀錄的資訊 | 已完成 [#845](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/845) |
+| 5 | A13-05 | 稽核紀錄電話遮蔽補齊、id 不誤遮、商家清單上限（WO-D5 後續） | 已完成 [#846](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/846)（含修正偶發失敗的稽核 DB 測試） |
 | 6 | A13-06 | 查證「尚未判斷」F-059、F-015、F-137、F-148 | 已完成（報告在本機 `docs/review-2026-12/a13-06-open-questions.md`）。F-015（快取不會串到別人、發布後即更新）、F-148 結案；F-137 權限面無問題，剩 CI 重複執行與 DB 併發測試覆蓋率門檻未生效（A13-08）；F-059 需 owner 決定（掛 D-37，見 C 段）；新發現 N-1～N-3 |
-| 7 | A13-07 | staging 重跑壓測並當場查紀錄；觀眾熱路徑延遲分析與改善 | 待做 |
-| 8 | A13-08 | workflow checkout 加 `persist-credentials: false`（N-3）；`test:db:concurrency` 啟用覆蓋率門檻（F-137 剩餘，不得調低門檻） | persist-credentials 已做（分支 `ai/a13-08-ci-hygiene`）。覆蓋率門檻未做：加覆蓋率後全套 DB 測試本機跑超過 50 分鐘仍未完成，遠超 CI 該步驟 20 分鐘上限；後續要先在 CI 量基準，再決定拆獨立 job（約 90 分鐘）或只在 master push 跑 |
+| 7 | A13-07 | staging 重跑壓測並當場查紀錄；觀眾熱路徑延遲分析與改善 | 已完成 [#852](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/852)（已審查）＋ A13-09。本機模擬觀看分鐘回報 p95 9.7 秒 → 0.74 秒。2026-12-13 staging 重跑壓測 run 49008363389（50 觀眾、10 結帳）：功能全部正常、**500 由 5 次降為 0**；入場 7 次為可重試的 503（預期行為）；仍 FAIL（p95 入場 4.3 秒、互動更新 2.4 秒、觀看分鐘 4.35 秒、提問 4.8 秒、取號 3.9 秒；連 p50 都 1～2 秒，請求經 iad1 轉 hnd1，判斷以測試站免費方案與跨區往返為主）。Vercel 查不到程式錯誤紀錄（錯誤走 Sentry）。後續：提問的忙碌 503 缺 `retryable` 被歸為 server_error；首次入場 Serializable 同時湧入衝突（需設計決定）；續期 3 次 Upstash 合併；正式規格再壓測（C-26） |
+| 8 | A13-08 | workflow checkout 加 `persist-credentials: false`（N-3）；`test:db:concurrency` 啟用覆蓋率門檻（F-137 剩餘，不得調低門檻） | 部分完成 [#847](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/847)：checkout 已設 `persist-credentials: false`。覆蓋率門檻未做：加覆蓋率後全套 DB 測試本機跑超過 50 分鐘仍未完成，遠超 CI 該步驟 20 分鐘上限；後續要先在 CI 量基準，再決定拆獨立 job 或只在 master push 跑 |
+| 9 | A13-09 | 觀眾熱路徑遇到連線池忙碌（Prisma P2028／P2024）改回可重試 503，不再當 500 | 已完成 [#853](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/853) |
 
 ## B. 需要 owner 先做產品決定
 
@@ -321,7 +322,7 @@ owner 2026-12-12「要」（第十三批）。高風險項獨立審查，同一�
 | A7-02／A7-07／A7-08 上 Production | 三支以上 migration 必須先跑完 Production migrate 才能部署新程式（否則寄信與商家讀寫會失敗）；隨 Production 部署授權一起處理 |
 | A7-07 舊密碼雜湊 | 欄位已改固定值，但既有資料庫備份仍含舊雜湊；備份到期輪替後才完全消失，不需動作，只需知悉 |
 | A8-04／A8-05 上 Production | 先依 `docs/operations/prisma-migration-guards-runbook.md` §9 唯讀查詢負庫存並記錄，再跑 Production migrate，最後部署程式；隨 Production 部署授權一起處理 |
-| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式。A13-02 起不需要另外準備測試影片：合併並部署到 staging 後手動跑 `staging-stream-delete-smoke.yml`（自建合成影片、走 App 刪除、記錄實際狀態碼與錯誤碼），步驟見 `docs/operations/stream-video-delete-smoke-runbook.md`；結果 PASS 才算驗證完成 |
+| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式。A13-02 起不需要另外準備測試影片：合併並部署到 staging 後手動跑 `staging-stream-delete-smoke.yml`（自建合成影片、走 App 刪除、記錄實際狀態碼與錯誤碼），步驟見 `docs/operations/stream-video-delete-smoke-runbook.md`；結果 PASS 才算驗證完成。✅ 2026-12-13 run 49003788187 PASS（404＋10003 假設成立），剩正式站部署 |
 | A8-02 限流故障演練 | 在 staging 暫時把 `UPSTASH_REDIS_REST_URL` 改成無效值：確認登入、結帳可用、重設密碼回 503、Sentry 收到告警，再改回（Vercel 環境變數由 owner 或授權後操作）；Upstash 升付費方案並設用量告警；封測協議受託處理者清單補 Upstash |
 | A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
 | A9-06 影片自動重試在 Production 執行 | 部署新版排程 Worker（先部署 Worker、再部署 App），Worker 會每日呼叫 `/api/jobs/video-deletion-retry` |
