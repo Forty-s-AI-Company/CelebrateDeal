@@ -246,9 +246,13 @@ describe("actor filters in unusual phone spellings (A9-04, PostgreSQL)", () => {
     const written = await db.auditLog.findMany({ where: { actorId: viewer.userId } });
     expect(written).toHaveLength(1);
     expect(written[0]?.after).toMatchObject({ actorFilterKind: "masked", actorFilterLength: phone.length });
-    // Generated cuids (row id, vendor id) are random base36 and can contain "912" or
-    // "345" by chance; strip those ids so only what the page itself stored is checked.
-    const stored = withoutGeneratedIds(JSON.stringify(written), [vendorA.id, ...written.map((row) => row.id)]);
+    // Check only the columns the page fills from its own input. The row id and
+    // vendor id are random cuids, and createdAt is the write time (13:34:5x or
+    // ".912" ms would match "345"/"912" by chance), so none of them are scanned.
+    const stored = withoutGeneratedIds(
+      JSON.stringify(written.map((row) => ({ actorId: row.actorId, actorLabel: row.actorLabel, action: row.action, targetType: row.targetType, targetId: row.targetId, before: row.before, after: row.after }))),
+      [vendorA.id],
+    );
     expect(stored).not.toContain(phone);
     expect(stored).not.toContain("345");
     expect(stored).not.toContain("912");
