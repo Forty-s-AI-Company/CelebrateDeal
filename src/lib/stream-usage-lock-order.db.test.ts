@@ -70,7 +70,7 @@ describe("stream usage counter lock order on PostgreSQL (A13-07)", () => {
 
     expect(result.duplicate).toBe(false);
     const update = statements.findIndex(isCounterUpdate);
-    const ledgerInsert = statements.findIndex((sql) => sql.startsWith("INSERT INTO \"public\".\"StreamUsageLedgerEntry\""));
+    const ledgerInsert = statements.findIndex((sql) => sql.startsWith("INSERT INTO") && sql.includes("\"StreamUsageLedgerEntry\""));
     expect(update).toBeGreaterThan(-1);
     expect(ledgerInsert).toBeGreaterThan(-1);
     expect(ledgerInsert).toBeLessThan(update);

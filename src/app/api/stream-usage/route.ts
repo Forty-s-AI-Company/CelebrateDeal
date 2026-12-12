@@ -67,22 +67,22 @@ export async function POST(request: Request) {
     const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
     if (!token) return admissionRequiredResponse();
 
-    // A13-07: the admission check and the heartbeat's own reads are
-    // independent, so they run at once. Nothing is written, and no read
-    // result is answered, until the viewer's session is confirmed active.
-    const [admission, preparation] = await Promise.allSettled([
-      hasActiveLiveViewerSession(getDb(), {
-        vendorId: parsed.data.vendorId,
-        liveId: parsed.data.liveId,
-        token,
-      }),
-      prepareStreamUsageHeartbeat(parsed.data),
-    ]);
-    if (admission.status === "rejected") throw admission.reason;
-    if (!admission.value) return admissionRequiredResponse();
-    if (preparation.status === "rejected") throw preparation.reason;
+    // A13-07: the heartbeat's own reads start alongside the admission check,
+    // but only an admitted viewer waits for them: a refused one gets its 403
+    // as soon as the session check answers (review MINOR-1), so the answer's
+    // timing says nothing about the Live or page. Nothing is written, and no
+    // read result is answered, until the session is confirmed active.
+    const preparation = prepareStreamUsageHeartbeat(parsed.data);
+    // Handled here too: after a 403 or a failed session check nobody awaits it.
+    preparation.catch(() => undefined);
+    const admitted = await hasActiveLiveViewerSession(getDb(), {
+      vendorId: parsed.data.vendorId,
+      liveId: parsed.data.liveId,
+      token,
+    });
+    if (!admitted) return admissionRequiredResponse();
 
-    const result = await recordPreparedStreamUsage(preparation.value);
+    const result = await recordPreparedStreamUsage(await preparation);
     return NextResponse.json({ ok: true, duplicate: result.duplicate });
   } catch (error) {
     if (error instanceof StreamUsageValidationError) return errorResponse(error);

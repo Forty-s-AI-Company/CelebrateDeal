@@ -81,7 +81,7 @@ describe("POST /api/stream-usage", () => {
     expect(mocks.recordPreparedStreamUsage).toHaveBeenCalledWith(prepared);
   });
 
-  it("checks admission and prepares the heartbeat at once, writing only once admitted (A13-07)", async () => {
+  it("starts the heartbeat's reads with the admission check, writing only once admitted (A13-07)", async () => {
     let admit: (value: boolean) => void = () => undefined;
     mocks.hasActiveLiveViewerSession.mockReturnValueOnce(new Promise<boolean>((resolve) => { admit = resolve; }));
 
@@ -101,6 +101,32 @@ describe("POST /api/stream-usage", () => {
     const response = await POST(request());
 
     expect(response.status).toBe(403);
+    expect(mocks.recordPreparedStreamUsage).not.toHaveBeenCalled();
+  });
+
+  it("answers a refused viewer at once, without waiting for the heartbeat's own reads (review MINOR-1)", async () => {
+    mocks.hasActiveLiveViewerSession.mockResolvedValue(false);
+    let finishReads: (value: unknown) => void = () => undefined;
+    mocks.prepareStreamUsageHeartbeat.mockReturnValueOnce(new Promise((resolve) => { finishReads = resolve; }));
+
+    // The reads never finish before the answer: a 403 that waited for them would time out here.
+    const response = await POST(request());
+
+    expect(response.status).toBe(403);
+    expect(mocks.recordPreparedStreamUsage).not.toHaveBeenCalled();
+    finishReads(prepared);
+  });
+
+  it("leaves no unhandled rejection when the reads fail after the session check already failed", async () => {
+    mocks.hasActiveLiveViewerSession.mockRejectedValueOnce(new Error("database detail"));
+    let failReads: (reason: unknown) => void = () => undefined;
+    mocks.prepareStreamUsageHeartbeat.mockReturnValueOnce(new Promise((_resolve, reject) => { failReads = reject; }));
+
+    const response = await POST(request());
+    expect(response.status).toBe(500);
+    // Rejected after the route already answered; Vitest fails the run on an unhandled rejection.
+    failReads(new mocks.StreamUsageValidationError("live_not_found"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mocks.recordPreparedStreamUsage).not.toHaveBeenCalled();
   });
 

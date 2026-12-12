@@ -1410,6 +1410,7 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
   - 有成員或頁面額度：成員／頁面額度檢查要加總本月帳本，靠先拿到的計數列鎖排隊，所以維持「預留 → 檢查 → 寫入」。
   - 月初第一個心跳的播種（`reserveVendorStreamSeconds` 的 `INSERT ... SELECT SUM(ledger)`）新增 `seedExcludingEventId`：同一交易已經寫入的本次帳本列不計入播種總和，本次秒數只加一次。
 - 交易外的讀取（`prepareStreamUsageHeartbeat`）：Live、同 eventId 的既有帳本列、`VendorUsageLimit` 同時讀取；交易本來就是 READ COMMITTED，這些讀取在交易內也沒有更強的保證。同 eventId 重送在讀取階段就回 `duplicate`，不開交易、不碰計數列；兩個同 eventId 併發時，後到者在帳本唯一索引上等前者 COMMIT 後得到 P2002，照舊以勝出列回答。錯誤順序不變（Live → 來源頁 → 重送比對 → 權益撤銷）。
-- `/api/stream-usage`：入場 session 檢查與上述讀取同時執行，但寫入（`recordPreparedStreamUsage`）只在 session 確認有效後才做；沒有有效 session 一律先回 403，不回讀取結果的錯誤。
+- `/api/stream-usage`：上述讀取與入場 session 檢查同時開始，但只有 session 確認有效後才等讀取結果並寫入（`recordPreparedStreamUsage`）。沒有有效 session 時，session 檢查一回來就回 403，不等讀取，也不回讀取結果的錯誤；所以 403 的回應時間不會透露 Live 或頁面是否存在（審查 MINOR-1）。讀取的 promise 先接好 catch，被丟下時不會變成 unhandled rejection。
 - 鎖順序：一般路徑是「帳本 eventId 唯一索引 → 計數列」，額度路徑是「計數列 → 帳本」。只有同一 eventId 剛好同時走兩種路徑（同一直播的額度設定在兩個請求之間被改）才可能死結；PostgreSQL 偵測後回 40P01，`runUsageTransaction` 重試，第二次會以重送處理。
+- 已知的短暫超出（審查 MINOR-2）：直播進行中新增成員或頁面額度的那一刻，已經讀到舊設定的心跳走一般路徑（先寫帳本、後鎖計數列），讀到新設定的心跳走額度路徑（先鎖計數列、再加總帳本），後者看不到前者還沒 COMMIT 的帳本列。所以這兩種額度可能短暫超出，上限是「當下處理中的心跳數 × 60 秒」，只發生在設定切換那一刻，之後的心跳都會依新設定先鎖再檢查。商家方案的總額度（計數列的條件式 `UPDATE`）不受影響。
 - 測試：`src/lib/stream-usage-lock-order.db.test.ts`（記錄實際 SQL：一般心跳的計數列 `UPDATE` 之後只剩 `COMMIT`、帳本 `INSERT` 在它之前、`BEGIN` 之前只有 `SELECT`；重送不開交易也不碰計數列；月初播種只算一次本次秒數；額度不足時帳本與分配列回滾；只有本次秒數只算一次才放得進額度的第一個心跳會被放行）、`src/lib/stream-usage-counter.db.test.ts`（既有 20 併發、恰好用完額度、播種、同 eventId 併發）、`src/lib/stream-usage.test.ts`、`src/app/api/stream-usage/route.test.ts`。

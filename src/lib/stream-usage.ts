@@ -356,6 +356,11 @@ export type PreparedStreamUsage =
  * another; under READ COMMITTED none of them had a stronger guarantee inside
  * the write transaction than here. Errors keep their former order: live,
  * source page, replay, then a revoked entitlement.
+ *
+ * The plan limits and a revoked entitlement are read before the transaction,
+ * so a revocation or downgrade at that instant can still let each heartbeat
+ * already in flight record its own at most 60 seconds; later heartbeats are
+ * refused here and at admission.
  */
 export async function prepareStreamUsageHeartbeat(input: StreamUsageHeartbeatInput): Promise<PreparedStreamUsage> {
   assertUsageInput(input.eventId, input.watchSeconds);
