@@ -306,7 +306,7 @@ owner 2026-12-12「開始第十二批」。高風險項獨立審查（A12-01、A
 | A7-02／A7-07／A7-08 上 Production | 三支以上 migration 必須先跑完 Production migrate 才能部署新程式（否則寄信與商家讀寫會失敗）；隨 Production 部署授權一起處理 |
 | A7-07 舊密碼雜湊 | 欄位已改固定值，但既有資料庫備份仍含舊雜湊；備份到期輪替後才完全消失，不需動作，只需知悉 |
 | A8-04／A8-05 上 Production | 先依 `docs/operations/prisma-migration-guards-runbook.md` §9 唯讀查詢負庫存並記錄，再跑 Production migrate，最後部署程式；隨 Production 部署授權一起處理 |
-| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式；需要可刪的測試影片 |
+| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式。A13-02 起不需要另外準備測試影片：合併並部署到 staging 後手動跑 `staging-stream-delete-smoke.yml`（自建合成影片、走 App 刪除、記錄實際狀態碼與錯誤碼），步驟見 `docs/operations/stream-video-delete-smoke-runbook.md`；結果 PASS 才算驗證完成 |
 | A8-02 限流故障演練 | 在 staging 暫時把 `UPSTASH_REDIS_REST_URL` 改成無效值：確認登入、結帳可用、重設密碼回 503、Sentry 收到告警，再改回（Vercel 環境變數由 owner 或授權後操作）；Upstash 升付費方案並設用量告警；封測協議受託處理者清單補 Upstash |
 | A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
 | A9-06 影片自動重試在 Production 執行 | 部署新版排程 Worker（先部署 Worker、再部署 App），Worker 會每日呼叫 `/api/jobs/video-deletion-retry` |
