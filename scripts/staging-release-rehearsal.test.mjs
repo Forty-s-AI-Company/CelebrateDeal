@@ -677,6 +677,20 @@ test("rollback-check is a no-op without a target and otherwise reports the check
   const refused = runRollbackCheck({ SOURCE_SHA: NEW.sha, ROLLBACK_TARGET_SHA: "refs/pull/1/head" }, untouched);
   assert.equal(refused.code, 1);
   assert.equal(refused.receipt.failure, "REHEARSAL_ROLLBACK_TARGET_INVALID not-40-hex");
+  assert.match(rollbackCheckSummary(refused.receipt), /FAILED[\s\S]*檢查沒有完成/u);
+
+  // The git check itself (with a fake git answering like a repository) feeds the receipt and the outputs.
+  const listed = rollbackCheckSummary({
+    result: "FAILED", failure: "REHEARSAL_ROLLBACK_SCHEMA_INCOMPATIBLE", sourceSha: NEW.sha, targetSha: ROLLBACK.sha,
+    migrations: [
+      { name: "20261211103000_policy_consent_copy_email", status: "ADDITIVE", findings: [], reason: null, requiresTargetMigration: null },
+      { name: "20261212100000_user_email_change_request_verified_by_required", status: "BLOCKED_REQUIRES", findings: [], reason: "needs A9-02", requiresTargetMigration: "20261210101000_user_email_change_request_verified_by" },
+      { name: "20261213000000_drop_legacy", status: "BLOCKED_UNREVIEWED", findings: ["DROP_COLUMN"], reason: null, requiresTargetMigration: null },
+    ],
+  });
+  assert.match(listed, /兩者之間新增的 migration：3 條/u);
+  assert.match(listed, /回滾目標太舊，缺少它需要的 migration；需要回滾目標已有 `20261210101000_user_email_change_request_verified_by`；登記說明：needs A9-02/u);
+  assert.match(listed, /尚未審查登記；語句：DROP_COLUMN/u);
   assert.deepEqual(refused.outputs, { target_sha: "", migrations: "", migration_count: "0" });
 });
 

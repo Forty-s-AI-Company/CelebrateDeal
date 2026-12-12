@@ -137,7 +137,7 @@ gh workflow run staging-release-rehearsal.yml --ref master -f rollback_target_sh
 
 | 判斷 | 意思 | 結果 |
 |---|---|---|
-| `ADDITIVE` | 沒有登記、也沒有下列語句：只新增表、欄位、索引等 | 通過 |
+| `ADDITIVE` | 沒有登記、也沒有下列語句（多半是新增表、欄位、索引，或一般資料修正） | 通過 |
 | `REVIEWED_COMPATIBLE` | `prisma/rollback-compatibility.json` 登記為相容，或登記為「需要回滾目標已有某條 migration」而目標確實有 | 通過 |
 | `BLOCKED_INCOMPATIBLE` | 登記為舊程式不相容 | **失敗** |
 | `BLOCKED_REQUIRES` | 登記為需要某條較早的 migration，但回滾目標比它還舊（例如 `20261212100000` 需要目標已含 A9-02 的 `20261210101000`） | **失敗**：換一個較新的回滾目標 |

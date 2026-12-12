@@ -998,7 +998,7 @@ const MODE_TEXT = {
 };
 
 const MIGRATION_STATUS_TEXT = {
-  ADDITIVE: "只新增，舊程式不受影響",
+  ADDITIVE: "未登記、沒有破壞性語句（新增表、欄位、索引等）",
   REVIEWED_COMPATIBLE: "已審查：舊程式可用",
   BLOCKED_INCOMPATIBLE: "已登記為舊程式不相容",
   BLOCKED_REQUIRES: "回滾目標太舊，缺少它需要的 migration",
@@ -1061,7 +1061,9 @@ export function rollbackCheckSummary(receipt) {
     `- 結果：**${receipt.result}**${receipt.failure ? `（\`${receipt.failure}\`）` : ""}`,
     `- 這次部署的 commit：\`${receipt.sourceSha ?? "—"}\``,
     `- 回滾目標 commit：\`${receipt.targetSha ?? "—"}\``,
-    `- 兩者之間新增的 migration：${receipt.migrations?.length ?? 0} 條${rows.length ? "" : "（沒有：回滾只會驗到舊程式本身，沒有驗到新 schema）"}`,
+    receipt.targetSha === null
+      ? "- 兩者之間新增的 migration：檢查沒有完成（見上面的失敗代碼）"
+      : `- 兩者之間新增的 migration：${receipt.migrations?.length ?? 0} 條${rows.length ? "" : "（沒有：回滾只會驗到舊程式本身，沒有驗到新 schema）"}`,
     ...rows,
     "",
   ].join("\n");
