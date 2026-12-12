@@ -47,7 +47,7 @@ export default async function VideoPreviewPage({ params }: { params: Promise<{ i
           <h2 className="text-lg font-semibold text-slate-950">播放檢查</h2>
           <dl className="mt-4 grid gap-3 text-sm">
             <div className="flex justify-between gap-4"><dt className="text-slate-500">目前狀態</dt><dd className="font-semibold">{statusLabels[video.status] ?? "未知狀態"}</dd></div>
-            <div className="flex justify-between gap-4"><dt className="text-slate-500">播放來源</dt><dd className="font-semibold">{video.sourceType === "cloudflare_stream" ? "Cloudflare Stream" : "外部影片"}</dd></div>
+            <div className="flex justify-between gap-4"><dt className="text-slate-500">播放來源</dt><dd className="font-semibold">{video.sourceType === "cloudflare_stream" ? "Cloudflare 影片服務" : "外部影片"}</dd></div>
           </dl>
           {video.status === "archived" ? <p role="alert" className="mt-5 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-900">這支影片已封存，只提供預覽，不建議綁定新的直播場次。</p> : null}
           {!canRenderPlayer ? <p role="alert" className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">影片來源尚未準備好，系統已安全停止載入。</p> : null}

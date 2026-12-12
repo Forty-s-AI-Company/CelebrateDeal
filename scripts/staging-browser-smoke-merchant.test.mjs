@@ -17,6 +17,8 @@ import {
   pageContentLoadedInPage,
   parseBrowserChecks,
   runMerchantA10PageChecks,
+  USER_CONTENT_ATTRIBUTE,
+  USER_CONTENT_HIDE_CSS,
   VIDEO_RETRY_EXHAUSTED_TEXT,
 } from "./staging-browser-smoke-merchant.mjs";
 
@@ -78,6 +80,7 @@ function fakePage({ texts = {}, headings = {}, overflow = 0, status = 200, final
   let current = ORIGIN;
   const viewports = [];
   const visited = [];
+  const styles = [];
   const page = {
     viewports,
     visited,
@@ -92,6 +95,8 @@ function fakePage({ texts = {}, headings = {}, overflow = 0, status = 200, final
       }
       return { allInnerTexts: async () => headings[path] ?? ["帳單"] };
     },
+    styles,
+    addStyleTag: async ({ content }) => { styles.push(content); },
     evaluate: async () => overflow,
     waitForFunction: async (fn) => {
       assert.equal(fn, pageContentLoadedInPage);
@@ -144,6 +149,31 @@ test("billing copy scan flags English status words and English headings only on 
   assert.equal(by.dashboard.scanned, false);
   assert.equal(by.dashboard.forbiddenTermHits, 0);
   assert.equal(by.dashboard.pass, true);
+});
+
+test("scanned pages hide merchant-entered titles and plan names before reading; other pages are untouched", async () => {
+  const page = fakePage();
+  const results = await runMerchantA10PageChecks(page, { origin: ORIGIN, targetHost: ALIAS, viewport: { id: "desktop" }, classifyFinalPath });
+  const scannedCount = results.filter((item) => item.scanned).length;
+  assert.equal(scannedCount, MERCHANT_A10_PAGES.filter((entry) => entry.scanCopy).length);
+  assert.equal(page.styles.length, scannedCount, "one style injection per scanned page, none for dashboard/products");
+  assert.ok(page.styles.every((css) => css === USER_CONTENT_HIDE_CSS));
+  assert.equal(USER_CONTENT_HIDE_CSS, `[${USER_CONTENT_ATTRIBUTE}]{display:none !important}`);
+  // The page's own copy is still scanned in full: an English word outside user content keeps failing.
+  const dirty = await runMerchantA10PageChecks(fakePage({ texts: { "/videos": "影片素材\n來源：Cloudflare Stream" } }), { origin: ORIGIN, targetHost: ALIAS, viewport: { id: "desktop" }, classifyFinalPath, pages: [MERCHANT_A10_PAGES.find((entry) => entry.id === "videos")] });
+  assert.equal(dirty[0].forbiddenTermHits, 1);
+  assert.equal(dirty[0].pass, false);
+});
+
+test("video titles and plan names are marked as user content; the video source label is Chinese", () => {
+  const videos = readFileSync(new URL("../src/app/(app)/videos/page.tsx", import.meta.url), "utf8");
+  assert.match(videos, /<h2 data-user-content [^>]*>\{video\.title\}<\/h2>/u);
+  assert.ok(videos.includes('"Cloudflare 影片服務"') && !videos.includes('"Cloudflare Stream"'));
+  const plans = readFileSync(new URL("../src/app/(app)/billing/plans/page.tsx", import.meta.url), "utf8");
+  assert.match(plans, /<h2 data-user-content [^>]*>\{plan\.name\}<\/h2>/u);
+  // Only those two elements carry the attribute, or the scan would be blind to page copy.
+  assert.equal((videos.match(/data-user-content/gu) ?? []).length, 1);
+  assert.equal((plans.match(/data-user-content/gu) ?? []).length, 1);
 });
 
 test("mobile pass uses 375px and fails on horizontal overflow beyond rounding", async () => {

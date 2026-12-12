@@ -157,12 +157,12 @@ export default async function VideosPage({
                   <VideoThumbnail title={video.title} thumbnailUrl={signedVideoUrlOrNull(video, { vendorId: vendor.id, kind: "thumbnail" })} />
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="font-semibold text-slate-950 [overflow-wrap:anywhere]">{video.title}</h2>
+                      <h2 data-user-content className="font-semibold text-slate-950 [overflow-wrap:anywhere]">{video.title}</h2>
                       <Badge tone={statusTone(video.status)}>{knownStatus ? statusLabels[knownStatus] : "未知狀態"}</Badge>
                     </div>
                     <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-slate-500">
                       <div><dt className="inline">影片長度：</dt><dd className="inline">{formatDuration(video.durationSec)}</dd></div>
-                      <div><dt className="inline">來源：</dt><dd className="inline">{video.sourceType === "cloudflare_stream" ? "Cloudflare Stream" : "外部影片"}</dd></div>
+                      <div><dt className="inline">來源：</dt><dd className="inline">{video.sourceType === "cloudflare_stream" ? "Cloudflare 影片服務" : "外部影片"}</dd></div>
                     </dl>
                     {video.status === "deleting" ? (
                       <p role="status" className={`mt-2 text-sm ${exhaustedVideoIds.has(video.id) ? "font-medium text-red-700" : "text-slate-600"}`}>
