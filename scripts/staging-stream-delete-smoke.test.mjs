@@ -211,7 +211,34 @@ test("an unexpected delete endpoint answer is rejected without copying its field
   assert.equal(receipt.cleanup, "DONE");
 });
 
+test("a shared uid skips the probes and the run fails with that reason (no Cloudflare evidence)", async () => {
+  const shared = deleteAnswer({ deletion: { outcome: "deleted", provider: "shared", alreadyDeleted: false },
+    firstDelete: null, probes: null, probesSkipped: "shared_uid" });
+  const { calls, dependencies } = harness({ deleteAnswers: [shared] });
+  const receipt = await runStagingStreamDeleteSmoke(env, dependencies);
+  assert.equal(receipt.result, "FAIL");
+  assert.equal(receipt.reason, "PROBES_SKIPPED_SHARED_UID");
+  assert.equal(receipt.probesSkipped, "shared_uid");
+  assert.equal(receipt.repeatDelete, null);
+  assert.equal(receipt.cleanup, "DONE");
+  assert.equal(deleteCalls(calls).length, 1);
+});
+
+test("when the first delete call times out, the cleanup call's evidence is kept but the run stays FAIL", async () => {
+  const { dependencies } = harness({ deleteAnswers: [() => new Response("", { status: 504 }), deleteAnswer()] });
+  const receipt = await runStagingStreamDeleteSmoke(env, dependencies);
+  assert.equal(receipt.result, "FAIL");
+  assert.equal(receipt.reason, "DELETE_SMOKE_REJECTED");
+  assert.equal(receipt.cleanup, "DONE");
+  assert.deepEqual(receipt.repeatDelete, { ...shape(404, [10003]), interpretedAs: "not_found" });
+  assert.equal(receipt.dbState.status, "deleted");
+  assert.equal(receipt.appDeletion.provider, "deleted");
+});
+
 test("sanitizers keep only fixed fields and bounded codes", () => {
+  assert.equal(sanitizeDeleteSmokeResponse({ ...deleteAnswer(), probesSkipped: "other" }), null);
+  assert.equal(sanitizeDeleteSmokeResponse({ ...deleteAnswer(), probesSkipped: "shared_uid" }), null);
+  assert.equal(sanitizeDeleteSmokeResponse({ ...deleteAnswer(), probes: null, probesSkipped: "shared_uid" }).probesSkipped, "shared_uid");
   assert.deepEqual(sanitizeProbe({ httpStatus: 404, bodyKind: "json", success: false, errorCodes: [10003], resultKind: "absent", interpretedAs: "not_found", extra: "x" }),
     { httpStatus: 404, bodyKind: "json", success: false, errorCodes: [10003], resultKind: "absent", interpretedAs: "not_found" });
   assert.deepEqual(sanitizeProbe({ network: true }), { network: true });

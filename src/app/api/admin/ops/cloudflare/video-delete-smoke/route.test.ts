@@ -26,7 +26,14 @@ beforeEach(() => {
   vi.stubEnv("OPS_SMOKE_SECRET", smokeSecret);
   vi.stubEnv("JOB_SECRET", "test-fixture-job-secret-0123456789");
   vi.stubEnv("SMOKE_VENDOR_ID", "vendor-smoke");
+  // The fixed staging project binding (same values as WP4_STAGING_BINDING and the staging Supabase ref).
   vi.stubEnv("VERCEL_ENV", "preview");
+  vi.stubEnv("VERCEL_PROJECT_ID", "prj_3d4ib8cXrF3f3HsqdSwfabpBWvZn");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://celebrate-deal-staging.carry-digital-nomad.in.net");
+  vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://ocbugvgojrunvenozsbx.supabase.co");
+  vi.stubEnv("DATABASE_URL", "postgresql:" + "//postgres.ocbugvgojrunvenozsbx:synthetic@aws-0-ap-northeast-1.pooler.supabase.com/postgres");
+  vi.stubEnv("DIRECT_URL", "postgresql:" + "//postgres:synthetic@db.ocbugvgojrunvenozsbx.supabase.co/postgres");
+  vi.stubEnv("STAGING_DATABASE_URL", "postgresql:" + "//postgres:synthetic@db.ocbugvgojrunvenozsbx.supabase.co/postgres");
 });
 
 afterEach(() => vi.unstubAllEnvs());
@@ -42,10 +49,21 @@ describe("POST /api/admin/ops/cloudflare/video-delete-smoke", () => {
     },
   );
 
-  it.each([["production"], ["development"], [""]])("answers 404 outside a Preview deployment (VERCEL_ENV=%s)", async (vercelEnv) => {
-    vi.stubEnv("VERCEL_ENV", vercelEnv);
-    const response = await POST(request({ videoId: "video-1", expectedUid: uid }));
-    expect(response.status).toBe(404);
+  it.each([
+    ["Production", "VERCEL_ENV", "production"],
+    ["development", "VERCEL_ENV", "development"],
+    ["no Vercel environment", "VERCEL_ENV", ""],
+    ["a Preview of another Vercel project (e.g. the Production project)", "VERCEL_PROJECT_ID", "prj_other_project"],
+    ["a Preview without a project id", "VERCEL_PROJECT_ID", ""],
+    ["a Preview with another app origin", "NEXT_PUBLIC_APP_URL", "https://celebratedeal.example"],
+    ["a Preview whose database is not staging", "DATABASE_URL", "postgresql://postgres:synthetic@db.otherproject.supabase.co/postgres"],
+    ["a Preview without STAGING_DATABASE_URL", "STAGING_DATABASE_URL", ""],
+  ])("answers 404 for %s, before authentication, the body or the database", async (_name, key, value) => {
+    vi.stubEnv(key, value);
+    for (const authorization of [`Bearer ${smokeSecret}`, null]) {
+      const response = await POST(request({ videoId: "video-1", expectedUid: uid }, authorization));
+      expect(response.status).toBe(404);
+    }
     expect(mocks.runStreamDeleteSmoke).not.toHaveBeenCalled();
     expect(mocks.getDb).not.toHaveBeenCalled();
   });

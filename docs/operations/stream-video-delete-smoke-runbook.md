@@ -18,9 +18,10 @@
 
 ## 2. 安全邊界
 
-- 端點只在 `VERCEL_ENV=preview`（staging）開放；Production 在讀 body 前回 404。只認 `OPS_SMOKE_SECRET`，`JOB_SECRET` 不通。
-- 只會刪 runner 自己剛建立的影片：必須屬於 `SMOKE_VENDOR_ID`、名稱是上面的合成前綴＋uuid、`cloudflare_stream`、建立未滿 2 小時，而且資料庫的 uid 等於 runner 建立時記下的 uid。任一不符回 409，什麼都不做。端點不接受 caller 指定的 uid 或清單，也沒有列舉功能。
+- 端點只在 staging 專案的部署開放：`VERCEL_ENV=preview`、Vercel 專案 ID 是 staging（`WP4_STAGING_BINDING`）、`NEXT_PUBLIC_APP_URL` 是固定 staging 網址，而且資料庫身分檢查是 staging（`getStagingDatabaseIdentityReport`）。Production、正式專案或其他專案的 Preview、本機一律回 404，而且在認證、讀 body、連資料庫之前就擋下（所以沒帶 secret 也看不出端點存在）。只認 `OPS_SMOKE_SECRET`，`JOB_SECRET` 不通。
+- 伺服器端保證的範圍是：`SMOKE_VENDOR_ID` 名下、名稱是上面的合成前綴＋uuid、`cloudflare_stream`、建立未滿 2 小時，而且呼叫端提供的 uid 等於資料庫裡的 uid。「只會刪本次 run 建立的影片」是靠 uid 只存在 runner 記憶體與 staging 資料庫來保證的，伺服器本身分辨不出是哪一次 run。任一條件不符回 409，什麼都不做；封存前會鎖住該列再檢查一次，檢查失敗不封存、不進入「刪除中」、不寫重試紀錄。端點不接受 caller 指定的 uid 清單，也沒有列舉功能。
 - 寫入 Cloudflare 的只有：建立 1 支上傳、刪除這支影片（App 路徑一次＋再刪探測，最多 3 次，都是同一個 uid）、以不存在帳號 ID 對同一 uid 的 DELETE（不可能刪到任何東西）。
+- 與商家刪除相同的共用 uid 保護：如果任何其他未刪除的影片列（任何商家）還在用這個 uid，App 不呼叫 Cloudflare，smoke 也**不做任何探測**，收據記 `probesSkipped: "shared_uid"`。
 - GitHub runner 沒有 Cloudflare 憑證；Cloudflare 呼叫都在 staging 應用程式內，用 staging 的 Vercel 環境變數。
 - 收據與日誌只有 HTTP 狀態、本文種類、`success`、錯誤碼數字、PASS/FAIL 與計數；沒有 token、uid、影片 ID、名稱或網址（`resourceReceiptDigest` 是 `sha256(videoId:uid:title)`，只用來對照）。
 - 沿用既有 staging workflow 的防護：只能從受保護的 `master` 手動觸發、最小權限（`contents: read`、`deployments: read`）、先驗 Preview lineage 與固定 alias 才注入 secret、`environment.deployment: false`。
@@ -51,6 +52,7 @@ gh workflow run staging-stream-delete-smoke.yml --ref master \
 | `read` | `GET` 同一 uid 的回應（只記錄） |
 | `wrongAccountDelete` | 不存在帳號 ID 的回應；預期 `interpretedAs: "error"` |
 | `dbState` | `status: "deleted"`、`readyCleared`、`retryRowsCleared`、`uidRetained` 都應為 true |
+| `probesSkipped` | 通常是 `null`；`shared_uid` 代表 uid 還被其他影片列使用，所以沒有探測 |
 | `cleanup` | `DONE`（已刪）、`NOT_NEEDED`、`PENDING_RETRY_JOB`（停在刪除中，排程重試會接手）、`FAILED`、`NOT_IDENTIFIABLE`（建立結果不明，無法指認） |
 
 `reason` 的意思與處理：
@@ -60,7 +62,8 @@ gh workflow run staging-stream-delete-smoke.yml --ref master \
 - `SUCCESS_RESPONSE_MISMATCH`：成功刪除的回應格式與程式判斷不一致（看 `firstDelete`）。
 - `APP_DELETE_NOT_CONFIRMED`：App 路徑沒刪成（看 `appDeletion`，例如 `provider_failed` 與 `providerStatus`）。
 - `DB_STATE_MISMATCH`：資料庫狀態不對（看 `dbState`）。
-- `CREATE_*`／`UPLOAD_*`／`DELETE_SMOKE_*`：前置步驟失敗，與 Cloudflare 刪除語意無關，先看 staging 設定與 log。
+- `PROBES_SKIPPED_SHARED_UID`：uid 還被其他影片列使用，App 只標記本列、沒有刪 Cloudflare 檔案，也沒有探測。新建的 uid 不應該共用，出現時先查是哪一列在用同一個 uid。
+- `CREATE_*`／`UPLOAD_*`／`DELETE_SMOKE_*`：前置步驟失敗，與 Cloudflare 刪除語意無關，先看 staging 設定與 log。`deleteSmokeHttpStatus: 404` 通常代表部署不符合 staging 綁定（專案 ID、網址或資料庫身分）。第一次呼叫失敗但清理呼叫成功時，清理拿到的探測值仍會寫進收據，結果維持 FAIL，需要重跑才算驗證。
 
 ## 5. 清理失敗時
 
@@ -73,5 +76,5 @@ gh workflow run staging-stream-delete-smoke.yml --ref master \
 ## 6. 已知限制
 
 - 只驗 staging 的 Cloudflare 帳號；Production 帳號的回應格式預期相同，但未直接驗證。
-- 端點是 Preview 限定的營運工具，不是商家功能；它不經過商家 session／CSRF，但封存與刪除的資料庫邏輯與商家按鈕共用同一段程式。
+- 端點是 staging 專案限定的營運工具，不是商家功能；它不經過商家 session／CSRF，但封存與刪除的資料庫邏輯與商家按鈕共用同一段程式。
 - 錯誤碼 10003 的意義來自 Cloudflare API 慣例，以 smoke 實測結果為準。

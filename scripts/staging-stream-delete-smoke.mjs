@@ -75,6 +75,9 @@ export function sanitizeDeleteSmokeResponse(body) {
   const db = body.db;
   if (!db || !DB_STATUSES.has(db.status)
     || ![db.readyCleared, db.retryRowsCleared, db.uidRetained].every((flag) => typeof flag === "boolean")) return null;
+  const probesSkipped = body.probesSkipped ?? null;
+  if (probesSkipped !== null && probesSkipped !== "shared_uid") return null;
+  if (probesSkipped !== null && body.probes !== null) return null;
   let probes = null;
   if (body.probes !== null) {
     const repeatDelete = sanitizeProbe(body.probes?.repeatDelete);
@@ -89,6 +92,7 @@ export function sanitizeDeleteSmokeResponse(body) {
     firstDelete,
     dbState: { status: db.status, readyCleared: db.readyCleared, retryRowsCleared: db.retryRowsCleared, uidRetained: db.uidRetained },
     probes,
+    probesSkipped,
   };
 }
 
@@ -122,6 +126,8 @@ export function evaluateDeleteSmoke(first, latest) {
     wrongAccountNotTreatedAsDeleted: "WRONG_ACCOUNT_TREATED_AS_DELETED",
   };
   const failed = Object.keys(checks).find((key) => !checks[key]);
+  // The app refused to touch a uid another row still uses: no Cloudflare evidence exists for this run.
+  if (failed && latest?.probesSkipped === "shared_uid") return { checks, pass: false, reason: "PROBES_SKIPPED_SHARED_UID" };
   return { checks, pass: !failed, reason: failed ? reasons[failed] : "ALL_CHECKS_PASSED" };
 }
 
@@ -132,7 +138,7 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
     result: "BLOCKED", reason: "INVALID_BINDING", lineage: "UNVERIFIED", aliasBinding: "UNVERIFIED",
     operationScope: "OWN_NEW_RESOURCE_ONLY", fixtureSha256: FIXTURE_HASH, resourceReceiptDigest: null,
     ready: false, deleteSmokeHttpStatus: null, archive: null, appDeletion: null, firstDelete: null, dbState: null,
-    repeatDelete: null, read: null, wrongAccountDelete: null,
+    repeatDelete: null, read: null, wrongAccountDelete: null, probesSkipped: null,
     checks: { appPathDeleted: false, successResponseParsed: false, dbStateDeleted: false,
       deletedUidAnswers10003: false, wrongAccountNotTreatedAsDeleted: false },
     cleanup: "NOT_NEEDED",
@@ -261,17 +267,6 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
     if (now() >= deadline) receipt.reason = "DEADLINE_EXCEEDED";
     // Keep the phase's outcome unknown; create/upload are never retried after an ambiguous response.
   } finally {
-    if (first) {
-      receipt.archive = first.archive;
-      receipt.appDeletion = first.appDeletion;
-      receipt.firstDelete = first.firstDelete;
-    }
-    if (latest) {
-      receipt.dbState = latest.dbState;
-      receipt.repeatDelete = latest.probes?.repeatDelete ?? null;
-      receipt.read = latest.probes?.read ?? null;
-      receipt.wrongAccountDelete = latest.probes?.wrongAccountDelete ?? null;
-    }
     if (owned) {
       if (latest?.dbState.status === "deleted") {
         receipt.cleanup = "DONE";
@@ -283,10 +278,27 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
           const answer = await callDeleteSmoke(now() + CLEANUP_BUDGET_MS);
           if (answer?.dbState.status === "deleted") receipt.cleanup = "DONE";
           else if (answer?.dbState.status === "deleting") receipt.cleanup = "PENDING_RETRY_JOB";
+          // Keep what the cleanup call observed as evidence; the result stays as already decided (never PASS here).
+          if (answer) {
+            first ??= answer;
+            latest = answer;
+          }
         } catch {
           // Stay FAILED: the operator removes the synthetic video by its digest (runbook).
         }
       }
+    }
+    if (first) {
+      receipt.archive = first.archive;
+      receipt.appDeletion = first.appDeletion;
+      receipt.firstDelete = first.firstDelete;
+    }
+    if (latest) {
+      receipt.dbState = latest.dbState;
+      receipt.repeatDelete = latest.probes?.repeatDelete ?? null;
+      receipt.read = latest.probes?.read ?? null;
+      receipt.wrongAccountDelete = latest.probes?.wrongAccountDelete ?? null;
+      receipt.probesSkipped = latest.probesSkipped;
     }
   }
   return receipt;

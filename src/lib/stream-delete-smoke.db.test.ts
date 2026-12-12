@@ -65,6 +65,32 @@ async function smokeVideo(vendorId: string, overrides: { title?: string; uid?: s
   return { video, uid };
 }
 
+type FindFirstArgs = { where?: unknown; select?: Record<string, boolean> };
+/**
+ * The same client, except that each top-level `video.findFirst` first runs `hook` (1-based call count).
+ * A returned object replaces that read's answer; transactions still use the real client.
+ */
+function withVideoReadHook(client: PrismaClient, hook: (args: FindFirstArgs, read: number) => unknown) {
+  let reads = 0;
+  const video = new Proxy(client.video, {
+    get(target, property, receiver) {
+      if (property !== "findFirst") return Reflect.get(target, property, receiver);
+      return async (args: FindFirstArgs) => {
+        reads += 1;
+        const replaced = await hook(args, reads);
+        return replaced ?? target.findFirst(args as never);
+      };
+    },
+  });
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      if (property === "video") return video;
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as PrismaClient;
+}
+
 let vendorId = "";
 beforeEach(async () => {
   // deleteStreamVideo reads the deployment's credentials from process.env.
@@ -97,6 +123,7 @@ describe("runStreamDeleteSmoke", () => {
         read: { httpStatus: 404, bodyKind: "json", success: false, errorCodes: [10003], resultKind: "absent" },
         wrongAccountDelete: { httpStatus: 403, bodyKind: "json", success: false, errorCodes: [9109], resultKind: "absent", interpretedAs: "error" },
       },
+      probesSkipped: null,
     });
     // Every Cloudflare call targets this run's uid; only the wrong-account probe uses another account id.
     expect(calls).toHaveLength(4);
@@ -186,6 +213,63 @@ describe("runStreamDeleteSmoke", () => {
       deletion: { outcome: "deleted", provider: "deleted", alreadyDeleted: false },
       db: { status: "deleted", retryRowsCleared: true },
     });
+  });
+
+  it("re-runs the full guard inside the archive transaction: a uid swapped after the first read is refused", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    const swapped = streamUid();
+    await db.video.update({ where: { id: video.id }, data: { cloudflareStreamUid: swapped, cloudflarePlaybackId: swapped } });
+    // The first (unlocked) read still sees the uid the runner recorded.
+    const stale = withVideoReadHook(db, (args, read) => (read === 1 ? { ...video, cloudflareStreamUid: uid } : undefined));
+    const { fetchMock } = cloudflare();
+    expect(await runStreamDeleteSmoke({ db: stale, vendorId, videoId: video.id, expectedUid: uid, env })).toEqual({ ok: false, reason: "not_smoke_video" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: video.id } })).status).toBe("ready");
+    expect(await db.videoDeletionRetry.count({ where: { vendorId, videoId: video.id } })).toBe(0);
+  });
+
+  it("if the uid still changes after archiving, the second guard returns the row to archived without a retry row", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    // Swap the uid right before permanentlyDeleteVideo (the `before` status read follows the archive).
+    const racing = withVideoReadHook(db, async (args) => {
+      if (JSON.stringify(args.select) === JSON.stringify({ status: true })) {
+        await db.video.update({ where: { id: video.id }, data: { cloudflareStreamUid: streamUid() } });
+      }
+      return undefined;
+    });
+    const { fetchMock } = cloudflare();
+    expect(await runStreamDeleteSmoke({ db: racing, vendorId, videoId: video.id, expectedUid: uid, env })).toEqual({ ok: false, reason: "not_smoke_video" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: video.id } })).status).toBe("archived");
+    expect(await db.videoDeletionRetry.count({ where: { vendorId, videoId: video.id } })).toBe(0);
+    expect(await db.auditLog.count({ where: { vendorId, targetId: video.id, action: "video_delete_failed" } })).toBe(0);
+  });
+
+  it("never sends a delete or probe for a uid another vendor's live row still uses", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    const otherVendor = await tenant();
+    await smokeVideo(otherVendor, { uid, title: "其他商家的影片" });
+    const { fetchMock } = cloudflare();
+    const result = await runStreamDeleteSmoke({ db, vendorId, videoId: video.id, expectedUid: uid, env });
+    expect(result).toMatchObject({
+      ok: true,
+      deletion: { outcome: "deleted", provider: "shared" },
+      db: { status: "deleted" },
+      probes: null,
+      probesSkipped: "shared_uid",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("skips probes when the uid became shared after an earlier delete", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    cloudflare();
+    await runStreamDeleteSmoke({ db, vendorId, videoId: video.id, expectedUid: uid, env });
+    await smokeVideo(await tenant(), { uid, title: "後來共用的影片" });
+    const { fetchMock } = cloudflare();
+    expect(await runStreamDeleteSmoke({ db, vendorId, videoId: video.id, expectedUid: uid, env }))
+      .toMatchObject({ ok: true, deletion: { alreadyDeleted: true }, probes: null, probesSkipped: "shared_uid" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("re-probes an already deleted video without a second app-path delete", async () => {

@@ -1,10 +1,12 @@
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { CloudflareStreamError, deleteStreamVideo, interpretStreamDeleteResponse } from "@/lib/cloudflare-stream";
-import { archiveLoadedVideo } from "@/lib/video-archive";
-import { permanentlyDeleteVideo, type VideoDeleteResult } from "@/lib/video-deletion";
+import { getStagingDatabaseIdentityReport, WP4_STAGING_BINDING } from "@/lib/database-identity";
+import { archiveLoadedVideo, type VideoArchiveOutcome } from "@/lib/video-archive";
+import { permanentlyDeleteVideo, streamUidUsedElsewhere, type VideoDeleteResult } from "@/lib/video-deletion";
 import { recordManualDeletionFailure } from "@/lib/video-deletion-retry";
-import { VIDEO_DELETED_STATUS } from "@/lib/video-deletion-status";
+import { VIDEO_DELETED_STATUS, VIDEO_DELETING_STATUS } from "@/lib/video-deletion-status";
 
 /**
  * A13-02：staging 專用的「影片永久刪除」smoke（A8-09 對真的 Cloudflare Stream 驗證）。
@@ -66,9 +68,22 @@ export type StreamDeleteSmokeResult =
       read: StreamResponseShape | { network: true };
       wrongAccountDelete: StreamDeleteProbe | { network: true };
     } | null;
+    /** `shared_uid`：其他未刪除的影片列仍使用這個 uid，所以沒有送出任何探測。 */
+    probesSkipped: "shared_uid" | null;
   };
 
 type Db = Parameters<typeof permanentlyDeleteVideo>[0]["db"];
+
+/**
+ * 只有 staging 專案的部署可以跑這支 smoke：Preview、staging 的 Vercel 專案 ID、固定 staging 網址，
+ * 且資料庫身分是 staging（與 WP4 staging 綁定相同）。任何 Production 或其他專案的 Preview 都不行。
+ */
+export function isStagingStreamSmokeRuntime(env: Readonly<Record<string, string | undefined>> = process.env) {
+  return env.VERCEL_ENV === "preview"
+    && env.VERCEL_PROJECT_ID === WP4_STAGING_BINDING.projectId
+    && env.NEXT_PUBLIC_APP_URL === WP4_STAGING_BINDING.appOrigin
+    && getStagingDatabaseIdentityReport({ ...env }).all_passed;
+}
 
 export function summarizeStreamResponse(status: number, bodyText: string): StreamResponseShape {
   const trimmed = bodyText.trim();
@@ -184,26 +199,16 @@ export async function runStreamDeleteSmoke(input: {
   if (!isOwnSmokeVideo(video, expectedUid, now)) return { ok: false, reason: "not_smoke_video" };
   const uid = expectedUid;
 
-  // 1) 封存：與商家「封存」按鈕同一段邏輯。
-  const archived = await db.$transaction(async (tx) => {
-    const current = await tx.video.findFirst({ where: { id: videoId, vendorId }, select: { id: true, status: true } });
-    if (!current) return { kind: "noop" as const };
-    return archiveLoadedVideo(tx, vendorId, current);
-  });
+  // 1) 封存：鎖列後重跑完整守門，再用商家「封存」按鈕同一段邏輯。封存後上傳端點的替換寫不進來，uid 固定。
+  const archived = await archiveOwnSmokeVideo(db, { vendorId, videoId, expectedUid, now });
+  if (archived.kind === "refused") return { ok: false, reason: "not_smoke_video" };
   if (archived.kind === "updated") {
-    await writeAuditLog({
-      vendorId,
-      actorLabel: AUDIT_ACTOR,
-      action: "video_archived",
-      targetType: "Video",
-      targetId: videoId,
-      before: auditSnapshot({ status: archived.previousStatus }),
-      after: auditSnapshot({ status: archived.nextStatus }),
-    });
+    await writeSmokeAudit(vendorId, videoId, "video_archived", { status: archived.previousStatus }, { status: archived.nextStatus });
   }
 
   // 2) 永久刪除：與商家「永久刪除」同一支函式（名稱確認、引用檢查、租約）。
   const firstDelete: { value: StreamDeleteProbe | null } = { value: null };
+  const guard = { tripped: false };
   const before = await db.video.findFirst({ where: { id: videoId, vendorId }, select: { status: true } });
   const result: VideoDeleteResult = await permanentlyDeleteVideo({
     db,
@@ -213,35 +218,22 @@ export async function runStreamDeleteSmoke(input: {
     acquireLease: true,
     deleteFromStream: (streamUid) => {
       // 第二道防線：只對這次 runner 建立的 uid 送出刪除。
-      if (streamUid !== uid) throw new CloudflareStreamError("configuration");
+      if (streamUid !== uid) {
+        guard.tripped = true;
+        throw new CloudflareStreamError("configuration");
+      }
       return deleteFromStream(streamUid, {
         observe: ({ status, bodyText }) => { firstDelete.value = probeFrom(status, bodyText); },
       });
     },
   });
-  if (!result.ok && result.reason === "provider_failed") {
-    await recordManualDeletionFailure(db, { vendorId, videoId, errorCode: result.providerCode });
-    await writeAuditLog({
-      vendorId,
-      actorLabel: AUDIT_ACTOR,
-      action: "video_delete_failed",
-      targetType: "Video",
-      targetId: videoId,
-      before: auditSnapshot({ status: before?.status ?? null }),
-      after: auditSnapshot({ status: "deleting", errorCode: result.providerCode, providerStatus: result.providerStatus }),
-    });
+  if (guard.tripped) {
+    // 守門擋下：不留在「刪除中」（排程重試會刪掉別的 uid），也不留重試紀錄（含租約建立的那一列）。
+    await db.video.updateMany({ where: { id: videoId, vendorId, status: VIDEO_DELETING_STATUS }, data: { status: "archived" } });
+    await db.videoDeletionRetry.deleteMany({ where: { vendorId, videoId } });
+    return { ok: false, reason: "not_smoke_video" };
   }
-  if (result.ok && !result.alreadyDeleted) {
-    await writeAuditLog({
-      vendorId,
-      actorLabel: AUDIT_ACTOR,
-      action: "video_deleted",
-      targetType: "Video",
-      targetId: videoId,
-      before: auditSnapshot({ status: before?.status ?? null }),
-      after: auditSnapshot({ status: "deleted", provider: result.provider }),
-    });
-  }
+  await auditDeletion({ db, vendorId, videoId, before: before?.status ?? null, result });
 
   // 3) 資料庫狀態。
   const after = await db.video.findFirst({
@@ -257,8 +249,13 @@ export async function runStreamDeleteSmoke(input: {
   };
 
   // 4) 只有資料庫已標記刪除才探測同一個 uid（它已經不在 Cloudflare 上，或本來就該不在）。
+  // 與 permanentlyDeleteVideo 相同：任何其他未刪除的列（任何商家）仍使用這個 uid 時，不送任何請求。
   let probes: Extract<StreamDeleteSmokeResult, { ok: true }>["probes"] = null;
-  if (dbState.status === VIDEO_DELETED_STATUS) {
+  let probesSkipped: "shared_uid" | null = null;
+  if (dbState.status === VIDEO_DELETED_STATUS
+    && ((result.ok && result.provider === "shared") || await streamUidUsedElsewhere(db, videoId, uid))) {
+    probesSkipped = "shared_uid";
+  } else if (dbState.status === VIDEO_DELETED_STATUS) {
     // 再刪一次：走正式的 deleteStreamVideo，記錄 Cloudflare 對「已刪除 uid」的實際回應。
     const repeat: { value: StreamDeleteProbe | null } = { value: null };
     await deleteFromStream(uid, {
@@ -282,5 +279,51 @@ export async function runStreamDeleteSmoke(input: {
     firstDelete: firstDelete.value,
     db: dbState,
     probes,
+    probesSkipped,
   };
+}
+
+async function archiveOwnSmokeVideo(
+  db: Db,
+  input: { vendorId: string; videoId: string; expectedUid: string; now: Date },
+): Promise<VideoArchiveOutcome | { kind: "refused" }> {
+  const { vendorId, videoId, expectedUid, now } = input;
+  return db.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "Video" WHERE "id" = ${videoId} AND "vendorId" = ${vendorId} FOR UPDATE
+    `);
+    if (locked.length === 0) return { kind: "refused" as const };
+    const current = await tx.video.findFirst({
+      where: { id: videoId, vendorId },
+      select: { id: true, status: true, title: true, sourceType: true, cloudflareStreamUid: true, createdAt: true },
+    });
+    if (!current || !isOwnSmokeVideo(current, expectedUid, now)) return { kind: "refused" as const };
+    return archiveLoadedVideo(tx, vendorId, current);
+  });
+}
+
+function writeSmokeAudit(vendorId: string, videoId: string, action: string, before: unknown, after: unknown) {
+  return writeAuditLog({
+    vendorId,
+    actorLabel: AUDIT_ACTOR,
+    action,
+    targetType: "Video",
+    targetId: videoId,
+    before: before === null ? null : auditSnapshot(before),
+    after: after === null ? null : auditSnapshot(after),
+  });
+}
+
+/** 與商家「永久刪除」相同的失敗重試紀錄與稽核。 */
+async function auditDeletion(input: { db: Db; vendorId: string; videoId: string; before: string | null; result: VideoDeleteResult }) {
+  const { db, vendorId, videoId, before, result } = input;
+  if (!result.ok && result.reason === "provider_failed") {
+    await recordManualDeletionFailure(db, { vendorId, videoId, errorCode: result.providerCode });
+    await writeSmokeAudit(vendorId, videoId, "video_delete_failed", { status: before },
+      { status: VIDEO_DELETING_STATUS, errorCode: result.providerCode, providerStatus: result.providerStatus });
+  } else if (!result.ok && result.reason === "state_conflict") {
+    await writeSmokeAudit(vendorId, videoId, "video_delete_conflict", { status: before }, null);
+  } else if (result.ok && !result.alreadyDeleted) {
+    await writeSmokeAudit(vendorId, videoId, "video_deleted", { status: before }, { status: VIDEO_DELETED_STATUS, provider: result.provider });
+  }
 }

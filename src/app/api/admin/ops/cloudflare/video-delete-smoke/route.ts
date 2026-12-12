@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { readJsonBody, requireOpsSmokeSecret, unauthorizedJson } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
 import { bindOpsSmokeVendor } from "@/lib/ops-smoke";
-import { runStreamDeleteSmoke, StreamDeleteSmokeRequest } from "@/lib/stream-delete-smoke";
+import { isStagingStreamSmokeRuntime, runStreamDeleteSmoke, StreamDeleteSmokeRequest } from "@/lib/stream-delete-smoke";
 
 export const runtime = "nodejs";
 // One app-path DELETE plus three bounded probes (each at most 10–15 s) against Cloudflare.
@@ -13,13 +13,14 @@ const noStore = { "Cache-Control": "private, no-store" };
 /**
  * A13-02 staging-only: archive and permanently delete one video the Stream
  * delete smoke runner just created (A8-09 path), then probe the same uid.
- * Production deployments answer 404 before reading the body.
+ * Any deployment that is not the staging project (Production, other Previews,
+ * local) answers 404 before authentication, reading the body or touching the database.
  */
 export async function POST(request: Request) {
-  if (!requireOpsSmokeSecret(request)) return unauthorizedJson();
-  if (process.env.VERCEL_ENV !== "preview") {
+  if (!isStagingStreamSmokeRuntime()) {
     return NextResponse.json({ error: "Not found" }, { status: 404, headers: noStore });
   }
+  if (!requireOpsSmokeSecret(request)) return unauthorizedJson();
 
   const bound = bindOpsSmokeVendor(await readJsonBody(request));
   if (!bound.ok) return bound.response;
