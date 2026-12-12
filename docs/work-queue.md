@@ -166,7 +166,7 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 | 11 | WO-B5 | 追單三件套預設內容 | 已完成 [#781](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/781)。決策（代 owner）：之前買過的人仍會收到「看過沒買」，只算這場最早報名之後的購買 |
 | 12 | WO-B10 | 寄送吞吐可調、每商家每日上限、白話失敗原因 | 已完成 [#783](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/783)。決策：每日上限預設只統計不擋；交易信一律寄、提醒信到上限略過、行銷信 80% 延後。後續：強制上限前先加 `(vendorId,status,sentAt)` 索引；調大批次前先在 staging 量測 |
 | 13 | WO-D3 | 出席與觀看時間分析 | 已完成 [#782](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/782)。決策：少於 5 人不顯示觀看時間、小於 5 的分組合併、平均與中位數取整分鐘；殘餘風險已列入律師問題 L-6(8) |
-| 14 | WO-D5 | 平台稽核紀錄查詢頁 | 已完成 [#784](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/784)。後續：少見寫法的電話（如 `0912.345.678`）在操作者篩選仍可能存原文；部分正常 id 被誤遮；`[vendorId, createdAt, id]` 索引；商家清單只列前 500 家 |
+| 14 | WO-D5 | 平台稽核紀錄查詢頁 | 已完成 [#784](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/784)。後續：少見寫法的電話（如 `0912.345.678`）在操作者篩選仍可能存原文；部分正常 id 被誤遮；`[vendorId, createdAt, id]` 索引；~~商家清單只列前 500 家~~（A9-04 已改為搜尋＋分頁） |
 | 15 | WO-D1 | 報名、學員、訂單 CSV 匯出 | 已完成 [#785](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/785)。後續見 PR 描述（學員超過 1 萬無法匯出、訂單解密失敗未計數、電子發票匯出缺稽核與限流等） |
 | 16 | WO-D4 | Resend 退信與投訴回寫 | 已完成 [#786](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/786)（含 `providerMessageId` 索引 migration）。決策：登入連結與 Email 驗證信不受停止寄送名單影響；Production 缺密鑰只警告不擋部署。需要 owner 設定密鑰才會生效（見 C 段）。後續：`email.failed`／`email.suppressed` 事件、回報早於寄送編號寫回的情況 |
 | 17 | WO-D2 | 來源成效分析 | 已完成 [#788](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/788)。決策：出席欄「全有或全無」，任一來源出席或未出席少於 5 人就整欄不顯示（窮舉測試證明推不回個人） |
@@ -262,7 +262,22 @@ owner 2026-12-12「開始第十二批」。高風險項獨立審查（A12-01、A
 | 5 | A12-05 | 觀眾入場續期暫時失敗時不中斷播放（前端撐到伺服器到期前）、續期限流改以入場憑證計並加每 IP（600）與每 IP＋直播（480）上限、500 寫監控 | 已完成 [#841](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/841)（已審查＋複查）。後續：限流上限等正式規格壓測後調整；長時間資料庫故障時監控事件節流（審查 NIT-2） |
 | 6 | A12-06 | 測試站瀏覽器檢查被新版封測協議擋住：發 session 前替合成商家補記同意 | 已完成 [#842](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/842)（已審查）。2026-12-12 run 48919577014 基本檢查 PASS |
 | 7 | A12-07 | 影片庫與方案頁的英文（A12-03 實測發現）：「Cloudflare Stream」改「Cloudflare 影片服務」；影片標題與方案名稱（商家輸入或品牌名）標為商家內容，檢查時略過 | 已完成 [#843](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/843)。後續（產品決定）：方案名稱 Starter／Growth 等要不要改中文 |
-| 8 | A12-08 | 瀏覽器檢查讀標題時仍會讀到已隱藏的商家內容（隱藏元素回傳原文），改在選取時直接排除 | 本 PR。合併後重跑 `checks=merchant_a10` 確認 |
+| 8 | A12-08 | 瀏覽器檢查讀標題時仍會讀到已隱藏的商家內容（隱藏元素回傳原文），改在選取時直接排除 | 已完成 [#844](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/844)。2026-12-12 run 48929963207 `checks=merchant_a10` PASS |
+
+## A13. 第十三批（2026-12-12，測試站實測與小後續）
+
+owner 2026-12-12「要」（第十三批）。高風險項獨立審查，同一公開窗口送 CI 並在 staging 實測。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A13-01 | 上線演練可回滾到較舊的 commit（驗證舊程式配新 schema，A11-01 未驗證項） | 進行中 |
+| 2 | A13-02 | staging 影片永久刪除實測（Cloudflare 已刪除 uid 的 404／10003，A8-09 未驗證項） | 進行中 |
+| 3 | A13-03 | 寄信用量與稽核查詢索引；移除被取代的稽核索引（WO-B10、WO-D5、A8-05 後續） | 進行中 |
+| 4 | A13-04 | 觀眾入場錯誤監控節流（A12-05 NIT-2）；壓測腳本改讀 `retryable` 並輸出可查紀錄的資訊 | 進行中 |
+| 5 | A13-05 | 稽核紀錄電話遮蔽補齊、id 不誤遮、商家清單上限（WO-D5 後續） | 進行中 |
+| 6 | A13-06 | 查證「尚未判斷」F-059、F-015、F-137、F-148 | 已完成（報告在本機 `docs/review-2026-12/a13-06-open-questions.md`）。F-015（快取不會串到別人、發布後即更新）、F-148 結案；F-137 權限面無問題，剩 CI 重複執行與 DB 併發測試覆蓋率門檻未生效（A13-08）；F-059 需 owner 決定（掛 D-37，見 C 段）；新發現 N-1～N-3 |
+| 7 | A13-07 | staging 重跑壓測並當場查紀錄；觀眾熱路徑延遲分析與改善 | 待做 |
+| 8 | A13-08 | workflow checkout 加 `persist-credentials: false`（N-3）；`test:db:concurrency` 啟用覆蓋率門檻（F-137 剩餘，不得調低門檻） | persist-credentials 已做（分支 `ai/a13-08-ci-hygiene`）。覆蓋率門檻未做：加覆蓋率後全套 DB 測試本機跑超過 50 分鐘仍未完成，遠超 CI 該步驟 20 分鐘上限；後續要先在 CI 量基準，再決定拆獨立 job（約 90 分鐘）或只在 master push 跑 |
 
 ## B. 需要 owner 先做產品決定
 
@@ -306,7 +321,7 @@ owner 2026-12-12「開始第十二批」。高風險項獨立審查（A12-01、A
 | A7-02／A7-07／A7-08 上 Production | 三支以上 migration 必須先跑完 Production migrate 才能部署新程式（否則寄信與商家讀寫會失敗）；隨 Production 部署授權一起處理 |
 | A7-07 舊密碼雜湊 | 欄位已改固定值，但既有資料庫備份仍含舊雜湊；備份到期輪替後才完全消失，不需動作，只需知悉 |
 | A8-04／A8-05 上 Production | 先依 `docs/operations/prisma-migration-guards-runbook.md` §9 唯讀查詢負庫存並記錄，再跑 Production migrate，最後部署程式；隨 Production 部署授權一起處理 |
-| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式；需要可刪的測試影片 |
+| A8-09 影片永久刪除上正式站 | 在 staging 用測試影片實測 Cloudflare 兩種 404（已刪除的 uid 應回 10003、帳號 ID 錯誤則不是）與成功回應格式。A13-02 起不需要另外準備測試影片：合併並部署到 staging 後手動跑 `staging-stream-delete-smoke.yml`（自建合成影片、走 App 刪除、記錄實際狀態碼與錯誤碼），步驟見 `docs/operations/stream-video-delete-smoke-runbook.md`；結果 PASS 才算驗證完成 |
 | A8-02 限流故障演練 | 在 staging 暫時把 `UPSTASH_REDIS_REST_URL` 改成無效值：確認登入、結帳可用、重設密碼回 503、Sentry 收到告警，再改回（Vercel 環境變數由 owner 或授權後操作）；Upstash 升付費方案並設用量告警；封測協議受託處理者清單補 Upstash |
 | A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
 | A9-06 影片自動重試在 Production 執行 | 部署新版排程 Worker（先部署 Worker、再部署 App），Worker 會每日呼叫 `/api/jobs/video-deletion-retry` |
@@ -318,9 +333,12 @@ owner 2026-12-12「開始第十二批」。高風險項獨立審查（A12-01、A
 | A10-03 正式站部署 | 第一次部署這一版時避開進行中的直播 |
 | A11-01 正式站切換前置 | ✅ 2026-12-12 owner 查得 170012，前置查詢 0 筆卡住的 migration，已填入 runbook |
 | A12-01 正式站部署工具 | GitHub `production` 環境設 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN`、variable `VERCEL_PRODUCTION_PROJECT_ID`，確認 required reviewers；Vercel 關閉正式網域自動指派；確認網域 `celebratedeal.carry-digital-nomad.in.net`；首次部署（S8）後設 `PRODUCTION_ROLLBACK_NOT_BEFORE`；Cloudflare 放行 `/api/health`、`/login` 檢查；選擇性開啟 `PRODUCTION_BACKUP_SCHEDULE_ENABLED` |
+| N-1 正式站沒有核准關卡（A13-06） | GitHub `Production` 環境目前**沒有** required reviewer（Team 方案＋private repo 不提供）。設定正式 secret 前要選一種：(a) 上線操作期間 repo 保持 public 並設 reviewer；(b) 升級 Enterprise；(c) workflow 限定觸發者＋確認輸入（只防誤觸，擋不住同一帳號）。AI 代理使用的是 owner 的 `gh` 登入 |
+| N-2 多餘的 repo 層級 `JOB_SECRET` | 沒有 workflow 用到、且不受分支限制；owner 確認後在 GitHub 刪除（無法復原） |
+| F-059 財務紀錄連帶刪除 | 刪商家會連帶刪付款、訂單、退款、發票、結算等；正式程式沒有刪除路徑，風險在手動 SQL 或日後的刪帳號功能。等 D-37 保存政策決定；選軟關閉則改成有財務紀錄就不能刪（約 1.5 人日） |
 | A12-02 壓力測試 | 確認測試站與正式站沒有共用 Upstash 資料庫（確認後才能把觀眾數調到 50 以上）；正式站升級方案後授權在正式規格上再壓測一次 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
 
-- F-059 財務表 `onDelete` 是否全面不連帶刪除；F-015 `/lp` 快取；F-137、F-148 workflow 權限是否最小。處理 D-01 時一併查證，查完移到 A 或標為已完成。
+- ~~F-059、F-015、F-137、F-148~~ 2026-12-12 A13-06 已查證，結論見 A13 段與 C 段。

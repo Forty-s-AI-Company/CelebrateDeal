@@ -1,0 +1,32 @@
+-- A13-03 (A8-05 follow-up): drop the ("vendorId", "createdAt") index on
+-- AuditLog. 20261209101100_audit_log_vendor_created_at_id_idx added
+-- ("vendorId", "createdAt", "id"), whose first two columns are exactly this
+-- index, so every read this one could serve (vendorId equality or IS NULL,
+-- a createdAt range, ORDER BY createdAt, and the vendorId foreign key's
+-- ON DELETE SET NULL lookup) is served by the wider index in the same order.
+-- Keeping both only costs a second index write on every audit entry.
+--
+-- Forward-only: one index drop, no column, constraint, data or RLS change.
+-- schema.prisma drops @@index([vendorId, createdAt]) in the same change.
+-- Ordering: this runs after 20261209101100 (which builds the wider index; a
+-- failed build stops the deploy there) and right after
+-- 20261212130000_audit_log_vendor_created_at_id_idx_preflight, which stops the
+-- deploy unless the wider index exists, is valid and ready, and has exactly
+-- these columns. That guard covers the case a normal deploy does not: a
+-- failed build whose INVALID index was not dropped before 20261209101100 was
+-- re-run (IF NOT EXISTS would skip it and Prisma would record success).
+--
+-- AuditLog is written by most admin and vendor actions, so the index is
+-- dropped CONCURRENTLY: writes keep running. CONCURRENTLY cannot run inside a
+-- transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261209101100. lock_timeout therefore comes
+-- from the deploy session. A failed or cancelled drop can leave the index
+-- marked INVALID or untouched; no index needs cleaning up by hand: the owner
+-- marks this migration rolled back (`migrate resolve --rolled-back`; the
+-- staging self-service resolve refuses any migration containing this
+-- keyword, and the Production workflow has no resolve mode) and deploys
+-- again. IF EXISTS makes the retry drop the index, and a retry after a
+-- completed drop is a no-op.
+DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_idx";
