@@ -9,6 +9,7 @@ import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance
 import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
 import { captureThrottledOperationalError } from "@/lib/operational-error-throttle";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 
 const LiveAdmissionPayload = z.object({
@@ -87,6 +88,14 @@ function errorResponse(error: unknown) {
   }
   // The vendor's included stream minutes are used up: a refusal like the others (was a 500).
   if (error instanceof StreamQuotaExceededError) return { response: terminal(429, UNAVAILABLE), clearPass: true };
+  // A13-09: a busy connection pool (Prisma P2028 / P2024: the transaction
+  // could not start in time) is load, not a bug. Answer like a busy
+  // Serializable transaction (503, retryable, pass kept) and report it under
+  // its own key, throttled, so it never mixes with real unexpected errors.
+  if (isTransientDbBusy(error)) {
+    captureThrottledOperationalError("live_admission_pool_busy", error, { source: "live_admission", operation: "admit", status: "busy" });
+    return { response: retryable(503, UNAVAILABLE, ADMISSION_BUSY_RETRY_AFTER_SECONDS), clearPass: false };
+  }
   // A database outage or another unexpected error is not a refusal. The pass
   // already issued still expires with its session (at most 90 s), so keeping
   // it never extends access; clearing it would stop chat for every viewer at once.

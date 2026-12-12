@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 type Row = {
@@ -623,6 +624,14 @@ describe("GET /api/live-updates", () => {
       }));
       expect(body.nextPollMs).toBe(2_000);
       expect(body.interactions.spotlight.id).toBe("q1");
+    });
+
+    it("answers a busy connection pool (P2028) as a retryable 503, not a 500 (A13-09)", async () => {
+      mocks.findMessages.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" }));
+      const response = await GET(request("vendorId=v1&liveId=l1"));
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("2");
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
     });
 
     it("answers with a generic 500 when a read fails", async () => {

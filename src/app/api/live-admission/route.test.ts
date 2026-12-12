@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
 
@@ -503,6 +504,31 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
       expect.any(Error),
       { source: "live_admission", operation: "admit", status: "failed" },
     );
+  });
+
+  it.each(["P2028", "P2024"])("answers a busy connection pool (%s) as a retryable 503 that keeps the pass (A13-09)", async (code) => {
+    tx.live.findFirst.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code, clientVersion: "synthetic" }));
+
+    const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: true });
+    expect(response.headers.get("Retry-After")).toBe("2");
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+      expect.any(Prisma.PrismaClientKnownRequestError),
+      { source: "live_admission", operation: "admit", status: "busy" },
+    );
+  });
+
+  it("reports a busy pool throttled and apart from real unexpected errors (A13-09)", async () => {
+    const busy = () => new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" });
+    tx.live.findFirst.mockRejectedValueOnce(busy()).mockRejectedValueOnce(busy()).mockRejectedValueOnce(new Error("synthetic database outage"));
+    for (let i = 0; i < 3; i += 1) await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
+    // Two busy answers share one event; the real error still reports on its own.
+    expect(monitoring.captureOperationalError).toHaveBeenCalledTimes(2);
+    expect(monitoring.captureOperationalError.mock.calls.map(([, context]) => (context as { status: string }).status)).toEqual(["busy", "failed"]);
   });
 
   it("reports a repeated unexpected error once per window but answers every request the same (A13-04)", async () => {
