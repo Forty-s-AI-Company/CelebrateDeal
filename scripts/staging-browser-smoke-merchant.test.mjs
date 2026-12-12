@@ -19,6 +19,7 @@ import {
   runMerchantA10PageChecks,
   USER_CONTENT_ATTRIBUTE,
   USER_CONTENT_HIDE_CSS,
+  SCANNED_HEADING_SELECTOR,
   VIDEO_RETRY_EXHAUSTED_TEXT,
 } from "./staging-browser-smoke-merchant.mjs";
 
@@ -81,6 +82,7 @@ function fakePage({ texts = {}, headings = {}, overflow = 0, status = 200, final
   const viewports = [];
   const visited = [];
   const styles = [];
+  const headingSelectors = [];
   const page = {
     viewports,
     visited,
@@ -93,9 +95,11 @@ function fakePage({ texts = {}, headings = {}, overflow = 0, status = 200, final
       if (selector === "#main-content") {
         return { first: () => ({ waitFor: async () => { if (hidden) throw new Error("not visible"); }, innerText: async () => texts[path] ?? mainText.clean }) };
       }
+      headingSelectors.push(selector);
       return { allInnerTexts: async () => headings[path] ?? ["帳單"] };
     },
     styles,
+    headingSelectors,
     addStyleTag: async ({ content }) => { styles.push(content); },
     evaluate: async () => overflow,
     waitForFunction: async (fn) => {
@@ -308,4 +312,15 @@ test("runner leaves the receipt unchanged without the extra checks and blocks wh
   const invalid = await run({ ...INPUT, CELEBRATEDEAL_BROWSER_CHECKS: "nope" }, good);
   assert.equal(invalid.report.reason, "INVALID_BINDING");
   assert.equal(invalid.state.core.length, 0);
+});
+
+test("heading scan skips user-content headings in the selector, since hidden elements still report textContent", async () => {
+  assert.equal(
+    SCANNED_HEADING_SELECTOR,
+    "#main-content h1:not([data-user-content]), #main-content h2:not([data-user-content]), #main-content h3:not([data-user-content])",
+  );
+  const page = fakePage();
+  await runMerchantA10PageChecks(page, { origin: ORIGIN, targetHost: ALIAS, viewport: { id: "desktop" }, classifyFinalPath });
+  assert.ok(page.headingSelectors.length > 0);
+  assert.ok(page.headingSelectors.every((selector) => selector === SCANNED_HEADING_SELECTOR));
 });

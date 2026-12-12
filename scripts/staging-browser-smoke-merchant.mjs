@@ -50,6 +50,7 @@ export function countEnglishHeadings(headings) {
  */
 export const USER_CONTENT_ATTRIBUTE = "data-user-content";
 export const USER_CONTENT_HIDE_CSS = `[${USER_CONTENT_ATTRIBUTE}]{display:none !important}`;
+export const SCANNED_HEADING_SELECTOR = ["h1", "h2", "h3"].map((tag) => `#main-content ${tag}:not([${USER_CONTENT_ATTRIBUTE}])`).join(", ");
 
 /** Overflow of 1px or less is sub-pixel rounding, not a layout problem. */
 export const OVERFLOW_TOLERANCE_PX = 1;
@@ -128,7 +129,9 @@ export async function runMerchantA10PageChecks(page, { origin, targetHost, viewp
     // Scanned pages keep merchant-entered titles and catalog plan names out of the copy scan.
     if (scanned) await page.addStyleTag({ content: USER_CONTENT_HIDE_CSS });
     const text = contentVisible ? await main.first().innerText() : "";
-    const headings = scanned ? await page.locator("#main-content h1, #main-content h2, #main-content h3").allInnerTexts() : [];
+    // innerText of a display:none element falls back to its textContent, so hiding alone does not keep
+    // user-content headings out of this list; exclude them in the selector as well.
+    const headings = scanned ? await page.locator(SCANNED_HEADING_SELECTOR).allInnerTexts() : [];
     const item = {
       viewport: viewport.id, route: entry.id, status: response?.status() ?? 0, finalPath, contentVisible, errorBoundaryVisible,
       scanned,
