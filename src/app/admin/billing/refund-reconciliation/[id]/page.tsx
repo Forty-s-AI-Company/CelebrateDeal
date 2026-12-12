@@ -22,7 +22,7 @@ import {
 const RESULT_MESSAGES = {
   reconciled: "已完成 PayUni Sandbox 退款對帳，待處理退款保留已原子化轉為已處理。",
   already_reconciled: "此交易已完成退款對帳，系統沒有再次查詢後寫入。",
-  nothing_pending: "目前沒有可執行的 pending reservation；系統未查詢 PayUni，也未變更本機帳務。",
+  nothing_pending: "目前沒有可執行的 處理中退款保留金額；系統未查詢 PayUni，也未變更本機帳務。",
   no_refund_confirmed: "PayUni 目前顯示這筆保留沒有退款；已記錄一次確認，保留維持不變。",
   hold_released: "已依連續確認釋放退款保留，該筆保留標為失敗並寫入稽核紀錄；此交易可重新申請退款。",
   hold_not_ready: "已記錄本次「沒有退款」確認，但尚未達到釋放條件（連續確認次數或時間窗），保留維持不變。",
@@ -104,7 +104,7 @@ export default async function AdminBillingRefundReconciliationPage({
       redirect(`/admin/billing/refund-reconciliation/${id}?status=error`);
     }
     // A terminal local state is already authoritative for idempotency. Do not
-    // call PayUni again when no pending reservation remains.
+    // call PayUni again when no 處理中退款保留金額 remains.
     if (target.refunds.length === 0 && (target.status === "refunded" || target.status === "partially_refunded")) {
       redirect(`/admin/billing/refund-reconciliation/${id}?status=nothing_pending`);
     }
@@ -190,7 +190,7 @@ export default async function AdminBillingRefundReconciliationPage({
     <>
       <PageHeader
         title="PayUni 退款終態對帳"
-        description="核對結果不明、但本機仍保留 pending reservation 的退款；只查詢 PayUni，不會重送退款。"
+        description="核對結果不明、但本機仍保留 處理中退款保留金額 的退款；只查詢 PayUni，不會重送退款。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">返回財務總覽</Link>}
       />
 
@@ -218,7 +218,7 @@ export default async function AdminBillingRefundReconciliationPage({
             <div className="flex justify-between gap-4"><dt className="text-slate-500">付款服務交易序號</dt><dd className="text-slate-950">{transaction.providerTradeNo ? "已保存（不在此頁顯示）" : "缺少"}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">原始金額</dt><dd className="font-semibold text-slate-950">{formatCurrency(transaction.grossAmountCents)}</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">本機已退</dt><dd className="font-semibold text-slate-950">{formatCurrency(transaction.refundedAmountCents)}</dd></div>
-            <div className="flex justify-between gap-4"><dt className="text-slate-500">Pending reservation</dt><dd className="font-semibold text-orange-700">{formatCurrency(pendingAmountCents)} · {transaction.refunds.length} 筆</dd></div>
+            <div className="flex justify-between gap-4"><dt className="text-slate-500">處理中退款保留金額</dt><dd className="font-semibold text-orange-700">{formatCurrency(pendingAmountCents)} · {transaction.refunds.length} 筆</dd></div>
             <div className="flex justify-between gap-4"><dt className="text-slate-500">最後更新</dt><dd className="text-slate-950">{formatDateTime(transaction.refundedAt ?? transaction.createdAt)}</dd></div>
           </dl>
         </Card>
@@ -239,7 +239,7 @@ export default async function AdminBillingRefundReconciliationPage({
                 執行 Sandbox 終態對帳
               </SubmitButton>
             ) : (
-              <p className="rounded-md bg-slate-50 p-3 text-sm text-slate-500">目前沒有可安全對帳的 pending reservation。</p>
+              <p className="rounded-md bg-slate-50 p-3 text-sm text-slate-500">目前沒有可安全對帳的 處理中退款保留金額。</p>
             )}
           </form>
           <p className="mt-3 text-xs leading-5 text-slate-500">

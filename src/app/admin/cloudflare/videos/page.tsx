@@ -4,6 +4,7 @@ import { requireFinanceAdmin } from "@/lib/auth";
 import { getCloudflareStreamDiagnostics } from "@/lib/cloudflare-diagnostics";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
+import { statusLabel } from "@/lib/status-labels";
 
 function statusTone(status: string, ready: boolean) {
   if (ready || status === "ready") return "green" as const;
@@ -132,7 +133,7 @@ export default async function AdminCloudflareVideosPage() {
                   </td>
                   <td className="px-4 py-4">
                     <Badge tone={statusTone(video.status, video.cloudflareReadyToStream)}>
-                      {video.cloudflareReadyToStream ? "ready" : video.status}
+                      {statusLabel("video", video.cloudflareReadyToStream ? "ready" : video.status)}
                     </Badge>
                   </td>
                   <td className="px-4 py-4 font-mono text-xs text-slate-600">{video.cloudflareStreamUid ?? "-"}</td>

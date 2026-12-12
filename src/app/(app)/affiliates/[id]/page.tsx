@@ -5,6 +5,7 @@ import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { statusLabel } from "@/lib/status-labels";
 
 export default async function AffiliateDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const vendor = await requireVendorManager();
@@ -69,9 +70,9 @@ export default async function AffiliateDetailPage({ params }: { params: Promise<
                 <div key={commission.id} className="grid gap-3 px-5 py-4 md:grid-cols-[1fr_auto_auto] md:items-center">
                 <div>
                   <p className="font-semibold text-slate-950">{commission.orderNumber ?? "未綁定訂單"}</p>
-                  <p className="mt-1 text-sm text-slate-500">{formatDateTime(commission.attributedAt)} · Gross 分潤基礎 {formatCurrency(commissionBaseAmountCents)} · Net reference {formatCurrency(netReferenceAmountCents)}</p>
+                  <p className="mt-1 text-sm text-slate-500">{formatDateTime(commission.attributedAt)} · 分潤基礎金額 {formatCurrency(commissionBaseAmountCents)} · 參考淨額 {formatCurrency(netReferenceAmountCents)}</p>
                 </div>
-                <Badge tone={commission.status === "approved" ? "green" : "orange"}>{commission.status}</Badge>
+                <Badge tone={commission.status === "approved" ? "green" : "orange"}>{statusLabel("commission", commission.status)}</Badge>
                 <p className="text-lg font-bold text-slate-950">{formatCurrency(commission.commissionAmountCents)}</p>
                 </div>
               );

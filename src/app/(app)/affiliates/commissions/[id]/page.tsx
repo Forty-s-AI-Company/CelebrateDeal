@@ -97,8 +97,8 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
 
       <div className="mb-6 grid gap-4 md:grid-cols-4">
         <Card><p className="text-sm text-slate-500">推廣者</p><p className="mt-2 font-semibold text-slate-950">{payout.affiliate.name}</p><p className="mt-1 font-mono text-xs text-slate-500">{payout.affiliate.code}</p></Card>
-        <Card><p className="text-sm text-slate-500">Gross snapshot</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p><p className="mt-1 text-xs text-slate-500">目前來源合計 {formatCurrency(sourceTotals._sum.commissionBaseAmountCents ?? 0)}</p></Card>
-        <Card><p className="text-sm text-slate-500">Net reference snapshot</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p><p className="mt-1 text-xs text-slate-500">目前來源合計 {formatCurrency(sourceTotals._sum.netReferenceAmountCents ?? 0)}</p></Card>
+        <Card><p className="text-sm text-slate-500">出款當時的銷售總額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p><p className="mt-1 text-xs text-slate-500">目前來源合計 {formatCurrency(sourceTotals._sum.commissionBaseAmountCents ?? 0)}</p></Card>
+        <Card><p className="text-sm text-slate-500">出款當時的參考淨額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p><p className="mt-1 text-xs text-slate-500">目前來源合計 {formatCurrency(sourceTotals._sum.netReferenceAmountCents ?? 0)}</p></Card>
         <Card><p className="text-sm text-slate-500">應付款</p><p className="mt-2 text-xl font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</p><p className="mt-1 text-xs text-slate-500">佣金 {formatCurrency(payout.commissionAmountCents)} · 調整 {formatCurrency(payout.adjustmentAmountCents)}</p></Card>
       </div>
 
@@ -107,7 +107,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
           <div>
             <h2 className="font-semibold text-slate-950">出款結果</h2>
             <dl className="mt-2 grid gap-2 text-sm text-slate-600">
-              <div><dt className="inline font-medium text-slate-700">Reference：</dt><dd className="inline break-all">{payout.outcomeReference ?? "未記錄"}</dd></div>
+              <div><dt className="inline font-medium text-slate-700">出款編號：</dt><dd className="inline break-all">{payout.outcomeReference ?? "未記錄"}</dd></div>
               <div><dt className="inline font-medium text-slate-700">付款備註／作廢原因：</dt><dd className="inline">{payout.outcomeReason ?? "未記錄"}</dd></div>
               <div><dt className="inline font-medium text-slate-700">完成時間：</dt><dd className="inline">{payout.paidAt ? formatDateTime(payout.paidAt) : "未記錄"}</dd></div>
               {payout.payoutItemId ? <div><dt className="inline font-medium text-slate-700">處理方式：</dt><dd className="inline">已交由平台出款項目管理，商家頁不提供人工結果操作。</dd></div> : null}
@@ -144,13 +144,13 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
                   <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">Balance {formatCurrency(balance)}</p></div>
                 </div>
                 <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3">
-                  <div><dt className="text-slate-500">Gross base</dt><dd className="font-semibold">{formatCurrency(commission.commissionBaseAmountCents)}</dd></div>
-                  <div><dt className="text-slate-500">Net reference</dt><dd className="font-semibold">{formatCurrency(commission.netReferenceAmountCents)}</dd></div>
-                  <div><dt className="text-slate-500">Commission snapshot</dt><dd className="font-semibold">{formatCurrency(commission.commissionAmountCents)}</dd></div>
+                  <div><dt className="text-slate-500">分潤基礎金額</dt><dd className="font-semibold">{formatCurrency(commission.commissionBaseAmountCents)}</dd></div>
+                  <div><dt className="text-slate-500">參考淨額</dt><dd className="font-semibold">{formatCurrency(commission.netReferenceAmountCents)}</dd></div>
+                  <div><dt className="text-slate-500">佣金分配金額</dt><dd className="font-semibold">{formatCurrency(commission.commissionAmountCents)}</dd></div>
                 </dl>
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full min-w-[840px] text-sm">
-                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">Reference</th><th className="px-3 py-2">Dispute case</th></tr></thead>
+                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">出款編號</th><th className="px-3 py-2">Dispute case</th></tr></thead>
                     <tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : entry.amountCents > 0 ? "green" : "blue"}>{entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents)}</td><td className="px-3 py-2">{entry.providerName}</td><td className="break-all px-3 py-2 text-slate-600">{entry.eventIdentity}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody>
                   </table>
                 </div>

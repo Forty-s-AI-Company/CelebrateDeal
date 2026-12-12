@@ -160,7 +160,7 @@ export default async function AdminStreamReconciliationPage({
             <input name="sourceDigest" required minLength={64} maxLength={64} pattern="[A-Fa-f0-9]{64}" spellCheck={false} autoComplete="off" className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700 xl:col-span-3">
-            Source reference（選填，1–120 字）
+            來源編號（選填，1–120 字）
             <input name="sourceReference" minLength={1} maxLength={120} placeholder="例如：2026-08 用量報表摘要" className={inputClassName} />
           </label>
           <div className="flex items-end">

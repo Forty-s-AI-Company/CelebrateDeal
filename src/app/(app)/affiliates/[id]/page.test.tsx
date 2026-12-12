@@ -54,8 +54,8 @@ describe("/affiliates/[id] route", () => {
     expect(html).toContain("合作夥伴");
     expect(html).toContain("50%");
     expect(html).toContain("累計佣金");
-    expect(html).toContain("Gross 分潤基礎");
-    expect(html).toContain("Net reference");
+    expect(html).toContain("分潤基礎金額");
+    expect(html).toContain("參考淨額");
     expect(html).toContain("$13");
     expect(html).toContain("ORDER-SYNTHETIC");
     expect(html).toContain("已轉換");

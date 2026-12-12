@@ -17,14 +17,31 @@ export const STATUS_LABELS = {
     pass: "通過", warning: "需留意", fail: "未通過", error: "錯誤",
     matched: "相符", mismatch: "不符", resolved: "已解決",
   },
+  // 佣金（AffiliateCommissionStatus）
+  commission: { pending: "待核准", approved: "已核准", locked: "已鎖帳", paid: "已付款", void: "已作廢" },
+  // 後台退款搜尋的付款狀態、商家出款帳戶狀態
+  refundTransaction: { paid: "已付款", partially_refunded: "部分退款", refunded: "已全額退款", pending: "待付款", failed: "付款失敗", expired: "已逾時" },
+  payoutAccount: { active: "啟用中", pending_verification: "等待生效", pending: "待設定", verified: "已驗證" },
   teamMember: { active: "啟用中", inactive: "已停用", invited: "已邀請", suspended: "已停權" },
 } as const;
 
 export type StatusKind = keyof typeof STATUS_LABELS;
 
-/** 找不到對照時回傳「未知狀態」而不是洩漏內部原始值。 */
+/** 找不到對照時回傳「其他（代碼）」，讓使用者能回報代碼，又不會直接顯示英文原始值。 */
 export function statusLabel(kind: StatusKind, value: string | null | undefined): string {
   if (!value) return "—";
   const table = STATUS_LABELS[kind] as Record<string, string>;
-  return table[value] ?? table[value.toLowerCase()] ?? "未知狀態";
+  return table[value] ?? table[value.toLowerCase()] ?? `其他（${value}）`;
+}
+
+const PAYMENT_PROVIDER_LABELS: Record<string, string> = {
+  demo: "示範付款（測試用）",
+  payuni: "統一金流 PAYUNi",
+  "ecpay-like": "綠界風格金流",
+};
+
+/** 付款服務代碼轉白話名稱；找不到時顯示「其他（代碼）」。 */
+export function paymentProviderLabel(id: string | null | undefined): string {
+  if (!id) return "—";
+  return PAYMENT_PROVIDER_LABELS[id] ?? PAYMENT_PROVIDER_LABELS[id.toLowerCase()] ?? `其他（${id}）`;
 }

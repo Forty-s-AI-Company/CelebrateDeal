@@ -55,8 +55,8 @@ describe("/billing/course-payouts", () => {
     const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
 
     expect(html).toContain("課程推廣者 F");
-    expect(html).toContain("Gross");
-    expect(html).toContain("Net reference");
+    expect(html).toContain("銷售總額");
+    expect(html).toContain("參考淨額");
     expect(html).toContain("$100");
     expect(html).toContain("$86");
     expect(html).toContain("$4");

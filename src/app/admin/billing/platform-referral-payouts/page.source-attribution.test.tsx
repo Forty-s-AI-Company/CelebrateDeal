@@ -66,7 +66,7 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("PRP-202607-001");
     expect(html).toContain("transfer-ref-1");
     expect(html).toContain("owner verification failed");
-    expect(html).toContain("建立 batch");
+    expect(html).toContain("建立批次");
     expect(html).toContain("記錄已付款");
     expect(html).toContain("記錄作廢");
     expect(html).toContain('name="monthKey"');
@@ -86,7 +86,7 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("平台推薦出款操作未完成");
     expect(html).not.toContain("raw-provider-error");
     expect(html).toContain("尚無平台推薦應付款");
-    expect(html).toContain("建立 batch");
+    expect(html).toContain("建立批次");
     expect(html).not.toContain("記錄已付款");
   });
 });

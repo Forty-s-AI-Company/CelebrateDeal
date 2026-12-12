@@ -161,8 +161,8 @@ describe("/affiliates/commissions route", () => {
     const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
 
     expect(html).toContain("推廣夥伴");
-    expect(html).toContain("Gross 分潤基礎");
-    expect(html).toContain("Net reference");
+    expect(html).toContain("分潤基礎金額");
+    expect(html).toContain("參考淨額");
     expect(html).toContain("NT$86");
     expect(html).toContain("標記已付款");
     expect(html).toContain("標記作廢");
@@ -171,7 +171,7 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain('name="status" value="void"');
     expect(html).toContain('name="_csrf" value="csrf-affiliate"');
     expect(html).toContain('name="outcomeReference"');
-    expect(html).toContain("人工出款 reference");
+    expect(html).toContain("人工出款編號");
     expect(html).toContain("查看帳目與出款明細");
     expect(html).toContain("/affiliates/commissions/affiliate-payout-pending");
     expect(html).toContain('name="reason"');

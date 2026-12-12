@@ -3,6 +3,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { Badge, Card, Field, SubmitButton } from "@/components/ui";
 import { maskBankAccount } from "@/lib/bank-account";
 import { formatDateTime } from "@/lib/format";
+import { statusLabel } from "@/lib/status-labels";
 import { saveVendorPayoutAccountAction } from "./actions";
 
 export type PayoutAccountSummary = {
@@ -26,13 +27,6 @@ const RESULT_MESSAGES: Record<string, { tone: "green" | "red"; text: string }> =
   encryption_unavailable: { tone: "red", text: "目前無法安全保存帳號，請稍後再試或聯絡平台客服。" },
   multiple_accounts: { tone: "red", text: "此商家有多筆撥款帳號紀錄，需由平台客服整理後才能修改。" },
   save_failed: { tone: "red", text: "儲存失敗，請重新整理後再試一次。" },
-};
-
-const STATUS_LABELS: Record<string, string> = {
-  active: "啟用中",
-  pending_verification: "等待生效",
-  pending: "待設定",
-  verified: "已驗證",
 };
 
 function accountDisplay(account: PayoutAccountSummary) {
@@ -68,7 +62,7 @@ export function PayoutAccountCard({
             平台月結後會把撥款匯入這個帳戶。帳號加密保存，後台只顯示末四碼。
           </p>
         </div>
-        {account ? <Badge tone={account.status === "active" ? "green" : "gray"}>{STATUS_LABELS[account.status] ?? account.status}</Badge> : null}
+        {account ? <Badge tone={account.status === "active" ? "green" : "gray"}>{statusLabel("payoutAccount", account.status)}</Badge> : null}
       </div>
 
       {message ? (

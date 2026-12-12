@@ -79,7 +79,7 @@ test("owner sets fee; partner submits, receives approval, signs and exports; ref
     await revisedDownload;
     await page.goto("/affiliates/commissions");
     await page.getByLabel(`確認已實際支付實領金額 ${formatAffiliateRemuneration(revised.netPayoutAmountCents)}`, { exact: true }).check();
-    await page.getByLabel("人工出款 reference", { exact: true }).fill("synthetic-manual-transfer-only");
+    await page.getByLabel("人工出款編號", { exact: true }).fill("synthetic-manual-transfer-only");
     await page.getByLabel("付款備註", { exact: true }).fill("Disposable database record; no provider transfer");
     await page.getByRole("button", { name: "標記已付款", exact: true }).click();
     await expect(page).toHaveURL(/\/affiliates\/commissions(?:\?success=[^&]+)?$/u);

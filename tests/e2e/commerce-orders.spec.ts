@@ -2000,7 +2000,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
 
     await page.getByPlaceholder("2026-07").fill("2026-07");
     await page.getByPlaceholder("PRP-202607-001").fill(`G7-20-${runId.slice(0, 12)}`);
-    const submit = page.getByRole("button", { name: "建立 batch" });
+    const submit = page.getByRole("button", { name: "建立批次" });
     const submission = submit.click();
 
     await expect.poll(() => intercepted).toBe(true);

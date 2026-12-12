@@ -45,7 +45,7 @@ export default async function MerchantCoursePayoutsPage() {
         <Card className="overflow-x-auto p-0">
           <table className="w-full min-w-[1120px] text-sm">
             <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-              <tr><th className="px-5 py-3">月份</th><th className="px-5 py-3">Recipient</th><th className="px-5 py-3">Gross</th><th className="px-5 py-3">Net reference</th><th className="px-5 py-3">應付款</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">Outcome</th><th className="px-5 py-3">明細</th></tr>
+              <tr><th className="px-5 py-3">月份</th><th className="px-5 py-3">收款人</th><th className="px-5 py-3">銷售總額</th><th className="px-5 py-3">參考淨額</th><th className="px-5 py-3">應付款</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">出款結果</th><th className="px-5 py-3">明細</th></tr>
             </thead>
             <tbody className="divide-y divide-border">
               {payouts.map((payout) => (
