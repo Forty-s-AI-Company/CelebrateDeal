@@ -362,7 +362,9 @@ describe("query plan", () => {
 
   it("serves vendor reads from [vendorId, createdAt, id] once the prefix index is dropped (A13-03)", async () => {
     const db = getDb();
-    // 20261212130000 dropped ("vendorId", "createdAt"); nothing else on AuditLog may lead with vendorId.
+    // 20261212130100 dropped ("vendorId", "createdAt"); nothing else on AuditLog may lead with vendorId.
+    // The EXPLAIN checks below are near-certain on a tiny table with seq scans off: documentation,
+    // not evidence about plans on real data (review NIT-1). The index list is the real check.
     const indexes = await db.$queryRaw<Array<{ indexname: string; indexdef: string }>>`
       SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'AuditLog' ORDER BY indexname`;
     expect(indexes.map((index) => index.indexname)).not.toContain("AuditLog_vendorId_createdAt_idx");
