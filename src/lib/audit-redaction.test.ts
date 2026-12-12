@@ -310,3 +310,90 @@ describe("snapshot keys (m2, n4)", () => {
     });
   });
 });
+
+describe("A13-05: full-width and unusual phone spellings", () => {
+  it.each([
+    ["full-width digits", "０９１２３４５６７８"],
+    ["full-width digits with ASCII hyphens", "０９１２-３４５-６７８"],
+    ["full-width digits and full-width hyphens", "０９１２－３４５－６７８"],
+    ["full-width +886", "＋８８６ ９１２ ３４５ ６７８"],
+    ["ideographic spaces", "０９１２　３４５　６７８"],
+    ["full-width dots", "０９１２．３４５．６７８"],
+    ["full-width landline with parentheses", "（０２）２３４５－６７８９"],
+    ["en dash separators", "0912–345–678"],
+    ["underscore separators", "0912_345_678"],
+    ["+886 with hyphens", "+886 912-345-678"],
+    ["00886 prefix", "00886 912 345 678"],
+    ["+886 with (0)", "+886 (0)912 345 678"],
+  ])("hides %s", (_label, input) => {
+    expect(scrubSensitiveText(input)).toBe(REDACTED_NUMBER);
+    expect(isPlainIdentifier(input)).toBe(false);
+    expect(maskIdentifier(input)).toBe(REDACTED_NUMBER);
+  });
+
+  it("hides a full-width phone inside a sentence and keeps the Chinese punctuation around it", () => {
+    expect(scrubSensitiveText("電話：０９１２３４５６７８，請回電")).toBe(`電話：${REDACTED_NUMBER}，請回電`);
+  });
+
+  it("hides a full-width national id and a full-width e-mail", () => {
+    expect(scrubSensitiveText("Ａ１２３４５６７８９")).toBe(REDACTED_NUMBER);
+    expect(scrubSensitiveText("寄到 ａｂｃ＠ｅｘａｍｐｌｅ．ｃｏｍ")).toBe(`寄到 ${REDACTED_EMAIL}`);
+  });
+
+  it("leaves ordinary full-width Chinese punctuation alone", () => {
+    const text = "已退款，原因：重複扣款（客服確認）！";
+    expect(scrubSensitiveText(text)).toBe(text);
+  });
+
+  it("never treats a full-width or unusual phone as a plain identifier", () => {
+    for (const input of ["０９１２３４５６７８", "0912_345_678", "00886912345678", "+886.912.345.678"]) {
+      expect(isPlainIdentifier(input)).toBe(false);
+    }
+  });
+
+  it("hides full-width phones in snapshot values and keys", () => {
+    const redacted = redactAuditSnapshotForDisplay({ reason: "聯絡 ０９１２３４５６７８", "０９１２３４５６７８": "x" }) as Record<string, unknown>;
+    expect(redacted.reason).toBe(`聯絡 ${REDACTED_NUMBER}`);
+    expect(redacted["[鍵名已遮蔽 #1]"]).toBe(REDACTED_VALUE);
+  });
+});
+
+describe("A13-05: ids that are not phone numbers stay readable", () => {
+  it.each([
+    ["uuid v4", "550e8400-e29b-41d4-a716-446655440000"],
+    ["uuid v4 with digit-only groups", "12345678-1234-4123-8123-123456789012"],
+    ["cuid", "ckabc123def456ghi789jkl0"],
+    ["cuid with a 9-digit run", "ckx9120000abcdefghijklmno"],
+    ["cuid with digits between letters", "clx912abc345def678ghi90jk"],
+    ["ULID", "01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+    ["hex digest without hyphens", "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"],
+    ["hex id holding digits that look like a phone", "e5f3a9120345678b"],
+    ["sha1", "9fceb02d0ae598e95dc970b74767f19372d61af8"],
+    ["ObjectId", "507f1f77bcf86cd799439011"],
+    ["ISO timestamp", "2026-12-12T09:12:34.567Z"],
+    ["compact timestamp", "20261212091234567"],
+    ["epoch milliseconds", "1765526400000"],
+    ["order number", "CD-261205-0001"],
+    ["digits split by hyphens", "order-912-345-678"],
+    ["short digit run", "0912345"],
+    ["version", "1.0.912.345.678"],
+  ])("keeps %s", (_label, input) => {
+    expect(scrubSensitiveText(input)).toBe(input);
+    expect(maskIdentifier(input)).toBe(input);
+  });
+
+  it("keeps an id next to a phone and hides only the phone", () => {
+    expect(scrubSensitiveText("ckx9120000abcdefghijklmno called ０９１２３４５６７８")).toBe(`ckx9120000abcdefghijklmno called ${REDACTED_NUMBER}`);
+  });
+
+  it("does not trust an id-shaped value built around a phone or card number", () => {
+    expect(scrubSensitiveText("c0912345678abcdefghijklmn")).not.toContain("0912345678");
+    expect(scrubSensitiveText("c4111111111111111abcdefgh")).not.toContain("4111111111111111");
+    expect(scrubSensitiveText("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6 tel0912345678")).toContain(REDACTED_NUMBER);
+  });
+
+  it("still hides a card-like run that is not a timestamp", () => {
+    expect(scrubSensitiveText("4111111111111111")).toBe(REDACTED_NUMBER);
+    expect(scrubSensitiveText("4111 1111 1111 1111")).toBe(REDACTED_NUMBER);
+  });
+});
