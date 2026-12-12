@@ -7,7 +7,7 @@ import { WP4_PREVIEW_SESSION_TTL_SECONDS, createWp4PreviewMfaVerifiedSession } f
 import { AUTH_COOKIE, readSessionCookieToken, sessionCookieOptions } from "@/lib/session-cookie";
 import { getDb } from "@/lib/db";
 import { cookies } from "next/headers";
-import { WP4_SANDBOX_FIXTURE } from "@/lib/wp4-sandbox-fixture";
+import { WP4_SANDBOX_FIXTURE, ensureBetaAgreement } from "@/lib/wp4-sandbox-fixture";
 import {
   resolveWp4ExpectedSourceSha,
   wp4SourceMatchesRequest,
@@ -62,7 +62,8 @@ export async function POST(request: Request) {
   }
 
   try {
-    const membership = await getDb().vendorMember.findFirst({
+    const db = getDb();
+    const membership = await db.vendorMember.findFirst({
       where: {
         vendorId,
         userId,
@@ -75,6 +76,12 @@ export async function POST(request: Request) {
     if (!membership) {
       return unavailableResponse();
     }
+
+    // The smoke runners never replay the fixture ensure, so a new 封測協議 version would
+    // gate this synthetic owner. Re-record the current version for the fixed fixture
+    // identities only (idempotent, same write as the fixture ensure). A failure falls
+    // into the 503 below and no session is issued.
+    await ensureBetaAgreement(db);
 
     const { token, expiresAt } = await createWp4PreviewMfaVerifiedSession({
       userId,

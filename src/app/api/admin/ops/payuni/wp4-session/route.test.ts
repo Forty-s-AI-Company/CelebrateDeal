@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   findMembership: vi.fn(),
   updateUser: vi.fn(),
   revokeSession: vi.fn(),
+  recordConsent: vi.fn(),
   cookies: vi.fn(),
 }));
 
@@ -15,11 +16,13 @@ vi.mock("@/lib/db", () => ({
     vendorMember: { findFirst: mocks.findMembership },
     userSession: { create: mocks.createSession, updateMany: mocks.revokeSession },
     user: { update: mocks.updateUser },
+    userPolicyConsent: { createMany: mocks.recordConsent },
   }),
 }));
 
 import { DELETE, POST } from "./route";
 import { WP4_SANDBOX_FIXTURE } from "@/lib/wp4-sandbox-fixture";
+import { BETA_AGREEMENT_CONTEXT, BETA_AGREEMENT_VERSION } from "@/lib/beta-agreement-content";
 
 const jobSecret = "test-fixture-job-secret";
 const sourceSha = "a".repeat(40);
@@ -66,6 +69,7 @@ beforeEach(() => {
   mocks.findMembership.mockResolvedValue({ id: "member-1" });
   mocks.createSession.mockResolvedValue({ id: "session-1" });
   mocks.updateUser.mockResolvedValue({ id: "owner-preview" });
+  mocks.recordConsent.mockResolvedValue({ count: 0 });
   mocks.revokeSession.mockResolvedValue({ count: 1 });
   mocks.cookies.mockResolvedValue({ get: () => ({ value: "synthetic-test-token" }) });
 });
@@ -130,6 +134,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: "Not found" });
     expect(mocks.findMembership).not.toHaveBeenCalled();
+    expect(mocks.recordConsent).not.toHaveBeenCalled();
   });
 
   it("rejects a source SHA mismatch without DB access", async () => {
@@ -161,6 +166,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
 
     mocks.findMembership.mockClear();
     mocks.createSession.mockClear();
+    mocks.recordConsent.mockClear();
     const contentRequest = new Request(
       "https://celebrate-deal-staging.carry-digital-nomad.in.net/api/admin/ops/payuni/wp4-session",
       {
@@ -178,6 +184,7 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
     expect(response.status).toBe(404);
     expect(contentRequest.bodyUsed).toBe(true);
     expect(mocks.findMembership).not.toHaveBeenCalled();
+    expect(mocks.recordConsent).not.toHaveBeenCalled();
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
@@ -236,6 +243,40 @@ describe("POST /api/admin/ops/payuni/wp4-session", () => {
     });
     expect(mocks.createSession.mock.calls[0]?.[0].data.mfaVerifiedAt).toBeInstanceOf(Date);
     expect(mocks.updateUser).not.toHaveBeenCalled();
+  });
+
+  it("re-records the current beta agreement for the fixed fixture owner before issuing a session", async () => {
+    const response = await POST(request(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(204);
+    expect(mocks.recordConsent).toHaveBeenCalledExactlyOnceWith({
+      data: [{
+        userId: WP4_SANDBOX_FIXTURE.userId,
+        vendorId: WP4_SANDBOX_FIXTURE.vendorId,
+        context: BETA_AGREEMENT_CONTEXT,
+        agreementVersion: BETA_AGREEMENT_VERSION,
+      }],
+      skipDuplicates: true,
+    });
+    expect(mocks.recordConsent.mock.invocationCallOrder[0]).toBeLessThan(mocks.createSession.mock.invocationCallOrder[0] ?? 0);
+  });
+
+  it("does not record consent without an active owner membership or on a rejected request", async () => {
+    mocks.findMembership.mockResolvedValue(null);
+    expect((await POST(request(`Bearer ${jobSecret}`))).status).toBe(404);
+    expect((await POST(request())).status).toBe(401);
+    expect((await POST(request(`Bearer ${jobSecret}`, "b".repeat(40)))).status).toBe(404);
+    expect(mocks.recordConsent).not.toHaveBeenCalled();
+  });
+
+  it("issues no session when recording the agreement fails", async () => {
+    mocks.recordConsent.mockRejectedValue(new Error("raw-db-error"));
+
+    const response = await POST(request(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: "Service unavailable" });
+    expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
   it("does not leak database errors, identities, or session data", async () => {

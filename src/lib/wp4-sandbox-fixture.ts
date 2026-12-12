@@ -172,7 +172,7 @@ async function ensureMembership(db: FixtureDb) {
  * request. It is not one of the six counted identities (the runner contract
  * fixes that count); a new agreement version adds one more row here.
  */
-async function ensureBetaAgreement(db: FixtureDb) {
+export async function ensureBetaAgreement(db: FixtureDb) {
   await db.userPolicyConsent.createMany({
     data: [{
       userId: WP4_SANDBOX_FIXTURE.userId,
