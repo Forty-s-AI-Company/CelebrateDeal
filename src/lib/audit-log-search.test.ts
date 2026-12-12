@@ -308,6 +308,29 @@ describe("auditLogActorFilterSummary", () => {
   it.each(["550e8400-e29b-41d4-a716-446655440000", "20261209-1234-4567-8901-123456789012", "cmabc0def1ghi2jkl3mno4pqr"])("keeps the system id %s as typed (A9-04)", (actor) => {
     expect(auditLogActorFilterSummary(actor)).toEqual({ actorFilterKind: "id", actorFilterId: actor });
   });
+
+  it.each([
+    "０９１２３４５６７８",
+    "０９１２-３４５-６７８",
+    "＋８８６ ９１２ ３４５ ６７８",
+    "0912_345_678",
+    "00886912345678",
+    "+886.912.345.678",
+    "（０２）２３４５－６７８９",
+  ])("never stores the unusual phone spelling %s as typed (A13-05)", (actor) => {
+    const summary = auditLogActorFilterSummary(actor);
+    expect(summary.actorFilterKind).toBe("masked");
+    expect(JSON.stringify(summary)).not.toContain(actor);
+  });
+
+  it.each(["ckx9120000abcdefghijklmno", "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6", "9fceb02d0ae598e95dc970b74767f19372d61af8"])("keeps the id %s as typed (A13-05)", (actor) => {
+    expect(auditLogActorFilterSummary(actor)).toEqual({ actorFilterKind: "id", actorFilterId: actor });
+  });
+
+  it("keeps an unusual phone spelling out of the MFA return path", () => {
+    const filters = { vendor: { kind: "platform" as const }, from: "2026-12-01", to: "2026-12-07", action: null, actor: "０９１２３４５６７８", cursor: null, detailId: null };
+    expect(auditLogReturnPath(filters, true)).not.toContain("actor=");
+  });
 });
 
 describe("auditLogReturnPath", () => {

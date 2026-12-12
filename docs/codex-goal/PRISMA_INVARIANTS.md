@@ -1401,6 +1401,21 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 驗證：loopback 拋棄式 PostgreSQL 17（容器 `cd-a11-02`，`celebratedeal_test`）從空庫 forward-apply 全部 migration。`src/lib/account-email-change-legacy-void.db.test.ts`〈A11-02〉：constraint 已驗證、cutoff 是 migration 執行時間、migration 不含 `public.`；新列缺 `verifiedBy`（model create、raw INSERT、事後改成 NULL）都被擋、帶值則可建立；cutoff 之前的舊列可被新請求取代（`revokedAt`）與手動設 `revertRevokedAt`；**migration 重放**：先拿掉 CHECK、塞一筆 1 分鐘前沒有 `verifiedBy` 的開放列，再執行 migration 原文的 `DO` 區塊與 `VALIDATE`，確認不失敗、舊列仍可作廢、之後的新列缺值被擋（整段 rollback）。既有 email change 相關 DB 測試全數通過。
 - 目前 schema 有 178 個 `model`（以 `^model ` 計）、194 個 `prisma/migrations/*/migration.sql`（含本次一條）；既有 SQL／checksum 不變。
 
+## 2026-12-12 舊程式相容登記（A13-01，`prisma/rollback-compatibility.json`）
+
+- 沒有新增 model 或 migration；既有 SQL／checksum 不變。新增機器可讀的登記檔 `prisma/rollback-compatibility.json`（schema `celebratedeal-rollback-compatibility/v1`），回答「這條 migration 套用後，比它舊的程式還能不能跑」（只回滾程式、不回滾資料庫）。讀取者：`scripts/staging-rollback-compat.mjs`，由 `staging-release-rehearsal.yml` 的 `rollback-check` job 在把測試站回滾到較舊 commit（輸入 `rollback_target_sha`）之前執行，見 `docs/runbooks/release-rehearsal.md` 3.1／4.1a。
+- 每筆以 migration 目錄名為 key，`verdict` 三選一，`reason` 必填（≤ 500 字）：
+  - `incompatible`：任何比它舊的程式都不能在它之後跑，回滾演練跨過它一律失敗。
+  - `requires-target-migration`＋`requiresTargetMigration`：只有已經包含那條（較早的）migration 的程式才能跑；回滾目標沒有那條就失敗。
+  - `compatible`：自動偵測有命中，但審查後確認舊程式不受影響。
+- 自動偵測（`destructiveFindings`，A13-01 審查 MAJOR-1 後擴大）：`DROP TABLE`／`COLUMN`／`TYPE`／`SCHEMA`／`CONSTRAINT`、`TRUNCATE`、`RENAME`、改欄位型別（含不寫 `COLUMN` 的 `ALTER "x" TYPE`）、`SET NOT NULL`、`DROP NOT NULL`、`DROP DEFAULT`、沒有 `DEFAULT` 的 NOT NULL 新欄位（含不寫 `COLUMN`）、既有表的 `ADD CONSTRAINT`／`CHECK`／`UNIQUE`／`FOREIGN KEY`（含 `EXECUTE format('…')` 字串內）、既有表的 `CREATE UNIQUE INDEX`、`ALTER TYPE … ADD VALUE`、建立／取代／修改／刪除 trigger 或 function、刪除 unique 索引（歷史中 `CREATE UNIQUE INDEX` 建的名稱，或 `_key` 結尾）。註解會先去掉，字串裡的 `--` 不當成註解。**刻意不偵測**刪除非 unique 索引：Prisma Client 不指名索引，舊程式只換查詢計畫；只做檢查的 `DO … RAISE` 區塊與資料修正也不偵測。
+- 沒有登記、但偵測命中的 migration，回滾演練一律以 `BLOCKED_UNREVIEWED` 失敗（fail closed）；偵測沒命中的顯示為 `NOT_FLAGGED`（不代表相容）。偵測看不出的不相容（例如舊程式寫入的值剛好違反新 CHECK）要靠作者自己登記。
+- **新增 migration 時的規則**：在同一個 PR 裡判斷舊程式能否在它之後跑，需要時登記。登記檔從「要部署的 commit」讀，所以必須和 migration 一起合併；不能為了登記去改已合併的 migration SQL（checksum 會變）。「部署順序／回滾」段落寫「不能回滾到 X 之前」的，對應登記 `requires-target-migration`；只有帶這條 migration 的程式本身才能應付的（同一個 PR 的程式），登記 `incompatible`。CI 強制：`scripts/staging-rollback-compat.test.mjs` 要求 2026-11-01 之後（沒有上限）每一條偵測命中的 migration 都已登記，登記的名稱都要是存在的 migration（A13-03 的兩條預先登記，列在測試的 `REGISTERED_AHEAD`）。
+- 目前登記（2026-12-12，審查後補齊）：共 29 條：2026-11-01 之後偵測命中的 26 條全部登記，另有偵測沒命中但先前已登記的 `20261117090100`，以及 A13-03 預先登記的 2 條。
+  - `incompatible`：`20261211100000_user_mfa_removed_at`（新 CHECK `SupportLoginEmailChangeRequest_approval_window_check`：#814 之後、#822 之前的程式在 30 分鐘內核准客服變更登入 Email 會得到 23514；能應付的程式就是帶這條 migration 的 #822 本身，所以 #822 之前的回滾目標一律擋下）。
+  - `requires-target-migration`：`20261117090000`／`090100`／`090200`（requires `20261113120100_course_lesson_chapter_link`，F-5 #597 之前的程式新增單元會被擋）、`20261212100000_user_email_change_request_verified_by_required`（requires `20261210101000`；已確認 #814 `3604c232` 起唯一建立請求的路徑 `account-email-change.ts` 一律寫 `verifiedBy`）。
+  - `compatible`：其餘 24 條（例如 int4→int8、帳務 CHECK 與 partial unique、商家凍結、v2 密文 CHECK、beta 授權清單放寬 5 條、延遲步驟的 FK／CHECK、直播草稿 FK、beta 協議同意、聊天室訪客暱稱、等候影片、`Vendor.passwordHash` 退役、庫存非負、`verifiedBy` 欄位，以及 A13-03 的 preflight 與非 unique 索引刪除），原因寫在登記檔；需要注意的回滾副作用（例如舊 worker 永久取消延遲步驟、舊草稿 schema 讀不了 `waitingVideoId`）也寫在原因裡。
+
 ## 2026-12-12 刪除被取代的 `AuditLog ("vendorId","createdAt")` 索引（A13-03，A8-05 後續）
 
 兩支 migration，依序執行：先 preflight 檢查新索引可用，再刪舊索引。forward-only：不改欄位、constraint、資料或 RLS。`schema.prisma` 同步拿掉 `AuditLog` 的 `@@index([vendorId, createdAt])`（Prisma Client 型別不受影響，不需重新產生）。
