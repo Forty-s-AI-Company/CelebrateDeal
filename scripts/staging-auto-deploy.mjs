@@ -374,26 +374,21 @@ export async function assignAlias(token, deployment, deps, binding = STAGING_ALI
 }
 
 /**
- * Deploy, wait for READY, prove lineage (the vercel[bot] GitHub record binds sha to the host and the
- * sha is protected master), then move the alias forward only, then prove the alias serves this
- * deployment. Returns `skipped` (nothing deployed) or `aliasSkipped` (deployed, alias untouched)
- * when master or the alias has already moved past this sha.
+ * Builds a staging Preview of `sha` from its existing staging-deploy/<sha8> branch, waits for READY
+ * and proves lineage (the vercel[bot] GitHub record binds sha to the host and the sha is protected
+ * master or one of its ancestors). Never touches the alias. runDeploy uses it for master's tip; the
+ * release rehearsal (scripts/staging-release-rehearsal.mjs rollback-build) uses it for an older
+ * master commit it rolls the alias back to.
  */
-export async function runDeploy(env, { fetchImpl = fetch, sleep = realSleep, now = Date.now } = {}) {
-  const sha = env.SOURCE_SHA;
+export async function buildStagingPreview(sha, { vercelToken, githubToken }, { fetchImpl = fetch, sleep = realSleep, now = Date.now } = {}) {
   const ref = stagingDeployRef(sha);
-  const vercelToken = requireToken(env[DEPLOY_TOKEN_SECRET], "BLOCKED_DEPLOY_TOKEN_MISSING");
-  const githubToken = requireToken(env.GITHUB_TOKEN, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING");
+  requireToken(vercelToken, "BLOCKED_DEPLOY_TOKEN_MISSING");
+  requireToken(githubToken, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING");
   const deps = { fetchImpl, sleep, now };
-
-  // "Re-run failed jobs" reruns only this job with the old sha: once master moved on, the newer
-  // run owns the deploy and this one must not build or alias anything.
-  if (await readMasterHead(githubToken, fetchImpl) !== sha) return { sha, ref, skipped: "MASTER_ADVANCED_BEFORE_DEPLOY" };
   if (await readDeployRef(githubToken, ref, fetchImpl) !== sha) fail("STAGING_DEPLOY_REF_MISSING");
 
   const created = await createDeployment(vercelToken, sha, fetchImpl);
   const ready = await waitForReady(vercelToken, sha, created, deps);
-  const deployed = { sha, ref, deploymentId: ready.id, deploymentHost: ready.host };
 
   const lineageSource = { GITHUB_TOKEN: githubToken, CELEBRATEDEAL_SOURCE_SHA: sha, CELEBRATEDEAL_DEPLOYMENT_HOST: ready.host };
   try {
@@ -406,6 +401,26 @@ export async function runDeploy(env, { fetchImpl = fetch, sleep = realSleep, now
   } catch (error) {
     fail("STAGING_DEPLOY_NOT_ON_PROTECTED_MASTER", fixedCode(error));
   }
+  return { sha, ref, deploymentId: ready.id, deploymentHost: ready.host };
+}
+
+/**
+ * Deploy, wait for READY, prove lineage (buildStagingPreview), then move the alias forward only,
+ * then prove the alias serves this deployment. Returns `skipped` (nothing deployed) or
+ * `aliasSkipped` (deployed, alias untouched) when master or the alias has already moved past this sha.
+ */
+export async function runDeploy(env, { fetchImpl = fetch, sleep = realSleep, now = Date.now } = {}) {
+  const sha = env.SOURCE_SHA;
+  const ref = stagingDeployRef(sha);
+  const vercelToken = requireToken(env[DEPLOY_TOKEN_SECRET], "BLOCKED_DEPLOY_TOKEN_MISSING");
+  const githubToken = requireToken(env.GITHUB_TOKEN, "STAGING_DEPLOY_GITHUB_TOKEN_MISSING");
+  const deps = { fetchImpl, sleep, now };
+
+  // "Re-run failed jobs" reruns only this job with the old sha: once master moved on, the newer
+  // run owns the deploy and this one must not build or alias anything.
+  if (await readMasterHead(githubToken, fetchImpl) !== sha) return { sha, ref, skipped: "MASTER_ADVANCED_BEFORE_DEPLOY" };
+  const deployed = await buildStagingPreview(sha, { vercelToken, githubToken }, deps);
+  const ready = { id: deployed.deploymentId, host: deployed.deploymentHost };
 
   // The build takes minutes; master may have moved on meanwhile. Re-check right before the alias.
   if (await readMasterHead(githubToken, fetchImpl) !== sha) return { ...deployed, aliasSkipped: "MASTER_ADVANCED_BEFORE_ALIAS" };

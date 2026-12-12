@@ -2,7 +2,8 @@
 
 - 建立：2026-12-11（A11-01，對應審查報告 R-03／ENG-03／OPS-12）
 - Workflow：`.github/workflows/staging-release-rehearsal.yml`（Actions 名稱「Staging release rehearsal」）
-- 腳本：`scripts/staging-release-rehearsal.mjs`（備份還原、程式回滾演練），其餘沿用 `scripts/staging-migrate.mjs`、`scripts/staging-auto-deploy.mjs`
+- 腳本：`scripts/staging-release-rehearsal.mjs`（備份還原、程式回滾演練）、`scripts/staging-rollback-compat.mjs`（回滾到較舊 commit 前的檢查，A13-01），其餘沿用 `scripts/staging-migrate.mjs`、`scripts/staging-auto-deploy.mjs`
+- 舊程式相容登記：`prisma/rollback-compatibility.json`（哪些 migration 之後不能回滾到更舊的程式，見 4.1a）
 
 ## 這份文件在做什麼
 
@@ -28,7 +29,7 @@
 | 5 | 再看一次狀態 | `production-migrate.yml` `mode=status` | `migrate` job「Migrate status after deploy must be up to date」 | 都必須看到 `Database schema is up to date!` | — |
 | 6 | 部署 | `Production deploy` workflow（A12-01，`scripts/production-deploy.mjs deploy`）：先唯讀確認正式庫 migration 已是最新，再建 Production 部署（不自動掛網域）；`alias_mode=switch` 時切換固定網址並檢查，失敗自動切回 | `deploy` job（`scripts/staging-auto-deploy.mjs deploy`） | 都是「migration 先、程式後」；部署後都要確認新部署回應 `/api/health`；都先記下切換前的部署 | 測試站是 Preview＋固定網址、正式站是 Production 部署＋正式網址；正式站 `/api/health` 不回報部署身分，改以 Vercel 回讀的網址紀錄為準；正式站每次要 owner【核准】兩次（migration 狀態檢查、部署） |
 | 7 | smoke | S10 清單手動 | `alias-drill` job：`/api/health`（資料庫 ok、commit 與部署正確）＋ `/login` 回 200 | `/api/health`、`/login` | 正式站 S10 還有管理員登入、寄信、Sentry、PayUni 路由等；測試站要更完整的話另跑 `staging-browser-smoke.yml`（見第 4 節） |
-| 8 | 程式回滾 | `Production rollback` workflow（A12-01）：`target` 填部署 ID 或 `previous`，切換正式網址並檢查；公開前（S11 之前）仍是移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回上一個部署 → smoke → 切回新部署 → smoke | 都是「資料庫不倒退、只把程式換回上一版」。只有在上一個部署是較舊的 commit、而且兩者之間有 migration 時，才算驗證到「舊程式能在新 schema 上跑」；平常自動部署已把 master 部署好，上一個部署多半是同一個 commit，這時只驗證了切換機制與耗時（收據 `previousSameCommit` 會標示，見 4.5） | 正式站回滾只接受由 `Production deploy` 建立、含 #485 的部署，永遠不回 07-24 的舊部署；檢查失敗不自動切回（由人決定），測試站演練會切回新部署 |
+| 8 | 程式回滾 | `Production rollback` workflow（A12-01）：`target` 填部署 ID 或 `previous`，切換正式網址並檢查；公開前（S11 之前）仍是移除網域（切換手冊 §2） | `alias-drill` job：固定網址切回回滾目標 → smoke → 切回新部署 → smoke。回滾目標預設是上一個部署；觸發時填 `rollback_target_sha`（A13-01）就改成另外建置的那個較舊 master commit | 都是「資料庫不倒退、只把程式換回上一版」。要驗證「舊程式能在新 schema 上跑」，回滾目標必須是較舊的 commit、而且兩者之間有 migration：用 `rollback_target_sha` 指定（見第 3 節）。不填時，平常自動部署已把 master 部署好，上一個部署多半是同一個 commit，這時只驗證了切換機制與耗時（收據 `previousSameCommit` 會標示，見 4.5） | 正式站回滾只接受由 `Production deploy` 建立、含 #485 的部署，永遠不回 07-24 的舊部署；檢查失敗不自動切回（由人決定），測試站演練會切回新部署 |
 | 9 | 資料庫回到備份 | 還原到**新的** Supabase 專案、換 `DATABASE_URL`／`DIRECT_URL`、暫停 webhook、對帳（`production-database-runbook.md` §8） | 只還原到一次性容器並比對，**不覆蓋**測試站資料庫 | 備份能不能完整還原、筆數與帳務是否一致 | 「換連線字串後服務恢復」與「暫停 webhook」兩邊都沒演練 |
 
 ## 2. 演練前準備
@@ -85,19 +86,94 @@ gh run list --workflow staging-release-rehearsal.yml --limit 1   # 取得 run id
 gh run watch <run id>
 ```
 
-沒有任何輸入參數：目標永遠是固定的測試站。必須從 `master` 觸發，其他分支會整個略過。
+部署目標永遠是固定的測試站。必須從 `master` 觸發，其他分支會整個略過。
 
 預計總時間約 15～25 分鐘（大部分是 Vercel 建置）。
 
+### 3.1 回滾到較舊的 commit（驗證「舊程式配新 schema」，A13-01）
+
+只有一個選填的輸入 `rollback_target_sha`：
+
+- **留空**（上面的指令）：和以前一樣，回滾目標是演練開始前固定網址指向的部署。
+- **填一個較舊的 master commit**：演練會在備份與 migration 之前，先另外建置這個 commit 的測試站 Preview（不切固定網址，見 4.1b），部署完新版本後，回滾時把固定網址切到它，讓舊程式在已經套用新 migration 的資料庫上跑一次 smoke，再切回新版本。
+
+```bash
+gh workflow run staging-release-rehearsal.yml --ref master -f rollback_target_sha=<40 碼 commit>
+```
+
+怎麼選 commit（建議做法：**明確填寫**；演練不會自己猜）：
+
+- 想驗證「最新一條 migration 之後，舊程式還能跑」：用最新一個帶 migration 的 master commit 的**上一個** commit。
+
+  ```bash
+  git fetch origin master
+  git rev-parse "$(git log -1 --first-parent --format=%H origin/master -- prisma/migrations)^"
+  ```
+
+- 想模擬「正式站上一次部署的版本」：填那次部署的 commit（例如 `Staging auto deploy` 上一次成功 run 的 Summary 裡的 commit）。
+
+限制（任何一項不符，`rollback-check` job 在備份、migration、部署**之前**就失敗，測試站沒有任何變更）：
+
+- 必須是完整 40 碼、小寫的 commit SHA；分支名稱、tag、`refs/pull/...`、短 SHA 一律拒絕。**前後不要帶空白或換行**（從網頁複製時常多帶一個），否則會被當成格式錯誤（`not-40-hex`）。
+- 必須是這次要部署的 master commit 的**祖先**，也是 `origin/master` 的祖先；不能是同一個 commit、比它新、或不在 master 上。
+- 必須在 master 的 first-parent 歷史上，也就是 master 曾經指向過的 commit（`git log --first-parent origin/master` 列得出來）。早期用一般 merge 併進來的分支，中間的 commit 雖然也算祖先，但 master 從沒部署過它，會被拒絕（`not-first-parent`）。
+- 2026-12-12 時，`#822`（`a71c7908`）之前的 commit 都會被擋下：`20261211100000` 登記為不相容（見 4.1a）。
+- 兩者之間最多 40 條 migration（太舊的程式可能連 `/api/health` 的格式都不同）。
+- 兩者之間的 migration 都要通過相容檢查（4.1a）。
+
+回滾期間測試站固定網址會跑舊程式 1～3 分鐘：舊程式的排程與背景工作也會處理那段時間打到測試站的請求，可能改到測試站的合成資料（例如 `docs/codex-goal/PRISMA_INVARIANTS.md` 提到的「回滾到舊程式時，舊 worker 會把某些延遲步驟標成 cancelled」）。測試站只有合成資料，但不要在示範或直播時跑。
+
 ## 4. 每一步：預期看到什麼、失敗怎麼辦
 
-`preflight`、`backup-restore`、`deploy`、`alias-drill` 會在 run 頁面的 Summary 寫繁中摘要；`migrate`、`create-ref` 沒有摘要，看 job 的輸出即可。備份與回滾兩段另外上傳不含資料的收據（artifact `staging-release-rehearsal-backup-<run id>`、`staging-release-rehearsal-alias-<run id>`，保留 30 天）。失敗、逾時或被取消時也會上傳已產生的收據。
+`preflight`、`rollback-check`、`rollback-build`、`backup-restore`、`deploy`、`alias-drill` 會在 run 頁面的 Summary 寫繁中摘要；`migrate`、`rollback-ref`、`create-ref` 沒有摘要，看 job 的輸出即可。回滾目標檢查、備份與回滾三段另外上傳不含資料的收據（artifact `staging-release-rehearsal-rollback-check-<run id>`、`staging-release-rehearsal-backup-<run id>`、`staging-release-rehearsal-alias-<run id>`，保留 30 天）。失敗、逾時或被取消時也會上傳已產生的收據。
 
 ### 4.1 `preflight`（約 30 秒）
 
 - 做什麼：確認部署 token 存在，取 master 目前最新的 commit，並確認它在受保護的 master 上。
 - 預期：`STAGING_DEPLOY_PREFLIGHT_OK sha=<40 碼> ref=staging-deploy/<8 碼>`。
 - 失敗：`BLOCKED_DEPLOY_TOKEN_MISSING` → 由 owner 補 token（`docs/launch/staging-auto-deploy.md`「owner 要做的事」）。其他代碼見同一份文件的失敗表。
+
+### 4.1a `rollback-check`（約 30 秒；沒填 `rollback_target_sha` 時只記錄「未指定」）
+
+- 做什麼：只讀 git 歷史，沒有任何 secret。確認回滾目標符合 3.1 的限制，列出它和這次要部署的 commit 之間新增的每一條 migration，逐條判斷舊程式能不能在套用後的 schema 上跑：
+
+| 判斷 | 意思 | 結果 |
+|---|---|---|
+| `NOT_FLAGGED` | 沒有登記，自動偵測也沒有命中。偵測只是盡力而為，**不等於相容**：以登記檔為準 | 通過 |
+| `REVIEWED_COMPATIBLE` | `prisma/rollback-compatibility.json` 登記為相容，或登記為「需要回滾目標已有某條 migration」而目標確實有 | 通過 |
+| `BLOCKED_INCOMPATIBLE` | 登記為舊程式不相容 | **失敗** |
+| `BLOCKED_REQUIRES` | 登記為需要某條較早的 migration，但回滾目標比它還舊（例如 `20261212100000` 需要目標已含 A9-02 的 `20261210101000`） | **失敗**：換一個較新的回滾目標 |
+| `BLOCKED_UNREVIEWED` | 沒有登記，但自動偵測命中下列任一項 | **失敗**：交給工程審查後登記（見下） |
+
+自動偵測的項目（行尾括號是 Summary 與輸出裡的代碼）：
+- 刪除或改名：`DROP TABLE`／`DROP COLUMN`／`DROP TYPE`／`DROP SCHEMA`／`DROP CONSTRAINT`（`DROP_*`）、`TRUNCATE`、`RENAME`。
+- 欄位規則改變：改欄位型別（`COLUMN_TYPE_CHANGE`）、`SET NOT NULL`、`DROP NOT NULL`（新程式寫進 NULL，舊程式讀到會出錯）、`DROP DEFAULT`（舊程式不帶這個欄位，寫入會失敗）、沒有 `DEFAULT` 的 NOT NULL 新欄位，含不寫 `COLUMN` 的 `ADD "x" … NOT NULL`（`ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT`）。
+- 既有表多了限制：`ALTER TABLE` 既有表 `ADD CONSTRAINT`／`CHECK`／`UNIQUE`／`FOREIGN KEY`（`ADD_CONSTRAINT_EXISTING_TABLE`，寫在 `EXECUTE format('…')` 字串裡的也算），以及在既有表上 `CREATE UNIQUE INDEX`（`ADD_UNIQUE_INDEX_EXISTING_TABLE`）。同一支 migration 新建的表不算。
+- `ALTER TYPE … ADD VALUE`（`ENUM_ADD_VALUE`：新程式寫入新的 enum 值，舊 Prisma Client 讀到會出錯）。
+- 建立、取代、修改或刪除 trigger 或 function（`TRIGGER`、`FUNCTION`）。只做檢查的 `DO … RAISE EXCEPTION` 區塊不算。
+- 刪除 unique 索引（`DROP_UNIQUE_INDEX`：舊程式的 `upsert`、`ON CONFLICT` 或靠 P2002 防重複的寫法會出錯或寫出重複資料）。名稱是歷史裡 `CREATE UNIQUE INDEX` 建的，或以 `_key` 結尾，就當成 unique。
+
+**刻意不偵測**：刪除非 unique 的索引（`DROP INDEX` 一般索引）。Prisma Client 從不指名索引，舊程式只會換一個查詢計畫，不會出錯（例如 A13-03 的 `20261212130100`，仍登記為 `compatible` 說明原因）。另外，新增表、可為 NULL 的新欄位、一般索引、資料修正也不偵測。偵測看不出的不相容（例如舊程式寫入的值剛好違反新的 CHECK）要靠作者登記。
+
+- 預期：`REHEARSAL_ROLLBACK_TARGET <40 碼>`、`REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN <數字>`、每條一行 `REHEARSAL_ROLLBACK_MIGRATION <名稱> <判斷> [語句]`，最後 `REHEARSAL_ROLLBACK_CHECK_PASS`。Summary 會列出每一條與登記說明。**兩者之間沒有 migration 時也會通過，但這次只驗到舊程式本身，沒有驗到新 schema**（Summary 會寫出來）。
+- 失敗（後面所有 job 都不跑，測試站沒有任何變更）：
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `REHEARSAL_ROLLBACK_TARGET_INVALID not-40-hex`／`same-commit` | 不是完整 40 碼小寫 SHA，或就是這次要部署的 commit | 改填正確的 commit；要回滾到上一個部署就留空 |
+| `REHEARSAL_ROLLBACK_TARGET_NOT_ON_MASTER unknown-commit`／`not-ancestor`／`not-first-parent` | commit 不存在，或不是 master 上比這次更舊的 commit（其他分支、fork、比 master 新），或是被一般 merge 併進來的分支中間 commit | 從 `git log --first-parent origin/master` 選 |
+| `REHEARSAL_ROLLBACK_TARGET_TOO_FAR migrations=<數字>` | 中間超過 40 條 migration | 選較新的 commit |
+| `REHEARSAL_ROLLBACK_SCHEMA_INCOMPATIBLE` | 上表有 `BLOCKED_*` | 看 Summary 是哪一條、為什麼；`BLOCKED_REQUIRES` 換較新的目標；`BLOCKED_UNREVIEWED` 交給工程 |
+| `REHEARSAL_ROLLBACK_MIGRATION_HISTORY_CHANGED …` | 兩個 commit 之間有既有 migration 被改、刪或改名，或 `migration_lock.toml` 變了（違反只能往前） | 停止，交給工程 |
+| `REHEARSAL_ROLLBACK_REGISTRY_MISSING`／`REHEARSAL_ROLLBACK_REGISTRY_INVALID <原因>` | 登記檔不存在或格式錯 | 交給工程修 `prisma/rollback-compatibility.json` |
+
+- **登記方式（工程）**：新增 migration 時，若舊程式在它套用後會出錯（讀寫被刪或改名的欄位、寫入時沒帶新的必填欄位、被新 CHECK 擋），在 `prisma/rollback-compatibility.json` 加一筆 `incompatible`，或 `requires-target-migration`＋`requiresTargetMigration`（填「從哪一條 migration 的程式開始就能應付」）。自動偵測有命中、但舊程式其實不受影響的，審查後登記 `compatible` 並寫原因。登記檔從**這次要部署的 commit** 讀，所以登記要和 migration 同一個 PR 合併（不能改已合併的 migration SQL）。CI 會強制：`scripts/staging-rollback-compat.test.mjs` 要求 2026-11-01 之後每一條被偵測命中的 migration 都已登記，沒登記的 PR 過不了 `quality`。細節見 `docs/codex-goal/PRISMA_INVARIANTS.md`「2026-12-12 舊程式相容登記」。
+
+### 4.1b `rollback-ref`、`rollback-build`（沒填 `rollback_target_sha` 時每一步都略過，job 照樣成功；有填時約 5～15 分鐘，最多 50 分鐘）
+
+- 做什麼：在備份與 migration **之前**，先建立 `staging-deploy/<回滾目標前 8 碼>` 分支（已存在且指向同一個 commit 就沿用），再用和自動部署同一套防護建置回滾目標的 Preview：只能是測試站專案、確認 GitHub 部署紀錄與 master 來源，**不切固定網址**。
+- 預期：`REHEARSAL_ROLLBACK_TARGET_BUILT dpl_… <host> <40 碼>`；這個部署就是 4.5 要回滾到的目標。
+- 失敗：`REHEARSAL_ROLLBACK_BUILD_FAILED <代碼>`（代碼見 `docs/launch/staging-auto-deploy.md` 的失敗表，例如 `VERCEL_DEPLOY_NOT_READY`：舊 commit 用目前的測試站環境變數建置不起來，選較新的 commit）。後面的備份、migration、部署都不會跑，**測試站的程式、schema 和固定網址都沒有變**。
 
 ### 4.2 `backup-restore`（約 2～5 分鐘）
 
@@ -132,24 +208,25 @@ gh run watch <run id>
 ### 4.4 `create-ref`、`deploy`（約 5～15 分鐘）
 
 - 做什麼：和每次合併後的自動部署一樣，部署測試站 Preview，確認來源後把固定網址往前切到新部署。
-- 預期：`STAGING_DEPLOY_DONE deployment=dpl_… url=https://celebrate-deal-staging-….vercel.app alias=https://celebrate-deal-staging.carry-digital-nomad.in.net previous=dpl_…`。`previous` 就是下一步要回滾的目標。
+- 預期：`STAGING_DEPLOY_DONE deployment=dpl_… url=https://celebrate-deal-staging-….vercel.app alias=https://celebrate-deal-staging.carry-digital-nomad.in.net previous=dpl_…`。沒填 `rollback_target_sha` 時，`previous` 就是下一步要回滾的目標；有填時回滾目標是 4.1b 建置的部署。
 - 失敗或略過：見 `docs/launch/staging-auto-deploy.md` 的失敗表。若是「略過切換」（master 已前進或固定網址已較新），下一步會以 `REHEARSAL_DEPLOY_NOT_ALIASED` 失敗；等沒有新合併時重跑演練。
 
 ### 4.5 `alias-drill`（約 1～3 分鐘）
 
 - 做什麼：
   1. 確認固定網址正指向剛部署的版本，對它做 smoke（`/api/health` 回報資料庫 ok、commit 與部署正確；`/login` 回 200）。
-  2. **回滾**：把固定網址切回上一個部署，等 `/api/health` 回報上一版，再 smoke。這一段的秒數就是「程式回滾要多久」。
+  2. **回滾**：把固定網址切回回滾目標（沒填 `rollback_target_sha` 時是上一個部署；有填時是 `deploy` 建置的較舊 commit），等 `/api/health` 回報那一版的 commit 與部署，再 smoke（`/api/health` 回報資料庫 ok、`/login` 回 200）。這一段的秒數就是「程式回滾要多久」；回滾到較舊 commit 時，這一步通過就代表「舊程式在新 schema 上能啟動、連得上資料庫、登入頁正常」。
   3. **切回**：把固定網址切回新部署，再 smoke。
   4. **結束前確認**（step「Make sure the fixed alias ends on this run's deployment」）：不論前面成功、失敗、逾時或被取消都會跑，可以重複執行。
      - 演練在「切回上一個部署」之前，會先在 runner 上留一個標記檔，固定網址回到新部署後才刪掉。
-     - 有標記、而且固定網址停在上一個部署：切回新部署並確認。
+     - 有標記、而且固定網址停在回滾目標（上一個部署，或指定的較舊 commit 的建置）：切回新部署並確認。這對兩種回滾方式都一樣有效。
      - 有標記、但固定網址讀到的是新部署：等 15 秒再讀一次（演練可能在切換請求送出後才被中斷，請求晚一點才生效），還是新部署就結束。
      - 沒有標記：固定網址不管指向哪裡都不改，只記錄。所以演練期間如果有人在 Vercel 手動把固定網址切回上一個部署，這一步不會把它蓋掉。
      - 已經在新部署或在其他部署：不改。
 - 演練 step 自己最多跑 15 分鐘，結束前確認 step 最多 14 分鐘，整個 job 40 分鐘，所以演練逾時後仍有時間把固定網址切回。
 - 預期：
-  - `REHEARSAL_ROLLBACK_SAME_COMMIT true` 或 `false`。`true` 代表上一個部署和新部署是同一個 commit：這次只驗證了切換機制與耗時，**沒有**驗證「舊程式配新 schema」（Summary 也會用白話寫出來）。想真的驗到，要讓演練去部署一個「測試站還沒部署過、而且帶 migration」的 commit：合併一個帶 migration 的 PR 後，趁它的 Staging auto deploy 還沒開始動測試站（狀態是 `pending`／`queued`／`waiting`，或還在 `preflight` job、`migrate` job 開始前）取消那個 run，用 2.3 的指令確認結果是 0 後，再立刻觸發演練；演練會負責套用 migration 與部署，回滾目標就是上一個 commit。這個做法會跳過那次自動部署，演練若在部署前失敗，要照 2.3 手動補部署。
+  - `REHEARSAL_ROLLBACK_MODE PREVIOUS_DEPLOYMENT`（沒填 `rollback_target_sha`）或 `OLDER_COMMIT`（有填；另有 `REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN <數字>`）。
+  - `REHEARSAL_ROLLBACK_SAME_COMMIT true` 或 `false`。`true` 代表上一個部署和新部署是同一個 commit：這次只驗證了切換機制與耗時，**沒有**驗證「舊程式配新 schema」（Summary 也會用白話寫出來）。想真的驗到，用 3.1 的 `rollback_target_sha` 指定一個較舊、而且和現在之間有 migration 的 commit；Summary 會列出中間的 migration。（舊做法「取消自動部署、讓演練部署新 commit」不再需要。）
   - `REHEARSAL_SMOKE_NEW_PASS`、`REHEARSAL_ROLLBACK_PASS`、`REHEARSAL_ROLL_FORWARD_PASS`、`REHEARSAL_DURATION_SECONDS smokeNew=… rollback=… rollForward=… total=…`、最後 `REHEARSAL_ALIAS_DRILL_PASS`。
   - 結束前確認：`REHEARSAL_ALIAS_ALREADY_ON_NEW dpl_…`（正常情況）。
 - 失敗：
@@ -159,8 +236,10 @@ gh run watch <run id>
 | `REHEARSAL_DEPLOY_NOT_ALIASED` | 上一步沒有切換固定網址（被略過） | 等沒有新合併時重跑 |
 | `REHEARSAL_NO_PREVIOUS_DEPLOYMENT` | 沒有可回滾的上一個部署 | 先讓自動部署至少跑過一次再演練 |
 | `REHEARSAL_DEPLOYMENT_NOT_STAGING …`、`REHEARSAL_DEPLOYMENT_NOT_READY`、`REHEARSAL_PREVIOUS_NOT_ON_PROTECTED_MASTER` | 上一個部署不是測試站專案、不是由 `staging-deploy/*` 建立、沒建置成功或不在 master 上 | 固定網址沒有被動過；在 Vercel 檢查上一個部署 |
+| `REHEARSAL_ROLLBACK_TARGET_NOT_BUILT`、`REHEARSAL_ROLLBACK_TARGET_INVALID`、`REHEARSAL_ROLLBACK_MIGRATIONS_INVALID` | 有填 `rollback_target_sha`，但前面 job 交過來的建置結果或清單不完整 | 固定網址沒有被動過；重跑演練，仍失敗交給工程 |
+| `REHEARSAL_ROLLBACK_TARGET_NOT_ON_PROTECTED_MASTER …` | 回滾目標的 commit 經 GitHub 確認不在受保護的 master 上 | 固定網址沒有被動過；換一個 master 上的 commit |
 | `REHEARSAL_ALIAS_NOT_ON_NEW_DEPLOYMENT` | 開始前固定網址已經不是新部署（有人手動切過） | 固定網址沒有被動過；確認狀況後重跑 |
-| `REHEARSAL_ALIAS_ATTESTATION_FAILED …`、`REHEARSAL_SMOKE_PAGE_FAILED …` | 某個版本 smoke 失敗 | 腳本會自動切回新部署（看到 `REHEARSAL_ALIAS_RESTORED_TO_NEW`）。如果失敗的是上一個部署：`REHEARSAL_ROLLBACK_SAME_COMMIT false` 時，可能是「舊程式不能在新 schema 上跑」，**正式站的程式回滾也可能失敗**，要交給工程；`true` 時兩邊是同一份程式，比較可能是暫時性問題（Vercel、資料庫連線），先看 `/api/health` 再重跑 |
+| `REHEARSAL_ALIAS_ATTESTATION_FAILED …`、`REHEARSAL_SMOKE_PAGE_FAILED …` | 某個版本 smoke 失敗 | 腳本會自動切回新部署（看到 `REHEARSAL_ALIAS_RESTORED_TO_NEW`）。如果失敗的是回滾目標：`REHEARSAL_ROLLBACK_SAME_COMMIT false` 時，可能是「舊程式不能在新 schema 上跑」，**正式站的程式回滾也可能失敗**，要交給工程（找出是哪一條 migration 造成的，登記到 `prisma/rollback-compatibility.json`，見 4.1a）；`true` 時兩邊是同一份程式，比較可能是暫時性問題（Vercel、資料庫連線），先看 `/api/health` 再重跑 |
 | `REHEARSAL_ALIAS_MOVE_FAILED …` | Vercel 拒絕切換或切換後讀回不符 | 不會印 `REHEARSAL_ROLLBACK_PASS`；腳本與結束前確認 step 會把固定網址切回新部署 |
 | `REHEARSAL_ALIAS_RESTORE_FAILED`（演練 step 或結束前確認 step） | 自動切回也失敗，固定網址可能停在舊版（收據 `finalAlias: UNKNOWN`） | 立刻用 Actions → Staging auto deploy → Run workflow（master）重新部署，或在 Vercel 把 alias 手動指回 summary 列出的新部署 |
 | run 被取消，或演練 step 逾時（畫面顯示 cancelled／timed out，可能沒有演練收據） | 演練在回滾途中被中斷 | 看「Make sure the fixed alias ends on this run's deployment」step：`REHEARSAL_ALIAS_RESTORED_TO_NEW` 或 `REHEARSAL_ALIAS_ALREADY_ON_NEW` 代表固定網址已在新部署，不用處理；這個 step 失敗或沒跑到時，照上一列手動處理 |
@@ -184,7 +263,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 | `production-migrate.yml` 的備份 run 檢查（`backup_run_id`） | 只寫死接受 `production-backup.yml` 的 run | 正式站 S6 第一次執行；失敗代碼見 `production-database-runbook.md` §5.1 |
 | 「不掛網域」的 Production 部署與 Vercel Instant Rollback | 測試站專案只有 Preview 部署 | 正式站 S7（owner 授權） |
 | 演練被中斷時，送出中的切換請求超過 15 秒才生效 | 結束前確認只會等 15 秒再讀一次；更晚才生效的切換不會被抓到。連按兩次取消（強制取消）時，結束前確認 step 也不會跑 | 已知限制：演練結束後看一次 `/api/health` 的 commit，不是新部署就照 4.5 手動處理 |
-| 舊程式配新 schema（回滾時） | 只有回滾目標是較舊的 commit、且中間有 migration 時才驗得到；收據 `previousSameCommit: true` 時沒有驗到 | 合併帶 migration 的 PR 後，取消它還沒開始動測試站的自動部署，改由演練部署（做法見 4.5） |
+| 舊程式配新 schema（回滾時） | 只有回滾目標是較舊的 commit、且中間有 migration 時才驗得到；收據 `previousSameCommit: true` 時沒有驗到 | 觸發時填 `rollback_target_sha`（3.1）。即使通過，smoke 也只驗到「能啟動、連得上資料庫、登入頁正常」，舊程式寫入新 schema 的每條路徑（例如被新 CHECK 擋）不在 smoke 內，要靠 `prisma/rollback-compatibility.json` 的登記與審查 |
 | 還原到新 Supabase 專案並換連線字串、暫停 webhook | 演練刻意不覆蓋測試站資料庫 | 另排；需要 owner 建立 restore-drill 專案 |
 | 加密欄位（MFA、銀行帳號等）還原後可讀 | 需要對應的 `CSRF_SECRET`／金鑰，不能進 CI 輸出 | 正式站 S3 第三欄（owner 授權） |
 | 172 個 migration 一次套到 07 月的舊資料庫 | 測試站一直是逐步套用 | 正式站 S6；若要事先演練，需要 owner 授權用正式站備份還原到隔離專案 |
@@ -197,7 +276,7 @@ gh workflow run staging-browser-smoke.yml --ref master -f source_sha=<sha> -f de
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-12-12 | 48857010377 | d80428b7 | 170006（PG 17） | 61（179 表、3,502 列、194 支 migration 全部一致） | 49（無待套用，`Database schema is up to date!`） | 88 | 4.9 | 是（同一個 commit，只驗證切換機制） | 1.1 | 約 4.5 分鐘 | PASS | Claude（主對話） | 第一次演練；alias-restore 判定已在新部署、未動作 |
 
-欄位來源：備份＋還原比對、程式回滾、切回、回滾目標同一個 commit 取自 Summary 或收據；migration、部署兩欄 Summary 沒有，抄 run 頁面上 `migrate`、`deploy` 兩個 job 的執行時間；總耗時是整個 run 的時間。
+欄位來源：備份＋還原比對、程式回滾、切回、回滾目標同一個 commit 取自 Summary 或收據（有填 `rollback_target_sha` 時，在「回滾目標同一個 commit？」寫「否，較舊 commit `<8 碼>`，中間 N 條 migration」）；migration、部署兩欄 Summary 沒有，抄 run 頁面上 `migrate`、`deploy` 兩個 job 的執行時間；總耗時是整個 run 的時間。
 
 正式站前置查詢紀錄（owner 填）：
 
