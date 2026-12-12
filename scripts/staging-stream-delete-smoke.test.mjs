@@ -66,6 +66,9 @@ test("PASS: one new video, deleted through the app path, with 10003 for the dele
   assert.equal(receipt.reason, "ALL_CHECKS_PASSED");
   assert.equal(receipt.cleanup, "DONE");
   assert.equal(receipt.ready, true);
+  assert.deepEqual(receipt.evidenceSource, { appDeletion: "delete_call", probes: "delete_call" });
+  assert.equal(receipt.deleteSmokeRejection, null);
+  assert.equal(receipt.cleanupHttpStatus, null);
   assert.deepEqual(receipt.repeatDelete, { ...shape(404, [10003]), interpretedAs: "not_found" });
   assert.equal(receipt.wrongAccountDelete.interpretedAs, "error");
   assert.deepEqual(receipt.sideEffects, { createAttempts: 1, uploadAttempts: 1, statusReads: 1, deleteSmokeCalls: 1,
@@ -152,6 +155,7 @@ test("a failed app delete is cleaned up through the same endpoint and reported",
   assert.equal(receipt.reason, "APP_DELETE_NOT_CONFIRMED");
   assert.deepEqual(receipt.appDeletion, { outcome: "failed", reason: "provider_failed", providerCode: "provider_rejected", providerStatus: 500 });
   assert.equal(receipt.cleanup, "DONE");
+  assert.deepEqual(receipt.evidenceSource, { appDeletion: "delete_call", probes: "cleanup_call" });
   assert.equal(receipt.sideEffects.cleanupCalls, 1);
   assert.equal(deleteCalls(calls).length, 2);
 
@@ -233,6 +237,30 @@ test("when the first delete call times out, the cleanup call's evidence is kept 
   assert.deepEqual(receipt.repeatDelete, { ...shape(404, [10003]), interpretedAs: "not_found" });
   assert.equal(receipt.dbState.status, "deleted");
   assert.equal(receipt.appDeletion.provider, "deleted");
+  // NIT-7: the receipt says these fields came from the cleanup call, and keeps the delete call's own status.
+  assert.deepEqual(receipt.evidenceSource, { appDeletion: "cleanup_call", probes: "cleanup_call" });
+  assert.equal(receipt.deleteSmokeHttpStatus, 504);
+  assert.equal(receipt.deleteSmokeRejection, "OTHER");
+  assert.equal(receipt.cleanupHttpStatus, 200);
+  assert.equal(receipt.cleanupRejection, null);
+});
+
+test("a refused delete call says whether the deployment is not staging or the video is gone", async () => {
+  for (const [response, rejection] of [
+    [() => new Response(JSON.stringify({ error: "Not found" }), { status: 404 }), "RUNTIME_NOT_STAGING"],
+    [() => Response.json({ ok: false, error: "not_found" }, { status: 409 }), "VIDEO_NOT_FOUND"],
+    [() => Response.json({ ok: false, error: "not_smoke_video" }, { status: 409 }), "NOT_THIS_RUNS_VIDEO"],
+    [() => Response.json({ ok: false, error: "not_configured" }, { status: 503 }), "STREAM_NOT_CONFIGURED"],
+    [() => Response.json({ ok: false, error: "constructor" }, { status: 409 }), "OTHER"],
+  ]) {
+    const { dependencies } = harness({ deleteAnswers: [response] });
+    const receipt = await runStagingStreamDeleteSmoke(env, dependencies);
+    assert.equal(receipt.reason, "DELETE_SMOKE_REJECTED");
+    assert.equal(receipt.deleteSmokeRejection, rejection);
+    assert.equal(receipt.cleanupRejection, rejection);
+    assert.equal(receipt.cleanup, "FAILED");
+    assert.deepEqual(receipt.evidenceSource, { appDeletion: null, probes: null });
+  }
 });
 
 test("sanitizers keep only fixed fields and bounded codes", () => {

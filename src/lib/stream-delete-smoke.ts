@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { auditSnapshot, writeAuditLog } from "@/lib/audit";
+import { auditSnapshot, writeAuditLog, writeAuditLogInTransaction } from "@/lib/audit";
 import { CloudflareStreamError, deleteStreamVideo, interpretStreamDeleteResponse } from "@/lib/cloudflare-stream";
 import { getStagingDatabaseIdentityReport, WP4_STAGING_BINDING } from "@/lib/database-identity";
 import { archiveLoadedVideo, type VideoArchiveOutcome } from "@/lib/video-archive";
@@ -209,6 +209,8 @@ export async function runStreamDeleteSmoke(input: {
   // 2) 永久刪除：與商家「永久刪除」同一支函式（名稱確認、引用檢查、租約）。
   const firstDelete: { value: StreamDeleteProbe | null } = { value: null };
   const guard = { tripped: false };
+  // 呼叫前記下原本有沒有重試紀錄：守門回退時只刪本次租約新建的那一列，不動既有的重試歷史。
+  const hadRetryRow = (await db.videoDeletionRetry.count({ where: { vendorId, videoId } })) > 0;
   const before = await db.video.findFirst({ where: { id: videoId, vendorId }, select: { status: true } });
   const result: VideoDeleteResult = await permanentlyDeleteVideo({
     db,
@@ -228,9 +230,7 @@ export async function runStreamDeleteSmoke(input: {
     },
   });
   if (guard.tripped) {
-    // 守門擋下：不留在「刪除中」（排程重試會刪掉別的 uid），也不留重試紀錄（含租約建立的那一列）。
-    await db.video.updateMany({ where: { id: videoId, vendorId, status: VIDEO_DELETING_STATUS }, data: { status: "archived" } });
-    await db.videoDeletionRetry.deleteMany({ where: { vendorId, videoId } });
+    await revertGuardedDeletion(db, { vendorId, videoId, hadRetryRow });
     return { ok: false, reason: "not_smoke_video" };
   }
   await auditDeletion({ db, vendorId, videoId, before: before?.status ?? null, result });
@@ -299,6 +299,41 @@ async function archiveOwnSmokeVideo(
     });
     if (!current || !isOwnSmokeVideo(current, expectedUid, now)) return { kind: "refused" as const };
     return archiveLoadedVideo(tx, vendorId, current);
+  });
+}
+
+/**
+ * 第二道 uid 檢查擋下刪除時，把列從「刪除中」退回「已封存」（排程重試否則會刪掉別的 uid）。
+ * 同一個交易內鎖列；只有狀態確實從 deleting 退回時才處理重試紀錄，而且只刪本次租約新建、
+ * 沒有任何重試歷史且租約已釋放的那一列。原本就有的紀錄（attempts／exhaustedAt 等）一律保留。
+ */
+async function revertGuardedDeletion(db: Db, input: { vendorId: string; videoId: string; hadRetryRow: boolean }) {
+  const { vendorId, videoId, hadRetryRow } = input;
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT "id" FROM "Video" WHERE "id" = ${videoId} AND "vendorId" = ${vendorId} FOR UPDATE
+    `);
+    const reverted = await tx.video.updateMany({
+      where: { id: videoId, vendorId, status: VIDEO_DELETING_STATUS },
+      data: { status: "archived" },
+    });
+    if (reverted.count !== 1) return;
+    let removedLeaseRow = false;
+    if (!hadRetryRow) {
+      const removed = await tx.videoDeletionRetry.deleteMany({
+        where: { vendorId, videoId, attempts: 0, exhaustedAt: null, leaseUntil: null, lastErrorCode: null, lastAttemptAt: null },
+      });
+      removedLeaseRow = removed.count > 0;
+    }
+    await writeAuditLogInTransaction(tx, {
+      vendorId,
+      actorLabel: AUDIT_ACTOR,
+      action: "video_delete_conflict",
+      targetType: "Video",
+      targetId: videoId,
+      before: auditSnapshot({ status: VIDEO_DELETING_STATUS }),
+      after: auditSnapshot({ status: "archived", reason: "smoke_uid_guard", removedLeaseRow }),
+    });
   });
 }
 

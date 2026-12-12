@@ -243,6 +243,63 @@ describe("runStreamDeleteSmoke", () => {
     expect((await db.video.findUniqueOrThrow({ where: { id: video.id } })).status).toBe("archived");
     expect(await db.videoDeletionRetry.count({ where: { vendorId, videoId: video.id } })).toBe(0);
     expect(await db.auditLog.count({ where: { vendorId, targetId: video.id, action: "video_delete_failed" } })).toBe(0);
+    const conflict = await db.auditLog.findFirstOrThrow({ where: { vendorId, targetId: video.id, action: "video_delete_conflict" } });
+    expect(conflict.actorLabel).toBe("ops:stream_delete_smoke");
+    expect(conflict.after).toMatchObject({ status: "archived", reason: "smoke_uid_guard", removedLeaseRow: true });
+  });
+
+  it("keeps a retry row that existed before the call when the second guard reverts the delete", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    const exhaustedAt = new Date(Date.now() - 60_000);
+    await db.videoDeletionRetry.create({ data: { vendorId, videoId: video.id, attempts: 2, lastErrorCode: "provider_rejected",
+      nextAttemptAt: new Date(Date.now() - 1000), lastAttemptAt: exhaustedAt } });
+    const racing = withVideoReadHook(db, async (args) => {
+      if (JSON.stringify(args.select) === JSON.stringify({ status: true })) {
+        await db.video.update({ where: { id: video.id }, data: { cloudflareStreamUid: streamUid() } });
+      }
+      return undefined;
+    });
+    const { fetchMock } = cloudflare();
+    expect(await runStreamDeleteSmoke({ db: racing, vendorId, videoId: video.id, expectedUid: uid, env })).toEqual({ ok: false, reason: "not_smoke_video" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: video.id } })).status).toBe("archived");
+    const retry = await db.videoDeletionRetry.findUniqueOrThrow({ where: { vendorId_videoId: { vendorId, videoId: video.id } } });
+    expect(retry).toMatchObject({ attempts: 2, lastErrorCode: "provider_rejected", leaseUntil: null });
+    const conflict = await db.auditLog.findFirstOrThrow({ where: { vendorId, targetId: video.id, action: "video_delete_conflict" } });
+    expect(conflict.after).toMatchObject({ removedLeaseRow: false });
+  });
+
+  it("does not touch the retry row or write an audit when the row is no longer deleting", async () => {
+    const { video, uid } = await smokeVideo(vendorId);
+    // Swap the uid, and when the guard trips, someone else already finished the row (deleted).
+    const racing = withVideoReadHook(db, async (args) => {
+      if (JSON.stringify(args.select) === JSON.stringify({ status: true })) {
+        await db.video.update({ where: { id: video.id }, data: { cloudflareStreamUid: streamUid() } });
+      }
+      return undefined;
+    });
+    const stream = vi.fn(async () => {
+      throw new Error("must not be called");
+    });
+    let transactions = 0;
+    const finishing = new Proxy(racing, {
+      get(target, property, receiver) {
+        if (property !== "$transaction") return Reflect.get(target, property, receiver);
+        return async (fn: (tx: unknown) => Promise<unknown>) => {
+          // The revert is the third transaction: archive, permanentlyDeleteVideo's claim, then the revert.
+          transactions += 1;
+          if (transactions === 3) await db.video.update({ where: { id: video.id }, data: { status: "deleted" } });
+          return db.$transaction(fn as never);
+        };
+      },
+    }) as PrismaClient;
+    cloudflare();
+    expect(await runStreamDeleteSmoke({ db: finishing, vendorId, videoId: video.id, expectedUid: uid, env, deleteFromStream: stream }))
+      .toEqual({ ok: false, reason: "not_smoke_video" });
+    expect(stream).not.toHaveBeenCalled();
+    expect((await db.video.findUniqueOrThrow({ where: { id: video.id } })).status).toBe("deleted");
+    expect(await db.videoDeletionRetry.count({ where: { vendorId, videoId: video.id } })).toBe(1);
+    expect(await db.auditLog.count({ where: { vendorId, targetId: video.id, action: "video_delete_conflict" } })).toBe(0);
   });
 
   it("never sends a delete or probe for a uid another vendor's live row still uses", async () => {

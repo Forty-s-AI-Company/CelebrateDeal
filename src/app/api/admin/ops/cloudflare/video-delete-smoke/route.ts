@@ -32,7 +32,8 @@ export async function POST(request: Request) {
   try {
     const result = await runStreamDeleteSmoke({ db: getDb(), ...parsed.data });
     if (!result.ok) {
-      const status = result.reason === "not_found" ? 404 : result.reason === "not_smoke_video" ? 409 : 503;
+      // 404 is reserved for "not the staging deployment"; a missing or foreign video is a 409 with its reason.
+      const status = result.reason === "not_configured" ? 503 : 409;
       return NextResponse.json({ ok: false, error: result.reason }, { status, headers: noStore });
     }
     return NextResponse.json(result, { headers: noStore });

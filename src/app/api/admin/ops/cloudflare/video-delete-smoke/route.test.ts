@@ -99,7 +99,7 @@ describe("POST /api/admin/ops/cloudflare/video-delete-smoke", () => {
     expect(mocks.runStreamDeleteSmoke).toHaveBeenCalledWith({ db: { synthetic: true }, vendorId: "vendor-smoke", videoId: "video-1", expectedUid: uid });
   });
 
-  it.each([["not_found", 404], ["not_smoke_video", 409], ["not_configured", 503]] as const)(
+  it.each([["not_found", 409], ["not_smoke_video", 409], ["not_configured", 503]] as const)(
     "maps a refused %s to %i",
     async (reason, status) => {
       mocks.runStreamDeleteSmoke.mockResolvedValueOnce({ ok: false, reason });

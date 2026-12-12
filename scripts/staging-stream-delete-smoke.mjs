@@ -27,6 +27,9 @@ const MAIN_BUDGET_MS = 240_000;
 const CLEANUP_BUDGET_MS = 75_000;
 const READY_READS = 18;
 const DELETE_SMOKE_CALLS = 3;
+/** Fixed categories for a refused delete smoke call (the endpoint's `error` field); anything else is OTHER. */
+const DELETE_SMOKE_REJECTIONS = Object.freeze({ __proto__: null, not_found: "VIDEO_NOT_FOUND",
+  not_smoke_video: "NOT_THIS_RUNS_VIDEO", not_configured: "STREAM_NOT_CONFIGURED", Unauthorized: "UNAUTHORIZED" });
 
 const BODY_KINDS = new Set(["json", "empty", "non_json"]);
 const RESULT_KINDS = new Set(["absent", "null", "object", "array", "other"]);
@@ -137,11 +140,14 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
     sourceSha: /^[a-f0-9]{40}$/u.test(env.CELEBRATEDEAL_SOURCE_SHA ?? "") ? env.CELEBRATEDEAL_SOURCE_SHA : null,
     result: "BLOCKED", reason: "INVALID_BINDING", lineage: "UNVERIFIED", aliasBinding: "UNVERIFIED",
     operationScope: "OWN_NEW_RESOURCE_ONLY", fixtureSha256: FIXTURE_HASH, resourceReceiptDigest: null,
-    ready: false, deleteSmokeHttpStatus: null, archive: null, appDeletion: null, firstDelete: null, dbState: null,
+    ready: false, deleteSmokeHttpStatus: null, deleteSmokeRejection: null,
+    // Which delete-smoke call produced the app-path and probe fields: "delete_call", "cleanup_call" or null.
+    evidenceSource: { appDeletion: null, probes: null },
+    archive: null, appDeletion: null, firstDelete: null, dbState: null,
     repeatDelete: null, read: null, wrongAccountDelete: null, probesSkipped: null,
     checks: { appPathDeleted: false, successResponseParsed: false, dbStateDeleted: false,
       deletedUidAnswers10003: false, wrongAccountNotTreatedAsDeleted: false },
-    cleanup: "NOT_NEEDED",
+    cleanup: "NOT_NEEDED", cleanupHttpStatus: null, cleanupRejection: null,
     sideEffects: { createAttempts: 0, uploadAttempts: 0, statusReads: 0, deleteSmokeCalls: 0, cleanupCalls: 0,
       existingResourceReads: 0, listings: 0, payments: 0, refunds: 0 },
   };
@@ -163,11 +169,25 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
   let first = null;
   let latest = null;
 
-  const callDeleteSmoke = async (callDeadline) => {
+  /** `phase` keeps the delete call's status/rejection separate from the cleanup call's. */
+  const callDeleteSmoke = async (callDeadline, phase = "delete") => {
     const response = await request(DELETE_ENDPOINT, { method: "POST", headers: authHeaders,
       body: JSON.stringify({ videoId: owned.videoId, expectedUid: owned.uid }) }, callDeadline);
-    receipt.deleteSmokeHttpStatus = response.status;
-    if (response.status !== 200) { await response.body?.cancel(); return null; }
+    let rejection = null;
+    if (response.status !== 200) {
+      // 404 = the deployment is not the staging binding (no body reason); 409/503 carry a fixed reason.
+      const body = response.status === 404 ? null : await response.json().catch(() => null);
+      if (response.status === 404) await response.body?.cancel();
+      rejection = response.status === 404 ? "RUNTIME_NOT_STAGING" : DELETE_SMOKE_REJECTIONS[body?.error] ?? "OTHER";
+    }
+    if (phase === "cleanup") {
+      receipt.cleanupHttpStatus = response.status;
+      receipt.cleanupRejection = rejection;
+    } else {
+      receipt.deleteSmokeHttpStatus = response.status;
+      receipt.deleteSmokeRejection = rejection;
+    }
+    if (rejection) return null;
     return sanitizeDeleteSmokeResponse(await response.json().catch(() => null));
   };
 
@@ -252,8 +272,12 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
         break;
       }
       if (!answer) { receipt.reason = "DELETE_SMOKE_REJECTED"; break; }
-      first ??= answer;
+      if (!first) {
+        first = answer;
+        receipt.evidenceSource.appDeletion = "delete_call";
+      }
       latest = answer;
+      receipt.evidenceSource.probes = answer.probes ? "delete_call" : null;
       if (answer.dbState.status !== "deleted" || !answer.probes) break;
       if (!answer.probes.repeatDelete.network && answer.probes.repeatDelete.httpStatus === 404) break;
     }
@@ -275,13 +299,18 @@ export async function runStagingStreamDeleteSmoke(env = process.env, dependencie
         receipt.cleanup = "FAILED";
         try {
           receipt.sideEffects.cleanupCalls++;
-          const answer = await callDeleteSmoke(now() + CLEANUP_BUDGET_MS);
+          const answer = await callDeleteSmoke(now() + CLEANUP_BUDGET_MS, "cleanup");
           if (answer?.dbState.status === "deleted") receipt.cleanup = "DONE";
           else if (answer?.dbState.status === "deleting") receipt.cleanup = "PENDING_RETRY_JOB";
-          // Keep what the cleanup call observed as evidence; the result stays as already decided (never PASS here).
+          // Keep what the cleanup call observed as evidence, labelled as such; the result stays as already
+          // decided (never PASS here).
           if (answer) {
-            first ??= answer;
+            if (!first) {
+              first = answer;
+              receipt.evidenceSource.appDeletion = "cleanup_call";
+            }
             latest = answer;
+            receipt.evidenceSource.probes = answer.probes ? "cleanup_call" : null;
           }
         } catch {
           // Stay FAILED: the operator removes the synthetic video by its digest (runbook).
