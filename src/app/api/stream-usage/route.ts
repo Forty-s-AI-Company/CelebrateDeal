@@ -4,6 +4,7 @@ import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
 import { hasActiveLiveViewerSession, liveViewerTokenFromRequest } from "@/lib/live-quota-admission";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 import {
   recordStreamUsageLedgerEntry,
@@ -27,6 +28,14 @@ function quotaExhaustedResponse() {
   );
 }
 
+/** Retryable: the browser keeps the same eventId and retries with backoff. */
+function busyResponse() {
+  return NextResponse.json(
+    { error: "Usage temporarily unavailable" },
+    { status: 503, headers: { "Cache-Control": "private, no-store", "Retry-After": "1" } },
+  );
+}
+
 function errorResponse(error: StreamUsageValidationError) {
   if (error.code === "live_not_found" || error.code === "source_page_not_found") {
     return NextResponse.json({ error: "Playback source not found" }, { status: 404 });
@@ -35,13 +44,7 @@ function errorResponse(error: StreamUsageValidationError) {
     return NextResponse.json({ error: "Usage event conflict" }, { status: 409 });
   }
   if (error.code === "stream_minutes_exhausted") return quotaExhaustedResponse();
-  if (error.code === "usage_busy") {
-    // Retryable: the browser keeps the same eventId and retries with backoff.
-    return NextResponse.json(
-      { error: "Usage temporarily unavailable" },
-      { status: 503, headers: { "Cache-Control": "private, no-store", "Retry-After": "1" } },
-    );
-  }
+  if (error.code === "usage_busy") return busyResponse();
   return NextResponse.json({ error: "Invalid usage event" }, { status: 400 });
 }
 
@@ -79,6 +82,8 @@ export async function POST(request: Request) {
     if (error instanceof StreamUsageValidationError) return errorResponse(error);
     // A real quota exhaustion (or revoked entitlement) is the only 429 path.
     if (error instanceof StreamQuotaExceededError) return quotaExhaustedResponse();
+    // A13-09: a busy connection pool is retryable (the browser keeps the same eventId), not a 500.
+    if (isTransientDbBusy(error)) return busyResponse();
     return NextResponse.json({ error: "Unable to record usage" }, { status: 500 });
   }
 }

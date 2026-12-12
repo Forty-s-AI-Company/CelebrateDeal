@@ -23,6 +23,7 @@ import {
   liveViewerTokenFromRequest,
 } from "@/lib/live-quota-admission";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { liveViewerPassFromRequest, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
 import { resolveLiveRuntime } from "@/lib/live-runtime-state";
 import { interactionConfiguration, projectInteractionRun, readViewerInteractionState } from "@/lib/live-interaction-viewer-state";
@@ -408,9 +409,16 @@ function changedInteractionResponse(error: unknown) {
     : null;
 }
 
+/** Retryable "busy" answer shared by the entry paths (a Serializable conflict or a busy connection pool). */
+function interactionBusyResponse() {
+  return NextResponse.json({ error: "Interaction busy, retry", code: "busy" }, { status: 503, headers: { "Retry-After": "1", "Cache-Control": "private, no-store" } });
+}
+
 function retryableQuestionConflict(error: unknown) {
   const response = changedInteractionResponse(error);
   if (response) return response;
+  // A13-09: the question transaction could not start in time (pool busy): retryable, not a 500.
+  if (isTransientDbBusy(error)) return interactionBusyResponse();
   throw error;
 }
 
@@ -525,9 +533,7 @@ async function recordInteractionResponse({ run, metadata, viewer, submittedValue
 /** Maps a failed entry to its response. A conflict that outlasted the retries is "busy", never "already responded". */
 function failedResponseOutcome(error: unknown) {
   if (error instanceof FlashSaleUnavailableError) return NextResponse.json({ error: "Flash sale unavailable" }, { status: 409 });
-  if (isSerializationConflict(error)) {
-    return NextResponse.json({ error: "Interaction busy, retry", code: "busy" }, { status: 503, headers: { "Retry-After": "1", "Cache-Control": "private, no-store" } });
-  }
+  if (isSerializationConflict(error) || isTransientDbBusy(error)) return interactionBusyResponse();
   const changedResponse = changedInteractionResponse(error);
   if (changedResponse) return changedResponse;
   if (isDuplicateResponse(error)) return NextResponse.json({ error: "Already responded" }, { status: 409 });

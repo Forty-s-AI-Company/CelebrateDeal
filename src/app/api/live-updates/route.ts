@@ -15,6 +15,7 @@ import { readViewerInteractionState } from "@/lib/live-interaction-viewer-state"
 import { hashLiveViewerToken, liveViewerTokenFromRequest } from "@/lib/live-quota-admission";
 import { liveViewerPassFromRequest, liveViewerPassRateLimitIdentity } from "@/lib/live-viewer-pass";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { getRequestClientIp } from "@/lib/request-client-ip";
 
 /**
@@ -149,6 +150,8 @@ export async function GET(request: Request) {
       if (error.code === "invalid_cursor") return json({ error: "Invalid live updates cursor" }, 400);
       return json({ error: "Viewer admission required" }, 401);
     }
+    // A13-09: a busy connection pool is retryable: the poll runs again on its error back-off.
+    if (isTransientDbBusy(error)) return NextResponse.json({ error: "Live updates temporarily unavailable" }, { status: 503, headers: { ...NO_STORE_HEADERS, "Retry-After": "2" } });
     return json({ error: "Unable to load live updates" }, 500);
   }
 }

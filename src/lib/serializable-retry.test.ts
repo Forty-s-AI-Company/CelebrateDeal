@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 
-import { isLockTimeout, isLockWaitGivenUp, isRuleWriteBusy, isTransientTransactionConflict, runSerializable, serializableRetryDelayMs, withSerializableRetry } from "@/lib/serializable-retry";
+import { isLockTimeout, isTransientDbBusy, isLockWaitGivenUp, isRuleWriteBusy, isTransientTransactionConflict, runSerializable, serializableRetryDelayMs, withSerializableRetry } from "@/lib/serializable-retry";
 
 function conflict(code = "P2034") {
   return new Prisma.PrismaClientKnownRequestError("conflict", { code, clientVersion: "test" });
@@ -141,5 +141,23 @@ describe("F-055 shared Serializable retry", () => {
 
     expect($transaction).toHaveBeenCalledTimes(2);
     expect($transaction).toHaveBeenLastCalledWith(operation, { isolationLevel: "Serializable", maxWait: 5_000, timeout: 10_000 });
+  });
+});
+
+describe("A13-09 isTransientDbBusy", () => {
+  const known = (code: string) => new Prisma.PrismaClientKnownRequestError("synthetic", { code, clientVersion: "synthetic" });
+
+  it.each(["P2028", "P2024"])("treats Prisma %s (connection pool busy) as transient", (code) => {
+    expect(isTransientDbBusy(known(code))).toBe(true);
+  });
+
+  it.each([
+    ["a serialization failure", known("P2034")],
+    ["a unique violation", known("P2002")],
+    ["a plain object with the code", { code: "P2028" }],
+    ["an error that only mentions the code", new Error("P2028 timeout")],
+    ["null", null],
+  ])("does not treat %s as a busy pool", (_name, error) => {
+    expect(isTransientDbBusy(error)).toBe(false);
   });
 });

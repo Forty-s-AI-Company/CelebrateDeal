@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -129,6 +130,16 @@ describe("POST /api/stream-usage", () => {
 
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({ error: "Unable to record usage" });
+  });
+
+  it("answers a busy connection pool (P2028) as a retryable 503, not a 500 (A13-09)", async () => {
+    mocks.recordStreamUsageLedgerEntry.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" }));
+
+    const response = await POST(request());
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("1");
+    await expect(response.json()).resolves.toEqual({ error: "Usage temporarily unavailable" });
   });
 
   it("maps a real vendor quota exhaustion to the stable 429 code instead of a 500", async () => {

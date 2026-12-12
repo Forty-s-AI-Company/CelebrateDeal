@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -119,6 +120,15 @@ describe("live interaction public contract", () => {
     mocks.countQuestions.mockRejectedValueOnce({ code: "P2034" });
     const response = await POST(request({ action: "ask_question", vendorId: "vendor-1", liveId: "live-1", body: "Question" }));
     expect(response.status).toBe(409);
+    expect(mocks.createQuestion).not.toHaveBeenCalled();
+  });
+
+  it("answers a busy connection pool (P2028) on a question as a retryable 503, not a 500 (A13-09)", async () => {
+    mocks.countQuestions.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" }));
+    const response = await POST(request({ action: "ask_question", vendorId: "vendor-1", liveId: "live-1", body: "Question" }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("1");
+    expect(await response.json()).toMatchObject({ code: "busy" });
     expect(mocks.createQuestion).not.toHaveBeenCalled();
   });
 

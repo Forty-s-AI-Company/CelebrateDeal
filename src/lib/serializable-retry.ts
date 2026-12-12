@@ -51,6 +51,18 @@ export function isTransientTransactionConflict(error: unknown) {
   return error instanceof Prisma.PrismaClientUnknownRequestError && TRANSIENT_MESSAGE.test(error.message);
 }
 
+/**
+ * A13-09: the database connection pool is busy. Prisma P2028 (the transaction
+ * could not start within `maxWait`, or ran past its `timeout`) and P2024 (no
+ * connection came free within the pool timeout). Nothing was committed, and
+ * the load that causes it passes, so a hot viewer path answers "busy, try
+ * again" (503, retryable) instead of a 500 that looks like a bug. Only Prisma
+ * request errors qualify, matched on the structured `code`.
+ */
+export function isTransientDbBusy(error: unknown) {
+  return error instanceof Prisma.PrismaClientKnownRequestError && (error.code === "P2028" || error.code === "P2024");
+}
+
 const LOCK_TIMEOUT_SQLSTATE = "55P03";
 const LOCK_TIMEOUT_MESSAGE = /canceling statement due to lock timeout/iu;
 
