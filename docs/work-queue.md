@@ -249,6 +249,21 @@ owner 2026-12-11「開始第十一批」。高風險項獨立審查（A11-01 含
 | 4 | A11-04 | `domain-workflows.md` 補退款搜尋與處理中退款清單 | 已完成 [#834](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/834) |
 | 5 | A11-05 | 第十批功能本機瀏覽器實測（客服改 Email 等待、同意書副本信、影片刪除提示、後台用語、手機版） | 已完成（報告與截圖在本機 `docs/review-2026-12/a11-05-*`，不進 repo）。全部通過，5 個低嚴重度發現已在 A11-03 修掉 2 個（另 2 個為既定例外或資訊）。未驗證：staging、真實信箱、真實 Safari |
 
+## A12. 第十二批（2026-12-12，正式站上線工具與測試站實測）
+
+owner 2026-12-12「開始第十二批」。高風險項獨立審查（A12-01、A12-05 含複查），同一公開窗口送 CI 並在 staging 實測。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A12-01 | 正式站部署與回滾 workflow（`production-deploy.yml`、`production-rollback.yml`，兩段 owner 核准；可跳過或執行 migration）、正式備份排程（`production-backup.yml`，預設關閉）、`docs/runbooks/production-deploy-rollback.md` | 已完成 [#837](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/837)（已審查＋複查）。未驗證：沒有對正式站實際執行（需 owner 設定環境密鑰與核准，見 C 段） |
+| 2 | A12-02 | 測試站壓力測試 workflow（`staging-load-test.yml`）與 runbook | 已完成 [#838](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/838)（已審查）。2026-12-12 run 48912973683（觀眾 50、結帳 10、3 分鐘）：功能全部正常（50 人入場、10 筆拿到付款頁、0 次限流），但結論 FAIL：p95 延遲超標（入場 3.5 秒、互動更新 2.3 秒、觀看分鐘回報 6 秒、提問 3.4 秒）、入場 5 次 500（1.47%，測試站紀錄已過保留期查不到原因）。測試站是 Vercel Hobby＋Supabase 免費方案，延遲不代表正式站；正式站升級後要再測 |
+| 3 | A12-03 | 測試站瀏覽器檢查加第十、十一批商家頁（`checks=merchant_a10`） | 已完成 [#839](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/839)。首次實測發現影片庫與方案頁有英文，由 A12-07 處理 |
+| 4 | A12-04 | 佣金狀態、Reference／Gross 等英文欄位與付款服務名稱改白話 | 已完成 [#840](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/840) |
+| 5 | A12-05 | 觀眾入場續期暫時失敗時不中斷播放（前端撐到伺服器到期前）、續期限流改以入場憑證計並加每 IP（600）與每 IP＋直播（480）上限、500 寫監控 | 已完成 [#841](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/841)（已審查＋複查）。後續：限流上限等正式規格壓測後調整；長時間資料庫故障時監控事件節流（審查 NIT-2） |
+| 6 | A12-06 | 測試站瀏覽器檢查被新版封測協議擋住：發 session 前替合成商家補記同意 | 已完成 [#842](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/842)（已審查）。2026-12-12 run 48919577014 基本檢查 PASS |
+| 7 | A12-07 | 影片庫與方案頁的英文（A12-03 實測發現）：「Cloudflare Stream」改「Cloudflare 影片服務」；影片標題與方案名稱（商家輸入或品牌名）標為商家內容，檢查時略過 | 已完成 [#843](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/843)。後續（產品決定）：方案名稱 Starter／Growth 等要不要改中文 |
+| 8 | A12-08 | 瀏覽器檢查讀標題時仍會讀到已隱藏的商家內容（隱藏元素回傳原文），改在選取時直接排除 | 本 PR。合併後重跑 `checks=merchant_a10` 確認 |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -301,7 +316,9 @@ owner 2026-12-11「開始第十一批」。高風險項獨立審查（A11-01 含
 | A10-09 正式站排程 | 確認正式站網域；在停擺監控服務（例如 Healthchecks.io）建兩個檢查並把網址設成 Worker secret；`wrangler deploy --env production`（步驟在 `ops/cloudflare/scheduled-jobs-worker/README.md`） |
 | A10-07 同意書副本 | staging 實際勾一次同意，確認收到的信排版正常 |
 | A10-03 正式站部署 | 第一次部署這一版時避開進行中的直播 |
-| A11-01 正式站切換前置 | 在 Supabase 正式專案查 `SHOW server_version_num;`（要 ≥ 150000），填 `docs/runbooks/release-rehearsal.md` 第 6 節 |
+| A11-01 正式站切換前置 | ✅ 2026-12-12 owner 查得 170012，前置查詢 0 筆卡住的 migration，已填入 runbook |
+| A12-01 正式站部署工具 | GitHub `production` 環境設 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN`、variable `VERCEL_PRODUCTION_PROJECT_ID`，確認 required reviewers；Vercel 關閉正式網域自動指派；確認網域 `celebratedeal.carry-digital-nomad.in.net`；首次部署（S8）後設 `PRODUCTION_ROLLBACK_NOT_BEFORE`；Cloudflare 放行 `/api/health`、`/login` 檢查；選擇性開啟 `PRODUCTION_BACKUP_SCHEDULE_ENABLED` |
+| A12-02 壓力測試 | 確認測試站與正式站沒有共用 Upstash 資料庫（確認後才能把觀眾數調到 50 以上）；正式站升級方案後授權在正式規格上再壓測一次 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 
 ## 尚未判斷
