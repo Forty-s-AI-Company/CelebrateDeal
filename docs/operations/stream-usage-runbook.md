@@ -111,7 +111,7 @@ WHERE c."vendorId" = l."vendorId"
 | 403 | 沒有有效的入場 session | 重新入場 |
 | 500 | 其他未預期錯誤 | 退避重試 |
 
-同一商家的心跳在計數列上排隊執行。大型直播如果出現大量 503，代表單一商家的心跳排隊超過 10 秒，需要在 staging 以數百個同商家併發心跳量測後再調整。
+同一商家的心跳在計數列上排隊執行。A13-07 起，沒有成員或頁面額度的心跳先寫帳本、最後才鎖計數列，鎖只持有到 COMMIT（約 1 個資料庫往返，之前約 4 個）；有成員或頁面額度的直播仍是先鎖計數列再檢查與寫入。直播進行中新增成員或頁面額度的那一刻，這兩種額度可能短暫超出，上限是「當下處理中的心跳數 × 60 秒」（讀到舊設定的心跳不會先鎖計數列，讀到新設定的心跳看不到它還沒 COMMIT 的帳本列）；之後的心跳都依新設定檢查，商家方案的總額度不受影響。大型直播如果出現大量 503，代表單一商家的心跳排隊超過 10 秒，需要在 staging 以數百個同商家併發心跳量測後再調整。
 
 ## 7. 額度提醒
 
@@ -124,4 +124,4 @@ WHERE c."vendorId" = l."vendorId"
 - `src/lib/live-quota-admission.ts`（入場讀計數列）
 - `prisma/migrations/20261021150000_stream_usage_monthly_counter/migration.sql`
 - `docs/codex-goal/PRISMA_INVARIANTS.md`（F-092 段）
-- 測試：`src/lib/stream-usage-counter.db.test.ts`
+- 測試：`src/lib/stream-usage-counter.db.test.ts`、`src/lib/stream-usage-lock-order.db.test.ts`（A13-07 語句順序）

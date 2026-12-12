@@ -24,9 +24,11 @@ describe("stream usage attribution contract", () => {
     expect(schema).toContain('policyVersion            Int      @default(2)');
     expect(schema).toContain('attributionMode          String   @default("PROMOTER")');
     // The ledger row and its nested allocations are one create inside the
-    // heartbeat transaction (READ COMMITTED since F-092, with conflict retry).
+    // heartbeat transaction (READ COMMITTED since F-092, with conflict retry;
+    // A13-07 moved the create into createLedgerEntry, called with the tx).
     expect(usageSource).toContain("return await db.$transaction(work, STREAM_USAGE_TRANSACTION_OPTIONS);");
-    expect(usageSource).toContain("const entry = await tx.streamUsageLedgerEntry.create({");
+    expect(usageSource).toContain("return tx.streamUsageLedgerEntry.create({");
+    expect(usageSource).toContain("entry = await createLedgerEntry(tx, prepared);");
     expect(usageSource).toContain("allocations: {");
     expect(usageSource).toContain("recipientKey: allocation.recipientKey");
   });
