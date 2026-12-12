@@ -1439,3 +1439,17 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 目前 schema 有 178 個 `model`、196 個 `prisma/migrations/*/migration.sql`（含本次兩條）；既有 SQL／checksum 不變。
 
 - 2026-12-12 A13-02（無 migration、無 schema 變更）：商家「封存」影片的寫入抽成 `src/lib/video-archive.ts` 的 `archiveLoadedVideo`（條件式 `updateMany` 綁 `vendorId`＋剛讀到的狀態、`VideoArchiveState` upsert，邏輯不變），`archiveVideoAction` 與 staging 刪除 smoke（`POST /api/admin/ops/cloudflare/video-delete-smoke`，只在 staging 專案綁定：`VERCEL_ENV=preview`＋`WP4_STAGING_BINDING`＋staging 資料庫身分）共用。smoke 只會封存並永久刪除 `SMOKE_VENDOR_ID` 名下、名稱為 `Staging Synthetic Delete Smoke <uuid>`、建立未滿 2 小時且 uid 與 runner 記下的一致的影片；封存交易先 `FOR UPDATE` 鎖列並重跑這組檢查（封存後上傳端點的替換寫不進來，uid 固定）。封存經 `archiveLoadedVideo`、刪除的狀態轉換一律經 `permanentlyDeleteVideo`；唯一的例外是刪除前第二道 uid 檢查觸發時，在同一個交易內 `FOR UPDATE` 鎖列，以 `updateMany where status=deleting` 把列退回 `archived`（避免排程重試刪掉別的 uid）；只有確實退回（count=1）且呼叫前沒有重試紀錄時，才刪掉本次租約新建、沒有任何重試歷史（`attempts=0`、`exhaustedAt`／`leaseUntil`／`lastErrorCode`／`lastAttemptAt` 皆為 null）的那一列，並寫 `video_delete_conflict` 稽核（`reason: smoke_uid_guard`、`removedLeaseRow`）。刪除後的探測與 `permanentlyDeleteVideo` 共用 `streamUidUsedElsewhere`（改為 export），uid 仍被任何其他未刪除列使用時不送任何請求。`deleteStreamVideo` 的判斷抽成純函式 `interpretStreamDeleteResponse`，另加只供記錄的 `observe`；唯一的行為差異：404 回應的 `errors` 陣列含 `null` 元素時，原本丟 `TypeError`（`providerCode: "unknown"`），現在是 `provider_rejected`（404），兩者都算失敗、都可重試。
+
+## 2026-12-12 串流用量心跳的計數列鎖只持有到 COMMIT（A13-07，無 migration）
+
+- 不新增 model 或 migration；改的是 F-092（`StreamUsageMonthlyCounter`）寫入交易內的語句順序。目前仍是 178 個 `model`、194 個 migration。
+- 原因：同一商家所有觀眾的心跳都要鎖同一列 `(vendorId, monthKey)` 計數列。舊順序是「預留計數 → 寫帳本 → 寫分配 → 讀回 → COMMIT」，鎖要持有 4 個資料庫往返；staging 壓測（2026-12-12，run 48912973683）心跳 p95 6 秒。本機以每個封包單向加 25 ms 延遲、每秒 5 個心跳重現：p50 5.7 秒、p95 9.7 秒。
+- 新順序（`src/lib/stream-usage.ts` 的 `recordInTransaction`）：
+  - 沒有成員或頁面額度（一般情況）：先寫不可變的帳本列與分配列，最後才做計數列的條件式 `UPDATE`，接著就是 COMMIT（只有跨過 80%／100% 門檻時多一筆提醒寫入）。額度不足仍拋 `StreamQuotaExceededError`，整筆交易回滾，帳本與分配列一起消失。
+  - 有成員或頁面額度：成員／頁面額度檢查要加總本月帳本，靠先拿到的計數列鎖排隊，所以維持「預留 → 檢查 → 寫入」。
+  - 月初第一個心跳的播種（`reserveVendorStreamSeconds` 的 `INSERT ... SELECT SUM(ledger)`）新增 `seedExcludingEventId`：同一交易已經寫入的本次帳本列不計入播種總和，本次秒數只加一次。
+- 交易外的讀取（`prepareStreamUsageHeartbeat`）：Live、同 eventId 的既有帳本列、`VendorUsageLimit` 同時讀取；交易本來就是 READ COMMITTED，這些讀取在交易內也沒有更強的保證。同 eventId 重送在讀取階段就回 `duplicate`，不開交易、不碰計數列；兩個同 eventId 併發時，後到者在帳本唯一索引上等前者 COMMIT 後得到 P2002，照舊以勝出列回答。錯誤順序不變（Live → 來源頁 → 重送比對 → 權益撤銷）。
+- `/api/stream-usage`：上述讀取與入場 session 檢查同時開始，但只有 session 確認有效後才等讀取結果並寫入（`recordPreparedStreamUsage`）。沒有有效 session 時，session 檢查一回來就回 403，不等讀取，也不回讀取結果的錯誤；所以 403 的回應時間不會透露 Live 或頁面是否存在（審查 MINOR-1）。讀取的 promise 先接好 catch，被丟下時不會變成 unhandled rejection。
+- 鎖順序：一般路徑是「帳本 eventId 唯一索引 → 計數列」，額度路徑是「計數列 → 帳本」。只有同一 eventId 剛好同時走兩種路徑（同一直播的額度設定在兩個請求之間被改）才可能死結；PostgreSQL 偵測後回 40P01，`runUsageTransaction` 重試，第二次會以重送處理。
+- 已知的短暫超出（審查 MINOR-2）：直播進行中新增成員或頁面額度的那一刻，已經讀到舊設定的心跳走一般路徑（先寫帳本、後鎖計數列），讀到新設定的心跳走額度路徑（先鎖計數列、再加總帳本），後者看不到前者還沒 COMMIT 的帳本列。所以這兩種額度可能短暫超出，上限是「當下處理中的心跳數 × 60 秒」，只發生在設定切換那一刻，之後的心跳都會依新設定先鎖再檢查。商家方案的總額度（計數列的條件式 `UPDATE`）不受影響。
+- 測試：`src/lib/stream-usage-lock-order.db.test.ts`（記錄實際 SQL：一般心跳的計數列 `UPDATE` 之後只剩 `COMMIT`、帳本 `INSERT` 在它之前、`BEGIN` 之前只有 `SELECT`；重送不開交易也不碰計數列；月初播種只算一次本次秒數；額度不足時帳本與分配列回滾；只有本次秒數只算一次才放得進額度的第一個心跳會被放行）、`src/lib/stream-usage-counter.db.test.ts`（既有 20 併發、恰好用完額度、播種、同 eventId 併發）、`src/lib/stream-usage.test.ts`、`src/app/api/stream-usage/route.test.ts`。

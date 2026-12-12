@@ -6,7 +6,8 @@ import { hasActiveLiveViewerSession, liveViewerTokenFromRequest } from "@/lib/li
 import { checkRateLimit } from "@/lib/rate-limit";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 import {
-  recordStreamUsageLedgerEntry,
+  prepareStreamUsageHeartbeat,
+  recordPreparedStreamUsage,
   StreamUsageValidationError,
   STREAM_USAGE_MAX_HEARTBEAT_SECONDS,
 } from "@/lib/stream-usage";
@@ -66,6 +67,14 @@ export async function POST(request: Request) {
     const token = liveViewerTokenFromRequest(request, parsed.data.liveId);
     if (!token) return admissionRequiredResponse();
 
+    // A13-07: the heartbeat's own reads start alongside the admission check,
+    // but only an admitted viewer waits for them: a refused one gets its 403
+    // as soon as the session check answers (review MINOR-1), so the answer's
+    // timing says nothing about the Live or page. Nothing is written, and no
+    // read result is answered, until the session is confirmed active.
+    const preparation = prepareStreamUsageHeartbeat(parsed.data);
+    // Handled here too: after a 403 or a failed session check nobody awaits it.
+    preparation.catch(() => undefined);
     const admitted = await hasActiveLiveViewerSession(getDb(), {
       vendorId: parsed.data.vendorId,
       liveId: parsed.data.liveId,
@@ -73,7 +82,7 @@ export async function POST(request: Request) {
     });
     if (!admitted) return admissionRequiredResponse();
 
-    const result = await recordStreamUsageLedgerEntry(parsed.data);
+    const result = await recordPreparedStreamUsage(await preparation);
     return NextResponse.json({ ok: true, duplicate: result.duplicate });
   } catch (error) {
     if (error instanceof StreamUsageValidationError) return errorResponse(error);

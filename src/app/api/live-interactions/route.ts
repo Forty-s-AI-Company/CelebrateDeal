@@ -548,15 +548,21 @@ export async function POST(request: Request) {
   const data = parsed.data;
   // `open` repeats every 2 seconds while a scheduled event is due and only
   // materializes the published script's run; it may use the signed pass.
-  const viewer = await admittedViewer(request, data.vendorId, data.liveId, { allowPass: data.action === "open" });
+  // A13-07: a question's Live check does not depend on the admission check, so
+  // both run at once; the answers keep their order (401, then 400, then 409).
+  const [viewer, questionLive] = await Promise.all([
+    admittedViewer(request, data.vendorId, data.liveId, { allowPass: data.action === "open" }),
+    data.action === "ask_question"
+      ? getDb().live.findFirst({ where: { id: data.liveId, vendorId: data.vendorId, status: "live" }, select: { id: true } })
+      : null,
+  ]);
   if (!viewer) return NextResponse.json({ error: "Viewer admission required" }, { status: 401 });
 
   if (data.action === "ask_question") {
     const body = normalizeLiveQuestionBody(data.body);
     const displayName = normalizeLiveQuestionDisplayName(data.displayName);
     if (!body) return NextResponse.json({ error: "Invalid question" }, { status: 400 });
-    const live = await getDb().live.findFirst({ where: { id: data.liveId, vendorId: data.vendorId, status: "live" }, select: { id: true } });
-    if (!live) return NextResponse.json({ error: "Live unavailable" }, { status: 409 });
+    if (!questionLive) return NextResponse.json({ error: "Live unavailable" }, { status: 409 });
     const question = await getDb().$transaction(async (tx) => {
       const recentCount = await tx.liveQuestion.count({
         where: { vendorId: data.vendorId, liveId: data.liveId, participantHash: viewer.participantHash, createdAt: { gt: new Date(Date.now() - 60_000) } },

@@ -27,6 +27,12 @@ export type StreamUsageReservationInput = {
   limitSeconds: number | null;
   /** Legacy `VendorUsageLimit.streamMinutesUsed` (in seconds) still in force. */
   floorSeconds: number;
+  /**
+   * A13-07: the ledger event this reservation is for. When the caller already
+   * inserted that ledger row in the same transaction, a first heartbeat of the
+   * month seeds the counter from the other rows and then adds `seconds` once.
+   */
+  seedExcludingEventId?: string | null;
 };
 
 function assertReservationInput(input: StreamUsageReservationInput) {
@@ -49,8 +55,9 @@ function fitsLimit(currentSeconds: number, input: StreamUsageReservationInput) {
 /**
  * Atomically adds `seconds` to the vendor-month total when it still fits the
  * quota. A successful reservation keeps that row locked until the caller's
- * transaction ends, which serializes the rest of the vendor's heartbeat
- * (scoped quota checks, ledger insert) in READ COMMITTED. A rolled-back
+ * transaction ends, which serializes whatever the caller does after it in
+ * READ COMMITTED (scoped quota checks); a heartbeat without scoped quotas
+ * reserves last so the lock lasts only until COMMIT (A13-07). A rolled-back
  * transaction also rolls the increment back.
  */
 export async function reserveVendorStreamSeconds(
@@ -59,6 +66,7 @@ export async function reserveVendorStreamSeconds(
 ): Promise<StreamUsageReservation> {
   assertReservationInput(input);
   const { vendorId, monthKey, seconds, limitSeconds, floorSeconds } = input;
+  const excludedEventId = input.seedExcludingEventId ?? null;
 
   // Each step is retried once: a row created by a concurrent first heartbeat
   // between our UPDATE and the follow-up read must not read as exhaustion.
@@ -94,6 +102,7 @@ export async function reserveVendorStreamSeconds(
         SELECT COALESCE(SUM("watchSeconds"), 0)::integer AS "watchSeconds"
         FROM "StreamUsageLedgerEntry"
         WHERE "vendorId" = ${vendorId} AND "monthKey" = ${monthKey}
+          AND (${excludedEventId}::text IS NULL OR "eventId" <> ${excludedEventId}::text)
       ) AS seed
       WHERE ${limitSeconds}::integer IS NULL
         OR GREATEST(seed."watchSeconds", ${floorSeconds}::integer) + ${seconds}::integer <= ${limitSeconds}::integer

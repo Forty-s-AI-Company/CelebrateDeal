@@ -799,9 +799,35 @@ export async function listViewerChatUpdates(
   const since = input.since ? decodeLiveUpdatesCursor(input.since, input.liveId) : null;
   if (input.since && !since) throw new LiveChatError("invalid_cursor");
 
-  const context = await resolveVerifiedViewerContext(database, input, input.admission);
-  // Always read (cached): keyword rules also decide which nicknames show.
-  const blacklistRows = await cachedActiveBlacklists(database, input.vendorId, (input.now ?? new Date()).getTime());
+  const nowMs = (input.now ?? new Date()).getTime();
+  // Newest first so a long gap keeps the latest page. A since poll also
+  // re-reads LIVE_UPDATES_LOOKBACK_MS of history so a row whose transaction
+  // committed after a newer one is still delivered (clients dedupe by id);
+  // the createdAt lower bound keeps the scan a range on the
+  // (vendorId, liveId, createdAt) index. The take leaves room for both a full
+  // page of new rows and the overlap.
+  const lowerBound = since ? new Date(since.createdAt.getTime() - LIVE_UPDATES_LOOKBACK_MS) : null;
+  // A13-07: these four reads do not depend on each other, so a poll waits for
+  // the slowest one instead of their sum (the two cached ones usually cost nothing).
+  const [context, blacklistRows, rows, hidden] = await Promise.all([
+    resolveVerifiedViewerContext(database, input, input.admission),
+    // Always read (cached): keyword rules also decide which nicknames show.
+    cachedActiveBlacklists(database, input.vendorId, nowMs),
+    database.liveChatMessage.findMany({
+      where: {
+        vendorId: input.vendorId,
+        liveId: input.liveId,
+        source: "viewer",
+        status: "visible",
+        isSimulated: false,
+        ...(lowerBound ? { createdAt: { gte: lowerBound } } : {}),
+      },
+      select: messageSelect(),
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: since ? LIVE_CHAT_PAGE_SIZE * 2 : LIVE_CHAT_PAGE_SIZE,
+    }) as unknown as Promise<StoredViewerMessage[]>,
+    cachedHiddenMessages(database, input.vendorId, input.liveId, nowMs),
+  ]);
   const blocked = context
     ? isIdentityBlocked(blacklistRows, {
         email: context.submission.email,
@@ -811,28 +837,6 @@ export async function listViewerChatUpdates(
       })
     : false;
 
-  // Newest first so a long gap keeps the latest page. A since poll also
-  // re-reads LIVE_UPDATES_LOOKBACK_MS of history so a row whose transaction
-  // committed after a newer one is still delivered (clients dedupe by id);
-  // the createdAt lower bound keeps the scan a range on the
-  // (vendorId, liveId, createdAt) index. The take leaves room for both a full
-  // page of new rows and the overlap.
-  const lowerBound = since ? new Date(since.createdAt.getTime() - LIVE_UPDATES_LOOKBACK_MS) : null;
-  const rows = await database.liveChatMessage.findMany({
-    where: {
-      vendorId: input.vendorId,
-      liveId: input.liveId,
-      source: "viewer",
-      status: "visible",
-      isSimulated: false,
-      ...(lowerBound ? { createdAt: { gte: lowerBound } } : {}),
-    },
-    select: messageSelect(),
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: since ? LIVE_CHAT_PAGE_SIZE * 2 : LIVE_CHAT_PAGE_SIZE,
-  }) as unknown as StoredViewerMessage[];
-
-  const hidden = await cachedHiddenMessages(database, input.vendorId, input.liveId, (input.now ?? new Date()).getTime());
   const hiddenIds = selectHiddenIdsSince(hidden, input.hiddenSince);
 
   const isAfterCursor = (row: StoredViewerMessage) => since === null
