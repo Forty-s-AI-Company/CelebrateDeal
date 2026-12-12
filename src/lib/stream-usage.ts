@@ -114,6 +114,15 @@ export function streamUsageRetryDelayMs(attempt: number, jitter: number) {
 
 type BuiltStreamUsageAllocations = ReturnType<typeof buildStreamUsageAllocations>;
 
+function scopedPageQuota(policy: ReturnType<typeof parseLiveQuotaPolicy>, sourcePageId: string | null) {
+  return sourcePageId ? policy.pageQuotas.find((quota) => quota.pageId === sourcePageId) ?? null : null;
+}
+
+/** A member or source-page quota applies to this heartbeat (it then reads the month's usage). */
+function hasScopedQuota(policy: ReturnType<typeof parseLiveQuotaPolicy>, sourcePageId: string | null) {
+  return policy.memberQuotas.length > 0 || scopedPageQuota(policy, sourcePageId) !== null;
+}
+
 async function assertConfiguredStreamQuotasAvailable(input: {
   tx: Prisma.TransactionClient;
   vendorId: string;
@@ -124,10 +133,8 @@ async function assertConfiguredStreamQuotasAvailable(input: {
   requestedWatchSeconds: number;
   allocations: BuiltStreamUsageAllocations;
 }) {
-  const pageQuota = input.sourcePageId
-    ? input.policy.pageQuotas.find((quota) => quota.pageId === input.sourcePageId)
-    : null;
-  if (input.policy.memberQuotas.length === 0 && !pageQuota) return;
+  const pageQuota = scopedPageQuota(input.policy, input.sourcePageId);
+  if (!hasScopedQuota(input.policy, input.sourcePageId)) return;
 
   const memberUsageGroups = input.policy.memberQuotas.length > 0
     ? await input.tx.streamUsageAllocationEntry.groupBy({
@@ -164,6 +171,26 @@ async function assertConfiguredStreamQuotasAvailable(input: {
   });
 }
 
+type VendorUsageLimitRow = {
+  entitlementStatus: string | null;
+  streamMinutesLimit: number | null;
+  streamMinutesUsed: number | null;
+  resetAt: Date | null;
+} | null;
+
+type VendorQuotaLimits = { streamMinutesLimit: number; legacySeconds: number };
+
+/** The vendor's plan limits for this heartbeat; a revoked entitlement is refused like exhaustion. */
+function vendorQuotaLimits(usageLimit: VendorUsageLimitRow, capturedAt: Date): VendorQuotaLimits {
+  if (usageLimit?.entitlementStatus === "revoked") throw new StreamQuotaExceededError();
+  return {
+    streamMinutesLimit: Math.max(0, usageLimit?.streamMinutesLimit ?? 0),
+    legacySeconds: usageLimit?.resetAt && usageLimit.resetAt > capturedAt
+      ? Math.max(0, usageLimit.streamMinutesUsed ?? 0) * 60
+      : 0,
+  };
+}
+
 /**
  * Reserves the heartbeat against the vendor's monthly quota with one atomic,
  * conditional increment of the vendor-month counter. The reservation locks
@@ -174,24 +201,20 @@ async function reserveVendorStreamQuota(input: {
   tx: Prisma.TransactionClient;
   vendorId: string;
   monthKey: string;
-  capturedAt: Date;
+  eventId: string;
+  limits: VendorQuotaLimits;
   requestedWatchSeconds: number;
 }) {
-  const usageLimit = await input.tx.vendorUsageLimit.findUnique({
-    where: { vendorId: input.vendorId },
-    select: { entitlementStatus: true, streamMinutesLimit: true, streamMinutesUsed: true, resetAt: true },
-  });
-  if (usageLimit?.entitlementStatus === "revoked") throw new StreamQuotaExceededError();
-  const streamMinutesLimit = Math.max(0, usageLimit?.streamMinutesLimit ?? 0);
-  const legacySeconds = usageLimit?.resetAt && usageLimit.resetAt > input.capturedAt
-    ? Math.max(0, usageLimit.streamMinutesUsed ?? 0) * 60
-    : 0;
+  const { streamMinutesLimit, legacySeconds } = input.limits;
   const reservation = await reserveVendorStreamSeconds(input.tx, {
     vendorId: input.vendorId,
     monthKey: input.monthKey,
     seconds: input.requestedWatchSeconds,
     limitSeconds: streamMinutesLimit > 0 ? streamMinutesLimit * 60 : null,
     floorSeconds: legacySeconds,
+    // The ledger row may already be written in this transaction (A13-07):
+    // a first heartbeat of the month must not seed the counter with it twice.
+    seedExcludingEventId: input.eventId,
   });
   if (!reservation.admitted) throw new StreamQuotaExceededError();
   if (streamMinutesLimit <= 0) return null;
@@ -291,7 +314,7 @@ async function upsertVendorQuotaAlert(input: {
   }
 }
 
-export async function recordStreamUsageLedgerEntry(input: {
+export type StreamUsageHeartbeatInput = {
   vendorId: string;
   liveId: string;
   sourcePageSlug?: string | null;
@@ -299,24 +322,71 @@ export async function recordStreamUsageLedgerEntry(input: {
   eventId: string;
   watchSeconds: number;
   capturedAt?: Date;
-}) {
+};
+
+type StreamUsageResult = { duplicate: boolean; entryId: string; source: string };
+
+type ExpectedEntry = Omit<ExistingEntry, "id">;
+
+type PreparedRecord = {
+  kind: "record";
+  input: StreamUsageHeartbeatInput;
+  expected: ExpectedEntry;
+  currentMonthKey: string;
+  capturedAt: Date;
+  sourcePageId: string | null;
+  policy: ReturnType<typeof parseLiveQuotaPolicy>;
+  allocations: BuiltStreamUsageAllocations;
+  limits: VendorQuotaLimits;
+};
+
+/**
+ * A heartbeat whose reads are done: either the answer to a replayed event, or
+ * everything the write transaction needs. Only `recordPreparedStreamUsage`
+ * writes; a caller that still has to check the viewer's admission does so
+ * before calling it (see /api/stream-usage).
+ */
+export type PreparedStreamUsage =
+  | { kind: "duplicate"; result: StreamUsageResult }
+  | PreparedRecord;
+
+/**
+ * Reads only (A13-07). The Live, a replay of the same event and the vendor's
+ * plan limits are independent, so they are read at once instead of one after
+ * another; under READ COMMITTED none of them had a stronger guarantee inside
+ * the write transaction than here. Errors keep their former order: live,
+ * source page, replay, then a revoked entitlement.
+ *
+ * The plan limits and a revoked entitlement are read before the transaction,
+ * so a revocation or downgrade at that instant can still let each heartbeat
+ * already in flight record its own at most 60 seconds; later heartbeats are
+ * refused here and at admission.
+ */
+export async function prepareStreamUsageHeartbeat(input: StreamUsageHeartbeatInput): Promise<PreparedStreamUsage> {
   assertUsageInput(input.eventId, input.watchSeconds);
   const sourcePageSlug = normalizeSourcePageSlug(input.sourcePageSlug);
   const capturedAt = input.capturedAt ?? new Date();
   const currentMonthKey = monthKey(capturedAt);
   const db = getDb();
 
-  const live = await db.live.findFirst({
-    where: {
-      id: input.liveId,
-      vendorId: input.vendorId,
-      OR: [
-        { status: { in: ["scheduled", "live"] } },
-        { status: "ended", replayEnabled: true },
-      ],
-    },
-    select: { id: true, teamId: true, seminarOwnerMembershipId: true, quotaPolicy: true },
-  });
+  const [live, existing, usageLimit] = await Promise.all([
+    db.live.findFirst({
+      where: {
+        id: input.liveId,
+        vendorId: input.vendorId,
+        OR: [
+          { status: { in: ["scheduled", "live"] } },
+          { status: "ended", replayEnabled: true },
+        ],
+      },
+      select: { id: true, teamId: true, seminarOwnerMembershipId: true, quotaPolicy: true },
+    }),
+    db.streamUsageLedgerEntry.findUnique({ where: { eventId: input.eventId } }) as Promise<ExistingEntry | null>,
+    db.vendorUsageLimit.findUnique({
+      where: { vendorId: input.vendorId },
+      select: { entitlementStatus: true, streamMinutesLimit: true, streamMinutesUsed: true, resetAt: true },
+    }),
+  ]);
   if (!live) throw new StreamUsageValidationError("live_not_found");
 
   const attribution = input.liveShareCode
@@ -368,7 +438,13 @@ export async function recordStreamUsageLedgerEntry(input: {
     attributionMode: policy.usageAttributionMode,
   } as const;
 
-  const recordWithinTransaction = (tx: Prisma.TransactionClient) => recordInTransaction(tx, {
+  if (existing) {
+    if (!matchesExisting(existing, expected)) throw new StreamUsageValidationError("event_conflict");
+    return { kind: "duplicate", result: { duplicate: true, entryId: existing.id, source: existing.source } };
+  }
+
+  return {
+    kind: "record",
     input,
     expected,
     currentMonthKey,
@@ -376,18 +452,31 @@ export async function recordStreamUsageLedgerEntry(input: {
     sourcePageId,
     policy,
     allocations,
-  });
+    limits: vendorQuotaLimits(usageLimit, capturedAt),
+  };
+}
 
+/**
+ * Writes a prepared heartbeat. A replay of the same event that commits
+ * meanwhile surfaces as a unique conflict and is answered from the winning row.
+ */
+export async function recordPreparedStreamUsage(prepared: PreparedStreamUsage): Promise<StreamUsageResult> {
+  if (prepared.kind === "duplicate") return prepared.result;
+  const db = getDb();
   try {
-    return await runUsageTransaction(db, recordWithinTransaction);
+    return await runUsageTransaction(db, (tx) => recordInTransaction(tx, prepared));
   } catch (error) {
     if (!isUniqueConflict(error)) throw error;
-    const concurrent = await db.streamUsageLedgerEntry.findUnique({ where: { eventId: input.eventId } }) as ExistingEntry | null;
-    if (concurrent && matchesExisting(concurrent, expected)) {
+    const concurrent = await db.streamUsageLedgerEntry.findUnique({ where: { eventId: prepared.input.eventId } }) as ExistingEntry | null;
+    if (concurrent && matchesExisting(concurrent, prepared.expected)) {
       return { duplicate: true, entryId: concurrent.id, source: concurrent.source };
     }
     throw new StreamUsageValidationError("event_conflict");
   }
+}
+
+export async function recordStreamUsageLedgerEntry(input: StreamUsageHeartbeatInput) {
+  return recordPreparedStreamUsage(await prepareStreamUsageHeartbeat(input));
 }
 
 /**
@@ -416,44 +505,9 @@ async function runUsageTransaction<T>(
   throw new StreamUsageValidationError("usage_busy");
 }
 
-type ExpectedEntry = Omit<ExistingEntry, "id">;
-
-async function recordInTransaction(tx: Prisma.TransactionClient, context: {
-  input: { vendorId: string; liveId: string; eventId: string; watchSeconds: number };
-  expected: ExpectedEntry;
-  currentMonthKey: string;
-  capturedAt: Date;
-  sourcePageId: string | null;
-  policy: ReturnType<typeof parseLiveQuotaPolicy>;
-  allocations: BuiltStreamUsageAllocations;
-}) {
-  const { input, expected, currentMonthKey, capturedAt, sourcePageId, policy, allocations } = context;
-  const existing = await tx.streamUsageLedgerEntry.findUnique({ where: { eventId: input.eventId } }) as ExistingEntry | null;
-  if (existing) {
-    if (!matchesExisting(existing, expected)) throw new StreamUsageValidationError("event_conflict");
-    return { duplicate: true, entryId: existing.id, source: existing.source };
-  }
-
-  const vendorQuota = await reserveVendorStreamQuota({
-    tx,
-    vendorId: input.vendorId,
-    monthKey: currentMonthKey,
-    capturedAt,
-    requestedWatchSeconds: input.watchSeconds,
-  });
-
-  await assertConfiguredStreamQuotasAvailable({
-    tx,
-    vendorId: input.vendorId,
-    liveId: input.liveId,
-    monthKey: currentMonthKey,
-    sourcePageId,
-    policy,
-    requestedWatchSeconds: input.watchSeconds,
-    allocations,
-  });
-
-  const entry = await tx.streamUsageLedgerEntry.create({
+function createLedgerEntry(tx: Prisma.TransactionClient, prepared: PreparedRecord) {
+  const { input, expected, currentMonthKey, capturedAt, policy, allocations } = prepared;
+  return tx.streamUsageLedgerEntry.create({
     data: {
       ...expected,
       capturedAt,
@@ -476,6 +530,50 @@ async function recordInTransaction(tx: Prisma.TransactionClient, context: {
     },
     select: { id: true, source: true },
   });
+}
+
+/**
+ * Every heartbeat of a vendor locks the same vendor-month counter row, so it
+ * is held for as few round trips as possible (A13-07):
+ * - No member or page quota (the usual case): the immutable ledger row is
+ *   written first and the counter reserved last, so the lock lasts from that
+ *   UPDATE to COMMIT (plus an alert write when a threshold is crossed). An
+ *   exhausted quota still throws and rolls the ledger row back.
+ * - A member or page quota: those checks sum this month's rows, and the
+ *   counter lock taken first is what serializes them (F-092), so the order
+ *   stays reserve, check, write.
+ */
+async function recordInTransaction(tx: Prisma.TransactionClient, prepared: PreparedRecord) {
+  const { input, currentMonthKey, sourcePageId, policy, allocations, limits } = prepared;
+  const reserve = () => reserveVendorStreamQuota({
+    tx,
+    vendorId: input.vendorId,
+    monthKey: currentMonthKey,
+    eventId: input.eventId,
+    limits,
+    requestedWatchSeconds: input.watchSeconds,
+  });
+
+  let entry: { id: string; source: string };
+  let vendorQuota: Awaited<ReturnType<typeof reserve>>;
+  if (hasScopedQuota(policy, sourcePageId)) {
+    vendorQuota = await reserve();
+    await assertConfiguredStreamQuotasAvailable({
+      tx,
+      vendorId: input.vendorId,
+      liveId: input.liveId,
+      monthKey: currentMonthKey,
+      sourcePageId,
+      policy,
+      requestedWatchSeconds: input.watchSeconds,
+      allocations,
+    });
+    entry = await createLedgerEntry(tx, prepared);
+  } else {
+    entry = await createLedgerEntry(tx, prepared);
+    vendorQuota = await reserve();
+  }
+
   if (vendorQuota) {
     await upsertVendorQuotaAlert({
       tx,

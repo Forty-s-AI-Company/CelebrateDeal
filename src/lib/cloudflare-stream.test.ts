@@ -1,7 +1,9 @@
 import { generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CloudflareStreamError,
   cloudflareStreamConfigured,
+  interpretStreamDeleteResponse,
   createDirectCreatorUpload,
   createLiveInput,
   createResumableCreatorUpload,
@@ -450,6 +452,38 @@ describe("Cloudflare Stream signed playback settings (F-093)", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("timeout")));
     await expect(deleteStreamVideo(STREAM_UID)).rejects.toMatchObject({ code: "network" });
+  });
+
+  it("lets the staging delete smoke observe the raw status and body without changing the result (A13-02)", async () => {
+    const seen: Array<{ status: number; bodyText: string }> = [];
+    const notFound = JSON.stringify({ success: false, errors: [{ code: 10003, message: "Not Found" }] });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(notFound, { status: 404 })));
+    await expect(deleteStreamVideo(STREAM_UID, { observe: (response) => seen.push(response) })).resolves.toBe("not_found");
+    expect(seen).toEqual([{ status: 404, bodyText: notFound }]);
+
+    // A throwing observer never turns a failure into success, or the reverse.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 500 })));
+    await expect(deleteStreamVideo(STREAM_UID, { observe: () => { throw new Error("observer"); } }))
+      .rejects.toMatchObject({ code: "provider_rejected", providerStatus: 500 });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    await expect(deleteStreamVideo(STREAM_UID, { observe: () => { throw new Error("observer"); } })).resolves.toBe("deleted");
+  });
+
+  it("interprets delete responses with one pure rule shared by the smoke (A13-02)", () => {
+    expect(interpretStreamDeleteResponse(200, null)).toBe("deleted");
+    expect(interpretStreamDeleteResponse(200, { result: null, success: true, errors: [] })).toBe("deleted");
+    expect(interpretStreamDeleteResponse(204, null)).toBe("deleted");
+    expect(interpretStreamDeleteResponse(404, { errors: [{ code: 10003 }] })).toBe("not_found");
+    for (const [status, body] of [
+      [200, { success: false }],
+      [404, null],
+      [404, { errors: [null, { code: "10003" }] }],
+      [404, { errors: [{ code: 7003 }] }],
+      [403, { errors: [{ code: 10003 }] }],
+      [302, null],
+    ] as const) {
+      expect(() => interpretStreamDeleteResponse(status, body)).toThrow(CloudflareStreamError);
+    }
   });
 
   it("does not send a request for an id that cannot be a Stream uid (A8-09)", async () => {

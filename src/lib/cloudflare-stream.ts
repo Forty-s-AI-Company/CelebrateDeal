@@ -65,7 +65,10 @@ export function cloudflareStreamConfigured(env: Readonly<Record<string, string |
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const STREAM_VIDEO_UID_PATTERN = /^[a-f0-9]{32}$/i;
-/** Cloudflare Stream 回報「影片不存在」的錯誤碼；上線前須在 staging 以已刪除的 uid 實測確認（見 runbook）。 */
+/**
+ * Cloudflare Stream 回報「影片不存在」的錯誤碼；上線前須在 staging 以已刪除的 uid 實測確認
+ * （`staging-stream-delete-smoke.yml`，見 docs/operations/stream-video-delete-smoke-runbook.md）。
+ */
 const STREAM_VIDEO_NOT_FOUND_CODE = 10003;
 
 function cloudflareEnv() {
@@ -204,7 +207,17 @@ export async function getStreamVideoStatus(uid: string, options: { timeoutMs?: n
  */
 export async function deleteStreamVideo(
   uid: string,
-  { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: { timeoutMs?: number } = {},
+  {
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    observe,
+  }: {
+    timeoutMs?: number;
+    /**
+     * A13-02：只給 staging 刪除 smoke 記錄 Cloudflare 實際回應的形狀（狀態碼、錯誤碼）。
+     * 不影響判斷結果；observer 丟出的錯誤會被忽略。
+     */
+    observe?: (response: { status: number; bodyText: string }) => void;
+  } = {},
 ): Promise<"deleted" | "not_found"> {
   const { accountId, token } = cloudflareEnv();
   // 真正的 Stream uid 是 32 位十六進位；其他格式不可能對應到檔案，不必送出請求。
@@ -222,18 +235,41 @@ export async function deleteStreamVideo(
   } catch {
     throw new CloudflareStreamError("network");
   }
-  if (response.status === 404) {
+  const bodyText = await response.text().catch(() => "");
+  try {
+    observe?.({ status: response.status, bodyText });
+  } catch {
+    // 觀察只是記錄用，不能改變刪除結果。
+  }
+  return interpretStreamDeleteResponse(response.status, parseJsonOrNull(bodyText));
+}
+
+function parseJsonOrNull(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `DELETE /stream/{uid}` 回應的判斷規則（純函式，`deleteStreamVideo` 與 staging smoke 共用）。
+ * 回傳 `deleted`／`not_found`，其他情況丟出 `CloudflareStreamError`。
+ */
+export function interpretStreamDeleteResponse(status: number, body: unknown): "deleted" | "not_found" {
+  const record = body && typeof body === "object" && !Array.isArray(body)
+    ? body as { success?: unknown; errors?: unknown }
+    : null;
+  if (status === 404) {
     // 帳號 ID 錯誤、路徑錯誤、閘道或代理也會回 404。只有回應本文明確帶著
     // 「影片不存在」的錯誤碼才算已刪除；空本文、非 JSON 或其他錯誤碼一律當失敗（可重試），
     // 寧可讓商家重試，也不要在檔案其實還在時把紀錄標成已刪除。
-    const body = await response.json().catch(() => null) as { errors?: Array<{ code?: unknown }> } | null;
-    const errors = Array.isArray(body?.errors) ? body.errors : [];
-    if (errors.some((error) => error.code === STREAM_VIDEO_NOT_FOUND_CODE)) return "not_found";
+    const errors = Array.isArray(record?.errors) ? record.errors as Array<{ code?: unknown } | null> : [];
+    if (errors.some((error) => error?.code === STREAM_VIDEO_NOT_FOUND_CODE)) return "not_found";
     throw new CloudflareStreamError("provider_rejected", 404);
   }
-  if (!response.ok) throw new CloudflareStreamError("provider_rejected", response.status);
-  const json = await response.json().catch(() => null) as { success?: unknown } | null;
-  if (json && json.success === false) throw new CloudflareStreamError("provider_rejected", response.status);
+  if (status < 200 || status > 299) throw new CloudflareStreamError("provider_rejected", status);
+  if (record && record.success === false) throw new CloudflareStreamError("provider_rejected", status);
   return "deleted";
 }
 

@@ -67,12 +67,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Import fixed Preview source for staging contract tests
         shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
           test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
 
       - name: Disposable PostgreSQL, dependencies, Prisma client and migrations
@@ -206,14 +213,21 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # The combined coverage run also executes the Node TAP contracts, which
       # read this source.
       - name: Import fixed Preview source for staging contract tests
         shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
           test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
 
       - name: Disposable PostgreSQL, dependencies, Prisma client and migrations
@@ -231,12 +245,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Import fixed Preview source for staging contract tests
         shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
           test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
 
       - name: Disposable PostgreSQL, dependencies, Prisma client and migrations
@@ -296,12 +317,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Import fixed Preview source for staging contract tests
         shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
           test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
 
       - name: Disposable PostgreSQL, dependencies, Prisma client and migrations
@@ -335,12 +363,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Import fixed Preview source for staging contract tests
         shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
           test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
 
       - name: Disposable PostgreSQL, dependencies, Prisma client and migrations

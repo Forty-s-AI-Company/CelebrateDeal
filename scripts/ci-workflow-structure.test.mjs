@@ -31,8 +31,8 @@ function expandedSteps(job) {
 // to any gate command must update this snapshot deliberately in review.
 const expectedRunSteps = {
   "Import fixed Preview source for staging contract tests": {
-    run: "set -euo pipefail\ngit fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source\ntest \"$(git rev-parse refs/remotes/origin/verified-wp2-source)\" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'\n",
-    env: null,
+    run: "set -euo pipefail\nauth=\"$(printf 'x-access-token:%s' \"$GITHUB_TOKEN\" | base64 -w0)\"\necho \"::add-mask::$auth\"\ngit -c \"http.https://github.com/.extraheader=AUTHORIZATION: basic $auth\" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source\ntest \"$(git rev-parse refs/remotes/origin/verified-wp2-source)\" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'\n",
+    env: {"GITHUB_TOKEN":"${{ github.token }}"},
     shell: "bash",
   },
   "Start disposable PostgreSQL": {
@@ -357,6 +357,7 @@ test("every gate runs exactly once, on a free hosted runner, after the shared se
     assert.equal(steps.filter((step) => step.uses === setupUses).length, 1, id);
     assert.equal(steps[0].name, "Checkout", id);
     assert.equal(steps[0].with["fetch-depth"], 0, id);
+    assert.equal(steps[0].with["persist-credentials"], false, id);
     steps.forEach((step, index) => {
       if (!requiredGateSteps.includes(step.name)) return;
       assert.ok(index > setupIndex, `${id}: ${step.name}`);

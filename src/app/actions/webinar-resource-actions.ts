@@ -8,9 +8,9 @@ import { getDb } from "@/lib/db";
 import { type MessageTemplateActionState } from "@/lib/message-template";
 import { saveMessageTemplate } from "@/lib/message-template-save";
 import { saveVideo, type VideoSaveFailure } from "@/lib/video-save";
+import { archiveLoadedVideo } from "@/lib/video-archive";
 import { permanentlyDeleteVideo } from "@/lib/video-deletion";
 import { recordManualDeletionFailure } from "@/lib/video-deletion-retry";
-import { isVideoInDeletion } from "@/lib/video-deletion-status";
 
 function text(formData: FormData, key: string, fallback = "") {
   const value = formData.get(key);
@@ -100,27 +100,7 @@ async function mutateVideoArchiveState(formData: FormData, action: "archive" | "
     });
     if (!video) return { kind: "missing" as const };
 
-    if (action === "archive") {
-      if (video.status === "archived" || isVideoInDeletion(video.status)) return { kind: "noop" as const };
-
-      // A8-09：只在狀態仍是剛讀到的（且不是 archived／deleting／deleted）時才寫入；
-      // 讀取之後剛好進入永久刪除流程的影片不能被封存蓋回，0 筆就當作沒有動作。
-      const archived = await tx.video.updateMany({
-        where: { id: video.id, vendorId: vendor.id, status: video.status },
-        data: { status: "archived" },
-      });
-      if (archived.count !== 1) return { kind: "noop" as const };
-      await tx.videoArchiveState.upsert({
-        where: { vendorId_videoId: { vendorId: vendor.id, videoId: video.id } },
-        create: {
-          vendorId: vendor.id,
-          videoId: video.id,
-          previousStatus: video.status,
-        },
-        update: { previousStatus: video.status },
-      });
-      return { kind: "updated" as const, previousStatus: video.status, nextStatus: "archived" };
-    }
+    if (action === "archive") return archiveLoadedVideo(tx, vendor.id, video);
 
     if (video.status !== "archived") return { kind: "noop" as const };
     const archiveState = await tx.videoArchiveState.findUnique({

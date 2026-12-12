@@ -115,8 +115,37 @@ describe("recordStreamUsageLedgerEntry", () => {
       seconds: 45,
       limitSeconds: 60,
       floorSeconds: 0,
+      seedExcludingEventId: directInput.eventId,
     });
-    expect(mocks.entryCreate).not.toHaveBeenCalled();
+    // A13-07: without scoped quotas the ledger row is written first in the
+    // same transaction; the refused reservation throws, which rolls it back
+    // (stream-usage-counter.db.test.ts checks the rollback on PostgreSQL).
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
+    expect(mocks.entryCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes the vendor-month counter lock last when no member or page quota applies (A13-07)", async () => {
+    await recordStreamUsageLedgerEntry(directInput);
+
+    const [createOrder] = mocks.entryCreate.mock.invocationCallOrder;
+    const [reserveOrder] = mocks.reserveVendorStreamSeconds.mock.invocationCallOrder;
+    expect(createOrder).toBeLessThan(reserveOrder!);
+  });
+
+  it("reads the Live, a replay and the plan limits before the write transaction, at once (A13-07)", async () => {
+    const pending: Array<() => void> = [];
+    const deferred = <T,>(value: T) => new Promise<T>((resolve) => pending.push(() => resolve(value)));
+    mocks.liveFindFirst.mockImplementationOnce(() => deferred({ id: "live-1", teamId: null, seminarOwnerMembershipId: null, quotaPolicy: null }));
+    mocks.entryFindUnique.mockImplementationOnce(() => deferred(null));
+    mocks.usageLimitFindUnique.mockImplementationOnce(() => deferred(null));
+
+    const recorded = recordStreamUsageLedgerEntry(directInput);
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    pending.forEach((resolve) => resolve());
+
+    await expect(recorded).resolves.toMatchObject({ duplicate: false });
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
   });
 
   it("keeps an unexpired legacy minute counter as the reservation floor and counts unlimited vendors", async () => {
@@ -212,6 +241,8 @@ describe("recordStreamUsageLedgerEntry", () => {
 
     await expect(recordStreamUsageLedgerEntry({ ...directInput, sourcePageSlug: "partner-page", watchSeconds: 31 }))
       .rejects.toMatchObject({ code: "stream_minutes_exhausted" });
+    // A scoped quota keeps the order reserve, check, write: the counter lock serializes the check.
+    expect(mocks.reserveVendorStreamSeconds).toHaveBeenCalledTimes(1);
     expect(mocks.entryCreate).not.toHaveBeenCalled();
   });
 
@@ -236,6 +267,8 @@ describe("recordStreamUsageLedgerEntry", () => {
 
     await expect(recordStreamUsageLedgerEntry({ ...directInput, sourcePageSlug: "partner-page", watchSeconds: 31 }))
       .rejects.toMatchObject({ code: "stream_minutes_exhausted" });
+    // A scoped quota keeps the order reserve, check, write: the counter lock serializes the check.
+    expect(mocks.reserveVendorStreamSeconds).toHaveBeenCalledTimes(1);
     expect(mocks.entryCreate).not.toHaveBeenCalled();
   });
 
@@ -373,6 +406,9 @@ describe("recordStreamUsageLedgerEntry", () => {
       source: "DIRECT_PLAYBACK",
     });
     expect(mocks.entryCreate).not.toHaveBeenCalled();
+    // A13-07: a replay is answered from the read, without a write transaction.
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.reserveVendorStreamSeconds).not.toHaveBeenCalled();
     expect(mocks.alertUpsert).not.toHaveBeenCalled();
     expect(mocks.alertUpdateMany).not.toHaveBeenCalled();
 
@@ -410,7 +446,7 @@ describe("recordStreamUsageLedgerEntry", () => {
 
   it("treats a concurrent unique insert with the same immutable payload as a duplicate", async () => {
     mocks.transaction.mockRejectedValueOnce({ code: "P2002" });
-    mocks.entryFindUnique.mockResolvedValueOnce({
+    mocks.entryFindUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
       id: "usage-concurrent",
       vendorId: "vendor-1",
       liveId: "live-1",
@@ -497,7 +533,7 @@ describe("recordStreamUsageLedgerEntry", () => {
 
   it("rejects a concurrent unique insert when the winning payload drifted", async () => {
     mocks.transaction.mockRejectedValueOnce({ code: "P2002" });
-    mocks.entryFindUnique.mockResolvedValueOnce({
+    mocks.entryFindUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
       id: "usage-concurrent",
       vendorId: "vendor-1",
       liveId: "live-1",

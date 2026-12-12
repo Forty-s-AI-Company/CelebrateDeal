@@ -3278,8 +3278,8 @@ model AuditLog {
 
   vendor Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
 
-  @@index([vendorId, createdAt])
   // A8-05: the platform audit log search pages by (createdAt, id) per vendor scope.
+  // A13-03 dropped the older [vendorId, createdAt] index: it is a prefix of this one.
   @@index([vendorId, createdAt, id])
   @@index([action, createdAt])
   @@index([targetType, targetId])
