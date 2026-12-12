@@ -208,7 +208,7 @@ describe("POST /api/stream-usage", () => {
   });
 
   it("answers a busy connection pool (P2028) as a retryable 503, not a 500 (A13-09)", async () => {
-    mocks.recordStreamUsageLedgerEntry.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" }));
+    mocks.recordPreparedStreamUsage.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2028", clientVersion: "synthetic" }));
 
     const response = await POST(request());
 
