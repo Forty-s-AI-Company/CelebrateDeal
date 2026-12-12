@@ -101,7 +101,7 @@ export function hasVideoReferences(references: VideoReferences) {
  * 刪除 Cloudflare 檔案會弄壞別人的影片，所以改成只標記本列。
  * 這裡刻意不綁 vendorId，但只回傳「有沒有」，不洩漏其他商家的任何資料。
  */
-async function streamUidUsedElsewhere(tx: Pick<PrismaClient, "video">, videoId: string, uid: string) {
+export async function streamUidUsedElsewhere(tx: Pick<PrismaClient, "video">, videoId: string, uid: string) {
   const other = await tx.video.findFirst({
     where: {
       id: { not: videoId },
