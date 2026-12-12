@@ -44,6 +44,13 @@ export function countEnglishHeadings(headings) {
   }).length;
 }
 
+/**
+ * Elements holding text the merchant or the plan catalog supplies (a video title, a plan name) carry
+ * this attribute. The page's own copy is still scanned in full; only that data is hidden before reading.
+ */
+export const USER_CONTENT_ATTRIBUTE = "data-user-content";
+export const USER_CONTENT_HIDE_CSS = `[${USER_CONTENT_ATTRIBUTE}]{display:none !important}`;
+
 /** Overflow of 1px or less is sub-pixel rounding, not a layout problem. */
 export const OVERFLOW_TOLERANCE_PX = 1;
 export const MOBILE_CHECK_VIEWPORT = { width: 375, height: 812 };
@@ -113,12 +120,15 @@ export async function runMerchantA10PageChecks(page, { origin, targetHost, viewp
       contentVisible = true;
     } catch { /* reported as false */ }
     const errorBoundaryVisible = (await page.getByRole("heading", { name: GLOBAL_ERROR_HEADING, exact: true }).count()) > 0;
-    const text = contentVisible ? await main.first().innerText() : "";
     const scanned = entry.scanCopy && contentVisible;
-    const headings = scanned ? await page.locator("#main-content h1, #main-content h2, #main-content h3").allInnerTexts() : [];
+    // Measure overflow first: hiding user content below would change the layout.
     const overflowPx = viewport.id === "mobile"
       ? boundedPixels(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth))
       : null;
+    // Scanned pages keep merchant-entered titles and catalog plan names out of the copy scan.
+    if (scanned) await page.addStyleTag({ content: USER_CONTENT_HIDE_CSS });
+    const text = contentVisible ? await main.first().innerText() : "";
+    const headings = scanned ? await page.locator("#main-content h1, #main-content h2, #main-content h3").allInnerTexts() : [];
     const item = {
       viewport: viewport.id, route: entry.id, status: response?.status() ?? 0, finalPath, contentVisible, errorBoundaryVisible,
       scanned,

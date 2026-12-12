@@ -289,7 +289,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
           <Card key={plan.id} className="grid gap-4 bg-gradient-to-br from-white to-slate-50">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-lg font-semibold text-slate-950">{plan.name}</h2>
+                <h2 data-user-content className="text-lg font-semibold text-slate-950">{plan.name}</h2>
                 <p className="mt-1 text-sm text-slate-500">{planDescription(plan)}</p>
               </div>
               <Badge tone={plan.isActive ? "blue" : "gray"}>{plan.isActive ? plan.code : plan.code.replace("staging-payuni-", "")}</Badge>

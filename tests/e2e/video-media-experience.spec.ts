@@ -229,7 +229,7 @@ test("ready video preview creates the player and keeps processing preview closed
   await page.goto(`/videos/${fixture.processingVideoId}/preview`, { waitUntil: "load" });
   await expect(page.getByText("影片目前無法播放，請回到編輯頁檢查素材狀態。", { exact: true })).toBeVisible();
   await expect(page.locator("video")).toHaveCount(0);
-  await expect(page.getByText("Cloudflare Stream", { exact: true })).toBeVisible();
+  await expect(page.getByText("Cloudflare 影片服務", { exact: true })).toBeVisible();
   await expect(page.getByText("影片來源尚未準備好，系統已安全停止載入。", { exact: true })).toBeVisible();
 });
 
