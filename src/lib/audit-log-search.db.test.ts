@@ -359,4 +359,36 @@ describe("query plan", () => {
     // The index returns rows in (createdAt, id) order, so no sort step.
     expect(text).not.toMatch(/Sort/u);
   });
+
+  it("serves vendor reads from [vendorId, createdAt, id] once the prefix index is dropped (A13-03)", async () => {
+    const db = getDb();
+    // 20261212130000 dropped ("vendorId", "createdAt"); nothing else on AuditLog may lead with vendorId.
+    const indexes = await db.$queryRaw<Array<{ indexname: string; indexdef: string }>>`
+      SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'AuditLog' ORDER BY indexname`;
+    expect(indexes.map((index) => index.indexname)).not.toContain("AuditLog_vendorId_createdAt_idx");
+    expect(indexes.filter((index) => /\("vendorId"/u.test(index.indexdef)).map((index) => index.indexname))
+      .toEqual(["AuditLog_vendorId_createdAt_id_idx"]);
+
+    await db.$executeRawUnsafe('ANALYZE "AuditLog"');
+    const explain = (sql: string, ...values: unknown[]) => db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+      const rows = await tx.$queryRawUnsafe<Array<{ "QUERY PLAN": string }>>(`EXPLAIN ${sql}`, ...values);
+      return rows.map((row) => row["QUERY PLAN"]).join(" | ");
+    });
+    // A vendor's newest entries (the shape the old index served) ...
+    expect(await explain(
+      `SELECT "id" FROM "AuditLog" WHERE "vendorId" = $1 AND "createdAt" >= $2 ORDER BY "createdAt" DESC LIMIT 10`,
+      vendorA.id,
+      new Date("2026-11-30T16:00:00.000Z"),
+    )).toContain("AuditLog_vendorId_createdAt_id_idx");
+    // ... platform-level rows (vendorId IS NULL) ...
+    expect(await explain(
+      `SELECT "id" FROM "AuditLog" WHERE "vendorId" IS NULL AND "createdAt" >= $1 AND "createdAt" < $2`,
+      new Date("2026-11-30T16:00:00.000Z"),
+      new Date("2026-12-06T16:00:00.000Z"),
+    )).toContain("AuditLog_vendorId_createdAt_id_idx");
+    // ... and the lookup behind the vendor foreign key's ON DELETE SET NULL.
+    expect(await explain(`SELECT 1 FROM "AuditLog" WHERE "vendorId" = $1`, vendorA.id))
+      .toContain("AuditLog_vendorId_createdAt_id_idx");
+  });
 });
