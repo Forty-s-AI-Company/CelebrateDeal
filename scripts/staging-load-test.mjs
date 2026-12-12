@@ -284,13 +284,28 @@ export class LatencyHistogram {
   }
 }
 
+const MAX_SERVER_ERROR_SAMPLES = 20;
+const SAFE_REQUEST_ID = /^[A-Za-z0-9:._-]{1,128}$/u;
+
+/** The response's request id (Vercel's `x-vercel-id`) when it has a safe shape, else null. */
+export function responseRequestId(headers) {
+  const value = headers?.get?.("x-vercel-id");
+  return typeof value === "string" && SAFE_REQUEST_ID.test(value) ? value : null;
+}
+
 export const OUTCOMES = Object.freeze([
   "ok", "redirect", "bad_request", "unauthorized", "forbidden", "not_found", "conflict", "client_other",
-  "rate_limited", "rate_limit_provider_unavailable", "server_error", "edge_blocked", "timeout", "network",
+  "rate_limited", "rate_limit_provider_unavailable", "temporarily_unavailable", "server_error", "edge_blocked", "timeout", "network",
 ]);
 
-/** Fixed category for one answer. Only the fixed `error` string of a 503 is read, never stored. */
-export function classifyOutcome({ status, mitigated = false, errorText = null, failure = null }) {
+/**
+ * Fixed category for one answer. Only the fixed `error` string and the
+ * `retryable` flag of a 503 are read, never stored. A 503 that says
+ * `retryable: true` (A12-05: the viewer keeps playing and retries) is a
+ * temporary unavailability, not an unexpected server error; the old limiter
+ * text still counts as the limiter being down.
+ */
+export function classifyOutcome({ status, mitigated = false, errorText = null, retryable = null, failure = null }) {
   if (failure === "timeout") return "timeout";
   if (failure) return "network";
   if (mitigated) return "edge_blocked";
@@ -303,11 +318,12 @@ export function classifyOutcome({ status, mitigated = false, errorText = null, f
   if (status === 409) return "conflict";
   if (status === 429) return "rate_limited";
   if (status === 503 && errorText === "Rate limit provider unavailable") return "rate_limit_provider_unavailable";
+  if (status === 503 && retryable === true) return "temporarily_unavailable";
   if (status >= 500) return "server_error";
   return "client_other";
 }
 
-const SERVER_FAILURES = new Set(["server_error", "rate_limit_provider_unavailable", "timeout", "network"]);
+const SERVER_FAILURES = new Set(["server_error", "rate_limit_provider_unavailable", "temporarily_unavailable", "timeout", "network"]);
 
 export function isServerFailure(outcome) {
   return SERVER_FAILURES.has(outcome);
@@ -329,6 +345,17 @@ export class LoadStats {
     this.window = [];
     this.admissionRejections = 0;
     this.stopReason = null;
+    this.serverErrorSamples = [];
+  }
+
+  /**
+   * A13-04: a bounded list of failed answers so the Vercel logs can be
+   * searched afterwards: UTC time, path without query, status and the
+   * response's own request id. Never a cookie, token, header value or body.
+   */
+  sampleServerFailure({ path, status, requestId, outcome }) {
+    if (this.serverErrorSamples.length >= MAX_SERVER_ERROR_SAMPLES) return;
+    this.serverErrorSamples.push({ at: new Date(this.now()).toISOString(), path, status, requestId, outcome });
   }
 
   endpoint(label) {
@@ -464,6 +491,7 @@ export function createRequester({ origin, stats, fetchImpl = fetch, signal }) {
       if (signal.aborted) return { outcome: "skipped", status: null, json: null };
       const failure = error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "network";
       stats.record(label, classifyOutcome({ failure }), null);
+      stats.sampleServerFailure({ path: url.pathname.slice(0, 120), status: null, requestId: null, outcome: failure });
       return { outcome: failure, status: null, json: null };
     }
     let text = "";
@@ -482,8 +510,12 @@ export function createRequester({ origin, stats, fetchImpl = fetch, signal }) {
       status: response.status,
       mitigated: response.headers.has("x-vercel-mitigated"),
       errorText: typeof json?.error === "string" ? json.error : null,
+      retryable: typeof json?.retryable === "boolean" ? json.retryable : null,
     });
     stats.record(label, outcome, ms);
+    if (isServerFailure(outcome)) {
+      stats.sampleServerFailure({ path: url.pathname.slice(0, 120), status: response.status, requestId: responseRequestId(response.headers), outcome });
+    }
     return { outcome, status: response.status, json: wantJson ? json : null };
   };
 }
@@ -815,6 +847,7 @@ export async function runShard({ kind, origin, fixture, shardIndex, scenario: sc
   receipt.stopReason = stats.stopReason ?? "COMPLETED";
   receipt.requests = stats.requests;
   receipt.endpoints = stats.toJSON();
+  receipt.serverErrorSamples = stats.serverErrorSamples;
   return receipt;
 }
 
@@ -858,6 +891,7 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
   let serverFailures = 0;
   let rateLimited = 0;
   let providerUnavailable = 0;
+  let temporarilyUnavailable = 0;
   let edgeBlocked = 0;
   for (const [label, entry] of [...merged.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const failures = Object.entries(entry.outcomes).filter(([outcome]) => isServerFailure(outcome)).reduce((sum, [, count]) => sum + count, 0);
@@ -865,6 +899,7 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
     serverFailures += failures;
     rateLimited += entry.outcomes.rate_limited;
     providerUnavailable += entry.outcomes.rate_limit_provider_unavailable;
+    temporarilyUnavailable += entry.outcomes.temporarily_unavailable;
     edgeBlocked += entry.outcomes.edge_blocked;
     endpoints[label] = {
       requests: entry.requests,
@@ -944,10 +979,13 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
       serverErrorRate: Number(serverErrorRate.toFixed(4)),
       rateLimitedRate: requests ? Number((rateLimited / requests).toFixed(4)) : 0,
       rateLimitProviderUnavailable: providerUnavailable,
+      temporarilyUnavailable,
       edgeBlocked,
     },
     counters,
     endpoints,
+    // First failed answers per shard (UTC time, path, status, request id) for searching the Vercel logs.
+    serverErrorSamples: shards.flatMap((receipt) => (receipt.serverErrorSamples ?? []).map((sample) => ({ shard: receipt.shard.index, ...sample }))).slice(0, MAX_SERVER_ERROR_SAMPLES * 4),
     sideEffects: {
       paymentSubmissions: shards.reduce((sum, receipt) => sum + (receipt.sideEffects?.paymentSubmissions ?? 0), 0),
       refundSubmissions: shards.reduce((sum, receipt) => sum + (receipt.sideEffects?.refundSubmissions ?? 0), 0),
@@ -981,7 +1019,7 @@ export function renderMarkdown(report) {
     `- 目標：${report.target ?? "未知"}；版本：${report.sourceSha ?? "未知"}`,
     report.scenario ? `- 規模：觀眾 ${report.scenario.viewers}、結帳 ${report.scenario.checkouts}、報名 ${report.scenario.registrations}；進場 ${report.scenario.rampSeconds} 秒後持續 ${report.scenario.durationSeconds} 秒；Upstash 已確認與正式站分開：${report.scenario.upstashIsolatedConfirmed ? "是" : "否（觀眾上限 50）"}` : "- 規模：未知",
     `- 測試機：預期 ${report.shards.expected} 台、收到 ${report.shards.received} 台；結束原因 ${report.shards.stopReasons.join("、") || "無"}；最晚開始延遲 ${Math.round(report.shards.maxLateStartMs / 1_000)} 秒；各台滿載重疊 ${report.shards.peakOverlapMs === null ? "未知" : `${Math.round(report.shards.peakOverlapMs / 1_000)} 秒`}；結束後部署版本 ${report.shards.deploymentChecks.map((check) => check ?? "未檢查").join("、") || "無"}`,
-    `- 總請求 ${report.totals.requests}；伺服器錯誤率 ${(report.totals.serverErrorRate * 100).toFixed(2)}%；被限流（429）比例 ${(report.totals.rateLimitedRate * 100).toFixed(2)}%；限流服務無法使用（503）${report.totals.rateLimitProviderUnavailable} 次`,
+    `- 總請求 ${report.totals.requests}；伺服器錯誤率 ${(report.totals.serverErrorRate * 100).toFixed(2)}%；被限流（429）比例 ${(report.totals.rateLimitedRate * 100).toFixed(2)}%；限流服務無法使用（503）${report.totals.rateLimitProviderUnavailable} 次；暫時無法服務（503，可重試）${report.totals.temporarilyUnavailable ?? 0} 次`,
     `- 觀眾：開始 ${report.counters.viewersStarted ?? 0}、成功入場 ${report.counters.viewersAdmitted ?? 0}；結帳：送出 ${report.counters.checkoutsAttempted ?? 0}、拿到付款頁 ${report.counters.checkoutsPaymentFormIssued ?? 0}；報名：送出 ${report.counters.registrationsAttempted ?? 0}、成功 ${report.counters.registrationsAccepted ?? 0}`,
     report.failures.length ? `- 不通過原因：${report.failures.join("、")}` : "- 不通過原因：無",
     report.doubts.length ? `- 無法判定原因：${report.doubts.join("、")}` : "- 無法判定原因：無",
@@ -992,6 +1030,12 @@ export function renderMarkdown(report) {
   for (const [label, entry] of Object.entries(report.endpoints)) {
     const target = entry.p95TargetMs === null ? "" : `（${entry.p95TargetMs}）`;
     lines.push(`| ${ENDPOINT_NAMES[label] ?? label} | ${entry.requests} | ${entry.latencyMs.p50 ?? "-"} | ${entry.latencyMs.p95 ?? "-"}${target} | ${entry.latencyMs.p99 ?? "-"} | ${(entry.serverErrorRate * 100).toFixed(2)}% | ${(entry.rateLimitedRate * 100).toFixed(2)}% |`);
+  }
+  if (report.serverErrorSamples?.length) {
+    lines.push("", "## 失敗請求樣本（用來查 Vercel 紀錄）", "", "| 時間（UTC） | 測試機 | 路徑 | 狀態 | 分類 | 請求編號 |", "|---|---:|---|---:|---|---|");
+    for (const sample of report.serverErrorSamples) {
+      lines.push(`| ${sample.at} | ${sample.shard} | ${sample.path} | ${sample.status ?? "無回應"} | ${sample.outcome} | ${sample.requestId ?? "無"} |`);
+    }
   }
   lines.push("", "延遲單位為毫秒；判讀方式見 docs/runbooks/staging-load-test.md。", "");
   return lines.join("\n");

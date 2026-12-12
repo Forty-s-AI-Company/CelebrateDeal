@@ -1,0 +1,126 @@
+{
+  "$comment": "Can code from before a migration keep running after it (a program rollback without a database rollback)? Read by scripts/staging-rollback-compat.mjs before the staging release rehearsal rolls staging back to an older commit. Register every migration that older code cannot live with (incompatible, or requires-target-migration naming the earlier migration whose code first copes with it), and review-and-register as compatible every migration the automatic detection flags but older code still survives. Detection is best effort and broad: DROP TABLE/COLUMN/TYPE/SCHEMA/CONSTRAINT, TRUNCATE, RENAME, column type change, SET/DROP NOT NULL, DROP DEFAULT, NOT NULL column without DEFAULT, ADD CONSTRAINT or CREATE UNIQUE INDEX on an existing table, ALTER TYPE ADD VALUE, CREATE/REPLACE/DROP TRIGGER or FUNCTION, DROP INDEX of a unique index. DROP INDEX of a non-unique index is deliberately not flagged (Prisma Client never names an index; older code only gets another query plan). A migration it misses can still break older code: authors register those too. Unregistered flagged migrations block the drill, and scripts/staging-rollback-compat.test.mjs requires an entry for every flagged migration since 2026-11-01. See docs/codex-goal/PRISMA_INVARIANTS.md (2026-12-12 rollback registry) and docs/runbooks/release-rehearsal.md.",
+  "schemaVersion": "celebratedeal-rollback-compatibility/v1",
+  "migrations": {
+    "20261103090000_ledger_aggregate_amounts_bigint": {
+      "verdict": "compatible",
+      "reason": "INTEGER to BIGINT only widens; PR #540 review measured both directions (old client reads int8 as number). Only difference: old code's second partial refund with TradeNo only hits the unique index and ends completion_pending_reconciliation (fail closed)."
+    },
+    "20261103090100_ledger_integrity_constraints": {
+      "verdict": "compatible",
+      "reason": "The CHECKs only state the statuses and non-negative amounts every writer already uses, and the status default only applies to writes without a status (none). The two partial unique indexes reject a duplicate refund event or settlement payout item; older code then gets P2002 (refund: completion_pending_reconciliation, PR #540 review) instead of writing a duplicate."
+    },
+    "20261103150000_vendor_suspension": {
+      "verdict": "compatible",
+      "reason": "New nullable Vendor columns and a CHECK on them only; older code never writes them, so its writes pass. Older code does not read suspendedAt, so a vendor suspended by newer code is served as active after a rollback (PRISMA_INVARIANTS 2026-11-03)."
+    },
+    "20261103160100_sensitive_envelope_v2_checks": {
+      "verdict": "compatible",
+      "reason": "Both CHECKs and the refund handoff trigger function are rebuilt as supersets: every v1 envelope older code writes is still accepted, and the function only additionally allows the re-encryption script to swap a reason envelope. Older code without the v2 keyring cannot read data newer code re-encrypted to v2; that is the keyring rollout, not this schema."
+    },
+    "20261113120100_course_lesson_chapter_link": {
+      "verdict": "compatible",
+      "reason": "Adds nullable CourseLesson.chapterId with a composite FK to CourseChapter. Older code never writes chapterId (NULL passes the FK) and does not read it; NOT NULL only comes with the 20261117090x migrations, registered separately."
+    },
+    "20261113150100_email_sequences_grant": {
+      "verdict": "compatible",
+      "reason": "Only widens the allowed list in the Vendor.betaFeatureGrants CHECK; every grant older code writes is still allowed, and code reads grants by membership, so a newer grant is ignored by older code."
+    },
+    "20261114090000_automation_rule_steps": {
+      "verdict": "compatible",
+      "reason": "New table plus nullable DelayedStepRun columns, NOT VALID FKs and CHECKs on them. Older code writes email sequence runs only (emailSequenceId set, the new columns NULL), which satisfy the new CHECKs, and NULLs never collide in the new unique index. Rollback caveat in PRISMA_INVARIANTS 2026-11-14: the older worker cancels automation runs it does not know."
+    },
+    "20261114090100_automation_rule_steps_validate": {
+      "verdict": "compatible",
+      "reason": "Validates the 20261114090000 FKs and CHECKs and drops the old DelayedStepRun_definition_check, which the new exactly-one CHECK replaces; the email sequence runs older code writes satisfy it."
+    },
+    "20261114090200_automation_delayed_steps_grant": {
+      "verdict": "compatible",
+      "reason": "Only widens the allowed list in the Vendor.betaFeatureGrants CHECK; older code ignores a grant it does not know (normalizeBetaFeatureGrants / membership checks)."
+    },
+    "20261117090000_course_lesson_chapter_repair": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "Adds the CourseLesson chapterId NOT NULL CHECK. Code before F-5 (#597) creates lessons without chapterId and is rejected."
+    },
+    "20261117090100_course_lesson_chapter_not_null_validate": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "Validates the chapterId NOT NULL CHECK. Code before F-5 (#597) creates lessons without chapterId and is rejected."
+    },
+    "20261117090200_course_lesson_chapter_not_null": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261113120100_course_lesson_chapter_link",
+      "reason": "CourseLesson.chapterId SET NOT NULL. Code before F-5 (#597) creates lessons without chapterId and is rejected; F-5 and later always write it."
+    },
+    "20261117110200_automation_form_no_show_grant": {
+      "verdict": "compatible",
+      "reason": "Only widens the allowed list in the Vendor.betaFeatureGrants CHECK; older code ignores automation_form_no_show (normalizeBetaFeatureGrants, PRISMA_INVARIANTS 2026-11-17)."
+    },
+    "20261117170000_delayed_step_run_commerce_order": {
+      "verdict": "compatible",
+      "reason": "Nullable DelayedStepRun.commerceOrderId with a NOT VALID FK and a CHECK that extends the subject rule to it; older code never writes the column and its runs satisfy the CHECK. Rollback caveat in PRISMA_INVARIANTS 2026-11-17: the older worker permanently cancels payment_paid runs."
+    },
+    "20261117170100_delayed_step_run_commerce_order_validate": {
+      "verdict": "compatible",
+      "reason": "RENAME CONSTRAINT only renames a CHECK no application code names; the replaced CHECK still accepts every run older code writes (PRISMA_INVARIANTS 2026-11-17)."
+    },
+    "20261118090200_automation_watch_progress_grant": {
+      "verdict": "compatible",
+      "reason": "Only widens the allowed list in the Vendor.betaFeatureGrants CHECK; older code ignores automation_watch_progress (PRISMA_INVARIANTS 2026-11-18, which also notes the older worker cancels such delayed runs)."
+    },
+    "20261118100100_automation_watch_duration_grant": {
+      "verdict": "compatible",
+      "reason": "Only widens the allowed list in the Vendor.betaFeatureGrants CHECK; older code ignores automation_watch_duration (PRISMA_INVARIANTS 2026-11-18)."
+    },
+    "20261119150000_live_studio_draft_live_vendor_fk": {
+      "verdict": "compatible",
+      "reason": "NOT VALID composite FK LiveStudioDraft(vendorId, liveId) to Live; older code only saves drafts for a live of the same vendor. PRISMA_INVARIANTS: no code dependency, a program rollback needs no migration rollback."
+    },
+    "20261119150100_live_studio_draft_live_vendor_fk_validate": {
+      "verdict": "compatible",
+      "reason": "Validates the composite FK and drops the single-column LiveStudioDraft_liveId_fkey it replaces; same ON DELETE SET NULL behaviour for older code."
+    },
+    "20261120100000_user_policy_consent_beta_agreement": {
+      "verdict": "compatible",
+      "reason": "termsVersion/privacyVersion DROP NOT NULL is only used by newer beta_agreement rows; code before this change (fb558555^) only counts UserPolicyConsent rows, so it never loads a NULL into its required fields. Its merchant_registration/vendor_member_invitation rows satisfy the rebuilt CHECKs, and its NULL agreementVersion never collides in the new unique index."
+    },
+    "20261126100000_live_viewer_profiles": {
+      "verdict": "compatible",
+      "reason": "New table, nullable LiveChatMessage columns and a CHECK that allows both NULL; older code never writes the columns, so its chat messages pass the CHECK and the FK."
+    },
+    "20261127100000_live_waiting_video": {
+      "verdict": "compatible",
+      "reason": "Nullable Live.waitingVideoId with an FK to Video (ON DELETE NO ACTION); older code never writes it. After a rollback, deleting a video newer code set as a waiting video fails instead of succeeding, and drafts carrying waitingVideoId are unreadable to the older strict draft schema (PRISMA_INVARIANTS 2026-11-27)."
+    },
+    "20261208122000_vendor_password_hash_retired": {
+      "verdict": "compatible",
+      "reason": "Designed for older code: the column stays NOT NULL with a default, the trigger replaces any hash older code writes at registration, and the CHECK accepts the replaced value. Sign-in never read Vendor.passwordHash (A7-07 migration notes)."
+    },
+    "20261209102000_product_inventory_nonnegative": {
+      "verdict": "compatible",
+      "reason": "CHECK inventory >= 0. Every stock writer already guarded the value (decrement only with inventory >= qty, merchant edits 0 or more), so older code's writes pass; only an oversell race it might have had is now refused."
+    },
+    "20261210101000_user_email_change_request_verified_by": {
+      "verdict": "compatible",
+      "reason": "Nullable verifiedBy with a CHECK that allows NULL, so code before A9-02 still stores its requests (NULL). The data step only revokes pending requests without verifiedBy; the stricter rule for new rows is 20261212100000, registered separately."
+    },
+    "20261211100000_user_mfa_removed_at": {
+      "verdict": "incompatible",
+      "reason": "Adds CHECK SupportLoginEmailChangeRequest_approval_window_check (approval at least 30 minutes after the request). Code from A9-02 (#814) up to the commit before A10-01 (#822, which ships this migration) has no wait and fails with 23514 when support approves within 30 minutes. Only code that already has this migration copes, so no older target is safe."
+    },
+    "20261212100000_user_email_change_request_verified_by_required": {
+      "verdict": "requires-target-migration",
+      "requiresTargetMigration": "20261210101000_user_email_change_request_verified_by",
+      "reason": "CHECK verifiedBy IS NOT NULL for new rows. Code before A9-02 (#814) creates email change requests without verifiedBy and is rejected; from #814 on, the only create path (account-email-change.ts) always writes verifiedBy (checked at 3604c232)."
+    },
+    "20261212130000_audit_log_vendor_created_at_id_idx_preflight": {
+      "verdict": "compatible",
+      "reason": "A13-03 guard: a DO block that only reads pg_catalog and RAISEs when AuditLog_vendorId_createdAt_id_idx is missing, invalid or not a plain b-tree; no schema or data change."
+    },
+    "20261212130100_audit_log_vendor_created_at_idx_drop": {
+      "verdict": "compatible",
+      "reason": "DROP INDEX CONCURRENTLY of the non-unique AuditLog (vendorId, createdAt) index, superseded by AuditLog_vendorId_createdAt_id_idx (20261209101100) with the same leading columns. Older code never names indexes and no upsert, ON CONFLICT or P2002 path depends on it; only query plans change."
+    }
+  }
+}
