@@ -157,7 +157,11 @@ test("answers map to fixed outcome categories", () => {
   assert.equal(classifyOutcome({ status: 401 }), "unauthorized");
   assert.equal(classifyOutcome({ status: 429 }), "rate_limited");
   assert.equal(classifyOutcome({ status: 503, errorText: "Rate limit provider unavailable" }), "rate_limit_provider_unavailable");
-  assert.equal(classifyOutcome({ status: 503, errorText: "Playback temporarily unavailable" }), "server_error");
+  // A13-04: the route now answers 503 with `retryable`; the text is no longer read for it.
+  assert.equal(classifyOutcome({ status: 503, errorText: "Playback temporarily unavailable", retryable: true }), "temporarily_unavailable");
+  assert.equal(classifyOutcome({ status: 503, errorText: "Playback temporarily unavailable", retryable: false }), "server_error");
+  assert.equal(classifyOutcome({ status: 503 }), "server_error");
+  assert.equal(classifyOutcome({ status: 500, retryable: true }), "server_error");
   assert.equal(classifyOutcome({ status: 500 }), "server_error");
   assert.equal(classifyOutcome({ status: 403, mitigated: true }), "edge_blocked");
   assert.equal(classifyOutcome({ failure: "timeout" }), "timeout");
@@ -237,6 +241,36 @@ test("the requester sends trusted-client headers, never follows redirects and re
   assert.equal(calls.length, 1);
   const json = JSON.stringify(stats.toJSON());
   assert.doesNotMatch(json, /vendorId|Rate limit provider|s=1/u);
+});
+
+test("a retryable 503 is temporary unavailability and a failed answer leaves log-search details without secrets", async () => {
+  const stats = new LoadStats({ budget: 10, stopErrorRate: 0.5, stop429Rate: 1, now: () => Date.UTC(2026, 11, 12, 3, 4, 5) });
+  const answers = [
+    () => new Response(JSON.stringify({ error: "Playback temporarily unavailable", retryable: true }), { status: 503, headers: { "x-vercel-id": "hkg1::iad1::abcde-1765508645-0123456789ab", "set-cookie": "secret=1" } }),
+    () => new Response("boom", { status: 500, headers: { "x-vercel-id": "bad id with spaces" } }),
+    () => new Response("{}", { status: 200, headers: { "x-vercel-id": "iad1::ok" } }),
+  ];
+  const fetchImpl = async () => answers.shift()();
+  const request = createRequester({ origin: STAGING_ORIGIN, stats, fetchImpl, signal: new AbortController().signal });
+  const jar = new CookieJar();
+  const busy = await request("live-admission", "POST", "/api/live-admission?token=SECRET", { body: { vendorId: "v" }, jar });
+  assert.equal(busy.outcome, "temporarily_unavailable");
+  assert.equal((await request("live-admission", "POST", "/api/live-admission", { jar })).outcome, "server_error");
+  assert.equal((await request("live-admission", "POST", "/api/live-admission", { jar })).outcome, "ok");
+  assert.deepEqual(stats.serverErrorSamples, [
+    { at: "2026-12-12T03:04:05.000Z", path: "/api/live-admission", status: 503, requestId: "hkg1::iad1::abcde-1765508645-0123456789ab", outcome: "temporarily_unavailable" },
+    { at: "2026-12-12T03:04:05.000Z", path: "/api/live-admission", status: 500, requestId: null, outcome: "server_error" },
+  ]);
+  const json = JSON.stringify(stats.serverErrorSamples);
+  assert.doesNotMatch(json, /SECRET|secret=1|cookie|vendorId/iu);
+
+  const report = buildReport([shardReceipt(0, 1, { "live-admission": { values: Array(100).fill(50), outcomes: { ok: 97, temporarily_unavailable: 3 } } }, { serverErrorSamples: stats.serverErrorSamples })]);
+  assert.equal(report.totals.temporarilyUnavailable, 3);
+  assert.ok(report.failures.includes("SERVER_ERROR_RATE"));
+  assert.equal(report.serverErrorSamples[0].shard, 0);
+  const markdown = renderMarkdown(report);
+  assert.match(markdown, /2026-12-12T03:04:05\.000Z \| 0 \| \/api\/live-admission \| 503 \| temporarily_unavailable \| hkg1::iad1/u);
+  assert.doesNotMatch(markdown, /SECRET|secret=1/u);
 });
 
 test("an early stop cancels requests in flight without counting them as timeouts", async () => {

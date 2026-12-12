@@ -7,7 +7,7 @@ import { evergreenSessionTokenFromRequest } from "@/lib/evergreen-viewer-session
 import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from "@/lib/live-fixed-sessions-store";
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
 import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
-import { captureOperationalError } from "@/lib/monitoring";
+import { captureThrottledOperationalError } from "@/lib/operational-error-throttle";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 
@@ -92,7 +92,9 @@ function errorResponse(error: unknown) {
   // it never extends access; clearing it would stop chat for every viewer at once.
   // A12-05 review m-3: the viewer page rides these out for up to a minute, so
   // they are reported (error class and Prisma code only, never cookies or ids).
-  captureOperationalError(error, { source: "live_admission", operation: "admit", status: "failed" });
+  // A13-04: at most once per 10 s per error class per instance, so an outage
+  // does not send one event per viewer retry (the count held back rides along).
+  captureThrottledOperationalError("live_admission", error, { source: "live_admission", operation: "admit", status: "failed" });
   return {
     response: retryable(500, "Unable to admit playback", UNEXPECTED_ERROR_RETRY_AFTER_SECONDS),
     clearPass: false,
