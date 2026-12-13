@@ -141,6 +141,11 @@ async function explainPrepared(name: string, captured: CapturedQuery, mode: "for
     // The test database is tiny; without this the planner reads the table
     // sequentially and the plan says nothing about the indexes.
     await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+    // CI shares this database with every other DB test, so the small, skewed
+    // tables can make an explicit sort look cheaper. Disabling sort does not
+    // weaken the check: without the index the planner still has to sort (it
+    // only adds a cost penalty), so the "no Sort" assertion below still fails.
+    await tx.$executeRawUnsafe("SET LOCAL enable_sort = off");
     await tx.$executeRawUnsafe(`SET LOCAL plan_cache_mode = ${mode}`);
     await tx.$executeRawUnsafe(`PREPARE ${name} AS ${captured.query}`);
     try {
