@@ -8,7 +8,7 @@ import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
 import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
 import { captureThrottledOperationalError } from "@/lib/operational-error-throttle";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, checkRateLimits } from "@/lib/rate-limit";
 import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 
@@ -130,17 +130,17 @@ async function limitFirstEntry(request: Request) {
 /**
  * A renewal: its own viewer-session bucket first, so one session past its
  * allowance never spends its network's shared allowance (review m-2); then
- * the per-IP-and-Live and the per-IP caps. All three must pass.
+ * the per-IP-and-Live and the per-IP caps. All three must pass. A14-02: one
+ * Upstash round trip for the three; a bucket after the first refusal is
+ * still not counted (checkRateLimits).
  */
 async function limitRenewal(request: Request, liveId: string, sessionIdentity: string) {
-  const sessionLimited = await checkRateLimit(request, "live-admission-renewal", RENEWAL_SESSION_LIMIT, RATE_LIMIT_WINDOW_MS, {
-    clientIp: sessionIdentity,
-  });
-  if (sessionLimited) return rateLimited(sessionLimited);
-  const liveLimited = await checkRateLimit(request, `live-admission-renewal-live:${liveId}`, RENEWAL_IP_LIVE_LIMIT, RATE_LIMIT_WINDOW_MS);
-  if (liveLimited) return rateLimited(liveLimited);
-  const ipLimited = await checkRateLimit(request, "live-admission-renewal-ip", RENEWAL_IP_LIMIT, RATE_LIMIT_WINDOW_MS);
-  return ipLimited ? rateLimited(ipLimited) : null;
+  const limited = await checkRateLimits(request, [
+    { key: "live-admission-renewal", limit: RENEWAL_SESSION_LIMIT, windowMs: RATE_LIMIT_WINDOW_MS, options: { clientIp: sessionIdentity } },
+    { key: `live-admission-renewal-live:${liveId}`, limit: RENEWAL_IP_LIVE_LIMIT, windowMs: RATE_LIMIT_WINDOW_MS },
+    { key: "live-admission-renewal-ip", limit: RENEWAL_IP_LIMIT, windowMs: RATE_LIMIT_WINDOW_MS },
+  ]);
+  return limited ? rateLimited(limited) : null;
 }
 
 function admissionInput(request: Request, payload: LiveAdmissionPayload, token: string | null) {

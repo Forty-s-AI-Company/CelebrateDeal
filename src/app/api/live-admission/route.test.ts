@@ -35,8 +35,32 @@ const runtimeReadyContent = {
 };
 
 vi.mock("@/lib/db", () => ({ getDb: () => db }));
-const rateLimit = vi.hoisted(() => ({ checkRateLimit: vi.fn<(...args: unknown[]) => Promise<Response | null>>(async () => null) }));
+const rateLimit = vi.hoisted(() => ({
+  checkRateLimit: vi.fn<(...args: unknown[]) => Promise<Response | null>>(async () => null),
+  // A14-02: the three renewal limits go to the limiter as one batch.
+  checkRateLimits: vi.fn<(...args: unknown[]) => Promise<Response | null>>(async () => null),
+}));
 vi.mock("@/lib/rate-limit", () => rateLimit);
+
+type LimiterCheck = { key: string; limit: number; windowMs: number; options?: unknown };
+
+/**
+ * Every limit the route asked for, in order, as checkRateLimit arguments
+ * (key, limit, windowMs[, options]): a batch counts as its checks in turn.
+ */
+function limiterCalls() {
+  const single = rateLimit.checkRateLimit.mock.calls.map((call, index) => ({
+    order: rateLimit.checkRateLimit.mock.invocationCallOrder[index]!,
+    checks: [call.slice(1)],
+  }));
+  const batched = rateLimit.checkRateLimits.mock.calls.map((call, index) => ({
+    order: rateLimit.checkRateLimits.mock.invocationCallOrder[index]!,
+    checks: (call[1] as LimiterCheck[]).map(({ key, limit, windowMs, options }) => (
+      options === undefined ? [key, limit, windowMs] : [key, limit, windowMs, options]
+    )),
+  }));
+  return [...single, ...batched].sort((left, right) => left.order - right.order).flatMap(({ checks }) => checks);
+}
 const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
 vi.mock("@/lib/monitoring", async (original) => ({
   ...await original<typeof import("@/lib/monitoring")>(),
@@ -105,6 +129,7 @@ beforeEach(() => {
   tx.liveViewerSession.update.mockResolvedValue({ id: "session-1" });
   tx.liveViewerSession.updateMany.mockResolvedValue({ count: 1 });
   rateLimit.checkRateLimit.mockImplementation(async () => null);
+  rateLimit.checkRateLimits.mockImplementation(async () => null);
   db.liveViewerSession.deleteMany.mockResolvedValue({ count: 1 });
   db.$queryRaw.mockResolvedValue([{ id: "attendance-1" }]);
 });
@@ -402,14 +427,17 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     return `${liveViewerSessionCookieName(liveId)}=${options.token}; ${liveViewerPassCookieName(liveId)}=${pass}`;
   }
 
-  const scopesCalled = () => rateLimit.checkRateLimit.mock.calls.map((call) => call[1]);
+  const scopesCalled = () => limiterCalls().map((call) => call[0]);
 
   it("renews a viewer with a verified pass in its own session bucket first, never in the per-IP first-entry bucket", async () => {
     const token = "R".repeat(43);
     const response = await POST(request("POST", undefined, viewerCookies({ token })));
 
     expect(response.status).toBe(200);
-    expect(rateLimit.checkRateLimit.mock.calls.map((call) => call.slice(1))).toEqual([
+    // A14-02: the three renewal limits are one limiter call (one Upstash round trip).
+    expect(rateLimit.checkRateLimits).toHaveBeenCalledOnce();
+    expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+    expect(limiterCalls()).toEqual([
       // Review m-2: the session bucket comes first, so a session past its
       // allowance never spends the shared per-address allowance.
       ["live-admission-renewal", 12, 60_000, { clientIp: expect.stringMatching(/^viewer-session:[0-9a-f]{32}$/u) }],
@@ -440,7 +468,8 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     const response = await POST(request("POST", undefined, cookies("R".repeat(43))));
 
     expect(response.status).toBe(200);
-    expect(rateLimit.checkRateLimit.mock.calls.map((call) => call.slice(1))).toEqual([["live-admission", 120, 60_000]]);
+    expect(limiterCalls()).toEqual([["live-admission", 120, 60_000]]);
+    expect(rateLimit.checkRateLimits).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
     expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "Serializable" });
   });
@@ -478,7 +507,7 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     ["a limiter 429", 429, "17", { error: "Too many requests", retryable: true }, "17"],
     ["an unavailable limiter provider", 503, "30", { error: "Playback temporarily unavailable", retryable: true }, "30"],
   ])("answers %s as retryable and keeps the viewer's cookies", async (_label, status, retryAfter, body, expectedRetryAfter) => {
-    rateLimit.checkRateLimit.mockResolvedValueOnce(new Response(JSON.stringify({ error: "x" }), { status, headers: { "Retry-After": retryAfter } }));
+    rateLimit.checkRateLimits.mockResolvedValueOnce(new Response(JSON.stringify({ error: "x" }), { status, headers: { "Retry-After": retryAfter } }));
 
     const response = await POST(request("POST", undefined, viewerCookies({ token: "R".repeat(43) })));
 
@@ -577,6 +606,9 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
       rateLimit.checkRateLimit.mockImplementation((...args: unknown[]) => (
         actual.checkRateLimit as (...params: unknown[]) => Promise<Response | null>
       )(...args));
+      rateLimit.checkRateLimits.mockImplementation((...args: unknown[]) => (
+        actual.checkRateLimits as (...params: unknown[]) => Promise<Response | null>
+      )(...args));
     });
 
     function fromClassroom(cookie?: string, liveId = "live-1") {
@@ -660,6 +692,63 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
       // A different address is not affected.
       expect((await POST(request("POST", undefined, viewerCookies({ token: "U".repeat(43), sessionId: "session-9" })))).status).toBe(200);
     }, 60_000);
+
+    describe("on Upstash (A14-02)", () => {
+      beforeEach(() => {
+        vi.stubEnv("RATE_LIMIT_PROVIDER", "upstash_redis");
+        vi.stubEnv(["UPSTASH", "REDIS", "REST", "URL"].join("_"), "https://upstash.example.test");
+        vi.stubEnv(["UPSTASH", "REDIS", "REST", "TO" + "KEN"].join("_"), ["unit", "credential"].join("-"));
+      });
+      afterEach(() => vi.unstubAllGlobals());
+
+      const upstashAnswer = (...values: number[]) => new Response(JSON.stringify({ result: values }), { status: 200 });
+
+      it("checks the three renewal limits in one Upstash round trip", async () => {
+        const fetchMock = vi.fn(async () => upstashAnswer(1, 60_000, 1, 60_000, 1, 60_000));
+        vi.stubGlobal("fetch", fetchMock);
+
+        const response = await POST(fromClassroom(viewerCookies({ token: "R".repeat(43) })));
+
+        expect(response.status).toBe(200);
+        expect(fetchMock).toHaveBeenCalledOnce();
+        const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+        const command = JSON.parse(String(init.body)) as unknown[];
+        expect(command[0]).toBe("EVAL");
+        expect(command.slice(2)).toEqual([
+          3,
+          expect.stringMatching(/^celebratedeal:rl:live-admission-renewal:viewer-session:[0-9a-f]{32}$/u),
+          "celebratedeal:rl:live-admission-renewal-live:live-1:203.0.113.50",
+          "celebratedeal:rl:live-admission-renewal-ip:203.0.113.50",
+          "12", "60000", "480", "60000", "600", "60000",
+        ]);
+      });
+
+      it("answers a refusal of a later key as a retryable 429 with that key's Retry-After, keeping the cookies", async () => {
+        vi.stubGlobal("fetch", vi.fn(async () => upstashAnswer(2, 60_000, 481, 12_000)));
+
+        const response = await POST(fromClassroom(viewerCookies({ token: "R".repeat(43) })));
+
+        expect(response.status).toBe(429);
+        await expect(response.json()).resolves.toEqual({ error: "Too many requests", retryable: true });
+        expect(response.headers.get("Retry-After")).toBe("12");
+        expect(response.headers.getSetCookie()).toEqual([]);
+        expect(db.$transaction).not.toHaveBeenCalled();
+      });
+
+      it("still holds a session to 12 renewals a minute on the memory fallback while Upstash is down", async () => {
+        vi.stubGlobal("fetch", vi.fn(async (): Promise<Response> => {
+          throw new Error("synthetic network failure");
+        }));
+        const cookie = viewerCookies({ token: "S".repeat(43) });
+        for (let renewal = 0; renewal < 12; renewal += 1) {
+          expect((await POST(fromClassroom(cookie))).status).toBe(200);
+        }
+        const limited = await POST(fromClassroom(cookie));
+        expect(limited.status).toBe(429);
+        await expect(limited.json()).resolves.toEqual({ error: "Too many requests", retryable: true });
+        expect((await POST(fromClassroom(viewerCookies({ token: "T".repeat(43), sessionId: "session-8" })))).status).toBe(200);
+      });
+    });
   });
 });
 

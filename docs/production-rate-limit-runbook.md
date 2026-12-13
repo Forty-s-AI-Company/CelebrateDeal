@@ -163,7 +163,8 @@ Production：
    - `registration-retry-draft`：報名重試草稿。
 10. **Upstash 變數未設定**（`UPSTASH_REDIS_REST_URL`／`UPSTASH_REDIS_REST_TOKEN`）是設定錯誤而不是故障：所有 scope 都回 503。Production 的 preflight 本來就會讓這種設定 FAIL，這項要求不變；`memory` 也仍然不能用在 Production。
 11. **告警**：走 `captureOperationalError`（有 DSN 時送 Sentry，否則一行 `operational_error` log），fingerprint `rate-limit-provider-unavailable`，level `error`。內容只有 `source=rate_limit`、`provider=upstash_redis`、`status`（`memory_fallback`／`fail_closed`／`misconfigured`／`memory_scope_full`）、`operation`（scope）、固定的錯誤分類（例如 `network-timeout`、`provider-rejected`）與 `suppressedEvents`（這段期間被壓下的次數）；不含 IP、Email、帳號 id、Upstash 錯誤原文。每個 status 在每個執行個體每 5 分鐘最多一則。
-12. **登入的 Email**：超過 320 字元（`LOGIN_EMAIL_MAX_LENGTH`，與註冊、Email 變更和資料庫 CHECK 相同）直接當成登入失敗，不進入「來源＋Email」限流、帳號計數與密碼比對；失敗稽核紀錄裡的 Email 最多存 320 字元並標記 `emailTruncated`。`login-source-email` 的 key 是 Email 的 HMAC（用 `CSRF_SECRET` 衍生、用途 `login-source-email-rate-limit`），Upstash 不會存 Email 原文，key 長度固定。
+12. **一次查多個限流（`checkRateLimits`，A14-02）**：同一個請求要依序通過好幾個限流時（目前只有觀眾入場續期的三個），用一次 Upstash 呼叫（一個 EVAL）查完，結果與「依序逐一呼叫 `checkRateLimit`、第一個被擋就停」完全相同：每個 key、上限、視窗與 Upstash 上的 key 名稱都不變；腳本在第一個超過上限的 key 停下，之後的 key **不計數**；回應用那個 key 的 `Retry-After`。故障時整批改走備援，備援同樣依序計數、遇到第一個拒絕（429 或故障時拒絕的 scope 回 503）就停，每個計數到的 key 各算一次告警（照樣受每 5 分鐘一則的限制）。**冷卻的「連續 3 次失敗」以 Upstash 呼叫計**：一整批失敗算一次（以前續期一個請求會呼叫三次）。冷卻結束時一整批算一個試探請求。
+13. **登入的 Email**：超過 320 字元（`LOGIN_EMAIL_MAX_LENGTH`，與註冊、Email 變更和資料庫 CHECK 相同）直接當成登入失敗，不進入「來源＋Email」限流、帳號計數與密碼比對；失敗稽核紀錄裡的 Email 最多存 320 字元並標記 `emailTruncated`。`login-source-email` 的 key 是 Email 的 HMAC（用 `CSRF_SECRET` 衍生、用途 `login-source-email-rate-limit`），Upstash 不會存 Email 原文，key 長度固定。
 
 收到這個告警時：
 

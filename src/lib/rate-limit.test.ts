@@ -12,6 +12,7 @@ import { loginSourceEmailRateLimitKey } from "@/lib/auth-rate-limits";
 import { DISCOUNT_CODE_IP_RATE_LIMIT } from "@/lib/discount-code-lookup-throttle";
 import {
   checkRateLimit,
+  checkRateLimits,
   FAIL_CLOSED_RATE_LIMIT_SCOPES,
   FALLBACK_RATE_LIMIT_SCOPES,
   getRateLimitMemoryFallbackStatus,
@@ -20,6 +21,7 @@ import {
   isFailClosedRateLimitScope,
   MEMORY_BUCKETS_PER_SCOPE,
   RATE_LIMIT_ALERT_INTERVAL_MS,
+  type RateLimitCheck,
   rateLimitScope,
   resetInMemoryRateLimitForTests,
   UPSTASH_FAILURE_COOLDOWN_MS,
@@ -580,6 +582,272 @@ describe("rate limit providers", () => {
 });
 
 /**
+ * A14-02: checkRateLimits sends several limits of one request to Upstash in
+ * one round trip. It must answer and count exactly like checkRateLimit
+ * called for each check in order, stopping at the first refusal.
+ */
+describe("batched rate limits (checkRateLimits)", () => {
+  const renewalChecks: RateLimitCheck[] = [
+    { key: "live-admission-renewal", limit: 12, windowMs: 60_000, options: { clientIp: "viewer-session:0123456789abcdef" } },
+    { key: "live-admission-renewal-live:live-1", limit: 480, windowMs: 60_000 },
+    { key: "live-admission-renewal-ip", limit: 600, windowMs: 60_000 },
+  ];
+
+  function upstashResults(...pairs: Array<[number, number]>) {
+    return new Response(JSON.stringify({ result: pairs.flat() }), { status: 200 });
+  }
+
+  function sentCommand(fetchMock: ReturnType<typeof vi.fn>, call = 0) {
+    const [, init] = fetchMock.mock.calls[call] as unknown as [string, RequestInit];
+    return JSON.parse(String(init?.body)) as unknown[];
+  }
+
+  /** What the route did before A14-02: one checkRateLimit per check, stopping at the first refusal. */
+  async function sequential(req: Request, checks: readonly RateLimitCheck[]) {
+    for (const check of checks) {
+      const limited = await checkRateLimit(req, check.key, check.limit, check.windowMs, check.options);
+      if (limited) return limited;
+    }
+    return null;
+  }
+
+  const outcome = (response: Response | null) => (response ? [response.status, response.headers.get("Retry-After")] : null);
+
+  it("sends every check in one EVAL with the same Redis keys, limits and windows as one call per check", async () => {
+    configureUpstash();
+    const timeoutSignal = new AbortController().signal;
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutSignal);
+    const fetchMock = vi.fn(async () => upstashResults([1, 60_000]));
+    vi.stubGlobal("fetch", fetchMock);
+    // The pre-A14-02 commands: one EVAL with one key per check.
+    for (const check of renewalChecks) await checkRateLimit(request(), check.key, check.limit, check.windowMs, check.options);
+    const singles = renewalChecks.map((_check, index) => sentCommand(fetchMock, index));
+    for (const single of singles) expect(single).toEqual(["EVAL", expect.any(String), 1, expect.any(String), expect.any(String), "60000"]);
+
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async () => upstashResults([1, 60_000], [1, 60_000], [1, 60_000]));
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init?.signal).toBe(timeoutSignal);
+    expect(timeoutSpy).toHaveBeenCalledWith(UPSTASH_REQUEST_TIMEOUT_MS);
+    const batch = sentCommand(fetchMock);
+    expect(batch).toEqual([
+      "EVAL",
+      singles[0]![1],
+      3,
+      // Unchanged keys: the counts of a deploy carry over.
+      singles[0]![3], singles[1]![3], singles[2]![3],
+      "12", "60000", "480", "60000", "600", "60000",
+    ]);
+    expect(batch[3]).toBe("celebratedeal:rl:live-admission-renewal:viewer-session:0123456789abcdef");
+    expect(batch[4]).toBe(`celebratedeal:rl:live-admission-renewal-live:live-1:${syntheticIp}`);
+    expect(batch[5]).toBe(`celebratedeal:rl:live-admission-renewal-ip:${syntheticIp}`);
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("stops counting at the first key over its limit inside the script (the last key is never compared)", async () => {
+    configureUpstash();
+    const fetchMock = vi.fn(async () => upstashResults([1, 60_000], [1, 60_000], [1, 60_000]));
+    vi.stubGlobal("fetch", fetchMock);
+    await checkRateLimits(request(), renewalChecks);
+
+    const script = String(sentCommand(fetchMock)[1]);
+    expect(script).toContain("for index, key in ipairs(KEYS) do");
+    expect(script).toMatch(/if index < #KEYS and current > tonumber\(ARGV\[index \* 2 - 1\]\) then\s+break/);
+    expect(script).toContain("redis.call(\"PEXPIRE\", key, ARGV[index * 2])");
+  });
+
+  it.each([
+    ["the first", [[13, 41_000]], "41"],
+    ["the second", [[3, 60_000], [481, 22_500]], "23"],
+    ["the third", [[3, 60_000], [200, 60_000], [601, 9_000]], "9"],
+  ] as Array<[string, Array<[number, number]>, string]>)("answers a refusal of %s check with that key's Retry-After", async (_label, pairs, retryAfter) => {
+    configureUpstash();
+    vi.stubGlobal("fetch", vi.fn(async () => upstashResults(...pairs)));
+
+    const limited = await checkRateLimits(request(), renewalChecks);
+
+    expect(limited?.status).toBe(429);
+    expect(limited?.headers.get("Retry-After")).toBe(retryAfter);
+    await expect(limited?.json()).resolves.toEqual({ error: "Too many requests" });
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["stops early on an allowed count", [[1, 60_000], [1, 60_000]]],
+    ["answers more keys than it was sent", [[1, 60_000], [1, 60_000], [1, 60_000], [1, 60_000]]],
+    ["answers an odd number of values", [[1, 60_000], [1, 60_000], [1, Number.NaN]]],
+    ["answers nothing", []],
+  ] as Array<[string, Array<[number, number]>]>)("does not trust an Upstash answer that %s, and falls back to memory", async (_label, pairs) => {
+    configureUpstash();
+    const result = pairs.flat().filter((value) => !Number.isNaN(value));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ result }), { status: 200 })));
+
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    expect(inMemoryRateLimitBucketCountForTests("live-admission-renewal")).toBe(1);
+    expect(inMemoryRateLimitBucketCountForTests("live-admission-renewal-live")).toBe(1);
+    expect(inMemoryRateLimitBucketCountForTests("live-admission-renewal-ip")).toBe(1);
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Upstash Redis returned an unexpected rate limit payload." }),
+      expect.objectContaining({ status: "memory_fallback", operation: "live-admission-renewal" }),
+      expect.anything(),
+    );
+  });
+
+  describe.each([
+    ["the memory provider", () => vi.stubEnv("RATE_LIMIT_PROVIDER", "memory")],
+    ["the memory fallback while Upstash fails", () => {
+      configureUpstash();
+      vi.stubGlobal("fetch", failingFetch());
+    }],
+  ])("with %s", (_label, configure) => {
+    // A refuses once a second; B allows 2 a minute. If B were counted while A
+    // refused, round 4 would already be refused by B.
+    const checks: RateLimitCheck[] = [
+      { key: "checkout", limit: 1, windowMs: 1_000 },
+      { key: "checkout-admission", limit: 2, windowMs: 60_000 },
+    ];
+    const expected = [null, [429, "1"], [429, "1"], null, [429, "1"], [429, "58"]];
+
+    async function rounds(check: (req: Request, batch: readonly RateLimitCheck[]) => Promise<Response | null>) {
+      const outcomes: unknown[] = [];
+      for (const advanceMs of [0, 0, 0, 1_000, 0, 1_000]) {
+        vi.advanceTimersByTime(advanceMs);
+        outcomes.push(outcome(await check(request(), checks)));
+      }
+      return outcomes;
+    }
+
+    it("answers and counts exactly like one checkRateLimit per check in order, never counting a check after a refusal", async () => {
+      useFakeClock();
+      configure();
+      const batched = await rounds(checkRateLimits);
+      resetInMemoryRateLimitForTests();
+      vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"));
+      const oneByOne = await rounds(sequential);
+
+      expect(batched).toEqual(expected);
+      expect(oneByOne).toEqual(expected);
+    });
+  });
+
+  it("reports the fallback for every check it counts, like one call per check (A8-02 alert throttle)", async () => {
+    useFakeClock();
+    configureUpstash();
+    vi.stubGlobal("fetch", timingOutFetch());
+
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: true, since: new Date("2026-12-08T00:00:00.000Z").toISOString() });
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Error),
+      { source: "rate_limit", provider: "upstash_redis", status: "memory_fallback", operation: "live-admission-renewal", suppressedEvents: 0 },
+      { fingerprint: ["rate-limit-provider-unavailable"], level: "error" },
+    );
+
+    vi.advanceTimersByTime(RATE_LIMIT_ALERT_INTERVAL_MS);
+    await checkRateLimit(request(), "checkout", 5, 60_000);
+    expect(mocks.captureOperationalError).toHaveBeenLastCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ status: "memory_fallback", operation: "checkout", suppressedEvents: 2 }),
+      expect.anything(),
+    );
+  });
+
+  it("keeps a fail-closed scope 503 inside a batch while Upstash is unavailable, and counts nothing after it", async () => {
+    useFakeClock();
+    configureUpstash();
+    vi.stubGlobal("fetch", failingFetch());
+
+    const afterFallback = await checkRateLimits(request(), [
+      { key: "checkout", limit: 5, windowMs: 60_000 },
+      { key: "password-reset-request:user-synthetic", limit: 5, windowMs: 60_000 },
+      { key: "checkout-admission", limit: 5, windowMs: 60_000 },
+    ]);
+    expect(afterFallback?.status).toBe(503);
+    expect(afterFallback?.headers.get("Retry-After")).toBe("30");
+    expect(inMemoryRateLimitBucketCountForTests("checkout")).toBe(1);
+    expect(inMemoryRateLimitBucketCountForTests("checkout-admission")).toBe(0);
+    expect(mocks.captureOperationalError.mock.calls.map(([, context]) => (context as { status: string; operation: string })))
+      .toEqual([
+        expect.objectContaining({ status: "memory_fallback", operation: "checkout" }),
+        expect.objectContaining({ status: "fail_closed", operation: "password-reset-request" }),
+      ]);
+
+    const first = await checkRateLimits(request("198.51.100.20"), [
+      { key: "password-reset-request:user-synthetic", limit: 5, windowMs: 60_000 },
+      { key: "checkout", limit: 5, windowMs: 60_000 },
+    ]);
+    expect(first?.status).toBe(503);
+    expect(inMemoryRateLimitBucketCountForTests("checkout")).toBe(1);
+  });
+
+  it("answers 503 without calling Upstash when its credentials are missing, alerting once for the first scope", async () => {
+    configureUpstash();
+    vi.stubEnv(upstashRestUrlEnvKey, "");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const unavailable = await checkRateLimits(request(), renewalChecks);
+
+    expect(unavailable?.status).toBe(503);
+    expect(unavailable?.headers.get("Retry-After")).toBe("30");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(inMemoryRateLimitBucketCountForTests()).toBe(0);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Error),
+      expect.objectContaining({ status: "misconfigured", operation: "live-admission-renewal" }),
+      expect.anything(),
+    );
+  });
+
+  it("counts one failed batch as one failed Upstash call towards the cooldown", async () => {
+    configureUpstash();
+    const fetchMock = failingFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (let attempt = 1; attempt < UPSTASH_FAILURES_BEFORE_COOLDOWN; attempt += 1) {
+      expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN - 1);
+    await checkRateLimits(request(), renewalChecks);
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN);
+    // Cooling down: the next batch uses the fallback without calling Upstash.
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(UPSTASH_FAILURES_BEFORE_COOLDOWN);
+  });
+
+  it("lets one batch probe Upstash when the cooldown ends, and returns to Upstash when it answers", async () => {
+    useFakeClock();
+    configureUpstash();
+    await enterCooldown();
+    vi.advanceTimersByTime(UPSTASH_FAILURE_COOLDOWN_MS);
+    let answerProbe: (response: Response) => void = () => undefined;
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { answerProbe = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const probe = checkRateLimits(request(), renewalChecks);
+    expect(await checkRateLimits(request("198.51.100.30"), renewalChecks)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    answerProbe(upstashResults([1, 60_000], [1, 60_000], [1, 60_000]));
+    expect(await probe).toBeNull();
+    expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: false, since: null });
+  });
+
+  it("does nothing for an empty batch or under Cloudflare WAF", async () => {
+    configureUpstash();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await checkRateLimits(request(), [])).toBeNull();
+
+    vi.stubEnv("RATE_LIMIT_PROVIDER", "cloudflare_waf");
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+/**
  * MINOR-3: every scope a caller passes to checkRateLimit must be classified
  * as fail-closed or fallback, so a new scope cannot ship without that
  * decision. The scan is static: it reads the key argument (the second one) of
@@ -597,7 +865,7 @@ describe("rate limit scope classification", () => {
     return readdirSync(SRC, { recursive: true, encoding: "utf8" })
       .filter((file) => /\.(ts|tsx)$/.test(file) && !/\.test\.tsx?$/.test(file))
       .map((file) => ({ file: file.split(path.sep).join("/"), source: readFileSync(path.join(SRC, file), "utf8") }))
-      .filter(({ file, source }) => file !== "lib/rate-limit.ts" && source.includes("checkRateLimit("));
+      .filter(({ file, source }) => file !== "lib/rate-limit.ts" && /\bcheckRateLimits?\(/.test(source));
   }
 
   function skipQuoted(source: string, start: number) {
@@ -655,12 +923,34 @@ describe("rate limit scope classification", () => {
     return scopes;
   }
 
+  /**
+   * The `key:` expressions of a checkRateLimits batch (its second argument,
+   * an array of { key, limit, windowMs, options } literals).
+   */
+  function batchKeyExpressions(checksExpression: string) {
+    const keys: string[] = [];
+    const inner = checksExpression.trim();
+    if (!inner.startsWith("[")) return [checksExpression];
+    for (const match of inner.matchAll(/(?:^|[{,]\s*)key:\s*/g)) {
+      const start = match.index + match[0].length;
+      const end = "\"'`".includes(inner[start] ?? "") ? skipQuoted(inner, start) + 1 : inner.slice(start).search(/[,}]/) + start;
+      keys.push(inner.slice(start, end).trim());
+    }
+    return keys.length > 0 ? keys : [checksExpression];
+  }
+
   function usedScopes() {
     const found = new Map<string, string[]>();
     const unresolved: string[] = [];
     for (const { file, source } of sourceFiles()) {
-      for (const match of source.matchAll(/\bcheckRateLimit\(/g)) {
-        const keyExpression = callArguments(source, match.index + match[0].length - 1)[1] ?? "";
+      const keyExpressions = [
+        ...[...source.matchAll(/\bcheckRateLimit\(/g)].map((match) => callArguments(source, match.index + match[0].length - 1)[1] ?? ""),
+        // A14-02: every check of a batch is one checkRateLimit call.
+        ...[...source.matchAll(/\bcheckRateLimits\(/g)].flatMap((match) => (
+          batchKeyExpressions(callArguments(source, match.index + match[0].length - 1)[1] ?? "")
+        )),
+      ];
+      for (const keyExpression of keyExpressions) {
         const scopes = scopesOf(keyExpression);
         if (scopes.length === 0) unresolved.push(`${file}: ${keyExpression}`);
         for (const scope of scopes) found.set(scope, [...(found.get(scope) ?? []), file]);
@@ -677,6 +967,10 @@ describe("rate limit scope classification", () => {
     expect(found.has("login-source-email")).toBe(true);
     expect(found.has("checkout-discount-code")).toBe(true);
     expect(found.has("live-chat-write")).toBe(true);
+    // A14-02: the keys of a checkRateLimits batch are found too.
+    expect(found.get("live-admission-renewal")).toEqual(["app/api/live-admission/route.ts"]);
+    expect(found.get("live-admission-renewal-live")).toEqual(["app/api/live-admission/route.ts"]);
+    expect(found.get("live-admission-renewal-ip")).toEqual(["app/api/live-admission/route.ts"]);
   });
 
   it("classifies every scope a caller uses as fail-closed or fallback, never both", () => {
