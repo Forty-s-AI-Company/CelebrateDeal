@@ -4,6 +4,7 @@ import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
 import { hasActiveLiveViewerSession, liveViewerTokenFromRequest } from "@/lib/live-quota-admission";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { retryableBusyResponse } from "@/lib/retryable-busy-response";
 import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
 import {
@@ -31,10 +32,7 @@ function quotaExhaustedResponse() {
 
 /** Retryable: the browser keeps the same eventId and retries with backoff. */
 function busyResponse() {
-  return NextResponse.json(
-    { error: "Usage temporarily unavailable" },
-    { status: 503, headers: { "Cache-Control": "private, no-store", "Retry-After": "1" } },
-  );
+  return retryableBusyResponse(503, { error: "Usage temporarily unavailable" }, 1, { "Cache-Control": "private, no-store" });
 }
 
 function errorResponse(error: StreamUsageValidationError) {
