@@ -89,6 +89,14 @@ describe("DashboardOnboardingCard", () => {
     expect(renderToStaticMarkup(await DashboardOnboardingCard({ ...props, when: "complete" }))).toBe("");
   });
 
+  it("collapses the list on mobile with CSS only (unchecked toggle, list hidden below md) and keeps it open on desktop", async () => {
+    const html = renderToStaticMarkup(await DashboardOnboardingCard({ ...props, when: "incomplete" }));
+    expect(html).toMatch(/<input id="dashboard-onboarding-toggle" type="checkbox" class="[^"]*md:hidden"/);
+    expect(html).not.toMatch(/ checked[ =>/]/);
+    expect(html).toMatch(/class="[^"]*\bhidden\b[^"]*group-has-\[:checked\]\/onb:block md:mt-0 md:block"/);
+    expect(html).toContain('for="dashboard-onboarding-toggle"');
+  });
+
   it("moves to the end-of-page slot once complete, never both", async () => {
     mocks.load.mockResolvedValue(complete);
     const html = renderToStaticMarkup(await DashboardOnboardingCard({ ...props, when: "complete" }));
