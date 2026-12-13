@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A12-05 on the disposable PostgreSQL database: admission renewals run Read
 // Committed and only extend their own unexpired row, while first entries keep
-// the Serializable viewer cap. Vendors, Lives and viewer sessions are real;
+// the viewer cap (A14-08: Read Committed under each Live's seat advisory lock,
+// no longer Serializable). Vendors, Lives and viewer sessions are real;
 // the route runs end to end. Synthetic: monitoring (recorded, never sent),
 // and rate limiting lets everything through except where a test switches on
 // the real in-memory limiter. No provider, e-mail or LINE call.
@@ -24,7 +26,13 @@ vi.mock("@/lib/monitoring", async (original) => ({
 
 import { POST } from "@/app/api/live-admission/route";
 import { getDb } from "@/lib/db";
-import { admitLiveViewer, hashLiveViewerToken, liveViewerSessionCookieName } from "@/lib/live-quota-admission";
+import {
+  admitLiveViewer,
+  hashLiveViewerToken,
+  LIVE_ADMISSION_SEAT_TIMEOUT_MS,
+  liveAdmissionSeatLockKey,
+  liveViewerSessionCookieName,
+} from "@/lib/live-quota-admission";
 import { captureOperationalError } from "@/lib/monitoring";
 import { resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
 import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
@@ -132,6 +140,11 @@ async function warmConnectionPool(connections: number) {
 const reportedErrorCodes = () => vi.mocked(captureOperationalError).mock.calls
   .map(([error]) => String((error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name));
 
+/** Codes of the errors the route answered as an unexpected, retryable 500 (not a busy pool). */
+const reportedFailures = () => vi.mocked(captureOperationalError).mock.calls
+  .filter(([, context]) => (context as { status?: unknown } | undefined)?.status !== "busy")
+  .map(([error]) => String((error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name));
+
 const tokenOf = (live: Live, cookies: string[]) => cookies
   .find((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`))!
   .split("=")[1]!;
@@ -158,7 +171,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
       Promise.all(Array.from({ length: 6 }, () => admit(live))),
     ]);
 
-    // Renewals never conflict with the Serializable first entries: all of them keep playing.
+    // Renewals never conflict with the first entries (nor wait for their seat lock): all of them keep playing.
     expect(renewals.map((renewal) => renewal.status)).toEqual(Array.from({ length: 8 }, () => 200));
     expect(renewals.every((renewal) => tokenOf(live, renewal.cookies) === token)).toBe(true);
     // At most the two free seats go to new viewers; the rest are refused or told to retry.
@@ -309,5 +322,142 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     // Another viewer of the same network keeps renewing; the seats are unchanged.
     expect((await admit(live, other.cookies)).status).toBe(200);
     expect(await activeSessions(live)).toBe(2);
+  });
+});
+
+/** Holds `live`'s seat lock in a transaction of its own, as a slow first entry would, until released. */
+async function holdSeatLock(live: Live) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let acquired!: () => void;
+  const ready = new Promise<void>((resolve) => { acquired = resolve; });
+  const holder = db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${liveAdmissionSeatLockKey(live.vendorId, live.liveId)}, 0))`;
+    acquired();
+    await released;
+  }, { timeout: 30_000 });
+  await ready;
+  return async () => {
+    release();
+    await holder;
+  };
+}
+
+describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () => {
+  it("admits exactly N of 3N simultaneous first entries on each of two Lives, refusing the rest as full", async () => {
+    const seats = 10;
+    const lives = await Promise.all([playingLive(seats), playingLive(seats)]);
+    await warmConnectionPool(16);
+
+    const bursts = await Promise.all(lives.map((live) => Promise.all(Array.from({ length: 3 * seats }, () => admit(live)))));
+
+    for (const [index, live] of lives.entries()) {
+      const burst = bursts[index]!;
+      // Never more than N, and no conflict ever surfaces as a 500 (it would be reported below).
+      expect(burst.filter((entry) => entry.status === 200).length).toBeLessThanOrEqual(seats);
+      for (const entry of burst.filter((candidate) => candidate.status !== 200)) {
+        expect([[429, false], [503, true]]).toContainEqual([entry.status, entry.retryable]);
+      }
+      // A retryable answer (a busy pool on a slow machine) is retried like the viewer page does:
+      // exactly N seats end up taken, none lost, none oversold.
+      let admitted = burst.filter((entry) => entry.status === 200).length;
+      const retryable = burst.filter((entry) => entry.status === 503).length;
+      for (let retry = 0; retry < retryable; retry += 1) {
+        const retried = await admit(live);
+        expect([200, 429]).toContain(retried.status);
+        if (retried.status === 200) admitted += 1;
+      }
+      expect(admitted).toBe(seats);
+      expect(await activeSessions(live)).toBe(seats);
+      expect(await db.liveViewerSession.count({ where: live })).toBe(seats);
+    }
+    // No unexpected error (a 500): only, at most, a busy pool (A13-09), reported as such.
+    // Waiting first entries hold a connection, so a burst larger than the pool can see one.
+    expect(reportedFailures()).toEqual([]);
+    expect(reportedErrorCodes().every((code) => code === "P2028" || code === "P2024")).toBe(true);
+  });
+
+  it("answers a first entry that waits past the lock timeout with a retryable 503, while another Live admits at once", async () => {
+    const [busyLive, otherLive] = await Promise.all([playingLive(5), playingLive(5)]);
+    await warmConnectionPool(4);
+    const releaseLock = await holdSeatLock(busyLive);
+    let busy: Awaited<ReturnType<typeof admit>>;
+    let other: Awaited<ReturnType<typeof admit>> & { elapsedMs: number };
+    let busyElapsedMs: number;
+    try {
+      const started = performance.now();
+      [busy, other] = await Promise.all([
+        admit(busyLive).then((result) => {
+          busyElapsedMs = performance.now() - started;
+          return result;
+        }),
+        admit(otherLive).then((result) => ({ ...result, elapsedMs: performance.now() - started })),
+      ]);
+      // The library answers the same wait as admission_busy.
+      await expect(admitLiveViewer(db, busyLive)).rejects.toMatchObject({ code: "admission_busy" });
+    } finally {
+      await releaseLock();
+    }
+
+    // Another Live (another vendor) never waits on this Live's lock.
+    expect(other.status).toBe(200);
+    expect(other.elapsedMs).toBeLessThan(1_500);
+    // The waiting one gave up after the 2 s lock_timeout, within the transaction timeout, kept its cookies and wrote nothing.
+    expect(busy!).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
+    expect(busyElapsedMs!).toBeGreaterThanOrEqual(1_900);
+    expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_TIMEOUT_MS);
+    expect(reportedErrorCodes()).toEqual([]);
+    expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
+    // Once the lock is free the same Live admits again.
+    expect((await admit(busyLive)).status).toBe(200);
+  });
+
+  it("holds only its Live's advisory lock, Read Committed, and never a predicate (SIRead) lock (design risk 4)", async () => {
+    const live = await playingLive(200);
+    // Viewers already watching, so every count reads many rows of this Live.
+    await db.liveViewerSession.createMany({
+      data: Array.from({ length: 120 }, () => ({
+        ...live, tokenHash: hashLiveViewerToken(randomUUID()), lastSeenAt: new Date(), expiresAt: fromNow(60_000),
+      })),
+    });
+    await warmConnectionPool(16);
+    const original = db.$transaction.bind(db) as (callback: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: object) => Promise<unknown>;
+    const observed: Array<{ isolation: string; locks: Array<{ locktype: string; mode: string }> }> = [];
+    const spy = vi.spyOn(db, "$transaction").mockImplementation(((callback: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: object) => original(async (tx) => {
+      const result = await callback(tx);
+      // Right before COMMIT, from inside the admission transaction itself.
+      const [setting] = await tx.$queryRaw<Array<{ isolation: string }>>`SELECT current_setting('transaction_isolation') AS isolation`;
+      const locks = await tx.$queryRaw<Array<{ locktype: string; mode: string }>>`SELECT locktype, mode FROM pg_locks WHERE pid = pg_backend_pid()`;
+      observed.push({ isolation: setting!.isolation, locks });
+      return result;
+    }, options)) as never);
+    let polling = true;
+    let siReadLocksSeen = 0;
+    const poller = (async () => {
+      while (polling) {
+        const [row] = await db.$queryRaw<Array<{ count: bigint }>>`SELECT count(*) AS count FROM pg_locks WHERE mode = 'SIReadLock'`;
+        siReadLocksSeen += Number(row!.count);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    })();
+    try {
+      // Fewer than the pool (the poller holds one connection), so no entry waits for a connection.
+      const results = await Promise.all(Array.from({ length: 6 }, () => admitLiveViewer(db, live)));
+      expect(results.every((result) => !result.reused)).toBe(true);
+    } finally {
+      polling = false;
+      await poller;
+      spy.mockRestore();
+    }
+
+    for (const transaction of observed) {
+      expect(transaction.locks.filter((lock) => lock.mode === "SIReadLock")).toEqual([]);
+      expect(transaction.isolation).toBe("read committed");
+      expect(transaction.locks).toContainEqual({ locktype: "advisory", mode: "ExclusiveLock" });
+    }
+    expect(siReadLocksSeen).toBe(0);
+    // One seat transaction per entry: none was aborted and re-run.
+    expect(observed).toHaveLength(6);
+    expect(await activeSessions(live)).toBe(126);
   });
 });
