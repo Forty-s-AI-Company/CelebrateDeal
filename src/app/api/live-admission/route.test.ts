@@ -447,7 +447,7 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     }));
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
-    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted" });
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
     expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
     expect(verifyLiveViewerPass(setCookieValue(response, liveViewerPassCookieName("live-1")), {
       vendorId: "vendor-1", liveId: "live-1", admissionToken: token,
@@ -468,7 +468,7 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     expect(rateLimit.checkRateLimit.mock.calls.map((call) => call.slice(1))).toEqual([["live-admission", 120, 60_000]]);
     // No renewal of the pass's session ("session-7"): only the first entry's own-row extension (A14-08).
     expect(tx.liveViewerSession.updateMany.mock.calls.map(([args]) => (args as { where: { id: string } }).where.id)).toEqual(["session-1"]);
-    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 5_000 });
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
   });
 
   it("falls back to a counted first entry when the renewing session is gone, under the viewer cap", async () => {

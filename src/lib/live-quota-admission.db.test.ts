@@ -29,11 +29,14 @@ import { getDb } from "@/lib/db";
 import {
   admitLiveViewer,
   hashLiveViewerToken,
+  LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS,
   LIVE_ADMISSION_SEAT_TIMEOUT_MS,
   liveAdmissionSeatLockKey,
+  liveAdmissionSeatQueueCountForTests,
   liveViewerSessionCookieName,
 } from "@/lib/live-quota-admission";
 import { captureOperationalError } from "@/lib/monitoring";
+import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
 import { resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
 import { createLiveViewerPass, liveViewerPassCookieName } from "@/lib/live-viewer-pass";
 
@@ -52,6 +55,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   limiter.real = false;
   vi.mocked(captureOperationalError).mockClear();
+  resetOperationalErrorThrottleForTests();
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
 });
 
@@ -371,10 +375,10 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
       expect(await activeSessions(live)).toBe(seats);
       expect(await db.liveViewerSession.count({ where: live })).toBe(seats);
     }
-    // No unexpected error (a 500): only, at most, a busy pool (A13-09), reported as such.
-    // Waiting first entries hold a connection, so a burst larger than the pool can see one.
+    // No unexpected error (a 500): on a slow machine at most a busy pool (A13-09) or a busy
+    // seat (lock or in-memory queue wait), each reported as busy and answered with a retryable 503.
     expect(reportedFailures()).toEqual([]);
-    expect(reportedErrorCodes().every((code) => code === "P2028" || code === "P2024")).toBe(true);
+    expect(reportedErrorCodes().every((code) => ["P2028", "P2024", "LOCK_TIMEOUT", "QUEUE_TIMEOUT", "QUEUE_FULL"].includes(code))).toBe(true);
   });
 
   it("answers a first entry that waits past the lock timeout with a retryable 503, while another Live admits at once", async () => {
@@ -399,16 +403,88 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
       await releaseLock();
     }
 
-    // Another Live (another vendor) never waits on this Live's lock.
-    expect(other.status).toBe(200);
-    expect(other.elapsedMs).toBeLessThan(1_500);
-    // The waiting one gave up after the 2 s lock_timeout, within the transaction timeout, kept its cookies and wrote nothing.
+    // The waiting one gave up after the lock_timeout, kept its cookies and wrote nothing.
     expect(busy!).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
-    expect(busyElapsedMs!).toBeGreaterThanOrEqual(1_900);
-    expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_TIMEOUT_MS);
-    expect(reportedErrorCodes()).toEqual([]);
+    expect(busyElapsedMs!).toBeGreaterThanOrEqual(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.9);
+    expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
+    // Another Live (another vendor) never waits on this Live's lock (review NIT-4: relative, not absolute).
+    expect(other.status).toBe(200);
+    expect(other.elapsedMs).toBeLessThan(busyElapsedMs! * 0.75);
+    // Review MINOR-2: reported as a busy seat lock (throttled: once for both), not as an unexpected error.
+    expect(reportedFailures()).toEqual([]);
+    expect(reportedErrorCodes()).toEqual(["LOCK_TIMEOUT"]);
     expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
     // Once the lock is free the same Live admits again.
+    expect((await admit(busyLive)).status).toBe(200);
+  });
+
+  it("lets a viewer already holding its seat re-enter and renew at once while the Live's seat lock is held (review MINOR-3)", async () => {
+    const live = await playingLive(5);
+    const viewer = await admit(live);
+    expect(viewer.status).toBe(200);
+    const token = tokenOf(live, viewer.cookies);
+    const before = await sessionOf(token);
+    const admissionCookieOnly = viewer.cookies.filter((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`));
+    await warmConnectionPool(4);
+    const releaseLock = await holdSeatLock(live);
+    let reentry: Awaited<ReturnType<typeof admit>> & { elapsedMs: number };
+    let renewal: Awaited<ReturnType<typeof admit>> & { elapsedMs: number };
+    try {
+      const started = performance.now();
+      // A reload without the pass (first entry), and a renewal with it.
+      reentry = await admit(live, admissionCookieOnly).then((result) => ({ ...result, elapsedMs: performance.now() - started }));
+      const renewedAt = performance.now();
+      renewal = await admit(live, viewer.cookies).then((result) => ({ ...result, elapsedMs: performance.now() - renewedAt }));
+    } finally {
+      await releaseLock();
+    }
+
+    expect(reentry!.status).toBe(200);
+    expect(renewal!.status).toBe(200);
+    expect(tokenOf(live, reentry!.cookies)).toBe(token);
+    expect(tokenOf(live, renewal!.cookies)).toBe(token);
+    // Neither waited for the held lock (it would have taken the whole lock_timeout and answered 503).
+    expect(reentry!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
+    expect(renewal!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
+    expect((await sessionOf(token)).expiresAt.getTime()).toBeGreaterThan(before.expiresAt.getTime());
+    expect(reportedErrorCodes()).toEqual([]);
+    expect(await activeSessions(live)).toBe(1);
+  });
+
+  it("keeps at most one first entry per Live waiting in the database, the rest in memory (review MAJOR-1)", async () => {
+    const [busyLive, otherLive] = await Promise.all([playingLive(10), playingLive(10)]);
+    await warmConnectionPool(8);
+    const releaseLock = await holdSeatLock(busyLive);
+    let polling = true;
+    let mostWaiting = 0;
+    const poller = (async () => {
+      while (polling) {
+        const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+        mostWaiting = Math.max(mostWaiting, Number(row!.waiting));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    })();
+    let burst: Array<Awaited<ReturnType<typeof admit>>>;
+    let other: Awaited<ReturnType<typeof admit>>;
+    try {
+      [burst, other] = await Promise.all([
+        Promise.all(Array.from({ length: 6 }, () => admit(busyLive))),
+        // Started meanwhile: the queued entries of the busy Live hold no connection it would need.
+        new Promise((resolve) => setTimeout(resolve, 300)).then(() => admit(otherLive)),
+      ]);
+    } finally {
+      polling = false;
+      await poller;
+      await releaseLock();
+    }
+
+    expect(mostWaiting).toBe(1);
+    expect(other!.status).toBe(200);
+    for (const entry of burst!) expect(entry).toMatchObject({ status: 503, retryable: true, clearedPass: false });
+    expect(reportedFailures()).toEqual([]);
+    expect(new Set(reportedErrorCodes())).toEqual(new Set(["LOCK_TIMEOUT", "QUEUE_TIMEOUT"]));
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+    expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
     expect((await admit(busyLive)).status).toBe(200);
   });
 

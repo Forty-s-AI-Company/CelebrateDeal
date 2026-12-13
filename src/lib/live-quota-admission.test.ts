@@ -1,14 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { resolveEvergreenViewerSession } from "@/lib/evergreen-viewer-session";
+import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
+
+const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
+vi.mock("@/lib/monitoring", async (original) => ({
+  ...await original<typeof import("@/lib/monitoring")>(),
+  captureOperationalError: monitoring.captureOperationalError,
+}));
+
 import {
   admitLiveViewer,
   hasActiveLiveViewerSession,
   hashLiveViewerToken,
   liveAdmissionRetryDelayMs,
   liveAdmissionSeatLockKey,
+  liveAdmissionSeatQueueCountForTests,
   LIVE_ADMISSION_MAX_ATTEMPTS,
   LIVE_ADMISSION_SEAT_LOCK_TIMEOUT,
+  LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS,
+  LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS,
+  LIVE_ADMISSION_SEAT_TIMEOUT_MS,
   LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS,
   LIVE_VIEWER_SESSION_TTL_MS,
   liveViewerSessionCookieName,
@@ -57,6 +69,9 @@ const db = {
 
 const now = new Date("2026-08-07T06:00:00.000Z");
 
+/** The raw-query error PostgreSQL's lock_timeout (55P03) surfaces as. */
+const lockTimeout = () => new Prisma.PrismaClientKnownRequestError("canceling statement due to lock timeout", { code: "P2010", clientVersion: "test", meta: { code: "55P03" } });
+
 describe("live admission retry backoff", () => {
   it("bounds Serializable retry delays", () => {
     expect(liveAdmissionRetryDelayMs(1, 0)).toBe(20);
@@ -87,6 +102,7 @@ const runtimeReadyContent = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetOperationalErrorThrottleForTests();
   reconcileLive.findFirst.mockResolvedValue({
     id: "live-1",
     vendorId: "vendor-1",
@@ -485,14 +501,17 @@ describe("live quota admission", () => {
     });
 
     const transaction = db.$transaction as ReturnType<typeof vi.fn>;
-    expect(transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 5_000 });
-    expect(transaction.mock.calls[1]?.[1]).toEqual({ isolationLevel: "ReadCommitted" });
+    // Review NIT-1: both with an explicit timeout below the seat safety margin.
+    expect(transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
+    expect(transaction.mock.calls[1]?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
+    expect(LIVE_ADMISSION_SEAT_TIMEOUT_MS).toBeLessThan(LIVE_VIEWER_SEAT_SAFETY_MARGIN_MS);
     // lock_timeout first, in its own statement; then the lock keyed by this vendor and Live.
     const statements = tx.$executeRaw.mock.calls.map(([strings, ...values]) => ({ sql: (strings as string[]).join("?"), values }));
     expect(statements).toEqual([
-      { sql: "SELECT pg_catalog.set_config('lock_timeout', ?, true)", values: [LIVE_ADMISSION_SEAT_LOCK_TIMEOUT] },
+      { sql: "SELECT pg_catalog.set_config('lock_timeout', ?, true)", values: ["2000ms"] },
       { sql: "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", values: [liveAdmissionSeatLockKey("vendor-1", "live-1")] },
     ]);
+    expect(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT).toBe("2000ms");
     expect(liveAdmissionSeatLockKey("vendor-1", "live-1")).toBe("live-admission-seat:vendor-1:live-1");
     // The count runs only after the lock was granted.
     expect(tx.$executeRaw.mock.invocationCallOrder[1]!).toBeLessThan(tx.liveViewerSession.count.mock.invocationCallOrder[0]!);
@@ -513,17 +532,41 @@ describe("live quota admission", () => {
     expect(transaction).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["lock_timeout (55P03)", new Prisma.PrismaClientKnownRequestError("canceling statement due to lock timeout", { code: "P2010", clientVersion: "test", meta: { code: "55P03" } })],
-    ["a cancelled lock wait (57014)", new Prisma.PrismaClientKnownRequestError("canceling statement due to user request", { code: "P2010", clientVersion: "test", meta: { code: "57014" } })],
-  ])("maps a seat lock wait that gave up, %s, to admission_busy without retrying it (A14-08)", async (_label, error) => {
-    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(error);
+  it("maps the seat lock statement's lock_timeout (55P03) to admission_busy, reported throttled, without retrying it (A14-08)", async () => {
+    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(lockTimeout());
 
     await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now }))
       .rejects.toMatchObject({ code: "admission_busy" });
     expect(db.$transaction).toHaveBeenCalledTimes(1);
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+    // Review MINOR-2: a fixed reason and labels only, never an id.
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "LiveAdmissionSeatBusyError", code: "LOCK_TIMEOUT" }),
+      { source: "live_admission", operation: "seat_lock", status: "busy", reason: "LOCK_TIMEOUT" },
+    );
+
+    // The next one within the throttle window is answered the same but not reported again.
+    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(lockTimeout());
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now }))
+      .rejects.toMatchObject({ code: "admission_busy" });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a cancel (57014) of the lock wait, or a 55P03 of any other statement, an unexpected error (review MINOR-1)", async () => {
+    const cancelled = new Prisma.PrismaClientKnownRequestError("canceling statement due to user request", { code: "P2010", clientVersion: "test", meta: { code: "57014" } });
+    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(cancelled);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now })).rejects.toBe(cancelled);
+
+    const countTimedOut = lockTimeout();
+    tx.liveViewerSession.count.mockRejectedValueOnce(countTimedOut);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now })).rejects.toBe(countTimedOut);
+
+    const statementTimeout = new Prisma.PrismaClientKnownRequestError("canceling statement due to statement timeout", { code: "P2010", clientVersion: "test", meta: { code: "57014" } });
+    tx.vendorUsageLimit.findUnique.mockRejectedValueOnce(statementTimeout);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now })).rejects.toBe(statementTimeout);
+    expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
   });
 
   it("does not retry an unknown transaction error", async () => {
@@ -624,6 +667,118 @@ it("rejects refunded permission before creating viewer sessions even with unlimi
   tx.vendorUsageLimit.findUnique.mockResolvedValue({ entitlementStatus: "revoked", streamMinutesLimit: 0, creditsLimit: 0, creditsUsed: 0 });
   await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now })).rejects.toMatchObject({ code: "subscription_refunded" });
   expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+});
+
+describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJOR-1)", () => {
+  /** Lets every pending promise and mocked query settle (setImmediate is never faked here). */
+  const settle = async () => {
+    for (let round = 0; round < 5; round += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  /** The next seat lock statement waits until the returned function is called. */
+  function holdNextSeatLock() {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    tx.$executeRaw.mockImplementationOnce(async () => 1).mockImplementationOnce(async () => {
+      await held;
+      return 1;
+    });
+    return release;
+  }
+  const entry = () => admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("lets one first entry of a Live at a time open its seat transaction; the next waits in memory, then runs", async () => {
+    const release = holdNextSeatLock();
+    const first = entry();
+    await settle();
+    const second = entry();
+    await settle();
+
+    // The second read its entitlements but holds no transaction (no connection) while it waits.
+    expect(tx.live.findFirst).toHaveBeenCalledTimes(2);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(1);
+
+    release();
+    await expect(first).resolves.toMatchObject({ reused: false });
+    await expect(second).resolves.toMatchObject({ reused: false });
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+    // In order: the second's lock statement comes after the first's session was created.
+    expect(tx.liveViewerSession.create.mock.invocationCallOrder[0]!).toBeLessThan(tx.$executeRaw.mock.invocationCallOrder[3]!);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
+  it("never queues a viewer whose own row still holds its seat", async () => {
+    const release = holdNextSeatLock();
+    const first = entry();
+    await settle();
+    tx.liveViewerSession.findUnique.mockResolvedValueOnce({ id: "session-9", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 60_000) });
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token: "S".repeat(43), now }))
+      .resolves.toMatchObject({ reused: true, sessionId: "session-9" });
+
+    release();
+    await first;
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
+  it("answers admission_busy after waiting in memory for the queue limit, reported throttled, and frees the queue", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const release = holdNextSeatLock();
+    const first = entry();
+    await settle();
+    const second = entry();
+    const secondResult = second.catch((error: unknown) => error);
+    await settle();
+
+    await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS);
+    await expect(secondResult).resolves.toMatchObject({ code: "admission_busy" });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "QUEUE_TIMEOUT" }),
+      { source: "live_admission", operation: "seat_lock", status: "busy", reason: "QUEUE_TIMEOUT" },
+    );
+    // It never opened a seat transaction.
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+
+    release();
+    await expect(first).resolves.toMatchObject({ reused: false });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
+  it("refuses at once beyond the queue's size, and still serves everyone already waiting", async () => {
+    const release = holdNextSeatLock();
+    const first = entry();
+    await settle();
+    const waiting = Array.from({ length: LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS }, entry);
+    await settle();
+
+    await expect(entry()).rejects.toMatchObject({ code: "admission_busy" });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "QUEUE_FULL" }),
+      expect.objectContaining({ reason: "QUEUE_FULL" }),
+    );
+
+    release();
+    await first;
+    const served = await Promise.all(waiting);
+    expect(served).toHaveLength(LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS);
+    expect(tx.liveViewerSession.create).toHaveBeenCalledTimes(LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS + 1);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
+  it("frees the queue when the entry at the lock is refused or fails", async () => {
+    tx.liveViewerSession.count.mockResolvedValueOnce(2);
+    await expect(entry()).rejects.toMatchObject({ code: "viewer_limit_reached" });
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+
+    tx.liveViewerSession.create.mockRejectedValueOnce(new Error("synthetic insert failure"));
+    await expect(entry()).rejects.toThrow("synthetic insert failure");
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
 });
 
 describe("renewal with a verified pass (A12-05)", () => {
