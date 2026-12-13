@@ -170,7 +170,7 @@ afterAll(async () => {
 
 // Each case signs in and runs four real guarded entries against PostgreSQL;
 // allow for a busy runner rather than the 5s unit-test default.
-describe("A9-a finance step-up with real sessions (PostgreSQL)", { timeout: 30_000 }, () => {
+describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
   describe("platform admin, by age of the last MFA verification", () => {
     it.each([
       ["16 minutes ago", 16 * MINUTE],

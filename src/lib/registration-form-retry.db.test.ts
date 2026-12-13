@@ -196,7 +196,7 @@ it("reports a contended, not full tenant as unavailable without holding pool con
   }
   // Once the lock is free the tenant can store again.
   expect(await saveRegistrationRetryDraft(db, draftInput(scope))).not.toBeNull();
-}, 15_000);
+});
 
 it("rejects a full tenant store without queueing behind its lock or starving the pool", async () => {
   const scope = await tenantForm("full");
@@ -229,7 +229,7 @@ it("rejects a full tenant store without queueing behind its lock or starving the
     clearTimeout(timer); release(); await holder;
     await Promise.allSettled(pending); await limited.$disconnect();
   }
-}, 15_000);
+});
 
 it("reclaims expired capacity instead of rejecting a physically full expired store", async () => {
   const scope = await tenantForm("expired");

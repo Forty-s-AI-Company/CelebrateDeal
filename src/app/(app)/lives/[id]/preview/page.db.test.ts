@@ -108,7 +108,7 @@ afterAll(async () => {
   await getDb().$disconnect();
 });
 
-describe("live overview (PostgreSQL)", { timeout: 30_000 }, () => {
+describe("live overview (PostgreSQL)", () => {
   it("returns not found for another vendor's live and still renders it for its owner", async () => {
     const [vendorA, vendorB] = [await createVendor("a"), await createVendor("b")];
     const liveA = await createLive(vendorA.id);

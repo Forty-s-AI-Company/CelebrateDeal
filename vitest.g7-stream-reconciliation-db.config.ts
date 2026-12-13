@@ -19,6 +19,7 @@ export default defineConfig({
   envDir: false,
   resolve: { alias: { "@": path.resolve(__dirname, "src"), "server-only": path.resolve(__dirname, "node_modules/next/dist/compiled/server-only/empty.js") } },
   test: {
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     include: ["src/lib/stream-usage-reconciliation.db.test.ts"],
     fileParallelism: false,
     env: {

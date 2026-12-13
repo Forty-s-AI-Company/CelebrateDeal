@@ -147,7 +147,7 @@ describe("support login email change races (PostgreSQL)", () => {
     expect(approvers.map((approver) => approver.id)).toContain(row.approvedById);
     // One notice to the new mailbox for the one change.
     expect(sent.filter((mail) => mail.to === newEmail)).toHaveLength(1);
-  }, 30_000);
+  });
 
   it("two admins requesting a change for the same account at once store exactly one request", async () => {
     const admins = [await createAdmin(), await createAdmin()];
@@ -165,7 +165,7 @@ describe("support login email change races (PostgreSQL)", () => {
     expect(await getDb().supportLoginEmailChangeRequest.count({ where: { userId: user.id, approvedAt: null, cancelledAt: null } })).toBe(1);
     // Only the stored request notified the current mailbox.
     expect(sent.filter((mail) => mail.to === user.email)).toHaveLength(1);
-  }, 30_000);
+  });
 
   it("an approval racing the owner's own confirmation never moves the account to the support address", async () => {
     const requester = await createAdmin();
@@ -183,7 +183,7 @@ describe("support login email change races (PostgreSQL)", () => {
     expect((await getDb().user.findUniqueOrThrow({ where: { id: user.id } })).email).toBe(selfEmail);
     expect(await supportChanges(user.id)).toBe(0);
     expect((await getDb().supportLoginEmailChangeRequest.findUniqueOrThrow({ where: { id: requestId } })).approvedAt).toBeNull();
-  }, 30_000);
+  });
 
   it("an approval racing the owner's revert leaves the restored address and refuses", async () => {
     const requester = await createAdmin();
@@ -202,7 +202,7 @@ describe("support login email change races (PostgreSQL)", () => {
     expect(["account_changed", "change_locked"]).toContain(approval.status);
     expect((await getDb().user.findUniqueOrThrow({ where: { id: user.id } })).email).toBe(originalEmail);
     expect(await supportChanges(user.id)).toBe(0);
-  }, 30_000);
+  });
 
   it("an approval racing a password reset ends with the new address, an unusable password and no usable reset link", async () => {
     const requester = await createAdmin();
@@ -226,7 +226,7 @@ describe("support login email change races (PostgreSQL)", () => {
     expect(await getDb().passwordResetToken.count({ where: { userId: user.id, usedAt: null } })).toBe(0);
     expect(await getDb().userSession.count({ where: { userId: user.id, revokedAt: null } })).toBe(0);
     expect(await supportChanges(user.id)).toBe(1);
-  }, 30_000);
+  });
 
   it("two accounts approved to the same new address at once: one changes, the other is refused", async () => {
     const requester = await createAdmin();
@@ -243,5 +243,5 @@ describe("support login email change races (PostgreSQL)", () => {
     const loser = users.find((user) => user.id !== owners[0]!.id)!;
     expect((await getDb().user.findUniqueOrThrow({ where: { id: loser.id } })).email).toBe(loser.email);
     expect(await supportChanges(loser.id)).toBe(0);
-  }, 30_000);
+  });
 });

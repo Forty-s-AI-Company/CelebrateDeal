@@ -88,7 +88,7 @@ describe("live notification rule disposable PostgreSQL invariants", () => {
       liveId: fixture.live.id,
       rules: crossTenantRules,
     }))).rejects.toBeTruthy();
-  }, 15_000);
+  });
 
   it("preserves unchanged identities and supersedes queued or failed snapshots for changed and removed rules", async () => {
     const db = getDb();

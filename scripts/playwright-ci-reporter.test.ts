@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import SanitizedPlaywrightCiReporter, { sanitizedTestTitle, classifySanitizedAxeError, classifySyntheticCheckoutError, formatSanitizedAxeBlockingError, formatSanitizedPlaywrightAnnotation } from "./playwright-ci-reporter";
@@ -289,6 +291,29 @@ describe("SanitizedPlaywrightCiReporter", () => {
     expect(output).not.toContain("flaky title");
     expect(output).not.toContain("secret-token-must-not-appear");
     expect(output.indexOf("playwright failed tests")).toBeLessThan(output.indexOf("::notice::playwright status="));
+  });
+
+  it("appends the same failure list to the GitHub step summary file when one is given", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pw-summary-"));
+    const summaryFile = path.join(directory, "summary.md");
+    try {
+      const reporter = new SanitizedPlaywrightCiReporter(() => undefined, summaryFile);
+      const failed = testCase({ id: "titled", outcome: "unexpected", statuses: ["failed"] });
+      Object.assign(failed, { title: "買家可以完成結帳" });
+      reporter.onTestEnd(failed as never);
+      reporter.onEnd({ status: "failed" } as never);
+      const summary = fs.readFileSync(summaryFile, "utf8");
+      expect(summary).toContain("Playwright 失敗的測試（1）");
+      expect(summary).toContain("- `tests/e2e/smoke.spec.ts:42 買家可以完成結帳 [failed]`");
+
+      const passingFile = path.join(directory, "passing.md");
+      const passing = new SanitizedPlaywrightCiReporter(() => undefined, passingFile);
+      passing.onTestEnd(testCase({ id: "ok", outcome: "expected", statuses: ["passed"] }) as never);
+      passing.onEnd({ status: "passed" } as never);
+      expect(fs.existsSync(passingFile)).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("prints no failure list when every test passed", () => {
