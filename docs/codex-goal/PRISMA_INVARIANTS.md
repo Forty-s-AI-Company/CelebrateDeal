@@ -1454,6 +1454,25 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 已知的短暫超出（審查 MINOR-2）：直播進行中新增成員或頁面額度的那一刻，已經讀到舊設定的心跳走一般路徑（先寫帳本、後鎖計數列），讀到新設定的心跳走額度路徑（先鎖計數列、再加總帳本），後者看不到前者還沒 COMMIT 的帳本列。所以這兩種額度可能短暫超出，上限是「當下處理中的心跳數 × 60 秒」，只發生在設定切換那一刻，之後的心跳都會依新設定先鎖再檢查。商家方案的總額度（計數列的條件式 `UPDATE`）不受影響。
 - 測試：`src/lib/stream-usage-lock-order.db.test.ts`（記錄實際 SQL：一般心跳的計數列 `UPDATE` 之後只剩 `COMMIT`、帳本 `INSERT` 在它之前、`BEGIN` 之前只有 `SELECT`；重送不開交易也不碰計數列；月初播種只算一次本次秒數；額度不足時帳本與分配列回滾；只有本次秒數只算一次才放得進額度的第一個心跳會被放行）、`src/lib/stream-usage-counter.db.test.ts`（既有 20 併發、恰好用完額度、播種、同 eventId 併發）、`src/lib/stream-usage.test.ts`、`src/app/api/stream-usage/route.test.ts`。
 
+## 2026-12-14 訂單與報名名單匯出的分頁索引（A14-06）
+
+訂單匯出（`/orders/export`）與報名名單匯出（`/forms/[id]/submissions/export`）拿掉 10,000 筆上限，改成與學員匯出相同的分批串流（上限改為訂單 200,000、報名 500,000，見 `docs/domain-workflows.md`）。兩支 migration 各只有一句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`（寫法同 `20261209101100`：Prisma 把一個 migration 檔當一批送出，多句時 PostgreSQL 會包成一個交易，而 `CONCURRENTLY` 不能在交易內執行；所以檔案只放這一句，`lock_timeout` 由部署 session 決定）。都是純新增：不改欄位、constraint、資料或 RLS；不新增 model。
+
+- `20261214100000_commerce_order_vendor_created_at_id_idx`：`CommerceOrder ("vendorId","createdAt","id")`，schema `@@index([vendorId, createdAt, id])`。
+- `20261214100100_form_submission_form_created_at_id_idx`：`FormSubmission ("formId","createdAt","id")`，schema `@@index([formId, createdAt, id])`。
+- 用途：匯出每批是「原本綁商家的篩選條件 AND 游標條件」，`ORDER BY "createdAt" DESC, "id" DESC LIMIT 200／500`。原本 `CommerceOrder` 沒有以 `(vendorId, createdAt)` 開頭的索引，`FormSubmission` 的 `(formId, verificationStatus, createdAt)` 只在單一驗證狀態內有序，所以每一批都要把整個商家的訂單（或整份表單的報名）讀出再排序，總成本隨筆數平方成長。現在索引順序就是匯出順序，不必排序。游標條件（`createdAtDescAfter`）另加冗餘的 `createdAt <= 游標時間`：只有 `OR` 時 PostgreSQL 會從最新一列開始倒讀再逐列過濾，加了才會從游標位置開始讀（與 A8-05 稽核查詢同一個做法）。`/orders` 清單依 `createdAt desc` 的第一頁也可以用新訂單索引。
+- 鎖：兩張都是熱表（結帳、付款 webhook；報名、Email 驗證），以 `CONCURRENTLY` 建立，只持 `SHARE UPDATE EXCLUSIVE`（不擋讀寫），建立期間寫入照常；建立前會等待比它早開始的交易結束。staging 與 Production 的部署連線是 `lock_timeout=5s`、`statement_timeout=60s`，超過 5 秒拿不到鎖是 55P03、建立超過 60 秒是 57014。
+- 部署前（唯讀）：`SELECT relname, pg_size_pretty(pg_relation_size(oid)), reltuples::bigint FROM pg_class WHERE relname IN ('CommerceOrder','FormSubmission');`，以及 `SELECT pid, now() - xact_start AS age, state FROM pg_stat_activity WHERE xact_start < now() - interval '5 seconds';`（應為空）。選低流量時段部署，但**避開正式站備份時段 03:00–03:45（台灣時間）**：`production-backup.yml` 在 03:17 開始 `pg_dump`，整段傾印都持有快照，`CREATE INDEX CONCURRENTLY` 要等它結束，超過 5 秒就是 55P03，留下 INVALID 索引並需要 owner 手動 resolve（A14-06 審查 NIT-3）。
+- 部署後（唯讀）：`SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` 必須是空的。
+- 失敗處理：兩支依序執行，失敗會停在那一支。先 `DROP INDEX CONCURRENTLY IF EXISTS "<那一支的索引名>";`（名稱寫在各 migration 註解），再 `npx prisma migrate resolve --rolled-back <migration_name>`，然後重新部署；不要跳過 DROP（`IF NOT EXISTS` 會讓重跑「成功」但留下 INVALID 索引）。檔案含 `CONCURRENTLY`，staging 自助 `resolve-rolled-back` 會拒絕（`STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER`），要 owner 手動。`docs/production-database-runbook.md` §5.2 第 3 步清單已加入這兩條。
+- 舊程式相容：只新增非唯一索引，`prisma/rollback-compatibility.json` 的自動偵測不會標記，舊程式只是換一個查詢計畫，不需登記。
+- 驗證：loopback 拋棄式 PostgreSQL 16（自己的容器，port 55446）。
+  - 從空庫 forward-apply 全部 migration：兩個索引 `indisvalid = t`、`indisready = t`，`applied_steps_count = 1`。`scripts/prisma-drift-check.mjs` 99/99（allowlist 不變）；`scripts/migration-order-check.mjs`（base `origin/master`）通過。
+  - 合成資料（`CommerceOrder` 40 萬列／兩家各 20 萬；`FormSubmission` 100 萬列／兩份表單各 50 萬）`EXPLAIN ANALYZE`：沒有新索引時，訂單一批（LIMIT 200）是 Parallel Seq Scan＋top-N 排序，約 0.4–0.9 秒，20 萬筆要約 1,000 批；有新索引但沒有冗餘的 `createdAt <=` 時，越後面的批次倒讀越久（最後幾批約 120 ms、2,055 個 buffer）；兩者都有時每批是 Index Only Scan Backward、9 個 buffer、約 0.2 ms，沒有排序步驟。
+  - 經 route 實際串流（本機、不含網路延遲）：20 萬筆訂單約 50–65 秒、50 萬筆報名約 28 秒，都在 270 秒串流期限內。
+  - 測試：`src/lib/personal-data-export-query-plans.db.test.ts`（審查 MINOR-1：實際呼叫兩支 route，抓 Prisma 送出的第二批讀取 SQL 與參數，含報名匯出的 `form.vendorId` 子查詢，分別以 custom plan 與 generic plan `EXPLAIN EXECUTE`，都斷言用到新索引、`Index Cond` 含 `"createdAt" <=`、沒有 Sort；本機拿掉兩個新索引時兩項都失敗）、`src/app/(app)/orders/export/route.db.test.ts`、`src/app/(app)/forms/[id]/submissions/export/route.db.test.ts`（小批次跨 3 批、同一時間的多筆跨批次邊界、另一商家同時間資料不外洩、超過 10,000 筆照常匯出、上限的 413 與剛好上限）、`src/lib/personal-data-export.test.ts`。
+- 目前 schema 有 178 個 `model`、198 個 `prisma/migrations/*/migration.sql`（含本次兩條）；既有 SQL／checksum 不變。
+
 ## 2026-12-14 直播首次入場改成每場 advisory lock＋Read Committed（A14-08，無 migration）
 
 - 不新增 model 或 migration；改的是 `LiveViewerSession` 的寫入方式。目前仍是 178 個 `model`、196 個 migration。設計見 `docs/review-2026-12/a14-03-admission-design.md` 方案 B。

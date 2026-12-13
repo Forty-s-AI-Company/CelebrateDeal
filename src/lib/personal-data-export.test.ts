@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
@@ -8,9 +9,16 @@ vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOpera
 
 import { ACCOUNT_RATE_LIMITS } from "@/lib/account-rate-limit";
 import {
+  createdAtDescAfter,
   keysetBatches,
   logPersonalDataExportStreamFailure,
+  isRetryablePersonalDataExportReadError,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
+  PERSONAL_DATA_EXPORT_READ_ATTEMPTS,
+  PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS,
+  PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS,
+  PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
+  PersonalDataExportDeadlineError,
   PersonalDataExportLimitError,
   type KeysetCursor,
 } from "./personal-data-export";
@@ -56,7 +64,7 @@ describe("keysetBatches", () => {
     const sameInstant = new Date("2026-12-01T00:00:00.000Z");
     const data = rows(7, () => sameInstant);
     const { fetchPage, takes } = source(data);
-    const exported = await collect(keysetBatches(fetchPage, ids, { batchSize: 2 }));
+    const exported = await collect(keysetBatches(fetchPage, ids, { batchSize: 2, maxRows: 100 }));
     expect(exported).toHaveLength(7);
     expect(new Set(exported).size).toBe(7);
     expect(exported).toEqual(data.map((row) => row.id).sort().reverse());
@@ -66,7 +74,7 @@ describe("keysetBatches", () => {
   it("keeps the order across batches when timestamps tie at a batch boundary", async () => {
     const data = rows(6, (index) => new Date(Date.UTC(2026, 11, 1, 0, 0, index < 3 ? 1 : 0)));
     const { fetchPage } = source(data);
-    const exported = await collect(keysetBatches(fetchPage, ids, { batchSize: 2 }));
+    const exported = await collect(keysetBatches(fetchPage, ids, { batchSize: 2, maxRows: 100 }));
     expect(exported).toEqual(["row-00002", "row-00001", "row-00000", "row-00005", "row-00004", "row-00003"]);
   });
 
@@ -90,22 +98,149 @@ describe("keysetBatches", () => {
     expect(seen).toHaveLength(5);
   });
 
-  it("defaults to the fixed 10,000-row limit", async () => {
-    const takes: number[] = [];
+  it("stops at the 500,000-row registrant limit with one overflow probe (A14-06: no longer 10,000)", async () => {
+    let calls = 0;
+    let lastTake = 0;
     let served = 0;
-    // A source that keeps growing: every read returns a full page.
+    // A source that keeps growing: every read returns a full page. Rows are
+    // only counted, never kept, so the test stays light.
     const fetchPage = async (_after: KeysetCursor | null, take: number) => {
-      takes.push(take);
+      calls += 1;
+      lastTake = take;
       const page = Array.from({ length: take }, () => ({ id: `row-${served}`, createdAt: new Date(Date.UTC(2026, 0, 1) - served++ * 1000) }));
       return page;
     };
     let rowsOut = 0;
     await expect((async () => {
-      for await (const batch of keysetBatches(fetchPage, (page) => page)) rowsOut += batch.length;
+      for await (const batch of keysetBatches(fetchPage, (page) => [page.length], { maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS })) rowsOut += batch[0]!;
     })()).rejects.toBeInstanceOf(PersonalDataExportLimitError);
-    expect(PERSONAL_DATA_EXPORT_MAX_ROWS).toBe(10_000);
-    expect(rowsOut).toBe(10_000);
-    expect(takes.at(-1)).toBe(1);
+    expect(PERSONAL_DATA_EXPORT_MAX_ROWS).toBe(500_000);
+    expect(rowsOut).toBe(500_000);
+    // 1,000 full batches of 500, then the one-row overflow probe.
+    expect(calls).toBe(1_001);
+    expect(lastTake).toBe(1);
+  });
+});
+
+describe("createdAtDescAfter", () => {
+  it("adds the redundant createdAt bound so the index scan starts at the cursor (A14-06)", () => {
+    const cursor = { createdAt: new Date("2026-12-01T00:00:00.000Z"), id: "row-5" };
+    expect(createdAtDescAfter(cursor)).toEqual({
+      createdAt: { lte: cursor.createdAt },
+      OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: "row-5" } }],
+    });
+  });
+});
+
+describe("export limits (A14-06)", () => {
+  it("lifts the registrant and order exports far above the old 10,000 rows", () => {
+    expect(PERSONAL_DATA_EXPORT_MAX_ROWS).toBe(500_000);
+    expect(PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS).toBe(200_000);
+  });
+});
+
+describe("keysetBatches deadline (A14-06)", () => {
+  it("stops before the platform limit with a deadline error instead of a cut connection", () => {
+    expect(PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS).toBe(270_000);
+    expect(PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS).toBeLessThan(300_000);
+  });
+
+  it("fails the download once a read would start past the deadline, after the batches already sent", async () => {
+    const data = rows(6, (index) => new Date(Date.UTC(2026, 11, 1, 0, 0, index)));
+    const { fetchPage, takes } = source(data);
+    let clock = 0;
+    const iterator = keysetBatches(fetchPage, (page) => {
+      // Each batch "takes" 40 seconds to read and send.
+      clock += 40_000;
+      return ids(page);
+    }, { batchSize: 2, maxRows: 100, deadlineMs: 60_000, now: () => clock });
+    const seen: string[] = [];
+    await expect((async () => {
+      for await (const batch of iterator) seen.push(...batch);
+    })()).rejects.toBeInstanceOf(PersonalDataExportDeadlineError);
+    // 0 s and 40 s start a read; at 80 s the next read is refused.
+    expect(seen).toHaveLength(4);
+    expect(takes).toEqual([2, 2]);
+  });
+
+  it("finishes normally when every read starts within the deadline", async () => {
+    const data = rows(5, (index) => new Date(Date.UTC(2026, 11, 1, 0, 0, index)));
+    const { fetchPage } = source(data);
+    let clock = 0;
+    const exported = await collect(keysetBatches(fetchPage, (page) => {
+      clock += 10_000;
+      return ids(page);
+    }, { batchSize: 2, maxRows: 100, deadlineMs: 60_000, now: () => clock }));
+    expect(exported).toHaveLength(5);
+  });
+});
+
+function knownError(code: string, meta?: Record<string, unknown>) {
+  return new Prisma.PrismaClientKnownRequestError(`synthetic ${code}`, { code, clientVersion: "test", ...(meta ? { meta } : {}) });
+}
+
+describe("keysetBatches read retries (A14-06 review MINOR-3)", () => {
+  it("retries only pool-busy, serialization and deadlock errors", () => {
+    expect(PERSONAL_DATA_EXPORT_READ_ATTEMPTS).toBe(3);
+    expect(PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS).toEqual([200, 800]);
+    for (const code of ["P2028", "P2024", "P2034", "40001", "40P01"]) expect(isRetryablePersonalDataExportReadError(knownError(code)), code).toBe(true);
+    for (const error of [knownError("P2002"), knownError("P2025"), new Error("P2028 in a message only"), new TypeError("bad")]) {
+      expect(isRetryablePersonalDataExportReadError(error)).toBe(false);
+    }
+  });
+
+  it("reads a batch again after a short pause when the pool is busy, without skipping or repeating rows", async () => {
+    const data = rows(5, (index) => new Date(Date.UTC(2026, 11, 1, 0, 0, index)));
+    const { fetchPage } = source(data);
+    const failures = [knownError("P2028"), knownError("P2034")];
+    const calls: Array<KeysetCursor | null> = [];
+    const flaky = async (after: KeysetCursor | null, take: number) => {
+      calls.push(after);
+      // The second batch fails twice before it is read.
+      if (calls.length === 2 || calls.length === 3) throw failures.shift()!;
+      return fetchPage(after, take);
+    };
+    const pauses: number[] = [];
+    const exported = await collect(keysetBatches(flaky, ids, { batchSize: 2, maxRows: 100, sleep: async (ms) => { pauses.push(ms); } }));
+    expect(exported).toEqual(data.map((row) => row.id).reverse());
+    expect(pauses).toEqual([200, 800]);
+    // The retried reads use the same cursor as the failed one.
+    expect(calls[1]).toEqual(calls[2]);
+    expect(calls[2]).toEqual(calls[3]);
+  });
+
+  it("fails the download after the third failed read of the same batch", async () => {
+    const busy = vi.fn(async () => { throw knownError("P2024"); });
+    const pauses: number[] = [];
+    await expect(collect(keysetBatches(busy, ids, { maxRows: 100, sleep: async (ms) => { pauses.push(ms); } }))).rejects.toMatchObject({ code: "P2024" });
+    expect(busy).toHaveBeenCalledTimes(3);
+    expect(pauses).toEqual([200, 800]);
+  });
+
+  it("does not retry an error that is not transient", async () => {
+    const broken = vi.fn(async () => { throw knownError("P2025"); });
+    const sleep = vi.fn(async () => undefined);
+    await expect(collect(keysetBatches(broken, ids, { maxRows: 100, sleep }))).rejects.toMatchObject({ code: "P2025" });
+    expect(broken).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("does not retry past the deadline", async () => {
+    let clock = 0;
+    const busy = vi.fn(async () => { throw knownError("P2028"); });
+    // The pause (or a slow pool) carries the clock past the 60 s budget.
+    const sleep = async () => { clock += 61_000; };
+    await expect(collect(keysetBatches(busy, ids, { maxRows: 100, deadlineMs: 60_000, now: () => clock, sleep }))).rejects.toBeInstanceOf(PersonalDataExportDeadlineError);
+    // First read at 0 s, the retry after the first pause would start past 60 s.
+    expect(busy).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts the deadline from the request start the route passes", async () => {
+    const { fetchPage } = source(rows(3, (index) => new Date(Date.UTC(2026, 11, 1, 0, 0, index))));
+    const read = vi.fn(fetchPage);
+    // The checks, count and audit already took 61 s of a 60 s budget.
+    await expect(collect(keysetBatches(read, ids, { maxRows: 100, deadlineMs: 60_000, startedAt: 0, now: () => 61_000 }))).rejects.toBeInstanceOf(PersonalDataExportDeadlineError);
+    expect(read).not.toHaveBeenCalled();
   });
 });
 
@@ -113,9 +248,11 @@ describe("logPersonalDataExportStreamFailure", () => {
   it("records only fixed labels: no message, contents or ids", () => {
     logPersonalDataExportStreamFailure("orders")(new Error("timeout reading buyer@example.test for order-123"));
     logPersonalDataExportStreamFailure("registrations")(new PersonalDataExportLimitError());
+    logPersonalDataExportStreamFailure("orders")(new PersonalDataExportDeadlineError());
     expect(mocks.captureOperationalError.mock.calls.map(([, context]) => context)).toEqual([
       { source: "personal_data_export", operation: "orders", status: "stream_failed" },
       { source: "personal_data_export", operation: "registrations", status: "row_limit_exceeded" },
+      { source: "personal_data_export", operation: "orders", status: "deadline_exceeded" },
     ]);
   });
 });

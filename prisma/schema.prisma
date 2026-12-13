@@ -983,6 +983,8 @@ model FormSubmission {
   @@unique([liveId, id])
   @@unique([formId, id])
   @@index([formId, verificationStatus, createdAt])
+  // A14-06: the registrant CSV export pages one form newest first by (createdAt, id).
+  @@index([formId, createdAt, id])
   @@index([liveId, verificationStatus, createdAt])
   /// F-3 補漏：某場直播最近驗證的報名。
   @@index([liveId, verificationStatus, verifiedAt])
@@ -2623,6 +2625,8 @@ model CommerceOrder {
   @@unique([vendorId, checkoutIdempotencyKey])
   @@unique([vendorId, primaryPaymentTransactionId])
   @@index([vendorId, status, createdAt])
+  // A14-06: the order CSV export pages a vendor's orders newest first by (createdAt, id).
+  @@index([vendorId, createdAt, id])
   @@index([vendorId, projectId, status, createdAt])
   @@index([vendorId, isTestOrder, status, createdAt])
   @@index([vendorId, paidAt])

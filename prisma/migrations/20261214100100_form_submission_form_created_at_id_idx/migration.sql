@@ -1,0 +1,28 @@
+-- A14-06: the registrant CSV export (/forms/[id]/submissions/export) no
+-- longer stops at 10,000 rows. It reads one form's registrations newest first
+-- in keyset batches:
+--   WHERE "formId" = $1 AND "createdAt" <= <cursor> AND (<after cursor>)
+--   ORDER BY "createdAt" DESC, "id" DESC LIMIT 500
+-- The existing ("formId", "verificationStatus", "createdAt") index gives that
+-- order only within one verification status, so an unfiltered export read all
+-- of the form's registrations and sorted them for every batch. With this index
+-- each batch starts at the cursor and reads only its own rows in index order.
+--
+-- Forward-only and additive: one b-tree index, no column, constraint or data
+-- change.
+--
+-- Built CONCURRENTLY because FormSubmission is a hot table: registrations and
+-- e-mail verification keep writing while it builds
+-- (docs/production-database-runbook.md §5.3). CONCURRENTLY cannot run inside a
+-- transaction, and Prisma sends a migration file as one batch, which
+-- PostgreSQL runs as one implicit transaction when it holds more than one
+-- statement; so this file holds this single statement and nothing else (no DO
+-- block, no set_config), same as 20261119090000. lock_timeout therefore comes
+-- from the deploy session.
+-- IF NOT EXISTS makes a retry a no-op only once the index is valid: a failed or
+-- cancelled build leaves an INVALID index of this name, which must be dropped
+-- first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "FormSubmission_formId_createdAt_id_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "FormSubmission_formId_createdAt_id_idx"
+  ON "FormSubmission" ("formId", "createdAt", "id");

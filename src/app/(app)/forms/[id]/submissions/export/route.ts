@@ -9,6 +9,7 @@ import {
   keysetBatches,
   logPersonalDataExportStreamFailure,
   parseExportDateRange,
+  PERSONAL_DATA_EXPORT_BATCH_SIZE,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   tooManyRowsResponse,
   writePersonalDataExportAudit,
@@ -21,9 +22,14 @@ const OPAQUE_ID = /^[A-Za-z0-9_-]{1,160}$/u;
 
 /**
  * WO-D1: one registration form's registrants as CSV (unmasked contacts).
+ * A14-06: no 10,000-row cap any more; registrations are read in keyset
+ * batches on the `(formId, createdAt, id)` index and streamed, up to
+ * `PERSONAL_DATA_EXPORT_MAX_ROWS` per file.
  * Gate and limits: src/lib/personal-data-export.ts.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  // The stream deadline counts from here (checks, count and audit included).
+  const startedAt = Date.now();
   const { id } = await params;
   const listPath = `/forms/${encodeURIComponent(id)}/submissions`;
   const authorized = await authorizePersonalDataExport(request, listPath);
@@ -67,7 +73,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
 
   const rowCount = await db.formSubmission.count({ where, take: PERSONAL_DATA_EXPORT_MAX_ROWS + 1 });
   if (rowCount > PERSONAL_DATA_EXPORT_MAX_ROWS) {
-    return tooManyRowsResponse("請選擇較短的日期區間，或只匯出單一場直播、單一驗證狀態後分批下載。");
+    return tooManyRowsResponse("請選擇較短的日期區間，或只匯出單一場直播、單一驗證狀態後分批下載。", PERSONAL_DATA_EXPORT_MAX_ROWS);
   }
 
   await writePersonalDataExportAudit({
@@ -105,6 +111,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       // Never print another tenant's live title, even for a mis-linked row.
       row.live?.vendorId === vendorId ? row.live.title : "",
     ]),
+    { batchSize: PERSONAL_DATA_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS, startedAt },
   );
 
   return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations") });
