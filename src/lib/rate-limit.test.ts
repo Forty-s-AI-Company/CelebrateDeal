@@ -21,7 +21,7 @@ import {
   isFailClosedRateLimitScope,
   MEMORY_BUCKETS_PER_SCOPE,
   RATE_LIMIT_ALERT_INTERVAL_MS,
-  type RateLimitCheck,
+  type RateLimitChecks,
   rateLimitScope,
   resetInMemoryRateLimitForTests,
   UPSTASH_FAILURE_COOLDOWN_MS,
@@ -587,7 +587,7 @@ describe("rate limit providers", () => {
  * called for each check in order, stopping at the first refusal.
  */
 describe("batched rate limits (checkRateLimits)", () => {
-  const renewalChecks: RateLimitCheck[] = [
+  const renewalChecks: RateLimitChecks = [
     { key: "live-admission-renewal", limit: 12, windowMs: 60_000, options: { clientIp: "viewer-session:0123456789abcdef" } },
     { key: "live-admission-renewal-live:live-1", limit: 480, windowMs: 60_000 },
     { key: "live-admission-renewal-ip", limit: 600, windowMs: 60_000 },
@@ -603,7 +603,7 @@ describe("batched rate limits (checkRateLimits)", () => {
   }
 
   /** What the route did before A14-02: one checkRateLimit per check, stopping at the first refusal. */
-  async function sequential(req: Request, checks: readonly RateLimitCheck[]) {
+  async function sequential(req: Request, checks: RateLimitChecks) {
     for (const check of checks) {
       const limited = await checkRateLimit(req, check.key, check.limit, check.windowMs, check.options);
       if (limited) return limited;
@@ -647,16 +647,68 @@ describe("batched rate limits (checkRateLimits)", () => {
     expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
-  it("stops counting at the first key over its limit inside the script (the last key is never compared)", async () => {
-    configureUpstash();
-    const fetchMock = vi.fn(async () => upstashResults([1, 60_000], [1, 60_000], [1, 60_000]));
-    vi.stubGlobal("fetch", fetchMock);
-    await checkRateLimits(request(), renewalChecks);
+  /**
+   * Review M-3: no Lua runtime runs in CI (no dependency or Redis service is
+   * added for it). The script was run against redis:7 by the A14-02 reviewer
+   * and matched one-call-per-key; here its structure is pinned statement by
+   * statement, so moving the `break`, the PEXPIRE or an ARGV index fails.
+   */
+  describe("the Upstash script", () => {
+    async function sentScriptLines() {
+      configureUpstash();
+      const fetchMock = vi.fn(async () => upstashResults([1, 60_000], [1, 60_000], [1, 60_000]));
+      vi.stubGlobal("fetch", fetchMock);
+      await checkRateLimits(request(), renewalChecks);
+      return String(sentCommand(fetchMock)[1]).split("\n").map((line) => line.trim()).filter(Boolean);
+    }
 
-    const script = String(sentCommand(fetchMock)[1]);
-    expect(script).toContain("for index, key in ipairs(KEYS) do");
-    expect(script).toMatch(/if index < #KEYS and current > tonumber\(ARGV\[index \* 2 - 1\]\) then\s+break/);
-    expect(script).toContain("redis.call(\"PEXPIRE\", key, ARGV[index * 2])");
+    it("is exactly the reviewed script, statement by statement", async () => {
+      expect(await sentScriptLines()).toEqual([
+        "local results = {}",
+        "for index, key in ipairs(KEYS) do",
+        "local current = redis.call(\"INCR\", key)",
+        "if current == 1 then",
+        "redis.call(\"PEXPIRE\", key, ARGV[index * 2])",
+        "end",
+        "results[#results + 1] = current",
+        "results[#results + 1] = redis.call(\"PTTL\", key)",
+        "if index < #KEYS and current > tonumber(ARGV[index * 2 - 1]) then",
+        "break",
+        "end",
+        "end",
+        "return results",
+      ]);
+    });
+
+    it("sets the window only on a key's first count, with that key's own window", async () => {
+      const lines = await sentScriptLines();
+      const incr = lines.indexOf("local current = redis.call(\"INCR\", key)");
+      const pexpire = lines.findIndex((line) => line.includes("PEXPIRE"));
+      expect(lines.filter((line) => line.includes("PEXPIRE"))).toHaveLength(1);
+      // The only PEXPIRE sits right inside `if current == 1`, after the INCR.
+      expect(lines[pexpire - 1]).toBe("if current == 1 then");
+      expect(lines[pexpire + 1]).toBe("end");
+      expect(pexpire).toBeGreaterThan(incr);
+      // ARGV[index * 2] is the key's window: the batch sends (limit, window) pairs.
+      expect(lines[pexpire]).toContain("ARGV[index * 2])");
+    });
+
+    it("stops after answering the first key over its limit, never comparing the last key", async () => {
+      const lines = await sentScriptLines();
+      const stop = lines.findIndex((line) => line.startsWith("if index < #KEYS"));
+      const pushCount = lines.indexOf("results[#results + 1] = current");
+      const pushTtl = lines.indexOf("results[#results + 1] = redis.call(\"PTTL\", key)");
+      // The refusing key's count and TTL are answered before the loop stops.
+      expect(pushCount).toBeLessThan(stop);
+      expect(pushTtl).toBeLessThan(stop);
+      // The stop compares the count with this key's limit (ARGV[index * 2 - 1]),
+      // strictly greater: a count equal to the limit is allowed, as in JS.
+      expect(lines[stop]).toBe("if index < #KEYS and current > tonumber(ARGV[index * 2 - 1]) then");
+      expect(lines[stop + 1]).toBe("break");
+      // Nothing counts after the stop inside the loop.
+      expect(lines.slice(stop + 2, lines.lastIndexOf("end"))).toEqual(["end"]);
+      expect(lines.filter((line) => line.includes("INCR"))).toHaveLength(1);
+    });
   });
 
   it.each([
@@ -696,6 +748,48 @@ describe("batched rate limits (checkRateLimits)", () => {
     );
   });
 
+  // Review M-2: Number() reads these as 0, which would allow the request.
+  it.each([
+    ["a null count", [null, 60_000]],
+    ["a false count", [false, 60_000]],
+    ["an empty-string count", ["", 60_000]],
+    ["an empty-array count", [[], 60_000]],
+    ["a zero count", [0, 60_000]],
+    ["a fractional count", [1.5, 60_000]],
+    ["a numeric-string count", ["1", 60_000]],
+    ["a null TTL", [1, null]],
+    ["a false TTL", [1, false]],
+    ["an empty-string TTL", [1, ""]],
+    ["an empty-array TTL", [1, []]],
+    ["a fractional TTL", [1, 1.5]],
+  ] as Array<[string, unknown[]]>)("does not trust %s from Upstash: falls back to memory and alerts", async (_label, pair) => {
+    configureUpstash();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ result: pair }), { status: 200 })));
+
+    // A one-check call, the path every other caller takes.
+    expect(await checkRateLimit(request(), "checkout", 1, 60_000)).toBeNull();
+    expect((await checkRateLimit(request(), "checkout", 1, 60_000))?.status).toBe(429);
+    expect(inMemoryRateLimitBucketCountForTests("checkout")).toBe(1);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: "Upstash Redis returned an unexpected rate limit payload." }),
+      expect.objectContaining({ status: "memory_fallback", operation: "checkout" }),
+      expect.anything(),
+    );
+  });
+
+  it("does not trust a malformed value in a later pair of a batch", async () => {
+    configureUpstash();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ result: [1, 60_000, null, null, 1, 60_000] }), { status: 200 })));
+
+    expect(await checkRateLimits(request(), renewalChecks)).toBeNull();
+    expect(inMemoryRateLimitBucketCountForTests("live-admission-renewal-live")).toBe(1);
+    expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Upstash Redis returned an unexpected rate limit payload." }),
+      expect.objectContaining({ status: "memory_fallback" }),
+      expect.anything(),
+    );
+  });
+
   describe.each([
     ["the memory provider", () => vi.stubEnv("RATE_LIMIT_PROVIDER", "memory")],
     ["the memory fallback while Upstash fails", () => {
@@ -705,13 +799,13 @@ describe("batched rate limits (checkRateLimits)", () => {
   ])("with %s", (_label, configure) => {
     // A refuses once a second; B allows 2 a minute. If B were counted while A
     // refused, round 4 would already be refused by B.
-    const checks: RateLimitCheck[] = [
+    const checks: RateLimitChecks = [
       { key: "checkout", limit: 1, windowMs: 1_000 },
       { key: "checkout-admission", limit: 2, windowMs: 60_000 },
     ];
     const expected = [null, [429, "1"], [429, "1"], null, [429, "1"], [429, "58"]];
 
-    async function rounds(check: (req: Request, batch: readonly RateLimitCheck[]) => Promise<Response | null>) {
+    async function rounds(check: (req: Request, batch: RateLimitChecks) => Promise<Response | null>) {
       const outcomes: unknown[] = [];
       for (const advanceMs of [0, 0, 0, 1_000, 0, 1_000]) {
         vi.advanceTimersByTime(advanceMs);
@@ -835,11 +929,12 @@ describe("batched rate limits (checkRateLimits)", () => {
     expect(getRateLimitMemoryFallbackStatus()).toEqual({ active: false, since: null });
   });
 
-  it("does nothing for an empty batch or under Cloudflare WAF", async () => {
+  it("refuses an empty batch (by type, and loudly if a cast slips one through) and counts nothing under Cloudflare WAF", async () => {
     configureUpstash();
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    expect(await checkRateLimits(request(), [])).toBeNull();
+    // @ts-expect-error review N-1: an empty batch would silently drop every limit.
+    await expect(checkRateLimits(request(), [])).rejects.toThrow("checkRateLimits needs at least one check.");
 
     vi.stubEnv("RATE_LIMIT_PROVIDER", "cloudflare_waf");
     expect(await checkRateLimits(request(), renewalChecks)).toBeNull();

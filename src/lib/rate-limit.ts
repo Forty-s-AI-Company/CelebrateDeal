@@ -233,6 +233,9 @@ export type RateLimitCheck = {
   options?: RateLimitOptions;
 };
 
+/** A checkRateLimits batch: at least one check, counted in this order. */
+export type RateLimitChecks = readonly [RateLimitCheck, ...RateLimitCheck[]];
+
 /** A check with its bucket identity already resolved. */
 type ResolvedCheck = {
   identity: string;
@@ -454,9 +457,13 @@ async function upstashDecisions(config: UpstashConfig, checks: readonly Resolved
 
   const decisions: RateLimitDecision[] = [];
   for (let index = 0; index < result.length / 2; index += 1) {
-    const count = Number(result[index * 2]);
-    const ttlMs = Number(result[index * 2 + 1]);
-    if (!Number.isFinite(count) || !Number.isFinite(ttlMs)) {
+    const count: unknown = result[index * 2];
+    const ttlMs: unknown = result[index * 2 + 1];
+    // A14-02 review M-2: INCR answers an integer of at least 1 and PTTL an
+    // integer. Anything else (null, false, "", [], 0, a fraction, a string)
+    // would read as a count of 0 and allow the request, so it is not trusted.
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1
+      || typeof ttlMs !== "number" || !Number.isInteger(ttlMs)) {
       throw unexpectedUpstashPayload();
     }
     decisions.push({
@@ -596,10 +603,13 @@ function memoryDecisions(checks: readonly ResolvedCheck[]) {
  * is not counted, under every provider and in the memory fallback. Returns
  * that first refusal (429, or 503 while the provider is unavailable) or null.
  */
-export async function checkRateLimits(request: Request, checks: readonly RateLimitCheck[]) {
+export async function checkRateLimits(request: Request, checks: RateLimitChecks) {
+  // The type already refuses an empty batch (review N-1); a cast that slips
+  // one through fails loudly instead of silently dropping every limit.
+  if (checks.length === 0) throw new Error("checkRateLimits needs at least one check.");
   const provider = getRateLimitProviderId();
 
-  if (provider === "cloudflare_waf" || checks.length === 0) {
+  if (provider === "cloudflare_waf") {
     // IP layer only: Cloudflare WAF counts per source IP before the request
     // reaches Next.js. Per-account limits must not rely on this function; they
     // use checkAccountRateLimit (@/lib/account-rate-limit), which counts in
