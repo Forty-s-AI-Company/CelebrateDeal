@@ -214,7 +214,7 @@ describe("POST /api/stream-usage", () => {
 
     expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("1");
-    await expect(response.json()).resolves.toEqual({ error: "Usage temporarily unavailable" });
+    await expect(response.json()).resolves.toEqual({ error: "Usage temporarily unavailable", retryable: true });
   });
 
   it("maps a real vendor quota exhaustion to the stable 429 code instead of a 500", async () => {

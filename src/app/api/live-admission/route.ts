@@ -8,6 +8,7 @@ import { registrationSessionTokenFromRequest, sessionHintTokenFromRequest } from
 import { recordAttendanceForAdmission } from "@/lib/live-registration-attendance";
 import { createLiveViewerPass, liveViewerPassCookieName, liveViewerPassCookieOptions, liveViewerPassRenewal } from "@/lib/live-viewer-pass";
 import { captureThrottledOperationalError } from "@/lib/operational-error-throttle";
+import { retryableBusyResponse } from "@/lib/retryable-busy-response";
 import { checkRateLimit, checkRateLimits } from "@/lib/rate-limit";
 import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { StreamQuotaExceededError } from "@/lib/stream-quota";
@@ -58,10 +59,7 @@ function terminal(status: number, error: string) {
 }
 
 function retryable(status: number, error: string, retryAfterSeconds: number) {
-  return NextResponse.json(
-    { error, retryable: true },
-    { status, headers: { "Retry-After": String(Math.max(1, Math.ceil(retryAfterSeconds))) } },
-  );
+  return retryableBusyResponse(status, { error }, retryAfterSeconds);
 }
 
 /**
