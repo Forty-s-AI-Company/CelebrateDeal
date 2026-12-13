@@ -89,13 +89,36 @@ describe("GET /forms/[id]/submissions/export", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
-  it("refuses more than 10,000 rows with 413", async () => {
-    mocks.submissionCount.mockResolvedValue(10_001);
+  it("refuses more than 500,000 rows with 413 (A14-06: no longer 10,000)", async () => {
+    mocks.submissionCount.mockResolvedValue(500_001);
     const response = await call();
     expect(response.status).toBe(413);
-    expect(mocks.submissionCount.mock.calls[0][0].take).toBe(10_001);
+    expect(await response.text()).toContain("超過 500,000 筆");
+    expect(mocks.submissionCount.mock.calls[0][0].take).toBe(500_001);
     expect(mocks.submissionFindMany).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("streams more than 10,000 registrants in batches of 500, each query bound to this vendor's form (A14-06)", async () => {
+    mocks.submissionCount.mockResolvedValue(12_000);
+    const rows = Array.from({ length: 12_000 }, (_, index) => ({
+      id: `s-${String(index).padStart(5, "0")}`, createdAt: new Date(Date.UTC(2026, 11, 1) - index * 1000), name: `學員${index}`, email: `learner-${index}@example.test`,
+      phone: null, verificationStatus: "UNVERIFIED", source: "form", live: null,
+    }));
+    mocks.submissionFindMany.mockImplementation(async ({ take }: { take: number }) => rows.splice(0, take));
+    const response = await call();
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(12_001);
+    expect(new Set(lines).size).toBe(12_001);
+    expect(mocks.submissionFindMany.mock.calls.length).toBeGreaterThanOrEqual(24);
+    for (const [index, [args]] of mocks.submissionFindMany.mock.calls.entries()) {
+      expect(args.take).toBeLessThanOrEqual(500);
+      const where = index === 0 ? args.where : args.where.AND[0];
+      expect(where).toMatchObject({ formId: "form-1", form: { vendorId: "vendor-1" } });
+      expect(args.orderBy).toEqual([{ createdAt: "desc" }, { id: "desc" }]);
+    }
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ after: expect.objectContaining({ rowCount: 12_000 }) }));
   });
 
   it("passes the account-level rate limit refusal through as plain text", async () => {

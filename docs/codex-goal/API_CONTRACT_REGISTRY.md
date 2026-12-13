@@ -24,7 +24,7 @@
 
 ### 2026-12 個資 CSV 匯出（WO-D1）
 
-共用守門 `src/lib/personal-data-export.ts`：同站檢查（`Sec-Fetch-Site` 只收 `same-origin`／`none`，Origin／Referer 有就必須是本站，否則 403 純文字，不讀 session、不查資料、不寫稽核）→ owner／admin（`requireVendorManagerContext`）→ 15 分鐘內 MFA（未通過導向驗證後回清單頁）→ 每帳號每分鐘 5 次（IP 層＋帳號層 `personal_data_export`，429／503 純文字）→ 輸入 id 以目前商家驗證（否則 404 純文字，不是空檔）→ 筆數上限 10,000（超過 413 純文字）→ AuditLog 只記筆數與篩選 → keyset 分批串流（固定 10,000 筆硬上限，超出讓下載失敗；中途出錯以 `captureOperationalError` 記不含個資的 log）。CSV 由 `src/lib/csv-export.ts` 編碼：公式字元 neutralization、BOM、CRLF、`private, no-store, max-age=0`、`nosniff`、attachment。
+共用守門 `src/lib/personal-data-export.ts`：同站檢查（`Sec-Fetch-Site` 只收 `same-origin`／`none`，Origin／Referer 有就必須是本站，否則 403 純文字，不讀 session、不查資料、不寫稽核）→ owner／admin（`requireVendorManagerContext`）→ 15 分鐘內 MFA（未通過導向驗證後回清單頁）→ 每帳號每分鐘 5 次（IP 層＋帳號層 `personal_data_export`，429／503 純文字）→ 輸入 id 以目前商家驗證（否則 404 純文字，不是空檔）→ 筆數上限（報名名單 500,000、訂單 200,000，A14-06 前是 10,000；超過 413 純文字）→ AuditLog 只記筆數與篩選 → keyset 分批串流（每批都帶原本綁 vendor 的條件；固定硬上限，超出讓下載失敗；串流超過 270 秒不再讀下一批、讓下載失敗；中途出錯以 `captureOperationalError` 記不含個資的 log，`status` 為 `stream_failed`／`row_limit_exceeded`／`deadline_exceeded`）。CSV 由 `src/lib/csv-export.ts` 編碼：公式字元 neutralization、BOM、CRLF、`private, no-store, max-age=0`、`nosniff`、attachment。
 
 | Route／method | Caller 與安全邊界 | Input／resource boundary | Side effect 與 response | 目前證據 |
 |---|---|---|---|---|

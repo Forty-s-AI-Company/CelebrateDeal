@@ -77,3 +77,42 @@ describe("A8-05 query plans", () => {
     expect(boundPlan).not.toContain(HIDDEN_INDEX);
   });
 });
+
+/**
+ * A14-06: the order and registrant CSV exports page newest first with a
+ * `(createdAt, id)` cursor (`createdAtDescAfter`). Each batch must start at the
+ * cursor on the new `(vendorId|formId, createdAt, id)` index and read in index
+ * order, with no sort step; otherwise every batch reads the whole vendor or
+ * form again. The cursor condition has the same shape Prisma sends for
+ * `createdAtDescAfter`, including the redundant `createdAt <= cursor` bound.
+ */
+describe("A14-06 export keyset plans", () => {
+  const cursorAt = new Date("2026-11-20T04:00:00.000Z");
+  const asOf = new Date("2026-12-14T00:00:00.000Z");
+
+  it("reads the next batch of a vendor's orders from (vendorId, createdAt, id) without sorting", async () => {
+    const plan = await explain(
+      `SELECT "id", "createdAt" FROM "CommerceOrder"
+       WHERE "vendorId" = $1 AND "createdAt" <= $2
+         AND ("createdAt" <= $3 AND ("createdAt" < $3 OR ("createdAt" = $3 AND "id" < $4)))
+       ORDER BY "createdAt" DESC, "id" DESC LIMIT 200`,
+      "vendor-plan", asOf, cursorAt, "order-cursor",
+    );
+    expect(plan).toContain("CommerceOrder_vendorId_createdAt_id_idx");
+    expect(plan).toMatch(/Index Cond: .*"createdAt" <= /u);
+    expect(plan).not.toMatch(/\bSort\b/u);
+  });
+
+  it("reads the next batch of a form's registrants from (formId, createdAt, id) without sorting", async () => {
+    const plan = await explain(
+      `SELECT "id", "createdAt" FROM "FormSubmission"
+       WHERE "formId" = $1 AND "createdAt" <= $2
+         AND ("createdAt" <= $3 AND ("createdAt" < $3 OR ("createdAt" = $3 AND "id" < $4)))
+       ORDER BY "createdAt" DESC, "id" DESC LIMIT 500`,
+      "form-plan", asOf, cursorAt, "submission-cursor",
+    );
+    expect(plan).toContain("FormSubmission_formId_createdAt_id_idx");
+    expect(plan).toMatch(/Index Cond: .*"createdAt" <= /u);
+    expect(plan).not.toMatch(/\bSort\b/u);
+  });
+});

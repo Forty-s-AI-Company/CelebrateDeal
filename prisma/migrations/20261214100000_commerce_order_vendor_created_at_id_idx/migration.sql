@@ -1,0 +1,27 @@
+-- A14-06: the order CSV export (/orders/export) no longer stops at 10,000
+-- rows. It reads a vendor's orders newest first in keyset batches:
+--   WHERE "vendorId" = $1 AND "createdAt" <= <cursor> AND (<after cursor>)
+--   ORDER BY "createdAt" DESC, "id" DESC LIMIT 200
+-- No index covers ("vendorId", "createdAt", "id"), so every batch read all of
+-- the vendor's orders and sorted them; the total cost grew with the square of
+-- the order count. With this index each batch starts at the cursor and reads
+-- only its own rows in index order. The /orders list (newest first) can use it
+-- too.
+--
+-- Forward-only and additive: one b-tree index, no column, constraint or data
+-- change.
+--
+-- Built CONCURRENTLY so checkout and payment webhooks keep writing orders
+-- while it builds (docs/production-database-runbook.md §5.3). CONCURRENTLY
+-- cannot run inside a transaction, and Prisma sends a migration file as one
+-- batch, which PostgreSQL runs as one implicit transaction when it holds more
+-- than one statement; so this file holds this single statement and nothing
+-- else (no DO block, no set_config), same as 20261209101100. lock_timeout
+-- therefore comes from the deploy session.
+-- IF NOT EXISTS makes a retry a no-op only once the index is valid: a failed or
+-- cancelled build leaves an INVALID index of this name, which must be dropped
+-- first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "CommerceOrder_vendorId_createdAt_id_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "CommerceOrder_vendorId_createdAt_id_idx"
+  ON "CommerceOrder" ("vendorId", "createdAt", "id");

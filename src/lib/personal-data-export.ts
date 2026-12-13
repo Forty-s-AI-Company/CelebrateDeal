@@ -17,11 +17,27 @@ import { requireRecentMfa } from "@/lib/recent-mfa";
  * 2. MFA verified within the last 15 minutes (`requireRecentMfa`);
  * 3. at most 5 downloads a minute per account (IP layer and account layer,
  *    one shared limit: `ACCOUNT_RATE_LIMITS.personal_data_export`);
- * 4. at most 10,000 rows per file, otherwise 413 with a plain explanation;
+ * 4. a fixed hard limit of rows per file, otherwise 413 with a plain
+ *    explanation;
  * 5. one AuditLog row per download with counts and filters, never contents.
+ *
+ * A14-06: the registrant and order exports used to stop at 10,000 rows. Like
+ * the customer export (A9-03) they read keyset batches and stream them, so the
+ * file is never held whole; the limit below only bounds one download, and the
+ * stream deadline bounds its time. Each batch starts at its cursor on the
+ * `(formId|vendorId, createdAt, id)` indexes, so a batch costs the same at the
+ * end of a large export as at the start.
  */
-export const PERSONAL_DATA_EXPORT_MAX_ROWS = 10_000;
+export const PERSONAL_DATA_EXPORT_MAX_ROWS = 500_000;
 export const PERSONAL_DATA_EXPORT_BATCH_SIZE = 500;
+/**
+ * Orders cost more per row (items, the oversold check and opening the buyer
+ * envelope), so their pages are smaller and their limit lower: 200,000
+ * synthetic orders streamed in about a minute on a local PostgreSQL, well
+ * inside the stream deadline.
+ */
+export const PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE = 200;
+export const PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS = 200_000;
 /**
  * The customer export scans registrations (several per learner) and streams
  * one row per learner, so its hard limit counts registrations read, not
@@ -38,6 +54,23 @@ export class PersonalDataExportLimitError extends Error {
   constructor() {
     super("personal_data_export_row_limit_exceeded");
     this.name = "PersonalDataExportLimitError";
+  }
+}
+
+/**
+ * A14-06: how long one download may keep reading. The routes run with the
+ * platform's default 300 s limit; stopping a little earlier ends the file as
+ * a failed download with a server log (`deadline_exceeded`) instead of a
+ * connection the platform cuts without a trace. A slow reader counts too,
+ * because the stream only reads the next batch when the browser asks for it.
+ */
+export const PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS = 270_000;
+
+/** Thrown mid-stream when a download ran past `PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS`. */
+export class PersonalDataExportDeadlineError extends Error {
+  constructor() {
+    super("personal_data_export_deadline_exceeded");
+    this.name = "PersonalDataExportDeadlineError";
   }
 }
 
@@ -157,9 +190,17 @@ export function exportCreatedAtWhere(range: ExportDateRange, asOf: Date) {
 
 export type KeysetCursor = { createdAt: Date; id: string };
 
-/** Rows strictly after `cursor` in `createdAt desc, id desc` order. */
+/**
+ * Rows strictly after `cursor` in `createdAt desc, id desc` order.
+ *
+ * A14-06: the redundant `createdAt <= cursor` bound lets PostgreSQL start the
+ * backward index scan at the cursor (`(vendorId|formId, createdAt, id)`
+ * indexes). Without it the `OR` alone made every batch walk the index from the
+ * newest row again, so a large export cost grew with the square of its size.
+ */
 export function createdAtDescAfter(cursor: KeysetCursor) {
   return {
+    createdAt: { lte: cursor.createdAt },
     OR: [
       { createdAt: { lt: cursor.createdAt } },
       { createdAt: cursor.createdAt, id: { lt: cursor.id } },
@@ -176,17 +217,25 @@ export function createdAtDescAfter(cursor: KeysetCursor) {
  * exported. When the source holds more rows than the limit, one extra row is
  * probed and the iterator throws `PersonalDataExportLimitError`, so the
  * download fails instead of silently missing a row (WO-D1 review m2).
+ *
+ * A14-06: before every read the elapsed time since the first read is checked
+ * against `deadlineMs`; past it the iterator throws
+ * `PersonalDataExportDeadlineError` (a failed download, never a short file).
  */
 export async function* keysetBatches<T extends KeysetCursor, R>(
   fetchPage: (after: KeysetCursor | null, take: number) => Promise<T[]>,
   mapPage: (page: T[]) => R[] | Promise<R[]>,
-  options: { batchSize?: number; maxRows?: number } = {},
+  options: { batchSize?: number; maxRows?: number; deadlineMs?: number; now?: () => number } = {},
 ): AsyncGenerator<R[]> {
   const batchSize = options.batchSize ?? PERSONAL_DATA_EXPORT_BATCH_SIZE;
   const maxRows = options.maxRows ?? PERSONAL_DATA_EXPORT_MAX_ROWS;
+  const deadlineMs = options.deadlineMs ?? PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS;
+  const now = options.now ?? Date.now;
+  const startedAt = now();
   let cursor: KeysetCursor | null = null;
   let sent = 0;
   for (;;) {
+    if (now() - startedAt > deadlineMs) throw new PersonalDataExportDeadlineError();
     if (sent >= maxRows) {
       const overflow = await fetchPage(cursor, 1);
       if (overflow.length > 0) throw new PersonalDataExportLimitError();
@@ -237,7 +286,9 @@ export function logPersonalDataExportStreamFailure(operation: PersonalDataExport
     captureOperationalError(error, {
       source: "personal_data_export",
       operation,
-      status: error instanceof PersonalDataExportLimitError ? "row_limit_exceeded" : "stream_failed",
+      status: error instanceof PersonalDataExportLimitError
+        ? "row_limit_exceeded"
+        : error instanceof PersonalDataExportDeadlineError ? "deadline_exceeded" : "stream_failed",
     });
   };
 }

@@ -92,12 +92,40 @@ describe("GET /orders/export", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
-  it("refuses more than 10,000 orders with 413", async () => {
-    mocks.orderCount.mockResolvedValue(10_001);
+  it("refuses more than 200,000 orders with 413 (A14-06: no longer 10,000)", async () => {
+    mocks.orderCount.mockResolvedValue(200_001);
     const response = await call();
     expect(response.status).toBe(413);
-    expect(await response.text()).toContain("超過 10,000 筆");
+    expect(await response.text()).toContain("超過 200,000 筆");
+    expect(mocks.orderCount.mock.calls[0][0].take).toBe(200_001);
     expect(mocks.orderFindMany).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("streams more than 10,000 orders in batches of 200, each query bound to the current vendor (A14-06)", async () => {
+    mocks.orderCount.mockResolvedValue(12_000);
+    const rows = Array.from({ length: 12_000 }, (_, index) => ({
+      id: `order-${String(index).padStart(5, "0")}`, vendorId: "vendor-1", createdAt: new Date(Date.UTC(2026, 11, 1) - index * 1000), orderNumber: `CD-${index}`,
+      status: "paid", currency: "TWD", totalAmountCents: 100, primaryPaymentTransactionId: null, buyerEncryptedEnvelope: "sealed",
+      buyerMaskedName: "王*", buyerMaskedEmail: "b***@example.test", items: [{ productName: "課程", quantity: 1 }], events: [], primaryPaymentTransaction: null,
+    }));
+    mocks.orderFindMany.mockImplementation(async ({ take }: { take: number }) => rows.splice(0, take));
+    const response = await call();
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(12_001);
+    expect(new Set(lines).size).toBe(12_001);
+    expect(mocks.orderFindMany.mock.calls.length).toBeGreaterThanOrEqual(60);
+    for (const [index, [args]] of mocks.orderFindMany.mock.calls.entries()) {
+      expect(args.take).toBeLessThanOrEqual(200);
+      // The first batch has no cursor; every later one keeps the vendor-bound list filter next to it.
+      const where = index === 0 ? args.where : args.where.AND[0];
+      expect(where).toMatchObject({ vendorId: "vendor-1" });
+      expect(args.select.items.where).toEqual({ vendorId: "vendor-1" });
+      expect(args.orderBy).toEqual([{ createdAt: "desc" }, { id: "desc" }]);
+    }
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ after: expect.objectContaining({ rowCount: 12_000 }) }));
   });
 
   it("ends the file with a count of the rows whose buyer envelope could not be opened and logs only the count (A9-03)", async () => {

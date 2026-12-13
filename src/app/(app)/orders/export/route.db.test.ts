@@ -8,8 +8,19 @@ const runtime = vi.hoisted(() => ({
   userId: "",
   mfaVerifiedAt: null as Date | null,
   captureOperationalError: vi.fn(),
+  // A14-06: small batches and limits so a few rows cross several batches.
+  batchSize: null as number | null,
+  maxRows: null as number | null,
 }));
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: runtime.captureOperationalError }));
+vi.mock("@/lib/personal-data-export", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/personal-data-export")>();
+  return {
+    ...actual,
+    get PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE() { return runtime.batchSize ?? actual.PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE; },
+    get PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS() { return runtime.maxRows ?? actual.PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS; },
+  };
+});
 vi.mock("@/lib/auth", () => ({
   requireVendorManagerContext: async () => ({
     auth: {
@@ -78,6 +89,8 @@ beforeEach(async () => {
   vi.stubEnv("CSRF_SECRET", SYNTHETIC_CSRF_SECRET);
   resetInMemoryRateLimitForTests();
   runtime.captureOperationalError.mockClear();
+  runtime.batchSize = null;
+  runtime.maxRows = null;
   a = await tenant("甲方");
   b = await tenant("乙方");
   runtime.vendorId = a.vendorId;
@@ -201,18 +214,76 @@ describe("GET /orders/export", () => {
     expect(runtime.captureOperationalError.mock.calls[0]![1]).toMatchObject({ undecryptableCount: 450 });
   });
 
-  it("refuses with 413 above 10,000 orders instead of truncating", async () => {
+  it("streams more than 10,000 orders instead of refusing (A14-06)", async () => {
     const template = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: a.vendorId, orderNumber: "CD-A-1" } });
     await db.commerceOrder.createMany({
       data: Array.from({ length: 9_999 }, (_, index) => ({
         vendorId: a.vendorId, orderNumber: `BULK-${index}`, checkoutIdempotencyKey: `bulk-${index}-${randomUUID()}`, checkoutIdentityHash: template.checkoutIdentityHash,
-        status: "pending_payment" as const, subtotalAmountCents: 100, totalAmountCents: 100,
+        status: "pending_payment" as const, subtotalAmountCents: 100, totalAmountCents: 100, createdAt: new Date(Date.UTC(2026, 10, 1) + index * 1000),
         buyerEncryptedEnvelope: template.buyerEncryptedEnvelope, buyerMaskedName: template.buyerMaskedName, buyerMaskedEmail: template.buyerMaskedEmail,
       })),
     });
     const response = await request();
-    expect(response.status).toBe(413);
-    expect(await response.text()).toContain("超過 10,000 筆");
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    // Header, 2 + 9,999 = 10,001 orders and a closing note: the bulk orders
+    // reuse CD-A-1's envelope, which is bound to CD-A-1's id and cannot open.
+    expect(lines).toHaveLength(1 + 10_001 + 1);
+    expect(new Set(lines).size).toBe(lines.length);
+    expect(lines.at(-1)).toContain("有 9999 筆訂單");
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 10_001 });
+  }, 120_000);
+
+  it("pages across several small batches without skipping, repeating or leaking another vendor's orders (A14-06)", async () => {
+    runtime.batchSize = 3;
+    // Eight orders of A, four of them at one instant across a batch boundary,
+    // interleaved in time with B's orders at the very same instants.
+    const tie = "2026-11-20T04:00:00.000Z";
+    const extra = [
+      { orderNumber: "CD-A-3", createdAt: "2026-12-03T04:00:00.000Z" },
+      { orderNumber: "CD-A-4", createdAt: tie },
+      { orderNumber: "CD-A-5", createdAt: tie },
+      { orderNumber: "CD-A-6", createdAt: tie },
+      { orderNumber: "CD-A-7", createdAt: tie },
+      { orderNumber: "CD-A-8", createdAt: "2026-11-01T04:00:00.000Z" },
+    ];
+    for (const [index, row] of extra.entries()) {
+      await order(a, { orderNumber: row.orderNumber, buyerName: `買家${index}`, email: `buyer-a-${index}@example.test`, status: "paid", totalAmountCents: 1000, createdAt: row.createdAt });
+      await order(b, { orderNumber: `CD-B-X${index}`, buyerName: "乙方買家", email: `secret-b-${index}@example.test`, status: "paid", totalAmountCents: 1000, createdAt: row.createdAt });
+    }
+    // One unreadable envelope in the first batch and one in the last.
+    await db.commerceOrder.updateMany({ where: { vendorId: a.vendorId, orderNumber: { in: ["CD-A-2", "CD-A-8"] } }, data: { buyerEncryptedEnvelope: "not-a-valid-envelope" } });
+
+    const csv = await (await request()).text();
+    expect(csv).not.toMatch(/CD-B|secret-b|乙方/u);
+    const numbers = csv.trimEnd().split("\r\n").slice(1, -1).map((line) => line.split(",")[0]!.replaceAll('"', ""));
+    const tied = await db.commerceOrder.findMany({ where: { vendorId: a.vendorId, createdAt: new Date(tie) }, orderBy: { id: "desc" }, select: { orderNumber: true } });
+    expect(numbers).toEqual(["CD-A-2", "CD-A-3", "CD-A-1", ...tied.map((row) => row.orderNumber), "CD-A-8"]);
+    expect(tied).toHaveLength(4);
+    // Masked rows are counted across batches, once each.
+    expect(csv.trimEnd().split("\r\n").at(-1)).toContain("有 2 筆訂單");
+    expect(runtime.captureOperationalError.mock.calls.map(([, context]) => context)).toEqual([
+      { source: "personal_data_export", operation: "orders", status: "decrypt_failed", undecryptableCount: 2 },
+    ]);
+    const audits = await auditRows();
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.after).toMatchObject({ rowCount: 8 });
+  });
+
+  it("refuses with 413 above the fixed limit before writing an audit row, and streams a file of exactly the limit", async () => {
+    runtime.batchSize = 2;
+    runtime.maxRows = 3;
+    for (const [index, createdAt] of ["2026-11-01T04:00:00.000Z", "2026-11-02T04:00:00.000Z"].entries()) {
+      await order(a, { orderNumber: `CD-A-L${index}`, buyerName: "買家", email: `limit-${index}@example.test`, status: "paid", totalAmountCents: 100, createdAt });
+    }
+    const refused = await request();
+    expect(refused.status).toBe(413);
+    expect(await refused.text()).toContain("超過 3 筆");
     expect(await auditRows()).toHaveLength(0);
-  }, 60_000);
+
+    const exact = await request("?from=2026-11-02");
+    expect(exact.status).toBe(200);
+    expect((await exact.text()).trimEnd().split("\r\n")).toHaveLength(1 + 3);
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 3 });
+  });
 });
