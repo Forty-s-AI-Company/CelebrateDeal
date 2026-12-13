@@ -273,6 +273,21 @@ test("a retryable 503 is temporary unavailability and a failed answer leaves log
   assert.doesNotMatch(markdown, /SECRET|secret=1/u);
 });
 
+test("a busy live-interactions question (503, code busy, retryable) is temporary unavailability, not a server error (A14-01)", async () => {
+  const stats = new LoadStats({ budget: 10, stopErrorRate: 0.5, stop429Rate: 1 });
+  const answers = [
+    () => new Response(JSON.stringify({ error: "Interaction busy, retry", code: "busy", retryable: true }), { status: 503, headers: { "retry-after": "1" } }),
+    // The pre-A14-01 answer had no `retryable`: it stays a server error so the gap can never hide again.
+    () => new Response(JSON.stringify({ error: "Interaction busy, retry", code: "busy" }), { status: 503 }),
+  ];
+  const fetchImpl = async () => answers.shift()();
+  const request = createRequester({ origin: STAGING_ORIGIN, stats, fetchImpl, signal: new AbortController().signal });
+  const jar = new CookieJar();
+  const body = { action: "ask_question", vendorId: "v", liveId: "l", body: "q" };
+  assert.equal((await request("live-question", "POST", "/api/live-interactions", { body, jar })).outcome, "temporarily_unavailable");
+  assert.equal((await request("live-question", "POST", "/api/live-interactions", { body, jar })).outcome, "server_error");
+});
+
 test("an early stop cancels requests in flight without counting them as timeouts", async () => {
   const stats = new LoadStats({ budget: 10, stopErrorRate: 0.5, stop429Rate: 1 });
   const controller = new AbortController();

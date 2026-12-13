@@ -128,7 +128,16 @@ describe("live interaction public contract", () => {
     const response = await POST(request({ action: "ask_question", vendorId: "vendor-1", liveId: "live-1", body: "Question" }));
     expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("1");
-    expect(await response.json()).toMatchObject({ code: "busy" });
+    expect(await response.json()).toEqual({ error: "Interaction busy, retry", code: "busy", retryable: true });
+    expect(mocks.createQuestion).not.toHaveBeenCalled();
+  });
+
+  it("keeps a question from a lost viewer session at 401, never a retryable busy answer (A14-01)", async () => {
+    mocks.activeViewer.mockResolvedValueOnce(false);
+    const response = await POST(request({ action: "ask_question", vendorId: "vendor-1", liveId: "live-1", body: "Question" }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get("Retry-After")).toBeNull();
+    expect(await response.json()).not.toHaveProperty("retryable");
     expect(mocks.createQuestion).not.toHaveBeenCalled();
   });
 
@@ -175,7 +184,8 @@ describe("live interaction public contract", () => {
     expect(response.status).toBe(failure === "changed" ? 409 : 503);
     if (failure === "serialization") {
       expect(mocks.findTransactionRun).toHaveBeenCalledTimes(3);
-      expect(await response.json()).toMatchObject({ code: "busy" });
+      expect(await response.json()).toEqual({ error: "Interaction busy, retry", code: "busy", retryable: true });
+      expect(response.headers.get("Retry-After")).toBe("1");
     }
     expect(mocks.createResponse).not.toHaveBeenCalled();
     expect(mocks.findTransactionRun).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: "run-poll", vendorId: "vendor-1", liveId: "live-1", updatedAt, status: "active", startsAt: { lte: expect.any(Date) }, endsAt: { gt: expect.any(Date) } }) }));

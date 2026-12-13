@@ -23,6 +23,7 @@ import {
   liveViewerTokenFromRequest,
 } from "@/lib/live-quota-admission";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { retryableBusyResponse } from "@/lib/retryable-busy-response";
 import { isTransientDbBusy } from "@/lib/serializable-retry";
 import { liveViewerPassFromRequest, verifyLiveViewerPass } from "@/lib/live-viewer-pass";
 import { resolveLiveRuntime } from "@/lib/live-runtime-state";
@@ -145,7 +146,10 @@ async function refundDrawCharges(charges: readonly DrawCharge[]) {
 
 function drawSourceRefusal(status: number, code: string) {
   const error = code === "busy" ? "Draw entry unavailable, retry" : "Draw entry limit reached for this network";
-  return NextResponse.json({ error, code }, { status, headers: { "Cache-Control": "private, no-store" } });
+  const headers = { "Cache-Control": "private, no-store" };
+  // A14-01: a busy draw source is retryable like every other busy answer.
+  if (code === "busy") return retryableBusyResponse(status, { error, code }, 1, headers);
+  return NextResponse.json({ error, code }, { status, headers });
 }
 
 /**
@@ -411,7 +415,7 @@ function changedInteractionResponse(error: unknown) {
 
 /** Retryable "busy" answer shared by the entry paths (a Serializable conflict or a busy connection pool). */
 function interactionBusyResponse() {
-  return NextResponse.json({ error: "Interaction busy, retry", code: "busy" }, { status: 503, headers: { "Retry-After": "1", "Cache-Control": "private, no-store" } });
+  return retryableBusyResponse(503, { error: "Interaction busy, retry", code: "busy" }, 1, { "Cache-Control": "private, no-store" });
 }
 
 function retryableQuestionConflict(error: unknown) {

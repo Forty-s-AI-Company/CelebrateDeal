@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/rate-limit", async (original) => ({
   ...await original<typeof import("@/lib/rate-limit")>(),
   checkRateLimit: vi.fn(async () => null),
+  checkRateLimits: vi.fn(async () => null),
 }));
 const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
 vi.mock("@/lib/monitoring", async (original) => ({

@@ -154,13 +154,29 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   "csp-report",
 ]);
 
+/**
+ * One fixed window per key: INCR, PEXPIRE on the first hit, PTTL. KEYS are
+ * counted in order; ARGV holds a (limit, windowMs) pair per key. A14-02: a
+ * key over its limit stops the script, so the keys after it are not counted
+ * (the same as calling checkRateLimit for each key in turn and stopping at
+ * the first refusal). The last key is never compared here, so a single key
+ * behaves exactly like the pre-A14-02 one-key script. Returns
+ * { count, ttl } pairs for the keys it counted, in order.
+ */
 const UPSTASH_RATE_LIMIT_SCRIPT = `
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
-  redis.call("PEXPIRE", KEYS[1], ARGV[2])
+local results = {}
+for index, key in ipairs(KEYS) do
+  local current = redis.call("INCR", key)
+  if current == 1 then
+    redis.call("PEXPIRE", key, ARGV[index * 2])
+  end
+  results[#results + 1] = current
+  results[#results + 1] = redis.call("PTTL", key)
+  if index < #KEYS and current > tonumber(ARGV[index * 2 - 1]) then
+    break
+  end
 end
-local ttl = redis.call("PTTL", KEYS[1])
-return { current, ttl }
+return results
 `;
 
 type RateLimitDecision = {
@@ -207,6 +223,25 @@ export type RateLimitOptions = {
    * trusted client IP from `request`. Never pass a raw request header here.
    */
   clientIp: string | null;
+};
+
+/** One limit of a checkRateLimits batch: the arguments of one checkRateLimit call. */
+export type RateLimitCheck = {
+  key: string;
+  limit: number;
+  windowMs: number;
+  options?: RateLimitOptions;
+};
+
+/** A checkRateLimits batch: at least one check, counted in this order. */
+export type RateLimitChecks = readonly [RateLimitCheck, ...RateLimitCheck[]];
+
+/** A check with its bucket identity already resolved. */
+type ResolvedCheck = {
+  identity: string;
+  key: string;
+  limit: number;
+  windowMs: number;
 };
 
 /**
@@ -385,15 +420,25 @@ function readUpstashConfig(): UpstashConfig | null {
   return restUrl && token ? { restUrl, token } : null;
 }
 
-async function upstashDecision(config: UpstashConfig, identity: string, key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
-  const bucketKey = `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`;
+function unexpectedUpstashPayload() {
+  return new Error("Upstash Redis returned an unexpected rate limit payload.");
+}
+
+/**
+ * Every check in one EVAL (one round trip, A14-02). Returns a decision for
+ * each key the script counted, in order: all of them, or the ones up to and
+ * including the first refusal.
+ */
+async function upstashDecisions(config: UpstashConfig, checks: readonly ResolvedCheck[]): Promise<RateLimitDecision[]> {
+  const bucketKeys = checks.map(({ identity, key }) => `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`);
+  const limitsAndWindows = checks.flatMap(({ limit, windowMs }) => [String(limit), String(windowMs)]);
   const response = await fetch(config.restUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${config.token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify(["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, 1, bucketKey, String(limit), String(windowMs)]),
+    body: JSON.stringify(["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, checks.length, ...bucketKeys, ...limitsAndWindows]),
     cache: "no-store",
     signal: AbortSignal.timeout(UPSTASH_REQUEST_TIMEOUT_MS),
   });
@@ -405,21 +450,33 @@ async function upstashDecision(config: UpstashConfig, identity: string, key: str
     throw new Error(`Upstash Redis returned HTTP ${response.status}`);
   }
 
-  if (!Array.isArray(json.result) || json.result.length !== 2) {
-    throw new Error("Upstash Redis returned an unexpected rate limit payload.");
+  const result = json.result;
+  if (!Array.isArray(result) || result.length === 0 || result.length % 2 !== 0 || result.length > checks.length * 2) {
+    throw unexpectedUpstashPayload();
   }
 
-  const [countRaw, ttlRaw] = json.result;
-  const count = Number(countRaw);
-  const ttlMs = Number(ttlRaw);
-  if (!Number.isFinite(count) || !Number.isFinite(ttlMs)) {
-    throw new Error("Upstash Redis returned an unexpected rate limit payload.");
+  const decisions: RateLimitDecision[] = [];
+  for (let index = 0; index < result.length / 2; index += 1) {
+    const count: unknown = result[index * 2];
+    const ttlMs: unknown = result[index * 2 + 1];
+    // A14-02 review M-2: INCR answers an integer of at least 1 and PTTL an
+    // integer. Anything else (null, false, "", [], 0, a fraction, a string)
+    // would read as a count of 0 and allow the request, so it is not trusted.
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1
+      || typeof ttlMs !== "number" || !Number.isInteger(ttlMs)) {
+      throw unexpectedUpstashPayload();
+    }
+    decisions.push({
+      allowed: count <= checks[index]!.limit,
+      retryAfterSeconds: Math.max(1, ttlMs / 1000),
+    });
   }
-
-  return {
-    allowed: count <= limit,
-    retryAfterSeconds: Math.max(1, ttlMs / 1000),
-  };
+  // The script stops early only at a refusal. Stopping on an allowed count
+  // would leave the later keys uncounted, so that answer is not trusted.
+  if (decisions.length < checks.length && decisions[decisions.length - 1]!.allowed) {
+    throw unexpectedUpstashPayload();
+  }
+  return decisions;
 }
 
 function isTimeout(error: unknown) {
@@ -461,15 +518,20 @@ function recordUpstashSuccess(attempt: Attempt) {
   }
 }
 
-/** Calls Upstash unless this instance is cooling down; null when the fallback must decide. */
-async function tryUpstash(config: UpstashConfig, identity: string, key: string, limit: number, windowMs: number) {
+/**
+ * Calls Upstash once for the whole batch unless this instance is cooling
+ * down; null when the fallback must decide. One batch is one Upstash call:
+ * it counts once towards UPSTASH_FAILURES_BEFORE_COOLDOWN, and one probe
+ * covers all of its keys.
+ */
+async function tryUpstash(config: UpstashConfig, checks: readonly ResolvedCheck[]) {
   const attempt = nextAttempt();
   if (attempt === "skip") return null;
   if (attempt === "probe") probeInFlight = true;
   try {
-    const decision = await upstashDecision(config, identity, key, limit, windowMs);
+    const decisions = await upstashDecisions(config, checks);
     recordUpstashSuccess(attempt);
-    return decision;
+    return decisions;
   } catch (error) {
     recordUpstashFailure(error, attempt);
     return null;
@@ -478,48 +540,73 @@ async function tryUpstash(config: UpstashConfig, identity: string, key: string, 
   }
 }
 
-/**
- * Upstash first. When it fails, times out or refuses the command (or this
- * instance is cooling down after an outage), the same key and limit are
- * counted in this instance's memory, except for fail-closed scopes, which
- * answer 503. Missing Upstash credentials are a configuration error, not an
- * outage: they stay 503 for every scope (production preflight already fails
- * that configuration).
- */
-async function upstashWithFallback(
-  identity: string,
-  key: string,
-  limit: number,
-  windowMs: number,
-): Promise<RateLimitDecision | typeof UNAVAILABLE> {
-  const scope = rateLimitScope(key);
-  const config = readUpstashConfig();
-  if (!config) {
-    reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", scope);
-    return UNAVAILABLE;
-  }
-
-  const decision = await tryUpstash(config, identity, key, limit, windowMs);
-  if (decision) return decision;
-
+/** The memory fallback for one check while Upstash is unavailable. */
+function fallbackDecision(check: ResolvedCheck): RateLimitDecision | typeof UNAVAILABLE {
+  const scope = rateLimitScope(check.key);
   if (isFailClosedRateLimitScope(scope)) {
     reportProviderProblem(lastUpstashError, "fail_closed", scope);
     return UNAVAILABLE;
   }
   memoryFallbackSince ??= Date.now();
   reportProviderProblem(lastUpstashError, "memory_fallback", scope);
-  const fallback = memoryDecision(identity, key, limit, windowMs);
+  const fallback = memoryDecision(check.identity, check.key, check.limit, check.windowMs);
   if (fallback.scopeFull) reportProviderProblem(lastUpstashError, "memory_scope_full", scope);
   return fallback;
 }
 
-export async function checkRateLimit(
-  request: Request,
-  key: string,
-  limit: number,
-  windowMs: number,
-  options?: RateLimitOptions,
-) {
+/**
+ * Upstash first. When it fails, times out or refuses the command (or this
+ * instance is cooling down after an outage), the same keys and limits are
+ * counted in this instance's memory, in order, except for fail-closed
+ * scopes, which answer 503. Missing Upstash credentials are a configuration
+ * error, not an outage: they stay 503 for every scope (production preflight
+ * already fails that configuration).
+ *
+ * Returns the decisions in order, up to and including the first refusal (or
+ * UNAVAILABLE); the checks after it are not counted.
+ */
+async function upstashWithFallback(
+  checks: readonly ResolvedCheck[],
+): Promise<Array<RateLimitDecision | typeof UNAVAILABLE>> {
+  const config = readUpstashConfig();
+  if (!config) {
+    reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", rateLimitScope(checks[0]!.key));
+    return [UNAVAILABLE];
+  }
+
+  const decisions = await tryUpstash(config, checks);
+  if (decisions) return decisions;
+
+  const fallbacks: Array<RateLimitDecision | typeof UNAVAILABLE> = [];
+  for (const check of checks) {
+    const decision = fallbackDecision(check);
+    fallbacks.push(decision);
+    if (decision === UNAVAILABLE || !decision.allowed) break;
+  }
+  return fallbacks;
+}
+
+function memoryDecisions(checks: readonly ResolvedCheck[]) {
+  const decisions: RateLimitDecision[] = [];
+  for (const check of checks) {
+    const decision = memoryDecision(check.identity, check.key, check.limit, check.windowMs);
+    decisions.push(decision);
+    if (!decision.allowed) break;
+  }
+  return decisions;
+}
+
+/**
+ * Several limits for one request, in one Upstash round trip (A14-02): the
+ * same answer and the same counts as calling checkRateLimit for each check
+ * in order and stopping at the first refusal. A check after the refusing one
+ * is not counted, under every provider and in the memory fallback. Returns
+ * that first refusal (429, or 503 while the provider is unavailable) or null.
+ */
+export async function checkRateLimits(request: Request, checks: RateLimitChecks) {
+  // The type already refuses an empty batch (review N-1); a cast that slips
+  // one through fails loudly instead of silently dropping every limit.
+  if (checks.length === 0) throw new Error("checkRateLimits needs at least one check.");
   const provider = getRateLimitProviderId();
 
   if (provider === "cloudflare_waf") {
@@ -530,20 +617,35 @@ export async function checkRateLimit(
     return null;
   }
 
-  const identity = bucketIdentity(request, options);
-  const decision = provider === "upstash_redis"
-    ? await upstashWithFallback(identity, key, limit, windowMs)
-    : memoryDecision(identity, key, limit, windowMs);
+  const resolved: ResolvedCheck[] = checks.map((check) => ({
+    identity: bucketIdentity(request, check.options),
+    key: check.key,
+    limit: check.limit,
+    windowMs: check.windowMs,
+  }));
+  const decisions = provider === "upstash_redis"
+    ? await upstashWithFallback(resolved)
+    : memoryDecisions(resolved);
 
-  if (decision === UNAVAILABLE) {
-    return serviceUnavailable();
+  for (const [index, decision] of decisions.entries()) {
+    if (decision === UNAVAILABLE) {
+      return serviceUnavailable();
+    }
+    if (!decision.allowed) {
+      return tooManyRequests(decision.retryAfterSeconds ?? Math.ceil(resolved[index]!.windowMs / 1000));
+    }
   }
+  return null;
+}
 
-  if (decision.allowed) {
-    return null;
-  }
-
-  return tooManyRequests(decision.retryAfterSeconds ?? Math.ceil(windowMs / 1000));
+export async function checkRateLimit(
+  request: Request,
+  key: string,
+  limit: number,
+  windowMs: number,
+  options?: RateLimitOptions,
+) {
+  return checkRateLimits(request, [{ key, limit, windowMs, options }]);
 }
 
 export function resetInMemoryRateLimitForTests() {

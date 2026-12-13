@@ -17,6 +17,10 @@ vi.mock("@/lib/rate-limit", async (original) => {
     checkRateLimit: vi.fn((...args: Parameters<typeof actual.checkRateLimit>) => (
       limiter.real ? actual.checkRateLimit(...args) : Promise.resolve(null)
     )),
+    // A14-02: renewals check their three limits as one batch.
+    checkRateLimits: vi.fn((...args: Parameters<typeof actual.checkRateLimits>) => (
+      limiter.real ? actual.checkRateLimits(...args) : Promise.resolve(null)
+    )),
   };
 });
 vi.mock("@/lib/monitoring", async (original) => ({
