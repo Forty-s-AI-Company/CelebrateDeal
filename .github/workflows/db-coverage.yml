@@ -1,0 +1,113 @@
+name: DB coverage
+
+# F-137: the PostgreSQL suite (`npm run test:db:concurrency`) with coverage.
+# With coverage the full run takes far longer than the 20 minute step limit in
+# ci.yml, so it never runs on pull requests. It runs after a push to master and
+# on demand. No schedule: the repository is private most of the time and a
+# schedule would burn CI minutes.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Only the newest master commit is measured; an older run is dropped.
+concurrency:
+  group: db-coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Same synthetic values as ci.yml. The job starts its own disposable
+# PostgreSQL, so none of these point at a shared or deployed database.
+env:
+  NODE_OPTIONS: --max-old-space-size=5120
+  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/celebratedeal_ci?schema=public
+  DIRECT_URL: postgresql://postgres:postgres@localhost:5432/celebratedeal_ci?schema=public
+  NEXT_PUBLIC_APP_URL: https://ci.celebratedeal.local
+  JOB_SECRET: ci-job-secret-123456
+  CRON_SECRET: ci-cron-secret-123456
+  CSRF_SECRET: ci-csrf-fixture-32-bytes-safe-key
+  LIVE_CHAT_INGRESS_SECRET: ci-live-chat-ingress-secret-1234567890
+  RATE_LIMIT_PROVIDER: cloudflare_waf
+  CLOUDFLARE_ACCOUNT_ID: ci-cloudflare-account
+  CLOUDFLARE_STREAM_TOKEN: ci-cloudflare-token
+  CLOUDFLARE_STREAM_WEBHOOK_SECRET: ci-cloudflare-webhook-secret
+  PAYMENT_PROVIDER: demo
+  ALLOW_NON_PAYUNI_PROVIDERS: "1"
+  RESEND_API_KEY: ci-resend-key
+  EMAIL_FROM: CelebrateDeal CI <ci@celebratedeal.invalid>
+  SENTRY_DSN: https://ci@sentry.invalid/1
+  NEXT_PUBLIC_POSTHOG_KEY: ci-posthog-key
+  NEXT_PUBLIC_POSTHOG_HOST: https://app.posthog.com
+  RT01_D2_DISPOSABLE_DB: "true"
+
+jobs:
+  db-coverage:
+    name: PostgreSQL suite coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Import fixed Preview source for staging contract tests
+        shell: bash
+        # Checkout no longer leaves the token in .git/config (later steps run
+        # npm lifecycle scripts); this one fetch passes it for this process only.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags origin refs/pull/277/head:refs/remotes/origin/verified-wp2-source
+          test "$(git rev-parse refs/remotes/origin/verified-wp2-source)" = '9193326824b8b6bf774bdfa28e4783a1a1b8f304'
+
+      - name: Disposable PostgreSQL, dependencies, Prisma client and migrations
+        uses: ./.github/actions/ci-setup
+
+      - name: PostgreSQL concurrency tests with coverage
+        shell: bash
+        # Measurement mode: the config's global floors are skipped here. The
+        # summary step below reports the numbers and applies the optional
+        # DB_COVERAGE_MIN_* repository variables once a baseline exists.
+        env:
+          DB_COVERAGE_MEASURE_ONLY: "true"
+        run: |
+          base_url="${DATABASE_URL%\?schema=public}"
+          wp17_base_url="${base_url%/*}/celebratedeal_wp17_ci"
+          wp18_base_url="${base_url%/*}/celebratedeal_wp18_ci"
+          wp17_url="${wp17_base_url}?schema=wp17_ci"
+          wp18_url="${wp18_base_url}?schema=wp18_ci"
+          psql "$base_url" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp17_ci'
+          psql "$base_url" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp18_ci'
+          psql "$wp17_base_url" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp17_ci'
+          psql "$wp18_base_url" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp18_ci'
+          psql "$wp17_base_url" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp17_ci'
+          psql "$wp18_base_url" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp18_ci'
+          DATABASE_URL="$wp17_url" DIRECT_URL="$wp17_url" npm run db:migrate:deploy
+          DATABASE_URL="$wp18_url" DIRECT_URL="$wp18_url" npm run db:migrate:deploy
+          # Hard timeout below the job limit so the summary step still runs.
+          WP17_COVERAGE_DATABASE_URL="$wp17_url" WP17_COVERAGE_DIRECT_URL="$wp17_url" WP17_COVERAGE_DISPOSABLE_SCHEMA="wp17_ci" WP18_COVERAGE_DATABASE_URL="$wp18_url" WP18_COVERAGE_DIRECT_URL="$wp18_url" WP18_COVERAGE_DISPOSABLE_SCHEMA="wp18_ci" timeout --preserve-status 80m npx vitest run --config vitest.synthetic-db-coverage.config.ts --coverage --coverage.reporter=text-summary --coverage.reporter=json-summary
+
+      - name: Coverage summary
+        if: ${{ always() }}
+        env:
+          DB_COVERAGE_MIN_STATEMENTS: ${{ vars.DB_COVERAGE_MIN_STATEMENTS }}
+          DB_COVERAGE_MIN_BRANCHES: ${{ vars.DB_COVERAGE_MIN_BRANCHES }}
+          DB_COVERAGE_MIN_FUNCTIONS: ${{ vars.DB_COVERAGE_MIN_FUNCTIONS }}
+          DB_COVERAGE_MIN_LINES: ${{ vars.DB_COVERAGE_MIN_LINES }}
+        run: node scripts/db-coverage-summary.mjs coverage/coverage-summary.json
+
+      - name: Upload coverage report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: db-coverage-${{ github.run_attempt }}
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 14

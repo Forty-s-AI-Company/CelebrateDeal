@@ -522,3 +522,27 @@ test("GHAS-only workflows skip on a private repository unless Code Security is d
   }
   assert.deepEqual(workflow.jobs.quality.needs, ["static", "unit", "database", "release-browser", "browser-gates"]);
 });
+
+test("DB coverage workflow runs only after a master push or by hand, never on a PR or a schedule", () => {
+  const coverage = load(".github", "workflows", "db-coverage.yml");
+  // The repository is private most of the time: a schedule or a PR trigger would burn CI minutes.
+  assert.deepEqual(Object.keys(coverage.on).sort(), ["push", "workflow_dispatch"]);
+  assert.deepEqual(coverage.on.push.branches, ["master"]);
+  assert.deepEqual(coverage.permissions, { contents: "read" });
+  assert.equal(Object.keys(coverage.jobs).length, 1);
+  const job = coverage.jobs["db-coverage"];
+  assert.equal(job.permissions, undefined);
+  assert.ok(job["timeout-minutes"] >= 60 && job["timeout-minutes"] <= 120);
+  const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout.with["persist-credentials"], false);
+  assert.ok(job.steps.some((step) => step.uses === setupUses), "uses the shared disposable PostgreSQL setup");
+  const run = job.steps.find((step) => step.name === "PostgreSQL concurrency tests with coverage");
+  assert.equal(run.env.DB_COVERAGE_MEASURE_ONLY, "true");
+  assert.ok(run.run.includes("--config vitest.synthetic-db-coverage.config.ts --coverage"));
+  // The summary must still run when the tests fail.
+  const summary = job.steps.find((step) => step.name === "Coverage summary");
+  assert.equal(summary.if, "${{ always() }}");
+  // CI's own database job stays free of coverage so it keeps its 20 minute limit.
+  const ciRun = workflow.jobs.database.steps.find((step) => step.name === "PostgreSQL concurrency tests");
+  assert.ok(!ciRun.run.includes("--coverage"));
+});

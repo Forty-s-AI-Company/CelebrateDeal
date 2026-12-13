@@ -261,7 +261,7 @@ describe("createPayoutBatchAction PostgreSQL conditional settlement claim", () =
     // The only vendor-owned item is the winner's item, so no loser-created or
     // otherwise unbound payout item can remain after transaction rollback.
     expect(await database.payoutItem.count({ where: { vendorId: vendor.id } })).toBe(1);
-  }, 15_000);
+  });
 });
 
 describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", () => {
@@ -367,7 +367,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     });
     expect(savedSettlement.lockedAt).not.toBeNull();
     expect(savedCommission.status).toBe("locked");
-  }, 15_000);
+  });
 
   it("persists a paid affiliate payout outcome reference in the tenant schema with its note", async () => {
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -490,7 +490,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
       paidNetAmountCents: quote!.netPayoutAmountCents,
     });
     await expect(database.affiliateCommission.findUniqueOrThrow({ where: { id: commission.id } })).resolves.toMatchObject({ status: "paid" });
-  }, 30_000);
+  });
 
   it("settles the vendor payout without marking the separate merchant affiliate payout paid", async () => {
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -604,7 +604,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     expect(savedCommission).toMatchObject({ status: "locked" });
     expect(savedAffiliatePayout).toMatchObject({ status: "pending", outcomeReference: null, paidAt: null });
     expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ action: "mark_payout_paid" }));
-  }, 15_000);
+  });
 
   it("rolls back a paid item when its settlement is not eligible for that payout batch", async () => {
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -666,7 +666,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     await expect(database.payoutBatch.findUniqueOrThrow({ where: { id: payoutBatch.id } })).resolves.toMatchObject({ status: "exported" });
     await expect(database.settlement.findUniqueOrThrow({ where: { id: settlement.id } })).resolves.toMatchObject({ status: "locked", paidAt: null });
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
-  }, 15_000);
+  });
 
   afterEach(() => {
     // AffiliateCommissionLedgerEntry is intentionally append-only. The

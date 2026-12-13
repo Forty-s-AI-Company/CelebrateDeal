@@ -375,5 +375,5 @@ describe("live notification materialization (disposable PostgreSQL, B-3)", () =>
     expect(await rowsOf(f.vendor.id)).toEqual([]);
     // Once the registration is free the same call succeeds.
     await expect(materialize(f.input)).resolves.toMatchObject({ status: "queued" });
-  }, 30_000);
+  });
 });

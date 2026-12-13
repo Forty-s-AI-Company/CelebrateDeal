@@ -347,8 +347,8 @@ describe("support login email change: request and approval (PostgreSQL)", () => 
     // Nobody else changes.
     expect((await getDb().userSession.findUniqueOrThrow({ where: { id: bystanderSession.id } })).revokedAt).toBeNull();
     expect(await getDb().user.findUniqueOrThrow({ where: { id: bystander.id } })).toMatchObject({ email: bystander.email, passwordHash: "synthetic-only" });
-  // Three password hashes (scrypt) on top of the database work.
-  }, 30_000);
+  // Three password hashes (scrypt) on top of the database work; the shared 30s DB timeout covers it.
+  });
 
   it("never lets the requester approve, and needs the requester to still be a platform admin", async () => {
     const requester = await createAdmin();

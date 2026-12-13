@@ -180,5 +180,5 @@ describe("verifyMfaAction recovery-code PostgreSQL conditional claim", () => {
     const claimedCode = await database.userRecoveryCode.findUniqueOrThrow({ where: { id: recoveryCode.id } });
     expect(claimedCode.usedAt).toBeInstanceOf(Date);
     expect(await database.userRecoveryCode.count({ where: { userId: user.id, usedAt: { not: null } } })).toBe(1);
-  }, 15_000);
+  });
 });

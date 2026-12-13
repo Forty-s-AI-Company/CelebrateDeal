@@ -12,5 +12,5 @@ if (process.env.COURSE_LEARNING_DISPOSABLE !== "verified-loopback" || databaseUr
 export default defineConfig({
   envDir: false,
   resolve: { alias: { "@": path.resolve(__dirname, "src"), "server-only": path.resolve(__dirname, "node_modules/next/dist/compiled/server-only/empty.js") } },
-  test: { include: ["src/lib/student-course-learning.db.test.ts"], fileParallelism: false, testTimeout: 15000 },
+  test: { setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"], include: ["src/lib/student-course-learning.db.test.ts"], fileParallelism: false },
 });

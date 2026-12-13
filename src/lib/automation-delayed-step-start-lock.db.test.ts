@@ -281,7 +281,7 @@ describe("Q-13 重現：商家存檔鎖住規則列時進來的事件", () => {
     expect(runs).toHaveLength(1);
     // The saved delay (180), anchored at the event's execution log.
     expect(runs[0]).toMatchObject({ sourceExecutionLogId: log.id, anchorAt: log.createdAt, nextRunAt: new Date(log.createdAt.getTime() + 180 * MINUTE) });
-  }, 20_000);
+  });
 
   it("a save that takes the rule after the event's execution log and holds it over 2 s: the event goes on after 2 s without a run, and its log owes one", async () => {
     const f = await fixture();
@@ -305,7 +305,7 @@ describe("Q-13 重現：商家存檔鎖住規則列時進來的事件", () => {
       { source: "automation_delayed_steps", operation: "start_run_deferred" },
       { level: "warning" },
     );
-  }, 20_000);
+  });
 });
 
 describe("Q-13 修正：job 補建事件欠下的 run", () => {
@@ -346,7 +346,7 @@ describe("Q-13 修正：job 補建事件欠下的 run", () => {
     await expect(runDelayedStepWorker({ now: new Date(log.createdAt.getTime() + 181 * MINUTE), vendorId: f.vendor.id }))
       .resolves.toEqual([{ runId: run.id, status: "executed" }]);
     expect(await db.customerTagAssignment.count({ where: { vendorId: f.vendor.id, tag: "兩小時後" } })).toBe(1);
-  }, 30_000);
+  });
 
   it("leaves the log owing the run while the save still holds the rule, and creates it in a later round", async () => {
     const f = await fixture();
@@ -370,7 +370,7 @@ describe("Q-13 修正：job 補建事件欠下的 run", () => {
     const runs = await runsOf(f);
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ anchorAt: log.createdAt, nextRunAt: new Date(log.createdAt.getTime() + 240 * MINUTE) });
-  }, 30_000);
+  });
 
   it("two job rounds and a replay of the event racing on separate connections still create one run", async () => {
     const f = await fixture();
@@ -388,7 +388,7 @@ describe("Q-13 修正：job 補建事件欠下的 run", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ sourceExecutionLogId: log.id, anchorAt: log.createdAt });
     expect((await logOf(f)).delayedStepsPendingSubjectId).toBeNull();
-  }, 30_000);
+  });
 
   it("settles without a run when the rule was switched off before the job came round, and never back-fills events that owed nothing", async () => {
     // Switched off before the job came round: no run (as for the event itself).
@@ -491,7 +491,7 @@ describe("Q-13 修正：job 補建事件欠下的 run", () => {
       anchorAt: consultLog.createdAt,
       nextRunAt: new Date(consultLog.createdAt.getTime() + 180 * MINUTE),
     })]);
-  }, 30_000);
+  });
 
   it("takes form_no_show logs only from vendors holding the form_no_show grant too (NIT-3)", async () => {
     const f = await fixture({ trigger: "form_no_show", grants: [DELAYED_STEPS_GRANT] });

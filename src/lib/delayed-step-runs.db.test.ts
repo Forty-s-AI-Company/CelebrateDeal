@@ -830,7 +830,7 @@ describe("worker", () => {
   it("serves a small vendor within a few rounds while four large vendors have many due runs (MAJOR 3)", async () => {
     const { served, maxRounds } = await serveSmallVendor(0);
     expect(served, `not served within ${maxRounds} rounds`).toBe(true);
-  }, 30_000);
+  });
 
   it("serves a small vendor within the derived round bound when many more vendors have due runs (MAJOR 3)", async () => {
     const { served, maxRounds } = await serveSmallVendor(14);

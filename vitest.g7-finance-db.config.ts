@@ -39,6 +39,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     include: ["src/app/actions.payout-db.test.ts"],
     fileParallelism: false,
     env: {

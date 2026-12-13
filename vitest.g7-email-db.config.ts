@@ -36,6 +36,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     include: [suite === "delivery"
       ? "src/lib/email-delivery.db.test.ts"
       : suite === "reconciliation"

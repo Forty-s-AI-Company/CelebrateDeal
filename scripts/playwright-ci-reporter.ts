@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { classifyPublicLiveBrowserDiagnostic } from "./public-live-browser-diagnostic";
 import { classifyLiveLifecycleDiagnostic } from "./live-lifecycle-diagnostic";
@@ -168,11 +169,14 @@ function finalAnnotationStatus(test: TestCase): AnnotationStatus | null {
  */
 export default class SanitizedPlaywrightCiReporter implements Reporter {
   private readonly write: (value: string) => void;
+  // GitHub step summary file. An injected writer (tests) gets none unless it passes one.
+  private readonly summaryPath: string | undefined;
   private readonly tests = new Map<string, TestCase>();
   private globalErrors = 0;
   private readonly failedSteps = new WeakMap<TestResult, string>();
 
-  constructor(optionsOrWrite: unknown = {}) {
+  constructor(optionsOrWrite: unknown = {}, summaryPath?: string) {
+    this.summaryPath = typeof optionsOrWrite === "function" ? summaryPath : process.env.GITHUB_STEP_SUMMARY || undefined;
     this.write = typeof optionsOrWrite === "function"
       ? optionsOrWrite as (value: string) => void
       : (value) => process.stdout.write(value);
@@ -270,6 +274,16 @@ export default class SanitizedPlaywrightCiReporter implements Reporter {
       this.write(`playwright failed tests (${failures.length}):
 ${failures.map((entry) => `  FAILED ${entry}
 `).join("")}`);
+    }
+
+    if (failures.length > 0 && this.summaryPath) {
+      // The same sanitized list on the run page, so failing files show without opening the log.
+      const rows = failures.map((entry) => `- \`${entry}\`\n`).join("");
+      try {
+        fs.appendFileSync(this.summaryPath, `### Playwright 失敗的測試（${failures.length}）\n\n${rows}\n`);
+      } catch {
+        // The log list above stays the source of truth; a summary write failure must not mask results.
+      }
     }
 
     const status = result.status === "passed" || result.status === "failed" || result.status === "timedout" || result.status === "interrupted"

@@ -65,7 +65,10 @@ const coverage = {
   exclude: ["**/*.test.{ts,tsx,mjs}", "**/*.d.ts"],
   reporter: ["text", "json-summary"],
   reportsDirectory: "coverage",
-  thresholds: {
+  // .github/workflows/db-coverage.yml runs in measurement mode first: it sets
+  // DB_COVERAGE_MEASURE_ONLY=true and gates through scripts/db-coverage-summary.mjs
+  // floors instead, until a CI baseline exists. Without it these floors apply.
+  thresholds: process.env.DB_COVERAGE_MEASURE_ONLY === "true" ? undefined : {
     statements: 63,
     branches: 57,
     functions: 60,

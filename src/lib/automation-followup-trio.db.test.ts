@@ -408,7 +408,7 @@ describe("一鍵套用追單三件套 (WO-B5)", () => {
     expect(result).toEqual({ status: "error", message: "規則正在被其他人修改或執行，這次沒有建立或補回任何規則。請稍後再按一次「一鍵套用」。" });
     await expect(db.automationRuleStep.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
     await expect(db.auditLog.count({ where: { vendorId: t.vendor.id, action: "restore_automation_followup_trio_step" } })).resolves.toBe(0);
-  }, 30_000);
+  });
 
   it("review m-3: one failure leaves no rule, step or audit log of the press", async () => {
     const t = await tenant();
