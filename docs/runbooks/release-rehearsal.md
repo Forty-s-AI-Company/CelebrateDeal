@@ -152,8 +152,14 @@ gh workflow run staging-release-rehearsal.yml --ref master -f rollback_target_sh
 - `ALTER TYPE … ADD VALUE`（`ENUM_ADD_VALUE`：新程式寫入新的 enum 值，舊 Prisma Client 讀到會出錯）。
 - 建立、取代、修改或刪除 trigger 或 function（`TRIGGER`、`FUNCTION`）。只做檢查的 `DO … RAISE EXCEPTION` 區塊不算。
 - 刪除 unique 索引（`DROP_UNIQUE_INDEX`：舊程式的 `upsert`、`ON CONFLICT` 或靠 P2002 防重複的寫法會出錯或寫出重複資料）。名稱是歷史裡 `CREATE UNIQUE INDEX` 建的，或以 `_key` 結尾，就當成 unique。
+- 權限與資料列安全（A14-04）：`REVOKE`（`REVOKE`：舊程式可能靠這個權限讀寫，包括經由 `PUBLIC` 取得的）、`FORCE ROW LEVEL SECURITY`（`FORCE_ROW_LEVEL_SECURITY`：程式用表擁有者連線，原本不受 policy 限制，FORCE 之後會被擋）、`CREATE`／`ALTER`／`DROP POLICY`（`POLICY`）。這三類只作用在同一支 migration 新建的表時不算（舊程式不會碰它不知道的表）；寫在 `EXECUTE format('… %I …')` 裡、看不出是哪張表的，一律算。
+- 擋住刪除的外鍵（`FOREIGN_KEY_RESTRICT_EXISTING_TABLE`，A14-04）：指向**既有表**的外鍵，`ON DELETE` 是 `RESTRICT`、`NO ACTION` 或沒寫（預設就是 NO ACTION）。新程式把資料連到既有表的某一列之後，舊程式刪那一列會失敗。新表或既有表加的、`CREATE TABLE` 裡寫的、`ADD COLUMN … REFERENCES` 都算；`ON DELETE CASCADE`／`SET NULL`／`SET DEFAULT`，或指向同一支 migration 新建的表，不算。
+- 其他會讓舊程式找不到或用不了的變更（A14-04）：`OWNER TO`、`REASSIGN`／`DROP OWNED`、建立／修改／刪除角色、`SET ROLE`（`OWNER_OR_ROLE_CHANGE`）；`ALTER … SET SCHEMA`（`SET_SCHEMA`）；rule（`RULE`）；`ENABLE TRIGGER`（併入 `TRIGGER`）；`DROP SEQUENCE`／`VIEW`／`DOMAIN`／`EXTENSION`（`DROP_OTHER_OBJECT`）；`ALTER SEQUENCE`／`DOMAIN`（`ALTER_SEQUENCE_OR_DOMAIN`）；`ALTER CONSTRAINT`（`ALTER_CONSTRAINT`）；欄位 identity／generated 的新增、修改或移除（`COLUMN_IDENTITY_OR_GENERATED`）。
+- 判斷「新建的表」時，`CREATE TABLE IF NOT EXISTS` 不算（那張表可能早就存在）；`ALTER TABLE %I`（`format()` 佔位符）當成既有表。
 
-**刻意不偵測**：刪除非 unique 的索引（`DROP INDEX` 一般索引）。Prisma Client 從不指名索引，舊程式只會換一個查詢計畫，不會出錯（例如 A13-03 的 `20261212130100`，仍登記為 `compatible` 說明原因）。另外，新增表、可為 NULL 的新欄位、一般索引、資料修正也不偵測。偵測看不出的不相容（例如舊程式寫入的值剛好違反新的 CHECK）要靠作者登記。
+**刻意不偵測**：刪除非 unique 的索引（`DROP INDEX` 一般索引）。Prisma Client 從不指名索引，舊程式只會換一個查詢計畫，不會出錯（例如 A13-03 的 `20261212130100`，仍登記為 `compatible` 說明原因）。另外，新增表、可為 NULL 的新欄位、一般索引、資料修正也不偵測。以下也刻意不偵測（A14-04）：既有表 `ENABLE ROW LEVEL SECURITY`（程式以表擁有者連線、沒有 FORCE，`20261020090000` 已對全部表開啟）、`SET DEFAULT`（舊程式不帶這個欄位時只會拿到另一個它的 schema 本來就允許的值）、`GRANT`、`VALIDATE CONSTRAINT`（`NOT VALID` 的限制本來就已經擋新的寫入）、`DISABLE TRIGGER`／`DISABLE RULE`。偵測看不出的不相容（例如舊程式寫入的值剛好違反新的 CHECK）要靠作者登記。
+
+A14-04 加入上述偵測時，對全部 migration 重掃：2026-11-01 之後新命中的只有 `20261113150000_email_sequences` 與 `20261124100000_discount_codes`（都是新表的外鍵 `RESTRICT` 指向既有表），審查後登記為 `compatible`（舊程式沒有刪除那些既有表資料的路徑，原因寫在登記檔）；最近 40 條 migration 的回滾窗口沒有因此多出 `BLOCKED_*`。
 
 - 預期：`REHEARSAL_ROLLBACK_TARGET <40 碼>`、`REHEARSAL_ROLLBACK_MIGRATIONS_BETWEEN <數字>`、每條一行 `REHEARSAL_ROLLBACK_MIGRATION <名稱> <判斷> [語句]`，最後 `REHEARSAL_ROLLBACK_CHECK_PASS`。Summary 會列出每一條與登記說明。**兩者之間沒有 migration 時也會通過，但這次只驗到舊程式本身，沒有驗到新 schema**（Summary 會寫出來）。
 - 失敗（後面所有 job 都不跑，測試站沒有任何變更）：

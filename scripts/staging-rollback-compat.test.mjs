@@ -56,12 +56,78 @@ test("destructive statements are found outside comments, inside EXECUTE strings,
   assert.deepEqual(destructiveFindings('DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_idx";'), []);
   assert.deepEqual(destructiveFindings('DROP INDEX "A_x_key";'), ["DROP_UNIQUE_INDEX"]);
   assert.deepEqual(destructiveFindings('DROP INDEX "a_partial_unique";', { uniqueIndexNames: uniqueIndexNamesIn('CREATE UNIQUE INDEX "a_partial_unique" ON "A"("x") WHERE "x" IS NOT NULL;') }), ["DROP_UNIQUE_INDEX"]);
-  // A new table's own FKs and unique indexes, DO blocks that only check, and data fixes are not flagged.
-  assert.deepEqual(destructiveFindings('CREATE TABLE "N" ("id" TEXT NOT NULL); ALTER TABLE "N" ADD CONSTRAINT "N_a_fkey" FOREIGN KEY ("id") REFERENCES "A"("id"); CREATE UNIQUE INDEX "N_id_key" ON "N"("id");'), []);
+  // A new table's own FKs (one that lets the existing row go) and unique indexes, DO blocks that only
+  // check, and data fixes are not flagged.
+  assert.deepEqual(destructiveFindings('CREATE TABLE "N" ("id" TEXT NOT NULL); ALTER TABLE "N" ADD CONSTRAINT "N_a_fkey" FOREIGN KEY ("id") REFERENCES "A"("id") ON DELETE CASCADE; CREATE UNIQUE INDEX "N_id_key" ON "N"("id");'), []);
   assert.deepEqual(destructiveFindings("DO $$ BEGIN IF NOT FOUND THEN RAISE EXCEPTION 'missing index'; END IF; END $$; UPDATE \"A\" SET \"x\" = 1;"), []);
   // A `--` inside a string is text, so the statement after it is still checked (review NIT-1).
   assert.deepEqual(destructiveFindings("SELECT '--'; DROP TABLE \"T\";"), ["DROP_TABLE"]);
   assert.deepEqual(destructiveFindings("SELECT 'it''s -- fine'; /* DROP TABLE x; */ SELECT 1;"), []);
+});
+
+test("A14-04: privilege, row level security, foreign key and object changes are flagged, a new table's own are not", () => {
+  const NEW = 'CREATE TABLE "N" ("id" TEXT NOT NULL, "vendorId" TEXT NOT NULL);';
+  const cases = [
+    // REVOKE: older code may rely on the privilege (directly or through PUBLIC).
+    ['REVOKE ALL PRIVILEGES ON TABLE "Vendor" FROM PUBLIC;', ["REVOKE"]],
+    ['REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM anon;', ["REVOKE"]],
+    ['ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon;', ["REVOKE"]],
+    ['REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC;', ["REVOKE"]],
+    ["DO $$ BEGIN EXECUTE format('REVOKE ALL ON TABLE %I FROM %I', 'Vendor', 'anon'); END $$;", ["REVOKE"]],
+    [`${NEW} REVOKE ALL ON TABLE "N" FROM anon, authenticated;`, []],
+    ['GRANT SELECT ON TABLE "Vendor" TO anon;', []],
+    // FORCE ROW LEVEL SECURITY: the owner the application connects as becomes subject to policies.
+    ['ALTER TABLE "Vendor" FORCE ROW LEVEL SECURITY;', ["FORCE_ROW_LEVEL_SECURITY"]],
+    ["DO $$ BEGIN EXECUTE format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', 'public', 'Vendor'); END $$;", ["FORCE_ROW_LEVEL_SECURITY"]],
+    [`${NEW} ALTER TABLE "N" ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;`, []],
+    ['ALTER TABLE "Vendor" ENABLE ROW LEVEL SECURITY; ALTER TABLE "Vendor" NO FORCE ROW LEVEL SECURITY;', []],
+    // CREATE / ALTER / DROP POLICY on an existing table.
+    ['CREATE POLICY "vendor_read" ON "Vendor" FOR SELECT TO authenticated USING (true);', ["POLICY"]],
+    ['DROP POLICY IF EXISTS "vendor_read" ON public."Vendor";', ["POLICY"]],
+    ["DO $$ BEGIN EXECUTE format('CREATE POLICY %I ON %I USING (false)', 'p', 'Vendor'); END $$;", ["POLICY"]],
+    [`${NEW} CREATE POLICY "n_read" ON "N" FOR SELECT USING (true); ALTER POLICY "n_read" ON public."N" USING (false);`, []],
+    // A foreign key that refuses the delete, pointing at an existing table.
+    [`${NEW} ALTER TABLE "N" ADD CONSTRAINT "N_vendorId_fkey" FOREIGN KEY ("vendorId") REFERENCES "Vendor"("id") ON DELETE RESTRICT ON UPDATE CASCADE;`, ["FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]],
+    [`${NEW} ALTER TABLE "N" ADD CONSTRAINT "N_vendorId_fkey" FOREIGN KEY ("vendorId") REFERENCES "Vendor"("id");`, ["FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]],
+    ['CREATE TABLE "M" ("id" TEXT, "vendorId" TEXT REFERENCES "Vendor"("id") ON UPDATE CASCADE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED);', ["FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]],
+    ['ALTER TABLE "Live" ADD COLUMN "videoId" TEXT REFERENCES "Video"("id");', ["FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]],
+    [`${NEW} ALTER TABLE "N" ADD CONSTRAINT "N_vendorId_fkey" FOREIGN KEY ("vendorId") REFERENCES "Vendor"("id") ON UPDATE RESTRICT ON DELETE CASCADE NOT VALID;`, []],
+    [`${NEW} ALTER TABLE "N" ADD CONSTRAINT "N_vendorId_fkey" FOREIGN KEY ("vendorId", "id") REFERENCES "Vendor"("id", "x") ON DELETE SET NULL ("vendorId");`, []],
+    [`${NEW} CREATE TABLE "O" ("nId" TEXT NOT NULL REFERENCES "N"("id") ON DELETE RESTRICT);`, []],
+    ['GRANT REFERENCES ON "Vendor" TO authenticated;', []],
+    // Owner and role changes.
+    ['ALTER TABLE "Vendor" OWNER TO "reporting";', ["OWNER_OR_ROLE_CHANGE"]],
+    ['SET ROLE "migrator"; CREATE TABLE "N" ("id" TEXT);', ["OWNER_OR_ROLE_CHANGE"]],
+    ["UPDATE \"VendorMember\" SET role = 'admin' WHERE \"id\" = 'x';", []],
+    // Moving an object to another schema.
+    ['ALTER TABLE "Vendor" SET SCHEMA archive;', ["SET_SCHEMA"]],
+    ["SET search_path TO public; SET SCHEMA 'public';", []],
+    // Rules and enabling a trigger.
+    ['CREATE RULE "no_delete" AS ON DELETE TO "Vendor" DO INSTEAD NOTHING;', ["RULE"]],
+    ['ALTER TABLE "Vendor" ENABLE ALWAYS TRIGGER "vendor_guard";', ["TRIGGER"]],
+    ['ALTER TABLE "Vendor" DISABLE TRIGGER "vendor_guard"; ALTER TABLE "Vendor" DISABLE RULE "no_delete";', []],
+    // Other objects older code may use.
+    ['DROP VIEW IF EXISTS "vendor_summary"; DROP SEQUENCE "s";', ["DROP_OTHER_OBJECT"]],
+    ['CREATE VIEW "vendor_summary" AS SELECT 1; CREATE SEQUENCE "s";', []],
+    ['ALTER SEQUENCE "s" MAXVALUE 10;', ["ALTER_SEQUENCE_OR_DOMAIN"]],
+    ['ALTER TABLE "A" ALTER CONSTRAINT "A_b_fkey" NOT DEFERRABLE;', ["ALTER_CONSTRAINT"]],
+    ['ALTER TABLE "A" VALIDATE CONSTRAINT "A_b_fkey";', []],
+    ['ALTER TABLE "A" ALTER COLUMN "id" ADD GENERATED ALWAYS AS IDENTITY;', ["COLUMN_IDENTITY_OR_GENERATED"]],
+    ['ALTER TABLE "A" ALTER COLUMN "id" DROP IDENTITY IF EXISTS;', ["COLUMN_IDENTITY_OR_GENERATED"]],
+    ["ALTER TABLE \"A\" ALTER COLUMN \"status\" SET DEFAULT 'pending', ADD COLUMN \"n\" INTEGER GENERATED ALWAYS AS IDENTITY;", []],
+    // CREATE TABLE IF NOT EXISTS may name an existing table; a format() placeholder is never a new table.
+    ['CREATE TABLE IF NOT EXISTS "A" ("id" TEXT); ALTER TABLE "A" ADD CONSTRAINT "A_id_check" CHECK ("id" <> \'\');', ["ADD_CONSTRAINT_EXISTING_TABLE"]],
+    ["DO $$ BEGIN EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I CHECK (true)', 'A', 'c'); END $$;", ["ADD_CONSTRAINT_EXISTING_TABLE"]],
+  ];
+  for (const [sql, expected] of cases) assert.deepEqual(destructiveFindings(sql), expected, sql);
+  // Unregistered, each of them blocks the rollback like any other finding.
+  const sqlWith = (prefix, expected) => cases.find(([sql, codes]) => sql.startsWith(prefix) && codes.join() === expected.join())[0];
+  const evaluated = evaluateRollbackMigrations([
+    { name: "20261201000000_revoke", sql: sqlWith("REVOKE", ["REVOKE"]) },
+    { name: "20261202000000_fk", sql: sqlWith(NEW, ["FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]) },
+    { name: "20261203000000_new_table_policy", sql: sqlWith(`${NEW} CREATE POLICY`, []) },
+  ], new Set(), new Map());
+  assert.deepEqual(evaluated.migrations.map((item) => item.status), ["BLOCKED_UNREVIEWED", "BLOCKED_UNREVIEWED", "NOT_FLAGGED"]);
 });
 
 const NAME_A = "20261201000000_a";

@@ -49,28 +49,61 @@ const fail = (code, detail) => { throw new RollbackCheckError(code, detail); };
  *
  * Deliberately NOT flagged: DROP INDEX of a non-unique index (Prisma Client never names an index,
  * so older code only gets another query plan), plain CREATE INDEX, CREATE TABLE and nullable
- * ADD COLUMN, DO blocks that only check or RAISE, and data fixes (UPDATE/INSERT/DELETE).
+ * ADD COLUMN, DO blocks that only check or RAISE, and data fixes (UPDATE/INSERT/DELETE). Also
+ * (A14-04): ENABLE ROW LEVEL SECURITY (the application connects as the table owner and no table
+ * is FORCEd, 20261020090000_enable_rls_all_tables), ALTER COLUMN ... SET DEFAULT (older code that
+ * omits the column only gets another value its schema already allows), GRANT, VALIDATE CONSTRAINT
+ * (the NOT VALID constraint already applied to every write), DISABLE TRIGGER/RULE, and a new
+ * table's own policies, FORCE and REVOKE (older code never touches a table it does not know).
+ *
+ * A14-04 (A13-01 review MINOR-1) added the privilege, row-level-security, foreign-key and object
+ * blind spots: REVOKE, FORCE ROW LEVEL SECURITY, CREATE/ALTER/DROP POLICY, a foreign key whose
+ * ON DELETE is RESTRICT or NO ACTION (the default) pointing at an existing table, owner or role
+ * changes, SET SCHEMA, CREATE/ALTER/DROP/ENABLE RULE, ENABLE TRIGGER, DROP of a sequence, view,
+ * domain or extension, ALTER SEQUENCE/DOMAIN/CONSTRAINT, and identity or generated changes.
  */
 export const DESTRUCTIVE_PATTERNS = Object.freeze([
   ["DROP_TABLE", /\bDROP\s+TABLE\b/iu],
   ["DROP_COLUMN", /\bDROP\s+COLUMN\b/iu],
   ["DROP_TYPE", /\bDROP\s+TYPE\b/iu],
   ["DROP_SCHEMA", /\bDROP\s+SCHEMA\b/iu],
+  ["DROP_OTHER_OBJECT", /\bDROP\s+(?:SEQUENCE|VIEW|MATERIALIZED\s+VIEW|DOMAIN|EXTENSION)\b/iu],
   ["TRUNCATE", /\bTRUNCATE\b/iu],
   ["RENAME", /\bRENAME\b/iu],
+  ["SET_SCHEMA", /\bALTER\b[^;]*?\bSET\s+SCHEMA\b/iu],
   ["SET_NOT_NULL", /\bSET\s+NOT\s+NULL\b/iu],
   ["DROP_NOT_NULL", /\bDROP\s+NOT\s+NULL\b/iu],
   ["DROP_DEFAULT", /\bDROP\s+DEFAULT\b/iu],
   ["DROP_CONSTRAINT", /\bDROP\s+CONSTRAINT\b/iu],
+  ["ALTER_CONSTRAINT", /\bALTER\s+CONSTRAINT\b/iu],
+  ["COLUMN_IDENTITY_OR_GENERATED", /\b(?:ADD|SET|DROP)\s+(?:GENERATED|IDENTITY|EXPRESSION)\b/iu],
+  ["ALTER_SEQUENCE_OR_DOMAIN", /\bALTER\s+(?:SEQUENCE|DOMAIN)\b/iu],
   ["ENUM_ADD_VALUE", /\bALTER\s+TYPE\b[^;]*?\bADD\s+VALUE\b/iu],
-  ["TRIGGER", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?|DROP\s+|ALTER\s+)TRIGGER\b/iu],
+  ["TRIGGER", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?|DROP\s+|ALTER\s+|ENABLE\s+(?:ALWAYS\s+|REPLICA\s+)?)TRIGGER\b/iu],
+  ["RULE", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?|DROP\s+|ALTER\s+|ENABLE\s+(?:ALWAYS\s+|REPLICA\s+)?)RULE\b/iu],
   ["FUNCTION", /\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?|DROP\s+|ALTER\s+)(?:FUNCTION|PROCEDURE)\b/iu],
+  // Who owns or may use an object: older code connects as one role and loses access.
+  ["OWNER_OR_ROLE_CHANGE", /\bOWNER\s+TO\b|\b(?:REASSIGN|DROP)\s+OWNED\b|\b(?:CREATE|ALTER|DROP)\s+(?:ROLE|USER|GROUP)\b(?!\s+MAPPING\b)|\bSET\s+(?:(?:LOCAL|SESSION)\s+)?(?:ROLE|SESSION\s+AUTHORIZATION)\b(?!\s*=)/iu],
 ]);
 
 const IDENT = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
 const QUALIFIED = String.raw`${IDENT}(?:\s*\.\s*${IDENT})?`;
-const CREATE_TABLE = new RegExp(String.raw`\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED})`, "giu");
-const ALTER_TABLE = new RegExp(String.raw`\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${QUALIFIED})`, "giu");
+/** A format() placeholder for a table name (`%I`, `%I.%I`): the table is unknown, so it counts as existing. */
+const PLACEHOLDER = String.raw`%[IsL](?:\s*\.\s*%[IsL])?`;
+// CREATE TABLE IF NOT EXISTS may name a table that already exists, so it does not count as new.
+const CREATE_TABLE = new RegExp(String.raw`\bCREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:TEMPORARY|TEMP)\s+|UNLOGGED\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED})`, "giu");
+const ALTER_TABLE = new RegExp(String.raw`\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${QUALIFIED}|${PLACEHOLDER})`, "giu");
+/** FORCE (not NO FORCE) ROW LEVEL SECURITY: the owner the application connects as becomes subject to policies. */
+const FORCE_RLS = /(?<!\bNO\s+)\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b/giu;
+const POLICY_KEYWORD = /\b(?:CREATE|ALTER|DROP)\s+POLICY\b/giu;
+const POLICY_TARGET = new RegExp(String.raw`(?:CREATE|ALTER|DROP)\s+POLICY\s+(?:IF\s+EXISTS\s+)?${IDENT}\s+ON\s+(${QUALIFIED})`, "iuy");
+const REVOKE_KEYWORD = /\bREVOKE\b/giu;
+/** REVOKE ... ON [TABLE] t[, u] FROM ...; ON ALL TABLES, SEQUENCE, FUNCTION, SCHEMA etc. do not match and stay flagged. */
+const REVOKE_TABLES = new RegExp(String.raw`REVOKE\b[^;]*?\bON\s+(?:TABLE\s+)?(${QUALIFIED}(?:\s*,\s*${QUALIFIED})*)\s+FROM\b`, "iuy");
+const FK_OPTION = String.raw`(?:MATCH\s+(?:FULL|PARTIAL|SIMPLE)|ON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT)(?:\s*\([^()]*\))?|NOT\s+DEFERRABLE|DEFERRABLE|INITIALLY\s+(?:DEFERRED|IMMEDIATE)|NOT\s+VALID)`;
+/** REFERENCES <table> [(columns)] [options]; `GRANT REFERENCES ON ...` is a privilege, not a foreign key. */
+const REFERENCES = new RegExp(String.raw`\bREFERENCES\s+(?!ON\b)(${QUALIFIED}|${PLACEHOLDER})\s*(?:\([^()]*\))?((?:\s*${FK_OPTION})*)`, "giu");
+const ON_DELETE = /\bON\s+DELETE\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT)\b/iu;
 const CREATE_UNIQUE_INDEX = new RegExp(String.raw`\bCREATE\s+UNIQUE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(${IDENT})\s+ON\s+(?:ONLY\s+)?(${QUALIFIED})`, "giu");
 const DROP_INDEX = new RegExp(String.raw`\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(${QUALIFIED}(?:\s*,\s*${QUALIFIED})*)`, "giu");
 const ADD_CONSTRAINT = /\bADD\s+(?:CONSTRAINT\b|CHECK\b|UNIQUE\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|EXCLUDE\b)/iu;
@@ -159,10 +192,34 @@ export function uniqueIndexNamesIn(sql) {
 export function destructiveFindings(sql, { uniqueIndexNames = new Set() } = {}) {
   const statements = sqlStatements(sql);
   const created = new Set();
-  for (const statement of statements) for (const match of statement.matchAll(CREATE_TABLE)) created.add(identifierKey(match[1]));
+  for (const statement of statements) for (const match of statement.matchAll(CREATE_TABLE)) if (!match[1]) created.add(identifierKey(match[2]));
+  // A placeholder (`%I`) or an unparsable name is never a table this migration created.
+  const isNew = (name) => !/^%/u.test(name) && created.has(identifierKey(name));
   const found = new Set();
   for (const statement of statements) {
     for (const [code, pattern] of DESTRUCTIVE_PATTERNS) if (pattern.test(statement)) found.add(code);
+    // A new RLS policy (or a changed or dropped one) on an existing table; only a new table's own is safe.
+    for (const match of statement.matchAll(POLICY_KEYWORD)) {
+      POLICY_TARGET.lastIndex = match.index;
+      const target = POLICY_TARGET.exec(statement);
+      if (!target || !isNew(target[1])) found.add("POLICY");
+    }
+    // REVOKE takes privileges older code may rely on (directly or through PUBLIC); only a new table's own is safe.
+    for (const match of statement.matchAll(REVOKE_KEYWORD)) {
+      REVOKE_TABLES.lastIndex = match.index;
+      const target = REVOKE_TABLES.exec(statement);
+      const tables = target ? [...target[1].matchAll(new RegExp(QUALIFIED, "gu"))].map((item) => item[0]) : [];
+      if (tables.length === 0 || !tables.every(isNew)) found.add("REVOKE");
+    }
+    // A foreign key that refuses the delete (RESTRICT, NO ACTION or no ON DELETE at all) pointing at an
+    // existing table: older code deleting a row there fails once newer code linked a row to it. A key
+    // pointing at a table this migration creates only guards rows older code never deletes.
+    for (const match of statement.matchAll(REFERENCES)) {
+      const onDelete = ON_DELETE.exec(match[2]);
+      const refuses = !onDelete || /^(?:RESTRICT|NO\s+ACTION)$/iu.test(onDelete[1]);
+      if (refuses && !isNew(match[1])) found.add("FOREIGN_KEY_RESTRICT_EXISTING_TABLE");
+    }
+    let forceOnNewTables = 0;
     for (const match of statement.matchAll(DROP_INDEX)) {
       for (const name of match[1].split(",")) {
         const key = identifierKey(name.trim());
@@ -170,18 +227,21 @@ export function destructiveFindings(sql, { uniqueIndexNames = new Set() } = {}) 
       }
     }
     for (const match of statement.matchAll(CREATE_UNIQUE_INDEX)) {
-      if (!created.has(identifierKey(match[2]))) found.add("ADD_UNIQUE_INDEX_EXISTING_TABLE");
+      if (!isNew(match[2])) found.add("ADD_UNIQUE_INDEX_EXISTING_TABLE");
     }
     const alters = [...statement.matchAll(ALTER_TABLE)];
     for (const [position, match] of alters.entries()) {
       const body = statement.slice(match.index + match[0].length, alters[position + 1]?.index ?? statement.length);
-      const existing = !created.has(identifierKey(match[1]));
+      const existing = !isNew(match[1]);
+      if (!existing) forceOnNewTables += [...body.matchAll(FORCE_RLS)].length;
       if (existing && ADD_CONSTRAINT.test(body)) found.add("ADD_CONSTRAINT_EXISTING_TABLE");
       if (COLUMN_TYPE_CHANGE.test(body)) found.add("COLUMN_TYPE_CHANGE");
       for (const clause of body.matchAll(ADD_COLUMN_CLAUSE)) {
         if (/\bNOT\s+NULL\b/iu.test(clause[0]) && !/\bDEFAULT\b/iu.test(clause[0])) found.add("ADD_COLUMN_NOT_NULL_WITHOUT_DEFAULT");
       }
     }
+    // FORCE ROW LEVEL SECURITY anywhere but on a table this migration creates (also inside EXECUTE format).
+    if ([...statement.matchAll(FORCE_RLS)].length > forceOnNewTables) found.add("FORCE_ROW_LEVEL_SECURITY");
   }
   return [...found].sort();
 }
