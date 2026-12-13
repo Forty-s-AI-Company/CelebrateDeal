@@ -239,7 +239,7 @@ describe("deleting a rule while it runs (review M1)", () => {
     expect(await deletion).toBe("redirect:/settings/automations?error=delete_has_history");
     expect(await db.automationRule.count({ where: { id: a.rule.id } })).toBe(1);
     expect(await db.automationExecutionLog.count({ where: { ruleId: a.rule.id } })).toBe(1);
-  }, 20_000);
+  });
 
   it("lets an execution that starts during the delete skip the deleted rule and run the event's other rules", async () => {
     const a = await tenant();
@@ -275,7 +275,7 @@ describe("deleting a rule while it runs (review M1)", () => {
     expect(await db.automationRule.count({ where: { id: a.rule.id } })).toBe(0);
     expect(await db.customerTagAssignment.findMany({ where: { vendorId: a.vendor.id }, select: { tag: true } })).toEqual([{ tag: "第二條" }]);
     expect(await db.emailDelivery.count({ where: { vendorId: a.vendor.id } })).toBe(0);
-  }, 20_000);
+  });
 
   it("gives up after the lock timeout while the rule stays locked and answers delete_busy", async () => {
     const a = await tenant();
@@ -306,7 +306,7 @@ describe("deleting a rule while it runs (review M1)", () => {
     expect(Date.now() - started).toBeLessThan(12_000);
     expect(await db.automationRule.count({ where: { id: a.rule.id } })).toBe(1);
     expect(await db.auditLog.count({ where: { vendorId: a.vendor.id, action: "delete_automation_rule" } })).toBe(0);
-  }, 20_000);
+  });
 });
 
 describe("hidden automation triggers on stored rules (F-4 gap 2)", () => {

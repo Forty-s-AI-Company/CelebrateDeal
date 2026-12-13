@@ -19,6 +19,7 @@ export default defineConfig({
   envDir: false,
   resolve: { alias: { "@": path.resolve(__dirname, "src"), "server-only": path.resolve(__dirname, "node_modules/next/dist/compiled/server-only/empty.js") } },
   test: {
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     include: [
       "src/lib/form-submission-verification.db.test.ts",
       "src/app/api/form-submissions/route.db.test.ts",

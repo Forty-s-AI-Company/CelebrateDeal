@@ -502,5 +502,5 @@ describe("concurrency with an owner adding a LINE-notified voucher step", () => 
     await expect(db.automationRule.findUniqueOrThrow({ where: { id: r.id } })).resolves.toMatchObject({ isActive: false });
     await expect(db.automationRuleStep.findMany({ where: { ruleId: r.id }, select: { delayMinutes: true } })).resolves.toEqual([{ delayMinutes: 60 }]);
     await expect(db.auditLog.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(0);
-  }, 20_000);
+  });
 });

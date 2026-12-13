@@ -320,7 +320,7 @@ describe("A2-08 請求路徑：商家存檔持有規則列 5 秒", () => {
       { source: "automation_dispatch", operation: "claim_deferred" },
       { level: "warning" },
     );
-  }, 30_000);
+  });
 
   it("a consultation booking and a no-show give up the same way", async () => {
     for (const trigger of ["consultation_booked", "consultation_no_show"] as const) {
@@ -355,7 +355,7 @@ describe("A2-08 請求路徑：商家存檔持有規則列 5 秒", () => {
     }
     await expect(dispatched).resolves.toEqual([{ ruleId: f.rule.id, status: "completed" }]);
     expect(await deferredRows(f.vendor.id)).toEqual([]);
-  }, 30_000);
+  });
 });
 
 describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
@@ -379,7 +379,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     expect(await logsOf(f)).toHaveLength(1);
     expect(await tagsOf(f)).toBe(1);
     expect(await db.delayedStepRun.count({ where: { vendorId: f.vendor.id } })).toBe(1);
-  }, 30_000);
+  });
 
   it("keeps the row while the save still holds the rule (attempt not counted), then runs it once released", async () => {
     const f = await fixture();
@@ -514,7 +514,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     for (const call of monitoring.captureOperationalError.mock.calls) expect(Object.keys(call[1] as object).sort()).toEqual(["operation", "source"]);
     outage.mockRestore();
     expect(await logsOf(f)).toEqual([]);
-  }, 30_000);
+  });
 
   it("a claim that stopped mid-run elsewhere: the row is kept without an attempt, then the stale claim is finished once (#671 review MINOR-2)", async () => {
     const f = await fixture();
@@ -550,7 +550,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     expect(await deferredRows(f.vendor.id)).toEqual([]);
     await expect(liveEvent(f, lead)).resolves.toEqual([{ ruleId: f.rule.id, status: "duplicate" }]);
     expect(await logsOf(f)).toHaveLength(1);
-  }, 30_000);
+  });
 
   /**
    * R-1: a claim made under version v (another process, or an earlier round)
@@ -587,7 +587,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     expect(await logsOf(f)).toEqual([expect.objectContaining({ id: claimed.id, status: "running" })]);
     expect(await tagsOf(f)).toBe(0);
     expect(await deferredRows(f.vendor.id)).toEqual([expect.objectContaining({ attempts: 0 })]);
-  }, 30_000);
+  });
 
   it("a stale claim under the old version after a save bumped it: the row is settled and reported, never run again (#671 re-review R-1)", async () => {
     const f = await fixture();
@@ -607,7 +607,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     // Nothing later runs it under the new version either.
     await expect(runDeferredAutomationDispatches({ vendorId: f.vendor.id })).resolves.toEqual({ expired: 0, results: [] });
     expect(await logsOf(f)).toHaveLength(1);
-  }, 30_000);
+  });
 
   it("a rule switched off and on again after the save that deferred it does not run late for that event (#671 review MINOR-3)", async () => {
     const deferredAgo = async (f: Fixture) => {
@@ -635,7 +635,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     expect(await tagsOf(toggled)).toBe(0);
     expect(await deferredRows(toggled.vendor.id)).toEqual([]);
     expect(DEFERRED_DISPATCH_SAVE_GRACE_MS).toBe(75_000);
-  }, 30_000);
+  });
 
   it("the funnel editor's save that bumped the version while the event was deferred: the new version runs once, one log (#671 review MINOR-4)", async () => {
     const f = await fixture();
@@ -660,7 +660,7 @@ describe("A2-08 job：鎖釋放後補跑，只執行一次", () => {
     await expect(liveEvent(f, lead)).resolves.toEqual([{ ruleId: f.rule.id, status: "duplicate" }]);
     await expect(runDeferredAutomationDispatches({ vendorId: f.vendor.id })).resolves.toEqual({ expired: 0, results: [] });
     expect(await logsOf(f)).toHaveLength(1);
-  }, 30_000);
+  });
 });
 
 describe("A2-08 跨租戶", () => {
@@ -722,7 +722,7 @@ describe("A2-08 跨租戶", () => {
       INSERT INTO "AutomationDeferredDispatch" ("id", "vendorId", "ruleId", "trigger", "subjectId")
       VALUES (${randomUUID()}, ${f.vendor.id}, ${f.rule.id}, 'viewer_watch_progress', ${lead.id})
     `).rejects.toThrow(/AutomationDeferredDispatch_trigger_check/);
-  }, 30_000);
+  });
 });
 
 describe("A2-08 payment_paid（付款 webhook 之後的自動化）", () => {
@@ -791,7 +791,7 @@ describe("A2-08 payment_paid（付款 webhook 之後的自動化）", () => {
     await expect(runDeferredAutomationDispatches({ vendorId: f.vendor.id })).resolves.toEqual({ expired: 0, results: [{ status: "settled" }] });
     expect(await logsOf(f)).toEqual([]);
     expect(await deferredRows(f.vendor.id)).toEqual([]);
-  }, 30_000);
+  });
 
   it("a deferred payment and the webhook-retry catch-up (#613) running at the same time: one execution (#671 review MINOR-4)", async () => {
     const f = await fixture({ trigger: "payment_paid" });
@@ -827,5 +827,5 @@ describe("A2-08 payment_paid（付款 webhook 之後的自動化）", () => {
     expect(await logsOf(f)).toEqual([expect.objectContaining({ status: "completed", delayedStepsPendingSubjectId: null })]);
     expect(await tagsOf(f)).toBe(1);
     expect(await db.delayedStepRun.count({ where: { vendorId: f.vendor.id } })).toBe(0);
-  }, 30_000);
+  });
 });

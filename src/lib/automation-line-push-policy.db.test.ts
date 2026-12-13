@@ -508,7 +508,7 @@ describe("concurrency with an owner holding the rule row", () => {
     await expect(db.automationRule.findUniqueOrThrow({ where: { id: r.id } })).resolves.toMatchObject({ name: r.name, isActive: false, version: 1, actions: [{ type: "add_customer_tag", tag: "漏斗" }] });
     await expect(db.automationRuleStep.findMany({ where: { ruleId: r.id }, select: { delayMinutes: true, actions: true } })).resolves.toEqual([{ delayMinutes: 60, actions: LINE }]);
     await expect(db.auditLog.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
-  }, 20_000);
+  });
 
   it("gives up after lock_timeout as busy on every writer, also on a second consecutive round", async () => {
     const { vendor, page, r } = await funnelRule();
@@ -608,5 +608,5 @@ describe("concurrency with an owner holding the rule row", () => {
     await expect(db.automationRule.findUniqueOrThrow({ where: { id: r.id } })).resolves.toMatchObject({ name: r.name, isActive: false, version: 1 });
     await expect(db.automationRuleStep.count({ where: { ruleId: r.id } })).resolves.toBe(0);
     await expect(db.auditLog.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
-  }, 20_000);
+  });
 });

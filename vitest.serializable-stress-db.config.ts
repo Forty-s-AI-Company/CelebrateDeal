@@ -34,6 +34,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ["./scripts/vitest-db-timeouts.setup.ts"],
     include: ["src/lib/serializable-stress.db.test.ts"],
     // Print each path's [serializable_stress] measurement line, not only the summary.
     reporters: ["verbose"],

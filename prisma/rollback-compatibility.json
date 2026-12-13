@@ -1,5 +1,5 @@
 {
-  "$comment": "Can code from before a migration keep running after it (a program rollback without a database rollback)? Read by scripts/staging-rollback-compat.mjs before the staging release rehearsal rolls staging back to an older commit. Register every migration that older code cannot live with (incompatible, or requires-target-migration naming the earlier migration whose code first copes with it), and review-and-register as compatible every migration the automatic detection flags but older code still survives. Detection is best effort and broad: DROP TABLE/COLUMN/TYPE/SCHEMA/CONSTRAINT, TRUNCATE, RENAME, column type change, SET/DROP NOT NULL, DROP DEFAULT, NOT NULL column without DEFAULT, ADD CONSTRAINT or CREATE UNIQUE INDEX on an existing table, ALTER TYPE ADD VALUE, CREATE/REPLACE/DROP TRIGGER or FUNCTION, DROP INDEX of a unique index. DROP INDEX of a non-unique index is deliberately not flagged (Prisma Client never names an index; older code only gets another query plan). A migration it misses can still break older code: authors register those too. Unregistered flagged migrations block the drill, and scripts/staging-rollback-compat.test.mjs requires an entry for every flagged migration since 2026-11-01. See docs/codex-goal/PRISMA_INVARIANTS.md (2026-12-12 rollback registry) and docs/runbooks/release-rehearsal.md.",
+  "$comment": "Can code from before a migration keep running after it (a program rollback without a database rollback)? Read by scripts/staging-rollback-compat.mjs before the staging release rehearsal rolls staging back to an older commit. Register every migration that older code cannot live with (incompatible, or requires-target-migration naming the earlier migration whose code first copes with it), and review-and-register as compatible every migration the automatic detection flags but older code still survives. Detection is best effort and broad: DROP TABLE/COLUMN/TYPE/SCHEMA/CONSTRAINT, TRUNCATE, RENAME, column type change, SET/DROP NOT NULL, DROP DEFAULT, NOT NULL column without DEFAULT, ADD CONSTRAINT or CREATE UNIQUE INDEX on an existing table, ALTER TYPE ADD VALUE, CREATE/REPLACE/DROP TRIGGER or FUNCTION, DROP INDEX of a unique index, and (A14-04) REVOKE, FORCE ROW LEVEL SECURITY and CREATE/ALTER/DROP POLICY (a table the same migration creates excepted), a foreign key whose ON DELETE is anything but CASCADE pointing at an existing table or at a new table that existing rows cascade into, SET DEFAULT on an existing table, OWNER TO and role changes, SET SCHEMA, rules, ENABLE/DISABLE TRIGGER, dropping or changing other objects (sequence, view, domain, extension, setval), ALTER CONSTRAINT, identity or generated column changes, and DDL built by string concatenation or a %s placeholder. A name it cannot resolve never counts as a new table. DROP INDEX of a non-unique index is deliberately not flagged (Prisma Client never names an index; older code only gets another query plan). A migration it misses can still break older code: authors register those too. Unregistered flagged migrations block the drill, and scripts/staging-rollback-compat.test.mjs requires an entry for every flagged migration since 2026-11-01. See docs/codex-goal/PRISMA_INVARIANTS.md (2026-12-12 rollback registry) and docs/runbooks/release-rehearsal.md.",
   "schemaVersion": "celebratedeal-rollback-compatibility/v1",
   "migrations": {
     "20261103090000_ledger_aggregate_amounts_bigint": {
@@ -20,7 +20,11 @@
     },
     "20261113120100_course_lesson_chapter_link": {
       "verdict": "compatible",
-      "reason": "Adds nullable CourseLesson.chapterId with a composite FK to CourseChapter. Older code never writes chapterId (NULL passes the FK) and does not read it; NOT NULL only comes with the 20261117090x migrations, registered separately."
+      "reason": "Adds nullable CourseLesson.chapterId with a composite FK to CourseChapter. Older code never writes chapterId (NULL passes the FK) and does not read it; NOT NULL only comes with the 20261117090x migrations, registered separately. A14-04 re-review of its new FK code (RESTRICT to CourseChapter): code before #597 has no CourseChapter model and src at 3eaf4cff^ deletes no chapter or product."
+    },
+    "20261113150000_email_sequences": {
+      "verdict": "compatible",
+      "reason": "A14-04 FK finding: the new EmailSequenceStep refers to MessageTemplate ON DELETE RESTRICT. Older code (b14c025a^) has no MessageTemplate delete path (no messageTemplate.delete/deleteMany or raw DELETE in src); templates only go with their vendor, and steps cascade from Vendor directly. Everything else is new tables, so older code never touches them."
     },
     "20261113150100_email_sequences_grant": {
       "verdict": "compatible",
@@ -75,7 +79,7 @@
     },
     "20261119150000_live_studio_draft_live_vendor_fk": {
       "verdict": "compatible",
-      "reason": "NOT VALID composite FK LiveStudioDraft(vendorId, liveId) to Live; older code only saves drafts for a live of the same vendor. PRISMA_INVARIANTS: no code dependency, a program rollback needs no migration rollback."
+      "reason": "NOT VALID composite FK LiveStudioDraft(vendorId, liveId) to Live; older code only saves drafts for a live of the same vendor. PRISMA_INVARIANTS: no code dependency, a program rollback needs no migration rollback. A14-04 re-review of its new FK code: ON DELETE SET NULL (\"liveId\") only clears the nullable liveId, so deleting a live still succeeds."
     },
     "20261119150100_live_studio_draft_live_vendor_fk_validate": {
       "verdict": "compatible",
@@ -85,9 +89,13 @@
       "verdict": "compatible",
       "reason": "termsVersion/privacyVersion DROP NOT NULL is only used by newer beta_agreement rows; code before this change (fb558555^) only counts UserPolicyConsent rows, so it never loads a NULL into its required fields. Its merchant_registration/vendor_member_invitation rows satisfy the rebuilt CHECKs, and its NULL agreementVersion never collides in the new unique index."
     },
+    "20261124100000_discount_codes": {
+      "verdict": "compatible",
+      "reason": "A14-04 FK finding: the new DiscountCodeRedemption refers to CommerceOrder and PaymentTransaction ON DELETE RESTRICT, and to DiscountCode (which cascades from Vendor). Older code (345369a4^) never deletes orders or payment transactions (only tests do); both only cascade from Vendor, and the only vendor delete, staging first-success cleanup, only removes vendors with no order or payment. The redemption cascades from Vendor too. Everything else is new tables."
+    },
     "20261126100000_live_viewer_profiles": {
       "verdict": "compatible",
-      "reason": "New table, nullable LiveChatMessage columns and a CHECK that allows both NULL; older code never writes the columns, so its chat messages pass the CHECK and the FK."
+      "reason": "New table, nullable LiveChatMessage columns and a CHECK that allows both NULL; older code never writes the columns, so its chat messages pass the CHECK and the FK. A14-04 re-review of its new FK code: LiveChatMessage refers to the new LiveViewerProfile ON DELETE NO ACTION and the profile cascades from Live; older code (fa617187^) never deletes lives, and the chat messages cascade from Live too."
     },
     "20261127100000_live_waiting_video": {
       "verdict": "compatible",

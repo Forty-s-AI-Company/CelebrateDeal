@@ -311,5 +311,5 @@ describe("webinar email lifecycle disposable database integration", () => {
     expect(await db.emailDelivery.count({ where: { vendorId: vendor.id, sourceLiveId: live.id, trigger: "before_live", status: "superseded" } })).toBe(1);
     expect(await db.emailDelivery.count({ where: { vendorId: vendor.id, sourceLiveId: live.id, trigger: "during_live", status: "superseded" } })).toBe(1);
     expect(await db.emailDelivery.count({ where: { vendorId: vendor.id, sourceLiveId: live.id, trigger: "post_live_followup", status: "queued" } })).toBe(1);
-  }, 20_000);
+  });
 });
