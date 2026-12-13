@@ -28,6 +28,8 @@ const OPAQUE_ID = /^[A-Za-z0-9_-]{1,160}$/u;
  * Gate and limits: src/lib/personal-data-export.ts.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  // The stream deadline counts from here (checks, count and audit included).
+  const startedAt = Date.now();
   const { id } = await params;
   const listPath = `/forms/${encodeURIComponent(id)}/submissions`;
   const authorized = await authorizePersonalDataExport(request, listPath);
@@ -109,7 +111,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       // Never print another tenant's live title, even for a mis-linked row.
       row.live?.vendorId === vendorId ? row.live.title : "",
     ]),
-    { batchSize: PERSONAL_DATA_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS },
+    { batchSize: PERSONAL_DATA_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS, startedAt },
   );
 
   return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations") });

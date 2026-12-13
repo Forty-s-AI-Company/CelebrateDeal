@@ -36,6 +36,8 @@ const ORDER_EXPORT_HEADER = ["訂單編號", "下單時間（台灣時間）", "
  * Gate and limits: src/lib/personal-data-export.ts.
  */
 export async function GET(request: Request) {
+  // The stream deadline counts from here (checks, count and audit included).
+  const startedAt = Date.now();
   const authorized = await authorizePersonalDataExport(request, "/orders");
   if (!authorized.ok) return authorized.response;
   const { actor } = authorized;
@@ -133,7 +135,7 @@ export async function GET(request: Request) {
         ];
       });
     },
-    { batchSize: PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS },
+    { batchSize: PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS, startedAt },
   );
 
   async function* batches() {

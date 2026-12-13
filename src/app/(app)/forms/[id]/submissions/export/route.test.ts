@@ -105,6 +105,10 @@ describe("GET /forms/[id]/submissions/export", () => {
       id: `s-${String(index).padStart(5, "0")}`, createdAt: new Date(Date.UTC(2026, 11, 1) - index * 1000), name: `學員${index}`, email: `learner-${index}@example.test`,
       phone: null, verificationStatus: "UNVERIFIED", source: "form", live: null,
     }));
+    // NIT-5: this mock ignores the cursor, so it only proves the batch size and
+    // the vendor binding of every query; paging order, ties at batch
+    // boundaries and tenant isolation are proven against PostgreSQL in
+    // route.db.test.ts.
     mocks.submissionFindMany.mockImplementation(async ({ take }: { take: number }) => rows.splice(0, take));
     const response = await call();
     expect(response.status).toBe(200);

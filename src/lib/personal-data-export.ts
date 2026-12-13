@@ -6,6 +6,7 @@ import { requireVendorManagerContext } from "@/lib/auth";
 import { plainTextExportResponse } from "@/lib/csv-export";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { requireRecentMfa } from "@/lib/recent-mfa";
+import { isTransientDbBusy, isTransientTransactionConflict } from "@/lib/serializable-retry";
 
 /**
  * WO-D1: the common gate of the registrant, customer and order CSV exports.
@@ -59,10 +60,12 @@ export class PersonalDataExportLimitError extends Error {
 
 /**
  * A14-06: how long one download may keep reading. The routes run with the
- * platform's default 300 s limit; stopping a little earlier ends the file as
- * a failed download with a server log (`deadline_exceeded`) instead of a
- * connection the platform cuts without a trace. A slow reader counts too,
- * because the stream only reads the next batch when the browser asks for it.
+ * platform's default 300 s limit; stopping a little earlier usually ends the
+ * file as a failed download with a server log (`deadline_exceeded`) instead
+ * of a connection the platform cuts without a trace. The order and
+ * registrant exports count from the request start (checks, count and audit
+ * included). The check runs before each batch read, so a browser that stops
+ * reading altogether is still cut by the platform at 300 s, without this log.
  */
 export const PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS = 270_000;
 
@@ -133,7 +136,7 @@ export function exportNotFoundResponse(message: string) {
 }
 
 /** More rows than one file may hold: refuse instead of silently truncating. */
-export function tooManyRowsResponse(narrowingHint: string, maxRows = PERSONAL_DATA_EXPORT_MAX_ROWS) {
+export function tooManyRowsResponse(narrowingHint: string, maxRows: number) {
   return plainTextExportResponse(
     413,
     `這次要匯出的資料超過 ${maxRows.toLocaleString("en-US")} 筆，無法一次下載。${narrowingHint}`,
@@ -209,40 +212,82 @@ export function createdAtDescAfter(cursor: KeysetCursor) {
 }
 
 /**
+ * A14-06 review MINOR-3: one large export makes about a thousand reads, so a
+ * single short-lived database hiccup should not throw away minutes of work.
+ * A batch read that fails with a retryable error (pool or connection busy,
+ * P2028/P2024; serialization failure or deadlock, P2034/40001/40P01) is tried
+ * again, up to `PERSONAL_DATA_EXPORT_READ_ATTEMPTS` reads in all, after these
+ * short pauses. Any other error, or running out of attempts or time, still
+ * fails the download. Only the batch read is retried: mapping a batch may
+ * count rows (masked buyers, learners already written), so it runs once.
+ */
+export const PERSONAL_DATA_EXPORT_READ_ATTEMPTS = 3;
+export const PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS = [200, 800] as const;
+
+export function isRetryablePersonalDataExportReadError(error: unknown) {
+  return isTransientDbBusy(error) || isTransientTransactionConflict(error);
+}
+
+const sleepFor = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
  * Reads rows newest first in batches with a keyset cursor (never OFFSET) and
  * yields each batch mapped to CSV rows.
  *
- * `maxRows` is a fixed hard limit (10,000 by default), not the count taken
- * before the stream started: rows created after the count are still
- * exported. When the source holds more rows than the limit, one extra row is
- * probed and the iterator throws `PersonalDataExportLimitError`, so the
- * download fails instead of silently missing a row (WO-D1 review m2).
+ * `maxRows` is a fixed hard limit that every caller passes (A14-06 review
+ * NIT-2: no silent default), not the count taken before the stream started:
+ * rows created after the count are still exported. When the source holds
+ * more rows than the limit, one extra row is probed and the iterator throws
+ * `PersonalDataExportLimitError`, so the download fails instead of silently
+ * missing a row (WO-D1 review m2).
  *
- * A14-06: before every read the elapsed time since the first read is checked
- * against `deadlineMs`; past it the iterator throws
- * `PersonalDataExportDeadlineError` (a failed download, never a short file).
+ * A14-06: before every read (and every retry) the time since `startedAt` (the
+ * request start when the route passes it, otherwise the first read) is
+ * checked against `deadlineMs`; past it the iterator throws
+ * `PersonalDataExportDeadlineError`. The check only runs when the browser asks
+ * for the next batch: a browser that stops reading leaves the generator where
+ * it is, and the platform's own limit then ends the connection without this
+ * log.
  */
 export async function* keysetBatches<T extends KeysetCursor, R>(
   fetchPage: (after: KeysetCursor | null, take: number) => Promise<T[]>,
   mapPage: (page: T[]) => R[] | Promise<R[]>,
-  options: { batchSize?: number; maxRows?: number; deadlineMs?: number; now?: () => number } = {},
+  options: {
+    maxRows: number;
+    batchSize?: number;
+    deadlineMs?: number;
+    startedAt?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): AsyncGenerator<R[]> {
   const batchSize = options.batchSize ?? PERSONAL_DATA_EXPORT_BATCH_SIZE;
-  const maxRows = options.maxRows ?? PERSONAL_DATA_EXPORT_MAX_ROWS;
+  const maxRows = options.maxRows;
   const deadlineMs = options.deadlineMs ?? PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS;
   const now = options.now ?? Date.now;
-  const startedAt = now();
+  const sleep = options.sleep ?? sleepFor;
+  const startedAt = options.startedAt ?? now();
+  const read = async (after: KeysetCursor | null, take: number) => {
+    for (let attempt = 1; ; attempt += 1) {
+      if (now() - startedAt > deadlineMs) throw new PersonalDataExportDeadlineError();
+      try {
+        return await fetchPage(after, take);
+      } catch (error) {
+        if (attempt >= PERSONAL_DATA_EXPORT_READ_ATTEMPTS || !isRetryablePersonalDataExportReadError(error)) throw error;
+        await sleep(PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS[Math.min(attempt, PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS.length) - 1]!);
+      }
+    }
+  };
   let cursor: KeysetCursor | null = null;
   let sent = 0;
   for (;;) {
-    if (now() - startedAt > deadlineMs) throw new PersonalDataExportDeadlineError();
     if (sent >= maxRows) {
-      const overflow = await fetchPage(cursor, 1);
+      const overflow = await read(cursor, 1);
       if (overflow.length > 0) throw new PersonalDataExportLimitError();
       return;
     }
     const take = Math.min(batchSize, maxRows - sent);
-    const page = await fetchPage(cursor, take);
+    const page = await read(cursor, take);
     if (page.length === 0) return;
     yield await mapPage(page);
     sent += page.length;
