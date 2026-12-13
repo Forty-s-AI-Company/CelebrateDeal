@@ -271,7 +271,11 @@ function ActiveLiveAdvancedInteractions({
         body: JSON.stringify({ action: "ask_question", vendorId, liveId, body: questionBody.trim(), ...(questionName.trim() ? { displayName: questionName.trim() } : {}) }),
       });
       if (response.status === 401) { setAdmissionLost(true); return; }
-      if (!response.ok) throw new Error(response.status === 429 ? "提問有點太快了，請稍後再送。" : "問題暫時送不出去，請再試一次。");
+      if (!response.ok) {
+        // A14-01: a busy answer (503) is temporary; the typed question stays in the box.
+        if (response.status === 503) throw new Error("目前人多，請稍後再送一次。你寫的問題還在，不會不見。");
+        throw new Error(response.status === 429 ? "提問有點太快了，請稍後再送。" : "問題暫時送不出去，請再試一次。");
+      }
       setQuestionBody("");
       setQuestionMessage("問題已送出，等待助教審核。");
     } catch (error) {

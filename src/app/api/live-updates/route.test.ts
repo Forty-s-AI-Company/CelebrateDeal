@@ -632,6 +632,7 @@ describe("GET /api/live-updates", () => {
       expect(response.status).toBe(503);
       expect(response.headers.get("retry-after")).toBe("2");
       expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(await response.json()).toEqual({ error: "Live updates temporarily unavailable", retryable: true });
     });
 
     it("answers with a generic 500 when a read fails", async () => {
