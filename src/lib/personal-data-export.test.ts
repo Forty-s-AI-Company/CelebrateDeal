@@ -1,26 +1,40 @@
 import { Prisma } from "@prisma/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  captureOperationalError: vi.fn(),
+  /** Like a real call outside a request scope unless a test collects the tasks. */
+  after: vi.fn<(task: unknown) => void>(() => {
+    throw new Error("`after` was called outside a request scope");
+  }),
+}));
 
 vi.mock("@/lib/auth", () => ({ requireVendorManagerContext: vi.fn() }));
 vi.mock("@/lib/audit", () => ({ auditSnapshot: (value: unknown) => value, writeAuditLog: vi.fn() }));
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
+vi.mock("next/server", async (importOriginal) => ({ ...(await importOriginal<typeof import("next/server")>()), after: mocks.after }));
 
 import { ACCOUNT_RATE_LIMITS } from "@/lib/account-rate-limit";
+import { csvStreamResponse } from "@/lib/csv-export";
+import { inMemoryConcurrencyLeaseCountForTests, resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
 import {
   createdAtDescAfter,
   keysetBatches,
   logPersonalDataExportStreamFailure,
   isRetryablePersonalDataExportReadError,
+  PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS,
+  PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   PERSONAL_DATA_EXPORT_READ_ATTEMPTS,
   PERSONAL_DATA_EXPORT_READ_RETRY_DELAYS_MS,
+  PERSONAL_DATA_EXPORT_SLOT_TTL_MS,
   PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS,
   PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
+  personalDataExportHeadResponse,
   PersonalDataExportDeadlineError,
   PersonalDataExportLimitError,
   type KeysetCursor,
+  withPersonalDataExportSlot,
 } from "./personal-data-export";
 
 type Row = KeysetCursor;
@@ -260,5 +274,172 @@ describe("logPersonalDataExportStreamFailure", () => {
 describe("rate limit definition", () => {
   it("has one shared definition for the IP and account layers", () => {
     expect(ACCOUNT_RATE_LIMITS.personal_data_export).toEqual({ limit: 5, windowMs: 60_000 });
+  });
+});
+
+describe("withPersonalDataExportSlot (A15-03)", () => {
+  const VENDOR = "vendor-synthetic-slots";
+  const slotKey = `personal-data-export-stream:${VENDOR}`;
+
+  /** A started export whose stream nobody reads yet. */
+  function exportRequest(signal?: AbortSignal) {
+    return new Request("https://app.example.test/orders/export", signal ? { signal } : {});
+  }
+
+  function openStream(vendorId = VENDOR, request = exportRequest()) {
+    return withPersonalDataExportSlot(request, vendorId, async (slot) => {
+      async function* batches() {
+        yield [["row"]];
+      }
+      return csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onSettled: slot.releaseWhenStreamSettles() });
+    });
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("RATE_LIMIT_PROVIDER", "memory");
+  });
+  afterEach(() => {
+    resetInMemoryRateLimitForTests();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it("outlives the stream deadline and the platform's 300 s limit, and asks for a short retry", () => {
+    expect(PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR).toBe(2);
+    expect(PERSONAL_DATA_EXPORT_SLOT_TTL_MS).toBeGreaterThan(PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS);
+    expect(PERSONAL_DATA_EXPORT_SLOT_TTL_MS).toBeGreaterThan(300_000);
+    expect(PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS).toBeLessThanOrEqual(60);
+  });
+
+  it("refuses a third stream of the same vendor with 429, a plain message and a short Retry-After", async () => {
+    const first = await openStream();
+    const second = await openStream();
+    expect([first.status, second.status]).toEqual([200, 200]);
+    const start = vi.fn();
+    const refused = await withPersonalDataExportSlot(exportRequest(), VENDOR, start);
+    expect(start).not.toHaveBeenCalled();
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(refused.headers.get("retry-after")).toBe(String(PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS));
+    expect(await refused.text()).toBe("目前已有 2 個匯出正在進行，請等其中一個下載完成後再試。");
+    // Another vendor is not affected.
+    expect((await openStream("vendor-synthetic-other")).status).toBe(200);
+  });
+
+  it("gives the slot back when the stream finishes", async () => {
+    const first = await openStream();
+    await openStream();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(2);
+    await first.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(1);
+    expect((await openStream()).status).toBe(200);
+  });
+
+  it("gives the slot back when the client cancels the download", async () => {
+    const first = await openStream();
+    await first.body!.cancel();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("gives the slot back when the export answers without a stream (413, 404, ...)", async () => {
+    const response = await withPersonalDataExportSlot(exportRequest(), VENDOR, async () => new Response("too many", { status: 413 }));
+    expect(response.status).toBe(413);
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("gives the slot back and rethrows when the export fails before streaming", async () => {
+    await expect(withPersonalDataExportSlot(exportRequest(), VENDOR, async () => {
+      throw new Error("audit write failed");
+    })).rejects.toThrow("audit write failed");
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("keeps a slot whose stream is never read only until its TTL", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await openStream();
+    await openStream();
+    expect((await openStream()).status).toBe(429);
+    vi.advanceTimersByTime(PERSONAL_DATA_EXPORT_SLOT_TTL_MS);
+    expect((await openStream()).status).toBe(200);
+  });
+
+  it("gives the slot back when the request aborts before anyone reads the stream (review MAJOR-1)", async () => {
+    const controller = new AbortController();
+    const response = await openStream(VENDOR, exportRequest(controller.signal));
+    expect(response.status).toBe(200);
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(1);
+    controller.abort();
+    await vi.waitFor(() => expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0));
+    // A later cancel of the same body does not release anything twice.
+    await response.body!.cancel();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("gives the slot back at once when the request had already aborted at the hand-over", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await openStream(VENDOR, exportRequest(controller.signal));
+    await vi.waitFor(() => expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0));
+  });
+
+  it("does not release twice when the stream finishes and the request closes afterwards", async () => {
+    const controller = new AbortController();
+    const first = await openStream(VENDOR, exportRequest(controller.signal));
+    const second = await openStream();
+    await first.text();
+    controller.abort();
+    // The other stream still holds its slot.
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(1);
+    await second.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("gives the slot back when the export throws after handing it over", async () => {
+    await expect(withPersonalDataExportSlot(exportRequest(), VENDOR, async (slot) => {
+      slot.releaseWhenStreamSettles();
+      throw new Error("stream could not be built");
+    })).rejects.toThrow("stream could not be built");
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("keeps the function alive with after() until the handed-over slot is released (review MINOR-2)", async () => {
+    const tasks: Promise<unknown>[] = [];
+    // Only the one hand-over below calls after(); later tests keep the default.
+    mocks.after.mockImplementationOnce((task: unknown) => {
+      tasks.push(task as Promise<unknown>);
+    });
+    // No hand-over (413): released before returning, nothing to keep alive.
+    await withPersonalDataExportSlot(exportRequest(), VENDOR, async () => new Response("too many", { status: 413 }));
+    expect(tasks).toHaveLength(0);
+
+    const response = await openStream();
+    expect(tasks).toHaveLength(1);
+    let settled = false;
+    void tasks[0]!.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(settled).toBe(false);
+    await response.text();
+    await vi.waitFor(() => expect(settled).toBe(true));
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("answers HEAD with 405 and Allow: GET (review MINOR-1)", async () => {
+    const response = personalDataExportHeadResponse();
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("GET");
+    expect(await response.text()).toBe("請在後台的清單頁按匯出按鈕下載。");
+  });
+
+  it("answers 503 when the slot store is unavailable", async () => {
+    vi.stubEnv("RATE_LIMIT_PROVIDER", "upstash_redis");
+    vi.stubEnv(["UPSTASH", "REDIS", "REST", "URL"].join("_"), "");
+    const start = vi.fn();
+    const response = await withPersonalDataExportSlot(exportRequest(), VENDOR, start);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("30");
+    expect(await response.text()).toBe("暫時無法匯出，請稍後再試。");
+    expect(start).not.toHaveBeenCalled();
   });
 });

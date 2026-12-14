@@ -960,7 +960,7 @@ describe("rate limit scope classification", () => {
     return readdirSync(SRC, { recursive: true, encoding: "utf8" })
       .filter((file) => /\.(ts|tsx)$/.test(file) && !/\.test\.tsx?$/.test(file))
       .map((file) => ({ file: file.split(path.sep).join("/"), source: readFileSync(path.join(SRC, file), "utf8") }))
-      .filter(({ file, source }) => file !== "lib/rate-limit.ts" && /\bcheckRateLimits?\(/.test(source));
+      .filter(({ file, source }) => file !== "lib/rate-limit.ts" && /\b(?:checkRateLimits?|acquireConcurrencyLease)\(/.test(source));
   }
 
   function skipQuoted(source: string, start: number) {
@@ -1044,6 +1044,8 @@ describe("rate limit scope classification", () => {
         ...[...source.matchAll(/\bcheckRateLimits\(/g)].flatMap((match) => (
           batchKeyExpressions(callArguments(source, match.index + match[0].length - 1)[1] ?? "")
         )),
+        // A15-03: a concurrency lease key follows the same scope rules (first argument).
+        ...[...source.matchAll(/\bacquireConcurrencyLease\(/g)].map((match) => callArguments(source, match.index + match[0].length - 1)[0] ?? ""),
       ];
       for (const keyExpression of keyExpressions) {
         const scopes = scopesOf(keyExpression);

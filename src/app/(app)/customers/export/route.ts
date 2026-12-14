@@ -8,7 +8,9 @@ import {
   keysetBatches,
   logPersonalDataExportStreamFailure,
   PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS,
+  personalDataExportHeadResponse,
   tooManyRowsResponse,
+  withPersonalDataExportSlot,
   writePersonalDataExportAudit,
 } from "@/lib/personal-data-export";
 import { getSalesProjectScope } from "@/lib/sales-project-scope";
@@ -54,81 +56,91 @@ function legacyCustomerKey(vendorId: string, row: { id: string; email: string })
  * bound of the learners written); `filters.rowCountUnit` says so.
  */
 export async function GET(request: Request) {
+  // The stream deadline counts from here (checks, count and audit included; A15-03).
+  const startedAt = Date.now();
   const authorized = await authorizePersonalDataExport(request, "/customers");
   if (!authorized.ok) return authorized.response;
   const { actor } = authorized;
   const vendorId = actor.vendorId;
   const db = getDb();
-  const scope = await getSalesProjectScope(actor.userId, vendorId);
-  const projectId = scope.projectId;
-  // A project view lists only its member identities (as listCustomers does).
-  // Rows written before customerKeyHash existed cannot be members.
-  const memberHashes = projectId
-    ? (await db.salesProjectCustomer.findMany({ where: { vendorId, projectId }, select: { customerKeyHash: true } })).map((row) => row.customerKeyHash)
-    : null;
+  // A15-03: at most two export streams per vendor at once (count included).
+  return withPersonalDataExportSlot(request, vendorId, async (slot) => {
+    const scope = await getSalesProjectScope(actor.userId, vendorId);
+    const projectId = scope.projectId;
+    // A project view lists only its member identities (as listCustomers does).
+    // Rows written before customerKeyHash existed cannot be members.
+    const memberHashes = projectId
+      ? (await db.salesProjectCustomer.findMany({ where: { vendorId, projectId }, select: { customerKeyHash: true } })).map((row) => row.customerKeyHash)
+      : null;
 
-  const asOf = new Date();
-  const where: Prisma.FormSubmissionWhereInput = {
-    form: { vendorId, ...(projectId ? { projectId } : {}) },
-    createdAt: { lte: asOf },
-    ...(memberHashes ? { customerKeyHash: { in: memberHashes } } : {}),
-  };
+    const asOf = new Date();
+    const where: Prisma.FormSubmissionWhereInput = {
+      form: { vendorId, ...(projectId ? { projectId } : {}) },
+      createdAt: { lte: asOf },
+      ...(memberHashes ? { customerKeyHash: { in: memberHashes } } : {}),
+    };
 
-  const registrationCount = await db.formSubmission.count({ where, take: PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS + 1 });
-  if (registrationCount > PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS) {
-    return tooManyRowsResponse("請到各報名表的名單頁，依日期分批匯出報名名單。", PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS);
-  }
+    const registrationCount = await db.formSubmission.count({ where, take: PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS + 1 });
+    if (registrationCount > PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS) {
+      return tooManyRowsResponse("請到各報名表的名單頁，依日期分批匯出報名名單。", PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS);
+    }
 
-  await writePersonalDataExportAudit({
-    actor,
-    action: "download_customers_csv",
-    targetType: "CustomerExport",
-    rowCount: registrationCount,
-    filters: { projectId, rowCountUnit: "registrations" },
+    await writePersonalDataExportAudit({
+      actor,
+      action: "download_customers_csv",
+      targetType: "CustomerExport",
+      rowCount: registrationCount,
+      filters: { projectId, rowCountUnit: "registrations" },
+    });
+
+    const written = new Set<string>();
+    const batches = keysetBatches(
+      (after, take) => db.formSubmission.findMany({
+        where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
+        select: registrationSelect,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take,
+      }),
+      async (page) => {
+        // Newest first: the first registration seen for an identity is its latest.
+        const fresh = new Map<string, RegistrationRow>();
+        for (const row of page) {
+          const key = row.customerKeyHash ?? legacyCustomerKey(vendorId, row);
+          if (written.has(key)) continue;
+          written.add(key);
+          fresh.set(key, row);
+        }
+        if (fresh.size === 0) return [];
+        const orderCounts = await db.commerceOrder.groupBy({
+          by: ["automationCustomerKeyHash"],
+          where: {
+            vendorId,
+            ...(projectId ? { projectId } : {}),
+            automationCustomerKeyHash: { in: [...fresh.keys()] },
+            status: { in: [...PURCHASED_ORDER_STATUSES] },
+          },
+          _count: { _all: true },
+        });
+        const counts = new Map(orderCounts.map((row) => [row.automationCustomerKeyHash, row._count._all]));
+        return [...fresh.entries()].map(([key, row]) => [
+          csvTaipeiDateTime(row.createdAt),
+          row.name,
+          row.email,
+          row.phone ?? "",
+          VERIFICATION_LABELS[row.verificationStatus],
+          row.source,
+          row.live?.vendorId === vendorId ? row.live.title : "",
+          counts.get(key) ?? 0,
+        ]);
+      },
+      { maxRows: PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS, startedAt },
+    );
+
+    return csvStreamResponse({ filename: "customers.csv", header: CUSTOMER_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("customers"), onSettled: slot.releaseWhenStreamSettles() });
   });
+}
 
-  const written = new Set<string>();
-  const batches = keysetBatches(
-    (after, take) => db.formSubmission.findMany({
-      where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
-      select: registrationSelect,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take,
-    }),
-    async (page) => {
-      // Newest first: the first registration seen for an identity is its latest.
-      const fresh = new Map<string, RegistrationRow>();
-      for (const row of page) {
-        const key = row.customerKeyHash ?? legacyCustomerKey(vendorId, row);
-        if (written.has(key)) continue;
-        written.add(key);
-        fresh.set(key, row);
-      }
-      if (fresh.size === 0) return [];
-      const orderCounts = await db.commerceOrder.groupBy({
-        by: ["automationCustomerKeyHash"],
-        where: {
-          vendorId,
-          ...(projectId ? { projectId } : {}),
-          automationCustomerKeyHash: { in: [...fresh.keys()] },
-          status: { in: [...PURCHASED_ORDER_STATUSES] },
-        },
-        _count: { _all: true },
-      });
-      const counts = new Map(orderCounts.map((row) => [row.automationCustomerKeyHash, row._count._all]));
-      return [...fresh.entries()].map(([key, row]) => [
-        csvTaipeiDateTime(row.createdAt),
-        row.name,
-        row.email,
-        row.phone ?? "",
-        VERIFICATION_LABELS[row.verificationStatus],
-        row.source,
-        row.live?.vendorId === vendorId ? row.live.title : "",
-        counts.get(key) ?? 0,
-      ]);
-    },
-    { maxRows: PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS },
-  );
-
-  return csvStreamResponse({ filename: "customers.csv", header: CUSTOMER_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("customers") });
+/** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
+export function HEAD() {
+  return personalDataExportHeadResponse();
 }
