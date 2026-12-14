@@ -112,7 +112,7 @@ afterAll(async () => {
 /** The batch read after the first cursor: the statement repeated for the rest of the export. */
 function cursorRead(table: "CommerceOrder" | "FormSubmission") {
   const reads = runtime.queries.filter(({ query }) => (
-    query.startsWith("SELECT") && new RegExp(`FROM "[^"]+"\."${table}"`, "u").test(query) && query.includes("ORDER BY") && /"id" < \$\d+/u.test(query)
+    query.startsWith("SELECT") && query.includes("FROM \"") && query.includes(`"."${table}"`) && query.includes("ORDER BY") && /"id" < \$\d+/u.test(query)
   ));
   expect(reads.length, `${table} cursor reads`).toBeGreaterThan(0);
   return reads[0]!;
