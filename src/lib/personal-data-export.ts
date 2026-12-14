@@ -4,6 +4,7 @@ import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { captureOperationalError } from "@/lib/monitoring";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { plainTextExportResponse } from "@/lib/csv-export";
+import { after } from "next/server";
 import { acquireConcurrencyLease, checkRateLimit } from "@/lib/rate-limit";
 import { requireRecentMfa } from "@/lib/recent-mfa";
 import { isTransientDbBusy, isTransientTransactionConflict } from "@/lib/serializable-retry";
@@ -159,6 +160,15 @@ export function exportNotFoundResponse(message: string) {
   return plainTextExportResponse(404, message);
 }
 
+/**
+ * A15-03 review MINOR-1: the exports answer GET only. Next would otherwise
+ * serve HEAD with the GET handler: the whole export (slot, row count, audit
+ * row) without anyone reading the body.
+ */
+export function personalDataExportHeadResponse() {
+  return plainTextExportResponse(405, "請在後台的清單頁按匯出按鈕下載。", { Allow: "GET" });
+}
+
 /** More rows than one file may hold: refuse instead of silently truncating. */
 export function tooManyRowsResponse(narrowingHint: string, maxRows: number) {
   return plainTextExportResponse(
@@ -177,13 +187,37 @@ export type PersonalDataExportSlot = {
 };
 
 /**
+ * Keeps a serverless invocation alive until `work` settles, through
+ * `after(promise)` (Next `waitUntil`). Outside a request scope (tests,
+ * scripts) `after` throws; the work then simply runs on.
+ */
+function keepAliveUntil(work: Promise<void>) {
+  try {
+    after(work);
+  } catch {
+    // No request scope: nothing to keep alive.
+  }
+}
+
+/**
  * A15-03: runs `start` holding one of the vendor's
  * `PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR` export slots, or answers
- * 429 with Retry-After when they are all taken. The slot is released when
- * `start` returns without handing it to a stream (413, 404, ...) or throws;
- * once handed over, the stream releases it. The lease key holds only the
+ * 429 with Retry-After when they are all taken. The lease key holds only the
  * vendor id. Call it after the input checks and before the row count, so the
  * count (a scan of up to 500,001 rows) is bounded too.
+ *
+ * The slot is released exactly once, by whichever comes first:
+ * - `start` returns without handing it to a stream (413, 404, ...) or throws;
+ * - the stream it was handed to ends, fails or is cancelled (`onSettled`);
+ * - the request's signal aborts (review MAJOR-1). In a route handler that
+ *   signal is `signalFromNodeResponse(res)`: it aborts when the connection
+ *   closes before the response finished. A client that leaves while the
+ *   count or the audit write is still running never reads or cancels the
+ *   body (Next's `pipeToNodeResponse` returns at once on a destroyed
+ *   response), so without this the slot would sit until its TTL.
+ * The release after a hand-over is registered with `after()` (review MINOR-2),
+ * so a serverless platform does not freeze the function before the release
+ * call reaches Upstash.
  *
  * While Upstash is down the scope uses each instance's memory, as the
  * download rate limit does (FALLBACK_RATE_LIMIT_SCOPES): an outage should not
@@ -192,6 +226,7 @@ export type PersonalDataExportSlot = {
  * all the answer is 503, like every limiter.
  */
 export async function withPersonalDataExportSlot(
+  request: Request,
   vendorId: string,
   start: (slot: PersonalDataExportSlot) => Promise<Response>,
 ): Promise<Response> {
@@ -212,19 +247,43 @@ export async function withPersonalDataExportSlot(
     );
   }
   const { lease } = acquired;
+  let markReleased: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    markReleased = resolve;
+  });
+  let releasing: Promise<void> | null = null;
+  const release = () => (releasing ??= lease.release().finally(markReleased));
   let handedOver = false;
+  let response: Response;
   try {
-    return await start({
+    response = await start({
       releaseWhenStreamSettles: () => {
         handedOver = true;
         return () => {
-          void lease.release();
+          void release();
         };
       },
     });
-  } finally {
-    if (!handedOver) await lease.release();
+  } catch (error) {
+    // Even after a hand-over: a stream that was never returned cannot release it.
+    await release();
+    throw error;
   }
+  if (!handedOver) {
+    await release();
+    return response;
+  }
+  const { signal } = request;
+  if (signal.aborted) {
+    void release();
+  } else {
+    signal.addEventListener("abort", () => {
+      void release();
+    }, { once: true });
+  }
+  // Settles once the stream or the abort above has released the slot.
+  keepAliveUntil(released);
+  return response;
 }
 
 export type ExportDateRange = {

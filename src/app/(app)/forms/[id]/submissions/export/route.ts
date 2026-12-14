@@ -11,6 +11,7 @@ import {
   parseExportDateRange,
   PERSONAL_DATA_EXPORT_BATCH_SIZE,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
+  personalDataExportHeadResponse,
   tooManyRowsResponse,
   withPersonalDataExportSlot,
   writePersonalDataExportAudit,
@@ -61,7 +62,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   }
 
   // A15-03: at most two export streams per vendor at once (count included).
-  return withPersonalDataExportSlot(vendorId, async (slot) => {
+  return withPersonalDataExportSlot(request, vendorId, async (slot) => {
     const asOf = new Date();
     const where: Prisma.FormSubmissionWhereInput = {
       formId: form.id,
@@ -119,4 +120,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
 
     return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations"), onSettled: slot.releaseWhenStreamSettles() });
   });
+}
+
+/** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
+export function HEAD() {
+  return personalDataExportHeadResponse();
 }

@@ -9,6 +9,7 @@ import {
   logPersonalDataExportStreamFailure,
   parseExportDateRange,
   PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS,
+  personalDataExportHeadResponse,
   personalDataExportRateLimitResponse,
   tooManyRowsResponse,
   withPersonalDataExportSlot,
@@ -42,7 +43,7 @@ export async function GET(request: Request) {
   if (!dates.ok) return plainTextExportResponse(400, dates.message);
 
   // A15-03: at most two export streams per vendor at once (count included).
-  return withPersonalDataExportSlot(vendor.id, async (slot) => {
+  return withPersonalDataExportSlot(request, vendor.id, async (slot) => {
     const db = getDb();
     const where = { vendorId: vendor.id, createdAt: exportCreatedAtWhere(dates.range, new Date()) };
     const rowCount = await db.electronicInvoice.count({ where, take: PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS + 1 });
@@ -93,4 +94,9 @@ export async function GET(request: Request) {
 
     return csvStreamResponse({ filename: "electronic-invoices.csv", header: INVOICE_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("electronic_invoices"), onSettled: slot.releaseWhenStreamSettles() });
   });
+}
+
+/** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
+export function HEAD() {
+  return personalDataExportHeadResponse();
 }

@@ -428,11 +428,6 @@ function unexpectedUpstashPayload() {
   return new Error("Upstash Redis returned an unexpected rate limit payload.");
 }
 
-/**
- * Every check in one EVAL (one round trip, A14-02). Returns a decision for
- * each key the script counted, in order: all of them, or the ones up to and
- * including the first refusal.
- */
 /** One Upstash REST command, bounded by UPSTASH_REQUEST_TIMEOUT_MS; answers its `result`. */
 async function postUpstash(config: UpstashConfig, command: readonly (string | number)[]): Promise<unknown> {
   const response = await fetch(config.restUrl, {
@@ -455,6 +450,11 @@ async function postUpstash(config: UpstashConfig, command: readonly (string | nu
   return json.result;
 }
 
+/**
+ * Every check in one EVAL (one round trip, A14-02). Returns a decision for
+ * each key the script counted, in order: all of them, or the ones up to and
+ * including the first refusal.
+ */
 async function upstashDecisions(config: UpstashConfig, checks: readonly ResolvedCheck[]): Promise<RateLimitDecision[]> {
   const bucketKeys = checks.map(({ identity, key }) => `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`);
   const limitsAndWindows = checks.flatMap(({ limit, windowMs }) => [String(limit), String(windowMs)]);
@@ -673,7 +673,7 @@ export async function checkRateLimit(
  * KEYS[1] the lease set; ARGV now, limit, ttlMs, holder id. Returns
  * { 1, 0 } when added, or { 0, ms until the oldest holder expires }.
  */
-const UPSTASH_LEASE_ACQUIRE_SCRIPT = `
+export const UPSTASH_LEASE_ACQUIRE_SCRIPT = `
 local now = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
 local ttl = tonumber(ARGV[3])
@@ -772,6 +772,10 @@ async function upstashLeaseAcquire(config: UpstashConfig, redisKey: string, limi
  * count in this instance's memory.
  */
 export async function acquireConcurrencyLease(key: string, limit: number, ttlMs: number): Promise<ConcurrencyLeaseResult> {
+  // The script cannot answer a wait time without a holder (review NIT-2).
+  if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(ttlMs) || ttlMs < 1) {
+    throw new Error("acquireConcurrencyLease needs a positive integer limit and TTL.");
+  }
   const scope = rateLimitScope(key);
   const storeKey = boundedBucketKey(scope, key);
   if (getRateLimitProviderId() !== "upstash_redis") return memoryLeaseAcquire(storeKey, limit, ttlMs);
@@ -783,7 +787,17 @@ export async function acquireConcurrencyLease(key: string, limit: number, ttlMs:
   }
   const redisKey = `celebratedeal:lease:${storeKey}`;
   const id = randomUUID();
-  const answer = await tryUpstash(config, (upstash) => upstashLeaseAcquire(upstash, redisKey, limit, ttlMs, id));
+  let attempted = false;
+  const answer = await tryUpstash(config, (upstash) => {
+    attempted = true;
+    return upstashLeaseAcquire(upstash, redisKey, limit, ttlMs, id);
+  });
+  if (!answer && attempted) {
+    // Review MINOR-3: a timeout or an unreadable answer may still have added
+    // this holder in Redis. Remove it once, without waiting and outside the
+    // cooldown; if that is lost too, the holder expires after ttlMs.
+    void postUpstash(config, ["ZREM", redisKey, id]).catch(() => undefined);
+  }
   if (answer) {
     if (!answer.added) return { status: "busy", retryAfterSeconds: Math.max(1, answer.waitMs / 1000) };
     return {

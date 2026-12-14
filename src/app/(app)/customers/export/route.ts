@@ -8,6 +8,7 @@ import {
   keysetBatches,
   logPersonalDataExportStreamFailure,
   PERSONAL_DATA_CUSTOMER_EXPORT_MAX_REGISTRATIONS,
+  personalDataExportHeadResponse,
   tooManyRowsResponse,
   withPersonalDataExportSlot,
   writePersonalDataExportAudit,
@@ -63,7 +64,7 @@ export async function GET(request: Request) {
   const vendorId = actor.vendorId;
   const db = getDb();
   // A15-03: at most two export streams per vendor at once (count included).
-  return withPersonalDataExportSlot(vendorId, async (slot) => {
+  return withPersonalDataExportSlot(request, vendorId, async (slot) => {
     const scope = await getSalesProjectScope(actor.userId, vendorId);
     const projectId = scope.projectId;
     // A project view lists only its member identities (as listCustomers does).
@@ -137,4 +138,9 @@ export async function GET(request: Request) {
 
     return csvStreamResponse({ filename: "customers.csv", header: CUSTOMER_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("customers"), onSettled: slot.releaseWhenStreamSettles() });
   });
+}
+
+/** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
+export function HEAD() {
+  return personalDataExportHeadResponse();
 }

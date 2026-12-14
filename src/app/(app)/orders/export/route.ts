@@ -17,6 +17,7 @@ import {
   PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE,
   PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
   personalDataExportDecryptNote,
+  personalDataExportHeadResponse,
   tooManyRowsResponse,
   withPersonalDataExportSlot,
   writePersonalDataExportAudit,
@@ -62,7 +63,7 @@ export async function GET(request: Request) {
   }
 
   // A15-03: at most two export streams per vendor at once (count included).
-  return withPersonalDataExportSlot(vendorId, async (slot) => {
+  return withPersonalDataExportSlot(request, vendorId, async (slot) => {
     const asOf = new Date();
     const where: Prisma.CommerceOrderWhereInput = {
       ...(await buildOrderListWhere(db, vendorId, filters)),
@@ -153,4 +154,9 @@ export async function GET(request: Request) {
 
     return csvStreamResponse({ filename: "orders.csv", header: ORDER_EXPORT_HEADER, batches: batches(), onError: logPersonalDataExportStreamFailure("orders"), onSettled: slot.releaseWhenStreamSettles() });
   });
+}
+
+/** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
+export function HEAD() {
+  return personalDataExportHeadResponse();
 }

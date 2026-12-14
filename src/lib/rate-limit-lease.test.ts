@@ -11,6 +11,7 @@ import {
   type ConcurrencyLeaseResult,
   inMemoryConcurrencyLeaseCountForTests,
   resetInMemoryRateLimitForTests,
+  UPSTASH_LEASE_ACQUIRE_SCRIPT,
 } from "@/lib/rate-limit";
 
 // A15-03: concurrency leases (slots held while something runs), shared through
@@ -51,7 +52,7 @@ function fakeUpstash() {
     commands.push(command);
     if (command[0] === "EVAL") {
       const [, script, keyCount, key, now, limit, ttl, id] = command;
-      expect(String(script)).toContain("ZREMRANGEBYSCORE");
+      expect(script).toBe(UPSTASH_LEASE_ACQUIRE_SCRIPT);
       expect(keyCount).toBe(1);
       const set = sets.get(String(key)) ?? new Map<string, number>();
       sets.set(String(key), set);
@@ -135,6 +136,28 @@ describe("concurrency leases in memory", () => {
   });
 });
 
+describe("lease script", () => {
+  it("is locked line by line (review NIT-3; checked by the reviewer with EVAL on redis:7, CI runs no Lua)", () => {
+    expect(UPSTASH_LEASE_ACQUIRE_SCRIPT.trim().split("\n")).toEqual([
+      "local now = tonumber(ARGV[1])",
+      "local limit = tonumber(ARGV[2])",
+      "local ttl = tonumber(ARGV[3])",
+      'redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", now)',
+      'if redis.call("ZCARD", KEYS[1]) < limit then',
+      '  redis.call("ZADD", KEYS[1], now + ttl, ARGV[4])',
+      '  redis.call("PEXPIRE", KEYS[1], ttl)',
+      "  return { 1, 0 }",
+      "end",
+      'local oldest = redis.call("ZRANGE", KEYS[1], 0, 0, "WITHSCORES")',
+      "return { 0, tonumber(oldest[2]) - now }",
+    ]);
+  });
+
+  it.each([0, -1, 1.5])("refuses a limit of %s, which the script cannot answer (review NIT-2)", async (limit) => {
+    await expect(acquireConcurrencyLease(KEY, limit, TTL_MS)).rejects.toThrow("positive integer");
+  });
+});
+
 describe("concurrency leases on Upstash", () => {
   it("shares the slots of a key between instances and releases its own holder", async () => {
     configureUpstash();
@@ -202,6 +225,36 @@ describe("concurrency leases on Upstash", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(result)));
     acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
     expect(inMemoryConcurrencyLeaseCountForTests(KEY)).toBe(1);
+  });
+
+  it("removes a holder the timed-out EVAL may still have added, without waiting (review MINOR-3)", async () => {
+    configureUpstash();
+    const commands: Array<Array<string | number>> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const command = JSON.parse(String(init?.body)) as Array<string | number>;
+      commands.push(command);
+      if (command[0] === "EVAL") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      return json(1);
+    }));
+    acquired(await acquireConcurrencyLease(KEY, 2, TTL_MS));
+    // Counted in memory for now, and the possible orphan is removed by its id.
+    expect(inMemoryConcurrencyLeaseCountForTests(KEY)).toBe(1);
+    expect(commands.map(([name]) => name)).toEqual(["EVAL", "ZREM"]);
+    expect(commands[1]).toEqual(["ZREM", `celebratedeal:lease:${KEY}`, commands[0]![7]]);
+
+    // During the cooldown Upstash is not called at all, so there is nothing to clean up.
+    acquired(await acquireConcurrencyLease(KEY, 2, TTL_MS));
+    expect(commands).toHaveLength(2);
+  });
+
+  it("ignores a failed orphan clean-up", async () => {
+    configureUpstash();
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new Error("network unavailable");
+    }));
+    acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.captureOperationalError.mock.calls.map(([, context]) => (context as { status: string }).status)).toEqual(["memory_fallback"]);
   });
 
   it("answers unavailable for a fail-closed scope while Upstash fails", async () => {

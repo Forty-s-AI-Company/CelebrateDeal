@@ -13,6 +13,8 @@ const runtime = vi.hoisted(() => ({
   maxRows: null as number | null,
   /** Called before every batch read of the export routes; may throw. */
   beforeFindMany: null as null | ((model: string) => Promise<void> | void),
+  /** Called before the row count that precedes the stream; may wait. */
+  beforeCount: null as null | ((model: string) => Promise<void> | void),
 }));
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: runtime.captureOperationalError }));
 vi.mock("@/lib/personal-data-export", async (importOriginal) => {
@@ -42,6 +44,12 @@ vi.mock("@/lib/db", async (importOriginal) => {
               get(model, method) {
                 const member = Reflect.get(model, method) as unknown;
                 if (typeof member !== "function") return member;
+                if (method === "count") {
+                  return async (...args: unknown[]) => {
+                    await runtime.beforeCount?.(property);
+                    return member.apply(model, args);
+                  };
+                }
                 if (method !== "findMany") return member.bind(model);
                 return async (...args: unknown[]) => {
                   await runtime.beforeFindMany?.(property);
@@ -71,8 +79,11 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Error(`redirect:${path}`); } }));
 
 import { pipeToNodeResponse } from "next/dist/server/pipe-readable";
-import { GET as exportRegistrations } from "@/app/(app)/forms/[id]/submissions/export/route";
-import { GET as exportOrders } from "@/app/(app)/orders/export/route";
+import { signalFromNodeResponse } from "next/dist/server/web/spec-extension/adapters/next-request";
+import { HEAD as headInvoices } from "@/app/(app)/billing/electronic-invoices/export/route";
+import { HEAD as headCustomers } from "@/app/(app)/customers/export/route";
+import { GET as exportRegistrations, HEAD as headRegistrations } from "@/app/(app)/forms/[id]/submissions/export/route";
+import { GET as exportOrders, HEAD as headOrders } from "@/app/(app)/orders/export/route";
 import {
   PERSONAL_DATA_EXPORT_SLOT_TTL_MS,
   PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS,
@@ -105,9 +116,9 @@ async function tenant(label: string, registrations: number): Promise<Tenant> {
   return { vendorId: vendor.id, formId: form.id };
 }
 
-function registrations(owner: Tenant) {
+function registrations(owner: Tenant, signal?: AbortSignal) {
   return exportRegistrations(
-    new Request(`https://app.example.test/forms/${owner.formId}/submissions/export`),
+    new Request(`https://app.example.test/forms/${owner.formId}/submissions/export`, signal ? { signal } : {}),
     { params: Promise.resolve({ id: owner.formId }) },
   );
 }
@@ -131,6 +142,7 @@ beforeEach(async () => {
   runtime.batchSize = 2;
   runtime.maxRows = null;
   runtime.beforeFindMany = null;
+  runtime.beforeCount = null;
   a = await tenant("甲方", REGISTRATIONS);
   b = await tenant("乙方", 1);
   runtime.vendorId = a.vendorId;
@@ -174,6 +186,16 @@ describe("export streams per vendor (A15-03)", () => {
     await fourth.text();
     await first.text();
     expect(slotsOf(a)).toBe(0);
+  });
+
+  it("answers HEAD with 405 on all four exports, without a slot or an audit row (review MINOR-1)", async () => {
+    for (const head of [headOrders, headRegistrations, headCustomers, headInvoices]) {
+      const response = head();
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("GET");
+    }
+    expect(slotsOf(a)).toBe(0);
+    expect(await auditCount(a)).toBe(0);
   });
 
   it("frees the slot when the client goes away half way", async () => {
@@ -239,20 +261,32 @@ describe("export streams per vendor (A15-03)", () => {
 });
 
 /**
- * The response body piped to a real HTTP connection the way Next serves a
- * route handler (`pipeToNodeResponse`, used by send-response.js), read by a
- * plain Node HTTP client.
+ * The route served on a real HTTP connection the way Next 16.5 serves a route
+ * handler: the request's signal comes from `signalFromNodeResponse(res)` (the
+ * app-route template) and the body goes through `pipeToNodeResponse` (used by
+ * send-response.js). A plain Node HTTP client reads it.
  */
-async function overHttp(route: () => Promise<Response>, client: { abortAfterBytes?: number } = {}) {
+async function overHttp(
+  route: (signal: AbortSignal) => Promise<Response>,
+  client: { abortAfterBytes?: number; abortAfterMs?: number } = {},
+) {
+  let handled: () => void = () => undefined;
+  const handlerDone = new Promise<void>((resolve) => {
+    handled = resolve;
+  });
   const server = http.createServer(async (_request, response) => {
-    const answer = await route();
-    response.writeHead(answer.status, Object.fromEntries(answer.headers));
-    await pipeToNodeResponse(answer.body!, response).catch(() => undefined);
+    try {
+      const answer = await route(signalFromNodeResponse(response));
+      if (!response.destroyed) response.writeHead(answer.status, Object.fromEntries(answer.headers));
+      await pipeToNodeResponse(answer.body!, response).catch(() => undefined);
+    } finally {
+      handled();
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = server.address() as AddressInfo;
-    return await new Promise<{ status: number; complete: boolean; body: string; error: string | null }>((resolve) => {
+    const result = await new Promise<{ status: number; complete: boolean; body: string; error: string | null }>((resolve) => {
       const chunks: Buffer[] = [];
       let error: string | null = null;
       const request = http.get({ host: "127.0.0.1", port, path: "/" }, (response) => {
@@ -267,8 +301,13 @@ async function overHttp(route: () => Promise<Response>, client: { abortAfterByte
       });
       request.on("error", (cause) => {
         error = (cause as NodeJS.ErrnoException).code ?? cause.message;
+        // Gone before any response arrived.
+        resolve({ status: 0, complete: false, body: "", error });
       });
+      if (client.abortAfterMs !== undefined) setTimeout(() => request.destroy(), client.abortAfterMs);
     });
+    await handlerDone;
+    return result;
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -282,7 +321,7 @@ async function eventually(check: () => boolean) {
 
 describe("a broken download over HTTP (A14-06 review MINOR-2, A15-03)", () => {
   it("ends a complete download normally", async () => {
-    const result = await overHttp(() => registrations(a));
+    const result = await overHttp((signal) => registrations(a, signal));
     expect(result).toMatchObject({ status: 200, complete: true, error: null });
     expect(result.body.trimEnd().split("\r\n")).toHaveLength(1 + REGISTRATIONS);
     expect(slotsOf(a)).toBe(0);
@@ -294,7 +333,7 @@ describe("a broken download over HTTP (A14-06 review MINOR-2, A15-03)", () => {
       reads += 1;
       if (reads === 3) throw new Error("synthetic database failure");
     };
-    const result = await overHttp(() => registrations(a));
+    const result = await overHttp((signal) => registrations(a, signal));
     expect(result.status).toBe(200);
     // Some rows arrived, then the transfer broke instead of ending.
     expect(result.body).toContain("甲方學員");
@@ -305,10 +344,34 @@ describe("a broken download over HTTP (A14-06 review MINOR-2, A15-03)", () => {
     expect(loggedStatuses()).toEqual(["stream_failed"]);
   });
 
+  it("frees the slot when the client leaves before the response starts (review MAJOR-1)", async () => {
+    // The count and audit take a while; the manager gives up (or presses
+    // export again) before any byte arrives. Next then never reads or
+    // cancels the body, so only the request's abort signal can free the slot.
+    runtime.beforeCount = () => new Promise((resolve) => setTimeout(resolve, 300));
+    const result = await overHttp((signal) => registrations(a, signal), { abortAfterMs: 100 });
+    expect(result.status).toBe(0);
+    expect(await eventually(() => slotsOf(a) === 0)).toBe(true);
+    expect(loggedStatuses()).toEqual([]);
+    // Both slots are free again: two new downloads start at once.
+    const first = await registrations(a);
+    const second = await registrations(a);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    await Promise.all([first.text(), second.text()]);
+  });
+
+  it("frees the slot when the request was already aborted as the stream is handed over", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const response = await registrations(a, controller.signal);
+    expect(response.status).toBe(200);
+    expect(await eventually(() => slotsOf(a) === 0)).toBe(true);
+  });
+
   it("frees the slot when the client disconnects mid-download", async () => {
     // Each batch waits a little so the client can leave between batches.
     runtime.beforeFindMany = () => new Promise((resolve) => setTimeout(resolve, 30));
-    const result = await overHttp(() => registrations(a), { abortAfterBytes: 1 });
+    const result = await overHttp((signal) => registrations(a, signal), { abortAfterBytes: 1 });
     expect(result.complete).toBe(false);
     expect(await eventually(() => slotsOf(a) === 0)).toBe(true);
     expect(loggedStatuses()).toEqual([]);
