@@ -9,7 +9,8 @@ import {
   MOBILE_NAV_PRODUCTS_LINK,
   waitForMobileNavHydration,
 } from "./staging-browser-hydration.mjs";
-import { CHECKS_MERCHANT_A10, isValidBrowserChecks, parseBrowserChecks, runMerchantA10PageChecks } from "./staging-browser-smoke-merchant.mjs";
+import { CHECKS_MERCHANT_A10, CHECKS_MERCHANT_A16, isValidBrowserChecks, parseBrowserChecks, runMerchantA10PageChecks } from "./staging-browser-smoke-merchant.mjs";
+import { EXPORT_SLOT_OUTCOME_MESSAGES, exportSlotCheckPasses, runMerchantA16MobileChecks, runPersonalDataExportSlotCheck } from "./staging-browser-smoke-a16.mjs";
 
 export { elementHydratedInPage, MOBILE_NAV_MORE_BUTTON, MOBILE_NAV_PRODUCTS_LINK, waitForMobileNavHydration };
 
@@ -597,6 +598,9 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
   // Optional extra read-only checks (workflow input `checks`); the default adds nothing to the receipt.
   const merchantChecks = parseBrowserChecks(env.CELEBRATEDEAL_BROWSER_CHECKS) === CHECKS_MERCHANT_A10;
   if (merchantChecks) report.merchantA10 = { checks: CHECKS_MERCHANT_A10, pages: [] };
+  // A16-01: 375px screen and personal-data export slots; runs once, in the mobile pass.
+  const a16Checks = parseBrowserChecks(env.CELEBRATEDEAL_BROWSER_CHECKS) === CHECKS_MERCHANT_A16;
+  if (a16Checks) report.merchantA16 = { checks: CHECKS_MERCHANT_A16, mobile: null, exportSlot: null, passed: false };
   report.targetHost = targetHost;
   report.previewBinding = "NOT_VERIFIED";
   // A Preview result must never be mistaken for acceptance of the fixed alias.
@@ -910,6 +914,22 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
             },
           }));
         }
+        if (a16Checks && viewport.id === "mobile") {
+          report.browser.executionPhase = "MERCHANT_A16_CHECKS";
+          const runMobile = dependencies.merchantA16Mobile ?? runMerchantA16MobileChecks;
+          report.merchantA16.mobile = await runMobile(page, {
+            origin, targetHost, classifyFinalPath,
+            hooks: {
+              onRoute: (id) => { report.browser.activeRoute = id; },
+              afterNavigation: () => settleDocumentAborts(),
+              beforeLeave: waitForPageResources,
+            },
+          });
+          report.browser.activeRoute = "a16_export_slots";
+          const runExport = dependencies.merchantA16Export ?? runPersonalDataExportSlotCheck;
+          const exportSlot = await runExport(page);
+          report.merchantA16.exportSlot = { ...exportSlot, message: EXPORT_SLOT_OUTCOME_MESSAGES[exportSlot.outcome] ?? EXPORT_SLOT_OUTCOME_MESSAGES.REQUEST_FAILED };
+        }
       } catch (error) {
         // Capture while the page is still open; the context closes in finally.
         report.browser.failureStep = browserFailureStep(activeStep);
@@ -960,6 +980,10 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
       const extra = report.merchantA10.pages;
       report.merchantA10.passed = extra.length > 0 && extra.every((item) => item.pass === true);
       if (!report.merchantA10.passed) report.result = "BLOCKED";
+    }
+    if (a16Checks) {
+      report.merchantA16.passed = report.merchantA16.mobile?.pass === true && exportSlotCheckPasses(report.merchantA16.exportSlot);
+      if (!report.merchantA16.passed) report.result = "BLOCKED";
     }
     report.reason = report.result === "PASS" ? "NONE" : "BROWSER_JOURNEY_FAILED";
   } catch (error) {

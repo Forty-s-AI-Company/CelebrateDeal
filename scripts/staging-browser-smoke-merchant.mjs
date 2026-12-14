@@ -9,14 +9,16 @@
  */
 export const CHECKS_CORE = "core";
 export const CHECKS_MERCHANT_A10 = "merchant_a10";
+// A16-01: 375px mobile screen and personal-data export slots; see staging-browser-smoke-a16.mjs.
+export const CHECKS_MERCHANT_A16 = "merchant_a16";
 
 /** Unknown values fail closed to the core checks only; never to more checks. */
 export function parseBrowserChecks(value) {
-  return value === CHECKS_MERCHANT_A10 ? CHECKS_MERCHANT_A10 : CHECKS_CORE;
+  return value === CHECKS_MERCHANT_A10 || value === CHECKS_MERCHANT_A16 ? value : CHECKS_CORE;
 }
 
 export function isValidBrowserChecks(value) {
-  return value === undefined || value === "" || value === CHECKS_CORE || value === CHECKS_MERCHANT_A10;
+  return value === undefined || value === "" || value === CHECKS_CORE || value === CHECKS_MERCHANT_A10 || value === CHECKS_MERCHANT_A16;
 }
 
 // Copies of the forbidden-term patterns in src/lib/ui-copy-glossary-scan.ts. This runner is plain
