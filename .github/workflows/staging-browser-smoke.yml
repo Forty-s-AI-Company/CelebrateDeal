@@ -20,13 +20,14 @@ on:
           - fixed_alias
           - immutable_preview
       checks:
-        description: core keeps the existing route checks; merchant_a10 adds read-only merchant page checks (video list, billing copy, 375px overflow)
+        description: core keeps the existing route checks; merchant_a10 adds read-only merchant page checks (video list, billing copy, 375px overflow); merchant_a16 adds only the A14-07 375px checks (collapsed onboarding card, project slug auto-fill, no sideways scroll) and the A15-03 personal-data export slot check (limit of 2 at once, abort frees a slot), not the merchant_a10 pages
         required: false
         default: core
         type: choice
         options:
           - core
           - merchant_a10
+          - merchant_a16
 
 permissions:
   contents: read
