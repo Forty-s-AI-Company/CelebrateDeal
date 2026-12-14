@@ -37,6 +37,7 @@ import {
   LIVE_ADMISSION_SEAT_TIMEOUT_MS,
   liveAdmissionSeatLockKey,
   liveAdmissionSeatQueueCountForTests,
+  liveAdmissionSeatQueueWaitersForTests,
   liveViewerSessionCookieName,
 } from "@/lib/live-quota-admission";
 import { captureOperationalError } from "@/lib/monitoring";
@@ -104,9 +105,10 @@ async function playingLive(maxConcurrentViewers: number) {
 
 type Live = Awaited<ReturnType<typeof playingLive>>;
 
-async function admit(live: Live, cookies: string[] = []) {
+async function admit(live: Live, cookies: string[] = [], signal?: AbortSignal) {
   const response = await POST(new Request(`${APP_URL}/api/live-admission`, {
     method: "POST",
+    ...(signal ? { signal } : {}),
     headers: {
       "content-type": "application/json",
       origin: APP_URL,
@@ -141,6 +143,15 @@ async function warmConnectionPool(connections: number) {
     } catch (error) {
       if (attempt >= 3 || (error as { code?: unknown }).code !== "P1001") throw error;
     }
+  }
+}
+
+/** Polls `condition` every 10 ms until it holds; fails after `timeoutMs`. */
+async function waitFor(condition: () => Promise<boolean>, timeoutMs = 1_500) {
+  const deadline = performance.now() + timeoutMs;
+  while (!(await condition())) {
+    if (performance.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
 
@@ -411,9 +422,12 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
     expect(busy!).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
     expect(busyElapsedMs!).toBeGreaterThanOrEqual(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.9);
     expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
-    // Another Live (another vendor) never waits on this Live's lock (review NIT-4: relative, not absolute).
+    // Another Live (another vendor) never waits on this Live's lock nor in its queue. The lock
+    // stays held until both answered, so waiting for it would have ended in a 503; queueing
+    // behind the busy entry would have started only after it gave up. A15-04 (review NIT-4):
+    // an order instead of a fraction of the busy wait, so a slow machine cannot fail it.
     expect(other.status).toBe(200);
-    expect(other.elapsedMs).toBeLessThan(busyElapsedMs! * 0.75);
+    expect(other.elapsedMs).toBeLessThan(busyElapsedMs!);
     // Review MINOR-2: reported as a busy seat lock (throttled: once for both), not as an unexpected error.
     expect(reportedFailures()).toEqual([]);
     expect(reportedErrorCodes()).toEqual(["LOCK_TIMEOUT"]);
@@ -447,12 +461,86 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
     expect(renewal!.status).toBe(200);
     expect(tokenOf(live, reentry!.cookies)).toBe(token);
     expect(tokenOf(live, renewal!.cookies)).toBe(token);
-    // Neither waited for the held lock (it would have taken the whole lock_timeout and answered 503).
-    expect(reentry!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
-    expect(renewal!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
+    // Neither waited for the held lock: the lock is held throughout, so any wait for it lasts
+    // the whole lock_timeout and answers 503. A15-04 (review NIT-4): that bound itself, not a
+    // fraction of it, so a slow machine cannot fail it while it still catches every wait.
+    expect(reentry!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS);
+    expect(renewal!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS);
     expect((await sessionOf(token)).expiresAt.getTime()).toBeGreaterThan(before.expiresAt.getTime());
     expect(reportedErrorCodes()).toEqual([]);
     expect(await activeSessions(live)).toBe(1);
+  });
+
+  it("opens one transaction per first entry of a returning viewer: none before queueing when its cookie holds no seat (A15-04 NIT-A)", async () => {
+    const live = await playingLive(5);
+    const cookieOf = (cookies: string[]) => cookies.filter((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`));
+    const viewer = await admit(live);
+    const token = tokenOf(live, viewer.cookies);
+    const spy = vi.spyOn(db, "$transaction");
+    try {
+      // A released cookie: no row any more. Only the seat transaction, with a new token.
+      await db.liveViewerSession.deleteMany({ where: { tokenHash: hashLiveViewerToken(token) } });
+      const released = await admit(live, cookieOf(viewer.cookies));
+      expect(released.status).toBe(200);
+      const newToken = tokenOf(live, released.cookies);
+      expect(newToken).not.toBe(token);
+      expect(spy).toHaveBeenCalledOnce();
+
+      // Its row expired: revived in the seat transaction alone, keeping its token.
+      await db.liveViewerSession.update({ where: { tokenHash: hashLiveViewerToken(newToken) }, data: { expiresAt: fromNow(-1_000) } });
+      spy.mockClear();
+      const revived = await admit(live, cookieOf(released.cookies));
+      expect(revived.status).toBe(200);
+      expect(tokenOf(live, revived.cookies)).toBe(newToken);
+      expect(spy).toHaveBeenCalledOnce();
+
+      // Its row holds its seat: extended in the one short transaction of its own.
+      spy.mockClear();
+      const kept = await admit(live, cookieOf(revived.cookies));
+      expect(kept.status).toBe(200);
+      expect(tokenOf(live, kept.cookies)).toBe(newToken);
+      expect(spy).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reportedErrorCodes()).toEqual([]);
+    expect(await activeSessions(live)).toBe(1);
+    expect(await db.liveViewerSession.count({ where: live })).toBe(1);
+  });
+
+  it("lets a first entry whose client leaves while it waits in memory leave at once and never take a seat (A15-04 NIT-B)", async () => {
+    const live = await playingLive(5);
+    await warmConnectionPool(4);
+    const releaseLock = await holdSeatLock(live);
+    const controller = new AbortController();
+    let head: Promise<Awaited<ReturnType<typeof admit>>>;
+    let leaver: Awaited<ReturnType<typeof admit>>;
+    let removedAtOnce: boolean;
+    try {
+      // The head of the Live's queue waits for the held lock in the database.
+      head = admit(live);
+      await waitFor(async () => {
+        const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+        return Number(row!.waiting) === 1;
+      });
+      // The next one waits in memory behind it, then its client goes away.
+      const leaving = admit(live, [], controller.signal);
+      await waitFor(async () => liveAdmissionSeatQueueWaitersForTests() === 1);
+      controller.abort();
+      removedAtOnce = liveAdmissionSeatQueueWaitersForTests() === 0;
+      leaver = await leaving;
+    } finally {
+      await releaseLock();
+    }
+
+    expect(removedAtOnce!).toBe(true);
+    // Answered (retryable, no cookies) before the lock was released; only the head took a seat.
+    expect(leaver!).toMatchObject({ status: 503, retryable: true, cookies: [] });
+    expect(await head!).toMatchObject({ status: 200 });
+    expect(await db.liveViewerSession.count({ where: live })).toBe(1);
+    // A closed tab is not load: nothing reported for it.
+    expect(reportedErrorCodes()).toEqual([]);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
   });
 
   it("keeps at most one first entry per Live waiting in the database, the rest in memory (review MAJOR-1)", async () => {
