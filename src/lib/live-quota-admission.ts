@@ -303,6 +303,18 @@ type AdmissionReader = Pick<
  * connections at once during a burst, when the pool is the scarce resource
  * (review MAJOR-1). The saved round trips lie outside the seat lock, so they
  * would not raise how fast one Live admits.
+ *
+ * A16-04 looked again for a renewal, which runs these reads inside its one
+ * interactive transaction. The independent chains are the Live (then its
+ * fixed session, card-binding gate and payment method, which all need the
+ * Live's policy) and the vendor's usage (then its stream minutes); every other
+ * read needs the Live. But one transaction is one connection, and Prisma runs
+ * its statements strictly one after another: measured on PostgreSQL 16, three
+ * statements sent together with Promise.all ran back to back on the server,
+ * and six 5 ms statements took 39 ms instead of 42 ms (medians of 40 rounds:
+ * under half a millisecond per statement). So the reads stay in order: the
+ * renewal keeps its error order and "a refused Live reads no quota", and does
+ * not get faster in any way that matters.
  */
 async function checkAdmissionEntitlements(tx: AdmissionReader, input: AdmissionInput, now: Date) {
   const live = await tx.live.findFirst({

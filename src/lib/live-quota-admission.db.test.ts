@@ -143,6 +143,16 @@ async function admit(live: Live, cookies: string[] = [], signal?: AbortSignal) {
 }
 
 /**
+ * A16-04: a setup admission that must succeed. On a failure it shows what the route reported,
+ * instead of a later "cannot read properties of undefined" when its cookie is missing.
+ */
+async function admitted(live: Live) {
+  const result = await admit(live);
+  expect(result.status, reportedDetails()).toBe(200);
+  return result;
+}
+
+/**
  * Opens the connection pool before a race (review m-3). On a cold pool, every
  * racing request opens its own PostgreSQL connection at the same moment, and
  * the Docker Desktop port forward on a developer machine now and then fails
@@ -205,11 +215,13 @@ function activeSessions(live: Live) {
 describe("admission renewals on PostgreSQL (A12-05)", () => {
   it("keeps renewing an admitted viewer while new viewers race for the last seats, and never exceeds the cap", async () => {
     const live = await playingLive(3);
+    // A16-04: the file's first admission would otherwise open the pool's first connections
+    // inside its seat transaction's 2 s maxWait (a cold Docker Desktop port forward).
+    await warmConnectionPool(16);
     const first = await admit(live);
-    expect(first.status).toBe(200);
+    expect(first.status, reportedDetails()).toBe(200);
     const token = tokenOf(live, first.cookies);
     const before = await sessionOf(token);
-    await warmConnectionPool(16);
 
     const [renewals, entries] = await Promise.all([
       Promise.all(Array.from({ length: 8 }, () => admit(live, first.cookies))),
@@ -217,17 +229,35 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     ]);
 
     // Renewals never conflict with the first entries (nor wait for their seat lock): all of them keep playing.
-    expect(renewals.map((renewal) => renewal.status)).toEqual(Array.from({ length: 8 }, () => 200));
+    expect(renewals.map((renewal) => renewal.status), reportedDetails()).toEqual(Array.from({ length: 8 }, () => 200));
     expect(renewals.every((renewal) => tokenOf(live, renewal.cookies) === token)).toBe(true);
     // At most the two free seats go to new viewers; the rest are refused or told to retry.
-    const admitted = entries.filter((entry) => entry.status === 200);
-    expect(admitted.length).toBeLessThanOrEqual(2);
-    // No unexpected error: a 500 here would show its Prisma code (review m-3).
-    expect(reportedErrorCodes()).toEqual([]);
+    let admitted = entries.filter((entry) => entry.status === 200).length;
+    expect(admitted, reportedDetails()).toBeLessThanOrEqual(2);
     for (const entry of entries.filter((candidate) => candidate.status !== 200)) {
-      expect([[429, false], [503, true]]).toContainEqual([entry.status, entry.retryable]);
+      expect([[429, false], [503, true]], reportedDetails()).toContainEqual([entry.status, entry.retryable]);
     }
-    expect(await activeSessions(live)).toBeLessThanOrEqual(3);
+    // The race really took place: the head of the seat queue decided under the seat lock.
+    expect(entries.filter((entry) => entry.status === 200 || entry.status === 429).length, reportedDetails()).toBeGreaterThanOrEqual(1);
+    // No unexpected error: a 500 here would show its Prisma code (review m-3). A16-04 (assertion
+    // relaxed on purpose): since A14-08 a first entry that the seat queue or lock keeps waiting
+    // on a slow machine answers the retryable 503 allowed above and is reported as busy
+    // (throttled); the report and the 503 are one event. Only a seat-lock or queue wait, never a
+    // busy pool (every renewal answered 200 above). The queue never fills with six entries.
+    expect(reportedFailures(), reportedDetails()).toEqual([]);
+    expect(reportedErrorCodes().every((code) => ["LOCK_TIMEOUT", "QUEUE_TIMEOUT"].includes(code)), reportedDetails()).toBe(true);
+    if (reportedErrorCodes().length > 0) expect(entries.some((entry) => entry.status === 503), reportedDetails()).toBe(true);
+    // A16-04 review MINOR-1: a retryable answer is retried like the viewer page does (as in the
+    // burst test below), so exactly the two free seats end up taken, none lost, none oversold.
+    const retryable = entries.filter((entry) => entry.status === 503).length;
+    for (let retry = 0; retry < retryable; retry += 1) {
+      const retried = await admit(live);
+      expect([200, 429], reportedDetails()).toContain(retried.status);
+      if (retried.status === 200) admitted += 1;
+    }
+    expect(admitted, reportedDetails()).toBe(2);
+    expect(await activeSessions(live)).toBe(3);
+    expect(await db.liveViewerSession.count({ where: live })).toBe(3);
     const after = await sessionOf(token);
     expect(after.id).toBe(before.id);
     expect(after.expiresAt.getTime()).toBeGreaterThanOrEqual(before.expiresAt.getTime());
@@ -235,7 +265,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("does not let a renewal revive its own expired session past a full Live", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     expect((await admit(live)).status).toBe(200);
     // The viewer's row expires (it stopped renewing); a new viewer takes the freed seat.
@@ -251,7 +281,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("revives that expired session, keeping its token, once a seat is free", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const token = tokenOf(live, viewer.cookies);
     await db.liveViewerSession.update({ where: { tokenHash: hashLiveViewerToken(token) }, data: { expiresAt: fromNow(-1_000) } });
 
@@ -265,7 +295,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
   it("never extends another Live's or another vendor's session through a renewal", async () => {
     const ownLive = await playingLive(5);
     const otherLive = await playingLive(5);
-    const viewer = await admit(ownLive);
+    const viewer = await admitted(ownLive);
     const token = tokenOf(ownLive, viewer.cookies);
     const own = await sessionOf(token);
     // A correctly signed pass for the other Live that names this viewer's own session and token.
@@ -288,7 +318,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
   });
   it("does not extend a session that ended while its renewal was on the way, once its seat went to someone else (review m-1)", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     const row = await sessionOf(token);
@@ -311,7 +341,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("lets a viewer whose session is about to end keep its seat when it is its own (review m-1)", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     // Within the safety margin: not extended as a holder, but its own seat is not counted against it.
@@ -327,7 +357,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("refuses a renewal at once when the Live has just ended, clearing the pass and not extending the row (review m-5)", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const before = await sessionOf(tokenOf(live, viewer.cookies));
     await db.live.update({ where: { id: live.liveId }, data: { status: "ended", endedAt: new Date(), replayEnabled: false } });
 
@@ -339,7 +369,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("refuses a renewal at once when the vendor's entitlement has just been revoked (review m-5)", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const before = await sessionOf(tokenOf(live, viewer.cookies));
     await db.vendorUsageLimit.create({ data: { vendorId: live.vendorId, entitlementStatus: "revoked", resetAt: fromNow(30 * 24 * 60 * MINUTE) } });
 
@@ -354,8 +384,8 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     resetInMemoryRateLimitForTests();
     limiter.real = true;
     const live = await playingLive(3);
-    const viewer = await admit(live);
-    const other = await admit(live);
+    const viewer = await admitted(live);
+    const other = await admitted(live);
 
     for (let renewal = 0; renewal < 12; renewal += 1) {
       expect((await admit(live, viewer.cookies)).status).toBe(200);
@@ -370,22 +400,125 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
   });
 });
 
-/** Holds `live`'s seat lock in a transaction of its own, as a slow first entry would, until released. */
-async function holdSeatLock(live: Live) {
+/**
+ * A16-04 (A15-04 review MINOR-2): how far the database's wall clock moved against this
+ * process's monotonic clock while a test held a Live's seat lock.
+ *
+ * PostgreSQL times `lock_timeout` on its wall clock: its timer handler compares
+ * GetCurrentTimestamp() with the deadline and re-arms for whatever looks left. When the
+ * database host's wall clock steps back during the wait (a Docker Desktop VM resyncing its
+ * clock with the host), the real wait grows by the step; past the seat transaction's 4 s
+ * timeout, which Prisma times on a monotonic clock, the route answers P2028 ("N ms passed")
+ * instead of LOCK_TIMEOUT. That is not admission behaviour, so a test that measures lock waits
+ * reads the clock around them (retryWhenDatabaseClockSteps). Only a step back counts (review
+ * NIT-2): a step forward does not shorten the wait (the alarm itself counts real time), so it is
+ * only shown in the failure message.
+ *
+ * Read in the lock holder's own transaction: `clock_timestamp() - now()` is its age on the
+ * database's wall clock, set against `performance.now()` here (taken mid round trip).
+ */
+type DatabaseClockReading = { dbAgeMs: number; monotonicMs: number };
+const DATABASE_CLOCK_STEP_TOLERANCE_MS = 250;
+
+class DatabaseClockWatch {
+  start: DatabaseClockReading | null = null;
+  end: DatabaseClockReading | null = null;
+
+  /** Database wall-clock time minus monotonic time over the held lock; null until both were read. */
+  stepMs() {
+    if (!this.start || !this.end) return null;
+    return (this.end.dbAgeMs - this.start.dbAgeMs) - (this.end.monotonicMs - this.start.monotonicMs);
+  }
+
+  /** Whether the database clock stepped back far enough to lengthen a lock wait by more than the tolerance. */
+  steppedBack() {
+    const step = this.stepMs();
+    return step !== null && step <= -DATABASE_CLOCK_STEP_TOLERANCE_MS;
+  }
+
+  describe() {
+    if (!this.start || !this.end) return "database clock: not read (the lock was not held and released)";
+    const dbMs = this.end.dbAgeMs - this.start.dbAgeMs;
+    const monotonicMs = this.end.monotonicMs - this.start.monotonicMs;
+    return `database clock over the held lock: wall (clock_timestamp() - now()) ${dbMs.toFixed(0)} ms, `
+      + `monotonic (performance.now()) ${monotonicMs.toFixed(0)} ms, step ${this.stepMs()!.toFixed(0)} ms `
+      + `(a step back of ${DATABASE_CLOCK_STEP_TOLERANCE_MS} ms or more lengthens lock waits)`;
+  }
+}
+
+async function readDatabaseClock(tx: Prisma.TransactionClient): Promise<DatabaseClockReading> {
+  const before = performance.now();
+  const [row] = await tx.$queryRaw<Array<{ age_ms: number }>>`SELECT (extract(epoch FROM clock_timestamp() - now()) * 1000)::float8 AS age_ms`;
+  return { dbAgeMs: Number(row!.age_ms), monotonicMs: (before + performance.now()) / 2 };
+}
+
+/**
+ * Holds `live`'s seat lock in a transaction of its own, as a slow first entry would, until
+ * released. With `clock`, reads the database clock right after taking the lock and right
+ * before releasing it.
+ */
+async function holdSeatLock(live: Live, clock?: DatabaseClockWatch) {
   let release!: () => void;
   const released = new Promise<void>((resolve) => { release = resolve; });
   let acquired!: () => void;
   const ready = new Promise<void>((resolve) => { acquired = resolve; });
+  let holderTx!: Prisma.TransactionClient;
   const holder = db.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${liveAdmissionSeatLockKey(live.vendorId, live.liveId)}, 0))`;
+    holderTx = tx;
+    if (clock) clock.start = await readDatabaseClock(tx);
     acquired();
     await released;
   }, { timeout: 30_000 });
-  await ready;
+  // Review NIT-4: a holder that fails (its lock or its clock read) rolls back, which frees the
+  // lock, and fails the test here instead of leaving it waiting for `ready`.
+  await Promise.race([ready, holder]);
   return async () => {
-    release();
-    await holder;
+    try {
+      if (clock) clock.end = await readDatabaseClock(holderTx);
+    } finally {
+      release();
+      await holder;
+    }
   };
+}
+
+const DATABASE_CLOCK_ATTEMPTS = 3;
+/**
+ * Review NIT-3: a test that may run its scenario three times (each up to about 10 s when a
+ * step back stretched its waits) gets 60 s instead of the shared 30 s, so a timeout never
+ * hides the last attempt's clock reading.
+ */
+const DATABASE_CLOCK_TEST_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs `attempt` (its whole scenario and every assertion) and, only when it failed while the
+ * database's wall clock stepped back over its held lock, runs it again, at most
+ * DATABASE_CLOCK_ATTEMPTS times in all. Each attempt has fresh data and a clean monitoring
+ * mock. A failure without a clock step fails at once; every failure carries the clock reading
+ * (and the assertion's own message), so a stray P2028 names its cause.
+ */
+async function retryWhenDatabaseClockSteps(attempt: (clock: DatabaseClockWatch) => Promise<void>) {
+  for (let run = 1; ; run += 1) {
+    const clock = new DatabaseClockWatch();
+    try {
+      await attempt(clock);
+      return;
+    } catch (error) {
+      const reading = `attempt ${run}/${DATABASE_CLOCK_ATTEMPTS}: ${clock.describe()}`;
+      if (clock.steppedBack() && run < DATABASE_CLOCK_ATTEMPTS) {
+        // Straight to stderr: console output of this file did not show in local runs.
+        process.stderr.write(`The database clock stepped back during a lock wait; running the scenario again. ${reading}\n${String(error)}\n`);
+        vi.mocked(captureOperationalError).mockClear();
+        resetOperationalErrorThrottleForTests();
+        continue;
+      }
+      if (error instanceof Error) {
+        error.message = `${error.message}\n${reading}${clock.steppedBack() ? " — the database clock stepped back on every attempt" : ""}`;
+      }
+      throw error;
+    }
+  }
 }
 
 describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () => {
@@ -429,62 +562,72 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
   });
 
   it("answers a first entry that waits past the lock timeout with a retryable 503, while another Live admits at once", async () => {
-    const [busyLive, otherLive] = await Promise.all([playingLive(5), playingLive(5)]);
-    // A15-04 review MINOR-2: more than this test ever holds at once (lock holder, the busy
-    // entry's seat transaction, the pg_locks check, the other Live's entry, the direct call).
-    // PostgreSQL times lock_timeout on its wall clock: a database host whose clock steps back
-    // (a Docker Desktop VM resyncing, ~1-2 s every half minute) stretches the real wait past the
-    // 4 s transaction timeout, and the P2028 shown below then says "N ms passed" with N > 4000.
-    await warmConnectionPool(8);
-    const releaseLock = await holdSeatLock(busyLive);
-    let busy: Awaited<ReturnType<typeof admit>>;
-    let other: Awaited<ReturnType<typeof admit>>;
-    let busyElapsedMs: number;
-    let busyDoneAt: number;
-    let otherDoneAt: number;
-    try {
-      const started = performance.now();
-      const busyEntry = admit(busyLive).then((result) => {
-        busyDoneAt = performance.now();
-        busyElapsedMs = busyDoneAt - started;
-        return result;
-      });
-      // Review MINOR-2: the other Live starts only once the busy entry waits for the held lock
-      // in the database, so the two never compete to open their transactions.
-      await waitFor(async () => {
-        const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
-        return Number(row!.waiting) === 1;
-      });
-      other = await admit(otherLive);
-      otherDoneAt = performance.now();
-      busy = await busyEntry;
-      // The library answers the same wait as admission_busy.
-      await expect(admitLiveViewer(db, busyLive)).rejects.toMatchObject({ code: "admission_busy" });
-    } finally {
-      await releaseLock();
-    }
+    // A16-04: run again only if it failed while the database clock stepped (DatabaseClockWatch).
+    await retryWhenDatabaseClockSteps(async (clock) => {
+      const [busyLive, otherLive] = await Promise.all([playingLive(5), playingLive(5)]);
+      // A15-04 review MINOR-2: more than this test ever holds at once (lock holder, the busy
+      // entry's seat transaction, the pg_locks check, the other Live's entry, the direct call).
+      await warmConnectionPool(8);
+      const releaseLock = await holdSeatLock(busyLive, clock);
+      let busy: Awaited<ReturnType<typeof admit>>;
+      let other: Awaited<ReturnType<typeof admit>>;
+      let direct: unknown;
+      let busyElapsedMs: number;
+      let directElapsedMs: number;
+      let busyDoneAt: number;
+      let otherDoneAt: number;
+      let busyEntry: Promise<Awaited<ReturnType<typeof admit>>> | undefined;
+      try {
+        const started = performance.now();
+        busyEntry = admit(busyLive).then((result) => {
+          busyDoneAt = performance.now();
+          busyElapsedMs = busyDoneAt - started;
+          return result;
+        });
+        // Review MINOR-2: the other Live starts only once the busy entry waits for the held lock
+        // in the database, so the two never compete to open their transactions.
+        await waitFor(async () => {
+          const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+          return Number(row!.waiting) === 1;
+        });
+        other = await admit(otherLive);
+        otherDoneAt = performance.now();
+        busy = await busyEntry;
+        // The library answers the same wait as admission_busy (asserted below, with the timings).
+        const directStarted = performance.now();
+        direct = await admitLiveViewer(db, busyLive).then(() => "admitted", (error: unknown) => error);
+        directElapsedMs = performance.now() - directStarted;
+      } finally {
+        await releaseLock();
+        // An attempt that failed early still lets its busy entry finish before any next attempt.
+        await busyEntry?.catch(() => undefined);
+      }
+      // A16-04: on failure, the measured waits next to the reported errors and the clock reading.
+      const details = () => `busy entry answered after ${busyElapsedMs!.toFixed(0)} ms (monotonic), the direct call after ${directElapsedMs!.toFixed(0)} ms; ${reportedDetails()}; ${clock.describe()}`;
 
-    // The waiting one gave up after the lock_timeout, kept its cookies and wrote nothing.
-    expect(busy!, reportedDetails()).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
-    expect(busyElapsedMs!).toBeGreaterThanOrEqual(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.9);
-    expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
-    // Another Live (another vendor) never waits on this Live's lock nor in its queue. The lock
-    // stays held until both answered, so waiting for it would have ended in a 503; queueing
-    // behind the busy entry would have started only after it gave up. A15-04 (review NIT-4):
-    // an order (it answered while the busy one still waited), not a fraction of the busy wait.
-    expect(other!.status, reportedDetails()).toBe(200);
-    expect(otherDoneAt!).toBeLessThan(busyDoneAt!);
-    // Review MINOR-2: reported as a busy seat lock (throttled: once for both), not as an unexpected error.
-    expect(reportedFailures(), reportedDetails()).toEqual([]);
-    expect(reportedErrorCodes(), reportedDetails()).toEqual(["LOCK_TIMEOUT"]);
-    expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
-    // Once the lock is free the same Live admits again.
-    expect((await admit(busyLive)).status).toBe(200);
-  });
+      // The waiting one gave up after the lock_timeout, kept its cookies and wrote nothing.
+      expect(busy!, details()).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
+      expect(busyElapsedMs!, details()).toBeGreaterThanOrEqual(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.9);
+      expect(busyElapsedMs!, details()).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
+      expect(direct, details()).toMatchObject({ code: "admission_busy" });
+      // Another Live (another vendor) never waits on this Live's lock nor in its queue. The lock
+      // stays held until both answered, so waiting for it would have ended in a 503; queueing
+      // behind the busy entry would have started only after it gave up. A15-04 (review NIT-4):
+      // an order (it answered while the busy one still waited), not a fraction of the busy wait.
+      expect(other!.status, details()).toBe(200);
+      expect(otherDoneAt!, details()).toBeLessThan(busyDoneAt!);
+      // Review MINOR-2: reported as a busy seat lock (throttled: once for both), not as an unexpected error.
+      expect(reportedFailures(), details()).toEqual([]);
+      expect(reportedErrorCodes(), details()).toEqual(["LOCK_TIMEOUT"]);
+      expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
+      // Once the lock is free the same Live admits again.
+      expect((await admit(busyLive)).status, reportedDetails()).toBe(200);
+    });
+  }, DATABASE_CLOCK_TEST_TIMEOUT_MS);
 
   it("lets a viewer already holding its seat re-enter and renew at once while the Live's seat lock is held (review MINOR-3)", async () => {
     const live = await playingLive(5);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect(viewer.status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     const before = await sessionOf(token);
@@ -520,7 +663,7 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
   it("opens one transaction per first entry of a returning viewer: none before queueing when its cookie holds no seat (A15-04 NIT-A)", async () => {
     const live = await playingLive(5);
     const cookieOf = (cookies: string[]) => cookies.filter((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`));
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const token = tokenOf(live, viewer.cookies);
     const spy = vi.spyOn(db, "$transaction");
     try {
@@ -609,43 +752,54 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
   });
 
   it("keeps at most one first entry per Live waiting in the database, the rest in memory (review MAJOR-1)", async () => {
-    const [busyLive, otherLive] = await Promise.all([playingLive(10), playingLive(10)]);
-    // A15-04 review MINOR-2: more than the race holds at once (lock holder, pg_locks poller,
-    // the six entries' reads and seat transaction, the other Live's entry).
-    await warmConnectionPool(12);
-    const releaseLock = await holdSeatLock(busyLive);
-    let polling = true;
-    let mostWaiting = 0;
-    const poller = (async () => {
-      while (polling) {
-        const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
-        mostWaiting = Math.max(mostWaiting, Number(row!.waiting));
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    })();
-    let burst: Array<Awaited<ReturnType<typeof admit>>>;
-    let other: Awaited<ReturnType<typeof admit>>;
-    try {
-      [burst, other] = await Promise.all([
-        Promise.all(Array.from({ length: 6 }, () => admit(busyLive))),
+    // A16-04: its head waits out the lock_timeout too, so it reads the database clock the same way.
+    await retryWhenDatabaseClockSteps(async (clock) => {
+      const [busyLive, otherLive] = await Promise.all([playingLive(10), playingLive(10)]);
+      // A15-04 review MINOR-2: more than the race holds at once (lock holder, pg_locks poller,
+      // the six entries' reads and seat transaction, the other Live's entry).
+      await warmConnectionPool(12);
+      const releaseLock = await holdSeatLock(busyLive, clock);
+      let polling = true;
+      let mostWaiting = 0;
+      const poller = (async () => {
+        while (polling) {
+          const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+          mostWaiting = Math.max(mostWaiting, Number(row!.waiting));
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      })();
+      let burst: Array<Awaited<ReturnType<typeof admit>> & { elapsedMs: number }>;
+      let other: Awaited<ReturnType<typeof admit>>;
+      try {
+        const started = performance.now();
+        const burstEntries = Array.from({ length: 6 }, () => admit(busyLive).then((result) => ({ ...result, elapsedMs: performance.now() - started })));
         // Started meanwhile: the queued entries of the busy Live hold no connection it would need.
-        new Promise((resolve) => setTimeout(resolve, 300)).then(() => admit(otherLive)),
-      ]);
-    } finally {
-      polling = false;
-      await poller;
-      await releaseLock();
-    }
+        const otherEntry = new Promise((resolve) => setTimeout(resolve, 300)).then(() => admit(otherLive));
+        // Review NIT-4: every request has ended before anything is judged (or run again), so no
+        // late answer or report of this attempt reaches the next one.
+        const settled = await Promise.allSettled([...burstEntries, otherEntry]);
+        const rejected = settled.find((outcome) => outcome.status === "rejected");
+        if (rejected) throw rejected.reason;
+        burst = await Promise.all(burstEntries);
+        other = await otherEntry;
+      } finally {
+        polling = false;
+        await poller;
+        await releaseLock();
+      }
+      // A16-04: on failure, every entry's answer and wait (monotonic) next to the reported errors and the clock reading.
+      const details = () => `burst: ${JSON.stringify(burst!.map(({ status, elapsedMs }) => ({ status, elapsedMs: Math.round(elapsedMs) })))}; ${reportedDetails()}; ${clock.describe()}`;
 
-    expect(mostWaiting).toBe(1);
-    expect(other!.status, reportedDetails()).toBe(200);
-    for (const entry of burst!) expect(entry, reportedDetails()).toMatchObject({ status: 503, retryable: true, clearedPass: false });
-    expect(reportedFailures(), reportedDetails()).toEqual([]);
-    expect(new Set(reportedErrorCodes()), reportedDetails()).toEqual(new Set(["LOCK_TIMEOUT", "QUEUE_TIMEOUT"]));
-    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
-    expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
-    expect((await admit(busyLive)).status).toBe(200);
-  });
+      expect(mostWaiting, details()).toBe(1);
+      expect(other!.status, details()).toBe(200);
+      for (const entry of burst!) expect(entry, details()).toMatchObject({ status: 503, retryable: true, clearedPass: false });
+      expect(reportedFailures(), details()).toEqual([]);
+      expect(new Set(reportedErrorCodes()), details()).toEqual(new Set(["LOCK_TIMEOUT", "QUEUE_TIMEOUT"]));
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+      expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
+      expect((await admit(busyLive)).status, reportedDetails()).toBe(200);
+    });
+  }, DATABASE_CLOCK_TEST_TIMEOUT_MS);
 
   it("holds only its Live's advisory lock, Read Committed, and never a predicate (SIRead) lock (design risk 4)", async () => {
     const live = await playingLive(200);
