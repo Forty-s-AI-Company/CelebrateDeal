@@ -172,6 +172,9 @@ test("answers map to fixed outcome categories", () => {
 test("the rolling window stops a shard on server errors, on 429s and on its budget", () => {
   let now = 0;
   const errors = new LoadStats({ budget: 1_000, stopErrorRate: 0.1, stop429Rate: 0.5, now: () => now });
+  const busyOnly = new LoadStats({ budget: 1_000, stopErrorRate: 0.1, stop429Rate: 0.5, now: () => now });
+  for (let index = 0; index < 100; index += 1) busyOnly.record("live-admission", "temporarily_unavailable", 10);
+  assert.equal(busyOnly.stopReason, null, "retryable 503s never stop a shard");
   for (let index = 0; index < 49; index += 1) errors.record("live-updates", "server_error", 10);
   assert.equal(errors.stopReason, null, "fewer than 50 requests never stop");
   errors.record("live-updates", "ok", 10);
@@ -266,7 +269,8 @@ test("a retryable 503 is temporary unavailability and a failed answer leaves log
 
   const report = buildReport([shardReceipt(0, 1, { "live-admission": { values: Array(100).fill(50), outcomes: { ok: 97, temporarily_unavailable: 3 } } }, { serverErrorSamples: stats.serverErrorSamples })]);
   assert.equal(report.totals.temporarilyUnavailable, 3);
-  assert.ok(report.failures.includes("SERVER_ERROR_RATE"));
+  assert.equal(report.failures.includes("SERVER_ERROR_RATE"), false, "retryable 503 is not a server error");
+  assert.equal(report.totals.serverErrorRate, 0);
   assert.equal(report.serverErrorSamples[0].shard, 0);
   const markdown = renderMarkdown(report);
   assert.match(markdown, /2026-12-12T03:04:05\.000Z \| 0 \| \/api\/live-admission \| 503 \| temporarily_unavailable \| hkg1::iad1/u);
@@ -446,7 +450,7 @@ function shardReceipt(index, count, endpoints, overrides = {}) {
   };
   const built = {};
   for (const [label, { values, outcomes }] of Object.entries(endpoints)) {
-    built[label] = { requests: values.length, outcomes: { ...Object.fromEntries(["ok", "redirect", "bad_request", "unauthorized", "forbidden", "not_found", "conflict", "client_other", "rate_limited", "rate_limit_provider_unavailable", "server_error", "edge_blocked", "timeout", "network"].map((key) => [key, 0])), ok: values.length, ...outcomes }, histogram: histogram(values) };
+    built[label] = { requests: values.length, outcomes: { ...Object.fromEntries(["ok", "redirect", "bad_request", "unauthorized", "forbidden", "not_found", "conflict", "client_other", "rate_limited", "rate_limit_provider_unavailable", "temporarily_unavailable", "server_error", "edge_blocked", "timeout", "network"].map((key) => [key, 0])), ok: values.length, ...outcomes }, histogram: histogram(values) };
   }
   return {
     schemaVersion: "celebratedeal-staging-load-test/v1", kind: "shard", target: "staging", runId: "0123456789ab", sourceSha: SHA,
@@ -482,6 +486,33 @@ test("the report passes, fails and doubts on the documented rules", () => {
   assert.deepEqual(admissions.failures, ["SERVER_ERRORS_live-admission"]);
   const single = buildReport([shardReceipt(0, 1, { "live-admission": { values: Array(30).fill(80), outcomes: { ok: 29, server_error: 1 } } })]);
   assert.equal(single.failures.includes("SERVER_ERRORS_live-admission"), false, "one failure is noise");
+
+  // A15-01: a few retryable 503s are not server errors; a flood of them fails on its own threshold.
+  const busy = buildReport([shardReceipt(0, 1, {
+    "live-updates": { values: Array(3_000).fill(50) },
+    "live-admission": { values: Array(300).fill(80), outcomes: { ok: 295, temporarily_unavailable: 5 } },
+  })]);
+  assert.equal(busy.totals.temporarilyUnavailable, 5);
+  assert.equal(busy.totals.serverErrorRate, 0);
+  assert.deepEqual(busy.failures, []);
+  assert.equal(busy.verdict, "PASS");
+  const flooded = buildReport([shardReceipt(0, 1, {
+    "live-updates": { values: Array(3_000).fill(50) },
+    "live-admission": { values: Array(100).fill(80), outcomes: { ok: 90, temporarily_unavailable: 10 } },
+  })]);
+  assert.deepEqual(flooded.failures, ["TEMPORARILY_UNAVAILABLE_live-admission"]);
+  assert.equal(flooded.totals.serverErrorRate, 0);
+  const floodedAll = buildReport([shardReceipt(0, 1, { "live-admission": { values: Array(100).fill(80), outcomes: { ok: 95, temporarily_unavailable: 5 } } })]);
+  assert.deepEqual(floodedAll.failures, ["TEMPORARILY_UNAVAILABLE_RATE", "TEMPORARILY_UNAVAILABLE_live-admission"]);
+  const oneBusy = buildReport([shardReceipt(0, 1, { "live-admission": { values: Array(10).fill(80), outcomes: { ok: 9, temporarily_unavailable: 1 } } })]);
+  assert.equal(oneBusy.failures.includes("TEMPORARILY_UNAVAILABLE_live-admission"), false, "one busy answer is noise");
+  // Real 500s still count as server errors next to the busy ones.
+  const mixed = buildReport([shardReceipt(0, 1, {
+    "live-updates": { values: Array(3_000).fill(50) },
+    "live-admission": { values: Array(300).fill(80), outcomes: { ok: 291, temporarily_unavailable: 5, server_error: 4 } },
+  })]);
+  assert.deepEqual(mixed.failures, ["SERVER_ERRORS_live-admission"]);
+  assert.equal(mixed.totals.serverErrorRate, 0.0012);
 
   const missing = buildReport([shardReceipt(0, 3, fast)]);
   assert.equal(missing.verdict, "INCONCLUSIVE");
