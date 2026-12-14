@@ -311,7 +311,7 @@ owner 2026-12-15「要」（第十五批）。高風險項獨立審查，同一�
 | 3 | A15-03 | 每商家同時最多 2 個個資匯出（Upstash sorted-set 租約 330 秒、請求中斷即釋放、HEAD 回 405） | 已完成 [#867](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/867)（已審查＋複查）。**未在 staging 實測**（需要商家登入）：同時三個匯出第三個回 429、下載前關分頁立即釋放、無 `rate-limit-provider-unavailable` 告警、大檔與中途失敗。後續：複查 MINOR-A（Vercel `supportsCancellation` 是否讓中斷訊號真的送到）與 NIT |
 | 4 | A15-04 | 首次入場排隊：租約 7 秒逾時自動交棒、斷線離隊、快速路徑不開交易 | 已完成，隨 [#869](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/869) 合併（已審查；原 PR #868 關閉）。已知：本機 Docker 時鐘倒退會讓 lock-timeout DB 測試偶發失敗（master 同樣），CI 通過 |
 | 5 | A15-05 | 回滾相容檢查補 ON UPDATE 外鍵（`FOREIGN_KEY_NO_UPDATE_CASCADE`） | 已完成 [#869](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/869) |
-| 6 | A15-09 | DB 覆蓋率門檻：依基準設 repo variables `DB_COVERAGE_MIN_*`（statements 57.2、branches 54.8、functions 63.3、lines 61.2） | 已完成（設定，無 PR）。後續：關閉 `DB_COVERAGE_MEASURE_ONLY` 量測模式 |
+| 6 | A15-09 | DB 覆蓋率門檻：依基準設 repo variables `DB_COVERAGE_MIN_*`（statements 57.2、branches 54.8、functions 63.3、lines 61.2） | 已完成（設定，無 PR）。後續：關閉 `DB_COVERAGE_MEASURE_ONLY` 量測模式（A16-03 已改為 `DB_COVERAGE_GATE=summary`：Vitest 全域門檻跳過，只用 repo variables 當門檻；四個 variables 全沒設時 workflow 會失敗並說明，門檻只能往上調） |
 | — | A14-07 | 手機 375px 實際畫面 | 仍未實測（需要商家登入） |
 
 **2026-12-15 staging 實測（master 9c690077）：**

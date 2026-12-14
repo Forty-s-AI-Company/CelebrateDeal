@@ -2,10 +2,11 @@
 // Reads Vitest's json-summary coverage output of the PostgreSQL suite and
 // writes a short Markdown table to $GITHUB_STEP_SUMMARY (stdout when unset).
 //
-// The DB coverage workflow starts in measurement mode: nothing fails here
-// unless a floor is set through DB_COVERAGE_MIN_STATEMENTS / _BRANCHES /
-// _FUNCTIONS / _LINES (repository variables). Once a few master runs give a
-// baseline, set the variables a little below it to turn the report into a gate.
+// The DB coverage workflow gates through this script: a metric under its floor
+// (DB_COVERAGE_MIN_STATEMENTS / _BRANCHES / _FUNCTIONS / _LINES, repository
+// variables) fails the run. Floors only go up, never down. With no floor set the
+// script only reports, unless DB_COVERAGE_REQUIRE_FLOORS=true (the workflow sets
+// it): then missing variables fail the run with a message.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,6 +80,11 @@ function main() {
   const floors = readFloors(process.env);
   const rendered = renderSummary(result, floors);
   if (output) fs.appendFileSync(output, rendered); else process.stdout.write(rendered);
+  if (process.env.DB_COVERAGE_REQUIRE_FLOORS === "true" && Object.keys(floors).length === 0) {
+    process.stderr.write("DB coverage floors are required but no DB_COVERAGE_MIN_* repository variable is set.\n");
+    process.exitCode = 1;
+    return;
+  }
   const failed = failedFloors(result, floors);
   if (failed.length > 0) {
     process.stderr.write(`DB coverage below floor: ${failed.join(", ")}\n`);

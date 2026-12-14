@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { failedFloors, readFloors, renderSummary, summarizeCoverage } from "./db-coverage-summary.mjs";
@@ -33,4 +37,23 @@ test("a floor above the measured value fails and is shown", () => {
 test("a malformed floor is rejected instead of silently ignored", () => {
   assert.throws(() => readFloors({ DB_COVERAGE_MIN_LINES: "abc" }), /0-100/u);
   assert.throws(() => readFloors({ DB_COVERAGE_MIN_BRANCHES: "101" }), /0-100/u);
+});
+
+test("the CLI fails when floors are required but no variable is set, and gates on the floors", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "db-cov-"));
+  try {
+    const file = path.join(dir, "coverage-summary.json");
+    fs.writeFileSync(file, JSON.stringify(summary));
+    const script = path.join(import.meta.dirname, "db-coverage-summary.mjs");
+    const base = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
+    const run = (extra) => spawnSync(process.execPath, [script, file], { env: { ...base, ...extra }, encoding: "utf8" });
+    const missing = run({ DB_COVERAGE_REQUIRE_FLOORS: "true" });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /floors are required/u);
+    assert.equal(run({}).status, 0);
+    assert.equal(run({ DB_COVERAGE_REQUIRE_FLOORS: "true", DB_COVERAGE_MIN_STATEMENTS: "50" }).status, 0);
+    assert.equal(run({ DB_COVERAGE_REQUIRE_FLOORS: "true", DB_COVERAGE_MIN_STATEMENTS: "50.1" }).status, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
