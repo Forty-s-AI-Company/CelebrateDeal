@@ -135,12 +135,16 @@ describe("Live Studio advanced interaction actions", () => {
     // A15-02: draws of one vendor's Live take turns on a transaction-scoped lock, taken after the
     // vendor-bound run read (it supplies liveId) and before any write. The order against the
     // earlier-winners read is checked in the A10-03 previous-winner test below.
-    expect(mocks.drawLock).toHaveBeenCalledOnce();
-    const [lockSql, ...lockValues] = mocks.drawLock.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    // A16-05: a transaction-local lock_timeout, set in its own statement before the lock is requested.
+    expect(mocks.drawLock).toHaveBeenCalledTimes(2);
+    const [timeoutSql, ...timeoutValues] = mocks.drawLock.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    expect(timeoutSql.join("?")).toBe("SELECT pg_catalog.set_config('lock_timeout', ?, true)");
+    expect(timeoutValues).toEqual(["3s"]);
+    const [lockSql, ...lockValues] = mocks.drawLock.mock.calls[1] as [TemplateStringsArray, ...unknown[]];
     expect(lockSql.join("?")).toBe("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))");
     expect(lockValues).toEqual(["live-lucky-draw:vendor-1:live-1"]);
     expect(mocks.findRun.mock.invocationCallOrder[0]).toBeLessThan(mocks.drawLock.mock.invocationCallOrder[0]!);
-    expect(mocks.drawLock.mock.invocationCallOrder[0]).toBeLessThan(mocks.updateRun.mock.invocationCallOrder[0]!);
+    expect(mocks.drawLock.mock.invocationCallOrder[1]).toBeLessThan(mocks.updateRun.mock.invocationCallOrder[0]!);
     expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: "run-1", vendorId: "vendor-1", winnerResponseId: null },
       data: expect.objectContaining({ winnerResponseId: "response-1", status: "closed" }),
@@ -187,7 +191,8 @@ describe("Live Studio advanced interaction actions", () => {
       expect(result).toMatchObject({ status: "success", runId: "run-1" });
       expect(mocks.transaction).toHaveBeenCalledTimes(2);
       for (const call of mocks.transaction.mock.calls) {
-        expect(call[1]).toMatchObject({ isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+        // A16-05: the timeout is written out and stays above the draw's 3 s lock_timeout.
+        expect(call[1]).toMatchObject({ isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 5_000 });
       }
       // Each attempt re-reads the run with the same vendor binding and an undrawn winner.
       expect(mocks.findRun).toHaveBeenCalledTimes(2);
@@ -239,6 +244,54 @@ describe("Live Studio advanced interaction actions", () => {
       expect(mocks.captureOperationalError).toHaveBeenCalledWith(
         expect.objectContaining({ code }),
         { source: "live_lucky_draw", operation: "draw", status: "db_busy" },
+      );
+    });
+
+    const rawQueryError = (sqlState: string, message: string) => new Prisma.PrismaClientKnownRequestError(
+      `Raw query failed. Code: \`${sqlState}\`. Message: \`ERROR: ${message}\``,
+      { code: "P2010", clientVersion: Prisma.prismaVersion.client, meta: { code: sqlState, message } },
+    );
+
+    it.each([
+      ["the draw lock (raw query, P2010)", rawQueryError("55P03", "canceling statement due to lock timeout")],
+      // A16-05 review NIT-2: an ORM write waiting on a row lock surfaces without a code.
+      ["a row lock of a write (ORM query)", new Prisma.PrismaClientUnknownRequestError(
+        "Error occurred during query execution: ConnectorError(... \"canceling statement due to lock timeout\" ...)",
+        { clientVersion: Prisma.prismaVersion.client },
+      )],
+    ])("answers the busy message without a retry or audit when the draw gives up waiting on %s (55P03, A16-05)", async (_label, error) => {
+      mocks.transaction.mockRejectedValueOnce(error);
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledOnce();
+      expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+        error,
+        { source: "live_lucky_draw", operation: "draw", status: "lock_timeout" },
+      );
+    });
+
+    it.each([
+      // PostgreSQL can report a lock_timeout as a cancel, but so does a statement_timeout or pg_cancel_backend.
+      ["canceling statement due to user request"],
+      ["canceling statement due to statement timeout"],
+    ])("answers busy for a cancelled statement (57014: %s) but reports it apart from a lock timeout, as a warning (A16-05 review MINOR-1)", async (message) => {
+      const error = rawQueryError("57014", message);
+      mocks.transaction.mockRejectedValueOnce(error);
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledOnce();
+      expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+        error,
+        { source: "live_lucky_draw", operation: "draw", status: "lock_wait_cancelled" },
+        { level: "warning" },
       );
     });
 
@@ -344,9 +397,9 @@ describe("Live Studio advanced interaction actions", () => {
       data: expect.objectContaining({ winnerResponseId: "anonymous-entry" }),
     }));
     // A15-02 (review NIT-3): the draw lock is held before the earlier winners are read.
-    expect(mocks.drawLock).toHaveBeenCalledOnce();
-    expect(mocks.drawLock.mock.calls[0]?.slice(1)).toEqual(["live-lucky-draw:vendor-1:live-1"]);
-    expect(mocks.drawLock.mock.invocationCallOrder[0]).toBeLessThan(findPreviousRuns.mock.invocationCallOrder[0]!);
+    expect(mocks.drawLock).toHaveBeenCalledTimes(2);
+    expect(mocks.drawLock.mock.calls[1]?.slice(1)).toEqual(["live-lucky-draw:vendor-1:live-1"]);
+    expect(mocks.drawLock.mock.invocationCallOrder[1]).toBeLessThan(findPreviousRuns.mock.invocationCallOrder[0]!);
     // Both reads stay inside this vendor and this Live.
     expect(findPreviousRuns).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ vendorId: "vendor-1", liveId: "live-1", eventType: "lucky_draw" }),
