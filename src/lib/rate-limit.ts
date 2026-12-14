@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { captureOperationalError } from "./monitoring";
 import { getTrustedClientIp, rateLimitIpBucket } from "./request-client-ip";
@@ -98,6 +98,10 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   "vendor-member-invitation",
   "vendor-member-invitation-accept",
   "personal-data-export",
+  // A15-03: the per-vendor limit of export streams running at once
+  // (acquireConcurrencyLease). During an outage each instance counts its own
+  // streams; the per-account download limit still applies in PostgreSQL.
+  "personal-data-export-stream",
   // Checkout and buyers
   "checkout",
   "checkout-admission",
@@ -203,7 +207,7 @@ class UpstashRejectedError extends Error {
   }
 }
 
-type ProviderProblem = "memory_fallback" | "fail_closed" | "misconfigured" | "memory_scope_full";
+type ProviderProblem = "memory_fallback" | "fail_closed" | "misconfigured" | "memory_scope_full" | "lease_release_failed";
 type AlertState = { lastAt: number; suppressed: number };
 
 let cooldownUntil = 0;
@@ -429,16 +433,15 @@ function unexpectedUpstashPayload() {
  * each key the script counted, in order: all of them, or the ones up to and
  * including the first refusal.
  */
-async function upstashDecisions(config: UpstashConfig, checks: readonly ResolvedCheck[]): Promise<RateLimitDecision[]> {
-  const bucketKeys = checks.map(({ identity, key }) => `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`);
-  const limitsAndWindows = checks.flatMap(({ limit, windowMs }) => [String(limit), String(windowMs)]);
+/** One Upstash REST command, bounded by UPSTASH_REQUEST_TIMEOUT_MS; answers its `result`. */
+async function postUpstash(config: UpstashConfig, command: readonly (string | number)[]): Promise<unknown> {
   const response = await fetch(config.restUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${config.token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify(["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, checks.length, ...bucketKeys, ...limitsAndWindows]),
+    body: JSON.stringify(command),
     cache: "no-store",
     signal: AbortSignal.timeout(UPSTASH_REQUEST_TIMEOUT_MS),
   });
@@ -449,8 +452,13 @@ async function upstashDecisions(config: UpstashConfig, checks: readonly Resolved
   if (!response.ok || json.error) {
     throw new Error(`Upstash Redis returned HTTP ${response.status}`);
   }
+  return json.result;
+}
 
-  const result = json.result;
+async function upstashDecisions(config: UpstashConfig, checks: readonly ResolvedCheck[]): Promise<RateLimitDecision[]> {
+  const bucketKeys = checks.map(({ identity, key }) => `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`);
+  const limitsAndWindows = checks.flatMap(({ limit, windowMs }) => [String(limit), String(windowMs)]);
+  const result = await postUpstash(config, ["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, checks.length, ...bucketKeys, ...limitsAndWindows]);
   if (!Array.isArray(result) || result.length === 0 || result.length % 2 !== 0 || result.length > checks.length * 2) {
     throw unexpectedUpstashPayload();
   }
@@ -524,14 +532,14 @@ function recordUpstashSuccess(attempt: Attempt) {
  * it counts once towards UPSTASH_FAILURES_BEFORE_COOLDOWN, and one probe
  * covers all of its keys.
  */
-async function tryUpstash(config: UpstashConfig, checks: readonly ResolvedCheck[]) {
+async function tryUpstash<T>(config: UpstashConfig, call: (config: UpstashConfig) => Promise<T>): Promise<T | null> {
   const attempt = nextAttempt();
   if (attempt === "skip") return null;
   if (attempt === "probe") probeInFlight = true;
   try {
-    const decisions = await upstashDecisions(config, checks);
+    const value = await call(config);
     recordUpstashSuccess(attempt);
-    return decisions;
+    return value;
   } catch (error) {
     recordUpstashFailure(error, attempt);
     return null;
@@ -574,7 +582,7 @@ async function upstashWithFallback(
     return [UNAVAILABLE];
   }
 
-  const decisions = await tryUpstash(config, checks);
+  const decisions = await tryUpstash(config, (upstash) => upstashDecisions(upstash, checks));
   if (decisions) return decisions;
 
   const fallbacks: Array<RateLimitDecision | typeof UNAVAILABLE> = [];
@@ -648,7 +656,171 @@ export async function checkRateLimit(
   return checkRateLimits(request, [{ key, limit, windowMs, options }]);
 }
 
+/*
+ * A15-03: concurrency leases. A rate limit counts starts in a window; a lease
+ * counts what is still running. Each holder is one member of a sorted set
+ * whose score is its expiry, so a holder that never releases (a killed
+ * function, a lost release call) drops out on its own after `ttlMs`. Callers
+ * pick a TTL longer than anything the lease guards can run.
+ *
+ * Expiry scores come from the caller's clock (Date.now on the instance), not
+ * Redis TIME; instance clocks are NTP-synchronised, and a few seconds of skew
+ * only moves an expiry that is minutes away by those seconds.
+ */
+
+/**
+ * Drops expired holders, then adds one when fewer than the limit hold the key.
+ * KEYS[1] the lease set; ARGV now, limit, ttlMs, holder id. Returns
+ * { 1, 0 } when added, or { 0, ms until the oldest holder expires }.
+ */
+const UPSTASH_LEASE_ACQUIRE_SCRIPT = `
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", now)
+if redis.call("ZCARD", KEYS[1]) < limit then
+  redis.call("ZADD", KEYS[1], now + ttl, ARGV[4])
+  redis.call("PEXPIRE", KEYS[1], ttl)
+  return { 1, 0 }
+end
+local oldest = redis.call("ZRANGE", KEYS[1], 0, 0, "WITHSCORES")
+return { 0, tonumber(oldest[2]) - now }
+`;
+
+export type ConcurrencyLease = {
+  /** Gives the slot back. Safe to call more than once; never throws. */
+  release: () => Promise<void>;
+};
+
+export type ConcurrencyLeaseResult =
+  | { status: "acquired"; lease: ConcurrencyLease }
+  /** `limit` holders already run; the oldest expires in `retryAfterSeconds` at the latest. */
+  | { status: "busy"; retryAfterSeconds: number }
+  /** Upstash is down or not configured and the scope is fail-closed. */
+  | { status: "unavailable" };
+
+/** In-memory lease holders (memory provider and Upstash fallback): key → holder id → expiry. */
+const leaseStores = new Map<string, Map<string, number>>();
+
+function sweepLeaseStores(now: number) {
+  for (const [key, holders] of leaseStores) {
+    for (const [id, expiresAt] of holders) if (expiresAt <= now) holders.delete(id);
+    if (holders.size === 0) leaseStores.delete(key);
+  }
+}
+
+function memoryLeaseAcquire(storeKey: string, limit: number, ttlMs: number): ConcurrencyLeaseResult {
+  const now = Date.now();
+  let holders = leaseStores.get(storeKey);
+  if (holders) {
+    for (const [id, expiresAt] of holders) if (expiresAt <= now) holders.delete(id);
+  } else {
+    // Keys only stay while they have live holders; a full store is swept
+    // before a new key is refused, like the rate limit buckets.
+    if (leaseStores.size >= MEMORY_BUCKETS_PER_SCOPE) sweepLeaseStores(now);
+    if (leaseStores.size >= MEMORY_BUCKETS_PER_SCOPE) return { status: "busy", retryAfterSeconds: ttlMs / 1000 };
+    holders = new Map();
+    leaseStores.set(storeKey, holders);
+  }
+  if (holders.size >= limit) {
+    const oldest = Math.min(...holders.values());
+    return { status: "busy", retryAfterSeconds: Math.max(1, (oldest - now) / 1000) };
+  }
+  const id = randomUUID();
+  holders.set(id, now + ttlMs);
+  const held = holders;
+  return {
+    status: "acquired",
+    lease: onceRelease(async () => {
+      held.delete(id);
+      if (held.size === 0 && leaseStores.get(storeKey) === held) leaseStores.delete(storeKey);
+    }),
+  };
+}
+
+function onceRelease(release: () => Promise<void>): ConcurrencyLease {
+  let released = false;
+  return {
+    release: async () => {
+      if (released) return;
+      released = true;
+      await release();
+    },
+  };
+}
+
+async function upstashLeaseAcquire(config: UpstashConfig, redisKey: string, limit: number, ttlMs: number, id: string) {
+  const result = await postUpstash(config, ["EVAL", UPSTASH_LEASE_ACQUIRE_SCRIPT, 1, redisKey, String(Date.now()), String(limit), String(ttlMs), id]);
+  if (!Array.isArray(result) || result.length !== 2) throw unexpectedUpstashPayload();
+  const [added, waitMs]: unknown[] = result;
+  // Only an exact 1 or 0 is trusted (A14-02 review M-2 applies here too).
+  if ((added !== 1 && added !== 0) || typeof waitMs !== "number" || !Number.isInteger(waitMs)) throw unexpectedUpstashPayload();
+  return { added: added === 1, waitMs };
+}
+
+/**
+ * Takes one of `limit` slots of `key` for at most `ttlMs`. The key follows the
+ * rate limit rules: a fixed scope before the first ":" that is classified in
+ * FALLBACK_RATE_LIMIT_SCOPES or FAIL_CLOSED_RATE_LIMIT_SCOPES, and no personal
+ * data after it (it is sent to Upstash).
+ *
+ * `upstash_redis`: one EVAL, shared by every instance. When Upstash fails,
+ * times out or this instance is cooling down, a fallback scope counts the
+ * slots of this instance in memory (the lease then releases there) and a
+ * fail-closed scope answers `unavailable`, with the same alerts as the rate
+ * limiter. `memory` and `cloudflare_waf` (which has no store of its own)
+ * count in this instance's memory.
+ */
+export async function acquireConcurrencyLease(key: string, limit: number, ttlMs: number): Promise<ConcurrencyLeaseResult> {
+  const scope = rateLimitScope(key);
+  const storeKey = boundedBucketKey(scope, key);
+  if (getRateLimitProviderId() !== "upstash_redis") return memoryLeaseAcquire(storeKey, limit, ttlMs);
+
+  const config = readUpstashConfig();
+  if (!config) {
+    reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", scope);
+    return { status: "unavailable" };
+  }
+  const redisKey = `celebratedeal:lease:${storeKey}`;
+  const id = randomUUID();
+  const answer = await tryUpstash(config, (upstash) => upstashLeaseAcquire(upstash, redisKey, limit, ttlMs, id));
+  if (answer) {
+    if (!answer.added) return { status: "busy", retryAfterSeconds: Math.max(1, answer.waitMs / 1000) };
+    return {
+      status: "acquired",
+      lease: onceRelease(async () => {
+        try {
+          // Not gated by the cooldown: a release is worth one try even during
+          // an outage. If it is lost, the holder expires after ttlMs.
+          await postUpstash(config, ["ZREM", redisKey, id]);
+        } catch (error) {
+          reportProviderProblem(error, "lease_release_failed", scope);
+        }
+      }),
+    };
+  }
+
+  if (isFailClosedRateLimitScope(scope)) {
+    reportProviderProblem(lastUpstashError, "fail_closed", scope);
+    return { status: "unavailable" };
+  }
+  memoryFallbackSince ??= Date.now();
+  reportProviderProblem(lastUpstashError, "memory_fallback", scope);
+  return memoryLeaseAcquire(storeKey, limit, ttlMs);
+}
+
+/** Live in-memory lease holders, for one lease key or for all of them. */
+export function inMemoryConcurrencyLeaseCountForTests(key?: string) {
+  const now = Date.now();
+  const count = (holders: Map<string, number> | undefined) => [...(holders?.values() ?? [])].filter((expiresAt) => expiresAt > now).length;
+  if (key !== undefined) return count(leaseStores.get(boundedBucketKey(rateLimitScope(key), key)));
+  let total = 0;
+  for (const holders of leaseStores.values()) total += count(holders);
+  return total;
+}
+
 export function resetInMemoryRateLimitForTests() {
+  leaseStores.clear();
   scopeStores.clear();
   cooldownUntil = 0;
   consecutiveFailures = 0;

@@ -69,16 +69,33 @@ export function csvResponse(rows: readonly (readonly CsvValue[])[], filename: st
  * `onError` is told when reading a batch fails after the response started
  * (the client only sees a broken download), so the caller can log it without
  * personal data. It must not throw; a throwing hook is ignored.
+ *
+ * `onSettled` (A15-03) is called exactly once when the stream is over for any
+ * reason: every row sent, a failed read, or the reader cancelled (the client
+ * went away). The export routes release their concurrency slot there. Like
+ * `onError` it must not throw.
  */
 export function csvStreamResponse(input: {
   filename: string;
   header: readonly CsvValue[];
   batches: AsyncIterable<readonly (readonly CsvValue[])[]>;
   onError?: (error: unknown) => void;
+  onSettled?: () => void;
 }) {
   const encoder = new TextEncoder();
   const iterator = input.batches[Symbol.asyncIterator]();
   let headerSent = false;
+  let settled = false;
+  let cancelled = false;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    try {
+      input.onSettled?.();
+    } catch {
+      // A throwing hook must not change how the stream ends.
+    }
+  };
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (!headerSent) {
@@ -93,6 +110,7 @@ export function csvStreamResponse(input: {
           const { value, done } = await iterator.next();
           if (done) {
             controller.close();
+            settle();
             return;
           }
           if (value.length > 0) {
@@ -101,6 +119,12 @@ export function csvStreamResponse(input: {
           }
         }
       } catch (error) {
+        // The reader went away while this batch was read: enqueue then throws
+        // on the cancelled stream. Not a failed export, so nothing is logged.
+        if (cancelled) {
+          settle();
+          return;
+        }
         // A failed read ends the download as an error instead of a silently
         // shortened file.
         try {
@@ -109,10 +133,16 @@ export function csvStreamResponse(input: {
           // Logging must never mask the original failure.
         }
         controller.error(error);
+        settle();
       }
     },
     async cancel() {
-      await iterator.return?.();
+      cancelled = true;
+      try {
+        await iterator.return?.();
+      } finally {
+        settle();
+      }
     },
   });
   return new Response(stream, { headers: csvDownloadHeaders(input.filename) });

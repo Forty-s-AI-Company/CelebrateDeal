@@ -11,6 +11,7 @@ import {
   PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS,
   personalDataExportRateLimitResponse,
   tooManyRowsResponse,
+  withPersonalDataExportSlot,
   writePersonalDataExportAudit,
 } from "@/lib/personal-data-export";
 import { requireRecentMfa } from "@/lib/recent-mfa";
@@ -26,6 +27,8 @@ const INVOICE_EXPORT_HEADER = ["發票號碼", "訂單編號", "類型", "買受
  * a vendor above the row limit into several files.
  */
 export async function GET(request: Request) {
+  // The stream deadline counts from here (checks, count and audit included; A15-03).
+  const startedAt = Date.now();
   if (!isSameSiteNavigation(request)) {
     return plainTextExportResponse(403, "請回到後台的電子發票頁，按「匯出發票紀錄 CSV」下載。");
   }
@@ -38,53 +41,56 @@ export async function GET(request: Request) {
   const dates = parseExportDateRange(new URL(request.url).searchParams);
   if (!dates.ok) return plainTextExportResponse(400, dates.message);
 
-  const db = getDb();
-  const where = { vendorId: vendor.id, createdAt: exportCreatedAtWhere(dates.range, new Date()) };
-  const rowCount = await db.electronicInvoice.count({ where, take: PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS + 1 });
-  if (rowCount > PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS) {
-    return tooManyRowsResponse("請在網址加上 from、to（YYYY-MM-DD）選擇較短的日期區間，分批下載。", PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS);
-  }
+  // A15-03: at most two export streams per vendor at once (count included).
+  return withPersonalDataExportSlot(vendor.id, async (slot) => {
+    const db = getDb();
+    const where = { vendorId: vendor.id, createdAt: exportCreatedAtWhere(dates.range, new Date()) };
+    const rowCount = await db.electronicInvoice.count({ where, take: PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS + 1 });
+    if (rowCount > PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS) {
+      return tooManyRowsResponse("請在網址加上 from、to（YYYY-MM-DD）選擇較短的日期區間，分批下載。", PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS);
+    }
 
-  await writePersonalDataExportAudit({
-    actor: { vendorId: vendor.id, userId: user.id, actorLabel: member.role },
-    action: "download_electronic_invoices_csv",
-    targetType: "ElectronicInvoiceExport",
-    rowCount,
-    filters: { from: dates.range.from, to: dates.range.to },
+    await writePersonalDataExportAudit({
+      actor: { vendorId: vendor.id, userId: user.id, actorLabel: member.role },
+      action: "download_electronic_invoices_csv",
+      targetType: "ElectronicInvoiceExport",
+      rowCount,
+      filters: { from: dates.range.from, to: dates.range.to },
+    });
+
+    const batches = keysetBatches(
+      (after, take) => db.electronicInvoice.findMany({
+        where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
+        select: {
+          id: true,
+          createdAt: true,
+          invoiceNumber: true,
+          invoiceType: true,
+          buyerDisplay: true,
+          amountCents: true,
+          pretaxAmountCents: true,
+          taxAmountCents: true,
+          status: true,
+          issuedAt: true,
+          order: { select: { orderNumber: true } },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take,
+      }),
+      (page) => page.map((invoice) => [
+        invoice.invoiceNumber ?? "",
+        invoice.order.orderNumber,
+        invoice.invoiceType,
+        invoice.buyerDisplay,
+        invoice.amountCents / 100,
+        invoice.pretaxAmountCents / 100,
+        invoice.taxAmountCents / 100,
+        invoice.status,
+        invoice.issuedAt?.toISOString() ?? "",
+      ]),
+      { maxRows: PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS, startedAt },
+    );
+
+    return csvStreamResponse({ filename: "electronic-invoices.csv", header: INVOICE_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("electronic_invoices"), onSettled: slot.releaseWhenStreamSettles() });
   });
-
-  const batches = keysetBatches(
-    (after, take) => db.electronicInvoice.findMany({
-      where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
-      select: {
-        id: true,
-        createdAt: true,
-        invoiceNumber: true,
-        invoiceType: true,
-        buyerDisplay: true,
-        amountCents: true,
-        pretaxAmountCents: true,
-        taxAmountCents: true,
-        status: true,
-        issuedAt: true,
-        order: { select: { orderNumber: true } },
-      },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take,
-    }),
-    (page) => page.map((invoice) => [
-      invoice.invoiceNumber ?? "",
-      invoice.order.orderNumber,
-      invoice.invoiceType,
-      invoice.buyerDisplay,
-      invoice.amountCents / 100,
-      invoice.pretaxAmountCents / 100,
-      invoice.taxAmountCents / 100,
-      invoice.status,
-      invoice.issuedAt?.toISOString() ?? "",
-    ]),
-    { maxRows: PERSONAL_DATA_ELECTRONIC_INVOICE_EXPORT_MAX_ROWS },
-  );
-
-  return csvStreamResponse({ filename: "electronic-invoices.csv", header: INVOICE_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("electronic_invoices") });
 }

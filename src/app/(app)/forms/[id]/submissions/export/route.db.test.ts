@@ -250,7 +250,12 @@ describe("GET /forms/[id]/submissions/export", () => {
   }, 60_000);
 
   it("limits each account to five exports a minute", async () => {
-    for (let index = 0; index < 5; index += 1) expect((await request(a.formId)).status).toBe(200);
+    // Each download is read to the end, so the per-vendor stream slots (A15-03) are free again.
+    for (let index = 0; index < 5; index += 1) {
+      const response = await request(a.formId);
+      expect(response.status).toBe(200);
+      await response.text();
+    }
     const limited = await request(a.formId);
     expect(limited.status).toBe(429);
     expect(await limited.text()).toContain("匯出太頻繁");

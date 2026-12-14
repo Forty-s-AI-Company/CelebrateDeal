@@ -4,7 +4,7 @@ import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { captureOperationalError } from "@/lib/monitoring";
 import { requireVendorManagerContext } from "@/lib/auth";
 import { plainTextExportResponse } from "@/lib/csv-export";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { acquireConcurrencyLease, checkRateLimit } from "@/lib/rate-limit";
 import { requireRecentMfa } from "@/lib/recent-mfa";
 import { isTransientDbBusy, isTransientTransactionConflict } from "@/lib/serializable-retry";
 
@@ -18,9 +18,11 @@ import { isTransientDbBusy, isTransientTransactionConflict } from "@/lib/seriali
  * 2. MFA verified within the last 15 minutes (`requireRecentMfa`);
  * 3. at most 5 downloads a minute per account (IP layer and account layer,
  *    one shared limit: `ACCOUNT_RATE_LIMITS.personal_data_export`);
- * 4. a fixed hard limit of rows per file, otherwise 413 with a plain
+ * 4. at most `PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR` streams per
+ *    vendor at once (A15-03, `withPersonalDataExportSlot`), otherwise 429;
+ * 5. a fixed hard limit of rows per file, otherwise 413 with a plain
  *    explanation;
- * 5. one AuditLog row per download with counts and filters, never contents.
+ * 6. one AuditLog row per download with counts and filters, never contents.
  *
  * A14-06: the registrant and order exports used to stop at 10,000 rows. Like
  * the customer export (A9-03) they read keyset batches and stream them, so the
@@ -62,12 +64,34 @@ export class PersonalDataExportLimitError extends Error {
  * A14-06: how long one download may keep reading. The routes run with the
  * platform's default 300 s limit; stopping a little earlier usually ends the
  * file as a failed download with a server log (`deadline_exceeded`) instead
- * of a connection the platform cuts without a trace. The order and
- * registrant exports count from the request start (checks, count and audit
- * included). The check runs before each batch read, so a browser that stops
+ * of a connection the platform cuts without a trace. All four exports count
+ * from the request start (checks, count and audit included; the learner and
+ * invoice exports since A15-03). The check runs before each batch read, so a browser that stops
  * reading altogether is still cut by the platform at 300 s, without this log.
  */
 export const PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS = 270_000;
+
+/**
+ * A15-03 (A14-06 review MINOR-3): how many personal-data export streams one
+ * vendor may run at once, across every instance and all four exports
+ * (registrants, learners, orders, electronic invoices). Each stream reads its
+ * batches one after another, so it holds at most one pooled connection at a
+ * time; two let a manager download orders and a registrant list side by side,
+ * while a vendor's several managers (each allowed 5 downloads a minute, each
+ * download up to 270 s) can no longer keep a dozen streams reading at once
+ * next to the live-viewer traffic on the same pools.
+ */
+export const PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR = 2;
+/**
+ * A slot is given back when its stream ends, fails or is cancelled. If that
+ * never happens (the platform kills the function at its 300 s limit, a browser
+ * that stopped reading, a lost release call), the slot expires by itself after
+ * this long: past the 270 s stream deadline and the platform's 300 s limit, so
+ * an export never outlives its slot.
+ */
+export const PERSONAL_DATA_EXPORT_SLOT_TTL_MS = 330_000;
+/** A busy answer asks to retry after at most this long (a slot usually frees well before its TTL). */
+export const PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS = 30;
 
 /** Thrown mid-stream when a download ran past `PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS`. */
 export class PersonalDataExportDeadlineError extends Error {
@@ -141,6 +165,66 @@ export function tooManyRowsResponse(narrowingHint: string, maxRows: number) {
     413,
     `這次要匯出的資料超過 ${maxRows.toLocaleString("en-US")} 筆，無法一次下載。${narrowingHint}`,
   );
+}
+
+export type PersonalDataExportSlot = {
+  /**
+   * Hands the slot over to the response body: pass the returned function as
+   * `csvStreamResponse`'s `onSettled`, so the slot is released when the
+   * stream ends, fails or is cancelled.
+   */
+  releaseWhenStreamSettles: () => () => void;
+};
+
+/**
+ * A15-03: runs `start` holding one of the vendor's
+ * `PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR` export slots, or answers
+ * 429 with Retry-After when they are all taken. The slot is released when
+ * `start` returns without handing it to a stream (413, 404, ...) or throws;
+ * once handed over, the stream releases it. The lease key holds only the
+ * vendor id. Call it after the input checks and before the row count, so the
+ * count (a scan of up to 500,001 rows) is bounded too.
+ *
+ * While Upstash is down the scope uses each instance's memory, as the
+ * download rate limit does (FALLBACK_RATE_LIMIT_SCOPES): an outage should not
+ * stop merchants from downloading their own data, and MFA plus the
+ * PostgreSQL per-account limit still apply. With Upstash not configured at
+ * all the answer is 503, like every limiter.
+ */
+export async function withPersonalDataExportSlot(
+  vendorId: string,
+  start: (slot: PersonalDataExportSlot) => Promise<Response>,
+): Promise<Response> {
+  const acquired = await acquireConcurrencyLease(
+    `personal-data-export-stream:${vendorId}`,
+    PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR,
+    PERSONAL_DATA_EXPORT_SLOT_TTL_MS,
+  );
+  if (acquired.status === "unavailable") {
+    return plainTextExportResponse(503, "暫時無法匯出，請稍後再試。", { "Retry-After": "30" });
+  }
+  if (acquired.status === "busy") {
+    const retryAfter = Math.max(1, Math.ceil(Math.min(acquired.retryAfterSeconds, PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS)));
+    return plainTextExportResponse(
+      429,
+      `目前已有 ${PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR} 個匯出正在進行，請等其中一個下載完成後再試。`,
+      { "Retry-After": String(retryAfter) },
+    );
+  }
+  const { lease } = acquired;
+  let handedOver = false;
+  try {
+    return await start({
+      releaseWhenStreamSettles: () => {
+        handedOver = true;
+        return () => {
+          void lease.release();
+        };
+      },
+    });
+  } finally {
+    if (!handedOver) await lease.release();
+  }
 }
 
 export type ExportDateRange = {

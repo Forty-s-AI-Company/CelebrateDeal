@@ -269,6 +269,95 @@ describe("csvStreamResponse", () => {
     expect(finished).toHaveBeenCalled();
   });
 
+  describe("onSettled (A15-03)", () => {
+    it("is called once after the last row of a complete download, not before", async () => {
+      const onSettled = vi.fn();
+      async function* batches() {
+        yield [["a"]];
+        yield [["b"]];
+      }
+      const reader = csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onSettled }).body!.getReader();
+      await reader.read();
+      await reader.read();
+      await reader.read();
+      expect(onSettled).not.toHaveBeenCalled();
+      expect((await reader.read()).done).toBe(true);
+      expect(onSettled).toHaveBeenCalledTimes(1);
+    });
+
+    it("is called once when a batch read fails, after onError", async () => {
+      const calls: string[] = [];
+      async function* batches(): AsyncGenerator<CsvValue[][]> {
+        yield [["a"]];
+        throw new Error("database went away");
+      }
+      const response = csvStreamResponse({
+        filename: "x.csv",
+        header: ["v"],
+        batches: batches(),
+        onError: () => calls.push("error"),
+        onSettled: () => calls.push("settled"),
+      });
+      await expect(response.text()).rejects.toThrow("database went away");
+      expect(calls).toEqual(["error", "settled"]);
+    });
+
+    it("is called once when the client cancels, without reporting a failure", async () => {
+      const onSettled = vi.fn();
+      const onError = vi.fn();
+      async function* batches() {
+        for (;;) yield [["row"]];
+      }
+      const reader = csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onError, onSettled }).body!.getReader();
+      await reader.read();
+      await reader.read();
+      await reader.cancel();
+      await reader.cancel();
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("is called when the client cancels while a batch is still being read, and logs no failure", async () => {
+      const onSettled = vi.fn();
+      const onError = vi.fn();
+      let finishRead: () => void = () => undefined;
+      async function* batches() {
+        yield [["first"]];
+        await new Promise<void>((resolve) => {
+          finishRead = resolve;
+        });
+        yield [["late"]];
+      }
+      const reader = csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onError, onSettled }).body!.getReader();
+      await reader.read();
+      await reader.read();
+      const pending = reader.read();
+      await Promise.resolve();
+      const cancelled = reader.cancel();
+      finishRead();
+      await cancelled;
+      await pending.catch(() => undefined);
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("ignores a throwing hook", async () => {
+      async function* batches() {
+        yield [["a"]];
+      }
+      const text = await csvStreamResponse({
+        filename: "x.csv",
+        header: ["v"],
+        batches: batches(),
+        onSettled: () => {
+          throw new Error("hook failed");
+        },
+      }).text();
+      // Response.text() drops the BOM when it decodes.
+      expect(text).toBe('"v"\r\n"a"\r\n');
+    });
+  });
+
   it("starts with the BOM so the header text is decoded correctly", () => {
     expect(CSV_UTF8_BOM).toBe("\uFEFF");
   });

@@ -12,6 +12,7 @@ import {
   PERSONAL_DATA_EXPORT_BATCH_SIZE,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
   tooManyRowsResponse,
+  withPersonalDataExportSlot,
   writePersonalDataExportAudit,
 } from "@/lib/personal-data-export";
 
@@ -59,60 +60,63 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     liveId = live.id;
   }
 
-  const asOf = new Date();
-  const where: Prisma.FormSubmissionWhereInput = {
-    formId: form.id,
-    form: { vendorId },
-    createdAt: exportCreatedAtWhere(dates.range, asOf),
-    ...(verification ? { verificationStatus: verification } : {}),
-    // A specific live (already proven to be this vendor's) wins over the coarse source filter.
-    ...(liveId
-      ? { liveId, live: { vendorId } }
-      : source === "LIVE" ? { liveId: { not: null } } : source === "FORM" ? { liveId: null } : {}),
-  };
+  // A15-03: at most two export streams per vendor at once (count included).
+  return withPersonalDataExportSlot(vendorId, async (slot) => {
+    const asOf = new Date();
+    const where: Prisma.FormSubmissionWhereInput = {
+      formId: form.id,
+      form: { vendorId },
+      createdAt: exportCreatedAtWhere(dates.range, asOf),
+      ...(verification ? { verificationStatus: verification } : {}),
+      // A specific live (already proven to be this vendor's) wins over the coarse source filter.
+      ...(liveId
+        ? { liveId, live: { vendorId } }
+        : source === "LIVE" ? { liveId: { not: null } } : source === "FORM" ? { liveId: null } : {}),
+    };
 
-  const rowCount = await db.formSubmission.count({ where, take: PERSONAL_DATA_EXPORT_MAX_ROWS + 1 });
-  if (rowCount > PERSONAL_DATA_EXPORT_MAX_ROWS) {
-    return tooManyRowsResponse("請選擇較短的日期區間，或只匯出單一場直播、單一驗證狀態後分批下載。", PERSONAL_DATA_EXPORT_MAX_ROWS);
-  }
+    const rowCount = await db.formSubmission.count({ where, take: PERSONAL_DATA_EXPORT_MAX_ROWS + 1 });
+    if (rowCount > PERSONAL_DATA_EXPORT_MAX_ROWS) {
+      return tooManyRowsResponse("請選擇較短的日期區間，或只匯出單一場直播、單一驗證狀態後分批下載。", PERSONAL_DATA_EXPORT_MAX_ROWS);
+    }
 
-  await writePersonalDataExportAudit({
-    actor,
-    action: "download_registrations_csv",
-    targetType: "RegistrationForm",
-    targetId: form.id,
-    rowCount,
-    filters: { verification, source, liveId, from: dates.range.from, to: dates.range.to },
+    await writePersonalDataExportAudit({
+      actor,
+      action: "download_registrations_csv",
+      targetType: "RegistrationForm",
+      targetId: form.id,
+      rowCount,
+      filters: { verification, source, liveId, from: dates.range.from, to: dates.range.to },
+    });
+
+    const batches = keysetBatches(
+      (after, take) => db.formSubmission.findMany({
+        where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take,
+        select: {
+          id: true,
+          createdAt: true,
+          name: true,
+          email: true,
+          phone: true,
+          verificationStatus: true,
+          source: true,
+          live: { select: { title: true, vendorId: true } },
+        },
+      }),
+      (page) => page.map((row) => [
+        csvTaipeiDateTime(row.createdAt),
+        row.name,
+        row.email,
+        row.phone ?? "",
+        VERIFICATION_LABELS[row.verificationStatus],
+        row.source,
+        // Never print another tenant's live title, even for a mis-linked row.
+        row.live?.vendorId === vendorId ? row.live.title : "",
+      ]),
+      { batchSize: PERSONAL_DATA_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS, startedAt },
+    );
+
+    return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations"), onSettled: slot.releaseWhenStreamSettles() });
   });
-
-  const batches = keysetBatches(
-    (after, take) => db.formSubmission.findMany({
-      where: after ? { AND: [where, createdAtDescAfter(after)] } : where,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take,
-      select: {
-        id: true,
-        createdAt: true,
-        name: true,
-        email: true,
-        phone: true,
-        verificationStatus: true,
-        source: true,
-        live: { select: { title: true, vendorId: true } },
-      },
-    }),
-    (page) => page.map((row) => [
-      csvTaipeiDateTime(row.createdAt),
-      row.name,
-      row.email,
-      row.phone ?? "",
-      VERIFICATION_LABELS[row.verificationStatus],
-      row.source,
-      // Never print another tenant's live title, even for a mis-linked row.
-      row.live?.vendorId === vendorId ? row.live.title : "",
-    ]),
-    { batchSize: PERSONAL_DATA_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_EXPORT_MAX_ROWS, startedAt },
-  );
-
-  return csvStreamResponse({ filename: `registrations-${form.id}.csv`, header: REGISTRATION_EXPORT_HEADER, batches, onError: logPersonalDataExportStreamFailure("registrations") });
 }

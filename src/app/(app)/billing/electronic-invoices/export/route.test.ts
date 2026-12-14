@@ -101,7 +101,12 @@ describe("GET electronic invoice CSV", () => {
       used += 1;
       return used > 5 ? new Response("limited", { status: 429, headers: { "Retry-After": "60" } }) : null;
     });
-    for (let index = 0; index < 5; index += 1) expect((await call()).status).toBe(200);
+    // Each download is read to the end, so the per-vendor stream slots (A15-03) are free again.
+    for (let index = 0; index < 5; index += 1) {
+      const response = await call();
+      expect(response.status).toBe(200);
+      await response.text();
+    }
     const limited = await call();
     expect(limited.status).toBe(429);
     expect(limited.headers.get("retry-after")).toBe("60");
