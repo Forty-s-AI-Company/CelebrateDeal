@@ -312,13 +312,30 @@ owner 2026-12-15「要」（第十五批）。高風險項獨立審查，同一�
 | 4 | A15-04 | 首次入場排隊：租約 7 秒逾時自動交棒、斷線離隊、快速路徑不開交易 | 已完成，隨 [#869](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/869) 合併（已審查；原 PR #868 關閉）。已知：本機 Docker 時鐘倒退會讓 lock-timeout DB 測試偶發失敗（master 同樣），CI 通過 |
 | 5 | A15-05 | 回滾相容檢查補 ON UPDATE 外鍵（`FOREIGN_KEY_NO_UPDATE_CASCADE`） | 已完成 [#869](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/869) |
 | 6 | A15-09 | DB 覆蓋率門檻：依基準設 repo variables `DB_COVERAGE_MIN_*`（statements 57.2、branches 54.8、functions 63.3、lines 61.2） | 已完成（設定，無 PR）。後續：關閉 `DB_COVERAGE_MEASURE_ONLY` 量測模式（A16-03 已改為 `DB_COVERAGE_GATE=summary`：Vitest 全域門檻跳過，只用 repo variables 當門檻；四個 variables 全沒設時 workflow 會失敗並說明，門檻只能往上調） |
-| — | A14-07 | 手機 375px 實際畫面 | 仍未實測（需要商家登入） |
+| — | A14-07 | 手機 375px 實際畫面 | ✅ A16-01 staging run 49415958960 PASS |
 
 **2026-12-15 staging 實測（master 9c690077）：**
 - 壓測 run 49345028739：2,795 次請求 **0 次 500、0 次忙碌 503**；仍 FAIL 在 p95（入場 3.8 秒、提問 3.9 秒、觀看分鐘 3.8 秒、播放來源 2.8 秒、即時更新 2.15 秒）。正式規格再壓測（C-26）
 - 上線演練 run 49347402847 PASS：回滾目標 37cfeeb1（A14 完成點），舊程式在新 schema 通過；回滾 15.3 秒、切回 11.5 秒
 - 瀏覽器 smoke（core）run 49349040093 PASS（演練後的新部署 host）
 - 每週安全稽核 12-14 排程因倉庫私人（CI 額度 0）沒跑起來；窗口內重跑 run 49345122915 PASS
+
+## A16. 第十六批（2026-12-15，A15 留下的後續）
+
+owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一公開窗口送 CI 並在 staging 實測。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A16-01 | staging 瀏覽器 smoke 新增 `checks=merchant_a16`：手機 375px（上線導引預設收合、網址代稱自動帶入、無水平溢出）與個資匯出同時上限（第 3 個 429、中斷後釋放） | 已完成 [#871](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/871)。staging run 49415958960：手機 375px **PASS**（A14-07 實測完成）；匯出同時上限**未能驗證**（QA 商家報名名單太少，3 個請求都在 1 個串流結束前完成，`SLOTS_NOT_HELD`）。後續：QA 商家補足大量合成報名資料（需 staging 合成資料寫入），再跑 merchant_a16 驗 A15-03 複查 MINOR-A |
+| 2 | A16-02 | 個資匯出名額收尾（A15-03 複查 NIT-A～F）：330 秒保底釋放、無 body 立即釋放、HEAD 405／OPTIONS 204、`after()` 失敗告警一次 | 已完成 [#872](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/872)（已審查，NIT-1～3 已修） |
+| 3 | A16-03 | DB 覆蓋率門檻正式生效（`DB_COVERAGE_GATE=summary`，只用 repo variables，未設時失敗）；上線前檢查早已顯示限流備援狀態（`/api/admin/preflight`，A8-02 後續結案） | 已完成 [#873](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/873)。master 第一次 gate 模式 run 通過 |
+| 4 | A16-04 | 首次入場 DB 測試去偶發與診斷（時鐘回跳偵測重跑、失敗印錯誤碼）；續期讀取評估後不並行（同交易單一連線，效益 <0.5ms） | 已完成 [#874](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/874)（已審查，MINOR-1 與 NIT-1～5 已修）。已知：本機 20 次對 20 次統計不顯著；「續期 6 個 503」原因未明，現在失敗會印出原因 |
+| 5 | A16-05 | 抽獎等鎖最多 3 秒（`SET LOCAL lock_timeout`）、等鎖逾時與查詢取消分開監控；補同時 4～6 輪 DB 測試 | 已完成 [#875](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/875)（已審查，MINOR-1/2、NIT-1～3 已修；CI 第一次因 runner 連線池只有 5 條失敗，測試改用獨立 16 連線的 client 後通過）。後續：同時 4 輪以上要全部成功需提高重試次數或不計等鎖失敗的嘗試（改核心重試邏輯，待評估） |
+
+**2026-12-15 staging 實測（master 7606b9cf）：**
+- 壓測 run 49412267636：3,002 次請求 **0 次 500**；入場忙碌 503 4/336（1.2%，低於 2% 門檻）；仍 FAIL 在 p95（入場 3.75 秒、觀看分鐘 4.0 秒、提問 3.4 秒、播放來源 2.2 秒、即時更新 2.1 秒）。正式規格再壓測（C-26）
+- 上線演練 run 49414134395 PASS：回滾目標 dff0dece；回滾 15.4 秒、切回 24.6 秒
+- 瀏覽器 smoke core run 49415552719 PASS；merchant_a16 run 49415958960 PASS（手機 PASS、匯出上限未能驗證）
 
 ## B. 需要 owner 先做產品決定
 
