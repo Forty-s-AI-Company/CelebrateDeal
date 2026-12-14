@@ -887,7 +887,12 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
       expect(lockStatements).toHaveLength(2);
       expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
       expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
-        expect.objectContaining({ name: "LiveAdmissionSeatBusyError", code: "LEASE_EXPIRED" }),
+        // Review NIT-2: never named or worded like a busy seat.
+        expect.objectContaining({
+          name: "LiveAdmissionSeatTurnStalledError",
+          code: "LEASE_EXPIRED",
+          message: expect.not.stringMatching(/busy/iu),
+        }),
         { source: "live_admission", operation: "seat_queue", status: "stalled", reason: "LEASE_EXPIRED" },
       );
 
@@ -905,7 +910,7 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
       await expect(second).resolves.toMatchObject({ reused: false });
       await expect(third).resolves.toMatchObject({ reused: false });
       expect(transaction).toHaveBeenCalledTimes(3);
-      // Never more than the stuck head and the one after it.
+      // One expired lease here: the stuck head and the one after it (each expiry adds one).
       expect(seen.most).toBe(2);
       expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
       expect(vi.getTimerCount()).toBe(0);

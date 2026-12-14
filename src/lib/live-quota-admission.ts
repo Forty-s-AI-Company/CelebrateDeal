@@ -72,8 +72,11 @@ export const LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS = 100;
  * stuck request no longer holds every first entry of its Live on this
  * instance until the operating system's TCP timeout. Safe because the queue
  * only spares connections: the seat itself is still decided under the Live's
- * advisory lock in the database (takeSeat), so the worst case is one more
- * connection waiting for that lock.
+ * advisory lock in the database (takeSeat). Each expired lease lets one more
+ * operation run, so one more connection may wait for that lock; while turn
+ * after turn stalls (for example a half-open path to the pooler), how many
+ * run at once is bounded by the instance's connection pool (later ones get
+ * P2028 after `maxWait`), never by anything the viewer cap relies on.
  */
 export const LIVE_ADMISSION_SEAT_LEASE_MS = LIVE_ADMISSION_SEAT_MAX_WAIT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS + 1_000;
 const LIVE_ADMISSION_SEAT_LOCK_NAMESPACE = "live-admission-seat:";
@@ -513,7 +516,7 @@ async function admitFirstEntry(db: PrismaClient, input: AdmissionInput, maxConcu
 type SeatBusyReason = "LOCK_TIMEOUT" | "QUEUE_TIMEOUT" | "QUEUE_FULL";
 
 class LiveAdmissionSeatBusyError extends Error {
-  constructor(public readonly code: SeatBusyReason | "LEASE_EXPIRED") {
+  constructor(public readonly code: SeatBusyReason) {
     super(`live admission seat busy: ${code}`);
     this.name = "LiveAdmissionSeatBusyError";
   }
@@ -546,12 +549,25 @@ export function liveAdmissionSeatQueueWaitersForTests() {
 }
 
 /**
+ * A15-04 review NIT-2: its own error class and message, so a stalled turn
+ * never reads as a busy seat in monitoring (no request was refused).
+ */
+class LiveAdmissionSeatTurnStalledError extends Error {
+  public readonly code = "LEASE_EXPIRED";
+
+  constructor() {
+    super("live admission seat queue turn stalled past its lease: LEASE_EXPIRED");
+    this.name = "LiveAdmissionSeatTurnStalledError";
+  }
+}
+
+/**
  * A15-04: the turn at the head of a Live's queue outlived its lease (MINOR-A)
- * and the next one in line was started anyway. Reported throttled like a busy
- * seat, with a fixed reason only.
+ * and the next one in line was started anyway. Reported throttled under its
+ * own key, with a fixed reason only.
  */
 function reportSeatTurnStalled() {
-  captureThrottledOperationalError("live_admission_seat_queue_stalled", new LiveAdmissionSeatBusyError("LEASE_EXPIRED"), {
+  captureThrottledOperationalError("live_admission_seat_queue_stalled", new LiveAdmissionSeatTurnStalledError(), {
     source: "live_admission",
     operation: "seat_queue",
     status: "stalled",
@@ -581,10 +597,12 @@ function clientGone() {
  *   by then, whichever comes first; `handedOver` makes it exactly once, so a
  *   stuck operation that ends late hands over nothing (the queue may belong
  *   to its successors by then). The lease timer is cleared at the handover
- *   and is unref'd, so it never keeps an instance alive. Only after a lease
- *   expires can two operations of one Live run at once on this instance; both
- *   still take the seat only under the Live's advisory lock (takeSeat), so the
- *   viewer cap stays exact, as it does across instances.
+ *   and is unref'd, so it never keeps an instance alive. Only an expired lease
+ *   lets operations of one Live overlap on this instance: each expiry adds
+ *   one, and while turns keep stalling the overlap is bounded by the
+ *   connection pool (review NIT-1). Every one of them still takes the seat
+ *   only under the Live's advisory lock (takeSeat), so the viewer cap stays
+ *   exact, as it does across instances.
  * - Abort (NIT-B): a waiter whose `signal` aborts leaves the queue at once and
  *   never runs; one that is aborted by the time its turn comes passes the
  *   turn on without running.
