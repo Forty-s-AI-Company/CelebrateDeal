@@ -280,6 +280,26 @@ owner 2026-12-12「要」（第十三批）。高風險項獨立審查，同一�
 | 8 | A13-08 | workflow checkout 加 `persist-credentials: false`（N-3）；`test:db:concurrency` 啟用覆蓋率門檻（F-137 剩餘，不得調低門檻） | 部分完成 [#847](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/847)：checkout 已設 `persist-credentials: false`。覆蓋率門檻未做：加覆蓋率後全套 DB 測試本機跑超過 50 分鐘仍未完成，遠超 CI 該步驟 20 分鐘上限；後續要先在 CI 量基準，再決定拆獨立 job 或只在 master push 跑 |
 | 9 | A13-09 | 觀眾熱路徑遇到連線池忙碌（Prisma P2028／P2024）改回可重試 503，不再當 500 | 已完成 [#853](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/853) |
 
+## A14. 第十四批（2026-12-14，A13 留下的後續與小改善）
+
+owner 2026-12-14「要」（第十四批）。高風險項獨立審查，同一公開窗口送 CI 並在 staging 實測。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A14-01 | 觀眾端忙碌 503 一律帶 `retryable: true` 與 `Retry-After`（含提問），壓測不再誤算成伺服器錯誤；提問畫面提示問題還在 | 已完成，隨 [#856](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/856) 合併（原 PR #855 關閉） |
+| 2 | A14-02 | 觀眾入場續期的三個限流合併成一次 Upstash 往返（`checkRateLimits`，嚴格驗證回應） | 已完成 [#856](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/856)（已審查）。staging 壓測 `rateLimitProviderUnavailable` 為 0。後續：staging 上 Upstash 多 key EVAL 的獨立確認 |
+| 3 | A14-03 | 首次入場同時湧入衝突的設計 | 已完成設計（本機 `docs/review-2026-12/a14-03-admission-design.md`，建議方案 B），實作為 A14-08 |
+| 4 | A14-04 | 回滾相容檢查補偵測：REVOKE、FORCE RLS、POLICY、非 CASCADE 外鍵、SET DEFAULT、停用觸發器、動態 SQL 等 | 已完成 [#857](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/857)（已審查＋複查）。後續：ON UPDATE 偵測（複查 MINOR-5） |
+| 5 | A14-05 | DB 覆蓋率獨立 workflow（只在 master push／手動，先只量測）、DB 測試逾時集中設定、Playwright 失敗清單寫入摘要 | 已完成 [#858](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/858)。後續：看第一次 `DB coverage` run 的基準再設 `DB_COVERAGE_MIN_*` 並關閉量測模式（不得調低） |
+| 6 | A14-06 | 訂單匯出上限 20 萬筆、報名名單 50 萬筆，改 keyset 分批串流；兩個索引 migration（`20261214100000`、`20261214100100`） | 已完成，隨 [#861](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/861) 合併（已審查；原 PR #859 關閉）。查詢計畫測試確認走新索引。後續：每商家同時匯出數上限；staging 大檔與中途失敗實測 |
+| 7 | A14-07 | 手機版上線導引預設收合；建立專案時網址代稱跟著名稱自動帶入 | 已完成 [#860](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/860)。後續：staging 375px 實際畫面確認 |
+| 8 | A14-08 | 首次入場改成每場排隊進場（Read Committed＋`pg_advisory_xact_lock`、每場記憶體佇列 2 秒／100 人、忙碌監控 `live_admission_seat_lock_busy`） | 已完成 [#861](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/861)（已審查＋複查）。後續：C-26 前處理租約交接（複查 MINOR-A）；NIT-A/B/C；續期讀取並行（NIT-3） |
+
+**2026-12-14 staging 實測（master 0720e673）：**
+- 壓測 run 49206871400 FAIL：13 次 500 集中在 03:46:27～28 同一秒、橫跨四個端點（pdx1／sfo1），Vercel 查不到紀錄，判斷為一次性的平台或連線瞬斷。立刻重跑 run 49207861306：3,023 次請求 **0 次 500**，跑滿全程；仍 FAIL 在 p95（入場 3.45 秒、觀看分鐘 4.0 秒、提問 2.8 秒）與入場 5 次忙碌 503 被算進 `SERVER_ERRORS_live-admission`。後續：查壓測腳本為何把帶 `retryable` 的入場忙碌 503 算進伺服器錯誤門檻；正式規格再壓測（C-26）
+- 上線演練 run 49209030596 PASS：回滾目標 323a9e9a（A14-06 兩支 migration 之前），舊程式在新 schema 通過；回滾 15.1 秒、切回 1.2 秒
+- 瀏覽器 smoke（core）run 49209834195 PASS（演練後的新部署 host，lineage VERIFIED）
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
