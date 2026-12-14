@@ -916,6 +916,40 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
       expect(vi.getTimerCount()).toBe(0);
     });
 
+    it("adds one more running turn per expired lease while turn after turn stalls, each still asking the Live's lock first (review NIT-1)", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const seen = trackSeatTransactions();
+      // A half-open path: every seat transaction of this Live hangs on its lock statement.
+      const releases = [holdNextSeatLock()];
+      const running = [entry()];
+      await settle();
+      for (let stalled = 1; stalled <= 2; stalled += 1) {
+        // The next one queues shortly before the current turn's lease runs out (within its own queue wait).
+        await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_LEASE_MS - LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
+        releases.push(holdNextSeatLock());
+        running.push(entry());
+        await settle();
+        expect(seen.inFlight).toBe(stalled);
+        await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
+        await settle();
+        expect(seen.inFlight).toBe(stalled + 1);
+      }
+      // Not "two at most": one running turn more per expired lease (the pool bounds it in production).
+      expect(seen.most).toBe(3);
+      expect(transaction).toHaveBeenCalledTimes(3);
+      const lockStatements = tx.$executeRaw.mock.calls.filter(([strings]) => (strings as string[]).join("?").includes("pg_advisory_xact_lock"));
+      expect(lockStatements).toHaveLength(3);
+      // Reported throttled: once for the burst of stalls.
+      expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+
+      for (const release of releases) release();
+      await expect(Promise.all(running)).resolves.toHaveLength(3);
+      await settle();
+      expect(seen.inFlight).toBe(0);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
     it("frees the queue when a stuck head with nobody behind it outlives its lease, without touching a later queue", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const releaseStuck = holdNextSeatLock();
