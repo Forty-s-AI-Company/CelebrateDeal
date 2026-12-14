@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PrismaClient } from "@prisma/client";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const runtime = vi.hoisted(() => ({ vendorId: "", userId: "" }));
 const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
@@ -88,6 +89,33 @@ const ALL_WON_MESSAGE = "所有參與者皆已在先前場次中過獎，無其�
  */
 const PAUSE_DEADLINE_MS = 2_500;
 
+/**
+ * Connection pool of the concurrent draws (A16-05, CI run 49395812322).
+ * Prisma's default pool is 2 x physical CPUs + 1: 5 connections on a CI
+ * runner. Six draws at once, plus the pausing holder's pg_locks polling, need
+ * more; a draw that gets no connection within maxWait (2 s) fails with P2028
+ * and answers busy before ever queuing on the draw lock, which breaks the
+ * forced counts and starves the "queued" wait. In production that is the
+ * intended busy answer (db_busy); here these tests are about the draw lock,
+ * so their draws run on a client of their own whose pool fits every draw at
+ * once, whatever the machine. Same database and schema as getDb().
+ */
+const CONTENTION_CONNECTION_LIMIT = 16;
+let contentionDb: PrismaClient | null = null;
+
+function contentionBaseClient() {
+  if (!contentionDb) {
+    const url = new URL(process.env.DATABASE_URL ?? "");
+    url.searchParams.set("connection_limit", String(CONTENTION_CONNECTION_LIMIT));
+    contentionDb = new PrismaClient({ datasourceUrl: url.toString() });
+  }
+  return contentionDb;
+}
+
+afterAll(async () => {
+  await contentionDb?.$disconnect();
+});
+
 beforeEach(() => {
   monitoring.captureOperationalError.mockClear();
   vi.stubEnv("CSRF_SECRET", "synthetic-lucky-draw-retry-secret-over-32-bytes");
@@ -175,7 +203,7 @@ function lockContentionClient(
   scope: { vendorId: string; liveId: string },
   mode: { kind: "first"; waiters: number } | { kind: "every"; othersUnfinished: () => number },
 ) {
-  const db = getDb();
+  const db = contentionBaseClient() as unknown as ReturnType<typeof getDb>;
   let holderPaused = false;
   let waitersSeen = 0;
   const counters = { transactions: 0 };
