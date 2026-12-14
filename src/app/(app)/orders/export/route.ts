@@ -18,6 +18,7 @@ import {
   PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
   personalDataExportDecryptNote,
   personalDataExportHeadResponse,
+  personalDataExportOptionsResponse,
   tooManyRowsResponse,
   withPersonalDataExportSlot,
   writePersonalDataExportAudit,
@@ -159,4 +160,9 @@ export async function GET(request: Request) {
 /** GET only: a HEAD would run the whole export without reading it (A15-03 review MINOR-1). */
 export function HEAD() {
   return personalDataExportHeadResponse();
+}
+
+/** The same `Allow` as the HEAD refusal, instead of Next's automatic answer (A16-02, A15-03 re-check NIT-D). */
+export function OPTIONS() {
+  return personalDataExportOptionsResponse();
 }

@@ -247,6 +247,37 @@ describe("concurrency leases on Upstash", () => {
     expect(commands).toHaveLength(2);
   });
 
+  it("leaves the orphan to its TTL when the timed-out EVAL reaches Redis after the clean-up ZREM (re-check NIT-E)", async () => {
+    configureUpstash();
+    useFakeClock();
+    const upstash = fakeUpstash();
+    const serve = upstash.fetchMock.getMockImplementation()!;
+    let lateEval: (() => Promise<unknown>) | null = null;
+    let orphanId = "";
+    upstash.fetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+      // The EVAL is still on its way when the client gives up.
+      orphanId = String((JSON.parse(String(init?.body)) as unknown[])[7]);
+      lateEval = () => serve(url, init);
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    });
+    acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The clean-up ZREM for the same holder reached Redis first and found nothing.
+    expect(upstash.commands).toEqual([["ZREM", `celebratedeal:lease:${KEY}`, orphanId]]);
+    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)?.size ?? 0).toBe(0);
+    // Then the late EVAL adds the holder nobody will release.
+    await lateEval!();
+    expect(upstash.commands.map(([name]) => name)).toEqual(["ZREM", "EVAL"]);
+    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.get(orphanId)).toBe(Date.now() + TTL_MS);
+
+    // Once Upstash answers again, the orphan holds the key's only slot until its TTL.
+    resetInMemoryRateLimitForTests();
+    expect(await acquireConcurrencyLease(KEY, 1, TTL_MS)).toEqual({ status: "busy", retryAfterSeconds: TTL_MS / 1000 });
+    vi.advanceTimersByTime(TTL_MS);
+    acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.has(orphanId)).toBe(false);
+  });
+
   it("ignores a failed orphan clean-up", async () => {
     configureUpstash();
     vi.stubGlobal("fetch", vi.fn(async () => {

@@ -796,6 +796,11 @@ export async function acquireConcurrencyLease(key: string, limit: number, ttlMs:
     // Review MINOR-3: a timeout or an unreadable answer may still have added
     // this holder in Redis. Remove it once, without waiting and outside the
     // cooldown; if that is lost too, the holder expires after ttlMs.
+    // A16-02 (A15-03 re-check NIT-E): nothing orders the two requests. A
+    // timed-out EVAL still on its way can reach Redis after this ZREM, which
+    // then removes nothing, and the EVAL adds the holder afterwards: that
+    // orphan, too, only goes when its score passes (ttlMs, 330 s for the
+    // exports), taking one of the key's slots until then.
     void postUpstash(config, ["ZREM", redisKey, id]).catch(() => undefined);
   }
   if (answer) {
