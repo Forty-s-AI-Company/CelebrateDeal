@@ -281,9 +281,9 @@ function keepAliveUntil(work: Promise<void>) {
  *   the routes only hand over inside `csvStreamResponse(...)`.)
  *
  * A download that breaks half way releases the slot at the abort, while the
- * batch read in flight (with its retries, about 1 s at most) may still hold a
- * pooled connection, so for that moment a vendor can have one extra
- * connection reading (re-check NIT-C, accepted).
+ * batch read in flight may still hold a pooled connection until that read and
+ * its retries end (a few seconds under heavy load), so for that moment a vendor
+ * can have one extra connection reading (re-check NIT-C, accepted).
  *
  * While Upstash is down the scope uses each instance's memory, as the
  * download rate limit does (FALLBACK_RATE_LIMIT_SCOPES): an outage should not

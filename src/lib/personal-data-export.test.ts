@@ -538,6 +538,31 @@ describe("withPersonalDataExportSlot (A15-03)", () => {
     expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(2);
   });
 
+  it("recognises the error the real Next after() throws outside a request scope (A16-02 review NIT-1)", async () => {
+    // The real `after` from this Next version, not the mock: if a Next upgrade
+    // changes its wording, this test fails instead of every test and script
+    // reporting `after_unavailable`.
+    const { after: realAfter } = await vi.importActual<typeof import("next/server")>("next/server");
+    let thrown: unknown = null;
+    try {
+      realAfter(Promise.resolve());
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("outside a request scope");
+
+    mocks.captureOperationalError.mockClear();
+    mocks.after.mockImplementationOnce(() => {
+      throw thrown;
+    });
+    const response = await openStream();
+    expect(mocks.after).toHaveBeenCalled();
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+    await response.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
   it("reports a failing after() inside a request once, and stays silent outside a request scope (re-check NIT-F)", async () => {
     mocks.captureOperationalError.mockClear();
     // Outside a request scope (the default mock, Next's own message): silent.
