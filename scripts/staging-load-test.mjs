@@ -97,6 +97,12 @@ export const P95_TARGETS_MS = Object.freeze({
 export const MAX_SERVER_ERROR_RATE = 0.01;
 /** An endpoint fails on its own error rate only with at least this many failures (one is noise). */
 export const MIN_ENDPOINT_FAILURES = 2;
+/**
+ * A15-01: a retryable 503 (busy, the viewer retries) is not a server error, but
+ * it is still watched: above this share of all requests, or of one endpoint's
+ * requests (at least MIN_ENDPOINT_FAILURES of them), the run fails.
+ */
+export const MAX_TEMPORARILY_UNAVAILABLE_RATE = 0.02;
 
 const WINDOW_MS = 30_000;
 const WINDOW_MIN_REQUESTS = 50;
@@ -323,7 +329,8 @@ export function classifyOutcome({ status, mitigated = false, errorText = null, r
   return "client_other";
 }
 
-const SERVER_FAILURES = new Set(["server_error", "rate_limit_provider_unavailable", "temporarily_unavailable", "timeout", "network"]);
+// temporarily_unavailable (retryable 503) is deliberately absent: it has its own threshold in buildReport.
+const SERVER_FAILURES = new Set(["server_error", "rate_limit_provider_unavailable", "timeout", "network"]);
 
 export function isServerFailure(outcome) {
   return SERVER_FAILURES.has(outcome);
@@ -513,7 +520,7 @@ export function createRequester({ origin, stats, fetchImpl = fetch, signal }) {
       retryable: typeof json?.retryable === "boolean" ? json.retryable : null,
     });
     stats.record(label, outcome, ms);
-    if (isServerFailure(outcome)) {
+    if (isServerFailure(outcome) || outcome === "temporarily_unavailable") {
       stats.sampleServerFailure({ path: url.pathname.slice(0, 120), status: response.status, requestId: responseRequestId(response.headers), outcome });
     }
     return { outcome, status: response.status, json: wantJson ? json : null };
@@ -871,6 +878,8 @@ function mergeEndpoints(receipts) {
  * Combines shard receipts into one verdict:
  * - FAIL: server errors (5xx, timeouts, network) above MAX_SERVER_ERROR_RATE
  *   overall or on one endpoint (at least MIN_ENDPOINT_FAILURES of them),
+ *   retryable 503s ("temporarily_unavailable", not counted as server errors)
+ *   above MAX_TEMPORARILY_UNAVAILABLE_RATE overall or on one endpoint,
  *   any rate-limit-provider 503 (the A8-02 fallback did not hold), a p95 over
  *   its target, or a shard stopped by the error rate;
  * - INCONCLUSIVE: a shard is missing, failed its preflight, stopped on 429s,
@@ -944,12 +953,15 @@ export function buildReport(receipts, { expectedShards = null } = {}) {
   }
   const serverErrorRate = requests ? serverFailures / requests : 0;
   if (serverErrorRate > MAX_SERVER_ERROR_RATE) failures.push("SERVER_ERROR_RATE");
+  if (requests && temporarilyUnavailable / requests > MAX_TEMPORARILY_UNAVAILABLE_RATE) failures.push("TEMPORARILY_UNAVAILABLE_RATE");
   if (providerUnavailable > 0) failures.push("RATE_LIMIT_PROVIDER_UNAVAILABLE");
   for (const [label, entry] of Object.entries(endpoints)) {
     if (entry.p95TargetMs !== null && entry.latencyMs.p95 !== null && entry.latencyMs.p95 > entry.p95TargetMs) failures.push(`P95_${label}`);
     // One endpoint can fail its users while the total stays low (e.g. admission renewals among many polls).
     const endpointFailures = Math.round(entry.serverErrorRate * entry.requests);
     if (entry.serverErrorRate > MAX_SERVER_ERROR_RATE && endpointFailures >= MIN_ENDPOINT_FAILURES) failures.push(`SERVER_ERRORS_${label}`);
+    const busy = entry.outcomes.temporarily_unavailable ?? 0;
+    if (entry.requests && busy / entry.requests > MAX_TEMPORARILY_UNAVAILABLE_RATE && busy >= MIN_ENDPOINT_FAILURES) failures.push(`TEMPORARILY_UNAVAILABLE_${label}`);
   }
   if ((counters.viewersStarted ?? 0) > 0 && (counters.viewersAdmitted ?? 0) === 0) doubts.push("NO_VIEWER_ADMITTED");
   if (edgeBlocked > 0) doubts.push("EDGE_BLOCKED");
