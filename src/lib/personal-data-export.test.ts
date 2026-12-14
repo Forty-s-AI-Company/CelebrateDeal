@@ -22,6 +22,7 @@ import {
   keysetBatches,
   logPersonalDataExportStreamFailure,
   isRetryablePersonalDataExportReadError,
+  PERSONAL_DATA_EXPORT_ALLOW,
   PERSONAL_DATA_EXPORT_BUSY_RETRY_AFTER_MAX_SECONDS,
   PERSONAL_DATA_EXPORT_MAX_CONCURRENT_PER_VENDOR,
   PERSONAL_DATA_EXPORT_MAX_ROWS,
@@ -31,6 +32,7 @@ import {
   PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS,
   PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
   personalDataExportHeadResponse,
+  personalDataExportOptionsResponse,
   PersonalDataExportDeadlineError,
   PersonalDataExportLimitError,
   type KeysetCursor,
@@ -425,11 +427,163 @@ describe("withPersonalDataExportSlot (A15-03)", () => {
     expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
   });
 
-  it("answers HEAD with 405 and Allow: GET (review MINOR-1)", async () => {
+  it("answers HEAD with 405 and the same Allow as OPTIONS (review MINOR-1, re-check NIT-D)", async () => {
     const response = personalDataExportHeadResponse();
     expect(response.status).toBe(405);
-    expect(response.headers.get("allow")).toBe("GET");
+    expect(PERSONAL_DATA_EXPORT_ALLOW).toBe("GET, OPTIONS");
+    expect(response.headers.get("allow")).toBe("GET, OPTIONS");
     expect(await response.text()).toBe("請在後台的清單頁按匯出按鈕下載。");
+
+    const options = personalDataExportOptionsResponse();
+    expect(options.status).toBe(204);
+    expect(options.headers.get("allow")).toBe(response.headers.get("allow"));
+    expect(options.body).toBeNull();
+  });
+
+  it("releases a handed-over slot at its TTL when nothing else does, so after() settles (re-check NIT-A)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const tasks: Promise<unknown>[] = [];
+    mocks.after.mockImplementationOnce((task: unknown) => {
+      tasks.push(task as Promise<unknown>);
+    });
+    // Handed over, then never read, cancelled or aborted: what is left when
+    // Next fails between the handler and reading the body.
+    await openStream();
+    expect(tasks).toHaveLength(1);
+    let settled = false;
+    void tasks[0]!.then(() => {
+      settled = true;
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(PERSONAL_DATA_EXPORT_SLOT_TTL_MS - 1);
+    expect(settled).toBe(false);
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await tasks[0];
+    expect(settled).toBe(true);
+    // Released by the timer (Date is real, so the lease had not expired yet).
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears the TTL timer once the stream released the slot (re-check NIT-A)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const response = await openStream();
+    expect(vi.getTimerCount()).toBe(1);
+    await response.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+    // The release settles on a later microtask than the stream end.
+    for (let flush = 0; flush < 5 && vi.getTimerCount() > 0; flush += 1) await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never lets the TTL timer keep the process running (re-check NIT-A)", async () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const response = await openStream();
+      const index = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === PERSONAL_DATA_EXPORT_SLOT_TTL_MS);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const timer = setTimeoutSpy.mock.results[index]!.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      await response.text();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("gives the slot back at once when a hand-over returns a response without a body (re-check NIT-B)", async () => {
+    mocks.after.mockClear();
+    const controller = new AbortController();
+    const response = await withPersonalDataExportSlot(exportRequest(controller.signal), VENDOR, async (slot) => {
+      slot.releaseWhenStreamSettles();
+      return new Response(null, { status: 204 });
+    });
+    expect(response.status).toBe(204);
+    // Not left to the abort, the TTL timer or after().
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+    expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("frees the slot at the abort while the batch read in flight still runs (re-check NIT-C)", async () => {
+    const controller = new AbortController();
+    let finishRead: () => void = () => undefined;
+    let readStarted = false;
+    const response = await withPersonalDataExportSlot(exportRequest(controller.signal), VENDOR, async (slot) => {
+      async function* batches() {
+        readStarted = true;
+        await new Promise<void>((resolve) => {
+          finishRead = resolve;
+        });
+        yield [["row"]];
+      }
+      return csvStreamResponse({ filename: "x.csv", header: ["v"], batches: batches(), onSettled: slot.releaseWhenStreamSettles() });
+    });
+    const reader = response.body!.getReader();
+    await reader.read();
+    const pending = reader.read();
+    await vi.waitFor(() => expect(readStarted).toBe(true));
+
+    // The client leaves half way: Next aborts the signal and cancels the body.
+    controller.abort();
+    const cancelled = reader.cancel();
+    await vi.waitFor(() => expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0));
+    // The read is still running, yet both slots are free: for that moment the
+    // vendor can have one more stream reading than the limit (accepted, documented).
+    expect((await openStream()).status).toBe(200);
+    expect((await openStream()).status).toBe(200);
+
+    finishRead();
+    await pending;
+    await cancelled;
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(2);
+  });
+
+  it("recognises the error the real Next after() throws outside a request scope (A16-02 review NIT-1)", async () => {
+    // The real `after` from this Next version, not the mock: if a Next upgrade
+    // changes its wording, this test fails instead of every test and script
+    // reporting `after_unavailable`.
+    const { after: realAfter } = await vi.importActual<typeof import("next/server")>("next/server");
+    let thrown: unknown = null;
+    try {
+      realAfter(Promise.resolve());
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("outside a request scope");
+
+    mocks.captureOperationalError.mockClear();
+    mocks.after.mockImplementationOnce(() => {
+      throw thrown;
+    });
+    const response = await openStream();
+    expect(mocks.after).toHaveBeenCalled();
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+    await response.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
+  });
+
+  it("reports a failing after() inside a request once, and stays silent outside a request scope (re-check NIT-F)", async () => {
+    mocks.captureOperationalError.mockClear();
+    // Outside a request scope (the default mock, Next's own message): silent.
+    await (await openStream()).text();
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+
+    const noWaitUntil = () => {
+      throw new Error("`after()` will not work correctly, because `waitUntil` is not available in the current environment.");
+    };
+    mocks.after.mockImplementationOnce(noWaitUntil).mockImplementationOnce(noWaitUntil);
+    const first = await openStream();
+    const second = await openStream();
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [, context] = mocks.captureOperationalError.mock.calls[0]!;
+    expect(context).toEqual({ source: "personal_data_export", operation: "slot_keep_alive", status: "after_unavailable" });
+    expect(JSON.stringify(mocks.captureOperationalError.mock.calls)).not.toContain(VENDOR);
+    // The slots are still released the usual way.
+    await first.text();
+    await second.text();
+    expect(inMemoryConcurrencyLeaseCountForTests(slotKey)).toBe(0);
   });
 
   it("answers 503 when the slot store is unavailable", async () => {

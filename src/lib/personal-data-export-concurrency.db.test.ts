@@ -80,10 +80,10 @@ vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Erro
 
 import { pipeToNodeResponse } from "next/dist/server/pipe-readable";
 import { signalFromNodeResponse } from "next/dist/server/web/spec-extension/adapters/next-request";
-import { HEAD as headInvoices } from "@/app/(app)/billing/electronic-invoices/export/route";
-import { HEAD as headCustomers } from "@/app/(app)/customers/export/route";
-import { GET as exportRegistrations, HEAD as headRegistrations } from "@/app/(app)/forms/[id]/submissions/export/route";
-import { GET as exportOrders, HEAD as headOrders } from "@/app/(app)/orders/export/route";
+import { HEAD as headInvoices, OPTIONS as optionsInvoices } from "@/app/(app)/billing/electronic-invoices/export/route";
+import { HEAD as headCustomers, OPTIONS as optionsCustomers } from "@/app/(app)/customers/export/route";
+import { GET as exportRegistrations, HEAD as headRegistrations, OPTIONS as optionsRegistrations } from "@/app/(app)/forms/[id]/submissions/export/route";
+import { GET as exportOrders, HEAD as headOrders, OPTIONS as optionsOrders } from "@/app/(app)/orders/export/route";
 import {
   PERSONAL_DATA_EXPORT_SLOT_TTL_MS,
   PERSONAL_DATA_EXPORT_STREAM_DEADLINE_MS,
@@ -188,11 +188,17 @@ describe("export streams per vendor (A15-03)", () => {
     expect(slotsOf(a)).toBe(0);
   });
 
-  it("answers HEAD with 405 on all four exports, without a slot or an audit row (review MINOR-1)", async () => {
+  it("answers HEAD with 405 and OPTIONS with 204 on all four exports, both with Allow: GET, OPTIONS, without a slot or an audit row (review MINOR-1, re-check NIT-D)", async () => {
     for (const head of [headOrders, headRegistrations, headCustomers, headInvoices]) {
       const response = head();
       expect(response.status).toBe(405);
-      expect(response.headers.get("allow")).toBe("GET");
+      expect(response.headers.get("allow")).toBe("GET, OPTIONS");
+    }
+    for (const options of [optionsOrders, optionsRegistrations, optionsCustomers, optionsInvoices]) {
+      const response = options();
+      expect(response.status).toBe(204);
+      expect(response.headers.get("allow")).toBe("GET, OPTIONS");
+      expect(response.body).toBeNull();
     }
     expect(slotsOf(a)).toBe(0);
     expect(await auditCount(a)).toBe(0);

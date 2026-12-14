@@ -161,12 +161,33 @@ export function exportNotFoundResponse(message: string) {
 }
 
 /**
+ * The methods an export route serves (A16-02, A15-03 re-check NIT-D): GET and
+ * the OPTIONS answer below. RFC 9110 asks a 405 to list them in `Allow`, and
+ * the OPTIONS answer says the same, so both name exactly these two.
+ */
+export const PERSONAL_DATA_EXPORT_ALLOW = "GET, OPTIONS";
+
+/**
  * A15-03 review MINOR-1: the exports answer GET only. Next would otherwise
  * serve HEAD with the GET handler: the whole export (slot, row count, audit
  * row) without anyone reading the body.
  */
 export function personalDataExportHeadResponse() {
-  return plainTextExportResponse(405, "請在後台的清單頁按匯出按鈕下載。", { Allow: "GET" });
+  return plainTextExportResponse(405, "請在後台的清單頁按匯出按鈕下載。", { Allow: PERSONAL_DATA_EXPORT_ALLOW });
+}
+
+/**
+ * A16-02 (A15-03 re-check NIT-D): Next's automatic OPTIONS answer counts every
+ * exported method, so with `HEAD` exported it would announce
+ * `GET, HEAD, OPTIONS` while HEAD answers 405. The routes export this one
+ * instead: 204 with the same `Allow` as the 405. It reads no session, takes no
+ * slot and writes no audit row.
+ */
+export function personalDataExportOptionsResponse() {
+  return new Response(null, {
+    status: 204,
+    headers: { Allow: PERSONAL_DATA_EXPORT_ALLOW, "Cache-Control": "private, no-store, max-age=0" },
+  });
 }
 
 /** More rows than one file may hold: refuse instead of silently truncating. */
@@ -186,16 +207,44 @@ export type PersonalDataExportSlot = {
   releaseWhenStreamSettles: () => () => void;
 };
 
+let keepAliveFailureReported = false;
+
+/**
+ * Next's own refusal when `after` runs without its request stores (tests,
+ * scripts). Next 16.5 has no public way to ask for the request store before
+ * calling `after` (`workAsyncStorage` is internal and keyed by the Next
+ * version), so `after` itself is the check: it throws exactly this message
+ * when `workAsyncStorage` or `workUnitAsyncStorage` holds no store.
+ */
+function isOutsideRequestScope(error: unknown) {
+  return error instanceof Error && error.message.includes("outside a request scope");
+}
+
 /**
  * Keeps a serverless invocation alive until `work` settles, through
  * `after(promise)` (Next `waitUntil`). Outside a request scope (tests,
  * scripts) `after` throws; the work then simply runs on.
+ *
+ * A16-02 (A15-03 re-check NIT-F): any other failure (inside a request but the
+ * platform gives no `waitUntil`, or a broken `onClose`) means the release after
+ * the response may be frozen before it reaches Upstash, until the slot's TTL.
+ * The export still goes on (the slot is released the same way, only without a
+ * longer function lifetime), and the first such failure of this instance is
+ * reported with fixed labels; the error message is never sent. If a Next
+ * upgrade changed the wording above, tests and scripts would report once
+ * instead of staying silent.
  */
 function keepAliveUntil(work: Promise<void>) {
   try {
     after(work);
-  } catch {
-    // No request scope: nothing to keep alive.
+  } catch (error) {
+    if (isOutsideRequestScope(error) || keepAliveFailureReported) return;
+    keepAliveFailureReported = true;
+    captureOperationalError(error, {
+      source: "personal_data_export",
+      operation: "slot_keep_alive",
+      status: "after_unavailable",
+    });
   }
 }
 
@@ -218,6 +267,23 @@ function keepAliveUntil(work: Promise<void>) {
  * The release after a hand-over is registered with `after()` (review MINOR-2),
  * so a serverless platform does not freeze the function before the release
  * call reaches Upstash.
+ *
+ * A16-02 (A15-03 re-check NIT-A, NIT-B):
+ * - after a hand-over, an unref'd timer releases the slot at
+ *   `PERSONAL_DATA_EXPORT_SLOT_TTL_MS` if nothing above has. Should Next fail
+ *   after the handler returned but before it reads the body (no read, no
+ *   cancel, a normally closed connection), the promise given to `after()`
+ *   still settles, so `waitUntil` and a self-hosted shutdown never wait
+ *   forever. The timer is cleared on release and never keeps a process up.
+ * - a hand-over whose response has no body cannot settle a stream, so the
+ *   slot is released before returning, as without a hand-over. (A response
+ *   with some other body, such as a 413 text, is still treated as handed over;
+ *   the routes only hand over inside `csvStreamResponse(...)`.)
+ *
+ * A download that breaks half way releases the slot at the abort, while the
+ * batch read in flight may still hold a pooled connection until that read and
+ * its retries end (a few seconds under heavy load), so for that moment a vendor
+ * can have one extra connection reading (re-check NIT-C, accepted).
  *
  * While Upstash is down the scope uses each instance's memory, as the
  * download rate limit does (FALLBACK_RATE_LIMIT_SCOPES): an outage should not
@@ -269,7 +335,7 @@ export async function withPersonalDataExportSlot(
     await release();
     throw error;
   }
-  if (!handedOver) {
+  if (!handedOver || !response.body) {
     await release();
     return response;
   }
@@ -281,7 +347,13 @@ export async function withPersonalDataExportSlot(
       void release();
     }, { once: true });
   }
-  // Settles once the stream or the abort above has released the slot.
+  // Backstop (re-check NIT-A): never later than the slot's own expiry.
+  const releaseAtTtl = setTimeout(() => {
+    void release();
+  }, PERSONAL_DATA_EXPORT_SLOT_TTL_MS);
+  releaseAtTtl.unref();
+  void released.then(() => clearTimeout(releaseAtTtl));
+  // Settles once the stream, the abort above or the backstop has released the slot.
   keepAliveUntil(released);
   return response;
 }
