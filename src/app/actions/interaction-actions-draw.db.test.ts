@@ -2,10 +2,15 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const runtime = vi.hoisted(() => ({ vendorId: "", userId: "" }));
+const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
 
 vi.mock("next/headers", () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined) }));
+vi.mock("@/lib/monitoring", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/monitoring")>()),
+  captureOperationalError: monitoring.captureOperationalError,
+}));
 vi.mock("@/lib/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/auth")>()),
   requireVendorManagerContext: async () => ({
@@ -38,12 +43,43 @@ import { drawLiveInteractionWinnerAction } from "./interaction-actions";
  * files one at a time (`fileParallelism: false`); keep it that way for this
  * file.
  *
+ * What these tests protect (A15-02 review NIT-2). They do not replay the CI
+ * flake of 2026-12-14 on the code before A15-02: their pause waits for draws
+ * queued on the draw lock, and that code took no lock, so the pause would
+ * time out ("only 0 of N draws queued") before any draw ran. The race they
+ * guard is the one the lock closes: before A15-02 an aborted draw retried
+ * after a 0-20 ms backoff, possibly while the draw it lost to had not yet
+ * committed, so the retry read the same stale winners and could be aborted
+ * again until its three attempts ran out. Here every waiter queues behind an
+ * uncommitted holder, which is that window held open; a draw that retried
+ * without waiting for the commit, or a lock taken after the earlier winners
+ * are read, breaks the exact counts and the "nobody won twice" checks.
+ * Measured on PostgreSQL 16 (A16-05, 30 trials of three rounds at once with
+ * no pause): without the lock 13 of 90 rounds answered busy; with it, none.
+ *
+ * Four or more rounds at once (A16-05): an attempt that waited while another
+ * draw of this Live committed is aborted (its snapshot predates it), so three
+ * attempts guarantee three rounds, not more. A draw that fails had all three
+ * attempts aborted by three different commits; so either every round
+ * succeeds or at least three do, and the rest answer the busy message with
+ * nothing written. The worst case is forced below: every lock holder waits
+ * until all other unfinished draws are queued, so each commit makes every
+ * other waiter stale.
+ *
  * Synthetic vendor, live and entries; the merchant session and CSRF check are
  * stubbed.
  */
 const vendors: string[] = [];
+const BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
+const ALL_WON_MESSAGE = "所有參與者皆已在先前場次中過獎，無其他符合資格之參與者。";
+/**
+ * Bound of every pause below: under the draw's 3 s lock_timeout, so the draws
+ * queued behind a pause are still waiting when it fails loudly.
+ */
+const PAUSE_DEADLINE_MS = 2_500;
 
 beforeEach(() => {
+  monitoring.captureOperationalError.mockClear();
   vi.stubEnv("CSRF_SECRET", "synthetic-lucky-draw-retry-secret-over-32-bytes");
 });
 
@@ -55,7 +91,7 @@ afterEach(async () => {
   await getDb().vendor.deleteMany({ where: { id: { in: ids } } });
 });
 
-async function liveWithRounds(count: number) {
+async function liveWithRounds(count: number, viewerCount = count) {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "Lucky draw retry fixture", slug: suffix, email: `${suffix}@example.test` } });
@@ -77,8 +113,8 @@ async function liveWithRounds(count: number) {
   });
   const rounds = [];
   for (let index = 0; index < count; index += 1) rounds.push(await round(`Round ${index + 1}`));
-  // The same viewers, one per round, entered every round.
-  const viewers = rounds.map((_, index) => `viewer-${index + 1}-${suffix}`);
+  // The same viewers (one per round unless given) entered every round.
+  const viewers = Array.from({ length: viewerCount }, (_, index) => `viewer-${index + 1}-${suffix}`);
   for (const run of rounds) {
     await db.liveInteractionResponse.createMany({
       data: viewers.map((participantHash) => ({ vendorId: vendor.id, liveId: live.id, runId: run.id, participantHash, eventType: "lucky_draw", value: "entry" })),
@@ -100,13 +136,35 @@ async function drawLockWaiters(db: ReturnType<typeof getDb>, vendorId: string, l
   return rows[0]?.waiting ?? 0;
 }
 
+async function pauseUntilQueued(
+  db: ReturnType<typeof getDb>,
+  scope: { vendorId: string; liveId: string },
+  expected: () => number,
+) {
+  const deadline = Date.now() + PAUSE_DEADLINE_MS;
+  let queued = 0;
+  while ((queued = await drawLockWaiters(db, scope.vendorId, scope.liveId)) < expected()) {
+    if (Date.now() > deadline) throw new Error(`only ${queued} of ${expected()} draws queued on the draw lock`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return queued;
+}
+
 /**
- * A client whose first read of the earlier winners (made by the draw holding
- * the lock) waits until `waiters` other draws are queued on the lock. Those
- * draws took their snapshot before the holder commits, so PostgreSQL must
- * abort each of them once. Counts the transactions it opens.
+ * A client that pauses the draw holding the lock at its read of the earlier
+ * winners (made only under the lock) until other draws are queued on the
+ * lock; those draws took their snapshot before the holder commits, so
+ * PostgreSQL must abort each of them once. Counts the transactions it opens.
+ *
+ * - `first`: only the first holder pauses, until `waiters` draws are queued.
+ * - `every`: every holder pauses until all other unfinished draws
+ *   (`othersUnfinished`) are queued: the worst case, where each commit makes
+ *   every other draw stale.
  */
-function lockContentionClient(scope: { vendorId: string; liveId: string }, waiters: number) {
+function lockContentionClient(
+  scope: { vendorId: string; liveId: string },
+  mode: { kind: "first"; waiters: number } | { kind: "every"; othersUnfinished: () => number },
+) {
   const db = getDb();
   let holderPaused = false;
   let waitersSeen = 0;
@@ -115,14 +173,11 @@ function lockContentionClient(scope: { vendorId: string; liveId: string }, waite
     query: {
       liveInteractionRun: {
         async findMany({ args, query }) {
-          if (!holderPaused) {
+          if (mode.kind === "every") {
+            await pauseUntilQueued(db, scope, mode.othersUnfinished);
+          } else if (!holderPaused) {
             holderPaused = true;
-            // Bounded below Prisma's 5 s interactive-transaction timeout; fails loudly instead of hanging.
-            const deadline = Date.now() + 4_000;
-            while ((waitersSeen = await drawLockWaiters(db, scope.vendorId, scope.liveId)) < waiters) {
-              if (Date.now() > deadline) throw new Error(`only ${waitersSeen} of ${waiters} draws queued on the draw lock`);
-              await new Promise((resolve) => setTimeout(resolve, 10));
-            }
+            waitersSeen = await pauseUntilQueued(db, scope, () => mode.waiters);
           }
           return query(args);
         },
@@ -149,6 +204,53 @@ function drawForm(runId: string) {
   return form;
 }
 
+function draw(runId: string) {
+  return drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm(runId));
+}
+
+async function fixtureFor(count: number, viewerCount = count) {
+  const fixture = await liveWithRounds(count, viewerCount);
+  runtime.vendorId = fixture.vendor.id;
+  runtime.userId = `synthetic-user-${randomUUID()}`;
+  return fixture;
+}
+
+/**
+ * The committed state after concurrent draws: every round reported as drawn
+ * has exactly one winner from its own entries, with a claim code; every other
+ * round is untouched (no winner, no claim code on any of its entries); nobody
+ * won twice; claim codes and audit entries match the drawn rounds exactly, so
+ * an aborted or busy attempt left nothing behind.
+ */
+async function expectCommittedDraws(
+  scope: { vendorId: string; liveId: string },
+  rounds: Array<{ id: string }>,
+  drawnRunIds: Set<string>,
+) {
+  const db = getDb();
+  const runs = await db.liveInteractionRun.findMany({ where: { vendorId: scope.vendorId, liveId: scope.liveId }, select: { id: true, winnerResponseId: true } });
+  expect(runs).toHaveLength(rounds.length);
+  for (const run of runs) {
+    expect(run.winnerResponseId !== null, `round ${run.id} drawn`).toBe(drawnRunIds.has(run.id));
+  }
+  const winnerIds = runs.flatMap((run) => run.winnerResponseId ? [run.winnerResponseId] : []);
+  const winners = await db.liveInteractionResponse.findMany({
+    where: { vendorId: scope.vendorId, id: { in: winnerIds } },
+    select: { id: true, runId: true, participantHash: true, claimTokenHash: true },
+  });
+  expect(winners).toHaveLength(drawnRunIds.size);
+  for (const run of runs) {
+    if (!run.winnerResponseId) continue;
+    // The winner is one of this round's own entries.
+    expect(winners.find((winner) => winner.id === run.winnerResponseId)?.runId).toBe(run.id);
+  }
+  expect(new Set(winners.map((winner) => winner.participantHash)).size).toBe(drawnRunIds.size);
+  expect(winners.every((winner) => winner.claimTokenHash !== null)).toBe(true);
+  expect(await db.liveInteractionResponse.count({ where: { vendorId: scope.vendorId, claimTokenHash: { not: null } } })).toBe(drawnRunIds.size);
+  expect(await db.liveInteractionResponse.count({ where: { vendorId: scope.vendorId, winnerClaimCodeEncryptedEnvelope: { not: null } } })).toBe(drawnRunIds.size);
+  expect(await db.auditLog.count({ where: { vendorId: scope.vendorId, action: "live_interaction_winner_drawn" } })).toBe(drawnRunIds.size);
+}
+
 /**
  * Draws every round at once while the first draw to take the lock waits for
  * the others to queue on it, then checks the committed result: every round
@@ -156,34 +258,35 @@ function drawForm(runId: string) {
  * and only the committed attempts left a claim code and an audit entry.
  */
 async function drawAllRoundsAtOnce(count: number) {
-  const { vendor, live, rounds } = await liveWithRounds(count);
-  runtime.vendorId = vendor.id;
-  runtime.userId = `synthetic-user-${randomUUID()}`;
-  const { client, counters, waitersSeen } = lockContentionClient({ vendorId: vendor.id, liveId: live.id }, count - 1);
+  const { vendor, live, rounds } = await fixtureFor(count);
+  const { client, counters, waitersSeen } = lockContentionClient({ vendorId: vendor.id, liveId: live.id }, { kind: "first", waiters: count - 1 });
   vi.spyOn(dbModule, "getDb").mockReturnValue(client as unknown as ReturnType<typeof getDb>);
 
-  const results = await Promise.all(rounds.map((run) => drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm(run.id))));
+  const results = await Promise.all(rounds.map((run) => draw(run.id)));
 
   expect(waitersSeen()).toBe(count - 1);
   expect(results).toEqual(rounds.map((run) => expect.objectContaining({ status: "success", runId: run.id })));
 
   vi.restoreAllMocks();
-  const drawn = await getDb().liveInteractionRun.findMany({ where: { vendorId: vendor.id, liveId: live.id }, select: { id: true, winnerResponseId: true } });
-  expect(drawn).toHaveLength(count);
-  expect(drawn.every((run) => run.winnerResponseId !== null)).toBe(true);
-  const winners = await getDb().liveInteractionResponse.findMany({
-    where: { vendorId: vendor.id, id: { in: drawn.map((run) => run.winnerResponseId!) } },
-    select: { runId: true, participantHash: true, claimTokenHash: true },
-  });
-  expect(winners).toHaveLength(count);
-  // Each round's winner is one of its own entries, and nobody won twice.
-  expect(new Set(winners.map((winner) => winner.runId))).toEqual(new Set(rounds.map((run) => run.id)));
-  expect(new Set(winners.map((winner) => winner.participantHash)).size).toBe(count);
-  expect(winners.every((winner) => winner.claimTokenHash !== null)).toBe(true);
-  // Only the committed attempts left a claim code and an audit entry.
-  expect(await getDb().liveInteractionResponse.count({ where: { vendorId: vendor.id, claimTokenHash: { not: null } } })).toBe(count);
-  expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "live_interaction_winner_drawn" } })).toBe(count);
+  await expectCommittedDraws({ vendorId: vendor.id, liveId: live.id }, rounds, new Set(rounds.map((run) => run.id)));
   return counters.transactions;
+}
+
+/** Splits results into the drawn rounds and the busy ones; anything else fails. */
+function partitionResults(rounds: Array<{ id: string }>, results: Awaited<ReturnType<typeof draw>>[]) {
+  const drawn = new Set<string>();
+  const busy: string[] = [];
+  results.forEach((result, index) => {
+    const runId = rounds[index]!.id;
+    if (result.status === "success") {
+      expect(result).toEqual(expect.objectContaining({ runId }));
+      drawn.add(runId);
+    } else {
+      expect(result).toEqual({ status: "error", message: BUSY_MESSAGE });
+      busy.push(runId);
+    }
+  });
+  return { drawn, busy };
 }
 
 describe("drawing rounds of one live at the same moment (A10-03 review NIT-4, A15-02, PostgreSQL)", () => {
@@ -201,3 +304,115 @@ describe("drawing rounds of one live at the same moment (A10-03 review NIT-4, A1
     expect(transactions).toBeLessThanOrEqual(6);
   });
 });
+
+describe("four or more rounds of one live drawn at once (A16-05, PostgreSQL)", () => {
+  /**
+   * Worst case, forced: every holder waits until all other unfinished draws
+   * are queued. Each of the three generations of attempts commits one draw
+   * and aborts every other one, so exactly three rounds succeed, the rest
+   * answer the busy message after their third attempt, and the attempts are
+   * count + (count - 1) + (count - 2).
+   */
+  async function drawWorstCase(count: number, viewerCount = count) {
+    const { vendor, live, rounds } = await fixtureFor(count, viewerCount);
+    const scope = { vendorId: vendor.id, liveId: live.id };
+    let unfinished = count;
+    const { client, counters } = lockContentionClient(scope, { kind: "every", othersUnfinished: () => unfinished - 1 });
+    vi.spyOn(dbModule, "getDb").mockReturnValue(client as unknown as ReturnType<typeof getDb>);
+
+    const results = await Promise.all(rounds.map((run) => draw(run.id).finally(() => { unfinished -= 1; })));
+
+    vi.restoreAllMocks();
+    const { drawn, busy } = partitionResults(rounds, results);
+    expect(drawn.size).toBe(3);
+    expect(busy).toHaveLength(count - 3);
+    expect(counters.transactions).toBe(count + (count - 1) + (count - 2));
+    // Each busy round was reported once, as a conflict (not an unexpected error).
+    expect(monitoring.captureOperationalError.mock.calls.map((call) => call[1])).toEqual(
+      busy.map(() => ({ source: "live_lucky_draw", operation: "draw", status: "conflict" })),
+    );
+    await expectCommittedDraws(scope, rounds, drawn);
+    return { scope, rounds, drawn, busy };
+  }
+
+  it("draws three of four rounds and answers the busy message for the fourth, with nothing half-written", async () => {
+    await drawWorstCase(4);
+  });
+
+  it("draws three of six rounds, answers busy for three, and pressing again never draws more winners than viewers", async () => {
+    // Four viewers for six rounds: at most four rounds can ever have a winner.
+    const { scope, rounds, drawn, busy } = await drawWorstCase(6, 4);
+
+    // The merchant presses the busy rounds again, one at a time.
+    const again = [];
+    for (const runId of busy) again.push(await draw(runId));
+    expect(again.filter((result) => result.status === "success")).toHaveLength(1);
+    expect(again.filter((result) => result.status === "error" && result.message === ALL_WON_MESSAGE)).toHaveLength(2);
+    again.forEach((result, index) => { if (result.status === "success") drawn.add(busy[index]!); });
+    expect(drawn.size).toBe(4);
+    await expectCommittedDraws(scope, rounds, drawn);
+  });
+
+  it("with real timing, six rounds at once: each round is drawn or busy, and at least three are drawn", async () => {
+    const { vendor, live, rounds } = await fixtureFor(6);
+    const scope = { vendorId: vendor.id, liveId: live.id };
+    // Only the first holder pauses, so the retries race as in production.
+    const { client, counters, waitersSeen } = lockContentionClient(scope, { kind: "first", waiters: 5 });
+    vi.spyOn(dbModule, "getDb").mockReturnValue(client as unknown as ReturnType<typeof getDb>);
+
+    const results = await Promise.all(rounds.map((run) => draw(run.id)));
+
+    vi.restoreAllMocks();
+    expect(waitersSeen()).toBe(5);
+    const { drawn } = partitionResults(rounds, results);
+    expect(drawn.size).toBeGreaterThanOrEqual(3);
+    // Never more than three attempts per round.
+    expect(counters.transactions).toBeLessThanOrEqual(6 * 3);
+    await expectCommittedDraws(scope, rounds, drawn);
+  });
+});
+
+describe("a draw queued behind a long holder (A16-05, PostgreSQL)", () => {
+  it("gives up its lock wait after lock_timeout with the busy message, while the holder still holds the lock", async () => {
+    const { vendor, live, rounds } = await fixtureFor(1);
+    const scope = { vendorId: vendor.id, liveId: live.id };
+    const db = getDb();
+    const key = `live-lucky-draw:${vendor.id}:${live.id}`;
+    // Another session holds the draw lock (as a slow draw would) until the
+    // queued draw has answered; bounded so a hang fails instead of blocking.
+    let lockHeld!: () => void;
+    const held = new Promise<void>((resolve) => { lockHeld = resolve; });
+    let drawSettled = false;
+    let waitersWhileHeld = -1;
+    const holder = db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      lockHeld();
+      const deadline = Date.now() + 15_000;
+      while (!drawSettled) {
+        if (Date.now() > deadline) throw new Error("the queued draw did not give up its lock wait");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      waitersWhileHeld = await drawLockWaiters(db, vendor.id, live.id);
+    }, { timeout: 20_000 });
+    await held;
+    const answer = draw(rounds[0]!.id).finally(() => { drawSettled = true; });
+    await holder;
+
+    // The draw answered while the other session still held the lock, and no
+    // longer waits for it.
+    expect(waitersWhileHeld).toBe(0);
+    expect(await answer).toEqual({ status: "error", message: BUSY_MESSAGE });
+    // Ended by PostgreSQL's lock_timeout, not by Prisma's transaction timeout (P2028).
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+      expect.objectContaining({ meta: expect.objectContaining({ code: "55P03" }) }),
+      { source: "live_lucky_draw", operation: "draw", status: "lock_timeout" },
+    );
+    await expectCommittedDraws(scope, rounds, new Set());
+
+    // Once the lock is free, pressing again draws the round.
+    expect(await draw(rounds[0]!.id)).toEqual(expect.objectContaining({ status: "success", runId: rounds[0]!.id }));
+    await expectCommittedDraws(scope, rounds, new Set([rounds[0]!.id]));
+  });
+});
+
