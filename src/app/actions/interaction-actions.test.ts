@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   updateQuestions: vi.fn(),
   updateQuestion: vi.fn(),
   captureOperationalError: vi.fn(),
+  drawLock: vi.fn(),
 }));
 
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertSecurity }));
@@ -72,6 +73,7 @@ beforeEach(() => {
     liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValue([]), updateMany: mocks.updateRun },
     liveInteractionResponse: { findFirst: mocks.findResponses, findMany: mocks.findResponses, updateMany: mocks.updateResponse },
     paymentTransaction: { findMany: mocks.findPayments },
+    $executeRaw: mocks.drawLock,
     liveQuestion: { findFirst: mocks.findQuestion, updateMany: mocks.updateQuestions, update: mocks.updateQuestion },
   }));
   mocks.findQuestion.mockResolvedValue({ id: "q-1", liveId: "live-1", status: "pending" });
@@ -130,6 +132,12 @@ describe("Live Studio advanced interaction actions", () => {
     form.set("runId", "run-1");
     const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form);
     expect(result).toMatchObject({ status: "success", runId: "run-1" });
+    // A15-02: draws of one vendor's Live take turns on a transaction-scoped lock, taken before the earlier winners are read.
+    expect(mocks.drawLock).toHaveBeenCalledOnce();
+    const [lockSql, ...lockValues] = mocks.drawLock.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    expect(lockSql.join("?")).toBe("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))");
+    expect(lockValues).toEqual(["live-lucky-draw:vendor-1:live-1"]);
+    expect(mocks.drawLock.mock.invocationCallOrder[0]).toBeLessThan(mocks.updateRun.mock.invocationCallOrder[0]!);
     expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: "run-1", vendorId: "vendor-1", winnerResponseId: null },
       data: expect.objectContaining({ winnerResponseId: "response-1", status: "closed" }),
@@ -160,6 +168,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValue([]), updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: mocks.findResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     });
 
     it("re-runs the whole draw after a serialization failure and reports only the committed attempt", async () => {
@@ -265,6 +274,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-1");
@@ -296,6 +306,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-2");
@@ -343,6 +354,7 @@ describe("Live Studio advanced interaction actions", () => {
         updateMany: mocks.updateResponse,
       },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-4");
@@ -374,6 +386,7 @@ describe("Live Studio advanced interaction actions", () => {
         updateMany: mocks.updateResponse,
       },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-3");

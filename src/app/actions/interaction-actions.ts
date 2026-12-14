@@ -234,10 +234,20 @@ export async function moderateLiveQuestionAction(
  * both read the earlier winners. The aborted transaction wrote nothing, and
  * every attempt re-reads the run (`winnerResponseId: null`) and the earlier
  * winners, so a retry can neither draw a run twice nor pick a winner the other
- * round has just drawn (SSI still decides).
+ * round has just drawn (SSI still decides). Draws of one Live take turns on
+ * luckyDrawLockKey, so a retry never starts before the draw it lost to has
+ * committed.
  */
 const LUCKY_DRAW_ATTEMPTS = 3;
 const LUCKY_DRAW_BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
+
+/**
+ * Transaction-scoped advisory lock key of the draws of one vendor's Live
+ * (A15-02). interaction-actions-draw.db.test.ts looks the waiters up by it.
+ */
+function luckyDrawLockKey(vendorId: string, liveId: string) {
+  return `live-lucky-draw:${vendorId}:${liveId}`;
+}
 
 type LuckyDrawOutcome =
   | { status: "missing" }
@@ -262,6 +272,18 @@ async function drawLuckyDrawWinnerInTransaction(
     include: { responses: { orderBy: { createdAt: "asc" }, select: { id: true, participantHash: true, formSubmissionId: true } } },
   });
   if (!run) return { status: "missing" as const };
+  // A15-02: draws of the same Live take turns. Without this, a draw aborted
+  // by SSI (P2034) could retry before the other draw committed, read the same
+  // stale winners and be aborted again until it ran out of attempts (seen in
+  // CI: the retry backoff is shorter than the other draw's commit). Waiting
+  // here does not refresh this attempt's snapshot (Serializable fixes it at
+  // the first statement), so an attempt that waited for a draw that then
+  // committed is still aborted by SSI; but its retry starts only after that
+  // commit and sees the new winner. Each retry is caused by a different draw
+  // of this Live committing, so three attempts cover three rounds of one Live
+  // drawn at once. The key is bound to the vendor and to the Live of the run
+  // read above for this vendor.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${luckyDrawLockKey(vendorId, run.liveId)}, 0))`;
   const runConfig = typeof run.configuration === "object" && run.configuration !== null && !Array.isArray(run.configuration)
     ? run.configuration as Record<string, unknown>
     : {};

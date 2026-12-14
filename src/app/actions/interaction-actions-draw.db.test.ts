@@ -19,10 +19,17 @@ import { getDb } from "@/lib/db";
 import { drawLiveInteractionWinnerAction } from "./interaction-actions";
 
 /**
- * A10-03 review NIT-4: two rounds of the same live drawn at the same moment.
- * Both draws read the live's earlier winners inside a Serializable
- * transaction, so PostgreSQL aborts one of them (P2034). The action re-runs
- * the aborted draw, which then sees the other round's winner and excludes it.
+ * A10-03 review NIT-4: rounds of the same live drawn at the same moment.
+ * Each draw reads the live's earlier winners inside a Serializable
+ * transaction. A15-02: draws of one Live take turns on an advisory lock, so a
+ * draw that waited still holds the snapshot it took before waiting; PostgreSQL
+ * aborts it (P2034) once it writes, and the action re-runs it after the other
+ * draw has committed, so the retry sees that winner and excludes it.
+ *
+ * The holder of the lock pauses before reading the earlier winners until
+ * pg_locks shows the other draws waiting for it, so every run takes the
+ * contended path (before A15-02 the retry could start before the other draw
+ * committed and lose again; CI 2026-12-14).
  *
  * Synthetic vendor, live and entries; the merchant session and CSRF check are
  * stubbed.
@@ -41,7 +48,7 @@ afterEach(async () => {
   await getDb().vendor.deleteMany({ where: { id: { in: ids } } });
 });
 
-async function liveWithTwoRounds() {
+async function liveWithRounds(count: number) {
   const db = getDb();
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "Lucky draw retry fixture", slug: suffix, email: `${suffix}@example.test` } });
@@ -61,9 +68,10 @@ async function liveWithTwoRounds() {
       configuration: { kind: "lucky_draw", durationSec: 60, eligibility: "all_viewers", slogan: "entry", excludePreviousWinners: true },
     },
   });
-  const rounds = [await round("Round A"), await round("Round B")];
-  // The same two viewers entered both rounds.
-  const viewers = [`viewer-a-${suffix}`, `viewer-b-${suffix}`];
+  const rounds = [];
+  for (let index = 0; index < count; index += 1) rounds.push(await round(`Round ${index + 1}`));
+  // The same viewers, one per round, entered every round.
+  const viewers = rounds.map((_, index) => `viewer-${index + 1}-${suffix}`);
   for (const run of rounds) {
     await db.liveInteractionResponse.createMany({
       data: viewers.map((participantHash) => ({ vendorId: vendor.id, liveId: live.id, runId: run.id, participantHash, eventType: "lucky_draw", value: "entry" })),
@@ -72,29 +80,44 @@ async function liveWithTwoRounds() {
   return { vendor, live, rounds };
 }
 
+/** Sessions waiting for the draw lock of this vendor's Live (key as in interaction-actions.ts). */
+async function drawLockWaiters(db: ReturnType<typeof getDb>, vendorId: string, liveId: string) {
+  const key = `live-lucky-draw:${vendorId}:${liveId}`;
+  // A bigint advisory key is stored as classid (high 32 bits), objid (low 32 bits), objsubid 1.
+  const rows = await db.$queryRaw<Array<{ waiting: number }>>`
+    SELECT count(*)::int AS "waiting" FROM pg_locks
+    WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND classid::bigint = ((hashtextextended(${key}, 0) >> 32) & 4294967295)
+      AND objid::bigint = (hashtextextended(${key}, 0) & 4294967295)`;
+  return rows[0]?.waiting ?? 0;
+}
+
 /**
- * A client whose first two reads of the earlier winners wait for each other,
- * so both transactions have read before either writes: PostgreSQL must abort
- * one of them. Counts the transactions it opens.
+ * A client whose first read of the earlier winners (made by the draw holding
+ * the lock) waits until `waiters` other draws are queued on the lock. Those
+ * draws took their snapshot before the holder commits, so PostgreSQL must
+ * abort each of them once. Counts the transactions it opens.
  */
-function barrierClient() {
+function lockContentionClient(scope: { vendorId: string; liveId: string }, waiters: number) {
   const db = getDb();
-  let arrivals = 0;
-  let release!: () => void;
-  const bothArrived = new Promise<void>((resolve) => { release = resolve; });
+  let holderPaused = false;
+  let waitersSeen = 0;
   const counters = { transactions: 0 };
   const extended = db.$extends({
     query: {
       liveInteractionRun: {
         async findMany({ args, query }) {
-          const result = await query(args);
-          if (arrivals < 2) {
-            arrivals += 1;
-            if (arrivals === 2) release();
-            // Never hang the suite if the other draw does not get here.
-            await Promise.race([bothArrived, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+          if (!holderPaused) {
+            holderPaused = true;
+            // Bounded below Prisma's 5 s interactive-transaction timeout; fails loudly instead of hanging.
+            const deadline = Date.now() + 4_000;
+            while ((waitersSeen = await drawLockWaiters(db, scope.vendorId, scope.liveId)) < waiters) {
+              if (Date.now() > deadline) throw new Error(`only ${waitersSeen} of ${waiters} draws queued on the draw lock`);
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
           }
-          return result;
+          return query(args);
         },
       },
     },
@@ -110,7 +133,7 @@ function barrierClient() {
       return Reflect.get(target, property, receiver);
     },
   });
-  return { client, counters, arrivals: () => arrivals };
+  return { client, counters, waitersSeen: () => waitersSeen };
 }
 
 function drawForm(runId: string) {
@@ -119,35 +142,55 @@ function drawForm(runId: string) {
   return form;
 }
 
-describe("drawing two rounds of one live at the same moment (A10-03 review NIT-4, PostgreSQL)", () => {
+/**
+ * Draws every round at once while the first draw to take the lock waits for
+ * the others to queue on it, then checks the committed result: every round
+ * succeeded, each winner is one of its own round's entries, nobody won twice,
+ * and only the committed attempts left a claim code and an audit entry.
+ */
+async function drawAllRoundsAtOnce(count: number) {
+  const { vendor, live, rounds } = await liveWithRounds(count);
+  runtime.vendorId = vendor.id;
+  runtime.userId = `synthetic-user-${randomUUID()}`;
+  const { client, counters, waitersSeen } = lockContentionClient({ vendorId: vendor.id, liveId: live.id }, count - 1);
+  vi.spyOn(dbModule, "getDb").mockReturnValue(client as unknown as ReturnType<typeof getDb>);
+
+  const results = await Promise.all(rounds.map((run) => drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm(run.id))));
+
+  expect(waitersSeen()).toBe(count - 1);
+  expect(results).toEqual(rounds.map((run) => expect.objectContaining({ status: "success", runId: run.id })));
+
+  vi.restoreAllMocks();
+  const drawn = await getDb().liveInteractionRun.findMany({ where: { vendorId: vendor.id, liveId: live.id }, select: { id: true, winnerResponseId: true } });
+  expect(drawn).toHaveLength(count);
+  expect(drawn.every((run) => run.winnerResponseId !== null)).toBe(true);
+  const winners = await getDb().liveInteractionResponse.findMany({
+    where: { vendorId: vendor.id, id: { in: drawn.map((run) => run.winnerResponseId!) } },
+    select: { runId: true, participantHash: true, claimTokenHash: true },
+  });
+  expect(winners).toHaveLength(count);
+  // Each round's winner is one of its own entries, and nobody won twice.
+  expect(new Set(winners.map((winner) => winner.runId))).toEqual(new Set(rounds.map((run) => run.id)));
+  expect(new Set(winners.map((winner) => winner.participantHash)).size).toBe(count);
+  expect(winners.every((winner) => winner.claimTokenHash !== null)).toBe(true);
+  // Only the committed attempts left a claim code and an audit entry.
+  expect(await getDb().liveInteractionResponse.count({ where: { vendorId: vendor.id, claimTokenHash: { not: null } } })).toBe(count);
+  expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "live_interaction_winner_drawn" } })).toBe(count);
+  return counters.transactions;
+}
+
+describe("drawing rounds of one live at the same moment (A10-03 review NIT-4, A15-02, PostgreSQL)", () => {
   it("retries the round PostgreSQL aborted, so both rounds succeed with different winners", async () => {
-    const { vendor, live, rounds } = await liveWithTwoRounds();
-    runtime.vendorId = vendor.id;
-    runtime.userId = `synthetic-user-${randomUUID()}`;
-    const { client, counters, arrivals } = barrierClient();
-    vi.spyOn(dbModule, "getDb").mockReturnValue(client as unknown as ReturnType<typeof getDb>);
+    const transactions = await drawAllRoundsAtOnce(2);
+    // The holder commits at once; the waiter's first attempt read stale winners
+    // and was aborted, and its one retry started after the holder committed.
+    expect(transactions).toBe(3);
+  });
 
-    const results = await Promise.all(rounds.map((run) => drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm(run.id))));
-
-    expect(arrivals()).toBe(2);
-    expect(results).toEqual(rounds.map((run) => expect.objectContaining({ status: "success", runId: run.id })));
-    // Two first attempts, at least one of them aborted and run again.
-    expect(counters.transactions).toBeGreaterThanOrEqual(3);
-
-    vi.restoreAllMocks();
-    const drawn = await getDb().liveInteractionRun.findMany({ where: { vendorId: vendor.id, liveId: live.id }, select: { id: true, winnerResponseId: true } });
-    expect(drawn.every((run) => run.winnerResponseId !== null)).toBe(true);
-    const winners = await getDb().liveInteractionResponse.findMany({
-      where: { vendorId: vendor.id, id: { in: drawn.map((run) => run.winnerResponseId!) } },
-      select: { runId: true, participantHash: true, claimTokenHash: true },
-    });
-    expect(winners).toHaveLength(2);
-    // Each round's winner is one of its own entries, and nobody won twice.
-    expect(new Set(winners.map((winner) => winner.runId))).toEqual(new Set(rounds.map((run) => run.id)));
-    expect(new Set(winners.map((winner) => winner.participantHash)).size).toBe(2);
-    expect(winners.every((winner) => winner.claimTokenHash !== null)).toBe(true);
-    // Only the committed attempts left a claim code and an audit entry.
-    expect(await getDb().liveInteractionResponse.count({ where: { vendorId: vendor.id, claimTokenHash: { not: null } } })).toBe(2);
-    expect(await getDb().auditLog.count({ where: { vendorId: vendor.id, action: "live_interaction_winner_drawn" } })).toBe(2);
+  it("lets three rounds drawn at once all succeed within the three attempts", async () => {
+    const transactions = await drawAllRoundsAtOnce(3);
+    // Both waiters were aborted at least once; nobody needed a fourth attempt.
+    expect(transactions).toBeGreaterThanOrEqual(5);
+    expect(transactions).toBeLessThanOrEqual(6);
   });
 });
