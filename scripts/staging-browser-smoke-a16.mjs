@@ -12,8 +12,9 @@ export { CHECKS_MERCHANT_A16 };
  *    fills the 網址代稱 field by itself, and neither page scrolls sideways. The project form is
  *    typed into but never submitted.
  * 2. Personal-data export slots (A15-03, #867): one vendor may run 2 export streams at once; the
- *    third is answered 429; an aborted request gives its slot back at once. Uses the electronic
- *    invoice CSV export (finance role, smallest data, read-only apart from its audit row).
+ *    third is answered 429; an aborted request gives its slot back at once. Uses the export with the
+ *    most staging data (EXPORT_CANDIDATES). When the data is too small to keep a stream open, or the
+ *    per-minute download limit answers, the result is "not verified" (shown, but not a failure).
  *
  * Results are fixed vocabulary: booleans, small integers and codes. Page text, URLs and response
  * bodies never leave this module.
@@ -26,7 +27,18 @@ export const PROJECT_SLUG_SELECTOR = 'input[name="slug"]';
 export const PROJECT_NAME_SAMPLE = "Smoke Check Project";
 export const PROJECT_SLUG_PATTERN = /^smoke-check-project-[a-z0-9]{5}$/u;
 
-export const EXPORT_PATH = "/billing/electronic-invoices/export";
+/**
+ * Candidates, largest data first. The load test leaves many registrations (customers export) and
+ * checkouts (orders export) on the staging vendor, so those can keep a stream open; the electronic
+ * invoice export is the small fallback. None takes a parameter. Only an "OTHER" answer (403/404:
+ * not allowed or missing for this account) moves on to the next candidate.
+ */
+export const EXPORT_CANDIDATES = [
+  { id: "customers", path: "/customers/export" },
+  { id: "orders", path: "/orders/export" },
+  { id: "electronic_invoices", path: "/billing/electronic-invoices/export" },
+];
+export const EXPORT_PATH = EXPORT_CANDIDATES[0].path;
 /** WO-D1 / A15-03: the shared limit is 5 downloads a minute per account, counted before the slot check. */
 export const EXPORT_REQUEST_BUDGET = 5;
 export const EXPORT_RELEASE_FIRST_WAIT_MS = 1_500;
@@ -178,9 +190,10 @@ export function closeExportInPage({ id, how }) {
  * retry of D is spent from the same budget. Every open stream is closed on the way out.
  * `wait` is injectable for tests.
  */
-export async function runPersonalDataExportSlotCheck(page, { wait = sleep, path = EXPORT_PATH } = {}) {
-  const result = { path: "electronic_invoices_export", outcome: "REQUEST_FAILED", requests: 0, statuses: [], aborted: false };
+export async function runPersonalDataExportSlotCheck(page, { wait = sleep, candidates = EXPORT_CANDIDATES } = {}) {
+  const result = { path: "NONE", outcome: "REQUEST_FAILED", requests: 0, statuses: [], aborted: false };
   const opened = [];
+  let path = candidates[0].path;
   const open = async (id) => {
     if (result.requests >= EXPORT_REQUEST_BUDGET) return { status: 0, kind: "BUDGET_EXHAUSTED", retryAfterSeconds: null };
     result.requests += 1;
@@ -195,11 +208,20 @@ export async function runPersonalDataExportSlotCheck(page, { wait = sleep, path 
     await page.evaluate(closeExportInPage, { id, how });
   };
   try {
-    let a = await open("A");
-    if (a.kind === "SLOT_BUSY") {
-      // An export of the same vendor (another run, a person) was still going: wait once for its slot.
-      await wait(EXPORT_LEFTOVER_WAIT_MS);
+    let a = { kind: "OTHER" };
+    let waitedForLeftover = false;
+    for (const candidate of candidates) {
+      path = candidate.path;
+      result.path = candidate.id;
       a = await open("A");
+      if (a.kind === "SLOT_BUSY" && !waitedForLeftover) {
+        // An export of the same vendor (another run, a person) was still going: wait once for its slot.
+        waitedForLeftover = true;
+        await wait(EXPORT_LEFTOVER_WAIT_MS);
+        a = await open("A");
+      }
+      // Only a refusal that says "not for this account" (403/404/...) moves on to the next, smaller export.
+      if (a.kind !== "OTHER") break;
     }
     if (a.kind === "RATE_LIMITED") { result.outcome = "RATE_LIMITED"; return result; }
     if (a.kind !== "STREAM") { result.outcome = a.kind === "NETWORK_ERROR" ? "REQUEST_FAILED" : "SETUP_FAILED"; return result; }
@@ -240,12 +262,32 @@ export async function runPersonalDataExportSlotCheck(page, { wait = sleep, path 
 export const EXPORT_SLOT_OUTCOME_MESSAGES = {
   PASS: "匯出同時上限與中斷釋放名額都正常",
   ABORT_NOT_RELEASED: "中斷沒有釋放名額（Vercel 可能沒傳遞 abort）：第 3 個請求被擋後，中斷第 1 個並等待，新的請求仍回 429",
-  SLOTS_NOT_HELD: "無法驗證：前兩個匯出在第 3 個請求前就已結束，測試商家的匯出資料太少，撐不住兩個同時進行的名額",
-  SETUP_FAILED: "無法驗證：前兩個匯出沒有都回 200",
-  RATE_LIMITED: "無法驗證：撞到每分鐘下載次數上限，不是同時上限",
-  REQUEST_FAILED: "無法驗證：瀏覽器請求失敗",
+  SLOTS_NOT_HELD: "未能驗證：匯出資料太少，無法驗證同時上限（前兩個匯出在第 3 個請求前就已結束，撐不住兩個同時進行的名額）",
+  SETUP_FAILED: "失敗：前兩個匯出沒有都回 200，或第 3 個請求回了 429 以外的錯誤",
+  RATE_LIMITED: "未能驗證：撞到每分鐘下載次數上限（每帳號每分鐘 5 次），不是同時上限；稍後重跑即可",
+  REQUEST_FAILED: "失敗：瀏覽器請求失敗",
 };
+
+/** Outcomes that say nothing about the feature (not a failure, not a pass); shown plainly in receipt and summary. */
+export const EXPORT_SLOT_UNVERIFIED_OUTCOMES = new Set(["SLOTS_NOT_HELD", "RATE_LIMITED"]);
 
 export function exportSlotCheckPasses(result) {
   return result?.outcome === "PASS";
+}
+
+/** Only PASS and the two "could not verify" outcomes keep merchant_a16 green; every other outcome fails it. */
+export function exportSlotCheckAcceptable(result) {
+  return exportSlotCheckPasses(result) || EXPORT_SLOT_UNVERIFIED_OUTCOMES.has(result?.outcome);
+}
+
+/** Markdown for the workflow summary; fixed text only. */
+export function merchantA16SummaryMarkdown(merchantA16) {
+  const lines = ["## merchant_a16", ""];
+  const mobile = merchantA16?.mobile;
+  lines.push(`- 手機 375px：${mobile?.pass === true ? "通過" : "失敗"}`);
+  const slot = merchantA16?.exportSlot;
+  const label = slot?.outcome === "PASS" ? "通過" : EXPORT_SLOT_UNVERIFIED_OUTCOMES.has(slot?.outcome) ? "未能驗證" : "失敗";
+  lines.push(`- 匯出同時上限：${label}（${slot?.outcome ?? "NOT_RUN"}，使用 ${slot?.path ?? "NONE"}，共 ${slot?.requests ?? 0} 個請求）`);
+  if (slot?.message) lines.push(`  - ${slot.message}`);
+  return `${lines.join("\n")}\n`;
 }

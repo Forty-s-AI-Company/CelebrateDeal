@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { appendFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { verifyMvpPayUniLineage } from "./mvp-payuni-sandbox-e2e.mjs";
 import { STAGING_ALIAS_HOST, verifyAliasAttestation, verifyShaOnProtectedMaster } from "./secure-staging-runner.mjs";
@@ -10,7 +10,7 @@ import {
   waitForMobileNavHydration,
 } from "./staging-browser-hydration.mjs";
 import { CHECKS_MERCHANT_A10, CHECKS_MERCHANT_A16, isValidBrowserChecks, parseBrowserChecks, runMerchantA10PageChecks } from "./staging-browser-smoke-merchant.mjs";
-import { EXPORT_SLOT_OUTCOME_MESSAGES, exportSlotCheckPasses, runMerchantA16MobileChecks, runPersonalDataExportSlotCheck } from "./staging-browser-smoke-a16.mjs";
+import { EXPORT_SLOT_OUTCOME_MESSAGES, EXPORT_SLOT_UNVERIFIED_OUTCOMES, exportSlotCheckAcceptable, merchantA16SummaryMarkdown, runMerchantA16MobileChecks, runPersonalDataExportSlotCheck } from "./staging-browser-smoke-a16.mjs";
 
 export { elementHydratedInPage, MOBILE_NAV_MORE_BUTTON, MOBILE_NAV_PRODUCTS_LINK, waitForMobileNavHydration };
 
@@ -928,7 +928,7 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
           report.browser.activeRoute = "a16_export_slots";
           const runExport = dependencies.merchantA16Export ?? runPersonalDataExportSlotCheck;
           const exportSlot = await runExport(page);
-          report.merchantA16.exportSlot = { ...exportSlot, message: EXPORT_SLOT_OUTCOME_MESSAGES[exportSlot.outcome] ?? EXPORT_SLOT_OUTCOME_MESSAGES.REQUEST_FAILED };
+          report.merchantA16.exportSlot = { ...exportSlot, verified: exportSlot.outcome === "PASS", unverified: EXPORT_SLOT_UNVERIFIED_OUTCOMES.has(exportSlot.outcome), message: EXPORT_SLOT_OUTCOME_MESSAGES[exportSlot.outcome] ?? EXPORT_SLOT_OUTCOME_MESSAGES.REQUEST_FAILED };
         }
       } catch (error) {
         // Capture while the page is still open; the context closes in finally.
@@ -982,7 +982,7 @@ export async function runBrowserSmoke(env = process.env, dependencies = {}) {
       if (!report.merchantA10.passed) report.result = "BLOCKED";
     }
     if (a16Checks) {
-      report.merchantA16.passed = report.merchantA16.mobile?.pass === true && exportSlotCheckPasses(report.merchantA16.exportSlot);
+      report.merchantA16.passed = report.merchantA16.mobile?.pass === true && exportSlotCheckAcceptable(report.merchantA16.exportSlot);
       if (!report.merchantA16.passed) report.result = "BLOCKED";
     }
     report.reason = report.result === "PASS" ? "NONE" : "BROWSER_JOURNEY_FAILED";
@@ -1019,6 +1019,10 @@ async function main() {
     await writeFile(`${process.env.RUNNER_TEMP}/celebratedeal-staging-browser-smoke.json`, serialized, { mode: 0o600 });
   }
   process.stdout.write(serialized);
+  // merchant_a16: say plainly what was and was not verified (fixed text, no page data).
+  if (report.merchantA16 && process.env.GITHUB_STEP_SUMMARY) {
+    try { await appendFile(process.env.GITHUB_STEP_SUMMARY, merchantA16SummaryMarkdown(report.merchantA16)); } catch { /* the receipt still has it */ }
+  }
   process.exitCode = report.result === "PASS" ? 0 : 2;
 }
 

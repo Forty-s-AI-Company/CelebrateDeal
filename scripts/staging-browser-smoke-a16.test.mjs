@@ -6,8 +6,11 @@ import { classifyFinalPath, runBrowserSmoke, validateBrowserSmokeBinding } from 
 import {
   CHECKS_MERCHANT_A16,
   closeExportInPage,
+  EXPORT_CANDIDATES,
   EXPORT_PATH,
   EXPORT_REQUEST_BUDGET,
+  exportSlotCheckAcceptable,
+  merchantA16SummaryMarkdown,
   EXPORT_SLOT_OUTCOMES,
   EXPORT_SLOT_OUTCOME_MESSAGES,
   mobileChecksPass,
@@ -48,9 +51,16 @@ test("the checked UI and export contracts still exist in the source", () => {
   assert.ok(onboarding.includes('id="dashboard-onboarding-toggle"'));
   const fields = readFileSync(new URL("../src/components/project-create-fields.tsx", import.meta.url), "utf8");
   assert.ok(fields.includes('name="name"') && fields.includes('name="slug"'));
-  const exportRoute = readFileSync(new URL("../src/app/(app)/billing/electronic-invoices/export/route.ts", import.meta.url), "utf8");
-  assert.ok(exportRoute.includes("withPersonalDataExportSlot"));
-  assert.equal(EXPORT_PATH, "/billing/electronic-invoices/export");
+  // Every candidate export exists, holds a slot, and needs no query parameter.
+  const routeFiles = { customers: "customers/export", orders: "orders/export", electronic_invoices: "billing/electronic-invoices/export" };
+  assert.deepEqual(EXPORT_CANDIDATES.map((candidate) => candidate.id), ["customers", "orders", "electronic_invoices"]);
+  for (const candidate of EXPORT_CANDIDATES) {
+    assert.equal(candidate.path, `/${routeFiles[candidate.id]}`);
+    assert.ok(!candidate.path.includes("?"));
+    const source = readFileSync(new URL(`../src/app/(app)/${routeFiles[candidate.id]}/route.ts`, import.meta.url), "utf8");
+    assert.ok(source.includes("withPersonalDataExportSlot"), candidate.id);
+  }
+  assert.equal(EXPORT_PATH, "/customers/export");
   const lib = readFileSync(new URL("../src/lib/personal-data-export.ts", import.meta.url), "utf8");
   // The refusal text the page code tells apart from the per-minute limit.
   assert.ok(lib.includes("個匯出正在進行") && lib.includes("匯出太頻繁了"));
@@ -141,15 +151,17 @@ test("375px checks fail on an open card, a slug that does not follow, an unhydra
 function exportPage({ slots = 2, releaseOnAbort = true, heldStreams = true, refusal = "SLOT_BUSY", answers = null } = {}) {
   const open = new Set();
   const log = [];
+  const paths = [];
   let calls = 0;
   return {
     log,
     open,
+    paths,
     evaluate: async (fn, arg) => {
       if (fn === openExportInPage) {
         calls += 1;
         log.push(`open:${arg.id}`);
-        assert.equal(arg.path, EXPORT_PATH);
+        paths.push(arg.path);
         if (answers) return answers[calls - 1] ?? { status: 429, kind: "SLOT_BUSY", retryAfterSeconds: 3 };
         if (open.size >= slots) return { status: 429, kind: refusal, retryAfterSeconds: 3 };
         if (heldStreams) open.add(arg.id);
@@ -207,6 +219,42 @@ test("export slots: a fixture too small to hold slots is reported as not verifia
   assert.equal(result.outcome, "SLOTS_NOT_HELD");
   assert.equal(result.requests, 3);
   assert.ok(EXPORT_SLOT_OUTCOMES.has(result.outcome));
+  assert.match(EXPORT_SLOT_OUTCOME_MESSAGES.SLOTS_NOT_HELD, /匯出資料太少，無法驗證同時上限/u);
+  assert.match(EXPORT_SLOT_OUTCOME_MESSAGES.RATE_LIMITED, /每分鐘下載次數上限/u);
+});
+
+test("export slots: only PASS and the two unverified outcomes keep merchant_a16 acceptable", () => {
+  for (const outcome of ["PASS", "SLOTS_NOT_HELD", "RATE_LIMITED"]) assert.equal(exportSlotCheckAcceptable({ outcome }), true, outcome);
+  for (const outcome of ["ABORT_NOT_RELEASED", "SETUP_FAILED", "REQUEST_FAILED", "NOPE"]) assert.equal(exportSlotCheckAcceptable({ outcome }), false, outcome);
+  assert.equal(exportSlotCheckAcceptable(null), false);
+});
+
+test("export slots: uses the largest export first and moves on only when it is not available to the account", async () => {
+  const first = exportPage();
+  const picked = await runPersonalDataExportSlotCheck(first, { wait: noWait });
+  assert.equal(picked.path, "customers");
+  assert.ok(first.paths.every((path) => path === "/customers/export"));
+
+  const OTHER = { status: 403, kind: "OTHER", retryAfterSeconds: null };
+  const fallback = exportPage({ answers: [OTHER, STREAM, STREAM, BUSY, STREAM] });
+  const result = await runPersonalDataExportSlotCheck(fallback, { wait: noWait });
+  assert.equal(result.path, "orders");
+  assert.equal(result.outcome, "PASS");
+  assert.deepEqual(fallback.paths, ["/customers/export", "/orders/export", "/orders/export", "/orders/export", "/orders/export"]);
+
+  // Two unavailable exports leave too little of the 5-request budget: a failure, never a silent pass.
+  const exhausted = await runPersonalDataExportSlotCheck(exportPage({ answers: [OTHER, OTHER, STREAM, STREAM, BUSY, STREAM] }), { wait: noWait });
+  assert.equal(exhausted.path, "electronic_invoices");
+  assert.equal(exhausted.requests, 5);
+  assert.equal(exhausted.outcome, "SETUP_FAILED");
+});
+
+test("summary names what was not verified in plain words", () => {
+  const text = merchantA16SummaryMarkdown({ mobile: { pass: true }, exportSlot: { outcome: "SLOTS_NOT_HELD", path: "customers", requests: 3, message: EXPORT_SLOT_OUTCOME_MESSAGES.SLOTS_NOT_HELD } });
+  assert.match(text, /手機 375px：通過/u);
+  assert.match(text, /匯出同時上限：未能驗證/u);
+  assert.match(text, /匯出資料太少，無法驗證同時上限/u);
+  assert.match(merchantA16SummaryMarkdown({ mobile: { pass: false }, exportSlot: { outcome: "ABORT_NOT_RELEASED", path: "orders", requests: 5, message: EXPORT_SLOT_OUTCOME_MESSAGES.ABORT_NOT_RELEASED } }), /手機 375px：失敗[\s\S]*匯出同時上限：失敗/u);
 });
 
 test("export slots: leftover slot is waited for once; the per-minute limit and failures are told apart", async () => {
@@ -334,5 +382,30 @@ test("runner runs the A16 checks once (mobile), keeps core and a10 receipts unch
     merchantA16Export: async () => ({ outcome: "PASS", requests: 4 }),
   });
   assert.equal(mobileFail.result, "BLOCKED");
+
+  // "Could not verify" outcomes stay visible in the receipt but do not block.
+  for (const outcome of ["SLOTS_NOT_HELD", "RATE_LIMITED"]) {
+    const unverified = await run(env, {
+      merchantA16Mobile: async () => ({ pass: true }),
+      merchantA16Export: async () => ({ outcome, requests: 3 }),
+    });
+    assert.equal(unverified.result, "PASS", outcome);
+    assert.equal(unverified.merchantA16.passed, true);
+    assert.equal(unverified.merchantA16.exportSlot.unverified, true);
+    assert.equal(unverified.merchantA16.exportSlot.verified, false);
+    assert.equal(unverified.merchantA16.exportSlot.message, EXPORT_SLOT_OUTCOME_MESSAGES[outcome]);
+  }
+  assert.equal(good.merchantA16.exportSlot.verified, true);
+  // A failing phone check still blocks even when the export was only unverified.
+  const mixed = await run(env, {
+    merchantA16Mobile: async () => ({ pass: false }),
+    merchantA16Export: async () => ({ outcome: "SLOTS_NOT_HELD", requests: 3 }),
+  });
+  assert.equal(mixed.result, "BLOCKED");
+  const setupFail = await run(env, {
+    merchantA16Mobile: async () => ({ pass: true }),
+    merchantA16Export: async () => ({ outcome: "SETUP_FAILED", requests: 3 }),
+  });
+  assert.equal(setupFail.result, "BLOCKED");
   assert.doesNotMatch(JSON.stringify(mobileFail), new RegExp(INPUT.JOB_SECRET, "u"));
 });
