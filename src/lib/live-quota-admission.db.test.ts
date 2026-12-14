@@ -143,6 +143,16 @@ async function admit(live: Live, cookies: string[] = [], signal?: AbortSignal) {
 }
 
 /**
+ * A16-04: a setup admission that must succeed. On a failure it shows what the route reported,
+ * instead of a later "cannot read properties of undefined" when its cookie is missing.
+ */
+async function admitted(live: Live) {
+  const result = await admit(live);
+  expect(result.status, reportedDetails()).toBe(200);
+  return result;
+}
+
+/**
  * Opens the connection pool before a race (review m-3). On a cold pool, every
  * racing request opens its own PostgreSQL connection at the same moment, and
  * the Docker Desktop port forward on a developer machine now and then fails
@@ -222,19 +232,32 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     expect(renewals.map((renewal) => renewal.status), reportedDetails()).toEqual(Array.from({ length: 8 }, () => 200));
     expect(renewals.every((renewal) => tokenOf(live, renewal.cookies) === token)).toBe(true);
     // At most the two free seats go to new viewers; the rest are refused or told to retry.
-    const admitted = entries.filter((entry) => entry.status === 200);
-    expect(admitted.length).toBeLessThanOrEqual(2);
+    let admitted = entries.filter((entry) => entry.status === 200).length;
+    expect(admitted, reportedDetails()).toBeLessThanOrEqual(2);
     for (const entry of entries.filter((candidate) => candidate.status !== 200)) {
-      expect([[429, false], [503, true]]).toContainEqual([entry.status, entry.retryable]);
+      expect([[429, false], [503, true]], reportedDetails()).toContainEqual([entry.status, entry.retryable]);
     }
-    // No unexpected error: a 500 here would show its Prisma code (review m-3). A16-04: since
-    // A14-08 a first entry that the seat queue or lock keeps waiting on a slow machine answers the
-    // retryable 503 allowed above and is reported as busy (throttled), like the burst test below;
-    // only then, and only for first entries (every renewal answered 200 above).
+    // The race really took place: the head of the seat queue decided under the seat lock.
+    expect(entries.filter((entry) => entry.status === 200 || entry.status === 429).length, reportedDetails()).toBeGreaterThanOrEqual(1);
+    // No unexpected error: a 500 here would show its Prisma code (review m-3). A16-04 (assertion
+    // relaxed on purpose): since A14-08 a first entry that the seat queue or lock keeps waiting
+    // on a slow machine answers the retryable 503 allowed above and is reported as busy
+    // (throttled); the report and the 503 are one event. Only a seat-lock or queue wait, never a
+    // busy pool (every renewal answered 200 above). The queue never fills with six entries.
     expect(reportedFailures(), reportedDetails()).toEqual([]);
-    expect(reportedErrorCodes().every((code) => ["LOCK_TIMEOUT", "QUEUE_TIMEOUT", "QUEUE_FULL"].includes(code)), reportedDetails()).toBe(true);
+    expect(reportedErrorCodes().every((code) => ["LOCK_TIMEOUT", "QUEUE_TIMEOUT"].includes(code)), reportedDetails()).toBe(true);
     if (reportedErrorCodes().length > 0) expect(entries.some((entry) => entry.status === 503), reportedDetails()).toBe(true);
-    expect(await activeSessions(live)).toBeLessThanOrEqual(3);
+    // A16-04 review MINOR-1: a retryable answer is retried like the viewer page does (as in the
+    // burst test below), so exactly the two free seats end up taken, none lost, none oversold.
+    const retryable = entries.filter((entry) => entry.status === 503).length;
+    for (let retry = 0; retry < retryable; retry += 1) {
+      const retried = await admit(live);
+      expect([200, 429], reportedDetails()).toContain(retried.status);
+      if (retried.status === 200) admitted += 1;
+    }
+    expect(admitted, reportedDetails()).toBe(2);
+    expect(await activeSessions(live)).toBe(3);
+    expect(await db.liveViewerSession.count({ where: live })).toBe(3);
     const after = await sessionOf(token);
     expect(after.id).toBe(before.id);
     expect(after.expiresAt.getTime()).toBeGreaterThanOrEqual(before.expiresAt.getTime());
@@ -242,7 +265,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("does not let a renewal revive its own expired session past a full Live", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     expect((await admit(live)).status).toBe(200);
     // The viewer's row expires (it stopped renewing); a new viewer takes the freed seat.
@@ -258,7 +281,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("revives that expired session, keeping its token, once a seat is free", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const token = tokenOf(live, viewer.cookies);
     await db.liveViewerSession.update({ where: { tokenHash: hashLiveViewerToken(token) }, data: { expiresAt: fromNow(-1_000) } });
 
@@ -272,7 +295,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
   it("never extends another Live's or another vendor's session through a renewal", async () => {
     const ownLive = await playingLive(5);
     const otherLive = await playingLive(5);
-    const viewer = await admit(ownLive);
+    const viewer = await admitted(ownLive);
     const token = tokenOf(ownLive, viewer.cookies);
     const own = await sessionOf(token);
     // A correctly signed pass for the other Live that names this viewer's own session and token.
@@ -295,7 +318,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
   });
   it("does not extend a session that ended while its renewal was on the way, once its seat went to someone else (review m-1)", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     const row = await sessionOf(token);
@@ -318,7 +341,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("lets a viewer whose session is about to end keep its seat when it is its own (review m-1)", async () => {
     const live = await playingLive(2);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect((await admit(live)).status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     // Within the safety margin: not extended as a holder, but its own seat is not counted against it.
@@ -334,7 +357,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("refuses a renewal at once when the Live has just ended, clearing the pass and not extending the row (review m-5)", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const before = await sessionOf(tokenOf(live, viewer.cookies));
     await db.live.update({ where: { id: live.liveId }, data: { status: "ended", endedAt: new Date(), replayEnabled: false } });
 
@@ -346,7 +369,7 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
 
   it("refuses a renewal at once when the vendor's entitlement has just been revoked (review m-5)", async () => {
     const live = await playingLive(3);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const before = await sessionOf(tokenOf(live, viewer.cookies));
     await db.vendorUsageLimit.create({ data: { vendorId: live.vendorId, entitlementStatus: "revoked", resetAt: fromNow(30 * 24 * 60 * MINUTE) } });
 
@@ -361,8 +384,8 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
     resetInMemoryRateLimitForTests();
     limiter.real = true;
     const live = await playingLive(3);
-    const viewer = await admit(live);
-    const other = await admit(live);
+    const viewer = await admitted(live);
+    const other = await admitted(live);
 
     for (let renewal = 0; renewal < 12; renewal += 1) {
       expect((await admit(live, viewer.cookies)).status).toBe(200);
@@ -387,9 +410,9 @@ describe("admission renewals on PostgreSQL (A12-05)", () => {
  * clock with the host), the real wait grows by the step; past the seat transaction's 4 s
  * timeout, which Prisma times on a monotonic clock, the route answers P2028 ("N ms passed")
  * instead of LOCK_TIMEOUT. That is not admission behaviour, so a test that measures lock waits
- * reads the clock around them (retryWhenDatabaseClockSteps). A step forward is flagged the same
- * way: it does not shorten the wait (the alarm itself counts real time), but any step this size
- * means the database clock is not one to time waits against.
+ * reads the clock around them (retryWhenDatabaseClockSteps). Only a step back counts (review
+ * NIT-2): a step forward does not shorten the wait (the alarm itself counts real time), so it is
+ * only shown in the failure message.
  *
  * Read in the lock holder's own transaction: `clock_timestamp() - now()` is its age on the
  * database's wall clock, set against `performance.now()` here (taken mid round trip).
@@ -407,9 +430,10 @@ class DatabaseClockWatch {
     return (this.end.dbAgeMs - this.start.dbAgeMs) - (this.end.monotonicMs - this.start.monotonicMs);
   }
 
-  stepped() {
+  /** Whether the database clock stepped back far enough to lengthen a lock wait by more than the tolerance. */
+  steppedBack() {
     const step = this.stepMs();
-    return step !== null && Math.abs(step) >= DATABASE_CLOCK_STEP_TOLERANCE_MS;
+    return step !== null && step <= -DATABASE_CLOCK_STEP_TOLERANCE_MS;
   }
 
   describe() {
@@ -418,7 +442,7 @@ class DatabaseClockWatch {
     const monotonicMs = this.end.monotonicMs - this.start.monotonicMs;
     return `database clock over the held lock: wall (clock_timestamp() - now()) ${dbMs.toFixed(0)} ms, `
       + `monotonic (performance.now()) ${monotonicMs.toFixed(0)} ms, step ${this.stepMs()!.toFixed(0)} ms `
-      + `(tolerance ±${DATABASE_CLOCK_STEP_TOLERANCE_MS} ms)`;
+      + `(a step back of ${DATABASE_CLOCK_STEP_TOLERANCE_MS} ms or more lengthens lock waits)`;
   }
 }
 
@@ -446,7 +470,9 @@ async function holdSeatLock(live: Live, clock?: DatabaseClockWatch) {
     acquired();
     await released;
   }, { timeout: 30_000 });
-  await ready;
+  // Review NIT-4: a holder that fails (its lock or its clock read) rolls back, which frees the
+  // lock, and fails the test here instead of leaving it waiting for `ready`.
+  await Promise.race([ready, holder]);
   return async () => {
     try {
       if (clock) clock.end = await readDatabaseClock(holderTx);
@@ -458,10 +484,16 @@ async function holdSeatLock(live: Live, clock?: DatabaseClockWatch) {
 }
 
 const DATABASE_CLOCK_ATTEMPTS = 3;
+/**
+ * Review NIT-3: a test that may run its scenario three times (each up to about 10 s when a
+ * step back stretched its waits) gets 60 s instead of the shared 30 s, so a timeout never
+ * hides the last attempt's clock reading.
+ */
+const DATABASE_CLOCK_TEST_TIMEOUT_MS = 60_000;
 
 /**
  * Runs `attempt` (its whole scenario and every assertion) and, only when it failed while the
- * database's wall clock stepped over its held lock, runs it again, at most
+ * database's wall clock stepped back over its held lock, runs it again, at most
  * DATABASE_CLOCK_ATTEMPTS times in all. Each attempt has fresh data and a clean monitoring
  * mock. A failure without a clock step fails at once; every failure carries the clock reading
  * (and the assertion's own message), so a stray P2028 names its cause.
@@ -474,15 +506,15 @@ async function retryWhenDatabaseClockSteps(attempt: (clock: DatabaseClockWatch) 
       return;
     } catch (error) {
       const reading = `attempt ${run}/${DATABASE_CLOCK_ATTEMPTS}: ${clock.describe()}`;
-      if (clock.stepped() && run < DATABASE_CLOCK_ATTEMPTS) {
+      if (clock.steppedBack() && run < DATABASE_CLOCK_ATTEMPTS) {
         // Straight to stderr: console output of this file did not show in local runs.
-        process.stderr.write(`The database clock stepped during a lock wait; running the scenario again. ${reading}\n${String(error)}\n`);
+        process.stderr.write(`The database clock stepped back during a lock wait; running the scenario again. ${reading}\n${String(error)}\n`);
         vi.mocked(captureOperationalError).mockClear();
         resetOperationalErrorThrottleForTests();
         continue;
       }
       if (error instanceof Error) {
-        error.message = `${error.message}\n${reading}${clock.stepped() ? " — the database clock stepped on every attempt" : ""}`;
+        error.message = `${error.message}\n${reading}${clock.steppedBack() ? " — the database clock stepped back on every attempt" : ""}`;
       }
       throw error;
     }
@@ -591,11 +623,11 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
       // Once the lock is free the same Live admits again.
       expect((await admit(busyLive)).status, reportedDetails()).toBe(200);
     });
-  });
+  }, DATABASE_CLOCK_TEST_TIMEOUT_MS);
 
   it("lets a viewer already holding its seat re-enter and renew at once while the Live's seat lock is held (review MINOR-3)", async () => {
     const live = await playingLive(5);
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     expect(viewer.status).toBe(200);
     const token = tokenOf(live, viewer.cookies);
     const before = await sessionOf(token);
@@ -631,7 +663,7 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
   it("opens one transaction per first entry of a returning viewer: none before queueing when its cookie holds no seat (A15-04 NIT-A)", async () => {
     const live = await playingLive(5);
     const cookieOf = (cookies: string[]) => cookies.filter((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`));
-    const viewer = await admit(live);
+    const viewer = await admitted(live);
     const token = tokenOf(live, viewer.cookies);
     const spy = vi.spyOn(db, "$transaction");
     try {
@@ -740,11 +772,16 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
       let other: Awaited<ReturnType<typeof admit>>;
       try {
         const started = performance.now();
-        [burst, other] = await Promise.all([
-          Promise.all(Array.from({ length: 6 }, () => admit(busyLive).then((result) => ({ ...result, elapsedMs: performance.now() - started })))),
-          // Started meanwhile: the queued entries of the busy Live hold no connection it would need.
-          new Promise((resolve) => setTimeout(resolve, 300)).then(() => admit(otherLive)),
-        ]);
+        const burstEntries = Array.from({ length: 6 }, () => admit(busyLive).then((result) => ({ ...result, elapsedMs: performance.now() - started })));
+        // Started meanwhile: the queued entries of the busy Live hold no connection it would need.
+        const otherEntry = new Promise((resolve) => setTimeout(resolve, 300)).then(() => admit(otherLive));
+        // Review NIT-4: every request has ended before anything is judged (or run again), so no
+        // late answer or report of this attempt reaches the next one.
+        const settled = await Promise.allSettled([...burstEntries, otherEntry]);
+        const rejected = settled.find((outcome) => outcome.status === "rejected");
+        if (rejected) throw rejected.reason;
+        burst = await Promise.all(burstEntries);
+        other = await otherEntry;
       } finally {
         polling = false;
         await poller;
@@ -762,7 +799,7 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
       expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
       expect((await admit(busyLive)).status, reportedDetails()).toBe(200);
     });
-  });
+  }, DATABASE_CLOCK_TEST_TIMEOUT_MS);
 
   it("holds only its Live's advisory lock, Read Committed, and never a predicate (SIRead) lock (design risk 4)", async () => {
     const live = await playingLive(200);

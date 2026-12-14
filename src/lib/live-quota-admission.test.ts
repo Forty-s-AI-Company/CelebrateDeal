@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { resolveEvergreenViewerSession } from "@/lib/evergreen-viewer-session";
-import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
+import { OPERATIONAL_ERROR_ALERT_INTERVAL_MS, resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
 
 const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
 vi.mock("@/lib/monitoring", async (original) => ({
@@ -917,13 +917,19 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
     });
 
     it("adds one more running turn per expired lease while turn after turn stalls, each still asking the Live's lock first (review NIT-1)", async () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      // Review NIT-5: Date too, so the report throttle (Date.now) sees the leases' real spacing.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const stalledReport = [
+        expect.objectContaining({ name: "LiveAdmissionSeatTurnStalledError", code: "LEASE_EXPIRED" }),
+        { source: "live_admission", operation: "seat_queue", status: "stalled", reason: "LEASE_EXPIRED" },
+      ];
+      const lockStatements = () => tx.$executeRaw.mock.calls.filter(([strings]) => (strings as string[]).join("?").includes("pg_advisory_xact_lock"));
       const seen = trackSeatTransactions();
       // A half-open path: every seat transaction of this Live hangs on its lock statement.
       const releases = [holdNextSeatLock()];
       const running = [entry()];
       await settle();
-      for (let stalled = 1; stalled <= 2; stalled += 1) {
+      for (let stalled = 1; stalled <= 3; stalled += 1) {
         // The next one queues shortly before the current turn's lease runs out (within its own queue wait).
         await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_LEASE_MS - LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
         releases.push(holdNextSeatLock());
@@ -933,18 +939,35 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
         await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
         await settle();
         expect(seen.inFlight).toBe(stalled + 1);
+        // Each running turn has asked for the Live's lock and is still waiting for it: none has
+        // counted or written a seat (the lock comes first).
+        expect(lockStatements()).toHaveLength(stalled + 1);
+        expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
+        expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
+        if (stalled === 2) {
+          // Two expiries one lease (7 s) apart, inside the throttle window: reported once.
+          expect(LIVE_ADMISSION_SEAT_LEASE_MS).toBeLessThan(OPERATIONAL_ERROR_ALERT_INTERVAL_MS);
+          expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+          expect(monitoring.captureOperationalError).toHaveBeenCalledWith(...stalledReport);
+        }
       }
+      // The third expiry comes two leases (14 s) after the first report: reported again, with the one held back.
+      expect(monitoring.captureOperationalError).toHaveBeenCalledTimes(2);
+      expect(monitoring.captureOperationalError).toHaveBeenLastCalledWith(stalledReport[0], { ...stalledReport[1], suppressedEvents: 1 });
       // Not "two at most": one running turn more per expired lease (the pool bounds it in production).
-      expect(seen.most).toBe(3);
-      expect(transaction).toHaveBeenCalledTimes(3);
-      const lockStatements = tx.$executeRaw.mock.calls.filter(([strings]) => (strings as string[]).join("?").includes("pg_advisory_xact_lock"));
-      expect(lockStatements).toHaveLength(3);
-      // Reported throttled: once for the burst of stalls.
-      expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+      expect(seen.most).toBe(4);
+      expect(transaction).toHaveBeenCalledTimes(4);
 
       for (const release of releases) release();
-      await expect(Promise.all(running)).resolves.toHaveLength(3);
+      await expect(Promise.all(running)).resolves.toHaveLength(4);
       await settle();
+      // Every one counted only after its lock statement.
+      expect(tx.liveViewerSession.count).toHaveBeenCalledTimes(4);
+      const lockOrder = tx.$executeRaw.mock.calls.flatMap(([strings], index) => (
+        (strings as string[]).join("?").includes("pg_advisory_xact_lock") ? [tx.$executeRaw.mock.invocationCallOrder[index]!] : []
+      ));
+      expect(lockOrder).toHaveLength(4);
+      expect(Math.max(...lockOrder)).toBeLessThan(Math.min(...tx.liveViewerSession.count.mock.invocationCallOrder));
       expect(seen.inFlight).toBe(0);
       expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
