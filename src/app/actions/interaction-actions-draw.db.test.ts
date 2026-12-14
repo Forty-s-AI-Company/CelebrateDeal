@@ -31,6 +31,13 @@ import { drawLiveInteractionWinnerAction } from "./interaction-actions";
  * contended path (before A15-02 the retry could start before the other draw
  * committed and lose again; CI 2026-12-14).
  *
+ * The exact transaction counts assume no other Serializable work writes the
+ * live_interaction_* tables of this database meanwhile: SSI predicate locks
+ * can cover a whole page or relation, so a concurrent test file (even for
+ * another vendor) can cost extra aborts. Both Vitest configs run DB test
+ * files one at a time (`fileParallelism: false`); keep it that way for this
+ * file.
+ *
  * Synthetic vendor, live and entries; the merchant session and CSRF check are
  * stubbed.
  */
