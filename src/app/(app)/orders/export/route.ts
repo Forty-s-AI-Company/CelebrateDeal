@@ -14,15 +14,14 @@ import {
   logPersonalDataExportDecryptFailures,
   logPersonalDataExportStreamFailure,
   parseExportDateRange,
-  PERSONAL_DATA_EXPORT_MAX_ROWS,
+  PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE,
+  PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS,
   personalDataExportDecryptNote,
   tooManyRowsResponse,
   writePersonalDataExportAudit,
 } from "@/lib/personal-data-export";
 
 const ORDER_EXPORT_HEADER = ["訂單編號", "下單時間（台灣時間）", "商品", "訂單金額", "幣別", "付款狀態", "顧客姓名", "顧客 Email"] as const;
-/** Decrypting buyer envelopes costs more than a plain read, so pages are smaller. */
-const ORDER_EXPORT_BATCH_SIZE = 200;
 
 /**
  * WO-D1: the order list as CSV, with the same filters as `/orders` plus an
@@ -31,9 +30,14 @@ const ORDER_EXPORT_BATCH_SIZE = 200;
  * if it cannot be opened; the file ends with a note counting those rows and
  * the count is logged without personal data, A9-03). No payment method, card
  * or transaction details.
+ * A14-06: no 10,000-row cap any more; orders are read in keyset batches on
+ * the `(vendorId, createdAt, id)` index and streamed, up to
+ * `PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS` per file.
  * Gate and limits: src/lib/personal-data-export.ts.
  */
 export async function GET(request: Request) {
+  // The stream deadline counts from here (checks, count and audit included).
+  const startedAt = Date.now();
   const authorized = await authorizePersonalDataExport(request, "/orders");
   if (!authorized.ok) return authorized.response;
   const { actor } = authorized;
@@ -62,9 +66,9 @@ export async function GET(request: Request) {
     createdAt: exportCreatedAtWhere(dates.range, asOf),
   };
 
-  const rowCount = await db.commerceOrder.count({ where, take: PERSONAL_DATA_EXPORT_MAX_ROWS + 1 });
-  if (rowCount > PERSONAL_DATA_EXPORT_MAX_ROWS) {
-    return tooManyRowsResponse("請選擇較短的日期區間，或依付款狀態、商品篩選後分批下載。");
+  const rowCount = await db.commerceOrder.count({ where, take: PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS + 1 });
+  if (rowCount > PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS) {
+    return tooManyRowsResponse("請選擇較短的日期區間，或依付款狀態、商品篩選後分批下載。", PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS);
   }
 
   await writePersonalDataExportAudit({
@@ -131,7 +135,7 @@ export async function GET(request: Request) {
         ];
       });
     },
-    { batchSize: ORDER_EXPORT_BATCH_SIZE },
+    { batchSize: PERSONAL_DATA_ORDER_EXPORT_BATCH_SIZE, maxRows: PERSONAL_DATA_ORDER_EXPORT_MAX_ROWS, startedAt },
   );
 
   async function* batches() {

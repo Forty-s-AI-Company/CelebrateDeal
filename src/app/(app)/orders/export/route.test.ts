@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -92,12 +93,61 @@ describe("GET /orders/export", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
-  it("refuses more than 10,000 orders with 413", async () => {
-    mocks.orderCount.mockResolvedValue(10_001);
+  it("refuses more than 200,000 orders with 413 (A14-06: no longer 10,000)", async () => {
+    mocks.orderCount.mockResolvedValue(200_001);
     const response = await call();
     expect(response.status).toBe(413);
-    expect(await response.text()).toContain("超過 10,000 筆");
+    expect(await response.text()).toContain("超過 200,000 筆");
+    expect(mocks.orderCount.mock.calls[0][0].take).toBe(200_001);
     expect(mocks.orderFindMany).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("streams more than 10,000 orders in batches of 200, each query bound to the current vendor (A14-06)", async () => {
+    mocks.orderCount.mockResolvedValue(12_000);
+    const rows = Array.from({ length: 12_000 }, (_, index) => ({
+      id: `order-${String(index).padStart(5, "0")}`, vendorId: "vendor-1", createdAt: new Date(Date.UTC(2026, 11, 1) - index * 1000), orderNumber: `CD-${index}`,
+      status: "paid", currency: "TWD", totalAmountCents: 100, primaryPaymentTransactionId: null, buyerEncryptedEnvelope: "sealed",
+      buyerMaskedName: "王*", buyerMaskedEmail: "b***@example.test", items: [{ productName: "課程", quantity: 1 }], events: [], primaryPaymentTransaction: null,
+    }));
+    // NIT-5: this mock ignores the cursor, so it only proves the batch size and
+    // the vendor binding of every query; paging order, ties at batch
+    // boundaries and tenant isolation are proven against PostgreSQL in
+    // route.db.test.ts.
+    mocks.orderFindMany.mockImplementation(async ({ take }: { take: number }) => rows.splice(0, take));
+    const response = await call();
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(12_001);
+    expect(new Set(lines).size).toBe(12_001);
+    expect(mocks.orderFindMany.mock.calls.length).toBeGreaterThanOrEqual(60);
+    for (const [index, [args]] of mocks.orderFindMany.mock.calls.entries()) {
+      expect(args.take).toBeLessThanOrEqual(200);
+      // The first batch has no cursor; every later one keeps the vendor-bound list filter next to it.
+      const where = index === 0 ? args.where : args.where.AND[0];
+      expect(where).toMatchObject({ vendorId: "vendor-1" });
+      expect(args.select.items.where).toEqual({ vendorId: "vendor-1" });
+      expect(args.orderBy).toEqual([{ createdAt: "desc" }, { id: "desc" }]);
+    }
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ after: expect.objectContaining({ rowCount: 12_000 }) }));
+  });
+
+  it("reads a batch again when the connection pool is briefly busy instead of failing the download (review MINOR-3)", async () => {
+    mocks.orderFindMany
+      .mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("pool busy", { code: "P2028", clientVersion: "test" }))
+      .mockResolvedValueOnce([{
+        id: "order-1", vendorId: "vendor-1", createdAt: new Date("2026-12-01T00:00:00.000Z"), orderNumber: "CD-1", status: "paid", currency: "TWD",
+        totalAmountCents: 100, primaryPaymentTransactionId: null, buyerEncryptedEnvelope: "sealed", buyerMaskedName: "王*", buyerMaskedEmail: "b***@example.test",
+        items: [{ productName: "課程", quantity: 1 }], events: [], primaryPaymentTransaction: null,
+      }]);
+    const response = await call();
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('"CD-1"');
+    expect(mocks.orderFindMany).toHaveBeenCalledTimes(2);
+    expect(mocks.orderFindMany.mock.calls[1]![0]).toEqual(mocks.orderFindMany.mock.calls[0]![0]);
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
   it("ends the file with a count of the rows whose buyer envelope could not be opened and logs only the count (A9-03)", async () => {

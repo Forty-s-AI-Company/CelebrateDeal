@@ -8,7 +8,18 @@ const runtime = vi.hoisted(() => ({
   userId: "",
   role: "owner",
   mfaVerifiedAt: null as Date | null,
+  // A14-06: small batches and limits so a few rows cross several batches.
+  batchSize: null as number | null,
+  maxRows: null as number | null,
 }));
+vi.mock("@/lib/personal-data-export", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/personal-data-export")>();
+  return {
+    ...actual,
+    get PERSONAL_DATA_EXPORT_BATCH_SIZE() { return runtime.batchSize ?? actual.PERSONAL_DATA_EXPORT_BATCH_SIZE; },
+    get PERSONAL_DATA_EXPORT_MAX_ROWS() { return runtime.maxRows ?? actual.PERSONAL_DATA_EXPORT_MAX_ROWS; },
+  };
+});
 vi.mock("@/lib/auth", () => ({
   requireVendorManagerContext: async () => ({
     auth: {
@@ -63,6 +74,8 @@ beforeEach(async () => {
   users.push(runtime.userId);
   runtime.role = "owner";
   runtime.mfaVerifiedAt = new Date();
+  runtime.batchSize = null;
+  runtime.maxRows = null;
   await db.formSubmission.createMany({
     data: [
       { formId: a.formId, liveId: a.liveId, name: "=HYPERLINK(\"https://attacker.example\")", email: "formula@example.test", phone: "+886912345678", source: "live", verificationStatus: "VERIFIED", createdAt: new Date("2026-12-01T02:00:00.000Z") },
@@ -146,27 +159,61 @@ describe("GET /forms/[id]/submissions/export", () => {
     expect(await auditRows()).toHaveLength(0);
   });
 
-  it("refuses with 413 and a plain explanation above 10,000 rows instead of truncating", async () => {
+  it("streams more than 10,000 registrants instead of refusing (A14-06)", async () => {
     await db.formSubmission.createMany({
-      data: Array.from({ length: 10_000 }, (_, index) => ({ formId: a.formId, name: `批量 ${index}`, email: `bulk-${index}@example.test` })),
+      data: Array.from({ length: 10_000 }, (_, index) => ({ formId: a.formId, name: `批量 ${index}`, email: `bulk-${index}@example.test`, createdAt: new Date(Date.UTC(2026, 10, 1) + index * 1000) })),
     });
     const response = await request(a.formId);
-    expect(response.status).toBe(413);
-    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await response.text()).toContain("超過 10,000 筆");
-    expect(await auditRows()).toHaveLength(0);
-  }, 60_000);
+    expect(response.status).toBe(200);
+    const lines = (await response.text()).trimEnd().split("\r\n");
+    expect(lines).toHaveLength(1 + 10_002);
+    expect(new Set(lines).size).toBe(lines.length);
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 10_002 });
+  }, 120_000);
 
-  it("streams a file of exactly the limit across several batches", async () => {
+  it("pages across several small batches without skipping, repeating or leaking another vendor's registrants (A14-06)", async () => {
+    runtime.batchSize = 3;
+    // Eight registrations on A's form, four at one instant across a batch
+    // boundary, with B's registrations at the very same instants.
+    const tie = new Date("2026-11-20T04:00:00.000Z");
+    const instants = [new Date("2026-12-02T02:00:00.000Z"), tie, tie, tie, tie, new Date("2026-11-01T02:00:00.000Z")];
     await db.formSubmission.createMany({
-      data: Array.from({ length: 9_998 }, (_, index) => ({ formId: a.formId, name: `批量 ${index}`, email: `bulk-${index}@example.test`, createdAt: new Date(Date.UTC(2026, 10, 1) + index * 1000) })),
+      data: instants.flatMap((createdAt, index) => [
+        { formId: a.formId, name: `批次 ${index}`, email: `batch-${index}@example.test`, createdAt },
+        { formId: b.formId, name: "乙方學員", email: `secret-b-${index}@example.test`, createdAt },
+      ]),
     });
     const csv = await (await request(a.formId)).text();
-    const lines = csv.trimEnd().split("\r\n");
-    expect(lines).toHaveLength(1 + 10_000);
-    expect(new Set(lines).size).toBe(lines.length);
-    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 10_000 });
-  }, 60_000);
+    expect(csv).not.toMatch(/secret-b|乙方/u);
+    const emails = csv.trimEnd().split("\r\n").slice(1).map((line) => line.split(",")[2]!.replaceAll('"', ""));
+    const tied = await db.formSubmission.findMany({ where: { formId: a.formId, createdAt: tie }, orderBy: { id: "desc" }, select: { email: true } });
+    expect(tied).toHaveLength(4);
+    expect(emails).toEqual([
+      "member-a@example.test",
+      "batch-0@example.test",
+      "formula@example.test",
+      ...tied.map((row) => row.email),
+      "batch-5@example.test",
+    ]);
+    const audits = await auditRows();
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.after).toMatchObject({ rowCount: 8 });
+  });
+
+  it("refuses with 413 above the fixed limit before writing an audit row, and streams a file of exactly the limit", async () => {
+    runtime.batchSize = 2;
+    runtime.maxRows = 1;
+    const refused = await request(a.formId);
+    expect(refused.status).toBe(413);
+    expect(refused.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await refused.text()).toContain("超過 1 筆");
+    expect(await auditRows()).toHaveLength(0);
+
+    const exact = await request(a.formId, "?verification=VERIFIED");
+    expect(exact.status).toBe(200);
+    expect((await exact.text()).trimEnd().split("\r\n")).toHaveLength(1 + 1);
+    expect((await auditRows())[0]?.after).toMatchObject({ rowCount: 1 });
+  });
 
   it("rejects a bad date with 400 before reading registrants", async () => {
     const response = await request(a.formId, "?from=2026-02-31");

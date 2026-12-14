@@ -8,11 +8,26 @@ const tx = {
   vendor: { findUnique: async () => ({ betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"] }) },
   vendorUsageLimit: { findUnique: vi.fn() },
   liveViewerSession: { findUnique: vi.fn(), count: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+  // A14-08: lock_timeout and the Live's seat lock of a first entry.
+  $executeRaw: vi.fn(async () => 1),
 };
+/** The Live as reconcileLiveRuntimeState reads it (outside admission). */
+const reconcileLive = { findFirst: vi.fn() };
 const db = {
-  live: { findFirst: vi.fn(), updateMany: vi.fn() },
+  // A14-08: a first entry reads its entitlements through the plain client;
+  // the admission's Live read (the one selecting `quotaPolicy`) reaches
+  // `tx.live.findFirst` either way, reconciliation's reaches `reconcileLive`.
+  live: {
+    findFirst: vi.fn((args: { select?: Record<string, unknown> }) => (
+      args.select && "quotaPolicy" in args.select ? tx.live.findFirst(args) : reconcileLive.findFirst(args)
+    )),
+    updateMany: vi.fn(),
+  },
   $transaction: vi.fn(async (callback: (transaction: typeof tx) => unknown) => callback(tx)),
   liveViewerSession: { deleteMany: vi.fn() },
+  paymentMethodReference: tx.paymentMethodReference,
+  vendor: tx.vendor,
+  vendorUsageLimit: tx.vendorUsageLimit,
   // Q-11: the registration attendance upsert (src/lib/live-registration-attendance.ts).
   $queryRaw: vi.fn(),
 };
@@ -108,7 +123,7 @@ beforeEach(() => {
   resetOperationalErrorThrottleForTests();
   // Self-contained: the pass HMAC key must not depend on the shell (R461-10).
   vi.stubEnv("CSRF_SECRET", "live-admission-route-test-secret-longer-than-32-bytes");
-  db.live.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", ...runtimeReadyContent });
+  reconcileLive.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", ...runtimeReadyContent });
   db.live.updateMany.mockResolvedValue({ count: 0 });
   tx.live.findFirst.mockResolvedValue({
     id: "live-1",
@@ -181,7 +196,12 @@ describe("POST /api/live-admission", () => {
     const response = await POST(request("POST", undefined, `${liveViewerSessionCookieName("live-1")}=${token}`));
 
     expect(response.status).toBe(200);
-    expect(tx.liveViewerSession.update).toHaveBeenCalledOnce();
+    // A14-08: still holding its seat, so extended by the conditional update of its own row, without the seat lock.
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledOnce();
+    expect(tx.liveViewerSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", tokenHash: hashLiveViewerToken(token) }),
+    }));
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
     expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
     expect(verifyLiveViewerPass(setCookieValue(response, liveViewerPassCookieName("live-1")), {
@@ -201,6 +221,7 @@ describe("POST /api/live-admission", () => {
     expect(response.status).toBe(200);
     expect(tx.liveViewerSession.findUnique).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+    expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
     const issued = setCookieValue(response, liveViewerSessionCookieName("live-1"));
     expect(issued).toMatch(/^[A-Za-z0-9_-]{43}$/u);
@@ -236,7 +257,11 @@ describe("POST /api/live-admission", () => {
     expect(setCookieValue(first, liveViewerSessionCookieName("live-2"))).toBeNull();
     expect(setCookieValue(second, liveViewerSessionCookieName("live-1"))).toBeNull();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
-    expect(tx.liveViewerSession.update).toHaveBeenCalledTimes(2);
+    // A14-08: each extended by the conditional update of its own row of its own Live.
+    expect(tx.liveViewerSession.updateMany.mock.calls.map(([args]) => (args as { where: object }).where)).toEqual([
+      expect.objectContaining({ id: "session-1", liveId: "live-1", tokenHash: hashLiveViewerToken(tokenOne) }),
+      expect.objectContaining({ id: "session-2", liveId: "live-2", tokenHash: hashLiveViewerToken(tokenTwo) }),
+    ]);
   });
 
   it("maps viewer and credits quota failures to a bounded unavailable response", async () => {
@@ -308,7 +333,7 @@ describe("POST /api/live-admission", () => {
       ...replay,
       video: { ...runtimeReadyContent.video, durationSec: 60 },
     };
-    db.live.findFirst.mockResolvedValue(completed);
+    reconcileLive.findFirst.mockResolvedValue(completed);
     db.live.updateMany.mockResolvedValue({ count: 1 });
     tx.live.findFirst.mockResolvedValue({ ...completed, status: "ended", endedAt: completionAt });
 
@@ -362,7 +387,7 @@ describe("POST /api/live-admission", () => {
       // The same Live after it ended, admitted to its replay: attendance only, no watch time.
       db.$queryRaw.mockClear();
       const ended = { ...runtimeReadyContent, status: "ended", endedAt: new Date(Date.now() - 60_000) };
-      db.live.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", ...ended });
+      reconcileLive.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", ...ended });
       tx.live.findFirst.mockResolvedValue({ id: "live-1", vendorId: "vendor-1", quotaPolicy: { version: 1, affiliateMode: "enabled", maxConcurrentViewers: 2, stopWhenCreditsBelow: 100 }, ...ended });
       expect((await POST(request("POST", undefined, registrationCookie()))).status).toBe(200);
       expect(statements().some((statement) => statement.sql.includes('INSERT INTO "LiveRegistrationAttendance"'))).toBe(true);
@@ -450,7 +475,7 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     }));
     expect(tx.liveViewerSession.count).not.toHaveBeenCalled();
     expect(tx.liveViewerSession.create).not.toHaveBeenCalled();
-    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted" });
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
     expect(setCookieValue(response, liveViewerSessionCookieName("live-1"))).toBe(token);
     expect(verifyLiveViewerPass(setCookieValue(response, liveViewerPassCookieName("live-1")), {
       vendorId: "vendor-1", liveId: "live-1", admissionToken: token,
@@ -470,8 +495,9 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     expect(response.status).toBe(200);
     expect(limiterCalls()).toEqual([["live-admission", 120, 60_000]]);
     expect(rateLimit.checkRateLimits).not.toHaveBeenCalled();
-    expect(tx.liveViewerSession.updateMany).not.toHaveBeenCalled();
-    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "Serializable" });
+    // No renewal of the pass's session ("session-7"): only the first entry's own-row extension (A14-08).
+    expect(tx.liveViewerSession.updateMany.mock.calls.map(([args]) => (args as { where: { id: string } }).where.id)).toEqual(["session-1"]);
+    expect((db.$transaction.mock.calls[0] as unknown[] | undefined)?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 4_000 });
   });
 
   it("falls back to a counted first entry when the renewing session is gone, under the viewer cap", async () => {
