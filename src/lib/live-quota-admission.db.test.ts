@@ -9,6 +9,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the route runs end to end. Synthetic: monitoring (recorded, never sent),
 // and rate limiting lets everything through except where a test switches on
 // the real in-memory limiter. No provider, e-mail or LINE call.
+/**
+ * A15-04 review MINOR-2: an explicit pool size for this file, instead of
+ * Prisma's default (physical CPUs × 2 + 1, about 9 on a developer machine),
+ * so local runs and CI get the same pool, and it exceeds what any race below
+ * holds at once (MAJOR-1: lock holder + pg_locks poller + 6 entries' reads +
+ * the other Live's entry). Set before the shared client is created.
+ */
+const LIVE_ADMISSION_DB_TEST_CONNECTION_LIMIT = vi.hoisted(() => {
+  const limit = 20;
+  const url = new URL(process.env.DATABASE_URL!);
+  url.searchParams.set("connection_limit", String(limit));
+  process.env.DATABASE_URL = url.toString();
+  return limit;
+});
 const limiter = vi.hoisted(() => ({ real: false }));
 vi.mock("@/lib/rate-limit", async (original) => {
   const actual = await original<typeof import("@/lib/rate-limit")>();
@@ -37,6 +51,7 @@ import {
   LIVE_ADMISSION_SEAT_TIMEOUT_MS,
   liveAdmissionSeatLockKey,
   liveAdmissionSeatQueueCountForTests,
+  liveAdmissionSeatQueueWaitersForTests,
   liveViewerSessionCookieName,
 } from "@/lib/live-quota-admission";
 import { captureOperationalError } from "@/lib/monitoring";
@@ -104,9 +119,10 @@ async function playingLive(maxConcurrentViewers: number) {
 
 type Live = Awaited<ReturnType<typeof playingLive>>;
 
-async function admit(live: Live, cookies: string[] = []) {
+async function admit(live: Live, cookies: string[] = [], signal?: AbortSignal) {
   const response = await POST(new Request(`${APP_URL}/api/live-admission`, {
     method: "POST",
+    ...(signal ? { signal } : {}),
     headers: {
       "content-type": "application/json",
       origin: APP_URL,
@@ -144,9 +160,30 @@ async function warmConnectionPool(connections: number) {
   }
 }
 
+/** Polls `condition` every 10 ms until it holds; fails after `timeoutMs`. */
+async function waitFor(condition: () => Promise<boolean>, timeoutMs = 1_500) {
+  const deadline = performance.now() + timeoutMs;
+  while (!(await condition())) {
+    if (performance.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 /** Codes of the unexpected errors the route reported (and answered as a retryable 500). */
 const reportedErrorCodes = () => vi.mocked(captureOperationalError).mock.calls
   .map(([error]) => String((error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name));
+
+/**
+ * A15-04 review MINOR-2: every reported error with the first 120 characters of
+ * its message, shown only when an assertion on the reported codes fails, so a
+ * stray P2028 tells whether the transaction could not start within `maxWait`
+ * or ran past its `timeout`. Synthetic data only: no id or cookie is in them.
+ */
+const reportedDetails = () => `reported: ${JSON.stringify(vi.mocked(captureOperationalError).mock.calls.map(([error, context]) => ({
+  code: String((error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name),
+  status: (context as { status?: unknown } | undefined)?.status,
+  message: String((error as Error | null)?.message ?? "").slice(0, 400),
+})))}`;
 
 /** Codes of the errors the route answered as an unexpected, retryable 500 (not a busy pool). */
 const reportedFailures = () => vi.mocked(captureOperationalError).mock.calls
@@ -352,6 +389,12 @@ async function holdSeatLock(live: Live) {
 }
 
 describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () => {
+  it("runs on the explicit pool size this file sets, not Prisma's per-machine default (A15-04 review MINOR-2)", async () => {
+    await warmConnectionPool(LIVE_ADMISSION_DB_TEST_CONNECTION_LIMIT);
+    const [row] = await db.$queryRaw<Array<{ open: bigint }>>`SELECT count(*) AS open FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend'`;
+    expect(Number(row!.open)).toBeGreaterThanOrEqual(LIVE_ADMISSION_DB_TEST_CONNECTION_LIMIT);
+  });
+
   it("admits exactly N of 3N simultaneous first entries on each of two Lives, refusing the rest as full", async () => {
     const seats = 10;
     const lives = await Promise.all([playingLive(seats), playingLive(seats)]);
@@ -387,20 +430,34 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
 
   it("answers a first entry that waits past the lock timeout with a retryable 503, while another Live admits at once", async () => {
     const [busyLive, otherLive] = await Promise.all([playingLive(5), playingLive(5)]);
-    await warmConnectionPool(4);
+    // A15-04 review MINOR-2: more than this test ever holds at once (lock holder, the busy
+    // entry's seat transaction, the pg_locks check, the other Live's entry, the direct call).
+    // PostgreSQL times lock_timeout on its wall clock: a database host whose clock steps back
+    // (a Docker Desktop VM resyncing, ~1-2 s every half minute) stretches the real wait past the
+    // 4 s transaction timeout, and the P2028 shown below then says "N ms passed" with N > 4000.
+    await warmConnectionPool(8);
     const releaseLock = await holdSeatLock(busyLive);
     let busy: Awaited<ReturnType<typeof admit>>;
-    let other: Awaited<ReturnType<typeof admit>> & { elapsedMs: number };
+    let other: Awaited<ReturnType<typeof admit>>;
     let busyElapsedMs: number;
+    let busyDoneAt: number;
+    let otherDoneAt: number;
     try {
       const started = performance.now();
-      [busy, other] = await Promise.all([
-        admit(busyLive).then((result) => {
-          busyElapsedMs = performance.now() - started;
-          return result;
-        }),
-        admit(otherLive).then((result) => ({ ...result, elapsedMs: performance.now() - started })),
-      ]);
+      const busyEntry = admit(busyLive).then((result) => {
+        busyDoneAt = performance.now();
+        busyElapsedMs = busyDoneAt - started;
+        return result;
+      });
+      // Review MINOR-2: the other Live starts only once the busy entry waits for the held lock
+      // in the database, so the two never compete to open their transactions.
+      await waitFor(async () => {
+        const [row] = await db.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+        return Number(row!.waiting) === 1;
+      });
+      other = await admit(otherLive);
+      otherDoneAt = performance.now();
+      busy = await busyEntry;
       // The library answers the same wait as admission_busy.
       await expect(admitLiveViewer(db, busyLive)).rejects.toMatchObject({ code: "admission_busy" });
     } finally {
@@ -408,15 +465,18 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
     }
 
     // The waiting one gave up after the lock_timeout, kept its cookies and wrote nothing.
-    expect(busy!).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
+    expect(busy!, reportedDetails()).toMatchObject({ status: 503, retryable: true, clearedPass: false, cookies: [] });
     expect(busyElapsedMs!).toBeGreaterThanOrEqual(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.9);
     expect(busyElapsedMs!).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
-    // Another Live (another vendor) never waits on this Live's lock (review NIT-4: relative, not absolute).
-    expect(other.status).toBe(200);
-    expect(other.elapsedMs).toBeLessThan(busyElapsedMs! * 0.75);
+    // Another Live (another vendor) never waits on this Live's lock nor in its queue. The lock
+    // stays held until both answered, so waiting for it would have ended in a 503; queueing
+    // behind the busy entry would have started only after it gave up. A15-04 (review NIT-4):
+    // an order (it answered while the busy one still waited), not a fraction of the busy wait.
+    expect(other!.status, reportedDetails()).toBe(200);
+    expect(otherDoneAt!).toBeLessThan(busyDoneAt!);
     // Review MINOR-2: reported as a busy seat lock (throttled: once for both), not as an unexpected error.
-    expect(reportedFailures()).toEqual([]);
-    expect(reportedErrorCodes()).toEqual(["LOCK_TIMEOUT"]);
+    expect(reportedFailures(), reportedDetails()).toEqual([]);
+    expect(reportedErrorCodes(), reportedDetails()).toEqual(["LOCK_TIMEOUT"]);
     expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
     // Once the lock is free the same Live admits again.
     expect((await admit(busyLive)).status).toBe(200);
@@ -447,17 +507,112 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
     expect(renewal!.status).toBe(200);
     expect(tokenOf(live, reentry!.cookies)).toBe(token);
     expect(tokenOf(live, renewal!.cookies)).toBe(token);
-    // Neither waited for the held lock (it would have taken the whole lock_timeout and answered 503).
-    expect(reentry!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
-    expect(renewal!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS * 0.75);
+    // Neither waited for the held lock: the lock is held throughout, so any wait for it lasts
+    // the whole lock_timeout and answers 503. A15-04 (review NIT-4): that bound itself, not a
+    // fraction of it, so a slow machine cannot fail it while it still catches every wait.
+    expect(reentry!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS);
+    expect(renewal!.elapsedMs).toBeLessThan(LIVE_ADMISSION_SEAT_LOCK_TIMEOUT_MS);
     expect((await sessionOf(token)).expiresAt.getTime()).toBeGreaterThan(before.expiresAt.getTime());
     expect(reportedErrorCodes()).toEqual([]);
     expect(await activeSessions(live)).toBe(1);
   });
 
+  it("opens one transaction per first entry of a returning viewer: none before queueing when its cookie holds no seat (A15-04 NIT-A)", async () => {
+    const live = await playingLive(5);
+    const cookieOf = (cookies: string[]) => cookies.filter((cookie) => cookie.startsWith(`${liveViewerSessionCookieName(live.liveId)}=`));
+    const viewer = await admit(live);
+    const token = tokenOf(live, viewer.cookies);
+    const spy = vi.spyOn(db, "$transaction");
+    try {
+      // A released cookie: no row any more. Only the seat transaction, with a new token.
+      await db.liveViewerSession.deleteMany({ where: { tokenHash: hashLiveViewerToken(token) } });
+      const released = await admit(live, cookieOf(viewer.cookies));
+      expect(released.status).toBe(200);
+      const newToken = tokenOf(live, released.cookies);
+      expect(newToken).not.toBe(token);
+      expect(spy).toHaveBeenCalledOnce();
+
+      // Its row expired: revived in the seat transaction alone, keeping its token.
+      await db.liveViewerSession.update({ where: { tokenHash: hashLiveViewerToken(newToken) }, data: { expiresAt: fromNow(-1_000) } });
+      spy.mockClear();
+      const revived = await admit(live, cookieOf(released.cookies));
+      expect(revived.status).toBe(200);
+      expect(tokenOf(live, revived.cookies)).toBe(newToken);
+      expect(spy).toHaveBeenCalledOnce();
+
+      // Its row holds its seat: extended in the one short transaction of its own.
+      spy.mockClear();
+      const kept = await admit(live, cookieOf(revived.cookies));
+      expect(kept.status).toBe(200);
+      expect(tokenOf(live, kept.cookies)).toBe(newToken);
+      expect(spy).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reportedErrorCodes()).toEqual([]);
+    expect(await activeSessions(live)).toBe(1);
+    expect(await db.liveViewerSession.count({ where: live })).toBe(1);
+  });
+
+  it("lets a first entry whose client leaves while it waits in memory leave at once and never take a seat (A15-04 NIT-B)", async () => {
+    const live = await playingLive(5);
+    await warmConnectionPool(4);
+    // A15-04 review MINOR-1: the head's turn is held by a gate the test opens, in front of its
+    // seat transaction, instead of a held database lock. It holds no lock and no connection,
+    // so no lock_timeout or machine speed decides the outcome; the leaver queues behind it.
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    let headAtGate!: () => void;
+    const headWaiting = new Promise<void>((resolve) => { headAtGate = resolve; });
+    const original = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(db, "$transaction").mockImplementationOnce((async (...args: unknown[]) => {
+      headAtGate();
+      await gate;
+      return original(...args);
+    }) as never);
+    const controller = new AbortController();
+    let head: Promise<Awaited<ReturnType<typeof admit>>>;
+    let leaver: Awaited<ReturnType<typeof admit>>;
+    let waitingBeforeAbort: number;
+    let waitingAfterAbort: number;
+    let transactionsWhileQueued: number;
+    try {
+      head = admit(live);
+      await headWaiting;
+      // The next one waits in memory behind the head, then its client goes away.
+      const leaving = admit(live, [], controller.signal);
+      // Bounded well below the head's lease (LIVE_ADMISSION_SEAT_LEASE_MS, 7 s).
+      await waitFor(async () => liveAdmissionSeatQueueWaitersForTests() === 1, 5_000);
+      waitingBeforeAbort = liveAdmissionSeatQueueWaitersForTests();
+      controller.abort();
+      waitingAfterAbort = liveAdmissionSeatQueueWaitersForTests();
+      leaver = await leaving;
+      transactionsWhileQueued = spy.mock.calls.length;
+    } finally {
+      openGate();
+    }
+    const headResult = await head!;
+    spy.mockRestore();
+
+    // Removed from the queue as the signal aborted, answered without the head moving.
+    expect(waitingBeforeAbort!).toBe(1);
+    expect(waitingAfterAbort!).toBe(0);
+    expect(leaver!).toMatchObject({ status: 503, retryable: true, cookies: [] });
+    // It never opened a seat transaction: the only one so far is the head's, still at its gate.
+    expect(transactionsWhileQueued!).toBe(1);
+    // Once the gate opens the head takes its seat; the leaver took none.
+    expect(headResult, reportedDetails()).toMatchObject({ status: 200 });
+    expect(await db.liveViewerSession.count({ where: live })).toBe(1);
+    // A closed tab is not load: nothing reported for it.
+    expect(reportedErrorCodes(), reportedDetails()).toEqual([]);
+    expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
   it("keeps at most one first entry per Live waiting in the database, the rest in memory (review MAJOR-1)", async () => {
     const [busyLive, otherLive] = await Promise.all([playingLive(10), playingLive(10)]);
-    await warmConnectionPool(8);
+    // A15-04 review MINOR-2: more than the race holds at once (lock holder, pg_locks poller,
+    // the six entries' reads and seat transaction, the other Live's entry).
+    await warmConnectionPool(12);
     const releaseLock = await holdSeatLock(busyLive);
     let polling = true;
     let mostWaiting = 0;
@@ -483,10 +638,10 @@ describe("first entries under each Live's seat lock on PostgreSQL (A14-08)", () 
     }
 
     expect(mostWaiting).toBe(1);
-    expect(other!.status).toBe(200);
-    for (const entry of burst!) expect(entry).toMatchObject({ status: 503, retryable: true, clearedPass: false });
-    expect(reportedFailures()).toEqual([]);
-    expect(new Set(reportedErrorCodes())).toEqual(new Set(["LOCK_TIMEOUT", "QUEUE_TIMEOUT"]));
+    expect(other!.status, reportedDetails()).toBe(200);
+    for (const entry of burst!) expect(entry, reportedDetails()).toMatchObject({ status: 503, retryable: true, clearedPass: false });
+    expect(reportedFailures(), reportedDetails()).toEqual([]);
+    expect(new Set(reportedErrorCodes()), reportedDetails()).toEqual(new Set(["LOCK_TIMEOUT", "QUEUE_TIMEOUT"]));
     expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
     expect(await db.liveViewerSession.count({ where: busyLive })).toBe(0);
     expect((await admit(busyLive)).status).toBe(200);

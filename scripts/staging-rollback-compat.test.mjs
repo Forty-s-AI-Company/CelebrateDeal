@@ -436,6 +436,28 @@ test("dropping a unique index created anywhere in the history blocks; a non-uniq
   assert.equal(checkRollbackTarget({ sourceSha: plain, targetSha: indexed, git: world.git }).blocked, false);
 });
 
+test("a foreign key to a changeable column of an existing table needs ON UPDATE CASCADE (A15-05)", () => {
+  const NEW = 'CREATE TABLE "N" ("id" TEXT NOT NULL, "vendorId" TEXT NOT NULL);';
+  const U = "FOREIGN_KEY_NO_UPDATE_CASCADE";
+  const fk = (referenced, onUpdate) => `${NEW} ALTER TABLE "N" ADD CONSTRAINT "N_fkey" FOREIGN KEY ("vendorId", "slug") REFERENCES "Vendor"(${referenced}) ON DELETE CASCADE${onUpdate ? ` ${onUpdate}` : ""};`;
+  // Positive: no ON UPDATE (NO ACTION by default), or one that is not CASCADE.
+  for (const onUpdate of ["", "ON UPDATE NO ACTION", "ON UPDATE RESTRICT", "ON UPDATE SET NULL", "ON UPDATE SET DEFAULT"]) {
+    assert.deepEqual(destructiveFindings(fk('"id", "slug"', onUpdate)), [U], onUpdate || "no ON UPDATE");
+  }
+  assert.deepEqual(destructiveFindings(`${NEW} CREATE TABLE "M" ("vendorId" TEXT REFERENCES "Vendor"("slug") ON DELETE CASCADE);`), [U]);
+  assert.deepEqual(destructiveFindings('ALTER TABLE "Live" ADD COLUMN "k" TEXT REFERENCES "Video"("customerKeyHash") ON DELETE CASCADE ON UPDATE NO ACTION;'), [U]);
+  // Reported together with the restricting delete.
+  assert.deepEqual(destructiveFindings(`${NEW} ALTER TABLE "N" ADD CONSTRAINT "f" FOREIGN KEY ("a") REFERENCES "Vendor"("slug") ON DELETE RESTRICT;`), [U, "FOREIGN_KEY_RESTRICT_EXISTING_TABLE"]);
+  // Negative: ON UPDATE CASCADE (either order), only the primary key or the tenant column, a new table.
+  assert.deepEqual(destructiveFindings(fk('"id", "slug"', "ON UPDATE CASCADE")), []);
+  assert.deepEqual(destructiveFindings(`${NEW} CREATE TABLE "M" ("vendorId" TEXT REFERENCES "Vendor"("slug") ON UPDATE CASCADE ON DELETE CASCADE);`), []);
+  assert.deepEqual(destructiveFindings(`${NEW} ALTER TABLE "N" ADD CONSTRAINT "f" FOREIGN KEY ("vendorId", "primaryPaymentTransactionId", "id") REFERENCES "CommerceOrder"("vendorId", "primaryPaymentTransactionId", "id") ON DELETE CASCADE ON UPDATE CASCADE;`), []);
+  assert.deepEqual(destructiveFindings(`${NEW} ALTER TABLE "N" ADD CONSTRAINT "f" FOREIGN KEY ("vendorId", "id") REFERENCES "Live"("vendorId", "id") ON DELETE CASCADE ON UPDATE NO ACTION;`), []);
+  assert.deepEqual(destructiveFindings(`${NEW} ALTER TABLE "N" ADD CONSTRAINT "f" FOREIGN KEY ("liveId") REFERENCES "Live"("id") ON DELETE CASCADE;`), []);
+  assert.deepEqual(destructiveFindings(`${NEW} ALTER TABLE "N" ADD CONSTRAINT "f" FOREIGN KEY ("liveId") REFERENCES "Live" ON DELETE CASCADE;`), []);
+  assert.deepEqual(destructiveFindings('CREATE TABLE "Coupon" ("id" TEXT, "slug" TEXT UNIQUE); CREATE TABLE "Redemption" ("slug" TEXT REFERENCES "Coupon"("slug") ON DELETE CASCADE);'), []);
+});
+
 test("a rewritten migration, a missing registry or too many migrations in between fail closed", () => {
   const edited = standardHistory();
   edited.write(migration("20261201000000_add_table"), 'CREATE TABLE "Note" ("id" TEXT);\n');

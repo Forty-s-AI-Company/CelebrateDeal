@@ -24,7 +24,8 @@ const db = {
     updateMany: vi.fn(),
   },
   $transaction: vi.fn(async (callback: (transaction: typeof tx) => unknown) => callback(tx)),
-  liveViewerSession: { deleteMany: vi.fn() },
+  // A15-04 (NIT-A): a first entry reads its own row through the plain client.
+  liveViewerSession: { findUnique: tx.liveViewerSession.findUnique, deleteMany: vi.fn() },
   paymentMethodReference: tx.paymentMethodReference,
   vendor: tx.vendor,
   vendorUsageLimit: tx.vendorUsageLimit,
@@ -516,6 +517,25 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
     expect(refused.status).toBe(429);
     await expect(refused.json()).resolves.toEqual({ error: "Playback temporarily unavailable", retryable: false });
     expect(refused.headers.getSetCookie().find((cookie) => cookie.startsWith(`${liveViewerPassCookieName("live-1")}=`))).toMatch(/Max-Age=0/iu);
+  });
+
+  it("hands the request's abort signal to a first entry only, so a client that left stops waiting for a seat (A15-04 NIT-B)", async () => {
+    const renewal = request("POST", undefined, viewerCookies({ token: "R".repeat(43) }));
+    expect((await POST(renewal)).status).toBe(200);
+    expect(admission.admitLiveViewer).toHaveBeenCalledOnce();
+    expect(admission.admitLiveViewer.mock.calls[0]![1]).toMatchObject({ renewal: { viewerSessionId: "session-7" } });
+    expect(admission.admitLiveViewer.mock.calls[0]![1]).not.toHaveProperty("signal");
+
+    const firstEntry = request();
+    expect((await POST(firstEntry)).status).toBe(200);
+    expect(admission.admitLiveViewer).toHaveBeenCalledTimes(2);
+    expect((admission.admitLiveViewer.mock.calls[1]![1] as { signal?: unknown }).signal).toBe(firstEntry.signal);
+
+    // A renewal whose session is gone continues as a first entry with the signal too.
+    tx.liveViewerSession.updateMany.mockResolvedValueOnce({ count: 0 });
+    const fallback = request("POST", undefined, viewerCookies({ token: "R".repeat(43) }));
+    expect((await POST(fallback)).status).toBe(200);
+    expect((admission.admitLiveViewer.mock.calls[3]![1] as { signal?: unknown }).signal).toBe(fallback.signal);
   });
 
   it("refuses a renewal at once when an entitlement ends, clearing the pass", async () => {

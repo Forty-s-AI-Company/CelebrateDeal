@@ -61,6 +61,24 @@ const SEAT_TRANSACTION_OPTIONS = {
  */
 export const LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS = 2_000;
 export const LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS = 100;
+/**
+ * A15-04 (A14-08 recheck MINOR-A): the turn of the first entry at the head of
+ * a Live's in-memory queue is a lease. A healthy seat transaction ends within
+ * its Prisma bounds: at most `maxWait` for a connection, then at most
+ * `timeout` for the whole transaction (the lock wait included); the extra
+ * second covers the closing round trip and a busy event loop. A turn still
+ * running after that is stuck on a query Prisma does not interrupt (for
+ * example a half-open socket): the next one in line starts anyway, so one
+ * stuck request no longer holds every first entry of its Live on this
+ * instance until the operating system's TCP timeout. Safe because the queue
+ * only spares connections: the seat itself is still decided under the Live's
+ * advisory lock in the database (takeSeat). Each expired lease lets one more
+ * operation run, so one more connection may wait for that lock; while turn
+ * after turn stalls (for example a half-open path to the pooler), how many
+ * run at once is bounded by the instance's connection pool (later ones get
+ * P2028 after `maxWait`), never by anything the viewer cap relies on.
+ */
+export const LIVE_ADMISSION_SEAT_LEASE_MS = LIVE_ADMISSION_SEAT_MAX_WAIT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS + 1_000;
 const LIVE_ADMISSION_SEAT_LOCK_NAMESPACE = "live-admission-seat:";
 /**
  * A12-05 review m-1: a viewer session closer than this to its end no longer
@@ -128,6 +146,13 @@ type AdmissionInput = {
    * system clock, or to `now` when a test fixes `now`; never earlier than `now`.
    */
   clock?: () => Date;
+  /**
+   * A15-04 (A14-08 recheck NIT-B): the request's abort signal (the route
+   * passes `request.signal`, which Next.js aborts when the client goes away).
+   * A first entry whose client left while it waited in the seat queue leaves
+   * the queue and never takes a seat. Nothing else reads it.
+   */
+  signal?: AbortSignal | null;
 };
 
 type LiveViewerSessionIdentity = {
@@ -269,6 +294,15 @@ type AdmissionReader = Pick<
  * old values (review NIT-2), until each one's next renewal (every 30 s) runs
  * the same checks again; the heartbeat (/api/stream-usage) checks too.
  * Accepted like A13-07 NIT-1. The count itself always runs under the seat lock.
+ *
+ * A15-04 decided against running the independent reads in parallel (A14-08
+ * review NIT-3): the only read that needs nothing of the Live is the vendor's
+ * usage (then its stream minutes). Reading it alongside the Live would give up
+ * "a refused Live (waiting room, ended, not publish-ready) or a missing payment
+ * method does no quota read", and would make every first entry hold two pooled
+ * connections at once during a burst, when the pool is the scarce resource
+ * (review MAJOR-1). The saved round trips lie outside the seat lock, so they
+ * would not raise how fast one Live admits.
  */
 async function checkAdmissionEntitlements(tx: AdmissionReader, input: AdmissionInput, now: Date) {
   const live = await tx.live.findFirst({
@@ -382,8 +416,8 @@ export function liveAdmissionSeatLockKey(vendorId: string, liveId: string) {
   return `${LIVE_ADMISSION_SEAT_LOCK_NAMESPACE}${vendorId}:${liveId}`;
 }
 
-/** This admission token's own session row of this exact vendor/live, or null. */
-async function readOwnSession(tx: Prisma.TransactionClient, input: AdmissionInput, tokenHash: string) {
+/** This admission token's own session row of this exact vendor/live, or null. Read-only: a transaction or the plain client. */
+async function readOwnSession(tx: Pick<Prisma.TransactionClient, "liveViewerSession">, input: AdmissionInput, tokenHash: string) {
   const existing = await tx.liveViewerSession.findUnique({
     where: { tokenHash },
     select: { id: true, vendorId: true, liveId: true, expiresAt: true },
@@ -443,21 +477,35 @@ async function extendHeldSeat(
  * Live (withSeatQueue), so per instance only one of them at a time holds a
  * pooled connection while it waits in the database. A wait longer than the
  * lock timeout aborts the transaction (55P03) and answers `admission_busy`.
+ *
+ * A15-04 (A14-08 recheck NIT-A): its own row is looked up with the plain
+ * client, so a token without a row of this Live (an expired or released
+ * cookie) or a row that no longer holds its seat goes to the queue without
+ * opening a transaction first. Only a row that still holds its seat opens the
+ * short transaction that extends it. That extension stays inside an
+ * interactive transaction on purpose: its decision time is read inside the
+ * callback, after the connection was granted, so "time read → commit" is
+ * bounded by the transaction timeout (review NIT-1). A plain `updateMany`
+ * would read the time before waiting for a pooled connection (up to the
+ * pool timeout), and could then revive a row whose seat went to someone else.
  */
 async function admitFirstEntry(db: PrismaClient, input: AdmissionInput, maxConcurrentViewers: number, now: Date) {
   const requestedToken = isValidViewerToken(input.token) ? input.token : null;
   const tokenHash = requestedToken ? hashLiveViewerToken(requestedToken) : null;
   let hadOwnRow = false;
   if (requestedToken && tokenHash) {
-    // Its own row still holding its seat: extended without queueing or the lock.
-    const kept = await db.$transaction(async (tx) => {
-      const own = await readOwnSession(tx, input, tokenHash);
-      hadOwnRow = own !== null;
-      return own ? extendHeldSeat(tx, input, own, requestedToken, now) : null;
-    }, SEAT_TRANSACTION_OPTIONS);
-    if (kept) return kept;
+    const own = await readOwnSession(db, input, tokenHash);
+    hadOwnRow = own !== null;
+    // Its own row still holding its seat: extended without queueing or the
+    // lock. The update's own condition on the current row decides; a row
+    // this earlier read skips is read again under the seat lock (takeSeat),
+    // so a stale read only changes which path serves it.
+    if (own && holdsSeat(own, seatDecisionTime(input, now))) {
+      const kept = await db.$transaction((tx) => extendHeldSeat(tx, input, own, requestedToken, now), SEAT_TRANSACTION_OPTIONS);
+      if (kept) return kept;
+    }
   }
-  return withSeatQueue(liveAdmissionSeatLockKey(input.vendorId, input.liveId), () => takeSeat(db, input, maxConcurrentViewers, now, {
+  return withSeatQueue(liveAdmissionSeatLockKey(input.vendorId, input.liveId), input.signal ?? null, () => takeSeat(db, input, maxConcurrentViewers, now, {
     requestedToken,
     tokenHash,
     hadOwnRow,
@@ -493,14 +541,74 @@ export function liveAdmissionSeatQueueCountForTests() {
   return seatQueues.size;
 }
 
+/** Test helper (A15-04): how many first entries wait in memory, over every Live. */
+export function liveAdmissionSeatQueueWaitersForTests() {
+  let waiting = 0;
+  for (const queue of seatQueues.values()) waiting += queue.waiters.length;
+  return waiting;
+}
+
+/**
+ * A15-04 review NIT-2: its own error class and message, so a stalled turn
+ * never reads as a busy seat in monitoring (no request was refused).
+ */
+class LiveAdmissionSeatTurnStalledError extends Error {
+  public readonly code = "LEASE_EXPIRED";
+
+  constructor() {
+    super("live admission seat queue turn stalled past its lease: LEASE_EXPIRED");
+    this.name = "LiveAdmissionSeatTurnStalledError";
+  }
+}
+
+/**
+ * A15-04: the turn at the head of a Live's queue outlived its lease (MINOR-A)
+ * and the next one in line was started anyway. Reported throttled under its
+ * own key, with a fixed reason only.
+ */
+function reportSeatTurnStalled() {
+  captureThrottledOperationalError("live_admission_seat_queue_stalled", new LiveAdmissionSeatTurnStalledError(), {
+    source: "live_admission",
+    operation: "seat_queue",
+    status: "stalled",
+    reason: "LEASE_EXPIRED",
+  });
+}
+
+/**
+ * A15-04 (NIT-B): the client of this first entry went away before it took a
+ * seat. Answered like a busy seat (the client no longer reads the answer) and
+ * not reported: a closed tab is not load.
+ */
+function clientGone() {
+  return new LiveQuotaAdmissionError("admission_busy");
+}
+
 /**
  * Runs `operation` once no other first entry of this Live (on this instance)
  * is at the seat lock, in arrival order. A request waits at most
  * LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS and is refused at once when
  * LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS are already waiting; either answers
  * `admission_busy` (503, retryable). Waiting holds no database connection.
+ *
+ * A15-04:
+ * - Lease (MINOR-A): a turn is handed to the next one in line when its
+ *   operation ends, or after LIVE_ADMISSION_SEAT_LEASE_MS if it has not ended
+ *   by then, whichever comes first; `handedOver` makes it exactly once, so a
+ *   stuck operation that ends late hands over nothing (the queue may belong
+ *   to its successors by then). The lease timer is cleared at the handover
+ *   and is unref'd, so it never keeps an instance alive. Only an expired lease
+ *   lets operations of one Live overlap on this instance: each expiry adds
+ *   one, and while turns keep stalling the overlap is bounded by the
+ *   connection pool (review NIT-1). Every one of them still takes the seat
+ *   only under the Live's advisory lock (takeSeat), so the viewer cap stays
+ *   exact, as it does across instances.
+ * - Abort (NIT-B): a waiter whose `signal` aborts leaves the queue at once and
+ *   never runs; one that is aborted by the time its turn comes passes the
+ *   turn on without running.
  */
-async function withSeatQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {
+async function withSeatQueue<T>(key: string, signal: AbortSignal | null, operation: () => Promise<T>): Promise<T> {
+  if (signal?.aborted) throw clientGone();
   let queue = seatQueues.get(key);
   if (!queue) {
     queue = { running: false, waiters: [] };
@@ -510,33 +618,55 @@ async function withSeatQueue<T>(key: string, operation: () => Promise<T>): Promi
   if (current.running) {
     if (current.waiters.length >= LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS) throw seatBusy("QUEUE_FULL");
     await new Promise<void>((resolve, reject) => {
+      const stopWaiting = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const leave = (error: Error) => {
+        stopWaiting();
+        const index = current.waiters.indexOf(waiter);
+        if (index >= 0) current.waiters.splice(index, 1);
+        reject(error);
+      };
       const waiter = {
         start: () => {
-          clearTimeout(timer);
+          stopWaiting();
           resolve();
         },
       };
-      const timer = setTimeout(() => {
-        const index = current.waiters.indexOf(waiter);
-        if (index >= 0) current.waiters.splice(index, 1);
-        reject(seatBusy("QUEUE_TIMEOUT"));
-      }, LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS);
+      const onAbort = () => leave(clientGone());
+      const timer = setTimeout(() => leave(seatBusy("QUEUE_TIMEOUT")), LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS);
       current.waiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
     // Handed over by the previous request: `running` stayed true.
   } else {
     current.running = true;
   }
-  try {
-    return await operation();
-  } finally {
+
+  let handedOver = false;
+  const handOver = () => {
+    if (handedOver) return;
+    handedOver = true;
+    clearTimeout(lease);
     const next = current.waiters.shift();
     if (next) {
       next.start();
     } else {
       current.running = false;
-      seatQueues.delete(key);
+      if (seatQueues.get(key) === current) seatQueues.delete(key);
     }
+  };
+  const lease = setTimeout(() => {
+    reportSeatTurnStalled();
+    handOver();
+  }, LIVE_ADMISSION_SEAT_LEASE_MS);
+  lease.unref?.();
+  try {
+    if (signal?.aborted) throw clientGone();
+    return await operation();
+  } finally {
+    handOver();
   }
 }
 
