@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   updateQuestions: vi.fn(),
   updateQuestion: vi.fn(),
   captureOperationalError: vi.fn(),
+  drawLock: vi.fn(),
 }));
 
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertSecurity }));
@@ -72,6 +73,7 @@ beforeEach(() => {
     liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValue([]), updateMany: mocks.updateRun },
     liveInteractionResponse: { findFirst: mocks.findResponses, findMany: mocks.findResponses, updateMany: mocks.updateResponse },
     paymentTransaction: { findMany: mocks.findPayments },
+    $executeRaw: mocks.drawLock,
     liveQuestion: { findFirst: mocks.findQuestion, updateMany: mocks.updateQuestions, update: mocks.updateQuestion },
   }));
   mocks.findQuestion.mockResolvedValue({ id: "q-1", liveId: "live-1", status: "pending" });
@@ -130,6 +132,15 @@ describe("Live Studio advanced interaction actions", () => {
     form.set("runId", "run-1");
     const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, form);
     expect(result).toMatchObject({ status: "success", runId: "run-1" });
+    // A15-02: draws of one vendor's Live take turns on a transaction-scoped lock, taken after the
+    // vendor-bound run read (it supplies liveId) and before any write. The order against the
+    // earlier-winners read is checked in the A10-03 previous-winner test below.
+    expect(mocks.drawLock).toHaveBeenCalledOnce();
+    const [lockSql, ...lockValues] = mocks.drawLock.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    expect(lockSql.join("?")).toBe("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))");
+    expect(lockValues).toEqual(["live-lucky-draw:vendor-1:live-1"]);
+    expect(mocks.findRun.mock.invocationCallOrder[0]).toBeLessThan(mocks.drawLock.mock.invocationCallOrder[0]!);
+    expect(mocks.drawLock.mock.invocationCallOrder[0]).toBeLessThan(mocks.updateRun.mock.invocationCallOrder[0]!);
     expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: "run-1", vendorId: "vendor-1", winnerResponseId: null },
       data: expect.objectContaining({ winnerResponseId: "response-1", status: "closed" }),
@@ -160,6 +171,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: vi.fn().mockResolvedValue([]), updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: mocks.findResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     });
 
     it("re-runs the whole draw after a serialization failure and reports only the committed attempt", async () => {
@@ -210,6 +222,31 @@ describe("Live Studio advanced interaction actions", () => {
       expect(mocks.transaction).toHaveBeenCalledTimes(2);
       expect(mocks.updateRun).not.toHaveBeenCalled();
       expect(mocks.audit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["P2028", "Transaction API error: Transaction already closed: A query cannot be executed on an expired transaction. The timeout for this transaction was 5000 ms"],
+      ["P2024", "Timed out fetching a new connection from the connection pool."],
+    ])("answers the busy message without a retry or audit when the queued draw hits %s (A15-02 review MINOR-1)", async (code, message) => {
+      mocks.transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError(message, { code, clientVersion: Prisma.prismaVersion.client }));
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      // Not re-run: the draw holding the lock may still be running.
+      expect(mocks.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+        expect.objectContaining({ code }),
+        { source: "live_lucky_draw", operation: "draw", status: "db_busy" },
+      );
+    });
+
+    it("still answers the busy message when monitoring itself fails on a busy database", async () => {
+      mocks.transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("expired transaction", { code: "P2028", clientVersion: Prisma.prismaVersion.client }));
+      mocks.captureOperationalError.mockImplementationOnce(() => { throw new Error("monitoring down"); });
+
+      await expect(drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm())).resolves.toMatchObject({ status: "error" });
     });
 
     it("does not retry other errors", async () => {
@@ -265,6 +302,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-1");
@@ -296,6 +334,7 @@ describe("Live Studio advanced interaction actions", () => {
       liveInteractionRun: { findFirst: mocks.findRun, findMany: findPreviousRuns, updateMany: mocks.updateRun },
       liveInteractionResponse: { findFirst: mocks.findResponses, findMany: findPreviousResponses, updateMany: mocks.updateResponse },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-2");
@@ -304,6 +343,10 @@ describe("Live Studio advanced interaction actions", () => {
     expect(mocks.updateRun).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ winnerResponseId: "anonymous-entry" }),
     }));
+    // A15-02 (review NIT-3): the draw lock is held before the earlier winners are read.
+    expect(mocks.drawLock).toHaveBeenCalledOnce();
+    expect(mocks.drawLock.mock.calls[0]?.slice(1)).toEqual(["live-lucky-draw:vendor-1:live-1"]);
+    expect(mocks.drawLock.mock.invocationCallOrder[0]).toBeLessThan(findPreviousRuns.mock.invocationCallOrder[0]!);
     // Both reads stay inside this vendor and this Live.
     expect(findPreviousRuns).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ vendorId: "vendor-1", liveId: "live-1", eventType: "lucky_draw" }),
@@ -343,6 +386,7 @@ describe("Live Studio advanced interaction actions", () => {
         updateMany: mocks.updateResponse,
       },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-4");
@@ -374,6 +418,7 @@ describe("Live Studio advanced interaction actions", () => {
         updateMany: mocks.updateResponse,
       },
       paymentTransaction: { findMany: mocks.findPayments },
+      $executeRaw: mocks.drawLock,
     }));
     const form = new FormData();
     form.set("runId", "run-3");

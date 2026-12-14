@@ -37,7 +37,7 @@ import {
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 import { captureOperationalError } from "@/lib/monitoring";
 import { revokeStudentPortalSessions } from "@/lib/student-portal-auth";
-import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
+import { isTransientDbBusy, isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 import { canTransitionLiveQuestionStatus, LiveQuestionStatusSchema } from "@/lib/live-question";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -234,10 +234,20 @@ export async function moderateLiveQuestionAction(
  * both read the earlier winners. The aborted transaction wrote nothing, and
  * every attempt re-reads the run (`winnerResponseId: null`) and the earlier
  * winners, so a retry can neither draw a run twice nor pick a winner the other
- * round has just drawn (SSI still decides).
+ * round has just drawn (SSI still decides). Draws of one Live take turns on
+ * luckyDrawLockKey, so a retry never starts before the draw of this Live it
+ * lost to has committed.
  */
 const LUCKY_DRAW_ATTEMPTS = 3;
 const LUCKY_DRAW_BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
+
+/**
+ * Transaction-scoped advisory lock key of the draws of one vendor's Live
+ * (A15-02). interaction-actions-draw.db.test.ts looks the waiters up by it.
+ */
+function luckyDrawLockKey(vendorId: string, liveId: string) {
+  return `live-lucky-draw:${vendorId}:${liveId}`;
+}
 
 type LuckyDrawOutcome =
   | { status: "missing" }
@@ -262,6 +272,23 @@ async function drawLuckyDrawWinnerInTransaction(
     include: { responses: { orderBy: { createdAt: "asc" }, select: { id: true, participantHash: true, formSubmissionId: true } } },
   });
   if (!run) return { status: "missing" as const };
+  // A15-02: draws of the same Live take turns. Without this, a draw aborted
+  // by SSI (P2034) could retry before the other draw committed, read the same
+  // stale winners and be aborted again until it ran out of attempts (seen in
+  // CI: the retry backoff is shorter than the other draw's commit). Waiting
+  // here does not refresh this attempt's snapshot (Serializable fixes it at
+  // the first statement), so an attempt that waited for a draw that then
+  // committed is usually still aborted by SSI; but its retry starts only after
+  // that commit and sees the new winner. (When SSI does not abort it, e.g.
+  // neither round excludes earlier winners, the result is still serializable
+  // and correct.) Counting only draws of this Live, each retry follows a
+  // different draw's commit, so three attempts cover three rounds drawn at
+  // once. SSI false positives from other Serializable work (a claim, or
+  // draws of other Lives or vendors sharing a predicate-lock page) are not
+  // ordered by this lock and can still use up attempts, ending in the busy
+  // message. The key is bound to the vendor and to the Live of the run read
+  // above for this vendor.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${luckyDrawLockKey(vendorId, run.liveId)}, 0))`;
   const runConfig = typeof run.configuration === "object" && run.configuration !== null && !Array.isArray(run.configuration)
     ? run.configuration as Record<string, unknown>
     : {};
@@ -340,9 +367,17 @@ export async function drawLiveInteractionWinnerAction(
       { attempts: LUCKY_DRAW_ATTEMPTS, retryOn: isTransientTransactionConflict },
     );
   } catch (error) {
-    if (!isTransientTransactionConflict(error)) throw error;
+    // A15-02 review MINOR-1: a draw queued behind another draw of this Live
+    // spends that wait inside its own transaction, so a slow holder (e.g. a
+    // large purchased-eligibility check) can push it past Prisma's
+    // interactive-transaction timeout (P2028), or the pool can be exhausted
+    // (P2024). Nothing was committed either way; answer "busy, press again"
+    // like a conflict instead of an error page. Not retried: the holder may
+    // still be running.
+    const busyStatus = isTransientTransactionConflict(error) ? "conflict" : isTransientDbBusy(error) ? "db_busy" : null;
+    if (!busyStatus) throw error;
     try {
-      captureOperationalError(error, { source: "live_lucky_draw", operation: "draw", status: "conflict" });
+      captureOperationalError(error, { source: "live_lucky_draw", operation: "draw", status: busyStatus });
     } catch {
       // Monitoring must never turn a retryable conflict into a 500.
     }
