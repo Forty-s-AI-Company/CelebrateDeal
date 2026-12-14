@@ -68,7 +68,8 @@ const NAME = String.raw`(?:${QUALIFIED}|${PLACEHOLDER})`;
  * A14-04 (A13-01 review MINOR-1, then its own review) added: REVOKE, FORCE ROW LEVEL SECURITY,
  * CREATE/ALTER/DROP POLICY, a foreign key whose ON DELETE is anything but CASCADE pointing at an
  * existing table or at a new table that existing rows cascade into, SET DEFAULT on an existing
- * table, owner or role changes, SET SCHEMA, rules, ENABLE/DISABLE TRIGGER, dropping or changing
+ * table, a foreign key to a column other than id/vendorId of an existing table without ON UPDATE
+ * CASCADE (A15-05), owner or role changes, SET SCHEMA, rules, ENABLE/DISABLE TRIGGER, dropping or changing
  * other objects (sequence, view, domain, extension, ...), ALTER CONSTRAINT, identity or generated
  * changes, and DDL built by string concatenation or with a `%s` placeholder.
  */
@@ -112,8 +113,11 @@ const REVOKE_TABLES = new RegExp(String.raw`REVOKE\b[^;]*?\bON\s+(?:TABLE\s+)?($
 const FK_OPTION = String.raw`(?:MATCH\s+(?:FULL|PARTIAL|SIMPLE)|ON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT)(?:\s*\([^()]*\))?|NOT\s+DEFERRABLE|DEFERRABLE|INITIALLY\s+(?:DEFERRED|IMMEDIATE)|NOT\s+VALID)`;
 /** REFERENCES as a foreign key; `GRANT REFERENCES ON ...` and `REFERENCES (column)` are privileges. */
 const REFERENCES_KEYWORD = /\bREFERENCES\b(?!\s*(?:ON\b|[(,]))/giu;
-const REFERENCES_TARGET = new RegExp(String.raw`REFERENCES\s+(${NAME})\s*(?:\([^()]*\))?((?:\s*${FK_OPTION})*)`, "iuy");
+const REFERENCES_TARGET = new RegExp(String.raw`REFERENCES\s+(${NAME})\s*(\([^()]*\))?((?:\s*${FK_OPTION})*)`, "iuy");
 const ON_DELETE = /\bON\s+DELETE\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT)\b/iu;
+const ON_UPDATE = /\bON\s+UPDATE\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT)\b/iu;
+/** Referenced columns that never change in this schema: the primary key and the tenant column (A15-05). */
+const IMMUTABLE_REFERENCED_COLUMNS = new Set(["id", "vendorId"]);
 const CREATE_UNIQUE_INDEX_KEYWORD = /\bCREATE\s+UNIQUE\s+INDEX\b/giu;
 /** CREATE UNIQUE INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON [ONLY] table (the name is optional in PostgreSQL). */
 const CREATE_UNIQUE_INDEX = new RegExp(String.raw`CREATE\s+UNIQUE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:(?:IF\s+NOT\s+EXISTS\s+)?(${NAME})\s+)?ON\s+(?:ONLY\s+)?(${NAME})`, "iuy");
@@ -245,6 +249,21 @@ function onDeleteAction(options) {
 }
 
 /**
+ * True when a foreign key to an existing table refers to a column older code may change and does not
+ * say ON UPDATE CASCADE: an update of that column then fails (23503) once new rows reference it.
+ * No column list means the primary key. Anything that cannot be read as plain identifiers counts as
+ * mutable (A15-05, A14-04 recheck MINOR-5).
+ */
+function updateMayBeRefused(columns, options) {
+  const action = ON_UPDATE.exec(options ?? "");
+  if (action && /^CASCADE$/iu.test(action[1])) return false;
+  if (!columns) return false;
+  const names = [...columns.slice(1, -1).matchAll(new RegExp(NAME, "gu"))].map((item) => item[0]);
+  if (names.length === 0) return true;
+  return names.some((name) => !IMMUTABLE_REFERENCED_COLUMNS.has(identifierKey(name)));
+}
+
+/**
  * Sorted, unique finding codes for one migration's SQL. `uniqueIndexNames`: the unique indexes the
  * history creates (DROP INDEX of one of them, or of a Prisma `_key` index, is flagged; a non-unique
  * index is not).
@@ -310,7 +329,7 @@ export function destructiveFindings(sql, { uniqueIndexNames = new Set() } = {}) 
     owners.sort((a, b) => a.index - b.index);
     for (const { index, target } of keywordTargets(statement, REFERENCES_KEYWORD, REFERENCES_TARGET)) {
       const owner = owners.filter((item) => item.index < index).at(-1)?.table ?? null;
-      foreignKeys.push({ owner, target: target?.[1] ?? null, action: target ? onDeleteAction(target[2]) : null });
+      foreignKeys.push({ owner, target: target?.[1] ?? null, action: target ? onDeleteAction(target[3]) : null, updateRefused: target ? updateMayBeRefused(target[2], target[3]) : false });
     }
   }
 
@@ -330,6 +349,11 @@ export function destructiveFindings(sql, { uniqueIndexNames = new Set() } = {}) 
   for (const key of foreignKeys) {
     if (key.action === "CASCADE") continue;
     if (key.action === null || !isNew(key.target) || cascaded.has(tableKey(key.target))) found.add("FOREIGN_KEY_RESTRICT_EXISTING_TABLE");
+  }
+  // A foreign key to a column of an existing table that older code may update, without ON UPDATE
+  // CASCADE, makes that update fail (A15-05). A key to a new table is not about old rows.
+  for (const key of foreignKeys) {
+    if (key.updateRefused && !isNew(key.target)) found.add("FOREIGN_KEY_NO_UPDATE_CASCADE");
   }
   return [...found].sort();
 }
