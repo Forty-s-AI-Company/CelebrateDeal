@@ -37,7 +37,7 @@ import {
 import { encryptSensitiveValue } from "@/lib/sensitive-data";
 import { captureOperationalError } from "@/lib/monitoring";
 import { revokeStudentPortalSessions } from "@/lib/student-portal-auth";
-import { isLockWaitGivenUp, isTransientDbBusy, isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
+import { isLockTimeout, isLockWaitGivenUp, isTransientDbBusy, isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 import { canTransitionLiveQuestionStatus, LiveQuestionStatusSchema } from "@/lib/live-question";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -246,7 +246,8 @@ const LUCKY_DRAW_ATTEMPTS = 3;
  * the draw lock used to wait as long as the holder held it (8 s measured with
  * an 8 s holder) and only then fail with P2028, holding a pooled connection.
  * With lock_timeout the wait ends in PostgreSQL (55P03), the transaction rolls
- * back with nothing written, and the merchant sees the busy message.
+ * back with nothing written (a write already made is undone too), and the
+ * merchant sees the busy message.
  */
 const LUCKY_DRAW_TRANSACTION_TIMEOUT_MS = 5_000;
 const LUCKY_DRAW_LOCK_TIMEOUT = "3s";
@@ -292,14 +293,16 @@ async function drawLuckyDrawWinnerInTransaction(
   // committed is usually still aborted by SSI; but its retry starts only after
   // that commit and sees the new winner. (When SSI does not abort it, e.g.
   // neither round excludes earlier winners, the result is still serializable
-  // and correct.) Counting only draws of this Live, each retry follows a
+  // and correct.) Counting only draws of this Live, and only while every draw
+  // releases the lock within LUCKY_DRAW_LOCK_TIMEOUT, each retry follows a
   // different draw's commit, so three attempts cover three rounds drawn at
-  // once; of four or more, at least three succeed and the rest answer the
-  // busy message with nothing written (A16-05 tests). SSI false positives
-  // from other Serializable work (a claim, or draws of other Lives or vendors
-  // sharing a predicate-lock page) are not ordered by this lock and can still
-  // use up attempts, ending in the busy message. The key is bound to the vendor and to the Live of the run read
-  // above for this vendor.
+  // once; of four or more, at least three succeed (A16-05 tests). A holder
+  // slower than the lock timeout (waiters give up, 55P03), a transaction
+  // timeout (P2028), or SSI false positives from other Serializable work (a
+  // claim, or draws of other Lives or vendors sharing a predicate-lock page;
+  // not ordered by this lock) can leave fewer rounds drawn. Every round not
+  // drawn answers the busy message with nothing written. The key is bound to
+  // the vendor and to the Live of the run read above for this vendor.
   // A16-05: bound every lock wait of this transaction (this one and the row
   // locks of the writes below); a separate statement, so it is set before the
   // lock is requested. Transaction-local (`true`), so the pooled connection
@@ -386,8 +389,12 @@ export async function drawLiveInteractionWinnerAction(
   } catch (error) {
     // A15-02 review MINOR-1: a draw queued behind another draw of this Live
     // spends that wait inside its own transaction. A16-05: the wait ends after
-    // LUCKY_DRAW_LOCK_TIMEOUT (55P03; PostgreSQL can also report it as a 57014
-    // cancel, see isLockWaitGivenUp). A slow holder (e.g. a large
+    // LUCKY_DRAW_LOCK_TIMEOUT (55P03, status lock_timeout). A cancelled
+    // statement (57014) is reported apart, as a warning (A16-05 review
+    // MINOR-1, like reportCancelledRuleLockWait): PostgreSQL can report a
+    // lock_timeout that way, but a statement_timeout or pg_cancel_backend
+    // does too, and a slow query that keeps hitting statement_timeout must not
+    // look like lock contention. A slow holder (e.g. a large
     // purchased-eligibility check) can still push the rest of the attempt past
     // Prisma's interactive-transaction timeout (P2028), or the pool can be
     // exhausted (P2024). Nothing was committed in any of these; answer "busy,
@@ -395,10 +402,16 @@ export async function drawLiveInteractionWinnerAction(
     // holder may still be running.
     const busyStatus = isTransientTransactionConflict(error)
       ? "conflict"
-      : isLockWaitGivenUp(error) ? "lock_timeout" : isTransientDbBusy(error) ? "db_busy" : null;
+      : isLockTimeout(error)
+        ? "lock_timeout"
+        : isLockWaitGivenUp(error) ? "lock_wait_cancelled" : isTransientDbBusy(error) ? "db_busy" : null;
     if (!busyStatus) throw error;
     try {
-      captureOperationalError(error, { source: "live_lucky_draw", operation: "draw", status: busyStatus });
+      captureOperationalError(
+        error,
+        { source: "live_lucky_draw", operation: "draw", status: busyStatus },
+        ...(busyStatus === "lock_wait_cancelled" ? [{ level: "warning" as const }] : []),
+      );
     } catch {
       // Monitoring must never turn a retryable conflict into a 500.
     }

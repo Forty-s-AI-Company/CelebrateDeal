@@ -247,24 +247,51 @@ describe("Live Studio advanced interaction actions", () => {
       );
     });
 
+    const rawQueryError = (sqlState: string, message: string) => new Prisma.PrismaClientKnownRequestError(
+      `Raw query failed. Code: \`${sqlState}\`. Message: \`ERROR: ${message}\``,
+      { code: "P2010", clientVersion: Prisma.prismaVersion.client, meta: { code: sqlState, message } },
+    );
+
     it.each([
-      ["55P03", "canceling statement due to lock timeout"],
-      // PostgreSQL can report a lock_timeout as a cancel (see isLockWaitGivenUp).
-      ["57014", "canceling statement due to user request"],
-    ])("answers the busy message without a retry or audit when the queued draw gives up its lock wait (%s, A16-05)", async (sqlState, message) => {
-      mocks.transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError(
-        `Raw query failed. Code: \`${sqlState}\`. Message: \`ERROR: ${message}\``,
-        { code: "P2010", clientVersion: Prisma.prismaVersion.client, meta: { code: sqlState, message } },
-      ));
+      ["the draw lock (raw query, P2010)", rawQueryError("55P03", "canceling statement due to lock timeout")],
+      // A16-05 review NIT-2: an ORM write waiting on a row lock surfaces without a code.
+      ["a row lock of a write (ORM query)", new Prisma.PrismaClientUnknownRequestError(
+        "Error occurred during query execution: ConnectorError(... \"canceling statement due to lock timeout\" ...)",
+        { clientVersion: Prisma.prismaVersion.client },
+      )],
+    ])("answers the busy message without a retry or audit when the draw gives up waiting on %s (55P03, A16-05)", async (_label, error) => {
+      mocks.transaction.mockRejectedValueOnce(error);
 
       const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
 
       expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
       expect(mocks.transaction).toHaveBeenCalledTimes(1);
       expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledOnce();
       expect(mocks.captureOperationalError).toHaveBeenCalledWith(
-        expect.objectContaining({ code: "P2010" }),
+        error,
         { source: "live_lucky_draw", operation: "draw", status: "lock_timeout" },
+      );
+    });
+
+    it.each([
+      // PostgreSQL can report a lock_timeout as a cancel, but so does a statement_timeout or pg_cancel_backend.
+      ["canceling statement due to user request"],
+      ["canceling statement due to statement timeout"],
+    ])("answers busy for a cancelled statement (57014: %s) but reports it apart from a lock timeout, as a warning (A16-05 review MINOR-1)", async (message) => {
+      const error = rawQueryError("57014", message);
+      mocks.transaction.mockRejectedValueOnce(error);
+
+      const result = await drawLiveInteractionWinnerAction({ status: "idle", message: "" }, drawForm());
+
+      expect(result).toEqual({ status: "error", message: "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。" });
+      expect(mocks.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.audit).not.toHaveBeenCalled();
+      expect(mocks.captureOperationalError).toHaveBeenCalledOnce();
+      expect(mocks.captureOperationalError).toHaveBeenCalledWith(
+        error,
+        { source: "live_lucky_draw", operation: "draw", status: "lock_wait_cancelled" },
+        { level: "warning" },
       );
     });
 

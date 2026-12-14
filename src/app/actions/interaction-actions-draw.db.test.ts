@@ -59,12 +59,16 @@ import { drawLiveInteractionWinnerAction } from "./interaction-actions";
  *
  * Four or more rounds at once (A16-05): an attempt that waited while another
  * draw of this Live committed is aborted (its snapshot predates it), so three
- * attempts guarantee three rounds, not more. A draw that fails had all three
- * attempts aborted by three different commits; so either every round
- * succeeds or at least three do, and the rest answer the busy message with
- * nothing written. The worst case is forced below: every lock holder waits
- * until all other unfinished draws are queued, so each commit makes every
- * other waiter stale.
+ * attempts guarantee three rounds, not more. While every draw of this Live
+ * releases the lock within the draw's 3 s lock_timeout, a draw that fails had
+ * all three attempts aborted by three different commits; so either every
+ * round succeeds or at least three do. A holder slower than the lock timeout
+ * (waiters give up, 55P03), a transaction timeout (P2028) or an SSI false
+ * positive from other Serializable work can leave fewer rounds drawn (A16-05
+ * review MINOR-2). Either way every round not drawn answers the busy message
+ * with nothing written. The worst case of the fast-holder bound is forced
+ * below: every lock holder waits until all other unfinished draws are
+ * queued, so each commit makes every other waiter stale.
  *
  * Synthetic vendor, live and entries; the merchant session and CSRF check are
  * stubbed.
@@ -73,8 +77,14 @@ const vendors: string[] = [];
 const BUSY_MESSAGE = "目前有其他操作正在處理這場直播的抽獎，請稍等幾秒再按一次「隨機抽出得獎者」。";
 const ALL_WON_MESSAGE = "所有參與者皆已在先前場次中過獎，無其他符合資格之參與者。";
 /**
- * Bound of every pause below: under the draw's 3 s lock_timeout, so the draws
- * queued behind a pause are still waiting when it fails loudly.
+ * Bound of every pause below: shorter than the pausing holder's own
+ * transaction timeout (5 s), so a pause that never sees its waiters throws a
+ * clear error instead of ending in P2028. It does not keep the waiters inside
+ * their 3 s lock_timeout: that is counted per lock wait from when each waiter
+ * queued, possibly across several pauses (A16-05 review NIT-1). The whole
+ * forced sequence stays far below it (longest single lock wait measured
+ * about 0.26 s locally; the review passed it with Postgres limited to 0.05
+ * CPU).
  */
 const PAUSE_DEADLINE_MS = 2_500;
 
@@ -413,6 +423,55 @@ describe("a draw queued behind a long holder (A16-05, PostgreSQL)", () => {
     // Once the lock is free, pressing again draws the round.
     expect(await draw(rounds[0]!.id)).toEqual(expect.objectContaining({ status: "success", runId: rounds[0]!.id }));
     await expectCommittedDraws(scope, rounds, new Set([rounds[0]!.id]));
+  });
+
+  /**
+   * A16-05 review NIT-2: lock_timeout also bounds the row locks of the writes.
+   * Another session holds a row the draw writes FOR UPDATE (as a claim or a
+   * stale window would) until the draw has answered. With the entries locked,
+   * the draw has already written the run's winner when it waits, so the
+   * check also proves that write was rolled back. An ORM write surfaces the
+   * timeout without a SQLSTATE (matched on its message), so this also guards
+   * against a Prisma upgrade turning it into an error page.
+   */
+  it.each([
+    ["the run (first write)", "LiveInteractionRun", "id"],
+    ["the entries (second write, after the run was written)", "LiveInteractionResponse", "runId"],
+  ] as const)("gives up waiting on a row lock of %s after lock_timeout with the busy message and rolls everything back", async (_label, table, column) => {
+    const { vendor, live, rounds } = await fixtureFor(1);
+    const scope = { vendorId: vendor.id, liveId: live.id };
+    const runId = rounds[0]!.id;
+    const db = getDb();
+    let rowsLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { rowsLocked = resolve; });
+    let drawSettled = false;
+    const holder = db.$transaction(async (tx) => {
+      // Fixed identifiers from the list above; the value is bound.
+      const rows = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+        `SELECT "id" FROM "${table}" WHERE "${column}" = $1 FOR UPDATE`,
+        runId,
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      rowsLocked();
+      const deadline = Date.now() + 15_000;
+      while (!drawSettled) {
+        if (Date.now() > deadline) throw new Error("the draw did not give up its row-lock wait");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }, { timeout: 20_000 });
+    await locked;
+    const answer = draw(runId).finally(() => { drawSettled = true; });
+    await holder;
+
+    // The draw answered while the other session still held the rows.
+    expect(await answer).toEqual({ status: "error", message: BUSY_MESSAGE });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+    expect(monitoring.captureOperationalError.mock.calls[0]?.[1]).toEqual({ source: "live_lucky_draw", operation: "draw", status: "lock_timeout" });
+    // Nothing of the attempt stayed: no winner on the run, no claim code, no audit.
+    await expectCommittedDraws(scope, rounds, new Set());
+
+    expect(await draw(runId)).toEqual(expect.objectContaining({ status: "success", runId }));
+    await expectCommittedDraws(scope, rounds, new Set([runId]));
   });
 });
 
