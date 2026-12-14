@@ -72,11 +72,11 @@ jobs:
 
       - name: PostgreSQL concurrency tests with coverage
         shell: bash
-        # Measurement mode: the config's global floors are skipped here. The
-        # summary step below reports the numbers and applies the optional
-        # DB_COVERAGE_MIN_* repository variables once a baseline exists.
+        # Gate mode: the Vitest config's global floors (written for the unit
+        # suite) are skipped here. The summary step below is the gate: it fails
+        # when a metric is under its DB_COVERAGE_MIN_* repository variable.
         env:
-          DB_COVERAGE_MEASURE_ONLY: "true"
+          DB_COVERAGE_GATE: summary
         run: |
           base_url="${DATABASE_URL%\?schema=public}"
           wp17_base_url="${base_url%/*}/celebratedeal_wp17_ci"
@@ -101,6 +101,8 @@ jobs:
           DB_COVERAGE_MIN_BRANCHES: ${{ vars.DB_COVERAGE_MIN_BRANCHES }}
           DB_COVERAGE_MIN_FUNCTIONS: ${{ vars.DB_COVERAGE_MIN_FUNCTIONS }}
           DB_COVERAGE_MIN_LINES: ${{ vars.DB_COVERAGE_MIN_LINES }}
+          # With every variable unset the gate would silently do nothing, so fail instead.
+          DB_COVERAGE_REQUIRE_FLOORS: "true"
         run: node scripts/db-coverage-summary.mjs coverage/coverage-summary.json
 
       - name: Upload coverage report

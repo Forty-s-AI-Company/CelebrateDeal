@@ -65,10 +65,12 @@ const coverage = {
   exclude: ["**/*.test.{ts,tsx,mjs}", "**/*.d.ts"],
   reporter: ["text", "json-summary"],
   reportsDirectory: "coverage",
-  // .github/workflows/db-coverage.yml runs in measurement mode first: it sets
-  // DB_COVERAGE_MEASURE_ONLY=true and gates through scripts/db-coverage-summary.mjs
-  // floors instead, until a CI baseline exists. Without it these floors apply.
-  thresholds: process.env.DB_COVERAGE_MEASURE_ONLY === "true" ? undefined : {
+  // .github/workflows/db-coverage.yml sets DB_COVERAGE_GATE=summary: these
+  // global floors are written for the unit suite, not the PostgreSQL suite
+  // alone, so that workflow gates through the DB_COVERAGE_MIN_* repository
+  // variables in scripts/db-coverage-summary.mjs instead. DB_COVERAGE_MEASURE_ONLY=true
+  // (report only) skips them too. In any other run these floors apply.
+  thresholds: process.env.DB_COVERAGE_MEASURE_ONLY === "true" || process.env.DB_COVERAGE_GATE === "summary" ? undefined : {
     statements: 63,
     branches: 57,
     functions: 60,

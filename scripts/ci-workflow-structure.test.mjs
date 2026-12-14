@@ -537,11 +537,17 @@ test("DB coverage workflow runs only after a master push or by hand, never on a 
   assert.equal(checkout.with["persist-credentials"], false);
   assert.ok(job.steps.some((step) => step.uses === setupUses), "uses the shared disposable PostgreSQL setup");
   const run = job.steps.find((step) => step.name === "PostgreSQL concurrency tests with coverage");
-  assert.equal(run.env.DB_COVERAGE_MEASURE_ONLY, "true");
+  // Gate mode: only the DB_COVERAGE_MIN_* variables gate; measure-only must stay off.
+  assert.equal(run.env.DB_COVERAGE_GATE, "summary");
+  assert.equal(run.env.DB_COVERAGE_MEASURE_ONLY, undefined);
   assert.ok(run.run.includes("--config vitest.synthetic-db-coverage.config.ts --coverage"));
   // The summary must still run when the tests fail.
   const summary = job.steps.find((step) => step.name === "Coverage summary");
   assert.equal(summary.if, "${{ always() }}");
+  assert.equal(summary.env.DB_COVERAGE_REQUIRE_FLOORS, "true");
+  for (const metric of ["STATEMENTS", "BRANCHES", "FUNCTIONS", "LINES"]) {
+    assert.equal(summary.env[`DB_COVERAGE_MIN_${metric}`], `\${{ vars.DB_COVERAGE_MIN_${metric} }}`);
+  }
   // CI's own database job stays free of coverage so it keeps its 20 minute limit.
   const ciRun = workflow.jobs.database.steps.find((step) => step.name === "PostgreSQL concurrency tests");
   assert.ok(!ciRun.run.includes("--coverage"));
