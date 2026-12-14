@@ -16,8 +16,11 @@ import {
   liveAdmissionRetryDelayMs,
   liveAdmissionSeatLockKey,
   liveAdmissionSeatQueueCountForTests,
+  liveAdmissionSeatQueueWaitersForTests,
   LIVE_ADMISSION_MAX_ATTEMPTS,
+  LIVE_ADMISSION_SEAT_LEASE_MS,
   LIVE_ADMISSION_SEAT_LOCK_TIMEOUT,
+  LIVE_ADMISSION_SEAT_MAX_WAIT_MS,
   LIVE_ADMISSION_SEAT_QUEUE_MAX_WAITERS,
   LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS,
   LIVE_ADMISSION_SEAT_TIMEOUT_MS,
@@ -41,6 +44,8 @@ const tx = {
 const deleteMany = vi.fn();
 /** The Live as reconcileLiveRuntimeState reads it (outside admission). */
 const reconcileLive = { findFirst: vi.fn() };
+/** hasActiveLiveViewerSession's own lookup (it selects no `id`). */
+const activeSessionLookup = vi.fn();
 /**
  * A14-08: a first entry reads its entitlements through the plain client,
  * outside its seat transaction; a renewal still reads them in its
@@ -56,7 +61,15 @@ const db = {
     updateMany: vi.fn(),
   },
   $transaction: vi.fn(async (callback: (transaction: typeof tx) => unknown) => callback(tx)),
-  liveViewerSession: { findUnique: vi.fn(), deleteMany },
+  liveViewerSession: {
+    // A15-04 (NIT-A): a first entry reads its own row (selecting `id`)
+    // through the plain client; it reaches the same `tx` mock as the re-read
+    // under the seat lock. hasActiveLiveViewerSession reaches its own lookup.
+    findUnique: vi.fn((args: { select?: Record<string, unknown> }) => (
+      args.select && "id" in args.select ? tx.liveViewerSession.findUnique(args) : activeSessionLookup(args)
+    )),
+    deleteMany,
+  },
   paymentMethodReference: tx.paymentMethodReference,
   vendor: tx.vendor,
   vendorUsageLimit: tx.vendorUsageLimit,
@@ -131,7 +144,7 @@ beforeEach(() => {
   tx.liveViewerSession.updateMany.mockResolvedValue({ count: 1 });
   tx.live.updateMany.mockResolvedValue({ count: 1 });
   tx.$executeRaw.mockResolvedValue(1);
-  (db.liveViewerSession.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+  activeSessionLookup.mockResolvedValue({
     vendorId: "vendor-1",
     liveId: "live-1",
     expiresAt: new Date("2026-08-07T06:01:00.000Z"),
@@ -214,6 +227,51 @@ describe("live quota admission", () => {
     expect(result.token).not.toBe(token);
     expect(tx.liveViewerSession.create).toHaveBeenCalledOnce();
     expect(tx.liveViewerSession.update).not.toHaveBeenCalled();
+  });
+
+  it("looks up its own row without a transaction, and opens only the seat transaction when there is no row holding a seat (A15-04 NIT-A)", async () => {
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    const token = "N".repeat(43);
+    // A released cookie, or one of another Live: no row of this Live.
+    tx.liveViewerSession.findUnique.mockResolvedValueOnce(null);
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now })).resolves.toMatchObject({ reused: false });
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(tx.liveViewerSession.findUnique.mock.invocationCallOrder[0]!).toBeLessThan(transaction.mock.invocationCallOrder[0]!);
+    // A token without a row is not read again under the lock.
+    expect(tx.liveViewerSession.findUnique).toHaveBeenCalledOnce();
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+
+    // Its own row that expired: still only the seat transaction, where it is read again under the lock.
+    vi.clearAllMocks();
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() - 1) });
+    tx.liveViewerSession.count.mockResolvedValue(1);
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now }))
+      .resolves.toMatchObject({ token, reused: true, sessionId: "session-1" });
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(tx.liveViewerSession.findUnique).toHaveBeenCalledTimes(2);
+    expect(tx.$executeRaw.mock.invocationCallOrder[1]!).toBeLessThan(tx.liveViewerSession.findUnique.mock.invocationCallOrder[1]!);
+  });
+
+  it("extends a row still holding its seat in a transaction of its own, at a time read inside it (A15-04 NIT-A, review NIT-1)", async () => {
+    const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+    const token = "K".repeat(43);
+    tx.liveViewerSession.findUnique.mockResolvedValue({ id: "session-1", vendorId: "vendor-1", liveId: "live-1", expiresAt: new Date(now.getTime() + 30_000) });
+    const clock = vi.fn(() => now);
+
+    await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", token, now, clock }))
+      .resolves.toMatchObject({ token, reused: true, sessionId: "session-1" });
+
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "ReadCommitted", maxWait: LIVE_ADMISSION_SEAT_MAX_WAIT_MS, timeout: LIVE_ADMISSION_SEAT_TIMEOUT_MS });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    const opened = transaction.mock.invocationCallOrder[0]!;
+    expect(tx.liveViewerSession.findUnique.mock.invocationCallOrder[0]!).toBeLessThan(opened);
+    // The time behind the update is read after the connection was granted, so
+    // "time read → commit" stays within the transaction timeout.
+    const decided = clock.mock.invocationCallOrder.at(-1)!;
+    expect(decided).toBeGreaterThan(opened);
+    expect(decided).toBeLessThan(tx.liveViewerSession.updateMany.mock.invocationCallOrder[0]!);
   });
 
   it("needs a free seat for its own session that ends within the safety margin, not counting itself (review m-1)", async () => {
@@ -637,8 +695,8 @@ describe("live quota admission", () => {
       now,
     })).resolves.toBe(true);
 
-    const lookup = db.liveViewerSession.findUnique as ReturnType<typeof vi.fn>;
-    expect(lookup).toHaveBeenCalledWith({
+    const lookup = activeSessionLookup;
+    expect(db.liveViewerSession.findUnique).toHaveBeenCalledWith({
       where: { tokenHash: hashLiveViewerToken("A".repeat(43)) },
       select: { vendorId: true, liveId: true, expiresAt: true },
     });
@@ -685,9 +743,27 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
     return release;
   }
   const entry = () => admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now });
+  const transaction = db.$transaction as ReturnType<typeof vi.fn>;
+  const plainTransaction = transaction.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+
+  /** Counts seat transactions in flight (opened, not yet ended), and the most at once. */
+  function trackSeatTransactions() {
+    const seen = { inFlight: 0, most: 0 };
+    transaction.mockImplementation(async (...args: unknown[]) => {
+      seen.inFlight += 1;
+      seen.most = Math.max(seen.most, seen.inFlight);
+      try {
+        return await plainTransaction(...args);
+      } finally {
+        seen.inFlight -= 1;
+      }
+    });
+    return seen;
+  }
 
   afterEach(() => {
     vi.useRealTimers();
+    transaction.mockImplementation(plainTransaction);
   });
 
   it("lets one first entry of a Live at a time open its seat transaction; the next waits in memory, then runs", async () => {
@@ -778,6 +854,193 @@ describe("per-Live in-memory queue in front of the seat lock (A14-08 review MAJO
     tx.liveViewerSession.create.mockRejectedValueOnce(new Error("synthetic insert failure"));
     await expect(entry()).rejects.toThrow("synthetic insert failure");
     expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+  });
+
+  describe("lease of the turn at the head of the queue (A15-04, A14-08 recheck MINOR-A)", () => {
+    it("is longer than a healthy seat transaction can take: its connection wait plus its whole timeout", () => {
+      expect(LIVE_ADMISSION_SEAT_LEASE_MS).toBeGreaterThan(LIVE_ADMISSION_SEAT_MAX_WAIT_MS + LIVE_ADMISSION_SEAT_TIMEOUT_MS);
+      // Still short next to a TCP timeout of minutes.
+      expect(LIVE_ADMISSION_SEAT_LEASE_MS).toBe(7_000);
+    });
+
+    it("hands the turn on when a stuck head outlives its lease, exactly once, so later entries of its Live are served", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const seen = trackSeatTransactions();
+      // The head took the seat lock and never comes back (a half-open socket).
+      const releaseStuck = holdNextSeatLock();
+      const stuck = entry();
+      await settle();
+      await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_LEASE_MS - LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
+      expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
+      const releaseSecond = holdNextSeatLock();
+      const second = entry();
+      await settle();
+      expect(transaction).toHaveBeenCalledTimes(1);
+
+      // The lease runs out before the second's queue wait: it starts while the head still runs.
+      await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_QUEUE_WAIT_MS / 2);
+      await settle();
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(seen.inFlight).toBe(2);
+      // Both seat transactions still ask the Live's advisory lock first: the database decides the seat.
+      const lockStatements = tx.$executeRaw.mock.calls.filter(([strings]) => (strings as string[]).join("?").includes("pg_advisory_xact_lock"));
+      expect(lockStatements).toHaveLength(2);
+      expect(monitoring.captureOperationalError).toHaveBeenCalledOnce();
+      expect(monitoring.captureOperationalError).toHaveBeenCalledWith(
+        // Review NIT-2: never named or worded like a busy seat.
+        expect.objectContaining({
+          name: "LiveAdmissionSeatTurnStalledError",
+          code: "LEASE_EXPIRED",
+          message: expect.not.stringMatching(/busy/iu),
+        }),
+        { source: "live_admission", operation: "seat_queue", status: "stalled", reason: "LEASE_EXPIRED" },
+      );
+
+      // A third queues behind the second.
+      const third = entry();
+      await settle();
+      // The stuck head ends late: its turn was already handed on, so it hands over nothing more.
+      releaseStuck();
+      await expect(stuck).resolves.toMatchObject({ reused: false });
+      await settle();
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(1);
+
+      releaseSecond();
+      await expect(second).resolves.toMatchObject({ reused: false });
+      await expect(third).resolves.toMatchObject({ reused: false });
+      expect(transaction).toHaveBeenCalledTimes(3);
+      // One expired lease here: the stuck head and the one after it (each expiry adds one).
+      expect(seen.most).toBe(2);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("frees the queue when a stuck head with nobody behind it outlives its lease, without touching a later queue", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const releaseStuck = holdNextSeatLock();
+      const stuck = entry();
+      await settle();
+      await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_LEASE_MS);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+
+      // A new entry of the Live starts at once, in a queue of its own.
+      const releaseNext = holdNextSeatLock();
+      const next = entry();
+      await settle();
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(1);
+      const queued = entry();
+      await settle();
+
+      // The stuck head's late end neither removes that queue nor starts the one waiting in it.
+      releaseStuck();
+      await stuck;
+      await settle();
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(1);
+      expect(transaction).toHaveBeenCalledTimes(2);
+
+      releaseNext();
+      await next;
+      await queued;
+      expect(transaction).toHaveBeenCalledTimes(3);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+    });
+
+    it("is cleared when turns end normally: each hands over once and only one seat transaction runs at a time", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const seen = trackSeatTransactions();
+      const release = holdNextSeatLock();
+      const first = entry();
+      await settle();
+      const waiting = [entry(), entry(), entry()];
+      await settle();
+
+      release();
+      await first;
+      await Promise.all(waiting);
+      expect(transaction).toHaveBeenCalledTimes(4);
+      expect(seen.most).toBe(1);
+      // No lease (nor queue wait) left behind to fire later.
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(LIVE_ADMISSION_SEAT_LEASE_MS * 2);
+      expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
+      expect(transaction).toHaveBeenCalledTimes(4);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+    });
+
+    it("never keeps the instance alive with its timer (unref'd)", async () => {
+      const realSetTimeout = globalThis.setTimeout;
+      const timers: Array<{ delay: unknown; timer: ReturnType<typeof setTimeout> }> = [];
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, delay?: number) => {
+        const timer = realSetTimeout(handler, delay);
+        timers.push({ delay, timer });
+        return timer;
+      }) as unknown as typeof setTimeout);
+      const release = holdNextSeatLock();
+      const first = entry();
+      try {
+        await settle();
+        const lease = timers.find(({ delay }) => delay === LIVE_ADMISSION_SEAT_LEASE_MS);
+        expect(lease).toBeDefined();
+        expect(lease!.timer.hasRef()).toBe(false);
+      } finally {
+        release();
+        await first;
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe("a client that left while waiting (A15-04, A14-08 recheck NIT-B)", () => {
+    it("leaves the queue at once when its signal aborts, never opening a seat transaction, unreported", async () => {
+      const release = holdNextSeatLock();
+      const first = entry();
+      await settle();
+      const controller = new AbortController();
+      const leaving = admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now, signal: controller.signal }).catch((error: unknown) => error);
+      const behind = entry();
+      await settle();
+      expect(liveAdmissionSeatQueueWaitersForTests()).toBe(2);
+
+      controller.abort();
+      // Removed from the queue as the signal aborts, not when its wait would have run out.
+      expect(liveAdmissionSeatQueueWaitersForTests()).toBe(1);
+      await expect(leaving).resolves.toMatchObject({ code: "admission_busy" });
+      expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
+
+      release();
+      await first;
+      await expect(behind).resolves.toMatchObject({ reused: false });
+      // Only the first and the one behind the leaver took a seat.
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(tx.liveViewerSession.create).toHaveBeenCalledTimes(2);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+    });
+
+    it("never queues one whose client already left, and passes on a turn that comes after its client left", async () => {
+      await expect(admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now, signal: AbortSignal.abort() }))
+        .rejects.toMatchObject({ code: "admission_busy" });
+      expect(transaction).not.toHaveBeenCalled();
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+
+      // Aborted between being handed the turn and running (no abort event reaches it any more).
+      let aborted = false;
+      const signal = { get aborted() { return aborted; }, addEventListener: vi.fn(), removeEventListener: vi.fn() } as unknown as AbortSignal;
+      const release = holdNextSeatLock();
+      const first = entry();
+      await settle();
+      const late = admitLiveViewer(db, { vendorId: "vendor-1", liveId: "live-1", now, signal }).catch((error: unknown) => error);
+      const behind = entry();
+      await settle();
+      aborted = true;
+      release();
+      await first;
+      await expect(late).resolves.toMatchObject({ code: "admission_busy" });
+      await expect(behind).resolves.toMatchObject({ reused: false });
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(liveAdmissionSeatQueueCountForTests()).toBe(0);
+    });
   });
 });
 

@@ -176,7 +176,9 @@ async function admit(request: Request, payload: LiveAdmissionPayload): Promise<A
   }
   const limited = await limitFirstEntry(request);
   if (limited) return limited;
-  return admitLiveViewer(getDb(), admissionInput(request, payload, token));
+  // A15-04 (NIT-B): a first entry whose client went away while it waited in
+  // its Live's seat queue leaves the queue instead of taking a seat.
+  return admitLiveViewer(getDb(), { ...admissionInput(request, payload, token), signal: request.signal });
 }
 
 function admittedResponse(request: Request, payload: LiveAdmissionPayload, result: AdmissionResult) {
