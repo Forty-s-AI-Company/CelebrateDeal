@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { LiveStepperForm } from "@/components/live-stepper-form";
 import { LiveChatModeration } from "@/components/live-chat-moderation";
+import { LiveProductPushPanel } from "@/components/live-product-push-panel";
 import { LiveInteractionStudio } from "@/components/live-interaction-studio";
 import { loadLiveChatModeration } from "@/lib/live-chat-moderation";
 import { EvergreenWebinarSettings, type EvergreenWebinarSettingsValue } from "@/components/evergreen-webinar-settings";
@@ -476,6 +477,7 @@ export default async function EditLivePage({
         notice={notice}
         value={evergreenSettings}
       />
+      <LiveProductPushPanel liveId={live.id} mode="settings" />
       {chatModeration && chatModeration.phase !== "draft" ? <LiveChatModeration liveId={live.id} csrfToken={csrfToken} initialPhase={chatModeration.phase} initialMessages={chatModeration.messages} /> : null}
       <LiveInteractionStudio
         liveId={live.id}

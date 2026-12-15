@@ -75,6 +75,15 @@ describe("live purchase broadcasts disposable PostgreSQL", () => {
     await db.liveViewerSession.updateMany({ where: { tokenHash: hashLiveViewerToken(f.input.admissionToken) }, data: { expiresAt: f.input.now } });
     await expect(listLivePurchaseBroadcasts(db, f.input)).rejects.toBeInstanceOf(LivePurchaseBroadcastAccessDenied);
   });
+  it("serves nothing while the host has the ticker switched off for this live", async () => {
+    const f = await fixture(); await f.checkout(f.live.id);
+    expect(await listLivePurchaseBroadcasts(db, f.input)).toHaveLength(1);
+    await db.live.update({ where: { id: f.live.id }, data: { purchaseBroadcastEnabled: false } });
+    expect(await listLivePurchaseBroadcasts(db, f.input)).toEqual([]);
+    // The mobile preference is display only; it never filters the server answer.
+    await db.live.update({ where: { id: f.live.id }, data: { purchaseBroadcastEnabled: true, purchaseBroadcastShowOnMobile: false } });
+    expect(await listLivePurchaseBroadcasts(db, f.input)).toHaveLength(1);
+  });
   it("excludes explicitly marked test orders", async () => {
     const f = await fixture(); const accepted = await f.checkout(f.live.id);
     await db.commerceOrder.update({ where: { id: accepted.order.id }, data: { isTestOrder: true } });
