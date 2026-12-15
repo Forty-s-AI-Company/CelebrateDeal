@@ -33,4 +33,24 @@ describe("F-121 design tokens", () => {
     expect(css).toMatch(/@layer base\s*\{[^@]*button:not\(:disabled\)[^{]*\{\s*cursor:\s*pointer;/);
     expect(css).toMatch(/button:disabled,\s*\[aria-disabled="true"\]\s*\{\s*cursor:\s*not-allowed;/);
   });
+
+  it("keeps every chart color at 3:1 against white so bars and slices stay visible (WCAG 1.4.11)", () => {
+    const colors = [1, 2, 3, 4, 5].map((index) => token(`chart-${index}`));
+    for (const color of colors) {
+      expect(color).toMatch(/^#[0-9a-fA-F]{6}$/);
+      expect(contrast(color, "#ffffff")).toBeGreaterThanOrEqual(3);
+    }
+    expect(new Set(colors.map((color) => color.toLowerCase())).size).toBe(5);
+    expect(css).toMatch(/--color-chart-5:\s*var\(--chart-5\)/);
+  });
+
+  it("keeps the LIVE badge text readable and does not repurpose --muted as a background", () => {
+    expect(contrast(token("live"), "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    // --muted 是白底上的次要文字色；--surface-muted 淺灰底上的次要文字改用 slate-600（#475569）。
+    expect(contrast(token("muted"), "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#475569", token("surface-muted"))).toBeGreaterThanOrEqual(4.5);
+    for (const file of ["card", "tabs", "toggle-group", "skeleton", "empty-state", "stat-tile", "section-card", "chart", "chart-cards", "pill-toggle", "badge", "live-badge"]) {
+      expect(fs.readFileSync(path.resolve(`src/components/ds/${file}.tsx`), "utf8")).not.toMatch(/bg-muted|muted-foreground/);
+    }
+  });
 });

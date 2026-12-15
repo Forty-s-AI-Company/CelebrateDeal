@@ -2,6 +2,8 @@ import Link from "next/link";
 import { clsx } from "clsx";
 import { useId } from "react";
 import { FormSubmitButton } from "@/components/form-submit-button";
+import { badgeVariants } from "@/components/ds/badge";
+import { EmptyState as DsEmptyState } from "@/components/ds/empty-state";
 
 export function PageHeader({
   title,
@@ -30,7 +32,8 @@ export function Card({
   children: React.ReactNode;
   className?: string;
 }) {
-  return <section className={clsx("rounded-lg border border-border bg-white p-5 shadow-sm", className)}>{children}</section>;
+  // 2026-12 設計系統：16px 圓角、極淡陰影。保留 clsx（不用 twMerge），呼叫端既有的覆寫 class 行為不變。
+  return <section className={clsx("rounded-2xl border border-border bg-white p-5 shadow-xs", className)}>{children}</section>;
 }
 
 export function ButtonLink({
@@ -351,28 +354,10 @@ export function focusFirstInvalidField(scope: ParentNode | null | undefined): HT
 }
 
 export function Badge({ children, tone = "blue" }: { children: React.ReactNode; tone?: "blue" | "orange" | "gray" | "green" | "red" }) {
-  return (
-    <span
-      className={clsx(
-        "inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold",
-        tone === "blue" && "bg-blue-50 text-blue-700",
-        tone === "orange" && "bg-orange-50 text-orange-700",
-        tone === "green" && "bg-emerald-50 text-emerald-700",
-        tone === "red" && "bg-red-50 text-red-700",
-        tone === "gray" && "bg-slate-100 text-slate-600",
-      )}
-    >
-      {children}
-    </span>
-  );
+  return <span className={badgeVariants({ tone })}>{children}</span>;
 }
 
+/** 整頁空狀態；樣式來自 `@/components/ds/empty-state`（圖示＋標題＋說明＋動作）。 */
 export function EmptyState({ title, description, action }: { title: string; description: string; action?: React.ReactNode }) {
-  return (
-    <Card className="flex flex-col items-center justify-center py-12 text-center">
-      <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
-      <p className="mt-2 max-w-md text-sm text-slate-600">{description}</p>
-      {action ? <div className="mt-5">{action}</div> : null}
-    </Card>
-  );
+  return <DsEmptyState title={title} description={description} action={action} />;
 }
