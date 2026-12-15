@@ -9,14 +9,17 @@ import { Prisma, type PrismaClient } from "@prisma/client";
  * 口徑（沿用既有定義，不自創）：
  * - 報名：送出報名表的筆數（與 readDashboardRegistrationCounts 同一條件：報名表屬於本商家）。
  * - 觀看：成功進入直播間（trustLevel = ADMITTED_LIVE_SESSION）的不重複瀏覽器數，與
- *   readDashboardAnalyticsCounts、單場報表 loadLiveOverviewCounts 同一條件。
- * - 下單／營收：期間內建立、狀態為 paid（部分退款與全額退款都不算）、幣別 TWD 的訂單筆數與
- *   totalAmountCents 加總，與 readDashboardOrderSummary 同一口徑；另外排除 isTestOrder（不扣款的
+ *   readDashboardAnalyticsCounts、單場報表 loadLiveOverviewCounts 同一條件。trustLevel 直接和
+ *   enum 字面值比較（不轉 text），(vendorId, trustLevel, eventType, createdAt) 索引才用得上。
+ * - 數字磚的下單／營收：期間內建立、狀態為 paid（部分退款與全額退款都不算）、幣別 TWD 的訂單筆數與
+ *   totalAmountCents 加總，條件與 readDashboardOrderSummary 相同，另外排除 isTestOrder（不扣款的
  *   測試結帳，與付款完成自動化、追單通知等既有路徑一致）。
- * - 佣金：期間內產生（attributedAt）且狀態不是 void 的推廣佣金，金額取不可變分錄
+ * - 各場圖表與成效排行的下單／營收（readDashboardLivePerformance）改用單場分析頁的成交口徑：
+ *   paid 加 partially_refunded，金額為 totalAmountCents 扣掉 refundedAmountCents。點進單場時數字對得上。
+ * - 佣金（只有財務角色會查）：期間內產生（attributedAt）的推廣佣金，金額取不可變分錄
  *   AffiliateCommissionLedgerEntry 的淨額（入帳加上退款／拒付沖回），與夥伴對帳單
- *   getAffiliatePortalStatement、月結 calculateSettlement 一樣只看分錄，不看歷史的 commissionAmountCents。
- *   退款全額沖回的佣金會被改成 void（payment-refund-accounting.ts），淨額本來就是 0。
+ *   getAffiliatePortalStatement、月結 calculateSettlement 一樣只看分錄、不排除 void，
+ *   不看歷史的 commissionAmountCents。作廢前都會先補沖回分錄，所以作廢的佣金淨額是 0。
  */
 
 type OverviewDb = Pick<PrismaClient, "$queryRaw">;
@@ -27,10 +30,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const DASHBOARD_PERIOD_DAYS = 7;
 /** 報名來源佔比的期間（天）。 */
 export const DASHBOARD_SOURCE_PERIOD_DAYS = 30;
-/** 成效排行從最近幾場已開播的直播中挑。 */
-export const DASHBOARD_LIVE_POOL_SIZE = 20;
 /** 「各場報名／觀看／下單」圖表顯示的場數。 */
 export const DASHBOARD_LIVE_CHART_SIZE = 8;
+/** 成效排行與圖表用同一批場次：只查圖表需要的最近幾場，不多查（審查 m-1）。 */
+export const DASHBOARD_LIVE_POOL_SIZE = DASHBOARD_LIVE_CHART_SIZE;
 
 /** 目前期間 [currentStart, now] 與前一期間 [previousStart, currentStart)。 */
 export function dashboardPeriodWindows(now: Date, days = DASHBOARD_PERIOD_DAYS) {
@@ -48,7 +51,8 @@ export type DashboardHeadlineWindow = {
   ordersCreated: number;
   paidOrders: number;
   revenueCents: number;
-  commissionCents: number;
+  /** 沒有要求佣金（非財務角色）時為 null，SQL 也不會讀佣金表。 */
+  commissionCents: number | null;
 };
 
 export type DashboardHeadlineMetrics = {
@@ -69,18 +73,35 @@ type HeadlineRow = {
   previousPaid: bigint | number;
   currentRevenue: bigint | number | null;
   previousRevenue: bigint | number | null;
-  currentCommission: bigint | number | null;
-  previousCommission: bigint | number | null;
+  currentCommission?: bigint | number | null;
+  previousCommission?: bigint | number | null;
   hasLive: boolean;
 };
 
-/** 報名、訂單、營收、佣金的本期與前一期，一次查詢。 */
+/**
+ * 報名、訂單、營收的本期與前一期，一次查詢；`includeCommission` 為 true（財務角色）時同一次查詢
+ * 也算佣金，否則完全不讀佣金表，佣金回傳 null。
+ */
 export async function readDashboardHeadlineMetrics(
   db: OverviewDb,
   vendorId: string,
   now: Date,
+  { includeCommission }: { includeCommission: boolean },
 ): Promise<DashboardHeadlineMetrics> {
   const { currentStart, previousStart } = dashboardPeriodWindows(now);
+  const commissionCte = includeCommission
+    ? Prisma.sql`, commission AS (
+      SELECT
+        COALESCE(SUM(le."amountCents") FILTER (WHERE c."attributedAt" >= ${currentStart}), 0) AS "currentCommission",
+        COALESCE(SUM(le."amountCents") FILTER (WHERE c."attributedAt" < ${currentStart}), 0) AS "previousCommission"
+      FROM "AffiliateCommissionLedgerEntry" le
+      INNER JOIN "AffiliateCommission" c
+        ON c."vendorId" = le."vendorId" AND c."id" = le."affiliateCommissionId"
+      WHERE le."vendorId" = ${vendorId}
+        AND c."vendorId" = ${vendorId}
+        AND c."attributedAt" >= ${previousStart}
+    )`
+    : Prisma.empty;
   const rows = await db.$queryRaw<HeadlineRow[]>(Prisma.sql`
     WITH regs AS (
       SELECT
@@ -103,23 +124,13 @@ export async function readDashboardHeadlineMetrics(
       WHERE co."vendorId" = ${vendorId}
         AND co."isTestOrder" = false
         AND co."createdAt" >= ${previousStart}
-    ), commission AS (
-      SELECT
-        COALESCE(SUM(le."amountCents") FILTER (WHERE c."attributedAt" >= ${currentStart}), 0) AS "currentCommission",
-        COALESCE(SUM(le."amountCents") FILTER (WHERE c."attributedAt" < ${currentStart}), 0) AS "previousCommission"
-      FROM "AffiliateCommissionLedgerEntry" le
-      INNER JOIN "AffiliateCommission" c
-        ON c."vendorId" = le."vendorId" AND c."id" = le."affiliateCommissionId"
-      WHERE le."vendorId" = ${vendorId}
-        AND c."vendorId" = ${vendorId}
-        AND c."status" <> 'void'
-        AND c."attributedAt" >= ${previousStart}
-    )
-    SELECT regs.*, orders.*, commission.*,
+    )${commissionCte}
+    SELECT regs.*, orders.*${includeCommission ? Prisma.sql`, commission.*` : Prisma.empty},
       EXISTS (SELECT 1 FROM "Live" l WHERE l."vendorId" = ${vendorId}) AS "hasLive"
-    FROM regs, orders, commission
+    FROM regs, orders${includeCommission ? Prisma.sql`, commission` : Prisma.empty}
   `);
   const row = rows[0];
+  const commission = (value: bigint | number | null | undefined) => (includeCommission ? toCount(value) : null);
   return {
     hasLive: Boolean(row?.hasLive),
     current: {
@@ -128,7 +139,7 @@ export async function readDashboardHeadlineMetrics(
       ordersCreated: toCount(row?.currentCreated),
       paidOrders: toCount(row?.currentPaid),
       revenueCents: toCount(row?.currentRevenue),
-      commissionCents: toCount(row?.currentCommission),
+      commissionCents: commission(row?.currentCommission),
     },
     previous: {
       registrations: toCount(row?.previousRegistrations),
@@ -136,7 +147,7 @@ export async function readDashboardHeadlineMetrics(
       ordersCreated: toCount(row?.previousCreated),
       paidOrders: toCount(row?.previousPaid),
       revenueCents: toCount(row?.previousRevenue),
-      commissionCents: toCount(row?.previousCommission),
+      commissionCents: commission(row?.previousCommission),
     },
   };
 }
@@ -165,7 +176,7 @@ export async function readDashboardAnalyticsWindows(
       COUNT(DISTINCT "visitorId") FILTER (WHERE "eventType" = 'cta_click' AND "createdAt" >= ${currentStart}) AS "currentCtaClicks"
     FROM "AnalyticsEvent"
     WHERE "vendorId" = ${vendorId}
-      AND "trustLevel"::text = 'ADMITTED_LIVE_SESSION'
+      AND "trustLevel" = 'ADMITTED_LIVE_SESSION'::"AnalyticsTrustLevel"
       AND "eventType" IN ('page_view', 'product_click', 'cta_click')
       AND "createdAt" >= ${previousStart}
   `);
@@ -184,8 +195,12 @@ export type DashboardLivePerformance = {
   scheduledAt: Date;
   registrations: number;
   views: number;
-  /** 從這場直播頁面結帳、完成付款且未退款的訂單（同首頁「下單」口徑，不含測試訂單）。 */
+  /**
+   * 從這場直播頁面結帳、已成交的訂單：交易已付款、訂單為 paid 或 partially_refunded（與單場分析頁
+   * 「直播來源已付款訂單」同一口徑；另外排除不扣款的測試訂單）。全額退款不算。
+   */
   paidOrders: number;
+  /** 上述訂單中新台幣訂單的 totalAmountCents 扣掉 refundedAmountCents（部分退款只扣退掉的部分）。 */
   revenueCents: number;
 };
 
@@ -200,9 +215,9 @@ type LivePerformanceRow = {
 };
 
 /**
- * 最近幾場已開播（排定時間已到，狀態為已排程、直播中或已結束）的直播，各自的報名、觀看、下單與營收。
- * 直播與訂單的對應沿用單場報表：付款交易 metadata.sourceLiveId 是這場（伺服器在結帳時寫入），
- * 交易與訂單都已付款且屬於本商家。新到舊排序。
+ * 最近幾場排定時間已到（狀態為已排程、直播中或已結束）的直播，各自的報名、觀看、下單與營收。
+ * 直播與訂單的對應與成交口徑都沿用單場分析頁：付款交易 metadata.sourceLiveId 是這場（伺服器在結帳時
+ * 寫入）、交易已付款、訂單為 paid 或 partially_refunded，兩邊都屬於本商家。新到舊排序。
  */
 export async function readDashboardLivePerformance(
   db: OverviewDb,
@@ -231,23 +246,25 @@ export async function readDashboardLivePerformance(
       FROM "AnalyticsEvent" ae
       WHERE ae."vendorId" = ${vendorId}
         AND ae."liveId" IN (SELECT "id" FROM recent)
-        AND ae."trustLevel"::text = 'ADMITTED_LIVE_SESSION'
+        AND ae."trustLevel" = 'ADMITTED_LIVE_SESSION'::"AnalyticsTrustLevel"
         AND ae."eventType" = 'page_view'
       GROUP BY ae."liveId"
     ), orders AS (
-      SELECT pt."metadata"->>'sourceLiveId' AS "liveId",
+      -- 從付款交易端查：每一場只讀 PaymentTransaction_vendorId_sourceLiveId_paid_idx 裡這場的已付款交易，
+      -- 不再掃商家全部的已付款訂單。條件 pt."status" = 'paid' 與運算式必須和索引定義逐字相同。
+      SELECT r."id" AS "liveId",
         COUNT(*) AS "paidOrders",
-        COALESCE(SUM(co."totalAmountCents"), 0) AS "revenueCents"
-      FROM "CommerceOrder" co
+        COALESCE(SUM(GREATEST(co."totalAmountCents" - co."refundedAmountCents", 0)) FILTER (WHERE co."currency" = 'TWD'), 0) AS "revenueCents"
+      FROM recent r
       INNER JOIN "PaymentTransaction" pt
-        ON pt."vendorId" = ${vendorId} AND pt."id" = co."primaryPaymentTransactionId"
-      WHERE co."vendorId" = ${vendorId}
-        AND co."status" = 'paid'
-        AND co."isTestOrder" = false
-        AND co."currency" = 'TWD'
+        ON pt."vendorId" = ${vendorId}
         AND pt."status" = 'paid'
-        AND pt."metadata"->>'sourceLiveId' IN (SELECT "id" FROM recent)
-      GROUP BY pt."metadata"->>'sourceLiveId'
+        AND pt."metadata"->>'sourceLiveId' = r."id"
+      INNER JOIN "CommerceOrder" co
+        ON co."vendorId" = ${vendorId} AND co."primaryPaymentTransactionId" = pt."id"
+      WHERE co."status" IN ('paid', 'partially_refunded')
+        AND co."isTestOrder" = false
+      GROUP BY r."id"
     )
     SELECT r."id", r."title", r."scheduledAt",
       COALESCE(regs."registrations", 0) AS "registrations",
@@ -288,9 +305,10 @@ export async function readDashboardRegistrationSources(
   days = DASHBOARD_SOURCE_PERIOD_DAYS,
 ): Promise<DashboardRegistrationSources> {
   const since = new Date(now.getTime() - days * DAY_MS);
+  // JSON 路徑也以參數傳入（審查 N-5），即使之後 key 改成外部輸入也不會拼進 SQL 文字。
   const utmPresent = (key: "source" | "campaign") => {
-    const path = Prisma.raw(`'{utm,${key}}'`);
-    return Prisma.sql`(jsonb_typeof(fs."attribution" #> ${path}) = 'string' AND btrim(fs."attribution" #>> ${path}) <> '')`;
+    const path = ["utm", key];
+    return Prisma.sql`(jsonb_typeof(fs."attribution" #> ${path}::text[]) = 'string' AND btrim(fs."attribution" #>> ${path}::text[]) <> '')`;
   };
   const rows = await db.$queryRaw<Array<{ kind: string; registrations: bigint | number }>>(Prisma.sql`
     SELECT

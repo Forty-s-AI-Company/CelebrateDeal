@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DashboardLivePerformance } from "@/lib/dashboard-overview-read-model";
 import type { DashboardDetailsData } from "./dashboard-details";
 import DashboardDetailsContent, { liveChartRows } from "./dashboard-details-view";
-import { conversionPercent, rankLives } from "./dashboard-live-ranking";
+import { CONVERSION_OVER_CEILING_LABEL, conversionPercent, formatRankingMetric, rankLives } from "./dashboard-live-ranking";
 
 vi.mock("next/link", () => ({
   default: ({ href, children, ...props }: { href: string; children: React.ReactNode }) => <a href={href} {...props}>{children}</a>,
@@ -127,5 +127,39 @@ describe("live chart and ranking helpers", () => {
     expect(rankLives(lives, "conversion").map((entry) => entry.live.id)).toEqual(["live-1", "live-2"]);
     expect(conversionPercent({ registrations: 3, paidOrders: 1 })).toBe(33.3);
     expect(conversionPercent({ registrations: 0, paidOrders: 1 })).toBeNull();
+  });
+
+  it("never ranks a conversion above 100% first and does not show its misleading number (review m-5)", () => {
+    const lives = [
+      live(1, { registrations: 3, paidOrders: 5 }), // 166.7%: different groups of people
+      live(2, { registrations: 10, paidOrders: 2 }), // 20%
+      live(3, { registrations: 2, paidOrders: 9 }), // 450%
+      live(4, { registrations: 10, paidOrders: 10 }), // exactly 100% is still a real number
+    ];
+    const ranked = rankLives(lives, "conversion");
+    expect(ranked.map((entry) => entry.live.id)).toEqual(["live-4", "live-2", "live-1", "live-3"]);
+    expect(formatRankingMetric("conversion", ranked[0]!.value)).toBe("100%");
+    expect(formatRankingMetric("conversion", ranked[2]!.value)).toBe(CONVERSION_OVER_CEILING_LABEL);
+    expect(CONVERSION_OVER_CEILING_LABEL).toBe("超過 100%（口徑不同）");
+    // Other metrics are not affected.
+    expect(rankLives(lives, "orders").map((entry) => entry.live.id)).toEqual(["live-4", "live-3", "live-1", "live-2"]);
+  });
+});
+
+describe("ranking over 100% in the rendered card", () => {
+  it("shows the protective label instead of the percentage", async () => {
+    await render(data({ livePerformance: [live(1, { registrations: 3, paidOrders: 5 }), live(2, { registrations: 10, paidOrders: 2 })] }));
+    const conversion = [...container.querySelectorAll<HTMLButtonElement>("[role='radio']")].find((button) => button.textContent === "報名轉換率")!;
+    await act(async () => { conversion.click(); });
+    expect(rankedTitles()).toEqual(["合成直播第 2 場", "合成直播第 1 場"]);
+    expect(container.textContent).toContain("超過 100%（口徑不同）");
+    expect(container.textContent).not.toContain("166.7%");
+    expect(container.textContent).toContain("超過 100% 的場次不顯示數字，排在最後");
+  });
+
+  it("explains that chart orders follow the single-live report and differ from the headline tile (review m-3)", async () => {
+    await render(data());
+    expect(container.textContent).toContain("已付款與部分退款都算、全額退款不算，與單場分析頁相同");
+    expect(container.textContent).toContain("上方「下單」數字磚不含部分退款訂單");
   });
 });

@@ -1,0 +1,33 @@
+-- Dashboard redesign review m-1: the dashboard's per-live chart and ranking
+-- (readDashboardLivePerformance in src/lib/dashboard-overview-read-model.ts)
+-- count each recent live's paid orders by the payment's server-written
+-- metadata.sourceLiveId:
+--   FROM recent r
+--   INNER JOIN "PaymentTransaction" pt
+--     ON pt."vendorId" = $1 AND pt."status" = 'paid'
+--     AND pt."metadata"->>'sourceLiveId' = r."id"
+-- No index covers that JSON path, so every dashboard load read all of the
+-- vendor's paid orders and parsed their metadata. This partial expression
+-- index holds only paid payments, keyed by (vendorId, sourceLiveId), so each
+-- live reads just its own payments. Payments without a sourceLiveId are
+-- indexed under NULL and never match.
+--
+-- Forward-only and additive: one partial b-tree index, no column, constraint
+-- or data change. The expression and the predicate must match the query word
+-- for word (src/lib/prisma-unmanaged-indexes.db.test.ts asserts the definition).
+--
+-- PaymentTransaction is a hot table (docs/production-database-runbook.md
+-- §5.3), so the index is built CONCURRENTLY: checkouts and payment callbacks
+-- keep writing while it builds. CONCURRENTLY cannot run inside a transaction,
+-- and Prisma sends a migration file as one batch, which PostgreSQL runs as one
+-- implicit transaction when it holds more than one statement; so this file
+-- holds this single statement and nothing else (no DO block, no set_config),
+-- same as 20261119110100. lock_timeout therefore comes from the deploy session.
+-- IF NOT EXISTS makes a retry a no-op only once the index is valid: a failed or
+-- cancelled build leaves an INVALID index of this name, which must be dropped
+-- first (runbook §5.2, step 3:
+-- DROP INDEX CONCURRENTLY IF EXISTS "PaymentTransaction_vendorId_sourceLiveId_paid_idx";)
+-- before `migrate resolve --rolled-back` and the retry.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "PaymentTransaction_vendorId_sourceLiveId_paid_idx"
+  ON "PaymentTransaction" ("vendorId", ("metadata"->>'sourceLiveId'))
+  WHERE "status" = 'paid';

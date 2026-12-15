@@ -103,6 +103,7 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
   // A-2 05: the pending-payment reconciler's scan (undecided PayUni payments by createdAt).
   // A7-02: the per-mailbox cap on registration verification e-mails (queued rows only).
   // A8-05: the viewer poll's hidden chat ids (hidden rows only).
+  // Dashboard review m-1: the dashboard's per-live paid orders (paid payments by vendor and sourceLiveId).
   assert.deepEqual(allowlist.notComparedByPrismaDiff.partialIndexes, [
     "AutomationExecutionLog_delayed_steps_pending_idx",
     "EmailDelivery_platformRecipientHash_createdAt_idx",
@@ -110,6 +111,7 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
     "FormSubmission_verified_email_normalized_idx",
     "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx",
     "PaymentTransaction_payuni_reconcilable_createdAt_idx",
+    "PaymentTransaction_vendorId_sourceLiveId_paid_idx",
   ]);
 });
 
