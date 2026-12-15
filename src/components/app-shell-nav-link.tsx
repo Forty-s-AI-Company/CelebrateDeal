@@ -28,13 +28,14 @@ export function AppShellNavLink({
         mobile
           ? "shrink-0 rounded-full border px-4 py-2"
           : "rounded-lg px-3 py-2",
-        mobile && isActive && "border-blue-200 bg-blue-50 text-blue-700",
+        mobile && isActive && "border-blue-300 bg-blue-100 font-semibold text-blue-800",
         mobile && !isActive && "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-950",
-        !mobile && isActive && "bg-blue-50 text-blue-700 shadow-[inset_0_0_0_1px_rgba(37,99,235,0.08)]",
+        // 選中：比群組標題與一般淺藍區塊更深的底色＋粗體，左側再加一條主色細線。
+        !mobile && isActive && "bg-blue-100 font-semibold text-blue-800",
         !mobile && !isActive && "text-slate-600 hover:bg-slate-100 hover:text-slate-950",
       )}
     >
-      {!mobile && isActive ? <span className="absolute inset-y-2 left-0 w-0.5 rounded-r-full bg-blue-600" aria-hidden="true" /> : null}
+      {!mobile && isActive ? <span className="absolute inset-y-2 left-0 w-1 rounded-r-full bg-blue-600" aria-hidden="true" /> : null}
       {children}
     </Link>
   );

@@ -6,9 +6,9 @@ import type { DashboardDetailsData, DashboardDetailsLoadResult } from "./dashboa
 import DashboardDetailsLoading from "./dashboard-details-loading";
 import DashboardDetailsContent from "./dashboard-details-view";
 
-type SerializedDashboardDetailsData = Omit<DashboardDetailsData, "now" | "recentLives" | "upcomingLives"> & {
+type SerializedDashboardDetailsData = Omit<DashboardDetailsData, "now" | "livePerformance" | "upcomingLives"> & {
   now: string;
-  recentLives: Array<Omit<DashboardDetailsData["recentLives"][number], "scheduledAt"> & { scheduledAt: string }>;
+  livePerformance: Array<Omit<DashboardDetailsData["livePerformance"][number], "scheduledAt"> & { scheduledAt: string }>;
   upcomingLives: Array<Omit<DashboardDetailsData["upcomingLives"][number], "scheduledAt"> & { scheduledAt: string }>;
 };
 type DashboardDetailsResponse = { data: SerializedDashboardDetailsData | null; measurement: DashboardMeasurementSnapshot };
@@ -20,14 +20,14 @@ function reviveDashboardDetails(payload: DashboardDetailsResponse): DashboardDet
     data: {
       ...payload.data,
       now: new Date(payload.data.now),
-      recentLives: payload.data.recentLives.map((live) => ({ ...live, scheduledAt: new Date(live.scheduledAt) })),
+      livePerformance: payload.data.livePerformance.map((live) => ({ ...live, scheduledAt: new Date(live.scheduledAt) })),
       upcomingLives: payload.data.upcomingLives.map((live) => ({ ...live, scheduledAt: new Date(live.scheduledAt) })),
     },
   };
 }
 
 function DashboardDetailsError() {
-  return <section role="alert" className="rounded-xl border border-orange-200 bg-orange-50 p-5 text-sm text-orange-900">
+  return <section role="alert" className="rounded-2xl border border-orange-200 bg-orange-50 p-5 text-sm text-orange-900">
     Dashboard 明細暫時無法載入，KPI 與其他操作不受影響。請稍後重新整理。
   </section>;
 }

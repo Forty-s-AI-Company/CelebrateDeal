@@ -7,7 +7,7 @@ import { isCardBindingRequired } from "@/lib/feature-gates";
 import { trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
 import DashboardDetailsClient from "./dashboard-details-client";
 import { parseDashboardDetailsDiagnosticDelay } from "./dashboard-details-diagnostic";
-import DashboardKpis from "./dashboard-kpis";
+import DashboardKpis, { DashboardSecondaryMetrics } from "./dashboard-kpis";
 import DashboardKpisLoading from "./dashboard-kpis-loading";
 import { CreateLiveButton, DashboardOnboardingCard, DashboardPrimaryAction } from "./dashboard-onboarding";
 
@@ -51,29 +51,39 @@ export default async function DashboardPage({ searchParams }: {
     <>
       <PageHeader
         title="營運總覽"
-        description="直播導購營運總覽：觀看、名單、商品點擊、聯盟來源與用量配額。"
+        description="近 7 天重點數字與各場直播成效。"
         action={isManager ? (
           // Plain 建立直播 until the 上線任務 list streams in; unfinished onboarding turns it into 「繼續：下一步」.
+          // Either way the header has exactly one solid (primary) button.
           <Suspense fallback={<CreateLiveButton />}>
             <DashboardPrimaryAction {...onboarding} />
           </Suspense>
         ) : undefined}
       />
 
-      {/* Unfinished onboarding sits on the first screen, above the key figures. */}
-      <Suspense fallback={null}>
-        <DashboardOnboardingCard when="incomplete" {...onboarding} />
-      </Suspense>
-
-      <section data-dashboard-region="kpis" aria-label="營運總覽關鍵指標區域">
-        <Suspense fallback={<DashboardKpisLoading />}>
-          <DashboardKpis vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} />
+      <div className="flex flex-col">
+        {/* Unfinished onboarding sits above the key figures on desktop; on phones the card orders itself
+            below them so the five figures stay on the first screen. */}
+        <Suspense fallback={null}>
+          <DashboardOnboardingCard when="incomplete" {...onboarding} />
         </Suspense>
-      </section>
 
-      <section data-dashboard-region="details" aria-label="營運總覽明細區域">
+        <section data-dashboard-region="kpis" aria-label="營運總覽關鍵指標區域">
+          <Suspense fallback={<DashboardKpisLoading />}>
+            <DashboardKpis vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} />
+          </Suspense>
+        </section>
+      </div>
+
+      {/* Charts, ranking, upcoming lives, affiliate sources and usage load after the shell (client fetch). */}
+      <section data-dashboard-region="details" aria-label="營運總覽明細區域" className="mt-6">
         <DashboardDetailsClient diagnosticDelayMs={diagnosticDelayMs} />
       </section>
+
+      {/* Secondary figures reuse the KPI read (React cache), so this adds no database reads. */}
+      <Suspense fallback={null}>
+        <DashboardSecondaryMetrics vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} />
+      </Suspense>
 
       {/* Once everything is done the card moves out of the way, below the details. */}
       <Suspense fallback={null}>

@@ -54,6 +54,7 @@ function ChangeLine({ change }: { change: StatTileChange }) {
  * 數字磚：白卡＋左上角小色塊圖示＋標題＋大數字。
  * `value` 傳已格式化的字串；沒有資料時傳 null，會顯示「—」與 `emptyDescription`，不會用 0 冒充。
  * 有 `href` 時整塊可點。`loading` 時顯示骨架。
+ * `footer` 放在磚底部（例如「怎麼算」說明鈕）；有 `href` 的磚不要放按鈕或連結，避免互動元素巢狀。
  */
 export function StatTile({
   label,
@@ -65,6 +66,7 @@ export function StatTile({
   href,
   loading = false,
   emptyDescription = "尚無資料",
+  footer,
   className,
 }: {
   label: string;
@@ -77,6 +79,8 @@ export function StatTile({
   href?: string;
   loading?: boolean;
   emptyDescription?: string;
+  /** 磚底部的附加內容，例如 MetricHelp；載入中不顯示。 */
+  footer?: ReactNode;
   className?: string;
 }) {
   const empty = !loading && value === null;
@@ -111,6 +115,7 @@ export function StatTile({
           {hint ? <p className="text-xs text-slate-600">{hint}</p> : null}
         </div>
       )}
+      {footer && !loading ? <div className="mt-auto">{footer}</div> : null}
     </>
   );
   const shell = "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-white p-4 shadow-xs sm:p-5";

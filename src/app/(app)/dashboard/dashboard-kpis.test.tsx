@@ -2,10 +2,34 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { formatCurrency } from "@/lib/format";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const probe = vi.hoisted(() => ({ active: 0, peak: 0, completed: 0, empty: false, verified: 2, views: 5 }));
+const probe = vi.hoisted(() => ({
+  active: 0,
+  peak: 0,
+  completed: 0,
+  queries: [] as Array<{ sql: string; values: unknown[] }>,
+  messages: 3,
+  emails: [] as Array<{ status: string; _count: { _all: number } }>,
+  headline: {} as Record<string, unknown>,
+  analytics: {} as Record<string, unknown>,
+}));
+
+function defaults() {
+  probe.headline = {
+    currentRegistrations: 21, currentVerified: 2, previousRegistrations: 10, previousVerified: 1,
+    currentCreated: 6, previousCreated: 3, currentPaid: 2, previousPaid: 2,
+    currentRevenue: 358000, previousRevenue: 716000, currentCommission: 12_000, previousCommission: 0,
+    hasLive: true,
+  };
+  probe.analytics = { currentViews: 5, previousViews: 5, currentProductClicks: 3, currentCtaClicks: 1 };
+  probe.messages = 3;
+  probe.emails = [
+    { status: "sent", _count: { _all: 7 } },
+    { status: "failed", _count: { _all: 2 } },
+    { status: "exhausted", _count: { _all: 3 } },
+  ];
+}
 
 function count<T>(value: T): Promise<T> {
-  if (probe.empty) value = (typeof value === "number" ? 0 : []) as T;
   probe.active += 1;
   probe.peak = Math.max(probe.peak, probe.active);
   return new Promise((resolve) => setTimeout(() => {
@@ -17,94 +41,137 @@ function count<T>(value: T): Promise<T> {
 
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    formSubmission: { groupBy: () => count([{ verificationStatus: "VERIFIED", _count: { _all: probe.verified } }]) },
-    liveChatMessage: { count: () => count(3) },
+    liveChatMessage: { count: () => count(probe.messages) },
     interactionEvent: { count: () => count(4) },
-    $queryRaw: () => count([{ eventType: "page_view", uniqueVisitors: probe.views }]),
-    commerceOrder: { groupBy: () => count([
-      { status: "paid", currency: "TWD", _count: { _all: 2 }, _sum: { totalAmountCents: 358000 } },
-      { status: "pending_payment", currency: "TWD", _count: { _all: 4 }, _sum: { totalAmountCents: 100000 } },
-    ]) },
-    emailDelivery: { groupBy: () => count([
-      { status: "sent", _count: { _all: 7 } },
-      { status: "failed", _count: { _all: 2 } },
-      { status: "exhausted", _count: { _all: 3 } },
-    ]) },
+    $queryRaw: (query: { sql: string; values: unknown[] }) => {
+      probe.queries.push(query);
+      return count([query.sql.includes("\"AnalyticsEvent\"") ? probe.analytics : probe.headline]);
+    },
+    emailDelivery: { groupBy: () => count(probe.emails) },
   }),
 }));
 
-import DashboardKpis from "./dashboard-kpis";
+import DashboardKpis, { DashboardSecondaryMetrics, periodChange } from "./dashboard-kpis";
 
-beforeEach(() => { probe.active = 0; probe.peak = 0; probe.completed = 0; probe.empty = false; probe.verified = 2; probe.views = 5; });
+beforeEach(() => { probe.active = 0; probe.peak = 0; probe.completed = 0; probe.queries = []; defaults(); });
 
 describe("Dashboard KPI read model", () => {
-  it("runs six reads in two bounded groups and renders their measured result", async () => {
+  it("runs five reads in two bounded groups and renders the five headline tiles", async () => {
     const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
 
-    expect(html).not.toContain("<details");
-    expect(probe.completed).toBe(6);
+    expect(probe.completed).toBe(5);
     expect(probe.peak).toBe(3);
-    expect(html).toContain('data-dashboard-read-operation-count="6"');
-    expect(html).toContain("近 7 天觀看人次");
-    expect(html).toContain("近 7 天建立、完成付款且未退款的訂單");
-    expect(html).toContain("近 7 天建立、完成付款且未退款的金額（TWD）");
+    expect(html).toContain('data-dashboard-scope="kpis"');
+    expect(html).toContain('data-dashboard-read-operation-count="5"');
+    expect(html).toContain("近 7 天");
+    for (const label of ["報名", "觀看", "下單", "營收", "佣金"]) expect(html).toContain(`>${label}</span>`);
+    expect(html.match(/data-slot="stat-tile"/g)).toHaveLength(5);
     expect(html).toContain(formatCurrency(358000, "TWD"));
-    expect(html).toContain("近 7 天訂單建立");
+    expect(html).toContain(formatCurrency(12_000, "TWD"));
     expect(html).not.toContain("Dashboard KPI 暫時無法載入");
+    // Secondary figures are not in the headline region.
+    expect(html).not.toContain("Email 寄送成功");
+  });
+
+  it("binds every raw query to the vendor it was given", async () => {
+    await DashboardKpis({ vendorId: "synthetic-vendor" });
+    expect(probe.queries).toHaveLength(2);
+    for (const query of probe.queries) {
+      // The vendor id is a bound parameter, never interpolated into SQL text.
+      expect(query.values).toContain("synthetic-vendor");
+      expect(query.sql).not.toContain("synthetic-vendor");
+      expect(query.sql).toMatch(/"vendorId" = \?/);
+    }
+  });
+
+  it("shows the change against the previous 7 days on each tile", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).toContain("較前 7 天");
+    expect(html).toMatch(/<span class="sr-only">增加<\/span>\+110%/);
+    expect(html).toMatch(/<span class="sr-only">減少<\/span>-50%/);
+    expect(html).toMatch(/<span class="sr-only">持平<\/span>±0%/);
+    // Commission had no previous value: an absolute increase, shown neutral rather than good or bad.
+    expect(html).toContain(`+${formatCurrency(12_000, "TWD")}`);
   });
 });
 
-describe("Dashboard KPI metric wording", () => {
-  it("labels the ratio as approximate and counts exhausted emails as failed", async () => {
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
-    expect(html).toContain("已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）");
-    expect(html).toContain("40%");
-    expect(html).toMatch(/Email 寄送失敗（含重試用盡）<\/p><p[^>]*>5<\/p>/);
-  });
-
-  it("does not show a misleading number when registrations exceed views", async () => {
-    probe.verified = 8;
-    probe.views = 5;
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
-    expect(html).toContain("超過 100%（口徑不同）");
-    expect(html).not.toMatch(/約略比例，兩者不是同一群人）<\/p><p[^>]*>160%/);
-  });
-
-  it("shows 0% when there are no views", async () => {
-    probe.views = 0;
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
-    expect(html).toMatch(/約略比例，兩者不是同一群人）<\/p><p[^>]*>0%<\/p>/);
+describe("periodChange", () => {
+  it("uses percentages when there is a previous value and an absolute amount otherwise", () => {
+    expect(periodChange(12, 10)).toMatchObject({ value: "+20%", direction: "up", label: "較前 7 天" });
+    expect(periodChange(5, 10)).toMatchObject({ value: "-50%", direction: "down" });
+    expect(periodChange(10, 10)).toMatchObject({ value: "±0%", direction: "flat" });
+    expect(periodChange(3, 0)).toMatchObject({ value: "+3", direction: "up" });
+    expect(periodChange(0, 0)).toMatchObject({ value: "±0", direction: "flat" });
   });
 });
 
 describe("Dashboard KPI metric help", () => {
-  it("puts a keyboard-operable explanation button next to every KPI without moving the value", async () => {
+  it("keeps a keyboard-operable 怎麼算 button on every headline tile", async () => {
     const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
-    for (const name of ["觀看人次", "報名", "完成 Email 驗證", "商品點擊", "訂單建立", "完成付款且未退款的訂單", "完成付款且未退款的金額", "Email 寄送成功", "Email 寄送失敗", "已驗證報名數 ÷ 觀看人次", "真實留言", "排程留言腳本"]) {
+    for (const name of ["報名", "觀看人次", "完成付款且未退款的訂單", "完成付款且未退款的金額", "佣金"]) {
       expect(html).toContain(`aria-label="${name}怎麼算"`);
     }
-    expect(html.match(/aria-expanded="false"/g)).toHaveLength(12);
+    expect(html.match(/aria-expanded="false"/g)).toHaveLength(5);
     expect(html).toContain("不是「人數」");
-    expect(html).toMatch(/近 7 天觀看人次<\/p><p[^>]*>5<\/p>/);
   });
 });
 
-describe("Dashboard KPI presentation", () => {
-  it("collapses empty metrics without removing metric names or issuing extra reads", async () => {
-    probe.empty = true;
+describe("Dashboard secondary metrics", () => {
+  it("keeps every former figure, smaller, with its explanation", async () => {
+    const element = await DashboardSecondaryMetrics({ vendorId: "synthetic-vendor" });
+    const html = renderToStaticMarkup(element);
+    expect(html).toContain("其他指標");
+    for (const name of ["完成 Email 驗證", "訂單建立", "商品點擊", "已驗證報名數 ÷ 觀看人次", "Email 寄送成功", "Email 寄送失敗", "真實留言", "排程留言腳本"]) {
+      expect(html).toContain(`aria-label="${name}怎麼算"`);
+    }
+    expect(html).toContain("已驗證報名數 ÷ 觀看人次（約略比例，兩者不是同一群人）");
+    expect(html).toContain("40%");
+    expect(html).toMatch(/Email 寄送失敗（含重試用盡）.*?<dd[^>]*>5<\/dd>/);
+    expect(html).toMatch(/訂單建立（含未付款）.*?<dd[^>]*>6<\/dd>/);
+    expect(html).toContain("轉換漏斗");
+  });
+
+  it("does not show a misleading number when registrations exceed views", async () => {
+    probe.headline = { ...probe.headline, currentVerified: 8 };
+    const html = renderToStaticMarkup(await DashboardSecondaryMetrics({ vendorId: "synthetic-vendor" }));
+    expect(html).toContain("超過 100%（口徑不同）");
+    expect(html).not.toMatch(/兩者不是同一群人）.*?<dd[^>]*>160%/);
+  });
+
+  it("shows 0% when there are no views", async () => {
+    probe.analytics = { ...probe.analytics, currentViews: 0 };
+    const html = renderToStaticMarkup(await DashboardSecondaryMetrics({ vendorId: "synthetic-vendor" }));
+    expect(html).toMatch(/兩者不是同一群人）.*?<dd[^>]*>0%<\/dd>/);
+  });
+});
+
+describe("Dashboard KPI states", () => {
+  it("shows a friendly empty state, not a row of zeros, for a merchant with no lives and no data", async () => {
+    probe.headline = Object.fromEntries(Object.keys(probe.headline).map((key) => [key, key === "hasLive" ? false : 0]));
+    probe.analytics = { currentViews: 0, previousViews: 0, currentProductClicks: 0, currentCtaClicks: 0 };
+    probe.messages = 0;
+    probe.emails = [];
+    // Scheduled scripts (4 in the mock) are configuration, not activity.
     const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
-    expect(html).toContain("<details");
-    expect(html).not.toMatch(/<details[^>]*\sopen(?:[\s=>])/);
-    expect(html).toContain("目前指標尚無活動資料，展開查看全部指標");
-    expect(html).toContain("近 7 天報名");
-    expect(html).toContain("近 7 天轉換漏斗");
-    expect(probe.completed).toBe(6);
+    expect(html).toContain("建立第一場直播後開始統計");
+    expect(html.match(/<span class="sr-only">無資料<\/span>/g)).toHaveLength(5);
+    expect(html).not.toContain("較前 7 天");
+    expect(html).not.toMatch(/>0</);
+  });
+
+  it("shows real zeros when the merchant has lives but no activity this week", async () => {
+    probe.headline = Object.fromEntries(Object.keys(probe.headline).map((key) => [key, key === "hasLive" ? true : 0]));
+    probe.analytics = { currentViews: 0, previousViews: 0, currentProductClicks: 0, currentCtaClicks: 0 };
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).not.toContain("<span class=\"sr-only\">無資料</span>");
+    expect(html).toContain("NT$0");
   });
 
   it("keeps load failures visible instead of treating them as zero activity", async () => {
     const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", diagnosticFailureScope: "analytics" }));
     expect(html).toContain('role="alert"');
-    expect(html).not.toContain("<details");
-    expect(html).not.toContain("目前指標尚無活動資料");
+    expect(html).toContain("Dashboard KPI 暫時無法載入");
+    expect(html).not.toContain("建立第一場直播後開始統計");
+    expect(await DashboardSecondaryMetrics({ vendorId: "synthetic-vendor", diagnosticFailureScope: "analytics" })).toBeNull();
   });
 });

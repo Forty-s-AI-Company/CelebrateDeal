@@ -36,8 +36,9 @@ async function loadManagerChecklist(props: DashboardOnboardingProps): Promise<On
   }
 }
 
+/** 頁首只有一個實心主要按鈕（主色藍）；`--cta` 橘紅保留給買家端的轉換動作。 */
 export function CreateLiveButton({ secondary = false }: { secondary?: boolean }) {
-  return <ButtonLink href="/lives/new" tone={secondary ? "secondary" : "cta"}><Plus size={16} />建立直播</ButtonLink>;
+  return <ButtonLink href="/lives/new" tone={secondary ? "secondary" : "primary"}><Plus size={16} />建立直播</ButtonLink>;
 }
 
 /**
@@ -51,7 +52,7 @@ export async function DashboardPrimaryAction(props: DashboardOnboardingProps) {
   if (!next) return <CreateLiveButton />;
   return (
     <div className="flex flex-wrap gap-2">
-      <ButtonLink href={next.href} tone="cta">繼續：{next.actionLabel}</ButtonLink>
+      <ButtonLink href={next.href} tone="primary">繼續：{next.actionLabel}</ButtonLink>
       <CreateLiveButton secondary />
     </div>
   );
@@ -68,10 +69,11 @@ export async function DashboardOnboardingCard({ when, ...props }: DashboardOnboa
   const items = onboardingChecklistItems(checklist);
   if (items.length === 0) return null;
   return (
-    <Card className={`group/onb ${when === "incomplete" ? "mb-6" : "mt-6"}`}>
+    // 未完成時：桌機在數字磚上方；手機（< md）以 order 排到數字磚下方，讓數字磚留在首屏（頁面以 flex 欄排列）。
+    <Card className={`group/onb ${when === "incomplete" ? "order-last mt-6 md:order-none md:mb-6 md:mt-0" : "mt-6"}`}>
       {/* 手機（< md）預設收合：純 CSS（隱藏的核取方塊 + group-has），伺服器與瀏覽器輸出一致，不會有 hydration 閃爍；桌面維持展開。 */}
       <input id="dashboard-onboarding-toggle" type="checkbox" className="sr-only md:hidden" aria-label="展開或收合上線導引清單" />
-      <div className="flex items-center justify-between gap-3 md:mb-4">
+      <div className="flex items-center justify-between gap-3 md:mb-2">
         <h2 className="text-lg font-semibold text-slate-950">上線導引</h2>
         <span className="text-sm text-slate-600">{checklist.completedSteps} / {checklist.totalSteps} 已完成</span>
         <label htmlFor="dashboard-onboarding-toggle" className="-my-2 ml-auto grid size-11 shrink-0 cursor-pointer place-items-center rounded-md text-slate-500 hover:bg-slate-50 group-has-[:focus-visible]/onb:ring-2 group-has-[:focus-visible]/onb:ring-blue-600 md:hidden [&>svg]:transition-transform group-has-[:checked]/onb:[&>svg]:rotate-180">
@@ -80,7 +82,7 @@ export async function DashboardOnboardingCard({ when, ...props }: DashboardOnboa
         </label>
       </div>
       <div className="mt-4 hidden group-has-[:checked]/onb:block md:mt-0 md:block">
-        <ol className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+        <ol className="grid gap-x-2 gap-y-1 md:grid-cols-3 xl:grid-cols-5">
           {items.map((item) => (
             <li key={item.key}>
               <Link href={item.href} className="flex min-h-11 items-center gap-2 rounded-md px-2 text-sm hover:bg-slate-50">
@@ -91,7 +93,7 @@ export async function DashboardOnboardingCard({ when, ...props }: DashboardOnboa
             </li>
           ))}
         </ol>
-        <Link href="/onboarding" className="mt-3 inline-flex min-h-11 items-center px-2 text-sm font-semibold text-primary hover:underline">查看完整清單</Link>
+        <Link href="/onboarding" className="mt-1 inline-flex min-h-11 items-center px-2 text-sm font-semibold text-primary hover:underline">查看完整清單</Link>
       </div>
     </Card>
   );

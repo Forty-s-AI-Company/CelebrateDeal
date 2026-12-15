@@ -50,6 +50,10 @@ describe("DashboardPrimaryAction", () => {
     expect(html).toContain('href="/forms/new"');
     expect(html).toContain('href="/lives/new"');
     expect(html.indexOf("繼續：")).toBeLessThan(html.indexOf("建立直播"));
+    // Exactly one solid main button; 建立直播 is secondary and the conversion colour is not used here.
+    expect(html.match(/bg-primary text-white/g)).toHaveLength(1);
+    expect(html).toContain("border border-border bg-white");
+    expect(html).not.toContain("bg-cta");
     // Same label and link /onboarding uses for its main button.
     expect(incomplete.nextStep).toMatchObject({ href: "/forms/new", actionLabel: "啟用報名表單" });
     // Scoped to this vendor and member, with the same arguments the sidebar uses.
@@ -61,6 +65,8 @@ describe("DashboardPrimaryAction", () => {
     const html = renderToStaticMarkup(await DashboardPrimaryAction(props));
     expect(html).toContain("建立直播");
     expect(html).not.toContain("繼續：");
+    expect(html).toContain("bg-primary text-white");
+    expect(html).not.toContain("bg-cta");
   });
 
   it.each(["manager", "accountant", "member", null])("stays 建立直播 and reads no onboarding data for role %s", async (role) => {
