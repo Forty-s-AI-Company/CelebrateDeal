@@ -166,7 +166,7 @@ async function capture() {
       await saved;
       await dialog.waitFor({ state: "hidden" });
       console.log(`觀眾端 ${size.label}`);
-      await page.getByText("購買了", { exact: false }).first().waitFor({ timeout: 30_000 }).catch(() => console.warn("  警告：本場近期購買沒有出現"));
+      await page.getByText("剛買了", { exact: false }).first().waitFor({ timeout: 30_000 }).catch(() => console.warn("  警告：本場近期購買沒有出現"));
       await settle(page, 3000);
       await shoot(page, outDir, "live-viewer", size.label);
       await context.close();

@@ -103,9 +103,66 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
   }
 }
 
-@media (max-width: 639px) {
+/*
+ * Live viewer room (live-playback.tsx). Floating buttons get their own lanes so
+ * nothing covers the product card, the chat or the purchase notices:
+ * - phone/tablet (<1024px): announcements and 提問 stack top-right under the
+ *   stage header; the purchase notices stay top-left; the product card, chat
+ *   and tab bar fill the bottom.
+ * - desktop: both buttons sit at the bottom-right of the video, clear of the
+ *   380px side panel and the control bar under the video.
+ */
+@media (max-width: 1023px) {
   body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
-    bottom: 24rem;
+    top: calc(4.75rem + env(safe-area-inset-top));
+    right: 1rem;
+    bottom: auto;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
+    top: calc(8rem + env(safe-area-inset-top));
+    right: 1rem;
+    bottom: auto;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
+    top: calc(11.5rem + env(safe-area-inset-top));
+    bottom: auto;
+  }
+}
+
+@media (min-width: 1024px) {
+  body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
+    right: calc(380px + 1rem);
+    bottom: 5.25rem;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
+    right: calc(380px + 1rem);
+    bottom: 8.5rem;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
+    right: calc(380px + 1rem);
+    bottom: 12rem;
+  }
+}
+
+/* Purchase notices (live-purchase-broadcast-panel.tsx): rise in, hold, fade out. */
+@keyframes live-purchase-toast {
+  0% { opacity: 0; transform: translateY(-6px); }
+  4% { opacity: 1; transform: translateY(0); }
+  90% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(0); }
+}
+
+.live-purchase-toast {
+  animation: live-purchase-toast 7s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-purchase-toast {
+    animation: none;
   }
 }
 

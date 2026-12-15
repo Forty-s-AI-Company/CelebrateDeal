@@ -251,7 +251,7 @@ test("gates an event-driven external checkout while internal checkout stays imme
   expect(externalNavigationCount).toBe(0);
   expect(await db.commerceOrder.count({ where: { vendorId: fixture.vendorId } })).toBe(ordersBeforeIntent);
 
-  await page.getByRole("button", { name: "商品", exact: true }).click();
+  await page.getByRole("tab", { name: "商品", exact: true }).click();
   const internalProduct = page.getByRole("article").filter({ hasText: "WP2 平台內商品" });
   await internalProduct.getByRole("button", { name: "購買" }).click();
   await expect(page).toHaveURL(new RegExp(`/checkout/${fixture.vendorId}/${fixture.internalProductId}$`, "u"));

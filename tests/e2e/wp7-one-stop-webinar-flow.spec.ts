@@ -346,7 +346,8 @@ test("one stop webinar verifies registration, preserves live playback through de
     sourceState: element.getAttribute("data-playback-source-state"),
     videoCount: element.querySelectorAll("video").length,
   }))).toEqual({ sourceState: "ready", videoCount: 1 });
-  await expect(page.getByRole("button", { name: "商品", exact: true })).toHaveCount(0);
+  // The products tab always exists; before the timed spotlight nothing is purchasable.
+  await expect(page.getByRole("button", { name: "立即搶購" })).toHaveCount(0);
   await video.evaluate((element) => {
     const media = element as HTMLVideoElement;
     const browserWindow = window as typeof window & { __wp7Video?: HTMLVideoElement };
@@ -363,13 +364,13 @@ test("one stop webinar verifies registration, preserves live playback through de
     media.dispatchEvent(new Event("timeupdate", { bubbles: true }));
   });
   await expect(page.getByRole("complementary", { name: "推薦商品：WP7 直播內商品" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "商品", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "商品", exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await expectNoBlockingAxeViolations(page);
   await page.screenshot({ path: screenshotPath(testInfo, "wp7-live-mobile.png"), fullPage: true });
 
-  await page.getByRole("button", { name: "商品", exact: true }).click();
+  await page.getByRole("tab", { name: "商品", exact: true }).click();
   await page.getByRole("article").filter({ hasText: "WP7 直播內商品" }).getByRole("button", { name: "購買", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/checkout/${fixture.vendorId}/${fixture.productId}$`, "u"));
   await page.screenshot({ path: screenshotPath(testInfo, "wp7-checkout.png"), fullPage: true });
