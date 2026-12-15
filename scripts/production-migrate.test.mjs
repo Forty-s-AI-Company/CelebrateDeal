@@ -193,8 +193,7 @@ test("workflow is manual, production-environment gated, protected-branch only an
   const job = workflow.jobs.migrate;
   assert.equal(job.needs, "authorize");
   assert.equal(job.environment, "production");
-  assert.match(job.if, /github\.ref == 'refs\/heads\/master'/u);
-  assert.match(job.if, /github\.ref_protected/u);
+  assert.equal(job.if, "${{ github.ref == 'refs/heads/master' && github.ref_protected }}");
   const runs = job.steps.filter((step) => step.run).map((step) => step.run);
   assert.equal(runs[0], guardStep, "the first command, before npm ci");
   assert.equal(runs[1], "npm ci --ignore-scripts");
