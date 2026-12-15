@@ -38,7 +38,7 @@ export function LiveAutoplayControls({ videoRef, status, isPaused, isMuted, onUn
         {needsUnmute ? "直播已靜音開始播放，請點「開啟聲音」收聽。" : ""}
       </p>
       {needsResume || needsUnmute ? (
-        <div className="pointer-events-none absolute inset-x-0 top-1/3 z-20 flex justify-center px-4">
+        <div className="pointer-events-none absolute inset-x-0 top-1/3 z-20 flex justify-center px-4 lg:right-[380px]">
           {needsResume ? (
             <button type="button" onClick={onResume} data-testid="live-autoplay-resume" className={overlayButtonClass}>
               <Play size={20} aria-hidden="true" />

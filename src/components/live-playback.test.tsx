@@ -71,6 +71,13 @@ vi.mock("@/lib/hls-playback-attachment", async (importOriginal) => {
   return { ...actual, attachHlsPlayback: vi.fn(actual.attachHlsPlayback) };
 });
 vi.mock("@/lib/client-analytics", () => ({ trackClientAnalytics: vi.fn() }));
+const productPush = vi.hoisted(() => {
+  const idle = () => ({ status: "idle", pushed: null, cardSize: "small", purchaseBroadcast: { enabled: true, showOnMobile: true } });
+  return { idle, view: idle() as Record<string, unknown>, calls: [] as Array<Record<string, unknown>> };
+});
+vi.mock("./use-live-product-push", () => ({
+  useLiveProductPush: (options: Record<string, unknown>) => { productPush.calls.push(options); return productPush.view; },
+}));
 vi.mock("@/lib/stream-usage-client", () => ({ postStreamUsageHeartbeat: vi.fn() }));
 vi.mock("@/lib/visitor-id", () => ({ getOrCreateVisitorId: () => "test-fixture-visitor-id" }));
 
@@ -79,10 +86,12 @@ import { trackClientAnalytics } from "@/lib/client-analytics";
 import { swapNativePlaybackSource } from "@/lib/signed-playback-renewal";
 import { attachHlsPlayback } from "@/lib/hls-playback-attachment";
 import type { ScheduledRuntimeMessage } from "@/lib/live-chat-contract";
+import { EmptyState } from "./ds/empty-state";
+import { LiveBadge } from "./ds/live-badge";
 import { LiveChatPanel } from "./live-chat-panel";
 import { LivePurchaseBroadcastPanel } from "./live-purchase-broadcast-panel";
 import { LiveViewerPrivateChat } from "./live-viewer-private-chat";
-import { affiliateClickEndpoint, CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS, checkoutPagePath, getLiveStatusLabel, getStreamUsageRetryDelayMs, getWaitingCountdownSeconds, isHlsPlaybackUrl, isInternalCheckoutPath, LivePlayback, normalizePlaybackStartSeconds, openExternalUrl, PersistentMiniPlayerControls, PlaybackNavigation, PlaybackToggleButton, playbackMediaProps, requestCheckout, ScriptedInteractionOverlay, shouldResetAffiliateAttribution, STREAM_USAGE_RETRY_DELAYS_MS, stripLiveShareFromUrl, submitCheckout, useHlsPlayback, useLiveAdmission, useLivePlaybackSource } from "./live-playback";
+import { affiliateClickEndpoint, CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS, checkoutPagePath, getLiveStatusLabel, getStreamUsageRetryDelayMs, getWaitingCountdownSeconds, isHlsPlaybackUrl, isInternalCheckoutPath, LivePlayback, normalizePlaybackStartSeconds, openExternalUrl, PersistentMiniPlayerControls, PlaybackNavigation, PlaybackToggleButton, playbackMediaProps, ProductSpotlightCard, requestCheckout, ScriptedInteractionOverlay, shouldResetAffiliateAttribution, STREAM_USAGE_RETRY_DELAYS_MS, stripLiveShareFromUrl, submitCheckout, useHlsPlayback, useLiveAdmission, useLivePlaybackSource } from "./live-playback";
 
 /** Hook-free components the shallow harness renders inline. */
 const RENDERED_COMPONENT_NAMES = [
@@ -97,6 +106,7 @@ const RENDERED_COMPONENT_NAMES = [
   "LiveAutoplayControls",
   "LivePlaybackPanel",
   "ProductSpotlightCard",
+  "LiveStageCorner",
   "ExternalNavigationConfirmDialog",
 ];
 
@@ -329,10 +339,51 @@ describe("LivePlayback checkout", () => {
     const revealed = { ...scope, interactionEvents: [productSpotlightEvent("purchase-reveal", 0, "test-fixture-product-1")] };
     const panel = cards(renderLive(revealed));
     expect(panel).toHaveLength(1);
-    expect(panel[0].props).toMatchObject({ vendorId: live.vendorId, liveId: live.id });
+    expect(panel[0].props).toMatchObject({ vendorId: live.vendorId, liveId: live.id, enabled: true, showOnMobile: true });
+    // Presenter settings flow into the notices; the push poll only runs once admitted.
+    expect(productPush.calls.at(-1)).toMatchObject({ vendorId: live.vendorId, liveId: live.id, enabled: true });
+    productPush.view = { ...productPush.idle(), status: "ready", purchaseBroadcast: { enabled: false, showOnMobile: false } };
+    expect(cards(renderLive(revealed))[0]?.props).toMatchObject({ enabled: false, showOnMobile: false });
+    productPush.view = productPush.idle();
     (panel[0].props.onAdmissionInvalid as () => void)();
     expect(cards(renderLive(revealed))).toHaveLength(0);
     expect(privateChat(renderLive(revealed))).toHaveLength(0);
+  });
+
+  it("does not poll presenter pushes before admission", () => {
+    renderLive({ runtimeState: "playing", status: "live", admissionRequired: true });
+    expect(productPush.calls.length).toBeGreaterThan(0);
+    expect(productPush.calls.every((call) => call.enabled === false)).toBe(true);
+  });
+
+  it("shows the presenter push in the chosen card size and re-opens it on a new push", () => {
+    const pushed = {
+      liveProductId: "lp-2", productId: "test-fixture-product-2", name: "推送商品", imageUrl: null,
+      priceCents: 1500, compareAtCents: 2000, currency: "TWD", pushedAt: "2026-12-16T10:00:00.000Z",
+    };
+    productPush.view = { ...productPush.idle(), status: "ready", pushed, cardSize: "large" };
+    const scriptEvents = [productSpotlightEvent("script-first", 0, "test-fixture-product-1")];
+    let tree = renderLive({ interactionEvents: scriptEvents });
+    const spotlight = () => findElements(tree, (element) => element.type === ProductSpotlightCard)[0];
+    expect(spotlight()?.props).toMatchObject({ size: "large", state: "expanded" });
+    expect(spotlight()?.props.product as { id: string; name: string }).toMatchObject({ id: "test-fixture-product-2", name: "推送商品" });
+
+    const close = findElements(tree, (element) => element.type === "button" && element.props["aria-label"] === "關閉推薦商品浮卡")[0];
+    (close?.props.onClick as () => void)();
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect(findElements(tree, (element) => element.props["data-spotlight-state"] !== undefined)).toHaveLength(0);
+
+    // Pushing again (new pushedAt) shows the card again.
+    productPush.view = { ...productPush.view, pushed: { ...pushed, pushedAt: "2026-12-16T10:05:00.000Z" } };
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect(spotlight()?.props.state).toBe("expanded");
+
+    // Retracting returns to the script spotlight, still in the presenter's size.
+    productPush.view = { ...productPush.view, pushed: null };
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect((spotlight()?.props.product as { id: string }).id).toBe("test-fixture-product-1");
+    expect(spotlight()?.props.size).toBe("large");
+    productPush.view = productPush.idle();
   });
 
   it("does not expose broadcasts through a legacy playback without admission", () => {
@@ -370,6 +421,8 @@ describe("LivePlayback checkout", () => {
   });
 
   beforeEach(() => {
+    productPush.view = productPush.idle();
+    productPush.calls.length = 0;
     hookState.cursor = 0;
     hookState.refCursor = 0;
     hookState.effectCursor = 0;
@@ -1466,7 +1519,17 @@ describe("LivePlayback checkout", () => {
     const tree = renderLive(overrides);
     const header = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "LiveBrandHeader")[0];
     if (!header) throw new Error("Expected brand header");
-    expect(textContent((header.type as (props: Record<string, unknown>) => unknown)(header.props))).toContain(label);
+    const headerCopy = textContent((header.type as (props: Record<string, unknown>) => unknown)(header.props));
+    const liveBadges = findElements(tree, (element) => element.type === LiveBadge);
+    if (overrides.runtimeState === "playing") {
+      // While playing, the LIVE badge on the video carries the status (screen readers hear 「直播中」).
+      expect(liveBadges).toHaveLength(1);
+      expect(textContent(LiveBadge({}))).toContain(label);
+      expect(headerCopy).not.toContain(label);
+    } else {
+      expect(liveBadges).toHaveLength(0);
+      expect(headerCopy).toContain(label);
+    }
   });
 
   it("only points aria-controls at the panel that currently exists", () => {
@@ -1482,12 +1545,60 @@ describe("LivePlayback checkout", () => {
     expect(productButton?.props["aria-controls"]).toBe("live-playback-panel");
   });
 
-  it("removes the product navigation entirely until a timed product spotlight is active", () => {
+  it("keeps a fixed chat / products / registration tab list with roving focus", () => {
     const navigation = PlaybackNavigation({ panel: "chat", onPanelChange: vi.fn(), productsAvailable: false });
-    const labels = findElements(navigation, (element) => element.type === "button")
-      .map((button) => textContent(button.props.children));
+    const tabs = findElements(navigation, (element) => element.type === "button");
 
-    expect(labels).toEqual(["聊天", "報名"]);
+    expect(tabs.map((button) => textContent(button.props.children))).toEqual(["聊天", "商品", "報名"]);
+    expect(tabs.every((tab) => tab.props.role === "tab")).toBe(true);
+    expect(tabs.map((tab) => tab.props["aria-selected"])).toEqual([true, false, false]);
+    expect(tabs.map((tab) => tab.props.tabIndex)).toEqual([0, -1, -1]);
+    expect(findElements(navigation, (element) => element.props.role === "tablist")).toHaveLength(1);
+  });
+
+  it.each([
+    ["chat", "ArrowRight", "products"],
+    ["chat", "ArrowLeft", "form"],
+    ["form", "ArrowRight", "chat"],
+    ["products", "Home", "chat"],
+    ["chat", "End", "form"],
+  ] as const)("moves from %s with %s to %s and focuses that tab", (panel, key, expected) => {
+    const onPanelChange = vi.fn();
+    const navigation = PlaybackNavigation({ panel, onPanelChange });
+    const tablist = findElements(navigation, (element) => element.props.role === "tablist")[0];
+    const focus = vi.fn();
+    const querySelector = vi.fn(() => ({ focus }));
+    const preventDefault = vi.fn();
+    (tablist?.props.onKeyDown as (event: unknown) => void)({ key, preventDefault, currentTarget: { querySelector } });
+
+    expect(onPanelChange).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(querySelector).toHaveBeenCalledWith(`#live-tab-${expected}`);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
+  it("ignores keys that are not tab navigation", () => {
+    const onPanelChange = vi.fn();
+    const tablist = findElements(PlaybackNavigation({ panel: "chat", onPanelChange }), (element) => element.props.role === "tablist")[0];
+    (tablist?.props.onKeyDown as (event: unknown) => void)({ key: "Enter", preventDefault: vi.fn(), currentTarget: { querySelector: vi.fn() } });
+    expect(onPanelChange).not.toHaveBeenCalled();
+  });
+
+  it("shows an empty products tab, not the catalog, before a timed product spotlight", () => {
+    let tree = renderLive({ videoUrl: "https://video.example.test/recording.mp4", interactionEvents: [] });
+    const navigation = findElements(tree, (element) => element.type === PlaybackNavigation)[0];
+    if (!navigation) throw new Error("Expected playback navigation");
+    expect(navigation.props.productsAvailable).toBe(false);
+    (navigation.props.onPanelChange as (panel: "products") => void)("products");
+    tree = renderLive({ videoUrl: "https://video.example.test/recording.mp4", interactionEvents: [] });
+
+    const panel = findElements(tree, (element) => element.props.id === "live-playback-panel")[0];
+    expect(panel?.props["aria-label"]).toBe("直播商品");
+    const empty = findElements(panel, (element) => element.type === EmptyState)[0];
+    expect(empty?.props.title).toBe("目前還沒有上架商品");
+    expect(textContent(tree)).not.toContain("測試商品一");
+    expect(textContent(tree)).not.toMatch(/[0-9]+ 件/);
+    expect(checkoutButtons(tree)).toHaveLength(0);
   });
 
   it("shows a non-submittable recovery state for an invalid registration schema", () => {
@@ -2216,7 +2327,8 @@ describe("LivePlayback evergreen session", () => {
     expect(video.props.controls).toBe(false);
     const header = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "LiveBrandHeader")[0];
     if (!header) throw new Error("Expected brand header");
-    expect(textContent((header.type as (props: Record<string, unknown>) => unknown)(header.props))).toContain("直播中");
+    // An evergreen session reads as live: the LIVE badge (「直播中」 for screen readers), no pre-recorded wording.
+    expect(findElements(tree, (element) => element.type === LiveBadge)).toHaveLength(1);
     expect(textContent((header.type as (props: Record<string, unknown>) => unknown)(header.props))).not.toContain("預錄");
     expect(textContent(tree)).not.toContain("不是即時直播");
     expect(textContent(tree)).not.toContain("預先錄製");

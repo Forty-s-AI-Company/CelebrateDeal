@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import Image from "next/image";
 import { ArrowLeft, Maximize2, Megaphone, MessageCircle, Minimize2, Package, Pause, Play, Send, ShoppingBag, Sparkles, Volume2, VolumeX, X } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
@@ -20,8 +20,12 @@ import {
 } from "@/components/live-evergreen";
 import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timeline";
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
+import { useLiveProductPush } from "@/components/use-live-product-push";
+import type { LivePushedProduct } from "@/lib/live-product-push-contract";
 import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
+import { EmptyState } from "@/components/ds/empty-state";
+import { LiveBadge } from "@/components/ds/live-badge";
 import { trackClientAnalytics } from "@/lib/client-analytics";
 import { formatCurrency } from "@/lib/format";
 import { formatCountdownClock } from "@/lib/live-countdown";
@@ -333,7 +337,7 @@ function LiveWaitingRoom({ live, countdownSeconds }: { live: LivePageData; count
   const evergreen = live.evergreen;
   const sessionLabel = evergreen ? evergreenSessionTimeLabel(evergreen) : null;
   return (
-    <div data-testid="live-waiting-room" role="status" className="relative z-10 mx-4 mb-24 rounded-3xl border border-white/15 bg-black/45 p-6 text-center shadow-2xl backdrop-blur-md">
+    <div data-testid="live-waiting-room" role="status" className="relative z-10 mx-4 w-[calc(100%-2rem)] max-w-md rounded-3xl border border-white/15 bg-black/45 p-6 text-center shadow-2xl backdrop-blur-md">
       <div className="mx-auto grid max-w-xs gap-3">
         {live.brand.logoUrl ? <Image src={live.brand.logoUrl} alt="" width={64} height={64} unoptimized className="mx-auto h-16 w-16 rounded-2xl object-cover" /> : null}
         <p className="text-xs font-black uppercase tracking-[0.24em] text-white/60">即將開播</p>
@@ -371,7 +375,7 @@ function LiveIdleState({
 
 function LiveUnavailableNotice({ live }: { live: LivePageData }) {
   return (
-    <div data-testid="live-unavailable" role="status" className="relative z-10 mx-4 mb-24 rounded-3xl border border-white/15 bg-black/45 p-6 text-center shadow-2xl backdrop-blur-md">
+    <div data-testid="live-unavailable" role="status" className="relative z-10 mx-4 w-[calc(100%-2rem)] max-w-md rounded-3xl border border-white/15 bg-black/45 p-6 text-center shadow-2xl backdrop-blur-md">
       <div className="mx-auto grid max-w-xs gap-3">
         <p className="text-xs font-black uppercase tracking-[0.24em] text-white/60">活動狀態</p>
         <h2 className="text-2xl font-black">此活動目前無法觀看</h2>
@@ -612,8 +616,9 @@ export function useLivePlaybackSource(
   return sourceState.source;
 }
 
-function LiveBrandHeader({ live, runtimeState }: { live: LivePageData; runtimeState: LiveRuntimeState }) {
-  const statusLabel = runtimeState === "unavailable"
+/** The viewer-facing status words; while playing the LIVE badge on the video says it instead. */
+export function liveRuntimeStatusLabel(live: Pick<LivePageData, "evergreen">, runtimeState: LiveRuntimeState) {
+  return runtimeState === "unavailable"
     ? live.evergreen?.roomState === "ended" ? "場次已結束" : "目前不可觀看"
     : runtimeState === "waiting"
       ? "即將直播"
@@ -624,19 +629,44 @@ function LiveBrandHeader({ live, runtimeState }: { live: LivePageData; runtimeSt
         // state: a scheduled VOD keeps `live.status === "scheduled"` after it
         // starts playing.
         : "直播中";
+}
+
+/**
+ * Phone: a translucent pill over the full-bleed video. Desktop (lg): a dark
+ * neutral stage bar above the video. While the room is playing the status is
+ * the LIVE badge on the video itself, so the bar only names the merchant and Live.
+ */
+function LiveBrandHeader({ live, runtimeState }: { live: LivePageData; runtimeState: LiveRuntimeState }) {
+  const statusLabel = liveRuntimeStatusLabel(live, runtimeState);
   return (
-    <header className="relative z-10 flex items-center justify-between gap-3 p-4">
-      <div className="flex min-w-0 items-center gap-3 rounded-full bg-black/35 px-3 py-2 backdrop-blur-md">
+    <header className="relative z-10 flex items-center justify-between gap-3 p-4 lg:col-start-1 lg:row-start-1 lg:h-16 lg:border-b lg:border-white/10 lg:bg-stage lg:px-5 lg:py-0">
+      <div className="flex min-w-0 items-center gap-3 rounded-full bg-black/45 px-3 py-2 backdrop-blur-md lg:rounded-none lg:bg-transparent lg:px-0 lg:py-0 lg:backdrop-blur-none">
         {live.brand.logoUrl ? <Image src={live.brand.logoUrl} alt="" width={34} height={34} unoptimized className="h-8 w-8 rounded-full object-cover" /> : null}
         <div className="min-w-0">
           <p className="truncate text-xs font-semibold text-white/75">{live.brand.name}</p>
-          <h1 className="truncate text-sm font-bold">{live.title}</h1>
+          <h1 className="truncate text-sm font-bold lg:text-base">{live.title}</h1>
         </div>
       </div>
-      <div className="rounded-full bg-red-700 px-3 py-1 text-xs font-black tracking-wide shadow-lg shadow-red-950/40">
-        {statusLabel}
-      </div>
+      {runtimeState === "playing" ? null : (
+        <p className="shrink-0 rounded-full border border-white/20 bg-black/45 px-3 py-1 text-xs font-bold tracking-wide backdrop-blur-md lg:bg-white/10">
+          {statusLabel}
+        </p>
+      )}
     </header>
+  );
+}
+
+/**
+ * The video's top-left corner: the LIVE badge while playing, then the purchase
+ * notices. On desktop the video's grid area is its containing block.
+ */
+function LiveStageCorner({ showLiveBadge, children }: { showLiveBadge: boolean; children?: ReactNode }) {
+  if (!showLiveBadge && !children) return null;
+  return (
+    <div data-testid="live-stage-corner" className="pointer-events-none absolute left-4 top-[4.75rem] z-10 flex w-[min(20rem,calc(100%-10rem))] flex-col items-start gap-2 lg:left-4 lg:top-4 lg:col-start-1 lg:row-start-2 lg:w-[min(22rem,calc(100%-2rem))]">
+      {showLiveBadge ? <LiveBadge className="shadow-lg shadow-black/30" /> : null}
+      {children}
+    </div>
   );
 }
 
@@ -866,28 +896,48 @@ export function PlaybackNavigation({
 }: {
   panel: "chat" | "products" | "form";
   onPanelChange: (panel: "chat" | "products" | "form") => void;
-  /** Product discovery is script-gated: never reveal a default catalog early. */
+  /**
+   * Product discovery is script-gated: never reveal a default catalog early.
+   * The tab itself always exists (its panel shows an empty state until a timed
+   * spotlight has started); this only adds the "new products" dot.
+   */
   productsAvailable?: boolean;
 }) {
-  const visiblePanels = productsAvailable
-    ? playbackPanels
-    : playbackPanels.filter((item) => item.key !== "products");
+  // Arrow keys / Home / End move between tabs and activate them (WAI-ARIA tabs, automatic activation).
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const current = playbackPanels.findIndex((item) => item.key === panel);
+    const last = playbackPanels.length - 1;
+    const next = event.key === "ArrowRight" ? (current + 1) % playbackPanels.length
+      : event.key === "ArrowLeft" ? (current - 1 + playbackPanels.length) % playbackPanels.length
+        : event.key === "Home" ? 0 : event.key === "End" ? last : null;
+    const target = next === null ? undefined : playbackPanels[next];
+    if (!target) return;
+    event.preventDefault();
+    onPanelChange(target.key);
+    event.currentTarget.querySelector<HTMLElement>(`#live-tab-${target.key}`)?.focus();
+  };
   return (
-    <nav aria-label="直播功能" className="absolute bottom-0 left-0 right-0 z-20 border-t border-white/10 bg-black/55 px-3 py-3 backdrop-blur-xl">
-      <div className={`grid gap-2 ${productsAvailable ? "grid-cols-3" : "grid-cols-2"}`}>
-        {visiblePanels.map(({ key, label, Icon }) => (
+    <nav aria-label="直播功能" className="absolute inset-x-0 bottom-0 z-20 border-t border-white/10 bg-black/70 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl lg:static lg:order-first lg:border-b lg:border-t-0 lg:bg-transparent lg:p-3 lg:backdrop-blur-none">
+      <div role="tablist" aria-label="直播功能分頁" onKeyDown={onKeyDown} className="grid grid-cols-3 gap-1 rounded-2xl bg-white/10 p-1">
+        {playbackPanels.map(({ key, label, Icon }) => (
           <button
             key={key}
+            id={`live-tab-${key}`}
             type="button"
+            role="tab"
             onClick={() => onPanelChange(key)}
+            aria-selected={panel === key}
+            tabIndex={panel === key ? 0 : -1}
             aria-controls={key !== "chat" && panel === key ? "live-playback-panel" : undefined}
-            aria-current={panel === key ? "page" : undefined}
-            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-black transition ${
-              panel === key ? "bg-white text-slate-950 shadow-lg" : "bg-white/10 text-white"
+            className={`relative flex min-h-11 items-center justify-center gap-2 rounded-xl text-sm font-bold transition-colors ${
+              panel === key ? "bg-white text-slate-950 shadow-sm" : "text-white/85 hover:bg-white/10 hover:text-white"
             }`}
           >
             <Icon size={16} aria-hidden="true" />
             {label}
+            {key === "products" && productsAvailable && panel !== "products"
+              ? <span aria-hidden="true" className="absolute right-3 top-2.5 size-2 rounded-full bg-orange-400 ring-2 ring-slate-900" />
+              : null}
           </button>
         ))}
       </div>
@@ -1029,6 +1079,50 @@ function resolveProductSpotlight(products: LiveProduct[], triggeredEvents: LiveI
   };
 }
 
+/** Event type of the synthetic event that stands for a presenter push (never comes from a script). */
+export const HOST_PUSH_EVENT_TYPE = "host_product_push";
+
+/**
+ * A presenter push wins over the script spotlight, but only for a product the
+ * page already offers (checkout and tracking keep using that page product).
+ * Name, image, description and prices shown come from the push API, which is
+ * newer than the page load. Without a usable push the script result stands.
+ */
+export function resolveProductPresentation(products: LiveProduct[], triggeredEvents: LiveInteractionEvent[], pushed: LivePushedProduct | null) {
+  const scripted = resolveProductSpotlight(products, triggeredEvents);
+  const pageProduct = pushed ? products.find((product) => product.id === pushed.productId) : undefined;
+  if (!pushed || !pageProduct) return { ...scripted, cardKey: "script" };
+  const pushedProduct: LiveProduct = {
+    ...pageProduct,
+    name: pushed.name,
+    imageUrl: pushed.imageUrl,
+    description: pushed.description ?? null,
+    priceCents: pushed.priceCents,
+    compareAtCents: pushed.compareAtCents ?? null,
+    currency: pushed.currency,
+    offerLabel: pushed.offerLabel ?? null,
+  };
+  const pushEvent: LiveInteractionEvent = {
+    id: `host-push:${pushed.pushedAt}`,
+    eventType: HOST_PUSH_EVENT_TYPE,
+    triggerSec: 0,
+    title: pushed.name,
+    message: null,
+    productId: pageProduct.id,
+    ctaLabel: null,
+    ctaUrl: null,
+    role: null,
+  };
+  return {
+    latestProductEvent: pushEvent,
+    spotlightCardProduct: pushedProduct,
+    spotlightProduct: pushedProduct,
+    sortedProducts: prioritizeProduct(products.map((product) => product.id === pushedProduct.id ? pushedProduct : product), pushedProduct),
+    // A new pushedAt re-opens the card even if the viewer closed the previous one.
+    cardKey: `push:${pushed.pushedAt}`,
+  };
+}
+
 function ExternalNavigationConfirmDialog({
   intent,
   isConfirming,
@@ -1096,10 +1190,52 @@ function ExternalNavigationConfirmDialog({
   );
 }
 
-function ProductSpotlightCard({
+/** The struck-through "original price" only appears when it is really higher than what checkout charges. */
+export function showsCompareAtPrice(product: Pick<LiveProduct, "priceCents" | "compareAtCents">) {
+  return typeof product.compareAtCents === "number" && product.compareAtCents > product.priceCents;
+}
+
+/**
+ * Original price (struck through) and the selling price. Both come from the
+ * server's product record: `priceCents` is the amount checkout charges.
+ */
+export function ProductPrice({ product, size = "small" }: { product: Pick<LiveProduct, "priceCents" | "compareAtCents" | "currency">; size?: SpotlightCardSize }) {
+  const compareAtCents = showsCompareAtPrice(product) ? product.compareAtCents : null;
+  return (
+    <p data-product-price="" className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 tabular-nums">
+      <span className={`font-black text-cta ${size === "large" ? "text-xl" : "text-base"}`}>
+        <span className="sr-only">{compareAtCents === null ? "售價 " : "特價 "}</span>
+        {formatCurrency(product.priceCents, product.currency)}
+      </span>
+      {compareAtCents === null ? null : (
+        <s data-compare-at-price="" className="text-xs font-semibold text-slate-500">
+          <span className="sr-only">原價 </span>
+          {formatCurrency(compareAtCents, product.currency)}
+        </s>
+      )}
+    </p>
+  );
+}
+
+/** The merchant's promotion words (e.g. 限時加贈), shown as a small tag. */
+function OfferLabel({ label }: { label: string | null }) {
+  if (!label) return null;
+  return <span className="inline-flex max-w-full rounded-full border border-orange-200 bg-cta-soft px-2 py-0.5 text-xs font-bold text-cta-dark"><span className="truncate">{label}</span></span>;
+}
+
+export type SpotlightCardSize = "large" | "small";
+
+/**
+ * The one recommended product. It sits in the flow above the chat (phone) or
+ * at the top of the side panel (desktop), so it never covers other controls.
+ * `size`: "small" is a compact row; "large" leads with a wide image. The
+ * presenter's per-push choice will feed this prop (default small).
+ */
+export function ProductSpotlightCard({
   event,
   product,
   state,
+  size = "small",
   isSubmittingCheckout,
   onStateChange,
   trackProduct,
@@ -1107,12 +1243,12 @@ function ProductSpotlightCard({
   event: LiveInteractionEvent;
   product: LiveProduct;
   state: SpotlightCardState;
+  size?: SpotlightCardSize;
   isSubmittingCheckout: boolean;
   onStateChange: (state: SpotlightCardState) => void;
   trackProduct: (productId: string) => Promise<void>;
 }) {
   if (state === "dismissed") return null;
-  const positionClass = "fixed inset-x-3 bottom-20 z-40 sm:inset-x-auto sm:bottom-6 sm:right-6 sm:w-[22rem]";
   if (state === "minimized") {
     return (
       <button
@@ -1121,26 +1257,39 @@ function ProductSpotlightCard({
         aria-label={`展開推薦商品：${product.name}`}
         aria-expanded="false"
         data-spotlight-state="minimized"
-        className={`${positionClass} flex min-h-12 items-center justify-between gap-3 rounded-2xl border border-orange-200 bg-white px-4 py-3 text-left text-slate-950 shadow-2xl`}
+        className="flex min-h-12 w-full items-center justify-between gap-3 rounded-2xl bg-white px-4 py-2 text-left text-slate-950 shadow-lg ring-1 ring-black/5 hover:bg-slate-50"
       >
-        <span className="min-w-0 flex-1 truncate text-sm font-black">推薦商品 · {product.name}</span>
+        <span className="min-w-0 flex-1 truncate text-sm font-bold"><span className="text-cta-dark">推薦商品</span> · {product.name}</span>
         <Maximize2 size={18} aria-hidden="true" />
       </button>
     );
   }
 
+  const large = size === "large";
+  const buyButton = (
+    <button
+      type="button"
+      onClick={() => trackProduct(product.id)}
+      disabled={isSubmittingCheckout}
+      aria-busy={isSubmittingCheckout}
+      className="mt-2 inline-flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-cta px-4 text-sm font-black text-white hover:bg-cta-dark disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      {isSubmittingCheckout ? "結帳送出中…" : "立即搶購"}
+    </button>
+  );
   return (
     <aside
       aria-label={`推薦商品：${product.name}`}
       data-spotlight-state="expanded"
-      className={`${positionClass} animate-[fadeInUp_260ms_ease-out] rounded-2xl border border-white/20 bg-white/95 p-3 text-slate-950 shadow-2xl`}
+      data-spotlight-size={size}
+      className="animate-[fadeInUp_260ms_ease-out] rounded-2xl bg-white p-3 text-slate-950 shadow-xl ring-1 ring-black/5 motion-reduce:animate-none"
     >
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="rounded-full border border-orange-200 bg-orange-50 px-2 py-0.5 text-xs font-black text-slate-950">推薦商品</span>
-          <span className="text-xs text-slate-600">{secondsLabel(event.triggerSec)}</span>
+      <div className="-mr-1 -mt-1 flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="rounded-md bg-stage px-2 py-0.5 text-xs font-bold text-white">推薦商品</span>
+          <span className="text-xs tabular-nums text-slate-600">{event.eventType === HOST_PUSH_EVENT_TYPE ? "主持人推薦" : secondsLabel(event.triggerSec)}</span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center">
           <button type="button" onClick={() => onStateChange("minimized")} aria-label="縮小推薦商品浮卡" className="grid min-h-11 min-w-11 place-items-center rounded-lg text-slate-600 hover:bg-slate-100">
             <Minimize2 size={18} aria-hidden="true" />
           </button>
@@ -1149,22 +1298,30 @@ function ProductSpotlightCard({
           </button>
         </div>
       </div>
-      <div className="flex gap-3">
-        {product.imageUrl ? <Image src={product.imageUrl} alt={product.name} width={92} height={92} unoptimized className="h-20 w-20 rounded-xl object-cover" /> : null}
-        <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-1 font-bold">{product.name}</h2>
-          <p className="mt-1 text-sm font-black text-orange-700">{formatCurrency(product.priceCents, product.currency)}</p>
-          <button
-            type="button"
-            onClick={() => trackProduct(product.id)}
-            disabled={isSubmittingCheckout}
-            aria-busy={isSubmittingCheckout}
-            className="mt-2 min-h-11 w-full rounded-lg bg-orange-700 text-sm font-black text-white shadow-lg shadow-orange-200 hover:bg-orange-800 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {isSubmittingCheckout ? "結帳送出中…" : "立即搶購"}
-          </button>
+      {large ? (
+        <div className="mt-1">
+          {product.imageUrl ? <Image src={product.imageUrl} alt={product.name} width={480} height={270} unoptimized className="aspect-video max-h-44 w-full rounded-xl object-cover" /> : null}
+          <h2 className="mt-2 line-clamp-2 text-base font-bold leading-6">{product.name}</h2>
+          {product.description ? <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-600">{product.description}</p> : null}
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+            <ProductPrice product={product} size="large" />
+            <OfferLabel label={product.offerLabel} />
+          </div>
+          {buyButton}
         </div>
-      </div>
+      ) : (
+        <div className="mt-1 flex gap-3">
+          {product.imageUrl ? <Image src={product.imageUrl} alt={product.name} width={80} height={80} unoptimized className="size-16 shrink-0 rounded-xl object-cover" /> : null}
+          <div className="min-w-0 flex-1">
+            <h2 className="line-clamp-1 text-sm font-bold">{product.name}</h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <ProductPrice product={product} />
+              <OfferLabel label={product.offerLabel} />
+            </div>
+            {buyButton}
+          </div>
+        </div>
+      )}
     </aside>
   );
 }
@@ -1175,6 +1332,7 @@ export function ScriptedInteractionOverlay({
   spotlightProduct,
   isSubmittingCheckout,
   spotlightCardState = "expanded",
+  spotlightCardSize = "small",
   onSpotlightStateChange = () => undefined,
   trackCta,
   trackProduct,
@@ -1184,6 +1342,7 @@ export function ScriptedInteractionOverlay({
   spotlightProduct: LiveProduct | undefined;
   isSubmittingCheckout: boolean;
   spotlightCardState?: SpotlightCardState;
+  spotlightCardSize?: SpotlightCardSize;
   onSpotlightStateChange?: (state: SpotlightCardState) => void;
   trackCta: () => Promise<void>;
   trackProduct: (productId: string) => Promise<void>;
@@ -1195,7 +1354,7 @@ export function ScriptedInteractionOverlay({
           type="button"
           onClick={trackCta}
           aria-label={latestCtaEvent.ctaLabel ?? undefined}
-          className="mb-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-orange-700 px-4 py-3 text-sm font-black text-white shadow-2xl shadow-orange-950/40 hover:bg-orange-800"
+          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl bg-cta px-4 py-3 text-sm font-black text-white shadow-xl shadow-black/30 hover:bg-cta-dark"
         >
           <Megaphone size={17} aria-hidden="true" />
           <span>{latestCtaEvent.ctaLabel}</span>
@@ -1203,7 +1362,7 @@ export function ScriptedInteractionOverlay({
       ) : null}
 
       {latestProductEvent && spotlightProduct ? (
-        <ProductSpotlightCard event={latestProductEvent} product={spotlightProduct} state={spotlightCardState}
+        <ProductSpotlightCard event={latestProductEvent} product={spotlightProduct} state={spotlightCardState} size={spotlightCardSize}
           isSubmittingCheckout={isSubmittingCheckout} onStateChange={onSpotlightStateChange} trackProduct={trackProduct} />
       ) : null}
 
@@ -1211,19 +1370,24 @@ export function ScriptedInteractionOverlay({
   );
 }
 
+/**
+ * Page mode: on phones the video fills the screen behind the overlays (the
+ * section is `isolate`, so -z-10 stays inside it); on desktop it is the
+ * video cell of the stage grid, letterboxed on black.
+ */
 export function persistentPlayerShellClass(isCheckoutOverlay: boolean, isExpanded: boolean) {
-  if (!isCheckoutOverlay) return "absolute inset-0";
+  if (!isCheckoutOverlay) return "absolute inset-0 -z-10 bg-black lg:relative lg:inset-auto lg:z-0 lg:col-start-1 lg:row-start-2 lg:min-h-0 lg:overflow-hidden";
   return isExpanded
     ? "pointer-events-none fixed inset-3 z-[70] overflow-hidden rounded-2xl border border-white/20 bg-black shadow-2xl"
     : "pointer-events-none fixed bottom-4 right-4 z-[70] h-48 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-white/20 bg-black shadow-2xl";
 }
 
 function playbackPageClass(isCheckoutOverlay: boolean) {
-  return isCheckoutOverlay ? "pointer-events-none fixed inset-0 z-[60]" : "min-h-screen bg-slate-950";
+  return isCheckoutOverlay ? "pointer-events-none fixed inset-0 z-[60]" : "min-h-dvh bg-stage";
 }
 
 function playbackVideoClass(isCheckoutOverlay: boolean) {
-  return `${isCheckoutOverlay ? "pointer-events-none " : ""}h-full w-full object-cover`;
+  return isCheckoutOverlay ? "pointer-events-none h-full w-full object-cover" : "h-full w-full object-cover lg:object-contain";
 }
 
 /**
@@ -1252,10 +1416,19 @@ function BrowserMediaReceiver({ source, videoRef, liveId, vendorId }: { source: 
   return <LiveMediaReceiver videoRef={videoRef} liveId={liveId} vendorId={vendorId} />;
 }
 
-function playbackSectionClass(isCheckoutOverlay: boolean) {
+/** Width of the desktop side panel (chat / products / registration tabs). */
+const SIDE_PANEL_WIDTH_CLASS = "lg:grid-cols-[minmax(0,1fr)_380px]";
+
+/**
+ * Phone (<1024px): one column, the video full-bleed behind it. Desktop: a
+ * grid — stage bar, video and control bar on the left, a fixed-width side
+ * panel on the right. In checkout the section dissolves (`contents`) so the
+ * persistent player keeps its place in the tree while becoming a mini player.
+ */
+export function playbackSectionClass(isCheckoutOverlay: boolean, hasSidePanel = false) {
   return isCheckoutOverlay
     ? "contents"
-    : "relative mx-auto min-h-screen max-w-[430px] overflow-hidden bg-slate-950 text-white shadow-2xl";
+    : `relative isolate flex min-h-dvh flex-col overflow-hidden bg-stage text-white lg:grid lg:h-dvh lg:min-h-0 lg:grid-rows-[auto_minmax(0,1fr)_auto] ${hasSidePanel ? SIDE_PANEL_WIDTH_CLASS : "lg:grid-cols-1"}`;
 }
 
 function playbackSourceStatus({
@@ -1442,28 +1615,35 @@ function LivePlaybackPanel({
 }) {
   if (panel === "chat") return null;
   return (
-    <aside id="live-playback-panel" aria-label={panel === "products" ? "直播商品" : "直播報名"} className="absolute bottom-20 left-3 right-3 z-30 max-h-[58vh] overflow-auto rounded-2xl border border-white/15 bg-white p-4 text-slate-950 shadow-2xl">
+    <aside id="live-playback-panel" aria-label={panel === "products" ? "直播商品" : "直播報名"}
+      className="absolute bottom-24 left-0 right-0 z-30 max-h-[58dvh] overflow-auto rounded-2xl bg-white p-4 text-slate-950 shadow-2xl ring-1 ring-black/5 lg:static lg:mx-3 lg:mb-3 lg:max-h-none lg:min-h-0 lg:flex-1 lg:shadow-none">
       {panel === "products" ? (
+        sortedProducts.length === 0 ? (
+          // Before the first timed spotlight nothing about the catalog is shown, not even its size.
+          <EmptyState variant="plain" headingLevel={2} icon={Package} title="目前還沒有上架商品"
+            description="主持人開始介紹商品後，就會出現在這裡。" />
+        ) : (
         <div className="grid gap-3">
           <div className="flex items-center justify-between">
             <h2 className="font-black">直播商品</h2>
-            <span className="rounded-full border border-orange-200 bg-orange-50 px-2 py-1 text-xs font-black text-slate-950">{live.products.length} 件</span>
+            <span className="rounded-full border border-orange-200 bg-cta-soft px-2 py-1 text-xs font-bold text-cta-dark">{live.products.length} 件</span>
           </div>
           {sortedProducts.map((product) => (
-            <article key={product.id} className={`rounded-xl border p-3 ${product.id === spotlightProduct?.id ? "border-orange-300 bg-orange-50" : "border-slate-200"}`}>
+            <article key={product.id} className={`rounded-xl border p-3 ${product.id === spotlightProduct?.id ? "border-orange-300 bg-cta-soft" : "border-border"}`}>
               <div className="flex gap-3">
-                {product.imageUrl ? <Image src={product.imageUrl} alt={product.name} width={84} height={84} unoptimized className="h-20 w-20 rounded-lg object-cover" /> : null}
+                {product.imageUrl ? <Image src={product.imageUrl} alt={product.name} width={84} height={84} unoptimized className="size-20 shrink-0 rounded-lg object-cover" /> : null}
                 <div className="min-w-0 flex-1">
                   <h3 className="line-clamp-1 font-bold">{product.name}</h3>
-                  <p className="mt-1 line-clamp-2 text-xs text-slate-500">{product.description}</p>
-                  <div className="mt-2 flex items-center justify-between gap-2">
-                    <p className="font-black text-orange-700">{formatCurrency(product.priceCents, product.currency)}</p>
+                  {product.description ? <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-600">{product.description}</p> : null}
+                  <OfferLabel label={product.offerLabel} />
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <ProductPrice product={product} />
                     <button
                       type="button"
                       onClick={() => trackProduct(product.id)}
                       disabled={checkoutNavigation.isLocked}
                       aria-busy={checkoutNavigation.isLocked}
-                      className="inline-flex min-h-11 items-center gap-1 rounded-lg bg-orange-700 px-3 text-xs font-black text-white hover:bg-orange-800 disabled:cursor-not-allowed disabled:opacity-60"
+                      className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl bg-cta px-3 text-xs font-black text-white hover:bg-cta-dark disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <ShoppingBag size={14} aria-hidden="true" />
                       {checkoutNavigation.isLocked ? "送出中…" : "購買"}
@@ -1479,6 +1659,7 @@ function LivePlaybackPanel({
             </article>
           ))}
         </div>
+        )
       ) : null}
 
       {panel === "form" ? (
@@ -1530,6 +1711,7 @@ function LivePlaybackExperience({
   canControlPlayback,
   liveControls,
   viewerProfile,
+  spotlightCardSize = "small",
 }: {
   live: LivePageData;
   currentSeconds: number;
@@ -1556,12 +1738,14 @@ function LivePlaybackExperience({
   /** Replaces the play/pause toggle while the broadcast is inside its live window. */
   liveControls?: ReactNode;
   viewerProfile?: LiveChatPanelProps["viewerProfile"];
+  /** Large or small recommended-product card; the presenter push setting will drive this. */
+  spotlightCardSize?: SpotlightCardSize;
 }) {
-  const productsAvailable = Boolean(latestProductEvent && spotlightCardProduct);
-  // A seek or a refreshed timeline can move before the timed offer. Keep the
-  // visible panel truthful even if an old client-side selection still says
-  // "products"; the catalog must not leak before the trigger second.
-  const visiblePanel = !productsAvailable && panel === "products" ? "chat" : panel;
+  const productsAvailable = hasRevealedProducts(latestProductEvent, spotlightCardProduct);
+  // The products tab always exists. Before the first timed spotlight (or after
+  // a seek back before it) `sortedProducts` is empty, so its panel shows an
+  // empty state: the catalog must not leak before the trigger second.
+  const visiblePanel = panel;
   // The evergreen consultation CTA (諮詢 CTA) opens the live's own registration form.
   const consultationEvent = live.form
     ? [...live.interactionEvents].reverse().find((event) => event.eventType === EVERGREEN_CONSULTATION_EVENT_TYPE && event.triggerSec <= currentSeconds)
@@ -1569,32 +1753,42 @@ function LivePlaybackExperience({
 
   return (
     <>
-      <div className="relative z-10 flex min-h-[calc(100vh-72px)] flex-col justify-end p-4 pb-24">
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          {liveControls ?? (canControlPlayback ? <PlaybackToggleButton videoRef={playbackVideoRef} isPaused={isPlaybackPaused} /> : null)}
-          <span className="rounded-full bg-white/15 px-3 py-1 text-xs font-bold backdrop-blur-md">{secondsLabel(currentSeconds)}</span>
-          {live.accentCopy ? <span className="rounded-full bg-orange-700/95 px-3 py-1 text-xs font-bold shadow-lg shadow-orange-950/30">{live.accentCopy}</span> : null}
-          {referralCode ? <span className="rounded-full bg-blue-500/90 px-3 py-1 text-xs font-bold">推薦碼 {referralCode}</span> : null}
-        </div>
-        {consultationEvent ? (
-          <button type="button" onClick={() => onPanelChange("form")} aria-controls={visiblePanel === "form" ? "live-playback-panel" : undefined}
-            className="mb-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl bg-blue-700 px-4 py-3 text-sm font-black text-white shadow-2xl hover:bg-blue-800">
-            <Send size={16} aria-hidden="true" />
-            {consultationEvent.ctaLabel ?? "預約諮詢"}
-          </button>
-        ) : null}
+      {/* Control bar: over the bottom of the video on phones, below the video on desktop.
+          Not positioned, so the autoplay prompt inside liveControls centres on the stage. */}
+      <div data-testid="live-control-bar" className="mt-auto flex flex-wrap items-center gap-2 px-4 pb-3 pt-2 lg:col-start-1 lg:row-start-3 lg:mt-0 lg:min-h-[4.25rem] lg:border-t lg:border-white/10 lg:bg-stage lg:px-5 lg:py-3">
+        {liveControls ?? (canControlPlayback ? <PlaybackToggleButton videoRef={playbackVideoRef} isPaused={isPlaybackPaused} /> : null)}
+        <span className="rounded-full bg-black/45 px-3 py-1 text-xs font-bold tabular-nums backdrop-blur-md lg:bg-white/10">{secondsLabel(currentSeconds)}</span>
+        {live.accentCopy ? <span className="rounded-full bg-cta px-3 py-1 text-xs font-bold shadow-lg shadow-black/30">{live.accentCopy}</span> : null}
+        {referralCode ? <span className="rounded-full bg-blue-700 px-3 py-1 text-xs font-bold">推薦碼 {referralCode}</span> : null}
+      </div>
 
-        <ScriptedInteractionOverlay
-          latestCtaEvent={latestCtaEvent}
-          latestProductEvent={latestProductEvent}
-          spotlightProduct={spotlightCardProduct}
-          isSubmittingCheckout={checkoutNavigation.isLocked}
-          spotlightCardState={spotlightCardState}
-          onSpotlightStateChange={onSpotlightStateChange}
-          trackCta={trackCta}
-          trackProduct={trackProduct}
-        />
-        <div className="max-h-[46vh] min-h-0 overflow-y-auto rounded-2xl border border-white/10 bg-black/30 backdrop-blur-md">
+      {/* Side panel: chat / products / registration tabs. On phones it stacks under
+          the control bar and the tab bar pins to the bottom. */}
+      <div data-testid="live-side-panel" className="relative z-10 flex min-h-0 flex-col gap-3 px-4 pb-24 lg:col-start-2 lg:row-span-3 lg:row-start-1 lg:gap-0 lg:border-l lg:border-white/10 lg:bg-slate-900 lg:p-0">
+        <PlaybackNavigation panel={visiblePanel} onPanelChange={onPanelChange} productsAvailable={productsAvailable} />
+
+        <div className={`grid gap-3 empty:hidden lg:px-3 lg:pb-3 ${visiblePanel === "products" ? "lg:hidden" : ""}`}>
+          {consultationEvent ? (
+            <button type="button" onClick={() => onPanelChange("form")} aria-controls={visiblePanel === "form" ? "live-playback-panel" : undefined}
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl bg-blue-700 px-4 py-3 text-sm font-black text-white shadow-xl hover:bg-blue-800">
+              <Send size={16} aria-hidden="true" />
+              {consultationEvent.ctaLabel ?? "預約諮詢"}
+            </button>
+          ) : null}
+          <ScriptedInteractionOverlay
+            latestCtaEvent={latestCtaEvent}
+            latestProductEvent={latestProductEvent}
+            spotlightProduct={spotlightCardProduct}
+            isSubmittingCheckout={checkoutNavigation.isLocked}
+            spotlightCardState={spotlightCardState}
+            spotlightCardSize={spotlightCardSize}
+            onSpotlightStateChange={onSpotlightStateChange}
+            trackCta={trackCta}
+            trackProduct={trackProduct}
+          />
+        </div>
+
+        <div data-testid="live-chat-region" className={`max-h-[34dvh] min-h-0 overflow-y-auto rounded-2xl border border-white/10 bg-black/45 backdrop-blur-md lg:mx-3 lg:mb-3 lg:flex lg:max-h-none lg:flex-1 lg:flex-col lg:bg-black/20 lg:backdrop-blur-none ${visiblePanel === "chat" ? "" : "lg:hidden"}`}>
           {canUseLiveAdvancedInteractions(true, admissionStatus, live.admissionRequired)
             ? <LiveViewerPrivateChat key={`${live.vendorId}:${live.id}:${admissionStatus}`} vendorId={live.vendorId} liveId={live.id} /> : null}
           <LiveChatPanel
@@ -1608,33 +1802,36 @@ function LivePlaybackExperience({
             started={getClientRuntimeState(live) !== "waiting"}
           />
         </div>
-        {/* Evergreen sessions reveal offers per visitor; the server returns no ticker for them. */}
-        {productsAvailable && !live.evergreen && canUseLiveAdvancedInteractions(true, admissionStatus, live.admissionRequired)
-          ? <LivePurchaseBroadcastPanel key={`${live.vendorId}:${live.id}:${admissionStatus}`}
-            vendorId={live.vendorId} liveId={live.id} onAdmissionInvalid={onAdmissionInvalid} /> : null}
+
+        {checkoutError ? (
+          <p role="alert" className="absolute bottom-24 left-0 right-0 z-40 rounded-xl bg-red-700 px-4 py-3 text-sm font-bold text-white shadow-xl lg:bottom-3 lg:left-3 lg:right-3">
+            {checkoutError}
+          </p>
+        ) : null}
+
+        <LivePlaybackPanel
+          live={live}
+          panel={visiblePanel}
+          sortedProducts={sortedProducts}
+          spotlightProduct={spotlightProduct}
+          spotlightCardProduct={spotlightCardProduct}
+          spotlightCardState={spotlightCardState}
+          onReopenSpotlight={() => onSpotlightStateChange("expanded")}
+          checkoutNavigation={checkoutNavigation}
+          trackProduct={trackProduct}
+        />
       </div>
-
-      <PlaybackNavigation panel={visiblePanel} onPanelChange={onPanelChange} productsAvailable={productsAvailable} />
-
-      {checkoutError ? (
-        <p role="alert" className="absolute bottom-24 left-3 right-3 z-40 rounded-xl bg-red-700 px-4 py-3 text-sm font-bold text-white shadow-xl">
-          {checkoutError}
-        </p>
-      ) : null}
-
-      <LivePlaybackPanel
-        live={live}
-        panel={visiblePanel}
-        sortedProducts={sortedProducts}
-        spotlightProduct={spotlightProduct}
-        spotlightCardProduct={spotlightCardProduct}
-        spotlightCardState={spotlightCardState}
-        onReopenSpotlight={() => onSpotlightStateChange("expanded")}
-        checkoutNavigation={checkoutNavigation}
-        trackProduct={trackProduct}
-      />
     </>
   );
+}
+
+/** Purchase notices need an admitted, playable room whose offers are already revealed; evergreen rooms get no ticker. */
+function purchaseNoticesAllowed(live: LivePageData, playableWithRevealedProducts: boolean, admissionStatus: LiveAdmissionStatus) {
+  return playableWithRevealedProducts && !live.evergreen && canUseLiveAdvancedInteractions(true, admissionStatus, live.admissionRequired);
+}
+
+function hasRevealedProducts(latestProductEvent: LiveInteractionEvent | undefined, spotlightCardProduct: LiveProduct | undefined) {
+  return Boolean(latestProductEvent && spotlightCardProduct);
 }
 
 function useExternalNavigationIntent({
@@ -1875,6 +2072,36 @@ function LivePlayerShade({ hidden }: { hidden: boolean }) {
   return <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/55 via-black/10 to-black/85" />;
 }
 
+/** Polls presenter pushes only for an admitted, playable, non-evergreen room (evergreen viewers follow their own clock). */
+function productPushEnabled(live: LivePageData, isPlayableRuntime: boolean, admissionStatus: LiveAdmissionStatus) {
+  return isPlayableRuntime && !live.evergreen && canUseLiveAdvancedInteractions(true, admissionStatus, live.admissionRequired);
+}
+
+/**
+ * The recommended product, its card size and the purchase-notice settings:
+ * presenter push (polled after admission) first, the timed script otherwise.
+ * The viewer's own minimise/close choice is kept per card key, so a fresh
+ * push re-opens the card while script changes keep it.
+ */
+function useViewerProductPresentation({ live, triggeredEvents, enabled, onAdmissionInvalid }: {
+  live: LivePageData;
+  triggeredEvents: LiveInteractionEvent[];
+  enabled: boolean;
+  onAdmissionInvalid: () => void;
+}) {
+  const push = useLiveProductPush({ vendorId: live.vendorId, liveId: live.id, enabled, onAdmissionInvalid });
+  const [card, setCard] = useState<{ key: string; state: SpotlightCardState }>({ key: "script", state: "expanded" });
+  const presentation = resolveProductPresentation(live.products, triggeredEvents, push.pushed);
+  const cardKey = presentation.cardKey;
+  return {
+    ...presentation,
+    spotlightCardState: card.key === cardKey ? card.state : "expanded" as SpotlightCardState,
+    setSpotlightCardState: (state: SpotlightCardState) => setCard({ key: cardKey, state }),
+    spotlightCardSize: push.cardSize,
+    purchaseNotice: push.purchaseBroadcast,
+  };
+}
+
 export function LivePlayback({ live }: { live: LivePageData }) {
   const router = useRouter(); const pathname = usePathname();
   const isCheckoutOverlay = isInternalCheckoutPath(pathname);
@@ -1887,7 +2114,6 @@ export function LivePlayback({ live }: { live: LivePageData }) {
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [streamQuotaExhausted, setStreamQuotaExhausted] = useState(false);
   const [admissionRefreshKey, setAdmissionRefreshKey] = useState(0);
-  const [spotlightCardState, setSpotlightCardState] = useState<SpotlightCardState>("expanded");
   const { isExpanded: isMiniPlayerExpanded, setIsExpanded: setIsMiniPlayerExpanded, isPaused: isPlaybackPaused, setIsPaused: setIsPlaybackPaused, isMuted: isPlaybackMuted, setIsMuted: setIsPlaybackMuted } = useMiniPlayerState();
   const checkoutNavigation = useCheckoutNavigationLock(isCheckoutOverlay);
   const refreshAdmission = useMemo(() => () => setAdmissionRefreshKey((current) => current + 1), []);
@@ -2016,7 +2242,15 @@ export function LivePlayback({ live }: { live: LivePageData }) {
   const triggeredEvents = live.interactionEvents.filter((event) => event.triggerSec <= currentSeconds);
   const scheduledMessages = (live.scheduledMessages ?? []).filter((message) => message.triggerSec <= currentSeconds);
   const latestCtaEvent = [...triggeredEvents].reverse().find((event) => event.eventType === "cta_switch" && event.ctaLabel);
-  const { latestProductEvent, spotlightCardProduct, spotlightProduct, sortedProducts } = resolveProductSpotlight(live.products, triggeredEvents);
+  const {
+    latestProductEvent, spotlightCardProduct, spotlightProduct, sortedProducts,
+    spotlightCardState, setSpotlightCardState, spotlightCardSize, purchaseNotice: purchaseNoticeSettings,
+  } = useViewerProductPresentation({
+    live,
+    triggeredEvents,
+    enabled: productPushEnabled(live, isPlayableRuntime, admissionStatus),
+    onAdmissionInvalid: refreshAdmission,
+  });
   const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, referralCode, videoRef,
     checkoutNavigation, streamUsage, router, setCheckoutError, setIsPlaybackPaused,
     resumeLivePlayback: liveWindow.resumeWhenLive });
@@ -2067,7 +2301,7 @@ export function LivePlayback({ live }: { live: LivePageData }) {
       />
       <DirectEntryAttributionReset enabled={isPlayableRuntime} />
       <LiveShareUrlCleanup liveShareCode={liveShareCode} />
-      <section className={playbackSectionClass(isCheckoutOverlay)}>
+      <section className={playbackSectionClass(isCheckoutOverlay, isPlayableRuntime)}>
         <div
           data-testid="persistent-live-player"
           data-live-player-mode={isCheckoutOverlay ? "checkout" : "page"}
@@ -2131,6 +2365,13 @@ export function LivePlayback({ live }: { live: LivePageData }) {
 
         <HideDuringCheckout active={isCheckoutOverlay}>
           <LiveBrandHeader live={live} runtimeState={runtimeState} />
+          <LiveStageCorner showLiveBadge={runtimeState === "playing"}>
+            {/* Evergreen sessions reveal offers per visitor; the server returns no ticker for them. */}
+            {purchaseNoticesAllowed(live, isPlayableRuntime && hasRevealedProducts(latestProductEvent, spotlightCardProduct), visibleAdmissionStatus)
+              ? <LivePurchaseBroadcastPanel key={`${live.vendorId}:${live.id}:${visibleAdmissionStatus}`}
+                vendorId={live.vendorId} liveId={live.id} onAdmissionInvalid={refreshAdmission}
+                enabled={purchaseNoticeSettings.enabled} showOnMobile={purchaseNoticeSettings.showOnMobile} /> : null}
+          </LiveStageCorner>
           {isPlayableRuntime && streamQuotaExhausted ? <StreamQuotaAlert /> : null}
 
           {isPlayableRuntime ? (
@@ -2159,9 +2400,12 @@ export function LivePlayback({ live }: { live: LivePageData }) {
               canControlPlayback={canControlOverlayPlayback(hasPlaybackVideo, visiblePlaybackAdmissionStatus, liveWindow.active)}
               liveControls={liveWindow.controls}
               viewerProfile={profileGate.chat}
+              spotlightCardSize={spotlightCardSize}
             />
           ) : (
-            <LiveIdleState live={live} runtimeState={runtimeState} countdownSeconds={waitingCountdownSeconds} evergreenPlayback={evergreenPlayback} />
+            <div className="relative z-10 my-auto flex justify-center py-6 lg:col-start-1 lg:row-start-2 lg:my-0 lg:items-center lg:self-stretch">
+              <LiveIdleState live={live} runtimeState={runtimeState} countdownSeconds={waitingCountdownSeconds} evergreenPlayback={evergreenPlayback} />
+            </div>
           )}
           <ExternalNavigationConfirmDialog
             intent={externalNavigation.intent}
