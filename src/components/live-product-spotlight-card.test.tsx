@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_VIEWER_PRESENTATION, playbackSectionClass, persistentPlayerShellClass, ProductPrice, ProductSpotlightCard, showsCompareAtPrice } from "./live-playback";
+import { HOST_PUSH_EVENT_TYPE, playbackSectionClass, persistentPlayerShellClass, ProductPrice, ProductSpotlightCard, resolveProductPresentation, showsCompareAtPrice } from "./live-playback";
 
 const product = {
   id: "test-fixture-product-1",
@@ -51,7 +51,6 @@ describe("compare-at price rule", () => {
 describe("ProductSpotlightCard sizes", () => {
   it("defaults to the small card", () => {
     const html = card();
-    expect(DEFAULT_VIEWER_PRESENTATION.spotlightCardSize).toBe("small");
     expect(html).toContain('data-spotlight-size="small"');
     expect(html).toContain('data-spotlight-state="expanded"');
     expect(html).toContain("size-16");
@@ -99,5 +98,50 @@ describe("viewer layout classes", () => {
     expect(persistentPlayerShellClass(false, false)).toContain("lg:row-start-2");
     expect(persistentPlayerShellClass(true, false)).toContain("fixed");
     expect(persistentPlayerShellClass(true, true)).toContain("fixed inset-3");
+  });
+});
+
+describe("presenter push vs. script spotlight", () => {
+  const other = { ...product, id: "test-fixture-product-2", name: "合成第二件", compareAtCents: null, offerLabel: null };
+  const products = [product, other];
+  const scriptEvent = { ...event, id: "script-1", productId: product.id, triggerSec: 10 };
+  const pushed = {
+    liveProductId: "lp-2", productId: other.id, name: "推送後的新名稱", imageUrl: null, priceCents: 90_000,
+    compareAtCents: 120_000, currency: "TWD", offerLabel: "今晚限定", pushedAt: "2026-12-16T10:00:00.000Z",
+  };
+
+  it("shows the pushed product first, with the push API's display data", () => {
+    const view = resolveProductPresentation(products, [scriptEvent], pushed);
+    expect(view.spotlightCardProduct?.id).toBe(other.id);
+    expect(view.spotlightCardProduct).toMatchObject({ name: "推送後的新名稱", priceCents: 90_000, compareAtCents: 120_000, offerLabel: "今晚限定", checkoutUrl: null });
+    expect(view.latestProductEvent?.eventType).toBe(HOST_PUSH_EVENT_TYPE);
+    expect(view.sortedProducts.map((item) => item.id)).toEqual([other.id, product.id]);
+    expect(view.cardKey).toBe("push:2026-12-16T10:00:00.000Z");
+  });
+
+  it("reveals the catalog through a push even before any script spotlight", () => {
+    const view = resolveProductPresentation(products, [], pushed);
+    expect(view.sortedProducts).toHaveLength(2);
+  });
+
+  it("falls back to the script spotlight when the push is retracted", () => {
+    const view = resolveProductPresentation(products, [scriptEvent], null);
+    expect(view.spotlightCardProduct?.id).toBe(product.id);
+    expect(view.latestProductEvent?.id).toBe("script-1");
+    expect(view.cardKey).toBe("script");
+  });
+
+  it("ignores a push for a product the page does not offer", () => {
+    const view = resolveProductPresentation(products, [], { ...pushed, productId: "not-on-this-page" });
+    expect(view.spotlightCardProduct).toBeUndefined();
+    expect(view.sortedProducts).toEqual([]);
+  });
+
+  it("labels a pushed card as the presenter's pick instead of a script time", () => {
+    const view = resolveProductPresentation(products, [], pushed);
+    const html = card({ event: view.latestProductEvent!, product: view.spotlightCardProduct! });
+    expect(html).toContain("主持人推薦");
+    expect(html).toContain("推送後的新名稱");
+    expect(html).not.toContain("offerPrice");
   });
 });

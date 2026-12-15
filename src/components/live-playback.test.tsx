@@ -71,6 +71,13 @@ vi.mock("@/lib/hls-playback-attachment", async (importOriginal) => {
   return { ...actual, attachHlsPlayback: vi.fn(actual.attachHlsPlayback) };
 });
 vi.mock("@/lib/client-analytics", () => ({ trackClientAnalytics: vi.fn() }));
+const productPush = vi.hoisted(() => {
+  const idle = () => ({ status: "idle", pushed: null, cardSize: "small", purchaseBroadcast: { enabled: true, showOnMobile: true } });
+  return { idle, view: idle() as Record<string, unknown>, calls: [] as Array<Record<string, unknown>> };
+});
+vi.mock("./use-live-product-push", () => ({
+  useLiveProductPush: (options: Record<string, unknown>) => { productPush.calls.push(options); return productPush.view; },
+}));
 vi.mock("@/lib/stream-usage-client", () => ({ postStreamUsageHeartbeat: vi.fn() }));
 vi.mock("@/lib/visitor-id", () => ({ getOrCreateVisitorId: () => "test-fixture-visitor-id" }));
 
@@ -84,7 +91,7 @@ import { LiveBadge } from "./ds/live-badge";
 import { LiveChatPanel } from "./live-chat-panel";
 import { LivePurchaseBroadcastPanel } from "./live-purchase-broadcast-panel";
 import { LiveViewerPrivateChat } from "./live-viewer-private-chat";
-import { affiliateClickEndpoint, CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS, checkoutPagePath, getLiveStatusLabel, getStreamUsageRetryDelayMs, getWaitingCountdownSeconds, isHlsPlaybackUrl, isInternalCheckoutPath, LivePlayback, normalizePlaybackStartSeconds, openExternalUrl, PersistentMiniPlayerControls, PlaybackNavigation, PlaybackToggleButton, playbackMediaProps, requestCheckout, ScriptedInteractionOverlay, shouldResetAffiliateAttribution, STREAM_USAGE_RETRY_DELAYS_MS, stripLiveShareFromUrl, submitCheckout, useHlsPlayback, useLiveAdmission, useLivePlaybackSource } from "./live-playback";
+import { affiliateClickEndpoint, CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS, checkoutPagePath, getLiveStatusLabel, getStreamUsageRetryDelayMs, getWaitingCountdownSeconds, isHlsPlaybackUrl, isInternalCheckoutPath, LivePlayback, normalizePlaybackStartSeconds, openExternalUrl, PersistentMiniPlayerControls, PlaybackNavigation, PlaybackToggleButton, playbackMediaProps, ProductSpotlightCard, requestCheckout, ScriptedInteractionOverlay, shouldResetAffiliateAttribution, STREAM_USAGE_RETRY_DELAYS_MS, stripLiveShareFromUrl, submitCheckout, useHlsPlayback, useLiveAdmission, useLivePlaybackSource } from "./live-playback";
 
 /** Hook-free components the shallow harness renders inline. */
 const RENDERED_COMPONENT_NAMES = [
@@ -332,10 +339,51 @@ describe("LivePlayback checkout", () => {
     const revealed = { ...scope, interactionEvents: [productSpotlightEvent("purchase-reveal", 0, "test-fixture-product-1")] };
     const panel = cards(renderLive(revealed));
     expect(panel).toHaveLength(1);
-    expect(panel[0].props).toMatchObject({ vendorId: live.vendorId, liveId: live.id });
+    expect(panel[0].props).toMatchObject({ vendorId: live.vendorId, liveId: live.id, enabled: true, showOnMobile: true });
+    // Presenter settings flow into the notices; the push poll only runs once admitted.
+    expect(productPush.calls.at(-1)).toMatchObject({ vendorId: live.vendorId, liveId: live.id, enabled: true });
+    productPush.view = { ...productPush.idle(), status: "ready", purchaseBroadcast: { enabled: false, showOnMobile: false } };
+    expect(cards(renderLive(revealed))[0]?.props).toMatchObject({ enabled: false, showOnMobile: false });
+    productPush.view = productPush.idle();
     (panel[0].props.onAdmissionInvalid as () => void)();
     expect(cards(renderLive(revealed))).toHaveLength(0);
     expect(privateChat(renderLive(revealed))).toHaveLength(0);
+  });
+
+  it("does not poll presenter pushes before admission", () => {
+    renderLive({ runtimeState: "playing", status: "live", admissionRequired: true });
+    expect(productPush.calls.length).toBeGreaterThan(0);
+    expect(productPush.calls.every((call) => call.enabled === false)).toBe(true);
+  });
+
+  it("shows the presenter push in the chosen card size and re-opens it on a new push", () => {
+    const pushed = {
+      liveProductId: "lp-2", productId: "test-fixture-product-2", name: "推送商品", imageUrl: null,
+      priceCents: 1500, compareAtCents: 2000, currency: "TWD", pushedAt: "2026-12-16T10:00:00.000Z",
+    };
+    productPush.view = { ...productPush.idle(), status: "ready", pushed, cardSize: "large" };
+    const scriptEvents = [productSpotlightEvent("script-first", 0, "test-fixture-product-1")];
+    let tree = renderLive({ interactionEvents: scriptEvents });
+    const spotlight = () => findElements(tree, (element) => element.type === ProductSpotlightCard)[0];
+    expect(spotlight()?.props).toMatchObject({ size: "large", state: "expanded" });
+    expect(spotlight()?.props.product as { id: string; name: string }).toMatchObject({ id: "test-fixture-product-2", name: "推送商品" });
+
+    const close = findElements(tree, (element) => element.type === "button" && element.props["aria-label"] === "關閉推薦商品浮卡")[0];
+    (close?.props.onClick as () => void)();
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect(findElements(tree, (element) => element.props["data-spotlight-state"] !== undefined)).toHaveLength(0);
+
+    // Pushing again (new pushedAt) shows the card again.
+    productPush.view = { ...productPush.view, pushed: { ...pushed, pushedAt: "2026-12-16T10:05:00.000Z" } };
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect(spotlight()?.props.state).toBe("expanded");
+
+    // Retracting returns to the script spotlight, still in the presenter's size.
+    productPush.view = { ...productPush.view, pushed: null };
+    tree = renderLive({ interactionEvents: scriptEvents });
+    expect((spotlight()?.props.product as { id: string }).id).toBe("test-fixture-product-1");
+    expect(spotlight()?.props.size).toBe("large");
+    productPush.view = productPush.idle();
   });
 
   it("does not expose broadcasts through a legacy playback without admission", () => {
@@ -373,6 +421,8 @@ describe("LivePlayback checkout", () => {
   });
 
   beforeEach(() => {
+    productPush.view = productPush.idle();
+    productPush.calls.length = 0;
     hookState.cursor = 0;
     hookState.refCursor = 0;
     hookState.effectCursor = 0;

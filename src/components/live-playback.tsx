@@ -20,6 +20,8 @@ import {
 } from "@/components/live-evergreen";
 import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timeline";
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
+import { useLiveProductPush } from "@/components/use-live-product-push";
+import type { LivePushedProduct } from "@/lib/live-product-push-contract";
 import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
 import { EmptyState } from "@/components/ds/empty-state";
@@ -1077,6 +1079,50 @@ function resolveProductSpotlight(products: LiveProduct[], triggeredEvents: LiveI
   };
 }
 
+/** Event type of the synthetic event that stands for a presenter push (never comes from a script). */
+export const HOST_PUSH_EVENT_TYPE = "host_product_push";
+
+/**
+ * A presenter push wins over the script spotlight, but only for a product the
+ * page already offers (checkout and tracking keep using that page product).
+ * Name, image, description and prices shown come from the push API, which is
+ * newer than the page load. Without a usable push the script result stands.
+ */
+export function resolveProductPresentation(products: LiveProduct[], triggeredEvents: LiveInteractionEvent[], pushed: LivePushedProduct | null) {
+  const scripted = resolveProductSpotlight(products, triggeredEvents);
+  const pageProduct = pushed ? products.find((product) => product.id === pushed.productId) : undefined;
+  if (!pushed || !pageProduct) return { ...scripted, cardKey: "script" };
+  const pushedProduct: LiveProduct = {
+    ...pageProduct,
+    name: pushed.name,
+    imageUrl: pushed.imageUrl,
+    description: pushed.description ?? null,
+    priceCents: pushed.priceCents,
+    compareAtCents: pushed.compareAtCents ?? null,
+    currency: pushed.currency,
+    offerLabel: pushed.offerLabel ?? null,
+  };
+  const pushEvent: LiveInteractionEvent = {
+    id: `host-push:${pushed.pushedAt}`,
+    eventType: HOST_PUSH_EVENT_TYPE,
+    triggerSec: 0,
+    title: pushed.name,
+    message: null,
+    productId: pageProduct.id,
+    ctaLabel: null,
+    ctaUrl: null,
+    role: null,
+  };
+  return {
+    latestProductEvent: pushEvent,
+    spotlightCardProduct: pushedProduct,
+    spotlightProduct: pushedProduct,
+    sortedProducts: prioritizeProduct(products.map((product) => product.id === pushedProduct.id ? pushedProduct : product), pushedProduct),
+    // A new pushedAt re-opens the card even if the viewer closed the previous one.
+    cardKey: `push:${pushed.pushedAt}`,
+  };
+}
+
 function ExternalNavigationConfirmDialog({
   intent,
   isConfirming,
@@ -1241,7 +1287,7 @@ export function ProductSpotlightCard({
       <div className="-mr-1 -mt-1 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="rounded-md bg-stage px-2 py-0.5 text-xs font-bold text-white">推薦商品</span>
-          <span className="text-xs tabular-nums text-slate-600">{secondsLabel(event.triggerSec)}</span>
+          <span className="text-xs tabular-nums text-slate-600">{event.eventType === HOST_PUSH_EVENT_TYPE ? "主持人推薦" : secondsLabel(event.triggerSec)}</span>
         </div>
         <div className="flex items-center">
           <button type="button" onClick={() => onStateChange("minimized")} aria-label="縮小推薦商品浮卡" className="grid min-h-11 min-w-11 place-items-center rounded-lg text-slate-600 hover:bg-slate-100">
@@ -2026,11 +2072,35 @@ function LivePlayerShade({ hidden }: { hidden: boolean }) {
   return <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/55 via-black/10 to-black/85" />;
 }
 
-/** Viewer presentation defaults until the presenter's push settings are wired in. */
-export const DEFAULT_VIEWER_PRESENTATION: {
-  spotlightCardSize: SpotlightCardSize;
-  purchaseNotice: { enabled: boolean; showOnMobile: boolean };
-} = { spotlightCardSize: "small", purchaseNotice: { enabled: true, showOnMobile: true } };
+/** Polls presenter pushes only for an admitted, playable, non-evergreen room (evergreen viewers follow their own clock). */
+function productPushEnabled(live: LivePageData, isPlayableRuntime: boolean, admissionStatus: LiveAdmissionStatus) {
+  return isPlayableRuntime && !live.evergreen && canUseLiveAdvancedInteractions(true, admissionStatus, live.admissionRequired);
+}
+
+/**
+ * The recommended product, its card size and the purchase-notice settings:
+ * presenter push (polled after admission) first, the timed script otherwise.
+ * The viewer's own minimise/close choice is kept per card key, so a fresh
+ * push re-opens the card while script changes keep it.
+ */
+function useViewerProductPresentation({ live, triggeredEvents, enabled, onAdmissionInvalid }: {
+  live: LivePageData;
+  triggeredEvents: LiveInteractionEvent[];
+  enabled: boolean;
+  onAdmissionInvalid: () => void;
+}) {
+  const push = useLiveProductPush({ vendorId: live.vendorId, liveId: live.id, enabled, onAdmissionInvalid });
+  const [card, setCard] = useState<{ key: string; state: SpotlightCardState }>({ key: "script", state: "expanded" });
+  const presentation = resolveProductPresentation(live.products, triggeredEvents, push.pushed);
+  const cardKey = presentation.cardKey;
+  return {
+    ...presentation,
+    spotlightCardState: card.key === cardKey ? card.state : "expanded" as SpotlightCardState,
+    setSpotlightCardState: (state: SpotlightCardState) => setCard({ key: cardKey, state }),
+    spotlightCardSize: push.cardSize,
+    purchaseNotice: push.purchaseBroadcast,
+  };
+}
 
 export function LivePlayback({ live }: { live: LivePageData }) {
   const router = useRouter(); const pathname = usePathname();
@@ -2044,7 +2114,6 @@ export function LivePlayback({ live }: { live: LivePageData }) {
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [streamQuotaExhausted, setStreamQuotaExhausted] = useState(false);
   const [admissionRefreshKey, setAdmissionRefreshKey] = useState(0);
-  const [spotlightCardState, setSpotlightCardState] = useState<SpotlightCardState>("expanded");
   const { isExpanded: isMiniPlayerExpanded, setIsExpanded: setIsMiniPlayerExpanded, isPaused: isPlaybackPaused, setIsPaused: setIsPlaybackPaused, isMuted: isPlaybackMuted, setIsMuted: setIsPlaybackMuted } = useMiniPlayerState();
   const checkoutNavigation = useCheckoutNavigationLock(isCheckoutOverlay);
   const refreshAdmission = useMemo(() => () => setAdmissionRefreshKey((current) => current + 1), []);
@@ -2173,10 +2242,15 @@ export function LivePlayback({ live }: { live: LivePageData }) {
   const triggeredEvents = live.interactionEvents.filter((event) => event.triggerSec <= currentSeconds);
   const scheduledMessages = (live.scheduledMessages ?? []).filter((message) => message.triggerSec <= currentSeconds);
   const latestCtaEvent = [...triggeredEvents].reverse().find((event) => event.eventType === "cta_switch" && event.ctaLabel);
-  const { latestProductEvent, spotlightCardProduct, spotlightProduct, sortedProducts } = resolveProductSpotlight(live.products, triggeredEvents);
-  // TODO(ai/redesign-live-push): replace with the viewer push hook (card size,
-  // purchase-notice on/off and phone visibility set by the presenter).
-  const { spotlightCardSize, purchaseNotice: purchaseNoticeSettings } = DEFAULT_VIEWER_PRESENTATION;
+  const {
+    latestProductEvent, spotlightCardProduct, spotlightProduct, sortedProducts,
+    spotlightCardState, setSpotlightCardState, spotlightCardSize, purchaseNotice: purchaseNoticeSettings,
+  } = useViewerProductPresentation({
+    live,
+    triggeredEvents,
+    enabled: productPushEnabled(live, isPlayableRuntime, admissionStatus),
+    onAdmissionInvalid: refreshAdmission,
+  });
   const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, referralCode, videoRef,
     checkoutNavigation, streamUsage, router, setCheckoutError, setIsPlaybackPaused,
     resumeLivePlayback: liveWindow.resumeWhenLive });
