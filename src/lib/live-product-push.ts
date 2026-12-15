@@ -10,6 +10,7 @@ import {
   type LiveProductPushCommand,
   type LiveProductPushHostState,
   type LiveProductPushState,
+  type LiveProductPushUnavailableReason,
   type LivePushedProduct,
 } from "@/lib/live-product-push-contract";
 import type { FeatureGateVendor } from "@/lib/vendor-feature-toggles";
@@ -20,21 +21,30 @@ import { ACTIVE_VENDOR_RELATION, type VendorSuspensionState } from "@/lib/vendor
  *
  * Persistence: five columns on `Live` (migration 20261216100000_live_product_push).
  * The id of the pushed `LiveProduct` is never trusted on its own: every read
- * binds it again to { vendorId, liveId, isVisible } and an active,
- * purchasable product of the same vendor, and every push binds the same
- * predicate inside the final UPDATE. A product hidden or removed after the
- * push therefore reads as "nothing pushed".
+ * binds it again to { vendorId, liveId, isVisible } and an active, sellable
+ * product of the same vendor (the same product filter checkout applies:
+ * fulfilment confirmed, price above 0, module open), and every push binds the
+ * same predicate inside the final UPDATE. A product hidden or removed after the
+ * push therefore reads as "nothing pushed". Saving the Live's products keeps
+ * the push on the same product (src/lib/live-product-bindings.ts).
+ *
+ * One shared push cannot follow viewers on their own clock: evergreen Lives
+ * and fixed-session Lives (指定場次, several starts of one Live) never push,
+ * the same rule as the shared scripted interactions.
  *
  * Price: checkout charges `Product.priceCents` (minus a per-viewer discount
  * code or signed flash-sale quote). `LiveProduct.offerPriceCents` is not used
  * by checkout, so it is never shown as the card price.
+ *
+ * Writes lock the Live row first (SELECT ... FOR UPDATE), so two hosts writing
+ * at once are serialized and each audit `before` is the value it replaced.
  */
 
 type Database = Pick<PrismaClient, "live" | "liveProduct" | "vendor" | "$transaction">;
 type Tx = Prisma.TransactionClient;
 
 export class LiveProductPushError extends Error {
-  constructor(readonly status: 400 | 404 | 409, message: string) {
+  constructor(readonly status: 400 | 404 | 409, message: string, readonly state?: LiveProductPushHostState) {
     super(message);
     this.name = "LiveProductPushError";
   }
@@ -52,14 +62,20 @@ const PRODUCT_SELECT = {
   currency: true,
   imageUrl: true,
   isActive: true,
+  fulfillmentTypeConfirmed: true,
+  inventory: true,
   commerceDomain: true,
   fulfillmentType: true,
 } as const;
+
+/** The product filter checkout applies before it charges (src/app/api/payments/checkout/route.ts). */
+const SELLABLE_PRODUCT_WHERE = { isActive: true, fulfillmentTypeConfirmed: true, priceCents: { gt: 0 } } as const;
 
 const PUSH_STATE_SELECT = {
   id: true,
   status: true,
   isEvergreen: true,
+  sessionMode: true,
   pushedLiveProductId: true,
   productPushedAt: true,
   productCardSize: true,
@@ -69,10 +85,11 @@ const PUSH_STATE_SELECT = {
 
 type ProductRecord = {
   id: string; name: string; description: string | null; priceCents: number; compareAtCents: number | null;
-  currency: string; imageUrl: string | null; isActive: boolean; commerceDomain: string; fulfillmentType: string;
+  currency: string; imageUrl: string | null; isActive: boolean; fulfillmentTypeConfirmed: boolean; inventory: number;
+  commerceDomain: string; fulfillmentType: string;
 };
 type PushStateRecord = {
-  id: string; status: string; isEvergreen: boolean; pushedLiveProductId: string | null; productPushedAt: Date | null;
+  id: string; status: string; isEvergreen: boolean; sessionMode: string; pushedLiveProductId: string | null; productPushedAt: Date | null;
   productCardSize: string; purchaseBroadcastEnabled: boolean; purchaseBroadcastShowOnMobile: boolean;
 };
 type PushVendor = FeatureGateVendor & VendorSuspensionState;
@@ -82,14 +99,43 @@ export function normalizeLiveProductCardSize(value: unknown): LiveProductCardSiz
   return parsed.success ? parsed.data : DEFAULT_LIVE_PRODUCT_CARD_SIZE;
 }
 
-/** Evergreen viewers follow their own clock and an ended room has nobody to push to. */
-export function canPushLiveProduct(live: Pick<PushStateRecord, "isEvergreen" | "status">) {
-  return !live.isEvergreen && live.status !== "ended";
+type PushScopeLive = Pick<PushStateRecord, "isEvergreen" | "status" | "sessionMode">;
+
+/** Why this Live cannot push: an ended room has nobody to push to; evergreen and fixed-session viewers follow their own clock. */
+export function liveProductPushUnavailableReason(live: PushScopeLive): LiveProductPushUnavailableReason | null {
+  if (live.status === "ended") return "ended";
+  if (live.isEvergreen) return "evergreen";
+  if (live.sessionMode === "fixed_sessions") return "fixed_sessions";
+  return null;
 }
 
+export function canPushLiveProduct(live: PushScopeLive) {
+  return liveProductPushUnavailableReason(live) === null;
+}
+
+const UNAVAILABLE_MESSAGES: Record<LiveProductPushUnavailableReason, string> = {
+  ended: "活動已結束，無法推送商品。",
+  evergreen: "常青場次無法推送商品。",
+  fixed_sessions: "指定場次無法推送商品。",
+};
+
+/**
+ * Cuts by code point, so an emoji (surrogate pair) is never split in half,
+ * while staying within `max` UTF-16 units (what the zod `.max()` counts).
+ */
 function optionalText(value: string | null | undefined, max: number) {
   const trimmed = value?.trim();
-  return trimmed ? trimmed.slice(0, max) : undefined;
+  if (!trimmed) return undefined;
+  let text = "";
+  for (const character of Array.from(trimmed)) {
+    if (text.length + character.length > max) break;
+    text += character;
+  }
+  return text;
+}
+
+function isSellable(vendor: PushVendor | null | undefined, product: ProductRecord) {
+  return product.isActive && product.fulfillmentTypeConfirmed && product.priceCents > 0 && isProductPurchasable(vendor, product);
 }
 
 /**
@@ -129,7 +175,7 @@ async function readPushedLiveProduct(
 ) {
   return db.liveProduct.findFirst({
     where: { id: liveProductId, vendorId: scope.vendorId, liveId: scope.liveId, isVisible: true,
-      product: { vendorId: scope.vendorId, isActive: true } },
+      product: { vendorId: scope.vendorId, ...SELLABLE_PRODUCT_WHERE } },
     select: { id: true, offerLabel: true, product: { select: PRODUCT_SELECT } },
   });
 }
@@ -150,7 +196,7 @@ export async function readViewerLiveProductPush(
   let pushed: LivePushedProduct | null = null;
   if (live.pushedLiveProductId && live.productPushedAt && canPushLiveProduct(live)) {
     const item = await readPushedLiveProduct(db, scope, live.pushedLiveProductId);
-    if (item && isProductPurchasable(live.vendor, item.product)) pushed = toLivePushedProduct(item, live.productPushedAt);
+    if (item && isSellable(live.vendor, item.product)) pushed = toLivePushedProduct(item, live.productPushedAt);
   }
   return {
     pushed,
@@ -158,6 +204,8 @@ export async function readViewerLiveProductPush(
     purchaseBroadcast: { enabled: live.purchaseBroadcastEnabled, showOnMobile: live.purchaseBroadcastShowOnMobile },
   };
 }
+
+const HOST_PRODUCT_SELECT = { id: true, isVisible: true, offerLabel: true, product: { select: PRODUCT_SELECT } } as const;
 
 async function hostState(
   db: Pick<PrismaClient, "live" | "liveProduct"> | Tx,
@@ -170,7 +218,7 @@ async function hostState(
     where: { vendorId: vendor.id, liveId: live.id, isVisible: true, product: { vendorId: vendor.id } },
     orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
     take: 100,
-    select: { id: true, offerLabel: true, product: { select: PRODUCT_SELECT } },
+    select: HOST_PRODUCT_SELECT,
   });
   const products = rows.map(row => ({
     liveProductId: row.id,
@@ -181,18 +229,33 @@ async function hostState(
     compareAtCents: row.product.compareAtCents !== null && row.product.compareAtCents > row.product.priceCents ? row.product.compareAtCents : null,
     currency: row.product.currency,
     offerLabel: row.offerLabel?.trim() || null,
-    pushable: row.product.isActive && isProductPurchasable(vendor, row.product),
+    pushable: isSellable(vendor, row.product),
+    soldOut: row.product.inventory <= 0,
   }));
-  const pushAvailable = canPushLiveProduct(live);
-  // Report what viewers actually see: a stale id (hidden, removed or inactive product) reads as nothing pushed.
-  const pushedRow = pushAvailable && live.pushedLiveProductId && live.productPushedAt
-    ? products.find(product => product.liveProductId === live.pushedLiveProductId && product.pushable) : undefined;
+  const pushUnavailableReason = liveProductPushUnavailableReason(live);
+  const storedId = pushUnavailableReason === null && live.pushedLiveProductId && live.productPushedAt ? live.pushedLiveProductId : null;
+  // Report what viewers actually see: a stored id whose product is hidden,
+  // removed, inactive or unsellable reads as nothing pushed, and is reported
+  // separately so the host can retract it.
+  let pushedVisible = false;
+  let pushedUnavailable: LiveProductPushHostState["pushedUnavailable"] = null;
+  if (storedId) {
+    const listed = products.find(product => product.liveProductId === storedId);
+    const stored = listed ? null : await db.liveProduct.findFirst({
+      where: { id: storedId, vendorId: vendor.id, liveId: live.id, product: { vendorId: vendor.id } },
+      select: HOST_PRODUCT_SELECT,
+    });
+    pushedVisible = listed ? listed.pushable : Boolean(stored?.isVisible && isSellable(vendor, stored.product));
+    if (!pushedVisible) pushedUnavailable = { liveProductId: storedId, name: listed?.name ?? stored?.product.name ?? null };
+  }
   return {
     liveId: live.id,
     liveStatus: live.status,
-    pushAvailable,
-    pushedLiveProductId: pushedRow ? pushedRow.liveProductId : null,
-    pushedAt: pushedRow && live.productPushedAt ? live.productPushedAt.toISOString() : null,
+    pushAvailable: pushUnavailableReason === null,
+    pushUnavailableReason,
+    pushedLiveProductId: pushedVisible ? storedId : null,
+    pushedUnavailable,
+    pushedAt: pushedVisible && live.productPushedAt ? live.productPushedAt.toISOString() : null,
     cardSize: normalizeLiveProductCardSize(live.productCardSize),
     purchaseBroadcast: { enabled: live.purchaseBroadcastEnabled, showOnMobile: live.purchaseBroadcastShowOnMobile },
     products,
@@ -224,6 +287,11 @@ export async function commandLiveProductPush(
   const now = input.now ?? new Date();
   const vendorId = vendor.id;
   return db.$transaction(async tx => {
+    // Lock first: under READ COMMITTED every later statement then reads the
+    // state left by the previous writer, so `before`, the "ended" check and
+    // the retract comparison are never stale.
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "Live" WHERE "id" = ${command.liveId} AND "vendorId" = ${vendorId} FOR UPDATE`;
+    if (locked.length !== 1) throw new LiveProductPushError(404, "找不到活動。");
     const live = await tx.live.findFirst({ where: { id: command.liveId, vendorId }, select: PUSH_STATE_SELECT });
     if (!live) throw new LiveProductPushError(404, "找不到活動。");
     const audit = (action: string, before: unknown, after: unknown) => writeAuditLogInTransaction(tx, {
@@ -232,30 +300,39 @@ export async function commandLiveProductPush(
     });
 
     if (command.action === "push") {
-      if (!canPushLiveProduct(live)) throw new LiveProductPushError(409, live.isEvergreen ? "常青場次無法推送商品。" : "活動已結束，無法推送商品。");
+      const unavailable = liveProductPushUnavailableReason(live);
+      if (unavailable) throw new LiveProductPushError(409, UNAVAILABLE_MESSAGES[unavailable]);
       const purchasable = await purchasableProductWhere(tx, vendorId);
       // The LiveProduct must belong to this vendor and this Live, be visible,
-      // and its product must be active and sellable, all in the final UPDATE.
+      // and its product must be sellable by checkout, all in the final UPDATE.
       const updated = await tx.live.updateMany({
         where: {
-          id: live.id, vendorId, isEvergreen: false, status: { not: "ended" },
+          id: live.id, vendorId, isEvergreen: false, sessionMode: { not: "fixed_sessions" }, status: { not: "ended" },
           products: { some: { id: command.liveProductId, vendorId, isVisible: true,
-            product: { vendorId, isActive: true, ...purchasable } } },
+            product: { vendorId, ...SELLABLE_PRODUCT_WHERE, ...purchasable } } },
         },
         data: { pushedLiveProductId: command.liveProductId, productPushedAt: now },
       });
-      if (updated.count !== 1) throw new LiveProductPushError(404, "這個商品不在本場可見商品中，無法推送。");
+      if (updated.count !== 1) throw new LiveProductPushError(404, "這個商品不在本場可販售的商品中，無法推送。");
       const product = await tx.liveProduct.findFirst({ where: { id: command.liveProductId, vendorId, liveId: live.id }, select: { productId: true } });
       await audit("live_product_pushed",
         { pushedLiveProductId: live.pushedLiveProductId },
         { pushedLiveProductId: command.liveProductId, productId: product?.productId ?? null, pushedAt: now.toISOString() });
     } else if (command.action === "retract") {
-      const updated = await tx.live.updateMany({
-        where: { id: live.id, vendorId, pushedLiveProductId: { not: null } },
-        data: { pushedLiveProductId: null, productPushedAt: null },
-      });
-      if (updated.count === 1) {
-        await audit("live_product_push_retracted", { pushedLiveProductId: live.pushedLiveProductId }, { pushedLiveProductId: null });
+      // Compare-and-set: only the push the host is looking at is retracted.
+      // Nothing pushed any more is already the wanted result (no write, no audit).
+      if (live.pushedLiveProductId !== null && live.pushedLiveProductId !== command.expectedLiveProductId) {
+        const latest = await hostState(tx, vendor, live.id);
+        throw new LiveProductPushError(409, "其他管理員剛更換了推送的商品，畫面已更新，請確認後再操作。", latest ?? undefined);
+      }
+      if (live.pushedLiveProductId !== null) {
+        const updated = await tx.live.updateMany({
+          where: { id: live.id, vendorId, pushedLiveProductId: command.expectedLiveProductId },
+          data: { pushedLiveProductId: null, productPushedAt: null },
+        });
+        if (updated.count === 1) {
+          await audit("live_product_push_retracted", { pushedLiveProductId: live.pushedLiveProductId }, { pushedLiveProductId: null });
+        }
       }
     } else {
       const before: Record<string, unknown> = {};

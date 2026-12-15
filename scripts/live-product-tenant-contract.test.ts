@@ -87,7 +87,7 @@ describe("LiveProduct tenant binding contract", () => {
       visit(source);
     }
     expect(vendorExpressions).toEqual(["input.vendorId", "input.vendorId"]);
-    expect(actions).toContain("replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds })");
+    expect(actions).toContain("replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds }, { auditActor: liveManagerAuditActor })");
     // Seed LiveProduct rows are nested under a Live created for vendor.id; the
     // composite (vendorId, liveId) relation copies that vendorId, so the nested
     // input must not carry its own.

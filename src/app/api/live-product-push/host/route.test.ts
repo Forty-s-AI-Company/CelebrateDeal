@@ -45,13 +45,13 @@ describe("host product push API", () => {
   ])("denies %s before touching the database", async (_name, auth) => {
     m.auth.mockResolvedValue(auth);
     expect((await GET(get())).status).toBe(403);
-    expect((await POST(post({ action: "retract", liveId: "live-1" }))).status).toBe(403);
+    expect((await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }))).status).toBe(403);
     expect(m.load).not.toHaveBeenCalled(); expect(m.command).not.toHaveBeenCalled();
   });
 
   it("waits for the beta agreement on writes only", async () => {
     m.agreement.mockResolvedValue(Response.json({ error: { code: "BETA_AGREEMENT_REQUIRED" } }, { status: 403 }));
-    expect((await POST(post({ action: "retract", liveId: "live-1" }))).status).toBe(403);
+    expect((await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }))).status).toBe(403);
     expect(m.command).not.toHaveBeenCalled();
     expect((await GET(get())).status).toBe(200);
   });
@@ -63,14 +63,16 @@ describe("host product push API", () => {
     { action: "settings", liveId: "live-1", cardSize: "huge" },
     { action: "explode", liveId: "live-1" },
     { action: "push", liveId: "../x", liveProductId: "lp-1" },
-    { action: "retract", liveId: "live-1", padding: "x".repeat(2000) },
+    { action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1", padding: "x".repeat(2000) },
+    // Retract is a compare-and-set: the push the host is looking at is required.
+    { action: "retract", liveId: "live-1" },
   ])("rejects malformed, foreign-scoped and oversized commands (%#)", async body => {
     expect((await POST(post(body))).status).toBe(400);
     expect(m.command).not.toHaveBeenCalled();
   });
 
   it("rejects extra query parameters", async () => {
-    expect((await POST(post({ action: "retract", liveId: "live-1" }, "?vendorId=vendor-2"))).status).toBe(400);
+    expect((await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }, "?vendorId=vendor-2"))).status).toBe(400);
     expect((await GET(get("liveId=live-1&vendorId=vendor-2"))).status).toBe(400);
     expect((await GET(get("liveId=live-1&liveId=live-2"))).status).toBe(400);
     expect(m.command).not.toHaveBeenCalled(); expect(m.load).not.toHaveBeenCalled();
@@ -82,8 +84,14 @@ describe("host product push API", () => {
     expect(result.status).toBe(404); expect(await result.json()).toEqual({ error: "這個商品不在本場可見商品中，無法推送。" });
     m.command.mockRejectedValueOnce(new LiveProductPushError(409, "活動已結束，無法推送商品。"));
     expect((await POST(post({ action: "push", liveId: "live-1", liveProductId: "lp-1" }))).status).toBe(409);
+    // A lost compare-and-set answers 409 with the latest state for the panel.
+    const latest = { liveId: "live-1", pushedLiveProductId: "lp-2", products: [] } as unknown as ConstructorParameters<typeof LiveProductPushError>[2];
+    m.command.mockRejectedValueOnce(new LiveProductPushError(409, "其他管理員剛更換了推送的商品，畫面已更新，請確認後再操作。", latest));
+    result = await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }));
+    expect(result.status).toBe(409);
+    expect(await result.json()).toEqual({ error: "其他管理員剛更換了推送的商品，畫面已更新，請確認後再操作。", state: latest });
     m.command.mockRejectedValueOnce(new Error("db detail"));
-    result = await POST(post({ action: "retract", liveId: "live-1" }));
+    result = await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }));
     expect(result.status).toBe(500); expect(JSON.stringify(await result.json())).not.toContain("db detail");
     m.load.mockResolvedValueOnce(null);
     expect((await GET(get())).status).toBe(404);
@@ -91,12 +99,21 @@ describe("host product push API", () => {
 
   it("keeps no-store on origin and rate-limit refusals", async () => {
     m.sameOrigin.mockReturnValueOnce(new Response(null, { status: 403 }));
-    let result = await POST(post({ action: "retract", liveId: "live-1" }));
+    let result = await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }));
     expect(result.status).toBe(403); expect(result.headers.get("cache-control")).toBe("private, no-store");
     m.limit.mockResolvedValueOnce(new Response(null, { status: 429 }));
     result = await GET(get());
     expect(result.status).toBe(429); expect(result.headers.get("cache-control")).toBe("private, no-store");
-    expect(m.limit).toHaveBeenCalledWith(expect.any(Request), "live-product-push-host", 120, 60_000);
+    expect(m.limit).toHaveBeenCalledWith(expect.any(Request), "live-product-push-host", 600, 60_000);
     expect(m.auth).not.toHaveBeenCalled();
+  });
+
+  it("limits each manager by user after sign-in, not by the shared office IP", async () => {
+    expect((await GET(get())).status).toBe(200);
+    expect(m.limit).toHaveBeenNthCalledWith(2, expect.any(Request), "live-product-push-host-user:user-1", 120, 60_000, { clientIp: null });
+    m.limit.mockResolvedValueOnce(null).mockResolvedValueOnce(new Response(null, { status: 429 }));
+    const result = await POST(post({ action: "retract", liveId: "live-1", expectedLiveProductId: "lp-1" }));
+    expect(result.status).toBe(429); expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(m.command).not.toHaveBeenCalled();
   });
 });

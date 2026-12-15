@@ -8,11 +8,11 @@ import { LiveProductPushPanel } from "./live-product-push-panel";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const base: LiveProductPushHostState = {
-  liveId: "live-1", liveStatus: "live", pushAvailable: true, pushedLiveProductId: null, pushedAt: null, cardSize: "small",
+  liveId: "live-1", liveStatus: "live", pushAvailable: true, pushUnavailableReason: null, pushedLiveProductId: null, pushedUnavailable: null, pushedAt: null, cardSize: "small",
   purchaseBroadcast: { enabled: true, showOnMobile: true },
   products: [
-    { liveProductId: "lp-a", productId: "p-a", name: "商品 A", imageUrl: null, priceCents: 120_000, compareAtCents: 200_000, currency: "TWD", offerLabel: "直播限定", pushable: true },
-    { liveProductId: "lp-b", productId: "p-b", name: "商品 B", imageUrl: null, priceCents: 50_000, compareAtCents: null, currency: "TWD", offerLabel: null, pushable: false },
+    { liveProductId: "lp-a", productId: "p-a", name: "商品 A", imageUrl: null, priceCents: 120_000, compareAtCents: 200_000, currency: "TWD", offerLabel: "直播限定", pushable: true, soldOut: false },
+    { liveProductId: "lp-b", productId: "p-b", name: "商品 B", imageUrl: null, priceCents: 50_000, compareAtCents: null, currency: "TWD", offerLabel: null, pushable: false, soldOut: false },
   ],
 };
 const ok = (state: LiveProductPushHostState) => new Response(JSON.stringify({ state }), { status: 200, headers: { "content-type": "application/json" } });
@@ -66,7 +66,7 @@ describe("LiveProductPushPanel", () => {
     expect(container.querySelector("[role=status]")?.textContent).toContain("已推送「商品 A」");
     fetchMock.mockResolvedValueOnce(ok(base));
     await act(async () => { button("收回商品卡")!.click(); });
-    expect(lastBody()).toEqual({ action: "retract", liveId: "live-1" });
+    expect(lastBody()).toEqual({ action: "retract", expectedLiveProductId: "lp-a", liveId: "live-1" });
     expect(button("收回商品卡")).toBeUndefined();
   });
 
@@ -94,10 +94,62 @@ describe("LiveProductPushPanel", () => {
     expect(container.textContent).not.toContain("推送中");
   });
 
-  it("disables pushing on an ended live", async () => {
-    fetchMock.mockResolvedValue(ok({ ...base, liveStatus: "ended", pushAvailable: false }));
+  it.each([
+    ["ended", "活動已結束，無法推送商品。"],
+    ["evergreen", "常青場次每位觀眾的進度不同，無法即時推送商品。"],
+    ["fixed_sessions", "指定場次每場觀眾的進度不同，無法即時推送商品。"],
+  ] as const)("disables pushing on a %s live", async (reason, text) => {
+    fetchMock.mockResolvedValue(ok({ ...base, liveStatus: reason === "ended" ? "ended" : "live", pushAvailable: false, pushUnavailableReason: reason }));
     await mount();
-    expect(container.textContent).toContain("活動已結束，無法推送商品。");
+    expect(container.textContent).toContain(text);
     expect(button("推送「商品 A」")?.disabled).toBe(true);
+  });
+
+  it("marks a sold-out product but still lets the host push it", async () => {
+    fetchMock.mockResolvedValue(ok({ ...base, products: [{ ...base.products[0]!, soldOut: true }] }));
+    await mount();
+    expect(container.textContent).toContain("已售完");
+    expect(button("推送「商品 A」")?.disabled).toBe(false);
+  });
+
+  it("says when the stored push is not sellable and lets the host retract exactly that push", async () => {
+    fetchMock.mockResolvedValueOnce(ok({ ...base, pushedUnavailable: { liveProductId: "lp-b", name: "商品 B" } }))
+      .mockResolvedValueOnce(ok(base));
+    await mount();
+    expect(container.textContent).toContain("推送中的商品「商品 B」目前不可販售");
+    await act(async () => { button("收回商品卡")!.click(); });
+    expect(lastBody()).toEqual({ action: "retract", expectedLiveProductId: "lp-b", liveId: "live-1" });
+    expect(container.textContent).not.toContain("目前不可販售，觀眾看不到商品卡");
+  });
+
+  it("shows the latest state when another host changed the push before a retract (409)", async () => {
+    const latest = { ...base, pushedLiveProductId: "lp-a", pushedAt: "2026-12-16T02:00:00.000Z" };
+    fetchMock.mockResolvedValueOnce(ok({ ...base, pushedLiveProductId: "lp-a", pushedAt: "2026-12-16T01:00:00.000Z", products: [base.products[0]!, { ...base.products[1]!, pushable: true }] }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "其他管理員剛更換了推送的商品，畫面已更新，請確認後再操作。", state: latest }), { status: 409 }));
+    await mount();
+    await act(async () => { button("收回商品卡")!.click(); });
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("其他管理員剛更換了推送的商品");
+    // The panel now shows the server state (商品 B is no longer listed as pushable).
+    expect(button("推送「商品 B」")?.disabled).toBe(true);
+    expect(button("收回商品卡")).toBeDefined();
+  });
+
+  it("drops a refresh that was sent before a command and answered after it", async () => {
+    let answerRefresh: (response: Response) => void = () => {};
+    vi.useFakeTimers({ toFake: ["setInterval"] });
+    try {
+      fetchMock.mockResolvedValueOnce(ok(base))
+        .mockImplementationOnce(() => new Promise<Response>(resolve => { answerRefresh = resolve; }))
+        .mockResolvedValueOnce(ok({ ...base, pushedLiveProductId: "lp-a", pushedAt: "2026-12-16T01:00:00.000Z" }));
+      await mount();
+      // The periodic refresh goes out and hangs.
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await act(async () => { button("推送「商品 A」")!.click(); });
+      expect(container.textContent).toContain("推送中");
+      // The old refresh answers last with the pre-push state; the panel keeps the newer one.
+      await act(async () => { answerRefresh(ok(base)); await new Promise(resolve => setTimeout(resolve, 5)); });
+      expect(container.textContent).toContain("推送中");
+    } finally { vi.useRealTimers(); }
   });
 });

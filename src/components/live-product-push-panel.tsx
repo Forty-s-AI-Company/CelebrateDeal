@@ -4,7 +4,7 @@ import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Card } from "@/components/ui";
 import { formatCurrency } from "@/lib/format";
-import type { LiveProductCardSize, LiveProductPushHostProduct, LiveProductPushHostState } from "@/lib/live-product-push-contract";
+import type { LiveProductCardSize, LiveProductPushHostProduct, LiveProductPushHostState, LiveProductPushUnavailableReason } from "@/lib/live-product-push-contract";
 
 const headers = { "Content-Type": "application/json", "x-celebratedeal-client": "web" };
 /** Other hosts may push from another tab; refresh the list now and then while visible. */
@@ -12,12 +12,25 @@ export const LIVE_PRODUCT_PUSH_HOST_REFRESH_MS = 15_000;
 
 type Command =
   | { action: "push"; liveProductId: string }
-  | { action: "retract" }
+  | { action: "retract"; expectedLiveProductId: string }
   | { action: "settings"; cardSize?: LiveProductCardSize; purchaseBroadcastEnabled?: boolean; purchaseBroadcastShowOnMobile?: boolean };
 
 const buttonBase = "inline-flex min-h-10 items-center justify-center rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
 const primaryButton = `${buttonBase} bg-orange-600 text-white hover:bg-orange-700`;
 const secondaryButton = `${buttonBase} border border-slate-300 bg-white text-slate-900 hover:bg-slate-50`;
+
+const UNAVAILABLE_TEXT: Record<LiveProductPushUnavailableReason, string> = {
+  ended: "活動已結束，無法推送商品。",
+  evergreen: "常青場次每位觀眾的進度不同，無法即時推送商品。",
+  fixed_sessions: "指定場次每場觀眾的進度不同，無法即時推送商品。",
+};
+
+/** A 409 from the server carries the latest state (for example another host changed the push). */
+function conflictState(status: number, body: unknown): LiveProductPushHostState | null {
+  if (status !== 409 || typeof body !== "object" || !body || !("state" in body)) return null;
+  const { state } = body as { state: unknown };
+  return typeof state === "object" && state !== null && Array.isArray((state as { products?: unknown }).products) ? state as LiveProductPushHostState : null;
+}
 
 function errorMessage(status: number, body: unknown) {
   const text = typeof body === "object" && body && "error" in body && typeof (body as { error: unknown }).error === "string" ? (body as { error: string }).error : null;
@@ -29,7 +42,8 @@ function errorMessage(status: number, body: unknown) {
  * Host controls: push one product card to every viewer (a new push replaces
  * the old one), retract it, pick the card size, and switch the "recent
  * purchases" ticker. `mode="settings"` shows only the room settings (used on
- * the Live edit page).
+ * the Live edit page); the full panel is on the host console
+ * (/lives/[id]/chat) and the presenter page.
  */
 export function LiveProductPushPanel({ liveId, mode = "full" }: { liveId: string; mode?: "full" | "settings" }) {
   const [state, setState] = useState<LiveProductPushHostState | null>(null);
@@ -37,16 +51,20 @@ export function LiveProductPushPanel({ liveId, mode = "full" }: { liveId: string
   const [busy, setBusy] = useState<string | null>(null);
   const active = useRef(true);
   const busyRef = useRef(false);
+  // Every request takes a number; a response that is no longer the latest
+  // (a refresh sent before a command finished) is dropped.
+  const requestSeq = useRef(0);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++requestSeq.current;
     try {
       const response = await fetch(`/api/live-product-push/host?liveId=${encodeURIComponent(liveId)}`, { headers, cache: "no-store", credentials: "same-origin", signal });
       const body: unknown = await response.json().catch(() => null);
-      if (!active.current || busyRef.current) return;
+      if (!active.current || busyRef.current || seq !== requestSeq.current) return;
       if (!response.ok) { setNotice({ tone: "error", text: errorMessage(response.status, body) }); return; }
       setState((body as { state: LiveProductPushHostState }).state);
     } catch (error) {
-      if (active.current && !(error instanceof DOMException && error.name === "AbortError")) setNotice({ tone: "error", text: "商品清單讀取失敗，稍後會自動重試。" });
+      if (active.current && seq === requestSeq.current && !(error instanceof DOMException && error.name === "AbortError")) setNotice({ tone: "error", text: "商品清單讀取失敗，稍後會自動重試。" });
     }
   }, [liveId]);
 
@@ -61,11 +79,17 @@ export function LiveProductPushPanel({ liveId, mode = "full" }: { liveId: string
   async function send(key: string, command: Command, success: string) {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(key); setNotice(null);
+    ++requestSeq.current;
     try {
       const response = await fetch("/api/live-product-push/host", { method: "POST", headers, credentials: "same-origin", body: JSON.stringify({ ...command, liveId }) });
       const body: unknown = await response.json().catch(() => null);
       if (!active.current) return;
-      if (!response.ok) { setNotice({ tone: "error", text: errorMessage(response.status, body) }); return; }
+      if (!response.ok) {
+        const latest = conflictState(response.status, body);
+        if (latest) setState(latest);
+        setNotice({ tone: "error", text: errorMessage(response.status, body) });
+        return;
+      }
       setState((body as { state: LiveProductPushHostState }).state);
       setNotice({ tone: "status", text: success });
     } catch {
@@ -77,13 +101,15 @@ export function LiveProductPushPanel({ liveId, mode = "full" }: { liveId: string
   }
 
   const pushed = state?.products.find(product => product.liveProductId === state.pushedLiveProductId) ?? null;
+  // The push the host can retract: the one viewers see, or a stored one they cannot see right now.
+  const retractTarget = pushed?.liveProductId ?? state?.pushedUnavailable?.liveProductId ?? null;
   return <Card className="mt-6 space-y-6">
     <div>
       <h2 className="text-lg font-semibold text-slate-900">{mode === "full" ? "推送商品與下單通知" : "直播間商品卡與下單通知"}</h2>
       <p className="mt-1 text-sm text-slate-600">
         {mode === "full"
           ? "按「推送」把商品卡推給所有觀眾，一次只顯示一張，推新的會取代舊的。觀眾約 10 秒內會看到。"
-          : "商品卡大小與「本場近期購買」通知的設定。直播中推送商品請到講師頁。"}
+          : "商品卡大小與「本場近期購買」通知的設定。直播中推送商品請到「直播控制台」。"}
       </p>
     </div>
     <p role="status" aria-live="polite" className={notice?.tone === "status" ? "rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900" : "sr-only"}>
@@ -94,12 +120,15 @@ export function LiveProductPushPanel({ liveId, mode = "full" }: { liveId: string
       {mode === "full" ? <section aria-labelledby={`push-products-${liveId}`} className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 id={`push-products-${liveId}`} className="text-base font-semibold text-slate-900">本場商品</h3>
-          {pushed ? <button type="button" className={secondaryButton} disabled={busy !== null} onClick={() => void send("retract", { action: "retract" }, "已收回商品卡。觀眾約 10 秒內會看到變化。")}>
+          {retractTarget ? <button type="button" className={secondaryButton} disabled={busy !== null} onClick={() => void send("retract", { action: "retract", expectedLiveProductId: retractTarget }, "已收回商品卡。觀眾約 10 秒內會看到變化。")}>
             {busy === "retract" ? "收回中…" : "收回商品卡"}
           </button> : null}
         </div>
         {!state.pushAvailable ? <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
-          {state.liveStatus === "ended" ? "活動已結束，無法推送商品。" : "常青場次每位觀眾的進度不同，無法即時推送商品。"}
+          {UNAVAILABLE_TEXT[state.pushUnavailableReason ?? (state.liveStatus === "ended" ? "ended" : "evergreen")]}
+        </p> : null}
+        {state.pushedUnavailable ? <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+          推送中的商品{state.pushedUnavailable.name ? `「${state.pushedUnavailable.name}」` : ""}目前不可販售，觀眾看不到商品卡。商品恢復販售後會再次出現；不想再推送請按「收回商品卡」。
         </p> : null}
         {state.products.length === 0 ? <p className="text-sm text-slate-600">本場還沒有顯示中的商品。請先在活動編輯的「商品」步驟加入商品。</p>
           : <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200">
@@ -157,6 +186,7 @@ function ProductRow({ product, isPushed, disabled, busy, onPush }: {
           {product.offerLabel ? <Badge tone="orange">{product.offerLabel}</Badge> : null}
           {isPushed ? <Badge tone="green">推送中</Badge> : null}
           {!product.pushable ? <Badge tone="gray">目前無法販售</Badge> : null}
+          {product.pushable && product.soldOut ? <Badge tone="gray">已售完</Badge> : null}
         </p>
       </div>
     </div>
