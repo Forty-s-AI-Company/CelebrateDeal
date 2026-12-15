@@ -1,12 +1,15 @@
-import { betaAgreement, type BetaAgreementParty } from "@/lib/beta-agreement-content";
+import type { ArchivedBetaAgreement } from "@/lib/beta-agreement-archive";
+import { betaAgreement as currentAgreement, type BetaAgreementParty } from "@/lib/beta-agreement-content";
 
 /**
  * The 封測合作協議 body shared by the back-office gate and the public page
  * `/policies/beta-agreement`, so both always show the same version and text.
  * 乙方 comes from the server (the vendor name and account e-mail at the time
- * of acceptance); the public page has no particular merchant.
+ * of acceptance); the public page has no particular merchant. `agreement`
+ * defaults to the current version; the versioned public page passes an archived one.
  */
-export function BetaAgreementText({ party, headingLevel = 3 }: { party: BetaAgreementParty; headingLevel?: 2 | 3 }) {
+export function BetaAgreementText({ party, headingLevel = 3, agreement = currentAgreement }: { party: BetaAgreementParty; headingLevel?: 2 | 3; agreement?: ArchivedBetaAgreement }) {
+  const betaAgreement = agreement;
   const SectionHeading = headingLevel === 2 ? "h2" : "h3";
   const partyLabel = party.vendorName
     ? `${party.vendorName}${party.accountEmail ? `（帳號 Email：${party.accountEmail}）` : ""}`

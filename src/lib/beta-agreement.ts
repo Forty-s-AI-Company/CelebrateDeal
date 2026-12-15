@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { cache } from "react";
 import type { Prisma, PrismaClient } from "@prisma/client";
+import { betaAgreementContentSha256 } from "@/lib/beta-agreement-archive";
 import { BETA_AGREEMENT_CONTEXT, BETA_AGREEMENT_VERSION, betaAgreement } from "@/lib/beta-agreement-content";
 import { getDb } from "@/lib/db";
 import { safeInternalPathOr } from "@/lib/safe-internal-path";
@@ -35,13 +35,7 @@ type ConsentDb = Pick<PrismaClient | Prisma.TransactionClient, "userPolicyConsen
  * every clause), as canonical JSON. 乙方 is per acceptance and not part of it.
  */
 export function betaAgreementTextSha256() {
-  const text = {
-    title: betaAgreement.title,
-    operator: betaAgreement.operator,
-    preamble: betaAgreement.preamble,
-    sections: betaAgreement.sections.map(({ number, heading, items }) => ({ number, heading, items })),
-  };
-  return createHash("sha256").update(JSON.stringify(text), "utf8").digest("hex");
+  return betaAgreementContentSha256(betaAgreement);
 }
 
 export function isCurrentBetaAgreementVersion(value: unknown): value is typeof BETA_AGREEMENT_VERSION {
