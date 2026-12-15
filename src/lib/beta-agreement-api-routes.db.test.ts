@@ -32,6 +32,7 @@ import { POST as cards } from "@/app/api/live-interactions/cards/route";
 import { POST as instructorChat } from "@/app/api/live-chat/instructor/route";
 import { POST as presenter } from "@/app/api/live-presenter/route";
 import { POST as liveMedia } from "@/app/api/live-media/route";
+import { POST as productPushHost } from "@/app/api/live-product-push/host/route";
 import { POST as remunerationExport } from "@/app/api/affiliates/[affiliateId]/remuneration/[snapshotId]/export/route";
 import { recordBetaAgreementAcceptance } from "@/lib/beta-agreement";
 import { getDb } from "@/lib/db";
@@ -97,6 +98,7 @@ const writes: Array<[string, () => Promise<Response>]> = [
   ["live-interactions/cards (instructor)", () => cards(jsonRequest("/api/live-interactions/cards?mode=instructor", {}))],
   ["live-chat/instructor", () => instructorChat(jsonRequest("/api/live-chat/instructor", {}))],
   ["live-presenter", () => presenter(jsonRequest("/api/live-presenter", {}))],
+  ["live-product-push/host", () => productPushHost(jsonRequest("/api/live-product-push/host", { action: "retract", liveId: "missing-live" }))],
   ["live-media offer", () => liveMedia(jsonRequest("/api/live-media", { action: "offer", liveId: "missing-live", direction: "publish", sdp: "v=0 synthetic" }))],
   ["affiliate remuneration export", () => remunerationExport(formRequest("/api/affiliates/aff_1/remuneration/snap_1/export", { csrfToken: "synthetic-csrf" }), { params: Promise.resolve({ affiliateId: "aff_1", snapshotId: "snap_1" }) })],
 ];

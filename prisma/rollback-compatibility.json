@@ -129,6 +129,10 @@
     "20261212130100_audit_log_vendor_created_at_idx_drop": {
       "verdict": "compatible",
       "reason": "DROP INDEX CONCURRENTLY of the non-unique AuditLog (vendorId, createdAt) index, superseded by AuditLog_vendorId_createdAt_id_idx (20261209101100) with the same leading columns. Older code never names indexes and no upsert, ON CONFLICT or P2002 path depends on it; only query plans change."
+    },
+    "20261216100000_live_product_push": {
+      "verdict": "compatible",
+      "reason": "Adds five Live columns (nullable or NOT NULL with constant defaults) and two CHECKs on them only. Older code never reads or writes these columns; its Live inserts get the defaults, which satisfy both CHECKs. Rollback side effect: a stored push is not shown, and the purchase ticker shows again where the host switched it off, until newer code is redeployed."
     }
   }
 }

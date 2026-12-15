@@ -15,6 +15,9 @@ export class LivePurchaseBroadcastAccessDenied extends Error {}
  * paid purchases of this live's visible products become public display cards.
  * An empty product list must never widen the query to the entire merchant.
  *
+ * A Live whose host switched the ticker off (`Live.purchaseBroadcastEnabled`)
+ * gets an empty list.
+ *
  * An active evergreen Live gets no ticker: each visitor's session reveals
  * offers at its own offset, and a shared ticker would name products their
  * session has not reached yet. (Reveal is presentation only; it never
@@ -34,9 +37,11 @@ export async function listLivePurchaseBroadcasts(db: Database, input: {
     }
     const live = await tx.live.findFirst({
       where: { id: scope.liveId, vendorId: scope.vendorId },
-      select: { id: true, ...EVERGREEN_ACTIVATION_SELECT, video: { select: { durationSec: true } } },
+      select: { id: true, purchaseBroadcastEnabled: true, ...EVERGREEN_ACTIVATION_SELECT, video: { select: { durationSec: true } } },
     });
     if (!live) throw new LivePurchaseBroadcastAccessDenied();
+    // The host switched the ticker off for this Live: serve nothing, not just hide it in the UI.
+    if (live.purchaseBroadcastEnabled === false) return [];
     if (isActiveEvergreenLive(live, { now })) return [];
     const product = await tx.liveProduct.findFirst({ where: { ...scope, isVisible: true }, select: { id: true } });
     if (!product) return [];

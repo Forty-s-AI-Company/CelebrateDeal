@@ -52,6 +52,13 @@ describe("exact live purchase broadcasts", () => {
     });
     expect(f.db.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "RepeatableRead" });
   });
+  it("reads no orders while the host has switched the ticker off", async () => {
+    const f = fixture(); f.tx.live.findFirst.mockResolvedValue({ id: "live-1", purchaseBroadcastEnabled: false });
+    await expect(listLivePurchaseBroadcasts(f.db as never, f.input)).resolves.toEqual([]);
+    expect(f.tx.live.findFirst).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ purchaseBroadcastEnabled: true }) }));
+    expect(f.tx.liveProduct.findFirst).not.toHaveBeenCalled();
+    expect(f.tx.commerceOrder.findMany).not.toHaveBeenCalled();
+  });
   it("publishes no product names for an active evergreen live", async () => {
     const f = fixture();
     const evergreen = { id: "live-1", isEvergreen: true, streamMode: "vod", status: "scheduled", evergreenScheduleMode: "just_in_time",
