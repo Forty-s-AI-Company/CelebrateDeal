@@ -81,6 +81,9 @@ test("verified viewer and actual instructor exchange private messages; other vie
         privatePage: new URL(page.url()).pathname === `/lives/${live.id}/chat`, messagePersisted: persisted > 0 }), { cause });
     }
     await expect(page.getByText("甲的合成私人問題", { exact: true })).toBeVisible();
+    // The host console carries the product push panel above the private inbox, with no module gate.
+    await expect(page.getByRole("heading", { name: "直播控制台", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "推送商品與下單通知", level: 2 })).toBeVisible();
     await page.getByRole("textbox", { name: "私人訊息" }).fill("合成講師正式介面回覆");
     const instructorPosted = page.waitForResponse(response => new URL(response.url()).pathname === "/api/live-chat/instructor" && response.request().method() === "POST");
     await page.getByRole("button", { name: "傳送私訊", exact: true }).click();

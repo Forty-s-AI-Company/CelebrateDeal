@@ -98,7 +98,7 @@ const writes: Array<[string, () => Promise<Response>]> = [
   ["live-interactions/cards (instructor)", () => cards(jsonRequest("/api/live-interactions/cards?mode=instructor", {}))],
   ["live-chat/instructor", () => instructorChat(jsonRequest("/api/live-chat/instructor", {}))],
   ["live-presenter", () => presenter(jsonRequest("/api/live-presenter", {}))],
-  ["live-product-push/host", () => productPushHost(jsonRequest("/api/live-product-push/host", { action: "retract", liveId: "missing-live" }))],
+  ["live-product-push/host", () => productPushHost(jsonRequest("/api/live-product-push/host", { action: "retract", liveId: "missing-live", expectedLiveProductId: "missing-push" }))],
   ["live-media offer", () => liveMedia(jsonRequest("/api/live-media", { action: "offer", liveId: "missing-live", direction: "publish", sdp: "v=0 synthetic" }))],
   ["affiliate remuneration export", () => remunerationExport(formRequest("/api/affiliates/aff_1/remuneration/snap_1/export", { csrfToken: "synthetic-csrf" }), { params: Promise.resolve({ affiliateId: "aff_1", snapshotId: "snap_1" }) })],
 ];

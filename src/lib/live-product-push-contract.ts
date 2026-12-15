@@ -33,7 +33,7 @@ export const LivePushedProductSchema = z.object({
   imageUrl: z.string().min(1).max(LIVE_PRODUCT_PUSH_LIMITS.imageUrl).nullable(),
   description: z.string().min(1).max(LIVE_PRODUCT_PUSH_LIMITS.description).optional(),
   /** What checkout charges before any per-viewer discount code or flash sale: Product.priceCents. */
-  priceCents: z.number().int().min(0),
+  priceCents: z.number().int().positive(),
   /** Original price; only present when it is higher than priceCents. */
   compareAtCents: z.number().int().positive().optional(),
   currency: z.string().regex(/^[A-Z]{3}$/u),
@@ -56,7 +56,8 @@ export type LiveProductPushState = z.infer<typeof LiveProductPushPayload>;
 /** POST /api/live-product-push/host body (host). */
 export const LiveProductPushCommandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("push"), liveId: Identifier, liveProductId: Identifier }).strict(),
-  z.object({ action: z.literal("retract"), liveId: Identifier }).strict(),
+  /** `expectedLiveProductId`: the push the host is looking at; a different current push answers 409 with the latest state. */
+  z.object({ action: z.literal("retract"), liveId: Identifier, expectedLiveProductId: Identifier }).strict(),
   z.object({
     action: z.literal("settings"),
     liveId: Identifier,
@@ -79,17 +80,24 @@ export type LiveProductPushHostProduct = {
   compareAtCents: number | null;
   currency: string;
   offerLabel: string | null;
-  /** False when the product is inactive or its module is closed: it cannot be pushed. */
+  /** False when checkout would refuse it (inactive, unconfirmed fulfilment, price 0, or its module is closed): it cannot be pushed. */
   pushable: boolean;
+  /** Inventory is 0: it can still be pushed, but checkout answers "sold out". */
+  soldOut: boolean;
 };
+
+export type LiveProductPushUnavailableReason = "ended" | "evergreen" | "fixed_sessions";
 
 /** GET /api/live-product-push/host response and every POST result. */
 export type LiveProductPushHostState = {
   liveId: string;
   liveStatus: string;
-  /** Evergreen and ended Lives cannot push (viewers follow their own clock or the room is over). */
+  /** Evergreen, fixed-session (指定場次) and ended Lives cannot push (viewers follow their own clock or the room is over). */
   pushAvailable: boolean;
+  pushUnavailableReason: LiveProductPushUnavailableReason | null;
   pushedLiveProductId: string | null;
+  /** A stored push viewers cannot see right now (product hidden, removed, deactivated or not sellable); it can still be retracted. */
+  pushedUnavailable: { liveProductId: string; name: string | null } | null;
   pushedAt: string | null;
   cardSize: LiveProductCardSize;
   purchaseBroadcast: LivePurchaseBroadcastSettings;

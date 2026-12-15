@@ -4,14 +4,19 @@
 
 ## 1. 主持人能做什麼
 
-主持人頁（`/lives/[id]/presenter`）下方的「推送商品與下單通知」面板，以及活動編輯頁的「直播間商品卡與下單通知」（只有設定，沒有推送）：
+「推送商品與下單通知」面板在兩個地方：**直播控制台**（`/lives/[id]/chat`，直播列表的「直播控制台」按鈕；推送面板在上、講師私訊在下，不需任何封測模組），以及講師排版頁（`/lives/[id]/presenter`，需 `browser_live`）。活動編輯頁另有「直播間商品卡與下單通知」（只有設定，沒有推送）：
 
 - **推送**：把本場一個顯示中的商品推給所有觀眾。一次只有一張，推新的就取代舊的；同一個商品再推一次會更新推送時間（觀眾端可以藉此重新展開卡片）。
-- **收回**：清掉目前推送的商品。
+- **收回**：清掉目前推送的商品。收回是 compare-and-set：指令帶 `expectedLiveProductId`（面板正在顯示的推送）；目前推送的已經是別的商品時回 409，回應附最新狀態（`state`），面板直接換成最新畫面並提示，不會收掉別人剛推的商品。
+- **推送中但不可販售**：推送的商品之後被下架、移出本場、課程模組關閉等，觀眾看不到卡片；主持人 API 回 `pushedUnavailable`，面板顯示「推送中的商品目前不可販售」，並可直接收回。
+- **已售完**：庫存為 0 的商品仍可推送（結帳會回「已售完」），面板標示「已售完」。0 元、未確認出貨方式、下架或模組關閉的商品不能推送（與結帳的商品條件相同）。
+- **儲存活動**：每次儲存都會重建本場商品列（新的 `LiveProduct.id`）。同一個交易內，推送會改指向同一商品的新列（觀眾卡片與 `pushedAt` 不變）；該商品已不在本場時清除推送並寫一筆 `live_product_push_retracted` audit（`after.reason = "product_removed_from_live"`）。
 - **商品卡大小**：`small`（預設，不擋畫面）或 `large`（提醒效果強），每場一個設定。
 - **下單通知**：「顯示下單通知」（預設開，維持原本行為）與「手機版也顯示」（預設開）。
 
-誰能操作：本商家 active 的 owner／admin（與講師頁、講師卡片、彈幕開關相同）；寫入另需已同意封測合作協議。常青場次與已結束的活動不能推送（觀眾各自的進度不同／活動已結束）。
+誰能操作：本商家 active 的 owner／admin（與講師頁、講師卡片、彈幕開關相同）；寫入另需已同意封測合作協議。常青場次、指定場次（`sessionMode = "fixed_sessions"`，同一場有多個開播時間）與已結束的活動不能推送（觀眾各自的進度不同／活動已結束），與共用腳本互動相同；主持人 API 以 `pushUnavailableReason` 回報原因。
+
+**刻意不 gate `browser_live`**：推送商品卡屬於一般直播功能，主持人 API（`/api/live-product-push/host`）與直播控制台都不需要「瀏覽器直播」封測模組；只有講師排版頁與瀏覽器推流（`live-presenter`、`live-media`）需要。主持人 API 的限流：登入前每個 IP 每分鐘 600 次，登入後每位使用者每分鐘 120 次（同一辦公室的多位管理員不共用額度）。
 
 ## 2. 觀眾端 API：`GET /api/live-product-push?vendorId=…&liveId=…`
 
@@ -38,7 +43,8 @@
 }
 ```
 
-- `pushed` 為 `null` 的情況：沒有推送、已收回、推送的商品之後被隱藏／移出本場／下架／課程模組關閉、常青場次、活動已結束。
+- `pushed` 為 `null` 的情況：沒有推送、已收回、推送的商品之後被隱藏／移出本場／下架／不再可販售（0 元、未確認出貨方式）／課程模組關閉、常青場次、指定場次、活動已結束。
+- `priceCents` 一定大於 0（`.positive()`）；文字欄位依 code point 截斷，不會把 emoji 切成一半。
 - 401：入場失效（與購買通知相同，呼叫 `onAdmissionInvalid`）。400：參數錯誤。429／503：暫時性，下次輪詢再試。
 
 ## 3. Client hook：`useLiveProductPush`
@@ -81,7 +87,9 @@ const push = useLiveProductPush({
 4. **重新推送可重新展開**：`pushedAt` 改變時，把卡片狀態（`expanded`／`minimized`／`dismissed`）重設為展開，讓觀眾再看到一次；`pushedAt` 不變時保留觀眾自己收合或關閉的狀態。
 5. **卡片大小**：`cardSize === "large"` 用大卡（醒目、可遮住部分畫面，但要有關閉鈕且不擋播放控制）；`"small"` 用小卡（不擋畫面）。腳本 spotlight 也套用同一個設定。
 6. **下單通知**：`purchaseBroadcast.enabled === false` 時不要掛 `LivePurchaseBroadcastPanel`（伺服器此時本來就回空清單）；`showOnMobile === false` 時在窄螢幕（建議 `< 768px`，用 CSS `hidden md:block` 之類）隱藏面板。`status` 是 `loading`／`idle`／`unavailable` 時沿用預設值（開），維持現行行為。
-7. **常青場次**：伺服器一律回 `pushed: null`，觀眾端不需特別處理，照舊用各自進度的腳本 spotlight。
+7. **常青與指定場次**：伺服器一律回 `pushed: null`，觀眾端不需特別處理，照舊用各自進度的腳本 spotlight。
+8. **快閃價**：同一個商品正在快閃特價時，推送卡的 `priceCents` 仍是原本的結帳價（快閃價是每位觀眾領取後才簽署的報價，不屬於推送卡）。觀眾端此時要讓快閃卡優先（推送卡讓位或收合），或在推送卡上明確標示「快閃特價進行中，以快閃卡價格為準」，不可讓兩張卡顯示不同價格而沒有說明。
+9. **入場失效後停止輪詢**（`useLiveProductPush` 待修，審查 NIT-5）：收到 401／403 後應停止輪詢，等 `enabled` 重新變成 true（入場恢復）再開始，不要每 10 秒重複呼叫 `onAdmissionInvalid`。
 
 ## 6. 相關檔案
 
@@ -92,6 +100,7 @@ const push = useLiveProductPush({
 | `src/app/api/live-product-push/route.ts` | 觀眾讀取 API |
 | `src/app/api/live-product-push/host/route.ts` | 主持人讀取／推送／收回／設定 API |
 | `src/components/use-live-product-push.ts` | 觀眾端輪詢 hook |
-| `src/components/live-product-push-panel.tsx` | 主持人面板（講師頁、活動編輯頁） |
+| `src/components/live-product-push-panel.tsx` | 主持人面板（直播控制台、講師頁、活動編輯頁） |
+| `src/lib/live-product-bindings.ts` | 儲存活動時把推送改指向新商品列，或清除並寫 audit |
 | `src/lib/live-purchase-broadcasts.ts` | 關閉下單通知時回空清單 |
 | `prisma/migrations/20261216100000_live_product_push` | `Live` 新增五個欄位 |

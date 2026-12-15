@@ -7,7 +7,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
-import { evergreenAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
+import { evergreenAuditActor, liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
 import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
@@ -419,7 +419,7 @@ async function commitLiveDraft(input: {
           triggers: ["before_live", "during_live"],
         });
       }
-      await replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds });
+      await replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds }, { auditActor: liveManagerAuditActor });
       if (currentLive.status === "scheduled" && input.data.status === "live") {
         await recordLearnerLiveStartedSources(tx, { vendorId: input.vendorId, liveId: input.liveId!, startedAt: lifecycleData.startedAt ?? currentLive.startedAt ?? transitionAt });
       }

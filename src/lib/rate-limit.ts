@@ -139,6 +139,7 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   "live-product-push-read",
   "live-product-push-read-ip",
   "live-product-push-host",
+  "live-product-push-host-user",
   "live-updates-read",
   "live-updates-read-ip",
   "live-chat-read",

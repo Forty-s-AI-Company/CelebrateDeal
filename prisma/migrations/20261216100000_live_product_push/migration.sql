@@ -17,9 +17,12 @@
 -- Forward-only and additive. Nullable columns and NOT NULL columns with a
 -- constant default are metadata-only in PostgreSQL 11+. The CHECKs are added
 -- NOT VALID and then validated: every existing row has the defaults, so the
--- VALIDATE scan cannot fail. Older code never writes these columns, so it
--- keeps working after this migration (registered as compatible in
--- prisma/rollback-compatibility.json).
+-- VALIDATE scan cannot fail. Both steps run in this one transaction after the
+-- ADD COLUMN, which already holds ACCESS EXCLUSIVE on "Live" until commit, so
+-- the split does not shorten any lock; it is kept only as the usual pattern
+-- ("Live" is small, so the scan is short). Older code never writes these
+-- columns, so it keeps working after this migration (registered as compatible
+-- in prisma/rollback-compatibility.json).
 SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE "Live"
