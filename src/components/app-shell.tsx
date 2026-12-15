@@ -189,7 +189,7 @@ export function AppShell({
         {!isPlatformAdmin && selectProject ? <details className="mt-2"><summary className="min-h-11 cursor-pointer rounded-lg border border-slate-200 px-3 py-3 text-sm font-semibold focus-visible:ring-2 focus-visible:ring-blue-700">專案：{projects.find((project) => project.id === selectedProjectId)?.name ?? "全部專案總覽"}</summary><div className="mt-2"><WorkspaceProjectSwitcher workspaceName={vendorName} projects={projects} selectedProjectId={selectedProjectId} selectProject={selectProject} /></div></details> : null}
       </header>
 
-      <main id="main-content" tabIndex={-1} className="px-4 pb-24 pt-6 lg:ml-72 lg:px-8 lg:pb-6 xl:px-10">
+      <main id="main-content" tabIndex={-1} className="px-4 pb-32 pt-6 lg:ml-72 lg:px-8 lg:pb-6 xl:px-10">
         {/* Place mobile guidance in normal document flow, outside the sticky header. */}
         <div className="lg:hidden">
         {!isPlatformAdmin && persistTaskPanelCollapsed ? <OnboardingTaskPanel title="上線任務" tasks={onboardingTasks} initiallyCollapsed={taskPanelCollapsed} persistCollapsed={persistTaskPanelCollapsed} variant="mobile" /> : null}

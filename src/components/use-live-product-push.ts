@@ -49,8 +49,8 @@ type Snapshot = LiveProductPushView & { scope: string };
  * room's display settings. Mount it only after viewer admission (or pass
  * `enabled: false` until then). One request at a time; paused while the page
  * is hidden and refreshed when it becomes visible again; aborted on unmount or
- * when the scope changes. 401/403 calls `onAdmissionInvalid` and clears the
- * card. Nothing is cached in storage.
+ * when the scope changes. 401/403 calls `onAdmissionInvalid` once, clears the
+ * card and stops polling until `enabled` turns false and true again. Nothing is cached in storage.
  */
 export function useLiveProductPush({
   vendorId,
@@ -72,12 +72,12 @@ export function useLiveProductPush({
 
   useEffect(() => {
     if (!enabled) return;
-    let disposed = false, loading = false, failures = 0;
+    let disposed = false, loading = false, halted = false, failures = 0;
     let current: AbortController | null = null;
     let last: Snapshot | null = null;
     const publish = (next: Snapshot) => { last = next; if (!disposed) setSnapshot(next); };
     const load = async () => {
-      if (disposed || loading || document.visibilityState === "hidden") return;
+      if (disposed || halted || loading || document.visibilityState === "hidden") return;
       loading = true;
       const controller = new AbortController(); current = controller;
       const timeout = window.setTimeout(() => controller.abort(), LIVE_PRODUCT_PUSH_REQUEST_TIMEOUT_MS);
@@ -89,6 +89,9 @@ export function useLiveProductPush({
         if (disposed) return;
         if (response.status === 401 || response.status === 403) {
           failures = 0;
+          // Admission is gone: stop polling until `enabled` goes false then true again.
+          halted = true;
+          window.clearInterval(interval);
           publish({ scope, status: "unavailable", ...DEFAULT_VIEW });
           admissionInvalid.current?.();
           return;

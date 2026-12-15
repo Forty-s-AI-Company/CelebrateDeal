@@ -86,6 +86,29 @@ describe("useLiveProductPush", () => {
     expect(latest).toMatchObject({ status: "unavailable", pushed: null, cardSize: "small" });
   });
 
+  it("stops polling after 401/403 and resumes only when enabled goes false then true", async () => {
+    const onAdmissionInvalid = vi.fn();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await render({ onAdmissionInvalid });
+    await advance(0);
+    expect(onAdmissionInvalid).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await advance(LIVE_PRODUCT_PUSH_POLL_MS * 3);
+    visibility = "hidden";
+    visibility = "visible";
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onAdmissionInvalid).toHaveBeenCalledTimes(1);
+    expect(latest?.status).toBe("unavailable");
+    await render({ enabled: false, onAdmissionInvalid });
+    expect(latest?.status).toBe("idle");
+    fetchMock.mockResolvedValue(ok(payload));
+    await render({ enabled: true, onAdmissionInvalid });
+    await advance(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(latest?.status).toBe("ready");
+  });
+
   it("keeps the last card through a short outage, then clears it; a malformed answer counts as a failure", async () => {
     fetchMock.mockResolvedValueOnce(ok(payload))
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
