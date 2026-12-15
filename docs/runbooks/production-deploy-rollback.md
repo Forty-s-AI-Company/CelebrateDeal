@@ -6,6 +6,7 @@
   - `.github/workflows/production-rollback.yml`（Actions 名稱「Production rollback」）
   - `.github/workflows/production-backup.yml`（加上每日排程，預設關閉，見第 6 節）
 - 腳本：`scripts/production-deploy.mjs`（測試：`scripts/production-deploy.test.mjs`、`scripts/production-deploy-workflow.test.mjs`）
+- 觸發者檢查：`scripts/production-dispatch-guard.mjs`（測試：`scripts/production-dispatch-guard.test.mjs`；2026-12-16 owner 決定 N-1 選 (c)，見 2.1）
 - 相關文件：`docs/launch/production-cutover-runbook.md`（第一次切換的 S0～S11）、`docs/runbooks/release-rehearsal.md`（測試站演練）、`docs/operations/production-backup-restore-runbook.md`（備份）、`docs/production-database-runbook.md` §5、§8（migration 與資料庫回滾）
 
 ## 這份文件在做什麼
@@ -15,7 +16,9 @@
 - **部署**：把指定的 master commit 建成正式站部署；選 `switch` 時再把正式網址切過去並檢查。
 - **回滾**：把正式網址切回之前的某個部署並檢查。**只回滾程式，不回滾資料庫。**
 
-兩個 workflow 都只能由人手動觸發、只能從受保護的 `master` 跑，而且每次都要 owner 在 GitHub 按【核准】才會動正式環境。workflow 檔案本身無法略過這個核准。
+兩個 workflow 都只能由人手動觸發、只能從受保護的 `master` 跑，而且只有名單上的帳號、輸入正確的確認字串才會往下跑（見 2.1）。
+
+GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required reviewer，所以目前**沒有【核准】關卡**：觸發者名單和確認字串是動到正式環境前唯一的人為關卡。下面步驟表裡的【核准】只在 owner 之後真的設了 required reviewer 時才會出現（workflow 檔案無法略過它）；沒設時 job 不會停下來等。
 
 畫面與紀錄只會出現固定代碼、commit SHA、Vercel 部署 ID 與部署網址；不會出現 token、連線字串或資料。
 
@@ -36,6 +39,7 @@
 
 | # | 項目 | 在哪裡 | 說明 |
 |---|---|---|---|
+| 0 | repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` | GitHub → Settings → Secrets and variables → Actions → **Variables** 分頁 → Repository variables → New repository variable（是 repository variable，不是 environment variable，也不是 secret） | 值填 **owner 的 GitHub 帳號名稱**（倉庫擁有者帳號的 login，就是 GitHub 右上角頭像選單顯示的名稱，不是 Email）。要允許多個帳號時用逗號分隔，例如 `帳號一,帳號二`。**沒設、空白或格式不對時，部署、回滾、手動備份一律拒絕**（見 2.1） |
 | 1 | environment secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` | GitHub → Settings → Environments → `production` → Environment secrets | Vercel → Account Settings → Tokens → Create，Scope 選 `a25814740s-projects`，設到期日（建議 1 年）。**請另外建一把，不要沿用測試站的 `VERCEL_STAGING_DEPLOY_TOKEN`**，方便之後單獨撤銷。不要設成 repository secret |
 | 2 | environment variable `VERCEL_PRODUCTION_PROJECT_ID` | 同上 → Environment variables | Vercel → `celebrate-deal` → Settings → General → Project ID（`prj_…`）。腳本會再向 Vercel 查一次專案名稱 `celebrate-deal` 的 ID，兩者不同就停止，所以填錯不會部署到別的專案 |
 | 3 | `production` environment 的 required reviewer | 同上 → Deployment protection rules | 2026-12-12 查證（A13-06）：**目前沒有** required reviewer，只有 branch policy。組織是 Team 方案、repo 平常為 private，GitHub 不提供這項保護；設定正式 secret 前要先決定替代做法（見 work-queue C 段 N-1）。沒有 reviewer 時 workflow 不會停下來等核准 |
@@ -43,6 +47,35 @@
 | 5 | 確認正式網域 | — | 若正式網域不是 `celebratedeal.carry-digital-nomad.in.net`，告訴主對話開 PR 更新 `PRODUCTION_ALIAS_HOST`（切換手冊第 3 節第 5 項） |
 | 6a | environment variable `PRODUCTION_ROLLBACK_NOT_BEFORE` | GitHub → Settings → Environments → `production` → Environment variables | **切換手冊 S8 完成後**（S8 重新部署 READY、驗收通過）設定：值填 S8 那次「Production deploy」Summary「新部署」那一行的**建立時間**（`…Z`，照抄）。之後每次換正式金鑰（`CSRF_SECRET`、`JOB_SECRET` 等根金鑰）或資料庫還原到新專案，都要在新部署 READY 後把它改成新部署的建立時間（見 5.1）。格式不對或是未來時間會以 `PRODUCTION_ROLLBACK_FLOOR_INVALID` 停止 |
 | 6 | （選用）repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` | GitHub → Settings → Secrets and variables → Actions → Variables（repository，不是 environment） | 設成 `true` 才會開始每日自動備份，見第 6 節 |
+
+### 2.1 誰可以觸發（觸發者名單與確認字串）
+
+2026-12-16 owner 決定（C-27／work-queue C 段 N-1 選 (c)）：既然沒有【核准】關卡，就改成「限定觸發者＋手動輸入確認字串」。
+
+| 項目 | 規則 |
+|---|---|
+| 觸發者名單 | repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS`（第 2 節 #0）。比對的是「按下 Run workflow 或 Re-run 的那個帳號」（GitHub 的 `github.triggering_actor`）；重跑時看的是重跑的人，不是第一次觸發的人。比對整個帳號名稱（不分大小寫，因為 GitHub 帳號名稱本身不分大小寫），不是「包含」：名單有 `abc-admin` 不代表 `abc` 可以跑。名單裡有任何一項不是合法的 GitHub 帳號名稱（例如 `*`、空格、`@`），整份名單視為無效，一律拒絕 |
+| 確認字串 | Production deploy 的 `confirm` 欄位必須完全等於 `部署正式站`；Production rollback 必須完全等於 `回滾正式站`。前後不能有空白或其他字，也沒有預設值。Production backup 沒有確認欄位（不改變正式環境，只產生加密備份） |
+| 在哪裡擋 | deploy、rollback 的第一個 job `authorize` 不在 `production` environment、不讀任何 secret，只做這個檢查；後面每個 job 都 `needs` 它。另外，拿正式 secret 或會寫入的 job（`migration-check`、`create-ref`、`deploy`、`rollback`、備份的 `contract` 與 `backup`）開頭會再檢查一次，因為 GitHub 的「Re-run failed jobs」不會重跑已經成功的 `authorize`。擋下時什麼都沒有變動 |
+| 排程備份 | 排程觸發的備份，第一次執行**不檢查名單**：GitHub 把排程 run 的觸發者記成「最後改過 cron 那一行（或改過預設分支、重新啟用 workflow）的人」，不是真的有人按下執行，檢查它只會讓排程莫名被擋。排程本來就受 `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 與受保護 master 控制。**排程 run 被重跑時（第 2 次以後）一樣要檢查名單**，所以不能靠重跑排程 run 繞過 |
+
+擋下時的代碼（在 `authorize` job 或各 job 開頭的「Only allowed accounts…」步驟）：
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `PRODUCTION_DISPATCH_ACTORS_NOT_SET` | 還沒設定 `PRODUCTION_DEPLOY_ALLOWED_ACTORS`（或是空的） | owner 照第 2 節 #0 設定後重新 Run workflow |
+| `PRODUCTION_DISPATCH_ACTORS_INVALID` | 名單格式不對 | owner 改成只有帳號名稱、用逗號分隔 |
+| `PRODUCTION_DISPATCH_ACTOR_NOT_ALLOWED` | 按下執行或重跑的帳號不在名單裡 | 由名單上的帳號（owner）執行；不要為了讓別人能跑而臨時加名單 |
+| `PRODUCTION_DISPATCH_CONFIRM_MISMATCH` | 確認字串不對 | 重新 Run workflow，`confirm` 完整輸入上面的字串（重跑會沿用原本輸入的值，所以要重新 Run，不是 Re-run） |
+| `PRODUCTION_DISPATCH_EVENT_REFUSED`、`PRODUCTION_DISPATCH_ATTEMPT_INVALID`、`PRODUCTION_DISPATCH_KIND_INVALID` | 不是預期的觸發方式，或 workflow 設定錯誤 | 交給工程 |
+
+**這個做法的限制（請 owner 知道）：**
+
+- 它只防「誤按」和「名單外的其他協作者」。**擋不住用 owner 帳號登入的人**：任何拿到 owner 帳號 session、token，或用 owner 的 `gh` 登入的程式（包含 AI 代理），都能通過名單檢查，確認字串也寫在這份文件裡，不是密碼。
+- 因此規則不變：**AI 代理（主對話、工程代理）沒有 owner 當次明確授權，不得觸發或重跑 Production deploy、Production rollback、Production backup、Production migrate。** 名單檢查只是多一道防誤觸，不是授權。
+- 名單本身是 repository variable：有倉庫 admin 權限的人可以改它，所以 admin 權限只給 owner。改 workflow 檔案本身則要經 PR 合併到受保護的 master。
+- Production migrate（`production-migrate.yml`）這次沒有加名單檢查，仍只靠受保護 master 與 owner 授權規則。
+- 若 owner 之後改用能設 required reviewer 的方案（例如倉庫公開或升級方案），可以在 `production` environment 加上 reviewer，兩道關卡會同時生效。
 
 `PRODUCTION_DATABASE_URL`（`production` environment secret）沿用備份與 migration 的設定，部署 workflow 只用它做唯讀的 migration 狀態檢查。
 
@@ -64,7 +97,7 @@
 | # | 誰 | 做什麼 | 預期看到 |
 |---|---|---|---|
 | 1 | 主對話 | 確認要部署的 commit：必須在 master 上、包含 #485。若這個 commit 帶有新的 migration，先照 `docs/production-database-runbook.md` §5.1 跑「Production backup」→「Production migrate」（status → deploy → status） | — |
-| 2 | 主對話或 owner | Actions → Production deploy → Run workflow，branch 選 `master`，`sha` 填完整 40 碼，`alias_mode` 選 `skip` 或 `switch` | run 開始；`preflight` job 約 30 秒，印 `PRODUCTION_PREFLIGHT_OK sha=… ref=production-deploy/…` |
+| 2 | owner（主對話只在 owner 當次明確授權後） | Actions → Production deploy → Run workflow，branch 選 `master`，`sha` 填完整 40 碼，`alias_mode` 選 `skip` 或 `switch`，`confirm` 輸入 `部署正式站` | run 開始；`authorize` job 印 `PRODUCTION_DISPATCH_ALLOWED workflow=deploy`（不在名單或字串不對就在這裡停，見 2.1）；`preflight` job 約 30 秒，印 `PRODUCTION_PREFLIGHT_OK sha=… ref=production-deploy/…` |
 | 3 | **owner【核准 1】** | `migration-check` job 停在「Waiting for review」→ Approve | 約 2～4 分鐘（含安裝）。最後一行 `PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE`。這一步只讀資料庫，不會套用任何 migration；拿著資料庫 secret 執行的檢查程式一律是受保護 master 的版本，只有 `prisma/migrations` 與 `schema.prisma` 取自要部署的 commit |
 | 4 | — | `create-ref` 自動執行 | `PRODUCTION_DEPLOY_REF_READY ref=production-deploy/<8 碼> created=true`（重跑時 `created=false`） |
 | 5 | **owner【核准 2】** | `deploy` job 停在「Waiting for review」→ Approve | 見下方 |
@@ -130,7 +163,7 @@
 | # | 誰 | 做什麼 | 預期看到 |
 |---|---|---|---|
 | 1 | 主對話 | 決定目標：優先用部署 Summary 的「切換前固定網址指向」那個 ID；也可以填 `previous` | — |
-| 2 | 主對話或 owner | Actions → Production rollback → Run workflow，branch 選 `master`，`target` 填 `dpl_…` 或 `previous` | — |
+| 2 | owner（主對話只在 owner 當次明確授權後） | Actions → Production rollback → Run workflow，branch 選 `master`，`target` 填 `dpl_…` 或 `previous`，`confirm` 輸入 `回滾正式站` | `authorize` job 印 `PRODUCTION_DISPATCH_ALLOWED workflow=rollback`（不在名單或字串不對就在這裡停，見 2.1） |
 | 3 | **owner【核准】** | `rollback` job → Approve | 約 1～4 分鐘 |
 | 4 | 主對話 | 看 Summary「正式站程式回滾」，記到第 7 節 | 結果 `ROLLED_BACK`（已切換並檢查通過）或 `ALREADY_ON_TARGET`（本來就指向它，只做檢查） |
 
@@ -192,6 +225,7 @@
 ## 6. 正式站備份排程（production-backup.yml）
 
 - 排程：每天台灣時間 03:17（UTC 19:17）。避開整點，GitHub 在整點常延遲。
+- 觸發者名單（2.1）：手動 Run workflow、以及任何重跑（包含重跑排程 run）都要是 `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 名單上的帳號；排程的第一次執行不檢查名單。沒設名單時，手動備份與重跑一律拒絕，但排程備份照常（仍要 `PRODUCTION_BACKUP_SCHEDULE_ENABLED=true`）。
 - **預設不會真的跑**：只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時，排程觸發的 run 才會執行；否則兩個 job 都被略過（run 列表會出現一筆 skipped，不佔 runner 時間）。手動 Run workflow 不受影響。
 - 開啟：owner 到 GitHub → Settings → Secrets and variables → Actions → Variables → New repository variable，名稱 `PRODUCTION_BACKUP_SCHEDULE_ENABLED`，值 `true`。關閉：刪除它或改成其他值。
 - **排程的 run 也要【核准】**：`backup` job 在 `production` environment，required reviewer 一樣要按 Approve，workflow 無法略過。沒人核准時 run 會一直等（最長 30 天後失效），也不會有備份。要「每天自動、不用按」，owner 需要另外決定 environment 的保護設定（例如另開一個只給備份用、沒有 reviewer 的 environment），這會降低保護，本次不做。

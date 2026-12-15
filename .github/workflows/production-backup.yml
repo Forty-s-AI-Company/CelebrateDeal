@@ -13,6 +13,17 @@ name: Production backup
 #   scheduled run still waits for the `production` environment's required
 #   reviewers like a manual one (this file cannot skip them), and on a private
 #   repository every run that does start costs Actions minutes.
+# - Allowed accounts only (N-1 (c), owner 2026-12-16): the first command of
+#   both jobs is scripts/production-dispatch-guard.mjs backup. A manual run and
+#   every re-run (run_attempt > 1, also of a scheduled run) need
+#   github.triggering_actor in the repository variable
+#   PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused). The first attempt of a
+#   scheduled run is not checked: GitHub reports as its actor whoever last
+#   changed the cron line (or the default branch, or re-enabled the workflow),
+#   not a person who chose to run it, so checking it could block the schedule
+#   for no gain; PRODUCTION_BACKUP_SCHEDULE_ENABLED and protected master already
+#   gate it. `backup` repeats the check because "Re-run failed jobs" skips a
+#   `contract` job that already succeeded.
 # - `contract` runs npm ci and the contract tests without any environment or
 #   secret. `backup` needs it, runs in the `production` GitHub environment
 #   (owner-configured required reviewers, secret PRODUCTION_DATABASE_URL,
@@ -61,6 +72,14 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Only allowed accounts start or re-run a Production backup
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node scripts/production-dispatch-guard.mjs backup
+
       - name: Install locked tooling without lifecycle scripts
         run: npm ci --ignore-scripts
 
@@ -84,6 +103,14 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Only allowed accounts start or re-run a Production backup
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node scripts/production-dispatch-guard.mjs backup
 
       - name: Preload pinned PostgreSQL client and age before Production credentials
         shell: bash

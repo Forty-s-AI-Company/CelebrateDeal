@@ -16,9 +16,17 @@ name: Production rollback
 # every rollback); never the 2026-07-24 build. Re-running with the same id is safe:
 # when the URL already serves it, it is only smoked.
 #
-# Manual only, protected master only, `production` environment (owner-configured
-# required reviewers; this file cannot skip them). One job, no npm package next to
-# the token, the input reaches the script only as env. Shares the concurrency group
+# Manual only, protected master only, allowed accounts only (N-1 (c), owner
+# 2026-12-16): `authorize` (no environment, no secret) requires the account that
+# started this attempt (github.triggering_actor) to be in the repository variable
+# PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused) and `confirm` to be exactly
+# 回滾正式站 (scripts/production-dispatch-guard.mjs); `rollback` repeats the
+# check first, because "Re-run failed jobs" skips a job that already succeeded.
+# GitHub Team + private repository cannot require reviewers on the `production`
+# environment, so this only stops mistakes and other collaborators, not someone
+# signed in as an allowed account; AI agents never dispatch or re-run it without
+# the owner's explicit approval. One job holds the token, no npm package next to
+# it, the inputs reach the scripts only as env. Shares the concurrency group
 # of production-deploy.yml: a rollback waits for a running deploy (cancel a deploy
 # that is still waiting for approval to let the rollback start).
 on:
@@ -26,6 +34,10 @@ on:
     inputs:
       target:
         description: Deployment id to roll back to (dpl_...), or "previous"
+        required: true
+        type: string
+      confirm:
+        description: 確認：請完整輸入「回滾正式站」（不符就在動到正式環境前停止）
         required: true
         type: string
 
@@ -36,7 +48,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  authorize:
+    if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout protected dispatch guard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs rollback
+
   rollback:
+    needs: authorize
     if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -54,6 +94,15 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs rollback
 
       - name: Test Production release guards before the deploy token
         run: node --test scripts/production-deploy.test.mjs
