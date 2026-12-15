@@ -4,8 +4,9 @@ name: Production deploy
 # project `celebrate-deal`. Never runs on its own. Runbook:
 # docs/runbooks/production-deploy-rollback.md (cutover: docs/launch/production-cutover-runbook.md S7).
 #
-#   authorize        No environment, no secret. The account that started this attempt
-#                    (github.triggering_actor) is in the repository variable
+#   authorize        No environment, no secret. The user who dispatched the run
+#                    (github.actor) and the one who started this attempt
+#                    (github.triggering_actor) are both in the repository variable
 #                    PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused) and `confirm` is
 #                    exactly 部署正式站 (scripts/production-dispatch-guard.mjs). Every
 #                    later job needs it, and each job below that writes or holds a
@@ -13,7 +14,7 @@ name: Production deploy
 #                    does not re-run a job that already succeeded.
 #   preflight        No environment, no secret. The requested commit is on protected
 #                    master and contains #485 (scripts/production-deploy.mjs preflight).
-#   migration-check  `production` environment (owner approval #1), PRODUCTION_DATABASE_URL.
+#   migration-check  `production` environment, PRODUCTION_DATABASE_URL.
 #                    Runs protected master's `scripts/production-migrate.mjs status`
 #                    (read-only; the guards that hold the DB secret are always master's)
 #                    against the requested commit's prisma/migrations and schema: the
@@ -22,7 +23,7 @@ name: Production deploy
 #                    database. Anything else stops here: run Production migrate (backup
 #                    first) and dispatch again.
 #   create-ref       refs/heads/production-deploy/<sha8> at that commit (contents: write).
-#   deploy           `production` environment (owner approval #2), VERCEL_PRODUCTION_DEPLOY_TOKEN
+#   deploy           `production` environment, VERCEL_PRODUCTION_DEPLOY_TOKEN
 #                    and VERCEL_PRODUCTION_PROJECT_ID (+ PRODUCTION_ROLLBACK_NOT_BEFORE for
 #                    switch: the oldest deployment the alias may ever move back to,
 #                    cutover S8). Production deployment with
@@ -93,6 +94,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}
@@ -163,6 +165,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}
@@ -230,6 +233,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}
@@ -266,6 +270,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}

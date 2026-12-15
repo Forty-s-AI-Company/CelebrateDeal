@@ -275,6 +275,7 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
     // Exact: protected master, and a scheduled run only with the owner's opt-in variable.
     assert.equal(job.if, `\${{ github.ref == 'refs/heads/master' && github.ref_protected && (github.event_name == 'workflow_dispatch' || vars.${SCHEDULE_FLAG_VARIABLE} == 'true') }}`);
     assert.equal(job.name, undefined, "the jobs API must report the job id that production-migrate checks");
+    assert.equal(job["continue-on-error"], undefined, "a failed job, including a refused account check, fails the run");
   }
 
   // npm ci and third-party test dependencies run only in a job without environment or secrets.
@@ -335,6 +336,6 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
 
   const actionUses = [...source.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+).*$/gmu)].map((match) => match[1]);
   assert.ok(actionUses.length >= 3 && actionUses.every((value) => /@[a-f0-9]{40}$/u.test(value)));
-  assert.doesNotMatch(source, /pull_request|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall/iu);
+  assert.doesNotMatch(source, /pull_request|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall|continue-on-error/iu);
   assert.equal(source.match(/^\s*schedule:/gmu)?.length, 1, "the one opt-in schedule only");
 });

@@ -4,9 +4,21 @@ name: Production migrate
 # chain to the fixed Production Supabase project. Never runs on its own.
 #
 # - Manual only (workflow_dispatch) and only from protected master.
-# - Runs in the `production` GitHub environment. The owner configures that
-#   environment's required reviewers and the PRODUCTION_DATABASE_URL secret;
-#   until then every run waits for approval or fails closed.
+# - Allowed accounts only (N-1 (c), owner 2026-12-16): `authorize` (no
+#   environment, no secret) runs scripts/production-dispatch-guard.mjs migrate:
+#   both the user who dispatched the run (github.actor) and the one who started
+#   this attempt (github.triggering_actor) must be in the repository variable
+#   PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused), and mode=deploy needs
+#   `confirm` to be exactly 套用正式站資料庫變更 (status needs none). `migrate`
+#   repeats the check before npm ci, because "Re-run failed jobs" skips a job
+#   that already succeeded. GitHub Team + private repository cannot require
+#   reviewers on the `production` environment, so there is no approval step:
+#   this stops mistakes and other collaborators, not someone signed in as an
+#   allowed account. AI agents never dispatch or re-run it without the owner's
+#   explicit approval.
+# - Runs in the `production` GitHub environment (secret PRODUCTION_DATABASE_URL;
+#   unset: fails closed). Required reviewers, if the owner ever adds them, are
+#   enforced by GitHub and this file cannot skip them.
 # - "status" is read-only. "deploy" first verifies, through the GitHub API, that
 #   `backup_run_id` is a run of the fixed Production backup workflow
 #   (.github/workflows/production-backup.yml, pinned in scripts/production-migrate.mjs)
@@ -32,6 +44,10 @@ on:
         description: Run ID of the successful Production backup taken right before this migration
         required: true
         type: string
+      confirm:
+        description: 確認：mode=deploy 時請完整輸入「套用正式站資料庫變更」；mode=status 可留空
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -42,7 +58,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  authorize:
+    if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout protected dispatch guard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Only allowed accounts, with the typed confirmation for deploy
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MIGRATE_MODE: ${{ inputs.mode }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs migrate
+
   migrate:
+    needs: authorize
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -58,6 +104,17 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Only allowed accounts, with the typed confirmation for deploy
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MIGRATE_MODE: ${{ inputs.mode }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs migrate
 
       - name: Install locked tooling without lifecycle scripts
         run: npm ci --ignore-scripts

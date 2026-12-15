@@ -26,7 +26,7 @@
 
 `.github/workflows/production-backup.yml`（執行腳本 `scripts/production-backup.mjs`，契約測試 `scripts/production-backup.test.mjs`）：
 
-1. **觸發限制**：只有 `workflow_dispatch`，沒有任何 input（不能指定其他目標）；兩個 job 的條件都是 `github.ref == 'refs/heads/master' && github.ref_protected`。`backup` job 使用 GitHub environment `production`，所以每次都停在「Waiting for review」，由 required reviewer 核准後才拿得到 secret 與 variable。
+1. **觸發限制**：手動 `workflow_dispatch`（沒有任何 input，不能指定其他目標）或每日排程（預設關閉）；兩個 job 的條件都是 `github.ref == 'refs/heads/master' && github.ref_protected`。兩個 job 的第一個指令都是 `scripts/production-dispatch-guard.mjs backup`：手動執行與任何重跑都要是 repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 名單上的帳號（沒設名單一律拒絕；排程的第一次執行不檢查）。`backup` job 使用 GitHub environment `production` 才拿得到 secret 與 variable。**目前沒有核准關卡**（Team 方案＋私人倉庫不能設 required reviewer），名單的規則與限制見 `docs/runbooks/production-deploy-rollback.md` 2.1。
 2. **兩個 job，第三方套件不碰憑證**：
    - `contract`（沒有 environment、沒有 secret）：`npm ci --ignore-scripts` 後跑 `production-backup`、`production-migrate`、`staging-migrate` 的契約測試。
    - `backup`（`needs: contract`，environment `production`）：不執行 npm，`scripts/production-backup.mjs` 只用 Node 內建模組（契約測試會檢查它與它引用的檔案）。注入憑證前，先以 digest 拉取 PostgreSQL 17.10 client 映像（`postgres@sha256:742f40ea…2193`，ECR 鏡像優先、Docker Hub 備援，與 CI 相同），並下載 `age` v1.3.1 官方 release、以 GitHub 公布的 SHA-256 驗證後才解壓（不使用會漂移的 apt 版本）。
@@ -58,16 +58,16 @@
 | 項目 | 內容 |
 |---|---|
 | Environment | `production`（workflow 寫小寫；GitHub 的 environment 名稱不分大小寫，與 OWNER-ACTIONS 的 `Production` 是同一個） |
-| Required reviewer | 2026-12-12 查證（A13-06）：**目前沒有** required reviewer，只有 branch policy。組織是 Team 方案、repo 平常為 private，GitHub 不提供這項保護；設定正式 secret 前要先決定替代做法（見 work-queue C 段 N-1）；deployment branch policy 為 protected branches（目前只有 `master` 受保護） |
+| Required reviewer | 2026-12-12 查證（A13-06）：**目前沒有** required reviewer（組織是 Team 方案、repo 平常為 private，GitHub 不提供這項保護），所以沒有核准關卡。替代做法是 2026-12-16 owner 決定的 N-1 (c)：repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 觸發者名單＋確認字串，見 `docs/runbooks/production-deploy-rollback.md` 2.1。deployment branch policy 為 protected branches（目前只有 `master` 受保護），這是名單檢查的前提，要維持 |
 | Secret | `PRODUCTION_DATABASE_URL`：Production 的 Supavisor session（5432）或 transaction（6543）pooler 連線字串，使用者 `postgres.<固定 ref>`；與 `production-migrate.yml` 共用同一個 secret |
 | Variable | `PRODUCTION_BACKUP_RECIPIENT_SHA256`：`ops/backup/keys/production-backup.agepub` 的 SHA-256（64 個小寫十六進位字元）。owner 自行計算，例如 `git show origin/master:ops/backup/keys/production-backup.agepub \| sha256sum`（Git Bash／Linux／macOS 的 `shasum -a 256` 亦可），並先確認這把公鑰對應自己離線保管的私鑰（`age-keygen -y <identity>` 的輸出應等於檔案中的 `age1…` 行）。未設定或不符時備份一律拒絕。換公鑰時要同時開 PR 與更新這個 variable |
 
-**每日排程（A12-01，預設關閉）**：workflow 有 `schedule`（每天台灣時間 03:17，UTC 19:17），但只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時才會真的跑；沒設時排程的 run 兩個 job 都被略過。開啟後排程的 run 仍要 required reviewer【核准】（workflow 無法略過），沒核准就不會備份；倉庫是私人時每次執行都會用 Actions 分鐘（約 5～8 分鐘／天）。排程產生的 run 也能當 `backup_run_id`（24 小時內）。細節見 `docs/runbooks/production-deploy-rollback.md` 第 6 節。
+**每日排程（A12-01，預設關閉）**：workflow 有 `schedule`（每天台灣時間 03:17，UTC 19:17），但只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時才會真的跑；沒設時排程的 run 兩個 job 都被略過。目前沒有核准關卡，開啟後排程的 run 會自動跑完（排程的第一次執行不檢查觸發者名單，重跑時要檢查）；倉庫是私人時每次執行都會用 Actions 分鐘（約 5～8 分鐘／天）。排程產生的 run 也能當 `backup_run_id`（24 小時內）。細節見 `docs/runbooks/production-deploy-rollback.md` 第 6 節。
 
 **每次執行**：
 
-1. Actions → `Production backup` → Run workflow，分支選 `master`。從其他分支觸發時兩個 job 都會因 `if` 被跳過，也拿不到 environment 的 secret；就算那個 run 顯示成功，`production-migrate` 也會因 `head_branch` 不是 `master`（以及 `backup` job 沒有成功）拒絕它。
-2. 由 required reviewer 在 run 頁面按 **Review deployments → Approve**。
+1. owner（AI 代理只在 owner 當次明確授權後）：Actions → `Production backup` → Run workflow，分支選 `master`。從其他分支觸發時兩個 job 都會因 `if` 被跳過，也拿不到 environment 的 secret；就算那個 run 顯示成功，`production-migrate` 也會因 `head_branch` 不是 `master`（以及 `backup` job 沒有成功）拒絕它。
+2. 目前沒有核准關卡：觸發者不在 `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 名單上時，`contract` job 第一步就以 `PRODUCTION_DISPATCH_ACTOR_NOT_ALLOWED`（或沒設名單時 `PRODUCTION_DISPATCH_ACTORS_NOT_SET`）停止，什麼都不會備份；見 `docs/runbooks/production-deploy-rollback.md` 2.1。（若 owner 日後設了 required reviewer，這裡會多一步在 run 頁面按 **Review deployments → Approve**。）
 3. 成功後記下 run ID。用 `gh run view <run id>` 或 run 頁面確認 artifact `production-database-backup-<run id>` 存在；log 的 `PRODUCTION_BACKUP_ARCHIVE_SHA256` 應與 artifact 內 `SHA256SUMS` 第一行相同。
 4. 24 小時內把這個 run ID 填入 `Production migrate` 的 `backup_run_id`。超過 24 小時要重跑備份。
 

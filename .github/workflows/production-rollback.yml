@@ -17,8 +17,9 @@ name: Production rollback
 # when the URL already serves it, it is only smoked.
 #
 # Manual only, protected master only, allowed accounts only (N-1 (c), owner
-# 2026-12-16): `authorize` (no environment, no secret) requires the account that
-# started this attempt (github.triggering_actor) to be in the repository variable
+# 2026-12-16): `authorize` (no environment, no secret) requires the user who
+# dispatched the run (github.actor) and the one who started this attempt
+# (github.triggering_actor) to be in the repository variable
 # PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused) and `confirm` to be exactly
 # 回滾正式站 (scripts/production-dispatch-guard.mjs); `rollback` repeats the
 # check first, because "Re-run failed jobs" skips a job that already succeeded.
@@ -27,8 +28,8 @@ name: Production rollback
 # signed in as an allowed account; AI agents never dispatch or re-run it without
 # the owner's explicit approval. One job holds the token, no npm package next to
 # it, the inputs reach the scripts only as env. Shares the concurrency group
-# of production-deploy.yml: a rollback waits for a running deploy (cancel a deploy
-# that is still waiting for approval to let the rollback start).
+# of production-deploy.yml: a rollback waits for a running deploy (with no
+# approval step, a started deploy normally runs to its end first).
 on:
   workflow_dispatch:
     inputs:
@@ -70,6 +71,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}
@@ -99,6 +101,7 @@ jobs:
         env:
           PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           DISPATCH_CONFIRM: ${{ inputs.confirm }}

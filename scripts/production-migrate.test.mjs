@@ -180,13 +180,32 @@ test("workflow is manual, production-environment gated, protected-branch only an
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.mode.options, ["status", "deploy"]);
   assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
   assert.equal(workflow.concurrency["cancel-in-progress"], false);
+  // N-1 (c): allowed accounts and (mode=deploy) a typed phrase, checked by
+  // scripts/production-dispatch-guard.mjs in `authorize` and again before npm ci.
+  assert.deepEqual(Object.keys(workflow.jobs), ["authorize", "migrate"]);
+  assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), ["mode", "backup_run_id", "confirm"]);
+  assert.equal(workflow.on.workflow_dispatch.inputs.confirm.required, false, "status needs no phrase");
+  const guardStep = "node scripts/production-dispatch-guard.mjs migrate";
+  const authorize = workflow.jobs.authorize;
+  assert.equal(authorize.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(authorize), /secrets\./u);
+  assert.deepEqual(authorize.steps.filter((step) => step.run).map((step) => step.run), [guardStep]);
   const job = workflow.jobs.migrate;
+  assert.equal(job.needs, "authorize");
   assert.equal(job.environment, "production");
   assert.match(job.if, /github\.ref == 'refs\/heads\/master'/u);
   assert.match(job.if, /github\.ref_protected/u);
-  for (const step of job.steps) {
-    if (typeof step.run === "string") assert.doesNotMatch(step.run, /\$\{\{/u, `${step.name} must pass inputs through env`);
+  const runs = job.steps.filter((step) => step.run).map((step) => step.run);
+  assert.equal(runs[0], guardStep, "the first command, before npm ci");
+  assert.equal(runs[1], "npm ci --ignore-scripts");
+  for (const candidate of Object.values(workflow.jobs)) {
+    assert.equal(candidate["continue-on-error"], undefined);
+    for (const step of candidate.steps) {
+      if (typeof step.run === "string") assert.doesNotMatch(step.run, /\$\{\{/u, `${step.name} must pass inputs through env`);
+      assert.equal(step["continue-on-error"], undefined, step.name);
+    }
   }
+  assert.doesNotMatch(source, /continue-on-error/u);
   const secretRefs = [...source.matchAll(/secrets\.([A-Z0-9_]+)/gu)].map((match) => match[1]);
   assert.deepEqual([...new Set(secretRefs)], ["PRODUCTION_DATABASE_URL"]);
   const actionUses = [...source.matchAll(/^\s*uses:\s*([^\s#]+).*$/gmu)].map((match) => match[1]);
