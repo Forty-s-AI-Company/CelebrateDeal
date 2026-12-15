@@ -15,6 +15,7 @@ import { StatTile, StatTileGrid } from "@/components/ds/stat-tile";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ds/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ds/tooltip";
 import { Toast, useToast } from "@/components/toast";
+import { formatCurrency } from "@/lib/format";
 
 // 合成資料，只用於展示。
 const liveRows = [
@@ -97,8 +98,8 @@ export function DesignSystemShowcase() {
           <StatTile label="報名" value="854" icon={Users} tone="blue" change={{ value: "+12%", direction: "up", label: "較前 7 天" }} href="#charts" />
           <StatTile label="觀看" value="585" icon={Eye} tone="teal" hint="近 7 天" change={{ value: "-3%", direction: "down", label: "較前 7 天" }} />
           <StatTile label="下單" value="113" icon={ShoppingBag} tone="amber" hint="近 7 天" />
-          <StatTile label="營收" value="NT$128,400" icon={Wallet} tone="rose" change={{ value: "持平", direction: "flat" }} />
-          <StatTile label="佣金" value="NT$9,860" icon={HandCoins} tone="slate" hint="待結算" />
+          <StatTile label="營收" value={formatCurrency(12_840_000)} icon={Wallet} tone="rose" change={{ value: "持平", direction: "flat" }} />
+          <StatTile label="佣金" value={formatCurrency(986_000)} icon={HandCoins} tone="slate" hint="待結算" />
         </StatTileGrid>
       </Section>
 

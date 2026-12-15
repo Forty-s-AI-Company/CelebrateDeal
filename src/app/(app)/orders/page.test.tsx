@@ -83,11 +83,11 @@ describe("/orders oversold presentation (A7 PR ③)", () => {
     ]);
     mocks.webhookFindMany.mockResolvedValue([{ eventId: "manual:oversold:payment-closed" }]);
     const html = renderToStaticMarkup(await OrdersPage({}));
-    expect(html).toMatch(/bg-red-50 text-red-700">超賣待處理<\/span>/u);
+    expect(html).toMatch(/<span class="[^"]*text-red-700[^"]*">超賣待處理<\/span>/u);
     expect(html).toContain("已收款、平台將退款，不需出貨");
-    expect(html.match(/bg-slate-100 text-slate-600">超賣已退款<\/span>/gu)).toHaveLength(2);
+    expect(html.match(/<span class="[^"]*text-slate-600[^"]*">超賣已退款<\/span>/gu)).toHaveLength(2);
     // Pending: the fully waiting order and the partially refunded one.
-    expect(html.match(/bg-red-50 text-red-700">超賣待處理<\/span>/gu)).toHaveLength(2);
+    expect(html.match(/<span class="[^"]*text-red-700[^"]*">超賣待處理<\/span>/gu)).toHaveLength(2);
     expect(html.match(/付款逾期<\/span>/gu)).toHaveLength(1);
     expect(html).toContain('<option value="oversold">超賣待處理</option>');
   });
