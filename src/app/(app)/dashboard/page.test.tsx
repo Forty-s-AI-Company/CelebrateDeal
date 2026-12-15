@@ -16,8 +16,8 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 vi.mock("./dashboard-kpis", () => ({
-  default: () => null,
-  DashboardSecondaryMetrics: (props: { vendorId: string }) => <section data-test="secondary" data-vendor={props.vendorId} />,
+  default: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="kpis" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
+  DashboardSecondaryMetrics: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="secondary" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
 }));
 vi.mock("./dashboard-details-client", () => ({ default: () => <div data-test="details" /> }));
 // The async server components are covered in dashboard-onboarding.test.tsx; here only the page's wiring.
@@ -38,7 +38,7 @@ const vendor = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.dbCalls = 0;
-  mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "owner" } }, vendor });
+  mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "owner", status: "active" } }, vendor });
 });
 
 describe("/dashboard route shell", () => {
@@ -88,6 +88,28 @@ describe("/dashboard route shell", () => {
     await expect(DashboardPage({})).rejects.toThrow("redirect:/support-cases");
     expect(mocks.redirect).toHaveBeenCalledWith("/support-cases");
     expect(mocks.dbCalls).toBe(0);
+  });
+
+  // Review m-4: same role list as requireVendorFinance (/affiliates/commissions).
+  it.each([
+    ["owner", true],
+    ["admin", true],
+    ["accountant", true],
+    ["member", false],
+    ["viewer", false],
+    ["manager", false],
+  ] as const)("shows the commission tile to %s: %s", async (role, expected) => {
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role, status: "active" } }, vendor });
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    expect(html).toContain(`data-test="kpis" data-vendor="vendor-dashboard" data-commission="${expected}"`);
+    // The secondary figures share the KPI read, so they must get the same flag (one cached load).
+    expect(html).toContain(`data-test="secondary" data-vendor="vendor-dashboard" data-commission="${expected}"`);
+  });
+
+  it("does not show commissions to a finance role whose membership is not active", async () => {
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member: { role: "accountant", status: "invited" } }, vendor });
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    expect(html).toContain('data-test="kpis" data-vendor="vendor-dashboard" data-commission="false"');
   });
 
   it("does not expose manager-only action to a viewer", async () => {

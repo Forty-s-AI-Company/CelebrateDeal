@@ -10,6 +10,7 @@ import {
   readDashboardLivePerformance,
   readDashboardRegistrationSources,
 } from "@/lib/dashboard-overview-read-model";
+import { loadLiveOverviewCounts } from "@/lib/live-overview";
 
 // 後台首頁改版的彙總查詢，跑在可拋棄的 PostgreSQL（合成資料，不呼叫外部服務）。
 // 每個情境都建立兩個商家，確認另一個商家的資料不會混進來。
@@ -99,6 +100,7 @@ async function order(t: Tenant, options: {
   isTestOrder?: boolean;
   currency?: string;
   sourceLiveId?: string;
+  refunded?: number;
 } = {}) {
   const amount = options.amount ?? 100_000;
   const payment = await db.paymentTransaction.create({
@@ -124,6 +126,7 @@ async function order(t: Tenant, options: {
       subtotalAmountCents: amount,
       totalAmountCents: amount,
       paidAmountCents: amount,
+      refundedAmountCents: options.refunded ?? 0,
       buyerEncryptedEnvelope: "synthetic-not-real-pii",
       buyerMaskedName: "合成買家",
       buyerMaskedEmail: "s***@example.test",
@@ -132,7 +135,7 @@ async function order(t: Tenant, options: {
   });
 }
 
-async function commission(t: Tenant, options: { amount: number; attributedAt?: Date; refund?: number; status?: "approved" | "void" }) {
+async function commission(t: Tenant, options: { amount: number; attributedAt?: Date; refund?: number; reversal?: number; status?: "approved" | "void" }) {
   const affiliate = await db.affiliate.create({
     data: { vendorId: t.vendor.id, name: "合成夥伴", code: `DASH-${randomUUID()}`.toUpperCase(), commissionRateBps: 1000 },
   });
@@ -156,13 +159,19 @@ async function commission(t: Tenant, options: { amount: number; attributedAt?: D
       eventIdentity: `refund-${key}`, amountCents: -options.refund, occurredAt: now,
     });
   }
+  if (options.reversal) {
+    await appendCommissionLedgerEntry(db, {
+      vendorId: t.vendor.id, affiliateCommissionId: row.id, entryType: "reversal", providerName: "payuni",
+      eventIdentity: `reversal-${key}`, amountCents: -options.reversal, occurredAt: now,
+    });
+  }
   return row;
 }
 
 describe("readDashboardHeadlineMetrics（PostgreSQL）", () => {
   it("新商家：沒有直播也沒有資料，全部為 0 且 hasLive 為 false", async () => {
     const t = await tenant("new");
-    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now);
+    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: true });
     expect(result.hasLive).toBe(false);
     expect(result.current).toEqual({ registrations: 0, verifiedRegistrations: 0, ordersCreated: 0, paidOrders: 0, revenueCents: 0, commissionCents: 0 });
     expect(result.previous).toEqual(result.current);
@@ -184,14 +193,14 @@ describe("readDashboardHeadlineMetrics（PostgreSQL）", () => {
     const other = await tenant("orders-other");
     await order(other, { amount: 9_990_000 });
 
-    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now);
+    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: true });
     expect(result.hasLive).toBe(true);
     expect(result.current).toMatchObject({ paidOrders: 2, revenueCents: 150_000 });
     // 訂單建立含待付款、退款與其他幣別，但不含測試訂單。
     expect(result.current.ordersCreated).toBe(6);
     expect(result.previous).toMatchObject({ paidOrders: 1, revenueCents: 66_000, ordersCreated: 1 });
 
-    const otherResult = await readDashboardHeadlineMetrics(db, other.vendor.id, now);
+    const otherResult = await readDashboardHeadlineMetrics(db, other.vendor.id, now, { includeCommission: true });
     expect(otherResult.current).toMatchObject({ paidOrders: 1, revenueCents: 9_990_000, ordersCreated: 1 });
     expect(otherResult.hasLive).toBe(false);
   });
@@ -205,25 +214,35 @@ describe("readDashboardHeadlineMetrics（PostgreSQL）", () => {
     const other = await tenant("regs-other");
     await register(other, { verified: true });
 
-    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now);
+    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: true });
     expect(result.current).toMatchObject({ registrations: 2, verifiedRegistrations: 1 });
     expect(result.previous).toMatchObject({ registrations: 1, verifiedRegistrations: 1 });
   });
 
-  it("佣金取分錄淨額：退款沖回會扣掉，作廢與期間外的佣金不算，其他商家不混入", async () => {
+  it("佣金取分錄淨額（與月結一樣不排除作廢）：退款沖回會扣掉，作廢前已全額沖回的淨額是 0，期間外與其他商家不算", async () => {
     const t = await tenant("commission");
     await commission(t, { amount: 5_000 });
     await commission(t, { amount: 3_000, refund: 1_000 });
-    await commission(t, { amount: 4_000, status: "void" });
+    // 真實的作廢路徑：先入帳、再補沖回分錄把淨額歸零，最後改成 void（審查 N-1）。
+    await commission(t, { amount: 4_000, reversal: 4_000, status: "void" });
     await commission(t, { amount: 2_500, attributedAt: daysAgo(10) });
     await commission(t, { amount: 9_000, attributedAt: daysAgo(40) });
     const other = await tenant("commission-other");
     await commission(other, { amount: 70_000 });
 
-    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now);
+    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: true });
     expect(result.current.commissionCents).toBe(7_000);
     expect(result.previous.commissionCents).toBe(2_500);
-    expect((await readDashboardHeadlineMetrics(db, other.vendor.id, now)).current.commissionCents).toBe(70_000);
+    expect((await readDashboardHeadlineMetrics(db, other.vendor.id, now, { includeCommission: true })).current.commissionCents).toBe(70_000);
+  });
+
+  it("非財務角色不查佣金：佣金回傳 null，其他數字照常", async () => {
+    const t = await tenant("commission-hidden");
+    await commission(t, { amount: 5_000 });
+    await order(t, { amount: 12_000 });
+    const result = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: false });
+    expect(result.current).toMatchObject({ commissionCents: null, paidOrders: 1, revenueCents: 12_000 });
+    expect(result.previous.commissionCents).toBeNull();
   });
 });
 
@@ -247,7 +266,7 @@ describe("readDashboardAnalyticsWindows（PostgreSQL）", () => {
 });
 
 describe("readDashboardLivePerformance（PostgreSQL）", () => {
-  it("只列本商家已開播的直播，新到舊；各場報名、觀看、下單、營收不混入其他商家或測試、退款訂單", async () => {
+  it("只列本商家已開播的直播，新到舊；各場報名、觀看、下單、營收不混入其他商家或測試、全額退款訂單", async () => {
     const t = await tenant("lives");
     const older = await createLive(t, { title: "較早的場次", scheduledAt: daysAgo(5) });
     const newer = await createLive(t, { title: "最近的場次", scheduledAt: daysAgo(1), status: "live" });
@@ -275,6 +294,40 @@ describe("readDashboardLivePerformance（PostgreSQL）", () => {
     expect(rows[0]).toMatchObject({ id: newer.id, registrations: 2, views: 2, paidOrders: 1, revenueCents: 50_000 });
     expect(rows[1]).toMatchObject({ id: older.id, registrations: 1, views: 0, paidOrders: 1, revenueCents: 20_000 });
     expect(await readDashboardLivePerformance(db, other.vendor.id, now)).toEqual([]);
+  });
+
+  it("下單與單場分析頁同一成交口徑：部分退款算成交、營收扣掉已退金額；首頁數字磚仍不含部分退款（審查 m-3）", async () => {
+    const t = await tenant("lives-fulfilled");
+    const live = await createLive(t, { title: "部分退款場次", scheduledAt: daysAgo(1) });
+    await order(t, { sourceLiveId: live.id, amount: 50_000 });
+    await order(t, { sourceLiveId: live.id, amount: 80_000, status: "partially_refunded", refunded: 30_000 });
+    await order(t, { sourceLiveId: live.id, amount: 90_000, status: "refunded", refunded: 90_000 });
+    await order(t, { sourceLiveId: live.id, amount: 40_000, status: "pending_payment" });
+
+    const [row] = await readDashboardLivePerformance(db, t.vendor.id, now);
+    expect(row).toMatchObject({ id: live.id, paidOrders: 2, revenueCents: 100_000 });
+
+    // 與單場分析頁 / 活動總覽 loadLiveOverviewCounts 同一個數字。
+    const single = await loadLiveOverviewCounts(db, { vendorId: t.vendor.id, liveId: live.id });
+    expect(single.paidOrders).toBe(row!.paidOrders);
+
+    // 上方數字磚維持原口徑（只算 paid）。
+    const headline = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: false });
+    expect(headline.current).toMatchObject({ paidOrders: 1, revenueCents: 50_000 });
+  });
+
+  it("用 PaymentTransaction_vendorId_sourceLiveId_paid_idx 找各場的已付款交易", async () => {
+    const t = await tenant("lives-plan");
+    const live = await createLive(t, { scheduledAt: daysAgo(1) });
+    await order(t, { sourceLiveId: live.id });
+    const plan = await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+      const rows = await tx.$queryRaw<Array<{ "QUERY PLAN": string }>>`
+        EXPLAIN SELECT COUNT(*) FROM "PaymentTransaction" pt
+        WHERE pt."vendorId" = ${t.vendor.id} AND pt."status" = 'paid' AND pt."metadata"->>'sourceLiveId' = ${live.id}`;
+      return rows.map((row) => row["QUERY PLAN"]).join("\n");
+    });
+    expect(plan).toContain("PaymentTransaction_vendorId_sourceLiveId_paid_idx");
   });
 
   it("依 limit 只取最近幾場", async () => {

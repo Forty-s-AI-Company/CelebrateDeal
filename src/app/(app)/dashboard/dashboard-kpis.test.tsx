@@ -57,7 +57,7 @@ beforeEach(() => { probe.active = 0; probe.peak = 0; probe.completed = 0; probe.
 
 describe("Dashboard KPI read model", () => {
   it("runs five reads in two bounded groups and renders the five headline tiles", async () => {
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
 
     expect(probe.completed).toBe(5);
     expect(probe.peak).toBe(3);
@@ -74,7 +74,7 @@ describe("Dashboard KPI read model", () => {
   });
 
   it("binds every raw query to the vendor it was given", async () => {
-    await DashboardKpis({ vendorId: "synthetic-vendor" });
+    await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true });
     expect(probe.queries).toHaveLength(2);
     for (const query of probe.queries) {
       // The vendor id is a bound parameter, never interpolated into SQL text.
@@ -85,13 +85,56 @@ describe("Dashboard KPI read model", () => {
   });
 
   it("shows the change against the previous 7 days on each tile", async () => {
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
     expect(html).toContain("較前 7 天");
     expect(html).toMatch(/<span class="sr-only">增加<\/span>\+110%/);
     expect(html).toMatch(/<span class="sr-only">減少<\/span>-50%/);
     expect(html).toMatch(/<span class="sr-only">持平<\/span>±0%/);
     // Commission had no previous value: an absolute increase, shown neutral rather than good or bad.
     expect(html).toContain(`+${formatCurrency(12_000, "TWD")}`);
+  });
+});
+
+describe("commission tile by role (review m-4)", () => {
+  it("shows four tiles and never queries commissions for a non-finance member", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: false }));
+    expect(html.match(/data-slot="stat-tile"/g)).toHaveLength(4);
+    for (const label of ["報名", "觀看", "下單", "營收"]) expect(html).toContain(`>${label}</span>`);
+    expect(html).not.toContain(">佣金</span>");
+    expect(html).not.toContain(formatCurrency(12_000, "TWD"));
+    expect(html).not.toContain('aria-label="佣金怎麼算"');
+    expect(html).toContain("營收為新台幣");
+    // Four tiles: 2×2 on phones and tablets, one row on wide screens; no tile spans two columns.
+    expect(html).toContain("xl:grid-cols-4");
+    expect(html).not.toContain("last:col-span-2");
+    // Same five reads, but the headline SQL does not touch the commission tables.
+    expect(probe.completed).toBe(5);
+    const headline = probe.queries.find((query) => query.sql.includes("\"CommerceOrder\""))!;
+    expect(headline.sql).not.toContain("AffiliateCommission");
+  });
+
+  it("defaults to hiding commissions when the caller does not say", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html.match(/data-slot="stat-tile"/g)).toHaveLength(4);
+    expect(probe.queries.some((query) => query.sql.includes("AffiliateCommission"))).toBe(false);
+  });
+
+  it("shows the commission tile and reads the ledger for a finance member", async () => {
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
+    expect(html.match(/data-slot="stat-tile"/g)).toHaveLength(5);
+    expect(html).toContain(">佣金</span>");
+    expect(html).toContain("營收與佣金為新台幣");
+    expect(probe.queries.some((query) => query.sql.includes("\"AffiliateCommissionLedgerEntry\""))).toBe(true);
+  });
+
+  it("keeps the brand-new empty state with four tiles", async () => {
+    probe.headline = Object.fromEntries(Object.keys(probe.headline).map((key) => [key, key === "hasLive" ? false : 0]));
+    probe.analytics = { currentViews: 0, previousViews: 0, currentProductClicks: 0, currentCtaClicks: 0 };
+    probe.messages = 0;
+    probe.emails = [];
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    expect(html).toContain("建立第一場直播後開始統計");
+    expect(html.match(/<span class="sr-only">無資料<\/span>/g)).toHaveLength(4);
   });
 });
 
@@ -103,11 +146,18 @@ describe("periodChange", () => {
     expect(periodChange(3, 0)).toMatchObject({ value: "+3", direction: "up" });
     expect(periodChange(0, 0)).toMatchObject({ value: "±0", direction: "flat" });
   });
+
+  it("keeps the direction right when a net amount is negative (review N-3)", () => {
+    // Commission net -1,000 last week (a dispute), +1,000 this week: an increase, not a decrease.
+    expect(periodChange(1_000, -1_000)).toMatchObject({ value: "+200%", direction: "up" });
+    expect(periodChange(-3_000, -1_000)).toMatchObject({ value: "-200%", direction: "down" });
+    expect(periodChange(-500, 0, (value) => `NT$${value}`)).toMatchObject({ value: "-NT$500", direction: "down" });
+  });
 });
 
 describe("Dashboard KPI metric help", () => {
   it("keeps a keyboard-operable 怎麼算 button on every headline tile", async () => {
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
     for (const name of ["報名", "觀看人次", "完成付款且未退款的訂單", "完成付款且未退款的金額", "佣金"]) {
       expect(html).toContain(`aria-label="${name}怎麼算"`);
     }
@@ -152,7 +202,7 @@ describe("Dashboard KPI states", () => {
     probe.messages = 0;
     probe.emails = [];
     // Scheduled scripts (4 in the mock) are configuration, not activity.
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
     expect(html).toContain("建立第一場直播後開始統計");
     expect(html.match(/<span class="sr-only">無資料<\/span>/g)).toHaveLength(5);
     expect(html).not.toContain("較前 7 天");
@@ -162,7 +212,7 @@ describe("Dashboard KPI states", () => {
   it("shows real zeros when the merchant has lives but no activity this week", async () => {
     probe.headline = Object.fromEntries(Object.keys(probe.headline).map((key) => [key, key === "hasLive" ? true : 0]));
     probe.analytics = { currentViews: 0, previousViews: 0, currentProductClicks: 0, currentCtaClicks: 0 };
-    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor" }));
+    const html = renderToStaticMarkup(await DashboardKpis({ vendorId: "synthetic-vendor", showCommission: true }));
     expect(html).not.toContain("<span class=\"sr-only\">無資料</span>");
     expect(html).toContain("NT$0");
   });

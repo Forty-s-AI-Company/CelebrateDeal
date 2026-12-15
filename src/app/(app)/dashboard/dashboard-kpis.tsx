@@ -26,7 +26,8 @@ type DashboardPeriodNumbers = {
   views: number;
   paidOrders: number;
   revenueCents: number;
-  commissionCents: number;
+  /** 只有財務角色（owner／admin／accountant）會查；其他角色為 null，不顯示佣金磚。 */
+  commissionCents: number | null;
 };
 
 export type DashboardKpiData = {
@@ -50,7 +51,7 @@ type DashboardKpiLoadResult = {
   measurement: ReturnType<typeof createDashboardMeasurement>;
 };
 
-async function loadDashboardKpis(vendorId: string, diagnosticFailureScope: string | null): Promise<DashboardKpiLoadResult> {
+async function loadDashboardKpis(vendorId: string, diagnosticFailureScope: string | null, includeCommission: boolean): Promise<DashboardKpiLoadResult> {
   const db = getDb();
   const measurement = createDashboardMeasurement();
   const now = new Date();
@@ -59,7 +60,7 @@ async function loadDashboardKpis(vendorId: string, diagnosticFailureScope: strin
   try {
     // Five reads in two bounded groups (peak three concurrent connections).
     const [headline, viewerMessageCount, scheduledMessageCount] = await Promise.all([
-      measurement.measure("headline.aggregate", () => readDashboardHeadlineMetrics(db, vendorId, now)),
+      measurement.measure("headline.aggregate", () => readDashboardHeadlineMetrics(db, vendorId, now, { includeCommission })),
       measurement.measure("viewer-message.count", () => db.liveChatMessage.count({ where: realViewerMessageWhere({ vendorId, createdAtGte: currentStart }) })),
       measurement.measure("scheduled-message.count", () => db.interactionEvent.count({ where: scheduledMessageEventWhere({ vendorId }) })),
     ]);
@@ -91,7 +92,7 @@ async function loadDashboardKpis(vendorId: string, diagnosticFailureScope: strin
       revenueCents: headline.previous.revenueCents,
       commissionCents: headline.previous.commissionCents,
     };
-    const anyActivity = [...Object.values(current), ...Object.values(previous)].some((value) => value !== 0)
+    const anyActivity = [...Object.values(current), ...Object.values(previous)].some((value) => value !== 0 && value !== null)
       || viewerMessageCount !== 0 || emailCounts.sent !== 0 || emailCounts.failed !== 0;
 
     return {
@@ -114,7 +115,7 @@ async function loadDashboardKpis(vendorId: string, diagnosticFailureScope: strin
 
 /**
  * 頁首的數字磚與頁尾的「其他指標」讀同一份資料；React `cache()` 讓同一個請求只查一次。
- * 參數都是字串／null，cache 才能比對。
+ * 參數都是字串／null／布林，cache 才能比對。
  */
 const loadDashboardKpisOnce = cache(loadDashboardKpis);
 
@@ -122,14 +123,18 @@ const PERIOD_LABEL = `較前 ${DASHBOARD_PERIOD_DAYS} 天`;
 const formatCount = (value: number) => value.toLocaleString("zh-TW");
 const formatTwd = (cents: number) => formatCurrency(cents, "TWD");
 
-/** 與前一期比較：前一期有數字時用百分比，前一期是 0 時改寫增加的數量（百分比沒有意義）。 */
+/**
+ * 與前一期比較：前一期有數字時用百分比，前一期是 0 時改寫增加的數量（百分比沒有意義）。
+ * 分母取絕對值：佣金淨額可能因拒付暫時為負，用負數當分母會把增減方向算反（審查 N-3）。
+ */
 export function periodChange(current: number, previous: number, format: (value: number) => string = formatCount): StatTileChange {
   if (previous === 0) {
-    return current === 0
-      ? { value: "±0", direction: "flat", label: PERIOD_LABEL }
-      : { value: `+${format(current)}`, direction: "up", label: PERIOD_LABEL };
+    if (current === 0) return { value: "±0", direction: "flat", label: PERIOD_LABEL };
+    return current > 0
+      ? { value: `+${format(current)}`, direction: "up", label: PERIOD_LABEL }
+      : { value: `-${format(-current)}`, direction: "down", label: PERIOD_LABEL };
   }
-  const percent = Math.round(((current - previous) / previous) * 100);
+  const percent = Math.round(((current - previous) / Math.abs(previous)) * 100);
   if (percent === 0) return { value: "±0%", direction: "flat", label: PERIOD_LABEL };
   return { value: `${percent > 0 ? "+" : ""}${percent}%`, direction: percent > 0 ? "up" : "down", label: PERIOD_LABEL };
 }
@@ -142,34 +147,46 @@ function DashboardMetricError() {
   );
 }
 
+type HeadlineTile = {
+  metric: MetricKey;
+  label: string;
+  icon: typeof Users;
+  tone: "blue" | "teal" | "amber" | "rose" | "slate";
+  current: number;
+  previous: number;
+  format: (value: number) => string;
+  sentiment?: StatTileChange["sentiment"];
+};
+
 function DashboardHeadlineTiles({ data }: { data: DashboardKpiData }) {
   const empty = data.brandNew;
-  const tiles: ReadonlyArray<{
-    metric: MetricKey;
-    label: string;
-    icon: typeof Users;
-    tone: "blue" | "teal" | "amber" | "rose" | "slate";
-    current: number;
-    previous: number;
-    format: (value: number) => string;
-    sentiment?: StatTileChange["sentiment"];
-  }> = [
+  const tiles: HeadlineTile[] = [
     { metric: "registrations", label: "報名", icon: Users, tone: "blue", current: data.current.registrations, previous: data.previous.registrations, format: formatCount },
     { metric: "views", label: "觀看", icon: Eye, tone: "teal", current: data.current.views, previous: data.previous.views, format: formatCount },
     { metric: "paidOrders", label: "下單", icon: ShoppingCart, tone: "amber", current: data.current.paidOrders, previous: data.previous.paidOrders, format: formatCount },
     { metric: "paidAmount", label: "營收", icon: Wallet, tone: "rose", current: data.current.revenueCents, previous: data.previous.revenueCents, format: formatTwd },
-    // 佣金是商家付給推廣夥伴的費用，增減不標示好壞。
-    { metric: "commission", label: "佣金", icon: HandCoins, tone: "slate", current: data.current.commissionCents, previous: data.previous.commissionCents, format: formatTwd, sentiment: "neutral" },
   ];
+  // 佣金只給財務角色看（與 /affiliates/commissions 的 requireVendorFinance 同一份角色清單），其他角色只有四格。
+  // 佣金是商家付給推廣夥伴的費用，增減不標示好壞。
+  const currentCommission = data.current.commissionCents;
+  const previousCommission = data.previous.commissionCents;
+  const showCommission = currentCommission !== null && previousCommission !== null;
+  if (showCommission) {
+    tiles.push({ metric: "commission", label: "佣金", icon: HandCoins, tone: "slate", current: currentCommission, previous: previousCommission, format: formatTwd, sentiment: "neutral" });
+  }
   return (
     <section aria-labelledby="dashboard-headline-title">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 id="dashboard-headline-title" className="text-base font-semibold text-slate-950">近 {DASHBOARD_PERIOD_DAYS} 天</h2>
         <p className="text-xs text-slate-600">
-          {empty ? "建立第一場直播後開始統計。" : `箭頭為${PERIOD_LABEL}的變化；營收與佣金為新台幣。`}
+          {empty ? "建立第一場直播後開始統計。" : `箭頭為${PERIOD_LABEL}的變化；${showCommission ? "營收與佣金" : "營收"}為新台幣。`}
         </p>
       </div>
-      <StatTileGrid label={`近 ${DASHBOARD_PERIOD_DAYS} 天重點數字`} className="max-sm:gap-2">
+      <StatTileGrid
+        label={`近 ${DASHBOARD_PERIOD_DAYS} 天重點數字`}
+        // 五格：手機兩欄、最後一格跨兩欄；四格：手機與平板 2×2，大螢幕一排四格。
+        className={showCommission ? "max-sm:gap-2" : "max-sm:gap-2 md:grid-cols-2 xl:grid-cols-4"}
+      >
         {tiles.map((tile) => (
           <StatTile
             key={tile.metric}
@@ -181,7 +198,7 @@ function DashboardHeadlineTiles({ data }: { data: DashboardKpiData }) {
             change={empty ? undefined : { ...periodChange(tile.current, tile.previous, tile.format), ...(tile.sentiment ? { sentiment: tile.sentiment } : {}) }}
             footer={<MetricHelp metric={tile.metric} className="-ml-1.5" />}
             // 手機較緊湊，讓首屏放得下第一排數字。
-            className="last:col-span-2 max-sm:gap-2 max-sm:p-3 md:last:col-span-1"
+            className={showCommission ? "last:col-span-2 max-sm:gap-2 max-sm:p-3 md:last:col-span-1" : "max-sm:gap-2 max-sm:p-3"}
           />
         ))}
       </StatTileGrid>
@@ -189,9 +206,19 @@ function DashboardHeadlineTiles({ data }: { data: DashboardKpiData }) {
   );
 }
 
-/** 頁首的五格數字磚（報名、觀看、下單、營收、佣金），帶讀取量測屬性。 */
-export default async function DashboardKpis({ vendorId, diagnosticFailureScope = null }: { vendorId: string; diagnosticFailureScope?: string | null }) {
-  const result = await loadDashboardKpisOnce(vendorId, diagnosticFailureScope);
+type DashboardKpisProps = {
+  vendorId: string;
+  diagnosticFailureScope?: string | null;
+  /** 目前成員是財務角色（isVendorFinanceRole）時才為 true；預設不查也不顯示佣金。 */
+  showCommission?: boolean;
+};
+
+/**
+ * 頁首的數字磚（報名、觀看、下單、營收；財務角色另有佣金），帶讀取量測屬性。
+ * 數字磚與「其他指標」要傳同一組參數，React cache 才會共用同一次讀取。
+ */
+export default async function DashboardKpis({ vendorId, diagnosticFailureScope = null, showCommission = false }: DashboardKpisProps) {
+  const result = await loadDashboardKpisOnce(vendorId, diagnosticFailureScope, showCommission);
   const measurement = result.measurement.snapshot();
   emitDashboardMeasurement("kpis", measurement);
   return (
@@ -259,8 +286,8 @@ function SecondaryMetricsContent({ data }: { data: DashboardKpiData }) {
  * 頁尾的「其他指標」：Email、留言、點擊與漏斗等次要數字，和數字磚共用同一次讀取。
  * 讀取失敗時頁首已顯示錯誤，這裡不重複；新商家沒有任何資料時也不顯示一排 0。
  */
-export async function DashboardSecondaryMetrics({ vendorId, diagnosticFailureScope = null }: { vendorId: string; diagnosticFailureScope?: string | null }) {
-  const result = await loadDashboardKpisOnce(vendorId, diagnosticFailureScope);
+export async function DashboardSecondaryMetrics({ vendorId, diagnosticFailureScope = null, showCommission = false }: DashboardKpisProps) {
+  const result = await loadDashboardKpisOnce(vendorId, diagnosticFailureScope, showCommission);
   if (!result.data || result.data.brandNew) return null;
   return <div className="mt-6"><SecondaryMetricsContent data={result.data} /></div>;
 }

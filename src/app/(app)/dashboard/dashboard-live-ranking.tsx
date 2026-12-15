@@ -18,15 +18,16 @@ const OPTIONS: ReadonlyArray<{ value: LiveRankingMetric; label: string }> = [
   { value: "conversion", label: "報名轉換率" },
 ];
 
+// 下單與營收與單場分析頁同一口徑：已付款與部分退款都算成交，營收扣掉已退的金額；全額退款不算。
 const DESCRIPTIONS: Record<LiveRankingMetric, string> = {
-  orders: "依完成付款且未退款的訂單數排序。",
-  revenue: "依上述訂單的金額（新台幣）排序。",
-  conversion: "報名轉換率＝下單數 ÷ 報名數，只列有報名的場次。",
+  orders: "依已成交訂單數排序（已付款與部分退款都算，全額退款不算，與單場分析頁相同）。",
+  revenue: "依上述訂單的金額排序（新台幣，部分退款已扣掉退款金額）。",
+  conversion: "報名轉換率＝下單數 ÷ 報名數，只列有報名的場次。下單的人不一定有報名，所以這是約略比例；超過 100% 的場次不顯示數字，排在最後。",
 };
 
 const EMPTY: Record<LiveRankingMetric, { title: string; description: string }> = {
-  orders: { title: "還沒有下單的場次", description: "直播頁面帶來完成付款的訂單後，這裡會依下單數排出前 5 名。" },
-  revenue: { title: "還沒有營收的場次", description: "直播頁面帶來完成付款的訂單後，這裡會依營收排出前 5 名。" },
+  orders: { title: "還沒有下單的場次", description: "直播頁面帶來成交的訂單後，這裡會依下單數排出前 5 名。" },
+  revenue: { title: "還沒有營收的場次", description: "直播頁面帶來成交的訂單後，這裡會依營收排出前 5 名。" },
   conversion: { title: "還沒有可計算的場次", description: "場次同時有報名與下單後，這裡會依報名轉換率排出前 5 名。" },
 };
 
@@ -36,10 +37,22 @@ export function conversionPercent(live: Pick<DashboardLivePerformance, "registra
   return Math.round((live.paidOrders / live.registrations) * 1000) / 10;
 }
 
+/**
+ * 分子（直播來源訂單）與分母（報名）不是同一群人：下單的人不一定報名、同一人可買多筆，所以比例
+ * 可能超過 100%。沿用舊版 KPI 的保護（審查 m-5）：超過時不顯示數字，也不讓它排第一。
+ */
+const CONVERSION_CEILING = 100;
+export const CONVERSION_OVER_CEILING_LABEL = "超過 100%（口徑不同）";
+
 function metricValue(live: DashboardLivePerformance, metric: LiveRankingMetric): number | null {
   if (metric === "orders") return live.paidOrders;
   if (metric === "revenue") return live.revenueCents;
   return conversionPercent(live);
+}
+
+/** 超過 100% 的轉換率排在所有可比較的場次之後，彼此之間只依新舊排（比大小沒有意義）。 */
+function rankBucket(metric: LiveRankingMetric, value: number) {
+  return metric === "conversion" && value > CONVERSION_CEILING ? 1 : 0;
 }
 
 /** 依指標取前 5 名；0 或無法計算的場次不列入，同分時較新的場次在前（輸入已是新到舊）。 */
@@ -47,13 +60,18 @@ export function rankLives(lives: ReadonlyArray<DashboardLivePerformance>, metric
   return lives
     .map((live, order) => ({ live, order, value: metricValue(live, metric) }))
     .filter((entry): entry is { live: DashboardLivePerformance; order: number; value: number } => entry.value !== null && entry.value > 0)
-    .sort((left, right) => right.value - left.value || left.order - right.order)
+    .sort((left, right) => {
+      const bucket = rankBucket(metric, left.value) - rankBucket(metric, right.value);
+      if (bucket !== 0) return bucket;
+      if (rankBucket(metric, left.value) === 1) return left.order - right.order;
+      return right.value - left.value || left.order - right.order;
+    })
     .slice(0, size);
 }
 
-function formatMetric(metric: LiveRankingMetric, value: number) {
+export function formatRankingMetric(metric: LiveRankingMetric, value: number) {
   if (metric === "revenue") return formatCurrency(value, "TWD");
-  if (metric === "conversion") return `${value}%`;
+  if (metric === "conversion") return value > CONVERSION_CEILING ? CONVERSION_OVER_CEILING_LABEL : `${value}%`;
   return `${value.toLocaleString("zh-TW")} 筆`;
 }
 
@@ -66,7 +84,7 @@ export function DashboardLiveRanking({ lives, isManager }: { lives: ReadonlyArra
   return (
     <SectionCard
       title="成效排行 TOP 5"
-      description={`${lives.length > 0 ? `最近 ${lives.length} 場已開播的直播。` : ""}${DESCRIPTIONS[metric]}`}
+      description={`${lives.length > 0 ? `最近 ${lives.length} 場排定時間已到的直播（與「各場報名、觀看與下單」圖表相同）。` : ""}${DESCRIPTIONS[metric]}`}
       action={<PillToggle label="排行指標" options={OPTIONS} value={metric} onValueChange={setMetric} size="sm" />}
       className="lg:col-span-2"
     >
@@ -91,7 +109,7 @@ export function DashboardLiveRanking({ lives, isManager }: { lives: ReadonlyArra
                     {formatDateTime(live.scheduledAt)}・報名 {live.registrations.toLocaleString("zh-TW")}・下單 {live.paidOrders.toLocaleString("zh-TW")}
                   </span>
                 </span>
-                <span className="shrink-0 text-right text-base font-semibold text-slate-950 tabular-nums">{formatMetric(metric, value)}</span>
+                <span className={cn("shrink-0 text-right font-semibold tabular-nums", metric === "conversion" && value > CONVERSION_CEILING ? "text-sm text-slate-600" : "text-base text-slate-950")}>{formatRankingMetric(metric, value)}</span>
               </li>
             );
           })}

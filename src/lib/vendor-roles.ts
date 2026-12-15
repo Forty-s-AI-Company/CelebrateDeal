@@ -29,6 +29,17 @@ export function isVendorPartnerRole(role: string | null | undefined) {
 }
 
 /**
+ * Roles that may see the vendor's money figures beyond revenue (commissions,
+ * billing, settlements). requireVendorFinance and the dashboard commission tile
+ * both read this list, so the two can never disagree.
+ */
+export const VENDOR_FINANCE_ROLES = ["owner", "admin", "accountant"] as const;
+
+export function isVendorFinanceRole(role: string | null | undefined) {
+  return typeof role === "string" && (VENDOR_FINANCE_ROLES as readonly string[]).includes(role);
+}
+
+/**
  * Where an account manages its own sign-in security (MFA setup, recovery
  * codes, password-reset smoke test). Platform administrators and partner-only
  * accounts have no merchant `/settings/security` (partners never open the back

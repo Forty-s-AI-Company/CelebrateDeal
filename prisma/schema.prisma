@@ -2545,6 +2545,10 @@ model PaymentTransaction {
   // ON ("createdAt") WHERE providerName = 'payuni' AND status IN ('pending',
   // 'expired') (the pending-payment reconciler's scan) lives in the migration
   // only (Prisma 6 cannot express it; prisma-unmanaged-indexes.db.test.ts).
+  // Dashboard review m-1: partial expression index
+  // "PaymentTransaction_vendorId_sourceLiveId_paid_idx" ON ("vendorId",
+  // ("metadata"->>'sourceLiveId')) WHERE status = 'paid' (the dashboard's
+  // per-live paid orders) also lives in its migration only.
 }
 
 /// A-2 05: provider query state for a PayUni checkout whose callback never

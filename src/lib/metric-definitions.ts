@@ -114,12 +114,12 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   paidOrders: {
     name: "完成付款且未退款的訂單",
     definition: "這段期間建立、金流已確認付款，而且沒有退款的訂單筆數。",
-    caveat: "有退款（含部分退款）的訂單與不扣款的測試訂單不計入；數字取自系統記錄的訂單狀態。",
+    caveat: "有退款（含部分退款）的訂單與不扣款的測試訂單不計入；數字取自系統記錄的訂單狀態。首頁下方的各場圖表、成效排行與單場分析頁把部分退款訂單算成已成交，所以那裡的下單數可能比這裡多。",
   },
   paidAmount: {
     name: "完成付款且未退款的金額",
     definition: "上述訂單的實收金額加總，幣別為新台幣。",
-    caveat: "有退款的訂單整筆不計入；其他幣別的訂單不計入。",
+    caveat: "有退款的訂單（含部分退款）整筆不計入；其他幣別的訂單不計入。成效排行的營收則包含部分退款訂單、扣掉已退的金額。",
   },
   refunds: {
     name: "退款",
@@ -128,8 +128,8 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   },
   commission: {
     name: "佣金",
-    definition: "依推廣夥伴帶來的實付金額計算；發生退款時會沖回對應的佣金。首頁顯示期間內產生、未作廢的佣金，扣掉已沖回的部分。",
-    caveat: "封測期間只累計、不實際出款。",
+    definition: "依推廣夥伴帶來的實付金額計算；發生退款時會沖回對應的佣金。首頁顯示期間內產生的佣金，扣掉退款與拒付已沖回的部分（沖回後的淨額）。",
+    caveat: "部分退款的訂單仍會留下沖回後的剩餘佣金，但上方「營收」不含部分退款訂單，所以佣金和營收不是同一批訂單；佣金依付款時間分期，營收依訂單建立時間分期。只有 Owner、Admin、Accountant 看得到。封測期間只累計、不實際出款。",
   },
   liveCheckouts: {
     name: "直播來源訂單",

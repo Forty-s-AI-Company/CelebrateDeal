@@ -5,6 +5,7 @@ import { requireVendorContext } from "@/lib/auth";
 import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
 import { isCardBindingRequired } from "@/lib/feature-gates";
 import { trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
+import { isVendorFinanceRole } from "@/lib/vendor-roles";
 import DashboardDetailsClient from "./dashboard-details-client";
 import { parseDashboardDetailsDiagnosticDelay } from "./dashboard-details-diagnostic";
 import DashboardKpis, { DashboardSecondaryMetrics } from "./dashboard-kpis";
@@ -37,6 +38,8 @@ export default async function DashboardPage({ searchParams }: {
     Array.isArray(query?.e2eDashboardFailScope) ? query.e2eDashboardFailScope[0] : query?.e2eDashboardFailScope,
   );
   const isManager = memberRole === "owner" || memberRole === "admin" || memberRole === "manager";
+  // 佣金磚與 /affiliates/commissions（requireVendorFinance）用同一份財務角色清單；其他角色不查也不顯示（審查 m-4）。
+  const showCommission = auth.member?.status === "active" && isVendorFinanceRole(memberRole);
   // Same inputs as the app layout's sidebar panel, so both share one cached load per request.
   const onboarding = {
     vendorId: vendor.id,
@@ -69,8 +72,8 @@ export default async function DashboardPage({ searchParams }: {
         </Suspense>
 
         <section data-dashboard-region="kpis" aria-label="營運總覽關鍵指標區域">
-          <Suspense fallback={<DashboardKpisLoading />}>
-            <DashboardKpis vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} />
+          <Suspense fallback={<DashboardKpisLoading tiles={showCommission ? 5 : 4} />}>
+            <DashboardKpis vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} showCommission={showCommission} />
           </Suspense>
         </section>
       </div>
@@ -82,7 +85,7 @@ export default async function DashboardPage({ searchParams }: {
 
       {/* Secondary figures reuse the KPI read (React cache), so this adds no database reads. */}
       <Suspense fallback={null}>
-        <DashboardSecondaryMetrics vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} />
+        <DashboardSecondaryMetrics vendorId={vendor.id} diagnosticFailureScope={diagnosticFailureScope} showCommission={showCommission} />
       </Suspense>
 
       {/* Once everything is done the card moves out of the way, below the details. */}
