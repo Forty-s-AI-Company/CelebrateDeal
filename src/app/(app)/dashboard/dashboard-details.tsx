@@ -2,13 +2,14 @@ import { isDashboardManagerRole } from "@/lib/dashboard-checklist";
 import { getDb } from "@/lib/db";
 import {
   createDashboardMeasurement,
-  readDashboardLiveSubmissionCounts,
   type DashboardMeasurementSnapshot,
 } from "@/lib/dashboard-read-model";
-
-function getDateDaysAgo(days: number) {
-  return new Date(Date.now() - 1000 * 60 * 60 * 24 * days);
-}
+import {
+  readDashboardLivePerformance,
+  readDashboardRegistrationSources,
+  type DashboardLivePerformance,
+  type DashboardRegistrationSources,
+} from "@/lib/dashboard-overview-read-model";
 
 async function applyDashboardDetailsDiagnosticDelay(delayMs: number) {
   // This hook is only for a local performance probe. Production ignores the
@@ -26,8 +27,10 @@ export type DashboardDetailsProps = {
 
 export type DashboardDetailsData = {
   now: Date;
-  recentLives: Array<{ id: string; title: string; status: string; scheduledAt: Date }>;
-  recentLiveSubmissionCounts: Record<string, { verified: number; pending: number }>;
+  /** 最近已開播的直播（新到舊），圖表取前幾場，成效排行從全部挑。 */
+  livePerformance: DashboardLivePerformance[];
+  /** 近 30 天報名依來源分類。 */
+  registrationSources: DashboardRegistrationSources;
   upcomingLives: Array<{ id: string; title: string; scheduledAt: Date }>;
   affiliates: Array<{ code: string; name: string; _count: { clicks: number } }>;
   usageLimit: { creditsUsed: number; creditsLimit: number; billingPlan: { name: string } | null } | null;
@@ -46,19 +49,14 @@ export async function loadDashboardDetails({
 }: DashboardDetailsProps): Promise<DashboardDetailsLoadResult> {
   const db = getDb();
   const measurement = createDashboardMeasurement();
-  const now = getDateDaysAgo(0);
+  const now = new Date();
 
   try {
     await applyDashboardDetailsDiagnosticDelay(diagnosticDelayMs ?? 0);
-    // Bound concurrent database reads to avoid serial round trips delaying the
-    // final HTML chunk while keeping connection pressure predictable.
-    const [recentLives, upcomingLives] = await Promise.all([
-      measurement.measure("recent-live.select", () => db.live.findMany({
-        where: { vendorId },
-        orderBy: { scheduledAt: "desc" },
-        take: 5,
-        select: { id: true, title: true, status: true, scheduledAt: true },
-      })),
+    // Five reads in two bounded groups keep connection pressure predictable
+    // without serial round trips. Every read is scoped to this vendor.
+    const [livePerformance, upcomingLives] = await Promise.all([
+      measurement.measure("live-performance.aggregate", () => readDashboardLivePerformance(db, vendorId, now)),
       measurement.measure("upcoming-live.select", () => db.live.findMany({
         where: { vendorId, scheduledAt: { gte: now } },
         orderBy: { scheduledAt: "asc" },
@@ -67,11 +65,8 @@ export async function loadDashboardDetails({
       })),
     ]);
     const isManager = isDashboardManagerRole(memberRole);
-    const [recentLiveSubmissionCounts, affiliates, usageLimit] = await Promise.all([
-      measurement.measure(
-        "recent-live-submission.grouped-count",
-        () => readDashboardLiveSubmissionCounts(db, vendorId, recentLives.map((live) => live.id)),
-      ),
+    const [registrationSources, affiliates, usageLimit] = await Promise.all([
+      measurement.measure("registration-source.aggregate", () => readDashboardRegistrationSources(db, vendorId, now)),
       measurement.measure("affiliate.count-select", () => db.affiliate.findMany({
         where: { vendorId },
         select: { code: true, name: true, _count: { select: { clicks: true } } },
@@ -86,8 +81,8 @@ export async function loadDashboardDetails({
       measurement: measurement.snapshot(),
       data: {
         now,
-        recentLives,
-        recentLiveSubmissionCounts,
+        livePerformance,
+        registrationSources,
         upcomingLives,
         affiliates,
         usageLimit,

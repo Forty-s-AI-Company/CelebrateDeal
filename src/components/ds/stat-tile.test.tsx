@@ -49,6 +49,12 @@ describe("StatTile", () => {
     expect(html).toMatch(/^<a [^>]*href="\/orders"/);
     expect(html).toContain("hover:border-blue-300");
   });
+
+  it("renders a footer after the value, and hides it while loading", () => {
+    const html = renderToStaticMarkup(<StatTile label="營收" value="NT$1" footer={<button type="button">怎麼算</button>} />);
+    expect(html.indexOf("NT$1")).toBeLessThan(html.indexOf("怎麼算"));
+    expect(renderToStaticMarkup(<StatTile label="營收" value="NT$1" loading footer={<button type="button">怎麼算</button>} />)).not.toContain("怎麼算");
+  });
 });
 
 describe("StatTileGrid", () => {

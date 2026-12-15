@@ -15,7 +15,10 @@ vi.mock("@/lib/db", () => ({
     return {};
   },
 }));
-vi.mock("./dashboard-kpis", () => ({ default: () => null }));
+vi.mock("./dashboard-kpis", () => ({
+  default: () => null,
+  DashboardSecondaryMetrics: (props: { vendorId: string }) => <section data-test="secondary" data-vendor={props.vendorId} />,
+}));
 vi.mock("./dashboard-details-client", () => ({ default: () => <div data-test="details" /> }));
 // The async server components are covered in dashboard-onboarding.test.tsx; here only the page's wiring.
 vi.mock("./dashboard-onboarding", () => ({
@@ -66,6 +69,16 @@ describe("/dashboard route shell", () => {
     expect(incomplete).toBeLessThan(kpis);
     expect(kpis).toBeLessThan(details);
     expect(details).toBeLessThan(complete);
+  });
+
+  it("puts the smaller 其他指標 after the details, scoped to the same vendor", async () => {
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    const details = html.indexOf('data-dashboard-region="details"');
+    const secondary = html.indexOf('data-test="secondary" data-vendor="vendor-dashboard"');
+    expect(secondary).toBeGreaterThan(details);
+    expect(secondary).toBeLessThan(html.indexOf('data-test="card-complete"'));
+    // Only the KPI and details scopes carry data-dashboard-scope (browser probes count exactly two).
+    expect(html).not.toContain("data-dashboard-scope=\"secondary");
   });
 
   it("redirects support before creating any dashboard read model", async () => {

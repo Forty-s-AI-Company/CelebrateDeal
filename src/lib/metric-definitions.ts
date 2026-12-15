@@ -109,12 +109,12 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   ordersCreated: {
     name: "訂單建立",
     definition: "這段期間建立的訂單筆數，不論後來有沒有付款。",
-    caveat: "含待付款、付款失敗與取消的訂單，所以會比實際成交多。",
+    caveat: "含待付款、付款失敗與取消的訂單，所以會比實際成交多；不含不扣款的測試訂單。",
   },
   paidOrders: {
     name: "完成付款且未退款的訂單",
     definition: "這段期間建立、金流已確認付款，而且沒有退款的訂單筆數。",
-    caveat: "有退款（含部分退款）的訂單不計入；數字取自系統記錄的訂單狀態。",
+    caveat: "有退款（含部分退款）的訂單與不扣款的測試訂單不計入；數字取自系統記錄的訂單狀態。",
   },
   paidAmount: {
     name: "完成付款且未退款的金額",
@@ -128,7 +128,7 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   },
   commission: {
     name: "佣金",
-    definition: "依推廣夥伴帶來的實付金額計算；發生退款時會沖回對應的佣金。",
+    definition: "依推廣夥伴帶來的實付金額計算；發生退款時會沖回對應的佣金。首頁顯示期間內產生、未作廢的佣金，扣掉已沖回的部分。",
     caveat: "封測期間只累計、不實際出款。",
   },
   liveCheckouts: {
