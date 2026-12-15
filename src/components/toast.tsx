@@ -41,9 +41,10 @@ export function useToast() {
   return { toast, showToast, dismissToast };
 }
 
-const toneStyles: Record<ToastTone, { className: string; icon: typeof CircleCheck }> = {
-  success: { className: "border-emerald-200 bg-emerald-50 text-emerald-900", icon: CircleCheck },
-  info: { className: "border-slate-300 bg-white text-slate-800", icon: Info },
+// 2026-12 設計系統：一律白卡；狀態只用左側圖示的顏色區分。
+const toneStyles: Record<ToastTone, { iconClassName: string; icon: typeof CircleCheck }> = {
+  success: { iconClassName: "bg-emerald-50 text-emerald-700", icon: CircleCheck },
+  info: { iconClassName: "bg-primary-soft text-primary-dark", icon: Info },
 };
 
 /**
@@ -115,14 +116,14 @@ export function Toast({
         onBlur={onBlur}
         onKeyDown={onKeyDown}
         className={toast && tone
-          ? clsx("ui-toast-card pointer-events-auto flex w-full items-start gap-2 rounded-lg border py-2 pl-4 pr-2 text-sm shadow-lg", tone.className)
+          ? "ui-toast-card pointer-events-auto flex w-full items-start gap-2 rounded-2xl border border-border bg-white py-2 pl-3 pr-2 text-sm text-slate-900 shadow-lg"
           : "w-full"}
       >
-        <p role="status" aria-live="polite" aria-atomic="true" className={toast ? "flex min-w-0 flex-1 items-start gap-2 py-1.5 font-medium" : "sr-only"}>
-          {toast && Icon ? (
+        <p role="status" aria-live="polite" aria-atomic="true" className={toast ? "flex min-w-0 flex-1 items-start gap-2.5 py-1.5 font-medium" : "sr-only"}>
+          {toast && tone && Icon ? (
             <>
-              <Icon size={18} aria-hidden="true" className="mt-0.5 shrink-0" />
-              <span key={toast.id} className="min-w-0 break-words">{toast.text}</span>
+              <Icon size={28} aria-hidden="true" className={clsx("shrink-0 rounded-full p-1.5", tone.iconClassName)} />
+              <span key={toast.id} className="min-w-0 break-words pt-1">{toast.text}</span>
             </>
           ) : null}
         </p>
