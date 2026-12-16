@@ -13,6 +13,22 @@
   --primary-dark: #1d4ed8;
   --cta: #c2410c;
   --cta-dark: #9a3412;
+
+  /* 2026-12 設計系統（src/components/ds/）。--muted 仍是「次要文字色」，
+     shadcn 的淺色背景改用 --surface-muted，不要拿 --muted 當底色。
+     --surface-muted 上的次要文字用 text-slate-600（--muted 在淺灰底不到 4.5:1）。 */
+  --surface-muted: #f1f5f9;
+  --primary-soft: #eff6ff;
+  --cta-soft: #fff7ed;
+  /* LIVE 標籤底色（白字 ≥ 4.5:1）與直播間頂列的深色中性底。 */
+  --live: #dc2626;
+  --stage: #111827;
+  /* 圖表五色序列：每色對白底 ≥ 3:1（WCAG 1.4.11），依序使用。 */
+  --chart-1: #2563eb;
+  --chart-2: #0d9488;
+  --chart-3: #d97706;
+  --chart-4: #e11d48;
+  --chart-5: #64748b;
 }
 
 @theme inline {
@@ -26,6 +42,16 @@
   --color-primary-dark: var(--primary-dark);
   --color-cta: var(--cta);
   --color-cta-dark: var(--cta-dark);
+  --color-surface-muted: var(--surface-muted);
+  --color-primary-soft: var(--primary-soft);
+  --color-cta-soft: var(--cta-soft);
+  --color-live: var(--live);
+  --color-stage: var(--stage);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
   --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }
@@ -65,9 +91,9 @@ textarea {
   }
 }
 
-/* Keep the global announcement launcher out of the persistent player controls. */
+/* Keep the global announcement launcher clear of the checkout mini player (h-48 + bottom-4). */
 body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-launcher"] {
-  bottom: 13rem;
+  bottom: 14rem;
 }
 
 /* F-122: keep the launcher above the fixed mobile bottom navigation. */
@@ -77,9 +103,89 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
   }
 }
 
-@media (max-width: 639px) {
+/*
+ * Back office on desktop (app-shell.tsx): the launcher takes a reserved slot at
+ * the bottom of the fixed sidebar instead of floating over the page cards
+ * (chart legends, table rows) at the bottom-right while the page scrolls.
+ */
+@media (min-width: 1024px) {
+  body:has([data-testid="announcement-center-launcher"]) aside:has(nav[aria-label="主要導覽"]) {
+    padding-bottom: 4.25rem;
+  }
+
+  body:has(nav[aria-label="主要導覽"]) [data-testid="announcement-center-launcher"] {
+    left: 0.75rem;
+    right: auto;
+    bottom: 0.75rem;
+    width: calc(18rem - 1.5rem);
+  }
+}
+
+/*
+ * Live viewer room (live-playback.tsx). Floating buttons get their own lanes so
+ * nothing covers the product card, the chat or the purchase notices:
+ * - phone/tablet (<1024px): announcements and 提問 stack top-right in the
+ *   stage lane under the header (live-stage-lane keeps the control bar below
+ *   it); the purchase notices stay top-left. The buttons scroll with the page
+ *   (absolute, not fixed), so the product card, chat and tab bar further down
+ *   never slide under them.
+ * - desktop: both buttons sit inside the video, 2rem clear of the 380px side
+ *   panel and above the control bar under the video.
+ */
+@media (max-width: 1023px) {
   body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
-    bottom: 24rem;
+    position: absolute;
+    top: calc(4.75rem + env(safe-area-inset-top));
+    right: 1rem;
+    bottom: auto;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
+    position: absolute;
+    top: calc(8rem + env(safe-area-inset-top));
+    right: 1rem;
+    bottom: auto;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
+    position: absolute;
+    top: calc(11.5rem + env(safe-area-inset-top));
+    bottom: auto;
+  }
+}
+
+@media (min-width: 1024px) {
+  body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
+    right: calc(380px + 2rem);
+    bottom: 5.25rem;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
+    right: calc(380px + 2rem);
+    bottom: 8.5rem;
+  }
+
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
+    right: calc(380px + 2rem);
+    bottom: 12rem;
+  }
+}
+
+/* Purchase notices (live-purchase-broadcast-panel.tsx): rise in, hold, fade out. */
+@keyframes live-purchase-toast {
+  0% { opacity: 0; transform: translateY(-6px); }
+  4% { opacity: 1; transform: translateY(0); }
+  90% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(0); }
+}
+
+.live-purchase-toast {
+  animation: live-purchase-toast 7s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-purchase-toast {
+    animation: none;
   }
 }
 

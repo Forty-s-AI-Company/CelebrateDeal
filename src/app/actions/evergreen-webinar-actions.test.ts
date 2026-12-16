@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   supersedeInFlight: vi.fn(),
   scheduleRematerialization: vi.fn(),
   captureOperationalError: vi.fn(),
+  clearLiveProductPush: vi.fn(),
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
@@ -34,6 +35,7 @@ vi.mock("@/lib/live-notification-delivery", () => ({
 }));
 vi.mock("@/lib/evergreen-rematerialization", () => ({ scheduleEvergreenRematerialization: mocks.scheduleRematerialization }));
 vi.mock("@/lib/monitoring", () => ({ captureOperationalError: mocks.captureOperationalError }));
+vi.mock("@/lib/live-product-push", () => ({ clearLiveProductPushInTransaction: mocks.clearLiveProductPush }));
 vi.mock("@/lib/zoned-date-time", () => ({ parseZonedDateTimeLocal: mocks.parseZonedDateTimeLocal }));
 
 import { updateEvergreenWebinarSettingsAction } from "./evergreen-webinar-actions";
@@ -189,6 +191,15 @@ describe("updateEvergreenWebinarSettingsAction", () => {
       { vendorId: "vendor-current", liveId: "live-current" },
     );
     expect(mocks.liveUpdateMany.mock.invocationCallOrder[0]).toBeLessThan(mocks.queueReconciliation.mock.invocationCallOrder[0]!);
+    // Enabling drops a stored host push in the same transaction, with the actor resolved before it.
+    if (enable) {
+      expect(mocks.clearLiveProductPush).toHaveBeenCalledWith(expect.objectContaining({ marker: "tx" }), {
+        vendorId: "vendor-current", liveId: "live-current",
+        actor: { actorId: "user-current", actorLabel: "owner" }, reason: "live_push_unavailable_evergreen",
+      });
+    } else {
+      expect(mocks.clearLiveProductPush).not.toHaveBeenCalled();
+    }
   });
 
   it("does not queue reconciliation when the guarded write matched nothing", async () => {

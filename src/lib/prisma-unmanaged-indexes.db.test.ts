@@ -57,6 +57,10 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
     // the predicate must match the scan's literals.
     PaymentTransaction_payuni_reconcilable_createdAt_idx:
       `CREATE INDEX "PaymentTransaction_payuni_reconcilable_createdAt_idx" ON ${schema}."PaymentTransaction" USING btree ("createdAt") WHERE (("providerName" = 'payuni'::text) AND (status = ANY (ARRAY['pending'::text, 'expired'::text])))`,
+    // Dashboard redesign review m-1: the dashboard's per-live paid orders
+    // (readDashboardLivePerformance); expression and predicate must match the query.
+    PaymentTransaction_vendorId_sourceLiveId_paid_idx:
+      `CREATE INDEX "PaymentTransaction_vendorId_sourceLiveId_paid_idx" ON ${schema}."PaymentTransaction" USING btree ("vendorId", ((metadata ->> 'sourceLiveId'::text))) WHERE (status = 'paid'::text)`,
     PayoutItem_vendorId_settlementId_key:
       `CREATE UNIQUE INDEX "PayoutItem_vendorId_settlementId_key" ON ${schema}."PayoutItem" USING btree ("vendorId", "settlementId") WHERE ("settlementId" IS NOT NULL)`,
     PostPurchaseCredit_vendorId_sourceOrderId_active_key:

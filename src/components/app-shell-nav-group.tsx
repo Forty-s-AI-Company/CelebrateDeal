@@ -41,7 +41,7 @@ export function AppShellNavGroup({
         aria-disabled={containsActivePage ? true : undefined}
         title={containsActivePage ? "目前頁面在此群組內，維持展開" : undefined}
         onClick={() => { if (!containsActivePage) writeNavGroupChoice(label, !isOpen); }}
-        className={`flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 ${containsActivePage ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-100 hover:text-slate-950"}`}
+        className={`flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 ${containsActivePage ? "text-blue-700 hover:bg-slate-100" : "text-slate-700 hover:bg-slate-100 hover:text-slate-950"}`}
       >
         {label}
         <ChevronDown className={`size-3.5 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} aria-hidden="true" />

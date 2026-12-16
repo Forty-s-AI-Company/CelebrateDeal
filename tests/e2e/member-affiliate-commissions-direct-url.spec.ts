@@ -343,7 +343,8 @@ test("active member is denied affiliate commissions before finance queries or MF
       exact: true,
     });
     await expect(affiliateSummaryHeading).toBeVisible();
-    const affiliateSummary = affiliateSummaryHeading.locator("..");
+    // 改版後「聯盟來源摘要」是以標題命名的 SectionCard region；在同一區塊內驗合法的推廣碼摘要。
+    const affiliateSummary = page.getByRole("region", { name: "聯盟來源摘要", exact: true });
     await expect(affiliateSummary.getByText(affiliate.name, { exact: true })).toBeVisible();
     await expect(affiliateSummary.getByText(affiliate.code, { exact: true })).toBeVisible();
     await expect(affiliateSummary.getByText(String(clicks.length), { exact: true })).toBeVisible();

@@ -1041,6 +1041,17 @@ model Live {
   quotaPolicy                    Json?
   /// Activity-wide public card danmaku switch and generation; never stores private messages.
   danmakuState                   Json?
+  /// Host-pushed product card (one at a time). Holds a LiveProduct id of this
+  /// Live; every read re-binds it to { vendorId, liveId, isVisible } and an
+  /// active product, so a removed or hidden product reads as "nothing pushed".
+  pushedLiveProductId            String?
+  productPushedAt                DateTime?
+  /// "small" | "large" (CHECK Live_productCardSize_check).
+  productCardSize                String                   @default("small")
+  /// Off: /api/live-purchase-broadcasts answers an empty list for this Live.
+  purchaseBroadcastEnabled       Boolean                  @default(true)
+  /// Display preference only; the viewer page hides the ticker on narrow screens.
+  purchaseBroadcastShowOnMobile  Boolean                  @default(true)
   /// Evergreen playback stays bound to this Live's tenant-owned video.
   isEvergreen                    Boolean                  @default(false)
   evergreenScheduleMode          String                   @default("just_in_time")
@@ -2534,6 +2545,10 @@ model PaymentTransaction {
   // ON ("createdAt") WHERE providerName = 'payuni' AND status IN ('pending',
   // 'expired') (the pending-payment reconciler's scan) lives in the migration
   // only (Prisma 6 cannot express it; prisma-unmanaged-indexes.db.test.ts).
+  // Dashboard review m-1: partial expression index
+  // "PaymentTransaction_vendorId_sourceLiveId_paid_idx" ON ("vendorId",
+  // ("metadata"->>'sourceLiveId')) WHERE status = 'paid' (the dashboard's
+  // per-live paid orders) also lives in its migration only.
 }
 
 /// A-2 05: provider query state for a PayUni checkout whose callback never

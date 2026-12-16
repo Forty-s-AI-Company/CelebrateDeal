@@ -122,7 +122,7 @@ describe("CommerceOrderDetail oversold presentation (A7 PR ③)", () => {
       pii={null}
       oversold={{ state: "pending_refund", refund: { kind: "platform", cents: 0 } }}
     />);
-    expect(html).toMatch(/bg-red-50 text-red-700">超賣待處理<\/span>/u);
+    expect(html).toMatch(/<span class="[^"]*text-red-700[^"]*">超賣待處理<\/span>/u);
     expect(html).toContain("已收款、平台將退款，不需出貨");
     expect(html).toContain("請不要出貨或開通");
     expect(html).not.toContain("付款逾期");
@@ -139,7 +139,7 @@ describe("CommerceOrderDetail oversold presentation (A7 PR ③)", () => {
       pii={null}
       oversold={{ state: "refunded", refund: { kind: "platform", cents: 10_000 } }}
     />);
-    expect(html).toMatch(/bg-slate-100 text-slate-600">超賣已退款<\/span>/u);
+    expect(html).toMatch(/<span class="[^"]*text-slate-600[^"]*">超賣已退款<\/span>/u);
     expect(html).toMatch(/累計退款<\/p><p[^>]*>NT\$100<\/p>/u);
     expect(html).toContain("平台已退款給買家");
     expect(html).not.toContain("平台會把款項全額退給買家");

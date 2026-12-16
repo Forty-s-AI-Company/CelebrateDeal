@@ -189,7 +189,8 @@ test("active accountant is denied products/new before the product form is render
     expect(finalResponse?.status()).toBe(200);
     await expect(page).toHaveURL("/dashboard?error=insufficient_role");
     await expect(page.getByRole("heading", { name: "營運總覽" })).toBeVisible();
-    await expect(page.getByText("商品點擊", { exact: true }).first()).toBeAttached();
+    // 改版後新商家（尚無直播資料）不顯示「其他指標」（含商品點擊）；改驗被拒後仍看得到的合法近 7 天數字磚。
+    await expect(page.getByRole("group", { name: "近 7 天重點數字", exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "新增商品", exact: true })).toHaveCount(0);
     await expect(page.getByText("建立商品卡、定價與實體／數位／服務／課程交付方式。", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "商品", exact: true })).toHaveCount(0);

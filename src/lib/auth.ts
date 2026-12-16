@@ -10,7 +10,7 @@ import { getDb } from "@/lib/db";
 import { decryptMfaSecret } from "@/lib/mfa";
 import { mfaEnrollmentGatePath, mfaEnrollmentRequiredFor, mfaEnrollmentReturnPath, REQUEST_PATH_HEADER } from "@/lib/mfa-enrollment-enforcement";
 import { verifyPasswordAsync } from "@/lib/password";
-import { isVendorBackofficeRole, isVendorPartnerRole, PARTNER_PORTAL_PATH, signedInHomePath } from "@/lib/vendor-roles";
+import { isVendorBackofficeRole, isVendorFinanceRole, isVendorPartnerRole, PARTNER_PORTAL_PATH, signedInHomePath } from "@/lib/vendor-roles";
 import { isVendorSuspended, VENDOR_SUSPENDED_PATH } from "@/lib/vendor-suspension-state";
 import {
   LEGACY_AUTH_COOKIE_ISSUED_BEFORE,
@@ -25,7 +25,6 @@ import {
 export { AUTH_COOKIE, LEGACY_AUTH_COOKIE, sessionCookieOptions } from "@/lib/session-cookie";
 export const LEGACY_VENDOR_COOKIE = "celebrate_vendor_id";
 export const WP4_PREVIEW_SESSION_TTL_SECONDS = 15 * 60;
-const FINANCE_ROLES = ["owner", "admin", "accountant"] as const;
 const VENDOR_MANAGER_ROLES = ["owner", "admin"] as const;
 const VENDOR_SUPPORT_ROLES = ["owner", "admin", "support"] as const;
 const PLATFORM_ROLES = ["platform_admin"] as const;
@@ -78,7 +77,7 @@ function isPlatformAdmin(user: Pick<User, "platformRole">) {
 }
 
 function isFinanceRole(role?: string | null) {
-  return Boolean(role && FINANCE_ROLES.includes(role as (typeof FINANCE_ROLES)[number]));
+  return isVendorFinanceRole(role);
 }
 
 function safeMfaNextPath(value: string, fallback = "/billing/usage") {

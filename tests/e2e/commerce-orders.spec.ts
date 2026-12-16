@@ -1731,7 +1731,8 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await expect(video).toHaveCount(0);
     expect(await page.evaluate(() => (window as typeof window & { __quotaPauseCalls?: number }).__quotaPauseCalls)).toBe(1);
     expect(heartbeatRequests).toBe(1);
-    await expect(page.getByRole("button", { name: "商品", exact: true })).toHaveCount(0);
+    // The products tab always exists; before a timed spotlight it holds no purchasable product.
+    await expect(page.getByRole("button", { name: "購買", exact: true })).toHaveCount(0);
     await expectNoBlockingAxeViolations(page);
     await captureIfRequested(page, "stream-quota-desktop.png");
 

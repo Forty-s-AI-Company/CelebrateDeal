@@ -292,9 +292,12 @@ test("active accountant is denied the lives index before live relationships are 
     expect(finalResponse?.status()).toBe(200);
     await expect(page).toHaveURL("/dashboard?error=insufficient_role");
     await expect(page.getByRole("heading", { name: "營運總覽" })).toBeVisible();
+    // 改版後總覽的直播圖表只列排定時間已到的場次；未來場次只出現在「即將開播」一次（舊版另有「近期直播」清單）。
     const dashboardLiveSummaries = page.getByText(live.title, { exact: true });
-    await expect(dashboardLiveSummaries).toHaveCount(2);
-    await expect(dashboardLiveSummaries.first()).toBeVisible();
+    await expect(dashboardLiveSummaries).toHaveCount(1);
+    await expect(
+      page.getByRole("region", { name: "即將開播", exact: true }).getByText(live.title, { exact: true }),
+    ).toBeVisible();
     await expect(page.getByRole("heading", { name: "直播間", exact: true })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "建立直播", exact: true })).toHaveCount(0);
     await expect(page.locator('a[href="/lives"]')).toHaveCount(0);

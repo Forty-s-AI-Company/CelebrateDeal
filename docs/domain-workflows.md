@@ -47,6 +47,14 @@
 - 觀眾端不出現技術字句（D-47）：等候室標籤為「即將開播」；入場失敗顯示「直播暫時無法播放／請稍後再回來，或重新整理頁面。」，Stream 分鐘數用完顯示「直播已暫停播放」，不提「容量」「額度」「播放來源」。
 - 精靈：商家把主影片改成目前選的等候影片時，等候影片改為「不使用」，欄位下方提示「等候影片不能和主影片相同，已改為不使用」。
 
+### 主持人推送商品卡與下單通知（直播間改版，2026-12）
+
+- Actor：本商家 active owner／admin（與講師頁、講師卡片、彈幕開關相同），在直播控制台（`/lives/[id]/chat`，不需封測模組）或講師頁推送／收回商品、切換大卡／小卡與兩個下單通知開關；活動編輯頁只有設定。主持人 API 刻意不 gate `browser_live`（推送屬於一般直播功能）。收回帶 `expectedLiveProductId` 做 compare-and-set，不符回 409 附最新狀態。寫入等封測合作協議、限流、同源＋client header，每次實際變更同交易寫 AuditLog。
+- 權威資料：`Live.pushedLiveProductId`／`productPushedAt`／`productCardSize`／`purchaseBroadcastEnabled`／`purchaseBroadcastShowOnMobile`（不寫進可共用的互動腳本）。推送的 `LiveProduct` 必須屬於本商家、本場、顯示中，商品上架且結帳可販售（已確認出貨方式、售價大於 0、課程模組開啟；庫存 0 仍可推送但面板標示已售完）；每次讀取都重新綁定，失效就讀成沒有推送，主持人面板另外提示「推送中的商品目前不可販售」。儲存活動重建商品列時，推送在同一交易改指向同一商品的新列，商品已移出本場則清除並寫 audit；儲存後不能推送（已結束、常青、指定場次）或開始新的一場（已結束改回已排程）時也清除並寫 audit，上一場的卡不會在下一場出現（開啟常青的設定頁同樣清除）。一次一張，推新取代舊；常青場次、指定場次與已結束活動不能推送、觀眾端一律沒有推送（與共用腳本互動相同）。
+- 價格：推送卡顯示 `Product.priceCents`（結帳實際收的金額來源），原價只在較高時顯示；`LiveProduct.offerPriceCents` 結帳沒用，不顯示。
+- 下單通知關閉時 `/api/live-purchase-broadcasts` 伺服器端回空清單；手機版開關只是顯示偏好。
+- 觀眾端資料介面、hook 與顯示規則：[live-room-contract.md](design-2026-12/live-room-contract.md)；不變量見 PRISMA_INVARIANTS 2026-12-16 段。
+
 ### 指定場次（fixed sessions）
 
 一場預錄直播（VOD、非常青、影片長度已知）可設多個開播時間（`Live.sessionMode = fixed_sessions`，`LiveSession` 列）。權威資料與規則：

@@ -229,7 +229,7 @@ describe("A7 PR ③ merchant orders: two tenants (PostgreSQL)", { timeout: 30_00
     const list = renderToStaticMarkup(await OrdersPage({}));
     expect(list).toContain(oversold.order.orderNumber);
     expect(list).toContain(expired.order.orderNumber);
-    expect(list).toMatch(/text-red-700">超賣待處理<\/span><p[^>]*>已收款、平台將退款，不需出貨<\/p>/u);
+    expect(list).toMatch(/<span class="[^"]*text-red-700[^"]*">超賣待處理<\/span><p[^>]*>已收款、平台將退款，不需出貨<\/p>/u);
     expect(list.match(/付款逾期<\/span>/gu)).toHaveLength(1);
     expect(list).not.toContain(METADATA_CANARY);
 

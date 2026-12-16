@@ -49,7 +49,7 @@ test("actual live purchase panel shows only server-attributed paid purchases and
     expect((await admitted).status()).toBe(200);
     await enterLiveWithNickname(page);
     const panel = page.getByRole("complementary", { name: "本場近期購買" });
-    await expect(panel.getByText(`購買了 ${product.name}`, { exact: true })).toBeVisible();
+    await expect(panel.locator("li").first()).toContainText(`剛買了 ${product.name}`);
     await expect(panel.locator("li")).toHaveCount(1);
     expect(await panel.textContent()).not.toContain("合成買家");
     const read = await page.request.get(`/api/live-purchase-broadcasts?${new URLSearchParams({ vendorId: vendor.id, liveId: live.id })}`,
@@ -61,7 +61,7 @@ test("actual live purchase panel shows only server-attributed paid purchases and
     await db.$transaction(tx => reconcileCommerceOrderRefund(tx, { vendorId: vendor.id, orderId: accepted.order.id,
       paymentTransactionId: accepted.payment.id, providerName: "synthetic", eventIdentity: randomUUID(), amountCents: 100, occurredAt: new Date() }));
     await page.reload();
-    await expect(panel.getByText("目前沒有近期購買紀錄。", { exact: true })).toBeVisible();
+    await expect(panel.getByText("目前沒有近期購買紀錄。", { exact: true })).toBeAttached();
     expect(await db.commerceOrder.findUniqueOrThrow({ where: { id: accepted.order.id } })).toMatchObject({ status: "partially_refunded", refundedAmountCents: 100 });
   } finally {
     await db.vendor.delete({ where: { id: vendor.id } });
