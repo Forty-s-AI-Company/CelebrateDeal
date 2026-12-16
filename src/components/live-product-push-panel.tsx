@@ -16,7 +16,7 @@ type Command =
   | { action: "settings"; cardSize?: LiveProductCardSize; purchaseBroadcastEnabled?: boolean; purchaseBroadcastShowOnMobile?: boolean };
 
 const buttonBase = "inline-flex min-h-10 items-center justify-center rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
-const primaryButton = `${buttonBase} bg-orange-600 text-white hover:bg-orange-700`;
+const primaryButton = `${buttonBase} bg-cta text-white hover:bg-cta-dark`;
 const secondaryButton = `${buttonBase} border border-slate-300 bg-white text-slate-900 hover:bg-slate-50`;
 
 const UNAVAILABLE_TEXT: Record<LiveProductPushUnavailableReason, string> = {

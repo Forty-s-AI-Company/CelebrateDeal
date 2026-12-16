@@ -1753,6 +1753,11 @@ function LivePlaybackExperience({
 
   return (
     <>
+      {/* Phones: keep a stage lane between the header and the control bar for the
+          LIVE badge, the purchase notices (left) and the 最新消息／提問 buttons
+          (right, see globals.css), so a tall product card or chat can never pull
+          the control bar up under those overlays. */}
+      <div aria-hidden="true" data-testid="live-stage-lane" className="h-44 shrink-0 lg:hidden" />
       {/* Control bar: over the bottom of the video on phones, below the video on desktop.
           Not positioned, so the autoplay prompt inside liveControls centres on the stage. */}
       <div data-testid="live-control-bar" className="mt-auto flex flex-wrap items-center gap-2 px-4 pb-3 pt-2 lg:col-start-1 lg:row-start-3 lg:mt-0 lg:min-h-[4.25rem] lg:border-t lg:border-white/10 lg:bg-stage lg:px-5 lg:py-3">

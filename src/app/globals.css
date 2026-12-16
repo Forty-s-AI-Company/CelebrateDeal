@@ -91,9 +91,9 @@ textarea {
   }
 }
 
-/* Keep the global announcement launcher out of the persistent player controls. */
+/* Keep the global announcement launcher clear of the checkout mini player (h-48 + bottom-4). */
 body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-launcher"] {
-  bottom: 13rem;
+  bottom: 14rem;
 }
 
 /* F-122: keep the launcher above the fixed mobile bottom navigation. */
@@ -104,28 +104,51 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
 }
 
 /*
+ * Back office on desktop (app-shell.tsx): the launcher takes a reserved slot at
+ * the bottom of the fixed sidebar instead of floating over the page cards
+ * (chart legends, table rows) at the bottom-right while the page scrolls.
+ */
+@media (min-width: 1024px) {
+  body:has([data-testid="announcement-center-launcher"]) aside:has(> nav[aria-label="主要導覽"]) {
+    padding-bottom: 4.25rem;
+  }
+
+  body:has(nav[aria-label="主要導覽"]) [data-testid="announcement-center-launcher"] {
+    left: 0.75rem;
+    right: auto;
+    bottom: 0.75rem;
+    width: calc(18rem - 1.5rem);
+  }
+}
+
+/*
  * Live viewer room (live-playback.tsx). Floating buttons get their own lanes so
  * nothing covers the product card, the chat or the purchase notices:
- * - phone/tablet (<1024px): announcements and 提問 stack top-right under the
- *   stage header; the purchase notices stay top-left; the product card, chat
- *   and tab bar fill the bottom.
- * - desktop: both buttons sit at the bottom-right of the video, clear of the
- *   380px side panel and the control bar under the video.
+ * - phone/tablet (<1024px): announcements and 提問 stack top-right in the
+ *   stage lane under the header (live-stage-lane keeps the control bar below
+ *   it); the purchase notices stay top-left. The buttons scroll with the page
+ *   (absolute, not fixed), so the product card, chat and tab bar further down
+ *   never slide under them.
+ * - desktop: both buttons sit inside the video, 2rem clear of the 380px side
+ *   panel and above the control bar under the video.
  */
 @media (max-width: 1023px) {
   body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
+    position: absolute;
     top: calc(4.75rem + env(safe-area-inset-top));
     right: 1rem;
     bottom: auto;
   }
 
   body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
+    position: absolute;
     top: calc(8rem + env(safe-area-inset-top));
     right: 1rem;
     bottom: auto;
   }
 
   body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
+    position: absolute;
     top: calc(11.5rem + env(safe-area-inset-top));
     bottom: auto;
   }
@@ -133,17 +156,17 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
 
 @media (min-width: 1024px) {
   body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
-    right: calc(380px + 1rem);
+    right: calc(380px + 2rem);
     bottom: 5.25rem;
   }
 
   body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
-    right: calc(380px + 1rem);
+    right: calc(380px + 2rem);
     bottom: 8.5rem;
   }
 
   body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
-    right: calc(380px + 1rem);
+    right: calc(380px + 2rem);
     bottom: 12rem;
   }
 }

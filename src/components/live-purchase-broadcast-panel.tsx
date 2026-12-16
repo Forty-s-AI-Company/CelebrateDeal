@@ -127,9 +127,11 @@ export function LivePurchaseBroadcastPanel({ vendorId, liveId, onAdmissionInvali
     className={`pointer-events-none w-full ${showOnMobile ? "" : "max-sm:hidden"}`}>
     <p className="sr-only"><span>最近 30 分鐘的本場購買紀錄，姓名已遮罩。</span>{statusText ? <span>{statusText}</span> : null}</p>
     <div aria-live="polite">
-      {visibleToasts.length > 0 ? <ul className="grid gap-1.5">
+      {/* minmax(0,1fr): a long product name truncates inside the corner's width
+          instead of widening the notice under the 最新消息／提問 buttons. */}
+      {visibleToasts.length > 0 ? <ul className="grid grid-cols-[minmax(0,1fr)] gap-1.5">
         {visibleToasts.map((toast, index) => <li key={toast.card.id} data-purchase-toast=""
-          className={`live-purchase-toast flex min-h-10 items-center gap-2 rounded-xl bg-white/95 py-1.5 pl-2 pr-3 text-xs text-slate-900 shadow-lg ring-1 ring-black/5 ${index >= 2 ? "max-sm:hidden" : ""}`}>
+          className={`live-purchase-toast flex min-h-10 min-w-0 items-center gap-2 rounded-xl bg-white/95 py-1.5 pl-2 pr-3 text-xs text-slate-900 shadow-lg ring-1 ring-black/5 ${index >= 2 ? "max-sm:hidden" : ""}`}>
           <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-cta-soft text-cta">
             <ShoppingBag size={14} />
           </span>
