@@ -53,7 +53,9 @@ describe("/lives route", () => {
     mocks.liveCount.mockResolvedValue(2);
     const html = renderToStaticMarkup(await LivesPage());
     expect(html).toContain("這個專案還沒有直播間");
-    expect(html).toContain("「原型食物」目前沒有直播。另有 2 場直播在其他專案");
+    expect(html).toContain("「原型食物」目前沒有直播。用步驟精靈建立第一場直播");
+    expect(html.split("另有 2 場直播在其他專案").length - 1).toBe(1);
+    expect(html).toContain("目前只顯示「原型食物」的直播。另有 2 場直播在其他專案，切換到「全部專案總覽」即可查看。");
   });
 
   it("an empty project with nothing elsewhere shows no other-projects sentence", async () => {
