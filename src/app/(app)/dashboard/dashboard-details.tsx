@@ -22,6 +22,8 @@ async function applyDashboardDetailsDiagnosticDelay(delayMs: number) {
 export type DashboardDetailsProps = {
   vendorId: string;
   memberRole: string | null;
+  /** 後台目前選的銷售專案；只用來決定排行連結，不改變任何數字的計算範圍。 */
+  scopeProjectId?: string | null;
   diagnosticDelayMs?: number;
 };
 
@@ -33,6 +35,8 @@ export type DashboardDetailsData = {
   registrationSources: DashboardRegistrationSources;
   upcomingLives: Array<{ id: string; title: string; scheduledAt: Date }>;
   affiliates: Array<{ code: string; name: string; _count: { clicks: number } }>;
+  /** 目前選的銷售專案（未選、全部總覽或舊帳號為 null）。 */
+  scopeProjectId: string | null;
   usageLimit: { creditsUsed: number; creditsLimit: number; billingPlan: { name: string } | null } | null;
   isManager: boolean;
 };
@@ -45,6 +49,7 @@ export type DashboardDetailsLoadResult = {
 export async function loadDashboardDetails({
   vendorId,
   memberRole,
+  scopeProjectId = null,
   diagnosticDelayMs,
 }: DashboardDetailsProps): Promise<DashboardDetailsLoadResult> {
   const db = getDb();
@@ -86,6 +91,7 @@ export async function loadDashboardDetails({
         upcomingLives,
         affiliates,
         usageLimit,
+        scopeProjectId,
         isManager,
       },
     };

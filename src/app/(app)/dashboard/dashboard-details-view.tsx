@@ -84,7 +84,7 @@ function UsageCard({ usageLimit }: { usageLimit: DashboardDetailsData["usageLimi
 }
 
 export default function DashboardDetailsContent({ data }: { data: DashboardDetailsData }) {
-  const { now, livePerformance, registrationSources, upcomingLives, affiliates, usageLimit, isManager } = data;
+  const { now, livePerformance, registrationSources, upcomingLives, affiliates, usageLimit, isManager, scopeProjectId } = data;
   const chartRows = liveChartRows(livePerformance);
 
   return (
@@ -117,7 +117,7 @@ export default function DashboardDetailsContent({ data }: { data: DashboardDetai
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">
-        <DashboardLiveRanking lives={livePerformance} isManager={isManager} />
+        <DashboardLiveRanking lives={livePerformance} isManager={isManager} scopeProjectId={scopeProjectId ?? null} />
         <SectionCard title="即將開播">
           {upcomingLives.length > 0 ? (
             <ul className="grid gap-2">

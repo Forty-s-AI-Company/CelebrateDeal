@@ -83,10 +83,15 @@ describe("dashboard overview read model (adapter)", () => {
 
   it("maps live rows and clamps the pool size", async () => {
     const scheduledAt = new Date("2026-12-10T12:00:00.000Z");
-    const { db, queryRaw } = fakeDb([{ id: "live-1", title: "合成", scheduledAt, registrations: BigInt(3), views: BigInt(2), paidOrders: BigInt(1), revenueCents: BigInt(9_900) }]);
+    const { db, queryRaw } = fakeDb([{ id: "live-1", title: "合成", projectId: "project-1", scheduledAt, registrations: BigInt(3), views: BigInt(2), paidOrders: BigInt(1), revenueCents: BigInt(9_900) }]);
     await expect(readDashboardLivePerformance(db, "vendor-a", now, 500)).resolves.toEqual([
-      { id: "live-1", title: "合成", scheduledAt, registrations: 3, views: 2, paidOrders: 1, revenueCents: 9_900 },
+      { id: "live-1", title: "合成", projectId: "project-1", scheduledAt, registrations: 3, views: 2, paidOrders: 1, revenueCents: 9_900 },
     ]);
+    // 未歸屬專案的直播回傳 null；SQL 只多讀 projectId 欄位，仍以 vendorId 綁定。
+    const unattached = fakeDb([{ id: "live-2", title: "未歸屬", projectId: null, scheduledAt, registrations: 0, views: 0, paidOrders: 0, revenueCents: 0 }]);
+    await expect(readDashboardLivePerformance(unattached.db, "vendor-a", now)).resolves.toMatchObject([{ id: "live-2", projectId: null }]);
+    expect(queryRaw.mock.calls[0]![0].sql).toContain('l."projectId"');
+    expect(queryRaw.mock.calls[0]![0].sql).toContain('l."vendorId" = ');
     expect(queryRaw.mock.calls[0]![0].values).toContain(50);
     await readDashboardLivePerformance(db, "vendor-a", now, 0);
     expect(queryRaw.mock.calls[1]![0].values).toContain(1);

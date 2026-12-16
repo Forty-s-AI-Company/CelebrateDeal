@@ -78,7 +78,7 @@ export function formatRankingMetric(metric: LiveRankingMetric, value: number) {
 const medal = ["bg-amber-100 text-amber-800", "bg-slate-200 text-slate-800", "bg-orange-100 text-orange-800"];
 
 /** 「成效排行 TOP 5」：右上角膠囊切換排序指標；管理者可點進單場分析。 */
-export function DashboardLiveRanking({ lives, isManager }: { lives: ReadonlyArray<DashboardLivePerformance>; isManager: boolean }) {
+export function DashboardLiveRanking({ lives, isManager, scopeProjectId = null }: { lives: ReadonlyArray<DashboardLivePerformance>; isManager: boolean; scopeProjectId?: string | null }) {
   const [metric, setMetric] = useState<LiveRankingMetric>("orders");
   const ranked = rankLives(lives, metric);
   return (
@@ -100,7 +100,8 @@ export function DashboardLiveRanking({ lives, isManager }: { lives: ReadonlyArra
                   <span className="sr-only">第 </span>{index + 1}<span className="sr-only"> 名</span>
                 </span>
                 <span className="min-w-0 flex-1">
-                  {isManager ? (
+                  {/* 單場分析頁在選了專案時只開放該專案的直播；其他直播只顯示文字，避免點進去 404。 */}
+                  {isManager && (!scopeProjectId || live.projectId === scopeProjectId) ? (
                     <Link href={`/lives/${live.id}/analytics`} className="block min-w-0 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
                       {title}
                     </Link>
