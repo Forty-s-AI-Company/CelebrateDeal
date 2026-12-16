@@ -145,9 +145,10 @@ export default function DashboardDetailsContent({ data }: { data: DashboardDetai
       <div className="grid gap-6 md:grid-cols-2">
         <SectionCard title="聯盟來源摘要" description="各推廣碼的累計點擊；成交與佣金請到聯盟夥伴頁查看。">
           {affiliates.length > 0 ? (
-            <ul className="grid gap-2">
+            // grid-cols-1 (minmax(0,1fr)) lets a long code or name truncate instead of widening the page on phones.
+            <ul className="grid grid-cols-1 gap-2">
               {affiliates.map((affiliate) => (
-                <li key={affiliate.code} className="flex items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm">
+                <li key={affiliate.code} className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm">
                   <span className="min-w-0">
                     <b className="block truncate text-slate-950">{affiliate.code}</b>
                     <span className="block truncate text-slate-600">{affiliate.name}</span>

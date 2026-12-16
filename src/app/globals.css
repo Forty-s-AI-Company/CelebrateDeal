@@ -109,7 +109,7 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
  * (chart legends, table rows) at the bottom-right while the page scrolls.
  */
 @media (min-width: 1024px) {
-  body:has([data-testid="announcement-center-launcher"]) aside:has(> nav[aria-label="主要導覽"]) {
+  body:has([data-testid="announcement-center-launcher"]) aside:has(nav[aria-label="主要導覽"]) {
     padding-bottom: 4.25rem;
   }
 

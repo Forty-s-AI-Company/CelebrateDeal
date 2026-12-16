@@ -103,10 +103,14 @@ export function AppShell({
         </Link>
 
         {!isPlatformAdmin && selectProject ? <WorkspaceProjectSwitcher workspaceName={vendorName} projects={projects} selectedProjectId={selectedProjectId} selectProject={selectProject} /> : null}
+        {/* One scroll area for the task panel, search and links: on short screens an open task panel
+            (plus the 最新消息 slot reserved at the bottom, see globals.css) must not squeeze the links to
+            zero height or push them under the fixed launcher. */}
+        <div data-testid="app-shell-sidebar-scroll" className="-mr-1 min-h-0 flex-1 overflow-y-auto pr-1 [scrollbar-color:rgba(148,163,184,0.45)_transparent] [scrollbar-width:thin]">
         {!isPlatformAdmin && persistTaskPanelCollapsed ? <OnboardingTaskPanel title="上線任務" tasks={onboardingTasks} initiallyCollapsed={taskPanelCollapsed} persistCollapsed={persistTaskPanelCollapsed} /> : null}
 
         <CommandPalette entries={paletteEntries} />
-        <nav className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1 [scrollbar-color:rgba(148,163,184,0.45)_transparent] [scrollbar-width:thin]" aria-label="主要導覽">
+        <nav className="space-y-2" aria-label="主要導覽">
           {visibleGroups.map((group) => {
             if (group.items.length === 1 && (group.items[0]?.href === "/dashboard" || group.items[0]?.href === SETTINGS_HUB_PATH)) {
               const item = group.items[0];
@@ -130,6 +134,7 @@ export function AppShell({
             );
           })}
         </nav>
+        </div>
 
         <div className="mt-3 shrink-0 border-t border-slate-200 pt-3">
           <SystemStatusIndicator />

@@ -2412,17 +2412,15 @@ export function LivePlayback({ live }: { live: LivePageData }) {
               <LiveIdleState live={live} runtimeState={runtimeState} countdownSeconds={waitingCountdownSeconds} evergreenPlayback={evergreenPlayback} />
             </div>
           )}
-          <ExternalNavigationConfirmDialog
-            intent={externalNavigation.intent}
-            isConfirming={externalNavigation.isConfirming}
-            onCancel={externalNavigation.cancel}
-            onConfirm={externalNavigation.confirm}
-            resumesOnCancel={liveWindow.active}
-          />
           <LiveAdmissionOverlay status={visibleAdmissionStatus} />
-          <LiveViewerProfileLayer dialog={profileGate.dialog} />
         </HideDuringCheckout>
       </section>
+      {/* Modals stay outside the `isolate` stage section so they stack above page-level overlays (flash sale z-[70], 提問 z-[76]). */}
+      <HideDuringCheckout active={isCheckoutOverlay}>
+        <ExternalNavigationConfirmDialog intent={externalNavigation.intent} isConfirming={externalNavigation.isConfirming}
+          onCancel={externalNavigation.cancel} onConfirm={externalNavigation.confirm} resumesOnCancel={liveWindow.active} />
+        <LiveViewerProfileLayer dialog={profileGate.dialog} />
+      </HideDuringCheckout>
     </main>
   );
 }

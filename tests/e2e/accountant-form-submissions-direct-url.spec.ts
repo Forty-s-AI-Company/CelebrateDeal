@@ -57,7 +57,11 @@ test("active accountant is denied same-vendor form submissions through direct UR
         expect(pageHtml).not.toContain(value);
       }
       await expect(page.getByRole("heading", { name: `${form.name} 名單` })).toHaveCount(0);
-      await expect(page.getByRole("table")).toHaveCount(0);
+      // 改版後總覽圖表附給螢幕閱讀器的資料表（caption「…資料表」）；除此之外不得出現任何表格（名單表格）。
+      const dashboardChartTables = ["各場報名、觀看與下單資料表", "報名來源佔比資料表"];
+      const tableCaptions = await page.getByRole("table").evaluateAll((tables) => tables.map((table) => table.querySelector(":scope > caption")?.textContent ?? ""));
+      for (const caption of tableCaptions) expect(dashboardChartTables).toContain(caption);
+      await expect(page.getByRole("region", { name: "營運總覽明細區域" }).getByRole("table")).toHaveCount(tableCaptions.length);
       await expect.poll(() => Promise.all([db.registrationForm.findUniqueOrThrow({ where: { id: form.id } }), db.formSubmission.findUniqueOrThrow({ where: { id: submission.id } }), db.registrationForm.count({ where: { vendorId: vendor.id } }), db.formSubmission.count({ where: { formId: form.id } })])).toEqual(before);
       expect(posts).toEqual([]);
     } finally {

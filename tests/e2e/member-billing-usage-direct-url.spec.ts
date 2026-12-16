@@ -529,16 +529,17 @@ test("active member is denied billing usage before finance queries or MFA", asyn
       exact: true,
     });
     await expect(usageSummaryHeading).toBeVisible();
-    const usageSummary = usageSummaryHeading.locator("..");
-    await expect(usageSummary.getByText(plan.name, { exact: true })).toBeVisible();
-    await expect(
-      usageSummary.getByText(`${lawfulUsagePercent}%`, { exact: true }),
-    ).toBeVisible();
+    // 改版後「用量 / 配額」是以標題命名的 SectionCard region；在同一區塊內驗合法的用量摘要。
+    const usageSummary = page.getByRole("region", { name: "用量 / 配額", exact: true });
+    await expect(usageSummary.getByText(`方案：${plan.name}`, { exact: true })).toBeVisible();
     await expect(
       usageSummary.getByText(
-        `剩餘 ${lawfulRemainingCredits.toLocaleString()} 點`,
+        `已用 ${lawfulUsagePercent}%，剩餘 ${lawfulRemainingCredits.toLocaleString()} 點`,
         { exact: true },
       ),
+    ).toBeVisible();
+    await expect(
+      usageSummary.getByText(`剩餘 ${lawfulRemainingCredits.toLocaleString()} 點`),
     ).toBeVisible();
 
     for (const financePath of [

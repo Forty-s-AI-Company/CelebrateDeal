@@ -263,7 +263,9 @@ test("gates an event-driven external checkout while internal checkout stays imme
 
   await page.getByTestId("persistent-live-player").getByRole("button", { name: "返回直播", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`${livePath}$`, "u"));
-  await page.getByRole("button", { name: "立即搶購" }).click();
+  // The 商品 tab chosen before checkout stays selected; on desktop the spotlight card lives with the chat tab.
+  await page.getByRole("tab", { name: "聊天", exact: true }).click();
+  await spotlight.getByRole("button", { name: "立即搶購" }).click();
   const confirm = page.getByRole("button", { name: "確認前往" });
   await confirm.evaluate((element) => {
     (element as HTMLButtonElement).click();
