@@ -104,7 +104,7 @@ describe("host product push API", () => {
     m.limit.mockResolvedValueOnce(new Response(null, { status: 429 }));
     result = await GET(get());
     expect(result.status).toBe(429); expect(result.headers.get("cache-control")).toBe("private, no-store");
-    expect(m.limit).toHaveBeenCalledWith(expect.any(Request), "live-product-push-host", 600, 60_000);
+    expect(m.limit).toHaveBeenCalledWith(expect.any(Request), "live-product-push-host", 300, 60_000);
     expect(m.auth).not.toHaveBeenCalled();
   });
 

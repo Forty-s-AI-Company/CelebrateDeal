@@ -4,7 +4,11 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 const runtime = vi.hoisted(() => ({ vendorId: "", database: null as unknown }));
 vi.mock("@/lib/db", () => ({ getDb: () => runtime.database }));
-vi.mock("@/lib/auth", () => ({ requireVendorManager: async () => ({ id: runtime.vendorId, timezone: "Asia/Taipei" }) }));
+vi.mock("@/lib/auth", () => ({
+  requireVendorManager: async () => ({ id: runtime.vendorId, timezone: "Asia/Taipei" }),
+  // The live save resolves its audit actor (the signed-in manager) before its transaction.
+  requireVendorManagerContext: async () => ({ auth: { user: { id: "synthetic-user" }, member: { role: "owner" } }, vendor: { id: runtime.vendorId, timezone: "Asia/Taipei" } }),
+}));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: async () => undefined }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/navigation", () => ({ redirect: (path: string) => { throw new Error(`redirect:${path}`); } }));

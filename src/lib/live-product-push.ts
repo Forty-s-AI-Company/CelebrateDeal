@@ -36,8 +36,10 @@ import { ACTIVE_VENDOR_RELATION, type VendorSuspensionState } from "@/lib/vendor
  * code or signed flash-sale quote). `LiveProduct.offerPriceCents` is not used
  * by checkout, so it is never shown as the card price.
  *
- * Writes lock the Live row first (SELECT ... FOR UPDATE), so two hosts writing
- * at once are serialized and each audit `before` is the value it replaced.
+ * Writes lock the Live row first (SELECT ... FOR NO KEY UPDATE), so two hosts
+ * writing at once are serialized and each audit `before` is the value it
+ * replaced. A save that starts a new session (or leaves the Live unable to
+ * push) clears the push in the same transaction.
  */
 
 type Database = Pick<PrismaClient, "live" | "liveProduct" | "vendor" | "$transaction">;
@@ -289,8 +291,10 @@ export async function commandLiveProductPush(
   return db.$transaction(async tx => {
     // Lock first: under READ COMMITTED every later statement then reads the
     // state left by the previous writer, so `before`, the "ended" check and
-    // the retract comparison are never stale.
-    const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "Live" WHERE "id" = ${command.liveId} AND "vendorId" = ${vendorId} FOR UPDATE`;
+    // the retract comparison are never stale. FOR NO KEY UPDATE (as the Live
+    // save takes in replaceLiveProductBindings) still queues push behind push
+    // and push behind save, but not foreign-key inserts that reference this Live.
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "Live" WHERE "id" = ${command.liveId} AND "vendorId" = ${vendorId} FOR NO KEY UPDATE`;
     if (locked.length !== 1) throw new LiveProductPushError(404, "找不到活動。");
     const live = await tx.live.findFirst({ where: { id: command.liveId, vendorId }, select: PUSH_STATE_SELECT });
     if (!live) throw new LiveProductPushError(404, "找不到活動。");
@@ -357,4 +361,31 @@ export async function commandLiveProductPush(
     if (!state) throw new LiveProductPushError(404, "找不到活動。");
     return state;
   });
+}
+
+/**
+ * Drops a stored push inside the caller's transaction, audited as a retract,
+ * when a settings write makes the Live unable to push (e.g. evergreen switched
+ * on): otherwise the old card would come back once the Live can push again.
+ * The caller has already written, and so locked, the Live row; `actor` is a
+ * value resolved before the transaction.
+ */
+export async function clearLiveProductPushInTransaction(
+  tx: Pick<Tx, "live" | "auditLog">,
+  input: { vendorId: string; liveId: string; actor: { actorId: string; actorLabel: string } | null; reason: string },
+) {
+  const live = await tx.live.findFirst({ where: { id: input.liveId, vendorId: input.vendorId }, select: { pushedLiveProductId: true } });
+  if (!live?.pushedLiveProductId) return false;
+  const cleared = await tx.live.updateMany({
+    where: { id: input.liveId, vendorId: input.vendorId, pushedLiveProductId: live.pushedLiveProductId },
+    data: { pushedLiveProductId: null, productPushedAt: null },
+  });
+  if (cleared.count !== 1) return false;
+  await writeAuditLogInTransaction(tx, {
+    vendorId: input.vendorId, actorId: input.actor?.actorId ?? null, actorLabel: input.actor?.actorLabel ?? null,
+    action: "live_product_push_retracted", targetType: "Live", targetId: input.liveId,
+    before: auditSnapshot({ pushedLiveProductId: live.pushedLiveProductId }),
+    after: auditSnapshot({ pushedLiveProductId: null, reason: input.reason }),
+  });
+  return true;
 }

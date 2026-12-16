@@ -24,16 +24,11 @@ export function evergreenSettingsAuditAfter(data: EvergreenColumns, sourceVideoI
 
 export type EvergreenAuditActor = { actorId: string; actorLabel: string };
 
-/** The signed-in manager saving a Live, as the audit actor (also used when a save clears a host product push). */
+/** The signed-in manager saving a Live, as the audit actor (evergreen create audit, and a save that clears a host
+ * product push). Resolve it before the save transaction and pass the value in: it re-runs the full auth check. */
 export async function liveManagerAuditActor(): Promise<EvergreenAuditActor> {
   const { auth } = await requireVendorManagerContext();
   return { actorId: auth.user.id, actorLabel: auth.member?.role ?? "vendor_manager" };
-}
-
-/** The signed-in manager as the audit actor; null unless the wizard switches evergreen on. */
-export async function evergreenAuditActor(enabling: boolean | undefined): Promise<EvergreenAuditActor | null> {
-  if (!enabling) return null;
-  return liveManagerAuditActor();
 }
 
 /** Same audit row as the edit-page switch, written inside the create transaction so it rolls back with the Live. */

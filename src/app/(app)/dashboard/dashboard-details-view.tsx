@@ -92,7 +92,7 @@ export default function DashboardDetailsContent({ data }: { data: DashboardDetai
       <div className="grid gap-6 lg:grid-cols-2">
         <BarChartCard
           title="各場報名、觀看與下單"
-          description={`最近 ${DASHBOARD_LIVE_CHART_SIZE} 場排定時間已到的直播（舊到新）。下單是從該場頁面結帳的成交訂單：已付款與部分退款都算、全額退款不算，與單場分析頁相同；上方「下單」數字磚不含部分退款訂單，所以兩邊可能不同。`}
+          description={`最近 ${DASHBOARD_LIVE_CHART_SIZE} 場排定時間已到的直播（舊到新）。下單是從該場頁面結帳、已付款而且沒有退款的訂單（有部分退款也不算），與單場分析頁相同。`}
           action={isManager ? <Link href="/lives" className="inline-flex min-h-11 items-center rounded-md px-2 text-sm font-semibold text-primary hover:underline">查看全部直播</Link> : undefined}
           data={chartRows}
           categoryKey="live"

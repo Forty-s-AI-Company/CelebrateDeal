@@ -157,9 +157,10 @@ describe("ranking over 100% in the rendered card", () => {
     expect(container.textContent).toContain("超過 100% 的場次不顯示數字，排在最後");
   });
 
-  it("explains that chart orders follow the single-live report and differ from the headline tile (review m-3)", async () => {
+  it("explains that chart orders follow the single-live report and exclude any refund (recheck MINOR-1)", async () => {
     await render(data());
-    expect(container.textContent).toContain("已付款與部分退款都算、全額退款不算，與單場分析頁相同");
-    expect(container.textContent).toContain("上方「下單」數字磚不含部分退款訂單");
+    expect(container.textContent).toContain("已付款而且沒有退款的訂單（有部分退款也不算），與單場分析頁相同");
+    expect(container.textContent).not.toContain("部分退款都算");
+    expect(container.textContent).not.toContain("扣掉退款金額");
   });
 });

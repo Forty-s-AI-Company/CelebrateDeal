@@ -18,10 +18,10 @@ const OPTIONS: ReadonlyArray<{ value: LiveRankingMetric; label: string }> = [
   { value: "conversion", label: "報名轉換率" },
 ];
 
-// 下單與營收與單場分析頁同一口徑：已付款與部分退款都算成交，營收扣掉已退的金額；全額退款不算。
+// 下單與營收與單場分析頁同一口徑：付款仍是已付款的訂單；任何退款（含部分退款）都會改掉付款狀態，所以不算。
 const DESCRIPTIONS: Record<LiveRankingMetric, string> = {
-  orders: "依已成交訂單數排序（已付款與部分退款都算，全額退款不算，與單場分析頁相同）。",
-  revenue: "依上述訂單的金額排序（新台幣，部分退款已扣掉退款金額）。",
+  orders: "依已成交訂單數排序（已付款而且沒有退款，部分退款也不算，與單場分析頁相同）。",
+  revenue: "依上述訂單的金額排序（新台幣）。",
   conversion: "報名轉換率＝下單數 ÷ 報名數，只列有報名的場次。下單的人不一定有報名，所以這是約略比例；超過 100% 的場次不顯示數字，排在最後。",
 };
 
