@@ -156,19 +156,39 @@ async function capture() {
       const page = await context.newPage();
       await page.goto(`/live/${LIVE_SLUG}`);
       const dialog = page.getByRole("dialog", { name: "設定你在直播間的名稱" });
-      await dialog.getByLabel("暱稱").waitFor({ timeout: 120_000 }).catch(async (error) => {
+      // 同一位合成觀眾已設定過暱稱時不會再跳出設定視窗，直接拍。
+      const asked = await dialog.getByLabel("暱稱").waitFor({ timeout: 20_000 }).then(() => true, () => false);
+      if (asked) {
+        await dialog.getByLabel("暱稱").fill(`設計截圖${size.label}`);
+        const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/live-viewer-profile" && response.request().method() === "PUT");
+        await dialog.getByRole("button", { name: "進入直播間" }).click();
+        await saved;
+        await dialog.waitFor({ state: "hidden" });
+      } else if (!(await page.getByTestId("persistent-live-player").count())) {
         await page.screenshot({ path: path.join(outDir, `_debug-live-viewer-${size.label}.png`) });
-        throw error;
-      });
-      await dialog.getByLabel("暱稱").fill(`設計截圖${size.label}`);
-      const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/live-viewer-profile" && response.request().method() === "PUT");
-      await dialog.getByRole("button", { name: "進入直播間" }).click();
-      await saved;
-      await dialog.waitFor({ state: "hidden" });
+        throw new Error("觀眾端沒有進入直播間");
+      }
       console.log(`觀眾端 ${size.label}`);
       await page.getByText("剛買了", { exact: false }).first().waitFor({ timeout: 30_000 }).catch(() => console.warn("  警告：本場近期購買沒有出現"));
       await settle(page, 3000);
       await shoot(page, outDir, "live-viewer", size.label);
+      // 主持人推送大卡：直接寫入合成資料庫的推送狀態，重新整理後拍下推送卡與下單通知（通知約 7 秒後淡出，所以一出現就拍）。
+      const pushable = await db.liveProduct.findFirst({ where: { liveId: live.id, vendorId: live.vendorId, isVisible: true }, orderBy: { sortOrder: "asc" }, select: { id: true } });
+      if (pushable) {
+        await db.live.update({ where: { id: live.id }, data: { pushedLiveProductId: pushable.id, productPushedAt: new Date(), productCardSize: "large" } });
+        await refreshRecentPurchases(db, live.id, live.vendorId);
+        await page.reload();
+        const askedAgain = await dialog.getByLabel("暱稱").waitFor({ timeout: 15_000 }).then(() => true, () => false);
+        if (askedAgain) {
+          await dialog.getByLabel("暱稱").fill(`設計截圖${size.label}`);
+          await dialog.getByRole("button", { name: "進入直播間" }).click();
+          await dialog.waitFor({ state: "hidden" });
+        }
+        await page.getByText("剛買了", { exact: false }).first().waitFor({ timeout: 30_000 }).catch(() => console.warn("  警告：推送後下單通知沒有出現"));
+        await page.waitForTimeout(800);
+        await page.screenshot({ path: path.join(outDir, `live-viewer-pushed-${size.label}.png`) });
+        await db.live.update({ where: { id: live.id }, data: { pushedLiveProductId: null, productPushedAt: null, productCardSize: "small" } });
+      }
       await context.close();
     }
   } finally {
