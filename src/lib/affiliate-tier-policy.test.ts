@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calculateMerchantAffiliatePlan, calculateMerchantAffiliateRefundTargets, parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, UPLINE_COMMISSION_DISABLED_MESSAGE, type StoredMerchantAffiliateTerms } from "./affiliate-tier-policy";
+import { calculateMerchantAffiliatePlan, calculateMerchantAffiliateRefundTargets, hasIgnoredLegacyUplines, parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, UPLINE_COMMISSION_DISABLED_MESSAGE, type StoredMerchantAffiliateTerms } from "./affiliate-tier-policy";
 // A policy stored before upline commission was disabled (D-35): it still lists a
 // level-1 upline, which must parse but never earn.
 const terms: StoredMerchantAffiliateTerms = { schemaVersion: 1, currency: "TWD", maxTotalBps: 10_000, tiers: [{ minQuantity: 1, maxQuantity: 5, rateBps: 1000 }, { minQuantity: 6, maxQuantity: null, rateBps: 2000 }], uplines: [{ level: 1, rateBps: 500 }], productOverrides: [] };
@@ -75,6 +75,21 @@ describe("team upline commission is disabled (D-35)", () => {
     [Array.from({ length: 8 }, (_, index) => ({ level: index + 1, rateBps: 0 }))],
   ])("rejects any upline level in a new policy, even 0%% %#", uplines => {
     expect(() => parseNewMerchantAffiliateTerms({ ...terms, uplines })).toThrow(UPLINE_COMMISSION_DISABLED_MESSAGE);
+  });
+  it("reports stored legacy upline levels so the policy page can say they no longer pay", () => {
+    expect(hasIgnoredLegacyUplines(terms)).toBe(true);
+    expect(hasIgnoredLegacyUplines({ ...terms, uplines: [] })).toBe(false);
+    expect(hasIgnoredLegacyUplines({ malformed: true })).toBe(false);
+  });
+  it("gives a half-cent rounding remainder to the promoter, never to a legacy upline, at every chain length", () => {
+    // 1 cent at 50% leaves exactly half a cent, which rounds up to one cent.
+    for (let levels = 0; levels <= 8; levels += 1) {
+      const legacy = { ...terms, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 5000 }], uplines: Array.from({ length: levels }, (_, index) => ({ level: index + 1, rateBps: 0 })) };
+      const chain = [{ affiliateId: "direct", level: 0 }, ...legacy.uplines.map(item => ({ affiliateId: `u${item.level}`, level: item.level }))];
+      const result = plan({ terms: legacy, recipients: chain, lines: [{ productId: "p", quantity: 1, amountCents: 1 }], netReferenceAmountCents: 1 });
+      expect(result.recipients.map(item => item.amountCents)).toEqual([1, ...Array.from({ length: levels }, () => 0)]);
+      expect(result.commissionAmountCents).toBe(1);
+    }
   });
   it("accepts a new policy without upline levels", () => {
     expect(parseNewMerchantAffiliateTerms({ ...terms, uplines: [] })).toEqual({ ...terms, uplines: [] });

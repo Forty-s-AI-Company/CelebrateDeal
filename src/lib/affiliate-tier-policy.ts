@@ -13,13 +13,13 @@ const Terms = z.object({
   productOverrides: z.array(z.object({ productId: Id, rateBps: Bps }).strict()).max(200),
 }).strict();
 export class MerchantAffiliateTermsValidationError extends Error {}
+/** The stored JSON shape, including legacy upline levels. */
+export type StoredMerchantAffiliateTerms = z.infer<typeof Terms>;
 /**
  * Team upline commission is disabled (decision D-35: single level only, never a
  * cut of a downline's sale). `uplines` stays in the stored JSON shape so policies
  * published before the change still parse, but parsed terms always carry `[]`.
  */
-/** The stored JSON shape, including legacy upline levels. */
-export type StoredMerchantAffiliateTerms = z.infer<typeof Terms>;
 export type MerchantAffiliateTerms = Omit<StoredMerchantAffiliateTerms, "uplines"> & { uplines: [] };
 export const UPLINE_COMMISSION_DISABLED_MESSAGE = "團隊上線佣金已停用，只能設定推廣者本人的直接佣金。";
 
@@ -43,6 +43,12 @@ export function parseMerchantAffiliateTerms(value: unknown): MerchantAffiliateTe
   return { ...terms, uplines: [] };
 }
 
+/** True when a stored policy still lists upline levels that are now ignored. */
+export function hasIgnoredLegacyUplines(value: unknown): boolean {
+  const parsed = Terms.safeParse(value);
+  return parsed.success && parsed.data.uplines.length > 0;
+}
+
 /** New policies (publish, form) may not configure any upline level, even when
  * the request is sent directly instead of through the form. */
 export function parseNewMerchantAffiliateTerms(value: unknown): MerchantAffiliateTerms {
@@ -60,19 +66,6 @@ function qualifiedCount(value: bigint | number | string) {
     : BigInt(z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/u).parse(value));
   if (parsed < BigInt("0") || parsed > BigInt("9223372036854775807")) throw new Error("成交件數超出有效範圍。");
   return parsed;
-}
-
-/** Round a whole plan once and distribute spare cents by largest remainder.
- * All intermediate arithmetic uses BigInt, including one-cent allocations. */
-function distributeNumerators(numerators: readonly bigint[], denominator: bigint, target: bigint) {
-  const amounts = numerators.map(value => value / denominator);
-  const remainders = numerators.map((value, index) => ({ index, remainder: value % denominator }));
-  remainders.sort((a, b) => a.remainder === b.remainder ? a.index - b.index : a.remainder > b.remainder ? -1 : 1);
-  let spare = target - amounts.reduce((sum, value) => sum + value, BigInt("0"));
-  if (spare < BigInt("0") || spare > BigInt(amounts.length)) throw new Error("佣金分配不一致。");
-  for (const item of remainders) { if (spare === BigInt("0")) break; amounts[item.index] = amounts[item.index]! + BigInt("1"); spare -= BigInt("1"); }
-  if (spare !== BigInt("0")) throw new Error("佣金分配未完成。");
-  return amounts;
 }
 
 export function calculateMerchantAffiliatePlan(input: {
@@ -111,8 +104,10 @@ export function calculateMerchantAffiliatePlan(input: {
   const target = (numerators.reduce((sum, value) => sum + value, BigInt("0")) + BigInt("5000")) / BigInt("10000");
   // Gross remains the contractual commission base; provider net is display-only.
   if (target > gross) throw new Error("佣金超過本筆付款 Gross 金額。");
-  const amounts = distributeNumerators(numerators, BigInt("10000"), target);
-  if (recipients.some((recipient, index) => recipient.level !== 0 && amounts[index] !== BigInt("0"))) throw new Error("上線佣金已停用，不可分配給上線。");
+  // The whole plan is rounded once and belongs to the promoter alone, so a
+  // rounding cent can never reach a legacy upline recipient (D-35).
+  if (numerators.some((value, index) => recipients[index]!.level !== 0 && value !== BigInt("0"))) throw new Error("上線佣金已停用，不可分配給上線。");
+  const amounts = recipients.map(recipient => recipient.level === 0 ? target : BigInt("0"));
   return { schemaVersion: 1 as const, currency: terms.currency, qualifiedQuantityBefore: before.toString(), qualifiedQuantityAfter: count.toString(), grossAmountCents: Number(gross), netReferenceAmountCents, commissionAmountCents: Number(target), selectedTiers,
     recipients: recipients.map((recipient, index) => ({ ...recipient, amountCents: Number(amounts[index]!), effectiveRateBps: gross === BigInt("0") ? 0 : Number((numerators[index]! + gross / BigInt("2")) / gross) })) };
 }

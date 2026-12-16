@@ -6,7 +6,9 @@ import { appendCommissionLedgerEntry } from "@/lib/affiliate-commission-accounti
 import { AffiliatePortalConflict, getAffiliatePortalStatement, setAffiliatePortalAccess, listAffiliatePortalAccess } from "@/lib/affiliate-portal";
 import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { createCommerceOrderForCheckout, reconcileCommerceOrderPaymentTransition } from "@/lib/commerce-orders";
-import { accrueMerchantAffiliatePlan, freezeMerchantAffiliateCheckout, publishMerchantAffiliatePolicy } from "@/lib/merchant-affiliate-policy-service";
+import { accrueMerchantAffiliatePlan, freezeMerchantAffiliateCheckout } from "@/lib/merchant-affiliate-policy-service";
+import { buildCommissionDeduplicationKey } from "@/lib/affiliate-commission";
+import { calculateMerchantAffiliatePlan } from "@/lib/affiliate-tier-policy";
 
 // Synthetic secret: this file must not depend on a CSRF_SECRET from the developer's environment.
 const SYNTHETIC_CSRF_SECRET = "synthetic-db-test-secret-longer-than-32-bytes";
@@ -19,13 +21,15 @@ async function fixture(){
  const affiliate=await db.affiliate.create({data:{vendorId:vendor.id,name:"Synthetic affiliate",code:`PARTNER-${suffix}`}});
  return {vendor,user,affiliate,member:user.memberships[0],manager:{vendorId:vendor.id,role:"owner"},input:{affiliateId:affiliate.id,vendorMemberId:user.memberships[0].id,active:true,expectedRevision:0}};
 }
-/** A team tenant (top -> upline -> downline) whose downline's order pays the
- * downline (level 0), the upline (level 1) and the top upline (level 2),
- * through the real checkout freeze and accrual. */
+/** A team tenant (top -> upline -> downline). Team upline commission is
+ * disabled (D-35): `order` goes through the real checkout freeze and accrual
+ * and pays only the promoter. `historicOrder` re-creates an order paid before
+ * D-35, when levels 1 and 2 also earned, so the portal's labels for those
+ * remaining history rows stay covered. Its policy is stored as an old version. */
 async function teamFixture(){
  const suffix=randomUUID();
  const vendor=await db.vendor.create({data:{name:"Synthetic team portal",slug:`team-portal-${suffix}`,email:`team-${suffix}@example.test`,enabledFeatureModules:["affiliate_program"]}});
- const owner=await db.user.create({data:{name:"Synthetic owner",email:`owner-${suffix}@example.test`,passwordHash:"synthetic-only",memberships:{create:{vendorId:vendor.id,role:"owner",status:"active"}}}});
+ await db.user.create({data:{name:"Synthetic owner",email:`owner-${suffix}@example.test`,passwordHash:"synthetic-only",memberships:{create:{vendorId:vendor.id,role:"owner",status:"active"}}}});
  const team=await db.salesTeam.create({data:{vendorId:vendor.id,name:"Synthetic team",slug:suffix}});
  const product=await db.product.create({data:{vendorId:vendor.id,name:"Synthetic physical",slug:suffix,priceCents:1000,currency:"TWD",inventory:10,isActive:true,fulfillmentTypeConfirmed:true,commerceDomain:"merchant",fulfillmentType:"physical"}});
  const member=async(label:string)=>{
@@ -37,7 +41,46 @@ async function teamFixture(){
  const top=await member("top"),upline=await member("upline"),downline=await member("downline");
  await db.teamMembershipRelationship.create({data:{teamId:team.id,uplineMembershipId:top.membership.id,downlineMembershipId:upline.membership.id,effectiveAt:new Date("2026-01-01T00:00:00Z")}});
  await db.teamMembershipRelationship.create({data:{teamId:team.id,uplineMembershipId:upline.membership.id,downlineMembershipId:downline.membership.id,effectiveAt:new Date("2026-01-01T00:00:00Z")}});
- await publishMerchantAffiliatePolicy(db,{vendorId:vendor.id,userId:owner.id},{terms:{schemaVersion:1,currency:"TWD",maxTotalBps:10000,tiers:[{minQuantity:1,maxQuantity:null,rateBps:1000}],uplines:[{level:1,rateBps:300},{level:2,rateBps:100}],productOverrides:[]},expectedRevision:0});
+ const legacyTerms={schemaVersion:1,currency:"TWD",maxTotalBps:10000,tiers:[{minQuantity:1,maxQuantity:null,rateBps:1000}],uplines:[{level:1,rateBps:300},{level:2,rateBps:100}],productOverrides:[]};
+ const legacyPolicy=await db.merchantAffiliatePolicy.create({data:{vendorId:vendor.id,version:1,terms:legacyTerms}});
+ await db.merchantAffiliatePolicyState.create({data:{vendorId:vendor.id,revision:1,activePolicyId:legacyPolicy.id}});
+ type Person=typeof top;
+ const paidOrder=async(promoter:Person,freeze:(tx:Prisma.TransactionClient,orderId:string,paymentId:string)=>Promise<unknown>)=>{
+  const key=randomUUID();
+  const payment=await createReservedPaymentTransaction({vendorId:vendor.id,productId:product.id,checkoutIdempotencyKey:key,
+   transactionData:{vendorId:vendor.id,providerName:"demo",orderNumber:key,checkoutIdempotencyKey:key,grossAmountCents:1000,netAmountCents:1000,currency:"TWD",status:"pending",metadata:{productId:product.id,referralCode:promoter.affiliate.code}},
+   createCommerceOrder:async(tx,created)=>{
+    const commerceOrder=await createCommerceOrderForCheckout(tx,{vendorId:vendor.id,productId:product.id,orderNumber:key,checkoutIdempotencyKey:key,paymentTransactionId:created.id,totalAmountCents:1000,discountAmountCents:0,currency:"TWD",buyer:{name:"Synthetic buyer",email:"buyer@example.test",phone:"0912345678"},shipping:{recipientName:"Synthetic buyer",phone:"0912345678",countryCode:"TW",postalCode:"100",administrativeArea:"台北市",locality:"中正區",addressLine1:"合成測試路 1 號"}});
+    await freeze(tx,commerceOrder.id,created.id);
+   }});
+  return payment;
+ };
+ /** Mirrors the pre-D-35 freeze and accrual: frozen upline recipients and a
+  * paid plan of 10% / 3% / 1% on NT$10.00, written with the same records. */
+ const historicOrder=async(promoter:Person,uplines:ReadonlyArray<readonly [number,Person]>,occurredAt:Date)=>{
+  const chain=[[0,promoter] as const,...uplines].map(([level,person])=>({id:randomUUID(),affiliateId:person.affiliate.id,level,teamId:team.id,teamMembershipId:person.membership.id}));
+  const payment=await paidOrder(promoter,(tx,orderId,paymentId)=>tx.merchantAffiliateCheckoutSnapshot.create({data:{vendorId:vendor.id,paymentTransactionId:paymentId,orderId,policyId:legacyPolicy.id,fixedRateBps:null,promoterAffiliateId:promoter.affiliate.id,currency:"TWD",grossAmountCents:1000,lines:[{productId:product.id,quantity:1,amountCents:1000}],recipientTerms:chain,recipients:{create:chain}}}));
+  const rates=new Map([[0,1000],[1,300],[2,100]]);
+  return db.$transaction(async tx=>{
+   await tx.paymentTransaction.update({where:{id:payment.id},data:{status:"paid"}});
+   await reconcileCommerceOrderPaymentTransition(tx,{vendorId:vendor.id,paymentTransactionId:payment.id,transition:"paid",eventIdentity:`paid:${payment.id}`,occurredAt});
+   const checkout=await tx.merchantAffiliateCheckoutSnapshot.findFirstOrThrow({where:{vendorId:vendor.id,paymentTransactionId:payment.id}});
+   const key={vendorId:vendor.id,affiliateId:promoter.affiliate.id};
+   const counter=await tx.merchantAffiliateSalesCounter.upsert({where:{vendorId_affiliateId:key},create:{...key,quantity:BigInt(0)},update:{}});
+   const base=calculateMerchantAffiliatePlan({terms:legacyTerms,recipients:chain.map(({affiliateId,level})=>({affiliateId,level})),lines:[{productId:product.id,quantity:1,amountCents:1000}],qualifiedQuantityBefore:counter.quantity,netReferenceAmountCents:1000});
+   const recipients=base.recipients.map(recipient=>({...recipient,amountCents:rates.get(recipient.level)!/10,effectiveRateBps:rates.get(recipient.level)!,checkoutRecipientId:chain.find(item=>item.level===recipient.level)!.id}));
+   const plan={...base,recipients,commissionAmountCents:recipients.reduce((sum,recipient)=>sum+recipient.amountCents,0)};
+   await tx.merchantAffiliateSalesCounter.update({where:{vendorId_affiliateId:key},data:{quantity:BigInt(plan.qualifiedQuantityAfter)}});
+   const calculation=await tx.merchantAffiliateCalculation.create({data:{vendorId:vendor.id,checkoutId:checkout.id,qualifiedQuantityBefore:BigInt(plan.qualifiedQuantityBefore),qualifiedQuantityAfter:BigInt(plan.qualifiedQuantityAfter),plan}});
+   const rows=[];
+   for(const recipient of recipients){
+    const row=await tx.affiliateCommission.create({data:{vendorId:vendor.id,affiliateId:recipient.affiliateId,sourceType:"webhook",sourceId:payment.id,deduplicationKey:buildCommissionDeduplicationKey({affiliateId:recipient.affiliateId,sourceType:"webhook",sourceId:payment.id}),referralCode:promoter.affiliate.code,orderNumber:payment.orderNumber,monthKey:occurredAt.toISOString().slice(0,7),orderAmountCents:1000,commissionBaseAmountCents:1000,netReferenceAmountCents:1000,commissionRateBps:recipient.effectiveRateBps,commissionAmountCents:recipient.amountCents,merchantCheckoutId:checkout.id,merchantCalculationId:calculation.id,merchantRecipientId:recipient.checkoutRecipientId,merchantLevel:recipient.level,status:"pending",attributedAt:occurredAt}});
+    await appendCommissionLedgerEntry(tx,{vendorId:vendor.id,affiliateCommissionId:row.id,entryType:"accrual",providerName:"demo",eventIdentity:`paid:${payment.id}`,amountCents:row.commissionAmountCents,occurredAt});
+    rows.push(row);
+   }
+   return rows;
+  },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+ };
  const order=async(affiliate:{id:string;code:string},occurredAt:Date)=>{
   const key=randomUUID();
   const payment=await createReservedPaymentTransaction({vendorId:vendor.id,productId:product.id,checkoutIdempotencyKey:key,
@@ -53,7 +96,7 @@ async function teamFixture(){
   },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   return result!.commissions;
  };
- return {vendor,top,upline,downline,order,manager:{vendorId:vendor.id,role:"owner"}};
+ return {vendor,top,upline,downline,order,historicOrder,manager:{vendorId:vendor.id,role:"owner"}};
 }
 // Immutable ledger fixtures remain intact until the owned disposable database
 // is destroyed by the runner; never disable append-only triggers for cleanup.
@@ -131,13 +174,17 @@ describe("affiliate portal disposable boundaries",()=>{
   const t=await teamFixture(),other=await fixture();
   await setAffiliatePortalAccess(db,t.manager,{affiliateId:t.upline.affiliate.id,vendorMemberId:t.upline.member.id,active:true,expectedRevision:0});
   await setAffiliatePortalAccess(db,t.manager,{affiliateId:t.top.affiliate.id,vendorMemberId:t.top.member.id,active:true,expectedRevision:0});
-  // The upline's own sale: level 0 for the upline, level 1 for the top upline.
-  const own=await t.order(t.upline.affiliate,new Date("2026-10-05T00:00:00Z"));
+  // History paid before D-35. The upline's own sale: level 0 for the upline,
+  // level 1 for the top upline.
+  const own=await t.historicOrder(t.upline,[[1,t.top]],new Date("2026-10-05T00:00:00Z"));
   expect(own.map(row=>[row.merchantLevel,row.affiliateId])).toEqual([[0,t.upline.affiliate.id],[1,t.top.affiliate.id]]);
   // The downline's sale: level 0 downline, level 1 upline, level 2 top upline;
   // every row freezes the code the order was closed with.
-  const team=await t.order(t.downline.affiliate,new Date("2026-10-06T00:00:00Z"));
+  const team=await t.historicOrder(t.downline,[[1,t.upline],[2,t.top]],new Date("2026-10-06T00:00:00Z"));
   expect(team.map(row=>[row.merchantLevel,row.affiliateId,row.referralCode])).toEqual([[0,t.downline.affiliate.id,t.downline.affiliate.code],[1,t.upline.affiliate.id,t.downline.affiliate.code],[2,t.top.affiliate.id,t.downline.affiliate.code]]);
+  // A new order after D-35 pays only the downline; no upline row is added.
+  const fresh=await t.order(t.downline.affiliate,new Date("2026-10-07T00:00:00Z"));
+  expect(fresh.map(row=>[row.merchantLevel,row.affiliateId,row.commissionAmountCents])).toEqual([[0,t.downline.affiliate.id,100]]);
   // A legacy flat commission predates merchant levels and stays null.
   const legacy=await db.affiliateCommission.create({data:{vendorId:t.vendor.id,affiliateId:t.upline.affiliate.id,monthKey:"2026-09",deduplicationKey:randomUUID(),referralCode:t.upline.affiliate.code,attributedAt:new Date("2026-09-01T00:00:00Z")}});
   expect(legacy.merchantLevel).toBeNull();

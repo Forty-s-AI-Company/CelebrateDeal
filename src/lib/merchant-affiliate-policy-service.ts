@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, calculateMerchantAffiliatePlan, type AffiliateCommissionLine } from "./affiliate-tier-policy";
+import { hasIgnoredLegacyUplines, parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, calculateMerchantAffiliatePlan, type AffiliateCommissionLine } from "./affiliate-tier-policy";
 import { buildCommissionDeduplicationKey } from "./affiliate-commission";
 import { appendCommissionLedgerEntry } from "./affiliate-commission-accounting";
 
@@ -63,7 +63,9 @@ export async function getMerchantAffiliatePolicy(db: PrismaClient, actor: Actor)
   return db.$transaction(async tx => {
     await assertManager(tx, actor);
     const state = await tx.merchantAffiliatePolicyState.findUnique({ where: { vendorId: actor.vendorId }, include: { activePolicy: true } });
-    return { revision: state?.revision ?? 0, policy: state?.activePolicy ? { id: state.activePolicy.id, version: state.activePolicy.version, terms: parseMerchantAffiliateTerms(state.activePolicy.terms) } : null };
+    // `ignoredLegacyUplines` lets the page say that a policy published before
+    // D-35 still lists upline levels which no longer pay anyone.
+    return { revision: state?.revision ?? 0, policy: state?.activePolicy ? { id: state.activePolicy.id, version: state.activePolicy.version, terms: parseMerchantAffiliateTerms(state.activePolicy.terms), ignoredLegacyUplines: hasIgnoredLegacyUplines(state.activePolicy.terms) } : null };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 
@@ -81,10 +83,9 @@ export async function freezeMerchantAffiliateCheckout(tx: Prisma.TransactionClie
   if (!affiliate) throw new MerchantAffiliatePolicyConflict("推薦身分已變更，請重新結帳。");
   const terms = parseMerchantAffiliateTerms(state?.activePolicy?.terms ?? fixedRateTerms(affiliate.commissionRateBps));
   if (order.currency !== terms.currency) throw new MerchantAffiliatePolicyDenied("付款幣別不符合佣金政策。");
-  const now = input.now ?? new Date();
   // Upline commission is disabled (D-35): freeze only the promoter, even when
   // the stored policy still lists legacy upline levels.
-  const recipients = await frozenTeamRecipients(tx, { vendorId: input.vendorId, affiliateId: affiliate.id }, UPLINE_LEVEL_LIMIT, now);
+  const recipients = await frozenPromoterRecipient(tx, { vendorId: input.vendorId, affiliateId: affiliate.id });
   const lines: AffiliateCommissionLine[] = order.items.map(item => ({ productId: Id.parse(item.productId), quantity: item.quantity, amountCents: item.lineTotalCents - (item.lineIndex === 0 ? (order.subtotalAmountCents - order.totalAmountCents) : 0) }));
   // Validate all frozen values, including a zero-cent prospective plan, without
   // consuming quantity: the paid transaction is the sole counter writer.
@@ -134,40 +135,16 @@ function frozenCheckoutReferralCode(metadata: Prisma.JsonValue | null) {
   return code && code.length <= 191 ? code : null;
 }
 
-/** Team upline commission is disabled (D-35); no upline level is ever frozen. */
-const UPLINE_LEVEL_LIMIT = 0;
-
 // Prospective fixed-rate checkouts also preserve the verified affiliate identity.
 function fixedRateTerms(rateBps: number) {
   return { schemaVersion: 1, currency: "TWD", maxTotalBps: 10000, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps }], uplines: [], productOverrides: [] };
 }
 
-/** Resolve a bounded, tenant-qualified chain without compressing missing levels. */
-async function frozenTeamRecipients(tx: Prisma.TransactionClient, input: { vendorId: string; affiliateId: string }, levelLimit: number, now: Date) {
-  // The promoter's affiliate was already verified active with its signed click;
-  // member/user availability never cuts the uplines off a sale it may still make.
+/** The only frozen recipient is the promoter (level 0). Team upline commission is
+ * disabled (D-35), so the upline chain is not read and cannot block a checkout.
+ * The promoter's active team membership is still recorded for audit. */
+async function frozenPromoterRecipient(tx: Prisma.TransactionClient, input: { vendorId: string; affiliateId: string }) {
+  // The promoter's affiliate was already verified active with its signed click.
   const membership = await tx.teamMembership.findFirst({ where: { vendorId: input.vendorId, affiliateId: input.affiliateId, status: "ACTIVE", leftAt: null }, select: { id: true, teamId: true } });
-  const recipients: Array<{ id: string; affiliateId: string; level: number; teamId: string | null; teamMembershipId: string | null }> = [{ id: randomUUID(), affiliateId: input.affiliateId, level: 0, teamId: membership?.teamId ?? null, teamMembershipId: membership?.id ?? null }];
-  const memberships = new Set<string>(membership ? [membership.id] : []), affiliates = new Set([input.affiliateId]);
-  let downline = membership?.id;
-  for (let level = 1; downline && level <= levelLimit; level += 1) {
-    const edges = await tx.teamMembershipRelationship.findMany({ where: { teamId: membership!.teamId, downlineMembershipId: downline, effectiveAt: { lte: now }, OR: [{ endedAt: null }, { endedAt: { gt: now } }] }, take: 2, select: { uplineMembershipId: true } });
-    if (!edges.length) break;
-    if (edges.length !== 1 || memberships.has(edges[0]!.uplineMembershipId)) throw new MerchantAffiliatePolicyConflict("團隊上線關係不一致。");
-    // Read the parent without availability filters so an unavailable upline
-    // still links the chain upward. Only a parent outside this tenant/team is
-    // an inconsistency; availability only decides whether this level is paid.
-    const parent = await tx.teamMembership.findFirst({ where: { vendorId: input.vendorId, teamId: membership!.teamId, id: edges[0]!.uplineMembershipId }, select: { id: true, status: true, leftAt: true, affiliateId: true, vendorMember: { select: { status: true, user: { select: { status: true } } } }, affiliate: { select: { vendorId: true, isActive: true } } } });
-    if (!parent) throw new MerchantAffiliatePolicyConflict("團隊上線目前無法確認。");
-    memberships.add(parent.id); downline = parent.id;
-    if (!parent.affiliateId) continue; // Keep this level's position; never compress a missing recipient.
-    if (parent.affiliate?.vendorId !== input.vendorId || affiliates.has(parent.affiliateId)) throw new MerchantAffiliatePolicyConflict("團隊受益人不一致。");
-    affiliates.add(parent.affiliateId);
-    // A deactivated affiliate, membership, member or user leaves this level
-    // vacant (not compressed); the chain still continues to the next upline.
-    const available = parent.affiliate.isActive && parent.status === "ACTIVE" && parent.leftAt === null && parent.vendorMember.status === "active" && parent.vendorMember.user.status === "active";
-    if (!available) continue;
-    recipients.push({ id: randomUUID(), affiliateId: parent.affiliateId, level, teamId: membership!.teamId, teamMembershipId: parent.id });
-  }
-  return recipients;
+  return [{ id: randomUUID(), affiliateId: input.affiliateId, level: 0, teamId: membership?.teamId ?? null, teamMembershipId: membership?.id ?? null }];
 }
