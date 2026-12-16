@@ -194,6 +194,8 @@ export async function readDashboardAnalyticsWindows(
 export type DashboardLivePerformance = {
   id: string;
   title: string;
+  /** 直播所屬的銷售專案（未歸屬為 null）；只用來決定排行連結是否會通到需專案範圍的頁面，不影響任何數字。 */
+  projectId: string | null;
   scheduledAt: Date;
   registrations: number;
   views: number;
@@ -210,6 +212,7 @@ export type DashboardLivePerformance = {
 type LivePerformanceRow = {
   id: string;
   title: string;
+  projectId: string | null;
   scheduledAt: Date;
   registrations: bigint | number | null;
   views: bigint | number | null;
@@ -232,7 +235,7 @@ export async function readDashboardLivePerformance(
   const take = Math.max(1, Math.min(50, Math.floor(limit)));
   const rows = await db.$queryRaw<LivePerformanceRow[]>(Prisma.sql`
     WITH recent AS (
-      SELECT l."id", l."title", l."scheduledAt"
+      SELECT l."id", l."title", l."projectId", l."scheduledAt"
       FROM "Live" l
       WHERE l."vendorId" = ${vendorId}
         AND l."status" IN ('scheduled', 'live', 'ended')
@@ -270,7 +273,7 @@ export async function readDashboardLivePerformance(
         AND co."isTestOrder" = false
       GROUP BY r."id"
     )
-    SELECT r."id", r."title", r."scheduledAt",
+    SELECT r."id", r."title", r."projectId", r."scheduledAt",
       COALESCE(regs."registrations", 0) AS "registrations",
       COALESCE(views."views", 0) AS "views",
       COALESCE(orders."paidOrders", 0) AS "paidOrders",
@@ -284,6 +287,7 @@ export async function readDashboardLivePerformance(
   return rows.map((row) => ({
     id: row.id,
     title: row.title,
+    projectId: row.projectId ?? null,
     scheduledAt: row.scheduledAt,
     registrations: toCount(row.registrations),
     views: toCount(row.views),

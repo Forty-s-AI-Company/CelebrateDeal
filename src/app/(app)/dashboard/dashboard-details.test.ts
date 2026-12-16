@@ -43,12 +43,18 @@ describe("dashboard details load", () => {
   });
 
   it("runs five measured reads and returns the chart, ranking and source data", async () => {
-    const live = { id: "live-1", title: "合成直播", scheduledAt: new Date("2026-12-10T12:00:00.000Z"), registrations: 3, views: 5, paidOrders: 1, revenueCents: 990_00 };
+    const live = { id: "live-1", title: "合成直播", projectId: "project-1", scheduledAt: new Date("2026-12-10T12:00:00.000Z"), registrations: 3, views: 5, paidOrders: 1, revenueCents: 990_00 };
     mocks.livePerformance.mockResolvedValue([live]);
     mocks.sources.mockResolvedValue({ promo: 1, utm: 0, direct: 2 });
     const result = await loadDashboardDetails({ vendorId: "wp02-synthetic-vendor", memberRole: "owner" });
     expect(result.measurement.readOperationCount).toBe(5);
-    expect(result.data).toMatchObject({ livePerformance: [live], registrationSources: { promo: 1, utm: 0, direct: 2 } });
+    expect(result.data).toMatchObject({ livePerformance: [live], registrationSources: { promo: 1, utm: 0, direct: 2 }, scopeProjectId: null });
+  });
+
+  it("returns the selected project for ranking links without narrowing any read", async () => {
+    const result = await loadDashboardDetails({ vendorId: "wp02-synthetic-vendor", memberRole: "owner", scopeProjectId: "project-1" });
+    expect(result.data).toMatchObject({ scopeProjectId: "project-1" });
+    expect(mocks.livePerformance).toHaveBeenCalledWith(expect.anything(), "wp02-synthetic-vendor", expect.any(Date));
   });
 
   it("returns an error result instead of partial data when a read fails", async () => {

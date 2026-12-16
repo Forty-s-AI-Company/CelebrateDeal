@@ -1,12 +1,14 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ auth: vi.fn(), load: vi.fn() }));
+const mocks = vi.hoisted(() => ({ auth: vi.fn(), load: vi.fn(), scope: vi.fn() }));
 vi.mock("@/lib/auth", () => ({ requireVendorContext: mocks.auth }));
+vi.mock("@/lib/sales-project-scope", () => ({ getSalesProjectScope: mocks.scope }));
 vi.mock("@/app/(app)/dashboard/dashboard-details", () => ({ loadDashboardDetails: mocks.load }));
 import { GET } from "./route";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.scope.mockResolvedValue({ projectId: null, projectName: null, isAggregate: false, isLegacyWorkspace: true });
   mocks.auth.mockResolvedValue({
     auth: { user: { id: "user-synthetic" }, member: { role: "owner" } },
     vendor: { id: "vendor-synthetic", supportEmail: "help@example.invalid", tracking: { googleTagManagerId: "GTM-SYNTHETIC" } },
@@ -18,7 +20,7 @@ it("uses only the authenticated tenant and returns a private read-only snapshot"
   mocks.load.mockResolvedValue(snapshot);
   const response = await GET(new Request("https://staging.example/api/dashboard/details?vendorId=foreign"));
   expect(mocks.load).toHaveBeenCalledWith({
-    vendorId: "vendor-synthetic", memberRole: "owner", diagnosticDelayMs: 0,
+    vendorId: "vendor-synthetic", memberRole: "owner", scopeProjectId: null, diagnosticDelayMs: 0,
   });
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
@@ -34,4 +36,12 @@ it("does not run detail reads for support users", async () => {
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   expect(mocks.load).not.toHaveBeenCalled();
   expect(await response.json()).toEqual({ error: "UNAVAILABLE" });
+});
+
+it("passes the selected project to the loader only for ranking links, resolved for the authenticated user and vendor", async () => {
+  mocks.scope.mockResolvedValue({ projectId: "project-synthetic", projectName: "合成專案", isAggregate: false, isLegacyWorkspace: false });
+  mocks.load.mockResolvedValue({ data: null, measurement: { readOperationCount: 0, totalDurationMs: 0, entries: [] } });
+  await GET(new Request("https://staging.example/api/dashboard/details?projectId=foreign"));
+  expect(mocks.scope).toHaveBeenCalledWith("user-synthetic", "vendor-synthetic");
+  expect(mocks.load).toHaveBeenCalledWith(expect.objectContaining({ vendorId: "vendor-synthetic", scopeProjectId: "project-synthetic" }));
 });

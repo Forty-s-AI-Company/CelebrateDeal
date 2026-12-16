@@ -48,7 +48,7 @@ async function tenant(label: string) {
 
 type Tenant = Awaited<ReturnType<typeof tenant>>;
 
-function createLive(t: Tenant, options: { title?: string; scheduledAt?: Date; status?: string } = {}) {
+function createLive(t: Tenant, options: { title?: string; scheduledAt?: Date; status?: string; projectId?: string } = {}) {
   return db.live.create({
     data: {
       vendorId: t.vendor.id,
@@ -59,6 +59,7 @@ function createLive(t: Tenant, options: { title?: string; scheduledAt?: Date; st
       scheduledAt: options.scheduledAt ?? daysAgo(1),
       status: options.status ?? "ended",
       streamMode: "vod",
+      projectId: options.projectId,
     },
   });
 }
@@ -345,6 +346,19 @@ describe("readDashboardLivePerformance（PostgreSQL）", () => {
       return rows.map((row) => row["QUERY PLAN"]).join("\n");
     });
     expect(plan).toContain("PaymentTransaction_vendorId_sourceLiveId_paid_idx");
+  });
+
+  it("回傳每場直播所屬專案（未歸屬為 null），不改變任何數字", async () => {
+    const t = await tenant("project-id");
+    const project = await db.salesProject.create({
+      data: { vendorId: t.vendor.id, name: "合成專案", slug: `dash-project-${randomUUID().slice(0, 8)}`, mode: "live_course", primaryFlow: "live", status: "published" },
+    });
+    const inProject = await createLive(t, { title: "專案內", scheduledAt: daysAgo(1), projectId: project.id });
+    const unattached = await createLive(t, { title: "未歸屬", scheduledAt: daysAgo(2) });
+    await order(t, { sourceLiveId: inProject.id, amount: 10_000 });
+    const rows = await readDashboardLivePerformance(db, t.vendor.id, now);
+    expect(rows.find((row) => row.id === inProject.id)).toMatchObject({ projectId: project.id, paidOrders: 1, revenueCents: 10_000 });
+    expect(rows.find((row) => row.id === unattached.id)).toMatchObject({ projectId: null, paidOrders: 0 });
   });
 
   it("依 limit 只取最近幾場", async () => {

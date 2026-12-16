@@ -33,6 +33,7 @@ function live(index: number, values: Partial<DashboardLivePerformance> = {}): Da
   return {
     id: `live-${index}`,
     title: `合成直播第 ${index} 場`,
+    projectId: null,
     scheduledAt: new Date(Date.UTC(2026, 11, 15 - index, 12)),
     registrations: 10,
     views: 20,
@@ -55,6 +56,7 @@ function data(overrides: Partial<DashboardDetailsData> = {}): DashboardDetailsDa
     upcomingLives: [],
     affiliates: [{ code: "KOL-A", name: "合成夥伴", _count: { clicks: 5 } }],
     usageLimit: { creditsUsed: 3_600, creditsLimit: 10_000, billingPlan: { name: "Growth" } },
+    scopeProjectId: null,
     isManager: true,
     ...overrides,
   };
@@ -93,6 +95,26 @@ describe("dashboard details view", () => {
     await act(async () => { conversion.click(); });
     expect(rankedTitles()).toEqual(["合成直播第 2 場", "合成直播第 1 場", "合成直播第 3 場"]);
     expect(container.textContent).toContain("50%");
+  });
+
+  it("links only lives of the selected project; other projects and unattached lives stay plain text (no 404)", async () => {
+    const lives = [
+      live(1, { paidOrders: 3, projectId: "project-a" }),
+      live(2, { paidOrders: 2, projectId: "project-b" }),
+      live(3, { paidOrders: 1, projectId: null }),
+    ];
+    await render(data({ livePerformance: lives, scopeProjectId: "project-a" }));
+    expect(rankedTitles()).toEqual(["合成直播第 1 場", "合成直播第 2 場", "合成直播第 3 場"]);
+    expect(container.querySelector("a[href='/lives/live-1/analytics']")).not.toBeNull();
+    expect(container.querySelector("a[href='/lives/live-2/analytics']")).toBeNull();
+    expect(container.querySelector("a[href='/lives/live-3/analytics']")).toBeNull();
+  });
+
+  it("keeps every ranking link when no project is selected (all-projects overview or legacy account)", async () => {
+    const lives = [live(1, { paidOrders: 3, projectId: "project-a" }), live(2, { paidOrders: 2, projectId: null })];
+    await render(data({ livePerformance: lives, scopeProjectId: null }));
+    expect(container.querySelector("a[href='/lives/live-1/analytics']")).not.toBeNull();
+    expect(container.querySelector("a[href='/lives/live-2/analytics']")).not.toBeNull();
   });
 
   it("does not link ranking rows for members without live management", async () => {

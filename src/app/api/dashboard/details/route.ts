@@ -1,4 +1,5 @@
 import { requireVendorContext } from "@/lib/auth";
+import { getSalesProjectScope } from "@/lib/sales-project-scope";
 import { loadDashboardDetails } from "@/app/(app)/dashboard/dashboard-details";
 import { parseDashboardDetailsDiagnosticDelay } from "@/app/(app)/dashboard/dashboard-details-diagnostic";
 
@@ -16,9 +17,12 @@ export async function GET(request: Request) {
   const diagnosticDelayMs = parseDashboardDetailsDiagnosticDelay(
     new URL(request.url).searchParams.get("e2eDashboardDetailsDelayMs") ?? undefined,
   );
+  // Only decides which ranking rows may link to project-scoped pages; no figure is filtered by it.
+  const scope = await getSalesProjectScope(auth.user.id, vendor.id);
   const result = await loadDashboardDetails({
     vendorId: vendor.id,
     memberRole,
+    scopeProjectId: scope.projectId,
     diagnosticDelayMs,
   });
   return Response.json(result, { headers });
