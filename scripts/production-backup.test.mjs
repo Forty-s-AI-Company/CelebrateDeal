@@ -12,6 +12,7 @@ import {
   AGGREGATES_SQL, ARTIFACT_DIRECTORY, POSTGRES_IMAGE, POSTGRES_IMAGE_DIGEST, RECEIPT_NAME, RECEIPT_SCHEMA, RECIPIENT_FILE,
   AGE_VERSION, RECIPIENT_PIN_VARIABLE, SNAPSHOT_SCRIPT, classifyDumpFailure, parseRecipient, recipientFileSha256, run, sourceSessionArgs, trigramOperatorSchema,
 } from "./production-backup.mjs";
+import { ALLOWED_ACTORS_VARIABLE } from "./production-dispatch-guard.mjs";
 
 // A12-01: repository variable the owner sets to `true` to let the daily schedule run.
 const SCHEDULE_FLAG_VARIABLE = "PRODUCTION_BACKUP_SCHEDULE_ENABLED";
@@ -274,6 +275,7 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
     // Exact: protected master, and a scheduled run only with the owner's opt-in variable.
     assert.equal(job.if, `\${{ github.ref == 'refs/heads/master' && github.ref_protected && (github.event_name == 'workflow_dispatch' || vars.${SCHEDULE_FLAG_VARIABLE} == 'true') }}`);
     assert.equal(job.name, undefined, "the jobs API must report the job id that production-migrate checks");
+    assert.equal(job["continue-on-error"], undefined, "a failed job, including a refused account check, fails the run");
   }
 
   // npm ci and third-party test dependencies run only in a job without environment or secrets.
@@ -281,7 +283,11 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
   assert.equal(contractJob.environment, undefined);
   const { if: contractIf, ...contractBody } = contractJob;
   assert.ok(contractIf, "the opt-in flag is read only by the job condition");
-  assert.doesNotMatch(JSON.stringify(contractBody), /secrets\.|vars\./u);
+  // N-1 (c): the account allowlist (scripts/production-dispatch-guard.test.mjs) is the only variable a step reads here.
+  const isGuard = (step) => step.run === "node scripts/production-dispatch-guard.mjs backup";
+  assert.doesNotMatch(JSON.stringify(contractBody), /secrets\./u);
+  assert.doesNotMatch(JSON.stringify(contractJob.steps.filter((step) => !isGuard(step))), /vars\./u);
+  assert.ok(contractJob.steps.findIndex(isGuard) < contractJob.steps.findIndex((step) => step.run === "npm ci --ignore-scripts"), "allowed account before npm ci");
   assert.ok(contractJob.steps.some((step) => step.run === "npm ci --ignore-scripts"));
   assert.ok(contractJob.steps.some((step) => /^node --test .*scripts\/production-backup\.test\.mjs .*scripts\/production-migrate\.test\.mjs/u.test(step.run ?? "")));
 
@@ -301,14 +307,16 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
   const secretRefs = [...source.matchAll(/secrets\.([A-Z0-9_]+)/gu)].map((match) => match[1]);
   assert.deepEqual([...new Set(secretRefs)], ["PRODUCTION_DATABASE_URL"]);
   const variableRefs = [...source.matchAll(/vars\.([A-Z0-9_]+)/gu)].map((match) => match[1]);
-  assert.deepEqual([...new Set(variableRefs)].sort(), [SCHEDULE_FLAG_VARIABLE, RECIPIENT_PIN_VARIABLE].sort());
+  assert.deepEqual([...new Set(variableRefs)].sort(), [SCHEDULE_FLAG_VARIABLE, RECIPIENT_PIN_VARIABLE, ALLOWED_ACTORS_VARIABLE].sort());
   const backupIndex = steps.findIndex((step) => step.run === "node scripts/production-backup.mjs");
   assert.ok(backupIndex > 0);
   assert.deepEqual(steps[backupIndex].env, {
     PRODUCTION_DATABASE_URL: "${{ secrets.PRODUCTION_DATABASE_URL }}",
     [RECIPIENT_PIN_VARIABLE]: `\${{ vars.${RECIPIENT_PIN_VARIABLE} }}`,
   });
-  assert.ok(steps.every((step, index) => index === backupIndex || !/secrets\.|vars\./u.test(JSON.stringify(step))));
+  assert.ok(steps.every((step, index) => index === backupIndex || isGuard(step) || !/secrets\.|vars\./u.test(JSON.stringify(step))));
+  assert.ok(steps.every((step) => !/secrets\./u.test(JSON.stringify(step)) || steps.indexOf(step) === backupIndex));
+  assert.ok(steps.findIndex(isGuard) >= 0 && steps.findIndex(isGuard) < steps.findIndex((step) => step.env?.PG_DIGEST), "allowed account before anything is fetched or the secret is read");
   const preload = steps.findIndex((step) => step.env?.PG_DIGEST);
   assert.ok(preload >= 0 && preload < backupIndex, "image and age are fetched before credentials");
   assert.equal(steps[preload].env.PG_DIGEST, POSTGRES_IMAGE_DIGEST);
@@ -328,6 +336,6 @@ test("workflow is the pinned backup path: manual or opt-in schedule, protected m
 
   const actionUses = [...source.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+).*$/gmu)].map((match) => match[1]);
   assert.ok(actionUses.length >= 3 && actionUses.every((value) => /@[a-f0-9]{40}$/u.test(value)));
-  assert.doesNotMatch(source, /pull_request|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall/iu);
+  assert.doesNotMatch(source, /pull_request|workflow_call|secrets:\s*inherit|toJSON\(secrets\)|pg_dumpall|continue-on-error/iu);
   assert.equal(source.match(/^\s*schedule:/gmu)?.length, 1, "the one opt-in schedule only");
 });

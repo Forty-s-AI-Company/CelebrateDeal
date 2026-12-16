@@ -5,7 +5,9 @@
   - `.github/workflows/production-deploy.yml`（Actions 名稱「Production deploy」）
   - `.github/workflows/production-rollback.yml`（Actions 名稱「Production rollback」）
   - `.github/workflows/production-backup.yml`（加上每日排程，預設關閉，見第 6 節）
+  - `.github/workflows/production-migrate.yml`（觸發者名單與確認字串同 2.1；步驟見 `docs/production-database-runbook.md` §5.1）
 - 腳本：`scripts/production-deploy.mjs`（測試：`scripts/production-deploy.test.mjs`、`scripts/production-deploy-workflow.test.mjs`）
+- 觸發者檢查：`scripts/production-dispatch-guard.mjs`（測試：`scripts/production-dispatch-guard.test.mjs`；2026-12-16 owner 決定 N-1 選 (c)，見 2.1）
 - 相關文件：`docs/launch/production-cutover-runbook.md`（第一次切換的 S0～S11）、`docs/runbooks/release-rehearsal.md`（測試站演練）、`docs/operations/production-backup-restore-runbook.md`（備份）、`docs/production-database-runbook.md` §5、§8（migration 與資料庫回滾）
 
 ## 這份文件在做什麼
@@ -15,7 +17,9 @@
 - **部署**：把指定的 master commit 建成正式站部署；選 `switch` 時再把正式網址切過去並檢查。
 - **回滾**：把正式網址切回之前的某個部署並檢查。**只回滾程式，不回滾資料庫。**
 
-兩個 workflow 都只能由人手動觸發、只能從受保護的 `master` 跑，而且每次都要 owner 在 GitHub 按【核准】才會動正式環境。workflow 檔案本身無法略過這個核准。
+兩個 workflow 都只能由人手動觸發、只能從受保護的 `master` 跑，而且只有名單上的帳號、輸入正確的確認字串才會往下跑（見 2.1）。
+
+GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required reviewer，所以目前**沒有【核准】關卡**：觸發者名單和確認字串是動到正式環境前唯一的人為關卡。下面步驟表裡的【核准】只在 owner 之後真的設了 required reviewer 時才會出現（workflow 檔案無法略過它）；沒設時 job 不會停下來等。
 
 畫面與紀錄只會出現固定代碼、commit SHA、Vercel 部署 ID 與部署網址；不會出現 token、連線字串或資料。
 
@@ -26,7 +30,7 @@
 | 正式網址（固定網址） | `celebratedeal.carry-digital-nomad.in.net`。寫死在 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`；要換網域必須開 PR |
 | 部署 | Vercel 正式專案 `celebrate-deal` 裡的一次建置，ID 長得像 `dpl_…`。建好不代表有人看得到；正式網址指向它才算上線 |
 | 切換 | 把正式網址指到某個部署。部署和回滾 workflow 都是用「切換」完成的 |
-| 【核准】 | GitHub `production` environment 的 required reviewer（owner）在 run 頁面按 **Review deployments → Approve** |
+| 【核准】 | GitHub `production` environment 的 required reviewer（owner）在 run 頁面按 **Review deployments → Approve**。**目前沒有設定**（第 2 節 #3），這一步不會出現 |
 | 可回滾的部署 | Vercel 正式專案中、建置成功（READY）、由「Production deploy」建立（分支 `production-deploy/<8 碼>`）、commit 在受保護 master 上且包含 #485，**而且建立時間不早於「最早可回滾時間」**的部署。2026-07-24 的舊部署（`dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`）永遠不行 |
 | 最早可回滾時間 | `production` environment variable `PRODUCTION_ROLLBACK_NOT_BEFORE`（UTC，例如 `2027-01-05T03:12:45.000Z`）。Vercel 的部署在建置時就把當時的正式環境變數（金鑰）固定下來了；切換手冊 S8 換根金鑰之前建的部署（S7 那個）帶的是「視為已外洩」的舊金鑰，不能再公開。這個時間之前建立的部署，回滾、`previous`、部署失敗時的自動切回都一律拒絕。**沒設定時，回滾與 `switch` 部署一律停止**（`skip` 不受影響） |
 
@@ -36,13 +40,47 @@
 
 | # | 項目 | 在哪裡 | 說明 |
 |---|---|---|---|
+| 0 | repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` | GitHub → Settings → Secrets and variables → Actions → **Variables** 分頁 → Repository variables → New repository variable（是 repository variable，不是 environment variable，也不是 secret；**不要**在 `production` environment 或組織層級再設同名的 variable） | 值填 **owner 的 GitHub 帳號名稱**（倉庫擁有者帳號的 login，就是 GitHub 右上角頭像選單顯示的名稱，不是 Email）。要允許多個帳號時用逗號分隔，例如 `帳號一,帳號二`。**沒設、空白或格式不對時，部署、回滾、migration、手動備份一律拒絕**（見 2.1） |
 | 1 | environment secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` | GitHub → Settings → Environments → `production` → Environment secrets | Vercel → Account Settings → Tokens → Create，Scope 選 `a25814740s-projects`，設到期日（建議 1 年）。**請另外建一把，不要沿用測試站的 `VERCEL_STAGING_DEPLOY_TOKEN`**，方便之後單獨撤銷。不要設成 repository secret |
 | 2 | environment variable `VERCEL_PRODUCTION_PROJECT_ID` | 同上 → Environment variables | Vercel → `celebrate-deal` → Settings → General → Project ID（`prj_…`）。腳本會再向 Vercel 查一次專案名稱 `celebrate-deal` 的 ID，兩者不同就停止，所以填錯不會部署到別的專案 |
-| 3 | `production` environment 的 required reviewer | 同上 → Deployment protection rules | 2026-12-12 查證（A13-06）：**目前沒有** required reviewer，只有 branch policy。組織是 Team 方案、repo 平常為 private，GitHub 不提供這項保護；設定正式 secret 前要先決定替代做法（見 work-queue C 段 N-1）。沒有 reviewer 時 workflow 不會停下來等核准 |
+| 3 | `production` environment 的保護設定 | 同上 → Deployment protection rules／Deployment branches and tags | **目前沒有核准關卡**：Team 方案＋私人倉庫無法設 required reviewer（2026-12-12 查證，A13-06），workflow 不會停下來等核准；替代做法是 2.1 的觸發者名單＋確認字串（2026-12-16 owner 決定 N-1 選 (c)）。**Deployment branches 必須維持只允許 protected branches（目前只有 `master`）**，這是 2.1 的前提：其他分支的 run 拿不到正式 secret。**不要替 `master` 以外的分支加保護規則**（否則那些分支也會被放行）；更穩的做法是改成「Selected branches：只有 `master`」 |
 | 4 | （建議）關閉 Vercel 自動指派正式網域 | Vercel → `celebrate-deal` → Settings → Environments → Production（以畫面實際名稱為準，例如「Auto-assign Custom Production Domains」） | 部署請求已帶 `autoAssignCustomDomains: false`（等同 CLI 的 `--skip-domain`），這是雙重保險：萬一 Vercel 忽略這個欄位，也不會在建置完成時自動公開。workflow 在建置完成後會檢查新部署除了 Vercel 自己產生、受登入保護的網址以外沒有任何網域，有就以 `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED` 停止 |
 | 5 | 確認正式網域 | — | 若正式網域不是 `celebratedeal.carry-digital-nomad.in.net`，告訴主對話開 PR 更新 `PRODUCTION_ALIAS_HOST`（切換手冊第 3 節第 5 項） |
 | 6a | environment variable `PRODUCTION_ROLLBACK_NOT_BEFORE` | GitHub → Settings → Environments → `production` → Environment variables | **切換手冊 S8 完成後**（S8 重新部署 READY、驗收通過）設定：值填 S8 那次「Production deploy」Summary「新部署」那一行的**建立時間**（`…Z`，照抄）。之後每次換正式金鑰（`CSRF_SECRET`、`JOB_SECRET` 等根金鑰）或資料庫還原到新專案，都要在新部署 READY 後把它改成新部署的建立時間（見 5.1）。格式不對或是未來時間會以 `PRODUCTION_ROLLBACK_FLOOR_INVALID` 停止 |
 | 6 | （選用）repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` | GitHub → Settings → Secrets and variables → Actions → Variables（repository，不是 environment） | 設成 `true` 才會開始每日自動備份，見第 6 節 |
+
+### 2.1 誰可以觸發（觸發者名單與確認字串）
+
+2026-12-16 owner 決定（C-27／work-queue C 段 N-1 選 (c)）：既然沒有【核准】關卡，就改成「限定觸發者＋手動輸入確認字串」。
+
+| 項目 | 規則 |
+|---|---|
+| 適用的 workflow | Production deploy、Production rollback、Production migrate、Production backup |
+| 觸發者名單 | repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS`（第 2 節 #0）。手動 Run workflow 的 run（以及它的每一次重跑）要**兩個帳號都在名單上**：第一次按下 Run workflow 的人（`github.actor`，重跑時不會變），和這一次按下 Run 或 Re-run 的人（`github.triggering_actor`）。所以名單外的人不能重跑 owner 的 run，名單上的帳號重跑名單外的人發起的 run 也會被擋。比對整個帳號名稱（不分大小寫，因為 GitHub 帳號名稱本身不分大小寫），不是「包含」：名單有 `abc-admin` 不代表 `abc` 可以跑。名單裡有任何一項不是合法的 GitHub 帳號名稱（例如 `*`、空格、`@`），整份名單視為無效，一律拒絕 |
+| 確認字串 | Production deploy 的 `confirm` 必須完全等於 `部署正式站`；Production rollback 必須完全等於 `回滾正式站`；Production migrate 在 `mode=deploy` 時必須完全等於 `套用正式站資料庫變更`（`mode=status` 只讀，不用填）。前後不能有空白或其他字，也沒有預設值。Production backup 沒有確認欄位（不改變正式環境，只產生加密備份） |
+| 在哪裡擋 | deploy、rollback、migrate 的第一個 job `authorize` 不在 `production` environment、不讀任何 secret，只做這個檢查；後面每個 job 都 `needs` 它。另外，拿正式 secret 或會寫入的 job（`migration-check`、`create-ref`、`deploy`、`rollback`、`migrate`、備份的 `contract` 與 `backup`）開頭會再檢查一次（在 `npm ci` 與讀 secret 之前），因為 GitHub 的「Re-run failed jobs」不會重跑已經成功的 `authorize`。擋下時什麼都沒有變動 |
+| 排程備份 | 排程觸發的備份，第一次執行**不檢查名單**：GitHub 把排程 run 的觸發者記成「最後改過 cron 那一行（或改過預設分支、重新啟用 workflow）的人」，不是真的有人按下執行，檢查它只會讓排程莫名被擋。排程本來就受 `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 與受保護 master 控制。**排程 run 被重跑時（第 2 次以後）要檢查重跑的人**（`github.triggering_actor`）；排程 run 的 `github.actor` 仍是改過 cron 的人，所以這時不看它 |
+
+擋下時的代碼（在 `authorize` job 或各 job 開頭的「Only allowed accounts…」步驟）：
+
+| 代碼 | 意思 | 怎麼辦 |
+|---|---|---|
+| `PRODUCTION_DISPATCH_ACTORS_NOT_SET` | 還沒設定 `PRODUCTION_DEPLOY_ALLOWED_ACTORS`（或是空的） | owner 照第 2 節 #0 設定後重新 Run workflow |
+| `PRODUCTION_DISPATCH_ACTORS_INVALID` | 名單格式不對 | owner 改成只有帳號名稱、用逗號分隔 |
+| `PRODUCTION_DISPATCH_ACTOR_NOT_ALLOWED` | 按下執行或重跑的帳號，或第一次發起這個 run 的帳號，不在名單裡（訊息會說是哪一個） | 由名單上的帳號（owner）重新 Run workflow；不要重跑別人發起的 run，也不要為了讓別人能跑而臨時加名單 |
+| `PRODUCTION_DISPATCH_CONFIRM_MISMATCH` | 確認字串不對 | 重新 Run workflow，`confirm` 完整輸入上面的字串（重跑會沿用原本輸入的值，所以要重新 Run，不是 Re-run） |
+| `PRODUCTION_DISPATCH_MODE_INVALID` | migrate 的 `mode` 不是 `status` 或 `deploy` | 交給工程 |
+| `PRODUCTION_DISPATCH_EVENT_REFUSED`、`PRODUCTION_DISPATCH_ATTEMPT_INVALID`、`PRODUCTION_DISPATCH_KIND_INVALID` | 不是預期的觸發方式，或 workflow 設定錯誤 | 交給工程 |
+
+**這個做法的限制（請 owner 知道）：**
+
+- 它只防「誤按」和「名單外的其他協作者」。**擋不住用 owner 帳號登入的人**：任何拿到 owner 帳號 session、token，或用 owner 的 `gh` 登入的程式（包含 AI 代理），都能通過名單檢查，確認字串也寫在這份文件裡，不是密碼。
+- 因此規則不變：**AI 代理（主對話、工程代理）沒有 owner 當次明確授權，不得觸發或重跑 Production deploy、Production rollback、Production backup、Production migrate。** 名單檢查只是多一道防誤觸，不是授權。
+- 名單本身是 repository variable：有倉庫 admin 權限的人可以改它，所以 admin 權限只給 owner。改 workflow 檔案本身則要經 PR 合併到受保護的 master。
+- **前提**：`production` environment 的 Deployment branches 要維持「只允許 protected branches（`master`）」（第 2 節 #3）。名單檢查寫在 workflow 檔案裡，只有受保護 master 上的版本才可信；其他分支的 run 必須拿不到正式 secret。因此不要替 `master` 以外的分支加保護規則。
+- **不要**在 `production` environment 或組織（organization）層級設同名的 `PRODUCTION_DEPLOY_ALLOWED_ACTORS`：在 `production` environment 裡執行的 job 會優先讀 environment 的值，兩邊不一致會讓檢查結果混亂。名單只放 repository variable。
+- **不要重跑別人發起的 run**（即使你在名單上，workflow 也會擋；要跑就自己重新 Run workflow）。
+- 若 owner 之後改用能設 required reviewer 的方案（例如倉庫公開或升級方案），可以在 `production` environment 加上 reviewer，兩道關卡會同時生效。
 
 `PRODUCTION_DATABASE_URL`（`production` environment secret）沿用備份與 migration 的設定，部署 workflow 只用它做唯讀的 migration 狀態檢查。
 
@@ -64,10 +102,10 @@
 | # | 誰 | 做什麼 | 預期看到 |
 |---|---|---|---|
 | 1 | 主對話 | 確認要部署的 commit：必須在 master 上、包含 #485。若這個 commit 帶有新的 migration，先照 `docs/production-database-runbook.md` §5.1 跑「Production backup」→「Production migrate」（status → deploy → status） | — |
-| 2 | 主對話或 owner | Actions → Production deploy → Run workflow，branch 選 `master`，`sha` 填完整 40 碼，`alias_mode` 選 `skip` 或 `switch` | run 開始；`preflight` job 約 30 秒，印 `PRODUCTION_PREFLIGHT_OK sha=… ref=production-deploy/…` |
-| 3 | **owner【核准 1】** | `migration-check` job 停在「Waiting for review」→ Approve | 約 2～4 分鐘（含安裝）。最後一行 `PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE`。這一步只讀資料庫，不會套用任何 migration；拿著資料庫 secret 執行的檢查程式一律是受保護 master 的版本，只有 `prisma/migrations` 與 `schema.prisma` 取自要部署的 commit |
+| 2 | owner（主對話只在 owner 當次明確授權後） | Actions → Production deploy → Run workflow，branch 選 `master`，`sha` 填完整 40 碼，`alias_mode` 選 `skip` 或 `switch`，`confirm` 輸入 `部署正式站` | run 開始；`authorize` job 印 `PRODUCTION_DISPATCH_ALLOWED workflow=deploy`（不在名單或字串不對就在這裡停，見 2.1）；`preflight` job 約 30 秒，印 `PRODUCTION_PREFLIGHT_OK sha=… ref=production-deploy/…` |
+| 3 | —（目前沒有核准關卡；只有 owner 日後設了 required reviewer 時，這裡才會停在「Waiting for review」等 owner【核准 1】） | `migration-check` job 自動執行 | 約 2～4 分鐘（含安裝）。最後一行 `PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE`。這一步只讀資料庫，不會套用任何 migration；拿著資料庫 secret 執行的檢查程式一律是受保護 master 的版本，只有 `prisma/migrations` 與 `schema.prisma` 取自要部署的 commit |
 | 4 | — | `create-ref` 自動執行 | `PRODUCTION_DEPLOY_REF_READY ref=production-deploy/<8 碼> created=true`（重跑時 `created=false`） |
-| 5 | **owner【核准 2】** | `deploy` job 停在「Waiting for review」→ Approve | 見下方 |
+| 5 | —（同上；設了 required reviewer 時才有 owner【核准 2】） | `deploy` job 自動執行 | 見下方 |
 | 6 | 主對話 | 看 run 頁面的 Summary「正式站部署」，把結果記到第 7 節的紀錄表 | — |
 
 `deploy` job 依序：
@@ -130,8 +168,8 @@
 | # | 誰 | 做什麼 | 預期看到 |
 |---|---|---|---|
 | 1 | 主對話 | 決定目標：優先用部署 Summary 的「切換前固定網址指向」那個 ID；也可以填 `previous` | — |
-| 2 | 主對話或 owner | Actions → Production rollback → Run workflow，branch 選 `master`，`target` 填 `dpl_…` 或 `previous` | — |
-| 3 | **owner【核准】** | `rollback` job → Approve | 約 1～4 分鐘 |
+| 2 | owner（主對話只在 owner 當次明確授權後） | Actions → Production rollback → Run workflow，branch 選 `master`，`target` 填 `dpl_…` 或 `previous`，`confirm` 輸入 `回滾正式站` | `authorize` job 印 `PRODUCTION_DISPATCH_ALLOWED workflow=rollback`（不在名單或字串不對就在這裡停，見 2.1） |
+| 3 | —（目前沒有核准關卡；設了 required reviewer 時才有 owner【核准】） | `rollback` job 自動執行 | 約 1～4 分鐘 |
 | 4 | 主對話 | 看 Summary「正式站程式回滾」，記到第 7 節 | 結果 `ROLLED_BACK`（已切換並檢查通過）或 `ALREADY_ON_TARGET`（本來就指向它，只做檢查） |
 
 `job` 會先把「回滾前正式網址指向的部署」寫進 log（`PRODUCTION_ALIAS_BEFORE dpl_…`）、Summary 與收據，再切換。
@@ -185,18 +223,18 @@
 
 部署與回滾共用排隊群組 `production-release`，同一時間只跑一個；GitHub 只保留一筆「排隊中」，新排進來的會取消舊的那筆。
 
-- 部署還在等【核准】時，那個 run 已經佔住群組，回滾會排在後面等。急著回滾時，先到那個部署 run 按 **Cancel workflow**（或在核准畫面 Reject），回滾就會開始。
+- 部署 run 進行中時，它已經佔住群組，回滾會排在後面等。目前沒有核准關卡，部署不會停下來等人，通常跑完回滾就會開始；不要為了插隊去取消正在切換正式網址的部署（取消後狀態不明，見 5.2）。若 owner 日後設了 required reviewer，部署停在等【核准】時可以在那個 run 按 **Cancel workflow**（或在核准畫面 Reject）讓回滾先開始。
 - **回滾排隊中時不要再觸發部署**：群組只保留一筆排隊中的 run，新觸發的部署會把排隊中的回滾取消掉。
 - 和「Production migrate」不是同一個群組：不要在部署 run 進行中跑 migration。
 
 ## 6. 正式站備份排程（production-backup.yml）
 
 - 排程：每天台灣時間 03:17（UTC 19:17）。避開整點，GitHub 在整點常延遲。
+- 觸發者名單（2.1）：手動 Run workflow 時，發起的人與這次按下的人都要在 `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 名單上；重跑排程 run 時，重跑的人要在名單上；排程的第一次執行不檢查名單。沒設名單時，手動備份與重跑一律拒絕，但排程備份照常（仍要 `PRODUCTION_BACKUP_SCHEDULE_ENABLED=true`）。
 - **預設不會真的跑**：只有 repository variable `PRODUCTION_BACKUP_SCHEDULE_ENABLED` 等於 `true` 時，排程觸發的 run 才會執行；否則兩個 job 都被略過（run 列表會出現一筆 skipped，不佔 runner 時間）。手動 Run workflow 不受影響。
 - 開啟：owner 到 GitHub → Settings → Secrets and variables → Actions → Variables → New repository variable，名稱 `PRODUCTION_BACKUP_SCHEDULE_ENABLED`，值 `true`。關閉：刪除它或改成其他值。
-- **排程的 run 也要【核准】**：`backup` job 在 `production` environment，required reviewer 一樣要按 Approve，workflow 無法略過。沒人核准時 run 會一直等（最長 30 天後失效），也不會有備份。要「每天自動、不用按」，owner 需要另外決定 environment 的保護設定（例如另開一個只給備份用、沒有 reviewer 的 environment），這會降低保護，本次不做。
-- 等待核准中的排程 run 會佔住 `production-backup` 群組：這時手動觸發的備份會排在它後面。要手動備份前，先核准或取消那筆排程 run。
-- 排程沒開時，每天 03:17 仍會出現一筆被略過（skipped）的 run，它也會短暫進入 `production-backup` 排隊群組。萬一那時剛好有一筆手動備份在等核准、另一筆在排隊，排隊的那筆可能被取消；看到被取消就重新觸發一次即可。
+- **目前沒有核准關卡**：`backup` job 在 `production` environment，但這個 environment 沒有 required reviewer（見第 2 節 #3），所以排程開啟後每天會自動跑完，不用人按；名單＋確認字串的做法見 2.1。若 owner 日後設了 required reviewer，排程的 run 也會停下來等【核准】（workflow 無法略過），沒人核准就不會有備份，等待中的 run 也會佔住 `production-backup` 群組，手動備份會排在它後面。
+- 排程沒開時，每天 03:17 仍會出現一筆被略過（skipped）的 run，它也會短暫進入 `production-backup` 排隊群組。萬一那時剛好有一筆手動備份在跑、另一筆在排隊，排隊的那筆可能被取消；看到被取消就重新觸發一次即可。
 - 費用：倉庫是私人時，每次真的執行的 run 都會用 Actions 分鐘（`contract` 約 2～3 分鐘＋`backup` 約 3～5 分鐘，一天約 5～8 分鐘，一個月約 150～250 分鐘）。公開倉庫不計費。
 - GitHub 會在倉庫 60 天沒有活動時自動停用排程，屆時要到 Actions 頁面重新啟用。
 - 排程產生的備份 run 一樣可以當 `Production migrate` 的 `backup_run_id`（`verifyBackupRun` 接受 `schedule`），但仍限 24 小時內。
@@ -205,7 +243,7 @@
 
 每跑一次填一列（從 Summary 抄，不貼連線字串或資料）。
 
-| 日期 | workflow | run id | commit | 模式／目標 | 切換前部署 | 新部署／回滾目標 | 結果 | 核准者 | 備註 |
+| 日期 | workflow | run id | commit | 模式／目標 | 切換前部署 | 新部署／回滾目標 | 結果 | 觸發者（owner 授權紀錄） | 備註 |
 |---|---|---|---|---|---|---|---|---|---|
 | （尚未執行） | | | | | | | | | |
 
@@ -218,6 +256,6 @@
 | 沒有比對 GitHub 上 Vercel 的部署紀錄 | 測試站會比對 `vercel[bot]` 在 GitHub 的部署紀錄；正式站的部署是這個 workflow 用自己的 token 向 Vercel 建立的，Vercel API 的回答（專案、target、commit、分支）就是依據，所以沒有再加這道 |
 | `production-deploy/*` 分支 | 和測試站的 `staging-deploy/*` 一樣，每次部署建立一個分支；目前不會自動清理（正式站部署次數少）。`vercel.json` 的 `git.deploymentEnabled` 已加上 `"production-deploy/**": false`，推這種分支不會讓 Vercel 用 Preview 環境變數自動建置（測試站的 `staging-deploy/*` 不受影響）。Vercel 文件說這個設定只管 Git push 觸發的自動部署，外部流程用 API 建的部署不受影響；若第一次 S7 反而在建立部署時就被拒絕（`VERCEL_DEPLOY_CREATE_REJECTED`），或請求被接受、部署卻被標成取消（`VERCEL_DEPLOY_NOT_READY (readyState=CANCELED)`），正式網址都不受影響，開 PR 把這一行拿掉即可。注意 `vercel.json` 是依「被部署的 commit」生效：部署這個設定合併前的 commit 時，Git Preview 仍可能被觸發 |
 | migration 檢查用哪一版的程式 | `migration-check` 拿著正式資料庫 secret，所以執行的檢查程式、Prisma CLI 與防護一律是受保護 master 最新版；只有 `prisma/migrations` 與 `prisma/schema.prisma` 取自要部署的 commit |
-| 「切換」不是 Vercel 的 Promote | workflow 只移動正式網址這一個 alias，Vercel 介面上的「目前 Production 部署」（Current）停在最後一次 Promote 的部署（S11 那個）。因此：(1) 之後在 Vercel 新增任何網域（例如 `www`），都要在**指定部署**的 Domains 頁面指派，不要從專案 Domains 新增後讓 Vercel 自動指向 Current；(2) 不要用 Vercel 介面的 Instant Rollback 或 Promote（它們以 Current 為準，也不會經過核准與檢查），一律用這兩個 workflow；(3) S11 Promote 時，專案其他正式網域（例如 `celebrate-deal.vercel.app`）也會指向 S8 部署，之後不會跟著 workflow 移動，建議 owner 在 S11 時把 `celebrate-deal.vercel.app` 從專案網域移除或改成轉址到正式網址 |
+| 「切換」不是 Vercel 的 Promote | workflow 只移動正式網址這一個 alias，Vercel 介面上的「目前 Production 部署」（Current）停在最後一次 Promote 的部署（S11 那個）。因此：(1) 之後在 Vercel 新增任何網域（例如 `www`），都要在**指定部署**的 Domains 頁面指派，不要從專案 Domains 新增後讓 Vercel 自動指向 Current；(2) 不要用 Vercel 介面的 Instant Rollback 或 Promote（它們以 Current 為準，也不會經過觸發者名單與檢查），一律用這兩個 workflow；(3) S11 Promote 時，專案其他正式網域（例如 `celebrate-deal.vercel.app`）也會指向 S8 部署，之後不會跟著 workflow 移動，建議 owner 在 S11 時把 `celebrate-deal.vercel.app` 從專案網域移除或改成轉址到正式網址 |
 | Cloudflare 擋檢查請求 | 正式網址經過 Cloudflare 橘雲代理（O-7）。GitHub runner 的 IP 打 `/api/health`、`/login` 可能被 Bot Fight Mode 或 WAF 挑戰（403／503 HTML），這會讓 `switch` 每次都檢查失敗並自動切回。workflow 把這種回應判成 `PRODUCTION_SMOKE_EDGE_CHALLENGED`（回應帶 `cf-mitigated`，或 `server: cloudflare` 加上 HTML 且沒有 `x-vercel-id`／`x-vercel-error`），和程式本身的錯誤分開。經過橘雲代理後所有回應都帶 `server: cloudflare`，所以 Vercel 或程式自己回的錯誤頁（帶 `x-vercel-*`）仍歸為一般的 smoke 失敗。檢查請求的 User-Agent 固定為 `celebratedeal-production-smoke/1`。**第一次 `switch` 之前**，owner 在 Cloudflare → Security → Events 確認這兩個路徑不會挑戰 GitHub runner；需要時加一條只針對這兩個路徑的略過規則（例如 URI Path 等於 `/api/health` 或 `/login`，且 User-Agent 等於上面的值）。User-Agent 可以被偽造，所以這條規則只放寬這兩個唯讀路徑，不要放寬整個網站 |
 | 第一次正式執行 | 以上都只有單元測試與結構測試；第一次在正式站執行（切換手冊 S7）時，主對話要和 owner 一起看每一步 |

@@ -4,9 +4,17 @@ name: Production deploy
 # project `celebrate-deal`. Never runs on its own. Runbook:
 # docs/runbooks/production-deploy-rollback.md (cutover: docs/launch/production-cutover-runbook.md S7).
 #
+#   authorize        No environment, no secret. The user who dispatched the run
+#                    (github.actor) and the one who started this attempt
+#                    (github.triggering_actor) are both in the repository variable
+#                    PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused) and `confirm` is
+#                    exactly 部署正式站 (scripts/production-dispatch-guard.mjs). Every
+#                    later job needs it, and each job below that writes or holds a
+#                    Production secret repeats the check first: "Re-run failed jobs"
+#                    does not re-run a job that already succeeded.
 #   preflight        No environment, no secret. The requested commit is on protected
 #                    master and contains #485 (scripts/production-deploy.mjs preflight).
-#   migration-check  `production` environment (owner approval #1), PRODUCTION_DATABASE_URL.
+#   migration-check  `production` environment, PRODUCTION_DATABASE_URL.
 #                    Runs protected master's `scripts/production-migrate.mjs status`
 #                    (read-only; the guards that hold the DB secret are always master's)
 #                    against the requested commit's prisma/migrations and schema: the
@@ -15,7 +23,7 @@ name: Production deploy
 #                    database. Anything else stops here: run Production migrate (backup
 #                    first) and dispatch again.
 #   create-ref       refs/heads/production-deploy/<sha8> at that commit (contents: write).
-#   deploy           `production` environment (owner approval #2), VERCEL_PRODUCTION_DEPLOY_TOKEN
+#   deploy           `production` environment, VERCEL_PRODUCTION_DEPLOY_TOKEN
 #                    and VERCEL_PRODUCTION_PROJECT_ID (+ PRODUCTION_ROLLBACK_NOT_BEFORE for
 #                    switch: the oldest deployment the alias may ever move back to,
 #                    cutover S8). Production deployment with
@@ -27,8 +35,13 @@ name: Production deploy
 #                    it back. alias_mode=skip (default): only records what the alias
 #                    serves; nothing public changes (cutover S7/S8).
 #
-# Manual only, protected master only. The required reviewers of the `production`
-# environment are configured by the owner in GitHub; this file cannot skip them.
+# Manual only, protected master only, allowed accounts only (N-1 (c), owner
+# 2026-12-16). GitHub Team + private repository cannot require reviewers on the
+# `production` environment, so the allowlist and the typed confirmation are the
+# only gate before Production: they stop mistakes and other collaborators, not
+# someone signed in as an allowed account. AI agents never dispatch or re-run
+# this workflow without the owner's explicit approval. If the owner later adds
+# required reviewers to the environment, this file cannot skip them.
 # The database secret and the Vercel token never share a job, and the job holding
 # the token installs no npm package. Inputs reach steps only as env.
 # Shares its concurrency group with production-rollback.yml: one release at a time.
@@ -47,6 +60,10 @@ on:
         options:
           - skip
           - switch
+      confirm:
+        description: 確認：請完整輸入「部署正式站」（不符就在動到正式環境前停止）
+        required: true
+        type: string
 
 permissions: {}
 
@@ -55,7 +72,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  authorize:
+    if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout protected dispatch guard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs deploy
+
   preflight:
+    needs: authorize
     if: ${{ github.repository == 'Forty-s-AI-Company/CelebrateDeal' && github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -86,7 +132,7 @@ jobs:
         run: node scripts/production-deploy.mjs preflight
 
   migration-check:
-    needs: preflight
+    needs: [authorize, preflight]
     # preflight already requires protected master; checked again here because this job holds the DB secret.
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
     runs-on: ubuntu-latest
@@ -114,6 +160,16 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs deploy
 
       - name: Install locked tooling without lifecycle scripts
         run: npm ci --ignore-scripts
@@ -156,7 +212,7 @@ jobs:
           echo "PRODUCTION_DEPLOY_MIGRATIONS_UP_TO_DATE"
 
   create-ref:
-    needs: [preflight, migration-check]
+    needs: [authorize, preflight, migration-check]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -173,6 +229,16 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs deploy
+
       - name: Create production-deploy branch at the exact master commit
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -180,7 +246,7 @@ jobs:
         run: node scripts/production-deploy.mjs create-ref
 
   deploy:
-    needs: [preflight, migration-check, create-ref]
+    needs: [authorize, preflight, migration-check, create-ref]
     if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && needs.preflight.outputs.sha != '' }}
     runs-on: ubuntu-latest
     # Build wait (40) + Vercel reads + switch, smoke and a possible move back (about 10), plus setup.
@@ -199,6 +265,16 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Only allowed accounts, with the typed confirmation
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DISPATCH_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/production-dispatch-guard.mjs deploy
 
       - name: Test Production release guards before the deploy token
         run: node --test scripts/production-deploy.test.mjs

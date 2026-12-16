@@ -9,13 +9,27 @@ name: Production backup
 # - Manual (workflow_dispatch, no inputs) or the daily schedule below, and only
 #   from protected master. The schedule is off unless the owner sets the
 #   repository variable PRODUCTION_BACKUP_SCHEDULE_ENABLED to `true` (A12-01):
-#   until then a scheduled run skips both jobs and uses no runner minutes. A
-#   scheduled run still waits for the `production` environment's required
-#   reviewers like a manual one (this file cannot skip them), and on a private
-#   repository every run that does start costs Actions minutes.
+#   until then a scheduled run skips both jobs and uses no runner minutes. On a
+#   private repository every run that does start costs Actions minutes.
+# - No approval step: GitHub Team + private repository cannot require reviewers
+#   on the `production` environment (if the owner ever adds them, GitHub
+#   enforces them and this file cannot skip them). The account allowlist below
+#   is the gate; docs/runbooks/production-deploy-rollback.md §2.1.
+# - Allowed accounts only (N-1 (c), owner 2026-12-16): the first command of
+#   both jobs is scripts/production-dispatch-guard.mjs backup. Every re-run
+#   (run_attempt > 1, also of a scheduled run) needs github.triggering_actor in
+#   the repository variable PRODUCTION_DEPLOY_ALLOWED_ACTORS (unset: refused);
+#   a manual run and its re-runs also need the dispatching user (github.actor)
+#   in it. The first attempt of a
+#   scheduled run is not checked: GitHub reports as its actor whoever last
+#   changed the cron line (or the default branch, or re-enabled the workflow),
+#   not a person who chose to run it, so checking it could block the schedule
+#   for no gain; PRODUCTION_BACKUP_SCHEDULE_ENABLED and protected master already
+#   gate it. `backup` repeats the check because "Re-run failed jobs" skips a
+#   `contract` job that already succeeded.
 # - `contract` runs npm ci and the contract tests without any environment or
 #   secret. `backup` needs it, runs in the `production` GitHub environment
-#   (owner-configured required reviewers, secret PRODUCTION_DATABASE_URL,
+#   (secret PRODUCTION_DATABASE_URL,
 #   variable PRODUCTION_BACKUP_RECIPIENT_SHA256) and installs no npm package:
 #   scripts/production-backup.mjs uses Node built-ins only.
 # - The URL is validated against the fixed Production project (shared with
@@ -61,6 +75,15 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Only allowed accounts start or re-run a Production backup
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node scripts/production-dispatch-guard.mjs backup
+
       - name: Install locked tooling without lifecycle scripts
         run: npm ci --ignore-scripts
 
@@ -84,6 +107,15 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Only allowed accounts start or re-run a Production backup
+        env:
+          PRODUCTION_DEPLOY_ALLOWED_ACTORS: ${{ vars.PRODUCTION_DEPLOY_ALLOWED_ACTORS }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node scripts/production-dispatch-guard.mjs backup
 
       - name: Preload pinned PostgreSQL client and age before Production credentials
         shell: bash
