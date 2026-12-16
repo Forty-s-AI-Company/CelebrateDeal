@@ -7,6 +7,7 @@ import { createCommerceOrderForCheckout, reconcileCommerceOrderPaymentTransition
 import { applyPaymentRefundAccounting } from "./payment-refund-accounting";
 import { publishMerchantAffiliatePolicy, pauseMerchantAffiliatePolicy, freezeMerchantAffiliateCheckout, accrueMerchantAffiliatePlan, MerchantAffiliatePolicyDenied, MerchantAffiliatePolicyConflict } from "./merchant-affiliate-policy-service";
 import { appendDisputeLedgerEntry, commissionLedgerPayableState } from "./affiliate-commission-accounting";
+import { UPLINE_COMMISSION_DISABLED_MESSAGE } from "./affiliate-tier-policy";
 import { reconcileAffiliatePendingPayout } from "./affiliate-payout-accounting";
 
 // Synthetic secret: this file must not depend on a CSRF_SECRET from the developer's environment.
@@ -32,6 +33,13 @@ async function checkout(f: Awaited<ReturnType<typeof fixture>>, gross = 900, dis
       const order = await createCommerceOrderForCheckout(tx, { vendorId: f.vendor.id, productId: f.product.id, orderNumber: key, checkoutIdempotencyKey: key, paymentTransactionId: payment.id, totalAmountCents: gross, discountAmountCents: discount, currency: "TWD", buyer: { name: "Synthetic buyer", email: "buyer@example.test", phone: "0912345678" }, shipping: { recipientName: "Synthetic buyer", phone: "0912345678", countryCode: "TW", postalCode: "100", administrativeArea: "台北市", locality: "中正區", addressLine1: "合成測試路 1 號" } });
       await freezeMerchantAffiliateCheckout(tx, { vendorId: f.vendor.id, orderId: order.id, transactionId: payment.id, affiliateId: f.affiliate.id, referralCode: f.affiliate.code });
     } });
+}
+/** A policy published before team upline commission was disabled (D-35). It can
+ * no longer be published, so it is written the way an old version is stored. */
+async function storeLegacyUplinePolicy(f: Awaited<ReturnType<typeof fixture>>, stored: Record<string, unknown>) {
+  const policy = await db.merchantAffiliatePolicy.create({ data: { vendorId: f.vendor.id, version: 1, terms: stored as Prisma.InputJsonValue } });
+  await db.merchantAffiliatePolicyState.create({ data: { vendorId: f.vendor.id, revision: 1, activePolicyId: policy.id } });
+  await expect(publishMerchantAffiliatePolicy(db, f.actor, { terms: stored, expectedRevision: 1 })).rejects.toThrow(UPLINE_COMMISSION_DISABLED_MESSAGE);
 }
 async function accrue(f: Awaited<ReturnType<typeof fixture>>, paymentId: string) {
   return db.$transaction(async tx => {
@@ -95,7 +103,7 @@ describe("merchant policy real disposable database", () => {
     expect(await db.affiliateCommissionLedgerEntry.count({ where: { vendorId: f.vendor.id } })).toBe(0);
     expect(await db.merchantAffiliateSalesCounter.findUniqueOrThrow({ where: { vendorId_affiliateId: { vendorId: f.vendor.id, affiliateId: f.affiliate.id } } })).toMatchObject({ quantity: BigInt(1) });
   });
-  it("refunds every frozen team beneficiary with exact records, cumulative rounding and idempotent replay", async () => {
+  it("pays only the promoter under a legacy upline policy and refunds with exact records, cumulative rounding and idempotent replay", async () => {
     const f = await fixture(), id = randomUUID();
     const parent = await db.affiliate.create({ data: { vendorId: f.vendor.id, name: "Synthetic upline", code: id } });
     const user = await db.user.create({ data: { name: "Synthetic upline", email: `${id}@example.test`, passwordHash: "synthetic-only", memberships: { create: { vendorId: f.vendor.id, role: "partner", status: "active" } } }, include: { memberships: true } });
@@ -104,9 +112,12 @@ describe("merchant policy real disposable database", () => {
     const downline = await db.teamMembership.create({ data: { vendorId: f.vendor.id, teamId: team.id, vendorMemberId: member.id, affiliateId: f.affiliate.id } });
     const upline = await db.teamMembership.create({ data: { vendorId: f.vendor.id, teamId: team.id, vendorMemberId: user.memberships[0]!.id, affiliateId: parent.id } });
     await db.teamMembershipRelationship.create({ data: { teamId: team.id, uplineMembershipId: upline.id, downlineMembershipId: downline.id, effectiveAt: new Date("2026-01-01T00:00:00Z") } });
-    await publishMerchantAffiliatePolicy(db, f.actor, { terms: { ...terms, uplines: [{ level: 1, rateBps: 500 }] }, expectedRevision: 0 });
+    await storeLegacyUplinePolicy(f, { ...terms, uplines: [{ level: 1, rateBps: 500 }] });
     const payment = await checkout(f), result = await accrue(f, payment.id);
-    expect(result!.commissions.map(item => item.commissionAmountCents)).toEqual([90, 45]);
+    // The team chain exists, but no upline is frozen and no upline commission is created.
+    expect(await db.merchantAffiliateCheckoutRecipient.findMany({ where: { vendorId: f.vendor.id }, select: { affiliateId: true, level: true } })).toEqual([{ affiliateId: f.affiliate.id, level: 0 }]);
+    expect(result!.commissions.map(item => [item.affiliateId, item.merchantLevel, item.commissionAmountCents])).toEqual([[f.affiliate.id, 0, 90]]);
+    expect(await db.affiliateCommission.count({ where: { vendorId: f.vendor.id, affiliateId: parent.id } })).toBe(0);
     let cumulative = 0;
     for (const amount of [1, 299, 600]) {
       cumulative += amount;
@@ -130,7 +141,7 @@ describe("merchant policy real disposable database", () => {
     }
     expect(await db.merchantAffiliateSalesCounter.findUniqueOrThrow({ where: { vendorId_affiliateId: { vendorId: f.vendor.id, affiliateId: f.affiliate.id } } })).toMatchObject({ quantity: BigInt(1) });
   });
-  it("closes both beneficiary disputes after a one-cent refund leaves one zero balance", async () => {
+  it("closes the promoter dispute after a one-cent refund; a legacy upline level earns nothing", async () => {
     const f = await fixture(), id = randomUUID();
     const parent = await db.affiliate.create({ data: { vendorId: f.vendor.id, name: "Synthetic upline", code: id } });
     const user = await db.user.create({ data: { name: "Synthetic upline", email: `${id}@example.test`, passwordHash: "synthetic-only", memberships: { create: { vendorId: f.vendor.id, role: "partner", status: "active" } } }, include: { memberships: true } });
@@ -140,9 +151,10 @@ describe("merchant policy real disposable database", () => {
     const upline = await db.teamMembership.create({ data: { vendorId: f.vendor.id, teamId: team.id, vendorMemberId: user.memberships[0]!.id, affiliateId: parent.id } });
     await db.teamMembershipRelationship.create({ data: { teamId: team.id, uplineMembershipId: upline.id, downlineMembershipId: downline.id, effectiveAt: new Date("2026-01-01T00:00:00Z") } });
     await db.product.update({ where: { id: f.product.id }, data: { priceCents: 2 } });
-    await publishMerchantAffiliatePolicy(db, f.actor, { terms: { ...terms, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 5000 }], uplines: [{ level: 1, rateBps: 5000 }] }, expectedRevision: 0 });
+    await storeLegacyUplinePolicy(f, { ...terms, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 5000 }], uplines: [{ level: 1, rateBps: 5000 }] });
     const payment = await checkout(f, 2, 0), result = await accrue(f, payment.id);
-    expect(result!.commissions.map(row => row.commissionAmountCents)).toEqual([1, 1]);
+    expect(result!.commissions.map(row => [row.affiliateId, row.commissionAmountCents])).toEqual([[f.affiliate.id, 1]]);
+    expect(await db.affiliateCommission.count({ where: { vendorId: f.vendor.id, affiliateId: parent.id } })).toBe(0);
     await db.$transaction(async tx => {
       const record = await tx.refundRecord.create({ data: { vendorId: f.vendor.id, paymentTransactionId: payment.id, monthKey: "2026-10", refundAmountCents: 1, status: "processed" } });
       await applyPaymentRefundAccounting(tx, { vendorId: f.vendor.id, transactionId: payment.id, orderNumber: payment.orderNumber, providerName: "demo", eventIdentity: "one-cent", refundRecordId: record.id, refundAmountCents: 1, netReferenceAmountCents: 1, isFullRefund: false, transactionOccurredAt: new Date(), occurredAt: new Date() });
@@ -157,9 +169,10 @@ describe("merchant policy real disposable database", () => {
         expect((await appendDisputeLedgerEntry(tx, { ...base, entryType: "dispute_lost", eventIdentity: "distinct-retry" })).id).toBe(terminal.id);
         expect(await commissionLedgerPayableState(tx, f.vendor.id, commission.id)).toMatchObject({ balanceCents: 0, hasOpenDispute: false, payableCents: 0 });
       }
-      expect(balances.sort()).toEqual([0, 1]);
+      // Cumulative target round(1 × 1 / 2) = 1: the one-cent refund clears the promoter's cent.
+      expect(balances).toEqual([0]);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    expect(await db.affiliateCommissionLedgerEntry.count({ where: { vendorId: f.vendor.id, entryType: "dispute_lost" } })).toBe(2);
+    expect(await db.affiliateCommissionLedgerEntry.count({ where: { vendorId: f.vendor.id, entryType: "dispute_lost" } })).toBe(1);
   });
   it.each([["active", 899], ["active", 0], ["absent", 899], ["absent", 0]] as const)("preserves paid gross commissions for %s policy with net %i", async (mode, net) => {
     const f = await fixture();

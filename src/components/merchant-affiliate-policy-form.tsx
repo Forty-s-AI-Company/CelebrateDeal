@@ -6,7 +6,7 @@ import { FormErrorSummary, focusFirstInvalidField, useFieldMessages } from "@/co
 import { MerchantAffiliateCommissionEstimate } from "@/components/merchant-affiliate-commission-estimate";
 import { PERCENT_INPUT_PATTERN, percentTextToPercentWire } from "@/lib/percent-bps";
 import {
-  draftFromTerms, draftToTerms, MAX_POLICY_OVERRIDES, MAX_POLICY_TIERS, MAX_POLICY_UPLINES, parsePolicyQuantity, policyFieldKey, validatePolicyDraft,
+  draftFromTerms, draftToTerms, MAX_POLICY_OVERRIDES, MAX_POLICY_TIERS, parsePolicyQuantity, policyFieldKey, validatePolicyDraft,
   type MerchantAffiliatePolicyDraft, type PolicyFieldError,
 } from "@/lib/merchant-affiliate-policy-draft";
 
@@ -21,7 +21,6 @@ const OVERRIDE_FILTER_THRESHOLD = 6;
 const SECTIONS = [
   { id: "policy-cap", label: "總上限" },
   { id: "policy-tiers", label: "成交件數階梯" },
-  { id: "policy-uplines", label: "團隊上線佣金" },
   { id: "policy-overrides", label: "商品直接佣金" },
   { id: "policy-estimate", label: "佣金試算" },
 ] as const;
@@ -142,7 +141,6 @@ export function MerchantAffiliatePolicyForm({ initial, revision, csrfToken, csrf
     setBadInput(policyFieldKey.tierEnd(index), false);
     update(current => ({ ...current, tiers: current.tiers.slice(0, -1) }));
   }
-  const setUpline = (index: number, ratePercent: string) => update(current => ({ ...current, uplines: current.uplines.map((level, position) => position === index ? { ratePercent } : level) }));
   const setOverride = (uiId: number, patch: Partial<MerchantAffiliatePolicyDraft["overrides"][number]>) => update(current => ({ ...current, overrides: current.overrides.map(item => item.uiId === uiId ? { ...item, ...patch } : item) }));
   function addTier() {
     update(current => {
@@ -179,7 +177,7 @@ export function MerchantAffiliatePolicyForm({ initial, revision, csrfToken, csrf
         <FormErrorSummary message={summaryMessage} errors={summaryErrors} fieldHref={key => SAFE_FIELD_KEY.test(key) ? `#${policyControlId(key)}` : undefined} onFieldSelect={focusField} />
         {hydrated ? null : <p data-policy-loading="" className="text-sm text-slate-600">頁面載入完成後才能修改政策。</p>}
         <fieldset disabled={pending} className="grid gap-8">
-          <Section id="policy-cap" title="佣金總比例上限" description="直接佣金最高的一階（或商品）加上所有上線層級，合計不可超過這個比例。">
+          <Section id="policy-cap" title="佣金總比例上限" description="直接佣金最高的一階（或商品）不可超過這個比例。只有推廣者本人領佣金，上線不會從下線的成交抽成。">
             <div className="max-w-xs">
               <PercentField label="佣金總比例上限（%）" name="maxTotalPercent" fieldKey={policyFieldKey.maxTotal()} value={draft.maxTotalPercent} onChange={value => update(current => ({ ...current, maxTotalPercent: value }))} error={errorOf(policyFieldKey.maxTotal())} hint="填 30 代表 30%，最多兩位小數。" editable={hydrated} />
             </div>
@@ -199,19 +197,7 @@ export function MerchantAffiliatePolicyForm({ initial, revision, csrfToken, csrf
             </div>
           </Section>
 
-          <Section id="policy-uplines" title="團隊上線佣金" description={`沿有效團隊關係固定層級，最多八層；缺少受益人時不會將後續層級往前挪。已設定 ${draft.uplines.length}／${MAX_POLICY_UPLINES} 層。`}>
-            {draft.uplines.length ? <ol className="grid gap-3 sm:grid-cols-2">
-              {draft.uplines.map((level, index) => <li key={index} data-policy-row={`upline-${index}`}>
-                <PercentField label={`第 ${index + 1} 層佣金（%）`} name="uplineRate" fieldKey={policyFieldKey.uplineRate(index)} value={level.ratePercent} onChange={value => setUpline(index, value)} error={errorOf(policyFieldKey.uplineRate(index))} editable={hydrated} />
-              </li>)}
-            </ol> : <p className="text-sm text-slate-600">目前沒有上線層級，只有推廣者本人領佣金。</p>}
-            <div className="flex flex-wrap gap-3">
-              <button type="button" className={buttonClass} disabled={draft.uplines.length >= MAX_POLICY_UPLINES} onClick={() => update(current => ({ ...current, uplines: [...current.uplines, { ratePercent: "0" }] }))}>新增上線層級</button>
-              <button type="button" className={buttonClass} disabled={!draft.uplines.length} onClick={() => update(current => ({ ...current, uplines: current.uplines.slice(0, -1) }))}>移除最後層級</button>
-            </div>
-          </Section>
-
-          <Section id="policy-overrides" title="商品直接佣金" description={`指定商品取代件數階梯的直接佣金，團隊上線比例仍適用。已設定 ${draft.overrides.length}／${MAX_POLICY_OVERRIDES} 筆。`}>
+          <Section id="policy-overrides" title="商品直接佣金" description={`指定商品取代件數階梯的直接佣金。已設定 ${draft.overrides.length}／${MAX_POLICY_OVERRIDES} 筆。`}>
             {draft.overrides.length >= OVERRIDE_FILTER_THRESHOLD ? <div className="grid gap-1.5 sm:max-w-sm">
               <label className="grid gap-1 text-sm font-medium text-slate-800">篩選商品佣金
                 <input type="search" className={`${inputBase} border-border-control focus:border-primary`} value={overrideFilter} onChange={event => setOverrideFilter(event.target.value)} autoComplete="off"

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { parseMerchantAffiliateTerms, calculateMerchantAffiliatePlan, type AffiliateCommissionLine } from "./affiliate-tier-policy";
+import { parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, calculateMerchantAffiliatePlan, type AffiliateCommissionLine } from "./affiliate-tier-policy";
 import { buildCommissionDeduplicationKey } from "./affiliate-commission";
 import { appendCommissionLedgerEntry } from "./affiliate-commission-accounting";
 
@@ -28,7 +28,8 @@ async function serializable<T>(db: PrismaClient, run: (tx: Prisma.TransactionCli
 /** Publishing never edits old terms or recalculates earlier checkouts. A
  * tenant-bound CAS pointer and immutable version are committed together. */
 export async function publishMerchantAffiliatePolicy(db: PrismaClient, actor: Actor, input: { terms: unknown; expectedRevision: number }) {
-  const terms = parseMerchantAffiliateTerms(input.terms), revision = z.number().int().nonnegative().parse(input.expectedRevision);
+  // New versions may not configure upline levels (D-35), whatever the caller sends.
+  const terms = parseNewMerchantAffiliateTerms(input.terms), revision = z.number().int().nonnegative().parse(input.expectedRevision);
   return serializable(db, async tx => {
     await assertManager(tx, actor);
     let state = await tx.merchantAffiliatePolicyState.findUnique({ where: { vendorId: actor.vendorId } });
@@ -81,7 +82,9 @@ export async function freezeMerchantAffiliateCheckout(tx: Prisma.TransactionClie
   const terms = parseMerchantAffiliateTerms(state?.activePolicy?.terms ?? fixedRateTerms(affiliate.commissionRateBps));
   if (order.currency !== terms.currency) throw new MerchantAffiliatePolicyDenied("付款幣別不符合佣金政策。");
   const now = input.now ?? new Date();
-  const recipients = await frozenTeamRecipients(tx, { vendorId: input.vendorId, affiliateId: affiliate.id }, terms.uplines.length, now);
+  // Upline commission is disabled (D-35): freeze only the promoter, even when
+  // the stored policy still lists legacy upline levels.
+  const recipients = await frozenTeamRecipients(tx, { vendorId: input.vendorId, affiliateId: affiliate.id }, UPLINE_LEVEL_LIMIT, now);
   const lines: AffiliateCommissionLine[] = order.items.map(item => ({ productId: Id.parse(item.productId), quantity: item.quantity, amountCents: item.lineTotalCents - (item.lineIndex === 0 ? (order.subtotalAmountCents - order.totalAmountCents) : 0) }));
   // Validate all frozen values, including a zero-cent prospective plan, without
   // consuming quantity: the paid transaction is the sole counter writer.
@@ -130,6 +133,9 @@ function frozenCheckoutReferralCode(metadata: Prisma.JsonValue | null) {
   const code = typeof value === "string" ? value.trim() : "";
   return code && code.length <= 191 ? code : null;
 }
+
+/** Team upline commission is disabled (D-35); no upline level is ever frozen. */
+const UPLINE_LEVEL_LIMIT = 0;
 
 // Prospective fixed-rate checkouts also preserve the verified affiliate identity.
 function fixedRateTerms(rateBps: number) {

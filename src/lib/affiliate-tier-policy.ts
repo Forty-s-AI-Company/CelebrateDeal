@@ -13,10 +13,19 @@ const Terms = z.object({
   productOverrides: z.array(z.object({ productId: Id, rateBps: Bps }).strict()).max(200),
 }).strict();
 export class MerchantAffiliateTermsValidationError extends Error {}
-export type MerchantAffiliateTerms = z.infer<typeof Terms>;
+/**
+ * Team upline commission is disabled (decision D-35: single level only, never a
+ * cut of a downline's sale). `uplines` stays in the stored JSON shape so policies
+ * published before the change still parse, but parsed terms always carry `[]`.
+ */
+/** The stored JSON shape, including legacy upline levels. */
+export type StoredMerchantAffiliateTerms = z.infer<typeof Terms>;
+export type MerchantAffiliateTerms = Omit<StoredMerchantAffiliateTerms, "uplines"> & { uplines: [] };
+export const UPLINE_COMMISSION_DISABLED_MESSAGE = "團隊上線佣金已停用，只能設定推廣者本人的直接佣金。";
 
 /** Policies apply prospectively. Tier quantity means lifetime qualified paid
- * units under new policies; refunds never rewrite a historical tier or count. */
+ * units under new policies; refunds never rewrite a historical tier or count.
+ * Stored legacy upline levels are accepted and read as zero levels. */
 export function parseMerchantAffiliateTerms(value: unknown): MerchantAffiliateTerms {
   const terms = Terms.parse(value);
   if (terms.tiers[0]?.minQuantity !== 1) throw new MerchantAffiliateTermsValidationError("第一個階梯必須從第 1 件開始。");
@@ -31,7 +40,15 @@ export function parseMerchantAffiliateTerms(value: unknown): MerchantAffiliateTe
   if (new Set(terms.productOverrides.map(item => item.productId)).size !== terms.productOverrides.length) throw new MerchantAffiliateTermsValidationError("同一商品只能有一個覆蓋率。");
   const maximumDirect = Math.max(...terms.tiers.map(tier => tier.rateBps), ...terms.productOverrides.map(item => item.rateBps));
   if (maximumDirect + terms.uplines.reduce((sum, level) => sum + level.rateBps, 0) > terms.maxTotalBps) throw new MerchantAffiliateTermsValidationError("直推與上線費率總和超過政策上限。");
-  return terms;
+  return { ...terms, uplines: [] };
+}
+
+/** New policies (publish, form) may not configure any upline level, even when
+ * the request is sent directly instead of through the form. */
+export function parseNewMerchantAffiliateTerms(value: unknown): MerchantAffiliateTerms {
+  const raw = Terms.parse(value);
+  if (raw.uplines.length) throw new MerchantAffiliateTermsValidationError(UPLINE_COMMISSION_DISABLED_MESSAGE);
+  return parseMerchantAffiliateTerms(raw);
 }
 
 export type FrozenAffiliateRecipient = { affiliateId: string; level: number };
@@ -83,7 +100,9 @@ export function calculateMerchantAffiliatePlan(input: {
       const rateBps = override?.rateBps ?? tier.rateBps, baseCents = unitBase + (ordinal < spare ? 1 : 0);
       selectedTiers.push({ productId: line.productId, ordinal, qualifiedQuantity: count.toString(), rateBps, baseCents });
       recipients.forEach((recipient, index) => {
-        const rate = recipient.level === 0 ? rateBps : terms.uplines.find(level => level.level === recipient.level)?.rateBps ?? 0;
+        // Only the promoter earns. Legacy frozen chains may still list upline
+        // recipients (levels 1..8); they are kept for audit and always earn 0.
+        const rate = recipient.level === 0 ? rateBps : 0;
         numerators[index] = numerators[index]! + BigInt(baseCents) * BigInt(rate);
       });
     }
@@ -93,6 +112,7 @@ export function calculateMerchantAffiliatePlan(input: {
   // Gross remains the contractual commission base; provider net is display-only.
   if (target > gross) throw new Error("佣金超過本筆付款 Gross 金額。");
   const amounts = distributeNumerators(numerators, BigInt("10000"), target);
+  if (recipients.some((recipient, index) => recipient.level !== 0 && amounts[index] !== BigInt("0"))) throw new Error("上線佣金已停用，不可分配給上線。");
   return { schemaVersion: 1 as const, currency: terms.currency, qualifiedQuantityBefore: before.toString(), qualifiedQuantityAfter: count.toString(), grossAmountCents: Number(gross), netReferenceAmountCents, commissionAmountCents: Number(target), selectedTiers,
     recipients: recipients.map((recipient, index) => ({ ...recipient, amountCents: Number(amounts[index]!), effectiveRateBps: gross === BigInt("0") ? 0 : Number((numerators[index]! + gross / BigInt("2")) / gross) })) };
 }
