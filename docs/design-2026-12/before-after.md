@@ -4,7 +4,8 @@
 
 | 畫面 | 改版前 | 改版後 |
 |---|---|---|
-| 後台首頁 1440 | ![](screenshots/before/dashboard-1440-full.png) | ![](screenshots/after/dashboard-1440-full.png) |
+| 後台首頁 1440（首屏） | ![](screenshots/before/dashboard-1440.png) | ![](screenshots/after/dashboard-1440.png) |
+| 後台首頁 1440（整頁） | ![](screenshots/before/dashboard-1440-full.png) | ![](screenshots/after/dashboard-1440-full.png) |
 | 後台首頁 390 | ![](screenshots/before/dashboard-390.png) | ![](screenshots/after/dashboard-390.png) |
 | 觀眾直播間 1440 | ![](screenshots/before/live-viewer-1440.png) | ![](screenshots/after/live-viewer-1440.png) |
 | 觀眾直播間 390 | ![](screenshots/before/live-viewer-390.png) | ![](screenshots/after/live-viewer-390.png) |
@@ -20,6 +21,8 @@
 **後台首頁**：最上方一排 5 格重點數字（報名、觀看、下單、營收、佣金，含較前 7 天變化）；「各場報名／觀看／下單」長條圖與「報名來源佔比」甜甜圈圖；成效排行 TOP 5（可切換下單數／營收／報名轉換率）；其他 8 個數字移到下方「其他指標」。佣金只給財務角色看。數字全部來自伺服器、綁定目前商家。
 
 **觀眾直播間**：電腦版改成「左邊影片、右邊聊天／商品／報名分頁」，不再是 430px 窄欄；影片左上角 LIVE 標籤；商品卡顯示原價刪除線與實際結帳價；「某某剛買了」通知浮在影片左上角，一次最多 3 張、可關閉，只用真實付款訂單、姓名遮蔽。
+
+**浮動按鈕**：手機直播間的「最新消息／提問」跟著頁面捲動，不蓋住控制列與商品卡；電腦版直播間離右側面板留 32px；後台電腦版的「最新消息」移到側欄最下方，不再浮在卡片上。
 
 **主持人**：新的「直播控制台」可以即時推送商品卡（一次一張、可收回）、選大卡或小卡、開關下單通知與手機版顯示；指定場次與常青直播不能推送。
 
