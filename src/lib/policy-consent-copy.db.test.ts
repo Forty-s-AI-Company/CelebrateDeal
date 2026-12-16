@@ -173,21 +173,28 @@ describe("封測合作協議 copy after acceptance", () => {
     const acceptedAt = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "long", timeStyle: "medium" }).format(consent.acceptedAt);
     for (const body of [mail.text, mail.html]) {
       expect(body).toContain("這是你同意的內容副本，請保存。");
-      expect(body).toContain("如果這不是你本人的操作，請忽略這封信並聯絡我們");
+      expect(body).toContain("如果這不是你本人的操作，請忽略這封信，並到客服頁聯絡我們：https://app.example.test/support");
       expect(body).toContain(BETA_AGREEMENT_VERSION);
       expect(body).toContain(`${acceptedAt}（台灣時間）`);
       expect(body).toContain(owner.email);
       expect(body).toContain("合成商家 甲");
-      expect(body).toContain(betaAgreementTextSha256());
-      expect(body).toContain("https://app.example.test/policies/beta-agreement");
+      // Summary and a link to the accepted version only: no clause text, hash or personal address.
+      expect(body).toContain(`https://app.example.test/policies/beta-agreement/${BETA_AGREEMENT_VERSION}`);
+      expect(body).toContain("查看你同意的版本全文");
+      expect(body).not.toContain(betaAgreementTextSha256());
+      expect(body).not.toContain(betaAgreement.operator.email);
+      expect(body).not.toContain("SHA-256");
       expect(body).not.toContain("CANARY");
       expect(body).not.toContain(otherOwner.email);
       expect(body).not.toContain("attacker@example.test");
     }
-    // Every clause of the accepted version, word for word.
+    expect(mail.text.length).toBeLessThan(1000);
+    expect(mail.html.length).toBeLessThan(2500);
     for (const section of betaAgreement.sections) {
-      expect(mail.text).toContain(`第 ${section.number} 條　${section.heading}`);
-      for (const item of section.items) expect(mail.text).toContain(item);
+      for (const item of section.items) {
+        expect(mail.text).not.toContain(item);
+        expect(mail.html).not.toContain(item);
+      }
     }
     expect(idempotencyKeys).toEqual([`policy-consent-copy:${consent.id}`]);
 
@@ -270,7 +277,7 @@ describe("封測合作協議 copy after acceptance", () => {
 
     expect(sent).toHaveLength(1);
     const mail = sent[0]!;
-    expect(mail.text.split("\n")[0]).toBe("如果這不是你本人的操作，請忽略這封信並聯絡我們（a88221144@gmail.com）。");
+    expect(mail.text.split("\n")[0]).toBe("如果這不是你本人的操作，請忽略這封信，並到客服頁聯絡我們：https://app.example.test/support");
     for (const body of [mail.text, mail.html]) {
       expect(body).toContain("乙方（商家）");
       expect(body).toContain("你的商家帳號");

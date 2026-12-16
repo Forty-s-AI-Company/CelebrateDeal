@@ -2,8 +2,8 @@ import type { PrismaClient } from "@prisma/client";
 import { after } from "next/server";
 import { getCanonicalAppUrl } from "@/lib/app-url";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
-import { betaAgreementTextSha256 } from "@/lib/beta-agreement";
-import { BETA_AGREEMENT_CONTEXT, BETA_AGREEMENT_VERSION, betaAgreement } from "@/lib/beta-agreement-content";
+import { archivedBetaAgreement } from "@/lib/beta-agreement-archive";
+import { BETA_AGREEMENT_CONTEXT, betaAgreement as currentBetaAgreement } from "@/lib/beta-agreement-content";
 import { getDb } from "@/lib/db";
 import { escapeHtml, isTransactionalEmailConfigured, sendTransactionalEmail, TransactionalEmailError } from "@/lib/email";
 import { maskEmailRecipient } from "@/lib/email-delivery-pii";
@@ -131,8 +131,12 @@ function isRegistrationContext(context: string) {
 const SAVE_NOTE = "這是你同意的內容副本，請保存。";
 const UNVERIFIED_VENDOR_LABEL = "你的商家帳號";
 
+function supportUrl() {
+  return appUrl("/support");
+}
+
 function notMeNote() {
-  return `如果這不是你本人的操作，請忽略這封信並聯絡我們（${betaAgreement.operator.email}）。`;
+  return `如果這不是你本人的操作，請忽略這封信，並到客服頁聯絡我們：${supportUrl()}`;
 }
 
 function factsTable(facts: Array<[string, string]>) {
@@ -140,11 +144,17 @@ function factsTable(facts: Array<[string, string]>) {
 }
 
 /**
- * The 封測合作協議 copy: the full text of the version this consent accepted.
- * `vendorName` is null while the login address is unverified: the mail then
- * names no vendor (the registrant typed that name).
+ * The 封測合作協議 copy: a short summary of what was accepted and a link to the
+ * full text of that exact version (`/policies/beta-agreement/<version>`, from the
+ * version archive). The full text and its hash are not in the mail: a long
+ * legal-text message was rejected by Gmail as likely unsolicited (staging
+ * 2026-12-12; owner decision 2026-12-16). `vendorName` is null while the login
+ * address is unverified: the mail then names no vendor (the registrant typed
+ * that name).
  */
 export function betaAgreementCopyMessage(consent: { acceptedAt: Date; agreementVersion: string; accountEmail: string; vendorName: string | null }): CopyMessage {
+  // The text of the version this consent accepted (the archive holds every version ever offered).
+  const betaAgreement = archivedBetaAgreement(consent.agreementVersion) ?? currentBetaAgreement;
   const vendorLabel = consent.vendorName === null ? UNVERIFIED_VENDOR_LABEL : singleLineText(consent.vendorName) || UNVERIFIED_VENDOR_LABEL;
   const facts: Array<[string, string]> = [
     ["協議", betaAgreement.title],
@@ -152,15 +162,11 @@ export function betaAgreementCopyMessage(consent: { acceptedAt: Date; agreementV
     ["同意時間", `${formatTaipeiTime(consent.acceptedAt)}（台灣時間）`],
     ["同意者帳號（目前登入信箱）", singleLineText(consent.accountEmail)],
     ["乙方（商家）", vendorLabel],
-    ["甲方", `${betaAgreement.operator.name}（${betaAgreement.operator.email}）`],
-    ["全文 SHA-256", betaAgreementTextSha256()],
+    ["甲方", betaAgreement.operator.name],
   ];
-  const publicUrl = appUrl("/policies/beta-agreement");
-  const clauses = betaAgreement.sections.map((section) => ({
-    heading: `第 ${section.number} 條　${section.heading}`,
-    items: section.items,
-  }));
-  const closing = `你同意的是上面列出的版本 ${consent.agreementVersion}。如有疑問，請寫信到 ${betaAgreement.operator.email}。`;
+  const fullTextUrl = appUrl(`/policies/beta-agreement/${encodeURIComponent(consent.agreementVersion)}`);
+  const linkLabel = "查看你同意的版本全文";
+  const closing = `如有疑問，請到客服頁聯絡我們：${supportUrl()}`;
   const text = [
     notMeNote(),
     "",
@@ -168,13 +174,7 @@ export function betaAgreementCopyMessage(consent: { acceptedAt: Date; agreementV
     "",
     ...facts.map(([label, value]) => `${label}：${value}`),
     "",
-    `—— ${betaAgreement.title}全文 ——`,
-    "",
-    betaAgreement.preamble,
-    ...clauses.flatMap((clause) => ["", clause.heading, ...clause.items.map((item, index) => `${index + 1}. ${item}`)]),
-    "",
-    "——",
-    `公開頁面（顯示平台目前的版本）：${publicUrl}`,
+    `${linkLabel}：${fullTextUrl}`,
     closing,
   ].join("\n");
   const html = `
@@ -182,10 +182,9 @@ export function betaAgreementCopyMessage(consent: { acceptedAt: Date; agreementV
         <p style="color:#475569">${escapeHtml(notMeNote())}</p>
         <h2 style="margin:0 0 12px">${escapeHtml(betaAgreement.title)}：你同意的內容副本</h2>
         <p><strong>${escapeHtml(SAVE_NOTE)}</strong></p>
-        ${factsTable(facts)}
-        <p>${escapeHtml(betaAgreement.preamble)}</p>
-        ${clauses.map((clause) => `<h3 style="margin:16px 0 4px">${escapeHtml(clause.heading)}</h3><ol style="margin:0;padding-left:24px">${clause.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ol>`).join("\n")}
-        <p style="margin-top:20px;color:#475569">公開頁面（顯示平台目前的版本）：<a href="${escapeHtml(publicUrl)}">${escapeHtml(publicUrl)}</a><br>${escapeHtml(closing)}</p>
+        <ul style="margin:0 0 16px;padding-left:20px">${facts.map(([label, value]) => `<li>${escapeHtml(label)}：${escapeHtml(value)}</li>`).join("")}</ul>
+        <p><a href="${escapeHtml(fullTextUrl)}">${escapeHtml(linkLabel)}</a><br><span style="color:#475569">${escapeHtml(fullTextUrl)}</span></p>
+        <p style="color:#475569">${escapeHtml(closing)}</p>
       </div>
     `;
   return { subject: `CelebrateDeal｜你已同意的《${betaAgreement.title}》副本（版本 ${consent.agreementVersion}）`, text, html };
@@ -232,9 +231,9 @@ export function registrationPolicyCopyMessage(consent: { acceptedAt: Date; terms
 function copyMessageFor(consent: ConsentForCopy): CopyMessage | null {
   if (consent.user.status !== "active") return null;
   if (consent.context === BETA_AGREEMENT_CONTEXT) {
-    // Only the text this code carries can be sent: a consent to another
-    // version (a deploy changed it in between) gets no copy rather than a wrong one.
-    if (consent.agreementVersion !== BETA_AGREEMENT_VERSION || !consent.vendor) return null;
+    // Only a version in the archive can be linked: a consent to an unknown
+    // version gets no copy rather than a link to the wrong text.
+    if (!consent.agreementVersion || !archivedBetaAgreement(consent.agreementVersion) || !consent.vendor) return null;
     return betaAgreementCopyMessage({
       acceptedAt: consent.acceptedAt,
       agreementVersion: consent.agreementVersion,
