@@ -38,7 +38,7 @@ export default async function LivesPage() {
       {lives.length === 0 ? (
         <EmptyState
           title={scope.projectName ? "這個專案還沒有直播間" : "還沒有直播間"}
-          description={`${scope.projectName ? `「${scope.projectName}」目前沒有直播。${otherProjectsHint ?? ""}` : ""}用步驟精靈建立第一場直播，把影片、商品與報名表串起來。`}
+          description={`${scope.projectName ? `「${scope.projectName}」目前沒有直播。` : ""}用步驟精靈建立第一場直播，把影片、商品與報名表串起來。`}
           action={<ButtonLink href={createHref} tone="cta">建立直播</ButtonLink>}
         />
       ) : (
