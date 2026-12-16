@@ -101,7 +101,9 @@ describe("dashboard overview read model (adapter)", () => {
     await readDashboardLivePerformance(db, "vendor-a", now);
     const sql = queryRaw.mock.calls[0]![0].sql;
     expect(sql).toContain(`co."status" IN ('paid', 'partially_refunded')`);
-    expect(sql).toContain(`co."totalAmountCents" - co."refundedAmountCents"`);
+    // No refund deduction: a refund always moves the payment off `paid`, so the matching rows never carry one (recheck MINOR-1).
+    expect(sql).toContain(`SUM(co."totalAmountCents") FILTER (WHERE co."currency" = 'TWD')`);
+    expect(sql).not.toContain("refundedAmountCents");
     // The predicate and expression repeat the partial index word for word, so a generic plan can still use it.
     expect(sql).toContain(`pt."status" = 'paid'`);
     expect(sql).toContain(`pt."metadata"->>'sourceLiveId' = r."id"`);

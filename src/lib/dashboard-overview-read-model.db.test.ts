@@ -93,6 +93,18 @@ function view(t: Tenant, options: { liveId?: string; visitorId?: string; created
   });
 }
 
+/** 訂單狀態對應的主付款交易狀態（正式環境的寫入路徑會一起改）。 */
+const PAYMENT_STATUS_FOR_ORDER: Record<CommerceOrderStatus, string> = {
+  draft: "pending",
+  pending_payment: "pending",
+  paid: "paid",
+  payment_failed: "failed",
+  expired: "expired",
+  cancelled: "expired",
+  partially_refunded: "partially_refunded",
+  refunded: "refunded",
+};
+
 async function order(t: Tenant, options: {
   amount?: number;
   status?: CommerceOrderStatus;
@@ -103,13 +115,18 @@ async function order(t: Tenant, options: {
   refunded?: number;
 } = {}) {
   const amount = options.amount ?? 100_000;
+  const status = options.status ?? "paid";
+  const refunded = options.refunded ?? (status === "refunded" ? amount : status === "partially_refunded" ? Math.floor(amount / 2) : 0);
   const payment = await db.paymentTransaction.create({
     data: {
       vendorId: t.vendor.id,
       providerName: "synthetic",
       orderNumber: `DO-${randomUUID().slice(0, 12)}`,
       grossAmountCents: amount,
-      status: "paid",
+      // 與正式環境的狀態轉換一致：每一條退款路徑（PayUni 退款執行與對帳、webhook、手動退款）都會
+      // 同時把付款交易改成 partially_refunded／refunded，未付款的訂單付款交易也不是 paid。
+      status: PAYMENT_STATUS_FOR_ORDER[status],
+      refundedAmountCents: refunded,
       metadata: options.sourceLiveId ? { sourceLiveId: options.sourceLiveId } : {},
     },
   });
@@ -126,7 +143,7 @@ async function order(t: Tenant, options: {
       subtotalAmountCents: amount,
       totalAmountCents: amount,
       paidAmountCents: amount,
-      refundedAmountCents: options.refunded ?? 0,
+      refundedAmountCents: refunded,
       buyerEncryptedEnvelope: "synthetic-not-real-pii",
       buyerMaskedName: "合成買家",
       buyerMaskedEmail: "s***@example.test",
@@ -296,7 +313,7 @@ describe("readDashboardLivePerformance（PostgreSQL）", () => {
     expect(await readDashboardLivePerformance(db, other.vendor.id, now)).toEqual([]);
   });
 
-  it("下單與單場分析頁同一成交口徑：部分退款算成交、營收扣掉已退金額；首頁數字磚仍不含部分退款（審查 m-3）", async () => {
+  it("下單與單場分析頁同一成交口徑：付款交易仍是已付款才算，部分退款與全額退款都不算；與數字磚一致（複查 MINOR-1）", async () => {
     const t = await tenant("lives-fulfilled");
     const live = await createLive(t, { title: "部分退款場次", scheduledAt: daysAgo(1) });
     await order(t, { sourceLiveId: live.id, amount: 50_000 });
@@ -305,13 +322,13 @@ describe("readDashboardLivePerformance（PostgreSQL）", () => {
     await order(t, { sourceLiveId: live.id, amount: 40_000, status: "pending_payment" });
 
     const [row] = await readDashboardLivePerformance(db, t.vendor.id, now);
-    expect(row).toMatchObject({ id: live.id, paidOrders: 2, revenueCents: 100_000 });
+    expect(row).toMatchObject({ id: live.id, paidOrders: 1, revenueCents: 50_000 });
 
-    // 與單場分析頁 / 活動總覽 loadLiveOverviewCounts 同一個數字。
+    // 與單場分析頁 / 活動總覽 loadLiveOverviewCounts 同一個數字（兩邊都不算部分退款）。
     const single = await loadLiveOverviewCounts(db, { vendorId: t.vendor.id, liveId: live.id });
     expect(single.paidOrders).toBe(row!.paidOrders);
 
-    // 上方數字磚維持原口徑（只算 paid）。
+    // 上方數字磚（只算 paid 訂單）也是同一批。
     const headline = await readDashboardHeadlineMetrics(db, t.vendor.id, now, { includeCommission: false });
     expect(headline.current).toMatchObject({ paidOrders: 1, revenueCents: 50_000 });
   });

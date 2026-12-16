@@ -14,8 +14,10 @@ import { Prisma, type PrismaClient } from "@prisma/client";
  * - 數字磚的下單／營收：期間內建立、狀態為 paid（部分退款與全額退款都不算）、幣別 TWD 的訂單筆數與
  *   totalAmountCents 加總，條件與 readDashboardOrderSummary 相同，另外排除 isTestOrder（不扣款的
  *   測試結帳，與付款完成自動化、追單通知等既有路徑一致）。
- * - 各場圖表與成效排行的下單／營收（readDashboardLivePerformance）改用單場分析頁的成交口徑：
- *   paid 加 partially_refunded，金額為 totalAmountCents 扣掉 refundedAmountCents。點進單場時數字對得上。
+ * - 各場圖表與成效排行的下單／營收（readDashboardLivePerformance）用單場分析頁的成交口徑：
+ *   付款交易仍是 paid 的直播來源訂單。任何退款（含部分退款）都會把付款交易改成 partially_refunded
+ *   或 refunded（PayUni 退款執行與對帳、webhook、手動退款），所以有退款的訂單兩頁都不算，退款的
+ *   處理與數字磚相同；點進單場時筆數對得上。金額是新台幣訂單的 totalAmountCents。
  * - 佣金（只有財務角色會查）：期間內產生（attributedAt）的推廣佣金，金額取不可變分錄
  *   AffiliateCommissionLedgerEntry 的淨額（入帳加上退款／拒付沖回），與夥伴對帳單
  *   getAffiliatePortalStatement、月結 calculateSettlement 一樣只看分錄、不排除 void，
@@ -196,11 +198,12 @@ export type DashboardLivePerformance = {
   registrations: number;
   views: number;
   /**
-   * 從這場直播頁面結帳、已成交的訂單：交易已付款、訂單為 paid 或 partially_refunded（與單場分析頁
-   * 「直播來源已付款訂單」同一口徑；另外排除不扣款的測試訂單）。全額退款不算。
+   * 從這場直播頁面結帳、已成交的訂單：付款交易仍是 paid（與單場分析頁「直播來源已付款訂單」同一口徑；
+   * 另外排除不扣款的測試訂單）。有任何退款的訂單付款交易已不是 paid，所以全額與部分退款都不算。
+   * 筆數不分幣別（與單場分析頁相同），營收只算新台幣。
    */
   paidOrders: number;
-  /** 上述訂單中新台幣訂單的 totalAmountCents 扣掉 refundedAmountCents（部分退款只扣退掉的部分）。 */
+  /** 上述訂單中新台幣訂單的 totalAmountCents 加總（沒有退款，不必扣）。 */
   revenueCents: number;
 };
 
@@ -217,7 +220,8 @@ type LivePerformanceRow = {
 /**
  * 最近幾場排定時間已到（狀態為已排程、直播中或已結束）的直播，各自的報名、觀看、下單與營收。
  * 直播與訂單的對應與成交口徑都沿用單場分析頁：付款交易 metadata.sourceLiveId 是這場（伺服器在結帳時
- * 寫入）、交易已付款、訂單為 paid 或 partially_refunded，兩邊都屬於本商家。新到舊排序。
+ * 寫入）、付款交易仍是 paid、訂單為 paid 或 partially_refunded（與分析頁相同的訂單條件；付款交易是
+ * paid 時訂單實際上只會是 paid），兩邊都屬於本商家。新到舊排序。
  */
 export async function readDashboardLivePerformance(
   db: OverviewDb,
@@ -254,7 +258,7 @@ export async function readDashboardLivePerformance(
       -- 不再掃商家全部的已付款訂單。條件 pt."status" = 'paid' 與運算式必須和索引定義逐字相同。
       SELECT r."id" AS "liveId",
         COUNT(*) AS "paidOrders",
-        COALESCE(SUM(GREATEST(co."totalAmountCents" - co."refundedAmountCents", 0)) FILTER (WHERE co."currency" = 'TWD'), 0) AS "revenueCents"
+        COALESCE(SUM(co."totalAmountCents") FILTER (WHERE co."currency" = 'TWD'), 0) AS "revenueCents"
       FROM recent r
       INNER JOIN "PaymentTransaction" pt
         ON pt."vendorId" = ${vendorId}

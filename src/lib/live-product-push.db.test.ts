@@ -183,14 +183,15 @@ async function auditRows(vendorId: string) {
   return db.auditLog.findMany({ where: { vendorId }, orderBy: { createdAt: "asc" }, select: { action: true, actorId: true, actorLabel: true, before: true, after: true } });
 }
 
-/** Holds the Live row lock from a third connection until `release`, so the commands under test queue behind it together. */
+/** Holds the Live row lock from a third connection until `release`, so the commands under test queue behind it together.
+ * It takes the same mode as the push and the save (FOR NO KEY UPDATE): queueing behind it proves that mode serializes them. */
 async function holdLiveLock(liveId: string) {
   let release!: () => void;
   let locked!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const lockTaken = new Promise<void>(resolve => { locked = resolve; });
   const holder = db.$transaction(async tx => {
-    await tx.$queryRaw`SELECT "id" FROM "Live" WHERE "id" = ${liveId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "Live" WHERE "id" = ${liveId} FOR NO KEY UPDATE`;
     locked();
     await gate;
   }, { timeout: 30_000, maxWait: 10_000 });
@@ -212,8 +213,8 @@ describe("live product push review fixes (disposable PostgreSQL)", () => {
     const f = await fixture();
     const pushed = await f.push(f.liveProductA.id);
     const pushedAt = pushed.pushedAt;
-    const actorCalls: string[] = [];
-    const auditActor = async () => { actorCalls.push("resolved"); return { actorId: "synthetic-editor", actorLabel: "admin" }; };
+    // A value resolved before the transaction (no auth query while the Live is locked).
+    const auditActor = { actorId: "synthetic-editor", actorLabel: "admin" };
     // Save again with the same product (new LiveProduct ids): the push follows product A.
     await db.$transaction(tx => replaceLiveProductBindings(tx, { vendorId: f.vendor.id, liveId: f.live.id, productIds: [f.b.id, f.a.id] }, { auditActor }));
     const rebound = await db.liveProduct.findFirstOrThrow({ where: { vendorId: f.vendor.id, liveId: f.live.id, productId: f.a.id } });
@@ -221,14 +222,12 @@ describe("live product push review fixes (disposable PostgreSQL)", () => {
     const live = await db.live.findUniqueOrThrow({ where: { id: f.live.id }, select: { pushedLiveProductId: true, productPushedAt: true } });
     expect(live).toEqual({ pushedLiveProductId: rebound.id, productPushedAt: new Date(pushedAt!) });
     expect((await readViewerLiveProductPush(db, { vendorId: f.vendor.id, liveId: f.live.id })).pushed).toMatchObject({ productId: f.a.id, liveProductId: rebound.id });
-    expect(actorCalls).toEqual([]);
     expect(await auditActions(f.vendor.id)).toEqual(["live_product_pushed"]);
 
     // Save without product A: the push is cleared in the same transaction and audited.
     await db.$transaction(tx => replaceLiveProductBindings(tx, { vendorId: f.vendor.id, liveId: f.live.id, productIds: [f.b.id] }, { auditActor }));
     expect(await db.live.findUniqueOrThrow({ where: { id: f.live.id }, select: { pushedLiveProductId: true, productPushedAt: true } }))
       .toEqual({ pushedLiveProductId: null, productPushedAt: null });
-    expect(actorCalls).toEqual(["resolved"]);
     const rows = await auditRows(f.vendor.id);
     expect(rows.map(row => row.action)).toEqual(["live_product_pushed", "live_product_push_retracted"]);
     expect(rows[1]).toMatchObject({ actorId: "synthetic-editor", actorLabel: "admin",
@@ -337,6 +336,47 @@ describe("live product push review fixes (disposable PostgreSQL)", () => {
     const actions = await auditActions(f.vendor.id);
     expect(actions.filter(action => action === "live_product_pushed")).toHaveLength(2);
     expect(actions.filter(action => action === "live_product_push_retracted")).toHaveLength(retracted.status === "fulfilled" ? 1 : 0);
+  });
+
+  it("a save holding the Live lock still lets viewers write rows that reference the Live, and a push still waits for it", async () => {
+    const f = await fixture();
+    await f.push(f.liveProductA.id);
+    // A viewer analytics event checks its foreign key to Live with KEY SHARE (as seats, chat and registrations do); fail fast instead of waiting.
+    const insertViewerEvent = () => db.$transaction(async tx => {
+      await tx.$executeRaw`SET LOCAL lock_timeout = '1s'`;
+      return tx.analyticsEvent.create({ data: { vendorId: f.vendor.id, liveId: f.live.id, eventType: "page_view", visitorId: `visitor-${randomUUID()}` } });
+    });
+
+    /** Runs `lock` in its own transaction and keeps it open until `release`, as a long save transaction would. */
+    async function holdWith(lock: (tx: Parameters<Parameters<typeof db.$transaction>[0]>[0]) => Promise<unknown>) {
+      let release!: () => void;
+      let locked!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const lockTaken = new Promise<void>(resolve => { locked = resolve; });
+      const holder = db.$transaction(async tx => { await lock(tx); locked(); await gate; }, { timeout: 30_000, maxWait: 10_000 });
+      await lockTaken;
+      return { release, holder };
+    }
+
+    // The save's own lock (replaceLiveProductBindings) does not block the insert.
+    const saving = await holdWith(tx => replaceLiveProductBindings(tx, { vendorId: f.vendor.id, liveId: f.live.id, productIds: [f.a.id, f.b.id] }));
+    await expect(insertViewerEvent()).resolves.toMatchObject({ liveId: f.live.id });
+    // Host writes are still serialized behind the save.
+    const pushB = f.push(f.liveProductB.id);
+    await waitForLockWaiters(1);
+    saving.release();
+    await saving.holder;
+    // liveProductB's row was replaced by the save, so the queued push reads the saved bindings and refuses it.
+    await expect(pushB).rejects.toMatchObject({ status: 404 });
+    const reboundA = await db.liveProduct.findFirstOrThrow({ where: { vendorId: f.vendor.id, liveId: f.live.id, productId: f.a.id } });
+    expect((await db.live.findUniqueOrThrow({ where: { id: f.live.id }, select: { pushedLiveProductId: true } })).pushedLiveProductId).toBe(reboundA.id);
+
+    // Control: the former FOR UPDATE lock does block the same insert, so the check above is meaningful.
+    const strong = await holdWith(tx => tx.$queryRaw`SELECT "id" FROM "Live" WHERE "id" = ${f.live.id} FOR UPDATE`);
+    await expect(insertViewerEvent()).rejects.toThrow();
+    strong.release();
+    await strong.holder;
+    expect(await db.analyticsEvent.count({ where: { vendorId: f.vendor.id, liveId: f.live.id } })).toBe(1);
   });
 
   it("truncates long text by code point without splitting an emoji and stays within the contract", () => {

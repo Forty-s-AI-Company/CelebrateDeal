@@ -23,7 +23,7 @@ const LiveId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u);
 
 async function handle(request: Request, writing: boolean) {
   const rejected = requireSameOriginRequest(request, { requireClientHeader: true })
-    ?? await checkRateLimit(request, "live-product-push-host", 600, 60_000);
+    ?? await checkRateLimit(request, "live-product-push-host", 300, 60_000);
   if (rejected) { rejected.headers.set("Cache-Control", "private, no-store"); return rejected; }
   const auth = await getCurrentAuth();
   if (!auth?.vendor || !auth.member || auth.member.status !== "active" || !["owner", "admin"].includes(auth.member.role)) {

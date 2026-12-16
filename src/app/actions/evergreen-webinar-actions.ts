@@ -13,6 +13,7 @@ import {
   supersedeFixedTimeNotificationsForActiveEvergreen,
   supersedeLiveNotificationDeliveriesForLifecycle,
 } from "@/lib/live-notification-delivery";
+import { clearLiveProductPushInTransaction } from "@/lib/live-product-push";
 import { queueLiveReminderReconciliationForCurrentLive } from "@/lib/live-reminder-reconciliation";
 import { captureOperationalError } from "@/lib/monitoring";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
@@ -106,6 +107,7 @@ async function saveEvergreenTransaction(
     enabling: boolean;
     where: { id: string; vendorId: string; streamMode?: string; videoId?: string | null; sessionMode?: string };
     data: EvergreenWriteData;
+    auditActor: { actorId: string; actorLabel: string };
   },
 ) {
   try {
@@ -133,6 +135,11 @@ async function saveEvergreenTransaction(
           vendorId: input.vendorId,
           liveId: input.liveId,
           triggers: ["before_live", "during_live"],
+        });
+        // An evergreen Live never pushes: drop a stored host push now so it
+        // does not come back if evergreen is switched off later.
+        await clearLiveProductPushInTransaction(tx, {
+          vendorId: input.vendorId, liveId: input.liveId, actor: input.auditActor, reason: "live_push_unavailable_evergreen",
         });
       }
       await queueLiveReminderReconciliationForCurrentLive(tx, { vendorId: input.vendorId, liveId: input.liveId });
@@ -238,6 +245,7 @@ export async function updateEvergreenWebinarSettingsAction(formData: FormData) {
     enabling: settings.isEvergreen,
     where,
     data,
+    auditActor: { actorId: auth.user.id, actorLabel: auth.member?.role ?? "vendor_manager" },
   });
   if (result.count !== 1) {
     if (settings.isEvergreen) redirectToSettings(live.id, "evergreen_live_changed");

@@ -7,7 +7,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
-import { evergreenAuditActor, liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
+import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
 import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
@@ -345,7 +345,7 @@ async function commitLiveDraft(input: {
   expectedLegacyBinding: { templateId: string | null; offsetMinutes: number } | null;
   /** Validated 指定場次 rows, or null for a Live with one shared start. */
   fixedSessions: ParsedFixedSession[] | null;
-  evergreenAuditActor?: EvergreenAuditActor | null;
+  auditActor: EvergreenAuditActor | null; // the signed-in manager, resolved before the transaction
 }) {
   const transitionAt = new Date();
   if (input.liveId) {
@@ -378,7 +378,7 @@ async function commitLiveDraft(input: {
       if (bindingClaim.count !== 1) throw new LiveLegacyBindingConflict();
       const currentLive = await tx.live.findFirst({
         where: { id: input.liveId!, vendorId: input.vendorId },
-        select: { status: true, startedAt: true, endedAt: true, sessionMode: true },
+        select: { status: true, startedAt: true, endedAt: true, sessionMode: true, isEvergreen: true },
       });
       if (!currentLive) return null;
       const lifecycleData: LiveMutationData & { startedAt?: Date | null; endedAt?: Date | null } = { ...input.data };
@@ -419,7 +419,7 @@ async function commitLiveDraft(input: {
           triggers: ["before_live", "during_live"],
         });
       }
-      await replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds }, { auditActor: liveManagerAuditActor });
+      await replaceLiveProductBindings(tx, { vendorId: input.vendorId, liveId: input.liveId!, productIds: input.productIds }, { auditActor: input.auditActor, previousLive: currentLive, startsNewSession });
       if (currentLive.status === "scheduled" && input.data.status === "live") {
         await recordLearnerLiveStartedSources(tx, { vendorId: input.vendorId, liveId: input.liveId!, startedAt: lifecycleData.startedAt ?? currentLive.startedAt ?? transitionAt });
       }
@@ -485,7 +485,7 @@ async function commitLiveDraft(input: {
         },
       },
     });
-    if (input.evergreenAuditActor) await writeEvergreenCreateAudit(tx, { vendorId: input.vendorId, liveId: live.id, data: input.data, sourceVideoId: live.videoId, actor: input.evergreenAuditActor });
+    if (input.data.isEvergreen && input.auditActor) await writeEvergreenCreateAudit(tx, { vendorId: input.vendorId, liveId: live.id, data: input.data, sourceVideoId: live.videoId, actor: input.auditActor });
     if (input.fixedSessions) {
       await syncLiveSessions(tx, { vendorId: input.vendorId, liveId: live.id, sessions: input.fixedSessions });
     }
@@ -1133,7 +1133,7 @@ export async function upsertLiveAction(formData: FormData) {
       offsetMinutes: existingLive.liveReminderOffsetMinutes,
     } : null,
     fixedSessions: schedule.fixedSessions,
-    evergreenAuditActor: await evergreenAuditActor(evergreenData.isEvergreen),
+    auditActor: await liveManagerAuditActor(),
   }, invalidReferencePath, slugTakenPath, parsedSubmission.invalidDraftPath);
   if (!committed) redirect(draftClaim.conflictPath);
   // Activation milestone, after the save committed; it never fails the save.

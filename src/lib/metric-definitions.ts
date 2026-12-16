@@ -114,12 +114,12 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   paidOrders: {
     name: "完成付款且未退款的訂單",
     definition: "這段期間建立、金流已確認付款，而且沒有退款的訂單筆數。",
-    caveat: "有退款（含部分退款）的訂單與不扣款的測試訂單不計入；數字取自系統記錄的訂單狀態。首頁下方的各場圖表、成效排行與單場分析頁把部分退款訂單算成已成交，所以那裡的下單數可能比這裡多。",
+    caveat: "有退款（含部分退款）的訂單與不扣款的測試訂單不計入；數字取自系統記錄的訂單狀態。首頁下方的各場圖表、成效排行與單場分析頁也不算有退款的訂單，但只算從直播頁面結帳的訂單、筆數不分幣別。",
   },
   paidAmount: {
     name: "完成付款且未退款的金額",
     definition: "上述訂單的實收金額加總，幣別為新台幣。",
-    caveat: "有退款的訂單（含部分退款）整筆不計入；其他幣別的訂單不計入。成效排行的營收則包含部分退款訂單、扣掉已退的金額。",
+    caveat: "有退款的訂單（含部分退款）整筆不計入；其他幣別的訂單不計入。成效排行的營收同樣不含有退款的訂單。",
   },
   refunds: {
     name: "退款",
@@ -139,7 +139,7 @@ export const METRIC_DEFINITIONS: Record<MetricKey, MetricDefinition> = {
   livePaidOrders: {
     name: "直播來源已付款訂單",
     definition: "上述直播來源訂單中，金流已確認付款且訂單已成立的筆數。",
-    caveat: "全額退款的訂單不計入；部分退款的訂單仍算已付款，且報表上的金額沒有扣除退款。",
+    caveat: "有退款的訂單（含部分退款）不計入：只要發生退款，付款就不再是「已付款」狀態。",
   },
   liveUnpaidOrders: {
     name: "直播來源未付款訂單",
