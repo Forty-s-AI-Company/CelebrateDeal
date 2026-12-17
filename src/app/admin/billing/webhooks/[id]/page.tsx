@@ -27,7 +27,7 @@ import type { PayUniRefundCompletionFailure } from "@/lib/payuni-refund-completi
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
 import { oversoldOrderReason } from "@/lib/oversold-payment-state";
 import { PAYUNI_REFUND_ERROR_MESSAGES } from "@/lib/payuni-refund-outcome";
-import { isRecoverableExhaustedPaidEvent } from "@/lib/payment-webhook-exhausted-recovery";
+import { findExhaustedPaidRecoveryPaymentStatus, isRecoverableExhaustedPaidEvent } from "@/lib/payment-webhook-exhausted-recovery";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { redactSensitivePayload } from "@/lib/redaction";
@@ -85,7 +85,16 @@ const REFUND_ERROR_MESSAGES = {
 const RECOVER_RESULT_MESSAGES = {
   recovered: "已重新入帳：這筆付款通知已經走完一般入帳流程，交易轉為已付款，開通、收據、佣金與付款後自動化都照一般付款處理（只會發生一次）。",
   already_processed: "這筆付款通知先前已經入帳（可能是補單排程或金流重送先完成），這次沒有再做任何變更。",
+  // F-5 review m-1: this administrator's booking committed; a step after it failed.
+  recovered_post_commit_failed: "這次已重新入帳，交易轉為已付款（只會發生一次）；但入帳之後的步驟（例如電子發票）發生錯誤，已記入稽核紀錄並通知工程。請不要再按重新入帳，請找工程確認後續步驟。",
 } as const;
+
+/** F-5 review n-3: payment states that already hold a booking, and how they read. */
+const BOOKED_PAYMENT_STATUS_LABELS: Record<string, string> = {
+  paid: "已付款",
+  partially_refunded: "部分退款",
+  refunded: "已退款",
+};
 
 const RECOVER_ERROR_MESSAGES = {
   confirm: "請先勾選「已在 PayUni 後台確認這筆已付款且金額相符」再重新入帳。",
@@ -433,19 +442,29 @@ function ExhaustedPaidRecoveryCard({ eventId, errorMessage }: { eventId: string;
   );
 }
 
-/** F-5: the re-booking result banner and, for an exhausted paid event, the re-booking card. */
-function ExhaustedPaidRecoverySection({ eventId, exhaustedPaid, query }: {
+/**
+ * F-5: the re-booking result banner and, for an exhausted paid event, the
+ * re-booking card; once its payment is booked (n-3), one line saying so instead.
+ */
+function ExhaustedPaidRecoverySection({ eventId, exhaustedPaid, paymentStatus, query }: {
   eventId: string;
   exhaustedPaid: boolean;
+  paymentStatus: string | null;
   query: { recover?: string; recoverError?: string } | undefined;
 }) {
   const recoverResult = lookupMessage(RECOVER_RESULT_MESSAGES, query?.recover);
+  const bookedLabel = paymentStatus && Object.hasOwn(BOOKED_PAYMENT_STATUS_LABELS, paymentStatus) ? BOOKED_PAYMENT_STATUS_LABELS[paymentStatus] : null;
   return (
     <>
       {recoverResult ? (
         <p role="status" data-testid="webhook-recover-result" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{recoverResult}</p>
       ) : null}
-      {exhaustedPaid ? <ExhaustedPaidRecoveryCard eventId={eventId} errorMessage={lookupMessage(RECOVER_ERROR_MESSAGES, query?.recoverError)} /> : null}
+      {exhaustedPaid && bookedLabel ? (
+        <p data-testid="webhook-recover-already-booked" className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+          這筆付款通知對應的交易已經入帳（目前狀態：{bookedLabel}），不需要重新入帳。
+        </p>
+      ) : null}
+      {exhaustedPaid && !bookedLabel ? <ExhaustedPaidRecoveryCard eventId={eventId} errorMessage={lookupMessage(RECOVER_ERROR_MESSAGES, query?.recoverError)} /> : null}
     </>
   );
 }
@@ -506,6 +525,7 @@ export default async function AdminBillingWebhookDetailPage({
   const refundError = lookupMessage(REFUND_ERROR_MESSAGES, query?.error);
   const refundCompleted = query?.result === REFUND_RESULT_REFUNDED;
   const exhaustedPaid = isRecoverableExhaustedPaidEvent(event);
+  const exhaustedPaidPaymentStatus = exhaustedPaid ? await findExhaustedPaidRecoveryPaymentStatus(getDb(), event) : null;
 
   return (
     <>
@@ -572,7 +592,7 @@ export default async function AdminBillingWebhookDetailPage({
 
       {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} /> : null}
 
-      <ExhaustedPaidRecoverySection eventId={event.id} exhaustedPaid={exhaustedPaid} query={query} />
+      <ExhaustedPaidRecoverySection eventId={event.id} exhaustedPaid={exhaustedPaid} paymentStatus={exhaustedPaidPaymentStatus} query={query} />
 
       {event.status === "failed" && !exhaustedPaid ? (
         <Card className="mb-6 border-orange-200 bg-orange-50">

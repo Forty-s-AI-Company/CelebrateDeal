@@ -76,5 +76,7 @@ export async function recoverExhaustedPaidWebhookAction(formData: FormData) {
   revalidatePath("/admin/billing/dashboard");
   revalidatePath(WEBHOOKS_PATH);
   revalidatePath(detailPath);
-  redirect(`${detailPath}?recover=${result.status}`);
+  // F-5 review m-1: this administrator's booking went through; a step after it failed.
+  const outcome = result.status === "recovered" && result.postCommitErrorCode ? "recovered_post_commit_failed" : result.status;
+  redirect(`${detailPath}?recover=${outcome}`);
 }

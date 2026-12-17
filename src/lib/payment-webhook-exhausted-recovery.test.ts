@@ -4,6 +4,7 @@ import type { getDb } from "@/lib/db";
 import {
   claimExhaustedPaymentWebhookEvent,
   exhaustedPaidRecoveryBlocker,
+  findExhaustedPaidRecoveryPaymentStatus,
   isExhaustedPaymentWebhookEvent,
   isRecoverableExhaustedPaidEvent,
   releaseFailedExhaustedRecoveryClaim,
@@ -100,6 +101,19 @@ describe("exhausted recovery claim (F-5)", () => {
     const unclaimable = fakeDb(1);
     await expect(claimExhaustedPaymentWebhookEvent(unclaimable.db, event({ status: "failed", retryCount: 1 }))).resolves.toMatchObject({ status: "unavailable" });
     expect(unclaimable.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("reads the payment status for the page by provider and stored order number, and only for a single match (F-5 review n-3)", async () => {
+    const findMany = vi.fn(async () => [{ status: "paid" }]);
+    const db = { paymentTransaction: { findMany } } as unknown as ReturnType<typeof getDb>;
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBe("paid");
+    expect(findMany).toHaveBeenCalledWith({ where: { providerName: "payuni", orderNumber: "CD-ORDER-1" }, select: { status: true }, take: 2 });
+
+    findMany.mockResolvedValueOnce([{ status: "paid" }, { status: "pending" }]);
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBeNull();
+    findMany.mockClear();
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, event({ payload: { normalized: {} } }))).resolves.toBeNull();
+    expect(findMany).not.toHaveBeenCalled();
   });
 
   it("hands a failed attempt back as exhausted only while its own claim holds", async () => {

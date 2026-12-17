@@ -20,14 +20,18 @@ vi.mock("next/server", async (original) => ({
 // F-5: a synthetic transient outage. While `active`, every payment pipeline run
 // (callback route, webhook-retry job, reconciler, administrator) fails before
 // it writes anything, like an exhausted connection pool; otherwise the real pipeline runs.
-const outage = vi.hoisted(() => ({ active: false }));
+// `afterCommit` instead lets the pipeline commit and then fails, like a
+// post-commit step (e-invoice reconciliation, audit write) throwing.
+const outage = vi.hoisted(() => ({ active: false, afterCommit: false }));
 vi.mock("@/lib/payment-webhooks", async (original) => {
   const actual = await original<typeof import("@/lib/payment-webhooks")>();
   return {
     ...actual,
-    processPaymentWebhook: (...args: Parameters<typeof actual.processPaymentWebhook>) => {
-      if (outage.active) return Promise.reject(new Error("synthetic transient outage: connection pool exhausted"));
-      return actual.processPaymentWebhook(...args);
+    processPaymentWebhook: async (...args: Parameters<typeof actual.processPaymentWebhook>) => {
+      if (outage.active) throw new Error("synthetic transient outage: connection pool exhausted");
+      const result = await actual.processPaymentWebhook(...args);
+      if (outage.afterCommit) throw new Error("synthetic post-commit failure: e-invoice service unavailable");
+      return result;
     },
   };
 });
@@ -173,6 +177,7 @@ beforeEach(() => {
   provider.calls = [];
   provider.during = null;
   outage.active = false;
+  outage.afterCommit = false;
   monitoring.captureOperationalError.mockClear();
 });
 
@@ -1107,5 +1112,97 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(await reconcile({ now: new Date(Date.now() + paymentReconcileDelayMs(1) + MINUTE) })).toMatchObject({ paid: 1 });
     expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
     expect(await paidOrderEvents(t, c)).toBe(1);
+  });
+
+  // F-5 review m-1: the booking committed through this recovery's own claim and
+  // only a step after the commit failed. That is this recovery's booking, not
+  // "someone else booked it first".
+  it("reports an administrator's own booking as recovered when a step after the commit fails", async () => {
+    const t = await tenant("exhausted-admin-post-commit");
+    const c = await checkout(t);
+    const exhausted = await exhaustPaidNotify(c);
+
+    outage.afterCommit = true;
+    const result = await recoverExhaustedPaidWebhookEvent({ webhookEventId: exhausted.id, actorId: "platform-admin-synthetic" });
+    outage.afterCommit = false;
+
+    expect(result).toEqual({ status: "recovered", paymentTransactionId: c.transactionId, postCommitErrorCode: expect.any(String) });
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
+    expect(await paidOrderEvents(t, c)).toBe(1);
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: exhausted.id } })).resolves.toMatchObject({ status: "processed", retryCount: 6 });
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: { createdAt: "asc" } });
+    expect(audits.map((row) => [row.action, row.actorId, row.vendorId])).toEqual([
+      ["payment_webhook_exhausted_recovery_requested", "platform-admin-synthetic", t.vendor.id],
+      ["payment_webhook_exhausted_recovered", "platform-admin-synthetic", t.vendor.id],
+      ["payment_webhook_exhausted_recovery_post_commit_failed", "platform-admin-synthetic", t.vendor.id],
+    ]);
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+      operation: "exhausted_recovery_post_commit", webhookEventId: exhausted.id,
+    }), expect.objectContaining({ level: "error" }));
+  });
+
+  it("reports the reconciler's own booking as paid_applied when a step after the commit fails", async () => {
+    const t = await tenant("exhausted-job-post-commit");
+    const c = await checkout(t);
+    const exhausted = await exhaustPaidNotify(c);
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+
+    outage.afterCommit = true;
+    expect(await reconcile()).toMatchObject({ paid: 1, alreadySettled: 0, handedToRetry: 0, errors: 0 });
+    outage.afterCommit = false;
+
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
+    expect(await paidOrderEvents(t, c)).toBe(1);
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "paid_applied" });
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: { createdAt: "asc" } });
+    expect(audits.map((row) => [row.action, row.actorLabel, row.vendorId])).toEqual([
+      ["payment_webhook_exhausted_recovered", "job:payment-reconcile", t.vendor.id],
+      ["payment_webhook_exhausted_recovery_post_commit_failed", "job:payment-reconcile", t.vendor.id],
+    ]);
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+      operation: "exhausted_recovery_post_commit", webhookEventId: exhausted.id,
+    }), expect.objectContaining({ level: "error" }));
+  });
+});
+
+// F-5 review m-2: only a paid decision whose booking failed keeps its row
+// active; every other decision behaves as before the F-5 change.
+describe("reconciler rows after a pipeline failure (F-5 review m-2)", () => {
+  it("settles a failed decision handed to the webhook-retry job, as before F-5", async () => {
+    const t = await tenant("failed-handed");
+    const c = await checkout(t);
+    provider.answers.set(c.orderNumber, { kind: "status", tradeNo: c.tradeNo, tradeStatus: "2" });
+
+    outage.active = true;
+    expect(await reconcile()).toMatchObject({ handedToRetry: 1, failed: 0 });
+    outage.active = false;
+
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "failed_handed_to_retry" });
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { provider_eventId: { provider: "payuni", eventId: `${c.tradeNo}:2` } } }))
+      .resolves.toMatchObject({ status: "failed" });
+    // A later run neither asks PayUni again nor reclaims the event.
+    provider.calls = [];
+    expect(await reconcile({ now: new Date(Date.now() + paymentReconcileDelayMs(1) + MINUTE) })).toMatchObject({ candidates: 0 });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it("remembers that PayUni reported a paid trade it failed to book, so losing it later goes to a human", async () => {
+    const t = await tenant("paid-handed-vanished");
+    const c = await checkout(t);
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+
+    outage.active = true;
+    expect(await reconcile()).toMatchObject({ handedToRetry: 1 });
+    outage.active = false;
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "active", lastOutcome: "paid_handed_to_retry", providerTradeSeen: true });
+
+    // PayUni's query no longer finds the trade at the last allowed query.
+    provider.answers.set(c.orderNumber, { kind: "not_found" });
+    await db.paymentPendingReconciliation.updateMany({
+      where: { paymentTransactionId: c.transactionId },
+      data: { attempts: PAYMENT_RECONCILE_MAX_ATTEMPTS - 1, nextQueryAt: new Date(Date.now() - MINUTE) },
+    });
+    expect(await reconcile()).toMatchObject({ manualReview: 1, closed: 0 });
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "needs_manual_review", lastOutcome: "not_found_after_trade_seen" });
   });
 });

@@ -1,6 +1,7 @@
 import type { PaymentTransaction, WebhookEvent } from "@prisma/client";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
+import { captureOperationalError } from "@/lib/monitoring";
 import { classifyPaymentWebhookFailure, paymentWebhookFailureMessage } from "@/lib/payment-webhook-errors";
 import {
   PaymentWebhookPayload,
@@ -52,6 +53,11 @@ export const RECOVERABLE_PAYMENT_STATUSES: readonly string[] = ["pending", "expi
 export const EXHAUSTED_RECOVERY_REQUESTED_AUDIT_ACTION = "payment_webhook_exhausted_recovery_requested";
 export const EXHAUSTED_RECOVERED_AUDIT_ACTION = "payment_webhook_exhausted_recovered";
 export const EXHAUSTED_RECOVERY_FAILED_AUDIT_ACTION = "payment_webhook_exhausted_recovery_failed";
+/** The recovery booked the payment; a step after the commit failed (F-5 review m-1). */
+export const EXHAUSTED_RECOVERY_POST_COMMIT_FAILED_AUDIT_ACTION = "payment_webhook_exhausted_recovery_post_commit_failed";
+
+/** Payment states that already hold a booking: re-booking is never offered (F-5 review n-3). */
+export const BOOKED_PAYMENT_STATUSES: readonly string[] = ["paid", "partially_refunded", "refunded"];
 
 /** An event the provider retries and the webhook-retry job will no longer process. */
 export function isExhaustedPaymentWebhookEvent(event: Pick<WebhookEvent, "status" | "retryCount" | "maxRetries">) {
@@ -146,11 +152,32 @@ export function releaseFailedExhaustedRecoveryClaim(db: Db, claimedEvent: Webhoo
   });
 }
 
+type PaymentWebhookFailureCode = ReturnType<typeof classifyPaymentWebhookFailure>;
+
 export type ExhaustedRecoveryRun =
-  | { status: "recovered"; event: WebhookEvent; result: Awaited<ReturnType<typeof processPaymentWebhook>> }
+  | {
+    status: "recovered";
+    event: WebhookEvent;
+    /** The payment's status after the booking, or null when it could not be re-read. */
+    paymentStatus: string | null;
+    /** Set when this recovery's booking committed and a step after the commit then failed. */
+    postCommitError: { errorCode: PaymentWebhookFailureCode; error: unknown } | null;
+  }
   | { status: "already_processed"; event: WebhookEvent }
   | { status: "claimed_elsewhere"; event: WebhookEvent }
-  | { status: "failed"; event: WebhookEvent; errorCode: ReturnType<typeof classifyPaymentWebhookFailure>; error: unknown };
+  | { status: "failed"; event: WebhookEvent; errorCode: PaymentWebhookFailureCode; error: unknown };
+
+/**
+ * After the pipeline threw: whether the event was finalized through this very
+ * claim. Every claim of an exhausted event increments its retry count, and the
+ * pipeline finalizes only while status `retrying` and the claimed count still
+ * hold, so a processed event at exactly the claimed count was booked by this
+ * recovery (and only a step after the commit failed). Any other processed
+ * event was booked by someone else first.
+ */
+function bookedByThisClaim(latest: WebhookEvent, claimedEvent: WebhookEvent) {
+  return latest.status === "processed" && latest.retryCount === claimedEvent.retryCount;
+}
 
 /**
  * One recovery attempt: claim, then the payment pipeline with the payment as
@@ -169,14 +196,59 @@ export async function runExhaustedPaidEventRecovery(db: Db, input: {
   try {
     // The tenant comes from the server record, never from the stored payload.
     const result = await processPaymentWebhook({ ...input.payload, vendorId: input.scope.vendorId }, claim.event, input.scope);
-    return { status: "recovered", event: claim.event, result };
+    return { status: "recovered", event: claim.event, paymentStatus: result.transaction.status, postCommitError: null };
   } catch (error) {
     const latest = await db.webhookEvent.findUnique({ where: { id: claim.event.id } }).catch(() => null);
+    if (latest && bookedByThisClaim(latest, claim.event)) {
+      // F-5 review m-1: this recovery's own booking committed; a later step failed.
+      const payment = await db.paymentTransaction.findFirst({
+        where: { id: input.scope.paymentTransactionId, vendorId: input.scope.vendorId },
+        select: { status: true },
+      }).catch(() => null);
+      return {
+        status: "recovered",
+        event: latest,
+        paymentStatus: payment?.status ?? null,
+        postCommitError: { errorCode: classifyPaymentWebhookFailure(error), error },
+      };
+    }
     if (latest?.status === "processed") return { status: "already_processed", event: latest };
     const errorCode = classifyPaymentWebhookFailure(error);
     await releaseFailedExhaustedRecoveryClaim(db, claim.event, paymentWebhookFailureMessage(errorCode));
     return { status: "failed", event: claim.event, errorCode, error };
   }
+}
+
+/**
+ * F-5 review m-1: the recovery booked the payment, then a step after the
+ * commit (e-invoice reconciliation, an audit write, ...) failed. Recorded
+ * apart from the `…_recovered` row: an AuditLog row with the error code and an
+ * error-level alert. Neither may undo or hide the booking, so both are best effort.
+ */
+export async function recordExhaustedRecoveryPostCommitFailure(input: {
+  audit: { vendorId: string; actorId?: string; actorLabel: string };
+  webhookEventId: string;
+  paymentTransactionId: string;
+  source: "platform_admin" | "pending_reconciler";
+  postCommitError: { errorCode: PaymentWebhookFailureCode; error: unknown };
+}) {
+  try {
+    captureOperationalError(input.postCommitError.error, {
+      source: input.source === "platform_admin" ? "payment_webhook_admin" : "payment_reconcile",
+      operation: "exhausted_recovery_post_commit",
+      status: input.postCommitError.errorCode,
+      webhookEventId: input.webhookEventId,
+    }, { level: "error", fingerprint: ["payment-webhook-exhausted-recovery-post-commit", input.postCommitError.errorCode] });
+  } catch {
+    // Monitoring never changes the outcome.
+  }
+  await writeAuditLog({
+    ...input.audit,
+    action: EXHAUSTED_RECOVERY_POST_COMMIT_FAILED_AUDIT_ACTION,
+    targetType: "WebhookEvent",
+    targetId: input.webhookEventId,
+    after: auditSnapshot({ errorCode: input.postCommitError.errorCode, paymentTransactionId: input.paymentTransactionId, source: input.source }),
+  }).catch(() => undefined);
 }
 
 export type ExhaustedPaidRecoveryResult =
@@ -187,10 +259,26 @@ export type ExhaustedPaidRecoveryResult =
   | { status: "blocked"; reason: Exclude<ExhaustedRecoveryBlocker, "transaction_not_pending"> }
   | { status: "claimed_elsewhere" }
   | { status: "already_processed" }
-  | { status: "recovered"; paymentTransactionId: string }
+  | { status: "recovered"; paymentTransactionId: string; postCommitErrorCode?: string }
   | { status: "failed"; errorCode: string };
 
-const SETTLED_PAYMENT_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
+/**
+ * F-5 review n-3: the status of the payment an exhausted paid event names, for
+ * the event page (it offers re-booking only while the payment is undecided).
+ * Looked up like the recovery does, by provider and the stored order number
+ * (globally unique); null unless exactly one payment matches. Display only:
+ * the action re-checks everything from server records.
+ */
+export async function findExhaustedPaidRecoveryPaymentStatus(db: Db, event: Pick<WebhookEvent, "provider" | "payload">) {
+  const orderNumber = storedOrderNumber(event.payload);
+  if (!orderNumber) return null;
+  const payments = await db.paymentTransaction.findMany({
+    where: { providerName: event.provider, orderNumber },
+    select: { status: true },
+    take: 2,
+  });
+  return payments.length === 1 ? payments[0]!.status : null;
+}
 
 /**
  * F-5 (b): a platform finance administrator re-books an exhausted paid event
@@ -228,7 +316,7 @@ export async function recoverExhaustedPaidWebhookEvent(input: { webhookEventId: 
 
   const blocker = exhaustedPaidRecoveryBlocker(event, payload, transaction);
   if (blocker === "transaction_not_pending") {
-    return SETTLED_PAYMENT_STATUSES.has(transaction.status) ? { status: "already_settled" } : { status: "blocked", reason: "transaction_mismatch" };
+    return BOOKED_PAYMENT_STATUSES.includes(transaction.status) ? { status: "already_settled" } : { status: "blocked", reason: "transaction_mismatch" };
   }
   if (blocker) return { status: "blocked", reason: blocker };
 
@@ -261,10 +349,27 @@ export async function recoverExhaustedPaidWebhookEvent(input: { webhookEventId: 
     });
     return { status: "failed", errorCode: run.errorCode };
   }
+  // The booking is this administrator's, also when a step after its commit failed (F-5 review m-1).
   await writeAuditLog({
     ...auditBase,
     action: EXHAUSTED_RECOVERED_AUDIT_ACTION,
-    after: auditSnapshot({ paymentTransactionId: transaction.id, paymentStatus: run.result.transaction.status, source: "platform_admin" }),
+    before: auditSnapshot({ status: event.status, retryCount: event.retryCount, maxRetries: event.maxRetries }),
+    after: auditSnapshot({
+      paymentTransactionId: transaction.id,
+      paymentStatus: run.paymentStatus,
+      postCommitErrorCode: run.postCommitError?.errorCode ?? null,
+      source: "platform_admin",
+    }),
   });
+  if (run.postCommitError) {
+    await recordExhaustedRecoveryPostCommitFailure({
+      audit: { vendorId: transaction.vendorId, actorId: input.actorId, actorLabel: "platform_admin" },
+      webhookEventId: event.id,
+      paymentTransactionId: transaction.id,
+      source: "platform_admin",
+      postCommitError: run.postCommitError,
+    });
+    return { status: "recovered", paymentTransactionId: transaction.id, postCommitErrorCode: run.postCommitError.errorCode };
+  }
   return { status: "recovered", paymentTransactionId: transaction.id };
 }

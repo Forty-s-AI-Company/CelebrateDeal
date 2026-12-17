@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
   auditFindMany: vi.fn(),
   paymentFindFirst: vi.fn(),
+  paymentFindMany: vi.fn(),
   webhookFindMany: vi.fn(),
   refundGroupBy: vi.fn(),
   reconcileWebhookEvent: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock("@/lib/db", () => ({
     webhookEvent: { findUnique: mocks.findUnique, findMany: mocks.webhookFindMany },
     refundRecord: { groupBy: mocks.refundGroupBy },
     auditLog: { findMany: mocks.auditFindMany },
-    paymentTransaction: { findFirst: mocks.paymentFindFirst },
+    paymentTransaction: { findFirst: mocks.paymentFindFirst, findMany: mocks.paymentFindMany },
   }),
 }));
 vi.mock("@/lib/reconciliation", () => ({ reconcileWebhookEvent: mocks.reconcileWebhookEvent }));
@@ -66,6 +67,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.findUnique.mockResolvedValue(event);
+  mocks.paymentFindMany.mockResolvedValue([]);
   mocks.auditFindMany.mockResolvedValue([
     { id: "audit-1", action: "refund_reconciliation", actorLabel: "finance", ipAddress: null, createdAt: new Date("2026-08-05T00:00:00.000Z") },
   ]);
@@ -160,6 +162,51 @@ describe("/admin/billing/webhooks/[id] route", () => {
     }));
     expect(recovered).toContain("已重新入帳");
     expect(recovered).not.toContain("確認付款後重新入帳");
+
+    // F-5 review m-1: the administrator's own booking, with a failed step after it.
+    const followUp = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ recover: "recovered_post_commit_failed" }),
+    }));
+    expect(followUp).toContain("這次已重新入帳");
+    expect(followUp).toContain("入帳之後的步驟");
+  });
+
+  it.each([
+    ["paid", "已付款"],
+    ["partially_refunded", "部分退款"],
+    ["refunded", "已退款"],
+  ])("says a %s payment is already booked instead of offering re-booking (F-5 review n-3)", async (status, label) => {
+    mocks.findUnique.mockResolvedValue({
+      ...event, id: "webhook-paid", eventId: "TRADE-4:1", eventType: "paid", status: "exhausted", retryCount: 5,
+      payload: { normalized: { orderNumber: "CD-ORDER-4" } },
+    });
+    mocks.paymentFindMany.mockResolvedValue([{ status }]);
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: "webhook-paid" }) }));
+
+    expect(html).not.toContain("確認付款後重新入帳");
+    expect(html).not.toContain('name="confirm"');
+    expect(html).not.toContain("手動重送");
+    expect(html).toContain('data-testid="webhook-recover-already-booked"');
+    expect(html).toContain(`這筆付款通知對應的交易已經入帳（目前狀態：${label}），不需要重新入帳。`);
+    expect(mocks.paymentFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { providerName: "payuni", orderNumber: "CD-ORDER-4" },
+      take: 2,
+    }));
+  });
+
+  it("still offers re-booking while the payment is pending or expired (F-5 review n-3)", async () => {
+    mocks.findUnique.mockResolvedValue({
+      ...event, id: "webhook-paid", eventId: "TRADE-5:1", eventType: "paid", status: "exhausted", retryCount: 5,
+      payload: { normalized: { orderNumber: "CD-ORDER-5" } },
+    });
+    for (const status of ["pending", "expired"]) {
+      mocks.paymentFindMany.mockResolvedValue([{ status }]);
+      const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: "webhook-paid" }) }));
+      expect(html).toContain("確認付款後重新入帳");
+      expect(html).not.toContain('data-testid="webhook-recover-already-booked"');
+    }
   });
 
   it("offers the close form only for an event awaiting manual reconciliation (A8-b)", async () => {

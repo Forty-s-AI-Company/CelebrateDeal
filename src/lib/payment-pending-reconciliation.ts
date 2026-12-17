@@ -21,6 +21,7 @@ import {
   exhaustedPaidRecoveryBlocker,
   isExhaustedPaymentWebhookEvent,
   RECOVERABLE_PAYMENT_STATUSES,
+  recordExhaustedRecoveryPostCommitFailure,
   runExhaustedPaidEventRecovery,
 } from "@/lib/payment-webhook-exhausted-recovery";
 import {
@@ -120,7 +121,8 @@ export type PaymentReconcileSummary = {
   /**
    * The pipeline failed; the event was left `failed` for the webhook-retry job
    * (or, for an exhausted paid event being recovered, `exhausted` for this
-   * job's next query). The payment is asked about again until the last query.
+   * job's next query). A paid trade is asked about again until the last
+   * query; any other decision settles its row.
    */
   handedToRetry: number;
   /** A late paid whose released stock was sold out (alerted, also counted in handedToRetry). */
@@ -510,6 +512,8 @@ async function recoverExhaustedPaidEvent(
     await finish(context, "active", "paid_exhausted_recovery_failed", { providerTradeSeen: true });
     return "handedToRetry";
   }
+  // Booked through this run's own claim, also when a step after the commit
+  // failed (F-5 review m-1): that failure is recorded apart, never as "already processed".
   await finish(context, "settled", "paid_applied");
   await writeAuditLog({
     vendorId: context.vendorId,
@@ -518,8 +522,23 @@ async function recoverExhaustedPaidEvent(
     targetType: "WebhookEvent",
     targetId: event.id,
     before: auditSnapshot({ status: event.status, retryCount: event.retryCount, maxRetries: event.maxRetries }),
-    after: auditSnapshot({ paymentTransactionId: transaction.id, paymentStatus: run.result.transaction.status, attempts: context.attempts, source: "pending_reconciler" }),
+    after: auditSnapshot({
+      paymentTransactionId: transaction.id,
+      paymentStatus: run.paymentStatus,
+      postCommitErrorCode: run.postCommitError?.errorCode ?? null,
+      attempts: context.attempts,
+      source: "pending_reconciler",
+    }),
   });
+  if (run.postCommitError) {
+    await recordExhaustedRecoveryPostCommitFailure({
+      audit: { vendorId: context.vendorId, actorLabel: ACTOR_LABEL },
+      webhookEventId: event.id,
+      paymentTransactionId: transaction.id,
+      source: "pending_reconciler",
+      postCommitError: run.postCommitError,
+    });
+  }
   return "paid";
 }
 
@@ -611,9 +630,16 @@ async function applyProviderDecision(
       after: auditSnapshot({ errorCode, source: "pending_reconciler" }),
     });
     // The event now belongs to the webhook-retry job (bounded retries, alert on
-    // exhaustion). F-5: the row stays active until its last query, so a paid
-    // event that exhausts its retries meanwhile is still recovered here.
-    await finish(context, context.attempts >= PAYMENT_RECONCILE_MAX_ATTEMPTS ? "settled" : "active", `${decision.outcome}_handed_to_retry`);
+    // exhaustion). F-5: a paid trade PayUni confirmed keeps its row active until
+    // its last query, so an event that exhausts its retries meanwhile is still
+    // recovered here; the row remembers that PayUni reported the trade, so losing
+    // it later goes to a human (#664 m-2). Every other decision settles the row,
+    // as before F-5 (review m-2).
+    if (decision.outcome === "paid" && context.attempts < PAYMENT_RECONCILE_MAX_ATTEMPTS) {
+      await finish(context, "active", "paid_handed_to_retry", { providerTradeSeen: true });
+    } else {
+      await finish(context, "settled", `${decision.outcome}_handed_to_retry`);
+    }
     return "handedToRetry";
   }
   await finish(context, "settled", `${decision.outcome}_applied`);

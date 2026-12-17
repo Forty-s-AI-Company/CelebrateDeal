@@ -181,6 +181,19 @@ describe("recoverExhaustedPaidWebhookAction (money audit F-5)", () => {
     ]);
   });
 
+  it("tells the administrator their own booking went through when only a step after the commit failed (F-5 review m-1)", async () => {
+    testRuntime.recoverExhaustedPaidWebhookEvent.mockResolvedValue({ status: "recovered", paymentTransactionId: "transaction-1", postCommitErrorCode: "unknown" });
+
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toThrow(
+      "redirect:/admin/billing/webhooks/webhook-1?recover=recovered_post_commit_failed",
+    );
+    expect(testRuntime.revalidatePath.mock.calls.map(([path]) => path)).toEqual([
+      "/admin/billing/dashboard",
+      "/admin/billing/webhooks",
+      "/admin/billing/webhooks/webhook-1",
+    ]);
+  });
+
   it.each([
     [{ status: "already_processed" }, "redirect:/admin/billing/webhooks/webhook-1?recover=already_processed"],
     [{ status: "not_found" }, "redirect:/admin/billing/webhooks?error=webhook"],
