@@ -415,6 +415,8 @@
 | Settlement lock | reconciliation 乾淨、核准期間；退款與結轉與計算時相同（F-039）；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
 | Payout | 已鎖定且 eligible 的 settlement、核准帳戶 | batch／item state；batch＋settlement |
 
+**直播報名與銷售專案（F1，money-audit 2026-12-16）**：結帳時伺服器以簽章報名 Cookie（30 天）解析同商家、已驗證的報名。漏斗結帳只在報名直播的專案等於漏斗專案時帶報名歸因，訂單專案是漏斗專案，商品綁定檢查不變。非漏斗結帳（一般商品頁、post-purchase 加購、團隊漏斗商品位等）的報名專案只用來記帳，不是商品篩選：主商品（與 order bump）全部連到該專案時，訂單 `projectId` 才是該專案，否則不帶專案、照常結帳；判斷在建立訂單的同一個 Serializable 交易內以 `SalesProjectProduct`（綁目前 vendor）查（`src/lib/checkout-registration-project.ts`）。報名歸因（`formSubmissionId`／`sourceLiveId`）在非漏斗結帳一律保留，不看商品是否在專案內：直播商品（`LiveProduct`）不受專案限制，主持人推送的商品可能不在專案內；團隊名單歸因（佣金）也讀同一個 `formSubmissionId`；沒有專案的直播本來就這樣歸因。
+
 **報名的 UTM 連結參數**（來源成效報表的資料來源）：報名時瀏覽器把進站網址的 `utm_source`／`utm_medium`／`utm_campaign`／`utm_term`／`utm_content` 帶給 `/api/form-submissions`，伺服器寫入 `FormSubmission.attribution.utm = { source, medium?, campaign?, term?, content? }`，與 `customer-crm.ts` 讀取的格式相同；同一筆 `attribution` 仍保留 `landingPageId`（有效的已發布頁面才寫）與 `evidence: "client_reported"`。
 
 - **可信度**：只是訪客端自行回報的行銷標記，任何人都能改網址，所以只能用於來源成效統計，不得拿來授權權限、佣金、自動化對象或金額。佣金與團隊歸因仍只看簽章 cookie 與伺服器解析的結果。

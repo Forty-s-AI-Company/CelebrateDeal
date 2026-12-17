@@ -9,6 +9,7 @@ const db = {
   affiliateClick: { findFirst: vi.fn() },
   formSubmission: { findFirst: vi.fn() },
   paymentTransaction: { create: vi.fn(), update: vi.fn(), findUnique: vi.fn() },
+  salesProjectProduct: { count: vi.fn() },
 };
 
 const inventoryMocks = vi.hoisted(() => {
@@ -190,6 +191,8 @@ beforeEach(() => {
   db.affiliateClick.findFirst.mockResolvedValue(null);
   db.formSubmission.findFirst.mockResolvedValue({ id: "submission-1", liveId: "live-1" });
   db.paymentTransaction.findUnique.mockResolvedValue(null);
+  // Every requested product is linked to the queried project unless a test says otherwise.
+  db.salesProjectProduct.count.mockImplementation(async ({ where }: { where: { productId: { in: string[] } } }) => where.productId.in.length);
   funnelMocks.resolvePublishedFunnelCheckout.mockReset();
   liveInteractionMocks.resolveEligibleAutomationVoucherClaim.mockResolvedValue(null);
   liveInteractionMocks.resolveEligibleVoucherClaim.mockReset().mockResolvedValue(null);
@@ -221,6 +224,7 @@ beforeEach(() => {
     const transaction = await db.paymentTransaction.create({ data: transactionData });
     if (createCommerceOrder) {
       await createCommerceOrder({
+        salesProjectProduct: db.salesProjectProduct,
         liveInteractionResponse: { updateMany: liveInteractionMocks.consumeLive },
         automationVoucherGrant: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       }, transaction, [{ vendorId: "vendor-1", productId: "product-1", revision: 4, quantity: 1, inventoryAfter: 2 }]);
@@ -1317,10 +1321,59 @@ describe("checkout form submission attribution", () => {
     expect(commerceOrderMocks.createCommerceOrderForCheckout).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ projectId: "project-1" }));
   });
 
-  it("passes the verified live project to the domain product-scope guard for non-Funnel checkout", async () => {
+  it("books a non-Funnel order under the verified live project when the product is linked to it", async () => {
     db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: "project-1" } });
     const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`));
     expect(response.status).toBe(200);
+    expect(db.salesProjectProduct.count).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", projectId: "project-1", productId: { in: ["product-1"] } } });
+    expect(commerceOrderMocks.createCommerceOrderForCheckout).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ projectId: "project-1" }));
+    expect(db.paymentTransaction.create.mock.calls[0]?.[0]?.data.metadata).toMatchObject({ formSubmissionId: "submission-1", sourceLiveId: "live-1" });
+  });
+
+  it("checks out a product outside the verified live project without a project scope and keeps the registration attribution", async () => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: "project-1" } });
+    db.salesProjectProduct.count.mockResolvedValueOnce(0);
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`));
+    expect(response.status).toBe(200);
+    const orderInput = commerceOrderMocks.createCommerceOrderForCheckout.mock.calls[0]?.[1];
+    expect(orderInput).toMatchObject({ vendorId: "vendor-1", productId: "product-1" });
+    expect(orderInput?.projectId).toBeUndefined();
+    expect(db.paymentTransaction.create.mock.calls[0]?.[0]?.data.metadata).toMatchObject({ formSubmissionId: "submission-1", sourceLiveId: "live-1" });
+  });
+
+  it.each([[2, "project-1"], [1, undefined]])("requires the order bump to be in the verified live project too (%s linked)", async (linked, projectId) => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: "project-1" } });
+    const main = await db.product.findFirst();
+    db.product.findFirst.mockReset();
+    db.product.findFirst.mockResolvedValueOnce(main).mockResolvedValueOnce({ ...main, id: "bump-1", slug: "bump-1", priceCents: 300 });
+    db.salesProjectProduct.count.mockResolvedValueOnce(linked);
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`, {
+      orderBump: { productId: "bump-1" },
+    }));
+    expect(response.status).toBe(200);
+    expect(db.salesProjectProduct.count).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", projectId: "project-1", productId: { in: ["product-1", "bump-1"] } } });
+    expect(commerceOrderMocks.createCommerceOrderForCheckout.mock.calls[0]?.[1]).toMatchObject({ orderBumpProductId: "bump-1" });
+    expect(commerceOrderMocks.createCommerceOrderForCheckout.mock.calls[0]?.[1]?.projectId).toBe(projectId);
+  });
+
+  it("does not look up project links for a registration whose live has no project", async () => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: null } });
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`));
+    expect(response.status).toBe(200);
+    expect(db.salesProjectProduct.count).not.toHaveBeenCalled();
+    expect(commerceOrderMocks.createCommerceOrderForCheckout.mock.calls[0]?.[1]?.projectId).toBeUndefined();
+  });
+
+  it("keeps the Funnel project as the product-scope guard without a project link lookup", async () => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: "project-1" } });
+    funnelMocks.resolvePublishedFunnelCheckout.mockResolvedValueOnce(funnelResolution());
+    db.salesProjectProduct.count.mockResolvedValue(0);
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`, {
+      funnel: { slug: "offer", stepId: "order_form", expectedVersion: 2, expectedProductRevision: 4 },
+      agreementAccepted: true,
+    }));
+    expect(response.status).toBe(200);
+    expect(db.salesProjectProduct.count).not.toHaveBeenCalled();
     expect(commerceOrderMocks.createCommerceOrderForCheckout).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ projectId: "project-1" }));
   });
 

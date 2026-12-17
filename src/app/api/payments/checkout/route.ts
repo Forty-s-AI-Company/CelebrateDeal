@@ -40,6 +40,7 @@ import {
   type CommerceOrderPii,
 } from "@/lib/commerce-order-pii";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
+import { registrationProjectForCheckoutProducts } from "@/lib/checkout-registration-project";
 import { captureTrackingBrowserContext } from "@/lib/tracking-browser-context";
 import { freezeMerchantAffiliateCheckout, MerchantAffiliatePolicyConflict, MerchantAffiliatePolicyDenied } from "@/lib/merchant-affiliate-policy-service";
 import { assertPostPurchaseCreditReplay, consumePostPurchaseCredit, postPurchaseCreditQuoteHash, postPurchaseRequestCookies,
@@ -991,7 +992,11 @@ export async function POST(request: Request) {
   const registrationMatchesProject = !funnel || formSubmission?.live?.projectId === funnel.projectId;
   const attributedRegistration = registrationMatchesProject ? formSubmission : null;
   const formSubmissionId = attributedRegistration?.id;
-  const projectId = funnel?.projectId ?? attributedRegistration?.live?.projectId ?? undefined;
+  // Outside a Funnel the registration's project only books the order (F1): it
+  // applies when every product in the order is linked to it, and is resolved in
+  // the order transaction, never used as a product filter. The registration
+  // attribution above stays either way (a Live may sell products outside its project).
+  const registrationProjectId = funnel ? undefined : attributedRegistration?.live?.projectId ?? undefined;
   const saleBearer = flashSaleBearerFromRequest(request);
   const saleQuote = postPurchaseQuote ? null : await resolveFlashSaleQuote(db, saleBearer, parsed.data).then((quote) => {
     assertFlashSaleAdmission(admission.offerHash, quote);
@@ -1060,6 +1065,10 @@ export async function POST(request: Request) {
         metadata: transactionMetadata,
       },
       createCommerceOrder: async (tx, createdTransaction, reservedRevisions) => {
+        const projectId = funnel?.projectId ?? await registrationProjectForCheckoutProducts(tx, {
+          vendorId: parsed.data.vendorId, projectId: registrationProjectId,
+          productIds: orderBumpProduct ? [product.id, orderBumpProduct.id] : [product.id],
+        });
         const commerceOrder = await createCommerceOrderForCheckout(tx, {
           vendorId: parsed.data.vendorId,
           productId: product.id,
