@@ -4,6 +4,7 @@ const testRuntime = vi.hoisted(() => ({
   assertServerActionSecurity: vi.fn(),
   requireFinanceAdmin: vi.fn(),
   retryWebhookEvent: vi.fn(),
+  recoverExhaustedPaidWebhookEvent: vi.fn(),
   webhookEventFindUnique: vi.fn(),
   revalidatePath: vi.fn(),
   redirect: vi.fn((path: string): never => {
@@ -16,11 +17,12 @@ vi.mock("next/navigation", () => ({ redirect: testRuntime.redirect }));
 vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: testRuntime.assertServerActionSecurity }));
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: testRuntime.requireFinanceAdmin }));
 vi.mock("@/lib/webhook-retry", () => ({ retryWebhookEvent: testRuntime.retryWebhookEvent }));
+vi.mock("@/lib/payment-webhook-exhausted-recovery", () => ({ recoverExhaustedPaidWebhookEvent: testRuntime.recoverExhaustedPaidWebhookEvent }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({ webhookEvent: { findUnique: testRuntime.webhookEventFindUnique } }),
 }));
 
-import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
+import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 
 function formData(id = "webhook-1") {
   const value = new FormData();
@@ -105,5 +107,91 @@ describe("retryWebhookEventAction", () => {
     await expect(retryWebhookEventAction(formData())).rejects.toBe(failure);
 
     expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
+  });
+});
+
+describe("recoverExhaustedPaidWebhookAction (money audit F-5)", () => {
+  function recoverForm(id: string | null = "webhook-1", confirm: string | null = "yes") {
+    const value = new FormData();
+    if (id !== null) value.set("id", id);
+    if (confirm !== null) value.set("confirm", confirm);
+    return value;
+  }
+
+  beforeEach(() => {
+    testRuntime.recoverExhaustedPaidWebhookEvent.mockResolvedValue({ status: "recovered", paymentTransactionId: "transaction-1" });
+  });
+
+  it("stops at the CSRF check before authorizing or recovering anything", async () => {
+    const csrfError = new Error("csrf rejected");
+    testRuntime.assertServerActionSecurity.mockRejectedValue(csrfError);
+
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toBe(csrfError);
+
+    expect(testRuntime.requireFinanceAdmin).not.toHaveBeenCalled();
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).not.toHaveBeenCalled();
+  });
+
+  it("requires a platform finance administrator before anything is read", async () => {
+    const forbidden = new Error("forbidden");
+    testRuntime.requireFinanceAdmin.mockRejectedValue(forbidden);
+
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toBe(forbidden);
+
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).not.toHaveBeenCalled();
+    expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["verified 16 minutes ago", new Date(Date.now() - 16 * 60_000)],
+    ["never verified", null],
+  ])("sends a stale MFA step-up (%s) to /mfa/verify and back to this event, without recovering", async (_label, mfaVerifiedAt) => {
+    testRuntime.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { mfaVerifiedAt } });
+
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toThrow(
+      `redirect:/mfa/verify?reason=step_up&next=${encodeURIComponent("/admin/billing/webhooks/webhook-1")}`,
+    );
+
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).not.toHaveBeenCalled();
+  });
+
+  it("requires the confirmation checkbox and writes nothing without it", async () => {
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm("webhook-1", null))).rejects.toThrow(
+      "redirect:/admin/billing/webhooks/webhook-1?recoverError=confirm",
+    );
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).not.toHaveBeenCalled();
+  });
+
+  it("refuses an id of the wrong shape after the guard", async () => {
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm("../webhook"))).rejects.toThrow("redirect:/admin/billing/webhooks?error=webhook");
+    expect(testRuntime.requireFinanceAdmin).toHaveBeenCalledOnce();
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).not.toHaveBeenCalled();
+  });
+
+  it("recovers with the signed-in administrator as the audited actor and revalidates the billing pages", async () => {
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toThrow(
+      "redirect:/admin/billing/webhooks/webhook-1?recover=recovered",
+    );
+
+    expect(testRuntime.recoverExhaustedPaidWebhookEvent).toHaveBeenCalledExactlyOnceWith({ webhookEventId: "webhook-1", actorId: "finance-1" });
+    expect(testRuntime.revalidatePath.mock.calls.map(([path]) => path)).toEqual([
+      "/admin/billing/dashboard",
+      "/admin/billing/webhooks",
+      "/admin/billing/webhooks/webhook-1",
+    ]);
+  });
+
+  it.each([
+    [{ status: "already_processed" }, "redirect:/admin/billing/webhooks/webhook-1?recover=already_processed"],
+    [{ status: "not_found" }, "redirect:/admin/billing/webhooks?error=webhook"],
+    [{ status: "already_settled" }, "redirect:/admin/billing/webhooks/webhook-1?recoverError=already_settled"],
+    [{ status: "blocked", reason: "amount_mismatch" }, "redirect:/admin/billing/webhooks/webhook-1?recoverError=amount_mismatch"],
+    [{ status: "blocked", reason: "vendor_mismatch" }, "redirect:/admin/billing/webhooks/webhook-1?recoverError=vendor_mismatch"],
+    [{ status: "claimed_elsewhere" }, "redirect:/admin/billing/webhooks/webhook-1?recoverError=claimed_elsewhere"],
+    [{ status: "failed", errorCode: "unknown" }, "redirect:/admin/billing/webhooks/webhook-1?recoverError=failed"],
+  ])("maps %o to its result page", async (result, location) => {
+    testRuntime.recoverExhaustedPaidWebhookEvent.mockResolvedValue(result);
+
+    await expect(recoverExhaustedPaidWebhookAction(recoverForm())).rejects.toThrow(location);
   });
 });

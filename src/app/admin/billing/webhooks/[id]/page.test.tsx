@@ -25,7 +25,10 @@ vi.mock("@/lib/db", () => ({
 }));
 vi.mock("@/lib/reconciliation", () => ({ reconcileWebhookEvent: mocks.reconcileWebhookEvent }));
 vi.mock("@/lib/redaction", () => ({ redactSensitivePayload: mocks.redactSensitivePayload }));
-vi.mock("@/app/actions/admin-billing-actions", () => ({ retryWebhookEventAction: mocks.retryWebhookEventAction }));
+vi.mock("@/app/actions/admin-billing-actions", () => ({
+  retryWebhookEventAction: mocks.retryWebhookEventAction,
+  recoverExhaustedPaidWebhookAction: vi.fn(),
+}));
 vi.mock("@/app/actions/webhook-reconciliation-actions", () => ({ closeManualReconciliationAction: vi.fn() }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/app/actions", () => ({ refundPaymentTransactionAction: vi.fn() }));
@@ -101,6 +104,62 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain("ORDER-SYNTHETIC");
     expect(html).toContain("Reconciliation Checks");
     expect(html).toContain("refund_reconciliation");
+  });
+
+  it.each([
+    ["exhausted", 5],
+    ["failed", 5],
+  ])("offers the confirmed re-booking (not the plain retry) for a %s paid event at its retry limit (F-5)", async (status, retryCount) => {
+    mocks.findUnique.mockResolvedValue({ ...event, id: "webhook-paid", eventId: "TRADE-1:1", eventType: "paid", status, retryCount });
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: "webhook-paid" }) }));
+
+    expect(html).toContain("付款通知重試已用盡：確認付款後重新入帳");
+    expect(html).toContain("重新入帳");
+    expect(html).not.toContain("手動重送");
+    expect(html).toContain('name="id" value="webhook-paid"');
+    const confirm = html.match(/<input[^>]*name="confirm"[^>]*>/u)?.[0];
+    expect(confirm).toContain('type="checkbox"');
+    expect(confirm).toContain('value="yes"');
+    expect(confirm).toContain("required");
+  });
+
+  it.each([
+    ["a paid event with retries left", { eventType: "paid", status: "failed", retryCount: 2 }],
+    ["an exhausted refund event", { eventType: "refunded", status: "exhausted", retryCount: 5 }],
+    ["a processed paid event", { eventType: "paid", status: "processed", retryCount: 5 }],
+    ["a legacy PayUni paid event that cannot be re-proven", { eventType: "paid", status: "exhausted", retryCount: 5, eventId: "LEGACY-TRADE" }],
+  ])("does not offer re-booking for %s", async (_label, overrides) => {
+    mocks.findUnique.mockResolvedValue({ ...event, eventId: "TRADE-2:1", ...overrides });
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }));
+
+    expect(html).not.toContain("確認付款後重新入帳");
+  });
+
+  it("shows only known re-booking results and errors from the query string (F-5)", async () => {
+    mocks.findUnique.mockResolvedValue({ ...event, eventId: "TRADE-3:1", eventType: "paid", status: "exhausted", retryCount: 6 });
+    const failed = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ recoverError: "amount_mismatch" }),
+    }));
+    expect(failed).toContain("通知的金額或幣別和本系統的交易紀錄不一致");
+
+    const unknown = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ recoverError: "toString", recover: "constructor" }),
+    }));
+    expect(unknown).toContain("確認付款後重新入帳");
+    expect(unknown).not.toMatch(/<p role="alert"[^>]*>[^<]*(入帳|勾選)/u);
+    expect(unknown).not.toContain("data-testid=\"webhook-recover-result\"");
+
+    mocks.findUnique.mockResolvedValue({ ...event, eventId: "TRADE-3:1", eventType: "paid", status: "processed", retryCount: 6 });
+    const recovered = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ recover: "recovered" }),
+    }));
+    expect(recovered).toContain("已重新入帳");
+    expect(recovered).not.toContain("確認付款後重新入帳");
   });
 
   it("offers the close form only for an event awaiting manual reconciliation (A8-b)", async () => {
