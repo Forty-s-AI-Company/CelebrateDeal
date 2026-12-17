@@ -92,6 +92,20 @@ describe("course F/G allocation policy", () => {
     ]);
   });
 
+  it("gives G the whole payment at exactly 99.5% because half a cent rounds up", () => {
+    const plan = calculateCourseAllocationPlan({
+      grossAmountCents: 100,
+      policyVersion: 2,
+      contentOwnerMembershipId: "member-f",
+      promoterMembershipId: "member-g",
+      promoterShareBps: 9_950,
+    });
+
+    expect(plan.allocations).toEqual([
+      { recipientMembershipId: "member-g", recipientRole: "promoter", shareBps: 10_000, amountCents: 100 },
+    ]);
+  });
+
   it("keeps both rows at the smallest amounts that still give each side a cent", () => {
     const plan = calculateCourseAllocationPlan({
       grossAmountCents: 100,

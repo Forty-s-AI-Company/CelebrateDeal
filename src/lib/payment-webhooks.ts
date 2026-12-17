@@ -341,7 +341,7 @@ async function upsertAffiliateCommission(
   // and no ledger entry are written: an accrual must be positive, and throwing
   // here would roll back the whole paid callback (money taken, order pending).
   // A retry reads back the same null; a refund finds no commission to reverse.
-  if (calculatedCommissionCents === 0) return null;
+  if (calculatedCommissionCents <= 0) return null;
   const sourceType = "webhook";
   const deduplicationKey = buildCommissionDeduplicationKey({
     affiliateId: affiliate.id,
