@@ -1356,6 +1356,37 @@ describe("checkout form submission attribution", () => {
     expect(commerceOrderMocks.createCommerceOrderForCheckout.mock.calls[0]?.[1]?.projectId).toBe(projectId);
   });
 
+  it.each([
+    ["another F", { vendorId: "vendor-1", contentOwnerMembershipId: "membership-f1" }, false],
+    ["the same F", { vendorId: "vendor-1", contentOwnerMembershipId: "membership-f2" }, true],
+    ["another vendor's lead", { vendorId: "vendor-2", contentOwnerMembershipId: "membership-f1" }, true],
+    ["no team lead", null, true],
+  ])("carries a registration's team lead into a course checkout only when it names the course's F: %s", async (_label, teamAttribution, carried) => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: null }, teamAttribution });
+    db.product.findFirst.mockResolvedValueOnce({
+      ...(await db.product.findFirst()),
+      vendor: { id: "vendor-1", betaFeatureGrants: ["courses"] },
+      fulfillmentType: "course", commerceDomain: "course",
+      courseContentOwnerMembershipId: "membership-f2", coursePromoterShareBps: 2_500, coursePolicyVersion: 6,
+      deliveryConfig: { id: "delivery-config-1", status: "active", fulfillmentType: "course" },
+    });
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`, { shipping: null }));
+    expect(response.status).toBe(200);
+    const metadata = db.paymentTransaction.create.mock.calls[0]?.[0]?.data.metadata;
+    // The live keeps the sale either way; only the team lead is withheld.
+    expect(metadata).toMatchObject({ sourceLiveId: "live-1", coursePolicySnapshot: { contentOwnerMembershipId: "membership-f2" } });
+    if (carried) expect(metadata).toMatchObject({ formSubmissionId: "submission-1" });
+    else expect(metadata).not.toHaveProperty("formSubmissionId");
+  });
+
+  it("keeps a registration's team lead for a non-course product whatever F it names", async () => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: null },
+      teamAttribution: { vendorId: "vendor-1", contentOwnerMembershipId: "membership-f1" } });
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`));
+    expect(response.status).toBe(200);
+    expect(db.paymentTransaction.create.mock.calls[0]?.[0]?.data.metadata).toMatchObject({ formSubmissionId: "submission-1", sourceLiveId: "live-1" });
+  });
+
   it("does not look up project links for a registration whose live has no project", async () => {
     db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: null } });
     const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}`));
@@ -1396,7 +1427,8 @@ describe("checkout form submission attribution", () => {
         form: { vendorId: "vendor-1" },
         live: { is: { vendorId: "vendor-1" } },
       },
-      select: { id: true, liveId: true, live: { select: { projectId: true } } },
+      select: { id: true, liveId: true, live: { select: { projectId: true } },
+        teamAttribution: { select: { vendorId: true, contentOwnerMembershipId: true } } },
     });
     expect(db.paymentTransaction.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ metadata: expect.objectContaining({ formSubmissionId: "submission-1", sourceLiveId: "live-1" }) }),

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { registrationProjectForCheckoutProducts } from "./checkout-registration-project";
+import { registrationProjectForCheckoutProducts, registrationTeamLeadMatchesCourse } from "./checkout-registration-project";
 
 function database(linked: number) {
   const count = vi.fn(async () => linked);
@@ -30,5 +30,28 @@ describe("registrationProjectForCheckoutProducts", () => {
     const { db, count } = database(0);
     await expect(registrationProjectForCheckoutProducts(db, { vendorId: "vendor-1", projectId: "project-1", productIds: [] })).resolves.toBeUndefined();
     expect(count).not.toHaveBeenCalled();
+  });
+});
+
+describe("registrationTeamLeadMatchesCourse", () => {
+  const course = { vendorId: "vendor-1", coursePolicySnapshot: { contentOwnerMembershipId: "f2" } };
+
+  it("refuses a same-vendor team lead that names another content owner", () => {
+    expect(registrationTeamLeadMatchesCourse({ vendorId: "vendor-1", contentOwnerMembershipId: "f1" }, course)).toBe(false);
+  });
+
+  it("keeps a team lead that names the course's content owner", () => {
+    expect(registrationTeamLeadMatchesCourse({ vendorId: "vendor-1", contentOwnerMembershipId: "f2" }, course)).toBe(true);
+  });
+
+  it("keeps a registration without a team lead, or with another vendor's (the webhook cannot see it)", () => {
+    expect(registrationTeamLeadMatchesCourse(null, course)).toBe(true);
+    expect(registrationTeamLeadMatchesCourse(undefined, course)).toBe(true);
+    expect(registrationTeamLeadMatchesCourse({ vendorId: "vendor-2", contentOwnerMembershipId: "f1" }, course)).toBe(true);
+  });
+
+  it("keeps any team lead for a product without a course split", () => {
+    expect(registrationTeamLeadMatchesCourse({ vendorId: "vendor-1", contentOwnerMembershipId: "f1" },
+      { vendorId: "vendor-1", coursePolicySnapshot: null })).toBe(true);
   });
 });

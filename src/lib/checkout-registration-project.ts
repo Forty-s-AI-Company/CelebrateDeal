@@ -1,4 +1,31 @@
 import type { Prisma } from "@prisma/client";
+import type { CoursePolicySnapshot } from "@/lib/course-policy-snapshot";
+
+/**
+ * Whether a verified registration may be carried into a checkout as its team
+ * lead (`formSubmissionId` in the trusted checkout metadata).
+ *
+ * The paid webhook turns that registration's `TeamLeadAttribution` into the
+ * order's team conversion, and refuses to split a course whose content owner
+ * (F) differs from the attribution's F (`upsertCourseCommissionAllocations`).
+ * That refusal happens after the buyer was charged and rolls the whole paid
+ * event back, so the checkout must not hand the webhook that combination
+ * (money-fix F1 review M1). It mirrors the webhook exactly: only the main
+ * product's course policy snapshot is split (an order bump is not), and the
+ * lead is looked up with the checkout's vendor.
+ *
+ * `TeamLeadAttribution` is written once when the registration is created
+ * (`upsert` with an empty update) and never changed, so reading it with the
+ * registration before the order transaction is the same snapshot the webhook
+ * reads later.
+ */
+export function registrationTeamLeadMatchesCourse(
+  teamLead: { vendorId: string; contentOwnerMembershipId: string } | null | undefined,
+  input: { vendorId: string; coursePolicySnapshot: Pick<CoursePolicySnapshot, "contentOwnerMembershipId"> | null },
+) {
+  if (!teamLead || teamLead.vendorId !== input.vendorId || !input.coursePolicySnapshot) return true;
+  return teamLead.contentOwnerMembershipId === input.coursePolicySnapshot.contentOwnerMembershipId;
+}
 
 type RegistrationProjectDb = Pick<Prisma.TransactionClient, "salesProjectProduct">;
 
