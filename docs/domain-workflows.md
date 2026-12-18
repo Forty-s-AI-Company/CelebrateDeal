@@ -429,6 +429,17 @@
 
 未知訂單或未驗證 webhook 不可產生權威付款與佣金；client price／vendor／affiliate／rate 不可覆寫 server records。結算鎖定後只追加 adjustment，不改舊 ledger 掩蓋修正。Chargeback／拒付也須核對原交易、佣金與結算調整，不能未經 provider 證據就當成普通退款或重複扣除。回歸涵蓋重複、部分退款、亂序、重複／亂序拒付、過期連結、無效 affiliate、self-referral 政策、provider retry、併發與跨租戶；click-through 不能宣稱收入。
 
+### 平台推薦：自助推薦碼與自我推薦（2026-12-19，第一步）
+
+平台推薦是平台自己的聯盟行銷，和商家的推廣夥伴（`Affiliate`）分開：會使用平台的人都能當推薦人，負責支援自己推薦來的用戶，抽這些用戶的方案費用佣金，只有一層。目前佣金只記帳、不撥款（D-35，等會計師意見）。
+
+- **入口**：後台帳號選單與手機版「所有功能」的「推薦朋友」→ `/referrals`（任何後台角色，不限 owner，不需要功能模組）；沒有後台商家的登入者（只有夥伴身分，或沒有任何成員資格）用 `/affiliate-portal/referrals`，夥伴入口首頁有連結。兩頁內容相同；有後台商家的人開後者會被導回 `/referrals`。所屬商家被凍結時導到凍結頁；需要先設定 MFA 的成員經 `/referrals` 的後台守門導去設定。
+- **取得推薦碼**：按「取得我的推薦連結」（Server Action `claimPlatformReferralCodeAction`，只帶 CSRF token）。推薦碼屬於使用者，不屬於商家：一人一組，第一次建立，之後永遠拿同一組；同時兩個請求也只會有一組（DB 唯一索引 `PlatformReferralCode.selfServeOwnerUserId`）。代碼是 10 個隨機小寫英數字，不含姓名、Email。連結是 `/r/<code>`，點擊後 30 天內選方案會記錄推薦人。被停用的自助碼不能自己換新的，頁面顯示已停用。
+- **比例**：只來自 `src/lib/platform-referral-program.ts`（目前 20% = 2000 bps），建立時寫進推薦碼，選方案時再快照進歸因。使用者不能改，伺服器不接受前端送來的 owner、代碼或比例。之後的推薦人等級、新客折扣與續費佣金都改這個檔案，不在別處寫死比例。管理員建立的既有推薦碼（`selfServeOwnerUserId` 為 NULL）保持原本的代碼、比例與狀態。
+- **推薦成績**：所有查詢都以登入者的 userId 綁定（`loadPlatformReferralDashboard`），涵蓋這個人名下全部推薦碼（自助與管理員建立）。顯示：透過連結選方案的商家數、已付款的商家數（都以商家去重）、佣金累計（已記帳尚未撥款／撥款處理中／已撥款／已沖回）與最近 50 筆明細（月份、金額、狀態）。金額取佣金帳目（ledger）淨額；狀態依佣金 `void` 與該月份 `PlatformReferralPayout`（`batched` → 撥款處理中、`paid` → 已撥款，其餘為已記帳）。不顯示被推薦者的商家名稱、姓名、Email、電話（客戶清單是之後的步驟）。
+- **自我推薦不算**：選方案建立歸因時（`capturePlatformReferralAttribution`，買方 userId 與 vendorId 來自 session），推薦碼擁有者就是選方案的人，或是買方商家的 owner（任何成員狀態），就不建立 `PlatformReferralAttribution`，方案照常購買，付款後也不會產生平台推薦佣金。推薦人只是對方商家的其他角色（例如之後被加成 support 幫忙）照常歸因。方案頁看到自己的推薦連結時顯示「這是你自己的推薦連結…不會記錄推薦人」，不帶 click id 進結帳（只是顯示，伺服器仍會再判斷一次）。
+- **這一步沒做**：續費佣金、推薦人等級、推薦碼折扣、被推薦客戶清單、撥款。
+
 ### 折扣碼（A4-01，owner 2026-11-23）
 
 商家在 `/discount-codes`（owner／admin）建立買家結帳時輸入的碼；權威實作是 `src/lib/discount-codes.ts`，資料模型見 Prisma 不變量 `20261124100000_discount_codes`。

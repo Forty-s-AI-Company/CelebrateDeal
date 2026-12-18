@@ -306,7 +306,7 @@ describe("/billing/plans route", () => {
     mocks.platformReferralClickFindUnique.mockResolvedValue({
       id: "click-platform-1",
       expiresAt: new Date(Date.now() + 60_000),
-      referralCode: { code: "AFF-A001", isActive: true, owner: { name: "王小明" } },
+      referralCode: { code: "AFF-A001", isActive: true, ownerUserId: "user-referrer", owner: { name: "王小明", memberships: [] } },
     });
 
     const html = renderToStaticMarkup(await BillingPlansPage({
@@ -318,5 +318,38 @@ describe("/billing/plans route", () => {
     expect(html).toContain("王小明");
     expect(html).toContain("已記錄");
     expect(html).toContain('name="platformReferralClickId" value="click-platform-1"');
+    // The ownership lookup is bound to the current vendor only.
+    expect(mocks.platformReferralClickFindUnique).toHaveBeenCalledWith(expect.objectContaining({
+      select: expect.objectContaining({
+        referralCode: { select: expect.objectContaining({
+          owner: { select: expect.objectContaining({ memberships: { where: { vendorId: "vendor-current", role: "owner" }, select: { id: true }, take: 1 } }) },
+        }) },
+      }),
+    }));
+  });
+
+  it.each([
+    ["the signed-in user's own code", "user-owner", []],
+    ["a code owned by an owner of this vendor", "user-co-owner", [{ id: "member-co-owner" }]],
+  ])("does not carry %s into checkout", async (_label, ownerUserId, memberships) => {
+    mocks.requireVendorFinance.mockResolvedValue({
+      vendor: { betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"], id: "vendor-current" },
+      member: { role: "owner" },
+      user: { id: "user-owner" },
+    });
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-self-1" }) });
+    mocks.platformReferralClickFindUnique.mockResolvedValue({
+      id: "click-self-1",
+      expiresAt: new Date(Date.now() + 60_000),
+      referralCode: { code: "selfcode22", isActive: true, ownerUserId, owner: { name: "自己", memberships } },
+    });
+
+    const html = renderToStaticMarkup(await BillingPlansPage({
+      searchParams: Promise.resolve({ referral: "1" }),
+    }));
+
+    expect(html).toContain("這是你自己的推薦連結");
+    expect(html).not.toContain("selfcode22");
+    expect(html).not.toContain("click-self-1");
   });
 });

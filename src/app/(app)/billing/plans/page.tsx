@@ -9,7 +9,12 @@ import { requireVendorFinance } from "@/lib/auth";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
-import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
+import {
+  isSelfPlatformReferral,
+  PLATFORM_REFERRAL_COOKIE,
+  referralOwnerVendorOwnershipSelect,
+  type PlatformReferralBuyer,
+} from "@/lib/platform-referral";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { DirectEntryAttributionReset } from "@/components/direct-entry-attribution-reset";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
@@ -81,13 +86,17 @@ async function unresolvedStagingCheckoutCount(livePreview: boolean, owner: boole
 }
 
 type PlatformReferralPresentation = {
-  status: "recorded" | "expired" | "unrecorded";
+  status: "recorded" | "expired" | "unrecorded" | "self";
   clickId: string | null;
   code: string | null;
   ownerName: string | null;
 };
 
-async function loadPlatformReferralPresentation(referralContextRequested: boolean): Promise<PlatformReferralPresentation> {
+async function loadPlatformReferralPresentation(
+  referralContextRequested: boolean,
+  session: { userId: string | undefined; vendorId: string },
+): Promise<PlatformReferralPresentation> {
+  const buyer: PlatformReferralBuyer = { userId: session.userId ?? "", vendorId: session.vendorId };
   const referralClickId = referralContextRequested ? (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null : null;
   if (!referralClickId) return { status: "unrecorded", clickId: null, code: null, ownerName: null };
 
@@ -100,7 +109,8 @@ async function loadPlatformReferralPresentation(referralContextRequested: boolea
         select: {
           code: true,
           isActive: true,
-          owner: { select: { name: true } },
+          ownerUserId: true,
+          owner: { select: { name: true, ...referralOwnerVendorOwnershipSelect(buyer.vendorId) } },
         },
       },
     },
@@ -109,12 +119,44 @@ async function loadPlatformReferralPresentation(referralContextRequested: boolea
   if (!referralClick.referralCode.isActive || referralClick.expiresAt <= new Date()) {
     return { status: "expired", clickId: null, code: null, ownerName: null };
   }
+  // Display only: the checkout applies the same rule again on the server.
+  if (isSelfPlatformReferral({
+    ownerUserId: referralClick.referralCode.ownerUserId,
+    ownsBuyerVendor: referralClick.referralCode.owner.memberships.length > 0,
+  }, buyer)) {
+    return { status: "self", clickId: null, code: null, ownerName: null };
+  }
   return {
     status: "recorded",
     clickId: referralClick.id,
     code: referralClick.referralCode.code,
     ownerName: referralClick.referralCode.owner.name,
   };
+}
+
+function PlatformReferralAttributionCard({ presentation }: { presentation: PlatformReferralPresentation }) {
+  return (
+    <Card className="mb-4 border-violet-200 bg-violet-50/60">
+      <p className="text-sm font-semibold text-violet-950">平台推薦歸因</p>
+      {presentation.status === "recorded" ? (
+        <dl className="mt-2 grid gap-1 text-sm text-violet-900 sm:grid-cols-3">
+          <div><dt className="text-xs text-violet-700">推薦人 ID</dt><dd className="font-semibold">{presentation.code}</dd></div>
+          <div><dt className="text-xs text-violet-700">推薦人名稱</dt><dd className="font-semibold">{presentation.ownerName}</dd></div>
+          <div><dt className="text-xs text-violet-700">歸因狀態</dt><dd className="font-semibold">已記錄</dd></div>
+        </dl>
+      ) : presentation.status === "self" ? (
+        <p className="mt-1 text-sm text-violet-900">這是你自己的推薦連結。自己購買方案不算推薦，不會記錄推薦人，方案可以照常選購。</p>
+      ) : (
+        <>
+          <p className="mt-1 text-sm text-violet-900">{presentation.status === "expired" ? "推薦連結已過期，未記錄推薦人。" : "未記錄推薦人。"}</p>
+          <p className="mt-1 text-xs text-violet-800">若要歸給推薦人，請重新點擊推薦人提供的官方連結；也可以向推薦人索取推薦人 ID 或請他重新傳送連結。</p>
+        </>
+      )}
+      <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
+        推薦佣金規則：每個新訂閱只計首次成功付款；續費不重複計算，退款／拒付依帳目回沖。
+      </p>
+    </Card>
+  );
 }
 
 async function loadPendingPlanCheckout(vendorId: string, transactionId: string | undefined, canManageBilling: boolean) {
@@ -174,7 +216,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const query = await queryPromise;
   const transactionId = queryValue(query.transactionId);
   const referralContextRequested = queryValue(query.referral) === "1";
-  const referralPresentationPromise = loadPlatformReferralPresentation(referralContextRequested);
+  const referralPresentationPromise = loadPlatformReferralPresentation(referralContextRequested, { userId, vendorId: vendor.id });
   const livePreview = process.env.VERCEL_ENV === "preview" && process.env.PAYUNI_ENV === "production";
   const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount] = await Promise.all([
     getDb().billingPlan.findMany({
@@ -266,24 +308,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
             : "請先核對原付款結果；系統會保留紀錄，不會自動取消、重送或建立替代付款。"}
         </p>
       ) : null}
-      <Card className="mb-4 border-violet-200 bg-violet-50/60">
-        <p className="text-sm font-semibold text-violet-950">平台推薦歸因</p>
-        {referralPresentation.status === "recorded" ? (
-          <dl className="mt-2 grid gap-1 text-sm text-violet-900 sm:grid-cols-3">
-            <div><dt className="text-xs text-violet-700">推薦人 ID</dt><dd className="font-semibold">{referralPresentation.code}</dd></div>
-            <div><dt className="text-xs text-violet-700">推薦人名稱</dt><dd className="font-semibold">{referralPresentation.ownerName}</dd></div>
-            <div><dt className="text-xs text-violet-700">歸因狀態</dt><dd className="font-semibold">已記錄</dd></div>
-          </dl>
-        ) : (
-          <>
-            <p className="mt-1 text-sm text-violet-900">{referralPresentation.status === "expired" ? "推薦連結已過期，未記錄推薦人。" : "未記錄推薦人。"}</p>
-            <p className="mt-1 text-xs text-violet-800">若要歸給推薦人，請重新點擊推薦人提供的官方連結；也可以向推薦人索取推薦人 ID 或請他重新傳送連結。</p>
-          </>
-        )}
-        <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-          推薦佣金規則：每個新訂閱只計首次成功付款；續費不重複計算，退款／拒付依帳目回沖。
-        </p>
-      </Card>
+      <PlatformReferralAttributionCard presentation={referralPresentation} />
       <div className="grid gap-4 lg:grid-cols-3">
         {visible.plans.map((plan) => (
           <Card key={plan.id} className="grid gap-4 bg-gradient-to-br from-white to-slate-50">

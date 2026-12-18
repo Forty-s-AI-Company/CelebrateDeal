@@ -133,6 +133,10 @@
     "20261216100000_live_product_push": {
       "verdict": "compatible",
       "reason": "Adds five Live columns (nullable or NOT NULL with constant defaults) and two CHECKs on them only. Older code never reads or writes these columns; its Live inserts get the defaults, which satisfy both CHECKs. Rollback side effect: a stored push is not shown, and the purchase ticker shows again where the host switched it off, until newer code is redeployed."
+    },
+    "20261219100000_platform_referral_self_serve_code": {
+      "verdict": "compatible",
+      "reason": "Adds nullable PlatformReferralCode.selfServeOwnerUserId with a CHECK (NULL or equal to ownerUserId) and a unique index on it. Older code never reads or writes the column; its inserts leave it NULL, which passes the CHECK and never collides in the index. Rollback side effect: /referrals is gone and plan selection stops refusing self-referrals until newer code is redeployed; self-serve codes keep working as ordinary referral links."
     }
   }
 }

@@ -40,12 +40,46 @@ export async function recordPlatformReferralClick(
 }
 
 /**
+ * Who is buying the plan: the signed-in user who selects it and the vendor
+ * the subscription belongs to. Both come from the server session.
+ */
+export type PlatformReferralBuyer = { userId: string; vendorId: string };
+
+/**
+ * Self-referral rule (owner decision 2026-12): a referrer earns nothing from
+ * their own purchase. The referral does not count when the code's owner is
+ * the user selecting the plan, or an owner of the buying vendor (any
+ * membership status). Other roles in the buying vendor (for example a
+ * referrer added later as support staff) are not treated as self-referral.
+ */
+export function isSelfPlatformReferral(
+  referrer: { ownerUserId: string; ownsBuyerVendor: boolean },
+  buyer: PlatformReferralBuyer,
+) {
+  return referrer.ownerUserId === buyer.userId || referrer.ownsBuyerVendor;
+}
+
+/** Selects whether the code owner is an owner of `vendorId` without loading other members. */
+export function referralOwnerVendorOwnershipSelect(vendorId: string) {
+  return {
+    memberships: { where: { vendorId, role: "owner" }, select: { id: true }, take: 1 },
+  } satisfies Prisma.UserSelect;
+}
+
+/**
  * Captures only server-validated referral facts. This is attribution evidence,
  * not a commission accrual: a plan selection has no payment proof yet.
+ * A self-referral (see isSelfPlatformReferral) is not captured; the plan
+ * purchase itself continues unchanged.
  */
 export async function capturePlatformReferralAttribution(
   db: PlatformReferralDb,
-  input: { clickId: string | null | undefined; subscriptionId: string; capturedAt?: Date },
+  input: {
+    clickId: string | null | undefined;
+    subscriptionId: string;
+    buyer: PlatformReferralBuyer;
+    capturedAt?: Date;
+  },
 ) {
   if (!input.clickId) return null;
   const capturedAt = input.capturedAt ?? new Date();
@@ -53,7 +87,14 @@ export async function capturePlatformReferralAttribution(
     where: { id: input.clickId },
     include: {
       referralCode: {
-        select: { id: true, code: true, ownerUserId: true, commissionRateBps: true, isActive: true },
+        select: {
+          id: true,
+          code: true,
+          ownerUserId: true,
+          commissionRateBps: true,
+          isActive: true,
+          owner: { select: referralOwnerVendorOwnershipSelect(input.buyer.vendorId) },
+        },
       },
     },
   });
@@ -65,6 +106,10 @@ export async function capturePlatformReferralAttribution(
     || click.referralCode.commissionRateBps < 0
     || click.referralCode.commissionRateBps > 10_000
   ) return null;
+  if (isSelfPlatformReferral({
+    ownerUserId: click.referralCode.ownerUserId,
+    ownsBuyerVendor: click.referralCode.owner.memberships.length > 0,
+  }, input.buyer)) return null;
 
   return db.platformReferralAttribution.upsert({
     where: { subscriptionId: input.subscriptionId },

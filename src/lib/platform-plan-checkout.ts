@@ -380,6 +380,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           await capturePlatformReferralAttribution(tx, {
             clickId: referralClickId,
             subscriptionId: subscription.id,
+            buyer: { userId: finance.user.id, vendorId: vendor.id },
             capturedAt: selectedAt,
           });
         }

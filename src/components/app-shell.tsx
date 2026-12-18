@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Headphones, Lock, LogOut, ScrollText, Settings2, Shield, Tags } from "lucide-react";
+import { Gift, Headphones, Lock, LogOut, ScrollText, Settings2, Shield, Tags } from "lucide-react";
 import { PublicResourceLinks } from "@/components/public-policy";
 import { logoutAction } from "@/app/actions/auth-security-actions";
 import { AppShellMobileNav } from "@/components/app-shell-mobile-nav";
@@ -17,6 +17,7 @@ import { WorkspaceProjectSwitcher, type ProjectSwitcherItem } from "@/components
 import { SystemStatusIndicator } from "@/components/system-status-indicator";
 import { OnboardingTaskPanel, type SidebarOnboardingTask } from "@/components/onboarding-task-panel";
 import { isVendorPartnerRole, PARTNER_PORTAL_PATH } from "@/lib/vendor-roles";
+import { PLATFORM_REFERRAL_PATH } from "@/lib/platform-referral-paths";
 
 export { navigationForRole };
 
@@ -149,6 +150,11 @@ export function AppShell({
                 {securityHref ? <Link href={securityHref} className={menuLinkClass}><Shield className="size-4 text-slate-500" strokeWidth={1.8} aria-hidden="true" />安全性</Link> : null}
               </div>
             ) : null}
+            {isPlatformAdmin ? null : (
+              <div className="border-t border-slate-100 pt-2">
+                <Link href={PLATFORM_REFERRAL_PATH} className={menuLinkClass}><Gift className="size-4 text-slate-500" strokeWidth={1.8} aria-hidden="true" />推薦朋友</Link>
+              </div>
+            )}
             <div className="border-t border-slate-100 pt-2">
               <Link href="/support" className={menuLinkClass}><Headphones className="size-4 text-slate-500" strokeWidth={1.8} aria-hidden="true" />客服與付款協助</Link>
               <Link href="/policies" className={menuLinkClass}><ScrollText className="size-4 text-slate-500" strokeWidth={1.8} aria-hidden="true" />服務條款與政策</Link>
@@ -207,7 +213,11 @@ export function AppShell({
       </main>
       <AppShellMobileNav
         groups={visibleGroups.map((group) => ({ label: group.label, items: group.items.map((item) => ({ href: item.href, label: item.label, activePrefixes: item.activePrefixes })) }))}
-        supportLinks={[{ href: "/support", label: "客服與付款協助" }, { href: "/policies", label: "服務條款與政策" }]}
+        supportLinks={[
+          ...(isPlatformAdmin ? [] : [{ href: PLATFORM_REFERRAL_PATH, label: "推薦朋友" }]),
+          { href: "/support", label: "客服與付款協助" },
+          { href: "/policies", label: "服務條款與政策" },
+        ]}
       />
     </div>
   );
