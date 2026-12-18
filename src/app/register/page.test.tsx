@@ -172,7 +172,9 @@ describe("/register bot protection and verification notice", () => {
   });
 
   it("tells the merchant a verification email follows registration", async () => {
-    expect(await render({})).toContain("註冊後我們會寄一封驗證信到這個 Email");
+    const html = await render({});
+    expect(html).toContain("註冊後我們會寄一封驗證信到這個 Email");
+    expect(html).toContain("幾分鐘內沒收到，請查看垃圾郵件匣。");
   });
 
   it.each([

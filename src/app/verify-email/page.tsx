@@ -92,6 +92,7 @@ export default async function VerifyEmailPage({ searchParams }: { searchParams: 
         <div className="mt-4" data-email-verification="required">
           {status ? null : <h1 className="text-3xl font-bold text-slate-950">請先驗證 Email</h1>}
           <p className="mt-3 text-sm leading-6 text-slate-700">我們會把驗證信寄到 <strong className="break-all">{maskEmailRecipient(auth.user.email)}</strong>。完成驗證後，才能發布「不需發布專案就公開」的名單型網站；登入、後台與已公開的頁面都不受影響。</p>
+          <p className="mt-3 text-sm leading-6 text-slate-600">沒收到信？請先查看垃圾郵件匣；還是沒有的話，可以按下方按鈕重新寄送。</p>
           <form action={resendMerchantEmailVerificationAction} className="mt-5 grid gap-4">
             <CsrfField />
             {siteKey ? <TurnstileWidget siteKey={siteKey} action={TURNSTILE_ACTIONS.resendVerification} /> : null}
