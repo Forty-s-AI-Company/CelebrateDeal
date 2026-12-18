@@ -257,6 +257,14 @@ describe("course payment team attribution fallback (PostgreSQL)", () => {
       [t.instructorB.id, 80_000],
       [t.promoter.id, 20_000],
     ]);
+
+    // A later paid event still meets the mismatched lead first; the committed
+    // click conversion must be accepted, not rejected as an identity conflict.
+    await processPaymentWebhook(paidEvent(t.vendor.id, payment.orderNumber));
+    const replayed = await outcome(t.vendor.id, payment.transactionId);
+    expectPaidAndDelivered(replayed);
+    expect(replayed.conversions).toEqual(result.conversions);
+    expect(replayed.allocations).toEqual(result.allocations);
   });
 
   it("R2: a promoter who left the team before payment gets nothing and the instructor takes all", async () => {
@@ -271,6 +279,26 @@ describe("course payment team attribution fallback (PostgreSQL)", () => {
     const result = await outcome(t.vendor.id, payment.transactionId);
     expectPaidAndDelivered(result);
     expectWholeRevenueTo(result, t.instructorB.id);
+  });
+
+  it("R2: a promoter who rejoins after payment does not gain a conversion on a later paid event", async () => {
+    const t = await tenant("R2Rejoin");
+    const product = await deliverableProduct(t.vendor.id, { kind: "course", contentOwnerMembershipId: t.instructorB.id });
+    const affiliateClickId = await clickAttribution(t.vendor.id, people(t, t.instructorB.id));
+    const payment = await checkout(t.vendor.id, product, { affiliateClickId });
+    await db.teamMembership.update({ where: { id: t.promoter.id }, data: { status: "INACTIVE", leftAt: new Date() } });
+    await processPaymentWebhook(paidEvent(t.vendor.id, payment.orderNumber));
+    const first = await outcome(t.vendor.id, payment.transactionId);
+    expectWholeRevenueTo(first, t.instructorB.id);
+
+    // Rejoining reuses the same membership id (team-membership-actions).
+    await db.teamMembership.update({ where: { id: t.promoter.id }, data: { status: "ACTIVE", leftAt: null } });
+    await processPaymentWebhook(paidEvent(t.vendor.id, payment.orderNumber));
+
+    const replayed = await outcome(t.vendor.id, payment.transactionId);
+    expectPaidAndDelivered(replayed);
+    expectWholeRevenueTo(replayed, t.instructorB.id);
+    expect(replayed.allocations).toEqual(first.allocations);
   });
 
   it("R2: a deactivated promoter gets nothing and the instructor takes all", async () => {

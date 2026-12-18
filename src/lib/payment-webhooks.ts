@@ -109,7 +109,7 @@ function affiliateClickIdFromMetadata(metadata: unknown) {
 
 type TeamConversionAttributionDb = Pick<
   Prisma.TransactionClient,
-  "teamLeadAttribution" | "teamClickAttribution" | "teamConversionAttribution" | "teamMembership"
+  "teamLeadAttribution" | "teamClickAttribution" | "teamConversionAttribution" | "teamMembership" | "courseCommissionAllocation"
 >;
 
 /**
@@ -174,7 +174,10 @@ export async function reconcileTeamConversionAttribution(
     affiliateClickId: string | null;
     /**
      * Instructor F from the trusted checkout's course policy snapshot (never
-     * the product's current settings). Null or absent for non-course payments.
+     * the product's current settings). Null or absent whenever the transaction
+     * metadata has no valid course policy snapshot (non-course products, a
+     * course without an instructor, older transactions): the original
+     * behaviour applies and no course allocation is created either.
      */
     courseContentOwnerMembershipId?: string | null;
   },
@@ -197,19 +200,20 @@ export async function reconcileTeamConversionAttribution(
         select,
       })
     : null;
-  // Non-course payments read the click only when no lead exists (unchanged).
-  // A course payment also reads it behind a lead, as the lead may fail the
-  // course rule and the click is the next candidate in priority order.
+  // Without a valid course policy snapshot the click is read only when no
+  // lead exists (unchanged). With one it is also read behind a lead, as the
+  // lead may fail the course rule and the click is the next candidate.
   const clickAttribution = input.affiliateClickId && (!leadAttribution || courseContentOwnerMembershipId !== null)
     ? await db.teamClickAttribution.findFirst({
         where: { vendorId: input.vendorId, affiliateClickId: input.affiliateClickId },
         select,
       })
     : null;
-  const candidates: TeamConversionSnapshot[] = [
-    ...(leadAttribution ? [{ attribution: leadAttribution, leadAttributionId: leadAttribution.id }] : []),
-    ...(clickAttribution ? [{ attribution: clickAttribution, leadAttributionId: null }] : []),
-  ].map(({ attribution, leadAttributionId }) => ({
+  const sources = [
+    ...(leadAttribution ? [{ kind: "lead", attribution: leadAttribution, leadAttributionId: leadAttribution.id }] : []),
+    ...(clickAttribution ? [{ kind: "click", attribution: clickAttribution, leadAttributionId: null }] : []),
+  ];
+  const candidates: TeamConversionSnapshot[] = sources.map(({ attribution, leadAttributionId }) => ({
     teamId: attribution.teamId,
     leadAttributionId,
     pageId: attribution.pageId,
@@ -235,14 +239,25 @@ export async function reconcileTeamConversionAttribution(
     // A committed conversion is final. Its identity is checked against the
     // server-owned candidates themselves, not their current eligibility, so a
     // promoter who leaves after the payment cannot fail or rewrite a replay.
-    if (!candidates.some((candidate) => firstConversionIdentityMismatch(existingAttribution, candidate) === null)) {
-      throw new Error(`相同付款交易的 team conversion attribution 不可變身分不一致：${firstConversionIdentityMismatch(existingAttribution, preferred)}`);
+    const mismatches = candidates.map((candidate) => firstConversionIdentityMismatch(existingAttribution, candidate));
+    if (!mismatches.includes(null)) {
+      const detail = mismatches.map((field, index) => `${sources[index]!.kind}=${field}`).join("、");
+      throw new Error(`相同付款交易的 team conversion attribution 不可變身分不一致（與所有候選都不符）：${detail}`);
     }
     return existingAttribution;
   }
 
   let selected: TeamConversionSnapshot | null = preferred;
   if (courseContentOwnerMembershipId !== null) {
+    // Course allocations committed by an earlier paid event without a
+    // conversion are the final split (e.g. the promoter had left). A later
+    // paid event, even after the promoter rejoins, must not add a conversion
+    // the instructor-only split does not reflect.
+    const committedAllocation = await db.courseCommissionAllocation.findFirst({
+      where: { vendorId: input.vendorId, paymentTransactionId: input.paymentTransactionId },
+      select: { id: true },
+    });
+    if (committedAllocation) return null;
     selected = null;
     for (const candidate of candidates) {
       if (await isEligibleCourseConversion(db, input.vendorId, courseContentOwnerMembershipId, candidate)) {
