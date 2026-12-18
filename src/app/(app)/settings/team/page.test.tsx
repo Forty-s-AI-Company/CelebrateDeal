@@ -100,7 +100,9 @@ describe("TeamSettingsPage", () => {
     expect(html).toContain("轉移成員");
     expect(html).toContain("南區夥伴");
     expect(html).toContain('name="_csrf" value="csrf-test-token"');
-    expect(html).toContain("推廣夥伴（團隊佣金受益人）");
+    expect(html).toContain("<th class=\"px-3 py-2 font-semibold\">推廣夥伴</th>");
+    // Team upline commission is disabled (D-35): the page never promises it.
+    for (const text of ["上線佣金", "團隊佣金", "多層佣金"]) expect(html).not.toContain(text);
     expect(html).toContain("（不綁定）");
     expect(mocks.affiliateFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", isActive: true } }));
     expect(mocks.teamMembershipFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-1", affiliateId: { not: null } } }));
@@ -142,7 +144,7 @@ describe("TeamSettingsPage", () => {
     expect(html).not.toContain("一鍵綁定");
     expect(html).toContain("目前綁定：");
     expect(html).toContain("Bob 舊碼");
-    expect(html).toContain("此推廣夥伴已停用，該層上線佣金不會發放。");
+    expect(html).toContain("此推廣夥伴已停用，不會收到新的佣金。");
     expect(html).toMatch(/<option value="affiliate-alice" disabled="">Alice 推廣（ALICE）・已綁定其他成員<\/option>/);
     expect(html).not.toContain("已停用成員紀錄上的綁定");
   });

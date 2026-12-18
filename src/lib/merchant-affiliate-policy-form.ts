@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { parseMerchantAffiliateTerms } from "./affiliate-tier-policy";
+import { MerchantAffiliateTermsValidationError, parseNewMerchantAffiliateTerms, UPLINE_COMMISSION_DISABLED_MESSAGE } from "./affiliate-tier-policy";
 
 function text(value: FormDataEntryValue | null) {
   return z.string().max(191).parse(value);
@@ -19,11 +19,14 @@ function percent(value: FormDataEntryValue | null) {
 /** Parse bounded parallel fields; never silently drop malformed or extra rows. */
 export function merchantAffiliatePolicyFromForm(form: FormData) {
   const starts = form.getAll("tierStart"), ends = form.getAll("tierEnd"), rates = form.getAll("tierRate");
-  const uplines = form.getAll("uplineRate"), products = form.getAll("overrideProduct"), overrides = form.getAll("overrideRate");
-  if (starts.length < 1 || starts.length > 32 || starts.length !== ends.length || starts.length !== rates.length || uplines.length > 8 || products.length > 200 || products.length !== overrides.length) throw new Error("佣金設定列數不一致或超出上限。");
-  const terms = parseMerchantAffiliateTerms({ schemaVersion: 1, currency: "TWD", maxTotalBps: percent(form.get("maxTotalPercent")),
+  const products = form.getAll("overrideProduct"), overrides = form.getAll("overrideRate");
+  // Team upline commission is disabled (D-35): any upline field, even a 0% one
+  // posted directly, rejects the whole submission instead of being ignored.
+  if (form.has("uplineRate")) throw new MerchantAffiliateTermsValidationError(UPLINE_COMMISSION_DISABLED_MESSAGE);
+  if (starts.length < 1 || starts.length > 32 || starts.length !== ends.length || starts.length !== rates.length || products.length > 200 || products.length !== overrides.length) throw new Error("佣金設定列數不一致或超出上限。");
+  const terms = parseNewMerchantAffiliateTerms({ schemaVersion: 1, currency: "TWD", maxTotalBps: percent(form.get("maxTotalPercent")),
     tiers: starts.map((start, index) => ({ minQuantity: integer(start), maxQuantity: ends[index] === "" ? null : integer(ends[index]!), rateBps: percent(rates[index]!) })),
-    uplines: uplines.map((rate, index) => ({ level: index + 1, rateBps: percent(rate) })),
+    uplines: [],
     productOverrides: products.map((product, index) => ({ productId: text(product), rateBps: percent(overrides[index]!) })) });
   return { terms, expectedRevision: integer(form.get("expectedRevision")) };
 }

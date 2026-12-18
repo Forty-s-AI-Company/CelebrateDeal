@@ -42,8 +42,8 @@ const updatedMessages: Record<string, string> = {
   relationship_saved: "上下線關係已更新，歷史關係已保留。",
   member_deactivated: "團隊成員已停用，相關 active 上下線關係已結束，並已一併解除推廣夥伴綁定。",
   member_transferred: "團隊成員已轉移，原團隊上下線關係已結束，推廣夥伴綁定已隨成員移到新團隊。",
-  affiliate_bound: "推廣夥伴已綁定，之後的新訂單會依此計算團隊上線佣金。",
-  affiliate_unbound: "已解除推廣夥伴綁定，之後的新訂單不再發放這位成員的團隊上線佣金。",
+  affiliate_bound: "推廣夥伴已綁定，這位成員推廣成交的佣金由他本人領取。",
+  affiliate_unbound: "已解除推廣夥伴綁定。",
   affiliate_unchanged: "推廣夥伴綁定沒有變更。",
 };
 
@@ -164,7 +164,7 @@ export default async function TeamSettingsPage({
                   <tr>
                     <th className="px-3 py-2 font-semibold">成員</th>
                     <th className="px-3 py-2 font-semibold">直接上線</th>
-                    <th className="px-3 py-2 font-semibold">推廣夥伴（團隊佣金受益人）</th>
+                    <th className="px-3 py-2 font-semibold">推廣夥伴</th>
                     <th className="px-3 py-2 font-semibold">狀態</th>
                     <th className="px-3 py-2 font-semibold">操作</th>
                   </tr>
@@ -202,9 +202,9 @@ export default async function TeamSettingsPage({
                                 <span className="ml-1 font-mono">（{boundAffiliate.code}）</span>
                                 {boundAffiliate.isActive ? null : <span className="ml-1 text-red-700">已停用</span>}
                               </p>
-                            ) : <p className="text-xs text-slate-500">尚未綁定，這位成員擔任上線時不會收到團隊佣金。</p>}
+                            ) : <p className="text-xs text-slate-500">尚未綁定推廣夥伴。</p>}
                             {boundAffiliate && !boundAffiliate.isActive ? (
-                              <p role="note" className="rounded-md bg-red-50 px-2 py-1 text-xs text-red-700">此推廣夥伴已停用，該層上線佣金不會發放。</p>
+                              <p role="note" className="rounded-md bg-red-50 px-2 py-1 text-xs text-red-700">此推廣夥伴已停用，不會收到新的佣金。</p>
                             ) : null}
                             <form action={setTeamMembershipAffiliateAction} className="flex gap-2">
                               <CsrfField />
@@ -278,7 +278,7 @@ export default async function TeamSettingsPage({
       {inactiveBindings.length > 0 ? (
         <Card className="mt-5">
           <h2 className="mb-1 text-lg font-semibold text-slate-950">已停用成員紀錄上的綁定</h2>
-          <p className="mb-4 text-sm text-slate-600">這些推廣夥伴綁定在已停用的成員紀錄上，不會發放團隊上線佣金，也無法改綁給其他成員。解除後即可重新綁定。</p>
+          <p className="mb-4 text-sm text-slate-600">這些推廣夥伴綁定在已停用的成員紀錄上，無法改綁給其他成員。解除後即可重新綁定。</p>
           <ul className="grid gap-2">
             {inactiveBindings.map((bound) => (
               <li key={bound.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
