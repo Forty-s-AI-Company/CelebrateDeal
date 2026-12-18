@@ -91,7 +91,7 @@ import {
   updatePayoutItemStatusAction,
   updateSettlementAdjustmentAction,
 } from "@/app/actions";
-import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
+import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import {
@@ -174,6 +174,11 @@ const ENTRIES: EntryCase[] = [
     name: "retryWebhookEventAction",
     nextPath: "/admin/billing/dashboard",
     invoke: () => retryWebhookEventAction(form({ id: "webhook-a" })),
+  },
+  {
+    name: "recoverExhaustedPaidWebhookAction",
+    nextPath: "/admin/billing/webhooks/webhook-a",
+    invoke: () => recoverExhaustedPaidWebhookAction(form({ id: "webhook-a", confirm: "yes" })),
   },
   {
     name: "voidAffiliateCommissionAction",

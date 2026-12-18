@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { CircleCheck, RotateCcw } from "lucide-react";
-import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
+import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
 import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
 import { CsrfField } from "@/components/csrf-field";
@@ -27,6 +27,7 @@ import type { PayUniRefundCompletionFailure } from "@/lib/payuni-refund-completi
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
 import { oversoldOrderReason } from "@/lib/oversold-payment-state";
 import { PAYUNI_REFUND_ERROR_MESSAGES } from "@/lib/payuni-refund-outcome";
+import { findExhaustedPaidRecoveryPaymentStatus, isRecoverableExhaustedPaidEvent } from "@/lib/payment-webhook-exhausted-recovery";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
 import { redactSensitivePayload } from "@/lib/redaction";
@@ -78,6 +79,37 @@ const REFUND_ERROR_MESSAGES = {
   refund_reconciliation_required: "付款服務結果尚未確認。系統已保留退款並停止重送，請使用該交易的退款終態對帳。",
   // A8-03: PayUni refund outcomes (payuni-refund-outcome.ts), incl. "refunded, not booked".
   ...PAYUNI_REFUND_ERROR_MESSAGES,
+} as const;
+
+/** F-5: outcomes of `recoverExhaustedPaidWebhookAction` (`?recover=` / `?recoverError=`). */
+const RECOVER_RESULT_MESSAGES = {
+  recovered: "已重新入帳：這筆付款通知已經走完一般入帳流程，交易轉為已付款，開通、收據、佣金與付款後自動化都照一般付款處理（只會發生一次）。",
+  already_processed: "這筆付款通知先前已經入帳（可能是補單排程或金流重送先完成），這次沒有再做任何變更。",
+  // F-5 review m-1: this administrator's booking committed; a step after it failed.
+  recovered_post_commit_failed: "這次已重新入帳，交易轉為已付款（只會發生一次）；但入帳之後的步驟（例如電子發票）發生錯誤，已記入稽核紀錄並通知工程。請不要再按重新入帳，請找工程確認後續步驟。",
+} as const;
+
+/** F-5 review n-3: payment states that already hold a booking, and how they read. */
+const BOOKED_PAYMENT_STATUS_LABELS: Record<string, string> = {
+  paid: "已付款",
+  partially_refunded: "部分退款",
+  refunded: "已退款",
+};
+
+const RECOVER_ERROR_MESSAGES = {
+  confirm: "請先勾選「已在 PayUni 後台確認這筆已付款且金額相符」再重新入帳。",
+  already_settled: "這筆交易已經是已付款（或已退款），系統沒有重新入帳，也沒有變更任何資料。",
+  claimed_elsewhere: "這筆付款通知正在被其他處理（補單排程或金流重送）使用，這次沒有變更。請稍後重新整理頁面確認狀態。",
+  failed: "重新入帳時又失敗了，交易沒有任何變更，這筆通知維持「重試已用盡」。請稍後再試；若一直失敗請找工程協助。",
+  amount_mismatch: "通知的金額或幣別和本系統的交易紀錄不一致，系統不會入帳。請到金流後台核對後找工程協助。",
+  vendor_mismatch: "這筆通知記錄的商家和交易的商家不一致，系統不會入帳。請找工程協助。",
+  transaction_mismatch: "這筆通知對不上本系統的交易（訂單編號或金流不同，或交易已不是待付款／逾期狀態），系統不會入帳。",
+  transaction_not_found: "找不到這筆通知對應的唯一一筆交易，系統不會入帳。",
+  invalid_payload: "這筆通知保存的內容無法重新驗證，系統不會入帳。請找工程協助。",
+  legacy_unprovable: "這是舊格式的付款通知，無法重新證明付款結果，系統不會自動入帳。請改用待人工對帳流程處理。",
+  not_paid_event: "只有「已付款」通知可以重新入帳。",
+  not_exhausted: "這筆通知目前不是「重試已用盡」，請改用一般的手動重送，或等系統自動重試。",
+  event_mismatch: "這筆通知的內容和通知紀錄不一致，系統不會入帳。請找工程協助。",
 } as const;
 
 function closeResultMessage(query: { close?: string; hold?: string } | undefined) {
@@ -370,6 +402,73 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
   );
 }
 
+/**
+ * F-5 (money audit 2026-12-16): a verified paid callback whose automatic
+ * retries ran out. Platform finance confirms the payment at PayUni and
+ * re-books it through the normal payment pipeline (the action re-checks the
+ * event, the payment, its vendor and the amount from server records).
+ */
+function ExhaustedPaidRecoveryCard({ eventId, errorMessage }: { eventId: string; errorMessage: string | null }) {
+  return (
+    <Card className="mb-6 border-orange-200 bg-orange-50">
+      <h2 className="font-semibold text-orange-950">付款通知重試已用盡：確認付款後重新入帳</h2>
+      <p className="mt-1 text-sm leading-6 text-orange-900">
+        這筆「已付款」通知在系統暫時故障時用完了自動重試次數，金流再送來也不會處理，所以交易可能還停在待付款或逾期。
+        請先到 PayUni 後台確認這筆交易<strong>已付款、金額與訂單金額相同</strong>，再按「重新入帳」。
+      </p>
+      <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-orange-900">
+        <li>系統會用這筆通知走一次一般的入帳流程，並重新檢查金額、商店代號、訂單編號與商家；任何一項不符都不會入帳。</li>
+        <li>商品若已售完或訂單已過期，會照一般「晚到付款」的規則處理（例如建立售完退款工作），不會直接開通。</li>
+        <li>同一筆付款只會入帳一次；補單排程或金流重送先完成時，這裡不會再做任何變更。操作會寫入稽核紀錄。</li>
+      </ul>
+      {errorMessage ? (
+        <p role="alert" className="mt-3 rounded-md border border-red-200 bg-white px-3 py-2 text-sm font-medium text-red-800">{errorMessage}</p>
+      ) : null}
+      <form action={recoverExhaustedPaidWebhookAction} className="mt-4 grid gap-3 md:max-w-xl">
+        <CsrfField />
+        <input type="hidden" name="id" value={eventId} />
+        <label className="flex items-start gap-2 text-sm text-slate-800">
+          <input type="checkbox" name="confirm" value="yes" required className="mt-1" />
+          我已在 PayUni 後台確認這筆已付款且金額相符。
+        </label>
+        <div>
+          <FormSubmitButton pendingChildren="入帳中…" pendingMessage="正在重新入帳這筆付款通知，請勿重複送出。" className="inline-flex min-h-11 items-center gap-2 rounded-md bg-orange-700 px-4 text-sm font-semibold text-white hover:bg-orange-800">
+            <RotateCcw size={16} />
+            重新入帳
+          </FormSubmitButton>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
+/**
+ * F-5: the re-booking result banner and, for an exhausted paid event, the
+ * re-booking card; once its payment is booked (n-3), one line saying so instead.
+ */
+function ExhaustedPaidRecoverySection({ eventId, exhaustedPaid, paymentStatus, query }: {
+  eventId: string;
+  exhaustedPaid: boolean;
+  paymentStatus: string | null;
+  query: { recover?: string; recoverError?: string } | undefined;
+}) {
+  const recoverResult = lookupMessage(RECOVER_RESULT_MESSAGES, query?.recover);
+  const bookedLabel = paymentStatus && Object.hasOwn(BOOKED_PAYMENT_STATUS_LABELS, paymentStatus) ? BOOKED_PAYMENT_STATUS_LABELS[paymentStatus] : null;
+  return (
+    <>
+      {recoverResult ? (
+        <p role="status" data-testid="webhook-recover-result" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{recoverResult}</p>
+      ) : null}
+      {exhaustedPaid && bookedLabel ? (
+        <p data-testid="webhook-recover-already-booked" className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+          這筆付款通知對應的交易已經入帳（目前狀態：{bookedLabel}），不需要重新入帳。
+        </p>
+      ) : null}
+      {exhaustedPaid && !bookedLabel ? <ExhaustedPaidRecoveryCard eventId={eventId} errorMessage={lookupMessage(RECOVER_ERROR_MESSAGES, query?.recoverError)} /> : null}
+    </>
+  );
+}
+
 /** A8-04: the oversold payment belongs to an order that was cancelled before it was paid. */
 function isCancelledOrderPayment(payment: { primaryCommerceOrder: { status: string } | null } | null) {
   return oversoldOrderReason(payment?.primaryCommerceOrder?.status ?? "") === "order_cancelled";
@@ -380,7 +479,7 @@ export default async function AdminBillingWebhookDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams?: Promise<{ close?: string; hold?: string; closeError?: string; result?: string; error?: string }>;
+  searchParams?: Promise<{ close?: string; hold?: string; closeError?: string; result?: string; error?: string; recover?: string; recoverError?: string }>;
 }) {
   await requireFinanceAdmin();
   const { id } = await params;
@@ -425,6 +524,8 @@ export default async function AdminBillingWebhookDetailPage({
     : undefined;
   const refundError = lookupMessage(REFUND_ERROR_MESSAGES, query?.error);
   const refundCompleted = query?.result === REFUND_RESULT_REFUNDED;
+  const exhaustedPaid = isRecoverableExhaustedPaidEvent(event);
+  const exhaustedPaidPaymentStatus = exhaustedPaid ? await findExhaustedPaidRecoveryPaymentStatus(getDb(), event) : null;
 
   return (
     <>
@@ -491,7 +592,9 @@ export default async function AdminBillingWebhookDetailPage({
 
       {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} /> : null}
 
-      {event.status === "failed" ? (
+      <ExhaustedPaidRecoverySection eventId={event.id} exhaustedPaid={exhaustedPaid} paymentStatus={exhaustedPaidPaymentStatus} query={query} />
+
+      {event.status === "failed" && !exhaustedPaid ? (
         <Card className="mb-6 border-orange-200 bg-orange-50">
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div>

@@ -37,6 +37,8 @@ const AFTER_SCHEDULING_IMPORTS: Record<string, string> = {
   processDueWebhookRetries: "retryWebhookEvent -> processPaymentWebhook",
   retryWebhookEvent: "processPaymentWebhook",
   retryWebhookEventAction: "Server Action -> retryWebhookEvent",
+  recoverExhaustedPaidWebhookEvent: "processPaymentWebhook (money audit F-5 re-booking)",
+  recoverExhaustedPaidWebhookAction: "Server Action -> recoverExhaustedPaidWebhookEvent",
   retryWp4HistoricalBuyerCallback: "retryWebhookEvent",
   retryQ1OriginalBuyerCallback: "retryWebhookEvent",
   retryQ1OriginalAfterSchemaRepair: "retryWebhookEvent",
