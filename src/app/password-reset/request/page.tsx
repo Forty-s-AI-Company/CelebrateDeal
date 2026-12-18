@@ -30,7 +30,7 @@ export default async function PasswordResetRequestPage({
           <h1 className="mt-2 text-2xl font-semibold text-slate-950">申請密碼重設</h1>
           <p className="mt-2 text-sm text-slate-500">輸入登入 Email，系統會寄出 30 分鐘有效的一次性重設連結。</p>
         </div>
-        {params.updated ? <p role="status" aria-live="polite" className="mb-4 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-700">如果這個 Email 存在，系統已寄出密碼重設信。</p> : null}
+        {params.updated ? <p role="status" aria-live="polite" className="mb-4 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-700">如果這個 Email 存在，系統已寄出密碼重設信。幾分鐘內沒收到，請查看垃圾郵件匣。</p> : null}
         {params.error ? <p role="alert" className="mb-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{errorMessages[params.error] ?? "無法處理請求。"}</p> : null}
         <form action={requestPasswordResetAction} className="grid gap-4">
           <CsrfField />

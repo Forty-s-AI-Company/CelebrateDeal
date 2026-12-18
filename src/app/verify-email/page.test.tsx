@@ -50,6 +50,7 @@ describe("/verify-email", () => {
     expect(html).toContain("請先驗證 Email");
     expect(html).toContain("重新寄送驗證信");
     expect(html).toContain("o***@example.test");
+    expect(html).toContain("沒收到信？請先查看垃圾郵件匣；還是沒有的話，可以按下方按鈕重新寄送。");
     expect(html).toContain('name="_csrf"');
     expect(html).not.toContain("data-turnstile-widget");
   });
