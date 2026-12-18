@@ -431,6 +431,12 @@ async function upsertAffiliateCommission(
 
   const commissionRateBps = AffiliateCommissionRateBps.parse(affiliate.commissionRateBps);
   const calculatedCommissionCents = commissionAmountCents(grossAmountCents, commissionRateBps);
+  // C4-1: a 0% (track-only) promoter, or a rate that rounds to 0 on a small
+  // order, earns nothing. Like the merchant affiliate plan, no commission row
+  // and no ledger entry are written: an accrual must be positive, and throwing
+  // here would roll back the whole paid callback (money taken, order pending).
+  // A retry reads back the same null; a refund finds no commission to reverse.
+  if (calculatedCommissionCents <= 0) return null;
   const sourceType = "webhook";
   const deduplicationKey = buildCommissionDeduplicationKey({
     affiliateId: affiliate.id,

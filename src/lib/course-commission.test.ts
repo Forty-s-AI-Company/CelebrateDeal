@@ -43,7 +43,7 @@ describe("course F/G allocation policy", () => {
     expect(plan.allocations.map((allocation) => allocation.recipientMembershipId)).not.toContain("member-g2");
   });
 
-  it("rejects an invalid split and refuses zero-cent recipients", () => {
+  it("rejects an invalid split", () => {
     expect(() => calculateCourseAllocationPlan({
       grossAmountCents: 100,
       policyVersion: 1,
@@ -51,14 +51,82 @@ describe("course F/G allocation policy", () => {
       promoterMembershipId: "member-g",
       promoterShareBps: 10_001,
     })).toThrow();
-
     expect(() => calculateCourseAllocationPlan({
-      grossAmountCents: 1,
+      grossAmountCents: 100,
       policyVersion: 1,
       contentOwnerMembershipId: "member-f",
       promoterMembershipId: "member-g",
-      promoterShareBps: 1,
-    })).toThrow(/正整數/);
+      promoterShareBps: 0,
+    })).toThrow();
+  });
+
+  // C4-1: a zero-cent recipient used to throw, which rolled back the whole
+  // paid callback. The recipient who earns nothing now gets no row.
+  it("gives F the whole payment when G's share rounds to zero cents", () => {
+    const plan = calculateCourseAllocationPlan({
+      grossAmountCents: 100,
+      policyVersion: 2,
+      contentOwnerMembershipId: "member-f",
+      promoterMembershipId: "member-g",
+      promoterShareBps: 49,
+    });
+
+    expect(plan).toEqual({
+      grossAmountCents: 100,
+      policyVersion: 2,
+      allocations: [{ recipientMembershipId: "member-f", recipientRole: "content_owner", shareBps: 10_000, amountCents: 100 }],
+    });
+  });
+
+  it("gives G the whole payment when F's share rounds to zero cents", () => {
+    const plan = calculateCourseAllocationPlan({
+      grossAmountCents: 100,
+      policyVersion: 2,
+      contentOwnerMembershipId: "member-f",
+      promoterMembershipId: "member-g",
+      promoterShareBps: 9_951,
+    });
+
+    expect(plan.allocations).toEqual([
+      { recipientMembershipId: "member-g", recipientRole: "promoter", shareBps: 10_000, amountCents: 100 },
+    ]);
+  });
+
+  it("gives G the whole payment at exactly 99.5% because half a cent rounds up", () => {
+    const plan = calculateCourseAllocationPlan({
+      grossAmountCents: 100,
+      policyVersion: 2,
+      contentOwnerMembershipId: "member-f",
+      promoterMembershipId: "member-g",
+      promoterShareBps: 9_950,
+    });
+
+    expect(plan.allocations).toEqual([
+      { recipientMembershipId: "member-g", recipientRole: "promoter", shareBps: 10_000, amountCents: 100 },
+    ]);
+  });
+
+  it("keeps both rows at the smallest amounts that still give each side a cent", () => {
+    const plan = calculateCourseAllocationPlan({
+      grossAmountCents: 100,
+      policyVersion: 1,
+      contentOwnerMembershipId: "member-f",
+      promoterMembershipId: "member-g",
+      promoterShareBps: 50,
+    });
+
+    expect(plan.allocations).toEqual([
+      { recipientMembershipId: "member-f", recipientRole: "content_owner", shareBps: 9_950, amountCents: 99 },
+      { recipientMembershipId: "member-g", recipientRole: "promoter", shareBps: 50, amountCents: 1 },
+    ]);
+  });
+
+  it("refunds a sole-recipient allocation in full", () => {
+    expect(calculateCourseRefundDistribution(100, [
+      { recipientRole: "content_owner", shareBps: 10_000, currentBalanceCents: 100 },
+    ])).toEqual([
+      { recipientRole: "content_owner", shareBps: 10_000, currentBalanceCents: 100, amountCents: 100 },
+    ]);
   });
 
   it("refunds by the immutable share snapshot and keeps the event total exact", () => {

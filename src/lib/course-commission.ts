@@ -55,8 +55,16 @@ export function calculateCourseAllocationPlan(input: {
   const contentOwnerShareBps = COURSE_BPS_TOTAL - promoterShareBps;
   const promoterAmountCents = Math.round((grossAmountCents * promoterShareBps) / COURSE_BPS_TOTAL);
   const contentOwnerAmountCents = grossAmountCents - promoterAmountCents;
+  // C4-1: on a small payment one side of the split can round to 0 cents. A
+  // zero allocation cannot be accrued (the ledger requires a positive accrual)
+  // and throwing would roll back the whole paid callback, so the recipient who
+  // earns nothing gets no row and the other one receives the whole payment.
+  // The single row carries 10000 bps so refunds still split by a full share.
   if (promoterAmountCents <= 0 || contentOwnerAmountCents <= 0) {
-    throw new Error("課程 F/G 分潤比例在目前付款金額下無法產生正整數分配。 ");
+    const soleRecipient: CourseAllocationPlanItem = promoterAmountCents <= 0
+      ? { recipientMembershipId: contentOwnerMembershipId, recipientRole: "content_owner", shareBps: COURSE_BPS_TOTAL, amountCents: grossAmountCents }
+      : { recipientMembershipId: promoterMembershipId, recipientRole: "promoter", shareBps: COURSE_BPS_TOTAL, amountCents: grossAmountCents };
+    return { grossAmountCents, policyVersion, allocations: [soleRecipient] };
   }
 
   return {
