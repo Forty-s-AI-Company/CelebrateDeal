@@ -5,6 +5,7 @@ const db = {
   teamLeadAttribution: { findFirst: vi.fn() },
   teamClickAttribution: { findFirst: vi.fn() },
   teamConversionAttribution: { findUnique: vi.fn(), create: vi.fn() },
+  teamMembership: { findFirst: vi.fn() },
 };
 
 const snapshot = {
@@ -38,6 +39,7 @@ beforeEach(() => {
   db.teamClickAttribution.findFirst.mockResolvedValue(null);
   db.teamConversionAttribution.findUnique.mockResolvedValue(null);
   db.teamConversionAttribution.create.mockImplementation(async ({ data }) => ({ id: "conversion-1", ...data }));
+  db.teamMembership.findFirst.mockResolvedValue({ id: "member-b" });
 });
 
 describe("reconcileTeamConversionAttribution", () => {
@@ -101,9 +103,109 @@ describe("reconcileTeamConversionAttribution", () => {
     await expect(reconcile({ affiliateClickId: "click-1" })).rejects.toThrow("不可變身分不一致");
   });
 
+  it("never gates a non-course conversion on the promoter's membership", async () => {
+    db.teamLeadAttribution.findFirst.mockResolvedValue({ ...snapshot, id: "lead-1" });
+    db.teamMembership.findFirst.mockResolvedValue(null);
+
+    await reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: null });
+
+    expect(db.teamClickAttribution.findFirst).not.toHaveBeenCalled();
+    expect(db.teamMembership.findFirst).not.toHaveBeenCalled();
+    expect(db.teamConversionAttribution.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ leadAttributionId: "lead-1", promoterMembershipId: "member-b" }),
+    });
+  });
+
   it("does not create a conversion without a same-vendor server attribution snapshot", async () => {
     await expect(reconcile({ affiliateClickId: "unknown-click" })).resolves.toBeNull();
     expect(db.teamConversionAttribution.findUnique).not.toHaveBeenCalled();
     expect(db.teamConversionAttribution.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("reconcileTeamConversionAttribution for a course payment (owner rule 2026-12-19)", () => {
+  const instructorB = "member-f";
+  const lead = { ...snapshot, id: "lead-1", contentOwnerMembershipId: "member-a", referralCode: "LEAD" };
+  const click = { ...snapshot, id: "click-attribution-1", contentOwnerMembershipId: instructorB, promoterMembershipId: "member-g" };
+
+  it("falls back from a lead for another instructor to a matching click", async () => {
+    db.teamLeadAttribution.findFirst.mockResolvedValue(lead);
+    db.teamClickAttribution.findFirst.mockResolvedValue(click);
+
+    await expect(reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .resolves.toMatchObject({ leadAttributionId: null, contentOwnerMembershipId: instructorB, promoterMembershipId: "member-g" });
+    expect(db.teamClickAttribution.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-1", affiliateClickId: "click-1" },
+    }));
+    expect(db.teamMembership.findFirst).toHaveBeenCalledTimes(1);
+    expect(db.teamMembership.findFirst).toHaveBeenCalledWith({
+      where: { vendorId: "vendor-1", id: "member-g", teamId: "team-1", status: "ACTIVE", leftAt: null },
+      select: { id: true },
+    });
+  });
+
+  it("creates no conversion when no candidate teaches this course", async () => {
+    db.teamLeadAttribution.findFirst.mockResolvedValue(lead);
+    db.teamClickAttribution.findFirst.mockResolvedValue({ ...click, contentOwnerMembershipId: "member-a" });
+
+    await expect(reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .resolves.toBeNull();
+    expect(db.teamMembership.findFirst).not.toHaveBeenCalled();
+    expect(db.teamConversionAttribution.create).not.toHaveBeenCalled();
+  });
+
+  it("skips a candidate whose promoter left the team or was deactivated", async () => {
+    db.teamClickAttribution.findFirst.mockResolvedValue(click);
+    db.teamMembership.findFirst.mockResolvedValue(null);
+
+    await expect(reconcile({ affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB })).resolves.toBeNull();
+    expect(db.teamConversionAttribution.create).not.toHaveBeenCalled();
+  });
+
+  it("prefers an eligible lead over an eligible click", async () => {
+    db.teamLeadAttribution.findFirst.mockResolvedValue({ ...lead, contentOwnerMembershipId: instructorB });
+    db.teamClickAttribution.findFirst.mockResolvedValue(click);
+
+    await expect(reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .resolves.toMatchObject({ leadAttributionId: "lead-1", referralCode: "LEAD" });
+  });
+
+  it("accepts the instructor as their own promoter without a membership check", async () => {
+    db.teamClickAttribution.findFirst.mockResolvedValue({ ...click, promoterMembershipId: instructorB });
+    db.teamMembership.findFirst.mockResolvedValue(null);
+
+    await expect(reconcile({ affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .resolves.toMatchObject({ promoterMembershipId: instructorB, contentOwnerMembershipId: instructorB });
+    expect(db.teamMembership.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("returns a committed conversion on replay even when its promoter has since left", async () => {
+    const committedLead = { ...lead, contentOwnerMembershipId: instructorB };
+    db.teamLeadAttribution.findFirst.mockResolvedValue(committedLead);
+    db.teamClickAttribution.findFirst.mockResolvedValue(click);
+    db.teamMembership.findFirst.mockResolvedValue(null);
+    const existing = {
+      id: "conversion-1",
+      vendorId: "vendor-1",
+      paymentTransactionId: "payment-1",
+      teamId: committedLead.teamId,
+      leadAttributionId: committedLead.id,
+      pageId: committedLead.pageId,
+      leaderMembershipId: committedLead.leaderMembershipId,
+      promoterMembershipId: committedLead.promoterMembershipId,
+      contentOwnerMembershipId: committedLead.contentOwnerMembershipId,
+      seminarOwnerMembershipId: committedLead.seminarOwnerMembershipId,
+      source: committedLead.source,
+      referralCode: committedLead.referralCode,
+    };
+    db.teamConversionAttribution.findUnique.mockResolvedValue(existing);
+
+    await expect(reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .resolves.toBe(existing);
+    expect(db.teamConversionAttribution.create).not.toHaveBeenCalled();
+
+    db.teamConversionAttribution.findUnique.mockResolvedValue({ ...existing, leadAttributionId: null, teamId: "team-other" });
+    await expect(reconcile({ formSubmissionId: "submission-1", affiliateClickId: "click-1", courseContentOwnerMembershipId: instructorB }))
+      .rejects.toThrow("不可變身分不一致");
   });
 });

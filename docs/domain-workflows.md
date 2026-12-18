@@ -429,6 +429,18 @@
 
 未知訂單或未驗證 webhook 不可產生權威付款與佣金；client price／vendor／affiliate／rate 不可覆寫 server records。結算鎖定後只追加 adjustment，不改舊 ledger 掩蓋修正。Chargeback／拒付也須核對原交易、佣金與結算調整，不能未經 provider 證據就當成普通退款或重複扣除。回歸涵蓋重複、部分退款、亂序、重複／亂序拒付、過期連結、無效 affiliate、self-referral 政策、provider retry、併發與跨租戶；click-through 不能宣稱收入。
 
+### 課程付款的團隊歸因（審查 R1／R2，owner 2026-12-19）
+
+課程商品付款成功時，付款通知在同一個 Serializable 交易內先選團隊歸因（`reconcileTeamConversionAttribution`），再建課程分潤（`upsertCourseCommissionAllocations`）。
+
+- **怎麼選**：依現有優先順序（報名的 lead attribution → 點擊的 click attribution）逐一看候選，都以 `vendorId` 查詢。只採用同時符合兩點的第一個候選：講師（`contentOwnerMembershipId`）等於結帳時凍結在交易 metadata 的 `coursePolicySnapshot` 講師（不讀商品目前的設定）；推廣者就是講師本人，或仍是該團隊 `ACTIVE`、`leftAt` 為 null 的成員。
+- **都不符合**：不建團隊轉換（`TeamConversionAttribution`），課程收入全歸講師，付款、訂單與課程開通照常完成。以前這兩種情況會丟錯、整筆付款回滾，錢已收但交易停在待付款。
+- **代價**：買家點過講師 A 團隊的連結、之後買講師 B 的課，這筆不算任何推廣者的業績；推廣者在買家報名或點擊之後、付款之前離隊或被停用，就拿不到這筆分潤，也不會出現在團隊成效報表的轉換數。
+- **重送**：同一筆交易已有團隊轉換（先前已 commit）時，回傳原紀錄、不改寫，只核對它仍對得上 lead／click 原始紀錄（不看推廣者現在是否在隊），所以推廣者事後離隊不會讓重送失敗；對不上任何原始紀錄才視為資料錯誤丟錯。已建立的分潤 snapshot 也照舊直接回傳。
+- **仍會丟錯的資料錯誤**：snapshot 的講師不在同一商家、已存在的分潤 snapshot 付款或商品身分不符、已存在的團隊轉換講師與 snapshot 不符或推廣者不符資格卻還沒有分潤。正常流程不會走到這些情況。
+- **非課程商品**：維持原行為（有 lead 就用 lead，否則用 click，不檢查講師與推廣者是否在隊）。
+- 回歸測試：`src/lib/payment-webhooks.course-team-fallback.db.test.ts`、`src/lib/payment-webhook-team-conversion.test.ts`。
+
 ### 折扣碼（A4-01，owner 2026-11-23）
 
 商家在 `/discount-codes`（owner／admin）建立買家結帳時輸入的碼；權威實作是 `src/lib/discount-codes.ts`，資料模型見 Prisma 不變量 `20261124100000_discount_codes`。
