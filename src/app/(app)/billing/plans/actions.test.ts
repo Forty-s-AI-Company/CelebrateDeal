@@ -436,6 +436,8 @@ describe("selectBillingPlanAction", () => {
     expect(mocks.capturePlatformReferralAttribution).toHaveBeenCalledWith(expect.anything(), {
       clickId: "click-1",
       subscriptionId: "subscription-new",
+      // The buyer comes from the session, never from the form.
+      buyer: { userId: "user-owner", vendorId: "vendor-current" },
       capturedAt: expect.any(Date),
     });
   });

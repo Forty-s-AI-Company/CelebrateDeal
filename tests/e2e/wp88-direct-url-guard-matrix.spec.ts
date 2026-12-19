@@ -82,9 +82,9 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
 
   // These counts are intentionally exact. A new protected page must update
   // this matrix, so it cannot silently evade direct-URL review.
-  expect(sourceFiles).toHaveLength(107);
+  expect(sourceFiles).toHaveLength(108);
   expect(familyCounts).toEqual({
-    vendorContext: 8,
+    vendorContext: 9,
     vendorManagerMember: 3,
     vendorSupportMember: 2,
     vendorOwner: 2,
@@ -93,6 +93,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     authenticated: 1,
     platformFinance: 17,
   });
+  // 平台推薦「推薦朋友」：任何後台角色都能進（只看自己的推薦碼與成績），所以是 vendorContext。
+  const referralsPage = path.join(workspaceRoot, "src", "app", "(app)", "referrals", "page.tsx");
+  expect(sourceFiles).toContain(referralsPage);
+  expect(guardFor(readFileSync(referralsPage, "utf8"))).toBe("vendorContext");
   const courseCommunityPage=path.join(workspaceRoot,"src","app","(app)","products","[id]","community","page.tsx");
   expect(sourceFiles).toContain(courseCommunityPage);
   expect(guardFor(readFileSync(courseCommunityPage,"utf8"))).toBe("vendorManager");

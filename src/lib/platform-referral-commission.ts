@@ -202,6 +202,7 @@ export async function accruePlatformReferralCommission(
       codeSnapshot: true,
       commissionRateBpsSnapshot: true,
       subscription: { select: { vendorId: true } },
+      owner: { select: { status: true } },
     },
   });
   if (!attribution || attribution.subscription.vendorId !== input.vendorId) return null;
@@ -228,6 +229,12 @@ export async function accruePlatformReferralCommission(
     assertCommissionIdentity(existing, expected);
     return existing;
   }
+
+  // A referrer whose account was held or disabled earns no new commission
+  // (m-5); the payment itself is unaffected. A commission recorded before
+  // (returned above on a webhook replay) stays as it is and is reviewed
+  // before any payout.
+  if (attribution.owner.status !== "active") return null;
 
   // Product rule: one platform referral commission per new subscription. A
   // recurring payment on the same subscription is a renewal, not a second

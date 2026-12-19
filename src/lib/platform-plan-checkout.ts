@@ -236,6 +236,30 @@ function checkoutSessionMetadata(session: CheckoutSessionResult) {
   } as Prisma.InputJsonObject;
 }
 
+/**
+ * Only a paid plan can earn a referral commission, so only a paid plan
+ * captures the referral. A free plan does not use up the vendor's one
+ * referral (first purchase only, see src/lib/platform-referral.ts).
+ */
+async function capturePaidPlanReferral(
+  tx: Prisma.TransactionClient,
+  input: {
+    referralClickId: string | null;
+    requiresPayment: boolean;
+    subscriptionId: string;
+    buyer: { userId: string; vendorId: string };
+    capturedAt: Date;
+  },
+) {
+  if (!input.referralClickId || !input.requiresPayment) return null;
+  return capturePlatformReferralAttribution(tx, {
+    clickId: input.referralClickId,
+    subscriptionId: input.subscriptionId,
+    buyer: input.buyer,
+    capturedAt: input.capturedAt,
+  });
+}
+
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
   await getDb().$transaction(async (tx) => {
     await tx.paymentTransaction.updateMany({
@@ -280,9 +304,10 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
   const auditMeta = await requestAuditMeta();
   const referralCookieClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
   const requestedReferralClickId = formText(formData, "platformReferralClickId") || null;
-  // The form field is only a context clue. A direct visit must not inherit
-  // an old HttpOnly cookie, and a forged field must match the current cookie
-  // before the server validates the click against the database.
+  // The plan page renders the field only when it showed the buyer a recorded
+  // referral (from the HttpOnly cookie that /r/<code> set, within the click's
+  // 30 days). A forged field must match the current cookie before the server
+  // validates the click against the database again.
   const referralClickId = requestedReferralClickId && requestedReferralClickId === referralCookieClickId
     ? requestedReferralClickId
     : null;
@@ -376,13 +401,13 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           },
         });
 
-        if (referralClickId) {
-          await capturePlatformReferralAttribution(tx, {
-            clickId: referralClickId,
-            subscriptionId: subscription.id,
-            capturedAt: selectedAt,
-          });
-        }
+        await capturePaidPlanReferral(tx, {
+          referralClickId,
+          requiresPayment,
+          subscriptionId: subscription.id,
+          buyer: { userId: finance.user.id, vendorId: vendor.id },
+          capturedAt: selectedAt,
+        });
 
         if (!requiresPayment) {
           await tx.vendorSubscription.updateMany({

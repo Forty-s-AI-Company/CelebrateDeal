@@ -2015,13 +2015,18 @@ model VendorSubscription {
 /// Platform plan referral domain. This is intentionally separate from the
 /// vendor-scoped Affiliate / AffiliateCommission models used by merchants.
 model PlatformReferralCode {
-  id                String   @id @default(cuid())
-  ownerUserId       String
-  code              String   @unique
-  commissionRateBps Int      @default(0)
-  isActive          Boolean  @default(true)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  id                   String   @id @default(cuid())
+  ownerUserId          String
+  code                 String   @unique
+  commissionRateBps    Int      @default(0)
+  isActive             Boolean  @default(true)
+  // Set (equal to ownerUserId, CHECK in the migration) only on the one code a
+  // user creates for themselves on /referrals; NULL on codes an administrator
+  // created. The unique index allows one self-serve code per user, even under
+  // concurrent requests (src/lib/platform-referral-self-serve.ts).
+  selfServeOwnerUserId String?  @unique
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
   owner        User                          @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
   clicks       PlatformReferralClick[]

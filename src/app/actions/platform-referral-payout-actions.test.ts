@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   createPlatformReferralPayoutBatch: vi.fn(),
   transaction: vi.fn(),
   redirect: vi.fn(),
+  codeFindFirst: vi.fn(),
+  codeUpdateMany: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
@@ -29,7 +31,7 @@ vi.mock("@/lib/platform-referral-payout", async () => {
 });
 vi.mock("@/lib/db", () => ({ getDb: () => ({ $transaction: mocks.transaction }) }));
 
-import { recordPlatformReferralPayoutOutcomeAction } from "./platform-referral-payout-actions";
+import { recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction } from "./platform-referral-payout-actions";
 
 const payout = {
   id: "platform-payout-1",
@@ -74,7 +76,10 @@ beforeEach(() => {
       updateMany: mocks.payoutUpdateMany,
     },
     auditLog: { create: mocks.auditLogCreate },
+    platformReferralCode: { findFirst: mocks.codeFindFirst, updateMany: mocks.codeUpdateMany },
   }));
+  mocks.codeFindFirst.mockResolvedValue({ id: "code-1", code: "k7p3mx9qrt", ownerUserId: "user-referrer", isActive: true });
+  mocks.codeUpdateMany.mockResolvedValue({ count: 1 });
   mocks.redirect.mockImplementation((path: string) => { throw new Error(`redirect:${path}`); });
 });
 
@@ -132,5 +137,66 @@ describe("recordPlatformReferralPayoutOutcomeAction", () => {
       "redirect:/admin/billing/platform-referral-payouts?error=invalid_batch",
     );
     expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
+function codeFormData(values: Record<string, string>) {
+  const data = new FormData();
+  for (const [key, value] of Object.entries(values)) data.set(key, value);
+  return data;
+}
+
+describe("setPlatformReferralCodeActiveAction", () => {
+  it("deactivates only a self-serve code and writes an audit record", async () => {
+    await expect(setPlatformReferralCodeActiveAction(codeFormData({ id: "code-1", active: "false", ownerUserId: "forged", commissionRateBps: "9999" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts");
+
+    expect(mocks.assertServerActionSecurity).toHaveBeenCalled();
+    expect(mocks.codeFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "code-1", selfServeOwnerUserId: { not: null } } }));
+    expect(mocks.codeUpdateMany).toHaveBeenCalledWith({
+      where: { id: "code-1", selfServeOwnerUserId: { not: null }, isActive: true },
+      data: { isActive: false },
+    });
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        vendorId: null,
+        actorId: "finance-1",
+        action: "deactivate_platform_referral_code",
+        targetType: "PlatformReferralCode",
+        targetId: "code-1",
+        after: expect.objectContaining({ isActive: false }),
+      }),
+    });
+  });
+
+  it("reactivates a deactivated code", async () => {
+    mocks.codeFindFirst.mockResolvedValueOnce({ id: "code-1", code: "k7p3mx9qrt", ownerUserId: "user-referrer", isActive: false });
+
+    await expect(setPlatformReferralCodeActiveAction(codeFormData({ id: "code-1", active: "true" }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts");
+
+    expect(mocks.codeUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { isActive: true } }));
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ action: "activate_platform_referral_code" }) });
+  });
+
+  it("refuses an administrator-created or unknown code without writing", async () => {
+    mocks.codeFindFirst.mockResolvedValueOnce(null);
+
+    await expect(setPlatformReferralCodeActiveAction(codeFormData({ id: "legacy-code", active: "false" }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=conflict");
+
+    expect(mocks.codeUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid state before opening a transaction", async () => {
+    await expect(setPlatformReferralCodeActiveAction(codeFormData({ id: "code-1", active: "yes" }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=invalid_code");
+
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("does nothing when the code is already in the requested state", async () => {
+    await expect(setPlatformReferralCodeActiveAction(codeFormData({ id: "code-1", active: "true" }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts");
+
+    expect(mocks.codeUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
   });
 });

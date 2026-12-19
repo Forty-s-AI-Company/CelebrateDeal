@@ -238,15 +238,29 @@ describe("billing plans source attribution", () => {
     }));
   });
 
-  it("treats a direct plan URL as a new attribution context even when an old cookie exists", async () => {
+  it("shows no referrer for a cookie whose click is unknown or expired, even on a direct plan URL", async () => {
+    // The plan page reads the cookie on every visit (M-1); only the server's
+    // click record decides, so a stale or expired cookie carries nothing.
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "stale-click" }) });
-    const html = renderToStaticMarkup(await BillingPlansPage({
+    const unknownHtml = renderToStaticMarkup(await BillingPlansPage({
       searchParams: Promise.resolve({}),
     }));
 
-    expect(mocks.platformReferralClickFindUnique).not.toHaveBeenCalled();
-    expect(html).toContain("未記錄推薦人");
-    expect(html).toContain("每個新訂閱只計首次成功付款");
-    expect(html).not.toContain("platformReferralClickId");
+    expect(mocks.platformReferralClickFindUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "stale-click" } }));
+    expect(unknownHtml).toContain("未記錄推薦人");
+    expect(unknownHtml).toContain("只計商家第一次購買付費方案的首次成功付款");
+    expect(unknownHtml).not.toContain("platformReferralClickId");
+
+    mocks.platformReferralClickFindUnique.mockResolvedValueOnce({
+      id: "stale-click",
+      expiresAt: new Date(Date.now() - 1_000),
+      referralCode: { id: "code-1", code: "OLD01", commissionRateBps: 2000, isActive: true, ownerUserId: "user-referrer", selfServeOwnerUserId: null, owner: { name: "舊推薦人", status: "active", memberships: [] } },
+      attribution: null,
+    });
+    const expiredHtml = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({}) }));
+
+    expect(expiredHtml).toContain("推薦連結已過期或已停用");
+    expect(expiredHtml).not.toContain("OLD01");
+    expect(expiredHtml).not.toContain("platformReferralClickId");
   });
 });

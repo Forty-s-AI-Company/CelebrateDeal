@@ -5,12 +5,17 @@ import {
   ATTRIBUTION_COOKIE,
   attributionCookieOptions,
 } from "@/lib/team-funnel-attribution";
-import { PLATFORM_REFERRAL_COOKIE, platformReferralCookieOptions } from "@/lib/platform-referral";
 
 /**
  * A direct public entry starts a new attribution context. Clearing only the
  * server-issued attribution cookie prevents an old referral from leaking into
  * a later checkout without touching the visitor identity used for analytics.
+ *
+ * The platform referral cookie (celebratedeal_platform_referral) is a
+ * separate program and is left alone: a merchant who clicked a friend's
+ * /r/<code> link must keep it while signing up, setting up the store and
+ * watching public pages before choosing a plan. Its 30-day window lives in
+ * the database click, and only another /r/<code> click replaces it (M-1).
  */
 export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
@@ -25,10 +30,6 @@ export async function POST(request: Request) {
   );
   response.cookies.set(ATTRIBUTION_COOKIE, "", {
     ...attributionCookieOptions(request),
-    maxAge: 0,
-  });
-  response.cookies.set(PLATFORM_REFERRAL_COOKIE, "", {
-    ...platformReferralCookieOptions(request),
     maxAge: 0,
   });
   return response;
