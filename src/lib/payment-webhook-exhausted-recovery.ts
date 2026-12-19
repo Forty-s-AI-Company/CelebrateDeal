@@ -64,6 +64,17 @@ export function isExhaustedPaymentWebhookEvent(event: Pick<WebhookEvent, "status
   return event.status === "exhausted" || (event.status === "failed" && event.retryCount >= event.maxRetries);
 }
 
+/**
+ * An event some caller has claimed and is processing right now. Every claim
+ * (callback, webhook-retry job, exhausted recovery) moves the event to
+ * `retrying`; the pipeline then finalizes it as `processed`, or the claimant
+ * hands it back as `failed`/`exhausted` (a stale lease is handed back by the
+ * webhook-retry job).
+ */
+export function isPaymentWebhookEventInProgress(event: Pick<WebhookEvent, "status">) {
+  return event.status === "retrying";
+}
+
 /** A paid event an administrator may reprocess once the payment is confirmed at the provider. */
 export function isRecoverableExhaustedPaidEvent(event: Pick<WebhookEvent, "provider" | "eventId" | "eventType" | "status" | "retryCount" | "maxRetries" | "payload">) {
   return event.eventType === "paid" && isExhaustedPaymentWebhookEvent(event) && !isUnprovableLegacyPayUniPaidEvent(event);
@@ -295,7 +306,13 @@ export async function recoverExhaustedPaidWebhookEvent(input: { webhookEventId: 
   if (!event) return { status: "not_found" };
   if (event.eventType !== "paid") return { status: "blocked", reason: "not_paid_event" };
   if (!isExhaustedPaymentWebhookEvent(event)) {
-    return event.status === "processed" ? { status: "already_processed" } : { status: "blocked", reason: "not_exhausted" };
+    if (event.status === "processed") return { status: "already_processed" };
+    // Another path holds the event's claim right now (the reconciler's recovery
+    // claim, the webhook-retry job, or a callback for an event with retries
+    // left): it is being processed, not refused. Reported like a lost claim
+    // race; nothing was written. Its result is visible once that run ends.
+    if (isPaymentWebhookEventInProgress(event)) return { status: "claimed_elsewhere" };
+    return { status: "blocked", reason: "not_exhausted" };
   }
   if (isUnprovableLegacyPayUniPaidEvent(event)) return { status: "blocked", reason: "legacy_unprovable" };
   const stored = event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)

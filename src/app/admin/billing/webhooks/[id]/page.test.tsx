@@ -154,6 +154,7 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(unknown).toContain("確認付款後重新入帳");
     expect(unknown).not.toMatch(/<p role="alert"[^>]*>[^<]*(入帳|勾選)/u);
     expect(unknown).not.toContain("data-testid=\"webhook-recover-result\"");
+    expect(unknown).not.toContain("data-testid=\"webhook-recover-error\"");
 
     mocks.findUnique.mockResolvedValue({ ...event, eventId: "TRADE-3:1", eventType: "paid", status: "processed", retryCount: 6 });
     const recovered = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
@@ -170,6 +171,30 @@ describe("/admin/billing/webhooks/[id] route", () => {
     }));
     expect(followUp).toContain("這次已重新入帳");
     expect(followUp).toContain("入帳之後的步驟");
+  });
+
+  // F-5 race review MINOR-1: the administrator lost the race to another
+  // recovery, so the event is `retrying` (or already `processed`) when the
+  // page reloads and the re-booking card is gone; the outcome must still show.
+  it.each([
+    ["retrying", 6],
+    ["processed", 6],
+    ["exhausted", 6],
+  ])("shows the claimed-elsewhere outcome outside the card for a %s event (F-5 race review)", async (status, retryCount) => {
+    mocks.findUnique.mockResolvedValue({ ...event, eventId: "TRADE-6:1", eventType: "paid", status, retryCount });
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+      params: Promise.resolve({ id: event.id }),
+      searchParams: Promise.resolve({ recoverError: "claimed_elsewhere" }),
+    }));
+
+    const banner = html.match(/<p role="alert" data-testid="webhook-recover-error"[^>]*>([^<]*)<\/p>/u)?.[1];
+    expect(banner).toContain("正在由補單排程，或另一位管理員的重新入帳處理中");
+    expect(banner).toContain("約 10～15 分鐘後");
+    expect(banner).toContain("超過 30 分鐘仍沒有變化");
+    expect(html.match(/data-testid="webhook-recover-error"/gu) ?? []).toHaveLength(1);
+    if (status === "exhausted") expect(html).toContain("確認付款後重新入帳");
+    else expect(html).not.toContain("確認付款後重新入帳");
   });
 
   it.each([
