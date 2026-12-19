@@ -60,6 +60,7 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 
 import { GET as referralEntry } from "@/app/r/[code]/route";
 import { getDb } from "@/lib/db";
+import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
 import { getOrCreateSelfServePlatformReferralCode } from "@/lib/platform-referral-self-serve";
 import { selectBillingPlanAction } from "./actions";
@@ -125,6 +126,8 @@ afterEach(async () => {
   const users = userIds.splice(0);
   const vendors = vendorIds.splice(0);
   const plans = planIds.splice(0);
+  await db.platformReferralCommission.deleteMany({ where: { vendorId: { in: vendors } } });
+  await db.webhookEvent.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.platformReferralAttribution.deleteMany({ where: { OR: [{ ownerUserId: { in: users } }, { subscription: { vendorId: { in: vendors } } }] } });
   await db.auditLog.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.paymentTransaction.deleteMany({ where: { vendorId: { in: vendors } } });
@@ -201,5 +204,133 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     const subscription = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
     expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
     expect(clickId).not.toBe(foreignClick.id);
+  });
+});
+
+/** The pending plan checkout the redirect points at. */
+function checkoutTransactionId(outcome: string) {
+  const id = /transactionId=([^&]+)/u.exec(outcome)?.[1];
+  if (!id) throw new Error(`no checkout in ${outcome}`);
+  return decodeURIComponent(id);
+}
+
+async function createPlan(label: string) {
+  const plan = await db.billingPlan.create({ data: { code: `flow-${label}-${randomUUID()}`, name: `Flow ${label}`, monthlyPriceCents: 99_000, includedStreamMinutes: 60 } });
+  planIds.push(plan.id);
+  return plan;
+}
+
+describe("platform referral is not lost between plan selections (PostgreSQL, review R-1)", () => {
+  it("(a) carries the referral to a plan chosen again on a device without the referral cookie, and the payment earns the referrer", async () => {
+    const referrer = await createUser("r1a-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const planA = await createPlan("a");
+    const planB = await createPlan("b");
+
+    const { value: clickId } = await clickReferralLink(code.code);
+    const { vendor } = await signUp("r1a-friend");
+    await choosePlan(planA.id, clickId!);
+    const firstSelection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: planA.id } });
+    expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: firstSelection.id } })).toMatchObject({ clickId });
+
+    // Another device: no referral cookie, no click id in the form.
+    runtime.cookies.clear();
+    const outcome = await choosePlan(planB.id, null);
+    expect(outcome).toMatch(/^redirect:\/billing\/plans\?status=checkout&transactionId=/u);
+
+    const secondSelection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: planB.id } });
+    expect(await db.vendorSubscription.findUniqueOrThrow({ where: { id: firstSelection.id } })).toMatchObject({ status: "payment_superseded" });
+    expect(await db.platformReferralAttribution.findMany({ where: { subscription: { vendorId: vendor.id } }, select: { subscriptionId: true, clickId: true, ownerUserId: true } }))
+      .toEqual([{ subscriptionId: secondSelection.id, clickId, ownerUserId: referrer.id }]);
+
+    // Paying the new selection earns the referrer the first-payment commission.
+    const transaction = await db.paymentTransaction.findUniqueOrThrow({ where: { id: checkoutTransactionId(outcome) } });
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "demo", eventId: `evt-r1a-${randomUUID()}`, eventType: "paid", vendorId: vendor.id,
+      orderNumber: transaction.orderNumber, grossAmountCents: planB.monthlyPriceCents, currency: "TWD",
+    }));
+    await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
+      .resolves.toMatchObject({ ownerUserId: referrer.id, subscriptionId: secondSelection.id, kind: "first_payment", commissionAmountCents: 19_800 });
+  });
+
+  it("(a) does not carry a referral whose click expired, or whose code was deactivated", async () => {
+    const referrer = await createUser("r1a-expired-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const planA = await createPlan("a");
+    const planB = await createPlan("b");
+    const planC = await createPlan("c");
+
+    const { value: clickId } = await clickReferralLink(code.code);
+    const { vendor } = await signUp("r1a-expired-friend");
+    await choosePlan(planA.id, clickId!);
+    runtime.cookies.clear();
+
+    await db.platformReferralClick.update({ where: { id: clickId! }, data: { expiresAt: new Date(Date.now() - 1_000) } });
+    await choosePlan(planB.id, null);
+    const planBSelection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: planB.id } });
+    expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: planBSelection.id } })).toBeNull();
+
+    await db.platformReferralClick.update({ where: { id: clickId! }, data: { expiresAt: new Date(Date.now() + 60_000) } });
+    await db.platformReferralCode.update({ where: { id: code.id }, data: { isActive: false } });
+    await choosePlan(planC.id, null);
+    const planCSelection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: planC.id } });
+    expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: planCSelection.id } })).toBeNull();
+  });
+
+  it("(a) the referral cookie wins over the carried referral: the last click counts", async () => {
+    const first = await createUser("r1a-first-referrer");
+    const second = await createUser("r1a-second-referrer");
+    const firstCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: first.id })).code;
+    const secondCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: second.id })).code;
+    const planA = await createPlan("a");
+    const planB = await createPlan("b");
+
+    const { value: firstClick } = await clickReferralLink(firstCode.code);
+    const { vendor } = await signUp("r1a-last-click-friend");
+    await choosePlan(planA.id, firstClick!);
+    const { value: secondClick } = await clickReferralLink(secondCode.code);
+    await choosePlan(planB.id, secondClick!);
+
+    expect(await db.platformReferralAttribution.findMany({ where: { subscription: { vendorId: vendor.id } }, select: { ownerUserId: true, clickId: true } }))
+      .toEqual([{ ownerUserId: second.id, clickId: secondClick }]);
+  });
+
+  it("(b) adds the referral to a reused checkout that was chosen before the friend clicked the link", async () => {
+    const referrer = await createUser("r1b-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const plan = await createPlan("p");
+
+    // The friend signed up and chose the plan on their own, without paying.
+    const { vendor } = await signUp("r1b-friend");
+    const firstOutcome = await choosePlan(plan.id, null);
+    const subscription = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
+    expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
+
+    // Then they click the link; the plan page says the referral is recorded.
+    const { value: clickId } = await clickReferralLink(code.code);
+    const page = renderToStaticMarkup(await BillingPlansPage({}));
+    expect(page).toContain("已記錄");
+    expect(renderedClickId(page)).toBe(clickId);
+
+    // Choosing the same plan reuses the pending checkout and now records the referral.
+    const secondOutcome = await choosePlan(plan.id, renderedClickId(page));
+    expect(checkoutTransactionId(secondOutcome)).toBe(checkoutTransactionId(firstOutcome));
+    expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(1);
+    await expect(db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } }))
+      .resolves.toMatchObject({ ownerUserId: referrer.id, clickId, codeSnapshot: code.code });
+
+    // Choosing it once more neither duplicates nor replaces the attribution.
+    await choosePlan(plan.id, renderedClickId(page));
+    expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: vendor.id } } })).toBe(1);
+  });
+
+  it("(b) still refuses a self-referral on a reused checkout", async () => {
+    const { user, vendor } = await signUp("r1b-self");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: user.id });
+    const plan = await createPlan("self");
+    await choosePlan(plan.id, null);
+    const { value: clickId } = await clickReferralLink(code.code);
+    await choosePlan(plan.id, clickId!);
+    expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: vendor.id } } })).toBe(0);
   });
 });

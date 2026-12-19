@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   attributionFindUnique: vi.fn(),
   commissionFindUnique: vi.fn(),
+  commissionFindFirst: vi.fn(),
   commissionCreate: vi.fn(),
   commissionUpdate: vi.fn(),
   ledgerFindUnique: vi.fn(),
@@ -15,6 +16,7 @@ const db = {
   platformReferralAttribution: { findUnique: mocks.attributionFindUnique },
   platformReferralCommission: {
     findUnique: mocks.commissionFindUnique,
+    findFirst: mocks.commissionFindFirst,
     create: mocks.commissionCreate,
     update: mocks.commissionUpdate,
   },
@@ -42,12 +44,16 @@ const commission = {
   vendorId: "vendor-1",
   subscriptionId: "subscription-1",
   paymentTransactionId: "transaction-1",
+  kind: "first_payment",
+  invoiceId: null,
   codeSnapshot: "EDEN10",
   commissionRateBpsSnapshot: 1000,
   grossAmountCents: 10_000,
+  paidAmountCents: 10_000,
   commissionAmountCents: 1_000,
   currency: "TWD",
   monthKey: "2026-07",
+  serviceMonthKey: "2026-07",
   status: "pending",
 };
 const typedDb = db as unknown as PlatformReferralCommissionDb;
@@ -62,6 +68,7 @@ beforeEach(() => {
     owner: { status: "active" },
   });
   mocks.commissionFindUnique.mockResolvedValue(null);
+  mocks.commissionFindFirst.mockResolvedValue(null);
   mocks.commissionCreate.mockResolvedValue(commission);
   mocks.commissionUpdate.mockResolvedValue({ ...commission, status: "pending" });
   mocks.ledgerFindUnique.mockResolvedValue(null);
@@ -93,15 +100,22 @@ describe("platform referral commission domain", () => {
         vendorId: "vendor-1",
         subscriptionId: "subscription-1",
         paymentTransactionId: "transaction-1",
+        kind: "first_payment",
+        invoiceId: null,
         codeSnapshot: "EDEN10",
         commissionRateBpsSnapshot: 1000,
         grossAmountCents: 10_000,
+        paidAmountCents: 10_000,
         commissionAmountCents: 1_000,
         currency: "TWD",
         monthKey: "2026-07",
+        serviceMonthKey: "2026-07",
         status: "pending",
       }),
     });
+    expect(mocks.commissionFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { kind: "first_payment", OR: [{ subscriptionId: "subscription-1" }, { vendorId: "vendor-1" }] },
+    }));
     expect(mocks.ledgerCreate).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
         platformReferralCommissionId: commission.id,
@@ -177,10 +191,8 @@ describe("platform referral commission domain", () => {
     expect(mocks.ledgerCreate).not.toHaveBeenCalled();
   });
 
-  it("does not accrue a second commission for a renewal on the same subscription", async () => {
-    mocks.commissionFindUnique
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: "initial-commission" });
+  it("does not accrue a second first-payment commission on the same subscription or vendor", async () => {
+    mocks.commissionFindFirst.mockResolvedValueOnce({ id: "initial-commission" });
 
     await expect(accruePlatformReferralCommission(typedDb, {
       vendorId: "vendor-1",
@@ -218,6 +230,34 @@ describe("platform referral commission domain", () => {
       where: { id: commission.id },
       data: { status: "pending" },
     });
+  });
+
+  it("reverses a renewal's partial refund in proportion to what the payment collected, not the monthly fee", async () => {
+    // Invoice total NT$1,500 (monthly fee NT$1,000 + other fees NT$500); commission 20% of the fee = NT$200.
+    mocks.commissionFindUnique.mockResolvedValue({
+      ...commission,
+      kind: "renewal",
+      invoiceId: "invoice-1",
+      commissionRateBpsSnapshot: 2000,
+      grossAmountCents: 100_000,
+      paidAmountCents: 150_000,
+      commissionAmountCents: 20_000,
+    });
+    mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 20_000 } });
+
+    await applyPlatformReferralRefund(typedDb, {
+      paymentTransactionId: "transaction-1",
+      providerName: "payuni",
+      eventIdentity: "provider-refund-renewal",
+      refundAmountCents: 75_000,
+      isFullRefund: false,
+      occurredAt,
+    });
+
+    // Half the invoice was refunded: half the commission (NT$100), not 75% (75,000 / 100,000).
+    expect(mocks.ledgerCreate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ entryType: "refund", amountCents: -10_000 }),
+    }));
   });
 
   it("rejects a ledger write that would make the payable balance negative", async () => {

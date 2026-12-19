@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
+import { referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
+import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 
 export type PlatformReferralCommissionEntryType =
   | "accrual"
@@ -10,23 +12,34 @@ export type PlatformReferralCommissionEntryType =
   | "dispute_released"
   | "dispute_lost";
 
+/** `first_payment`: the referred vendor's first plan payment; `renewal`: one paid monthly invoice. */
+export type PlatformReferralCommissionKind = "first_payment" | "renewal";
+
 export type PlatformReferralCommissionDb = Pick<
   Prisma.TransactionClient,
   "platformReferralAttribution" | "platformReferralCommission" | "platformReferralCommissionLedgerEntry"
 >;
+
+export type PlatformReferralRenewalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "invoice">;
 
 type CommissionIdentity = {
   ownerUserId: string;
   vendorId: string;
   subscriptionId: string;
   paymentTransactionId: string;
+  kind: PlatformReferralCommissionKind;
+  invoiceId: string | null;
   codeSnapshot: string;
   commissionRateBpsSnapshot: number;
   grossAmountCents: number;
+  paidAmountCents: number;
   commissionAmountCents: number;
   currency: string;
   monthKey: string;
+  serviceMonthKey: string;
 };
+
+const ACTIVE_USER_STATUS = "active";
 
 function requiredText(value: string, field: string) {
   const normalized = value.normalize("NFKC").trim();
@@ -171,7 +184,7 @@ export async function appendPlatformReferralDisputeLedgerEntry(
   });
 }
 
-function assertCommissionIdentity(existing: CommissionIdentity, expected: CommissionIdentity) {
+function assertCommissionIdentity(existing: { [Field in keyof CommissionIdentity]: unknown }, expected: CommissionIdentity) {
   for (const [field, value] of Object.entries(expected)) {
     if (existing[field as keyof CommissionIdentity] !== value) {
       throw new Error(`平台推薦佣金不可變 identity 不一致：${field}`);
@@ -207,18 +220,28 @@ export async function accruePlatformReferralCommission(
   });
   if (!attribution || attribution.subscription.vendorId !== input.vendorId) return null;
 
-  const commissionRateBpsSnapshot = AffiliateCommissionRateBps.parse(attribution.commissionRateBpsSnapshot);
+  const commissionRateBpsSnapshot = AffiliateCommissionRateBps.parse(resolvePlatformReferralRateBps({
+    kind: "first_payment",
+    attributionRateBpsSnapshot: attribution.commissionRateBpsSnapshot,
+  }));
+  const earnedMonthKey = monthKey(input.occurredAt);
   const expected: CommissionIdentity = {
     ownerUserId: attribution.ownerUserId,
     vendorId: input.vendorId,
     subscriptionId: input.subscriptionId,
     paymentTransactionId: input.paymentTransactionId,
+    kind: "first_payment",
+    invoiceId: null,
     codeSnapshot: requiredText(attribution.codeSnapshot, "codeSnapshot"),
     commissionRateBpsSnapshot,
     grossAmountCents: input.grossAmountCents,
+    // A first payment's whole amount is the commission base.
+    paidAmountCents: input.grossAmountCents,
     commissionAmountCents: commissionAmountCents(input.grossAmountCents, commissionRateBpsSnapshot),
     currency: requiredText(input.currency, "currency").toUpperCase(),
-    monthKey: monthKey(input.occurredAt),
+    monthKey: earnedMonthKey,
+    // The first payment pays for the month it was made in.
+    serviceMonthKey: earnedMonthKey,
   };
   if (expected.commissionAmountCents === 0) return null;
 
@@ -234,28 +257,166 @@ export async function accruePlatformReferralCommission(
   // (m-5); the payment itself is unaffected. A commission recorded before
   // (returned above on a webhook replay) stays as it is and is reviewed
   // before any payout.
-  if (attribution.owner.status !== "active") return null;
+  if (attribution.owner.status !== ACTIVE_USER_STATUS) return null;
 
-  // Product rule: one platform referral commission per new subscription. A
-  // recurring payment on the same subscription is a renewal, not a second
-  // referral sale. The unique database constraint is the race-safe backstop;
-  // this read keeps the normal webhook path explicit and auditable.
-  const priorSubscriptionCommission = await db.platformReferralCommission.findUnique({
-    where: { subscriptionId: input.subscriptionId },
+  // Product rule: a vendor is referred once, on its first plan payment. A
+  // later payment on the same subscription, or another subscription of the
+  // same vendor, is never a second first payment; monthly fees earn renewal
+  // commissions instead (accruePlatformReferralRenewalCommission). The
+  // partial unique indexes on first payments (per subscription and per
+  // vendor) and the per-vendor-and-month unique index are the race-safe
+  // backstop; these reads keep the normal webhook path explicit.
+  const priorFirstPayment = await db.platformReferralCommission.findFirst({
+    where: { kind: "first_payment", OR: [{ subscriptionId: input.subscriptionId }, { vendorId: input.vendorId }] },
     select: { id: true },
   });
-  if (priorSubscriptionCommission) return null;
+  if (priorFirstPayment) return null;
+  if (await serviceMonthTaken(db, input.vendorId, expected.serviceMonthKey)) return null;
 
-  const commission = await db.platformReferralCommission.create({ data: { ...expected, status: "pending" } });
+  return createCommissionWithAccrual(db, expected, input);
+}
+
+async function serviceMonthTaken(db: PlatformReferralCommissionDb, vendorId: string, serviceMonthKey: string) {
+  const taken = await db.platformReferralCommission.findUnique({
+    where: { vendorId_serviceMonthKey: { vendorId, serviceMonthKey } },
+    select: { id: true },
+  });
+  return taken !== null;
+}
+
+async function createCommissionWithAccrual(
+  db: PlatformReferralCommissionDb,
+  data: CommissionIdentity,
+  event: { providerName: string; eventIdentity: string; occurredAt: Date },
+) {
+  const commission = await db.platformReferralCommission.create({ data: { ...data, status: "pending" } });
   await appendPlatformReferralCommissionLedgerEntry(db, {
     commissionId: commission.id,
     entryType: "accrual",
     amountCents: commission.commissionAmountCents,
-    providerName: input.providerName,
-    eventIdentity: `paid:${input.eventIdentity}`,
-    occurredAt: input.occurredAt,
+    providerName: event.providerName,
+    eventIdentity: `paid:${event.eventIdentity}`,
+    occurredAt: event.occurredAt,
   });
   return commission;
+}
+
+/** Invoice states that mean the invoice was paid and nothing was refunded yet. */
+const RENEWAL_INVOICE_STATUS = "paid";
+
+/**
+ * Renewal commission (owner decision 2026-12, step 2): every paid monthly
+ * invoice of a referred vendor earns its referrer the referral rate on the
+ * invoice's monthly fee, with no limit on the number of months. Called by the
+ * payment webhook in the same Serializable transaction (and the same
+ * idempotency rules) as the first-payment commission, after the invoice was
+ * marked paid. The invoice comes only from the server-created transaction
+ * (`billingPurpose = invoice_payment`) and is read here again bound to the
+ * transaction's vendor; nothing comes from the provider payload.
+ *
+ * Earns nothing (returns null, the payment is unaffected) when:
+ * - the vendor has no first-payment commission, or it is void (fully
+ *   refunded or chargeback lost): the vendor is no longer a referred vendor;
+ * - the invoice's monthly fee is 0, the invoice is not `paid`, or this
+ *   payment does not match the invoice total;
+ * - the invoice's month is not after the first payment's month (the first
+ *   payment already paid for its own month; review M-1 double charge), or the
+ *   vendor already has a commission for that month, or the invoice already
+ *   has one (another payment of the same invoice);
+ * - the referral code was deactivated (new renewals stop, earlier ones stay);
+ * - the referrer's account is not active (held, disabled or deleted);
+ * - the referrer holds a finance role (owner, admin, accountant) in the
+ *   vendor, in any membership status: the same self-referral rule as plan
+ *   selection (isSelfPlatformReferral).
+ * A replay of the same payment returns the commission it created.
+ */
+export async function accruePlatformReferralRenewalCommission(
+  db: PlatformReferralRenewalDb,
+  input: {
+    vendorId: string;
+    invoiceId: string;
+    paymentTransactionId: string;
+    providerName: string;
+    eventIdentity: string;
+    /** The payment transaction's gross amount: what this payment collected. */
+    paidAmountCents: number;
+    currency: string;
+    occurredAt: Date;
+    hasRefundedOrder: boolean;
+  },
+) {
+  if (input.hasRefundedOrder || input.paidAmountCents <= 0) return null;
+
+  const existing = await db.platformReferralCommission.findUnique({
+    where: { paymentTransactionId: input.paymentTransactionId },
+  });
+  if (existing) {
+    if (existing.vendorId !== input.vendorId || existing.kind !== "renewal" || existing.invoiceId !== input.invoiceId) {
+      throw new Error("平台推薦續費佣金不可變 identity 不一致。");
+    }
+    return existing;
+  }
+
+  const invoice = await db.invoice.findFirst({
+    where: { id: input.invoiceId, vendorId: input.vendorId },
+    select: { id: true, monthKey: true, monthlyFeeCents: true, totalCents: true, status: true },
+  });
+  if (!invoice || invoice.status !== RENEWAL_INVOICE_STATUS) return null;
+  if (invoice.totalCents !== input.paidAmountCents) return null;
+  // Only the monthly fee earns commission: never overage, service fees or tax.
+  const baseAmountCents = invoice.monthlyFeeCents;
+  if (!Number.isSafeInteger(baseAmountCents) || baseAmountCents <= 0 || baseAmountCents > input.paidAmountCents) return null;
+
+  const firstPayment = await db.platformReferralCommission.findFirst({
+    where: { vendorId: input.vendorId, kind: "first_payment" },
+  });
+  if (!firstPayment || firstPayment.status === "void") return null;
+  // YYYY-MM compares in calendar order.
+  if (invoice.monthKey <= firstPayment.serviceMonthKey) return null;
+
+  const attribution = await db.platformReferralAttribution.findUnique({
+    where: { subscriptionId: firstPayment.subscriptionId },
+    select: {
+      ownerUserId: true,
+      referralCode: { select: { isActive: true } },
+      owner: { select: referralOwnerBuyerVendorRoleSelect(input.vendorId) },
+    },
+  });
+  if (!attribution || attribution.ownerUserId !== firstPayment.ownerUserId) return null;
+  if (!attribution.referralCode.isActive) return null;
+  if (attribution.owner.status !== ACTIVE_USER_STATUS) return null;
+  if (attribution.owner.memberships.length > 0) return null;
+
+  const invoiceCommission = await db.platformReferralCommission.findUnique({
+    where: { invoiceId: invoice.id },
+    select: { id: true },
+  });
+  if (invoiceCommission) return null;
+  if (await serviceMonthTaken(db, input.vendorId, invoice.monthKey)) return null;
+
+  const commissionRateBpsSnapshot = AffiliateCommissionRateBps.parse(resolvePlatformReferralRateBps({
+    kind: "renewal",
+    firstPaymentRateBpsSnapshot: firstPayment.commissionRateBpsSnapshot,
+  }));
+  const data: CommissionIdentity = {
+    ownerUserId: firstPayment.ownerUserId,
+    vendorId: input.vendorId,
+    subscriptionId: firstPayment.subscriptionId,
+    paymentTransactionId: input.paymentTransactionId,
+    kind: "renewal",
+    invoiceId: invoice.id,
+    codeSnapshot: firstPayment.codeSnapshot,
+    commissionRateBpsSnapshot,
+    grossAmountCents: baseAmountCents,
+    paidAmountCents: input.paidAmountCents,
+    commissionAmountCents: commissionAmountCents(baseAmountCents, commissionRateBpsSnapshot),
+    currency: requiredText(input.currency, "currency").toUpperCase(),
+    monthKey: monthKey(input.occurredAt),
+    serviceMonthKey: invoice.monthKey,
+  };
+  if (data.commissionAmountCents === 0) return null;
+
+  return createCommissionWithAccrual(db, data, input);
 }
 
 export async function applyPlatformReferralRefund(
@@ -276,11 +437,16 @@ export async function applyPlatformReferralRefund(
   if (!commission) return null;
 
   const currentBalance = await ledgerBalance(db, commission.id);
+  // A partial refund reverses the commission in proportion to what the
+  // payment collected (`paidAmountCents`), not to the commission base: a
+  // renewal's base is only the invoice's monthly fee, while the refund comes
+  // out of the whole invoice total. Only this commission is touched; the
+  // vendor's other months and its first payment are not.
   const refundAmount = input.isFullRefund
     ? currentBalance
     : Math.min(
         currentBalance,
-        Math.round((commission.commissionAmountCents * input.refundAmountCents) / commission.grossAmountCents),
+        Math.round((commission.commissionAmountCents * input.refundAmountCents) / commission.paidAmountCents),
       );
   if (refundAmount > 0) {
     await appendPlatformReferralCommissionLedgerEntry(db, {

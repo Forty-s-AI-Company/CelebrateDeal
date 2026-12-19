@@ -148,7 +148,7 @@ function PlatformReferralAttributionCard({ presentation }: { presentation: Platf
         </>
       )}
       <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-        推薦佣金規則：只計商家第一次購買付費方案的首次成功付款；續費與之後換方案不計算，退款／拒付依帳目回沖。
+        推薦佣金規則：商家第一次購買付費方案並付款後開始計算，之後每月付月費也會計算；已付費過的商家換方案不算新的推薦，退款／拒付依帳目回沖。
       </p>
     </Card>
   );
