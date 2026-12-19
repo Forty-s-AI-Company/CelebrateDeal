@@ -99,7 +99,7 @@ const BOOKED_PAYMENT_STATUS_LABELS: Record<string, string> = {
 const RECOVER_ERROR_MESSAGES = {
   confirm: "請先勾選「已在 PayUni 後台確認這筆已付款且金額相符」再重新入帳。",
   already_settled: "這筆交易已經是已付款（或已退款），系統沒有重新入帳，也沒有變更任何資料。",
-  claimed_elsewhere: "這筆付款通知正在由系統的其他流程處理（補單排程、自動重試或金流重送），這次沒有入帳，也沒有變更任何資料。請稍後重新整理頁面確認結果；若之後仍顯示「重試已用盡」，再重新入帳一次。",
+  claimed_elsewhere: "這筆付款通知正在由補單排程，或另一位管理員的重新入帳處理中，這次沒有入帳，也沒有變更任何資料。通常幾分鐘內會完成，請稍後重新整理頁面確認結果。若處理中途中斷，約 10～15 分鐘後系統會把它退回「重試已用盡」並發出告警，屆時可以再重新入帳；超過 30 分鐘仍沒有變化，請找工程協助。",
   failed: "重新入帳時又失敗了，交易沒有任何變更，這筆通知維持「重試已用盡」。請稍後再試；若一直失敗請找工程協助。",
   amount_mismatch: "通知的金額或幣別和本系統的交易紀錄不一致，系統不會入帳。請到金流後台核對後找工程協助。",
   vendor_mismatch: "這筆通知記錄的商家和交易的商家不一致，系統不會入帳。請找工程協助。",
@@ -408,7 +408,7 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
  * re-books it through the normal payment pipeline (the action re-checks the
  * event, the payment, its vendor and the amount from server records).
  */
-function ExhaustedPaidRecoveryCard({ eventId, errorMessage }: { eventId: string; errorMessage: string | null }) {
+function ExhaustedPaidRecoveryCard({ eventId }: { eventId: string }) {
   return (
     <Card className="mb-6 border-orange-200 bg-orange-50">
       <h2 className="font-semibold text-orange-950">付款通知重試已用盡：確認付款後重新入帳</h2>
@@ -421,9 +421,6 @@ function ExhaustedPaidRecoveryCard({ eventId, errorMessage }: { eventId: string;
         <li>商品若已售完或訂單已過期，會照一般「晚到付款」的規則處理（例如建立售完退款工作），不會直接開通。</li>
         <li>同一筆付款只會入帳一次；補單排程或金流重送先完成時，這裡不會再做任何變更。操作會寫入稽核紀錄。</li>
       </ul>
-      {errorMessage ? (
-        <p role="alert" className="mt-3 rounded-md border border-red-200 bg-white px-3 py-2 text-sm font-medium text-red-800">{errorMessage}</p>
-      ) : null}
       <form action={recoverExhaustedPaidWebhookAction} className="mt-4 grid gap-3 md:max-w-xl">
         <CsrfField />
         <input type="hidden" name="id" value={eventId} />
@@ -443,8 +440,11 @@ function ExhaustedPaidRecoveryCard({ eventId, errorMessage }: { eventId: string;
 }
 
 /**
- * F-5: the re-booking result banner and, for an exhausted paid event, the
- * re-booking card; once its payment is booked (n-3), one line saying so instead.
+ * F-5: the re-booking result and error banners and, for an exhausted paid
+ * event, the re-booking card; once its payment is booked (n-3), one line
+ * saying so instead. Both banners show whenever the query names a known
+ * outcome, also once the event has moved on (`retrying` while another
+ * recovery holds it, `processed` once that one booked it), when the card is gone.
  */
 function ExhaustedPaidRecoverySection({ eventId, exhaustedPaid, paymentStatus, query }: {
   eventId: string;
@@ -453,18 +453,22 @@ function ExhaustedPaidRecoverySection({ eventId, exhaustedPaid, paymentStatus, q
   query: { recover?: string; recoverError?: string } | undefined;
 }) {
   const recoverResult = lookupMessage(RECOVER_RESULT_MESSAGES, query?.recover);
+  const recoverError = lookupMessage(RECOVER_ERROR_MESSAGES, query?.recoverError);
   const bookedLabel = paymentStatus && Object.hasOwn(BOOKED_PAYMENT_STATUS_LABELS, paymentStatus) ? BOOKED_PAYMENT_STATUS_LABELS[paymentStatus] : null;
   return (
     <>
       {recoverResult ? (
         <p role="status" data-testid="webhook-recover-result" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{recoverResult}</p>
       ) : null}
+      {recoverError ? (
+        <p role="alert" data-testid="webhook-recover-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800">{recoverError}</p>
+      ) : null}
       {exhaustedPaid && bookedLabel ? (
         <p data-testid="webhook-recover-already-booked" className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
           這筆付款通知對應的交易已經入帳（目前狀態：{bookedLabel}），不需要重新入帳。
         </p>
       ) : null}
-      {exhaustedPaid && !bookedLabel ? <ExhaustedPaidRecoveryCard eventId={eventId} errorMessage={lookupMessage(RECOVER_ERROR_MESSAGES, query?.recoverError)} /> : null}
+      {exhaustedPaid && !bookedLabel ? <ExhaustedPaidRecoveryCard eventId={eventId} /> : null}
     </>
   );
 }
