@@ -467,7 +467,7 @@
   - (b) 朋友在點連結**之前**已自己選過方案 P（沒付款），點連結後回方案頁看到「已記錄」，再選 P 走沿用既有結帳（`existingPlanCheckout` 的 reuse）：沿用的訂閱還沒有歸因時，用同一套規則補上（`captureReusedPlanReferral`）；已經有歸因就不改。自我推薦照樣擋下。
   - 回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`（「review R-1」區塊，含搬過去之後付款會產生第一次付款佣金）、`src/app/(app)/billing/plans/actions.test.ts`。
 - **已知限制（複查 R-3）**：30 天內「最後點的連結算」：朋友付款前點了另一位推薦人的連結，推薦就換人。推薦人之間的爭議以資料庫點擊紀錄為準，由平台人工處理。
-- **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，你每個月都會拿到一筆佣金」，佣金明細每筆標「第一次付款」或「每月月費」。正式撥款前要先上線推薦條款與同意紀錄。
+- **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，你每個月都會拿到一筆佣金」，佣金明細每筆標「第一次付款」或「這個月的月費」；續費那一列的月份是付的那個月的月費（`serviceMonthKey`，例如 1 月的月費 2 月才付，顯示 1 月），撥款狀態仍依入帳月份（`monthKey`）對應。正式撥款前要先上線推薦條款與同意紀錄。
 - **已知、接受的時間差（n-7）**：自我推薦在選方案（建立歸因）時判斷；第一次付款的佣金不再重判。如果選方案之後、第一次付款通知之前，推薦人才被加成買方商家的財務角色，第一次付款的佣金仍會成立；時間窗很短，由撥款前的人工核對處理。續費佣金每個月付款時都會重新判斷（見下一節）。
 - **平台管理員**：可以取得推薦碼（n-6，產品決定不擋）。
 - **這一步沒做**：推薦人等級、推薦碼折扣、被推薦客戶清單、撥款、推薦條款同意紀錄。
@@ -476,13 +476,14 @@
 
 owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家的**月費**；只有一層；**沒有月數上限**，被推薦商家持續付月費，推薦人就持續有佣金。和商家聯盟（`Affiliate`）是兩套東西，互不影響。實作：`accruePlatformReferralRenewalCommission`（`src/lib/platform-referral-commission.ts`），由付款通知呼叫。
 
-- **誰是「被推薦商家」**：該商家有一筆第一次付款的平台推薦佣金（`PlatformReferralCommission.kind = first_payment`），而且不是 `void`。第一次付款全額退款或拒付敗訴（變成 `void`）之後，這個商家就不再產生續費佣金；之前已產生的續費佣金不動。
+- **誰是「被推薦商家」**：該商家有一筆第一次付款的平台推薦佣金（`PlatformReferralCommission.kind = first_payment`），不是 `void`，而且帳目淨額大於 0。第一次付款全額退款或拒付敗訴（變成 `void`），或帳目淨額被沖到 0（多次部分退款加起來等於全額、但金流沒送全額退款事件；或管理員作廢了含這筆的撥款）之後，這個商家就不再產生續費佣金；之前已產生的續費佣金不動。
+  - 注意：作廢撥款（`voidPlatformReferralPayout`）是以「推薦人＋月份」為單位，會把那個推薦人那個月**所有**佣金沖到 0。如果那個月有好幾家商家的第一次付款，作廢撥款會讓這幾家之後都不再有續費佣金，不只可疑的那一家。作廢只含續費的月份則不影響之後的續費。目前沒有「只停掉某一家商家的推薦佣金」的管理員工具；正式撥款前要補（平台管理員 + MFA step-up + audit log，把那家的第一次付款設成 `void`）。在那之前，要只停一家，請不要用作廢撥款。
 - **什麼時候產生**：被推薦商家的每月帳單（`Invoice`）付款成功時。只認伺服器建立的帳單付款交易（metadata `billingPurpose = invoice_payment` 與 `invoiceId`，`startInvoicePaymentCheckout` 寫入），帳單以「交易的商家 + invoiceId」重新讀取；付款通知的內容不能指定帳單或商家。和第一次付款佣金在同一個 Serializable 付款交易、同一套冪等規則下建立（同一筆交易重送只回傳原本那筆）。
 - **怎麼算**：計算基礎只用該帳單的 `monthlyFeeCents`（不含超量費、服務費、交易手續費、推廣管理費、稅）；月費是 0 就不建。比例由 `resolvePlatformReferralRateBps`（`src/lib/platform-referral-program.ts`）決定，這一步回傳第一次付款佣金的 `commissionRateBpsSnapshot`（推薦碼之後改比例，已推薦的商家照原比例）；之後做推薦人等級只換這個函式。每筆佣金照樣存比例 snapshot。推薦人、推薦碼 snapshot 與 `subscriptionId` 沿用第一次付款那筆。
 - **欄位**：`kind`（`first_payment`／`renewal`）、`invoiceId`（只有續費有，CHECK 保證）、`grossAmountCents` = 計算基礎（續費是月費）、`paidAmountCents` = 這筆付款實收（續費是帳單總額）、`serviceMonthKey` = 這筆佣金付的是哪個月、`monthKey` = 佣金記帳的月份（付款通知的月份，撥款彙總用這個）。
 - **服務月份（`serviceMonthKey`）**：第一次付款佔用它付款的月份；續費用 `Invoice.monthKey`。`Invoice.monthKey` 是月結的**用量月份**：`generateSettlementForVendor(vendorId, monthKey)` 依那個月的用量與方案產生帳單，月費是那個月的方案價，到期日是下個月的帳單日（`invoiceDueAt`）。所以 12 月 10 日第一次付款（佔用 2026-12），2027-01 的帳單（2 月初付款）才是第一筆續費。
 - **不發續費佣金的情況**（都回傳 null，付款本身照常完成）：
-  - 商家沒有第一次付款佣金（從沒被推薦），或第一次付款那筆已 `void`。
+  - 商家沒有第一次付款佣金（從沒被推薦），或第一次付款那筆已 `void`，或它的帳目淨額 ≤ 0。
   - 帳單月費為 0、帳單不是 `paid`、或這筆付款金額和帳單總額不符。
   - 帳單月份不晚於第一次付款的月份：第一次付款已經付了自己那個月（擋 M-1：方案結帳和當月月結帳單各收一次月費時，不會發兩次佣金），推薦之前月份的帳單也不算。
   - 同一商家同一個服務月份已經有平台推薦佣金（例如同月有兩張帳單）。
@@ -491,9 +492,9 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 推薦人帳號不是 `active`（hold、停用、刪除）。
   - 推薦人目前在該商家擔任 owner／admin／accountant（`VENDOR_FINANCE_ROLES`，任何成員狀態）：和選方案時擋自我推薦是同一個判斷（`referralOwnerBuyerVendorRoleSelect`），每個月付款時重新判斷；support 等其他角色照常。
 - **資料庫最後防線**（migration `20261220100000_platform_referral_renewal_commission`）：`(vendorId, serviceMonthKey)` 唯一（同一商家同一月份最多一筆）、`invoiceId` 唯一（每張帳單最多一筆）、第一次付款每個訂閱與每個商家各最多一筆（`kind = first_payment` 的 partial unique index）。程式先查再建；同時到達的兩個付款通知由 Serializable 衝突或唯一索引擋下，付款通知既有的重試（P2034／P2002，最多 3 次）重跑後讀到已建立的那筆。
-- **退款與拒付**：沿用 `applyPlatformReferralRefund`／`applyPlatformReferralDispute`（以 `paymentTransactionId` 找佣金，所以只會動到那一個月）。部分退款沖回 = 佣金 ×（退款金額 ÷ `paidAmountCents`），以實收為分母，不用月費（例如帳單 NT$1,500 含月費 NT$1,000，退 NT$750 沖回一半佣金）；最多沖到帳目淨額為 0。全額退款或拒付敗訴只把那個月的續費佣金設成 `void`，第一次付款與其他月份不受影響，之後的月份照常產生。第一次付款的 `paidAmountCents` 等於計算基礎，算法和以前一樣。
-- **撥款彙總與推薦頁**：`PlatformReferralPayout` 照舊依「推薦人＋`monthKey`」加總 ledger，續費自然併入付款當月；`/referrals` 的「透過連結選方案的商家」「已付款的商家」都以不同商家計數，續費只會增加佣金筆數與金額，不會增加商家數。
-- **回歸測試**：`src/lib/platform-referral-renewal.db.test.ts`（兩個月各一筆、月費 0、M-1 與同月重複帳單、重送與同帳單兩筆付款、同時兩筆付款、部分退款比例、全額退款只作廢該月、拒付敗訴、第一次付款全額退款後停止、推薦碼停用、推薦人變成商家 owner／admin／accountant、推薦人帳號停用、跨租戶、沒被推薦的商家、DB 唯一限制、撥款彙總與推薦頁計數）、`src/lib/platform-referral-commission.test.ts`。
+- **退款與拒付**：沿用 `applyPlatformReferralRefund`／`applyPlatformReferralDispute`（以 `paymentTransactionId` 找佣金，所以只會動到那一個月）。部分退款沖回 = 佣金 ×（退款金額 ÷ `paidAmountCents`），以實收為分母，不用月費（例如帳單 NT$1,500 含月費 NT$1,000，退 NT$750 沖回一半佣金）；最多沖到帳目淨額為 0。全額退款或拒付敗訴只把那個月的續費佣金設成 `void`，第一次付款與其他月份不受影響，之後的月份照常產生。同一張帳單被付了兩次（例如商家開兩個分頁各付一次）時，續費佣金只掛在先處理完的那筆交易上；退重複付款時要退**沒有掛佣金的那筆交易**，否則該月佣金會被作廢，推薦人少一個月（可在 `PlatformReferralCommission.paymentTransactionId` 查是哪一筆）。第一次付款的 `paidAmountCents` 等於計算基礎，算法和以前一樣。
+- **撥款彙總與推薦頁**：`PlatformReferralPayout` 照舊依「推薦人＋`monthKey`」加總 ledger，續費自然併入付款當月；`/referrals` 的「透過連結選方案的商家」「已付款的商家」都以不同商家計數，續費只會增加佣金筆數與金額，不會增加商家數。每月都有續費之後，退款落在已 `batched`／`paid` 月份、讓那個月同步失敗的情況（上一節 n-3）會比以前常見；正式撥款前要先加上佣金與撥款的逐筆對應，退款沖回記在退款當月（審查 NIT-4）。
+- **回歸測試**：`src/lib/platform-referral-renewal.db.test.ts`（兩個月各一筆、月費 0、M-1 與同月重複帳單、重送與同帳單兩筆付款、同時兩筆付款、部分退款比例、全額退款只作廢該月、拒付敗訴、第一次付款全額退款後停止、第一次付款被多次部分退款退完或所在月份的撥款被作廢後停止、推薦碼停用、推薦人變成商家 owner／admin／accountant、推薦人帳號停用、跨租戶、沒被推薦的商家、DB 唯一限制、撥款彙總與推薦頁計數）、`src/lib/platform-referral-commission.test.ts`。
 
 ### 折扣碼（A4-01，owner 2026-11-23）
 

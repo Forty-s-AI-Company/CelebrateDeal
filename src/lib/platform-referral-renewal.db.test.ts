@@ -4,7 +4,7 @@ import { Prisma } from "@prisma/client";
 import { getDb } from "./db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "./payment-webhooks";
 import { accruePlatformReferralRenewalCommission } from "./platform-referral-commission";
-import { syncPlatformReferralPayoutsForMonth } from "./platform-referral-payout";
+import { syncPlatformReferralPayoutsForMonth, voidPlatformReferralPayout } from "./platform-referral-payout";
 import { getOrCreateSelfServePlatformReferralCode, loadPlatformReferralDashboard } from "./platform-referral-self-serve";
 
 // Platform referral step 2 (owner decision 2026-12): a referred vendor's paid
@@ -342,6 +342,45 @@ describe("platform referral renewal commission (PostgreSQL)", () => {
     expect((await renewals(vendor.id)).map((row) => [row.serviceMonthKey, row.status])).toEqual([["2027-01", "pending"]]);
   });
 
+  it("stops renewals once partial refunds of the first payment reverse its whole commission (review MINOR-2)", async () => {
+    const referrer = await createReferrer();
+    const { vendor, orderNumber, firstPayment } = await referredVendorWithFirstPayment(referrer, "2026-12-10T03:00:00.000Z");
+    const january = await issueInvoice(vendor.id, "2027-01", PLAN_PRICE_CENTS);
+    await payInvoice(vendor.id, january, "2027-02-05T03:00:00.000Z");
+
+    // Partial refunds of all but NT$0.01: the webhook refuses a partial refund that
+    // exhausts the payment, so no full-refund event arrives and the commission is
+    // not void, yet NT$80 + NT$120 (NT$119.998 rounded) reverse its whole NT$200.
+    await refund(vendor.id, orderNumber, 40_000, false);
+    await refund(vendor.id, orderNumber, 59_999, false);
+    const first = await db.platformReferralCommission.findUniqueOrThrow({ where: { id: firstPayment.id }, include: { ledgerEntries: true } });
+    expect(first.status).toBe("pending");
+    expect(balance(first.ledgerEntries)).toBe(0);
+
+    const february = await issueInvoice(vendor.id, "2027-02", PLAN_PRICE_CENTS);
+    await payInvoice(vendor.id, february, "2027-03-05T03:00:00.000Z");
+    expect((await renewals(vendor.id)).map((row) => [row.serviceMonthKey, row.status])).toEqual([["2027-01", "pending"]]);
+  });
+
+  it("stops renewals once the payout holding the first payment is voided, and only for vendors first paid in that month (review MINOR-2)", async () => {
+    const referrer = await createReferrer();
+    const voided = await referredVendorWithFirstPayment(referrer, "2026-12-10T03:00:00.000Z");
+    const laterMonth = await referredVendorWithFirstPayment(referrer, "2027-01-10T03:00:00.000Z");
+
+    // Voiding a payout reverses every commission of that referrer and month to 0, status unchanged.
+    const december = await syncedPayout("2026-12", referrer.user.id);
+    await voidPlatformReferralPayout(db, { payoutId: december.id, reason: "synthetic review", occurredAt: new Date("2027-01-20T03:00:00.000Z") });
+    const first = await db.platformReferralCommission.findUniqueOrThrow({ where: { id: voided.firstPayment.id }, include: { ledgerEntries: true } });
+    expect(first.status).toBe("pending");
+    expect(balance(first.ledgerEntries)).toBe(0);
+
+    for (const vendor of [voided.vendor, laterMonth.vendor]) {
+      await payInvoice(vendor.id, await issueInvoice(vendor.id, "2027-02", PLAN_PRICE_CENTS), "2027-03-05T03:00:00.000Z");
+    }
+    expect(await renewals(voided.vendor.id)).toEqual([]);
+    expect((await renewals(laterMonth.vendor.id)).map((row) => row.serviceMonthKey)).toEqual(["2027-02"]);
+  });
+
   it("stops new renewals after the referral code is deactivated, keeping the ones already earned", async () => {
     const referrer = await createReferrer();
     const { vendor } = await referredVendorWithFirstPayment(referrer, "2026-12-10T03:00:00.000Z");
@@ -451,10 +490,10 @@ describe("platform referral renewal commission (PostgreSQL)", () => {
       await payInvoice(vendor.id, await issueInvoice(vendor.id, "2027-02", PLAN_PRICE_CENTS), "2027-03-05T03:00:00.000Z");
     }
 
-    const [december] = await syncPlatformReferralPayoutsForMonth(db, { monthKey: "2026-12" });
-    const [february] = await syncPlatformReferralPayoutsForMonth(db, { monthKey: "2027-02" });
-    const [march] = await syncPlatformReferralPayoutsForMonth(db, { monthKey: "2027-03" });
-    expect([december, february, march].map((payout) => [payout?.ownerUserId, payout?.monthKey, payout?.finalAmountCents])).toEqual([
+    const december = await syncedPayout("2026-12", referrer.user.id);
+    const february = await syncedPayout("2027-02", referrer.user.id);
+    const march = await syncedPayout("2027-03", referrer.user.id);
+    expect([december, february, march].map((payout) => [payout.ownerUserId, payout.monthKey, payout.finalAmountCents])).toEqual([
       [referrer.user.id, "2026-12", 40_000],
       [referrer.user.id, "2027-02", 40_000],
       [referrer.user.id, "2027-03", 40_000],
@@ -467,5 +506,17 @@ describe("platform referral renewal commission (PostgreSQL)", () => {
     expect(dashboard.totals.recorded).toBe(120_000);
     expect(dashboard.rows.filter((row) => row.kind === "renewal")).toHaveLength(4);
     expect(dashboard.rows.filter((row) => row.kind === "first_payment")).toHaveLength(2);
+    // The page shows the month whose fee earned each renewal (January's fee is paid in February).
+    expect(dashboard.rows.filter((row) => row.kind === "renewal").map((row) => [row.serviceMonthKey, row.monthKey]).sort()).toEqual([
+      ["2027-01", "2027-02"], ["2027-01", "2027-02"], ["2027-02", "2027-03"], ["2027-02", "2027-03"],
+    ]);
   });
 });
+
+/** This referrer's payout for the month; the sync returns every referrer's row for that month. */
+async function syncedPayout(monthKey: string, ownerUserId: string) {
+  const payouts = await syncPlatformReferralPayoutsForMonth(db, { monthKey });
+  const payout = payouts.find((row) => row.ownerUserId === ownerUserId);
+  if (!payout) throw new Error(`no ${monthKey} payout for the referrer`);
+  return payout;
+}

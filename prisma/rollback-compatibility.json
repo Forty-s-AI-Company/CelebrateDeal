@@ -140,7 +140,7 @@
     },
     "20261220100000_platform_referral_renewal_commission": {
       "verdict": "compatible",
-      "reason": "New PlatformReferralCommission columns: kind has a default; a BEFORE INSERT trigger fills serviceMonthKey/paidAmountCents for older inserts. Older code still records one first payment per subscription. New indexes, CHECKs and the Invoice (vendorId, id) key only refuse rows older code never writes. Rollback side effect: no renewal commissions, and a partial refund of a renewal is reversed against the monthly fee (capped at the balance) until newer code is back."
+      "reason": "kind defaults to first_payment; a BEFORE INSERT trigger fills serviceMonthKey/paidAmountCents for older inserts. New indexes, CHECKs and the Invoice (vendorId, id) key only refuse rows older code does not write, provided no vendor that already has a commission keeps an attribution on an unpaid subscription (pre-apply SQL in PRISMA_INVARIANTS.md). Rollback side effect: no renewals; a renewal's partial refund is reversed against the monthly fee (capped at the balance)."
     }
   }
 }

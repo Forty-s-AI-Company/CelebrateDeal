@@ -122,8 +122,9 @@ function CommissionDetails({ dashboard }: { dashboard: PlatformReferralDashboard
           {dashboard.rows.map((row) => (
             <tr key={row.id}>
               <td className="px-5 py-3 text-slate-900">
-                {monthLabel(row.monthKey)}
-                <span className="block text-xs text-slate-600">{row.kind === "renewal" ? "每月月費" : "第一次付款"}</span>
+                {/* The month whose fee earned it: January's fee is paid in February (review NIT-1). */}
+                {monthLabel(row.serviceMonthKey)}
+                <span className="block text-xs text-slate-600">{row.kind === "renewal" ? "這個月的月費" : "第一次付款"}</span>
               </td>
               <td className="px-5 py-3 text-right tabular-nums">
                 <span className="font-semibold text-slate-950">{formatCurrency(row.status === "reversed" ? row.originalCents : row.netCents, row.currency)}</span>

@@ -1574,6 +1574,22 @@ Current source inventory: 145 models and 99 forward migrations. Previous checkpo
 - 索引：刪除 `PlatformReferralCommission_subscriptionId_key`，改成一般索引 `PlatformReferralCommission_subscriptionId_idx`（續費沿用第一次付款的 `subscriptionId`）；partial unique index `PlatformReferralCommission_first_payment_subscription_key`（`subscriptionId`）與 `PlatformReferralCommission_first_payment_vendor_key`（`vendorId`），兩者都是 `WHERE kind = 'first_payment'`，Prisma 無法表達，登記在 `scripts/prisma-drift-allowlist.json` 的 `partialUniqueIndexes`，定義由 `src/lib/prisma-unmanaged-indexes.db.test.ts` 逐字比對；`PlatformReferralCommission_invoiceId_key`、`PlatformReferralCommission_vendorId_serviceMonthKey_key`、`Invoice_vendorId_id_key`。
 - FK：`PlatformReferralCommission_vendorId_invoiceId_fkey`（`vendorId, invoiceId` → `Invoice(vendorId, id)`，ON DELETE NO ACTION）：續費佣金的帳單一定屬於同一個商家，DB 層擋跨租戶。
 - Trigger：`PlatformReferralCommission_fill_columns`（BEFORE INSERT，函式 `platform_referral_commission_fill_columns()`，`SET search_path = pg_catalog, pg_temp`，不寫死 schema）：新欄位為 NULL 時以 `monthKey`／`grossAmountCents` 補上，讓回滾後的舊程式照常建立第一次付款佣金。新程式一律自己寫入，trigger 不改變它的值。
-- 不變量：每個商家最多一筆第一次付款佣金、每個訂閱最多一筆；每張帳單最多一筆續費佣金；每個商家每個服務月份最多一筆平台推薦佣金（第一次付款佔付款月份，續費佔 `Invoice.monthKey`，擋 M-1 同月兩次）。`accruePlatformReferralRenewalCommission`（`src/lib/platform-referral-commission.ts`）先查再建，Serializable 交易與上述唯一索引是同時到達時的最後防線；付款通知遇 P2034／P2002 重試後讀到已建立的那筆。金額只來自伺服器紀錄：計算基礎 = 帳單 `monthlyFeeCents`，比例 = 第一次付款的 `commissionRateBpsSnapshot`（`resolvePlatformReferralRateBps`），`paidAmountCents` = 帳單總額，部分退款以它為分母。
-- 部署順序：migration 先於程式。若既有資料有同一商家兩筆佣金（同 `vendorId` 或同 `vendorId + monthKey`），建立唯一索引會失敗、整個 migration 回滾；目前「只推薦第一次購買」的規則下不應存在，套用前可先查。已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時不再產生續費佣金，續費的部分退款改以月費為分母（最多沖到 0），直到新程式再部署。
+- 不變量：每個商家最多一筆第一次付款佣金、每個訂閱最多一筆；每張帳單最多一筆續費佣金；每個商家每個服務月份最多一筆平台推薦佣金（第一次付款佔付款月份，續費佔 `Invoice.monthKey`，擋 M-1 同月兩次）。`accruePlatformReferralRenewalCommission`（`src/lib/platform-referral-commission.ts`）先查再建，Serializable 交易與上述唯一索引是同時到達時的最後防線；付款通知遇 P2034／P2002 重試後讀到已建立的那筆。金額只來自伺服器紀錄：計算基礎 = 帳單 `monthlyFeeCents`，比例 = 第一次付款的 `commissionRateBpsSnapshot`（`resolvePlatformReferralRateBps`），`paidAmountCents` = 帳單總額，部分退款以它為分母。第一次付款 `void` 或帳目淨額 ≤ 0（多次部分退款沖完、作廢撥款）後，這個商家不再產生續費佣金（審查 MINOR-2）。
+- 部署順序：migration 先於程式。若既有資料有同一商家兩筆佣金（同 `vendorId` 或同 `vendorId + monthKey`），建立唯一索引會失敗、整個 migration 回滾，`_prisma_migrations` 留下失敗紀錄，之後的 `migrate deploy` 會回 P3009（staging 自動部署會卡住，要手動 `prisma migrate resolve --rolled-back`）。目前「只推薦第一次購買」的規則下不應存在，但**套用到 staging／production 前必須先跑下面的唯讀 SQL**（審查 MINOR-1；完整版含規模、前置條件與長交易檢查，見審查報告 `docs/review-2026-12/referral-renewal-review.md` 附錄 A）。第 1、2 段必須是 0 列；第 1 段有資料時先停下，交給 owner 決定那幾筆金額怎麼處理。第 3 段是回滾風險的參考（審查 NIT-3）：有資料時，回滾到舊程式期間那個商家付款可能撞唯一索引、付款通知重試到放棄。production 套用選帳單付款少的時段。已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時不再產生續費佣金，續費的部分退款改以月費為分母（最多沖到 0），直到新程式再部署。
+
+  ```sql
+  BEGIN READ ONLY;
+  -- 1. 同一商家兩筆以上佣金（first_payment_vendor_key／vendorId_serviceMonthKey_key 會建立失敗）。預期 0 列。
+  SELECT "vendorId", COUNT(*) AS n, array_agg("id" ORDER BY "createdAt") AS commission_ids
+  FROM "PlatformReferralCommission" GROUP BY "vendorId" HAVING COUNT(*) > 1;
+  -- 2. monthKey 格式不符或金額缺漏（serviceMonthKey CHECK／NOT NULL 會失敗）。預期 0 列。
+  SELECT "id", "monthKey", "grossAmountCents" FROM "PlatformReferralCommission"
+  WHERE "monthKey" IS NULL OR "monthKey" !~ '^[0-9]{4}-(0[1-9]|1[0-2])$' OR "grossAmountCents" IS NULL;
+  -- 3.（參考）已有佣金的商家，另外有掛在未付款訂閱上的歸因。預期 0 列。
+  SELECT a."id" AS attribution_id, s."vendorId", s."status"
+  FROM "PlatformReferralAttribution" a JOIN "VendorSubscription" s ON s."id" = a."subscriptionId"
+  WHERE s."status" IN ('pending_payment', 'payment_superseded', 'payment_failed')
+    AND EXISTS (SELECT 1 FROM "PlatformReferralCommission" c WHERE c."vendorId" = s."vendorId");
+  ROLLBACK;
+  ```
 - 驗證：`src/lib/platform-referral-renewal.db.test.ts`（loopback 拋棄式 PostgreSQL 16、`celebratedeal_test`，從空庫套用全部 migration，經真實付款通知）、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`src/lib/platform-referral-self-serve.db.test.ts`、`scripts/prisma-drift-check.mjs`（shadow DB，`ok: true`）。

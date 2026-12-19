@@ -100,7 +100,14 @@ export type PlatformReferralCommissionRow = {
   id: string;
   /** The friend's first payment, or one of their monthly fees. */
   kind: "first_payment" | "renewal";
+  /** Month the commission was recorded in; the payout status follows it. */
   monthKey: string;
+  /**
+   * Month whose fee earned it: a renewal's invoice month (January's fee is
+   * paid in February), the payment month for a first payment. Shown to the
+   * referrer (review NIT-1).
+   */
+  serviceMonthKey: string;
   currency: string;
   /** Commission when the payment was received. */
   originalCents: number;
@@ -157,6 +164,7 @@ type DetailRow = {
   id: string;
   kind: string;
   monthKey: string;
+  serviceMonthKey: string;
   currency: string;
   commissionAmountCents: number;
   net: bigint;
@@ -194,7 +202,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       LEFT JOIN "PlatformReferralPayout" p ON p."ownerUserId" = ${userId} AND p."monthKey" = per."monthKey"
       GROUP BY 1, 2`),
     db.$queryRaw<DetailRow[]>(Prisma.sql`
-      SELECT per."id", c."kind", per."monthKey", per."currency", c."commissionAmountCents",
+      SELECT per."id", c."kind", per."monthKey", c."serviceMonthKey", per."currency", c."commissionAmountCents",
         per."net", per."reversed", ${DISPLAY_STATUS_SQL} AS "bucket",
         EXISTS (
           SELECT 1 FROM "PlatformReferralCommissionLedgerEntry" o
@@ -233,6 +241,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       id: row.id,
       kind: row.kind === "renewal" ? "renewal" : "first_payment",
       monthKey: row.monthKey,
+      serviceMonthKey: row.serviceMonthKey,
       currency: row.currency,
       originalCents: row.commissionAmountCents,
       netCents,

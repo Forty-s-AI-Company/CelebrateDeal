@@ -316,7 +316,9 @@ const RENEWAL_INVOICE_STATUS = "paid";
  *
  * Earns nothing (returns null, the payment is unaffected) when:
  * - the vendor has no first-payment commission, or it is void (fully
- *   refunded or chargeback lost): the vendor is no longer a referred vendor;
+ *   refunded or chargeback lost) or its ledger balance is 0 or less (partial
+ *   refunds that add up to the whole amount, a voided payout): the vendor is
+ *   no longer a referred vendor;
  * - the invoice's monthly fee is 0, the invoice is not `paid`, or this
  *   payment does not match the invoice total;
  * - the invoice's month is not after the first payment's month (the first
@@ -371,6 +373,11 @@ export async function accruePlatformReferralRenewalCommission(
     where: { vendorId: input.vendorId, kind: "first_payment" },
   });
   if (!firstPayment || firstPayment.status === "void") return null;
+  // A first payment reversed to nothing also ends the referral even while its
+  // status is still pending: several partial refunds adding up to the whole
+  // amount, or an administrator voiding the payout that held it (review
+  // MINOR-2).
+  if (await ledgerBalance(db, firstPayment.id) <= 0) return null;
   // YYYY-MM compares in calendar order.
   if (invoice.monthKey <= firstPayment.serviceMonthKey) return null;
 
