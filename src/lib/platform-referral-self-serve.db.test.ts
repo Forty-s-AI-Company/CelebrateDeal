@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDb } from "./db";
-import { capturePlatformReferralAttribution } from "./platform-referral";
+import { capturePlatformReferralAttribution, recordPlatformReferralClick } from "./platform-referral";
+import { accruePlatformReferralCommission } from "./platform-referral-commission";
 import { PLATFORM_REFERRAL_DEFAULT_COMMISSION_RATE_BPS } from "./platform-referral-program";
 import {
   getOrCreateSelfServePlatformReferralCode,
@@ -56,8 +57,9 @@ async function createCommission(input: {
   monthKey: string;
   amountCents: number;
   status?: string;
-  extraEntries?: { entryType: string; amountCents: number }[];
+  extraEntries?: { entryType: string; amountCents: number; disputeCaseId?: string }[];
   vendorId?: string;
+  currency?: string;
 }) {
   const vendorOwner = input.vendorId ? null : await createUser("referred-owner");
   const vendorId = input.vendorId ?? (await createVendor(vendorOwner!.id)).id;
@@ -86,7 +88,7 @@ async function createCommission(input: {
       commissionRateBpsSnapshot: input.code.commissionRateBps,
       grossAmountCents: input.amountCents * 5,
       commissionAmountCents: input.amountCents,
-      currency: "TWD",
+      currency: input.currency ?? "TWD",
       monthKey: input.monthKey,
       status: input.status ?? "pending",
     },
@@ -101,6 +103,7 @@ async function createCommission(input: {
         providerName: "demo",
         eventIdentity: `synthetic-${index}`,
         deduplicationKey: `synthetic-${commission.id}-${index}`,
+        disputeCaseId: "disputeCaseId" in entry ? entry.disputeCaseId : null,
         occurredAt: new Date(),
       },
     });
@@ -238,7 +241,8 @@ describe("platform referral dashboard (PostgreSQL)", () => {
 
     expect(dashboard.code?.id).toBe(code.id);
     expect(dashboard.referredVendorCount).toBe(5);
-    expect(dashboard.paidVendorCount).toBe(4);
+    // The fully refunded (void) commission's vendor is not a paying vendor (m-4).
+    expect(dashboard.paidVendorCount).toBe(3);
     expect(dashboard.totals).toEqual({ recorded: 2_000 + 600, processing: 700, paid: 1_500, reversed: 400 + 3_000 });
     expect(dashboard.commissionCount).toBe(5);
     expect(dashboard.rows.map((row) => [row.monthKey, row.status, row.netCents, row.partiallyReversed]).sort()).toEqual([
@@ -260,6 +264,41 @@ describe("platform referral dashboard (PostgreSQL)", () => {
     expect(strangerDashboard.rows).toHaveLength(1);
   });
 
+  it("adds only TWD into the totals, flags open chargebacks, and reads at most the newest 50 rows (n-2, n-3, n-4)", async () => {
+    const referrer = await createUser("bulk");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const vendorOwner = await createUser("bulk-vendor-owner");
+    const vendor = await createVendor(vendorOwner.id);
+    // The 49 oldest first; the newest three must be among the 50 rows read.
+    for (let index = 0; index < 49; index += 1) {
+      await createCommission({ ownerUserId: referrer.id, code, monthKey: "2026-11", amountCents: 100, vendorId: vendor.id });
+    }
+    const disputed = await createCommission({
+      ownerUserId: referrer.id, code, monthKey: "2026-12", amountCents: 900, vendorId: vendor.id,
+      extraEntries: [{ entryType: "dispute_opened", amountCents: 0, disputeCaseId: "case-open" }],
+    });
+    await createCommission({
+      ownerUserId: referrer.id, code, monthKey: "2026-12", amountCents: 800, vendorId: vendor.id,
+      extraEntries: [
+        { entryType: "dispute_opened", amountCents: 0, disputeCaseId: "case-closed" },
+        { entryType: "dispute_released", amountCents: 0, disputeCaseId: "case-closed" },
+      ],
+    });
+    const usd = await createCommission({ ownerUserId: referrer.id, code, monthKey: "2026-12", amountCents: 5_000, vendorId: vendor.id, currency: "USD" });
+
+    const dashboard = await loadPlatformReferralDashboard(db, referrer.id);
+
+    expect(dashboard.commissionCount).toBe(52);
+    expect(dashboard.rows).toHaveLength(50);
+    expect(dashboard.otherCurrencyCommissionCount).toBe(1);
+    // 900 + 800 + 49 × 100 in TWD; the USD 5,000 is listed but never added.
+    expect(dashboard.totals).toEqual({ recorded: 900 + 800 + 4_900, processing: 0, paid: 0, reversed: 0 });
+    const byId = new Map(dashboard.rows.map((row) => [row.id, row]));
+    expect(byId.get(usd.commission.id)).toMatchObject({ currency: "USD", netCents: 5_000 });
+    expect(byId.get(disputed.commission.id)).toMatchObject({ disputeOpen: true, status: "recorded" });
+    expect(dashboard.rows.filter((row) => row.disputeOpen)).toHaveLength(1);
+  });
+
   it("shows empty results for a user without a code", async () => {
     const user = await createUser("empty");
     await expect(loadPlatformReferralDashboard(db, user.id)).resolves.toEqual({
@@ -267,6 +306,7 @@ describe("platform referral dashboard (PostgreSQL)", () => {
       referredVendorCount: 0,
       paidVendorCount: 0,
       totals: { recorded: 0, processing: 0, paid: 0, reversed: 0 },
+      otherCurrencyCommissionCount: 0,
       commissionCount: 0,
       rows: [],
     });
@@ -311,5 +351,119 @@ describe("self-referral at plan selection (PostgreSQL)", () => {
     expect(attribution).toMatchObject({ ownerUserId: referrer.id, subscriptionId: friendSubscription.id, commissionRateBpsSnapshot: 2000 });
     expect(await db.platformReferralAttribution.count({ where: { ownerUserId: referrer.id } })).toBe(1);
     expect(await db.platformReferralAttribution.count({ where: { subscriptionId: { in: [ownSubscription.id, coOwnerSubscription.id] } } })).toBe(0);
+  });
+});
+
+describe("platform referral eligibility (PostgreSQL)", () => {
+  async function paidPlatformPayment(vendorId: string) {
+    return db.paymentTransaction.create({
+      data: { vendorId, providerName: "demo", paymentMode: "platform", purpose: "platform_subscription", grossAmountCents: 10_000, currency: "TWD", status: "paid" },
+    });
+  }
+
+  it("treats admin and accountant roles of the buying vendor as self-referral, support still counts (m-1)", async () => {
+    const referrer = await createUser("role-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    for (const role of ["admin", "accountant"]) {
+      const owner = await createUser(`role-owner-${role}`);
+      const vendor = await createVendor(owner.id);
+      await db.vendorMember.create({ data: { vendorId: vendor.id, userId: referrer.id, role, status: "active" } });
+      await expect(capturePlatformReferralAttribution(db, {
+        clickId: (await clickFor(code.id)).id,
+        subscriptionId: (await createSubscription(vendor.id)).id,
+        buyer: { userId: owner.id, vendorId: vendor.id },
+      })).resolves.toBeNull();
+    }
+    expect(await db.platformReferralAttribution.count({ where: { ownerUserId: referrer.id } })).toBe(0);
+  });
+
+  it("refers only a vendor's first purchase: never after a paid plan, never twice (m-2)", async () => {
+    const referrer = await createUser("first-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+
+    // A vendor that already paid for a plan changes plans through a link.
+    const payingOwner = await createUser("paying-owner");
+    const payingVendor = await createVendor(payingOwner.id);
+    await paidPlatformPayment(payingVendor.id);
+    await expect(capturePlatformReferralAttribution(db, {
+      clickId: (await clickFor(code.id)).id,
+      subscriptionId: (await createSubscription(payingVendor.id)).id,
+      buyer: { userId: payingOwner.id, vendorId: payingVendor.id },
+    })).resolves.toBeNull();
+
+    // A new vendor: first selection is attributed; a later purchase after it became a subscription is not.
+    const newOwner = await createUser("new-owner");
+    const newVendor = await createVendor(newOwner.id);
+    const firstSubscription = await createSubscription(newVendor.id);
+    const first = await capturePlatformReferralAttribution(db, {
+      clickId: (await clickFor(code.id)).id,
+      subscriptionId: firstSubscription.id,
+      buyer: { userId: newOwner.id, vendorId: newVendor.id },
+    });
+    expect(first).toMatchObject({ subscriptionId: firstSubscription.id });
+    await db.vendorSubscription.update({ where: { id: firstSubscription.id }, data: { status: "active" } });
+    const otherReferrer = await createUser("second-referrer");
+    const otherCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: otherReferrer.id })).code;
+    await expect(capturePlatformReferralAttribution(db, {
+      clickId: (await clickFor(otherCode.id)).id,
+      subscriptionId: (await createSubscription(newVendor.id)).id,
+      buyer: { userId: newOwner.id, vendorId: newVendor.id },
+    })).resolves.toBeNull();
+    expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: newVendor.id } } })).toBe(1);
+  });
+
+  it("moves the referral to the new selection when the vendor picks another plan before paying", async () => {
+    const referrer = await createUser("reselect-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const owner = await createUser("reselect-owner");
+    const vendor = await createVendor(owner.id);
+    const click = await clickFor(code.id);
+    const firstSubscription = await createSubscription(vendor.id);
+    await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: firstSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+    // The checkout supersedes the unpaid selection before creating the new one.
+    await db.vendorSubscription.update({ where: { id: firstSubscription.id }, data: { status: "payment_superseded" } });
+    const secondSubscription = await createSubscription(vendor.id);
+
+    // Same click again: no unique-constraint failure, the referral follows the new selection.
+    const second = await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: secondSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+
+    expect(second).toMatchObject({ subscriptionId: secondSubscription.id, clickId: click.id, ownerUserId: referrer.id });
+    expect(await db.platformReferralAttribution.findMany({ where: { subscription: { vendorId: vendor.id } }, select: { subscriptionId: true } }))
+      .toEqual([{ subscriptionId: secondSubscription.id }]);
+  });
+
+  it("records no click, attribution or new commission for a disabled referrer account (m-5)", async () => {
+    const referrer = await createUser("held-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const owner = await createUser("held-buyer");
+    const vendor = await createVendor(owner.id);
+    const click = await clickFor(code.id);
+    const subscription = await createSubscription(vendor.id);
+    // Attributed while the referrer was active.
+    await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: subscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+
+    await db.user.update({ where: { id: referrer.id }, data: { status: "held" } });
+
+    await expect(recordPlatformReferralClick(db, { code: code.code, visitorId: randomUUID(), landingPath: "/billing/plans" })).resolves.toBeNull();
+    const laterOwner = await createUser("held-later-buyer");
+    const laterVendor = await createVendor(laterOwner.id);
+    await expect(capturePlatformReferralAttribution(db, {
+      clickId: (await clickFor(code.id)).id,
+      subscriptionId: (await createSubscription(laterVendor.id)).id,
+      buyer: { userId: laterOwner.id, vendorId: laterVendor.id },
+    })).resolves.toBeNull();
+    const payment = await paidPlatformPayment(vendor.id);
+    await expect(accruePlatformReferralCommission(db, {
+      vendorId: vendor.id,
+      subscriptionId: subscription.id,
+      paymentTransactionId: payment.id,
+      providerName: "demo",
+      eventIdentity: `held-${payment.id}`,
+      grossAmountCents: 10_000,
+      currency: "TWD",
+      occurredAt: new Date(),
+      hasRefundedOrder: false,
+    })).resolves.toBeNull();
+    expect(await db.platformReferralCommission.count({ where: { ownerUserId: referrer.id } })).toBe(0);
   });
 });

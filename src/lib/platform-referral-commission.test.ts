@@ -59,6 +59,7 @@ beforeEach(() => {
     codeSnapshot: "EDEN10",
     commissionRateBpsSnapshot: 1000,
     subscription: { vendorId: "vendor-1" },
+    owner: { status: "active" },
   });
   mocks.commissionFindUnique.mockResolvedValue(null);
   mocks.commissionCreate.mockResolvedValue(commission);
@@ -111,12 +112,37 @@ describe("platform referral commission domain", () => {
     }));
   });
 
+  it.each(["held", "disabled"])("creates no new commission when the referrer's account is %s", async (status) => {
+    mocks.attributionFindUnique.mockResolvedValueOnce({
+      ownerUserId: "user-1",
+      codeSnapshot: "EDEN10",
+      commissionRateBpsSnapshot: 1000,
+      subscription: { vendorId: "vendor-1" },
+      owner: { status },
+    });
+
+    await expect(accruePlatformReferralCommission(typedDb, {
+      vendorId: "vendor-1",
+      subscriptionId: "subscription-1",
+      paymentTransactionId: "transaction-1",
+      providerName: "payuni",
+      eventIdentity: "provider-paid-held",
+      grossAmountCents: 10_000,
+      currency: "TWD",
+      occurredAt,
+      hasRefundedOrder: false,
+    })).resolves.toBeNull();
+    expect(mocks.commissionCreate).not.toHaveBeenCalled();
+    expect(mocks.ledgerCreate).not.toHaveBeenCalled();
+  });
+
   it("fails closed for a cross-vendor subscription and never creates commission", async () => {
     mocks.attributionFindUnique.mockResolvedValueOnce({
       ownerUserId: "user-1",
       codeSnapshot: "EDEN10",
       commissionRateBpsSnapshot: 1000,
       subscription: { vendorId: "different-vendor" },
+      owner: { status: "active" },
     });
 
     await expect(accruePlatformReferralCommission(typedDb, {

@@ -126,3 +126,57 @@ export async function createPlatformReferralPayoutBatchAction(formData: FormData
 
   redirect("/admin/billing/platform-referral-payouts");
 }
+
+/**
+ * Turns a self-serve platform referral code off or back on (m-5). An inactive
+ * code records no new clicks and no new attributions; commissions already
+ * recorded are unchanged and reviewed before any payout. Only codes users
+ * created for themselves (selfServeOwnerUserId set) are handled here; codes an
+ * administrator created keep their existing tooling. The code is looked up
+ * by id from the form; the new state comes from a fixed "true"/"false" field.
+ */
+export async function setPlatformReferralCodeActiveAction(formData: FormData) {
+  await assertServerActionSecurity(formData);
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
+  const id = text(formData, "id");
+  const active = text(formData, "active");
+  if (!id || id.length > 64 || (active !== "true" && active !== "false")) {
+    redirect("/admin/billing/platform-referral-payouts?error=invalid_code");
+  }
+  const isActive = active === "true";
+
+  try {
+    await getDb().$transaction(async (tx) => {
+      const code = await tx.platformReferralCode.findFirst({
+        where: { id, selfServeOwnerUserId: { not: null } },
+        select: { id: true, code: true, ownerUserId: true, isActive: true },
+      });
+      if (!code) throw new PlatformReferralPayoutMutationConflict("找不到自助平台推薦碼。");
+      if (code.isActive === isActive) return;
+      const claim = await tx.platformReferralCode.updateMany({
+        where: { id: code.id, selfServeOwnerUserId: { not: null }, isActive: code.isActive },
+        data: { isActive },
+      });
+      if (claim.count !== 1) throw new PlatformReferralPayoutMutationConflict("平台推薦碼狀態已被其他交易變更。");
+      await tx.auditLog.create({
+        data: {
+          vendorId: null,
+          actorId: member.id,
+          actorLabel: member.role,
+          action: isActive ? "activate_platform_referral_code" : "deactivate_platform_referral_code",
+          targetType: "PlatformReferralCode",
+          targetId: code.id,
+          before: auditSnapshot(code),
+          after: auditSnapshot({ ...code, isActive }),
+        },
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof PlatformReferralPayoutMutationConflict || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2025", "P2034"].includes(error.code))) {
+      redirect("/admin/billing/platform-referral-payouts?error=conflict");
+    }
+    throw error;
+  }
+
+  redirect("/admin/billing/platform-referral-payouts");
+}

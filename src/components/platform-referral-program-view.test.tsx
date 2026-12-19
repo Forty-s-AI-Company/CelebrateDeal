@@ -12,6 +12,7 @@ const emptyDashboard: PlatformReferralDashboard = {
   referredVendorCount: 0,
   paidVendorCount: 0,
   totals: { recorded: 0, processing: 0, paid: 0, reversed: 0 },
+  otherCurrencyCommissionCount: 0,
   commissionCount: 0,
   rows: [],
 };
@@ -25,7 +26,11 @@ describe("PlatformReferralProgramView", () => {
     expect(html).toContain("推薦朋友");
     expect(html).toContain("取得我的推薦連結");
     expect(html).toContain('name="csrfToken"');
-    expect(html).toContain("目前推薦佣金只先記帳，還不會撥款");
+    // Plain wording that promises no payout (m-6, n-1).
+    expect(html).toContain("目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。");
+    expect(html).toContain("目前只有朋友第一次付款會計算佣金，續費佣金之後開放");
+    expect(html).not.toMatch(/就能得到|撥款方式與時間確定後/u);
+    expect(html).toContain("看不到你的姓名");
     expect(html).toContain("還沒有佣金");
     // Only the CSRF token is posted; no owner, code or rate field.
     expect(html).not.toMatch(/name="(ownerUserId|userId|codeId|commissionRateBps)"/u);
@@ -37,11 +42,12 @@ describe("PlatformReferralProgramView", () => {
       referredVendorCount: 3,
       paidVendorCount: 2,
       totals: { recorded: 2_600, processing: 700, paid: 1_500, reversed: 3_400 },
+      otherCurrencyCommissionCount: 0,
       commissionCount: 3,
       rows: [
-        { id: "c1", monthKey: "2026-12", currency: "TWD", originalCents: 1_000, netCents: 600, reversedCents: 400, status: "recorded", partiallyReversed: true },
-        { id: "c2", monthKey: "2026-11", currency: "TWD", originalCents: 3_000, netCents: 0, reversedCents: 3_000, status: "reversed", partiallyReversed: false },
-        { id: "c3", monthKey: "2026-10", currency: "TWD", originalCents: 1_500, netCents: 1_500, reversedCents: 0, status: "paid", partiallyReversed: false },
+        { id: "c1", monthKey: "2026-12", currency: "TWD", originalCents: 1_000, netCents: 600, reversedCents: 400, status: "recorded", partiallyReversed: true, disputeOpen: true },
+        { id: "c2", monthKey: "2026-11", currency: "TWD", originalCents: 3_000, netCents: 0, reversedCents: 3_000, status: "reversed", partiallyReversed: false, disputeOpen: false },
+        { id: "c3", monthKey: "2026-10", currency: "TWD", originalCents: 1_500, netCents: 1_500, reversedCents: 0, status: "paid", partiallyReversed: false, disputeOpen: false },
       ],
     };
 
@@ -57,16 +63,33 @@ describe("PlatformReferralProgramView", () => {
     expect(html).toContain("原 NT$10，已扣回 NT$4");
     expect(html).toContain("已沖回");
     expect(html).toContain("已撥款");
+    expect(html).toContain("拒付處理中");
+    expect(html).toContain("在同一個瀏覽器註冊或登入");
     expect(html).not.toContain("取得我的推薦連結");
+    expect(html).not.toContain("其他幣別");
     expect(html).not.toMatch(/@|電話：|Email：/u);
   });
 
-  it("tells the user when their code was deactivated", () => {
-    const html = renderToStaticMarkup(<PlatformReferralProgramView dashboard={{ ...emptyDashboard, code: { ...code, isActive: false } }} appUrl="https://app.example.test" />);
+  it("tells the user when their code was deactivated, without a 'ready' message (n-5)", () => {
+    const html = renderToStaticMarkup(<PlatformReferralProgramView dashboard={{ ...emptyDashboard, code: { ...code, isActive: false } }} appUrl="https://app.example.test" status="code_ready" />);
 
     expect(html).toContain("你的推薦連結已停用");
+    expect(html).not.toContain("已準備好");
     expect(html).not.toContain("/r/k7p3mx9qrt");
     expect(html).not.toContain("取得我的推薦連結");
+  });
+
+  it("keeps other currencies out of the TWD totals and says so (n-2)", () => {
+    const html = renderToStaticMarkup(<PlatformReferralProgramView dashboard={{
+      ...emptyDashboard,
+      code,
+      otherCurrencyCommissionCount: 1,
+      commissionCount: 1,
+      rows: [{ id: "usd-1", monthKey: "2026-12", currency: "USD", originalCents: 500, netCents: 500, reversedCents: 0, status: "recorded", partiallyReversed: false, disputeOpen: false }],
+    }} appUrl="https://app.example.test" />);
+
+    expect(html).toContain("另有 1 筆其他幣別的佣金沒有計入");
+    expect(html).toContain("非台幣，未計入上方累計");
   });
 
   it("builds the link on the canonical app URL and escapes the code", () => {

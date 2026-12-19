@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   paymentTransactionFindFirst: vi.fn(),
   paymentTransactionCount: vi.fn(),
   platformReferralClickFindUnique: vi.fn(),
+  platformReferralAttributionFindFirst: vi.fn(),
   cookies: vi.fn(),
 }));
 
@@ -18,6 +19,7 @@ vi.mock("@/lib/db", () => ({
     vendorSubscription: { findFirst: mocks.subscriptionFindFirst },
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst, count: mocks.paymentTransactionCount },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
+    platformReferralAttribution: { findFirst: mocks.platformReferralAttributionFindFirst },
   }),
 }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
@@ -76,6 +78,7 @@ beforeEach(() => {
   mocks.subscriptionFindFirst.mockResolvedValue(null);
   mocks.paymentTransactionFindFirst.mockResolvedValue(null);
   mocks.paymentTransactionCount.mockResolvedValue(0);
+  mocks.platformReferralAttributionFindFirst.mockResolvedValue(null);
   mocks.platformReferralClickFindUnique.mockResolvedValue(null);
   mocks.cookies.mockResolvedValue({ get: () => undefined });
   mocks.getCsrfToken.mockResolvedValue("csrf-test-token");
@@ -301,36 +304,79 @@ describe("/billing/plans route", () => {
     expect(providerHtml).toContain("平台付款服務尚未完成設定");
   });
 
-  it("shows a server-validated readonly platform referrer and carries it into checkout", async () => {
-    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
-    mocks.platformReferralClickFindUnique.mockResolvedValue({
-      id: "click-platform-1",
-      expiresAt: new Date(Date.now() + 60_000),
-      referralCode: { code: "AFF-A001", isActive: true, ownerUserId: "user-referrer", owner: { name: "王小明", memberships: [] } },
-    });
+  const referralClick = (overrides: { ownerUserId?: string; memberships?: { id: string }[]; selfServeOwnerUserId?: string | null; code?: string; id?: string } = {}) => ({
+    id: overrides.id ?? "click-platform-1",
+    expiresAt: new Date(Date.now() + 60_000),
+    referralCode: {
+      id: "code-1",
+      code: overrides.code ?? "AFF-A001",
+      commissionRateBps: 2000,
+      isActive: true,
+      ownerUserId: overrides.ownerUserId ?? "user-referrer",
+      selfServeOwnerUserId: overrides.selfServeOwnerUserId ?? null,
+      owner: { name: "王小明", status: "active", memberships: overrides.memberships ?? [] },
+    },
+    attribution: null,
+  });
 
-    const html = renderToStaticMarkup(await BillingPlansPage({
-      searchParams: Promise.resolve({ referral: "1" }),
-    }));
+  it("shows a server-validated readonly platform referrer from the cookie alone and carries it into checkout (M-1)", async () => {
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
+    mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick());
+
+    // No ?referral=1: the friend came back after signing up / logging in / MFA.
+    const html = renderToStaticMarkup(await BillingPlansPage({}));
 
     expect(html).toContain("推薦人 ID");
     expect(html).toContain("AFF-A001");
+    // A code an administrator created keeps showing the referrer's name.
     expect(html).toContain("王小明");
     expect(html).toContain("已記錄");
     expect(html).toContain('name="platformReferralClickId" value="click-platform-1"');
-    // The ownership lookup is bound to the current vendor only.
+    // The role lookup is bound to the current vendor only.
     expect(mocks.platformReferralClickFindUnique).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({
         referralCode: { select: expect.objectContaining({
-          owner: { select: expect.objectContaining({ memberships: { where: { vendorId: "vendor-current", role: "owner" }, select: { id: true }, take: 1 } }) },
+          owner: { select: expect.objectContaining({ memberships: { where: { vendorId: "vendor-current", role: { in: ["owner", "admin", "accountant"] } }, select: { id: true }, take: 1 } }) },
         }) },
       }),
     }));
   });
 
+  it("does not show a self-serve referrer's name on the plan page (m-3)", async () => {
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
+    mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick({ code: "k7p3mx9qrt", selfServeOwnerUserId: "user-referrer" }));
+
+    const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ referral: "1" }) }));
+
+    expect(html).toContain("k7p3mx9qrt");
+    expect(html).toContain("透過推薦連結");
+    expect(html).not.toContain("王小明");
+    expect(html).toContain('name="platformReferralClickId" value="click-platform-1"');
+  });
+
+  it("does not offer the referral to a vendor that already paid for a plan (m-2)", async () => {
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
+    mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick());
+    mocks.paymentTransactionFindFirst.mockImplementation(async (query) => (query.where?.OR ? { id: "paid-before" } : null));
+
+    const html = renderToStaticMarkup(await BillingPlansPage({}));
+
+    expect(html).toContain("推薦只算第一次購買");
+    expect(html).not.toContain("AFF-A001");
+    expect(html).not.toContain("click-platform-1");
+  });
+
+  it("ignores a referral query parameter without a cookie", async () => {
+    const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ referral: "1" }) }));
+
+    expect(html).toContain("未記錄推薦人");
+    expect(html).not.toContain('name="platformReferralClickId" value="');
+    expect(mocks.platformReferralClickFindUnique).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["the signed-in user's own code", "user-owner", []],
-    ["a code owned by an owner of this vendor", "user-co-owner", [{ id: "member-co-owner" }]],
+    ["a code owned by a finance role of this vendor", "user-accountant", [{ id: "member-accountant" }]],
   ])("does not carry %s into checkout", async (_label, ownerUserId, memberships) => {
     mocks.requireVendorFinance.mockResolvedValue({
       vendor: { betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"], id: "vendor-current" },
@@ -338,17 +384,11 @@ describe("/billing/plans route", () => {
       user: { id: "user-owner" },
     });
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-self-1" }) });
-    mocks.platformReferralClickFindUnique.mockResolvedValue({
-      id: "click-self-1",
-      expiresAt: new Date(Date.now() + 60_000),
-      referralCode: { code: "selfcode22", isActive: true, ownerUserId, owner: { name: "自己", memberships } },
-    });
+    mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick({ id: "click-self-1", code: "selfcode22", ownerUserId, memberships }));
 
-    const html = renderToStaticMarkup(await BillingPlansPage({
-      searchParams: Promise.resolve({ referral: "1" }),
-    }));
+    const html = renderToStaticMarkup(await BillingPlansPage({}));
 
-    expect(html).toContain("這是你自己的推薦連結");
+    expect(html).toContain("這是你自己");
     expect(html).not.toContain("selfcode22");
     expect(html).not.toContain("click-self-1");
   });

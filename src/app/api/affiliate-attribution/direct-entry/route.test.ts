@@ -34,7 +34,8 @@ describe("direct-entry attribution reset", () => {
     await expect(response.json()).resolves.toEqual({ ok: true });
     const cookies = response.headers.getSetCookie().join("\n");
     expect(cookies).toContain("celebratedeal_attribution=;");
-    expect(cookies).toContain("celebratedeal_platform_referral=;");
+    // The platform referral cookie belongs to the plan purchase and survives (M-1).
+    expect(cookies).not.toContain("celebratedeal_platform_referral");
     expect(cookies).toContain("Max-Age=0");
     expect(cookies).toContain("HttpOnly");
     expect(cookies).toContain("SameSite=lax");

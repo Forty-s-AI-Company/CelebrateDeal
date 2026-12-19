@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   capturePlatformReferralAttribution,
+  evaluatePlatformReferralClick,
   isSelfPlatformReferral,
   PLATFORM_REFERRAL_TTL_MS,
   recordPlatformReferralClick,
@@ -9,20 +10,54 @@ import {
 const db = {
   platformReferralCode: { findFirst: vi.fn() },
   platformReferralClick: { create: vi.fn(), findUnique: vi.fn() },
-  platformReferralAttribution: { upsert: vi.fn() },
+  platformReferralAttribution: { upsert: vi.fn(), findFirst: vi.fn(), deleteMany: vi.fn() },
+  paymentTransaction: { findFirst: vi.fn() },
 };
 
 const buyer = { userId: "user-buyer", vendorId: "vendor-buyer" };
+
+function clickRow(overrides: {
+  id?: string;
+  expiresAt?: Date;
+  ownerUserId?: string;
+  commissionRateBps?: number;
+  isActive?: boolean;
+  ownerStatus?: string;
+  memberships?: { id: string }[];
+  selfServeOwnerUserId?: string | null;
+  attribution?: { subscription: { vendorId: string; status: string } } | null;
+} = {}) {
+  return {
+    id: overrides.id ?? "click-1",
+    expiresAt: overrides.expiresAt ?? new Date("2026-08-08T00:00:00.000Z"),
+    referralCode: {
+      id: "ref-code-1",
+      code: "EDEN10",
+      ownerUserId: overrides.ownerUserId ?? "user-referrer",
+      commissionRateBps: overrides.commissionRateBps ?? 1_000,
+      isActive: overrides.isActive ?? true,
+      selfServeOwnerUserId: overrides.selfServeOwnerUserId ?? null,
+      owner: { name: "推薦人", status: overrides.ownerStatus ?? "active", memberships: overrides.memberships ?? [] },
+    },
+    attribution: overrides.attribution ?? null,
+  };
+}
+
+const capturedAt = new Date("2026-08-07T00:00:00.000Z");
 
 beforeEach(() => {
   vi.clearAllMocks();
   db.platformReferralCode.findFirst.mockResolvedValue({ id: "ref-code-1" });
   db.platformReferralClick.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ id: "click-1", ...data }));
+  db.platformReferralClick.findUnique.mockResolvedValue(clickRow());
   db.platformReferralAttribution.upsert.mockResolvedValue({ id: "attribution-1" });
+  db.platformReferralAttribution.findFirst.mockResolvedValue(null);
+  db.platformReferralAttribution.deleteMany.mockResolvedValue({ count: 0 });
+  db.paymentTransaction.findFirst.mockResolvedValue(null);
 });
 
 describe("platform referral attribution boundary", () => {
-  it("records a click only for an active platform code with bounded expiry", async () => {
+  it("records a click only for an active code of an active account, with bounded expiry", async () => {
     const now = new Date("2026-08-07T00:00:00.000Z");
     const click = await recordPlatformReferralClick(db as never, {
       code: "EDEN10",
@@ -33,7 +68,7 @@ describe("platform referral attribution boundary", () => {
 
     expect(click).toMatchObject({ id: "click-1", referralCodeId: "ref-code-1" });
     expect(db.platformReferralCode.findFirst).toHaveBeenCalledWith({
-      where: { code: "EDEN10", isActive: true },
+      where: { code: "EDEN10", isActive: true, owner: { status: "active" } },
       select: { id: true },
     });
     expect(db.platformReferralClick.create).toHaveBeenCalledWith({
@@ -46,20 +81,6 @@ describe("platform referral attribution boundary", () => {
   });
 
   it("captures an immutable code and rate snapshot only before expiry", async () => {
-    const capturedAt = new Date("2026-08-07T00:00:00.000Z");
-    db.platformReferralClick.findUnique.mockResolvedValue({
-      id: "click-1",
-      expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-      referralCode: {
-        id: "ref-code-1",
-        code: "EDEN10",
-        ownerUserId: "user-referrer",
-        commissionRateBps: 1_000,
-        isActive: true,
-        owner: { memberships: [] },
-      },
-    });
-
     await capturePlatformReferralAttribution(db as never, {
       clickId: "click-1",
       subscriptionId: "subscription-1",
@@ -79,68 +100,92 @@ describe("platform referral attribution boundary", () => {
       },
       update: {},
     });
+    // Older unpaid selections of the same vendor release their attribution first.
+    expect(db.platformReferralAttribution.deleteMany).toHaveBeenCalledWith({
+      where: {
+        subscriptionId: { not: "subscription-1" },
+        subscription: { vendorId: "vendor-buyer", status: { in: ["pending_payment", "payment_superseded", "payment_failed"] } },
+      },
+    });
   });
 
-  it("fails closed for missing, expired or inactive attribution", async () => {
+  it.each([
+    ["an expired click", clickRow({ expiresAt: new Date("2026-08-06T00:00:00.000Z") })],
+    ["an inactive code", clickRow({ isActive: false })],
+    ["a held referrer account", clickRow({ ownerStatus: "held" })],
+    ["a disabled referrer account", clickRow({ ownerStatus: "disabled" })],
+    ["an invalid commission rate", clickRow({ commissionRateBps: 10_001 })],
+  ])("fails closed for %s", async (_label, row) => {
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(row);
+
+    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-1", buyer, capturedAt })).resolves.toBeNull();
+    expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
+    expect(db.platformReferralAttribution.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("fails closed without a click", async () => {
     await expect(capturePlatformReferralAttribution(db as never, { clickId: null, subscriptionId: "subscription-1", buyer })).resolves.toBeNull();
-
-    db.platformReferralClick.findUnique.mockResolvedValueOnce({
-      id: "click-1",
-      expiresAt: new Date("2026-08-06T00:00:00.000Z"),
-      referralCode: { id: "ref-code-1", code: "EDEN10", ownerUserId: "user-referrer", commissionRateBps: 1_000, isActive: true, owner: { memberships: [] } },
-    }).mockResolvedValueOnce({
-      id: "click-2",
-      expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-      referralCode: { id: "ref-code-1", code: "EDEN10", ownerUserId: "user-referrer", commissionRateBps: 1_000, isActive: false, owner: { memberships: [] } },
-    });
-
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-1", buyer, capturedAt: new Date("2026-08-07T00:00:00.000Z") })).resolves.toBeNull();
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-2", subscriptionId: "subscription-2", buyer, capturedAt: new Date("2026-08-07T00:00:00.000Z") })).resolves.toBeNull();
-    expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
+    expect(db.platformReferralClick.findUnique).not.toHaveBeenCalled();
   });
 
-  it("fails closed for an invalid future commission rate snapshot", async () => {
-    db.platformReferralClick.findUnique.mockResolvedValue({
-      id: "click-invalid-rate",
-      expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-      referralCode: { id: "ref-code-1", code: "EDEN10", ownerUserId: "user-referrer", commissionRateBps: 10_001, isActive: true, owner: { memberships: [] } },
-    });
-
-    await expect(capturePlatformReferralAttribution(db as never, {
-      clickId: "click-invalid-rate",
-      subscriptionId: "subscription-invalid-rate",
-      buyer,
-      capturedAt: new Date("2026-08-07T00:00:00.000Z"),
-    })).resolves.toBeNull();
-    expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
-  });
-
-  it("does not capture a self-referral by the buyer or by an owner of the buying vendor", async () => {
-    const validClick = (ownerUserId: string, memberships: { id: string }[]) => ({
-      id: "click-self",
-      expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-      referralCode: { id: "ref-code-1", code: "selfcode22", ownerUserId, commissionRateBps: 2_000, isActive: true, owner: { memberships } },
-    });
-    const capturedAt = new Date("2026-08-07T00:00:00.000Z");
-
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(validClick("user-buyer", []));
+  it("does not capture a self-referral by the buyer or by a finance role of the buying vendor", async () => {
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ ownerUserId: "user-buyer" }));
     await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
 
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(validClick("user-co-owner", [{ id: "member-co-owner" }]));
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ ownerUserId: "user-accountant", memberships: [{ id: "member-accountant" }] }));
     await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
 
     expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
-    // The owner lookup is bound to the buying vendor from the session.
+    // The role lookup is bound to the buying vendor from the session and covers every finance role.
     expect(db.platformReferralClick.findUnique).toHaveBeenCalledWith(expect.objectContaining({
-      include: { referralCode: { select: expect.objectContaining({
-        owner: { select: { memberships: { where: { vendorId: "vendor-buyer", role: "owner" }, select: { id: true }, take: 1 } } },
-      }) } },
+      select: expect.objectContaining({
+        referralCode: { select: expect.objectContaining({
+          owner: { select: { name: true, status: true, memberships: { where: { vendorId: "vendor-buyer", role: { in: ["owner", "admin", "accountant"] } }, select: { id: true }, take: 1 } } },
+        }) },
+      }),
     }));
   });
 
-  it("isSelfPlatformReferral counts only the buyer and owners of the buying vendor", () => {
-    expect(isSelfPlatformReferral({ ownerUserId: "user-buyer", ownsBuyerVendor: false }, buyer)).toBe(true);
-    expect(isSelfPlatformReferral({ ownerUserId: "user-other", ownsBuyerVendor: true }, buyer)).toBe(true);
-    expect(isSelfPlatformReferral({ ownerUserId: "user-other", ownsBuyerVendor: false }, buyer)).toBe(false);
+  it("does not capture for a vendor that already paid for a platform plan", async () => {
+    db.paymentTransaction.findFirst.mockResolvedValueOnce({ id: "paid-before" });
+
+    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
+    expect(db.paymentTransaction.findFirst).toHaveBeenCalledWith({
+      where: {
+        vendorId: "vendor-buyer",
+        status: { in: ["paid", "partially_refunded", "refunded"] },
+        OR: [{ purpose: "platform_subscription" }, { metadata: { path: ["billingPurpose"], equals: "platform_subscription_checkout" } }],
+      },
+      select: { id: true },
+    });
+    expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
+  });
+
+  it("does not capture for a vendor whose earlier referral became a subscription", async () => {
+    db.platformReferralAttribution.findFirst.mockResolvedValueOnce({ id: "attribution-earlier" });
+
+    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
+    expect(db.platformReferralAttribution.findFirst).toHaveBeenCalledWith({
+      where: { subscription: { vendorId: "vendor-buyer", status: { notIn: ["pending_payment", "payment_superseded", "payment_failed"] } } },
+      select: { id: true },
+    });
+    expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
+  });
+
+  it("reuses a click held by this vendor's unpaid selection but not one used elsewhere", async () => {
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "payment_superseded" } } }));
+    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-3", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
+
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "pending_payment" } } }));
+    await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
+
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "active" } } }));
+    await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
+  });
+
+  it("isSelfPlatformReferral counts the buyer and anyone who manages the buying vendor's money", () => {
+    expect(isSelfPlatformReferral({ ownerUserId: "user-buyer", managesBuyerVendor: false }, buyer)).toBe(true);
+    expect(isSelfPlatformReferral({ ownerUserId: "user-other", managesBuyerVendor: true }, buyer)).toBe(true);
+    expect(isSelfPlatformReferral({ ownerUserId: "user-other", managesBuyerVendor: false }, buyer)).toBe(false);
   });
 });

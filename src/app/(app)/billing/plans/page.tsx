@@ -10,13 +10,11 @@ import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
 import {
-  isSelfPlatformReferral,
+  evaluatePlatformReferralClick,
   PLATFORM_REFERRAL_COOKIE,
-  referralOwnerVendorOwnershipSelect,
-  type PlatformReferralBuyer,
+  type PlatformReferralClickStatus,
 } from "@/lib/platform-referral";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
-import { DirectEntryAttributionReset } from "@/components/direct-entry-attribution-reset";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form";
 import { payUniStagingPlanRetryPermit, payUniStagingPlanTestAllowed, payUniStagingPlanTestAvailability, PAYUNI_PRODUCTION_UPP_URL } from "@/lib/payuni-staging-plan-test";
@@ -26,6 +24,8 @@ function formatPlanCurrency(cents: number) {
   return formatCurrency(cents);
 }
 
+// `referral=1` may still arrive from /r/<code> and old links; it is ignored:
+// the referral comes only from the HttpOnly cookie (M-1).
 type BillingPlansSearchParams = { status?: string | string[]; error?: string | string[]; transactionId?: string | string[]; referral?: string | string[] };
 
 type BillingPlansPageProps = {
@@ -86,52 +86,45 @@ async function unresolvedStagingCheckoutCount(livePreview: boolean, owner: boole
 }
 
 type PlatformReferralPresentation = {
-  status: "recorded" | "expired" | "unrecorded" | "self";
+  status: PlatformReferralClickStatus;
   clickId: string | null;
   code: string | null;
+  /** Shown only for codes an administrator created; self-serve referrers stay anonymous (m-3). */
   ownerName: string | null;
 };
 
+/**
+ * Reads the referral cookie on every visit, not only right after /r/<code>:
+ * a new friend signs up or logs in first, and an owner may pass the MFA
+ * step-up, before choosing a plan (M-1). The cookie holds only a click id;
+ * the click's 30-day expiry, the code and the self-referral and first-purchase
+ * rules are all checked in the database, and the checkout checks them again.
+ */
 async function loadPlatformReferralPresentation(
-  referralContextRequested: boolean,
   session: { userId: string | undefined; vendorId: string },
 ): Promise<PlatformReferralPresentation> {
-  const buyer: PlatformReferralBuyer = { userId: session.userId ?? "", vendorId: session.vendorId };
-  const referralClickId = referralContextRequested ? (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null : null;
+  const referralClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
   if (!referralClickId) return { status: "unrecorded", clickId: null, code: null, ownerName: null };
-
-  const referralClick = await getDb().platformReferralClick.findUnique({
-    where: { id: referralClickId },
-    select: {
-      id: true,
-      expiresAt: true,
-      referralCode: {
-        select: {
-          code: true,
-          isActive: true,
-          ownerUserId: true,
-          owner: { select: { name: true, ...referralOwnerVendorOwnershipSelect(buyer.vendorId) } },
-        },
-      },
-    },
+  const { status, click } = await evaluatePlatformReferralClick(getDb(), {
+    clickId: referralClickId,
+    buyer: { userId: session.userId ?? "", vendorId: session.vendorId },
   });
-  if (!referralClick) return { status: "unrecorded", clickId: null, code: null, ownerName: null };
-  if (!referralClick.referralCode.isActive || referralClick.expiresAt <= new Date()) {
-    return { status: "expired", clickId: null, code: null, ownerName: null };
-  }
-  // Display only: the checkout applies the same rule again on the server.
-  if (isSelfPlatformReferral({
-    ownerUserId: referralClick.referralCode.ownerUserId,
-    ownsBuyerVendor: referralClick.referralCode.owner.memberships.length > 0,
-  }, buyer)) {
-    return { status: "self", clickId: null, code: null, ownerName: null };
-  }
+  if (status !== "recorded" || !click) return { status, clickId: null, code: null, ownerName: null };
   return {
-    status: "recorded",
-    clickId: referralClick.id,
-    code: referralClick.referralCode.code,
-    ownerName: referralClick.referralCode.owner.name,
+    status,
+    clickId: click.id,
+    code: click.referralCode.code,
+    ownerName: click.referralCode.selfServeOwnerUserId ? null : click.referralCode.owner.name,
   };
+}
+
+function unrecordedReferralMessage(status: PlatformReferralClickStatus) {
+  switch (status) {
+    case "expired": return "推薦連結已過期或已停用，未記錄推薦人。";
+    case "ineligible": return "你的商家已經付費使用過平台方案，或已經有推薦紀錄。推薦只算第一次購買，這次不會記錄推薦人，方案可以照常選購。";
+    case "used": return "這個推薦連結已經用在另一筆購買，未記錄推薦人。";
+    default: return "未記錄推薦人。";
+  }
 }
 
 function PlatformReferralAttributionCard({ presentation }: { presentation: PlatformReferralPresentation }) {
@@ -141,19 +134,21 @@ function PlatformReferralAttributionCard({ presentation }: { presentation: Platf
       {presentation.status === "recorded" ? (
         <dl className="mt-2 grid gap-1 text-sm text-violet-900 sm:grid-cols-3">
           <div><dt className="text-xs text-violet-700">推薦人 ID</dt><dd className="font-semibold">{presentation.code}</dd></div>
-          <div><dt className="text-xs text-violet-700">推薦人名稱</dt><dd className="font-semibold">{presentation.ownerName}</dd></div>
+          <div><dt className="text-xs text-violet-700">推薦人名稱</dt><dd className="font-semibold">{presentation.ownerName ?? "透過推薦連結"}</dd></div>
           <div><dt className="text-xs text-violet-700">歸因狀態</dt><dd className="font-semibold">已記錄</dd></div>
         </dl>
       ) : presentation.status === "self" ? (
-        <p className="mt-1 text-sm text-violet-900">這是你自己的推薦連結。自己購買方案不算推薦，不會記錄推薦人，方案可以照常選購。</p>
+        <p className="mt-1 text-sm text-violet-900">這是你自己（或你的商家負責帳務的成員）的推薦連結。自己購買方案不算推薦，不會記錄推薦人，方案可以照常選購。</p>
+      ) : presentation.status === "ineligible" || presentation.status === "used" ? (
+        <p className="mt-1 text-sm text-violet-900">{unrecordedReferralMessage(presentation.status)}</p>
       ) : (
         <>
-          <p className="mt-1 text-sm text-violet-900">{presentation.status === "expired" ? "推薦連結已過期，未記錄推薦人。" : "未記錄推薦人。"}</p>
+          <p className="mt-1 text-sm text-violet-900">{unrecordedReferralMessage(presentation.status)}</p>
           <p className="mt-1 text-xs text-violet-800">若要歸給推薦人，請重新點擊推薦人提供的官方連結；也可以向推薦人索取推薦人 ID 或請他重新傳送連結。</p>
         </>
       )}
       <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-        推薦佣金規則：每個新訂閱只計首次成功付款；續費不重複計算，退款／拒付依帳目回沖。
+        推薦佣金規則：只計商家第一次購買付費方案的首次成功付款；續費與之後換方案不計算，退款／拒付依帳目回沖。
       </p>
     </Card>
   );
@@ -215,8 +210,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const canManageBilling = member.role === "owner";
   const query = await queryPromise;
   const transactionId = queryValue(query.transactionId);
-  const referralContextRequested = queryValue(query.referral) === "1";
-  const referralPresentationPromise = loadPlatformReferralPresentation(referralContextRequested, { userId, vendorId: vendor.id });
+  const referralPresentationPromise = loadPlatformReferralPresentation({ userId, vendorId: vendor.id });
   const livePreview = process.env.VERCEL_ENV === "preview" && process.env.PAYUNI_ENV === "production";
   const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount] = await Promise.all([
     getDb().billingPlan.findMany({
@@ -250,7 +244,6 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
 
   return (
     <>
-      <DirectEntryAttributionReset isDirectEntry={referralPresentation.status !== "recorded"} />
        <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
       {canManageBilling ? <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(finance)} nextPath="/billing/plans" operation="選擇付費方案" /></div> : null}
       {status === "changed" ? (

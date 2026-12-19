@@ -4,17 +4,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
   payoutFindMany: vi.fn(),
+  codeFindMany: vi.fn(),
   createPlatformReferralPayoutBatchAction: vi.fn(),
   recordPlatformReferralPayoutOutcomeAction: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ platformReferralPayout: { findMany: mocks.payoutFindMany } }),
+  getDb: () => ({ platformReferralPayout: { findMany: mocks.payoutFindMany }, platformReferralCode: { findMany: mocks.codeFindMany } }),
 }));
 vi.mock("@/app/actions/platform-referral-payout-actions", () => ({
   createPlatformReferralPayoutBatchAction: mocks.createPlatformReferralPayoutBatchAction,
   recordPlatformReferralPayoutOutcomeAction: mocks.recordPlatformReferralPayoutOutcomeAction,
+  setPlatformReferralCodeActiveAction: vi.fn(),
 }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
@@ -39,6 +41,7 @@ const payout = (id: string, status: string, overrides: Record<string, unknown> =
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
+  mocks.codeFindMany.mockResolvedValue([]);
   mocks.payoutFindMany.mockResolvedValue([
     payout("ref-pending", "pending"),
     payout("ref-batched", "batched", { payoutBatch: { batchNumber: "PRP-202607-001" } }),
@@ -88,5 +91,31 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("尚無平台推薦應付款");
     expect(html).toContain("建立批次");
     expect(html).not.toContain("記錄已付款");
+  });
+
+  it("lists self-serve codes with owner email, status and attribution count, and offers deactivate / reactivate", async () => {
+    mocks.codeFindMany.mockResolvedValue([
+      { id: "code-on", code: "k7p3mx9qrt", isActive: true, createdAt: new Date("2026-12-19T00:00:00.000Z"), owner: { email: "referrer@example.test", status: "active" }, _count: { attributions: 3 } },
+      { id: "code-off", code: "zz23456789", isActive: false, createdAt: new Date("2026-12-18T00:00:00.000Z"), owner: { email: "held@example.test", status: "held" }, _count: { attributions: 0 } },
+    ]);
+
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+    // Only self-serve codes, newest first, bounded.
+    expect(mocks.codeFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { selfServeOwnerUserId: { not: null } },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 200,
+    }));
+    expect(html).toContain("自助推薦碼");
+    expect(html).toContain("k7p3mx9qrt");
+    expect(html).toContain("referrer@example.test");
+    expect(html).toContain("啟用中");
+    expect(html).toContain("已停用");
+    expect(html).toContain("擁有者帳號已停用");
+    expect(html).toContain('name="id" value="code-on"');
+    expect(html).toContain('name="active" value="false"');
+    expect(html).toContain('name="active" value="true"');
+    expect(html).toContain("重新啟用");
   });
 });

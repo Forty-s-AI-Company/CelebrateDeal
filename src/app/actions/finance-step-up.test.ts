@@ -97,6 +97,7 @@ import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-act
 import {
   createPlatformReferralPayoutBatchAction,
   recordPlatformReferralPayoutOutcomeAction,
+  setPlatformReferralCodeActiveAction,
 } from "@/app/actions/platform-referral-payout-actions";
 import { reviewSupportRefundHandoffAction } from "@/app/actions/support-case-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
@@ -194,6 +195,11 @@ const ENTRIES: EntryCase[] = [
     name: "createPlatformReferralPayoutBatchAction",
     nextPath: "/admin/billing/platform-referral-payouts",
     invoke: () => createPlatformReferralPayoutBatchAction(form({ monthKey: "2026-11", batchNumber: "PRP-2026-11-A" })),
+  },
+  {
+    name: "setPlatformReferralCodeActiveAction",
+    nextPath: "/admin/billing/platform-referral-payouts",
+    invoke: () => setPlatformReferralCodeActiveAction(form({ id: "referral-code-a", active: "false" })),
   },
   {
     name: "reviewSupportRefundHandoffAction",

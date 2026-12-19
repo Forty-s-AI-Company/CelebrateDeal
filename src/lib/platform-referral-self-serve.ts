@@ -19,10 +19,7 @@ const CREATE_ATTEMPTS = 5;
 export const PLATFORM_REFERRAL_DETAIL_LIMIT = 50;
 
 type SelfServeDb = Pick<PrismaClient, "platformReferralCode">;
-type DashboardDb = Pick<
-  PrismaClient,
-  "platformReferralCode" | "platformReferralCommission" | "platformReferralCommissionLedgerEntry" | "platformReferralPayout" | "$queryRaw"
->;
+type DashboardDb = Pick<PrismaClient, "platformReferralCode" | "$queryRaw">;
 
 export function generatePlatformReferralCode(pick: (max: number) => number = randomInt) {
   let code = "";
@@ -96,6 +93,9 @@ export async function getOrCreateSelfServePlatformReferralCode(
 
 export type PlatformReferralCommissionDisplayStatus = "recorded" | "processing" | "paid" | "reversed";
 
+/** Platform plans are charged in TWD; the totals add TWD commissions only (n-2). */
+export const PLATFORM_REFERRAL_TOTALS_CURRENCY = "TWD";
+
 export type PlatformReferralCommissionRow = {
   id: string;
   monthKey: string;
@@ -107,37 +107,71 @@ export type PlatformReferralCommissionRow = {
   reversedCents: number;
   status: PlatformReferralCommissionDisplayStatus;
   partiallyReversed: boolean;
+  /** A chargeback was opened and has no outcome yet. */
+  disputeOpen: boolean;
 };
 
 export type PlatformReferralDashboard = {
   code: SelfServePlatformReferralCode | null;
   referredVendorCount: number;
+  /** Vendors with at least one commission that was not fully refunded, charged back or voided (m-4). */
   paidVendorCount: number;
+  /** TWD only. */
   totals: Record<PlatformReferralCommissionDisplayStatus, number>;
+  /** Commissions in another currency: listed in the details, left out of the totals. */
+  otherCurrencyCommissionCount: number;
   commissionCount: number;
   rows: PlatformReferralCommissionRow[];
 };
 
-function payoutBucket(payoutStatus: string | undefined): Exclude<PlatformReferralCommissionDisplayStatus, "reversed"> {
-  if (payoutStatus === "paid") return "paid";
-  if (payoutStatus === "batched") return "processing";
-  return "recorded";
+/**
+ * Display status of one commission. The payout status is the owner's payout
+ * for the commission's month: the payout read model is per owner and month
+ * and keeps no link to single commissions (docs/domain-workflows.md, known
+ * limitation n-3); a month that is batched or paid cannot take new
+ * commissions (syncPlatformReferralPayoutsForMonth refuses).
+ */
+const DISPLAY_STATUS_SQL = Prisma.sql`
+  CASE
+    WHEN per."status" = 'void' OR (per."net" <= 0 AND per."reversed" > 0) THEN 'reversed'
+    WHEN p."status" = 'paid' THEN 'paid'
+    WHEN p."status" = 'batched' THEN 'processing'
+    ELSE 'recorded'
+  END`;
+
+function perCommissionSql(userId: string) {
+  return Prisma.sql`
+    SELECT c."id", c."vendorId", c."currency", c."status", c."monthKey",
+      COALESCE(SUM(l."amountCents"), 0)::bigint AS "net",
+      COALESCE(SUM(CASE WHEN l."amountCents" < 0 THEN -l."amountCents" ELSE 0 END), 0)::bigint AS "reversed"
+    FROM "PlatformReferralCommission" c
+    LEFT JOIN "PlatformReferralCommissionLedgerEntry" l ON l."platformReferralCommissionId" = c."id"
+    WHERE c."ownerUserId" = ${userId}
+    GROUP BY c."id"`;
 }
 
-function sumsByCommission(groups: { platformReferralCommissionId: string; _sum: { amountCents: number | null } }[]) {
-  return new Map(groups.map((group) => [group.platformReferralCommissionId, group._sum.amountCents ?? 0]));
-}
+type TotalsRow = { currency: string; bucket: PlatformReferralCommissionDisplayStatus; netCents: bigint; reversedCents: bigint; count: number };
+type DetailRow = {
+  id: string;
+  monthKey: string;
+  currency: string;
+  commissionAmountCents: number;
+  net: bigint;
+  reversed: bigint;
+  bucket: PlatformReferralCommissionDisplayStatus;
+  disputeOpen: boolean;
+};
 
 /**
  * The signed-in user's referral results. Counts and money cover every
  * referral code the user owns (self-serve or created by an administrator),
- * because commissions are recorded per owner. Nothing about the referred
- * merchants is returned except how many there are: no names, emails, phones
- * or vendor ids.
+ * because commissions are recorded per owner. Totals and counts are added up
+ * in the database; only the newest PLATFORM_REFERRAL_DETAIL_LIMIT rows are
+ * read (n-4). Nothing about the referred merchants is returned except how
+ * many there are: no names, emails, phones or vendor ids.
  */
 export async function loadPlatformReferralDashboard(db: DashboardDb, userId: string): Promise<PlatformReferralDashboard> {
-  const ownCommission = { ownerUserId: userId } satisfies Prisma.PlatformReferralCommissionWhereInput;
-  const [code, referredRows, paidRows, commissions, netGroups, reversedGroups, payouts] = await Promise.all([
+  const [code, referredRows, paidRows, totalsRows, detailRows] = await Promise.all([
     findSelfServePlatformReferralCode(db, userId),
     db.$queryRaw<{ count: number }[]>(Prisma.sql`
       SELECT COUNT(DISTINCT s."vendorId")::int AS "count"
@@ -145,48 +179,63 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       JOIN "VendorSubscription" s ON s."id" = a."subscriptionId"
       WHERE a."ownerUserId" = ${userId}`),
     db.$queryRaw<{ count: number }[]>(Prisma.sql`
-      SELECT COUNT(DISTINCT c."vendorId")::int AS "count"
-      FROM "PlatformReferralCommission" c
-      WHERE c."ownerUserId" = ${userId}`),
-    db.platformReferralCommission.findMany({
-      where: ownCommission,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      select: { id: true, monthKey: true, currency: true, status: true, commissionAmountCents: true },
-    }),
-    db.platformReferralCommissionLedgerEntry.groupBy({
-      by: ["platformReferralCommissionId"],
-      where: { commission: ownCommission },
-      _sum: { amountCents: true },
-    }),
-    db.platformReferralCommissionLedgerEntry.groupBy({
-      by: ["platformReferralCommissionId"],
-      where: { commission: ownCommission, amountCents: { lt: 0 } },
-      _sum: { amountCents: true },
-    }),
-    db.platformReferralPayout.findMany({ where: { ownerUserId: userId }, select: { monthKey: true, status: true } }),
+      SELECT COUNT(DISTINCT per."vendorId")::int AS "count"
+      FROM (${perCommissionSql(userId)}) per
+      WHERE per."status" <> 'void' AND per."net" > 0`),
+    db.$queryRaw<TotalsRow[]>(Prisma.sql`
+      SELECT per."currency" AS "currency", ${DISPLAY_STATUS_SQL} AS "bucket",
+        SUM(GREATEST(per."net", 0))::bigint AS "netCents",
+        SUM(per."reversed")::bigint AS "reversedCents",
+        COUNT(*)::int AS "count"
+      FROM (${perCommissionSql(userId)}) per
+      LEFT JOIN "PlatformReferralPayout" p ON p."ownerUserId" = ${userId} AND p."monthKey" = per."monthKey"
+      GROUP BY 1, 2`),
+    db.$queryRaw<DetailRow[]>(Prisma.sql`
+      SELECT per."id", per."monthKey", per."currency", c."commissionAmountCents",
+        per."net", per."reversed", ${DISPLAY_STATUS_SQL} AS "bucket",
+        EXISTS (
+          SELECT 1 FROM "PlatformReferralCommissionLedgerEntry" o
+          WHERE o."platformReferralCommissionId" = per."id" AND o."entryType" = 'dispute_opened'
+            AND NOT EXISTS (
+              SELECT 1 FROM "PlatformReferralCommissionLedgerEntry" t
+              WHERE t."platformReferralCommissionId" = per."id" AND t."disputeCaseId" = o."disputeCaseId"
+                AND t."entryType" IN ('dispute_released', 'dispute_lost')
+            )
+        ) AS "disputeOpen"
+      FROM (${perCommissionSql(userId)}) per
+      JOIN "PlatformReferralCommission" c ON c."id" = per."id"
+      LEFT JOIN "PlatformReferralPayout" p ON p."ownerUserId" = ${userId} AND p."monthKey" = per."monthKey"
+      ORDER BY c."createdAt" DESC, c."id" DESC
+      LIMIT ${PLATFORM_REFERRAL_DETAIL_LIMIT}`),
   ]);
 
-  const net = sumsByCommission(netGroups);
-  const reversed = sumsByCommission(reversedGroups);
-  const payoutStatusByMonth = new Map(payouts.map((payout) => [payout.monthKey, payout.status]));
-  // Platform plans are charged in TWD only, so the totals add every row.
   const totals: Record<PlatformReferralCommissionDisplayStatus, number> = { recorded: 0, processing: 0, paid: 0, reversed: 0 };
-  const rows: PlatformReferralCommissionRow[] = commissions.map((commission) => {
-    const netCents = Math.max(0, net.get(commission.id) ?? 0);
-    const reversedCents = Math.abs(reversed.get(commission.id) ?? 0);
-    const fullyReversed = commission.status === "void" || (netCents === 0 && reversedCents > 0);
-    const status = fullyReversed ? "reversed" : payoutBucket(payoutStatusByMonth.get(commission.monthKey));
-    if (status !== "reversed") totals[status] += netCents;
-    totals.reversed += reversedCents;
+  let commissionCount = 0;
+  let otherCurrencyCommissionCount = 0;
+  for (const row of totalsRows) {
+    commissionCount += row.count;
+    if (row.currency !== PLATFORM_REFERRAL_TOTALS_CURRENCY) {
+      // Never add another currency into a TWD total.
+      otherCurrencyCommissionCount += row.count;
+      continue;
+    }
+    if (row.bucket !== "reversed") totals[row.bucket] += Number(row.netCents);
+    totals.reversed += Number(row.reversedCents);
+  }
+
+  const rows: PlatformReferralCommissionRow[] = detailRows.map((row) => {
+    const netCents = Math.max(0, Number(row.net));
+    const reversedCents = Number(row.reversed);
     return {
-      id: commission.id,
-      monthKey: commission.monthKey,
-      currency: commission.currency,
-      originalCents: commission.commissionAmountCents,
+      id: row.id,
+      monthKey: row.monthKey,
+      currency: row.currency,
+      originalCents: row.commissionAmountCents,
       netCents,
       reversedCents,
-      status,
-      partiallyReversed: !fullyReversed && reversedCents > 0,
+      status: row.bucket,
+      partiallyReversed: row.bucket !== "reversed" && reversedCents > 0,
+      disputeOpen: row.disputeOpen,
     };
   });
 
@@ -195,7 +244,8 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
     referredVendorCount: referredRows[0]?.count ?? 0,
     paidVendorCount: paidRows[0]?.count ?? 0,
     totals,
-    commissionCount: rows.length,
-    rows: rows.slice(0, PLATFORM_REFERRAL_DETAIL_LIMIT),
+    otherCurrencyCommissionCount,
+    commissionCount,
+    rows,
   };
 }

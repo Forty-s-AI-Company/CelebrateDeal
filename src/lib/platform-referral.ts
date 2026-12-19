@@ -1,8 +1,14 @@
 import { Prisma } from "@prisma/client";
+import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
 
 export const PLATFORM_REFERRAL_COOKIE = "celebratedeal_platform_referral";
 export const PLATFORM_REFERRAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+/**
+ * The cookie only carries the id of a server-recorded click; the 30-day
+ * window is the click's database `expiresAt`, which nothing extends. Only
+ * `/r/<code>` sets it, so no query parameter can name or replace a referrer.
+ */
 export function platformReferralCookieOptions(request: Request) {
   return {
     httpOnly: true,
@@ -15,16 +21,31 @@ export function platformReferralCookieOptions(request: Request) {
 
 type PlatformReferralDb = Pick<
   Prisma.TransactionClient,
-  "platformReferralCode" | "platformReferralClick" | "platformReferralAttribution"
+  "platformReferralCode" | "platformReferralClick" | "platformReferralAttribution" | "paymentTransaction"
 >;
 
+const ACTIVE_USER_STATUS = "active";
+
+/**
+ * Plan selections that never became a paid subscription: a checkout still
+ * waiting for payment, one replaced by a later selection, or one whose
+ * payment setup failed. Their attribution does not count as the vendor's
+ * referral and is released when the vendor selects a plan again.
+ */
+export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", "payment_superseded", "payment_failed"] as const;
+
+/** Payment transaction states that prove money was received at least once. */
+const PAID_PAYMENT_TRANSACTION_STATUSES = ["paid", "partially_refunded", "refunded"] as const;
+const PLATFORM_PLAN_BILLING_PURPOSE = "platform_subscription_checkout";
+
 export async function recordPlatformReferralClick(
-  db: PlatformReferralDb,
+  db: Pick<Prisma.TransactionClient, "platformReferralCode" | "platformReferralClick">,
   input: { code: string; visitorId: string; landingPath: string; now?: Date },
 ) {
   const now = input.now ?? new Date();
+  // A code whose owner account is held or disabled records nothing (m-5).
   const code = await db.platformReferralCode.findFirst({
-    where: { code: input.code, isActive: true },
+    where: { code: input.code, isActive: true, owner: { status: ACTIVE_USER_STATUS } },
     select: { id: true },
   });
   if (!code) return null;
@@ -46,31 +67,145 @@ export async function recordPlatformReferralClick(
 export type PlatformReferralBuyer = { userId: string; vendorId: string };
 
 /**
- * Self-referral rule (owner decision 2026-12): a referrer earns nothing from
- * their own purchase. The referral does not count when the code's owner is
- * the user selecting the plan, or an owner of the buying vendor (any
- * membership status). Other roles in the buying vendor (for example a
- * referrer added later as support staff) are not treated as self-referral.
+ * Self-referral rule (owner decisions 2026-12): a referrer earns nothing from
+ * a purchase they control. The referral does not count when the code's owner
+ * is the user selecting the plan, or holds a role in the buying vendor that
+ * can manage its money (VENDOR_FINANCE_ROLES: owner, admin, accountant), in
+ * any membership status. Other roles (support, editors) still count.
+ * A second account with no membership cannot be detected here; payouts check
+ * the referrer's and buyer's identity and payout account by hand
+ * (docs/domain-workflows.md).
  */
 export function isSelfPlatformReferral(
-  referrer: { ownerUserId: string; ownsBuyerVendor: boolean },
+  referrer: { ownerUserId: string; managesBuyerVendor: boolean },
   buyer: PlatformReferralBuyer,
 ) {
-  return referrer.ownerUserId === buyer.userId || referrer.ownsBuyerVendor;
+  return referrer.ownerUserId === buyer.userId || referrer.managesBuyerVendor;
 }
 
-/** Selects whether the code owner is an owner of `vendorId` without loading other members. */
-export function referralOwnerVendorOwnershipSelect(vendorId: string) {
+/** Selects the code owner's account status and whether they hold a finance role in `vendorId`. */
+export function referralOwnerBuyerVendorRoleSelect(vendorId: string) {
   return {
-    memberships: { where: { vendorId, role: "owner" }, select: { id: true }, take: 1 },
+    status: true,
+    memberships: {
+      where: { vendorId, role: { in: [...VENDOR_FINANCE_ROLES] } },
+      select: { id: true },
+      take: 1,
+    },
   } satisfies Prisma.UserSelect;
+}
+
+function referralClickSelect(vendorId: string) {
+  return {
+    id: true,
+    expiresAt: true,
+    referralCode: {
+      select: {
+        id: true,
+        code: true,
+        ownerUserId: true,
+        commissionRateBps: true,
+        isActive: true,
+        selfServeOwnerUserId: true,
+        owner: { select: { name: true, ...referralOwnerBuyerVendorRoleSelect(vendorId) } },
+      },
+    },
+    attribution: { select: { subscription: { select: { vendorId: true, status: true } } } },
+  } satisfies Prisma.PlatformReferralClickSelect;
+}
+
+export type PlatformReferralClickWithCode = Prisma.PlatformReferralClickGetPayload<{
+  select: ReturnType<typeof referralClickSelect>;
+}>;
+
+/**
+ * - recorded: this purchase will be attributed to the click's referrer.
+ * - expired: the click is past its 30 days, the code was deactivated, or its
+ *   owner's account is no longer active.
+ * - self: see isSelfPlatformReferral.
+ * - ineligible: the vendor already paid for a platform plan, or already has
+ *   a referral that became a subscription (only a vendor's first purchase is
+ *   referred; changing plans later earns nothing new).
+ * - used: this click already belongs to another vendor's or a paid purchase.
+ * - unrecorded: no click.
+ */
+export type PlatformReferralClickStatus = "recorded" | "expired" | "self" | "ineligible" | "used" | "unrecorded";
+
+const UNPAID_STATUSES: readonly string[] = UNPAID_PLATFORM_SUBSCRIPTION_STATUSES;
+
+/** Whether the vendor ever paid for a platform plan (refunded payments included). */
+export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferralDb, "paymentTransaction">, vendorId: string) {
+  const paid = await db.paymentTransaction.findFirst({
+    where: {
+      vendorId,
+      status: { in: [...PAID_PAYMENT_TRANSACTION_STATUSES] },
+      OR: [
+        { purpose: "platform_subscription" },
+        // The demo provider records purpose "demo"; the checkout metadata still names the plan purchase.
+        { metadata: { path: ["billingPurpose"], equals: PLATFORM_PLAN_BILLING_PURPOSE } },
+      ],
+    },
+    select: { id: true },
+  });
+  return paid !== null;
+}
+
+/**
+ * Read-only decision shared by the plan page (what it shows) and the
+ * checkout (what it stores), so both apply the same rules. Every fact is read
+ * from the database; the buyer comes from the session.
+ */
+export async function evaluatePlatformReferralClick(
+  db: PlatformReferralDb,
+  input: { clickId: string | null | undefined; buyer: PlatformReferralBuyer; now?: Date },
+): Promise<{ status: PlatformReferralClickStatus; click: PlatformReferralClickWithCode | null }> {
+  if (!input.clickId || input.clickId.length > 64) return { status: "unrecorded", click: null };
+  const now = input.now ?? new Date();
+  const click = await db.platformReferralClick.findUnique({
+    where: { id: input.clickId },
+    select: referralClickSelect(input.buyer.vendorId),
+  });
+  if (!click) return { status: "unrecorded", click: null };
+  const code = click.referralCode;
+  if (
+    !code.isActive
+    || code.owner.status !== ACTIVE_USER_STATUS
+    || click.expiresAt <= now
+    || !Number.isSafeInteger(code.commissionRateBps)
+    || code.commissionRateBps < 0
+    || code.commissionRateBps > 10_000
+  ) return { status: "expired", click: null };
+  if (isSelfPlatformReferral({
+    ownerUserId: code.ownerUserId,
+    managesBuyerVendor: code.owner.memberships.length > 0,
+  }, input.buyer)) return { status: "self", click: null };
+
+  const heldBy = click.attribution?.subscription;
+  if (heldBy && (heldBy.vendorId !== input.buyer.vendorId || !UNPAID_STATUSES.includes(heldBy.status))) {
+    return { status: "used", click: null };
+  }
+
+  const [paidPlan, earlierReferral] = await Promise.all([
+    platformReferralVendorHasPaidPlan(db, input.buyer.vendorId),
+    db.platformReferralAttribution.findFirst({
+      where: { subscription: { vendorId: input.buyer.vendorId, status: { notIn: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } } },
+      select: { id: true },
+    }),
+  ]);
+  if (paidPlan || earlierReferral) return { status: "ineligible", click: null };
+  return { status: "recorded", click };
 }
 
 /**
  * Captures only server-validated referral facts. This is attribution evidence,
  * not a commission accrual: a plan selection has no payment proof yet.
- * A self-referral (see isSelfPlatformReferral) is not captured; the plan
- * purchase itself continues unchanged.
+ * Nothing is captured unless evaluatePlatformReferralClick says "recorded";
+ * the plan purchase itself continues unchanged.
+ *
+ * The checkout calls this after it marked the vendor's older pending plan
+ * selections as superseded. Attributions of those unpaid selections are
+ * released here (as a failed checkout releases its own), so choosing another
+ * plan before paying keeps the referral instead of losing it.
  */
 export async function capturePlatformReferralAttribution(
   db: PlatformReferralDb,
@@ -82,34 +217,19 @@ export async function capturePlatformReferralAttribution(
   },
 ) {
   if (!input.clickId) return null;
-  const capturedAt = input.capturedAt ?? new Date();
-  const click = await db.platformReferralClick.findUnique({
-    where: { id: input.clickId },
-    include: {
-      referralCode: {
-        select: {
-          id: true,
-          code: true,
-          ownerUserId: true,
-          commissionRateBps: true,
-          isActive: true,
-          owner: { select: referralOwnerVendorOwnershipSelect(input.buyer.vendorId) },
-        },
-      },
+  const { status, click } = await evaluatePlatformReferralClick(db, {
+    clickId: input.clickId,
+    buyer: input.buyer,
+    now: input.capturedAt ?? new Date(),
+  });
+  if (status !== "recorded" || !click) return null;
+
+  await db.platformReferralAttribution.deleteMany({
+    where: {
+      subscriptionId: { not: input.subscriptionId },
+      subscription: { vendorId: input.buyer.vendorId, status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } },
     },
   });
-  if (
-    !click
-    || !click.referralCode.isActive
-    || click.expiresAt <= capturedAt
-    || !Number.isSafeInteger(click.referralCode.commissionRateBps)
-    || click.referralCode.commissionRateBps < 0
-    || click.referralCode.commissionRateBps > 10_000
-  ) return null;
-  if (isSelfPlatformReferral({
-    ownerUserId: click.referralCode.ownerUserId,
-    ownsBuyerVendor: click.referralCode.owner.memberships.length > 0,
-  }, input.buyer)) return null;
 
   return db.platformReferralAttribution.upsert({
     where: { subscriptionId: input.subscriptionId },

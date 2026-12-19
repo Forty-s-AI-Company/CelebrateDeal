@@ -1,4 +1,4 @@
-import { createPlatformReferralPayoutBatchAction, recordPlatformReferralPayoutOutcomeAction } from "@/app/actions/platform-referral-payout-actions";
+import { createPlatformReferralPayoutBatchAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction } from "@/app/actions/platform-referral-payout-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
@@ -6,6 +6,75 @@ import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+
+/** Newest self-serve codes shown on this page; older ones are still enforced, just not listed. */
+const SELF_SERVE_CODE_LIST_LIMIT = 200;
+
+async function loadSelfServeReferralCodes() {
+  return getDb().platformReferralCode.findMany({
+    where: { selfServeOwnerUserId: { not: null } },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: SELF_SERVE_CODE_LIST_LIMIT,
+    select: {
+      id: true,
+      code: true,
+      isActive: true,
+      createdAt: true,
+      owner: { select: { email: true, status: true } },
+      _count: { select: { attributions: true } },
+    },
+  });
+}
+
+type SelfServeReferralCodeRow = Awaited<ReturnType<typeof loadSelfServeReferralCodes>>[number];
+
+function SelfServeReferralCodes({ codes }: { codes: SelfServeReferralCodeRow[] }) {
+  return (
+    <Card className="mb-6 overflow-x-auto p-0">
+      <div className="px-5 pt-5">
+        <h2 className="font-semibold text-slate-950">自助推薦碼</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          使用者自己在「推薦朋友」頁取得的推薦碼（最新 {SELF_SERVE_CODE_LIST_LIMIT} 組）。停用後不再記錄新點擊與新歸因；擁有者帳號停用時也一樣，且不再產生新佣金。已記帳的佣金不會變動，撥款前仍要人工核對。
+        </p>
+      </div>
+      {codes.length === 0 ? (
+        <p className="px-5 py-5 text-sm text-slate-500">還沒有使用者取得自助推薦碼。</p>
+      ) : (
+        <table className="mt-4 w-full min-w-[880px] text-sm">
+          <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">推薦碼</th><th className="px-5 py-3">擁有者 Email</th><th className="px-5 py-3">建立時間</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">歸因數</th><th className="px-5 py-3">操作</th></tr></thead>
+          <tbody className="divide-y divide-border">
+            {codes.map((code) => (
+              <tr key={code.id} className="align-top">
+                <td className="px-5 py-4 font-mono font-semibold text-slate-950">{code.code}</td>
+                <td className="px-5 py-4 text-slate-700">{code.owner.email}</td>
+                <td className="px-5 py-4 text-slate-500">{formatDateTime(code.createdAt)}</td>
+                <td className="px-5 py-4">
+                  <span className="flex flex-wrap gap-1">
+                    <Badge tone={code.isActive ? "green" : "gray"}>{code.isActive ? "啟用中" : "已停用"}</Badge>
+                    {code.owner.status !== "active" ? <Badge tone="orange">擁有者帳號已停用</Badge> : null}
+                  </span>
+                </td>
+                <td className="px-5 py-4 tabular-nums text-slate-700">{code._count.attributions}</td>
+                <td className="px-5 py-4">
+                  <form action={setPlatformReferralCodeActiveAction}>
+                    <CsrfField />
+                    <input type="hidden" name="id" value={code.id} />
+                    <input type="hidden" name="active" value={code.isActive ? "false" : "true"} />
+                    {code.isActive ? (
+                      <FormSubmitButton pendingChildren="停用中…" pendingMessage="正在停用這組自助推薦碼，請勿重複送出。" confirmDestructive confirmMessage={`確認停用推薦碼 ${code.code}？停用後朋友點連結不會再記錄推薦，已記帳的佣金不受影響。`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">停用</FormSubmitButton>
+                    ) : (
+                      <FormSubmitButton pendingChildren="啟用中…" pendingMessage="正在重新啟用這組自助推薦碼，請勿重複送出。" confirmMessage={`確認重新啟用推薦碼 ${code.code}？`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">重新啟用</FormSubmitButton>
+                    )}
+                  </form>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
 
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
@@ -21,10 +90,13 @@ export default async function AdminPlatformReferralPayoutsPage({
 }) {
   await requireFinanceAdmin();
   const { error } = await searchParams;
-  const payouts = await getDb().platformReferralPayout.findMany({
-    orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
-    include: { owner: true, payoutBatch: true },
-  });
+  const [payouts, selfServeCodes] = await Promise.all([
+    getDb().platformReferralPayout.findMany({
+      orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
+      include: { owner: true, payoutBatch: true },
+    }),
+    loadSelfServeReferralCodes(),
+  ]);
   const open = payouts.filter((payout) => payout.status === "pending" || payout.status === "batched");
   const openAmount = open.reduce((sum, payout) => sum + payout.finalAmountCents, 0);
 
@@ -51,6 +123,8 @@ export default async function AdminPlatformReferralPayoutsPage({
           <FormSubmitButton pendingChildren="建立中…" pendingMessage="正在同步平台推薦帳目並建立出款批次，請勿重複送出。" className="h-10 rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">建立批次</FormSubmitButton>
         </form>
       </Card>
+
+      <SelfServeReferralCodes codes={selfServeCodes} />
 
       {payouts.length === 0 ? (
         <EmptyState title="尚無平台推薦應付款" description="先同步平台推薦佣金帳目，系統才會建立 推薦人與月份的彙總資料。" />
