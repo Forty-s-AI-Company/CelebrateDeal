@@ -6,6 +6,7 @@ import {
   exhaustedPaidRecoveryBlocker,
   findExhaustedPaidRecoveryPaymentStatus,
   isExhaustedPaymentWebhookEvent,
+  isPaymentWebhookEventInProgress,
   isRecoverableExhaustedPaidEvent,
   releaseFailedExhaustedRecoveryClaim,
 } from "@/lib/payment-webhook-exhausted-recovery";
@@ -45,6 +46,17 @@ describe("exhausted paid-event recovery rules (F-5)", () => {
     [{ status: "needs_manual_reconciliation", retryCount: 5 }, false],
   ] as const)("treats %o as exhausted: %s", (overrides, expected) => {
     expect(isExhaustedPaymentWebhookEvent(event(overrides))).toBe(expected);
+  });
+
+  it.each([
+    ["retrying", true],
+    ["exhausted", false],
+    ["failed", false],
+    ["received", false],
+    ["processed", false],
+    ["needs_manual_reconciliation", false],
+  ] as const)("treats an event in status %s as held by another caller: %s", (status, expected) => {
+    expect(isPaymentWebhookEventInProgress(event({ status }))).toBe(expected);
   });
 
   it("offers recovery only for a provable paid event", () => {

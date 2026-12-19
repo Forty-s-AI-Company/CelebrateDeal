@@ -22,13 +22,24 @@ vi.mock("next/server", async (original) => ({
 // it writes anything, like an exhausted connection pool; otherwise the real pipeline runs.
 // `afterCommit` instead lets the pipeline commit and then fails, like a
 // post-commit step (e-invoice reconciliation, audit write) throwing.
-const outage = vi.hoisted(() => ({ active: false, afterCommit: false }));
+// `beforePipeline` runs once, after a caller holds its claim and before its
+// pipeline starts, so a test can place another caller exactly in that window.
+const outage = vi.hoisted(() => ({
+  active: false,
+  afterCommit: false,
+  beforePipeline: null as null | (() => Promise<void>),
+}));
 vi.mock("@/lib/payment-webhooks", async (original) => {
   const actual = await original<typeof import("@/lib/payment-webhooks")>();
   return {
     ...actual,
     processPaymentWebhook: async (...args: Parameters<typeof actual.processPaymentWebhook>) => {
       if (outage.active) throw new Error("synthetic transient outage: connection pool exhausted");
+      const hook = outage.beforePipeline;
+      if (hook) {
+        outage.beforePipeline = null;
+        await hook();
+      }
       const result = await actual.processPaymentWebhook(...args);
       if (outage.afterCommit) throw new Error("synthetic post-commit failure: e-invoice service unavailable");
       return result;
@@ -178,6 +189,7 @@ beforeEach(() => {
   provider.during = null;
   outage.active = false;
   outage.afterCommit = false;
+  outage.beforePipeline = null;
   monitoring.captureOperationalError.mockClear();
 });
 
@@ -1070,6 +1082,58 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(await db.affiliateCommissionLedgerEntry.count({ where: { vendorId: t.vendor.id } })).toBe(3);
     expect((await db.product.findUniqueOrThrow({ where: { id: t.product.id } })).inventory).toBe(7);
     expect(await db.automationExecutionLog.count({ where: { vendorId: t.vendor.id, status: "completed" } })).toBe(3);
+  });
+
+  // CI flake 2026-12-19: the administrator read the event while the
+  // reconciler's recovery claim held it (`retrying`, retryCount 6, past the
+  // limit of 5) and got `blocked: not_exhausted`. Another path is booking it,
+  // so the honest answer is `claimed_elsewhere`; in that window the
+  // administrator neither writes, claims nor books anything.
+  it("tells an administrator the event is claimed elsewhere while the reconciler's recovery holds it", async () => {
+    const t = await tenant("exhausted-admin-during-reconcile");
+    const c = await checkout(t);
+    const exhausted = await exhaustPaidNotify(c);
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+
+    let admin: Awaited<ReturnType<typeof recoverExhaustedPaidWebhookEvent>> | undefined;
+    let held: { status: string; retryCount: number } | undefined;
+    outage.beforePipeline = async () => {
+      const event = await db.webhookEvent.findUniqueOrThrow({ where: { id: exhausted.id } });
+      held = { status: event.status, retryCount: event.retryCount };
+      admin = await recoverExhaustedPaidWebhookEvent({ webhookEventId: exhausted.id, actorId: "platform-admin-synthetic" });
+      // A PayUni redelivery in the same window is refused and changes nothing.
+      expect((await paidNotify(c.orderNumber, c.tradeNo)).status).toBe(503);
+    };
+
+    expect(await reconcile()).toMatchObject({ paid: 1, errors: 0 });
+
+    expect(held).toEqual({ status: "retrying", retryCount: 6 });
+    expect(admin).toEqual({ status: "claimed_elsewhere" });
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
+    expect(await paidOrderEvents(t, c)).toBe(1);
+    expect(await db.affiliateCommission.count({ where: { vendorId: t.vendor.id } })).toBe(1);
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: exhausted.id } })).resolves.toMatchObject({ status: "processed", retryCount: 6 });
+    // Only the reconciler's booking is on record; the administrator wrote no audit row.
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } } });
+    expect(audits.map((row) => [row.action, row.actorLabel])).toEqual([["payment_webhook_exhausted_recovered", "job:payment-reconcile"]]);
+  });
+
+  it("still blocks an administrator on a failed paid event that has automatic retries left", async () => {
+    const t = await tenant("failed-retries-left");
+    const c = await checkout(t);
+    outage.active = true;
+    expect((await paidNotify(c.orderNumber, c.tradeNo)).status).toBe(500);
+    outage.active = false;
+    const failed = await db.webhookEvent.findUniqueOrThrow({ where: { provider_eventId: { provider: "payuni", eventId: `${c.tradeNo}:1` } } });
+    expect(failed.status).toBe("failed");
+    expect(failed.retryCount).toBeLessThan(failed.maxRetries);
+
+    await expect(recoverExhaustedPaidWebhookEvent({ webhookEventId: failed.id, actorId: "platform-admin-synthetic" }))
+      .resolves.toEqual({ status: "blocked", reason: "not_exhausted" });
+
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("pending");
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: failed.id } })).resolves.toMatchObject({ status: "failed", retryCount: failed.retryCount });
+    expect(await db.auditLog.count({ where: { targetId: failed.id, action: { startsWith: "payment_webhook_exhausted_" } } })).toBe(0);
   });
 
   it("hands a recovery that fails again back as exhausted and retries it at the next due query", async () => {
