@@ -83,6 +83,7 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 - `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。
 - owner 需在 staging 的 Sentry 專案為 `webhook_retry_requires_attention` 建立告警規則（通知到值班信箱或 Slack）。
 - 處理方式：用 `eventId`／`orderNumber` 在後台找到交易，向 PayUni 查實際付款狀態；已付款就人工補庫存或走退款，並在付款事件 SOP 記錄。
+- **`exhausted` 的已付款事件（金流資金審查 F-5，暫時性故障用完重試）**：不必改資料庫。`PAYMENT_RECONCILE_ENABLED=true` 時，補單排程查到 PayUni 已付款且金額相符就會自動重新入帳（AuditLog `payment_webhook_exhausted_recovered`）。沒開補單、或想立即處理時：平台財務到 `/admin/billing/webhooks/<eventId>`，先在 PayUni 後台確認已付款且金額相符，勾選確認後按「重新入帳」（需 15 分鐘內的 MFA 驗證，會寫稽核紀錄）。兩者都走一般入帳流程；商品已售完或訂單已過期時照晚到付款規則建立售完退款工作，不會直接開通。金額或商家對不上時不會入帳，頁面會說明原因；交易已經入帳（已付款、部分退款、已退款）時頁面不顯示按鈕，只說明已入帳。看到 AuditLog `payment_webhook_exhausted_recovery_post_commit_failed`（或告警 `exhausted_recovery_post_commit`）表示款項已入帳、只有入帳後的步驟（例如電子發票）失敗：不要再重新入帳，請工程確認後續步驟。細節見 `docs/domain-workflows.md`〈付款通知遺失時的主動查詢（A-2 05）〉的「重試用盡的已付款事件」。
 
 ### 3.2 webhook-retry 回應裡的 `paymentPaidCatchup`（Q-10）
 

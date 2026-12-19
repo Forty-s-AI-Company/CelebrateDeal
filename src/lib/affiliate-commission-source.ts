@@ -13,6 +13,9 @@
  *   rather than hidden in the UI.
  * - No other downline detail is exposed: no name, email, buyer, order number
  *   or commission base.
+ * - Team upline commission is disabled (D-35): new payments only create level-0
+ *   commissions. Upline rows written before that stay as history and are
+ *   still labelled here; nothing is deleted or rewritten.
  */
 export type AffiliateCommissionSource =
   | { kind: "direct" }

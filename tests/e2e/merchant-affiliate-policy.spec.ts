@@ -67,21 +67,24 @@ test("manager publishes tiers; original checkout survives policy edit; partner r
     expect((await db.merchantAffiliateSalesCounter.findUniqueOrThrow({ where: { vendorId_affiliateId: { vendorId: vendor.id, affiliateId: affiliate.id } } })).quantity).toBe(BigInt(2));
     // Two real successive submissions retain controlled policy fields without a reload.
     await page.goto("/affiliates/policy");
-    await page.getByRole("button", { name: "新增上線層級", exact: true }).click();
+    // 團隊上線佣金已停用（D-35）：畫面不可有上線層級設定。
+    await expect(page.getByRole("button", { name: "新增上線層級", exact: true })).toHaveCount(0);
+    await expect(page.getByLabel("第 1 層佣金（%）", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "新增商品佣金", exact: true }).click();
-    await page.getByLabel("第 1 層佣金（%）", { exact: true }).fill("8");
+    await page.getByLabel("第 2 階直接佣金（%）", { exact: true }).fill("8");
     await page.getByLabel("佣金商品 1", { exact: true }).selectOption(product.id);
     await page.getByLabel("商品 1 佣金（%）", { exact: true }).fill("12");
     for (const revision of [3, 4]) {
       await page.getByRole("button", { name: "發布佣金政策", exact: true }).click();
       await expect.poll(async () => (await db.merchantAffiliatePolicyState.findUniqueOrThrow({ where: { vendorId: vendor.id } })).revision).toBe(revision);
-      await expect(page.getByLabel("第 1 層佣金（%）", { exact: true })).toHaveValue("8");
+      await expect(page.getByLabel("第 2 階直接佣金（%）", { exact: true })).toHaveValue("8");
       await expect(page.getByLabel("佣金商品 1", { exact: true })).toHaveValue(product.id);
       await expect(page.getByLabel("商品 1 佣金（%）", { exact: true })).toHaveValue("12");
     }
     await page.reload();
-    await expect(page.getByLabel("第 1 層佣金（%）", { exact: true })).toHaveValue("8");
+    await expect(page.getByLabel("第 2 階直接佣金（%）", { exact: true })).toHaveValue("8");
     await expect(page.getByLabel("商品 1 佣金（%）", { exact: true })).toHaveValue("12");
+    await expect(page.getByRole("button", { name: "新增上線層級", exact: true })).toHaveCount(0);
 
   } finally { await staleContext.close(); await partnerContext.close(); await db.$disconnect(); }
 });

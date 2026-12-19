@@ -40,6 +40,7 @@ import {
   type CommerceOrderPii,
 } from "@/lib/commerce-order-pii";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
+import { registrationProjectForCheckoutProducts, registrationTeamLeadMatchesCourse } from "@/lib/checkout-registration-project";
 import { captureTrackingBrowserContext } from "@/lib/tracking-browser-context";
 import { freezeMerchantAffiliateCheckout, MerchantAffiliatePolicyConflict, MerchantAffiliatePolicyDenied } from "@/lib/merchant-affiliate-policy-service";
 import { assertPostPurchaseCreditReplay, consumePostPurchaseCredit, postPurchaseCreditQuoteHash, postPurchaseRequestCookies,
@@ -990,8 +991,19 @@ export async function POST(request: Request) {
   // A same-vendor cookie must not attribute one project's Funnel to another.
   const registrationMatchesProject = !funnel || formSubmission?.live?.projectId === funnel.projectId;
   const attributedRegistration = registrationMatchesProject ? formSubmission : null;
-  const formSubmissionId = attributedRegistration?.id;
-  const projectId = funnel?.projectId ?? attributedRegistration?.live?.projectId ?? undefined;
+  const coursePolicySnapshot = coursePolicySnapshotFromProduct(product);
+  // M1: the paid webhook refuses a course split whose team F differs from the
+  // course's F, after the buyer was charged. A registration whose team lead
+  // names another F therefore keeps its live attribution (sourceLiveId) but is
+  // not carried as the team lead (formSubmissionId) for this course purchase.
+  const formSubmissionId = attributedRegistration
+    && registrationTeamLeadMatchesCourse(attributedRegistration.teamAttribution, { vendorId: parsed.data.vendorId, coursePolicySnapshot })
+    ? attributedRegistration.id : undefined;
+  // Outside a Funnel the registration's project only books the order (F1): it
+  // applies when every product in the order is linked to it, and is resolved in
+  // the order transaction, never used as a product filter. The registration's
+  // live attribution stays either way (a Live may sell products outside its project).
+  const registrationProjectId = funnel ? undefined : attributedRegistration?.live?.projectId ?? undefined;
   const saleBearer = flashSaleBearerFromRequest(request);
   const saleQuote = postPurchaseQuote ? null : await resolveFlashSaleQuote(db, saleBearer, parsed.data).then((quote) => {
     assertFlashSaleAdmission(admission.offerHash, quote);
@@ -1006,7 +1018,6 @@ export async function POST(request: Request) {
   // data can contain a forged referralCode and must never affect the transaction
   // or payment-provider metadata.
   const referralCode = affiliateAttribution?.referralCode;
-  const coursePolicySnapshot = coursePolicySnapshotFromProduct(product);
   const promotion = await resolveCheckoutPromotion(request, parsed.data, {
     product, orderBumpProduct, exclusiveOffer: Boolean(saleQuote || postPurchaseQuote),
   });
@@ -1060,6 +1071,10 @@ export async function POST(request: Request) {
         metadata: transactionMetadata,
       },
       createCommerceOrder: async (tx, createdTransaction, reservedRevisions) => {
+        const projectId = funnel?.projectId ?? await registrationProjectForCheckoutProducts(tx, {
+          vendorId: parsed.data.vendorId, projectId: registrationProjectId,
+          productIds: orderBumpProduct ? [product.id, orderBumpProduct.id] : [product.id],
+        });
         const commerceOrder = await createCommerceOrderForCheckout(tx, {
           vendorId: parsed.data.vendorId,
           productId: product.id,
@@ -1267,6 +1282,7 @@ async function verifiedLiveRegistrationFromRequest(request: Request, vendorId: s
       form: { vendorId },
       live: { is: { vendorId } },
     },
-    select: { id: true, liveId: true, live: { select: { projectId: true } } },
+    select: { id: true, liveId: true, live: { select: { projectId: true } },
+      teamAttribution: { select: { vendorId: true, contentOwnerMembershipId: true } } },
   });
 }

@@ -148,6 +148,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "recordAffiliatePayoutOutcomeAction",
   "recordCoursePayoutOutcomeAction",
   "recordPlatformReferralPayoutOutcomeAction",
+  "recoverExhaustedPaidWebhookAction",
   "refundPaymentTransactionAction",
   "regenerateRecoveryCodesAction",
   "registerAction",

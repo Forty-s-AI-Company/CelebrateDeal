@@ -3,12 +3,12 @@ import { act } from "react";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup, renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MerchantAffiliateTerms } from "@/lib/affiliate-tier-policy";
+import { parseMerchantAffiliateTerms, type MerchantAffiliateTerms } from "@/lib/affiliate-tier-policy";
 import { MerchantAffiliatePolicyForm } from "./merchant-affiliate-policy-form";
 const mocks = vi.hoisted(() => ({ save: vi.fn() }));
 vi.mock("@/app/actions/merchant-affiliate-policy-actions", () => ({ saveMerchantAffiliatePolicyAction: mocks.save }));
 
-const baseTerms: MerchantAffiliateTerms = { schemaVersion: 1, currency: "TWD", maxTotalBps: 10000, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 1000 }], uplines: [{ level: 1, rateBps: 500 }], productOverrides: [{ productId: "first", rateBps: 1000 }] };
+const baseTerms: MerchantAffiliateTerms = { schemaVersion: 1, currency: "TWD", maxTotalBps: 10000, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 1000 }], uplines: [], productOverrides: [{ productId: "first", rateBps: 1000 }] };
 const products = [{ id: "first", name: "商品一" }, { id: "second", name: "商品二" }];
 
 let container: HTMLDivElement;
@@ -36,10 +36,10 @@ const click = async (name: string) => { await act(async () => { [...container.qu
 const submit = async () => { await act(async () => { container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); }); };
 
 describe("merchant policy continuous publishing", () => {
-  it("retains edited upline, product and rate after action success and the next publish", async () => {
+  it("retains edited product and rate after action success and the next publish", async () => {
     mocks.save.mockImplementation(async (_previous, data: FormData) => ({ message: "已發布", revision: Number(data.get("expectedRevision")) + 1 }));
     await render();
-    await setValue(control("uplineRate-0"), "8"); await setValue(control("overrideRate-u0"), "12"); await setValue(control("overrideProduct-u0"), "second");
+    await setValue(control("tierRate-0"), "8"); await setValue(control("overrideRate-u0"), "12"); await setValue(control("overrideProduct-u0"), "second");
     expect(field("overrideProduct").value).toBe("second");
     // 選單的標籤只含標籤文字（不包住選單，選項文字不會算進名稱）。
     const select = control("overrideProduct-u0") as HTMLSelectElement;
@@ -48,21 +48,37 @@ describe("merchant policy continuous publishing", () => {
     for (const revision of [2, 3]) {
       await submit();
       expect(field("expectedRevision").value).toBe(String(revision));
-      expect(field("uplineRate").value).toBe("8"); expect(field("overrideRate").value).toBe("12"); expect(field("overrideProduct").value).toBe("second");
-      expect(control("uplineRate-0").value).toBe("8"); expect(control("overrideRate-u0").value).toBe("12");
+      expect(field("tierRate").value).toBe("8"); expect(field("overrideRate").value).toBe("12"); expect(field("overrideProduct").value).toBe("second");
+      expect(control("tierRate-0").value).toBe("8"); expect(control("overrideRate-u0").value).toBe("12");
       const submitted = mocks.save.mock.lastCall![1] as FormData;
-      expect(submitted.get("uplineRate")).toBe("8"); expect(submitted.get("overrideRate")).toBe("12"); expect(submitted.get("overrideProduct")).toBe("second");
+      expect(submitted.get("tierRate")).toBe("8"); expect(submitted.has("uplineRate")).toBe(false); expect(submitted.get("overrideRate")).toBe("12"); expect(submitted.get("overrideProduct")).toBe("second");
     }
+  });
+});
+
+describe("團隊上線佣金已停用（D-35）", () => {
+  it("畫面沒有上線層級設定；舊政策的上線層級不顯示也不送出", async () => {
+    mocks.save.mockResolvedValue({ message: "已發布", revision: 2 });
+    const legacy = parseMerchantAffiliateTerms({ ...baseTerms, uplines: [{ level: 1, rateBps: 500 }, { level: 2, rateBps: 300 }] });
+    await render(legacy);
+    expect(container.querySelector("#policy-uplines")).toBeNull();
+    expect(container.querySelector('[data-policy-field^="uplineRate"]')).toBeNull();
+    expect(container.querySelector('[name="uplineRate"]')).toBeNull();
+    expect([...container.querySelectorAll("button")].map(button => button.textContent)).not.toContain("新增上線層級");
+    expect(container.textContent).not.toContain("團隊上線佣金");
+    expect(container.textContent).not.toContain("最多八層");
+    await submit();
+    expect((mocks.save.mock.lastCall![1] as FormData).has("uplineRate")).toBe(false);
   });
 });
 
 describe("比例以百分比顯示，送出值不經浮點", () => {
   it("已發布的 bps 顯示為最短百分比，輸入框沒有 name，送出值由隱藏欄位帶出", async () => {
-    await render({ ...baseTerms, maxTotalBps: 3333, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 1005 }], uplines: [{ level: 1, rateBps: 1050 }] });
+    await render({ ...baseTerms, maxTotalBps: 3333, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 1005 }], productOverrides: [{ productId: "first", rateBps: 1050 }] });
     expect(control("maxTotalPercent").value).toBe("33.33");
     expect(control("tierRate-0").value).toBe("10.05");
-    expect(control("uplineRate-0").value).toBe("10.5");
-    for (const key of ["maxTotalPercent", "tierRate-0", "uplineRate-0", "overrideRate-u0"]) {
+    expect(control("overrideRate-u0").value).toBe("10.5");
+    for (const key of ["maxTotalPercent", "tierRate-0", "overrideRate-u0"]) {
       expect(control(key).hasAttribute("name")).toBe(false);
       expect(control(key).getAttribute("inputmode")).toBe("decimal");
       expect(control(key).getAttribute("pattern")).toBe("0*\\d{1,3}(\\.\\d{1,2})?|\\.\\d{1,2}");
@@ -98,7 +114,7 @@ describe("hydrate 前（SSR）", () => {
     const html = renderToStaticMarkup(<MerchantAffiliatePolicyForm initial={{ ...baseTerms, tiers: [{ minQuantity: 1, maxQuantity: 9, rateBps: 1234 }, { minQuantity: 10, maxQuantity: null, rateBps: 2050 }] }} revision={1} csrfToken="synthetic" csrfFieldName="_csrf" products={products} />);
     const doc = new DOMParser().parseFromString(html, "text/html");
     const rateInputs = [...doc.querySelectorAll<HTMLInputElement>('[data-policy-field*="Rate"], [data-policy-field="maxTotalPercent"]')];
-    expect(rateInputs).toHaveLength(5);
+    expect(rateInputs).toHaveLength(4);
     for (const input of rateInputs) {
       expect(input.hasAttribute("readonly")).toBe(true);
       expect(input.hasAttribute("name")).toBe(false);
@@ -178,32 +194,33 @@ describe("欄位層級錯誤", () => {
 
   it("超過 100% 與總上限：錯誤標在對應的比例欄位，焦點移到第一個", async () => {
     await render();
-    await setValue(control("uplineRate-0"), "150");
+    await setValue(control("overrideRate-u0"), "150");
     await submit();
     expect(mocks.save).not.toHaveBeenCalled();
-    expect(control("uplineRate-0").getAttribute("aria-invalid")).toBe("true");
-    expect(document.activeElement).toBe(control("uplineRate-0"));
-    const describedBy = control("uplineRate-0").getAttribute("aria-describedby")!.split(" ");
+    expect(control("overrideRate-u0").getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(control("overrideRate-u0"));
+    const describedBy = control("overrideRate-u0").getAttribute("aria-describedby")!.split(" ");
     expect(describedBy.map(id => document.getElementById(id)?.textContent)).toContain("請填 0 到 100 的數字，最多兩位小數。");
-    await setValue(control("uplineRate-0"), "95.01");
+    await setValue(control("overrideRate-u0"), "10");
+    await setValue(control("maxTotalPercent"), "9.99");
     expect(control("maxTotalPercent").getAttribute("aria-invalid")).toBe("true");
-    expect(container.querySelector("[data-form-error-summary]")!.textContent).toContain("佣金總比例上限：最高直接佣金 10% 加上線合計 95.01%，超過上限 100%。");
+    expect(container.querySelector("[data-form-error-summary]")!.textContent).toContain("佣金總比例上限：最高直接佣金 10%，超過上限 9.99%。");
   });
 
   it("摘要的每一則錯誤都是連到那一列欄位的連結，點擊後聚焦該欄位", async () => {
     await render({ ...baseTerms, tiers: [{ minQuantity: 1, maxQuantity: 10, rateBps: 1000 }, { minQuantity: 11, maxQuantity: null, rateBps: 1500 }] });
     await setValue(control("tierStart-1"), "12");
-    await setValue(control("uplineRate-0"), "150");
+    await setValue(control("overrideRate-u0"), "150");
     await submit();
     const links = [...container.querySelectorAll<HTMLAnchorElement>("[data-form-error-summary] a[data-field-link]")];
     expect(links.map(link => [link.getAttribute("href"), link.textContent])).toEqual([
       ["#policy-field-tierStart-1", "第 2 階起始件數：要接續上一階，填 11。"],
-      ["#policy-field-uplineRate-0", "第 1 層佣金：請填 0 到 100 的數字，最多兩位小數。"],
+      ["#policy-field-overrideRate-u0", "商品 1佣金：請填 0 到 100 的數字，最多兩位小數。"],
     ]);
     for (const link of links) expect(container.querySelector(link.getAttribute("href")!)).toBe(control(link.getAttribute("data-field-link")!));
     expect(document.activeElement).toBe(control("tierStart-1"));
     await act(async () => { links[1]!.click(); });
-    expect(document.activeElement).toBe(control("uplineRate-0"));
+    expect(document.activeElement).toBe(control("overrideRate-u0"));
   });
 
   it("瀏覽器原生驗證擋下時（不會觸發 submit）同樣標出欄位與摘要，焦點交給瀏覽器", async () => {
@@ -374,21 +391,22 @@ describe("篩選框按 Enter", () => {
 
 describe("佣金試算", () => {
   it("依目前表單設定試算，修改設定後即時更新；設定不合法時不顯示金額", async () => {
-    await render({ schemaVersion: 1, currency: "TWD", maxTotalBps: 3000, tiers: [{ minQuantity: 1, maxQuantity: 10, rateBps: 1000 }, { minQuantity: 11, maxQuantity: null, rateBps: 2000 }], uplines: [{ level: 1, rateBps: 500 }], productOverrides: [] });
+    await render({ schemaVersion: 1, currency: "TWD", maxTotalBps: 3000, tiers: [{ minQuantity: 1, maxQuantity: 10, rateBps: 1000 }, { minQuantity: 11, maxQuantity: null, rateBps: 2000 }], uplines: [], productOverrides: [] });
     const estimate = container.querySelector("#policy-estimate")!;
     expect(estimate.closest("form")).toBeNull();
     const inputs = [...estimate.querySelectorAll("input")];
     expect(inputs.every(input => !input.hasAttribute("name"))).toBe(true);
     await setValue(inputs[0]!, "15"); await setValue(inputs[1]!, "100");
     expect(estimate.querySelector('[data-estimate-level="0"]')!.textContent).toBe("NT$200.00");
-    expect(estimate.querySelector('[data-estimate-level="1"]')!.textContent).toBe("NT$75.00");
-    expect(estimate.querySelector("[data-estimate-total]")!.textContent).toBe("NT$275.00");
+    expect(estimate.querySelector('[data-estimate-level="1"]')).toBeNull();
+    expect(estimate.textContent).not.toContain("上線");
+    expect(estimate.querySelector("[data-estimate-total]")!.textContent).toBe("NT$200.00");
     expect(estimate.textContent).toContain("第 1–10 件 10%、第 11–15 件 20%");
     expect(estimate.textContent).toContain("僅供估算，實際依結算為準");
 
     await setValue(control("tierRate-1"), "25");
     expect(estimate.querySelector('[data-estimate-level="0"]')!.textContent).toBe("NT$225.00");
-    await setValue(control("tierRate-1"), "26");
+    await setValue(control("tierRate-1"), "31");
     expect(estimate.querySelector("[data-commission-estimate]")!.getAttribute("data-commission-estimate")).toBe("invalid-policy");
     expect(estimate.querySelector("[data-estimate-total]")).toBeNull();
   });

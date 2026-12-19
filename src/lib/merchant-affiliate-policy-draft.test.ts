@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calculateMerchantAffiliatePlan } from "./affiliate-tier-policy";
+import { calculateMerchantAffiliatePlan, parseMerchantAffiliateTerms } from "./affiliate-tier-policy";
 import { merchantAffiliatePolicyFromForm } from "./merchant-affiliate-policy-form";
 import { bpsToPercentText } from "./percent-bps";
 import {
@@ -16,7 +16,7 @@ function serverParse(draft: MerchantAffiliatePolicyDraft) {
 }
 
 function draft(partial: Partial<MerchantAffiliatePolicyDraft> = {}): MerchantAffiliatePolicyDraft {
-  return { maxTotalPercent: "100", tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "10" }], uplines: [], overrides: [], ...partial };
+  return { maxTotalPercent: "100", tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "10" }], overrides: [], ...partial };
 }
 
 /** 固定種子的亂數，失敗時可重現。 */
@@ -46,11 +46,10 @@ describe("送出值與伺服器解析一致", () => {
   });
 
   it.each(["", "12.345", "100.01", "150", "-1", "1e1", "１２", " 12", "abc", "."])("不合法的 %j：用戶端標錯，伺服器也必定拒絕（不會變成另一個合法比例）", (text) => {
-    for (const field of ["maxTotal", "tier", "upline", "override"] as const) {
+    for (const field of ["maxTotal", "tier", "override"] as const) {
       const value = draft({
         maxTotalPercent: field === "maxTotal" ? text : "100",
         tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: field === "tier" ? text : "10" }],
-        uplines: field === "upline" ? [{ ratePercent: text }] : [],
         overrides: field === "override" ? [{ uiId: 0, productId: "p1", ratePercent: text }] : [],
       });
       expect(Object.keys(validatePolicyDraft(value)).length).toBeGreaterThan(0);
@@ -59,13 +58,22 @@ describe("送出值與伺服器解析一致", () => {
   });
 
   it("已發布的條款載入草稿後原樣送回", () => {
-    const terms = { schemaVersion: 1 as const, currency: "TWD" as const, maxTotalBps: 3333, tiers: [{ minQuantity: 1, maxQuantity: 9, rateBps: 1005 }, { minQuantity: 10, maxQuantity: null, rateBps: 1050 }], uplines: [{ level: 1, rateBps: 1 }, { level: 2, rateBps: 99 }], productOverrides: [{ productId: "p1", rateBps: 2050 }] };
+    const terms = { schemaVersion: 1 as const, currency: "TWD" as const, maxTotalBps: 3333, tiers: [{ minQuantity: 1, maxQuantity: 9, rateBps: 1005 }, { minQuantity: 10, maxQuantity: null, rateBps: 1050 }], uplines: [] as [], productOverrides: [{ productId: "p1", rateBps: 2050 }] };
     const loaded = draftFromTerms(terms);
     expect(loaded.tiers.map(tier => tier.ratePercent)).toEqual(["10.05", "10.5"]);
     expect(loaded.maxTotalPercent).toBe("33.33");
     const result = serverParse(loaded);
     expect(result.ok && result.terms).toEqual(terms);
     expect(draftToTerms(loaded)).toEqual(terms);
+  });
+
+  it("舊政策的上線層級不會帶進草稿，重新送出時一律是 0 層（D-35）", () => {
+    const legacy = parseMerchantAffiliateTerms({ schemaVersion: 1, currency: "TWD", maxTotalBps: 3333, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 1005 }], uplines: [{ level: 1, rateBps: 1 }, { level: 2, rateBps: 99 }], productOverrides: [] });
+    const loaded = draftFromTerms(legacy);
+    expect(loaded).not.toHaveProperty("uplines");
+    expect(policyDraftWireEntries(loaded).some(([name]) => name === "uplineRate")).toBe(false);
+    const result = serverParse(loaded);
+    expect(result.ok && result.terms.uplines).toEqual([]);
   });
 });
 
@@ -111,9 +119,9 @@ describe("欄位錯誤定位到具體列", () => {
   });
 
   it("超過總上限：標在總上限欄位，並排在第一個", () => {
-    const errors = validatePolicyDraft(draft({ maxTotalPercent: "20", tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "15" }], uplines: [{ ratePercent: "3" }, { ratePercent: "2.01" }], overrides: [{ uiId: 0, productId: "", ratePercent: "1" }] }));
+    const errors = validatePolicyDraft(draft({ maxTotalPercent: "20", tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "20.01" }], overrides: [{ uiId: 0, productId: "", ratePercent: "1" }] }));
     expect(Object.keys(errors)).toEqual(["maxTotalPercent", "overrideProduct-u0"]);
-    expect(errors.maxTotalPercent!.message).toBe("最高直接佣金 15% 加上線合計 5.01%，超過上限 20%。");
+    expect(errors.maxTotalPercent!.message).toBe("最高直接佣金 20.01%，超過上限 20%。");
   });
 });
 
@@ -141,7 +149,6 @@ describe("用戶端檢查與伺服器驗證對大量隨機草稿結果一致", (
       const value: MerchantAffiliatePolicyDraft = {
         maxTotalPercent: random() < 0.1 ? pick(rates) : pick(["100", "50", "30", "25.5"]),
         tiers,
-        uplines: Array.from({ length: Math.floor(random() * 4) }, () => ({ ratePercent: random() < 0.15 ? pick(rates) : String(Math.floor(random() * 8)) })),
         overrides: Array.from({ length: Math.floor(random() * 4) }, (_, uiId) => ({ uiId, productId: pick(["p1", "p2", "p3", ""]), ratePercent: random() < 0.15 ? pick(rates) : String(Math.floor(random() * 20)) })),
       };
       const clientOk = Object.keys(validatePolicyDraft(value)).length === 0;
@@ -165,7 +172,6 @@ describe("佣金試算重用伺服器的 calculateMerchantAffiliatePlan", () => 
   const twoTiers = draft({
     maxTotalPercent: "30",
     tiers: [{ minQuantity: "1", maxQuantity: "10", ratePercent: "10" }, { minQuantity: "11", maxQuantity: "", ratePercent: "20" }],
-    uplines: [{ ratePercent: "5" }, { ratePercent: "2.5" }],
     overrides: [{ uiId: 0, productId: "p1", ratePercent: "15" }],
   });
   const input = (partial: Partial<CommissionEstimateInput>): CommissionEstimateInput => ({ quantity: "1", unitPrice: "100", soldBefore: "0", productId: "", ...partial });
@@ -176,23 +182,23 @@ describe("佣金試算重用伺服器的 calculateMerchantAffiliatePlan", () => 
 
   it("跨階梯：先前 8 件，再賣 4 件、每件 NT$100 → 第 9–10 件 10%、第 11–12 件 20%", () => {
     const estimate = estimateMerchantAffiliateCommission(draftToTerms(twoTiers), input({ quantity: "4", soldBefore: "8" }));
-    expect(amounts(estimate)).toEqual({ levels: [6000, 2000, 1000], total: 9000 });
+    expect(amounts(estimate)).toEqual({ levels: [6000], total: 6000 });
     if (estimate.kind === "ok") expect(summarizeEstimateRates(estimate.plan)).toEqual([{ from: "9", to: "10", rateBps: 1000 }, { from: "11", to: "12", rateBps: 2000 }]);
   });
 
-  it("商品佣金取代階梯直接佣金，上線比例不變", () => {
-    expect(amounts(estimateMerchantAffiliateCommission(draftToTerms(twoTiers), input({ quantity: "2", productId: "p1" })))).toEqual({ levels: [3000, 1000, 500], total: 4500 });
+  it("商品佣金取代階梯直接佣金，只有推廣者本人領佣金", () => {
+    expect(amounts(estimateMerchantAffiliateCommission(draftToTerms(twoTiers), input({ quantity: "2", productId: "p1" })))).toEqual({ levels: [3000], total: 3000 });
   });
 
   it("捨入與伺服器相同：整筆四捨五入一次，餘數分給最大餘數", () => {
-    const terms = draftToTerms(draft({ tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "3.33" }], uplines: [{ ratePercent: "1.67" }] }));
-    // 每件 NT$0.10：直接 3 × 10 × 333 = 9990、上線 3 × 10 × 167 = 5010，合計 (15000 + 5000) / 10000 = 2 分，各分 1 分。
-    expect(amounts(estimateMerchantAffiliateCommission(terms, input({ quantity: "3", unitPrice: "0.1" })))).toEqual({ levels: [1, 1], total: 2 });
+    const terms = draftToTerms(draft({ tiers: [{ minQuantity: "1", maxQuantity: "", ratePercent: "16.67" }] }));
+    // 每件 NT$0.10：3 × 10 × 1667 = 50010，(50010 + 5000) / 10000 = 5 分（5.001 四捨五入）。
+    expect(amounts(estimateMerchantAffiliateCommission(terms, input({ quantity: "3", unitPrice: "0.1" })))).toEqual({ levels: [5], total: 5 });
   });
 
   it("多組案例與「表單送出 → 伺服器解析 → 伺服器計算」逐分相同", () => {
     const random = mulberry32(7);
-    const drafts = [twoTiers, draft({ maxTotalPercent: "100", tiers: [{ minQuantity: "1", maxQuantity: "3", ratePercent: "33.33" }, { minQuantity: "4", maxQuantity: "", ratePercent: "0.01" }], uplines: [{ ratePercent: "16.67" }, { ratePercent: "0.01" }, { ratePercent: "49.99" }] })];
+    const drafts = [twoTiers, draft({ maxTotalPercent: "100", tiers: [{ minQuantity: "1", maxQuantity: "3", ratePercent: "33.33" }, { minQuantity: "4", maxQuantity: "", ratePercent: "0.01" }] })];
     let compared = 0;
     for (const value of drafts) {
       const server = serverParse(value);
@@ -203,7 +209,7 @@ describe("佣金試算重用伺服器的 calculateMerchantAffiliatePlan", () => 
         const grossCents = twdTextToCents(trial.unitPrice)! * Number(trial.quantity);
         const expected = calculateMerchantAffiliatePlan({
           terms: server.terms, qualifiedQuantityBefore: trial.soldBefore, netReferenceAmountCents: grossCents,
-          recipients: [{ affiliateId: "a0", level: 0 }, ...server.terms.uplines.map(level => ({ affiliateId: `a${level.level}`, level: level.level }))],
+          recipients: [{ affiliateId: "a0", level: 0 }],
           lines: [{ productId: trial.productId || ESTIMATE_NO_PRODUCT_ID, quantity: Number(trial.quantity), amountCents: grossCents }],
         });
         expect(amounts(estimate)).toEqual({ levels: expected.recipients.map(recipient => recipient.amountCents), total: expected.commissionAmountCents });

@@ -156,7 +156,7 @@ useEffect(() => { if (errorVersion) focusFirstInvalidField(formRef.current); }, 
 
 ## 聯盟佣金政策表單
 
-[merchant-affiliate-policy-form.tsx](../../src/components/merchant-affiliate-policy-form.tsx) 分成總上限、成交件數階梯、團隊上線佣金、商品直接佣金四段，旁邊是唯讀的[佣金試算](../../src/components/merchant-affiliate-commission-estimate.tsx)。
+[merchant-affiliate-policy-form.tsx](../../src/components/merchant-affiliate-policy-form.tsx) 分成總上限、成交件數階梯、商品直接佣金三段（團隊上線佣金依 D-35 停用），旁邊是唯讀的[佣金試算](../../src/components/merchant-affiliate-commission-estimate.tsx)。
 
 - 欄位錯誤：[merchant-affiliate-policy-draft.ts](../../src/lib/merchant-affiliate-policy-draft.ts) 的 `validatePolicyDraft` 依伺服器規則逐欄定位（第幾階、第幾層、哪一列商品、總上限），測試以大量隨機草稿比對它與伺服器解析的結果一致。發布前有錯就不送出，`FormErrorSummary` 的連結直接聚焦那一列的欄位。
 - 試算：直接呼叫伺服器結算用的 `calculateMerchantAffiliatePlan`，捨入完全相同；試算放在 `<form>` 外，輸入都沒有 `name`。畫面標示「僅供估算，實際依結算為準」（實際依每筆付款、團隊關係與退款計算）。

@@ -46,6 +46,13 @@ describe("merchant commission policy authenticated actions", () => {
     }
     expect(mocks.publish).not.toHaveBeenCalled();
   });
+  it("explains that team upline commission is disabled when an upline field is posted directly", async () => {
+    for (const value of ["5", "0"]) {
+      const data = form(); data.append("uplineRate", value);
+      expect(await saveMerchantAffiliatePolicyAction(previous, data)).toEqual({ message: "團隊上線佣金已停用，只能設定推廣者本人的直接佣金。", revision: null });
+    }
+    expect(mocks.publish).not.toHaveBeenCalled();
+  });
   it("preserves conflict and unexpected failure boundaries", async () => {
     mocks.publish.mockRejectedValueOnce(new MerchantAffiliatePolicyConflict("Synthetic stale CAS"));
     expect(await saveMerchantAffiliatePolicyAction(previous, form())).toMatchObject({ revision: null, message: "政策已由其他人變更，請重新整理後確認最新設定。" });

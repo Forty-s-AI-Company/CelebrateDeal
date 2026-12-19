@@ -65,7 +65,7 @@ export function MerchantAffiliateCommissionEstimate({ terms, products }: {
       {result.kind === "ok" ? <>
         <dl className="grid gap-1">
           {result.plan.recipients.map(recipient => <div key={recipient.level} className="flex justify-between gap-3">
-            <dt>{recipient.level === 0 ? "推廣者（直接）" : `第 ${recipient.level} 層上線`}</dt>
+            <dt>推廣者（直接）</dt>
             <dd className="font-semibold tabular-nums" data-estimate-level={recipient.level}>{money(recipient.amountCents)}</dd>
           </div>)}
           <div className="flex justify-between gap-3 border-t border-slate-200 pt-1">
@@ -76,6 +76,6 @@ export function MerchantAffiliateCommissionEstimate({ terms, products }: {
         <p className="text-xs text-slate-600">訂單金額 {money(result.plan.grossAmountCents)}；{summarizeEstimateRates(result.plan).map(segment => `第 ${segment.from === segment.to ? segment.from : `${segment.from}–${segment.to}`} 件 ${bpsToPercentText(segment.rateBps)}%`).join("、")}。</p>
       </> : null}
     </div>
-    <p className="text-xs text-slate-600">僅供估算，實際依結算為準。試算把 {MAX_ESTIMATE_QUANTITY} 件以內視為同一筆付款、假設每一層上線都有人；實際依每筆付款分別計算與四捨五入，退款與團隊關係也會影響金額。</p>
+    <p className="text-xs text-slate-600">僅供估算，實際依結算為準。試算把 {MAX_ESTIMATE_QUANTITY} 件以內視為同一筆付款；實際依每筆付款分別計算與四捨五入，退款也會影響金額。</p>
   </section>;
 }

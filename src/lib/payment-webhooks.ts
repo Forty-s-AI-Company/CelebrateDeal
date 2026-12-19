@@ -109,8 +109,61 @@ function affiliateClickIdFromMetadata(metadata: unknown) {
 
 type TeamConversionAttributionDb = Pick<
   Prisma.TransactionClient,
-  "teamLeadAttribution" | "teamClickAttribution" | "teamConversionAttribution"
+  "teamLeadAttribution" | "teamClickAttribution" | "teamConversionAttribution" | "teamMembership" | "courseCommissionAllocation"
 >;
+
+/**
+ * The promoter G a course allocation may pay: still an ACTIVE member of the
+ * attribution's team in the same vendor. Shared by the attribution choice and
+ * the allocation guard so both read the same rule in one transaction.
+ */
+function activeCoursePromoterWhere(input: { vendorId: string; teamId: string; promoterMembershipId: string }) {
+  return {
+    vendorId: input.vendorId,
+    id: input.promoterMembershipId,
+    teamId: input.teamId,
+    status: "ACTIVE",
+    leftAt: null,
+  } satisfies Prisma.TeamMembershipWhereInput;
+}
+
+type TeamConversionSnapshot = {
+  teamId: string;
+  leadAttributionId: string | null;
+  pageId: string | null;
+  leaderMembershipId: string;
+  promoterMembershipId: string;
+  contentOwnerMembershipId: string;
+  seminarOwnerMembershipId: string | null;
+  source: Prisma.TeamConversionAttributionCreateInput["source"];
+  referralCode: string | null;
+};
+
+function firstConversionIdentityMismatch(existing: TeamConversionSnapshot, candidate: TeamConversionSnapshot) {
+  return (Object.keys(candidate) as Array<keyof TeamConversionSnapshot>)
+    .find((field) => existing[field] !== candidate[field]) ?? null;
+}
+
+/**
+ * Owner rule 2026-12-19: a course payment adopts a team attribution only when
+ * its content owner is the instructor frozen in the checkout's course policy
+ * snapshot and its promoter is the instructor or still an ACTIVE member of
+ * that team. A candidate that fails is skipped, never an error.
+ */
+async function isEligibleCourseConversion(
+  db: Pick<Prisma.TransactionClient, "teamMembership">,
+  vendorId: string,
+  courseContentOwnerMembershipId: string,
+  candidate: TeamConversionSnapshot,
+) {
+  if (candidate.contentOwnerMembershipId !== courseContentOwnerMembershipId) return false;
+  if (candidate.promoterMembershipId === courseContentOwnerMembershipId) return true;
+  const promoter = await db.teamMembership.findFirst({
+    where: activeCoursePromoterWhere({ vendorId, teamId: candidate.teamId, promoterMembershipId: candidate.promoterMembershipId }),
+    select: { id: true },
+  });
+  return promoter !== null;
+}
 
 export async function reconcileTeamConversionAttribution(
   db: TeamConversionAttributionDb,
@@ -119,6 +172,14 @@ export async function reconcileTeamConversionAttribution(
     paymentTransactionId: string;
     formSubmissionId: string | null;
     affiliateClickId: string | null;
+    /**
+     * Instructor F from the trusted checkout's course policy snapshot (never
+     * the product's current settings). Null or absent whenever the transaction
+     * metadata has no valid course policy snapshot (non-course products, a
+     * course without an instructor, older transactions): the original
+     * behaviour applies and no course allocation is created either.
+     */
+    courseContentOwnerMembershipId?: string | null;
   },
 ) {
   const select = {
@@ -132,32 +193,40 @@ export async function reconcileTeamConversionAttribution(
     source: true,
     referralCode: true,
   } as const;
+  const courseContentOwnerMembershipId = input.courseContentOwnerMembershipId ?? null;
   const leadAttribution = input.formSubmissionId
     ? await db.teamLeadAttribution.findFirst({
         where: { vendorId: input.vendorId, formSubmissionId: input.formSubmissionId },
         select,
       })
     : null;
-  const clickAttribution = !leadAttribution && input.affiliateClickId
+  // Without a valid course policy snapshot the click is read only when no
+  // lead exists (unchanged). With one it is also read behind a lead, as the
+  // lead may fail the course rule and the click is the next candidate.
+  const clickAttribution = input.affiliateClickId && (!leadAttribution || courseContentOwnerMembershipId !== null)
     ? await db.teamClickAttribution.findFirst({
         where: { vendorId: input.vendorId, affiliateClickId: input.affiliateClickId },
         select,
       })
     : null;
-  const sourceAttribution = leadAttribution ?? clickAttribution;
-  if (!sourceAttribution) return null;
+  const sources = [
+    ...(leadAttribution ? [{ kind: "lead", attribution: leadAttribution, leadAttributionId: leadAttribution.id }] : []),
+    ...(clickAttribution ? [{ kind: "click", attribution: clickAttribution, leadAttributionId: null }] : []),
+  ];
+  const candidates: TeamConversionSnapshot[] = sources.map(({ attribution, leadAttributionId }) => ({
+    teamId: attribution.teamId,
+    leadAttributionId,
+    pageId: attribution.pageId,
+    leaderMembershipId: attribution.leaderMembershipId,
+    promoterMembershipId: attribution.promoterMembershipId,
+    contentOwnerMembershipId: attribution.contentOwnerMembershipId,
+    seminarOwnerMembershipId: attribution.seminarOwnerMembershipId,
+    source: attribution.source,
+    referralCode: attribution.referralCode,
+  }));
+  const preferred = candidates[0];
+  if (!preferred) return null;
 
-  const attributionSnapshot = {
-    teamId: sourceAttribution.teamId,
-    leadAttributionId: leadAttribution?.id ?? null,
-    pageId: sourceAttribution.pageId,
-    leaderMembershipId: sourceAttribution.leaderMembershipId,
-    promoterMembershipId: sourceAttribution.promoterMembershipId,
-    contentOwnerMembershipId: sourceAttribution.contentOwnerMembershipId,
-    seminarOwnerMembershipId: sourceAttribution.seminarOwnerMembershipId,
-    source: sourceAttribution.source,
-    referralCode: sourceAttribution.referralCode,
-  };
   const existingAttribution = await db.teamConversionAttribution.findUnique({
     where: {
       vendorId_paymentTransactionId: {
@@ -167,19 +236,45 @@ export async function reconcileTeamConversionAttribution(
     },
   });
   if (existingAttribution) {
-    for (const [field, value] of Object.entries(attributionSnapshot)) {
-      if (existingAttribution[field as keyof typeof attributionSnapshot] !== value) {
-        throw new Error(`相同付款交易的 team conversion attribution 不可變身分不一致：${field}`);
-      }
+    // A committed conversion is final. Its identity is checked against the
+    // server-owned candidates themselves, not their current eligibility, so a
+    // promoter who leaves after the payment cannot fail or rewrite a replay.
+    const mismatches = candidates.map((candidate) => firstConversionIdentityMismatch(existingAttribution, candidate));
+    if (!mismatches.includes(null)) {
+      const detail = mismatches.map((field, index) => `${sources[index]!.kind}=${field}`).join("、");
+      throw new Error(`相同付款交易的 team conversion attribution 不可變身分不一致（與所有候選都不符）：${detail}`);
     }
     return existingAttribution;
+  }
+
+  let selected: TeamConversionSnapshot | null = preferred;
+  if (courseContentOwnerMembershipId !== null) {
+    // Course allocations committed by an earlier paid event without a
+    // conversion are the final split (e.g. the promoter had left). A later
+    // paid event, even after the promoter rejoins, must not add a conversion
+    // the instructor-only split does not reflect.
+    const committedAllocation = await db.courseCommissionAllocation.findFirst({
+      where: { vendorId: input.vendorId, paymentTransactionId: input.paymentTransactionId },
+      select: { id: true },
+    });
+    if (committedAllocation) return null;
+    selected = null;
+    for (const candidate of candidates) {
+      if (await isEligibleCourseConversion(db, input.vendorId, courseContentOwnerMembershipId, candidate)) {
+        selected = candidate;
+        break;
+      }
+    }
+    // No eligible candidate: no team conversion; the instructor keeps the
+    // whole course revenue and the payment completes normally.
+    if (!selected) return null;
   }
 
   return db.teamConversionAttribution.create({
     data: {
       vendorId: input.vendorId,
       paymentTransactionId: input.paymentTransactionId,
-      ...attributionSnapshot,
+      ...selected,
     },
   });
 }
@@ -336,6 +431,12 @@ async function upsertAffiliateCommission(
 
   const commissionRateBps = AffiliateCommissionRateBps.parse(affiliate.commissionRateBps);
   const calculatedCommissionCents = commissionAmountCents(grossAmountCents, commissionRateBps);
+  // C4-1: a 0% (track-only) promoter, or a rate that rounds to 0 on a small
+  // order, earns nothing. Like the merchant affiliate plan, no commission row
+  // and no ledger entry are written: an accrual must be positive, and throwing
+  // here would roll back the whole paid callback (money taken, order pending).
+  // A retry reads back the same null; a refund finds no commission to reverse.
+  if (calculatedCommissionCents <= 0) return null;
   const sourceType = "webhook";
   const deduplicationKey = buildCommissionDeduplicationKey({
     affiliateId: affiliate.id,
@@ -469,6 +570,9 @@ async function upsertCourseCommissionAllocations(
       contentOwnerMembershipId: true,
     },
   });
+  // reconcileTeamConversionAttribution only creates a conversion for a course
+  // payment when both checks below hold (owner rule 2026-12-19), so reaching
+  // either throw means inconsistent stored data, not a buyer's journey.
   if (attribution && attribution.contentOwnerMembershipId !== contentOwner.id) {
     throw new Error("課程付款的 F 歸因與商品 policy 不一致，拒絕建立分潤 snapshot。 ");
   }
@@ -476,13 +580,7 @@ async function upsertCourseCommissionAllocations(
   let promoterMembershipId: string | null = null;
   if (attribution && attribution.promoterMembershipId !== contentOwner.id) {
     const promoter = await db.teamMembership.findFirst({
-      where: {
-        vendorId,
-        id: attribution.promoterMembershipId,
-        teamId: attribution.teamId,
-        status: "ACTIVE",
-        leftAt: null,
-      },
+      where: activeCoursePromoterWhere({ vendorId, teamId: attribution.teamId, promoterMembershipId: attribution.promoterMembershipId }),
       select: { id: true },
     });
     if (!promoter) throw new Error("課程付款的實際 G 不在同一商家／團隊或已停用。 ");
@@ -1483,6 +1581,10 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
         paymentTransactionId: savedTransaction.id,
         formSubmissionId,
         affiliateClickId: checkoutAffiliateClickId,
+        // Same trusted source and gate as the course allocation below.
+        courseContentOwnerMembershipId: currentTransaction
+          ? coursePolicySnapshotFromMetadata(existingMetadata)?.contentOwnerMembershipId ?? null
+          : null,
       }));
     }
 
