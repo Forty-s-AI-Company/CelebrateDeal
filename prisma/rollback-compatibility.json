@@ -141,6 +141,10 @@
     "20261220100000_platform_referral_renewal_commission": {
       "verdict": "compatible",
       "reason": "kind defaults to first_payment; a BEFORE INSERT trigger fills serviceMonthKey/paidAmountCents for older inserts. New indexes, CHECKs and the Invoice (vendorId, id) key only refuse rows older code does not write, provided no vendor that already has a commission keeps an attribution on an unpaid subscription (pre-apply SQL in PRISMA_INVARIANTS.md). Rollback side effect: no renewals; a renewal's partial refund is reversed against the monthly fee (capped at the balance)."
+    },
+    "20261223100000_platform_referral_vendor_stop": {
+      "verdict": "compatible",
+      "reason": "Adds the new table PlatformReferralVendorStop (unique vendorId, CHECKs, FK to Vendor ON DELETE CASCADE, RLS enabled) and changes no existing table or row; the automatic detection does not flag it, registered after review. Older code never reads or writes it. Rollback side effect: vendor stops are not enforced, so a stopped vendor's payments earn platform referral commissions again until newer code is redeployed; those commissions have to be voided by hand before any payout."
     }
   }
 }

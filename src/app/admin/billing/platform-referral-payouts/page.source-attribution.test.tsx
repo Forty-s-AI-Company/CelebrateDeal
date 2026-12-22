@@ -5,18 +5,24 @@ const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
   payoutFindMany: vi.fn(),
   codeFindMany: vi.fn(),
+  attributionFindMany: vi.fn(),
   createPlatformReferralPayoutBatchAction: vi.fn(),
   recordPlatformReferralPayoutOutcomeAction: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ platformReferralPayout: { findMany: mocks.payoutFindMany }, platformReferralCode: { findMany: mocks.codeFindMany } }),
+  getDb: () => ({
+    platformReferralPayout: { findMany: mocks.payoutFindMany },
+    platformReferralCode: { findMany: mocks.codeFindMany },
+    platformReferralAttribution: { findMany: mocks.attributionFindMany },
+  }),
 }));
 vi.mock("@/app/actions/platform-referral-payout-actions", () => ({
   createPlatformReferralPayoutBatchAction: mocks.createPlatformReferralPayoutBatchAction,
   recordPlatformReferralPayoutOutcomeAction: mocks.recordPlatformReferralPayoutOutcomeAction,
   setPlatformReferralCodeActiveAction: vi.fn(),
+  setPlatformReferralVendorStopAction: vi.fn(),
 }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
@@ -42,6 +48,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.codeFindMany.mockResolvedValue([]);
+  mocks.attributionFindMany.mockResolvedValue([]);
   mocks.payoutFindMany.mockResolvedValue([
     payout("ref-pending", "pending"),
     payout("ref-batched", "batched", { payoutBatch: { batchNumber: "PRP-202607-001" } }),
@@ -89,6 +96,7 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("平台推薦出款操作未完成");
     expect(html).not.toContain("raw-provider-error");
     expect(html).toContain("尚無平台推薦應付款");
+    expect(html).toContain("還沒有透過平台推薦選方案的商家。");
     expect(html).toContain("建立批次");
     expect(html).not.toContain("記錄已付款");
   });
@@ -117,5 +125,53 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain('name="active" value="false"');
     expect(html).toContain('name="active" value="true"');
     expect(html).toContain("重新啟用");
+  });
+
+  it("shows the fixed message of a known error code", async () => {
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({ error: "invalid_vendor_stop" }) }));
+    expect(html).toContain("停止推薦佣金要填寫原因（最多 500 字）。");
+    const unknown = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({ error: "constructor" }) }));
+    expect(unknown).toContain("平台推薦出款操作未完成");
+  });
+
+  it("lists referred vendors once each with their stop state, and offers stop (reason required) or resume", async () => {
+    const attribution = (vendorId: string, name: string, stop: Record<string, unknown> | null, createdAt: string) => ({
+      id: `attribution-${vendorId}`,
+      createdAt: new Date(createdAt),
+      codeSnapshot: "k7p3mx9qrt",
+      owner: { email: "referrer@example.test" },
+      subscription: { vendor: { id: vendorId, name, platformReferralVendorStop: stop } },
+    });
+    const stopped = attribution("vendor-stopped", "分身商家", { reason: "推薦人自己的分身", stoppedAt: new Date("2026-12-22T00:00:00.000Z"), resumedAt: null }, "2026-12-01T00:00:00.000Z");
+    // The first query is the newest attributions, the second every stopped vendor.
+    mocks.attributionFindMany
+      .mockResolvedValueOnce([
+        attribution("vendor-normal", "照常商家", null, "2026-12-20T00:00:00.000Z"),
+        attribution("vendor-resumed", "恢復商家", { reason: "已查明", stoppedAt: new Date("2026-12-10T00:00:00.000Z"), resumedAt: new Date("2026-12-12T00:00:00.000Z") }, "2026-12-05T00:00:00.000Z"),
+        stopped,
+      ])
+      .mockResolvedValueOnce([stopped]);
+
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+    expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 200 }));
+    expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { subscription: { vendor: { platformReferralVendorStop: { is: { resumedAt: null } } } } },
+      take: 200,
+    }));
+    expect(html).toContain("被推薦商家");
+    expect(html).toContain('id="referred-vendors"');
+    expect(html.match(/分身商家/gu)?.length).toBeGreaterThanOrEqual(1);
+    expect(html.match(/name="vendorId" value="vendor-stopped"/gu)).toHaveLength(1);
+    expect(html).toContain("已停止");
+    expect(html).toContain("推薦人自己的分身");
+    expect(html).toContain("照常");
+    expect(html).toContain("恢復商家");
+    expect(html).toContain('name="mode" value="resume"');
+    expect(html.match(/name="mode" value="stop"/gu)).toHaveLength(2);
+    expect(html.match(/<input required="" maxLength="500" placeholder="停止原因（必填）"[^>]*name="reason"\/>/gu)).toHaveLength(2);
+    expect(html).toContain("停止推薦佣金");
+    expect(html).toContain("已記帳的佣金與出款不會變動");
+    expect(html).toContain("停止期間的月份不補發");
   });
 });

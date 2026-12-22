@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
 import { referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
+import { isPlatformReferralStoppedForPayment, type PlatformReferralVendorStopDb } from "@/lib/platform-referral-vendor-stop";
 
 export type PlatformReferralCommissionEntryType =
   | "accrual"
@@ -20,7 +21,10 @@ export type PlatformReferralCommissionDb = Pick<
   "platformReferralAttribution" | "platformReferralCommission" | "platformReferralCommissionLedgerEntry"
 >;
 
-export type PlatformReferralRenewalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "invoice">;
+/** Accrual also reads the vendor stop (review A8) and the payment's checkout time. */
+export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb;
+
+export type PlatformReferralRenewalDb = PlatformReferralAccrualDb & Pick<Prisma.TransactionClient, "invoice">;
 
 type CommissionIdentity = {
   ownerUserId: string;
@@ -193,7 +197,7 @@ function assertCommissionIdentity(existing: { [Field in keyof CommissionIdentity
 }
 
 export async function accruePlatformReferralCommission(
-  db: PlatformReferralCommissionDb,
+  db: PlatformReferralAccrualDb,
   input: {
     vendorId: string;
     subscriptionId: string;
@@ -258,6 +262,10 @@ export async function accruePlatformReferralCommission(
   // (returned above on a webhook replay) stays as it is and is reviewed
   // before any payout.
   if (attribution.owner.status !== ACTIVE_USER_STATUS) return null;
+  // A platform administrator stopped this vendor's referral commissions
+  // (review A8): read in this same Serializable transaction, see
+  // src/lib/platform-referral-vendor-stop.ts for the race with the stop.
+  if (await isPlatformReferralStoppedForPayment(db, input)) return null;
 
   // Product rule: a vendor is referred once, on its first plan payment. A
   // later payment on the same subscription, or another subscription of the
@@ -329,7 +337,9 @@ const RENEWAL_INVOICE_STATUS = "paid";
  * - the referrer's account is not active (held, disabled or deleted);
  * - the referrer holds a finance role (owner, admin, accountant) in the
  *   vendor, in any membership status: the same self-referral rule as plan
- *   selection (isSelfPlatformReferral).
+ *   selection (isSelfPlatformReferral);
+ * - a platform administrator stopped this vendor's referral commissions, or
+ *   this payment's checkout started before the stop was lifted (review A8).
  * A replay of the same payment returns the commission it created.
  */
 export async function accruePlatformReferralRenewalCommission(
@@ -393,6 +403,9 @@ export async function accruePlatformReferralRenewalCommission(
   if (!attribution.referralCode.isActive) return null;
   if (attribution.owner.status !== ACTIVE_USER_STATUS) return null;
   if (attribution.owner.memberships.length > 0) return null;
+  // Stopped by a platform administrator, or this payment started before the
+  // resume (review A8, src/lib/platform-referral-vendor-stop.ts).
+  if (await isPlatformReferralStoppedForPayment(db, input)) return null;
 
   const invoiceCommission = await db.platformReferralCommission.findUnique({
     where: { invoiceId: invoice.id },

@@ -12,6 +12,12 @@ import {
   syncPlatformReferralPayoutsForMonth,
   voidPlatformReferralPayout,
 } from "@/lib/platform-referral-payout";
+import {
+  PlatformReferralVendorStopError,
+  normalizePlatformReferralStopReason,
+  resumePlatformReferralForVendor,
+  stopPlatformReferralForVendor,
+} from "@/lib/platform-referral-vendor-stop";
 
 function text(formData: FormData, key: string) {
   const value = formData.get(key);
@@ -179,4 +185,65 @@ export async function setPlatformReferralCodeActiveAction(formData: FormData) {
   }
 
   redirect("/admin/billing/platform-referral-payouts");
+}
+
+const REFERRED_VENDORS_PATH = "/admin/billing/platform-referral-payouts#referred-vendors";
+
+/**
+ * Stops or resumes the platform referral commissions of ONE referred vendor
+ * (review A8), without touching the referrer's code or their other vendors.
+ * While stopped, the vendor's payments earn no first-payment or renewal
+ * commission; after a resume only payments started from then on earn, so the
+ * stopped months are never paid out later. Commissions and payouts that
+ * already exist are not changed (cancel those through refund / payout void).
+ * The vendor id comes from the form and must belong to a vendor with a
+ * platform referral (an attribution or a commission); the new state comes from
+ * a fixed "stop"/"resume" field; actor and time come from the server.
+ */
+export async function setPlatformReferralVendorStopAction(formData: FormData) {
+  await assertServerActionSecurity(formData);
+  const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
+  const vendorId = text(formData, "vendorId");
+  const mode = text(formData, "mode");
+  const reason = mode === "stop" ? normalizePlatformReferralStopReason(text(formData, "reason")) : null;
+  if (!vendorId || vendorId.length > 64 || (mode !== "stop" && mode !== "resume") || (mode === "stop" && !reason)) {
+    redirect("/admin/billing/platform-referral-payouts?error=invalid_vendor_stop#referred-vendors");
+  }
+
+  try {
+    await getDb().$transaction(async (tx) => {
+      const now = new Date();
+      const result = mode === "stop"
+        ? await stopPlatformReferralForVendor(tx, { vendorId, reason: reason ?? "", actorId: member.id, now })
+        : await resumePlatformReferralForVendor(tx, { vendorId, actorId: member.id, now });
+      if (!result.changed) return;
+      await tx.auditLog.create({
+        data: {
+          // Platform record like the other actions here: never shown in the
+          // vendor's own audit log (the reason is internal). The stop row in
+          // before/after carries the vendor id.
+          vendorId: null,
+          actorId: member.id,
+          actorLabel: member.role,
+          action: mode === "stop" ? "stop_platform_referral_vendor" : "resume_platform_referral_vendor",
+          targetType: "PlatformReferralVendorStop",
+          targetId: result.after.id,
+          before: result.before ? auditSnapshot(result.before) : Prisma.JsonNull,
+          // The vendor's commission count when this was decided: commissions
+          // created before it stay; none is added while stopped.
+          after: auditSnapshot({ ...result.after, commissionCount: result.commissionCount }),
+        },
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof PlatformReferralVendorStopError && error.code === "not_referred") {
+      redirect("/admin/billing/platform-referral-payouts?error=vendor_not_referred#referred-vendors");
+    }
+    if (error instanceof PlatformReferralVendorStopError || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025", "P2034"].includes(error.code))) {
+      redirect("/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+    }
+    throw error;
+  }
+
+  redirect(REFERRED_VENDORS_PATH);
 }
