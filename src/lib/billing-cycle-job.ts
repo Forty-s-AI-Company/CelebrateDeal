@@ -1,4 +1,4 @@
-import { invoiceDueAt, monthRange } from "@/lib/billing";
+import { invoiceIssueAt, monthRange } from "@/lib/billing";
 import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
 import { getDb } from "@/lib/db";
 
@@ -24,7 +24,14 @@ function monthKeyForPreviousMonth(now: Date) {
 }
 
 /**
- * Generate due monthly invoices and mark issued invoices overdue.
+ * Issue last month's invoices once each vendor's issue day has arrived, then
+ * mark issued invoices whose payment deadline (`dueAt`, the issue day plus
+ * INVOICE_PAYMENT_TERM_DAYS) has passed as overdue. The two dates differ, so
+ * an invoice issued in this run is never marked overdue by the same run.
+ *
+ * This is a platform-wide job: it takes no caller-supplied vendor or invoice
+ * id. The overdue update only ever moves `issued` to `overdue`; paid,
+ * refunded and void invoices are never touched.
  *
  * The job intentionally stops at invoice generation. It does not charge a
  * stored payment method, because the provider-neutral application contract
@@ -66,13 +73,13 @@ export async function runBillingCycleJob(now = new Date()): Promise<BillingCycle
     if (seenVendorIds.has(subscription.vendorId)) continue;
     seenVendorIds.add(subscription.vendorId);
 
-    if (invoiceDueAt(monthKey, subscription.billingCycleDay) > now) {
+    if (invoiceIssueAt(monthKey, subscription.billingCycleDay) > now) {
       result.skippedNotDue += 1;
       continue;
     }
 
     try {
-      await generateSettlementForVendor(subscription.vendorId, monthKey);
+      await generateSettlementForVendor(subscription.vendorId, monthKey, { now });
       result.processed += 1;
     } catch (error) {
       if (error instanceof BillingCycleError) {

@@ -73,6 +73,7 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).toContain("金流服務費");
     expect(html).toContain("交易服務費");
     expect(html).toContain("聯盟結算管理費");
+    expect(html).toContain("繳費期限");
     expect(html).toContain("小計");
     expect(html).toContain("稅額");
     expect(html).toContain("總額");

@@ -55,11 +55,18 @@ export function monthRange(monthKey: string) {
 }
 
 /**
- * Invoice due dates are derived from the subscription's billing cycle and the
- * month being settled. Clamp an out-of-range cycle day to the last day of the
- * due month so February and short months never roll into a second month.
+ * Days a merchant has to pay a monthly invoice after it is issued. An issued
+ * invoice becomes `overdue` only once this payment term has passed.
  */
-export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
+export const INVOICE_PAYMENT_TERM_DAYS = 7;
+
+/**
+ * The day a monthly invoice is issued: the subscription's billing cycle day in
+ * the month after the settled month. Clamp an out-of-range cycle day to the
+ * last day of that month so February and short months never roll into a
+ * second month. The billing-cycle job generates the invoice on this day.
+ */
+export function invoiceIssueAt(monthKey: string, billingCycleDay: number) {
   const { end } = monthRange(monthKey);
   const year = end.getUTCFullYear();
   const month = end.getUTCMonth();
@@ -68,6 +75,20 @@ export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
     ? Math.min(lastDay, Math.max(1, billingCycleDay))
     : 5;
   return new Date(Date.UTC(year, month, normalizedDay));
+}
+
+/**
+ * The payment deadline stored as `Invoice.dueAt`: the issue day plus the
+ * payment term. It is deliberately a different value from the issue day, so
+ * the job that issues an invoice never marks it overdue in the same run.
+ */
+export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
+  const issueAt = invoiceIssueAt(monthKey, billingCycleDay);
+  return new Date(Date.UTC(
+    issueAt.getUTCFullYear(),
+    issueAt.getUTCMonth(),
+    issueAt.getUTCDate() + INVOICE_PAYMENT_TERM_DAYS,
+  ));
 }
 
 function ceilCharge(units: number, blockSize: number, unitPriceCents: number) {

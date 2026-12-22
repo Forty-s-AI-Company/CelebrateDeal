@@ -87,6 +87,9 @@ const settlement = {
   lockedAt: null,
 };
 
+// The payment deadline (issue day 2026-08-05 plus the seven-day term).
+const paymentDeadline = new Date("2026-08-12T00:00:00.000Z");
+
 const invoice = {
   id: "invoice-1",
   invoiceNumber: "vendor-2026-07-vendor-1",
@@ -106,7 +109,7 @@ beforeEach(() => {
   mocks.vendorFindUnique.mockResolvedValue({ id: "vendor-1", slug: "vendor" });
   mocks.settlementFindUnique.mockResolvedValue(null);
   mocks.calculateSettlement.mockResolvedValue(calculation);
-  mocks.invoiceDueAt.mockReturnValue(new Date("2026-08-05T00:00:00.000Z"));
+  mocks.invoiceDueAt.mockReturnValue(paymentDeadline);
   mocks.invoiceNumber.mockReturnValue("vendor-2026-07-vendor-1");
   mocks.settlementCreate.mockResolvedValue(settlement);
   mocks.settlementUpdateMany.mockResolvedValue({ count: 1 });
@@ -146,12 +149,52 @@ describe("generateSettlementForVendor", () => {
     expect(mocks.settlementCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({ vendorId: "vendor-1", monthKey: "2026-07", finalPayoutAmountCents: 8_000 }),
     });
+    expect(mocks.invoiceDueAt).toHaveBeenCalledWith("2026-07", 5);
     expect(mocks.invoiceUpsert).toHaveBeenCalledWith({
       where: { invoiceNumber: "vendor-2026-07-vendor-1" },
-      create: expect.objectContaining({ status: "issued", totalCents: 2_400 }),
-      update: expect.objectContaining({ totalCents: 2_400 }),
+      create: expect.objectContaining({ status: "issued", totalCents: 2_400, dueAt: paymentDeadline }),
+      update: expect.objectContaining({ totalCents: 2_400, dueAt: paymentDeadline }),
     });
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).not.toHaveProperty("status");
     expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
+  });
+
+  it("reopens an overdue invoice whose recomputed payment deadline has not passed (A6)", async () => {
+    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "overdue" });
+
+    const result = await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-06T12:00:00.000Z") });
+
+    expect(result.outcome).toBe("created");
+    expect(mocks.invoiceUpsert).toHaveBeenCalledWith(expect.objectContaining({
+      update: expect.objectContaining({ dueAt: paymentDeadline, status: "issued" }),
+    }));
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).not.toHaveProperty("paidAt");
+  });
+
+  it("reopens an overdue invoice at the exact deadline, matching the job's `dueAt < now` overdue rule", async () => {
+    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "overdue" });
+
+    await generateSettlementForVendor("vendor-1", "2026-07", { now: paymentDeadline });
+
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ status: "issued" });
+  });
+
+  it("keeps an overdue invoice overdue once its payment deadline has passed", async () => {
+    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "overdue" });
+
+    await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-12T00:00:00.001Z") });
+
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ dueAt: paymentDeadline });
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).not.toHaveProperty("status");
+  });
+
+  it.each(["issued", "void", "draft"])("never changes the status of a %s invoice on regeneration", async (status) => {
+    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status });
+
+    await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-06T12:00:00.000Z") });
+
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ dueAt: paymentDeadline });
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).not.toHaveProperty("status");
   });
 
   it("rolls back the regeneration path when a terminal invoice amount drifts", async () => {
@@ -166,15 +209,15 @@ describe("generateSettlementForVendor", () => {
     expect(mocks.invoiceUpdate).not.toHaveBeenCalled();
   });
 
-  it("only refreshes dueAt when a terminal invoice has the same amounts", async () => {
-    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "partially_refunded" });
+  it.each(["paid", "partially_refunded", "refunded"])("only refreshes dueAt when a %s invoice has the same amounts, even before its deadline", async (status) => {
+    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status });
 
-    const result = await generateSettlementForVendor("vendor-1", "2026-07");
+    const result = await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-06T12:00:00.000Z") });
 
     expect(result.outcome).toBe("terminal_unchanged");
     expect(mocks.invoiceUpdate).toHaveBeenCalledWith({
       where: { id: invoice.id },
-      data: { dueAt: new Date("2026-08-05T00:00:00.000Z") },
+      data: { dueAt: paymentDeadline },
     });
     expect(mocks.invoiceUpsert).not.toHaveBeenCalled();
   });

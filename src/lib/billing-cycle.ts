@@ -110,7 +110,12 @@ export type SettlementGenerationResult = {
  * remains the explicit payment boundary until a provider charge contract has
  * been verified in sandbox.
  */
-export async function generateSettlementForVendor(vendorId: string, monthKey: string): Promise<SettlementGenerationResult> {
+export async function generateSettlementForVendor(
+  vendorId: string,
+  monthKey: string,
+  options: { now?: Date } = {},
+): Promise<SettlementGenerationResult> {
+  const now = options.now ?? new Date();
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthKey)) {
     throw new BillingCycleError("invalid_month");
   }
@@ -239,6 +244,16 @@ export async function generateSettlementForVendor(vendorId: string, monthKey: st
         return { settlement, invoice, outcome: "terminal_unchanged" as const };
       }
 
+      // An invoice is overdue only while its payment deadline has passed
+      // (the billing-cycle job marks `issued` with `dueAt < now`). Before the
+      // payment term existed, dueAt was the issue day itself, so an invoice
+      // could be `overdue` the moment it was issued. When regeneration moves
+      // dueAt to a deadline that has not passed yet, reopen exactly that case
+      // back to `issued`. Only `overdue` is ever reopened: paid, refunded,
+      // void and draft keep their status. The status was read inside this
+      // Serializable transaction, so a concurrent payment forces a conflict
+      // instead of being overwritten.
+      const reopenOverdue = currentInvoice?.status === "overdue" && dueAt.getTime() >= now.getTime();
       const invoice = await tx.invoice.upsert({
         where: { invoiceNumber: invoiceNo },
         create: {
@@ -253,8 +268,11 @@ export async function generateSettlementForVendor(vendorId: string, monthKey: st
         update: {
           ...expectedInvoiceAmounts,
           // Regeneration can refresh an open invoice, but never changes its
-          // status or paidAt. Terminal invoices use the guarded branch above.
+          // paidAt, and changes its status only to reopen a not-yet-due
+          // overdue invoice (above). Terminal invoices use the guarded
+          // branch above.
           dueAt,
+          ...(reopenOverdue ? { status: "issued" } : {}),
         },
       });
 

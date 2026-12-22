@@ -10,15 +10,17 @@ const mocks = vi.hoisted(() => ({
       this.code = code;
     }
   },
-  invoiceDueAt: vi.fn(),
+  invoiceIssueAt: vi.fn(),
   monthRange: vi.fn(),
   generateSettlementForVendor: vi.fn(),
   subscriptionFindMany: vi.fn(),
   invoiceUpdateMany: vi.fn(),
 }));
 
+// invoiceDueAt is deliberately not mocked: the job must decide when to issue
+// from the issue day, never from the payment deadline (A6).
 vi.mock("@/lib/billing", () => ({
-  invoiceDueAt: mocks.invoiceDueAt,
+  invoiceIssueAt: mocks.invoiceIssueAt,
   monthRange: mocks.monthRange,
 }));
 vi.mock("@/lib/billing-cycle", () => ({
@@ -42,7 +44,7 @@ beforeEach(() => {
     start: new Date("2026-07-01T00:00:00.000Z"),
     end: new Date("2026-08-01T00:00:00.000Z"),
   });
-  mocks.invoiceDueAt.mockImplementation((_monthKey: string, billingCycleDay: number) => (
+  mocks.invoiceIssueAt.mockImplementation((_monthKey: string, billingCycleDay: number) => (
     new Date(`2026-08-${String(billingCycleDay).padStart(2, "0")}T00:00:00.000Z`)
   ));
   mocks.subscriptionFindMany.mockResolvedValue([
@@ -72,7 +74,26 @@ describe("runBillingCycleJob", () => {
     });
 
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledOnce();
-    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-due", "2026-07");
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-due", "2026-07", { now });
+    expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 5);
+    expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 10);
+    expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
+      where: { status: "issued", dueAt: { lt: now } },
+      data: { status: "overdue" },
+    });
+  });
+
+  it("issues on the issue day itself and passes the run time to invoice generation (A6)", async () => {
+    mocks.subscriptionFindMany.mockResolvedValueOnce([
+      { vendorId: "vendor-issue-today", billingCycleDay: 6, startedAt: new Date("2026-01-01T00:00:00.000Z") },
+      { vendorId: "vendor-issue-tomorrow", billingCycleDay: 7, startedAt: new Date("2026-01-01T00:00:00.000Z") },
+    ]);
+
+    await expect(runBillingCycleJob(now)).resolves.toMatchObject({ processed: 1, skippedNotDue: 1 });
+
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledOnce();
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-issue-today", "2026-07", { now });
+    // The overdue sweep still only moves `issued` invoices whose deadline has passed.
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
       where: { status: "issued", dueAt: { lt: now } },
       data: { status: "overdue" },

@@ -71,7 +71,7 @@ export default async function BillingInvoicesPage() {
                   <th className="px-5 py-3">聯盟管理</th>
                   <th className="px-5 py-3">總額</th>
                   <th className="px-5 py-3">狀態</th>
-                  <th className="px-5 py-3">到期</th>
+                  <th className="px-5 py-3">繳費期限</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">

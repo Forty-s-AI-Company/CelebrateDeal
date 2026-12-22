@@ -22,7 +22,15 @@ vi.mock("@/lib/usage-estimation", () => ({
   MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE: "monthly_usage_snapshot",
 }));
 
-import { calculateSettlement, calculateStreamUsageMinutes, invoiceDueAt, invoiceNumber, monthRange } from "@/lib/billing";
+import {
+  calculateSettlement,
+  calculateStreamUsageMinutes,
+  INVOICE_PAYMENT_TERM_DAYS,
+  invoiceDueAt,
+  invoiceIssueAt,
+  invoiceNumber,
+  monthRange,
+} from "@/lib/billing";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
 
 const subscription = {
@@ -130,13 +138,47 @@ describe("invoiceNumber", () => {
   });
 });
 
-describe("invoiceDueAt", () => {
+describe("invoiceIssueAt", () => {
   it("uses the next month's billing cycle day", () => {
-    expect(invoiceDueAt("2026-07", 5)).toEqual(new Date("2026-08-05T00:00:00.000Z"));
+    expect(invoiceIssueAt("2026-07", 5)).toEqual(new Date("2026-08-05T00:00:00.000Z"));
   });
 
   it("clamps a 31st billing cycle to February's last day", () => {
-    expect(invoiceDueAt("2026-01", 31)).toEqual(new Date("2026-02-28T00:00:00.000Z"));
+    expect(invoiceIssueAt("2026-01", 31)).toEqual(new Date("2026-02-28T00:00:00.000Z"));
+  });
+
+  it("issues a December invoice in January of the next year", () => {
+    expect(invoiceIssueAt("2026-12", 5)).toEqual(new Date("2027-01-05T00:00:00.000Z"));
+  });
+
+  it("clamps out-of-range and non-integer cycle days", () => {
+    expect(invoiceIssueAt("2026-07", 0)).toEqual(new Date("2026-08-01T00:00:00.000Z"));
+    expect(invoiceIssueAt("2026-07", 2.5)).toEqual(new Date("2026-08-05T00:00:00.000Z"));
+  });
+});
+
+describe("invoiceDueAt", () => {
+  it("gives a seven-day payment term after the issue day", () => {
+    expect(INVOICE_PAYMENT_TERM_DAYS).toBe(7);
+    expect(invoiceDueAt("2026-07", 5)).toEqual(new Date("2026-08-12T00:00:00.000Z"));
+  });
+
+  it("is never the issue day itself", () => {
+    for (const [monthKey, day] of [["2026-07", 5], ["2026-01", 31], ["2026-11", 30]] as const) {
+      const issueAt = invoiceIssueAt(monthKey, day);
+      expect(invoiceDueAt(monthKey, day).getTime() - issueAt.getTime()).toBe(INVOICE_PAYMENT_TERM_DAYS * 24 * 60 * 60 * 1000);
+    }
+  });
+
+  it("adds the term after clamping a 31st billing cycle to February's last day", () => {
+    expect(invoiceDueAt("2026-01", 31)).toEqual(new Date("2026-03-07T00:00:00.000Z"));
+    // 2028 is a leap year: issue on 29 February, due on 7 March.
+    expect(invoiceDueAt("2028-01", 31)).toEqual(new Date("2028-03-07T00:00:00.000Z"));
+  });
+
+  it("rolls across month and year boundaries", () => {
+    expect(invoiceDueAt("2026-10", 28)).toEqual(new Date("2026-12-05T00:00:00.000Z"));
+    expect(invoiceDueAt("2026-11", 28)).toEqual(new Date("2027-01-04T00:00:00.000Z"));
   });
 });
 
