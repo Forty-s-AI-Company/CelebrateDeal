@@ -33,7 +33,7 @@ const testRuntime = vi.hoisted(() => {
     },
     assertServerActionSecurity: vi.fn(),
     requireFinanceAdmin: vi.fn(),
-    commissionLedgerBalance: vi.fn(),
+    commissionLedgerPayableState: vi.fn(),
     appendCommissionLedgerEntry: vi.fn(),
     reconcileAffiliatePendingPayout: vi.fn(),
     assertAffiliateCommissionTransition: vi.fn(),
@@ -54,7 +54,7 @@ vi.mock("@/lib/audit", () => ({
 }));
 vi.mock("@/lib/affiliate-commission-accounting", () => ({
   appendCommissionLedgerEntry: testRuntime.appendCommissionLedgerEntry,
-  commissionLedgerBalance: testRuntime.commissionLedgerBalance,
+  commissionLedgerPayableState: testRuntime.commissionLedgerPayableState,
 }));
 vi.mock("@/lib/affiliate-payout-accounting", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/affiliate-payout-accounting")>()),
@@ -75,6 +75,10 @@ function formData({ id = "commission-1", reason = "  duplicate payout  " } = {})
   return value;
 }
 
+function payable(balanceCents: number, hasOpenDispute = false) {
+  return { balanceCents, hasOpenDispute, heldCents: hasOpenDispute ? balanceCents : 0, payableCents: hasOpenDispute ? 0 : balanceCents };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   testRuntime.commission.status = "pending";
@@ -82,7 +86,7 @@ beforeEach(() => {
   testRuntime.reconcileAffiliatePendingPayout.mockResolvedValue(undefined);
   testRuntime.db.affiliateCommission.findUnique.mockResolvedValue(testRuntime.commission);
   testRuntime.requireFinanceAdmin.mockResolvedValue({ member: testRuntime.member, user: { id: "finance-admin", mfaFactor: { id: "factor-finance-admin" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
-  testRuntime.commissionLedgerBalance.mockResolvedValue(500);
+  testRuntime.commissionLedgerPayableState.mockResolvedValue(payable(500));
   testRuntime.appendCommissionLedgerEntry.mockResolvedValue({ id: "ledger-reversal-1" });
   testRuntime.tx.affiliateCommission.updateMany.mockResolvedValue({ count: 1 });
   testRuntime.tx.affiliateCommission.findUniqueOrThrow.mockResolvedValue(testRuntime.updatedCommission);
@@ -98,7 +102,7 @@ describe("voidAffiliateCommissionAction", () => {
     );
 
     expect(testRuntime.assertServerActionSecurity).toHaveBeenCalledWith(expect.any(FormData));
-    expect(testRuntime.commissionLedgerBalance).toHaveBeenCalledWith(testRuntime.tx, "vendor-1", "commission-1");
+    expect(testRuntime.commissionLedgerPayableState).toHaveBeenCalledWith(testRuntime.tx, "vendor-1", "commission-1");
     expect(testRuntime.appendCommissionLedgerEntry).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({
       vendorId: "vendor-1",
       affiliateCommissionId: "commission-1",
@@ -125,7 +129,7 @@ describe("voidAffiliateCommissionAction", () => {
 
   it("does not append a reversal or rewrite a paid commission with zero ledger balance", async () => {
     testRuntime.commission.status = "paid";
-    testRuntime.commissionLedgerBalance.mockResolvedValue(0);
+    testRuntime.commissionLedgerPayableState.mockResolvedValue(payable(0));
     testRuntime.tx.affiliateCommission.findUniqueOrThrow.mockResolvedValue({
       ...testRuntime.commission,
       status: "paid",
@@ -180,6 +184,23 @@ describe("voidAffiliateCommissionAction", () => {
       "redirect:/admin/billing/dashboard",
     );
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "locked", "paid"])("refuses a %s commission with an open chargeback dispute without writing anything", async (status) => {
+    testRuntime.commission.status = status;
+    testRuntime.commissionLedgerPayableState.mockResolvedValue(payable(500, true));
+
+    await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow(
+      "redirect:/admin/billing/dashboard?error=dispute_open",
+    );
+    // Checked inside the Serializable void transaction, before any write.
+    expect(testRuntime.commissionLedgerPayableState).toHaveBeenCalledWith(testRuntime.tx, "vendor-1", "commission-1");
+    expect(testRuntime.db.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
+    expect(testRuntime.appendCommissionLedgerEntry).not.toHaveBeenCalled();
+    expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
+    expect(testRuntime.tx.affiliateCommission.updateMany).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
   });
 
   it("redirects to conflict without an audit row when the status changed concurrently", async () => {

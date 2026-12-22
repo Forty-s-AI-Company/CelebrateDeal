@@ -6,7 +6,7 @@ import { redirect } from "next/navigation";
 import { requireVendorManager } from "@/lib/auth";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
-import { appendCommissionLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
+import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
 import { isAffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { assertServerActionSecurity } from "@/lib/csrf";
@@ -24,6 +24,7 @@ function optionalText(formData: FormData, key: string) {
 }
 
 class CommissionVoidConflict extends Error {}
+class CommissionDisputeOpen extends Error {}
 
 export async function upsertAffiliateAction(formData: FormData) {
   await assertServerActionSecurity(formData);
@@ -67,7 +68,14 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
   let updated: AffiliateCommission;
   try {
     updated = await getDb().$transaction(async (tx) => {
-      const balance = await commissionLedgerBalance(tx, commission.vendorId, commission.id);
+      // MINOR-2 (owner decision (a)): a commission with an unresolved
+      // chargeback dispute is not voided. Same ledger rule the merchant payout
+      // outcome uses (payoutCommissionAmount: hasOpenDispute), read inside this
+      // Serializable transaction so a concurrent dispute_opened webhook (also
+      // Serializable) cannot slip past it: one of the two is aborted.
+      const payable = await commissionLedgerPayableState(tx, commission.vendorId, commission.id);
+      if (payable.hasOpenDispute) throw new CommissionDisputeOpen();
+      const balance = payable.balanceCents;
       if (balance > 0) {
         await appendCommissionLedgerEntry(tx, {
           vendorId: commission.vendorId,
@@ -114,6 +122,9 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
       return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
+    if (error instanceof CommissionDisputeOpen) {
+      redirect("/admin/billing/dashboard?error=dispute_open");
+    }
     if (
       error instanceof CommissionVoidConflict
       || isAffiliatePayoutMutationConflict(error)

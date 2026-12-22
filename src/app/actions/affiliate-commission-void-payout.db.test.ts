@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { appendCommissionLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
+import { appendCommissionLedgerEntry, appendDisputeLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
 import { approveAffiliatePayeeProfile, submitAffiliatePayeeProfile } from "@/lib/affiliate-payee-profile";
 import { createAffiliateRemunerationQuote, exportAffiliateRemunerationQuote, signAffiliateRemunerationQuote } from "@/lib/affiliate-remuneration-quotes";
 import { createBankAccountKeyring } from "@/lib/bank-account";
@@ -141,8 +141,8 @@ async function tenantSnapshot(vendorId: string) {
   ]);
 }
 
-/** The real F-052 withholding flow: policy, approved payee, signed and exported quote. */
-async function exportedQuote(t: Tenant) {
+/** The real F-052 withholding enrolment: policy, partner portal access and an approved payee. */
+async function enrolWithholding(t: Tenant) {
   const scope = { vendorId: t.vendor.id, affiliateId: t.affiliate.id };
   const manager = { userId: t.owner.id };
   const partner = await db.user.create({
@@ -156,11 +156,29 @@ async function exportedQuote(t: Tenant) {
   await setMerchantAffiliatePayoutPolicy(db, manager, t.vendor.id, { expectedRevision: 0, bankFeeCents: 0, enabled: true });
   await submitAffiliatePayeeProfile(db, { userId: partner.id }, scope, { expectedRevision: 0, bank: { accountName: "Synthetic", bankCode: "999", accountNumber: "123456789" }, taxIdentity: "SYNTHETIC123", recipientType: "resident_individual", nhiTreatment: "subject_execution_business" }, payeeKeyring);
   await approveAffiliatePayeeProfile(db, manager, scope, 1);
+  return { scope, manager, partner };
+}
+
+/** A partner-signed, manager-exported quote for the payout as it stands now. */
+async function exportQuote(t: Tenant, enrolment: Awaited<ReturnType<typeof enrolWithholding>>) {
+  const { scope, manager, partner } = enrolment;
   const quote = await createAffiliateRemunerationQuote(db, { userId: partner.id }, scope, t.payout.id, { bankFeeCents: 0 });
   expect(quote).not.toBeNull();
   await signAffiliateRemunerationQuote(db, { userId: partner.id }, scope, quote!.id, quote!.revision);
   expect(await exportAffiliateRemunerationQuote(db, manager, scope, quote!.id, { bankFeeCents: 0 }, payeeKeyring)).not.toBeNull();
   return quote!;
+}
+
+async function exportedQuote(t: Tenant) {
+  return exportQuote(t, await enrolWithholding(t));
+}
+
+function paidOutcomeForm(payoutId: string, quote: { id: string; netPayoutAmountCents: number }) {
+  const form = payoutOutcomeForm(payoutId, "paid");
+  form.set("remunerationSnapshotId", quote.id);
+  form.set("paidNetAmountCents", String(quote.netPayoutAmountCents));
+  form.set("paidNetConfirmed", "on");
+  return form;
 }
 
 describe("voidAffiliateCommissionAction recomputes the merchant's pending affiliate payout (A7 PAY-07)", () => {
@@ -269,9 +287,11 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     // Both sides fail closed with a conflict redirect, never an unhandled error.
     for (const result of results) expect(result.status).toBe("fulfilled");
     const [adminOutcome, merchantOutcome] = results.map((result) => (result as PromiseFulfilledResult<string>).value);
-    expect(["/admin/billing/dashboard", "/admin/billing/dashboard?error=conflict"]).toContain(adminOutcome);
+    // `commission`: the merchant's payout void committed before the admin
+    // action's pre-read, which then sees the commission already void.
+    expect(["/admin/billing/dashboard", "/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=commission"]).toContain(adminOutcome);
     expect(["/affiliates/commissions", "/affiliates/commissions?error=conflict"]).toContain(merchantOutcome);
-    expect([adminOutcome, merchantOutcome]).not.toEqual(["/admin/billing/dashboard?error=conflict", "/affiliates/commissions?error=conflict"]);
+    expect(merchantOutcome === "/affiliates/commissions" || adminOutcome === "/admin/billing/dashboard").toBe(true);
 
     const payout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     const commissions = await db.affiliateCommission.findMany({ where: { vendorId: a.vendor.id } });
@@ -292,5 +312,50 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
       expect(payout.commissionAmountCents).toBe(lockedTotal);
       expect(payout.finalAmountCents).toBe(lockedTotal);
     }
+  });
+
+  it("refuses to void a commission with an open chargeback dispute, then voids it once the dispute is released", async () => {
+    const a = await tenant("dispute");
+    const disputed = a.commissions[1]!;
+    const dispute = { vendorId: a.vendor.id, affiliateCommissionId: disputed.id, providerName: "synthetic", disputeCaseId: `case-${randomUUID()}`, occurredAt: new Date("2099-07-25T00:00:00.000Z") };
+    await appendDisputeLedgerEntry(db, { ...dispute, entryType: "dispute_opened", eventIdentity: `dispute-opened-${disputed.id}` });
+    const before = await tenantSnapshot(a.vendor.id);
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(disputed.id)))).resolves.toBe("/admin/billing/dashboard?error=dispute_open");
+
+    // Nothing written: no reversal, no status change, no payout recompute, no audit.
+    expect(await tenantSnapshot(a.vendor.id)).toBe(before);
+    await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission" } })).resolves.toBe(0);
+
+    await appendDisputeLedgerEntry(db, { ...dispute, entryType: "dispute_released", eventIdentity: `dispute-released-${disputed.id}` });
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(disputed.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(db.affiliateCommission.findUniqueOrThrow({ where: { id: disputed.id } })).resolves.toMatchObject({ status: "void" });
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({
+      status: "pending", commissionAmountCents: 4_000, heldAmountCents: 0, finalAmountCents: 4_000,
+    });
+  });
+
+  it("invalidates a quote exported before the void: paying with it is refused, a fresh quote pays the new amount", async () => {
+    const a = await tenant("stale-quote");
+    const voided = a.commissions[1]!;
+    const enrolment = await enrolWithholding(a);
+    const staleQuote = await exportQuote(a, enrolment);
+    expect(staleQuote.grossAmountCents).toBe(6_000);
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided.id)))).resolves.toBe("/admin/billing/dashboard");
+
+    runtime.merchant = a.merchant;
+    const beforeStalePayment = await tenantSnapshot(a.vendor.id);
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, staleQuote)))).resolves.toBe("/affiliates/commissions?error=conflict");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(beforeStalePayment);
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending", finalAmountCents: 4_000, paidAt: null });
+
+    const freshQuote = await exportQuote(a, enrolment);
+    expect(freshQuote.id).not.toBe(staleQuote.id);
+    expect(freshQuote.grossAmountCents).toBe(4_000);
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, freshQuote)))).resolves.toBe("/affiliates/commissions");
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({
+      status: "paid", finalAmountCents: 4_000, remunerationSnapshotId: freshQuote.id, paidNetAmountCents: freshQuote.netPayoutAmountCents,
+    });
   });
 });

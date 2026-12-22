@@ -8,6 +8,7 @@ import {
   REFUND_COMPLETION_RECONCILIATION_REASON,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { PayUniRefundIneligibleError } from "@/lib/payuni-refund-eligibility";
+import { isTransientTransactionConflict } from "@/lib/serializable-retry";
 
 /**
  * A8-03: PayUni accepted a refund, but booking it failed (a rule changed
@@ -38,6 +39,8 @@ function completionFailure(error: unknown): PayUniRefundCompletionFailure {
   if (error instanceof Error && error.message === "payuni_refund_event_already_booked") return "provider_event_already_booked";
   if (typeof error === "object" && error !== null && "code" in error
     && (error.code === "P2025" || error.code === "P2034")) return "transaction_conflict";
+  // A17 MINOR-3: exhausted 40001 / 40P01 retries are the same conflict as P2034.
+  if (isTransientTransactionConflict(error)) return "transaction_conflict";
   return "unexpected";
 }
 
