@@ -65,7 +65,7 @@
 | ☐ | `ECPAY_WEBHOOK_SECRET` | 不使用 | — | — | 不設 |
 | ☐ | `PAYUNI_LIVE_PROBE_*`、`PAYUNI_STAGING_PLAN_TEST_ENABLED`、`WP4_SANDBOX_EXECUTOR_ENABLED` | 只屬 staging／Preview 的受控測試；**Production 不設** | — | — | 不設 |
 
-**正式收款前另有工程 gate**（不是環境變數，但同屬上線條件）：RR-03、R448-03、B03-07，見 [production-cutover-runbook.md](production-cutover-runbook.md) S0。
+**正式收款前的三項工程 gate**（RR-03、R448-03、B03-07）已於 2026-12-23 簽核完成，見 [production-cutover-runbook.md](production-cutover-runbook.md) S0。仍需做的是：Production 排程要排 `webhook-retry`，以及下方 E 節的 Sentry 規則。
 
 ## D. Email（Resend）
 
@@ -87,7 +87,7 @@
 | ☐ | `NEXT_PUBLIC_SENTRY_DSN` | 同專案的 public DSN | owner | `NEXT_PUBLIC_SENTRY_DSN: PASS`（缺少為 `[WARN]`）；client 全域錯誤可回報 | 待 owner |
 | ☐ | `SENTRY_ENVIRONMENT`、`NEXT_PUBLIC_SENTRY_ENVIRONMENT` | `production`（1–64 個英數、點、底線、連字號） | owner | 兩項 `PASS`；事件 tag 正確 | 待 owner |
 | ☐ | `SENTRY_ORG`、`SENTRY_PROJECT`、`SENTRY_AUTH_TOKEN` | production 專案的 org slug、project slug、source map 上傳 token | owner | 三項 `PASS`（缺少為 `[WARN]`）；release／source map 可見 | 待 owner |
-| ☐ | Sentry 告警規則（O-17） | 為 `webhook_retry_requires_attention`、`webhook-retry exhausted`、`InventoryUnavailableError` 建立 Production 專案的 alert rule，通知 owner | owner | 建立後觸發一筆測試 | 待 owner |
+| ☐ | Sentry 告警規則（O-17） | 為下列 fingerprint 建立 Production 專案的 alert rule（設為「每次事件」或依頻率，不能只設「新 issue」），通知 owner：`payment-oversold-after-expiry`、`payment-paid-order-cancelled`、`payment-webhook-manual-reconciliation`、`payment-webhook-processing-failed`、`webhook-retry-requires-attention`（reason `exhausted`）。舊的 `InventoryUnavailableError` 條件在 #767 之後不會再觸發，不要再當作條件 | owner | 建立後觸發一筆測試 | 待 owner |
 | ☐ | `NEXT_PUBLIC_POSTHOG_KEY`、`NEXT_PUBLIC_POSTHOG_HOST` | PostHog production 專案 key 與 host。**這兩項在 preflight 是必要項目，缺少為 `[FAIL]`，會讓 build 失敗** | owner | 兩項 `PASS`；`production_smoke_test` 事件出現；capture API 200 | 待 owner |
 
 ## F. 註冊與機器人防護（O-26）

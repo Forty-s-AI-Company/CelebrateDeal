@@ -69,8 +69,8 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 | gate | 說明 | 狀態 |
 |---|---|---|
 | G-0.1 | 要部署的 master 含 #485（`git merge-base --is-ancestor b5ccee8c <部署 SHA>`） | 已成立（撰寫時 master `6f3de05e` 為後代） |
-| G-0.2 | B03-07：付款事實先記帳、庫存不足標記超賣並建立退款或工單；`TradeLExpireSec` ≤ 保留 TTL。完成前**不得在 Production 啟用 webhook-retry 排程**（`scheduled-jobs-runbook.md` §3.1）。程式送出的 `TradeLExpireSec` 為 600 秒（`payuni.ts`；買家等 UPP 結帳自 A7 PR ① 起才送，之前只有綁卡送）。**切換前重新確認** staging Sandbox 驗證結果（`payuni-payment-callback-runbook.md` §5 第 10 項）與 A7 PR ② 是否已合併 | 文件仍標「Production 上線前硬性 gate」，本次未找到已完成證據，**待主對話在切換前重新查證** |
-| G-0.3 | RR-03（人工對帳結案工具）與 R448-03（UPP 回呼不得讀 `VendorId`／`VendorSlug`／`ReferralCode`）：`payuni-payment-callback-runbook.md` §4 標為「正式收款前必修」 | 同上，**待查證**；未完成時 Production 不開放真實結帳 |
+| G-0.2 | B03-07：付款事實先記帳、庫存不足標記超賣並建立退款工作；`TradeLExpireSec` ≤ 保留 TTL | **已滿足**（2026-12-23 唯讀簽核，`docs/review-2026-12/g0-payment-gates-signoff-20261223.md`）：#767／#810 付款先記帳、售完標記並建立退款工作；#766 所有 UPP 結帳送 `TradeLExpireSec=600` ≤ 30 分鐘保留。**Production 必須排 `webhook-retry`**（它負責釋放過期保留、重試失敗通知）。PayUni 對舊表單的計時方式仍待 Sandbox 驗證（不影響金額正確性，最壞走售完退款） |
+| G-0.3 | RR-03（人工對帳結案工具）與 R448-03（UPP 回呼不得讀 `VendorId`／`VendorSlug`／`ReferralCode`） | **已滿足**（同上簽核報告）：RR-03 由 #765 完成（平台管理員＋15 分鐘 MFA、audit、只關閉事件與 hold；售完工作以「已在金流後台全額退款」結案時依 A9-01 記本地退款）；R448-03 由 #454 完成（PayUni 回呼不讀 VendorId／VendorSlug／ReferralCode，未知訂單丟 `UnknownCheckoutTransactionError`） |
 | G-0.4 | `PRODUCTION_DATABASE_URL` 與備份 workflow 指向的專案 ref 與 O-15 的決定一致 | 待 S4 |
 | G-0.5 | Production 資料庫現況：是否有需要保留的加密欄位、雜湊索引或 MFA；有哪些 `platform_admin`；`BillingPlan`（`starter`、`growth`、`team-pro`）是否存在。主對話無法讀取 Production | **待 owner 以唯讀連線查詢並回報筆數**（只回數字，不回個資） |
 
@@ -214,8 +214,8 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 | 平台管理員登入＋MFA | 能進後台；`/admin/merchant-invitations` 可用 |
 | Resend | 寄一封測試信到受控信箱，SPF／DKIM／DMARC 通過（`SMOKE_TEST_EMAIL`） |
 | Sentry | production 專案出現一筆測試事件，tag `environment=production` |
-| PayUni | 路由存在（`HEAD /api/webhooks/payments` 回 405 並帶 `Allow: POST`）。**不做真實付款**，除非 owner 另行明確授權並採 `payuni-live-one-time-probe.md` 的受控流程；若 G-0.2／G-0.3 未完成，Production 不開放商家結帳 |
-| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制。Production 用 Cloudflare Worker 的 `--env production`（含停擺告警 ping），部署順序與驗收見 `ops/cloudflare/scheduled-jobs-worker/README.md` 的「Production 排程與停擺告警」 |
+| PayUni | 路由存在（`HEAD /api/webhooks/payments` 回 405 並帶 `Allow: POST`）。**不做真實付款**，除非 owner 另行明確授權並採 `payuni-live-one-time-probe.md` 的受控流程 |
+| 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；**`webhook-retry` 必須排進 Production 的排程**（G-0.2 已滿足；它釋放過期的庫存保留、重試失敗的付款通知）。Production 用 Cloudflare Worker 的 `--env production`（含停擺告警 ping），部署順序與驗收見 `ops/cloudflare/scheduled-jobs-worker/README.md` 的「Production 排程與停擺告警」 |
 | `OPS_SMOKE_SECRET` | 獨立的維運 smoke 密鑰（已合併，`src/lib/ops-smoke-config.ts`），只開放 provider smoke 端點（寄測試信、分析與監控測試、Cloudflare Stream smoke），未設定時這些端點一律回 401。**Production 預設不設**，只在這一步需要跑這些端點時暫設，完成後移除；與 `JOB_SECRET`、`CRON_SECRET`、`CSRF_SECRET` 不同值，至少 32 字元。用法見 [production-env-checklist.md](production-env-checklist.md) H 節與 `docs/staging-production-env-vars.md` |
 
 - **驗收證據**：`production-cutover-receipt` 的 smoke 表格（只寫通過／未通過與時間）。
@@ -240,6 +240,8 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 - **驗收證據**：正式網址指向的部署 ID＝S8 的部署 ID（上面第 2 步的截圖或查詢結果，**不是** `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`）；`PRODUCTION_ROLLBACK_NOT_BEFORE` 已設定（S8 第 3a 步）；外部以 HTTPS 開啟首頁、`/login`、`/register`；憑證有效；`x-vercel-id` 區域符合 S4 的決定；Turnstile 元件出現；GO-NO-GO §0 的 Production 列由主對話更新。
 - **回滾**：移除該網域在 Vercel 的指派（網域回到 404），不涉及資料。**回滾只能退到「沒有公開入口」，不能退到舊 build。** 公開後若有兩個以上含 #485 的部署，也可以用 `Production rollback` 切到較早的那一個。
 - 公開後第一週：每日看排程與 Sentry、`needs_manual_reconciliation` 筆數（`payuni-payment-callback-runbook.md` §3）。
+- **開放真實結帳後的殘餘風險**（`g0-payment-gates-signoff-20261223.md` 第 3 節）：PayUni 已扣款、但本系統沒收到任何通知時，`webhook-retry` 會把交易轉成 `expired`，畫面看起來像已結束且沒有告警。建議正式開放結帳時同時開 `PAYMENT_RECONCILE_ENABLED`（D-9，owner 決定）；沒開的話，財務每天拿 PayUni 後台的已付款清單，比對本系統逾期（`expired`）與待付款（`pending`）的交易。
+- 每輪看 `/api/jobs/webhook-retry` 的回應：`inventory.deferred` 連續大於 0（積壓）、`inventory.held` 持續增加（待人工對帳沒人處理）、`exhausted` 大於 0、`paymentPaidCatchup.skipped` 連續出現、HTTP 503。第一次啟用時 `payment_paid` 補跑可能一次處理一批 10 分鐘到 48 小時內的付款訂單（有冪等鍵，不會重複）。
 
 ---
 
@@ -264,4 +266,4 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 4. GitHub environment 名稱（`production` 或 `Production`）：GitHub 不分大小寫，已確認是同一個（2026-12-23 複查），不需 owner 補。
 5. 正式網域（沿用 `celebratedeal.carry-digital-nomad.in.net` 或新網域）與 Spaceship 的 DNS 清單（見子網域盤點）。
 6. Production 現有平台管理員帳號的處置方式（S9）。
-7. 是否授權 Production 開放真實付款，以及 G-0.2、G-0.3 的完成證據由誰簽核。
+7. 是否授權 Production 開放真實付款（G-0.2、G-0.3 已於 2026-12-23 簽核，見 S0）。

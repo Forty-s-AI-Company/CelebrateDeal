@@ -134,10 +134,10 @@
 |---|---|---|---|
 | `NetAmount`／`GatewayFee` | UPP 返回沒有 | 回呼沒帶時以合約費率計算（F-040，`PAYUNI_CREDIT_FEE_BPS`） | **一致** |
 | `TradeFee`（查詢） | `DataSource=A` 且 `TradeStatus=1` 時有正確手續費 | 程式沒讀 | **程式沒處理**：可用查詢結果校正實際手續費，待會計師 D-30 決定費率來源後再評估 |
-| `VendorId`／`VendorSlug`／`ReferralCode` | UPP 返回沒有這些欄位 | 程式註解說明租戶與推薦碼不再從回呼讀取，訂單號必須對得上伺服器建立的 checkout 交易（F-048）；但 `payuni-payment-callback-runbook.md` §4 的 R448-03 仍標「正式收款前必修」 | 官方沒有這些欄位，與 R448-03 的方向一致；**R448-03 是否已完成未在本次查證** |
+| `VendorId`／`VendorSlug`／`ReferralCode` | UPP 返回沒有這些欄位 | 程式註解說明租戶與推薦碼不再從回呼讀取，訂單號必須對得上伺服器建立的 checkout 交易（F-048）；R448-03 已完成（#454，2026-12-23 簽核，見 `docs/review-2026-12/g0-payment-gates-signoff-20261223.md`） | 官方沒有這些欄位，與 R448-03 的方向一致；**R448-03 已完成** |
 | `ResCode`、`Message` | 信用卡區塊有 `ResCode`、`ResCodeMsg` | 只保留有界診斷碼，不存自由文字 | **一致** |
 | `CardInst`／`FirstAmt`／`EachAmt`（分期） | 有 | 程式沒讀；checkout 只啟用一次付清，分期不會出現 | **程式沒處理**（目前不需要） |
-| `TradeLExpireSec` | 60～600 | 送 600 | **一致**（≤ 庫存保留 TTL，B03-07 gate 的一部分） |
+| `TradeLExpireSec` | 60～600 | 送 600 | **一致**（≤ 庫存保留 TTL，B03-07 已完成） |
 | `Version` | 回呼 2.0 | 驗簽要求 `2.0` | **一致**；失效通知 1.0 會被拒（見 §3.2 的 4） |
 | 回呼來源 | 以 NotifyURL 為主，ReturnURL 為前景 | Return 與 Notify 對同一狀態收斂到同一個 eventId；外層 `Status` 不符時 Return 讓位給 Notify | **一致** |
 | 查詢 `RefundStatus` | 1、2、3、8 | 只認 2；其他當作「不能證明已退款」 | **一致**（保守） |

@@ -77,10 +77,10 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 
 ### 3.1 webhook-retry 的人工處理訊號（B03-07）
 
-排程啟用後，保留超過 30 分鐘的庫存會被釋放、交易改成 `expired`。若 PayUni 之後才送來 `paid` 而商品已售完，`InventoryUnavailableError` 會讓整筆付款處理 rollback，重試 5 次後變成 `exhausted`：**買家已付款，訂單卻停在未付**。目前的最小保護：
+排程啟用後，保留超過 30 分鐘的庫存會被釋放、交易改成 `expired`。若 PayUni 之後才送來 `paid` 而商品已售完：A7（#767）起，晚到的 `paid` **先記帳**（交易記為 paid、訂單維持逾期、建立 `manual:oversold:<交易 id>` 待退款工作並發 Sentry `payment-oversold-after-expiry`），不再因 `InventoryUnavailableError` rollback（2026-12-23 簽核，`docs/review-2026-12/g0-payment-gates-signoff-20261223.md`）。以下是 webhook 重試本身的人工處理訊號：
 
 - 每次重試遇到售完、或事件進入 `exhausted`，都會以 **error 等級**送出 Sentry 訊息 `webhook_retry_requires_attention`，tag `reason` 是 `inventory_unavailable` 或 `exhausted`，extra 只有內部 `eventId` 與 `orderNumber`（不含買家資料、payload 或 provider 訊息）。
-- `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。
+- `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。**A7 之後 paid 路徑不再丟 `InventoryUnavailableError`，所以 `inventory_unavailable` 告警與 `inventoryUnavailable` 計數實際上不會再大於 0**；售完的訊號改看 Sentry `payment-oversold-after-expiry`（或 `payment-paid-order-cancelled`）與 Webhook 對帳中心的待人工對帳。
 - owner 需在 staging 的 Sentry 專案為 `webhook_retry_requires_attention` 建立告警規則（通知到值班信箱或 Slack）。
 - 處理方式：用 `eventId`／`orderNumber` 在後台找到交易，向 PayUni 查實際付款狀態；已付款就人工補庫存或走退款，並在付款事件 SOP 記錄。
 - **`exhausted` 的已付款事件（金流資金審查 F-5，暫時性故障用完重試）**：不必改資料庫。`PAYMENT_RECONCILE_ENABLED=true` 時，補單排程查到 PayUni 已付款且金額相符就會自動重新入帳（AuditLog `payment_webhook_exhausted_recovered`）。沒開補單、或想立即處理時：平台財務到 `/admin/billing/webhooks/<eventId>`，先在 PayUni 後台確認已付款且金額相符，勾選確認後按「重新入帳」（需 15 分鐘內的 MFA 驗證，會寫稽核紀錄）。兩者都走一般入帳流程；商品已售完或訂單已過期時照晚到付款規則建立售完退款工作，不會直接開通。金額或商家對不上時不會入帳，頁面會說明原因；交易已經入帳（已付款、部分退款、已退款）時頁面不顯示按鈕，只說明已入帳。看到 AuditLog `payment_webhook_exhausted_recovery_post_commit_failed`（或告警 `exhausted_recovery_post_commit`）表示款項已入帳、只有入帳後的步驟（例如電子發票）失敗：不要再重新入帳，請工程確認後續步驟。細節見 `docs/domain-workflows.md`〈付款通知遺失時的主動查詢（A-2 05）〉的「重試用盡的已付款事件」。
@@ -94,7 +94,7 @@ job 最後一段補跑 `payment_paid` 自動化，結果放在回應的 `payment
 - `{ "failed": true }`：整段補跑丟錯（例如資料庫查詢失敗），HTTP 仍是 200，Sentry 有 `source: "webhook_retry_job"`、`operation: "payment_paid_catchup"`。單次可忽略（下一輪重掃，48 小時內的訂單都會再試）；連續數輪出現就要查資料庫或部署。
 - `failed` 計數大於 0 時，Sentry 有 `catchup_rule_failed`；哪條規則、為什麼記在商家後台的執行日誌。
 
-**Production 上線前硬性 gate：B03-07 必修。** 付款事實一律先記帳、不得因庫存 rollback；庫存不足時把訂單標記為超賣並建立退款或人工工單；UPP 的 `TradeLExpireSec` 必須 ≤ 保留 TTL。上述完成前，Production 不得啟用 webhook-retry 排程。
+**B03-07 已完成**（#766／#767／#810，2026-12-23 簽核，見上述報告）：付款事實一律先記帳、不因庫存 rollback；庫存不足時建立退款工作；UPP 的 `TradeLExpireSec`（600 秒）≤ 保留 TTL（30 分鐘）。**Production 要啟用 webhook-retry 排程**：不排的話，沒付款的結帳會一直佔住庫存、失敗的付款通知不會自動重試。
 
 ### 暫停與恢復
 
