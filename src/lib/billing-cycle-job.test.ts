@@ -83,6 +83,31 @@ describe("runBillingCycleJob", () => {
     });
   });
 
+  it("is platform-wide without options: no vendor filter on subscriptions or the overdue sweep", async () => {
+    await runBillingCycleJob(now);
+
+    expect(mocks.subscriptionFindMany).toHaveBeenCalledOnce();
+    const subscriptionWhere = mocks.subscriptionFindMany.mock.calls[0]?.[0].where;
+    expect(subscriptionWhere).not.toHaveProperty("vendorId");
+    expect(subscriptionWhere).toMatchObject({ status: "active", startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") } });
+    expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", dueAt: { lt: now } });
+  });
+
+  it("limits issuing and the overdue sweep to the given vendors for internal callers", async () => {
+    const vendorIds = ["vendor-due", "vendor-not-due"];
+
+    await runBillingCycleJob(now, { vendorIds });
+
+    expect(mocks.subscriptionFindMany.mock.calls[0]?.[0].where).toMatchObject({
+      vendorId: { in: vendorIds },
+      status: "active",
+    });
+    expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
+      where: { vendorId: { in: vendorIds }, status: "issued", dueAt: { lt: now } },
+      data: { status: "overdue" },
+    });
+  });
+
   it("issues on the issue day itself and passes the run time to invoice generation (A6)", async () => {
     mocks.subscriptionFindMany.mockResolvedValueOnce([
       { vendorId: "vendor-issue-today", billingCycleDay: 6, startedAt: new Date("2026-01-01T00:00:00.000Z") },

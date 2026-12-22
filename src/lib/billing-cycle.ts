@@ -1,8 +1,8 @@
 import { Prisma, type Invoice, type Settlement } from "@prisma/client";
 import {
   calculateSettlement,
-  invoiceDueAt,
   invoiceNumber,
+  invoicePaymentDeadline,
   StreamUsageReconciliationRequiredError,
   UnclassifiedPaymentPurposeError,
 } from "@/lib/billing";
@@ -163,7 +163,7 @@ export async function generateSettlementForVendor(
   } as const;
   const expectedInvoiceAmounts = invoiceAmountSnapshot(calculation);
   const invoiceNo = invoiceNumber(vendor.slug, monthKey, vendorId);
-  const dueAt = invoiceDueAt(monthKey, calculation.subscription?.billingCycleDay ?? 5);
+  const billingCycleDay = calculation.subscription?.billingCycleDay ?? 5;
 
   try {
     const result = await db.$transaction(async (tx) => {
@@ -235,6 +235,16 @@ export async function generateSettlementForVendor(
       }
 
       const currentInvoice = await tx.invoice.findUnique({ where: { invoiceNumber: invoiceNo } });
+      // The invoice number is derived from this vendor, but a (vanishingly
+      // unlikely) collision must never let one vendor's run rewrite another
+      // vendor's invoice.
+      if (currentInvoice && currentInvoice.vendorId !== vendorId) {
+        throw new BillingCycleError("conflict");
+      }
+      // A6: the deadline counts from the invoice's first creation (its
+      // createdAt never changes, so regeneration never moves the deadline)
+      // and is never earlier than the month's scheduled deadline.
+      const dueAt = invoicePaymentDeadline(monthKey, billingCycleDay, currentInvoice?.createdAt ?? now);
       if (currentInvoice && isTerminalInvoiceStatus(currentInvoice.status)) {
         if (!invoiceAmountsMatch(currentInvoice, expectedInvoiceAmounts)) {
           throw new BillingCycleError("terminal_invoice_amount_conflict");
@@ -244,17 +254,7 @@ export async function generateSettlementForVendor(
         return { settlement, invoice, outcome: "terminal_unchanged" as const };
       }
 
-      // An invoice is overdue only while its payment deadline has passed
-      // (the billing-cycle job marks `issued` with `dueAt < now`). Before the
-      // payment term existed, dueAt was the issue day itself, so an invoice
-      // could be `overdue` the moment it was issued. When regeneration moves
-      // dueAt to a deadline that has not passed yet, reopen exactly that case
-      // back to `issued`. Only `overdue` is ever reopened: paid, refunded,
-      // void and draft keep their status. The status was read inside this
-      // Serializable transaction, so a concurrent payment forces a conflict
-      // instead of being overwritten.
-      const reopenOverdue = currentInvoice?.status === "overdue" && dueAt.getTime() >= now.getTime();
-      const invoice = await tx.invoice.upsert({
+      let invoice = await tx.invoice.upsert({
         where: { invoiceNumber: invoiceNo },
         create: {
           vendorId,
@@ -264,17 +264,39 @@ export async function generateSettlementForVendor(
           ...expectedInvoiceAmounts,
           dueAt,
           status: "issued",
+          // The deadline anchor: pinned to the run time so a regeneration
+          // computes the same deadline as this first insert.
+          createdAt: now,
         },
         update: {
           ...expectedInvoiceAmounts,
-          // Regeneration can refresh an open invoice, but never changes its
-          // paidAt, and changes its status only to reopen a not-yet-due
-          // overdue invoice (above). Terminal invoices use the guarded
-          // branch above.
+          // Regeneration refreshes an open invoice's amounts and deadline but
+          // never its status or paidAt here. Terminal invoices use the guarded
+          // branch above; reopening an overdue invoice is the guarded update
+          // below.
           dueAt,
-          ...(reopenOverdue ? { status: "issued" } : {}),
         },
       });
+
+      // An invoice is overdue only while its payment deadline has passed (the
+      // billing-cycle job marks `issued` with `dueAt < now`, the exact
+      // complement of `dueAt >= now` here). Before the payment term existed,
+      // dueAt was the issue day itself, so an invoice could be `overdue` the
+      // moment it was issued. When its deadline has not passed yet, reopen it
+      // to `issued`. The conditional update only ever moves `overdue` to
+      // `issued` for this vendor's invoice, so a payment committed in between
+      // can never be overwritten even without relying on the isolation level.
+      if (currentInvoice?.status === "overdue" && dueAt.getTime() >= now.getTime()) {
+        const reopened = await tx.invoice.updateMany({
+          where: { id: invoice.id, vendorId, status: "overdue", dueAt: { gte: now } },
+          data: { status: "issued" },
+        });
+        if (reopened.count === 1) {
+          const refreshed = await tx.invoice.findUnique({ where: { id: invoice.id } });
+          if (!refreshed) throw new BillingCycleError("conflict");
+          invoice = refreshed;
+        }
+      }
 
       return { settlement, invoice, outcome: existingSettlement ? "updated" as const : "created" as const };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });

@@ -74,6 +74,10 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).toContain("交易服務費");
     expect(html).toContain("聯盟結算管理費");
     expect(html).toContain("繳費期限");
+    // The deadline is shown as a Taiwan date only; created/paid times keep their time.
+    expect(html).toContain("2026年7月10日");
+    expect(html).not.toContain("2026年7月10日 上午8:00");
+    expect(html).toContain("2026年7月8日 上午8:00");
     expect(html).toContain("小計");
     expect(html).toContain("稅額");
     expect(html).toContain("總額");

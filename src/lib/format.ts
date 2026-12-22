@@ -34,6 +34,14 @@ export function formatDateTime(date: Date | string, timeZone: string = DEFAULT_D
   }).format(new Date(date));
 }
 
+/** 只顯示日期（例如帳單的繳費期限），同樣以台灣時間判斷是哪一天。 */
+export function formatDate(date: Date | string, timeZone: string = DEFAULT_DISPLAY_TIME_ZONE) {
+  return new Intl.DateTimeFormat("zh-TW", {
+    dateStyle: "medium",
+    timeZone,
+  }).format(new Date(date));
+}
+
 /** 使用者看得懂的時區名稱：Asia/Taipei 顯示為「台灣時間」，其他時區保留 IANA 名稱。 */
 export function formatTimeZoneLabel(timeZone: string) {
   return timeZone === DEFAULT_DISPLAY_TIME_ZONE ? "台灣時間" : timeZone;

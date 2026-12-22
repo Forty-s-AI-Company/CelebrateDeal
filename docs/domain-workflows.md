@@ -619,6 +619,24 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **`pending` 怎麼結束**：PayUni 退款送出前先建立一筆 `pending` 退款保留（`request:` 事件 id）。PayUni 明確回成功時，同一交易內改成 `processed` 並更新交易為 `refunded`／`partially_refunded`（`src/lib/payuni-refund-execution.ts`）；PayUni 明確拒絕（請求格式類錯誤）改成 `failed`；逾時或結果不明時保留 `pending` 並改標 `ambiguous:`，等退款對帳（`reconcilePayUniRefund`）依 PayUni 查詢結果結案。若 PayUni 一再確認沒有退款，財務管理員可在保留建立 36 小時後（24 小時窗口加兩次間隔 6 小時的確認）手動釋放，改成 `failed`（`src/lib/payuni-refund-hold-release.ts`，F-046）。
 - **相關檔案**：`src/app/admin/billing/refunds/page.tsx`、`src/lib/admin-refund-search.ts`、`src/lib/oversold-refund-prefill.ts`、`src/app/admin/billing/refund-reconciliation/[id]/page.tsx`、`src/lib/refund-search-index-schema-contract.test.ts`、`prisma/migrations/20261205120000_payment_transaction_order_number_idx` 至 `20261205120300_support_case_case_number_idx`。
 
+### 平台月費帳單：開立、繳費期限與逾期（A6）
+
+平台向商家收的月費帳單（`Invoice`，`invoiceType: "monthly"`）由 billing-cycle 排程（`src/lib/billing-cycle-job.ts`）或管理員在 `/admin/billing/settlements` 手動產生，兩者都走 `generateSettlementForVendor`（`src/lib/billing-cycle.ts`）。日期規則在 `src/lib/billing.ts`。正式站目前不排 billing-cycle（月費收款尚未開放）。
+
+- **何時開立**：排程每次處理「上個月」，商家的帳單日（`VendorSubscription.billingCycleDay`，預設 5）到了才產生，也就是 `invoiceIssueAt(monthKey, billingCycleDay)`：上個月結束後那個月的帳單日 00:00 UTC。帳單日超過當月天數時取當月最後一天（例如帳單日 31 遇到 2 月取 28 或 29 日）。之後每次執行都會重新產生同一個月份，直到月結鎖定。
+- **繳費期限（`Invoice.dueAt`）**：`invoicePaymentDeadline`＝下列兩者較晚的一個：
+  - 排定期限 `invoiceDueAt`＝開立日加 `INVOICE_PAYMENT_TERM_DAYS`（7）天；
+  - 帳單**第一次建立**那天（UTC 日期 00:00）加 7 天。
+  準時開立時兩者相同。延後開立時（排程停擺後補跑、Stream 用量對帳不符讓月結被擋、管理員手動補產生舊月份、帳單日 28～31 號的商家在當月沒產生成功）期限從建立那天起算，所以帳單不會一建立就逾期。起算點是 `Invoice.createdAt`（建立時寫入本次執行時間，之後不會改），重新產生只讀它，期限不會因為每天重新產生而往後移。
+- **何時標成逾期**：每次排程結尾把 `status = issued` 且 `dueAt < now` 的帳單改成 `overdue`；只動 `issued`，不動其他狀態。剛好在期限那一刻仍是 `issued`。
+- **逾期目前只影響顯示**：商家帳單頁顯示橘色「已逾期」。`overdue` 與 `issued` 一樣可以付款（`invoice-actions.ts`、`payment-webhooks.ts` 都接受兩者），對帳也都當成未結，沒有停權、催繳或通知。商家帳單列表與明細的「繳費期限」只顯示台灣時間的日期，不顯示時間。
+- **重新產生時哪些狀態不會被改**：
+  - `paid`／`partially_refunded`／`refunded`：金額不同就拒絕（`terminal_invoice_amount_conflict`），金額相同只更新 `dueAt`，狀態與 `paidAt` 不變。
+  - `issued`／`void`／`draft`：更新金額與 `dueAt`，狀態不變。
+  - `overdue`：更新金額與 `dueAt`；只有算出來的期限還沒過（`dueAt >= now`，與逾期條件互補）時才以條件式更新（限定這張帳單、這個商家、狀態仍是 `overdue`）改回 `issued`。這是為了 A6 之前的舊帳單：舊版把開立日直接當期限，帳單一開立就被標成逾期。期限已過的仍維持 `overdue`。
+  - 帳單編號對到別的商家的帳單時拒絕（`conflict`），不覆寫。
+- **租戶與範圍**：排程 route（`/api/jobs/billing-cycle`）只驗 CRON／JOB secret，不接受任何參數，永遠處理全平台。`runBillingCycleJob(now, { vendorIds })` 的商家範圍只給程式內部與 DB 測試用，讓測試只碰自己建立的商家。
+
 ## 租戶與權限
 
 從已驗證使用者、active membership、current vendor、platform role 與 capability 追到最後一個 DB 操作。每個輸入 ID 及 relation connect 必須以 compound ownership predicate 或 server-side ownership check 綁定；不先做 global query 再於記憶體過濾。

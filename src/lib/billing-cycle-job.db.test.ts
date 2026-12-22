@@ -10,9 +10,11 @@ import { getDb } from "@/lib/db";
  * gives it a seven-day payment term. It used to store the issue day itself as
  * `dueAt`, so the same run marked every new invoice overdue.
  *
- * The job is platform-wide, so these assertions only look at this file's own
- * vendors and invoices; any other active subscription left in the shared test
- * database is processed too and is not asserted on.
+ * Every run is limited to this file's own vendors through the job's internal
+ * `vendorIds` option, so the file neither writes to nor depends on data other
+ * test files left in the shared database. The platform-wide default (what the
+ * scheduled route runs) is covered without a database in
+ * billing-cycle-job.test.ts.
  */
 const db = getDb();
 const vendorIds: string[] = [];
@@ -23,6 +25,10 @@ const monthKey = "2031-03";
 const issueDay = new Date("2031-04-05T00:00:00.000Z");
 const deadline = new Date("2031-04-12T00:00:00.000Z");
 const dayMs = 24 * 60 * 60 * 1000;
+
+function runOwn(vendorId: string, now: Date) {
+  return runBillingCycleJob(now, { vendorIds: [vendorId] });
+}
 
 afterEach(async () => {
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
@@ -84,26 +90,25 @@ describe("billing-cycle job payment term (A6)", () => {
     const voided = await otherInvoice(vendor.id, { monthKey: "2031-02", status: "void", dueAt: new Date("2031-03-12T00:00:00.000Z") });
 
     // The day before the issue day: nothing is issued yet.
-    await runBillingCycleJob(new Date(issueDay.getTime() - 1));
+    await runOwn(vendor.id, new Date(issueDay.getTime() - 1));
     await expect(db.invoice.count({ where: { vendorId: vendor.id, monthKey } })).resolves.toBe(0);
 
-    const issuedRun = await runBillingCycleJob(new Date(issueDay.getTime() + 60 * 60 * 1000));
-    expect(issuedRun.monthKey).toBe(monthKey);
-    expect(issuedRun.processed).toBeGreaterThanOrEqual(1);
+    const issuedRun = await runOwn(vendor.id, new Date(issueDay.getTime() + 60 * 60 * 1000));
+    expect(issuedRun).toMatchObject({ monthKey, processed: 1, skippedNotDue: 0, failed: 0, overdueMarked: 0 });
     const issued = await monthlyInvoice(vendor.id);
     expect(issued).toMatchObject({ status: "issued", dueAt: deadline, paidAt: null });
     expect(issued.dueAt!.getTime() - issueDay.getTime()).toBe(INVOICE_PAYMENT_TERM_DAYS * dayMs);
 
     // Exactly at the deadline the invoice is still payable on time.
-    await runBillingCycleJob(deadline);
+    await runOwn(vendor.id, deadline);
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: deadline });
 
-    const overdueRun = await runBillingCycleJob(new Date(deadline.getTime() + 1));
-    expect(overdueRun.overdueMarked).toBeGreaterThanOrEqual(1);
+    const overdueRun = await runOwn(vendor.id, new Date(deadline.getTime() + 1));
+    expect(overdueRun).toMatchObject({ processed: 1, overdueMarked: 1 });
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: deadline, paidAt: null });
 
     // A later run regenerates the month but does not reopen a really overdue invoice.
-    await runBillingCycleJob(new Date("2031-04-20T00:00:00.000Z"));
+    await runOwn(vendor.id, new Date("2031-04-20T00:00:00.000Z"));
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: deadline });
 
     // Paid and void invoices with long-past deadlines are never touched.
@@ -117,12 +122,12 @@ describe("billing-cycle job payment term (A6)", () => {
 
   it("keeps a paid invoice paid when the month is regenerated after its deadline", async () => {
     const vendor = await vendorWithSubscription();
-    await runBillingCycleJob(new Date(issueDay.getTime() + 60 * 60 * 1000));
+    await runOwn(vendor.id, new Date(issueDay.getTime() + 60 * 60 * 1000));
     const issued = await monthlyInvoice(vendor.id);
     const paidAt = new Date("2031-04-08T03:00:00.000Z");
     await db.invoice.update({ where: { id: issued.id }, data: { status: "paid", paidAt } });
 
-    await runBillingCycleJob(new Date(deadline.getTime() + 3 * dayMs));
+    await runOwn(vendor.id, new Date(deadline.getTime() + 3 * dayMs));
 
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({
       status: "paid", paidAt, dueAt: deadline, totalCents: issued.totalCents,
@@ -131,20 +136,62 @@ describe("billing-cycle job payment term (A6)", () => {
 
   it("reopens a legacy invoice that was overdue the moment it was issued, until the new deadline passes", async () => {
     const vendor = await vendorWithSubscription();
-    await runBillingCycleJob(new Date(issueDay.getTime() + 60 * 60 * 1000));
+    await runOwn(vendor.id, new Date(issueDay.getTime() + 60 * 60 * 1000));
     const issued = await monthlyInvoice(vendor.id);
     // What the old code left behind: dueAt equal to the issue day, already overdue.
     await db.invoice.update({ where: { id: issued.id }, data: { status: "overdue", dueAt: issueDay } });
     // An older legacy invoice is not regenerated by this run and stays overdue.
     const older = await otherInvoice(vendor.id, { monthKey: "2031-02", status: "overdue", dueAt: new Date("2031-03-05T00:00:00.000Z") });
 
-    const rerun = await runBillingCycleJob(new Date("2031-04-06T00:00:00.000Z"));
+    const rerun = await runOwn(vendor.id, new Date("2031-04-06T00:00:00.000Z"));
 
-    expect(rerun.processed).toBeGreaterThanOrEqual(1);
+    expect(rerun).toMatchObject({ processed: 1, overdueMarked: 0 });
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: deadline, paidAt: null });
     await expect(db.invoice.findUnique({ where: { id: older.id } })).resolves.toMatchObject({ status: "overdue", dueAt: older.dueAt });
 
-    await runBillingCycleJob(new Date(deadline.getTime() + 1));
+    await runOwn(vendor.id, new Date(deadline.getTime() + 1));
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: deadline });
+  });
+
+  it("gives an invoice first issued after its scheduled deadline a full term from the day it is created", async () => {
+    const vendor = await vendorWithSubscription();
+    // The job did not issue this month until 2031-04-20, after the scheduled 2031-04-12 deadline.
+    const lateRunAt = new Date("2031-04-20T17:22:00.000Z");
+    const lateDeadline = new Date("2031-04-27T00:00:00.000Z");
+
+    const lateRun = await runOwn(vendor.id, lateRunAt);
+
+    expect(lateRun).toMatchObject({ processed: 1, overdueMarked: 0 });
+    const issued = await monthlyInvoice(vendor.id);
+    expect(issued).toMatchObject({ status: "issued", dueAt: lateDeadline, createdAt: lateRunAt });
+
+    // Daily reruns regenerate the month without moving the deadline.
+    await runOwn(vendor.id, new Date("2031-04-25T17:22:00.000Z"));
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: lateDeadline, createdAt: lateRunAt });
+    await runOwn(vendor.id, lateDeadline);
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: lateDeadline });
+
+    const overdueRun = await runOwn(vendor.id, new Date(lateDeadline.getTime() + 1));
+    expect(overdueRun).toMatchObject({ overdueMarked: 1 });
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: lateDeadline });
+
+    // Later regenerations keep it overdue and keep the same deadline.
+    await runOwn(vendor.id, new Date("2031-04-30T17:22:00.000Z"));
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: lateDeadline });
+  });
+
+  it("leaves vendors outside the given scope untouched", async () => {
+    const vendor = await vendorWithSubscription();
+    const outside = await vendorWithSubscription();
+    const outsideInvoice = await otherInvoice(outside.id, { monthKey: "2031-02", status: "issued", dueAt: new Date("2031-03-12T00:00:00.000Z") });
+
+    await runOwn(vendor.id, new Date(deadline.getTime() + 1));
+
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: new Date("2031-04-19T00:00:00.000Z") });
+    await expect(db.invoice.count({ where: { vendorId: outside.id, monthKey } })).resolves.toBe(0);
+    await expect(db.settlement.count({ where: { vendorId: outside.id } })).resolves.toBe(0);
+    await expect(db.invoice.findUnique({ where: { id: outsideInvoice.id } })).resolves.toMatchObject({
+      status: "issued", updatedAt: outsideInvoice.updatedAt,
+    });
   });
 });

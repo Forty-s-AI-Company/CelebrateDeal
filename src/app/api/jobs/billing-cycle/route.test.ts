@@ -74,6 +74,8 @@ describe("POST /api/jobs/billing-cycle", () => {
       automaticCharges: 0,
     });
     expect(mocks.runBillingCycleJob).toHaveBeenCalledOnce();
+    // The scheduled run is platform-wide: no vendor scope or time from the request.
+    expect(mocks.runBillingCycleJob).toHaveBeenCalledWith();
   });
 
   it("fails closed without leaking a job error", async () => {
@@ -122,6 +124,7 @@ describe("GET /api/jobs/billing-cycle (Vercel Cron entry)", () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ ok: true, monthKey: "2026-07", automaticCharges: 0 });
     expect(mocks.runBillingCycleJob).toHaveBeenCalledOnce();
+    expect(mocks.runBillingCycleJob).toHaveBeenCalledWith();
   });
 
   it("fails closed when CRON_SECRET is not configured", async () => {

@@ -77,18 +77,35 @@ export function invoiceIssueAt(monthKey: string, billingCycleDay: number) {
   return new Date(Date.UTC(year, month, normalizedDay));
 }
 
+function utcDayPlusPaymentTerm(value: Date) {
+  return new Date(Date.UTC(
+    value.getUTCFullYear(),
+    value.getUTCMonth(),
+    value.getUTCDate() + INVOICE_PAYMENT_TERM_DAYS,
+  ));
+}
+
 /**
- * The payment deadline stored as `Invoice.dueAt`: the issue day plus the
- * payment term. It is deliberately a different value from the issue day, so
- * the job that issues an invoice never marks it overdue in the same run.
+ * The scheduled payment deadline of a month: the issue day plus the payment
+ * term. An invoice issued on time gets exactly this deadline.
  */
 export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
-  const issueAt = invoiceIssueAt(monthKey, billingCycleDay);
-  return new Date(Date.UTC(
-    issueAt.getUTCFullYear(),
-    issueAt.getUTCMonth(),
-    issueAt.getUTCDate() + INVOICE_PAYMENT_TERM_DAYS,
-  ));
+  return utcDayPlusPaymentTerm(invoiceIssueAt(monthKey, billingCycleDay));
+}
+
+/**
+ * The payment deadline stored as `Invoice.dueAt`: the scheduled deadline, but
+ * never earlier than the payment term counted from the UTC day the invoice was
+ * first created. An invoice issued late (the job was down, a Stream usage
+ * mismatch held the month, or an admin generated an old month by hand) still
+ * gets the full term, so no invoice is overdue the moment it is created. The
+ * anchor is `Invoice.createdAt`, which never changes after the first insert,
+ * so regenerating an invoice never moves its deadline.
+ */
+export function invoicePaymentDeadline(monthKey: string, billingCycleDay: number, firstCreatedAt: Date) {
+  const scheduled = invoiceDueAt(monthKey, billingCycleDay);
+  const fromCreation = utcDayPlusPaymentTerm(firstCreatedAt);
+  return fromCreation > scheduled ? fromCreation : scheduled;
 }
 
 function ceilCharge(units: number, blockSize: number, unitPriceCents: number) {
