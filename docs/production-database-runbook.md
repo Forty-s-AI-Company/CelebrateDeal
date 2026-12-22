@@ -260,7 +260,7 @@ Production 禁止：
 
 建議策略：
 
-1. App rollback 優先使用 Vercel previous deployment。
+1. 程式回滾只用 `Production rollback` workflow（見 `docs/runbooks/production-deploy-rollback.md` 第 4、5 節）；不要用 Vercel 介面的 Instant Rollback 或 Promote，它們會繞過 `PRODUCTION_ROLLBACK_NOT_BEFORE` 保護與觸發者名單。
 2. DB migration 若已成功但 app 出錯，優先 forward fix 或 app rollback。
 3. DB migration 若破壞財務資料，使用 migration 前 snapshot restore 到新 Supabase project。
 4. restore 後更新 Vercel `DATABASE_URL` / `DIRECT_URL` 指向復原 DB。

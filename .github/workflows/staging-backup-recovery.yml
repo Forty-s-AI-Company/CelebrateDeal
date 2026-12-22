@@ -1,3 +1,7 @@
+# RETIRED: superseded by staging-release-rehearsal.yml (docs/runbooks/release-rehearsal.md).
+# Kept only because scripts/staging-backup-recovery-workflow.test.mjs and
+# `npm run secure:staging:contract` still read this file. It pins an old backup
+# run and commit and needs a private key that was never configured; do not run it.
 name: Staging encrypted backup recovery drill
 
 on:

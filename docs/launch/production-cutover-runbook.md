@@ -26,30 +26,35 @@
 
 **角色**
 
-- owner：a25814740（GitHub `Production` environment 的 required reviewer；Vercel、Supabase、Cloudflare、PayUni、Resend、Sentry 帳號持有者）。
-- 主對話：Claude 主對話。不輸入、不產生、不經手任何 secret；可唯讀查證、啟動 workflow（需核准者由 owner 按）、寫文件、驗收 smoke。
+- owner：a25814740（GitHub 倉庫擁有者，也是 `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 觸發者名單上的帳號；Vercel、Supabase、Spaceship（網域與 DNS）、Cloudflare（Stream、R2、Turnstile、排程 Worker）、PayUni、Resend、Sentry 帳號持有者）。
+- 主對話：Claude 主對話。不輸入、不產生、不經手任何 secret；可唯讀查證、寫文件、驗收 smoke。啟動正式 workflow 只能在 owner 當次明確授權後進行，沒有授權不得觸發。
 - 工程：由主對話派給 `engineer-hard`（Opus）並經 `reviewer` 審查的 PR（Fable 不寫程式）。
 
-**GitHub Production environment 的核准點（owner 必須按 Approve）**
+**正式 workflow 的把關方式：目前沒有核准關卡**
 
-`production-migrate.yml` 的 job 掛在 `environment: production`（workflow 檔寫小寫；OWNER-ACTIONS 稱 `Production`，以 GitHub Settings 實際名稱為準，**待 owner 確認兩者是同一個 environment**）。依 O-20(a)，2026-10-27 已設定 required reviewer 為 a25814740 並限制只允許 `master`。每次 Run workflow 都會停在「Waiting for review」，owner 要在 Actions 頁面按 Approve。本 runbook 用【核准】標出。預計的核准次數：`production-backup.yml` 的 `backup` job 也掛在 `production` environment，每次備份核准一次（S2 第一次備份、S6 第 1 步重新備份各一次）；S6 的 migration 再三次（status、deploy、再 status）。
+GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required reviewer（2026-12-12 查證）。2026-12-16 owner 決定（選 (c)）改用兩道把關：repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 的觸發者名單，加上手動輸入的確認字串。名單與確認字串的規則、擋下時的代碼，以 `docs/runbooks/production-deploy-rollback.md` 第 2 節與 2.1 為準，本文件不另寫一份。
+
+- 因此 workflow 不會停在「Waiting for review」，本 runbook 也沒有【核准】步驟。每一個動到正式環境的 workflow（Production backup、Production migrate、Production deploy、Production rollback），都由 owner 親自按 Run workflow；或由 owner 在對話中**當次**明確授權後，由主對話按。AI 代理沒有當次授權不得觸發或重跑。
+- `Production migrate` 的 `mode=deploy`、`Production deploy`、`Production rollback` 要輸入確認字串（見 2.1）；`Production migrate` 的 `mode=status` 與 `Production backup` 沒有確認欄位，但仍要求觸發者在名單上。
+- 這個做法擋不住用 owner 帳號登入的人，限制見 2.1。若 owner 日後改用能設 required reviewer 的方案，job 會停下來等 owner 核准，兩道關卡同時生效，屆時再把核准步驟加回本文件。
+- GitHub 的 environment 名稱不分大小寫，workflow 的 `environment: production` 對得上 owner 在 Settings 看到的 `Production`（2026-12-23 複查確認）。
 
 ## 1. 步驟總覽
 
-| 步驟 | 內容 | 誰做 | 核准點 |
+| 步驟 | 內容 | 誰做 | 要按的正式 workflow |
 |---|---|---|---|
 | S0 | 切換前的工程 gate 與決策 | 主對話、owner | 無 |
 | S1 | O-19：Production RLS 前置查詢 | owner | 無 |
-| S2 | O-20(b)：Production 備份 workflow | 工程（PR）、owner | 【核准】×1 |
+| S2 | O-20(b)：Production 備份 workflow | 工程（PR）、owner | `Production backup` ×1 |
 | S3 | 還原演練與 RTO 記錄 | owner、主對話 | 無 |
 | S4 | O-15：跨區決定（A 或 B） | owner | 無 |
 | S5 | 填齊 Production 環境變數 | owner | 無 |
-| S6 | 套用 migration | owner、主對話 | 【核准】×4（重新備份 1 次＋migration 3 次） |
-| S7 | 部署含 #485 的 master（不掛公開 alias） | owner 授權、主對話或 owner 執行 | 無 |
-| S8 | 設定 Production 專屬根金鑰與衍生金鑰 | owner、主對話 | 無 |
+| S6 | 套用 migration | owner（或 owner 當次授權後的主對話） | `Production backup` ×1＋`Production migrate` ×3（status、deploy、再 status） |
+| S7 | 部署含 #485 的 master（不掛公開 alias） | owner 授權、主對話或 owner 執行 | `Production deploy`（`alias_mode=skip`）×1 |
+| S8 | 設定 Production 專屬根金鑰與衍生金鑰 | owner、主對話 | `Production deploy`（`alias_mode=skip`）×1（換金鑰後重新部署） |
 | S9 | 平台管理員重新登記 MFA | owner、operator | 無 |
 | S10 | Smoke | 主對話、owner | 無 |
-| S11 | 公開 alias | owner | 無 |
+| S11 | 公開網域 | owner | 無（在 Spaceship 與 Vercel 手動做） |
 
 順序理由：備份與還原演練必須在動資料庫之前；跨區決定會影響連線字串與區域設定，必須在填環境變數之前；migration 在程式之前；根金鑰在公開之前；MFA 在根金鑰換過之後；smoke 通過才公開。
 
@@ -101,7 +106,7 @@
      - variable `PRODUCTION_BACKUP_RECIPIENT_SHA256`：`ops/backup/keys/production-backup.agepub` 的 SHA-256，在 Git Bash／Linux／macOS 以 `git show origin/master:ops/backup/keys/production-backup.agepub | sha256sum` 自行計算（取前 64 個字元）。未設定或與檔案不符時備份一律拒絕，防止有人用 PR 偷換公鑰；
      - 確認手上有這把公鑰對應的 age 私鑰（`age-keygen -y <私鑰檔>` 的輸出要等於檔案中的 `age1…` 行），私鑰離線保管。沒有私鑰就無法還原，需開 PR 換公鑰並同步更新 variable。
      Production 的 Supabase 方案若仍是 Free（無受管備份），本步驟是唯一的備份來源；Pro 的設定見 `production-backup-restore-runbook.md` §A（O-4 的 Production 版本，費用由 owner 決定）。
-  3. owner：Actions → `Production backup` → Run workflow（`master`）→【核准】。
+  3. owner：Actions → `Production backup` → Run workflow（`master`）。觸發者要在 `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 名單上（2.1），沒有確認欄位。
 - **在哪裡**：GitHub → Settings → Environments → `production`；GitHub → Actions → `Production backup`；Supabase Dashboard（若升級）。
 - **驗收證據**：手動 Run workflow 一次成功，run ID 記入 receipt；用 `gh run view <id>` 確認 artifact 名稱為 `production-database-backup-<id>`，log 的 `PRODUCTION_BACKUP_ARCHIVE_SHA256` 與 artifact 內 `SHA256SUMS` 第一行相同；receipt 的 `dump.trigramOperatorSchema` 記錄 Production 的 `pg_trgm` 位置（F-074）；`contract` job 的契約測試通過。
 - **回滾**：刪除 workflow 檔或 environment 的 secret／variable；備份 artifact 30 天後自動過期（只含密文）。不影響任何現有環境。
@@ -114,7 +119,7 @@
   2. 還原到 loopback PostgreSQL 17 或獨立的 `restore-drill` Supabase 專案。
   3. 驗證結構與筆數、§C 彙總逐列一致、**加密欄位可讀**（需用對應版本的 `CSRF_SECRET`，只在 owner 授權的環境、以合成資料或 staging 備份做；Production 備份的解密驗證另行授權）。
   4. 記錄 RTO（初始目標 60 分鐘）到 §B 的 RTO 表格。
-- **前置**：staging 的演練已有 workflow（`staging-backup-recovery.yml`，只收受保護的 staging 備份 run；`recoverability=PROVEN_ISOLATED` 不等於 migration 授權）。Production 用 S2 的 `Production backup` artifact，依 `docs/operations/production-backup-restore-runbook.md` §4 演練：下載並核對 `SHA256SUMS` → 解密 → 還原到隔離目標（可用 `ops/backup/Invoke-CelebrateDealRestoreDrill.ps1`，`-DryRun` 先、再 `-Execute -Confirmation RESTORE-TO-ISOLATED-TARGET`；或手動 `pg_restore`）→ 只拿 receipt 與解密後的彙總比對，不連 Production。`pg_trgm` 位置以 receipt 的 `dump.trigramOperatorSchema` 與 S1 查到的為準（`-TrigramExtensionSchema auto` 會依 archive DDL 處理）。
+- **前置**：測試站的備份還原演練已併入 `staging-release-rehearsal.yml`（每次演練自己做備份、加解密、隔離還原與逐表比對，見 `docs/runbooks/release-rehearsal.md`；舊的 `staging-backup-recovery.yml` 已退役，`recoverability=PROVEN_ISOLATED` 不等於 migration 授權）。Production 用 S2 的 `Production backup` artifact，依 `docs/operations/production-backup-restore-runbook.md` §4 演練：下載並核對 `SHA256SUMS` → 解密 → 還原到隔離目標（可用 `ops/backup/Invoke-CelebrateDealRestoreDrill.ps1`，`-DryRun` 先、再 `-Execute -Confirmation RESTORE-TO-ISOLATED-TARGET`；或手動 `pg_restore`）→ 只拿 receipt 與解密後的彙總比對，不連 Production。`pg_trgm` 位置以 receipt 的 `dump.trigramOperatorSchema` 與 S1 查到的為準（`-TrigramExtensionSchema auto` 會依 archive DDL 處理）。
 - **驗收證據**：RTO 表格有一列完整資料（結構一致、帳務彙總一致、加密欄位可讀三欄都是 PASS）、簽核者；把 `CSRF_SECRET` 版本代號對應到該份備份（只記代號）。GO-NO-GO §1 的 F-058、F-074 才能勾選。
 - **回滾**：刪除隔離資料庫與暫存檔（§B 第 7 步）。
 
@@ -130,20 +135,20 @@
 
 - **誰做**：owner（所有值）；主對話只對照清單驗收。
 - **在哪裡**：Vercel → `celebrate-deal` → Settings → Environment Variables → **Production** 環境；GitHub `production` environment 的 secret。逐項清單見 [production-env-checklist.md](production-env-checklist.md)。
-- **重點**：`PAYUNI_ENV=production` 與正式商店三件組、Resend 正式寄件網域、Sentry production、`RATE_LIMIT_PROVIDER` 非 `memory`、Turnstile 正式金鑰（O-26）、Cloudflare Stream 正式 token；`JOB_SECRET`、`CRON_SECRET`、`CSRF_SECRET` 三者互不相同，且都與 staging 不同（O-6(b)：Production 與 Preview 的 `JOB_SECRET` 必須不同）。**`REGISTRATION_MODE` 不要設定**（未設定＝邀請制）。
+- **重點**：逐項名稱與通過條件以 [production-env-checklist.md](production-env-checklist.md) 的「部署前檢查會失敗的項目（以 `src/lib/env.ts` 為準）」一節為準；該節列出的項目任何一項 `[FAIL]` 都會讓 Production build 中止。容易漏的有：`AFFILIATE_PAYOUTS_DISABLED`（必須明確設 `true` 或 `false`；上線初期設 `true`）、`LIVE_CHAT_INGRESS_SECRET`（Vercel 上只需設值）、`RATE_LIMIT_PROVIDER=upstash_redis` 加 `UPSTASH_REDIS_REST_URL`／`UPSTASH_REDIS_REST_TOKEN`、`NEXT_PUBLIC_POSTHOG_KEY`／`NEXT_PUBLIC_POSTHOG_HOST`、`PAYUNI_ENV=production` 與正式商店三件組、Resend 正式寄件網域、Sentry production、Turnstile 正式金鑰（O-26）、Cloudflare Stream 正式 token。`JOB_SECRET`、`CRON_SECRET`、`CSRF_SECRET` 三者互不相同，且都與 staging 不同（O-6(b)：Production 與 Preview 的 `JOB_SECRET` 必須不同）。**`REGISTRATION_MODE` 不要設定**（未設定＝邀請制）。
 - **驗收證據**：S7 的 Production build log 中 `scripts/preflight.ts` 沒有任何 `[FAIL]`（build 在 preflight 失敗時直接中止）；清單每一項勾選。
 - **回滾**：環境變數變更只對**之後的部署**生效，不影響現有舊部署；改錯就改回並重新部署。
 
 ## S6　套用 migration
 
-- **誰做**：主對話啟動 workflow；owner 按【核准】。
+- **誰做**：owner 親自按 Run workflow；或 owner 當次明確授權後由主對話按。觸發者要在名單上（`docs/runbooks/production-deploy-rollback.md` 2.1）。
 - **在哪裡**：GitHub → Actions → `Production migrate` → Run workflow（branch 必須是 `master`，且 `github.ref_protected`）。
 - **步驟**：
-  1. 在 24 小時內再跑一次 S2 的備份 workflow。【核准】。記下 `backup_run_id`（超過 24 小時為 `BACKUP_RUN_TOO_OLD`）。
+  1. 在 24 小時內再跑一次 S2 的備份 workflow。記下 `backup_run_id`（超過 24 小時為 `BACKUP_RUN_TOO_OLD`）。
   2. 先確認 staging 已套用同一批 migration（`staging-migrate.yml` 的 `status` 回「up to date」）。
-  3. `mode=status`、`backup_run_id=<id>`。【核准】。輸出應只列出預期的 pending migration（Production 是 07-24 起的舊狀態，pending 會很多，含 `20261020090000_enable_rls_all_tables`、`20261021110100_payment_order_number_unique`、`20261021140200`／`140300`、`20261025120000_user_email_verified_at`，以及之後所有 migration）。
-  4. `mode=deploy`，同一個 `backup_run_id`。【核准】。腳本依序驗證 URL 與專案 ref → 驗證備份 run → `migrate status` → 歷史乾淨才 `migrate deploy`；連線固定 `lock_timeout=5s`、`statement_timeout=60s`、`sslmode=require`。
-  5. `mode=status`。【核准】。輸出應為 `Database schema is up to date!`。
+  3. `mode=status`、`backup_run_id=<id>`（只讀，不用填確認字串）。輸出應只列出預期的 pending migration（Production 是 07-24 起的舊狀態，pending 會很多，含 `20261020090000_enable_rls_all_tables`、`20261021110100_payment_order_number_unique`、`20261021140200`／`140300`、`20261025120000_user_email_verified_at`，以及之後所有 migration）。
+  4. `mode=deploy`，同一個 `backup_run_id`，`confirm` 輸入確認字串（見 `docs/runbooks/production-deploy-rollback.md` 2.1）。腳本依序驗證 URL 與專案 ref → 驗證備份 run → `migrate status` → 歷史乾淨才 `migrate deploy`；連線固定 `lock_timeout=5s`、`statement_timeout=60s`、`sslmode=require`。
+  5. `mode=status`。輸出應為 `Database schema is up to date!`。
 - **時段**：低流量；部署前用 `pg_stat_activity` 確認沒有長交易（guards runbook §1.2）。Production 目前不服務流量，風險低，但仍照做。
 - **驗收證據**：第三次 `status` 的 run ID；Supabase SQL editor 唯讀查詢 `select count(*) from pg_tables where schemaname='public' and not rowsecurity` = 0；`BillingPlan` 三個方案存在（見 S0 G-0.5；Production 沒有 seed 路徑，缺的話要走經 PR 審查的 forward migration 或 owner 授權的受控 SQL，見 `production-database-runbook.md` §6.2）。
 - **回滾**：
@@ -152,12 +157,12 @@
 
 ## S7　部署含 #485 的 master（尚不公開）
 
-- **誰做**：owner 明確授權後，由主對話或 owner 觸發 workflow；owner【核准】兩次。
+- **誰做**：owner 親自觸發，或 owner 當次明確授權後由主對話觸發 workflow；`confirm` 欄位輸入確認字串（見 `docs/runbooks/production-deploy-rollback.md` 2.1）。目前沒有核准關卡。
 - **在哪裡**：GitHub Actions → `Production deploy`（A12-01，`.github/workflows/production-deploy.yml`；操作細節與失敗代碼見 `docs/runbooks/production-deploy-rollback.md`）。`vercel.json` 的 `git.deploymentEnabled` 已關掉 `master` 的自動部署，Production 部署只由這個 workflow 建立。
-- **前置（一次性，owner）**：`production` environment 設好 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` 與 variable `VERCEL_PRODUCTION_PROJECT_ID`；建議在 Vercel 關閉「自動把正式網域指向新的 Production 部署」（runbook 第 2 節 #4）。
+- **前置（一次性，owner）**：repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS`（觸發者名單，只放 owner 帳號）已設定；`production` environment 設好 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN` 與 variable `VERCEL_PRODUCTION_PROJECT_ID`；建議在 Vercel 關閉「自動把正式網域指向新的 Production 部署」（runbook 第 2 節 #4）。
 - **做什麼**：
   1. 取 master 目前的 HEAD（須已含 `b5ccee8c`，且所有 migration 已在 S6 套用完畢）。
-  2. Run workflow：branch `master`、`sha` 填完整 40 碼、**`alias_mode=skip`**。workflow 會：確認 commit 在受保護 master 且含 #485 → 【核准 1】唯讀確認這個 commit 的 migration 都已套用到正式庫（不是 `Database schema is up to date!` 就停，回 S6）→ 建 `production-deploy/<8 碼>` 分支 → 【核准 2】以「不自動指派網域」的方式（`autoAssignCustomDomains: false`，等同 CLI `--skip-domain`）建立 Production 部署、等到 READY，並確認新部署除了 Vercel 自己產生、受登入保護的網址以外沒有任何網域（有就以 `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED` 停止）。`skip` 模式不碰正式網址。
+  2. Run workflow：branch `master`、`sha` 填完整 40 碼、**`alias_mode=skip`**。workflow 會：確認 commit 在受保護 master 且含 #485 → 唯讀確認這個 commit 的 migration 都已套用到正式庫（不是 `Database schema is up to date!` 就停，回 S6）→ 建 `production-deploy/<8 碼>` 分支 → 以「不自動指派網域」的方式（`autoAssignCustomDomains: false`，等同 CLI `--skip-domain`）建立 Production 部署、等到 READY，並確認新部署除了 Vercel 自己產生、受登入保護的網址以外沒有任何網域（有就以 `PRODUCTION_DEPLOY_DOMAIN_AUTO_ASSIGNED` 停止）。`skip` 模式不碰正式網址。
   3. 部署完立刻從外部確認 `celebratedeal.carry-digital-nomad.in.net`、`celebrate-deal.vercel.app` 仍回 404、新部署網址仍在 Vercel Authentication 之後（403／302）。
   4. 部署前先確認 `20261208122000_vendor_password_hash_retired` 已在 S6 套用（`npm run db:migrate:status` 或 `_prisma_migrations` 唯讀查詢）。新程式建立商家時依賴這條 migration 加的欄位預設值；沒有它，只有「註冊／建立商家」會失敗（NOT NULL），其他頁面看起來都正常，一般 smoke 測不到（A7-07）。
   5. **避開進行中的直播**（A10-03）：Production 從 2026-07 版直接跳到不讀舊共用入場 cookie（`celebratedeal_live_viewer`／`celebratedeal_live_pass`）的版本，跳過了 #799 的回退期。照本 runbook 在 S11 之前沒有公開入口，不會有觀眾；但如果部署時已經有任何可連線的入口而且有直播在進行，頁面開著的觀眾會在下一次入場續期（最多 30 秒）被當成新觀眾重新入場：互動面板會顯示「連線已中斷」要他們重新整理，舊 session 多佔名額最多 90 秒（接近人數上限的場次可能暫時被拒），匿名觀眾的抽獎身分換新一次。所以這次部署要選在沒有直播進行的時段。
@@ -201,7 +206,7 @@
 
 | 項目 | 通過標準 |
 |---|---|
-| `/api/health` | 200，`db` ok |
+| `/api/health` | 200，回應 JSON 的 `ok` 為 `true`、`database` 為 `ok` |
 | `/api/admin/preflight`（Bearer `JOB_SECRET`，不貼值） | `ok: true`、`all_passed: true`；`rateLimit` 不是 `memory`；Cloudflare 診斷 ready |
 | 回應標頭 | `Strict-Transport-Security: max-age=63072000; includeSubDomains`、`X-Frame-Options: DENY`、CSP report-only 存在 |
 | `/login`、`/register` | `/register` 顯示邀請制說明（`REGISTRATION_MODE` 未設定） |
@@ -211,14 +216,14 @@
 | Sentry | production 專案出現一筆測試事件，tag `environment=production` |
 | PayUni | 路由存在（`HEAD /api/webhooks/payments` 回 405 並帶 `Allow: POST`）。**不做真實付款**，除非 owner 另行明確授權並採 `payuni-live-one-time-probe.md` 的受控流程；若 G-0.2／G-0.3 未完成，Production 不開放商家結帳 |
 | 排程 | Production 目前沒有任何排程（`scheduled-jobs.yml` 只打 staging）。公開前要決定 Production 的排程來源，見 [scheduled-jobs-external-trigger.md](scheduled-jobs-external-trigger.md)；webhook-retry 受 G-0.2 限制。Production 用 Cloudflare Worker 的 `--env production`（含停擺告警 ping），部署順序與驗收見 `ops/cloudflare/scheduled-jobs-worker/README.md` 的「Production 排程與停擺告警」 |
-| `OPS_SMOKE_SECRET` | 另一條線正在新增獨立的維運 smoke 密鑰，名稱與用法**待該 PR 合併後確認**後再納入 |
+| `OPS_SMOKE_SECRET` | 獨立的維運 smoke 密鑰（已合併，`src/lib/ops-smoke-config.ts`），只開放 provider smoke 端點（寄測試信、分析與監控測試、Cloudflare Stream smoke），未設定時這些端點一律回 401。**Production 預設不設**，只在這一步需要跑這些端點時暫設，完成後移除；與 `JOB_SECRET`、`CRON_SECRET`、`CSRF_SECRET` 不同值，至少 32 字元。用法見 [production-env-checklist.md](production-env-checklist.md) H 節與 `docs/staging-production-env-vars.md` |
 
 - **驗收證據**：`production-cutover-receipt` 的 smoke 表格（只寫通過／未通過與時間）。
 - **回滾**：smoke 不改資料（除測試信與測試事件）。失敗就停在 S11 之前，修正後重做；不需要動 alias。
 
 ## S11　公開 alias
 
-- **誰做**：owner。**在哪裡**：Cloudflare DNS（O-7：橘雲代理、無其他直連入口）、Vercel → `celebrate-deal` → Domains。
+- **誰做**：owner。**在哪裡**：網域註冊商 Spaceship 的 DNS（把正式網域指向 Vercel；目前不經 Cloudflare 代理，O-7＝否，2026-11-23 確認）、Vercel → `celebrate-deal` → Domains。
 - **前置（缺一不可）**：
   1. [subdomain-inventory.md](subdomain-inventory.md)（F-157）所有主機名的 HTTPS 與狀態由 owner 核對完畢；HSTS 是兩年且含 `includeSubDomains`，且瀏覽器會記住。
   2. S1～S10 全部有證據。
@@ -228,10 +233,10 @@
 - **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`，以及 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`）指向 **S8 的 Production 部署**。這一步（第一次公開）由 owner 在 Vercel 手動做，workflow 不做：`Production deploy` 的 `switch` 與 `Production rollback` 都要求正式網址已經存在。
 - **注意**：S7、S8 都是「不自動指派網域」建立的部署，在 Promote 之前不會成為專案的「目前 Production 部署」（Current）；Current 很可能**仍是 07-24 的舊部署**。如果從專案的 Domains 頁面新增網域、讓 Vercel 自動指派，網域會掛到 Current，也就是 07-24 的舊 build，直接違反第 0 節不變條件 1。所以照下面的順序：
   1. 在 Vercel → `celebrate-deal` → Deployments 找到 **S8 的部署**（ID 對照 S8 的 Summary），按 **Promote to Production**；或在**該部署**的 Domains 頁面直接指派正式網域。不要從專案 Domains 頁面新增後讓 Vercel 自動指派。
-  2. **DNS 生效（Cloudflare）之前**，先確認正式網址指向的部署 ID 等於 S8 的部署 ID，而不是 `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`：在 Vercel 該網域的頁面看它指向哪個部署，或由主對話以唯讀方式查 `/v4/aliases/<正式網址>` 的 `deploymentId`。不相符就停止，先把網域移除。
+  2. **DNS 生效（Spaceship 的 DNS 記錄指向 Vercel）之前**，先確認正式網址指向的部署 ID 等於 S8 的部署 ID，而不是 `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`：在 Vercel 該網域的頁面看它指向哪個部署，或由主對話以唯讀方式查 `/v4/aliases/<正式網址>` 的 `deploymentId`。不相符就停止，先把網域移除。
   3. Promote 也會把專案其他正式網域（例如 `celebrate-deal.vercel.app`）指向 S8；之後 workflow 只移動正式網址，那些網域不會跟著移動。建議同時把 `celebrate-deal.vercel.app` 從專案網域移除或改成轉址到正式網址（runbook 第 8 節）。
-  4. 第一次例行 `switch` 之前，確認 Cloudflare 不會挑戰 `/api/health`、`/login` 的檢查請求（runbook 第 8 節「Cloudflare」）。
-- **公開之後**：例行部署用 `Production deploy`（`alias_mode=switch`，會先記下切換前的部署、檢查失敗自動切回）；程式回滾用 `Production rollback`（見 `docs/runbooks/production-deploy-rollback.md`）。
+  4. 目前正式網域直接指向 Vercel、不經 Cloudflare，第一次例行 `switch` 之前不需要為 Cloudflare 挑戰檢查請求做任何設定（`docs/runbooks/production-deploy-rollback.md` 第 8 節「Cloudflare 擋檢查請求」只在日後改用 Cloudflare 代理時才適用）。
+- **公開之後**：建立外部可用性監控（[uptime-monitoring.md](uptime-monitoring.md)）；例行部署用 `Production deploy`（`alias_mode=switch`，會先記下切換前的部署、檢查失敗自動切回）；程式回滾用 `Production rollback`（見 `docs/runbooks/production-deploy-rollback.md`）。
 - **驗收證據**：正式網址指向的部署 ID＝S8 的部署 ID（上面第 2 步的截圖或查詢結果，**不是** `dpl_no9wQ7yn22bPjia7PKThhPoEWM3h`）；`PRODUCTION_ROLLBACK_NOT_BEFORE` 已設定（S8 第 3a 步）；外部以 HTTPS 開啟首頁、`/login`、`/register`；憑證有效；`x-vercel-id` 區域符合 S4 的決定；Turnstile 元件出現；GO-NO-GO §0 的 Production 列由主對話更新。
 - **回滾**：移除該網域在 Vercel 的指派（網域回到 404），不涉及資料。**回滾只能退到「沒有公開入口」，不能退到舊 build。** 公開後若有兩個以上含 #485 的部署，也可以用 `Production rollback` 切到較早的那一個。
 - 公開後第一週：每日看排程與 Sentry、`needs_manual_reconciliation` 筆數（`payuni-payment-callback-runbook.md` §3）。
@@ -256,7 +261,7 @@
 1. A 或 B（O-15）。
 2. Production 資料庫的唯讀查詢結果（S1、S0 G-0.5）：RLS 前置、重複訂單號、明文撥款帳號、`pg_trgm` schema、是否有需保留的加密資料、`platform_admin` 清單、`BillingPlan` 是否存在。
 3. Production 的 Supabase 方案（Free 或 Pro）與備份方案（Pro 受管備份、PITR，或自管加密備份）。
-4. GitHub environment 名稱（`production` 或 `Production`）是否為同一個。
-5. 正式網域（沿用 `celebratedeal.carry-digital-nomad.in.net` 或新網域）與 Cloudflare 的 DNS 清單（見子網域盤點）。
+4. GitHub environment 名稱（`production` 或 `Production`）：GitHub 不分大小寫，已確認是同一個（2026-12-23 複查），不需 owner 補。
+5. 正式網域（沿用 `celebratedeal.carry-digital-nomad.in.net` 或新網域）與 Spaceship 的 DNS 清單（見子網域盤點）。
 6. Production 現有平台管理員帳號的處置方式（S9）。
 7. 是否授權 Production 開放真實付款，以及 G-0.2、G-0.3 的完成證據由誰簽核。

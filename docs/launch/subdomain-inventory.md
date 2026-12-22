@@ -3,7 +3,7 @@
 - 日期：2026-11-03
 - 依據來源：`next.config.ts`（`Strict-Transport-Security: max-age=63072000; includeSubDomains`，沒有 `preload`）；`vercel.json`、`vercel.staging.json`；`docs/review-2026Q4/10-findings-register.md` F-157 與 `19-observability-ci-supply-chain.md` B09-19；`docs/staging-production-env-vars.md` §7（2026-10-25 查核紀錄）；`docs/goal-beta-prep-2026Q4/OWNER-ACTIONS.md` O-7、O-18、O-26；`.github/workflows/scheduled-jobs.yml`；`scripts/scheduled-jobs-runner.mjs`；`.env.production.example`、`.env.staging.example`；`docs/production-infrastructure-plan.md`、`docs/production-launch-task-breakdown.md`；repo 內程式與文件出現的網域（用搜尋比對 `carry-digital-nomad.in.net`、`vercel.app`、`celebratedeal.com`、`supabase.co`、`payuni.com.tw` 等）。
 - 配套：[production-cutover-runbook.md](production-cutover-runbook.md) S11（公開 alias 前必須完成本表）。
-- 狀態：**主對話只能從 repo 與先前紀錄盤點，沒有 Cloudflare DNS 的存取權。DNS 內的實際子網域清單必須由 owner 核對，這是本盤點的未完成部分。**
+- 狀態：**主對話只能從 repo 與先前紀錄盤點，沒有網域 DNS（Spaceship；正式網域不經 Cloudflare）的存取權。DNS 內的實際子網域清單必須由 owner 核對，這是本盤點的未完成部分。**
 
 ## 1. 先弄清楚 HSTS 到底影響誰
 
@@ -60,7 +60,7 @@
 | `*.pooler.supabase.com`、`db.<專案 ref>.supabase.co` | 資料庫連線（非 HTTP） | 連線字串格式 |
 | `www.youtube-nocookie.com` | 漏斗頁影片嵌入 | `next.config.ts` |
 
-## 3. 需要 owner 在 Cloudflare DNS（與 registrar）核對的項目
+## 3. 需要 owner 在網域註冊商（Spaceship）的 DNS 核對的項目
 
 請匯出（或截圖）`carry-digital-nomad.in.net` 與（若使用）`celebratedeal.com` 兩個區域的完整 DNS 紀錄，逐條回答：
 
@@ -70,7 +70,7 @@
 4. Production 最終要用哪一個主機名？（決定 HSTS 的實際範圍；建議使用專用子網域，不要用根網域。）
 5. Resend 寄信用的子網域（`send.`、`mail.` 等）與 DKIM／SPF 記錄是否位於 app 主機的子網域下？如果是，這些子網域不應提供沒有 HTTPS 的網頁。
 6. 這兩個網域底下有沒有其他專案（例如個人網站、舊測試站）使用的子網域？只要它們在 Production 主機之下，就在範圍內。
-7. O-7：正式網域是否全程經過 Cloudflare 橘雲代理、且沒有其他直連入口（目前 staging 回應 `server: Vercel`、沒有 `cf-ray`，表示 staging 沒有經過 Cloudflare 代理）。
+7. O-7：已確認＝否（2026-11-23）。正式網域的 DNS 在 Spaceship、直接指向 Vercel，不經 Cloudflare 代理（staging 回應 `server: Vercel`、沒有 `cf-ray`，同樣沒有經過代理）。這題不用再回覆；若日後改用 Cloudflare 代理，要重新評估限流與 `PRODUCTION_SMOKE_EDGE_CHALLENGED`。
 
 回報格式：每個主機名一行，寫「有 HTTPS／無網頁服務／不存在」。
 
@@ -78,7 +78,7 @@
 
 - ☐ 2.1 的 Production 主機：owner 確認其底下沒有任何沒有 HTTPS 的子網域（或沒有子網域）。
 - ☐ 2.2 的每一列：owner 回覆「使用中／不使用」，使用中者確認 HTTPS。
-- ☐ 3 的 7 個問題皆回覆。
+- ☐ 3 的第 1～6 題皆回覆（第 7 題已確認）。
 - ☐ 主對話在 S11 指派網域後，對 2.1 的每個公開主機以 `curl -sI` 驗證 HTTPS 回應與 HSTS 標頭，把結果記入 `production-cutover-receipt`。
 - 本表完成前，不要把 `preload` 加進 HSTS 標頭，也不要把根網域當作 app 主機。
 - 若日後新增子網域（例如商家自訂網域、文件站），在建立前先更新本表。

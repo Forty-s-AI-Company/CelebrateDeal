@@ -337,6 +337,24 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 - 上線演練 run 49414134395 PASS：回滾目標 dff0dece；回滾 15.4 秒、切回 24.6 秒
 - 瀏覽器 smoke core run 49415552719 PASS；merchant_a16 run 49415958960 PASS（手機 PASS、匯出上限未能驗證）
 
+## A17. 第十七批（2026-12-16～12-20，收款修正、平台推薦與 owner 手動項目）
+
+12-16～12-19 的公開窗口合併 #877～#892；高風險項皆經獨立審查。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A17-01 | 正式站部署／回滾／migration／備份限定觸發帳號＋確認字串（C-27 N-1 (c)） | 已完成 [#881](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/881)。owner 尚未設定 repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` |
+| 2 | A17-02 | 封測協議副本信改摘要＋版本全文連結 | 已完成 [#882](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/882)；12-19 測試信送達 |
+| 3 | A17-03 | 驗證信／重設信／歡迎頁提醒查看垃圾郵件匣 | 已完成 [#884](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/884)、[#890](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/890)。Gmail 偶發擋信原因未確認，正式寄件網域見 C 段 O-29 |
+| 4 | A17-04 | 佣金 0 元不建佣金列（C4-1） | 已完成 [#885](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/885) |
+| 5 | A17-05 | 直播報名專案只在商品屬於該專案時記入訂單（F1） | 已完成 [#886](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/886) |
+| 6 | A17-06 | 重試用盡的已付款通知自動補入帳、財務手動重新入帳（F-5）與競爭結果修正 | 已完成 [#887](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/887)、[#891](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/891) |
+| 7 | A17-07 | 課程付款講師或推廣者不符時講師全拿（R1／R2） | 已完成 [#888](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/888) |
+| 8 | A17-08 | 關閉團隊上線佣金（D-35） | 已完成 [#889](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/889) |
+| 9 | A17-09 | 自助平台推薦頁 `/referrals`（migration `selfServeOwnerUserId`） | 已完成 [#892](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/892)；staging e92a2775 已用 owner 帳號實測。後續：R-2 管理清單沒有搜尋、R-4 舊免費方案歸因可能擋住「從未付費」的商家 |
+| 10 | A17-10 | 平台推薦續費佣金＋修 R-1（換方案時歸因掉失） | 分支 `ai/platform-referral-renewal`（e3270aa6）已審查、本機驗證通過，待 CI 窗口合併。正式撥款前要補「只停一家商家推薦佣金」的管理員工具；正式站部署前要再跑一次唯讀前置 SQL（需 owner 授權） |
+| 11 | A17-11 | 視覺改版第一批、直播列表依專案篩選 | 已完成 [#877](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/877)、[#879](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/879)、[#880](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/880) |
+
 ## B. 需要 owner 先做產品決定
 
 > 2026-11-23：owner 決定本段全部照「建議」欄。需要實作的已排入 A4；其餘維持封測後。
@@ -384,18 +402,19 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | A8 告警通知 | Sentry 確認 `rate-limit-provider-unavailable`、`paid_after_order_cancelled`、退款已送出未記帳（A8-03）三種告警會通知 owner |
 | A9-06 影片自動重試在 Production 執行 | 部署新版排程 Worker（先部署 Worker、再部署 App），Worker 會每日呼叫 `/api/jobs/video-deletion-retry` |
 | A9-05 新寄信事件 | Resend 後台的 webhook 加訂 `email.failed` 與 `email.suppressed`（與 D4 的 webhook 設定一起做） |
-| A9-02 兩人核准 | owner 確認 Production 平台管理員是否至少兩位不同的人；只有一位時不得使用客服變更 Email 工具 |
+| A9-02 兩人核准 | ✅ 2026-12-16 owner 確認正式站只有一位管理員，Production 不使用這個工具。owner 確認 Production 平台管理員是否至少兩位不同的人；只有一位時不得使用客服變更 Email 工具 |
 | A9-01 上 Production | 部署前依 runbook 唯讀查詢開啟中的售完工作與舊方式結案資料；偵測腳本對 Production 唯讀執行需 owner 授權 |
 | A10-09 正式站排程 | 確認正式站網域；在停擺監控服務（例如 Healthchecks.io）建兩個檢查並把網址設成 Worker secret；`wrangler deploy --env production`（步驟在 `ops/cloudflare/scheduled-jobs-worker/README.md`） |
 | A10-07 同意書副本 | staging 實際勾一次同意，確認收到的信排版正常 |
 | A10-03 正式站部署 | 第一次部署這一版時避開進行中的直播 |
 | A11-01 正式站切換前置 | ✅ 2026-12-12 owner 查得 170012，前置查詢 0 筆卡住的 migration，已填入 runbook |
 | A12-01 正式站部署工具 | GitHub `production` 環境設 secret `VERCEL_PRODUCTION_DEPLOY_TOKEN`、variable `VERCEL_PRODUCTION_PROJECT_ID`，確認 required reviewers；Vercel 關閉正式網域自動指派；確認網域 `celebratedeal.carry-digital-nomad.in.net`；首次部署（S8）後設 `PRODUCTION_ROLLBACK_NOT_BEFORE`；Cloudflare 放行 `/api/health`、`/login` 檢查；選擇性開啟 `PRODUCTION_BACKUP_SCHEDULE_ENABLED` |
-| N-1 正式站沒有核准關卡（A13-06） | GitHub `Production` 環境目前**沒有** required reviewer（Team 方案＋private repo 不提供）。設定正式 secret 前要選一種：(a) 上線操作期間 repo 保持 public 並設 reviewer；(b) 升級 Enterprise；(c) workflow 限定觸發者＋確認輸入（只防誤觸，擋不住同一帳號）。AI 代理使用的是 owner 的 `gh` 登入 |
-| N-2 多餘的 repo 層級 `JOB_SECRET` | 沒有 workflow 用到、且不受分支限制；owner 確認後在 GitHub 刪除（無法復原） |
+| N-1 正式站沒有核准關卡（A13-06） | ✅ 2026-12-16 owner 選 (c)，已由 #881 實作；剩 owner 設定 PRODUCTION_DEPLOY_ALLOWED_ACTORS。GitHub `Production` 環境目前**沒有** required reviewer（Team 方案＋private repo 不提供）。設定正式 secret 前要選一種：(a) 上線操作期間 repo 保持 public 並設 reviewer；(b) 升級 Enterprise；(c) workflow 限定觸發者＋確認輸入（只防誤觸，擋不住同一帳號）。AI 代理使用的是 owner 的 `gh` 登入 |
+| N-2 多餘的 repo 層級 `JOB_SECRET` | ✅ 2026-12-16 已刪除。沒有 workflow 用到、且不受分支限制；owner 確認後在 GitHub 刪除（無法復原） |
 | F-059 財務紀錄連帶刪除 | 刪商家會連帶刪付款、訂單、退款、發票、結算等；正式程式沒有刪除路徑，風險在手動 SQL 或日後的刪帳號功能。等 D-37 保存政策決定；選軟關閉則改成有財務紀錄就不能刪（約 1.5 人日） |
 | A12-02 壓力測試 | 確認測試站與正式站沒有共用 Upstash 資料庫（確認後才能把觀眾數調到 50 以上）；正式站升級方案後授權在正式規格上再壓測一次 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
+| 正式寄件網域（O-29） | owner 決定並註冊正式寄件網域，在 Resend 驗證後設定 `EMAIL_FROM`；紀錄見 `docs/launch/email-deliverability-gmail-20261217.md` |
 
 ## 尚未判斷
 
