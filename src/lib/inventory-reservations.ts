@@ -10,6 +10,7 @@ import {
   reconcileCommerceOrderPaymentTransition,
 } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
+import { findPaymentsAwaitingPaidWebhook, PAID_WEBHOOK_HOLD_PAYMENT_SELECT } from "@/lib/inventory-paid-webhook-hold";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
 import { isTransientTransactionConflict, runSerializable as runSharedSerializable } from "@/lib/serializable-retry";
 import { INVENTORY_RESERVATION_TTL_MS } from "@/lib/checkout-payment-window";
@@ -716,6 +717,12 @@ export async function applyPaymentInventoryTransition(
  * once `deadlineMs` has elapsed (measured with `clock`, not the logical
  * `now`); `deferred` counts the rows left for the next scheduled run, which
  * still finds them because they stay `reserved` and expired.
+ *
+ * Rows kept `reserved` this run: `held` (a manual-reconciliation hold on the
+ * pending payment, until finance resolves it) and `heldForPaidWebhook` (A17:
+ * a verified paid notification for the payment is still awaiting its retry,
+ * see inventory-paid-webhook-hold.ts; kept until that event reaches an
+ * outcome, or the exhausted-event window ends).
  */
 export async function releaseExpiredInventoryReservations(
   limit = 100,
@@ -729,12 +736,21 @@ export async function releaseExpiredInventoryReservations(
   const candidates = await db.inventoryReservation.findMany({
     where: { status: "reserved", expiresAt: { lte: now } },
     orderBy: { expiresAt: "asc" },
-    select: { id: true },
+    select: { id: true, paymentTransaction: { select: PAID_WEBHOOK_HOLD_PAYMENT_SELECT } },
     take: limit,
   });
+  // A17 (sign-off MINOR-1): one read for the whole batch. A payment whose
+  // verified paid notification is still awaiting its retry keeps its stock
+  // this run, so the on-time buyer is not booked as sold out.
+  const awaitingPaidWebhook = await findPaymentsAwaitingPaidWebhook(
+    db,
+    candidates.map((candidate) => candidate.paymentTransaction),
+    now,
+  );
   let released = 0;
   let committed = 0;
   let held = 0;
+  let heldForPaidWebhook = 0;
   let examined = 0;
 
   for (const candidate of candidates) {
@@ -780,6 +796,13 @@ export async function releaseExpiredInventoryReservations(
         }
         return updated.count === 1 ? "committed" : "unchanged";
       }
+      // Decided before this transaction and only ever skips the writes below,
+      // so a paid event racing this row still ends in one of the two existing
+      // outcomes (booked first: committed above; released first: re-acquired
+      // or sold out).
+      if (transaction?.status === "pending" && awaitingPaidWebhook.has(reservation.paymentTransactionId)) {
+        return "held_for_paid_webhook";
+      }
 
       const didRelease = await releaseReservation(tx, reservation, "expired", now);
       if (!didRelease) return "unchanged";
@@ -807,7 +830,8 @@ export async function releaseExpiredInventoryReservations(
     if (outcome === "released") released += 1;
     if (outcome === "committed") committed += 1;
     if (outcome === "held") held += 1;
+    if (outcome === "held_for_paid_webhook") heldForPaidWebhook += 1;
   }
 
-  return { examined, released, committed, held, deferred: candidates.length - examined };
+  return { examined, released, committed, held, heldForPaidWebhook, deferred: candidates.length - examined };
 }

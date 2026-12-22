@@ -86,6 +86,16 @@ describe("POST /api/jobs/webhook-retry", () => {
     expect(mocks.processDueWebhookRetries).toHaveBeenCalledBefore(mocks.runPaymentPaidAutomationCatchup);
   });
 
+  it("reports every inventory count, including reservations kept for a pending paid notification (A17)", async () => {
+    const inventory = { examined: 4, released: 1, committed: 0, held: 1, heldForPaidWebhook: 2, deferred: 0 };
+    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce(inventory);
+
+    const response = await POST(request(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ ok: true, inventory });
+  });
+
   it("attempts webhook recovery and fails closed when inventory cleanup fails", async () => {
     const rawError = new Error("inventory test-fixture-secret must not leak");
     const results = [{ eventId: "webhook-event-private-id", status: "processed" }];

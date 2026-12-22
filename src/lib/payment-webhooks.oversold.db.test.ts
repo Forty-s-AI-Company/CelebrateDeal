@@ -107,9 +107,11 @@ import {
   createReservedPaymentTransaction,
   INVENTORY_RESERVATION_TTL_MS,
   InventoryReservationInputError,
+  InventoryUnavailableError,
   reacquireReleasedCheckoutInventory,
   releaseExpiredInventoryReservations,
 } from "@/lib/inventory-reservations";
+import { EXHAUSTED_PAID_WEBHOOK_HOLD_MS } from "@/lib/inventory-paid-webhook-hold";
 import { freezeMerchantAffiliateCheckout } from "@/lib/merchant-affiliate-policy-service";
 import { classifyPaymentWebhookFailure } from "@/lib/payment-webhook-errors";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
@@ -122,9 +124,11 @@ import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webh
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
 import { reconcilePayUniRefund } from "@/lib/payuni-refund-reconciliation";
 import { resumeVendor, suspendVendor } from "@/lib/vendor-suspension";
+import { retryWebhookEvent } from "@/lib/webhook-retry";
 
 const db = getDb();
 const vendorIds: string[] = [];
+const storedEventIds: string[] = [];
 const PRICE_CENTS = 1_500;
 const SYNTHETIC_CSRF_SECRET = "synthetic-oversold-db-test-secret-longer-than-32-bytes";
 
@@ -150,6 +154,8 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await db.auditLog.deleteMany({ where: { vendorId: { in: vendorIds } } });
   await db.webhookEvent.deleteMany({ where: { vendorId: { in: vendorIds } } });
+  // Stored events that were never processed carry no vendor yet (A17 block).
+  await db.webhookEvent.deleteMany({ where: { id: { in: storedEventIds.splice(0) } } });
   // Append-only commission and refund rows block a vendor delete; they stay in
   // the disposable database like the other payment DB tests leave them.
   for (const vendorId of vendorIds.splice(0)) {
@@ -182,12 +188,14 @@ type CheckoutOptions = {
   additionalProductIds?: string[];
   /** Creation time; defaults to one already past its reservation expiry. */
   createdAt?: Date;
+  /** Order number; defaults to a fresh one (unique per provider). */
+  orderNumber?: string;
 };
 
 /** The checkout route's reservation: server price, pending payment and canonical order in one transaction. */
 async function checkout(t: Tenant, options: CheckoutOptions = {}) {
   const provider = options.provider ?? "demo";
-  const orderNumber = `OVERSOLD-${randomUUID()}`;
+  const orderNumber = options.orderNumber ?? `OVERSOLD-${randomUUID()}`;
   const checkoutIdempotencyKey = randomUUID();
   const click = options.referral
     ? await db.affiliateClick.create({ data: { vendorId: t.vendor.id, affiliateId: t.affiliate.id, referralCode: t.affiliate.code, visitorId: randomUUID(), landingPath: "/" } })
@@ -1143,5 +1151,204 @@ describe("A8-04：已取消訂單收到付款", () => {
     expect(state.reconciliation).toHaveLength(0);
     expect(state.transaction.metadata).not.toHaveProperty("paymentOversold");
     expect(await stock(t.product.id)).toBe(1);
+  });
+});
+
+/**
+ * A real PayUni paid decision as the callback route stores it: no merchant
+ * hint and no currency; the tenant is found by provider and order number.
+ */
+function payUniPaid(c: Checkout, overrides: Record<string, unknown> = {}) {
+  return PaymentWebhookPayload.parse({
+    provider: c.provider, eventId: `${c.tradeNo}:1`, eventType: "paid", orderNumber: c.orderNumber,
+    providerTradeNo: c.tradeNo, paymentMode: "platform", grossAmountCents: PRICE_CENTS, ...overrides,
+  });
+}
+
+/**
+ * A verified decision the route stored and could not process yet (for
+ * example three Serializable conflicts at a sales peak): `failed` with
+ * retries left, due for the webhook-retry job. The event has no vendor until
+ * it is processed.
+ */
+async function storedPendingEvent(c: Checkout, input: { status?: string; retryCount?: number; normalized?: Record<string, unknown> } = {}) {
+  const normalized = payUniPaid(c, input.normalized);
+  const event = await db.webhookEvent.create({
+    data: {
+      provider: normalized.provider, eventId: normalized.eventId, eventType: normalized.eventType,
+      status: input.status ?? "failed", retryCount: input.retryCount ?? 1, maxRetries: 5,
+      nextRetryAt: new Date(Date.now() - 1_000), errorMessage: "合成：序列化衝突",
+      payload: { raw: { synthetic: true }, normalized: JSON.parse(JSON.stringify(normalized)) },
+    },
+  });
+  storedEventIds.push(event.id);
+  return event;
+}
+
+describe("PayUni 形狀的晚到付款（簽核 MINOR-4）", () => {
+  it("a paid callback without a merchant hint, found by provider and order number, is booked and recorded as sold out", async () => {
+    const t = await tenant("payuni-shape");
+    const c = await checkout(t, { provider: "payuni" });
+    await expire();
+    await db.product.update({ where: { id: t.product.id }, data: { inventory: 0 } });
+    const payload = payUniPaid(c);
+    expect(payload).not.toHaveProperty("vendorId");
+    expect(payload).not.toHaveProperty("vendorSlug");
+
+    const result = await processPaymentWebhook(payload);
+
+    expect(result.vendor.id).toBe(t.vendor.id);
+    const state = await oversoldState(t, c);
+    expect(state.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS, providerTradeNo: c.tradeNo });
+    expect(state.order).toMatchObject({ status: "expired", paidAmountCents: 0, paidAt: null });
+    expect(state.reservation).toMatchObject({ status: "released", releaseReason: "expired" });
+    expect(state.reconciliation).toEqual([expect.objectContaining({
+      provider: "payuni", vendorId: t.vendor.id, status: MANUAL_RECONCILIATION_STATUS,
+      payload: { reconciliation: expect.objectContaining({ reason: "oversold_after_expiry", orderNumber: c.orderNumber, matchedTransaction: c.transactionId, cause: "insufficient" }) },
+    })]);
+    expect(state.transaction.metadata).toMatchObject({ paymentOversold: { reason: "oversold_after_expiry", paidEventId: `${c.tradeNo}:1`, cause: "insufficient" } });
+    expect(state.orderEvents.filter((event) => event.eventType === "payment.oversold")).toHaveLength(1);
+    expect(await fulfilmentCounts(t, c)).toEqual(NOTHING_FULFILLED);
+    expect(await stock(t.product.id)).toBe(0);
+    expect(oversoldAlerts()).toHaveLength(1);
+    expect(oversoldAlerts()[0]![2]).toEqual({ level: "error", fingerprint: ["payment-oversold-after-expiry", "payuni"] });
+
+    // A replay of the same PayUni decision changes nothing.
+    await processPaymentWebhook(payUniPaid(c));
+    expect((await oversoldState(t, c)).reconciliation).toHaveLength(1);
+    expect(oversoldAlerts()).toHaveLength(1);
+  });
+});
+
+describe("釋放保留前等待已付款通知（A17，簽核 MINOR-1）", () => {
+  async function rows(c: Checkout) {
+    const [transaction, order, reservation] = await Promise.all([
+      db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } }),
+      db.commerceOrder.findUniqueOrThrow({ where: { id: c.orderId } }),
+      db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: c.transactionId } }),
+    ]);
+    return { transaction, order, reservation };
+  }
+
+  it("keeps the on-time buyer's expired reservation while their paid notification waits for a retry; the retry then fulfils the order normally", async () => {
+    const t = await tenant("hold-retry", 1);
+    const c = await checkout(t, { provider: "payuni" });
+    const before = await rows(c);
+    expect(before.reservation.status).toBe("reserved");
+    expect(await stock(t.product.id)).toBe(0);
+    const event = await storedPendingEvent(c);
+
+    const run = await releaseExpiredInventoryReservations(500, new Date());
+
+    expect(run.heldForPaidWebhook).toBeGreaterThanOrEqual(1);
+    const held = await rows(c);
+    expect(held.reservation).toMatchObject({ status: "reserved", releasedAt: null, releaseReason: null });
+    expect(held.transaction.status).toBe("pending");
+    expect(held.order.status).toBe(before.order.status);
+    expect(await stock(t.product.id)).toBe(0);
+    // The unit stays this buyer's: another buyer cannot reserve it meanwhile.
+    await expect(checkout(t, { provider: "payuni", createdAt: new Date() })).rejects.toBeInstanceOf(InventoryUnavailableError);
+    // A second pass changes nothing either.
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect((await rows(c)).reservation.status).toBe("reserved");
+
+    const retried = await retryWebhookEvent(event.id);
+
+    expect(retried.status).toBe("processed");
+    const after = await rows(c);
+    expect(after.transaction).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS });
+    expect(after.transaction.metadata).not.toHaveProperty("paymentOversold");
+    expect(after.order.status).toBe("paid");
+    expect(after.reservation.status).toBe("committed");
+    expect((await oversoldState(t, c)).reconciliation).toHaveLength(0);
+    expect(oversoldAlerts()).toHaveLength(0);
+    expect(await stock(t.product.id)).toBe(0);
+    expect(await db.webhookEvent.findUniqueOrThrow({ where: { id: event.id } })).toMatchObject({ status: "processed", vendorId: t.vendor.id });
+
+    // Once the event has its outcome, the next pass has nothing to hold or release.
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect((await rows(c)).reservation.status).toBe("committed");
+    expect(await stock(t.product.id)).toBe(0);
+  });
+
+  it("releases as before when there is no pending paid event, and holds only the order that has one (control)", async () => {
+    const t = await tenant("hold-control", 2);
+    const waiting = await checkout(t, { provider: "payuni" });
+    const plain = await checkout(t, { provider: "payuni" });
+    await storedPendingEvent(waiting);
+
+    await releaseExpiredInventoryReservations(500, new Date());
+
+    expect(await rows(waiting)).toMatchObject({ reservation: { status: "reserved" }, transaction: { status: "pending" } });
+    expect(await rows(plain)).toMatchObject({ reservation: { status: "released", releaseReason: "expired" }, transaction: { status: "expired" }, order: { status: "expired" } });
+    expect(await stock(t.product.id)).toBe(1);
+  });
+
+  it("does not hold for an event that could never book the payment: an unpaid outcome, another amount or currency, another vendor's hint, or one already processed", async () => {
+    const t = await tenant("hold-not-paid", 5);
+    const other = await tenant("hold-not-paid-other", 1);
+    const unpaid = await checkout(t, { provider: "payuni" });
+    const wrongAmount = await checkout(t, { provider: "payuni" });
+    const wrongCurrency = await checkout(t, { provider: "payuni" });
+    const otherVendorHint = await checkout(t, { provider: "payuni" });
+    const processed = await checkout(t, { provider: "payuni" });
+    await storedPendingEvent(unpaid, { normalized: { eventType: "failed", eventId: `${unpaid.tradeNo}:2` } });
+    await storedPendingEvent(wrongAmount, { normalized: { grossAmountCents: PRICE_CENTS + 1 } });
+    await storedPendingEvent(wrongCurrency, { normalized: { currency: "USD" } });
+    await storedPendingEvent(otherVendorHint, { normalized: { vendorId: other.vendor.id } });
+    await storedPendingEvent(processed, { status: "processed" });
+
+    await releaseExpiredInventoryReservations(500, new Date());
+
+    for (const c of [unpaid, wrongAmount, wrongCurrency, otherVendorHint, processed]) {
+      expect(await rows(c)).toMatchObject({ reservation: { status: "released", releaseReason: "expired" }, transaction: { status: "expired" } });
+    }
+    expect(await stock(t.product.id)).toBe(5);
+  });
+
+  it("stays inside the payment's tenant and provider: another vendor's order with the same order number under another provider is unaffected", async () => {
+    const a = await tenant("hold-tenant-a", 1);
+    const b = await tenant("hold-tenant-b", 1);
+    const orderNumber = `OVERSOLD-SHARED-${randomUUID()}`;
+    const ca = await checkout(a, { provider: "payuni", orderNumber });
+    const cb = await checkout(b, { provider: "demo", orderNumber });
+    // Only B's (demo) payment has a pending paid decision for this order number.
+    await storedPendingEvent(cb);
+
+    await releaseExpiredInventoryReservations(500, new Date());
+
+    expect(await rows(ca)).toMatchObject({ reservation: { status: "released" }, transaction: { status: "expired" } });
+    expect(await rows(cb)).toMatchObject({ reservation: { status: "reserved" }, transaction: { status: "pending" } });
+    expect([await stock(a.product.id), await stock(b.product.id)]).toEqual([1, 0]);
+  });
+
+  it("keeps an exhausted paid event's reservation for the hold window only, then releases it as before", async () => {
+    const t = await tenant("hold-exhausted", 1);
+    const c = await checkout(t, { provider: "payuni" });
+    await storedPendingEvent(c, { status: "exhausted", retryCount: 5 });
+
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect(await rows(c)).toMatchObject({ reservation: { status: "reserved" }, transaction: { status: "pending" } });
+
+    // Nobody re-booked it within the window: the stock goes back.
+    await releaseExpiredInventoryReservations(500, new Date(Date.now() + EXHAUSTED_PAID_WEBHOOK_HOLD_MS + 60_000));
+    expect(await rows(c)).toMatchObject({ reservation: { status: "released", releaseReason: "expired" }, transaction: { status: "expired" } });
+    expect(await stock(t.product.id)).toBe(1);
+  });
+
+  it("a payment held for manual reconciliation is still counted as held, not as waiting for a paid event", async () => {
+    const t = await tenant("hold-manual", 1);
+    const c = await checkout(t, { provider: "payuni" });
+    await storedPendingEvent(c);
+    await db.paymentTransaction.update({
+      where: { id: c.transactionId },
+      data: { metadata: { productId: t.product.id, paymentManualReconciliation: { reason: "amount_mismatch", webhookEventId: "synthetic" } } },
+    });
+    const ours = await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: c.transactionId } });
+
+    const run = await releaseExpiredInventoryReservations(500, new Date());
+
+    expect(run.held).toBeGreaterThanOrEqual(1);
+    expect((await rows(c)).reservation).toMatchObject({ id: ours.id, status: "reserved" });
   });
 });
