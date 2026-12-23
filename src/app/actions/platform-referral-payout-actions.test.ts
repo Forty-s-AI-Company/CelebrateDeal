@@ -14,6 +14,12 @@ const mocks = vi.hoisted(() => ({
   redirect: vi.fn(),
   codeFindFirst: vi.fn(),
   codeUpdateMany: vi.fn(),
+  vendorFindFirst: vi.fn(),
+  stopFindUnique: vi.fn(),
+  stopFindUniqueOrThrow: vi.fn(),
+  stopCreate: vi.fn(),
+  stopUpdateMany: vi.fn(),
+  commissionCount: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
@@ -31,7 +37,8 @@ vi.mock("@/lib/platform-referral-payout", async () => {
 });
 vi.mock("@/lib/db", () => ({ getDb: () => ({ $transaction: mocks.transaction }) }));
 
-import { recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction } from "./platform-referral-payout-actions";
+import { Prisma } from "@prisma/client";
+import { recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "./platform-referral-payout-actions";
 
 const payout = {
   id: "platform-payout-1",
@@ -77,7 +84,20 @@ beforeEach(() => {
     },
     auditLog: { create: mocks.auditLogCreate },
     platformReferralCode: { findFirst: mocks.codeFindFirst, updateMany: mocks.codeUpdateMany },
+    vendor: { findFirst: mocks.vendorFindFirst },
+    platformReferralVendorStop: {
+      findUnique: mocks.stopFindUnique,
+      findUniqueOrThrow: mocks.stopFindUniqueOrThrow,
+      create: mocks.stopCreate,
+      updateMany: mocks.stopUpdateMany,
+    },
+    platformReferralCommission: { count: mocks.commissionCount },
   }));
+  mocks.vendorFindFirst.mockResolvedValue({ id: "vendor-1" });
+  mocks.stopFindUnique.mockResolvedValue(null);
+  mocks.stopCreate.mockResolvedValue({ id: "stop-1" });
+  mocks.stopUpdateMany.mockResolvedValue({ count: 1 });
+  mocks.commissionCount.mockResolvedValue(2);
   mocks.codeFindFirst.mockResolvedValue({ id: "code-1", code: "k7p3mx9qrt", ownerUserId: "user-referrer", isActive: true });
   mocks.codeUpdateMany.mockResolvedValue({ count: 1 });
   mocks.redirect.mockImplementation((path: string) => { throw new Error(`redirect:${path}`); });
@@ -198,5 +218,165 @@ describe("setPlatformReferralCodeActiveAction", () => {
 
     expect(mocks.codeUpdateMany).not.toHaveBeenCalled();
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+});
+
+const STOPPED_AT = new Date("2026-12-23T01:00:00.000Z");
+const activeStop = { id: "stop-1", vendorId: "vendor-1", reason: "推薦人自己的分身帳號", stoppedById: "finance-1", stoppedAt: STOPPED_AT, resumedAt: null, resumedById: null };
+
+function stopForm(values: Record<string, string>) {
+  return codeFormData(values);
+}
+
+describe("setPlatformReferralVendorStopAction", () => {
+  beforeEach(() => {
+    mocks.stopFindUniqueOrThrow.mockResolvedValue(activeStop);
+  });
+
+  it("stops one referred vendor, with the reason, actor and commission count in a platform audit record", async () => {
+    await expect(setPlatformReferralVendorStopAction(stopForm({
+      vendorId: "vendor-1", mode: "stop", reason: "  推薦人自己的分身帳號  ", stoppedById: "forged-admin", stoppedAt: "2020-01-01",
+    }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+
+    expect(mocks.assertServerActionSecurity).toHaveBeenCalled();
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    // The vendor must have a platform referral (attribution or commission).
+    expect(mocks.vendorFindFirst).toHaveBeenCalledWith({
+      where: {
+        id: "vendor-1",
+        OR: [
+          { subscriptions: { some: { platformReferralAttribution: { isNot: null } } } },
+          { platformReferralCommissions: { some: {} } },
+        ],
+      },
+      select: { id: true },
+    });
+    expect(mocks.stopCreate).toHaveBeenCalledWith({
+      data: { vendorId: "vendor-1", reason: "推薦人自己的分身帳號", stoppedById: "finance-1", stoppedAt: expect.any(Date), resumedAt: null, resumedById: null },
+    });
+    expect(mocks.stopCreate.mock.calls[0]?.[0].data.stoppedAt.getFullYear()).not.toBe(2020);
+    expect(mocks.auditLogCreate).toHaveBeenCalledExactlyOnceWith({
+      data: {
+        vendorId: null,
+        actorId: "finance-1",
+        actorLabel: "finance_admin",
+        action: "stop_platform_referral_vendor",
+        targetType: "PlatformReferralVendorStop",
+        targetId: "stop-1",
+        before: Prisma.JsonNull,
+        after: { ...activeStop, commissionCount: 2 },
+      },
+    });
+  });
+
+  it("stops again a vendor that was resumed, rewriting the row only while it is still resumed", async () => {
+    mocks.stopFindUnique.mockResolvedValueOnce({ ...activeStop, resumedAt: new Date("2026-12-23T02:00:00.000Z"), resumedById: "finance-2" });
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "再次停止" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+
+    expect(mocks.stopUpdateMany).toHaveBeenCalledWith({
+      where: { id: "stop-1", vendorId: "vendor-1", resumedAt: { not: null } },
+      data: { reason: "再次停止", stoppedById: "finance-1", stoppedAt: expect.any(Date), resumedAt: null, resumedById: null },
+    });
+    expect(mocks.stopCreate).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ action: "stop_platform_referral_vendor", before: expect.objectContaining({ resumedById: "finance-2" }) }) });
+  });
+
+  it("resumes a stopped vendor and records it", async () => {
+    mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
+    mocks.stopFindUniqueOrThrow.mockResolvedValueOnce({ ...activeStop, resumedAt: new Date(), resumedById: "finance-1" });
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+
+    expect(mocks.stopUpdateMany).toHaveBeenCalledWith({
+      where: { id: "stop-1", vendorId: "vendor-1", resumedAt: null },
+      data: { resumedAt: expect.any(Date), resumedById: "finance-1" },
+    });
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "resume_platform_referral_vendor", vendorId: null, targetId: "stop-1", after: expect.objectContaining({ resumedById: "finance-1", commissionCount: 2 }) }),
+    });
+  });
+
+  it("does nothing (no write, no audit) when the vendor is already in the requested state", async () => {
+    mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
+    // A second stop with a new reason keeps the first reason and says so (review A8 NIT-1).
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "重複送出" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_already_stopped#referred-vendors");
+    mocks.stopFindUnique.mockResolvedValueOnce(null);
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+
+    expect(mocks.stopCreate).not.toHaveBeenCalled();
+    expect(mocks.stopUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a missing reason", { vendorId: "vendor-1", mode: "stop" }],
+    ["a blank reason", { vendorId: "vendor-1", mode: "stop", reason: "   " }],
+    ["a reason over 500 characters", { vendorId: "vendor-1", mode: "stop", reason: "原".repeat(501) }],
+    ["a missing vendor id", { mode: "stop", reason: "原因" }],
+    ["an over-long vendor id", { vendorId: "v".repeat(65), mode: "stop", reason: "原因" }],
+    ["an unknown mode", { vendorId: "vendor-1", mode: "delete", reason: "原因" }],
+  ])("rejects %s before opening a transaction", async (_label, values) => {
+    await expect(setPlatformReferralVendorStopAction(stopForm(values as Record<string, string>)))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=invalid_vendor_stop#referred-vendors");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("accepts a reason of exactly 500 characters", async () => {
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原".repeat(500) })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+    expect(mocks.stopCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ reason: "原".repeat(500) }) });
+  });
+
+  it.each(["stop", "resume"])("refuses (%s) an unknown vendor or one without a platform referral, writing nothing", async (mode) => {
+    mocks.vendorFindFirst.mockResolvedValueOnce(null);
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-unreferred", mode, reason: "原因" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_not_referred#referred-vendors");
+
+    expect(mocks.stopFindUnique).not.toHaveBeenCalled();
+    expect(mocks.stopCreate).not.toHaveBeenCalled();
+    expect(mocks.stopUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("reports a conflict when another request changed the stop first", async () => {
+    mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
+    mocks.stopUpdateMany.mockResolvedValueOnce({ count: 0 });
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it.each(["P2002", "P2034"])("maps a %s from a concurrent stop or a serialization failure to a conflict", async (code) => {
+    mocks.stopCreate.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code, clientVersion: "test" }));
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+  });
+
+  it("is stopped by the CSRF check before anything else", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("csrf_rejected"));
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" }))).rejects.toThrow("csrf_rejected");
+
+    expect(mocks.requireFinanceAdmin).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("requires a recent MFA step-up and stops a non-platform user before any database access", async () => {
+    mocks.requireFinanceAdmin.mockResolvedValueOnce({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { mfaVerifiedAt: null } });
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" })))
+      .rejects.toThrow(/^redirect:\/mfa\/verify\?reason=step_up/u);
+
+    mocks.requireFinanceAdmin.mockRejectedValueOnce(new Error("redirect:/dashboard"));
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" }))).rejects.toThrow("redirect:/dashboard");
+
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });

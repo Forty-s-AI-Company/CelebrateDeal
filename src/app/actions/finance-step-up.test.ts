@@ -98,6 +98,7 @@ import {
   createPlatformReferralPayoutBatchAction,
   recordPlatformReferralPayoutOutcomeAction,
   setPlatformReferralCodeActiveAction,
+  setPlatformReferralVendorStopAction,
 } from "@/app/actions/platform-referral-payout-actions";
 import { reviewSupportRefundHandoffAction } from "@/app/actions/support-case-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
@@ -205,6 +206,11 @@ const ENTRIES: EntryCase[] = [
     name: "setPlatformReferralCodeActiveAction",
     nextPath: "/admin/billing/platform-referral-payouts",
     invoke: () => setPlatformReferralCodeActiveAction(form({ id: "referral-code-a", active: "false" })),
+  },
+  {
+    name: "setPlatformReferralVendorStopAction",
+    nextPath: "/admin/billing/platform-referral-payouts",
+    invoke: () => setPlatformReferralVendorStopAction(form({ vendorId: "vendor-a", mode: "stop", reason: "合成停止原因" })),
   },
   {
     name: "reviewSupportRefundHandoffAction",

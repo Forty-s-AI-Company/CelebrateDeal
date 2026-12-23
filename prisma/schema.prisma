@@ -191,6 +191,7 @@ model Vendor {
   liveViewerSessions               LiveViewerSession[]
   liveViewerProfiles               LiveViewerProfile[]
   platformReferralCommissions      PlatformReferralCommission[]
+  platformReferralVendorStop       PlatformReferralVendorStop?
   liveProducts                     LiveProduct[]
   imageAssets                      ImageAsset[]
   liveStudioDrafts                 LiveStudioDraft[]
@@ -2144,6 +2145,31 @@ model PlatformReferralCommissionLedgerEntry {
   @@unique([platformReferralCommissionId, deduplicationKey])
   @@index([platformReferralCommissionId, disputeCaseId], map: "prc_ledger_comm_dispute_idx")
   @@index([platformReferralCommissionId, createdAt], map: "prc_ledger_comm_created_idx")
+}
+
+/// A platform administrator stopped the platform referral commissions of one
+/// referred vendor (review A8; src/lib/platform-referral-vendor-stop.ts). One
+/// row per vendor, keyed by the vendor rather than an attribution or a
+/// subscription, so a new plan selection, a moved attribution (R-1) or another
+/// subscription cannot slip past it. `resumedAt IS NULL`: stopped now, no new
+/// first-payment or renewal commission. `resumedAt` set: resumed; only
+/// payments whose checkout was created at or after `resumedAt` earn again, so
+/// a replayed callback of a payment from before the resume never earns.
+/// Stopping again rewrites the row (who, why, when; resume cleared); the audit
+/// log keeps every stop and resume. Existing commissions and payouts are never
+/// changed here. `stoppedById` / `resumedById` are references only (no FK).
+model PlatformReferralVendorStop {
+  id          String    @id @default(cuid())
+  vendorId    String    @unique
+  reason      String
+  stoppedById String
+  stoppedAt   DateTime
+  resumedAt   DateTime?
+  resumedById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  vendor Vendor @relation(fields: [vendorId], references: [id], onDelete: Cascade)
 }
 
 /// Platform-owned referral payable read model. It aggregates the immutable
