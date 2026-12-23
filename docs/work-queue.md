@@ -361,8 +361,8 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 
 | 序 | ID | 項目 | 狀態 |
 |---|---|---|---|
-| 1 | A18-01 | 上線文件更正（複查 A1～A4、B8、B9）：切換手冊、環境變數清單 K 節、回滾說法、`uptime-monitoring.md`、`staging-backup-recovery.yml` 標 RETIRED | {{PR_DOCS}} |
-| 2 | A18-02 | 付款關卡 G-0.2／G-0.3 獨立簽核；正式站必須排 `webhook-retry`；Sentry 規則改五個付款 fingerprint | {{PR_DOCS}}（文件）。簽核為唯讀審查，沒有重跑測試 |
+| 1 | A18-01 | 上線文件更正（複查 A1～A4、B8、B9）：切換手冊、環境變數清單 K 節、回滾說法、`uptime-monitoring.md`、`staging-backup-recovery.yml` 標 RETIRED | [#900](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/900) |
+| 2 | A18-02 | 付款關卡 G-0.2／G-0.3 獨立簽核；正式站必須排 `webhook-retry`；Sentry 規則改五個付款 fingerprint | [#900](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/900)（文件）。簽核為唯讀審查，沒有重跑測試 |
 | 3 | A18-03 | 月費帳單 7 天繳費期限、延後開立從建立日起算（複查 A6） | [#896](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/896)。已知限制：`dueAt` 存 UTC 00:00，見 `docs/domain-workflows.md` |
 | 4 | A18-04 | 平台作廢已鎖定推廣佣金時重算待出款（複查 A7、PAY-07）；拒付未結不可作廢；總覽頁錯誤訊息；退款記帳死結重試 | [#897](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/897) |
 | 5 | A18-05 | 平台推薦續費佣金＋修 R-1（原 A17-10） | [#895](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/895)。正式站部署前要再跑一次唯讀前置 SQL（需 owner 授權） |
@@ -370,7 +370,9 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 7 | A18-07 | 已付款通知等待重試時不釋放庫存保留（簽核 MINOR-1）＋ PayUni 形狀的售完 DB 測試（MINOR-4） | [#898](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/898)。`webhook-retry` 回應多 `inventory.heldForPaidWebhook` |
 | 8 | A18-08 | Dependabot：production 6 項、development 4 項 | #893、#894 |
 
-驗證：{{VERIFY}}
+驗證：七個 PR 的 PR CI 與 merge queue CI 都通過（#897 第一次 PR CI 在 `next build` 的頁面型別檢查失敗：`src/app/admin/billing/dashboard/page.tsx` 的 props 參數有預設值，`38df37a9` 拿掉後通過；#893、#894 顯示的失敗是 12-21 倉庫私人時沒跑成的紀錄，重跑通過）。staging 自動部署五次都成功（`3da1aadc`、`3f6cfd41`、`aa23c2ee`、`9b40b6b6`、`b8819752`）；`migrate` job 套用了 `20261220100000_platform_referral_renewal_commission` 與 `20261223100000_platform_referral_vendor_stop`。`/api/health`：commitSha `b8819752`、database ok。`staging-browser-smoke.yml`（core、fixed_alias，run 51235307969）PASS。`scheduled-jobs.yml` 手動跑 `webhook-retry` 兩次（`9b40b6b6`、`b8819752`）：http 200、outcome ok、exhausted 0。
+
+未驗證：三個改到的畫面（月費帳單期限、財務總覽錯誤訊息、只停一家推薦佣金區塊）沒有在瀏覽器實際看過（owner 的 staging 帳號是商家身分，帳單模組在封測期間隱藏）；`webhook-retry` 回應的 `inventory.heldForPaidWebhook`／`holdBacklog` 沒有直接看到（runner 只印計數）；`inventory_hold_backlog` 告警是否進 Sentry；獨立審查皆為唯讀、沒有重跑測試；release rehearsal 與 load test 這次沒跑。
 
 後續（不擋上線）：
 
