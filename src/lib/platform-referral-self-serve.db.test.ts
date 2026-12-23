@@ -50,7 +50,20 @@ async function clickFor(codeId: string) {
   });
 }
 
-/** A paid referral with an accrual ledger entry; extra entries model refunds or voided payouts. */
+/** Renewals recorded per synthetic vendor, to give each its own service month. */
+const renewalCounts = new Map<string, number>();
+
+/** A distinct, valid YYYY-MM per renewal of one vendor (one commission per vendor and month). */
+function syntheticServiceMonth(index: number) {
+  return `${2100 + Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}`;
+}
+
+/**
+ * A paid referral with an accrual ledger entry; extra entries model refunds
+ * or voided payouts. The first commission of a vendor is its first payment;
+ * passing `vendorId` again records a renewal (a paid monthly invoice of the
+ * same referred vendor), as the payment webhook would.
+ */
 async function createCommission(input: {
   ownerUserId: string;
   code: { id: string; code: string; commissionRateBps: number };
@@ -63,33 +76,58 @@ async function createCommission(input: {
 }) {
   const vendorOwner = input.vendorId ? null : await createUser("referred-owner");
   const vendorId = input.vendorId ?? (await createVendor(vendorOwner!.id)).id;
-  const subscription = await createSubscription(vendorId);
-  const click = await clickFor(input.code.id);
-  await db.platformReferralAttribution.create({
-    data: {
-      referralCodeId: input.code.id,
-      clickId: click.id,
-      subscriptionId: subscription.id,
-      ownerUserId: input.ownerUserId,
-      codeSnapshot: input.code.code,
-      commissionRateBpsSnapshot: input.code.commissionRateBps,
-    },
-  });
+  const firstPayment = await db.platformReferralCommission.findFirst({ where: { vendorId, kind: "first_payment" } });
+  let subscriptionId: string;
+  let renewal: { invoiceId: string; serviceMonthKey: string } | null = null;
+  if (firstPayment) {
+    subscriptionId = firstPayment.subscriptionId;
+    const index = renewalCounts.get(vendorId) ?? 0;
+    renewalCounts.set(vendorId, index + 1);
+    const serviceMonthKey = syntheticServiceMonth(index);
+    const invoice = await db.invoice.create({
+      data: {
+        vendorId, monthKey: serviceMonthKey, invoiceNumber: `SYN-${randomUUID()}`, monthlyFeeCents: input.amountCents * 5,
+        subtotalCents: input.amountCents * 5, totalCents: input.amountCents * 5, status: "paid", paidAt: new Date(),
+      },
+    });
+    renewal = { invoiceId: invoice.id, serviceMonthKey };
+  } else {
+    const subscription = await createSubscription(vendorId);
+    subscriptionId = subscription.id;
+    const click = await clickFor(input.code.id);
+    await db.platformReferralAttribution.create({
+      data: {
+        referralCodeId: input.code.id,
+        clickId: click.id,
+        subscriptionId: subscription.id,
+        ownerUserId: input.ownerUserId,
+        codeSnapshot: input.code.code,
+        commissionRateBpsSnapshot: input.code.commissionRateBps,
+      },
+    });
+  }
   const transaction = await db.paymentTransaction.create({
-    data: { vendorId, providerName: "demo", paymentMode: "platform", grossAmountCents: input.amountCents * 5, currency: "TWD", status: "paid", metadata: { platformSubscriptionId: subscription.id } },
+    data: {
+      vendorId, providerName: "demo", paymentMode: "platform", grossAmountCents: input.amountCents * 5, currency: "TWD", status: "paid",
+      metadata: renewal ? { billingPurpose: "invoice_payment", invoiceId: renewal.invoiceId } : { platformSubscriptionId: subscriptionId },
+    },
   });
   const commission = await db.platformReferralCommission.create({
     data: {
       ownerUserId: input.ownerUserId,
       vendorId,
-      subscriptionId: subscription.id,
+      subscriptionId,
       paymentTransactionId: transaction.id,
+      kind: renewal ? "renewal" : "first_payment",
+      invoiceId: renewal?.invoiceId ?? null,
       codeSnapshot: input.code.code,
       commissionRateBpsSnapshot: input.code.commissionRateBps,
       grossAmountCents: input.amountCents * 5,
+      paidAmountCents: input.amountCents * 5,
       commissionAmountCents: input.amountCents,
       currency: input.currency ?? "TWD",
       monthKey: input.monthKey,
+      serviceMonthKey: renewal?.serviceMonthKey ?? input.monthKey,
       status: input.status ?? "pending",
     },
   });
@@ -252,6 +290,8 @@ describe("platform referral dashboard (PostgreSQL)", () => {
       ["2026-12", "recorded", 2_000, false],
       ["2026-12", "recorded", 600, true],
     ].sort());
+    // The same vendor's monthly fee is a renewal row; it adds money, not a referred vendor.
+    expect(dashboard.rows.filter((row) => row.kind === "renewal").map((row) => row.originalCents)).toEqual([1_000]);
     expect(dashboard.rows.every((row) => row.originalCents !== 9_999)).toBe(true);
     expect(JSON.stringify(dashboard)).not.toContain(strangerCode.code);
     // Nothing identifies the referred merchants.

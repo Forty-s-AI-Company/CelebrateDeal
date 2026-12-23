@@ -30,6 +30,27 @@ function statusTone(status: string) {
   return "gray" as const;
 }
 
+/**
+ * A17 MINOR-1: the `?error=` codes this page's own actions return with, each
+ * with fixed plain-language text. Refund codes are shown by RefundResultNotice.
+ * An unknown value shows nothing; the raw parameter is never rendered.
+ * - voidAffiliateCommissionAction: commission, conflict, dispute_open
+ * - retryWebhookEventAction: webhook, max_retries
+ */
+const DASHBOARD_ERROR_MESSAGES = {
+  commission: "這筆聯盟佣金已作廢或找不到，系統沒有做任何變更。",
+  conflict: "同時有其他出款或退款正在處理這筆聯盟佣金，作廢沒有完成、也沒有寫入任何資料；請重新整理頁面後再試一次。",
+  dispute_open: "這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理。",
+  webhook: "找不到這筆系統通知事件，沒有重新處理。",
+  max_retries: "這筆系統通知已達重試上限，沒有再次重送；請到完整對帳中心處理。",
+} as const;
+
+function dashboardErrorMessage(code: unknown) {
+  return typeof code === "string" && Object.hasOwn(DASHBOARD_ERROR_MESSAGES, code)
+    ? { code, message: DASHBOARD_ERROR_MESSAGES[code as keyof typeof DASHBOARD_ERROR_MESSAGES] }
+    : null;
+}
+
 type RecentCommissionReadModel = {
   id: string;
   referralCode: string | null;
@@ -39,8 +60,14 @@ type RecentCommissionReadModel = {
   affiliateName: string | null;
 };
 
-export default async function AdminBillingDashboardPage() {
+export default async function AdminBillingDashboardPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}) {
   await requireFinanceAdmin();
+  const { error } = await searchParams;
+  const dashboardError = dashboardErrorMessage(error);
   const db = getDb();
   const start = sevenDaysAgo();
   // Staging 的 Transaction Pooler 設為單連線；此頁同時發出九個查詢會造成
@@ -119,6 +146,15 @@ export default async function AdminBillingDashboardPage() {
         action={<Link href="/admin/billing/settlements" className="inline-flex h-10 items-center rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">月結管理</Link>}
       />
       <RefundResultNotice />
+      {dashboardError ? (
+        <p
+          role="alert"
+          data-testid={`billing-dashboard-error-${dashboardError.code.replaceAll("_", "-")}`}
+          className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700"
+        >
+          {dashboardError.message}
+        </p>
+      ) : null}
 
       <div className="mb-6 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
         <Card className="bg-gradient-to-br from-white to-blue-50">

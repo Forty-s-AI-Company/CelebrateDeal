@@ -2074,20 +2074,40 @@ model PlatformReferralAttribution {
   @@index([referralCodeId, createdAt])
 }
 
-/// Platform referral commission created only after a verified subscription
-/// payment webhook. This remains separate from merchant AffiliateCommission.
+/// Platform referral commission created only after a verified payment
+/// webhook. This remains separate from merchant AffiliateCommission.
+///
+/// `kind = first_payment`: the referred vendor's first plan payment. At most
+/// one per subscription and one per vendor: partial unique indexes
+/// `PlatformReferralCommission_first_payment_subscription_key` and
+/// `PlatformReferralCommission_first_payment_vendor_key` (WHERE kind =
+/// 'first_payment', migration 20261220100000_platform_referral_renewal_commission;
+/// Prisma cannot express them, see scripts/prisma-drift-allowlist.json).
+/// `kind = renewal`: one paid monthly invoice of a referred vendor
+/// (`invoiceId`, unique; CHECK: set exactly on renewals). Owner, code and
+/// subscription are copied from the vendor's first payment.
+/// `grossAmountCents` is the commission base (a renewal: the invoice's monthly
+/// fee only); `paidAmountCents` is what the payment collected (a renewal: the
+/// invoice total), the denominator of a partial refund.
+/// `serviceMonthKey` is the month paid for (first payment: the month it was
+/// paid; renewal: `Invoice.monthKey`); one commission per vendor and month.
+/// `monthKey` is the month the commission was earned in (payout grouping).
 model PlatformReferralCommission {
   id                        String   @id @default(cuid())
   ownerUserId               String
   vendorId                  String
   subscriptionId            String
   paymentTransactionId      String   @unique
+  kind                      String   @default("first_payment")
+  invoiceId                 String?  @unique
   codeSnapshot              String
   commissionRateBpsSnapshot Int
   grossAmountCents          Int
+  paidAmountCents           Int
   commissionAmountCents     Int
   currency                  String
   monthKey                  String
+  serviceMonthKey           String
   status                    String   @default("pending")
   createdAt                 DateTime @default(now())
   updatedAt                 DateTime @updatedAt
@@ -2096,11 +2116,13 @@ model PlatformReferralCommission {
   vendor             Vendor                                  @relation(fields: [vendorId], references: [id], onDelete: Cascade)
   subscription       VendorSubscription                      @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
   paymentTransaction PaymentTransaction                      @relation(fields: [vendorId, paymentTransactionId], references: [vendorId, id], onDelete: Restrict)
+  invoice            Invoice?                                @relation(fields: [vendorId, invoiceId], references: [vendorId, id], onDelete: NoAction)
   ledgerEntries      PlatformReferralCommissionLedgerEntry[]
 
   @@unique([vendorId, id])
   @@unique([vendorId, paymentTransactionId])
-  @@unique([subscriptionId])
+  @@unique([vendorId, serviceMonthKey])
+  @@index([subscriptionId])
   @@index([ownerUserId, monthKey])
   @@index([vendorId, monthKey])
 }
@@ -2236,8 +2258,10 @@ model Invoice {
   createdAt                   DateTime  @default(now())
   updatedAt                   DateTime  @updatedAt
 
-  vendor Vendor @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  vendor                      Vendor                       @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  platformReferralCommissions PlatformReferralCommission[]
 
+  @@unique([vendorId, id])
   @@index([vendorId, monthKey])
 }
 

@@ -4,6 +4,7 @@ const providerMocks = vi.hoisted(() => ({
   getPaymentProvider: vi.fn(),
   refundPayment: vi.fn(),
   captureOperationalError: vi.fn(),
+  applyPostRefundAfterCommit: vi.fn(),
 }));
 
 vi.mock("@/lib/payment-providers", () => ({
@@ -12,7 +13,12 @@ vi.mock("@/lib/payment-providers", () => ({
 vi.mock("@/lib/monitoring", () => ({
   captureOperationalError: providerMocks.captureOperationalError,
 }));
+vi.mock("@/lib/payment-post-refund", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/payment-post-refund")>()),
+  applyPostRefundAfterCommit: providerMocks.applyPostRefundAfterCommit,
+}));
 
+import { Prisma } from "@prisma/client";
 import { RefundProviderError } from "@/lib/payment-providers/types";
 import { recordPayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
@@ -72,10 +78,28 @@ function fakeDb(options: {
 
 const reservation = { resolve: { transaction: reservedTransaction, refundId: "synthetic-refund" } };
 
+/** A17 MINOR-3: a deadlock as Prisma may surface it, without the P2034 mapping. */
+function deadlockError(kind: "unknown" | "raw") {
+  return kind === "unknown"
+    ? new Prisma.PrismaClientUnknownRequestError("ConnectorError: deadlock detected (40P01)", { clientVersion: "synthetic" })
+    : new Prisma.PrismaClientKnownRequestError("Raw query failed. Code: `40P01`. Message: `deadlock detected`", { code: "P2010", clientVersion: "synthetic", meta: { code: "40P01" } });
+}
+
+const completedBooking = {
+  resolve: {
+    transaction: { ...reservedTransaction, status: "partially_refunded", refundedAmountCents: 100 },
+    eventType: "refund.partial",
+    occurredAt: new Date("2026-12-23T00:00:00.000Z"),
+    previousRefundedAmountCents: 0,
+    commerceOrderRefund: null,
+  },
+};
+
 beforeEach(() => {
   providerMocks.getPaymentProvider.mockReset();
   providerMocks.refundPayment.mockReset();
   providerMocks.captureOperationalError.mockReset();
+  providerMocks.applyPostRefundAfterCommit.mockReset().mockResolvedValue(undefined);
   providerMocks.getPaymentProvider.mockReturnValue({ refundPayment: providerMocks.refundPayment });
   providerMocks.refundPayment.mockResolvedValue({ providerEventId: "SYNTHETIC-REFUND-NO" });
 });
@@ -149,6 +173,28 @@ describe("PayUni refund reservation conflicts (A8-03 review n-3)", () => {
     expect(providerMocks.refundPayment).not.toHaveBeenCalled();
   });
 
+  it.each(["unknown", "raw"] as const)("retries a deadlock (40P01, %s error) like P2034 and sends PayUni one request", async (kind) => {
+    const { mocks, db } = fakeDb({ transactions: [{ reject: deadlockError(kind) }, reservation, completedBooking] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toMatchObject({ disposition: "completed" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(3);
+    expect(providerMocks.refundPayment).toHaveBeenCalledOnce();
+  });
+
+  it("gives up after three deadlocks with transaction_conflict, without calling PayUni", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      { reject: deadlockError("unknown") },
+      { reject: deadlockError("raw") },
+      { reject: deadlockError("unknown") },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_conflict" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(3);
+    expect(providerMocks.refundPayment).not.toHaveBeenCalled();
+  });
+
   it("does not retry a missing-row conflict (P2025)", async () => {
     const { mocks, db } = fakeDb({ transactions: [{ reject: prismaError("P2025") }] });
 
@@ -212,6 +258,64 @@ describe("PayUni refunded but the completion could not book it (A8-03 review m-4
       refundRecordId: "synthetic-refund",
       webhookEventId: "synthetic-event",
     }, { level: "error", fingerprint: ["payuni-refund-completion-failed", "transaction_conflict"] });
+  });
+
+  it.each(["unknown", "raw"] as const)("re-runs the whole completion after a deadlock (40P01, %s error) without calling PayUni again", async (kind) => {
+    const { mocks, db } = fakeDb({ transactions: [reservation, { reject: deadlockError(kind) }, completedBooking] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({
+      disposition: "completed",
+      transaction: completedBooking.resolve.transaction,
+    });
+
+    // One reservation, one aborted and one committed completion; PayUni once.
+    expect(mocks.$transaction).toHaveBeenCalledTimes(3);
+    expect(providerMocks.refundPayment).toHaveBeenCalledOnce();
+    expect(providerMocks.applyPostRefundAfterCommit).toHaveBeenCalledOnce();
+    expect(mocks.webhookEvent.createMany).not.toHaveBeenCalled();
+    expect(providerMocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("records the same transaction_conflict reconciliation item after three deadlocks as after three P2034s", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      reservation,
+      { reject: deadlockError("unknown") },
+      { reject: deadlockError("raw") },
+      { reject: deadlockError("unknown") },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(providerMocks.refundPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.$transaction).toHaveBeenCalledTimes(4);
+    expect(providerMocks.applyPostRefundAfterCommit).not.toHaveBeenCalled();
+    expect(mocks.webhookEvent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({
+        eventId: "manual:refund-completion:synthetic-refund",
+        payload: { reconciliation: expect.objectContaining({ failure: "transaction_conflict", refundRecordId: "synthetic-refund" }) },
+      })],
+      skipDuplicates: true,
+    });
+    expect(providerMocks.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+      status: "transaction_conflict",
+      refundRecordId: "synthetic-refund",
+    }), { level: "error", fingerprint: ["payuni-refund-completion-failed", "transaction_conflict"] });
+  });
+
+  it("does not retry an unrelated database error during completion", async () => {
+    const { mocks, db } = fakeDb({ transactions: [
+      reservation,
+      { reject: new Prisma.PrismaClientUnknownRequestError("synthetic connector failure", { clientVersion: "synthetic" }) },
+    ] });
+
+    await expect(executePayUniRefund({ db, ...input })).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(mocks.$transaction).toHaveBeenCalledTimes(2);
+    expect(providerMocks.refundPayment).toHaveBeenCalledOnce();
+    expect(mocks.webhookEvent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ payload: { reconciliation: expect.objectContaining({ failure: "unexpected" }) } })],
+      skipDuplicates: true,
+    });
   });
 
   it("still answers completion_pending_reconciliation and alerts with the refund id when the reconciliation item cannot be written", async () => {

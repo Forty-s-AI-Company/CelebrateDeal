@@ -17,6 +17,7 @@ import {
 import {
   capturePlatformReferralAttribution,
   PLATFORM_REFERRAL_COOKIE,
+  unpaidPlatformReferralClickId,
 } from "@/lib/platform-referral";
 import { wp4SourceBoundTransactionMetadata } from "@/lib/wp4-source-bound-transaction";
 import { withPaymentOrderNumberRetry } from "@/lib/payment-order-number";
@@ -240,6 +241,15 @@ function checkoutSessionMetadata(session: CheckoutSessionResult) {
  * Only a paid plan can earn a referral commission, so only a paid plan
  * captures the referral. A free plan does not use up the vendor's one
  * referral (first purchase only, see src/lib/platform-referral.ts).
+ *
+ * The click is this browser's referral cookie (verified against the form
+ * field by the caller). Without one, the click of the vendor's newest unpaid
+ * plan selection is carried over (review R-1 (a): the friend chose a plan
+ * through the link, did not pay, and now chooses again on another device).
+ * The cookie wins when both exist: the last click counts. Either way the
+ * click is evaluated again with every rule before it is stored, and the
+ * older unpaid selections' attributions are released in the same transaction
+ * (capturePlatformReferralAttribution).
  */
 async function capturePaidPlanReferral(
   tx: Prisma.TransactionClient,
@@ -251,13 +261,44 @@ async function capturePaidPlanReferral(
     capturedAt: Date;
   },
 ) {
-  if (!input.referralClickId || !input.requiresPayment) return null;
+  if (!input.requiresPayment) return null;
+  const clickId = input.referralClickId ?? await unpaidPlatformReferralClickId(tx, {
+    vendorId: input.buyer.vendorId,
+    excludeSubscriptionId: input.subscriptionId,
+  });
+  if (!clickId) return null;
   return capturePlatformReferralAttribution(tx, {
-    clickId: input.referralClickId,
+    clickId,
     subscriptionId: input.subscriptionId,
     buyer: input.buyer,
     capturedAt: input.capturedAt,
   });
+}
+
+/**
+ * Review R-1 (b): a reused checkout keeps its plan selection. When that
+ * selection has no attribution yet (the friend chose the plan before clicking
+ * the link, then chose it again and was shown "recorded"), capture it now
+ * with the same rules as a new selection. An attribution it already has is
+ * never replaced.
+ */
+async function captureReusedPlanReferral(
+  tx: Prisma.TransactionClient,
+  existingCheckout: Awaited<ReturnType<typeof existingPlanCheckout>>,
+  input: {
+    referralClickId: string | null;
+    buyer: { userId: string; vendorId: string };
+    capturedAt: Date;
+  },
+) {
+  if (existingCheckout?.outcome !== "reuse" || !existingCheckout.subscription) return null;
+  const subscriptionId = existingCheckout.subscription.id;
+  const existing = await tx.platformReferralAttribution.findUnique({
+    where: { subscriptionId },
+    select: { id: true },
+  });
+  if (existing) return null;
+  return capturePaidPlanReferral(tx, { ...input, subscriptionId, requiresPayment: true });
 }
 
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
@@ -367,6 +408,11 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
 
         if (requiresPayment) {
           const existing = await existingPlanCheckout(tx, { plan, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
+          await captureReusedPlanReferral(tx, existing, {
+            referralClickId,
+            buyer: { userId: finance.user.id, vendorId: vendor.id },
+            capturedAt: selectedAt,
+          });
           if (existing) return existing;
         }
 

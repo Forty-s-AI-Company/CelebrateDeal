@@ -137,6 +137,10 @@
     "20261219100000_platform_referral_self_serve_code": {
       "verdict": "compatible",
       "reason": "Adds nullable PlatformReferralCode.selfServeOwnerUserId with a CHECK (NULL or equal to ownerUserId) and a unique index on it. Older code never reads or writes the column; its inserts leave it NULL, which passes the CHECK and never collides in the index. Rollback side effect: /referrals is gone and plan selection stops refusing self-referrals until newer code is redeployed; self-serve codes keep working as ordinary referral links."
+    },
+    "20261220100000_platform_referral_renewal_commission": {
+      "verdict": "compatible",
+      "reason": "kind defaults to first_payment; a BEFORE INSERT trigger fills serviceMonthKey/paidAmountCents for older inserts. New indexes, CHECKs and the Invoice (vendorId, id) key only refuse rows older code does not write, provided no vendor that already has a commission keeps an attribution on an unpaid subscription (pre-apply SQL in PRISMA_INVARIANTS.md). Rollback side effect: no renewals; a renewal's partial refund is reversed against the monthly fee (capped at the balance)."
     }
   }
 }

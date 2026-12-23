@@ -3,7 +3,7 @@ import Link from "next/link";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { getDb } from "@/lib/db";
-import { formatCurrency, formatDateTime } from "@/lib/format";
+import { formatCurrency, formatDate } from "@/lib/format";
 import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 
@@ -71,7 +71,7 @@ export default async function BillingInvoicesPage() {
                   <th className="px-5 py-3">聯盟管理</th>
                   <th className="px-5 py-3">總額</th>
                   <th className="px-5 py-3">狀態</th>
-                  <th className="px-5 py-3">到期</th>
+                  <th className="px-5 py-3">繳費期限</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -89,7 +89,7 @@ export default async function BillingInvoicesPage() {
                     <td className="px-5 py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td>
                     <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(invoice.totalCents)}</td>
                     <td className="px-5 py-4"><Badge tone={invoiceStatusTone(invoice.status)}>{invoiceStatusLabel(invoice.status)}</Badge></td>
-                    <td className="px-5 py-4 text-slate-500">{invoice.dueAt ? formatDateTime(invoice.dueAt) : "未設定"}</td>
+                    <td className="px-5 py-4 text-slate-500">{invoice.dueAt ? formatDate(invoice.dueAt) : "未設定"}</td>
                   </tr>
                 ))}
               </tbody>

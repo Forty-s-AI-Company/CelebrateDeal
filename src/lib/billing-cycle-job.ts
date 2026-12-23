@@ -1,4 +1,4 @@
-import { invoiceDueAt, monthRange } from "@/lib/billing";
+import { invoiceIssueAt, monthRange } from "@/lib/billing";
 import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
 import { getDb } from "@/lib/db";
 
@@ -24,18 +24,45 @@ function monthKeyForPreviousMonth(now: Date) {
 }
 
 /**
- * Generate due monthly invoices and mark issued invoices overdue.
+ * Internal options for in-process callers. The HTTP route never passes any,
+ * so the scheduled run is always platform-wide.
+ */
+export type BillingCycleJobOptions = {
+  /**
+   * Restrict the run (issuing and the overdue sweep) to these vendors. Only
+   * for code and tests in this repository, so a database test touches its own
+   * fixtures and nothing another test left behind. Never fed from a request.
+   */
+  vendorIds?: readonly string[];
+};
+
+/**
+ * Issue last month's invoices once each vendor's issue day has arrived, then
+ * mark issued invoices whose payment deadline (`dueAt`) has passed as overdue.
+ * Every invoice gets at least INVOICE_PAYMENT_TERM_DAYS from the day it is
+ * first created (see invoicePaymentDeadline), so an invoice this run creates
+ * is never marked overdue by the same run, even when it is issued late.
+ *
+ * The scheduled run is platform-wide: the route passes no options, so it
+ * takes no caller-supplied vendor or invoice id. The overdue update only ever
+ * moves `issued` to `overdue`; paid, refunded and void invoices are never
+ * touched.
  *
  * The job intentionally stops at invoice generation. It does not charge a
  * stored payment method, because the provider-neutral application contract
  * does not yet prove a PayUni recurring-charge request in sandbox.
  */
-export async function runBillingCycleJob(now = new Date()): Promise<BillingCycleJobResult> {
+export async function runBillingCycleJob(
+  now = new Date(),
+  options: BillingCycleJobOptions = {},
+): Promise<BillingCycleJobResult> {
   const db = getDb();
   const monthKey = monthKeyForPreviousMonth(now);
   const { start, end } = monthRange(monthKey);
+  const vendorScope = options.vendorIds ? { vendorId: { in: [...options.vendorIds] } } : {};
   const subscriptions = await db.vendorSubscription.findMany({
     where: {
+      ...vendorScope,
       status: "active",
       startedAt: { lt: end },
       OR: [{ endedAt: null }, { endedAt: { gte: start } }],
@@ -66,13 +93,13 @@ export async function runBillingCycleJob(now = new Date()): Promise<BillingCycle
     if (seenVendorIds.has(subscription.vendorId)) continue;
     seenVendorIds.add(subscription.vendorId);
 
-    if (invoiceDueAt(monthKey, subscription.billingCycleDay) > now) {
+    if (invoiceIssueAt(monthKey, subscription.billingCycleDay) > now) {
       result.skippedNotDue += 1;
       continue;
     }
 
     try {
-      await generateSettlementForVendor(subscription.vendorId, monthKey);
+      await generateSettlementForVendor(subscription.vendorId, monthKey, { now });
       result.processed += 1;
     } catch (error) {
       if (error instanceof BillingCycleError) {
@@ -90,7 +117,7 @@ export async function runBillingCycleJob(now = new Date()): Promise<BillingCycle
   }
 
   const overdue = await db.invoice.updateMany({
-    where: { status: "issued", dueAt: { lt: now } },
+    where: { ...vendorScope, status: "issued", dueAt: { lt: now } },
     data: { status: "overdue" },
   });
   result.overdueMarked = overdue.count;

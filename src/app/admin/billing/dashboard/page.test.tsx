@@ -60,7 +60,7 @@ beforeEach(() => {
 
 describe("/admin/billing/dashboard route", () => {
   it("renders finance summaries, refund controls, commission controls, webhooks and audits", async () => {
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
     expect(html).toContain("財務總覽");
@@ -102,12 +102,44 @@ describe("/admin/billing/dashboard route", () => {
     mocks.count.mockReset().mockResolvedValue(0);
     mocks.queryRaw.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain("財務總覽");
     expect(html).toContain("本月 MRR");
     expect(html).not.toContain("billing-refund-");
     expect(html).not.toContain("Retry");
+  });
+
+  // A17 MINOR-1: every ?error= code the dashboard's own actions return with.
+  it.each([
+    ["commission", "billing-dashboard-error-commission", "這筆聯盟佣金已作廢或找不到"],
+    ["conflict", "billing-dashboard-error-conflict", "同時有其他出款或退款正在處理這筆聯盟佣金"],
+    ["dispute_open", "billing-dashboard-error-dispute-open", "這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理。"],
+    ["webhook", "billing-dashboard-error-webhook", "找不到這筆系統通知事件"],
+    ["max_retries", "billing-dashboard-error-max-retries", "這筆系統通知已達重試上限"],
+  ])("shows the fixed message for ?error=%s", async (code, testId, message) => {
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({ error: code }) }));
+
+    expect(html).toContain(`data-testid="${testId}"`);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(message);
+    expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it.each([
+    ["no error", {}],
+    ["an unknown code", { error: "<script>alert(1)</script>" }],
+    ["an inherited object key", { error: "constructor" }],
+    ["a repeated parameter", { error: ["conflict", "commission"] }],
+    ["a refund code owned by RefundResultNotice", { error: "refund_in_progress" }],
+  ])("shows no dashboard error for %s and never echoes the parameter", async (_label, params) => {
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve(params) }));
+
+    expect(html).not.toContain("billing-dashboard-error-");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).not.toContain("&lt;script&gt;");
+    expect(html).not.toContain("refund_in_progress");
+    expect(html).toContain("財務總覽");
   });
 
   it("routes an ambiguous PayUni refund to reconciliation and hides refund controls for terminal states", async () => {
@@ -123,7 +155,7 @@ describe("/admin/billing/dashboard route", () => {
     mocks.count.mockReset().mockResolvedValue(0);
     mocks.queryRaw.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain('data-testid="billing-refund-reconciliation-transaction-pending"');
     expect(html).toContain('href="/admin/billing/refund-reconciliation/transaction-pending"');

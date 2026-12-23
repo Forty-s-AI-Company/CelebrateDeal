@@ -23,6 +23,7 @@ import {
 } from "@/lib/payuni-refund-eligibility";
 import { recordPayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
 import type { PayUniRefundValidationReason } from "@/lib/payuni-refund-outcome";
+import { isTransientTransactionConflict } from "@/lib/serializable-retry";
 
 export type PayUniRefundExecutionInput = {
   db: PrismaClient;
@@ -62,12 +63,19 @@ class PayUniRefundEventAlreadyBookedError extends Error {
 }
 
 function isDatabaseTransactionConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error
-    && (error.code === "P2025" || error.code === "P2034");
+  return isRetryableTransactionConflict(error)
+    || (typeof error === "object" && error !== null && "code" in error && error.code === "P2025");
 }
 
-function isSerializationConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "P2034";
+/**
+ * A17 MINOR-3: a Serializable abort (P2034) or, when Prisma surfaces it
+ * without the P2034 mapping, a raw serialization failure (40001) or deadlock
+ * (40P01). Only whole database transactions are retried with this; none of
+ * them contains the PayUni call, and an aborted attempt committed nothing.
+ */
+function isRetryableTransactionConflict(error: unknown) {
+  return (typeof error === "object" && error !== null && "code" in error && error.code === "P2034")
+    || isTransientTransactionConflict(error);
 }
 
 type PayUniRefundReservation = { transaction: PaymentTransaction; refundId: string };
@@ -110,7 +118,7 @@ async function reservePayUniRefund(
       if (error instanceof PayUniRefundIneligibleError) {
         return { disposition: "validation_failed", reason: error.reason };
       }
-      if (isSerializationConflict(error) && attempt < MAX_RESERVATION_ATTEMPTS) continue;
+      if (isRetryableTransactionConflict(error) && attempt < MAX_RESERVATION_ATTEMPTS) continue;
       if (isDatabaseTransactionConflict(error)) {
         return { disposition: "validation_failed", reason: "transaction_conflict" };
       }
@@ -294,7 +302,15 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
           };
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
       } catch (error) {
-        if (isSerializationConflict(error) && attempt < MAX_COMPLETION_ATTEMPTS) continue;
+        // The completion transaction is safe to re-run as a whole: PayUni was
+        // already called once above and is not called again here; the
+        // reservation update is conditional on status pending + its request
+        // identity, and every ledger entry has a deduplication key, so a
+        // rolled-back attempt leaves nothing to double. A deadlock (40P01)
+        // is now possible against the platform commission void, which writes
+        // the affiliate payout before the commission (refund accounting writes
+        // the commission first).
+        if (isRetryableTransactionConflict(error) && attempt < MAX_COMPLETION_ATTEMPTS) continue;
         throw error;
       }
     }

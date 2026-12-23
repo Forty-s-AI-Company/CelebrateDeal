@@ -42,7 +42,7 @@ vi.mock("@/lib/payment-webhooks", () => ({
 }));
 
 import { InventoryUnavailableError } from "@/lib/inventory-reservations";
-import { processDueWebhookRetries, recoverStaleWebhookRetryClaim, retryWebhookEvent } from "@/lib/webhook-retry";
+import { processDueWebhookRetries, recoverStaleWebhookRetryClaim, reportInventoryHoldBacklogAlert, retryWebhookEvent } from "@/lib/webhook-retry";
 
 const now = new Date("2025-01-01T00:00:00.000Z");
 
@@ -309,7 +309,11 @@ describe("webhook retry worker", () => {
     });
   });
 
-  it("sends an error-level alert with only the event id and order number when a retry hits sold-out inventory (B03-07)", async () => {
+  // Guard only: since A7 (#767) the paid path no longer throws
+  // InventoryUnavailableError (a sold-out late payment is booked and opens a
+  // refund work item instead), so this branch is unreachable today. The test is
+  // kept so the alert stays correct if a future path throws it again.
+  it("sends an error-level alert with only the event id and order number when a retry hits sold-out inventory (B03-07; guard, unreachable since #767)", async () => {
     const storedEvent = event({
       retryCount: 0,
       payload: { normalized: { provider: "demo", eventId: "event-reference-1", orderNumber: "CD-ORDER-1001", buyerEmail: "buyer@example.test" } },
@@ -363,5 +367,32 @@ describe("webhook retry worker", () => {
 
     await expect(retryWebhookEvent(storedEvent.id)).resolves.toMatchObject({ status: "exhausted" });
     expect(dependencies.captureMessage.mock.calls[0]?.[1]).toMatchObject({ extra: { orderNumber: "unavailable" } });
+  });
+});
+
+describe("reportInventoryHoldBacklogAlert (A17 review MINOR-2)", () => {
+  it("sends one error-level alert in the webhook-retry-requires-attention family with counts only", () => {
+    dependencies.captureMessage.mockClear();
+    reportInventoryHoldBacklogAlert({ examined: 130, released: 30, held: 40, heldForPaidWebhook: 60, deferred: 0 });
+
+    expect(dependencies.captureMessage).toHaveBeenCalledOnce();
+    expect(dependencies.captureMessage).toHaveBeenCalledWith("webhook_retry_requires_attention", {
+      level: "error",
+      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog"],
+      tags: { source: "webhook_retry", reason: "inventory_hold_backlog" },
+      extra: { examined: 130, released: 30, held: 40, heldForPaidWebhook: 60, deferred: 0 },
+    });
+  });
+
+  it("drops anything that is not a count and never throws when monitoring fails", () => {
+    dependencies.captureMessage.mockClear();
+    reportInventoryHoldBacklogAlert({ examined: -1, released: 1.5, held: Number.NaN, heldForPaidWebhook: "buyer@example.test" as unknown as number, deferred: 2 });
+    expect(dependencies.captureMessage.mock.calls[0]?.[1]).toMatchObject({
+      extra: { examined: 0, released: 0, held: 0, heldForPaidWebhook: 0, deferred: 2 },
+    });
+    expect(JSON.stringify(dependencies.captureMessage.mock.calls[0])).not.toContain("buyer@example.test");
+
+    dependencies.captureMessage.mockImplementationOnce(() => { throw new Error("sentry down"); });
+    expect(() => reportInventoryHoldBacklogAlert({ examined: 100, released: 0, held: 100, heldForPaidWebhook: 0, deferred: 0 })).not.toThrow();
   });
 });
