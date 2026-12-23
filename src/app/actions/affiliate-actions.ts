@@ -1,15 +1,17 @@
 "use server";
 
-import { Prisma } from "@prisma/client";
+import { Prisma, type AffiliateCommission } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireVendorManager } from "@/lib/auth";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
-import { appendCommissionLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
+import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
+import { isAffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { isTransientTransactionConflict } from "@/lib/serializable-retry";
 
 function text(formData: FormData, key: string, fallback = "") {
   const value = formData.get(key);
@@ -21,7 +23,8 @@ function optionalText(formData: FormData, key: string) {
   return value.length > 0 ? value : null;
 }
 
-class PayoutBatchClaimConflict extends Error {}
+class CommissionVoidConflict extends Error {}
+class CommissionDisputeOpen extends Error {}
 
 export async function upsertAffiliateAction(formData: FormData) {
   await assertServerActionSecurity(formData);
@@ -62,32 +65,75 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
   }
 
   if (commission.status !== "paid") assertAffiliateCommissionTransition(commission.status, "void");
-  const updated = await getDb().$transaction(async (tx) => {
-    const balance = await commissionLedgerBalance(tx, commission.vendorId, commission.id);
-    if (balance > 0) {
-      await appendCommissionLedgerEntry(tx, {
-        vendorId: commission.vendorId,
-        affiliateCommissionId: commission.id,
-        entryType: "reversal",
-        providerName: "admin",
-        // Reason is intentionally excluded from identity: repeating a request
-        // must return the original immutable reversal rather than double it.
-        eventIdentity: `admin:void:${commission.id}`,
-        amountCents: -balance,
-        occurredAt: new Date(),
+  let updated: AffiliateCommission;
+  try {
+    updated = await getDb().$transaction(async (tx) => {
+      // MINOR-2 (owner decision (a)): a commission with an unresolved
+      // chargeback dispute is not voided. Same ledger rule the merchant payout
+      // outcome uses (payoutCommissionAmount: hasOpenDispute), read inside this
+      // Serializable transaction so a concurrent dispute_opened webhook (also
+      // Serializable) cannot slip past it: one of the two is aborted.
+      const payable = await commissionLedgerPayableState(tx, commission.vendorId, commission.id);
+      if (payable.hasOpenDispute) throw new CommissionDisputeOpen();
+      const balance = payable.balanceCents;
+      if (balance > 0) {
+        await appendCommissionLedgerEntry(tx, {
+          vendorId: commission.vendorId,
+          affiliateCommissionId: commission.id,
+          entryType: "reversal",
+          providerName: "admin",
+          // Reason is intentionally excluded from identity: repeating a request
+          // must return the original immutable reversal rather than double it.
+          eventIdentity: `admin:void:${commission.id}`,
+          amountCents: -balance,
+          occurredAt: new Date(),
+        });
+      }
+      if (commission.status === "paid") {
+        // A commission only becomes paid together with its merchant payout
+        // (recordAffiliatePayoutOutcomeAction). That payout is history and is
+        // never rewritten; the reversal entry above is the correction record.
+        return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
+      }
+      // Settlement lock derives the month's merchant payout from locked rows,
+      // so only a locked commission can be inside a pending payout. Recompute
+      // it from the ledger (same as refund/dispute) so marking it paid or void
+      // does not conflict on a stale total; paid/exported payouts are skipped.
+      // This runs before the status write on purpose: the reversal above has
+      // already brought this commission's balance to 0, so the total is the
+      // same, and writing the payout row before the commission row matches
+      // recordAffiliatePayoutOutcomeAction's lock order (no deadlock between
+      // the two; one side gets a serialization conflict instead). If the status
+      // claim below fails, the whole transaction, this recompute included,
+      // rolls back.
+      if (commission.status === "locked" && commission.affiliateId) {
+        await reconcileAffiliatePendingPayout(tx, {
+          vendorId: commission.vendorId,
+          affiliateId: commission.affiliateId,
+          monthKey: commission.monthKey,
+        });
+      }
+      const transition = await tx.affiliateCommission.updateMany({
+        where: { id, vendorId: commission.vendorId, status: commission.status },
+        // Never rewrite the original amount after it has entered accounting.
+        data: { status: "void", settledAt: new Date() },
       });
-    }
-    if (commission.status === "paid") {
+      if (transition.count !== 1) throw new CommissionVoidConflict();
       return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof CommissionDisputeOpen) {
+      redirect("/admin/billing/dashboard?error=dispute_open");
     }
-    const transition = await tx.affiliateCommission.updateMany({
-      where: { id, vendorId: commission.vendorId, status: commission.status },
-      // Never rewrite the original amount after it has entered accounting.
-      data: { status: "void", settledAt: new Date() },
-    });
-    if (transition.count !== 1) throw new PayoutBatchClaimConflict();
-    return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    if (
+      error instanceof CommissionVoidConflict
+      || isAffiliatePayoutMutationConflict(error)
+      || isTransientTransactionConflict(error)
+    ) {
+      redirect("/admin/billing/dashboard?error=conflict");
+    }
+    throw error;
+  }
 
   await writeAuditLog({
     vendorId: commission.vendorId,
