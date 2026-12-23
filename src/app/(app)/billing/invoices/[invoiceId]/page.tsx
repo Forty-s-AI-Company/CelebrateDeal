@@ -8,7 +8,7 @@ import { payInvoiceAction } from "@/app/actions/invoice-actions";
 import { requireVendorFinance } from "@/lib/auth";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
-import { formatCurrency, formatDateTime } from "@/lib/format";
+import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
 import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
@@ -150,7 +150,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
           <Detail label="帳單對象" value={vendor.name} />
           <Detail label="計費月份" value={invoice.monthKey} mono />
           <Detail label="建立時間" value={formatDateTime(invoice.createdAt)} />
-          <Detail label="到期時間" value={invoice.dueAt ? formatDateTime(invoice.dueAt) : "未設定"} />
+          <Detail label="繳費期限" value={invoice.dueAt ? formatDate(invoice.dueAt) : "未設定"} />
           <Detail label="付款時間" value={invoice.paidAt ? formatDateTime(invoice.paidAt) : "尚未付款"} />
           <Detail label="文件類型" value={isReceipt ? "付款收據" : "帳單明細"} />
         </section>
