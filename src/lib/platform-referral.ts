@@ -197,6 +197,30 @@ export async function evaluatePlatformReferralClick(
 }
 
 /**
+ * Review R-1 (a): the click of the vendor's newest referral that is still
+ * waiting on an unpaid plan selection (pending, superseded by a later
+ * selection, or failed), other than `excludeSubscriptionId`. A plan chosen
+ * again on a device without the referral cookie carries this click over, so
+ * the referral is not lost. The caller still runs the click through
+ * evaluatePlatformReferralClick (30 days, active code and owner, self
+ * referral, first purchase only) before anything is stored.
+ */
+export async function unpaidPlatformReferralClickId(
+  db: Pick<PlatformReferralDb, "platformReferralAttribution">,
+  input: { vendorId: string; excludeSubscriptionId: string },
+) {
+  const attribution = await db.platformReferralAttribution.findFirst({
+    where: {
+      subscriptionId: { not: input.excludeSubscriptionId },
+      subscription: { vendorId: input.vendorId, status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } },
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { clickId: true },
+  });
+  return attribution?.clickId ?? null;
+}
+
+/**
  * Captures only server-validated referral facts. This is attribution evidence,
  * not a commission accrual: a plan selection has no payment proof yet.
  * Nothing is captured unless evaluatePlatformReferralClick says "recorded";

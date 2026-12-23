@@ -90,6 +90,9 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
     "ConsultationBooking_active_slot_key",
     "LiveQuestion_one_spotlight_per_live_key",
     "PayoutItem_vendorId_settlementId_key",
+    // Platform referral renewals: one first-payment commission per subscription and per vendor.
+    "PlatformReferralCommission_first_payment_subscription_key",
+    "PlatformReferralCommission_first_payment_vendor_key",
     "PostPurchaseCredit_vendorId_sourceOrderId_active_key",
     "RefundRecord_paymentTransactionId_providerEventId_key",
     "SettlementAdjustmentRequest_one_pending_per_settlement",

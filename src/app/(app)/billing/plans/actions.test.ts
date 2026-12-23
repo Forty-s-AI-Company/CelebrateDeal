@@ -19,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   auditLogCreate: vi.fn(),
   cookies: vi.fn(),
   capturePlatformReferralAttribution: vi.fn(),
+  unpaidPlatformReferralClickId: vi.fn(),
+  platformReferralAttributionFindUnique: vi.fn(),
   getPaymentProvider: vi.fn(),
   paymentTransactionCreate: vi.fn(),
   paymentTransactionFindUnique: vi.fn(),
@@ -43,6 +45,7 @@ vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
 vi.mock("@/lib/platform-referral", () => ({
   PLATFORM_REFERRAL_COOKIE: "celebratedeal_platform_referral",
   capturePlatformReferralAttribution: mocks.capturePlatformReferralAttribution,
+  unpaidPlatformReferralClickId: mocks.unpaidPlatformReferralClickId,
 }));
 vi.mock("@/lib/payment-providers", () => ({ getPaymentProvider: mocks.getPaymentProvider }));
 vi.mock("@/lib/db", () => ({
@@ -125,6 +128,8 @@ beforeEach(() => {
   mocks.subscriptionFindMany.mockResolvedValue([previousSubscription]);
   mocks.subscriptionFindUnique.mockResolvedValue(null);
   mocks.subscriptionFindFirst.mockResolvedValue(null);
+  mocks.unpaidPlatformReferralClickId.mockResolvedValue(null);
+  mocks.platformReferralAttributionFindUnique.mockResolvedValue(null);
   mocks.subscriptionUpdateMany.mockResolvedValue({ count: 1 });
   mocks.subscriptionCreate.mockResolvedValue(createdSubscription);
   mocks.paymentTransactionCreate.mockResolvedValue(createdTransaction);
@@ -166,7 +171,7 @@ beforeEach(() => {
       updateMany: mocks.paymentTransactionUpdateMany,
       update: mocks.paymentTransactionUpdate,
     },
-    platformReferralAttribution: { deleteMany: mocks.platformReferralAttributionDeleteMany },
+    platformReferralAttribution: { deleteMany: mocks.platformReferralAttributionDeleteMany, findUnique: mocks.platformReferralAttributionFindUnique },
     webhookEvent: { count: mocks.webhookEventCount },
     vendorUsageLimit: { upsert: mocks.usageLimitUpsert },
     auditLog: { create: mocks.auditLogCreate },
@@ -489,6 +494,54 @@ describe("selectBillingPlanAction", () => {
     expect(mocks.subscriptionUpdateMany).not.toHaveBeenCalled();
     expect(mocks.paymentTransactionCreate).not.toHaveBeenCalled();
     expect(mocks.createCheckoutSession).not.toHaveBeenCalled();
+    // No cookie and no earlier unpaid referral: nothing to capture.
+    expect(mocks.capturePlatformReferralAttribution).not.toHaveBeenCalled();
+  });
+
+  it("captures the cookie's referral on a reused checkout that has none yet (review R-1 b)", async () => {
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-1" }) });
+    mocks.paymentTransactionFindUnique.mockResolvedValue({
+      ...createdTransaction,
+      checkoutIdempotencyKey: "platform-plan:v1:vendor-current:plan-pro",
+      metadata: {
+        billingPurpose: "platform_subscription_checkout",
+        platformSubscriptionId: createdSubscription.id,
+        billingPlanId: plan.id,
+        checkoutSession: { provider: "demo", mode: "manual", nextAction: "existing_checkout" },
+      },
+    });
+    mocks.subscriptionFindUnique.mockResolvedValue({ ...createdSubscription, plan });
+
+    await expect(selectBillingPlanAction(formData("click-1"))).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
+
+    expect(mocks.platformReferralAttributionFindUnique).toHaveBeenCalledWith({ where: { subscriptionId: createdSubscription.id }, select: { id: true } });
+    expect(mocks.capturePlatformReferralAttribution).toHaveBeenCalledWith(expect.anything(), {
+      clickId: "click-1",
+      subscriptionId: createdSubscription.id,
+      buyer: { userId: "user-owner", vendorId: "vendor-current" },
+      capturedAt: expect.any(Date),
+    });
+    expect(mocks.subscriptionCreate).not.toHaveBeenCalled();
+
+    // A reused checkout that already has an attribution keeps it.
+    mocks.capturePlatformReferralAttribution.mockClear();
+    mocks.platformReferralAttributionFindUnique.mockResolvedValue({ id: "attribution-existing" });
+    await expect(selectBillingPlanAction(formData("click-1"))).rejects.toThrow("redirect:/billing/plans?status=checkout");
+    expect(mocks.capturePlatformReferralAttribution).not.toHaveBeenCalled();
+  });
+
+  it("carries the vendor's unpaid referral to a new selection made without the cookie (review R-1 a)", async () => {
+    mocks.unpaidPlatformReferralClickId.mockResolvedValue("click-earlier");
+
+    await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
+
+    expect(mocks.unpaidPlatformReferralClickId).toHaveBeenCalledWith(expect.anything(), { vendorId: "vendor-current", excludeSubscriptionId: "subscription-new" });
+    expect(mocks.capturePlatformReferralAttribution).toHaveBeenCalledWith(expect.anything(), {
+      clickId: "click-earlier",
+      subscriptionId: "subscription-new",
+      buyer: { userId: "user-owner", vendorId: "vendor-current" },
+      capturedAt: expect.any(Date),
+    });
   });
 
   it("keeps repeated submissions idempotent when the selected plan is already current", async () => {

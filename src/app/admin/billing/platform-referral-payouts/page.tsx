@@ -34,7 +34,7 @@ function SelfServeReferralCodes({ codes }: { codes: SelfServeReferralCodeRow[] }
       <div className="px-5 pt-5">
         <h2 className="font-semibold text-slate-950">自助推薦碼</h2>
         <p className="mt-1 text-sm text-slate-500">
-          使用者自己在「推薦朋友」頁取得的推薦碼（最新 {SELF_SERVE_CODE_LIST_LIMIT} 組）。停用後不再記錄新點擊與新歸因；擁有者帳號停用時也一樣，且不再產生新佣金。已記帳的佣金不會變動，撥款前仍要人工核對。
+          使用者自己在「推薦朋友」頁取得的推薦碼（最新 {SELF_SERVE_CODE_LIST_LIMIT} 組）。停用後不再記錄新點擊與新歸因，被推薦商家之後付的月費也不再產生佣金；擁有者帳號停用時也一樣，且不再產生任何新佣金。已記帳的佣金不會變動，撥款前仍要人工核對。
         </p>
       </div>
       {codes.length === 0 ? (
@@ -61,7 +61,7 @@ function SelfServeReferralCodes({ codes }: { codes: SelfServeReferralCodeRow[] }
                     <input type="hidden" name="id" value={code.id} />
                     <input type="hidden" name="active" value={code.isActive ? "false" : "true"} />
                     {code.isActive ? (
-                      <FormSubmitButton pendingChildren="停用中…" pendingMessage="正在停用這組自助推薦碼，請勿重複送出。" confirmDestructive confirmMessage={`確認停用推薦碼 ${code.code}？停用後朋友點連結不會再記錄推薦，已記帳的佣金不受影響。`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">停用</FormSubmitButton>
+                      <FormSubmitButton pendingChildren="停用中…" pendingMessage="正在停用這組自助推薦碼，請勿重複送出。" confirmDestructive confirmMessage={`確認停用推薦碼 ${code.code}？停用後朋友點連結不會再記錄推薦，被推薦商家之後的月費也不再產生佣金；已記帳的佣金不受影響。`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">停用</FormSubmitButton>
                     ) : (
                       <FormSubmitButton pendingChildren="啟用中…" pendingMessage="正在重新啟用這組自助推薦碼，請勿重複送出。" confirmMessage={`確認重新啟用推薦碼 ${code.code}？`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">重新啟用</FormSubmitButton>
                     )}

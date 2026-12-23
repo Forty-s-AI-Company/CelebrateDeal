@@ -26,6 +26,7 @@ import {
 } from "@/lib/payment-refund-accounting";
 import {
   accruePlatformReferralCommission,
+  accruePlatformReferralRenewalCommission,
   applyPlatformReferralDispute,
   applyPlatformReferralRefund,
 } from "@/lib/platform-referral-commission";
@@ -719,6 +720,43 @@ async function accruePlatformReferralFromTrustedTransaction(
     eventIdentity: input.eventIdentity,
     grossAmountCents: input.grossAmountCents,
     currency: input.currency,
+    occurredAt: input.occurredAt,
+    hasRefundedOrder: input.hasRefundedOrder,
+  });
+}
+
+/**
+ * Renewal commission for a paid monthly invoice of a referred vendor. Only a
+ * server-created `invoice_payment` transaction whose invoice the INVOICE stage
+ * just reconciled for this vendor qualifies; the invoice id comes from the
+ * stored checkout metadata, never from the provider payload.
+ */
+async function accruePlatformReferralRenewalFromTrustedTransaction(
+  db: Parameters<typeof accruePlatformReferralRenewalCommission>[0],
+  input: {
+    vendorId: string;
+    transaction: PaymentTransaction;
+    trustedMetadata: unknown;
+    reconciledInvoice: { id: string; vendorId: string } | null;
+    providerName: string;
+    eventIdentity: string;
+    occurredAt: Date;
+    hasRefundedOrder: boolean;
+    currentTransactionExists: boolean;
+  },
+) {
+  if (!input.currentTransactionExists || input.transaction.paymentMode !== "platform") return null;
+  if (billingPurposeFromMetadata(input.trustedMetadata) !== "invoice_payment") return null;
+  const invoiceId = invoiceIdFromMetadata(input.trustedMetadata);
+  if (!invoiceId || input.reconciledInvoice?.id !== invoiceId || input.reconciledInvoice.vendorId !== input.vendorId) return null;
+  return accruePlatformReferralRenewalCommission(db, {
+    vendorId: input.vendorId,
+    invoiceId,
+    paymentTransactionId: input.transaction.id,
+    providerName: input.providerName,
+    eventIdentity: input.eventIdentity,
+    paidAmountCents: input.transaction.grossAmountCents,
+    currency: input.transaction.currency,
     occurredAt: input.occurredAt,
     hasRefundedOrder: input.hasRefundedOrder,
   });
@@ -1621,19 +1659,18 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       checkoutReferralCode, // trusted only from the server-created checkout (F-048)
     ));
 
+    // Plan checkout → first-payment commission; paid monthly invoice → renewal (one billing purpose each).
+    const referralEvent = { vendorId: vendor.id, providerName: payload.provider, eventIdentity: payload.eventId, occurredAt, hasRefundedOrder, currentTransactionExists: Boolean(currentTransaction) };
     const platformReferralCommission = fulfilsPaidOrder
-      ? await withPaymentWebhookStage("PLATFORM_REFERRAL", () => accruePlatformReferralFromTrustedTransaction(tx, {
-          vendorId: vendor.id,
+      ? await withPaymentWebhookStage("PLATFORM_REFERRAL", async () => (await accruePlatformReferralFromTrustedTransaction(tx, {
+          ...referralEvent,
           subscriptionId: platformSubscriptionId,
           paymentTransactionId: savedTransaction.id,
-          providerName: payload.provider,
-          eventIdentity: payload.eventId,
           grossAmountCents: savedTransaction.grossAmountCents,
           currency: savedTransaction.currency,
-          occurredAt,
-          hasRefundedOrder,
-          currentTransactionExists: Boolean(currentTransaction),
           subscriptionStatus: platformSubscription?.status ?? null,
+        })) ?? accruePlatformReferralRenewalFromTrustedTransaction(tx, {
+          ...referralEvent, transaction: savedTransaction, trustedMetadata: existingMetadata, reconciledInvoice: invoicePayment,
         }))
       : null;
 

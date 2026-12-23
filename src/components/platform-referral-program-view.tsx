@@ -87,7 +87,7 @@ function ReferralLinkSection({ dashboard, appUrl }: { dashboard: PlatformReferra
           </div>
         </dl>
         <p className="text-sm leading-6 text-slate-600">
-          朋友第一次成功付款時，佣金＝方案費用 × {rate}。目前只有朋友第一次付款會計算佣金，續費佣金之後開放；已經付費過的商家、之後換方案也不會再計算。朋友退款或信用卡拒付時，佣金會跟著扣回。你自己，或你在對方商家擔任擁有者、管理員、會計時購買，都不算推薦。
+          朋友第一次成功付款時，佣金＝方案費用 × {rate}。之後朋友每個月付月費，你每個月都會再拿到一筆佣金（月費 × {rate}），只要朋友持續付月費就持續計算；超量使用費、服務費與稅金不計入。已經付費過的商家、之後換方案不算新的推薦。朋友退款或信用卡拒付時，那一筆佣金會跟著扣回。你自己，或你在對方商家擔任擁有者、管理員、會計時購買，都不算推薦。
         </p>
       </div>
     </SectionCard>
@@ -121,7 +121,11 @@ function CommissionDetails({ dashboard }: { dashboard: PlatformReferralDashboard
         <tbody className="divide-y divide-border">
           {dashboard.rows.map((row) => (
             <tr key={row.id}>
-              <td className="px-5 py-3 text-slate-900">{monthLabel(row.monthKey)}</td>
+              <td className="px-5 py-3 text-slate-900">
+                {/* The month whose fee earned it: January's fee is paid in February (review NIT-1). */}
+                {monthLabel(row.serviceMonthKey)}
+                <span className="block text-xs text-slate-600">{row.kind === "renewal" ? "這個月的月費" : "第一次付款"}</span>
+              </td>
               <td className="px-5 py-3 text-right tabular-nums">
                 <span className="font-semibold text-slate-950">{formatCurrency(row.status === "reversed" ? row.originalCents : row.netCents, row.currency)}</span>
                 {row.currency !== PLATFORM_REFERRAL_TOTALS_CURRENCY ? <span className="block text-xs text-slate-600">非台幣，未計入上方累計</span> : null}
@@ -157,7 +161,7 @@ export function PlatformReferralProgramView({
     <div className="mx-auto grid max-w-5xl gap-5">
       <PageHeader
         title="推薦朋友"
-        description="把 CelebrateDeal 推薦給需要直播或網路研討會銷售的朋友。朋友透過你的連結第一次購買付費方案並完成付款，系統會記下你的推薦佣金。"
+        description="把 CelebrateDeal 推薦給需要直播或網路研討會銷售的朋友。朋友透過你的連結第一次購買付費方案並完成付款，系統會記下你的推薦佣金；之後朋友每月付月費，你也都有佣金。"
       />
       {status === "code_ready" && dashboard.code?.isActive ? (
         <p role="status" className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
@@ -168,7 +172,7 @@ export function PlatformReferralProgramView({
         <Gift className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
         <span>
           目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。
-          目前只有朋友第一次付款會計算佣金，續費佣金之後開放。
+          朋友每個月付月費，你每個月都會拿到一筆佣金。
         </span>
       </p>
       <ReferralLinkSection dashboard={dashboard} appUrl={appUrl} />
