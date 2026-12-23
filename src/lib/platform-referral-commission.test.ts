@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   ledgerFindMany: vi.fn(),
   ledgerAggregate: vi.fn(),
   ledgerCreate: vi.fn(),
+  stopFindUnique: vi.fn(),
+  paymentFindFirst: vi.fn(),
 }));
 
 const db = {
@@ -26,6 +28,8 @@ const db = {
     aggregate: mocks.ledgerAggregate,
     create: mocks.ledgerCreate,
   },
+  platformReferralVendorStop: { findUnique: mocks.stopFindUnique },
+  paymentTransaction: { findFirst: mocks.paymentFindFirst },
 };
 
 import {
@@ -34,7 +38,7 @@ import {
   appendPlatformReferralDisputeLedgerEntry,
   applyPlatformReferralDispute,
   applyPlatformReferralRefund,
-  type PlatformReferralCommissionDb,
+  type PlatformReferralAccrualDb,
 } from "@/lib/platform-referral-commission";
 
 const occurredAt = new Date("2026-07-15T12:00:00.000Z");
@@ -56,7 +60,7 @@ const commission = {
   serviceMonthKey: "2026-07",
   status: "pending",
 };
-const typedDb = db as unknown as PlatformReferralCommissionDb;
+const typedDb = db as unknown as PlatformReferralAccrualDb;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -75,6 +79,8 @@ beforeEach(() => {
   mocks.ledgerFindMany.mockResolvedValue([]);
   mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 1000 } });
   mocks.ledgerCreate.mockResolvedValue({ id: "ledger-1", amountCents: 1000 });
+  mocks.stopFindUnique.mockResolvedValue(null);
+  mocks.paymentFindFirst.mockResolvedValue({ createdAt: new Date("2026-07-15T11:00:00.000Z") });
 });
 
 describe("platform referral commission domain", () => {
@@ -124,6 +130,56 @@ describe("platform referral commission domain", () => {
         eventIdentity: "paid:provider-paid-1",
       }),
     }));
+  });
+
+  it.each([
+    ["stopped now", { resumedAt: null }, true],
+    ["resumed after this payment's checkout started", { resumedAt: new Date("2026-07-15T11:30:00.000Z") }, true],
+    ["resumed before this payment's checkout started", { resumedAt: new Date("2026-07-15T10:00:00.000Z") }, false],
+  ])("honours a platform administrator's vendor stop (review A8): %s", async (_label, stop, blocked) => {
+    mocks.stopFindUnique.mockResolvedValueOnce(stop);
+    const result = await accruePlatformReferralCommission(typedDb, {
+      vendorId: "vendor-1",
+      subscriptionId: "subscription-1",
+      paymentTransactionId: "transaction-1",
+      providerName: "payuni",
+      eventIdentity: "provider-paid-1",
+      grossAmountCents: 10_000,
+      currency: "TWD",
+      occurredAt,
+      hasRefundedOrder: false,
+    });
+
+    expect(mocks.stopFindUnique).toHaveBeenCalledWith({ where: { vendorId: "vendor-1" }, select: { resumedAt: true } });
+    if (blocked) {
+      expect(result).toBeNull();
+      expect(mocks.commissionCreate).not.toHaveBeenCalled();
+      expect(mocks.ledgerCreate).not.toHaveBeenCalled();
+    } else {
+      expect(result).toEqual(commission);
+    }
+    if (stop.resumedAt) {
+      // The checkout start is read bound to the same vendor.
+      expect(mocks.paymentFindFirst).toHaveBeenCalledWith({ where: { id: "transaction-1", vendorId: "vendor-1" }, select: { createdAt: true } });
+    }
+  });
+
+  it("returns the commission already recorded for this payment even after the vendor was stopped", async () => {
+    mocks.commissionFindUnique.mockResolvedValueOnce(commission);
+    mocks.stopFindUnique.mockResolvedValue({ resumedAt: null });
+
+    await expect(accruePlatformReferralCommission(typedDb, {
+      vendorId: "vendor-1",
+      subscriptionId: "subscription-1",
+      paymentTransactionId: "transaction-1",
+      providerName: "payuni",
+      eventIdentity: "provider-paid-1",
+      grossAmountCents: 10_000,
+      currency: "TWD",
+      occurredAt,
+      hasRefundedOrder: false,
+    })).resolves.toEqual(commission);
+    expect(mocks.commissionCreate).not.toHaveBeenCalled();
   });
 
   it.each(["held", "disabled"])("creates no new commission when the referrer's account is %s", async (status) => {

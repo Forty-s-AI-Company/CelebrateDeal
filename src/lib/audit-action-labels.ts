@@ -93,6 +93,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   export_payout_batch: "匯出出款批次",
   download_payout_csv: "下載出款檔",
   create_platform_referral_payout_batch: "建立平台推薦出款批次",
+  stop_platform_referral_vendor: "停止商家的平台推薦佣金",
+  resume_platform_referral_vendor: "恢復商家的平台推薦佣金",
   vendor_payout_account_saved: "儲存收款帳戶",
   vendor_payout_account_step_up_failed: "儲存收款帳戶時驗證失敗",
   approve_affiliate_payee_profile: "核准推廣夥伴收款資料",
