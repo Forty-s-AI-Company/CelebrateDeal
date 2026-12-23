@@ -23,30 +23,34 @@ import type { Prisma, WebhookEvent } from "@prisma/client";
  * widen it.
  *
  * This module only reads. It must not import the payment pipeline (that
- * imports inventory-reservations.ts), so the two small status predicates of
- * `payment-webhook-exhausted-recovery.ts` are restated here.
+ * imports inventory-reservations.ts).
  */
 
 /**
- * A `received` event is claimed (`retrying`) in the same request that created
- * it; one that stays `received` longer lost its request and is retried by no
- * automatic path, so it holds only as long as a retry lease
- * (`WEBHOOK_RETRY_LEASE_MS` in webhook-retry.ts).
+ * Every awaiting status holds while the event changed within this window,
+ * measured from its `updatedAt`:
+ *
+ * - `received`: a request that created the event lost it before claiming
+ *   (for example a connection-pool timeout on the claim). The webhook-retry
+ *   job never takes `received`, but a PayUni redelivery or the pending
+ *   reconciler can still claim and book it (claimPaymentWebhookEvent), so it
+ *   waits like a failed event (A17 review MINOR-1).
+ * - `failed` with retries left and `retrying`: every claim and every hand-back
+ *   writes the event, so a normally retried event never goes this long
+ *   without a change; the window is only a guard for a retry job that keeps
+ *   failing (A17 review NIT-1).
+ * - `exhausted` (or `failed` at its limit): no automatic retry is left; only
+ *   the pending reconciler or a finance administrator can re-book it
+ *   (payment-webhook-exhausted-recovery.ts), and there is no action that
+ *   closes it without booking. The exhaustion alert
+ *   (`webhook-retry-requires-attention`, reason `exhausted`) is the signal to
+ *   act.
+ *
+ * After the window the reservation is released as before: a booking after
+ * that takes the late-payment path (stock re-acquired, or sold out with a
+ * refund work item), so the money is never lost. 72 hours covers a weekend.
  */
-export const PAID_WEBHOOK_RECEIVED_HOLD_MS = 10 * 60 * 1000;
-
-/**
- * An exhausted paid event has no automatic retry left; only the pending
- * reconciler or a finance administrator can re-book it
- * (payment-webhook-exhausted-recovery.ts), and there is no action that closes
- * it without booking. The reservation therefore waits for that human at most
- * this long after the event's last change (its exhaustion, or a failed
- * recovery attempt), then is released as before: a recovery after that takes
- * the late-payment path (stock re-acquired, or sold out with a refund work
- * item). The exhaustion alert (`webhook-retry-requires-attention`, reason
- * `exhausted`) is the signal to act. 72 hours covers a weekend.
- */
-export const EXHAUSTED_PAID_WEBHOOK_HOLD_MS = 72 * 60 * 60 * 1000;
+export const PAID_WEBHOOK_HOLD_MS = 72 * 60 * 60 * 1000;
 
 /**
  * Events are written after the checkout created the payment; the margin only
@@ -81,7 +85,7 @@ export type PaidWebhookHoldPayment = {
 
 export type PaidWebhookHoldEvent = Pick<
   WebhookEvent,
-  "provider" | "eventType" | "status" | "retryCount" | "maxRetries" | "vendorId" | "updatedAt" | "payload"
+  "provider" | "eventType" | "status" | "vendorId" | "updatedAt" | "payload"
 >;
 
 function objectValue(value: unknown) {
@@ -94,30 +98,14 @@ function storedDecision(payload: unknown) {
 }
 
 /**
- * Whether the event can still turn into a booking without a human, or is
- * waiting for one within the exhausted-hold window. `processed`,
- * `needs_manual_reconciliation`, `manual_reconciliation_resolved` and any
- * other status are outcomes: they never hold.
+ * Whether the event has not reached an outcome and changed within
+ * PAID_WEBHOOK_HOLD_MS. `processed`, `needs_manual_reconciliation`,
+ * `manual_reconciliation_resolved` and any other status are outcomes: they
+ * never hold.
  */
-function eventAwaitsOutcome(event: Pick<PaidWebhookHoldEvent, "status" | "retryCount" | "maxRetries" | "updatedAt">, now: Date) {
-  const idleMs = now.getTime() - event.updatedAt.getTime();
-  switch (event.status) {
-    case "retrying":
-      // Being processed now; a stalled claim goes back to failed/exhausted
-      // after the retry lease (recoverStaleWebhookRetryClaim).
-      return true;
-    case "received":
-      return idleMs < PAID_WEBHOOK_RECEIVED_HOLD_MS;
-    case "failed":
-      // Retries left: the webhook-retry job takes it within 15 minutes, at
-      // most `maxRetries` times. At the limit it is exhausted in all but name
-      // (isExhaustedPaymentWebhookEvent).
-      return event.retryCount < event.maxRetries || idleMs < EXHAUSTED_PAID_WEBHOOK_HOLD_MS;
-    case "exhausted":
-      return idleMs < EXHAUSTED_PAID_WEBHOOK_HOLD_MS;
-    default:
-      return false;
-  }
+function eventAwaitsOutcome(event: Pick<PaidWebhookHoldEvent, "status" | "updatedAt">, now: Date) {
+  if (!(PAID_WEBHOOK_AWAITING_STATUSES as readonly string[]).includes(event.status)) return false;
+  return now.getTime() - event.updatedAt.getTime() < PAID_WEBHOOK_HOLD_MS;
 }
 
 /**
@@ -136,7 +124,9 @@ export function paidWebhookEventHoldsPayment(event: PaidWebhookHoldEvent, paymen
   // is processed; a stored hint may only rule the event out.
   if (event.vendorId !== null && event.vendorId !== payment.vendorId) return false;
   if (decision.vendorId != null && decision.vendorId !== payment.vendorId) return false;
-  // validatePaymentWebhookInvariants refuses any other amount or currency.
+  // validatePaymentWebhookInvariants refuses any other amount or currency;
+  // a zero amount (which it does not check) never holds: a PayUni paid
+  // decision always carries the positive amount.
   if (decision.grossAmountCents !== payment.grossAmountCents) return false;
   if (decision.currency != null && decision.currency !== payment.currency) return false;
   return eventAwaitsOutcome(event, now);
@@ -171,12 +161,13 @@ export async function findPaymentsAwaitingPaidWebhook(
     where: {
       status: { in: [...PAID_WEBHOOK_AWAITING_STATUSES] },
       createdAt: { gte: new Date(earliestCreatedAt - EVENT_CREATED_BEFORE_PAYMENT_MARGIN_MS) },
+      updatedAt: { gt: new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS) },
       eventType: "paid",
       provider: { in: [...new Set(trackedPayments.map((payment) => payment.providerName))] },
       OR: [...new Set(trackedPayments.map((payment) => payment.orderNumber!))]
         .map((orderNumber) => ({ payload: { path: ["normalized", "orderNumber"], equals: orderNumber } })),
     },
-    select: { provider: true, eventType: true, status: true, retryCount: true, maxRetries: true, vendorId: true, updatedAt: true, payload: true },
+    select: { provider: true, eventType: true, status: true, vendorId: true, updatedAt: true, payload: true },
   });
 
   for (const event of events) {

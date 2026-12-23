@@ -712,17 +712,34 @@ export async function applyPaymentInventoryTransition(
 }
 
 /**
+ * A17 review MINOR-2: how many expired rows one pass may read, as a multiple
+ * of `limit`. Rows kept `reserved` (a manual-reconciliation hold, or a paid
+ * notification still awaiting its retry) are read again every run and come
+ * first by `expiresAt`; they do not use the `limit` budget, so up to this
+ * many of them cannot stop the other expired rows behind them.
+ */
+export const EXPIRY_CLEANUP_SCAN_FACTOR = 5;
+
+/**
  * Releases expired reservations one Serializable transaction per row, with
- * the smaller EXPIRY_CLEANUP_RETRY budget. The pass stops starting new rows
- * once `deadlineMs` has elapsed (measured with `clock`, not the logical
- * `now`); `deferred` counts the rows left for the next scheduled run, which
- * still finds them because they stay `reserved` and expired.
+ * the smaller EXPIRY_CLEANUP_RETRY budget, oldest `expiresAt` first.
  *
- * Rows kept `reserved` this run: `held` (a manual-reconciliation hold on the
- * pending payment, until finance resolves it) and `heldForPaidWebhook` (A17:
- * a verified paid notification for the payment is still awaiting its retry,
- * see inventory-paid-webhook-hold.ts; kept until that event reaches an
- * outcome, or the exhausted-event window ends).
+ * - `limit` bounds the rows that end in a write attempt (released, committed,
+ *   or unchanged because the row changed meanwhile). Rows kept `reserved`
+ *   do not count against it; the pass reads pages of at most `limit` rows,
+ *   at most `limit * EXPIRY_CLEANUP_SCAN_FACTOR` rows in all.
+ * - Kept `reserved` this run: `held` (a manual-reconciliation hold on the
+ *   pending payment, until finance resolves it; read with the page and
+ *   checked again inside the row's transaction) and `heldForPaidWebhook`
+ *   (A17: a verified paid notification for the payment is still awaiting an
+ *   outcome, see inventory-paid-webhook-hold.ts; one event read per page).
+ * - The pass stops starting new rows once `deadlineMs` has elapsed (measured
+ *   with `clock`, not the logical `now`) or `limit` rows were handled;
+ *   `deferred` counts the rows already read but left for the next scheduled
+ *   run, which still finds them because they stay `reserved` and expired.
+ * - `examined` counts every row decided this run, kept ones included.
+ * - `holdBacklog` is true when the kept rows alone reach `limit`: enough held
+ *   stock that a human should look (the job route raises an alert).
  */
 export async function releaseExpiredInventoryReservations(
   limit = 100,
@@ -733,105 +750,157 @@ export async function releaseExpiredInventoryReservations(
   const clock = options.clock ?? Date.now;
   const deadlineMs = options.deadlineMs ?? EXPIRY_CLEANUP_DEADLINE_MS;
   const startedAt = clock();
-  const candidates = await db.inventoryReservation.findMany({
-    where: { status: "reserved", expiresAt: { lte: now } },
-    orderBy: { expiresAt: "asc" },
-    select: { id: true, paymentTransaction: { select: PAID_WEBHOOK_HOLD_PAYMENT_SELECT } },
-    take: limit,
-  });
-  // A17 (sign-off MINOR-1): one read for the whole batch. A payment whose
-  // verified paid notification is still awaiting its retry keeps its stock
-  // this run, so the on-time buyer is not booked as sold out.
-  const awaitingPaidWebhook = await findPaymentsAwaitingPaidWebhook(
-    db,
-    candidates.map((candidate) => candidate.paymentTransaction),
-    now,
-  );
+  const scanLimit = limit * EXPIRY_CLEANUP_SCAN_FACTOR;
   let released = 0;
   let committed = 0;
   let held = 0;
   let heldForPaidWebhook = 0;
   let examined = 0;
+  let handled = 0;
+  let deferred = 0;
+  let scanned = 0;
+  let after: { expiresAt: Date; id: string } | null = null;
+  let stopped = false;
 
-  for (const candidate of candidates) {
-    if (clock() - startedAt >= deadlineMs) break;
-    examined += 1;
-    const outcome = await runSerializable(async (tx) => {
-      const reservation = await tx.inventoryReservation.findUnique({
-        where: { id: candidate.id },
-        select: {
-          id: true,
-          vendorId: true,
-          productId: true,
-          paymentTransactionId: true,
-          quantity: true,
-          status: true,
-          expiresAt: true,
-          items: true,
-        },
-      });
-      if (!reservation || reservation.status !== "reserved" || reservation.expiresAt > now) return "unchanged";
+  while (!stopped && handled < limit && scanned < scanLimit) {
+    const where: Prisma.InventoryReservationWhereInput = {
+      status: "reserved",
+      expiresAt: { lte: now },
+      // Keyset paging in the same (expiresAt, id) order: never a row twice.
+      ...(after ? { OR: [{ expiresAt: { gt: after.expiresAt } }, { expiresAt: after.expiresAt, id: { gt: after.id } }] } : {}),
+    };
+    const page = await db.inventoryReservation.findMany({
+      where,
+      orderBy: [{ expiresAt: "asc" }, { id: "asc" }],
+      select: {
+        id: true,
+        expiresAt: true,
+        paymentTransaction: { select: { ...PAID_WEBHOOK_HOLD_PAYMENT_SELECT, status: true, metadata: true } },
+      },
+      take: Math.min(limit, scanLimit - scanned),
+    });
+    if (page.length === 0) break;
+    scanned += page.length;
+    const last = page[page.length - 1]!;
+    after = { expiresAt: last.expiresAt, id: last.id };
+    if (page.length < limit) stopped = true;
 
-      const transaction = await tx.paymentTransaction.findUnique({
-        where: { id: reservation.paymentTransactionId },
-        select: { status: true, metadata: true },
-      });
-      // A provider-reported collection awaiting manual reconciliation (R448-01)
-      // keeps its stock and pending state until finance resolves it.
-      if (transaction?.status === "pending" && paymentHeldForManualReconciliation(transaction.metadata)) return "held";
-      if (transaction?.status === "paid") {
-        snapshotReservationItems(reservation);
-        const updated = await tx.inventoryReservation.updateMany({
-          where: { id: reservation.id, status: "reserved" },
-          data: { status: "committed", committedAt: now },
+    // A manual-reconciliation hold read with the page needs no transaction:
+    // the row would only be kept. A hold written after this read is still
+    // found inside the row's transaction below.
+    const manuallyHeld = new Set(page
+      .filter((candidate) => candidate.paymentTransaction.status === "pending"
+        && paymentHeldForManualReconciliation(candidate.paymentTransaction.metadata))
+      .map((candidate) => candidate.id));
+    // A17 (sign-off MINOR-1): one event read per page. A payment whose
+    // verified paid notification is still awaiting its retry keeps its stock
+    // this run, so the on-time buyer is not booked as sold out. Manually held
+    // rows stay out of it, so an old hold never widens the event read.
+    const awaitingPaidWebhook = await findPaymentsAwaitingPaidWebhook(
+      db,
+      page.filter((candidate) => !manuallyHeld.has(candidate.id)).map((candidate) => candidate.paymentTransaction),
+      now,
+    );
+
+    for (const [index, candidate] of page.entries()) {
+      if (handled >= limit || clock() - startedAt >= deadlineMs) {
+        deferred += page.length - index;
+        stopped = true;
+        break;
+      }
+      examined += 1;
+      if (manuallyHeld.has(candidate.id)) {
+        held += 1;
+        continue;
+      }
+      const outcome = await runSerializable(async (tx) => {
+        const reservation = await tx.inventoryReservation.findUnique({
+          where: { id: candidate.id },
+          select: {
+            id: true,
+            vendorId: true,
+            productId: true,
+            paymentTransactionId: true,
+            quantity: true,
+            status: true,
+            expiresAt: true,
+            items: true,
+          },
         });
-        if (updated.count === 1) {
-          await reconcileCommerceOrderPaymentTransition(tx, {
+        if (!reservation || reservation.status !== "reserved" || reservation.expiresAt > now) return "unchanged";
+
+        const transaction = await tx.paymentTransaction.findUnique({
+          where: { id: reservation.paymentTransactionId },
+          select: { status: true, metadata: true },
+        });
+        // A provider-reported collection awaiting manual reconciliation (R448-01)
+        // keeps its stock and pending state until finance resolves it.
+        if (transaction?.status === "pending" && paymentHeldForManualReconciliation(transaction.metadata)) return "held";
+        if (transaction?.status === "paid") {
+          snapshotReservationItems(reservation);
+          const updated = await tx.inventoryReservation.updateMany({
+            where: { id: reservation.id, status: "reserved" },
+            data: { status: "committed", committedAt: now },
+          });
+          if (updated.count === 1) {
+            await reconcileCommerceOrderPaymentTransition(tx, {
+              vendorId: reservation.vendorId,
+              paymentTransactionId: reservation.paymentTransactionId,
+              eventIdentity: `${INVENTORY_EXPIRY_RECONCILE_EVENT_PREFIX}${reservation.id}`,
+              transition: "paid",
+              occurredAt: now,
+            });
+          }
+          return updated.count === 1 ? "committed" : "unchanged";
+        }
+        // Decided before this transaction and only ever skips the writes below,
+        // so a paid event racing this row still ends in one of the two existing
+        // outcomes (booked first: committed above; released first: re-acquired
+        // or sold out).
+        if (transaction?.status === "pending" && awaitingPaidWebhook.has(reservation.paymentTransactionId)) {
+          return "held_for_paid_webhook";
+        }
+
+        const didRelease = await releaseReservation(tx, reservation, "expired", now);
+        if (!didRelease) return "unchanged";
+        const expired = await tx.paymentTransaction.updateMany({
+          where: { id: reservation.paymentTransactionId, vendorId: reservation.vendorId, status: "pending" },
+          data: { status: "expired" },
+        });
+        if (expired.count === 1) {
+          await expireCommerceOrderForPayment(tx, {
             vendorId: reservation.vendorId,
             paymentTransactionId: reservation.paymentTransactionId,
-            eventIdentity: `${INVENTORY_EXPIRY_RECONCILE_EVENT_PREFIX}${reservation.id}`,
-            transition: "paid",
+            eventIdentity: `inventory-reservation:${reservation.id}`,
             occurredAt: now,
           });
+          // An expired, unpaid upgrade checkout returns its source credit.
+          await releasePostPurchaseCreditForTerminalPayment(tx, {
+            vendorId: reservation.vendorId,
+            paymentTransactionId: reservation.paymentTransactionId,
+            now,
+          });
         }
-        return updated.count === 1 ? "committed" : "unchanged";
-      }
-      // Decided before this transaction and only ever skips the writes below,
-      // so a paid event racing this row still ends in one of the two existing
-      // outcomes (booked first: committed above; released first: re-acquired
-      // or sold out).
-      if (transaction?.status === "pending" && awaitingPaidWebhook.has(reservation.paymentTransactionId)) {
-        return "held_for_paid_webhook";
-      }
+        return "released";
+      }, EXPIRY_CLEANUP_RETRY);
 
-      const didRelease = await releaseReservation(tx, reservation, "expired", now);
-      if (!didRelease) return "unchanged";
-      const expired = await tx.paymentTransaction.updateMany({
-        where: { id: reservation.paymentTransactionId, vendorId: reservation.vendorId, status: "pending" },
-        data: { status: "expired" },
-      });
-      if (expired.count === 1) {
-        await expireCommerceOrderForPayment(tx, {
-          vendorId: reservation.vendorId,
-          paymentTransactionId: reservation.paymentTransactionId,
-          eventIdentity: `inventory-reservation:${reservation.id}`,
-          occurredAt: now,
-        });
-        // An expired, unpaid upgrade checkout returns its source credit.
-        await releasePostPurchaseCreditForTerminalPayment(tx, {
-          vendorId: reservation.vendorId,
-          paymentTransactionId: reservation.paymentTransactionId,
-          now,
-        });
+      if (outcome === "held") held += 1;
+      else if (outcome === "held_for_paid_webhook") heldForPaidWebhook += 1;
+      else {
+        handled += 1;
+        if (outcome === "released") released += 1;
+        if (outcome === "committed") committed += 1;
       }
-      return "released";
-    }, EXPIRY_CLEANUP_RETRY);
-
-    if (outcome === "released") released += 1;
-    if (outcome === "committed") committed += 1;
-    if (outcome === "held") held += 1;
-    if (outcome === "held_for_paid_webhook") heldForPaidWebhook += 1;
+    }
   }
 
-  return { examined, released, committed, held, heldForPaidWebhook, deferred: candidates.length - examined };
+  return {
+    examined,
+    released,
+    committed,
+    held,
+    heldForPaidWebhook,
+    deferred,
+    holdBacklog: limit > 0 && held + heldForPaidWebhook >= limit,
+  };
 }

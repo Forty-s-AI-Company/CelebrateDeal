@@ -111,7 +111,8 @@ import {
   reacquireReleasedCheckoutInventory,
   releaseExpiredInventoryReservations,
 } from "@/lib/inventory-reservations";
-import { EXHAUSTED_PAID_WEBHOOK_HOLD_MS } from "@/lib/inventory-paid-webhook-hold";
+import { PAID_WEBHOOK_HOLD_MS } from "@/lib/inventory-paid-webhook-hold";
+import { claimPaymentWebhookEvent } from "@/lib/payment-webhook-event-claim";
 import { freezeMerchantAffiliateCheckout } from "@/lib/merchant-affiliate-policy-service";
 import { classifyPaymentWebhookFailure } from "@/lib/payment-webhook-errors";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
@@ -1331,9 +1332,31 @@ describe("釋放保留前等待已付款通知（A17，簽核 MINOR-1）", () =>
     expect(await rows(c)).toMatchObject({ reservation: { status: "reserved" }, transaction: { status: "pending" } });
 
     // Nobody re-booked it within the window: the stock goes back.
-    await releaseExpiredInventoryReservations(500, new Date(Date.now() + EXHAUSTED_PAID_WEBHOOK_HOLD_MS + 60_000));
+    await releaseExpiredInventoryReservations(500, new Date(Date.now() + PAID_WEBHOOK_HOLD_MS + 60_000));
     expect(await rows(c)).toMatchObject({ reservation: { status: "released", releaseReason: "expired" }, transaction: { status: "expired" } });
     expect(await stock(t.product.id)).toBe(1);
+  });
+
+  it("keeps the stock for a paid event left `received` by a lost request; a PayUni redelivery then claims and books it normally (review MINOR-1)", async () => {
+    const t = await tenant("hold-received", 1);
+    const c = await checkout(t, { provider: "payuni" });
+    // The route created the event, then lost the claim (for example a pool timeout).
+    const event = await storedPendingEvent(c, { status: "received", retryCount: 0 });
+
+    // An hour later the webhook-retry job still has not touched it.
+    const run = await releaseExpiredInventoryReservations(500, new Date(Date.now() + 60 * 60 * 1000));
+
+    expect(run.heldForPaidWebhook).toBeGreaterThanOrEqual(1);
+    expect(await rows(c)).toMatchObject({ reservation: { status: "reserved" }, transaction: { status: "pending" } });
+    expect(await stock(t.product.id)).toBe(0);
+
+    // The redelivery takes the route's claim path and books the on-time buyer.
+    const claim = await claimPaymentWebhookEvent(db, event);
+    expect(claim.status).toBe("claimed");
+    if (claim.status !== "claimed") throw new Error("unreachable");
+    await processPaymentWebhook(payUniPaid(c), claim.event);
+    expect(await rows(c)).toMatchObject({ reservation: { status: "committed" }, transaction: { status: "paid" }, order: { status: "paid" } });
+    expect((await oversoldState(t, c)).reconciliation).toHaveLength(0);
   });
 
   it("a payment held for manual reconciliation is still counted as held, not as waiting for a paid event", async () => {
@@ -1350,5 +1373,75 @@ describe("釋放保留前等待已付款通知（A17，簽核 MINOR-1）", () =>
 
     expect(run.held).toBeGreaterThanOrEqual(1);
     expect((await rows(c)).reservation).toMatchObject({ id: ours.id, status: "reserved" });
+  });
+});
+
+describe("被保留的列不佔每輪名額（A17 審查 MINOR-2）", () => {
+  // Older than any other row the shared test database may hold, so these come first.
+  const OLD = new Date("2020-01-01T00:00:00.000Z");
+  const at = (offsetMs: number) => new Date(OLD.getTime() + offsetMs);
+
+  async function reservationStatus(c: Checkout) {
+    return (await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: c.transactionId } })).status;
+  }
+
+  it("with at least `limit` kept rows in front, the expired row behind them is still released in the same pass, and the pass reports a hold backlog", async () => {
+    const t = await tenant("backlog", 5);
+    const awaiting = [];
+    for (let index = 0; index < 3; index += 1) {
+      const c = await checkout(t, { provider: "payuni", createdAt: at(index) });
+      await storedPendingEvent(c);
+      awaiting.push(c);
+    }
+    const manual = await checkout(t, { provider: "payuni", createdAt: at(10) });
+    await db.paymentTransaction.update({
+      where: { id: manual.transactionId },
+      data: { metadata: { productId: t.product.id, paymentManualReconciliation: { reason: "amount_mismatch", webhookEventId: "synthetic" } } },
+    });
+    const plain = await checkout(t, { provider: "payuni", createdAt: at(20) });
+    expect(await stock(t.product.id)).toBe(0);
+
+    const run = await releaseExpiredInventoryReservations(3, new Date());
+
+    expect(await reservationStatus(plain)).toBe("released");
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: plain.transactionId } })).status).toBe("expired");
+    for (const c of [...awaiting, manual]) expect(await reservationStatus(c)).toBe("reserved");
+    expect(await stock(t.product.id)).toBe(1);
+    // Other files' leftover rows (all newer than these) may add to the counts.
+    expect(run.held).toBeGreaterThanOrEqual(1);
+    expect(run.heldForPaidWebhook).toBeGreaterThanOrEqual(3);
+    expect(run.holdBacklog).toBe(true);
+    expect(run.released).toBeGreaterThanOrEqual(1);
+    expect(run.examined).toBeGreaterThanOrEqual(5);
+  });
+
+  it("reads at most `limit * EXPIRY_CLEANUP_SCAN_FACTOR` rows: when kept rows fill even that, later rows wait and the backlog is reported", async () => {
+    const t = await tenant("backlog-cap", 6);
+    for (let index = 0; index < 5; index += 1) {
+      const c = await checkout(t, { provider: "payuni", createdAt: at(1_000 + index) });
+      await storedPendingEvent(c);
+    }
+    const plain = await checkout(t, { provider: "payuni", createdAt: at(2_000) });
+
+    const run = await releaseExpiredInventoryReservations(1, new Date());
+
+    expect(run).toMatchObject({ examined: 5, released: 0, heldForPaidWebhook: 5, deferred: 0, holdBacklog: true });
+    expect(await reservationStatus(plain)).toBe("reserved");
+    // A larger pass reaches it.
+    await releaseExpiredInventoryReservations(10, new Date());
+    expect(await reservationStatus(plain)).toBe("released");
+  });
+
+  it("does not report a backlog when kept rows stay below the limit", async () => {
+    const t = await tenant("backlog-none", 2);
+    const c = await checkout(t, { provider: "payuni", createdAt: at(3_000) });
+    await storedPendingEvent(c);
+    await checkout(t, { provider: "payuni", createdAt: at(3_001) });
+
+    const run = await releaseExpiredInventoryReservations(500, new Date());
+
+    expect(run.heldForPaidWebhook).toBeGreaterThanOrEqual(1);
+    expect(run.held + run.heldForPaidWebhook).toBeLessThan(500);
+    expect(run.holdBacklog).toBe(false);
   });
 });

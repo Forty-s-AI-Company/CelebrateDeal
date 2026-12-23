@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  EXHAUSTED_PAID_WEBHOOK_HOLD_MS,
   findPaymentsAwaitingPaidWebhook,
-  PAID_WEBHOOK_RECEIVED_HOLD_MS,
+  PAID_WEBHOOK_HOLD_MS,
   paidWebhookEventHoldsPayment,
   type PaidWebhookHoldEvent,
   type PaidWebhookHoldPayment,
@@ -31,8 +30,6 @@ function event(overrides: Partial<PaidWebhookHoldEvent> = {}, normalized: Record
     provider: "payuni",
     eventType: "paid",
     status: "failed",
-    retryCount: 1,
-    maxRetries: 5,
     vendorId: null,
     updatedAt: new Date(now.getTime() - 60_000),
     payload: {
@@ -47,15 +44,19 @@ function event(overrides: Partial<PaidWebhookHoldEvent> = {}, normalized: Record
 }
 
 describe("paidWebhookEventHoldsPayment: which event states hold", () => {
+  const insideWindow = new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS + 1);
+  const pastWindow = new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS);
+
   it.each([
-    ["failed with retries left", { status: "failed", retryCount: 1, maxRetries: 5 }],
-    ["retrying (claimed right now)", { status: "retrying", retryCount: 2 }],
-    ["received within the retry lease", { status: "received", retryCount: 0, updatedAt: new Date(now.getTime() - PAID_WEBHOOK_RECEIVED_HOLD_MS + 1) }],
-    ["exhausted within the hold window", { status: "exhausted", retryCount: 5, updatedAt: new Date(now.getTime() - EXHAUSTED_PAID_WEBHOOK_HOLD_MS + 1) }],
-    ["failed at its retry limit within the hold window", { status: "failed", retryCount: 5, maxRetries: 5 }],
-    // A long-stalled `retrying` claim still holds: the webhook-retry job
-    // hands it back as failed/exhausted after the lease.
-    ["retrying for a long time", { status: "retrying", updatedAt: new Date(now.getTime() - EXHAUSTED_PAID_WEBHOOK_HOLD_MS * 2) }],
+    ["failed (retries left or not)", { status: "failed" }],
+    ["retrying (claimed right now)", { status: "retrying" }],
+    // A17 review MINOR-1: a PayUni redelivery or the reconciler can still
+    // claim a `received` event, so it waits like the others.
+    ["received, an hour after its request was lost", { status: "received", updatedAt: new Date(now.getTime() - 60 * 60 * 1000) }],
+    ["received at the edge of the window", { status: "received", updatedAt: insideWindow }],
+    ["retrying at the edge of the window", { status: "retrying", updatedAt: insideWindow }],
+    ["failed at the edge of the window", { status: "failed", updatedAt: insideWindow }],
+    ["exhausted at the edge of the window", { status: "exhausted", updatedAt: insideWindow }],
   ] as const)("holds a paid event that is %s", (_label, overrides) => {
     expect(paidWebhookEventHoldsPayment(event(overrides), payment(), now)).toBe(true);
   });
@@ -64,10 +65,12 @@ describe("paidWebhookEventHoldsPayment: which event states hold", () => {
     ["processed", { status: "processed" }],
     ["waiting for manual reconciliation (the payment hold covers it)", { status: "needs_manual_reconciliation" }],
     ["closed by finance", { status: "manual_reconciliation_resolved" }],
-    ["received and abandoned past the retry lease", { status: "received", updatedAt: new Date(now.getTime() - PAID_WEBHOOK_RECEIVED_HOLD_MS) }],
-    ["exhausted past the hold window", { status: "exhausted", retryCount: 5, updatedAt: new Date(now.getTime() - EXHAUSTED_PAID_WEBHOOK_HOLD_MS) }],
-    ["failed at its limit past the hold window", { status: "failed", retryCount: 5, maxRetries: 5, updatedAt: new Date(now.getTime() - EXHAUSTED_PAID_WEBHOOK_HOLD_MS) }],
     ["an unknown status", { status: "something_new" }],
+    // A17 review NIT-1: every awaiting status has the same guard window.
+    ["received past the window", { status: "received", updatedAt: pastWindow }],
+    ["retrying past the window", { status: "retrying", updatedAt: pastWindow }],
+    ["failed past the window", { status: "failed", updatedAt: pastWindow }],
+    ["exhausted past the window", { status: "exhausted", updatedAt: pastWindow }],
   ] as const)("does not hold an event that is %s", (_label, overrides) => {
     expect(paidWebhookEventHoldsPayment(event(overrides), payment(), now)).toBe(false);
   });
@@ -128,11 +131,13 @@ describe("findPaymentsAwaitingPaidWebhook", () => {
         status: { in: ["received", "retrying", "failed", "exhausted"] },
         // The earliest payment's creation minus the one-hour clock margin.
         createdAt: { gte: new Date("2026-12-23T09:30:00.000Z") },
+        // Nothing older than the hold window can hold.
+        updatedAt: { gt: new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS) },
         eventType: "paid",
         provider: { in: ["payuni", "demo"] },
         OR: ["CD-ORDER-A", "CD-ORDER-B", "CD-ORDER-C"].map((orderNumber) => ({ payload: { path: ["normalized", "orderNumber"], equals: orderNumber } })),
       },
-      select: { provider: true, eventType: true, status: true, retryCount: true, maxRetries: true, vendorId: true, updatedAt: true, payload: true },
+      select: { provider: true, eventType: true, status: true, vendorId: true, updatedAt: true, payload: true },
     });
   });
 
