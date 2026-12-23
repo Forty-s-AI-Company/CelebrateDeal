@@ -151,10 +151,16 @@ async function loadReferredVendors(): Promise<ReferredVendorRow[]> {
   const commissionOnly = stoppedWithoutRecent.filter((vendorId) => !attributionByVendor.has(vendorId));
   const commissionByVendor = new Map<string, { codeSnapshot: string; ownerEmail: string }>();
   if (commissionOnly.length > 0) {
+    // Newest commission of each vendor: `distinct` keeps the first row per
+    // vendor in this order, and `take` then counts vendors, not commissions,
+    // so a vendor with many commissions cannot push the others out (review A8
+    // NIT-C). Prisma 6.19 applies distinct in memory over the vendors' rows
+    // (checked on PostgreSQL 16); recheck this when upgrading Prisma.
     const commissions = await db.platformReferralCommission.findMany({
       where: { vendorId: { in: commissionOnly } },
+      distinct: ["vendorId"],
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: REFERRED_VENDOR_LIST_LIMIT,
+      take: commissionOnly.length,
       select: { vendorId: true, codeSnapshot: true, owner: { select: { email: true } } },
     });
     for (const commission of commissions) {
@@ -198,7 +204,7 @@ function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
       <div className="px-5 pt-5">
         <h2 id="referred-vendors" className="scroll-mt-6 font-semibold text-slate-950">被推薦商家</h2>
         <p className="mt-1 text-sm text-slate-500">
-          透過平台推薦連結選方案的商家（最新 {REFERRED_VENDOR_LIST_LIMIT} 家；停止中或停止過的商家也會列出）。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金；只有商家改選其他方案、或舊結帳失敗／過期後重新選方案而建立新結帳，才會照常計算。停止原因只有平台管理員看得到。
+          透過平台推薦連結選方案的商家（最新 {REFERRED_VENDOR_LIST_LIMIT} 家；停止中或停止過的商家也會列出）。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金。未付款的結帳不會自己過期；只有商家改選另一個方案，或舊結帳被金流回報付款失敗後再選方案，才會建立新結帳。新結帳也要符合原本的推薦條件才會記到推薦：商家點推薦連結後 30 天內、推薦碼仍啟用、推薦人帳號仍正常、推薦人不是這家商家的 owner、admin 或 accountant。停止原因只有平台管理員看得到。
         </p>
       </div>
       {rows.length === 0 ? (
@@ -231,7 +237,7 @@ function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
                         <CsrfField />
                         <input type="hidden" name="vendorId" value={vendor.id} />
                         <input type="hidden" name="mode" value="resume" />
-                        <FormSubmitButton pendingChildren="恢復中…" pendingMessage="正在恢復這家商家的平台推薦佣金，請勿重複送出。" confirmMessage={`確認恢復「${vendor.name}」的平台推薦佣金？只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發；恢復前就建立的結帳之後付款也不計。`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">恢復</FormSubmitButton>
+                        <FormSubmitButton pendingChildren="恢復中…" pendingMessage="正在恢復這家商家的平台推薦佣金，請勿重複送出。" confirmMessage={`確認恢復「${vendor.name}」的平台推薦佣金？只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發；恢復前就建立的結帳之後付款也不計；還沒付款的商家要改選另一個方案（或舊結帳付款失敗後再選），而且推薦連結點擊仍在 30 天內，才會記到推薦。`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">恢復</FormSubmitButton>
                       </form>
                     ) : (
                       <form action={setPlatformReferralVendorStopAction} className="flex flex-wrap gap-2">

@@ -198,7 +198,9 @@ describe("platform referral payout page source attribution", () => {
       expect(mocks.attributionFindMany).toHaveBeenCalledTimes(2);
       expect(mocks.commissionFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         where: { vendorId: { in: ["vendor-commission-only"] } },
-        take: 200,
+        distinct: ["vendorId"],
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 1,
       }));
 
       expect(html).toContain("被推薦商家");
@@ -227,6 +229,32 @@ describe("platform referral payout page source attribution", () => {
       // Review A8 MINOR-1: a checkout created before the resume never earns, even when reused.
       expect(html).toContain("恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）");
       expect(html).toContain("不是金流回報的付款時間");
+    });
+
+    it("takes the newest commission of each vendor that has only commissions, so every such vendor gets its code and referrer (review A8 NIT-C)", async () => {
+      mocks.stopFindMany.mockResolvedValueOnce([
+        stopRow("vendor-many", "很多佣金商家", "原因一", null),
+        stopRow("vendor-few", "一筆佣金商家", "原因二", null),
+      ]);
+      mocks.attributionFindMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      // What Prisma returns for distinct: ["vendorId"]: one row per vendor, newest first.
+      mocks.commissionFindMany.mockResolvedValueOnce([
+        { vendorId: "vendor-few", codeSnapshot: "code-few", owner: { email: "few-referrer@example.test" } },
+        { vendorId: "vendor-many", codeSnapshot: "code-many-newest", owner: { email: "many-referrer@example.test" } },
+      ]);
+
+      const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+      expect(mocks.commissionFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        where: { vendorId: { in: ["vendor-many", "vendor-few"] } },
+        distinct: ["vendorId"],
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 2,
+      }));
+      for (const text of ["code-many-newest", "many-referrer@example.test", "code-few", "few-referrer@example.test"]) {
+        expect(html).toContain(text);
+      }
+      expect(html.match(/name="mode" value="resume"/gu)).toHaveLength(2);
     });
 
     it("skips the follow-up queries when the newest selections cover every stop row", async () => {
