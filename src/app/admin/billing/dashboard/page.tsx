@@ -63,10 +63,11 @@ type RecentCommissionReadModel = {
 export default async function AdminBillingDashboardPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ [key: string]: string | string[] | undefined }>;
-} = {}) {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}) {
   await requireFinanceAdmin();
-  const dashboardError = dashboardErrorMessage((await searchParams)?.error);
+  const { error } = await searchParams;
+  const dashboardError = dashboardErrorMessage(error);
   const db = getDb();
   const start = sevenDaysAgo();
   // Staging 的 Transaction Pooler 設為單連線；此頁同時發出九個查詢會造成

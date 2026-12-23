@@ -60,7 +60,7 @@ beforeEach(() => {
 
 describe("/admin/billing/dashboard route", () => {
   it("renders finance summaries, refund controls, commission controls, webhooks and audits", async () => {
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
     expect(html).toContain("財務總覽");
@@ -102,7 +102,7 @@ describe("/admin/billing/dashboard route", () => {
     mocks.count.mockReset().mockResolvedValue(0);
     mocks.queryRaw.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain("財務總覽");
     expect(html).toContain("本月 MRR");
@@ -155,7 +155,7 @@ describe("/admin/billing/dashboard route", () => {
     mocks.count.mockReset().mockResolvedValue(0);
     mocks.queryRaw.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await AdminBillingDashboardPage());
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain('data-testid="billing-refund-reconciliation-transaction-pending"');
     expect(html).toContain('href="/admin/billing/refund-reconciliation/transaction-pending"');
