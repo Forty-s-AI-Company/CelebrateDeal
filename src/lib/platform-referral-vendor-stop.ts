@@ -64,6 +64,11 @@ export async function isPlatformReferralStoppedForPayment(
   });
   // Fail closed: a payment that cannot be bound to this vendor never earns.
   if (!payment) return true;
+  // The checkout's creation time, stamped by the app server (Prisma Client
+  // fills @default(now()) client-side), same clock as resumedAt. Not the
+  // provider's occurredAt and not when the callback was booked: a checkout
+  // created before the resume (also one reused when the vendor re-selects the
+  // same plan) never earns (review A8 MINOR-1, conservative by design).
   return payment.createdAt.getTime() < stop.resumedAt.getTime();
 }
 

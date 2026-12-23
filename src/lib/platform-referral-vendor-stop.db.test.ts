@@ -211,6 +211,48 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     expect((await commissionsOf(other.vendor.id)).map((row) => [row.kind, row.serviceMonthKey])).toEqual([["first_payment", "2026-12"], ["renewal", "2027-01"]]);
   });
 
+  it("stopped and resumed before the first payment: a checkout created before the resume never earns, even when reused; a new checkout after the resume earns (review A8 MINOR-1)", async () => {
+    const referrer = await createReferrer();
+
+    // (a) The vendor opened its plan checkout before the stop. Choosing the
+    // same plan again reuses that pending checkout (fixed per-plan checkout
+    // key, platform-plan-checkout.ts), so it is paid only after the resume.
+    const reused = await referredVendor(referrer);
+    await stop(reused.vendor.id);
+    await resume(reused.vendor.id);
+    await paid(reused.vendor.id, reused.orderNumber, PLAN_PRICE_CENTS, "2026-12-20T03:00:00.000Z");
+    expect(await transactionStatus(reused.orderNumber)).toBe("paid");
+    await expect(db.vendorSubscription.findUniqueOrThrow({ where: { id: reused.subscription.id } })).resolves.toMatchObject({ status: "active" });
+    // No first-payment commission, so no renewal either (existing rule),
+    // even for a monthly fee whose checkout starts after the resume.
+    const reusedJanuary = await issueInvoice(reused.vendor.id, "2027-01");
+    await paid(reused.vendor.id, await invoiceCheckout(reused.vendor.id, reusedJanuary), reusedJanuary.totalCents, "2027-02-05T03:00:00.000Z");
+    expect(await commissionsOf(reused.vendor.id)).toEqual([]);
+
+    // (b) The vendor chooses another plan after the resume: a new checkout,
+    // created after the resume, earns the first payment and later renewals.
+    const fresh = await referredVendor(referrer);
+    await stop(fresh.vendor.id);
+    await resume(fresh.vendor.id);
+    await db.vendorSubscription.update({ where: { id: fresh.subscription.id }, data: { status: "payment_superseded" } });
+    const plan = await db.billingPlan.create({ data: { code: `stop-fresh-${randomUUID()}`, name: "Fresh plan", monthlyPriceCents: PLAN_PRICE_CENTS } });
+    planIds.push(plan.id);
+    const newSubscription = await db.vendorSubscription.create({ data: { vendorId: fresh.vendor.id, planId: plan.id, paymentMode: "platform", status: "pending_payment" } });
+    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, {
+      clickId: fresh.click.id, subscriptionId: newSubscription.id, buyer: { userId: fresh.owner.id, vendorId: fresh.vendor.id },
+    }), SERIALIZABLE);
+    const newOrder = await planCheckout(fresh.vendor.id, plan.id, newSubscription.id);
+    await paid(fresh.vendor.id, newOrder, PLAN_PRICE_CENTS, "2026-12-20T03:00:00.000Z");
+    const freshJanuary = await issueInvoice(fresh.vendor.id, "2027-01");
+    await paid(fresh.vendor.id, await invoiceCheckout(fresh.vendor.id, freshJanuary), freshJanuary.totalCents, "2027-02-05T03:00:00.000Z");
+    expect((await commissionsOf(fresh.vendor.id)).map((row) => [row.kind, row.serviceMonthKey, row.commissionAmountCents, row.ownerUserId])).toEqual([
+      ["first_payment", "2026-12", COMMISSION_CENTS, referrer.user.id],
+      ["renewal", "2027-01", COMMISSION_CENTS, referrer.user.id],
+    ]);
+    // The superseded checkout opened before the stop stays unpaid.
+    expect(await transactionStatus(fresh.orderNumber)).toBe("pending");
+  });
+
   it("stopped after the first payment: that vendor's renewals stop, the referrer's other vendor keeps earning, a resume earns only on later payments", async () => {
     const referrer = await createReferrer();
     const stopped = await referredVendorWithFirstPayment(referrer, "2026-12-10T03:00:00.000Z");
@@ -348,8 +390,14 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     })).rejects.toThrow(/PlatformReferralVendorStop_resumed_after_check/u);
     await db.platformReferralVendorStop.create({ data: { ...base, reason: "長".repeat(500) } });
     await expect(db.platformReferralVendorStop.create({ data: { ...base, reason: "第二列" } })).rejects.toMatchObject({ code: "P2002" });
-    // The vendor's row goes with the vendor.
     await expect(db.platformReferralVendorStop.count({ where: { vendorId: referred.vendor.id } })).resolves.toBe(1);
+
+    // The vendor's row goes with the vendor (ON DELETE CASCADE). A vendor
+    // without payment rows, so the delete is not blocked by append-only rows.
+    const { vendor: deletable } = await createVendor();
+    await db.platformReferralVendorStop.create({ data: { ...base, vendorId: deletable.id, reason: "刪除商家時一起刪" } });
+    await db.vendor.delete({ where: { id: deletable.id } });
+    await expect(db.platformReferralVendorStop.count({ where: { vendorId: deletable.id } })).resolves.toBe(0);
   });
 
   describe("race with a payment callback (both Serializable)", () => {

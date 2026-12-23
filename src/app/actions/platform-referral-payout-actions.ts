@@ -210,13 +210,14 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
     redirect("/admin/billing/platform-referral-payouts?error=invalid_vendor_stop#referred-vendors");
   }
 
+  let changed = false;
   try {
-    await getDb().$transaction(async (tx) => {
+    changed = await getDb().$transaction(async (tx) => {
       const now = new Date();
       const result = mode === "stop"
         ? await stopPlatformReferralForVendor(tx, { vendorId, reason: reason ?? "", actorId: member.id, now })
         : await resumePlatformReferralForVendor(tx, { vendorId, actorId: member.id, now });
-      if (!result.changed) return;
+      if (!result.changed) return false;
       await tx.auditLog.create({
         data: {
           // Platform record like the other actions here: never shown in the
@@ -234,6 +235,7 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
           after: auditSnapshot({ ...result.after, commissionCount: result.commissionCount }),
         },
       });
+      return true;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof PlatformReferralVendorStopError && error.code === "not_referred") {
@@ -245,5 +247,10 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
     throw error;
   }
 
+  // Review A8 NIT-1: stopping a vendor that is already stopped keeps the
+  // first reason; say so instead of looking like the new reason was saved.
+  if (!changed && mode === "stop") {
+    redirect("/admin/billing/platform-referral-payouts?error=vendor_already_stopped#referred-vendors");
+  }
   redirect(REFERRED_VENDORS_PATH);
 }

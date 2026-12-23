@@ -301,8 +301,9 @@ describe("setPlatformReferralVendorStopAction", () => {
 
   it("does nothing (no write, no audit) when the vendor is already in the requested state", async () => {
     mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
+    // A second stop with a new reason keeps the first reason and says so (review A8 NIT-1).
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "重複送出" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_already_stopped#referred-vendors");
     mocks.stopFindUnique.mockResolvedValueOnce(null);
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
       .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");

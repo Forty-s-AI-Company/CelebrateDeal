@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   payoutFindMany: vi.fn(),
   codeFindMany: vi.fn(),
   attributionFindMany: vi.fn(),
+  stopFindMany: vi.fn(),
+  commissionFindMany: vi.fn(),
   createPlatformReferralPayoutBatchAction: vi.fn(),
   recordPlatformReferralPayoutOutcomeAction: vi.fn(),
 }));
@@ -16,6 +18,8 @@ vi.mock("@/lib/db", () => ({
     platformReferralPayout: { findMany: mocks.payoutFindMany },
     platformReferralCode: { findMany: mocks.codeFindMany },
     platformReferralAttribution: { findMany: mocks.attributionFindMany },
+    platformReferralVendorStop: { findMany: mocks.stopFindMany },
+    platformReferralCommission: { findMany: mocks.commissionFindMany },
   }),
 }));
 vi.mock("@/app/actions/platform-referral-payout-actions", () => ({
@@ -49,6 +53,8 @@ beforeEach(() => {
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.codeFindMany.mockResolvedValue([]);
   mocks.attributionFindMany.mockResolvedValue([]);
+  mocks.stopFindMany.mockResolvedValue([]);
+  mocks.commissionFindMany.mockResolvedValue([]);
   mocks.payoutFindMany.mockResolvedValue([
     payout("ref-pending", "pending"),
     payout("ref-batched", "batched", { payoutBatch: { batchNumber: "PRP-202607-001" } }),
@@ -134,44 +140,126 @@ describe("platform referral payout page source attribution", () => {
     expect(unknown).toContain("平台推薦出款操作未完成");
   });
 
-  it("lists referred vendors once each with their stop state, and offers stop (reason required) or resume", async () => {
+  it("shows a plain message when a stopped vendor is stopped again", async () => {
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({ error: "vendor_already_stopped" }) }));
+    expect(html).toContain("這家商家已經是停止狀態，原因沒有變更。");
+    expect(html).not.toContain("平台推薦出款操作未完成");
+  });
+
+  describe("referred vendors", () => {
     const attribution = (vendorId: string, name: string, stop: Record<string, unknown> | null, createdAt: string) => ({
-      id: `attribution-${vendorId}`,
       createdAt: new Date(createdAt),
-      codeSnapshot: "k7p3mx9qrt",
-      owner: { email: "referrer@example.test" },
+      codeSnapshot: `code-${vendorId}`,
+      owner: { email: `referrer-${vendorId}@example.test` },
       subscription: { vendor: { id: vendorId, name, platformReferralVendorStop: stop } },
     });
-    const stopped = attribution("vendor-stopped", "分身商家", { reason: "推薦人自己的分身", stoppedAt: new Date("2026-12-22T00:00:00.000Z"), resumedAt: null }, "2026-12-01T00:00:00.000Z");
-    // The first query is the newest attributions, the second every stopped vendor.
-    mocks.attributionFindMany
-      .mockResolvedValueOnce([
-        attribution("vendor-normal", "照常商家", null, "2026-12-20T00:00:00.000Z"),
-        attribution("vendor-resumed", "恢復商家", { reason: "已查明", stoppedAt: new Date("2026-12-10T00:00:00.000Z"), resumedAt: new Date("2026-12-12T00:00:00.000Z") }, "2026-12-05T00:00:00.000Z"),
-        stopped,
-      ])
-      .mockResolvedValueOnce([stopped]);
+    const stopRow = (vendorId: string, name: string, reason: string, resumedAt: string | null) => ({
+      reason,
+      stoppedAt: new Date("2026-12-10T00:00:00.000Z"),
+      resumedAt: resumedAt ? new Date(resumedAt) : null,
+      vendor: { id: vendorId, name },
+    });
+    // Stop rows: stopped now (one only reachable through an older attribution,
+    // one with commissions but no attribution), then resumed (one among the
+    // newest selections, one not).
+    const stops = [
+      stopRow("vendor-stopped", "分身商家", "推薦人自己的分身", null),
+      stopRow("vendor-commission-only", "只有佣金商家", "只有佣金的停止原因", null),
+      stopRow("vendor-resumed", "恢復商家", "已查明", "2026-12-12T00:00:00.000Z"),
+      stopRow("vendor-old-resumed", "早期恢復商家", "早期已查明", "2026-12-11T00:00:00.000Z"),
+    ];
+    const recent = [
+      attribution("vendor-normal", "照常商家", null, "2026-12-20T00:00:00.000Z"),
+      attribution("vendor-resumed", "恢復商家", { reason: "已查明", stoppedAt: new Date("2026-12-10T00:00:00.000Z"), resumedAt: new Date("2026-12-12T00:00:00.000Z") }, "2026-12-05T00:00:00.000Z"),
+    ];
+    const older = [
+      attribution("vendor-stopped", "分身商家", null, "2026-06-01T00:00:00.000Z"),
+      attribution("vendor-old-resumed", "早期恢復商家", null, "2026-05-01T00:00:00.000Z"),
+    ];
+    const commissions = [{ vendorId: "vendor-commission-only", codeSnapshot: "code-commission", owner: { email: "commission-referrer@example.test" } }];
 
-    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+    it("lists every vendor with a stop row once, stopped first, and offers stop (reason required) or resume", async () => {
+      mocks.stopFindMany.mockResolvedValueOnce(stops);
+      mocks.attributionFindMany.mockResolvedValueOnce(recent).mockResolvedValueOnce(older);
+      mocks.commissionFindMany.mockResolvedValueOnce(commissions);
 
-    expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 200 }));
-    expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      where: { subscription: { vendor: { platformReferralVendorStop: { is: { resumedAt: null } } } } },
-      take: 200,
-    }));
-    expect(html).toContain("被推薦商家");
-    expect(html).toContain('id="referred-vendors"');
-    expect(html.match(/分身商家/gu)?.length).toBeGreaterThanOrEqual(1);
-    expect(html.match(/name="vendorId" value="vendor-stopped"/gu)).toHaveLength(1);
-    expect(html).toContain("已停止");
-    expect(html).toContain("推薦人自己的分身");
-    expect(html).toContain("照常");
-    expect(html).toContain("恢復商家");
-    expect(html).toContain('name="mode" value="resume"');
-    expect(html.match(/name="mode" value="stop"/gu)).toHaveLength(2);
-    expect(html.match(/<input required="" maxLength="500" placeholder="停止原因（必填）"[^>]*name="reason"\/>/gu)).toHaveLength(2);
-    expect(html).toContain("停止推薦佣金");
-    expect(html).toContain("已記帳的佣金與出款不會變動");
-    expect(html).toContain("停止期間的月份不補發");
+      const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+      expect(mocks.stopFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        orderBy: [{ resumedAt: { sort: "desc", nulls: "first" } }, { stoppedAt: "desc" }, { id: "desc" }],
+        take: 200,
+      }));
+      expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 200 }));
+      // One query for all stopped vendors missing from the newest selections, not one per vendor.
+      expect(mocks.attributionFindMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        where: { subscription: { vendorId: { in: ["vendor-stopped", "vendor-commission-only", "vendor-old-resumed"] } } },
+        take: 200,
+      }));
+      expect(mocks.attributionFindMany).toHaveBeenCalledTimes(2);
+      expect(mocks.commissionFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        where: { vendorId: { in: ["vendor-commission-only"] } },
+        take: 200,
+      }));
+
+      expect(html).toContain("被推薦商家");
+      expect(html).toContain('id="referred-vendors"');
+      for (const vendorId of ["vendor-stopped", "vendor-commission-only", "vendor-resumed", "vendor-old-resumed", "vendor-normal"]) {
+        expect(html.match(new RegExp(`name="vendorId" value="${vendorId}"`, "gu"))).toHaveLength(1);
+      }
+      // Stopped now first, then the newest selections, then other resumed vendors.
+      const order = ["分身商家", "只有佣金商家", "照常商家", "恢復商家", "早期恢復商家"].map((name) => html.indexOf(`>${name}<`));
+      expect(order.every((index) => index >= 0)).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      // A vendor with only commissions can still be resumed, with its code and referrer from the commission.
+      expect(html).toContain("code-commission");
+      expect(html).toContain("commission-referrer@example.test");
+      expect(html).toContain("只有佣金的停止原因");
+      expect(html).toContain("code-vendor-stopped");
+      expect(html).toContain("推薦人自己的分身");
+      expect(html).toContain("已停止");
+      expect(html).toContain("照常");
+      expect(html.match(/name="mode" value="resume"/gu)).toHaveLength(2);
+      expect(html.match(/name="mode" value="stop"/gu)).toHaveLength(3);
+      expect(html.match(/<input required="" maxLength="500" placeholder="停止原因（必填）"[^>]*name="reason"\/>/gu)).toHaveLength(3);
+      expect(html).toContain("停止推薦佣金");
+      expect(html).toContain("已記帳的佣金與出款不會變動");
+      expect(html).toContain("停止期間的月份不補發");
+      // Review A8 MINOR-1: a checkout created before the resume never earns, even when reused.
+      expect(html).toContain("恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）");
+      expect(html).toContain("不是金流回報的付款時間");
+    });
+
+    it("skips the follow-up queries when the newest selections cover every stop row", async () => {
+      mocks.stopFindMany.mockResolvedValueOnce([stopRow("vendor-resumed", "恢復商家", "已查明", "2026-12-12T00:00:00.000Z")]);
+      mocks.attributionFindMany.mockResolvedValueOnce(recent);
+
+      const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+      expect(mocks.attributionFindMany).toHaveBeenCalledTimes(1);
+      expect(mocks.commissionFindMany).not.toHaveBeenCalled();
+      expect(html.match(/name="vendorId" value="vendor-resumed"/gu)).toHaveLength(1);
+    });
+
+    it("runs one query at a time (staging's pool has a single connection, review A8 MINOR-2)", async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const slow = <T,>(value: T) => async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        inFlight -= 1;
+        return value;
+      };
+      mocks.payoutFindMany.mockImplementationOnce(slow([]));
+      mocks.codeFindMany.mockImplementationOnce(slow([]));
+      mocks.stopFindMany.mockImplementationOnce(slow(stops));
+      mocks.attributionFindMany.mockImplementationOnce(slow(recent)).mockImplementationOnce(slow(older));
+      mocks.commissionFindMany.mockImplementationOnce(slow(commissions));
+
+      await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) });
+
+      expect(mocks.commissionFindMany).toHaveBeenCalledTimes(1);
+      expect(maxInFlight).toBe(1);
+    });
   });
 });
