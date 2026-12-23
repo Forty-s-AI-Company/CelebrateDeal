@@ -85,6 +85,31 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 - 處理方式：用 `eventId`／`orderNumber` 在後台找到交易，向 PayUni 查實際付款狀態；已付款就人工補庫存或走退款，並在付款事件 SOP 記錄。
 - **`exhausted` 的已付款事件（金流資金審查 F-5，暫時性故障用完重試）**：不必改資料庫。`PAYMENT_RECONCILE_ENABLED=true` 時，補單排程查到 PayUni 已付款且金額相符就會自動重新入帳（AuditLog `payment_webhook_exhausted_recovered`）。沒開補單、或想立即處理時：平台財務到 `/admin/billing/webhooks/<eventId>`，先在 PayUni 後台確認已付款且金額相符，勾選確認後按「重新入帳」（需 15 分鐘內的 MFA 驗證，會寫稽核紀錄）。兩者都走一般入帳流程；商品已售完或訂單已過期時照晚到付款規則建立售完退款工作，不會直接開通。金額或商家對不上時不會入帳，頁面會說明原因；交易已經入帳（已付款、部分退款、已退款）時頁面不顯示按鈕，只說明已入帳。看到 AuditLog `payment_webhook_exhausted_recovery_post_commit_failed`（或告警 `exhausted_recovery_post_commit`）表示款項已入帳、只有入帳後的步驟（例如電子發票）失敗：不要再重新入帳，請工程確認後續步驟。細節見 `docs/domain-workflows.md`〈付款通知遺失時的主動查詢（A-2 05）〉的「重試用盡的已付款事件」。
 
+#### webhook-retry 回應裡的 `inventory`（釋放過期庫存保留，A18-07）
+
+每次執行先釋放過期的庫存保留，回應的 `inventory` 物件：
+
+| 欄位 | 意思 |
+|---|---|
+| `examined` | 這一輪決定的列數，包含被保留的列 |
+| `released` | 釋放回庫存的列數 |
+| `committed` | 交易其實已付款、改成已使用的列數 |
+| `held` | 因人工對帳保留而不釋放的列數，等財務結案 |
+| `heldForPaidWebhook` | 有已驗章、等待中的已付款通知（72 小時內有變動）而不釋放的列數 |
+| `deferred` | 已讀到、但因 60 秒期限或每輪 100 列用完而留給下一輪的列數 |
+| `holdBacklog` | `held + heldForPaidWebhook` 達到 100 時為 `true` |
+
+- **為什麼要保留**：買家準時付款、但已付款通知暫時處理失敗在等重試時，如果保留到期被釋放、庫存被別人買走，重試時準時付款的買家會被記成售完。所以這筆付款有「已驗章的已付款通知還沒有結果」（狀態 `received`／`retrying`／`failed`／`exhausted`，且 72 小時內有變動）時，這一輪不釋放。
+- **72 小時內沒有任何變動**時照舊釋放；之後若再入帳，走晚到付款流程（重新取得庫存，或售完並建立退款工作）。
+- 被保留的列不佔每輪 100 列的名額；一輪最多讀 500 列，保留的列超過 500 時，更後面的到期保留這一輪不會被釋放。
+- **什麼算異常**：
+  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention`（fingerprint `webhook-retry-requires-attention`，tag `reason=inventory_hold_backlog`，extra 只有計數）。
+  - `heldForPaidWebhook` 連續好幾輪大於 0、數字不降：已付款通知卡住了，到 Webhook 對帳中心找狀態為 `received`、`failed`、`exhausted` 的已付款事件，照上面 `exhausted` 的做法處理。
+  - `held` 持續增加：人工對帳的案件堆積。
+  - `deferred` 一直大於 0：清理跑不完。
+- `heldForPaidWebhook` 短暫大於 0 是正常的（通知正在重試）。
+- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。告警把兩種保留都算進去；人工對帳案件長期超過 100 筆時，這個告警會每 5 分鐘送到同一個 Sentry issue，直到案件降到 100 筆以下。
+
 ### 3.2 webhook-retry 回應裡的 `paymentPaidCatchup`（Q-10）
 
 job 最後一段補跑 `payment_paid` 自動化，結果放在回應的 `paymentPaidCatchup`，不影響 HTTP 狀態碼：

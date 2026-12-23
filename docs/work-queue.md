@@ -352,8 +352,35 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 7 | A17-07 | 課程付款講師或推廣者不符時講師全拿（R1／R2） | 已完成 [#888](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/888) |
 | 8 | A17-08 | 關閉團隊上線佣金（D-35） | 已完成 [#889](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/889) |
 | 9 | A17-09 | 自助平台推薦頁 `/referrals`（migration `selfServeOwnerUserId`） | 已完成 [#892](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/892)；staging e92a2775 已用 owner 帳號實測。後續：R-2 管理清單沒有搜尋、R-4 舊免費方案歸因可能擋住「從未付費」的商家 |
-| 10 | A17-10 | 平台推薦續費佣金＋修 R-1（換方案時歸因掉失） | 分支 `ai/platform-referral-renewal`（e3270aa6）已審查、本機驗證通過，待 CI 窗口合併。正式撥款前要補「只停一家商家推薦佣金」的管理員工具；正式站部署前要再跑一次唯讀前置 SQL（需 owner 授權） |
+| 10 | A17-10 | 平台推薦續費佣金＋修 R-1（換方案時歸因掉失） | 已移到 A18-05 合併；「只停一家商家推薦佣金」的管理員工具見 A18-06 |
 | 11 | A17-11 | 視覺改版第一批、直播列表依專案篩選 | 已完成 [#877](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/877)、[#879](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/879)、[#880](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/880) |
+
+## A18. 第十八批（2026-12-23，上線複查與修正）
+
+來源：`/loop 目前已經可以上線了嗎？` 的上線複查（表 A：A1～A8）與付款關卡簽核（`docs/review-2026-12/g0-payment-gates-signoff-20261223.md`）。高風險項皆經獨立審查；審查報告在本機 `docs/review-2026-12/a17-*.md`（檔名沿用 a17 前綴）。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A18-01 | 上線文件更正（複查 A1～A4、B8、B9）：切換手冊、環境變數清單 K 節、回滾說法、`uptime-monitoring.md`、`staging-backup-recovery.yml` 標 RETIRED | {{PR_DOCS}} |
+| 2 | A18-02 | 付款關卡 G-0.2／G-0.3 獨立簽核；正式站必須排 `webhook-retry`；Sentry 規則改五個付款 fingerprint | {{PR_DOCS}}（文件）。簽核為唯讀審查，沒有重跑測試 |
+| 3 | A18-03 | 月費帳單 7 天繳費期限、延後開立從建立日起算（複查 A6） | [#896](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/896)。已知限制：`dueAt` 存 UTC 00:00，見 `docs/domain-workflows.md` |
+| 4 | A18-04 | 平台作廢已鎖定推廣佣金時重算待出款（複查 A7、PAY-07）；拒付未結不可作廢；總覽頁錯誤訊息；退款記帳死結重試 | [#897](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/897) |
+| 5 | A18-05 | 平台推薦續費佣金＋修 R-1（原 A17-10） | [#895](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/895)。正式站部署前要再跑一次唯讀前置 SQL（需 owner 授權） |
+| 6 | A18-06 | 只停一家被推薦商家的推薦佣金（複查 A8；migration `20261223100000_platform_referral_vendor_stop`） | [#899](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/899)。先套 migration 再部署程式 |
+| 7 | A18-07 | 已付款通知等待重試時不釋放庫存保留（簽核 MINOR-1）＋ PayUni 形狀的售完 DB 測試（MINOR-4） | [#898](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/898)。`webhook-retry` 回應多 `inventory.heldForPaidWebhook` |
+| 8 | A18-08 | Dependabot：production 6 項、development 4 項 | #893、#894 |
+
+驗證：{{VERIFY}}
+
+後續（不擋上線）：
+
+- 複查表 B：B1 逾期訂單結果頁「重新付款」（開始收費前）、B2 課程結帳凍結推廣比例、B3 月結 UTC 切月（等會計師）、B4 真正移除 `staging-backup-recovery.yml` 與 `scripts/staging-backup-recovery-workflow.test.mjs`、`package.json` 的 `secure:staging:contract`、B6 「清倉限時」範本文字、B7 Sentry `Invalid forward reference`（Vercel Skew Protection）、B10 公開報名表 Turnstile。
+- `src/lib/env.ts:633`、`:787` 的錯誤訊息仍提到 Cloudflare WAF。
+- 簽核 MINOR-2：過期表單重送沒有年齡檢查（`checkout/route.ts:835-856`，等 Sandbox 驗證）。
+- A18-03：期限改存台灣時間當日 23:59:59.999（做逾期停權、催繳、通知之前）。
+- A18-04：先作廢後收到拒付時出款一直衝突；作廢後金額為 0 的待出款；平台在商家轉帳後作廢時通知商家；已出款佣金的追回流程；稽核紀錄在交易提交後才寫；`payuni-refund-eligibility.ts:63-71` 把沒有 `code` 的 Prisma 衝突轉成業務拒絕；拒付回呼與作廢同時到達的併發 DB 測試。
+- A18-06：讓「恢復後沿用舊結帳付款」也能計算推薦佣金，需要在 `PaymentTransaction` 加伺服器入帳時間欄位（migration）；停止列超過 200 筆時較早恢復的商家會掉出管理清單；`PRISMA_INVARIANTS.md` 的 model／migration 數量過時。
+- A18-07：釋放迴圈的條件也檢查 60 秒期限；`InventoryReservation (status, expiresAt, id)` 索引（migration）；等待已付款通知的列不開交易；同一筆訂單 paid 等重試時又處理成功一筆 failed 通知會釋放保留（PayUni 是否會這樣送未驗證）；`inventory_hold_backlog` 告警在人工對帳案件長期 ≥100 筆時會持續送出。
 
 ## B. 需要 owner 先做產品決定
 
