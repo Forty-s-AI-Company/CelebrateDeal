@@ -18,7 +18,7 @@ GitHub Actions 的 `*/5 * * * *` 排程實測約每 2～5 小時才跑一次（1
 |---|---|---|---|
 | email-deliveries | `POST /api/jobs/email-deliveries` | 交易信、開播提醒、直播後追蹤、學員通知、LINE 物化與派送、報名重試草稿清理 | 啟用 |
 | line-notifications | `POST /api/cron/line-notifications` | 推進 LINE outbox（有 claim lease，不會重送） | 啟用 |
-| webhook-retry | `POST /api/jobs/webhook-retry` | 先釋放過期庫存保留，再重試失敗的付款 webhook（金流路徑，單次最長約 300 秒） | 啟用（Production 受 B03-07 gate 限制，見 §8） |
+| webhook-retry | `POST /api/jobs/webhook-retry` | 先釋放過期庫存保留，再重試失敗的付款 webhook（金流路徑，單次最長約 300 秒） | 啟用（Production 亦需啟用，B03-07 已完成） |
 | payment-reconcile | `POST /api/jobs/payment-reconcile` | PayUni 付款通知遺失時主動查詢並補單（A-2 05；每輪最多 20 筆、40 秒後不再開始新的查詢） | 啟用（staging；實際查詢另需 Vercel 環境變數 `PAYMENT_RECONCILE_ENABLED=true`，沒設時回 200 `skipped`；Production 需 owner 同意） |
 | stream-ready-sync | `POST /api/jobs/stream-ready-sync` | Cloudflare Stream 影片就緒備援（A4-04）：webhook 沒送到時，主動查詢上傳後 5 分鐘到 24 小時仍未就緒的影片，每輪最多 10 次查詢、30 秒後不再開始新的查詢，每支影片依上傳時間退避；查到就緒時走與 webhook 相同的寫入程式 | 啟用（沒設定 Cloudflare Stream 時回 200 `skipped`；Cloudflare Worker 要重新部署才會呼叫） |
 | live-media | `POST /api/cron/live-media` | 瀏覽器直播媒體清理；封測隱藏瀏覽器直播（D-09），**不要建立**，否則每次回 503 | 不啟用 |
@@ -217,7 +217,7 @@ export default {
 ### Production 的注意事項
 
 - Production 上線時要另外建一組指向 Production 主機的觸發器，使用 **Production 自己的** `JOB_SECRET`（O-6(b)：不可與 Preview 相同）。runner 與 `scheduled-jobs.yml` 目前只打 staging。
-- **webhook-retry 在 Production 受 B03-07 gate 限制**（付款事實先記帳、庫存不足標記超賣並建立退款或工單；`TradeLExpireSec` ≤ 保留 TTL）：該 gate 完成前，Production 不要建立 `webhook-retry` 的排程。
+- **webhook-retry 在 Production 要建立排程**：B03-07（付款事實先記帳、庫存不足標記超賣並建立退款工作；`TradeLExpireSec` ≤ 保留 TTL）已完成並於 2026-12-23 簽核（`docs/review-2026-12/g0-payment-gates-signoff-20261223.md`）。不建立的話，沒付款的結帳不會釋放庫存保留。
 - Vercel Cron（方案 C）只在 Production 且 Pro 方案才適用；若 owner 在 Production 選它，頻繁工作可縮到 `*/5 * * * *`（`scheduled-jobs-runbook.md` §4）。
 
 ## 9. 需要 owner 補的資料

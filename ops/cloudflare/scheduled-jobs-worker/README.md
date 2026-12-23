@@ -65,7 +65,7 @@
 
 **上線前要先確認兩件事（需 owner 同意）**
 
-- `webhook-retry` 受 B03-07 gate 限制（見 `docs/launch/scheduled-jobs-runbook.md` §3.1、`production-cutover-runbook.md` G-0.2）。它同時負責釋放過期的庫存保留，不呼叫它，沒付款的結帳會一直佔著庫存。若 gate 還沒確認完成，把 `wrangler.toml` 的 `[env.production.vars]` 裡 `SCHEDULED_JOBS_EXCLUDE` 改成 `"webhook-retry"` 再部署；確認後改回 `""` 重新部署。
+- `webhook-retry`：B03-07 已完成（見 `docs/launch/scheduled-jobs-runbook.md` §3.1、`production-cutover-runbook.md` G-0.2），`wrangler.toml` 的 `[env.production.vars]` 裡 `SCHEDULED_JOBS_EXCLUDE` 維持 `""`。只有事故處理時才暫時排除；排除期間，沒付款的結帳不會釋放庫存、失敗的付款通知不會自動重試。
 - `payment-reconcile` 只有在 production 的 Vercel 環境變數 `PAYMENT_RECONCILE_ENABLED=true` 時才會真的向 PayUni 查詢並入帳；沒設時照常回 200（`skipped: "disabled"`）。那個開關在 Vercel，要不要開由 owner 決定，不在這裡。
 
 ### 停擺告警（Worker 主動回報）

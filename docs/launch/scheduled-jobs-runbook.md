@@ -16,7 +16,7 @@
 | `/api/jobs/payment-reconcile` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | A-2 05：PayUni 付款通知遺失時主動查詢並補單。掃建立 15 分鐘到 3 天、仍 `pending`／`expired` 的 PayUni 交易，每輪最多 20 筆、商家輪流、40 秒後不再開始新的查詢；查到已付款或失敗就走與回呼相同的入帳路徑。需要人工時看 Sentry `payment-reconcile-manual-review` 與平台後台 webhook 頁的 `needs_manual_reconciliation`（見 `docs/domain-workflows.md`「付款通知遺失時的主動查詢」）。**部署環境要設 `PAYMENT_RECONCILE_ENABLED=true` 才會執行**（Vercel staging 專案的 Preview 環境變數；排程端不用設）；沒設時回 200 `skipped: "disabled"`，什麼都不查。Production 預設關閉，設這個值需 owner 同意 |
 | `/api/jobs/stream-ready-sync` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | A4-04：Cloudflare Stream 影片就緒的備援（webhook 為主；一個 Cloudflare 帳號只能設一個 webhook 網址）。掃上傳（`Video.updatedAt`）後 5 分鐘到 24 小時、`sourceType = cloudflare_stream`、仍 `processing` 且未就緒、有 `cloudflareStreamUid` 的影片，以唯讀 `GET /stream/{uid}` 查詢；依上次查詢時間由舊到新、商家輪流，每輪最多 10 次查詢、30 秒後不再開始新的查詢、單次 8 秒；每支影片依上傳時間退避（1 小時內每輪、6 小時內約 30 分鐘、之後約 2 小時，計數在 `AccountRateLimitBucket`）。只有 Cloudflare 回 `readyToStream: true` 才寫回，走與 webhook 相同的程式（`src/lib/cloudflare-stream-video-sync.ts`），並要求影片的現行資產仍是這個上傳；未就緒、錯誤、逾時都不寫。404（上傳未完成或已過期）記 `notFound`、6 小時內不再查、不送 Sentry；其他查詢錯誤每輪彙總送一次 Sentry warning（`stream_ready_sync_job`／`provider_query`，`status` 只有類別與次數）。沒設定 Cloudflare Stream 時回 200 `skipped: "provider_unavailable"`。部署前就卡住超過 24 小時的影片：用 `POST /api/admin/ops/cloudflare/stream-ready-sync`（`JOB_SECRET`，`{"maxAgeHours":720}`）手動補跑，步驟見 `docs/operations/stream-signed-urls-plan.md` §9.1 |
 | `/api/cron/live-media` | 需開啟 | 每 5 分鐘 | POST＋`JOB_SECRET`（新增）／GET＋`CRON_SECRET` | 只在 `vars.SCHEDULED_JOBS_ENABLE_LIVE_MEDIA=true` 時排程。瀏覽器直播封測隱藏（D-09），未設定 `CELEBRATEDEAL_MEDIA_ORIGIN` 時固定回 503，預設排程會讓每次執行都標紅 |
-| `/api/jobs/billing-cycle` | **需開啟** | 每日 01:22（台灣） | POST＋`JOB_SECRET`／GET＋`CRON_SECRET`（新增） | 只在 `vars.SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` 時排程，`all` 也一樣；單選 `billing-cycle` 的手動 dispatch 才會直接執行。這個 job 會重算未鎖定月份的 draft 結算，並替每個 active 訂閱 upsert `issued` 月費帳單；因為帳單在 `dueAt <= now` 才產生，同一次執行結尾就會被標成 `overdue`（既有問題，另案處理）。封測期間 billing 隱藏（D-02、D-16），所以預設關閉。不會扣款（`automaticCharges: 0`） |
+| `/api/jobs/billing-cycle` | **需開啟** | 每日 01:22（台灣） | POST＋`JOB_SECRET`／GET＋`CRON_SECRET`（新增） | 只在 `vars.SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` 時排程，`all` 也一樣；單選 `billing-cycle` 的手動 dispatch 才會直接執行。這個 job 會重算未鎖定月份的 draft 結算，並替每個 active 訂閱 upsert `issued` 月費帳單；帳單在帳單日開立，繳費期限（`dueAt`）是開立日加 7 天（`INVOICE_PAYMENT_TERM_DAYS`），排程只把超過繳費期限仍為 `issued` 的帳單標成 `overdue`（2026-12-23 修正「開立當下就逾期」；舊版留下、繳費期限還沒過的 `overdue` 帳單，重新產生時會回到 `issued`）。帳單延後開立時（排程停擺後補跑、月結被擋、管理員手動補產生），繳費期限改從帳單實際建立那天起算 7 天，不會一建立就逾期；`overdue` 目前只影響顯示。封測期間 billing 隱藏（D-02、D-16），所以預設關閉。不會扣款（`automaticCharges: 0`） |
 | `/api/jobs/electronic-invoices` | 是 | 每日 01:22（台灣） | POST＋`JOB_SECRET`／GET＋`CRON_SECRET`（新增） | fiscal adapter 未接時回 202，視為成功 |
 | `/api/jobs/video-deletion-retry` | 是 | 每日 01:22（台灣） | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | A9-06：重試卡在「刪除中」的影片永久刪除。資格：進入刪除超過 1 小時（或重試紀錄的 `nextAttemptAt` 已到）；每輪最多 20 支；失敗後退避 1h、2h、4h…（上限 24h）；第 6 次失敗標記「自動重試已用盡」（影片列表顯示、稽核 `video_delete_retry_exhausted`、營運告警），回應 `exhausted` 大於 0 時 runner 會標示需要人工查看。不會刪除沒被商家確認過的影片 |
 | `/api/cron/data-retention` | **需開啟** | 每日 01:22（台灣） | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | F-070 保存期限清理：WebhookEvent 原始 payload、AnalyticsEvent、AuditLog IP，以及（A8-06）建立與到期都超過 24 小時的 Email 一次性驗證碼列。只在 `vars.SCHEDULED_JOBS_ENABLE_DATA_RETENTION=true` 時排程，`all` 也一樣；部署環境另須設定 `DATA_RETENTION_ENABLED=true`，否則 endpoint 只回 `skipped`、不寫資料。保存天數由 `DATA_RETENTION_*_DAYS` 決定（預設 180／365／365，待 owner 依律師建議訂定），設定不合法時回 503 不清理。回應 `remaining=true` 代表當次達批次上限，隔天會接續 |
@@ -77,13 +77,38 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 
 ### 3.1 webhook-retry 的人工處理訊號（B03-07）
 
-排程啟用後，保留超過 30 分鐘的庫存會被釋放、交易改成 `expired`。若 PayUni 之後才送來 `paid` 而商品已售完，`InventoryUnavailableError` 會讓整筆付款處理 rollback，重試 5 次後變成 `exhausted`：**買家已付款，訂單卻停在未付**。目前的最小保護：
+排程啟用後，保留超過 30 分鐘的庫存會被釋放、交易改成 `expired`。若 PayUni 之後才送來 `paid` 而商品已售完：A7（#767）起，晚到的 `paid` **先記帳**（交易記為 paid、訂單維持逾期、建立 `manual:oversold:<交易 id>` 待退款工作並發 Sentry `payment-oversold-after-expiry`），不再因 `InventoryUnavailableError` rollback（2026-12-23 簽核，`docs/review-2026-12/g0-payment-gates-signoff-20261223.md`）。以下是 webhook 重試本身的人工處理訊號：
 
 - 每次重試遇到售完、或事件進入 `exhausted`，都會以 **error 等級**送出 Sentry 訊息 `webhook_retry_requires_attention`，tag `reason` 是 `inventory_unavailable` 或 `exhausted`，extra 只有內部 `eventId` 與 `orderNumber`（不含買家資料、payload 或 provider 訊息）。
-- `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。
+- `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。**A7 之後 paid 路徑不再丟 `InventoryUnavailableError`，所以 `inventory_unavailable` 告警與 `inventoryUnavailable` 計數實際上不會再大於 0**；售完的訊號改看 Sentry `payment-oversold-after-expiry`（或 `payment-paid-order-cancelled`）與 Webhook 對帳中心的待人工對帳。
 - owner 需在 staging 的 Sentry 專案為 `webhook_retry_requires_attention` 建立告警規則（通知到值班信箱或 Slack）。
 - 處理方式：用 `eventId`／`orderNumber` 在後台找到交易，向 PayUni 查實際付款狀態；已付款就人工補庫存或走退款，並在付款事件 SOP 記錄。
 - **`exhausted` 的已付款事件（金流資金審查 F-5，暫時性故障用完重試）**：不必改資料庫。`PAYMENT_RECONCILE_ENABLED=true` 時，補單排程查到 PayUni 已付款且金額相符就會自動重新入帳（AuditLog `payment_webhook_exhausted_recovered`）。沒開補單、或想立即處理時：平台財務到 `/admin/billing/webhooks/<eventId>`，先在 PayUni 後台確認已付款且金額相符，勾選確認後按「重新入帳」（需 15 分鐘內的 MFA 驗證，會寫稽核紀錄）。兩者都走一般入帳流程；商品已售完或訂單已過期時照晚到付款規則建立售完退款工作，不會直接開通。金額或商家對不上時不會入帳，頁面會說明原因；交易已經入帳（已付款、部分退款、已退款）時頁面不顯示按鈕，只說明已入帳。看到 AuditLog `payment_webhook_exhausted_recovery_post_commit_failed`（或告警 `exhausted_recovery_post_commit`）表示款項已入帳、只有入帳後的步驟（例如電子發票）失敗：不要再重新入帳，請工程確認後續步驟。細節見 `docs/domain-workflows.md`〈付款通知遺失時的主動查詢（A-2 05）〉的「重試用盡的已付款事件」。
+
+#### webhook-retry 回應裡的 `inventory`（釋放過期庫存保留，A18-07）
+
+每次執行先釋放過期的庫存保留，回應的 `inventory` 物件：
+
+| 欄位 | 意思 |
+|---|---|
+| `examined` | 這一輪決定的列數，包含被保留的列 |
+| `released` | 釋放回庫存的列數 |
+| `committed` | 交易其實已付款、改成已使用的列數 |
+| `held` | 因人工對帳保留而不釋放的列數，等財務結案 |
+| `heldForPaidWebhook` | 有已驗章、等待中的已付款通知（72 小時內有變動）而不釋放的列數 |
+| `deferred` | 已讀到、但因 60 秒期限或每輪 100 列用完而留給下一輪的列數 |
+| `holdBacklog` | `held + heldForPaidWebhook` 達到 100 時為 `true` |
+
+- **為什麼要保留**：買家準時付款、但已付款通知暫時處理失敗在等重試時，如果保留到期被釋放、庫存被別人買走，重試時準時付款的買家會被記成售完。所以這筆付款有「已驗章的已付款通知還沒有結果」（狀態 `received`／`retrying`／`failed`／`exhausted`，且 72 小時內有變動）時，這一輪不釋放。
+- **72 小時內沒有任何變動**時照舊釋放；之後若再入帳，走晚到付款流程（重新取得庫存，或售完並建立退款工作）。
+- 被保留的列不佔每輪 100 列的名額；一輪最多讀 500 列，保留的列超過 500 時，更後面的到期保留這一輪不會被釋放。
+- **什麼算異常**：
+  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention`（fingerprint `webhook-retry-requires-attention`，tag `reason=inventory_hold_backlog`，extra 只有計數）。
+  - `heldForPaidWebhook` 連續好幾輪大於 0、數字不降：已付款通知卡住了，到 Webhook 對帳中心找狀態為 `received`、`failed`、`exhausted` 的已付款事件，照上面 `exhausted` 的做法處理。
+  - `held` 持續增加：人工對帳的案件堆積。
+  - `deferred` 一直大於 0：清理跑不完。
+- `heldForPaidWebhook` 短暫大於 0 是正常的（通知正在重試）。
+- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。告警把兩種保留都算進去；人工對帳案件長期超過 100 筆時，這個告警會每 5 分鐘送到同一個 Sentry issue，直到案件降到 100 筆以下。
 
 ### 3.2 webhook-retry 回應裡的 `paymentPaidCatchup`（Q-10）
 
@@ -94,7 +119,7 @@ job 最後一段補跑 `payment_paid` 自動化，結果放在回應的 `payment
 - `{ "failed": true }`：整段補跑丟錯（例如資料庫查詢失敗），HTTP 仍是 200，Sentry 有 `source: "webhook_retry_job"`、`operation: "payment_paid_catchup"`。單次可忽略（下一輪重掃，48 小時內的訂單都會再試）；連續數輪出現就要查資料庫或部署。
 - `failed` 計數大於 0 時，Sentry 有 `catchup_rule_failed`；哪條規則、為什麼記在商家後台的執行日誌。
 
-**Production 上線前硬性 gate：B03-07 必修。** 付款事實一律先記帳、不得因庫存 rollback；庫存不足時把訂單標記為超賣並建立退款或人工工單；UPP 的 `TradeLExpireSec` 必須 ≤ 保留 TTL。上述完成前，Production 不得啟用 webhook-retry 排程。
+**B03-07 已完成**（#766／#767／#810，2026-12-23 簽核，見上述報告）：付款事實一律先記帳、不因庫存 rollback；庫存不足時建立退款工作；UPP 的 `TradeLExpireSec`（600 秒）≤ 保留 TTL（30 分鐘）。**Production 要啟用 webhook-retry 排程**：不排的話，沒付款的結帳會一直佔住庫存、失敗的付款通知不會自動重試。
 
 ### 暫停與恢復
 
@@ -105,7 +130,7 @@ job 最後一段補跑 `payment_paid` 自動化，結果放在回應的 `payment
 | repo variable `SCHEDULED_JOBS_HEARTBEAT_ENABLED=true` | 允許 heartbeat 與 `heartbeat-starter` 啟動（預設未設＝關閉） | owner 同意採用 GitHub Actions 過渡方案後再開；見 §3.0 |
 | repo variable `SCHEDULED_JOBS_ENABLE_LIVE_MEDIA=true` | 開始排程 live-media 清理 | browser_live 部署好再開 |
 | repo variable `SCHEDULED_JOBS_ENABLE_DATA_RETENTION=true` | 開始每日執行 data-retention 清理 | owner 依律師建議訂定保存期限、在部署環境設定 `DATA_RETENTION_*_DAYS` 與 `DATA_RETENTION_ENABLED=true` 後再開 |
-| repo variable `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` | 開始每日執行 billing-cycle（開立帳單、標記逾期） | billing 對商家開放、owner 同意後再開；先修「開立當下就逾期」 |
+| repo variable `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` | 開始每日執行 billing-cycle（開立帳單、標記逾期） | billing 對商家開放、owner 同意後再開（「開立當下就逾期」已於 2026-12-23 修正：開立後 7 天才逾期） |
 
 恢復：刪除 `SCHEDULED_JOBS_PAUSED` 或改成 `false`，再用 `workflow_dispatch` 手動跑一次 `all` 確認全部 `ok`。`all` 不會執行 billing-cycle（除非已設 `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true`），也不會執行 live-media（除非已設 `SCHEDULED_JOBS_ENABLE_LIVE_MEDIA=true`）。要單獨驗證 billing-cycle，先確認 owner 同意在 staging 開立帳單，再單選 `billing-cycle` dispatch。
 
