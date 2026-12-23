@@ -3,7 +3,7 @@ import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
 import { captureOperationalError } from "@/lib/monitoring";
 import { paymentPaidCatchupDeadline, runPaymentPaidAutomationCatchup, type PaymentPaidCatchupSummary } from "@/lib/payment-paid-automation-catchup";
-import { processDueWebhookRetries } from "@/lib/webhook-retry";
+import { processDueWebhookRetries, reportInventoryHoldBacklogAlert } from "@/lib/webhook-retry";
 
 // One run releases expired reservations (each row with the 5-attempt
 // EXPIRY_CLEANUP_RETRY budget, and no new row after EXPIRY_CLEANUP_DEADLINE_MS
@@ -101,6 +101,9 @@ async function processWebhookRetryMaintenance() {
   // database, but an inventory fault must not starve payment webhook recovery.
   try {
     inventory = await releaseExpiredInventoryReservations();
+    // A17 review MINOR-2: kept reservations filled a whole pass; a human
+    // should look at the held stock (counts only).
+    if (inventory.holdBacklog) reportInventoryHoldBacklogAlert(inventory);
   } catch (error) {
     failures.push("inventory_cleanup");
     reportMaintenanceFailure(error, "inventory_cleanup");

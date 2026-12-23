@@ -69,6 +69,46 @@ export function reportWebhookRetryAlert(input: {
   }
 }
 
+/** Counts of one expiry pass, as `releaseExpiredInventoryReservations` returns them. */
+type InventoryHoldBacklogCounts = {
+  examined: number;
+  released: number;
+  held: number;
+  heldForPaidWebhook: number;
+  deferred: number;
+};
+
+function safeCount(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * A17 review MINOR-2: error-level alert when the reservations kept `reserved`
+ * in one expiry pass (manual-reconciliation holds plus paid notifications
+ * awaiting an outcome) reached the pass's row limit. Same message and
+ * fingerprint family as the other webhook-retry alerts, reason
+ * `inventory_hold_backlog`, so one Sentry rule covers it. Counts only: no
+ * buyer, payment, order or vendor data.
+ */
+export function reportInventoryHoldBacklogAlert(counts: InventoryHoldBacklogCounts) {
+  try {
+    Sentry.captureMessage("webhook_retry_requires_attention", {
+      level: "error",
+      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog"],
+      tags: { source: "webhook_retry", reason: "inventory_hold_backlog" },
+      extra: {
+        examined: safeCount(counts.examined),
+        released: safeCount(counts.released),
+        held: safeCount(counts.held),
+        heldForPaidWebhook: safeCount(counts.heldForPaidWebhook),
+        deferred: safeCount(counts.deferred),
+      },
+    });
+  } catch {
+    // Alerting must never change the job's outcome.
+  }
+}
+
 type RetryableWebhookEvent = {
   id: string;
   vendorId: string | null;

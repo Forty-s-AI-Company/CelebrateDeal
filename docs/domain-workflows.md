@@ -532,6 +532,26 @@
 
 限制（主對話決定，見 work-queue）：提交後、告警前程序中斷會漏告警（工作仍在 A8 清單）；直播限時名額與晚到付款的關係未涵蓋。（「月結鎖定前不檢查未處理的售完事件」已由 A9-01 補上，見下節。）
 
+### 釋放保留前等待已付款通知（A17，G-0 簽核 MINOR-1）
+
+買家在期限內付款，但已付款通知處理時暫時失敗（例如搶購高峰的連續 Serializable 衝突），事件變成 `failed` 等 webhook-retry 重試。以前這段時間保留若剛好到期，會被釋放、庫存可能被別人買走，重試成功時這位**準時付款**的買家被記成售完並建立退款工作。現在 `releaseExpiredInventoryReservations` 每讀一頁候選就用**一次**查詢（`src/lib/inventory-paid-webhook-hold.ts` 的 `findPaymentsAwaitingPaidWebhook`，走 `WebhookEvent(status, createdAt)` 索引）找出「有等待中的已付款事件」的交易，這些列這一輪不釋放，計入 job 回應的 `inventory.heldForPaidWebhook`（與人工對帳的 `inventory.held` 分開）。
+
+- **哪些事件算等待中**：`eventType = paid`、保存的 `payload.normalized` 也是 paid，狀態是 `received`、`retrying`、`failed` 或 `exhausted`，而且最後一次變動（`updatedAt`）在 72 小時內（`PAID_WEBHOOK_HOLD_MS`）。`processed`、`needs_manual_reconciliation`、`manual_reconciliation_resolved` 與其他狀態都不算。
+  - `received`：建立事件的請求在 claim 前中斷（例如 claim 時連線池逾時、route 回 500）。webhook-retry job 不處理 `received`，但 PayUni 重送與補單排程都會以 `claimPaymentWebhookEvent` 接手入帳，所以和 `failed` 一樣等待（A17 審查 MINOR-1）。
+  - `failed`（還有重試額度）與 `retrying`：每次 claim 與交回都會寫入事件（`updatedAt` 更新），正常重試中的事件不會 72 小時沒有變動；這個上限只防 retry job 一直失敗時永久保留（審查 NIT-1）。
+  - `exhausted`（或 `failed` 已達上限）：沒有自動重試，只能由補單或平台財務重新入帳；每次失敗的重新入帳嘗試也會讓 72 小時重新起算。
+- **比對只用伺服器紀錄**：事件的 provider 與 `normalized.provider` 都要等於交易的 `providerName`，`normalized.orderNumber` 等於交易的訂單編號（`(providerName, orderNumber)` 全域唯一），金額等於交易的 `grossAmountCents`、有帶幣別時等於交易幣別（金額或幣別不符的事件管線一定拒絕，不 hold；金額 0 也不 hold）。事件已寫入的 `vendorId`（處理完才有）或 payload 帶的商家提示只能**排除**：不是這筆交易的商家就不 hold，從不用來找交易。可觸發 hold 的事件只有兩個寫入者：付款回呼 route（先 `verifySignature`、再 `normalizePayload`，簽章錯誤回 401、格式錯誤回 400，都不建事件；PayUni 的拒絕結果走人工對帳事件，`eventType` 是 `manual_reconciliation`）與補單排程（已驗章的 PayUni 交易查詢）。
+- **各終點之後**：入帳成功（重試、PayUni 重送或補單）→ 付款管線本身把保留 `committed`、訂單轉 paid；交給人工對帳（例如舊格式 PayUni 事件）→ 不再因事件 hold，若有 `paymentManualReconciliation` 保留則照舊計入 `held`；用盡後被補單或財務重新入帳 → 同成功；72 小時內沒有任何變動 → 照舊釋放，之後若再入帳就走晚到付款（重新取得庫存，或售完＋退款工作）；非付款事件或金額不符 → 從一開始就不 hold。
+- **為什麼有時間上限**：人工對帳的 hold 沒有期限，因為財務有「結案」動作可以解除；用盡（或停在 `received`、PayUni 不再重送）的已付款事件只能被重新入帳，沒有不入帳就結束的動作，沒有上限的話庫存可能永遠卡住。用盡時已有 Sentry `webhook-retry-requires-attention`（reason `exhausted`）告警，72 小時涵蓋週末。上限過後最壞的結果就是這次修改之前的行為，錢不會遺失。
+- **併發**：判斷在每列的 Serializable 交易**之前**做，只會讓那一列「不寫」；交易內仍先看交易是否已 paid（paid 優先 committed）。所以付款與釋放同時進行時，結果仍是原本兩種之一（付款先提交→交付；釋放先提交→重新取得庫存或售完退款），不會重複還庫存或重複入帳。在那一頁的事件查詢之後才失敗的通知，那一列這一輪就照常被釋放，之後入帳走既有的晚到付款路徑。
+- **每輪名額與掃描上限（A17 審查 MINOR-2）**：被保留的列（人工對帳與等待已付款通知）一直是 `reserved`、`expiresAt` 最早，每輪都會被讀到。為了不讓它們擋住後面的列，釋放改成依 `(expiresAt, id)` 由舊到新分頁讀取（每頁最多 `limit` 列，keyset 分頁不重複），被保留的列**不佔** `limit` 名額；`limit`（預設 100）只算「有嘗試寫入」的列（釋放、轉已使用，或期間被改過而不變）。整輪最多讀 `limit × EXPIRY_CLEANUP_SCAN_FACTOR`（5）＝ 500 列、最多 5 次事件查詢，60 秒期限照舊。人工對帳保留在讀頁時就以交易的 status＋metadata 判斷，不開交易直接計入 `held`（交易內仍會再檢查一次，涵蓋讀頁之後才加上的保留）；這些列也不納入事件查詢，所以舊的人工對帳保留不會把事件查詢的 `createdAt` 下界往前拉（審查 NIT-2），下界只受「這一頁其他列」影響：那些列不是這一輪就釋放，就是對應的事件在 72 小時內有變動（事件查詢另加 `updatedAt > now − 72h`）。例外是同一筆付款的已付款事件一直被重新入帳失敗而不斷更新，這種情況下界仍可能早於 72 小時，但每頁最多 `limit` 筆付款、一輪最多 5 次查詢。
+- **回應欄位**（`inventory`）：`examined` 這一輪決定的列數（含被保留的列）、`released`、`committed`、`held`（人工對帳保留）、`heldForPaidWebhook`（等待已付款通知）、`deferred`（已讀到但因 60 秒期限或 `limit` 用完而留給下一輪的列）、`holdBacklog`（`held + heldForPaidWebhook >= limit` 時為 `true`）。
+- **告警**：`holdBacklog` 為 `true` 時，job route 送一筆 error 等級 Sentry：訊息 `webhook_retry_requires_attention`，fingerprint `["webhook-retry-requires-attention", "inventory_hold_backlog"]`，tag `source=webhook_retry`、`reason=inventory_hold_backlog`，extra 只有計數（`examined`、`released`、`held`、`heldForPaidWebhook`、`deferred`）。告警不改變 job 的回應（仍是 200）。
+- **已知限制**：
+  - 被保留的列超過 500 列（掃描上限）時，更後面的到期保留這一輪不會被讀到，要等保留有結論或下一輪；這時一定已有 `inventory_hold_backlog` 告警。
+  - 同一筆訂單的已付款通知還在等重試時，若又成功處理到一筆付款失敗通知（`failed`，或補單查到失敗），`applyPaymentInventoryTransition` 仍會釋放這筆保留，不受這裡的 hold 影響（審查列為後續；PayUni 會不會在 paid 之後對同一個 `MerTradeNo` 送失敗未驗證）。
+  - webhook-retry job 不會把停在 `received` 的已付款事件轉成 `failed`；PayUni 不再重送、補單又沒開時，只能等 72 小時上限（後續可讓 job 回收並告警）。
+
 ### 售完退款與月結（A9-01）
 
 售完（含 A8-04 已取消訂單收到付款）的款項在收款當月先算成商家營收、金流費與平台費算成商家成本，退款時再扣回。A9-01 讓三種結束方式（平台 PayUni 退款、PayUni 自己送來的全額退款通知、以「已在金流後台全額退款」結案）對商家的月結結果相同，並在退款記帳前擋下月結鎖定。退款記在哪個月份維持 D-32／F-039（審查 MAJOR-1 選 B，主對話 2026-12-09）：記帳當月、跳過已鎖定的月份，不改記到收款月份。
