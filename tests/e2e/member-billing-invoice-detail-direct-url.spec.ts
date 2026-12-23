@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { PrismaClient } from "@prisma/client";
-import { formatCurrency, formatDateTime } from "../../src/lib/format";
+import { formatCurrency, formatDate, formatDateTime } from "../../src/lib/format";
 import { hashPassword } from "../../src/lib/password";
 import { navigateAndAssertDirectUrlGuard } from "./helpers/direct-url-guard";
 import { seedBetaAgreementForLogin } from "./helpers/beta-agreement";
@@ -299,6 +299,8 @@ test("active member is denied a billing invoice detail before params, tenant que
       formatCurrency(invoice.totalCents),
       formatDateTime(invoice.createdAt),
       invoice.dueAt ? formatDateTime(invoice.dueAt) : "",
+      // The invoice pages show the payment deadline as a date only (A6).
+      invoice.dueAt ? formatDate(invoice.dueAt) : "",
       invoice.paidAt ? formatDateTime(invoice.paidAt) : "",
       `/billing/invoices/${invoice.id}`,
     ]).filter(

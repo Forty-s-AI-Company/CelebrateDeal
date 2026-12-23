@@ -4,11 +4,13 @@ const mocks = vi.hoisted(() => ({
   captureOperationalError: vi.fn(),
   processDueWebhookRetries: vi.fn(),
   releaseExpiredInventoryReservations: vi.fn(),
+  reportInventoryHoldBacklogAlert: vi.fn(),
   runPaymentPaidAutomationCatchup: vi.fn(),
 }));
 
 vi.mock("@/lib/webhook-retry", () => ({
   processDueWebhookRetries: mocks.processDueWebhookRetries,
+  reportInventoryHoldBacklogAlert: mocks.reportInventoryHoldBacklogAlert,
 }));
 vi.mock("@/lib/inventory-reservations", () => ({
   releaseExpiredInventoryReservations: mocks.releaseExpiredInventoryReservations,
@@ -84,6 +86,37 @@ describe("POST /api/jobs/webhook-retry", () => {
     });
     expect(mocks.runPaymentPaidAutomationCatchup).toHaveBeenCalledOnce();
     expect(mocks.processDueWebhookRetries).toHaveBeenCalledBefore(mocks.runPaymentPaidAutomationCatchup);
+  });
+
+  it("reports every inventory count, including reservations kept for a pending paid notification (A17)", async () => {
+    const inventory = { examined: 4, released: 1, committed: 0, held: 1, heldForPaidWebhook: 2, deferred: 0, holdBacklog: false };
+    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce(inventory);
+
+    const response = await POST(request(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ ok: true, inventory });
+    expect(mocks.reportInventoryHoldBacklogAlert).not.toHaveBeenCalled();
+  });
+
+  it("alerts once with the pass's counts when kept reservations reach the pass limit, and still answers 200 (A17 review MINOR-2)", async () => {
+    const inventory = { examined: 130, released: 30, committed: 0, held: 40, heldForPaidWebhook: 60, deferred: 0, holdBacklog: true };
+    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce(inventory);
+
+    const response = await POST(request(`Bearer ${jobSecret}`));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ ok: true, inventory });
+    expect(mocks.reportInventoryHoldBacklogAlert).toHaveBeenCalledOnce();
+    expect(mocks.reportInventoryHoldBacklogAlert).toHaveBeenCalledWith(inventory);
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("does not alert when the kept reservations stay below the pass limit", async () => {
+    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce({ examined: 99, released: 0, committed: 0, held: 50, heldForPaidWebhook: 49, deferred: 0, holdBacklog: false });
+
+    expect((await POST(request(`Bearer ${jobSecret}`))).status).toBe(200);
+    expect(mocks.reportInventoryHoldBacklogAlert).not.toHaveBeenCalled();
   });
 
   it("attempts webhook recovery and fails closed when inventory cleanup fails", async () => {
