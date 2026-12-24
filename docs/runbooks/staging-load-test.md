@@ -31,7 +31,7 @@
 
 1. 測試站已經部署到要測的版本（`staging-auto-deploy.yml` 成功）。
 2. `/api/admin/preflight` 的 `rateLimit.provider` 是 `upstash_redis`（`docs/progress-overview.md` 的 owner 待辦第 10 項）。如果還是 `cloudflare_waf`，測試站的 App 不會計數，跑出來的 429 比例沒有意義，請先請 owner 修正。
-3. **確認 staging 與 production 不共用同一個 Upstash 資料庫（由 owner 在 Upstash／Vercel 後台確認），未確認前只能跑觀眾 ≤50 的小規模。** 做法：在 Vercel 分別打開 `celebrate-deal-staging`（Preview）與正式站專案（Production）的環境變數，比對 `UPSTASH_REDIS_REST_URL` 指向的資料庫名稱或主機是否不同（只比對、不要把值貼到任何地方），再到 Upstash 後台確認兩個資料庫是分開的。原因：限流的 key 前綴固定是 `celebratedeal:rl:`、沒有分環境；如果共用，大規模壓測會吃掉正式站的每月額度，額度用完後**正式站**的限流會退回較弱的記憶體備援，而且壓測報告看不出來。確認之前 workflow 的 `upstash_isolated_confirmed` 保持預設 false，程式會拒絕超過 50 位觀眾的設定。
+3. **確認 staging 與 production 不共用同一個 Upstash 資料庫（由 owner 在 Upstash／Vercel 後台確認），未確認前只能跑觀眾 ≤50 的小規模。** 做法：在 Vercel 分別打開 `celebrate-deal-staging`（Preview）與正式站專案（Production）的環境變數，比對 `UPSTASH_REDIS_REST_URL` 指向的資料庫名稱或主機是否不同（只比對、不要把值貼到任何地方），再到 Upstash 後台確認兩個資料庫是分開的。原因：限流與租約的 key 雖然已經分環境（`celebratedeal:<環境>:rl:`、`celebratedeal:<環境>:lease:`，計數不會互相影響），但**每月指令額度是整個資料庫共用的**；如果共用，大規模壓測會吃掉正式站的每月額度，額度用完後**正式站**的限流會退回較弱的記憶體備援，而且壓測報告看不出來。所以 key 分環境不能當成這一項的確認：兩站共用一個資料庫時（免費方案），`upstash_isolated_confirmed` 必須維持 false。確認之前 workflow 的 `upstash_isolated_confirmed` 保持預設 false，程式會拒絕超過 50 位觀眾的設定。
 4. **Upstash 額度**：每位觀眾每分鐘約 33 次請求、約 60 次 Upstash 指令。估算（`plan` 指令會印出來）：
 
    | 規模 | 測試機 | 總請求 | Upstash 指令 |

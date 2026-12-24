@@ -741,6 +741,7 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
 
     describe("on Upstash (A14-02)", () => {
       beforeEach(() => {
+        vi.stubEnv("VERCEL_ENV", undefined);
         vi.stubEnv("RATE_LIMIT_PROVIDER", "upstash_redis");
         vi.stubEnv(["UPSTASH", "REDIS", "REST", "URL"].join("_"), "https://upstash.example.test");
         vi.stubEnv(["UPSTASH", "REDIS", "REST", "TO" + "KEN"].join("_"), ["unit", "credential"].join("-"));
@@ -762,9 +763,9 @@ describe("POST /api/live-admission renewals and transient failures (A12-05)", ()
         expect(command[0]).toBe("EVAL");
         expect(command.slice(2)).toEqual([
           3,
-          expect.stringMatching(/^celebratedeal:rl:live-admission-renewal:viewer-session:[0-9a-f]{32}$/u),
-          "celebratedeal:rl:live-admission-renewal-live:live-1:203.0.113.50",
-          "celebratedeal:rl:live-admission-renewal-ip:203.0.113.50",
+          expect.stringMatching(/^celebratedeal:development:rl:live-admission-renewal:viewer-session:[0-9a-f]{32}$/u),
+          "celebratedeal:development:rl:live-admission-renewal-live:live-1:203.0.113.50",
+          "celebratedeal:development:rl:live-admission-renewal-ip:203.0.113.50",
           "12", "60000", "480", "60000", "600", "60000",
         ]);
       });

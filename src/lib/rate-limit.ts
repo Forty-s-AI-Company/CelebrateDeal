@@ -284,6 +284,29 @@ function boundedBucketKey(scope: string, bucketKey: string) {
     : `${scope}:sha256:${createHash("sha256").update(bucketKey).digest("hex")}`;
 }
 
+export type RateLimitKeyEnvironment = "production" | "preview" | "development";
+
+/**
+ * The environment segment of every Upstash key. Staging (VERCEL_ENV=preview)
+ * and Production share one Upstash database, so without it a staging test
+ * would spend Production's counts and hold its lease slots. Vercel sets
+ * VERCEL_ENV itself; anything else, or nothing, is "development". Only the
+ * key names are separate: the database's command quota is still shared.
+ */
+export function rateLimitKeyEnvironment(): RateLimitKeyEnvironment {
+  const value = process.env.VERCEL_ENV;
+  return value === "production" || value === "preview" ? value : "development";
+}
+
+/**
+ * The full Redis key of a bounded bucket or lease key. Only Upstash sees it:
+ * rateLimitScope, the memory stores and the alerts use the key without this
+ * prefix, so the environment is never taken for a scope.
+ */
+function upstashKey(kind: "rl" | "lease", storeKey: string) {
+  return `celebratedeal:${rateLimitKeyEnvironment()}:${kind}:${storeKey}`;
+}
+
 function scopeStore(scope: string) {
   const existing = scopeStores.get(scope);
   if (existing) return existing;
@@ -460,7 +483,7 @@ async function postUpstash(config: UpstashConfig, command: readonly (string | nu
  * including the first refusal.
  */
 async function upstashDecisions(config: UpstashConfig, checks: readonly ResolvedCheck[]): Promise<RateLimitDecision[]> {
-  const bucketKeys = checks.map(({ identity, key }) => `celebratedeal:rl:${boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)}`);
+  const bucketKeys = checks.map(({ identity, key }) => upstashKey("rl", boundedBucketKey(rateLimitScope(key), `${key}:${identity}`)));
   const limitsAndWindows = checks.flatMap(({ limit, windowMs }) => [String(limit), String(windowMs)]);
   const result = await postUpstash(config, ["EVAL", UPSTASH_RATE_LIMIT_SCRIPT, checks.length, ...bucketKeys, ...limitsAndWindows]);
   if (!Array.isArray(result) || result.length === 0 || result.length % 2 !== 0 || result.length > checks.length * 2) {
@@ -789,7 +812,7 @@ export async function acquireConcurrencyLease(key: string, limit: number, ttlMs:
     reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", scope);
     return { status: "unavailable" };
   }
-  const redisKey = `celebratedeal:lease:${storeKey}`;
+  const redisKey = upstashKey("lease", storeKey);
   const id = randomUUID();
   let attempted = false;
   const answer = await tryUpstash(config, (upstash) => {
