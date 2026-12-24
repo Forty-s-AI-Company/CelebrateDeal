@@ -11,8 +11,8 @@
 
 | 項目 | 結果 |
 |---|---:|
-| Prisma models | 166（2026-11-18 Q-11 `viewer_watch_progress` 時的 `prisma/schema.prisma`；下方 PostgreSQL 版本與套用數仍是原始 revision 的歷史收據） |
-| Migration directories | 160（同上，2026-11-18 Q-11 `viewer_watch_progress` 後） |
+| Prisma models | 179（2026-12-24，`20261223100000_platform_referral_vendor_stop` 後的 `prisma/schema.prisma`；下方 PostgreSQL 版本與套用數仍是原始 revision 的歷史收據） |
+| Migration directories | 203（同上） |
 | Isolated PostgreSQL version | 18.3 |
 | Isolated database binding | loopback-only |
 | Applied migrations in isolated DB | 66/71 current chain；既有 66 條由 CI 與本機 disposable PostgreSQL 完整 forward-apply 與 status 驗證；已合併的 5 條 automation／CRM／sales workspace migration 尚待 isolated DB forward-apply |
@@ -312,7 +312,7 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 
 ## 2026-10-08 notification / delivered-main integration
 
-Current source inventory: 145 models and 99 forward migrations. Previous checkpoints retained in Git and historical sections: notification 133/92; delivered main 141/95; earlier portal 129/88. Current schema validate passed; complete disposable DB/browser acceptance remains pending. No historical migration checksum changed.
+當時（2026-10-08）的 source inventory：145 models、99 forward migrations；目前數字見最上方「Inventory 基準」。 Previous checkpoints retained in Git and historical sections: notification 133/92; delivered main 141/95; earlier portal 129/88. Current schema validate passed; complete disposable DB/browser acceptance remains pending. No historical migration checksum changed.
 
 ## 2026-10-17 post-purchase credit
 

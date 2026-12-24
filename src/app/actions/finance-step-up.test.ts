@@ -209,7 +209,7 @@ const ENTRIES: EntryCase[] = [
   },
   {
     name: "setPlatformReferralVendorStopAction",
-    nextPath: "/admin/billing/platform-referral-payouts",
+    nextPath: "/admin/billing/platform-referral-payouts#referred-vendors",
     invoke: () => setPlatformReferralVendorStopAction(form({ vendorId: "vendor-a", mode: "stop", reason: "合成停止原因" })),
   },
   {

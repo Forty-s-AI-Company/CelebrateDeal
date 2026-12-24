@@ -19,9 +19,10 @@ const mocks = vi.hoisted(() => ({
 
 // invoiceDueAt is deliberately not mocked: the job must decide when to issue
 // from the issue day, never from the payment deadline (A6).
-vi.mock("@/lib/billing", () => ({
+vi.mock("@/lib/billing", async (importOriginal) => ({
   invoiceIssueAt: mocks.invoiceIssueAt,
   monthRange: mocks.monthRange,
+  taiwanDayStart: (await importOriginal<typeof import("@/lib/billing")>()).taiwanDayStart,
 }));
 vi.mock("@/lib/billing-cycle", () => ({
   BillingCycleError: mocks.BillingCycleError,
@@ -37,6 +38,8 @@ vi.mock("@/lib/db", () => ({
 import { runBillingCycleJob } from "./billing-cycle-job";
 
 const now = new Date("2026-08-06T12:00:00.000Z");
+/** 2026-08-06 00:00 Taiwan time: deadlines before today are overdue, today's are not. */
+const taiwanToday = new Date("2026-08-05T16:00:00.000Z");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -78,7 +81,7 @@ describe("runBillingCycleJob", () => {
     expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 5);
     expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 10);
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { status: "issued", dueAt: { lt: now } },
+      where: { status: "issued", dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });
@@ -90,7 +93,7 @@ describe("runBillingCycleJob", () => {
     const subscriptionWhere = mocks.subscriptionFindMany.mock.calls[0]?.[0].where;
     expect(subscriptionWhere).not.toHaveProperty("vendorId");
     expect(subscriptionWhere).toMatchObject({ status: "active", startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") } });
-    expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", dueAt: { lt: now } });
+    expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", dueAt: { lt: taiwanToday } });
   });
 
   it("limits issuing and the overdue sweep to the given vendors for internal callers", async () => {
@@ -103,7 +106,7 @@ describe("runBillingCycleJob", () => {
       status: "active",
     });
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: { in: vendorIds }, status: "issued", dueAt: { lt: now } },
+      where: { vendorId: { in: vendorIds }, status: "issued", dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });
@@ -120,7 +123,7 @@ describe("runBillingCycleJob", () => {
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-issue-today", "2026-07", { now });
     // The overdue sweep still only moves `issued` invoices whose deadline has passed.
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { status: "issued", dueAt: { lt: now } },
+      where: { status: "issued", dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });

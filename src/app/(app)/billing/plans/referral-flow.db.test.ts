@@ -334,3 +334,142 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
     expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: vendor.id } } })).toBe(0);
   });
 });
+
+/**
+ * What a free plan chosen through a referral link left behind before #892: an
+ * attribution on a subscription that became active without any payment.
+ */
+async function legacyFreePlanReferral(input: { vendorId: string; clickId: string; codeId: string; ownerUserId: string; code: string; status: "active" | "ended" }) {
+  const plan = await db.billingPlan.create({ data: { code: `flow-free-${randomUUID()}`, name: "Flow free", monthlyPriceCents: 0, includedStreamMinutes: 10 } });
+  planIds.push(plan.id);
+  const subscription = await db.vendorSubscription.create({
+    data: { vendorId: input.vendorId, planId: plan.id, paymentMode: "platform", billingCycleDay: 5, status: input.status, startedAt: new Date(Date.now() - 86_400_000) },
+  });
+  await db.platformReferralAttribution.create({
+    data: { referralCodeId: input.codeId, clickId: input.clickId, subscriptionId: subscription.id, ownerUserId: input.ownerUserId, codeSnapshot: input.code, commissionRateBpsSnapshot: 2_000 },
+  });
+  return subscription;
+}
+
+async function payCheckout(vendorId: string, outcome: string, amountCents: number) {
+  const transaction = await db.paymentTransaction.findUniqueOrThrow({ where: { id: checkoutTransactionId(outcome) } });
+  await processPaymentWebhook(PaymentWebhookPayload.parse({
+    provider: "demo", eventId: `evt-r4-${randomUUID()}`, eventType: "paid", vendorId,
+    orderNumber: transaction.orderNumber, grossAmountCents: amountCents, currency: "TWD",
+  }));
+  return transaction;
+}
+
+const vendorAttributions = (vendorId: string) => db.platformReferralAttribution.findMany({
+  where: { subscription: { vendorId } },
+  select: { subscriptionId: true, clickId: true, ownerUserId: true },
+});
+
+describe("a referral left on a free plan does not block a vendor that never paid (PostgreSQL, review R-4)", () => {
+  it.each(["active", "ended"] as const)("records another referrer's link when the old referral is on an %s free plan, and the payment earns only the new referrer", async (status) => {
+    const first = await createUser("r4-first");
+    const second = await createUser("r4-second");
+    const firstCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: first.id })).code;
+    const secondCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: second.id })).code;
+    const plan = await createPlan("paid");
+    const { value: firstClick } = await clickReferralLink(firstCode.code);
+    const { vendor } = await signUp("r4-friend");
+    await legacyFreePlanReferral({ vendorId: vendor.id, clickId: firstClick!, codeId: firstCode.id, ownerUserId: first.id, code: firstCode.code, status });
+
+    const { value: secondClick } = await clickReferralLink(secondCode.code);
+    const page = renderToStaticMarkup(await BillingPlansPage({}));
+    expect(page).toContain("已記錄");
+    expect(renderedClickId(page)).toBe(secondClick);
+
+    const outcome = await choosePlan(plan.id, renderedClickId(page));
+    const selection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
+    // One referrer only: the free plan's referral is released.
+    expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: selection.id, clickId: secondClick, ownerUserId: second.id }]);
+
+    const transaction = await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    expect(await db.platformReferralCommission.findMany({ where: { vendorId: vendor.id }, select: { ownerUserId: true, paymentTransactionId: true, commissionAmountCents: true } }))
+      .toEqual([{ ownerUserId: second.id, paymentTransactionId: transaction.id, commissionAmountCents: 19_800 }]);
+  });
+
+  it.each(["with the same cookie", "without a referral cookie"])("moves the free plan's referral to the first paid plan %s", async (label) => {
+    const referrer = await createUser("r4-same");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const plan = await createPlan("paid");
+    const { value: clickId } = await clickReferralLink(code.code);
+    const { vendor } = await signUp("r4-same-friend");
+    await legacyFreePlanReferral({ vendorId: vendor.id, clickId: clickId!, codeId: code.id, ownerUserId: referrer.id, code: code.code, status: "active" });
+
+    if (label === "without a referral cookie") runtime.cookies.clear();
+    const outcome = await choosePlan(plan.id, renderedClickId(renderToStaticMarkup(await BillingPlansPage({}))));
+
+    const selection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
+    expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: selection.id, clickId, ownerUserId: referrer.id }]);
+    const transaction = await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
+      .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment" });
+  });
+
+  // Known limitation (A19-06 review MINOR-1): "free" is the plan's price today.
+  // docs/domain-workflows.md therefore forbids raising a free plan's price;
+  // a paid plan is a new plan. This pins what happens if someone does it.
+  it("counts an old free plan's referral as a purchase once that plan's own price is raised, so a new link earns nothing", async () => {
+    const first = await createUser("r4-price-first");
+    const second = await createUser("r4-price-second");
+    const firstCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: first.id })).code;
+    const secondCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: second.id })).code;
+    const plan = await createPlan("paid");
+    const { value: firstClick } = await clickReferralLink(firstCode.code);
+    const { vendor } = await signUp("r4-price-friend");
+    const free = await legacyFreePlanReferral({ vendorId: vendor.id, clickId: firstClick!, codeId: firstCode.id, ownerUserId: first.id, code: firstCode.code, status: "active" });
+    await db.billingPlan.update({ where: { id: free.planId }, data: { monthlyPriceCents: 50_000 } });
+
+    const { value: secondClick } = await clickReferralLink(secondCode.code);
+    const page = renderToStaticMarkup(await BillingPlansPage({}));
+    expect(page).toContain("推薦只算第一次購買");
+    expect(page).not.toContain("platformReferralClickId");
+    const outcome = await choosePlan(plan.id, secondClick!);
+    await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+
+    expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: free.id, clickId: firstClick, ownerUserId: first.id }]);
+    expect(await db.platformReferralCommission.count({ where: { vendorId: vendor.id } })).toBe(0);
+  });
+
+  it("does not revive a free plan's referral whose 30 days are over", async () => {
+    const referrer = await createUser("r4-expired");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const plan = await createPlan("paid");
+    const { value: clickId } = await clickReferralLink(code.code);
+    const { vendor } = await signUp("r4-expired-friend");
+    const free = await legacyFreePlanReferral({ vendorId: vendor.id, clickId: clickId!, codeId: code.id, ownerUserId: referrer.id, code: code.code, status: "active" });
+    await db.platformReferralClick.update({ where: { id: clickId! }, data: { expiresAt: new Date(Date.now() - 1_000) } });
+    runtime.cookies.clear();
+
+    await choosePlan(plan.id, null);
+
+    expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: free.id, clickId, ownerUserId: referrer.id }]);
+  });
+
+  it("still refuses a new referral once the vendor has paid, even when its plan is free today", async () => {
+    const first = await createUser("r4-paid-first");
+    const second = await createUser("r4-paid-second");
+    const firstCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: first.id })).code;
+    const secondCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: second.id })).code;
+    const plan = await createPlan("paid");
+    const otherPlan = await createPlan("other");
+    const { value: firstClick } = await clickReferralLink(firstCode.code);
+    const { vendor } = await signUp("r4-paid-friend");
+    const outcome = await choosePlan(plan.id, firstClick!);
+    await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    const before = await vendorAttributions(vendor.id);
+    expect(before).toHaveLength(1);
+    // The paid plan becomes free later: its referral must still not move.
+    await db.billingPlan.update({ where: { id: plan.id }, data: { monthlyPriceCents: 0 } });
+
+    const { value: secondClick } = await clickReferralLink(secondCode.code);
+    expect(renderToStaticMarkup(await BillingPlansPage({}))).not.toContain("platformReferralClickId");
+    await choosePlan(otherPlan.id, secondClick!);
+
+    expect(await vendorAttributions(vendor.id)).toEqual(before);
+    expect(await db.platformReferralCommission.count({ where: { ownerUserId: second.id } })).toBe(0);
+  });
+});

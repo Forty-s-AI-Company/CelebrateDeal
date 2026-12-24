@@ -34,6 +34,23 @@ const ACTIVE_USER_STATUS = "active";
  */
 export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", "payment_superseded", "payment_failed"] as const;
 
+/**
+ * Review R-4: a selection that is not a purchase, so its referral neither
+ * uses up the vendor's one referral nor stays when the vendor selects a paid
+ * plan. Besides the unpaid statuses this is any subscription to a free plan:
+ * free plans stopped capturing referrals in #892, but the ones captured
+ * before are still attached to `active` or `ended` subscriptions of vendors
+ * that never paid. Whether the vendor ever paid is always checked separately
+ * (platformReferralVendorHasPaidPlan) before anything is released, so a plan
+ * whose price later became 0 cannot reopen a paid vendor's referral.
+ */
+const NOT_PURCHASED_SUBSCRIPTION_WHERE: Prisma.VendorSubscriptionWhereInput = {
+  OR: [
+    { status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } },
+    { plan: { monthlyPriceCents: { lte: 0 } } },
+  ],
+};
+
 /** Payment transaction states that prove money was received at least once. */
 const PAID_PAYMENT_TRANSACTION_STATUSES = ["paid", "partially_refunded", "refunded"] as const;
 const PLATFORM_PLAN_BILLING_PURPOSE = "platform_subscription_checkout";
@@ -110,7 +127,7 @@ function referralClickSelect(vendorId: string) {
         owner: { select: { name: true, ...referralOwnerBuyerVendorRoleSelect(vendorId) } },
       },
     },
-    attribution: { select: { subscription: { select: { vendorId: true, status: true } } } },
+    attribution: { select: { subscription: { select: { vendorId: true, status: true, plan: { select: { monthlyPriceCents: true } } } } } },
   } satisfies Prisma.PlatformReferralClickSelect;
 }
 
@@ -124,8 +141,8 @@ export type PlatformReferralClickWithCode = Prisma.PlatformReferralClickGetPaylo
  *   owner's account is no longer active.
  * - self: see isSelfPlatformReferral.
  * - ineligible: the vendor already paid for a platform plan, or already has
- *   a referral that became a subscription (only a vendor's first purchase is
- *   referred; changing plans later earns nothing new).
+ *   a referral that became a paid plan's subscription (only a vendor's first
+ *   purchase is referred; changing plans later earns nothing new).
  * - used: this click already belongs to another vendor's or a paid purchase.
  * - unrecorded: no click.
  */
@@ -181,14 +198,16 @@ export async function evaluatePlatformReferralClick(
   }, input.buyer)) return { status: "self", click: null };
 
   const heldBy = click.attribution?.subscription;
-  if (heldBy && (heldBy.vendorId !== input.buyer.vendorId || !UNPAID_STATUSES.includes(heldBy.status))) {
+  // The same rule as NOT_PURCHASED_SUBSCRIPTION_WHERE.
+  const heldByPurchase = heldBy && !UNPAID_STATUSES.includes(heldBy.status) && heldBy.plan.monthlyPriceCents > 0;
+  if (heldBy && (heldBy.vendorId !== input.buyer.vendorId || heldByPurchase)) {
     return { status: "used", click: null };
   }
 
   const [paidPlan, earlierReferral] = await Promise.all([
     platformReferralVendorHasPaidPlan(db, input.buyer.vendorId),
     db.platformReferralAttribution.findFirst({
-      where: { subscription: { vendorId: input.buyer.vendorId, status: { notIn: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } } },
+      where: { subscription: { vendorId: input.buyer.vendorId, NOT: NOT_PURCHASED_SUBSCRIPTION_WHERE } },
       select: { id: true },
     }),
   ]);
@@ -199,7 +218,7 @@ export async function evaluatePlatformReferralClick(
 /**
  * Review R-1 (a): the click of the vendor's newest referral that is still
  * waiting on an unpaid plan selection (pending, superseded by a later
- * selection, or failed), other than `excludeSubscriptionId`. A plan chosen
+ * selection, failed, or a free plan: review R-4), other than `excludeSubscriptionId`. A plan chosen
  * again on a device without the referral cookie carries this click over, so
  * the referral is not lost. The caller still runs the click through
  * evaluatePlatformReferralClick (30 days, active code and owner, self
@@ -212,7 +231,7 @@ export async function unpaidPlatformReferralClickId(
   const attribution = await db.platformReferralAttribution.findFirst({
     where: {
       subscriptionId: { not: input.excludeSubscriptionId },
-      subscription: { vendorId: input.vendorId, status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } },
+      subscription: { vendorId: input.vendorId, ...NOT_PURCHASED_SUBSCRIPTION_WHERE },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     select: { clickId: true },
@@ -227,8 +246,8 @@ export async function unpaidPlatformReferralClickId(
  * the plan purchase itself continues unchanged.
  *
  * The checkout calls this after it marked the vendor's older pending plan
- * selections as superseded. Attributions of those unpaid selections are
- * released here (as a failed checkout releases its own), so choosing another
+ * selections as superseded. Attributions of those unpaid selections (and of
+ * free plans, review R-4) are released here (as a failed checkout releases its own), so choosing another
  * plan before paying keeps the referral instead of losing it.
  */
 export async function capturePlatformReferralAttribution(
@@ -251,7 +270,7 @@ export async function capturePlatformReferralAttribution(
   await db.platformReferralAttribution.deleteMany({
     where: {
       subscriptionId: { not: input.subscriptionId },
-      subscription: { vendorId: input.buyer.vendorId, status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] } },
+      subscription: { vendorId: input.buyer.vendorId, ...NOT_PURCHASED_SUBSCRIPTION_WHERE },
     },
   });
 
