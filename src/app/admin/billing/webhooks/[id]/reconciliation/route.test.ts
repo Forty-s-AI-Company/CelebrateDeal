@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/db", () => ({ getDb: () => ({ webhookEvent: { findUnique: mocks.findUnique } }) }));
-vi.mock("@/lib/reconciliation", () => ({ reconcileWebhookEvent: mocks.reconcileWebhookEvent }));
+vi.mock("@/lib/reconciliation", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/reconciliation")>()), reconcileWebhookEvent: mocks.reconcileWebhookEvent }));
 
 import { GET } from "./route";
 
