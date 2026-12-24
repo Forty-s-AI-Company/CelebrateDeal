@@ -24,6 +24,18 @@ async function unsettledArrivedAfterLock(db: Pick<Prisma.TransactionClient, "set
 }
 
 /**
+ * A20-04 (MINOR-A): the migration that created the ledger copied the amount of
+ * every existing commission as its opening balance, also of those already void.
+ * Nothing was ever reversed on them, because nothing was owed. Every void since
+ * then appends a reversal, so a void row that has one and still has a balance
+ * is a real contradiction and does not match here.
+ */
+function voidedBeforeLedger(commission: { status: string; ledgerEntries: Array<{ entryType: string }> }) {
+  const has = (entryType: string) => commission.ledgerEntries.some((entry) => entry.entryType === entryType);
+  return commission.status === "void" && has("opening_balance") && !has("reversal");
+}
+
+/**
  * Whether a pending payout of 0 may be closed as "nothing to pay" (A19-03).
  * The automatic close, the merchant's manual close and the merchant page all
  * use this one answer:
@@ -41,12 +53,13 @@ export async function zeroAffiliatePayoutState(db: PayoutClient, payout: Affilia
   const { vendorId, affiliateId, monthKey } = payout;
   const commissions = await db.affiliateCommission.findMany({
     where: { vendorId, affiliateId, monthKey },
-    select: { id: true, status: true, _count: { select: { ledgerEntries: true } } },
+    select: { id: true, status: true, ledgerEntries: { select: { entryType: true } } },
   });
   let unsettled = false;
   for (const commission of commissions) {
+    if (voidedBeforeLedger(commission)) continue;
     const balanceCents = await commissionLedgerBalance(db, vendorId, commission.id);
-    const unknown = commission.status !== "void" && commission._count.ledgerEntries === 0;
+    const unknown = commission.status !== "void" && commission.ledgerEntries.length === 0;
     if (balanceCents === 0 && !unknown) continue;
     if (!isUnsettled(commission.status)) return "amount_unknown";
     unsettled = true;

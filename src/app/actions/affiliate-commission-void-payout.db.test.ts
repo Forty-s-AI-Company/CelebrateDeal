@@ -643,6 +643,56 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending", finalAmountCents: 0, outcomeReason: null });
   });
 
+  /** As migration 20260728210000 left it: voided before the ledger existed, its whole amount as opening balance, no reversal. */
+  async function voidedBeforeLedger(t: Tenant, amountCents: number, entries: Array<{ entryType: "opening_balance" | "accrual" | "reversal"; amountCents: number }> = [{ entryType: "opening_balance", amountCents }]) {
+    const key = randomUUID();
+    const commission = await db.affiliateCommission.create({
+      data: { vendorId: t.vendor.id, affiliateId: t.affiliate.id, monthKey, sourceType: "webhook", sourceId: key, deduplicationKey: `a20-old-void-${key}`, orderAmountCents: amountCents * 10, commissionBaseAmountCents: amountCents * 10, commissionRateBps: 1000, commissionAmountCents: amountCents, status: "void" },
+    });
+    for (const entry of entries) {
+      await appendCommissionLedgerEntry(db, { vendorId: t.vendor.id, affiliateCommissionId: commission.id, providerName: "migration", eventIdentity: `opening:${commission.id}`, occurredAt: new Date("2099-07-01T00:00:00.000Z"), ...entry });
+    }
+    return commission;
+  }
+
+  it.each(["automatic", "manual"] as const)("closes a payout of 0 (%s) beside a commission voided before the ledger existed (A20-04)", async (how) => {
+    const a = await tenant(`old-void-${how}`);
+    const b = await tenant(`old-void-${how}-other`);
+    const old = await voidedBeforeLedger(a, 700);
+    const otherTenantBefore = await tenantSnapshot(b.vendor.id);
+    for (const commission of a.commissions) await outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)));
+    if (how === "manual") {
+      await db.affiliatePayout.update({ where: { id: a.payout.id }, data: { status: "pending", outcomeReason: null } });
+      runtime.merchant = a.merchant;
+      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "paid")))).resolves.toBe("/affiliates/commissions?error=conflict");
+      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    }
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null });
+    // The old row is ignored, not rewritten.
+    expect(await ledgerTotals(a.vendor.id, old.id)).toEqual([{ entryType: "opening_balance", amountCents: 700 }]);
+    expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
+  });
+
+  it.each([
+    ["an accrual that was never reversed", [{ entryType: "accrual", amountCents: 700 }]],
+    ["an opening balance reversed only in part", [{ entryType: "opening_balance", amountCents: 700 }, { entryType: "reversal", amountCents: -300 }]],
+  ] as const)("still keeps the payout open for a voided commission with %s (A20-04)", async (_label, entries) => {
+    const a = await tenant("odd-void");
+    await voidedBeforeLedger(a, 700, [...entries]);
+    for (const commission of a.commissions) await outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)));
+    runtime.merchant = a.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending", finalAmountCents: 0 });
+  });
+
+  it.each(["pending", "locked"] as const)("does not treat a %s commission with an opening balance as nothing to pay (A20-04)", async (status) => {
+    const a = await tenant(`old-${status}`);
+    const old = await voidedBeforeLedger(a, 700);
+    await db.affiliateCommission.update({ where: { id: old.id }, data: { status } });
+    for (const commission of a.commissions) await outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)));
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending", finalAmountCents: status === "locked" ? 700 : 0 });
+  });
+
   it("lets the merchant close a zero payout left pending before this rule, never as paid", async () => {
     const a = await tenant("zero-legacy");
     for (const commission of a.commissions) {
