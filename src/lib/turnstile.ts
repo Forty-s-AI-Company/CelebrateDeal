@@ -5,7 +5,9 @@ export { TURNSTILE_ACTIONS, TURNSTILE_RESPONSE_FIELD, TURNSTILE_SCRIPT_URL, type
 
 /**
  * Cloudflare Turnstile bot protection for merchant registration and the
- * verification-mail resend (owner decision 2026-10-25).
+ * verification-mail resend (owner decision 2026-10-25). The public
+ * registration forms use the same check, but a refusal there only moves the
+ * request to a stricter quota (src/lib/registration-human-check.ts, A20-01).
  *
  * Configuration: `NEXT_PUBLIC_TURNSTILE_SITE_KEY` (widget, public) and
  * `TURNSTILE_SECRET_KEY` (server-side siteverify). Both are read on the

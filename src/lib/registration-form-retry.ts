@@ -61,8 +61,8 @@ const Draft = z.object({
   attribution: RegistrationAttributionSchema.optional(),
   liveId: z.string().max(128).nullable(),
   status: z.union([z.literal(400), z.literal(403), z.literal(404), z.literal(409), z.literal(429), z.literal(503)]),
-  /** Why a fixed-session (指定場次) registration was refused, so the form names the right problem. */
-  reason: z.enum(["already_registered", "session_unavailable"]).optional(),
+  /** Why a fixed-session (指定場次) registration (409) or an unverified one (429) was refused, so the form names the right problem. */
+  reason: z.enum(["already_registered", "session_unavailable", "verification_required"]).optional(),
 }).strict();
 export type RegistrationRetryReason = NonNullable<RegistrationRetryDraft["reason"]>;
 export type RegistrationRetryDraft = z.infer<typeof Draft>;

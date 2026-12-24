@@ -106,7 +106,7 @@ worker-src 'none'; manifest-src 'none'; frame-ancestors 'self'
 |---|---|---|
 | `'self'` | 全部 | 平台自己的頁面、API、`/_next/static`、字型 `/fonts`、Sentry tunnel `/monitoring`、自訂程式碼沙箱文件 |
 | `'nonce-{N}'` + `'strict-dynamic'` | script-src | Next.js 框架與頁面 chunk；由帶 nonce 的 script 動態載入的 chunk、Turnstile 內部載入、GA4／Meta Pixel 後續載入 |
-| `https://challenges.cloudflare.com` | script-src、frame-src、connect-src | Cloudflare Turnstile（`/register`、重寄驗證信） |
+| `https://challenges.cloudflare.com` | script-src、frame-src、connect-src | Cloudflare Turnstile（`/register`、重寄驗證信；A20-01 起公開報名表 `/form`、`/lp`、`/p`、直播頁，訪客開始填寫才載入） |
 | `'unsafe-inline'` | style-src | React `style` 屬性、第三方元件（如 Turnstile）可能注入的 `<style>`、static 自訂程式碼 srcdoc 內的 `<style>`（見第 4 節） |
 | `data:`、`blob:`、`https:` | img-src | 商家上傳到 R2 的圖片（公開網域）、商家填寫的外部 https 圖片、上傳前預覽（blob:）、DiceBear 互動角色頭像、內嵌小圖（data:） |
 | `data:` | font-src | 內嵌字型 |

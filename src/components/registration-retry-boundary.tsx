@@ -6,6 +6,8 @@ import { getDb } from "@/lib/db";
 import { REGISTRATION_RETRY_STATUSES } from "@/lib/registration-form-retry-response";
 import { readRegistrationRetryDraft, registrationRetrySecureCookies, registrationRetryCookieName } from "@/lib/registration-form-retry";
 import { RegistrationRetryProvider } from "@/components/registration-retry-context";
+import { RegistrationTurnstileProvider } from "@/components/registration-turnstile";
+import { turnstileSiteKey } from "@/lib/turnstile";
 
 /**
  * 公開入口載入後才讀草稿，避免跳過原本的發布與存取檢查。草稿只能讀一次：
@@ -26,8 +28,9 @@ export async function registrationRetryBoundary({ formId, sourcePath, retry, sub
     try { draft = await readRegistrationRetryDraft(getDb(), { capability, formId, sourcePath }); } catch { /* 明示未保留，不送出敏感診斷。 */ }
   }
   const verifiedSubmission = await verifiedRegistrationSubmission(formId, sourcePath, submitted);
+  const siteKey = turnstileSiteKey();
   return function RetryBoundary(children: ReactNode) {
-    return <RegistrationRetryProvider value={{ formId, sourcePath, draft, failed, submitted: verifiedSubmission, attribution: draft?.attribution ?? registrationAttribution(attributionQuery) }}>{children}</RegistrationRetryProvider>;
+    return <RegistrationRetryProvider value={{ formId, sourcePath, draft, failed, submitted: verifiedSubmission, attribution: draft?.attribution ?? registrationAttribution(attributionQuery) }}><RegistrationTurnstileProvider siteKey={siteKey}>{children}</RegistrationTurnstileProvider></RegistrationRetryProvider>;
   };
 }
 

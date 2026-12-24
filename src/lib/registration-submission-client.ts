@@ -1,3 +1,5 @@
+import { TURNSTILE_RESPONSE_FIELD } from "@/lib/turnstile-constants";
+
 /** Shared browser transport: keep attribution payloads intact and never expose server errors. */
 export async function postRegistrationSubmission(body: Record<string, unknown>): Promise<Response> {
   const response = await fetch("/api/form-submissions", {
@@ -17,6 +19,26 @@ export async function postRegistrationSubmission(body: Record<string, unknown>):
   return new Response(null, { status: 503 });
 }
 
+/** `error` of the 429 that asks for the Turnstile check (src/lib/registration-human-check.ts). */
+export const REGISTRATION_VERIFICATION_REQUIRED_ERROR = "Human verification required";
+export const REGISTRATION_VERIFICATION_REQUIRED_MESSAGE = "這次送出還沒有確認你是真人，內容仍保留。請完成表單下方的「確認你是真人」驗證後再送出一次；如果沒有看到驗證，請稍候幾秒直接再送出，仍無法送出時請約 10 分鐘後再試。";
+
+/** The token the widget wrote into this form, for a JSON submission; no key when there is none. */
+export function registrationTurnstilePayload(formData: FormData): { turnstileToken?: string } {
+  const token = formData.get(TURNSTILE_RESPONSE_FIELD);
+  return typeof token === "string" && token ? { turnstileToken: token } : {};
+}
+
+/** The message for a refusal that asks for the human check, or null for any other response. */
+export async function registrationVerificationFailure(response: Response): Promise<string | null> {
+  if (response.status !== 429) return null;
+  try {
+    const body: unknown = await response.clone().json();
+    if (body && typeof body === "object" && "error" in body && body.error === REGISTRATION_VERIFICATION_REQUIRED_ERROR) return REGISTRATION_VERIFICATION_REQUIRED_MESSAGE;
+  } catch { /* not JSON: an ordinary rate limit */ }
+  return null;
+}
+
 /** Native retry of a fixed-session form that the same email already holds another session of (the registration's own browser). */
 export const ALREADY_REGISTERED_RETRY_MESSAGE = "你已經報名其他場次，這次沒有更換；請查看確認信中的場次時間。";
 
@@ -25,7 +47,8 @@ export const ALREADY_REGISTERED_RETRY_MESSAGE = "你已經報名其他場次，�
  * the server's `reason` for a 409, so "already registered" is not shown as a
  * full or closed slot.
  */
-export function formSubmissionErrorMessage(status?: number, options?: { fixedSessions?: boolean; reason?: "already_registered" | "session_unavailable" }) {
+export function formSubmissionErrorMessage(status?: number, options?: { fixedSessions?: boolean; reason?: "already_registered" | "session_unavailable" | "verification_required" }) {
+  if (status === 429 && options?.reason === "verification_required") return REGISTRATION_VERIFICATION_REQUIRED_MESSAGE;
   if (status === 409 && options?.reason === "already_registered") return ALREADY_REGISTERED_RETRY_MESSAGE;
   if (status === 409 && options?.fixedSessions) return "此時段已額滿或已截止，請改選其他時段";
   if (status === 429 && options?.fixedSessions) return "報名次數過多，請稍後再試";

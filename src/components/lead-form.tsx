@@ -7,10 +7,11 @@ import { useRef, useState } from "react";
 import { RegistrationSubmissionFeedback } from "@/components/registration-submission-feedback";
 import { RegistrationUtmFields } from "@/components/registration-utm-fields";
 import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
+import { RegistrationTurnstile } from "@/components/registration-turnstile";
 import type { RegistrationUtm } from "@/lib/registration-utm";
 import { registrationUtmPayload } from "@/lib/registration-utm-client";
 import { LineLoginButton } from "@/components/line-login-button";
-import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission } from "@/lib/registration-submission-client";
+import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationVerificationFailure } from "@/lib/registration-submission-client";
 import { confirmedSessionFromResponse, describeLiveSessionFailure, LIVE_SESSION_CHECK_EMAIL_MESSAGE, LiveSessionPicker, useLiveSessionForm, type LiveSessionsData } from "@/components/landing-pages/live-session-picker";
 
 // Preserve the existing exports for callers while sharing the submission contract.
@@ -72,6 +73,8 @@ async function confirmedSessionLabel(fixed: boolean, response: Response) {
 
 /** A taken, closed or already-held session gets its own message (and a refresh for the first two). */
 async function leadFormFailure(fixed: boolean, response: Response, refresh: () => Promise<void>) {
+  const unverified = await registrationVerificationFailure(response);
+  if (unverified) return unverified;
   const known = fixed ? await describeLiveSessionFailure(response) : null;
   if (known?.refresh) void refresh();
   return known?.message ?? formSubmissionErrorMessage(response.status, { fixedSessions: fixed });
@@ -192,7 +195,7 @@ export function LeadForm({
       // 舊有無 boundary 的互動式 caller 只在事件中讀網址，避免 SSR 初始畫面分歧。
       const query = new URLSearchParams(window.location.search);
       const source = attributionFields(attribution ?? registrationAttributionFromSearchParams(query));
-      const response = await postRegistrationSubmission({ ...buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }), ...registrationHoneypotPayload(formData) });
+      const response = await postRegistrationSubmission({ ...buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }), ...registrationHoneypotPayload(formData), ...registrationTurnstilePayload(formData) });
 
       if (response.ok) {
         // Only the session the server confirmed is shown, never the tap alone.
@@ -268,6 +271,7 @@ export function LeadForm({
       <button type="submit" disabled={status === "loading"} aria-disabled={status === "loading"} aria-busy={status === "loading"} style={{ backgroundColor: themeColor }} className="h-11 rounded-md text-sm font-bold text-white transition-[color,background-color,filter] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-60">
         {status === "loading" ? "送出中..." : submitLabel}
       </button>
+      <RegistrationTurnstile pending={status === "loading"} eager={status === "error"} />
       </> : null}
       <RegistrationSubmissionFeedback key="submission-feedback" pending={status === "loading"} errorMessage={status === "error" ? errorMessage || formSubmissionErrorMessage() : ""} successMessage={status === "success" ? successMessage : ""} focusSuccess />
       {status === "success" ? <div className="grid gap-3">
