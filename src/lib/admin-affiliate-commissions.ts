@@ -215,21 +215,29 @@ export async function listAdminAffiliateCommissions(db: Db, filters: AdminCommis
   return { rows, ...result };
 }
 
-/** `?result=` codes of voidAffiliateCommissionAction, each with the state the commission must be in afterwards. */
+/** The reversal a platform void writes, at most once per commission. */
+export const adminVoidEventIdentity = (commissionId: string) => `admin:void:${commissionId}`;
+
+/** `?result=` codes of voidAffiliateCommissionAction, each with what must be true of the commission afterwards. */
 export const COMMISSION_VOID_RESULTS = {
-  voided: "void",
-  voided_without_entry: "void",
-  reversed: "paid",
-} as const satisfies Record<string, AffiliateCommissionStatus>;
+  voided: { status: "void", hasReversal: true },
+  voided_without_entry: { status: "void", hasReversal: false },
+  reversed: { status: "paid", hasReversal: true },
+} as const satisfies Record<string, { status: AffiliateCommissionStatus; hasReversal: boolean }>;
 export type CommissionVoidResult = keyof typeof COMMISSION_VOID_RESULTS;
 
 /**
  * Which commission a success message is about. The id comes from the URL, so
- * a commission that is not in the state the result claims is not named.
+ * the result is only confirmed when the commission's status and its admin
+ * reversal match: a normally paid commission is `paid` too, but never reversed.
  */
 export async function findVoidedCommission(db: Pick<PrismaClient, "affiliateCommission">, id: string, result: CommissionVoidResult) {
+  // Not an id: PostgreSQL would reject a null character with an error.
+  if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id)) return null;
+  const { status, hasReversal } = COMMISSION_VOID_RESULTS[result];
+  const reversal = { entryType: "reversal", providerName: "admin", eventIdentity: adminVoidEventIdentity(id) } as const;
   const commission = await db.affiliateCommission.findFirst({
-    where: { id, status: COMMISSION_VOID_RESULTS[result] },
+    where: { id, status, ledgerEntries: hasReversal ? { some: reversal } : { none: reversal } },
     select: { monthKey: true, referralCode: true, vendor: { select: { name: true } }, affiliate: { select: { name: true, code: true } } },
   });
   if (!commission) return null;

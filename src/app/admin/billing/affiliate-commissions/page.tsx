@@ -197,9 +197,9 @@ export default async function AdminAffiliateCommissionsPage({ searchParams }: {
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
       {errorMessage ? <p role="alert" className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{errorMessage}</p> : null}
-      {resultCode ? (
+      {resultCode && voided ? (
         <p role="status" className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800 [overflow-wrap:anywhere]">
-          {voided ? `${voided.vendorName} · ${voided.affiliateName} · ${voided.monthKey}：` : ""}{RESULT_MESSAGES[resultCode]}
+          {`${voided.vendorName} · ${voided.affiliateName} · ${voided.monthKey}：`}{RESULT_MESSAGES[resultCode]}
         </p>
       ) : null}
       <p className="mb-6 rounded-md bg-orange-50 px-3 py-2 text-sm text-orange-950">

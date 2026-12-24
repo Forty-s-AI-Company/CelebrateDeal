@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   ADMIN_COMMISSION_PAGE_SIZE,
   adminAffiliateCommissionsHref,
+  adminVoidEventIdentity,
   canVoidAdminCommission,
   findVoidedCommission,
   listAdminAffiliateCommissions,
@@ -115,18 +116,33 @@ describe("platform finance commission list (PostgreSQL)", () => {
     await expectOpen(false);
   });
 
-  it("names a voided commission only when it is in the state the result claims", async () => {
+  it("names a voided commission only when its status and its admin reversal match the result", async () => {
     const at = await shop("Named");
     const pending = await commission(at, "named-pending");
-    const done = await commission(at, "named-void", { status: "void" });
-    const paid = await commission(at, "named-paid", { status: "paid" });
+    const reverse = (id: string) => appendCommissionLedgerEntry(db, {
+      vendorId: at.vendor.id, affiliateCommissionId: id, entryType: "reversal", providerName: "admin", eventIdentity: adminVoidEventIdentity(id), amountCents: -1_000, occurredAt: new Date(base),
+    });
+    const done = await commission(at, "named-void", { status: "void", ledger: [1_000] });
+    await reverse(done.id);
+    const empty = await commission(at, "named-empty", { status: "void" });
+    const reversed = await commission(at, "named-reversed", { status: "paid", ledger: [1_000] });
+    await reverse(reversed.id);
+    // Paid normally, and paid then refunded by the provider: neither was reversed by the platform.
+    const paid = await commission(at, "named-paid", { status: "paid", ledger: [1_000] });
+    const refunded = await commission(at, "named-refunded", { status: "paid", ledger: [1_000, -1_000] });
     const named = { vendorName: at.vendor.name, affiliateName: at.affiliate.name, monthKey: "2026-05" };
     expect(await findVoidedCommission(db, done.id, "voided")).toEqual(named);
-    expect(await findVoidedCommission(db, done.id, "voided_without_entry")).toEqual(named);
-    expect(await findVoidedCommission(db, paid.id, "reversed")).toEqual(named);
+    expect(await findVoidedCommission(db, empty.id, "voided_without_entry")).toEqual(named);
+    expect(await findVoidedCommission(db, reversed.id, "reversed")).toEqual(named);
+    expect(await findVoidedCommission(db, done.id, "voided_without_entry")).toBeNull();
+    expect(await findVoidedCommission(db, empty.id, "voided")).toBeNull();
+    expect(await findVoidedCommission(db, paid.id, "reversed")).toBeNull();
+    expect(await findVoidedCommission(db, refunded.id, "reversed")).toBeNull();
     expect(await findVoidedCommission(db, pending.id, "voided")).toBeNull();
     expect(await findVoidedCommission(db, done.id, "reversed")).toBeNull();
     expect(await findVoidedCommission(db, `missing-${token}`, "voided")).toBeNull();
+    // Malformed ids are no commission, not a database error.
+    for (const id of ["", "\u0000", `${done.id}\u0000`, `${done.id}\n`, "a".repeat(65), "' OR 1=1"]) expect(await findVoidedCommission(db, id, "voided")).toBeNull();
   });
 
   it("finds a commission by vendor, by affiliate, by current or recorded code, and by exact order number", async () => {

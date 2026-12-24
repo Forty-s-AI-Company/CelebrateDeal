@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireVendorManager } from "@/lib/auth";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
-import { ADMIN_AFFILIATE_COMMISSIONS_ORIGIN, ADMIN_AFFILIATE_COMMISSIONS_PATH, adminAffiliateCommissionsHref, parseAdminCommissionFilters, parseCommissionVoidReason, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
+import { ADMIN_AFFILIATE_COMMISSIONS_ORIGIN, ADMIN_AFFILIATE_COMMISSIONS_PATH, adminVoidEventIdentity, adminAffiliateCommissionsHref, parseAdminCommissionFilters, parseCommissionVoidReason, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
 import { auditSnapshot, writeAuditLogInTransaction } from "@/lib/audit";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
@@ -121,7 +121,7 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
           providerName: "admin",
           // Reason is intentionally excluded from identity: repeating a request
           // must return the original immutable reversal rather than double it.
-          eventIdentity: `admin:void:${commission.id}`,
+          eventIdentity: adminVoidEventIdentity(commission.id),
           amountCents: -reversed,
           occurredAt: new Date(),
         });

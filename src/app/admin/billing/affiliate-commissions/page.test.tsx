@@ -122,9 +122,10 @@ describe("/admin/billing/affiliate-commissions", () => {
   });
 
   it("shows fixed messages for the void's outcome and never echoes the parameter", async () => {
-    expect(await render({ result: "voided" })).toContain("已作廢這筆聯盟佣金並寫入沖回紀錄");
-    expect(await render({ result: "reversed" })).toContain("已沖回這筆已付款佣金的帳目");
-    const without = await render({ result: "voided_without_entry" });
+    mocks.voided.mockResolvedValue({ vendorName: "甲商家", affiliateName: "乙夥伴", monthKey: "2026-05" });
+    expect(await render({ result: "voided", commission: "c-9" })).toContain("已作廢這筆聯盟佣金並寫入沖回紀錄");
+    expect(await render({ result: "reversed", commission: "c-9" })).toContain("已沖回這筆已付款佣金的帳目");
+    const without = await render({ result: "voided_without_entry", commission: "c-9" });
     expect(without).toContain("沒有新增沖回紀錄");
     expect(without).not.toContain("並寫入沖回紀錄");
     for (const [error, message] of [["void_reason", "請填寫原因"], ["commission", "已作廢或找不到"], ["already_reversed", "系統沒有重複沖回"], ["conflict", "作廢沒有完成"], ["dispute_open", "尚未結案的拒付爭議"]]) {
@@ -133,7 +134,8 @@ describe("/admin/billing/affiliate-commissions", () => {
       expect(html).toContain(message);
       expect(html).not.toContain("已作廢這筆聯盟佣金並寫入沖回紀錄");
     }
-    for (const params of [{ error: "constructor" }, { error: "<b>x</b>" }, { error: ["conflict", "x"] }, { result: "constructor" }, { result: "<b>x</b>" }]) {
+    const unknown: Record<string, string | string[]>[] = [{ error: "constructor" }, { error: "<b>x</b>" }, { error: ["conflict", "x"] }, { result: "constructor" }, { result: "<b>x</b>" }];
+    for (const params of unknown) {
       const html = await render(params);
       expect(html).not.toContain('role="alert"');
       expect(html).not.toContain("&lt;b&gt;");
@@ -145,9 +147,13 @@ describe("/admin/billing/affiliate-commissions", () => {
     expect(await render({ result: "reversed", commission: "commission-9" })).toContain("甲商家 · 乙夥伴 · 2026-05：已沖回這筆已付款佣金的帳目");
     expect(mocks.voided).toHaveBeenCalledExactlyOnceWith(expect.anything(), "commission-9", "reversed");
     mocks.voided.mockResolvedValue(null);
-    const html = await render({ result: "voided", commission: "<b>x</b>" });
-    expect(html).toContain("已作廢這筆聯盟佣金並寫入沖回紀錄");
-    expect(html).not.toContain("&lt;b&gt;");
+    // Nothing the server can confirm: no success message at all.
+    for (const params of [{ result: "voided", commission: "<b>x</b>" }, { result: "voided", commission: ["a", "b"] }, { result: "voided" }, { result: "reversed" }] as Record<string, string | string[]>[]) {
+      const html = await render(params);
+      expect(html).not.toContain("已作廢這筆聯盟佣金");
+      expect(html).not.toContain("已沖回這筆已付款佣金");
+      expect(html).not.toContain("&lt;b&gt;");
+    }
     mocks.voided.mockClear();
     await render({ error: "conflict", result: "voided", commission: "commission-9" });
     await render({ commission: "commission-9" });
