@@ -33,6 +33,7 @@ const CLOSED = "manual_reconciliation_resolved";
 const vendorIds: string[] = [];
 const planIds: string[] = [];
 const userIds: string[] = [];
+const tradeNumbers: string[] = [];
 
 beforeEach(() => {
   for (const [name, value] of Object.entries(SYNTHETIC_PAYUNI_ENV)) vi.stubEnv(name, value);
@@ -46,7 +47,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   const vendors = vendorIds.splice(0);
   await db.platformReferralCommission.deleteMany({ where: { vendorId: { in: vendors } } });
-  await db.webhookEvent.deleteMany({ where: { vendorId: { in: vendors } } });
+  // A refused callback is kept without a vendor; left behind, it would fill another suite's retry batch.
+  const eventIds = tradeNumbers.splice(0).flatMap((tradeNo) => [`${tradeNo}:1`, `${tradeNo}:2`]);
+  await db.webhookEvent.deleteMany({ where: { OR: [{ vendorId: { in: vendors } }, { provider: "payuni", eventId: { in: eventIds } }] } });
   await db.auditLog.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.platformReferralAttribution.deleteMany({ where: { subscription: { vendorId: { in: vendors } } } });
   await db.vendor.deleteMany({ where: { id: { in: vendors } } });
@@ -69,7 +72,11 @@ async function createPlan(monthlyPriceCents = PRICE_CENTS) {
   return plan;
 }
 
-const tradeNumber = () => `ST${randomUUID().replaceAll("-", "").slice(0, 18)}`;
+function tradeNumber() {
+  const tradeNo = `ST${randomUUID().replaceAll("-", "").slice(0, 18)}`;
+  tradeNumbers.push(tradeNo);
+  return tradeNo;
+}
 
 function payment(vendorId: string, amountCents: number, status: string, metadata: Prisma.InputJsonObject, purpose: "platform_subscription" | "invoice_payment") {
   return db.paymentTransaction.create({
