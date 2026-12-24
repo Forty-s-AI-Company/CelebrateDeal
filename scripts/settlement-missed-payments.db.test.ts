@@ -92,11 +92,11 @@ describe("payments missed by a locked month (A20-11)", { timeout: 60_000 }, () =
     await sale(t);
     await sale(t);
     await expect(listOf(t, "monthsWithoutSettlement")).resolves.toEqual([
-      { vendorId: t.vendor.id, monthKey: MONTH, collection: "platform", paymentCount: 2, grossAmountCents: 20_000 },
+      { vendorId: t.vendor.id, monthKey: MONTH, collection: "platform", paymentCount: 2, grossAmountCents: 20_000, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 },
     ]);
     const { rows } = await readMonthsWithoutSettlement(db, new Date("2026-10-15T00:00:00.000Z"));
     expect(rows.filter((row) => row.vendorId === t.vendor.id)).toEqual([
-      { vendorId: t.vendor.id, vendorName: "合成商家 no-settlement", monthKey: MONTH, paymentCount: 2, grossAmountCents: 20_000 },
+      { vendorId: t.vendor.id, vendorName: "合成商家 no-settlement", monthKey: MONTH, paymentCount: 2, grossAmountCents: 20_000, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 },
     ]);
     // Three ended months only: not the current one, not an older one.
     for (const now of ["2026-07-31T23:59:59.999Z", "2026-11-01T00:00:00.000Z"]) {

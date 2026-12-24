@@ -428,7 +428,7 @@ describe("FIN-01 settlement boundary coverage", () => {
         vendorId: "vendor-1",
         status: { in: ["active", "ended"] },
         startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") },
-        OR: [{ endedAt: null }, { endedAt: { gte: new Date("2026-07-01T00:00:00.000Z") } }],
+        OR: [{ endedAt: null }, { endedAt: { gte: new Date("2026-08-01T00:00:00.000Z") } }],
       },
       include: { plan: true },
       orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],

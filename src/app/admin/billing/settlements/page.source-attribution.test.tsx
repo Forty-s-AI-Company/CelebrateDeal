@@ -164,14 +164,23 @@ describe("admin settlement source attribution", () => {
 
   it("lists collected months without a settlement and pre-fills the existing form (A20-11 round 2)", async () => {
     const render = async (query: Record<string, string> = {}) => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve(query) }));
-    await expect(render()).resolves.not.toContain("有收款但還沒有月結");
+    await expect(render()).resolves.not.toContain("有款項但還沒有月結");
     mocks.readMonthsWithoutSettlement.mockResolvedValue({
-      rows: [{ vendorId: "vendor-2", vendorName: "未設定方案商家", monthKey: "2026-06", paymentCount: 3, grossAmountCents: 1_000_000 }], truncated: true,
+      rows: [
+        { vendorId: "vendor-2", vendorName: "未設定方案商家", monthKey: "2026-06", paymentCount: 3, grossAmountCents: 1_000_000, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 },
+        { vendorId: "vendor-1", vendorName: "示範商家", monthKey: "2026-06", paymentCount: 0, grossAmountCents: 0, refundCount: 2, refundAmountCents: 60_000, carriedInCents: -57_600 },
+      ], truncated: true,
     });
     const html = await render();
-    expect(html).toContain("有收款但還沒有月結");
+    expect(html).toContain("有款項但還沒有月結");
     expect(html).toContain("未設定方案商家 · 2026-06");
-    expect(html).toContain("3 筆付款，付款金額合計 NT$10,000");
+    // Each row says whether money came in or has to be deducted.
+    const [collected, deducted] = [html.split("示範商家 · 2026-06")[0], html.split("示範商家 · 2026-06")[1]!.split("</li>")[0]];
+    expect(collected).toContain("有收款：3 筆付款，付款金額合計 NT$10,000");
+    expect(collected).not.toContain("要扣回的退款：");
+    expect(deducted).toContain("要扣回的退款：2 筆，退款金額合計 NT$600");
+    expect(deducted).toContain("要扣回的結轉：前期負餘額 NT$576");
+    expect(deducted).not.toContain("有收款：");
     expect(html).toContain('href="/admin/billing/settlements?vendor=vendor-2&amp;month=2026-06#generate-settlement"');
     expect(html).toContain("只列出前 50 筆");
 

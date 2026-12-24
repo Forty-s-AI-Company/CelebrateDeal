@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A20-11 round 2 (review MAJOR-1 and MAJOR-2, money audit M-4) on real
@@ -23,7 +24,11 @@ import { generateSettlementAction, lockSettlementAction } from "@/app/actions";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { runBillingCycleJob } from "@/lib/billing-cycle-job";
 import { getDb } from "@/lib/db";
+import { monthRange } from "@/lib/billing";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
+import { readMonthsWithoutSettlement } from "@/lib/settlement-money";
+import { platformCollects, platformCollectsSql, settlementMonthPlan } from "@/lib/settlement-plan";
+import { readMissedSettlementPayments } from "../../scripts/settlement-missed-payments";
 
 const db = getDb();
 const JULY = "2026-07", AUGUST = "2026-08", SEPTEMBER = "2026-09";
@@ -169,6 +174,29 @@ describe("a month is settled with the plan that covered it", { timeout: 60_000 }
     await expect(settlement(t, AUGUST)).resolves.toMatchObject({ finalPayoutAmountCents: BigInt(48_000) });
   });
 
+  it.each([["with", 50_000], ["without", 0]])("bills nobody for the month of a plan change whose new plan was refunded in full, %s buyer money", async (_label, buyerCents) => {
+    const t = await tenant(`changed-then-refunded-${buyerCents}`);
+    const planPayment = await buyPlan(t, NEW_FEE, "2026-08-04T00:00:00.000Z");
+    if (buyerCents) await sale(t, buyerCents, "2026-08-20T00:00:00.000Z");
+    // July was the old plan's whole month: it ended after July did.
+    await runJob(t, "2026-08-06T00:00:00.000Z");
+    await expect(invoices(t)).resolves.toEqual([expect.objectContaining({ monthKey: JULY, monthlyFeeCents: OLD_FEE })]);
+    setNow("2026-08-10T00:00:00.000Z");
+    await notify(t, planPayment, { eventType: "refunded", refundAmountCents: NEW_FEE });
+    await expect(db.vendorSubscription.findMany({ where: { vendorId: t.id }, orderBy: { startedAt: "asc" } })).resolves.toEqual([
+      expect.objectContaining({ status: "ended", endedAt: new Date("2026-08-04T00:00:00.000Z") }), expect.objectContaining({ status: "payment_refunded" }),
+    ]);
+
+    // The old plan only ran for three days of August, so nobody pays it for the whole month.
+    const settled = buyerCents ? 1 : 0;
+    await expect(runJob(t, "2026-09-06T00:00:00.000Z")).resolves.toMatchObject({ processed: settled, settledWithoutPlan: settled, failed: 0 });
+    await expect(invoices(t, AUGUST)).resolves.toEqual([]);
+    const august = await settlement(t, AUGUST);
+    if (buyerCents) expect(august).toMatchObject({ monthlyFeeCents: BigInt(0), finalPayoutAmountCents: BigInt(48_000) });
+    else expect(august).toBeNull();
+    await expect(invoices(t, JULY)).resolves.toEqual([expect.objectContaining({ monthlyFeeCents: OLD_FEE })]);
+  });
+
   it.each(["pending_payment", "payment_failed", "payment_superseded", "payment_refunded"])("never bills a %s subscription", async (status) => {
     const t = await tenant(`never-${status}`);
     await subscribe(t, NEW_FEE, { status, startedAt: "2026-07-15T00:00:00.000Z" });
@@ -181,6 +209,37 @@ describe("a month is settled with the plan that covered it", { timeout: 60_000 }
     await expect(runJob(alone, "2026-08-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1 });
     await expect(invoices(alone)).resolves.toEqual([]);
     await expect(settlement(alone, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0), finalPayoutAmountCents: BigInt(9_600) });
+  });
+});
+
+describe("the two forms of the month's plan rule, against the same rows", { timeout: 60_000 }, () => {
+  type Row = { status?: string; startedAt?: string; endedAt?: string; paymentMode?: string; createdAt?: string };
+  const byo = (row: Row = {}): Row => ({ paymentMode: "byo", ...row });
+  // Whether the platform collected August: true for a platform plan and for no plan at all.
+  it.each<[string, Row[], boolean]>([
+    ["no subscription", [], true],
+    ["an active byo plan", [byo()], false],
+    ["another merchant-collected plan that was refunded", [byo({ status: "payment_refunded" })], true],
+    ["a refunded plan newer than the active one", [byo(), { status: "payment_refunded", startedAt: "2026-08-10T00:00:00.000Z" }], false],
+    ["two that ran past the month's end, the newest byo", [{ status: "ended", endedAt: "2026-09-03T00:00:00.000Z" }, byo({ startedAt: "2026-08-30T00:00:00.000Z" })], false],
+    ["two that ran past the month's end, the newest platform", [byo({ status: "ended", endedAt: "2026-09-03T00:00:00.000Z" }), { startedAt: "2026-08-30T00:00:00.000Z" }], true],
+    ["the same start, the byo one created last", [{ createdAt: "2026-01-01T00:00:00.000Z" }, byo({ createdAt: "2026-01-02T00:00:00.000Z" })], false],
+    ["the same start, the platform one created last", [byo({ createdAt: "2026-01-01T00:00:00.000Z" }), { createdAt: "2026-01-02T00:00:00.000Z" }], true],
+    ["ended during the month, its successor refunded", [byo({ status: "ended", endedAt: "2026-08-04T00:00:00.000Z" }), { status: "payment_refunded", startedAt: "2026-08-04T00:00:00.000Z" }], true],
+    ["ended 1 ms before the month did", [byo({ status: "ended", endedAt: "2026-08-31T23:59:59.999Z" })], true],
+    ["ended exactly when the month did", [byo({ status: "ended", endedAt: "2026-09-01T00:00:00.000Z" })], false],
+    ["started 1 ms before the month ended", [byo({ startedAt: "2026-08-31T23:59:59.999Z" })], false],
+    ["started exactly when the month ended", [byo({ startedAt: "2026-09-01T00:00:00.000Z" })], true],
+  ])("%s", async (label, rows, expected) => {
+    const t = await tenant(`rule ${label}`, null);
+    // Another merchant's plan never answers for this one.
+    await tenant("rule other", { paymentMode: expected ? "byo" : "platform" });
+    for (const { createdAt, ...row } of rows) {
+      const { id } = await subscribe(t, OLD_FEE, row);
+      if (createdAt) await db.vendorSubscription.update({ where: { id }, data: { createdAt: new Date(createdAt) } });
+    }
+    const [sql] = await db.$queryRaw<Array<{ collects: boolean }>>`SELECT ${platformCollectsSql(Prisma.sql`${t.id}`, Prisma.sql`${AUGUST}::text`)} AS "collects"`;
+    expect({ prisma: platformCollects(await settlementMonthPlan(db, t.id, monthRange(AUGUST))), sql: sql!.collects }).toEqual({ prisma: expected, sql: expected });
   });
 });
 
@@ -247,6 +306,25 @@ describe("a month with money but without a plan", { timeout: 60_000 }, () => {
     await expect(lock(t, AUGUST)).resolves.toBe(PAGE);
     await expect(runJob(t, "2026-10-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1 });
     await expect(settlement(t, SEPTEMBER)).resolves.toMatchObject({ carriedInCents: BigInt(-4_800), carriedOutCents: BigInt(-4_800) });
+  });
+
+  it("the job still updates an unlocked draft after its plan was refunded, and leaves the invoice payable", async () => {
+    const t = await tenant("draft-only", null);
+    const planPayment = await buyPlan(t, NEW_FEE, "2026-07-01T00:00:00.000Z");
+    // No buyer money at all: the draft is the only reason to settle July again.
+    await expect(runJob(t, "2026-08-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, settledWithoutPlan: 0 });
+    await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(NEW_FEE) });
+    const before = await invoices(t);
+    expect(before).toEqual([expect.objectContaining({ monthKey: JULY, monthlyFeeCents: NEW_FEE, status: "issued" })]);
+    setNow("2026-08-07T00:00:00.000Z");
+    await notify(t, planPayment, { eventType: "refunded", refundAmountCents: NEW_FEE });
+
+    await expect(runJob(t, "2026-08-08T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1 });
+    await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0), finalPayoutAmountCents: BigInt(0) });
+    await expect(invoices(t)).resolves.toEqual(before);
+    // A locked month is not a draft: the job leaves it alone.
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+    await expect(runJob(t, "2026-08-09T00:00:00.000Z")).resolves.toMatchObject({ processed: 0, locked: 0 });
   });
 
   it("without money is not settled: a clear message by hand, nothing by the job", async () => {
@@ -335,5 +413,64 @@ describe("the payout check of a lock follows the month's collection mode", { tim
     expect(draft).toMatchObject({ finalPayoutAmountCents: BigInt(0) });
     await db.vendorSubscription.updateMany({ where: { vendorId: t.id }, data: { paymentMode: "platform", } });
     await expect(lock(t, JULY)).resolves.toBe(`${PAGE}?error=stale_settlement`);
+  });
+});
+
+describe("ended months without a settlement are listed until someone settles them", { timeout: 60_000 }, () => {
+  // Months no other test uses, so the page's list is never cut off by other merchants.
+  const FEBRUARY = "2024-02", MARCH = "2024-03", APRIL = "2024-04", MAY = "2024-05";
+  const NOTHING = { paymentCount: 0, grossAmountCents: 0, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 };
+
+  async function lists(t: Tenant, now: string) {
+    const { rows } = await readMonthsWithoutSettlement(db, new Date(now));
+    const { monthsWithoutSettlement } = await readMissedSettlementPayments(db);
+    return {
+      page: rows.filter((row) => row.vendorId === t.id).map(({ vendorId: _vendorId, vendorName: _vendorName, ...row }) => row),
+      script: monthsWithoutSettlement.filter((row) => row.vendorId === t.id).map(({ vendorId: _vendorId, collection: _collection, ...row }) => row),
+    };
+  }
+
+  it("also when the month only has a refund, or only a carried balance, to deduct", async () => {
+    const t = await tenant("unsettled", null);
+    const payment = await sale(t, 100_000, "2024-02-10T00:00:00.000Z");
+    const other = await sale(t, 10_000, "2024-02-11T00:00:00.000Z");
+    setNow("2024-03-05T00:00:00.000Z");
+    await expect(lists(t, "2024-03-05T00:00:00.000Z")).resolves.toEqual({
+      page: [{ ...NOTHING, monthKey: FEBRUARY, paymentCount: 2, grossAmountCents: 110_000 }], script: [{ ...NOTHING, monthKey: FEBRUARY, paymentCount: 2, grossAmountCents: 110_000 }],
+    });
+    await generate(t, FEBRUARY);
+    await expect(lock(t, FEBRUARY)).resolves.toBe(PAGE);
+
+    // March: only a refund. One that PayUni has not confirmed is not money yet.
+    setNow("2024-03-20T00:00:00.000Z");
+    await refund(t, payment, 60_000);
+    await db.refundRecord.create({ data: { vendorId: t.id, paymentTransactionId: other.id, monthKey: MARCH, refundAmountCents: 1_000, status: "pending" } });
+    const march = { ...NOTHING, monthKey: MARCH, refundCount: 1, refundAmountCents: 60_000 };
+    await expect(lists(t, "2024-03-31T23:59:59.999Z")).resolves.toMatchObject({ page: [] });
+    await expect(lists(t, "2024-04-05T00:00:00.000Z")).resolves.toEqual({ page: [march], script: [march] });
+    await expect(lists(await tenant("unsettled-other", null), "2024-04-05T00:00:00.000Z")).resolves.toEqual({ page: [], script: [] });
+
+    // Settled, March carries its balance into April, where nothing else happened.
+    setNow("2024-04-05T00:00:00.000Z");
+    await expect(generate(t, MARCH)).resolves.toBe(`${PAGE}?status=generated_without_plan`);
+    await expect(lock(t, MARCH)).resolves.toBe(PAGE);
+    const april = { ...NOTHING, monthKey: APRIL, carriedInCents: -57_600 };
+    await expect(lists(t, "2024-05-05T00:00:00.000Z")).resolves.toEqual({ page: [april], script: [april] });
+
+    setNow("2024-05-05T00:00:00.000Z");
+    await generate(t, APRIL);
+    await expect(settlement(t, APRIL)).resolves.toMatchObject({ carriedInCents: BigInt(-57_600), carriedOutCents: BigInt(-57_600) });
+    // The balance moved on to May, which had not ended yet for the page.
+    await expect(lists(t, "2024-05-05T00:00:00.000Z")).resolves.toEqual({ page: [], script: [{ ...april, monthKey: MAY }] });
+  });
+
+  it("adds up every kind of money of one month in one row", async () => {
+    const t = await tenant("unsettled-mixed", null);
+    const payment = await sale(t, 50_000, "2024-02-10T00:00:00.000Z");
+    setNow("2024-02-20T00:00:00.000Z");
+    await refund(t, payment, 5_000);
+    await refund(t, payment, 10_000);
+    const february = { ...NOTHING, monthKey: FEBRUARY, paymentCount: 1, grossAmountCents: 50_000, refundCount: 2, refundAmountCents: 15_000 };
+    await expect(lists(t, "2024-03-05T00:00:00.000Z")).resolves.toEqual({ page: [february], script: [february] });
   });
 });
