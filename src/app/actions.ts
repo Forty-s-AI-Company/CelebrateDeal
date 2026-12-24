@@ -1453,12 +1453,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
         where: { id, vendorId: vendor.id },
       });
       if (payout?.vendorId !== vendor.id) throw new AffiliatePayoutMutationConflict();
-      if (
-        payout.payoutItemId !== null
-        || !payoutAmountAllowsOutcome(payout, status)
-      ) {
-        throw new AffiliatePayoutMutationConflict();
-      }
+      if (payout.payoutItemId !== null || !payoutAmountAllowsOutcome(payout, status)) throw new AffiliatePayoutMutationConflict();
       if (payout.status === "paid" && !payout.paidAt) throw new AffiliatePayoutMutationConflict();
       if (payout.status === "void" && payout.paidAt) throw new AffiliatePayoutMutationConflict();
       if (payout.status === status) return;
