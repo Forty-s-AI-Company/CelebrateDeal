@@ -202,6 +202,22 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).not.toContain("前往安全付款頁");
   });
 
+  it("explains a provider without an external payment page in plain words (A20-10)", async () => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    mocks.paymentTransactionFindFirst.mockResolvedValue({
+      id: "transaction-manual",
+      metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id, checkoutSession: { provider: "demo", mode: "manual", nextAction: "await_manual_confirmation" } },
+    });
+
+    const html = renderToStaticMarkup(await InvoiceDetailPage({
+      params: Promise.resolve({ invoiceId: invoice.id }),
+      searchParams: Promise.resolve({ status: "checkout", transactionId: "transaction-manual" }),
+    }));
+
+    expect(html).toContain("目前的付款服務還沒有提供外部付款頁面");
+    expect(html).not.toContain("adapter");
+  });
+
   it("does not expose a stale pending checkout after the invoice is no longer payable", async () => {
     mocks.paymentTransactionFindFirst.mockResolvedValue({
       id: "transaction-stale-checkout",

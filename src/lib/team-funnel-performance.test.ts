@@ -147,6 +147,7 @@ describe("team funnel performance", () => {
     expect(db.refundRecord.findMany).toHaveBeenCalledWith({
       where: {
         vendorId: "vendor-1",
+        status: "processed",
         processedAt: { gte: new Date("2026-06-30T16:00:00.000Z"), lt: new Date("2026-07-01T16:00:00.000Z") },
         paymentTransaction: {
           teamAttribution: {

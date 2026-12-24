@@ -145,6 +145,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "readLandingPageTemplateTargetAction",
   "readPlatformTemplateDocumentAction",
   "readStepTemplatePreviewAction",
+  "recalculatePlatformReferralPayoutAction",
   "recordAffiliatePayoutOutcomeAction",
   "recordCoursePayoutOutcomeAction",
   "recordPlatformReferralPayoutOutcomeAction",

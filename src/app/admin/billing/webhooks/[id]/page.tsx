@@ -280,7 +280,7 @@ function OversoldRefundCard({ eventId, open, payment, defaults, cancelledOrder }
 }
 
 const REFUND_COMPLETION_STATE_CHANGED = "送出後這筆交易的狀態或已退金額變了（例如另一個處理已先記了退款），本系統不能照原樣記這筆退款。請到退款對帳頁核對 PayUni 實際退款金額；對不上請找工程協助。";
-const REFUND_COMPLETION_ACCOUNTING_MISMATCH = "方案訂閱、聯盟佣金或課程分潤紀錄無法承接這筆退款，退款對帳通常也記不進去，請找工程協助。";
+const REFUND_COMPLETION_ACCOUNTING_MISMATCH = "方案訂閱、商家帳單、聯盟佣金或課程分潤紀錄無法承接這筆退款，退款對帳通常也記不進去，請找工程協助。";
 
 /** A8-03 (review m-3): fixed plain-language causes; the raw error is never shown. */
 const REFUND_COMPLETION_FAILURE_MESSAGES: Record<PayUniRefundCompletionFailure, string> = {
@@ -295,6 +295,7 @@ const REFUND_COMPLETION_FAILURE_MESSAGES: Record<PayUniRefundCompletionFailure, 
   fee_exceeds_remaining: REFUND_COMPLETION_STATE_CHANGED,
   order_not_refundable: "送出後訂單狀態變了，訂單無法收這筆退款，退款對帳通常也記不進去，請找工程協助處理訂單與退款紀錄。",
   platform_subscription_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
+  invoice_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
   affiliate_calculation_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
   course_allocation_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
 };

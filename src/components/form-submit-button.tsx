@@ -95,7 +95,9 @@ export function FormSubmitButton({
           </span>
         ) : children}
       </button>
-      <span role="status" aria-live="polite" className="sr-only">
+      {/* Pinned to the corner: an absolute element left at its static position inside a
+          scrolling table (no positioned ancestor) widens the whole page on phones. */}
+      <span role="status" aria-live="polite" className="sr-only left-0 top-0">
         {isActivePending ? pendingMessage : ""}
       </span>
       {dialog}

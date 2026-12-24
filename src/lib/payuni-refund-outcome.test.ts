@@ -27,6 +27,7 @@ describe("PayUni refund outcome codes (A8-03 review M-1, n-3)", () => {
     ["validation_failed", "transaction_conflict", "refund_retry_later"],
     ["validation_failed", "order_not_refundable", "refund_order_not_refundable"],
     ["validation_failed", "platform_subscription_mismatch", "refund_accounting_mismatch"],
+    ["validation_failed", "invoice_mismatch", "refund_accounting_mismatch"],
     ["validation_failed", "affiliate_calculation_mismatch", "refund_accounting_mismatch"],
     ["validation_failed", "course_allocation_mismatch", "refund_accounting_mismatch"],
   ] as const)("maps %s (%s) to %s", (disposition, reason, code) => {

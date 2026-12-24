@@ -153,6 +153,23 @@ describe("payment webhook invariants", () => {
     }, existing)).toThrow("事件類型");
   });
 
+  it.each(["reconcile:payuni:" + "c".repeat(64), `request:${"c".repeat(32)}`, `ambiguous:${"c".repeat(32)}`])(
+    "A21-03: sends any other PayUni refund to manual review once a processed refund has only the local identity %s",
+    (providerEventId) => {
+      const existing = payment({
+        status: "partially_refunded", refundedAmountCents: 20_000, providerName: "payuni", providerTradeNo: "trade",
+        refunds: [{ providerEventId, refundAmountCents: 20_000, status: "processed" }],
+      });
+      const notice = { eventId: "close-1", eventType: "partially_refunded", refundAmountCents: 20_000 } as const;
+      expect(() => validatePaymentWebhookInvariants(notice, existing)).toThrow("只有本地識別碼");
+      // A refused request never refunded anything, and other providers do not use these identities.
+      expect(validatePaymentWebhookInvariants(notice, { ...existing, refunds: [{ providerEventId, refundAmountCents: 20_000, status: "failed" }] }).duplicateRefundEvent).toBe(false);
+      expect(validatePaymentWebhookInvariants(notice, { ...existing, providerName: "demo" }).duplicateRefundEvent).toBe(false);
+      // A paid replay is not a refund.
+      expect(validatePaymentWebhookInvariants({ eventId: "paid", eventType: "paid", refundAmountCents: 0 }, existing).duplicateRefundEvent).toBe(false);
+    },
+  );
+
   it("rejects a refund callback while a request reservation is pending", () => {
     const existing = payment({
       refunds: [{ providerEventId: `request:${"b".repeat(32)}`, refundAmountCents: 20_000, status: "pending" }],
