@@ -22,6 +22,7 @@ const upstashRestCredentialEnvKey = ["UPSTASH", "REDIS", "REST", "TO" + "KEN"].j
 const KEY = "personal-data-export-stream:vendor-synthetic-1";
 const OTHER_KEY = "personal-data-export-stream:vendor-synthetic-2";
 const TTL_MS = 330_000;
+const REDIS_KEY = `celebratedeal:development:lease:${KEY}`;
 
 function configureUpstash() {
   vi.stubEnv("RATE_LIMIT_PROVIDER", "upstash_redis");
@@ -79,6 +80,8 @@ function acquired(result: ConcurrencyLeaseResult) {
 
 beforeEach(() => {
   mocks.captureOperationalError.mockReset();
+  // The key's environment segment must not depend on the machine running the tests.
+  vi.stubEnv("VERCEL_ENV", undefined);
 });
 
 afterEach(() => {
@@ -165,24 +168,48 @@ describe("concurrency leases on Upstash", () => {
     const upstash = fakeUpstash();
 
     // Two streams already run on other instances.
-    upstash.sets.set(`celebratedeal:lease:${KEY}`, new Map([["elsewhere-1", Date.now() + 100_000], ["elsewhere-2", Date.now() + 200_000]]));
+    upstash.sets.set(REDIS_KEY, new Map([["elsewhere-1", Date.now() + 100_000], ["elsewhere-2", Date.now() + 200_000]]));
     expect(await acquireConcurrencyLease(KEY, 2, TTL_MS)).toEqual({ status: "busy", retryAfterSeconds: 100 });
     // This instance holds nothing in memory: the refusal came from the shared set.
     expect(inMemoryConcurrencyLeaseCountForTests()).toBe(0);
 
-    upstash.sets.get(`celebratedeal:lease:${KEY}`)!.delete("elsewhere-1");
+    upstash.sets.get(REDIS_KEY)!.delete("elsewhere-1");
     const lease = acquired(await acquireConcurrencyLease(KEY, 2, TTL_MS));
     const evalCommand = upstash.commands.at(-1)!;
     // KEYS: only the lease key, which holds the vendor id and nothing else.
-    expect(evalCommand.slice(2, 4)).toEqual([1, `celebratedeal:lease:${KEY}`]);
+    expect(evalCommand.slice(2, 4)).toEqual([1, REDIS_KEY]);
     expect(evalCommand.slice(4, 7)).toEqual([String(Date.now()), "2", String(TTL_MS)]);
     const holderId = String(evalCommand[7]);
-    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.get(holderId)).toBe(Date.now() + TTL_MS);
+    expect(upstash.sets.get(REDIS_KEY)!.get(holderId)).toBe(Date.now() + TTL_MS);
 
     await lease.release();
     await lease.release();
-    expect(upstash.commands.filter(([name]) => name === "ZREM")).toEqual([["ZREM", `celebratedeal:lease:${KEY}`, holderId]]);
-    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.has(holderId)).toBe(false);
+    expect(upstash.commands.filter(([name]) => name === "ZREM")).toEqual([["ZREM", REDIS_KEY, holderId]]);
+    expect(upstash.sets.get(REDIS_KEY)!.has(holderId)).toBe(false);
+    expect(mocks.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  it("keeps the slots of Production and Preview apart in one shared Upstash, and releases in the same environment", async () => {
+    configureUpstash();
+    const upstash = fakeUpstash();
+    const redisKey = (environment: string) => `celebratedeal:${environment}:lease:${KEY}`;
+
+    // Staging takes every slot of the key.
+    vi.stubEnv("VERCEL_ENV", "preview");
+    const staging = acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    expect(await acquireConcurrencyLease(KEY, 1, TTL_MS)).toMatchObject({ status: "busy" });
+
+    // Production, and a runtime without VERCEL_ENV, still have their own.
+    vi.stubEnv("VERCEL_ENV", "production");
+    acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    expect(await acquireConcurrencyLease(KEY, 1, TTL_MS)).toMatchObject({ status: "busy" });
+    vi.stubEnv("VERCEL_ENV", undefined);
+    acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
+    expect([...upstash.sets.keys()]).toEqual([redisKey("preview"), redisKey("production"), redisKey("development")]);
+
+    await staging.release();
+    expect(upstash.commands.at(-1)!.slice(0, 2)).toEqual(["ZREM", redisKey("preview")]);
+    expect([...upstash.sets.values()].map((holders) => holders.size)).toEqual([0, 1, 1]);
     expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
@@ -240,7 +267,7 @@ describe("concurrency leases on Upstash", () => {
     // Counted in memory for now, and the possible orphan is removed by its id.
     expect(inMemoryConcurrencyLeaseCountForTests(KEY)).toBe(1);
     expect(commands.map(([name]) => name)).toEqual(["EVAL", "ZREM"]);
-    expect(commands[1]).toEqual(["ZREM", `celebratedeal:lease:${KEY}`, commands[0]![7]]);
+    expect(commands[1]).toEqual(["ZREM", REDIS_KEY, commands[0]![7]]);
 
     // During the cooldown Upstash is not called at all, so there is nothing to clean up.
     acquired(await acquireConcurrencyLease(KEY, 2, TTL_MS));
@@ -263,19 +290,19 @@ describe("concurrency leases on Upstash", () => {
     acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
     await new Promise((resolve) => setTimeout(resolve, 0));
     // The clean-up ZREM for the same holder reached Redis first and found nothing.
-    expect(upstash.commands).toEqual([["ZREM", `celebratedeal:lease:${KEY}`, orphanId]]);
-    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)?.size ?? 0).toBe(0);
+    expect(upstash.commands).toEqual([["ZREM", REDIS_KEY, orphanId]]);
+    expect(upstash.sets.get(REDIS_KEY)?.size ?? 0).toBe(0);
     // Then the late EVAL adds the holder nobody will release.
     await lateEval!();
     expect(upstash.commands.map(([name]) => name)).toEqual(["ZREM", "EVAL"]);
-    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.get(orphanId)).toBe(Date.now() + TTL_MS);
+    expect(upstash.sets.get(REDIS_KEY)!.get(orphanId)).toBe(Date.now() + TTL_MS);
 
     // Once Upstash answers again, the orphan holds the key's only slot until its TTL.
     resetInMemoryRateLimitForTests();
     expect(await acquireConcurrencyLease(KEY, 1, TTL_MS)).toEqual({ status: "busy", retryAfterSeconds: TTL_MS / 1000 });
     vi.advanceTimersByTime(TTL_MS);
     acquired(await acquireConcurrencyLease(KEY, 1, TTL_MS));
-    expect(upstash.sets.get(`celebratedeal:lease:${KEY}`)!.has(orphanId)).toBe(false);
+    expect(upstash.sets.get(REDIS_KEY)!.has(orphanId)).toBe(false);
   });
 
   it("ignores a failed orphan clean-up", async () => {
@@ -323,6 +350,6 @@ describe("concurrency leases on Upstash", () => {
     const upstash = fakeUpstash();
     acquired(await acquireConcurrencyLease(`personal-data-export-stream:${"v".repeat(5_000)}`, 1, TTL_MS));
     const key = String(upstash.commands[0]![3]);
-    expect(key).toMatch(/^celebratedeal:lease:personal-data-export-stream:sha256:[0-9a-f]{64}$/u);
+    expect(key).toMatch(/^celebratedeal:development:lease:personal-data-export-stream:sha256:[0-9a-f]{64}$/u);
   });
 });

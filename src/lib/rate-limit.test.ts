@@ -22,6 +22,7 @@ import {
   MEMORY_BUCKETS_PER_SCOPE,
   RATE_LIMIT_ALERT_INTERVAL_MS,
   type RateLimitChecks,
+  rateLimitKeyEnvironment,
   rateLimitScope,
   resetInMemoryRateLimitForTests,
   UPSTASH_FAILURE_COOLDOWN_MS,
@@ -78,6 +79,8 @@ async function enterCooldown() {
 
 beforeEach(() => {
   mocks.captureOperationalError.mockReset();
+  // The key's environment segment must not depend on the machine running the tests.
+  vi.stubEnv("VERCEL_ENV", undefined);
 });
 
 afterEach(() => {
@@ -130,7 +133,7 @@ describe("rate limit providers", () => {
 
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     const sentKey = JSON.parse(String(init?.body))[3] as string;
-    expect(sentKey).toMatch(/^celebratedeal:rl:login-source-email:sha256:[0-9a-f]{64}$/);
+    expect(sentKey).toMatch(/^celebratedeal:development:rl:login-source-email:sha256:[0-9a-f]{64}$/);
   });
 
   it.each([
@@ -586,6 +589,62 @@ describe("rate limit providers", () => {
  * one round trip. It must answer and count exactly like checkRateLimit
  * called for each check in order, stopping at the first refusal.
  */
+describe("environment segment of the Upstash keys", () => {
+  /** The keys one two-check batch sends to Upstash under this VERCEL_ENV. */
+  async function sentKeys(vercelEnv: string | undefined) {
+    vi.stubEnv("VERCEL_ENV", vercelEnv);
+    configureUpstash();
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ result: [1, 60_000, 1, 60_000] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await checkRateLimits(request(), [
+      { key: "checkout", limit: 5, windowMs: 60_000, options: { clientIp: syntheticIp } },
+      { key: `login-source-email:${"a".repeat(5_000)}`, limit: 5, windowMs: 60_000, options: { clientIp: syntheticIp } },
+    ])).toBeNull();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    return (JSON.parse(String(init.body)) as string[]).slice(3, 5);
+  }
+
+  it.each([
+    ["production", "production"],
+    ["preview", "preview"],
+    ["development", "development"],
+    [undefined, "development"],
+    ["", "development"],
+    ["staging", "development"],
+    ["Production", "development"],
+  ])("maps VERCEL_ENV=%s to %s", (vercelEnv, expected) => {
+    vi.stubEnv("VERCEL_ENV", vercelEnv);
+    expect(rateLimitKeyEnvironment()).toBe(expected);
+  });
+
+  it("gives Production, Preview and everything else different keys for the same identity, short or hashed", async () => {
+    const production = await sentKeys("production");
+    const preview = await sentKeys("preview");
+    const unset = await sentKeys(undefined);
+
+    expect(production[0]).toBe(`celebratedeal:production:rl:checkout:${syntheticIp}`);
+    expect(preview[0]).toBe(`celebratedeal:preview:rl:checkout:${syntheticIp}`);
+    expect(unset[0]).toBe(`celebratedeal:development:rl:checkout:${syntheticIp}`);
+    expect(production[1]).toMatch(/^celebratedeal:production:rl:login-source-email:sha256:[0-9a-f]{64}$/);
+    expect(new Set([...production, ...preview, ...unset]).size).toBe(6);
+    // Only the environment segment differs.
+    expect(preview).toEqual(production.map((key) => key.replace("celebratedeal:production:", "celebratedeal:preview:")));
+  });
+
+  it.each(["production", "preview", undefined])("keeps the scope of alerts and memory buckets free of the segment under VERCEL_ENV=%s", async (vercelEnv) => {
+    vi.stubEnv("VERCEL_ENV", vercelEnv);
+    configureUpstash();
+    vi.stubGlobal("fetch", failingFetch());
+
+    expect(await checkRateLimit(request(), "buyer-support-grant:grant-1", 1, 60_000, { clientIp: syntheticIp })).toBeNull();
+    expect((await checkRateLimit(request(), "buyer-support-grant:grant-1", 1, 60_000, { clientIp: syntheticIp }))?.status).toBe(429);
+
+    expect(mocks.captureOperationalError.mock.calls[0]![1]).toMatchObject({ status: "memory_fallback", operation: "buyer-support-grant" });
+    expect(inMemoryRateLimitBucketCountForTests("buyer-support-grant")).toBe(1);
+    expect(inMemoryRateLimitBucketCountForTests()).toBe(1);
+  });
+});
+
 describe("batched rate limits (checkRateLimits)", () => {
   const renewalChecks: RateLimitChecks = [
     { key: "live-admission-renewal", limit: 12, windowMs: 60_000, options: { clientIp: "viewer-session:0123456789abcdef" } },
@@ -637,13 +696,13 @@ describe("batched rate limits (checkRateLimits)", () => {
       "EVAL",
       singles[0]![1],
       3,
-      // Unchanged keys: the counts of a deploy carry over.
+      // The same keys as one call per check, so both ways share their counts.
       singles[0]![3], singles[1]![3], singles[2]![3],
       "12", "60000", "480", "60000", "600", "60000",
     ]);
-    expect(batch[3]).toBe("celebratedeal:rl:live-admission-renewal:viewer-session:0123456789abcdef");
-    expect(batch[4]).toBe(`celebratedeal:rl:live-admission-renewal-live:live-1:${syntheticIp}`);
-    expect(batch[5]).toBe(`celebratedeal:rl:live-admission-renewal-ip:${syntheticIp}`);
+    expect(batch[3]).toBe("celebratedeal:development:rl:live-admission-renewal:viewer-session:0123456789abcdef");
+    expect(batch[4]).toBe(`celebratedeal:development:rl:live-admission-renewal-live:live-1:${syntheticIp}`);
+    expect(batch[5]).toBe(`celebratedeal:development:rl:live-admission-renewal-ip:${syntheticIp}`);
     expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
