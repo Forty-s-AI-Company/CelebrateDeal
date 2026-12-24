@@ -523,6 +523,15 @@ CSRF_SECRET=<production 的 CSRF_SECRET> DATA_ENCRYPTION_KEYRING=<production 的
 - 課後信與序列信不在範圍內。
 
 
+### 9.5 部署月結規則變更期間的月結操作（A20-11）
+
+適用於 staging 與 production 第一次部署 `20261224190000_payment_settlement_month_key` 與對應程式，以及之後把程式回滾到 A20-11 之前的情況。
+
+1. 部署開始前通知平台財務：**部署期間不要產生或鎖定月結**，並避開每月自動產生月結的排程時段。舊程式不認得 `PaymentTransaction.settlementMonthKey`，只會少算遲到的付款，不會重複算。
+2. 確認 migration 完成、所有舊版本的實例都已退場。
+3. **部署後，每一份還沒鎖定的草稿都先重新產生，再鎖定。** 部署前產生的草稿若金額已經不同，鎖定會回 `stale_settlement`，這是預期行為，重新產生即可；不要用其他方式繞過。
+4. 第一次部署後，經 owner 授權以唯讀方式執行一次 `scripts/settlement-missed-payments.ts`，處理以前漏掉的付款（`docs/domain-workflows.md`「月結鎖定後才入帳的付款」）。
+
 ## 10. 參考資料
 
 - Supabase Prisma guide: https://supabase.com/docs/guides/database/prisma
