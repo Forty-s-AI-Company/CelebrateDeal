@@ -17,7 +17,7 @@ describe("public policy and operations entrypoints", () => {
       expect(html).toContain(`href="${href}"`);
     }
     expect(html).toContain("Carry Digital Nomad 凱瑞數位");
-    expect(html).toContain('href="mailto:a88221144@gmail.com"');
+    expect(html).toContain('href="mailto:support@carry-digital-nomad.in.net"');
     expect(html).toContain("各政策頁會顯示其版本與生效狀態");
     expect(html).not.toContain("support@celebratedeal.com");
   });
@@ -41,6 +41,18 @@ describe("public policy and operations entrypoints", () => {
     expect(html).toContain('href="/support/orders"');
     expect(html).toContain('href="/support/requests"');
     for (const internal of internalLabels) expect(html).not.toContain(internal);
+  });
+
+  it("shows only the platform support mailbox on every policy page and in the shared footer", () => {
+    const pages = [
+      renderToStaticMarkup(<PublicPolicyShell><PublicResourceLinks /></PublicPolicyShell>),
+      ...(["terms", "privacy", "refunds"] as const).map((slug) => renderToStaticMarkup(<PolicyDocument policy={resolved(slug)} />)),
+    ];
+
+    for (const html of pages) {
+      expect(html).toContain("support@carry-digital-nomad.in.net");
+      expect(html).not.toContain("@gmail.com");
+    }
   });
 
   it("states the approved product boundaries without inventing unavailable channels", () => {
@@ -113,7 +125,8 @@ describe("public policy and operations entrypoints", () => {
     expect(resolvePolicyStatus("2026-11-01", new Date("2026-10-31T15:59:59Z"))).toBe("scheduled");
     expect(resolvePolicyStatus("2026-11-01", new Date("2026-10-31T16:00:00Z"))).toBe("published");
     expect(resolvePolicyStatus("2026-11-01", new Date("2027-01-01T00:00:00Z"))).toBe("published");
-    expect(resolved("privacy", new Date("2026-11-01T09:00:00+08:00")).publication.status).toBe("published");
+    expect(resolved("privacy", new Date("2026-12-24T00:00:00+08:00")).publication.status).toBe("published");
+    expect(resolved("privacy", new Date("2026-12-23T23:59:59+08:00")).publication.status).toBe("scheduled");
     expect(resolved("privacy").publication.status).toBe("scheduled");
   });
 });

@@ -36,12 +36,12 @@ describe("/policies/[slug] route", () => {
   });
 
   it("renders the effective state once the Taipei effective date arrives", async () => {
-    vi.useFakeTimers({ now: new Date("2026-10-31T23:59:59+08:00") });
+    vi.useFakeTimers({ now: new Date("2026-12-23T23:59:59+08:00") });
     const before = renderToStaticMarkup(await PolicyPage({ params: Promise.resolve({ slug: "terms" }) }));
     expect(before).toContain('data-policy-publication="scheduled"');
     expect(before).toContain("本版本尚未生效");
 
-    vi.setSystemTime(new Date("2026-11-01T00:00:00+08:00"));
+    vi.setSystemTime(new Date("2026-12-24T00:00:00+08:00"));
     const after = renderToStaticMarkup(await PolicyPage({ params: Promise.resolve({ slug: "terms" }) }));
     expect(after).toContain('data-policy-publication="published"');
     expect(after).not.toContain("本版本尚未生效");
@@ -50,9 +50,9 @@ describe("/policies/[slug] route", () => {
 
   it("stores publication metadata per policy instead of deriving it from a shared renderer value", () => {
     for (const policy of Object.values(publicPolicies)) {
-      expect(policy.publication.version).toBe("2026.10.18");
+      expect(policy.publication.version).toBe("2026.12.24");
       expect(policy.publication.version).toMatch(/^\d{4}\.\d{2}\.\d{2}$/u);
-      expect(policy.publication.effectiveDate).toBe("2026-11-01");
+      expect(policy.publication.effectiveDate).toBe("2026-12-24");
       expect(policy.publication).not.toHaveProperty("status");
     }
     expect(publicPolicies.terms.publication).not.toBe(publicPolicies.privacy.publication);
