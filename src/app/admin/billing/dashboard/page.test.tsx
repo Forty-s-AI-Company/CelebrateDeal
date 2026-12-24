@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   count: vi.fn(),
   queryRaw: vi.fn(),
+  voided: vi.fn(),
 }));
 
 vi.mock("@/app/actions", () => ({ refundPaymentTransactionAction: vi.fn() }));
@@ -26,6 +27,7 @@ vi.mock("@/lib/db", () => ({
     webhookEvent: { findMany: mocks.findMany, count: mocks.count },
     auditLog: { findMany: mocks.findMany },
     $queryRaw: mocks.queryRaw,
+    affiliateCommission: { findFirst: mocks.voided },
   }),
 }));
 
@@ -86,6 +88,8 @@ describe("/admin/billing/dashboard route", () => {
     // The reason is required here as on the commission list.
     expect(html).toMatch(/<input required=""[^>]*aria-label="作廢「推廣夥伴」佣金的原因（必填）"[^>]*name="reason"/u);
     expect(html).toContain("確認作廢這筆聯盟佣金");
+    // A20-10 (L4): the confirmation says whose commission and how much.
+    for (const detail of ["推廣者：推廣夥伴", "商家：示範商家", "入帳月份：2026-07", "原始佣金：NT$5"]) expect(html).toContain(detail);
     // A20-07: the confirmation says what a void costs, and older commissions are reachable.
     expect(html).toContain("作廢等於不付這筆錢，推廣者不會收到這筆佣金");
     expect(html).toContain("不要為了讓商家的出款結案而作廢正常的佣金");
@@ -178,5 +182,26 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).not.toContain('data-testid="billing-refund-transaction-pending"');
     expect(html).toContain('data-testid="billing-refund-unavailable-transaction-refunded"');
     expect(html).not.toContain('data-testid="billing-refund-transaction-refunded"');
+  });
+});
+
+describe("/admin/billing/dashboard void result (A20-10)", () => {
+  const render = async (params: Record<string, string>) => renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve(params) }));
+
+  it("names the voided commission only when the database agrees", async () => {
+    mocks.voided.mockResolvedValue({ monthKey: "2026-05", referralCode: "REF-9", vendor: { name: "甲商家" }, affiliate: { name: "乙夥伴", code: "REF-9" } });
+    const html = await render({ result: "voided", commission: "commission-9" });
+    expect(html).toContain("甲商家 · 乙夥伴 · 2026-05：已作廢這筆聯盟佣金並寫入沖回紀錄");
+    expect(mocks.voided).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: "commission-9", status: "void" }) }));
+  });
+
+  it("says nothing when the commission does not match", async () => {
+    mocks.voided.mockResolvedValue(null);
+    expect(await render({ result: "voided", commission: "commission-9" })).not.toContain("已作廢這筆聯盟佣金");
+  });
+
+  it("does not look anything up beside an error or for an unknown result", async () => {
+    await render({ error: "conflict", result: "voided", commission: "commission-9" });
+    expect(mocks.voided).not.toHaveBeenCalled();
   });
 });

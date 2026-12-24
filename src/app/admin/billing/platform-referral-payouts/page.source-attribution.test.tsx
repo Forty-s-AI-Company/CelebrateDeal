@@ -235,6 +235,16 @@ describe("platform referral payout page source attribution", () => {
       expect(await render({ error: "vendor_not_stopped" })).toContain("目前沒有停止推薦佣金，沒有做任何變更");
     });
 
+    it("shows a stop or resume failure under the list heading, not at the top (A20-10)", async () => {
+      for (const error of ["invalid_vendor_stop", "vendor_not_referred", "vendor_already_stopped", "vendor_not_stopped", "vendor_conflict"]) {
+        const html = await render({ error });
+        expect(html.match(/role="alert"/gu)).toHaveLength(1);
+        expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('id="referred-vendors"'));
+      }
+      const payoutError = await render({ error: "conflict" });
+      expect(payoutError.indexOf('role="alert"')).toBeLessThan(payoutError.indexOf('id="referred-vendors"'));
+    });
+
     it("says nothing matched instead of claiming there are no referred vendors", async () => {
       const html = await render({ q: "不存在" });
 
