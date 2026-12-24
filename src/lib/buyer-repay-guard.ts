@@ -45,7 +45,8 @@ export const REPAY_CONFIRMATION_WINDOW_MS =
  *   oversold one that was collected and is being refunded);
  * - `confirming_evidence`: something says the buyer paid; they can only wait
  *   or contact support, and no page may offer another purchase;
- * - `confirming_window`: nothing says so, but it is too early to know. The
+ * - `confirming_window`: nothing says so, but it is too early to know, or the
+ *   lookup ended without an answer and finance has not closed it yet. The
  *   buyer may buy again after stating that they have not paid;
  * - `retry`: another payment may be offered.
  */
@@ -68,6 +69,8 @@ export type BuyerRepayFacts = {
   providerName: string | null;
   /** A verified paid notification, or a collection finance must reconcile, has no outcome yet. */
   awaitingPaidOutcome: boolean;
+  /** The reconciler gave up without an answer; finance has not closed the case yet. */
+  lookupUnresolved: boolean;
   /** PayUni's signed answer says the trade ended without a payment (TradeStatus 4). */
   confirmedUnpaid: boolean;
   /** When this checkout stopped being payable here: the release of its reservation. */
@@ -87,6 +90,8 @@ export function buyerRepayDecision(facts: BuyerRepayFacts, now: Date): BuyerRepa
   // The provider said the payment failed: the buyer may try again at once.
   if (facts.orderStatus === "payment_failed") return "retry";
   if (facts.providerName === LOCAL_ONLY_PROVIDER || facts.confirmedUnpaid) return "retry";
+  // No answer is not evidence of a payment, but it never becomes one of "not paid" either.
+  if (facts.lookupUnresolved) return "confirming_window";
   return now.getTime() < facts.checkoutClosedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS ? "confirming_window" : "retry";
 }
 
@@ -125,6 +130,8 @@ type RepayPayment = NonNullable<RepayOrder["primaryPaymentTransaction"]>;
 const PROVIDER_EXPIRED_REASON = "trade_expired";
 /** PayUni answered "not paid yet" at every query; the reconciler records it as a warning, not a collection. */
 const PROVIDER_NEVER_COLLECTED_REASON = "provider_pending_exhausted";
+/** The reconciler stopped without learning the result. Says nothing about a payment either way. */
+const LOOKUP_UNRESOLVED_REASONS = new Set<unknown>(["query_attempts_exhausted", "window_expired"]);
 
 function reconciliationRecord(payload: unknown) {
   const root = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
@@ -139,7 +146,8 @@ function reconciliationRecord(payload: unknown) {
 async function openManualReconciliations(db: DecisionDb, payments: readonly RepayPayment[]) {
   const mayBeCollected = new Set<string>();
   const providerExpired = new Set<string>();
-  if (payments.length === 0) return { mayBeCollected, providerExpired };
+  const lookupUnresolved = new Set<string>();
+  if (payments.length === 0) return { mayBeCollected, providerExpired, lookupUnresolved };
   const vendorByPayment = new Map(payments.map((payment) => [payment.id, payment.vendorId]));
   const events = await db.webhookEvent.findMany({
     where: {
@@ -155,9 +163,10 @@ async function openManualReconciliations(db: DecisionDb, payments: readonly Repa
     const { matchedTransaction, reason } = reconciliationRecord(event.payload);
     if (typeof matchedTransaction !== "string" || !event.vendorId || vendorByPayment.get(matchedTransaction) !== event.vendorId) continue;
     if (reason === PROVIDER_EXPIRED_REASON) providerExpired.add(matchedTransaction);
+    else if (LOOKUP_UNRESOLVED_REASONS.has(reason)) lookupUnresolved.add(matchedTransaction);
     else if (reason !== PROVIDER_NEVER_COLLECTED_REASON) mayBeCollected.add(matchedTransaction);
   }
-  return { mayBeCollected, providerExpired };
+  return { mayBeCollected, providerExpired, lookupUnresolved };
 }
 
 function checkoutClosedAt(order: RepayOrder) {
@@ -168,7 +177,7 @@ function checkoutClosedAt(order: RepayOrder) {
 }
 
 /**
- * Where a buyer who has not paid may buy again before the window ends. Never
+ * Where a buyer who has not paid may buy again while the result is confirmed. Never
  * while anything says they paid, and never for a credited order: it must not
  * fall back to a full-price checkout.
  */
@@ -198,7 +207,9 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
   });
   const payments = rows.flatMap((row) => row.primaryPaymentTransaction ? [row.primaryPaymentTransaction] : []);
   const [awaitingWebhook, manual] = await Promise.all([
-    findPaymentsAwaitingPaidWebhook(db, payments, now),
+    // Without the stock hold's 72-hour limit: an unprocessed paid notification
+    // stays evidence of a payment for as long as it has no outcome.
+    findPaymentsAwaitingPaidWebhook(db, payments, now, { maxIdleMs: null }),
     openManualReconciliations(db, payments),
   ]);
   for (const row of rows) {
@@ -210,6 +221,7 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
       paymentStatus: payment?.status ?? null,
       providerName: payment?.providerName ?? null,
       awaitingPaidOutcome: Boolean(payment && (awaitingWebhook.has(payment.id) || manual.mayBeCollected.has(payment.id))),
+      lookupUnresolved: Boolean(payment && manual.lookupUnresolved.has(payment.id)),
       confirmedUnpaid: Boolean(payment && (manual.providerExpired.has(payment.id)
         || (reconciliation?.status === "closed" && reconciliation.lastOutcome === "provider_expired"))),
       checkoutClosedAt: checkoutClosedAt(row),

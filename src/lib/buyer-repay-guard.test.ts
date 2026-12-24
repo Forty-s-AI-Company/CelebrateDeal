@@ -7,6 +7,7 @@ import {
   type BuyerRepayFacts,
 } from "@/lib/buyer-repay-guard";
 import { INVENTORY_RESERVATION_TTL_MS, PAYMENT_NOTIFY_GRACE_MS, PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
+import { PAID_WEBHOOK_HOLD_MS } from "@/lib/inventory-paid-webhook-hold";
 import { PAYMENT_RECONCILE_MAX_ATTEMPTS, PAYMENT_RECONCILE_MIN_AGE_MS } from "@/lib/payment-pending-reconciliation";
 import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
 
@@ -18,7 +19,7 @@ const at = (offsetMs: number) => new Date(closedAt.getTime() + offsetMs);
 function facts(overrides: Partial<BuyerRepayFacts> = {}): BuyerRepayFacts {
   return {
     orderStatus: "expired", hasOversoldEvent: false, paymentStatus: "expired", providerName: "payuni",
-    awaitingPaidOutcome: false, confirmedUnpaid: false, checkoutClosedAt: closedAt, ...overrides,
+    awaitingPaidOutcome: false, lookupUnresolved: false, confirmedUnpaid: false, checkoutClosedAt: closedAt, ...overrides,
   };
 }
 
@@ -65,6 +66,15 @@ describe("buyerRepayDecision", () => {
 
   it("lets waiting for a paid notification win over an earlier provider-expired answer", () => {
     expect(buyerRepayDecision(facts({ awaitingPaidOutcome: true, confirmedUnpaid: true }), at(0))).toBe("confirming_evidence");
+  });
+
+  it("keeps an unanswered lookup in the no-evidence state however late, below any evidence and above nothing (review m-1)", () => {
+    const later = at(10 * REPAY_CONFIRMATION_WINDOW_MS);
+    expect(buyerRepayDecision(facts({ lookupUnresolved: true }), later)).toBe("confirming_window");
+    expect(buyerRepayDecision(facts({ lookupUnresolved: true, awaitingPaidOutcome: true }), later)).toBe("confirming_evidence");
+    expect(buyerRepayDecision(facts({ lookupUnresolved: true, paymentStatus: "paid" }), later)).toBe("confirming_evidence");
+    expect(buyerRepayDecision(facts({ lookupUnresolved: true, confirmedUnpaid: true }), later)).toBe("retry");
+    expect(buyerRepayDecision(facts({ lookupUnresolved: true, orderStatus: "payment_failed", paymentStatus: "failed" }), later)).toBe("retry");
   });
 
   it("does not wait when nothing can have been paid", () => {
@@ -151,9 +161,33 @@ describe("loadBuyerRepayDecisions", () => {
 
   const later = at(10 * REPAY_CONFIRMATION_WINDOW_MS);
   it("waits for finance on a collection the system refused to apply, however long it takes", async () => {
-    for (const reason of ["payment_type_not_allowed", "amount_mismatch", "query_attempts_exhausted"]) {
+    for (const reason of ["payment_type_not_allowed", "amount_mismatch", "trade_status_unknown", "event_in_progress_exhausted", "not_found_after_trade_seen", "an_unknown_future_reason"]) {
       expect(await decide(database([row()], { manual: [manual(reason)] }), later)).toBe("confirming_evidence");
     }
+  });
+
+  it("lets the buyer buy again after confirming while a lookup ended without an answer (review m-1)", async () => {
+    for (const reason of ["query_attempts_exhausted", "window_expired"]) {
+      const open = await loadBuyerRepayDecisions(database([row()], { manual: [manual(reason)] }) as never, [order], later);
+      expect(open.get("order-a")).toEqual({ decision: "confirming_window", repurchaseHref: "/checkout/vendor-a/product-a" });
+      // Evidence next to it still wins.
+      expect(await decide(database([row()], { manual: [manual(reason), manual("amount_mismatch")] }), later)).toBe("confirming_evidence");
+    }
+  });
+
+  it.each(["exhausted", "received", "failed", "retrying"])("keeps an unprocessed paid notification (%s) as evidence long after the 72-hour stock hold (review M-2)", async (status) => {
+    const db = database([row()], { paid: [{
+      provider: "payuni", eventType: "paid", status, vendorId: null, updatedAt: at(0),
+      payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: "CD-A", grossAmountCents: 1000 } },
+    }] });
+    for (const age of [PAID_WEBHOOK_HOLD_MS - MINUTE, PAID_WEBHOOK_HOLD_MS + MINUTE, 30 * 24 * 60 * MINUTE]) {
+      const repay = (await loadBuyerRepayDecisions(db as never, [order], at(age))).get("order-a");
+      expect(repay).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+    }
+    const paidRead = db.webhookEvent.findMany.mock.calls.map(([args]) => args.where).find((where) => where.eventType === "paid");
+    expect(paidRead).not.toHaveProperty("updatedAt");
+    // Still bounded, so the read stays on the (status, createdAt) index.
+    expect(paidRead).toHaveProperty("createdAt");
   });
 
   it("does not wait for records that say no money was received", async () => {

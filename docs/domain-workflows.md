@@ -603,34 +603,6 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 同一筆訂單的已付款通知還在等重試時，若又成功處理到一筆付款失敗通知（`failed`，或補單查到失敗），`applyPaymentInventoryTransition` 仍會釋放這筆保留，不受這裡的 hold 影響（審查列為後續；PayUni 會不會在 paid 之後對同一個 `MerTradeNo` 送失敗未驗證）。
   - webhook-retry job 不會把停在 `received` 的已付款事件轉成 `failed`；PayUni 不再重送、補單又沒開時，只能等 72 小時上限（後續可讓 job 回收並告警）。
 
-### 訂單逾期後先確認付款結果，再提供重新付款（PAY-09，A19-01）
-
-`expired` 只代表我們的庫存保留到期，不代表買家沒付款：PayUni 的通知可能遺失或還在重試。以前買家頁面一逾期就顯示「重新付款」，已付款的買家可能付第二次。現在所有會引導買家再付一次的入口都問同一個純函式 `buyerRepayDecision`（`src/lib/buyer-repay-guard.ts`），結果只有四種：
-
-| 結果 | 意思 | 買家看到 |
-|---|---|---|
-| `none` | 不是未付款結束的訂單，或已收款待退款 | 不提供付款 |
-| `confirming_evidence` | 有證據可能已付款 | 「正在確認付款結果，請先不要重複付款」，只有客服與查看訂單，**絕對不出現重新購買** |
-| `confirming_window` | 還在確認期，沒有任何付款證據 | 「正在確認付款結果，若已完成付款請不要重複付款」，另有次要動作「我確定還沒付款，重新購買」 |
-| `retry` | 可以重新付款 | 原本的重新付款／恢復入口 |
-
-- **判斷順序**：
-  1. 訂單不是 `payment_failed`／`expired`，或有 `payment.oversold` 事件 → `none`（售完由〈付款後商品已售完〉的呈現處理）。
-  2. 有等待處理的已付款通知（同一套 A17 比對 `findPaymentsAwaitingPaidWebhook`），或有開啟中、可能已收款的人工對帳事件（同商家、`matchedTransaction` 是這筆交易；`trade_expired` 與 `provider_pending_exhausted` 代表沒收到款項，不算）→ `confirming_evidence`，不受確認期限制，`payment_failed` 也一樣。
-  3. 交易本身已收款但訂單沒有轉 `paid` → `confirming_evidence`。
-  4. `payment_failed`（金流明確回失敗）→ `retry`，立即可重試。
-  5. `expired` 且確定沒付款 → `retry`：PayUni 已驗章回覆逾期（`trade_expired` 事件，或補單 `closed / provider_expired`），或 `demo` provider（沒有遠端交易）。
-  6. 其他 `expired` → 確認期內 `confirming_window`，之後 `retry`，並附「若你已完成付款，請先聯絡我們確認，不要重複付款。」
-- **確認期 80 分鐘**（`REPAY_CONFIRMATION_WINDOW_MS`，從保留實際釋放時間 `InventoryReservation.releasedAt` 起算，約為結帳後 1 小時 50 分）＝付款頁期限 10 分鐘（釋放前一刻仍可能拿到舊表單）＋通知餘裕 10 分鐘＋補單在這個時段最長的查詢間隔 1 小時（`paymentReconcileDelayMs(3)`；補單約在結帳後 15、30、60、120 分鐘查詢）。所以確認期內一定有一次補單查詢晚於買家最後可能付款的時間；`buyer-repay-guard.test.ts` 用實際的補單間隔鎖住這一點，改任何一個常數都會重新推導。補單間隔在 `src/lib/payment-reconcile-schedule.ts`。
-- **重新購買（`confirming_window`）**：沒付款就離開的買家不必等 80 分鐘。按鈕（`src/components/repurchase-button.tsx`，沿用 `ConfirmActionButton`）一定先問「確定還沒有付款嗎？」並說明已付款會重複付款、請先聯絡客服，確認後才進入。能不能給由伺服器決定：`BuyerRepay.repurchaseHref` 只在 `confirming_window`、訂單沒有加購抵扣、而且有商品時才有值；**折抵訂單一律沒有**，不會退回全額結帳。
-- **同一個分頁的舊訂單紀錄**：結帳頁把訂單識別存在該分頁的 `sessionStorage`，回到同一商品的結帳頁會先問 recovery API，而不是直接顯示新結帳。所以這裡一定要有重新購買，否則買家會卡住。買家確認後，結帳頁會**再問一次伺服器**；這段時間若出現付款證據、訂單已付款或查詢失敗，就不開新訂單，也不清除舊紀錄。從結果頁或訂單查詢進來且同分頁還有舊紀錄時，結帳頁會再請買家確認一次。
-- **套用的入口**：`/checkout/result`（重新付款、恢復加購）；`/support/orders` 與 `/support/orders/<grantId>`（沒有付款按鈕，但不再只寫「付款逾期」）；結帳頁的「上次的訂單」與 `/checkout/recover/<grantId>`（`POST /api/payments/checkout/recovery` 回 409 `PAYMENT_CONFIRMING` 與布林值 `repurchaseAllowed`；不是 `true` 就不提供重新購買）；購買後加購（兩種確認中都先擋；前一筆 PayUni 加購逾期會釋放抵扣，加購會再次出現）：結果頁不顯示加購連結、`/checkout/offer` 顯示確認中、`POST /api/checkout/upsell` 的 `accept` 回 409。
-- **只讀、綁商家**：訂單來自買家 grant（或結帳自己的 key），每個查詢都再綁 `(vendorId, orderId)`；不寫入、不改訂單或金額。
-- **限制**：
-  - 這是引導，不是禁止付款：買家從商品頁、直播或到達頁重新開始結帳，仍可建立新訂單。
-  - Production 沒開 `PAYMENT_RECONCILE_ENABLED` 時，遺失的通知不會被查到，確認期過後只剩提醒文字。釋放 job 若延遲超過約 1 小時，補單的查詢間隔已拉長到 2 小時，確認期內不保證有一次查詢。
-  - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。
-
 ### 售完退款與月結（A9-01）
 
 售完（含 A8-04 已取消訂單收到付款）的款項在收款當月先算成商家營收、金流費與平台費算成商家成本，退款時再扣回。A9-01 讓三種結束方式（平台 PayUni 退款、PayUni 自己送來的全額退款通知、以「已在金流後台全額退款」結案）對商家的月結結果相同，並在退款記帳前擋下月結鎖定。退款記在哪個月份維持 D-32／F-039（審查 MAJOR-1 選 B，主對話 2026-12-09）：記帳當月、跳過已鎖定的月份，不改記到收款月份。
@@ -659,6 +631,37 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 ### 庫存不可為負（A8-04）
 
 `Product.inventory` 有資料庫限制 `Product_inventory_nonnegative_check`（`inventory >= 0`，欄位 NOT NULL）。所有扣庫存的寫入原本就帶 `inventory >= 數量` 條件，限制不會在正常流程觸發；若觸發（未來的寫入或觸發器），結帳與結帳恢復得到 `InventoryUnavailableError`（結帳回 409「售完」），晚到付款的重扣得到既有的 `inventory_conflict` 失敗（整筆回滾、重試），都不會把含資料列內容的資料庫錯誤往外傳。Migration 把既有負庫存改成 0 並逐筆寫 AuditLog（`product_inventory_negative_reset`，只有前後數值，以及當下仍被保留佔住的件數 `committedReservationUnits`／`heldReservationUnits`）。這些件數在之後退款或保留釋放時會照原本的保留加回庫存，但它們早已算在被歸零的負值裡；請商家等那些退款處理完再調一次庫存（runbook：`docs/operations/prisma-migration-guards-runbook.md` §9）。
+
+### 訂單逾期後先確認付款結果，再提供重新付款（PAY-09，A19-01）
+
+`expired` 只代表我們的庫存保留到期，不代表買家沒付款：PayUni 的通知可能遺失或還在重試。以前買家頁面一逾期就顯示「重新付款」，已付款的買家可能付第二次。現在所有會引導買家再付一次的入口都問同一個純函式 `buyerRepayDecision`（`src/lib/buyer-repay-guard.ts`），結果只有四種：
+
+| 結果 | 意思 | 買家看到 |
+|---|---|---|
+| `none` | 不是未付款結束的訂單，或已收款待退款 | 不提供付款 |
+| `confirming_evidence` | 有證據可能已付款 | 「正在確認付款結果，請先不要重複付款」，只有客服與查看訂單，**絕對不出現重新購買** |
+| `confirming_window` | 還在確認期，或補單查不到結果而財務還沒結案；沒有任何付款證據 | 「正在確認付款結果，若已完成付款請不要重複付款」，另有次要動作「我確定還沒付款，重新購買」 |
+| `retry` | 可以重新付款 | 原本的重新付款／恢復入口 |
+
+- **判斷順序**：
+  1. 訂單不是 `payment_failed`／`expired`，或有 `payment.oversold` 事件 → `none`（售完由〈付款後商品已售完〉的呈現處理）。
+  2. 有等待處理的已付款通知（同一套 A17 比對 `findPaymentsAwaitingPaidWebhook`，但**不設 72 小時上限**：那個上限只為了讓庫存不要永遠卡住，不代表買家沒付款；庫存釋放仍是 72 小時），或有開啟中、可能已收款的人工對帳事件（同商家、`matchedTransaction` 是這筆交易；`trade_expired` 與 `provider_pending_exhausted` 代表沒收到款項、`query_attempts_exhausted` 與 `window_expired` 只代表查不到結果，都不算）→ `confirming_evidence`，不受確認期限制，`payment_failed` 也一樣。
+  3. 交易本身已收款但訂單沒有轉 `paid` → `confirming_evidence`。
+  4. `payment_failed`（金流明確回失敗）→ `retry`，立即可重試。
+  5. `expired` 且確定沒付款 → `retry`：PayUni 已驗章回覆逾期（`trade_expired` 事件，或補單 `closed / provider_expired`），或 `demo` provider（沒有遠端交易）。
+  6. `expired` 而補單放棄時仍查不到結果（`query_attempts_exhausted`、`window_expired`）→ `confirming_window`，直到財務結案：提醒不要重複付款，買家確認後可重新購買。
+  7. 其他 `expired` → 確認期內 `confirming_window`，之後 `retry`，並附「若你已完成付款，請先聯絡我們確認，不要重複付款。」
+- **確認期 80 分鐘**（`REPAY_CONFIRMATION_WINDOW_MS`，從保留實際釋放時間 `InventoryReservation.releasedAt` 起算，約為結帳後 1 小時 50 分）＝付款頁期限 10 分鐘（釋放前一刻仍可能拿到舊表單）＋通知餘裕 10 分鐘＋補單在這個時段最長的查詢間隔 1 小時（`paymentReconcileDelayMs(3)`；補單約在結帳後 15、30、60、120 分鐘查詢）。所以確認期內一定有一次補單查詢晚於買家最後可能付款的時間；`buyer-repay-guard.test.ts` 用實際的補單間隔鎖住這一點，改任何一個常數都會重新推導。補單間隔在 `src/lib/payment-reconcile-schedule.ts`。
+- **重新購買（`confirming_window`）**：沒付款就離開的買家不必等 80 分鐘。按鈕（`src/components/repurchase-button.tsx`，沿用 `ConfirmActionButton`）一定先問「確定還沒有付款嗎？」並說明已付款會重複付款、請先聯絡客服，確認後才進入。能不能給由伺服器決定：`BuyerRepay.repurchaseHref` 只在 `confirming_window`、訂單沒有加購抵扣、而且有商品時才有值；**折抵訂單一律沒有**，不會退回全額結帳。
+- **同一個分頁的舊訂單紀錄**：結帳頁把訂單識別存在該分頁的 `sessionStorage`，回到同一商品的結帳頁會先問 recovery API，而不是直接顯示新結帳。所以這裡一定要有重新購買，否則買家會卡住。買家確認後，結帳頁會**再問一次伺服器**（10 秒沒回應當作查詢失敗）；只有伺服器再次明確回 `PAYMENT_CONFIRMING` 且 `repurchaseAllowed: true` 才換新識別碼、開始新的購買。訂單已付款、出現付款證據、回應讀不出來或查詢失敗，都不清除舊紀錄，也不換識別碼。從結果頁或訂單查詢進來且同分頁還有舊紀錄時，結帳頁會再請買家確認一次。
+- **跨頁面的舊訂單**：識別碼依「商家＋商品」共用，舊訂單紀錄則依頁面路徑存放。買家在銷售頁（`/lp/.../checkout`）下單、再從 `/checkout/<vendor>/<product>` 進來時，這個路徑沒有紀錄；結帳頁改用該商品現有的識別碼去問同一支 recovery API，不再先顯示空白表單、送出時才被拒絕。
+- **套用的入口**：`/checkout/result`（重新付款、恢復加購）；`/support/orders` 與 `/support/orders/<grantId>`、`/support/requests`（不再只寫「付款逾期」）；結帳頁的「上次的訂單」與 `/checkout/recover/<grantId>`（`POST /api/payments/checkout/recovery` 回 409 `PAYMENT_CONFIRMING` 與布林值 `repurchaseAllowed`；不是 `true` 就不提供重新購買）；購買後加購（兩種確認中都先擋；前一筆 PayUni 加購逾期會釋放抵扣，加購會再次出現）：結果頁不顯示加購連結、`/checkout/offer` 顯示確認中、`POST /api/checkout/upsell` 的 `accept` 回 409，畫面說明前一筆加購付款正在確認。
+- **只讀、綁商家**：訂單來自買家 grant（或結帳自己的 key），每個查詢都再綁 `(vendorId, orderId)`；不寫入、不改訂單或金額。
+- **限制**：
+  - 這是引導，不是禁止付款：買家從商品頁、直播或到達頁重新開始結帳，仍可建立新訂單。
+  - Production 沒開 `PAYMENT_RECONCILE_ENABLED` 時，遺失的通知不會被查到，確認期過後只剩提醒文字。釋放 job 若延遲超過約 1 小時，補單的查詢間隔已拉長到 2 小時，確認期內不保證有一次查詢。
+  - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。
+  - 訂單逾期**之後**才收到金流明確失敗（補單記 `settled / failed_applied`）時，仍當成結果未明。一般訂單可確認後重新購買；只影響折抵訂單與加購，最多多等 80 分鐘（A19-01 審查 m-4，決定不改）。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 

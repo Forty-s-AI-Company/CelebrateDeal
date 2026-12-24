@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { FullPageLink } from "@/components/full-page-link";
 import { CommerceCheckoutForm, type CommerceCheckoutFormProps } from "@/components/commerce-checkout-form";
@@ -50,13 +50,20 @@ async function refusedState(response: Response, record: CheckoutRecoveryRecord):
   return { kind: "finished" };
 }
 
+/** A lookup that never answers counts as failed; it must not leave the buyer waiting. */
+const LOOKUP_TIMEOUT_MS = 10_000;
+
 /** What the server says about the order this browser saved. */
 async function askForSavedOrder(record: CheckoutRecoveryRecord, hasCurrent: boolean): Promise<State> {
+  // Not AbortSignal.timeout(): older Safari and Chrome do not have it.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
   try {
     const response = await fetch("/api/payments/checkout/recovery", {
       method: "POST",
       headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
       body: JSON.stringify(record),
+      signal: controller.signal,
     });
     if (response.status === 404) return { kind: hasCurrent ? "current" : "unavailable" };
     if (response.status === 409) return await refusedState(response, record);
@@ -65,6 +72,8 @@ async function askForSavedOrder(record: CheckoutRecoveryRecord, hasCurrent: bool
     return { kind: "recovered", terms: parsed.data };
   } catch {
     return { kind: "error" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -84,7 +93,7 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   if (state.kind === "loading") return <p role="status" className="text-sm text-slate-600">正在檢查是否有可恢復的訂單…</p>;
   if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查</button></div>;
   if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice repurchase={current && state.repurchaseAllowed ? <RepurchaseButton onConfirm={() => repurchase(state.record)} /> : null} /><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
-  if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
+  if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><p>這筆訂單可能已付款完成；如果已經付款，就不需要再購買一次。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
   return <div role="status" className="space-y-3 text-sm text-slate-700"><p>目前無法建立新訂單，也找不到這個瀏覽器先前建立的待付款訂單。</p>{externalCheckoutUrl ? <a className="font-semibold text-blue-700 underline" href={externalCheckoutUrl}>前往商家指定的結帳頁</a> : null}</div>;
 }
 
@@ -102,6 +111,10 @@ export function CommerceCheckoutEntry({
   // Defer mutable catalog display until the pending-order lookup finishes.
   const [state, setState] = useState<State>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [repurchases, setRepurchases] = useState(0);
+  // The confirmed button disappears with its notice: hand focus to what replaces it.
+  useEffect(() => { if (repurchases > 0) contentRef.current?.focus(); }, [repurchases]);
 
   function startNewCheckout() {
     if (!current) return;
@@ -121,12 +134,15 @@ export function CommerceCheckoutEntry({
 
   /**
    * The buyer confirmed they have not paid. This page may have been open for a
-   * while, so ask again: a payment that showed up meanwhile still wins.
+   * while, so ask again. Only the same explicit permission starts a new order;
+   * anything else (paid meanwhile, unreadable, failed) is shown as it is and
+   * keeps the saved order.
    */
   async function repurchase(record: CheckoutRecoveryRecord) {
     setState({ kind: "loading" });
+    setRepurchases((value) => value + 1);
     const latest = await askForSavedOrder(record, Boolean(current));
-    if (latest.kind === "finished" || (latest.kind === "confirming" && latest.repurchaseAllowed)) startNewCheckout();
+    if (latest.kind === "confirming" && latest.repurchaseAllowed) startNewCheckout();
     else setState(latest);
   }
 
@@ -147,6 +163,13 @@ export function CommerceCheckoutEntry({
         if (record && readCheckoutIdempotencyKey(window.sessionStorage, record.vendorId, record.productId) !== record.idempotencyKey) {
           record = null;
         }
+        // The key is shared by every page of the product, the record only by
+        // this path. An order made on another page (a funnel) would otherwise
+        // show an empty form that the server refuses on submit.
+        if (!record && current) {
+          const idempotencyKey = readCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
+          if (idempotencyKey) record = { vendorId: current.vendorId, productId: current.productId, idempotencyKey };
+        }
       } catch {
         record = null;
       }
@@ -162,7 +185,7 @@ export function CommerceCheckoutEntry({
   }, [attempt, current, recoveryRecord]);
 
   const terms = state.kind === "recovered" ? state.terms : state.kind === "current" ? current : undefined;
-  const form = <CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={startNewCheckout} repurchase={(record) => void repurchase(record)} />;
+  const form = <div ref={contentRef} tabIndex={-1} role="group" aria-label="結帳內容" className="focus:outline-none"><CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={startNewCheckout} repurchase={(record) => void repurchase(record)} /></div>;
 
   if (!summary) return form;
   const total = terms?.priceCents !== undefined && terms.currency

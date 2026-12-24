@@ -88,6 +88,80 @@ describe("CommerceCheckoutEntry", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  const finished = { ok: false, status: 409, json: async () => ({ error: "Checkout request already finished" }) };
+  it.each([
+    ["the order was paid meanwhile", finished, "訂單可能已付款完成"],
+    ["the refusal cannot be read", { ok: false, status: 409, json: async () => { throw new SyntaxError("synthetic"); } }, "訂單可能已付款完成"],
+    ["the lookup failed", new TypeError("synthetic network failure"), "暫時無法確認原訂單"],
+    ["the order is no longer found", { ok: false, status: 404, json: async () => ({}) }, ""],
+  ])("keeps the saved order and starts no new one when %s (review M-1)", async (_label, second, text) => {
+    const fetchMock = await openWithSavedOrder(confirming(true));
+    if (second instanceof Error) fetchMock.mockRejectedValueOnce(second);
+    else fetchMock.mockResolvedValueOnce(second);
+    await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+    await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+    // The key stays, so the server still recognises the original order.
+    expect(savedKey()).toBe(key);
+    expect(container.textContent).toContain(text);
+    if (text) expect(container.querySelector("[data-recovery]")).toBeNull();
+    if (text.includes("已付款")) expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();
+  });
+
+  describe("a saved order of the same product opened from another page (review m-2)", () => {
+    async function openElsewhere(...responses: unknown[]) {
+      // Ordered on a funnel page: only the product's key is shared with this path.
+      window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
+      saveCheckoutRecoveryRecord(window.sessionStorage, "/lp/shop/pay/checkout", { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
+      const fetchMock = vi.fn();
+      for (const response of responses) fetchMock.mockResolvedValueOnce(response);
+      vi.stubGlobal("fetch", fetchMock);
+      await act(async () => { root.render(<CommerceCheckoutEntry current={{ vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" }} />); });
+      return fetchMock;
+    }
+
+    it("asks about that order first and replaces its key only after the buyer confirms", async () => {
+      const fetchMock = await openElsewhere(confirming(true), confirming(true));
+      expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
+      expect(container.querySelector("[data-recovery]")).toBeNull();
+      await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+      await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+      expect(savedKey()).toBeNull();
+      expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
+    });
+
+    it("keeps blocking while that order has evidence of a payment", async () => {
+      await openElsewhere(confirming(false));
+      expect(container.textContent).toContain("正在確認付款結果，請先不要重複付款");
+      expect(container.querySelector("button")).toBeNull();
+      expect(savedKey()).toBe(key);
+    });
+
+    it("opens the normal form when that key never became an order", async () => {
+      await openElsewhere({ ok: false, status: 404, json: async () => ({}) });
+      expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
+    });
+  });
+
+  it("gives up a lookup that never answers and starts no new order (review n-4)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = await openWithSavedOrder(confirming(true));
+      fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+        init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+      await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+      expect(container.textContent).toContain("正在檢查");
+      // The confirmed button is gone; focus waits on the checkout content.
+      expect(container.contains(document.activeElement)).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(container.textContent).toContain("暫時無法確認原訂單");
+      expect(savedKey()).toBe(key);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("starts nothing when a payment showed up between opening the page and confirming (PAY-09)", async () => {
     await openWithSavedOrder(confirming(true), confirming(false));
     await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
