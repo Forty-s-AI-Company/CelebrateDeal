@@ -81,7 +81,7 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 
 - 每次重試遇到售完、或事件進入 `exhausted`，都會以 **error 等級**送出 Sentry 訊息 `webhook_retry_requires_attention`，tag `reason` 是 `inventory_unavailable` 或 `exhausted`，extra 只有內部 `eventId` 與 `orderNumber`（不含買家資料、payload 或 provider 訊息）。
 - `/api/jobs/webhook-retry` 的回應多了 `exhausted`、`inventoryUnavailable` 兩個計數；任一大於 0，scheduler 的該 step 會以 `needs_attention` 標紅。**A7 之後 paid 路徑不再丟 `InventoryUnavailableError`，所以 `inventory_unavailable` 告警與 `inventoryUnavailable` 計數實際上不會再大於 0**；售完的訊號改看 Sentry `payment-oversold-after-expiry`（或 `payment-paid-order-cancelled`）與 Webhook 對帳中心的待人工對帳。
-- owner 需在 staging 的 Sentry 專案為 `webhook_retry_requires_attention` 建立告警規則（通知到值班信箱或 Slack）。
+- owner 需在 staging 的 Sentry 專案建立告警規則（通知到值班信箱或 Slack）。**條件用 tag `source` 等於 `webhook_retry`，不要用「訊息完全等於 `webhook_retry_requires_attention`」**：庫存保留積壓的訊息後面還有文字（`: inventory held, waiting for …`），用完全等於會收不到。已經建好的規則請確認條件；要分開通知時再加 tag `reason` 或 `waiting_for`。
 - 處理方式：用 `eventId`／`orderNumber` 在後台找到交易，向 PayUni 查實際付款狀態；已付款就人工補庫存或走退款，並在付款事件 SOP 記錄。
 - **`exhausted` 的已付款事件（金流資金審查 F-5，暫時性故障用完重試）**：不必改資料庫。`PAYMENT_RECONCILE_ENABLED=true` 時，補單排程查到 PayUni 已付款且金額相符就會自動重新入帳（AuditLog `payment_webhook_exhausted_recovered`）。沒開補單、或想立即處理時：平台財務到 `/admin/billing/webhooks/<eventId>`，先在 PayUni 後台確認已付款且金額相符，勾選確認後按「重新入帳」（需 15 分鐘內的 MFA 驗證，會寫稽核紀錄）。兩者都走一般入帳流程；商品已售完或訂單已過期時照晚到付款規則建立售完退款工作，不會直接開通。金額或商家對不上時不會入帳，頁面會說明原因；交易已經入帳（已付款、部分退款、已退款）時頁面不顯示按鈕，只說明已入帳。看到 AuditLog `payment_webhook_exhausted_recovery_post_commit_failed`（或告警 `exhausted_recovery_post_commit`）表示款項已入帳、只有入帳後的步驟（例如電子發票）失敗：不要再重新入帳，請工程確認後續步驟。細節見 `docs/domain-workflows.md`〈付款通知遺失時的主動查詢（A-2 05）〉的「重試用盡的已付款事件」。
 
@@ -103,12 +103,13 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 - **72 小時內沒有任何變動**時照舊釋放；之後若再入帳，走晚到付款流程（重新取得庫存，或售完並建立退款工作）。
 - 被保留的列不佔每輪 100 列的名額；一輪最多讀 500 列，保留的列超過 500 時，更後面的到期保留這一輪不會被釋放。
 - **什麼算異常**：
-  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention: inventory held, waiting for …`（fingerprint 前兩段 `webhook-retry-requires-attention`、`inventory_hold_backlog`，tag `reason=inventory_hold_backlog` 與 `waiting_for`，extra 只有計數）。同一種狀況不會每 5 分鐘重送，所以**沒有新告警不代表已經解除**，要看 `holdBacklog` 是否變回 `false`。
+  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention: inventory held, waiting for …`（fingerprint 前兩段 `webhook-retry-requires-attention`、`inventory_hold_backlog`，tag `reason=inventory_hold_backlog` 與 `waiting_for`，extra 只有計數）。同一種狀況不會每 5 分鐘重送，所以**沒有新告警不代表已經解除**，要看 `holdBacklog` 是否變回 `false`；解除時 AuditLog 會有一筆 `inventory_hold_backlog_cleared`，之後再發生會立刻重新告警。
+  - Sentry 沒設定、或當下沒送出去時，不會記成已告警，下一輪會再送。Sentry 伺服器端拒收（額度用完、限流）系統無法得知，仍會記成已告警，所以仍要定期看 job 回應的 `holdBacklog`。
   - `heldForPaidWebhook` 連續好幾輪大於 0、數字不降：已付款通知卡住了，到 Webhook 對帳中心找狀態為 `received`、`failed`、`exhausted` 的已付款事件，照上面 `exhausted` 的做法處理。
   - `held` 持續增加：人工對帳的案件堆積。
   - `deferred` 一直大於 0：清理跑不完。
 - `heldForPaidWebhook` 短暫大於 0 是正常的（通知正在重試）。
-- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。看 tag `waiting_for` 就知道是哪一種：`paid_notification`（等待付款通知）、`manual_reconciliation`（等待人工對帳）、`mixed`（兩種加起來才達到 100）。狀況沒變時，`paid_notification` 與 `mixed` 每 6 小時、`manual_reconciliation` 每 24 小時才再送一次；每多 100 列會立刻再送。
+- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。tag `waiting_for` 說明是哪一種：`scan_limit`（兩種合計達到 500，**所有商家排在後面的到期庫存都停止釋放，最優先處理**）、`paid_notification`（等待付款通知）、`manual_reconciliation`（等待人工對帳）、`mixed`（兩種加起來才達到 100）。**`waiting_for=manual_reconciliation` 或 `scan_limit` 時仍要看 extra 的 `heldForPaidWebhook`**：可能同時有付款通知卡住，只是不到 100 筆，不會另外告警。狀況沒變時，`scan_limit`、`paid_notification` 與 `mixed` 每 6 小時、`manual_reconciliation` 每 24 小時才再送一次；每多 100 列會立刻再送。
 
 ### 3.2 webhook-retry 回應裡的 `paymentPaidCatchup`（Q-10）
 

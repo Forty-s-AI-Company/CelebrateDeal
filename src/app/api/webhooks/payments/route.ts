@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import type { PaymentTransaction, Prisma, WebhookEvent } from "@prisma/client";
 import { readTextBody } from "@/lib/api-security";
@@ -213,6 +214,44 @@ function platformPlanReturnFor(transaction: PayerReturnTransaction | null, provi
   }));
 }
 
+// A19-05 review MINOR-2: a payer can replay their own signed ReturnURL form,
+// with any unsigned outer Status. Like the card-setup callback, one result of
+// one trade is audited once inside this window; the response never changes.
+const NOT_ACTIONABLE_ACTION = "payment_webhook_not_actionable";
+const NOT_ACTIONABLE_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The audit target of one result: its reconciliation event, otherwise a key
+ * over signed values only. Without an order or trade number two callbacks
+ * cannot be told apart, so there is no key and each one is recorded.
+ */
+function notActionableAuditTarget(providerId: string, outcome: "pending" | "already_paid" | "unrecorded", error: PaymentWebhookNotActionableError, eventId?: string) {
+  const { orderNumber, providerTradeNo, tradeStatus, paymentType } = error.identifiers;
+  if (eventId || (!orderNumber && !providerTradeNo)) return { targetType: "WebhookEvent", targetId: eventId ?? null };
+  const result = [providerId, outcome, error.reason, orderNumber ?? "", providerTradeNo ?? "", tradeStatus ?? "", paymentType ?? ""];
+  return { targetType: "PaymentWebhookResult", targetId: createHash("sha256").update(result.join("\u0000")).digest("hex").slice(0, 32) };
+}
+
+/** Uses the (targetType, targetId) audit index; any lookup failure records again. */
+async function notActionableRecentlyRecorded(target: ReturnType<typeof notActionableAuditTarget>, reason: string) {
+  if (!target.targetId) return false;
+  try {
+    return Boolean(await getDb().auditLog.findFirst({
+      where: {
+        targetType: target.targetType,
+        targetId: target.targetId,
+        action: NOT_ACTIONABLE_ACTION,
+        createdAt: { gte: new Date(Date.now() - NOT_ACTIONABLE_DEDUP_WINDOW_MS) },
+        // One reconciliation event can be refused for different reasons.
+        after: { path: ["reason"], equals: reason },
+      },
+      select: { id: true },
+    }));
+  } catch {
+    return false;
+  }
+}
+
 async function notActionableResponse(requestUrl: URL, providerId: string, bodyBytes: number, error: PaymentWebhookNotActionableError, diagnostics: unknown) {
   const source = classifyCallbackSource(requestUrl.searchParams);
   // The outer Status is unsigned and passes through the payer's browser on
@@ -240,13 +279,16 @@ async function notActionableResponse(requestUrl: URL, providerId: string, bodyBy
       source: "payment_webhook", operation: "manual_reconciliation_unrecorded", provider: providerId, status: error.reason,
       callbackSource: source, providerTradeStatus: error.identifiers.tradeStatus, providerPaymentType: error.identifiers.paymentType,
     }, { level: "error", fingerprint: ["payment-webhook-manual-reconciliation-unrecorded", providerId, error.reason] });
-    await writeAuditLog({
-      actorLabel: `webhook:${providerId}`,
-      action: "payment_webhook_not_actionable",
-      targetType: "WebhookEvent",
-      before: auditSnapshot({ providerId, bodyBytes }),
-      after: auditSnapshot({ errorCode: "reconciliation_unrecorded", reason: error.reason, ...error.identifiers, manualReconciliation: false }),
-    });
+    const target = notActionableAuditTarget(providerId, "unrecorded", error);
+    if (!await notActionableRecentlyRecorded(target, error.reason)) {
+      await writeAuditLog({
+        actorLabel: `webhook:${providerId}`,
+        action: NOT_ACTIONABLE_ACTION,
+        ...target,
+        before: auditSnapshot({ providerId, bodyBytes }),
+        after: auditSnapshot({ errorCode: "reconciliation_unrecorded", reason: error.reason, ...error.identifiers, manualReconciliation: false }),
+      });
+    }
     return webhookResponse(requestUrl, 400, { error: "Payment webhook could not be recorded", code: "reconciliation_unrecorded" });
   }
   const alreadyPaid = recorded?.alreadyPaid === true;
@@ -267,21 +309,23 @@ async function notActionableResponse(requestUrl: URL, providerId: string, bodyBy
       fingerprint: ["payment-webhook-manual-reconciliation", providerId, error.reason],
     });
   }
-  await writeAuditLog({
-    vendorId: recorded?.transaction?.vendorId ?? null,
-    actorLabel: `webhook:${providerId}`,
-    action: "payment_webhook_not_actionable",
-    targetType: "WebhookEvent",
-    targetId: recorded?.event?.id,
-    before: auditSnapshot({ providerId, bodyBytes }),
-    after: auditSnapshot({
-      errorCode: "not_actionable",
-      reason: error.reason,
-      ...error.identifiers,
-      manualReconciliation,
-      ...(alreadyPaid ? { alreadyPaid: true } : {}),
-    }),
-  });
+  const target = notActionableAuditTarget(providerId, alreadyPaid ? "already_paid" : "pending", error, recorded?.event?.id);
+  if (!await notActionableRecentlyRecorded(target, error.reason)) {
+    await writeAuditLog({
+      vendorId: recorded?.transaction?.vendorId ?? null,
+      actorLabel: `webhook:${providerId}`,
+      action: NOT_ACTIONABLE_ACTION,
+      ...target,
+      before: auditSnapshot({ providerId, bodyBytes }),
+      after: auditSnapshot({
+        errorCode: "not_actionable",
+        reason: error.reason,
+        ...error.identifiers,
+        manualReconciliation,
+        ...(alreadyPaid ? { alreadyPaid: true } : {}),
+      }),
+    });
+  }
   const transaction = recorded?.transaction
     ?? (isPayUniPayerReturn(requestUrl) ? await payerReturnTransaction(providerId, error.identifiers.orderNumber) : null);
   const code = manualReconciliation ? "manual_reconciliation" : alreadyPaid ? "already_processed" : "not_actionable";

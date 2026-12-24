@@ -75,6 +75,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   payment_webhook_manual_reconciliation_closed: "人工對帳結案",
   payment_webhook_manual_reconciliation_reopened: "人工對帳重新開啟",
   inventory_hold_backlog_alerted: "保留庫存堆積，已送出告警",
+  inventory_hold_backlog_cleared: "保留庫存堆積已解除",
   webhook_retry_manual_reconciliation: "通知重送轉人工對帳",
   retry_webhook_event: "重送系統通知",
   payment_method_setup_failed: "付款方式綁定失敗",

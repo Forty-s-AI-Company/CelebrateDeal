@@ -96,7 +96,6 @@ describe("POST /api/jobs/webhook-retry", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ ok: true, inventory });
-    expect(mocks.reportInventoryHoldBacklogAlert).not.toHaveBeenCalled();
   });
 
   it("alerts once with the pass's counts when kept reservations reach the pass limit, and still answers 200 (A17 review MINOR-2)", async () => {
@@ -112,11 +111,13 @@ describe("POST /api/jobs/webhook-retry", () => {
     expect(mocks.captureOperationalError).not.toHaveBeenCalled();
   });
 
-  it("does not alert when the kept reservations stay below the pass limit", async () => {
-    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce({ examined: 99, released: 0, committed: 0, held: 50, heldForPaidWebhook: 49, deferred: 0, holdBacklog: false });
+  it("also hands over counts below the pass limit, so the end of a backlog is noticed (A19-05 review MINOR-1)", async () => {
+    const inventory = { examined: 99, released: 0, committed: 0, held: 50, heldForPaidWebhook: 49, deferred: 0, holdBacklog: false };
+    mocks.releaseExpiredInventoryReservations.mockResolvedValueOnce(inventory);
 
     expect((await POST(request(`Bearer ${jobSecret}`))).status).toBe(200);
-    expect(mocks.reportInventoryHoldBacklogAlert).not.toHaveBeenCalled();
+    // Whether anything is sent is decided, and tested, in webhook-retry.ts.
+    expect(mocks.reportInventoryHoldBacklogAlert).toHaveBeenCalledExactlyOnceWith(inventory);
   });
 
   it("attempts webhook recovery and fails closed when inventory cleanup fails", async () => {
