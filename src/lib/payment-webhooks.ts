@@ -19,6 +19,7 @@ import {
   appendCourseDisputeLedgerEntry,
 } from "@/lib/course-commission-accounting";
 import { calculateCourseAllocationPlan } from "@/lib/course-commission";
+import { affiliateCommissionSnapshotFromMetadata, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
 import { coursePolicySnapshotFromMetadata } from "@/lib/course-policy-snapshot";
 import {
   applyPaymentRefundAccounting,
@@ -410,6 +411,8 @@ async function upsertAffiliateCommission(
   occurredAt: Date,
   hasRefundedOrder: boolean,
   referralCode: string | null | undefined,
+  /** PAY-10: promoter and rate frozen at checkout; null on older checkouts, which keep the rate at payment time. */
+  checkoutSnapshot: AffiliateCommissionSnapshot | null,
 ) {
   if (payload.eventType !== "paid") return null;
   const prior = await db.affiliateCommission.findFirst({ where: { vendorId, sourceType: "webhook", sourceId: transactionId } });
@@ -423,14 +426,14 @@ async function upsertAffiliateCommission(
   const affiliate = await db.affiliate.findFirst({
     where: {
       vendorId,
-      code: normalizedReferralCode,
+      ...(checkoutSnapshot ? { id: checkoutSnapshot.affiliateId } : { code: normalizedReferralCode }),
       isActive: true,
     },
   });
 
   if (!affiliate) return null;
 
-  const commissionRateBps = AffiliateCommissionRateBps.parse(affiliate.commissionRateBps);
+  const commissionRateBps = AffiliateCommissionRateBps.parse(checkoutSnapshot?.commissionRateBps ?? affiliate.commissionRateBps);
   const calculatedCommissionCents = commissionAmountCents(grossAmountCents, commissionRateBps);
   // C4-1: a 0% (track-only) promoter, or a rate that rounds to 0 on a small
   // order, earns nothing. Like the merchant affiliate plan, no commission row
@@ -1657,6 +1660,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       occurredAt,
       hasRefundedOrder,
       checkoutReferralCode, // trusted only from the server-created checkout (F-048)
+      affiliateCommissionSnapshotFromMetadata(existingMetadata),
     ));
 
     // Plan checkout → first-payment commission; paid monthly invoice → renewal (one billing purpose each).
