@@ -15,6 +15,7 @@ import {
   type CommerceCheckoutFulfillmentType,
   CommerceCheckoutResponseSchema,
   isAllowedCheckoutDestination,
+  recoveryErrorMessage,
   shouldDiscardCheckoutAdmission,
   isDiscountCodeErrorCode,
   type DiscountCodePreview,
@@ -371,6 +372,7 @@ export function CommerceCheckoutForm({
     // key so the next submission still targets the original order.
     if (!recoveryOnly) clearPersistedCheckoutIdentity(vendorId, productId);
   }
+  const refusalMessage = recoveryOnly ? recoveryErrorMessage : checkoutErrorMessage;
   function markInputChanged() {
     if (phase === "error") {
       setPhase("idle");
@@ -494,7 +496,7 @@ export function CommerceCheckoutForm({
         const errorCode = await readCheckoutErrorCode(response);
         resetAfterRefusal(response.status, errorCode);
         setPhase("error");
-        setMessage(checkoutErrorMessage(response.status, errorCode));
+        setMessage(refusalMessage(response.status, errorCode));
         return;
       }
 

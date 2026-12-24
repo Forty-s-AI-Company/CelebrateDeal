@@ -191,6 +191,19 @@ describe("checkout recovery snapshot", () => {
     }));
   });
 
+  it("says until when the order holds the buyer to its details, except for a credited one (A20-06)", async () => {
+    const inventoryReservation = { expiresAt: new Date("2026-12-24T07:05:30.000Z") };
+    findUnique.mockResolvedValue({ ...pendingTransaction(), inventoryReservation });
+    expect(await (await POST(request())).json()).toMatchObject({ repurchaseAvailableAt: "2026-12-24T07:05:30.000Z" });
+    // A credited order never falls back to a full-price purchase.
+    findUnique.mockResolvedValue({ ...pendingTransaction(), inventoryReservation, metadata: { productId: "product-1", postPurchaseCredit: { sourceOrderId: "original" } } });
+    const credited = await POST(request());
+    expect(credited.status).toBe(200);
+    expect(await credited.json()).not.toHaveProperty("repurchaseAvailableAt");
+    findUnique.mockResolvedValue(pendingTransaction());
+    expect(await (await POST(request())).json()).not.toHaveProperty("repurchaseAvailableAt");
+  });
+
   it("does not expose a snapshot for another product or a finished transaction", async () => {
     const mismatch = await POST(request("product-2"));
     expect(mismatch.status).toBe(404);

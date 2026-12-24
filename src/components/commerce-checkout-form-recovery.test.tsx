@@ -151,6 +151,9 @@ describe("pending checkout recovery", () => {
     await act(async () => { form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     expect(readCheckoutIdempotencyKey(window.sessionStorage, "vendor-1", "product-1")).toBe(key);
     expect(container.textContent).toContain("重新");
+    // A20-06 R-1: the likely cause is named; it is not a sold out product.
+    expect(container.textContent).toContain("可能和原訂單不同");
+    expect(container.textContent).not.toContain("商品可能已售完");
 
     email!.value = "buyer@example.test";
     await act(async () => { form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });

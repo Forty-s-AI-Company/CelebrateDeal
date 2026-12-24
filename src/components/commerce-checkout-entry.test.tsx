@@ -131,6 +131,31 @@ describe("CommerceCheckoutEntry", () => {
     expect(savedKey()).toBe(key);
   });
 
+  describe("a recovered order the buyer entered wrong details for (A20-06 R-1)", () => {
+    const terms = { vendorId: "vendor-1", productId: "product-1", productName: "原商品", fulfillmentType: "digital", customCheckoutFields: [],
+      priceCents: 1200, currency: "TWD", initialOrderBumpSelected: false };
+    const answer = (extra: Record<string, unknown> = {}) => ({ ok: true, status: 200, json: async () => ({ ...terms, ...extra }) });
+
+    it("says what to do: when a new purchase is possible, how to go on, and whom to ask, without revealing the saved details", async () => {
+      await openWithSavedOrder(answer({ repurchaseAvailableAt: "2026-12-24T07:05:30.000Z" }));
+      expect(container.querySelector('[data-recovery="true"]')).not.toBeNull();
+      expect(container.textContent).toContain("先不要付款");
+      // Rounded up to the next minute: reloading at the shown time is never too early.
+      expect(container.textContent).toMatch(/2026年12月24日 下午3:06/u);
+      expect(container.textContent).toContain("用當時填的 Email");
+      expect(container.querySelector('a[href="/support/requests"]')).toBeTruthy();
+      // Only information: the order cannot be abandoned from here, and the key stays.
+      expect(buttonNamed("確認後開始新訂單")).toBeUndefined();
+      expect(savedKey()).toBe(key);
+    });
+
+    it("promises no new purchase when the server names no time for it", async () => {
+      await openWithSavedOrder(answer());
+      expect(container.textContent).toContain("用當時填的 Email");
+      expect(container.textContent).not.toContain("重新購買");
+    });
+  });
+
   describe("a saved order of the same product opened from another page (review m-2)", () => {
     async function openElsewhere(...responses: unknown[]) {
       // Ordered on a funnel page: only the product's key is shared with this path.

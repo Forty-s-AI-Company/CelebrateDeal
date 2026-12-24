@@ -127,6 +127,8 @@ export const CommerceCheckoutRecoveryResponseSchema = z.object({
   funnel: FunnelCheckoutReferenceSchema.optional(),
   agreementLabel: z.string().min(1).max(500).optional(),
   initialOrderBumpSelected: z.boolean(),
+  // From when a buyer who has not paid may buy this product again (A20-06); absent when never.
+  repurchaseAvailableAt: z.string().datetime().optional(),
 }).strict();
 
 export function checkoutRequiresShipping(fulfillmentType: CommerceCheckoutFulfillmentType) {
@@ -175,6 +177,12 @@ export function checkoutErrorMessage(status: number, code?: string) {
   if (status === 503 && code === "CHECKOUT_BUSY") return "目前同時下單的人很多，這次沒有建立訂單，也沒有扣款。請稍等幾秒再按一次付款，系統會沿用同一筆結帳資料。";
   if (status === 503) return "付款服務暫時無法完成請求；請先查看訂單狀態，或聯絡商家確認。";
   return "目前無法確認付款結果；請先查看訂單狀態，避免重複付款。";
+}
+
+/** The form of a recovered order: a refusal without a known reason is most likely a detail that differs from that order. */
+export function recoveryErrorMessage(status: number, code?: string) {
+  if (status !== 409 || code) return checkoutErrorMessage(status, code);
+  return "填寫的資料可能和原訂單不同，或原訂單已結束。請確認 Email、聯絡、收件與發票資料和當時填的完全相同後重新送出；不確定時請先查看訂單狀態或聯絡客服，避免重複付款。";
 }
 
 /**

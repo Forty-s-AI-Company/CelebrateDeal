@@ -99,7 +99,12 @@ async function expectForm(order: Pending) {
   const response = await order.submit();
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ transactionId: order.payment.id, formAction: FORM_ACTION, formPayload: order.formPayload });
-  expect((await order.recover()).status).toBe(200);
+  const recovered = await order.recover();
+  expect(recovered.status).toBe(200);
+  // The time the page names is the moment the same lookup starts to allow a new purchase.
+  const { expiresAt } = await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: order.payment.id } });
+  expect(recovered.body.repurchaseAvailableAt).toBe(expiresAt.toISOString());
+  expect(JSON.stringify(recovered.body)).not.toContain("replay-buyer");
 }
 
 async function expectConfirming(order: Pending, repurchaseAllowed: boolean) {

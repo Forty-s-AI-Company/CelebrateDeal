@@ -17,7 +17,7 @@ import {
   checkoutIdempotencyStorageKey,
   type CheckoutRecoveryRecord,
 } from "@/lib/checkout-idempotency";
-import { formatCurrency } from "@/lib/format";
+import { formatCurrency, formatDateTime } from "@/lib/format";
 
 type Recovery = typeof CommerceCheckoutRecoveryResponseSchema._output;
 type Summary = { vendorName?: string; description?: string | null; imageUrl?: string | null };
@@ -83,6 +83,25 @@ async function askForSavedOrder(record: CheckoutRecoveryRecord, hasCurrent: bool
   }
 }
 
+/**
+ * A20-06 R-1: a buyer who mistyped the Email cannot match the original order
+ * any more. It cannot be abandoned early (no local fact proves that nobody is
+ * paying it right now), so this says what is possible instead. The saved
+ * details are never shown, not even masked.
+ */
+function WrongDetailsHelp({ repurchaseAvailableAt }: { repurchaseAvailableAt?: string }) {
+  // Rounded up to the minute that is shown, so that reloading then is not too early.
+  const from = repurchaseAvailableAt ? formatDateTime(new Date(Math.ceil(Date.parse(repurchaseAvailableAt) / 60_000) * 60_000)) : null;
+  return <div className="mb-5 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+    <p className="font-semibold text-slate-950">當時的 Email 或資料填錯了嗎？</p>
+    <ul className="mt-2 list-disc space-y-1 pl-5">
+      {from ? <li>想用正確的資料重買：先不要付款，等到{from}（台灣時間）之後重新整理此頁，就可以重新購買。</li> : null}
+      <li>想繼續原訂單：請用當時填的 Email 與資料送出；訂單通知會寄到那個 Email。</li>
+      <li>已經付款、不確定或想不起來：請先<FullPageLink href="/support/requests" className="font-semibold text-blue-700 underline">聯絡客服</FullPageLink>，不要重複付款。</li>
+    </ul>
+  </div>;
+}
+
 function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout, repurchase }: {
   repurchase: (record: CheckoutRecoveryRecord) => void;
   state: State;
@@ -92,10 +111,14 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   startNewCheckout: () => void;
 }) {
   if (state.kind === "current" && current) return <CommerceCheckoutForm key="current" {...current} flashSaleRunId={state.normalPurchase ? undefined : current.flashSaleRunId} />;
-  if (state.kind === "recovered") return <>
+  if (state.kind === "recovered") {
+    const { repurchaseAvailableAt, ...terms } = state.terms;
+    return <>
     <p className="mb-5 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm leading-6 text-blue-950">已找到原本的待付款訂單。請重新填入與原訂單相同的聯絡、收件、發票及自訂資料；系統會取回原付款方式，不會再建立新訂單。</p>
-    <CommerceCheckoutForm key="recovered" {...state.terms} recoveryOnly />
-  </>;
+    <WrongDetailsHelp repurchaseAvailableAt={current ? repurchaseAvailableAt : undefined} />
+    <CommerceCheckoutForm key="recovered" {...terms} recoveryOnly />
+    </>;
+  }
   if (state.kind === "loading") return <p role="status" className="text-sm text-slate-600">正在檢查是否有可恢復的訂單…</p>;
   if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單；如果已經付款，請不要重複付款。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查付款狀態</button><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
   if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice repurchase={current && state.repurchaseAllowed ? <RepurchaseButton onConfirm={() => repurchase(state.record)} /> : null} /><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
