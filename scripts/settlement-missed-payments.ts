@@ -18,8 +18,10 @@
  *   this list alone.
  *
  * Three more lists (round 2), each only a finding, never a correction:
- * - `monthsWithoutSettlement`: an ended month with collected buyer payments
- *   and no settlement at all. Generate it on the platform settlements page.
+ * - `monthsWithoutSettlement`: an ended month with collected buyer payments,
+ *   refunds or a carried balance and no settlement at all. The payments are
+ *   not paid out; the refunds and the carry (`carriedInCents`, negative) are
+ *   not deducted. Generate it on the platform settlements page.
  * - `unpaidPlatformMonths`: the settlement holds the payments, but pays
  *   nothing out for money the platform collected (`paymentMode = 'platform'`).
  * - `feeDifferences`: a locked month whose payment fees changed after the
@@ -46,6 +48,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Prisma, PrismaClient } from "@prisma/client";
 
+import {
+  CURRENT_MONTH_SQL, monthsWithoutSettlementSql, SETTLED_REVENUE_SQL as SETTLED_REVENUE, SETTLEMENT_MONTH_SQL as SETTLEMENT_MONTH, type UnsettledMoney, type UnsettledMoneyRow,
+} from "../src/lib/settlement-month-sql";
 import { platformCollectsSql } from "../src/lib/settlement-plan";
 
 /** Upper bound of each list; `truncated` (or `truncatedLists`) says when it was reached. */
@@ -67,20 +72,12 @@ export type DifferingMonth = {
   collection: Collection;
   payments: MissedPayment[];
 };
-export type MonthWithoutSettlement = { vendorId: string; monthKey: string; collection: Collection; paymentCount: number; grossAmountCents: number };
+export type MonthWithoutSettlement = { vendorId: string; monthKey: string; collection: Collection } & UnsettledMoney;
 export type UnpaidPlatformMonth = { vendorId: string; settlementId: string; monthKey: string; lockedAt: Date | null; collection: Collection; platformNetCents: number };
 export type FeeDifference = { vendorId: string; settlementId: string; monthKey: string; lockedAt: Date; collection: Collection; owedToMerchantCents: number };
 
-/** SETTLED_PAYMENT_STATUSES and SETTLEMENT_REVENUE_TRANSACTION_WHERE as SQL. */
-const SETTLED_REVENUE = Prisma.sql`
-  p."status" IN ('paid', 'partially_refunded', 'refunded')
-  AND (p."purpose" = 'buyer_order' OR (p."purpose" = 'unclassified'
-    AND EXISTS (SELECT 1 FROM "CommerceOrder" o WHERE o."primaryPaymentTransactionId" = p."id" AND o."vendorId" = p."vendorId")))`;
-const SETTLEMENT_MONTH = Prisma.sql`COALESCE(p."settlementMonthKey", to_char(p."occurredAt", 'YYYY-MM'))`;
-
 const collectionSql = (vendorId: Prisma.Sql, monthKey: Prisma.Sql) => Prisma.sql`CASE WHEN ${platformCollectsSql(vendorId, monthKey)} THEN 'platform' ELSE 'merchant' END`;
 const SETTLEMENT_COLLECTION = collectionSql(Prisma.sql`s."vendorId"`, Prisma.sql`s."monthKey"`);
-const CURRENT_MONTH = Prisma.sql`to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM')`;
 
 /** Lists the rows up to the bound and names the list when there were more. */
 function bounded<T>(rows: T[], name: string, truncatedLists: string[]) {
@@ -89,17 +86,14 @@ function bounded<T>(rows: T[], name: string, truncatedLists: string[]) {
 }
 
 async function readMonthsWithoutSettlement(tx: Prisma.TransactionClient) {
-  const rows = await tx.$queryRaw<Array<Omit<MonthWithoutSettlement, "grossAmountCents"> & { grossAmountCents: bigint }>>`
-    SELECT paid."vendorId", paid."monthKey", ${collectionSql(Prisma.sql`paid."vendorId"`, Prisma.sql`paid."monthKey"`)} AS "collection", paid."paymentCount", paid."grossAmountCents"
-    FROM (
-      SELECT p."vendorId", ${SETTLEMENT_MONTH} AS "monthKey", count(*)::int AS "paymentCount", sum(p."grossAmountCents")::bigint AS "grossAmountCents"
-      FROM "PaymentTransaction" p WHERE ${SETTLED_REVENUE} GROUP BY 1, 2
-    ) paid
-    WHERE paid."monthKey" < ${CURRENT_MONTH}
-      AND NOT EXISTS (SELECT 1 FROM "Settlement" s WHERE s."vendorId" = paid."vendorId" AND s."monthKey" = paid."monthKey")
-    ORDER BY paid."vendorId", paid."monthKey" LIMIT ${MAX_REPORTED_MONTHS + 1}
+  const rows = await tx.$queryRaw<Array<Pick<MonthWithoutSettlement, "vendorId" | "monthKey" | "collection"> & UnsettledMoneyRow>>`
+    SELECT unsettled.*, ${collectionSql(Prisma.sql`unsettled."vendorId"`, Prisma.sql`unsettled."monthKey"`)} AS "collection"
+    FROM ${monthsWithoutSettlementSql()} unsettled
+    ORDER BY unsettled."vendorId", unsettled."monthKey" LIMIT ${MAX_REPORTED_MONTHS + 1}
   `;
-  return rows.map((row): MonthWithoutSettlement => ({ ...row, grossAmountCents: Number(row.grossAmountCents) }));
+  return rows.map((row): MonthWithoutSettlement => ({
+    ...row, grossAmountCents: Number(row.grossAmountCents), refundAmountCents: Number(row.refundAmountCents), carriedInCents: Number(row.carriedInCents),
+  }));
 }
 
 /**
@@ -129,7 +123,7 @@ async function readPayoutMismatches(tx: Prisma.TransactionClient) {
       FROM "Settlement" s
       LEFT JOIN paid ON paid."vendorId" = s."vendorId" AND paid."monthKey" = s."monthKey"
       LEFT JOIN refunded ON refunded."vendorId" = s."vendorId" AND refunded."monthKey" = s."monthKey"
-      WHERE s."monthKey" < ${CURRENT_MONTH} AND COALESCE(paid.gross, 0) = s."grossRevenueCents" + s."refundAmountCents"
+      WHERE s."monthKey" < ${CURRENT_MONTH_SQL} AND COALESCE(paid.gross, 0) = s."grossRevenueCents" + s."refundAmountCents"
     )
     SELECT * FROM settled
     WHERE ("settledNetCents" = 0 AND "platformNetCents" <> 0)

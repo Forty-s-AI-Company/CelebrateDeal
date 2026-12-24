@@ -3,8 +3,11 @@ import { Prisma } from "@prisma/client";
 /**
  * A20-11 round 2 (review MAJOR-1/2, money audit M-4): which plan a settlement
  * month belongs to. The month decides, never the subscription's state today:
- * the newest subscription (`startedAt`) that covered any part of the month and
- * was really activated. Only `active` and `ended` were: every write of `ended`
+ * the newest subscription (`startedAt`) that started before the month ended,
+ * still ran at the end of it and was really activated. An `ended` plan that
+ * stopped during the month is not its plan: its successor is, and when that
+ * one was refunded the month has no plan, so nobody is billed a whole month
+ * for the few days before the change (round 2 recheck, MAJOR-1). Only `active` and `ended` were: every write of `ended`
  * (payment-webhooks.ts, platform-plan-checkout.ts) replaces an `active` row in
  * the transaction that activates its successor. `pending_payment`,
  * `payment_failed` and `payment_superseded` never started, and a
@@ -26,7 +29,7 @@ export function settlementMonthPlanWhere(range: MonthRange) {
   return {
     status: { in: SETTLEMENT_PLAN_STATUSES },
     startedAt: { lt: range.end },
-    OR: [{ endedAt: null }, { endedAt: { gte: range.start } }],
+    OR: [{ endedAt: null }, { endedAt: { gte: range.end } }],
   } satisfies Prisma.VendorSubscriptionWhereInput;
 }
 
@@ -51,11 +54,11 @@ export function platformCollects(plan: { paymentMode: string } | null) {
 
 /** `platformCollects(settlementMonthPlan(...))` as SQL, for reads over many settlements. `monthKey` is a `YYYY-MM` text expression. */
 export function platformCollectsSql(vendorId: Prisma.Sql, monthKey: Prisma.Sql) {
-  const start = Prisma.sql`to_date(${monthKey} || '-01', 'YYYY-MM-DD')`;
+  const end = Prisma.sql`(to_date(${monthKey} || '-01', 'YYYY-MM-DD') + interval '1 month')`;
   return Prisma.sql`COALESCE((
     SELECT sub."paymentMode" = 'platform' FROM "VendorSubscription" sub
     WHERE sub."vendorId" = ${vendorId} AND sub."status" IN (${Prisma.join(SETTLEMENT_PLAN_STATUSES)})
-      AND sub."startedAt" < ${start} + interval '1 month' AND (sub."endedAt" IS NULL OR sub."endedAt" >= ${start})
+      AND sub."startedAt" < ${end} AND (sub."endedAt" IS NULL OR sub."endedAt" >= ${end})
     ORDER BY sub."startedAt" DESC, sub."createdAt" DESC LIMIT 1
   ), true)`;
 }

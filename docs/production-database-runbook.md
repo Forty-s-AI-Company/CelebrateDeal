@@ -532,8 +532,27 @@ CSRF_SECRET=<production 的 CSRF_SECRET> DATA_ENCRYPTION_KEYRING=<production 的
 3. **部署後，每一份還沒鎖定的草稿都先重新產生，再鎖定。** 部署前產生的草稿若金額已經不同，鎖定會回 `stale_settlement`，這是預期行為，重新產生即可；不要用其他方式繞過。
    - 有負餘額結轉的商家要從最早的未鎖定月份開始依序鎖定；順序不對會回 `carry_source_unlocked`，頁面會寫出要先鎖哪個月。
 4. **每次部署完成後都要跑一次** `scripts/settlement-missed-payments.ts`（唯讀；正式站要 owner 授權）。新舊程式並行期間少算的付款只有它找得到，其中有些只會列出差額（`explained: false`），要逐筆查。結束碼不是 0 時，依 `docs/domain-workflows.md`「月結鎖定後才入帳的付款」處理四種清單，再恢復月結操作與排程。
-5. 打開平台月結頁，看「有收款但還沒有月結」。第一次部署後，以前因為商家換方案或方案退款而沒有月結的月份會出現在這裡，逐一產生即可；沒有方案的商家只會產生月結，不會多出帳單。
-6. 舊的漏付**不會**自動修好：舊的遲到佣金在下次鎖定時會自動移到未鎖定月份（A20-04），舊的遲到付款與卡住的講師出款要人工處理（同一份文件的「A20-11 之前漏掉的課程付款」）。
+5. 打開平台月結頁，看「有款項但還沒有月結」（收款，以及要扣回的退款與結轉）。第一次部署後，以前因為商家換方案或方案退款而沒有月結的月份會出現在這裡，請從最早的月份開始逐一產生即可；沒有方案的商家只會產生月結，不會多出帳單。
+6. **第一次部署後，檢查有沒有「後面的月份已鎖定，前面有負餘額的月份還沒鎖定」的舊資料。** 新程式不會再產生這種組合（`carry_source_unlocked`），但部署前的鎖定沒有這個檢查。以下查詢唯讀，只列商家代號、月份、金額與狀態；正式站要 owner 授權：
+
+   ```sql
+   BEGIN TRANSACTION READ ONLY;
+   SELECT c."vendorId", c."sourceMonthKey", c."targetMonthKey", c."amountCents",
+          source."id" AS "sourceSettlementId", source."status" AS "sourceStatus"
+   FROM "SettlementAdjustmentLedgerEntry" c
+   JOIN "Settlement" target ON target."vendorId" = c."vendorId"
+     AND target."monthKey" = c."targetMonthKey" AND target."lockedAt" IS NOT NULL
+   LEFT JOIN "Settlement" source ON source."vendorId" = c."vendorId" AND source."monthKey" = c."sourceMonthKey"
+   WHERE c."amountCents" <> 0 AND source."lockedAt" IS NULL
+   ORDER BY c."vendorId", c."sourceMonthKey";
+   ROLLBACK;
+   ```
+
+   0 列代表不用處理。每一列是一個月份（`sourceMonthKey`）的負餘額已經在 `targetMonthKey` 扣掉，但它自己還沒鎖定。從最早的月份開始：
+   - 先重新產生 `sourceMonthKey` 的月結，成功就立刻鎖定，這一列就結束了。
+   - 回 `carry_forward_target_locked` 代表那個月在被扣抵之後又有新的付款或退款。**不要**改已鎖定的月結，也不要改結轉金額（已經扣過一次，改了會重複扣或重複撥）。取得 owner 授權後，由工程人員把扣抵之後才入帳的那幾筆改記到商家最早的未鎖定月份：付款改 `PaymentTransaction.settlementMonthKey`，退款改 `RefundRecord.monthKey`。只改查清楚的那幾筆，並留下前後值。然後重新產生並鎖定 `sourceMonthKey`，再重新產生被改記的月份，那些錢會在那個月撥款或扣回。
+   - 改記之後仍回 `carry_forward_target_locked`，代表差額另有原因（例如手續費更正），停下來由財務與工程一起查，不要繼續改資料。
+7. 舊的漏付**不會**自動修好：舊的遲到佣金在下次鎖定時會自動移到未鎖定月份（A20-04），舊的遲到付款與卡住的講師出款要人工處理（同一份文件的「A20-11 之前漏掉的課程付款」）。
 
 ## 10. 參考資料
 

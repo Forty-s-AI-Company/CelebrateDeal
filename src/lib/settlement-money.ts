@@ -1,8 +1,9 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 
 import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
+import { monthsWithoutSettlementSql, type UnsettledMoney, type UnsettledMoneyRow } from "@/lib/settlement-month-sql";
 
 /**
  * A20-11 round 2: every merchant with something to settle in the month,
@@ -39,7 +40,7 @@ export async function vendorIdsWithSettlementMoney(
 export const UNSETTLED_MONTHS_SHOWN = 3;
 export const UNSETTLED_ROWS_SHOWN = 50;
 
-export type UnsettledMonth = { vendorId: string; vendorName: string; monthKey: string; paymentCount: number; grossAmountCents: number };
+export type UnsettledMonth = { vendorId: string; vendorName: string; monthKey: string } & UnsettledMoney;
 
 /** The last ended UTC months, newest first. */
 export function lastEndedMonthKeys(now: Date, count = UNSETTLED_MONTHS_SHOWN) {
@@ -47,35 +48,28 @@ export function lastEndedMonthKeys(now: Date, count = UNSETTLED_MONTHS_SHOWN) {
 }
 
 /**
- * A20-11 round 2, platform finance only: merchants that collected money in a
- * recently ended month but have no settlement for it. One grouped read over
- * every merchant; the payments are the ones settlementMonthPaymentWhere and
- * SETTLEMENT_REVENUE_TRANSACTION_WHERE select.
+ * A20-11 round 2, platform finance only: merchants with money in a recently
+ * ended month but no settlement for it: collected payments nobody would pay
+ * out, or refunds and a carried balance nobody would deduct (a later month
+ * can be locked without them). One grouped read over every merchant.
  */
 export async function readMonthsWithoutSettlement(db: Pick<PrismaClient, "$queryRaw">, now: Date): Promise<{ rows: UnsettledMonth[]; truncated: boolean }> {
   const monthKeys = lastEndedMonthKeys(now);
-  const oldest = monthKeys[monthKeys.length - 1]!, newest = monthKeys[0]!;
-  const rows = await db.$queryRaw<Array<Omit<UnsettledMonth, "grossAmountCents"> & { grossAmountCents: bigint }>>`
-    SELECT paid."vendorId", v."name" AS "vendorName", paid."monthKey", paid."paymentCount", paid."grossAmountCents"
-    FROM (
-      SELECT p."vendorId", COALESCE(p."settlementMonthKey", to_char(p."occurredAt", 'YYYY-MM')) AS "monthKey",
-             count(*)::int AS "paymentCount", sum(p."grossAmountCents")::bigint AS "grossAmountCents"
-      FROM "PaymentTransaction" p
-      WHERE p."status" IN (${Prisma.join(SETTLED_PAYMENT_STATUSES)})
-        AND (p."settlementMonthKey" IN (${Prisma.join(monthKeys)})
-          OR (p."settlementMonthKey" IS NULL AND p."occurredAt" >= to_date(${oldest} || '-01', 'YYYY-MM-DD')
-            AND p."occurredAt" < to_date(${newest} || '-01', 'YYYY-MM-DD') + interval '1 month'))
-        AND (p."purpose" = 'buyer_order' OR (p."purpose" = 'unclassified'
-          AND EXISTS (SELECT 1 FROM "CommerceOrder" o WHERE o."primaryPaymentTransactionId" = p."id" AND o."vendorId" = p."vendorId")))
-      GROUP BY 1, 2
-    ) paid
-    JOIN "Vendor" v ON v."id" = paid."vendorId"
-    WHERE NOT EXISTS (SELECT 1 FROM "Settlement" s WHERE s."vendorId" = paid."vendorId" AND s."monthKey" = paid."monthKey")
-    ORDER BY paid."monthKey", v."name", paid."vendorId"
+  const months = { oldest: monthKeys[monthKeys.length - 1]!, newest: monthKeys[0]! };
+  const rows = await db.$queryRaw<Array<Pick<UnsettledMonth, "vendorId" | "vendorName" | "monthKey"> & UnsettledMoneyRow>>`
+    SELECT unsettled.*, v."name" AS "vendorName"
+    FROM ${monthsWithoutSettlementSql(months)} unsettled
+    JOIN "Vendor" v ON v."id" = unsettled."vendorId"
+    ORDER BY unsettled."monthKey", v."name", unsettled."vendorId"
     LIMIT ${UNSETTLED_ROWS_SHOWN + 1}
   `;
   return {
-    rows: rows.slice(0, UNSETTLED_ROWS_SHOWN).map((row) => ({ ...row, grossAmountCents: ledgerCentsToNumber(row.grossAmountCents) })),
+    rows: rows.slice(0, UNSETTLED_ROWS_SHOWN).map((row) => ({
+      ...row,
+      grossAmountCents: ledgerCentsToNumber(row.grossAmountCents),
+      refundAmountCents: ledgerCentsToNumber(row.refundAmountCents),
+      carriedInCents: ledgerCentsToNumber(row.carriedInCents),
+    })),
     truncated: rows.length > UNSETTLED_ROWS_SHOWN,
   };
 }
