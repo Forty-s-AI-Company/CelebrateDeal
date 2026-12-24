@@ -1,13 +1,58 @@
 import type { AffiliatePayout, Prisma } from "@prisma/client";
 import { auditSnapshot, writeAuditLogInTransaction } from "./audit";
 import { commissionLedgerBalance, commissionLedgerPayableState } from "./affiliate-commission-accounting";
+import { captureOperationalError } from "./monitoring";
+import { isRetryableTransactionConflict } from "./serializable-retry";
 
-type PayoutClient = Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot">;
+type PayoutClient = Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot" | "settlement">;
 
 /** Shown to the merchant as the void reason of an automatically closed payout. */
 export const AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON = "這期佣金已因作廢、退款或拒付全數沖回，沒有應付款項，系統自動結案。";
 
 type AffiliateMonth = { vendorId: string; affiliateId: string; monthKey: string };
+
+function isUnsettled(status: string) {
+  return status === "pending" || status === "approved";
+}
+
+/**
+ * A20-04: a commission still unsettled in a locked month arrived after the lock
+ * (rows of an earlier version; new ones are booked into the next open month).
+ * It is not part of this month's payout, and the next settlement lock moves it
+ * to the month that pays it. Without a locked settlement nothing is assumed.
+ */
+async function unsettledArrivedAfterLock(db: Pick<Prisma.TransactionClient, "settlement">, { vendorId, monthKey }: Pick<AffiliateMonth, "vendorId" | "monthKey">) {
+  return await db.settlement.count({ where: { vendorId, monthKey, lockedAt: { not: null } } }) > 0;
+}
+
+/**
+ * A20-04 (MINOR-A): the migration that created the ledger copied the amount of
+ * every existing commission as its opening balance, also of those already void.
+ * Nothing was ever reversed on them, because nothing was owed. Every void since
+ * then appends a reversal, so a void row that has one and still has a balance
+ * is a real contradiction and does not match here. Such a row is in no payout:
+ * the zero close, the payout outcome and the detail page all leave it out.
+ */
+const VOIDED_BEFORE_LEDGER = {
+  status: "void",
+  AND: [{ ledgerEntries: { some: { entryType: "opening_balance" } } }, { ledgerEntries: { none: { entryType: "reversal" } } }],
+} satisfies Prisma.AffiliateCommissionWhereInput;
+
+/**
+ * Ledger balance of the affiliate-month that its payout does not include: rows
+ * voided before the ledger existed, and rows that arrived after the lock. The
+ * detail page compares the rest with the payout, as the payout outcome does.
+ */
+export async function ledgerAmountOutsidePayoutCents(db: Pick<PayoutClient, "affiliateCommissionLedgerEntry" | "settlement">, payout: AffiliateMonth) {
+  const { vendorId, affiliateId, monthKey } = payout;
+  const outside: Prisma.AffiliateCommissionWhereInput[] = [VOIDED_BEFORE_LEDGER];
+  if (await unsettledArrivedAfterLock(db, payout)) outside.push({ status: { in: ["pending", "approved"] } });
+  const total = await db.affiliateCommissionLedgerEntry.aggregate({
+    where: { vendorId, commission: { vendorId, affiliateId, monthKey, OR: outside } },
+    _sum: { amountCents: true },
+  });
+  return total._sum.amountCents ?? 0;
+}
 
 /**
  * Whether a pending payout of 0 may be closed as "nothing to pay" (A19-03).
@@ -16,7 +61,8 @@ type AffiliateMonth = { vendorId: string; affiliateId: string; monthKey: string 
  * - `amount_unknown`: a locked commission never reached the ledger, or a
  *   balance contradicts the 0. Its amount is unknown, not 0.
  * - `unsettled_commission`: a pending or approved commission of the same month
- *   still has a balance, or no ledger entry yet.
+ *   still has a balance, or no ledger entry yet, and the month is not locked
+ *   (after the lock it belongs to a later payout, A20-04).
  * - `exported_quote`: a withholding quote was exported, so the merchant may
  *   already have wired it. Only the merchant can say; never closed silently.
  */
@@ -25,19 +71,18 @@ export type ZeroAffiliatePayoutState = "closable" | "amount_unknown" | "unsettle
 export async function zeroAffiliatePayoutState(db: PayoutClient, payout: AffiliateMonth & { id: string }): Promise<ZeroAffiliatePayoutState> {
   const { vendorId, affiliateId, monthKey } = payout;
   const commissions = await db.affiliateCommission.findMany({
-    where: { vendorId, affiliateId, monthKey },
-    select: { id: true, status: true, _count: { select: { ledgerEntries: true } } },
+    where: { vendorId, affiliateId, monthKey, NOT: VOIDED_BEFORE_LEDGER },
+    select: { id: true, status: true, ledgerEntries: { select: { entryType: true } } },
   });
   let unsettled = false;
   for (const commission of commissions) {
     const balanceCents = await commissionLedgerBalance(db, vendorId, commission.id);
-    const open = commission.status === "pending" || commission.status === "approved";
-    const unknown = commission.status !== "void" && commission._count.ledgerEntries === 0;
+    const unknown = commission.status !== "void" && commission.ledgerEntries.length === 0;
     if (balanceCents === 0 && !unknown) continue;
-    if (!open) return "amount_unknown";
+    if (!isUnsettled(commission.status)) return "amount_unknown";
     unsettled = true;
   }
-  if (unsettled) return "unsettled_commission";
+  if (unsettled && !await unsettledArrivedAfterLock(db, payout)) return "unsettled_commission";
   return await db.affiliateRemunerationSnapshot.count({ where: { vendorId, affiliateId, payoutId: payout.id, status: "exported" } }) > 0
     ? "exported_quote"
     : "closable";
@@ -86,6 +131,27 @@ const EXPORTED_TRANSFER_NOTES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * A20-04 (m-1): only the very same content is a resend of a recorded outcome.
+ * Two people who record different transfers for one payout must not both be
+ * told it succeeded: the second may have paid the partner twice.
+ */
+export function isRepeatedAffiliatePayoutOutcome(
+  payout: Pick<AffiliatePayout, "status" | "outcomeReference" | "outcomeReason" | "remunerationSnapshotId">,
+  input: { status: string; reason: string; outcomeReference: string | null; remunerationSnapshotId: string; exportedTransfer: string },
+) {
+  if (payout.status !== input.status) return false;
+  if (input.status === "paid") {
+    return payout.outcomeReference === input.outcomeReference && payout.outcomeReason === input.reason
+      && (payout.remunerationSnapshotId ?? "") === input.remunerationSnapshotId;
+  }
+  // A payout of 0 closed after an export stores the transfer answer before the merchant's own text.
+  const note = Object.hasOwn(EXPORTED_TRANSFER_NOTES, input.exportedTransfer) ? EXPORTED_TRANSFER_NOTES[input.exportedTransfer] : "";
+  // Closed by the system: nobody else recorded anything that this request could contradict, unless it answers about a transfer.
+  if (!note && payout.outcomeReason === AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON) return true;
+  return payout.outcomeReason === `${note}${input.reason}`;
+}
+
+/**
  * The merchant closes a payout of 0 by hand, inside the payout outcome
  * transaction. Same checks as the automatic close; after an export the
  * merchant must also say whether the exported amount was already transferred,
@@ -102,9 +168,9 @@ export async function closeZeroAffiliatePayoutByMerchant(
   if (state === "amount_unknown" || state === "unsettled_commission") throw new AffiliatePayoutMutationConflict();
   const exported = state === "exported_quote";
   const note = exported && Object.hasOwn(EXPORTED_TRANSFER_NOTES, input.exportedTransfer) ? EXPORTED_TRANSFER_NOTES[input.exportedTransfer] : undefined;
-  if (exported && !note) throw new AffiliatePayoutMutationConflict();
+  if (exported && !note) throw new AffiliatePayoutInputError("transfer_answer_required");
   const outcomeReason = `${note ?? ""}${input.reason}`;
-  if (outcomeReason.length > 500) throw new AffiliatePayoutMutationConflict();
+  if (outcomeReason.length > 500) throw new AffiliatePayoutInputError("reason_too_long");
   await closeZeroPayout(db, payout, outcomeReason);
   await db.affiliateCommission.updateMany({
     where: { vendorId: payout.vendorId, affiliateId: payout.affiliateId, monthKey: payout.monthKey, status: "locked" },
@@ -128,6 +194,25 @@ export async function closeZeroAffiliatePayoutByMerchant(
   });
 }
 
+/**
+ * The commissions a payout outcome settles: the month's locked rows, and its
+ * void rows (checked to be 0, except those voided before the ledger existed). An unsettled one that arrived after the lock is
+ * left for the month that pays it (A20-04); any other status is refused.
+ */
+export async function payoutOutcomeCommissions(db: PayoutClient, payout: AffiliateMonth) {
+  const { vendorId, affiliateId, monthKey } = payout;
+  const month = await db.affiliateCommission.findMany({
+    where: { vendorId, affiliateId, monthKey, NOT: VOIDED_BEFORE_LEDGER },
+    select: { id: true, affiliateId: true, status: true },
+  });
+  const commissions = month.filter((commission) => !isUnsettled(commission.status));
+  if (commissions.length !== month.length && !await unsettledArrivedAfterLock(db, payout)) throw new AffiliatePayoutMutationConflict();
+  if (commissions.length === 0 || commissions.some((commission) => !["locked", "void"].includes(commission.status) || commission.affiliateId !== affiliateId)) {
+    throw new AffiliatePayoutMutationConflict();
+  }
+  return commissions;
+}
+
 /** Existing paid/exported payouts stay immutable. Pending merchant payouts
  * retain the original adjustment and expose dispute holds separately. A payout
  * that ends at 0 closes in the same transaction when it may. */
@@ -148,6 +233,13 @@ export async function reconcileAffiliatePendingPayout(db: PayoutClient, input: A
 }
 
 export class AffiliatePayoutMutationConflict extends Error {}
+
+/** The merchant's own input is refused; the page explains the `code` (A20-04). */
+export class AffiliatePayoutInputError extends Error {
+  constructor(readonly code: "transfer_answer_required" | "reason_too_long") {
+    super(code);
+  }
+}
 
 /** The stored amounts must add up, and 0 is never a transfer (A19-03): a payout
  * of 0 can only be closed as void. */
@@ -174,8 +266,24 @@ export function payoutCommissionAmount(status: string, outcome: string, payable:
 }
 
 
+/**
+ * A20-04 (n-4): two overlapping requests end after one re-run, so a unique
+ * violation that survives every retry points at a program or data error. The
+ * merchant sees a conflict; operations get a fixed record without any content.
+ */
+export function reportPersistentPayoutUniqueConflict(error: unknown) {
+  if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "P2002") return;
+  try {
+    captureOperationalError(Object.assign(new Error("Affiliate payout outcome unique conflict"), { code: "P2002" }), {
+      source: "affiliate_payout", operation: "record_outcome", status: "unique_conflict_after_retries",
+    }, { level: "error", fingerprint: ["affiliate-payout-outcome-unique-conflict"] });
+  } catch {
+    // The record never changes what the merchant is told.
+  }
+}
+
 // Keep database conflict classification beside the affiliate payout domain.
 export function isAffiliatePayoutMutationConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error &&
-    (error.code === "P2002" || error.code === "P2025" || error.code === "P2034");
+  return isRetryableTransactionConflict(error) || (typeof error === "object" && error !== null && "code" in error &&
+    (error.code === "P2002" || error.code === "P2025"));
 }

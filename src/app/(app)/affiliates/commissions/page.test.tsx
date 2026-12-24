@@ -297,6 +297,15 @@ describe("/affiliates/commissions route", () => {
     expect(mocks.commissionFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: vendor.id } }));
   });
 
+  it.each([
+    ["transfer_answer_required", "請先選擇「沒有轉帳」或「已經轉帳」"],
+    ["reason_too_long", "結案說明太長"],
+  ])("explains %s instead of blaming another operation (A20-04)", async (error, message) => {
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({ searchParams: Promise.resolve({ error }) }));
+    expect(html).toContain(message);
+    expect(html).not.toContain("已被其他操作更新");
+  });
+
   it("renders only allowlisted action errors", async () => {
     const conflictHtml = renderToStaticMarkup(await AffiliateCommissionsPage({
       searchParams: Promise.resolve({ error: "conflict" }),

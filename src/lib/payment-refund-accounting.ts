@@ -31,6 +31,7 @@ export type PaymentRefundAccountingDb = Pick<
   | "affiliatePayout"
   | "auditLog"
   | "affiliateRemunerationSnapshot"
+  | "settlement"
   | "refundRecord"
   | "merchantAffiliateCalculation"
   | "courseCommissionAllocation"

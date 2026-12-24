@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { getDb } from "@/lib/db";
-import { reconcileWebhookEvent } from "@/lib/reconciliation";
+import { RECONCILIATION_EVENT_SELECT, reconcileWebhookEvent } from "@/lib/reconciliation";
 
 export async function GET(
   _request: Request,
@@ -14,14 +14,14 @@ export async function GET(
 
   const event = await getDb().webhookEvent.findUnique({
     where: { id },
-    select: { id: true, provider: true, eventId: true, status: true, payload: true },
+    select: { ...RECONCILIATION_EVENT_SELECT, id: true, provider: true, eventId: true, status: true },
   });
   if (!event) return NextResponse.json({ error: "not_found" }, { status: 404 });
 
   // Export only normalized reconciliation checks. Raw/normalized provider
   // payloads stay inside the redacted admin detail page and are never copied
   // into this downloadable artifact.
-  const checks = await reconcileWebhookEvent(event as Parameters<typeof reconcileWebhookEvent>[0]);
+  const checks = await reconcileWebhookEvent(event);
   const summary = {
     pass: checks.filter((check) => check.status === "pass").length,
     warning: checks.filter((check) => check.status === "warning").length,

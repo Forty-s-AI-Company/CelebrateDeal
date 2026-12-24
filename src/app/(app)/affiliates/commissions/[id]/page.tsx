@@ -2,9 +2,11 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
+import { ledgerAmountOutsidePayoutCents } from "@/lib/affiliate-payout-accounting";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
+import { settlementMonthKeyOf } from "@/lib/settlement-period";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
 
@@ -81,7 +83,9 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
     entries.push(entry);
     entriesByCommission.set(entry.affiliateCommissionId, entries);
   }
-  const ledgerBalance = completeBalance._sum.amountCents ?? 0;
+  // A20-04 (n-2): compare what the payout outcome compares; the cards below still list every commission.
+  const outsidePayoutCents = commissionScope ? await ledgerAmountOutsidePayoutCents(db, commissionScope) : 0;
+  const ledgerBalance = (completeBalance._sum.amountCents ?? 0) - outsidePayoutCents;
   const expectedLedgerBalance = payout.status === "void" ? 0 : payout.commissionAmountCents;
   const reconciled = monthIsValid && ledgerBalance === expectedLedgerBalance;
 
@@ -124,6 +128,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
           帳目餘額 {formatCurrency(ledgerBalance)}，目前狀態預期 {formatCurrency(expectedLedgerBalance)}。{reconciled ? "金額一致。" : "金額不一致，請先核對退款、爭議或已付款後回沖，再處理後續追償。"}
         </p>
       )}
+      {outsidePayoutCents !== 0 ? <p role="status" className="mb-6 rounded-md border border-border bg-slate-50 px-3 py-2 text-sm text-slate-700">另有 {formatCurrency(outsidePayoutCents)} 不屬於這張出款，不需要在這期支付：帳目建立前就已作廢的舊佣金，或這個月鎖定後才入帳、會併入下一期的佣金。</p> : null}
       {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}
       {commissionTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">Commission 超過 250 筆；金額仍由完整 aggregate 對帳，此頁只顯示最近 250 筆 commission。</p> : null}
 
@@ -134,12 +139,16 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
           {commissions.map((commission) => {
             const balance = balancesByCommission.get(commission.id) ?? 0;
             const entries = entriesByCommission.get(commission.id) ?? [];
+            // A20-04: the accrual keeps the payment's own month when that month was already locked.
+            const accrual = entries.find((entry) => entry.entryType === "accrual");
+            const earnedMonthKey = accrual ? settlementMonthKeyOf(accrual.occurredAt) : commission.monthKey;
             return (
               <Card key={commission.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="font-semibold text-slate-950">訂單 {commission.orderNumber ?? "未記錄"}</h2>
                     <p className="mt-1 text-sm text-slate-600">{commission.sourceType} · 層級 {formatAffiliateCommissionLevel(commission.merchantLevel)} · {commission.referralCode ?? "無推廣碼"} · {commission.commissionRateBps / 100}% · {formatDateTime(commission.attributedAt)}</p>
+                    {earnedMonthKey !== commission.monthKey ? <p className="mt-1 text-sm text-slate-600">付款月份 {earnedMonthKey}，入帳時該月已鎖定，併入 {commission.monthKey} 出款。</p> : null}
                   </div>
                   <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">Balance {formatCurrency(balance)}</p></div>
                 </div>
