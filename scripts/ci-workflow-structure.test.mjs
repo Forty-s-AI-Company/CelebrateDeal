@@ -211,8 +211,8 @@ const expectedRunSteps = {
     shell: null,
   },
   "PostgreSQL concurrency tests": {
-    run: "base_url=\"${DATABASE_URL%\\?schema=public}\"\nwp17_base_url=\"${base_url%/*}/celebratedeal_wp17_ci\"\nwp18_base_url=\"${base_url%/*}/celebratedeal_wp18_ci\"\nwp17_url=\"${wp17_base_url}?schema=wp17_ci\"\nwp18_url=\"${wp18_base_url}?schema=wp18_ci\"\npsql \"$base_url\" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp17_ci'\npsql \"$base_url\" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp18_ci'\npsql \"$wp17_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp17_ci'\npsql \"$wp18_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp18_ci'\npsql \"$wp17_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp17_ci'\npsql \"$wp18_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp18_ci'\nDATABASE_URL=\"$wp17_url\" DIRECT_URL=\"$wp17_url\" npm run db:migrate:deploy\nDATABASE_URL=\"$wp18_url\" DIRECT_URL=\"$wp18_url\" npm run db:migrate:deploy\n# A broken disposable connection must fail the gate rather than\n# leave the entire required CI workflow running indefinitely. This\n# is a hard timeout around the unchanged full suite, not a retry,\n# exclusion, or relaxed assertion.\nWP17_COVERAGE_DATABASE_URL=\"$wp17_url\" WP17_COVERAGE_DIRECT_URL=\"$wp17_url\" WP17_COVERAGE_DISPOSABLE_SCHEMA=\"wp17_ci\" WP18_COVERAGE_DATABASE_URL=\"$wp18_url\" WP18_COVERAGE_DIRECT_URL=\"$wp18_url\" WP18_COVERAGE_DISPOSABLE_SCHEMA=\"wp18_ci\" timeout --preserve-status 20m npm run test:db:concurrency\n",
-    env: null,
+    run: "base_url=\"${DATABASE_URL%\\?schema=public}\"\nwp17_base_url=\"${base_url%/*}/celebratedeal_wp17_ci\"\nwp18_base_url=\"${base_url%/*}/celebratedeal_wp18_ci\"\nwp17_url=\"${wp17_base_url}?schema=wp17_ci\"\nwp18_url=\"${wp18_base_url}?schema=wp18_ci\"\npsql \"$base_url\" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp17_ci'\npsql \"$base_url\" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE celebratedeal_wp18_ci'\npsql \"$wp17_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp17_ci'\npsql \"$wp18_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA wp18_ci'\npsql \"$wp17_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp17_ci'\npsql \"$wp18_base_url\" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA wp18_ci'\nDATABASE_URL=\"$wp17_url\" DIRECT_URL=\"$wp17_url\" npm run db:migrate:deploy\nDATABASE_URL=\"$wp18_url\" DIRECT_URL=\"$wp18_url\" npm run db:migrate:deploy\n# A broken disposable connection must fail the gate rather than\n# leave the entire required CI workflow running indefinitely. This\n# is a hard timeout around one shard of the unchanged full suite, not\n# a retry, exclusion, or relaxed assertion.\nWP17_COVERAGE_DATABASE_URL=\"$wp17_url\" WP17_COVERAGE_DIRECT_URL=\"$wp17_url\" WP17_COVERAGE_DISPOSABLE_SCHEMA=\"wp17_ci\" WP18_COVERAGE_DATABASE_URL=\"$wp18_url\" WP18_COVERAGE_DIRECT_URL=\"$wp18_url\" WP18_COVERAGE_DISPOSABLE_SCHEMA=\"wp18_ci\" timeout --preserve-status 20m npm run test:db:concurrency -- --shard=\"$TEST_SHARD\"\n",
+    env: {"TEST_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}"},
     shell: "bash",
   },
   "Learner notification database boundaries": {
@@ -371,6 +371,21 @@ test("every gate runs exactly once, on a free hosted runner, after the shared se
   for (const name of requiredGateSteps) assert.equal(seen.get(name), 1, name);
 });
 
+test("only the PostgreSQL suite is split, and its shards always cover every file", () => {
+  for (const [id, job] of gateJobs) {
+    if (id !== "database-concurrency") assert.equal(job.strategy, undefined, id);
+  }
+  const { strategy, steps } = workflow.jobs["database-concurrency"];
+  const { shard, ...otherAxes } = strategy.matrix;
+  assert.deepEqual(otherAxes, {});
+  assert.deepEqual(shard, shard.map((_, index) => index + 1));
+  // One failing shard must not hide the result of the others.
+  assert.equal(strategy["fail-fast"], false);
+  const step = steps.find((candidate) => candidate.name === "PostgreSQL concurrency tests");
+  assert.equal(step.env.TEST_SHARD, "${{ matrix.shard }}/${{ strategy.job-total }}");
+  assert.ok(step.run.includes('timeout --preserve-status 20m npm run test:db:concurrency -- --shard="$TEST_SHARD"'));
+});
+
 test("ordering dependencies stay inside one job", () => {
   const jobOf = (name) => gateJobs.find(([, job]) => job.steps.some((step) => step.name === name));
   const [buildJobId, buildJob] = jobOf("Build");
@@ -520,7 +535,7 @@ test("GHAS-only workflows skip on a private repository unless Code Security is d
       assert.equal(job["continue-on-error"], undefined, `${file}:${id}`);
     }
   }
-  assert.deepEqual(workflow.jobs.quality.needs, ["static", "unit", "database", "release-browser", "browser-gates"]);
+  assert.deepEqual(workflow.jobs.quality.needs, ["static", "unit", "database", "database-concurrency", "release-browser", "browser-gates"]);
 });
 
 test("DB coverage workflow runs only after a master push or by hand, never on a PR or a schedule", () => {
@@ -548,7 +563,7 @@ test("DB coverage workflow runs only after a master push or by hand, never on a 
   for (const metric of ["STATEMENTS", "BRANCHES", "FUNCTIONS", "LINES"]) {
     assert.equal(summary.env[`DB_COVERAGE_MIN_${metric}`], `\${{ vars.DB_COVERAGE_MIN_${metric} }}`);
   }
-  // CI's own database job stays free of coverage so it keeps its 20 minute limit.
-  const ciRun = workflow.jobs.database.steps.find((step) => step.name === "PostgreSQL concurrency tests");
+  // CI's own database shards stay free of coverage so they keep their 20 minute limit.
+  const ciRun = workflow.jobs["database-concurrency"].steps.find((step) => step.name === "PostgreSQL concurrency tests");
   assert.ok(!ciRun.run.includes("--coverage"));
 });
