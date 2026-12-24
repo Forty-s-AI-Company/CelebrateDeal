@@ -244,7 +244,7 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
       redirect(referredVendorsHref(list, { error: "vendor_not_referred" }));
     }
     if (error instanceof PlatformReferralVendorStopError || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025", "P2034"].includes(error.code))) {
-      redirect(referredVendorsHref(list, { error: "conflict" }));
+      redirect(referredVendorsHref(list, { error: "vendor_conflict" }));
     }
     throw error;
   }

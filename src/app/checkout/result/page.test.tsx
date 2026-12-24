@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   resolveBuyerSupportGrants: vi.fn(),
   recoveryAvailable: vi.fn(),
   webhookFindMany: vi.fn(),
+  creditFindMany: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
@@ -38,6 +39,7 @@ function grant(status = "paid", createdAt = new Date("2026-08-08T00:00:00.000Z")
   return {
     id: `grant-${status}`,
     order: {
+      id: `order-${status}`,
       vendorId: "vendor-1",
       createdAt,
       status,
@@ -52,10 +54,34 @@ function grant(status = "paid", createdAt = new Date("2026-08-08T00:00:00.000Z")
   };
 }
 
+type RepayRow = { status?: string; closedAt?: Date; events?: Array<{ id: string }>; credited?: boolean };
+/** What the repay guard re-reads per order id; by default the checkout closed long ago. */
+let repayRows: Record<string, RepayRow> = {};
+async function repayOrders({ where }: { where: { OR: Array<{ vendorId: string; id: string }> } }) {
+  return where.OR.map(({ vendorId, id }) => {
+    const { closedAt = new Date("2026-08-08T00:30:00.000Z"), ...row } = repayRows[id] ?? {};
+    const status = row.status ?? (id.includes("payment_failed") ? "payment_failed" : "expired");
+    return {
+      id, vendorId, status, createdAt: new Date(closedAt.getTime() - 30 * 60_000), events: row.events ?? [],
+      items: [{ productId: "product-1" }], postPurchaseCreditReceived: row.credited ? { id: "credit-1" } : null,
+      primaryPaymentTransaction: {
+        id: `payment-${id}`, vendorId, providerName: "payuni", orderNumber: `CD-${id}`, grossAmountCents: 120000, currency: "TWD",
+        createdAt: new Date(closedAt.getTime() - 30 * 60_000), status: status === "payment_failed" ? "failed" : "expired",
+        inventoryReservation: { expiresAt: closedAt, releasedAt: closedAt }, pendingReconciliation: null,
+      },
+    };
+  });
+}
+
 beforeEach(() => {
+  repayRows = {};
   vi.clearAllMocks();
   mocks.cookies.mockResolvedValue({ getAll: () => [] });
-  mocks.getDb.mockReturnValue({ buyerSupportOrderGrant: {}, webhookEvent: { findMany: mocks.webhookFindMany } });
+  mocks.getDb.mockReturnValue({
+    buyerSupportOrderGrant: {}, webhookEvent: { findMany: mocks.webhookFindMany },
+    commerceOrder: { findMany: repayOrders }, postPurchaseCredit: { findMany: mocks.creditFindMany },
+  });
+  mocks.creditFindMany.mockResolvedValue([]);
   mocks.webhookFindMany.mockResolvedValue([]);
   mocks.resolveBuyerSupportGrants.mockResolvedValue([grant()]);
   mocks.recoveryAvailable.mockResolvedValue(true);
@@ -67,7 +93,7 @@ describe("payment result page", () => {
     const control = { ...grant(status), id: "grant-control" };
     mocks.resolveBuyerSupportGrants.mockResolvedValue([
       { ...oversold, order: { ...oversold.order, events: [{ id: "event-oversold" }] } },
-      { ...control, order: { ...control.order, events: [] } },
+      { ...control, order: { ...control.order, id: `order-control-${status}`, events: [] } },
     ]);
     const page = await PaymentResultPage({});
     const html = renderToStaticMarkup(page);
@@ -154,7 +180,92 @@ describe("payment result page", () => {
     expect(html).toContain("付款逾期");
     expect(html).toContain("LINE 開播提醒");
     expect(html).not.toContain("已收款・商品已售完");
-  });  it.each(["payment_failed", "expired"])("routes credited %s orders to the exact grant instead of a full-price catalog checkout", async status => {
+  });
+
+  describe("while the buyer may already have paid (PAY-09)", () => {
+    const justClosed = () => new Date(Date.now() - 60_000);
+    function expectConfirming(html: string) {
+      expect(html).toContain("正在確認付款結果，請先不要重複付款");
+      expect(html).not.toContain("重新購買");
+      expect(html).toContain(">付款結果確認中</span>");
+      expect(html).toContain("聯絡客服 →");
+      for (const hidden of ["重新嘗試付款", "恢復原加購訂單", 'href="/checkout/vendor-1/product-1"', ">付款逾期</span>", ">付款失敗</span>"]) expect(html).not.toContain(hidden);
+    }
+
+    it("asks the buyer of a just expired order to wait, with a confirmed repurchase as the secondary action", async () => {
+      mocks.resolveBuyerSupportGrants.mockResolvedValue([grant("expired")]);
+      repayRows["order-expired"] = { closedAt: justClosed() };
+      const html = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(html).toContain("正在確認付款結果，若已完成付款請不要重複付款");
+      expect(html).toContain(">付款結果確認中</span>");
+      expect(html).toContain("聯絡客服 →");
+      expect(html).toMatch(/<button[^>]*aria-haspopup="dialog"[^>]*>我確定還沒付款，重新購買<\/button>/u);
+      // Only through the confirmation: never as a plain link.
+      expect(html).not.toContain('href="/checkout/vendor-1/product-1"');
+      expect(html).not.toContain("重新嘗試付款");
+    });
+
+    it.each(["payment_failed", "expired"])("keeps a %s order waiting while its paid notification is still being processed", async status => {
+      mocks.resolveBuyerSupportGrants.mockResolvedValue([grant(status)]);
+      mocks.webhookFindMany.mockImplementation(async ({ where }: { where: { eventType?: string } }) => where.eventType === "paid" ? [{
+        provider: "payuni", eventType: "paid", status: "failed", vendorId: null, updatedAt: new Date(),
+        payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: `CD-order-${status}`, grossAmountCents: 120000 } },
+      }] : []);
+      expectConfirming(renderToStaticMarkup(await PaymentResultPage({})));
+    });
+
+    it("offers the payment again after the window, with a reminder only for the expired order", async () => {
+      mocks.resolveBuyerSupportGrants.mockResolvedValue([grant("expired")]);
+      const expired = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(expired).toContain("回到商品重新嘗試付款");
+      expect(expired).toContain("若你已完成付款，請先聯絡我們確認，不要重複付款。");
+      expect(expired).not.toContain("正在確認付款結果");
+      mocks.resolveBuyerSupportGrants.mockResolvedValue([grant("payment_failed")]);
+      const failed = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(failed).toContain("回到商品重新嘗試付款");
+      expect(failed).not.toContain("若你已完成付款");
+    });
+
+    it("neither offers nor evaluates recovery of a credited order meanwhile", async () => {
+      const credited = grant("expired");
+      mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, postPurchaseCreditReceived: { id: "credit-1" } } }]);
+      repayRows["order-expired"] = { closedAt: justClosed(), credited: true };
+      expectConfirming(renderToStaticMarkup(await PaymentResultPage({})));
+      expect(mocks.recoveryAvailable).not.toHaveBeenCalled();
+    });
+
+    it("does not offer the add-on again on the paid order whose earlier add-on may have been paid", async () => {
+      mocks.creditFindMany.mockResolvedValue([{ vendorId: "vendor-1", sourceOrderId: "order-paid", targetOrderId: "order-add-on",
+        sourceOrder: { paidAt: new Date(Date.now() - 2 * 60 * 60_000), items: [{ shippingFulfillment: null }] } }]);
+      repayRows["order-add-on"] = { closedAt: justClosed() };
+      const waiting = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(waiting).not.toContain("查看購買後加購");
+      expect(waiting).toContain("請先不要重複加購");
+      repayRows = {};
+      const later = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(later).toContain("查看購買後加購");
+      expect(later).not.toContain("請先不要重複加購");
+    });
+
+    it("says the add-on has ended once the order is past its 24 hours, unless there is evidence of a payment (A20-06 r-2)", async () => {
+      mocks.creditFindMany.mockResolvedValue([{ vendorId: "vendor-1", sourceOrderId: "order-paid", targetOrderId: "order-add-on",
+        sourceOrder: { paidAt: new Date(Date.now() - 25 * 60 * 60_000), items: [{ shippingFulfillment: null }] } }]);
+      repayRows["order-add-on"] = { closedAt: justClosed() };
+      const ended = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(ended).toContain("加購期限已過");
+      expect(ended).not.toContain("請先不要重複加購");
+      expect(ended).not.toContain("查看購買後加購");
+      mocks.webhookFindMany.mockImplementation(async ({ where }: { where: { eventType?: string } }) => where.eventType === "paid" ? [{
+        provider: "payuni", eventType: "paid", status: "failed", vendorId: null, updatedAt: new Date(),
+        payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: "CD-order-add-on", grossAmountCents: 120000 } },
+      }] : []);
+      const evidence = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(evidence).toContain("請先不要重複加購");
+      expect(evidence).not.toContain("加購期限已過");
+    });
+  });
+
+  it.each(["payment_failed", "expired"])("routes credited %s orders to the exact grant instead of a full-price catalog checkout", async status => {
     const credited = grant(status);
     mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, postPurchaseCreditReceived: { id: "credit-1" } } }]);
     const page = await PaymentResultPage({});
@@ -166,11 +277,11 @@ describe("payment result page", () => {
   });
   it.each(["payment_failed", "expired"])("hides credited %s recovery when the provider cannot resume it, without a full-price fallback", async status => {
     const credited = grant(status);
-    mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, id: "order-credited", postPurchaseCreditReceived: { id: "credit-1" } } }]);
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, id: `order-credited-${status}`, postPurchaseCreditReceived: { id: "credit-1" } } }]);
     mocks.recoveryAvailable.mockResolvedValue(false);
     const page = await PaymentResultPage({});
     const html = renderToStaticMarkup(page);
-    expect(mocks.recoveryAvailable).toHaveBeenCalledWith(expect.anything(), { vendorId: "vendor-1", orderId: "order-credited" });
+    expect(mocks.recoveryAvailable).toHaveBeenCalledWith(expect.anything(), { vendorId: "vendor-1", orderId: `order-credited-${status}` });
     expect(findElementByHref(page, `/checkout/recover/${credited.id}`)).toBeNull();
     expect(html).not.toContain("恢復原加購訂單");
     expect(html).not.toContain('href="/checkout/vendor-1/product-1"');

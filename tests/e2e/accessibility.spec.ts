@@ -758,6 +758,7 @@ test("platform-admin MFA and static operations routes have no blocking axe viola
     "/admin/billing/webhooks",
     "/admin/billing/payouts",
     "/admin/billing/settlements",
+    "/admin/billing/affiliate-commissions",
     "/admin/cloudflare/videos",
     // WO-D5: needs a recent MFA verification, which the challenge above provides.
     "/admin/audit-logs",

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TURNSTILE_RESPONSE_FIELD } from "@/lib/turnstile-constants";
 
 export const REGISTRATION_FORM_FIELD_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 /**
@@ -9,7 +10,7 @@ export const REGISTRATION_FORM_FIELD_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
  * name avoids words browser autofill or password managers recognise.
  */
 export const REGISTRATION_HONEYPOT_FIELD = "__registration_note";
-export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content", REGISTRATION_HONEYPOT_FIELD]);
+export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", TURNSTILE_RESPONSE_FIELD, "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content", REGISTRATION_HONEYPOT_FIELD]);
 
 /** The honeypot for a JSON submission; empty (no key) when the field was left alone. */
 export function registrationHoneypotPayload(formData: FormData): Record<string, string> {

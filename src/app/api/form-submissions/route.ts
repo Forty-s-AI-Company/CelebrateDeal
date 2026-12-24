@@ -6,6 +6,9 @@ import { readFormDataBody, readJsonBody, requireSameOriginRequest } from "@/lib/
 import { getDb } from "@/lib/db";
 import { automationCustomerKeyHash, dispatchAutomationEvent } from "@/lib/automation-workflow";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRegistrationHuman } from "@/lib/registration-human-check";
+import { REGISTRATION_VERIFICATION_REQUIRED_ERROR } from "@/lib/registration-submission-client";
+import { TURNSTILE_RESPONSE_FIELD } from "@/lib/turnstile-constants";
 import {
   attributionCookieFromRequest,
   liveShareCodeFromRequest,
@@ -83,6 +86,8 @@ const SubmissionPayload = z.object({
   utm: z.unknown().optional(),
   /** A7-02: the off-screen honeypot (RegistrationHoneypotField); people leave it empty. */
   [REGISTRATION_HONEYPOT_FIELD]: z.string().max(2_000).optional(),
+  /** A20-01: the Turnstile token; a malformed one counts as missing instead of refusing the registration. */
+  turnstileToken: z.unknown().optional(),
 });
 
 function stableSubmissionId(formId: string, liveId: string | null, email: string) {
@@ -755,6 +760,26 @@ function validatedAnswersOrResponse(input: {
   return { data: answers.data };
 }
 
+/**
+ * The vendor's blacklist, then the human check (A20-01): after every check
+ * that needs no token (a corrected form can still use it) and before the
+ * first look at whether this address is registered.
+ */
+async function refusedRegistrantResponse({ phone, ...registration }: Parameters<typeof checkRegistrationHuman>[0] & { phone: string | null }) {
+  const blocked = await getDb().blacklist.findFirst({
+    where: {
+      vendorId: registration.vendorId,
+      isActive: true,
+      OR: [
+        { identifierType: "email", identifier: registration.email },
+        ...(phone ? [{ identifierType: "phone", identifier: phone }] : []),
+      ],
+    },
+  });
+  if (blocked) return NextResponse.json({ error: "Submission blocked" }, { status: 403 });
+  return checkRegistrationHuman(registration);
+}
+
 const NATIVE_FORM_CONTENT_TYPE = /application\/x-www-form-urlencoded|multipart\/form-data/i;
 function isNativeFormContentType(request: Request) {
   return NATIVE_FORM_CONTENT_TYPE.test(request.headers.get("content-type") ?? "");
@@ -847,20 +872,8 @@ async function processSubmission(request: Request, native?: { formData: FormData
   if (!funnelResolution.ok) return funnelResolution.response;
   const funnelSource = funnelResolution.source;
 
-  const blocked = await getDb().blacklist.findFirst({
-    where: {
-      vendorId: form.vendorId,
-      isActive: true,
-      OR: [
-        { identifierType: "email", identifier: email },
-        ...(phone ? [{ identifierType: "phone", identifier: phone }] : []),
-      ],
-    },
-  });
-
-  if (blocked) {
-    return NextResponse.json({ error: "Submission blocked" }, { status: 403 });
-  }
+  const refused = await refusedRegistrantResponse({ request, vendorId: form.vendorId, formId: form.id, liveId: submittedLiveId, email, phone, token: parsed.data.turnstileToken });
+  if (refused) return refused;
 
   const duplicate = await getDb().formSubmission.findFirst({
     where: { formId: form.id, liveId: submittedLiveId, email },
@@ -1055,6 +1068,7 @@ function nativeFormPayload(formData: FormData | null) {
     payload,
     utm: nativeUtm,
     [REGISTRATION_HONEYPOT_FIELD]: nativeOptionalText(formData, REGISTRATION_HONEYPOT_FIELD) ?? undefined,
+    turnstileToken: nativeOptionalText(formData, TURNSTILE_RESPONSE_FIELD) ?? undefined,
     referralCode: typeof referralCode === "string" && referralCode ? referralCode : null,
     shareCode: typeof shareCode === "string" && shareCode ? shareCode : null,
     redirectTo: typeof redirectTo === "string" && redirectTo.startsWith("/") ? redirectTo : undefined,
@@ -1074,11 +1088,12 @@ function withRetryAfter(response: NextResponse, source: Response) {
   return response;
 }
 
-/** A fixed-session 409 tells the native retry which problem to name (never shown in the URL). */
+/** A fixed-session 409, or a 429 that asks for the human check, tells the native retry which problem to name (never shown in the URL). */
 async function nativeRetryReason(response: NextResponse): Promise<RegistrationRetryReason | undefined> {
-  if (response.status !== 409) return undefined;
+  if (response.status !== 409 && response.status !== 429) return undefined;
   try {
     const body = await response.clone().json() as { error?: unknown };
+    if (response.status === 429) return body.error === REGISTRATION_VERIFICATION_REQUIRED_ERROR ? "verification_required" : undefined;
     if (body.error === "Already registered for another session") return "already_registered";
     if (body.error === "Live session full" || body.error === "Live session closed") return "session_unavailable";
   } catch { /* not JSON */ }

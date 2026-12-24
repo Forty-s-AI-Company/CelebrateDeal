@@ -5,6 +5,10 @@ import { cookies } from "next/headers";
 
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Card } from "@/components/ui";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
+import { ADD_ON_ENDED_MESSAGE, ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_LABEL, REPAY_AFTER_EXPIRY_CAUTION } from "@/lib/buyer-repay-copy";
+import { isRepayConfirming, loadBuyerRepayDecisions, sourceOrderAddOnHolds, type BuyerRepay } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { postPurchaseRecoveryAvailable } from "@/lib/post-purchase-checkout-recovery";
@@ -80,12 +84,11 @@ function oversoldBadgeTone(state: OversoldPaymentState) {
   return state === "pending_refund" ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700";
 }
 
-function retryCheckoutHref(grantId: string, order: { vendorId: string; status: string; items: Array<{ productId: string | null }>;
-  postPurchaseCreditReceived?: { id: string } | null; events?: Array<{ id: string }> }, creditedRecoveryAvailable: boolean) {
-  if (!new Set(["payment_failed", "expired"]).has(order.status)) return null;
-  // A7: the payment of an oversold order was collected and will be refunded;
-  // offering a retry or recovery would lead the buyer to pay twice.
-  if (order.events && order.events.length > 0) return null;
+function retryCheckoutHref(grantId: string, order: { vendorId: string; items: Array<{ productId: string | null }>;
+  postPurchaseCreditReceived?: { id: string } | null }, repay: BuyerRepay | undefined, creditedRecoveryAvailable: boolean) {
+  // PAY-09: not while the buyer may already have paid, and never for an
+  // oversold order (A7: collected, to be refunded). See buyer-repay-guard.ts.
+  if (repay?.decision !== "retry") return null;
   const productId = order.items[0]?.productId;
   if (!productId) return null;
   // A credited order never falls back to a full-price checkout. Its recovery
@@ -104,8 +107,14 @@ export default async function PaymentResultPage({ searchParams }: {
   const sortedGrants = [...grants].sort((left, right) => right.order.createdAt.getTime() - left.order.createdAt.getTime());
   // A7 review M-2: oversold payments finance closed as refunded at the provider.
   const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), grants.map((grant) => grant.order));
+  const now = new Date();
+  const [repayDecisions, addOnHolds] = await Promise.all([
+    loadBuyerRepayDecisions(getDb(), grants.map((grant) => grant.order), now),
+    sourceOrderAddOnHolds(getDb(), grants.map((grant) => grant.order)
+      .filter((order) => order.status === "paid" && order.refundedAmountCents === 0), now),
+  ]);
   const recoverableGrantIds = new Set(await Promise.all(sortedGrants
-    .filter(grant => grant.order.postPurchaseCreditReceived && ["payment_failed", "expired"].includes(grant.order.status))
+    .filter(grant => grant.order.postPurchaseCreditReceived && repayDecisions.get(grant.order.id)?.decision === "retry")
     .map(async grant => await postPurchaseRecoveryAvailable(getDb(), { vendorId: grant.order.vendorId, orderId: grant.order.id }) ? grant.id : null)));
 
   return (
@@ -129,7 +138,9 @@ export default async function PaymentResultPage({ searchParams }: {
           <section className="mt-6 grid gap-4" aria-labelledby="payment-orders-title">
             <h2 id="payment-orders-title" className="text-xl font-bold text-slate-950">可安全查看的訂單</h2>
             {sortedGrants.map((grant) => {
-              const retryHref = retryCheckoutHref(grant.id, grant.order, recoverableGrantIds.has(grant.id));
+              const repay = repayDecisions.get(grant.order.id);
+              const confirming = isRepayConfirming(repay);
+              const retryHref = retryCheckoutHref(grant.id, grant.order, repay, recoverableGrantIds.has(grant.id));
               const creditedRecovery = Boolean(grant.order.postPurchaseCreditReceived);
               // A7: a collected payment for stock that sold out first. Never a
               // fulfilled order: no upsell, portal, LINE reminder or retry.
@@ -152,8 +163,8 @@ export default async function PaymentResultPage({ searchParams }: {
                       {oversoldBuyerPresentation(oversold, grant.order.status).label}
                     </span>
                   ) : (
-                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ${orderStatusTone(grant.order.status)}`}>
-                      {orderStatusLabels[grant.order.status] ?? "訂單處理中"}
+                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ${confirming ? "bg-orange-100 text-orange-800" : orderStatusTone(grant.order.status)}`}>
+                      {confirming ? PAYMENT_CONFIRMING_LABEL : orderStatusLabels[grant.order.status] ?? "訂單處理中"}
                     </span>
                   )}
                 </div>
@@ -162,12 +173,13 @@ export default async function PaymentResultPage({ searchParams }: {
                     {oversoldBuyerPresentation(oversold, grant.order.status).message}
                   </p>
                 ) : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>
                 </dl>
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
-                  {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 ? <Link
+                  {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 && !addOnHolds.has(grant.order.id) ? <Link
                     href={`/checkout/upsell?grant=${encodeURIComponent(grant.id)}`}
                     className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2">
                     查看購買後加購 →
@@ -189,6 +201,8 @@ export default async function PaymentResultPage({ searchParams }: {
                   ) : null}
                   <Link href="/support/requests" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看訂單協助與客服案件 →</Link>
                 </div>
+                {addOnHolds.has(grant.order.id) ? <p className="mt-2 text-sm leading-6 text-slate-700">{addOnHolds.get(grant.order.id) === "ended" ? ADD_ON_ENDED_MESSAGE : ADD_ON_PAYMENT_CONFIRMING_MESSAGE}</p> : null}
+                {retryHref && grant.order.status === "expired" ? <p className="mt-2 text-sm font-semibold leading-6 text-slate-800">{REPAY_AFTER_EXPIRY_CAUTION}</p> : null}
                 {retryHref ? <p className="mt-2 text-xs leading-5 text-slate-600">{creditedRecovery
                   ? "恢復會沿用原訂單、原金額與抵扣額，並再次核對付款狀態。"
                   : "這會建立新的安全付款嘗試；原訂單與失敗紀錄仍會保留，不會直接重送舊交易。"}</p> : null}

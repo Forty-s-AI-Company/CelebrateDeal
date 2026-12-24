@@ -82,7 +82,7 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
 
   // These counts are intentionally exact. A new protected page must update
   // this matrix, so it cannot silently evade direct-URL review.
-  expect(sourceFiles).toHaveLength(108);
+  expect(sourceFiles).toHaveLength(109);
   expect(familyCounts).toEqual({
     vendorContext: 9,
     vendorManagerMember: 3,
@@ -91,7 +91,7 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     vendorManager: 62,
     vendorFinance: 12,
     authenticated: 1,
-    platformFinance: 17,
+    platformFinance: 18,
   });
   // 平台推薦「推薦朋友」：任何後台角色都能進（只看自己的推薦碼與成績），所以是 vendorContext。
   const referralsPage = path.join(workspaceRoot, "src", "app", "(app)", "referrals", "page.tsx");
@@ -124,6 +124,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
   const vendorFeaturesPage = path.join(workspaceRoot, "src", "app", "admin", "vendor-features", "page.tsx");
   expect(sourceFiles).toContain(vendorFeaturesPage);
   expect(guardFor(readFileSync(vendorFeaturesPage, "utf8"))).toBe("platformFinance");
+  // A20-07: the platform-wide affiliate commission list is platform-admin only.
+  const affiliateCommissionsPage = path.join(workspaceRoot, "src", "app", "admin", "billing", "affiliate-commissions", "page.tsx");
+  expect(sourceFiles).toContain(affiliateCommissionsPage);
+  expect(guardFor(readFileSync(affiliateCommissionsPage, "utf8"))).toBe("platformFinance");
   // Closed-beta merchant invitations are platform-admin only.
   const merchantInvitationsPage = path.join(workspaceRoot, "src", "app", "admin", "merchant-invitations", "page.tsx");
   expect(sourceFiles).toContain(merchantInvitationsPage);
@@ -169,7 +173,7 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     const anonymous = await browser.newContext();
     contexts.push(anonymous);
     const anonymousPage = await anonymous.newPage();
-    for (const protectedPath of ["/dashboard", "/settings", "/products/new", "/billing/usage", "/team-templates", "/admin/billing/dashboard", "/admin/billing/refunds", "/admin/account-holds", "/admin/audit-logs"]) {
+    for (const protectedPath of ["/dashboard", "/settings", "/products/new", "/billing/usage", "/team-templates", "/admin/billing/dashboard", "/admin/billing/refunds", "/admin/billing/affiliate-commissions", "/admin/account-holds", "/admin/audit-logs"]) {
       await anonymousPage.goto(protectedPath);
       await expect(anonymousPage).toHaveURL(/\/login(?:\?|$)/);
       await expect(anonymousPage.getByRole("button", { name: "登入" })).toBeVisible();
@@ -274,6 +278,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     await expect(platformSession.page).toHaveURL(/\/admin\/billing\/refunds$/);
     expect(refundsResponse?.status()).toBe(200);
     await expect(platformSession.page.getByRole("heading", { name: "退款搜尋", exact: true })).toBeVisible();
+    const commissionsResponse = await platformSession.page.goto("/admin/billing/affiliate-commissions");
+    await expect(platformSession.page).toHaveURL(/\/admin\/billing\/affiliate-commissions$/);
+    expect(commissionsResponse?.status()).toBe(200);
+    await expect(platformSession.page.getByRole("heading", { name: "聯盟佣金查詢", exact: true })).toBeVisible();
     // WO-D5: the MFA verification above is recent, so the audit log search opens.
     const auditLogsResponse = await platformSession.page.goto("/admin/audit-logs");
     await expect(platformSession.page).toHaveURL(/\/admin\/audit-logs$/);
@@ -292,6 +300,9 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     await ownerSession.page.goto("/admin/billing/refunds");
     await expect(ownerSession.page).toHaveURL(/\/dashboard$/);
     await expect(ownerSession.page.getByRole("heading", { name: "退款搜尋", exact: true })).toHaveCount(0);
+    await ownerSession.page.goto("/admin/billing/affiliate-commissions");
+    await expect(ownerSession.page).toHaveURL(/\/dashboard$/);
+    await expect(ownerSession.page.getByRole("heading", { name: "聯盟佣金查詢", exact: true })).toHaveCount(0);
     await ownerSession.page.goto("/admin/audit-logs");
     await expect(ownerSession.page).toHaveURL(/\/dashboard$/);
     await expect(ownerSession.page.getByRole("heading", { name: "稽核紀錄查詢", exact: true })).toHaveCount(0);

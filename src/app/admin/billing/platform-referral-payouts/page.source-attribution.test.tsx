@@ -82,7 +82,15 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain('name="monthKey"');
     expect(html).toContain('name="batchNumber"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(4);
-    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(4);
+    // Creating a batch works without JavaScript. The outcomes cannot be undone and
+    // ask first, so the server HTML keeps them disabled until the page can ask.
+    expect(html.match(/<button[^>]*aria-disabled="false"[^>]*>[^<]*/gu) ?? []).toEqual([expect.stringMatching(/>建立批次$/u)]);
+    expect(html.match(/<button[^>]*aria-disabled="true"[^>]*>[^<]*/gu) ?? []).toEqual([
+      // Pending payout: void only. Batched payout: paid or void.
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+      expect.stringMatching(/ disabled="".*>記錄已付款$/u),
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+    ]);
   });
 
   it("renders a safe error and explicit empty state", async () => {
@@ -225,6 +233,16 @@ describe("platform referral payout page source attribution", () => {
       const unknown = await render({ status: "<b>constructor</b>" });
       expect(unknown).toBe(await render());
       expect(await render({ error: "vendor_not_stopped" })).toContain("目前沒有停止推薦佣金，沒有做任何變更");
+    });
+
+    it("shows a stop or resume failure under the list heading, not at the top (A20-10)", async () => {
+      for (const error of ["invalid_vendor_stop", "vendor_not_referred", "vendor_already_stopped", "vendor_not_stopped", "vendor_conflict"]) {
+        const html = await render({ error });
+        expect(html.match(/role="alert"/gu)).toHaveLength(1);
+        expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('id="referred-vendors"'));
+      }
+      const payoutError = await render({ error: "conflict" });
+      expect(payoutError.indexOf('role="alert"')).toBeLessThan(payoutError.indexOf('id="referred-vendors"'));
     });
 
     it("says nothing matched instead of claiming there are no referred vendors", async () => {

@@ -2388,7 +2388,9 @@ describe("payment webhook processing", () => {
     await expect(db.vendorSubscription.findUniqueOrThrow({ where: { id: pending.id } })).resolves.toMatchObject({
       status: "payment_failed",
     });
-    await expect(db.platformReferralAttribution.findUnique({ where: { subscriptionId: pending.id } })).resolves.toBeNull();
+    // Kept for the vendor's next plan selection (A20-03); a failed payment earns nothing.
+    await expect(db.platformReferralAttribution.findUnique({ where: { subscriptionId: pending.id } })).resolves.toMatchObject({ clickId: click.id, ownerUserId: referralOwner.id });
+    await expect(db.platformReferralCommission.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
   });
 
   it("supersedes an older pending plan so a late paid callback cannot replace the newer checkout", async () => {

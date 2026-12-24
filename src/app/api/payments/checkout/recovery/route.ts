@@ -4,6 +4,8 @@ import type { Prisma } from "@prisma/client";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
 import { safeParseCustomCheckoutFields } from "@/lib/commerce-custom-checkout";
+import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { type BuyerRepay, isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import { isVendorAvailableForPublic } from "@/lib/vendor-suspension-state";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -20,6 +22,7 @@ const RecoveryRequest = z.object({
 const recoveryOrderSelect = {
   id: true,
   vendorId: true,
+  status: true,
   checkoutIdempotencyKey: true,
   totalAmountCents: true,
   currency: true,
@@ -36,16 +39,28 @@ const recoveryOrderSelect = {
     orderBy: { lineIndex: "asc" },
   },
 } as const satisfies Prisma.CommerceOrderSelect;
+const recoveryPaymentSelect = {
+  status: true,
+  metadata: true,
+  inventoryReservation: { select: { expiresAt: true } },
+  primaryCommerceOrder: { select: recoveryOrderSelect },
+} as const satisfies Prisma.PaymentTransactionSelect;
 type RecoveryOrder = Prisma.CommerceOrderGetPayload<{ select: typeof recoveryOrderSelect }>;
 
 function metadataObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/** The deadline loadPendingCheckoutHold uses: from then on this lookup answers PAYMENT_CONFIRMING. Never for a credited order. */
+function repurchaseTime(metadata: Record<string, unknown>, checkoutClosesAt: Date | undefined) {
+  return checkoutClosesAt && !metadata.postPurchaseCredit ? { repurchaseAvailableAt: checkoutClosesAt.toISOString() } : {};
+}
+
 function recoverySnapshotResponse(
   order: RecoveryOrder | null,
   metadata: Record<string, unknown>,
   input: z.infer<typeof RecoveryRequest>,
+  checkoutClosesAt: Date | undefined,
 ) {
   const { vendorId, productId, idempotencyKey } = input;
   const primaryItem = order?.items.find((item) => item.lineIndex === 0);
@@ -100,11 +115,26 @@ function recoverySnapshotResponse(
     ...(funnel?.success ? { funnel: funnel.data } : {}),
     ...(savedFunnel && typeof savedFunnel.agreementLabel === "string" ? { agreementLabel: savedFunnel.agreementLabel } : {}),
     initialOrderBumpSelected: Boolean(bumpId),
+    ...repurchaseTime(metadata, checkoutClosesAt),
   });
   if (!response.success) {
     return NextResponse.json({ error: "Checkout recovery unavailable" }, { status: 503 });
   }
   return NextResponse.json(response.data, { headers: { "Cache-Control": "private, no-store" } });
+}
+
+/** PAY-09: the order ended unpaid here while the buyer may have paid; null once that is settled. */
+async function paymentBeingConfirmed(order: RecoveryOrder | null) {
+  if (!order) return null;
+  const repay = (await loadBuyerRepayDecisions(getDb(), [order], new Date())).get(order.id);
+  return repay && isRepayConfirming(repay) ? repay : null;
+}
+
+/** Only the server decides whether a buyer who says they have not paid may buy again; never for a credited order. */
+function confirmingResponse(confirming: BuyerRepay, metadata: Record<string, unknown>) {
+  return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE,
+    repurchaseAllowed: confirming.repurchaseHref !== null && !metadata.postPurchaseCredit },
+    { status: 409, headers: { "Cache-Control": "private, no-store" } });
 }
 
 export async function POST(request: Request) {
@@ -120,13 +150,15 @@ export async function POST(request: Request) {
   if (!await isVendorAvailableForPublic(getDb(), vendorId)) return NextResponse.json({ error: "Checkout recovery not found" }, { status: 404 });
   let transaction = await getDb().paymentTransaction.findUnique({
     where: { vendorId_checkoutIdempotencyKey: { vendorId, checkoutIdempotencyKey: idempotencyKey } },
-    select: { status: true, metadata: true, primaryCommerceOrder: { select: recoveryOrderSelect } },
+    select: recoveryPaymentSelect,
   });
   const metadata = metadataObject(transaction?.metadata);
   if (!transaction || metadata.productId !== productId) {
     return NextResponse.json({ error: "Checkout recovery not found" }, { status: 404 });
   }
   if (transaction.status !== "pending") {
+    const confirming = await paymentBeingConfirmed(transaction.primaryCommerceOrder);
+    if (confirming) return confirmingResponse(confirming, metadata);
     if (!["failed", "expired"].includes(transaction.status) || !metadata.postPurchaseCredit) {
       return NextResponse.json({ error: "Checkout request already finished" }, { status: 409 });
     }
@@ -134,13 +166,17 @@ export async function POST(request: Request) {
       await resumePostPurchaseCheckout(request, parsed.data);
       transaction = await getDb().paymentTransaction.findUnique({
         where: { vendorId_checkoutIdempotencyKey: { vendorId, checkoutIdempotencyKey: idempotencyKey } },
-        select: { status: true, metadata: true, primaryCommerceOrder: { select: recoveryOrderSelect } },
+        select: recoveryPaymentSelect,
       });
       if (!transaction || transaction.status !== "pending") throw new PostPurchaseUnavailableError();
     } catch (error) {
       return NextResponse.json({ error: "Checkout recovery unavailable" }, { status: error instanceof PostPurchaseUnavailableError ? 409 : 503,
         headers: { "Cache-Control": "private, no-store" } });
     }
+  } else if (transaction.primaryCommerceOrder) {
+    // A20-06: still pending here, but its payment form is not handed out again.
+    const hold = await loadPendingCheckoutHold(getDb(), transaction.primaryCommerceOrder, new Date());
+    if (hold) return confirmingResponse(hold, metadata);
   }
   if (metadata.postPurchaseCredit) {
     try {
@@ -154,5 +190,5 @@ export async function POST(request: Request) {
       });
     }
   }
-  return recoverySnapshotResponse(transaction.primaryCommerceOrder, metadata, parsed.data);
+  return recoverySnapshotResponse(transaction.primaryCommerceOrder, metadata, parsed.data, transaction.inventoryReservation?.expiresAt);
 }

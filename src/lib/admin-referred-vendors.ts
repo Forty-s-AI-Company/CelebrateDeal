@@ -1,6 +1,7 @@
 import "server-only";
 
 import { Prisma, type PrismaClient } from "@prisma/client";
+import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
 
 /**
  * Read model for the "被推薦商家" list on `/admin/billing/platform-referral-payouts`.
@@ -10,7 +11,9 @@ import { Prisma, type PrismaClient } from "@prisma/client";
  * One row per vendor that has a platform referral attribution, a platform
  * referral commission or a stop row, so no vendor can drop off the list: every
  * one is reachable by paging or by searching. Vendors stopped now come first,
- * then the newest plan selections.
+ * then the newest plan selections. An attribution kept by a failed checkout
+ * (FAILED_PLATFORM_SUBSCRIPTION_STATUS) lists nobody by itself; it only names
+ * the referrer of a vendor that is listed because of its stop row.
  */
 
 export const PLATFORM_REFERRAL_PAYOUTS_PATH = "/admin/billing/platform-referral-payouts";
@@ -60,7 +63,7 @@ export type ReferredVendorRow = {
   /** null only for a vendor that has a stop row but no attribution or commission left. */
   codeSnapshot: string | null;
   ownerEmail: string | null;
-  /** null when the vendor has no attribution row (its code and referrer then come from its newest commission). */
+  /** null when the vendor has no chosen plan with a referral (its code and referrer then come from its newest commission, or a failed checkout). */
   selectedAt: Date | null;
   stopReason: string | null;
   stoppedAt: Date | null;
@@ -74,10 +77,11 @@ function likeContains(text: string) {
   return `%${text.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`;
 }
 
-/** Every recorded referral of a vendor: attributions (source 0) and commissions (source 1). */
+/** Every recorded referral of a vendor: attributions (source 0), commissions (source 1) and attributions of failed checkouts (source 2). */
 const REFERRAL_CTE = Prisma.sql`
   referral AS (
-    SELECT s."vendorId", a."ownerUserId", a."codeSnapshot", a."createdAt", a."id", 0 AS "source"
+    SELECT s."vendorId", a."ownerUserId", a."codeSnapshot", a."createdAt", a."id",
+      CASE WHEN s."status" = ${FAILED_PLATFORM_SUBSCRIPTION_STATUS} THEN 2 ELSE 0 END AS "source"
     FROM "PlatformReferralAttribution" a
     JOIN "VendorSubscription" s ON s."id" = a."subscriptionId"
     UNION ALL
@@ -85,7 +89,7 @@ const REFERRAL_CTE = Prisma.sql`
     FROM "PlatformReferralCommission" c
   ),
   referred AS (
-    SELECT "vendorId" FROM referral
+    SELECT "vendorId" FROM referral WHERE "source" < 2
     UNION
     SELECT "vendorId" FROM "PlatformReferralVendorStop"
   )`;

@@ -7,6 +7,8 @@ import {
   checkoutSessionTokenFromRequest,
   issueCheckoutAdmission,
 } from "@/lib/checkout-admission";
+import { CHECKOUT_FINISHED_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { flashSaleBearerFromRequest, flashSaleQuoteHash, FlashSaleUnavailableError, resolveFlashSaleQuote } from "@/lib/live-flash-sale";
@@ -23,6 +25,19 @@ const AdmissionRequest = z.object({
 
 function checkoutMetadata(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/**
+ * The identity's order is no longer pending. Only the key is proven here, not
+ * the buyer details, so this tells no more than the recovery API does: being
+ * confirmed, or over (never that it was paid).
+ */
+async function endedIdentityResponse(db: ReturnType<typeof getDb>, order: { vendorId: string; id: string; status: string } | null) {
+  const confirming = order && isRepayConfirming((await loadBuyerRepayDecisions(db, [order], new Date())).get(order.id));
+  return NextResponse.json(confirming
+    ? { error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE }
+    : { error: "Checkout request already finished", code: CHECKOUT_FINISHED_CODE },
+  { status: 409, headers: { "Cache-Control": "private, no-store" } });
 }
 
 /** New quotes and immutable pending-order recovery have separate authorization. */
@@ -61,13 +76,14 @@ export async function POST(request: Request) {
             checkoutIdempotencyKey: parsed.data.idempotencyKey,
           },
         },
-        select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true } } },
+        select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true, vendorId: true, status: true } } },
       })
     : null;
   const existingMetadata = checkoutMetadata(existing?.metadata);
-  if (existing && (existing.status !== "pending" || existingMetadata?.productId !== parsed.data.productId)) {
+  if (existing && existingMetadata?.productId !== parsed.data.productId) {
     return NextResponse.json({ error: "Checkout identity already finished or mismatched" }, { status: 409 });
   }
+  if (existing && existing.status !== "pending") return endedIdentityResponse(db, existing.primaryCommerceOrder);
   let postPurchase;
   try {
     postPurchase = await postPurchaseAdmission(request, db, parsed.data, existing, existingMetadata);

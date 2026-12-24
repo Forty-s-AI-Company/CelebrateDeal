@@ -6,6 +6,8 @@ import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { verifyCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { ADD_ON_ENDED_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { sourceOrderAddOnHolds } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrant } from "@/lib/buyer-support-access";
 import { issuePostPurchaseCheckoutToken, postPurchaseCheckoutHref } from "@/lib/post-purchase-upsell";
 import { resolvePaidOrderPostPurchaseOffer } from "@/lib/post-purchase-upsell-access";
@@ -36,6 +38,12 @@ async function choose(request: Request): Promise<Response> {
   const limited = await checkRateLimit(request,
     `post-purchase-upsell:${identity}`, 12, 60_000, { clientIp: "authenticated-buyer" });
   if (limited) return limited;
+  // PAY-09: a stale offer page must not sell the add-on again while its earlier payment may have been made.
+  if (parsed.data.decision === "accept") {
+    const hold = (await sourceOrderAddOnHolds(db, [{ vendorId: initialGrant.vendorId, id: initialGrant.orderId }], new Date())).get(initialGrant.orderId);
+    if (hold === "ended") return json({ error: "Post-purchase offer has ended", code: ADD_ON_ENDED_CODE }, 409);
+    if (hold) return json({ error: "Earlier add-on payment is being confirmed", code: PAYMENT_CONFIRMING_CODE }, 409);
+  }
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {

@@ -94,7 +94,7 @@
 
 | ☐ | 變數 | 內容／來源 | 誰提供 | 驗收（preflight） | 狀態 |
 |---|---|---|---|---|---|
-| ☐ | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY` | 在 Cloudflare Dashboard → Turnstile 建立 widget（Managed），Hostname 加入正式網域。**兩個必須同時設定**，只設一個會讓註冊與重寄驗證信全部失敗，preflight 也 `[FAIL]`。Cloudflare 公開的測試金鑰（`1x0000…`）在 Production 一律拒絕 | owner | `TURNSTILE_SECRET_KEY: PASS`（已設定站點金鑰與伺服器金鑰）；`/register` 看得到「確認你是真人」元件 | 待 owner（staging 已於 2026-10-25 完成，Production 尚未）；邀請制封測可稍後，但**開放公開註冊前必做** |
+| ☐ | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY` | 在 Cloudflare Dashboard → Turnstile 建立 widget（Managed），Hostname 加入正式網域。**兩個必須同時設定**，只設一個會讓註冊與重寄驗證信全部失敗，preflight 也 `[FAIL]`。設定後公開報名表也會啟用真人驗證（A20-01）：沒通過的報名仍收，但每個來源、每張表單 10 分鐘最多 5 筆；Hostname 漏加正式網域時，所有報名都會落到這個嚴格額度。Cloudflare 公開的測試金鑰（`1x0000…`）在 Production 一律拒絕 | owner | `TURNSTILE_SECRET_KEY: PASS`（已設定站點金鑰與伺服器金鑰）；`/register` 看得到「確認你是真人」元件 | 待 owner（staging 已於 2026-10-25 完成，Production 尚未）；邀請制封測可稍後，但**開放公開註冊前必做** |
 | ☐ | `TURNSTILE_ALLOWED_HOSTNAMES` | 選填；要額外接受的網域 | owner | — | 不設 |
 | ☐ | `REGISTRATION_MODE` | **不設定**（未設定＝邀請制）。只有在 Turnstile 與寄信都就緒、owner 決定開放公開註冊時才設成 `open`；缺 Turnstile 或寄信設定就設 `open` 時 preflight `[FAIL]` | owner | `REGISTRATION_MODE: PASS`（訊息：商家註冊僅限平台邀請） | 不設 |
 

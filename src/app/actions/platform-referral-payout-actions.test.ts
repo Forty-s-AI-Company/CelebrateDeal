@@ -370,7 +370,7 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.stopUpdateMany.mockResolvedValueOnce({ count: 0 });
 
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_conflict#referred-vendors");
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
   });
 
@@ -378,7 +378,7 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.stopCreate.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("synthetic", { code, clientVersion: "test" }));
 
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_conflict#referred-vendors");
   });
 
   it("is stopped by the CSRF check before anything else", async () => {

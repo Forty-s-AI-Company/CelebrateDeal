@@ -10,7 +10,7 @@
 |---|---|---|
 | 政策產生 | `src/lib/content-security-policy.ts` | 每個來源都註明對應功能；本文件第 3 節是同一張表 |
 | 每次請求的 nonce | `src/proxy.ts` | 每份 HTML 產生 128 位元 nonce，寫入 request 的 `Content-Security-Policy`（Next.js 由此取 nonce 蓋在框架 script 上）與 `x-nonce`；用戶端送來的同名標頭一律覆寫 |
-| 讀取 nonce | `src/app/layout.tsx`、`src/app/lp/[slug]/layout.tsx`、`src/components/csp-nonce.tsx` | root layout 讀 `x-nonce`（也因此所有頁面都是動態渲染，nonce 政策的必要條件），以 context 交給 `next/script`（Turnstile、GA4、Meta Pixel）與頁面自訂 CSS 的 `<style>` |
+| 讀取 nonce | `src/app/layout.tsx`、`src/app/lp/[slug]/layout.tsx`、`src/components/csp-nonce.tsx` | root layout 讀 `x-nonce`（也因此所有頁面都是動態渲染，nonce 政策的必要條件），以 context 交給 `next/script`（GA4、Meta Pixel）、Turnstile 元件自己建立的 `<script>`與頁面自訂 CSS 的 `<style>` |
 | 回報 | `POST /api/security/csp-report` | 同時用 `report-uri` 與 `report-to`（`Reporting-Endpoints: csp-endpoint="/api/security/csp-report"`）。body 64 KiB、每次最多 20 筆；只記 disposition、directive、blocked（關鍵字／scheme／origin）、source（同上）、文件路徑（無 query、ID 型區段換成 `:id`），每個相異違規寫一行 `csp_violation` log。限流見下方 |
 | 雙軌開關 | `CSP_ENFORCE` | 未設定／`false`＝只送 `Content-Security-Policy-Report-Only`；`true`＝送強制的 `Content-Security-Policy`，主站頁面另送只含 style 預覽的 Report-Only（見 2.3）。其他值 preflight FAIL，執行時視為未啟用 |
 | 不經 proxy 的路徑 | `src/proxy.ts` 的 matcher | `/api/*`（JSON；PayUni 交接頁自帶 hash CSP）、`/_next/static`、`/_next/image`、`/monitoring`（Sentry tunnel）、`/sandbox/custom-code`（自帶 CSP）、課程證書 SVG（自帶 `sandbox` CSP，proxy 標頭會蓋掉它）、根目錄與 `fonts/`、`funnel-illustrations/`、`portal/`、`presenter-segmentation/` 下的靜態檔（含背景分割 worker、wasm、學員入口 service worker）。其他路徑即使有副檔名（例如 `/live/abc.css`）仍會經 proxy；`proxy.test.ts` 檢查 `/public` 每個檔案都被排除 |
@@ -106,7 +106,7 @@ worker-src 'none'; manifest-src 'none'; frame-ancestors 'self'
 |---|---|---|
 | `'self'` | 全部 | 平台自己的頁面、API、`/_next/static`、字型 `/fonts`、Sentry tunnel `/monitoring`、自訂程式碼沙箱文件 |
 | `'nonce-{N}'` + `'strict-dynamic'` | script-src | Next.js 框架與頁面 chunk；由帶 nonce 的 script 動態載入的 chunk、Turnstile 內部載入、GA4／Meta Pixel 後續載入 |
-| `https://challenges.cloudflare.com` | script-src、frame-src、connect-src | Cloudflare Turnstile（`/register`、重寄驗證信） |
+| `https://challenges.cloudflare.com` | script-src、frame-src、connect-src | Cloudflare Turnstile（`/register`、重寄驗證信；A20-01 起公開報名表 `/form`、`/lp`、`/p`、直播頁，訪客開始填寫才載入） |
 | `'unsafe-inline'` | style-src | React `style` 屬性、第三方元件（如 Turnstile）可能注入的 `<style>`、static 自訂程式碼 srcdoc 內的 `<style>`（見第 4 節） |
 | `data:`、`blob:`、`https:` | img-src | 商家上傳到 R2 的圖片（公開網域）、商家填寫的外部 https 圖片、上傳前預覽（blob:）、DiceBear 互動角色頭像、內嵌小圖（data:） |
 | `data:` | font-src | 內嵌字型 |

@@ -57,8 +57,8 @@ describe("site Content Security Policy (F-156)", () => {
     expect(policy.get("style-src")!.some((source) => source.startsWith("'nonce-"))).toBe(false);
   });
 
-  it("allows Cloudflare Turnstile's script, iframe and calls", () => {
-    const policy = directives(buildContentSecurityPolicy({ nonce: NONCE, surface: "app" }));
+  it.each(["app", "public-funnel"] as const)("allows Cloudflare Turnstile's script, iframe and calls (%s)", (surface) => {
+    const policy = directives(buildContentSecurityPolicy({ nonce: NONCE, surface }));
     for (const name of ["script-src", "frame-src", "connect-src"]) expect(policy.get(name)).toContain("https://challenges.cloudflare.com");
   });
 

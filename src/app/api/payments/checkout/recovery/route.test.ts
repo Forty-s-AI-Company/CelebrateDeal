@@ -4,6 +4,10 @@ const findUnique = vi.fn();
 const vendorFindFirst = vi.fn();
 const credit = vi.hoisted(() => ({ replay: vi.fn() }));
 const recovery = vi.hoisted(() => ({ resume: vi.fn() }));
+const repay = vi.hoisted(() => ({ decisions: vi.fn(), hold: vi.fn() }));
+vi.mock("@/lib/buyer-repay-guard", async (original) => ({
+  ...await original<typeof import("@/lib/buyer-repay-guard")>(), loadBuyerRepayDecisions: repay.decisions, loadPendingCheckoutHold: repay.hold,
+}));
 vi.mock("@/lib/post-purchase-checkout-recovery", () => ({ resumePostPurchaseCheckout: recovery.resume }));
 vi.mock("@/lib/post-purchase-credit", async importOriginal => {
   const original = await importOriginal<typeof import("@/lib/post-purchase-credit")>();
@@ -63,6 +67,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vendorFindFirst.mockReset().mockResolvedValue({ id: "vendor-1" });
   credit.replay.mockResolvedValue({ checkoutAmountCents: 400 });
+  repay.decisions.mockResolvedValue(new Map());
+  repay.hold.mockResolvedValue(null);
   findUnique.mockResolvedValue(pendingTransaction());
 });
 
@@ -81,6 +87,47 @@ describe("checkout recovery snapshot", () => {
       productId: "product-1", postPurchaseCredit: { sourceOrderId: "original" }, postPurchaseSessionState: "unissued",
     } };
   }
+  const productHref = "/checkout/vendor-1/product-1";
+  it.each([
+    ["allows a repurchase without evidence of a payment", undefined, "confirming_window", productHref, true],
+    ["allows none with evidence of a payment", undefined, "confirming_evidence", null, false],
+    ["allows none for a credited order", { sourceOrderId: "original" }, "confirming_window", null, false],
+    ["allows none for a credited payment even if the order relation is missing", { sourceOrderId: "original" }, "confirming_window", productHref, false],
+  ])("says the payment is being confirmed, %s, and resumes nothing (PAY-09)", async (_label, postPurchaseCredit, decision, repurchaseHref, repurchaseAllowed) => {
+    findUnique.mockResolvedValue({ ...pendingTransaction(), status: "expired", metadata: { productId: "product-1", ...(postPurchaseCredit ? { postPurchaseCredit } : {}) } });
+    repay.decisions.mockResolvedValue(new Map([["order-1", { decision, repurchaseHref }]]));
+    const response = await POST(request());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(recovery.resume).not.toHaveBeenCalled();
+    expect(repay.decisions).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ id: "order-1", vendorId: "vendor-1" })], expect.any(Date));
+  });
+  it.each([
+    ["past its deadline", undefined, productHref, "confirming_window", true],
+    ["with evidence of a payment", undefined, null, "confirming_evidence", false],
+    ["past its deadline, paid with a credit", { sourceOrderId: "original" }, productHref, "confirming_window", false],
+  ])("does not resume a pending payment %s, and says whether the buyer may buy again (A20-06)", async (_label, postPurchaseCredit, repurchaseHref, decision, repurchaseAllowed) => {
+    findUnique.mockResolvedValue({ ...pendingTransaction(), metadata: { productId: "product-1", ...(postPurchaseCredit ? { postPurchaseCredit } : {}) } });
+    repay.hold.mockResolvedValue({ decision, repurchaseHref });
+    const response = await POST(request());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(repay.hold).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: "order-1", vendorId: "vendor-1" }), expect.any(Date));
+    expect(recovery.resume).not.toHaveBeenCalled();
+  });
+  it("keeps the plain finished answer once another payment may be offered, and never asks for a pending payment", async () => {
+    findUnique.mockResolvedValue({ ...pendingTransaction(), status: "expired" });
+    repay.decisions.mockResolvedValue(new Map([["order-1", { decision: "retry", repurchaseHref: null }]]));
+    const finished = await POST(request());
+    expect(finished.status).toBe(409);
+    expect(await finished.json()).toEqual({ error: "Checkout request already finished" });
+    repay.decisions.mockClear();
+    findUnique.mockResolvedValue(pendingTransaction());
+    expect((await POST(request())).status).toBe(200);
+    expect(repay.decisions).not.toHaveBeenCalled();
+  });
   it("re-reads original pending terms after authorized unissued preparation recovery", async () => {
     findUnique.mockResolvedValueOnce(failedPreparation()).mockResolvedValueOnce(pendingTransaction());
     recovery.resume.mockResolvedValueOnce(true);
@@ -142,6 +189,19 @@ describe("checkout recovery snapshot", () => {
     expect(findUnique).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId_checkoutIdempotencyKey: { vendorId: "vendor-1", checkoutIdempotencyKey: key } },
     }));
+  });
+
+  it("says until when the order holds the buyer to its details, except for a credited one (A20-06)", async () => {
+    const inventoryReservation = { expiresAt: new Date("2026-12-24T07:05:30.000Z") };
+    findUnique.mockResolvedValue({ ...pendingTransaction(), inventoryReservation });
+    expect(await (await POST(request())).json()).toMatchObject({ repurchaseAvailableAt: "2026-12-24T07:05:30.000Z" });
+    // A credited order never falls back to a full-price purchase.
+    findUnique.mockResolvedValue({ ...pendingTransaction(), inventoryReservation, metadata: { productId: "product-1", postPurchaseCredit: { sourceOrderId: "original" } } });
+    const credited = await POST(request());
+    expect(credited.status).toBe(200);
+    expect(await credited.json()).not.toHaveProperty("repurchaseAvailableAt");
+    findUnique.mockResolvedValue(pendingTransaction());
+    expect(await (await POST(request())).json()).not.toHaveProperty("repurchaseAvailableAt");
   });
 
   it("does not expose a snapshot for another product or a finished transaction", async () => {

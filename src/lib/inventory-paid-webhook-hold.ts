@@ -53,6 +53,14 @@ import type { Prisma, WebhookEvent } from "@prisma/client";
 export const PAID_WEBHOOK_HOLD_MS = 72 * 60 * 60 * 1000;
 
 /**
+ * How long an event may go without a change and still count. The default is
+ * the stock hold's PAID_WEBHOOK_HOLD_MS; `null` means no limit, for callers
+ * that ask whether the buyer may have paid (buyer-repay-guard.ts): the limit
+ * frees the stock, it does not say that nobody paid.
+ */
+export type PaidWebhookAwaitingOptions = { maxIdleMs?: number | null };
+
+/**
  * Events are written after the checkout created the payment; the margin only
  * absorbs clock differences between the writers of the two timestamps. The
  * bound keeps the read on the `(status, createdAt)` index.
@@ -98,14 +106,14 @@ function storedDecision(payload: unknown) {
 }
 
 /**
- * Whether the event has not reached an outcome and changed within
- * PAID_WEBHOOK_HOLD_MS. `processed`, `needs_manual_reconciliation`,
+ * Whether the event has not reached an outcome and changed within the idle
+ * limit (PAID_WEBHOOK_HOLD_MS unless the caller says otherwise). `processed`, `needs_manual_reconciliation`,
  * `manual_reconciliation_resolved` and any other status are outcomes: they
  * never hold.
  */
-function eventAwaitsOutcome(event: Pick<PaidWebhookHoldEvent, "status" | "updatedAt">, now: Date) {
+function eventAwaitsOutcome(event: Pick<PaidWebhookHoldEvent, "status" | "updatedAt">, now: Date, maxIdleMs: number | null) {
   if (!(PAID_WEBHOOK_AWAITING_STATUSES as readonly string[]).includes(event.status)) return false;
-  return now.getTime() - event.updatedAt.getTime() < PAID_WEBHOOK_HOLD_MS;
+  return maxIdleMs === null || now.getTime() - event.updatedAt.getTime() < maxIdleMs;
 }
 
 /**
@@ -114,7 +122,12 @@ function eventAwaitsOutcome(event: Pick<PaidWebhookHoldEvent, "status" | "update
  * this payment (another provider or order, another vendor once known, a
  * different amount or currency: the pipeline rejects those) does not hold.
  */
-export function paidWebhookEventHoldsPayment(event: PaidWebhookHoldEvent, payment: PaidWebhookHoldPayment, now: Date) {
+export function paidWebhookEventHoldsPayment(
+  event: PaidWebhookHoldEvent,
+  payment: PaidWebhookHoldPayment,
+  now: Date,
+  { maxIdleMs = PAID_WEBHOOK_HOLD_MS }: PaidWebhookAwaitingOptions = {},
+) {
   if (event.eventType !== "paid" || !payment.orderNumber) return false;
   const decision = storedDecision(event.payload);
   if (!decision || decision.eventType !== "paid") return false;
@@ -129,7 +142,7 @@ export function paidWebhookEventHoldsPayment(event: PaidWebhookHoldEvent, paymen
   // decision always carries the positive amount.
   if (decision.grossAmountCents !== payment.grossAmountCents) return false;
   if (decision.currency != null && decision.currency !== payment.currency) return false;
-  return eventAwaitsOutcome(event, now);
+  return eventAwaitsOutcome(event, now, maxIdleMs);
 }
 
 function paymentKey(providerName: string, orderNumber: string) {
@@ -147,6 +160,7 @@ export async function findPaymentsAwaitingPaidWebhook(
   db: { webhookEvent: Pick<Prisma.TransactionClient["webhookEvent"], "findMany"> },
   payments: readonly PaidWebhookHoldPayment[],
   now: Date,
+  { maxIdleMs = PAID_WEBHOOK_HOLD_MS }: PaidWebhookAwaitingOptions = {},
 ) {
   const held = new Set<string>();
   const tracked = new Map<string, PaidWebhookHoldPayment>();
@@ -161,7 +175,7 @@ export async function findPaymentsAwaitingPaidWebhook(
     where: {
       status: { in: [...PAID_WEBHOOK_AWAITING_STATUSES] },
       createdAt: { gte: new Date(earliestCreatedAt - EVENT_CREATED_BEFORE_PAYMENT_MARGIN_MS) },
-      updatedAt: { gt: new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS) },
+      ...(maxIdleMs === null ? {} : { updatedAt: { gt: new Date(now.getTime() - maxIdleMs) } }),
       eventType: "paid",
       provider: { in: [...new Set(trackedPayments.map((payment) => payment.providerName))] },
       OR: [...new Set(trackedPayments.map((payment) => payment.orderNumber!))]
@@ -174,7 +188,7 @@ export async function findPaymentsAwaitingPaidWebhook(
     const orderNumber = storedDecision(event.payload)?.orderNumber;
     if (typeof orderNumber !== "string") continue;
     const payment = tracked.get(paymentKey(event.provider, orderNumber));
-    if (payment && paidWebhookEventHoldsPayment(event, payment, now)) held.add(payment.id);
+    if (payment && paidWebhookEventHoldsPayment(event, payment, now, { maxIdleMs })) held.add(payment.id);
   }
   return held;
 }

@@ -3,7 +3,15 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { ADD_ON_ENDED_CODE, ADD_ON_ENDED_MESSAGE, ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { formatPostPurchaseAmount, type PostPurchaseOffer } from "@/lib/post-purchase-offer";
+
+/** PAY-09: an earlier add-on for this order may have been paid, or the add-on can no longer be bought. */
+function addOnRefusalMessage(refusal: unknown) {
+  const code = refusal && typeof refusal === "object" && "code" in refusal ? refusal.code : null;
+  if (code === PAYMENT_CONFIRMING_CODE) return ADD_ON_PAYMENT_CONFIRMING_MESSAGE;
+  return code === ADD_ON_ENDED_CODE ? ADD_ON_ENDED_MESSAGE : null;
+}
 
 export function UpsellOffer({ grantId, vendorId, initialOffer: offer, csrfToken }: {
   grantId: string; vendorId: string; initialOffer: PostPurchaseOffer; csrfToken: string;
@@ -23,6 +31,13 @@ export function UpsellOffer({ grantId, vendorId, initialOffer: offer, csrfToken 
       const response = await fetch("/api/checkout/upsell", { method: "POST", credentials: "same-origin",
         headers: { "content-type": "application/json", "x-celebratedeal-client": "web", "x-csrf-token": csrfToken },
         body: JSON.stringify({ grantId, kind: offer.kind, decision }), signal: controller.signal });
+      if (response.status === 409) {
+        const refusal = addOnRefusalMessage(await response.json());
+        if (refusal) {
+          setError(refusal);
+          return;
+        }
+      }
       if (!response.ok) throw new Error("unavailable");
       const body: unknown = await response.json();
       if (!body || typeof body !== "object") throw new Error("invalid-response");

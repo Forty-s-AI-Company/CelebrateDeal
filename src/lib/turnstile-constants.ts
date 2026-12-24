@@ -6,5 +6,7 @@ export const TURNSTILE_RESPONSE_FIELD = "cf-turnstile-response";
 export const TURNSTILE_ACTIONS = {
   register: "merchant_register",
   resendVerification: "merchant_verify_email_resend",
+  /** Every public registration form (/form, /lp, /p, the live page). */
+  publicRegistration: "public_registration",
 } as const;
 export type TurnstileAction = (typeof TURNSTILE_ACTIONS)[keyof typeof TURNSTILE_ACTIONS];
