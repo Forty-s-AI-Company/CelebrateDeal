@@ -1,5 +1,7 @@
 # 固定 Staging 加密備份的隔離回復演練
 
+> 已退役：`staging-backup-recovery.yml` workflow 已移除，現行演練見 [`release-rehearsal.md`](../runbooks/release-rehearsal.md)。以下保留作歷史紀錄。
+
 固定備份 runner 的最早受保護 master SHA 是
 `e13084f37edf9669f47c02351e646972201ae211`（PR #288）。
 後續 master 執行的備份仍須驗證該 SHA 的後代關係，且備份 workflow、

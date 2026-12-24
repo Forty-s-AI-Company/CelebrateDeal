@@ -114,7 +114,7 @@ A3 全部合併後 staging：alias 切到 `ca83e82c`（無新 migration，status
 - ~~`automation-line-push-policy.db.test.ts` 計時斷言偶發失敗~~：[#674](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/674) 改用 PG 端證據。
 - 首次成功路徑 runner 失敗時記錄是哪個動作逾時（2026-11-19 staging FORM 步驟兩次偶發逾時，重跑通過）。
 - `accountant-foreign-message-template-edit-direct-url.spec.ts:12` 偶發失敗（#664 CI）。
-- npm audit 對 picomatch（GHSA-fc5q-39xc-vjpf）的例外於 2027-01-01 到期；上游出修補版後移除（#642）。
+- npm audit 對 picomatch（GHSA-fc5q-39xc-vjpf）的例外於 2027-01-01 到期；上游出修補版後移除（#642）。該 advisory 已於 2026-11-18 撤回，例外已於 A19-04 移除。
 - 部署前已排入提醒的重新產生：改用原地重算內容的 compare-and-set 腳本（不改狀態），#670 複審建議。背景：A2-13 部署前已排入、尚未寄出的 `live_reminder` 與直播通知保留原本的內容（可能含未清理的姓名）；#670 第一版提案腳本是先標成 `superseded` 再靠 reconcile 重建，但 reconcile 每批只處理 100 筆且沿用之前的進度，依 `incomplete` 重跑時已救回的提醒會再被標掉而永遠不寄，已移除。
 
 ## A4. 第四批（2026-11-23 owner 決定後新增）

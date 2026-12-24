@@ -143,7 +143,7 @@ ORDER BY 1;
 - migration `20260810051000_g7_54_form_submission_search_indexes` 執行 `CREATE EXTENSION IF NOT EXISTS pg_trgm` 時沒有指定 schema，`gin_trgm_ops` 也沒有限定，所以位置取決於當時的 `search_path`，**不能假設，一律以中繼資料查詢或 archive DDL 為準**。已知事實：staging（主對話 2026-10-19 唯讀查證）的 `pg_trgm` 在 `public`（1.6），`pgcrypto` 與 `uuid-ossp` 在 `extensions`；loopback PG17 套用全部 migration 後也在 `public`。Production 尚未查證。
 - `pg_dump` 會把 index 寫成 `extensions.gin_trgm_ops` 或 `public.gin_trgm_ops`，但只還原 `public` 時不會帶出擴充本身，所以目標若沒有在同一個 schema 預先建立 `pg_trgm`，三個 `FormSubmission_*_trgm_idx` 會建立失敗（2026-09-29 收據的失敗原因；2026-10-19 以合成資料在 loopback PG17 對兩種放置方式重現並驗證修正，命令與輸出見 `reports/review-2026Q4/B-line-B4-loopback-receipt.md`）。
 - `Invoke-CelebrateDealRestoreDrill.ps1` 的處理：`-TrigramExtensionSchema auto`（預設）從 archive 的 schema-only DDL 找出被引用的 schema；找不到就用 `extensions`；同時引用兩個 schema 就停止。目標上若已有 `pg_trgm` 但在別的 schema，會 `ALTER EXTENSION pg_trgm SET SCHEMA` 搬過去。也可手動指定 `extensions` 或 `public`。
-- staging 的 GitHub 還原 runner（`scripts/staging-backup-recovery.mjs`）原本固定在 `extensions` 建立，對 staging（`public`）一定會失敗。已改為先以 `pg_restore --schema-only` 讀 archive 的 index DDL，照來源位置建立 `pg_trgm`（`pgcrypto` 仍在 `extensions`），兩種位置都有測試。這個檔案不在 `staging-backup-recovery-source.mjs` 的 blob 白名單內（白名單只鎖備份端的檔案），先前「受 blob 白名單保護」的說法是錯的。
+- staging 的 GitHub 還原 runner（`scripts/staging-backup-recovery.mjs`；呼叫它的 workflow 已退役移除）原本固定在 `extensions` 建立，對 staging（`public`）一定會失敗。已改為先以 `pg_restore --schema-only` 讀 archive 的 index DDL，照來源位置建立 `pg_trgm`（`pgcrypto` 仍在 `extensions`），兩種位置都有測試。這個檔案不在 `staging-backup-recovery-source.mjs` 的 blob 白名單內（白名單只鎖備份端的檔案），先前「受 blob 白名單保護」的說法是錯的。
 - 日後的新 migration：建立擴充一律寫 `WITH SCHEMA extensions`，operator class 寫成 `extensions.gin_trgm_ops`。既有 migration 不改（migration 只能往前）。
 
 ## E. `CSRF_SECRET`：備份與還原必須一併處理的加密根金鑰（F-031①／B04-03）
