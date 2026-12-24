@@ -421,12 +421,15 @@ describe("ended months without a settlement are listed until someone settles the
   const FEBRUARY = "2024-02", MARCH = "2024-03", APRIL = "2024-04", MAY = "2024-05";
   const NOTHING = { paymentCount: 0, grossAmountCents: 0, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 };
 
+  const money = ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents }: typeof NOTHING & { monthKey: string }) =>
+    ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents });
+
   async function lists(t: Tenant, now: string) {
     const { rows } = await readMonthsWithoutSettlement(db, new Date(now));
     const { monthsWithoutSettlement } = await readMissedSettlementPayments(db);
     return {
-      page: rows.filter((row) => row.vendorId === t.id).map(({ vendorId: _vendorId, vendorName: _vendorName, ...row }) => row),
-      script: monthsWithoutSettlement.filter((row) => row.vendorId === t.id).map(({ vendorId: _vendorId, collection: _collection, ...row }) => row),
+      page: rows.filter((row) => row.vendorId === t.id).map(money),
+      script: monthsWithoutSettlement.filter((row) => row.vendorId === t.id).map(money),
     };
   }
 
