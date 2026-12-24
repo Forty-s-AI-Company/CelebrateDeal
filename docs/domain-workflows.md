@@ -429,6 +429,8 @@
 - **範圍**：只在建立報名時寫入；重複報名命中既有紀錄不會改寫原本的來源。
 - **給報表的注意**：`attribution` 不為空不代表有頁面提示。受信任漏斗（一頁式網站、網路研討會）的報名可能只有 `utm` 與 `evidence`、沒有 `landingPageId`，頁面歸屬要看 `FunnelSubmission.pageId`。報表要用 `attribution->'utm'` 取 UTM、用 `FunnelSubmission` 或 `attribution->>'landingPageId'` 判斷頁面，不能把「有 attribution」當成「有 landingPageId」。輸出成試算表時，`=`、`+`、`-`、`@` 開頭的值要另外防公式注入（清理函式只處理純文字顯示）。
 
+**系統通知對帳的佣金檢查（A20-04）**：`/admin/billing/webhooks/<id>` 的「Referral code -> affiliate commission」只在「依規則應有佣金卻沒有」時才算未通過（`src/lib/affiliate-commission-expectation.ts`，只讀、不寫）。佣金為 0 元（一般商品看凍結方案的計算紀錄，課程看 `affiliateCommissionSnapshot`，舊結帳看推廣者比例）、課程或舊結帳的推廣者付款時已停用、售完或訂單已取消的付款、付款通知處理前已有退款，都算通過並附原因。推廣者在付款後被改過或已找不到時，付款當時的狀態無從確認，顯示「需留意」請人工核對。改佣金入帳規則時要同步這個函式。
+
 對帳必須一致：`refundedAmount = sum(valid RefundRecord)`；`net commission = positive commission + void/negative adjustments`；`settlement payable = collected - refunds - fees + adjustments`（D-31 A：聯盟佣金由商家自付，月結**不扣**佣金；`calculateSettlement` 的 `affiliateCommissionCents` 只回報、不扣除，規則與改成平台代扣代付前要補的項目見 `docs/operations/affiliate-commission-settlement-runbook.md`）。以目前資料模型的單位與唯一鍵實作，不用文字公式取代 ledger 驗證。
 
 **課程訂單的推廣比例以結帳當下為準（A19-02／PAY-10）**：只含一般商品的訂單由 `freezeMerchantAffiliateCheckout` 凍結在 `MerchantAffiliateCheckoutSnapshot`（資料庫 trigger 拒絕含非 `merchant` 網域品項的訂單）。含課程的訂單（主商品或 order bump 任一是課程）改在結帳時由伺服器把推廣者與比例寫進付款交易的 `metadata.affiliateCommissionSnapshot = { affiliateId, commissionRateBps }`（`src/lib/affiliate-commission-snapshot.ts`），與 `referralCode`、`coursePolicySnapshot` 同一處；值來自簽章點擊查到的同商家 `Affiliate`，瀏覽器與金流回呼都不能寫入。
