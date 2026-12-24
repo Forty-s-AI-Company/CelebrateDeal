@@ -40,6 +40,7 @@ import {
   type PublicLandingPageUnavailableReason,
 } from "@/lib/public-landing-page-eligibility";
 import { getFunnelStepCatalog, stepsAddedOutsideGoal } from "@/lib/funnel-flow";
+import { isPublicRegistrationSessionVisible, publicRegistrationSessionWhere } from "@/lib/public-registration-form";
 import { independentPublishAllowance, independentPublishLimitMessage, INDEPENDENT_PUBLISH_DISABLED_MESSAGE, INDEPENDENT_PUBLISH_EMAIL_UNVERIFIED_MESSAGE, lockIndependentPublishSlots } from "@/lib/independent-publish-limit";
 import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
 import { isCardBindingRequiredForVendor, isVendorFeatureEnabled } from "@/lib/feature-gates";
@@ -96,6 +97,8 @@ export type LandingPageActionState = {
   /** After a publish: the new version number. */
   version?: number;
   publication?: LandingPagePublicationStatus;
+  /** Publish check only: a non-blocking note that this page's form is also used by a live the page does not offer. */
+  liveFormNotice?: string;
   /** On failure: the service's reason code (for example `landing_page_commerce_invalid`), so the editor can link to the fix. */
   code?: string;
 };
@@ -827,6 +830,29 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
 }
 
 /**
+ * A21-08: a page published without a live only collects leads. When its form is
+ * also used by a public live, the merchant is told (never refused) that these
+ * registrants get no watch link for it. Read-only and tenant-scoped.
+ */
+async function liveFormNoticeFor(database: Pick<LandingPageDb, "registrationForm" | "live">, vendorId: string, content: LandingPageStoredContent, formId: string): Promise<string | undefined> {
+  const documents = "pages" in content ? Object.values(content.pages) : "root" in content ? [content] : [];
+  if (!documents.some((document) => pageDocumentRendersRegistrationForm(document))) return undefined;
+  const lives = await database.live.findMany({
+    where: publicRegistrationSessionWhere(formId, vendorId),
+    select: { title: true, status: true, scheduledAt: true },
+    orderBy: [{ scheduledAt: "asc" }, { id: "asc" }],
+  });
+  if (!lives.length) return undefined;
+  const form = await database.registrationForm.findFirst({ where: { id: formId, vendorId }, select: { hideExpiredSessions: true } });
+  const now = new Date();
+  const visible = lives.filter((live) => isPublicRegistrationSessionVisible(live, { now, hideExpiredSessions: form?.hideExpiredSessions ?? false }));
+  if (!visible.length) return undefined;
+  const [first] = visible;
+  const names = visible.length > 1 ? `「${first.title}」等 ${visible.length} 場直播` : `直播「${first.title}」`;
+  return `這張報名表也用在${names}。這個頁面沒有選擇直播，報名的人不會收到${visible.length > 1 ? "這些" : "那場"}直播的觀看連結。`;
+}
+
+/**
  * The editor's 發布檢查: a read-only preflight. It runs the same rule
  * sequence as `publishLandingPage` (`assertDraftPublishable`) but outside any
  * transaction: no advisory lock, no insert or update, no audit entry. The
@@ -837,13 +863,14 @@ export async function publishLandingPage(pageId: string, expectedRevision: numbe
  * What a read cannot see are write-time races only (a lead-form slug taken
  * concurrently, a version number collision).
  */
-export async function checkLandingPagePublishable(pageId: string, expectedRevision: number): Promise<{ id: string; revision: number }> {
+export async function checkLandingPagePublishable(pageId: string, expectedRevision: number): Promise<{ id: string; revision: number; liveFormNotice?: string }> {
   const { scope, actor } = await editorContext();
   const id = identifier(pageId);
   const revision = positiveRevision(expectedRevision);
   if (!id || !revision) throw new LandingPageInputError();
-  await assertDraftPublishable(db(), { scope, actor, id, revision }, { write: false });
-  return { id, revision };
+  const { page, content, formId } = await assertDraftPublishable(db(), { scope, actor, id, revision }, { write: false });
+  const liveFormNotice = !page.draftLiveId && formId ? await liveFormNoticeFor(db(), scope.vendorId, content, formId) : undefined;
+  return { id, revision, ...(liveFormNotice ? { liveFormNotice } : {}) };
 }
 
 export async function unpublishLandingPage(pageId: string, expectedRevision: number) {

@@ -11,7 +11,7 @@ import { RegistrationTurnstile } from "@/components/registration-turnstile";
 import type { RegistrationUtm } from "@/lib/registration-utm";
 import { registrationUtmPayload } from "@/lib/registration-utm-client";
 import { LineLoginButton } from "@/components/line-login-button";
-import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationVerificationFailure } from "@/lib/registration-submission-client";
+import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationRefusalMessage } from "@/lib/registration-submission-client";
 import { confirmedSessionFromResponse, describeLiveSessionFailure, LIVE_SESSION_CHECK_EMAIL_MESSAGE, LiveSessionPicker, useLiveSessionForm, type LiveSessionsData } from "@/components/landing-pages/live-session-picker";
 
 // Preserve the existing exports for callers while sharing the submission contract.
@@ -73,8 +73,8 @@ async function confirmedSessionLabel(fixed: boolean, response: Response) {
 
 /** A taken, closed or already-held session gets its own message (and a refresh for the first two). */
 async function leadFormFailure(fixed: boolean, response: Response, refresh: () => Promise<void>) {
-  const unverified = await registrationVerificationFailure(response);
-  if (unverified) return unverified;
+  const refusal = await registrationRefusalMessage(response);
+  if (refusal) return refusal;
   const known = fixed ? await describeLiveSessionFailure(response) : null;
   if (known?.refresh) void refresh();
   return known?.message ?? formSubmissionErrorMessage(response.status, { fixedSessions: fixed });

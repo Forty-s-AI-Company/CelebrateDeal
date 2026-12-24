@@ -227,6 +227,18 @@ describe("publish in the editor", () => {
     expect(button(toolbar(), "發布狀態：已發布")).toBeTruthy();
   });
 
+  it("shows the publish check's live-form note as a warning that does not block 確認發布", async () => {
+    const liveFormNotice = "這張報名表也用在直播「合成直播」。這個頁面沒有選擇直播，報名的人不會收到那場直播的觀看連結。";
+    mocks.action.mockResolvedValueOnce({ ...checked, liveFormNotice });
+    await mount(workspace());
+    await click(button(toolbar(), "發布"));
+    await flush();
+    const dialog = drawer()!;
+    expect(dialog.querySelector("[data-publish-live-form-warning]")?.textContent).toContain(liveFormNotice);
+    expect(button(dialog, "確認發布").disabled).toBe(false);
+    expect(button(dialog, "開啟頁面設定")).toBeTruthy();
+  });
+
   it("skips the save when nothing changed, never publishes without the check, and returns focus to 發布", async () => {
     mocks.action.mockResolvedValueOnce(checked);
     const container = await mount(workspace());
