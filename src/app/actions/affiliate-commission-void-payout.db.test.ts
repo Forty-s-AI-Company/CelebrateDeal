@@ -620,14 +620,14 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     expect(closed).toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null, paidNetAmountCents: null });
     expect(closed.outcomeReason).toContain(note);
     expect(closed.outcomeReason).toContain("synthetic merchant outcome");
-    const [audit] = await db.auditLog.findMany({ where: { vendorId: a.vendor.id, targetId: a.payout.id } });
-    expect(audit).toMatchObject({ action: "mark_affiliate_payout_void", actorId: a.merchant.member.id, after: expect.objectContaining({ exportedTransfer, exportedSnapshotIds: [quote.id] }) });
     // Sending the same answer and note again is a resend; the other answer is not (A20-04 m-1).
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
     const opposite = payoutOutcomeForm(a.payout.id, "void");
     opposite.set("exportedTransfer", exportedTransfer === "transferred" ? "not_transferred" : "transferred");
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(opposite))).resolves.toBe("/affiliates/commissions?error=conflict");
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id } })).resolves.toBe(1);
+    const [audit] = await db.auditLog.findMany({ where: { vendorId: a.vendor.id, targetId: a.payout.id } });
+    expect(audit).toMatchObject({ action: "mark_affiliate_payout_void", actorId: a.merchant.member.id, after: expect.objectContaining({ exportedTransfer, exportedSnapshotIds: [quote.id] }) });
     // The exported quote is history and stays as it was.
     await expect(db.affiliateRemunerationSnapshot.findUniqueOrThrow({ where: { id: quote.id } })).resolves.toMatchObject({ status: "exported" });
   });
