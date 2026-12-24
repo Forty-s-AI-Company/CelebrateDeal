@@ -5,7 +5,7 @@ import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
 import { safeParseCustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
-import { loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
+import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import { isVendorAvailableForPublic } from "@/lib/vendor-suspension-state";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -110,10 +110,11 @@ function recoverySnapshotResponse(
   return NextResponse.json(response.data, { headers: { "Cache-Control": "private, no-store" } });
 }
 
-/** PAY-09: the order ended unpaid here while the buyer may have paid; the entry must not offer a new one yet. */
+/** PAY-09: the order ended unpaid here while the buyer may have paid; null once that is settled. */
 async function paymentBeingConfirmed(order: RecoveryOrder | null) {
-  if (!order) return false;
-  return (await loadBuyerRepayDecisions(getDb(), [order], new Date())).get(order.id) === "confirming";
+  if (!order) return null;
+  const repay = (await loadBuyerRepayDecisions(getDb(), [order], new Date())).get(order.id);
+  return repay && isRepayConfirming(repay) ? repay : null;
 }
 
 export async function POST(request: Request) {
@@ -136,8 +137,11 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Checkout recovery not found" }, { status: 404 });
   }
   if (transaction.status !== "pending") {
-    if (await paymentBeingConfirmed(transaction.primaryCommerceOrder)) {
-      return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE },
+    const confirming = await paymentBeingConfirmed(transaction.primaryCommerceOrder);
+    if (confirming) {
+      // Only the server decides whether a buyer who says they have not paid may buy again.
+      return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE,
+        repurchaseAllowed: confirming.repurchaseHref !== null && !metadata.postPurchaseCredit },
         { status: 409, headers: { "Cache-Control": "private, no-store" } });
     }
     if (!["failed", "expired"].includes(transaction.status) || !metadata.postPurchaseCredit) {

@@ -54,11 +54,61 @@ describe("CommerceCheckoutEntry", () => {
     expect(container.querySelector("[data-recovery]")?.hasAttribute("data-sale")).toBe(false);
   });
 
-  it("offers no new order while the original payment is being confirmed (PAY-09)", async () => {
+  const confirming = (repurchaseAllowed?: unknown) => ({ ok: false, status: 409, json: async () => ({ error: "x", code: "PAYMENT_CONFIRMING", repurchaseAllowed }) });
+  async function openWithSavedOrder(...responses: unknown[]) {
     window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
     saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "x", code: "PAYMENT_CONFIRMING" }) }));
+    const fetchMock = vi.fn();
+    for (const response of responses) fetchMock.mockResolvedValueOnce(response);
+    vi.stubGlobal("fetch", fetchMock);
     await act(async () => { root.render(<CommerceCheckoutEntry current={{ vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" }} />); });
+    return fetchMock;
+  }
+  const buttonNamed = (name: string) => Array.from(document.body.querySelectorAll("button")).find((item) => item.textContent === name);
+  const savedKey = () => window.sessionStorage.getItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"));
+
+  it("lets a buyer who left without paying buy again in the same browser, only after confirming (PAY-09)", async () => {
+    const fetchMock = await openWithSavedOrder(confirming(true), confirming(true));
+    expect(container.textContent).toContain("正在確認付款結果，若已完成付款請不要重複付款");
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+    await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+    const dialog = document.body.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("重新購買會重複付款");
+    expect(dialog.textContent).toContain("請先聯絡客服");
+    // Opening or cancelling the question starts nothing.
+    await act(async () => { buttonNamed("先不要")!.click(); });
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+    expect(savedKey()).toBe(key);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+    await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+    expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
+    expect(savedKey()).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts nothing when a payment showed up between opening the page and confirming (PAY-09)", async () => {
+    await openWithSavedOrder(confirming(true), confirming(false));
+    await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+    await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+    expect(container.textContent).toContain("正在確認付款結果，請先不要重複付款");
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+    expect(savedKey()).toBe(key);
+  });
+
+  it("starts nothing when the state cannot be read again after confirming (PAY-09)", async () => {
+    await openWithSavedOrder(confirming(true), { ok: false, status: 503, json: async () => ({}) });
+    await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+    await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+    expect(container.textContent).toContain("暫時無法確認原訂單");
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+    expect(savedKey()).toBe(key);
+  });
+
+  it.each([false, undefined, "true"])("offers no new order unless the server allows it (repurchaseAllowed %s, PAY-09)", async (repurchaseAllowed) => {
+    await openWithSavedOrder(confirming(repurchaseAllowed));
     expect(container.textContent).toContain("正在確認付款結果，請先不要重複付款");
     expect(container.querySelector('a[href="/support/requests"]')).toBeTruthy();
     expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();

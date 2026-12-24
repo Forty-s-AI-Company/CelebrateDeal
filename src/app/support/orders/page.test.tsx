@@ -50,20 +50,25 @@ describe("buyer orders page", () => {
     expect(html).not.toContain("buyerEncryptedEnvelope");
   });
 
-  it("tells the buyer of a just expired order not to pay again while the result is confirmed (PAY-09)", async () => {
+  it.each([
+    ["offers a confirmed repurchase while nothing says the buyer paid", "expired", "正在確認付款結果，若已完成付款請不要重複付款", true],
+    ["offers no repurchase once the payment was collected", "paid", "正在確認付款結果，請先不要重複付款", false],
+  ] as const)("%s (PAY-09)", async (_label, paymentStatus, title, repurchase) => {
     const base = grant();
     const closedAt = new Date(Date.now() - 60_000);
     const findMany = vi.fn(async () => [{
       id: "order-expired", vendorId: "vendor-1", status: "expired", createdAt: closedAt, events: [],
+      items: [{ productId: "product-1" }], postPurchaseCreditReceived: null,
       primaryPaymentTransaction: {
         id: "payment-1", vendorId: "vendor-1", providerName: "payuni", orderNumber: "CD-SAFE-002", grossAmountCents: 168000, currency: "TWD",
-        createdAt: closedAt, status: "expired", inventoryReservation: { expiresAt: closedAt, releasedAt: closedAt }, pendingReconciliation: null,
+        createdAt: closedAt, status: paymentStatus, inventoryReservation: { expiresAt: closedAt, releasedAt: closedAt }, pendingReconciliation: null,
       },
     }]);
     mocks.getDb.mockReturnValue({ webhookEvent: { findMany: mocks.webhookFindMany }, commerceOrder: { findMany } });
     mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...base, order: { ...base.order, id: "order-expired", vendorId: "vendor-1", status: "expired", refundedAmountCents: 0, events: [] } }]);
     const html = renderToStaticMarkup(await BuyerOrdersPage());
-    expect(html).toContain("正在確認付款結果，請先不要重複付款");
+    expect(html).toContain(title);
+    expect(html.includes("重新購買")).toBe(repurchase);
     expect(html).toContain("付款結果確認中</span>");
     expect(html).not.toContain("付款逾期");
     expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { OR: [{ vendorId: "vendor-1", id: "order-expired" }] } }));

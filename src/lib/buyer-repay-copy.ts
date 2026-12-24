@@ -9,7 +9,16 @@ export const PAYMENT_CONFIRMING_CODE = "PAYMENT_CONFIRMING";
 export const PAYMENT_CONFIRMING_LABEL = "付款結果確認中";
 export const PAYMENT_CONFIRMING_TITLE = "正在確認付款結果，請先不要重複付款";
 export const PAYMENT_CONFIRMING_MESSAGE =
-  "如果你已完成付款，結果確認後訂單狀態會更新，不需要再付一次。如果還沒付款，請稍後再回來查看，確認沒有收到款項後就能重新購買。";
+  "如果你已完成付款，結果確認後訂單狀態會更新，不需要再付一次。有疑問請聯絡客服，我們會協助確認。";
+/** The same state without any sign of a payment: the buyer may also say they have not paid. */
+export const PAYMENT_UNPROVEN_TITLE = "正在確認付款結果，若已完成付款請不要重複付款";
+export const PAYMENT_UNPROVEN_MESSAGE =
+  "如果你已完成付款，結果確認後訂單狀態會更新，不需要再付一次；不確定時請先聯絡客服。";
+export const REPURCHASE_LABEL = "我確定還沒付款，重新購買";
+export const REPURCHASE_CONFIRM_TITLE = "確定還沒有付款嗎？";
+export const REPURCHASE_CONFIRM_MESSAGE =
+  "如果你已經付款，重新購買會重複付款。已付款或不確定時，請先聯絡客服確認。";
+export const REPURCHASE_CONFIRM_LABEL = "還沒付款，重新購買";
 /** Shown with the retry link of an expired order once the confirmation window has passed. */
 export const REPAY_AFTER_EXPIRY_CAUTION = "若你已完成付款，請先聯絡我們確認，不要重複付款。";
 /** Shown on the paid source order instead of the add-on link while its earlier add-on payment is being confirmed. */

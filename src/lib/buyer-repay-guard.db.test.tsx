@@ -22,6 +22,8 @@ const db = getDb();
 const MINUTE = 60_000;
 const PRICE_CENTS = 1_500;
 const CONFIRMING = "正在確認付款結果，請先不要重複付款";
+const UNPROVEN = "正在確認付款結果，若已完成付款請不要重複付款";
+const REPURCHASE = "我確定還沒付款，重新購買";
 const RETRY = "回到商品重新嘗試付款";
 const vendorIds: string[] = [];
 const eventIds: string[] = [];
@@ -67,6 +69,10 @@ async function expiredCheckout(label: string, releasedAgoMs: number) {
 type Checkout = Awaited<ReturnType<typeof expiredCheckout>>;
 
 async function decision(checkout: Checkout, now = new Date(), vendorId = checkout.vendor.id) {
+  return (await repayOf(checkout, now, vendorId))?.decision;
+}
+
+async function repayOf(checkout: Checkout, now = new Date(), vendorId = checkout.vendor.id) {
   return (await loadBuyerRepayDecisions(db, [{ id: checkout.orderId, vendorId, status: "expired" }], now)).get(checkout.orderId);
 }
 
@@ -108,7 +114,8 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
 
     const waiting = await buyerPages(recent);
     for (const html of Object.values(waiting)) {
-      expect(html).toContain(CONFIRMING);
+      expect(html).toContain(UNPROVEN);
+      expect(html).toContain(REPURCHASE);
       expect(html).toContain('href="/support/requests"');
       expect(html).not.toContain(">付款逾期</span>");
     }
@@ -116,7 +123,7 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
     expect(waiting.result).not.toContain(`/checkout/${recent.vendor.id}/${recent.product.id}`);
 
     const later = await buyerPages(old);
-    for (const html of Object.values(later)) expect(html).not.toContain(CONFIRMING);
+    for (const html of Object.values(later)) for (const text of [CONFIRMING, UNPROVEN, REPURCHASE]) expect(html).not.toContain(text);
     expect(later.result).toContain(`href="/checkout/${old.vendor.id}/${old.product.id}"`);
     expect(later.result).toContain("若你已完成付款，請先聯絡我們確認，不要重複付款。");
   });
@@ -124,7 +131,7 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
   it("counts the window from the stored release", async () => {
     const checkout = await expiredCheckout("boundary", MINUTE);
     const { releasedAt } = await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: checkout.paymentId } });
-    expect(await decision(checkout, new Date(releasedAt!.getTime() + REPAY_CONFIRMATION_WINDOW_MS - 1))).toBe("confirming");
+    expect(await decision(checkout, new Date(releasedAt!.getTime() + REPAY_CONFIRMATION_WINDOW_MS - 1))).toBe("confirming_window");
     expect(await decision(checkout, new Date(releasedAt!.getTime() + REPAY_CONFIRMATION_WINDOW_MS))).toBe("retry");
   });
 
@@ -134,9 +141,12 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
     const b = await expiredCheckout("b", past);
     const event = await waitingPaidNotification(a);
 
-    expect(await decision(a)).toBe("confirming");
+    expect(await decision(a)).toBe("confirming_evidence");
     expect(await decision(b)).toBe("retry");
-    expect((await buyerPages(a)).result).toContain(CONFIRMING);
+    for (const html of Object.values(await buyerPages(a))) {
+      expect(html).toContain(CONFIRMING);
+      expect(html).not.toContain("重新購買");
+    }
     expect((await buyerPages(b)).result).toContain(RETRY);
 
     await db.webhookEvent.update({ where: { id: event.id }, data: { status: "processed" } });
@@ -151,8 +161,18 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
     await manualRecord(b.vendor.id, a.paymentId, "amount_mismatch");
     expect(await decision(a)).toBe("retry");
     await manualRecord(a.vendor.id, a.paymentId, "amount_mismatch");
-    expect(await decision(a)).toBe("confirming");
+    expect(await decision(a)).toBe("confirming_evidence");
     expect(await decision(b)).toBe("retry");
+  });
+
+  it("withdraws the repurchase from tenant A inside the window once its paid notification waits, and keeps tenant B's", async () => {
+    const a = await expiredCheckout("a", MINUTE);
+    const b = await expiredCheckout("b", MINUTE);
+    expect((await repayOf(a))?.repurchaseHref).toBe(`/checkout/${a.vendor.id}/${a.product.id}`);
+    await waitingPaidNotification(a);
+    expect(await repayOf(a)).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+    for (const html of Object.values(await buyerPages(a))) expect(html).not.toContain("重新購買");
+    for (const html of Object.values(await buyerPages(b))) expect(html).toContain(REPURCHASE);
   });
 
   it("reads nothing of another tenant's order, and releases on PayUni's signed expiry", async () => {
@@ -161,6 +181,6 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
     expect(await decision(a, new Date(), b.vendor.id)).toBeUndefined();
     await manualRecord(a.vendor.id, a.paymentId, "trade_expired");
     expect(await decision(a)).toBe("retry");
-    expect(await decision(b)).toBe("confirming");
+    expect(await repayOf(b)).toEqual({ decision: "confirming_window", repurchaseHref: `/checkout/${b.vendor.id}/${b.product.id}` });
   });
 });

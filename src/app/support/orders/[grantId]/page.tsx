@@ -6,8 +6,9 @@ import { notFound } from "next/navigation";
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Badge, Card } from "@/components/ui";
 import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
 import { PAYMENT_CONFIRMING_LABEL } from "@/lib/buyer-repay-copy";
-import { loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
+import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { resolveBuyerOrderDetail } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -169,7 +170,8 @@ export default async function BuyerOrderDetailPage({ params }: {
   const view = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
   const oversold = view?.state ?? null;
   // PAY-09: the order ended unpaid here while the buyer may have paid.
-  const confirming = (await loadBuyerRepayDecisions(getDb(), [order], now)).get(order.id) === "confirming";
+  const repay = (await loadBuyerRepayDecisions(getDb(), [order], now)).get(order.id);
+  const confirming = isRepayConfirming(repay);
   const refundedText = view
     ? oversoldRefundText(view, (cents) => formatAmount(cents, order.currency))
     : formatAmount(order.refundedAmountCents, order.currency);
@@ -199,7 +201,7 @@ export default async function BuyerOrderDetailPage({ params }: {
           </p>
         ) : null}
 
-        {confirming ? <PaymentConfirmingNotice className="mt-6" /> : null}
+        {confirming ? <PaymentConfirmingNotice className="mt-6" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
 
         <Card className="mt-6">
           <h2 className="font-semibold text-slate-950">付款與退款摘要</h2>

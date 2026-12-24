@@ -5,8 +5,9 @@ import { cookies } from "next/headers";
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Card } from "@/components/ui";
 import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
 import { PAYMENT_CONFIRMING_LABEL } from "@/lib/buyer-repay-copy";
-import { loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
+import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -63,7 +64,8 @@ export default async function BuyerOrdersPage() {
               // A7: collected for stock that sold out first; refunded on the payment, not the order.
               const view = oversoldOrderView(grant.order, closedAtProvider.has(grant.order.primaryPaymentTransactionId ?? ""));
               const oversold = view?.state ?? null;
-              const confirming = repayDecisions.get(grant.order.id) === "confirming";
+              const repay = repayDecisions.get(grant.order.id);
+              const confirming = isRepayConfirming(repay);
               return (
               <Card key={grant.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -80,7 +82,7 @@ export default async function BuyerOrdersPage() {
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{view ? oversoldRefundText(view, (cents) => formatAmount(cents, grant.order.currency)) : formatAmount(grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
                 </dl>
                 {oversold ? <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{oversoldBuyerPresentation(oversold, grant.order.status).message}</p> : null}
-                {confirming ? <PaymentConfirmingNotice className="mt-4" /> : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
                   <Link href={`/support/orders/${encodeURIComponent(grant.id)}`} className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看商品與履約進度 →</Link>
                   <Link href="/support/requests" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看客服案件 →</Link>

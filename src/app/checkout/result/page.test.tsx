@@ -54,7 +54,7 @@ function grant(status = "paid", createdAt = new Date("2026-08-08T00:00:00.000Z")
   };
 }
 
-type RepayRow = { status?: string; closedAt?: Date; events?: Array<{ id: string }> };
+type RepayRow = { status?: string; closedAt?: Date; events?: Array<{ id: string }>; credited?: boolean };
 /** What the repay guard re-reads per order id; by default the checkout closed long ago. */
 let repayRows: Record<string, RepayRow> = {};
 async function repayOrders({ where }: { where: { OR: Array<{ vendorId: string; id: string }> } }) {
@@ -63,6 +63,7 @@ async function repayOrders({ where }: { where: { OR: Array<{ vendorId: string; i
     const status = row.status ?? (id.includes("payment_failed") ? "payment_failed" : "expired");
     return {
       id, vendorId, status, createdAt: new Date(closedAt.getTime() - 30 * 60_000), events: row.events ?? [],
+      items: [{ productId: "product-1" }], postPurchaseCreditReceived: row.credited ? { id: "credit-1" } : null,
       primaryPaymentTransaction: {
         id: `payment-${id}`, vendorId, providerName: "payuni", orderNumber: `CD-${id}`, grossAmountCents: 120000, currency: "TWD",
         createdAt: new Date(closedAt.getTime() - 30 * 60_000), status: status === "payment_failed" ? "failed" : "expired",
@@ -185,15 +186,23 @@ describe("payment result page", () => {
     const justClosed = () => new Date(Date.now() - 60_000);
     function expectConfirming(html: string) {
       expect(html).toContain("正在確認付款結果，請先不要重複付款");
+      expect(html).not.toContain("重新購買");
       expect(html).toContain(">付款結果確認中</span>");
       expect(html).toContain("聯絡客服 →");
       for (const hidden of ["重新嘗試付款", "恢復原加購訂單", 'href="/checkout/vendor-1/product-1"', ">付款逾期</span>", ">付款失敗</span>"]) expect(html).not.toContain(hidden);
     }
 
-    it("asks the buyer of a just expired order to wait instead of offering a payment", async () => {
+    it("asks the buyer of a just expired order to wait, with a confirmed repurchase as the secondary action", async () => {
       mocks.resolveBuyerSupportGrants.mockResolvedValue([grant("expired")]);
       repayRows["order-expired"] = { closedAt: justClosed() };
-      expectConfirming(renderToStaticMarkup(await PaymentResultPage({})));
+      const html = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(html).toContain("正在確認付款結果，若已完成付款請不要重複付款");
+      expect(html).toContain(">付款結果確認中</span>");
+      expect(html).toContain("聯絡客服 →");
+      expect(html).toMatch(/<button[^>]*aria-haspopup="dialog"[^>]*>我確定還沒付款，重新購買<\/button>/u);
+      // Only through the confirmation: never as a plain link.
+      expect(html).not.toContain('href="/checkout/vendor-1/product-1"');
+      expect(html).not.toContain("重新嘗試付款");
     });
 
     it.each(["payment_failed", "expired"])("keeps a %s order waiting while its paid notification is still being processed", async status => {
@@ -220,7 +229,7 @@ describe("payment result page", () => {
     it("neither offers nor evaluates recovery of a credited order meanwhile", async () => {
       const credited = grant("expired");
       mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...credited, order: { ...credited.order, postPurchaseCreditReceived: { id: "credit-1" } } }]);
-      repayRows["order-expired"] = { closedAt: justClosed() };
+      repayRows["order-expired"] = { closedAt: justClosed(), credited: true };
       expectConfirming(renderToStaticMarkup(await PaymentResultPage({})));
       expect(mocks.recoveryAvailable).not.toHaveBeenCalled();
     });

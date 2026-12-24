@@ -43,10 +43,23 @@ export const REPAY_CONFIRMATION_WINDOW_MS =
 /**
  * - `none`: no other payment is offered (not an unpaid terminal order, or an
  *   oversold one that was collected and is being refunded);
- * - `confirming`: the buyer may have paid; ask them to wait or contact support;
+ * - `confirming_evidence`: something says the buyer paid; they can only wait
+ *   or contact support, and no page may offer another purchase;
+ * - `confirming_window`: nothing says so, but it is too early to know. The
+ *   buyer may buy again after stating that they have not paid;
  * - `retry`: another payment may be offered.
  */
-export type BuyerRepayDecision = "none" | "confirming" | "retry";
+export type BuyerRepayDecision = "none" | "confirming_evidence" | "confirming_window" | "retry";
+
+export type BuyerRepay = {
+  decision: BuyerRepayDecision;
+  /** The product's checkout, only for a `confirming_window` order without a credit; null means: do not offer it. */
+  repurchaseHref: string | null;
+};
+
+export function isRepayConfirming(repay: BuyerRepay | undefined) {
+  return repay?.decision === "confirming_evidence" || repay?.decision === "confirming_window";
+}
 
 export type BuyerRepayFacts = {
   orderStatus: string;
@@ -69,12 +82,12 @@ const LOCAL_ONLY_PROVIDER = "demo";
 /** The one rule shared by every entry. Pure: time and facts come from the caller. */
 export function buyerRepayDecision(facts: BuyerRepayFacts, now: Date): BuyerRepayDecision {
   if (!REPAYABLE_ORDER_STATUSES.includes(facts.orderStatus) || facts.hasOversoldEvent) return "none";
-  if (facts.awaitingPaidOutcome) return "confirming";
-  if (facts.paymentStatus && COLLECTED_PAYMENT_STATUSES.has(facts.paymentStatus)) return "confirming";
+  if (facts.awaitingPaidOutcome) return "confirming_evidence";
+  if (facts.paymentStatus && COLLECTED_PAYMENT_STATUSES.has(facts.paymentStatus)) return "confirming_evidence";
   // The provider said the payment failed: the buyer may try again at once.
   if (facts.orderStatus === "payment_failed") return "retry";
   if (facts.providerName === LOCAL_ONLY_PROVIDER || facts.confirmedUnpaid) return "retry";
-  return now.getTime() < facts.checkoutClosedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS ? "confirming" : "retry";
+  return now.getTime() < facts.checkoutClosedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS ? "confirming_window" : "retry";
 }
 
 type OrderRef = { vendorId: string; id: string };
@@ -92,6 +105,8 @@ const repayOrderSelect = {
   status: true,
   createdAt: true,
   events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
+  items: { orderBy: { lineIndex: "asc" }, take: 1, select: { productId: true } },
+  postPurchaseCreditReceived: { select: { id: true } },
   // Vendor-bound by the composite relation keys; the payment's metadata is never read.
   primaryPaymentTransaction: {
     select: {
@@ -153,6 +168,17 @@ function checkoutClosedAt(order: RepayOrder) {
 }
 
 /**
+ * Where a buyer who has not paid may buy again before the window ends. Never
+ * while anything says they paid, and never for a credited order: it must not
+ * fall back to a full-price checkout.
+ */
+function repurchaseHref(order: RepayOrder, decision: BuyerRepayDecision) {
+  const productId = order.items[0]?.productId;
+  if (decision !== "confirming_window" || order.postPurchaseCreditReceived || !productId) return null;
+  return `/checkout/${encodeURIComponent(order.vendorId)}/${encodeURIComponent(productId)}`;
+}
+
+/**
  * The decision for each given order, keyed by order id; an order that is not
  * in the map has no decision (`none`). The caller passes orders it resolved
  * through the buyer's grant (or the checkout's own key); every read is bound
@@ -164,7 +190,7 @@ export async function loadBuyerRepayDecisions(db: DecisionDb, orders: readonly O
 }
 
 async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Date) {
-  const decisions = new Map<string, BuyerRepayDecision>();
+  const decisions = new Map<string, BuyerRepay>();
   if (refs.length === 0) return decisions;
   const rows = await db.commerceOrder.findMany({
     where: { OR: refs.map(({ vendorId, id }) => ({ vendorId, id })) },
@@ -178,7 +204,7 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
   for (const row of rows) {
     const payment = row.primaryPaymentTransaction;
     const reconciliation = payment?.pendingReconciliation;
-    decisions.set(row.id, buyerRepayDecision({
+    const decision = buyerRepayDecision({
       orderStatus: row.status,
       hasOversoldEvent: row.events.length > 0,
       paymentStatus: payment?.status ?? null,
@@ -187,7 +213,8 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
       confirmedUnpaid: Boolean(payment && (manual.providerExpired.has(payment.id)
         || (reconciliation?.status === "closed" && reconciliation.lastOutcome === "provider_expired"))),
       checkoutClosedAt: checkoutClosedAt(row),
-    }, now));
+    }, now);
+    decisions.set(row.id, { decision, repurchaseHref: repurchaseHref(row, decision) });
   }
   return decisions;
 }
@@ -195,7 +222,8 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
 /**
  * The paid source orders whose earlier add-on checkout ended unpaid here but
  * may have been paid. Its credit was returned, so the add-on would be offered
- * again and the buyer could pay for it twice.
+ * again and the buyer could pay for it twice. Both confirming states count:
+ * an add-on is an extra offer, so waiting costs the buyer nothing.
  */
 export async function sourceOrdersWithAddOnConfirming(
   db: DecisionDb & { postPurchaseCredit: Pick<Prisma.TransactionClient["postPurchaseCredit"], "findMany"> },
@@ -209,5 +237,5 @@ export async function sourceOrdersWithAddOnConfirming(
     select: { vendorId: true, sourceOrderId: true, targetOrderId: true },
   });
   const decisions = await loadDecisions(db, credits.map(({ vendorId, targetOrderId }) => ({ vendorId, id: targetOrderId })), now);
-  return new Set(credits.filter((credit) => decisions.get(credit.targetOrderId) === "confirming").map((credit) => credit.sourceOrderId));
+  return new Set(credits.filter((credit) => isRepayConfirming(decisions.get(credit.targetOrderId))).map((credit) => credit.sourceOrderId));
 }

@@ -5,7 +5,9 @@ const vendorFindFirst = vi.fn();
 const credit = vi.hoisted(() => ({ replay: vi.fn() }));
 const recovery = vi.hoisted(() => ({ resume: vi.fn() }));
 const repay = vi.hoisted(() => ({ decisions: vi.fn() }));
-vi.mock("@/lib/buyer-repay-guard", () => ({ loadBuyerRepayDecisions: repay.decisions }));
+vi.mock("@/lib/buyer-repay-guard", async (original) => ({
+  ...await original<typeof import("@/lib/buyer-repay-guard")>(), loadBuyerRepayDecisions: repay.decisions,
+}));
 vi.mock("@/lib/post-purchase-checkout-recovery", () => ({ resumePostPurchaseCheckout: recovery.resume }));
 vi.mock("@/lib/post-purchase-credit", async importOriginal => {
   const original = await importOriginal<typeof import("@/lib/post-purchase-credit")>();
@@ -84,19 +86,25 @@ describe("checkout recovery snapshot", () => {
       productId: "product-1", postPurchaseCredit: { sourceOrderId: "original" }, postPurchaseSessionState: "unissued",
     } };
   }
-  it.each([["a plain", undefined], ["a credited", { sourceOrderId: "original" }]])("says the payment is being confirmed for %s order that ended unpaid but may be paid, and resumes nothing (PAY-09)", async (_label, postPurchaseCredit) => {
+  const productHref = "/checkout/vendor-1/product-1";
+  it.each([
+    ["allows a repurchase without evidence of a payment", undefined, "confirming_window", productHref, true],
+    ["allows none with evidence of a payment", undefined, "confirming_evidence", null, false],
+    ["allows none for a credited order", { sourceOrderId: "original" }, "confirming_window", null, false],
+    ["allows none for a credited payment even if the order relation is missing", { sourceOrderId: "original" }, "confirming_window", productHref, false],
+  ])("says the payment is being confirmed, %s, and resumes nothing (PAY-09)", async (_label, postPurchaseCredit, decision, repurchaseHref, repurchaseAllowed) => {
     findUnique.mockResolvedValue({ ...pendingTransaction(), status: "expired", metadata: { productId: "product-1", ...(postPurchaseCredit ? { postPurchaseCredit } : {}) } });
-    repay.decisions.mockResolvedValue(new Map([["order-1", "confirming"]]));
+    repay.decisions.mockResolvedValue(new Map([["order-1", { decision, repurchaseHref }]]));
     const response = await POST(request());
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING" });
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(recovery.resume).not.toHaveBeenCalled();
     expect(repay.decisions).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ id: "order-1", vendorId: "vendor-1" })], expect.any(Date));
   });
   it("keeps the plain finished answer once another payment may be offered, and never asks for a pending payment", async () => {
     findUnique.mockResolvedValue({ ...pendingTransaction(), status: "expired" });
-    repay.decisions.mockResolvedValue(new Map([["order-1", "retry"]]));
+    repay.decisions.mockResolvedValue(new Map([["order-1", { decision: "retry", repurchaseHref: null }]]));
     const finished = await POST(request());
     expect(finished.status).toBe(409);
     expect(await finished.json()).toEqual({ error: "Checkout request already finished" });

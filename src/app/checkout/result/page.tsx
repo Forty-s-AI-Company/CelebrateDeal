@@ -6,8 +6,9 @@ import { cookies } from "next/headers";
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Card } from "@/components/ui";
 import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
 import { ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_LABEL, REPAY_AFTER_EXPIRY_CAUTION } from "@/lib/buyer-repay-copy";
-import { loadBuyerRepayDecisions, sourceOrdersWithAddOnConfirming, type BuyerRepayDecision } from "@/lib/buyer-repay-guard";
+import { isRepayConfirming, loadBuyerRepayDecisions, sourceOrdersWithAddOnConfirming, type BuyerRepay } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { postPurchaseRecoveryAvailable } from "@/lib/post-purchase-checkout-recovery";
@@ -84,10 +85,10 @@ function oversoldBadgeTone(state: OversoldPaymentState) {
 }
 
 function retryCheckoutHref(grantId: string, order: { vendorId: string; items: Array<{ productId: string | null }>;
-  postPurchaseCreditReceived?: { id: string } | null }, repay: BuyerRepayDecision, creditedRecoveryAvailable: boolean) {
+  postPurchaseCreditReceived?: { id: string } | null }, repay: BuyerRepay | undefined, creditedRecoveryAvailable: boolean) {
   // PAY-09: not while the buyer may already have paid, and never for an
   // oversold order (A7: collected, to be refunded). See buyer-repay-guard.ts.
-  if (repay !== "retry") return null;
+  if (repay?.decision !== "retry") return null;
   const productId = order.items[0]?.productId;
   if (!productId) return null;
   // A credited order never falls back to a full-price checkout. Its recovery
@@ -113,7 +114,7 @@ export default async function PaymentResultPage({ searchParams }: {
       .filter((order) => order.status === "paid" && order.refundedAmountCents === 0), now),
   ]);
   const recoverableGrantIds = new Set(await Promise.all(sortedGrants
-    .filter(grant => grant.order.postPurchaseCreditReceived && repayDecisions.get(grant.order.id) === "retry")
+    .filter(grant => grant.order.postPurchaseCreditReceived && repayDecisions.get(grant.order.id)?.decision === "retry")
     .map(async grant => await postPurchaseRecoveryAvailable(getDb(), { vendorId: grant.order.vendorId, orderId: grant.order.id }) ? grant.id : null)));
 
   return (
@@ -137,8 +138,8 @@ export default async function PaymentResultPage({ searchParams }: {
           <section className="mt-6 grid gap-4" aria-labelledby="payment-orders-title">
             <h2 id="payment-orders-title" className="text-xl font-bold text-slate-950">可安全查看的訂單</h2>
             {sortedGrants.map((grant) => {
-              const repay = repayDecisions.get(grant.order.id) ?? "none";
-              const confirming = repay === "confirming";
+              const repay = repayDecisions.get(grant.order.id);
+              const confirming = isRepayConfirming(repay);
               const retryHref = retryCheckoutHref(grant.id, grant.order, repay, recoverableGrantIds.has(grant.id));
               const creditedRecovery = Boolean(grant.order.postPurchaseCreditReceived);
               // A7: a collected payment for stock that sold out first. Never a
@@ -172,7 +173,7 @@ export default async function PaymentResultPage({ searchParams }: {
                     {oversoldBuyerPresentation(oversold, grant.order.status).message}
                   </p>
                 ) : null}
-                {confirming ? <PaymentConfirmingNotice className="mt-4" /> : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>
