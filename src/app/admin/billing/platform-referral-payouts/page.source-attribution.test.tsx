@@ -82,7 +82,15 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain('name="monthKey"');
     expect(html).toContain('name="batchNumber"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(4);
-    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(4);
+    // Creating a batch works without JavaScript. The outcomes cannot be undone and
+    // ask first, so the server HTML keeps them disabled until the page can ask.
+    expect(html.match(/<button[^>]*aria-disabled="false"[^>]*>[^<]*/gu) ?? []).toEqual([expect.stringMatching(/>建立批次$/u)]);
+    expect(html.match(/<button[^>]*aria-disabled="true"[^>]*>[^<]*/gu) ?? []).toEqual([
+      // Pending payout: void only. Batched payout: paid or void.
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+      expect.stringMatching(/ disabled="".*>記錄已付款$/u),
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+    ]);
   });
 
   it("renders a safe error and explicit empty state", async () => {

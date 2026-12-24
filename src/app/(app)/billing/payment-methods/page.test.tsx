@@ -76,7 +76,10 @@ describe("/billing/payment-methods route", () => {
     expect(html).toContain('name="referenceId" value="reference-1"');
     expect(html).toContain('name="_csrf" value="csrf-payment-method"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(3);
-    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(3);
+    // Both setup forms work without JavaScript; only revoking has to ask first,
+    // so it alone waits for the page to become interactive.
+    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(2);
+    expect(html.match(/<button[^>]* disabled=""[^>]*>[^<]*/gu) ?? []).toEqual([expect.stringMatching(/aria-disabled="true".*>撤銷/u)]);
     expect(html).not.toContain("opaque-secret-reference-must-not-render");
   });
 

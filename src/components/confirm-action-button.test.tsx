@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmActionButton, useConfirmDialog } from "./confirm-action-button";
 
@@ -148,6 +149,53 @@ describe("ConfirmActionButton as a submit button", () => {
     expect(reportValidity).toHaveBeenCalledOnce();
     expect(dialog()).toBeNull();
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConfirmActionButton before the page is interactive", () => {
+  const submit = (props: Partial<React.ComponentProps<typeof ConfirmActionButton>> = {}) => (
+    <form><ConfirmActionButton type="submit" message="確定刪除？" className="px-4" {...props}>刪除</ConfirmActionButton></form>
+  );
+
+  it("is disabled in the server HTML when it submits and has to ask", () => {
+    const html = renderToString(submit());
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*aria-disabled="true"/u);
+    expect(html).toContain("disabled:opacity-60");
+  });
+
+  it("stays enabled in the server HTML when no confirmation is required or it cannot submit", () => {
+    expect(renderToString(submit({ confirmRequired: false }))).not.toContain("disabled");
+    expect(renderToString(submit({ type: "button" }))).not.toContain("disabled");
+  });
+
+  it("is enabled after hydration without a mismatch and then asks before submitting", async () => {
+    const onRecoverableError = vi.fn();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const container = document.createElement("div");
+    container.innerHTML = renderToString(submit());
+    document.body.append(container);
+    const requestSubmit = vi.spyOn(container.querySelector("form")!, "requestSubmit").mockImplementation(() => undefined);
+    let root!: ReturnType<typeof hydrateRoot>;
+    await act(async () => { root = hydrateRoot(container, submit(), { onRecoverableError }); });
+    cleanups.push(async () => { await act(async () => root.unmount()); container.remove(); });
+    expect(onRecoverableError).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+    const button = buttonIn(container, "刪除");
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+    await click(button);
+    expect(dialog()).not.toBeNull();
+    expect(requestSubmit).not.toHaveBeenCalled();
+    await click(buttonIn(document.body, "確認"));
+    expect(requestSubmit).toHaveBeenCalledExactlyOnceWith(button);
+  });
+
+  it("keeps the caller's own disabled state", async () => {
+    const container = await mount(submit({ disabled: true, "aria-disabled": true }));
+    const button = buttonIn(container, "刪除");
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
   });
 });
 

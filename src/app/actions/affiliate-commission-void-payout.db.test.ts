@@ -7,6 +7,7 @@ import { AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON } from "@/lib/affiliate-payout-
 import { approveAffiliatePayeeProfile, submitAffiliatePayeeProfile } from "@/lib/affiliate-payee-profile";
 import { createAffiliateRemunerationQuote, exportAffiliateRemunerationQuote, signAffiliateRemunerationQuote } from "@/lib/affiliate-remuneration-quotes";
 import { createBankAccountKeyring } from "@/lib/bank-account";
+import { listTransferredClosures } from "@/lib/admin-affiliate-commissions";
 import { getDb } from "@/lib/db";
 import { setMerchantAffiliatePayoutPolicy } from "@/lib/merchant-affiliate-payout-policy";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
@@ -258,6 +259,40 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
 
     // The other merchant's commissions, ledger and payout are untouched.
     expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
+  });
+
+  // A20-07 (A19-03 review NIT-3): a paid commission keeps the status `paid`, so
+  // the status cannot stop a repeat; the ledger balance has to.
+  it("reverses a paid commission once: a repeat writes nothing and says so", async () => {
+    const a = await tenant("paid-repeat");
+    const [paid] = a.commissions;
+    await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
+    const audits = () => db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } });
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe("/admin/billing/dashboard");
+    expect(await commissionLedgerBalance(db, a.vendor.id, paid!.id)).toBe(0);
+    expect(await audits()).toBe(1);
+    // The status stays `paid`, so the audit row itself has to say how much was reversed.
+    await expect(db.auditLog.findFirstOrThrow({ where: { vendorId: a.vendor.id, targetId: paid!.id } })).resolves.toMatchObject({
+      after: expect.objectContaining({ reversedAmountCents: 1_000, reason: "synthetic duplicate attribution", commission: expect.objectContaining({ status: "paid" }) }),
+    });
+    const afterFirst = await tenantSnapshot(a.vendor.id);
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe("/admin/billing/dashboard?error=already_reversed");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(afterFirst);
+    expect(await audits()).toBe(1);
+  });
+
+  it("writes one reversal and one audit row when a paid commission is voided twice at the same time", async () => {
+    const a = await tenant("paid-double");
+    const [paid] = a.commissions;
+    await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
+
+    const outcomes = await Promise.all([0, 1].map(() => outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))));
+    expect(outcomes.filter((url) => url === "/admin/billing/dashboard")).toHaveLength(1);
+    expect(outcomes.filter((url) => ["/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=already_reversed"].includes(url))).toHaveLength(1);
+    expect(await ledgerTotals(a.vendor.id, paid!.id)).toEqual([{ entryType: "accrual", amountCents: 1_000 }, { entryType: "reversal", amountCents: -1_000 }]);
+    expect(await db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } })).toBe(1);
   });
 
   it("lets the merchant void the reconciled payout right after a commission void", async () => {
@@ -611,6 +646,12 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     expect(closed.outcomeReason).toContain("synthetic merchant outcome");
     const [audit] = await db.auditLog.findMany({ where: { vendorId: a.vendor.id, targetId: a.payout.id } });
     expect(audit).toMatchObject({ action: "mark_affiliate_payout_void", actorId: a.merchant.member.id, after: expect.objectContaining({ exportedTransfer, exportedSnapshotIds: [quote.id] }) });
+    // A20-07: platform finance sees this real closure, with the amount the merchant was told to transfer.
+    expect(quote.netPayoutAmountCents).toBeGreaterThan(0);
+    const listed = (await listTransferredClosures(db)).rows.filter((row) => row.vendorName === a.vendor.name);
+    expect(listed).toEqual(exportedTransfer === "transferred" ? [expect.objectContaining({
+      affiliateName: a.affiliate.name, monthKey, outcomeReason: closed.outcomeReason, exportedNetCents: quote.netPayoutAmountCents,
+    })] : []);
     // The exported quote is history and stays as it was.
     await expect(db.affiliateRemunerationSnapshot.findUniqueOrThrow({ where: { id: quote.id } })).resolves.toMatchObject({ status: "exported" });
   });
