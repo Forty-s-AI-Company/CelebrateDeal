@@ -6,7 +6,9 @@ import { LoaderCircle, LockKeyhole, PackageCheck } from "lucide-react";
 import { FullPageLink } from "@/components/full-page-link";
 import { policyCenterPublication, resolvePolicyStatus } from "@/lib/policy-publication";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE } from "@/lib/buyer-repay-copy";
 import {
+  CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE,
   CommerceCheckoutAdmissionResponseSchema,
   checkoutErrorMessage,
   readCheckoutErrorCode,
@@ -15,6 +17,7 @@ import {
   type CommerceCheckoutFulfillmentType,
   CommerceCheckoutResponseSchema,
   isAllowedCheckoutDestination,
+  recoveryErrorMessage,
   shouldDiscardCheckoutAdmission,
   isDiscountCodeErrorCode,
   type DiscountCodePreview,
@@ -340,6 +343,9 @@ export function CommerceCheckoutForm({
   const [buyerContact, setBuyerContact] = useState<BuyerContact>({ name: "", phone: "" });
   const contactStep = formMode === "two_step" && checkoutStep === 1;
   const admission = useRef<{ admissionToken: string; idempotencyKey: string } | null>(null);
+  // The identity of an admission that is not valid any more, until the checkout API answers a new one.
+  // In memory as well: without browser storage it would be lost with the admission.
+  const expiredIdentity = useRef<string | null>(null);
   const statusRef = useRef<HTMLParagraphElement>(null);
   const requiresShipping = checkoutRequiresShipping(fulfillmentType);
   const requiresPhone = checkoutRequiresPhone(fulfillmentType);
@@ -361,16 +367,30 @@ export function CommerceCheckoutForm({
     });
     return () => { cancelled = true; };
   }, [productId, recoveryOnly, vendorId]);
+  /** Gives up what the refusal made useless, and returns what to tell the buyer. */
   function resetAfterRefusal(status: number, errorCode: string | undefined) {
+    if (errorCode === CHECKOUT_ADMISSION_EXPIRED_CODE) {
+      // Only the admission and the price it signed are over. An earlier answer
+      // may have been lost, so the next click must ask with the same identity.
+      const refusedAgain = expiredIdentity.current !== null;
+      expiredIdentity.current = admission.current?.idempotencyKey ?? expiredIdentity.current;
+      admission.current = null;
+      setConfirmedOffer(null);
+      return refusedAgain ? CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE : checkoutErrorMessage(status, errorCode);
+    }
+    expiredIdentity.current = null;
+    const refusal = refusalMessage(status, errorCode);
     // The server refused the code; show the undiscounted total until it is applied again.
     if (isDiscountCodeErrorCode(errorCode)) setAppliedDiscount(null);
-    if (!shouldDiscardCheckoutAdmission(status, errorCode)) return;
+    if (!shouldDiscardCheckoutAdmission(status, errorCode)) return refusal;
     admission.current = null;
     setConfirmedOffer(null);
     // A recovery mismatch can be corrected by the buyer. Keep the saved
     // key so the next submission still targets the original order.
     if (!recoveryOnly) clearPersistedCheckoutIdentity(vendorId, productId);
+    return refusal;
   }
+  const refusalMessage = recoveryOnly ? recoveryErrorMessage : checkoutErrorMessage;
   function markInputChanged() {
     if (phase === "error") {
       setPhase("idle");
@@ -422,7 +442,7 @@ export function CommerceCheckoutForm({
     const timeout = window.setTimeout(() => controller.abort(), 30_000);
 
     try {
-      const idempotencyKey = admission.current?.idempotencyKey ?? checkoutIdempotencyKey(vendorId, productId);
+      const idempotencyKey = admission.current?.idempotencyKey ?? expiredIdentity.current ?? checkoutIdempotencyKey(vendorId, productId);
       rememberCheckoutAttempt(vendorId, productId, idempotencyKey);
       if (!admission.current) {
         const admissionResponse = await fetch("/api/payments/checkout/admission", {
@@ -436,7 +456,7 @@ export function CommerceCheckoutForm({
         });
         if (!admissionResponse.ok) {
           setPhase("error");
-          setMessage(checkoutErrorMessage(admissionResponse.status, await readCheckoutErrorCode(admissionResponse)));
+          setMessage(refusalMessage(admissionResponse.status, await readCheckoutErrorCode(admissionResponse)));
           return;
         }
         const parsedAdmission = CommerceCheckoutAdmissionResponseSchema.safeParse(await admissionResponse.json());
@@ -492,9 +512,9 @@ export function CommerceCheckoutForm({
 
       if (!response.ok) {
         const errorCode = await readCheckoutErrorCode(response);
-        resetAfterRefusal(response.status, errorCode);
+        const refusal = resetAfterRefusal(response.status, errorCode);
         setPhase("error");
-        setMessage(checkoutErrorMessage(response.status, errorCode));
+        setMessage(refusal);
         return;
       }
 

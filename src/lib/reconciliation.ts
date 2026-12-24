@@ -1,4 +1,5 @@
-import type { WebhookEvent } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
+import { explainMissingAffiliateCommission } from "@/lib/affiliate-commission-expectation";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload } from "@/lib/payment-webhooks";
 
@@ -11,7 +12,16 @@ export type ReconciliationCheck = {
   detail?: string;
 };
 
-function payloadFromEvent(event: WebhookEvent) {
+/**
+ * Every webhook event column the checks read. A caller that does not load the
+ * full row (the detail page does) spreads this into its `select`; the parameter
+ * type refuses a row without one of them, so never cast to it (A20-04).
+ */
+export const RECONCILIATION_EVENT_SELECT = { vendorId: true, payload: true } satisfies Prisma.WebhookEventSelect;
+
+type ReconciliationEvent = Prisma.WebhookEventGetPayload<{ select: typeof RECONCILIATION_EVENT_SELECT }>;
+
+function payloadFromEvent(event: ReconciliationEvent) {
   const payload = event.payload as { normalized?: unknown };
   return PaymentWebhookPayload.safeParse(payload.normalized ?? event.payload);
 }
@@ -45,7 +55,24 @@ function checkoutReferralCodeFromMetadata(metadata: unknown) {
   return typeof referralCode === "string" && referralCode.trim() ? referralCode.trim().toUpperCase() : null;
 }
 
-export async function reconcileWebhookEvent(event: WebhookEvent): Promise<ReconciliationCheck[]> {
+/** A20-04: a missing commission is an error only when the accrual rules owe one. */
+async function affiliateCommissionCheck(
+  db: ReturnType<typeof getDb>,
+  input: Parameters<typeof explainMissingAffiliateCommission>[1],
+): Promise<ReconciliationCheck> {
+  const { vendorId, referralCode, transaction } = input;
+  const identity = { key: "affiliate_commission", label: "Referral code -> affiliate commission" };
+  const commission = await db.affiliateCommission.findFirst({
+    where: { vendorId, sourceType: "webhook", sourceId: transaction.id, referralCode },
+  });
+  if (commission) return { ...identity, status: "pass", expected: referralCode, actual: commission.referralCode ?? "missing" };
+
+  const { state, detail } = await explainMissingAffiliateCommission(db, input);
+  if (state === "not_owed") return { ...identity, status: "pass", expected: "none", actual: "none", detail };
+  return { ...identity, status: state === "unknown" ? "warning" : "fail", expected: referralCode, actual: "missing", detail };
+}
+
+export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise<ReconciliationCheck[]> {
   const parsed = payloadFromEvent(event);
   if (!parsed.success) {
     return [{
@@ -154,21 +181,7 @@ export async function reconcileWebhookEvent(event: WebhookEvent): Promise<Reconc
 
   const checkoutReferralCode = checkoutReferralCodeFromMetadata(transaction.metadata);
   if (checkoutReferralCode && payload.eventType === "paid") {
-    const commission = await db.affiliateCommission.findFirst({
-      where: {
-        vendorId: event.vendorId,
-        sourceType: "webhook",
-        sourceId: transaction.id,
-        referralCode: checkoutReferralCode,
-      },
-    });
-    checks.push({
-      key: "affiliate_commission",
-      label: "Referral code -> affiliate commission",
-      status: commission ? "pass" : "fail",
-      expected: checkoutReferralCode,
-      actual: commission?.referralCode ?? "missing",
-    });
+    checks.push(await affiliateCommissionCheck(db, { vendorId: event.vendorId, referralCode: checkoutReferralCode, transaction: { ...transaction, orderNumber: payload.orderNumber } }));
   }
 
   return checks;

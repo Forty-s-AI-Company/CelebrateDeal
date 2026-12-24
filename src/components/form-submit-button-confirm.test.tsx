@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FormSubmitButton } from "./form-submit-button";
 
@@ -56,6 +57,69 @@ function Form({ onSubmit, onClick, required = false, noValidate = false, confirm
     </form>
   );
 }
+
+describe("FormSubmitButton before the page is interactive", () => {
+  const plain = <form><FormSubmitButton pendingChildren="儲存中…" pendingMessage="正在儲存。">儲存</FormSubmitButton></form>;
+
+  it("is disabled in the server HTML when it has to ask, so an early click cannot skip the question", () => {
+    const html = renderToString(<Form onSubmit={vi.fn()} />);
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*aria-disabled="true"[^>]*>刪除<\/button>/u);
+    expect(html).toContain("disabled:opacity-60");
+    // Waiting for the page is not the same as submitting.
+    expect(html).toContain('aria-busy="false"');
+    expect(html).not.toContain("刪除中…");
+  });
+
+  it("stays enabled in the server HTML without a confirmation, so the form works without JavaScript", () => {
+    const html = renderToString(plain);
+    expect(html).toContain('aria-disabled="false"');
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it("keeps a business-rule disabled button disabled once interactive", async () => {
+    const container = await mount(<form><FormSubmitButton disabled confirmMessage="確定？" pendingChildren="…" pendingMessage="…">送出</FormSubmitButton></form>);
+    expect(buttonIn(container, "送出").disabled).toBe(true);
+  });
+
+  it("ignores a click before hydration, then hydrates without a mismatch or moving focus and asks as usual", async () => {
+    const onSubmit = vi.fn();
+    const nativeSubmit = vi.fn((event: Event) => event.preventDefault());
+    const onRecoverableError = vi.fn();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const container = document.createElement("div");
+    container.innerHTML = renderToString(<Form onSubmit={onSubmit} />);
+    document.body.append(container);
+    const form = container.querySelector("form")!;
+    form.addEventListener("submit", nativeSubmit);
+    const button = buttonIn(container, "刪除");
+    const input = container.querySelector("input")!;
+    const classBefore = button.className;
+    input.focus();
+    button.click();
+    expect(nativeSubmit).not.toHaveBeenCalled();
+    form.removeEventListener("submit", nativeSubmit);
+
+    let root!: ReturnType<typeof hydrateRoot>;
+    await act(async () => { root = hydrateRoot(container, <Form onSubmit={onSubmit} />, { onRecoverableError }); });
+    cleanups.push(async () => { await act(async () => root.unmount()); container.remove(); });
+    expect(onRecoverableError).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+    expect(buttonIn(container, "刪除")).toBe(button);
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    expect(button.className).toBe(classBefore);
+    expect(document.activeElement).toBe(input);
+
+    await click(button);
+    expect(dialog()).not.toBeNull();
+    await click(buttonIn(document.body, "取消"));
+    expect(onSubmit).not.toHaveBeenCalled();
+    await click(button);
+    await click(buttonIn(document.body, "確認"));
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+});
 
 describe("FormSubmitButton in-page confirmation", () => {
   it("does not use the native confirm dialog and holds the submit until confirmed", async () => {

@@ -32,6 +32,9 @@ type LiveConfirmedSubmitButtonProps = {
  * scriptable and submits through a real submit button so `status` and the
  * draft claim travel with the form exactly as before.
  *
+ * No hydration guard is needed here: the trigger is `type="button"`, which never
+ * submits by itself, and the real submit button exists only inside the dialog.
+ *
  * The confirmation is single-use: it closes once its submission settles, so a
  * same-page redirect (for example the edit page after 開始直播) can never leave
  * it open over the next status action.

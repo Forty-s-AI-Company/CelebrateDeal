@@ -3,12 +3,14 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { useFormStatus } from "react-dom";
 import { useConfirmDialog } from "@/components/confirm-action-button";
+import { useHydrated } from "@/lib/use-hydrated";
 
 type FormSubmitButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "className"> & {
   children: ReactNode;
   pendingChildren: ReactNode;
   pendingMessage: string;
   pendingOverride?: boolean;
+  /** Ask before submitting. The button stays disabled until the page can show the question. */
   confirmMessage?: string;
   /** Red confirm button in the in-page confirmation (use for destructive actions). */
   confirmDestructive?: boolean;
@@ -36,6 +38,7 @@ export function FormSubmitButton({
 }: FormSubmitButtonProps) {
   const { pending, data, action } = useFormStatus();
   const { confirm, dialog } = useConfirmDialog();
+  const hydrated = useHydrated();
   const hasSubmitterName = typeof name === "string" && name.length > 0;
   const submittedByName = hasSubmitterName && data
     ? data.getAll(name).some((submittedValue) => (
@@ -46,7 +49,10 @@ export function FormSubmitButton({
     ? formAction === action
     : null;
   const isActivePending = (pending || pendingOverride) && (submittedByName ?? submittedByAction ?? true);
-  const isDisabled = pending || pendingOverride || disabled;
+  // Before hydration the form already posts natively, so a click would skip the
+  // question. Buttons without one keep working without JavaScript.
+  const waitsForConfirmation = Boolean(confirmMessage) && type === "submit" && !hydrated;
+  const isDisabled = pending || pendingOverride || disabled || waitsForConfirmation;
 
   return (
     <>

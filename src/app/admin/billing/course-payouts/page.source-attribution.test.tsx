@@ -82,7 +82,12 @@ describe("course payout page source attribution", () => {
     expect(html).toContain('name="status" value="paid"');
     expect(html).toContain('name="status" value="void"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(2);
-    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(2);
+    // Both outcomes are irreversible and ask first, so the server HTML keeps them
+    // disabled until the page can show the confirmation.
+    expect(html.match(/<button[^>]* disabled=""[^>]*>[^<]*/gu) ?? []).toEqual([
+      expect.stringMatching(/aria-disabled="true".*>記錄已付款$/u),
+      expect.stringMatching(/aria-disabled="true".*>記錄作廢$/u),
+    ]);
   });
 
   it("renders a safe error and explicit empty state without reflecting raw input", async () => {

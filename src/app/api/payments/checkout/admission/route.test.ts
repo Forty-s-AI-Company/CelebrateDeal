@@ -166,12 +166,25 @@ describe("POST /api/payments/checkout/admission", () => {
           checkoutIdempotencyKey: idempotencyKey,
         },
       },
-      select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true } } },
+      select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true, vendorId: true, status: true } } },
     });
     expect(db.product.findFirst).toHaveBeenCalledWith({
       where: { id: "product-1", vendorId: "vendor-1" },
       select: { id: true, vendorId: true, revision: true },
     });
+  });
+
+  it.each([
+    ["paid", { status: "paid", metadata: { productId: "product-1" }, primaryCommerceOrder: { id: "order-1", vendorId: "vendor-1", status: "paid" } },
+      { error: "Checkout request already finished", code: "CHECKOUT_FINISHED" }],
+    ["another product's", { status: "paid", metadata: { productId: "product-2" }, primaryCommerceOrder: { id: "order-1", vendorId: "vendor-1", status: "paid" } },
+      { error: "Checkout identity already finished or mismatched" }],
+  ])("names the end of %s order without saying more than the recovery API (A20-06 review m-4)", async (_label, existing, expected) => {
+    db.paymentTransaction.findUnique.mockResolvedValueOnce(existing);
+    const response = await POST(request({ idempotencyKey: "22222222-2222-4222-8222-222222222222" }));
+    expect({ status: response.status, body: await response.json() }).toEqual({ status: 409, body: expected });
+    expect(response.cookies.get(CHECKOUT_ADMISSION_COOKIE)).toBeUndefined();
+    expect(db.product.findFirst).not.toHaveBeenCalled();
   });
 
   it("rejects a finished or cross-product persisted identity before issuing another admission", async () => {

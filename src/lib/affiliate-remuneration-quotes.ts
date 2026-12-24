@@ -36,7 +36,9 @@ async function current(tx: Prisma.TransactionClient, actor: { userId: string }, 
   if (fresh.heldAmountCents > 0 || fresh.finalAmountCents <= 0) return null;
   // Entries are append-only. Count binds every new event, including zero-value
   // dispute events; sum alone would miss a changed accounting lifecycle.
-  const ledger = await tx.affiliateCommissionLedgerEntry.aggregate({ where: { vendorId: scope.vendorId, commission: { affiliateId: scope.affiliateId, monthKey: payout.monthKey } }, _count: { _all: true }, _sum: { amountCents: true }, _max: { createdAt: true } });
+  // A20-04: a commission still unsettled in this locked month is not part of the
+  // payout; moving it to its own month must not make the quote stale.
+  const ledger = await tx.affiliateCommissionLedgerEntry.aggregate({ where: { vendorId: scope.vendorId, commission: { affiliateId: scope.affiliateId, monthKey: payout.monthKey, status: { notIn: ["pending", "approved"] } } }, _count: { _all: true }, _sum: { amountCents: true }, _max: { createdAt: true } });
   const ledgerDigest = createHash("sha256").update(JSON.stringify([payout.id, ledger._count._all, ledger._sum.amountCents, ledger._max.createdAt?.toISOString(), fresh.commissionAmountCents, fresh.adjustmentAmountCents, fresh.heldAmountCents])).digest("hex");
   return { payout: fresh, profile, ledgerDigest, payoutPolicy };
 }
