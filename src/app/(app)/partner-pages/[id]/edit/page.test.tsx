@@ -33,6 +33,8 @@ vi.mock("@/components/partner-page-editor", () => ({
 
 import EditPartnerPage from "./page";
 
+const uplineProduct = { vendorId: "vendor-1", checkoutUrl: null, isActive: true, fulfillmentTypeConfirmed: true, inventory: 3, priceCents: 1000 };
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
@@ -40,7 +42,7 @@ beforeEach(() => {
   mocks.getCsrfToken.mockResolvedValue("csrf-token");
   mocks.membershipFindMany.mockResolvedValue([{ id: "membership-1" }]);
   mocks.pageFindFirst.mockResolvedValue({
-    id: "page-1", teamId: "team-1", slug: "summer-offer", headline: "夏季優惠", subheadline: null, body: "內容", ctaLabel: "立即報名", ctaUrl: null,
+    id: "page-1", vendorId: "vendor-1", teamId: "team-1", promoterMembershipId: "membership-1", contentOwnerMembershipId: "membership-owner", slug: "summer-offer", headline: "夏季優惠", subheadline: null, body: "內容", ctaLabel: "立即報名", ctaUrl: null,
     sharing: { accessMode: "PUBLIC", isEnabled: true },
     promoter: { vendorMember: { user: { name: "合作夥伴", email: "partner@example.com" } } },
     live: { title: "八月直播" },
@@ -48,8 +50,11 @@ beforeEach(() => {
       version: 4,
       template: { name: "夏季模板" },
       contentOwner: { vendorMember: { user: { name: "團隊隊長" } } },
-      fieldLocks: [{ field: "HEADLINE" }],
-      productSlots: [{ id: "slot-1", slotKey: "main_product" }, { id: "slot-2", slotKey: "bundle_product" }],
+      fieldLocks: [{ field: "HEADLINE" }, { field: "PRODUCT_SLOTS" }],
+      productSlots: [
+        { id: "slot-1", slotKey: "main_product", productId: "product-9", product: { ...uplineProduct, id: "product-9", name: "上線課程" } },
+        { id: "slot-2", slotKey: "bundle_product", productId: "product-8", product: { ...uplineProduct, id: "product-8", name: "上線停售商品", isActive: false } },
+      ],
     },
     productOverrides: [{ productSlotId: "slot-1", productId: "product-1", overrideUrl: null }, { productSlotId: "unknown", productId: "ignored", overrideUrl: "https://ignored.test" }],
   });
@@ -75,6 +80,10 @@ describe("/partner-pages/[id]/edit route", () => {
     expect(html).toContain("&quot;productId&quot;:&quot;product-1&quot;");
     expect(html).toContain("&quot;productId&quot;:null");
     expect(html).toContain("&quot;available&quot;:false");
+    // A21-09: the upline's own product per slot (not the partner's override), and no PRODUCT_SLOTS lock.
+    expect(html).toContain("&quot;original&quot;:{&quot;name&quot;:&quot;上線課程&quot;,&quot;url&quot;:&quot;/checkout/vendor-1/product-9&quot;}");
+    expect(html).toContain("&quot;original&quot;:{&quot;name&quot;:&quot;上線停售商品&quot;,&quot;url&quot;:null}");
+    expect(html).toContain("&quot;lockedFields&quot;:[&quot;HEADLINE&quot;]");
     expect(html).toContain("&quot;saveAction&quot;:true");
     expect(html).toContain("&quot;publishAction&quot;:true");
   });

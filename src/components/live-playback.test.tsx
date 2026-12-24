@@ -185,11 +185,14 @@ function productSpotlightEvent(id: string, triggerSec: number, productId: string
   };
 }
 
-function renderLive(overrides: Partial<Parameters<typeof LivePlayback>[0]["live"]> = {}) {
+function renderLive(
+  overrides: Partial<Parameters<typeof LivePlayback>[0]["live"]> = {},
+  onPartnerCheckout?: (productId: string) => void,
+) {
   hookState.cursor = 0;
   hookState.refCursor = 0;
   hookState.effectCursor = 0;
-  return LivePlayback({ live: { ...live, ...overrides } });
+  return LivePlayback({ live: { ...live, ...overrides }, onPartnerCheckout });
 }
 
 function AdmissionPlaybackHarness({ refreshKey }: { refreshKey: number }) {
@@ -2191,6 +2194,144 @@ describe("LivePlayback checkout", () => {
     await vi.advanceTimersByTimeAsync(CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS);
     expect(checkoutButtons(renderCheckoutLive()).every((button) => button.props.disabled === false)).toBe(true);
     expect(textContent(checkoutErrors(renderCheckoutLive()))).toContain("結帳頁載入逾時");
+  });
+});
+
+describe("LivePlayback downline product destinations (A21-09)", () => {
+  const liveUrl = "https://app.example.test/live/demo";
+  const shareCode = `tls1.${"s".repeat(43)}`;
+  const spotlight = { interactionEvents: [productSpotlightEvent("spot", 0, "test-fixture-product-1")] };
+  const externalProducts = live.products.map((product) => ({ ...product, checkoutUrl: "https://upline.example.test/buy" }));
+  const answer = (destination: unknown) => new Response(JSON.stringify({ destination }), { status: 200 });
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    hookState.cursor = 0;
+    hookState.refCursor = 0;
+    hookState.values = [];
+    hookState.refs = [];
+    cleanupHookEffects();
+    navigation.push.mockReset();
+    vi.mocked(trackClientAnalytics).mockReset();
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    productPush.view = productPush.idle();
+    cleanupHookEffects();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const enter = (search: string) => vi.stubGlobal("window", { location: { href: `${liveUrl}${search}`, search }, localStorage: {} });
+  const dialogs = (tree: unknown) => findElements(tree, (element) => element.props.role === "dialog");
+  async function press(overrides: Parameters<typeof renderLive>[0] = spotlight, onPartnerCheckout?: (productId: string) => void) {
+    const button = checkoutButtons(renderLive(overrides, onPartnerCheckout))[0];
+    if (!button) throw new Error("Expected a product button");
+    await (button.props.onClick as () => Promise<void>)();
+    return renderLive(overrides, onPartnerCheckout);
+  }
+
+  it.each([
+    ["promo page", "?sourcePage=downline-page&ref=CODE", { sourcePage: "downline-page", referralCode: "CODE" }],
+    ["live share link", `?share=${shareCode}`, { shareCode }],
+  ])("opens the existing leave dialog on the downline's external link for a viewer from the %s", async (_name, search, clue) => {
+    enter(search);
+    fetchMock.mockResolvedValue(answer({ kind: "external", url: "https://downline.example.test/buy" }));
+    const tree = await press();
+    expect(dialogs(tree)).toHaveLength(1);
+    expect(navigation.push).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/live-product-destination");
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", headers: { "X-CelebrateDeal-Client": "web" } });
+    expect(JSON.parse(init.body as string)).toEqual({ vendorId: live.vendorId, liveId: live.id, productId: "test-fixture-product-1", ...clue });
+
+    const confirm = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "ExternalNavigationConfirmDialog")[0];
+    await (confirm!.props.onConfirm as () => Promise<void>)();
+    expect(window.location.href).toBe("https://downline.example.test/buy");
+  });
+
+  it("sends the viewer to the platform checkout of the downline's own product, and says so to the mini-player", async () => {
+    enter("?sourcePage=downline-page");
+    fetchMock.mockResolvedValue(answer({ kind: "platform", productId: "downline-product" }));
+    const onPartnerCheckout = vi.fn();
+    const tree = await press({ ...spotlight, products: externalProducts }, onPartnerCheckout);
+    expect(onPartnerCheckout).toHaveBeenCalledExactlyOnceWith("downline-product");
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/downline-product`);
+    expect(dialogs(tree)).toHaveLength(0);
+    // The click statistics keep counting the product shown in the room.
+    expect(vi.mocked(trackClientAnalytics).mock.calls[0]?.[0]).toMatchObject({ eventType: "product_click", payload: { productId: "test-fixture-product-1" } });
+  });
+
+  it("applies to a card the host pushed", async () => {
+    enter("?sourcePage=downline-page");
+    productPush.view = { ...productPush.idle(), status: "ready", pushed: { liveProductId: "lp-2", productId: "test-fixture-product-2", name: "測試商品二", imageUrl: null, priceCents: 2000, compareAtCents: null, currency: "TWD", pushedAt: "2026-12-16T01:00:00.000Z" } };
+    fetchMock.mockResolvedValue(answer({ kind: "platform", productId: "downline-product" }));
+    await press({});
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body as string)).toMatchObject({ productId: "test-fixture-product-2" });
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/downline-product`);
+  });
+
+  it("asks nothing and answers at once for a viewer who did not come through a downline", async () => {
+    enter("?ref=CODE");
+    await press();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/test-fixture-product-1`);
+  });
+
+  it.each([
+    ["nothing is set", () => Promise.resolve(answer(null)), 1],
+    ["the answer is an unsafe link", () => Promise.resolve(answer({ kind: "external", url: "javascript:alert(1)" })), 1],
+    ["the answer is malformed", () => Promise.resolve(answer({ kind: "platform" })), 1],
+    ["the request is refused", () => Promise.resolve(new Response(null, { status: 429 })), 1],
+    ["the server is busy", () => Promise.resolve(new Response(null, { status: 503 })), 2],
+    ["the network fails", () => Promise.reject(new TypeError("offline")), 2],
+  ])("keeps the upline's destination when %s", async (_name, respond, calls) => {
+    enter("?sourcePage=downline-page");
+    fetchMock.mockImplementation(respond);
+    await press();
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/test-fixture-product-1`);
+  });
+
+  it("keeps the flash price on the original product and does not look up a replacement", async () => {
+    enter("?sourcePage=downline-page");
+    const tree = renderLive(spotlight);
+    const advanced = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "LiveAdvancedInteractions")[0];
+    await (advanced!.props.onCheckout as (productId: string, runId: string) => Promise<void>)("test-fixture-product-1", "sale-run");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/test-fixture-product-1?flashSale=sale-run`);
+  });
+
+  it("ignores a second press while the first is being answered", async () => {
+    enter("?sourcePage=downline-page");
+    const pending = deferred<Response>();
+    fetchMock.mockReturnValue(pending.promise);
+    const button = checkoutButtons(renderLive(spotlight))[0]!;
+    const [first, second] = [(button.props.onClick as () => Promise<void>)(), (button.props.onClick as () => Promise<void>)()];
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(checkoutButtons(renderLive(spotlight)).every((element) => element.props.disabled === true)).toBe(true);
+    pending.resolve(answer({ kind: "platform", productId: "downline-product" }));
+    await Promise.all([first, second]);
+    expect(navigation.push).toHaveBeenCalledOnce();
+  });
+
+  it("does not pull the viewer back to checkout when the answer arrives after they left the room", async () => {
+    enter("?sourcePage=downline-page");
+    const pending = deferred<Response>();
+    fetchMock.mockReturnValue(pending.promise);
+    hookState.effectsEnabled = true;
+    const button = checkoutButtons(renderLive(spotlight))[0]!;
+    // Run only the mount effect that notes leaving the room; the others need a real browser.
+    const leaveEffect = hookState.pendingEffects.find(({ effect }) => effect.toString().includes("leftRoomRef"));
+    const unmount = leaveEffect?.effect();
+    const pressed = (button.props.onClick as () => Promise<void>)();
+    (unmount as () => void)();
+    pending.resolve(answer({ kind: "platform", productId: "downline-product" }));
+    await pressed;
+    expect(navigation.push).not.toHaveBeenCalled();
+    expect(trackClientAnalytics).not.toHaveBeenCalled();
   });
 });
 

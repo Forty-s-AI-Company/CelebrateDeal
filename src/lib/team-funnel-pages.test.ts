@@ -128,11 +128,12 @@ describe("team funnel page service", () => {
       name: "Source",
       slug: "source-page",
       content: originalContent,
-      lockedFields: ["CTA_URL"],
+      // A21-09: an older client may still send PRODUCT_SLOTS; it is not stored.
+      lockedFields: ["CTA_URL", "PRODUCT_SLOTS"],
     });
 
     expect(result.version.id).toBe("version-1");
-    expect(result.fieldModes).toMatchObject({ CTA_URL: "locked", HEADLINE: "editable" });
+    expect(result.fieldModes).toMatchObject({ CTA_URL: "locked", HEADLINE: "editable", PRODUCT_SLOTS: "editable" });
     expect(db.$transaction).toHaveBeenCalledOnce();
     expect(db.teamFunnelTemplateVersion.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({

@@ -21,7 +21,7 @@
 | B 夥伴工作台 | B 可取得分享、建立自己的頁面、編輯未鎖定內容與自己的商品槽覆寫，並切換公開狀態；夥伴頁列表只載入本人推廣的頁面。 | `src/app/team-template/page.tsx`、`src/app/(app)/partner-pages/`、`src/app/actions/team-funnel-partner-actions.ts` |
 | 三種複製模式 | `QUICK_APPLY`、`COPY_THEN_EDIT`、`BLANK_PAGE_BOUND_TO_A_WEBINAR` 均有 UI、伺服端 allowlist 與驗收；副本保留來源模板版本與 A 的內容／研討會歸屬。 | `src/lib/team-funnel-sharing.ts`、`src/components/team-template-claim.tsx`、`tests/e2e/smoke.spec.ts` |
 | 動態欄位與安全文字 | 動態欄位為顯式 allowlist；缺值與不支援欄位會輸出明確文字，不能遍歷任意物件路徑。模板文字以文字處理，公開頁只輸出結構化段落／清單，不執行儲存的 markup。 | `src/lib/team-funnel-dynamic-fields.ts`、`src/lib/team-funnel-template-renderer.ts`、`src/lib/team-funnel-public-page.ts` 及相對應 tests |
-| 商品槽 | 僅允許 `main_product`、`bundle_product`、`join_member`、`consultation` 四槽；優先使用 B 的安全 URL 覆寫，再回退模板商品連結，缺值明示。跨 tenant、非核准槽、未鎖定授權或含帳密／非 HTTP(S) URL 都被拒絕。 | `src/lib/team-funnel-product-slots.ts`、`src/lib/team-funnel-product-slots.test.ts` |
+| 商品槽 | 僅允許 `main_product`、`bundle_product`、`join_member`、`consultation` 四槽；優先使用 B 的安全 URL 覆寫，再回退模板商品連結，缺值明示。跨 tenant、非核准槽、非本人頁面或含帳密／非 HTTP(S) URL 都被拒絕。 | `src/lib/team-funnel-product-slots.ts`、`src/lib/team-funnel-product-slots.test.ts` |
 | 分享安全 | 分享碼含高熵隨機部分，資料庫僅存 SHA-256 hash；支援指定成員或直接下線、到期、停用與使用次數限制。領取時再次驗證 tenant、team、受眾、有效擁有者與序列化交易，失敗回傳不洩露來源的狀態。 | `src/lib/team-funnel-sharing.ts`、`src/lib/team-funnel-sharing.test.ts` |
 | 公開頁 | `/p/[slug]` 只由伺服端已儲存的頁面及關聯解析；只在公開／有效分享、有效 A/B、正確 A 所屬 webinar 與有效表單、可用主商品槽都存在時渲染。 | `src/app/p/[slug]/page.tsx`、`src/components/team-funnel-public-page.tsx`、`src/lib/team-funnel-public-page.test.ts` |
 | 歸因 | 公開 affiliate click 與表單提交從共享播放 URL 的 `sourcePage` 或同源 Referer 解析 B 頁來源，再由伺服端關聯驗證歸屬；不信任 client 傳入 owner。query referral、有效 cookie、舊 referral 有固定優先序。click／lead 以 upsert 保存 A、B、內容擁有者、研討會擁有者、來源與 referral snapshot。結帳會把同 vendor 的 `formSubmissionId` 保存至既有訂單 metadata；paid webhook 再由該 lead snapshot 建立每筆付款一筆的團隊成交 snapshot。 | `src/app/api/affiliate-clicks/route.ts`、`src/app/api/form-submissions/route.ts`、`src/app/api/payments/checkout/route.ts`、`src/lib/team-funnel-attribution.ts`、`src/lib/payment-webhooks.ts` 及 tests |
@@ -37,7 +37,7 @@
 | 模板與版本 | 建立原始頁、發佈後續不可變版本、設定鎖定欄位與模板商品槽。 | 不可修改 A 的版本。 | 拒絕。 |
 | 夥伴頁 | 可建立自己作為來源的頁面與受控分享；不能把 B 的頁面視為 A 可任意編輯的資產。 | 只可編輯、發布、分享自己的頁面，且不能改鎖定欄位。 | 拒絕／不揭露。 |
 | webinar 與報名 | A 保留課程 webinar 的內容／研討會歸屬。 | B 頁保留 A webinar，但 B 為報名與 lead owner。 | 拒絕。 |
-| 商品槽 | 設定模板預設商品。 | 在未鎖定時，只覆寫自己的頁面槽與安全 URL。 | 拒絕。 |
+| 商品槽 | 設定模板預設商品。 | 一律可以覆寫自己的頁面槽與安全 URL；商品槽不能鎖定，舊版本存下的鎖定不生效（A21-09）。 | 拒絕。 |
 | 分享取得 | 可分享自己擁有的來源頁。 | 僅能依 token 受眾取得自身副本。 | 過期、停用、錯誤團隊或錯誤受眾均不可取得。 |
 | click／lead 歸因 | 保存 leader、內容與 webinar ownership。 | 保存 promoter 與 lead ownership。 | 不能由 request 指定或跨 tenant 偽造。 |
 | 報表 | 看自己所擁有模板版本的相關頁面。 | 只看本人推廣的頁面。 | 不會擴張到同儕或其他 vendor。 |

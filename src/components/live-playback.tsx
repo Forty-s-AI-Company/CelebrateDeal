@@ -22,6 +22,7 @@ import {
 import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timeline";
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
 import { useLiveProductPush } from "@/components/use-live-product-push";
+import { fetchLivePartnerDestination, hasLivePartnerEntry, type LivePartnerEntry } from "@/lib/live-partner-destination-client";
 import type { LivePushedProduct } from "@/lib/live-product-push-contract";
 import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
@@ -1844,11 +1845,44 @@ function hasRevealedProducts(latestProductEvent: LiveInteractionEvent | undefine
   return Boolean(latestProductEvent && spotlightCardProduct);
 }
 
+function focusedElement() {
+  return typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+/**
+ * Asks the server where the downline who brought this viewer in sends the
+ * pressed product. `ignored`: another press is already being answered, or the
+ * viewer left the room meanwhile.
+ */
+function usePartnerDestinationLookup(live: Pick<LivePageData, "id" | "vendorId">, entry: LivePartnerEntry) {
+  const [isPending, setIsPending] = useState(false);
+  const pendingRef = useRef(false);
+  const leftRoomRef = useRef(false);
+  useEffect(() => {
+    leftRoomRef.current = false;
+    return () => { leftRoomRef.current = true; };
+  }, []);
+  async function find(productId: string) {
+    if (pendingRef.current) return { ignored: true, destination: null };
+    pendingRef.current = true;
+    setIsPending(true);
+    try {
+      const destination = await fetchLivePartnerDestination({ vendorId: live.vendorId, liveId: live.id, productId, ...entry });
+      return { ignored: leftRoomRef.current, destination };
+    } finally {
+      pendingRef.current = false;
+      setIsPending(false);
+    }
+  }
+  return { isPending, find };
+}
+
 function useExternalNavigationIntent({
   live,
   latestCtaEvent,
   admissionStatus,
-  referralCode,
+  partnerEntry,
+  onPartnerCheckout,
   videoRef,
   checkoutNavigation,
   streamUsage,
@@ -1860,7 +1894,9 @@ function useExternalNavigationIntent({
   live: LivePageData;
   latestCtaEvent: LiveInteractionEvent | undefined;
   admissionStatus: LiveAdmissionStatus;
-  referralCode: string | null;
+  partnerEntry: LivePartnerEntry;
+  /** Lets the page-independent player stay on while the downline's own product is at checkout. */
+  onPartnerCheckout?: (productId: string) => void;
   videoRef: RefObject<HTMLVideoElement | null>;
   checkoutNavigation: ReturnType<typeof useCheckoutNavigationLock>;
   streamUsage: ReturnType<typeof useStreamUsageTracker>;
@@ -1875,8 +1911,11 @@ function useExternalNavigationIntent({
   const confirmLockRef = useRef(false);
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const resumeOnCancelRef = useRef(false);
+  const { referralCode } = partnerEntry;
+  const partnerLookup = usePartnerDestinationLookup(live, partnerEntry);
 
-  async function completeProductCheckout(product: LiveProduct, checkoutUrl?: string, flashSaleRunId?: string) {
+  /** `product` is the live product pressed; `checkoutProductId` differs only for a downline's own product. */
+  async function completeProductCheckout(product: LiveProduct, checkoutUrl?: string, flashSaleRunId?: string, checkoutProductId = product.id) {
     if (!checkoutNavigation.begin()) return;
     setCheckoutError(null);
     void trackClientAnalytics({
@@ -1887,7 +1926,7 @@ function useExternalNavigationIntent({
     });
     let keepNavigationLocked = false;
     try {
-      const started = await requestCheckout({ vendorId: live.vendorId, productId: product.id, checkoutUrl, navigateInternal: (path) => router.push(flashSaleRunId ? `${path}?flashSale=${encodeURIComponent(flashSaleRunId)}` : path) });
+      const started = await requestCheckout({ vendorId: live.vendorId, productId: checkoutProductId, checkoutUrl, navigateInternal: (path) => router.push(flashSaleRunId ? `${path}?flashSale=${encodeURIComponent(flashSaleRunId)}` : path) });
       if (!started) setCheckoutError("目前無法完成結帳，請稍後再試。");
       else if (!checkoutUrl) {
         keepNavigationLocked = true;
@@ -1898,10 +1937,8 @@ function useExternalNavigationIntent({
     }
   }
 
-  function openIntent(nextIntent: ExternalNavigationIntent) {
-    triggerElementRef.current = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
+  function openIntent(nextIntent: ExternalNavigationIntent, trigger = focusedElement()) {
+    triggerElementRef.current = trigger;
     resumeOnCancelRef.current = Boolean(resumeLivePlayback && videoRef.current && !videoRef.current.paused);
     videoRef.current?.pause();
     setIsPlaybackPaused(true);
@@ -1915,11 +1952,24 @@ function useExternalNavigationIntent({
     const product = live.products.find((item) => item.id === productId);
     if (!product) return setCheckoutError("目前無法完成結帳，請稍後再試。");
     // 快閃優惠只走原生結帳；不沿用舊播放器快照中的外部付款網址。
+    // 優惠只屬於原本的商品，所以快閃搶購也不換成下線的連結。
     if (flashSaleRunId) return completeProductCheckout(product, undefined, flashSaleRunId);
-    if (!product.checkoutUrl) return completeProductCheckout(product, undefined, flashSaleRunId);
-    const checkoutUrl = parseSafeExternalHttpUrl(product.checkoutUrl);
+    let externalUrl = product.checkoutUrl;
+    // 直播按鈕會在查詢期間停用而失去焦點，先記住它，留在直播時才能還原。
+    const trigger = focusedElement();
+    if (hasLivePartnerEntry(partnerEntry)) {
+      const lookup = await partnerLookup.find(product.id);
+      if (lookup.ignored) return;
+      if (lookup.destination?.kind === "platform") {
+        onPartnerCheckout?.(lookup.destination.productId);
+        return completeProductCheckout(product, undefined, undefined, lookup.destination.productId);
+      }
+      if (lookup.destination) externalUrl = lookup.destination.url;
+    }
+    if (!externalUrl) return completeProductCheckout(product);
+    const checkoutUrl = parseSafeExternalHttpUrl(externalUrl);
     if (!checkoutUrl) return setCheckoutError("目前無法完成結帳，請稍後再試。");
-    openIntent({ kind: "product", productId: product.id, label: product.name, url: checkoutUrl });
+    openIntent({ kind: "product", productId: product.id, label: product.name, url: checkoutUrl }, trigger);
   }
 
   async function trackCta() {
@@ -1955,7 +2005,7 @@ function useExternalNavigationIntent({
   return {
     intent,
     isConfirming,
-    isPending: intent !== null,
+    isPending: intent !== null || partnerLookup.isPending,
     trackProduct,
     trackCta,
     confirm,
@@ -2112,7 +2162,7 @@ function useViewerProductPresentation({ live, triggeredEvents, enabled, onAdmiss
   };
 }
 
-export function LivePlayback({ live }: { live: LivePageData }) {
+export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; onPartnerCheckout?: (productId: string) => void }) {
   const router = useRouter(); const pathname = usePathname();
   const isCheckoutOverlay = isInternalCheckoutPath(pathname);
   const runtimeState = getClientRuntimeState(live);
@@ -2261,7 +2311,8 @@ export function LivePlayback({ live }: { live: LivePageData }) {
     enabled: productPushEnabled(live, isPlayableRuntime, admissionStatus),
     onAdmissionInvalid: refreshAdmission,
   });
-  const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, referralCode, videoRef,
+  const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, onPartnerCheckout,
+    partnerEntry: { referralCode, sourcePageSlug, liveShareCode }, videoRef,
     checkoutNavigation, streamUsage, router, setCheckoutError, setIsPlaybackPaused,
     resumeLivePlayback: liveWindow.resumeWhenLive });
   useAdmittedPlaybackAnalytics({ live, admitted: isPlayableRuntime && admissionStatus === "admitted", visitorId, referralCode, sourcePageSlug, liveShareCode });
@@ -2306,7 +2357,7 @@ export function LivePlayback({ live }: { live: LivePageData }) {
         currentSeconds={currentSeconds}
         events={live.interactionEvents}
         onCheckout={externalNavigation.trackProduct}
-        obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.isPending)}
+        obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.intent !== null)}
         enabled={canUseLiveAdvancedInteractions(isPlayableRuntime, admissionStatus, live.admissionRequired)}
       />
       <DirectEntryAttributionReset enabled={isPlayableRuntime} />
