@@ -1,0 +1,201 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  buyerRepayDecision,
+  loadBuyerRepayDecisions,
+  REPAY_CONFIRMATION_WINDOW_MS,
+  sourceOrdersWithAddOnConfirming,
+  type BuyerRepayFacts,
+} from "@/lib/buyer-repay-guard";
+import { INVENTORY_RESERVATION_TTL_MS, PAYMENT_NOTIFY_GRACE_MS, PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
+import { PAYMENT_RECONCILE_MAX_ATTEMPTS, PAYMENT_RECONCILE_MIN_AGE_MS } from "@/lib/payment-pending-reconciliation";
+import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
+
+// PAY-09: when a buyer may be led to pay again. Synthetic data only.
+const MINUTE = 60_000;
+const closedAt = new Date("2026-12-24T04:00:00.000Z");
+const at = (offsetMs: number) => new Date(closedAt.getTime() + offsetMs);
+
+function facts(overrides: Partial<BuyerRepayFacts> = {}): BuyerRepayFacts {
+  return {
+    orderStatus: "expired", hasOversoldEvent: false, paymentStatus: "expired", providerName: "payuni",
+    awaitingPaidOutcome: false, confirmedUnpaid: false, checkoutClosedAt: closedAt, ...overrides,
+  };
+}
+
+describe("REPAY_CONFIRMATION_WINDOW_MS follows the payment timeline", () => {
+  it("is 80 minutes: the page deadline, the notification grace and one reconciler gap", () => {
+    expect(REPAY_CONFIRMATION_WINDOW_MS).toBe(80 * MINUTE);
+  });
+
+  it("always contains a reconciler query that starts after the last moment the buyer could pay", () => {
+    // The job runs every 5 minutes; try every cadence offset for the query times and the release.
+    for (let offset = 0; offset <= 5; offset += 1) {
+      const queries: number[] = [];
+      for (let attempt = 1, due = PAYMENT_RECONCILE_MIN_AGE_MS; attempt <= PAYMENT_RECONCILE_MAX_ATTEMPTS; attempt += 1) {
+        const ran = Math.ceil((due - offset * MINUTE) / (5 * MINUTE)) * 5 * MINUTE + offset * MINUTE;
+        queries.push(ran);
+        due = ran + paymentReconcileDelayMs(attempt);
+      }
+      for (let late = 0; late <= 5; late += 1) {
+        const released = INVENTORY_RESERVATION_TTL_MS + late * MINUTE;
+        const lastPayable = released + PAYUNI_TRADE_EXPIRE_SEC * 1000 + PAYMENT_NOTIFY_GRACE_MS;
+        expect(queries.some((query) => query >= lastPayable && query < released + REPAY_CONFIRMATION_WINDOW_MS)).toBe(true);
+      }
+    }
+  });
+});
+
+describe("buyerRepayDecision", () => {
+  it.each([
+    ["at the moment the checkout closed", 0, "confirming"],
+    ["one millisecond before the window ends", REPAY_CONFIRMATION_WINDOW_MS - 1, "confirming"],
+    ["exactly when the window ends", REPAY_CONFIRMATION_WINDOW_MS, "retry"],
+    ["days later", 3 * 24 * 60 * MINUTE, "retry"],
+  ] as const)("expired order %s", (_label, offset, expected) => {
+    expect(buyerRepayDecision(facts(), at(offset))).toBe(expected);
+  });
+
+  it("lets a buyer retry at once when the provider said the payment failed", () => {
+    expect(buyerRepayDecision(facts({ orderStatus: "payment_failed", paymentStatus: "failed" }), at(0))).toBe("retry");
+  });
+
+  it.each(["payment_failed", "expired"])("keeps a %s order waiting while a paid notification has no outcome, even past the window", (orderStatus) => {
+    expect(buyerRepayDecision(facts({ orderStatus, awaitingPaidOutcome: true }), at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toBe("confirming");
+  });
+
+  it("lets waiting for a paid notification win over an earlier provider-expired answer", () => {
+    expect(buyerRepayDecision(facts({ awaitingPaidOutcome: true, confirmedUnpaid: true }), at(0))).toBe("confirming");
+  });
+
+  it("does not wait when nothing can have been paid", () => {
+    expect(buyerRepayDecision(facts({ confirmedUnpaid: true }), at(0))).toBe("retry");
+    expect(buyerRepayDecision(facts({ providerName: "demo" }), at(0))).toBe("retry");
+  });
+
+  it.each(["paid", "partially_refunded", "refunded"])("never offers a payment while the payment itself is already %s", (paymentStatus) => {
+    expect(buyerRepayDecision(facts({ paymentStatus }), at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toBe("confirming");
+  });
+
+  it.each(["payment_failed", "expired"])("leaves an oversold %s order to its own presentation", (orderStatus) => {
+    expect(buyerRepayDecision(facts({ orderStatus, hasOversoldEvent: true, paymentStatus: "paid", awaitingPaidOutcome: true }), at(0))).toBe("none");
+  });
+
+  it.each(["paid", "pending_payment", "cancelled", "partially_refunded", "refunded"])("offers nothing for a %s order", (orderStatus) => {
+    expect(buyerRepayDecision(facts({ orderStatus, awaitingPaidOutcome: true }), at(0))).toBe("none");
+  });
+});
+
+function row(overrides: Record<string, unknown> = {}, payment: Record<string, unknown> | null = {}) {
+  return {
+    id: "order-a", vendorId: "vendor-a", status: "expired", createdAt: at(-30 * MINUTE), events: [],
+    primaryPaymentTransaction: payment && {
+      id: "payment-a", vendorId: "vendor-a", providerName: "payuni", orderNumber: "CD-A", grossAmountCents: 1000, currency: "TWD",
+      createdAt: at(-30 * MINUTE), status: "expired",
+      inventoryReservation: { expiresAt: closedAt, releasedAt: at(4 * MINUTE) }, pendingReconciliation: null, ...payment,
+    },
+    ...overrides,
+  };
+}
+
+function database(rows: unknown[], events: { paid?: unknown[]; manual?: unknown[] } = {}, credits: unknown[] = []) {
+  return {
+    commerceOrder: { findMany: vi.fn(async () => rows) },
+    webhookEvent: { findMany: vi.fn(async ({ where }: { where: { eventType?: string } }) => (where.eventType === "paid" ? events.paid : events.manual) ?? []) },
+    postPurchaseCredit: { findMany: vi.fn(async () => credits) },
+  };
+}
+
+const order = { id: "order-a", vendorId: "vendor-a", status: "expired", events: [] };
+const manual = (reason: string, vendorId = "vendor-a") => ({ vendorId, payload: { reconciliation: { reason, matchedTransaction: "payment-a" } } });
+async function decide(db: ReturnType<typeof database>, now = at(0)) {
+  return (await loadBuyerRepayDecisions(db as never, [order], now)).get("order-a");
+}
+
+describe("loadBuyerRepayDecisions", () => {
+  it("reads nothing when no order ended unpaid", async () => {
+    const db = database([]);
+    const result = await loadBuyerRepayDecisions(db as never, [
+      { ...order, status: "paid" }, { ...order, status: "pending_payment" }, { ...order, events: [{ id: "oversold" }] },
+    ], at(0));
+    expect(result.size).toBe(0);
+    expect(db.commerceOrder.findMany).not.toHaveBeenCalled();
+    expect(db.webhookEvent.findMany).not.toHaveBeenCalled();
+  });
+
+  it("counts from the real release, not the reservation deadline it ran late for", async () => {
+    const db = database([row()]);
+    expect(await decide(db, at(4 * MINUTE + REPAY_CONFIRMATION_WINDOW_MS - 1))).toBe("confirming");
+    expect(await decide(db, at(4 * MINUTE + REPAY_CONFIRMATION_WINDOW_MS))).toBe("retry");
+  });
+
+  it("falls back to the reservation length after checkout when there is no reservation or payment", async () => {
+    for (const payment of [null, { inventoryReservation: null }]) {
+      const db = database([row({}, payment)]);
+      expect(await decide(db, at(REPAY_CONFIRMATION_WINDOW_MS - 1))).toBe("confirming");
+      expect(await decide(db, at(REPAY_CONFIRMATION_WINDOW_MS))).toBe("retry");
+    }
+  });
+
+  it("trusts the order status it reads, not the one the page read earlier", async () => {
+    expect(await decide(database([row({ status: "paid" }, { status: "paid" })]))).toBe("none");
+  });
+
+  it("releases an order the reconciler closed on PayUni's signed expiry, and only that outcome", async () => {
+    expect(await decide(database([row({}, { pendingReconciliation: { status: "closed", lastOutcome: "provider_expired" } })]))).toBe("retry");
+    for (const pendingReconciliation of [
+      { status: "active", lastOutcome: "not_found" }, { status: "active", lastOutcome: "provider_pending" }, { status: "closed", lastOutcome: "not_found" },
+      { status: "active", lastOutcome: "provider_expired" },
+    ]) expect(await decide(database([row({}, { pendingReconciliation })]))).toBe("confirming");
+  });
+
+  const later = at(10 * REPAY_CONFIRMATION_WINDOW_MS);
+  it("waits for finance on a collection the system refused to apply, however long it takes", async () => {
+    for (const reason of ["payment_type_not_allowed", "amount_mismatch", "query_attempts_exhausted"]) {
+      expect(await decide(database([row()], { manual: [manual(reason)] }), later)).toBe("confirming");
+    }
+  });
+
+  it("does not wait for records that say no money was received", async () => {
+    expect(await decide(database([row()], { manual: [manual("trade_expired")] }))).toBe("retry");
+    expect(await decide(database([row()], { manual: [manual("provider_pending_exhausted")] }), later)).toBe("retry");
+    // Another open record for the same payment still wins.
+    expect(await decide(database([row()], { manual: [manual("trade_expired"), manual("amount_mismatch")] }), later)).toBe("confirming");
+  });
+
+  it("ignores a manual record of another vendor or without a payment", async () => {
+    const foreign = [manual("amount_mismatch", "vendor-b"), { vendorId: null, payload: manual("amount_mismatch").payload }, { vendorId: "vendor-a", payload: null }];
+    expect(await decide(database([row()], { manual: foreign }), later)).toBe("retry");
+  });
+
+  it("binds every read to the order's vendor", async () => {
+    const db = database([row()]);
+    await decide(db);
+    expect(db.commerceOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { OR: [{ vendorId: "vendor-a", id: "order-a" }] } }));
+    expect(db.webhookEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {
+      status: "needs_manual_reconciliation",
+      OR: [{ vendorId: "vendor-a", payload: { path: ["reconciliation", "matchedTransaction"], equals: "payment-a" } }],
+    } }));
+  });
+});
+
+describe("sourceOrdersWithAddOnConfirming", () => {
+  const credit = { vendorId: "vendor-a", sourceOrderId: "source-a", targetOrderId: "order-a" };
+  const source = [{ vendorId: "vendor-a", id: "source-a" }];
+
+  it("names the source order while its released add-on may have been paid, and not after", async () => {
+    const db = database([row()], {}, [credit]);
+    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set(["source-a"]));
+    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(2 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set());
+    expect(db.postPurchaseCredit.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { releasedAt: { not: null }, OR: [{ vendorId: "vendor-a", sourceOrderId: "source-a" }] },
+    }));
+  });
+
+  it("reads no order without a released add-on, and nothing without a source", async () => {
+    const db = database([row()]);
+    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set());
+    expect(db.commerceOrder.findMany).not.toHaveBeenCalled();
+    await sourceOrdersWithAddOnConfirming(db as never, [], at(0));
+    expect(db.postPurchaseCredit.findMany).toHaveBeenCalledOnce();
+  });
+});

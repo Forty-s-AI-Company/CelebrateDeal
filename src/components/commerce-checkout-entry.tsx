@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import Image from "next/image";
 import { FullPageLink } from "@/components/full-page-link";
 import { CommerceCheckoutForm, type CommerceCheckoutFormProps } from "@/components/commerce-checkout-form";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
 import {
   clearCheckoutIdempotencyKey,
@@ -29,9 +31,19 @@ function formatPrice(priceCents: number, currency: string) {
   return formatCurrency(priceCents, currency);
 }
 type State =
-  | { kind: "loading" | "unavailable" | "finished" | "error" }
+  | { kind: "loading" | "unavailable" | "finished" | "confirming" | "error" }
   | { kind: "current"; normalPurchase?: boolean }
   | { kind: "recovered"; terms: Recovery };
+
+/** Whether a refused recovery says the original payment is still being confirmed (PAY-09). */
+async function refusedWhileConfirming(response: Response) {
+  try {
+    const body: unknown = await response.json();
+    return typeof body === "object" && body !== null && "code" in body && body.code === PAYMENT_CONFIRMING_CODE;
+  } catch {
+    return false;
+  }
+}
 
 function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout }: {
   state: State;
@@ -47,6 +59,7 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   </>;
   if (state.kind === "loading") return <p role="status" className="text-sm text-slate-600">正在檢查是否有可恢復的訂單…</p>;
   if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查</button></div>;
+  if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice /><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
   if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
   return <div role="status" className="space-y-3 text-sm text-slate-700"><p>目前無法建立新訂單，也找不到這個瀏覽器先前建立的待付款訂單。</p>{externalCheckoutUrl ? <a className="font-semibold text-blue-700 underline" href={externalCheckoutUrl}>前往商家指定的結帳頁</a> : null}</div>;
 }
@@ -118,7 +131,8 @@ export function CommerceCheckoutEntry({
           return;
         }
         if (response.status === 409) {
-          setState({ kind: "finished" });
+          const confirming = await refusedWhileConfirming(response);
+          if (!cancelled) setState({ kind: confirming ? "confirming" : "finished" });
           return;
         }
         const parsed = response.ok ? CommerceCheckoutRecoveryResponseSchema.safeParse(await response.json()) : null;

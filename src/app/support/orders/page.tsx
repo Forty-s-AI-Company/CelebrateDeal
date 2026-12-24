@@ -4,6 +4,9 @@ import { cookies } from "next/headers";
 
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Card } from "@/components/ui";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { PAYMENT_CONFIRMING_LABEL } from "@/lib/buyer-repay-copy";
+import { loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -36,6 +39,8 @@ export default async function BuyerOrdersPage() {
   const sorted = [...grants].sort((left, right) => right.order.createdAt.getTime() - left.order.createdAt.getTime());
   // A7 review M-2: oversold payments finance closed as refunded at the provider.
   const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), grants.map((grant) => grant.order));
+  // PAY-09: an order that ended unpaid here while the buyer may have paid.
+  const repayDecisions = await loadBuyerRepayDecisions(getDb(), grants.map((grant) => grant.order), new Date());
 
   return (
     <PublicPolicyShell>
@@ -58,6 +63,7 @@ export default async function BuyerOrdersPage() {
               // A7: collected for stock that sold out first; refunded on the payment, not the order.
               const view = oversoldOrderView(grant.order, closedAtProvider.has(grant.order.primaryPaymentTransactionId ?? ""));
               const oversold = view?.state ?? null;
+              const confirming = repayDecisions.get(grant.order.id) === "confirming";
               return (
               <Card key={grant.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -65,8 +71,8 @@ export default async function BuyerOrdersPage() {
                     <h2 className="font-semibold text-slate-950">{grant.order.vendor.name}</h2>
                     <p className="mt-1 text-sm text-slate-600">訂單 {grant.order.orderNumber} · {grant.order.buyerMaskedEmail}</p>
                   </div>
-                  <span className={`rounded-full px-3 py-1 text-xs font-semibold ${oversold === "pending_refund" ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700"}`}>
-                    {oversold ? oversoldBuyerPresentation(oversold, grant.order.status).label : statusLabels[grant.order.status] ?? "訂單處理中"}
+                  <span className={`rounded-full px-3 py-1 text-xs font-semibold ${oversold === "pending_refund" || confirming ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700"}`}>
+                    {oversold ? oversoldBuyerPresentation(oversold, grant.order.status).label : confirming ? PAYMENT_CONFIRMING_LABEL : statusLabels[grant.order.status] ?? "訂單處理中"}
                   </span>
                 </div>
                 <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
@@ -74,6 +80,7 @@ export default async function BuyerOrdersPage() {
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{view ? oversoldRefundText(view, (cents) => formatAmount(cents, grant.order.currency)) : formatAmount(grant.order.refundedAmountCents, grant.order.currency)}</dd></div>
                 </dl>
                 {oversold ? <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{oversoldBuyerPresentation(oversold, grant.order.status).message}</p> : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" /> : null}
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
                   <Link href={`/support/orders/${encodeURIComponent(grant.id)}`} className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看商品與履約進度 →</Link>
                   <Link href="/support/requests" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看客服案件 →</Link>

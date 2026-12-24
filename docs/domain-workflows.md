@@ -603,6 +603,25 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 同一筆訂單的已付款通知還在等重試時，若又成功處理到一筆付款失敗通知（`failed`，或補單查到失敗），`applyPaymentInventoryTransition` 仍會釋放這筆保留，不受這裡的 hold 影響（審查列為後續；PayUni 會不會在 paid 之後對同一個 `MerTradeNo` 送失敗未驗證）。
   - webhook-retry job 不會把停在 `received` 的已付款事件轉成 `failed`；PayUni 不再重送、補單又沒開時，只能等 72 小時上限（後續可讓 job 回收並告警）。
 
+### 訂單逾期後先確認付款結果，再提供重新付款（PAY-09，A19-01）
+
+`expired` 只代表我們的庫存保留到期，不代表買家沒付款：PayUni 的通知可能遺失或還在重試。以前買家頁面一逾期就顯示「重新付款」，已付款的買家可能付第二次。現在所有會引導買家再付一次的入口都問同一個純函式 `buyerRepayDecision`（`src/lib/buyer-repay-guard.ts`），結果只有三種：`none`（不提供付款）、`confirming`（請買家先不要重複付款，並提供客服）、`retry`（可以重新付款）。
+
+- **判斷順序**：
+  1. 訂單不是 `payment_failed`／`expired`，或有 `payment.oversold` 事件 → `none`（售完由〈付款後商品已售完〉的呈現處理）。
+  2. 有等待處理的已付款通知（同一套 A17 比對 `findPaymentsAwaitingPaidWebhook`），或有開啟中、可能已收款的人工對帳事件（同商家、`matchedTransaction` 是這筆交易；`trade_expired` 與 `provider_pending_exhausted` 代表沒收到款項，不算）→ `confirming`，不受確認期限制，`payment_failed` 也一樣。
+  3. 交易本身已收款但訂單沒有轉 `paid` → `confirming`。
+  4. `payment_failed`（金流明確回失敗）→ `retry`，立即可重試。
+  5. `expired` 且確定沒付款 → `retry`：PayUni 已驗章回覆逾期（`trade_expired` 事件，或補單 `closed / provider_expired`），或 `demo` provider（沒有遠端交易）。
+  6. 其他 `expired` → 確認期內 `confirming`，之後 `retry`，並附「若你已完成付款，請先聯絡我們確認，不要重複付款。」
+- **確認期 80 分鐘**（`REPAY_CONFIRMATION_WINDOW_MS`，從保留實際釋放時間 `InventoryReservation.releasedAt` 起算，約為結帳後 1 小時 50 分）＝付款頁期限 10 分鐘（釋放前一刻仍可能拿到舊表單）＋通知餘裕 10 分鐘＋補單在這個時段最長的查詢間隔 1 小時（`paymentReconcileDelayMs(3)`；補單約在結帳後 15、30、60、120 分鐘查詢）。所以確認期內一定有一次補單查詢晚於買家最後可能付款的時間；`buyer-repay-guard.test.ts` 用實際的補單間隔鎖住這一點，改任何一個常數都會重新推導。補單間隔在 `src/lib/payment-reconcile-schedule.ts`。
+- **套用的入口**：`/checkout/result`（重新付款、恢復加購）；`/support/orders` 與 `/support/orders/<grantId>`（沒有付款按鈕，但不再只寫「付款逾期」）；結帳頁的「上次的訂單」與 `/checkout/recover/<grantId>`（`POST /api/payments/checkout/recovery` 回 409 `PAYMENT_CONFIRMING`，畫面不顯示「確認後開始新訂單」）；購買後加購（前一筆 PayUni 加購逾期會釋放抵扣，加購會再次出現）：結果頁不顯示加購連結、`/checkout/offer` 顯示確認中、`POST /api/checkout/upsell` 的 `accept` 回 409。
+- **只讀、綁商家**：訂單來自買家 grant（或結帳自己的 key），每個查詢都再綁 `(vendorId, orderId)`；不寫入、不改訂單或金額。
+- **限制**：
+  - 這是引導，不是禁止付款：買家從商品頁、直播或到達頁重新開始結帳，仍可建立新訂單。
+  - Production 沒開 `PAYMENT_RECONCILE_ENABLED` 時，遺失的通知不會被查到，確認期過後只剩提醒文字。釋放 job 若延遲超過約 1 小時，補單的查詢間隔已拉長到 2 小時，確認期內不保證有一次查詢。
+  - 真的沒付款的買家也要等確認期過後，才會在這些頁面看到重新付款。
+
 ### 售完退款與月結（A9-01）
 
 售完（含 A8-04 已取消訂單收到付款）的款項在收款當月先算成商家營收、金流費與平台費算成商家成本，退款時再扣回。A9-01 讓三種結束方式（平台 PayUni 退款、PayUni 自己送來的全額退款通知、以「已在金流後台全額退款」結案）對商家的月結結果相同，並在退款記帳前擋下月結鎖定。退款記在哪個月份維持 D-32／F-039（審查 MAJOR-1 選 B，主對話 2026-12-09）：記帳當月、跳過已鎖定的月份，不改記到收款月份。

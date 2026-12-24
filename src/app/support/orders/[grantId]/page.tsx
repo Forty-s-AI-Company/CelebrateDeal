@@ -5,6 +5,9 @@ import { notFound } from "next/navigation";
 
 import { PublicPolicyShell } from "@/components/public-policy";
 import { Badge, Card } from "@/components/ui";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { PAYMENT_CONFIRMING_LABEL } from "@/lib/buyer-repay-copy";
+import { loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import { resolveBuyerOrderDetail } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
@@ -165,6 +168,8 @@ export default async function BuyerOrderDetailPage({ params }: {
   const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), [order]);
   const view = oversoldOrderView(order, closedAtProvider.has(order.primaryPaymentTransactionId ?? ""));
   const oversold = view?.state ?? null;
+  // PAY-09: the order ended unpaid here while the buyer may have paid.
+  const confirming = (await loadBuyerRepayDecisions(getDb(), [order], now)).get(order.id) === "confirming";
   const refundedText = view
     ? oversoldRefundText(view, (cents) => formatAmount(cents, order.currency))
     : formatAmount(order.refundedAmountCents, order.currency);
@@ -182,8 +187,8 @@ export default async function BuyerOrderDetailPage({ params }: {
           {oversold ? (
             <Badge tone={oversold === "pending_refund" ? "orange" : "gray"}>{oversoldBuyerPresentation(oversold, order.status).label}</Badge>
           ) : (
-            <Badge tone={order.status === "paid" ? "green" : order.status === "pending_payment" || order.status === "partially_refunded" ? "orange" : "gray"}>
-              {orderStatusLabels[order.status] ?? "訂單處理中"}
+            <Badge tone={order.status === "paid" ? "green" : confirming || order.status === "pending_payment" || order.status === "partially_refunded" ? "orange" : "gray"}>
+              {confirming ? PAYMENT_CONFIRMING_LABEL : orderStatusLabels[order.status] ?? "訂單處理中"}
             </Badge>
           )}
         </div>
@@ -193,6 +198,8 @@ export default async function BuyerOrderDetailPage({ params }: {
             {oversoldBuyerPresentation(oversold, order.status).message}
           </p>
         ) : null}
+
+        {confirming ? <PaymentConfirmingNotice className="mt-6" /> : null}
 
         <Card className="mt-6">
           <h2 className="font-semibold text-slate-950">付款與退款摘要</h2>

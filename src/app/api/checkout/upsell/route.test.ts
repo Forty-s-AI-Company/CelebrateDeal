@@ -13,7 +13,10 @@ const mocks = vi.hoisted(() => ({
   csrf: vi.fn(),
   transaction: vi.fn(),
   vendorFindFirst: vi.fn(),
+  addOnConfirming: vi.fn(),
 }));
+
+vi.mock("@/lib/buyer-repay-guard", () => ({ sourceOrdersWithAddOnConfirming: mocks.addOnConfirming }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
 vi.mock("@/lib/api-security", () => ({ requireSameOriginRequest: mocks.boundary, readJsonBody: mocks.readJson }));
@@ -38,6 +41,7 @@ function request(csrf: string | null = "synthetic-csrf") {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.boundary.mockReturnValue(null);
+  mocks.addOnConfirming.mockResolvedValue(new Set());
   mocks.vendorFindFirst.mockResolvedValue({ id: "vendor-1" });
   mocks.csrf.mockResolvedValue(true);
   mocks.transaction.mockImplementation(async callback => callback({ commerceOrderEvent: { createMany: mocks.eventCreate } }));
@@ -96,6 +100,21 @@ describe("post-purchase upsell route", () => {
     await expect(response.json()).resolves.toEqual({
       checkoutHref: "/checkout/vendor-1/offer-product-1?postPurchase=1&postPurchaseToken=signed-handoff",
     });
+  });
+
+  it("does not sell the add-on again while its earlier payment may have been made, but still records a decline (PAY-09)", async () => {
+    mocks.addOnConfirming.mockResolvedValue(new Set(["order-1"]));
+    const refused = await POST(request());
+    expect(refused.status).toBe(409);
+    expect(refused.headers.get("cache-control")).toBe("private, no-store");
+    expect(await refused.json()).toMatchObject({ code: "PAYMENT_CONFIRMING" });
+    expect(mocks.addOnConfirming).toHaveBeenCalledWith(expect.anything(), [{ vendorId: "vendor-1", id: "order-1" }], expect.any(Date));
+    expect(mocks.eventCreate).not.toHaveBeenCalled();
+    expect(mocks.issueToken).not.toHaveBeenCalled();
+
+    mocks.readJson.mockResolvedValue({ grantId: "grant-1", decision: "decline", kind: "upsell" });
+    expect((await POST(request())).status).toBe(200);
+    expect(mocks.issueToken).not.toHaveBeenCalled();
   });
 
   it("does not issue a handoff when the browser grant has no paid source order", async () => {

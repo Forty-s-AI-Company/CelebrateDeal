@@ -34,6 +34,7 @@ import {
   reopenClosedManualReconciliationEvent,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { processPaymentWebhook, type PaymentWebhookExpectedScope, type PaymentWebhookPayloadInput } from "@/lib/payment-webhooks";
+import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
 import { redactedJsonSnapshot } from "@/lib/redaction";
 import { reportWebhookRetryAlert } from "@/lib/webhook-retry";
 
@@ -68,6 +69,10 @@ import { reportWebhookRetryAlert } from "@/lib/webhook-retry";
  * across vendors, and starts no new query after its deadline.
  */
 
+// The back-off lives in its own import-free module: buyer pages derive their
+// "do not pay again yet" window from it (buyer-repay-guard.ts).
+export { paymentReconcileDelayMs };
+
 export const PAYMENT_RECONCILE_PROVIDER = "payuni";
 /** Opt-in switch: the job does nothing unless the deployment sets this to "true". */
 export const PAYMENT_RECONCILE_ENABLED_ENV = "PAYMENT_RECONCILE_ENABLED";
@@ -86,17 +91,9 @@ export const PAYMENT_RECONCILE_QUERY_TIMEOUT_MS = 10_000;
  * happens about 52 hours after checkout, inside PAYMENT_RECONCILE_MAX_AGE_MS.
  */
 export const PAYMENT_RECONCILE_MAX_ATTEMPTS = 10;
-const PAYMENT_RECONCILE_BASE_DELAY_MS = 15 * 60_000;
-const PAYMENT_RECONCILE_MAX_DELAY_MS = 12 * 60 * 60_000;
 const ACTOR_LABEL = "job:payment-reconcile";
 /** Local states with no provider decision yet; `expired` is the local reservation timeout (a late paid is still accepted). */
 const RECONCILABLE_STATUSES = [...RECOVERABLE_PAYMENT_STATUSES];
-
-/** Wait after the n-th claimed query: 15 min, 30 min, 1 h, 2 h, ... capped at 12 h. */
-export function paymentReconcileDelayMs(attempts: number) {
-  const exponent = Math.max(0, Math.min(attempts - 1, 16));
-  return Math.min(PAYMENT_RECONCILE_BASE_DELAY_MS * 2 ** exponent, PAYMENT_RECONCILE_MAX_DELAY_MS);
-}
 
 export function paymentReconcileEnabled(env: Readonly<Record<string, string | undefined>> = process.env) {
   return env[PAYMENT_RECONCILE_ENABLED_ENV]?.trim() === "true";

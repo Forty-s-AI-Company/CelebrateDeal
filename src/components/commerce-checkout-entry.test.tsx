@@ -54,6 +54,18 @@ describe("CommerceCheckoutEntry", () => {
     expect(container.querySelector("[data-recovery]")?.hasAttribute("data-sale")).toBe(false);
   });
 
+  it("offers no new order while the original payment is being confirmed (PAY-09)", async () => {
+    window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
+    saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "x", code: "PAYMENT_CONFIRMING" }) }));
+    await act(async () => { root.render(<CommerceCheckoutEntry current={{ vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" }} />); });
+    expect(container.textContent).toContain("正在確認付款結果，請先不要重複付款");
+    expect(container.querySelector('a[href="/support/requests"]')).toBeTruthy();
+    expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+  });
+
   it("loads the original fields for a pending recovery instead of the edited catalog fields", async () => {
     window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
     saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, {

@@ -50,6 +50,25 @@ describe("buyer orders page", () => {
     expect(html).not.toContain("buyerEncryptedEnvelope");
   });
 
+  it("tells the buyer of a just expired order not to pay again while the result is confirmed (PAY-09)", async () => {
+    const base = grant();
+    const closedAt = new Date(Date.now() - 60_000);
+    const findMany = vi.fn(async () => [{
+      id: "order-expired", vendorId: "vendor-1", status: "expired", createdAt: closedAt, events: [],
+      primaryPaymentTransaction: {
+        id: "payment-1", vendorId: "vendor-1", providerName: "payuni", orderNumber: "CD-SAFE-002", grossAmountCents: 168000, currency: "TWD",
+        createdAt: closedAt, status: "expired", inventoryReservation: { expiresAt: closedAt, releasedAt: closedAt }, pendingReconciliation: null,
+      },
+    }]);
+    mocks.getDb.mockReturnValue({ webhookEvent: { findMany: mocks.webhookFindMany }, commerceOrder: { findMany } });
+    mocks.resolveBuyerSupportGrants.mockResolvedValue([{ ...base, order: { ...base.order, id: "order-expired", vendorId: "vendor-1", status: "expired", refundedAmountCents: 0, events: [] } }]);
+    const html = renderToStaticMarkup(await BuyerOrdersPage());
+    expect(html).toContain("正在確認付款結果，請先不要重複付款");
+    expect(html).toContain("付款結果確認中</span>");
+    expect(html).not.toContain("付款逾期");
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { OR: [{ vendorId: "vendor-1", id: "order-expired" }] } }));
+  });
+
   it("labels an oversold order honestly and shows the payment's refund (A7 PR ③)", async () => {
     const base = grant();
     mocks.resolveBuyerSupportGrants.mockResolvedValue([
