@@ -8,6 +8,7 @@ import { findPaymentsAwaitingPaidWebhook, PAID_WEBHOOK_HOLD_PAYMENT_SELECT } fro
 import { COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } from "@/lib/oversold-payment-state";
 import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
 import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
+import { postPurchaseSourceLapsed, postPurchaseSourceLapseSelect } from "@/lib/post-purchase-upsell-access";
 
 /**
  * PAY-09: whether a buyer may be led to pay again for an order that ended
@@ -17,8 +18,9 @@ import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-recon
  * the checkout page's saved order, add-on recovery and the post-purchase
  * offer) asks `buyerRepayDecision`, so they never disagree.
  *
- * This module only reads. It decides what a page offers; it never refuses a
- * checkout, and a payment made anyway is still booked or refunded as before.
+ * This module only reads. It decides what a page offers and whether an old
+ * payment form is handed out again; it never refuses a new checkout, and a
+ * payment made anyway is still booked or refunded as before.
  */
 
 /**
@@ -26,8 +28,8 @@ import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-recon
  * the buyer is asked to wait. Derived from the payment timeline, not chosen:
  *
  * 1. PAYUNI_TRADE_EXPIRE_SEC: the checkout API replays the stored PayUni form
- *    while the payment is pending, so a form opened just before the release
- *    can still be paid until its own deadline;
+ *    until the reservation's deadline (`loadPendingCheckoutHold`), so a form
+ *    opened just before the release can still be paid until its own deadline;
  * 2. PAYMENT_NOTIFY_GRACE_MS: card authorisation and notification delivery;
  * 3. paymentReconcileDelayMs(3): then the reconciler must have asked PayUni at
  *    least once more. Its queries run about 15, 30, 60 and 120 minutes after
@@ -169,6 +171,17 @@ async function openManualReconciliations(db: DecisionDb, payments: readonly Repa
   return { mayBeCollected, providerExpired, lookupUnresolved };
 }
 
+/** What says that one of these payments was made although its result is not booked. */
+async function loadPaymentEvidence(db: DecisionDb, payments: readonly RepayPayment[], now: Date) {
+  const [awaitingWebhook, manual] = await Promise.all([
+    // Without the stock hold's 72-hour limit: an unprocessed paid notification
+    // stays evidence of a payment for as long as it has no outcome.
+    findPaymentsAwaitingPaidWebhook(db, payments, now, { maxIdleMs: null }),
+    openManualReconciliations(db, payments),
+  ]);
+  return { manual, awaitingPaidOutcome: (paymentId: string) => awaitingWebhook.has(paymentId) || manual.mayBeCollected.has(paymentId) };
+}
+
 function checkoutClosedAt(order: RepayOrder) {
   const reservation = order.primaryPaymentTransaction?.inventoryReservation;
   // Orders only expire through their reservation; the fallback is that same deadline.
@@ -198,6 +211,29 @@ export async function loadBuyerRepayDecisions(db: DecisionDb, orders: readonly O
   return loadDecisions(db, candidates, now);
 }
 
+/**
+ * Whether the stored payment form of a still pending checkout must not be
+ * handed out again (A20-06); null means it may. A payment stays `pending`
+ * after its deadline until the release job runs, and for as long as a paid
+ * notification or a reconciliation holds its stock. The form would then let
+ * the buyer pay for an order that is over, or pay for a second time.
+ *
+ * The caller found this pending payment by the checkout's own key; the read
+ * is bound to the order's vendor again.
+ */
+export async function loadPendingCheckoutHold(db: DecisionDb, { vendorId, id }: OrderRef, now: Date): Promise<BuyerRepay | null> {
+  const [order] = await db.commerceOrder.findMany({ where: { vendorId, id }, select: repayOrderSelect, take: 1 });
+  const payment = order?.primaryPaymentTransaction;
+  const evidence: BuyerRepay = { decision: "confirming_evidence", repurchaseHref: null };
+  // The payment just changed (or cannot be read): the next lookup answers from its new state.
+  if (!order || !payment || payment.status !== "pending") return evidence;
+  if (payment.providerName === LOCAL_ONLY_PROVIDER) return null;
+  if ((await loadPaymentEvidence(db, [payment], now)).awaitingPaidOutcome(payment.id)) return evidence;
+  // Same instant as the release job's own condition, so the answer does not depend on when that job runs.
+  if (checkoutClosedAt(order) > now) return null;
+  return { decision: "confirming_window", repurchaseHref: repurchaseHref(order, "confirming_window") };
+}
+
 async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Date) {
   const decisions = new Map<string, BuyerRepay>();
   if (refs.length === 0) return decisions;
@@ -206,12 +242,7 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
     select: repayOrderSelect,
   });
   const payments = rows.flatMap((row) => row.primaryPaymentTransaction ? [row.primaryPaymentTransaction] : []);
-  const [awaitingWebhook, manual] = await Promise.all([
-    // Without the stock hold's 72-hour limit: an unprocessed paid notification
-    // stays evidence of a payment for as long as it has no outcome.
-    findPaymentsAwaitingPaidWebhook(db, payments, now, { maxIdleMs: null }),
-    openManualReconciliations(db, payments),
-  ]);
+  const { awaitingPaidOutcome, manual } = await loadPaymentEvidence(db, payments, now);
   for (const row of rows) {
     const payment = row.primaryPaymentTransaction;
     const reconciliation = payment?.pendingReconciliation;
@@ -220,7 +251,7 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
       hasOversoldEvent: row.events.length > 0,
       paymentStatus: payment?.status ?? null,
       providerName: payment?.providerName ?? null,
-      awaitingPaidOutcome: Boolean(payment && (awaitingWebhook.has(payment.id) || manual.mayBeCollected.has(payment.id))),
+      awaitingPaidOutcome: Boolean(payment && awaitingPaidOutcome(payment.id)),
       lookupUnresolved: Boolean(payment && manual.lookupUnresolved.has(payment.id)),
       confirmedUnpaid: Boolean(payment && (manual.providerExpired.has(payment.id)
         || (reconciliation?.status === "closed" && reconciliation.lastOutcome === "provider_expired"))),
@@ -232,22 +263,37 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
 }
 
 /**
+ * Why a source order's add-on is not offered:
+ * - `confirming`: the earlier add-on payment is being confirmed;
+ * - `ended`: nothing says it was paid, and the source can no longer fund an
+ *   add-on anyway, so asking the buyer to wait would promise nothing.
+ */
+export type AddOnHold = "confirming" | "ended";
+
+/**
  * The paid source orders whose earlier add-on checkout ended unpaid here but
  * may have been paid. Its credit was returned, so the add-on would be offered
  * again and the buyer could pay for it twice. Both confirming states count:
  * an add-on is an extra offer, so waiting costs the buyer nothing.
  */
-export async function sourceOrdersWithAddOnConfirming(
+export async function sourceOrderAddOnHolds(
   db: DecisionDb & { postPurchaseCredit: Pick<Prisma.TransactionClient["postPurchaseCredit"], "findMany"> },
   sources: readonly OrderRef[],
   now: Date,
 ) {
-  if (sources.length === 0) return new Set<string>();
+  const holds = new Map<string, AddOnHold>();
+  if (sources.length === 0) return holds;
   const credits = await db.postPurchaseCredit.findMany({
     // An unreleased credit already keeps the add-on from being offered.
     where: { releasedAt: { not: null }, OR: sources.map(({ vendorId, id }) => ({ vendorId, sourceOrderId: id })) },
-    select: { vendorId: true, sourceOrderId: true, targetOrderId: true },
+    select: { vendorId: true, sourceOrderId: true, targetOrderId: true, sourceOrder: { select: postPurchaseSourceLapseSelect } },
   });
   const decisions = await loadDecisions(db, credits.map(({ vendorId, targetOrderId }) => ({ vendorId, id: targetOrderId })), now);
-  return new Set(credits.filter((credit) => isRepayConfirming(decisions.get(credit.targetOrderId))).map((credit) => credit.sourceOrderId));
+  for (const credit of credits) {
+    const repay = decisions.get(credit.targetOrderId);
+    if (!isRepayConfirming(repay) || holds.get(credit.sourceOrderId) === "confirming") continue;
+    const ended = repay?.decision !== "confirming_evidence" && postPurchaseSourceLapsed(credit.sourceOrder, now);
+    holds.set(credit.sourceOrderId, ended ? "ended" : "confirming");
+  }
+  return holds;
 }

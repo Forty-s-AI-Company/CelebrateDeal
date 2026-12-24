@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { getDb } from "@/lib/db";
-import { REPAY_CONFIRMATION_WINDOW_MS, sourceOrdersWithAddOnConfirming } from "@/lib/buyer-repay-guard";
+import { REPAY_CONFIRMATION_WINDOW_MS, sourceOrderAddOnHolds } from "@/lib/buyer-repay-guard";
 import { BUYER_SUPPORT_COOKIE_PREFIX, issueBuyerSupportGrant } from "@/lib/buyer-support-access";
 import { createCommerceOrderForCheckout, reconcileCommerceOrderPaymentTransition, reconcileCommerceOrderRefund } from "@/lib/commerce-orders";
 import { createReservedPaymentTransaction, failPendingCheckoutAndReleaseInventory,
@@ -536,14 +536,14 @@ describe("released post-purchase credit", () => {
     const first = await upgrade(input, { providerName: "payuni" });
     const source = { vendorId: input.vendor.id, id: input.orderId };
     const releasedAt = new Date(Date.now() + 31 * 60_000);
-    expect(await sourceOrdersWithAddOnConfirming(db, [source], releasedAt)).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db, [source], releasedAt)).toEqual(new Map());
     await releaseExpiredInventoryReservations(100, releasedAt);
     const target = await db.commerceOrder.findUniqueOrThrow({ where: { id: first.targetOrderId } });
     expect(target.status).toBe("expired");
     const sources = [source, { vendorId: other.vendor.id, id: other.orderId }];
-    expect(await sourceOrdersWithAddOnConfirming(db, sources, releasedAt)).toEqual(new Set([input.orderId]));
-    expect(await sourceOrdersWithAddOnConfirming(db, [{ vendorId: other.vendor.id, id: input.orderId }], releasedAt)).toEqual(new Set());
-    expect(await sourceOrdersWithAddOnConfirming(db, sources, new Date(releasedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db, sources, releasedAt)).toEqual(new Map([[input.orderId, "confirming"]]));
+    expect(await sourceOrderAddOnHolds(db, [{ vendorId: other.vendor.id, id: input.orderId }], releasedAt)).toEqual(new Map());
+    expect(await sourceOrderAddOnHolds(db, sources, new Date(releasedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Map());
   });
 
   it("never delivers a released credit on a late payment and never invalidates it on source refund", async () => {

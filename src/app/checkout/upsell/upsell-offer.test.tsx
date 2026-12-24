@@ -39,6 +39,13 @@ describe("UpsellOffer refusals", () => {
     expect(push).not.toHaveBeenCalled();
   });
 
+  it("says the add-on has ended (A20-06 r-2)", async () => {
+    const message = await accept({ ok: false, status: 409, json: async () => ({ error: "x", code: "ADD_ON_ENDED" }) });
+    expect(message).toContain("不能再加購");
+    expect(message).not.toContain("請先不要重複加購");
+    expect(push).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["another 409", { ok: false, status: 409, json: async () => ({ error: "x" }) }],
     ["an unreadable 409", { ok: false, status: 409, json: async () => { throw new SyntaxError("synthetic"); } }],
