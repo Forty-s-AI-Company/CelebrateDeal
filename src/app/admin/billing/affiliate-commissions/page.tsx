@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Search } from "lucide-react";
+import { CommissionVoidNotice } from "@/components/billing/commission-void-notice";
 import { VoidAffiliateCommissionForm } from "@/components/billing/void-affiliate-commission-form";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import {
@@ -28,13 +29,6 @@ import { formatCurrency, formatDateTime } from "@/lib/format";
 import { statusLabel } from "@/lib/status-labels";
 
 const FIELD_LABELS = { vendor: "商家名稱或代稱", affiliate: "推廣者名稱或推廣碼", order: "訂單編號（完整）" } as const;
-/** Fixed codes for ?result=; anything else shows nothing. */
-const RESULT_MESSAGES: Record<CommissionVoidResult, string> = {
-  voided: "已作廢這筆聯盟佣金並寫入沖回紀錄，推廣者不會收到這筆錢；如果它已列入待出款，出款金額也已重算。",
-  voided_without_entry: "已作廢這筆聯盟佣金，推廣者不會收到這筆錢。作廢前帳目餘額是 0 或沒有帳目，沒有金額可以沖回，所以沒有新增沖回紀錄。",
-  reversed: "已沖回這筆已付款佣金的帳目。已付款的出款紀錄沒有改動，錢也不會自動收回。",
-};
-
 const FIELD_CLASS = "h-11 w-full rounded-md border border-border bg-white px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700";
 const PAGE_LINK_CLASS = "inline-flex min-h-11 items-center rounded-md border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700";
 
@@ -136,7 +130,7 @@ function CommissionItem({ row, filters }: { row: AdminCommissionRow; filters: Ad
         </dl>
       </div>
       {canVoidAdminCommission(row) ? (
-        <VoidAffiliateCommissionForm commission={{ id: row.id, status: row.status, label: name }}><ReturnFields filters={filters} /></VoidAffiliateCommissionForm>
+        <VoidAffiliateCommissionForm commission={{ id: row.id, status: row.status, label: name, vendorName: row.vendorName, monthKey: row.monthKey, commissionAmountCents: row.commissionAmountCents }}><ReturnFields filters={filters} /></VoidAffiliateCommissionForm>
       ) : (
         <p className="text-sm text-slate-500">{blockedVoidText(row)}</p>
       )}
@@ -197,11 +191,7 @@ export default async function AdminAffiliateCommissionsPage({ searchParams }: {
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
       {errorMessage ? <p role="alert" className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{errorMessage}</p> : null}
-      {resultCode && voided ? (
-        <p role="status" className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800 [overflow-wrap:anywhere]">
-          {`${voided.vendorName} · ${voided.affiliateName} · ${voided.monthKey}：`}{RESULT_MESSAGES[resultCode]}
-        </p>
-      ) : null}
+      {resultCode && voided ? <CommissionVoidNotice result={resultCode} voided={voided} /> : null}
       <p className="mb-6 rounded-md bg-orange-50 px-3 py-2 text-sm text-orange-950">
         待核准、已核准、已鎖帳的佣金是推廣者應得的錢，作廢等於不付。商家的出款卡住時，請先確認這筆佣金本身是否有問題，不要為了讓出款結案而作廢正常的佣金。
         已付款的佣金是已經付清的錢，不是未付金額；正常付清的不需要作廢。只有付錯、重複付款或不該成立時才沖回，沖回後不能復原，也不會把錢收回來。

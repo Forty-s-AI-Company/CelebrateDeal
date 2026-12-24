@@ -267,7 +267,7 @@ function InvoicePaymentSection({
 
       {checkout?.mode === "manual" && (
         <p className="mt-3 text-slate-600">
-          目前付款 adapter 尚未提供外部付款頁；交易保持待處理，不會誤標記已付款。
+          目前的付款服務還沒有提供外部付款頁面；交易保持待處理，不會誤標記已付款。
         </p>
       )}
     </section>

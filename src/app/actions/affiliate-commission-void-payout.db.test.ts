@@ -210,6 +210,9 @@ function paidOutcomeForm(payoutId: string, quote: { id: string; netPayoutAmountC
   return form;
 }
 
+/** A20-10: a void from the dashboard returns with the result and the commission it was about. */
+const voidedOnDashboard = (id: string, result = "voided") => `/admin/billing/dashboard?result=${result}&commission=${id}`;
+
 describe("voidAffiliateCommissionAction recomputes the merchant's pending affiliate payout (A7 PAY-07)", () => {
   it("removes a voided locked commission from the pending payout, then the payout is paid at the remaining amount", async () => {
     const a = await tenant("a");
@@ -217,7 +220,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     const otherTenantBefore = await tenantSnapshot(b.vendor.id);
     const [first, voided, third] = a.commissions;
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe(voidedOnDashboard(voided!.id));
 
     // Same transaction: the payout equals the remaining locked commissions.
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({
@@ -254,7 +257,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
 
     // Voiding an already-paid commission appends the reversal only; the paid
     // payout history is never rewritten.
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(first!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(first!.id)))).resolves.toBe(voidedOnDashboard(first!.id, "reversed"));
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toEqual(paidPayout);
     await expect(db.affiliateCommission.findUniqueOrThrow({ where: { id: first!.id } })).resolves.toMatchObject({ status: "paid" });
     expect(await commissionLedgerBalance(db, a.vendor.id, first!.id)).toBe(0);
@@ -271,7 +274,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
     const audits = () => db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } });
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe(voidedOnDashboard(paid!.id, "reversed"));
     expect(await commissionLedgerBalance(db, a.vendor.id, paid!.id)).toBe(0);
     expect(await audits()).toBe(1);
     // The status stays `paid`, so the audit row itself has to say how much was reversed.
@@ -291,7 +294,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
 
     const outcomes = await Promise.all([0, 1].map(() => outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))));
-    expect(outcomes.filter((url) => url === "/admin/billing/dashboard")).toHaveLength(1);
+    expect(outcomes.filter((url) => url === voidedOnDashboard(paid!.id, "reversed"))).toHaveLength(1);
     expect(outcomes.filter((url) => ["/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=already_reversed"].includes(url))).toHaveLength(1);
     expect(await ledgerTotals(a.vendor.id, paid!.id)).toEqual([{ entryType: "accrual", amountCents: 1_000 }, { entryType: "reversal", amountCents: -1_000 }]);
     expect(await db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } })).toBe(1);
@@ -301,7 +304,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     const a = await tenant("void-outcome");
     const [first, voided, third] = a.commissions;
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe(voidedOnDashboard(voided!.id));
     runtime.merchant = a.merchant;
     // Before PAY-07 this conflicted: the payout still counted the voided 2,000.
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
@@ -332,7 +335,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     });
     const before = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(pending.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(pending.id)))).resolves.toBe(voidedOnDashboard(pending.id));
 
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toEqual(before);
     await expect(db.affiliateCommission.findUniqueOrThrow({ where: { id: pending.id } })).resolves.toMatchObject({ status: "void" });
@@ -352,9 +355,9 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     const [adminOutcome, merchantOutcome] = results.map((result) => (result as PromiseFulfilledResult<string>).value);
     // `commission`: the merchant's payout void committed before the admin
     // action's pre-read, which then sees the commission already void.
-    expect(["/admin/billing/dashboard", "/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=commission"]).toContain(adminOutcome);
+    expect([voidedOnDashboard(voided.id), "/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=commission"]).toContain(adminOutcome);
     expect(["/affiliates/commissions", "/affiliates/commissions?error=conflict"]).toContain(merchantOutcome);
-    expect(merchantOutcome === "/affiliates/commissions" || adminOutcome === "/admin/billing/dashboard").toBe(true);
+    expect(merchantOutcome === "/affiliates/commissions" || adminOutcome === voidedOnDashboard(voided.id)).toBe(true);
 
     const payout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     const commissions = await db.affiliateCommission.findMany({ where: { vendorId: a.vendor.id } });
@@ -391,7 +394,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission" } })).resolves.toBe(0);
 
     await appendDisputeLedgerEntry(db, { ...dispute, entryType: "dispute_released", eventIdentity: `dispute-released-${disputed.id}` });
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(disputed.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(disputed.id)))).resolves.toBe(voidedOnDashboard(disputed.id));
     await expect(db.affiliateCommission.findUniqueOrThrow({ where: { id: disputed.id } })).resolves.toMatchObject({ status: "void" });
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({
       status: "pending", commissionAmountCents: 4_000, heldAmountCents: 0, finalAmountCents: 4_000,
@@ -405,7 +408,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     const staleQuote = await exportQuote(a, enrolment);
     expect(staleQuote.grossAmountCents).toBe(6_000);
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided.id)))).resolves.toBe(voidedOnDashboard(voided.id));
 
     runtime.merchant = a.merchant;
     const beforeStalePayment = await tenantSnapshot(a.vendor.id);
@@ -429,7 +432,7 @@ describe("a refund or chargeback that arrives after the void (A19-03)", () => {
     const b = await tenant("late-dispute-other");
     const otherTenantBefore = await tenantSnapshot(b.vendor.id);
     const [first, voided, third] = a.commissions;
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe(voidedOnDashboard(voided!.id));
 
     const disputeCaseId = `case-${randomUUID()}`;
     await providerCallback(a, voided!, { eventType: "dispute_opened", disputeCaseId });
@@ -458,7 +461,7 @@ describe("a refund or chargeback that arrives after the void (A19-03)", () => {
   ] as const)("takes nothing back twice and stays payable when the voided commission's payment is %s later", async (eventType, refundAmountCents) => {
     const a = await tenant(`late-${eventType}`);
     const [first, voided, third] = a.commissions;
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe(voidedOnDashboard(voided!.id));
 
     await providerCallback(a, voided!, { eventType, refundAmountCents });
     // A chargeback on the same, already refunded payment still changes nothing.
@@ -493,7 +496,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     const otherTenantBefore = await tenantSnapshot(b.vendor.id);
     for (const commission of a.commissions) {
       await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending" });
-      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe("/admin/billing/dashboard");
+      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe(voidedOnDashboard(commission.id));
     }
 
     const closed = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
@@ -521,7 +524,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
   it("closes the same way when refunds and lost chargebacks take back the rest", async () => {
     const a = await tenant("zero-mixed");
     const [first, second, third] = a.commissions;
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(first!.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(first!.id)))).resolves.toBe(voidedOnDashboard(first!.id));
     await providerCallback(a, second!, { eventType: "refunded", refundAmountCents: 20_000 });
     const disputeCaseId = `case-${randomUUID()}`;
     await providerCallback(a, third!, { eventType: "dispute_opened", disputeCaseId });
@@ -562,7 +565,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
 
   async function voidAll(t: Tenant) {
     for (const commission of t.commissions) {
-      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe("/admin/billing/dashboard");
+      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe(voidedOnDashboard(commission.id));
     }
   }
 
@@ -582,7 +585,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id } })).resolves.toBe(0);
 
     // Platform finance decided about that commission: nothing is unknown any more.
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(unknown.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(unknown.id)))).resolves.toBe(voidedOnDashboard(unknown.id, "voided_without_entry"));
     await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", finalAmountCents: 0, outcomeReason: AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON });
   });
 
@@ -601,7 +604,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
     expect(await tenantSnapshot(a.vendor.id)).toBe(before);
 
-    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(late.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(late.id)))).resolves.toBe(voidedOnDashboard(late.id));
     await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null, outcomeReason: AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON });
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, action: "close_affiliate_payout_nothing_payable" } })).resolves.toBe(1);
     expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
@@ -696,7 +699,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
       },
     });
     for (const commission of a.commissions) {
-      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe("/admin/billing/dashboard");
+      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe(voidedOnDashboard(commission.id));
     }
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending", finalAmountCents: 0, outcomeReason: null });
   });
@@ -784,7 +787,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
   it("lets the merchant close a zero payout left pending before this rule, never as paid", async () => {
     const a = await tenant("zero-legacy");
     for (const commission of a.commissions) {
-      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe("/admin/billing/dashboard");
+      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe(voidedOnDashboard(commission.id));
     }
     // The state the previous code left behind.
     await db.affiliatePayout.update({ where: { id: a.payout.id }, data: { status: "pending", outcomeReason: null } });
@@ -1013,7 +1016,7 @@ describe("a dispute callback and the void at the same time (A19-03 NIT-B)", () =
     const payout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     const audits = await db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: disputed.id } });
 
-    if (adminOutcome === "/admin/billing/dashboard") {
+    if (adminOutcome === voidedOnDashboard(disputed.id)) {
       expect(commission.status).toBe("void");
       // The dispute was recorded by a transaction that already saw the void: a
       // dispute opened first, unseen by the void, would be older than it.
