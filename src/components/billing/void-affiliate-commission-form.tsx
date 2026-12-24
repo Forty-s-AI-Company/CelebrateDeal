@@ -1,6 +1,6 @@
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
 import { CsrfField } from "@/components/csrf-field";
-import { VoidCommissionSubmitButton } from "./void-commission-submit-button";
+import { FormSubmitButton } from "@/components/form-submit-button";
 
 /**
  * What voiding costs, before the operator confirms (A20-07). A pending,
@@ -24,7 +24,9 @@ export function VoidAffiliateCommissionForm({ commission, children }: {
       <input type="hidden" name="id" value={commission.id} />
       {children}
       <input name="reason" maxLength={500} placeholder="作廢原因" aria-label={`作廢「${commission.label}」佣金的原因`} className="h-11 w-full min-w-0 rounded-md border border-border px-2 text-sm" />
-      <VoidCommissionSubmitButton confirmMessage={voidCommissionConfirmMessage(commission.status)} />
+      <FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢聯盟佣金並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage={voidCommissionConfirmMessage(commission.status)} className="h-11 rounded-md border border-orange-200 px-3 text-xs font-semibold text-orange-700 hover:bg-orange-50">
+        作廢佣金
+      </FormSubmitButton>
     </form>
   );
 }
