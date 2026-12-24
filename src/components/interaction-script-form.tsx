@@ -48,7 +48,7 @@ const timelineTemplates: TimelineTemplate[] = [
       { eventType: "chat_message", triggerSec: 5, title: "開場", message: "歡迎來到官方直播間，今天會快速整理新品亮點。" },
       { eventType: "product_spotlight", triggerSec: 45, title: "主打商品" },
       { eventType: "chat_message", triggerSec: 90, title: "使用情境", message: "第一次接觸可以先從體驗組開始，門檻比較輕。" },
-      { eventType: "chat_message", triggerSec: 180, title: "優惠提醒", message: "直播限定優惠已開放，等等會整理完整連結。" },
+      { eventType: "chat_message", triggerSec: 180, title: "活動提醒", message: "活動內容與時間請以商品頁說明為準，等等會整理完整連結。" },
     ],
   },
   {
@@ -63,13 +63,13 @@ const timelineTemplates: TimelineTemplate[] = [
     ],
   },
   {
-    name: "清倉限時",
-    description: "庫存、倒數、高節奏按鈕。",
+    name: "活動提醒",
+    description: "活動規則、庫存與時間提醒。",
     events: [
-      { eventType: "chat_message", triggerSec: 5, title: "規則", message: "這場是限量清倉，官方助手會標示組合與庫存提醒。" },
+      { eventType: "chat_message", triggerSec: 5, title: "規則", message: "先說明這場的活動規則，官方助手會標示組合內容與注意事項。" },
       { eventType: "product_spotlight", triggerSec: 30, title: "第一波商品" },
-      { eventType: "chat_message", triggerSec: 150, title: "第一波按鈕", message: "第一波優惠連結已更新，可以直接從商品卡進去。" },
-      { eventType: "chat_message", triggerSec: 300, title: "庫存提醒", message: "目前主打組合是本場最划算的一組，售完後不一定會補。" },
+      { eventType: "chat_message", triggerSec: 150, title: "第一波按鈕", message: "第一波商品連結已更新，可以直接從商品卡進去。" },
+      { eventType: "chat_message", triggerSec: 300, title: "庫存提醒", message: "下單前請先查看目前的庫存與活動時間。" },
     ],
   },
 ];

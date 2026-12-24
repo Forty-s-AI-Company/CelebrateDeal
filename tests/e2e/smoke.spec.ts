@@ -802,7 +802,7 @@ test("merchant can drag the last template message to the first timeline slot", a
   await html5DragAndDrop(messageRows.nth(3), messageRows.nth(0));
 
   const expectedMessages = [
-    "直播限定優惠已開放，等等會整理完整連結。",
+    "活動內容與時間請以商品頁說明為準，等等會整理完整連結。",
     "歡迎來到官方直播間，今天會快速整理新品亮點。",
     "第一次接觸可以先從體驗組開始，門檻比較輕。",
   ];
