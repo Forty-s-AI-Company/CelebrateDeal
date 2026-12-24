@@ -45,7 +45,7 @@ afterAll(async () => { await db.$disconnect(); });
 
 async function createVendor(label = "beta") {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `封測 ${label}`, slug: `a2105-${label}-${suffix}`, email: `a2105-${suffix}@example.test` } });
+  const vendor = await db.vendor.create({ data: { name: `封測 ${label}`, slug: `a2105-${label}-${suffix}`, email: `a2105-${suffix}@example.test`, betaFeatureGrants: ["billing"] } });
   vendorIds.push(vendor.id);
   return vendor;
 }
@@ -441,7 +441,8 @@ describe("a month on the beta plan (PostgreSQL)", () => {
 
     expect(result).toMatchObject({ processed: 1, failed: 0, missingSubscription: 0 });
     const noFees = { monthlyFeeCents: 0, overflowFeeCents: 0, paymentServiceFeeCents: 0, transactionServiceFeeCents: 0, affiliateManagementFeeCents: 0 };
-    expect(await db.invoice.findMany({ where: { vendorId: vendor.id } })).toEqual([expect.objectContaining({ monthKey: "2031-03", totalCents: 0, ...noFees })]);
+    // Nothing to charge, so no invoice at all (A21-01).
+    expect(await db.invoice.count({ where: { vendorId: vendor.id } })).toBe(0);
     const settlement = await db.settlement.findUniqueOrThrow({ where: { vendorId_monthKey: { vendorId: vendor.id, monthKey: "2031-03" } } });
     expect(Object.fromEntries(Object.keys(noFees).map((key) => [key, Number(settlement[key as keyof typeof noFees])]))).toEqual(noFees);
     expect(Number(settlement.finalPayoutAmountCents)).toBe(0);
@@ -491,17 +492,17 @@ describe("a month on the beta plan (PostgreSQL)", () => {
     await endBetaPlan(db, { vendorId: vendor.id, reason: "合成：排程日前結束", now: new Date("2026-08-02T00:00:00.000Z"), ...actor });
     await sale(vendor.id, 50_000, "2026-08-03T00:00:00.000Z");
 
-    // July was the beta plan's whole month: settled with it, a zero invoice.
+    // July was the beta plan's whole month: settled with it, without an invoice (A21-01).
     await expect(runBillingCycleJob(new Date("2026-08-06T00:00:00.000Z"), { vendorIds: [vendor.id] }))
-      .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 0, failed: 0 });
+      .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 0, settledWithoutInvoice: 1, failed: 0 });
     await expect(settlementOf(vendor.id, "2026-07")).resolves.toMatchObject({ ...paidOutWithoutPlanFees, finalPayoutAmountCents: BigInt(97_000) });
-    await expect(db.invoice.findMany({ where: { vendorId: vendor.id } })).resolves.toEqual([expect.objectContaining({ monthKey: "2026-07", totalCents: 0 })]);
+    await expect(db.invoice.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
 
-    // August has buyers' money but no plan: paid out, and no further invoice.
+    // August has buyers' money but no plan: paid out, and no invoice either.
     vi.setSystemTime(new Date("2026-09-06T00:00:00.000Z"));
     await expect(runBillingCycleJob(new Date("2026-09-06T00:00:00.000Z"), { vendorIds: [vendor.id] }))
       .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1, failed: 0 });
     await expect(settlementOf(vendor.id, "2026-08")).resolves.toMatchObject({ ...paidOutWithoutPlanFees, finalPayoutAmountCents: BigInt(48_500) });
-    await expect(db.invoice.count({ where: { vendorId: vendor.id } })).resolves.toBe(1);
+    await expect(db.invoice.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
   });
 });

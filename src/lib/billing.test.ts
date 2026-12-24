@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dependencies = vi.hoisted(() => ({
   estimateVendorUsage: vi.fn(),
+  planFeePrepaid: vi.fn(async () => false),
+  betaPlanCoveredMonth: vi.fn(async () => false),
   db: {
     vendorSubscription: { findFirst: vi.fn() },
     usageRecord: { findMany: vi.fn() },
@@ -18,6 +20,8 @@ const dependencies = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/db", () => ({ getDb: () => dependencies.db }));
+// A21-01: read from the plan payments and plans; covered on PostgreSQL in invoice-amount-rules.db.test.ts.
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaid: dependencies.planFeePrepaid, betaPlanCoveredMonth: dependencies.betaPlanCoveredMonth }));
 vi.mock("@/lib/usage-estimation", () => ({
   estimateVendorUsage: dependencies.estimateVendorUsage,
   MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE: "monthly_usage_snapshot",
@@ -474,10 +478,33 @@ describe("FIN-01 settlement boundary coverage", () => {
     const settlement = await calculateSettlement("vendor-1", "2026-07");
 
     expect(settlement.paymentGatewayFeeCents).toBe(0);
-    expect(settlement.transactionServiceFeeCents).toBe(0);
+    // M-6 (b): nothing was paid out, so this fee is collected by the invoice instead.
+    expect(settlement.transactionServiceFeeCents).toBe(1_300);
+    expect(settlement.invoicedTransactionServiceFeeCents).toBe(1_300);
     expect(settlement.paymentServiceFeeCents).toBe(0);
     expect(settlement.payoutableAmountCents).toBe(0);
     expect(settlement.finalPayoutAmountCents).toBe(0);
+  });
+
+  it("never invoices the transaction fee a platform payout already deducted (A21-01)", async () => {
+    dependencies.db.paymentTransaction.findMany.mockResolvedValueOnce(transactions);
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({ transactionServiceFeeCents: 600, invoicedTransactionServiceFeeCents: 0 });
+  });
+
+  it("drops only the monthly fee of a month paid at the plan checkout, and only the overage of a beta month (A21-01)", async () => {
+    const plan = { ...subscription.plan, monthlyPriceCents: 99_900, paymentServiceFeeCents: 300, affiliateManagementFeeCents: 200, overflowEventUnitPriceCents: 1_000 };
+    const usage = { totalWatchMinutes: 0, totalEvents: 5, totalAffiliates: 0, totalStorageMinutes: 0 };
+    const calculate = () => {
+      dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce({ ...subscription, plan });
+      dependencies.estimateVendorUsage.mockResolvedValueOnce(usage);
+      return calculateSettlement("vendor-1", "2026-07");
+    };
+    const fees = { monthlyFeeCents: 99_900, overflowFeeCents: 1_000, paymentServiceFeeCents: 300, affiliateManagementFeeCents: 200 };
+    await expect(calculate()).resolves.toMatchObject(fees);
+    dependencies.planFeePrepaid.mockResolvedValueOnce(true);
+    await expect(calculate()).resolves.toMatchObject({ ...fees, monthlyFeeCents: 0 });
+    dependencies.betaPlanCoveredMonth.mockResolvedValueOnce(true);
+    await expect(calculate()).resolves.toMatchObject({ ...fees, overflowFeeCents: 0 });
   });
 
   it("keeps a refund above revenue negative instead of truncating it (F-039)", async () => {

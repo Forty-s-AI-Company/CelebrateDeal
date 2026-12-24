@@ -3,6 +3,11 @@ import type { PaymentTransaction, Prisma } from "@prisma/client";
 /** Payment statuses whose money was collected; refunds are subtracted through RefundRecord. */
 export const SETTLED_PAYMENT_STATUSES = ["paid", "partially_refunded", "refunded"];
 
+/** The calendar month of an instant. Every settlement, invoice and referral month is a UTC month, like `monthRange`. */
+export function utcMonthKey(date: Date) {
+  return date.toISOString().slice(0, 7);
+}
+
 /** SETTLEMENT_REVENUE_TRANSACTION_WHERE (billing.ts) for a payment row already read. */
 export function isSettlementRevenuePayment(payment: Pick<PaymentTransaction, "purpose"> & { primaryCommerceOrder: object | null }) {
   return payment.purpose === "buyer_order" || (payment.purpose === "unclassified" && payment.primaryCommerceOrder !== null);

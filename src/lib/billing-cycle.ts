@@ -4,12 +4,14 @@ import {
   calculateSettlement,
   invoiceNumber,
   invoicePaymentDeadline,
+  monthRange,
   StreamUsageReconciliationRequiredError,
   UnclassifiedPaymentPurposeError,
 } from "@/lib/billing";
 import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { billingOpenForMonth } from "@/lib/plan-fee-month";
 import {
   assertSettlementInputsUnchanged,
   SettlementCarryForwardError,
@@ -73,14 +75,15 @@ function invoiceAmountSnapshot(calculation: SettlementCalculation) {
   const subtotalCents = calculation.monthlyFeeCents
     + calculation.overflowFeeCents
     + calculation.paymentServiceFeeCents
-    + calculation.transactionServiceFeeCents
+    + calculation.invoicedTransactionServiceFeeCents
     + calculation.affiliateManagementFeeCents;
 
   return {
     monthlyFeeCents: calculation.monthlyFeeCents,
     overflowFeeCents: calculation.overflowFeeCents,
     paymentServiceFeeCents: calculation.paymentServiceFeeCents,
-    transactionServiceFeeCents: calculation.transactionServiceFeeCents,
+    // M-6 (b): never the fee the payout already deducted (calculateSettlement).
+    transactionServiceFeeCents: calculation.invoicedTransactionServiceFeeCents,
     affiliateManagementFeeCents: calculation.affiliateManagementFeeCents,
     subtotalCents,
     taxCents: 0,
@@ -95,7 +98,7 @@ export function invoiceAmountsMatch(
   return INVOICE_AMOUNT_FIELDS.every((field) => invoice[field] === expected[field]);
 }
 
-/** The invoice amounts a paid or refunded invoice keeps although the month now adds up to something else. */
+/** The amounts an invoice keeps although the month now adds up to something else. */
 export type InvoiceDifference = Partial<Record<typeof INVOICE_AMOUNT_FIELDS[number], { invoice: number; calculated: number }>>;
 
 function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot): InvoiceDifference | null {
@@ -105,14 +108,128 @@ function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot):
     .map((field) => [field, { invoice: invoice[field], calculated: expected[field] }]));
 }
 
+/**
+ * A21-01: what one generation does with the month's invoice.
+ *
+ * - `created`, `updated`, `unchanged`: the invoice has the calculated amounts.
+ * - `no_plan`, `billing_closed`, `nothing_to_bill`: the month is settled only.
+ *   No invoice is created and an existing one is left as it is.
+ * - `voided`: finance regenerated an unpaid invoice and nothing is left to charge.
+ * - `kept_paid`: paid or refunded; `kept_scheduled`: issued, and the scheduled
+ *   job never changes the amounts of an issued invoice; `kept_pending_payment`:
+ *   a payment of this invoice's amount is in progress; `kept_void`: void is final.
+ */
+export type InvoiceOutcome =
+  | "created" | "updated" | "unchanged"
+  | "no_plan" | "billing_closed" | "nothing_to_bill"
+  | "voided"
+  | "kept_paid" | "kept_scheduled" | "kept_pending_payment" | "kept_void";
+
+function decideInvoice(input: {
+  hasPlan: boolean;
+  billingOpen: boolean;
+  invoice: Invoice | null;
+  expected: InvoiceAmountSnapshot;
+  scheduled: boolean;
+  paymentPending: boolean;
+}): InvoiceOutcome {
+  const { invoice, expected } = input;
+  // A20-11: an invoice issued before its plan was refunded in full stays payable as it is.
+  if (!input.hasPlan) return "no_plan";
+  if (invoice && isTerminalInvoiceStatus(invoice.status)) return "kept_paid";
+  if (!input.billingOpen) return "billing_closed";
+  if (!invoice) return expected.totalCents > 0 ? "created" : "nothing_to_bill";
+  if (invoice.status === "void") return "kept_void";
+  const matches = invoiceAmountsMatch(invoice, expected);
+  if (input.scheduled) return matches ? "unchanged" : "kept_scheduled";
+  if (matches && expected.totalCents > 0) return "unchanged";
+  if (input.paymentPending) return "kept_pending_payment";
+  return expected.totalCents > 0 ? "updated" : "voided";
+}
+
+const NO_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["no_plan", "billing_closed", "nothing_to_bill"]);
+const DIFFERING_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["kept_paid", "kept_scheduled", "kept_pending_payment"]);
+
+/**
+ * The plan fees the settlement shows: what the merchant is billed for the
+ * month. Null means the calculated ones. They are never part of the payout.
+ */
+function settlementPlanFees(outcome: InvoiceOutcome, invoice: Invoice | null) {
+  if (outcome === "kept_paid" || (outcome === "billing_closed" && invoice)) {
+    return invoice && {
+      monthlyFeeCents: invoice.monthlyFeeCents,
+      overflowFeeCents: invoice.overflowFeeCents,
+      paymentServiceFeeCents: invoice.paymentServiceFeeCents,
+      affiliateManagementFeeCents: invoice.affiliateManagementFeeCents,
+    };
+  }
+  if (outcome === "billing_closed" || outcome === "kept_void") {
+    return { monthlyFeeCents: 0, overflowFeeCents: 0, paymentServiceFeeCents: 0, affiliateManagementFeeCents: 0 };
+  }
+  return null;
+}
+
+/** A checkout of this invoice that may still be paid. Its amount was fixed when it started. */
+async function invoicePaymentPending(tx: Pick<Prisma.TransactionClient, "paymentTransaction">, invoice: Pick<Invoice, "id" | "vendorId">) {
+  const pending = await tx.paymentTransaction.findFirst({
+    where: {
+      vendorId: invoice.vendorId,
+      status: "pending",
+      AND: [
+        { metadata: { path: ["billingPurpose"], equals: "invoice_payment" } },
+        { metadata: { path: ["invoiceId"], equals: invoice.id } },
+      ],
+    },
+    select: { id: true },
+  });
+  return pending !== null;
+}
+
+/** Void only while it is still unpaid; the invoice keeps the amounts it was issued with. */
+async function voidInvoice(tx: Pick<Prisma.TransactionClient, "invoice">, invoice: Pick<Invoice, "id" | "vendorId" | "status">) {
+  const voided = await tx.invoice.updateMany({
+    where: { id: invoice.id, vendorId: invoice.vendorId, status: invoice.status, paidAt: null },
+    data: { status: "void" },
+  });
+  const current = voided.count === 1 ? await tx.invoice.findUnique({ where: { id: invoice.id } }) : null;
+  if (!current) throw new BillingCycleError("conflict");
+  return current;
+}
+
+async function readInvoiceDecision(
+  tx: Pick<Prisma.TransactionClient, "vendor" | "auditLog" | "paymentTransaction">,
+  input: { vendorId: string; monthKey: string; hasPlan: boolean; invoice: Invoice | null; expected: InvoiceAmountSnapshot; scheduled: boolean },
+) {
+  const { invoice, expected } = input;
+  const invoiceOutcome = decideInvoice({
+    ...input,
+    billingOpen: await billingOpenForMonth(tx, input.vendorId, monthRange(input.monthKey).end),
+    paymentPending: invoice !== null && await invoicePaymentPending(tx, invoice),
+  });
+  return {
+    invoiceOutcome,
+    invoiceDifference: invoice && DIFFERING_INVOICE_OUTCOMES.has(invoiceOutcome) ? invoiceDifferenceOf(invoice, expected) : null,
+    paidInvoice: invoiceOutcome === "kept_paid" ? invoice : null,
+  };
+}
+
+/** The outcomes that neither create an invoice nor touch its amounts or deadline; null for every other one. */
+async function invoiceWithoutNewTerms(tx: Pick<Prisma.TransactionClient, "invoice">, outcome: InvoiceOutcome, invoice: Invoice | null) {
+  if (NO_INVOICE_OUTCOMES.has(outcome)) return { invoice: null };
+  if (!invoice) return null;
+  if (outcome === "voided") return { invoice: await voidInvoice(tx, invoice) };
+  return outcome === "kept_void" ? { invoice } : null;
+}
+
 export type SettlementGenerationResult = {
   vendor: { id: string; slug: string };
   existingSettlement: Settlement | null;
   calculation: SettlementCalculation;
   settlement: Settlement;
-  /** Null when no plan covered the month: nothing is billed and an existing invoice is left as it is. */
+  /** Null when the month is not billed (`no_plan`, `billing_closed`, `nothing_to_bill`); an existing invoice is left as it is. */
   invoice: Invoice | null;
-  /** Set when a paid or refunded invoice kept its amounts while the settlement was recalculated. */
+  invoiceOutcome: InvoiceOutcome;
+  /** Set when an invoice kept its amounts (`kept_paid`, `kept_scheduled`, `kept_pending_payment`) while the settlement was recalculated. */
   invoiceDifference: InvoiceDifference | null;
   outcome: "created" | "updated" | "terminal_unchanged";
 };
@@ -130,11 +247,17 @@ export type SettlementGenerationResult = {
  * invoice is created or changed. A paid or refunded invoice never changes: the
  * settlement keeps that invoice's plan fees, takes the new payments, refunds,
  * payment fees and payout, and the difference is written to the audit log.
+ *
+ * A21-01: `scheduled` is the daily job. Once an invoice is issued the job only
+ * updates the settlement and the payout; its amounts change only when finance
+ * generates the month by hand, and not while a payment of it is pending. The
+ * pending payment is read in this Serializable transaction and the invoice
+ * checkout reads the invoice in its own, so of two that overlap one aborts.
  */
 export async function generateSettlementForVendor(
   vendorId: string,
   monthKey: string,
-  options: { now?: Date } = {},
+  options: { now?: Date; scheduled?: boolean } = {},
 ): Promise<SettlementGenerationResult> {
   const now = options.now ?? new Date();
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthKey)) {
@@ -241,17 +364,13 @@ export async function generateSettlementForVendor(
       if (currentInvoice && currentInvoice.vendorId !== vendorId) {
         throw new BillingCycleError("conflict");
       }
-      const paidInvoice = calculation.subscription && currentInvoice && isTerminalInvoiceStatus(currentInvoice.status) ? currentInvoice : null;
-      const invoiceDifference = paidInvoice ? invoiceDifferenceOf(paidInvoice, expectedInvoiceAmounts) : null;
+      const { invoiceOutcome, invoiceDifference, paidInvoice } = await readInvoiceDecision(tx, {
+        vendorId, monthKey, hasPlan: calculation.subscription !== null, invoice: currentInvoice, expected: expectedInvoiceAmounts, scheduled: options.scheduled ?? false,
+      });
       const amounts = {
         ...calculatedAmounts,
         // Not the transaction service fee: the payout deducts what the payments recorded.
-        ...(paidInvoice ? {
-          monthlyFeeCents: paidInvoice.monthlyFeeCents,
-          overflowFeeCents: paidInvoice.overflowFeeCents,
-          paymentServiceFeeCents: paidInvoice.paymentServiceFeeCents,
-          affiliateManagementFeeCents: paidInvoice.affiliateManagementFeeCents,
-        } : {}),
+        ...settlementPlanFees(invoiceOutcome, currentInvoice),
         finalPayoutAmountCents,
         carriedOutCents,
       };
@@ -277,8 +396,9 @@ export async function generateSettlementForVendor(
         });
       }
 
-      const outcome = existingSettlement ? "updated" as const : "created" as const;
-      if (!calculation.subscription) return { settlement, invoice: null, invoiceDifference, outcome };
+      const written = { settlement, invoiceOutcome, invoiceDifference, outcome: existingSettlement ? "updated" as const : "created" as const };
+      const settledOnly = await invoiceWithoutNewTerms(tx, invoiceOutcome, currentInvoice);
+      if (settledOnly) return { ...written, invoice: settledOnly.invoice };
       if (paidInvoice && invoiceDifference) {
         await writeAuditLogInTransaction(tx, {
           vendorId,
@@ -288,7 +408,7 @@ export async function generateSettlementForVendor(
           targetId: settlement.id,
           after: { monthKey, invoiceId: paidInvoice.id, invoiceStatus: paidInvoice.status, difference: invoiceDifference },
         });
-        return { settlement, invoice: paidInvoice, invoiceDifference, outcome: "terminal_unchanged" as const };
+        return { ...written, invoice: paidInvoice, outcome: "terminal_unchanged" as const };
       }
       // A6: the deadline counts from the invoice's first creation (its
       // createdAt never changes, so regeneration never moves the deadline)
@@ -296,7 +416,7 @@ export async function generateSettlementForVendor(
       const dueAt = invoicePaymentDeadline(monthKey, billingCycleDay, currentInvoice?.createdAt ?? now);
       if (paidInvoice) {
         const invoice = await tx.invoice.update({ where: { id: paidInvoice.id }, data: { dueAt } });
-        return { settlement, invoice, invoiceDifference, outcome: "terminal_unchanged" as const };
+        return { ...written, invoice, outcome: "terminal_unchanged" as const };
       }
 
       let invoice = await tx.invoice.upsert({
@@ -314,9 +434,10 @@ export async function generateSettlementForVendor(
           createdAt: now,
         },
         update: {
-          ...expectedInvoiceAmounts,
-          // Regeneration refreshes an open invoice's amounts and deadline but
-          // never its status or paidAt here. Terminal invoices use the guarded
+          ...(invoiceOutcome === "updated" ? expectedInvoiceAmounts : {}),
+          // Regeneration refreshes an open invoice's deadline, and its amounts
+          // only when finance does it by hand (`updated`), but never its status
+          // or paidAt here. Terminal invoices use the guarded
           // branch above; reopening an overdue invoice is the guarded update
           // below.
           dueAt,
@@ -344,7 +465,7 @@ export async function generateSettlementForVendor(
         }
       }
 
-      return { settlement, invoice, invoiceDifference, outcome };
+      return { ...written, invoice };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     return { vendor, existingSettlement, calculation, ...result };

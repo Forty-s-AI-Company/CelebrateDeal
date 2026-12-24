@@ -5873,6 +5873,7 @@ describe("generateSettlementAction", () => {
       existingSettlement: null,
       calculation: { payoutableAmountCents: 8_000 },
       invoice: { id: "invoice-1", monthKey: "2026-12" },
+      invoiceOutcome: "created",
     });
 
     await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(
@@ -5888,13 +5889,19 @@ describe("generateSettlementAction", () => {
 
   it("says what did not change: a paid invoice, or no invoice without a plan (A20-11)", async () => {
     const generated = { settlement: { id: "settlement-1" }, existingSettlement: null, calculation: { payoutableAmountCents: 8_000 } };
-    mocks.generateSettlementForVendor.mockResolvedValueOnce({
-      ...generated, invoice: { id: "invoice-1", status: "paid" }, invoiceDifference: { totalCents: { invoice: 1, calculated: 2 } },
-    });
-    await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow("redirect:/admin/billing/settlements?status=invoice_kept");
-    mocks.generateSettlementForVendor.mockResolvedValueOnce({ ...generated, invoice: null, invoiceDifference: null });
-    await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow("redirect:/admin/billing/settlements?status=generated_without_plan");
-    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(2);
+    const difference = { totalCents: { invoice: 1, calculated: 2 } };
+    // Exact addresses: an outcome that needs no explanation adds nothing (A21-01).
+    const outcomes = [
+      ["kept_paid", difference, "?status=invoice_kept"], ["kept_paid", null, ""], ["no_plan", null, "?status=generated_without_plan"],
+      ["billing_closed", null, "?status=generated_without_billing"], ["nothing_to_bill", null, "?status=generated_without_amount"],
+      ["kept_pending_payment", difference, "?status=invoice_payment_pending"], ["voided", null, "?status=invoice_voided"], ["kept_void", null, "?status=invoice_void_kept"],
+      ["created", null, ""], ["updated", null, ""], ["unchanged", null, ""],
+    ] as const;
+    for (const [invoiceOutcome, invoiceDifference, query] of outcomes) {
+      mocks.generateSettlementForVendor.mockResolvedValueOnce({ ...generated, invoice: null, invoiceOutcome, invoiceDifference });
+      await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(new Error(`redirect:/admin/billing/settlements${query}`));
+    }
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(outcomes.length);
   });
 
   it("returns a month without a plan and without money to the page, not to an error screen (A20-11)", async () => {

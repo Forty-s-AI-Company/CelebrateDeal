@@ -19,6 +19,7 @@ import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib
 import { encryptBankAccount, maskBankAccount, resolveStoredBankAccount } from "@/lib/bank-account";
 import { monthRange, payoutBatchNumber } from "@/lib/billing";
 import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
+import { settlementGeneratedPath } from "@/lib/settlement-generated-path";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import {
@@ -1200,8 +1201,7 @@ export async function generateSettlementAction(formData: FormData) {
   revalidatePath("/admin/billing/settlements");
   revalidatePath("/billing/settlements");
   revalidatePath("/billing/invoices");
-  if (!result.invoice) redirect("/admin/billing/settlements?status=generated_without_plan");
-  redirect(result.invoiceDifference ? "/admin/billing/settlements?status=invoice_kept" : "/admin/billing/settlements");
+  redirect(settlementGeneratedPath(result));
 }
 
 const SETTLEMENTS_PATH = "/admin/billing/settlements";

@@ -59,7 +59,7 @@ async function tenant(label: string, paymentMode = "platform") {
   const plan = await db.billingPlan.create({ data: { name: `A2011 ${key}`, code: `a2011-${key}`, monthlyPriceCents: 0, transactionFeeRateBps: 0, isActive: false } });
   return db.vendor.create({
     data: {
-      name: `A2011 ${label}`, slug: `a2011-${key}`, email: `a2011-${key}@example.test`,
+      name: `A2011 ${label}`, slug: `a2011-${key}`, email: `a2011-${key}@example.test`, betaFeatureGrants: ["billing"],
       subscriptions: { create: { planId: plan.id, paymentMode, status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } },
     },
   });
@@ -151,8 +151,8 @@ describe("a payment booked after its month was locked (A20-11)", { timeout: 60_0
       grossRevenueCents: BigInt(210_000), paymentGatewayFeeCents: BigInt(6_300), transactionServiceFeeCents: BigInt(2_100),
       payoutableAmountCents: BigInt(201_600), finalPayoutAmountCents: BigInt(201_600),
     });
-    // The invoice of the month reads the same calculation.
-    await expect(db.invoice.findFirstOrThrow({ where: { vendorId: t.id, monthKey: AUGUST } })).resolves.toMatchObject({ transactionServiceFeeCents: 2_100 });
+    // The payout deducted the transaction service fee, so nothing is left to invoice (A21-01).
+    await expect(db.invoice.count({ where: { vendorId: t.id } })).resolves.toBe(0);
     await expect(draft(t, SEPTEMBER)).resolves.toMatchObject({ grossRevenueCents: BigInt(0), finalPayoutAmountCents: BigInt(0) });
     await expect(db.settlement.findUniqueOrThrow({ where: { id: july.id } })).resolves.toEqual(july);
     expect(await lockedPayoutCents(t)).toBe(310_000 * NET_RATE);

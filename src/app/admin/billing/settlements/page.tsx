@@ -12,13 +12,17 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { LateSettlementPaymentsNote } from "@/components/late-settlement-payments-note";
 import { MonthsWithoutSettlement } from "@/components/months-without-settlement";
+import { OpenInvoiceDifferences } from "@/components/open-invoice-differences";
+import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
+import { readOpenInvoiceDifferences } from "@/lib/invoice-amount-differences";
 import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { planFeePrepaidReader } from "@/lib/plan-fee-month";
 import { financeSecondApprovalThresholdCents } from "@/lib/settlement-adjustment";
 import { readMonthsWithoutSettlement } from "@/lib/settlement-money";
 import { OPEN_OVERSOLD_LOCK_SCAN_LIMIT, openCarrySourceMonths, oversoldRefundsBlockingLock, settlementMonthEnded } from "@/lib/settlement-period";
@@ -56,6 +60,11 @@ const settlementErrorMessages: Record<string, string> = {
 
 const settlementStatusMessages: Record<string, string> = {
   generated_without_plan: "已產生月結。這個商家在這個月份沒有生效中的方案，所以平台費用是 0，也沒有開立或修改帳單；買家付款、退款與手續費照常計算撥款。",
+  generated_without_billing: "已產生月結，但沒有開立或修改帳單。商家要在這個月份結束前已開放「平台方案、帳單、用量與月結」模組才會收平台費用，之後才開放不會補開以前月份的帳單；買家付款、退款與手續費照常計算撥款。",
+  generated_without_amount: "已產生月結。這個月份沒有要向商家收的平台費用，所以沒有開立帳單；買家付款、退款與手續費照常計算撥款。",
+  invoice_payment_pending: "已更新月結與撥款金額，但帳單沒有變。商家正在支付這張帳單（付款還沒有結果），現在改金額會讓收到的款項和帳單對不上；請等付款完成或失敗後再重新產生一次。",
+  invoice_voided: "已更新月結與撥款金額。這個月份重新計算後沒有要收的平台費用，所以尚未付款的帳單已改為作廢，商家不用再付款。",
+  invoice_void_kept: "已更新月結與撥款金額。這個月份的帳單先前已經作廢，作廢的帳單不會恢復，也不會重開一張；如果仍要收費，請先由工程人員確認。",
   invoice_kept: "已更新月結與撥款金額。這個月份的平台帳單已經付款（或已退款），所以帳單金額沒有變；重新計算後的差額已寫入稽核紀錄，請財務確認是否需要另外處理。",
   adjustment_pending: "調整金額超過覆核門檻，已送出待覆核申請；需由另一位平台管理員核准後才會生效。",
   adjustment_approved: "已核准調整並更新月結金額。",
@@ -137,7 +146,7 @@ export default async function AdminBillingSettlementsPage({
   const approvalThresholdCents = financeSecondApprovalThresholdCents();
   const db = getDb();
   const now = new Date();
-  const [vendors, settlementRows, latePaymentsOf, unsettled] = await Promise.all([
+  const [vendors, settlementRows, latePaymentsOf, unsettled, invoiceDifferences, planFeePrepaidFor] = await Promise.all([
     db.vendor.findMany({
       orderBy: { createdAt: "desc" },
       include: { subscriptions: { where: { status: "active" }, include: { plan: true }, take: 1 } },
@@ -157,6 +166,8 @@ export default async function AdminBillingSettlementsPage({
     }),
     readLateSettlementPayments(db, "all-vendors"),
     readMonthsWithoutSettlement(db, now),
+    readOpenInvoiceDifferences(db),
+    planFeePrepaidReader(db, "all-vendors"),
   ]);
   // The address only pre-fills the form; the action validates both values again.
   const formVendorId = vendors.find((vendor) => vendor.id === requestedVendorId)?.id;
@@ -206,6 +217,7 @@ export default async function AdminBillingSettlementsPage({
       </div>
 
       <MonthsWithoutSettlement {...unsettled} />
+      <OpenInvoiceDifferences {...invoiceDifferences} />
 
       <Card className="mb-6">
         <div id="generate-settlement" className="flex scroll-mt-24 items-center gap-2">
@@ -266,6 +278,7 @@ export default async function AdminBillingSettlementsPage({
               <Metric label="調整" value={settlement.adjustmentAmountCents} />
             </div>
 
+            {planFeePrepaidFor(settlement) ? <PlanFeePrepaidNote /> : null}
             <LateSettlementPaymentsNote groups={latePaymentsOf(settlement)} />
 
             {settlement.carriedInCents !== 0 || settlement.carriedOutCents !== 0 ? (

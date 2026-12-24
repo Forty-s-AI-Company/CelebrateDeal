@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   settlementFindMany: vi.fn(),
   vendorFindMany: vi.fn(),
   queryRaw: vi.fn(),
+  planFeePrepaidReader: vi.fn(),
+  readOpenInvoiceDifferences: vi.fn(),
   readMonthsWithoutSettlement: vi.fn(),
   adjustmentFindMany: vi.fn(),
   settlementFindUnique: vi.fn(),
@@ -16,6 +18,11 @@ vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 vi.mock("@/lib/settlement-money", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settlement-money")>()),
   readMonthsWithoutSettlement: mocks.readMonthsWithoutSettlement,
+}));
+// Read on PostgreSQL in invoice-amount-rules.db.test.ts.
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: mocks.planFeePrepaidReader }));
+vi.mock("@/lib/invoice-amount-differences", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/invoice-amount-differences")>()), readOpenInvoiceDifferences: mocks.readOpenInvoiceDifferences,
 }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -60,6 +67,8 @@ const settlement = (overrides: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.queryRaw.mockResolvedValue([]);
+  mocks.planFeePrepaidReader.mockResolvedValue(() => false);
+  mocks.readOpenInvoiceDifferences.mockResolvedValue({ rows: [], truncated: false });
   mocks.readMonthsWithoutSettlement.mockResolvedValue({ rows: [], truncated: false });
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.vendorFindMany.mockResolvedValue([vendor, {
@@ -203,6 +212,27 @@ describe("admin settlement source attribution", () => {
     expect(blocked).toContain("示範商家 2026-08：請先鎖定 2026-07 的月結。");
     mocks.adjustmentFindMany.mockResolvedValue([]);
     await expect(page()).resolves.toContain("示範商家 2026-08：較早月份都已鎖定，請再鎖定一次。");
+  });
+
+  it("lists invoices whose amount differs from the latest calculation, and why a month has no monthly fee (A21-01)", async () => {
+    const page = async () => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
+    mocks.settlementFindMany.mockResolvedValue([settlement({ monthlyFeeCents: BigInt(0) })]);
+    const before = await page();
+    expect(before).not.toContain("帳單金額和最新計算不同");
+    expect(before).not.toContain("本月月費已在選方案時付清");
+
+    const row = { invoiceId: "invoice-1", invoiceNumber: "INV-1", vendorId: vendor.id, vendorName: vendor.name, monthKey: "2026-07", settlementLocked: false, invoiceTotalCents: 99_900, calculatedTotalCents: 120_000 };
+    mocks.readOpenInvoiceDifferences.mockResolvedValue({ rows: [row, { ...row, invoiceId: "invoice-2", monthKey: "2026-06", settlementLocked: true }], truncated: true });
+    mocks.planFeePrepaidReader.mockResolvedValue(() => true);
+    const html = await page();
+    expect(html).toContain("帳單金額：NT$999");
+    expect(html).toContain("最新計算：NT$1,200");
+    expect(html).toContain(`vendor=${vendor.id}&amp;month=2026-07#generate-settlement`);
+    expect(html).not.toContain("month=2026-06#generate-settlement");
+    expect(html).toContain("月結已鎖定，不能重新產生；帳單維持原金額。");
+    expect(html).toContain("只列出前 50 筆");
+    expect(html).toContain("本月月費已在選方案時付清。");
+    expect(mocks.planFeePrepaidReader).toHaveBeenCalledWith(expect.any(Object), "all-vendors");
   });
 
   it("offers the lock only after the month ended in UTC, and names late payments (A20-11)", async () => {
