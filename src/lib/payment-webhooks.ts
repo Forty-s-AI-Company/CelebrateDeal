@@ -1223,7 +1223,8 @@ function alertUnreadableCommissionSnapshot(payload: PaymentWebhookPayloadInput, 
 }
 
 /** Finalizes the claimed event inside the payment transaction, only while the claim still holds. */
-async function finalizeWebhookEvent(tx: Prisma.TransactionClient, event: WebhookEvent, vendorId: string) {
+async function finalizeWebhookEvent(tx: Prisma.TransactionClient, event: WebhookEvent | undefined, vendorId: string) {
+  if (!event) return;
   const processedEvent = await withPaymentWebhookStage("EVENT_FINALIZE", () => tx.webhookEvent.updateMany({
     where: { id: event.id, status: event.status, retryCount: event.retryCount },
     data: { vendorId, status: "processed", processedAt: new Date(), errorMessage: null },
@@ -1307,7 +1308,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     if (secondCapture) {
       secondTrade = true;
       workItems = [secondCapture.recording];
-      if (event) await finalizeWebhookEvent(tx, event, vendor.id);
+      await finalizeWebhookEvent(tx, event, vendor.id);
       return secondCaptureResult(currentTransaction!);
     }
     const invariant = validatePaymentWebhookInvariants({
@@ -1554,7 +1555,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       }));
     }
 
-    if (event) await finalizeWebhookEvent(tx, event, vendor.id);
+    await finalizeWebhookEvent(tx, event, vendor.id);
 
     return {
       // On a first oversold recording this is the row as written in step C,

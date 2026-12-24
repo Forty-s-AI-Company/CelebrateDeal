@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   capturePlatformReferralAttribution,
@@ -162,6 +163,8 @@ describe("platform referral attribution boundary", () => {
       where: {
         vendorId: "vendor-buyer",
         status: { in: ["paid", "partially_refunded", "refunded"] },
+        // A21-02: a collected payment that activated nothing is no purchase.
+        metadata: { path: ["platformPaymentWorkItem"], equals: Prisma.DbNull },
         OR: [{ purpose: "platform_subscription" }, { metadata: { path: ["billingPurpose"], equals: "platform_subscription_checkout" } }],
       },
       select: { id: true },

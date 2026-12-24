@@ -48,9 +48,12 @@ afterEach(async () => {
   await db.platformReferralCommission.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.webhookEvent.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.auditLog.deleteMany({ where: { vendorId: { in: vendors } } });
+  await db.platformReferralAttribution.deleteMany({ where: { subscription: { vendorId: { in: vendors } } } });
   await db.vendor.deleteMany({ where: { id: { in: vendors } } });
   await db.billingPlan.deleteMany({ where: { id: { in: planIds.splice(0) } } });
-  await db.user.deleteMany({ where: { id: { in: userIds.splice(0) } } });
+  const users = userIds.splice(0);
+  await db.platformReferralCode.deleteMany({ where: { ownerUserId: { in: users } } });
+  await db.user.deleteMany({ where: { id: { in: users } } });
 });
 
 async function createVendor() {

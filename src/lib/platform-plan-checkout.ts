@@ -30,6 +30,12 @@ import {
   type PayUniStagingRetryPermit,
 } from "@/lib/payuni-staging-plan-test";
 import { requireFeature } from "@/lib/feature-gates";
+import {
+  platformCheckoutReusable,
+  platformPaymentRetryAdapter,
+  resolveStalePlatformPayment,
+  type StalePlatformPaymentOutcome,
+} from "@/lib/platform-payment-retry";
 
 const PLAN_CHANGE_MAX_ATTEMPTS = 3;
 const DEFAULT_BILLING_PAYMENT_MODE = "platform";
@@ -167,7 +173,17 @@ async function existingPlanCheckout(tx: Prisma.TransactionClient, input: {
     const subscription = subscriptionId
       ? await tx.vendorSubscription.findUnique({ where: { id: subscriptionId }, include: { plan: true } })
       : null;
-    if (canReusePlanCheckout({ ...input, transaction: existingCheckout, subscription })) {
+    const reusable = canReusePlanCheckout({ ...input, transaction: existingCheckout, subscription });
+    // A21-02 F-2: PayUni is asked about a checkout that is older than 15
+    // minutes, or that this selection can no longer use (another plan was
+    // chosen since, or the price changed). One that another request is still
+    // setting up is left alone. The staging live plan test keeps its permits.
+    const beingSetUp = subscription?.status === "pending_payment" && !hasStoredCheckoutSession(existingCheckout.metadata);
+    if (!input.stagingLivePlan && !input.stagingRetry && platformPaymentRetryAdapter(existingCheckout)
+      && (!platformCheckoutReusable(existingCheckout) || (!reusable && !beingSetUp))) {
+      return { outcome: "stale" as const, transaction: existingCheckout };
+    }
+    if (reusable) {
       return { outcome: "reuse" as const, plan: input.plan, subscription, transaction: existingCheckout };
     }
     // Mismatched pending snapshots never release their key or regenerate forms.
@@ -298,6 +314,21 @@ async function captureReusedPlanReferral(
   });
   if (existing) return null;
   return capturePaidPlanReferral(tx, { ...input, subscriptionId, requiresPayment: true });
+}
+
+const STALE_CHECKOUT_PATHS: Record<Exclude<StalePlatformPaymentOutcome, "retry">, string> = {
+  paid: "/billing/plans?status=paid",
+  confirming: "/billing/plans?error=confirming",
+  manual_review: "/billing/plans?error=manual_review",
+  query_failed: "/billing/plans?error=query_failed",
+};
+
+/** Asks PayUni about the old checkout, outside any transaction; null means it is closed and a new one may start. */
+async function staleCheckoutPath(transaction: PaymentTransaction, actor: { id: string; label: string }) {
+  const adapter = platformPaymentRetryAdapter(transaction);
+  if (!adapter) return "/billing/plans?error=conflict";
+  const outcome = await resolveStalePlatformPayment({ vendorId: transaction.vendorId, transactionId: transaction.id, adapter, actor });
+  return outcome === "retry" ? null : STALE_CHECKOUT_PATHS[outcome];
 }
 
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
@@ -533,6 +564,11 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
+      if (result.outcome === "stale") {
+        const path = await staleCheckoutPath(result.transaction, { id: member.id, label: member.role });
+        if (path) return { kind: "redirect", path };
+        continue;
+      }
       if (result.outcome === "unavailable") {
         return { kind: "redirect", path: "/billing/plans?error=unavailable" };
       }

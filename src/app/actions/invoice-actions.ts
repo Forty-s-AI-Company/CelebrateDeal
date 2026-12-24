@@ -1,7 +1,7 @@
 "use server";
 
 import { paymentTransactionPurposeFor } from "@/lib/payment-transaction-purpose";
-import { Prisma } from "@prisma/client";
+import { Prisma, type Invoice, type PaymentTransaction } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
@@ -18,6 +18,8 @@ import {
 import { wp4SourceBoundTransactionMetadata } from "@/lib/wp4-source-bound-transaction";
 import { withPaymentOrderNumberRetry } from "@/lib/payment-order-number";
 import { requireFeature } from "@/lib/feature-gates";
+import { platformCheckoutReusable, platformPaymentRetryAdapter, resolveStalePlatformPayment } from "@/lib/platform-payment-retry";
+import { openInvoicePaymentWorkItem } from "@/lib/platform-payment-work-items";
 
 const INVOICE_PAYMENT_PURPOSE = "invoice_payment";
 const INVOICE_PAYMENT_MAX_ATTEMPTS = 3;
@@ -83,6 +85,59 @@ async function failInvoicePaymentCheckout(transactionId: string) {
   });
 }
 
+/**
+ * What an existing payment under this invoice's checkout key means, or null
+ * when it no longer owns the key (its attempt ended) and a new one may start.
+ */
+async function existingInvoiceCheckout(tx: Prisma.TransactionClient, input: { vendorId: string; checkoutIdempotencyKey: string; invoice: Invoice }) {
+  const { invoice } = input;
+  const existing = await tx.paymentTransaction.findUnique({
+    where: { vendorId_checkoutIdempotencyKey: { vendorId: input.vendorId, checkoutIdempotencyKey: input.checkoutIdempotencyKey } },
+  });
+  if (!existing) return null;
+  const existingMetadata = metadataObject(existing.metadata);
+  if (billingPurposeFromMetadata(existingMetadata) !== INVOICE_PAYMENT_PURPOSE
+    || invoiceIdFromMetadata(existingMetadata) !== invoice.id
+    || existing.status === "paid") return { outcome: "conflict" as const, invoice };
+  if (existing.status !== "pending") {
+    // A failed or otherwise terminal attempt no longer owns the retry key.
+    await tx.paymentTransaction.update({
+      where: { id: existing.id },
+      data: { checkoutIdempotencyKey: null },
+    });
+    return null;
+  }
+  const amountMatches = existing.grossAmountCents === invoice.totalCents;
+  // A21-02 F-2: PayUni is asked about a checkout older than 15 minutes, or
+  // for another amount than the invoice has now.
+  if ((!amountMatches || !platformCheckoutReusable(existing)) && platformPaymentRetryAdapter(existing)) {
+    return { outcome: "stale" as const, invoice, transaction: existing };
+  }
+  if (!amountMatches) return { outcome: "conflict" as const, invoice };
+  // Another request may still be creating the provider checkout
+  // snapshot. Never call the provider a second time while the
+  // server-owned transaction is pending without a stored session.
+  // The first request will either persist the snapshot or fail the
+  // transaction; a later retry can then safely replay or recreate it.
+  if (!hasStoredCheckoutSession(existingMetadata)) return { outcome: "in_progress" as const, invoice };
+  return { outcome: "reuse" as const, invoice, transaction: existing, hasCheckoutSession: true };
+}
+
+const STALE_PAYMENT_QUERY = {
+  paid: "status=paid",
+  confirming: "error=confirming",
+  manual_review: "error=manual_review",
+  query_failed: "error=query_failed",
+} as const;
+
+/** Asks PayUni about the old checkout, outside any transaction; null means it is closed and a new one may start. */
+async function stalePaymentQuery(transaction: PaymentTransaction, actor: { id: string; label: string }) {
+  const adapter = platformPaymentRetryAdapter(transaction);
+  if (!adapter) return "error=conflict";
+  const outcome = await resolveStalePlatformPayment({ vendorId: transaction.vendorId, transactionId: transaction.id, adapter, actor });
+  return outcome === "retry" ? null : STALE_PAYMENT_QUERY[outcome];
+}
+
 export async function payInvoiceAction(formData: FormData) {
   await assertServerActionSecurity(formData);
   const { vendor, member } = await requireVendorFinance(INVOICE_PAYMENT_PATH);
@@ -116,38 +171,13 @@ export async function payInvoiceAction(formData: FormData) {
           return { outcome: "not_payable" as const, invoice };
         }
 
-        const existing = await tx.paymentTransaction.findUnique({
-          where: { vendorId_checkoutIdempotencyKey: { vendorId: vendor.id, checkoutIdempotencyKey } },
-        });
-        if (existing) {
-          const existingMetadata = metadataObject(existing.metadata);
-          const matchesInvoice = billingPurposeFromMetadata(existingMetadata) === INVOICE_PAYMENT_PURPOSE
-            && invoiceIdFromMetadata(existingMetadata) === invoice.id
-            && existing.grossAmountCents === invoice.totalCents;
-          if (!matchesInvoice) return { outcome: "conflict" as const, invoice };
-          if (existing.status === "pending") {
-            // Another request may still be creating the provider checkout
-            // snapshot. Never call the provider a second time while the
-            // server-owned transaction is pending without a stored session.
-            // The first request will either persist the snapshot or fail the
-            // transaction; a later retry can then safely replay or recreate it.
-            if (!hasStoredCheckoutSession(existingMetadata)) {
-              return { outcome: "in_progress" as const, invoice };
-            }
-            return {
-              outcome: "reuse" as const,
-              invoice,
-              transaction: existing,
-              hasCheckoutSession: hasStoredCheckoutSession(existingMetadata),
-            };
-          }
-          if (existing.status === "paid") return { outcome: "conflict" as const, invoice };
-          // A failed or otherwise terminal attempt no longer owns the retry key.
-          await tx.paymentTransaction.update({
-            where: { id: existing.id },
-            data: { checkoutIdempotencyKey: null },
-          });
+        // Money for this invoice that platform finance still has to settle:
+        // paying again could charge the merchant twice.
+        if (await openInvoicePaymentWorkItem(tx, { vendorId: vendor.id, invoiceId: invoice.id })) {
+          return { outcome: "needs_platform" as const, invoice };
         }
+        const existing = await existingInvoiceCheckout(tx, { vendorId: vendor.id, checkoutIdempotencyKey, invoice });
+        if (existing) return existing;
 
         const currentProvider = ensureProvider();
         try {
@@ -185,19 +215,24 @@ export async function payInvoiceAction(formData: FormData) {
         });
         return { outcome: "created" as const, invoice, transaction, hasCheckoutSession: false };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
-      break;
     } catch (error) {
       if (!isSerializationConflict(error)) throw error;
       if (attempt === INVOICE_PAYMENT_MAX_ATTEMPTS) {
         redirect(`${INVOICE_PAYMENT_PATH}/${encodeURIComponent(invoiceId)}?error=conflict`);
       }
+      continue;
     }
+    if (result.outcome !== "stale") break;
+    const staleQuery = await stalePaymentQuery(result.transaction, { id: member.id, label: member.role });
+    if (staleQuery) redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?${staleQuery}`);
   }
 
   if (!result || result.outcome === "missing") redirectError("invalid_invoice");
   if (result.outcome === "already_paid") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?status=paid`);
   if (result.outcome === "not_payable") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=not_payable`);
-  if (result.outcome === "conflict") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=conflict`);
+  if (result.outcome === "needs_platform") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=manual_review`);
+  // "stale" here: every attempt found an old payment again.
+  if (result.outcome === "conflict" || result.outcome === "stale") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=conflict`);
   if (result.outcome === "in_progress") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=checkout_in_progress`);
   if (result.outcome === "provider_unavailable") redirect(`${INVOICE_PAYMENT_PATH}/${result.invoice.id}?error=checkout`);
 

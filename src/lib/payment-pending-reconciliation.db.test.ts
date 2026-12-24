@@ -113,7 +113,7 @@ const provider = {
   answers: new Map<string, ProviderAnswer>(),
   calls: [] as string[],
   /** Runs inside the provider call, before the answer returns (a callback arriving mid-reconcile). */
-  during: null as null | ((orderNumber: string) => void),
+  during: null as null | ((orderNumber: string) => void | Promise<void>),
 };
 
 function encrypt(payload: Record<string, unknown>) {
@@ -144,7 +144,7 @@ async function payUniQueryStub(url: string | URL | Request, init?: RequestInit) 
   expect(String(url)).toBe("https://sandbox-api.payuni.com.tw/api/trade/query");
   const orderNumber = requestedOrder(init);
   provider.calls.push(orderNumber);
-  provider.during?.(orderNumber);
+  await provider.during?.(orderNumber);
   const answer = provider.answers.get(orderNumber) ?? { kind: "not_found" };
   if (answer.kind === "network") throw Object.assign(new Error("synthetic timeout"), { name: "TimeoutError" });
   if (answer.kind === "not_found") return new Response(signedBody({ Status: "QUERY03001" }));
@@ -1039,6 +1039,43 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(await paidOrderEvents(t, c)).toBe(0);
     expect(await db.affiliateCommission.count({ where: { vendorId: t.vendor.id } })).toBe(0);
     expect(await db.auditLog.count({ where: { targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } } })).toBe(0);
+  });
+
+  // A21-02 F-4: PayUni collected the order twice; the other trade is booked first.
+  it.each([
+    ["the query's own trade is new", false],
+    ["the query's trade has an exhausted event", true],
+  ])("records a second trade for finance when a callback books another one during the query (%s)", async (_label, exhaustedFirst) => {
+    const t = await tenant("second-trade");
+    const c = await checkout(t);
+    if (exhaustedFirst) await exhaustPaidNotify(c);
+    const booked = `OTHER${randomUUID().slice(0, 8)}`;
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+    provider.during = async () => { expect((await paidNotify(c.orderNumber, booked)).status).toBe(200); };
+
+    await reconcile();
+
+    expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).toMatchObject({ status: "paid", providerTradeNo: booked });
+    expect(await db.webhookEvent.findFirstOrThrow({ where: { vendorId: t.vendor.id, eventId: { startsWith: "manual:duplicate-capture:" } } }))
+      .toMatchObject({ status: "needs_manual_reconciliation" });
+    expect(await paidOrderEvents(t, c)).toBe(1);
+    expect(await db.affiliateCommission.count({ where: { vendorId: t.vendor.id } })).toBe(1);
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled" });
+  });
+
+  it("lets an administrator reprocess the exhausted event of a second trade: recorded, never booked", async () => {
+    const t = await tenant("second-trade-admin");
+    const c = await checkout(t);
+    const exhausted = await exhaustPaidNotify(c);
+    const booked = `OTHER${randomUUID().slice(0, 8)}`;
+    expect((await paidNotify(c.orderNumber, booked)).status).toBe(200);
+
+    await expect(recoverExhaustedPaidWebhookEvent({ webhookEventId: exhausted.id, actorId: "platform-admin-synthetic" }))
+      .resolves.toMatchObject({ status: "recovered" });
+
+    expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).toMatchObject({ status: "paid", providerTradeNo: booked });
+    expect(await db.webhookEvent.count({ where: { vendorId: t.vendor.id, eventId: { startsWith: "manual:duplicate-capture:" } } })).toBe(1);
+    expect(await paidOrderEvents(t, c)).toBe(1);
   });
 
   it("never lets another tenant's payment or event steer a recovery", async () => {
