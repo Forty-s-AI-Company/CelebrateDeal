@@ -36,8 +36,9 @@ const testRuntime = vi.hoisted(() => {
     commissionLedgerPayableState: vi.fn(),
     appendCommissionLedgerEntry: vi.fn(),
     reconcileAffiliatePendingPayout: vi.fn(),
+    closeAffiliatePayoutWithNothingPayable: vi.fn(),
     assertAffiliateCommissionTransition: vi.fn(),
-    writeAuditLog: vi.fn(),
+    writeAuditLogInTransaction: vi.fn(),
     revalidatePath: vi.fn(),
     redirect: vi.fn((path: string): never => {
       throw new Error(`redirect:${path}`);
@@ -50,7 +51,7 @@ vi.mock("next/navigation", () => ({ redirect: testRuntime.redirect }));
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: testRuntime.requireFinanceAdmin }));
 vi.mock("@/lib/audit", () => ({
   auditSnapshot: (value: unknown) => value,
-  writeAuditLog: testRuntime.writeAuditLog,
+  writeAuditLogInTransaction: testRuntime.writeAuditLogInTransaction,
 }));
 vi.mock("@/lib/affiliate-commission-accounting", () => ({
   appendCommissionLedgerEntry: testRuntime.appendCommissionLedgerEntry,
@@ -59,6 +60,7 @@ vi.mock("@/lib/affiliate-commission-accounting", () => ({
 vi.mock("@/lib/affiliate-payout-accounting", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/affiliate-payout-accounting")>()),
   reconcileAffiliatePendingPayout: testRuntime.reconcileAffiliatePendingPayout,
+  closeAffiliatePayoutWithNothingPayable: testRuntime.closeAffiliatePayoutWithNothingPayable,
 }));
 vi.mock("@/lib/affiliate-commission", () => ({
   assertAffiliateCommissionTransition: testRuntime.assertAffiliateCommissionTransition,
@@ -115,9 +117,12 @@ describe("voidAffiliateCommissionAction", () => {
       where: { id: "commission-1", vendorId: "vendor-1", status: "pending" },
       data: { status: "void", settledAt: expect.any(Date) },
     });
-    // A pending commission is not part of any merchant payout yet.
+    // A pending commission is not part of any merchant payout yet, but it may
+    // be what kept a payout of 0 open: checked once it is void.
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
-    expect(testRuntime.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({
+    expect(testRuntime.closeAffiliatePayoutWithNothingPayable).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, { vendorId: "vendor-1", affiliateId: "affiliate-1", monthKey: "2026-11" });
+    expect(testRuntime.closeAffiliatePayoutWithNothingPayable.mock.invocationCallOrder[0]).toBeGreaterThan(testRuntime.tx.affiliateCommission.updateMany.mock.invocationCallOrder[0]!);
+    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({
       actorId: "finance-admin-1",
       action: "void_affiliate_commission",
       targetId: "commission-1",
@@ -144,7 +149,7 @@ describe("voidAffiliateCommissionAction", () => {
     expect(testRuntime.tx.affiliateCommission.updateMany).not.toHaveBeenCalled();
     // The paid payout is history; it is never recalculated.
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
-    expect(testRuntime.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({
+    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({
       after: { commission: { ...testRuntime.commission, status: "paid" }, reason: "paid correction" },
     }));
   });
@@ -173,7 +178,7 @@ describe("voidAffiliateCommissionAction", () => {
     expect(testRuntime.appendCommissionLedgerEntry.mock.invocationCallOrder[0]).toBeLessThan(reconcileOrder);
     expect(testRuntime.tx.affiliateCommission.updateMany.mock.invocationCallOrder[0]).toBeGreaterThan(reconcileOrder);
     expect(testRuntime.db.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
-    expect(testRuntime.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ action: "void_affiliate_commission" }));
+    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({ action: "void_affiliate_commission" }));
   });
 
   it("does not reconcile a payout for a locked commission without an affiliate", async () => {
@@ -199,7 +204,7 @@ describe("voidAffiliateCommissionAction", () => {
     expect(testRuntime.appendCommissionLedgerEntry).not.toHaveBeenCalled();
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
     expect(testRuntime.tx.affiliateCommission.updateMany).not.toHaveBeenCalled();
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
     expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
   });
 
@@ -212,7 +217,25 @@ describe("voidAffiliateCommissionAction", () => {
     );
     // The recompute ran inside the transaction that the failed claim rolls back.
     expect(testRuntime.reconcileAffiliatePendingPayout).toHaveBeenCalledTimes(1);
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
+    expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it("fails the whole void when the audit row cannot be written in the transaction (A19-03)", async () => {
+    testRuntime.writeAuditLogInTransaction.mockRejectedValueOnce(new Error("synthetic audit failure"));
+    let transactionFailed = false;
+    testRuntime.db.$transaction.mockImplementationOnce(async (callback: (tx: typeof testRuntime.tx) => Promise<unknown>) => {
+      try {
+        return await callback(testRuntime.tx);
+      } catch (error) {
+        transactionFailed = true;
+        throw error;
+      }
+    });
+
+    await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow("synthetic audit failure");
+    // Rejected inside the callback, so the database rolls the void back.
+    expect(transactionFailed).toBe(true);
     expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
   });
 
@@ -223,17 +246,17 @@ describe("voidAffiliateCommissionAction", () => {
     await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow(
       "redirect:/admin/billing/dashboard?error=conflict",
     );
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
 
     testRuntime.db.$transaction.mockRejectedValueOnce(new Prisma.PrismaClientUnknownRequestError("deadlock detected", { clientVersion: "test" }));
     await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow(
       "redirect:/admin/billing/dashboard?error=conflict",
     );
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
 
     testRuntime.reconcileAffiliatePendingPayout.mockRejectedValueOnce(new Error("聯盟出款需先修正不合法的調整金額。"));
     await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow("聯盟出款需先修正不合法的調整金額。");
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -246,7 +269,7 @@ describe("voidAffiliateCommissionAction", () => {
       "redirect:/admin/billing/dashboard?error=commission",
     );
     expect(testRuntime.db.$transaction).not.toHaveBeenCalled();
-    expect(testRuntime.writeAuditLog).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
   });
 
   it("checks server action security before reading finance data", async () => {

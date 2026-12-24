@@ -1,4 +1,4 @@
-import { reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
+import { closeAffiliatePayoutWithNothingPayable, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { calculateMerchantAffiliateRefundTargets } from "@/lib/affiliate-tier-policy";
 import { merchantAffiliateCalculationForRefund } from "@/lib/merchant-affiliate-refund-scope";
 import { Prisma, type AffiliateCommission } from "@prisma/client";
@@ -29,6 +29,8 @@ export type PaymentRefundAccountingDb = Pick<
   | "affiliateCommission"
   | "affiliateCommissionLedgerEntry"
   | "affiliatePayout"
+  | "auditLog"
+  | "affiliateRemunerationSnapshot"
   | "refundRecord"
   | "merchantAffiliateCalculation"
   | "courseCommissionAllocation"
@@ -148,6 +150,9 @@ async function applyRefundToOneAffiliateCommission(db: PaymentRefundAccountingDb
   // payout. Recalculate it from all locked ledger balances before export.
   if (previousStatus === "locked" && commission.affiliateId) {
     await reconcileAffiliatePendingPayout(db, { vendorId: input.vendorId, affiliateId: commission.affiliateId, monthKey: commission.monthKey });
+  } else if (previousStatus !== nextStatus && commission.affiliateId) {
+    // A19-03: an unsettled commission may be what kept a payout of 0 open.
+    await closeAffiliatePayoutWithNothingPayable(db, { vendorId: input.vendorId, affiliateId: commission.affiliateId, monthKey: commission.monthKey });
   }
 
   return db.affiliateCommission.findUnique({ where: { id: commission.id } });

@@ -99,6 +99,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   vendor_payout_account_step_up_failed: "儲存收款帳戶時驗證失敗",
   approve_affiliate_payee_profile: "核准推廣夥伴收款資料",
   void_affiliate_commission: "作廢佣金",
+  close_affiliate_payout_nothing_payable: "聯盟月結無應付款項，自動結案",
   download_vendor_invoice_csv: "下載平台帳單明細",
   download_electronic_invoices_csv: "下載電子發票紀錄",
   download_registrations_csv: "下載報名名單",

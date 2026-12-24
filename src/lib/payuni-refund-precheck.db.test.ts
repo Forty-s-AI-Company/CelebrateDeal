@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A8-03 (#769 review MINOR-3) against PostgreSQL: a platform PayUni refund
@@ -239,6 +240,80 @@ describe("PayUni refund pre-provider check (A8-03)", () => {
       .resolves.toMatchObject({ status: "partially_refunded", refundedAmountCents: 4_000 });
     expect(await db.webhookEvent.count({ where: { vendorId: owner.id } })).toBe(0);
     expect(spies.captureOperationalError).not.toHaveBeenCalled();
+  });
+
+  // A19-03: PostgreSQL aborts a transaction on a precondition read and Prisma
+  // reports it without a `code`. Transactions are numbered from the first
+  // reservation attempt; every other statement runs on the real database.
+  function dbAbortingPreconditionRead(abortedTransactions: number[]) {
+    let transactions = 0;
+    const wrapped = new Proxy(db, {
+      get(target, property) {
+        if (property !== "$transaction") return Reflect.get(target, property, target) as unknown;
+        return (callback: (tx: Prisma.TransactionClient) => Promise<unknown>, options: object) => {
+          transactions += 1;
+          const abort = abortedTransactions.includes(transactions);
+          return target.$transaction((tx) => callback(!abort ? tx : new Proxy(tx, {
+            get(txTarget, txProperty) {
+              if (txProperty !== "courseCommissionAllocation") return Reflect.get(txTarget, txProperty, txTarget) as unknown;
+              return { findMany: async () => { throw new Prisma.PrismaClientUnknownRequestError("ConnectorError: could not serialize access due to read/write dependencies among transactions", { clientVersion: "synthetic" }); } };
+            },
+          })), options);
+        };
+      },
+    });
+    return { wrapped, transactions: () => transactions };
+  }
+
+  function refundThrough(client: typeof db, vendorId: string, transactionId: string) {
+    return executePayUniRefund({
+      db: client, vendorId, transactionId, refundAmountCents: 4_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0, reason: "合成退款", actor,
+    });
+  }
+
+  it("retries a conflict without a code in the reservation and in the completion, with one PayUni call and one booking (A19-03)", async () => {
+    const owner = await vendor("codeless-retry");
+    const payment = await payUniPayment(owner.id);
+    // 1 aborted + 2 reserved, PayUni, 3 aborted + 4 aborted + 5 booked.
+    const { wrapped, transactions } = dbAbortingPreconditionRead([1, 3, 4]);
+
+    await expect(refundThrough(wrapped, owner.id, payment.transactionId)).resolves.toMatchObject({ disposition: "completed", transaction: { refundedAmountCents: 4_000 } });
+
+    expect(transactions()).toBe(5);
+    expect(spies.refundPayment).toHaveBeenCalledTimes(1);
+    expect(await refundRows(payment.transactionId)).toEqual([expect.objectContaining({ status: "processed", refundAmountCents: 4_000 })]);
+    await expect(db.commerceOrder.findUniqueOrThrow({ where: { id: payment.orderId } })).resolves.toMatchObject({ refundedAmountCents: 4_000 });
+    expect(await db.webhookEvent.count({ where: { vendorId: owner.id } })).toBe(0);
+  });
+
+  it("answers transaction_conflict when that conflict outlasts the reservation retries, without calling PayUni (A19-03)", async () => {
+    const owner = await vendor("codeless-reserve");
+    const payment = await payUniPayment(owner.id);
+    const { wrapped, transactions } = dbAbortingPreconditionRead([1, 2, 3]);
+
+    await expect(refundThrough(wrapped, owner.id, payment.transactionId)).resolves.toEqual({ disposition: "validation_failed", reason: "transaction_conflict" });
+
+    expect(transactions()).toBe(3);
+    expect(spies.refundPayment).not.toHaveBeenCalled();
+    expect(await refundRows(payment.transactionId)).toEqual([]);
+  });
+
+  it("records a transaction_conflict reconciliation item when it outlasts the completion retries, with one PayUni call (A19-03)", async () => {
+    const owner = await vendor("codeless-complete");
+    const payment = await payUniPayment(owner.id);
+    const { wrapped, transactions } = dbAbortingPreconditionRead([2, 3, 4]);
+
+    await expect(refundThrough(wrapped, owner.id, payment.transactionId)).resolves.toEqual({ disposition: "completion_pending_reconciliation" });
+
+    expect(transactions()).toBe(4);
+    expect(spies.refundPayment).toHaveBeenCalledTimes(1);
+    expect(await refundRows(payment.transactionId)).toEqual([expect.objectContaining({ status: "pending", refundAmountCents: 4_000 })]);
+    await expect(db.webhookEvent.findMany({ where: { vendorId: owner.id } })).resolves.toEqual([
+      expect.objectContaining({ payload: { reconciliation: expect.objectContaining({ failure: "transaction_conflict" }) } }),
+    ]);
+    // The pending reservation still blocks a second refund before PayUni.
+    await expect(refund(owner.id, payment.transactionId, 1_000)).resolves.toEqual({ disposition: "validation_failed", reason: "refund_in_progress" });
+    expect(spies.refundPayment).toHaveBeenCalledTimes(1);
   });
 
   it("refuses another vendor's payment: no PayUni call, no reservation on either vendor", async () => {

@@ -8,7 +8,10 @@ const mocks = vi.hoisted(() => ({
   snapshotFindMany: vi.fn(),
   requireVendorFinance: vi.fn(),
   getCsrfToken: vi.fn(),
+  zeroAffiliatePayoutState: vi.fn(),
 }));
+
+vi.mock("@/lib/affiliate-payout-accounting", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/affiliate-payout-accounting")>()), zeroAffiliatePayoutState: mocks.zeroAffiliatePayoutState }));
 
 vi.mock("@/app/actions", () => ({ recordAffiliatePayoutOutcomeAction: vi.fn() }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
@@ -71,6 +74,7 @@ beforeEach(() => {
   mocks.payoutFindMany.mockResolvedValue([pendingPayout]);
   mocks.payoutPolicyFindUnique.mockResolvedValue(null);
   mocks.snapshotFindMany.mockResolvedValue([]);
+  mocks.zeroAffiliatePayoutState.mockResolvedValue("closable");
 });
 
 afterEach(() => vi.unstubAllEnvs());
@@ -211,6 +215,63 @@ describe("/affiliates/commissions route", () => {
     expect(html).not.toContain('name="reason"');
     expect(html).not.toContain('placeholder="付款備註"');
     expect(html).not.toContain('placeholder="作廢原因"');
+  });
+
+  it("offers only a close-without-payment control for a zero payout left pending (A19-03)", async () => {
+    mocks.payoutPolicyFindUnique.mockResolvedValue({ enabled: true });
+    mocks.snapshotFindMany.mockResolvedValue([exportedSnapshot]);
+    const zero = { ...pendingPayout, commissionAmountCents: 0, finalAmountCents: 0 };
+    mocks.payoutFindMany.mockResolvedValue([zero]);
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain("這期佣金已全數沖回，沒有應付款項，不需要轉帳。");
+    expect(html).toContain("結案（無應付款項）");
+    expect(html).toContain('name="status" value="void"');
+    expect(html).not.toContain('name="status" value="paid"');
+    expect(html).not.toContain("標記已付款");
+    expect(html).not.toContain("標記作廢並沖回佣金");
+
+    mocks.payoutFindMany.mockResolvedValue([
+      { ...zero, status: "void" },
+      { ...zero, id: "zero-other-vendor", vendorId: "vendor-other" },
+      { ...zero, id: "zero-mismatched", commissionAmountCents: 500 },
+    ]);
+    const closed = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(closed).not.toContain("結案（無應付款項）");
+    expect(closed).not.toContain('name="status" value=');
+  });
+
+  it.each([
+    ["amount_unknown", "這期有佣金的金額尚待確認"],
+    ["unsettled_commission", "同月份還有尚未結算的佣金"],
+  ])("explains and hides the close control while a zero payout is %s (A19-03)", async (state, message) => {
+    mocks.zeroAffiliatePayoutState.mockResolvedValue(state);
+    const zero = { ...pendingPayout, affiliateId: "affiliate-1", commissionAmountCents: 0, finalAmountCents: 0 };
+    mocks.payoutFindMany.mockResolvedValue([zero]);
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain(message);
+    expect(html).toContain("請聯絡平台客服");
+    expect(html).not.toContain("已全數沖回，沒有應付款項");
+    expect(html).not.toContain("結案（無應付款項）");
+    expect(html).not.toContain('name="status" value=');
+    expect(mocks.zeroAffiliatePayoutState).toHaveBeenCalledWith(expect.anything(), zero);
+  });
+
+  it("asks whether the exported amount was transferred before a zero payout is closed (A19-03)", async () => {
+    mocks.zeroAffiliatePayoutState.mockResolvedValue("exported_quote");
+    mocks.payoutPolicyFindUnique.mockResolvedValue({ enabled: true });
+    mocks.snapshotFindMany.mockResolvedValue([exportedSnapshot]);
+    mocks.payoutFindMany.mockResolvedValue([{ ...pendingPayout, commissionAmountCents: 0, finalAmountCents: 0 }]);
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain("扣繳試算已匯出後，這期佣金才全數沖回");
+    expect(html).toContain("3.99");
+    for (const value of ["not_transferred", "transferred"]) {
+      const radio = html.match(new RegExp(`<input\\b[^>]*value="${value}"[^>]*>`, "u"))?.[0];
+      expect(radio).toContain('name="exportedTransfer"');
+      expect(radio).toContain("required");
+    }
+    expect(html).toContain("確認並結案");
+    expect(html).toContain('name="status" value="void"');
+    expect(html).not.toContain('name="status" value="paid"');
   });
 
   it("shows dispute holds and refuses payment controls while the payout is held", async () => {
