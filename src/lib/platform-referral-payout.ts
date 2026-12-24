@@ -12,7 +12,7 @@ export type PlatformReferralPayoutDb = Pick<
 >;
 
 /** Fixed codes the payout page explains; `conflict` is every other refusal. */
-export type PlatformReferralPayoutConflictCode = "conflict" | "ledger_changed" | "ledger_unchanged" | "month_not_ended";
+export type PlatformReferralPayoutConflictCode = "conflict" | "ledger_changed" | "ledger_unchanged" | "month_not_ended" | "nothing_to_batch";
 
 export class PlatformReferralPayoutMutationConflict extends Error {
   constructor(message: string, readonly code: PlatformReferralPayoutConflictCode = "conflict") {

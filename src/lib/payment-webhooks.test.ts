@@ -2106,7 +2106,7 @@ describe("payment webhook processing", () => {
         monthKey: payoutMonthKey,
         batchNumber,
         batchDate: new Date("2099-08-01T00:00:00.000Z"),
-        now: new Date("2099-08-01T00:00:00.000Z"),
+        now: new Date("9999-12-31T00:00:00.000Z"), // after the synthetic month above
       });
       return { synced, batch };
     });
@@ -2140,7 +2140,7 @@ describe("payment webhook processing", () => {
       monthKey: payoutMonthKey,
       batchNumber,
       batchDate: new Date("2099-08-02T00:00:00.000Z"),
-      now: new Date("2099-08-02T00:00:00.000Z"),
+      now: new Date("9999-12-31T00:00:00.000Z"), // after the synthetic month above
     });
     expect(replayed).toMatchObject({ id: result.batch!.id, batchNumber, totalCount: 1 });
     expect(await db.platformReferralPayoutBatch.count({ where: { batchNumber } })).toBe(1);
