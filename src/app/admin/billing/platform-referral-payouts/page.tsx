@@ -18,6 +18,7 @@ import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
 import { PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH } from "@/lib/platform-referral-vendor-stop";
 
 /** Newest self-serve codes shown on this page; older ones are still enforced, just not listed. */
@@ -34,7 +35,7 @@ async function loadSelfServeReferralCodes() {
       isActive: true,
       createdAt: true,
       owner: { select: { email: true, status: true } },
-      _count: { select: { attributions: true } },
+      _count: { select: { attributions: { where: { subscription: { status: { not: FAILED_PLATFORM_SUBSCRIPTION_STATUS } } } } } },
     },
   });
 }

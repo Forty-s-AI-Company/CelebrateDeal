@@ -27,12 +27,25 @@ type PlatformReferralDb = Pick<
 const ACTIVE_USER_STATUS = "active";
 
 /**
+ * A plan selection whose checkout failed, while it was set up or by a failed
+ * payment callback. The status is final: a late paid callback is refused.
+ *
+ * Its attribution stays (A19-06 review MINOR-2), so choosing a plan again on
+ * any device carries the referral over (unpaidPlatformReferralClickId). It is
+ * only kept for that retry:
+ * - it earns nothing by itself (accruePlatformReferralCommission);
+ * - it does not hold the click against another vendor, which takes it over;
+ * - referral counts and the administrator's referred vendor list leave it out.
+ */
+export const FAILED_PLATFORM_SUBSCRIPTION_STATUS = "payment_failed";
+
+/**
  * Plan selections that never became a paid subscription: a checkout still
  * waiting for payment, one replaced by a later selection, or one whose
- * payment setup failed. Their attribution does not count as the vendor's
- * referral and is released when the vendor selects a plan again.
+ * payment failed. Their attribution does not count as the vendor's referral
+ * and is released when the vendor selects a plan again.
  */
-export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", "payment_superseded", "payment_failed"] as const;
+export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", "payment_superseded", FAILED_PLATFORM_SUBSCRIPTION_STATUS] as const;
 
 /**
  * Review R-4: a selection that is not a purchase, so its referral neither
@@ -144,6 +157,7 @@ export type PlatformReferralClickWithCode = Prisma.PlatformReferralClickGetPaylo
  *   a referral that became a paid plan's subscription (only a vendor's first
  *   purchase is referred; changing plans later earns nothing new).
  * - used: this click already belongs to another vendor's or a paid purchase.
+ *   Another vendor's failed checkout does not hold it.
  * - unrecorded: no click.
  */
 export type PlatformReferralClickStatus = "recorded" | "expired" | "self" | "ineligible" | "used" | "unrecorded";
@@ -200,7 +214,8 @@ export async function evaluatePlatformReferralClick(
   const heldBy = click.attribution?.subscription;
   // The same rule as NOT_PURCHASED_SUBSCRIPTION_WHERE.
   const heldByPurchase = heldBy && !UNPAID_STATUSES.includes(heldBy.status) && heldBy.plan.monthlyPriceCents > 0;
-  if (heldBy && (heldBy.vendorId !== input.buyer.vendorId || heldByPurchase)) {
+  const heldByOtherVendor = heldBy && heldBy.vendorId !== input.buyer.vendorId && heldBy.status !== FAILED_PLATFORM_SUBSCRIPTION_STATUS;
+  if (heldByOtherVendor || heldByPurchase) {
     return { status: "used", click: null };
   }
 
@@ -247,8 +262,15 @@ export async function unpaidPlatformReferralClickId(
  *
  * The checkout calls this after it marked the vendor's older pending plan
  * selections as superseded. Attributions of those unpaid selections (and of
- * free plans, review R-4) are released here (as a failed checkout releases its own), so choosing another
- * plan before paying keeps the referral instead of losing it.
+ * free plans, review R-4) are released here, so choosing another plan before
+ * paying keeps the referral instead of losing it.
+ *
+ * One click belongs to one vendor (unique index on the click). When the click
+ * is still kept by another vendor's failed checkout, that attribution is
+ * released too: the vendor that uses the click now has it, and the other one
+ * has no referral left unless it clicks a link again. Run in a Serializable
+ * transaction: when both vendors choose at once, one of them retries and sees
+ * the other's result.
  */
 export async function capturePlatformReferralAttribution(
   db: PlatformReferralDb,
@@ -273,6 +295,13 @@ export async function capturePlatformReferralAttribution(
       subscription: { vendorId: input.buyer.vendorId, ...NOT_PURCHASED_SUBSCRIPTION_WHERE },
     },
   });
+
+  const heldBy = click.attribution?.subscription;
+  if (heldBy && heldBy.vendorId !== input.buyer.vendorId) {
+    await db.platformReferralAttribution.deleteMany({
+      where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: FAILED_PLATFORM_SUBSCRIPTION_STATUS } },
+    });
+  }
 
   return db.platformReferralAttribution.upsert({
     where: { subscriptionId: input.subscriptionId },

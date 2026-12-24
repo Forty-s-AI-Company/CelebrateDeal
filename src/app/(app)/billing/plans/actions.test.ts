@@ -455,7 +455,9 @@ describe("selectBillingPlanAction", () => {
     expect(mocks.capturePlatformReferralAttribution).not.toHaveBeenCalled();
   });
 
-  it("releases an uncompleted referral snapshot when provider checkout setup fails", async () => {
+  // A20-03: releasing it here lost the referral for a retry on another device.
+  // The retry moves it: referral-after-failed-checkout.db.test.ts.
+  it("keeps the referral snapshot on the failed selection when provider checkout setup fails", async () => {
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-1" }) });
     mocks.createCheckoutSession.mockRejectedValueOnce(new Error("provider unavailable"));
 
@@ -465,9 +467,7 @@ describe("selectBillingPlanAction", () => {
       where: { id: createdTransaction.id, status: "pending" },
       data: { status: "failed", checkoutIdempotencyKey: null },
     });
-    expect(mocks.platformReferralAttributionDeleteMany).toHaveBeenCalledWith({
-      where: { subscriptionId: createdSubscription.id },
-    });
+    expect(mocks.platformReferralAttributionDeleteMany).not.toHaveBeenCalled();
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
       where: { id: createdSubscription.id, status: "pending_payment" },
       data: { status: "payment_failed" },
