@@ -13,6 +13,7 @@ import {
 import { createPortal } from "react-dom";
 import { trapDialogFocus } from "@/components/landing-pages/unsaved-changes-dialog";
 import { useDialogBehavior } from "@/lib/use-dialog-behavior";
+import { useHydrated } from "@/lib/use-hydrated";
 
 export type ConfirmOptions = {
   /** The question, shown as the dialog title (same text the native confirm used). */
@@ -158,6 +159,10 @@ type ConfirmActionButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "o
  * submits the closest form via `requestSubmit(button)` once confirmed, so the
  * button's name, value and formAction travel with the form exactly as a
  * direct click would. Cancelling does nothing.
+ *
+ * A submit button that has to ask stays disabled until the page is hydrated:
+ * before that, the form posts natively and a click would skip the question.
+ * A `type="button"` cannot submit anything on its own, so it needs no guard.
  */
 export function ConfirmActionButton({
   children,
@@ -170,14 +175,23 @@ export function ConfirmActionButton({
   onConfirm,
   onClick,
   type = "button",
+  disabled = false,
+  className,
+  "aria-disabled": ariaDisabled,
   ...buttonProps
 }: ConfirmActionButtonProps) {
   const { confirm, dialog } = useConfirmDialog();
+  const hydrated = useHydrated();
+  const asksBeforeSubmit = type === "submit" && confirmRequired;
+  const waitsForConfirmation = asksBeforeSubmit && !hydrated;
   return (
     <>
       <button
         {...buttonProps}
         type={type}
+        disabled={disabled || waitsForConfirmation}
+        aria-disabled={waitsForConfirmation || ariaDisabled}
+        className={asksBeforeSubmit ? `${className ?? ""} disabled:cursor-not-allowed disabled:opacity-60` : className}
         aria-haspopup={confirmRequired ? "dialog" : undefined}
         onClick={(event) => {
           onClick?.(event);
