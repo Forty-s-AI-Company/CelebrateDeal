@@ -1,7 +1,19 @@
+import Link from "next/link";
+import { Search } from "lucide-react";
 import { createPlatformReferralPayoutBatchAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "@/app/actions/platform-referral-payout-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
+import {
+  listReferredVendors,
+  parseReferredVendorFilters,
+  PLATFORM_REFERRAL_PAYOUTS_PATH,
+  REFERRED_VENDOR_PAGE_SIZE,
+  REFERRED_VENDOR_QUERY_MAX_LENGTH,
+  REFERRED_VENDORS_ANCHOR,
+  referredVendorsHref,
+  type ReferredVendorFilters,
+} from "@/lib/admin-referred-vendors";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -77,158 +89,71 @@ function SelfServeReferralCodes({ codes }: { codes: SelfServeReferralCodeRow[] }
   );
 }
 
-/** Newest referred vendors shown on this page; vendors with a stop row are listed too. */
-const REFERRED_VENDOR_LIST_LIMIT = 200;
+const PAGE_LINK_CLASS = "inline-flex min-h-11 items-center rounded-md border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700";
 
-const REFERRED_VENDOR_STOP_SELECT = { reason: true, stoppedAt: true, resumedAt: true } as const;
-
-const REFERRED_VENDOR_ATTRIBUTION_SELECT = {
-  createdAt: true,
-  codeSnapshot: true,
-  owner: { select: { email: true } },
-  subscription: {
-    select: {
-      vendor: {
-        select: { id: true, name: true, platformReferralVendorStop: { select: REFERRED_VENDOR_STOP_SELECT } },
-      },
-    },
-  },
-} as const;
-
-type ReferredVendorRow = {
-  vendorId: string;
-  vendorName: string;
-  /** null only for a vendor that has commissions but no attribution row left. */
-  codeSnapshot: string | null;
-  ownerEmail: string | null;
-  selectedAt: Date | null;
-  stop: { reason: string; stoppedAt: Date; resumedAt: Date | null } | null;
-};
-
-/**
- * Vendors that chose a plan through a platform referral link, newest first,
- * plus every vendor that has a stop row (stopped now first, then recently
- * resumed), so a stopped vendor never drops off the list and can always be
- * resumed here, even one with commissions but no attribution (review A8
- * NIT-5). One row per vendor; every query is bounded and keyed by a list of
- * vendor ids (no query per row).
- */
-async function loadReferredVendors(): Promise<ReferredVendorRow[]> {
-  const db = getDb();
-  // Staging's Transaction Pooler has one connection: concurrent queries on
-  // this page hit Prisma P2024 (pool timeout), so every read here runs in
-  // order (same as /admin/billing/dashboard).
-  const stops = await db.platformReferralVendorStop.findMany({
-    orderBy: [{ resumedAt: { sort: "desc", nulls: "first" } }, { stoppedAt: "desc" }, { id: "desc" }],
-    take: REFERRED_VENDOR_LIST_LIMIT,
-    select: { ...REFERRED_VENDOR_STOP_SELECT, vendor: { select: { id: true, name: true } } },
-  });
-  const recent = await db.platformReferralAttribution.findMany({
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: REFERRED_VENDOR_LIST_LIMIT,
-    select: REFERRED_VENDOR_ATTRIBUTION_SELECT,
-  });
-
-  const attributionByVendor = new Map<string, (typeof recent)[number]>();
-  const addAttributions = (rows: typeof recent) => {
-    for (const row of rows) {
-      const vendorId = row.subscription.vendor.id;
-      if (!attributionByVendor.has(vendorId)) attributionByVendor.set(vendorId, row);
-    }
-  };
-  addAttributions(recent);
-  const recentVendorIds = [...attributionByVendor.keys()];
-
-  const stoppedWithoutRecent = stops.map((stop) => stop.vendor.id).filter((vendorId) => !attributionByVendor.has(vendorId));
-  if (stoppedWithoutRecent.length > 0) {
-    addAttributions(await db.platformReferralAttribution.findMany({
-      where: { subscription: { vendorId: { in: stoppedWithoutRecent } } },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: REFERRED_VENDOR_LIST_LIMIT,
-      select: REFERRED_VENDOR_ATTRIBUTION_SELECT,
-    }));
-  }
-  const commissionOnly = stoppedWithoutRecent.filter((vendorId) => !attributionByVendor.has(vendorId));
-  const commissionByVendor = new Map<string, { codeSnapshot: string; ownerEmail: string }>();
-  if (commissionOnly.length > 0) {
-    // Newest commission of each vendor: `distinct` keeps the first row per
-    // vendor in this order, and `take` then counts vendors, not commissions,
-    // so a vendor with many commissions cannot push the others out (review A8
-    // NIT-C). Prisma 6.19 applies distinct in memory over the vendors' rows
-    // (checked on PostgreSQL 16); recheck this when upgrading Prisma.
-    const commissions = await db.platformReferralCommission.findMany({
-      where: { vendorId: { in: commissionOnly } },
-      distinct: ["vendorId"],
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: commissionOnly.length,
-      select: { vendorId: true, codeSnapshot: true, owner: { select: { email: true } } },
-    });
-    for (const commission of commissions) {
-      if (!commissionByVendor.has(commission.vendorId)) {
-        commissionByVendor.set(commission.vendorId, { codeSnapshot: commission.codeSnapshot, ownerEmail: commission.owner.email });
-      }
-    }
-  }
-
-  const stopByVendor = new Map(stops.map((stop) => [stop.vendor.id, stop]));
-  const rowFor = (vendorId: string): ReferredVendorRow => {
-    const attribution = attributionByVendor.get(vendorId);
-    const stopRow = stopByVendor.get(vendorId);
-    const commission = commissionByVendor.get(vendorId);
-    const stop = stopRow
-      ? { reason: stopRow.reason, stoppedAt: stopRow.stoppedAt, resumedAt: stopRow.resumedAt }
-      : attribution?.subscription.vendor.platformReferralVendorStop ?? null;
-    return {
-      vendorId,
-      vendorName: attribution?.subscription.vendor.name ?? stopRow?.vendor.name ?? "",
-      codeSnapshot: attribution?.codeSnapshot ?? commission?.codeSnapshot ?? null,
-      ownerEmail: attribution?.owner.email ?? commission?.ownerEmail ?? null,
-      selectedAt: attribution?.createdAt ?? null,
-      stop,
-    };
-  };
-
-  // Stopped now first, then the newest selections, then resumed vendors that
-  // are not among the newest selections.
-  const order = [
-    ...stops.filter((stop) => stop.resumedAt === null).map((stop) => stop.vendor.id),
-    ...recentVendorIds,
-    ...stops.filter((stop) => stop.resumedAt !== null).map((stop) => stop.vendor.id),
-  ];
-  return [...new Set(order)].map(rowFor);
+/** Searches the whole referred vendor list on the server; a GET form, so it only navigates. */
+function ReferredVendorSearch({ query }: { query: string }) {
+  return (
+    <form method="get" action={`${PLATFORM_REFERRAL_PAYOUTS_PATH}#${REFERRED_VENDORS_ANCHOR}`} role="search" aria-label="搜尋被推薦商家" className="mt-4 grid gap-2">
+      <label htmlFor="referred-vendor-search" className="text-sm font-semibold text-slate-800">搜尋商家名稱、網址代稱，或推薦人姓名、Email、推薦碼</label>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <input id="referred-vendor-search" name="q" type="search" defaultValue={query} maxLength={REFERRED_VENDOR_QUERY_MAX_LENGTH} autoComplete="off" className="h-11 w-full rounded-md border border-border bg-white px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 sm:max-w-md" />
+        <button type="submit" className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-md border border-border px-5 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700">
+          <Search size={16} aria-hidden="true" />
+          搜尋商家
+        </button>
+      </div>
+      {query ? <Link href={referredVendorsHref()} className="justify-self-start text-sm font-semibold text-primary hover:underline">清除搜尋條件</Link> : null}
+    </form>
+  );
 }
 
-function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
+/** Keeps the search and page after a stop / resume; the action builds the URL from a fixed path. */
+function ReferredVendorListFields({ filters }: { filters: ReferredVendorFilters }) {
+  return (
+    <>
+      {filters.query ? <input type="hidden" name="listQuery" value={filters.query} /> : null}
+      {filters.page > 1 ? <input type="hidden" name="listPage" value={filters.page} /> : null}
+    </>
+  );
+}
+
+function ReferredVendors({ list, query }: { list: Awaited<ReturnType<typeof listReferredVendors>>; query: string }) {
+  const { rows, total, page, pageCount } = list;
+  const filters = { query, page };
   return (
     <Card className="mb-6 overflow-x-auto p-0">
       <div className="px-5 pt-5">
-        <h2 id="referred-vendors" className="scroll-mt-6 font-semibold text-slate-950">被推薦商家</h2>
+        <h2 id={REFERRED_VENDORS_ANCHOR} className="scroll-mt-6 font-semibold text-slate-950">被推薦商家</h2>
         <p className="mt-1 text-sm text-slate-500">
-          透過平台推薦連結選方案的商家（最新 {REFERRED_VENDOR_LIST_LIMIT} 家；停止中或停止過的商家也會列出）。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金。未付款的結帳不會自己過期；只有商家改選另一個方案，或舊結帳被金流回報付款失敗後再選方案，才會建立新結帳。新結帳也要符合原本的推薦條件才會記到推薦：商家點推薦連結後 30 天內、推薦碼仍啟用、推薦人帳號仍正常、推薦人不是這家商家的 owner、admin 或 accountant。停止原因只有平台管理員看得到。
+          透過平台推薦連結選方案的商家，停止中的排最前面，其餘依選方案時間由新到舊；停止中或停止過的商家也會列出，找不到時請用搜尋或換頁。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金。未付款的結帳不會自己過期；只有商家改選另一個方案，或舊結帳被金流回報付款失敗後再選方案，才會建立新結帳。新結帳也要符合原本的推薦條件才會記到推薦：商家點推薦連結後 30 天內、推薦碼仍啟用、推薦人帳號仍正常、推薦人不是這家商家的 owner、admin 或 accountant。停止原因只有平台管理員看得到。
+        </p>
+        <ReferredVendorSearch query={query} />
+        <p role="status" className="mt-3 text-sm text-slate-600">
+          {query ? `符合「${query}」的商家` : "被推薦商家"}共 {total} 家{pageCount > 1 ? `，每頁 ${REFERRED_VENDOR_PAGE_SIZE} 家，目前第 ${page} 頁` : ""}。
         </p>
       </div>
       {rows.length === 0 ? (
-        <p className="px-5 py-5 text-sm text-slate-500">還沒有透過平台推薦選方案的商家。</p>
+        <p className="px-5 py-5 text-sm text-slate-500">{query ? "找不到符合的被推薦商家。請換個關鍵字，或清除搜尋條件。" : "還沒有透過平台推薦選方案的商家。"}</p>
       ) : (
         <table className="mt-4 w-full min-w-[960px] text-sm">
           <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">商家</th><th className="px-5 py-3">推薦碼</th><th className="px-5 py-3">推薦人 Email</th><th className="px-5 py-3">選方案時間</th><th className="px-5 py-3">推薦佣金</th><th className="px-5 py-3">操作</th></tr></thead>
           <tbody className="divide-y divide-border">
             {rows.map((row) => {
               const vendor = { id: row.vendorId, name: row.vendorName };
-              const stop = row.stop;
-              const stopped = Boolean(stop && stop.resumedAt === null);
+              const stopped = row.stoppedAt !== null && row.resumedAt === null;
               return (
                 <tr key={vendor.id} className="align-top">
-                  <td className="px-5 py-4 font-semibold text-slate-950">{vendor.name}</td>
+                  <td className="px-5 py-4"><p className="font-semibold text-slate-950">{vendor.name}</p><p className="mt-1 text-xs text-slate-500 [overflow-wrap:anywhere]">{row.vendorSlug}</p></td>
                   <td className="px-5 py-4 font-mono text-slate-700">{row.codeSnapshot ?? "—"}</td>
                   <td className="px-5 py-4 text-slate-700">{row.ownerEmail ?? "—"}</td>
                   <td className="px-5 py-4 text-slate-500">{row.selectedAt ? formatDateTime(row.selectedAt) : "—"}</td>
                   <td className="px-5 py-4">
                     <Badge tone={stopped ? "orange" : "green"}>{stopped ? "已停止" : "照常"}</Badge>
-                    {stop && stopped ? (
-                      <p className="mt-1 max-w-xs break-words text-xs text-slate-500">{formatDateTime(stop.stoppedAt)} 停止：{stop.reason}</p>
-                    ) : stop?.resumedAt ? (
-                      <p className="mt-1 text-xs text-slate-500">{formatDateTime(stop.resumedAt)} 恢復</p>
+                    {row.stoppedAt && stopped ? (
+                      <p className="mt-1 max-w-xs break-words text-xs text-slate-500">{formatDateTime(row.stoppedAt)} 停止：{row.stopReason}</p>
+                    ) : row.resumedAt ? (
+                      <p className="mt-1 text-xs text-slate-500">{formatDateTime(row.resumedAt)} 恢復</p>
                     ) : null}
                   </td>
                   <td className="px-5 py-4">
@@ -237,6 +162,7 @@ function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
                         <CsrfField />
                         <input type="hidden" name="vendorId" value={vendor.id} />
                         <input type="hidden" name="mode" value="resume" />
+                        <ReferredVendorListFields filters={filters} />
                         <FormSubmitButton pendingChildren="恢復中…" pendingMessage="正在恢復這家商家的平台推薦佣金，請勿重複送出。" confirmMessage={`確認恢復「${vendor.name}」的平台推薦佣金？只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發；恢復前就建立的結帳之後付款也不計；還沒付款的商家要改選另一個方案（或舊結帳付款失敗後再選），而且推薦連結點擊仍在 30 天內，才會記到推薦。`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">恢復</FormSubmitButton>
                       </form>
                     ) : (
@@ -244,6 +170,7 @@ function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
                         <CsrfField />
                         <input type="hidden" name="vendorId" value={vendor.id} />
                         <input type="hidden" name="mode" value="stop" />
+                        <ReferredVendorListFields filters={filters} />
                         <input name="reason" required maxLength={PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} placeholder="停止原因（必填）" aria-label={`停止「${vendor.name}」推薦佣金的原因`} className="h-9 w-44 rounded-md border border-border px-2 text-xs" />
                         <FormSubmitButton pendingChildren="停止中…" pendingMessage="正在停止這家商家的平台推薦佣金，請勿重複送出。" confirmDestructive confirmMessage={`確認停止「${vendor.name}」的平台推薦佣金？之後這家商家的付款都不再產生推薦佣金，推薦人的其他商家不受影響；已記帳的佣金與出款不會變動。`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">停止推薦佣金</FormSubmitButton>
                       </form>
@@ -255,6 +182,15 @@ function ReferredVendors({ rows }: { rows: ReferredVendorRow[] }) {
           </tbody>
         </table>
       )}
+      {pageCount > 1 ? (
+        <nav aria-label="被推薦商家分頁" className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-3 text-sm text-slate-600">
+          <span>第 {page} 頁，共 {pageCount} 頁</span>
+          <span className="flex gap-2">
+            {page > 1 ? <Link href={referredVendorsHref({ query, page: page - 1 })} className={PAGE_LINK_CLASS}>上一頁</Link> : null}
+            {page < pageCount ? <Link href={referredVendorsHref({ query, page: page + 1 })} className={PAGE_LINK_CLASS}>下一頁</Link> : null}
+          </span>
+        </nav>
+      ) : null}
     </Card>
   );
 }
@@ -277,10 +213,12 @@ function statusTone(status: string) {
 export default async function AdminPlatformReferralPayoutsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   await requireFinanceAdmin();
-  const { error } = await searchParams;
+  const params = await searchParams;
+  const error = Array.isArray(params.error) ? params.error[0] : params.error;
+  const vendorFilters = parseReferredVendorFilters(params);
   // Staging's Transaction Pooler has one connection: concurrent queries on
   // this page hit Prisma P2024 (pool timeout), and a page that does not load
   // also blocks stop / resume / payout work. Read in order (review A8 MINOR-2,
@@ -290,7 +228,7 @@ export default async function AdminPlatformReferralPayoutsPage({
     include: { owner: true, payoutBatch: true },
   });
   const selfServeCodes = await loadSelfServeReferralCodes();
-  const referredVendors = await loadReferredVendors();
+  const referredVendors = await listReferredVendors(getDb(), vendorFilters);
   const open = payouts.filter((payout) => payout.status === "pending" || payout.status === "batched");
   const openAmount = open.reduce((sum, payout) => sum + payout.finalAmountCents, 0);
 
@@ -320,7 +258,7 @@ export default async function AdminPlatformReferralPayoutsPage({
 
       <SelfServeReferralCodes codes={selfServeCodes} />
 
-      <ReferredVendors rows={referredVendors} />
+      <ReferredVendors list={referredVendors} query={vendorFilters.query} />
 
       {payouts.length === 0 ? (
         <EmptyState title="尚無平台推薦應付款" description="先同步平台推薦佣金帳目，系統才會建立 推薦人與月份的彙總資料。" />

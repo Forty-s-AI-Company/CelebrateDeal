@@ -16,6 +16,14 @@ const db = {
 
 const buyer = { userId: "user-buyer", vendorId: "vendor-buyer" };
 
+/** Selections that are not a purchase: unpaid ones and free plans (review R-4). */
+const NOT_PURCHASED = {
+  OR: [
+    { status: { in: ["pending_payment", "payment_superseded", "payment_failed"] } },
+    { plan: { monthlyPriceCents: { lte: 0 } } },
+  ],
+};
+
 function clickRow(overrides: {
   id?: string;
   expiresAt?: Date;
@@ -25,7 +33,7 @@ function clickRow(overrides: {
   ownerStatus?: string;
   memberships?: { id: string }[];
   selfServeOwnerUserId?: string | null;
-  attribution?: { subscription: { vendorId: string; status: string } } | null;
+  attribution?: { subscription: { vendorId: string; status: string; plan: { monthlyPriceCents: number } } } | null;
 } = {}) {
   return {
     id: overrides.id ?? "click-1",
@@ -104,7 +112,7 @@ describe("platform referral attribution boundary", () => {
     expect(db.platformReferralAttribution.deleteMany).toHaveBeenCalledWith({
       where: {
         subscriptionId: { not: "subscription-1" },
-        subscription: { vendorId: "vendor-buyer", status: { in: ["pending_payment", "payment_superseded", "payment_failed"] } },
+        subscription: { vendorId: "vendor-buyer", ...NOT_PURCHASED },
       },
     });
   });
@@ -166,21 +174,34 @@ describe("platform referral attribution boundary", () => {
 
     await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
     expect(db.platformReferralAttribution.findFirst).toHaveBeenCalledWith({
-      where: { subscription: { vendorId: "vendor-buyer", status: { notIn: ["pending_payment", "payment_superseded", "payment_failed"] } } },
+      where: { subscription: { vendorId: "vendor-buyer", NOT: NOT_PURCHASED } },
       select: { id: true },
     });
     expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
   });
 
   it("reuses a click held by this vendor's unpaid selection but not one used elsewhere", async () => {
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "payment_superseded" } } }));
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "payment_superseded", plan: { monthlyPriceCents: 99_000 } } } }));
     await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-3", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
 
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "pending_payment" } } }));
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "pending_payment", plan: { monthlyPriceCents: 99_000 } } } }));
     await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
 
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "active" } } }));
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "active", plan: { monthlyPriceCents: 99_000 } } } }));
     await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
+  });
+
+  it("reuses a click held by this vendor's own free plan, never another vendor's or a paid vendor's (review R-4)", async () => {
+    const freePlan = { status: "active", plan: { monthlyPriceCents: 0 } };
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", ...freePlan } } }));
+    await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toMatchObject({ status: "recorded" });
+
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", ...freePlan } } }));
+    await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
+
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", ...freePlan } } }));
+    db.paymentTransaction.findFirst.mockResolvedValueOnce({ id: "paid-before" });
+    await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "ineligible", click: null });
   });
 
   it("isSelfPlatformReferral counts the buyer and anyone who manages the buying vendor's money", () => {

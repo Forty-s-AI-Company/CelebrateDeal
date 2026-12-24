@@ -278,9 +278,10 @@ export async function generateSettlementForVendor(
         },
       });
 
-      // An invoice is overdue only while its payment deadline has passed (the
-      // billing-cycle job marks `issued` with `dueAt < now`, the exact
-      // complement of `dueAt >= now` here). Before the payment term existed,
+      // An invoice is overdue only once its due day in Taiwan is over (the
+      // billing-cycle job marks `issued` with `dueAt < taiwanDayStart(now)`;
+      // `dueAt` was just stored as the end of that day, so `dueAt >= now` here
+      // is the exact complement). Before the payment term existed,
       // dueAt was the issue day itself, so an invoice could be `overdue` the
       // moment it was issued. When its deadline has not passed yet, reopen it
       // to `issued`. The conditional update only ever moves `overdue` to

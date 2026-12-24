@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { redirect } from "next/navigation";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { parseReferredVendorFilters, referredVendorsHref } from "@/lib/admin-referred-vendors";
 import { auditSnapshot } from "@/lib/audit";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import {
@@ -187,8 +188,6 @@ export async function setPlatformReferralCodeActiveAction(formData: FormData) {
   redirect("/admin/billing/platform-referral-payouts");
 }
 
-const REFERRED_VENDORS_PATH = "/admin/billing/platform-referral-payouts#referred-vendors";
-
 /**
  * Stops or resumes the platform referral commissions of ONE referred vendor
  * (review A8), without touching the referrer's code or their other vendors.
@@ -198,16 +197,18 @@ const REFERRED_VENDORS_PATH = "/admin/billing/platform-referral-payouts#referred
  * already exist are not changed (cancel those through refund / payout void).
  * The vendor id comes from the form and must belong to a vendor with a
  * platform referral (an attribution or a commission); the new state comes from
- * a fixed "stop"/"resume" field; actor and time come from the server.
+ * a fixed "stop"/"resume" field; actor and time come from the server. The
+ * list's search and page only go back into this page's own URL.
  */
 export async function setPlatformReferralVendorStopAction(formData: FormData) {
   await assertServerActionSecurity(formData);
   const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
+  const list = parseReferredVendorFilters({ q: text(formData, "listQuery"), page: text(formData, "listPage") });
   const vendorId = text(formData, "vendorId");
   const mode = text(formData, "mode");
   const reason = mode === "stop" ? normalizePlatformReferralStopReason(text(formData, "reason")) : null;
   if (!vendorId || vendorId.length > 64 || (mode !== "stop" && mode !== "resume") || (mode === "stop" && !reason)) {
-    redirect("/admin/billing/platform-referral-payouts?error=invalid_vendor_stop#referred-vendors");
+    redirect(referredVendorsHref(list, "invalid_vendor_stop"));
   }
 
   let changed = false;
@@ -239,10 +240,10 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof PlatformReferralVendorStopError && error.code === "not_referred") {
-      redirect("/admin/billing/platform-referral-payouts?error=vendor_not_referred#referred-vendors");
+      redirect(referredVendorsHref(list, "vendor_not_referred"));
     }
     if (error instanceof PlatformReferralVendorStopError || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025", "P2034"].includes(error.code))) {
-      redirect("/admin/billing/platform-referral-payouts?error=conflict#referred-vendors");
+      redirect(referredVendorsHref(list, "conflict"));
     }
     throw error;
   }
@@ -250,7 +251,7 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
   // Review A8 NIT-1: stopping a vendor that is already stopped keeps the
   // first reason; say so instead of looking like the new reason was saved.
   if (!changed && mode === "stop") {
-    redirect("/admin/billing/platform-referral-payouts?error=vendor_already_stopped#referred-vendors");
+    redirect(referredVendorsHref(list, "vendor_already_stopped"));
   }
-  redirect(REFERRED_VENDORS_PATH);
+  redirect(referredVendorsHref(list));
 }

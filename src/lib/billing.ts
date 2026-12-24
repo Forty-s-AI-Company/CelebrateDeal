@@ -77,17 +77,39 @@ export function invoiceIssueAt(monthKey: string, billingCycleDay: number) {
   return new Date(Date.UTC(year, month, normalizedDay));
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Taiwan is UTC+8 all year (no daylight saving time). */
+const TAIWAN_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * 00:00 Taiwan time of the Taiwan calendar day that contains `at`. An invoice
+ * is overdue once its deadline is before today's Taiwan midnight: the merchant
+ * has the whole due day (as shown on the invoice page) to pay. Comparing days
+ * instead of `dueAt < now` gives the same answer for the end-of-day deadlines
+ * stored now and also gives invoices stored before 2026-12-24 (deadline at
+ * 00:00 UTC = 08:00 Taiwan time) their whole due day, without rewriting them.
+ */
+export function taiwanDayStart(at: Date) {
+  return new Date(Math.floor((at.getTime() + TAIWAN_OFFSET_MS) / DAY_MS) * DAY_MS - TAIWAN_OFFSET_MS);
+}
+
+/**
+ * The due day is the UTC calendar day of `value` plus the payment term (the
+ * same day the invoice pages have always shown); the deadline is the last
+ * millisecond of that day in Taiwan, 23:59:59.999 (15:59:59.999 UTC).
+ */
 function utcDayPlusPaymentTerm(value: Date) {
   return new Date(Date.UTC(
     value.getUTCFullYear(),
     value.getUTCMonth(),
-    value.getUTCDate() + INVOICE_PAYMENT_TERM_DAYS,
-  ));
+    value.getUTCDate() + INVOICE_PAYMENT_TERM_DAYS + 1,
+  ) - TAIWAN_OFFSET_MS - 1);
 }
 
 /**
- * The scheduled payment deadline of a month: the issue day plus the payment
- * term. An invoice issued on time gets exactly this deadline.
+ * The scheduled payment deadline of a month: the end (Taiwan time) of the
+ * issue day plus the payment term. An invoice issued on time gets exactly this
+ * deadline.
  */
 export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
   return utcDayPlusPaymentTerm(invoiceIssueAt(monthKey, billingCycleDay));
@@ -96,8 +118,9 @@ export function invoiceDueAt(monthKey: string, billingCycleDay: number) {
 /**
  * The payment deadline stored as `Invoice.dueAt`: the scheduled deadline, but
  * never earlier than the payment term counted from the UTC day the invoice was
- * first created. An invoice issued late (the job was down, a Stream usage
- * mismatch held the month, or an admin generated an old month by hand) still
+ * first created, always at the end of that day in Taiwan. An invoice issued
+ * late (the job was down, a Stream usage mismatch held the month, or an admin
+ * generated an old month by hand) still
  * gets the full term, so no invoice is overdue the moment it is created. The
  * anchor is `Invoice.createdAt`, which never changes after the first insert,
  * so regenerating an invoice never moves its deadline.

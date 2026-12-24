@@ -91,7 +91,7 @@ const settlement = {
 // The payment deadline (issue day 2026-08-05 plus the seven-day term). The
 // deadline rule itself is covered in billing.test.ts; here it is mocked and
 // the tests pin which anchor it receives and how its result is used.
-const paymentDeadline = new Date("2026-08-12T00:00:00.000Z");
+const paymentDeadline = new Date("2026-08-12T23:59:59.999+08:00");
 const issueRunAt = new Date("2026-08-05T17:22:00.000Z");
 
 const invoice = {
@@ -188,12 +188,12 @@ describe("generateSettlementForVendor", () => {
   it("anchors a regenerated invoice's deadline on its stored createdAt, so the deadline never moves", async () => {
     const lateCreatedAt = new Date("2026-08-20T17:22:00.000Z");
     mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, createdAt: lateCreatedAt });
-    mocks.invoicePaymentDeadline.mockReturnValue(new Date("2026-08-27T00:00:00.000Z"));
+    mocks.invoicePaymentDeadline.mockReturnValue(new Date("2026-08-27T23:59:59.999+08:00"));
 
     await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-25T17:22:00.000Z") });
 
     expect(mocks.invoicePaymentDeadline).toHaveBeenCalledWith("2026-07", 5, lateCreatedAt);
-    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ dueAt: new Date("2026-08-27T00:00:00.000Z") });
+    expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ dueAt: new Date("2026-08-27T23:59:59.999+08:00") });
   });
 
   it("refuses to touch an invoice with the same number that belongs to another vendor", async () => {
@@ -263,7 +263,7 @@ describe("generateSettlementForVendor", () => {
   it("keeps an overdue invoice overdue once its payment deadline has passed", async () => {
     mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "overdue" });
 
-    await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-12T00:00:00.001Z") });
+    await generateSettlementForVendor("vendor-1", "2026-07", { now: new Date("2026-08-13T00:00:00.000+08:00") });
 
     expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).toMatchObject({ dueAt: paymentDeadline });
     expect(mocks.invoiceUpsert.mock.calls[0]?.[0].update).not.toHaveProperty("status");

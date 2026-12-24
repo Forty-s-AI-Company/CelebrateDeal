@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { INVOICE_PAYMENT_TERM_DAYS } from "@/lib/billing";
 import { runBillingCycleJob } from "@/lib/billing-cycle-job";
 import { getDb } from "@/lib/db";
+import { formatDate } from "@/lib/format";
 
 /**
  * A6: the billing-cycle job issues last month's invoice on the issue day and
@@ -20,10 +21,13 @@ const db = getDb();
 const vendorIds: string[] = [];
 const planIds: string[] = [];
 
-// Settled month 2031-03, billing cycle day 5: issued 2031-04-05, due 2031-04-12.
+// Settled month 2031-03, billing cycle day 5: issued 2031-04-05, due at the end
+// of 2031-04-12 in Taiwan.
 const monthKey = "2031-03";
 const issueDay = new Date("2031-04-05T00:00:00.000Z");
-const deadline = new Date("2031-04-12T00:00:00.000Z");
+const deadline = new Date("2031-04-12T23:59:59.999+08:00");
+/** What the code before 2026-12-24 stored for the same due day (08:00 in Taiwan). */
+const earlierDeadline = new Date("2031-04-12T00:00:00.000Z");
 const dayMs = 24 * 60 * 60 * 1000;
 
 function runOwn(vendorId: string, now: Date) {
@@ -97,7 +101,12 @@ describe("billing-cycle job payment term (A6)", () => {
     expect(issuedRun).toMatchObject({ monthKey, processed: 1, skippedNotDue: 0, failed: 0, overdueMarked: 0 });
     const issued = await monthlyInvoice(vendor.id);
     expect(issued).toMatchObject({ status: "issued", dueAt: deadline, paidAt: null });
-    expect(issued.dueAt!.getTime() - issueDay.getTime()).toBe(INVOICE_PAYMENT_TERM_DAYS * dayMs);
+    expect(earlierDeadline.getTime() - issueDay.getTime()).toBe(INVOICE_PAYMENT_TERM_DAYS * dayMs);
+    expect(formatDate(issued.dueAt!)).toBe(formatDate(earlierDeadline));
+
+    // A run after 08:00 Taiwan time on the due day (00:00 UTC) used to mark it overdue.
+    await expect(runOwn(vendor.id, new Date("2031-04-12T08:00:00.001+08:00"))).resolves.toMatchObject({ overdueMarked: 0 });
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: deadline });
 
     // Exactly at the deadline the invoice is still payable on time.
     await runOwn(vendor.id, deadline);
@@ -157,7 +166,7 @@ describe("billing-cycle job payment term (A6)", () => {
     const vendor = await vendorWithSubscription();
     // The job did not issue this month until 2031-04-20, after the scheduled 2031-04-12 deadline.
     const lateRunAt = new Date("2031-04-20T17:22:00.000Z");
-    const lateDeadline = new Date("2031-04-27T00:00:00.000Z");
+    const lateDeadline = new Date("2031-04-27T23:59:59.999+08:00");
 
     const lateRun = await runOwn(vendor.id, lateRunAt);
 
@@ -180,6 +189,37 @@ describe("billing-cycle job payment term (A6)", () => {
     await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: lateDeadline });
   });
 
+  it("brings an invoice stored with the earlier 08:00 deadline to the end of the same day once, without flipping its status", async () => {
+    const vendor = await vendorWithSubscription();
+    await runOwn(vendor.id, new Date(issueDay.getTime() + 60 * 60 * 1000));
+    const issued = await monthlyInvoice(vendor.id);
+    // Marked overdue by an earlier version's run at noon on the due day.
+    await db.invoice.update({ where: { id: issued.id }, data: { status: "overdue", dueAt: earlierDeadline } });
+
+    // Same day: it is payable on time again, and stays so however often the job runs.
+    for (const at of ["2031-04-12T12:00:00.000+08:00", "2031-04-12T18:00:00.000+08:00", "2031-04-12T23:59:59.999+08:00"]) {
+      await runOwn(vendor.id, new Date(at));
+      await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: deadline });
+    }
+    for (const at of ["2031-04-13T00:00:00.000+08:00", "2031-04-13T01:22:00.000+08:00", "2031-04-14T01:22:00.000+08:00"]) {
+      await runOwn(vendor.id, new Date(at));
+      await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "overdue", dueAt: deadline });
+    }
+  });
+
+  it("gives an earlier month's invoice that is no longer regenerated its whole due day, without rewriting its deadline", async () => {
+    const vendor = await vendorWithSubscription();
+    // Billing day 28: the 2031-02 invoice is due 2031-04-04, when the job already settles 2031-03.
+    const dueAt = new Date("2031-04-04T00:00:00.000Z");
+    const older = await otherInvoice(vendor.id, { monthKey: "2031-02", status: "issued", dueAt });
+
+    await expect(runOwn(vendor.id, new Date("2031-04-04T23:59:59.999+08:00"))).resolves.toMatchObject({ overdueMarked: 0 });
+    await expect(db.invoice.findUnique({ where: { id: older.id } })).resolves.toMatchObject({ status: "issued", dueAt });
+
+    await expect(runOwn(vendor.id, new Date("2031-04-05T00:00:00.000+08:00"))).resolves.toMatchObject({ overdueMarked: 1 });
+    await expect(db.invoice.findUnique({ where: { id: older.id } })).resolves.toMatchObject({ status: "overdue", dueAt });
+  });
+
   it("leaves vendors outside the given scope untouched", async () => {
     const vendor = await vendorWithSubscription();
     const outside = await vendorWithSubscription();
@@ -187,7 +227,7 @@ describe("billing-cycle job payment term (A6)", () => {
 
     await runOwn(vendor.id, new Date(deadline.getTime() + 1));
 
-    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: new Date("2031-04-19T00:00:00.000Z") });
+    await expect(monthlyInvoice(vendor.id)).resolves.toMatchObject({ status: "issued", dueAt: new Date("2031-04-19T23:59:59.999+08:00") });
     await expect(db.invoice.count({ where: { vendorId: outside.id, monthKey } })).resolves.toBe(0);
     await expect(db.settlement.count({ where: { vendorId: outside.id } })).resolves.toBe(0);
     await expect(db.invoice.findUnique({ where: { id: outsideInvoice.id } })).resolves.toMatchObject({

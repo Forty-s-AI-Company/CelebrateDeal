@@ -233,6 +233,18 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.stopFindUniqueOrThrow.mockResolvedValue(activeStop);
   });
 
+  it("returns to the same search and page of the list, on this page's own path only", async () => {
+    const list = { listQuery: "小明 & 店", listPage: "3" };
+    const query = "q=%E5%B0%8F%E6%98%8E+%26+%E5%BA%97&page=3";
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因", ...list })))
+      .rejects.toThrow(`redirect:/admin/billing/platform-referral-payouts?${query}#referred-vendors`);
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: " ", ...list })))
+      .rejects.toThrow(`redirect:/admin/billing/platform-referral-payouts?error=invalid_vendor_stop&${query}#referred-vendors`);
+    // A forged value stays an encoded search term; a malformed page is dropped.
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: " ", listQuery: "//evil.test#x&error=y", listPage: "-1" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=invalid_vendor_stop&q=%2F%2Fevil.test%23x%26error%3Dy#referred-vendors");
+  });
+
   it("stops one referred vendor, with the reason, actor and commission count in a platform audit record", async () => {
     await expect(setPlatformReferralVendorStopAction(stopForm({
       vendorId: "vendor-1", mode: "stop", reason: "  推薦人自己的分身帳號  ", stoppedById: "forged-admin", stoppedAt: "2020-01-01",

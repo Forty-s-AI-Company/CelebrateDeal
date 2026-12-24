@@ -462,6 +462,7 @@
 - **推薦怎麼留到選方案（M-1）**：`/r/<code>` 記一筆點擊（`PlatformReferralClick.expiresAt` = 點擊後 30 天），只把 click id 放進 HttpOnly cookie `celebratedeal_platform_referral`（30 天）。方案頁**每次進來都讀這個 cookie**，不再需要 `?referral=1`（舊網址的 `referral=1` 照樣忽略），所以朋友沒登入被導去登入／註冊、建立商家、之後從選單進方案頁，或 owner 按選方案被要求重做 MFA 再回來，推薦都還在。商家聯盟的「直接進入公開頁」重設（`/api/affiliate-attribution/direct-entry`）只清商家推廣 cookie，不再清平台推薦 cookie。安全邊界不變：網址參數不能指定推薦碼；cookie 只有 `/r/<code>` 能設定（點另一個推薦連結會換成新的點擊，最後點的算）；30 天以資料庫的 `expiresAt` 為準，不會因為重新讀取而延長；結帳時表單的 click id 必須等於 cookie，再由伺服器重新判斷一次（`evaluatePlatformReferralClick`，方案頁與結帳共用同一套規則）。端到端回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`。
 - **自我推薦不算（m-1）**：選方案建立歸因時（`capturePlatformReferralAttribution`，買方 userId 與 vendorId 來自 session），推薦碼擁有者就是選方案的人，或在買方商家擔任能管帳務的財務角色（`VENDOR_FINANCE_ROLES`：owner、admin、accountant，任何成員狀態），就不建立 `PlatformReferralAttribution`，方案照常購買，付款後也不會產生平台推薦佣金。推薦人只是對方商家的其他角色（例如 support、編輯）照常歸因。方案頁看到這種連結時顯示「這是你自己（或你的商家負責帳務的成員）的推薦連結…不會記錄推薦人」，不帶 click id 進結帳（只是顯示，伺服器仍會再判斷一次）。另外開一個沒有任何成員資格的帳號，系統無法自動判斷，所以**撥款前必須人工核對推薦人和買方商家的身分與收款帳戶**（推薦人的收款帳戶、身分證字號或統編，不能和買方商家的擁有者、財務成員或發票資料相同；相同或可疑的配對先暫停撥款並作廢該筆佣金）。
 - **只推薦第一次購買（m-2）**：只有「從來沒付費買過平台方案、也還沒有成為訂閱的推薦歸因」的商家才會建立新歸因。已付費過的商家（`PaymentTransaction` 狀態 paid／partially_refunded／refunded，且是平台方案付款）透過連結換方案，不會產生新歸因與新佣金，方案頁顯示「推薦只算第一次購買」。尚未付款的選擇（`pending_payment`、被後來的選擇取代的 `payment_superseded`、`payment_failed`）不算既有歸因：商家付款前改選別的方案時，舊選擇的歸因會被釋放，推薦跟著新的選擇（同一個點擊可以再用，不會撞唯一索引）。免費方案不建立歸因，不會用掉商家唯一一次的推薦。
+  - **舊的免費方案歸因（複查 R-4，2026-12-24 修正）**：#892 之前選免費方案也會建立歸因，掛在 `active`／`ended` 的訂閱上，以前會讓從未付費的商家被永久判成「推薦只算第一次購買」。現在掛在**免費方案訂閱**（`BillingPlan.monthlyPriceCents` ≤ 0）上的歸因和未付款的選擇同樣處理（`NOT_PURCHASED_SUBSCRIPTION_WHERE`，`src/lib/platform-referral.ts`）：不擋新歸因；商家第一次選付費方案時釋放，一家商家仍只有一位推薦人。這個瀏覽器有推薦 cookie 就用 cookie 的點擊（R-3，付款前最後點的算）；沒有 cookie 就把舊歸因自己的點擊搬過去（同 R-1 (a)），點擊過了 30 天就不搬。每次都重新跑 `evaluatePlatformReferralClick`，**商家只要付過平台方案就一律不能換推薦人**，方案後來改成免費也一樣（看付款紀錄，不看方案現價）。不改寫既有資料，只在商家選付費方案時處理。回歸：`referral-flow.db.test.ts` 的「review R-4」。
 - **方案頁不顯示自助推薦人的姓名（m-3）**：自助推薦碼在方案頁的「推薦人名稱」只顯示「透過推薦連結」與推薦碼；管理員建立的舊碼維持顯示推薦人名稱。
 - **停用（m-5）**：推薦碼擁有者帳號不是 `active`（被 hold 或停用）時，不記錄新點擊、不建立新歸因，付款時也不產生新佣金（`accruePlatformReferralCommission` 讀歸因的 owner 狀態；付款本身照常）。平台管理員在 `/admin/billing/platform-referral-payouts` 的「自助推薦碼」區塊可以看最新 200 組自助碼（碼、擁有者 Email、建立時間、狀態、歸因數）並停用／重新啟用（`setPlatformReferralCodeActiveAction`：平台管理員＋15 分鐘內 MFA step-up、CSRF、只改 `selfServeOwnerUserId` 不為 NULL 的碼、寫 audit log `deactivate_platform_referral_code`／`activate_platform_referral_code`）。停用推薦碼擋新點擊、新歸因與之後的續費佣金；已建立歸因、之後才第一次付款的訂閱仍會記第一次付款佣金，需要在撥款前人工作廢（或用下面「只停一家被推薦商家」先擋下）。已記帳的佣金都不會被自動改動。停用推薦碼影響這個推薦人的**所有**商家；只要停其中一家，用「只停一家被推薦商家」。
 - **換方案或沿用結帳時推薦不會掉（複查 R-1，2026-12-20 修正）**：都在選方案的同一個 Serializable 交易內處理（`src/lib/platform-plan-checkout.ts`）。
@@ -503,7 +504,11 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 用途：某一家被推薦商家被查出是推薦人自己的分身、或推薦有爭議時，只停那一家的平台推薦佣金，推薦人的其他商家照常。實作：`src/lib/platform-referral-vendor-stop.ts`，資料表 `PlatformReferralVendorStop`（migration `20261223100000_platform_referral_vendor_stop`，一家商家一列）。
 
-- **在哪裡操作**：`/admin/billing/platform-referral-payouts` 的「被推薦商家」區塊。列出透過平台推薦連結選方案的商家（最新 200 家），另外**有停止列的商家（停止中或恢復過）也一定列出**，包括只剩佣金、沒有歸因列的商家，所以停止後一定能從這裡恢復（複查 A8 NIT-5）；一家一列，停止中的排最前面。欄位：商家名稱、推薦碼、推薦人 Email、選方案時間（只剩佣金的商家，推薦碼與推薦人取自這家最新一筆佣金：`distinct: ["vendorId"]`，每家一筆，佣金多的商家不會把其他商家擠出上限；選方案時間顯示「—」）、推薦佣金狀態（照常／已停止＋停止時間與原因；恢復過的顯示恢復時間）。每列有「停止推薦佣金」（原因必填，最多 500 字，送出前跳出破壞性確認）或「恢復」（送出前確認）。這頁的查詢一律依序執行、不同時發出（staging 的 Transaction Pooler 只有一條連線，同時查詢會 P2024，複查 A8 MINOR-2，做法同 `/admin/billing/dashboard`）；每個查詢都有上限 200，補查用商家 id 清單一次查完，不逐列查詢。
+- **在哪裡操作**：`/admin/billing/platform-referral-payouts` 的「被推薦商家」區塊（`src/lib/admin-referred-vendors.ts`）。只有平台財務管理員能看（`requireFinanceAdmin`，通過後才讀資料）。一家商家一列，列出**所有**有平台推薦歸因、平台推薦佣金或停止列的商家，沒有總筆數上限：伺服器端分頁，每頁 50 家，停止中的排最前面（最近停止的先），其餘依選方案時間由新到舊；頁碼超過最後一頁時顯示最後一頁，頁碼上限 500。
+  - **搜尋**（網址參數 `q`，最長 100 字，GET 表單）：不分大小寫比對商家名稱、網址代稱，或這家商家任何一筆歸因／佣金的推薦人姓名、Email、推薦碼；`%`、`_`、`\` 當一般文字。搜尋和分頁都在資料庫做，不受目前頁面限制。
+  - **欄位**：商家名稱與網址代稱、推薦碼、推薦人 Email、選方案時間（取最新一筆歸因；只剩佣金的商家，推薦碼與推薦人取最新一筆佣金，選方案時間顯示「—」）、推薦佣金狀態（照常／已停止＋停止時間與原因；恢復過的顯示恢復時間）。每列有「停止推薦佣金」（原因必填，最多 500 字，送出前跳出破壞性確認）或「恢復」（送出前確認）；送出後回到同一個搜尋與頁碼（只帶回搜尋字與頁碼，路徑由伺服器固定）。
+  - 這頁的查詢一律依序執行、不同時發出（staging 的 Transaction Pooler 只有一條連線，同時查詢會 P2024，複查 A8 MINOR-2，做法同 `/admin/billing/dashboard`）；清單固定兩個查詢（筆數、當頁資料），不逐列查詢。
+  - 回歸：`src/lib/admin-referred-vendors.db.test.ts`（230 家分頁每家剛好一次、最早的停止／恢復商家可搜尋到、推薦人搜尋、特殊字元）、`page.source-attribution.test.tsx`（非平台管理員不讀資料、搜尋與頁碼帶進連結和表單）。
 - **權限與檢查**（`setPlatformReferralVendorStopAction`）：CSRF（`assertServerActionSecurity`）、平台財務管理員＋15 分鐘內 MFA step-up（`requireFinanceAdminStepUp`）、`vendorId` 最長 64 字、`mode` 只接受 `stop`／`resume`、停止原因去頭尾空白後 1–500 字。`vendorId` 必須是「有平台推薦歸因或平台推薦佣金」的商家，否則不寫任何東西並顯示「找不到這家有平台推薦紀錄的商家」（不會建立孤兒列）。操作者與時間都由伺服器決定，表單送來的其他欄位一律忽略。Serializable 交易；同一家重複停止或重複恢復不做任何變更、也不寫 audit（冪等）；已經停止中的商家再按一次停止（例如兩個分頁、帶了新的原因），原因**不會**被改寫，頁面顯示固定訊息「這家商家已經是停止狀態，原因沒有變更。」（`?error=vendor_already_stopped`，訊息用白名單對照，不回顯輸入，複查 A8 NIT-1）；另一個請求先改了狀態時用條件式 `updateMany`／唯一鍵擋下，回頁面顯示衝突。每次真的變更都寫 audit log：`stop_platform_referral_vendor`／`resume_platform_referral_vendor`，before／after 是停止列（含原因、操作者、時間）與當時這家商家的佣金筆數；`vendorId` 記 NULL（平台紀錄），商家自己的稽核頁看不到停止原因。
 - **停止中**：這家商家的第一次付款（`accruePlatformReferralCommission`）與每月月費（`accruePlatformReferralRenewalCommission`）都不產生新佣金，回傳 null，不丟錯；付款、方案啟用、帳單入帳本身照常。判斷在付款通知同一個 Serializable 交易內讀取。判斷的是**系統處理／入帳的時間**，不是金流回報的付款時間：停止前就在金流付款成功、但付款通知在停止後才處理的（金流延遲、重試用盡後的補救、主動對帳補單、管理員重新入帳），一律不發（複查 A8 NIT-4）。停止以**商家**為單位：商家付款前改選方案、歸因被搬到新訂閱（R-1）、換訂閱，停止都照樣有效。停止不影響新歸因的建立（推薦人的連結照常記錄），只擋佣金。
 - **已經產生的佣金與出款不變**：停止與恢復都不改任何既有佣金、帳目或 `PlatformReferralPayout`。要取消既有佣金，走既有的退款／拒付流程或作廢出款（作廢出款以「推薦人＋月份」為單位，會連同那個月的其他商家一起沖回，見上一節）。
@@ -695,17 +700,18 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 平台向商家收的月費帳單（`Invoice`，`invoiceType: "monthly"`）由 billing-cycle 排程（`src/lib/billing-cycle-job.ts`）或管理員在 `/admin/billing/settlements` 手動產生，兩者都走 `generateSettlementForVendor`（`src/lib/billing-cycle.ts`）。日期規則在 `src/lib/billing.ts`。正式站目前不排 billing-cycle（月費收款尚未開放）。
 
 - **何時開立**：排程每次處理「上個月」，商家的帳單日（`VendorSubscription.billingCycleDay`，預設 5）到了才產生，也就是 `invoiceIssueAt(monthKey, billingCycleDay)`：上個月結束後那個月的帳單日 00:00 UTC。帳單日超過當月天數時取當月最後一天（例如帳單日 31 遇到 2 月取 28 或 29 日）。之後每次執行都會重新產生同一個月份，直到月結鎖定。
-- **繳費期限（`Invoice.dueAt`）**：`invoicePaymentDeadline`＝下列兩者較晚的一個：
+- **繳費期限（`Invoice.dueAt`）**：存**到期日台灣時間 23:59:59.999**（15:59:59.999 UTC），商家在畫面顯示的那一天整天都能準時繳費。`invoicePaymentDeadline`＝下列兩者較晚的一個到期日：
   - 排定期限 `invoiceDueAt`＝開立日加 `INVOICE_PAYMENT_TERM_DAYS`（7）天；
-  - 帳單**第一次建立**那天（UTC 日期 00:00）加 7 天。
+  - 帳單**第一次建立**那天（UTC 日期）加 7 天。
   準時開立時兩者相同。延後開立時（排程停擺後補跑、Stream 用量對帳不符讓月結被擋、管理員手動補產生舊月份、帳單日 28～31 號的商家在當月沒產生成功）期限從建立那天起算，所以帳單不會一建立就逾期。起算點是 `Invoice.createdAt`（建立時寫入本次執行時間，之後不會改），重新產生只讀它，期限不會因為每天重新產生而往後移。
-- **何時標成逾期**：每次排程結尾把 `status = issued` 且 `dueAt < now` 的帳單改成 `overdue`；只動 `issued`，不動其他狀態。剛好在期限那一刻仍是 `issued`。
+- **何時標成逾期**：每次排程結尾把 `status = issued` 且到期日（台灣時間）已經過完的帳單改成 `overdue`，條件是 `dueAt < taiwanDayStart(now)`（今天台灣時間 00:00）；只動 `issued`，不動其他狀態。到期日當天任何時間執行都不會標逾期，台灣時間隔天 00:00 起才會；正常排程是隔天 01:22。
 - **逾期目前只影響顯示**：商家帳單頁顯示橘色「已逾期」。`overdue` 與 `issued` 一樣可以付款（`invoice-actions.ts`、`payment-webhooks.ts` 都接受兩者），對帳也都當成未結，沒有停權、催繳或通知。商家帳單列表與明細的「繳費期限」只顯示台灣時間的日期，不顯示時間。
-- **已知限制（複審 NIT-A）**：`dueAt` 存的是 UTC 00:00（台灣當天 08:00）。正常排程在台灣隔天 01:22 才標逾期，商家在顯示的那一天整天都還不算逾期；但若有人在期限當天 08:00 之後手動觸發排程，會提早最多約 16 小時標成逾期。延後開立時，畫面上「建立時間 → 繳費期限」看起來可能只差 6 天（建立時間以台灣日期顯示、期限以 UTC 日期起算）。**在任何依逾期停權、催繳或通知的功能上線前**，要把期限改存成台灣時間當日 23:59:59.999、起算日改用台灣日期，並同步調整重開條件，讓它和逾期條件維持互補。
+- **2026-12-24 之前存的期限**：舊程式存到期日 00:00 UTC（台灣 08:00），到期日 08:00 之後手動觸發排程就會提早標逾期（複審 NIT-A）。處理方式不需要資料修補：(1) 逾期條件比較「天」，所以舊值也等到台灣隔天才算逾期；(2) 還會被重新產生的月份（上個月、月結未鎖定），下一次產生時把 `dueAt` 改成同一天的 23:59:59.999，之後每次算出來都一樣；提早被標成 `overdue` 的，當天重新產生時改回 `issued`；(3) 不再重新產生的舊帳單維持原值。畫面只顯示日期，三種情況顯示的日期都不變。
+- **到期日仍以 UTC 日期起算**：正常開立的帳單在台灣時間開立日隔天 01:22 建立，畫面上「建立時間 → 繳費期限」看起來可能只差 6 天（例如建立 8/6 01:22、期限 8/12，實際約 6 天 22 小時）。改用台灣日期起算會讓所有準時開立的帳單到期日往後一天，所以沒有改；月份與帳期（`monthRange`）同樣維持 UTC 切月，等會計師確認。
 - **重新產生時哪些狀態不會被改**：
   - `paid`／`partially_refunded`／`refunded`：金額不同就拒絕（`terminal_invoice_amount_conflict`），金額相同只更新 `dueAt`，狀態與 `paidAt` 不變。
   - `issued`／`void`／`draft`：更新金額與 `dueAt`，狀態不變。
-  - `overdue`：更新金額與 `dueAt`；只有算出來的期限還沒過（`dueAt >= now`，與逾期條件互補）時才以條件式更新（限定這張帳單、這個商家、狀態仍是 `overdue`）改回 `issued`。這是為了 A6 之前的舊帳單：舊版把開立日直接當期限，帳單一開立就被標成逾期。期限已過的仍維持 `overdue`。
+  - `overdue`：更新金額與 `dueAt`；只有算出來的期限還沒過（`dueAt >= now`；`dueAt` 剛寫成台灣時間當日結束，所以與逾期條件互補，不會來回跳）時才以條件式更新（限定這張帳單、這個商家、狀態仍是 `overdue`）改回 `issued`。這是為了 A6 之前的舊帳單：舊版把開立日直接當期限，帳單一開立就被標成逾期。期限已過的仍維持 `overdue`。
   - 帳單編號對到別的商家的帳單時拒絕（`conflict`），不覆寫。
 - **租戶與範圍**：排程 route（`/api/jobs/billing-cycle`）只驗 CRON／JOB secret，不接受任何參數，永遠處理全平台。`runBillingCycleJob(now, { vendorIds })` 的商家範圍只給程式內部與 DB 測試用，讓測試只碰自己建立的商家。
 

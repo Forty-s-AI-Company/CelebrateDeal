@@ -30,8 +30,10 @@ import {
   invoiceIssueAt,
   invoiceNumber,
   invoicePaymentDeadline,
+  taiwanDayStart,
   monthRange,
 } from "@/lib/billing";
+import { formatDate } from "@/lib/format";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
 
 const subscription = {
@@ -161,29 +163,45 @@ describe("invoiceIssueAt", () => {
 describe("invoiceDueAt", () => {
   it("gives a seven-day payment term after the issue day", () => {
     expect(INVOICE_PAYMENT_TERM_DAYS).toBe(7);
-    expect(invoiceDueAt("2026-07", 5)).toEqual(new Date("2026-08-12T00:00:00.000Z"));
+    expect(invoiceDueAt("2026-07", 5)).toEqual(new Date("2026-08-12T15:59:59.999Z"));
   });
 
   it("is never the issue day itself", () => {
     for (const [monthKey, day] of [["2026-07", 5], ["2026-01", 31], ["2026-11", 30]] as const) {
       const issueAt = invoiceIssueAt(monthKey, day);
-      expect(invoiceDueAt(monthKey, day).getTime() - issueAt.getTime()).toBe(INVOICE_PAYMENT_TERM_DAYS * 24 * 60 * 60 * 1000);
+      expect(invoiceDueAt(monthKey, day).getTime() - issueAt.getTime()).toBe((INVOICE_PAYMENT_TERM_DAYS * 24 + 16) * 60 * 60 * 1000 - 1);
     }
   });
 
   it("adds the term after clamping a 31st billing cycle to February's last day", () => {
-    expect(invoiceDueAt("2026-01", 31)).toEqual(new Date("2026-03-07T00:00:00.000Z"));
+    expect(invoiceDueAt("2026-01", 31)).toEqual(new Date("2026-03-07T15:59:59.999Z"));
     // 2028 is a leap year: issue on 29 February, due on 7 March.
-    expect(invoiceDueAt("2028-01", 31)).toEqual(new Date("2028-03-07T00:00:00.000Z"));
+    expect(invoiceDueAt("2028-01", 31)).toEqual(new Date("2028-03-07T15:59:59.999Z"));
   });
 
   it("rolls across month and year boundaries", () => {
-    expect(invoiceDueAt("2026-10", 28)).toEqual(new Date("2026-12-05T00:00:00.000Z"));
-    expect(invoiceDueAt("2026-11", 28)).toEqual(new Date("2027-01-04T00:00:00.000Z"));
+    expect(invoiceDueAt("2026-10", 28)).toEqual(new Date("2026-12-05T15:59:59.999Z"));
+    expect(invoiceDueAt("2026-11", 28)).toEqual(new Date("2027-01-04T15:59:59.999Z"));
   });
 });
 
 describe("invoicePaymentDeadline", () => {
+  it("is the end of the due day in Taiwan, and shows the same date as the UTC-midnight deadline it replaced", () => {
+    // On time, one day late, half a year late, and across a year boundary.
+    for (const [monthKey, day, createdAt, dueDay] of [
+      ["2026-07", 5, "2026-08-05T17:22:00.000Z", "2026-08-12"],
+      ["2026-07", 5, "2026-08-06T17:22:00.000Z", "2026-08-13"],
+      ["2026-01", 5, "2026-07-15T03:00:00.000Z", "2026-07-22"],
+      ["2026-11", 28, "2026-12-30T17:22:00.000Z", "2027-01-06"],
+    ] as const) {
+      const deadline = invoicePaymentDeadline(monthKey, day, new Date(createdAt));
+      expect(deadline).toEqual(new Date(`${dueDay}T23:59:59.999+08:00`));
+      expect(formatDate(deadline)).toBe(formatDate(new Date(`${dueDay}T00:00:00.000Z`)));
+      // One millisecond later is the next day in Taiwan.
+      expect(formatDate(new Date(deadline.getTime() + 1))).not.toBe(formatDate(deadline));
+    }
+  });
+
   it("is exactly the scheduled deadline for an invoice created any time on its issue day", () => {
     for (const createdAt of ["2026-08-05T00:00:00.000Z", "2026-08-05T17:22:00.000Z", "2026-08-05T23:59:59.999Z"]) {
       expect(invoicePaymentDeadline("2026-07", 5, new Date(createdAt))).toEqual(invoiceDueAt("2026-07", 5));
@@ -191,18 +209,18 @@ describe("invoicePaymentDeadline", () => {
   });
 
   it("is the scheduled deadline for an invoice created before its issue day", () => {
-    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-07-31T10:00:00.000Z"))).toEqual(new Date("2026-08-12T00:00:00.000Z"));
+    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-07-31T10:00:00.000Z"))).toEqual(new Date("2026-08-12T15:59:59.999Z"));
   });
 
   it("gives a full term to an invoice created one day late", () => {
-    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-08-06T17:22:00.000Z"))).toEqual(new Date("2026-08-13T00:00:00.000Z"));
+    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-08-06T17:22:00.000Z"))).toEqual(new Date("2026-08-13T15:59:59.999Z"));
   });
 
   it("gives a full term to an invoice first created after the scheduled deadline has passed", () => {
     // The job was down, or a Stream mismatch held the month for two weeks.
-    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-08-20T17:22:00.000Z"))).toEqual(new Date("2026-08-27T00:00:00.000Z"));
+    expect(invoicePaymentDeadline("2026-07", 5, new Date("2026-08-20T17:22:00.000Z"))).toEqual(new Date("2026-08-27T15:59:59.999Z"));
     // An admin generates a month that is half a year old.
-    expect(invoicePaymentDeadline("2026-01", 5, new Date("2026-07-15T03:00:00.000Z"))).toEqual(new Date("2026-07-22T00:00:00.000Z"));
+    expect(invoicePaymentDeadline("2026-01", 5, new Date("2026-07-15T03:00:00.000Z"))).toEqual(new Date("2026-07-22T15:59:59.999Z"));
   });
 
   it("does not move when the same invoice is regenerated later, because the anchor is its creation time", () => {
@@ -210,14 +228,33 @@ describe("invoicePaymentDeadline", () => {
     const first = invoicePaymentDeadline("2026-07", 5, createdAt);
     // Regeneration passes the stored createdAt, not the later run time.
     expect(invoicePaymentDeadline("2026-07", 5, createdAt)).toEqual(first);
-    expect(first).toEqual(new Date("2026-08-27T00:00:00.000Z"));
+    expect(first).toEqual(new Date("2026-08-27T15:59:59.999Z"));
   });
 
   it("rolls a late creation across month and year boundaries, including short months", () => {
     // Billing day 31 in February 2026 clamps to the 28th: created a month late, then on time.
-    expect(invoicePaymentDeadline("2026-01", 31, new Date("2026-03-27T17:22:00.000Z"))).toEqual(new Date("2026-04-03T00:00:00.000Z"));
-    expect(invoicePaymentDeadline("2026-01", 31, new Date("2026-02-28T17:22:00.000Z"))).toEqual(new Date("2026-03-07T00:00:00.000Z"));
-    expect(invoicePaymentDeadline("2026-11", 28, new Date("2026-12-30T17:22:00.000Z"))).toEqual(new Date("2027-01-06T00:00:00.000Z"));
+    expect(invoicePaymentDeadline("2026-01", 31, new Date("2026-03-27T17:22:00.000Z"))).toEqual(new Date("2026-04-03T15:59:59.999Z"));
+    expect(invoicePaymentDeadline("2026-01", 31, new Date("2026-02-28T17:22:00.000Z"))).toEqual(new Date("2026-03-07T15:59:59.999Z"));
+    expect(invoicePaymentDeadline("2026-11", 28, new Date("2026-12-30T17:22:00.000Z"))).toEqual(new Date("2027-01-06T15:59:59.999Z"));
+  });
+});
+
+describe("taiwanDayStart", () => {
+  it("changes at Taiwan midnight, not at UTC midnight", () => {
+    const august12 = new Date("2026-08-12T00:00:00.000+08:00");
+    expect(taiwanDayStart(august12)).toEqual(august12);
+    expect(taiwanDayStart(new Date("2026-08-12T08:00:00.000+08:00"))).toEqual(august12);
+    expect(taiwanDayStart(new Date("2026-08-12T23:59:59.999+08:00"))).toEqual(august12);
+    expect(taiwanDayStart(new Date("2026-08-13T00:00:00.000+08:00"))).toEqual(new Date("2026-08-13T00:00:00.000+08:00"));
+  });
+
+  it("puts a due day behind only once that day is over, for the stored deadlines of both the current and the earlier code", () => {
+    const lastMoment = new Date("2026-08-12T23:59:59.999+08:00");
+    const nextDay = new Date("2026-08-13T00:00:00.000+08:00");
+    for (const dueAt of [invoiceDueAt("2026-07", 5), new Date("2026-08-12T00:00:00.000Z")]) {
+      expect(dueAt < taiwanDayStart(lastMoment)).toBe(false);
+      expect(dueAt < taiwanDayStart(nextDay)).toBe(true);
+    }
   });
 });
 
