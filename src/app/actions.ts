@@ -9,7 +9,7 @@ import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/clie
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
 import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
-import { AffiliatePayoutInputError, AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions } from "@/lib/affiliate-payout-accounting";
+import { AffiliatePayoutInputError, AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isRepeatedAffiliatePayoutOutcome, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions, reportPersistentPayoutUniqueConflict } from "@/lib/affiliate-payout-accounting";
 import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
@@ -1461,13 +1461,14 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
       if (payout.payoutItemId !== null || !payoutAmountAllowsOutcome(payout, status)) throw new AffiliatePayoutMutationConflict();
       if (payout.status === "paid" && !payout.paidAt) throw new AffiliatePayoutMutationConflict();
       if (payout.status === "void" && payout.paidAt) throw new AffiliatePayoutMutationConflict();
-      if (payout.status === status) return;
+      const exportedTransfer = text(formData, "exportedTransfer");
+      if (isRepeatedAffiliatePayoutOutcome(payout, { status, reason, outcomeReference, remunerationSnapshotId: text(formData, "remunerationSnapshotId"), exportedTransfer })) return;
       if (payout.status !== "pending") throw new AffiliatePayoutMutationConflict();
 
       // Recheck the payer at the write boundary; session authorization may be stale.
       await assertAffiliatePayoutFinanceActor(tx, vendor.id, member.id);
       // A19-03: 0 can only be closed, with the same checks as the automatic close.
-      if (isZeroAffiliatePayout(payout)) return closeZeroAffiliatePayoutByMerchant(tx, payout, { reason, exportedTransfer: text(formData, "exportedTransfer"), actor: member });
+      if (isZeroAffiliatePayout(payout)) return closeZeroAffiliatePayoutByMerchant(tx, payout, { reason, exportedTransfer, actor: member });
 
       const commissions = await payoutOutcomeCommissions(tx, payout);
       const balances = [] as Array<{ id: string; amountCents: number }>;
@@ -1544,6 +1545,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
     if (error instanceof AffiliatePayoutsDisabledError) redirect("/affiliates/commissions?error=payouts_disabled");
     if (error instanceof AffiliatePayoutInputError) redirect(`/affiliates/commissions?error=${error.code}`);
     if (error instanceof AffiliatePayoutMutationConflict || isAffiliatePayoutMutationConflict(error)) {
+      reportPersistentPayoutUniqueConflict(error);
       redirect("/affiliates/commissions?error=conflict");
     }
     throw error;

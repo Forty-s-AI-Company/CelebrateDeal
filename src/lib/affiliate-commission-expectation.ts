@@ -10,12 +10,12 @@ import { paymentOversoldMarker } from "@/lib/payment-webhook-manual-reconciliati
  * - `not_owed`: the rules book none (0 commission, promoter already
  *   deactivated, sold-out payment, refunded before the paid event);
  * - `owed`: they do, so a missing one is an error;
- * - `unknown`: the promoter was changed after the payment (or is gone), so what
- *   applied at payment time can no longer be told.
+ * - `unknown`: the promoter was changed after the payment (or is gone), or no
+ *   paid notice was processed, so what applied then cannot be told.
  */
 export type MissingCommissionVerdict = { state: "not_owed" | "owed" | "unknown"; detail: string };
 
-type ExpectationDb = Pick<PrismaClient, "affiliate" | "merchantAffiliateCheckoutSnapshot">;
+type ExpectationDb = Pick<PrismaClient, "affiliate" | "merchantAffiliateCheckoutSnapshot" | "webhookEvent">;
 
 /** Null when the stored plan cannot be read: then nothing excuses a missing commission. */
 function plannedCommissionCents(plan: unknown) {
@@ -30,14 +30,29 @@ function plannedCommissionCents(plan: unknown) {
   return total;
 }
 
+/**
+ * When the payment was first booked. A later paid notice of the same payment
+ * (other event id) must not judge by its own time: a refund or a deactivation
+ * in between would excuse a commission that the first one failed to book.
+ */
+async function firstPaidNoticeProcessedAt(db: ExpectationDb, vendorId: string, transaction: { providerName: string; orderNumber: string }) {
+  const first = await db.webhookEvent.findFirst({
+    where: {
+      vendorId, provider: transaction.providerName, eventType: "paid", status: "processed", processedAt: { not: null },
+      payload: { path: ["normalized", "orderNumber"], equals: transaction.orderNumber },
+    },
+    orderBy: { processedAt: "asc" },
+    select: { processedAt: true },
+  });
+  return first?.processedAt ?? null;
+}
+
 export async function explainMissingAffiliateCommission(db: ExpectationDb, input: {
   vendorId: string;
   referralCode: string;
-  transaction: { id: string; grossAmountCents: number; metadata: unknown; refunds: ReadonlyArray<{ createdAt: Date }> };
-  /** When the paid event was processed; the rules that applied then decide. */
-  processedAt: Date;
+  transaction: { id: string; providerName: string; orderNumber: string; grossAmountCents: number; metadata: unknown; refunds: ReadonlyArray<{ createdAt: Date }> };
 }): Promise<MissingCommissionVerdict> {
-  const { vendorId, transaction, processedAt } = input;
+  const { vendorId, transaction } = input;
   if (paymentOversoldMarker(transaction.metadata)) return { state: "not_owed", detail: "這筆付款因售完、停售或訂單已取消而不成立，不產生佣金。" };
 
   // Goods-only orders: the frozen plan pays even a promoter deactivated later.
@@ -52,11 +67,14 @@ export async function explainMissingAffiliateCommission(db: ExpectationDb, input
       : { state: "owed", detail: "依結帳時凍結的佣金條件應有佣金，但找不到佣金紀錄。" };
   }
 
-  if (transaction.refunds.some((refund) => refund.createdAt < processedAt)) return { state: "not_owed", detail: "付款通知處理前已有退款，不產生佣金。" };
-
   const snapshot = affiliateCommissionSnapshotFromMetadata(transaction.metadata);
   const owes = (rateBps: number) => commissionAmountCents(transaction.grossAmountCents, AffiliateCommissionRateBps.parse(rateBps)) > 0;
   if (snapshot && !owes(snapshot.commissionRateBps)) return { state: "not_owed", detail: "依結帳時的推廣比例計算，佣金為 0 元。" };
+
+  // Everything below depends on when the payment was booked.
+  const processedAt = await firstPaidNoticeProcessedAt(db, vendorId, transaction);
+  if (!processedAt) return { state: "unknown", detail: "找不到這筆付款處理成功的付款通知，無法確認付款當時是否應有佣金，請人工核對。" };
+  if (transaction.refunds.some((refund) => refund.createdAt < processedAt)) return { state: "not_owed", detail: "付款通知處理前已有退款，不產生佣金。" };
 
   const affiliate = await db.affiliate.findFirst({
     where: { vendorId, ...(snapshot ? { id: snapshot.affiliateId } : { code: input.referralCode }) },

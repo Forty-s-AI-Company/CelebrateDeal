@@ -70,7 +70,7 @@ async function check(payment: Payment, options: { process?: boolean } = {}) {
     data: { vendorId: payment.vendorId, provider: "demo", eventId: paid.eventId, eventType: "paid", status: "processed", processedAt: new Date(), payload: JSON.parse(JSON.stringify({ normalized: paid })) },
   });
   const run = async () => (await reconcileWebhookEvent(event)).find((item) => item.key === "affiliate_commission");
-  return { run, result: await run() };
+  return { event, run, result: await run() };
 }
 
 describe("affiliate commission reconciliation: only a missing commission that is owed fails (A20-04)", { timeout: 60_000 }, () => {
@@ -131,6 +131,37 @@ describe("affiliate commission reconciliation: only a missing commission that is
     const { run } = await check(payment, { process: false });
     await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: payment.id, monthKey: "2099-07", refundAmountCents: 100, reason: "synthetic" } });
     await expect(run()).resolves.toMatchObject({ status: "fail" });
+  });
+
+  it.each(["refund", "deactivation"] as const)("judges a later paid notice by the first processed one, so a %s in between excuses nothing (m-4)", async (change) => {
+    const t = await tenant(1_000);
+    const payment = await checkout(t, "course");
+    const first = await check(payment, { process: false });
+    expect(first.result).toMatchObject({ status: "fail" });
+    if (change === "refund") await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: payment.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic" } });
+    else await db.affiliate.update({ where: { id: t.affiliate.id }, data: { isActive: false } });
+    const expected = change === "refund" ? "fail" : "warning";
+    await expect(check(payment, { process: false })).resolves.toMatchObject({ result: { status: expected } });
+    await expect(first.run()).resolves.toMatchObject({ status: expected });
+  });
+
+  it("cannot tell, instead of passing or failing, while no paid notice was processed (m-4)", async () => {
+    const t = await tenant(1_000);
+    const payment = await checkout(t, "course");
+    // Another merchant's and another provider's processed notices of the same order number prove nothing here.
+    const other = await tenant(1_000);
+    await check({ ...payment, vendorId: other.vendor.id }, { process: false });
+    const { event } = await check(payment, { process: false });
+    await db.webhookEvent.create({ data: { vendorId: t.vendor.id, provider: "payuni", eventId: `a20r-${randomUUID()}`, eventType: "paid", status: "processed", processedAt: new Date(0), payload: event.payload as object } });
+    const failed = await db.webhookEvent.update({ where: { id: event.id }, data: { status: "failed", processedAt: null } });
+    const [result] = (await reconcileWebhookEvent(failed)).filter((item) => item.key === "affiliate_commission");
+    expect(result).toMatchObject({ status: "warning", actual: "missing" });
+    // Terms frozen at checkout need no time to judge.
+    const free = await tenant(0);
+    const freePayment = await checkout(free, "course");
+    const { event: freeEvent } = await check(freePayment, { process: false });
+    const freeFailed = await db.webhookEvent.update({ where: { id: freeEvent.id }, data: { status: "failed", processedAt: null } });
+    expect((await reconcileWebhookEvent(freeFailed)).find((item) => item.key === "affiliate_commission")).toMatchObject({ status: "pass" });
   });
 
   it("never reads another merchant's promoter", async () => {

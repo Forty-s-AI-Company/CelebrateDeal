@@ -9,9 +9,11 @@ const mocks = vi.hoisted(() => ({
   ledgerAggregate: vi.fn(),
   ledgerGroupBy: vi.fn(),
   ledgerFindMany: vi.fn(),
+  ledgerAmountOutsidePayoutCents: vi.fn(),
   notFound: vi.fn(() => { throw new Error("not-found"); }),
 }));
 
+vi.mock("@/lib/affiliate-payout-accounting", () => ({ ledgerAmountOutsidePayoutCents: mocks.ledgerAmountOutsidePayoutCents }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/db", () => ({ getDb: () => ({
   affiliatePayout: { findFirst: mocks.payoutFindFirst },
@@ -73,6 +75,7 @@ beforeEach(() => {
   mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 400 } });
   mocks.ledgerGroupBy.mockResolvedValue([{ affiliateCommissionId: "commission-current", _sum: { amountCents: 400 } }]);
   mocks.ledgerFindMany.mockResolvedValue(ledgerEntries);
+  mocks.ledgerAmountOutsidePayoutCents.mockResolvedValue(0);
 });
 
 describe("/affiliates/commissions/[id]", () => {
@@ -147,6 +150,15 @@ describe("/affiliates/commissions/[id]", () => {
     mocks.ledgerFindMany.mockResolvedValue([{ ...ledgerEntries[0], occurredAt: new Date("2026-06-30T23:00:00.000Z") }]);
     const late = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
     expect(late).toContain("付款月份 2026-06，入帳時該月已鎖定，併入 2026-07 出款。");
+  });
+
+  it("compares the payout with its own commissions only and states the rest (A20-04 n-2)", async () => {
+    mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 1_100 } });
+    mocks.ledgerAmountOutsidePayoutCents.mockResolvedValue(700);
+    const html = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
+    expect(mocks.ledgerAmountOutsidePayoutCents).toHaveBeenCalledExactlyOnceWith(expect.anything(), { vendorId: "vendor-current", affiliateId: "affiliate-current", monthKey: "2026-07" });
+    expect(html).toContain("金額一致。");
+    expect(html).toContain("另有 NT$7 不屬於這張出款");
   });
 
   it("expects a zero ledger after a void payout reversal", async () => {

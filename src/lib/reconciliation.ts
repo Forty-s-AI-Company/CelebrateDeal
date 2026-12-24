@@ -17,7 +17,7 @@ export type ReconciliationCheck = {
  * full row (the detail page does) spreads this into its `select`; the parameter
  * type refuses a row without one of them, so never cast to it (A20-04).
  */
-export const RECONCILIATION_EVENT_SELECT = { vendorId: true, payload: true, processedAt: true } satisfies Prisma.WebhookEventSelect;
+export const RECONCILIATION_EVENT_SELECT = { vendorId: true, payload: true } satisfies Prisma.WebhookEventSelect;
 
 type ReconciliationEvent = Prisma.WebhookEventGetPayload<{ select: typeof RECONCILIATION_EVENT_SELECT }>;
 
@@ -181,7 +181,7 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
 
   const checkoutReferralCode = checkoutReferralCodeFromMetadata(transaction.metadata);
   if (checkoutReferralCode && payload.eventType === "paid") {
-    checks.push(await affiliateCommissionCheck(db, { vendorId: event.vendorId, referralCode: checkoutReferralCode, transaction, processedAt: event.processedAt ?? new Date() }));
+    checks.push(await affiliateCommissionCheck(db, { vendorId: event.vendorId, referralCode: checkoutReferralCode, transaction: { ...transaction, orderNumber: payload.orderNumber } }));
   }
 
   return checks;

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
@@ -39,6 +40,7 @@ vi.mock("@/lib/auth", async (importOriginal) => ({
   requireVendorFinance: vi.fn(async () => runtime.merchant),
 }));
 
+import AffiliatePayoutDetailPage from "@/app/(app)/affiliates/commissions/[id]/page";
 import { lockSettlementAction, recordAffiliatePayoutOutcomeAction } from "@/app/actions";
 
 const db = getDb();
@@ -311,12 +313,12 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
 });
 
 describe("booking a commission while its month is locked, forced to overlap (A20-04)", { timeout: 60_000 }, () => {
-  /** Backends stuck on a row lock while writing one of `tables`. */
+  /** Backends stuck on a row lock while writing one of `tables`, in whatever schema the suite runs (CI also uses wp18_ci). */
   async function waitForBlocked(count: number, tables: string) {
     let waiting = 0;
     for (const started = Date.now(); waiting < count && Date.now() - started < 10_000;) {
       await new Promise((resolve) => setTimeout(resolve, 20));
-      const [row] = await db.$queryRaw<Array<{ waiting: number }>>`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ~ ${`INSERT INTO "public"."(${tables})"`}`;
+      const [row] = await db.$queryRaw<Array<{ waiting: number }>>`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ~ ${`INSERT INTO "[^"]+"[.]"(${tables})"`}`;
       waiting = row!.waiting;
     }
     expect(waiting).toBe(count);
@@ -349,6 +351,7 @@ describe("booking a commission while its month is locked, forced to overlap (A20
     let paid!: Promise<unknown>;
     await whilePromoterHeld(t, async () => {
       paid = processPaymentWebhook(paidEvent(t, payment, "2099-07-31T10:00:00.000Z"));
+      paid.catch(() => undefined);
       await waitForBlocked(1, "AffiliateCommission");
       await expect(month.lock()).resolves.toBe(LOCKED);
     });
@@ -369,6 +372,7 @@ describe("booking a commission while its month is locked, forced to overlap (A20
       paid.catch(() => undefined);
       await waitForBlocked(1, "AffiliateCommission");
       locking = month.lock();
+      locking.catch(() => undefined);
       await waitForBlocked(2, "AffiliateCommission|AffiliatePayout");
     });
     const locked = await locking;
@@ -393,6 +397,10 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
     const otherLate = await stuckCommission(other, JULY, status);
     const otherBefore = await tenantSnapshot(other.vendor.id);
     const july = (await payoutOf(t, JULY))!;
+    runtime.merchant = t.merchant;
+    const page = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: july.id }) }));
+    expect(page).toContain("帳目餘額 NT$5，目前狀態預期 NT$5");
+    expect(page).toContain("金額一致。");
 
     // The quote counts only the payout's own commissions: 500, not 800.
     const exportQuote = await enrol(t);

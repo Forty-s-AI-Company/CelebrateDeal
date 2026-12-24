@@ -7768,13 +7768,13 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
   });
 
   it("treats the same terminal outcome as idempotent without adding audit or ledger rows", async () => {
-    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt });
+    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt, outcomeReference: "affiliate-transfer-ref-2026-08", outcomeReason: "merchant transfer confirmed" });
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       affiliatePayout: { findFirst: mocks.affiliatePayoutFindFirst },
     }));
 
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions$/,
     );
     expect(mocks.affiliateCommissionFindMany).not.toHaveBeenCalled();
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();
@@ -7801,6 +7801,18 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
     expect(mocks.transaction).toHaveBeenCalledTimes(3);
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("reports a unique violation that survives every retry, without its content (A20-04 n-4)", async () => {
+    const error = Object.assign(new Error("Unique constraint failed: synthetic buyer detail"), { code: "P2002" });
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.not.objectContaining({ message: expect.stringContaining("synthetic buyer detail") }),
+      { source: "affiliate_payout", operation: "record_outcome", status: "unique_conflict_after_retries" },
+      { level: "error", fingerprint: ["affiliate-payout-outcome-unique-conflict"] },
+    );
   });
 
   it("does not re-run a business conflict (A20-04)", async () => {
