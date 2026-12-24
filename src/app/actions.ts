@@ -9,7 +9,7 @@ import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/clie
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
 import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
-import { AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions } from "@/lib/affiliate-payout-accounting";
+import { AffiliatePayoutInputError, AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions } from "@/lib/affiliate-payout-accounting";
 import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
@@ -97,6 +97,7 @@ import {
   SettlementAdjustmentError,
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
+import { runSerializable } from "@/lib/serializable-retry";
 import { assertSettlementLockable, refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
@@ -1451,7 +1452,8 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
 
   const auditMeta = await requestAuditMeta();
   try {
-    await getDb().$transaction(async (tx) => {
+    // A20-04: only database work runs inside, so a database conflict (also the ledger key of a twin request) re-runs all of it.
+    await runSerializable(getDb(), async (tx) => {
       const payout = await tx.affiliatePayout.findFirst({
         where: { id, vendorId: vendor.id },
       });
@@ -1537,9 +1539,10 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
           userAgent: auditMeta.userAgent,
         },
       });
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { attempts: 3, retryOn: isAffiliatePayoutMutationConflict });
   } catch (error) {
     if (error instanceof AffiliatePayoutsDisabledError) redirect("/affiliates/commissions?error=payouts_disabled");
+    if (error instanceof AffiliatePayoutInputError) redirect(`/affiliates/commissions?error=${error.code}`);
     if (error instanceof AffiliatePayoutMutationConflict || isAffiliatePayoutMutationConflict(error)) {
       redirect("/affiliates/commissions?error=conflict");
     }

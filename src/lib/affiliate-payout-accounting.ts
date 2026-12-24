@@ -1,6 +1,7 @@
 import type { AffiliatePayout, Prisma } from "@prisma/client";
 import { auditSnapshot, writeAuditLogInTransaction } from "./audit";
 import { commissionLedgerBalance, commissionLedgerPayableState } from "./affiliate-commission-accounting";
+import { isRetryableTransactionConflict } from "./serializable-retry";
 
 type PayoutClient = Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot" | "settlement">;
 
@@ -129,9 +130,9 @@ export async function closeZeroAffiliatePayoutByMerchant(
   if (state === "amount_unknown" || state === "unsettled_commission") throw new AffiliatePayoutMutationConflict();
   const exported = state === "exported_quote";
   const note = exported && Object.hasOwn(EXPORTED_TRANSFER_NOTES, input.exportedTransfer) ? EXPORTED_TRANSFER_NOTES[input.exportedTransfer] : undefined;
-  if (exported && !note) throw new AffiliatePayoutMutationConflict();
+  if (exported && !note) throw new AffiliatePayoutInputError("transfer_answer_required");
   const outcomeReason = `${note ?? ""}${input.reason}`;
-  if (outcomeReason.length > 500) throw new AffiliatePayoutMutationConflict();
+  if (outcomeReason.length > 500) throw new AffiliatePayoutInputError("reason_too_long");
   await closeZeroPayout(db, payout, outcomeReason);
   await db.affiliateCommission.updateMany({
     where: { vendorId: payout.vendorId, affiliateId: payout.affiliateId, monthKey: payout.monthKey, status: "locked" },
@@ -195,6 +196,13 @@ export async function reconcileAffiliatePendingPayout(db: PayoutClient, input: A
 
 export class AffiliatePayoutMutationConflict extends Error {}
 
+/** The merchant's own input is refused; the page explains the `code` (A20-04). */
+export class AffiliatePayoutInputError extends Error {
+  constructor(readonly code: "transfer_answer_required" | "reason_too_long") {
+    super(code);
+  }
+}
+
 /** The stored amounts must add up, and 0 is never a transfer (A19-03): a payout
  * of 0 can only be closed as void. */
 export function payoutAmountAllowsOutcome(
@@ -222,6 +230,6 @@ export function payoutCommissionAmount(status: string, outcome: string, payable:
 
 // Keep database conflict classification beside the affiliate payout domain.
 export function isAffiliatePayoutMutationConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error &&
-    (error.code === "P2002" || error.code === "P2025" || error.code === "P2034");
+  return isRetryableTransactionConflict(error) || (typeof error === "object" && error !== null && "code" in error &&
+    (error.code === "P2002" || error.code === "P2025"));
 }

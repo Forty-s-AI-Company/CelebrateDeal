@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -7790,6 +7791,22 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
       "redirect:/affiliates/commissions?error=conflict",
     );
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["P2034", Object.assign(new Error("serialization failure"), { code: "P2034" })],
+    ["a raw deadlock", new Prisma.PrismaClientUnknownRequestError("ERROR: deadlock detected", { clientVersion: "synthetic" })],
+  ])("re-runs the whole transaction after %s and gives up as a conflict after 3 attempts (A20-04)", async (_label, error) => {
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("does not re-run a business conflict (A20-04)", async () => {
+    configureOutcomeTransaction({ ...payout, status: "paid", paidAt: transitionAt }, [commission], false);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
   });
 
   it("does not redirect success when audit persistence fails", async () => {

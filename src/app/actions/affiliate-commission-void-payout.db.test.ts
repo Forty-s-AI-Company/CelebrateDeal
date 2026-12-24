@@ -595,11 +595,16 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
 
     runtime.merchant = a.merchant;
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, quote)))).resolves.toBe("/affiliates/commissions?error=conflict");
-    // Closing without saying whether the money left is refused.
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
+    // Closing without saying whether the money left is refused, and the page says why (A20-04 NIT-A).
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=transfer_answer_required");
     const invalid = payoutOutcomeForm(a.payout.id, "void");
     invalid.set("exportedTransfer", "maybe");
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(invalid))).resolves.toBe("/affiliates/commissions?error=conflict");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(invalid))).resolves.toBe("/affiliates/commissions?error=transfer_answer_required");
+    // The recorded answer shares the 500 characters with the merchant's own text.
+    const long = payoutOutcomeForm(a.payout.id, "void");
+    long.set("exportedTransfer", exportedTransfer);
+    long.set("reason", "長".repeat(490));
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(long))).resolves.toBe("/affiliates/commissions?error=reason_too_long");
     expect(await tenantSnapshot(a.vendor.id)).toBe(before);
 
     const form = payoutOutcomeForm(a.payout.id, "void");
@@ -713,6 +718,63 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null });
     await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id } })).resolves.toBe(ledgerCount);
+  });
+});
+
+describe("a payout outcome that hits a transaction conflict (A20-04)", () => {
+  /** Commits a write to the payout row while the action waits on it: PostgreSQL aborts the action's transaction. */
+  async function collideOnce(payoutId: string, run: () => Promise<string>) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    const holder = db.$transaction(async (tx) => {
+      await tx.affiliatePayout.update({ where: { id: payoutId }, data: { heldAmountCents: 0 } });
+      held();
+      await released;
+    }, { timeout: 30_000 });
+    await holding;
+    const result = run();
+    try {
+      let waiting = 0;
+      for (const started = Date.now(); waiting < 1 && Date.now() - started < 10_000;) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const [row] = await db.$queryRaw<Array<{ waiting: number }>>`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE ${'UPDATE "public"."AffiliatePayout"%'}`;
+        waiting = row!.waiting;
+      }
+      expect(waiting).toBe(1);
+    } finally {
+      release();
+      await holder;
+    }
+    return result;
+  }
+
+  it.each(["paid", "void"] as const)("records %s once, with one audit row, after the conflict", async (status) => {
+    const a = await tenant(`conflict-${status}`);
+    const b = await tenant(`conflict-${status}-other`);
+    const otherTenantBefore = await tenantSnapshot(b.vendor.id);
+    const form = status === "paid" ? paidOutcomeForm(a.payout.id, await exportedQuote(a)) : payoutOutcomeForm(a.payout.id, "void");
+    runtime.merchant = a.merchant;
+
+    await expect(collideOnce(a.payout.id, () => outcome(() => recordAffiliatePayoutOutcomeAction(form)))).resolves.toBe("/affiliates/commissions");
+
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status });
+    await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id, action: `mark_affiliate_payout_${status}` } })).resolves.toBe(1);
+    for (const commission of a.commissions) {
+      const reversals = await db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id, affiliateCommissionId: commission.id, entryType: "reversal" } });
+      expect(reversals).toBe(status === "void" ? 1 : 0);
+    }
+    expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
+  });
+
+  it("two identical submissions at once settle the payout and write the audit row once", async () => {
+    const a = await tenant("double-submit");
+    runtime.merchant = a.merchant;
+    const submit = () => outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")));
+    await expect(Promise.all([submit(), submit()])).resolves.toEqual(["/affiliates/commissions", "/affiliates/commissions"]);
+    await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id } })).resolves.toBe(1);
+    await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id, entryType: "reversal" } })).resolves.toBe(a.commissions.length);
   });
 });
 
