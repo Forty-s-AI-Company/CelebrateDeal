@@ -10,6 +10,7 @@ import { classifyPaymentWebhookFailure, paymentWebhookFailureMessage } from "@/l
 import { claimPaymentWebhookEvent, findOrCreatePaymentWebhookEvent, releaseFailedPaymentWebhookClaim } from "@/lib/payment-webhook-event-claim";
 import { recordPaymentWebhookManualReconciliation } from "@/lib/payment-webhook-manual-reconciliation";
 import { captureOperationalError } from "@/lib/monitoring";
+import { recordPaymentSignatureFailure } from "@/lib/payment-signature-failure-audit";
 import { processPaymentWebhook } from "@/lib/payment-webhooks";
 import { redactedJsonSnapshot } from "@/lib/redaction";
 
@@ -329,11 +330,12 @@ export async function POST(request: Request) {
   const verified = await adapter.verifySignature(request, rawBody);
 
   if (!verified) {
-    await writeAuditLog({
+    // Anyone can reach this branch: bounded rows per window, never throws.
+    await recordPaymentSignatureFailure(request, {
       actorLabel: `webhook:${adapter.id}`,
       action: "payment_webhook_signature_failed",
-      targetType: "WebhookEvent",
-      before: auditSnapshot({ providerId: adapter.id, bodyBytes: rawBody.length }),
+      providerId: adapter.id,
+      bodyBytes: rawBody.length,
     });
     return webhookResponse(requestUrl, 401, { error: "Invalid signature" });
   }

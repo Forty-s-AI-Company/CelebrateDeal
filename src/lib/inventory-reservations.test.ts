@@ -483,6 +483,92 @@ describe("inventory reservations", () => {
     expect(await db.paymentTransaction.count({ where: { ...ours, status: "expired" } })).toBe(3);
   });
 
+  it("reads no further page and no further events once the deadline passed at a page's end (A17 recheck NIT-A)", async () => {
+    // Expired long before any other file's rows, so these two are read first.
+    const createdAt = new Date("2001-02-03T00:00:00.000Z");
+    const rows = [];
+    for (const lane of ["a", "b"]) {
+      const { vendor, product, suffix } = await createFixture(1);
+      rows.push(await createReservedPaymentTransaction({
+        vendorId: vendor.id,
+        productId: product.id,
+        transactionData: transactionData(vendor.id, product.id, `${suffix}-${lane}`),
+        now: new Date(createdAt.getTime() + rows.length),
+      }));
+    }
+    const db = getDb();
+    // The first row is only kept, so the pass still has its whole `limit`.
+    await db.paymentTransaction.update({ where: { id: rows[0]!.id }, data: { metadata: { paymentManualReconciliation: { reason: "synthetic" } } } });
+    const pages = vi.spyOn(db.inventoryReservation, "findMany");
+    const events = vi.spyOn(db.webhookEvent, "findMany");
+    const ticks = [0, 0];
+    const clock = () => ticks.shift() ?? EXPIRY_CLEANUP_DEADLINE_MS;
+    try {
+      const run = await releaseExpiredInventoryReservations(1, new Date(createdAt.getTime() + INVENTORY_RESERVATION_TTL_MS + 1_000), { clock });
+      expect(run).toEqual({ examined: 1, released: 0, committed: 0, held: 1, heldForPaidWebhook: 0, deferred: 0, holdBacklog: true });
+      expect(pages).toHaveBeenCalledOnce();
+      expect(events).not.toHaveBeenCalled();
+    } finally {
+      pages.mockRestore();
+      events.mockRestore();
+    }
+    // The next run, with time left, reaches the second vendor's row.
+    await releaseExpiredInventoryReservations(1, new Date(createdAt.getTime() + INVENTORY_RESERVATION_TTL_MS + 1_000));
+    expect((await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: rows[0]!.id } })).status).toBe("reserved");
+    expect((await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: rows[1]!.id } })).status).toBe("released");
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])("refuses limit %s before reading anything (A17 recheck NIT-B)", async (limit) => {
+    const pages = vi.spyOn(getDb().inventoryReservation, "findMany");
+    try {
+      await expect(releaseExpiredInventoryReservations(limit)).rejects.toThrow(RangeError);
+      expect(pages).not.toHaveBeenCalled();
+    } finally {
+      pages.mockRestore();
+    }
+  });
+
+  it("decides manual-reconciliation holds without loading payment metadata, for two vendors at once (A17 recheck NIT-D)", async () => {
+    const createdAt = new Date("2001-03-04T00:00:00.000Z");
+    const now = new Date(createdAt.getTime() + INVENTORY_RESERVATION_TTL_MS + 1_000);
+    const db = getDb();
+    const checkout = async (metadata: Prisma.InputJsonValue | undefined) => {
+      const { vendor, product, suffix } = await createFixture(1);
+      const payment = await createReservedPaymentTransaction({
+        vendorId: vendor.id, productId: product.id, transactionData: transactionData(vendor.id, product.id, suffix), now: createdAt,
+      });
+      if (metadata !== undefined) await db.paymentTransaction.update({ where: { id: payment.id }, data: { metadata } });
+      return { paymentId: payment.id, productId: product.id };
+    };
+    const held = await checkout({ large: "x".repeat(2_000), paymentManualReconciliation: { reason: "synthetic" } });
+    const plain = await checkout(undefined);
+    // Not a hold object: the same answers as paymentHeldForManualReconciliation.
+    const notHolds = [
+      await checkout({ paymentManualReconciliation: null as unknown as Prisma.InputJsonValue }),
+      await checkout({ paymentManualReconciliation: ["synthetic"] }),
+      await checkout({ paymentManualReconciliation: "synthetic" }),
+      await checkout([{ paymentManualReconciliation: { reason: "synthetic" } }]),
+    ];
+    const pages = vi.spyOn(db.inventoryReservation, "findMany");
+    const transactions = vi.spyOn(db, "$transaction");
+    try {
+      const run = await releaseExpiredInventoryReservations(10, now);
+      expect(run).toMatchObject({ examined: 6, released: 5, held: 1 });
+      expect(JSON.stringify(pages.mock.calls[0]![0])).not.toContain("metadata");
+      // The held row is decided with the page, without its own transaction.
+      expect(transactions).toHaveBeenCalledTimes(5);
+    } finally {
+      pages.mockRestore();
+      transactions.mockRestore();
+    }
+    const state = async (row: typeof held) => ({
+      reservation: (await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: row.paymentId } })).status,
+      inventory: (await db.product.findUniqueOrThrow({ where: { id: row.productId } })).inventory,
+    });
+    expect(await state(held)).toEqual({ reservation: "reserved", inventory: 0 });
+    for (const row of [plain, ...notHolds]) expect(await state(row)).toEqual({ reservation: "released", inventory: 1 });
+  });
+
   it("gives each expiry row the smaller cleanup retry budget, not the buyer queue budget", async () => {
     const { db, vendor, product, suffix } = await createFixture(1);
     const createdAt = new Date("2026-07-23T00:00:00.000Z");

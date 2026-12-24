@@ -96,19 +96,19 @@ GitHub 的 `*/5 * * * *` 實測約每 2～5 小時才跑一次（中位數 184 �
 | `committed` | 交易其實已付款、改成已使用的列數 |
 | `held` | 因人工對帳保留而不釋放的列數，等財務結案 |
 | `heldForPaidWebhook` | 有已驗章、等待中的已付款通知（72 小時內有變動）而不釋放的列數 |
-| `deferred` | 已讀到、但因 60 秒期限或每輪 100 列用完而留給下一輪的列數 |
+| `deferred` | 已讀到、但因 60 秒期限或每輪 100 列用完而留給下一輪的列數（還沒讀的頁不計） |
 | `holdBacklog` | `held + heldForPaidWebhook` 達到 100 時為 `true` |
 
 - **為什麼要保留**：買家準時付款、但已付款通知暫時處理失敗在等重試時，如果保留到期被釋放、庫存被別人買走，重試時準時付款的買家會被記成售完。所以這筆付款有「已驗章的已付款通知還沒有結果」（狀態 `received`／`retrying`／`failed`／`exhausted`，且 72 小時內有變動）時，這一輪不釋放。
 - **72 小時內沒有任何變動**時照舊釋放；之後若再入帳，走晚到付款流程（重新取得庫存，或售完並建立退款工作）。
 - 被保留的列不佔每輪 100 列的名額；一輪最多讀 500 列，保留的列超過 500 時，更後面的到期保留這一輪不會被釋放。
 - **什麼算異常**：
-  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention`（fingerprint `webhook-retry-requires-attention`，tag `reason=inventory_hold_backlog`，extra 只有計數）。
+  - `holdBacklog = true`：一律要處理。同時會收到 Sentry `webhook_retry_requires_attention: inventory held, waiting for …`（fingerprint 前兩段 `webhook-retry-requires-attention`、`inventory_hold_backlog`，tag `reason=inventory_hold_backlog` 與 `waiting_for`，extra 只有計數）。同一種狀況不會每 5 分鐘重送，所以**沒有新告警不代表已經解除**，要看 `holdBacklog` 是否變回 `false`。
   - `heldForPaidWebhook` 連續好幾輪大於 0、數字不降：已付款通知卡住了，到 Webhook 對帳中心找狀態為 `received`、`failed`、`exhausted` 的已付款事件，照上面 `exhausted` 的做法處理。
   - `held` 持續增加：人工對帳的案件堆積。
   - `deferred` 一直大於 0：清理跑不完。
 - `heldForPaidWebhook` 短暫大於 0 是正常的（通知正在重試）。
-- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。告警把兩種保留都算進去；人工對帳案件長期超過 100 筆時，這個告警會每 5 分鐘送到同一個 Sentry issue，直到案件降到 100 筆以下。
+- 收到 `inventory_hold_backlog` 告警時的處理順序：先看 `heldForPaidWebhook`（已付款通知卡住，買家已付款，優先讓通知入帳），再看 `held`（人工對帳案件，逐筆處置後結案）。看 tag `waiting_for` 就知道是哪一種：`paid_notification`（等待付款通知）、`manual_reconciliation`（等待人工對帳）、`mixed`（兩種加起來才達到 100）。狀況沒變時，`paid_notification` 與 `mixed` 每 6 小時、`manual_reconciliation` 每 24 小時才再送一次；每多 100 列會立刻再送。
 
 ### 3.2 webhook-retry 回應裡的 `paymentPaidCatchup`（Q-10）
 

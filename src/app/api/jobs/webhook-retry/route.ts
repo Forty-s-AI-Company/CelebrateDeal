@@ -102,8 +102,9 @@ async function processWebhookRetryMaintenance() {
   try {
     inventory = await releaseExpiredInventoryReservations();
     // A17 review MINOR-2: kept reservations filled a whole pass; a human
-    // should look at the held stock (counts only).
-    if (inventory.holdBacklog) reportInventoryHoldBacklogAlert(inventory);
+    // should look at the held stock (counts only). An unchanged backlog is
+    // alerted once per window, not on every run (A19-05).
+    if (inventory.holdBacklog) await reportInventoryHoldBacklogAlert(inventory);
   } catch (error) {
     failures.push("inventory_cleanup");
     reportMaintenanceFailure(error, "inventory_cleanup");

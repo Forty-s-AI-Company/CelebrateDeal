@@ -38,6 +38,7 @@ vi.mock("@/lib/payment-method-setup-intent", () => ({
 }));
 
 import { POST } from "@/app/api/webhooks/payment-methods/route";
+import { resetPaymentSignatureFailureAuditForTests } from "@/lib/payment-signature-failure-audit";
 import { PaymentMethodSetupMalformedPayloadError, PaymentMethodSetupProviderResultError } from "@/lib/payment-providers/types";
 
 function request(provider = "payuni", body = "signed-body") {
@@ -50,6 +51,7 @@ function request(provider = "payuni", body = "signed-body") {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetPaymentSignatureFailureAuditForTests();
   mocks.applyVerifiedPaymentMethodSetup.mockReset();
   mocks.consumeIntent.mockReset();
   vi.stubEnv("PAYMENT_PROVIDER", "payuni");
@@ -426,10 +428,6 @@ describe("POST /api/webhooks/payment-methods payer ReturnURL", () => {
 
   it.each([
     ["body read", () => mocks.readTextBody.mockRejectedValue(new Error("stream aborted"))],
-    ["signature audit write", () => {
-      mocks.setupVerify.mockResolvedValue(false);
-      mocks.writeAuditLog.mockRejectedValue(new Error("audit unavailable"));
-    }],
     ["event upsert", () => mocks.eventUpsert.mockRejectedValue(new Error("database unavailable"))],
     ["failure bookkeeping", () => {
       mocks.transaction.mockRejectedValue(serializationFailure());
@@ -446,7 +444,20 @@ describe("POST /api/webhooks/payment-methods payer ReturnURL", () => {
       { fingerprint: ["payment-method-setup", "return_unhandled"] },
     );
     const context = JSON.stringify(mocks.captureOperationalError.mock.calls);
-    expect(context).not.toMatch(/stream aborted|audit unavailable|database unavailable/u);
+    expect(context).not.toMatch(/stream aborted|database unavailable/u);
+  });
+
+  it("answers a forged signature the same way when its audit row cannot be written, and reports that once (A19-05)", async () => {
+    mocks.setupVerify.mockResolvedValue(false);
+    mocks.writeAuditLog.mockRejectedValue(new Error("audit unavailable"));
+    expectBrowserRedirect(await POST(sourceRequest("return")), "/billing/payment-methods?setup=failed&reason=unverified");
+    expect((await POST(sourceRequest("notify"))).status).toBe(401);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Error),
+      { source: "payment_signature_failure_audit", operation: "write_failed", provider: "payuni" },
+      { level: "warning", fingerprint: ["payment-signature-failure-audit"] },
+    );
+    expect(JSON.stringify(mocks.captureOperationalError.mock.calls)).not.toContain("audit unavailable");
   });
 });
 

@@ -26,7 +26,7 @@
 - 已付款通知停在 `received`、`retrying`、`failed` 或 `exhausted`，而且 72 小時內有變動時，買家的庫存保留不會被到期清理釋放；這些列計入 webhook-retry 回應的 `inventory.heldForPaidWebhook`（欄位說明見 `docs/launch/scheduled-jobs-runbook.md` §3.1）。
 - 處理方式：讓通知入帳成功即可。可以等 PayUni 重送、交給補單排程，或對 `exhausted` 的事件做財務重新入帳；成功後保留會自動轉為已使用。
 - 72 小時內沒有任何變動時，保留照舊釋放。之後若再入帳，走晚到付款流程：重新取得庫存，或售完並建立退款工作。
-- 同時收到 Sentry `webhook_retry_requires_attention`（`reason=inventory_hold_backlog`）時，代表大量付款通知同時卡住或人工對帳案件堆積，要優先處理。
+- 同時收到 Sentry `webhook_retry_requires_attention`（`reason=inventory_hold_backlog`）時，代表大量付款通知同時卡住（tag `waiting_for=paid_notification`）或人工對帳案件堆積（`waiting_for=manual_reconciliation`），要優先處理。
 - 已知限制：同一筆訂單的已付款通知還在等重試時，若 PayUni 又送來一筆付款失敗通知並處理成功，保留會被釋放（PayUni 是否會這樣送沒有驗證）。
 
 ## 2. 人工對帳（needs_manual_reconciliation）

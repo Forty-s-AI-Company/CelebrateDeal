@@ -25,6 +25,10 @@ type AuditLogInput = {
   targetId?: string | null;
   before?: Prisma.InputJsonValue | null;
   after?: Prisma.InputJsonValue | null;
+  /** For unauthenticated requests: the User-Agent is free text the sender chose. */
+  omitUserAgent?: boolean;
+  /** For rows that sum up many requests, where one sender's address would mislead. */
+  omitIpAddress?: boolean;
 };
 
 async function auditLogData(input: AuditLogInput) {
@@ -38,8 +42,8 @@ async function auditLogData(input: AuditLogInput) {
     targetId: input.targetId ?? null,
     before: input.before ?? undefined,
     after: input.after ?? undefined,
-    ipAddress: meta.ipAddress,
-    userAgent: meta.userAgent,
+    ipAddress: input.omitIpAddress ? null : meta.ipAddress,
+    userAgent: input.omitUserAgent ? null : meta.userAgent,
   };
 }
 

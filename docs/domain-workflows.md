@@ -595,13 +595,29 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 - **各終點之後**：入帳成功（重試、PayUni 重送或補單）→ 付款管線本身把保留 `committed`、訂單轉 paid；交給人工對帳（例如舊格式 PayUni 事件）→ 不再因事件 hold，若有 `paymentManualReconciliation` 保留則照舊計入 `held`；用盡後被補單或財務重新入帳 → 同成功；72 小時內沒有任何變動 → 照舊釋放，之後若再入帳就走晚到付款（重新取得庫存，或售完＋退款工作）；非付款事件或金額不符 → 從一開始就不 hold。
 - **為什麼有時間上限**：人工對帳的 hold 沒有期限，因為財務有「結案」動作可以解除；用盡（或停在 `received`、PayUni 不再重送）的已付款事件只能被重新入帳，沒有不入帳就結束的動作，沒有上限的話庫存可能永遠卡住。用盡時已有 Sentry `webhook-retry-requires-attention`（reason `exhausted`）告警，72 小時涵蓋週末。上限過後最壞的結果就是這次修改之前的行為，錢不會遺失。
 - **併發**：判斷在每列的 Serializable 交易**之前**做，只會讓那一列「不寫」；交易內仍先看交易是否已 paid（paid 優先 committed）。所以付款與釋放同時進行時，結果仍是原本兩種之一（付款先提交→交付；釋放先提交→重新取得庫存或售完退款），不會重複還庫存或重複入帳。在那一頁的事件查詢之後才失敗的通知，那一列這一輪就照常被釋放，之後入帳走既有的晚到付款路徑。
-- **每輪名額與掃描上限（A17 審查 MINOR-2）**：被保留的列（人工對帳與等待已付款通知）一直是 `reserved`、`expiresAt` 最早，每輪都會被讀到。為了不讓它們擋住後面的列，釋放改成依 `(expiresAt, id)` 由舊到新分頁讀取（每頁最多 `limit` 列，keyset 分頁不重複），被保留的列**不佔** `limit` 名額；`limit`（預設 100）只算「有嘗試寫入」的列（釋放、轉已使用，或期間被改過而不變）。整輪最多讀 `limit × EXPIRY_CLEANUP_SCAN_FACTOR`（5）＝ 500 列、最多 5 次事件查詢，60 秒期限照舊。人工對帳保留在讀頁時就以交易的 status＋metadata 判斷，不開交易直接計入 `held`（交易內仍會再檢查一次，涵蓋讀頁之後才加上的保留）；這些列也不納入事件查詢，所以舊的人工對帳保留不會把事件查詢的 `createdAt` 下界往前拉（審查 NIT-2），下界只受「這一頁其他列」影響：那些列不是這一輪就釋放，就是對應的事件在 72 小時內有變動（事件查詢另加 `updatedAt > now − 72h`）。例外是同一筆付款的已付款事件一直被重新入帳失敗而不斷更新，這種情況下界仍可能早於 72 小時，但每頁最多 `limit` 筆付款、一輪最多 5 次查詢。
-- **回應欄位**（`inventory`）：`examined` 這一輪決定的列數（含被保留的列）、`released`、`committed`、`held`（人工對帳保留）、`heldForPaidWebhook`（等待已付款通知）、`deferred`（已讀到但因 60 秒期限或 `limit` 用完而留給下一輪的列）、`holdBacklog`（`held + heldForPaidWebhook >= limit` 時為 `true`）。
-- **告警**：`holdBacklog` 為 `true` 時，job route 送一筆 error 等級 Sentry：訊息 `webhook_retry_requires_attention`，fingerprint `["webhook-retry-requires-attention", "inventory_hold_backlog"]`，tag `source=webhook_retry`、`reason=inventory_hold_backlog`，extra 只有計數（`examined`、`released`、`held`、`heldForPaidWebhook`、`deferred`）。告警不改變 job 的回應（仍是 200）。
+- **每輪名額與掃描上限（A17 審查 MINOR-2）**：被保留的列（人工對帳與等待已付款通知）一直是 `reserved`、`expiresAt` 最早，每輪都會被讀到。為了不讓它們擋住後面的列，釋放改成依 `(expiresAt, id)` 由舊到新分頁讀取（每頁最多 `limit` 列，keyset 分頁不重複），被保留的列**不佔** `limit` 名額；`limit`（預設 100）只算「有嘗試寫入」的列（釋放、轉已使用，或期間被改過而不變）。整輪最多讀 `limit × EXPIRY_CLEANUP_SCAN_FACTOR`（5）＝ 500 列、最多 5 次事件查詢。60 秒期限在每一列開始前、以及**讀下一頁之前**都會檢查（A19-05；以前期限剛好在一頁結束時到期，還會多讀一頁、多查一次事件）；第一頁一定會讀。`limit` 不是正整數時在讀任何資料前丟 `RangeError`，不會看起來像「沒有到期的保留」。人工對帳保留在讀頁後以一次查詢判斷（`findPendingPaymentsHeldForManualReconciliation`，由 PostgreSQL 檢查 `status = 'pending'` 且 metadata 的保留標記是物件，只回傳 id，不把每頁最多 100 筆 metadata 載進程式），不開交易直接計入 `held`（交易內仍會再檢查一次，涵蓋讀頁之後才加上的保留）；這些列也不納入事件查詢，所以舊的人工對帳保留不會把事件查詢的 `createdAt` 下界往前拉（審查 NIT-2），下界只受「這一頁其他列」影響：那些列不是這一輪就釋放，就是對應的事件在 72 小時內有變動（事件查詢另加 `updatedAt > now − 72h`）。例外是同一筆付款的已付款事件一直被重新入帳失敗而不斷更新，這種情況下界仍可能早於 72 小時，但每頁最多 `limit` 筆付款、一輪最多 5 次查詢。
+- **回應欄位**（`inventory`）：`examined` 這一輪決定的列數（含被保留的列）、`released`、`committed`、`held`（人工對帳保留）、`heldForPaidWebhook`（等待已付款通知）、`deferred`（已讀到但因 60 秒期限或 `limit` 用完而留給下一輪的列；還沒讀的頁不計）、`holdBacklog`（`held + heldForPaidWebhook >= limit` 時為 `true`）。
+- **告警**（A19-05 改）：`holdBacklog` 為 `true` 時送 error 等級 Sentry，並分成三種（`reportInventoryHoldBacklogAlert`）：`paid_notification`（等待付款通知的列自己達到 100）、`manual_reconciliation`（等待人工對帳的列自己達到 100）、`mixed`（兩者各自不到 100、加起來達到）。前兩種可以同時送。訊息 `webhook_retry_requires_attention: inventory held, waiting for <種類>`，fingerprint `["webhook-retry-requires-attention", "inventory_hold_backlog", <種類>]`（不同種類是不同的 Sentry issue），tag `source=webhook_retry`、`reason=inventory_hold_backlog`、`waiting_for=<種類>`，extra 只有計數（`examined`、`released`、`held`、`heldForPaidWebhook`、`deferred`）。告警不改變 job 的回應（仍是 200）。
+  - **不重複送**：沿用付款方式綁定回呼的做法，以 AuditLog 當去重紀錄（`action = inventory_hold_backlog_alerted`、`targetType = InventoryHoldBacklog`、`targetId = <種類>:<級數>`，級數＝列數除以 100 取整、最多 5；`vendorId` 為空，只有計數）。同一種類、同級或更高級在時間窗內送過就不再送：`paid_notification` 與 `mixed` 6 小時、`manual_reconciliation` 24 小時。再多 100 列（升一級）或換一種類會立刻送。
+  - 查不到或寫不進去重紀錄時照送；Sentry 送出失敗時不寫去重紀錄，下一輪再送。兩個 job 同時執行時最多多送一次。
+- **沒有加 `(status, expiresAt, id)` 索引**（A19-05 量測後決定，PostgreSQL 16、合成資料）：現況**不是**掃整張表，而是掃完整個 `InventoryReservation_productId_status_idx`（這個索引很小）。30 萬列時每頁 2–4 ms、100 萬列時 5–13 ms；加了索引後每頁約 0.4–1 ms（索引頁不在快取時量到一次 11 ms）。一輪最多 5 頁、每 5 分鐘一輪，100 萬列時最多省下約 0.06 秒。代價是每次結帳新增保留的 WAL 多約 18%、每次狀態變更多約 25%，索引本身 82 MB（100 萬列，比其他任何一個索引都大），還要多一支失敗時須由 owner 手動處理的 `CONCURRENTLY` migration。保留總數接近千萬列、或這個掃描出現在慢查詢時再重新評估；屆時優先考慮部分索引 `(expiresAt, id) WHERE status = 'reserved'`（128 kB，狀態變更不增加 WAL），但 Prisma 以參數傳狀態，generic plan 用不到它，要先確認查詢寫法。
 - **已知限制**：
   - 被保留的列超過 500 列（掃描上限）時，更後面的到期保留這一輪不會被讀到，要等保留有結論或下一輪；這時一定已有 `inventory_hold_backlog` 告警。
   - 同一筆訂單的已付款通知還在等重試時，若又成功處理到一筆付款失敗通知（`failed`，或補單查到失敗），`applyPaymentInventoryTransition` 仍會釋放這筆保留，不受這裡的 hold 影響（審查列為後續；PayUni 會不會在 paid 之後對同一個 `MerTradeNo` 送失敗未驗證）。
   - webhook-retry job 不會把停在 `received` 的已付款事件轉成 `failed`；PayUni 不再重送、補單又沒開時，只能等 72 小時上限（後續可讓 job 回收並告警）。
+
+### 付款通知簽章錯誤的稽核上限（A19-05，A4-03 後續）
+
+付款通知（`/api/webhooks/payments`）與綁卡通知（`/api/webhooks/payment-methods`）是公開網址，任何人都能送簽章錯誤的內容。以前每一次都寫一筆 AuditLog，可以被用來灌爆資料表。現在由 `src/lib/payment-signature-failure-audit.ts` 的 `recordPaymentSignatureFailure` 統一處理：
+
+- **每種通知、每個金流、每 10 分鐘**（固定時段）最多 20 筆明細（`payment_webhook_signature_failed`／`payment_method_setup_signature_failed`），其中同一來源 IP（IPv6 以 /64 計）最多 5 筆，所以一個來源灌量不會把另一個來源（例如金鑰設錯時的 PayUni）的紀錄擠掉。
+- **彙總**：超過上限後，單一執行個體擋下的次數到 1、10、100、1,000…時各寫一筆 `payment_webhook_signature_failures_suppressed`／`payment_method_setup_signature_failures_suppressed`（`targetType = PaymentSignatureFailureWindow`，每個時段每一級只有一筆），`after` 有 `suppressedAtLeast`、`windowStart`、`windowMinutes`。執行個體之間不加總，所以這是**下限**，實際次數可能更多。
+- **兩層**：先看執行個體記憶體（同步決定，用完後不再查資料庫），再看資料庫已有的筆數（跨執行個體共用的上限）。多個執行個體同一瞬間開始時可能多出幾筆，每個執行個體最多 20 筆。刻意不用共用限流（`checkRateLimit`）：灌量會吃掉 Upstash 額度，`cloudflare_waf` 設定下又完全不計數。
+- **不記未驗證的內容**：只有設定的金流代碼、內容位元組數與可信來源 IP（規則見〈客戶端 IP 信任規則〉）；不記 User-Agent、body、網址參數或任何標頭文字。彙總不記 IP。
+- **不影響回應**：一律維持 401（付款人瀏覽器的 ReturnURL 維持 303 到原本的「未驗證」頁）。稽核讀寫失敗也一樣，每個時段向監控回報一次（`source = payment_signature_failure_audit`）；以前寫入失敗會變成 500，或讓綁卡 ReturnURL 顯示 `processing_failed`。
+- **不影響合法通知**：簽章正確的通知完全不經過這裡，即使同一個 IP 已經超過上限也照常處理。
+
+測試：`src/lib/payment-signature-failure-audit.db.test.ts`（真實 route、真實 PayUni 驗簽、兩個商家）。
 
 ### 售完退款與月結（A9-01）
 

@@ -74,6 +74,23 @@ export function paymentHeldForManualReconciliation(metadata: unknown) {
   return Boolean(hold && typeof hold === "object" && !Array.isArray(hold));
 }
 
+/**
+ * The same test as `paymentHeldForManualReconciliation` on a pending payment,
+ * decided inside PostgreSQL for a batch: only the held ids come back, never
+ * the metadata JSON (A19-05). `paymentIds` must be server-read ids.
+ */
+export async function findPendingPaymentsHeldForManualReconciliation(
+  db: Pick<Prisma.TransactionClient, "$queryRaw">,
+  paymentIds: readonly string[],
+) {
+  if (paymentIds.length === 0) return new Set<string>();
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "PaymentTransaction"
+    WHERE "id" = ANY(${[...paymentIds]}::text[]) AND "status" = 'pending'
+      AND jsonb_typeof("metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text) = 'object'`;
+  return new Set(rows.map((row) => row.id));
+}
+
 function isUniqueConflict(error: unknown) {
   return typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
 }

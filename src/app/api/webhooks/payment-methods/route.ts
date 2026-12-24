@@ -13,6 +13,7 @@ import {
   PaymentMethodSetupConflictError,
 } from "@/lib/payment-method-reference";
 import { consumePaymentMethodSetupIntent, PaymentMethodSetupIntentRejectedError } from "@/lib/payment-method-setup-intent";
+import { recordPaymentSignatureFailure } from "@/lib/payment-signature-failure-audit";
 import { PAYUNI_LIVE_PROBE_AMOUNT_CENTS, PAYUNI_LIVE_PROBE_DELAY_MS } from "@/lib/payuni-live-probe";
 
 const SETUP_EVENT_TYPE = "payment_method_setup_verified";
@@ -228,11 +229,12 @@ async function handleSetupCallback(request: Request, requestUrl: URL, source: Ca
   if (rawBody === null) return respond(source, { error: "Setup payload too large" }, 413, failed("invalid_payload"));
 
   if (!await provider.verifyPaymentMethodSetupSignature(request, rawBody)) {
-    await writeAuditLog({
+    // Anyone can reach this branch: bounded rows per window, never throws.
+    await recordPaymentSignatureFailure(request, {
       actorLabel: `payment-method-webhook:${provider.id}`,
       action: "payment_method_setup_signature_failed",
-      targetType: "WebhookEvent",
-      before: auditSnapshot({ providerId: provider.id, bodyBytes: rawBody.length }),
+      providerId: provider.id,
+      bodyBytes: rawBody.length,
     });
     return respond(source, { error: "Invalid signature" }, 401, failed("unverified"));
   }

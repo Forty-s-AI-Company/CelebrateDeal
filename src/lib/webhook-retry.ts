@@ -1,7 +1,7 @@
 import * as Sentry from "@sentry/nextjs";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
-import { InventoryUnavailableError } from "@/lib/inventory-reservations";
+import { EXPIRY_CLEANUP_LIMIT, EXPIRY_CLEANUP_SCAN_FACTOR, InventoryUnavailableError } from "@/lib/inventory-reservations";
 import { captureOperationalError } from "@/lib/monitoring";
 import { classifyPaymentWebhookErrorClass, classifyPaymentWebhookFailure, paymentWebhookErrorStage, paymentWebhookFailureMessage } from "@/lib/payment-webhook-errors";
 import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
@@ -83,19 +83,103 @@ function safeCount(value: unknown) {
 }
 
 /**
- * A17 review MINOR-2: error-level alert when the reservations kept `reserved`
- * in one expiry pass (manual-reconciliation holds plus paid notifications
- * awaiting an outcome) reached the pass's row limit. Same message and
- * fingerprint family as the other webhook-retry alerts, reason
- * `inventory_hold_backlog`, so one Sentry rule covers it. Counts only: no
- * buyer, payment, order or vendor data.
+ * What the held stock is waiting for: a paid notification that has no outcome
+ * yet, finance closing a manual reconciliation, or (`mixed`) both, when only
+ * the two counts together reach the limit.
  */
-export function reportInventoryHoldBacklogAlert(counts: InventoryHoldBacklogCounts) {
+export type InventoryHoldBacklogKind = "paid_notification" | "manual_reconciliation" | "mixed";
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * An unchanged backlog is repeated only after this long. A paid notification
+ * that is stuck belongs to a buyer who already paid, so it is repeated sooner
+ * than a finance work list.
+ */
+export const INVENTORY_HOLD_BACKLOG_REPEAT_MS: Readonly<Record<InventoryHoldBacklogKind, number>> = {
+  paid_notification: 6 * HOUR_MS,
+  mixed: 6 * HOUR_MS,
+  manual_reconciliation: 24 * HOUR_MS,
+};
+
+const INVENTORY_HOLD_BACKLOG_TARGET_TYPE = "InventoryHoldBacklog";
+
+function inventoryHoldBacklogs(held: number, heldForPaidWebhook: number) {
+  const backlogs: Array<{ kind: InventoryHoldBacklogKind; count: number }> = [];
+  if (heldForPaidWebhook >= EXPIRY_CLEANUP_LIMIT) backlogs.push({ kind: "paid_notification", count: heldForPaidWebhook });
+  if (held >= EXPIRY_CLEANUP_LIMIT) backlogs.push({ kind: "manual_reconciliation", count: held });
+  if (backlogs.length === 0) backlogs.push({ kind: "mixed", count: held + heldForPaidWebhook });
+  // The level is the backlog in whole pass limits (1 = 100 rows, 2 = 200, ...).
+  // One pass reads at most SCAN_FACTOR limits, so there is no higher level.
+  return backlogs.map(({ kind, count }) => ({
+    kind,
+    level: Math.min(EXPIRY_CLEANUP_SCAN_FACTOR, Math.max(1, Math.floor(count / EXPIRY_CLEANUP_LIMIT))),
+  }));
+}
+
+/**
+ * The same durable de-duplication as the payment-method setup callback: an
+ * AuditLog row on the (targetType, targetId) index marks what was already
+ * alerted. An alert of this kind at this level or a higher one inside the
+ * window holds the alert back, so a backlog that grows by another 100 rows
+ * alerts at once. Any lookup failure alerts again.
+ */
+async function inventoryHoldBacklogRecentlyAlerted(kind: InventoryHoldBacklogKind, level: number, now: Date) {
   try {
-    Sentry.captureMessage("webhook_retry_requires_attention", {
+    const targetIds = Array.from({ length: EXPIRY_CLEANUP_SCAN_FACTOR - level + 1 }, (_, index) => `${kind}:${level + index}`);
+    const alerted = await getDb().auditLog.findFirst({
+      where: {
+        targetType: INVENTORY_HOLD_BACKLOG_TARGET_TYPE,
+        targetId: { in: targetIds },
+        createdAt: { gt: new Date(now.getTime() - INVENTORY_HOLD_BACKLOG_REPEAT_MS[kind]) },
+      },
+      select: { id: true },
+    });
+    return Boolean(alerted);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A17 review MINOR-2, A19-05: error-level alert when the reservations kept
+ * `reserved` in one expiry pass reached the pass's row limit. The job runs
+ * every five minutes, so an unchanged backlog is repeated only after
+ * INVENTORY_HOLD_BACKLOG_REPEAT_MS. Same message prefix and fingerprint family
+ * as the other webhook-retry alerts, reason `inventory_hold_backlog`; the
+ * message suffix, the `waiting_for` tag and the last fingerprint part say what
+ * the stock waits for, so the two kinds are separate Sentry issues. Counts
+ * only: no buyer, payment, order or vendor data.
+ */
+export async function reportInventoryHoldBacklogAlert(counts: InventoryHoldBacklogCounts, now = new Date()) {
+  for (const { kind, level } of inventoryHoldBacklogs(safeCount(counts.held), safeCount(counts.heldForPaidWebhook))) {
+    if (await inventoryHoldBacklogRecentlyAlerted(kind, level, now)) continue;
+    // An alert that did not leave is not marked, so the next run sends it.
+    if (!sendInventoryHoldBacklogAlert(kind, counts)) continue;
+    try {
+      await writeAuditLog({
+        actorLabel: "job:webhook-retry",
+        action: "inventory_hold_backlog_alerted",
+        targetType: INVENTORY_HOLD_BACKLOG_TARGET_TYPE,
+        targetId: `${kind}:${level}`,
+        after: auditSnapshot({
+          waitingFor: kind,
+          held: safeCount(counts.held),
+          heldForPaidWebhook: safeCount(counts.heldForPaidWebhook),
+        }),
+      });
+    } catch {
+      // Not marked, so the next run alerts again; never the job's outcome.
+    }
+  }
+}
+
+function sendInventoryHoldBacklogAlert(kind: InventoryHoldBacklogKind, counts: InventoryHoldBacklogCounts) {
+  try {
+    Sentry.captureMessage(`webhook_retry_requires_attention: inventory held, waiting for ${kind}`, {
       level: "error",
-      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog"],
-      tags: { source: "webhook_retry", reason: "inventory_hold_backlog" },
+      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog", kind],
+      tags: { source: "webhook_retry", reason: "inventory_hold_backlog", waiting_for: kind },
       extra: {
         examined: safeCount(counts.examined),
         released: safeCount(counts.released),
@@ -104,8 +188,10 @@ export function reportInventoryHoldBacklogAlert(counts: InventoryHoldBacklogCoun
         deferred: safeCount(counts.deferred),
       },
     });
+    return true;
   } catch {
     // Alerting must never change the job's outcome.
+    return false;
   }
 }
 

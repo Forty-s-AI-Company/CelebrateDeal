@@ -17,7 +17,11 @@ const mocks = vi.hoisted(() => ({
   paymentTransactionFindMany: vi.fn(),
   recordManualReconciliation: vi.fn(),
   captureOperationalError: vi.fn(),
+  recordSignatureFailure: vi.fn(),
 }));
+// The bounded audit of forged callbacks has its own tests, with this route:
+// src/lib/payment-signature-failure-audit.db.test.ts.
+vi.mock("@/lib/payment-signature-failure-audit", () => ({ recordPaymentSignatureFailure: mocks.recordSignatureFailure }));
 vi.mock("@/lib/payment-webhook-manual-reconciliation", () => ({
   recordPaymentWebhookManualReconciliation: mocks.recordManualReconciliation,
 }));
@@ -492,7 +496,10 @@ describe("payment webhook provider selection", () => {
 
     expect(response.status).toBe(401);
     expect(mocks.payUniVerifySignature).toHaveBeenCalledTimes(1);
-    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+    expect(mocks.recordSignatureFailure).toHaveBeenCalledExactlyOnceWith(expect.any(Request), {
+      actorLabel: "webhook:payuni", action: "payment_webhook_signature_failed", providerId: "payuni", bodyBytes: expect.any(Number),
+    });
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
     expect(mocks.getDb).not.toHaveBeenCalled();
   });
 
