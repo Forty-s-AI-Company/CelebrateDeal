@@ -116,10 +116,17 @@ describe("exhausted recovery claim (F-5)", () => {
   });
 
   it("reads the payment status for the page by provider and stored order number, and only for a single match (F-5 review n-3)", async () => {
-    const findMany = vi.fn(async () => [{ status: "paid" }]);
+    const findMany = vi.fn(async (): Promise<{ status: string; providerTradeNo?: string }[]> => [{ status: "paid" }]);
     const db = { paymentTransaction: { findMany } } as unknown as ReturnType<typeof getDb>;
     await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBe("paid");
-    expect(findMany).toHaveBeenCalledWith({ where: { providerName: "payuni", orderNumber: "CD-ORDER-1" }, select: { status: true }, take: 2 });
+    expect(findMany).toHaveBeenCalledWith({ where: { providerName: "payuni", orderNumber: "CD-ORDER-1" }, select: { status: true, providerTradeNo: true }, take: 2 });
+
+    // A21-02 F-4: another trade was booked, so this event's own money is still unrecorded.
+    const secondTrade = event({ payload: { normalized: { orderNumber: "CD-ORDER-1", providerTradeNo: "SECOND-1" } } });
+    findMany.mockResolvedValueOnce([{ status: "paid", providerTradeNo: "FIRST-1" }]);
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, secondTrade)).resolves.toBeNull();
+    findMany.mockResolvedValueOnce([{ status: "paid", providerTradeNo: "SECOND-1" }]);
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, secondTrade)).resolves.toBe("paid");
 
     findMany.mockResolvedValueOnce([{ status: "paid" }, { status: "pending" }]);
     await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBeNull();

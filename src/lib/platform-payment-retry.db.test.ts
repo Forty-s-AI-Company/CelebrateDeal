@@ -350,7 +350,21 @@ describe("paying for a plan again (F-2)", () => {
 
     expect(await choosePlan(plan.id)).toBe("/billing/plans?error=manual_review");
 
-    expect(await workItems(vendor.id)).toMatchObject([{ status: OPEN }]);
+    const [item] = await workItems(vendor.id);
+    expect(item).toMatchObject({ status: OPEN });
+    expect((await payment(old.id)).status).toBe("pending");
+
+    await closeManualReconciliationEvent({ webhookEventId: item!.id, actorId: "synthetic-finance", reason: "provider_not_collected", note: null });
+    await minuteLater(old.id);
+    expect(await choosePlan(plan.id)).toContain("status=checkout");
+    expect((await payment(old.id)).status).toBe("expired");
+  });
+
+  it("leaves a staging live plan checkout alone in the job's close as well", async () => {
+    const { vendor, old } = await abandonedPlan();
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("PAYUNI_ENV", "production");
+    expect(await closeUnpaidPlatformPayment(db, { vendorId: vendor.id, transactionId: old.id, reason: "provider_expired", actor: { label: "x" } })).toBe("unchanged");
     expect((await payment(old.id)).status).toBe("pending");
   });
 
