@@ -898,12 +898,10 @@ async function reconcilePlatformSubscription(
   }
 
   if (input.eventType === "failed" && subscription.status === "pending_payment") {
-    // A failed provider callback is not payment proof. Release only this
-    // unconverted snapshot so the same server-owned referral click can be
-    // retried; paid/refunded subscriptions keep their attribution history.
-    await db.platformReferralAttribution.deleteMany({
-      where: { subscriptionId: subscription.id },
-    });
+    // A failed provider callback is not payment proof. The referral
+    // attribution stays on the failed selection, which earns nothing, so the
+    // vendor's next plan selection carries it over
+    // (FAILED_PLATFORM_SUBSCRIPTION_STATUS in platform-referral.ts).
     return db.vendorSubscription.update({
       where: { id: subscription.id },
       data: { status: "payment_failed" },
