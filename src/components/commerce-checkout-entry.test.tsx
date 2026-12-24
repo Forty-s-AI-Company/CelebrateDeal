@@ -104,6 +104,8 @@ describe("CommerceCheckoutEntry", () => {
     expect(savedKey()).toBe(key);
     expect(container.textContent).toContain(text);
     if (text) expect(container.querySelector("[data-recovery]")).toBeNull();
+    // Nothing to protect: the normal form, still under the same key (A20-06 r-3).
+    else expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
     if (text.includes("已付款")) expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();
   });
 
