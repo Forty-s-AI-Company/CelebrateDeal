@@ -247,6 +247,18 @@ describe("invoice projection refuses what it cannot trust (A21-03)", () => {
     expect(await invoiceStatus(foreign.id)).toBe("paid");
     expect(await db.refundRecord.count({ where: { paymentTransactionId: forged.id } })).toBe(0);
   });
+
+  it("refuses, before PayUni is called, a payment whose amount is not the invoice total", async () => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment } = await payInvoice(vendor.id, invoice);
+    await db.invoice.update({ where: { id: invoice.id }, data: { totalCents: invoice.totalCents + 100 } });
+
+    await expect(platformRefund(vendor.id, payment.id, invoice.totalCents)).resolves.toEqual({ disposition: "validation_failed", reason: "invoice_mismatch" });
+    expect(providerMocks.refundPayment).not.toHaveBeenCalled();
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
+    expect(await commissionOf(payment.id)).toMatchObject({ status: "pending", balance: COMMISSION_CENTS });
+  });
 });
 
 describe("one refund is booked once whatever arrives later (A21-03)", () => {

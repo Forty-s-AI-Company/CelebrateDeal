@@ -11,7 +11,7 @@ vi.mock("@/lib/payment-providers", async (importOriginal) => ({
 
 import { getDb } from "@/lib/db";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
-import { appendPlatformReferralCommissionLedgerEntry, applyPlatformReferralRefund } from "@/lib/platform-referral-commission";
+import { appendPlatformReferralCommissionLedgerEntry, applyPlatformReferralDispute, applyPlatformReferralRefund } from "@/lib/platform-referral-commission";
 import {
   PLATFORM_REFERRAL_PAYOUT_NOTHING_LEFT_REASON,
   createPlatformReferralPayoutBatch,
@@ -93,6 +93,10 @@ const payoutOf = (ownerUserId: string, monthKey: string) => db.platformReferralP
 const markPaid = (payoutId: string) => db.$transaction((tx) => markPlatformReferralPayoutPaid(tx, { payoutId, reference: "synthetic-transfer", paidAt: new Date() }), SERIALIZABLE);
 const recalculate = (payoutId: string) => db.$transaction((tx) => recalculatePlatformReferralPayout(tx, { payoutId }), SERIALIZABLE);
 
+const chargeback = (tx: Prisma.TransactionClient, paymentTransactionId: string, entryType: "dispute_opened" | "dispute_lost") => applyPlatformReferralDispute(tx, {
+  paymentTransactionId, entryType, providerName: "payuni", eventIdentity: entryType, disputeCaseId: "synthetic-case", occurredAt: new Date(),
+});
+
 async function batchedPayout() {
   const monthKey = ownMonth();
   const owner = await createOwner();
@@ -148,6 +152,32 @@ describe("marking a platform referral payout paid (A21-03)", () => {
     await expect(reversing).rejects.toSatisfy(isRetryableTransactionConflict);
 
     // The payout was paid from an unchanged ledger; the refund's retry then sees it paid.
+    await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 2_000 });
+    expect(await listPlatformReferralPayoutDifferences(db, { monthKey: payout.monthKey })).toEqual([]);
+  });
+
+  it("aborts when a lost chargeback commits between its ledger check and its commit", async () => {
+    const { payments, payout } = await batchedPayout();
+    await chargeback(db, payments[0].transactionId, "dispute_opened");
+    const paying = db.$transaction(async (tx) => {
+      await markPlatformReferralPayoutPaid(tx, { payoutId: payout.id, reference: "synthetic-transfer", paidAt: new Date() });
+      await db.$transaction((other) => chargeback(other, payments[0].transactionId, "dispute_lost"), SERIALIZABLE);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(paying).rejects.toSatisfy(isRetryableTransactionConflict);
+
+    await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "batched", paidAt: null });
+    await expect(markPaid(payout.id)).rejects.toMatchObject({ code: "ledger_changed" });
+  });
+
+  it("aborts a lost chargeback's booking when the payout is paid in between", async () => {
+    const { payments, payout } = await batchedPayout();
+    await chargeback(db, payments[0].transactionId, "dispute_opened");
+    const reversing = db.$transaction(async (tx) => {
+      await chargeback(tx, payments[0].transactionId, "dispute_lost");
+      await markPaid(payout.id);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(reversing).rejects.toSatisfy(isRetryableTransactionConflict);
+
     await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 2_000 });
     expect(await listPlatformReferralPayoutDifferences(db, { monthKey: payout.monthKey })).toEqual([]);
   });
