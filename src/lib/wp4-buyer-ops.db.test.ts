@@ -24,6 +24,9 @@ afterEach(async () => {
  await db.vendor.deleteMany({ where: { id: { in: [fixed.vendorId, raceVendorId] } } });
  await db.user.deleteMany({ where: { id: fixed.userId } });
  await db.billingPlan.deleteMany({ where: { id: fixed.planId } });
+ // One result is audited once a day, some of them without a vendor to cascade
+ // from; every test here uses the same synthetic trade.
+ await db.auditLog.deleteMany({ where: { action: "payment_webhook_not_actionable", after: { path: ["orderNumber"], string_starts_with: "synthetic-" } } });
 });
 async function checkout(paymentSource = source) {
  await ensureWp4SandboxFixture(db);
@@ -302,6 +305,64 @@ describe("PayUni UPP 2.0 callback outcomes on a pending buyer checkout", () => {
   expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } })).toMatchObject({ status: "pending" });
   const order = await db.commerceOrder.findFirstOrThrow({ where: { primaryPaymentTransactionId: payment.id } });
   expect(await db.commerceOrderEvent.count({ where: { orderId: order.id, eventType: "payment.paid" } })).toBe(0);
+ });
+
+ // A19-05 review MINOR-2: the outer Status is unsigned, so a payer can replay
+ // their own signed form with any value in it.
+ it("audits replays of one refused result once, and a verified Notify still pays the order", async () => {
+  const { payment } = await checkout();
+  // A second vendor's pending payment.
+  const otherVendor = await db.vendor.create({ data: { id: raceVendorId, name: "Synthetic other vendor", slug: raceVendorId, email: `${raceVendorId}@invalid.example` } });
+  const other = await db.paymentTransaction.create({ data: { vendorId: otherVendor.id, providerName: "payuni", orderNumber: "synthetic-other-buyer", providerTradeNo: "synthetic-buyer-other-trade",
+   grossAmountCents: 100, netAmountCents: 100, currency: "TWD", status: "pending" } });
+  stubPayUni();
+  const rows = (orderNumber: string) => db.auditLog.count({ where: { action: "payment_webhook_not_actionable", after: { path: ["orderNumber"], equals: orderNumber } } });
+  const replay = async (target: { orderNumber: string | null; providerTradeNo: string | null }, outerStatus: string | null, source: "return" | "notify" = "return") => callback(source, {}, target.orderNumber!, target.providerTradeNo!, outerStatus);
+  for (const outerStatus of ["A1", "A2", "A3", null, "UNKNOWN", "A1"]) {
+   const response = await replay(payment, outerStatus);
+   expect(response.status).toBe(303);
+   expect(response.headers.get("location")).toBe("http://127.0.0.1:31041/checkout/result?payment=pending");
+  }
+  expect(await rows(payment.orderNumber!)).toBe(1);
+  // Another trade is another result, and the first one is recorded again after a day.
+  await replay(other, "A1");
+  expect(await rows(other.orderNumber!)).toBe(1);
+  await db.auditLog.updateMany({ where: { action: "payment_webhook_not_actionable", after: { path: ["orderNumber"], equals: payment.orderNumber! } },
+   data: { createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000) } });
+  await replay(payment, "A1");
+  await replay(payment, "A1");
+  expect(await rows(payment.orderNumber!)).toBe(2);
+  expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } })).toMatchObject({ status: "pending" });
+
+  // The audit lookup failing changes neither a refused nor a verified callback.
+  const lookup = vi.spyOn(db.auditLog, "findFirst").mockRejectedValue(new Error("audit storage down"));
+  try {
+   expect((await replay(payment, "A1")).headers.get("location")).toBe("http://127.0.0.1:31041/checkout/result?payment=pending");
+   expect((await callback("notify", {}, payment.orderNumber!, payment.providerTradeNo!)).status).toBe(200);
+  } finally {
+   lookup.mockRestore();
+  }
+  expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } })).toMatchObject({ status: "paid" });
+  expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ status: "pending" });
+
+  // Already paid: one more result, once.
+  const before = await rows(payment.orderNumber!);
+  for (const outerStatus of ["A1", "A2", "A3"]) {
+   const response = await replay(payment, outerStatus, "notify");
+   await expect(response.json()).resolves.toEqual({ ok: true, actionable: false, code: "already_processed" });
+  }
+  expect(await rows(payment.orderNumber!)).toBe(before + 1);
+ });
+
+ it("audits resends of one reconciliation event once, on the event, with the same answer each time", async () => {
+  const { payment } = await checkout();
+  stubPayUni();
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+   const response = await callback("notify", { PaymentType: "2" }, payment.orderNumber!, payment.providerTradeNo!);
+   await expect(response.json()).resolves.toEqual({ ok: true, actionable: false, code: "manual_reconciliation" });
+  }
+  const event = await db.webhookEvent.findFirstOrThrow({ where: { provider: "payuni", eventId: `manual:${payment.providerTradeNo}:1:2` } });
+  expect(await db.auditLog.count({ where: { action: "payment_webhook_not_actionable", targetType: "WebhookEvent", targetId: event.id } })).toBe(1);
  });
 
  it("records a failed attempt and a later paid result of one trade as two events and pays once", async () => {

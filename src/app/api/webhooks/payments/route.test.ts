@@ -17,7 +17,12 @@ const mocks = vi.hoisted(() => ({
   paymentTransactionFindMany: vi.fn(),
   recordManualReconciliation: vi.fn(),
   captureOperationalError: vi.fn(),
+  recordSignatureFailure: vi.fn(),
+  auditLogFindFirst: vi.fn(),
 }));
+// The bounded audit of forged callbacks has its own tests, with this route:
+// src/lib/payment-signature-failure-audit.db.test.ts.
+vi.mock("@/lib/payment-signature-failure-audit", () => ({ recordPaymentSignatureFailure: mocks.recordSignatureFailure }));
 vi.mock("@/lib/payment-webhook-manual-reconciliation", () => ({
   recordPaymentWebhookManualReconciliation: mocks.recordManualReconciliation,
 }));
@@ -80,6 +85,7 @@ beforeEach(() => {
   mocks.webhookEventUpdateMany.mockReset().mockResolvedValue({ count: 1 });
   mocks.paymentTransactionFindFirst.mockReset().mockResolvedValue(null);
   mocks.paymentTransactionFindMany.mockReset().mockResolvedValue([]);
+  mocks.auditLogFindFirst.mockReset().mockResolvedValue(null);
   vi.stubEnv("PAYMENT_PROVIDER", "demo");
   vi.stubEnv("NODE_ENV", "test");
   mocks.getDb.mockReturnValue({
@@ -89,6 +95,7 @@ beforeEach(() => {
       updateMany: mocks.webhookEventUpdateMany,
     },
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst, findMany: mocks.paymentTransactionFindMany },
+    auditLog: { findFirst: mocks.auditLogFindFirst },
   });
 });
 
@@ -492,7 +499,10 @@ describe("payment webhook provider selection", () => {
 
     expect(response.status).toBe(401);
     expect(mocks.payUniVerifySignature).toHaveBeenCalledTimes(1);
-    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+    expect(mocks.recordSignatureFailure).toHaveBeenCalledExactlyOnceWith(expect.any(Request), {
+      actorLabel: "webhook:payuni", action: "payment_webhook_signature_failed", providerId: "payuni", bodyBytes: expect.any(Number),
+    });
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
     expect(mocks.getDb).not.toHaveBeenCalled();
   });
 
@@ -564,6 +574,54 @@ describe("payment webhook provider selection", () => {
     expect(mocks.processPaymentWebhook).not.toHaveBeenCalled();
     expect(mocks.auditSnapshot).toHaveBeenCalledWith({ errorCode: "not_actionable", reason: "trade_pending",
       ...identifiers, tradeStatus: "0", manualReconciliation: false });
+  });
+
+  it("audits one result of one trade once, answers every resend the same, and records again when the lookup fails (A19-05 review MINOR-2)", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    const pending = { ...identifiers, tradeStatus: "0" };
+    const send = async (reason: "trade_pending" | "outer_status_mismatch", ids: typeof identifiers) => {
+      mocks.payUniNormalizePayload.mockRejectedValue(new PaymentWebhookNotActionableError(reason, ids));
+      const response = await POST(webhookRequest(`?provider=payuni&source=${reason === "trade_pending" ? "notify" : "return"}`));
+      return response.status === 200 ? await response.json() : response.headers.get("location");
+    };
+    const answer = { ok: true, actionable: false, code: "not_actionable" };
+    const target = () => (mocks.auditLogFindFirst.mock.lastCall![0] as { where: { targetType: string; targetId: string } }).where;
+
+    expect(await send("trade_pending", pending)).toEqual(answer);
+    const first = target();
+    expect(first).toMatchObject({ action: "payment_webhook_not_actionable", targetType: "PaymentWebhookResult", createdAt: { gte: expect.any(Date) } });
+    expect(mocks.writeAuditLog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ targetType: first.targetType, targetId: first.targetId }));
+
+    mocks.auditLogFindFirst.mockResolvedValue({ id: "audit-1" });
+    expect(await send("trade_pending", pending)).toEqual(answer);
+    expect(target().targetId).toBe(first.targetId);
+    expect(mocks.writeAuditLog).toHaveBeenCalledOnce();
+
+    // Another trade, state or reason is another result.
+    const keys = new Set([first.targetId]);
+    for (const [reason, ids] of [
+      ["trade_pending", { ...pending, orderNumber: "CD-SYNTHETIC-002" }],
+      ["trade_pending", { ...pending, tradeStatus: "8" }],
+      ["outer_status_mismatch", pending],
+    ] as const) {
+      await send(reason, ids);
+      keys.add(target().targetId);
+    }
+    expect(keys.size).toBe(4);
+
+    mocks.auditLogFindFirst.mockRejectedValue(new Error("lookup down"));
+    expect(await send("trade_pending", pending)).toEqual(answer);
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(2);
+  });
+
+  it("always audits a refused callback that names no trade, because two of them cannot be told apart", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    mocks.auditLogFindFirst.mockResolvedValue({ id: "audit-1" });
+    mocks.payUniNormalizePayload.mockRejectedValue(new PaymentWebhookNotActionableError("trade_pending", {}));
+    for (let index = 0; index < 2; index += 1) expect((await POST(webhookRequest("?provider=payuni&source=notify"))).status).toBe(200);
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(2);
   });
 
   it.each(["payment_type_not_allowed", "provider_status_not_success"] as const)(

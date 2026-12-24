@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const dependencies = vi.hoisted(() => {
   const db = {
@@ -7,6 +7,7 @@ const dependencies = vi.hoisted(() => {
       findMany: vi.fn(),
       updateMany: vi.fn(),
     },
+    auditLog: { findMany: vi.fn() },
   };
 
   return {
@@ -16,10 +17,16 @@ const dependencies = vi.hoisted(() => {
     writeAuditLog: vi.fn(),
     captureOperationalError: vi.fn(),
     captureMessage: vi.fn(),
+    sentryEnabled: vi.fn(),
+    sentryFlush: vi.fn(),
   };
 });
 
-vi.mock("@sentry/nextjs", () => ({ captureMessage: dependencies.captureMessage }));
+vi.mock("@sentry/nextjs", () => ({
+  captureMessage: dependencies.captureMessage,
+  isEnabled: dependencies.sentryEnabled,
+  flush: dependencies.sentryFlush,
+}));
 
 vi.mock("@/lib/db", () => ({ getDb: () => dependencies.db }));
 vi.mock("@/lib/audit", () => ({
@@ -370,29 +377,177 @@ describe("webhook retry worker", () => {
   });
 });
 
-describe("reportInventoryHoldBacklogAlert (A17 review MINOR-2)", () => {
-  it("sends one error-level alert in the webhook-retry-requires-attention family with counts only", () => {
-    dependencies.captureMessage.mockClear();
-    reportInventoryHoldBacklogAlert({ examined: 130, released: 30, held: 40, heldForPaidWebhook: 60, deferred: 0 });
+describe("reportInventoryHoldBacklogAlert (A17 review MINOR-2, A19-05)", () => {
+  const at = new Date("2026-12-24T00:00:00.000Z");
+  const counts = (held: number, heldForPaidWebhook: number) => ({ examined: 500, released: 30, held, heldForPaidWebhook, deferred: 0 });
+  /** The AuditLog marks, answered the way the lookup's `where` asks. */
+  let marks: Array<{ targetType: string; targetId: string; createdAt: Date }> = [];
+  let clock = at;
 
-    expect(dependencies.captureMessage).toHaveBeenCalledOnce();
-    expect(dependencies.captureMessage).toHaveBeenCalledWith("webhook_retry_requires_attention", {
+  beforeEach(() => {
+    marks = [];
+    clock = at;
+    dependencies.captureMessage.mockReset();
+    dependencies.writeAuditLog.mockReset().mockImplementation(async (row: { targetType: string; targetId: string }) => {
+      marks.push({ targetType: row.targetType, targetId: row.targetId, createdAt: clock });
+    });
+    dependencies.sentryEnabled.mockReset().mockReturnValue(true);
+    dependencies.sentryFlush.mockReset().mockResolvedValue(true);
+    // Newest first, as the lookup orders them.
+    dependencies.db.auditLog.findMany.mockReset().mockImplementation(async ({ where }: { where: { targetType: string; createdAt: { gt: Date } } }) => (
+      marks.filter((mark) => mark.targetType === where.targetType && mark.createdAt > where.createdAt.gt).reverse()
+    ));
+  });
+
+  /** One job run, `minutes` after the first. */
+  async function run(minutes: number, held: number, heldForPaidWebhook: number) {
+    clock = new Date(at.getTime() + minutes * 60_000);
+    dependencies.captureMessage.mockClear();
+    await reportInventoryHoldBacklogAlert(counts(held, heldForPaidWebhook), clock);
+    return dependencies.captureMessage.mock.calls.map(([, options]) => (options as { tags: { waiting_for: string } }).tags.waiting_for);
+  }
+
+  it.each([
+    [0, 100, "paid_notification"],
+    [100, 0, "manual_reconciliation"],
+    [40, 60, "mixed"],
+  ])("says what the stock waits for (held %i, paid notifications %i): %s", async (held, heldForPaidWebhook, kind) => {
+    await reportInventoryHoldBacklogAlert(counts(held, heldForPaidWebhook), at);
+
+    expect(dependencies.captureMessage).toHaveBeenCalledExactlyOnceWith(`webhook_retry_requires_attention: inventory held, waiting for ${kind}`, {
       level: "error",
-      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog"],
-      tags: { source: "webhook_retry", reason: "inventory_hold_backlog" },
-      extra: { examined: 130, released: 30, held: 40, heldForPaidWebhook: 60, deferred: 0 },
+      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog", kind],
+      tags: { source: "webhook_retry", reason: "inventory_hold_backlog", waiting_for: kind },
+      extra: { examined: 500, released: 30, held, heldForPaidWebhook, deferred: 0 },
     });
   });
 
-  it("drops anything that is not a count and never throws when monitoring fails", () => {
-    dependencies.captureMessage.mockClear();
-    reportInventoryHoldBacklogAlert({ examined: -1, released: 1.5, held: Number.NaN, heldForPaidWebhook: "buyer@example.test" as unknown as number, deferred: 2 });
+  it.each([[400, 100], [500, 0], [250, 250]])("alerts scan_limit on its own when the kept rows fill the whole scan (held %i, paid notifications %i)", async (held, paid) => {
+    expect(await run(0, held, paid)).toContain("scan_limit");
+    expect(dependencies.captureMessage).toHaveBeenCalledWith("webhook_retry_requires_attention: inventory held, waiting for scan_limit", {
+      level: "error",
+      fingerprint: ["webhook-retry-requires-attention", "inventory_hold_backlog", "scan_limit"],
+      tags: { source: "webhook_retry", reason: "inventory_hold_backlog", waiting_for: "scan_limit" },
+      extra: { examined: 500, released: 30, held, heldForPaidWebhook: paid, deferred: 0 },
+    });
+  });
+
+  it("alerts at the scan limit although every other kind was already alerted, and not one row earlier (review MINOR-1)", async () => {
+    expect(await run(0, 400, 0)).toEqual(["manual_reconciliation"]);
+    // 499 kept rows: one row behind them is still read.
+    expect(await run(5, 450, 49)).toEqual([]);
+    // 500: nothing behind them is released any more.
+    expect(await run(10, 450, 50)).toEqual(["scan_limit"]);
+    for (let minutes = 15; minutes < 370; minutes += 5) expect(await run(minutes, 450, 50)).toEqual([]);
+    expect(await run(370, 450, 50)).toEqual(["scan_limit"]);
+  });
+
+  it("alerts a new backlog at once after the last one was cleared, and notes the clearing once (review MINOR-1)", async () => {
+    const cleared = () => marks.filter((mark) => mark.targetId.endsWith(":cleared")).map((mark) => mark.targetId);
+    expect(await run(0, 0, 120)).toEqual(["paid_notification"]);
+    // Exactly the limit is still the same backlog; one row less is not.
+    expect(await run(5, 0, 100)).toEqual([]);
+    expect(cleared()).toEqual([]);
+    for (const minutes of [10, 15, 20, 25]) expect(await run(minutes, 0, minutes === 10 ? 99 : 0)).toEqual([]);
+    expect(cleared()).toEqual(["paid_notification:cleared"]);
+    expect(await run(30, 0, 120)).toEqual(["paid_notification"]);
+    expect(await run(35, 0, 120)).toEqual([]);
+    // The next clearing is noted again, once.
+    await run(40, 0, 0);
+    await run(45, 0, 0);
+    expect(cleared()).toHaveLength(2);
+  });
+
+  it("clears each kind on its own, and mixed only when the total is below the limit", async () => {
+    expect(await run(0, 150, 120)).toEqual(["paid_notification", "manual_reconciliation"]);
+    // Paid notifications recovered; the finance list did not and stays quiet.
+    expect(await run(5, 150, 0)).toEqual([]);
+    expect(await run(10, 150, 120)).toEqual(["paid_notification"]);
+
+    marks = [];
+    expect(await run(1_000, 60, 60)).toEqual(["mixed"]);
+    expect(await run(1_005, 100, 60)).toEqual(["manual_reconciliation"]);
+    // The total never fell below the limit, so mixed is not a new backlog.
+    expect(await run(1_010, 60, 60)).toEqual([]);
+  });
+
+  it("writes nothing while there is no backlog and none was alerted", async () => {
+    for (const minutes of [0, 5, 10]) expect(await run(minutes, 50, 49)).toEqual([]);
+    expect(dependencies.writeAuditLog).not.toHaveBeenCalled();
+    expect(dependencies.sentryFlush).not.toHaveBeenCalled();
+  });
+
+  it("does not note an alert as sent when Sentry is off or its queue did not drain (review NIT-2)", async () => {
+    dependencies.sentryEnabled.mockReturnValueOnce(false);
+    await run(0, 130, 0);
+    dependencies.sentryFlush.mockResolvedValueOnce(false);
+    await run(5, 130, 0);
+    dependencies.sentryFlush.mockRejectedValueOnce(new Error("flush down"));
+    await run(10, 130, 0);
+    expect(dependencies.writeAuditLog).not.toHaveBeenCalled();
+
+    expect(await run(15, 130, 0)).toEqual(["manual_reconciliation"]);
+    expect(marks).toHaveLength(1);
+    expect(await run(20, 130, 0)).toEqual([]);
+  });
+
+  it("alerts for both kinds when each fills a pass on its own", async () => {
+    expect(await run(0, 100, 100)).toEqual(["paid_notification", "manual_reconciliation"]);
+  });
+
+  it("does not repeat an unchanged backlog on every five-minute run, but repeats it after the window", async () => {
+    expect(await run(0, 0, 120)).toEqual(["paid_notification"]);
+    for (let minutes = 5; minutes < 360; minutes += 5) expect(await run(minutes, 0, 120)).toEqual([]);
+    expect(await run(360, 0, 120)).toEqual(["paid_notification"]);
+
+    expect(await run(1_000, 130, 0)).toEqual(["manual_reconciliation"]);
+    expect(await run(1_000 + 1_435, 130, 0)).toEqual([]);
+    expect(await run(1_000 + 1_440, 130, 0)).toEqual(["manual_reconciliation"]);
+  });
+
+  it("alerts at once when the backlog grows by another pass or the other kind fills up", async () => {
+    expect(await run(0, 130, 0)).toEqual(["manual_reconciliation"]);
+    expect(await run(5, 199, 0)).toEqual([]);
+    expect(await run(10, 200, 0)).toEqual(["manual_reconciliation"]);
+    // Falling back below the higher level is not news.
+    expect(await run(15, 150, 0)).toEqual([]);
+    // A long-standing finance list never hides stuck paid notifications.
+    expect(await run(20, 150, 100)).toEqual(["paid_notification"]);
+  });
+
+  it("marks with counts only, and alerts again when the mark cannot be read or written", async () => {
+    await run(0, 130, 0);
+    expect(dependencies.writeAuditLog).toHaveBeenCalledExactlyOnceWith({
+      actorLabel: "job:webhook-retry",
+      action: "inventory_hold_backlog_alerted",
+      targetType: "InventoryHoldBacklog",
+      targetId: "manual_reconciliation:1",
+      after: { snapshot: "redacted" },
+    });
+    expect(dependencies.auditSnapshot).toHaveBeenLastCalledWith({ waitingFor: "manual_reconciliation", held: 130, heldForPaidWebhook: 0 });
+
+    dependencies.db.auditLog.findMany.mockRejectedValueOnce(new Error("lookup down"));
+    expect(await run(5, 130, 0)).toEqual(["manual_reconciliation"]);
+
+    marks = [];
+    dependencies.writeAuditLog.mockRejectedValueOnce(new Error("write down"));
+    expect(await run(10, 130, 0)).toEqual(["manual_reconciliation"]);
+    expect(await run(15, 130, 0)).toEqual(["manual_reconciliation"]);
+    expect(await run(20, 130, 0)).toEqual([]);
+  });
+
+  it("drops anything that is not a count and never throws or marks when monitoring fails", async () => {
+    await reportInventoryHoldBacklogAlert({ examined: -1, released: 1.5, held: 100, heldForPaidWebhook: "buyer@example.test" as unknown as number, deferred: Number.NaN }, at);
     expect(dependencies.captureMessage.mock.calls[0]?.[1]).toMatchObject({
-      extra: { examined: 0, released: 0, held: 0, heldForPaidWebhook: 0, deferred: 2 },
+      extra: { examined: 0, released: 0, held: 100, heldForPaidWebhook: 0, deferred: 0 },
     });
     expect(JSON.stringify(dependencies.captureMessage.mock.calls[0])).not.toContain("buyer@example.test");
 
+    marks = [];
+    dependencies.writeAuditLog.mockClear();
     dependencies.captureMessage.mockImplementationOnce(() => { throw new Error("sentry down"); });
-    expect(() => reportInventoryHoldBacklogAlert({ examined: 100, released: 0, held: 100, heldForPaidWebhook: 0, deferred: 0 })).not.toThrow();
+    await expect(reportInventoryHoldBacklogAlert(counts(100, 0), at)).resolves.toBeUndefined();
+    expect(dependencies.writeAuditLog).not.toHaveBeenCalled();
+    expect(await run(5, 100, 0)).toEqual(["manual_reconciliation"]);
   });
 });

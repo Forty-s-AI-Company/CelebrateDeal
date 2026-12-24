@@ -101,9 +101,10 @@ async function processWebhookRetryMaintenance() {
   // database, but an inventory fault must not starve payment webhook recovery.
   try {
     inventory = await releaseExpiredInventoryReservations();
-    // A17 review MINOR-2: kept reservations filled a whole pass; a human
-    // should look at the held stock (counts only).
-    if (inventory.holdBacklog) reportInventoryHoldBacklogAlert(inventory);
+    // A17 review MINOR-2: a human should look when kept reservations fill a
+    // whole pass (counts only). Called on every run, so that it also sees a
+    // backlog end; an unchanged one alerts once per window (A19-05).
+    await reportInventoryHoldBacklogAlert(inventory);
   } catch (error) {
     failures.push("inventory_cleanup");
     reportMaintenanceFailure(error, "inventory_cleanup");

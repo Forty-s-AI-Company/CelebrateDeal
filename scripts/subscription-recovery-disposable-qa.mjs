@@ -67,6 +67,12 @@ const migration = await migrate({ afterMigrate: async ({ databaseUrl, environmen
    // attempt fails closed with no network call and must still prove the receipt.
    const immediateReceiptCase = result.testResults.flatMap(suite => suite.assertionResults).filter(test =>
     test.title === "still proves the receipt after an immediate dispatch attempt fails closed without provider configuration");
+   // A19-05: a refused callback is audited once per result, and still pays later.
+   const refusedAuditTitles = [
+    "audits replays of one refused result once, and a verified Notify still pays the order",
+    "audits resends of one reconciliation event once, on the event, with the same answer each time",
+   ];
+   const refusedAuditCases = result.testResults.flatMap(suite => suite.assertionResults).filter(test => refusedAuditTitles.includes(test.title));
    // Keep all 67 prior cases, the original once-only case, both remaining-budget
    // boundaries, and the nine UPP callback cases (71 + 9), plus four F-048
    // unknown-order / override cases in payment-webhooks.test.ts (80 + 4), and
@@ -74,8 +80,11 @@ const migration = await migrate({ afterMigrate: async ({ databaseUrl, environmen
    // two PR #454 A-1 ambiguous-refund cases in payment-webhooks.test.ts (+2),
    // and the PR #458 F-003 production provider case in payment-webhooks.test.ts (+1),
    // and the PR #504 immediate receipt dispatch case in wp4-buyer-ops.db.test.ts (+1),
-   // and the three TradeStatus 9/4 semantics cases in wp4-buyer-ops.db.test.ts (+3).
-   if (child.status !== 0 || !result.success || tests.total !== 93 || tests.passed !== 93 || tests.skipped !== 0
+   // and the three TradeStatus 9/4 semantics cases in wp4-buyer-ops.db.test.ts (+3),
+   // and the two A19-05 refused-result audit cases in wp4-buyer-ops.db.test.ts (+2).
+   if (child.status !== 0 || !result.success || tests.total !== 95 || tests.passed !== 95 || tests.skipped !== 0
+    || refusedAuditCases.length !== refusedAuditTitles.length || new Set(refusedAuditCases.map(test => test.title)).size !== refusedAuditTitles.length
+    || refusedAuditCases.some(test => test.status !== "passed")
     || productionProviderCase.length !== 1 || productionProviderCase[0].status !== "passed"
     || immediateReceiptCase.length !== 1 || immediateReceiptCase[0].status !== "passed"
     || uppCallbackCases.length !== uppCallbackTitles.length || new Set(uppCallbackCases.map(test => test.title)).size !== uppCallbackTitles.length

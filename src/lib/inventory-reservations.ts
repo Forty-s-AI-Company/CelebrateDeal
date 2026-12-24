@@ -1,5 +1,6 @@
 import { Prisma, type PaymentTransaction } from "@prisma/client";
 import {
+  findPendingPaymentsHeldForManualReconciliation,
   paymentHeldForManualReconciliation,
   type PaymentOversoldCause,
   type PaymentOversoldReleaseReason,
@@ -720,11 +721,16 @@ export async function applyPaymentInventoryTransition(
  */
 export const EXPIRY_CLEANUP_SCAN_FACTOR = 5;
 
+/** Default `limit` of one expiry pass; the job route always uses it. */
+export const EXPIRY_CLEANUP_LIMIT = 100;
+
 /**
  * Releases expired reservations one Serializable transaction per row, with
  * the smaller EXPIRY_CLEANUP_RETRY budget, oldest `expiresAt` first.
  *
- * - `limit` bounds the rows that end in a write attempt (released, committed,
+ * - `limit` must be a positive integer; anything else throws a RangeError
+ *   before any read (a caller bug must not look like "nothing expired").
+ *   It bounds the rows that end in a write attempt (released, committed,
  *   or unchanged because the row changed meanwhile). Rows kept `reserved`
  *   do not count against it; the pass reads pages of at most `limit` rows,
  *   at most `limit * EXPIRY_CLEANUP_SCAN_FACTOR` rows in all.
@@ -733,19 +739,23 @@ export const EXPIRY_CLEANUP_SCAN_FACTOR = 5;
  *   checked again inside the row's transaction) and `heldForPaidWebhook`
  *   (A17: a verified paid notification for the payment is still awaiting an
  *   outcome, see inventory-paid-webhook-hold.ts; one event read per page).
- * - The pass stops starting new rows once `deadlineMs` has elapsed (measured
- *   with `clock`, not the logical `now`) or `limit` rows were handled;
- *   `deferred` counts the rows already read but left for the next scheduled
- *   run, which still finds them because they stay `reserved` and expired.
+ * - The pass starts no new row and reads no further page once `deadlineMs`
+ *   has elapsed (measured with `clock`, not the logical `now`) or `limit` rows
+ *   were handled; `deferred` counts the rows already read but left for the
+ *   next scheduled run, which still finds them because they stay `reserved`
+ *   and expired. Rows on pages that were never read are not counted.
  * - `examined` counts every row decided this run, kept ones included.
  * - `holdBacklog` is true when the kept rows alone reach `limit`: enough held
  *   stock that a human should look (the job route raises an alert).
  */
 export async function releaseExpiredInventoryReservations(
-  limit = 100,
+  limit = EXPIRY_CLEANUP_LIMIT,
   now = new Date(),
   options: { deadlineMs?: number; clock?: () => number } = {},
 ) {
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new RangeError("releaseExpiredInventoryReservations: limit must be a positive integer.");
+  }
   const db = getDb();
   const clock = options.clock ?? Date.now;
   const deadlineMs = options.deadlineMs ?? EXPIRY_CLEANUP_DEADLINE_MS;
@@ -763,6 +773,9 @@ export async function releaseExpiredInventoryReservations(
   let stopped = false;
 
   while (!stopped && handled < limit && scanned < scanLimit) {
+    // The rows check the deadline themselves; this keeps a pass whose time ran
+    // out exactly at a page's end from reading another page and its events.
+    if (after && clock() - startedAt >= deadlineMs) break;
     const where: Prisma.InventoryReservationWhereInput = {
       status: "reserved",
       expiresAt: { lte: now },
@@ -775,7 +788,7 @@ export async function releaseExpiredInventoryReservations(
       select: {
         id: true,
         expiresAt: true,
-        paymentTransaction: { select: { ...PAID_WEBHOOK_HOLD_PAYMENT_SELECT, status: true, metadata: true } },
+        paymentTransaction: { select: PAID_WEBHOOK_HOLD_PAYMENT_SELECT },
       },
       take: Math.min(limit, scanLimit - scanned),
     });
@@ -785,20 +798,23 @@ export async function releaseExpiredInventoryReservations(
     after = { expiresAt: last.expiresAt, id: last.id };
     if (page.length < limit) stopped = true;
 
-    // A manual-reconciliation hold read with the page needs no transaction:
+    // A manual-reconciliation hold found with the page needs no transaction:
     // the row would only be kept. A hold written after this read is still
-    // found inside the row's transaction below.
-    const manuallyHeld = new Set(page
-      .filter((candidate) => candidate.paymentTransaction.status === "pending"
-        && paymentHeldForManualReconciliation(candidate.paymentTransaction.metadata))
-      .map((candidate) => candidate.id));
+    // found inside the row's transaction below. The hold lives in the payment's
+    // metadata; PostgreSQL tests it, so the page never carries up to `limit`
+    // metadata documents for one key.
+    const heldPaymentIds = await findPendingPaymentsHeldForManualReconciliation(
+      db,
+      page.map((candidate) => candidate.paymentTransaction.id),
+    );
+    const isManuallyHeld = (candidate: (typeof page)[number]) => heldPaymentIds.has(candidate.paymentTransaction.id);
     // A17 (sign-off MINOR-1): one event read per page. A payment whose
     // verified paid notification is still awaiting its retry keeps its stock
     // this run, so the on-time buyer is not booked as sold out. Manually held
     // rows stay out of it, so an old hold never widens the event read.
     const awaitingPaidWebhook = await findPaymentsAwaitingPaidWebhook(
       db,
-      page.filter((candidate) => !manuallyHeld.has(candidate.id)).map((candidate) => candidate.paymentTransaction),
+      page.filter((candidate) => !isManuallyHeld(candidate)).map((candidate) => candidate.paymentTransaction),
       now,
     );
 
@@ -809,7 +825,7 @@ export async function releaseExpiredInventoryReservations(
         break;
       }
       examined += 1;
-      if (manuallyHeld.has(candidate.id)) {
+      if (isManuallyHeld(candidate)) {
         held += 1;
         continue;
       }
@@ -901,6 +917,6 @@ export async function releaseExpiredInventoryReservations(
     held,
     heldForPaidWebhook,
     deferred,
-    holdBacklog: limit > 0 && held + heldForPaidWebhook >= limit,
+    holdBacklog: held + heldForPaidWebhook >= limit,
   };
 }
