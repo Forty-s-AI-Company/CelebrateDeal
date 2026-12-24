@@ -482,9 +482,17 @@
 - **方案頁不顯示自助推薦人的姓名（m-3）**：自助推薦碼在方案頁的「推薦人名稱」只顯示「透過推薦連結」與推薦碼；管理員建立的舊碼維持顯示推薦人名稱。
 - **停用（m-5）**：推薦碼擁有者帳號不是 `active`（被 hold 或停用）時，不記錄新點擊、不建立新歸因，付款時也不產生新佣金（`accruePlatformReferralCommission` 讀歸因的 owner 狀態；付款本身照常）。平台管理員在 `/admin/billing/platform-referral-payouts` 的「自助推薦碼」區塊可以看最新 200 組自助碼（碼、擁有者 Email、建立時間、狀態、歸因數）並停用／重新啟用（`setPlatformReferralCodeActiveAction`：平台管理員＋15 分鐘內 MFA step-up、CSRF、只改 `selfServeOwnerUserId` 不為 NULL 的碼、寫 audit log `deactivate_platform_referral_code`／`activate_platform_referral_code`）。停用推薦碼擋新點擊、新歸因與之後的續費佣金；已建立歸因、之後才第一次付款的訂閱仍會記第一次付款佣金，需要在撥款前人工作廢（或用下面「只停一家被推薦商家」先擋下）。已記帳的佣金都不會被自動改動。停用推薦碼影響這個推薦人的**所有**商家；只要停其中一家，用「只停一家被推薦商家」。
 - **換方案或沿用結帳時推薦不會掉（複查 R-1，2026-12-20 修正）**：都在選方案的同一個 Serializable 交易內處理（`src/lib/platform-plan-checkout.ts`）。
-  - (a) 朋友點連結選了方案但沒付款，之後在沒有推薦 cookie 的裝置（或表單沒帶 click id）重新選方案：伺服器找這個商家最新一筆「掛在未付款選擇（`pending_payment`／`payment_superseded`／`payment_failed`）上」的歸因（`unpaidPlatformReferralClickId`），用它的 click 重新跑一次 `evaluatePlatformReferralClick`（30 天內、推薦碼啟用、擁有者帳號 active、不是自我推薦、商家從沒付費過平台方案），通過才把歸因搬到新的訂閱（`capturePlatformReferralAttribution` 先釋放舊的未付款歸因，再在新訂閱建立，同一個 click 不會撞唯一索引）；click 過期或推薦碼停用就不搬，新訂閱沒有推薦人。有 cookie 時一律用 cookie 的 click（最後點的算）。
+  - (a) 朋友點連結選了方案但沒付款，之後在沒有推薦 cookie 的裝置（或表單沒帶 click id）重新選方案：伺服器找這個商家最新一筆「掛在未付款選擇（`pending_payment`／`payment_superseded`／`payment_failed`）上」的歸因（`unpaidPlatformReferralClickId`），用它的 click 重新跑一次 `evaluatePlatformReferralClick`（30 天內、推薦碼啟用、擁有者帳號 active、不是自我推薦、商家從沒付費過平台方案），通過才把歸因搬到新的訂閱（`capturePlatformReferralAttribution` 先釋放舊的未付款歸因，再在新訂閱建立，同一個 click 不會撞唯一索引）；click 過期或推薦碼停用就不搬，新訂閱沒有推薦人。有 cookie 時先用 cookie 的 click（最後點的算）；那個 click 送出時已經不能用（例如方案頁打開後被別家商家用掉）才退回搬舊歸因，和方案頁不提供無效 click 的行為一致。
   - (b) 朋友在點連結**之前**已自己選過方案 P（沒付款），點連結後回方案頁看到「已記錄」，再選 P 走沿用既有結帳（`existingPlanCheckout` 的 reuse）：沿用的訂閱還沒有歸因時，用同一套規則補上（`captureReusedPlanReferral`）；已經有歸因就不改。自我推薦照樣擋下。
   - 回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`（「review R-1」區塊，含搬過去之後付款會產生第一次付款佣金）、`src/app/(app)/billing/plans/actions.test.ts`。
+- **結帳失敗後推薦不會掉（A19-06 審查 MINOR-2，A20-03 修正）**：金流建立結帳失敗（`failPlatformPlanCheckout`）或回報付款失敗（付款通知 `failed`）時，訂閱變成 `payment_failed`，歸因**留在這筆訂閱上、不刪除**（以前會刪，舊的歸因又已在選方案時釋放，推薦就整個消失）。商家之後不論失敗幾次、從哪個裝置重選，都照 R-1 (a) 搬到新的訂閱，付款成功時推薦人拿到第一次付款佣金。
+  - 規則不變：30 天仍從點擊算起、不延長，失敗後超過 30 天才重選就沒有推薦；失敗後又點了別人的有效連結，以新的為準；付過款的商家不能換推薦人。
+  - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 的歸因）。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
+  - 留著的歸因本身**不產生佣金**：失敗後才到的付款成功通知照舊被拒絕（「平台方案付款狀態不可啟用」），由人工處理；`accruePlatformReferralCommission` 另外直接擋下 `payment_failed` 的訂閱。
+  - 留著的歸因**不算數**：`/referrals` 的「透過連結選方案的商家」、管理員的被推薦商家清單與總數、自助推薦碼的歸因數都排除 `payment_failed`，重選方案後才重新計入。停止中或停止過的商家本來就會列出，此時仍顯示推薦碼與推薦人，選方案時間顯示「—」。停止／恢復照常可用，失敗期間也能停止。
+  - 並發：選方案與付款通知都是 Serializable，衝突時自動重試；失敗處理只改仍是 `pending`／`pending_payment` 的列，所以付款先入帳時，後到的失敗不會動到歸因（續費佣金每個月都要讀它）。
+  - **已知限制**：商家改選方案後又付了被取代的舊結帳（`payment_superseded`，不啟用方案、不產生佣金），就算已付過款，之後再另開新結帳不會再有推薦；付掉當時還開著的那筆新結帳則照常有佣金。這是「只推薦第一次購買」原本的行為，需要人工處理。
+  - 回歸：`src/app/(app)/billing/plans/referral-after-failed-checkout.db.test.ts`。
 - **已知限制（複查 R-3）**：30 天內「最後點的連結算」：朋友付款前點了另一位推薦人的連結，推薦就換人。推薦人之間的爭議以資料庫點擊紀錄為準，由平台人工處理。
 - **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，你每個月都會拿到一筆佣金」，佣金明細每筆標「第一次付款」或「這個月的月費」；續費那一列的月份是付的那個月的月費（`serviceMonthKey`，例如 1 月的月費 2 月才付，顯示 1 月），撥款狀態仍依入帳月份（`monthKey`）對應。正式撥款前要先上線推薦條款與同意紀錄。
 - **已知、接受的時間差（n-7）**：自我推薦在選方案（建立歸因）時判斷；第一次付款的佣金不再重判。如果選方案之後、第一次付款通知之前，推薦人才被加成買方商家的財務角色，第一次付款的佣金仍會成立；時間窗很短，由撥款前的人工核對處理。續費佣金每個月付款時都會重新判斷（見下一節）。
@@ -520,12 +528,12 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 用途：某一家被推薦商家被查出是推薦人自己的分身、或推薦有爭議時，只停那一家的平台推薦佣金，推薦人的其他商家照常。實作：`src/lib/platform-referral-vendor-stop.ts`，資料表 `PlatformReferralVendorStop`（migration `20261223100000_platform_referral_vendor_stop`，一家商家一列）。
 
-- **在哪裡操作**：`/admin/billing/platform-referral-payouts` 的「被推薦商家」區塊（`src/lib/admin-referred-vendors.ts`）。只有平台財務管理員能看（`requireFinanceAdmin`，通過後才讀資料）。一家商家一列，列出**所有**有平台推薦歸因、平台推薦佣金或停止列的商家，沒有總筆數上限：伺服器端分頁，每頁 50 家，停止中的排最前面（最近停止的先），其餘依選方案時間由新到舊；頁碼超過最後一頁時顯示最後一頁，頁碼上限 500。
+- **在哪裡操作**：`/admin/billing/platform-referral-payouts` 的「被推薦商家」區塊（`src/lib/admin-referred-vendors.ts`）。只有平台財務管理員能看（`requireFinanceAdmin`，通過後才讀資料）。一家商家一列，列出**所有**有平台推薦歸因（結帳失敗後留著的不算）、平台推薦佣金或停止列的商家，沒有總筆數上限：伺服器端分頁，每頁 50 家，停止中的排最前面（最近停止的先），其餘依選方案時間由新到舊；頁碼超過最後一頁時顯示最後一頁，頁碼上限 500。
   - **搜尋**（網址參數 `q`，最長 100 字，GET 表單）：不分大小寫比對商家名稱、網址代稱，或這家商家任何一筆歸因／佣金的推薦人姓名、Email、推薦碼；`%`、`_`、`\` 當一般文字。搜尋和分頁都在資料庫做，不受目前頁面限制。
   - **欄位**：商家名稱與網址代稱、推薦碼、推薦人 Email、選方案時間（取最新一筆歸因；只剩佣金的商家，推薦碼與推薦人取最新一筆佣金，選方案時間顯示「—」）、推薦佣金狀態（照常／已停止＋停止時間與原因；恢復過的顯示恢復時間）。每列有「停止推薦佣金」（原因必填，最多 500 字，送出前跳出破壞性確認）或「恢復」（送出前確認）；送出後回到同一個搜尋與頁碼（只帶回搜尋字與頁碼，路徑由伺服器固定），中途被要求重做 MFA 也一樣；成功時在清單標題下顯示固定訊息（`?status=vendor_stopped`／`vendor_resumed`，停止的商家會移到第一頁最前面）。
   - 這頁的查詢一律依序執行、不同時發出（staging 的 Transaction Pooler 只有一條連線，同時查詢會 P2024，複查 A8 MINOR-2，做法同 `/admin/billing/dashboard`）；清單固定兩個查詢（筆數、當頁資料），不逐列查詢。
   - 回歸：`src/lib/admin-referred-vendors.db.test.ts`（230 家分頁每家剛好一次、最早的停止／恢復商家可搜尋到、推薦人搜尋、特殊字元、一家多筆歸因／佣金取最新一筆、同一時間選方案的跨頁順序）、`page.source-attribution.test.tsx`（非平台管理員不讀資料、搜尋與頁碼帶進連結和表單）。
-- **權限與檢查**（`setPlatformReferralVendorStopAction`）：CSRF（`assertServerActionSecurity`）、平台財務管理員＋15 分鐘內 MFA step-up（`requireFinanceAdminStepUp`）、`vendorId` 最長 64 字、`mode` 只接受 `stop`／`resume`、停止原因去頭尾空白後 1–500 字。`vendorId` 必須是「有平台推薦歸因或平台推薦佣金」的商家（**恢復**時已有停止列就可以，不要求歸因或佣金還在：停止後結帳失敗、歸因被釋放的商家仍能恢復，A19-06 審查 MINOR-2），否則不寫任何東西並顯示「找不到這家有平台推薦紀錄的商家」（不會建立孤兒列）。操作者與時間都由伺服器決定，表單送來的其他欄位一律忽略。Serializable 交易；同一家重複停止或重複恢復不做任何變更、也不寫 audit（冪等）；已經停止中的商家再按一次停止（例如兩個分頁、帶了新的原因），原因**不會**被改寫，頁面顯示固定訊息「這家商家已經是停止狀態，原因沒有變更。」（`?error=vendor_already_stopped`，訊息用白名單對照，不回顯輸入，複查 A8 NIT-1）；另一個請求先改了狀態時用條件式 `updateMany`／唯一鍵擋下，回頁面顯示衝突。每次真的變更都寫 audit log：`stop_platform_referral_vendor`／`resume_platform_referral_vendor`，before／after 是停止列（含原因、操作者、時間）與當時這家商家的佣金筆數；`vendorId` 記 NULL（平台紀錄），商家自己的稽核頁看不到停止原因。
+- **權限與檢查**（`setPlatformReferralVendorStopAction`）：CSRF（`assertServerActionSecurity`）、平台財務管理員＋15 分鐘內 MFA step-up（`requireFinanceAdminStepUp`）、`vendorId` 最長 64 字、`mode` 只接受 `stop`／`resume`、停止原因去頭尾空白後 1–500 字。`vendorId` 必須是「有平台推薦歸因或平台推薦佣金」的商家（**恢復**時已有停止列就可以，不要求歸因或佣金還在：停止後結帳失敗、點擊又被別家商家用掉而沒有歸因的商家仍能恢復，A19-06 審查 MINOR-2），否則不寫任何東西並顯示「找不到這家有平台推薦紀錄的商家」（不會建立孤兒列）。操作者與時間都由伺服器決定，表單送來的其他欄位一律忽略。Serializable 交易；同一家重複停止或重複恢復不做任何變更、也不寫 audit（冪等）；已經停止中的商家再按一次停止（例如兩個分頁、帶了新的原因），原因**不會**被改寫，頁面顯示固定訊息「這家商家已經是停止狀態，原因沒有變更。」（`?error=vendor_already_stopped`，訊息用白名單對照，不回顯輸入，複查 A8 NIT-1）；另一個請求先改了狀態時用條件式 `updateMany`／唯一鍵擋下，回頁面顯示衝突。每次真的變更都寫 audit log：`stop_platform_referral_vendor`／`resume_platform_referral_vendor`，before／after 是停止列（含原因、操作者、時間）與當時這家商家的佣金筆數；`vendorId` 記 NULL（平台紀錄），商家自己的稽核頁看不到停止原因。
 - **停止中**：這家商家的第一次付款（`accruePlatformReferralCommission`）與每月月費（`accruePlatformReferralRenewalCommission`）都不產生新佣金，回傳 null，不丟錯；付款、方案啟用、帳單入帳本身照常。判斷在付款通知同一個 Serializable 交易內讀取。判斷的是**系統處理／入帳的時間**，不是金流回報的付款時間：停止前就在金流付款成功、但付款通知在停止後才處理的（金流延遲、重試用盡後的補救、主動對帳補單、管理員重新入帳），一律不發（複查 A8 NIT-4）。停止以**商家**為單位：商家付款前改選方案、歸因被搬到新訂閱（R-1）、換訂閱，停止都照樣有效。停止不影響新歸因的建立（推薦人的連結照常記錄），只擋佣金。
 - **已經產生的佣金與出款不變**：停止與恢復都不改任何既有佣金、帳目或 `PlatformReferralPayout`。要取消既有佣金，走既有的退款／拒付流程或作廢出款（作廢出款以「推薦人＋月份」為單位，會連同那個月的其他商家一起沖回，見上一節）。
 - **恢復**：恢復之後，只有**恢復之後才新建立的結帳（`PaymentTransaction`）**付款會產生佣金：以伺服器建立結帳的時間 `createdAt` 對照 `resumedAt`，不看金流送來的付款時間，也不看付款通知處理的時間。停止期間付的月份不補發；恢復前就建立、恢復後才付款的結帳也不補發；這些付款的付款通知之後重送，也不會產生佣金。再次停止會改寫同一列（新的原因、操作者、時間）。
@@ -675,6 +683,37 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 ### 庫存不可為負（A8-04）
 
 `Product.inventory` 有資料庫限制 `Product_inventory_nonnegative_check`（`inventory >= 0`，欄位 NOT NULL）。所有扣庫存的寫入原本就帶 `inventory >= 數量` 條件，限制不會在正常流程觸發；若觸發（未來的寫入或觸發器），結帳與結帳恢復得到 `InventoryUnavailableError`（結帳回 409「售完」），晚到付款的重扣得到既有的 `inventory_conflict` 失敗（整筆回滾、重試），都不會把含資料列內容的資料庫錯誤往外傳。Migration 把既有負庫存改成 0 並逐筆寫 AuditLog（`product_inventory_negative_reset`，只有前後數值，以及當下仍被保留佔住的件數 `committedReservationUnits`／`heldReservationUnits`）。這些件數在之後退款或保留釋放時會照原本的保留加回庫存，但它們早已算在被歸零的負值裡；請商家等那些退款處理完再調一次庫存（runbook：`docs/operations/prisma-migration-guards-runbook.md` §9）。
+
+### 訂單逾期後先確認付款結果，再提供重新付款（PAY-09，A19-01）
+
+`expired` 只代表我們的庫存保留到期，不代表買家沒付款：PayUni 的通知可能遺失或還在重試。以前買家頁面一逾期就顯示「重新付款」，已付款的買家可能付第二次。現在所有會引導買家再付一次的入口都問同一個純函式 `buyerRepayDecision`（`src/lib/buyer-repay-guard.ts`），結果只有四種：
+
+| 結果 | 意思 | 買家看到 |
+|---|---|---|
+| `none` | 不是未付款結束的訂單，或已收款待退款 | 不提供付款 |
+| `confirming_evidence` | 有證據可能已付款 | 「正在確認付款結果，請先不要重複付款」，只有客服與查看訂單，**絕對不出現重新購買** |
+| `confirming_window` | 還在確認期，或補單查不到結果而財務還沒結案；沒有任何付款證據 | 「正在確認付款結果，若已完成付款請不要重複付款」，另有次要動作「我確定還沒付款，重新購買」 |
+| `retry` | 可以重新付款 | 原本的重新付款／恢復入口 |
+
+- **判斷順序**：
+  1. 訂單不是 `payment_failed`／`expired`，或有 `payment.oversold` 事件 → `none`（售完由〈付款後商品已售完〉的呈現處理）。
+  2. 有等待處理的已付款通知（同一套 A17 比對 `findPaymentsAwaitingPaidWebhook`，但**不設 72 小時上限**：那個上限只為了讓庫存不要永遠卡住，不代表買家沒付款；庫存釋放仍是 72 小時），或有開啟中、可能已收款的人工對帳事件（同商家、`matchedTransaction` 是這筆交易；`trade_expired` 與 `provider_pending_exhausted` 代表沒收到款項、`query_attempts_exhausted` 與 `window_expired` 只代表查不到結果，都不算）→ `confirming_evidence`，不受確認期限制，`payment_failed` 也一樣。
+  3. 交易本身已收款但訂單沒有轉 `paid` → `confirming_evidence`。
+  4. `payment_failed`（金流明確回失敗）→ `retry`，立即可重試。
+  5. `expired` 且確定沒付款 → `retry`：PayUni 已驗章回覆逾期（`trade_expired` 事件，或補單 `closed / provider_expired`），或 `demo` provider（沒有遠端交易）。
+  6. `expired` 而補單放棄時仍查不到結果（`query_attempts_exhausted`、`window_expired`）→ `confirming_window`，直到財務結案：提醒不要重複付款，買家確認後可重新購買。
+  7. 其他 `expired` → 確認期內 `confirming_window`，之後 `retry`，並附「若你已完成付款，請先聯絡我們確認，不要重複付款。」
+- **確認期 80 分鐘**（`REPAY_CONFIRMATION_WINDOW_MS`，從保留實際釋放時間 `InventoryReservation.releasedAt` 起算，約為結帳後 1 小時 50 分）＝付款頁期限 10 分鐘（釋放前一刻仍可能拿到舊表單）＋通知餘裕 10 分鐘＋補單在這個時段最長的查詢間隔 1 小時（`paymentReconcileDelayMs(3)`；補單約在結帳後 15、30、60、120 分鐘查詢）。所以確認期內一定有一次補單查詢晚於買家最後可能付款的時間；`buyer-repay-guard.test.ts` 用實際的補單間隔鎖住這一點，改任何一個常數都會重新推導。補單間隔在 `src/lib/payment-reconcile-schedule.ts`。
+- **重新購買（`confirming_window`）**：沒付款就離開的買家不必等 80 分鐘。按鈕（`src/components/repurchase-button.tsx`，沿用 `ConfirmActionButton`）一定先問「確定還沒有付款嗎？」並說明已付款會重複付款、請先聯絡客服，確認後才進入。能不能給由伺服器決定：`BuyerRepay.repurchaseHref` 只在 `confirming_window`、訂單沒有加購抵扣、而且有商品時才有值；**折抵訂單一律沒有**，不會退回全額結帳。
+- **同一個分頁的舊訂單紀錄**：結帳頁把訂單識別存在該分頁的 `sessionStorage`，回到同一商品的結帳頁會先問 recovery API，而不是直接顯示新結帳。所以這裡一定要有重新購買，否則買家會卡住。買家確認後，結帳頁會**再問一次伺服器**（10 秒沒回應當作查詢失敗）；只有伺服器再次明確回 `PAYMENT_CONFIRMING` 且 `repurchaseAllowed: true` 才換新識別碼、開始新的購買。訂單已付款、出現付款證據、回應讀不出來或查詢失敗，都不清除舊紀錄，也不換識別碼。從結果頁或訂單查詢進來且同分頁還有舊紀錄時，結帳頁會再請買家確認一次。
+- **跨頁面的舊訂單**：識別碼依「商家＋商品」共用，舊訂單紀錄則依頁面路徑存放。買家在銷售頁（`/lp/.../checkout`）下單、再從 `/checkout/<vendor>/<product>` 進來時，這個路徑沒有紀錄；結帳頁改用該商品現有的識別碼去問同一支 recovery API，不再先顯示空白表單、送出時才被拒絕。
+- **套用的入口**：`/checkout/result`（重新付款、恢復加購）；`/support/orders` 與 `/support/orders/<grantId>`、`/support/requests`（不再只寫「付款逾期」）；結帳頁的「上次的訂單」與 `/checkout/recover/<grantId>`（`POST /api/payments/checkout/recovery` 回 409 `PAYMENT_CONFIRMING` 與布林值 `repurchaseAllowed`；不是 `true` 就不提供重新購買）；購買後加購（兩種確認中都先擋；前一筆 PayUni 加購逾期會釋放抵扣，加購會再次出現）：結果頁不顯示加購連結、`/checkout/offer` 顯示確認中、`POST /api/checkout/upsell` 的 `accept` 回 409，畫面說明前一筆加購付款正在確認。
+- **只讀、綁商家**：訂單來自買家 grant（或結帳自己的 key），每個查詢都再綁 `(vendorId, orderId)`；不寫入、不改訂單或金額。
+- **限制**：
+  - 這是引導，不是禁止付款：買家從商品頁、直播或到達頁重新開始結帳，仍可建立新訂單。
+  - Production 沒開 `PAYMENT_RECONCILE_ENABLED` 時，遺失的通知不會被查到，確認期過後只剩提醒文字。釋放 job 若延遲超過約 1 小時，補單的查詢間隔已拉長到 2 小時，確認期內不保證有一次查詢。
+  - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。
+  - 訂單逾期**之後**才收到金流明確失敗（補單記 `settled / failed_applied`）時，仍當成結果未明。一般訂單可確認後重新購買；只影響折抵訂單與加購，最多多等 80 分鐘（A19-01 審查 m-4，決定不改）。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
 
@@ -960,6 +999,18 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 - 測試：`src/lib/trusted-client-ip.test.ts`（偽造 `cf-connecting-ip`／`true-client-ip` 不改變限流鍵）、`src/lib/request-client-ip.test.ts`、`src/app/api/security/csp-report/route.test.ts`。
 
 **CSP 轉強制（R-01）**：要等本項上線、並在 staging 累積一段時間的 `csp_violation` 回報後再評估；A4-03 本身不改 `CSP_ENFORCE`。
+
+### 公開報名的真人驗證（A20-01，2026-12-24）
+
+公開報名表使用與商家註冊相同的 Turnstile 金鑰（`src/lib/turnstile.ts`），action 是 `public_registration`；註冊、重寄驗證信與報名的 token 不能互用。
+
+- **沒通過不等於拒絕**：驗證元件壞掉不能讓商家流失真正的報名者。有效 token 只受原本每來源每分鐘 10 次的上限；沒有 token、token 無效、action 或網域不符、Cloudflare 連不上、金鑰只設一半時，改走嚴格額度：**每個來源、每張表單 10 分鐘 5 筆不同的報名**（`src/lib/registration-human-check.ts`）。5 筆與指定場次既有的「每來源每場 10 分鐘 5 次」相同，約為一般額度的二十分之一。超過才回 429（`Human verification required`），畫面請對方完成驗證後再送出。
+- **沒有設定 Turnstile**：完全不檢查，也不碰嚴格額度，行為與之前相同。
+- **重送不重複扣額度**：額度以「不同的報名」計（`claimIdempotentSlot`），同一來源重送同一筆（同表單、同場直播、同 Email）直接放行，包含第一次已通過、token 已用掉的情況。判斷只看這個來源自己送過什麼，**不看這個 Email 是否已報名**，所以從其他來源完成的報名查不出來。已知且接受的範圍：額度用完後，共用同一個 IP 的人可以從「放行或 429」看出某個 Email 在 10 分鐘內是否從這個 IP 送過同一張表單、同一場直播。新增例外時不要擴大這個範圍。
+- **沒有 JavaScript 的原生表單**走嚴格額度；被擋下時導回原頁並保留欄位，token 不進草稿、也不算報名答案。
+- **前端**：`RegistrationTurnstile` 放在送出按鈕之後，訪客開始使用表單（或送出失敗後）才載入，平常不佔版面；每次送出結束後重新取得 token。同頁多張表單共用一次 `api.js` 載入，載入中才出現的表單也會拿到元件；載入失敗時，下一張表單出現或下一次送出結束後會再試（`src/components/turnstile-widget.tsx`，刻意不用 `next/script`，它做不到這兩點）。元件建立失敗不影響頁面，報名改走嚴格額度。只有公開頁提供 site key（`registrationRetryBoundary` 與直播頁資料），編輯器與預覽不會載入。新增報名入口時要一起帶上元件與 `registrationTurnstilePayload`。
+- **紀錄**：每次未通過寫一行 `registration_human_check_v1`（商家 id、表單 id、原因、是否放行），沒有 token、IP 或報名者資料。設定問題有自己的原因：`secret_invalid`（Cloudflare 說金鑰錯誤或缺少）、`hostname_not_allowed`（token 是真的，但網域不在允許清單）、`not_configured`（只設一半，或在部署環境用測試金鑰），並送監控告警（每個執行個體、每種原因 5 分鐘最多一次，只帶固定字串）。假 token 只會得到 `rejected`，別張表單的 token 是 `action_mismatch`，兩者都不告警。**告警抓不到的情況**：Cloudflare widget 的 Hostname 沒有包含目前網域時，訪客根本拿不到 token，只會看到 `missing` 大量出現，要去檢查 widget 的 Hostname。
+- **限制**：換很多 IP 的攻擊者每個 IP 仍有 5 筆；沒有整張表單的總量上限，因為 Cloudflare 故障時會擋到真正的報名者。
 
 ### 觀眾入場續期與暫時性失敗（A12-05，A12-02 審查 M-2）
 

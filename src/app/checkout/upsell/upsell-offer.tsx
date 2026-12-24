@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { formatPostPurchaseAmount, type PostPurchaseOffer } from "@/lib/post-purchase-offer";
 
 export function UpsellOffer({ grantId, vendorId, initialOffer: offer, csrfToken }: {
@@ -23,6 +24,14 @@ export function UpsellOffer({ grantId, vendorId, initialOffer: offer, csrfToken 
       const response = await fetch("/api/checkout/upsell", { method: "POST", credentials: "same-origin",
         headers: { "content-type": "application/json", "x-celebratedeal-client": "web", "x-csrf-token": csrfToken },
         body: JSON.stringify({ grantId, kind: offer.kind, decision }), signal: controller.signal });
+      if (response.status === 409) {
+        // PAY-09: an earlier add-on for this order may have been paid.
+        const refusal: unknown = await response.json();
+        if (refusal && typeof refusal === "object" && "code" in refusal && refusal.code === PAYMENT_CONFIRMING_CODE) {
+          setError(ADD_ON_PAYMENT_CONFIRMING_MESSAGE);
+          return;
+        }
+      }
       if (!response.ok) throw new Error("unavailable");
       const body: unknown = await response.json();
       if (!body || typeof body !== "object") throw new Error("invalid-response");

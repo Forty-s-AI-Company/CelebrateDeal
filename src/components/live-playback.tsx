@@ -5,6 +5,7 @@ import Image from "next/image";
 import { ArrowLeft, Maximize2, Megaphone, MessageCircle, Minimize2, Package, Pause, Play, Send, ShoppingBag, Sparkles, Volume2, VolumeX, X } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 import { LeadForm } from "@/components/lead-form";
+import { RegistrationTurnstileProvider } from "@/components/registration-turnstile";
 import { LiveMediaReceiver } from "@/components/live-media-receiver";
 import { canUseLiveAdvancedInteractions, LiveAdvancedInteractions } from "@/components/live-advanced-interactions";
 import { useLiveWindowPlayback } from "@/components/live-window-playback";
@@ -140,6 +141,8 @@ export type LivePageData = {
     successMessage: string;
   };
   formConfigurationUnavailable?: boolean;
+  /** Turnstile site key of the registration form; absent while Turnstile is not configured. */
+  registrationTurnstileSiteKey?: string;
   interactionEvents: Array<{
     metadata?: import("@/lib/interaction-event").AdvancedInteractionMetadata;
     id: string;
@@ -1674,7 +1677,9 @@ function LivePlaybackPanel({
                 {live.form.description ? <p className="mt-1 text-sm text-slate-500">{live.form.description}</p> : null}
               </div>
             </div>
-            <LeadForm formId={live.form.id} liveId={live.id} fields={live.form.fields} submitLabel={live.form.submitLabel} successMessage={live.form.successMessage} />
+            <RegistrationTurnstileProvider siteKey={live.registrationTurnstileSiteKey}>
+              <LeadForm formId={live.form.id} liveId={live.id} fields={live.form.fields} submitLabel={live.form.submitLabel} successMessage={live.form.successMessage} />
+            </RegistrationTurnstileProvider>
           </div>
         ) : live.formConfigurationUnavailable ? (
           <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">報名表欄位需要商家重新確認，目前暫停接收資料。</p>

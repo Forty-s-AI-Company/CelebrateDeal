@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { getDb } from "@/lib/db";
+import { REPAY_CONFIRMATION_WINDOW_MS, sourceOrdersWithAddOnConfirming } from "@/lib/buyer-repay-guard";
 import { BUYER_SUPPORT_COOKIE_PREFIX, issueBuyerSupportGrant } from "@/lib/buyer-support-access";
 import { createCommerceOrderForCheckout, reconcileCommerceOrderPaymentTransition, reconcileCommerceOrderRefund } from "@/lib/commerce-orders";
 import { createReservedPaymentTransaction, failPendingCheckoutAndReleaseInventory,
@@ -528,6 +529,21 @@ describe("released post-purchase credit", () => {
       .toMatchObject({ offer: { productId: input.target.id, amountCents: 9_500 } });
     await upgrade(input, { providerName: "payuni", token: freshToken(input) });
     expect(await db.postPurchaseCredit.count({ where: { vendorId: input.vendor.id, releasedAt: null } })).toBe(1);
+  });
+
+  it("names the source of an expired PayUni add-on that may have been paid, only for its own tenant and window (PAY-09)", async () => {
+    const input = await fixture(); const other = await fixture(); const db = getDb();
+    const first = await upgrade(input, { providerName: "payuni" });
+    const source = { vendorId: input.vendor.id, id: input.orderId };
+    const releasedAt = new Date(Date.now() + 31 * 60_000);
+    expect(await sourceOrdersWithAddOnConfirming(db, [source], releasedAt)).toEqual(new Set());
+    await releaseExpiredInventoryReservations(100, releasedAt);
+    const target = await db.commerceOrder.findUniqueOrThrow({ where: { id: first.targetOrderId } });
+    expect(target.status).toBe("expired");
+    const sources = [source, { vendorId: other.vendor.id, id: other.orderId }];
+    expect(await sourceOrdersWithAddOnConfirming(db, sources, releasedAt)).toEqual(new Set([input.orderId]));
+    expect(await sourceOrdersWithAddOnConfirming(db, [{ vendorId: other.vendor.id, id: input.orderId }], releasedAt)).toEqual(new Set());
+    expect(await sourceOrdersWithAddOnConfirming(db, sources, new Date(releasedAt.getTime() + REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set());
   });
 
   it("never delivers a released credit on a late payment and never invalidates it on source refund", async () => {

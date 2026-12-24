@@ -62,8 +62,12 @@ describe("pending checkout recovery", () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z", offer: { priceCents: 1000, currency: "TWD", hash: "a".repeat(64) } }) })
       .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ code: "FLASH_SALE_UNAVAILABLE", error: "raw diagnostics" }) });
-    vi.stubGlobal("fetch", fetchMock);
+    // A19-01: the key is still saved, so the page first asks for its order; 404 means there is none.
+    const orderLookup = vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) }));
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => url === "/api/payments/checkout/recovery" ? orderLookup() : fetchMock(url, init));
     await act(async () => { root.render(<CommerceCheckoutEntry summary={{ vendorName: "測試商家" }} current={{ vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital", priceCents: 2000, currency: "TWD", flashSaleRunId: "sale-run" }} />); });
+    expect(orderLookup).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
     const form = container.querySelector("form")!;
     form.querySelector<HTMLInputElement>('[name="buyerName"]')!.value = "測試買家";
     form.querySelector<HTMLInputElement>('[name="buyerEmail"]')!.value = "buyer@example.test";

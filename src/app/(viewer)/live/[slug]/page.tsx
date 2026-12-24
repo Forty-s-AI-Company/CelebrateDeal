@@ -27,7 +27,14 @@ import { evergreenRegistrationRecordNeeded } from "@/lib/evergreen-session-assig
 import { buildShareMetadata, shareDescription, unavailableShareMetadata } from "@/lib/public-share-metadata";
 import { publicInteractionMetadata } from "@/lib/public-interaction-metadata";
 import { isProductPurchasable } from "@/lib/feature-gates";
+import { turnstileSiteKey } from "@/lib/turnstile";
 import { isWaitingVideoPlayable, WAITING_VIDEO_READINESS_SELECT } from "@/lib/live-waiting-video";
+
+/** The registration form's Turnstile site key; no prop while Turnstile is not configured. */
+function registrationTurnstileProp() {
+  const siteKey = turnstileSiteKey();
+  return siteKey ? { registrationTurnstileSiteKey: siteKey } : {};
+}
 
 const loadPublicLive = cache(async (slug: string) => {
   const serverNow = new Date();
@@ -373,6 +380,7 @@ export default async function PublicLivePage({ params }: { params: Promise<{ slu
           ctaColor: live.vendor.ctaColor,
         },
         form: publicForm,
+        ...registrationTurnstileProp(),
         ...(formConfigurationUnavailable ? { formConfigurationUnavailable: true } : {}),
         interactionEvents: projected?.events ?? scriptedInteractionEvents,
         scheduledMessages,

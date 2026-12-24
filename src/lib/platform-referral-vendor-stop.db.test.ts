@@ -373,11 +373,18 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     const other = await referredVendor(referrer);
     await stop(released.vendor.id);
     await stop(other.vendor.id);
-    // The provider reports the checkout as failed: the attribution goes, no commission exists.
+    // The provider reports the checkout as failed: the attribution stays for a
+    // retry (A20-03). Another store then uses the same click, so it goes.
     await processPaymentWebhook(PaymentWebhookPayload.parse({
       provider: "demo", eventId: `evt-failed-${randomUUID()}`, eventType: "failed", vendorId: released.vendor.id, orderNumber: released.orderNumber,
       grossAmountCents: PLAN_PRICE_CENTS, currency: "TWD", occurredAt: "2026-12-20T03:00:00.000Z",
     }));
+    expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: released.vendor.id } } })).toBe(1);
+    const { owner: takerOwner, vendor: taker, plan: takerPlan } = await createVendor();
+    const takerSubscription = await db.vendorSubscription.create({ data: { vendorId: taker.id, planId: takerPlan.id, paymentMode: "platform", status: "pending_payment" } });
+    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, {
+      clickId: released.click.id, subscriptionId: takerSubscription.id, buyer: { userId: takerOwner.id, vendorId: taker.id },
+    }), SERIALIZABLE);
     expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: released.vendor.id } } })).toBe(0);
     expect(await commissionsOf(released.vendor.id)).toEqual([]);
 

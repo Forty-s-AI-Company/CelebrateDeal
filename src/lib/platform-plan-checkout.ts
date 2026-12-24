@@ -246,10 +246,12 @@ function checkoutSessionMetadata(session: CheckoutSessionResult) {
  * field by the caller). Without one, the click of the vendor's newest unpaid
  * plan selection is carried over (review R-1 (a): the friend chose a plan
  * through the link, did not pay, and now chooses again on another device).
- * The cookie wins when both exist: the last click counts. Either way the
- * click is evaluated again with every rule before it is stored, and the
- * older unpaid selections' attributions are released in the same transaction
- * (capturePlatformReferralAttribution).
+ * The cookie wins when both exist: the last click counts. A cookie click that
+ * is no longer valid (another store used it after this page was shown) falls
+ * back to the carried one, as the plan page does by not offering it. Either
+ * way the click is evaluated again with every rule before it is stored, and
+ * the older unpaid selections' attributions are released in the same
+ * transaction (capturePlatformReferralAttribution).
  */
 async function capturePaidPlanReferral(
   tx: Prisma.TransactionClient,
@@ -262,17 +264,14 @@ async function capturePaidPlanReferral(
   },
 ) {
   if (!input.requiresPayment) return null;
-  const clickId = input.referralClickId ?? await unpaidPlatformReferralClickId(tx, {
-    vendorId: input.buyer.vendorId,
-    excludeSubscriptionId: input.subscriptionId,
-  });
+  const { subscriptionId, buyer, capturedAt } = input;
+  if (input.referralClickId) {
+    const captured = await capturePlatformReferralAttribution(tx, { clickId: input.referralClickId, subscriptionId, buyer, capturedAt });
+    if (captured) return captured;
+  }
+  const clickId = await unpaidPlatformReferralClickId(tx, { vendorId: buyer.vendorId, excludeSubscriptionId: subscriptionId });
   if (!clickId) return null;
-  return capturePlatformReferralAttribution(tx, {
-    clickId,
-    subscriptionId: input.subscriptionId,
-    buyer: input.buyer,
-    capturedAt: input.capturedAt,
-  });
+  return capturePlatformReferralAttribution(tx, { clickId, subscriptionId, buyer, capturedAt });
 }
 
 /**
@@ -307,14 +306,10 @@ async function failPlatformPlanCheckout(input: { transactionId: string; subscrip
       where: { id: input.transactionId, status: "pending" },
       data: { status: "failed", checkoutIdempotencyKey: null },
     });
-    // A checkout that never reached a trusted paid callback must not consume
-    // the visitor's one-click referral attribution forever. The snapshot is
-    // still immutable while the checkout is live; releasing it on a failed
-    // attempt lets a later retry create a fresh subscription snapshot without
-    // changing the one-click-per-successful-attempt constraint.
-    await tx.platformReferralAttribution.deleteMany({
-      where: { subscriptionId: input.subscriptionId },
-    });
+    // The referral attribution stays on the failed selection, so a retry on
+    // any device carries it over (FAILED_PLATFORM_SUBSCRIPTION_STATUS). A paid
+    // callback that arrived first keeps its attribution too: both updates
+    // here only match a checkout that is still pending.
     await tx.vendorSubscription.updateMany({
       where: { id: input.subscriptionId, status: "pending_payment" },
       data: { status: "payment_failed" },

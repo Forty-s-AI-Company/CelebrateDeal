@@ -13,8 +13,9 @@ import { funnelRegistrationHref } from "@/lib/funnel-registration-action";
 import { confirmedSessionFromResponse, describeLiveSessionFailure, LIVE_SESSION_CHECK_EMAIL_MESSAGE, LiveSessionPicker, useLiveSessionForm, type LiveSessionsData } from "@/components/landing-pages/live-session-picker";
 import { RegistrationUtmFields } from "@/components/registration-utm-fields";
 import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
+import { RegistrationTurnstile } from "@/components/registration-turnstile";
 import { registrationUtmPayload } from "@/lib/registration-utm-client";
-import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission } from "@/lib/registration-submission-client";
+import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationVerificationFailure } from "@/lib/registration-submission-client";
 import { registrationHoneypotPayload, type RegistrationFormFieldSpec } from "@/lib/registration-form-fields";
 import type { FunnelCommerceBinding, FunnelCommerceView } from "@/lib/funnel-commerce";
 import { FunnelCommerceElement } from "./funnel-commerce-element";
@@ -474,6 +475,17 @@ const localizedValidation = {
   onInput: (event: FormEvent<HTMLInputElement>) => event.currentTarget.setCustomValidity(""),
 };
 
+function SubmissionTurnstile({ status, nativePending }: { status: "idle" | "submitting" | "success" | "error"; nativePending: boolean }) {
+  return <RegistrationTurnstile pending={status === "submitting" || status === "success" || nativePending} eager={status === "error"} />;
+}
+
+async function submissionFailure(fixed: boolean, response: Response): Promise<{ message: string; refresh: boolean }> {
+  const unverified = await registrationVerificationFailure(response);
+  if (unverified) return { message: unverified, refresh: false };
+  const known = fixed ? await describeLiveSessionFailure(response) : null;
+  return known ?? { message: formSubmissionErrorMessage(response.status, { fixedSessions: fixed }), refresh: false };
+}
+
 /** `idScope` (the form node id) keeps label/input ids unique when a page has more than one form bound to the same registration form. */
 function PublicSubmissionForm({ submission, label, requireConsent, design, idScope }: { submission: FunnelSubmissionContext; label: string; requireConsent: boolean; design?: FunnelFormDesign; idScope?: string }) {
   const retry = useRegistrationRetry(submission.form.id, { fixedSessions: Boolean(submission.liveSessions) });
@@ -508,13 +520,13 @@ function PublicSubmissionForm({ submission, label, requireConsent, design, idSco
     try {
       const values = new FormData(event.currentTarget);
       const payload = Object.fromEntries(submission.form.fields.map((field) => [field.key, String(values.get(field.key) ?? "")]));
-      const response = await postRegistrationSubmission({ formId: submission.form.id, landingPageId: submission.landingPageId, funnelStepId: submission.funnelStepId, liveId: submission.liveId ?? null, ...sessionPayload, payload, ...referral, ...registrationUtmPayload(), ...registrationHoneypotPayload(values) });
+      const response = await postRegistrationSubmission({ formId: submission.form.id, landingPageId: submission.landingPageId, funnelStepId: submission.funnelStepId, liveId: submission.liveId ?? null, ...sessionPayload, payload, ...referral, ...registrationUtmPayload(), ...registrationHoneypotPayload(values), ...registrationTurnstilePayload(values) });
       if (!response.ok) {
         submissionInFlight.current = false;
-        const known = fixed ? await describeLiveSessionFailure(response) : null;
-        setStatus("error"); setMessage(known?.message ?? formSubmissionErrorMessage(response.status, { fixedSessions: fixed }));
+        const failure = await submissionFailure(fixed, response);
+        setStatus("error"); setMessage(failure.message);
         // The chosen seat was taken or closed: reload the list so the visitor picks again.
-        if (known?.refresh) void sessions.refresh();
+        if (failure.refresh) void sessions.refresh();
         return;
       }
       // Only the server-confirmed session is shown (it may differ from the tap, e.g. a converged duplicate).
@@ -542,6 +554,7 @@ function PublicSubmissionForm({ submission, label, requireConsent, design, idSco
     {design
       ? <DesignedSubmissionFields picker={picker(design.submitStyle)} submission={submission} design={design} idScope={idScope} requireConsent={requireConsent} locked={status === "submitting" || status === "success"} draft={retry?.draft?.answers} submitText={submitText(nativePending ? "submitting" : status, submission.form.submitLabel)} />
       : <PlainSubmissionFields picker={picker()} submission={submission} requireConsent={requireConsent} locked={status === "submitting" || status === "success"} draft={retry?.draft?.answers} submitText={submitText(status, submission.form.submitLabel)} />}
+    <SubmissionTurnstile status={status} nativePending={nativePending} />
     <RegistrationSubmissionFeedback pending={status === "submitting"} errorMessage={status === "error" ? message : ""} successMessage={status === "success" ? message : ""} />
   </form>;
 }

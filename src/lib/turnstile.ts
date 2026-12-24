@@ -5,7 +5,9 @@ export { TURNSTILE_ACTIONS, TURNSTILE_RESPONSE_FIELD, TURNSTILE_SCRIPT_URL, type
 
 /**
  * Cloudflare Turnstile bot protection for merchant registration and the
- * verification-mail resend (owner decision 2026-10-25).
+ * verification-mail resend (owner decision 2026-10-25). The public
+ * registration forms use the same check, but a refusal there only moves the
+ * request to a stricter quota (src/lib/registration-human-check.ts, A20-01).
  *
  * Configuration: `NEXT_PUBLIC_TURNSTILE_SITE_KEY` (widget, public) and
  * `TURNSTILE_SECRET_KEY` (server-side siteverify). Both are read on the
@@ -102,9 +104,33 @@ export function turnstileAllowedHostnames(env: NodeJS.ProcessEnv = process.env) 
   return hosts;
 }
 
+/**
+ * What this deployment has set wrong (A20-01 review m-2). A forged token never
+ * leads to one of these: Cloudflare names the secret itself, or vouches for the
+ * token and names a host this deployment does not accept.
+ */
+export const TURNSTILE_CONFIG_PROBLEMS = ["not_configured", "secret_invalid", "hostname_not_allowed"] as const;
+export type TurnstileConfigProblem = (typeof TURNSTILE_CONFIG_PROBLEMS)[number];
+
 export type TurnstileVerification =
   | { ok: true; skipped: boolean }
-  | { ok: false; reason: "missing" | "rejected" | "unavailable" };
+  | {
+      ok: false;
+      reason: "missing" | "rejected" | "unavailable";
+      /**
+       * For logs and alerts only; `reason` decides what happens. A wrong action
+       * is no config problem: anyone can send another form's genuine token.
+       */
+      detail?: TurnstileConfigProblem | "action_mismatch";
+    };
+
+/** Cloudflare's answers about the secret (both come with HTTP 400, checked 2026-12-24). */
+const SECRET_ERROR_CODES: readonly unknown[] = ["missing-input-secret", "invalid-input-secret"];
+
+function secretRefused(result: { "error-codes"?: unknown } | null) {
+  const codes = result && typeof result === "object" ? result["error-codes"] : null;
+  return Array.isArray(codes) && codes.some((code) => SECRET_ERROR_CODES.includes(code));
+}
 
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -123,7 +149,7 @@ export async function verifyTurnstileToken(input: {
   const config = getTurnstileConfig(env);
   if (config.status === "disabled") return { ok: true, skipped: true };
   // Half-configured or test keys on a deployment: nothing can be trusted.
-  if (config.status === "misconfigured") return { ok: false, reason: "unavailable" };
+  if (config.status === "misconfigured") return { ok: false, reason: "unavailable", detail: "not_configured" };
   const token = typeof input.token === "string" ? input.token.trim() : "";
   if (!token || token.length > TURNSTILE_TOKEN_MAX_LENGTH) return { ok: false, reason: "missing" };
 
@@ -143,16 +169,17 @@ export async function verifyTurnstileToken(input: {
   } catch {
     return { ok: false, reason: "unavailable" };
   }
-  if (!response.ok) return { ok: false, reason: "unavailable" };
-  const result = await response.json().catch(() => null) as { success?: unknown; action?: unknown; hostname?: unknown } | null;
+  const result = await response.json().catch(() => null) as { success?: unknown; action?: unknown; hostname?: unknown; "error-codes"?: unknown } | null;
+  const refusedSecret = secretRefused(result) ? { detail: "secret_invalid" as const } : {};
+  if (!response.ok) return { ok: false, reason: "unavailable", ...refusedSecret };
   if (!result || typeof result !== "object" || typeof result.success !== "boolean") return { ok: false, reason: "unavailable" };
-  if (result.success !== true) return { ok: false, reason: "rejected" };
+  if (result.success !== true) return { ok: false, reason: "rejected", ...refusedSecret };
   // Test secrets answer with a fixed dummy hostname and no action.
   if (config.testSecret) return { ok: true, skipped: false };
   // A token solved on another site using the same widget, or on the other form, is refused.
   const hostname = typeof result.hostname === "string" ? result.hostname.toLowerCase() : "";
-  if (!hostname || !turnstileAllowedHostnames(env).has(hostname)) return { ok: false, reason: "rejected" };
-  if (result.action !== input.action) return { ok: false, reason: "rejected" };
+  if (!hostname || !turnstileAllowedHostnames(env).has(hostname)) return { ok: false, reason: "rejected", detail: "hostname_not_allowed" };
+  if (result.action !== input.action) return { ok: false, reason: "rejected", detail: "action_mismatch" };
   return { ok: true, skipped: false };
 }
 

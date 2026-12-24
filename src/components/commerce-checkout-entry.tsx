@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { FullPageLink } from "@/components/full-page-link";
 import { CommerceCheckoutForm, type CommerceCheckoutFormProps } from "@/components/commerce-checkout-form";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
+import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
 import {
   clearCheckoutIdempotencyKey,
@@ -30,10 +33,52 @@ function formatPrice(priceCents: number, currency: string) {
 }
 type State =
   | { kind: "loading" | "unavailable" | "finished" | "error" }
+  | { kind: "confirming"; repurchaseAllowed: boolean; record: CheckoutRecoveryRecord }
   | { kind: "current"; normalPurchase?: boolean }
   | { kind: "recovered"; terms: Recovery };
 
-function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout }: {
+/** A refused recovery: the original payment is still being confirmed (PAY-09), or the request is over. */
+async function refusedState(response: Response, record: CheckoutRecoveryRecord): Promise<State> {
+  try {
+    const body: unknown = await response.json();
+    if (typeof body === "object" && body !== null && "code" in body && body.code === PAYMENT_CONFIRMING_CODE) {
+      return { kind: "confirming", repurchaseAllowed: "repurchaseAllowed" in body && body.repurchaseAllowed === true, record };
+    }
+  } catch {
+    // No readable reason: the plain finished state below.
+  }
+  return { kind: "finished" };
+}
+
+/** A lookup that never answers counts as failed; it must not leave the buyer waiting. */
+const LOOKUP_TIMEOUT_MS = 10_000;
+
+/** What the server says about the order this browser saved. */
+async function askForSavedOrder(record: CheckoutRecoveryRecord, hasCurrent: boolean): Promise<State> {
+  // Not AbortSignal.timeout(): older Safari and Chrome do not have it.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
+  try {
+    const response = await fetch("/api/payments/checkout/recovery", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
+      body: JSON.stringify(record),
+      signal: controller.signal,
+    });
+    if (response.status === 404) return { kind: hasCurrent ? "current" : "unavailable" };
+    if (response.status === 409) return await refusedState(response, record);
+    const parsed = response.ok ? CommerceCheckoutRecoveryResponseSchema.safeParse(await response.json()) : null;
+    if (!parsed?.success || parsed.data.vendorId !== record.vendorId || parsed.data.productId !== record.productId) return { kind: "error" };
+    return { kind: "recovered", terms: parsed.data };
+  } catch {
+    return { kind: "error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout, repurchase }: {
+  repurchase: (record: CheckoutRecoveryRecord) => void;
   state: State;
   current?: CommerceCheckoutFormProps;
   externalCheckoutUrl?: string;
@@ -47,7 +92,8 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   </>;
   if (state.kind === "loading") return <p role="status" className="text-sm text-slate-600">正在檢查是否有可恢復的訂單…</p>;
   if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查</button></div>;
-  if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
+  if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice repurchase={current && state.repurchaseAllowed ? <RepurchaseButton onConfirm={() => repurchase(state.record)} /> : null} /><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
+  if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><p>這筆訂單可能已付款完成；如果已經付款，就不需要再購買一次。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
   return <div role="status" className="space-y-3 text-sm text-slate-700"><p>目前無法建立新訂單，也找不到這個瀏覽器先前建立的待付款訂單。</p>{externalCheckoutUrl ? <a className="font-semibold text-blue-700 underline" href={externalCheckoutUrl}>前往商家指定的結帳頁</a> : null}</div>;
 }
 
@@ -65,6 +111,10 @@ export function CommerceCheckoutEntry({
   // Defer mutable catalog display until the pending-order lookup finishes.
   const [state, setState] = useState<State>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [repurchases, setRepurchases] = useState(0);
+  // The confirmed button disappears with its notice: hand focus to what replaces it.
+  useEffect(() => { if (repurchases > 0) contentRef.current?.focus(); }, [repurchases]);
 
   function startNewCheckout() {
     if (!current) return;
@@ -80,6 +130,20 @@ export function CommerceCheckoutEntry({
     }
     // 僅在使用者明確確認另購後清除舊優惠意圖，保留原訂單核銷。
     setState({ kind: "current", normalPurchase: true });
+  }
+
+  /**
+   * The buyer confirmed they have not paid. This page may have been open for a
+   * while, so ask again. Only the same explicit permission starts a new order;
+   * anything else (paid meanwhile, unreadable, failed) is shown as it is and
+   * keeps the saved order.
+   */
+  async function repurchase(record: CheckoutRecoveryRecord) {
+    setState({ kind: "loading" });
+    setRepurchases((value) => value + 1);
+    const latest = await askForSavedOrder(record, Boolean(current));
+    if (latest.kind === "confirming" && latest.repurchaseAllowed) startNewCheckout();
+    else setState(latest);
   }
 
   useEffect(() => {
@@ -99,6 +163,13 @@ export function CommerceCheckoutEntry({
         if (record && readCheckoutIdempotencyKey(window.sessionStorage, record.vendorId, record.productId) !== record.idempotencyKey) {
           record = null;
         }
+        // The key is shared by every page of the product, the record only by
+        // this path. An order made on another page (a funnel) would otherwise
+        // show an empty form that the server refuses on submit.
+        if (!record && current) {
+          const idempotencyKey = readCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
+          if (idempotencyKey) record = { vendorId: current.vendorId, productId: current.productId, idempotencyKey };
+        }
       } catch {
         record = null;
       }
@@ -106,37 +177,15 @@ export function CommerceCheckoutEntry({
         if (!cancelled) setState({ kind: current ? "current" : "unavailable" });
         return;
       }
-      try {
-        const response = await fetch("/api/payments/checkout/recovery", {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
-          body: JSON.stringify(record),
-        });
-        if (cancelled) return;
-        if (response.status === 404) {
-          setState({ kind: current ? "current" : "unavailable" });
-          return;
-        }
-        if (response.status === 409) {
-          setState({ kind: "finished" });
-          return;
-        }
-        const parsed = response.ok ? CommerceCheckoutRecoveryResponseSchema.safeParse(await response.json()) : null;
-        if (!parsed?.success || parsed.data.vendorId !== record.vendorId || parsed.data.productId !== record.productId) {
-          setState({ kind: "error" });
-          return;
-        }
-        setState({ kind: "recovered", terms: parsed.data });
-      } catch {
-        if (!cancelled) setState({ kind: "error" });
-      }
+      const saved = await askForSavedOrder(record, Boolean(current));
+      if (!cancelled) setState(saved);
     }
     void load();
     return () => { cancelled = true; };
   }, [attempt, current, recoveryRecord]);
 
   const terms = state.kind === "recovered" ? state.terms : state.kind === "current" ? current : undefined;
-  const form = <CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={startNewCheckout} />;
+  const form = <div ref={contentRef} tabIndex={-1} role="group" aria-label="結帳內容" className="focus:outline-none"><CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={startNewCheckout} repurchase={(record) => void repurchase(record)} /></div>;
 
   if (!summary) return form;
   const total = terms?.priceCents !== undefined && terms.currency

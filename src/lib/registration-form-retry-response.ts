@@ -122,7 +122,7 @@ export async function registrationRetryResponse(request: Request, data: FormData
       if (form && valid) saved = await saveRegistrationRetryDraft(getDb(), {
         vendorId: form.vendorId, formId: form.id, sourcePath, answers, maxPayloadBytes: form.maxPayloadBytes,
         attribution: submittedAttribution(data),
-        liveId: stringField(data, "liveId") || null, status: errorStatus, ...(reason && errorStatus === 409 ? { reason } : {}),
+        liveId: stringField(data, "liveId") || null, status: errorStatus, ...(reason && (errorStatus === 409 || errorStatus === 429) ? { reason } : {}),
       });
     }
   } catch { /* Report "unavailable" honestly; never output fields or ciphertext. */ }
