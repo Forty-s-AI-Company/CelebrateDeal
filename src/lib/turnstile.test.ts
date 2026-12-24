@@ -71,8 +71,8 @@ describe("Turnstile server verification", () => {
 
   it("fails closed when only one key is configured, or with test keys on a deployment", async () => {
     const fetchImpl = vi.fn();
-    await expect(verifyTurnstileToken({ token: "token", action: register, env: { NODE_ENV: "test", TURNSTILE_SECRET_KEY: SECRET }, fetchImpl })).resolves.toEqual({ ok: false, reason: "unavailable" });
-    await expect(verifyTurnstileToken({ token: "token", action: register, env: { ...testEnv, VERCEL_ENV: "production" }, fetchImpl })).resolves.toEqual({ ok: false, reason: "unavailable" });
+    await expect(verifyTurnstileToken({ token: "token", action: register, env: { NODE_ENV: "test", TURNSTILE_SECRET_KEY: SECRET }, fetchImpl })).resolves.toEqual({ ok: false, reason: "unavailable", detail: "not_configured" });
+    await expect(verifyTurnstileToken({ token: "token", action: register, env: { ...testEnv, VERCEL_ENV: "production" }, fetchImpl })).resolves.toEqual({ ok: false, reason: "unavailable", detail: "not_configured" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -89,15 +89,29 @@ describe("Turnstile server verification", () => {
 
   it("refuses a token solved on another host, or with a missing or different action", async () => {
     const cases = [
-      { success: true, action: register, hostname: "evil.example.test" },
-      { success: true, action: register },
-      { success: true, action: TURNSTILE_ACTIONS.resendVerification, hostname: "app.example.test" },
-      { success: true, action: "", hostname: "app.example.test" },
-      { success: true, hostname: "app.example.test" },
-    ];
-    for (const body of cases) {
-      await expect(verifyTurnstileToken({ token: "t", action: register, env: realEnv, fetchImpl: siteverify(body) })).resolves.toEqual({ ok: false, reason: "rejected" });
+      [{ success: true, action: register, hostname: "evil.example.test" }, "hostname_not_allowed"],
+      [{ success: true, action: register }, "hostname_not_allowed"],
+      [{ success: true, action: TURNSTILE_ACTIONS.resendVerification, hostname: "app.example.test" }, "action_mismatch"],
+      [{ success: true, action: "", hostname: "app.example.test" }, "action_mismatch"],
+      [{ success: true, hostname: "app.example.test" }, "action_mismatch"],
+    ] as const;
+    for (const [body, detail] of cases) {
+      await expect(verifyTurnstileToken({ token: "t", action: register, env: realEnv, fetchImpl: siteverify(body) })).resolves.toEqual({ ok: false, reason: "rejected", detail });
     }
+  });
+
+  it("tells a refused secret apart from a refused token, without changing the outcome (review m-2)", async () => {
+    const verify = (body: unknown, status: number) => verifyTurnstileToken({ token: "t", action: register, env: realEnv, fetchImpl: siteverify(body, { status }) });
+    for (const code of ["invalid-input-secret", "missing-input-secret"]) {
+      await expect(verify({ success: false, "error-codes": [code] }, 400)).resolves.toEqual({ ok: false, reason: "unavailable", detail: "secret_invalid" });
+      await expect(verify({ success: false, "error-codes": [code] }, 200)).resolves.toEqual({ ok: false, reason: "rejected", detail: "secret_invalid" });
+    }
+    for (const code of ["missing-input-response", "invalid-input-response", "timeout-or-duplicate", "bad-request", "internal-error"]) {
+      await expect(verify({ success: false, "error-codes": [code] }, 200)).resolves.toEqual({ ok: false, reason: "rejected" });
+      await expect(verify({ success: false, "error-codes": [code] }, 400)).resolves.toEqual({ ok: false, reason: "unavailable" });
+    }
+    // Fields other than Cloudflare's list of codes are not read.
+    await expect(verify({ success: false, "error-codes": "invalid-input-secret", messages: ["invalid-input-secret"] }, 200)).resolves.toEqual({ ok: false, reason: "rejected" });
   });
 
   it("skips the host and action checks only for Cloudflare's test secrets (fixed dummy host, no action)", async () => {

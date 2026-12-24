@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "@/lib/db";
+import * as monitoring from "@/lib/monitoring";
+import { resetOperationalErrorThrottleForTests } from "@/lib/operational-error-throttle";
 import { checkRateLimit, resetInMemoryRateLimitForTests } from "@/lib/rate-limit";
-import { UNVERIFIED_REGISTRATIONS_PER_SOURCE } from "@/lib/registration-human-check";
+import { REGISTRATION_CONFIG_ALERT_INTERVAL_MS, UNVERIFIED_REGISTRATIONS_PER_SOURCE } from "@/lib/registration-human-check";
 import { REGISTRATION_VERIFICATION_REQUIRED_MESSAGE } from "@/lib/registration-submission-client";
 import { readRegistrationRetryDraft } from "@/lib/registration-form-retry";
 import { TURNSTILE_ACTIONS, TURNSTILE_RESPONSE_FIELD, TURNSTILE_SITEVERIFY_URL } from "@/lib/turnstile";
@@ -10,6 +12,11 @@ import { TURNSTILE_ACTIONS, TURNSTILE_RESPONSE_FIELD, TURNSTILE_SITEVERIFY_URL }
 vi.mock("@/lib/rate-limit", async (original) => ({
   ...await original<typeof import("@/lib/rate-limit")>(),
   checkRateLimit: vi.fn(async () => null),
+}));
+
+vi.mock("@/lib/monitoring", async (original) => ({
+  ...await original<typeof import("@/lib/monitoring")>(),
+  captureOperationalError: vi.fn(),
 }));
 
 import { POST } from "@/app/api/form-submissions/route";
@@ -56,6 +63,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   resetInMemoryRateLimitForTests();
+  resetOperationalErrorThrottleForTests();
+  vi.mocked(monitoring.captureOperationalError).mockReset();
   siteverify.mockReset();
   vi.mocked(checkRateLimit).mockClear();
   vi.unstubAllEnvs();
@@ -182,6 +191,50 @@ describe("registration without a valid token", () => {
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toEqual({ event: "registration_human_check_v1", vendorId: vendor.id, formId: form.id, reason: "rejected", admitted: true, at: expect.any(String) });
     expect(JSON.stringify(info.mock.calls)).not.toMatch(/secret-token-value|203\.0\.113|private-/u);
+  });
+});
+
+describe("a misconfigured Turnstile (review m-2)", () => {
+  const alerts = () => vi.mocked(monitoring.captureOperationalError).mock.calls;
+  const loggedReasons = (info: { mock: { calls: unknown[][] } }) => info.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("registration_human_check_v1")).map((line) => (JSON.parse(line) as { reason: string }).reason);
+
+  it.each<[string, () => void]>([
+    ["secret_invalid", () => siteverify.mockImplementation(async () => Response.json({ success: false, "error-codes": ["invalid-input-secret"] }, { status: 400 }))],
+    ["hostname_not_allowed", () => cloudflareAnswers({ ...PASSED, hostname: "forgotten.example.test" })],
+    ["not_configured", () => vi.stubEnv("TURNSTILE_SECRET_KEY", undefined)],
+  ])("logs %s and alerts once per window, with fixed values only", async (problem, prepare) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    prepare();
+    const { form } = await seedForm("config");
+    for (let index = 0; index < 3; index += 1) expect((await register(form.id, address("private"), { token: "secret-token-value" })).status).toBe(200);
+    expect(loggedReasons(info)).toEqual([problem, problem, problem]);
+    const context = { source: "registration_human_check", provider: "cloudflare_turnstile", operation: "public_registration", status: problem };
+    const options = { fingerprint: ["registration-turnstile-misconfigured"], level: "error" };
+    expect(alerts()).toEqual([[new Error("Turnstile is misconfigured for public registrations."), context, options]]);
+
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + REGISTRATION_CONFIG_ALERT_INTERVAL_MS });
+    try {
+      await register(form.id, address("private"), { token: "secret-token-value" });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(alerts()).toHaveLength(2);
+    expect(alerts()[1]).toEqual([expect.any(Error), { ...context, suppressedEvents: 2 }, options]);
+  });
+
+  it.each<[string, { token?: unknown }, string, () => void]>([
+    ["no token", {}, "missing", () => undefined],
+    ["a forged token", { token: "forged" }, "rejected", () => undefined],
+    ["a spent token", { token: "t" }, "rejected", () => cloudflareAnswers({ success: false, "error-codes": ["timeout-or-duplicate"] })],
+    ["another form's genuine token", { token: "t" }, "action_mismatch", () => cloudflareAnswers({ ...PASSED, action: TURNSTILE_ACTIONS.register })],
+    ["a Cloudflare outage", { token: "t" }, "unavailable", () => siteverify.mockImplementation(async () => new Response(null, { status: 500 }))],
+  ])("cannot be reported by sending %s", async (_label, options, reason, prepare) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    prepare();
+    const { form } = await seedForm("no-alert");
+    expect((await register(form.id, address(), options)).status).toBe(200);
+    expect(loggedReasons(info)).toEqual([reason]);
+    expect(alerts()).toHaveLength(0);
   });
 });
 

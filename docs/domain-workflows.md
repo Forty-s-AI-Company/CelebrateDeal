@@ -922,10 +922,10 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 
 - **沒通過不等於拒絕**：驗證元件壞掉不能讓商家流失真正的報名者。有效 token 只受原本每來源每分鐘 10 次的上限；沒有 token、token 無效、action 或網域不符、Cloudflare 連不上、金鑰只設一半時，改走嚴格額度：**每個來源、每張表單 10 分鐘 5 筆不同的報名**（`src/lib/registration-human-check.ts`）。5 筆與指定場次既有的「每來源每場 10 分鐘 5 次」相同，約為一般額度的二十分之一。超過才回 429（`Human verification required`），畫面請對方完成驗證後再送出。
 - **沒有設定 Turnstile**：完全不檢查，也不碰嚴格額度，行為與之前相同。
-- **重送不重複扣額度**：額度以「不同的報名」計（`claimIdempotentSlot`），同一來源重送同一筆（同表單、同場直播、同 Email）直接放行，包含第一次已通過、token 已用掉的情況。判斷只看這個來源自己送過什麼，**不看這個 Email 是否已報名**，所以額度用完時不能拿來查某個 Email 有沒有報名。新增例外時要維持這一點。
+- **重送不重複扣額度**：額度以「不同的報名」計（`claimIdempotentSlot`），同一來源重送同一筆（同表單、同場直播、同 Email）直接放行，包含第一次已通過、token 已用掉的情況。判斷只看這個來源自己送過什麼，**不看這個 Email 是否已報名**，所以從其他來源完成的報名查不出來。已知且接受的範圍：額度用完後，共用同一個 IP 的人可以從「放行或 429」看出某個 Email 在 10 分鐘內是否從這個 IP 送過同一張表單、同一場直播。新增例外時不要擴大這個範圍。
 - **沒有 JavaScript 的原生表單**走嚴格額度；被擋下時導回原頁並保留欄位，token 不進草稿、也不算報名答案。
-- **前端**：`RegistrationTurnstile` 放在送出按鈕之後，訪客開始使用表單（或送出失敗後）才載入，平常不佔版面；每次送出結束後重新取得 token。只有公開頁提供 site key（`registrationRetryBoundary` 與直播頁資料），編輯器與預覽不會載入。新增報名入口時要一起帶上元件與 `registrationTurnstilePayload`。
-- **紀錄**：每次未通過寫一行 `registration_human_check_v1`（商家 id、表單 id、原因、是否放行），沒有 token、IP 或報名者資料。`rejected` 突然大量出現時，先檢查 Cloudflare widget 的 Hostname 是否包含目前網域。
+- **前端**：`RegistrationTurnstile` 放在送出按鈕之後，訪客開始使用表單（或送出失敗後）才載入，平常不佔版面；每次送出結束後重新取得 token。同頁多張表單共用一次 `api.js` 載入，載入中才出現的表單也會拿到元件；載入失敗時，下一張表單出現或下一次送出結束後會再試（`src/components/turnstile-widget.tsx`，刻意不用 `next/script`，它做不到這兩點）。元件建立失敗不影響頁面，報名改走嚴格額度。只有公開頁提供 site key（`registrationRetryBoundary` 與直播頁資料），編輯器與預覽不會載入。新增報名入口時要一起帶上元件與 `registrationTurnstilePayload`。
+- **紀錄**：每次未通過寫一行 `registration_human_check_v1`（商家 id、表單 id、原因、是否放行），沒有 token、IP 或報名者資料。設定問題有自己的原因：`secret_invalid`（Cloudflare 說金鑰錯誤或缺少）、`hostname_not_allowed`（token 是真的，但網域不在允許清單）、`not_configured`（只設一半，或在部署環境用測試金鑰），並送監控告警（每個執行個體、每種原因 5 分鐘最多一次，只帶固定字串）。假 token 只會得到 `rejected`，別張表單的 token 是 `action_mismatch`，兩者都不告警。**告警抓不到的情況**：Cloudflare widget 的 Hostname 沒有包含目前網域時，訪客根本拿不到 token，只會看到 `missing` 大量出現，要去檢查 widget 的 Hostname。
 - **限制**：換很多 IP 的攻擊者每個 IP 仍有 5 筆；沒有整張表單的總量上限，因為 Cloudflare 故障時會擋到真正的報名者。
 
 ### 觀眾入場續期與暫時性失敗（A12-05，A12-02 審查 M-2）

@@ -21,7 +21,7 @@ export async function postRegistrationSubmission(body: Record<string, unknown>):
 
 /** `error` of the 429 that asks for the Turnstile check (src/lib/registration-human-check.ts). */
 export const REGISTRATION_VERIFICATION_REQUIRED_ERROR = "Human verification required";
-export const REGISTRATION_VERIFICATION_REQUIRED_MESSAGE = "這次送出還沒有確認你是真人，內容仍保留。請完成表單下方的「確認你是真人」驗證後再送出一次；如果沒有看到驗證，請稍候幾秒直接再送出，仍無法送出時請約 10 分鐘後再試。";
+export const REGISTRATION_VERIFICATION_REQUIRED_MESSAGE = "這次送出還沒有確認你是真人，內容仍保留。請完成表單下方的「確認你是真人」驗證後再送出一次；如果沒有看到驗證，請稍候幾秒直接再送出，或重新整理頁面，仍無法送出時請約 10 分鐘後再試。";
 
 /** The token the widget wrote into this form, for a JSON submission; no key when there is none. */
 export function registrationTurnstilePayload(formData: FormData): { turnstileToken?: string } {

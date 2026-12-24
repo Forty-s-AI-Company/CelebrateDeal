@@ -56,6 +56,13 @@ describe("captureThrottledOperationalError", () => {
     expect(monitoring.captureOperationalError).toHaveBeenCalledTimes(3);
   });
 
+  it("hands a fixed fingerprint and level on to monitoring", () => {
+    const error = new Error("x");
+    const capture = { fingerprint: ["fixed"], level: "error" as const };
+    captureThrottledOperationalError("r", error, context, { now, capture });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(error, context, capture);
+  });
+
   it("never throws when monitoring does", () => {
     monitoring.captureOperationalError.mockImplementationOnce(() => {
       throw new Error("sentry down");

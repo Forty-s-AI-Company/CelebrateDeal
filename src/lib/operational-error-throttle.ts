@@ -20,14 +20,15 @@ function errorClass(error: unknown) {
  * example the viewer's admission renewal during a database outage). Per
  * instance, the same route and error class reports at most once every
  * `intervalMs`; the others are only counted, and the next report carries how
- * many were held back as `suppressedEvents`. Returns whether this call
+ * many were held back as `suppressedEvents`. `capture` is handed to
+ * `captureOperationalError` as is (fingerprint, level). Returns whether this call
  * reported. Never throws, so it cannot change the caller's response.
  */
 export function captureThrottledOperationalError(
   route: string,
   error: unknown,
   context: Record<string, unknown>,
-  options: { intervalMs?: number; now?: () => number } = {},
+  options: { intervalMs?: number; now?: () => number; capture?: Parameters<typeof captureOperationalError>[2] } = {},
 ): boolean {
   try {
     const now = (options.now ?? Date.now)();
@@ -46,7 +47,9 @@ export function captureThrottledOperationalError(
     const suppressedEvents = state.suppressed;
     state.lastAt = now;
     state.suppressed = 0;
-    captureOperationalError(error, suppressedEvents > 0 ? { ...context, suppressedEvents } : context);
+    const reported = suppressedEvents > 0 ? { ...context, suppressedEvents } : context;
+    if (options.capture) captureOperationalError(error, reported, options.capture);
+    else captureOperationalError(error, reported);
     return true;
   } catch {
     // Monitoring is best effort.

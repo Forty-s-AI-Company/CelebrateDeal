@@ -4,15 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const loader = vi.hoisted(() => ({ rendered: vi.fn(), fail: false }));
-vi.mock("next/script", async () => {
-  const { useEffect } = await import("react");
-  return { default: function ScriptStub({ src, onReady, onError }: { src: string; onReady: () => void; onError: () => void }) {
-    useEffect(() => { loader.rendered(src); if (loader.fail) onError(); else onReady(); }, [src, onReady, onError]);
-    return null;
-  } };
-});
-
 import { FunnelPageDocumentRenderer } from "./landing-pages/funnel-page-document-renderer";
 import { FunnelSurvey } from "./landing-pages/funnel-survey";
 import { FunnelWebinarExperience, type WebinarExperienceResource } from "./landing-pages/funnel-webinar-experience";
@@ -49,6 +40,8 @@ const allForms: Array<[string, () => ReactNode]> = [...jsonForms, ["the native w
 let container: HTMLDivElement;
 let root: Root;
 const turnstile = { render: vi.fn(), remove: vi.fn(), reset: vi.fn() };
+/** Answers the script tag at once; the real loading order is covered by turnstile-widget.test.tsx. */
+const loader = { rendered: vi.fn(), fail: false };
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -61,7 +54,14 @@ beforeEach(() => {
   turnstile.render.mockReset().mockImplementation((element: HTMLElement) => { host = element; setToken(element); return "widget-1"; });
   turnstile.reset.mockReset().mockImplementation(() => { if (host) setToken(host); });
   turnstile.remove.mockReset();
-  window.turnstile = turnstile;
+  const appendChild = document.body.appendChild.bind(document.body);
+  vi.spyOn(document.body, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+    if (node.nodeName !== "SCRIPT") return appendChild(node);
+    loader.rendered((node as unknown as HTMLScriptElement).src);
+    if (!loader.fail) window.turnstile = turnstile;
+    node.dispatchEvent(new Event(loader.fail ? "error" : "load"));
+    return node;
+  });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -70,6 +70,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   delete window.turnstile;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 

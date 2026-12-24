@@ -52,6 +52,31 @@ describe("claimIdempotentSlot in memory", () => {
   });
 });
 
+describe("slot claim script", () => {
+  it("is locked line by line (review m-3; checked with EVAL on redis:7 on 2026-12-24, CI runs no Lua)", () => {
+    // The ZSCORE answer comes before the count, so a repeat is free on a full key.
+    expect(UPSTASH_SLOT_CLAIM_SCRIPT.trim().split("\n")).toEqual([
+      "local now = tonumber(ARGV[1])",
+      "local limit = tonumber(ARGV[2])",
+      "local ttl = tonumber(ARGV[3])",
+      'redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", now)',
+      'if redis.call("ZSCORE", KEYS[1], ARGV[4]) then',
+      "  return { 1, 0 }",
+      "end",
+      'if redis.call("ZCARD", KEYS[1]) < limit then',
+      '  redis.call("ZADD", KEYS[1], now + ttl, ARGV[4])',
+      '  redis.call("PEXPIRE", KEYS[1], ttl)',
+      "  return { 1, 0 }",
+      "end",
+      'local oldest = redis.call("ZRANGE", KEYS[1], 0, 0, "WITHSCORES")',
+      "if not oldest[2] then",
+      "  return { 0, ttl }",
+      "end",
+      "return { 0, tonumber(oldest[2]) - now }",
+    ]);
+  });
+});
+
 describe("claimIdempotentSlot on Upstash", () => {
   it("runs one script under the environment's own key and reads its answer", async () => {
     configureUpstash();
