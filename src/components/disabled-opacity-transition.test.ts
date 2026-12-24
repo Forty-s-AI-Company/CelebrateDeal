@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 // Tailwind 的 `transition`（不帶後綴）包含 opacity，按鈕從 disabled 變成可用的
 // 150ms 內仍是半透明，axe 會在這段期間判定對比不足（CI 的 live stepper 偶發失敗）。
 // 改用 `transition-colors` 或明確列出不含 opacity 的屬性，例如 `transition-[color,filter]`。
-// FormSubmitButton／LiveConfirmedSubmitButton 會自行加上 disabled:opacity-60，
+// FormSubmitButton／LiveConfirmedSubmitButton／ConfirmActionButton（送出鈕）會自行加上 disabled:opacity-60，
 // 所以傳給它們的 className 也不可含 `transition`。
 
 function listSources(dir: string): string[] {
@@ -27,7 +27,7 @@ function offenders(source: string) {
   for (const tokens of classLists(source)) {
     if (tokens.includes("transition") && tokens.some((token) => /^(?:[a-z-]+:)*disabled:opacity-/.test(token))) found.push(tokens.join(" ").slice(0, 120));
   }
-  for (const match of source.matchAll(/<(?:FormSubmitButton|LiveConfirmedSubmitButton)\b[^>]*?className=(?:"([^"]*)"|\{`([^`]*)`\})/g)) {
+  for (const match of source.matchAll(/<(?:FormSubmitButton|LiveConfirmedSubmitButton|ConfirmActionButton type="submit")\b[^>]*?className=(?:"([^"]*)"|\{`([^`]*)`\})/g)) {
     const tokens = (match[1] ?? match[2] ?? "").split(/\s+/);
     if (tokens.includes("transition")) found.push(tokens.join(" ").slice(0, 120));
   }
