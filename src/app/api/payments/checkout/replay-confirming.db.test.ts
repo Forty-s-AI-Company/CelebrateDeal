@@ -31,6 +31,7 @@ beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", ORIGIN);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await db.webhookEvent.deleteMany({ where: { OR: [{ id: { in: eventIds.splice(0) } }, { vendorId: { in: vendorIds } }] } });
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
   vi.unstubAllEnvs();
@@ -45,8 +46,8 @@ function post(path: string, body: unknown, cookie = "") {
   });
 }
 
-/** A new tenant's pending PayUni order: the buyer opened the payment page and has the key in this tab. */
-async function pendingPayUniCheckout(label: string) {
+/** A new tenant's checkout page with a fresh admission; nothing was ordered yet. */
+async function openCheckout(label: string) {
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
@@ -54,10 +55,25 @@ async function pendingPayUniCheckout(label: string) {
   const scope = { vendorId: vendor.id, productId: product.id };
   const admitted = await admitCheckout(post("/api/payments/checkout/admission", scope));
   expect(admitted.status).toBe(200);
-  const { admissionToken, idempotencyKey } = await admitted.json() as { admissionToken: string; idempotencyKey: string };
+  const issued = await admitted.json() as { admissionToken: string; idempotencyKey: string };
+  const { idempotencyKey } = issued;
+  let { admissionToken } = issued;
   const cookie = `${CHECKOUT_ADMISSION_COOKIE}=${admitted.cookies.get(CHECKOUT_ADMISSION_COOKIE)!.value}`;
   const submit = (overrides: Record<string, unknown> = {}) => checkout(post("/api/payments/checkout",
     { ...scope, admissionToken, idempotencyKey, buyer, shipping, ...overrides }, cookie));
+  /** What the form does on the click after an expired admission: a new one for the same identity. */
+  const readmit = async () => {
+    const response = await admitCheckout(post("/api/payments/checkout/admission", { ...scope, idempotencyKey }, cookie));
+    const body = await response.json() as Record<string, unknown>;
+    if (response.ok) admissionToken = String(body.admissionToken);
+    return { status: response.status, body };
+  };
+  return { vendor, product, scope, suffix, idempotencyKey, submit, readmit };
+}
+
+/** The same with a pending PayUni order: the buyer opened the payment page and has the key in this tab. */
+async function pendingPayUniCheckout(label: string) {
+  const { vendor, scope, suffix, idempotencyKey, submit, readmit } = await openCheckout(label);
   expect((await submit()).status).toBe(200);
   const created = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: vendor.id } });
   const formPayload = { MerID: "synthetic-merchant", EncryptInfo: `synthetic-form-${suffix}` };
@@ -71,9 +87,18 @@ async function pendingPayUniCheckout(label: string) {
     const response = await recoverCheckout(post("/api/payments/checkout/recovery", { ...scope, idempotencyKey }));
     return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() as Record<string, unknown> };
   };
-  return { vendor, payment, formPayload, submit, recover };
+  return { vendor, payment, formPayload, submit, readmit, recover };
 }
 type Pending = Awaited<ReturnType<typeof pendingPayUniCheckout>>;
+
+const EXPIRED = { status: 409, body: { error: "Checkout admission expired or invalid", code: "CHECKOUT_ADMISSION_EXPIRED" } };
+async function answer(response: Response) {
+  return { status: response.status, body: await response.json() as Record<string, unknown> };
+}
+/** The form stays open: only the clock moves, all timers stay real. */
+function stayOnPage(minutes: number) {
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + minutes * 60_000 });
+}
 
 /** The deadline passes; the release job has not run yet. */
 async function passDeadline({ payment }: Pending) {
@@ -184,6 +209,49 @@ describe("resending a checkout whose payment page may no longer be paid (A20-06,
     await storeManualRecord(a.vendor.id, a.payment.id, "amount_mismatch");
     await expectConfirming(a, false);
     await expectForm(b);
+  });
+
+  it("asks for a new admission after 31 minutes on the page, and the same identity then reaches the order's real state (review m-4)", async () => {
+    const waiting = await pendingPayUniCheckout("waiting");
+    const notified = await pendingPayUniCheckout("notified");
+    const payable = await pendingPayUniCheckout("payable");
+    await storePaidNotification(notified);
+    stayOnPage(31);
+    await db.inventoryReservation.update({ where: { paymentTransactionId: payable.payment.id }, data: { expiresAt: new Date(Date.now() + 5 * 60_000) } });
+
+    for (const order of [waiting, notified, payable]) {
+      expect(await answer(await order.submit())).toEqual(EXPIRED);
+      expect((await order.readmit()).status).toBe(200);
+    }
+    await expectConfirming(waiting, true);
+    await expectConfirming(notified, false);
+    await expectForm(payable);
+
+    // The release job closes the order: the next admission is refused with the same answers.
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect(await waiting.readmit()).toEqual({ status: 409, body: { error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING" } });
+    stayOnPage(REPAY_CONFIRMATION_WINDOW_MS / 60_000 + 1);
+    expect(await waiting.readmit()).toEqual({ status: 409, body: { error: "Checkout request already finished", code: "CHECKOUT_FINISHED" } });
+    // The reloaded page offers a new order on purpose.
+    expect(await waiting.recover()).toMatchObject({ status: 409, body: { error: "Checkout request already finished" } });
+
+    await db.paymentTransaction.update({ where: { id: payable.payment.id }, data: { status: "paid" } });
+    // The key alone does not learn that it was paid.
+    expect(await payable.readmit()).toEqual({ status: 409, body: { error: "Checkout request already finished", code: "CHECKOUT_FINISHED" } });
+    for (const { vendor } of [waiting, notified, payable]) expect(await db.paymentTransaction.count({ where: { vendorId: vendor.id } })).toBe(1);
+  });
+
+  it("creates the first order after an expired admission, once and at the current price (review m-4)", async () => {
+    const page = await openCheckout("first");
+    stayOnPage(31);
+    await db.product.update({ where: { id: page.product.id }, data: { priceCents: PRICE_CENTS * 2, revision: { increment: 1 } } });
+    expect(await answer(await page.submit())).toEqual(EXPIRED);
+    expect(await db.paymentTransaction.count({ where: { vendorId: page.vendor.id } })).toBe(0);
+
+    expect(await page.readmit()).toMatchObject({ status: 200, body: { idempotencyKey: page.idempotencyKey } });
+    for (let click = 0; click < 2; click += 1) expect(await answer(await page.submit())).toMatchObject({ status: 200, body: { amountCents: PRICE_CENTS * 2 } });
+    expect(await db.paymentTransaction.findMany({ where: { vendorId: page.vendor.id }, select: { checkoutIdempotencyKey: true, grossAmountCents: true } }))
+      .toEqual([{ checkoutIdempotencyKey: page.idempotencyKey, grossAmountCents: PRICE_CENTS * 2 }]);
   });
 
   it("tells a sender with different buyer details nothing about the payment", async () => {

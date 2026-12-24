@@ -156,6 +156,14 @@ describe("commerce checkout contract", () => {
     expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
   });
 
+  it("keeps the identity when only the admission expired and asks for one more click (A20-06 review m-4)", async () => {
+    const code = "CHECKOUT_ADMISSION_EXPIRED";
+    expect(await readCheckoutErrorCode(new Response(JSON.stringify({ error: "x", code })))).toBe(code);
+    expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
+    for (const text of ["停留太久", "再按一次", "沿用同一筆結帳資料"]) expect(checkoutErrorMessage(409, code)).toContain(text);
+    expect(checkoutErrorMessage(409, code)).not.toContain("售完");
+  });
+
   it("retains one checkout identity across ambiguous server failures", () => {
     expect(shouldDiscardCheckoutAdmission(500)).toBe(false);
     expect(shouldDiscardCheckoutAdmission(502)).toBe(false);

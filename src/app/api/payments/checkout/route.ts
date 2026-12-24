@@ -52,7 +52,7 @@ import {
   parseCustomCheckoutFields,
   validateCustomCheckoutAnswers,
 } from "@/lib/commerce-custom-checkout";
-import { CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import {
@@ -175,7 +175,7 @@ function validatedCheckoutAdmission(
   ) {
     return {
       ok: false,
-      response: NextResponse.json({ error: "Checkout admission expired or invalid" }, { status: 409 }),
+      response: savedIdentityRefusal("Checkout admission expired or invalid", CHECKOUT_ADMISSION_EXPIRED_CODE),
     };
   }
   return { ok: true, admission };
@@ -846,7 +846,7 @@ async function existingCheckoutResponse({
   // the old payment form is not handed out again; the page asks for the
   // payment's state instead (the recovery API answers the same).
   if (await loadPendingCheckoutHold(getDb(), order, new Date())) {
-    return savedOrderRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
+    return savedIdentityRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
   }
   if (!checkoutSession || checkoutSession.provider !== transaction.providerName) {
     return NextResponse.json({ error: "Checkout already in progress" }, { status: 425 });
@@ -871,7 +871,8 @@ async function existingCheckoutResponse({
   }
 }
 
-function savedOrderRefusal(error: string, code: string) {
+/** A refusal after which the browser keeps its checkout identity. */
+function savedIdentityRefusal(error: string, code: string) {
   return NextResponse.json({ error, code }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
 }
 
@@ -883,10 +884,10 @@ function savedOrderRefusal(error: string, code: string) {
 async function endedCheckoutResponse(paymentStatus: string, order: { vendorId: string; id: string; status: string }) {
   const decisions = await loadBuyerRepayDecisions(getDb(), [order], new Date());
   if (isRepayConfirming(decisions.get(order.id))) {
-    return savedOrderRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
+    return savedIdentityRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
   }
   const paid = paymentStatus === "paid" || paymentStatus === "partially_refunded";
-  return savedOrderRefusal("Checkout request already finished", paid ? CHECKOUT_PAID_CODE : CHECKOUT_FINISHED_CODE);
+  return savedIdentityRefusal("Checkout request already finished", paid ? CHECKOUT_PAID_CODE : CHECKOUT_FINISHED_CODE);
 }
 
 /** The caller's earlier checkout with the same vendor-scoped idempotency key, if any. */

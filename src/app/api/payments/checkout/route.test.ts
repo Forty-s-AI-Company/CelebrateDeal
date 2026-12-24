@@ -427,7 +427,10 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest());
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Checkout admission expired or invalid" });
+    await expect(response.json()).resolves.toEqual({ error: "Checkout admission expired or invalid", code: "CHECKOUT_ADMISSION_EXPIRED" });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    // Nothing about an order may depend on it: none was looked up.
+    expect(db.paymentTransaction.findUnique).not.toHaveBeenCalled();
     expect(db.product.findFirst).not.toHaveBeenCalled();
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
@@ -445,6 +448,7 @@ describe("successful checkout response", () => {
       });
       const response = await POST(checkoutRequest());
       expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "CHECKOUT_ADMISSION_EXPIRED" });
     }
     expect(db.product.findFirst).not.toHaveBeenCalled();
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();

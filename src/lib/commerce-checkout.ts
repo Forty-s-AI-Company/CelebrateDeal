@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 
 import { allowedPaymentUrl } from "@/lib/payment-checkout-presentation";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -153,18 +153,18 @@ export function isAllowedCheckoutDestination(value: string, currentOrigin: strin
   }
 }
 
-const SAVED_ORDER_CODES: ReadonlySet<unknown> = new Set([PAYMENT_CONFIRMING_CODE, CHECKOUT_PAID_CODE, CHECKOUT_FINISHED_CODE]);
+const KEEPS_IDENTITY_CODES: ReadonlySet<unknown> = new Set([PAYMENT_CONFIRMING_CODE, CHECKOUT_PAID_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_ADMISSION_EXPIRED_CODE]);
 
-/** The server found the order of this checkout identity: dropping the identity would let the next click open a second order (A20-06). */
-function isSavedOrderCode(code: unknown): code is string {
-  return SAVED_ORDER_CODES.has(code);
+/** This checkout identity has an order, or may have one: dropping it would let the next click open a second order (A20-06). */
+function keepsCheckoutIdentity(code: unknown): code is string {
+  return KEEPS_IDENTITY_CODES.has(code);
 }
 
 /** 只識別白名單代碼，不把任意伺服器錯誤文字顯示給買家。 */
 export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
   try {
     const body: unknown = await response.json();
-    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || isSavedOrderCode(body.code) || isDiscountCodeErrorCode(body.code))
+    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || keepsCheckoutIdentity(body.code) || isDiscountCodeErrorCode(body.code))
       ? body.code : undefined;
   } catch { return undefined; }
 }
@@ -172,6 +172,7 @@ export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
 export function checkoutErrorMessage(status: number, code?: string) {
   if ((status === 409 || status === 429) && isDiscountCodeErrorCode(code)) return discountCodeErrorMessage(code);
   if (status === 409 && code === PAYMENT_CONFIRMING_CODE) return "正在確認原訂單的付款結果，請先不要重複付款。請重新整理此頁查看付款狀態；有疑問請先聯絡客服。";
+  if (status === 409 && code === CHECKOUT_ADMISSION_EXPIRED_CODE) return "安全確認已失效，可能是這個結帳頁停留太久。請再按一次；系統會沿用同一筆結帳資料。";
   if (status === 409 && code === CHECKOUT_PAID_CODE) return "這筆訂單已付款，不需要再付一次。請查看訂單狀態；如果想另外再買一次，請重新整理此頁。";
   if (status === 409 && code === CHECKOUT_FINISHED_CODE) return "原訂單已結束，這次沒有建立新訂單。請先查看訂單狀態，避免重複付款；如果還沒付款、想再買，請重新整理此頁。";
   if (status === 409 && code === "POST_PURCHASE_UNAVAILABLE") return "加購優惠已變更或原訂單權益已失效。請先查看原訂單與待付款加購訂單，避免重複付款。";
@@ -188,6 +189,10 @@ export function checkoutErrorMessage(status: number, code?: string) {
   return "目前無法確認付款結果；請先查看訂單狀態，避免重複付款。";
 }
 
+/** A new admission was refused as well: clicking on will not help (most likely the browser blocks our cookie). */
+export const CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE =
+  "安全確認還是無法完成。請確認瀏覽器允許 Cookie，再重新整理此頁；仍然不行請聯絡客服。如果已經付款，請不要重複付款。";
+
 /** The form of a recovered order: a refusal without a known reason is most likely a detail that differs from that order. */
 export function recoveryErrorMessage(status: number, code?: string) {
   if (status !== 409 || code) return checkoutErrorMessage(status, code);
@@ -202,6 +207,6 @@ export function recoveryErrorMessage(status: number, code?: string) {
 export function shouldDiscardCheckoutAdmission(status: number, code?: string) {
   // A refused discount code rolled the whole order back; the buyer can fix or
   // remove the code and submit again with the same admission.
-  // Once the server named the saved order, the identity is what stops a second one.
-  return status === 409 && !isSavedOrderCode(code) && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
+  // For the codes about the saved order the identity is what stops a second one.
+  return status === 409 && !keepsCheckoutIdentity(code) && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
 }

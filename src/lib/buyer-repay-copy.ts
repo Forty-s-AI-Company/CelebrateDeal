@@ -14,6 +14,14 @@ export const PAYMENT_CONFIRMING_CODE = "PAYMENT_CONFIRMING";
 export const CHECKOUT_PAID_CODE = "CHECKOUT_PAID";
 export const CHECKOUT_FINISHED_CODE = "CHECKOUT_FINISHED";
 
+/**
+ * Code of the 409 the checkout API answers when the admission itself is not
+ * valid any more (expired, or not for this browser or checkout). It is checked
+ * before any order is read, so it says nothing about one: the browser asks for
+ * a new admission with the same identity (A20-06 m-4).
+ */
+export const CHECKOUT_ADMISSION_EXPIRED_CODE = "CHECKOUT_ADMISSION_EXPIRED";
+
 /** Code of the 409 the post-purchase offer API answers once the add-on can no longer be bought. */
 export const ADD_ON_ENDED_CODE = "ADD_ON_ENDED";
 
