@@ -160,6 +160,16 @@ describe("a payment booked after its month was locked (A20-11)", { timeout: 60_0
     await expect(lockMonth(other, AUGUST)).resolves.toMatchObject({ grossRevenueCents: BigInt(0) });
   });
 
+  it("never moves a payment that was settled on time, whatever is delivered again (review MINOR-1)", async () => {
+    const t = await tenant("on-time");
+    const { payment, paid } = await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    await expect(lockMonth(t, JULY)).resolves.toMatchObject({ finalPayoutAmountCents: BigInt(96_000) });
+    await processPaymentWebhook(paid);
+    await processPaymentWebhook({ ...paid, eventId: `again-${randomUUID()}` });
+    await expect(transaction(payment)).resolves.toMatchObject({ status: "paid", settlementMonthKey: null });
+    await expect(draft(t, AUGUST)).resolves.toMatchObject({ grossRevenueCents: BigInt(0), finalPayoutAmountCents: BigInt(0) });
+  });
+
   it("skips every locked month", async () => {
     const t = await tenant("two-locked");
     setNow("2026-09-05T04:00:00.000Z");

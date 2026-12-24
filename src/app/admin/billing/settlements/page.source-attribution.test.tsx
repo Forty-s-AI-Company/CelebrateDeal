@@ -6,13 +6,21 @@ const mocks = vi.hoisted(() => ({
   settlementFindMany: vi.fn(),
   vendorFindMany: vi.fn(),
   queryRaw: vi.fn(),
+  readMonthsWithoutSettlement: vi.fn(),
+  adjustmentFindMany: vi.fn(),
+  settlementFindUnique: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
+vi.mock("@/lib/settlement-money", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settlement-money")>()),
+  readMonthsWithoutSettlement: mocks.readMonthsWithoutSettlement,
+}));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    settlement: { findMany: mocks.settlementFindMany },
+    settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique },
+    settlementAdjustmentLedgerEntry: { findMany: mocks.adjustmentFindMany },
     vendor: { findMany: mocks.vendorFindMany },
     $queryRaw: mocks.queryRaw,
   }),
@@ -52,6 +60,7 @@ const settlement = (overrides: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.queryRaw.mockResolvedValue([]);
+  mocks.readMonthsWithoutSettlement.mockResolvedValue({ rows: [], truncated: false });
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.vendorFindMany.mockResolvedValue([vendor, {
     ...vendor,
@@ -151,6 +160,40 @@ describe("admin settlement source attribution", () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain(message);
     expect(html).not.toContain("raw-provider-error");
+  });
+
+  it("lists collected months without a settlement and pre-fills the existing form (A20-11 round 2)", async () => {
+    const render = async (query: Record<string, string> = {}) => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve(query) }));
+    await expect(render()).resolves.not.toContain("有收款但還沒有月結");
+    mocks.readMonthsWithoutSettlement.mockResolvedValue({
+      rows: [{ vendorId: "vendor-2", vendorName: "未設定方案商家", monthKey: "2026-06", paymentCount: 3, grossAmountCents: 1_000_000 }], truncated: true,
+    });
+    const html = await render();
+    expect(html).toContain("有收款但還沒有月結");
+    expect(html).toContain("未設定方案商家 · 2026-06");
+    expect(html).toContain("3 筆付款，付款金額合計 NT$10,000");
+    expect(html).toContain('href="/admin/billing/settlements?vendor=vendor-2&amp;month=2026-06#generate-settlement"');
+    expect(html).toContain("只列出前 50 筆");
+
+    const filled = await render({ vendor: "vendor-2", month: "2026-06" });
+    expect(filled).toMatch(/<option value="vendor-2" selected="">/);
+    expect(filled).toMatch(/<input type="month"[^>]* name="monthKey" value="2026-06"/);
+    // An address with anything else fills in nothing.
+    const other = await render({ vendor: "vendor-x", month: "2026-13" });
+    expect(other).not.toContain("vendor-x");
+    expect(other).not.toContain("2026-13");
+  });
+
+  it("names the earlier month to lock first, read from the settlement (A20-11 round 2)", async () => {
+    const page = async () => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ error: "carry_source_unlocked", settlement: "settlement-1" }) }));
+    mocks.settlementFindUnique.mockResolvedValue({ vendorId: vendor.id, monthKey: "2026-08", vendor: { name: vendor.name } });
+    mocks.adjustmentFindMany.mockResolvedValue([{ sourceMonthKey: "2026-07" }]);
+    mocks.settlementFindMany.mockResolvedValue([]);
+    const blocked = await page();
+    expect(blocked).toContain("請先鎖定較早的月份，再回來鎖這個月份");
+    expect(blocked).toContain("示範商家 2026-08：請先鎖定 2026-07 的月結。");
+    mocks.adjustmentFindMany.mockResolvedValue([]);
+    await expect(page()).resolves.toContain("示範商家 2026-08：較早月份都已鎖定，請再鎖定一次。");
   });
 
   it("offers the lock only after the month ended in UTC, and names late payments (A20-11)", async () => {

@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   nextSettlementMonthKey,
+  openCarrySourceMonths,
   OPEN_OVERSOLD_LOCK_SCAN_LIMIT,
   openOversoldRefundsBlockingLock,
   oversoldRefundsBlockingLock,
+  SettlementCarrySourceOpenError,
   SettlementInputsChangedError,
   SettlementMonthNotEndedError,
   settlementLockErrorCode,
@@ -18,6 +20,7 @@ describe("settlementLockErrorCode (F-039, A9-01)", () => {
     expect(settlementLockErrorCode(new SettlementInputsChangedError())).toBe("stale_settlement");
     expect(settlementLockErrorCode(new SettlementOversoldRefundPendingError())).toBe("oversold_refund_pending");
     expect(settlementLockErrorCode(new SettlementMonthNotEndedError())).toBe("month_not_ended");
+    expect(settlementLockErrorCode(new SettlementCarrySourceOpenError())).toBe("carry_source_unlocked");
     expect(settlementLockErrorCode(new Error("oversold_refund_pending"))).toBeNull();
     expect(settlementLockErrorCode("stale_settlement")).toBeNull();
   });
@@ -27,10 +30,28 @@ describe("settlementLockErrorCode (F-039, A9-01)", () => {
     expect(settlementLockErrorRedirect(new SettlementMonthNotEndedError(), "settlement-1")).toBe("/admin/billing/settlements?error=month_not_ended");
     expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "settlement-1"))
       .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=settlement-1");
+    expect(settlementLockErrorRedirect(new SettlementCarrySourceOpenError(), "settlement-1"))
+      .toBe("/admin/billing/settlements?error=carry_source_unlocked&settlement=settlement-1");
     // The id is encoded, never spliced into the address as is.
     expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "a&b=c"))
       .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=a%26b%3Dc");
     expect(settlementLockErrorRedirect(new Error("other"), "settlement-1")).toBe("/admin/billing/settlements");
+  });
+});
+
+describe("openCarrySourceMonths (A20-11 round 2)", () => {
+  it("names only the earlier months that still carry a balance into this one and are not locked", async () => {
+    const carries = vi.fn().mockResolvedValue([{ sourceMonthKey: "2026-08" }, { sourceMonthKey: "2026-09" }, { sourceMonthKey: "2026-10" }]);
+    const locked = vi.fn().mockResolvedValue([{ monthKey: "2026-09" }]);
+    const tx = { settlementAdjustmentLedgerEntry: { findMany: carries }, settlement: { findMany: locked } } as never;
+
+    await expect(openCarrySourceMonths(tx, { vendorId: "vendor-a", monthKey: "2026-11" })).resolves.toEqual(["2026-08", "2026-10"]);
+    expect(carries).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-a", kind: "negative_balance_carry_forward", targetMonthKey: "2026-11", amountCents: { not: 0 } },
+    }));
+    expect(locked).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-a", monthKey: { in: ["2026-08", "2026-09", "2026-10"] }, lockedAt: { not: null } },
+    }));
   });
 });
 

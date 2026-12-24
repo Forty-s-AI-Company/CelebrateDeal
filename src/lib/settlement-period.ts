@@ -3,6 +3,7 @@ import type { Prisma, Settlement } from "@prisma/client";
 import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { isSettlementRevenuePayment, SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
+import { platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import {
   OVERSOLD_RECONCILIATION_EVENT_PREFIX,
   openOversoldReconciliationWhere,
@@ -29,7 +30,7 @@ import {
 type SettlementPeriodDb = Pick<Prisma.TransactionClient, "settlement">;
 type CarryForwardDb = Pick<Prisma.TransactionClient, "settlement" | "settlementAdjustmentLedgerEntry">;
 type LockInputsDb = Pick<Prisma.TransactionClient, "refundRecord" | "settlementAdjustmentLedgerEntry">;
-type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction">;
+type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction" | "settlement" | "vendorSubscription">;
 
 export const NEGATIVE_BALANCE_CARRY_FORWARD = "negative_balance_carry_forward";
 
@@ -227,20 +228,24 @@ type LockedAmounts = Record<
  * the ones the draft added up; a payment booked in between would otherwise be
  * in no settlement. Two aggregate reads, whatever the number of payments. The
  * settlement stores no payment count, so the draft's own totals are compared:
- * gross before refunds, and for a platform-collected month the untruncated net
- * (the stored fee columns are cut at 0).
+ * gross before refunds, and the untruncated net (the stored fee columns are
+ * cut at 0). Whether the month pays its net out comes from the plan that
+ * covered it, never from the draft's own zeros (review MINOR-3): a
+ * merchant-collected (byo) month must have paid out nothing.
  */
 async function assertSettlementPaymentsUnchanged(
-  tx: Pick<Prisma.TransactionClient, "paymentTransaction" | "refundRecord">,
+  tx: Pick<Prisma.TransactionClient, "paymentTransaction" | "refundRecord" | "vendorSubscription">,
   settlement: Pick<Settlement, "vendorId" | "monthKey"> & LockedAmounts,
 ) {
   const { vendorId, monthKey } = settlement;
-  const [payments, refunds] = await Promise.all([
+  const range = monthRange(monthKey);
+  const [plan, payments, refunds] = await Promise.all([
+    settlementMonthPlan(tx, vendorId, range),
     tx.paymentTransaction.aggregate({
       where: {
         vendorId,
         status: { in: SETTLED_PAYMENT_STATUSES },
-        AND: [SETTLEMENT_REVENUE_TRANSACTION_WHERE, settlementMonthPaymentWhere(monthKey, monthRange(monthKey))],
+        AND: [SETTLEMENT_REVENUE_TRANSACTION_WHERE, settlementMonthPaymentWhere(monthKey, range)],
       },
       _sum: { grossAmountCents: true, gatewayFeeCents: true, platformFeeCents: true },
     }),
@@ -254,11 +259,45 @@ async function assertSettlementPaymentsUnchanged(
     throw new SettlementInputsChangedError();
   }
   const settledNetCents = amount("payoutableAmountCents") - amount("carriedInCents");
-  // A merchant-collected (byo) month stores no net and no fee: its fees are never settled.
-  if (settledNetCents === 0 && amount("paymentGatewayFeeCents") === 0 && amount("transactionServiceFeeCents") === 0) return;
   const feeCents = (payments._sum.gatewayFeeCents ?? 0) - (refunds._sum.gatewayFeeRefundCents ?? 0)
     + (payments._sum.platformFeeCents ?? 0) - (refunds._sum.platformFeeRefundCents ?? 0);
-  if (settledNetCents !== amount("grossRevenueCents") - feeCents) throw new SettlementInputsChangedError();
+  const netCents = platformCollects(plan) ? amount("grossRevenueCents") - feeCents : 0;
+  if (settledNetCents !== netCents) throw new SettlementInputsChangedError();
+}
+
+export class SettlementCarrySourceOpenError extends Error {
+  readonly code = "carry_source_unlocked" as const;
+
+  constructor() {
+    super("carry_source_unlocked");
+    this.name = "SettlementCarrySourceOpenError";
+  }
+}
+
+/**
+ * A20-11 round 2 (review MAJOR-1, case 3): the earlier months, oldest first,
+ * whose negative balance this month deducts while they are not locked yet.
+ * Locking this month first would freeze a deduction its source could still
+ * change, and the source could then never be generated again
+ * (`carry_forward_target_locked`). The settlements page lists them.
+ */
+export async function openCarrySourceMonths(
+  tx: Pick<Prisma.TransactionClient, "settlement" | "settlementAdjustmentLedgerEntry">,
+  settlement: Pick<Settlement, "vendorId" | "monthKey">,
+) {
+  const carries = await tx.settlementAdjustmentLedgerEntry.findMany({
+    where: { vendorId: settlement.vendorId, kind: NEGATIVE_BALANCE_CARRY_FORWARD, targetMonthKey: settlement.monthKey, amountCents: { not: 0 } },
+    select: { sourceMonthKey: true },
+    orderBy: { sourceMonthKey: "asc" },
+  });
+  if (carries.length === 0) return [];
+  const sources = carries.map((carry) => carry.sourceMonthKey);
+  const locked = await tx.settlement.findMany({
+    where: { vendorId: settlement.vendorId, monthKey: { in: sources }, lockedAt: { not: null } },
+    select: { monthKey: true },
+  });
+  const lockedMonths = new Set(locked.map((source) => source.monthKey));
+  return sources.filter((monthKey) => !lockedMonths.has(monthKey));
 }
 
 export class SettlementMonthNotEndedError extends Error {
@@ -358,7 +397,8 @@ export async function openOversoldRefundsBlockingLock(
 
 /**
  * Every check a settlement must pass inside its Serializable lock
- * transaction: the month is over (A20-11), unchanged refunds and carries
+ * transaction: the month is over (A20-11), every earlier month whose negative
+ * balance it deducts is locked (A20-11 round 2), unchanged refunds and carries
  * (F-039) and payments (A20-11), and every oversold refund that this month
  * could pay out already booked (A9-01).
  */
@@ -367,6 +407,7 @@ export async function assertSettlementLockable(
   settlement: Pick<Settlement, "vendorId" | "monthKey"> & LockedAmounts,
 ) {
   if (!settlementMonthEnded(settlement.monthKey, new Date())) throw new SettlementMonthNotEndedError();
+  if ((await openCarrySourceMonths(tx, settlement)).length > 0) throw new SettlementCarrySourceOpenError();
   await assertSettlementInputsUnchanged(tx, settlement);
   await assertSettlementPaymentsUnchanged(tx, settlement);
   if (await openOversoldRefundsBlockingLock(tx, settlement) > 0) throw new SettlementOversoldRefundPendingError();
@@ -375,6 +416,7 @@ export async function assertSettlementLockable(
 /** The settlements page error code of a refused lock, or null for any other error. */
 export function settlementLockErrorCode(error: unknown) {
   if (error instanceof SettlementMonthNotEndedError) return error.code;
+  if (error instanceof SettlementCarrySourceOpenError) return error.code;
   if (error instanceof SettlementInputsChangedError) return "stale_settlement" as const;
   if (error instanceof SettlementOversoldRefundPendingError) return "oversold_refund_pending" as const;
   return null;
@@ -382,14 +424,14 @@ export function settlementLockErrorCode(error: unknown) {
 
 /**
  * Where a refused lock returns: the settlements page with the error code of
- * `settlementLockErrorCode`. A lock refused over open oversold refunds also
- * names the settlement, so the page can list the work items that block it
- * (review MINOR-1). Call only when `settlementLockErrorCode(error)` is not null.
+ * `settlementLockErrorCode`. A lock refused over open oversold refunds or
+ * an unlocked earlier month also names the settlement, so the page can list
+ * what blocks it (review MINOR-1). Call only when `settlementLockErrorCode(error)` is not null.
  */
 export function settlementLockErrorRedirect(error: unknown, settlementId: string) {
   const code = settlementLockErrorCode(error);
   if (!code) return "/admin/billing/settlements";
   const params = new URLSearchParams({ error: code });
-  if (code === "oversold_refund_pending") params.set("settlement", settlementId);
+  if (code === "oversold_refund_pending" || code === "carry_source_unlocked") params.set("settlement", settlementId);
   return `/admin/billing/settlements?${params.toString()}`;
 }

@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { platformCollectsSql } from "@/lib/settlement-plan";
 
 /** Order numbers shown per group; the count and the amount always cover every payment. */
 export const LATE_PAYMENT_ORDER_NUMBER_LIMIT = 20;
@@ -12,6 +13,8 @@ export type LateSettlementPayments = {
   /** Before fees and refunds. */
   grossAmountCents: number;
   orderNumbers: string[];
+  /** The settlement month is one the merchant collects itself (byo): the platform pays nothing out for it. */
+  merchantCollected: boolean;
 };
 
 const groupKey = (vendorId: string, monthKey: string) => `${vendorId}:${monthKey}`;
@@ -23,21 +26,22 @@ const groupKey = (vendorId: string, monthKey: string) => `${vendorId}:${monthKey
  */
 export async function readLateSettlementPayments(db: Pick<PrismaClient, "$queryRaw">, scope: { vendorId: string } | "all-vendors") {
   const rows = await db.$queryRaw<Array<{
-    vendorId: string; settlementMonthKey: string; paidMonthKey: string; paymentCount: number; grossAmountCents: bigint; orderNumbers: string[] | null;
+    vendorId: string; settlementMonthKey: string; paidMonthKey: string; paymentCount: number; grossAmountCents: bigint; orderNumbers: string[] | null; platformCollects: boolean;
   }>>`
-    SELECT "vendorId", "settlementMonthKey", to_char("occurredAt", 'YYYY-MM') AS "paidMonthKey",
+    SELECT late.*, ${platformCollectsSql(Prisma.sql`late."vendorId"`, Prisma.sql`late."settlementMonthKey"`)} AS "platformCollects"
+    FROM (SELECT "vendorId", "settlementMonthKey", to_char("occurredAt", 'YYYY-MM') AS "paidMonthKey",
            count(*)::int AS "paymentCount", sum("grossAmountCents")::bigint AS "grossAmountCents",
            (array_agg("orderNumber" ORDER BY "occurredAt", "id") FILTER (WHERE "orderNumber" IS NOT NULL))[1:${Prisma.raw(String(LATE_PAYMENT_ORDER_NUMBER_LIMIT))}] AS "orderNumbers"
     FROM "PaymentTransaction"
     WHERE "settlementMonthKey" IS NOT NULL
       ${scope === "all-vendors" ? Prisma.empty : Prisma.sql`AND "vendorId" = ${scope.vendorId}`}
-    GROUP BY 1, 2, 3
+    GROUP BY 1, 2, 3) late
     ORDER BY 1, 2, 3
   `;
   const byMonth = new Map<string, LateSettlementPayments[]>();
-  for (const { vendorId, settlementMonthKey, ...row } of rows) {
+  for (const { vendorId, settlementMonthKey, platformCollects, ...row } of rows) {
     const key = groupKey(vendorId, settlementMonthKey);
-    byMonth.set(key, [...byMonth.get(key) ?? [], { ...row, grossAmountCents: ledgerCentsToNumber(row.grossAmountCents), orderNumbers: row.orderNumbers ?? [] }]);
+    byMonth.set(key, [...byMonth.get(key) ?? [], { ...row, grossAmountCents: ledgerCentsToNumber(row.grossAmountCents), orderNumbers: row.orderNumbers ?? [], merchantCollected: platformCollects === false }]);
   }
   return (settlement: { vendorId: string; monthKey: string }) => byMonth.get(groupKey(settlement.vendorId, settlement.monthKey)) ?? [];
 }

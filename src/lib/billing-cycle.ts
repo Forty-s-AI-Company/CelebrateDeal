@@ -1,4 +1,5 @@
 import { Prisma, type Invoice, type Settlement } from "@prisma/client";
+import { writeAuditLogInTransaction } from "@/lib/audit";
 import {
   calculateSettlement,
   invoiceNumber,
@@ -15,6 +16,7 @@ import {
   SettlementInputsChangedError,
   settleNetPayable,
 } from "@/lib/settlement-period";
+import { DEFAULT_BILLING_CYCLE_DAY, MissingSubscriptionError } from "@/lib/settlement-plan";
 import { upsertUsageSnapshot } from "@/lib/usage-estimation";
 
 const TERMINAL_INVOICE_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
@@ -33,14 +35,14 @@ const INVOICE_AMOUNT_FIELDS = [
 export type BillingCycleErrorCode =
   | "invalid_month"
   | "missing_vendor"
+  | "missing_subscription"
   | "locked"
   | "negative_payout"
   | "conflict"
   | "stream_reconciliation_required"
   | "unsupported_currency"
   | "unclassified_payment_purpose"
-  | "carry_forward_target_locked"
-  | "terminal_invoice_amount_conflict";
+  | "carry_forward_target_locked";
 
 /**
  * Domain errors are intentionally finite so server actions and jobs can map
@@ -93,12 +95,25 @@ export function invoiceAmountsMatch(
   return INVOICE_AMOUNT_FIELDS.every((field) => invoice[field] === expected[field]);
 }
 
+/** The invoice amounts a paid or refunded invoice keeps although the month now adds up to something else. */
+export type InvoiceDifference = Partial<Record<typeof INVOICE_AMOUNT_FIELDS[number], { invoice: number; calculated: number }>>;
+
+function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot): InvoiceDifference | null {
+  if (invoiceAmountsMatch(invoice, expected)) return null;
+  return Object.fromEntries(INVOICE_AMOUNT_FIELDS
+    .filter((field) => invoice[field] !== expected[field])
+    .map((field) => [field, { invoice: invoice[field], calculated: expected[field] }]));
+}
+
 export type SettlementGenerationResult = {
   vendor: { id: string; slug: string };
   existingSettlement: Settlement | null;
   calculation: SettlementCalculation;
   settlement: Settlement;
-  invoice: Invoice;
+  /** Null when no plan covered the month: nothing is billed and an existing invoice is left as it is. */
+  invoice: Invoice | null;
+  /** Set when a paid or refunded invoice kept its amounts while the settlement was recalculated. */
+  invoiceDifference: InvoiceDifference | null;
   outcome: "created" | "updated" | "terminal_unchanged";
 };
 
@@ -109,6 +124,12 @@ export type SettlementGenerationResult = {
  * never attempts a payment-method charge. The existing invoice checkout flow
  * remains the explicit payment boundary until a provider charge contract has
  * been verified in sandbox.
+ *
+ * A20-11: a month with money can always be generated again. The plan is the
+ * one that covered the month; without one the settlement is written and no
+ * invoice is created or changed. A paid or refunded invoice never changes: the
+ * settlement keeps that invoice's plan fees, takes the new payments, refunds,
+ * payment fees and payout, and the difference is written to the audit log.
  */
 export async function generateSettlementForVendor(
   vendorId: string,
@@ -141,6 +162,7 @@ export async function generateSettlementForVendor(
       throw new BillingCycleError("stream_reconciliation_required");
     }
     if (error instanceof UnsupportedCurrencyError) throw new BillingCycleError("unsupported_currency");
+    if (error instanceof MissingSubscriptionError) throw new BillingCycleError("missing_subscription");
     if (error instanceof UnclassifiedPaymentPurposeError) throw new BillingCycleError("unclassified_payment_purpose");
     throw error;
   }
@@ -163,7 +185,7 @@ export async function generateSettlementForVendor(
   } as const;
   const expectedInvoiceAmounts = invoiceAmountSnapshot(calculation);
   const invoiceNo = invoiceNumber(vendor.slug, monthKey, vendorId);
-  const billingCycleDay = calculation.subscription?.billingCycleDay ?? 5;
+  const billingCycleDay = calculation.subscription?.billingCycleDay ?? DEFAULT_BILLING_CYCLE_DAY;
 
   try {
     const result = await db.$transaction(async (tx) => {
@@ -211,7 +233,28 @@ export async function generateSettlementForVendor(
         payableCents: calculation.payoutableAmountCents,
         adjustmentCents: adjustmentAmountCents,
       });
-      const amounts = { ...calculatedAmounts, finalPayoutAmountCents, carriedOutCents };
+
+      const currentInvoice = await tx.invoice.findUnique({ where: { invoiceNumber: invoiceNo } });
+      // The invoice number is derived from this vendor, but a (vanishingly
+      // unlikely) collision must never let one vendor's run rewrite another
+      // vendor's invoice.
+      if (currentInvoice && currentInvoice.vendorId !== vendorId) {
+        throw new BillingCycleError("conflict");
+      }
+      const paidInvoice = calculation.subscription && currentInvoice && isTerminalInvoiceStatus(currentInvoice.status) ? currentInvoice : null;
+      const invoiceDifference = paidInvoice ? invoiceDifferenceOf(paidInvoice, expectedInvoiceAmounts) : null;
+      const amounts = {
+        ...calculatedAmounts,
+        // Not the transaction service fee: the payout deducts what the payments recorded.
+        ...(paidInvoice ? {
+          monthlyFeeCents: paidInvoice.monthlyFeeCents,
+          overflowFeeCents: paidInvoice.overflowFeeCents,
+          paymentServiceFeeCents: paidInvoice.paymentServiceFeeCents,
+          affiliateManagementFeeCents: paidInvoice.affiliateManagementFeeCents,
+        } : {}),
+        finalPayoutAmountCents,
+        carriedOutCents,
+      };
 
       let settlement;
       if (existingSettlement) {
@@ -234,24 +277,26 @@ export async function generateSettlementForVendor(
         });
       }
 
-      const currentInvoice = await tx.invoice.findUnique({ where: { invoiceNumber: invoiceNo } });
-      // The invoice number is derived from this vendor, but a (vanishingly
-      // unlikely) collision must never let one vendor's run rewrite another
-      // vendor's invoice.
-      if (currentInvoice && currentInvoice.vendorId !== vendorId) {
-        throw new BillingCycleError("conflict");
+      const outcome = existingSettlement ? "updated" as const : "created" as const;
+      if (!calculation.subscription) return { settlement, invoice: null, invoiceDifference, outcome };
+      if (paidInvoice && invoiceDifference) {
+        await writeAuditLogInTransaction(tx, {
+          vendorId,
+          actorLabel: "settlement_generation",
+          action: "settlement_paid_invoice_kept",
+          targetType: "Settlement",
+          targetId: settlement.id,
+          after: { monthKey, invoiceId: paidInvoice.id, invoiceStatus: paidInvoice.status, difference: invoiceDifference },
+        });
+        return { settlement, invoice: paidInvoice, invoiceDifference, outcome: "terminal_unchanged" as const };
       }
       // A6: the deadline counts from the invoice's first creation (its
       // createdAt never changes, so regeneration never moves the deadline)
       // and is never earlier than the month's scheduled deadline.
       const dueAt = invoicePaymentDeadline(monthKey, billingCycleDay, currentInvoice?.createdAt ?? now);
-      if (currentInvoice && isTerminalInvoiceStatus(currentInvoice.status)) {
-        if (!invoiceAmountsMatch(currentInvoice, expectedInvoiceAmounts)) {
-          throw new BillingCycleError("terminal_invoice_amount_conflict");
-        }
-
-        const invoice = await tx.invoice.update({ where: { id: currentInvoice.id }, data: { dueAt } });
-        return { settlement, invoice, outcome: "terminal_unchanged" as const };
+      if (paidInvoice) {
+        const invoice = await tx.invoice.update({ where: { id: paidInvoice.id }, data: { dueAt } });
+        return { settlement, invoice, invoiceDifference, outcome: "terminal_unchanged" as const };
       }
 
       let invoice = await tx.invoice.upsert({
@@ -299,7 +344,7 @@ export async function generateSettlementForVendor(
         }
       }
 
-      return { settlement, invoice, outcome: existingSettlement ? "updated" as const : "created" as const };
+      return { settlement, invoice, invoiceDifference, outcome };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     return { vendor, existingSettlement, calculation, ...result };
