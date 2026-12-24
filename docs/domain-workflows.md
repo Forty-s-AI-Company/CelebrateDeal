@@ -435,7 +435,7 @@
 
 - **入帳**：回呼、重送、補單（reconcile）、webhook 重試與管理員重新入帳都走 `upsertAffiliateCommission`，有快照就用快照的比例（0% 也算，之後調高或重送都不補發），並以「目前 vendor＋快照的 `affiliateId`」找推廣者；推廣碼之後改名或換人使用，仍付給結帳時的推廣者。計算基礎不變（折扣後實付金額）。
 - **付款前停用推廣者**：沿用課程既有規則，不建立佣金、付款照常完成（與一般商品「凍結後仍付」不同，和講師／團隊推廣者分潤要求推廣者仍有效一致）。
-- **舊結帳**（沒有快照，或快照無法解析）：維持付款時以推廣碼讀目前比例，不失敗、也不當成 0%。
+- **舊結帳**（沒有快照，或快照無法解析）：維持付款時以推廣碼讀目前比例，不失敗、也不當成 0%。有存快照卻無法解析時，付款提交後另送一筆 `captureOperationalError`（fingerprint `payment-affiliate-commission-snapshot-unreadable`，不含 metadata 與個資）；沒有快照的舊結帳不告警。
 - **退款與拒付**：只看已入帳佣金列的比例與金額，不讀快照。課程講師與團隊推廣者分潤（`coursePolicySnapshot`）和平台推薦佣金都不受影響。
 - 回歸：`src/app/api/payments/checkout/route.course-commission-rate.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`（PAY-10 兩案）。
 

@@ -19,7 +19,7 @@ import {
   appendCourseDisputeLedgerEntry,
 } from "@/lib/course-commission-accounting";
 import { calculateCourseAllocationPlan } from "@/lib/course-commission";
-import { affiliateCommissionSnapshotFromMetadata, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
+import { affiliateCommissionSnapshotFromMetadata, hasUnreadableAffiliateCommissionSnapshot, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
 import { coursePolicySnapshotFromMetadata } from "@/lib/course-policy-snapshot";
 import {
   applyPaymentRefundAccounting,
@@ -1400,6 +1400,27 @@ function alertOversoldPayment(provider: string, recording: OversoldRecording) {
   }
 }
 
+/**
+ * PAY-10: a course checkout's stored promoter snapshot could not be read, so
+ * its commission used the rate at payment time. Called after the commit.
+ * Finance opens the event for the rest: no metadata, promoter or buyer value
+ * is sent.
+ */
+function alertUnreadableCommissionSnapshot(payload: PaymentWebhookPayloadInput, transaction: PaymentTransaction, webhookEventId: string | undefined) {
+  if (payload.eventType !== "paid" || transaction.status !== "paid" || !hasUnreadableAffiliateCommissionSnapshot(transaction.metadata)) return;
+  try {
+    captureOperationalError(new Error("Checkout commission snapshot is unreadable"), {
+      source: "payment_webhook",
+      operation: "affiliate_commission_snapshot_unreadable",
+      provider: payload.provider,
+      status: "payment_time_rate_used",
+      webhookEventId,
+    }, { level: "error", fingerprint: ["payment-affiliate-commission-snapshot-unreadable"] });
+  } catch {
+    // The alert never changes the committed payment or the response.
+  }
+}
+
 async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, event?: WebhookEvent, expectedScope?: PaymentWebhookExpectedScope) {
   const db = getDb();
   const { vendor, existingTransaction } = await resolveWebhookScope(payload);
@@ -1752,6 +1773,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
 
   // Step T: one alert per payment, only for the attempt that first recorded it.
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
+  if (!oversoldPayment) alertUnreadableCommissionSnapshot(payload, transaction, event?.id);
 
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An

@@ -266,6 +266,34 @@ async function checkout(t: Tenant, options: { ageMs?: number; productId?: string
 }
 type Checkout = Awaited<ReturnType<typeof checkout>>;
 
+/** A course product with an active delivery: its orders have no merchant plan snapshot (PAY-10). */
+async function courseProduct(vendorId: string) {
+  const product = await db.product.create({
+    data: { vendorId, name: "合成課程", slug: `course-${randomUUID()}`, priceCents: PRICE_CENTS, currency: "TWD", inventory: 5, isActive: true, commerceDomain: "course", fulfillmentType: "course", fulfillmentTypeConfirmed: true },
+  });
+  const delivery = validateProductDeliveryDraft({
+    fulfillmentType: "course", isActive: true, title: "合成課程入口", destinationUrl: "https://delivery.example.com/course/reconcile",
+    instructions: "付款後從學員中心進入。", hostConfirmed: true,
+  })!;
+  const allowlist = await db.vendorDeliveryUrlAllowlist.create({
+    data: { vendorId, hostname: delivery.destinationHostname!, pathPrefix: delivery.destinationPathPrefix!, allowQuery: false, status: "active" },
+  });
+  const configId = randomUUID();
+  await db.productDeliveryConfig.create({
+    data: {
+      id: configId, vendorId, productId: product.id, allowlistId: allowlist.id, revision: 1, status: "active", fulfillmentType: "course",
+      deliveryKind: delivery.deliveryKind, title: delivery.title,
+      ...protectProductDeliveryConfig(delivery, { vendorId, productId: product.id, configId, revision: 1 }), activatedAt: new Date(),
+    },
+  });
+  return product;
+}
+/** A course checkout whose promoter rate the checkout route froze at 10%. */
+async function courseCheckout(t: Tenant) {
+  const product = await courseProduct(t.vendor.id);
+  return checkout(t, { productId: product.id, metadata: { affiliateCommissionSnapshot: { affiliateId: t.affiliate.id, commissionRateBps: 1_000 } } });
+}
+
 function reconcile(options: Parameters<typeof runPendingPaymentReconciliation>[0] = {}) {
   return runPendingPaymentReconciliation(options);
 }
@@ -395,7 +423,7 @@ describe("PayUni pending-payment reconciler (A-2 05)", () => {
 
   it("books the promoter rate frozen at checkout, not the current one, for a course checkout (PAY-10)", async () => {
     const t = await tenant("frozen-rate");
-    const c = await checkout(t, { metadata: { affiliateCommissionSnapshot: { affiliateId: t.affiliate.id, commissionRateBps: 1_000 } } });
+    const c = await courseCheckout(t);
     await db.affiliate.update({ where: { id: t.affiliate.id }, data: { commissionRateBps: 3_000 } });
     provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
 
@@ -1070,9 +1098,9 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(await db.auditLog.count({ where: { targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } } })).toBe(2);
   });
 
-  it("re-books with the promoter rate frozen at checkout when an administrator recovers it (PAY-10)", async () => {
+  it("re-books a course checkout with its frozen promoter rate when an administrator recovers it (PAY-10)", async () => {
     const t = await tenant("exhausted-frozen-rate");
-    const c = await checkout(t, { metadata: { affiliateCommissionSnapshot: { affiliateId: t.affiliate.id, commissionRateBps: 1_000 } } });
+    const c = await courseCheckout(t);
     const exhausted = await exhaustPaidNotify(c);
     await db.affiliate.update({ where: { id: t.affiliate.id }, data: { commissionRateBps: 3_000 } });
 

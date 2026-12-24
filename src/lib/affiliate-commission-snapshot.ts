@@ -29,6 +29,8 @@ export function affiliateCommissionSnapshotForCheckout(
   return AffiliateCommissionSnapshotSchema.parse(promoter);
 }
 
+const SNAPSHOT_KEY = "affiliateCommissionSnapshot";
+
 /**
  * Null for checkouts created before the snapshot existed (or an unreadable
  * value): the caller then reads the rate at payment time, as it always did, so
@@ -36,6 +38,13 @@ export function affiliateCommissionSnapshotForCheckout(
  */
 export function affiliateCommissionSnapshotFromMetadata(metadata: unknown): AffiliateCommissionSnapshot | null {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
-  const parsed = AffiliateCommissionSnapshotSchema.safeParse((metadata as Record<string, unknown>).affiliateCommissionSnapshot);
+  const parsed = AffiliateCommissionSnapshotSchema.safeParse((metadata as Record<string, unknown>)[SNAPSHOT_KEY]);
   return parsed.success ? parsed.data : null;
+}
+
+/** True only when the key is stored but cannot be read; an older checkout without the key is normal. */
+export function hasUnreadableAffiliateCommissionSnapshot(metadata: unknown) {
+  return Boolean(metadata) && typeof metadata === "object" && !Array.isArray(metadata)
+    && Object.hasOwn(metadata as object, SNAPSHOT_KEY)
+    && affiliateCommissionSnapshotFromMetadata(metadata) === null;
 }

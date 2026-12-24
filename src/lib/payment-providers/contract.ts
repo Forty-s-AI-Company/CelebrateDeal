@@ -27,8 +27,9 @@ export const PaymentWebhookPayload = z.object({
   platformFeeRefundCents: z.number().int().nonnegative().default(0),
   refundReason: z.string().optional(),
   disputeCaseId: z.string().trim().min(1).optional(),
-  // No referralCode/commissionRateBps: attribution and rates come only from the
-  // server-created checkout transaction and the stored affiliate (F-048).
+  // No referralCode/commissionRateBps: attribution and rates come only from
+  // server records (F-048): the terms frozen at checkout, or the stored
+  // affiliate for older checkouts without a snapshot (PAY-10).
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 

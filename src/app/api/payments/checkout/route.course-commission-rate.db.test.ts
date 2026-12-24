@@ -2,11 +2,14 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { issueBuyerSupportGrant } from "@/lib/buyer-support-access";
 import { CHECKOUT_ADMISSION_COOKIE } from "@/lib/checkout-admission";
 import { getDb } from "@/lib/db";
 import { createDiscountCode, parseDiscountCodeForm } from "@/lib/discount-code-admin";
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
+import { publishMerchantAffiliatePolicy } from "@/lib/merchant-affiliate-policy-service";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
+import { issuePostPurchaseCheckoutToken } from "@/lib/post-purchase-upsell";
 import { protectProductDeliveryConfig, validateProductDeliveryDraft } from "@/lib/product-delivery";
 import { encodeAttributionCookie } from "@/lib/team-funnel-attribution";
 import { retryWebhookEvent } from "@/lib/webhook-retry";
@@ -16,7 +19,12 @@ import { POST as checkout } from "./route";
 // PAY-10: a course order's promoter commission uses the rate of the checkout,
 // not the rate when the payment is booked. Admission, checkout, order, paid
 // and refund events, commissions and ledger rows are real on PostgreSQL; only
-// the per-IP limiter, outbound mail and e-invoicing are isolated. Synthetic data.
+// the per-IP limiter, outbound mail, e-invoicing and alerts are isolated. Synthetic data.
+const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
+vi.mock("@/lib/monitoring", async (original) => ({
+  ...await original<typeof import("@/lib/monitoring")>(),
+  captureOperationalError: monitoring.captureOperationalError,
+}));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 vi.mock("@/lib/commerce-order-email", () => ({ ensureCommerceOrderPaidDelivery: vi.fn() }));
 vi.mock("@/lib/taiwan-electronic-invoice", () => ({ reconcileElectronicInvoiceAfterPayment: vi.fn() }));
@@ -31,6 +39,7 @@ const shipping = { recipientName: "合成買家", phone: "0912345678", countryCo
   administrativeArea: "台北市", locality: "中正區", addressLine1: "合成測試路 1 號" };
 
 beforeEach(() => {
+  monitoring.captureOperationalError.mockReset();
   vi.stubEnv("CSRF_SECRET", "synthetic-course-commission-rate-db-secret-over-32-bytes");
   vi.stubEnv("PAYMENT_PROVIDER", "demo");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", ORIGIN);
@@ -89,10 +98,11 @@ function post(path: string, body: unknown, cookie: string) {
     headers: { origin: ORIGIN, "content-type": "application/json", "x-celebratedeal-client": "web", cookie } });
 }
 
-type BuyInput = { vendorId: string; productId: string; cookie: string; physical?: boolean; orderBumpProductId?: string; discountCode?: string; extra?: Record<string, unknown> };
+type BuyInput = { vendorId: string; productId: string; cookie: string; physical?: boolean; orderBumpProductId?: string; discountCode?: string; postPurchaseToken?: string; extra?: Record<string, unknown> };
 
 async function admit(input: BuyInput) {
-  const response = await admitCheckout(post("/api/payments/checkout/admission", { vendorId: input.vendorId, productId: input.productId }, input.cookie));
+  const response = await admitCheckout(post("/api/payments/checkout/admission", { vendorId: input.vendorId, productId: input.productId,
+    ...(input.postPurchaseToken ? { postPurchaseToken: input.postPurchaseToken } : {}) }, input.cookie));
   expect(response.status).toBe(200);
   const body = await response.json() as { admissionToken: string; idempotencyKey: string };
   const session = response.cookies.get(CHECKOUT_ADMISSION_COOKIE)!;
@@ -106,6 +116,7 @@ function send(input: BuyInput, admission: Awaited<ReturnType<typeof admit>>) {
     ...(input.physical ? { shipping } : {}),
     ...(input.orderBumpProductId ? { orderBump: { productId: input.orderBumpProductId } } : {}),
     ...(input.discountCode ? { discountCode: input.discountCode } : {}),
+    ...(input.postPurchaseToken ? { postPurchaseToken: input.postPurchaseToken } : {}),
     ...input.extra,
   }, `${admission.sessionCookie}; ${input.cookie}`));
 }
@@ -353,17 +364,40 @@ describe("checkouts without a usable snapshot", () => {
 
     await expectPaid(payment);
     expect(await booked(payment)).toEqual([[t.promoter.id, 3_000, 30_000, "pending"]]);
+    expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
   });
 
-  it("falls back to the rate at payment time instead of failing on an unreadable snapshot", async () => {
+  it("falls back to the rate at payment time and alerts, without failing, on an unreadable snapshot", async () => {
     const t = await tenant(1_000);
     const payment = await buyCourse(t);
-    await storeSnapshot(payment, { affiliateId: t.promoter.id, commissionRateBps: 10_001 });
+    // For example a field a newer release added, read by an older release after a rollback.
+    await storeSnapshot(payment, { affiliateId: t.promoter.id, commissionRateBps: 1_000, addedLater: "value" });
+    await setRate(t.promoter.id, 3_000);
 
     await processPaymentWebhook(paidEvent(payment));
 
     await expectPaid(payment);
-    expect(await booked(payment)).toEqual([[t.promoter.id, 1_000, 10_000, "pending"]]);
+    expect(await booked(payment)).toEqual([[t.promoter.id, 3_000, 30_000, "pending"]]);
+    expect(monitoring.captureOperationalError).toHaveBeenCalledTimes(1);
+    const [error, context, options] = monitoring.captureOperationalError.mock.calls[0]!;
+    expect((error as Error).message).toBe("Checkout commission snapshot is unreadable");
+    expect(context).toEqual({ source: "payment_webhook", operation: "affiliate_commission_snapshot_unreadable", provider: "demo",
+      status: "payment_time_rate_used", webhookEventId: undefined });
+    expect(options).toEqual({ level: "error", fingerprint: ["payment-affiliate-commission-snapshot-unreadable"] });
+  });
+
+  it("completes the payment without a commission when the snapshot has no referral code beside it", async () => {
+    const t = await tenant(1_000);
+    const payment = await buyCourse(t);
+    const metadata = { ...metadataOf(payment) };
+    delete metadata.referralCode;
+    await db.paymentTransaction.update({ where: { id: payment.id }, data: { metadata: metadata as Prisma.InputJsonObject } });
+
+    await processPaymentWebhook(paidEvent(payment));
+
+    await expectPaid(payment);
+    expect(await booked(payment)).toEqual([]);
+    expect(await ledger(payment)).toEqual([]);
   });
 });
 
@@ -426,6 +460,51 @@ describe("tenant and product boundaries", () => {
     await processPaymentWebhook(paidEvent(payment));
 
     expect(await booked(payment)).toEqual([[t.promoter.id, 1_000, 15_000, "pending"]]);
+  });
+
+  it("keeps a mixed order on the promoter's own rate while a tiered goods policy is active", async () => {
+    const t = await tenant(1_000);
+    await db.vendor.update({ where: { id: t.vendor.id }, data: { enabledFeatureModules: { push: "affiliate_program" } } });
+    const owner = await db.user.create({ data: { name: "合成擁有者", email: `${randomUUID()}@example.test`, passwordHash: "disposable-test-only",
+      memberships: { create: { vendorId: t.vendor.id, role: "owner", status: "active" } } } });
+    userIds.push(owner.id);
+    await publishMerchantAffiliatePolicy(db, { vendorId: t.vendor.id, userId: owner.id }, { expectedRevision: 0,
+      terms: { schemaVersion: 1, currency: "TWD", maxTotalBps: 10_000, tiers: [{ minQuantity: 1, maxQuantity: null, rateBps: 2_500 }], uplines: [], productOverrides: [] } });
+    const goods = await merchantProduct(t.vendor.id, 50_000);
+    const mixed = await buyCourse(t, { productId: goods.id, orderBumpProductId: t.course.id, physical: true });
+    const goodsOnly = await buyCourse(t, { productId: goods.id, physical: true });
+    await setRate(t.promoter.id, 3_000);
+
+    await processPaymentWebhook(paidEvent(mixed));
+    await processPaymentWebhook(paidEvent(goodsOnly));
+
+    expect(await booked(mixed)).toEqual([[t.promoter.id, 1_000, 15_000, "pending"]]);
+    // Control: the active policy does apply to goods.
+    expect(await booked(goodsOnly)).toEqual([[t.promoter.id, 2_500, 12_500, "pending"]]);
+  });
+
+  it("freezes a course bought as a post-purchase upgrade and pays on the amount after the credit", async () => {
+    const t = await tenant(1_000);
+    const source = await db.product.update({ where: { id: (await merchantProduct(t.vendor.id, 10_000)).id }, data: { upsellProductId: t.course.id, upsellDiscountCents: 500 } });
+    const { cookie } = await clickThrough(t.promoter);
+    const sourcePayment = await buy({ vendorId: t.vendor.id, productId: source.id, cookie, physical: true });
+    await processPaymentWebhook(paidEvent(sourcePayment));
+    const order = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: t.vendor.id, primaryPaymentTransactionId: sourcePayment.id } });
+    const support = await issueBuyerSupportGrant(db, { vendorId: t.vendor.id, orderId: order.id, request: new Request(`${ORIGIN}/synthetic`) });
+    const grant = await db.buyerSupportOrderGrant.findUniqueOrThrow({ where: { vendorId_orderId: { vendorId: t.vendor.id, orderId: order.id } } });
+    // NT$1,000 course − NT$100 already paid − NT$5 upgrade discount.
+    const postPurchaseToken = issuePostPurchaseCheckoutToken({ grantId: grant.id, orderId: order.id, vendorId: t.vendor.id,
+      sourceProductId: source.id, productId: t.course.id, kind: "upsell", amountCents: 89_500 });
+    const payment = await buy({ vendorId: t.vendor.id, productId: t.course.id, postPurchaseToken, cookie: `${support.name}=${support.value}; ${cookie}` });
+    expect(payment.grossAmountCents).toBe(89_500);
+    expect(metadataOf(payment)[SNAPSHOT_KEY]).toEqual({ affiliateId: t.promoter.id, commissionRateBps: 1_000 });
+    await setRate(t.promoter.id, 3_000);
+
+    await processPaymentWebhook(paidEvent(payment));
+
+    await expectPaid(payment);
+    expect(await booked(payment)).toEqual([[t.promoter.id, 1_000, 8_950, "pending"]]);
+    expect(await booked(sourcePayment)).toEqual([[t.promoter.id, 1_000, 1_000, "pending"]]);
   });
 
   it("leaves an ordinary goods checkout on its merchant plan snapshot only", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { affiliateCommissionSnapshotForCheckout, affiliateCommissionSnapshotFromMetadata } from "./affiliate-commission-snapshot";
+import { affiliateCommissionSnapshotForCheckout, affiliateCommissionSnapshotFromMetadata, hasUnreadableAffiliateCommissionSnapshot } from "./affiliate-commission-snapshot";
 
 const promoter = { affiliateId: "affiliate-1", commissionRateBps: 1_000 };
 const course = { commerceDomain: "course" };
@@ -35,7 +35,17 @@ describe("affiliateCommissionSnapshotFromMetadata", () => {
     { affiliateCommissionSnapshot: { ...promoter, commissionRateBps: -1 } },
     { affiliateCommissionSnapshot: { ...promoter, commissionRateBps: 12.5 } },
     { affiliateCommissionSnapshot: { ...promoter, extra: true } },
-  ])("treats %j as an older checkout without a snapshot", (metadata) => {
+  ])("returns null for %j", (metadata) => {
     expect(affiliateCommissionSnapshotFromMetadata(metadata)).toBeNull();
+  });
+});
+
+describe("hasUnreadableAffiliateCommissionSnapshot", () => {
+  it.each([null, undefined, "text", [], {}, { referralCode: "CODE" }, { affiliateCommissionSnapshot: promoter }])("is false for %j", (metadata) => {
+    expect(hasUnreadableAffiliateCommissionSnapshot(metadata)).toBe(false);
+  });
+
+  it.each([null, "text", { affiliateId: "affiliate-1" }, { ...promoter, commissionRateBps: 10_001 }, { ...promoter, addedLater: true }])("is true for a stored %j", (snapshot) => {
+    expect(hasUnreadableAffiliateCommissionSnapshot({ affiliateCommissionSnapshot: snapshot })).toBe(true);
   });
 });
