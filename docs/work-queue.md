@@ -441,7 +441,7 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | N-1 正式站沒有核准關卡（A13-06） | ✅ 2026-12-16 owner 選 (c)，已由 #881 實作；剩 owner 設定 PRODUCTION_DEPLOY_ALLOWED_ACTORS。GitHub `Production` 環境目前**沒有** required reviewer（Team 方案＋private repo 不提供）。設定正式 secret 前要選一種：(a) 上線操作期間 repo 保持 public 並設 reviewer；(b) 升級 Enterprise；(c) workflow 限定觸發者＋確認輸入（只防誤觸，擋不住同一帳號）。AI 代理使用的是 owner 的 `gh` 登入 |
 | N-2 多餘的 repo 層級 `JOB_SECRET` | ✅ 2026-12-16 已刪除。沒有 workflow 用到、且不受分支限制；owner 確認後在 GitHub 刪除（無法復原） |
 | F-059 財務紀錄連帶刪除 | 刪商家會連帶刪付款、訂單、退款、發票、結算等；正式程式沒有刪除路徑，風險在手動 SQL 或日後的刪帳號功能。等 D-37 保存政策決定；選軟關閉則改成有財務紀錄就不能刪（約 1.5 人日） |
-| A12-02 壓力測試 | 確認測試站與正式站沒有共用 Upstash 資料庫（確認後才能把觀眾數調到 50 以上）；正式站升級方案後授權在正式規格上再壓測一次 |
+| A12-02 壓力測試 | 2026-12-24 查明：測試站與正式站共用同一個 Upstash 資料庫（免費方案只能有一個，owner 決定先不付費）。分支 `ai/rate-limit-env-namespace` 在限流與租約 key 加上環境區段把兩站分開；合併後才能把觀眾數調到 50 以上，但壓測仍會消耗共用的每月 50 萬次額度。正式規格壓測等方案確定後再授權 |
 | Production 部署與 migration | O-19、O-20、O-26、正式金流授權 |
 | 正式寄件網域（O-29） | owner 決定並註冊正式寄件網域，在 Resend 驗證後設定 `EMAIL_FROM`；紀錄見 `docs/launch/email-deliverability-gmail-20261217.md` |
 
