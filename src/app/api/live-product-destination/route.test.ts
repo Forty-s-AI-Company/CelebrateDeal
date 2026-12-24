@@ -22,14 +22,14 @@ beforeEach(() => {
 
 describe("POST /api/live-product-destination", () => {
   it("passes the entry clues to the resolver and answers privately", async () => {
-    const response = await POST(request({ ...scope, sourcePage: "Downline-Page", referralCode: "CODE" }));
+    const response = await POST(request({ ...scope, sourcePage: "Downline-Page", referralCode: "CODE" }, { cookie: "viewer=1" }));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ destination: { kind: "platform", productId: "product-2" } });
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("cdn-cache-control")).toBe("no-store");
-    expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith({ ...scope, sourcePageSlug: "downline-page", liveShareCode: null, referralCode: "CODE" });
+    expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith({ ...scope, cookieHeader: "viewer=1", sourcePageSlug: "downline-page", liveShareCode: null, referralCode: "CODE" });
     await POST(request({ ...scope, shareCode }));
-    expect(mocks.resolve).toHaveBeenLastCalledWith({ ...scope, sourcePageSlug: null, liveShareCode: shareCode, referralCode: null });
+    expect(mocks.resolve).toHaveBeenLastCalledWith({ ...scope, cookieHeader: null, sourcePageSlug: null, liveShareCode: shareCode, referralCode: null });
   });
 
   it("refuses a destination, a foreign origin, malformed clues and a rate-limited caller before any lookup", async () => {

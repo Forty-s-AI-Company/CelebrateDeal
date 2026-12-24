@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
+import { registrationClickCredit } from "@/lib/live-partner-entry";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { allowsLegacyAffiliateAttribution, defaultAffiliateCode } from "@/lib/live-quota-policy";
 import {
@@ -16,6 +17,7 @@ import {
   resolveTeamFunnelAttribution,
   sourcePageSlugFromRequest,
   visitorIdFromRequest,
+  type TeamFunnelAttribution,
 } from "@/lib/team-funnel-attribution";
 
 const AffiliateClickPayload = z.object({
@@ -23,6 +25,8 @@ const AffiliateClickPayload = z.object({
   liveId: z.string().nullable().optional(),
   referralCode: z.string().min(1).max(80).optional(),
   shareCode: z.string().regex(/^tls1\.[A-Za-z0-9_-]{32,155}$/u).max(160).optional(),
+  /** A21-09: no clue in the URL, but this browser's signed registration or watch-link cookie names a downline. */
+  registration: z.literal(true).optional(),
   visitorId: z.string().min(1),
   landingPath: z.string().min(1),
 });
@@ -91,20 +95,79 @@ async function resolveClickContext({
     return { invalid: true as const, referral, shareAttribution: null, shareAffiliateId: null, legacyAffiliateEnabled };
   }
 
-  const shareAffiliate = shareAttribution?.referralCode
-    ? await getDb().affiliate.findFirst({
-        where: { vendorId, code: shareAttribution.referralCode, isActive: true },
-        select: { id: true },
-      })
-    : null;
-
   return {
     invalid: false as const,
     referral,
     shareAttribution,
-    shareAffiliateId: shareAffiliate?.id ?? null,
+    shareAffiliateId: await activeAffiliateId(vendorId, shareAttribution),
     legacyAffiliateEnabled,
   };
+}
+
+/** The active affiliate behind a verified share or registration record; its code comes from the server's own rows. */
+async function activeAffiliateId(vendorId: string, attribution: TeamFunnelAttribution | null) {
+  if (!attribution?.referralCode) return null;
+  const affiliate = await getDb().affiliate.findFirst({
+    where: { vendorId, code: attribution.referralCode, isActive: true },
+    select: { id: true },
+  });
+  return affiliate?.id ?? null;
+}
+
+function clearAttribution(request: Request, response: NextResponse) {
+  response.cookies.set(ATTRIBUTION_COOKIE, "", { ...attributionCookieOptions(request), maxAge: 0 });
+  return response;
+}
+
+function refuseClick(request: Request, liveShareCode: string | null) {
+  const refused = NextResponse.json({ error: "Referral or source page is required" }, { status: 400 });
+  // An invalid share code is still a new entry: an older attribution must not outlive it.
+  return liveShareCode ? clearAttribution(request, refused) : refused;
+}
+
+function stickAttribution(request: Request, response: NextResponse, clickId: string, visitorId: string) {
+  try {
+    response.cookies.set(ATTRIBUTION_COOKIE, encodeAttributionCookie({ clickId, visitorId, issuedAt: Date.now() }), attributionCookieOptions(request));
+  } catch {
+    // A missing/invalid signing key must not break public navigation. The
+    // server click remains recorded, but no forgeable sticky cookie is sent.
+  }
+}
+
+/**
+ * A21-09: a registrant came back to the Live without a clue in the URL (a
+ * reminder's personal watch link, or the browser that verified the e-mail).
+ * The downline stored with that registration gets the click, so the checkout
+ * credits the same downline the product buttons lead to. When that downline
+ * no longer qualifies this is a direct entry, and the old attribution is
+ * cleared like the direct-entry route does.
+ */
+async function recordRegistrationClick(request: Request, input: z.infer<typeof AffiliateClickPayload>, quotaPolicy: unknown) {
+  if (!input.liveId) return refuseClick(request, null);
+  const { attribution, alreadyRecorded } = await registrationClickCredit({
+    vendorId: input.vendorId,
+    liveId: input.liveId,
+    cookieHeader: request.headers.get("cookie"),
+    quotaPolicy,
+  });
+  const response = NextResponse.json({ ok: true });
+  if (!attribution) return clearAttribution(request, response);
+  if (alreadyRecorded) return response;
+  const visitorId = visitorIdFromRequest(request);
+  const click = await getDb().affiliateClick.create({
+    data: {
+      vendorId: input.vendorId,
+      affiliateId: await activeAffiliateId(input.vendorId, attribution),
+      liveId: input.liveId,
+      referralCode: attribution.referralCode,
+      visitorId,
+      landingPath: safeLandingPath(input.landingPath),
+    },
+  });
+  await recordClickAttribution(click.id, attribution);
+  response.cookies.set(VISITOR_COOKIE, visitorId, attributionCookieOptions(request));
+  stickAttribution(request, response, click.id, visitorId);
+  return response;
 }
 
 export async function POST(request: Request) {
@@ -132,6 +195,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Live not found" }, { status: 404 });
   }
 
+  if (parsed.data.registration) return recordRegistrationClick(request, parsed.data, liveContext.quotaPolicy);
+
   const clickContext = await resolveClickContext({
     request,
     vendorId: parsed.data.vendorId,
@@ -141,9 +206,7 @@ export async function POST(request: Request) {
     sourcePageSlug,
     liveQuotaPolicy: liveContext.quotaPolicy,
   });
-  if (clickContext.invalid) {
-    return NextResponse.json({ error: "Referral or source page is required" }, { status: 400 });
-  }
+  if (clickContext.invalid) return refuseClick(request, liveShareCode);
   const visitorId = visitorIdFromRequest(request);
 
   // Keep the legacy click record even when a supplied code is unknown, but never
@@ -168,22 +231,14 @@ export async function POST(request: Request) {
   await recordClickAttribution(click.id, attribution);
 
   const response = NextResponse.json({ ok: true });
-  const cookieOptions = attributionCookieOptions(request);
-  response.cookies.set(VISITOR_COOKIE, visitorId, cookieOptions);
+  response.cookies.set(VISITOR_COOKIE, visitorId, attributionCookieOptions(request));
   // A verified Live share can carry the promoter's active affiliate identity
   // even when there is no legacy referral query. Keep that server-owned click
   // sticky for the later checkout, otherwise the lead is attributed but the
   // purchase loses the same promoter lineage.
   const stickyReferralCode = clickContext.referral?.code ?? clickContext.shareAttribution?.referralCode;
   const hasVerifiedAffiliate = Boolean(stickyReferralCode && (clickContext.referral || clickContext.shareAffiliateId));
-  if (hasVerifiedAffiliate || attribution) {
-    try {
-      response.cookies.set(ATTRIBUTION_COOKIE, encodeAttributionCookie({ clickId: click.id, visitorId, issuedAt: Date.now() }), cookieOptions);
-    } catch {
-      // A missing/invalid signing key must not break public navigation. The
-      // server click remains recorded, but no forgeable sticky cookie is sent.
-    }
-  }
+  if (hasVerifiedAffiliate || attribution) stickAttribution(request, response, click.id, visitorId);
   return response;
 }
 

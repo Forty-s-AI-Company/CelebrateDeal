@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { getDb } from "@/lib/db";
 import { parseLiveQuotaPolicy } from "@/lib/live-quota-policy";
 import { isCardBindingRequiredForVendor } from "@/lib/feature-gates";
@@ -162,9 +163,30 @@ export async function resolveTeamFunnelLiveShare(input: {
   now?: Date;
 }): Promise<ResolvedTeamFunnelLiveShare | null> {
   if (!isLiveShareCode(input.shareCode)) return null;
+  return resolveLiveShare({ tokenHash: hashTeamFunnelLiveShareCode(input.shareCode) }, input);
+}
+
+/**
+ * The share a server-owned attribution record already names by its promoter
+ * and source page (A21-09), under exactly the rules a share code meets now.
+ */
+export async function resolveTeamFunnelLiveShareOfPromoter(input: {
+  vendorId: string;
+  liveId: string;
+  sourcePageId: string;
+  promoterMembershipId: string;
+  now?: Date;
+}): Promise<ResolvedTeamFunnelLiveShare | null> {
+  return resolveLiveShare({ sourcePageId: input.sourcePageId, promoterMembershipId: input.promoterMembershipId }, input);
+}
+
+async function resolveLiveShare(
+  identity: Prisma.PartnerLiveShareWhereInput,
+  input: { vendorId: string; liveId: string; now?: Date },
+): Promise<ResolvedTeamFunnelLiveShare | null> {
   const db = getDb();
   const share = await db.partnerLiveShare.findFirst({
-    where: { vendorId: input.vendorId, liveId: input.liveId, tokenHash: hashTeamFunnelLiveShareCode(input.shareCode) },
+    where: { ...identity, vendorId: input.vendorId, liveId: input.liveId },
     select: {
       vendorId: true,
       teamId: true,

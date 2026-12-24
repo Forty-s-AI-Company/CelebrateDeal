@@ -6,7 +6,8 @@ import { retryableBusyResponse } from "@/lib/retryable-busy-response";
 import { isTransientDbBusy } from "@/lib/serializable-retry";
 
 // A21-09: the live room asks this when a viewer brought in by a downline
-// presses a product button. POST keeps the share code out of URLs and logs,
+// presses a product button; the clues are optional because the signed cookies
+// of a returning viewer already tell who brought them in. POST keeps the share code out of URLs and logs,
 // and the answer is per viewer, so it is never stored.
 const headers = { "Cache-Control": "private, no-store", "CDN-Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers });
@@ -35,6 +36,7 @@ export async function POST(request: Request) {
     return json({
       destination: await resolveLivePartnerDestination({
         ...scope,
+        cookieHeader: request.headers.get("cookie"),
         sourcePageSlug: sourcePage?.toLowerCase() ?? null,
         liveShareCode: shareCode ?? null,
         referralCode: referralCode ?? null,

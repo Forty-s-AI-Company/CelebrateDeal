@@ -70,6 +70,21 @@ describe("GET /api/live-watch-link route layer (Q-17)", () => {
     expect(cookies.some((value) => value.startsWith(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=`))).toBe(false);
   });
 
+  it("sets the partner hint site-wide for a registration a downline brought in (A21-09)", async () => {
+    const expiresAt = new Date(Date.now() + 10 * 86_400_000);
+    mocks.resolve.mockResolvedValue({
+      kind: "admit", submissionId: "s1", liveSlug: "spring-live",
+      attendanceCookie: { name: NAME, value: "lat1.payload.sig", expiresAt }, sessionHintCookie: null,
+      partnerHintCookie: { name: "celebratedeal_lph_0123456789abcdef01234567", value: "lph1.payload.sig", expiresAt },
+    });
+    const cookies = (await open("?token=lwl1.payload.sig")).headers.getSetCookie();
+    expect(cookies).toHaveLength(2);
+    expect(cookies[1]).toMatch(/^celebratedeal_lph_0123456789abcdef01234567=lph1\.payload\.sig; Path=\/;/u);
+    expect(cookies[1]).toMatch(/HttpOnly/u);
+    expect(cookies[1]).toMatch(/SameSite=lax/iu);
+    expect(cookies[1]).toMatch(/Secure/u);
+  });
+
   it("encodes the slug into a same-site path and leaves Secure off over plain http", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "http://localhost:31023");
     mocks.resolve.mockResolvedValue({ kind: "admit", submissionId: "s1", liveSlug: "春季-直播", attendanceCookie: { name: NAME, value: "v", expiresAt: new Date(Date.now() + 86_400_000) } });

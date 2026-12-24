@@ -30,13 +30,21 @@ import { DERIVED_KEY_ROTATIONS, signWithRotation, verifyWithRotation } from "@/l
  * It lives only until that session's viewing window closes (review MINOR-3).
  * The two tokens have different formats and signed messages, so neither
  * verifies as the other.
+ *
+ * A21-09: when a downline brought the registrant in, the link also sets a
+ * partner-hint cookie (`lph1`) naming the same registration, in the session
+ * hint's format. Its only reader is live-partner-entry.ts: it credits the
+ * viewing browser to that downline, read from the database at request time.
+ * No registrant identity and no checkout association either.
  */
 
 const VERSION = "lat1";
 const HINT_VERSION = "lsh1";
+const PARTNER_HINT_VERSION = "lph1";
 const KEY = DERIVED_KEY_ROTATIONS.liveAttendance;
 const COOKIE_PREFIX = "celebratedeal_la_";
 const HINT_COOKIE_PREFIX = "celebratedeal_lsh_";
+const PARTNER_HINT_COOKIE_PREFIX = "celebratedeal_lph_";
 export const LIVE_ATTENDANCE_COOKIE_PATH = "/api/live-admission";
 export const LIVE_SESSION_HINT_COOKIE_PATH = "/";
 /** Same cap as the watch link: a cookie never outlives the link that set it. */
@@ -99,6 +107,11 @@ export function liveSessionHintCookieName(liveId: string) {
   return cookieName(HINT_COOKIE_PREFIX, "live-session-hint-cookie", liveId);
 }
 
+/** The partner-hint cookie name for one Live (null for an id that is not a plain id). */
+export function livePartnerHintCookieName(liveId: string) {
+  return cookieName(PARTNER_HINT_COOKIE_PREFIX, "live-partner-hint-cookie", liveId);
+}
+
 function assertBinding(claim: LiveAttendanceClaim) {
   if (!ID.test(claim.vendorId) || !ID.test(claim.liveId) || !ID.test(claim.submissionId)) {
     throw new Error("Invalid attendance cookie binding.");
@@ -113,15 +126,24 @@ export function createLiveAttendanceToken(claim: LiveAttendanceClaim) {
 }
 
 /** What a hint's HMAC covers: version, vendor, Live, registration and expiry ("." never occurs in an id). */
-function hintMessage(binding: { vendorId: string; liveId: string }, submissionId: string, expirySeconds: number) {
-  return `${HINT_VERSION}.${binding.vendorId}.${binding.liveId}.${submissionId}.${expirySeconds}`;
+function hintMessage(version: string, binding: { vendorId: string; liveId: string }, submissionId: string, expirySeconds: number) {
+  return `${version}.${binding.vendorId}.${binding.liveId}.${submissionId}.${expirySeconds}`;
 }
 
 /** The session-hint token (A2-10); only a fixed-session Live's watch link sets it. */
 export function createLiveSessionHintToken(claim: LiveAttendanceClaim) {
+  return createHintToken(HINT_VERSION, claim);
+}
+
+/** The partner-hint token (A21-09); only a watch link of a registration a downline brought in sets it. */
+export function createLivePartnerHintToken(claim: LiveAttendanceClaim) {
+  return createHintToken(PARTNER_HINT_VERSION, claim);
+}
+
+function createHintToken(version: string, claim: LiveAttendanceClaim) {
   assertBinding(claim);
   const expiry = seconds(claim.expiresAt);
-  return `${HINT_VERSION}.${claim.submissionId}.${expiry}.${signWithRotation(KEY, hintMessage(claim, claim.submissionId, expiry))}`;
+  return `${version}.${claim.submissionId}.${expiry}.${signWithRotation(KEY, hintMessage(version, claim, claim.submissionId, expiry))}`;
 }
 
 /**
@@ -133,18 +155,26 @@ export function verifyLiveSessionHintToken(
   token: string | null | undefined,
   binding: { vendorId: string; liveId: string; now?: Date },
 ): { submissionId: string; expiresAt: Date } | null {
+  return verifyHintToken(HINT_VERSION, token, binding);
+}
+
+function verifyHintToken(
+  expectedVersion: string,
+  token: string | null | undefined,
+  binding: { vendorId: string; liveId: string; now?: Date },
+): { submissionId: string; expiresAt: Date } | null {
   if (typeof token !== "string" || token.length === 0 || token.length > LIVE_SESSION_HINT_MAX_TOKEN_LENGTH) return null;
   if (!ID.test(binding.vendorId) || !ID.test(binding.liveId)) return null;
   const [version, submissionId, expiry, signature, extra] = token.split(".");
   if (
-    version !== HINT_VERSION || !submissionId || !ID.test(submissionId) || !expiry || !HINT_EXPIRY.test(expiry)
+    version !== expectedVersion || !submissionId || !ID.test(submissionId) || !expiry || !HINT_EXPIRY.test(expiry)
     || !signature || !SIGNATURE.test(signature) || extra !== undefined
   ) return null;
   const now = binding.now ?? new Date();
   const expirySeconds = Number(expiry);
   const nowSeconds = seconds(now);
   if (expirySeconds <= nowSeconds || expirySeconds > nowSeconds + LIVE_ATTENDANCE_MAX_LIFETIME_SECONDS) return null;
-  if (!verifyWithRotation(KEY, hintMessage(binding, submissionId, expirySeconds), signature, now)) return null;
+  if (!verifyWithRotation(KEY, hintMessage(expectedVersion, binding, submissionId, expirySeconds), signature, now)) return null;
   return { submissionId, expiresAt: new Date(expirySeconds * 1_000) };
 }
 
@@ -250,4 +280,17 @@ export function liveSessionHintSubmissionId(
   input: { vendorId: string; liveId: string; now: Date },
 ) {
   return verifyLiveSessionHintToken(token, input)?.submissionId ?? null;
+}
+
+/**
+ * The registration this browser's partner-hint cookie names for exactly this
+ * Live and vendor, or null. Only live-partner-entry.ts may call this.
+ */
+export function livePartnerHintSubmissionId(
+  header: string | null | undefined,
+  input: { vendorId: string; liveId: string; now: Date },
+) {
+  const name = livePartnerHintCookieName(input.liveId);
+  if (!name) return null;
+  return verifyHintToken(PARTNER_HINT_VERSION, readCookie(header ?? null, name), input)?.submissionId ?? null;
 }

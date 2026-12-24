@@ -22,7 +22,16 @@ import {
 import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timeline";
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
 import { useLiveProductPush } from "@/components/use-live-product-push";
-import { fetchLivePartnerDestination, hasLivePartnerEntry, type LivePartnerEntry } from "@/lib/live-partner-destination-client";
+import {
+  fetchLivePartnerDestination,
+  hasEntryClue,
+  hasLivePartnerEntry,
+  isReloadedPage,
+  readLivePartnerEntry,
+  rememberLivePartnerEntry,
+  type LivePartnerEntry,
+  type LivePartnerRecords,
+} from "@/lib/live-partner-destination-client";
 import type { LivePushedProduct } from "@/lib/live-product-push-contract";
 import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
@@ -81,7 +90,8 @@ export function affiliateClickEndpoint(sourcePageSlug: string | null) {
 
 export function shouldResetAffiliateAttribution(search: string) {
   const params = new URLSearchParams(search);
-  return !params.get("ref")?.trim() && !params.get("sourcePage")?.trim();
+  // A share code is a new entry too: its click replaces (or, when invalid, clears) the attribution.
+  return !params.get("ref")?.trim() && !params.get("sourcePage")?.trim() && !params.get("share")?.trim();
 }
 
 /** Removes the bearer share token from the browser URL before external navigation or Referer generation. */
@@ -93,13 +103,6 @@ export function stripLiveShareFromUrl(value: string) {
   } catch {
     return value;
   }
-}
-
-function useLiveQueryParam(name: string) {
-  return useMemo(() => {
-    if (typeof window === "undefined") return null;
-    return new URLSearchParams(window.location.search).get(name);
-  }, [name]);
 }
 
 export type LivePageData = {
@@ -124,6 +127,8 @@ export type LivePageData = {
   /** Only used by direct component fixtures; public pages resolve this after admission. */
   videoUrl?: string | null;
   vendorId: string;
+  /** Present only when the viewer's own cookies name a downline of this Live (A21-09). */
+  partnerRecords?: LivePartnerRecords;
   admissionRequired?: boolean;
   /** Real viewer chat stays opt-in so isolated fixtures never start polling. */
   chatEnabled?: boolean;
@@ -1030,7 +1035,8 @@ export async function requestCheckout({
   return true;
 }
 
-function DirectEntryAttributionReset({ enabled }: { enabled: boolean }) {
+function DirectEntryAttributionReset({ playable, startsDirectEntry }: { playable: boolean; startsDirectEntry: boolean }) {
+  const enabled = playable && startsDirectEntry;
   useEffect(() => {
     if (!enabled || typeof window === "undefined" || !shouldResetAffiliateAttribution(window.location.search)) return;
     void fetch(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT, {
@@ -1546,11 +1552,24 @@ function useMiniPlayerState() {
   return { isExpanded, setIsExpanded, isPaused, setIsPaused, isMuted, setIsMuted };
 }
 
-function useLiveAttributionParams() {
+/**
+ * How the viewer entered (A21-09). Without a clue in the URL, the page props
+ * say whether the viewer's own cookies name a downline: from a registration,
+ * or from an earlier click of this visit that a reload must keep.
+ */
+function useLivePartnerVisit(live: Pick<LivePageData, "id" | "partnerRecords">) {
+  const entry = useMemo(() => readLivePartnerEntry(live.id), [live.id]);
+  const reloaded = useMemo(() => isReloadedPage(), []);
+  useEffect(() => rememberLivePartnerEntry(live.id, entry), [entry, live.id]);
+  const hasClue = hasEntryClue(entry);
+  const keepsClick = !hasClue && reloaded && live.partnerRecords?.click === true;
+  const registered = live.partnerRecords?.registration === true;
   return {
-    referralCode: useLiveQueryParam("ref"),
-    sourcePageSlug: useLiveQueryParam("sourcePage"),
-    liveShareCode: useLiveQueryParam("share"),
+    entry,
+    /** The registration gives the click; an earlier entry of this visit stays when the page was only reloaded. */
+    recordsRegistration: registered && !hasClue && !keepsClick,
+    startsDirectEntry: !hasClue && !keepsClick && !registered,
+    asksDestination: hasLivePartnerEntry(entry) || registered || keepsClick,
   };
 }
 
@@ -1882,7 +1901,7 @@ function useExternalNavigationIntent({
   live,
   latestCtaEvent,
   admissionStatus,
-  partnerEntry,
+  partnerVisit,
   onPartnerCheckout,
   videoRef,
   checkoutNavigation,
@@ -1895,7 +1914,7 @@ function useExternalNavigationIntent({
   live: LivePageData;
   latestCtaEvent: LiveInteractionEvent | undefined;
   admissionStatus: LiveAdmissionStatus;
-  partnerEntry: LivePartnerEntry;
+  partnerVisit: ReturnType<typeof useLivePartnerVisit>;
   /** Lets the page-independent player stay on while the downline's own product is at checkout. */
   onPartnerCheckout?: (productId: string) => void;
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -1912,8 +1931,8 @@ function useExternalNavigationIntent({
   const confirmLockRef = useRef(false);
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const resumeOnCancelRef = useRef(false);
-  const { referralCode } = partnerEntry;
-  const partnerLookup = usePartnerDestinationLookup(live, partnerEntry);
+  const { referralCode } = partnerVisit.entry;
+  const partnerLookup = usePartnerDestinationLookup(live, partnerVisit.entry);
 
   /** `product` is the live product pressed; `checkoutProductId` differs only for a downline's own product. */
   async function completeProductCheckout(product: LiveProduct, checkoutUrl?: string, flashSaleRunId?: string, checkoutProductId = product.id) {
@@ -1961,7 +1980,7 @@ function useExternalNavigationIntent({
     let externalUrl = product.checkoutUrl;
     // 直播按鈕會在查詢期間停用而失去焦點，先記住它，留在直播時才能還原。
     const trigger = focusedElement();
-    if (hasLivePartnerEntry(partnerEntry)) {
+    if (partnerVisit.asksDestination) {
       const lookup = await partnerLookup.find(product.id);
       if (lookup.ignored) return;
       if (lookup.destination?.kind === "platform") {
@@ -2031,14 +2050,16 @@ function interactionControlsObscured(panel: PlaybackPanel, isCheckoutOverlay: bo
 }
 
 /** Page view and affiliate click, each sent once per admitted playback scope. */
-function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, referralCode, sourcePageSlug, liveShareCode }: {
+function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, partnerVisit }: {
   live: LivePageData;
   admitted: boolean;
   visitorId: string;
-  referralCode: string | null;
-  sourcePageSlug: string | null;
-  liveShareCode: string | null;
+  partnerVisit: ReturnType<typeof useLivePartnerVisit>;
 }) {
+  const { entry: { referralCode, sourcePageSlug, liveShareCode }, recordsRegistration } = partnerVisit;
+  // The share code is gone from the URL at once, so its click cannot wait for
+  // the broadcast: a viewer reloading the waiting room would lose it.
+  const recordsClick = Boolean(liveShareCode || (admitted && (referralCode || sourcePageSlug || recordsRegistration)));
   useEffect(() => {
     if (!admitted) return;
     void trackClientAnalytics({
@@ -2049,7 +2070,7 @@ function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, referralCode,
     });
   }, [admitted, live.id, live.slug, live.vendorId]);
   useEffect(() => {
-    if (!admitted || (!referralCode && !sourcePageSlug && !liveShareCode) || typeof window === "undefined") return;
+    if (!recordsClick || typeof window === "undefined") return;
     void fetch(affiliateClickEndpoint(sourcePageSlug), {
       method: "POST",
       headers: clientHeaders,
@@ -2059,10 +2080,11 @@ function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, referralCode,
         visitorId,
         ...(referralCode ? { referralCode } : {}),
         ...(liveShareCode ? { shareCode: liveShareCode } : {}),
+        ...(recordsRegistration ? { registration: true } : {}),
         landingPath: `${window.location.pathname}${window.location.search}`,
       }),
     });
-  }, [admitted, live.id, live.vendorId, liveShareCode, referralCode, sourcePageSlug, visitorId]);
+  }, [live.id, live.vendorId, liveShareCode, recordsClick, recordsRegistration, referralCode, sourcePageSlug, visitorId]);
 }
 
 /**
@@ -2289,7 +2311,8 @@ export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; 
       : getOrCreateVisitorId(live.vendorId, () => crypto.randomUUID(), () => window.localStorage)),
     [live.vendorId],
   );
-  const { referralCode, sourcePageSlug, liveShareCode } = useLiveAttributionParams();
+  const partnerVisit = useLivePartnerVisit(live);
+  const { referralCode, sourcePageSlug, liveShareCode } = partnerVisit.entry;
   const streamUsage = useStreamUsageTracker({
     vendorId: live.vendorId,
     liveId: live.id,
@@ -2316,10 +2339,10 @@ export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; 
     onAdmissionInvalid: refreshAdmission,
   });
   const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, onPartnerCheckout,
-    partnerEntry: { referralCode, sourcePageSlug, liveShareCode }, videoRef,
+    partnerVisit, videoRef,
     checkoutNavigation, streamUsage, router, setCheckoutError, setIsPlaybackPaused,
     resumeLivePlayback: liveWindow.resumeWhenLive });
-  useAdmittedPlaybackAnalytics({ live, admitted: isPlayableRuntime && admissionStatus === "admitted", visitorId, referralCode, sourcePageSlug, liveShareCode });
+  useAdmittedPlaybackAnalytics({ live, admitted: isPlayableRuntime && admissionStatus === "admitted", visitorId, partnerVisit });
   useHlsPlayback({ videoRef, playableSource, playableUrl, vendorId: live.vendorId, liveId: live.id, runtimeState });
 
 
@@ -2364,7 +2387,7 @@ export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; 
         obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.intent !== null)}
         enabled={canUseLiveAdvancedInteractions(isPlayableRuntime, admissionStatus, live.admissionRequired)}
       />
-      <DirectEntryAttributionReset enabled={isPlayableRuntime} />
+      <DirectEntryAttributionReset playable={isPlayableRuntime} startsDirectEntry={partnerVisit.startsDirectEntry} />
       <LiveShareUrlCleanup liveShareCode={liveShareCode} />
       <section className={playbackSectionClass(isCheckoutOverlay, isPlayableRuntime)}>
         <div

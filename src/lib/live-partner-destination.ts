@@ -1,9 +1,8 @@
 import { getDb } from "@/lib/db";
 import { isProductPurchasable } from "@/lib/feature-gates";
 import type { LivePartnerDestination } from "@/lib/live-partner-destination-client";
-import { allowsLegacyAffiliateAttribution } from "@/lib/live-quota-policy";
+import { resolveLivePartnerCredit } from "@/lib/live-partner-entry";
 import { publicLiveAvailabilityWhere } from "@/lib/sellable-live";
-import { resolveReferral, resolveTeamFunnelAttribution } from "@/lib/team-funnel-attribution";
 import {
   isApprovedTeamFunnelProductSlot,
   parseSafeTeamFunnelProductUrl,
@@ -17,21 +16,22 @@ import {
  * longer usable.
  *
  * The browser only names the entry (public page slug or Live share code) and
- * the product it clicked. The entry is re-validated by the resolver commission
- * attribution uses (vendor, Live, team, public sharing or a valid share code,
- * active membership), and the downline's page is then read by that result, so
- * no request value can name a destination.
+ * the product it clicked. Which downline counts is decided from the server's
+ * own records in the order a checkout credits the sale
+ * (resolveLivePartnerCredit), re-validated now, and the downline's page is
+ * then read by that result, so no request value can name a destination.
  */
 export async function resolveLivePartnerDestination(input: {
   vendorId: string;
   liveId: string;
   productId: string;
+  /** The viewer's Cookie header: signed registration, attribution and watch-link cookies. */
+  cookieHeader: string | null;
   sourcePageSlug: string | null;
   liveShareCode: string | null;
   referralCode: string | null;
   now?: Date;
 }): Promise<LivePartnerDestination | null> {
-  if (!input.sourcePageSlug && !input.liveShareCode) return null;
   const db = getDb();
   const live = await db.live.findFirst({
     where: {
@@ -47,17 +47,9 @@ export async function resolveLivePartnerDestination(input: {
   });
   if (!live) return null;
 
-  const attribution = await resolveTeamFunnelAttribution({
-    vendorId: input.vendorId,
-    liveId: input.liveId,
-    sourcePageSlug: input.sourcePageSlug,
-    liveShareCode: input.liveShareCode,
-    referral: !input.liveShareCode && input.referralCode && allowsLegacyAffiliateAttribution(live.quotaPolicy)
-      ? await resolveReferral({ vendorId: input.vendorId, queryCode: input.referralCode, cookie: null })
-      : null,
-    now: input.now,
-  });
-  if (!attribution) return null;
+  const credit = await resolveLivePartnerCredit({ ...input, quotaPolicy: live.quotaPolicy });
+  if (!credit) return null;
+  const { attribution } = credit;
 
   const pages = await db.partnerFunnelPage.findMany({
     where: {
@@ -70,7 +62,7 @@ export async function resolveLivePartnerDestination(input: {
       // member's referral code matches nothing: the sale is credited to that
       // member, so the page owner's link must not take it.
       promoterMembershipId: attribution.promoterMembershipId,
-      ...(input.liveShareCode ? {} : { id: attribution.sourcePageId }),
+      ...(credit.viaShare ? {} : { id: attribution.sourcePageId }),
     },
     select: {
       id: true,

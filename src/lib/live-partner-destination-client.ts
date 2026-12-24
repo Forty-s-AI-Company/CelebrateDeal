@@ -12,6 +12,43 @@ export type LivePartnerEntry = {
   referralCode: string | null;
 };
 
+/** Which of the viewer's own signed cookies name a downline for this Live (live-partner-entry.ts). Yes/no only. */
+export type LivePartnerRecords = { registration?: true; click?: true };
+
+const NO_ENTRY: LivePartnerEntry = { sourcePageSlug: null, liveShareCode: null, referralCode: null };
+// The share code leaves the URL at once, so coming back to the room inside the
+// same document (after a checkout page) would look like a direct visit. Kept in
+// memory only; a reload relies on the signed attribution cookie instead.
+const enteredWith = new Map<string, LivePartnerEntry>();
+
+export function readLivePartnerEntry(liveId: string): LivePartnerEntry {
+  if (typeof window === "undefined") return NO_ENTRY;
+  const params = new URLSearchParams(window.location.search);
+  const entry = { sourcePageSlug: params.get("sourcePage"), liveShareCode: params.get("share"), referralCode: params.get("ref") };
+  return hasEntryClue(entry) ? entry : enteredWith.get(liveId) ?? NO_ENTRY;
+}
+
+export function rememberLivePartnerEntry(liveId: string, entry: LivePartnerEntry) {
+  if (hasEntryClue(entry)) enteredWith.set(liveId, entry);
+}
+
+export function hasEntryClue(entry: LivePartnerEntry) {
+  return Boolean(entry.sourcePageSlug || entry.liveShareCode || entry.referralCode);
+}
+
+/** This page was reloaded, restored or reached with back/forward: the same visit goes on, not a new entry. */
+export function isReloadedPage() {
+  if (typeof window === "undefined") return false;
+  const [navigation] = (window.performance?.getEntriesByType?.("navigation") ?? []) as PerformanceNavigationTiming[];
+  if (navigation?.type !== "reload" && navigation?.type !== "back_forward") return false;
+  try {
+    // A later in-app navigation to another page is a new entry there.
+    return new URL(navigation.name).pathname === window.location.pathname;
+  } catch {
+    return false;
+  }
+}
+
 const ATTEMPTS = 2;
 export const LIVE_PARTNER_DESTINATION_TIMEOUT_MS = 4_000;
 
@@ -28,7 +65,6 @@ export function hasLivePartnerEntry(entry: LivePartnerEntry) {
 export async function fetchLivePartnerDestination(
   input: { vendorId: string; liveId: string; productId: string } & LivePartnerEntry,
 ): Promise<LivePartnerDestination | null> {
-  if (!hasLivePartnerEntry(input)) return null;
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), LIVE_PARTNER_DESTINATION_TIMEOUT_MS);

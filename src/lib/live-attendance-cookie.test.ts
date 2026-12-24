@@ -7,6 +7,7 @@ import { FORM_SUBMISSION_CHAT_SESSION_COOKIE, createFormSubmissionChatSessionTok
 import { FORM_SUBMISSION_LINE_BINDING_COOKIE, verifyFormSubmissionLineBindingToken } from "@/lib/form-submission-line-binding-session";
 import {
   createLiveAttendanceToken,
+  createLivePartnerHintToken,
   createLiveSessionHintToken,
   LIVE_ATTENDANCE_COOKIE_HEADER_MAX_LENGTH,
   LIVE_ATTENDANCE_COOKIE_PATH,
@@ -20,6 +21,8 @@ import {
   liveSessionHintTokenFromCookieHeader,
   verifyLiveAttendanceToken,
   verifyLiveSessionHintToken,
+  livePartnerHintCookieName,
+  livePartnerHintSubmissionId,
 } from "@/lib/live-attendance-cookie";
 import { chatSessionTokenFromRequest } from "@/lib/live-chat";
 import { registrationSessionTokenFromRequest } from "@/lib/live-fixed-sessions-store";
@@ -145,6 +148,9 @@ describe("attendance-only cookie (Q-17)", () => {
       // A2-10: the fixed-session resolver reads the session-hint cookie only (checked below).
       "lib/live-fixed-sessions-store.ts",
       "lib/live-fixed-session-attendance-hint.db.test.ts",
+      // A21-09: the partner entry reads the partner-hint cookie only (checked below).
+      "lib/live-partner-entry.ts",
+      "lib/live-partner-entry.db.test.ts",
       "app/(viewer)/live/[slug]/page.test.tsx",
       // The key registry and its tests name the purpose; they read no cookie.
       "lib/derived-key-purposes.ts",
@@ -175,6 +181,52 @@ describe("attendance-only cookie (Q-17)", () => {
       "app/api/live-waiting-source/route.ts",
       "lib/live-fixed-sessions-store.ts",
     ]);
+  });
+});
+
+describe("partner-hint cookie (A21-09)", () => {
+  beforeEach(() => vi.stubEnv("CSRF_SECRET", "live-attendance-cookie-test-secret-longer-than-32-bytes"));
+  afterEach(() => vi.unstubAllEnvs());
+
+  const INPUT = { vendorId: "vendor_a", liveId: "live_a", now: NOW };
+  const NAME = livePartnerHintCookieName("live_a")!;
+
+  it("names the registration for exactly its own Live and vendor until it expires", () => {
+    const hint = createLivePartnerHintToken(CLAIM);
+    expect(NAME).toMatch(/^celebratedeal_lph_[0-9a-f]{24}$/u);
+    expect(hint).toMatch(/^lph1\.submission_a\./u);
+    expect(livePartnerHintSubmissionId(`${NAME}=${hint}`, INPUT)).toBe("submission_a");
+    expect(livePartnerHintSubmissionId(`${NAME}=${hint}`, { ...INPUT, now: CLAIM.expiresAt })).toBeNull();
+    expect(livePartnerHintSubmissionId(`${NAME}=${hint}`, { ...INPUT, vendorId: "vendor_b" })).toBeNull();
+    expect(livePartnerHintSubmissionId(`${livePartnerHintCookieName("live_b")}=${hint}`, { ...INPUT, liveId: "live_b" })).toBeNull();
+    expect(livePartnerHintSubmissionId(`${NAME}=${hint.replace("submission_a", "submission_b")}`, INPUT)).toBeNull();
+    expect(livePartnerHintSubmissionId(`${NAME}=${hint}; ${NAME}=${hint}`, INPUT)).toBeNull();
+    expect(livePartnerHintSubmissionId(null, INPUT)).toBeNull();
+  });
+
+  it("is interchangeable with no other cookie and is no registration identity", () => {
+    const hint = createLivePartnerHintToken(CLAIM);
+    // Same format and key as the session hint, so the version inside the signature is what separates them.
+    expect(verifyLiveSessionHintToken(hint, INPUT)).toBeNull();
+    expect(verifyLiveSessionHintToken(hint.replace("lph1", "lsh1"), INPUT)).toBeNull();
+    for (const other of [createLiveSessionHintToken(CLAIM), createLiveSessionHintToken(CLAIM).replace("lsh1", "lph1"), createLiveAttendanceToken(CLAIM)]) {
+      expect(livePartnerHintSubmissionId(`${NAME}=${other}`, INPUT)).toBeNull();
+    }
+    expect(verifyLiveAttendanceToken(hint, NOW)).toBeNull();
+    expect(verifyFormSubmissionChatSessionToken(hint, NOW)).toBeNull();
+    const onlyHint = requestWith(`${NAME}=${hint}`);
+    expect(chatSessionTokenFromRequest(onlyHint)).toBeNull();
+    expect(registrationSessionTokenFromRequest(onlyHint)).toBeNull();
+    expect(registrationSubmissionIdFromRequest(onlyHint, NOW)).toBeNull();
+    expect(liveAttendanceSubmissionIdFromRequest(onlyHint, INPUT)).toBeNull();
+  });
+
+  it("has one reader, which only the room, its click and its product buttons use", { timeout: 30_000 }, () => {
+    const production = (matches: (source: string) => boolean) => scanSources(matches).filter((file) => !/\.test\.tsx?$/u.test(file));
+    expect(production((source) => source.includes("livePartnerHintSubmissionId") || source.includes("celebratedeal_lph_")))
+      .toEqual(["lib/live-attendance-cookie.ts", "lib/live-partner-entry.ts"]);
+    expect(production((source) => source.includes('@/lib/live-partner-entry"')))
+      .toEqual(["app/(viewer)/live/[slug]/page.tsx", "app/api/affiliate-clicks/route.ts", "lib/live-partner-destination.ts"]);
   });
 });
 

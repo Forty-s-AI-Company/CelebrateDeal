@@ -37,6 +37,11 @@ export type TeamFunnelAttribution = {
   source: "REFERRAL" | "EXISTING_OWNER";
 };
 
+/** The credited member promotes someone else's content: a downline brought the viewer in, not the upline. */
+export function isDownlineAttribution(record: { promoterMembershipId: string; contentOwnerMembershipId: string }) {
+  return record.promoterMembershipId !== record.contentOwnerMembershipId;
+}
+
 export type ReferralResolution = {
   code: string;
   affiliateId: string;

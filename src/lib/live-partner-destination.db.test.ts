@@ -80,7 +80,7 @@ const viaShare = (tenant: Tenant) => ({ ...none, liveShareCode: tenant.shareCode
 const entries = [["promo page", viaPage], ["live share link", viaShare]] as const;
 type Entry = ReturnType<typeof viaPage> | ReturnType<typeof viaShare>;
 const destination = (entry: Entry | typeof none, target: Partial<{ vendorId: string; liveId: string; productId: string }> = {}) =>
-  resolveLivePartnerDestination({ vendorId: a.vendor.id, liveId: a.c.team.liveId, productId: a.productId, ...entry, ...target });
+  resolveLivePartnerDestination({ vendorId: a.vendor.id, liveId: a.c.team.liveId, productId: a.productId, cookieHeader: null, ...entry, ...target });
 
 beforeEach(async () => {
   fixture = await createTwoTenantFixture(db);

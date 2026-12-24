@@ -91,6 +91,7 @@ import { LiveBadge } from "./ds/live-badge";
 import { LiveChatPanel } from "./live-chat-panel";
 import { LivePurchaseBroadcastPanel } from "./live-purchase-broadcast-panel";
 import { LiveViewerPrivateChat } from "./live-viewer-private-chat";
+import { readLivePartnerEntry, rememberLivePartnerEntry, type LivePartnerRecords } from "@/lib/live-partner-destination-client";
 import { affiliateClickEndpoint, CHECKOUT_NAVIGATION_LOCK_TIMEOUT_MS, checkoutPagePath, getLiveStatusLabel, getStreamUsageRetryDelayMs, getWaitingCountdownSeconds, isHlsPlaybackUrl, isInternalCheckoutPath, LivePlayback, normalizePlaybackStartSeconds, openExternalUrl, PersistentMiniPlayerControls, PlaybackNavigation, PlaybackToggleButton, playbackMediaProps, ProductSpotlightCard, requestCheckout, ScriptedInteractionOverlay, shouldResetAffiliateAttribution, STREAM_USAGE_RETRY_DELAYS_MS, stripLiveShareFromUrl, submitCheckout, useHlsPlayback, useLiveAdmission, useLivePlaybackSource } from "./live-playback";
 
 /** Hook-free components the shallow harness renders inline. */
@@ -413,6 +414,8 @@ describe("LivePlayback checkout", () => {
     ["?ref=EDEN10", false],
     ["?sourcePage=partner-page", false],
     ["?ref=&sourcePage=", true],
+    // Its click replaces or clears the attribution; a reset sent beside it could win the race and drop the sale's credit.
+    ["?share=tls1.fixture", false],
   ])("classifies %s as direct-entry attribution=%s", (search, expected) => {
     expect(shouldResetAffiliateAttribution(search)).toBe(expected);
   });
@@ -2278,6 +2281,73 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
     await press();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/test-fixture-product-1`);
+  });
+
+  // The viewer's own signed cookies already name a downline; the page props only say so.
+  const reload = (type = "reload", name = liveUrl) => vi.stubGlobal("window", {
+    location: { href: liveUrl, pathname: "/live/demo", search: "" }, localStorage: {}, performance: { getEntriesByType: () => [{ type, name }] },
+  });
+  it.each<[string, () => void, LivePartnerRecords, boolean]>([
+    ["a registration names one", () => enter(""), { registration: true }, true],
+    ["a reload keeps an earlier click", () => reload(), { click: true }, true],
+    ["going back keeps an earlier click", () => reload("back_forward"), { click: true }, true],
+    ["a direct visit starts over", () => enter(""), { click: true }, false],
+    ["only another page of this document was reloaded", () => reload("reload", "https://app.example.test/lp/other"), { click: true }, false],
+    ["a reload without evidence", () => reload(), {}, false],
+  ])("asks without a clue in the URL only when it can matter: %s", async (_name, open, partnerRecords, asks) => {
+    open();
+    fetchMock.mockResolvedValue(answer({ kind: "platform", productId: "downline-product" }));
+    await press({ ...spotlight, partnerRecords });
+    expect(fetchMock).toHaveBeenCalledTimes(asks ? 1 : 0);
+    // No identity and no guess leaves the browser: the server reads its own cookies.
+    if (asks) expect(JSON.parse(fetchMock.mock.calls[0]![1].body as string)).toEqual({ vendorId: live.vendorId, liveId: live.id, productId: "test-fixture-product-1" });
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/${asks ? "downline-product" : "test-fixture-product-1"}`);
+  });
+
+  /** Runs only the click effect and the direct-entry reset of one render; returns the requests they send. */
+  function entryRequests(overrides: Parameters<typeof renderLive>[0]) {
+    hookState.effectsEnabled = true;
+    const tree = renderLive({ runtimeState: "playing", ...overrides });
+    const resetProps = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "DirectEntryAttributionReset")[0]!.props;
+    fetchMock.mockResolvedValue(new Response(null, { status: 200 }));
+    hookState.pendingEffects.find(({ effect }) => effect.toString().includes("affiliateClickEndpoint"))?.effect();
+    hookState.effectsEnabled = false;
+    return {
+      reset: Boolean(resetProps.playable && resetProps.startsDirectEntry),
+      clicks: fetchMock.mock.calls.map(([url, init]) => ({ url, ...JSON.parse((init as { body: string }).body) as Record<string, unknown> })),
+    };
+  }
+  it("records a returning registrant's click once and leaves the attribution of everyone else as it was", () => {
+    enter("");
+    const registrant = entryRequests({ partnerRecords: { registration: true, click: true } });
+    expect(registrant).toMatchObject({ reset: false, clicks: [{ url: "/api/affiliate-clicks", registration: true, liveId: live.id }] });
+    expect(registrant.clicks).toHaveLength(1);
+  });
+  it.each<[string, () => void, Parameters<typeof renderLive>[0], { reset: boolean; clicks: number }]>([
+    ["a direct viewer starts over and records nothing", () => enter(""), {}, { reset: true, clicks: 0 }],
+    ["a direct viewer with an old click starts over", () => enter(""), { partnerRecords: { click: true } }, { reset: true, clicks: 0 }],
+    ["a reload keeps the newest click, also over the registration's", () => reload(), { partnerRecords: { click: true, registration: true } }, { reset: false, clicks: 0 }],
+    ["a reloaded direct viewer starts over as before", () => reload(), {}, { reset: true, clicks: 0 }],
+    // The waiting room: the share code leaves the URL at once, so its click cannot wait for the broadcast.
+    ["a share link in the waiting room", () => enter(`?share=${shareCode}`), { runtimeState: "waiting" }, { reset: false, clicks: 1 }],
+    ["a promo page in the waiting room still waits", () => enter("?sourcePage=downline-page"), { runtimeState: "waiting" }, { reset: false, clicks: 0 }],
+  ])("%s", (_name, open, overrides, expected) => {
+    open();
+    const { reset, clicks } = entryRequests(overrides);
+    expect({ reset, clicks: clicks.length }).toEqual(expected);
+    expect(clicks.some((click) => "registration" in click)).toBe(false);
+  });
+
+  it("remembers the entry while the document lives, for a room opened again after its checkout", async () => {
+    enter(`?share=${shareCode}`);
+    expect(readLivePartnerEntry("live-remembered").liveShareCode).toBe(shareCode);
+    rememberLivePartnerEntry("live-remembered", readLivePartnerEntry("live-remembered"));
+    enter("");
+    expect(readLivePartnerEntry("live-remembered").liveShareCode).toBe(shareCode);
+    expect(readLivePartnerEntry("another-live")).toEqual({ sourcePageSlug: null, liveShareCode: null, referralCode: null });
+    // A new clue replaces it as a whole.
+    enter("?sourcePage=downline-page");
+    expect(readLivePartnerEntry("live-remembered")).toEqual({ sourcePageSlug: "downline-page", liveShareCode: null, referralCode: null });
   });
 
   it.each([

@@ -36,7 +36,9 @@ function viewerPath(slug: string | null) {
  * no chat, private chat, LINE or checkout identity. The registration cookie is
  * neither read nor replaced. On a fixed-session Live it also sets the
  * session-hint cookie (A2-10, Path=/), read only to pick which fixed session
- * this browser follows: the registration's own one, from the database.
+ * this browser follows: the registration's own one, from the database. For a
+ * registration a downline brought in it also sets the partner-hint cookie
+ * (A21-09, Path=/), read only to credit the room's sales to that downline.
  * It then redirects to the plain viewer page, so the
  * token stays out of the address bar. Every refusal (forged, altered, expired,
  * another Live or vendor, not verified, suspended vendor) redirects without a
@@ -71,8 +73,7 @@ export async function GET(request: Request) {
     const secure = new URL(request.url).protocol === "https:";
     const cookie = resolution.attendanceCookie;
     response.cookies.set(cookie.name, cookie.value, liveAttendanceCookieOptions(secure, cookie.expiresAt, now));
-    const hint = resolution.sessionHintCookie;
-    if (hint) response.cookies.set(hint.name, hint.value, liveSessionHintCookieOptions(secure, hint.expiresAt, now));
+    for (const hint of [resolution.sessionHintCookie, resolution.partnerHintCookie]) if (hint) response.cookies.set(hint.name, hint.value, liveSessionHintCookieOptions(secure, hint.expiresAt, now));
   }
   return response;
 }
