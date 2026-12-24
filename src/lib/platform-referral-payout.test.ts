@@ -39,6 +39,7 @@ const db = {
 import {
   createPlatformReferralPayoutBatch,
   platformReferralPayoutBalance,
+  platformReferralPayoutMonthEnded,
   syncPlatformReferralPayoutsForMonth,
   voidPlatformReferralPayout,
   type PlatformReferralPayoutDb,
@@ -154,11 +155,21 @@ describe("platform referral payout read model", () => {
     }));
   });
 
-  it("fails closed when a completed payout no longer matches the ledger", async () => {
+  it("leaves a completed payout that no longer matches the ledger unchanged and out of the result", async () => {
     mocks.payoutFindUnique.mockResolvedValueOnce({ ...basePayout, status: "paid", finalAmountCents: 1_000 });
     mocks.commissionLedgerAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
-    await expect(syncPlatformReferralPayoutsForMonth(typedDb, { monthKey: "2026-07" }))
-      .rejects.toThrow("不可被重算");
+    await expect(syncPlatformReferralPayoutsForMonth(typedDb, { monthKey: "2026-07" })).resolves.toEqual([]);
     expect(mocks.payoutUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.payoutCreate).not.toHaveBeenCalled();
+  });
+
+  it("batches only a month that is over in UTC", async () => {
+    expect(platformReferralPayoutMonthEnded("2026-07", new Date("2026-07-31T23:59:59.999Z"))).toBe(false);
+    expect(platformReferralPayoutMonthEnded("2026-07", new Date("2026-08-01T00:00:00.000Z"))).toBe(true);
+    expect(platformReferralPayoutMonthEnded("2026-12", new Date("2027-01-01T00:00:00.000Z"))).toBe(true);
+    await expect(createPlatformReferralPayoutBatch(typedDb, {
+      monthKey: "2026-07", batchNumber: "PRP-202607-001", batchDate: new Date("2026-07-31"), now: new Date("2026-07-31T23:59:59.999Z"),
+    })).rejects.toMatchObject({ code: "month_not_ended" });
+    expect(mocks.batchCreate).not.toHaveBeenCalled();
   });
 });

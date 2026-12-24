@@ -29,6 +29,7 @@ const db = {
     create: mocks.ledgerCreate,
   },
   platformReferralVendorStop: { findUnique: mocks.stopFindUnique },
+  platformReferralPayout: { findUnique: vi.fn(async () => null) },
   paymentTransaction: { findFirst: mocks.paymentFindFirst },
 };
 
@@ -39,6 +40,7 @@ import {
   applyPlatformReferralDispute,
   applyPlatformReferralRefund,
   type PlatformReferralAccrualDb,
+  type PlatformReferralReversalDb,
 } from "@/lib/platform-referral-commission";
 
 const occurredAt = new Date("2026-07-15T12:00:00.000Z");
@@ -60,7 +62,7 @@ const commission = {
   serviceMonthKey: "2026-07",
   status: "pending",
 };
-const typedDb = db as unknown as PlatformReferralAccrualDb;
+const typedDb = db as unknown as PlatformReferralAccrualDb & PlatformReferralReversalDb;
 
 beforeEach(() => {
   vi.clearAllMocks();

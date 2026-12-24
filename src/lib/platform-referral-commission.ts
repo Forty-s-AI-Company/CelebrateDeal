@@ -21,6 +21,9 @@ export type PlatformReferralCommissionDb = Pick<
   "platformReferralAttribution" | "platformReferralCommission" | "platformReferralCommissionLedgerEntry"
 >;
 
+/** A refund or dispute also reads the referrer's payout of that month (see readPayoutHoldingCommission). */
+export type PlatformReferralReversalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "platformReferralPayout">;
+
 /** Accrual also reads the vendor stop (review A8) and the payment's checkout time. */
 export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb;
 
@@ -439,8 +442,27 @@ export async function accruePlatformReferralRenewalCommission(
   return createCommissionWithAccrual(db, data, input);
 }
 
+/**
+ * A21-03: reads the referrer's payout that adds up this commission's month, in
+ * the transaction that reverses the commission. Marking that payout paid reads
+ * the same ledger and writes the same payout row, so under Serializable the
+ * two can never both commit from the state before the other: one of them
+ * aborts, and its retry sees the new ledger or the paid payout. Nothing is
+ * written to the payout here; finance recalculates it
+ * (src/lib/platform-referral-payout.ts).
+ */
+async function readPayoutHoldingCommission(
+  db: PlatformReferralReversalDb,
+  commission: { ownerUserId: string; monthKey: string },
+) {
+  await db.platformReferralPayout.findUnique({
+    where: { ownerUserId_monthKey: { ownerUserId: commission.ownerUserId, monthKey: commission.monthKey } },
+    select: { id: true, status: true },
+  });
+}
+
 export async function applyPlatformReferralRefund(
-  db: PlatformReferralCommissionDb,
+  db: PlatformReferralReversalDb,
   input: {
     paymentTransactionId: string;
     providerName: string;
@@ -455,6 +477,7 @@ export async function applyPlatformReferralRefund(
     where: { paymentTransactionId: input.paymentTransactionId },
   });
   if (!commission) return null;
+  await readPayoutHoldingCommission(db, commission);
 
   const currentBalance = await ledgerBalance(db, commission.id);
   // A partial refund reverses the commission in proportion to what the
@@ -486,7 +509,7 @@ export async function applyPlatformReferralRefund(
 }
 
 export async function applyPlatformReferralDispute(
-  db: PlatformReferralCommissionDb,
+  db: PlatformReferralReversalDb,
   input: {
     paymentTransactionId: string;
     entryType: "dispute_opened" | "dispute_released" | "dispute_lost";
@@ -500,6 +523,7 @@ export async function applyPlatformReferralDispute(
     where: { paymentTransactionId: input.paymentTransactionId },
   });
   if (!commission) return null;
+  await readPayoutHoldingCommission(db, commission);
 
   await appendPlatformReferralDisputeLedgerEntry(db, {
     commissionId: commission.id,

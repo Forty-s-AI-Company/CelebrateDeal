@@ -1,0 +1,276 @@
+import { randomInt, randomUUID } from "node:crypto";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+
+const providerMocks = vi.hoisted(() => ({ refundPayment: vi.fn() }));
+
+vi.mock("@/lib/payment-providers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/payment-providers")>()),
+  getPaymentProvider: () => ({ id: "payuni", refundPayment: providerMocks.refundPayment }),
+}));
+
+import { getDb } from "@/lib/db";
+import { executePayUniRefund } from "@/lib/payuni-refund-execution";
+import { appendPlatformReferralCommissionLedgerEntry, applyPlatformReferralRefund } from "@/lib/platform-referral-commission";
+import {
+  PLATFORM_REFERRAL_PAYOUT_NOTHING_LEFT_REASON,
+  createPlatformReferralPayoutBatch,
+  listPlatformReferralPayoutDifferences,
+  markPlatformReferralPayoutPaid,
+  recalculatePlatformReferralPayout,
+  syncPlatformReferralPayoutsForMonth,
+  voidPlatformReferralPayout,
+} from "@/lib/platform-referral-payout";
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
+
+// A21-03 (payout audit MAJOR-2): what a refund after batching does to a
+// platform referral payout. Real PostgreSQL; refunds run through the real
+// platform refund path, only the PayUni HTTP call is a double.
+
+const db = getDb();
+const SERIALIZABLE = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable };
+const GROSS_CENTS = 10_000;
+
+beforeEach(() => {
+  providerMocks.refundPayment.mockReset().mockImplementation(async () => ({ providerEventId: `CLOSE-${randomUUID()}` }));
+});
+
+afterAll(async () => {
+  // Append-only commission ledger rows stay in this disposable database.
+  await db.$disconnect();
+});
+
+/** A long-finished month of this test only: the sync covers every referrer of a month. */
+function ownMonth() {
+  return `${randomInt(1000, 2000)}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+}
+
+async function createOwner() {
+  const suffix = randomUUID();
+  return db.user.create({ data: { name: `Payout ${suffix}`, email: `payout-${suffix}@example.test`, passwordHash: "synthetic" } });
+}
+
+/** A paid PayUni payment that earned `ownerUserId` 10% (NT$10) in `monthKey`. */
+async function earn(ownerUserId: string, monthKey: string) {
+  const suffix = randomUUID();
+  const vendor = await db.vendor.create({ data: { name: `Payout vendor ${suffix}`, slug: `payout-${suffix}`, email: `payout-vendor-${suffix}@example.test` } });
+  const plan = await db.billingPlan.create({ data: { code: `payout-${suffix}`, name: "Payout plan", monthlyPriceCents: GROSS_CENTS } });
+  const subscription = await db.vendorSubscription.create({ data: { vendorId: vendor.id, planId: plan.id, paymentMode: "platform", status: "active" } });
+  const payment = await db.paymentTransaction.create({
+    data: {
+      vendorId: vendor.id, providerName: "payuni", orderNumber: `PAYOUT-${suffix}`, providerTradeNo: `TRADE-${suffix}`, paymentMode: "platform",
+      purpose: "platform_subscription", grossAmountCents: GROSS_CENTS, netAmountCents: GROSS_CENTS, currency: "TWD", status: "paid",
+      metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: subscription.id, billingPlanId: plan.id },
+    },
+  });
+  const commission = await db.platformReferralCommission.create({
+    data: {
+      ownerUserId, vendorId: vendor.id, subscriptionId: subscription.id, paymentTransactionId: payment.id, codeSnapshot: "synthetic",
+      commissionRateBpsSnapshot: 1000, grossAmountCents: GROSS_CENTS, paidAmountCents: GROSS_CENTS, commissionAmountCents: 1_000,
+      currency: "TWD", monthKey, serviceMonthKey: monthKey,
+    },
+  });
+  await appendPlatformReferralCommissionLedgerEntry(db, {
+    commissionId: commission.id, entryType: "accrual", amountCents: 1_000, providerName: "payuni", eventIdentity: `paid:${suffix}`, occurredAt: new Date(),
+  });
+  return { vendorId: vendor.id, transactionId: payment.id };
+}
+
+const refund = (payment: { vendorId: string; transactionId: string }, refundAmountCents: number) => executePayUniRefund({
+  db, ...payment, refundAmountCents, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0, reason: "synthetic", actor: { id: "synthetic", label: "platform_admin" },
+});
+
+/** The batch action's transaction: refresh the month, then batch what is payable. */
+function batchMonth(monthKey: string, now?: Date) {
+  return db.$transaction(async (tx) => {
+    const synced = await syncPlatformReferralPayoutsForMonth(tx, { monthKey });
+    const batch = await createPlatformReferralPayoutBatch(tx, { monthKey, batchNumber: `PRP-${randomUUID()}`, batchDate: new Date(), now });
+    return { synced, batch, differences: await listPlatformReferralPayoutDifferences(tx, { monthKey }) };
+  }, SERIALIZABLE);
+}
+
+const payoutOf = (ownerUserId: string, monthKey: string) => db.platformReferralPayout.findUniqueOrThrow({ where: { ownerUserId_monthKey: { ownerUserId, monthKey } } });
+const markPaid = (payoutId: string) => db.$transaction((tx) => markPlatformReferralPayoutPaid(tx, { payoutId, reference: "synthetic-transfer", paidAt: new Date() }), SERIALIZABLE);
+const recalculate = (payoutId: string) => db.$transaction((tx) => recalculatePlatformReferralPayout(tx, { payoutId }), SERIALIZABLE);
+
+async function batchedPayout() {
+  const monthKey = ownMonth();
+  const owner = await createOwner();
+  const payments = [await earn(owner.id, monthKey), await earn(owner.id, monthKey)] as const;
+  const { batch } = await batchMonth(monthKey);
+  const payout = await payoutOf(owner.id, monthKey);
+  expect(payout).toMatchObject({ status: "batched", finalAmountCents: 2_000, payoutBatchId: batch?.id });
+  return { monthKey, owner, payments, batchId: batch!.id, payout };
+}
+
+const batchTotals = async (id: string) => {
+  const { totalAmountCents, totalCount } = await db.platformReferralPayoutBatch.findUniqueOrThrow({ where: { id } });
+  return { totalAmountCents, totalCount };
+};
+
+describe("marking a platform referral payout paid (A21-03)", () => {
+  it("pays the batched amount when the ledger still matches", async () => {
+    const { payout } = await batchedPayout();
+    const result = await markPaid(payout.id);
+    expect(result.before.status).toBe("batched");
+    expect(result.payout).toMatchObject({ status: "paid", finalAmountCents: 2_000, outcomeReference: "synthetic-transfer", paidAt: expect.any(Date) });
+    await expect(markPaid(payout.id)).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it.each([["partial", 5_000], ["full", GROSS_CENTS]])("refuses after a %s refund of one payment in the batch", async (_label, refundCents) => {
+    const { payments, payout } = await batchedPayout();
+    await expect(refund(payments[0], refundCents)).resolves.toMatchObject({ disposition: "completed" });
+
+    await expect(markPaid(payout.id)).rejects.toMatchObject({ code: "ledger_changed", message: expect.stringContaining("請先重算這筆") });
+    await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "batched", paidAt: null });
+  });
+
+  it("aborts when a refund commits between its ledger check and its commit", async () => {
+    const { payments, payout } = await batchedPayout();
+    const paying = db.$transaction(async (tx) => {
+      await markPlatformReferralPayoutPaid(tx, { payoutId: payout.id, reference: "synthetic-transfer", paidAt: new Date() });
+      await expect(refund(payments[0], GROSS_CENTS)).resolves.toMatchObject({ disposition: "completed" });
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(paying).rejects.toSatisfy(isRetryableTransactionConflict);
+
+    await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "batched", paidAt: null });
+    await expect(markPaid(payout.id)).rejects.toMatchObject({ code: "ledger_changed" });
+  });
+
+  it("aborts the refund's booking when the payout is paid in between", async () => {
+    const { payments, payout } = await batchedPayout();
+    const reversing = db.$transaction(async (tx) => {
+      await applyPlatformReferralRefund(tx, {
+        paymentTransactionId: payments[0].transactionId, providerName: "payuni", eventIdentity: "synthetic", refundAmountCents: GROSS_CENTS, isFullRefund: true, occurredAt: new Date(),
+      });
+      await markPaid(payout.id);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(reversing).rejects.toSatisfy(isRetryableTransactionConflict);
+
+    // The payout was paid from an unchanged ledger; the refund's retry then sees it paid.
+    await expect(db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 2_000 });
+    expect(await listPlatformReferralPayoutDifferences(db, { monthKey: payout.monthKey })).toEqual([]);
+  });
+
+  it("never pays an amount the ledger no longer holds when both run at the same time", async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const { payments, payout } = await batchedPayout();
+      const [paid, refunded] = await Promise.allSettled([markPaid(payout.id), refund(payments[0], GROSS_CENTS)]);
+      // PayUni moved the money, so the refund is always booked (its booking retries).
+      expect(refunded).toMatchObject({ status: "fulfilled", value: { disposition: "completed" } });
+      const after = await db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } });
+      const differences = await listPlatformReferralPayoutDifferences(db, { monthKey: payout.monthKey });
+      expect(after.status).toBe(paid.status === "fulfilled" ? "paid" : "batched");
+      expect(differences).toMatchObject([{ payoutId: payout.id, status: after.status, differenceCents: -1_000 }]);
+    }
+  });
+});
+
+describe("recalculating a batched payout (A21-03)", () => {
+  it("takes the ledger amount, leaves the batch with its totals corrected, and goes into the next batch", async () => {
+    const { monthKey, owner, payments, batchId, payout } = await batchedPayout();
+    await refund(payments[0], 5_000);
+
+    const result = await recalculate(payout.id);
+    expect(result.before).toMatchObject({ status: "batched", finalAmountCents: 2_000, payoutBatchId: batchId });
+    expect(result.payout).toMatchObject({ status: "pending", commissionAmountCents: 1_500, finalAmountCents: 1_500, payoutBatchId: null });
+    expect(await batchTotals(batchId)).toEqual({ totalAmountCents: 0, totalCount: 0 });
+
+    const next = await batchMonth(monthKey);
+    expect(next.batch).toMatchObject({ totalAmountCents: 1_500, totalCount: 1 });
+    await expect(markPaid(payout.id)).resolves.toMatchObject({ payout: { status: "paid", finalAmountCents: 1_500, ownerUserId: owner.id } });
+  });
+
+  it("closes a payout with nothing left, with a reason, and leaves the batch's other payouts alone", async () => {
+    const monthKey = ownMonth();
+    const [owner, other] = [await createOwner(), await createOwner()];
+    const payment = await earn(owner.id, monthKey);
+    await earn(other.id, monthKey);
+    const { batch } = await batchMonth(monthKey);
+    expect(await batchTotals(batch!.id)).toEqual({ totalAmountCents: 2_000, totalCount: 2 });
+    await refund(payment, GROSS_CENTS);
+
+    await recalculate((await payoutOf(owner.id, monthKey)).id);
+    expect(await payoutOf(owner.id, monthKey)).toMatchObject({
+      status: "void", finalAmountCents: 0, payoutBatchId: null, paidAt: null, outcomeReason: PLATFORM_REFERRAL_PAYOUT_NOTHING_LEFT_REASON,
+    });
+    expect(await batchTotals(batch!.id)).toEqual({ totalAmountCents: 1_000, totalCount: 1 });
+    expect(await payoutOf(other.id, monthKey)).toMatchObject({ status: "batched", finalAmountCents: 1_000, payoutBatchId: batch!.id });
+    expect(await listPlatformReferralPayoutDifferences(db, { monthKey })).toEqual([]);
+
+    // A commission booked for that month afterwards is still payable.
+    await earn(owner.id, monthKey);
+    await batchMonth(monthKey);
+    expect(await payoutOf(owner.id, monthKey)).toMatchObject({ status: "batched", finalAmountCents: 1_000, outcomeReason: null });
+  });
+
+  it("refuses a payout that is unchanged, paid, void or unknown", async () => {
+    const { payments, payout, batchId } = await batchedPayout();
+    await expect(recalculate(payout.id)).rejects.toMatchObject({ code: "ledger_unchanged" });
+    await markPaid(payout.id);
+    await refund(payments[0], GROSS_CENTS);
+    await expect(recalculate(payout.id)).rejects.toMatchObject({ code: "conflict" });
+    await expect(recalculate("missing-payout")).rejects.toMatchObject({ code: "conflict" });
+    expect(await batchTotals(batchId)).toEqual({ totalAmountCents: 2_000, totalCount: 1 });
+  });
+
+  it("releases a payout once when two administrators recalculate it at the same time", async () => {
+    const { payments, payout, batchId } = await batchedPayout();
+    await refund(payments[0], 5_000);
+    const results = await Promise.allSettled([recalculate(payout.id), recalculate(payout.id)]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(await batchTotals(batchId)).toEqual({ totalAmountCents: 0, totalCount: 0 });
+  });
+
+  it("tells finance to recalculate before voiding a batched payout whose ledger changed", async () => {
+    const { payments, payout } = await batchedPayout();
+    await refund(payments[0], 5_000);
+    const voiding = () => db.$transaction((tx) => voidPlatformReferralPayout(tx, { payoutId: payout.id, reason: "synthetic", occurredAt: new Date() }), SERIALIZABLE);
+    await expect(voiding()).rejects.toMatchObject({ code: "ledger_changed" });
+    await recalculate(payout.id);
+    await expect(voiding()).resolves.toMatchObject({ status: "void" });
+  });
+});
+
+describe("monthly sync with changed rows (A21-03)", () => {
+  it("skips and names a batched and a paid row that changed, and still batches the other referrers", async () => {
+    const monthKey = ownMonth();
+    const [batched, paid, voided, late] = [await createOwner(), await createOwner(), await createOwner(), await createOwner()];
+    const batchedPayment = await earn(batched.id, monthKey);
+    const paidPayment = await earn(paid.id, monthKey);
+    await earn(voided.id, monthKey);
+    await batchMonth(monthKey);
+    await markPaid((await payoutOf(paid.id, monthKey)).id);
+    const voidedPayout = await payoutOf(voided.id, monthKey);
+    await db.$transaction((tx) => voidPlatformReferralPayout(tx, { payoutId: voidedPayout.id, reason: "synthetic", occurredAt: new Date() }), SERIALIZABLE);
+    await refund(batchedPayment, 5_000);
+    await refund(paidPayment, GROSS_CENTS);
+    await earn(late.id, monthKey);
+
+    const { batch, synced, differences } = await batchMonth(monthKey);
+
+    expect(batch).toMatchObject({ totalAmountCents: 1_000, totalCount: 1 });
+    expect(await payoutOf(late.id, monthKey)).toMatchObject({ status: "batched", payoutBatchId: batch!.id });
+    expect(synced.map((row) => row.ownerUserId).sort()).toEqual([voided.id, late.id].sort());
+    expect(differences.map((row) => [row.ownerEmail, row.status, row.payoutAmountCents, row.ledgerAmountCents, row.differenceCents]).sort()).toEqual([
+      [batched.email, "batched", 1_000, 500, -500],
+      [paid.email, "paid", 1_000, 0, -1_000],
+    ].sort());
+    // Listed only: the paid row itself is not changed.
+    expect(await payoutOf(paid.id, monthKey)).toMatchObject({ status: "paid", finalAmountCents: 1_000 });
+    // Without a month it covers every month.
+    expect((await listPlatformReferralPayoutDifferences(db, { limit: 1_000 })).map((row) => row.ownerUserId)).toEqual(expect.arrayContaining([batched.id, paid.id]));
+  });
+
+  it("refuses to batch a month before it is over in UTC, and writes nothing", async () => {
+    const monthKey = ownMonth();
+    const owner = await createOwner();
+    await earn(owner.id, monthKey);
+    const [year, month] = monthKey.split("-").map(Number) as [number, number];
+    const monthEnd = new Date(Date.UTC(year, month, 1));
+
+    await expect(batchMonth(monthKey, new Date(monthEnd.getTime() - 1))).rejects.toMatchObject({ code: "month_not_ended" });
+    expect(await db.platformReferralPayout.count({ where: { ownerUserId: owner.id } })).toBe(0);
+    await expect(batchMonth(monthKey, monthEnd)).resolves.toMatchObject({ batch: { totalCount: 1 } });
+  });
+});
