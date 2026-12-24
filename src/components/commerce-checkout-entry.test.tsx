@@ -43,7 +43,7 @@ describe("CommerceCheckoutEntry", () => {
     window.history.replaceState({}, "", "/checkout/vendor-1/product-1?resume=1&flashSale=old-sale");
     window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
     saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409 }));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "Checkout request already finished" }) }));
     await act(async () => { root.render(<CommerceCheckoutEntry current={{ vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital", flashSaleRunId: "old-sale" }} />); });
     expect(window.location.search).toContain("flashSale=old-sale");
     expect(container.querySelector('a[href="/support/orders"]')?.textContent).toContain("原訂單");
@@ -91,7 +91,7 @@ describe("CommerceCheckoutEntry", () => {
   const finished = { ok: false, status: 409, json: async () => ({ error: "Checkout request already finished" }) };
   it.each([
     ["the order was paid meanwhile", finished, "訂單可能已付款完成"],
-    ["the refusal cannot be read", { ok: false, status: 409, json: async () => { throw new SyntaxError("synthetic"); } }, "訂單可能已付款完成"],
+    ["the refusal cannot be read", { ok: false, status: 409, json: async () => { throw new SyntaxError("synthetic"); } }, "暫時無法確認原訂單"],
     ["the lookup failed", new TypeError("synthetic network failure"), "暫時無法確認原訂單"],
     ["the order is no longer found", { ok: false, status: 404, json: async () => ({}) }, ""],
   ])("keeps the saved order and starts no new one when %s (review M-1)", async (_label, second, text) => {
@@ -105,6 +105,28 @@ describe("CommerceCheckoutEntry", () => {
     expect(container.textContent).toContain(text);
     if (text) expect(container.querySelector("[data-recovery]")).toBeNull();
     if (text.includes("已付款")) expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();
+  });
+
+  it.each([
+    ["is not JSON", async () => { throw new SyntaxError("synthetic"); }],
+    ["is empty", async () => null],
+    ["has no reason", async () => ({})],
+    ["is not an answer of this API", async () => "Conflict"],
+  ])("only offers to check again when the body of a 409 %s, because the order may be paid (A20-06 r-1)", async (_label, json) => {
+    const fetchMock = await openWithSavedOrder({ ok: false, status: 409, json }, finished);
+    expect(container.textContent).toContain("暫時無法確認原訂單");
+    expect(container.textContent).toContain("如果已經付款，請不要重複付款");
+    expect(container.querySelector('a[href="/support/orders"]')).toBeTruthy();
+    expect(buttonNamed("確認後開始新訂單")).toBeUndefined();
+    expect(buttonNamed("我確定還沒付款，重新購買")).toBeUndefined();
+    expect(container.querySelector("[data-recovery]")).toBeNull();
+    expect(savedKey()).toBe(key);
+
+    // Checking again asks about the same order; a readable answer then decides.
+    await act(async () => { buttonNamed("重新檢查付款狀態")!.click(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).idempotencyKey)).toEqual([key, key]);
+    expect(container.textContent).toContain("訂單可能已付款完成");
+    expect(savedKey()).toBe(key);
   });
 
   describe("a saved order of the same product opened from another page (review m-2)", () => {

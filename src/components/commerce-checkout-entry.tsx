@@ -37,17 +37,23 @@ type State =
   | { kind: "current"; normalPurchase?: boolean }
   | { kind: "recovered"; terms: Recovery };
 
-/** A refused recovery: the original payment is still being confirmed (PAY-09), or the request is over. */
+/**
+ * A refused recovery: the original payment is still being confirmed (PAY-09),
+ * or the request is over. A refusal without a readable reason says neither, so
+ * it only offers to check again: starting a new order would drop the saved one
+ * while it may already be paid (A20-06).
+ */
 async function refusedState(response: Response, record: CheckoutRecoveryRecord): Promise<State> {
   try {
     const body: unknown = await response.json();
     if (typeof body === "object" && body !== null && "code" in body && body.code === PAYMENT_CONFIRMING_CODE) {
       return { kind: "confirming", repurchaseAllowed: "repurchaseAllowed" in body && body.repurchaseAllowed === true, record };
     }
+    if (typeof body === "object" && body !== null && "error" in body && typeof body.error === "string") return { kind: "finished" };
   } catch {
-    // No readable reason: the plain finished state below.
+    // Not readable: the lookup has not answered.
   }
-  return { kind: "finished" };
+  return { kind: "error" };
 }
 
 /** A lookup that never answers counts as failed; it must not leave the buyer waiting. */
@@ -91,7 +97,7 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
     <CommerceCheckoutForm key="recovered" {...state.terms} recoveryOnly />
   </>;
   if (state.kind === "loading") return <p role="status" className="text-sm text-slate-600">正在檢查是否有可恢復的訂單…</p>;
-  if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查</button></div>;
+  if (state.kind === "error") return <div role="alert" className="space-y-3 text-sm text-slate-700"><p>暫時無法確認原訂單，請稍後再試。尚未建立新訂單；如果已經付款，請不要重複付款。</p><button type="button" className="font-semibold text-blue-700 underline" onClick={retry}>重新檢查付款狀態</button><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
   if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice repurchase={current && state.repurchaseAllowed ? <RepurchaseButton onConfirm={() => repurchase(state.record)} /> : null} /><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
   if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><p>這筆訂單可能已付款完成；如果已經付款，就不需要再購買一次。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button> : null}</div>;
   return <div role="status" className="space-y-3 text-sm text-slate-700"><p>目前無法建立新訂單，也找不到這個瀏覽器先前建立的待付款訂單。</p>{externalCheckoutUrl ? <a className="font-semibold text-blue-700 underline" href={externalCheckoutUrl}>前往商家指定的結帳頁</a> : null}</div>;
