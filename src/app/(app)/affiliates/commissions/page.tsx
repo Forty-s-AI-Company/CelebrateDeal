@@ -242,7 +242,7 @@ export default async function AffiliateCommissionsPage({
                     && payout.heldAmountCents === 0
                     && payout.finalAmountCents > 0
                     && payout.finalAmountCents === payout.commissionAmountCents + payout.adjustmentAmountCents ? (
-                    <div className="grid gap-2 md:col-span-3 md:grid-cols-[1fr_auto] md:items-end">
+                    <div className="grid gap-2 md:col-span-3">
                       <p className="text-sm text-slate-600">商家完成自行付款後，請留下人工出款編號 與付款備註；若作廢，系統會沖回尚未支付的佣金並同步更新聯盟月結狀態。</p>
                       <div className="flex flex-wrap gap-2">
                         {canRecordPayment ? <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-end gap-2">

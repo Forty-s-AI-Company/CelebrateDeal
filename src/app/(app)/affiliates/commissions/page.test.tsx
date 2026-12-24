@@ -94,6 +94,13 @@ describe("/affiliates/commissions route", () => {
     expect(confirmation).toMatch(/\brequired(?:="")?(?:\s|\/?>)/u);
   });
 
+  it("stacks the pending-payout explanation above its forms (A20-10)", async () => {
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+
+    expect(html).toContain('<div class="grid gap-2 md:col-span-3"><p');
+    expect(html).not.toContain("md:grid-cols-[1fr_auto] md:items-end");
+  });
+
   it("blocks marking enrolled payouts paid before export", async () => {
     mocks.payoutPolicyFindUnique.mockResolvedValue({ enabled: true });
     const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));

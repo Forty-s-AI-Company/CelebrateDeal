@@ -99,8 +99,9 @@ beforeEach(() => {
 
 describe("voidAffiliateCommissionAction", () => {
   it("appends one immutable reversal before voiding a non-paid commission", async () => {
+    // A20-10 (M1): the dashboard is told which commission was voided.
     await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"),
     );
 
     expect(testRuntime.assertServerActionSecurity).toHaveBeenCalledWith(expect.any(FormData));
@@ -153,7 +154,7 @@ describe("voidAffiliateCommissionAction", () => {
     testRuntime.commission.status = "paid";
     testRuntime.tx.affiliateCommission.findUniqueOrThrow.mockResolvedValue({ ...testRuntime.commission, status: "paid" });
 
-    await expect(voidAffiliateCommissionAction(formData({ reason: "paid correction" }))).rejects.toThrow(/^redirect:\/admin\/billing\/dashboard$/u);
+    await expect(voidAffiliateCommissionAction(formData({ reason: "paid correction" }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=reversed&commission=commission-1"));
 
     expect(testRuntime.assertAffiliateCommissionTransition).not.toHaveBeenCalled();
     expect(testRuntime.appendCommissionLedgerEntry).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({ entryType: "reversal", amountCents: -500 }));
@@ -210,7 +211,7 @@ describe("voidAffiliateCommissionAction", () => {
     });
 
     it("never redirects to a path from the form", async () => {
-      await expect(voidAffiliateCommissionAction(listForm({ origin: "https://attacker.example" }))).rejects.toThrow(/^redirect:\/admin\/billing\/dashboard$/u);
+      await expect(voidAffiliateCommissionAction(listForm({ origin: "https://attacker.example" }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"));
       await expect(voidAffiliateCommissionAction(listForm({ listQuery: "//attacker.example", listBy: "x", listMonth: "2026-13", listStatus: "x", listPage: "-1" })))
         .rejects.toThrow(new Error(`redirect:${listUrl}?result=voided&commission=commission-1&q=%2F%2Fattacker.example`));
     });
@@ -342,7 +343,7 @@ describe("voidAffiliateCommissionAction", () => {
   });
 
   it.each([["錯帳"], ["字".repeat(500)]])("accepts a reason at either limit", async (reason) => {
-    await expect(voidAffiliateCommissionAction(formData({ reason: ` ${reason} ` }))).rejects.toThrow(/^redirect:\/admin\/billing\/dashboard$/u);
+    await expect(voidAffiliateCommissionAction(formData({ reason: ` ${reason} ` }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"));
     expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({ after: expect.objectContaining({ reason }) }));
   });
 
