@@ -10,14 +10,16 @@ import {
 } from "@/app/actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
+import { LateSettlementPaymentsNote } from "@/components/late-settlement-payments-note";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
+import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
 import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { financeSecondApprovalThresholdCents } from "@/lib/settlement-adjustment";
-import { OPEN_OVERSOLD_LOCK_SCAN_LIMIT, oversoldRefundsBlockingLock } from "@/lib/settlement-period";
+import { OPEN_OVERSOLD_LOCK_SCAN_LIMIT, oversoldRefundsBlockingLock, settlementMonthEnded } from "@/lib/settlement-period";
 
 function currentMonthKey() {
   return new Date().toISOString().slice(0, 7);
@@ -41,7 +43,8 @@ const settlementErrorMessages: Record<string, string> = {
   same_approver: "大額調整必須由另一位平台管理員覆核，申請人不能自行核准。",
   not_pending: "這筆調整申請已處理或已被新的申請取代，請重新整理。",
   unsupported_currency: "這個月份有非新台幣（TWD）的交易，月結不會混加不同幣別；請先人工核對該商家的交易。",
-  stale_settlement: "月結計算後又有新的退款或上期結轉，請先重新產生月結再鎖定。",
+  stale_settlement: "月結計算後又有新的付款、手續費、退款或上期結轉，金額已經不同。請先重新產生月結再鎖定。",
+  month_not_ended: "這個月份還沒結束，仍可能有新的付款，不能鎖定月結。月份以 UTC 計算，請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定。",
   oversold_refund_pending: "這個商家還有「付款後商品已售完」（或訂單取消後才收到款項）的退款工作沒處理完，月結暫不鎖定。這些款項目前算在商家營收裡；先完成退款（或在金流後台退款後結案）把退款記進月結，才能確定之後的月結會扣回。處理完再鎖一次；若提示要重新產生月結，請先重新產生。",
   carry_forward_target_locked: "這個月份的負餘額結轉已由下一期月結扣抵，而下一期已經鎖定，因此不能再重新計算或調整。資料未變更。請在下一個未鎖定的月份以人工調整補差額。",
   unclassified_payment_purpose: "這個月份有無法判定用途的付款（不是買家訂單、方案費或帳單款），月結不會猜測是否計入商家營收；請先由工程人員核對並更新交易用途後再產生月結。",
@@ -112,7 +115,7 @@ export default async function AdminBillingSettlementsPage({
   const statusMessage = status ? settlementStatusMessages[status] : null;
   const approvalThresholdCents = financeSecondApprovalThresholdCents();
   const db = getDb();
-  const [vendors, settlementRows] = await Promise.all([
+  const [vendors, settlementRows, latePaymentsOf] = await Promise.all([
     db.vendor.findMany({
       orderBy: { createdAt: "desc" },
       include: { subscriptions: { where: { status: "active" }, include: { plan: true }, take: 1 } },
@@ -130,7 +133,9 @@ export default async function AdminBillingSettlementsPage({
         },
       },
     }),
+    readLateSettlementPayments(db, "all-vendors"),
   ]);
+  const now = new Date();
 
   // F-068: Settlement amounts are BigInt; this page formats and adds exact numbers.
   const settlements = settlementRows.map((settlement) => ledgerRowToNumbers(settlement));
@@ -231,6 +236,8 @@ export default async function AdminBillingSettlementsPage({
               <Metric label="調整" value={settlement.adjustmentAmountCents} />
             </div>
 
+            <LateSettlementPaymentsNote groups={latePaymentsOf(settlement)} />
+
             {settlement.carriedInCents !== 0 || settlement.carriedOutCents !== 0 ? (
               <div className="grid gap-1 rounded-lg border border-orange-200 bg-orange-50 p-4 text-sm text-orange-950" role="note">
                 {settlement.carriedInCents !== 0 ? <p>上期負餘額扣抵：{formatCurrency(settlement.carriedInCents)}</p> : null}
@@ -302,7 +309,9 @@ export default async function AdminBillingSettlementsPage({
                 </p>
               </form>
 
-              {!settlement.lockedAt ? (
+              {!settlement.lockedAt && !settlementMonthEnded(settlement.monthKey, now) ? (
+                <p className="max-w-56 text-sm text-slate-600">月份還沒結束，台灣時間次月 1 日上午 8 點後才能鎖定月結。</p>
+              ) : !settlement.lockedAt ? (
                 <form action={lockSettlementAction}>
                   <CsrfField />
                   <input type="hidden" name="id" value={settlement.id} />

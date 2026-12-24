@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
   settlementFindMany: vi.fn(),
   vendorFindMany: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
@@ -13,6 +14,7 @@ vi.mock("@/lib/db", () => ({
   getDb: () => ({
     settlement: { findMany: mocks.settlementFindMany },
     vendor: { findMany: mocks.vendorFindMany },
+    $queryRaw: mocks.queryRaw,
   }),
 }));
 
@@ -49,6 +51,7 @@ const settlement = (overrides: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.queryRaw.mockResolvedValue([]);
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.vendorFindMany.mockResolvedValue([vendor, {
     ...vendor,
@@ -148,5 +151,23 @@ describe("admin settlement source attribution", () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain(message);
     expect(html).not.toContain("raw-provider-error");
+  });
+
+  it("offers the lock only after the month ended in UTC, and names late payments (A20-11)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-07-31T23:59:59.999Z") });
+    try {
+      mocks.settlementFindMany.mockResolvedValue([settlement({ status: "draft", lockedAt: null })]);
+      mocks.queryRaw.mockResolvedValue([{ vendorId: vendor.id, settlementMonthKey: "2026-07", paidMonthKey: "2026-06", paymentCount: 1, grossAmountCents: BigInt(10_000), orderNumbers: ["LATE-1"] }]);
+      const open = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
+      expect(open).toContain("月份還沒結束，台灣時間次月 1 日上午 8 點後才能鎖定月結。");
+      expect(open).not.toContain("正在鎖定月結");
+      expect(open).toContain("2026-06 付款 1 筆，付款金額合計 NT$100；訂單編號：LATE-1");
+      vi.setSystemTime(new Date("2026-08-01T00:00:00.000Z"));
+      const ended = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
+      expect(ended).toContain(">鎖定月結</button>");
+      expect(ended).not.toContain("月份還沒結束");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

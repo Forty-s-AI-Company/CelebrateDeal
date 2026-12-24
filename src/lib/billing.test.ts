@@ -322,8 +322,11 @@ describe("F-038 settlement counts only buyer orders", () => {
       where: {
         vendorId: "vendor-1",
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") },
-        ...buyerOrderScope,
+        AND: [
+          buyerOrderScope,
+          // A20-11: the month's own payments plus the late ones that an earlier locked month handed over.
+          { OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }] },
+        ],
       },
     });
     expect(dependencies.db.refundRecord.aggregate).toHaveBeenCalledWith(expect.objectContaining({
@@ -361,7 +364,7 @@ describe("F-038 settlement counts only buyer orders", () => {
       where: {
         vendorId: "vendor-1",
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") },
+        OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }],
         purpose: "unclassified",
         primaryCommerceOrder: { is: null },
       },

@@ -5,6 +5,7 @@ import { statusLabel } from "@/lib/status-labels";
 import { calculateStreamUsageMinutes, monthRange } from "@/lib/billing";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { streamQuotaNotification } from "@/lib/stream-quota";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 
@@ -151,7 +152,8 @@ export default async function BillingUsagePage() {
       where: {
         vendorId: vendor.id,
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: { gte: start, lt: end },
+        // A20-11: the same payments as this month's settlement, late ones included.
+        ...settlementMonthPaymentWhere(monthKey, { start, end }),
       },
       orderBy: { occurredAt: "desc" },
     }),

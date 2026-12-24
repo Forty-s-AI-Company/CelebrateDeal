@@ -6,6 +6,7 @@ import {
   openOversoldRefundsBlockingLock,
   oversoldRefundsBlockingLock,
   SettlementInputsChangedError,
+  SettlementMonthNotEndedError,
   settlementLockErrorCode,
   settlementLockErrorRedirect,
   SettlementOversoldRefundPendingError,
@@ -13,15 +14,17 @@ import {
 } from "@/lib/settlement-period";
 
 describe("settlementLockErrorCode (F-039, A9-01)", () => {
-  it("maps only the two lock refusals to their settlements page codes", () => {
+  it("maps only the lock refusals to their settlements page codes", () => {
     expect(settlementLockErrorCode(new SettlementInputsChangedError())).toBe("stale_settlement");
     expect(settlementLockErrorCode(new SettlementOversoldRefundPendingError())).toBe("oversold_refund_pending");
+    expect(settlementLockErrorCode(new SettlementMonthNotEndedError())).toBe("month_not_ended");
     expect(settlementLockErrorCode(new Error("oversold_refund_pending"))).toBeNull();
     expect(settlementLockErrorCode("stale_settlement")).toBeNull();
   });
 
   it("returns to the settlements page; an oversold refusal also names the settlement (review MINOR-1)", () => {
     expect(settlementLockErrorRedirect(new SettlementInputsChangedError(), "settlement-1")).toBe("/admin/billing/settlements?error=stale_settlement");
+    expect(settlementLockErrorRedirect(new SettlementMonthNotEndedError(), "settlement-1")).toBe("/admin/billing/settlements?error=month_not_ended");
     expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "settlement-1"))
       .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=settlement-1");
     // The id is encoded, never spliced into the address as is.

@@ -412,7 +412,7 @@
 | Provider paid | 簽章有效、已知 pending order、幣別及金額相符 | paid 與 eligible commission；provider＋event ID、conversion unique key |
 | Partial／full refund | 已知交易、有效退款事件及剩餘可退金額 | RefundRecord 與冪等 void／append-only 負向 adjustment；provider＋refund event ID |
 | Chargeback／拒付 | 已驗證 provider 拒付事件、已知原交易與金額 | 冪等 commission void／append-only 負向 adjustment；provider＋chargeback event ID，已鎖結算另追加 adjustment |
-| Settlement lock | reconciliation 乾淨、核准期間；退款與結轉與計算時相同（F-039）；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
+| Settlement lock | reconciliation 乾淨、核准期間；月份已結束（UTC，A20-11）；付款、費用（A20-11）、退款與結轉（F-039）與計算時相同；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
 | Payout | 已鎖定且 eligible 的 settlement、核准帳戶 | batch／item state；batch＋settlement |
 
 **直播報名與銷售專案（F1，money-audit 2026-12-16）**：結帳時伺服器以簽章報名 Cookie（30 天）解析同商家、已驗證的報名。漏斗結帳只在報名直播的專案等於漏斗專案時帶報名歸因，訂單專案是漏斗專案，商品綁定檢查不變。非漏斗結帳（一般商品頁、post-purchase 加購、團隊漏斗商品位等）的報名專案只用來記帳，不是商品篩選：主商品（與 order bump）全部連到該專案時，訂單 `projectId` 才是該專案，否則不帶專案、照常結帳；判斷在建立訂單的同一個 Serializable 交易內以 `SalesProjectProduct`（綁目前 vendor）查（`src/lib/checkout-registration-project.ts`）。報名歸因（`formSubmissionId`／`sourceLiveId`）在非漏斗結帳一律保留，不看商品是否在專案內：直播商品（`LiveProduct`）不受專案限制，主持人推送的商品可能不在專案內；團隊名單歸因（佣金）也讀同一個 `formSubmissionId`；沒有專案的直播本來就這樣歸因。因此 P 以外的成交會算進直播成效（單場分析、總覽），但訂單沒有 `projectId`，不會出現在專案的顧客活動（`customer-crm.ts` 依訂單專案篩選）；兩邊口徑不同是刻意的，與沒有專案的直播一致。
@@ -652,6 +652,33 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 - **月結鎖定**：`lockSettlementAction` 在同一個 Serializable 鎖定交易內呼叫 `assertSettlementLockable`（`src/lib/settlement-period.ts`）：先檢查退款與結轉沒變（F-039），再數這個商家開啟中的售完退款工作，只要有一筆的款項是在這個月份結束前收的（或讀不到這個商家的這筆交易）就拒絕鎖定，回 `/admin/billing/settlements?error=oversold_refund_pending&settlement=<月結 id>`；月結頁說明原因，並列出擋住這筆月結的每一筆售完工作，各自連到 `/admin/billing/webhooks/<事件 id>`（審查 MINOR-1；網址的月結 id 只用來查詢，商家與月份取自月結紀錄）。這個商家開啟中的售完工作達到 500 筆讀取上限時直接拒絕鎖定並提示（審查 NIT-2，fail closed）。只擋鎖定，不擋產生月結草稿（讓財務先看到數字）。以「其他」結案的工作不再擋。
   - **這個檢查的目的**（審查 MAJOR-1，選 B）：逼財務先把售完退款記帳，讓之後的月結一定扣回；它**不保證款項不先付出去**。退款記在記帳當月，所以常見的「月初鎖上個月」流程是：上個月收的售完款項先擋住上個月的鎖定 → 財務本月退款或結案，退款記進本月 → 上個月的退款沒變，不必重新產生就能鎖定，並照原數字撥出這筆款項 → 本月月結出現對應的扣回（退款金額與兩項費用；本月不夠扣時轉成負餘額結轉，見 F-039）。商家之後沒有營收或停用時，扣回可能收不回來，這是維持 D-32 的已知風險。付款與退款在同一個未鎖定月份時，退款直接抵掉營收，該月要先重新產生（否則 `stale_settlement`）再鎖定。
   - **擋的範圍**（審查 MINOR-1，主對話決定維持）：之前月份（甚至已鎖定月份）收的款項也會擋之後每個月的鎖定，直到工作處理完；只有月份結束後才收的款項不擋。代價是一筆沒處理的售完工作會延後這個商家之後所有月份的撥款，所以月結頁直接列出要處理的工作，runbook 也要求部署前先清查。
+
+### 月結鎖定後才入帳的付款（A20-11）
+
+金流的付款通知可能遲到（月底付款、次月通知、補單查詢 A-2 05、人工對帳、管理員重送），而每個月只鎖定一次。以前月結只看付款時間（`occurredAt`），原月份鎖定後才入帳的付款不會出現在任何月結，商家收不到這筆錢。
+
+- **規則**：與退款相同（F-039／D-32），原月份已鎖定時記到「第一個未鎖定的月份」。付款第一次變成已付款時，`processPaymentWebhook` 在同一個 Serializable 交易內把該月份寫進 `PaymentTransaction.settlementMonthKey`（`latePaymentSettlementMonthKey`，`src/lib/settlement-period.ts`）；原月份沒鎖定就維持 NULL，代表付款時間的 UTC 月份。`occurredAt` 不改，仍是真正的付款時間。之後的重送、退款、拒付都不改這一欄。
+- **只有一種讀法**：凡是要加總某個月結月份的付款，一律用 `settlementMonthPaymentWhere(monthKey, monthRange(monthKey))`（`src/lib/settlement-month-scope.ts`），不可以只用 `occurredAt`。目前使用者：`calculateSettlement`（商家與平台月結頁、帳單、撥款批次都讀它寫下的結果）、鎖定檢查、課程分潤出款、用量頁「本月成交額」與「預估交易服務費」。報表、訂單、直播成效看的是「何時付款」，仍用 `occurredAt`。
+- **範圍**：只有商家營收付款（`SETTLEMENT_REVENUE_TRANSACTION_WHERE`：`buyer_order`，或有訂單的 `unclassified`）。平台方案費、帳單付款、未分類付款的規則不變。
+- **費用**：總額、金流費、平台費都在併入月計算。聯盟佣金與平台月費規則不變。商家自收（byo）的月結沒有撥款，併入月只多列出營收。撥款與否看**併入月**當時的訂閱收款方式；併入月沒有有效訂閱就不會產生月結，要人工處理。
+- **退款**：退款月份不會早於付款的併入月（併入月是第一個未鎖定月份，退款也取第一個未鎖定月份），所以同月互抵、跨月扣回、負餘額結轉都照 F-039。
+- **鎖定前檢查**（`assertSettlementLockable`，依序）：
+  1. 月份還沒結束（UTC；台灣時間次月 1 日 08:00）→ `month_not_ended`。平台月結頁在那之前不顯示鎖定按鈕。
+  2. 退款或結轉改變（F-039）、付款總額或費用改變（A20-11）→ `stale_settlement`，請財務重新產生。選擇擋下而不是自動納入，因為鎖定的金額必須是財務看過的那一份；帳單也是在產生時寫入。付款檢查是兩個彙總查詢，不隨付款筆數增加往返次數。
+  3. 開啟中的售完退款（A9-01）→ `oversold_refund_pending`。
+- **併發**：入帳交易讀「哪些月份已鎖定」、寫付款；鎖定交易讀付款、寫 `lockedAt`。兩者重疊時 PostgreSQL 一定中止其中一個：入帳會自動重試並改記下一個月；鎖定回 `conflict` 或 `stale_settlement`。
+- **看得懂**：商家月結頁與平台月結頁都在併入月列出「本期包含先前月份的付款」（原付款月份、筆數、付款金額、訂單編號，最多 20 個）。
+- **課程講師與團隊分潤（F／G）**：原本有同樣的漏付，而且遲到的分潤會讓原月份的待出款與帳目不符、永遠無法登記為已出款。出款的彙總、詳細頁與登記出款都改用同一個月份規則。**推廣佣金**用自己的 `AffiliateCommission.monthKey`，不在這裡處理。
+- **已知限制**：付款所屬月份鎖定後，金流又送來不同的手續費時，不會重算已鎖定的月結（既有行為）。
+- **A20-11 之前漏掉的付款**：不自動改任何資料，也不改已鎖定的月結。唯讀腳本（正式站要 owner 授權，`DATABASE_URL` 由核准的 shell 注入）：
+
+  ```sh
+  DATABASE_URL=<由核准的 shell 注入> node --import tsx scripts/settlement-missed-payments.ts
+  ```
+
+  它比對每個已鎖定月結存下的總額與該月付款現在的總額，列出不同的月份、鎖定後才入帳的付款（以伺服器寫訂單事件的時間為準），以及應補給商家的 `missedNetCents`（總額減金流費、平台費；之後的退款已在退款當月扣過，不再扣一次）。`explained: true` 表示列出的付款剛好等於差額；`false` 要逐筆查，不可直接補。結束碼 0＝沒有、1＝有、2＝設定或讀取失敗。
+  補回：平台收款的商家，由財務在該商家**未鎖定**月份的月結用「人工調整」補 `missedNetCents`（既有流程：必填原因、達門檻要第二人核准、寫 audit），原因寫上交易 id。調整只收整數新台幣，有角分時由財務決定進位。商家自收的月份不用補。腳本之後仍會列出已補的月份（已鎖定的月結不變），所以補之前要先查該交易 id 是否已在調整紀錄裡。
+- **部署順序**：migration（欄位、索引）先於程式。新舊程式同時執行時，舊程式不認得這一欄，只會少算、不會重複算；為避免少算，部署期間不要產生或鎖定月結，部署後先重新產生草稿再鎖。
 
 ### 已取消訂單收到付款（A8-04）
 

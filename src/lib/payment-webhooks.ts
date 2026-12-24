@@ -64,7 +64,7 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
-import { refundSettlementMonthKey } from "@/lib/settlement-period";
+import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 import { PaymentProviderNotAllowedError, paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 import {
@@ -1540,6 +1540,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
             status: nextStatus,
             ...(clearsTransientCheckoutKey ? { checkoutIdempotencyKey: null } : {}),
             ...(updatesOccurredAt ? { occurredAt } : {}),
+            ...await settlementMonthOfBookedPayment(tx, currentTransaction, nextStatus, occurredAt),
             metadata: transactionMetadata,
           },
         })

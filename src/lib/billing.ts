@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isSupportedCheckoutCurrency, SUPPORTED_CHECKOUT_CURRENCY, UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { estimateVendorUsage, MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE } from "@/lib/usage-estimation";
 
 type SubscriptionWithPlan = VendorSubscription & { plan: BillingPlan };
@@ -28,8 +29,6 @@ export const SETTLEMENT_REVENUE_TRANSACTION_WHERE = {
     { purpose: "unclassified", primaryCommerceOrder: { isNot: null } },
   ],
 } satisfies Prisma.PaymentTransactionWhereInput;
-
-const SETTLED_PAYMENT_STATUSES = ["paid", "partially_refunded", "refunded"];
 
 export class UnclassifiedPaymentPurposeError extends Error {
   readonly code = "unclassified_payment_purpose" as const;
@@ -291,8 +290,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
       where: {
         vendorId,
         status: { in: SETTLED_PAYMENT_STATUSES },
-        occurredAt: { gte: start, lt: end },
-        ...SETTLEMENT_REVENUE_TRANSACTION_WHERE,
+        AND: [SETTLEMENT_REVENUE_TRANSACTION_WHERE, settlementMonthPaymentWhere(monthKey, { start, end })],
       },
     }),
     db.refundRecord.aggregate({
@@ -337,7 +335,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
       where: {
         vendorId,
         status: { in: SETTLED_PAYMENT_STATUSES },
-        occurredAt: { gte: start, lt: end },
+        ...settlementMonthPaymentWhere(monthKey, { start, end }),
         purpose: "unclassified",
         primaryCommerceOrder: { is: null },
       },
