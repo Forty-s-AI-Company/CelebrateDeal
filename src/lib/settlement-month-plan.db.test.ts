@@ -475,5 +475,11 @@ describe("ended months without a settlement are listed until someone settles the
     await refund(t, payment, 10_000);
     const february = { ...NOTHING, monthKey: FEBRUARY, paymentCount: 1, grossAmountCents: 50_000, refundCount: 2, refundAmountCents: 15_000 };
     await expect(lists(t, "2024-03-05T00:00:00.000Z")).resolves.toEqual({ page: [february], script: [february] });
+    // Paid in February but settled in May: it is May's money, and May has not ended for the page.
+    const late = await sale(t, 7_000, "2024-02-12T00:00:00.000Z");
+    await db.paymentTransaction.update({ where: { id: late.id }, data: { settlementMonthKey: MAY } });
+    await expect(lists(t, "2024-03-05T00:00:00.000Z")).resolves.toEqual({
+      page: [february], script: [february, { ...NOTHING, monthKey: MAY, paymentCount: 1, grossAmountCents: 7_000 }],
+    });
   });
 });

@@ -32,7 +32,10 @@ class CommissionAlreadyReversed extends Error {}
  * the dashboard. The form only names the list; both paths are fixed here. */
 function commissionVoidReturn(formData: FormData) {
   if (text(formData, "origin") !== ADMIN_AFFILIATE_COMMISSIONS_ORIGIN) {
-    return (message: { error?: string; result?: CommissionVoidResult; commission?: string } = {}) => `/admin/billing/dashboard${message.error ? `?error=${message.error}` : ""}`;
+    return (message: { error?: string; result?: CommissionVoidResult; commission?: string } = {}) => {
+      const query = new URLSearchParams(message).toString();
+      return `/admin/billing/dashboard${query ? `?${query}` : ""}`;
+    };
   }
   const filters = parseAdminCommissionFilters({
     q: text(formData, "listQuery"), by: text(formData, "listBy"), month: text(formData, "listMonth"),

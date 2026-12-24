@@ -120,7 +120,7 @@ describe("/affiliates/commissions/[id]", () => {
     expect(html).toContain("ORDER-SYNTHETIC");
     expect(html).toContain("affiliate-transfer-reference");
     expect(html).toContain("synthetic merchant payment note");
-    expect(html).toContain("dispute_lost");
+    expect(html).toContain("爭議敗訴扣回");
     expect(html).toContain("dispute-1");
     expect(html).toContain("case-123");
     expect(html).toContain("金額一致");
@@ -135,9 +135,9 @@ describe("/affiliates/commissions/[id]", () => {
     ]);
     const html = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
 
-    expect(html).toContain("webhook · 層級 直接 · PARTNER-1");
-    expect(html).toContain("webhook · 層級 第 1 層 · TESTP2");
-    expect(html).toContain("webhook · 層級 直接 · 無推廣碼");
+    expect(html).toContain("付款後自動入帳 · 層級 直接 · PARTNER-1");
+    expect(html).toContain("付款後自動入帳 · 層級 第 1 層 · TESTP2");
+    expect(html).toContain("付款後自動入帳 · 層級 直接 · 無推廣碼");
     expect(mocks.commissionFindMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-current", affiliateId: "affiliate-current", monthKey: "2026-07" },
     }));
@@ -202,8 +202,21 @@ describe("/affiliates/commissions/[id]", () => {
 
     const html = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
 
-    expect(html).toContain("Commission 超過 250 筆");
+    expect(html).toContain("佣金超過 250 筆");
     expect(html).toContain("金額一致");
     expect(html).not.toContain("金額不一致");
+  });
+});
+
+describe("payout detail wording and layout (A20-10)", () => {
+  const render = async () => renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: "affiliate-payout-current" }) }));
+
+  it("shows plain words instead of internal codes and keeps the wide table in its card", async () => {
+    mocks.ledgerFindMany.mockResolvedValue([...ledgerEntries, { id: "ledger-void", affiliateCommissionId: "commission-current", entryType: "reversal", amountCents: -400, providerName: "admin", eventIdentity: "admin:void:commission-current", disputeCaseId: null, occurredAt: new Date("2026-07-04T00:00:00.000Z") }]);
+    const html = await render();
+
+    for (const text of ["付款後自動入帳", "帳目餘額", "事件代碼", "爭議案件", "佣金入帳", "爭議敗訴扣回", "沖回", "平台管理員作廢"]) expect(html).toContain(text);
+    for (const text of ["admin:void:", "Balance", "Dispute case", ">accrual<", ">reversal<", ">webhook<", "出款編號</th>"]) expect(html).not.toContain(text);
+    expect(html).toContain('class="grid grid-cols-1 gap-4"');
   });
 });

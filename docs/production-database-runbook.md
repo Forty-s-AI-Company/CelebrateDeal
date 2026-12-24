@@ -550,7 +550,7 @@ CSRF_SECRET=<production 的 CSRF_SECRET> DATA_ENCRYPTION_KEYRING=<production 的
 
    0 列代表不用處理。每一列是一個月份（`sourceMonthKey`）的負餘額已經在 `targetMonthKey` 扣掉，但它自己還沒鎖定。從最早的月份開始：
    - 先重新產生 `sourceMonthKey` 的月結，成功就立刻鎖定，這一列就結束了。
-   - 回 `carry_forward_target_locked` 代表那個月在被扣抵之後又有新的付款或退款。**不要**改已鎖定的月結，也不要改結轉金額（已經扣過一次，改了會重複扣或重複撥）。取得 owner 授權後，由工程人員把扣抵之後才入帳的那幾筆改記到商家最早的未鎖定月份：付款改 `PaymentTransaction.settlementMonthKey`，退款改 `RefundRecord.monthKey`。只改查清楚的那幾筆，並留下前後值。然後重新產生並鎖定 `sourceMonthKey`，再重新產生被改記的月份，那些錢會在那個月撥款或扣回。
+   - 回 `carry_forward_target_locked` 代表那個月在被扣抵之後又有新的付款或退款。**不要**改已鎖定的月結，也不要改結轉金額（已經扣過一次，改了會重複扣或重複撥）。取得 owner 授權後，由工程人員把扣抵之後才入帳的那幾筆改記到 `targetMonthKey` 之後第一個未鎖定的月份（不是 `sourceMonthKey` 自己，改記到它等於沒改）：付款改 `PaymentTransaction.settlementMonthKey`，退款改 `RefundRecord.monthKey`。只改查清楚的那幾筆，並留下前後值。然後重新產生並鎖定 `sourceMonthKey`，再重新產生被改記的月份，那些錢會在那個月撥款或扣回。
    - 改記之後仍回 `carry_forward_target_locked`，代表差額另有原因（例如手續費更正），停下來由財務與工程一起查，不要繼續改資料。
 7. 舊的漏付**不會**自動修好：舊的遲到佣金在下次鎖定時會自動移到未鎖定月份（A20-04），舊的遲到付款與卡住的講師出款要人工處理（同一份文件的「A20-11 之前漏掉的課程付款」）。
 

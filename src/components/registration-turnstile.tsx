@@ -38,8 +38,20 @@ export function RegistrationTurnstile({ pending, eager = false }: { pending: boo
     return () => { for (const name of START_EVENTS) form.removeEventListener(name, start); };
   }, [started, siteKey]);
 
+  // L1: the started widget is an empty, zero-height box until Cloudflare needs
+  // the visitor, yet still costs the form's row gap. While it is that small it
+  // stays out of the layout; once it has something to show it takes its place.
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const element = marker.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setVisible(element.offsetHeight > 0));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [siteKey]);
+
   if (!siteKey) return null;
-  return <div ref={marker} data-registration-turnstile="" className="empty:hidden">
+  return <div ref={marker} data-registration-turnstile="" className={visible ? "empty:hidden" : "absolute empty:hidden"}>
     {started ? <TurnstileWidget siteKey={siteKey} action={TURNSTILE_ACTIONS.publicRegistration} optional pending={pending} /> : null}
   </div>;
 }
