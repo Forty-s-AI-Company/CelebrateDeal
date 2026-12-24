@@ -1852,29 +1852,30 @@ function focusedElement() {
 /**
  * Asks the server where the downline who brought this viewer in sends the
  * pressed product. `ignored`: another press is already being answered, or the
- * viewer left the room meanwhile.
+ * viewer left the room or bought something else (`abandon`) meanwhile.
  */
 function usePartnerDestinationLookup(live: Pick<LivePageData, "id" | "vendorId">, entry: LivePartnerEntry) {
   const [isPending, setIsPending] = useState(false);
   const pendingRef = useRef(false);
-  const leftRoomRef = useRef(false);
-  useEffect(() => {
-    leftRoomRef.current = false;
-    return () => { leftRoomRef.current = true; };
-  }, []);
+  const lookupIdRef = useRef(0);
+  useEffect(() => () => { lookupIdRef.current += 1; }, []);
+  function abandon() {
+    lookupIdRef.current += 1;
+  }
   async function find(productId: string) {
     if (pendingRef.current) return { ignored: true, destination: null };
     pendingRef.current = true;
     setIsPending(true);
+    const lookupId = lookupIdRef.current;
     try {
       const destination = await fetchLivePartnerDestination({ vendorId: live.vendorId, liveId: live.id, productId, ...entry });
-      return { ignored: leftRoomRef.current, destination };
+      return { ignored: lookupIdRef.current !== lookupId, destination };
     } finally {
       pendingRef.current = false;
       setIsPending(false);
     }
   }
-  return { isPending, find };
+  return { isPending, find, abandon };
 }
 
 function useExternalNavigationIntent({
@@ -1953,7 +1954,10 @@ function useExternalNavigationIntent({
     if (!product) return setCheckoutError("目前無法完成結帳，請稍後再試。");
     // 快閃優惠只走原生結帳；不沿用舊播放器快照中的外部付款網址。
     // 優惠只屬於原本的商品，所以快閃搶購也不換成下線的連結。
-    if (flashSaleRunId) return completeProductCheckout(product, undefined, flashSaleRunId);
+    if (flashSaleRunId) {
+      partnerLookup.abandon();
+      return completeProductCheckout(product, undefined, flashSaleRunId);
+    }
     let externalUrl = product.checkoutUrl;
     // 直播按鈕會在查詢期間停用而失去焦點，先記住它，留在直播時才能還原。
     const trigger = focusedElement();

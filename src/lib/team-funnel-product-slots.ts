@@ -400,11 +400,21 @@ export async function prepareTeamFunnelPartnerProductSlotOverride(
  * the caller's other writes. The composite foreign keys of
  * PartnerProductSlotOverride bind the page, the slot and the product to
  * `vendorId` in this final statement.
+ *
+ * A write without a product and a URL clears the setting: the table accepts no
+ * empty override (PartnerProductSlotOverride_target_check), and no row already
+ * means "use the template's product".
  */
-export function writeTeamFunnelPartnerProductSlotOverride(
+export async function writeTeamFunnelPartnerProductSlotOverride(
   client: Prisma.TransactionClient,
   write: TeamFunnelPartnerProductSlotOverrideWrite,
 ) {
+  if (!write.productId && !write.overrideUrl) {
+    await client.partnerProductSlotOverride.deleteMany({
+      where: { vendorId: write.vendorId, pageId: write.pageId, productSlotId: write.productSlotId },
+    });
+    return null;
+  }
   return client.partnerProductSlotOverride.upsert({
     where: { pageId_productSlotId: { pageId: write.pageId, productSlotId: write.productSlotId } },
     create: {

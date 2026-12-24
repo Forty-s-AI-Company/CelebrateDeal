@@ -2317,6 +2317,20 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
     expect(navigation.push).toHaveBeenCalledOnce();
   });
 
+  it("drops the pending answer when the viewer takes the flash sale meanwhile", async () => {
+    enter("?sourcePage=downline-page");
+    const pending = deferred<Response>();
+    fetchMock.mockReturnValue(pending.promise);
+    const tree = renderLive(spotlight);
+    const pressed = (checkoutButtons(tree)[0]!.props.onClick as () => Promise<void>)();
+    const advanced = findElements(tree, (element) => typeof element.type === "function" && element.type.name === "LiveAdvancedInteractions")[0];
+    await (advanced!.props.onCheckout as (productId: string, runId: string) => Promise<void>)("test-fixture-product-1", "sale-run");
+    pending.resolve(answer({ kind: "external", url: "https://downline.example.test/buy" }));
+    await pressed;
+    expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/test-fixture-product-1?flashSale=sale-run`);
+    expect(dialogs(renderLive(spotlight))).toHaveLength(0);
+  });
+
   it("does not pull the viewer back to checkout when the answer arrives after they left the room", async () => {
     enter("?sourcePage=downline-page");
     const pending = deferred<Response>();
@@ -2324,7 +2338,7 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
     hookState.effectsEnabled = true;
     const button = checkoutButtons(renderLive(spotlight))[0]!;
     // Run only the mount effect that notes leaving the room; the others need a real browser.
-    const leaveEffect = hookState.pendingEffects.find(({ effect }) => effect.toString().includes("leftRoomRef"));
+    const leaveEffect = hookState.pendingEffects.find(({ effect }) => effect.toString().includes("lookupIdRef"));
     const unmount = leaveEffect?.effect();
     const pressed = (button.props.onClick as () => Promise<void>)();
     (unmount as () => void)();

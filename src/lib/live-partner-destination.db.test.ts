@@ -109,7 +109,7 @@ describe.each(entries)("downline destination through the %s", (_name, enter) => 
     expect(await destination(enter(a))).toBeNull();
   });
 
-  it.each([
+  it.each<[string, { overrideUrl?: string }, Prisma.ProductUncheckedUpdateInput]>([
     ["the link is unsafe", { overrideUrl: "javascript:alert(1)" }, {}],
     ["the product was deactivated", {}, { isActive: false }],
     ["the product is sold out", {}, { inventory: 0 }],
@@ -118,7 +118,7 @@ describe.each(entries)("downline destination through the %s", (_name, enter) => 
   ])("keeps the upline's destination when %s", async (_reason, override, product) => {
     if (Object.keys(product).length) await db.product.update({ where: { id: a.ownProductId }, data: product });
     await db.vendor.update({ where: { id: a.vendor.id }, data: { betaFeatureGrants: [] } });
-    await setOverride(a, "overrideUrl" in override ? override : { productId: a.ownProductId });
+    await setOverride(a, override.overrideUrl ? override : { productId: a.ownProductId });
     expect(await destination(enter(a))).toBeNull();
   });
 
@@ -254,6 +254,25 @@ describe("downline destination: prices and locks", () => {
     expect(await db.teamFunnelTemplateFieldLock.count({ where: { templateVersionId: a.c.team.versionId } })).toBe(2);
     expect(await save("javascript:alert(1)")).toMatchObject({ status: "error" });
     expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL });
+  });
+
+  it("saves a page whose other slots stay empty, and clears a setting back to the upline's destination", async () => {
+    await db.teamFunnelTemplateProductSlot.create({
+      data: { vendorId: a.vendor.id, templateVersionId: a.c.team.versionId, productId: a.ownProductId, slotKey: "consultation", displayOrder: 1 },
+    });
+    // Another member's override of the same slot must survive the clearing.
+    const others = await db.partnerProductSlotOverride.create({
+      data: { vendorId: a.vendor.id, pageId: a.c.team.sourcePageId, productSlotId: a.slotId, overrideUrl: "https://upline.example.test/" },
+    });
+    runtime.actor = withAllFeatures(a.actors.support);
+    const save = (url: string) => savePartnerPageAction({ status: "idle", message: "" }, formData({
+      teamId: a.teamId, pageId: a.pageId, headline: "標題", ctaLabel: "加入", product_main_product: "", url_main_product: url, product_consultation: "", url_consultation: "",
+    }));
+    expect(await save(PARTNER_URL)).toMatchObject({ status: "success" });
+    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await save("")).toMatchObject({ status: "success" });
+    expect(await destination(viaPage(a))).toBeNull();
+    expect(await db.partnerProductSlotOverride.findMany({ where: { vendorId: a.vendor.id }, select: { id: true } })).toEqual([{ id: others.id }]);
   });
 });
 
