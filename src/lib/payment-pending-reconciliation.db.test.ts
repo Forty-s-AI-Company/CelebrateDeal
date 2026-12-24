@@ -200,6 +200,8 @@ afterEach(async () => {
   // The reconciler scans globally: a fixture that outlives its test must never be due again.
   await db.paymentTransaction.updateMany({ where: { vendorId: { in: ids }, status: { in: ["pending", "expired"] } }, data: { status: "failed" } });
   await db.webhookEvent.deleteMany({ where: { OR: [{ vendorId: { in: ids } }, { provider: "payuni", eventId: { contains: "RECON" } }] } });
+  // Receipts of a vendor kept below would stay due and fill the global email batch of other suites.
+  await db.emailDelivery.deleteMany({ where: { vendorId: { in: ids } } });
   await db.auditLog.deleteMany({ where: { vendorId: { in: ids } } });
   for (const id of ids) {
     try {
