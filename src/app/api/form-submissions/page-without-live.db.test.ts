@@ -263,6 +263,56 @@ describe("a page published without a live, whose form is also used by a live (Po
     expect((await checkLandingPagePublishable(withoutForm.id, withoutForm.revision)).liveFormNotice).toBeUndefined();
   });
 
+  it("keeps asking the hosted form for a live even when it names such a page", async () => {
+    const tenant = await seedTenant("hosted");
+    const pageId = await publish(tenant);
+    await seedLive(tenant);
+    const email = `hosted-${randomUUID()}@example.test`;
+    const entry = { __registrationEntry: "hosted_form" };
+    await expectSessionRequired(await POST(new Request(`${ORIGIN}/api/form-submissions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "x-celebratedeal-client": "web" },
+      body: JSON.stringify({ formId: tenant.form.id, landingPageId: pageId, liveId: null, payload: { name: "合成訪客", email }, ...entry }),
+    })));
+    const native = await POST(new Request(`${ORIGIN}/api/form-submissions`, {
+      method: "POST",
+      headers: { origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ formId: tenant.form.id, landingPageId: pageId, name: "合成訪客", email, __registrationReturnPath: `/form/${tenant.form.slug}`, ...entry }),
+    }));
+    expect(native.headers.get("location")).toContain("registrationRetry=400");
+    expect(await stored(tenant.form.id)).toEqual([]);
+    // A page opened before this change posts no mark and is unaffected.
+    expect((await submit({ formId: tenant.form.id, landingPageId: pageId, email })).status).toBe(200);
+  });
+
+  it("does not label another native refusal as a missing live", async () => {
+    const tenant = await seedTenant("answers");
+    await seedLive(tenant);
+    const sourcePath = `/form/${tenant.form.slug}`;
+    const response = await POST(new Request(`${ORIGIN}/api/form-submissions`, {
+      method: "POST",
+      headers: { origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ formId: tenant.form.id, name: "合成訪客", email: "not-an-email", __registrationReturnPath: sourcePath }),
+    }));
+    const capability = response.cookies.get("__Host-celebratedeal_registration_retry")!.value;
+    const draft = await readRegistrationRetryDraft(getDb(), { capability, formId: tenant.form.id, sourcePath });
+    expect(draft).toMatchObject({ status: 400 });
+    expect(draft).not.toHaveProperty("reason");
+  });
+
+  it("does not warn about an expired live that the form hides", async () => {
+    const tenant = await seedTenant("expired");
+    mocks.manager.mockResolvedValue({ auth: { user: { id: tenant.userId } }, vendor: { id: tenant.vendorId } });
+    mocks.scope.mockResolvedValue({ projectId: tenant.projectId, projectName: "Synthetic", isAggregate: false, isLegacyWorkspace: false });
+    const live = await seedLive(tenant);
+    await getDb().live.update({ where: { id: live.id }, data: { scheduledAt: new Date(Date.now() - 86_400_000) } });
+    const page = await createDraft(tenant, singlePageContent());
+    await getDb().registrationForm.update({ where: { id: tenant.form.id }, data: { hideExpiredSessions: true } });
+    expect((await checkLandingPagePublishable(page.id, page.revision)).liveFormNotice).toBeUndefined();
+    await getDb().registrationForm.update({ where: { id: tenant.form.id }, data: { hideExpiredSessions: false } });
+    expect((await checkLandingPagePublishable(page.id, page.revision)).liveFormNotice).toContain("Synthetic live");
+  });
+
   it("does not open a page of a suspended vendor", async () => {
     const tenant = await seedTenant("suspended");
     const pageId = await publish(tenant);

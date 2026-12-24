@@ -40,6 +40,7 @@ import {
   type PublicLandingPageUnavailableReason,
 } from "@/lib/public-landing-page-eligibility";
 import { getFunnelStepCatalog, stepsAddedOutsideGoal } from "@/lib/funnel-flow";
+import { captureOperationalError } from "@/lib/monitoring";
 import { isPublicRegistrationSessionVisible, publicRegistrationSessionWhere } from "@/lib/public-registration-form";
 import { independentPublishAllowance, independentPublishLimitMessage, INDEPENDENT_PUBLISH_DISABLED_MESSAGE, INDEPENDENT_PUBLISH_EMAIL_UNVERIFIED_MESSAGE, lockIndependentPublishSlots } from "@/lib/independent-publish-limit";
 import { loadProjectPublishReadiness } from "@/lib/project-publish-readiness";
@@ -869,7 +870,13 @@ export async function checkLandingPagePublishable(pageId: string, expectedRevisi
   const revision = positiveRevision(expectedRevision);
   if (!id || !revision) throw new LandingPageInputError();
   const { page, content, formId } = await assertDraftPublishable(db(), { scope, actor, id, revision }, { write: false });
-  const liveFormNotice = !page.draftLiveId && formId ? await liveFormNoticeFor(db(), scope.vendorId, content, formId) : undefined;
+  // Advice only: a failed lookup is reported and skipped, never a refused check.
+  const liveFormNotice = !page.draftLiveId && formId
+    ? await liveFormNoticeFor(db(), scope.vendorId, content, formId).catch((error: unknown) => {
+      captureOperationalError(error, { area: "landing_page_live_form_notice", vendorId: scope.vendorId });
+      return undefined;
+    })
+    : undefined;
   return { id, revision, ...(liveFormNotice ? { liveFormNotice } : {}) };
 }
 

@@ -237,6 +237,11 @@ describe("publish in the editor", () => {
     expect(dialog.querySelector("[data-publish-live-form-warning]")?.textContent).toContain(liveFormNotice);
     expect(button(dialog, "確認發布").disabled).toBe(false);
     expect(button(dialog, "開啟頁面設定")).toBeTruthy();
+    // It stays while the confirmed publish is still running.
+    mocks.action.mockReturnValueOnce(new Promise(() => undefined));
+    await click(button(dialog, "確認發布"));
+    await flush();
+    expect(drawer()!.querySelector("[data-publish-live-form-warning]")?.textContent).toContain(liveFormNotice);
   });
 
   it("skips the save when nothing changed, never publishes without the check, and returns focus to 發布", async () => {

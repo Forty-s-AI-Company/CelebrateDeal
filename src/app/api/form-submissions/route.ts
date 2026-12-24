@@ -20,7 +20,9 @@ import {
   visitorIdFromRequest,
 } from "@/lib/team-funnel-attribution";
 import {
+  HOSTED_FORM_ENTRY,
   parseRegistrationFormFields,
+  REGISTRATION_ENTRY_FIELD,
   REGISTRATION_FORM_FIELD_KEY,
   REGISTRATION_FORM_RESERVED_FIELDS,
   REGISTRATION_HONEYPOT_FIELD,
@@ -88,6 +90,8 @@ const SubmissionPayload = z.object({
   [REGISTRATION_HONEYPOT_FIELD]: z.string().max(2_000).optional(),
   /** A20-01: the Turnstile token; a malformed one counts as missing instead of refusing the registration. */
   turnstileToken: z.unknown().optional(),
+  /** A21-08: see REGISTRATION_ENTRY_FIELD; any other value counts as no mark. */
+  [REGISTRATION_ENTRY_FIELD]: z.unknown().optional(),
 });
 
 function stableSubmissionId(formId: string, liveId: string | null, email: string) {
@@ -249,8 +253,9 @@ async function missingLiveSelectionResponse(input: {
  * A page published without a live only collects leads (A21-08): it offers no
  * session to choose, even when its form is also used by a live. The server
  * confirms that page itself — by its step for a multi-step site, else by the
- * published single page. Every other entry (including `/form/[slug]`) keeps
- * the session requirement. The funnel resolution is returned for reuse.
+ * published single page. Every other entry keeps the session requirement,
+ * including `/form/[slug]`, which marks itself even when its URL names such a
+ * page. The funnel resolution is returned for reuse.
  */
 async function liveSelectionRequirement(input: {
   submittedLiveId: string | null;
@@ -258,11 +263,13 @@ async function liveSelectionRequirement(input: {
   landingPageId: string | undefined;
   funnelStepId: string | undefined;
   funnelResolution: TrustedFunnelSourceResolution | null;
+  hostedForm: boolean;
   request: Request;
 }): Promise<{ response: NextResponse } | { funnelResolution: TrustedFunnelSourceResolution | null }> {
   const { form } = input;
   const response = await missingLiveSelectionResponse({ submittedLiveId: input.submittedLiveId, formId: form.id, vendorId: form.vendorId, hideExpiredSessions: form.hideExpiredSessions });
   if (!response) return { funnelResolution: input.funnelResolution };
+  if (input.hostedForm) return { response };
   if (input.funnelStepId) {
     const funnelResolution = input.funnelResolution ?? await resolveTrustedFunnelSource({ landingPageId: input.landingPageId, funnelStepId: input.funnelStepId, formId: form.id, liveId: null, request: input.request });
     return funnelResolution.ok && funnelResolution.source?.vendorId === form.vendorId ? { funnelResolution } : { response };
@@ -869,7 +876,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
   const normalizedFieldAnswers = validatedAnswersOrResponse({ request, vendorId: form.vendorId, specs: fieldSpecs.data, submission: parsed.data, liveId: submittedLiveId, email, isNativeFormPost });
   if ("response" in normalizedFieldAnswers) return normalizedFieldAnswers.response;
 
-  const liveRequirement = await liveSelectionRequirement({ submittedLiveId, form, landingPageId: parsed.data.landingPageId, funnelStepId: parsed.data.funnelStepId, funnelResolution: earlyFunnelResolution, request });
+  const liveRequirement = await liveSelectionRequirement({ submittedLiveId, form, landingPageId: parsed.data.landingPageId, funnelStepId: parsed.data.funnelStepId, funnelResolution: earlyFunnelResolution, hostedForm: parsed.data[REGISTRATION_ENTRY_FIELD] === HOSTED_FORM_ENTRY, request });
   if ("response" in liveRequirement) return liveRequirement.response;
 
   const liveContext = await loadFormLiveQuotaPolicy({
@@ -1095,6 +1102,7 @@ function nativeFormPayload(formData: FormData | null) {
     utm: nativeUtm,
     [REGISTRATION_HONEYPOT_FIELD]: nativeOptionalText(formData, REGISTRATION_HONEYPOT_FIELD) ?? undefined,
     turnstileToken: nativeOptionalText(formData, TURNSTILE_RESPONSE_FIELD) ?? undefined,
+    [REGISTRATION_ENTRY_FIELD]: nativeOptionalText(formData, REGISTRATION_ENTRY_FIELD) ?? undefined,
     referralCode: typeof referralCode === "string" && referralCode ? referralCode : null,
     shareCode: typeof shareCode === "string" && shareCode ? shareCode : null,
     redirectTo: typeof redirectTo === "string" && redirectTo.startsWith("/") ? redirectTo : undefined,

@@ -1,7 +1,7 @@
 "use client";
 
 import { registrationAttributionFromSearchParams, type RegistrationAttribution } from "@/lib/registration-attribution";
-import { REGISTRATION_FORM_RESERVED_FIELDS, registrationHoneypotPayload } from "@/lib/registration-form-fields";
+import { REGISTRATION_FORM_RESERVED_FIELDS, registrationHoneypotPayload, HOSTED_FORM_ENTRY, REGISTRATION_ENTRY_FIELD } from "@/lib/registration-form-fields";
 import { useRegistrationRetry } from "@/components/registration-retry-context";
 import { useRef, useState } from "react";
 import { RegistrationSubmissionFeedback } from "@/components/registration-submission-feedback";
@@ -71,9 +71,14 @@ async function confirmedSessionLabel(fixed: boolean, response: Response) {
   return (await confirmedSessionFromResponse(response))?.label ?? "";
 }
 
+/** The hosted page's entry mark, posted by both the script and the native submission. */
+function entryFields(hostedForm: boolean | undefined): Record<string, string> {
+  return hostedForm ? { [REGISTRATION_ENTRY_FIELD]: HOSTED_FORM_ENTRY } : {};
+}
+
 /** A taken, closed or already-held session gets its own message (and a refresh for the first two). */
-async function leadFormFailure(fixed: boolean, response: Response, refresh: () => Promise<void>) {
-  const refusal = await registrationRefusalMessage(response);
+async function leadFormFailure(fixed: boolean, liveChoice: boolean, response: Response, refresh: () => Promise<void>) {
+  const refusal = await registrationRefusalMessage(response, { liveChoice });
   if (refusal) return refusal;
   const known = fixed ? await describeLiveSessionFailure(response) : null;
   if (known?.refresh) void refresh();
@@ -157,6 +162,7 @@ export function LeadForm({
   successMessage,
   redirectTo,
   themeColor = "#c2410c",
+  hostedForm,
 }: {
   formId: string;
   liveId?: string | null;
@@ -166,8 +172,10 @@ export function LeadForm({
   successMessage: string;
   redirectTo?: string;
   themeColor?: string;
+  /** Only the `/form/[slug]` page: see REGISTRATION_ENTRY_FIELD. */
+  hostedForm?: boolean;
 }) {
-  const retry = useRegistrationRetry(formId, { fixedSessions: hasFixedSessionLive(sessions) });
+  const retry = useRegistrationRetry(formId, { fixedSessions: hasFixedSessionLive(sessions), liveChoice: sessions.length > 0 });
   const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">(retry?.submitted ? "success" : retry?.message ? "error" : "idle");
   const [errorMessage, setErrorMessage] = useState(retry?.message ?? "");
   const [confirmedLabel, setConfirmedLabel] = useState("");
@@ -195,7 +203,7 @@ export function LeadForm({
       // 舊有無 boundary 的互動式 caller 只在事件中讀網址，避免 SSR 初始畫面分歧。
       const query = new URLSearchParams(window.location.search);
       const source = attributionFields(attribution ?? registrationAttributionFromSearchParams(query));
-      const response = await postRegistrationSubmission({ ...buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }), ...registrationHoneypotPayload(formData), ...registrationTurnstilePayload(formData) });
+      const response = await postRegistrationSubmission({ ...buildFormSubmissionRequestBody({ formId, liveId: submittedLiveId, liveSessionId: sessionPicker.active ? sessionPicker.sessionId : undefined, payload, referralCode: source.referralCode || null, shareCode: source.shareCode, landingPageId: source.landingPageId, ...registrationUtmPayload() }), ...registrationHoneypotPayload(formData), ...registrationTurnstilePayload(formData), ...entryFields(hostedForm) });
 
       if (response.ok) {
         // Only the session the server confirmed is shown, never the tap alone.
@@ -210,7 +218,7 @@ export function LeadForm({
       } else {
         submissionInFlight.current = false;
         setStatus("error");
-        setErrorMessage(await leadFormFailure(fixed, response, sessionPicker.refresh));
+        setErrorMessage(await leadFormFailure(fixed, sessions.length > 0, response, sessionPicker.refresh));
       }
     } catch {
       submissionInFlight.current = false;
@@ -225,6 +233,7 @@ export function LeadForm({
       {status !== "success" ? <>
       <input type="hidden" name="formId" value={formId} />
       {retry ? <input type="hidden" name="__registrationReturnPath" value={retry.sourcePath} /> : null}
+      {Object.entries(entryFields(hostedForm)).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />)}
       {sessions.length === 0 && liveId ? <input type="hidden" name="liveId" value={liveId} /> : null}
       <input type="hidden" name="shareCode" value={nativeAttribution.shareCode} />
       <input type="hidden" name="referralCode" value={nativeAttribution.referralCode} />

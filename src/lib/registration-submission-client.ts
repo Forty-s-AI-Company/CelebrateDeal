@@ -32,15 +32,22 @@ export function registrationTurnstilePayload(formData: FormData): { turnstileTok
 /** `error` of the 400 that asks which live the visitor is registering for. */
 export const LIVE_SELECTION_REQUIRED_ERROR = "Live session selection required";
 export const LIVE_SELECTION_REQUIRED_MESSAGE = "請先選擇要參加的直播場次。";
+/** The same refusal on a form that shows no live to choose (a one-page site whose settings or deadline moved). */
+export const LIVE_SELECTION_UNAVAILABLE_MESSAGE = "這個頁面的設定已變更或報名已截止，請重新整理後再試。";
+const liveSelectionMessage = (liveChoice: boolean | undefined) => liveChoice ? LIVE_SELECTION_REQUIRED_MESSAGE : LIVE_SELECTION_UNAVAILABLE_MESSAGE;
 
-/** The message for a refusal the visitor can act on (human check, live not chosen), or null for any other response. */
-export async function registrationRefusalMessage(response: Response): Promise<string | null> {
+/**
+ * The message for a refusal the visitor can act on (human check, live not
+ * chosen), or null for any other response. `liveChoice`: this form shows lives
+ * to choose from.
+ */
+export async function registrationRefusalMessage(response: Response, options?: { liveChoice?: boolean }): Promise<string | null> {
   if (response.status !== 429 && response.status !== 400) return null;
   try {
     const body: unknown = await response.clone().json();
     if (!body || typeof body !== "object" || !("error" in body)) return null;
     if (response.status === 429 && body.error === REGISTRATION_VERIFICATION_REQUIRED_ERROR) return REGISTRATION_VERIFICATION_REQUIRED_MESSAGE;
-    if (response.status === 400 && body.error === LIVE_SELECTION_REQUIRED_ERROR) return LIVE_SELECTION_REQUIRED_MESSAGE;
+    if (response.status === 400 && body.error === LIVE_SELECTION_REQUIRED_ERROR) return liveSelectionMessage(options?.liveChoice);
   } catch { /* not JSON: an ordinary refusal */ }
   return null;
 }
@@ -53,8 +60,8 @@ export const ALREADY_REGISTERED_RETRY_MESSAGE = "你已經報名其他場次，�
  * the server's `reason` for a 409, so "already registered" is not shown as a
  * full or closed slot.
  */
-export function formSubmissionErrorMessage(status?: number, options?: { fixedSessions?: boolean; reason?: "already_registered" | "session_unavailable" | "verification_required" | "session_required" }) {
-  if (status === 400 && options?.reason === "session_required") return LIVE_SELECTION_REQUIRED_MESSAGE;
+export function formSubmissionErrorMessage(status?: number, options?: { fixedSessions?: boolean; liveChoice?: boolean; reason?: "already_registered" | "session_unavailable" | "verification_required" | "session_required" }) {
+  if (status === 400 && options?.reason === "session_required") return liveSelectionMessage(options.liveChoice);
   if (status === 429 && options?.reason === "verification_required") return REGISTRATION_VERIFICATION_REQUIRED_MESSAGE;
   if (status === 409 && options?.reason === "already_registered") return ALREADY_REGISTERED_RETRY_MESSAGE;
   if (status === 409 && options?.fixedSessions) return "此時段已額滿或已截止，請改選其他時段";

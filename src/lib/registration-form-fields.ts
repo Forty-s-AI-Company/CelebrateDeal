@@ -10,7 +10,14 @@ export const REGISTRATION_FORM_FIELD_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
  * name avoids words browser autofill or password managers recognise.
  */
 export const REGISTRATION_HONEYPOT_FIELD = "__registration_note";
-export const REGISTRATION_FORM_RESERVED_FIELDS = new Set(["formId", TURNSTILE_RESPONSE_FIELD, "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content", REGISTRATION_HONEYPOT_FIELD]);
+/**
+ * Which entry posted the registration. The hosted `/form/[slug]` page marks
+ * itself so it always asks for a live; the mark can only make the server
+ * stricter, and a post without it behaves as before.
+ */
+export const REGISTRATION_ENTRY_FIELD = "__registrationEntry";
+export const HOSTED_FORM_ENTRY = "hosted_form";
+export const REGISTRATION_FORM_RESERVED_FIELDS = new Set([REGISTRATION_ENTRY_FIELD, "formId", TURNSTILE_RESPONSE_FIELD, "landingPageId", "funnelStepId", "liveId", "liveSessionId", "referralCode", "shareCode", "redirectTo", "__registrationReturnPath", "__utm_source", "__utm_medium", "__utm_campaign", "__utm_term", "__utm_content", REGISTRATION_HONEYPOT_FIELD]);
 
 /** The honeypot for a JSON submission; empty (no key) when the field was left alone. */
 export function registrationHoneypotPayload(formData: FormData): Record<string, string> {
