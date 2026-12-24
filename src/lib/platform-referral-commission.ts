@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
-import { referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
+import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 import { isPlatformReferralStoppedForPayment, type PlatformReferralVendorStopDb } from "@/lib/platform-referral-vendor-stop";
 
@@ -218,11 +218,13 @@ export async function accruePlatformReferralCommission(
       ownerUserId: true,
       codeSnapshot: true,
       commissionRateBpsSnapshot: true,
-      subscription: { select: { vendorId: true } },
+      subscription: { select: { vendorId: true, status: true } },
       owner: { select: { status: true } },
     },
   });
   if (!attribution || attribution.subscription.vendorId !== input.vendorId) return null;
+  // Kept only for the vendor's next plan selection; a failed checkout was never bought.
+  if (attribution.subscription.status === FAILED_PLATFORM_SUBSCRIPTION_STATUS) return null;
 
   const commissionRateBpsSnapshot = AffiliateCommissionRateBps.parse(resolvePlatformReferralRateBps({
     kind: "first_payment",

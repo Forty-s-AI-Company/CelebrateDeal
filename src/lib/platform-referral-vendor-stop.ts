@@ -144,7 +144,8 @@ export async function stopPlatformReferralForVendor(
  * Resumes the vendor's platform referral commissions for payments started from
  * now on. Idempotent: a vendor that is not stopped is returned unchanged
  * (`changed: false`). A vendor with a stop row can always be resumed, also
- * when its attribution was released afterwards (a plan checkout that failed)
+ * when its attribution was released afterwards (its failed checkout's click
+ * was then used by another vendor)
  * and it has no commission: the stop row itself proves the referral existed.
  * Run in a Serializable transaction.
  */
