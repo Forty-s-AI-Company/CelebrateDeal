@@ -36,6 +36,7 @@ const testRuntime = vi.hoisted(() => {
     commissionLedgerPayableState: vi.fn(),
     appendCommissionLedgerEntry: vi.fn(),
     reconcileAffiliatePendingPayout: vi.fn(),
+    closeAffiliatePayoutWithNothingPayable: vi.fn(),
     assertAffiliateCommissionTransition: vi.fn(),
     writeAuditLogInTransaction: vi.fn(),
     revalidatePath: vi.fn(),
@@ -59,6 +60,7 @@ vi.mock("@/lib/affiliate-commission-accounting", () => ({
 vi.mock("@/lib/affiliate-payout-accounting", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/affiliate-payout-accounting")>()),
   reconcileAffiliatePendingPayout: testRuntime.reconcileAffiliatePendingPayout,
+  closeAffiliatePayoutWithNothingPayable: testRuntime.closeAffiliatePayoutWithNothingPayable,
 }));
 vi.mock("@/lib/affiliate-commission", () => ({
   assertAffiliateCommissionTransition: testRuntime.assertAffiliateCommissionTransition,
@@ -115,8 +117,11 @@ describe("voidAffiliateCommissionAction", () => {
       where: { id: "commission-1", vendorId: "vendor-1", status: "pending" },
       data: { status: "void", settledAt: expect.any(Date) },
     });
-    // A pending commission is not part of any merchant payout yet.
+    // A pending commission is not part of any merchant payout yet, but it may
+    // be what kept a payout of 0 open: checked once it is void.
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
+    expect(testRuntime.closeAffiliatePayoutWithNothingPayable).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, { vendorId: "vendor-1", affiliateId: "affiliate-1", monthKey: "2026-11" });
+    expect(testRuntime.closeAffiliatePayoutWithNothingPayable.mock.invocationCallOrder[0]).toBeGreaterThan(testRuntime.tx.affiliateCommission.updateMany.mock.invocationCallOrder[0]!);
     expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({
       actorId: "finance-admin-1",
       action: "void_affiliate_commission",

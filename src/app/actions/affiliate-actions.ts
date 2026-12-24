@@ -8,7 +8,7 @@ import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { auditSnapshot, writeAuditLogInTransaction } from "@/lib/audit";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
-import { isAffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
+import { AffiliatePayoutMutationConflict, closeAffiliatePayoutWithNothingPayable, isAffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { isTransientTransactionConflict } from "@/lib/serializable-retry";
@@ -132,6 +132,17 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
         data: { status: "void", settledAt: new Date() },
       });
       if (transition.count !== 1) throw new CommissionVoidConflict();
+      // A19-03: this commission may have been the only reason a payout of 0 was
+      // still open (unsettled, or locked without any ledger entry).
+      // It only writes a payout that is already 0; if that write meets the
+      // merchant closing the same payout, one side gets a conflict.
+      if (commission.affiliateId) {
+        await closeAffiliatePayoutWithNothingPayable(tx, {
+          vendorId: commission.vendorId,
+          affiliateId: commission.affiliateId,
+          monthKey: commission.monthKey,
+        });
+      }
       await audit();
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
@@ -140,6 +151,7 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
     }
     if (
       error instanceof CommissionVoidConflict
+      || error instanceof AffiliatePayoutMutationConflict
       || isAffiliatePayoutMutationConflict(error)
       || isTransientTransactionConflict(error)
     ) {

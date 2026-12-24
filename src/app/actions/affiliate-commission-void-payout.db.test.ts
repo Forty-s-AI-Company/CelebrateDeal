@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { appendCommissionLedgerEntry, appendDisputeLedgerEntry, commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
 import { AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON } from "@/lib/affiliate-payout-accounting";
@@ -495,6 +496,135 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     }
   });
 
+  /** One more commission of the same affiliate-month, outside the settled payout. */
+  async function extraCommission(t: Tenant, status: "pending" | "approved" | "locked", options: { ledger: boolean }) {
+    const key = randomUUID();
+    const payment = await db.paymentTransaction.create({
+      data: { vendorId: t.vendor.id, providerName: "demo", orderNumber: `A7V-L-${key}`, currency: "TWD", status: "paid", grossAmountCents: 5_000, netAmountCents: 5_000, occurredAt: new Date("2099-07-30T00:00:00.000Z") },
+    });
+    const commission = await db.affiliateCommission.create({
+      data: {
+        vendorId: t.vendor.id, affiliateId: t.affiliate.id, monthKey, sourceType: "webhook", sourceId: payment.id,
+        deduplicationKey: `a19-extra-${key}`, referralCode: t.affiliate.code, orderNumber: payment.orderNumber,
+        orderAmountCents: 5_000, commissionBaseAmountCents: 5_000, netReferenceAmountCents: 5_000,
+        commissionRateBps: 1000, commissionAmountCents: 500, status,
+      },
+    });
+    if (options.ledger) {
+      await appendCommissionLedgerEntry(db, {
+        vendorId: t.vendor.id, affiliateCommissionId: commission.id, entryType: "accrual", providerName: "synthetic",
+        eventIdentity: `paid-${key}`, amountCents: 500, occurredAt: new Date("2099-07-30T00:00:00.000Z"),
+      });
+    }
+    return commission;
+  }
+
+  async function voidAll(t: Tenant) {
+    for (const commission of t.commissions) {
+      await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(commission.id)))).resolves.toBe("/admin/billing/dashboard");
+    }
+  }
+
+  function payoutOf(t: Tenant) {
+    return db.affiliatePayout.findUniqueOrThrow({ where: { id: t.payout.id } });
+  }
+
+  it("refuses to close by hand while a locked commission has no ledger entry, and closes once that commission is voided", async () => {
+    const a = await tenant("zero-unknown-manual");
+    const unknown = await extraCommission(a, "locked", { ledger: false });
+    await voidAll(a);
+    const before = await tenantSnapshot(a.vendor.id);
+
+    runtime.merchant = a.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(before);
+    await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id } })).resolves.toBe(0);
+
+    // Platform finance decided about that commission: nothing is unknown any more.
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(unknown.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", finalAmountCents: 0, outcomeReason: AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON });
+  });
+
+  it.each(["pending", "approved"] as const)("keeps the payout open, also by hand, while a %s commission of the month has a balance, then closes when it is voided", async (status) => {
+    const a = await tenant(`zero-unsettled-${status}`);
+    const b = await tenant("zero-unsettled-other");
+    const late = await extraCommission(a, status, { ledger: true });
+    // Another merchant's unsettled commission never matters here, nor is it touched.
+    await extraCommission(b, status, { ledger: true });
+    const otherTenantBefore = await tenantSnapshot(b.vendor.id);
+    await voidAll(a);
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "pending", finalAmountCents: 0, outcomeReason: null });
+
+    const before = await tenantSnapshot(a.vendor.id);
+    runtime.merchant = a.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(before);
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(late.id)))).resolves.toBe("/admin/billing/dashboard");
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null, outcomeReason: AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON });
+    await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, action: "close_affiliate_payout_nothing_payable" } })).resolves.toBe(1);
+    expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
+  });
+
+  it.each(["refunded", "dispute_lost"] as const)("also closes when that unsettled commission is taken back by %s", async (event) => {
+    const a = await tenant(`zero-unsettled-${event}`);
+    const late = await extraCommission(a, "pending", { ledger: true });
+    await voidAll(a);
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "pending", finalAmountCents: 0 });
+    if (event === "refunded") {
+      await providerCallback(a, late, { eventType: "refunded", refundAmountCents: 5_000 });
+    } else {
+      const disputeCaseId = `case-${randomUUID()}`;
+      await providerCallback(a, late, { eventType: "dispute_opened", disputeCaseId });
+      await expect(payoutOf(a)).resolves.toMatchObject({ status: "pending" });
+      await providerCallback(a, late, { eventType: "dispute_lost", disputeCaseId });
+    }
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", finalAmountCents: 0, outcomeReason: AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON });
+  });
+
+  it.each([
+    ["not_transferred", "商家確認沒有轉帳"],
+    ["transferred", "商家回報已經轉帳"],
+  ] as const)("waits for the merchant after a quote was exported, and closes with the declared answer (%s)", async (exportedTransfer, note) => {
+    const a = await tenant(`zero-exported-${exportedTransfer}`);
+    const quote = await exportedQuote(a);
+    await voidAll(a);
+    // The merchant may already have wired the exported amount: not closed silently.
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "pending", finalAmountCents: 0, outcomeReason: null });
+    const before = await tenantSnapshot(a.vendor.id);
+
+    runtime.merchant = a.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, quote)))).resolves.toBe("/affiliates/commissions?error=conflict");
+    // Closing without saying whether the money left is refused.
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?error=conflict");
+    const invalid = payoutOutcomeForm(a.payout.id, "void");
+    invalid.set("exportedTransfer", "maybe");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(invalid))).resolves.toBe("/affiliates/commissions?error=conflict");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(before);
+
+    const form = payoutOutcomeForm(a.payout.id, "void");
+    form.set("exportedTransfer", exportedTransfer);
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    const closed = await payoutOf(a);
+    expect(closed).toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null, paidNetAmountCents: null });
+    expect(closed.outcomeReason).toContain(note);
+    expect(closed.outcomeReason).toContain("synthetic merchant outcome");
+    const [audit] = await db.auditLog.findMany({ where: { vendorId: a.vendor.id, targetId: a.payout.id } });
+    expect(audit).toMatchObject({ action: "mark_affiliate_payout_void", actorId: a.merchant.member.id, after: expect.objectContaining({ exportedTransfer, exportedSnapshotIds: [quote.id] }) });
+    // The exported quote is history and stays as it was.
+    await expect(db.affiliateRemunerationSnapshot.findUniqueOrThrow({ where: { id: quote.id } })).resolves.toMatchObject({ status: "exported" });
+  });
+
+  it("still reverses the commissions when an adjustment, not a reversal, brought the payout to 0", async () => {
+    const a = await tenant("zero-adjusted");
+    const { commissionAmountCents } = a.payout;
+    await db.affiliatePayout.update({ where: { id: a.payout.id }, data: { adjustmentAmountCents: -commissionAmountCents, finalAmountCents: 0 } });
+    runtime.merchant = a.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", commissionAmountCents, finalAmountCents: 0 });
+    for (const commission of a.commissions) await expect(commissionLedgerBalance(db, a.vendor.id, commission.id)).resolves.toBe(0);
+  });
+
   it("does not close a payout that still has a locked commission without any ledger entry", async () => {
     const a = await tenant("zero-unknown");
     const key = randomUUID();
@@ -582,16 +712,39 @@ describe("a dispute callback and the void at the same time (A19-03 NIT-B)", () =
   }
 
   /** The stored event is processed again (webhook retry worker) when its own three
-   * attempts all lost to a slow void; only that conflict is redelivered. */
+   * attempts all lost to a slow void. Only a transaction conflict is redelivered,
+   * once per callback, and every redelivery is recorded for `expectRareRedelivery`. */
+  const redeliveries: string[] = [];
   async function redeliveredCallback(deliver: () => Promise<unknown>) {
-    for (let delivery = 1; ; delivery += 1) {
-      try {
-        return await deliver();
-      } catch (error) {
-        if (!isTransientTransactionConflict(error) || delivery >= 5) throw error;
-      }
+    try {
+      return await deliver();
+    } catch (error) {
+      if (!isTransientTransactionConflict(error)) throw error;
+      redeliveries.push(error instanceof Error ? error.message : String(error));
+      console.warn(`[a19-03] dispute callback redelivered after a transaction conflict (${redeliveries.length})`);
+      return deliver();
     }
   }
+
+  /** The callback's own retries absorb the race; needing the worker is the exception. */
+  function expectRareRedelivery() {
+    expect(redeliveries.length).toBeLessThanOrEqual(1);
+  }
+
+  beforeEach(() => { redeliveries.length = 0; });
+
+  it("redelivers only a transaction conflict, and only once", async () => {
+    const conflict = new Prisma.PrismaClientUnknownRequestError("could not serialize access", { clientVersion: "synthetic" });
+    const failing = vi.fn(async () => { throw conflict; });
+    await expect(redeliveredCallback(failing)).rejects.toBe(conflict);
+    expect(failing).toHaveBeenCalledTimes(2);
+    expect(redeliveries).toHaveLength(1);
+
+    const broken = vi.fn(async () => { throw new Error("synthetic rule failure"); });
+    await expect(redeliveredCallback(broken)).rejects.toThrow("synthetic rule failure");
+    expect(broken).toHaveBeenCalledTimes(1);
+    expect(redeliveries).toHaveLength(1);
+  });
 
   async function race(status: "locked" | "pending", forceOverlap: boolean) {
     const a = await tenant(`dispute-race-${status}`);
@@ -651,9 +804,11 @@ describe("a dispute callback and the void at the same time (A19-03 NIT-B)", () =
       // Both read before either committed, so the void can never have seen the dispute.
       expect(await race(status, true)).not.toBe("/admin/billing/dashboard?error=dispute_open");
     }
+    expectRareRedelivery();
   });
 
   it("keeps the same outcomes without a forced overlap", async () => {
     for (let round = 0; round < 3; round += 1) await race("locked", false);
+    expectRareRedelivery();
   });
 });

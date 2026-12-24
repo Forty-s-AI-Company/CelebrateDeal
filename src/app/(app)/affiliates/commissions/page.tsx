@@ -12,6 +12,7 @@ import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-sourc
 import { AFFILIATE_PAYOUTS_DISABLED_MESSAGE, affiliatePayoutsDisabled } from "@/lib/affiliate-payout-switch";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
+import { isZeroAffiliatePayout, zeroAffiliatePayoutState, type ZeroAffiliatePayoutState } from "@/lib/affiliate-payout-accounting";
 
 function statusTone(status: string) {
   if (status === "paid" || status === "approved") return "green" as const;
@@ -24,6 +25,45 @@ const payoutErrorMessages: Record<string, string> = {
   invalid_payout: "聯盟月結操作資料不完整，請重新整理後再試一次。",
   payouts_disabled: AFFILIATE_PAYOUTS_DISABLED_MESSAGE,
 };
+
+const zeroPayoutBlockedMessages = {
+  amount_unknown: "這期有佣金的金額尚待確認，目前不能結案，也請先不要轉帳。請聯絡平台客服確認這筆佣金；平台處理後會自動結案，或在這裡出現結案按鈕。",
+  unsettled_commission: "這期已結算的佣金都已沖回，但同月份還有尚未結算的佣金，目前不能結案，也請先不要轉帳。那些佣金被作廢或全數沖回後，系統會自動結案，或在這裡出現結案按鈕；如需處理，請聯絡平台客服。",
+} as const;
+
+/** A19-03: a payout of 0 is never a transfer. The page and the action read the same state. */
+function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: string; state: ZeroAffiliatePayoutState; exportedNetCents: number | null }) {
+  if (state === "amount_unknown" || state === "unsettled_commission") {
+    return <p role="status" className="text-sm text-amber-900 md:col-span-3">{zeroPayoutBlockedMessages[state]}</p>;
+  }
+  const exported = state === "exported_quote";
+  return (
+    <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-center gap-2 md:col-span-3">
+      <CsrfField />
+      <input type="hidden" name="id" value={payoutId} />
+      <input type="hidden" name="status" value="void" />
+      {exported ? (
+        <fieldset className="grid w-full gap-2 text-sm text-slate-700">
+          <legend className="font-semibold text-amber-900">扣繳試算已匯出後，這期佣金才全數沖回。請確認是否已經轉帳。</legend>
+          <p>還沒轉帳：請不要再轉帳，直接結案。已經轉帳{exportedNetCents === null ? "" : `（匯出的實領金額 ${formatAffiliateRemuneration(exportedNetCents)}）`}：系統不會把已沖回的佣金記為已付款，請保留轉帳證明並自行與推廣者協調退回，再於說明填寫轉帳日期、金額與編號後結案。</p>
+          <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="not_transferred" required /> 沒有轉帳</label>
+          <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="transferred" required /> 已經轉帳</label>
+          <input name="reason" required maxLength={400} placeholder="結案說明" aria-label="結案說明" className="h-9 w-full rounded-md border border-border px-2 text-xs" />
+        </fieldset>
+      ) : (
+        <>
+          <input type="hidden" name="reason" value="這期沒有應付款項，商家結案。" />
+          <p className="text-sm text-slate-600">這期佣金已全數沖回，沒有應付款項，不需要轉帳。</p>
+        </>
+      )}
+      <FormSubmitButton
+        pendingChildren="結案中…"
+        pendingMessage="正在結案這期聯盟月結，請勿重複送出。"
+        className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+      >{exported ? "確認並結案" : "結案（無應付款項）"}</FormSubmitButton>
+    </form>
+  );
+}
 
 export default async function AffiliateCommissionsPage({
   searchParams,
@@ -52,6 +92,13 @@ export default async function AffiliateCommissionsPage({
       select: { id: true, payoutId: true, status: true, netPayoutAmountCents: true },
     }),
   ]);
+
+  // Zero payouts left open: rare, so each one is checked on its own.
+  const zeroStates = new Map<string, ZeroAffiliatePayoutState>();
+  for (const payout of payouts) {
+    if (payout.status !== "pending" || payout.vendorId !== vendor.id || payout.payoutItemId !== null || !isZeroAffiliatePayout(payout)) continue;
+    zeroStates.set(payout.id, await zeroAffiliatePayoutState(getDb(), payout));
+  }
 
   const approvedAmount = commissions.filter((item) => item.status === "approved").reduce((sum, item) => sum + item.commissionAmountCents, 0);
   const pendingAmount = commissions.filter((item) => item.status === "pending").reduce((sum, item) => sum + item.commissionAmountCents, 0);
@@ -231,25 +278,12 @@ export default async function AffiliateCommissionsPage({
                       </div>
                     </div>
                   ) : null}
-                  {/* A19-03: a zero payout is never a transfer. New ones close by themselves; this closes one left pending earlier. */}
-                  {payout.status === "pending"
-                    && payout.vendorId === vendor.id
-                    && payout.payoutItemId === null
-                    && payout.heldAmountCents === 0
-                    && payout.commissionAmountCents === 0
-                    && payout.finalAmountCents === 0 ? (
-                    <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-center gap-2 md:col-span-3">
-                      <CsrfField />
-                      <input type="hidden" name="id" value={payout.id} />
-                      <input type="hidden" name="status" value="void" />
-                      <input type="hidden" name="reason" value="這期沒有應付款項，商家結案。" />
-                      <p className="text-sm text-slate-600">這期佣金已全數沖回，沒有應付款項，不需要轉帳。</p>
-                      <FormSubmitButton
-                        pendingChildren="結案中…"
-                        pendingMessage="正在結案這期聯盟月結，請勿重複送出。"
-                        className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                      >結案（無應付款項）</FormSubmitButton>
-                    </form>
+                  {zeroStates.has(payout.id) ? (
+                    <ZeroPayoutClose
+                      payoutId={payout.id}
+                      state={zeroStates.get(payout.id)!}
+                      exportedNetCents={snapshots.find((item) => item.payoutId === payout.id && item.status === "exported")?.netPayoutAmountCents ?? null}
+                    />
                   ) : null}
                 </div>
               ); })}

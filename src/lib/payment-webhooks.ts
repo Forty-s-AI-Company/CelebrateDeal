@@ -1,5 +1,5 @@
 import { paymentTransactionPurposeFor } from "@/lib/payment-transaction-purpose";
-import { reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
+import { closeAffiliatePayoutWithNothingPayable, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
 import { accrueMerchantAffiliatePlan } from "@/lib/merchant-affiliate-policy-service";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
 import { Prisma, type PaymentTransaction, type WebhookEvent } from "@prisma/client";
@@ -635,7 +635,7 @@ async function upsertCourseCommissionAllocations(
 }
 
 async function applyDisputeToCommission(
-  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog">,
+  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,
@@ -659,7 +659,11 @@ async function applyDisputeToCommission(
     disputeCaseId: payload.disputeCaseId,
     occurredAt: new Date(payload.occurredAt ?? new Date().toISOString()),
     }));
-    if (commission.status === "locked" && commission.affiliateId) await reconcileAffiliatePendingPayout(db, { vendorId, affiliateId: commission.affiliateId, monthKey: commission.monthKey });
+    if (!commission.affiliateId) continue;
+    const month = { vendorId, affiliateId: commission.affiliateId, monthKey: commission.monthKey };
+    if (commission.status === "locked") await reconcileAffiliatePendingPayout(db, month);
+    // A19-03: an unsettled commission may be what kept a payout of 0 open.
+    else if (payload.eventType === "dispute_lost" && (commission.status === "pending" || commission.status === "approved")) await closeAffiliatePayoutWithNothingPayable(db, month);
   }
   return entries[0] ?? null;
 }
