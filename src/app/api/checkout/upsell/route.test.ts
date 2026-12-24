@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   addOnConfirming: vi.fn(),
 }));
 
-vi.mock("@/lib/buyer-repay-guard", () => ({ sourceOrdersWithAddOnConfirming: mocks.addOnConfirming }));
+vi.mock("@/lib/buyer-repay-guard", () => ({ sourceOrderAddOnHolds: mocks.addOnConfirming }));
 
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
 vi.mock("@/lib/api-security", () => ({ requireSameOriginRequest: mocks.boundary, readJsonBody: mocks.readJson }));
@@ -41,7 +41,7 @@ function request(csrf: string | null = "synthetic-csrf") {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.boundary.mockReturnValue(null);
-  mocks.addOnConfirming.mockResolvedValue(new Set());
+  mocks.addOnConfirming.mockResolvedValue(new Map());
   mocks.vendorFindFirst.mockResolvedValue({ id: "vendor-1" });
   mocks.csrf.mockResolvedValue(true);
   mocks.transaction.mockImplementation(async callback => callback({ commerceOrderEvent: { createMany: mocks.eventCreate } }));
@@ -103,7 +103,7 @@ describe("post-purchase upsell route", () => {
   });
 
   it("does not sell the add-on again while its earlier payment may have been made, but still records a decline (PAY-09)", async () => {
-    mocks.addOnConfirming.mockResolvedValue(new Set(["order-1"]));
+    mocks.addOnConfirming.mockResolvedValue(new Map([["order-1", "confirming"]]));
     const refused = await POST(request());
     expect(refused.status).toBe(409);
     expect(refused.headers.get("cache-control")).toBe("private, no-store");
@@ -114,6 +114,15 @@ describe("post-purchase upsell route", () => {
 
     mocks.readJson.mockResolvedValue({ grantId: "grant-1", decision: "decline", kind: "upsell" });
     expect((await POST(request())).status).toBe(200);
+    expect(mocks.issueToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses the add-on as ended once its deadline has passed, although an earlier payment is unproven (A20-06 r-2)", async () => {
+    mocks.addOnConfirming.mockResolvedValue(new Map([["order-1", "ended"]]));
+    const refused = await POST(request());
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "ADD_ON_ENDED" });
+    expect(mocks.eventCreate).not.toHaveBeenCalled();
     expect(mocks.issueToken).not.toHaveBeenCalled();
   });
 

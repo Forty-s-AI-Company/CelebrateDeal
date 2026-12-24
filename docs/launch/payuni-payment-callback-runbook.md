@@ -197,7 +197,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 ## 5. 待 Sandbox 樣本驗證
 
 1. Notify 與 Return 是否都帶外層 `Status`（R448-05）。若 Notify 沒帶，所有付款都會進人工對帳，必須在第一筆 Sandbox 付款時確認。
-2. TradeStatus 4／9 是否會出現在 UPP 回呼（R448-04）。卡片失敗（2）之後，能不能用同一個 MerTradeNo 在 UPP 頁重試成 1。如果能，failed 會先釋放升級折抵，必須先調整這條路徑。
+2. TradeStatus 4／9 是否會出現在 UPP 回呼（R448-04）。卡片失敗（2）之後，能不能用同一個 MerTradeNo 在 UPP 頁重試成 1（官方公開文件沒有答案，2026-12-24 查證見 `payuni-tradestatus-mapping.md` §5.1）。如果能，failed 會先釋放升級折抵，必須先調整這條路徑。
 3. TradeStatus 8 之後，PayUni 會不會再送一次最終 Notify。
 4. `Credit=1` 是否真的只顯示信用卡；Apple／Google／Samsung Pay 回報的 PaymentType 是什麼。
 5. NotifyURL 回非 2xx 時，PayUni 的重送次數與間隔。
@@ -208,7 +208,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 10. 付款期限（A7 PR ①）：所有 PayUni UPP 結帳（買家商品結帳、方案訂閱、帳單付款、加購恢復）現在送 `TradeLExpireSec=600`（`src/lib/checkout-payment-window.ts`，庫存保留維持 30 分鐘；PayUni 不帶時預設可能就是 600）。合併後在 staging 確認：
     - UPP 頁是否顯示付款期限；期限內付款的 Notify／Return 內容是否與之前相同。
     - 超過 600 秒後在付款頁送出是否被 PayUni 拒絕，回什麼 `Status`／`TradeStatus`（是否送 `TradeStatus 4` 的 Notify，並照 §1 的 4 處理）。
-    - **舊表單重送**：用超過 600 秒前產生的同一張表單（買家結帳以同一冪等鍵重送，回傳的是當初存下、`Timestamp` 是舊的表單）再送 UPP，看 PayUni 是否拒絕。若 PayUni 從打開付款頁才計時（舊表單仍可付款），A7 PR ② 要在 `src/app/api/payments/checkout/route.ts` 的重送路徑（約 :834-855）加「表單太舊就不回傳」的檢查；方案結帳的 `reuse`（`platform-plan-checkout.ts`）同樣要評估。
+    - **舊表單重送**：用超過 600 秒前產生的同一張表單（買家結帳以同一冪等鍵重送，回傳的是當初存下、`Timestamp` 是舊的表單）再送 UPP，看 PayUni 是否拒絕。若 PayUni 從打開付款頁才計時（舊表單仍可付款），買家結帳已在保留到期後不再回傳舊表單（A20-06，`loadPendingCheckoutHold`）；方案結帳的 `reuse`（`platform-plan-checkout.ts`）仍要評估。
     - **方案結帳**：方案結帳超過 10 分鐘後在 `/billing/plans` 再按一次（繼續付款，回傳舊表單）的結果。
     - 若 PayUni 實際允許超過 600，回頭調整常數與 60～600 的檢查。
     - 合併前無法驗證（Sandbox 付款流程只接受已在 master 上的 SHA）；staging 驗證失敗就 revert。
