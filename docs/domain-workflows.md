@@ -431,6 +431,14 @@
 
 對帳必須一致：`refundedAmount = sum(valid RefundRecord)`；`net commission = positive commission + void/negative adjustments`；`settlement payable = collected - refunds - fees + adjustments`（D-31 A：聯盟佣金由商家自付，月結**不扣**佣金；`calculateSettlement` 的 `affiliateCommissionCents` 只回報、不扣除，規則與改成平台代扣代付前要補的項目見 `docs/operations/affiliate-commission-settlement-runbook.md`）。以目前資料模型的單位與唯一鍵實作，不用文字公式取代 ledger 驗證。
 
+**課程訂單的推廣比例以結帳當下為準（A19-02／PAY-10）**：只含一般商品的訂單由 `freezeMerchantAffiliateCheckout` 凍結在 `MerchantAffiliateCheckoutSnapshot`（資料庫 trigger 拒絕含非 `merchant` 網域品項的訂單）。含課程的訂單（主商品或 order bump 任一是課程）改在結帳時由伺服器把推廣者與比例寫進付款交易的 `metadata.affiliateCommissionSnapshot = { affiliateId, commissionRateBps }`（`src/lib/affiliate-commission-snapshot.ts`），與 `referralCode`、`coursePolicySnapshot` 同一處；值來自簽章點擊查到的同商家 `Affiliate`，瀏覽器與金流回呼都不能寫入。
+
+- **入帳**：回呼、重送、補單（reconcile）、webhook 重試與管理員重新入帳都走 `upsertAffiliateCommission`，有快照就用快照的比例（0% 也算，之後調高或重送都不補發），並以「目前 vendor＋快照的 `affiliateId`」找推廣者；推廣碼之後改名或換人使用，仍付給結帳時的推廣者。計算基礎不變（折扣後實付金額）。
+- **付款前停用推廣者**：沿用課程既有規則，不建立佣金、付款照常完成（與一般商品「凍結後仍付」不同，和講師／團隊推廣者分潤要求推廣者仍有效一致）。
+- **舊結帳**（沒有快照，或快照無法解析）：維持付款時以推廣碼讀目前比例，不失敗、也不當成 0%。有存快照卻無法解析時，付款提交後另送一筆 `captureOperationalError`（fingerprint `payment-affiliate-commission-snapshot-unreadable`，不含 metadata 與個資）；沒有快照的舊結帳不告警。
+- **退款與拒付**：只看已入帳佣金列的比例與金額，不讀快照。課程講師與團隊推廣者分潤（`coursePolicySnapshot`）和平台推薦佣金都不受影響。
+- 回歸：`src/app/api/payments/checkout/route.course-commission-rate.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`（PAY-10 兩案）。
+
 **0 元佣金不建列（C4-1）**：佣金 ledger 的 `accrual` 必須大於 0，付款回呼裡算出 0 元的受益人一律不建佣金列、不寫 ledger，付款照常完成（否則整個回呼交易回滾，錢已收、訂單停在待付款，每次重送都失敗）。舊版固定佣金（`upsertAffiliateCommission`）在推廣者比例 0%（只追蹤不給佣金）或四捨五入後為 0 時回傳 null，點擊仍標記已轉換；商家聯盟方案與平台推薦本來就跳過 0 元。課程 F/G 分潤一邊四捨五入為 0 分（例如 NT$1 課程、推廣分成 < 0.5% 或 ≥ 99.5%，半分進位給推廣者）時，只建另一邊一列、`shareBps = 10000`、金額為全額，退款依這一列全額回沖。已有佣金列的重送照舊讀回原列；沒有佣金列的訂單退款照常完成、不寫佣金 ledger。
 
 **平台財務作廢推廣佣金會重算待出款（A7 PAY-07）**：`/admin/billing/dashboard` 的作廢（`voidAffiliateCommissionAction`）在同一個 Serializable 交易內先追加 `reversal`（`admin:void:<佣金 id>`，重送讀回同一筆），作廢 `locked` 佣金時接著以 `reconcileAffiliatePendingPayout` 重算同一商家、推廣者、月份的待出款（與退款、拒付同一個函式），再把佣金狀態改成 `void`。只有 `locked` 佣金會在待出款裡（月結鎖定時由 `locked` 佣金產生）；`pending`／`approved` 還沒進出款，不動出款；`paid` 佣金只追加 reversal、維持 `paid`，已付款的出款不改寫（與 `paid`／已匯出到平台出款項目的出款一樣，重算函式會跳過）。商家若在作廢前已簽署或匯出扣繳試算，試算的 ledger 指紋會不符，要重新試算才能標記已出款。先寫出款列、後寫佣金列，與商家標記出款（`recordAffiliatePayoutOutcomeAction`）的鎖定順序相同，兩邊同時送出時其中一邊收到 `?error=conflict`，不會死結或重複沖回。整個月份的佣金都作廢後，待出款金額變成 0，標記已出款與作廢出款都會被擋下（與退款路徑相同，既有行為）。**有尚未結案拒付爭議的佣金不能作廢（A17 MINOR-2，產品決定）**：判斷與商家標記出款相同（`commissionLedgerPayableState` 的 `hasOpenDispute`），在同一個 Serializable 交易內、寫入任何資料之前檢查；有爭議就不寫任何資料，導回 `?error=dispute_open`，財務總覽顯示「這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理」。財務總覽對作廢與系統通知重送的錯誤碼（`commission`、`conflict`、`dispute_open`、`webhook`、`max_retries`）以固定白話顯示，未知的值不顯示。作廢與平台 PayUni 退款記帳的鎖定順序相反（作廢先出款、退款先佣金），同時進行可能死結；平台退款的保留與記帳交易對 P2034、40001、40P01 都會整段重試（不會再次呼叫 PayUni），重試用盡的處理與 P2034 相同。

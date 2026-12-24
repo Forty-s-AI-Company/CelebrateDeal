@@ -294,6 +294,7 @@ beforeEach(() => {
     inventory: 3,
     priceCents: 1200,
     currency: "TWD",
+    commerceDomain: "merchant",
     fulfillmentType: "digital",
     fulfillmentTypeConfirmed: true,
     isActive: true,

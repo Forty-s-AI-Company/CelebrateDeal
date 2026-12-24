@@ -42,6 +42,7 @@ import {
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { registrationProjectForCheckoutProducts, registrationTeamLeadMatchesCourse } from "@/lib/checkout-registration-project";
 import { captureTrackingBrowserContext } from "@/lib/tracking-browser-context";
+import { affiliateCommissionSnapshotForCheckout, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
 import { freezeMerchantAffiliateCheckout, MerchantAffiliatePolicyConflict, MerchantAffiliatePolicyDenied } from "@/lib/merchant-affiliate-policy-service";
 import { assertPostPurchaseCreditReplay, consumePostPurchaseCredit, postPurchaseCreditQuoteHash, postPurchaseRequestCookies,
   PostPurchaseUnavailableError, resolvePostPurchaseCreditQuote } from "@/lib/post-purchase-credit";
@@ -345,6 +346,7 @@ function checkoutTransactionMetadata(input: {
   productId: string;
   productName: string;
   coursePolicySnapshot: ReturnType<typeof coursePolicySnapshotFromProduct>;
+  affiliateCommissionSnapshot: AffiliateCommissionSnapshot | null;
   referralCode?: string;
   affiliateClickId?: string;
   formSubmissionId?: string;
@@ -368,6 +370,7 @@ function checkoutTransactionMetadata(input: {
     productName: input.productName,
     ...(input.coursePolicySnapshot ? { coursePolicySnapshot: input.coursePolicySnapshot } : {}),
     ...(input.referralCode ? { referralCode: input.referralCode } : {}),
+    ...(input.affiliateCommissionSnapshot ? { affiliateCommissionSnapshot: input.affiliateCommissionSnapshot } : {}),
     ...(input.affiliateClickId ? { affiliateClickId: input.affiliateClickId } : {}),
     ...(input.formSubmissionId ? { formSubmissionId: input.formSubmissionId } : {}),
     ...(input.sourceLiveId ? { sourceLiveId: input.sourceLiveId } : {}),
@@ -1032,6 +1035,9 @@ export async function POST(request: Request) {
     productId: parsed.data.productId,
     productName: product.name,
     coursePolicySnapshot,
+    // PAY-10: an order with a course has no merchant plan snapshot, so its
+    // promoter and rate are frozen here instead of being read when it is paid.
+    affiliateCommissionSnapshot: affiliateCommissionSnapshotForCheckout(affiliateAttribution?.commissionSnapshot, [product, orderBumpProduct]),
     referralCode,
     affiliateClickId: affiliateAttribution?.affiliateClickId,
     formSubmissionId,
@@ -1237,7 +1243,7 @@ async function affiliateAttributionFromRequest(request: Request, vendorId: strin
       id: true,
       referralCode: true,
       affiliateId: true,
-      affiliate: { select: { code: true, vendorId: true, isActive: true } },
+      affiliate: { select: { code: true, vendorId: true, isActive: true, commissionRateBps: true } },
       live: { select: { quotaPolicy: true } },
       teamAttribution: { select: { id: true } },
     },
@@ -1256,7 +1262,11 @@ async function affiliateAttributionFromRequest(request: Request, vendorId: strin
   if (!click || (!hasVerifiedAffiliate && !click.teamAttribution)) return null;
   return {
     affiliateClickId: click.id,
-    ...(hasVerifiedAffiliate && referralCode && click.affiliateId ? { referralCode, affiliateId: click.affiliateId } : {}),
+    ...(hasVerifiedAffiliate && referralCode && click.affiliateId && click.affiliate ? {
+      referralCode,
+      affiliateId: click.affiliateId,
+      commissionSnapshot: { affiliateId: click.affiliateId, commissionRateBps: click.affiliate.commissionRateBps },
+    } : {}),
   };
 }
 
