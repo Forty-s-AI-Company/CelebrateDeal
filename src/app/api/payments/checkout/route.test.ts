@@ -45,6 +45,9 @@ const admissionMocks = vi.hoisted(() => ({
 const currencyAuditMocks = vi.hoisted(() => ({ recordUnsupportedCurrencyRefusal: vi.fn() }));
 
 vi.mock("@/lib/db", () => ({ getDb: () => db }));
+// A20-06: decided against PostgreSQL in replay-confirming.db.test.ts; here a pending order may be resent unless a test says otherwise.
+const replayMocks = vi.hoisted(() => ({ loadPendingCheckoutHold: vi.fn(), loadBuyerRepayDecisions: vi.fn() }));
+vi.mock("@/lib/buyer-repay-guard", async (original) => ({ ...await original<typeof import("@/lib/buyer-repay-guard")>(), ...replayMocks }));
 vi.mock("@/lib/checkout-currency-audit", () => currencyAuditMocks);
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 vi.mock("@/lib/payment-providers", () => ({
@@ -166,6 +169,8 @@ function funnelResolution(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  replayMocks.loadPendingCheckoutHold.mockResolvedValue(null);
+  replayMocks.loadBuyerRepayDecisions.mockResolvedValue(new Map());
   postPurchaseMocks.quote.mockResolvedValue(upgradeQuote);
   postPurchaseMocks.consume.mockResolvedValue({ id: "credit-1" });
   postPurchaseMocks.replay.mockResolvedValue(upgradeQuote);
@@ -422,7 +427,10 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest());
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Checkout admission expired or invalid" });
+    await expect(response.json()).resolves.toEqual({ error: "Checkout admission expired or invalid", code: "CHECKOUT_ADMISSION_EXPIRED" });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    // Nothing about an order may depend on it: none was looked up.
+    expect(db.paymentTransaction.findUnique).not.toHaveBeenCalled();
     expect(db.product.findFirst).not.toHaveBeenCalled();
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
@@ -440,6 +448,7 @@ describe("successful checkout response", () => {
       });
       const response = await POST(checkoutRequest());
       expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "CHECKOUT_ADMISSION_EXPIRED" });
     }
     expect(db.product.findFirst).not.toHaveBeenCalled();
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
@@ -924,9 +933,50 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest());
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Checkout request already finished" });
+    await expect(response.json()).resolves.toEqual({ error: "Checkout request already finished", code: "CHECKOUT_PAID" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
     expect(createCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  function resentCheckout(status: string) {
+    db.paymentTransaction.findUnique.mockResolvedValueOnce({
+      id: "transaction-existing", vendorId: "vendor-1", providerName: "payuni", checkoutIdempotencyKey: idempotencyKey,
+      orderNumber: "CD-20260807120000-ABC123", grossAmountCents: 1200, currency: "TWD", status,
+      primaryCommerceOrder: orderSnapshot(identityHash()),
+      metadata: { productId: "product-1", checkoutSession: {
+        provider: "payuni", mode: "form_post", formAction: "https://sandbox.payuni.com.tw/checkout", formMethod: "POST",
+        formPayload: { TradeInfo: "synthetic-payload" }, nextAction: "submit_provider_form", externalRequired: true,
+      } },
+    });
+    return POST(checkoutRequest());
+  }
+
+  it("does not hand out the stored form of a pending payment on hold (A20-06 review n-3)", async () => {
+    replayMocks.loadPendingCheckoutHold.mockResolvedValueOnce({ decision: "confirming_evidence", repurchaseHref: null });
+    const response = await resentCheckout("pending");
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING" });
+    expect(replayMocks.loadPendingCheckoutHold).toHaveBeenCalledWith(db, expect.objectContaining({ id: "order-1", vendorId: "vendor-1" }), expect.any(Date));
+    expect(buyerSupportMocks.issueBuyerSupportGrant).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["paid", undefined, "CHECKOUT_PAID"],
+    ["partially_refunded", undefined, "CHECKOUT_PAID"],
+    ["refunded", undefined, "CHECKOUT_FINISHED"],
+    ["failed", "retry", "CHECKOUT_FINISHED"],
+    ["expired", "retry", "CHECKOUT_FINISHED"],
+    ["expired", "confirming_window", "PAYMENT_CONFIRMING"],
+    ["failed", "confirming_evidence", "PAYMENT_CONFIRMING"],
+  ])("answers a resent %s checkout (%s) with the code %s and no form (A20-06 review m-2)", async (status, decision, code) => {
+    if (decision) replayMocks.loadBuyerRepayDecisions.mockResolvedValueOnce(new Map([["order-1", { decision, repurchaseHref: null }]]));
+    const response = await resentCheckout(status);
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const body = await response.json();
+    expect(body).toEqual({ error: expect.any(String), code });
+    expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
 
   it("replays an existing checkout without resolving the current provider", async () => {
