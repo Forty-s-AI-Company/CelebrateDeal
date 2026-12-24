@@ -92,7 +92,7 @@ function EndForm({ vendor, open }: { vendor: { id: string; name: string }; open:
       <form action={endBetaPlanAction} aria-label={`結束 ${vendor.name} 的封測方案`} className="mt-1">
         <CsrfField />
         <input type="hidden" name="vendorId" value={vendor.id} />
-        <p className="text-sm text-slate-700">結束後直播分鐘不設上限，費用由平台負擔；系統也不會再替這個商家自動產生月結。</p>
+        <p className="text-sm text-slate-700">結束後直播分鐘不設上限，費用由平台負擔。有買家款的月份仍會照常月結、撥款，不收方案費用。</p>
         <label className="mt-2 block text-sm font-semibold text-slate-700">
           結束原因（平台內部紀錄）
           <textarea name="reason" required minLength={1} maxLength={BETA_PLAN_END_REASON_MAX_LENGTH} rows={2} className="mt-1 block w-full rounded-md border border-border px-3 py-2 font-normal" />
@@ -101,7 +101,7 @@ function EndForm({ vendor, open }: { vendor: { id: string; name: string }; open:
           className="mt-3 min-h-11 rounded-md bg-red-700 px-4 text-sm font-semibold text-white hover:bg-red-800"
           pendingChildren="結束中…"
           pendingMessage="正在結束封測方案，請勿重複送出。"
-          confirmMessage={`要結束「${vendor.name}」的封測方案嗎？\n結束後直播分鐘不設上限，費用由平台負擔；系統也不會再自動產生月結。`}
+          confirmMessage={`要結束「${vendor.name}」的封測方案嗎？\n結束後直播分鐘不設上限，費用由平台負擔。有買家款的月份仍會照常月結、撥款，不收方案費用。`}
           confirmDestructive
         >
           結束封測方案

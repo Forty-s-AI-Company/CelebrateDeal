@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BETA_PLAN, BETA_PLAN_CODE } from "@/lib/beta-plan";
 import { applyBetaPlan, endBetaPlan } from "@/lib/beta-plan-admin";
@@ -30,6 +31,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   const vendors = vendorIds.splice(0);
   await db.webhookEvent.deleteMany({ where: { vendorId: { in: vendors } } });
@@ -73,6 +75,48 @@ async function pendingPlanCheckout(vendorId: string) {
     provider: "demo", eventId: `evt-${randomUUID()}`, eventType: "paid", vendorId, orderNumber, grossAmountCents: plan.monthlyPriceCents, currency: "TWD",
   }));
   return { plan, subscription, pay };
+}
+
+/**
+ * The real database, but `hold` runs right after a transaction has read the
+ * vendor's active plans and before it writes. The overlap is then certain
+ * instead of a matter of timing, so a weaker isolation level always shows.
+ */
+function pausedAfterRead(hold: () => Promise<unknown>): Pick<typeof db, "$transaction"> {
+  const run = (operation: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: object) => db.$transaction((tx) => operation(new Proxy(tx, {
+    get(target, property) {
+      if (property !== "vendorSubscription") return Reflect.get(target, property);
+      return new Proxy(target.vendorSubscription, {
+        get(delegate, method) {
+          if (method !== "findMany") return Reflect.get(delegate, method);
+          return async (args: Prisma.VendorSubscriptionFindManyArgs) => {
+            const rows = await delegate.findMany(args);
+            await hold();
+            return rows;
+          };
+        },
+      });
+    },
+  })), options);
+  return { $transaction: run } as unknown as Pick<typeof db, "$transaction">;
+}
+
+/** Releases everyone once `size` callers have arrived; later callers (retries) pass straight through. */
+function barrier(size: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const open = new Promise<void>((resolve) => { release = resolve; });
+  return () => {
+    arrived += 1;
+    if (arrived >= size) release();
+    return open;
+  };
+}
+
+/** Runs `operation` at the first call only, so a retried transaction does not repeat it. */
+function once(operation: () => Promise<unknown>) {
+  let started: Promise<unknown> | undefined;
+  return () => (started ??= operation());
 }
 
 function subscriptions(vendorId: string) {
@@ -178,6 +222,21 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
     expect(await audits(vendor.id)).toHaveLength(1);
   });
 
+  it("never leaves two active plans when two applications have both read \"no plan\"", async () => {
+    // Plan and limit rows exist already, so no unique key can hide a lost
+    // isolation level: only Serializable stops the second application.
+    await db.billingPlan.create({ data: { ...BETA_PLAN } });
+    for (let round = 0; round < 5; round += 1) {
+      const vendor = await createVendor("overlap");
+      await db.vendorUsageLimit.create({ data: { vendorId: vendor.id, resetAt: new Date("2026-12-31T00:00:00.000Z") } });
+      const paused = pausedAfterRead(barrier(2));
+      const results = await Promise.all([1, 2].map(() => applyBetaPlan(paused, { vendorId: vendor.id, ...actor })));
+      expect(results.map((result) => result.status).sort()).toEqual(["already_applied", "applied"]);
+      expect((await subscriptions(vendor.id)).map((row) => row.status)).toEqual(["active"]);
+      expect(await audits(vendor.id)).toHaveLength(1);
+    }
+  });
+
   it("creates the plan row once when two vendors get it first at the same time", async () => {
     const [first, second] = [await createVendor("first"), await createVendor("second")];
     const results = await Promise.all([first, second].map((vendor) => applyBetaPlan(db, { vendorId: vendor.id, ...actor })));
@@ -193,7 +252,11 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
     expect(await db.billingPlan.findUniqueOrThrow({ where: { id: row.id } })).toEqual(row);
 
     const refused = await createVendor("refused");
-    for (const data of [{ monthlyPriceCents: 100 }, { transactionFeeRateBps: 1 }, { isActive: true }, { includedStreamMinutes: 0 }]) {
+    const charges = [
+      "monthlyPriceCents", "overageCreditCostCents", "overflowWatchHourPriceCents", "overflowEventUnitPriceCents", "overflowAffiliateUnitPriceCents",
+      "overflowStorageMinutePriceCents", "paymentServiceFeeCents", "transactionFeeRateBps", "affiliateManagementFeeCents",
+    ].map((field) => ({ [field]: 1 }));
+    for (const data of [...charges, { isActive: true }, { includedStreamMinutes: 0 }]) {
       await db.billingPlan.update({ where: { id: row.id }, data: { ...BETA_PLAN, ...data } });
       await expect(applyBetaPlan(db, { vendorId: refused.id, ...actor })).resolves.toEqual({ status: "plan_invalid", vendorId: refused.id });
     }
@@ -212,6 +275,24 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
     expect([await subscriptions(vendor.id), await usageLimit(vendor.id)]).toEqual(before);
     expect(await usageLimit(vendor.id)).toMatchObject({ billingPlanId: plan.id, streamMinutesLimit: 300_000 });
     expect(await audits(vendor.id)).toEqual([]);
+  });
+
+  it("gives a vendor whose refunded plan stopped playback its playback back", async () => {
+    const vendor = await createVendor();
+    const live = await playingLive(vendor.id);
+    const { plan, subscription, pay } = await pendingPlanCheckout(vendor.id);
+    await pay();
+    // What a full refund leaves behind (platform-subscription-refund.ts).
+    await db.vendorSubscription.update({ where: { id: subscription.id }, data: { status: "payment_refunded", endedAt: new Date() } });
+    await db.vendorUsageLimit.update({ where: { vendorId: vendor.id }, data: { entitlementStatus: "revoked" } });
+    const admit = () => admitLiveViewer(db, { vendorId: vendor.id, liveId: live.id });
+    await expect(admit()).rejects.toThrow();
+
+    await expect(applyBetaPlan(db, { vendorId: vendor.id, ...actor })).resolves.toMatchObject({ status: "applied" });
+
+    expect(await usageLimit(vendor.id)).toMatchObject({ entitlementStatus: "active", streamMinutesLimit: 90_000 });
+    expect((await subscriptions(vendor.id)).map((row) => [row.plan.code, row.status])).toEqual([[plan.code, "payment_refunded"], [BETA_PLAN_CODE, "active"]]);
+    await expect(admit()).resolves.toMatchObject({ sessionId: expect.any(String) });
   });
 
   it("refuses an unknown or malformed vendor id", async () => {
@@ -246,6 +327,24 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
       expect(active.map((row) => row.plan.code)).toEqual([plan.code]);
       expect(await usageLimit(vendor.id)).toMatchObject({ billingPlanId: plan.id, streamMinutesLimit: 300_000 });
     }
+  });
+
+  it("yields to a payment that commits after the application or the ending read the plans", async () => {
+    await db.billingPlan.create({ data: { ...BETA_PLAN } });
+    const applying = await createVendor("paid-while-applying");
+    const first = await pendingPlanCheckout(applying.id);
+    await expect(applyBetaPlan(pausedAfterRead(once(first.pay)), { vendorId: applying.id, ...actor }))
+      .resolves.toEqual({ status: "other_plan_active", vendorId: applying.id });
+    expect((await subscriptions(applying.id)).map((row) => [row.plan.code, row.status])).toEqual([[first.plan.code, "active"]]);
+    expect(await usageLimit(applying.id)).toMatchObject({ billingPlanId: first.plan.id, streamMinutesLimit: 300_000 });
+
+    const ending = await createVendor("paid-while-ending");
+    const second = await pendingPlanCheckout(ending.id);
+    await applyBetaPlan(db, { vendorId: ending.id, ...actor });
+    await expect(endBetaPlan(pausedAfterRead(once(second.pay)), { vendorId: ending.id, reason: "合成", ...actor }))
+      .resolves.toEqual({ status: "not_applied", vendorId: ending.id });
+    expect((await subscriptions(ending.id)).filter((row) => row.status === "active").map((row) => row.plan.code)).toEqual([second.plan.code]);
+    expect(await usageLimit(ending.id)).toMatchObject({ billingPlanId: second.plan.id, streamMinutesLimit: 300_000 });
   });
 
   it("keeps this month's counted minutes, but does not revive minutes whose period already ended", async () => {
@@ -346,5 +445,63 @@ describe("a month on the beta plan (PostgreSQL)", () => {
     const settlement = await db.settlement.findUniqueOrThrow({ where: { vendorId_monthKey: { vendorId: vendor.id, monthKey: "2031-03" } } });
     expect(Object.fromEntries(Object.keys(noFees).map((key) => [key, Number(settlement[key as keyof typeof noFees])]))).toEqual(noFees);
     expect(Number(settlement.finalPayoutAmountCents)).toBe(0);
+  });
+
+  /** A buyer payment collected by the platform, through the real callback: 3% gateway fee and, like PayUni, no platform fee. */
+  async function sale(vendorId: string, grossAmountCents: number, occurredAt: string) {
+    const orderNumber = `A2105-${randomUUID()}`;
+    await db.paymentTransaction.create({
+      data: { vendorId, purpose: "buyer_order", providerName: "demo", orderNumber, paymentMode: "platform", grossAmountCents, netAmountCents: grossAmountCents, currency: "TWD", status: "pending" },
+    });
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "demo", eventId: `evt-${randomUUID()}`, eventType: "paid", vendorId, orderNumber, currency: "TWD", occurredAt,
+      grossAmountCents, gatewayFeeCents: grossAmountCents * 0.03,
+    }));
+  }
+
+  const settlementOf = (vendorId: string, monthKey: string) => db.settlement.findUnique({ where: { vendorId_monthKey: { vendorId, monthKey } } });
+  const paidOutWithoutPlanFees = {
+    monthlyFeeCents: BigInt(0), overflowFeeCents: BigInt(0), paymentServiceFeeCents: BigInt(0), affiliateManagementFeeCents: BigInt(0),
+  };
+
+  it.each([["and stays without a plan", false], ["and is applied again before the job runs", true]])(
+    "still pays out the buyers' money of the month it ends in, without a plan invoice, %s", async (_label, reapplied) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-08-05T04:00:00.000Z") });
+      const vendor = await createVendor("ended-mid-month");
+      await applyBetaPlan(db, { vendorId: vendor.id, now: new Date("2026-07-02T00:00:00.000Z"), ...actor });
+      await sale(vendor.id, 100_000, "2026-07-10T00:00:00.000Z");
+      await endBetaPlan(db, { vendorId: vendor.id, reason: "合成：月中結束", now: new Date("2026-07-20T00:00:00.000Z"), ...actor });
+      await sale(vendor.id, 50_000, "2026-07-25T00:00:00.000Z");
+      if (reapplied) await applyBetaPlan(db, { vendorId: vendor.id, now: new Date("2026-08-04T00:00:00.000Z"), ...actor });
+
+      await expect(runBillingCycleJob(new Date("2026-08-06T00:00:00.000Z"), { vendorIds: [vendor.id] }))
+        .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1, failed: 0, missingSubscription: 0 });
+
+      await expect(settlementOf(vendor.id, "2026-07")).resolves.toMatchObject({
+        ...paidOutWithoutPlanFees, grossRevenueCents: BigInt(150_000), finalPayoutAmountCents: BigInt(145_500),
+      });
+      await expect(db.invoice.count({ where: { vendorId: vendor.id } })).resolves.toBe(0);
+    });
+
+  it("still pays out last month when it ends after the month but before the job runs", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-08-05T04:00:00.000Z") });
+    const vendor = await createVendor("ended-before-job");
+    await applyBetaPlan(db, { vendorId: vendor.id, now: new Date("2026-07-02T00:00:00.000Z"), ...actor });
+    await sale(vendor.id, 100_000, "2026-07-10T00:00:00.000Z");
+    await endBetaPlan(db, { vendorId: vendor.id, reason: "合成：排程日前結束", now: new Date("2026-08-02T00:00:00.000Z"), ...actor });
+    await sale(vendor.id, 50_000, "2026-08-03T00:00:00.000Z");
+
+    // July was the beta plan's whole month: settled with it, a zero invoice.
+    await expect(runBillingCycleJob(new Date("2026-08-06T00:00:00.000Z"), { vendorIds: [vendor.id] }))
+      .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 0, failed: 0 });
+    await expect(settlementOf(vendor.id, "2026-07")).resolves.toMatchObject({ ...paidOutWithoutPlanFees, finalPayoutAmountCents: BigInt(97_000) });
+    await expect(db.invoice.findMany({ where: { vendorId: vendor.id } })).resolves.toEqual([expect.objectContaining({ monthKey: "2026-07", totalCents: 0 })]);
+
+    // August has buyers' money but no plan: paid out, and no further invoice.
+    vi.setSystemTime(new Date("2026-09-06T00:00:00.000Z"));
+    await expect(runBillingCycleJob(new Date("2026-09-06T00:00:00.000Z"), { vendorIds: [vendor.id] }))
+      .resolves.toMatchObject({ processed: 1, settledWithoutPlan: 1, failed: 0 });
+    await expect(settlementOf(vendor.id, "2026-08")).resolves.toMatchObject({ ...paidOutWithoutPlanFees, finalPayoutAmountCents: BigInt(48_500) });
+    await expect(db.invoice.count({ where: { vendorId: vendor.id } })).resolves.toBe(1);
   });
 });
