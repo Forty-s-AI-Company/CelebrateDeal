@@ -237,7 +237,7 @@ describe("setPlatformReferralVendorStopAction", () => {
     const list = { listQuery: "小明 & 店", listPage: "3" };
     const query = "q=%E5%B0%8F%E6%98%8E+%26+%E5%BA%97&page=3";
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因", ...list })))
-      .rejects.toThrow(`redirect:/admin/billing/platform-referral-payouts?${query}#referred-vendors`);
+      .rejects.toThrow(`redirect:/admin/billing/platform-referral-payouts?status=vendor_stopped&${query}#referred-vendors`);
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: " ", ...list })))
       .rejects.toThrow(`redirect:/admin/billing/platform-referral-payouts?error=invalid_vendor_stop&${query}#referred-vendors`);
     // A forged value stays an encoded search term; a malformed page is dropped.
@@ -248,7 +248,7 @@ describe("setPlatformReferralVendorStopAction", () => {
   it("stops one referred vendor, with the reason, actor and commission count in a platform audit record", async () => {
     await expect(setPlatformReferralVendorStopAction(stopForm({
       vendorId: "vendor-1", mode: "stop", reason: "  推薦人自己的分身帳號  ", stoppedById: "forged-admin", stoppedAt: "2020-01-01",
-    }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+    }))).rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?status=vendor_stopped#referred-vendors");
 
     expect(mocks.assertServerActionSecurity).toHaveBeenCalled();
     expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
@@ -285,7 +285,7 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.stopFindUnique.mockResolvedValueOnce({ ...activeStop, resumedAt: new Date("2026-12-23T02:00:00.000Z"), resumedById: "finance-2" });
 
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "再次停止" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?status=vendor_stopped#referred-vendors");
 
     expect(mocks.stopUpdateMany).toHaveBeenCalledWith({
       where: { id: "stop-1", vendorId: "vendor-1", resumedAt: { not: null } },
@@ -300,7 +300,7 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.stopFindUniqueOrThrow.mockResolvedValueOnce({ ...activeStop, resumedAt: new Date(), resumedById: "finance-1" });
 
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?status=vendor_resumed#referred-vendors");
 
     expect(mocks.stopUpdateMany).toHaveBeenCalledWith({
       where: { id: "stop-1", vendorId: "vendor-1", resumedAt: null },
@@ -311,6 +311,16 @@ describe("setPlatformReferralVendorStopAction", () => {
     });
   });
 
+  it("resumes a stopped vendor that has no attribution or commission left", async () => {
+    mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
+    mocks.vendorFindFirst.mockResolvedValue(null);
+
+    await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?status=vendor_resumed#referred-vendors");
+
+    expect(mocks.stopUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "stop-1", vendorId: "vendor-1", resumedAt: null } }));
+  });
+
   it("does nothing (no write, no audit) when the vendor is already in the requested state", async () => {
     mocks.stopFindUnique.mockResolvedValueOnce(activeStop);
     // A second stop with a new reason keeps the first reason and says so (review A8 NIT-1).
@@ -318,7 +328,7 @@ describe("setPlatformReferralVendorStopAction", () => {
       .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_already_stopped#referred-vendors");
     mocks.stopFindUnique.mockResolvedValueOnce(null);
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "resume" })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_not_stopped#referred-vendors");
 
     expect(mocks.stopCreate).not.toHaveBeenCalled();
     expect(mocks.stopUpdateMany).not.toHaveBeenCalled();
@@ -340,7 +350,7 @@ describe("setPlatformReferralVendorStopAction", () => {
 
   it("accepts a reason of exactly 500 characters", async () => {
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原".repeat(500) })))
-      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts#referred-vendors");
+      .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?status=vendor_stopped#referred-vendors");
     expect(mocks.stopCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ reason: "原".repeat(500) }) });
   });
 
@@ -350,7 +360,6 @@ describe("setPlatformReferralVendorStopAction", () => {
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-unreferred", mode, reason: "原因" })))
       .rejects.toThrow("redirect:/admin/billing/platform-referral-payouts?error=vendor_not_referred#referred-vendors");
 
-    expect(mocks.stopFindUnique).not.toHaveBeenCalled();
     expect(mocks.stopCreate).not.toHaveBeenCalled();
     expect(mocks.stopUpdateMany).not.toHaveBeenCalled();
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
@@ -385,6 +394,19 @@ describe("setPlatformReferralVendorStopAction", () => {
     mocks.requireFinanceAdmin.mockResolvedValueOnce({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { mfaVerifiedAt: null } });
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" })))
       .rejects.toThrow(/^redirect:\/mfa\/verify\?reason=step_up/u);
+
+    // The MFA page returns to the same search and page; the path stays this page's own.
+    for (const [listQuery, next] of [
+      ["小明 & 店", "/admin/billing/platform-referral-payouts?q=%E5%B0%8F%E6%98%8E+%26+%E5%BA%97&page=3#referred-vendors"],
+      ["//evil.test/x", "/admin/billing/platform-referral-payouts?q=%2F%2Fevil.test%2Fx&page=3#referred-vendors"],
+    ] as const) {
+      mocks.redirect.mockClear();
+      mocks.requireFinanceAdmin.mockResolvedValueOnce({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { mfaVerifiedAt: null } });
+      await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因", listQuery, listPage: "3" }))).rejects.toThrow("redirect:/mfa/verify");
+      const target = new URL(String(mocks.redirect.mock.calls[0]?.[0]), "https://app.test");
+      expect(target.origin).toBe("https://app.test");
+      expect(target.searchParams.get("next")).toBe(next);
+    }
 
     mocks.requireFinanceAdmin.mockRejectedValueOnce(new Error("redirect:/dashboard"));
     await expect(setPlatformReferralVendorStopAction(stopForm({ vendorId: "vendor-1", mode: "stop", reason: "原因" }))).rejects.toThrow("redirect:/dashboard");

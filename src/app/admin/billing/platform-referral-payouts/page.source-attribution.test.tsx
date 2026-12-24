@@ -216,6 +216,17 @@ describe("platform referral payout page source attribution", () => {
       expect(html).toContain('type="hidden" name="listPage" value="3"');
     });
 
+    it("confirms a stop or resume next to the list, and shows nothing for an unknown status or beside an error", async () => {
+      for (const [status, message] of [["vendor_stopped", "已停止這家商家的平台推薦佣金"], ["vendor_resumed", "已恢復這家商家的平台推薦佣金"]] as const) {
+        const html = await render({ status });
+        expect(html.indexOf(message)).toBeGreaterThan(html.indexOf('id="referred-vendors"'));
+        expect(await render({ status, error: "conflict" })).not.toContain(message);
+      }
+      const unknown = await render({ status: "<b>constructor</b>" });
+      expect(unknown).toBe(await render());
+      expect(await render({ error: "vendor_not_stopped" })).toContain("目前沒有停止推薦佣金，沒有做任何變更");
+    });
+
     it("says nothing matched instead of claiming there are no referred vendors", async () => {
       const html = await render({ q: "不存在" });
 

@@ -118,13 +118,15 @@ function ReferredVendorListFields({ filters }: { filters: ReferredVendorFilters 
   );
 }
 
-function ReferredVendors({ list, query }: { list: Awaited<ReturnType<typeof listReferredVendors>>; query: string }) {
+function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<typeof listReferredVendors>>; query: string; feedback: string | null }) {
   const { rows, total, page, pageCount } = list;
   const filters = { query, page };
   return (
     <Card className="mb-6 overflow-x-auto p-0">
       <div className="px-5 pt-5">
         <h2 id={REFERRED_VENDORS_ANCHOR} className="scroll-mt-6 font-semibold text-slate-950">被推薦商家</h2>
+        {/* Shown here, not at the top of the page: the redirect goes to this heading. */}
+        {feedback ? <p className="mt-3 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{feedback}</p> : null}
         <p className="mt-1 text-sm text-slate-500">
           透過平台推薦連結選方案的商家，停止中的排最前面，其餘依選方案時間由新到舊；停止中或停止過的商家也會列出，找不到時請用搜尋或換頁。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金。未付款的結帳不會自己過期；只有商家改選另一個方案，或舊結帳被金流回報付款失敗後再選方案，才會建立新結帳。新結帳也要符合原本的推薦條件才會記到推薦：商家點推薦連結後 30 天內、推薦碼仍啟用、推薦人帳號仍正常、推薦人不是這家商家的 owner、admin 或 accountant。停止原因只有平台管理員看得到。
         </p>
@@ -201,6 +203,12 @@ const ERROR_MESSAGES = new Map<string, string>([
   ["invalid_vendor_stop", `停止推薦佣金要填寫原因（最多 ${PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} 字）。`],
   ["vendor_not_referred", "找不到這家有平台推薦紀錄的商家，沒有做任何變更。"],
   ["vendor_already_stopped", "這家商家已經是停止狀態，原因沒有變更。"],
+  ["vendor_not_stopped", "這家商家目前沒有停止推薦佣金，沒有做任何變更。"],
+]);
+/** Fixed codes for ?status=; anything else shows nothing. */
+const STATUS_MESSAGES = new Map<string, string>([
+  ["vendor_stopped", "已停止這家商家的平台推薦佣金。停止中的商家排在清單最前面。"],
+  ["vendor_resumed", "已恢復這家商家的平台推薦佣金，之後新建立的結帳付款才會計算。"],
 ]);
 
 function statusTone(status: string) {
@@ -218,6 +226,7 @@ export default async function AdminPlatformReferralPayoutsPage({
   await requireFinanceAdmin();
   const params = await searchParams;
   const error = Array.isArray(params.error) ? params.error[0] : params.error;
+  const status = Array.isArray(params.status) ? params.status[0] : params.status;
   const vendorFilters = parseReferredVendorFilters(params);
   // Staging's Transaction Pooler has one connection: concurrent queries on
   // this page hit Prisma P2024 (pool timeout), and a page that does not load
@@ -258,7 +267,7 @@ export default async function AdminPlatformReferralPayoutsPage({
 
       <SelfServeReferralCodes codes={selfServeCodes} />
 
-      <ReferredVendors list={referredVendors} query={vendorFilters.query} />
+      <ReferredVendors list={referredVendors} query={vendorFilters.query} feedback={!error && status ? STATUS_MESSAGES.get(status) ?? null : null} />
 
       {payouts.length === 0 ? (
         <EmptyState title="尚無平台推薦應付款" description="先同步平台推薦佣金帳目，系統才會建立 推薦人與月份的彙總資料。" />

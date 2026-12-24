@@ -143,14 +143,17 @@ export async function stopPlatformReferralForVendor(
 /**
  * Resumes the vendor's platform referral commissions for payments started from
  * now on. Idempotent: a vendor that is not stopped is returned unchanged
- * (`changed: false`). Run in a Serializable transaction.
+ * (`changed: false`). A vendor with a stop row can always be resumed, also
+ * when its attribution was released afterwards (a plan checkout that failed)
+ * and it has no commission: the stop row itself proves the referral existed.
+ * Run in a Serializable transaction.
  */
 export async function resumePlatformReferralForVendor(
   db: PlatformReferralVendorStopAdminDb,
   input: { vendorId: string; actorId: string; now: Date },
 ) {
-  await assertReferredVendor(db, input.vendorId);
   const before = await db.platformReferralVendorStop.findUnique({ where: { vendorId: input.vendorId }, select: STOP_SELECT });
+  if (!before) await assertReferredVendor(db, input.vendorId);
   const commissionsAtResume = await commissionCount(db, input.vendorId);
   if (!before || before.resumedAt !== null) return { changed: false as const, before, after: before, commissionCount: commissionsAtResume };
 

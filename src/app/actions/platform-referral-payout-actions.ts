@@ -196,19 +196,20 @@ export async function setPlatformReferralCodeActiveAction(formData: FormData) {
  * stopped months are never paid out later. Commissions and payouts that
  * already exist are not changed (cancel those through refund / payout void).
  * The vendor id comes from the form and must belong to a vendor with a
- * platform referral (an attribution or a commission); the new state comes from
- * a fixed "stop"/"resume" field; actor and time come from the server. The
- * list's search and page only go back into this page's own URL.
+ * platform referral (an attribution or a commission) or, to resume, an
+ * existing stop row; the new state comes from a fixed "stop"/"resume" field;
+ * actor and time come from the server. The list's search and page only go back
+ * into this page's own URL, also through the MFA verification.
  */
 export async function setPlatformReferralVendorStopAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdminStepUp("/admin/billing/platform-referral-payouts");
   const list = parseReferredVendorFilters({ q: text(formData, "listQuery"), page: text(formData, "listPage") });
+  const { member } = await requireFinanceAdminStepUp(referredVendorsHref(list));
   const vendorId = text(formData, "vendorId");
   const mode = text(formData, "mode");
   const reason = mode === "stop" ? normalizePlatformReferralStopReason(text(formData, "reason")) : null;
   if (!vendorId || vendorId.length > 64 || (mode !== "stop" && mode !== "resume") || (mode === "stop" && !reason)) {
-    redirect(referredVendorsHref(list, "invalid_vendor_stop"));
+    redirect(referredVendorsHref(list, { error: "invalid_vendor_stop" }));
   }
 
   let changed = false;
@@ -240,18 +241,20 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof PlatformReferralVendorStopError && error.code === "not_referred") {
-      redirect(referredVendorsHref(list, "vendor_not_referred"));
+      redirect(referredVendorsHref(list, { error: "vendor_not_referred" }));
     }
     if (error instanceof PlatformReferralVendorStopError || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025", "P2034"].includes(error.code))) {
-      redirect(referredVendorsHref(list, "conflict"));
+      redirect(referredVendorsHref(list, { error: "conflict" }));
     }
     throw error;
   }
 
   // Review A8 NIT-1: stopping a vendor that is already stopped keeps the
   // first reason; say so instead of looking like the new reason was saved.
-  if (!changed && mode === "stop") {
-    redirect(referredVendorsHref(list, "vendor_already_stopped"));
+  if (!changed) {
+    redirect(referredVendorsHref(list, { error: mode === "stop" ? "vendor_already_stopped" : "vendor_not_stopped" }));
   }
-  redirect(referredVendorsHref(list));
+  // A stopped vendor moves to the top of the list, off the page the
+  // administrator returns to, so the page says that it was saved.
+  redirect(referredVendorsHref(list, { status: mode === "stop" ? "vendor_stopped" : "vendor_resumed" }));
 }

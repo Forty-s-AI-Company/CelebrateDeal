@@ -34,16 +34,19 @@ export function parseReferredVendorFilters(raw: { q?: RawValue; page?: RawValue 
     .replace(/[\u0000-\u001f\u007f]/gu, " ")
     .trim()
     .slice(0, REFERRED_VENDOR_QUERY_MAX_LENGTH)
+    // With the u flag this matches only an unpaired half, such as an emoji cut in two by the limit.
+    .replace(/[\ud800-\udfff]/gu, "")
     .trim();
   const pageText = one(raw?.page)?.trim() ?? "";
   const page = /^\d{1,4}$/u.test(pageText) ? Math.min(Math.max(Number(pageText), 1), MAX_PAGE) : 1;
   return { query, page };
 }
 
-/** This page's URL at the referred vendor list; the path is fixed and `error` is a code chosen by the server. */
-export function referredVendorsHref(filters: Partial<ReferredVendorFilters> = {}, error?: string) {
+/** This page's URL at the referred vendor list; the path is fixed and `error` / `status` are codes chosen by the server. */
+export function referredVendorsHref(filters: Partial<ReferredVendorFilters> = {}, message: { error?: string; status?: string } = {}) {
   const params = new URLSearchParams();
-  if (error) params.set("error", error);
+  if (message.error) params.set("error", message.error);
+  if (message.status) params.set("status", message.status);
   if (filters.query) params.set("q", filters.query);
   if (filters.page && filters.page > 1) params.set("page", String(filters.page));
   const search = params.toString();

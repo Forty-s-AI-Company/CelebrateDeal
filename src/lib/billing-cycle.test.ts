@@ -249,7 +249,7 @@ describe("generateSettlementForVendor", () => {
     expect(mocks.invoiceFindUnique).toHaveBeenCalledOnce();
   });
 
-  it("reopens an overdue invoice at the exact deadline, matching the job's `dueAt < now` overdue rule", async () => {
+  it("reopens an overdue invoice at the exact deadline, the last moment of the due day in Taiwan, when the job does not mark it overdue either", async () => {
     mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "overdue" });
 
     await generateSettlementForVendor("vendor-1", "2026-07", { now: paymentDeadline });

@@ -135,6 +135,97 @@ describe("referred vendor list beyond 200 vendors (PostgreSQL)", () => {
     }
   });
 
+  /** `count` vendors with one subscription each, found by `search`; each test removes its own (removeExtra). */
+  async function extraVendors(label: string, count: number) {
+    const extra = Array.from({ length: count }, (_, index) => `${token}-${label}-${String(index).padStart(3, "0")}`);
+    await db.vendor.createMany({ data: extra.map((id) => ({ id, name: `${label}-${token.slice(2)}`, slug: `${label}-${id.slice(2)}`, email: `${id}@example.test` })) });
+    await db.vendorSubscription.createMany({ data: extra.map((id) => ({ id: `${id}-s`, vendorId: id, planId: ids.plan, paymentMode: "platform", status: "active" })) });
+    return { ids: extra, search: `${label}-${token.slice(2)}` };
+  }
+
+  async function attribute(subscriptionId: string, from: typeof alice, createdAt: Date) {
+    const id = `${subscriptionId}-a`;
+    await db.platformReferralClick.create({ data: { id: `${id}-c`, referralCodeId: from.code.id, visitorId: id, landingPath: "/billing/plans", expiresAt: createdAt } });
+    await db.platformReferralAttribution.create({ data: {
+      id, referralCodeId: from.code.id, clickId: `${id}-c`, subscriptionId, ownerUserId: from.user.id, codeSnapshot: from.code.code, commissionRateBpsSnapshot: 2_000, createdAt,
+    } });
+  }
+
+  async function commission(vendor: string, from: typeof alice, kind: "first_payment" | "renewal", monthKey: string, createdAt: Date) {
+    const payment = await db.paymentTransaction.create({
+      data: { vendorId: vendor, purpose: "platform_subscription", providerName: "demo", paymentMode: "platform", grossAmountCents: 99_000, netAmountCents: 99_000, currency: "TWD", status: "paid", orderNumber: `RV-${randomUUID()}` },
+    });
+    const invoice = kind === "renewal"
+      ? await db.invoice.create({ data: { vendorId: vendor, monthKey, invoiceNumber: `RV-${randomUUID()}`, monthlyFeeCents: 99_000, subtotalCents: 99_000, totalCents: 99_000, status: "paid" } })
+      : null;
+    await db.platformReferralCommission.create({
+      data: {
+        ownerUserId: from.user.id, vendorId: vendor, subscriptionId: `${vendor}-s`, paymentTransactionId: payment.id, invoiceId: invoice?.id ?? null, kind,
+        codeSnapshot: from.code.code, commissionRateBpsSnapshot: 2_000, grossAmountCents: 99_000, paidAmountCents: 99_000, commissionAmountCents: 19_800,
+        currency: "TWD", monthKey, serviceMonthKey: monthKey, status: "pending", createdAt,
+      },
+    });
+  }
+
+  async function removeExtra(vendors: string[]) {
+    await db.platformReferralCommission.deleteMany({ where: { vendorId: { in: vendors } } });
+    await db.platformReferralAttribution.deleteMany({ where: { subscription: { vendorId: { in: vendors } } } });
+    await db.invoice.deleteMany({ where: { vendorId: { in: vendors } } });
+    await db.paymentTransaction.deleteMany({ where: { vendorId: { in: vendors } } });
+    await db.vendorSubscription.deleteMany({ where: { vendorId: { in: vendors } } });
+    await db.vendor.deleteMany({ where: { id: { in: vendors } } });
+  }
+
+  it("shows the newest attribution of a vendor with several, even beside a newer commission of another referrer", async () => {
+    const extra = await extraVendors("multi", 1);
+    const vendor = extra.ids[0]!;
+    try {
+      await db.vendorSubscription.createMany({ data: ["s2", "s3"].map((suffix) => ({ id: `${vendor}-${suffix}`, vendorId: vendor, planId: ids.plan, paymentMode: "platform", status: "ended" })) });
+      // The newest one is neither the first nor the last inserted.
+      await attribute(`${vendor}-s`, alice, new Date(base));
+      await attribute(`${vendor}-s2`, bob, new Date(base + 2_000));
+      await attribute(`${vendor}-s3`, alice, new Date(base + 1_000));
+      await commission(vendor, alice, "first_payment", "2026-06", new Date(base + 9_000));
+
+      expect(await list(extra.search)).toMatchObject({ total: 1, rows: [{ vendorId: vendor, codeSnapshot: bob.code.code, ownerEmail: bob.user.email, selectedAt: new Date(base + 2_000) }] });
+    } finally {
+      await removeExtra(extra.ids);
+    }
+  });
+
+  it("shows the newest commission's referrer for a vendor with commissions only", async () => {
+    const extra = await extraVendors("paid", 1);
+    const vendor = extra.ids[0]!;
+    try {
+      await commission(vendor, alice, "first_payment", "2026-06", new Date(base));
+      await commission(vendor, bob, "renewal", "2026-08", new Date(base + 2_000));
+      await commission(vendor, alice, "renewal", "2026-07", new Date(base + 1_000));
+
+      expect(await list(extra.search)).toMatchObject({ total: 1, rows: [{ vendorId: vendor, codeSnapshot: bob.code.code, ownerEmail: bob.user.email, selectedAt: null }] });
+    } finally {
+      await removeExtra(extra.ids);
+    }
+  });
+
+  it("keeps one order across pages when more vendors than fit on a page chose a plan at the same moment", async () => {
+    const extra = await extraVendors("same", REFERRED_VENDOR_PAGE_SIZE + 11);
+    try {
+      const createdAt = new Date(base);
+      // Inserted backwards, so the insertion order is not the expected one.
+      const reversed = [...extra.ids].reverse();
+      await db.platformReferralClick.createMany({ data: reversed.map((id) => ({ id: `${id}-c`, referralCodeId: alice.code.id, visitorId: id, landingPath: "/billing/plans", expiresAt: createdAt })) });
+      await db.platformReferralAttribution.createMany({ data: reversed.map((id) => ({
+        referralCodeId: alice.code.id, clickId: `${id}-c`, subscriptionId: `${id}-s`, ownerUserId: alice.user.id, codeSnapshot: alice.code.code, commissionRateBpsSnapshot: 2_000, createdAt,
+      })) });
+
+      const pages = [await listedIds(extra.search, 1), await listedIds(extra.search, 2)];
+      expect(pages.map((page) => page.length)).toEqual([REFERRED_VENDOR_PAGE_SIZE, 11]);
+      expect(pages.flat()).toEqual(extra.ids);
+    } finally {
+      await removeExtra(extra.ids);
+    }
+  });
+
   it("treats %, _ and backslash as ordinary characters, and quotes as data", async () => {
     expect(await listedIds(`${token} 商家 50%_off\\`)).toEqual([vendorId(3)]);
     expect(await listedIds(`${token}%`)).toEqual([]);
@@ -157,7 +248,10 @@ describe("referred vendor list URL", () => {
     expect(parseReferredVendorFilters({ q: ["a\u0000b", "x"], page: "0" })).toEqual({ query: "a b", page: 1 });
     expect(parseReferredVendorFilters({ q: "x".repeat(300), page: "9999" })).toEqual({ query: "x".repeat(100), page: 500 });
     expect(parseReferredVendorFilters({ page: "2e1" }).page).toBe(1);
+    // An emoji at the limit is dropped whole, never cut into half a character.
+    expect(parseReferredVendorFilters({ q: `${"x".repeat(99)}\u{1f600}` }).query).toBe("x".repeat(99));
+    expect(parseReferredVendorFilters({ q: `${"x".repeat(98)}\u{1f600}y` }).query).toBe(`${"x".repeat(98)}\u{1f600}`);
     expect(referredVendorsHref()).toBe("/admin/billing/platform-referral-payouts#referred-vendors");
-    expect(referredVendorsHref({ query: "a&b", page: 2 }, "conflict")).toBe("/admin/billing/platform-referral-payouts?error=conflict&q=a%26b&page=2#referred-vendors");
+    expect(referredVendorsHref({ query: "a&b", page: 2 }, { error: "conflict" })).toBe("/admin/billing/platform-referral-payouts?error=conflict&q=a%26b&page=2#referred-vendors");
   });
 });

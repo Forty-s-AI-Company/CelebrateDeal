@@ -40,9 +40,11 @@ export type BillingCycleJobOptions = {
  * Issue last month's invoices once each vendor's issue day has arrived, then
  * mark issued invoices whose due day (the Taiwan day of `dueAt`) is over as
  * overdue: a run at any time on the due day itself, Taiwan time, never does.
- * Every invoice gets at least INVOICE_PAYMENT_TERM_DAYS from the day it is
- * first created (see invoicePaymentDeadline), so an invoice this run creates
- * is never marked overdue by the same run, even when it is issued late.
+ * An invoice's due day is never earlier than INVOICE_PAYMENT_TERM_DAYS after
+ * the UTC day it is first created (see invoicePaymentDeadline; in hours that is
+ * a little less than seven full days when it is created late in the UTC day),
+ * so an invoice this run creates is never marked overdue by the same run, even
+ * when it is issued late.
  *
  * The scheduled run is platform-wide: the route passes no options, so it
  * takes no caller-supplied vendor or invoice id. The overdue update only ever

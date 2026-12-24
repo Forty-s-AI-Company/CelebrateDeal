@@ -409,6 +409,31 @@ describe("a referral left on a free plan does not block a vendor that never paid
       .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment" });
   });
 
+  // Known limitation (A19-06 review MINOR-1): "free" is the plan's price today.
+  // docs/domain-workflows.md therefore forbids raising a free plan's price;
+  // a paid plan is a new plan. This pins what happens if someone does it.
+  it("counts an old free plan's referral as a purchase once that plan's own price is raised, so a new link earns nothing", async () => {
+    const first = await createUser("r4-price-first");
+    const second = await createUser("r4-price-second");
+    const firstCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: first.id })).code;
+    const secondCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: second.id })).code;
+    const plan = await createPlan("paid");
+    const { value: firstClick } = await clickReferralLink(firstCode.code);
+    const { vendor } = await signUp("r4-price-friend");
+    const free = await legacyFreePlanReferral({ vendorId: vendor.id, clickId: firstClick!, codeId: firstCode.id, ownerUserId: first.id, code: firstCode.code, status: "active" });
+    await db.billingPlan.update({ where: { id: free.planId }, data: { monthlyPriceCents: 50_000 } });
+
+    const { value: secondClick } = await clickReferralLink(secondCode.code);
+    const page = renderToStaticMarkup(await BillingPlansPage({}));
+    expect(page).toContain("推薦只算第一次購買");
+    expect(page).not.toContain("platformReferralClickId");
+    const outcome = await choosePlan(plan.id, secondClick!);
+    await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+
+    expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: free.id, clickId: firstClick, ownerUserId: first.id }]);
+    expect(await db.platformReferralCommission.count({ where: { vendorId: vendor.id } })).toBe(0);
+  });
+
   it("does not revive a free plan's referral whose 30 days are over", async () => {
     const referrer = await createUser("r4-expired");
     const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });

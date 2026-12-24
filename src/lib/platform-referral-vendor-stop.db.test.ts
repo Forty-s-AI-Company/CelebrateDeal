@@ -367,6 +367,29 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     await expect(db.platformReferralVendorStop.findUniqueOrThrow({ where: { vendorId: referred.vendor.id } })).resolves.toMatchObject({ resumedAt: null });
   });
 
+  it("resumes a stopped vendor whose referral was released afterwards, and only that vendor (A19-06 review MINOR-2)", async () => {
+    const referrer = await createReferrer();
+    const released = await referredVendor(referrer);
+    const other = await referredVendor(referrer);
+    await stop(released.vendor.id);
+    await stop(other.vendor.id);
+    // The provider reports the checkout as failed: the attribution goes, no commission exists.
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "demo", eventId: `evt-failed-${randomUUID()}`, eventType: "failed", vendorId: released.vendor.id, orderNumber: released.orderNumber,
+      grossAmountCents: PLAN_PRICE_CENTS, currency: "TWD", occurredAt: "2026-12-20T03:00:00.000Z",
+    }));
+    expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: released.vendor.id } } })).toBe(0);
+    expect(await commissionsOf(released.vendor.id)).toEqual([]);
+
+    const resumed = await resume(released.vendor.id);
+
+    expect(resumed).toMatchObject({ changed: true, commissionCount: 0, after: { vendorId: released.vendor.id, resumedById: ADMIN_ID, resumedAt: expect.any(Date) } });
+    await expect(db.platformReferralVendorStop.findUniqueOrThrow({ where: { vendorId: other.vendor.id } })).resolves.toMatchObject({ resumedAt: null });
+    // Resuming again changes nothing; a new stop still needs a referral.
+    await expect(resume(released.vendor.id)).resolves.toMatchObject({ changed: false });
+    await expect(stop(released.vendor.id)).rejects.toMatchObject({ code: "not_referred" });
+  });
+
   it("refuses a vendor without a platform referral and an unknown vendor id, creating no row", async () => {
     const { vendor } = await createVendor();
     for (const vendorId of [vendor.id, `missing-${randomUUID()}`]) {
