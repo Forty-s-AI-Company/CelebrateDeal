@@ -5,6 +5,7 @@ import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { monthRange } from "@/lib/billing";
+import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
@@ -37,7 +38,7 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
   const allocationScope = period ? {
     vendorId: vendor.id,
     recipientMembershipId: payout.recipientMembershipId,
-    paymentTransaction: { occurredAt: { gte: period.start, lt: period.end } },
+    paymentTransaction: settlementMonthPaymentWhere(payout.monthKey, period),
   } : null;
   const allocationCandidates = allocationScope ? await db.courseCommissionAllocation.findMany({
     where: {

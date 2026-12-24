@@ -177,7 +177,7 @@ Prisma 把整份 `migration.sql` 以單一多語句查詢送出，PostgreSQL 會
    ```
 
    常見原因：migration 內的 preflight `RAISE EXCEPTION`（資料不符合前提，例如重複訂單號、明文撥款帳號）、`lock_timeout`（55P03，熱表有長交易）、`statement_timeout`（57014，大表掃描）。
-3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前有 `20261119090000_form_submission_live_email_index`、`20261119110100_payment_transaction_payuni_reconcile_idx`、A6 的 `20261205120000`～`20261205120300` 四條、WO-D4 的 `20261206120000_email_delivery_provider_message_id_idx`、A7-02 的 `20261208120100_email_delivery_platform_recipient_hash_idx`，以及 A8-05 的 `20261209101000_email_delivery_vendor_status_sent_at_idx`、`20261209101100_audit_log_vendor_created_at_id_idx`、`20261209101200_live_chat_message_hidden_updated_at_idx` 三條，以及 A14-06 的 `20261214100000_commerce_order_vendor_created_at_id_idx`、`20261214100100_form_submission_form_created_at_id_idx` 兩條，以及後台首頁改版審查 m-1 的 `20261216110000_payment_transaction_source_live_paid_idx`），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。A13-03 的 `20261212130100_audit_log_vendor_created_at_idx_drop` 是反方向的 `DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_idx"`：失敗時舊索引可能被標成 INVALID 或仍完整存在，兩種情況都不必手動清理索引，但要由 **owner 手動** `npx prisma migrate resolve --rolled-back 20261212130100_audit_log_vendor_created_at_idx_drop` 後重新部署（`IF EXISTS` 會把它刪掉；已刪掉時重跑是 no-op）。staging 的 `staging-migrate.yml` 自助 `resolve-rolled-back` 會拒絕任何含 `CONCURRENTLY` 的 migration（`STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER`，`DROP INDEX CONCURRENTLY` 也算），Production 的 `production-migrate.yml` 沒有 resolve 模式；owner resolve 前，該環境之後的部署都會被擋住。它前面的 preflight `20261212130000_audit_log_vendor_created_at_id_idx_preflight` 在新索引 `AuditLog_vendorId_createdAt_id_idx` 不存在、不是 `indisvalid`／`indisready` 或欄位不對時讓部署失敗，舊索引不會被刪；這時先修好新索引（`DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_id_idx";` 後重建），再 resolve 該 preflight（不含 `CONCURRENTLY`，staging 可自助）後重新部署。部署前先唯讀確認 `SELECT indexrelid::regclass, indisvalid, indisready FROM pg_index WHERE indexrelid = '"AuditLog_vendorId_createdAt_id_idx"'::regclass;` 為 `true/true`。
+3. **確認資料庫狀態**：由於整個 migration 在交易內，失敗時物件應不存在。用唯讀查詢確認該 migration 建立的欄位／索引／constraint 確實不存在（例如 `SELECT conname FROM pg_constraint WHERE conname = '<名稱>'`）。若 migration 內有 `CREATE INDEX CONCURRENTLY` 等不能在交易內執行的語句（目前有 `20261119090000_form_submission_live_email_index`、`20261119110100_payment_transaction_payuni_reconcile_idx`、A6 的 `20261205120000`～`20261205120300` 四條、WO-D4 的 `20261206120000_email_delivery_provider_message_id_idx`、A7-02 的 `20261208120100_email_delivery_platform_recipient_hash_idx`，以及 A8-05 的 `20261209101000_email_delivery_vendor_status_sent_at_idx`、`20261209101100_audit_log_vendor_created_at_id_idx`、`20261209101200_live_chat_message_hidden_updated_at_idx` 三條，以及 A14-06 的 `20261214100000_commerce_order_vendor_created_at_id_idx`、`20261214100100_form_submission_form_created_at_id_idx` 兩條，後台首頁改版審查 m-1 的 `20261216110000_payment_transaction_source_live_paid_idx`，以及 A20-11 的 `20261224190100_payment_settlement_month_key_idx`），失敗時不會回滾，要逐一確認並清除殘留的 INVALID 索引：`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`，再以 `DROP INDEX CONCURRENTLY IF EXISTS "<索引名稱>";` 清掉（`IF NOT EXISTS` 的重跑會跳過同名的 INVALID 索引，不清就不會重建）。A13-03 的 `20261212130100_audit_log_vendor_created_at_idx_drop` 是反方向的 `DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_idx"`：失敗時舊索引可能被標成 INVALID 或仍完整存在，兩種情況都不必手動清理索引，但要由 **owner 手動** `npx prisma migrate resolve --rolled-back 20261212130100_audit_log_vendor_created_at_idx_drop` 後重新部署（`IF EXISTS` 會把它刪掉；已刪掉時重跑是 no-op）。staging 的 `staging-migrate.yml` 自助 `resolve-rolled-back` 會拒絕任何含 `CONCURRENTLY` 的 migration（`STAGING_RESOLVE_CONCURRENTLY_REQUIRES_OWNER`，`DROP INDEX CONCURRENTLY` 也算），Production 的 `production-migrate.yml` 沒有 resolve 模式；owner resolve 前，該環境之後的部署都會被擋住。它前面的 preflight `20261212130000_audit_log_vendor_created_at_id_idx_preflight` 在新索引 `AuditLog_vendorId_createdAt_id_idx` 不存在、不是 `indisvalid`／`indisready` 或欄位不對時讓部署失敗，舊索引不會被刪；這時先修好新索引（`DROP INDEX CONCURRENTLY IF EXISTS "AuditLog_vendorId_createdAt_id_idx";` 後重建），再 resolve 該 preflight（不含 `CONCURRENTLY`，staging 可自助）後重新部署。部署前先唯讀確認 `SELECT indexrelid::regclass, indisvalid, indisready FROM pg_index WHERE indexrelid = '"AuditLog_vendorId_createdAt_id_idx"'::regclass;` 為 `true/true`。
 
    **`CREATE INDEX CONCURRENTLY` 的部署前與部署後檢查**（A8-05 審查 MINOR-2；部署連線固定 `lock_timeout=5s`、`statement_timeout=60s`）：
    - 部署前（唯讀）：查要建索引的表大小與列數，例如 `SELECT relname, pg_size_pretty(pg_relation_size(oid)), reltuples::bigint FROM pg_class WHERE relname IN ('EmailDelivery','AuditLog','LiveChatMessage');`。整個建立過程要掃表兩次，表越大越可能超過 60 秒（57014）。
@@ -522,6 +522,37 @@ CSRF_SECRET=<production 的 CSRF_SECRET> DATA_ENCRYPTION_KEYRING=<production 的
 - 腳本不改狀態與排程，所以不會讓任何提醒消失或多寄。
 - 課後信與序列信不在範圍內。
 
+
+### 9.5 部署月結規則變更期間的月結操作（A20-11）
+
+適用於 staging 與 production 第一次部署 `20261224190000_payment_settlement_month_key` 與對應程式，以及之後把程式回滾到 A20-11 之前的情況。
+
+1. 部署開始前通知平台財務：**部署期間不要產生或鎖定月結**，並避開每月 5 日起自動產生月結的排程（每日 01:22 台灣時間；只在 `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` 時執行，商家的帳單日預設是 5 日）。舊程式不認得 `PaymentTransaction.settlementMonthKey`，只會少算遲到的付款，不會重複算。
+2. 確認 migration 完成、所有舊版本的實例都已退場。
+3. **部署後，每一份還沒鎖定的草稿都先重新產生，再鎖定。** 部署前產生的草稿若金額已經不同，鎖定會回 `stale_settlement`，這是預期行為，重新產生即可；不要用其他方式繞過。
+   - 有負餘額結轉的商家要從最早的未鎖定月份開始依序鎖定；順序不對會回 `carry_source_unlocked`，頁面會寫出要先鎖哪個月。
+4. **每次部署完成後都要跑一次** `scripts/settlement-missed-payments.ts`（唯讀；正式站要 owner 授權）。新舊程式並行期間少算的付款只有它找得到，其中有些只會列出差額（`explained: false`），要逐筆查。結束碼不是 0 時，依 `docs/domain-workflows.md`「月結鎖定後才入帳的付款」處理四種清單，再恢復月結操作與排程。
+5. 打開平台月結頁，看「有款項但還沒有月結」（收款，以及要扣回的退款與結轉）。第一次部署後，以前因為商家換方案或方案退款而沒有月結的月份會出現在這裡，請從最早的月份開始逐一產生即可；沒有方案的商家只會產生月結，不會多出帳單。
+6. **第一次部署後，檢查有沒有「後面的月份已鎖定，前面有負餘額的月份還沒鎖定」的舊資料。** 新程式不會再產生這種組合（`carry_source_unlocked`），但部署前的鎖定沒有這個檢查。以下查詢唯讀，只列商家代號、月份、金額與狀態；正式站要 owner 授權：
+
+   ```sql
+   BEGIN TRANSACTION READ ONLY;
+   SELECT c."vendorId", c."sourceMonthKey", c."targetMonthKey", c."amountCents",
+          source."id" AS "sourceSettlementId", source."status" AS "sourceStatus"
+   FROM "SettlementAdjustmentLedgerEntry" c
+   JOIN "Settlement" target ON target."vendorId" = c."vendorId"
+     AND target."monthKey" = c."targetMonthKey" AND target."lockedAt" IS NOT NULL
+   LEFT JOIN "Settlement" source ON source."vendorId" = c."vendorId" AND source."monthKey" = c."sourceMonthKey"
+   WHERE c."amountCents" <> 0 AND source."lockedAt" IS NULL
+   ORDER BY c."vendorId", c."sourceMonthKey";
+   ROLLBACK;
+   ```
+
+   0 列代表不用處理。每一列是一個月份（`sourceMonthKey`）的負餘額已經在 `targetMonthKey` 扣掉，但它自己還沒鎖定。從最早的月份開始：
+   - 先重新產生 `sourceMonthKey` 的月結，成功就立刻鎖定，這一列就結束了。
+   - 回 `carry_forward_target_locked` 代表那個月在被扣抵之後又有新的付款或退款。**不要**改已鎖定的月結，也不要改結轉金額（已經扣過一次，改了會重複扣或重複撥）。取得 owner 授權後，由工程人員把扣抵之後才入帳的那幾筆改記到商家最早的未鎖定月份：付款改 `PaymentTransaction.settlementMonthKey`，退款改 `RefundRecord.monthKey`。只改查清楚的那幾筆，並留下前後值。然後重新產生並鎖定 `sourceMonthKey`，再重新產生被改記的月份，那些錢會在那個月撥款或扣回。
+   - 改記之後仍回 `carry_forward_target_locked`，代表差額另有原因（例如手續費更正），停下來由財務與工程一起查，不要繼續改資料。
+7. 舊的漏付**不會**自動修好：舊的遲到佣金在下次鎖定時會自動移到未鎖定月份（A20-04），舊的遲到付款與卡住的講師出款要人工處理（同一份文件的「A20-11 之前漏掉的課程付款」）。
 
 ## 10. 參考資料
 

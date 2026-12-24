@@ -1605,3 +1605,17 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 競爭：停止／恢復（`setPlatformReferralVendorStopAction` → `stopPlatformReferralForVendor`／`resumePlatformReferralForVendor`）在 Serializable 交易內先讀該商家的佣金數（寫進 audit 的 `commissionCount`），再寫停止列；付款通知在 Serializable 交易內先讀停止列，再建佣金。兩者重疊時雙向都有讀寫相依，PostgreSQL 一定讓其中一個失敗（P2034）：付款通知自動重試後會看到停止；停止則回到頁面顯示衝突。不會出現「停止已提交、audit 記的佣金數不含某筆，而那筆佣金是沒看到停止就建立的」。`src/lib/platform-referral-vendor-stop.db.test.ts` 用兩個交易交錯驗證兩種提交順序。
 - 部署順序：migration 先於程式。只新增空表，不讀、不回填既有資料，不改既有表；鎖只在 `Vendor` 上加 FK 時短暫持有 SHARE ROW EXCLUSIVE。套用前不需要唯讀檢查。已登記 `prisma/rollback-compatibility.json`：`compatible`（自動偵測沒有標記，人工審閱後登記）。只回滾程式時停止不再生效，被停止的商家付款會再產生佣金，撥款前要人工作廢，直到新程式再部署。
 - 驗證：`src/lib/platform-referral-vendor-stop.db.test.ts`（loopback 拋棄式 PostgreSQL 16，從空庫套用全部 migration，經真實付款通知）、`src/lib/platform-referral-renewal.db.test.ts`、`src/lib/platform-referral-self-serve.db.test.ts`、`src/app/(app)/billing/plans/referral-flow.db.test.ts`、`src/lib/rls-catalog.db.test.ts`、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`scripts/prisma-drift-check.mjs`（shadow DB，`ok: true`）。
+
+## 2026-12-24 月結鎖定後才入帳的付款（A20-11）
+
+- `20261224190000_payment_settlement_month_key`：forward-only，排在 `20261223100000_platform_referral_vendor_stop` 之後。`PaymentTransaction` 加可為空、沒有預設值的 `settlementMonthKey TEXT`，與 `PaymentTransaction_settlementMonthKey_check`（NULL 或 `YYYY-MM`）。兩者在同一句 `ALTER TABLE`；CHECK 用 `NOT VALID`，不掃表、不改寫任何既有列（既有列都是 NULL，本來就符合；之後的寫入都會檢查），所以沒有另外的 VALIDATE migration。持 ACCESS EXCLUSIVE 只到改完目錄為止；交易層級 `lock_timeout = 5s`，等不到鎖就整個失敗、可以重跑。
+- `20261224190100_payment_settlement_month_key_idx`：單句 `CREATE INDEX CONCURRENTLY IF NOT EXISTS "PaymentTransaction_vendorId_settlementMonthKey_late_idx" ON "PaymentTransaction" ("vendorId", "settlementMonthKey") WHERE "settlementMonthKey" IS NOT NULL`，寫法同 `20261216110000`。只有遲到的付款在索引裡。drift allowlist 與 `prisma-unmanaged-indexes.db.test.ts` 已登記。
+- 為什麼需要索引：月結讀取變成 `settlementMonthKey = X OR (settlementMonthKey IS NULL AND occurredAt 在 X 月)`，OR 的第一支沒有索引時，PostgreSQL 不能用 `(vendorId, occurredAt)`，會讀商家全部付款。合成資料（loopback PostgreSQL 16；240,000 筆付款，目標商家 120,000 筆、該月約 10,200 筆、62 筆遲到付款）：改動前 1,061 buffers／20 ms；沒有索引 8,784 buffers／258 ms；有索引（BitmapOr）1,082 buffers／10 ms，索引 16 kB。月結頁列出遲到付款：全表掃描 153 ms → Index Only Scan 0.2 ms。
+- 不變量：
+  - NULL＝付款時間（`occurredAt`）的 UTC 月份；有值＝原月份在入帳時已鎖定，由這個月份結算。一筆付款永遠只屬於一個月份（`settlementMonthPaymentWhere` 的兩支互斥）。
+  - 只在付款由非已付款變成 `paid`、且屬於商家營收時寫入一次，在付款通知的 Serializable 交易內；重送、退款、拒付都不改。值來自伺服器讀到的月結鎖定狀態，不取自通知內容。
+  - `PaymentTransaction.settlementMonthKey` 不早於 `occurredAt` 的月份；`RefundRecord.monthKey` 不早於付款的結算月份。
+  - 鎖定要求月份已結束，而且該月付款總額與費用等於草稿存下的數字。
+- 沒有選擇把遲到付款記成 `SettlementAdjustmentLedgerEntry` 的一筆調整：該表每個商家、種類、來源月份只能一筆、CHECK 只允許負數、只存淨額，無法重算總額與費用、無法追到單筆付款，也無法支援之後的退款比對。
+- 部署順序：migration 先於程式。套用前不需要資料檢查；索引前照 `20261216110000` 的方式確認沒有長交易。索引建立失敗時先 `DROP INDEX CONCURRENTLY IF EXISTS "PaymentTransaction_vendorId_settlementMonthKey_late_idx";`，再 `npx prisma migrate resolve --rolled-back 20261224190100_payment_settlement_month_key_idx`（含 `CONCURRENTLY`，要 owner 手動），然後重新部署。`prisma/rollback-compatibility.json` 已登記第一個 migration 為 `compatible`；回滾程式期間不要產生或鎖定月結。
+- 驗證：`src/lib/settlement-late-payment.db.test.ts`、`scripts/settlement-missed-payments.db.test.ts`、`src/lib/oversold-settlement.db.test.ts`、`src/lib/prisma-unmanaged-indexes.db.test.ts`。
