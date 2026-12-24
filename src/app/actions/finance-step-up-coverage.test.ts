@@ -249,6 +249,8 @@ const WORK_ORDER_ENTRIES = [
   "src/app/actions/admin-billing-actions.ts#retryWebhookEventAction",
   "src/app/actions/admin-billing-actions.ts#recoverExhaustedPaidWebhookAction",
   "src/app/actions/affiliate-actions.ts#voidAffiliateCommissionAction",
+  "src/app/actions/beta-plan-actions.ts#applyBetaPlanAction",
+  "src/app/actions/beta-plan-actions.ts#endBetaPlanAction",
   "src/app/actions/course-payout-actions.ts#recordCoursePayoutOutcomeAction",
   "src/app/actions/platform-referral-payout-actions.ts#recordPlatformReferralPayoutOutcomeAction",
   "src/app/actions/platform-referral-payout-actions.ts#createPlatformReferralPayoutBatchAction",

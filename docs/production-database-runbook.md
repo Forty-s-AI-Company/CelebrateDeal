@@ -221,7 +221,7 @@ Production 禁止：
 
 ### 6.2 Production 平台預設值（目前沒有可用的 seed 路徑）
 
-`SEED_MODE=production-bootstrap` 只 upsert 預設 billing plans（`starter`、`growth`、`team-pro`），但因上述 loopback 守門，**無法直接對 production 執行**。若 production 需要這些方案，請使用經 PR 審查的 forward migration 或由 owner 授權的一次性受控 SQL 寫入，並留下非敏感的驗收紀錄；不要為了跑 seed 而放寬 `assertLocalTestDatabase`。
+`SEED_MODE=production-bootstrap` 只 upsert 預設 billing plans（`starter`、`growth`、`team-pro` 與不販售的 `beta-growth`），但因上述 loopback 守門，**無法直接對 production 執行**。若 production 需要這些方案，請使用經 PR 審查的 forward migration 或由 owner 授權的一次性受控 SQL 寫入，並留下非敏感的驗收紀錄；不要為了跑 seed 而放寬 `assertLocalTestDatabase`。`beta-growth`（封測方案）例外：平台管理員第一次在 `/admin/vendor-features` 套用時會自動建立，不需要先寫入。
 
 第一個 platform admin 帳號需等正式 Auth／admin role matrix 定案後，再用獨立 bootstrap script 或後台安全流程建立。
 
