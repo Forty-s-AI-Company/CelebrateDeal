@@ -6,7 +6,8 @@
  * 第 11 條第 3 項改為網頁內勾選同意（clickwrap）；2026-11-24 決定第 11 條第 1 項
  * 管轄法院為臺灣臺中地方法院（版本 beta-2026.11.24）；2026-12-09 依實際產品行為改寫
  * 第 5 條：觀眾頁不再標示腳本互動（owner 2026-11-26 D-47 已移除標示），責任與
- * 賠償條款不變（版本 beta-2026.12.09）。
+ * 賠償條款不變（版本 beta-2026.12.09）；2026-12-24 owner O-9 定案：甲方名稱不變、不公開
+ * 地址，聯絡信箱改為平台網域信箱（版本 beta-2026.12.24）。
  *
  * 版本號是伺服器的唯一事實：彈窗、公開頁 `/policies/beta-agreement` 與
  * `UserPolicyConsent.agreementVersion` 都讀這裡。條文有任何實質變動時必須
@@ -14,7 +15,7 @@
  * CHECK `^[0-9A-Za-z._-]{1,32}$`。`src/lib/beta-agreement.test.ts` 把全文的
  * sha256 綁在版本號上：文字改了而版本沒換，測試就會失敗。
  */
-export const BETA_AGREEMENT_VERSION = "beta-2026.12.09";
+export const BETA_AGREEMENT_VERSION = "beta-2026.12.24";
 /** `UserPolicyConsent.context` of an acceptance (CHECK UserPolicyConsent_context_check). */
 export const BETA_AGREEMENT_CONTEXT = "beta_agreement";
 
@@ -36,12 +37,12 @@ export const betaAgreement = {
   summary: "參加 CelebrateDeal 封閉測試的商家與平台之間的合作條件，商家在後台勾選同意後生效。",
   version: BETA_AGREEMENT_VERSION,
   /**
-   * 甲方：O-9 定案前使用現行營運名稱與客服信箱。刻意寫死、不引用
+   * 甲方：依 O-9 定案（2026-12-24）的營運名稱與客服信箱。刻意寫死、不引用
    * publicSupportContact：客服信箱改變不能悄悄改掉已同意版本的條文。
    */
   operator: {
     name: "Carry Digital Nomad 凱瑞數位",
-    email: "a88221144@gmail.com",
+    email: "support@carry-digital-nomad.in.net",
   },
   preamble: "甲方邀請乙方參加 CelebrateDeal 平台（以下稱「本平台」）的封閉測試（以下稱「封測」），雙方同意下列條款。",
   sections: [
