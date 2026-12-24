@@ -467,7 +467,7 @@
 
 **平台發起的退款要一起更正的帳（A21-03）**：平台退款（`executePayUniRefund`）與退款對帳（`reconcilePayUniRefund`）在記下退款的同一個 Serializable 交易內呼叫 `applyPlatformBillingRefund`（`src/lib/platform-billing-refund.ts`），結果一起寫進稽核紀錄：
 - **平台推薦佣金**：與退款通知用同一個 `applyPlatformReferralRefund`，第一次付款、續費、部分與全額都算；識別碼是這筆退款的識別碼，重送或再對帳一次不會多沖。
-- **商家帳單**：以交易 metadata 的 `invoiceId` 加交易的 `vendorId` 找帳單，條件式更新成 `partially_refunded`／`refunded`，只往前走。帳單不存在、屬於別的商家、總額不符或從沒付過時，在呼叫 PayUni **之前**就拒絕（原因碼 `invoice_mismatch`，畫面顯示 `refund_accounting_mismatch`）。同一張帳單付了兩次時，狀態跟著「還留著最多錢的那筆付款」：退掉重複付款，帳單仍是已付款（付款通知路徑仍是舊規則，會把帳單標成已退款）。
+- **商家帳單**：以交易 metadata 的 `invoiceId` 加交易的 `vendorId` 找帳單，條件式更新成 `partially_refunded`／`refunded`，只往前走。帳單不存在、屬於別的商家、總額不符或從沒付過時，在呼叫 PayUni **之前**就拒絕（原因碼 `invoice_mismatch`，畫面顯示 `refund_accounting_mismatch`）。同一張帳單付了兩次時，狀態跟著「還留著最多錢的那筆付款」：退掉重複付款，帳單仍是已付款。退款通知用同一個 `moveRefundedInvoice`（A21-02 起），所以 PayUni 重送同一筆退款通知也不會把仍有有效付款的帳單改成已退款；通知路徑不因帳單狀態或總額拒絕。**沒有用在帳單上的付款**（交易有 `platformPaymentWorkItem` 標記：金額不符、帳單不可付、帳單已由另一筆付清）可以照常從平台退款或退款對帳：不檢查也不更新帳單，判斷帳單狀態時也不算進「還留著錢的付款」。
 - **舊退款：畫面目前不能補修**：A21-03 之前由平台退款、佣金沒沖回的交易，退款對帳頁不會處理（沒有 `pending` 保留就不顯示對帳按鈕，直接送出也只會回 `nothing_pending`）。`reconcilePayUniRefund` 對已完成的退款會呼叫 `repairPlatformBillingRefund`（全額退款補沖佣金並更新帳單；部分退款只更新帳單，因為分不出佣金是否已沖過），但目前只有 WP4 Sandbox 腳本走得到。這種交易的佣金還留在帳目裡，差額清單不會列出，標記已出款也不會擋。正式站尚未開站收費，沒有這種舊資料；**第一次推薦獎金出款前仍要人工核對**：列出已退款但推薦佣金餘額大於 0 的交易，逐筆確認。
 - **同一筆退款不會記兩次**：已處理的退款只有本地識別碼（`reconcile:payuni:`、`request:`、`ambiguous:`）時，之後 PayUni 送來任何有退款序號的退款通知都不記帳，轉 A8 待人工對帳（`order_ambiguous`）。就算那是另一筆真的退款也一樣，由財務確認後處理。
 - **退款總額只算已完成的**：團隊漏斗成效報表與通知明細頁的退款總額只加總 `RefundRecord.status = processed`，處理中的保留與被拒絕的不算。
@@ -868,10 +868,10 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **不適用**：demo 等沒有查詢功能的付款方式、staging 的正式金流方案測試（Preview＋正式商店，含 retry permit）維持原本規則。
 - **付了已改選的方案（F-1）**：不開通，建立 `manual:plan-superseded:<交易 id>`。商家的方案頁顯示「這筆付款需要平台處理」。不產生推薦佣金，也不算第一次購買。
 - **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；已有更新的選擇（較晚的 `pending_payment` 或 `active`）則照 F-1。
-- **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後退款不看帳單狀態。`failed` 通知不比對金額。
+- **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後不論從平台退款、退款對帳或收到退款通知，都不看也不改帳單。`failed` 通知不比對金額。
 - **同一訂單被扣兩次（F-4，方案、帳單、買家訂單都適用）**：交易已入帳且有 `providerTradeNo`，又收到不同 `TradeNo` 的已付款（回呼、補單查詢或重試用盡的恢復）：交易、訂單、庫存、佣金都不動，建立 `manual:duplicate-capture:<交易 id>:<新 TradeNo>`，回 200。這第二筆的退款通知也不會記到原交易。
-- **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款後自動結案。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。
-- 回歸：`src/lib/platform-payment-states.db.test.ts`、`src/lib/platform-payment-retry.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`。
+- **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款（含逾時後由退款對帳記帳）後自動結案，部分退款維持開啟。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。
+- 回歸：`src/lib/platform-payment-states.db.test.ts`、`src/lib/platform-payment-retry.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`；平台退款與退款對帳兩條路徑在 `src/lib/platform-refund-side-effects.db.test.ts`。
 
 ### 退款搜尋與處理中退款清單（A6 R-09）
 

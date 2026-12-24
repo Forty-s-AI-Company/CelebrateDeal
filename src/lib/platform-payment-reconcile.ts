@@ -6,6 +6,7 @@ import {
   type InvoicePaymentWorkItemReason,
   type PlatformPaymentWorkItemRecording,
 } from "@/lib/platform-payment-work-items";
+import { moveRefundedInvoice } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
 
 /**
@@ -250,15 +251,18 @@ async function applyPaidInvoice(db: Prisma.TransactionClient, input: PlatformPay
 
 /**
  * A refund follows its payment. It moves the invoice only when this payment
- * settled it; an unpaid invoice (the payment was never used for it) stays as
- * it is and never blocks the refund.
+ * settled it, by the rule of a platform refund: another payment that still
+ * covers the invoice keeps it paid, also when the provider repeats a
+ * notification. An unpaid invoice stays as it is and never blocks the refund.
  */
 async function applyRefundedInvoice(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, invoice: Invoice): Promise<InvoiceOutcome> {
   if (platformPaymentWorkItemMarker(input.trustedMetadata)) return { invoice: null, workItem: null };
-  const status = input.eventType === "refunded" ? "refunded" : "partially_refunded";
-  const movable = status === "refunded" ? ["paid", "partially_refunded"] : ["paid"];
-  if (!movable.includes(invoice.status)) return { invoice, workItem: null };
-  return { invoice: await db.invoice.update({ where: { id: invoice.id }, data: { status } }), workItem: null };
+  if (!SETTLED_INVOICE_STATUSES.includes(invoice.status)) return { invoice, workItem: null };
+  // The refund totals were booked after this attempt saved the payment.
+  const refunded = await db.paymentTransaction.findFirst({ where: { id: input.transaction.id, vendorId: input.vendorId } });
+  if (!refunded) throw new Error("帳單退款付款紀錄不存在。");
+  const { status } = await moveRefundedInvoice(db, refunded, invoice);
+  return { invoice: { ...invoice, status }, workItem: null };
 }
 
 /**
