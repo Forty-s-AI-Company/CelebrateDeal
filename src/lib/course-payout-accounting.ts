@@ -1,6 +1,8 @@
 import { Prisma } from "@prisma/client";
 import { courseCommissionLedgerBalance } from "@/lib/course-commission-accounting";
+import { monthRange } from "@/lib/billing";
 import { calculateNetReferenceAmountCents } from "@/lib/payment-net-reference";
+import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 
 export type CoursePayoutDb = Pick<
   Prisma.TransactionClient,
@@ -106,7 +108,8 @@ async function recipientAllocations(
     where: {
       vendorId: period.vendorId,
       recipientMembershipId,
-      paymentTransaction: { occurredAt: { gte: period.start, lt: period.end } },
+      // A20-11: a payment booked after its month was locked is paid out in the month that settles it.
+      paymentTransaction: settlementMonthPaymentWhere(period.monthKey, period),
     },
     select: payoutReferenceSelect,
   });
@@ -133,7 +136,8 @@ export async function syncCoursePayoutsForSettlement(
   const allocations = await db.courseCommissionAllocation.findMany({
     where: {
       vendorId: period.vendorId,
-      paymentTransaction: { occurredAt: { gte: period.start, lt: period.end } },
+      // A20-11: a payment booked after its month was locked is paid out in the month that settles it.
+      paymentTransaction: settlementMonthPaymentWhere(period.monthKey, period),
     },
     select: { recipientMembershipId: true },
     distinct: ["recipientMembershipId"],
@@ -194,27 +198,27 @@ export async function reconcileCoursePayoutForAllocation(
 ) {
   const allocation = await db.courseCommissionAllocation.findUnique({
     where: { vendorId_id: { vendorId: input.vendorId, id: input.allocationId } },
-    select: { recipientMembershipId: true },
+    select: { recipientMembershipId: true, paymentTransaction: { select: { settlementMonthKey: true } } },
   });
   if (!allocation) throw new CoursePayoutMutationConflict("找不到課程分潤 allocation。");
+  // A20-11: the payout that holds a late payment is the one of the month that settled it.
+  const settledMonthKey = allocation.paymentTransaction?.settlementMonthKey;
+  const period = settledMonthKey
+    ? { vendorId: input.vendorId, monthKey: settledMonthKey, ...monthRange(settledMonthKey) }
+    : { vendorId: input.vendorId, monthKey: input.monthKey, start: input.start, end: input.end };
 
   const existing = await db.coursePayout.findUnique({
     where: {
       vendorId_recipientMembershipId_monthKey: {
         vendorId: input.vendorId,
         recipientMembershipId: allocation.recipientMembershipId,
-        monthKey: input.monthKey,
+        monthKey: period.monthKey,
       },
     },
   });
   if (!existing || existing.status !== "pending") return existing;
 
-  const payoutBalance = await coursePayoutBalance(db, {
-    vendorId: input.vendorId,
-    monthKey: input.monthKey,
-    start: input.start,
-    end: input.end,
-  }, allocation.recipientMembershipId);
+  const payoutBalance = await coursePayoutBalance(db, period, allocation.recipientMembershipId);
   const amounts = payoutAmounts(payoutBalance.amountCents, payoutBalance.reference);
   const updated = await db.coursePayout.updateMany({
     where: { id: existing.id, vendorId: input.vendorId, status: "pending" },

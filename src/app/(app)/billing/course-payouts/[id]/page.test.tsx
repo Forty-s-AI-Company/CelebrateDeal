@@ -58,7 +58,7 @@ describe("/billing/course-payouts/[id]", () => {
     expect(mocks.allocationFindMany).toHaveBeenCalledWith({
       where: {
         vendorId: "vendor-current", recipientMembershipId: "recipient-f",
-        paymentTransaction: { occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } },
+        paymentTransaction: { OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }] },
       },
       orderBy: { createdAt: "desc" }, take: 251,
       include: {
@@ -71,7 +71,7 @@ describe("/billing/course-payouts/[id]", () => {
         vendorId: "vendor-current",
         allocation: {
           vendorId: "vendor-current", recipientMembershipId: "recipient-f",
-          paymentTransaction: { occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } },
+          paymentTransaction: { OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }] },
         },
       },
       _sum: { amountCents: true },
