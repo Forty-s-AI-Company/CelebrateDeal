@@ -218,3 +218,13 @@ describe("/admin/audit-logs vendor picker (A9-04)", () => {
     expect(await render({ vendor: "vendor_gone" })).toContain("商家 ID：vendor_gone");
   });
 });
+
+describe("audit log payout actions (A20-10)", () => {
+  it("has Chinese names for the merchant's payout outcomes", async () => {
+    const html = await render();
+
+    expect(html).toContain("聯盟出款標記已付款");
+    expect(html).toContain("聯盟出款作廢並沖回佣金");
+    expect(html).toContain('class="grid grid-cols-1 gap-5"');
+  });
+});
