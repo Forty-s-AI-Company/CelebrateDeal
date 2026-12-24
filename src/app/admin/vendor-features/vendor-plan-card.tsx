@@ -121,8 +121,8 @@ export function VendorPlanCard({ vendor, overview, betaMinutes, feedback }: {
 }) {
   const unlimited = !overview.plan && !overview.revoked && overview.streamMinutesLimit === null;
   return (
-    <section id={`vendor-plan-${vendor.id}`} aria-label={`${vendor.name} 的方案與直播分鐘`} className={`scroll-mt-4 rounded-lg border bg-white p-4 shadow-sm ${unlimited ? "border-amber-300" : "border-border"}`}>
-      <h3 className="text-sm font-semibold text-slate-950">方案與直播分鐘</h3>
+    <section id={`vendor-plan-${vendor.id}`} aria-label={`${vendor.name} 的方案與直播分鐘`} className={`scroll-mt-20 rounded-lg border bg-white p-4 shadow-sm ${unlimited ? "border-amber-300" : "border-border"}`}>
+      <h3 className="text-sm font-semibold text-slate-950">{vendor.name}：方案與直播分鐘</h3>
       <PlanStatus overview={overview} />
       {feedback ? <PlanFeedbackText feedback={feedback} className="mt-2" /> : null}
       {!overview.plan ? <ApplyForm vendor={vendor} overview={overview} betaMinutes={betaMinutes} /> : null}

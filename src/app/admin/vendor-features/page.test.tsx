@@ -232,6 +232,8 @@ describe("/admin/vendor-features plan and live minutes (A21-05)", () => {
     const applied = await render({ plan: "applied", vendor: "vendor-2" });
     expect(applied.split("已套用封測方案").length - 1).toBe(1);
     expect(planCard(applied, "vendor-2")).toContain("已套用封測方案");
+    // The page jumps to this card, so the card itself says whose it is.
+    expect(planCard(applied, "vendor-2")).toMatch(/<h3[^>]*>[^<]+(<!-- -->)?：方案與直播分鐘<\/h3>/u);
     expect(await render({ plan: "already_applied", vendor: "vendor-1" })).toContain("沒有重複建立");
     expect(planCard(await render({ planError: "other_plan_active", vendor: "vendor-1" }), "vendor-1")).toContain('role="alert"');
     expect(await render({ planError: "reason_required" })).toContain("請填寫結束原因");
