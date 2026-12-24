@@ -631,7 +631,7 @@ function accountRateLimitCheck(rateLimitProvider: string): EnvCheck {
     key: "ACCOUNT_RATE_LIMIT",
     status: "pass",
     message: rateLimitProvider === "cloudflare_waf"
-      ? "cloudflare_waf 只負責 IP 層限流；帳號層限流（登入、MFA、復原碼、magic link、成員邀請、密碼重設、Email 驗證信）固定使用資料庫計數"
+      ? "cloudflare_waf 只負責 IP 層限流（本網域不經 Cloudflare，正式環境請用 upstash_redis）；帳號層限流（登入、MFA、復原碼、magic link、成員邀請、密碼重設、Email 驗證信）固定使用資料庫計數"
       : "帳號層限流（登入、MFA、復原碼、magic link、成員邀請、密碼重設、Email 驗證信）固定使用資料庫計數，不受 RATE_LIMIT_PROVIDER 影響",
   };
 }
@@ -784,13 +784,13 @@ export function getEnvCheckReport(env: NodeJS.ProcessEnv = process.env) {
     checks.push({
       key: "RATE_LIMIT_PROVIDER",
       status: "fail",
-      message: "production 的 IP 層限流必須使用 Cloudflare WAF 或 Upstash Redis；in-memory 無法跨部署節點持久控流",
+      message: "production 的 IP 層限流必須使用 Upstash Redis（RATE_LIMIT_PROVIDER=upstash_redis）；in-memory 無法跨部署節點持久控流",
     });
   } else if (!env.RATE_LIMIT_PROVIDER) {
     checks.push({
       key: "RATE_LIMIT_PROVIDER",
       status: "warning",
-      message: "未設定時預設 memory；正式部署前必須明確設定 cloudflare_waf 或 upstash_redis",
+      message: "未設定時預設 memory；正式部署前必須明確設定 upstash_redis",
     });
   }
 

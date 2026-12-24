@@ -56,7 +56,7 @@ const expectedRunSteps = {
     shell: "bash",
   },
   "Production dependency audit": {
-    run: "node scripts/prod-audit-gate.mjs",
+    run: "npm audit --omit=dev --audit-level=high",
     env: null,
     shell: null,
   },

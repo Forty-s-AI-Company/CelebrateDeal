@@ -119,7 +119,7 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
   2. 還原到 loopback PostgreSQL 17 或獨立的 `restore-drill` Supabase 專案。
   3. 驗證結構與筆數、§C 彙總逐列一致、**加密欄位可讀**（需用對應版本的 `CSRF_SECRET`，只在 owner 授權的環境、以合成資料或 staging 備份做；Production 備份的解密驗證另行授權）。
   4. 記錄 RTO（初始目標 60 分鐘）到 §B 的 RTO 表格。
-- **前置**：測試站的備份還原演練已併入 `staging-release-rehearsal.yml`（每次演練自己做備份、加解密、隔離還原與逐表比對，見 `docs/runbooks/release-rehearsal.md`；舊的 `staging-backup-recovery.yml` 已退役，`recoverability=PROVEN_ISOLATED` 不等於 migration 授權）。Production 用 S2 的 `Production backup` artifact，依 `docs/operations/production-backup-restore-runbook.md` §4 演練：下載並核對 `SHA256SUMS` → 解密 → 還原到隔離目標（可用 `ops/backup/Invoke-CelebrateDealRestoreDrill.ps1`，`-DryRun` 先、再 `-Execute -Confirmation RESTORE-TO-ISOLATED-TARGET`；或手動 `pg_restore`）→ 只拿 receipt 與解密後的彙總比對，不連 Production。`pg_trgm` 位置以 receipt 的 `dump.trigramOperatorSchema` 與 S1 查到的為準（`-TrigramExtensionSchema auto` 會依 archive DDL 處理）。
+- **前置**：測試站的備份還原演練已併入 `staging-release-rehearsal.yml`（每次演練自己做備份、加解密、隔離還原與逐表比對，見 `docs/runbooks/release-rehearsal.md`；舊的 `staging-backup-recovery.yml` 已移除，`recoverability=PROVEN_ISOLATED` 不等於 migration 授權）。Production 用 S2 的 `Production backup` artifact，依 `docs/operations/production-backup-restore-runbook.md` §4 演練：下載並核對 `SHA256SUMS` → 解密 → 還原到隔離目標（可用 `ops/backup/Invoke-CelebrateDealRestoreDrill.ps1`，`-DryRun` 先、再 `-Execute -Confirmation RESTORE-TO-ISOLATED-TARGET`；或手動 `pg_restore`）→ 只拿 receipt 與解密後的彙總比對，不連 Production。`pg_trgm` 位置以 receipt 的 `dump.trigramOperatorSchema` 與 S1 查到的為準（`-TrigramExtensionSchema auto` 會依 archive DDL 處理）。
 - **驗收證據**：RTO 表格有一列完整資料（結構一致、帳務彙總一致、加密欄位可讀三欄都是 PASS）、簽核者；把 `CSRF_SECRET` 版本代號對應到該份備份（只記代號）。GO-NO-GO §1 的 F-058、F-074 才能勾選。
 - **回滾**：刪除隔離資料庫與暫存檔（§B 第 7 步）。
 
