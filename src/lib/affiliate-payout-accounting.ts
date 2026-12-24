@@ -2,12 +2,26 @@ import type { AffiliatePayout, Prisma } from "@prisma/client";
 import { auditSnapshot, writeAuditLogInTransaction } from "./audit";
 import { commissionLedgerBalance, commissionLedgerPayableState } from "./affiliate-commission-accounting";
 
-type PayoutClient = Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot">;
+type PayoutClient = Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot" | "settlement">;
 
 /** Shown to the merchant as the void reason of an automatically closed payout. */
 export const AFFILIATE_PAYOUT_NOTHING_PAYABLE_REASON = "這期佣金已因作廢、退款或拒付全數沖回，沒有應付款項，系統自動結案。";
 
 type AffiliateMonth = { vendorId: string; affiliateId: string; monthKey: string };
+
+function isUnsettled(status: string) {
+  return status === "pending" || status === "approved";
+}
+
+/**
+ * A20-04: a commission still unsettled in a locked month arrived after the lock
+ * (rows of an earlier version; new ones are booked into the next open month).
+ * It is not part of this month's payout, and the next settlement lock moves it
+ * to the month that pays it. Without a locked settlement nothing is assumed.
+ */
+async function unsettledArrivedAfterLock(db: Pick<Prisma.TransactionClient, "settlement">, { vendorId, monthKey }: Pick<AffiliateMonth, "vendorId" | "monthKey">) {
+  return await db.settlement.count({ where: { vendorId, monthKey, lockedAt: { not: null } } }) > 0;
+}
 
 /**
  * Whether a pending payout of 0 may be closed as "nothing to pay" (A19-03).
@@ -16,7 +30,8 @@ type AffiliateMonth = { vendorId: string; affiliateId: string; monthKey: string 
  * - `amount_unknown`: a locked commission never reached the ledger, or a
  *   balance contradicts the 0. Its amount is unknown, not 0.
  * - `unsettled_commission`: a pending or approved commission of the same month
- *   still has a balance, or no ledger entry yet.
+ *   still has a balance, or no ledger entry yet, and the month is not locked
+ *   (after the lock it belongs to a later payout, A20-04).
  * - `exported_quote`: a withholding quote was exported, so the merchant may
  *   already have wired it. Only the merchant can say; never closed silently.
  */
@@ -31,13 +46,12 @@ export async function zeroAffiliatePayoutState(db: PayoutClient, payout: Affilia
   let unsettled = false;
   for (const commission of commissions) {
     const balanceCents = await commissionLedgerBalance(db, vendorId, commission.id);
-    const open = commission.status === "pending" || commission.status === "approved";
     const unknown = commission.status !== "void" && commission._count.ledgerEntries === 0;
     if (balanceCents === 0 && !unknown) continue;
-    if (!open) return "amount_unknown";
+    if (!isUnsettled(commission.status)) return "amount_unknown";
     unsettled = true;
   }
-  if (unsettled) return "unsettled_commission";
+  if (unsettled && !await unsettledArrivedAfterLock(db, payout)) return "unsettled_commission";
   return await db.affiliateRemunerationSnapshot.count({ where: { vendorId, affiliateId, payoutId: payout.id, status: "exported" } }) > 0
     ? "exported_quote"
     : "closable";
@@ -126,6 +140,25 @@ export async function closeZeroAffiliatePayoutByMerchant(
       ...(exported ? { exportedTransfer: input.exportedTransfer, exportedSnapshotIds: exportedSnapshots.map((snapshot) => snapshot.id) } : {}),
     }),
   });
+}
+
+/**
+ * The commissions a payout outcome settles: the month's locked rows, and its
+ * void rows (checked to be 0). An unsettled one that arrived after the lock is
+ * left for the month that pays it (A20-04); any other status is refused.
+ */
+export async function payoutOutcomeCommissions(db: PayoutClient, payout: AffiliateMonth) {
+  const { vendorId, affiliateId, monthKey } = payout;
+  const month = await db.affiliateCommission.findMany({
+    where: { vendorId, affiliateId, monthKey },
+    select: { id: true, affiliateId: true, status: true },
+  });
+  const commissions = month.filter((commission) => !isUnsettled(commission.status));
+  if (commissions.length !== month.length && !await unsettledArrivedAfterLock(db, payout)) throw new AffiliatePayoutMutationConflict();
+  if (commissions.length === 0 || commissions.some((commission) => !["locked", "void"].includes(commission.status) || commission.affiliateId !== affiliateId)) {
+    throw new AffiliatePayoutMutationConflict();
+  }
+  return commissions;
 }
 
 /** Existing paid/exported payouts stay immutable. Pending merchant payouts

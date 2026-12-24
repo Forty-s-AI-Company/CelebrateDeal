@@ -1,5 +1,6 @@
 import { paymentTransactionPurposeFor } from "@/lib/payment-transaction-purpose";
 import { closeAffiliatePayoutWithNothingPayable, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
+import { commissionSettlementMonthKey } from "@/lib/affiliate-commission-period";
 import { accrueMerchantAffiliatePlan } from "@/lib/merchant-affiliate-policy-service";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
 import { Prisma, type PaymentTransaction, type WebhookEvent } from "@prisma/client";
@@ -85,10 +86,6 @@ export type PaymentWebhookExpectedScope = {
   providerName: string;
   orderNumber: string;
 };
-
-function monthKeyFromDate(date: Date) {
-  return date.toISOString().slice(0, 7);
-}
 
 function metadataObject(value: unknown) {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -402,7 +399,7 @@ async function resolveWebhookScope(payload: PaymentWebhookPayloadInput) {
 }
 
 async function upsertAffiliateCommission(
-  db: Pick<Prisma.TransactionClient, "affiliate" | "affiliateCommission" | "affiliateCommissionLedgerEntry">,
+  db: Pick<Prisma.TransactionClient, "affiliate" | "affiliateCommission" | "affiliateCommissionLedgerEntry" | "settlement">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,
@@ -490,7 +487,7 @@ async function upsertAffiliateCommission(
     where: { vendorId_deduplicationKey: uniqueCommission },
     create: {
       vendorId,
-      monthKey: monthKeyFromDate(occurredAt),
+      monthKey: await commissionSettlementMonthKey(db, vendorId, occurredAt), // A20-04: past locked months
       deduplicationKey,
       ...immutableData,
       status: "pending",
@@ -638,7 +635,7 @@ async function upsertCourseCommissionAllocations(
 }
 
 async function applyDisputeToCommission(
-  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot">,
+  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot" | "settlement">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,

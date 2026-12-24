@@ -6942,6 +6942,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -6993,6 +6994,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7039,7 +7041,7 @@ describe("FIN-02 settlement mutation invariants", () => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
     mocks.assertSettlementLockable.mockRejectedValueOnce(error());
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
     }));
 
@@ -7059,7 +7061,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
       affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: { findUnique: mocks.affiliatePayoutFindUnique, create: mocks.affiliatePayoutCreate },
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       courseCommissionAllocation: { findMany: mocks.courseCommissionAllocationFindMany, findUnique: mocks.courseCommissionAllocationFindUnique },
       courseCommissionLedgerEntry: {
         aggregate: mocks.courseCommissionLedgerEntryAggregate, findUnique: mocks.courseCommissionLedgerEntryFindUnique, create: mocks.courseCommissionLedgerEntryCreate,
@@ -7114,6 +7116,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7206,6 +7209,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7260,6 +7264,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7307,6 +7312,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7340,6 +7346,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7452,6 +7459,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce(commissions);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       vendorMember: { findFirst: vi.fn().mockResolvedValue(payerActive ? { id: "synthetic-active-finance" } : null) },
+      settlement: { count: vi.fn().mockResolvedValue(0) },
       affiliateCommission: {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,

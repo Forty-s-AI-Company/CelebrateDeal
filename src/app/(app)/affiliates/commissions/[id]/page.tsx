@@ -5,6 +5,7 @@ import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
+import { settlementMonthKeyOf } from "@/lib/settlement-period";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
 
@@ -134,12 +135,16 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
           {commissions.map((commission) => {
             const balance = balancesByCommission.get(commission.id) ?? 0;
             const entries = entriesByCommission.get(commission.id) ?? [];
+            // A20-04: the accrual keeps the payment's own month when that month was already locked.
+            const accrual = entries.find((entry) => entry.entryType === "accrual");
+            const earnedMonthKey = accrual ? settlementMonthKeyOf(accrual.occurredAt) : commission.monthKey;
             return (
               <Card key={commission.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="font-semibold text-slate-950">訂單 {commission.orderNumber ?? "未記錄"}</h2>
                     <p className="mt-1 text-sm text-slate-600">{commission.sourceType} · 層級 {formatAffiliateCommissionLevel(commission.merchantLevel)} · {commission.referralCode ?? "無推廣碼"} · {commission.commissionRateBps / 100}% · {formatDateTime(commission.attributedAt)}</p>
+                    {earnedMonthKey !== commission.monthKey ? <p className="mt-1 text-sm text-slate-600">付款月份 {earnedMonthKey}，入帳時該月已鎖定，併入 {commission.monthKey} 出款。</p> : null}
                   </div>
                   <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">Balance {formatCurrency(balance)}</p></div>
                 </div>

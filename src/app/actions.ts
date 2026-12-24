@@ -9,7 +9,8 @@ import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/clie
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
 import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
-import { AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
+import { AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions } from "@/lib/affiliate-payout-accounting";
+import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { requireRecentMfa } from "@/lib/recent-mfa";
@@ -1280,6 +1281,8 @@ export async function lockSettlementAction(formData: FormData) {
   let updated;
   try {
     updated = await db.$transaction(async (tx) => {
+      // A20-04: commissions stranded in an earlier locked month join the first open month, usually this one.
+      await moveLateAffiliateCommissions(tx, { vendorId: settlement.vendorId, actor: member });
       const lockedAt = new Date();
       const result = await tx.settlement.updateMany({
         where: { id, lockedAt: null, updatedAt: settlement.updatedAt },
@@ -1464,18 +1467,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
       // A19-03: 0 can only be closed, with the same checks as the automatic close.
       if (isZeroAffiliatePayout(payout)) return closeZeroAffiliatePayoutByMerchant(tx, payout, { reason, exportedTransfer: text(formData, "exportedTransfer"), actor: member });
 
-      const commissions = await tx.affiliateCommission.findMany({
-        where: {
-          vendorId: vendor.id,
-          affiliateId: payout.affiliateId,
-          monthKey: payout.monthKey,
-        },
-        select: { id: true, affiliateId: true, status: true },
-      });
-      if (commissions.length === 0 || commissions.some((commission) => !["locked", "void"].includes(commission.status) || commission.affiliateId !== payout.affiliateId)) {
-        throw new AffiliatePayoutMutationConflict();
-      }
-
+      const commissions = await payoutOutcomeCommissions(tx, payout);
       const balances = [] as Array<{ id: string; amountCents: number }>;
       let commissionTotalCents = 0;
       for (const commission of commissions) {
