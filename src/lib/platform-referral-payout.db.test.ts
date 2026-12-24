@@ -40,9 +40,13 @@ afterAll(async () => {
   await db.$disconnect();
 });
 
-/** A long-finished month of this test only: the sync covers every referrer of a month. */
-function ownMonth() {
-  return `${randomInt(1000, 2000)}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+/**
+ * A long-finished month no other test has used: the sync covers every referrer
+ * of a month. Years 1000-1999; the payout action test uses 0100-0999.
+ */
+async function ownMonth(): Promise<string> {
+  const monthKey = `${randomInt(1000, 2000)}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+  return await db.platformReferralCommission.count({ where: { monthKey } }) === 0 ? monthKey : ownMonth();
 }
 
 async function createOwner() {
@@ -98,7 +102,7 @@ const chargeback = (tx: Prisma.TransactionClient, paymentTransactionId: string, 
 });
 
 async function batchedPayout() {
-  const monthKey = ownMonth();
+  const monthKey = await ownMonth();
   const owner = await createOwner();
   const payments = [await earn(owner.id, monthKey), await earn(owner.id, monthKey)] as const;
   const { batch } = await batchMonth(monthKey);
@@ -212,7 +216,7 @@ describe("recalculating a batched payout (A21-03)", () => {
   });
 
   it("closes a payout with nothing left, with a reason, and leaves the batch's other payouts alone", async () => {
-    const monthKey = ownMonth();
+    const monthKey = await ownMonth();
     const [owner, other] = [await createOwner(), await createOwner()];
     const payment = await earn(owner.id, monthKey);
     await earn(other.id, monthKey);
@@ -264,7 +268,7 @@ describe("recalculating a batched payout (A21-03)", () => {
 
 describe("monthly sync with changed rows (A21-03)", () => {
   it("skips and names a batched and a paid row that changed, and still batches the other referrers", async () => {
-    const monthKey = ownMonth();
+    const monthKey = await ownMonth();
     const [batched, paid, voided, late] = [await createOwner(), await createOwner(), await createOwner(), await createOwner()];
     const batchedPayment = await earn(batched.id, monthKey);
     const paidPayment = await earn(paid.id, monthKey);
@@ -293,7 +297,7 @@ describe("monthly sync with changed rows (A21-03)", () => {
   });
 
   it("refuses to batch a month before it is over in UTC, and writes nothing", async () => {
-    const monthKey = ownMonth();
+    const monthKey = await ownMonth();
     const owner = await createOwner();
     await earn(owner.id, monthKey);
     const [year, month] = monthKey.split("-").map(Number) as [number, number];
