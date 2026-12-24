@@ -55,7 +55,7 @@ beforeEach(() => {
     .mockResolvedValueOnce([{ id: "webhook-1", provider: "payuni", eventId: "event-1", eventType: "payment.succeeded", status: "failed", errorMessage: "重試測試", nextRetryAt: null, createdAt: new Date("2026-08-01T00:00:00.000Z"), vendor: { name: "示範商家" } }])
     .mockResolvedValueOnce([{ id: "audit-1", action: "refund", targetType: "PaymentTransaction", targetId: "transaction-1", actorLabel: "admin", createdAt: new Date("2026-08-01T00:00:00.000Z") }]);
   mocks.count.mockResolvedValueOnce(2).mockResolvedValueOnce(1);
-  mocks.queryRaw.mockResolvedValue([{ id: "commission-1", referralCode: "REF-1", monthKey: "2026-07", commissionAmountCents: 500, vendorName: "示範商家", affiliateName: "推廣夥伴" }]);
+  mocks.queryRaw.mockResolvedValue([{ id: "commission-1", referralCode: "REF-1", monthKey: "2026-07", commissionAmountCents: 500, vendorName: "示範商家", affiliateName: "推廣夥伴", status: "approved" }]);
 });
 
 describe("/admin/billing/dashboard route", () => {
@@ -84,6 +84,11 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain("作廢佣金");
     expect(html).toContain("正在作廢聯盟佣金並寫入沖回紀錄");
     expect(html).toContain("確認作廢這筆聯盟佣金");
+    // A20-07: the confirmation says what a void costs, and older commissions are reachable.
+    expect(html).toContain("作廢等於不付這筆錢，推廣者不會收到這筆佣金");
+    expect(html).toContain("不要為了讓商家的出款結案而作廢正常的佣金");
+    expect(html).toContain('href="/admin/billing/affiliate-commissions"');
+    expect(html).toContain("查看全部佣金");
     expect(html).toContain("event-1");
     expect(html).toContain("Retry");
     expect(html).toContain("正在重新處理系統通知");
@@ -114,6 +119,7 @@ describe("/admin/billing/dashboard route", () => {
   it.each([
     ["commission", "billing-dashboard-error-commission", "這筆聯盟佣金已作廢或找不到"],
     ["conflict", "billing-dashboard-error-conflict", "同時有其他出款或退款正在處理這筆聯盟佣金"],
+    ["already_reversed", "billing-dashboard-error-already-reversed", "這筆已付款的聯盟佣金餘額已經是 0"],
     ["dispute_open", "billing-dashboard-error-dispute-open", "這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理。"],
     ["webhook", "billing-dashboard-error-webhook", "找不到這筆系統通知事件"],
     ["max_retries", "billing-dashboard-error-max-retries", "這筆系統通知已達重試上限"],

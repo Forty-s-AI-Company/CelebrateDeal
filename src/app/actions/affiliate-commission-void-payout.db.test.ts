@@ -260,6 +260,36 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     expect(await tenantSnapshot(b.vendor.id)).toBe(otherTenantBefore);
   });
 
+  // A20-07 (A19-03 review NIT-3): a paid commission keeps the status `paid`, so
+  // the status cannot stop a repeat; the ledger balance has to.
+  it("reverses a paid commission once: a repeat writes nothing and says so", async () => {
+    const a = await tenant("paid-repeat");
+    const [paid] = a.commissions;
+    await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
+    const audits = () => db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } });
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe("/admin/billing/dashboard");
+    expect(await commissionLedgerBalance(db, a.vendor.id, paid!.id)).toBe(0);
+    expect(await audits()).toBe(1);
+    const afterFirst = await tenantSnapshot(a.vendor.id);
+
+    await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))).resolves.toBe("/admin/billing/dashboard?error=already_reversed");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(afterFirst);
+    expect(await audits()).toBe(1);
+  });
+
+  it("writes one reversal and one audit row when a paid commission is voided twice at the same time", async () => {
+    const a = await tenant("paid-double");
+    const [paid] = a.commissions;
+    await db.affiliateCommission.update({ where: { id: paid!.id }, data: { status: "paid" } });
+
+    const outcomes = await Promise.all([0, 1].map(() => outcome(() => voidAffiliateCommissionAction(voidCommissionForm(paid!.id)))));
+    expect(outcomes.filter((url) => url === "/admin/billing/dashboard")).toHaveLength(1);
+    expect(outcomes.filter((url) => ["/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=already_reversed"].includes(url))).toHaveLength(1);
+    expect(await ledgerTotals(a.vendor.id, paid!.id)).toEqual([{ entryType: "accrual", amountCents: 1_000 }, { entryType: "reversal", amountCents: -1_000 }]);
+    expect(await db.auditLog.count({ where: { vendorId: a.vendor.id, action: "void_affiliate_commission", targetId: paid!.id } })).toBe(1);
+  });
+
   it("lets the merchant void the reconciled payout right after a commission void", async () => {
     const a = await tenant("void-outcome");
     const [first, voided, third] = a.commissions;

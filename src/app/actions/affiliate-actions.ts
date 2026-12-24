@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireVendorManager } from "@/lib/auth";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
+import { ADMIN_AFFILIATE_COMMISSIONS_ORIGIN, ADMIN_AFFILIATE_COMMISSIONS_PATH, adminAffiliateCommissionsHref, parseAdminCommissionFilters } from "@/lib/admin-affiliate-commissions";
 import { auditSnapshot, writeAuditLogInTransaction } from "@/lib/audit";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
@@ -25,6 +26,20 @@ function optionalText(formData: FormData, key: string) {
 
 class CommissionVoidConflict extends Error {}
 class CommissionDisputeOpen extends Error {}
+class CommissionAlreadyReversed extends Error {}
+
+/** Where the void returns: the commission list at the same search and page, or
+ * the dashboard. The form only names the list; both paths are fixed here. */
+function commissionVoidReturn(formData: FormData) {
+  if (text(formData, "origin") !== ADMIN_AFFILIATE_COMMISSIONS_ORIGIN) {
+    return (message: { error?: string; result?: string } = {}) => `/admin/billing/dashboard${message.error ? `?error=${message.error}` : ""}`;
+  }
+  const filters = parseAdminCommissionFilters({
+    q: text(formData, "listQuery"), by: text(formData, "listBy"), month: text(formData, "listMonth"),
+    status: text(formData, "listStatus"), page: text(formData, "listPage"),
+  });
+  return (message: { error?: string; result?: string } = {}) => adminAffiliateCommissionsHref(filters, message);
+}
 
 export async function upsertAffiliateAction(formData: FormData) {
   await assertServerActionSecurity(formData);
@@ -56,12 +71,13 @@ export async function upsertAffiliateAction(formData: FormData) {
 
 export async function voidAffiliateCommissionAction(formData: FormData) {
   await assertServerActionSecurity(formData);
-  const { member } = await requireFinanceAdminStepUp("/admin/billing/dashboard");
+  const returnTo = commissionVoidReturn(formData);
+  const { member } = await requireFinanceAdminStepUp(returnTo());
   const id = text(formData, "id");
   const reason = text(formData, "reason") || null;
   const commission = await getDb().affiliateCommission.findUnique({ where: { id } });
   if (!commission || commission.status === "void") {
-    redirect("/admin/billing/dashboard?error=commission");
+    redirect(returnTo({ error: "commission" }));
   }
 
   if (commission.status !== "paid") assertAffiliateCommissionTransition(commission.status, "void");
@@ -89,6 +105,10 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
       const payable = await commissionLedgerPayableState(tx, commission.vendorId, commission.id);
       if (payable.hasOpenDispute) throw new CommissionDisputeOpen();
       const balance = payable.balanceCents;
+      // A paid commission stays `paid` after a void, so its status cannot stop
+      // a repeat. With nothing left to reverse, nothing is written: neither a
+      // ledger entry nor a second audit row for the same result (A20-07).
+      if (commission.status === "paid" && balance <= 0) throw new CommissionAlreadyReversed();
       if (balance > 0) {
         await appendCommissionLedgerEntry(tx, {
           vendorId: commission.vendorId,
@@ -147,7 +167,10 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof CommissionDisputeOpen) {
-      redirect("/admin/billing/dashboard?error=dispute_open");
+      redirect(returnTo({ error: "dispute_open" }));
+    }
+    if (error instanceof CommissionAlreadyReversed) {
+      redirect(returnTo({ error: "already_reversed" }));
     }
     if (
       error instanceof CommissionVoidConflict
@@ -155,12 +178,13 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
       || isAffiliatePayoutMutationConflict(error)
       || isTransientTransactionConflict(error)
     ) {
-      redirect("/admin/billing/dashboard?error=conflict");
+      redirect(returnTo({ error: "conflict" }));
     }
     throw error;
   }
 
   revalidatePath("/admin/billing/dashboard");
+  revalidatePath(ADMIN_AFFILIATE_COMMISSIONS_PATH);
   revalidatePath("/affiliates/commissions");
-  redirect("/admin/billing/dashboard");
+  redirect(returnTo({ result: commission.status === "paid" ? "reversed" : "voided" }));
 }
