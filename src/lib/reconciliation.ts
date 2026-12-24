@@ -1,4 +1,4 @@
-import type { WebhookEvent } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { explainMissingAffiliateCommission } from "@/lib/affiliate-commission-expectation";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload } from "@/lib/payment-webhooks";
@@ -12,7 +12,16 @@ export type ReconciliationCheck = {
   detail?: string;
 };
 
-function payloadFromEvent(event: WebhookEvent) {
+/**
+ * Every webhook event column the checks read. A caller that does not load the
+ * full row (the detail page does) spreads this into its `select`; the parameter
+ * type refuses a row without one of them, so never cast to it (A20-04).
+ */
+export const RECONCILIATION_EVENT_SELECT = { vendorId: true, payload: true, processedAt: true } satisfies Prisma.WebhookEventSelect;
+
+type ReconciliationEvent = Prisma.WebhookEventGetPayload<{ select: typeof RECONCILIATION_EVENT_SELECT }>;
+
+function payloadFromEvent(event: ReconciliationEvent) {
   const payload = event.payload as { normalized?: unknown };
   return PaymentWebhookPayload.safeParse(payload.normalized ?? event.payload);
 }
@@ -63,7 +72,7 @@ async function affiliateCommissionCheck(
   return { ...identity, status: state === "unknown" ? "warning" : "fail", expected: referralCode, actual: "missing", detail };
 }
 
-export async function reconcileWebhookEvent(event: WebhookEvent): Promise<ReconciliationCheck[]> {
+export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise<ReconciliationCheck[]> {
   const parsed = payloadFromEvent(event);
   if (!parsed.success) {
     return [{
