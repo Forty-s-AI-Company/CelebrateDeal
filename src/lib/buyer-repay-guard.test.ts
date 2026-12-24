@@ -3,7 +3,7 @@ import {
   buyerRepayDecision,
   loadBuyerRepayDecisions,
   REPAY_CONFIRMATION_WINDOW_MS,
-  sourceOrdersWithAddOnConfirming,
+  sourceOrderAddOnHolds,
   type BuyerRepayFacts,
 } from "@/lib/buyer-repay-guard";
 import { INVENTORY_RESERVATION_TTL_MS, PAYMENT_NOTIFY_GRACE_MS, PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
@@ -244,14 +244,15 @@ describe("loadBuyerRepayDecisions", () => {
   });
 });
 
-describe("sourceOrdersWithAddOnConfirming", () => {
-  const credit = { vendorId: "vendor-a", sourceOrderId: "source-a", targetOrderId: "order-a" };
+describe("sourceOrderAddOnHolds", () => {
+  const paidAgo = (hours: number) => ({ paidAt: at(-hours * 60 * MINUTE), items: [{ shippingFulfillment: null }] });
+  const credit = { vendorId: "vendor-a", sourceOrderId: "source-a", targetOrderId: "order-a", sourceOrder: paidAgo(1) };
   const source = [{ vendorId: "vendor-a", id: "source-a" }];
 
   it("names the source order while its released add-on may have been paid, and not after", async () => {
     const db = database([row()], {}, [credit]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set(["source-a"]));
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(2 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+    expect(await sourceOrderAddOnHolds(db as never, source, at(2 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Map());
     expect(db.postPurchaseCredit.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { releasedAt: { not: null }, OR: [{ vendorId: "vendor-a", sourceOrderId: "source-a" }] },
     }));
@@ -259,14 +260,39 @@ describe("sourceOrdersWithAddOnConfirming", () => {
 
   it("also names it when there is evidence of a payment, however long ago", async () => {
     const db = database([row({ postPurchaseCreditReceived: { id: "credit" } })], { manual: [manual("amount_mismatch")] }, [credit]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set(["source-a"]));
+    expect(await sourceOrderAddOnHolds(db as never, source, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it.each([
+    ["its 24 hours are over", { paidAt: at(-24 * 60 * MINUTE - 1), items: [{ shippingFulfillment: null }] }],
+    ["it was shipped", { ...paidAgo(1), items: [{ shippingFulfillment: { status: "shipped" } }] }],
+    ["it has no paid time", { ...paidAgo(1), paidAt: null }],
+  ])("says the add-on has ended once the source can no longer fund one because %s (A20-06 r-2)", async (_label, sourceOrder) => {
+    const lapsed = { ...credit, sourceOrder };
+    expect(await sourceOrderAddOnHolds(database([row()], {}, [lapsed]) as never, source, at(0))).toEqual(new Map([["source-a", "ended"]]));
+    // A payment that may really have been made is still announced as being confirmed.
+    expect(await sourceOrderAddOnHolds(database([row()], { manual: [manual("amount_mismatch")] }, [lapsed]) as never, source, at(0)))
+      .toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it("still waits exactly at the end of the 24 hours, like the offer itself (A20-06 r-2)", async () => {
+    const db = database([row()], {}, [{ ...credit, sourceOrder: { paidAt: at(-24 * 60 * MINUTE), items: [] } }]);
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it("lets one add-on that may be paid win over the source's other, unproven one (A20-06 r-2)", async () => {
+    const sourceOrder = { ...paidAgo(1), paidAt: null };
+    const credits = [{ ...credit, sourceOrder }, { ...credit, targetOrderId: "order-b", sourceOrder }];
+    const evidence = row({ id: "order-b" }, { id: "payment-b", status: "paid" });
+    expect(await sourceOrderAddOnHolds(database([row(), evidence], {}, credits) as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+    expect(await sourceOrderAddOnHolds(database([row(), evidence], {}, credits.toReversed()) as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
   });
 
   it("reads no order without a released add-on, and nothing without a source", async () => {
     const db = database([row()]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map());
     expect(db.commerceOrder.findMany).not.toHaveBeenCalled();
-    await sourceOrdersWithAddOnConfirming(db as never, [], at(0));
+    await sourceOrderAddOnHolds(db as never, [], at(0));
     expect(db.postPurchaseCredit.findMany).toHaveBeenCalledOnce();
   });
 });

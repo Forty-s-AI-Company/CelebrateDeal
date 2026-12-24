@@ -8,6 +8,7 @@ import { findPaymentsAwaitingPaidWebhook, PAID_WEBHOOK_HOLD_PAYMENT_SELECT } fro
 import { COMMERCE_ORDER_OVERSOLD_EVENT_TYPE } from "@/lib/oversold-payment-state";
 import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
 import { MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
+import { postPurchaseSourceLapsed, postPurchaseSourceLapseSelect } from "@/lib/post-purchase-upsell-access";
 
 /**
  * PAY-09: whether a buyer may be led to pay again for an order that ended
@@ -232,22 +233,37 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
 }
 
 /**
+ * Why a source order's add-on is not offered:
+ * - `confirming`: the earlier add-on payment is being confirmed;
+ * - `ended`: nothing says it was paid, and the source can no longer fund an
+ *   add-on anyway, so asking the buyer to wait would promise nothing.
+ */
+export type AddOnHold = "confirming" | "ended";
+
+/**
  * The paid source orders whose earlier add-on checkout ended unpaid here but
  * may have been paid. Its credit was returned, so the add-on would be offered
  * again and the buyer could pay for it twice. Both confirming states count:
  * an add-on is an extra offer, so waiting costs the buyer nothing.
  */
-export async function sourceOrdersWithAddOnConfirming(
+export async function sourceOrderAddOnHolds(
   db: DecisionDb & { postPurchaseCredit: Pick<Prisma.TransactionClient["postPurchaseCredit"], "findMany"> },
   sources: readonly OrderRef[],
   now: Date,
 ) {
-  if (sources.length === 0) return new Set<string>();
+  const holds = new Map<string, AddOnHold>();
+  if (sources.length === 0) return holds;
   const credits = await db.postPurchaseCredit.findMany({
     // An unreleased credit already keeps the add-on from being offered.
     where: { releasedAt: { not: null }, OR: sources.map(({ vendorId, id }) => ({ vendorId, sourceOrderId: id })) },
-    select: { vendorId: true, sourceOrderId: true, targetOrderId: true },
+    select: { vendorId: true, sourceOrderId: true, targetOrderId: true, sourceOrder: { select: postPurchaseSourceLapseSelect } },
   });
   const decisions = await loadDecisions(db, credits.map(({ vendorId, targetOrderId }) => ({ vendorId, id: targetOrderId })), now);
-  return new Set(credits.filter((credit) => isRepayConfirming(decisions.get(credit.targetOrderId))).map((credit) => credit.sourceOrderId));
+  for (const credit of credits) {
+    const repay = decisions.get(credit.targetOrderId);
+    if (!isRepayConfirming(repay) || holds.get(credit.sourceOrderId) === "confirming") continue;
+    const ended = repay?.decision !== "confirming_evidence" && postPurchaseSourceLapsed(credit.sourceOrder, now);
+    holds.set(credit.sourceOrderId, ended ? "ended" : "confirming");
+  }
+  return holds;
 }

@@ -6,6 +6,9 @@
 /** Code of the 409 the checkout recovery API answers while the original payment is being confirmed. */
 export const PAYMENT_CONFIRMING_CODE = "PAYMENT_CONFIRMING";
 
+/** Code of the 409 the post-purchase offer API answers once the add-on can no longer be bought. */
+export const ADD_ON_ENDED_CODE = "ADD_ON_ENDED";
+
 export const PAYMENT_CONFIRMING_LABEL = "付款結果確認中";
 export const PAYMENT_CONFIRMING_TITLE = "正在確認付款結果，請先不要重複付款";
 export const PAYMENT_CONFIRMING_MESSAGE =
@@ -23,3 +26,7 @@ export const REPURCHASE_CONFIRM_LABEL = "還沒付款，重新購買";
 export const REPAY_AFTER_EXPIRY_CAUTION = "若你已完成付款，請先聯絡我們確認，不要重複付款。";
 /** Shown on the paid source order instead of the add-on link while its earlier add-on payment is being confirmed. */
 export const ADD_ON_PAYMENT_CONFIRMING_MESSAGE = "這筆訂單的加購付款結果還在確認中，請先不要重複加購。";
+/** The same place once the source order can no longer fund an add-on (24 hours, or shipped): there is nothing left to wait for. */
+export const ADD_ON_ENDED_TITLE = "加購已結束";
+export const ADD_ON_ENDED_MESSAGE =
+  "加購期限已過，這筆訂單不能再加購。如果先前的加購已完成付款，結果確認後訂單狀態會更新，請不要重複付款。";
