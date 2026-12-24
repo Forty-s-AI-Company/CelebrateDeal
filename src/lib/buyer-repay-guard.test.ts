@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buyerRepayDecision,
   loadBuyerRepayDecisions,
+  loadPendingCheckoutHold,
   REPAY_CONFIRMATION_WINDOW_MS,
   sourceOrderAddOnHolds,
   type BuyerRepayFacts,
@@ -241,6 +242,49 @@ describe("loadBuyerRepayDecisions", () => {
       status: "needs_manual_reconciliation",
       OR: [{ vendorId: "vendor-a", payload: { path: ["reconciliation", "matchedTransaction"], equals: "payment-a" } }],
     } }));
+  });
+});
+
+describe("loadPendingCheckoutHold (A20-06)", () => {
+  const ref = { vendorId: "vendor-a", id: "order-a" };
+  const pending = (overrides: Record<string, unknown> = {}, payment: Record<string, unknown> = {}) => row(
+    { status: "pending_payment", ...overrides },
+    { status: "pending", inventoryReservation: { expiresAt: closedAt, releasedAt: null }, ...payment },
+  );
+  const hold = (db: ReturnType<typeof database>, now: Date) => loadPendingCheckoutHold(db as never, ref, now);
+
+  it("hands the stored form out until the reservation's deadline and not from that instant on", async () => {
+    const db = database([pending()]);
+    expect(await hold(db, at(-1))).toBeNull();
+    const over = { decision: "confirming_window", repurchaseHref: "/checkout/vendor-a/product-a" };
+    expect(await hold(db, at(0))).toEqual(over);
+    // The release job may be late or switched off: the form never comes back.
+    expect(await hold(db, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(over);
+    expect(db.commerceOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: ref }));
+  });
+
+  it("refuses it before the deadline as soon as something says the buyer paid, without a new purchase", async () => {
+    const evidence = { decision: "confirming_evidence", repurchaseHref: null };
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch")] }), at(-1))).toEqual(evidence);
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch")] }), at(0))).toEqual(evidence);
+    expect(await hold(database([pending()], { paid: [{ provider: "payuni", eventType: "paid", status: "retrying", vendorId: null, updatedAt: at(-1),
+      payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: "CD-A", grossAmountCents: 1000 } } }] }), at(-1))).toEqual(evidence);
+    // Another vendor's record, or one that says nothing was collected, is no evidence.
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch", "vendor-b")] }), at(-1))).toBeNull();
+    expect(await hold(database([pending()], { manual: [manual("provider_pending_exhausted")] }), at(-1))).toBeNull();
+  });
+
+  it("offers no full-price purchase for a credited order past its deadline", async () => {
+    expect(await hold(database([pending({ postPurchaseCreditReceived: { id: "credit" } })]), at(0))).toEqual({ decision: "confirming_window", repurchaseHref: null });
+  });
+
+  it.each(["paid", "failed", "expired"])("hands out no form when the payment became %s meanwhile", async (status) => {
+    expect(await hold(database([pending({}, { status })]), at(-1))).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+  });
+
+  it("hands out no form for an order it cannot read, and always resumes a demo order (nothing can be paid there)", async () => {
+    expect(await hold(database([]), at(-1))).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+    expect(await hold(database([pending({}, { providerName: "demo" })]), at(REPAY_CONFIRMATION_WINDOW_MS))).toBeNull();
   });
 });
 

@@ -52,6 +52,8 @@ import {
   parseCustomCheckoutFields,
   validateCustomCheckoutAnswers,
 } from "@/lib/commerce-custom-checkout";
+import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import {
   CheckoutIdempotencyConflictError,
@@ -838,6 +840,13 @@ async function existingCheckoutResponse({
   const checkoutSession = storedCheckoutSession(transaction.metadata);
   if (transaction.status !== "pending") {
     return NextResponse.json({ error: "Checkout request already finished" }, { status: 409 });
+  }
+  // A20-06: past the order's deadline, or while something says it was paid,
+  // the old payment form is not handed out again; the page asks for the
+  // payment's state instead (the recovery API answers the same).
+  if (await loadPendingCheckoutHold(getDb(), order, new Date())) {
+    return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE },
+      { status: 409, headers: { "Cache-Control": "private, no-store" } });
   }
   if (!checkoutSession || checkoutSession.provider !== transaction.providerName) {
     return NextResponse.json({ error: "Checkout already in progress" }, { status: 425 });

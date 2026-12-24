@@ -45,6 +45,9 @@ const admissionMocks = vi.hoisted(() => ({
 const currencyAuditMocks = vi.hoisted(() => ({ recordUnsupportedCurrencyRefusal: vi.fn() }));
 
 vi.mock("@/lib/db", () => ({ getDb: () => db }));
+// A20-06: decided against PostgreSQL in replay-confirming.db.test.ts; here a pending order may be resent unless a test says otherwise.
+const replayMocks = vi.hoisted(() => ({ loadPendingCheckoutHold: vi.fn() }));
+vi.mock("@/lib/buyer-repay-guard", () => replayMocks);
 vi.mock("@/lib/checkout-currency-audit", () => currencyAuditMocks);
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 vi.mock("@/lib/payment-providers", () => ({
@@ -166,6 +169,7 @@ function funnelResolution(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  replayMocks.loadPendingCheckoutHold.mockResolvedValue(null);
   postPurchaseMocks.quote.mockResolvedValue(upgradeQuote);
   postPurchaseMocks.consume.mockResolvedValue({ id: "credit-1" });
   postPurchaseMocks.replay.mockResolvedValue(upgradeQuote);

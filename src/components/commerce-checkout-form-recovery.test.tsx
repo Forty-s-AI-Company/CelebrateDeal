@@ -106,6 +106,23 @@ describe("pending checkout recovery", () => {
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/payments/checkout/admission")).toHaveLength(1);
   });
 
+  it("keeps the identity when the original payment is being confirmed, so another click cannot open a second order (A20-06)", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z" }) })
+      .mockResolvedValue({ ok: false, status: 409, json: async () => ({ code: "PAYMENT_CONFIRMING", error: "untrusted raw diagnostic" }) });
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => { root.render(<CommerceCheckoutForm vendorId="vendor-1" productId="product-1" productName="商品" fulfillmentType="digital" />); });
+    const form = container.querySelector("form")!;
+    form.querySelector<HTMLInputElement>('[name="buyerName"]')!.value = "測試買家";
+    form.querySelector<HTMLInputElement>('[name="buyerEmail"]')!.value = "buyer@example.test";
+    for (let click = 0; click < 2; click += 1) await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(container.textContent).toContain("請先不要重複付款");
+    expect(container.textContent).not.toContain("商品可能已售完");
+    expect(container.querySelector('a[href="/support/orders"]')?.textContent).toContain("付款狀態");
+    expect(readCheckoutIdempotencyKey(window.sessionStorage, "vendor-1", "product-1")).toBe(key);
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).idempotencyKey)).toEqual([key, key, key]);
+  });
+
   it("keeps the original key after a mistyped identity and retries the same order", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z" }) })

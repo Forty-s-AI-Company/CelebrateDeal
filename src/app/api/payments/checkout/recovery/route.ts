@@ -5,7 +5,7 @@ import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
 import { safeParseCustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
-import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
+import { type BuyerRepay, isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import { isVendorAvailableForPublic } from "@/lib/vendor-suspension-state";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -117,6 +117,13 @@ async function paymentBeingConfirmed(order: RecoveryOrder | null) {
   return repay && isRepayConfirming(repay) ? repay : null;
 }
 
+/** Only the server decides whether a buyer who says they have not paid may buy again; never for a credited order. */
+function confirmingResponse(confirming: BuyerRepay, metadata: Record<string, unknown>) {
+  return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE,
+    repurchaseAllowed: confirming.repurchaseHref !== null && !metadata.postPurchaseCredit },
+    { status: 409, headers: { "Cache-Control": "private, no-store" } });
+}
+
 export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
   if (sameOrigin) return sameOrigin;
@@ -138,12 +145,7 @@ export async function POST(request: Request) {
   }
   if (transaction.status !== "pending") {
     const confirming = await paymentBeingConfirmed(transaction.primaryCommerceOrder);
-    if (confirming) {
-      // Only the server decides whether a buyer who says they have not paid may buy again.
-      return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE,
-        repurchaseAllowed: confirming.repurchaseHref !== null && !metadata.postPurchaseCredit },
-        { status: 409, headers: { "Cache-Control": "private, no-store" } });
-    }
+    if (confirming) return confirmingResponse(confirming, metadata);
     if (!["failed", "expired"].includes(transaction.status) || !metadata.postPurchaseCredit) {
       return NextResponse.json({ error: "Checkout request already finished" }, { status: 409 });
     }
@@ -158,6 +160,10 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Checkout recovery unavailable" }, { status: error instanceof PostPurchaseUnavailableError ? 409 : 503,
         headers: { "Cache-Control": "private, no-store" } });
     }
+  } else if (transaction.primaryCommerceOrder) {
+    // A20-06: still pending here, but its payment form is not handed out again.
+    const hold = await loadPendingCheckoutHold(getDb(), transaction.primaryCommerceOrder, new Date());
+    if (hold) return confirmingResponse(hold, metadata);
   }
   if (metadata.postPurchaseCredit) {
     try {

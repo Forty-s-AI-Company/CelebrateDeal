@@ -137,6 +137,14 @@ describe("commerce checkout contract", () => {
     expect(checkoutErrorMessage(502, code)).not.toContain("沒有扣款");
   });
 
+  it("keeps the checkout identity and asks the buyer not to pay again while the original payment is confirmed (A20-06)", async () => {
+    const refusal = new Response(JSON.stringify({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING" }), { status: 409 });
+    const code = await readCheckoutErrorCode(refusal);
+    expect(checkoutErrorMessage(409, code)).toContain("請先不要重複付款");
+    expect(checkoutErrorMessage(409, code)).toContain("重新整理");
+    expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
+  });
+
   it("retains one checkout identity across ambiguous server failures", () => {
     expect(shouldDiscardCheckoutAdmission(500)).toBe(false);
     expect(shouldDiscardCheckoutAdmission(502)).toBe(false);

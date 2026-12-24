@@ -4,9 +4,9 @@ const findUnique = vi.fn();
 const vendorFindFirst = vi.fn();
 const credit = vi.hoisted(() => ({ replay: vi.fn() }));
 const recovery = vi.hoisted(() => ({ resume: vi.fn() }));
-const repay = vi.hoisted(() => ({ decisions: vi.fn() }));
+const repay = vi.hoisted(() => ({ decisions: vi.fn(), hold: vi.fn() }));
 vi.mock("@/lib/buyer-repay-guard", async (original) => ({
-  ...await original<typeof import("@/lib/buyer-repay-guard")>(), loadBuyerRepayDecisions: repay.decisions,
+  ...await original<typeof import("@/lib/buyer-repay-guard")>(), loadBuyerRepayDecisions: repay.decisions, loadPendingCheckoutHold: repay.hold,
 }));
 vi.mock("@/lib/post-purchase-checkout-recovery", () => ({ resumePostPurchaseCheckout: recovery.resume }));
 vi.mock("@/lib/post-purchase-credit", async importOriginal => {
@@ -68,6 +68,7 @@ beforeEach(() => {
   vendorFindFirst.mockReset().mockResolvedValue({ id: "vendor-1" });
   credit.replay.mockResolvedValue({ checkoutAmountCents: 400 });
   repay.decisions.mockResolvedValue(new Map());
+  repay.hold.mockResolvedValue(null);
   findUnique.mockResolvedValue(pendingTransaction());
 });
 
@@ -101,6 +102,20 @@ describe("checkout recovery snapshot", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(recovery.resume).not.toHaveBeenCalled();
     expect(repay.decisions).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ id: "order-1", vendorId: "vendor-1" })], expect.any(Date));
+  });
+  it.each([
+    ["past its deadline", undefined, productHref, "confirming_window", true],
+    ["with evidence of a payment", undefined, null, "confirming_evidence", false],
+    ["past its deadline, paid with a credit", { sourceOrderId: "original" }, productHref, "confirming_window", false],
+  ])("does not resume a pending payment %s, and says whether the buyer may buy again (A20-06)", async (_label, postPurchaseCredit, repurchaseHref, decision, repurchaseAllowed) => {
+    findUnique.mockResolvedValue({ ...pendingTransaction(), metadata: { productId: "product-1", ...(postPurchaseCredit ? { postPurchaseCredit } : {}) } });
+    repay.hold.mockResolvedValue({ decision, repurchaseHref });
+    const response = await POST(request());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(repay.hold).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: "order-1", vendorId: "vendor-1" }), expect.any(Date));
+    expect(recovery.resume).not.toHaveBeenCalled();
   });
   it("keeps the plain finished answer once another payment may be offered, and never asks for a pending payment", async () => {
     findUnique.mockResolvedValue({ ...pendingTransaction(), status: "expired" });

@@ -1,0 +1,168 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { POST as admitCheckout } from "@/app/api/payments/checkout/admission/route";
+import { POST as recoverCheckout } from "@/app/api/payments/checkout/recovery/route";
+import { POST as checkout } from "@/app/api/payments/checkout/route";
+import { CHECKOUT_ADMISSION_COOKIE } from "@/lib/checkout-admission";
+import { getDb } from "@/lib/db";
+import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
+import { MANUAL_RECONCILIATION_EVENT_TYPE, MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
+
+// A20-06 item 6 against PostgreSQL with two tenants: the real admission,
+// checkout and recovery routes decide whether a resent checkout gets its stored
+// PayUni form back. PayUni is never called: the checkout runs on the demo
+// provider and the stored session is then replaced by a synthetic PayUni form.
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
+
+const ORIGIN = "http://127.0.0.1:31027";
+const PRICE_CENTS = 100_000;
+const FORM_ACTION = "https://sandbox-api.payuni.com.tw/api/upp";
+const db = getDb();
+const vendorIds: string[] = [];
+const eventIds: string[] = [];
+const shipping = { recipientName: "Synthetic buyer", phone: "0912345678", countryCode: "TW", postalCode: "100", administrativeArea: "台北市", locality: "中正區", addressLine1: "合成測試路 1 號" };
+const buyer = { name: "Synthetic buyer", email: "replay-buyer@example.test", phone: "0912345678" };
+
+beforeEach(() => {
+  vi.stubEnv("CSRF_SECRET", "synthetic-replay-confirming-db-secret-over-thirty-two-bytes");
+  vi.stubEnv("PAYMENT_PROVIDER", "demo");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", ORIGIN);
+});
+afterEach(async () => {
+  await db.webhookEvent.deleteMany({ where: { OR: [{ id: { in: eventIds.splice(0) } }, { vendorId: { in: vendorIds } }] } });
+  await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
+  vi.unstubAllEnvs();
+});
+afterAll(async () => { await db.$disconnect(); });
+
+function post(path: string, body: unknown, cookie = "") {
+  return new Request(`${ORIGIN}${path}`, {
+    method: "POST",
+    headers: { origin: ORIGIN, "content-type": "application/json", "x-celebratedeal-client": "web", ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(body),
+  });
+}
+
+/** A new tenant's pending PayUni order: the buyer opened the payment page and has the key in this tab. */
+async function pendingPayUniCheckout(label: string) {
+  const suffix = randomUUID();
+  const vendor = await db.vendor.create({ data: { name: `Synthetic ${label}`, slug: suffix, email: `${suffix}@example.test` } });
+  vendorIds.push(vendor.id);
+  const product = await db.product.create({ data: { vendorId: vendor.id, name: "合成商品", slug: `p-${suffix}`, priceCents: PRICE_CENTS, inventory: 5, fulfillmentTypeConfirmed: true } });
+  const scope = { vendorId: vendor.id, productId: product.id };
+  const admitted = await admitCheckout(post("/api/payments/checkout/admission", scope));
+  expect(admitted.status).toBe(200);
+  const { admissionToken, idempotencyKey } = await admitted.json() as { admissionToken: string; idempotencyKey: string };
+  const cookie = `${CHECKOUT_ADMISSION_COOKIE}=${admitted.cookies.get(CHECKOUT_ADMISSION_COOKIE)!.value}`;
+  const submit = (overrides: Record<string, unknown> = {}) => checkout(post("/api/payments/checkout",
+    { ...scope, admissionToken, idempotencyKey, buyer, shipping, ...overrides }, cookie));
+  expect((await submit()).status).toBe(200);
+  const created = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: vendor.id } });
+  const formPayload = { MerID: "synthetic-merchant", EncryptInfo: `synthetic-form-${suffix}` };
+  const payment = await db.paymentTransaction.update({
+    where: { id: created.id },
+    data: { providerName: "payuni", metadata: { ...created.metadata as object, checkoutSession: {
+      provider: "payuni", mode: "form_post", formAction: FORM_ACTION, formMethod: "POST", formPayload, nextAction: "submit_provider_form", externalRequired: true,
+    } } },
+  });
+  const recover = async () => {
+    const response = await recoverCheckout(post("/api/payments/checkout/recovery", { ...scope, idempotencyKey }));
+    return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() as Record<string, unknown> };
+  };
+  return { vendor, payment, formPayload, submit, recover };
+}
+type Pending = Awaited<ReturnType<typeof pendingPayUniCheckout>>;
+
+/** The deadline passes; the release job has not run yet. */
+async function passDeadline({ payment }: Pending) {
+  await db.inventoryReservation.update({ where: { paymentTransactionId: payment.id }, data: { expiresAt: new Date(Date.now() - 60_000) } });
+}
+
+async function storePaidNotification({ payment }: Pending) {
+  const event = await db.webhookEvent.create({ data: {
+    provider: "payuni", eventId: `replay-${randomUUID()}`, eventType: "paid", status: "failed",
+    payload: { normalized: { provider: "payuni", eventId: "synthetic", eventType: "paid", orderNumber: payment.orderNumber, grossAmountCents: PRICE_CENTS, currency: "TWD" } },
+  } });
+  eventIds.push(event.id);
+}
+
+async function storeManualRecord(vendorId: string, paymentId: string, reason: string) {
+  const event = await db.webhookEvent.create({ data: {
+    vendorId, provider: "payuni", eventId: `manual:${randomUUID()}`, eventType: MANUAL_RECONCILIATION_EVENT_TYPE,
+    status: MANUAL_RECONCILIATION_STATUS, maxRetries: 0, payload: { reconciliation: { reason, matchedTransaction: paymentId } },
+  } });
+  eventIds.push(event.id);
+}
+
+async function expectForm(order: Pending) {
+  const response = await order.submit();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ transactionId: order.payment.id, formAction: FORM_ACTION, formPayload: order.formPayload });
+  expect((await order.recover()).status).toBe(200);
+}
+
+async function expectConfirming(order: Pending, repurchaseAllowed: boolean) {
+  const response = await order.submit();
+  expect(response.status).toBe(409);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  const body = await response.text();
+  expect(JSON.parse(body)).toMatchObject({ code: "PAYMENT_CONFIRMING" });
+  expect(body).not.toContain("payuni");
+  expect(body).not.toContain("synthetic-form");
+  expect(await order.recover()).toEqual({ status: 409, cache: "private, no-store",
+    body: { error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed } });
+}
+
+describe("resending a checkout whose payment page may no longer be paid (A20-06, PostgreSQL)", { timeout: 60_000 }, () => {
+  it("returns the same form until the order's deadline, then asks the buyer to confirm the payment first", async () => {
+    const a = await pendingPayUniCheckout("a");
+    const b = await pendingPayUniCheckout("b");
+    await expectForm(a);
+
+    await passDeadline(a);
+    const before = await db.paymentTransaction.findUniqueOrThrow({ where: { id: a.payment.id } });
+    expect(before.status).toBe("pending");
+    await expectConfirming(a, true);
+    // Only refused: nothing is cancelled or released, a late payment is still booked as before.
+    expect(await db.paymentTransaction.findUniqueOrThrow({ where: { id: a.payment.id } })).toEqual(before);
+    expect((await db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: a.payment.id } })).status).toBe("reserved");
+    await expectForm(b);
+
+    // The buyer sees the same answer before and after the release job ran.
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: a.payment.id } })).status).toBe("expired");
+    expect((await a.recover()).body).toMatchObject({ code: "PAYMENT_CONFIRMING", repurchaseAllowed: true });
+  });
+
+  it("never hands out the form again once a paid notification waits, before or after the deadline, and only for that tenant", async () => {
+    const a = await pendingPayUniCheckout("a");
+    const b = await pendingPayUniCheckout("b");
+    await storePaidNotification(a);
+    await expectConfirming(a, false);
+    await passDeadline(a);
+    // A17 keeps the stock, so the order stays pending long past its deadline.
+    await releaseExpiredInventoryReservations(500, new Date());
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: a.payment.id } })).status).toBe("pending");
+    await expectConfirming(a, false);
+    await expectForm(b);
+  });
+
+  it("does the same for a collection finance must reconcile, but only one recorded for the order's own vendor", async () => {
+    const a = await pendingPayUniCheckout("a");
+    const b = await pendingPayUniCheckout("b");
+    await storeManualRecord(b.vendor.id, a.payment.id, "amount_mismatch");
+    await expectForm(a);
+    await storeManualRecord(a.vendor.id, a.payment.id, "amount_mismatch");
+    await expectConfirming(a, false);
+    await expectForm(b);
+  });
+
+  it("tells a sender with different buyer details nothing about the payment", async () => {
+    const a = await pendingPayUniCheckout("a");
+    await storePaidNotification(a);
+    const response = await a.submit({ buyer: { ...buyer, email: "someone-else@example.test" } });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "Idempotency key already used for another checkout" });
+  });
+});

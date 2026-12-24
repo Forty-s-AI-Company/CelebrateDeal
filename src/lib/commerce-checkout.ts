@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 
 import { allowedPaymentUrl } from "@/lib/payment-checkout-presentation";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -154,13 +155,14 @@ export function isAllowedCheckoutDestination(value: string, currentOrigin: strin
 export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
   try {
     const body: unknown = await response.json();
-    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || isDiscountCodeErrorCode(body.code))
+    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || body.code === PAYMENT_CONFIRMING_CODE || isDiscountCodeErrorCode(body.code))
       ? body.code : undefined;
   } catch { return undefined; }
 }
 
 export function checkoutErrorMessage(status: number, code?: string) {
   if ((status === 409 || status === 429) && isDiscountCodeErrorCode(code)) return discountCodeErrorMessage(code);
+  if (status === 409 && code === PAYMENT_CONFIRMING_CODE) return "正在確認原訂單的付款結果，請先不要重複付款。請重新整理此頁查看付款狀態；有疑問請先聯絡客服。";
   if (status === 409 && code === "POST_PURCHASE_UNAVAILABLE") return "加購優惠已變更或原訂單權益已失效。請先查看原訂單與待付款加購訂單，避免重複付款。";
   if (status === 409 && code === "FLASH_SALE_UNAVAILABLE") return "快閃優惠已變更、結束或綁定先前訂單。請先確認原訂單狀態；若尚未建立訂單，請返回直播重新確認優惠。";
   if (status === 409 && code === "LIVE_VOUCHER_ALREADY_USED") return "優惠券已綁定先前訂單。請先確認原訂單付款狀態，或聯絡商家協助；重新整理不會解除綁定。";
@@ -183,5 +185,6 @@ export function checkoutErrorMessage(status: number, code?: string) {
 export function shouldDiscardCheckoutAdmission(status: number, code?: string) {
   // A refused discount code rolled the whole order back; the buyer can fix or
   // remove the code and submit again with the same admission.
-  return status === 409 && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
+  // While the original payment is being confirmed the identity is what stops a second order (A20-06).
+  return status === 409 && code !== PAYMENT_CONFIRMING_CODE && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
 }
