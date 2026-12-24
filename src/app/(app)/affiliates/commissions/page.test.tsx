@@ -213,6 +213,29 @@ describe("/affiliates/commissions route", () => {
     expect(html).not.toContain('placeholder="作廢原因"');
   });
 
+  it("offers only a close-without-payment control for a zero payout left pending (A19-03)", async () => {
+    mocks.payoutPolicyFindUnique.mockResolvedValue({ enabled: true });
+    mocks.snapshotFindMany.mockResolvedValue([exportedSnapshot]);
+    const zero = { ...pendingPayout, commissionAmountCents: 0, finalAmountCents: 0 };
+    mocks.payoutFindMany.mockResolvedValue([zero]);
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain("這期佣金已全數沖回，沒有應付款項，不需要轉帳。");
+    expect(html).toContain("結案（無應付款項）");
+    expect(html).toContain('name="status" value="void"');
+    expect(html).not.toContain('name="status" value="paid"');
+    expect(html).not.toContain("標記已付款");
+    expect(html).not.toContain("標記作廢並沖回佣金");
+
+    mocks.payoutFindMany.mockResolvedValue([
+      { ...zero, status: "void" },
+      { ...zero, id: "zero-other-vendor", vendorId: "vendor-other" },
+      { ...zero, id: "zero-mismatched", commissionAmountCents: 500 },
+    ]);
+    const closed = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(closed).not.toContain("結案（無應付款項）");
+    expect(closed).not.toContain('name="status" value=');
+  });
+
   it("shows dispute holds and refuses payment controls while the payout is held", async () => {
     mocks.payoutFindMany.mockResolvedValue([{ ...pendingPayout, heldAmountCents: 500 }]);
     const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));

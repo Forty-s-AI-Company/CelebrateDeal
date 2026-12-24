@@ -4,6 +4,7 @@ import { assertCommerceOrderAcceptsPaymentRefund } from "@/lib/commerce-orders";
 import { courseRefundDistribution } from "@/lib/course-refund-distribution";
 import { merchantAffiliateCalculationForRefund } from "@/lib/merchant-affiliate-refund-scope";
 import { assertPlatformSubscriptionRefundProjectable } from "@/lib/platform-subscription-refund";
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 
 /**
  * A8-03 (#769 review MINOR-3): the rules a PayUni refund must pass to be
@@ -64,7 +65,10 @@ async function accountingPrecondition<T>(reason: PayUniRefundIneligibleReason, c
   try {
     return await check();
   } catch (error) {
-    // A transaction conflict is not a business rule: the caller retries or fails closed on it.
+    // A transaction conflict is not a business rule: the caller retries or
+    // fails closed on it. Prisma can report one without a `code`
+    // (PrismaClientUnknownRequestError), so it is recognised separately.
+    if (isRetryableTransactionConflict(error)) throw error;
     if (typeof error === "object" && error !== null && "code" in error) throw error;
     throw new PayUniRefundIneligibleError(reason);
   }

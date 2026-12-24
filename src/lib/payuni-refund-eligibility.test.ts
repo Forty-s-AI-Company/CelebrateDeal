@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // A8-03 (review m-4): the accounting preconditions of the PayUni pre-provider
@@ -111,6 +112,36 @@ describe("assertPayUniRefundBookable accounting preconditions", () => {
     const { client } = fakeTx({ commission: { merchantCalculationId: "synthetic-calculation" }, calculationError: conflict });
 
     expect(await reasonOf(assertPayUniRefundBookable(client, request))).toBe(conflict);
+  });
+
+  // A19-03: Prisma reports some aborts as an unknown request error, without a `code`.
+  it.each([
+    "could not serialize access due to read/write dependencies among transactions",
+    "deadlock detected",
+  ])("passes a conflict without a code through every precondition: %s", async (message) => {
+    const conflict = new Prisma.PrismaClientUnknownRequestError(message, { clientVersion: "synthetic" });
+    expect("code" in conflict).toBe(false);
+
+    mocks.assertCommerceOrderAcceptsPaymentRefund.mockRejectedValueOnce(conflict);
+    expect(await reasonOf(assertPayUniRefundBookable(fakeTx().client, request))).toBe(conflict);
+
+    mocks.assertPlatformSubscriptionRefundProjectable.mockRejectedValueOnce(conflict);
+    expect(await reasonOf(assertPayUniRefundBookable(fakeTx().client, request))).toBe(conflict);
+
+    const calculation = fakeTx({ commission: { merchantCalculationId: "synthetic-calculation" }, calculationError: conflict });
+    expect(await reasonOf(assertPayUniRefundBookable(calculation.client, request))).toBe(conflict);
+
+    const course = fakeTx();
+    course.tx.courseCommissionAllocation.findMany.mockRejectedValueOnce(conflict);
+    expect(await reasonOf(assertPayUniRefundBookable(course.client, request))).toBe(conflict);
+  });
+
+  it("still names the business rule for an error that only mentions a conflict or is another unknown failure", async () => {
+    mocks.assertCommerceOrderAcceptsPaymentRefund.mockRejectedValueOnce(new Error("deadlock detected"));
+    expect(await reasonOf(assertPayUniRefundBookable(fakeTx().client, request))).toBe("order_not_refundable");
+
+    mocks.assertCommerceOrderAcceptsPaymentRefund.mockRejectedValueOnce(new Prisma.PrismaClientUnknownRequestError("synthetic connector failure", { clientVersion: "synthetic" }));
+    expect(await reasonOf(assertPayUniRefundBookable(fakeTx().client, request))).toBe("order_not_refundable");
   });
 
   it("refuses a refund the course commission ledger can no longer absorb", async () => {

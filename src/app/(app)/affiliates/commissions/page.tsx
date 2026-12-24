@@ -231,6 +231,26 @@ export default async function AffiliateCommissionsPage({
                       </div>
                     </div>
                   ) : null}
+                  {/* A19-03: a zero payout is never a transfer. New ones close by themselves; this closes one left pending earlier. */}
+                  {payout.status === "pending"
+                    && payout.vendorId === vendor.id
+                    && payout.payoutItemId === null
+                    && payout.heldAmountCents === 0
+                    && payout.commissionAmountCents === 0
+                    && payout.finalAmountCents === 0 ? (
+                    <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-center gap-2 md:col-span-3">
+                      <CsrfField />
+                      <input type="hidden" name="id" value={payout.id} />
+                      <input type="hidden" name="status" value="void" />
+                      <input type="hidden" name="reason" value="這期沒有應付款項，商家結案。" />
+                      <p className="text-sm text-slate-600">這期佣金已全數沖回，沒有應付款項，不需要轉帳。</p>
+                      <FormSubmitButton
+                        pendingChildren="結案中…"
+                        pendingMessage="正在結案這期聯盟月結，請勿重複送出。"
+                        className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >結案（無應付款項）</FormSubmitButton>
+                    </form>
+                  ) : null}
                 </div>
               ); })}
             </div>

@@ -52,6 +52,17 @@ export function isTransientTransactionConflict(error: unknown) {
 }
 
 /**
+ * The conflicts the PayUni refund transactions re-run as a whole (A17 MINOR-3):
+ * P2034 by its code, or a raw serialization failure (40001) or deadlock (40P01)
+ * that Prisma surfaces without the P2034 mapping, with or without a `code`.
+ * The caller must keep provider calls out of the transaction it retries.
+ */
+export function isRetryableTransactionConflict(error: unknown) {
+  return (typeof error === "object" && error !== null && "code" in error && error.code === "P2034")
+    || isTransientTransactionConflict(error);
+}
+
+/**
  * A13-09: the database connection pool is busy. Prisma P2028 (the transaction
  * could not start within `maxWait`, or ran past its `timeout`) and P2024 (no
  * connection came free within the pool timeout). Nothing was committed, and

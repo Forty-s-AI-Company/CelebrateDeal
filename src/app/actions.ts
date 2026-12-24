@@ -9,7 +9,7 @@ import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/clie
 import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
 import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
-import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
+import { AffiliatePayoutMutationConflict, isAffiliatePayoutMutationConflict, payoutAmountAllowsOutcome, payoutCommissionAmount } from "@/lib/affiliate-payout-accounting";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { requireRecentMfa } from "@/lib/recent-mfa";
@@ -1455,7 +1455,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
       if (payout?.vendorId !== vendor.id) throw new AffiliatePayoutMutationConflict();
       if (
         payout.payoutItemId !== null
-        || payout.finalAmountCents <= 0
+        || !payoutAmountAllowsOutcome(payout.finalAmountCents, status)
         || payout.finalAmountCents !== payout.commissionAmountCents + payout.adjustmentAmountCents
       ) {
         throw new AffiliatePayoutMutationConflict();

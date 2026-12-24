@@ -635,7 +635,7 @@ async function upsertCourseCommissionAllocations(
 }
 
 async function applyDisputeToCommission(
-  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout">,
+  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,

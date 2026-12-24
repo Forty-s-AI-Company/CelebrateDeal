@@ -23,7 +23,9 @@ import {
 } from "@/lib/payuni-refund-eligibility";
 import { recordPayUniRefundCompletionFailure } from "@/lib/payuni-refund-completion-failure";
 import type { PayUniRefundValidationReason } from "@/lib/payuni-refund-outcome";
-import { isTransientTransactionConflict } from "@/lib/serializable-retry";
+// A17 MINOR-3: only whole database transactions are retried with this; none of
+// them contains the PayUni call, and an aborted attempt committed nothing.
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 
 export type PayUniRefundExecutionInput = {
   db: PrismaClient;
@@ -65,17 +67,6 @@ class PayUniRefundEventAlreadyBookedError extends Error {
 function isDatabaseTransactionConflict(error: unknown) {
   return isRetryableTransactionConflict(error)
     || (typeof error === "object" && error !== null && "code" in error && error.code === "P2025");
-}
-
-/**
- * A17 MINOR-3: a Serializable abort (P2034) or, when Prisma surfaces it
- * without the P2034 mapping, a raw serialization failure (40001) or deadlock
- * (40P01). Only whole database transactions are retried with this; none of
- * them contains the PayUni call, and an aborted attempt committed nothing.
- */
-function isRetryableTransactionConflict(error: unknown) {
-  return (typeof error === "object" && error !== null && "code" in error && error.code === "P2034")
-    || isTransientTransactionConflict(error);
 }
 
 type PayUniRefundReservation = { transaction: PaymentTransaction; refundId: string };

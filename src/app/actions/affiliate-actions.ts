@@ -1,11 +1,11 @@
 "use server";
 
-import { Prisma, type AffiliateCommission } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireVendorManager } from "@/lib/auth";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
-import { auditSnapshot, writeAuditLog } from "@/lib/audit";
+import { auditSnapshot, writeAuditLogInTransaction } from "@/lib/audit";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { AffiliateCommissionRateBps, assertAffiliateCommissionTransition } from "@/lib/affiliate-commission";
 import { isAffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
@@ -65,9 +65,22 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
   }
 
   if (commission.status !== "paid") assertAffiliateCommissionTransition(commission.status, "void");
-  let updated: AffiliateCommission;
   try {
-    updated = await getDb().$transaction(async (tx) => {
+    await getDb().$transaction(async (tx) => {
+      // A19-03: the audit row commits or rolls back with the void itself.
+      const audit = async () => {
+        const updated = await tx.affiliateCommission.findUniqueOrThrow({ where: { id, vendorId: commission.vendorId } });
+        await writeAuditLogInTransaction(tx, {
+          vendorId: commission.vendorId,
+          actorId: member.id,
+          actorLabel: member.role,
+          action: "void_affiliate_commission",
+          targetType: "AffiliateCommission",
+          targetId: commission.id,
+          before: auditSnapshot(commission),
+          after: auditSnapshot({ commission: updated, reason }),
+        });
+      };
       // MINOR-2 (owner decision (a)): a commission with an unresolved
       // chargeback dispute is not voided. Same ledger rule the merchant payout
       // outcome uses (payoutCommissionAmount: hasOpenDispute), read inside this
@@ -93,7 +106,7 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
         // A commission only becomes paid together with its merchant payout
         // (recordAffiliatePayoutOutcomeAction). That payout is history and is
         // never rewritten; the reversal entry above is the correction record.
-        return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
+        return audit();
       }
       // Settlement lock derives the month's merchant payout from locked rows,
       // so only a locked commission can be inside a pending payout. Recompute
@@ -119,7 +132,7 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
         data: { status: "void", settledAt: new Date() },
       });
       if (transition.count !== 1) throw new CommissionVoidConflict();
-      return tx.affiliateCommission.findUniqueOrThrow({ where: { id } });
+      await audit();
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof CommissionDisputeOpen) {
@@ -134,17 +147,6 @@ export async function voidAffiliateCommissionAction(formData: FormData) {
     }
     throw error;
   }
-
-  await writeAuditLog({
-    vendorId: commission.vendorId,
-    actorId: member.id,
-    actorLabel: member.role,
-    action: "void_affiliate_commission",
-    targetType: "AffiliateCommission",
-    targetId: commission.id,
-    before: auditSnapshot(commission),
-    after: auditSnapshot({ commission: updated, reason }),
-  });
 
   revalidatePath("/admin/billing/dashboard");
   revalidatePath("/affiliates/commissions");
