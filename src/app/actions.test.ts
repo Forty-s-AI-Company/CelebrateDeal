@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -6942,6 +6943,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -6993,6 +6995,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7039,7 +7042,7 @@ describe("FIN-02 settlement mutation invariants", () => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
     mocks.assertSettlementLockable.mockRejectedValueOnce(error());
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
     }));
 
@@ -7059,7 +7062,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
       affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: { findUnique: mocks.affiliatePayoutFindUnique, create: mocks.affiliatePayoutCreate },
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       courseCommissionAllocation: { findMany: mocks.courseCommissionAllocationFindMany, findUnique: mocks.courseCommissionAllocationFindUnique },
       courseCommissionLedgerEntry: {
         aggregate: mocks.courseCommissionLedgerEntryAggregate, findUnique: mocks.courseCommissionLedgerEntryFindUnique, create: mocks.courseCommissionLedgerEntryCreate,
@@ -7114,6 +7117,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7206,6 +7210,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7260,6 +7265,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7307,6 +7313,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7340,6 +7347,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.affiliatePayoutCreate,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7452,6 +7460,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce(commissions);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       vendorMember: { findFirst: vi.fn().mockResolvedValue(payerActive ? { id: "synthetic-active-finance" } : null) },
+      settlement: { count: vi.fn().mockResolvedValue(0) },
       affiliateCommission: {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
@@ -7759,13 +7768,13 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
   });
 
   it("treats the same terminal outcome as idempotent without adding audit or ledger rows", async () => {
-    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt });
+    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt, outcomeReference: "affiliate-transfer-ref-2026-08", outcomeReason: "merchant transfer confirmed" });
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       affiliatePayout: { findFirst: mocks.affiliatePayoutFindFirst },
     }));
 
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions$/,
     );
     expect(mocks.affiliateCommissionFindMany).not.toHaveBeenCalled();
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();
@@ -7782,6 +7791,34 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
       "redirect:/affiliates/commissions?error=conflict",
     );
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["P2034", Object.assign(new Error("serialization failure"), { code: "P2034" })],
+    ["a raw deadlock", new Prisma.PrismaClientUnknownRequestError("ERROR: deadlock detected", { clientVersion: "synthetic" })],
+  ])("re-runs the whole transaction after %s and gives up as a conflict after 3 attempts (A20-04)", async (_label, error) => {
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("reports a unique violation that survives every retry, without its content (A20-04 n-4)", async () => {
+    const error = Object.assign(new Error("Unique constraint failed: synthetic buyer detail"), { code: "P2002" });
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.not.objectContaining({ message: expect.stringContaining("synthetic buyer detail") }),
+      { source: "affiliate_payout", operation: "record_outcome", status: "unique_conflict_after_retries" },
+      { level: "error", fingerprint: ["affiliate-payout-outcome-unique-conflict"] },
+    );
+  });
+
+  it("does not re-run a business conflict (A20-04)", async () => {
+    configureOutcomeTransaction({ ...payout, status: "paid", paidAt: transitionAt }, [commission], false);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
   });
 
   it("does not redirect success when audit persistence fails", async () => {

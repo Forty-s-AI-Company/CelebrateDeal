@@ -23,6 +23,8 @@ function statusTone(status: string) {
 const payoutErrorMessages: Record<string, string> = {
   conflict: "這筆聯盟月結已被其他操作更新，請重新整理後再試一次。",
   invalid_payout: "聯盟月結操作資料不完整，請重新整理後再試一次。",
+  transfer_answer_required: "結案沒有執行：扣繳試算已匯出，請先選擇「沒有轉帳」或「已經轉帳」再結案。",
+  reason_too_long: "結案沒有執行：結案說明太長，請縮短到 400 個字以內再送出。",
   payouts_disabled: AFFILIATE_PAYOUTS_DISABLED_MESSAGE,
 };
 

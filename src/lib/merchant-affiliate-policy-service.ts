@@ -4,6 +4,7 @@ import { z } from "zod";
 import { hasIgnoredLegacyUplines, parseMerchantAffiliateTerms, parseNewMerchantAffiliateTerms, calculateMerchantAffiliatePlan, type AffiliateCommissionLine } from "./affiliate-tier-policy";
 import { buildCommissionDeduplicationKey } from "./affiliate-commission";
 import { appendCommissionLedgerEntry } from "./affiliate-commission-accounting";
+import { commissionSettlementMonthKey } from "./affiliate-commission-period";
 
 const Id = z.string().trim().min(1).max(191);
 export class MerchantAffiliatePolicyConflict extends Error {}
@@ -119,9 +120,11 @@ export async function accrueMerchantAffiliatePlan(tx: Prisma.TransactionClient, 
   // the same order reports that code; the browser and provider never supply it.
   const referralCode = frozenCheckoutReferralCode(payment.metadata);
   const commissions = [];
+  // A20-04: a payment of an already locked month is settled in the next open one.
+  const monthKey = await commissionSettlementMonthKey(tx, input.vendorId, input.occurredAt);
   for (const recipient of plan.recipients) {
     if (!recipient.amountCents) continue; // Zero plans are still immutable and consume quantity exactly once.
-    const saved = await tx.affiliateCommission.create({ data: { vendorId: input.vendorId, affiliateId: recipient.affiliateId, sourceType: "webhook", sourceId: input.transactionId, deduplicationKey: buildCommissionDeduplicationKey({ affiliateId: recipient.affiliateId, sourceType: "webhook", sourceId: input.transactionId }), referralCode, orderNumber: payment.orderNumber, monthKey: input.occurredAt.toISOString().slice(0, 7), orderAmountCents: plan.grossAmountCents, commissionBaseAmountCents: plan.grossAmountCents, netReferenceAmountCents: payment.netAmountCents, commissionRateBps: recipient.effectiveRateBps, commissionAmountCents: recipient.amountCents, merchantCheckoutId: checkout.id, merchantCalculationId: calculation.id, merchantRecipientId: recipient.checkoutRecipientId, merchantLevel: recipient.level, status: "pending", attributedAt: input.occurredAt } });
+    const saved = await tx.affiliateCommission.create({ data: { vendorId: input.vendorId, affiliateId: recipient.affiliateId, sourceType: "webhook", sourceId: input.transactionId, deduplicationKey: buildCommissionDeduplicationKey({ affiliateId: recipient.affiliateId, sourceType: "webhook", sourceId: input.transactionId }), referralCode, orderNumber: payment.orderNumber, monthKey, orderAmountCents: plan.grossAmountCents, commissionBaseAmountCents: plan.grossAmountCents, netReferenceAmountCents: payment.netAmountCents, commissionRateBps: recipient.effectiveRateBps, commissionAmountCents: recipient.amountCents, merchantCheckoutId: checkout.id, merchantCalculationId: calculation.id, merchantRecipientId: recipient.checkoutRecipientId, merchantLevel: recipient.level, status: "pending", attributedAt: input.occurredAt } });
     await appendCommissionLedgerEntry(tx, { vendorId: input.vendorId, affiliateCommissionId: saved.id, entryType: "accrual", providerName: input.providerName, eventIdentity: `paid:${input.transactionId}`, amountCents: saved.commissionAmountCents, occurredAt: input.occurredAt });
     commissions.push(saved);
   }
