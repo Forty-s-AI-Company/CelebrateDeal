@@ -8,7 +8,7 @@ export type PolicySection = {
 
 export const publicSupportContact = {
   displayName: "Carry Digital Nomad 凱瑞數位",
-  email: "a88221144@gmail.com",
+  email: "support@carry-digital-nomad.in.net",
 } as const;
 
 export type PolicyPublication = {

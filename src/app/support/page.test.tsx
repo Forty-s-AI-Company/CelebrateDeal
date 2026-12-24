@@ -8,8 +8,8 @@ describe("/support route", () => {
 
     expect(html).toContain("客服與付款協助");
     expect(html).toContain("Carry Digital Nomad 凱瑞數位");
-    expect(html).toContain('href="mailto:a88221144@gmail.com"');
-    expect(html).toContain("客服信箱：a88221144@gmail.com");
+    expect(html).toContain('href="mailto:support@carry-digital-nomad.in.net"');
+    expect(html).toContain("客服信箱：support@carry-digital-nomad.in.net");
     expect(html).toContain("服務時段尚未公告");
     expect(html).not.toContain("客服聯絡管道與服務時段尚未公告");
     expect(html).toContain("一般客服目前無法承諾固定回應時間");

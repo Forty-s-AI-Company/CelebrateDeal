@@ -43,7 +43,7 @@ import { getDb } from "@/lib/db";
 import { requireMerchantApiActor } from "@/lib/merchant-api-security";
 
 const db = getDb();
-const ORIGINAL_VERSION = "beta-2026.12.09";
+const ORIGINAL_VERSION = "beta-2026.12.24";
 const vendorIds: string[] = [];
 const userIds: string[] = [];
 

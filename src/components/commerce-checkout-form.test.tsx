@@ -10,10 +10,10 @@ describe("CommerceCheckoutForm", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     const before = render();
-    expect(before).toContain("將自 2026 年 11 月 1 日 起生效");
-    vi.setSystemTime(new Date("2026-11-02T00:00:00Z"));
+    expect(before).toContain("將自 2026 年 12 月 24 日 起生效");
+    vi.setSystemTime(new Date("2026-12-24T00:00:00Z"));
     const after = render();
-    expect(after).toContain("自 2026 年 11 月 1 日 起生效");
+    expect(after).toContain("自 2026 年 12 月 24 日 起生效");
     expect(after).not.toContain("將自");
     for (const html of [before, after]) {
       expect(html).not.toContain("owner");

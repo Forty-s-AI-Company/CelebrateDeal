@@ -13,12 +13,12 @@ import {
 import { BETA_AGREEMENT_VERSION, betaAgreement } from "@/lib/beta-agreement-content";
 
 describe("封測合作協議 content", () => {
-  it("has a database-safe version and the owner's 2026-11-20, 2026-11-24 and 2026-12-09 decisions", () => {
-    expect(BETA_AGREEMENT_VERSION).toBe("beta-2026.12.09");
+  it("has a database-safe version and the owner's 2026-11-20, 2026-11-24, 2026-12-09 and 2026-12-24 decisions", () => {
+    expect(BETA_AGREEMENT_VERSION).toBe("beta-2026.12.24");
     // UserPolicyConsent_version_check
     expect(BETA_AGREEMENT_VERSION).toMatch(/^[0-9A-Za-z._-]{1,32}$/u);
     // Written into the module, not read from publicSupportContact (review m-1).
-    expect(betaAgreement.operator).toEqual({ name: "Carry Digital Nomad 凱瑞數位", email: "a88221144@gmail.com" });
+    expect(betaAgreement.operator).toEqual({ name: "Carry Digital Nomad 凱瑞數位", email: "support@carry-digital-nomad.in.net" });
     const item = (section: number, index: number) => betaAgreement.sections.find((entry) => entry.number === section)!.items[index - 1];
     expect(item(1, 1)).toBe("封測期間自乙方同意本協議之日起，至本平台正式上線為止；甲方得以 Email 通知提前結束或調整。");
     expect(item(8, 2)).toBe("甲方依本協議對乙方負擔的賠償總額，以新台幣 3,000 元為上限。");
@@ -38,8 +38,8 @@ describe("封測合作協議 content", () => {
     // When the text changes on purpose: give it a new BETA_AGREEMENT_VERSION (every
     // merchant accepts again) and record the new pair below in the same commit.
     expect({ version: BETA_AGREEMENT_VERSION, sha256: betaAgreementTextSha256() }).toEqual({
-      version: "beta-2026.12.09",
-      sha256: "38afa86e41a9e4378f9df026153b82b2e9755cf13071a94eee65022eb4dd89fa",
+      version: "beta-2026.12.24",
+      sha256: "674dc4cb842252142f1d1f925ac1f46127175fc70ecc8c60b84fd84b7d855600",
     });
   });
 

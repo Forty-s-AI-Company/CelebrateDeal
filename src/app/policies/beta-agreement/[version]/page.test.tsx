@@ -22,6 +22,12 @@ describe("/policies/beta-agreement/[version] route", () => {
     expect(metadata.title).toContain(BETA_AGREEMENT_VERSION);
   });
 
+  it("names the platform support mailbox in the current version and no personal address", async () => {
+    const html = renderToStaticMarkup(await BetaAgreementVersionPage({ params: Promise.resolve({ version: BETA_AGREEMENT_VERSION }) }));
+    expect(html).toContain("support@carry-digital-nomad.in.net");
+    expect(html).not.toContain("@gmail.com");
+  });
+
   it("answers 404 for an unknown version", async () => {
     await expect(BetaAgreementVersionPage({ params: Promise.resolve({ version: "beta-1999.01.01" }) })).rejects.toThrow(/NEXT_HTTP_ERROR_FALLBACK;404|NEXT_NOT_FOUND/u);
     await expect(generateMetadata({ params: Promise.resolve({ version: "beta-1999.01.01" }) })).resolves.toEqual({});
