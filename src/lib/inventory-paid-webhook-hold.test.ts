@@ -141,6 +141,18 @@ describe("findPaymentsAwaitingPaidWebhook", () => {
     });
   });
 
+  it("drops only the idle limit when the caller asks for no limit; the default stays 72 hours (A19-01 review M-2)", async () => {
+    const old = event({ status: "exhausted", updatedAt: new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS) });
+    const db = dbReturning([old, event({ status: "processed", updatedAt: old.updatedAt })]);
+    expect(await findPaymentsAwaitingPaidWebhook(db as never, [payment()], now)).toEqual(new Set());
+    expect(await findPaymentsAwaitingPaidWebhook(db as never, [payment()], now, {})).toEqual(new Set());
+    expect(await findPaymentsAwaitingPaidWebhook(db as never, [payment()], now, { maxIdleMs: null })).toEqual(new Set(["payment-a"]));
+    const wheres = (db.webhookEvent.findMany.mock.calls as unknown as Array<[{ where: Record<string, unknown> }]>).map(([{ where }]) => where);
+    const { updatedAt, ...withoutLimit } = wheres[0]!;
+    expect(updatedAt).toEqual({ gt: new Date(now.getTime() - PAID_WEBHOOK_HOLD_MS) });
+    expect(wheres[2]).toEqual(withoutLimit);
+  });
+
   it("skips the read when no payment has an order number", async () => {
     const db = dbReturning([]);
     expect(await findPaymentsAwaitingPaidWebhook(db as never, [payment({ orderNumber: null })], now)).toEqual(new Set());

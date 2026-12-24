@@ -5,8 +5,12 @@ import { cookies } from "next/headers";
 
 import { createBuyerSupportCaseAction } from "@/app/actions/buyer-support-actions";
 import { CsrfField } from "@/components/csrf-field";
+import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
+import { RepurchaseButton } from "@/components/repurchase-button";
 import { PolicyScopeNotice, PublicPolicyShell } from "@/components/public-policy";
 import { Card, SelectField, SubmitButton, TextArea } from "@/components/ui";
+import { PAYMENT_CONFIRMING_LABEL } from "@/lib/buyer-repay-copy";
+import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-guard";
 import {
   buyerVisibleSupportCaseScopes,
   resolveBuyerSupportGrants,
@@ -51,6 +55,8 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
         take: 100,
       })
     : [];
+  // PAY-09: the same answer as the order pages, which send the buyer here.
+  const repayDecisions = await loadBuyerRepayDecisions(getDb(), grants.map((grant) => grant.order), new Date());
   const error = one((await searchParams)?.error);
 
   return (
@@ -74,6 +80,8 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
           <div className="mt-6 grid gap-6">
             {grants.map((grant) => {
               const orderCases = cases.filter((item) => item.vendorId === grant.vendorId && item.orderId === grant.orderId);
+              const repay = repayDecisions.get(grant.order.id);
+              const confirming = isRepayConfirming(repay);
               return (
                 <Card key={grant.id}>
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -81,8 +89,9 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
                       <h2 className="font-semibold text-slate-950">{grant.order.vendor.name}</h2>
                       <p className="mt-1 text-sm text-slate-600">訂單 {grant.order.orderNumber} · {grant.order.buyerMaskedName} · {grant.order.buyerMaskedEmail}</p>
                     </div>
-                    <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">{buyerOrderStatusLabel(grant.order.status)}</span>
+                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ${confirming ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700"}`}>{confirming ? PAYMENT_CONFIRMING_LABEL : buyerOrderStatusLabel(grant.order.status)}</span>
                   </div>
+                  {confirming ? <PaymentConfirmingNotice className="mt-4" supportLink={false} repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
 
                   {orderCases.length > 0 ? (
                     <div className="mt-5 grid gap-2">
