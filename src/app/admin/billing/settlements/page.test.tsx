@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
   settlementFindMany: vi.fn(),
   vendorFindMany: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
@@ -18,6 +19,7 @@ vi.mock("@/lib/db", () => ({
   getDb: () => ({
     settlement: { findMany: mocks.settlementFindMany },
     vendor: { findMany: mocks.vendorFindMany },
+    $queryRaw: mocks.queryRaw,
   }),
 }));
 
@@ -29,6 +31,7 @@ beforeEach(() => {
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.settlementFindMany.mockResolvedValue([]);
   mocks.vendorFindMany.mockResolvedValue([]);
+  mocks.queryRaw.mockResolvedValue([]);
 });
 
 describe("/admin/billing/settlements feedback", () => {
@@ -41,6 +44,10 @@ describe("/admin/billing/settlements feedback", () => {
     ["same_approver", "申請人不能自行核准"],
     ["unclassified_payment_purpose", "無法判定用途的付款"],
     ["stale_settlement", "請先重新產生月結再鎖定"],
+    ["stale_settlement", "新的付款、手續費、退款或上期結轉"],
+    ["missing_subscription", "沒有生效中的方案，也沒有收款、退款或上期結轉"],
+    ["carry_source_unlocked", "請先鎖定較早的月份"],
+    ["month_not_ended", "請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定"],
     ["carry_forward_target_locked", "下一期已經鎖定，因此不能再重新計算或調整。資料未變更"],
   ])("renders safe feedback for %s", async (error, expectedMessage) => {
     const html = renderToStaticMarkup(await AdminBillingSettlementsPage({
@@ -50,6 +57,15 @@ describe("/admin/billing/settlements feedback", () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain(expectedMessage);
     expect(html).not.toContain("synthetic-account-number");
+  });
+
+  it.each([
+    ["generated_without_plan", "沒有開立或修改帳單"],
+    ["invoice_kept", "帳單金額沒有變"],
+  ])("says what a generated settlement left alone: %s (A20-11)", async (status, expectedMessage) => {
+    const html = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ status }) }));
+    expect(html).toContain('role="status"');
+    expect(html).toContain(expectedMessage);
   });
 
   it("does not reflect an unknown error value", async () => {

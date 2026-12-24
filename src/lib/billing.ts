@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { isSupportedCheckoutCurrency, SUPPORTED_CHECKOUT_CURRENCY, UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
+import { MissingSubscriptionError, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import { estimateVendorUsage, MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE } from "@/lib/usage-estimation";
 
 type SubscriptionWithPlan = VendorSubscription & { plan: BillingPlan };
@@ -28,8 +30,6 @@ export const SETTLEMENT_REVENUE_TRANSACTION_WHERE = {
     { purpose: "unclassified", primaryCommerceOrder: { isNot: null } },
   ],
 } satisfies Prisma.PaymentTransactionWhereInput;
-
-const SETTLED_PAYMENT_STATUSES = ["paid", "partially_refunded", "refunded"];
 
 export class UnclassifiedPaymentPurposeError extends Error {
   readonly code = "unclassified_payment_purpose" as const;
@@ -265,20 +265,29 @@ async function readStreamUsageBillingDecision(
   throw new StreamUsageReconciliationRequiredError();
 }
 
+/**
+ * A20-11: a month that no plan covered is still settled while there is money
+ * or a draft, with the payments' own fees only. Every fee of the plan is 0,
+ * and no usage is over a limit.
+ */
+const NO_PLAN = {
+  monthlyPriceCents: 0, paymentServiceFeeCents: 0, affiliateManagementFeeCents: 0,
+  includedStreamMinutes: Infinity, includedEvents: Infinity, includedAffiliates: Infinity, includedStorageMinutes: Infinity,
+  overflowWatchHourPriceCents: 0, overflowEventUnitPriceCents: 0, overflowAffiliateUnitPriceCents: 0, overflowStorageMinutePriceCents: 0,
+};
+
+/** `money`: the payment count, the refunds booked into the month and the balance carried into it. */
+async function assertSomethingToSettle(db: ReturnType<typeof getDb>, vendorId: string, monthKey: string, money: Array<number | bigint | null>) {
+  if (money.some(Boolean)) return;
+  const draft = await db.settlement.findUnique({ where: { vendorId_monthKey: { vendorId, monthKey } }, select: { id: true } });
+  if (!draft) throw new MissingSubscriptionError();
+}
+
 export async function calculateSettlement(vendorId: string, monthKey: string) {
   const db = getDb();
   const { start, end } = monthRange(monthKey);
   const [subscription, usageRecords, measuredUsage, streamUsageLedgerEntries, streamUsageAllocationResult, streamUsageBillingDecision, transactions, refundTotal, commissionTotal, nonTwdRefundCount, unclassifiedTransactionCount, unclassifiedRefundCount, carriedIn] = await Promise.all([
-    db.vendorSubscription.findFirst({
-      where: {
-        vendorId,
-        status: "active",
-        startedAt: { lt: end },
-        OR: [{ endedAt: null }, { endedAt: { gte: start } }],
-      },
-      include: { plan: true },
-      orderBy: { startedAt: "desc" },
-    }) as Promise<SubscriptionWithPlan | null>,
+    settlementMonthPlan(db, vendorId, { start, end }) as Promise<SubscriptionWithPlan | null>,
     db.usageRecord.findMany({ where: { vendorId, monthKey } }),
     estimateVendorUsage(vendorId, monthKey),
     db.streamUsageLedgerEntry.findMany({
@@ -291,8 +300,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
       where: {
         vendorId,
         status: { in: SETTLED_PAYMENT_STATUSES },
-        occurredAt: { gte: start, lt: end },
-        ...SETTLEMENT_REVENUE_TRANSACTION_WHERE,
+        AND: [SETTLEMENT_REVENUE_TRANSACTION_WHERE, settlementMonthPaymentWhere(monthKey, { start, end })],
       },
     }),
     db.refundRecord.aggregate({
@@ -337,7 +345,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
       where: {
         vendorId,
         status: { in: SETTLED_PAYMENT_STATUSES },
-        occurredAt: { gte: start, lt: end },
+        ...settlementMonthPaymentWhere(monthKey, { start, end }),
         purpose: "unclassified",
         primaryCommerceOrder: { is: null },
       },
@@ -359,12 +367,10 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     }),
   ]);
 
-  if (!subscription) {
-    throw new Error("找不到有效訂閱方案，無法產生月結。");
-  }
+  const platformCollected = platformCollects(subscription);
   // Review m-3: only a platform-collected month pays out merchant revenue; a
   // merchant-collected (byo) month pays 0 either way and is not blocked.
-  if (subscription.paymentMode === "platform" && (unclassifiedTransactionCount > 0 || unclassifiedRefundCount > 0)) {
+  if (platformCollected && (unclassifiedTransactionCount > 0 || unclassifiedRefundCount > 0)) {
     throw new UnclassifiedPaymentPurposeError();
   }
   // Settlement sums cents across transactions; mixing currencies would pay out
@@ -374,7 +380,10 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     throw new UnsupportedCurrencyError("Monthly settlement");
   }
 
-  const plan = subscription.plan;
+  if (!subscription) {
+    await assertSomethingToSettle(db, vendorId, monthKey, [transactions.length, refundTotal._sum.refundAmountCents, carriedIn._sum.amountCents]);
+  }
+  const plan = subscription?.plan ?? NO_PLAN;
   const internalStreamUsageAllocations = [...streamUsageAllocationResult.rows.reduce((totals, allocation) => {
     const existing = totals.get(allocation.recipientKey);
     if (existing) {
@@ -426,7 +435,6 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     ceilCharge(overflowAffiliates, 10, plan.overflowAffiliateUnitPriceCents) +
     ceilCharge(overflowStorageMinutes, 100, plan.overflowStorageMinutePriceCents * 100);
 
-  const paymentMode = subscription.paymentMode;
   const refundAmountCents = refundTotal._sum.refundAmountCents ?? 0;
   const gatewayFeeRefundCents = refundTotal._sum.gatewayFeeRefundCents ?? 0;
   const platformFeeRefundCents = refundTotal._sum.platformFeeRefundCents ?? 0;
@@ -446,15 +454,15 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
   // fee fields and the invoice keep a non-negative amount.
   const netGatewayFeeCents = recordedGatewayFeeCents - gatewayFeeRefundCents;
   const netPlatformFeeCents = recordedPlatformFeeCents - platformFeeRefundCents;
-  const paymentGatewayFeeCents = paymentMode === "platform" ? Math.max(0, netGatewayFeeCents) : 0;
-  const transactionServiceFeeCents = paymentMode === "platform" ? Math.max(0, netPlatformFeeCents) : 0;
-  const paymentServiceFeeCents = paymentMode === "platform" ? plan.paymentServiceFeeCents : 0;
+  const paymentGatewayFeeCents = platformCollected ? Math.max(0, netGatewayFeeCents) : 0;
+  const transactionServiceFeeCents = platformCollected ? Math.max(0, netPlatformFeeCents) : 0;
+  const paymentServiceFeeCents = platformCollected ? plan.paymentServiceFeeCents : 0;
   const affiliateManagementFeeCents = plan.affiliateManagementFeeCents;
   const monthlyFeeCents = plan.monthlyPriceCents;
   // F-044 / D-31 A: affiliate commissions are merchant-paid, so they are not
   // deducted here; the platform has no path that pays an affiliate.
   const affiliateCommissionCents = commissionTotal._sum.amountCents ?? 0;
-  const payoutableAmountCents = (paymentMode === "platform"
+  const payoutableAmountCents = (platformCollected
     ? grossRevenueCents - netGatewayFeeCents - netPlatformFeeCents
     : 0) + carriedInCents;
 

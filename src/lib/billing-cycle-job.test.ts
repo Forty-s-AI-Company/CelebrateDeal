@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   monthRange: vi.fn(),
   generateSettlementForVendor: vi.fn(),
   subscriptionFindMany: vi.fn(),
+  vendorIdsWithSettlementMoney: vi.fn(),
   invoiceUpdateMany: vi.fn(),
 }));
 
@@ -28,6 +29,7 @@ vi.mock("@/lib/billing-cycle", () => ({
   BillingCycleError: mocks.BillingCycleError,
   generateSettlementForVendor: mocks.generateSettlementForVendor,
 }));
+vi.mock("@/lib/settlement-money", () => ({ vendorIdsWithSettlementMoney: mocks.vendorIdsWithSettlementMoney }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     vendorSubscription: { findMany: mocks.subscriptionFindMany },
@@ -55,15 +57,17 @@ beforeEach(() => {
     { vendorId: "vendor-due", billingCycleDay: 5, startedAt: new Date("2025-01-01T00:00:00.000Z") },
     { vendorId: "vendor-not-due", billingCycleDay: 10, startedAt: new Date("2026-01-01T00:00:00.000Z") },
   ]);
-  mocks.generateSettlementForVendor.mockResolvedValue({ outcome: "created" });
+  mocks.vendorIdsWithSettlementMoney.mockResolvedValue([]);
+  mocks.generateSettlementForVendor.mockResolvedValue({ outcome: "created", invoiceDifference: null });
   mocks.invoiceUpdateMany.mockResolvedValue({ count: 3 });
 });
 
 describe("runBillingCycleJob", () => {
-  it("processes each active vendor once, skips future cycle days, and marks overdue invoices", async () => {
+  it("processes each vendor with a plan once, skips future cycle days, and marks overdue invoices", async () => {
     await expect(runBillingCycleJob(now)).resolves.toEqual({
       monthKey: "2026-07",
       processed: 1,
+      settledWithoutPlan: 0,
       skippedNotDue: 1,
       locked: 0,
       conflicts: 0,
@@ -92,7 +96,8 @@ describe("runBillingCycleJob", () => {
     expect(mocks.subscriptionFindMany).toHaveBeenCalledOnce();
     const subscriptionWhere = mocks.subscriptionFindMany.mock.calls[0]?.[0].where;
     expect(subscriptionWhere).not.toHaveProperty("vendorId");
-    expect(subscriptionWhere).toMatchObject({ status: "active", startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") } });
+    expect(mocks.vendorIdsWithSettlementMoney).toHaveBeenCalledExactlyOnceWith(expect.any(Object), "2026-07", undefined);
+    expect(subscriptionWhere).toMatchObject({ status: { in: ["active", "ended"] }, startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") } });
     expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", dueAt: { lt: taiwanToday } });
   });
 
@@ -103,8 +108,9 @@ describe("runBillingCycleJob", () => {
 
     expect(mocks.subscriptionFindMany.mock.calls[0]?.[0].where).toMatchObject({
       vendorId: { in: vendorIds },
-      status: "active",
+      status: { in: ["active", "ended"] },
     });
+    expect(mocks.vendorIdsWithSettlementMoney).toHaveBeenCalledWith(expect.any(Object), "2026-07", vendorIds);
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
       where: { vendorId: { in: vendorIds }, status: "issued", dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
@@ -128,7 +134,18 @@ describe("runBillingCycleJob", () => {
     });
   });
 
-  it("classifies terminal invoice drift and locked settlements without pretending they were processed", async () => {
+  it("adds every vendor with money but without a plan once, on the default issue day (A20-11)", async () => {
+    mocks.vendorIdsWithSettlementMoney.mockResolvedValue(["vendor-due", "vendor-not-due", "vendor-without-plan"]);
+
+    await expect(runBillingCycleJob(now)).resolves.toMatchObject({ processed: 2, settledWithoutPlan: 1, skippedNotDue: 1 });
+    expect(mocks.generateSettlementForVendor.mock.calls.map(([vendorId]) => vendorId)).toEqual(["vendor-due", "vendor-without-plan"]);
+
+    mocks.invoiceIssueAt.mockReturnValue(new Date("2026-08-07T00:00:00.000Z"));
+    await expect(runBillingCycleJob(now)).resolves.toMatchObject({ processed: 0, settledWithoutPlan: 0, skippedNotDue: 3 });
+    expect(mocks.invoiceIssueAt).toHaveBeenLastCalledWith("2026-07", 5);
+  });
+
+  it("counts a kept paid invoice as processed, and a locked or failed settlement not", async () => {
     mocks.subscriptionFindMany.mockResolvedValue([
       { vendorId: "vendor-locked", billingCycleDay: 5, startedAt: new Date("2026-01-01T00:00:00.000Z") },
       { vendorId: "vendor-drift", billingCycleDay: 5, startedAt: new Date("2026-01-01T00:00:00.000Z") },
@@ -136,11 +153,11 @@ describe("runBillingCycleJob", () => {
     ]);
     mocks.generateSettlementForVendor
       .mockRejectedValueOnce(new mocks.BillingCycleError("locked"))
-      .mockRejectedValueOnce(new mocks.BillingCycleError("terminal_invoice_amount_conflict"))
+      .mockResolvedValueOnce({ outcome: "terminal_unchanged", invoiceDifference: { totalCents: { invoice: 1, calculated: 2 } } })
       .mockRejectedValueOnce(new Error("database failure"));
 
     await expect(runBillingCycleJob(now)).resolves.toMatchObject({
-      processed: 0,
+      processed: 1,
       locked: 1,
       terminalInvoiceConflicts: 1,
       failed: 1,

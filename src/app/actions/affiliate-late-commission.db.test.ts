@@ -6,6 +6,7 @@ import { commissionLedgerBalance } from "@/lib/affiliate-commission-accounting";
 import { approveAffiliatePayeeProfile, submitAffiliatePayeeProfile } from "@/lib/affiliate-payee-profile";
 import { createAffiliateRemunerationQuote, exportAffiliateRemunerationQuote, signAffiliateRemunerationQuote } from "@/lib/affiliate-remuneration-quotes";
 import { createBankAccountKeyring } from "@/lib/bank-account";
+import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
 import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
@@ -44,8 +45,11 @@ import AffiliatePayoutDetailPage from "@/app/(app)/affiliates/commissions/[id]/p
 import { lockSettlementAction, recordAffiliatePayoutOutcomeAction } from "@/app/actions";
 
 const db = getDb();
-const JULY = "2099-07", AUGUST = "2099-08", SEPTEMBER = "2099-09";
+// A20-11: only months that already ended can be locked.
+const JULY = "2026-07", AUGUST = "2026-08", SEPTEMBER = "2026-09";
 const LOCKED = "/admin/billing/settlements";
+/** What a lock that lost against a payment answers: both overlapped, or the payment is in the month but not in the draft (A20-11). */
+const LOST_TO_PAYMENT = [`${LOCKED}?error=conflict`, `${LOCKED}?error=stale_settlement`];
 const payeeKeyring = createBankAccountKeyring({ activeKeyId: "synthetic", keys: { synthetic: Buffer.alloc(32, 7).toString("base64url") } });
 
 beforeEach(() => { vi.stubEnv("CSRF_SECRET", "synthetic-late-commission-db-test-secret-0123456789"); });
@@ -67,7 +71,13 @@ async function outcome(run: () => Promise<unknown>) {
 
 async function tenant(label: string) {
   const suffix = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `A20 late ${label}`, slug: `a20-late-${suffix}`, email: `a20-late-${suffix}@example.test` } });
+  const plan = await db.billingPlan.create({ data: { name: `A20 late ${suffix}`, code: `a20-late-${suffix}`, monthlyPriceCents: 0, transactionFeeRateBps: 0, isActive: false } });
+  const vendor = await db.vendor.create({
+    data: {
+      name: `A20 late ${label}`, slug: `a20-late-${suffix}`, email: `a20-late-${suffix}@example.test`,
+      subscriptions: { create: { planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } },
+    },
+  });
   const affiliate = await db.affiliate.create({ data: { vendorId: vendor.id, name: `A20 promoter ${label}`, code: `A20-${suffix}`.toUpperCase(), commissionRateBps: 1000 } });
   const product = await db.product.create({
     data: { vendorId: vendor.id, name: "Synthetic physical", slug: `a20-${suffix}`, priceCents: 5_000, currency: "TWD", inventory: 50, isActive: true, fulfillmentTypeConfirmed: true, commerceDomain: "merchant", fulfillmentType: "physical" },
@@ -113,7 +123,7 @@ function paidEvent(t: Tenant, payment: Payment, occurredAt: string) {
 
 function callback(t: Tenant, payment: Payment, event: Record<string, unknown>) {
   return processPaymentWebhook(PaymentWebhookPayload.parse({
-    provider: "demo", eventId: `a20-${randomUUID()}`, vendorId: t.vendor.id, orderNumber: payment.orderNumber, currency: "TWD", occurredAt: "2099-08-05T00:00:00.000Z", ...event,
+    provider: "demo", eventId: `a20-${randomUUID()}`, vendorId: t.vendor.id, orderNumber: payment.orderNumber, currency: "TWD", occurredAt: "2026-08-05T00:00:00.000Z", ...event,
   }));
 }
 
@@ -129,9 +139,16 @@ function commissionOf(payment: Payment) {
   return db.affiliateCommission.findFirstOrThrow({ where: { vendorId: payment.vendorId, sourceType: "webhook", sourceId: payment.id } });
 }
 
+/** The month's draft as finance generates it, from the payments booked so far (A20-11 refuses to lock any other amount). */
 async function settle(t: Tenant, monthKey: string) {
-  const settlement = await db.settlement.create({ data: { vendorId: t.vendor.id, monthKey } });
+  const { settlement } = await generateSettlementForVendor(t.vendor.id, monthKey);
   return { id: settlement.id, lock: () => lock(settlement.id) };
+}
+
+/** A20-11: one late order, one month. The payment is settled in the month that pays its commission. */
+async function expectPaymentSettledWithCommission(payment: Payment) {
+  const { occurredAt, settlementMonthKey } = await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } });
+  expect(settlementMonthKey ?? occurredAt.toISOString().slice(0, 7)).toBe((await commissionOf(payment)).monthKey);
 }
 
 function lock(id: string) {
@@ -210,9 +227,9 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
   ] as const)("a %s commission is paid once, in the next open month, while the locked month's payout is %s", async (source, payoutStatus) => {
     const t = await tenant(`${source}-${payoutStatus}`);
     const other = await tenant("other");
-    await sale(other, 7_000, "2099-07-10T00:00:00.000Z");
+    await sale(other, 7_000, "2026-07-10T00:00:00.000Z");
     const otherBefore = await tenantSnapshot(other.vendor.id);
-    const onTime = await sale(t, 5_000, "2099-07-10T00:00:00.000Z", source);
+    const onTime = await sale(t, 5_000, "2026-07-10T00:00:00.000Z", source);
     expect(onTime.commission).toMatchObject({ monthKey: JULY, commissionAmountCents: 500, status: "pending" });
     await lockMonth(t, JULY);
     const july = (await payoutOf(t, JULY))!;
@@ -223,12 +240,13 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     if (payoutStatus === "void") await expect(voidPayout(t, july.id)).resolves.toBe("/affiliates/commissions");
     const settled = await payoutOf(t, JULY);
 
-    const late = await sale(t, 3_000, "2099-07-31T10:00:00.000Z", source);
+    const late = await sale(t, 3_000, "2026-07-31T10:00:00.000Z", source);
 
     expect(late.commission).toMatchObject({ monthKey: AUGUST, commissionAmountCents: 300, status: "pending" });
+    await expectPaymentSettledWithCommission(late.payment);
     // The month the payment was made in stays on the immutable accrual entry.
     await expect(db.affiliateCommissionLedgerEntry.findMany({ where: { affiliateCommissionId: late.commission.id } })).resolves.toEqual([
-      expect.objectContaining({ entryType: "accrual", amountCents: 300, occurredAt: new Date("2099-07-31T10:00:00.000Z") }),
+      expect.objectContaining({ entryType: "accrual", amountCents: 300, occurredAt: new Date("2026-07-31T10:00:00.000Z") }),
     ]);
     expect(await payoutOf(t, JULY)).toEqual(settled);
     // A redelivery of the same event books nothing again.
@@ -239,7 +257,7 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     // The quote already exported for July still stands, so July can be paid.
     if (payoutStatus === "pending") await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions");
 
-    await sale(t, 2_000, "2099-08-10T00:00:00.000Z", source);
+    await sale(t, 2_000, "2026-08-10T00:00:00.000Z", source);
     await lockMonth(t, AUGUST);
     const august = (await payoutOf(t, AUGUST))!;
     expect(august).toMatchObject({ status: "pending", commissionAmountCents: 500, finalAmountCents: 500, grossSalesAmountCents: 5_000 });
@@ -254,18 +272,18 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     const other = await tenant("two-locked-other");
     await lockMonth(t, JULY);
     await lockMonth(t, AUGUST);
-    await expect(sale(t, 3_000, "2099-07-31T10:00:00.000Z")).resolves.toMatchObject({ commission: { monthKey: SEPTEMBER } });
-    await expect(sale(other, 3_000, "2099-07-31T10:00:00.000Z")).resolves.toMatchObject({ commission: { monthKey: JULY } });
+    await expect(sale(t, 3_000, "2026-07-31T10:00:00.000Z")).resolves.toMatchObject({ commission: { monthKey: SEPTEMBER } });
+    await expect(sale(other, 3_000, "2026-07-31T10:00:00.000Z")).resolves.toMatchObject({ commission: { monthKey: JULY } });
   });
 
   it("settles refunds and chargebacks of a late commission in the month that pays it", async () => {
     const t = await tenant("late-reversals");
-    await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+    await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     await lockMonth(t, JULY);
     const july = await payoutOf(t, JULY);
-    const partial = await sale(t, 10_000, "2099-07-31T01:00:00.000Z");
-    const full = await sale(t, 10_000, "2099-07-31T02:00:00.000Z");
-    const disputed = await sale(t, 10_000, "2099-07-31T03:00:00.000Z");
+    const partial = await sale(t, 10_000, "2026-07-31T01:00:00.000Z");
+    const full = await sale(t, 10_000, "2026-07-31T02:00:00.000Z");
+    const disputed = await sale(t, 10_000, "2026-07-31T03:00:00.000Z");
     await callback(t, partial.payment, { eventType: "partially_refunded", refundAmountCents: 4_000 });
     await callback(t, full.payment, { eventType: "refunded", refundAmountCents: 10_000 });
     const disputeCaseId = `case-${randomUUID()}`;
@@ -284,17 +302,18 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     const outcomes = { inMonth: 0, nextMonth: 0 };
     for (let round = 0; round < 8; round += 1) {
       const t = await tenant(`race-${round}`);
-      await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+      await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
       const month = await settle(t, JULY);
       const payment = await checkout(t, "flat", 3_000);
-      const event = paidEvent(t, payment, "2099-07-31T10:00:00.000Z");
+      const event = paidEvent(t, payment, "2026-07-31T10:00:00.000Z");
       const [lockResult, paid] = await Promise.allSettled([month.lock(), processPaymentWebhook(event)]);
       expect(lockResult.status).toBe("fulfilled");
       const locked = (lockResult as PromiseFulfilledResult<string>).value;
-      expect([LOCKED, `${LOCKED}?error=conflict`]).toContain(locked);
-      // Finance presses again, and the stored event is delivered again, as in production.
-      if (locked !== LOCKED) await expect(month.lock()).resolves.toBe(LOCKED);
+      expect([LOCKED, ...LOST_TO_PAYMENT]).toContain(locked);
+      // Finance generates the month again and locks it, and the stored event is delivered again, as in production.
+      if (locked !== LOCKED) await lockMonth(t, JULY);
       if (paid.status === "rejected") await processPaymentWebhook(event);
+      await expectPaymentSettledWithCommission(payment);
 
       const commission = await commissionOf(payment);
       const july = (await payoutOf(t, JULY))!;
@@ -350,22 +369,23 @@ describe("booking a commission while its month is locked, forced to overlap (A20
     const payment = await checkout(t, "flat", 3_000);
     let paid!: Promise<unknown>;
     await whilePromoterHeld(t, async () => {
-      paid = processPaymentWebhook(paidEvent(t, payment, "2099-07-31T10:00:00.000Z"));
+      paid = processPaymentWebhook(paidEvent(t, payment, "2026-07-31T10:00:00.000Z"));
       paid.catch(() => undefined);
       await waitForBlocked(1, "AffiliateCommission");
       await expect(month.lock()).resolves.toBe(LOCKED);
     });
     await paid;
     await expect(commissionOf(payment)).resolves.toMatchObject({ monthKey: AUGUST, status: "pending" });
+    await expectPaymentSettledWithCommission(payment);
     await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(1);
   });
 
   it("when both already read, only one of them commits its view of the month", async () => {
     const t = await tenant("overlap-both");
-    await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+    await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     const month = await settle(t, JULY);
     const payment = await checkout(t, "flat", 3_000);
-    const event = paidEvent(t, payment, "2099-07-31T10:00:00.000Z");
+    const event = paidEvent(t, payment, "2026-07-31T10:00:00.000Z");
     let paid!: Promise<unknown>, locking!: Promise<string>;
     await whilePromoterHeld(t, async () => {
       paid = processPaymentWebhook(event);
@@ -379,8 +399,11 @@ describe("booking a commission while its month is locked, forced to overlap (A20
     await paid;
     if (locked !== LOCKED) {
       expect(locked).toBe(`${LOCKED}?error=conflict`);
-      await expect(month.lock()).resolves.toBe(LOCKED);
+      // The payment is in July now, so the old draft is refused and the regenerated one locks (A20-11).
+      await expect(month.lock()).resolves.toBe(`${LOCKED}?error=stale_settlement`);
+      await lockMonth(t, JULY);
     }
+    await expectPaymentSettledWithCommission(payment);
     const inJuly = (await commissionOf(payment)).monthKey === JULY;
     await expect(commissionOf(payment)).resolves.toMatchObject(inJuly ? { status: "locked" } : { monthKey: AUGUST, status: "pending" });
     await expect(payoutOf(t, JULY)).resolves.toMatchObject({ finalAmountCents: inJuly ? 800 : 500 });
@@ -391,7 +414,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
   it.each(["pending", "approved"] as const)("a %s one no longer blocks paying the month, and the next lock pays it once", async (status) => {
     const t = await tenant(`stuck-${status}`);
     const other = await tenant("stuck-other");
-    await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+    await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     for (const each of [t, other]) await lockMonth(each, JULY);
     const late = await stuckCommission(t, JULY, status);
     const otherLate = await stuckCommission(other, JULY, status);
@@ -428,7 +451,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
 
   it("does not keep a payout of 0 open, by hand or automatically, and is still paid later", async () => {
     const t = await tenant("stuck-zero");
-    const onTime = await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+    const onTime = await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     await lockMonth(t, JULY);
     const late = await stuckCommission(t, JULY);
     await callback(t, onTime.payment, { eventType: "refunded", refundAmountCents: 5_000 });
@@ -446,7 +469,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
 
   it("voiding the month reverses only the payout's own commissions", async () => {
     const t = await tenant("stuck-void");
-    const onTime = await sale(t, 5_000, "2099-07-10T00:00:00.000Z");
+    const onTime = await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     await lockMonth(t, JULY);
     const late = await stuckCommission(t, JULY);
     await expect(voidPayout(t, (await payoutOf(t, JULY))!.id)).resolves.toBe("/affiliates/commissions");

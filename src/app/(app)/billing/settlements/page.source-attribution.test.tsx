@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany } }),
+  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany }, $queryRaw: async () => [] }),
 }));
 
 import BillingSettlementsPage from "./page";

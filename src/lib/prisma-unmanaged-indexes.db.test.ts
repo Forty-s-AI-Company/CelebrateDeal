@@ -12,7 +12,8 @@ import { getDb } from "@/lib/db";
  * one refund row per provider event of a payment, one payout
  * item per settlement) or keep buyer search and the consultation step's
  * verified-address lookup (Q-12), the owed delayed-step runs (Q-13) and the
- * watch pass's same-person check (A2-01) off full-table scans, so assert the
+ * watch pass's same-person check (A2-01) and the settlement month's payments
+ * (A20-11) off full-table scans, so assert the
  * complete definition (columns, method, operator class and predicate).
  */
 // pg_get_indexdef always schema-qualifies the table; the suite runs in public
@@ -57,6 +58,10 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
     // the predicate must match the scan's literals.
     PaymentTransaction_payuni_reconcilable_createdAt_idx:
       `CREATE INDEX "PaymentTransaction_payuni_reconcilable_createdAt_idx" ON ${schema}."PaymentTransaction" USING btree ("createdAt") WHERE (("providerName" = 'payuni'::text) AND (status = ANY (ARRAY['pending'::text, 'expired'::text])))`,
+    // A20-11: payments settled in a later month than they were made in
+    // (settlementMonthPaymentWhere, readLateSettlementPayments).
+    PaymentTransaction_vendorId_settlementMonthKey_late_idx:
+      `CREATE INDEX "PaymentTransaction_vendorId_settlementMonthKey_late_idx" ON ${schema}."PaymentTransaction" USING btree ("vendorId", "settlementMonthKey") WHERE ("settlementMonthKey" IS NOT NULL)`,
     // Dashboard redesign review m-1: the dashboard's per-live paid orders
     // (readDashboardLivePerformance); expression and predicate must match the query.
     PaymentTransaction_vendorId_sourceLiveId_paid_idx:

@@ -145,6 +145,10 @@
     "20261223100000_platform_referral_vendor_stop": {
       "verdict": "compatible",
       "reason": "Adds the new table PlatformReferralVendorStop (unique vendorId, CHECKs, FK to Vendor ON DELETE CASCADE, RLS enabled) and changes no existing table or row; the automatic detection does not flag it, registered after review. Older code never reads or writes it. Rollback side effect: vendor stops are not enforced, so a stopped vendor's payments earn platform referral commissions again until newer code is redeployed; those commissions have to be voided by hand before any payout."
+    },
+    "20261224190000_payment_settlement_month_key": {
+      "verdict": "compatible",
+      "reason": "Adds nullable PaymentTransaction.settlementMonthKey with a NOT VALID format CHECK that NULL passes. Older code never reads or writes it. Rollback side effect: older code settles by occurredAt only, so late payments are missing from drafts (never counted twice). Do not generate or lock settlements while rolled back; scripts/settlement-missed-payments.ts lists what was missed."
     }
   }
 }
