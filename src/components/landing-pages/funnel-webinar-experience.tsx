@@ -9,6 +9,7 @@ import { getFunnelWebinarState, type FunnelEvergreenSession } from "@/lib/funnel
 import { EVERGREEN_SESSION_ENDPOINT, evergreenSessionTimeLabel } from "@/components/live-evergreen";
 import { RegistrationUtmFields } from "@/components/registration-utm-fields";
 import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
+import { RegistrationTurnstile } from "@/components/registration-turnstile";
 import { hasDirectWebinarVideo } from "@/lib/funnel-webinar-media";
 import type { FunnelStepPages } from "@/lib/funnel-step-pages";
 import type { FunnelRenderEvent, FunnelSubmissionContext, FunnelViewport } from "@/components/landing-pages/funnel-page-document-renderer";
@@ -200,5 +201,6 @@ function WebinarRegistrationForm({ resource, source, redirectTo, preview }: {
     <RegistrationSubmissionFeedback pending={pending} errorMessage={retry?.message ?? ""} />
     <button disabled={preview || pending} aria-busy={pending} className="min-h-11 rounded-lg bg-blue-700 px-4 text-white">{preview ? "預覽模式，不送出報名" : pending ? "送出中..." : resource.form.submitLabel}</button>
     <p className="text-sm text-slate-600">{WEBINAR_CONFIRMATION_NOTICE}</p>
+    {preview ? null : <RegistrationTurnstile pending={pending} eager={Boolean(retry?.message)} />}
   </form>;
 }

@@ -116,6 +116,10 @@ export const FALLBACK_RATE_LIMIT_SCOPES: ReadonlySet<string> = new Set([
   // Registration forms
   "form-submissions",
   "form-submissions-session",
+  // A20-01: registrations without a valid Turnstile token, and the record of
+  // the ones that had one (claimIdempotentSlot).
+  "form-submissions-unverified",
+  "form-submissions-verified",
   "form-submission-verification",
   "registration-retry-draft",
   // Live viewing and chat
@@ -303,7 +307,7 @@ export function rateLimitKeyEnvironment(): RateLimitKeyEnvironment {
  * rateLimitScope, the memory stores and the alerts use the key without this
  * prefix, so the environment is never taken for a scope.
  */
-function upstashKey(kind: "rl" | "lease", storeKey: string) {
+function upstashKey(kind: "rl" | "lease" | "slot", storeKey: string) {
   return `celebratedeal:${rateLimitKeyEnvironment()}:${kind}:${storeKey}`;
 }
 
@@ -855,6 +859,115 @@ export async function acquireConcurrencyLease(key: string, limit: number, ttlMs:
   return memoryLeaseAcquire(storeKey, limit, ttlMs);
 }
 
+/*
+ * A20-01: idempotent slots. A rate limit counts requests, so a retry of the
+ * same operation costs another one. Here each distinct member takes at most
+ * one of the key's slots for `ttlMs`, and a member that already holds one is
+ * admitted again for free, even when the key is full. A limit of 0 therefore
+ * only asks whether the member already holds a slot.
+ */
+
+/**
+ * Drops expired members, admits one that is already there, or adds it when
+ * fewer than the limit are. KEYS[1] the set; ARGV now, limit, ttlMs, member.
+ * Returns { 1, 0 } when admitted, or { 0, ms until the oldest one expires }.
+ */
+export const UPSTASH_SLOT_CLAIM_SCRIPT = `
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", now)
+if redis.call("ZSCORE", KEYS[1], ARGV[4]) then
+  return { 1, 0 }
+end
+if redis.call("ZCARD", KEYS[1]) < limit then
+  redis.call("ZADD", KEYS[1], now + ttl, ARGV[4])
+  redis.call("PEXPIRE", KEYS[1], ttl)
+  return { 1, 0 }
+end
+local oldest = redis.call("ZRANGE", KEYS[1], 0, 0, "WITHSCORES")
+if not oldest[2] then
+  return { 0, ttl }
+end
+return { 0, tonumber(oldest[2]) - now }
+`;
+
+export type SlotClaimResult =
+  | { status: "admitted" }
+  | { status: "full"; retryAfterSeconds: number }
+  /** Upstash is down or not configured and the scope is fail-closed. */
+  | { status: "unavailable" };
+
+/** In-memory slots (memory provider and Upstash fallback): scope → key → member → expiry. */
+const slotStores = new Map<string, Map<string, Map<string, number>>>();
+
+function memorySlotClaim(scope: string, storeKey: string, member: string, limit: number, ttlMs: number): SlotClaimResult {
+  const now = Date.now();
+  const store = slotStores.get(scope) ?? new Map<string, Map<string, number>>();
+  slotStores.set(scope, store);
+  const members = store.get(storeKey) ?? new Map<string, number>();
+  for (const [id, expiresAt] of members) if (expiresAt <= now) members.delete(id);
+  if (members.has(member)) return { status: "admitted" };
+  if (members.size >= limit) {
+    if (members.size === 0) {
+      store.delete(storeKey);
+      return { status: "full", retryAfterSeconds: ttlMs / 1000 };
+    }
+    return { status: "full", retryAfterSeconds: Math.max(1, (Math.min(...members.values()) - now) / 1000) };
+  }
+  if (!store.has(storeKey) && store.size >= MEMORY_BUCKETS_PER_SCOPE) {
+    // As for the rate limit buckets: sweep expired keys, never drop live ones.
+    for (const [key, held] of store) if ([...held.values()].every((expiresAt) => expiresAt <= now)) store.delete(key);
+    if (store.size >= MEMORY_BUCKETS_PER_SCOPE) return { status: "full", retryAfterSeconds: ttlMs / 1000 };
+  }
+  members.set(member, now + ttlMs);
+  store.set(storeKey, members);
+  return { status: "admitted" };
+}
+
+/**
+ * Takes one of `limit` slots of `key` for `member`, or admits a member that
+ * already holds one. The key follows the scope rules of the rate limiter and
+ * neither it nor `member` may hold personal data in the clear (both are sent
+ * to Upstash). Outages behave like acquireConcurrencyLease: a fallback scope
+ * is counted in this instance's memory, a fail-closed one is `unavailable`.
+ */
+export async function claimIdempotentSlot(key: string, member: string, limit: number, ttlMs: number): Promise<SlotClaimResult> {
+  if (!member || !Number.isInteger(limit) || limit < 0 || !Number.isInteger(ttlMs) || ttlMs < 1) {
+    throw new Error("claimIdempotentSlot needs a member, a non-negative integer limit and a positive integer TTL.");
+  }
+  const scope = rateLimitScope(key);
+  const storeKey = boundedBucketKey(scope, key);
+  if (getRateLimitProviderId() !== "upstash_redis") return memorySlotClaim(scope, storeKey, member, limit, ttlMs);
+
+  const config = readUpstashConfig();
+  if (!config) {
+    reportProviderProblem(new Error("Upstash Redis REST env is not configured."), "misconfigured", scope);
+    return { status: "unavailable" };
+  }
+  const answer = await tryUpstash(config, async (upstash) => slotAnswer(await postUpstash(upstash, [
+    "EVAL", UPSTASH_SLOT_CLAIM_SCRIPT, 1, upstashKey("slot", storeKey), String(Date.now()), String(limit), String(ttlMs), member,
+  ])));
+  if (answer) {
+    return answer.admitted ? { status: "admitted" } : { status: "full", retryAfterSeconds: Math.max(1, answer.waitMs / 1000) };
+  }
+  if (isFailClosedRateLimitScope(scope)) {
+    reportProviderProblem(lastUpstashError, "fail_closed", scope);
+    return { status: "unavailable" };
+  }
+  memoryFallbackSince ??= Date.now();
+  reportProviderProblem(lastUpstashError, "memory_fallback", scope);
+  return memorySlotClaim(scope, storeKey, member, limit, ttlMs);
+}
+
+/** Only an exact 1 or 0 and an integer wait are trusted (A14-02 review M-2). */
+function slotAnswer(result: unknown) {
+  if (!Array.isArray(result) || result.length !== 2) throw unexpectedUpstashPayload();
+  const [admitted, waitMs]: unknown[] = result;
+  if ((admitted !== 1 && admitted !== 0) || typeof waitMs !== "number" || !Number.isInteger(waitMs)) throw unexpectedUpstashPayload();
+  return { admitted: admitted === 1, waitMs };
+}
+
 /** Live in-memory lease holders, for one lease key or for all of them. */
 export function inMemoryConcurrencyLeaseCountForTests(key?: string) {
   const now = Date.now();
@@ -867,6 +980,7 @@ export function inMemoryConcurrencyLeaseCountForTests(key?: string) {
 
 export function resetInMemoryRateLimitForTests() {
   leaseStores.clear();
+  slotStores.clear();
   scopeStores.clear();
   cooldownUntil = 0;
   consecutiveFailures = 0;

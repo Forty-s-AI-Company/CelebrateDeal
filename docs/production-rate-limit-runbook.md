@@ -170,6 +170,7 @@ Production：
 8. **其他 scope 都要明確列在 `FALLBACK_RATE_LIMIT_SCOPES`**：`src/lib/rate-limit.test.ts` 會掃出所有呼叫點的 scope，沒有歸類就測試失敗；執行時兩邊都沒列的 scope 一律當成故障時拒絕。格式不是小寫英數與 `-` 的 key 前綴，告警與記憶體一律記為 `unknown`。平台財務操作目前沒有呼叫 `checkRateLimit`，不受影響。
 9. **備援時只剩 IP 層、沒有第二層的 scope**：登入、MFA 驗證、magic link、重設密碼信、Email 驗證信、成員邀請在 PostgreSQL 還有以帳號計數的第二層，故障時不受影響。下面這些沒有第二層，故障期間上限會變成「上限 × 執行個體數」，我們接受這個取捨，因為擋下它們等於整個報名與結帳停擺：
    - `form-submissions`、`form-submissions-session`、`form-submission-verification`：公開報名。報名會寄確認信或驗證信給填寫的 Email，故障期間可能被用來多寄信；每個信箱的驗證信仍有 PostgreSQL 的每日上限（A7-02），寄信額度也有服務商上限。
+   - `form-submissions-unverified`、`form-submissions-verified`（A20-01）：有設定 Turnstile 時，沒有通過真人驗證的報名改走的嚴格額度（每個來源、每張表單 10 分鐘 5 筆不同的報名），以及通過者的重送紀錄。用 `claimIdempotentSlot`：同一筆報名重送不重複扣額度；key 只有表單 id 與來源位址，成員是雜湊值。Upstash 故障時同樣在執行個體記憶體計數，不會擋下全部報名。
    - `consultation-booking-source`、`consultation-booking`：公開預約。先以來源計數（每 15 分鐘 20 次），通過才以場次計數，所以單一來源無法靠不同的場次 id 灌出大量 key。
    - `checkout`、`checkout-admission`、`checkout-discount-code`、`checkout-recovery`：結帳。金額一律以伺服器紀錄為準，濫用的影響是多建待付款訂單，不會改變金額；折扣碼猜測仍有 PostgreSQL 的猜測上限。
    - `registration-retry-draft`：報名重試草稿。
