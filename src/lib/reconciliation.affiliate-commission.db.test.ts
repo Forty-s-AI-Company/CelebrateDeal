@@ -121,7 +121,8 @@ describe("affiliate commission reconciliation: only a missing commission that is
 
     const refunded = await checkout(t, "course");
     await db.paymentTransaction.update({ where: { id: refunded.id }, data: { status: "refunded", refundedAmountCents: PRICE } });
-    await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: refunded.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic" } });
+    // Clearly before the paid notice: created in the same millisecond, the order could not be told.
+    await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: refunded.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic", createdAt: new Date(Date.now() - 1_000) } });
     await expect(check(refunded, { process: false })).resolves.toMatchObject({ result: { status: "pass", expected: "none" } });
   });
 
