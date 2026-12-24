@@ -64,10 +64,11 @@ export function parseAdminCommissionFilters(raw: { q?: RawValue; by?: RawValue; 
 }
 
 /** This page's URL; the path is fixed and `error` / `result` are codes chosen by the server. */
-export function adminAffiliateCommissionsHref(filters: Partial<AdminCommissionFilters> = {}, message: { error?: string; result?: string } = {}) {
+export function adminAffiliateCommissionsHref(filters: Partial<AdminCommissionFilters> = {}, message: { error?: string; result?: string; commission?: string } = {}) {
   const params = new URLSearchParams();
   if (message.error) params.set("error", message.error);
   if (message.result) params.set("result", message.result);
+  if (message.commission) params.set("commission", message.commission);
   if (filters.query) params.set("q", filters.query);
   if (filters.field && filters.field !== "vendor") params.set("by", filters.field);
   if (filters.month) params.set("month", filters.month);
@@ -77,8 +78,17 @@ export function adminAffiliateCommissionsHref(filters: Partial<AdminCommissionFi
   return `${ADMIN_AFFILIATE_COMMISSIONS_PATH}${search ? `?${search}` : ""}`;
 }
 
+export const COMMISSION_VOID_REASON_MAX_LENGTH = 500;
+
+/** The trimmed reason, or null when it is too short or too long to be kept as the audit reason. */
+export function parseCommissionVoidReason(value: string) {
+  const reason = value.trim();
+  return [...reason].length >= 2 && reason.length <= COMMISSION_VOID_REASON_MAX_LENGTH ? reason : null;
+}
+
 /** `?error=` codes of voidAffiliateCommissionAction, shown by the dashboard and by the list. */
 export const COMMISSION_VOID_ERROR_MESSAGES = {
+  void_reason: "請填寫原因（去掉前後空白後 2 到 500 個字）。系統沒有做任何變更。",
   commission: "這筆聯盟佣金已作廢或找不到，系統沒有做任何變更。",
   already_reversed: "這筆已付款的聯盟佣金餘額已經是 0（先前已作廢、退款或拒付沖回），系統沒有重複沖回，也沒有做任何變更。",
   conflict: "同時有其他出款或退款正在處理這筆聯盟佣金，作廢沒有完成、也沒有寫入任何資料；請重新整理頁面後再試一次。",
@@ -97,14 +107,37 @@ export type AdminCommissionRow = {
   /** Ledger balance; null when the commission has no ledger entry, so its balance is unknown, not 0. */
   balanceCents: number | null;
   status: AffiliateCommissionStatus;
+  /** An unresolved chargeback: the action refuses the void until it ends. */
+  hasOpenDispute: boolean;
   createdAt: Date;
 };
 
 type Db = Pick<PrismaClient, "$queryRaw">;
 
-/** Same rule as voidAffiliateCommissionAction: never twice, and a paid row only while it has a balance to reverse. */
-export function canVoidAdminCommission(row: Pick<AdminCommissionRow, "status" | "balanceCents">) {
+/** Same rule as voidAffiliateCommissionAction: never twice, never during a chargeback, and a paid row only while it has a balance to reverse. */
+export function canVoidAdminCommission(row: Pick<AdminCommissionRow, "status" | "balanceCents" | "hasOpenDispute">) {
+  if (row.hasOpenDispute) return false;
   return row.status === "paid" ? (row.balanceCents ?? 0) > 0 : row.status !== "void";
+}
+
+/**
+ * Whether a commission has a chargeback without an outcome: the rule of
+ * commissionLedgerPayableState (hasOpenDispute) as SQL. For display only; the
+ * void checks again inside its own transaction.
+ */
+export function openCommissionDisputeSql(vendorId: Prisma.Sql, commissionId: Prisma.Sql) {
+  return Prisma.sql`EXISTS (
+    SELECT 1 FROM "AffiliateCommissionLedgerEntry" opened
+    WHERE opened."vendorId" = ${vendorId} AND opened."affiliateCommissionId" = ${commissionId}
+      AND opened."entryType"::text = 'dispute_opened'
+      AND NOT EXISTS (
+        SELECT 1 FROM "AffiliateCommissionLedgerEntry" ended
+        WHERE ended."vendorId" = opened."vendorId" AND ended."affiliateCommissionId" = opened."affiliateCommissionId"
+          AND ended."entryType"::text IN ('dispute_released', 'dispute_lost')
+          AND ended."providerName" = opened."providerName"
+          AND ended."disputeCaseId" IS NOT DISTINCT FROM opened."disputeCaseId"
+      )
+  )`;
 }
 
 /** The text as a literal LIKE pattern fragment: `%`, `_` and `\` match themselves. */
@@ -168,7 +201,8 @@ export async function listAdminAffiliateCommissions(db: Db, filters: AdminCommis
     )
     SELECT p."id", v."name" AS "vendorName", a."name" AS "affiliateName",
       COALESCE(p."referralCode", a."code") AS "code", p."orderNumber", p."monthKey",
-      p."commissionAmountCents", ledger."balanceCents", p."status"::text AS "status", p."createdAt"
+      p."commissionAmountCents", ledger."balanceCents", p."status"::text AS "status",
+      ${openCommissionDisputeSql(Prisma.sql`p."vendorId"`, Prisma.sql`p."id"`)} AS "hasOpenDispute", p."createdAt"
     FROM paged p
     JOIN "Vendor" v ON v."id" = p."vendorId"
     LEFT JOIN "Affiliate" a ON a."vendorId" = p."vendorId" AND a."id" = p."affiliateId"
@@ -179,6 +213,31 @@ export async function listAdminAffiliateCommissions(db: Db, filters: AdminCommis
     ) ledger ON TRUE
     ORDER BY p."createdAt" DESC, p."id" DESC`);
   return { rows, ...result };
+}
+
+/** `?result=` codes of voidAffiliateCommissionAction, each with the state the commission must be in afterwards. */
+export const COMMISSION_VOID_RESULTS = {
+  voided: "void",
+  voided_without_entry: "void",
+  reversed: "paid",
+} as const satisfies Record<string, AffiliateCommissionStatus>;
+export type CommissionVoidResult = keyof typeof COMMISSION_VOID_RESULTS;
+
+/**
+ * Which commission a success message is about. The id comes from the URL, so
+ * a commission that is not in the state the result claims is not named.
+ */
+export async function findVoidedCommission(db: Pick<PrismaClient, "affiliateCommission">, id: string, result: CommissionVoidResult) {
+  const commission = await db.affiliateCommission.findFirst({
+    where: { id, status: COMMISSION_VOID_RESULTS[result] },
+    select: { monthKey: true, referralCode: true, vendor: { select: { name: true } }, affiliate: { select: { name: true, code: true } } },
+  });
+  if (!commission) return null;
+  return {
+    vendorName: commission.vendor.name,
+    affiliateName: commission.affiliate?.name ?? commission.referralCode ?? "未綁定推廣者",
+    monthKey: commission.monthKey,
+  };
 }
 
 export type TransferredClosureRow = {

@@ -11,6 +11,8 @@ import {
   adminAffiliateCommissionsHref,
   canVoidAdminCommission,
   COMMISSION_VOID_ERROR_MESSAGES,
+  COMMISSION_VOID_RESULTS,
+  findVoidedCommission,
   listAdminAffiliateCommissions,
   listTransferredClosures,
   parseAdminCommissionFilters,
@@ -18,18 +20,20 @@ import {
   TRANSFERRED_CLOSURES_ANCHOR,
   type AdminCommissionFilters,
   type AdminCommissionRow,
+  type CommissionVoidResult,
 } from "@/lib/admin-affiliate-commissions";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { statusLabel } from "@/lib/status-labels";
 
-const FIELD_LABELS = { vendor: "商家名稱", affiliate: "推廣者名稱或推廣碼", order: "訂單編號（完整）" } as const;
+const FIELD_LABELS = { vendor: "商家名稱或代稱", affiliate: "推廣者名稱或推廣碼", order: "訂單編號（完整）" } as const;
 /** Fixed codes for ?result=; anything else shows nothing. */
-const RESULT_MESSAGES = new Map<string, string>([
-  ["voided", "已作廢這筆聯盟佣金並寫入沖回紀錄，推廣者不會收到這筆錢；如果它已列入待出款，出款金額也已重算。"],
-  ["reversed", "已沖回這筆已付款佣金的帳目。已付款的出款紀錄沒有改動，錢也不會自動收回。"],
-]);
+const RESULT_MESSAGES: Record<CommissionVoidResult, string> = {
+  voided: "已作廢這筆聯盟佣金並寫入沖回紀錄，推廣者不會收到這筆錢；如果它已列入待出款，出款金額也已重算。",
+  voided_without_entry: "已作廢這筆聯盟佣金，推廣者不會收到這筆錢。作廢前帳目餘額是 0 或沒有帳目，沒有金額可以沖回，所以沒有新增沖回紀錄。",
+  reversed: "已沖回這筆已付款佣金的帳目。已付款的出款紀錄沒有改動，錢也不會自動收回。",
+};
 
 const FIELD_CLASS = "h-11 w-full rounded-md border border-border bg-white px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700";
 const PAGE_LINK_CLASS = "inline-flex min-h-11 items-center rounded-md border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700";
@@ -93,6 +97,25 @@ function ReturnFields({ filters }: { filters: AdminCommissionFilters }) {
   );
 }
 
+/** A normally paid commission keeps its full ledger amount, so a paid row must not read as money still owed. */
+function LedgerAmount({ row }: { row: AdminCommissionRow }) {
+  const paid = row.status === "paid";
+  return (
+    <div>
+      <dt className="text-xs text-slate-500">{paid ? "帳上已付金額（扣除退款後）" : "目前剩餘餘額"}</dt>
+      <dd className="font-semibold tabular-nums text-slate-950">{row.balanceCents === null ? "尚無帳目" : formatCurrency(row.balanceCents)}</dd>
+      {row.balanceCents === null ? <dd className="text-xs text-orange-800">金額待確認，不是 0 元</dd> : null}
+      {paid && row.balanceCents ? <dd className="text-xs text-slate-600">已付清，不是未付金額</dd> : null}
+    </div>
+  );
+}
+
+function blockedVoidText(row: AdminCommissionRow) {
+  if (row.status === "void") return "已作廢，不能再操作。";
+  if (row.hasOpenDispute) return "拒付處理中，暫時不能作廢。";
+  return "已付款，帳目餘額已經是 0，沒有可沖回的金額。";
+}
+
 function CommissionItem({ row, filters }: { row: AdminCommissionRow; filters: AdminCommissionFilters }) {
   const name = row.affiliateName ?? row.code ?? "未綁定推廣者";
   return (
@@ -105,7 +128,7 @@ function CommissionItem({ row, filters }: { row: AdminCommissionRow; filters: Ad
         <p className="mt-1 text-sm text-slate-600 [overflow-wrap:anywhere]">{row.vendorName}</p>
         <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 text-sm sm:grid-cols-3 2xl:grid-cols-6">
           <div><dt className="text-xs text-slate-500">原始佣金</dt><dd className="font-semibold tabular-nums text-slate-950">{formatCurrency(row.commissionAmountCents)}</dd></div>
-          <div><dt className="text-xs text-slate-500">目前剩餘餘額</dt><dd className="font-semibold tabular-nums text-slate-950">{row.balanceCents === null ? "尚無帳目" : formatCurrency(row.balanceCents)}</dd></div>
+          <LedgerAmount row={row} />
           <div><dt className="text-xs text-slate-500">入帳月份</dt><dd className="tabular-nums text-slate-700">{row.monthKey}</dd></div>
           <div><dt className="text-xs text-slate-500">推廣碼</dt><dd className="font-mono text-slate-700 [overflow-wrap:anywhere]">{row.code ?? "—"}</dd></div>
           <div><dt className="text-xs text-slate-500">訂單編號</dt><dd className="text-slate-700 [overflow-wrap:anywhere]">{row.orderNumber ?? "—"}</dd></div>
@@ -115,7 +138,7 @@ function CommissionItem({ row, filters }: { row: AdminCommissionRow; filters: Ad
       {canVoidAdminCommission(row) ? (
         <VoidAffiliateCommissionForm commission={{ id: row.id, status: row.status, label: name }}><ReturnFields filters={filters} /></VoidAffiliateCommissionForm>
       ) : (
-        <p className="text-sm text-slate-500">{row.status === "void" ? "已作廢，不能再操作。" : "已付款，帳目餘額已經是 0，沒有可沖回的金額。"}</p>
+        <p className="text-sm text-slate-500">{blockedVoidText(row)}</p>
       )}
     </li>
   );
@@ -153,13 +176,14 @@ export default async function AdminAffiliateCommissionsPage({ searchParams }: {
   await requireFinanceAdmin();
   const params = await searchParams;
   const requested = parseAdminCommissionFilters(params);
-  const { error, result } = params;
+  const { error, result, commission } = params;
   const errorMessage = typeof error === "string" && Object.hasOwn(COMMISSION_VOID_ERROR_MESSAGES, error)
     ? COMMISSION_VOID_ERROR_MESSAGES[error as keyof typeof COMMISSION_VOID_ERROR_MESSAGES]
     : null;
-  const resultMessage = !error && typeof result === "string" ? RESULT_MESSAGES.get(result) ?? null : null;
+  const resultCode = !error && typeof result === "string" && Object.hasOwn(COMMISSION_VOID_RESULTS, result) ? result as CommissionVoidResult : null;
   const db = getDb();
   // Read in order: staging's Transaction Pooler has one connection (see the dashboard page).
+  const voided = resultCode && typeof commission === "string" ? await findVoidedCommission(db, commission, resultCode) : null;
   const list = await listAdminAffiliateCommissions(db, requested);
   const closures = await listTransferredClosures(db);
   const filters = { ...requested, page: list.page };
@@ -169,13 +193,18 @@ export default async function AdminAffiliateCommissionsPage({ searchParams }: {
     <>
       <PageHeader
         title="聯盟佣金查詢"
-        description="搜尋所有商家的聯盟佣金，查看目前剩餘餘額，必要時作廢。不含平台推薦佣金與課程佣金。"
+        description="搜尋所有商家的聯盟佣金，查看帳目金額，必要時作廢。不含平台推薦佣金與課程佣金。"
         action={<Link href="/admin/billing/dashboard" className="text-sm font-semibold text-primary hover:underline">← 返回財務總覽</Link>}
       />
       {errorMessage ? <p role="alert" className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{errorMessage}</p> : null}
-      {resultMessage ? <p role="status" className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800">{resultMessage}</p> : null}
+      {resultCode ? (
+        <p role="status" className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800 [overflow-wrap:anywhere]">
+          {voided ? `${voided.vendorName} · ${voided.affiliateName} · ${voided.monthKey}：` : ""}{RESULT_MESSAGES[resultCode]}
+        </p>
+      ) : null}
       <p className="mb-6 rounded-md bg-orange-50 px-3 py-2 text-sm text-orange-950">
         待核准、已核准、已鎖帳的佣金是推廣者應得的錢，作廢等於不付。商家的出款卡住時，請先確認這筆佣金本身是否有問題，不要為了讓出款結案而作廢正常的佣金。
+        已付款的佣金是已經付清的錢，不是未付金額；正常付清的不需要作廢。只有付錯、重複付款或不該成立時才沖回，沖回後不能復原，也不會把錢收回來。
       </p>
       {closures.total > 0 ? (
         <p className="mb-6"><a href={`#${TRANSFERRED_CLOSURES_ANCHOR}`} className="text-sm font-semibold text-primary hover:underline">查看商家回報已轉帳、但佣金已沖回的出款（{closures.total} 筆）</a></p>

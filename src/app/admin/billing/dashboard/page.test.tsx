@@ -82,7 +82,9 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain("bg-orange-700");
     expect(html).toContain("推廣夥伴");
     expect(html).toContain("作廢佣金");
-    expect(html).toContain("正在作廢聯盟佣金並寫入沖回紀錄");
+    expect(html).toContain("正在作廢聯盟佣金，請勿重複送出。");
+    // The reason is required here as on the commission list.
+    expect(html).toMatch(/<input required=""[^>]*aria-label="作廢「推廣夥伴」佣金的原因（必填）"[^>]*name="reason"/u);
     expect(html).toContain("確認作廢這筆聯盟佣金");
     // A20-07: the confirmation says what a void costs, and older commissions are reachable.
     expect(html).toContain("作廢等於不付這筆錢，推廣者不會收到這筆佣金");
@@ -115,10 +117,18 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).not.toContain("Retry");
   });
 
+  it("offers no void while a chargeback on the commission is unresolved", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "commission-1", referralCode: "REF-1", monthKey: "2026-07", commissionAmountCents: 500, vendorName: "示範商家", affiliateName: "推廣夥伴", status: "locked", hasOpenDispute: true }]);
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
+    expect(html).toContain("拒付處理中，暫時不能作廢");
+    expect(html).not.toContain("作廢佣金");
+  });
+
   // A17 MINOR-1: every ?error= code the dashboard's own actions return with.
   it.each([
     ["commission", "billing-dashboard-error-commission", "這筆聯盟佣金已作廢或找不到"],
     ["conflict", "billing-dashboard-error-conflict", "同時有其他出款或退款正在處理這筆聯盟佣金"],
+    ["void_reason", "billing-dashboard-error-void-reason", "請填寫原因"],
     ["already_reversed", "billing-dashboard-error-already-reversed", "這筆已付款的聯盟佣金餘額已經是 0"],
     ["dispute_open", "billing-dashboard-error-dispute-open", "這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理。"],
     ["webhook", "billing-dashboard-error-webhook", "找不到這筆系統通知事件"],

@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import Link from "next/link";
 import { AlertTriangle, Banknote, ReceiptText, ShieldCheck, WalletCards } from "lucide-react";
 import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
@@ -7,7 +8,7 @@ import { VoidAffiliateCommissionForm } from "@/components/billing/void-affiliate
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
-import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES } from "@/lib/admin-affiliate-commissions";
+import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, openCommissionDisputeSql } from "@/lib/admin-affiliate-commissions";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -55,6 +56,7 @@ type RecentCommissionReadModel = {
   referralCode: string | null;
   monthKey: string;
   commissionAmountCents: number;
+  hasOpenDispute: boolean;
   vendorName: string;
   affiliateName: string | null;
   status: string;
@@ -118,7 +120,8 @@ export default async function AdminBillingDashboardPage({
       commission."commissionAmountCents",
       vendor."name" AS "vendorName",
       affiliate."name" AS "affiliateName",
-      commission."status"::text AS "status"
+      commission."status"::text AS "status",
+      ${openCommissionDisputeSql(Prisma.sql`commission."vendorId"`, Prisma.sql`commission."id"`)} AS "hasOpenDispute"
     FROM public."AffiliateCommission" AS commission
     INNER JOIN public."Vendor" AS vendor ON vendor."id" = commission."vendorId"
     LEFT JOIN public."Affiliate" AS affiliate ON affiliate."id" = commission."affiliateId"
@@ -265,7 +268,9 @@ export default async function AdminBillingDashboardPage({
                     <p className="font-bold text-slate-950">{formatCurrency(commission.commissionAmountCents)}</p>
                   </div>
                   <div className="mt-3">
-                    <VoidAffiliateCommissionForm commission={{ id: commission.id, status: commission.status, label: commission.affiliateName ?? commission.referralCode ?? "未綁定推廣者" }} />
+                    {commission.hasOpenDispute
+                      ? <p className="text-sm text-slate-500">拒付處理中，暫時不能作廢。</p>
+                      : <VoidAffiliateCommissionForm commission={{ id: commission.id, status: commission.status, label: commission.affiliateName ?? commission.referralCode ?? "未綁定推廣者" }} />}
                   </div>
                 </div>
               ))}

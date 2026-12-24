@@ -5,11 +5,12 @@ import {
   ADMIN_COMMISSION_PAGE_SIZE,
   adminAffiliateCommissionsHref,
   canVoidAdminCommission,
+  findVoidedCommission,
   listAdminAffiliateCommissions,
   listTransferredClosures,
   parseAdminCommissionFilters,
 } from "@/lib/admin-affiliate-commissions";
-import { appendCommissionLedgerEntry } from "@/lib/affiliate-commission-accounting";
+import { appendCommissionLedgerEntry, appendDisputeLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { getDb } from "@/lib/db";
 
 // The list is platform-wide and the append-only ledger keeps this file's rows
@@ -81,11 +82,51 @@ describe("platform finance commission list (PostgreSQL)", () => {
     const { rows } = await listAdminAffiliateCommissions({ $queryRaw: spy } as never, parseAdminCommissionFilters({ q: small.vendor.slug }));
     expect(spy).toHaveBeenCalledTimes(2);
     expect(rows).toEqual([
-      { id: refunded.id, vendorName: small.vendor.name, affiliateName: small.affiliate.name, code: small.affiliate.code, orderNumber: refunded.orderNumber, monthKey: "2026-05", commissionAmountCents: 1_000, balanceCents: 500, status: "locked", createdAt: new Date(base + 3_000) },
+      { id: refunded.id, vendorName: small.vendor.name, affiliateName: small.affiliate.name, code: small.affiliate.code, orderNumber: refunded.orderNumber, monthKey: "2026-05", commissionAmountCents: 1_000, balanceCents: 500, status: "locked", hasOpenDispute: false, createdAt: new Date(base + 3_000) },
       expect.objectContaining({ id: zero.id, status: "paid", balanceCents: 0 }),
       expect.objectContaining({ id: unknown.id, balanceCents: null }),
     ]);
     expect(rows.map(canVoidAdminCommission)).toEqual([true, false, true]);
+  });
+
+  it("marks an unresolved chargeback exactly like the void action does", async () => {
+    const at = await shop("Dispute");
+    const row = await commission(at, "disputed", { status: "locked", ledger: [1_000] });
+    const dispute = (entryType: "dispute_opened" | "dispute_released" | "dispute_lost", disputeCaseId: string, providerName = "payuni") => appendDisputeLedgerEntry(db, {
+      vendorId: at.vendor.id, affiliateCommissionId: row.id, entryType, disputeCaseId, providerName, eventIdentity: `${entryType}-${providerName}-${disputeCaseId}-${token}`, occurredAt: new Date(base),
+    });
+    const expectOpen = async (open: boolean) => {
+      const [listed] = (await list({ q: at.vendor.slug })).rows;
+      expect(listed!.hasOpenDispute).toBe(open);
+      expect(canVoidAdminCommission(listed!)).toBe(!open);
+      expect((await commissionLedgerPayableState(db, at.vendor.id, row.id)).hasOpenDispute).toBe(open);
+    };
+    await expectOpen(false);
+    await dispute("dispute_opened", "case-1");
+    await expectOpen(true);
+    // Another case, and the same case id at another provider, are separate.
+    await dispute("dispute_opened", "case-2");
+    await dispute("dispute_opened", "case-1", "demo");
+    await dispute("dispute_released", "case-1");
+    await expectOpen(true);
+    await dispute("dispute_released", "case-2");
+    await expectOpen(true);
+    await dispute("dispute_released", "case-1", "demo");
+    await expectOpen(false);
+  });
+
+  it("names a voided commission only when it is in the state the result claims", async () => {
+    const at = await shop("Named");
+    const pending = await commission(at, "named-pending");
+    const done = await commission(at, "named-void", { status: "void" });
+    const paid = await commission(at, "named-paid", { status: "paid" });
+    const named = { vendorName: at.vendor.name, affiliateName: at.affiliate.name, monthKey: "2026-05" };
+    expect(await findVoidedCommission(db, done.id, "voided")).toEqual(named);
+    expect(await findVoidedCommission(db, done.id, "voided_without_entry")).toEqual(named);
+    expect(await findVoidedCommission(db, paid.id, "reversed")).toEqual(named);
+    expect(await findVoidedCommission(db, pending.id, "voided")).toBeNull();
+    expect(await findVoidedCommission(db, done.id, "reversed")).toBeNull();
+    expect(await findVoidedCommission(db, `missing-${token}`, "voided")).toBeNull();
   });
 
   it("finds a commission by vendor, by affiliate, by current or recorded code, and by exact order number", async () => {
@@ -124,7 +165,7 @@ describe("platform finance commission list (PostgreSQL)", () => {
 });
 
 describe("payouts closed after the merchant reported a transfer (PostgreSQL)", () => {
-  it("lists only closures answered 已經轉帳, with the newest exported net amount", async () => {
+  it("lists only closures answered 已經轉帳", async () => {
     const at = await shop("Closed");
     const payout = async (monthKey: string, exportedTransfer: string | null, reason: string) => {
       const created = await db.affiliatePayout.create({ data: { vendorId: at.vendor.id, affiliateId: at.affiliate.id, monthKey, status: "void", outcomeReason: reason } });
