@@ -438,7 +438,7 @@ export function CommerceCheckoutForm({
         });
         if (!admissionResponse.ok) {
           setPhase("error");
-          setMessage(checkoutErrorMessage(admissionResponse.status, await readCheckoutErrorCode(admissionResponse)));
+          setMessage(refusalMessage(admissionResponse.status, await readCheckoutErrorCode(admissionResponse)));
           return;
         }
         const parsedAdmission = CommerceCheckoutAdmissionResponseSchema.safeParse(await admissionResponse.json());

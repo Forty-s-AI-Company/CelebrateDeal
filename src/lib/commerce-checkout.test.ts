@@ -145,6 +145,17 @@ describe("commerce checkout contract", () => {
     expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
   });
 
+  it.each([
+    ["CHECKOUT_PAID", "已付款"],
+    ["CHECKOUT_FINISHED", "已結束"],
+  ])("keeps the identity of an ended order (%s) and says to reload for another purchase (A20-06 review m-2)", async (code, text) => {
+    expect(await readCheckoutErrorCode(new Response(JSON.stringify({ error: "x", code })))).toBe(code);
+    expect(checkoutErrorMessage(409, code)).toContain(text);
+    expect(checkoutErrorMessage(409, code)).toContain("重新整理");
+    expect(checkoutErrorMessage(409, code)).not.toContain("售完");
+    expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
+  });
+
   it("retains one checkout identity across ambiguous server failures", () => {
     expect(shouldDiscardCheckoutAdmission(500)).toBe(false);
     expect(shouldDiscardCheckoutAdmission(502)).toBe(false);

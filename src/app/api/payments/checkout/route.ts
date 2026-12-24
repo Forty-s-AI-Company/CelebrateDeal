@@ -52,8 +52,8 @@ import {
   parseCustomCheckoutFields,
   validateCustomCheckoutAnswers,
 } from "@/lib/commerce-custom-checkout";
-import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
-import { loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
+import { CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import {
   CheckoutIdempotencyConflictError,
@@ -127,6 +127,7 @@ const existingCheckoutInclude = {
     select: {
       id: true,
       vendorId: true,
+      status: true,
       checkoutIdempotencyKey: true,
       checkoutIdentityHash: true,
       totalAmountCents: true,
@@ -839,14 +840,13 @@ async function existingCheckoutResponse({
 
   const checkoutSession = storedCheckoutSession(transaction.metadata);
   if (transaction.status !== "pending") {
-    return NextResponse.json({ error: "Checkout request already finished" }, { status: 409 });
+    return endedCheckoutResponse(transaction.status, order);
   }
   // A20-06: past the order's deadline, or while something says it was paid,
   // the old payment form is not handed out again; the page asks for the
   // payment's state instead (the recovery API answers the same).
   if (await loadPendingCheckoutHold(getDb(), order, new Date())) {
-    return NextResponse.json({ error: "Original payment is being confirmed", code: PAYMENT_CONFIRMING_CODE },
-      { status: 409, headers: { "Cache-Control": "private, no-store" } });
+    return savedOrderRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
   }
   if (!checkoutSession || checkoutSession.provider !== transaction.providerName) {
     return NextResponse.json({ error: "Checkout already in progress" }, { status: 425 });
@@ -869,6 +869,24 @@ async function existingCheckoutResponse({
   } catch {
     return NextResponse.json({ error: "Checkout support access unavailable" }, { status: 503 });
   }
+}
+
+function savedOrderRefusal(error: string, code: string) {
+  return NextResponse.json({ error, code }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+}
+
+/**
+ * A resent checkout whose payment is no longer pending. The caller already
+ * proved the key and the buyer details of this order. An order that ended
+ * unpaid here may still have been paid (PAY-09), so that is asked first.
+ */
+async function endedCheckoutResponse(paymentStatus: string, order: { vendorId: string; id: string; status: string }) {
+  const decisions = await loadBuyerRepayDecisions(getDb(), [order], new Date());
+  if (isRepayConfirming(decisions.get(order.id))) {
+    return savedOrderRefusal("Original payment is being confirmed", PAYMENT_CONFIRMING_CODE);
+  }
+  const paid = paymentStatus === "paid" || paymentStatus === "partially_refunded";
+  return savedOrderRefusal("Checkout request already finished", paid ? CHECKOUT_PAID_CODE : CHECKOUT_FINISHED_CODE);
 }
 
 /** The caller's earlier checkout with the same vendor-scoped idempotency key, if any. */

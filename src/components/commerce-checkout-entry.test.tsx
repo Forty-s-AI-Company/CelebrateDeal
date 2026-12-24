@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutIdempotencyStorageKey,
+  readCheckoutRecoveryRecord,
   saveCheckoutRecoveryRecord,
 } from "@/lib/checkout-idempotency";
 
@@ -55,6 +56,7 @@ describe("CommerceCheckoutEntry", () => {
   });
 
   const confirming = (repurchaseAllowed?: unknown) => ({ ok: false, status: 409, json: async () => ({ error: "x", code: "PAYMENT_CONFIRMING", repurchaseAllowed }) });
+  const product = { vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" as const };
   async function openWithSavedOrder(...responses: unknown[]) {
     window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
     saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
@@ -131,6 +133,45 @@ describe("CommerceCheckoutEntry", () => {
     expect(savedKey()).toBe(key);
   });
 
+  describe("while the product has no stock, perhaps held by this very order (review m-1)", () => {
+    const terms = { vendorId: "vendor-1", productId: "product-1", productName: "原商品", fulfillmentType: "digital", customCheckoutFields: [],
+      priceCents: 1200, currency: "TWD", initialOrderBumpSelected: false, repurchaseAvailableAt: "2026-12-24T07:05:30.000Z" };
+    async function open(response: unknown, recoveryOnly: boolean) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      await act(async () => { root.render(<CommerceCheckoutEntry key={String(recoveryOnly)} current={{ ...product, recoveryOnly }} />); });
+    }
+
+    it.each([
+      ["confirming", confirming(true), "我確定還沒付款，重新購買"],
+      ["finished", finished, "確認後開始新訂單"],
+    ])("offers no purchase for a %s order and keeps its record; a reload after the stock returned does", async (_label, response, action) => {
+      window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
+      saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
+      await open(response, true);
+      expect(container.textContent).toContain("目前沒有庫存");
+      expect(container.textContent).toContain("稍後再重新整理此頁");
+      expect(container.textContent).not.toContain("重新購買");
+      expect(buttonNamed(action)).toBeUndefined();
+      expect(savedKey()).toBe(key);
+      expect(readCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname)).toMatchObject({ idempotencyKey: key });
+
+      await open(response, false);
+      await act(async () => { buttonNamed(action)!.click(); });
+      if (action.includes("重新購買")) await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+      expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
+      expect(savedKey()).toBeNull();
+    });
+
+    it("names no time to buy again on the recovered order", async () => {
+      window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
+      await open({ ok: true, status: 200, json: async () => terms }, true);
+      expect(container.querySelector('[data-recovery="true"]')).not.toBeNull();
+      expect(container.textContent).toContain("稍後再重新整理此頁");
+      for (const hidden of ["重新購買", "下午3:06"]) expect(container.textContent).not.toContain(hidden);
+      expect(savedKey()).toBe(key);
+    });
+  });
+
   describe("a recovered order the buyer entered wrong details for (A20-06 R-1)", () => {
     const terms = { vendorId: "vendor-1", productId: "product-1", productName: "原商品", fulfillmentType: "digital", customCheckoutFields: [],
       priceCents: 1200, currency: "TWD", initialOrderBumpSelected: false };
@@ -147,6 +188,16 @@ describe("CommerceCheckoutEntry", () => {
       // Only information: the order cannot be abandoned from here, and the key stays.
       expect(buttonNamed("確認後開始新訂單")).toBeUndefined();
       expect(savedKey()).toBe(key);
+    });
+
+    it("names no time for a product that is no longer sold (review n-2)", async () => {
+      window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), key);
+      saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key });
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ repurchaseAvailableAt: "2026-12-24T07:05:30.000Z" })));
+      await act(async () => { root.render(<CommerceCheckoutEntry />); });
+      expect(container.querySelector('[data-recovery="true"]')).not.toBeNull();
+      expect(container.textContent).toContain("用當時填的 Email");
+      for (const hidden of ["重新購買", "下午3:06", "稍後再重新整理"]) expect(container.textContent).not.toContain(hidden);
     });
 
     it("promises no new purchase when the server names no time for it", async () => {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 
 import { allowedPaymentUrl } from "@/lib/payment-checkout-presentation";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -153,11 +153,18 @@ export function isAllowedCheckoutDestination(value: string, currentOrigin: strin
   }
 }
 
+const SAVED_ORDER_CODES: ReadonlySet<unknown> = new Set([PAYMENT_CONFIRMING_CODE, CHECKOUT_PAID_CODE, CHECKOUT_FINISHED_CODE]);
+
+/** The server found the order of this checkout identity: dropping the identity would let the next click open a second order (A20-06). */
+function isSavedOrderCode(code: unknown): code is string {
+  return SAVED_ORDER_CODES.has(code);
+}
+
 /** 只識別白名單代碼，不把任意伺服器錯誤文字顯示給買家。 */
 export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
   try {
     const body: unknown = await response.json();
-    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || body.code === PAYMENT_CONFIRMING_CODE || isDiscountCodeErrorCode(body.code))
+    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || isSavedOrderCode(body.code) || isDiscountCodeErrorCode(body.code))
       ? body.code : undefined;
   } catch { return undefined; }
 }
@@ -165,6 +172,8 @@ export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
 export function checkoutErrorMessage(status: number, code?: string) {
   if ((status === 409 || status === 429) && isDiscountCodeErrorCode(code)) return discountCodeErrorMessage(code);
   if (status === 409 && code === PAYMENT_CONFIRMING_CODE) return "正在確認原訂單的付款結果，請先不要重複付款。請重新整理此頁查看付款狀態；有疑問請先聯絡客服。";
+  if (status === 409 && code === CHECKOUT_PAID_CODE) return "這筆訂單已付款，不需要再付一次。請查看訂單狀態；如果想另外再買一次，請重新整理此頁。";
+  if (status === 409 && code === CHECKOUT_FINISHED_CODE) return "原訂單已結束，這次沒有建立新訂單。請先查看訂單狀態，避免重複付款；如果還沒付款、想再買，請重新整理此頁。";
   if (status === 409 && code === "POST_PURCHASE_UNAVAILABLE") return "加購優惠已變更或原訂單權益已失效。請先查看原訂單與待付款加購訂單，避免重複付款。";
   if (status === 409 && code === "FLASH_SALE_UNAVAILABLE") return "快閃優惠已變更、結束或綁定先前訂單。請先確認原訂單狀態；若尚未建立訂單，請返回直播重新確認優惠。";
   if (status === 409 && code === "LIVE_VOUCHER_ALREADY_USED") return "優惠券已綁定先前訂單。請先確認原訂單付款狀態，或聯絡商家協助；重新整理不會解除綁定。";
@@ -193,6 +202,6 @@ export function recoveryErrorMessage(status: number, code?: string) {
 export function shouldDiscardCheckoutAdmission(status: number, code?: string) {
   // A refused discount code rolled the whole order back; the buyer can fix or
   // remove the code and submit again with the same admission.
-  // While the original payment is being confirmed the identity is what stops a second order (A20-06).
-  return status === 409 && code !== PAYMENT_CONFIRMING_CODE && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
+  // Once the server named the saved order, the identity is what stops a second one.
+  return status === 409 && !isSavedOrderCode(code) && code !== "LIVE_VOUCHER_ALREADY_USED" && code !== "POST_PURCHASE_UNAVAILABLE" && !isDiscountCodeErrorCode(code);
 }

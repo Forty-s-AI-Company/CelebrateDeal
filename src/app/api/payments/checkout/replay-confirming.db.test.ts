@@ -6,6 +6,7 @@ import { POST as recoverCheckout } from "@/app/api/payments/checkout/recovery/ro
 import { POST as checkout } from "@/app/api/payments/checkout/route";
 import { CHECKOUT_ADMISSION_COOKIE } from "@/lib/checkout-admission";
 import { getDb } from "@/lib/db";
+import { REPAY_CONFIRMATION_WINDOW_MS } from "@/lib/buyer-repay-guard";
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
 import { MANUAL_RECONCILIATION_EVENT_TYPE, MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
 
@@ -137,7 +138,29 @@ describe("resending a checkout whose payment page may no longer be paid (A20-06,
     // The buyer sees the same answer before and after the release job ran.
     await releaseExpiredInventoryReservations(500, new Date());
     expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: a.payment.id } })).status).toBe("expired");
-    expect((await a.recover()).body).toMatchObject({ code: "PAYMENT_CONFIRMING", repurchaseAllowed: true });
+    await expectConfirming(a, true);
+  });
+
+  it("names a finished order once nothing is left to confirm, so the buyer is sent to the page that lets them buy again (review m-2)", async () => {
+    const a = await pendingPayUniCheckout("a");
+    await passDeadline(a);
+    await releaseExpiredInventoryReservations(500, new Date());
+    await expectConfirming(a, true);
+    const longAgo = new Date(Date.now() - 2 * REPAY_CONFIRMATION_WINDOW_MS);
+    await db.inventoryReservation.update({ where: { paymentTransactionId: a.payment.id }, data: { expiresAt: longAgo, releasedAt: longAgo } });
+    const finished = await a.submit();
+    expect({ status: finished.status, body: await finished.json() }).toEqual({ status: 409, body: { error: "Checkout request already finished", code: "CHECKOUT_FINISHED" } });
+    // The page then offers a new order: a refusal without the confirming code.
+    expect(await a.recover()).toMatchObject({ status: 409, body: { error: "Checkout request already finished" } });
+
+    const b = await pendingPayUniCheckout("b");
+    const order = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: b.vendor.id } });
+    await db.$transaction([
+      db.paymentTransaction.update({ where: { id: b.payment.id }, data: { status: "paid" } }),
+      db.commerceOrder.update({ where: { id: order.id }, data: { status: "paid", paidAt: new Date(), paidAmountCents: PRICE_CENTS } }),
+    ]);
+    const paid = await b.submit();
+    expect({ status: paid.status, body: await paid.json() }).toEqual({ status: 409, body: { error: "Checkout request already finished", code: "CHECKOUT_PAID" } });
   });
 
   it("never hands out the form again once a paid notification waits, before or after the deadline, and only for that tenant", async () => {

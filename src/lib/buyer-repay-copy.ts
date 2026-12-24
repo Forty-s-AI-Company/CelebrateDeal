@@ -6,6 +6,14 @@
 /** Code of the 409 the checkout recovery API answers while the original payment is being confirmed. */
 export const PAYMENT_CONFIRMING_CODE = "PAYMENT_CONFIRMING";
 
+/**
+ * Codes of the 409 the checkout API answers when a resent checkout is over and
+ * nothing is left to confirm. The browser keeps the saved order for both: the
+ * reloaded page shows it and offers a new purchase only on purpose (A20-06 m-2).
+ */
+export const CHECKOUT_PAID_CODE = "CHECKOUT_PAID";
+export const CHECKOUT_FINISHED_CODE = "CHECKOUT_FINISHED";
+
 /** Code of the 409 the post-purchase offer API answers once the add-on can no longer be bought. */
 export const ADD_ON_ENDED_CODE = "ADD_ON_ENDED";
 
@@ -22,6 +30,9 @@ export const REPURCHASE_CONFIRM_TITLE = "確定還沒有付款嗎？";
 export const REPURCHASE_CONFIRM_MESSAGE =
   "如果你已經付款，重新購買會重複付款。已付款或不確定時，請先聯絡客服確認。";
 export const REPURCHASE_CONFIRM_LABEL = "還沒付款，重新購買";
+/** Instead of a new purchase while the product has no stock: the buyer's own unpaid order may still hold it (A20-06 m-1). */
+export const STOCK_HELD_MESSAGE =
+  "這個商品目前沒有庫存，可能是原訂單的保留還沒釋放。如果還沒付款、想再買，請稍後再重新整理此頁，有庫存時就能購買。";
 /** Shown with the retry link of an expired order once the confirmation window has passed. */
 export const REPAY_AFTER_EXPIRY_CAUTION = "若你已完成付款，請先聯絡我們確認，不要重複付款。";
 /** Shown on the paid source order instead of the add-on link while its earlier add-on payment is being confirmed. */
