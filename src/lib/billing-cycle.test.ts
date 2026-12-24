@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   invoiceUpdateMany: vi.fn(),
   reconciliationFindFirstInTransaction: vi.fn(),
   upsertUsageSnapshot: vi.fn(),
+  writeAuditLogInTransaction: vi.fn(),
   transaction: vi.fn(),
   StreamUsageReconciliationRequiredError: class StreamUsageReconciliationRequiredError extends Error {
     readonly code = "stream_reconciliation_required";
@@ -52,6 +53,7 @@ vi.mock("@/lib/db", () => ({
   }),
 }));
 vi.mock("@/lib/usage-estimation", () => ({ upsertUsageSnapshot: mocks.upsertUsageSnapshot }));
+vi.mock("@/lib/audit", () => ({ writeAuditLogInTransaction: mocks.writeAuditLogInTransaction }));
 vi.mock("@/lib/settlement-period", () => ({
   assertSettlementInputsUnchanged: mocks.assertSettlementInputsUnchanged,
   settleNetPayable: mocks.settleNetPayable,
@@ -61,6 +63,7 @@ vi.mock("@/lib/settlement-period", () => ({
 
 import { BillingCycleError, generateSettlementForVendor } from "./billing-cycle";
 import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
+import { MissingSubscriptionError } from "@/lib/settlement-plan";
 
 const calculation = {
   subscription: { billingCycleDay: 5 },
@@ -290,16 +293,50 @@ describe("generateSettlementForVendor", () => {
     expect(mocks.invoiceUpdateMany).not.toHaveBeenCalled();
   });
 
-  it("rolls back the regeneration path when a terminal invoice amount drifts", async () => {
+  it("never changes a paid invoice whose amounts drifted: the settlement is updated and the difference audited (A20-11)", async () => {
     mocks.settlementFindUnique.mockResolvedValue(settlement);
     mocks.settlementFindUniqueInTransaction.mockResolvedValue(settlement);
-    mocks.invoiceFindUnique.mockResolvedValue({ ...invoice, status: "paid", totalCents: 2_401 });
+    const paid = { ...invoice, status: "paid", monthlyFeeCents: 900, transactionServiceFeeCents: 100, subtotalCents: 2_000, totalCents: 2_000 };
+    mocks.invoiceFindUnique.mockResolvedValue(paid);
 
+    const difference = {
+      monthlyFeeCents: { invoice: 900, calculated: 1_000 },
+      transactionServiceFeeCents: { invoice: 100, calculated: 400 },
+      subtotalCents: { invoice: 2_000, calculated: 2_400 },
+      totalCents: { invoice: 2_000, calculated: 2_400 },
+    };
     await expect(generateSettlementForVendor("vendor-1", "2026-07"))
-      .rejects.toMatchObject({ name: "BillingCycleError", code: "terminal_invoice_amount_conflict" });
+      .resolves.toMatchObject({ outcome: "terminal_unchanged", invoice: paid, invoiceDifference: difference });
 
     expect(mocks.invoiceUpsert).not.toHaveBeenCalled();
     expect(mocks.invoiceUpdate).not.toHaveBeenCalled();
+    expect(mocks.invoiceUpdateMany).not.toHaveBeenCalled();
+    // The plan's fees are the invoice's; the fees the payout deducts are the calculated ones.
+    expect(mocks.settlementUpdateMany.mock.calls[0]?.[0].data).toMatchObject({
+      monthlyFeeCents: 900, transactionServiceFeeCents: 400, paymentGatewayFeeCents: 600, payoutableAmountCents: 8_000, finalPayoutAmountCents: 8_000,
+    });
+    expect(mocks.writeAuditLogInTransaction).toHaveBeenCalledExactlyOnceWith(expect.any(Object), {
+      vendorId: "vendor-1", actorLabel: "settlement_generation", action: "settlement_paid_invoice_kept", targetType: "Settlement", targetId: settlement.id,
+      after: { monthKey: "2026-07", invoiceId: invoice.id, invoiceStatus: "paid", difference },
+    });
+  });
+
+  it("writes no invoice, and changes none, when no plan covered the month (A20-11)", async () => {
+    mocks.calculateSettlement.mockResolvedValue({ ...calculation, subscription: null });
+    for (const existing of [null, invoice, { ...invoice, status: "paid", totalCents: 1 }]) {
+      mocks.invoiceFindUnique.mockResolvedValue(existing);
+      await expect(generateSettlementForVendor("vendor-1", "2026-07")).resolves.toMatchObject({ invoice: null, invoiceDifference: null, outcome: "created" });
+    }
+    expect(mocks.invoiceUpsert).not.toHaveBeenCalled();
+    expect(mocks.invoiceUpdate).not.toHaveBeenCalled();
+    expect(mocks.invoiceUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLogInTransaction).not.toHaveBeenCalled();
+  });
+
+  it("maps a month without a plan and without money to its own code (A20-11)", async () => {
+    mocks.calculateSettlement.mockRejectedValueOnce(new MissingSubscriptionError());
+    await expect(generateSettlementForVendor("vendor-1", "2026-07")).rejects.toMatchObject({ name: "BillingCycleError", code: "missing_subscription" });
+    expect(mocks.settlementCreate).not.toHaveBeenCalled();
   });
 
   it.each(["paid", "partially_refunded", "refunded"])("only refreshes dueAt when a %s invoice has the same amounts, even before its deadline", async (status) => {

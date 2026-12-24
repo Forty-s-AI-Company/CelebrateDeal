@@ -527,10 +527,13 @@ CSRF_SECRET=<production 的 CSRF_SECRET> DATA_ENCRYPTION_KEYRING=<production 的
 
 適用於 staging 與 production 第一次部署 `20261224190000_payment_settlement_month_key` 與對應程式，以及之後把程式回滾到 A20-11 之前的情況。
 
-1. 部署開始前通知平台財務：**部署期間不要產生或鎖定月結**，並避開每月自動產生月結的排程時段。舊程式不認得 `PaymentTransaction.settlementMonthKey`，只會少算遲到的付款，不會重複算。
+1. 部署開始前通知平台財務：**部署期間不要產生或鎖定月結**，並避開每月 5 日起自動產生月結的排程（每日 01:22 台灣時間；只在 `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` 時執行，商家的帳單日預設是 5 日）。舊程式不認得 `PaymentTransaction.settlementMonthKey`，只會少算遲到的付款，不會重複算。
 2. 確認 migration 完成、所有舊版本的實例都已退場。
 3. **部署後，每一份還沒鎖定的草稿都先重新產生，再鎖定。** 部署前產生的草稿若金額已經不同，鎖定會回 `stale_settlement`，這是預期行為，重新產生即可；不要用其他方式繞過。
-4. 第一次部署後，經 owner 授權以唯讀方式執行一次 `scripts/settlement-missed-payments.ts`，處理以前漏掉的付款（`docs/domain-workflows.md`「月結鎖定後才入帳的付款」）。
+   - 有負餘額結轉的商家要從最早的未鎖定月份開始依序鎖定；順序不對會回 `carry_source_unlocked`，頁面會寫出要先鎖哪個月。
+4. **每次部署完成後都要跑一次** `scripts/settlement-missed-payments.ts`（唯讀；正式站要 owner 授權）。新舊程式並行期間少算的付款只有它找得到，其中有些只會列出差額（`explained: false`），要逐筆查。結束碼不是 0 時，依 `docs/domain-workflows.md`「月結鎖定後才入帳的付款」處理四種清單，再恢復月結操作與排程。
+5. 打開平台月結頁，看「有收款但還沒有月結」。第一次部署後，以前因為商家換方案或方案退款而沒有月結的月份會出現在這裡，逐一產生即可；沒有方案的商家只會產生月結，不會多出帳單。
+6. 舊的漏付**不會**自動修好：舊的遲到佣金在下次鎖定時會自動移到未鎖定月份（A20-04），舊的遲到付款與卡住的講師出款要人工處理（同一份文件的「A20-11 之前漏掉的課程付款」）。
 
 ## 10. 參考資料
 
