@@ -2,12 +2,19 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), findMany: vi.fn(), heldGroupBy: vi.fn(), queryRaw: vi.fn() }));
+const mocks = vi.hoisted(() => ({ requireFinanceAdmin: vi.fn(), findMany: vi.fn(), heldGroupBy: vi.fn(), queryRaw: vi.fn(),
+  subscriptions: vi.fn(), limits: vi.fn(), counters: vi.fn(), ledger: vi.fn(), withoutPlan: vi.fn(), betaPlan: vi.fn(),
+}));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ vendor: { findMany: mocks.findMany }, commerceEntitlement: { groupBy: mocks.heldGroupBy }, $queryRaw: mocks.queryRaw }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({
+  vendor: { findMany: mocks.findMany, count: mocks.withoutPlan }, commerceEntitlement: { groupBy: mocks.heldGroupBy }, $queryRaw: mocks.queryRaw,
+  vendorSubscription: { findMany: mocks.subscriptions }, vendorUsageLimit: { findMany: mocks.limits }, billingPlan: { findUnique: mocks.betaPlan },
+  streamUsageMonthlyCounter: { findMany: mocks.counters }, streamUsageLedgerEntry: { groupBy: mocks.ledger },
+}) }));
 vi.mock("@/app/actions/vendor-beta-feature-actions", () => ({ updateVendorBetaFeatureGrantsAction: vi.fn() }));
 vi.mock("@/app/actions/vendor-suspension-actions", () => ({ suspendVendorAction: vi.fn(), resumeVendorAction: vi.fn(), releaseHeldEntitlementsAction: vi.fn() }));
+vi.mock("@/app/actions/beta-plan-actions", () => ({ applyBetaPlanAction: vi.fn(), endBetaPlanAction: vi.fn() }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
 import AdminVendorFeaturesPage from "./page";
@@ -23,6 +30,9 @@ beforeEach(() => {
   mocks.requireFinanceAdmin.mockResolvedValue({ user: { id: "admin-1" } });
   mocks.heldGroupBy.mockResolvedValue([]);
   mocks.queryRaw.mockReset();
+  for (const read of [mocks.subscriptions, mocks.limits, mocks.counters, mocks.ledger]) read.mockReset().mockResolvedValue([]);
+  mocks.withoutPlan.mockReset().mockResolvedValue(2);
+  mocks.betaPlan.mockReset().mockResolvedValue(null);
   mocks.findMany.mockResolvedValue([
     { id: "vendor-1", name: "商家甲", slug: "a", betaFeatureGrants: [] },
     { id: "vendor-2", name: "商家乙", slug: "b", betaFeatureGrants: ["billing"] },
@@ -148,5 +158,92 @@ describe("/admin/vendor-features route", () => {
     expect(html).toContain("已凍結商家");
     expect(html).not.toContain("data-feedback");
     expect(await render({ suspensionError: "reason_required" })).toContain("請填寫凍結原因");
+  });
+});
+
+function planCard(html: string, vendorId: string) {
+  const start = html.indexOf(`id="vendor-plan-${vendorId}"`);
+  expect(start).toBeGreaterThan(-1);
+  return html.slice(start, html.indexOf("</section>", start));
+}
+
+const BETA = { name: "封測方案（Growth 額度）", code: "beta-growth" };
+const nextMonth = () => new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1));
+
+describe("/admin/vendor-features plan and live minutes (A21-05)", () => {
+  it("says plainly that a vendor without a plan is unlimited, and how many vendors have none", async () => {
+    mocks.withoutPlan.mockResolvedValue(140);
+    mocks.counters.mockResolvedValue([{ vendorId: "vendor-1", watchSeconds: 61 }]);
+    const html = await render({});
+    expect(html).toContain("全部商家中有 140 家還沒有方案");
+    const card = planCard(html, "vendor-1");
+    expect(card).toContain("沒有方案，直播分鐘不設上限。本月已用 2 分鐘。");
+    expect(card).toContain("套用封測方案（每月 90,000 分鐘）");
+    expect(card).not.toContain("結束封測方案");
+    mocks.withoutPlan.mockResolvedValue(0);
+    expect(await render({})).toContain("全部商家都已經有方案");
+  });
+
+  it("shows the plan, the enforced limit and this month's use, with only the matching control", async () => {
+    mocks.subscriptions.mockResolvedValue([
+      { vendorId: "vendor-1", plan: BETA },
+      { vendorId: "vendor-2", plan: { name: "Growth", code: "growth" } },
+    ]);
+    mocks.limits.mockResolvedValue([
+      { vendorId: "vendor-1", entitlementStatus: "active", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() },
+      { vendorId: "vendor-2", entitlementStatus: "active", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() },
+    ]);
+    mocks.counters.mockResolvedValue([{ vendorId: "vendor-1", watchSeconds: 1_234 * 60 }, { vendorId: "vendor-2", watchSeconds: 90_000 * 60 }]);
+    const html = await render({});
+    const beta = planCard(html, "vendor-1");
+    expect(beta).toContain("封測方案（Growth 額度）");
+    expect(beta).toContain("90,000 分鐘");
+    expect(beta).toContain("1,234 分鐘");
+    expect(beta).toContain("結束後直播分鐘不設上限");
+    expect(beta).toMatch(/<textarea[^>]*name="reason"[^>]*required/u);
+    expect(beta).not.toContain("套用封測方案（");
+    // A paying vendor: neither control, and its exhausted limit is stated.
+    const paid = planCard(html, "vendor-2");
+    expect(paid).toContain("本月分鐘已用完，直播目前停止播放。");
+    expect(paid).not.toContain("<form");
+  });
+
+  it("does not call a refunded vendor unlimited, and warns when applying would stop playback at once", async () => {
+    mocks.limits.mockResolvedValue([{ vendorId: "vendor-1", entitlementStatus: "revoked", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() }]);
+    mocks.counters.mockResolvedValue([{ vendorId: "vendor-2", watchSeconds: 95_000 * 60 }]);
+    const html = await render({});
+    expect(planCard(html, "vendor-1")).toContain("方案付款已全額退款，直播目前停止播放。");
+    expect(planCard(html, "vendor-1")).not.toContain("沒有方案，直播分鐘不設上限");
+    expect(planCard(html, "vendor-2")).toContain("本月已用 95,000 分鐘，套用後直播會立即暫停播放。");
+  });
+
+  it("ignores counted minutes whose period already ended, like the playback check does", async () => {
+    mocks.limits.mockResolvedValue([
+      { vendorId: "vendor-1", entitlementStatus: "active", streamMinutesLimit: 0, streamMinutesUsed: 700, resetAt: new Date("2026-01-01T00:00:00.000Z") },
+      { vendorId: "vendor-2", entitlementStatus: "active", streamMinutesLimit: 0, streamMinutesUsed: 700, resetAt: nextMonth() },
+    ]);
+    mocks.ledger.mockResolvedValue([{ vendorId: "vendor-1", _sum: { watchSeconds: 120 } }]);
+    const html = await render({});
+    expect(planCard(html, "vendor-1")).toContain("本月已用 2 分鐘");
+    expect(planCard(html, "vendor-2")).toContain("本月已用 700 分鐘");
+  });
+
+  it("shows the result on the vendor's own card, never an unknown code", async () => {
+    const applied = await render({ plan: "applied", vendor: "vendor-2" });
+    expect(applied.split("已套用封測方案").length - 1).toBe(1);
+    expect(planCard(applied, "vendor-2")).toContain("已套用封測方案");
+    expect(await render({ plan: "already_applied", vendor: "vendor-1" })).toContain("沒有重複建立");
+    expect(planCard(await render({ planError: "other_plan_active", vendor: "vendor-1" }), "vendor-1")).toContain('role="alert"');
+    expect(await render({ planError: "reason_required" })).toContain("請填寫結束原因");
+    const unknown = await render({ planError: "toString", plan: "" });
+    expect(unknown).toContain("資料格式不正確");
+    expect(unknown).not.toContain("toString");
+  });
+
+  it("asks before both actions, naming the vendor, the minutes and what happens", () => {
+    const source = readFileSync(new URL("./vendor-plan-card.tsx", import.meta.url), "utf8");
+    expect(source).toContain("confirmMessage={`要替「${vendor.name}」套用封測方案嗎？\\n${consequence}封測方案不收費。`}");
+    expect(source).toContain("超過後直播會暫停播放");
+    expect(source).toContain("confirmMessage={`要結束「${vendor.name}」的封測方案嗎？\\n結束後直播分鐘不設上限");
   });
 });

@@ -93,6 +93,7 @@ import {
 } from "@/app/actions";
 import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
+import { applyBetaPlanAction, endBetaPlanAction } from "@/app/actions/beta-plan-actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import {
   createPlatformReferralPayoutBatchAction,
@@ -221,6 +222,16 @@ const ENTRIES: EntryCase[] = [
     name: "updateVendorBetaFeatureGrantsAction",
     nextPath: "/admin/vendor-features",
     invoke: () => updateVendorBetaFeatureGrantsAction(form({ vendorId: "vendor-a", grants: ["courses"] })),
+  },
+  {
+    name: "applyBetaPlanAction",
+    nextPath: "/admin/vendor-features",
+    invoke: () => applyBetaPlanAction(form({ vendorId: "vendor-a" })),
+  },
+  {
+    name: "endBetaPlanAction",
+    nextPath: "/admin/vendor-features",
+    invoke: () => endBetaPlanAction(form({ vendorId: "vendor-a", reason: "合成結束原因" })),
   },
   {
     name: "importStreamUsageReconciliationAction",

@@ -867,6 +867,19 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - 不匯出付款方式、卡號片段、交易細節與內部 id；日期都是台灣時間。
 - 只在結帳留下資料、沒有報名的買家不在學員匯出內，請用訂單匯出。
 
+### 封測方案（O-22，A21-05，2026-12-25）
+
+沒有方案的商家（沒有 `active` 的 `VendorSubscription`，`VendorUsageLimit` 沒有資料或上限為 0）直播分鐘**不設上限**，費用由平台負擔。封測期間商家不能自己結帳，所以由平台管理員在 `/admin/vendor-features` 逐家套用。
+
+- **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 90,000 分鐘），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
+- **權限**：與封測模組授權相同：CSRF → 平台財務管理員 → 15 分鐘內 MFA。表單只送商家 ID（結束時加原因），方案、額度與金額都由伺服器決定。
+- **套用**（`applyBetaPlan`，`src/lib/beta-plan-admin.ts`，一個 Serializable 交易）：建立 `active` 訂閱（`platform`、帳單日 5）、寫入額度與 `entitlementStatus: "active"`、下個月 1 日（UTC）重設、寫稽核 `apply_beta_plan`。本月已用量保留；只有 `resetAt` 已過期的舊 `streamMinutesUsed` 歸零，避免上一期的數字因為重設日往後移又被算進本月。
+- **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。
+- **結束**（`endBetaPlan`）：必填原因（只進稽核 `end_beta_plan`），訂閱改 `ended`，額度回到沒有方案（全部為 0、不設上限）。只對 `beta-growth` 有效。結束後沒有進行中的方案，月結排程不會再處理這個商家；若當月有平台代收的營收，請先確認月結再結束。
+- **收費與推薦**：封測期間月結照常產生，但月費、超額、金流月費與管理費都是 0。封測方案不是「第一次購買」，之後透過推薦連結買付費方案，推薦人仍有佣金。
+- **畫面**：每家商家的卡片顯示方案、實際生效的每月上限與本月已用（和播放檢查讀同樣的資料：`src/lib/vendor-plan-overview.ts`）；清單上方顯示全部未凍結商家中還沒有方案的家數。
+- 測試：`src/lib/beta-plan-admin.db.test.ts`、`src/app/actions/finance-step-up.db.test.ts`、`src/app/(app)/billing/plans/referral-flow.db.test.ts`、`src/app/admin/vendor-features/page.test.tsx`。
+
 ### 封測合作協議閘門（O-11，2026-11-20）
 
 商家要先同意現行版本的《封測合作協議》才能使用後台。條文與版本只在 `src/lib/beta-agreement-content.ts`；公開頁 `/policies/beta-agreement` 與後台彈窗讀同一份。
