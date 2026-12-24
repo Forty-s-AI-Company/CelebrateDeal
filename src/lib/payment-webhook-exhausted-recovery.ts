@@ -9,6 +9,7 @@ import {
   type PaymentWebhookExpectedScope,
   type PaymentWebhookPayloadInput,
 } from "@/lib/payment-webhooks";
+import { isSecondCapture } from "@/lib/platform-payment-work-items";
 import { isUnprovableLegacyPayUniPaidEvent } from "@/lib/webhook-retry";
 
 /**
@@ -90,23 +91,26 @@ export type ExhaustedRecoveryBlocker =
   | "transaction_not_pending"
   | "amount_mismatch";
 
-type RecoveryTransaction = Pick<PaymentTransaction, "id" | "vendorId" | "providerName" | "orderNumber" | "grossAmountCents" | "currency" | "status">;
+type RecoveryTransaction = Pick<PaymentTransaction, "id" | "vendorId" | "providerName" | "providerTradeNo" | "orderNumber" | "grossAmountCents" | "currency" | "status">;
 
-/** Reads only the order number from a stored webhook payload; never other fields. */
-function storedOrderNumber(payload: unknown) {
+/** Reads one identifier from a stored webhook payload; never other fields. */
+function storedPayloadText(payload: unknown, key: "orderNumber" | "providerTradeNo") {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
   const normalized = (payload as { normalized?: unknown }).normalized;
   const source = normalized && typeof normalized === "object" && !Array.isArray(normalized) ? normalized : payload;
-  const value = (source as { orderNumber?: unknown }).orderNumber;
+  const value = (source as Record<string, unknown>)[key];
   return typeof value === "string" ? value : undefined;
 }
+
+const storedOrderNumber = (payload: unknown) => storedPayloadText(payload, "orderNumber");
+const storedProviderTradeNo = (payload: unknown) => storedPayloadText(payload, "providerTradeNo");
 
 /**
  * Why this event may not be reprocessed for this payment, or null. Every
  * identifier is compared with the server records: the event must be the paid
  * event of this very payment (same provider, order number and, once known,
  * vendor), the payment must still be undecided, and the paid amount must be
- * the server record's.
+ * the server record's. A second trade of a booked payment needs neither.
  */
 export function exhaustedPaidRecoveryBlocker(
   event: Pick<WebhookEvent, "provider" | "eventId" | "eventType" | "status" | "retryCount" | "maxRetries" | "vendorId" | "payload">,
@@ -122,6 +126,9 @@ export function exhaustedPaidRecoveryBlocker(
   const stored = storedOrderNumber(event.payload);
   if (transaction.providerName !== payload.provider || transaction.orderNumber !== payload.orderNumber
     || (stored !== undefined && stored !== transaction.orderNumber)) return "transaction_mismatch";
+  // A21-02 F-4: the event of a second trade of a booked payment is reprocessed
+  // too; the pipeline then records it for finance and changes no payment.
+  if (isSecondCapture(transaction, payload.providerTradeNo)) return null;
   if (!RECOVERABLE_PAYMENT_STATUSES.includes(transaction.status)) return "transaction_not_pending";
   if (payload.grossAmountCents !== transaction.grossAmountCents
     || (payload.currency !== undefined && payload.currency !== transaction.currency)) return "amount_mismatch";
@@ -285,10 +292,12 @@ export async function findExhaustedPaidRecoveryPaymentStatus(db: Db, event: Pick
   if (!orderNumber) return null;
   const payments = await db.paymentTransaction.findMany({
     where: { providerName: event.provider, orderNumber },
-    select: { status: true },
+    select: { status: true, providerTradeNo: true },
     take: 2,
   });
-  return payments.length === 1 ? payments[0]!.status : null;
+  // A second trade (A21-02 F-4) was not booked with this payment, so it is still offered.
+  if (payments.length !== 1 || isSecondCapture(payments[0]!, storedProviderTradeNo(event.payload))) return null;
+  return payments[0]!.status;
 }
 
 /**
@@ -325,7 +334,7 @@ export async function recoverExhaustedPaidWebhookEvent(input: { webhookEventId: 
   // (providerName, orderNumber) is globally unique; read two to fail closed on anything else.
   const transactions = await db.paymentTransaction.findMany({
     where: { providerName: payload.provider, orderNumber: payload.orderNumber },
-    select: { id: true, vendorId: true, providerName: true, orderNumber: true, grossAmountCents: true, currency: true, status: true },
+    select: { id: true, vendorId: true, providerName: true, providerTradeNo: true, orderNumber: true, grossAmountCents: true, currency: true, status: true },
     take: 2,
   });
   if (transactions.length !== 1) return { status: "transaction_not_found" };

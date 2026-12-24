@@ -37,6 +37,21 @@ function hasAmbiguousPayUniRefundIdentity(input: PaymentWebhookInvariantInput, e
 }
 
 /**
+ * A21-03 (F3-1): a processed PayUni refund that carries only an identity made
+ * here, never a PayUni refund serial: closed by finance from the cumulative
+ * PayUni query (`reconcile:payuni:`), or booked under its own reservation id
+ * (`request:`, `ambiguous:`). PayUni's later notification of that same refund
+ * carries a serial this system never saw, so it looks like a new refund.
+ */
+const LOCAL_REFUND_IDENTITY = /^(?:reconcile:payuni|request|ambiguous):/u;
+
+function hasLocallyIdentifiedPayUniRefund(existing: ExistingPaymentSnapshot) {
+  return existing.providerName === "payuni" && existing.refunds.some((refund) =>
+    (refund.status === undefined || refund.status === "processed")
+    && refund.providerEventId !== null && LOCAL_REFUND_IDENTITY.test(refund.providerEventId));
+}
+
+/**
  * A9-01: the RefundRecord.providerEventId under which closing an oversold
  * refund work item as "refunded in the PayUni back office" books that refund
  * (`manual-close:oversold:<PaymentTransaction id>`).
@@ -134,6 +149,9 @@ export function validatePaymentWebhookInvariants(
 
   if (hasAmbiguousPayUniRefundIdentity(input, existing)) {
     throw new Error("退款 webhook 無法與只帶交易編號的既有退款區分，需人工對帳。");
+  }
+  if (hasLocallyIdentifiedPayUniRefund(existing)) {
+    throw new Error("退款 webhook 無法與只有本地識別碼的既有退款區分，需人工對帳。");
   }
   if (!REFUNDABLE_STATUSES.has(existing.status)) {
     throw new Error("退款 webhook 的付款交易狀態不可退款。");

@@ -16,6 +16,7 @@ import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { PrintInvoiceButton } from "./print-invoice-button";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
+import { openInvoicePaymentWorkItem } from "@/lib/platform-payment-work-items";
 
 type InvoiceDetailPageProps = {
   params: Promise<{ invoiceId: string }>;
@@ -73,6 +74,10 @@ const paymentErrors: Record<string, string> = {
   checkout: "目前無法建立付款頁，這筆付款交易已停止，請稍後再試。",
   not_payable: "這筆帳單目前不是可付款狀態。",
   conflict: "付款交易狀態與帳單不一致，系統已停止建立新交易，請交由客服處理。",
+  // A21-02: the merchant pressed again for a payment that is still undecided.
+  confirming: "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。",
+  manual_review: "這張帳單的付款正在由平台人工確認，確認完成前請不要重複付款。",
+  query_failed: "目前無法向金流確認上一筆付款的結果，沒有建立新付款。請稍後再試。",
   checkout_in_progress: "付款交易正在建立中，系統已避免重複建立交易；請稍候重新整理帳單頁。",
 };
 
@@ -102,7 +107,11 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
       ? (checkout ? paymentMessage("checkout") : null)
       : paymentMessage(requestedStatus);
   const paymentErrorCode = queryText(query?.error);
-  const errorMessage = paymentErrors[paymentErrorCode] ?? null;
+  // A21-02 F-6: money was collected for this invoice but did not settle it.
+  const needsPlatform = isPayable && await openInvoicePaymentWorkItem(db, { vendorId: vendor.id, invoiceId: invoice.id }) !== null;
+  const errorMessage = needsPlatform
+    ? "已收到這張帳單的一筆款項，但金額或帳單狀態不符，需要平台處理。平台已收到通知，處理完成前請不要重複付款。"
+    : paymentErrors[paymentErrorCode] ?? null;
 
   const planFeePrepaid = invoice.monthlyFeeCents === 0 && (await planFeePrepaidReader(db, vendor.id))(invoice);
   const isReceipt = invoice.status === "paid";
@@ -194,7 +203,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
           csrfToken={csrfToken}
           statusMessage={statusMessage}
           errorMessage={errorMessage}
-          suppressCheckoutStart={paymentErrorCode === "checkout_in_progress"}
+          suppressCheckoutStart={needsPlatform || paymentErrorCode === "checkout_in_progress"}
         />
 
         <footer className="mt-6 border-t border-border pt-4 text-xs leading-5 text-slate-500">

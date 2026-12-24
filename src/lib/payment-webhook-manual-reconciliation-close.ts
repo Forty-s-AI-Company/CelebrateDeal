@@ -23,6 +23,7 @@ import {
   oversoldPaymentHasPendingRefund,
 } from "@/lib/oversold-provider-refund";
 import { applyPostRefundAfterCommit } from "@/lib/payment-post-refund";
+import { platformPaymentWorkItemReason } from "@/lib/platform-payment-work-items";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
 /**
@@ -102,6 +103,14 @@ export type ManualReconciliationCloseResult =
  */
 export const OVERSOLD_CLOSE_REASONS: readonly ManualReconciliationCloseReason[] = ["refunded_at_provider", "other"];
 
+/**
+ * A21-02: a replaced plan's payment, an invoice payment that did not settle
+ * its invoice, or a second trade. The money was verified as collected, so the
+ * same two reasons fit. Unlike an oversold item, closing one as refunded at
+ * the provider books no refund here; the note is what finance reconciles with.
+ */
+export const COLLECTED_PAYMENT_CLOSE_REASONS: readonly ManualReconciliationCloseReason[] = ["refunded_at_provider", "other"];
+
 /** Whether an event is an oversold refund work item (by its reason or its server-made id). */
 export function isOversoldReconciliationEvent(event: { eventId: string; payload: Prisma.JsonValue }) {
   return jsonObject(jsonObject(event.payload).reconciliation).reason === OVERSOLD_RECONCILIATION_REASON
@@ -137,6 +146,7 @@ export function refundCompletionFailureCategory(payload: Prisma.JsonValue) {
 export function allowedManualReconciliationCloseReasons(event: { eventId: string; payload: Prisma.JsonValue }): readonly ManualReconciliationCloseReason[] {
   if (isRefundCompletionReconciliationEvent(event)) return REFUND_COMPLETION_CLOSE_REASONS;
   if (isOversoldReconciliationEvent(event)) return OVERSOLD_CLOSE_REASONS;
+  if (platformPaymentWorkItemReason(event)) return COLLECTED_PAYMENT_CLOSE_REASONS;
   return Object.keys(MANUAL_RECONCILIATION_CLOSE_REASONS) as ManualReconciliationCloseReason[];
 }
 
@@ -242,13 +252,16 @@ function providerRefundTarget(
 /**
  * A9-01 review MINOR-4: closing an oversold work item as refunded at the
  * provider books a refund, so the note (the PayUni refund number or the
- * refund date) is required to reconcile it later. Enforced on the server.
+ * refund date) is required to reconcile it later. A21-02: so is it for the
+ * other work items of collected money, where it is the only record of that
+ * refund. Enforced on the server.
  */
 function providerRefundNoteMissing(
   event: { eventId: string; payload: Prisma.JsonValue },
   input: { reason: ManualReconciliationCloseReason; note: string | null },
 ) {
-  return input.reason === "refunded_at_provider" && isOversoldReconciliationEvent(event) && !input.note?.trim();
+  return input.reason === "refunded_at_provider" && !input.note?.trim()
+    && (isOversoldReconciliationEvent(event) || platformPaymentWorkItemReason(event) !== null);
 }
 
 /** A9-01: books the provider-side refund of the close's target payment, if it has one. */

@@ -15,7 +15,7 @@ export const PAYUNI_REFUND_ERROR_MESSAGES = {
   refund_retry_later: "同時有其他處理在更新這筆交易，退款沒有送出、也沒有呼叫 PayUni；請重新整理頁面後再試一次。",
   refund_not_refundable: "這筆交易目前的狀態不能退款，系統沒有送出退款。",
   refund_order_not_refundable: "這筆交易的訂單目前不能收這筆退款（例如訂單沒有成立，或超過訂單可退金額），系統沒有送出退款。",
-  refund_accounting_mismatch: "這筆交易的方案訂閱、聯盟佣金或課程分潤紀錄無法承接這筆退款（例如課程分潤已因拒付沖銷），系統沒有送出退款；請找工程協助。",
+  refund_accounting_mismatch: "這筆交易的方案訂閱、商家帳單、聯盟佣金或課程分潤紀錄無法承接這筆退款（例如課程分潤已因拒付沖銷），系統沒有送出退款；請找工程協助。",
 } as const;
 
 export type PayUniRefundErrorCode = keyof typeof PAYUNI_REFUND_ERROR_MESSAGES
@@ -36,6 +36,7 @@ const VALIDATION_ERROR_CODES: Record<PayUniRefundValidationReason, PayUniRefundE
   transaction_conflict: "refund_retry_later",
   order_not_refundable: "refund_order_not_refundable",
   platform_subscription_mismatch: "refund_accounting_mismatch",
+  invoice_mismatch: "refund_accounting_mismatch",
   affiliate_calculation_mismatch: "refund_accounting_mismatch",
   course_allocation_mismatch: "refund_accounting_mismatch",
 };
