@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const providerMocks = vi.hoisted(() => ({ refundPayment: vi.fn() }));
 
@@ -8,6 +8,8 @@ vi.mock("@/lib/payment-providers", async (importOriginal) => ({
   getPaymentProvider: () => ({ id: "payuni", refundPayment: providerMocks.refundPayment }),
 }));
 
+import { BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { applyBetaPlan } from "@/lib/beta-plan-admin";
 import { getDb } from "@/lib/db";
 import { RefundProviderError } from "@/lib/payment-providers/types";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
@@ -322,19 +324,29 @@ const NOTIFICATION = ["refund notification", async (vendorId: string, transactio
 
 describe.each([...PATHS, NOTIFICATION])("%s of a plan payment that activated nothing leaves the store's usage limit alone (A21-02)", (_label, refund) => {
   const resetAt = new Date("2027-01-01T00:00:00.000Z");
+  const vendorIds: string[] = [];
+  afterEach(async () => {
+    // The beta plan is one shared row: leave none behind for the other suites.
+    await db.vendorSubscription.deleteMany({ where: { vendorId: { in: vendorIds.splice(0) }, plan: { code: BETA_PLAN_CODE } } });
+    await db.billingPlan.deleteMany({ where: { code: BETA_PLAN_CODE, subscriptions: { none: {} } } });
+  });
   it.each([
     ["never had a plan", async () => undefined],
     ["has an active plan", async (vendorId: string, planId: string) => {
       await db.vendorSubscription.create({ data: { vendorId, planId, paymentMode: "platform", status: "active" } });
       await db.vendorUsageLimit.create({ data: { vendorId, billingPlanId: planId, streamMinutesLimit: 600, streamMinutesUsed: 12, resetAt } });
     }],
-    // Beta stores get their minutes set for them; there may be no subscription behind the limit.
-    ["has a beta plan without a subscription", async (vendorId: string, planId: string) => {
+    ["has the closed-beta plan", async (vendorId: string) => {
+      await expect(applyBetaPlan(db, { vendorId, actorUserId: actor.id })).resolves.toMatchObject({ status: "applied" });
+      await db.vendorUsageLimit.update({ where: { vendorId }, data: { streamMinutesUsed: 345 } });
+    }],
+    ["has only a usage limit, without a subscription", async (vendorId: string, planId: string) => {
       await db.vendorUsageLimit.create({ data: { vendorId, billingPlanId: planId, streamMinutesLimit: 90_000, streamMinutesUsed: 345, resetAt } });
     }],
   ])("when the store %s", async (_case, prepare) => {
     const suffix = randomUUID();
     const vendor = await db.vendor.create({ data: { name: `Unused plan ${suffix}`, slug: `unused-plan-${suffix}`, email: `unused-plan-${suffix}@example.test` } });
+    vendorIds.push(vendor.id);
     const [plan, currentPlan] = [
       await db.billingPlan.create({ data: { code: `unused-${suffix}`, name: "Replaced plan", monthlyPriceCents: 50_000 } }),
       await db.billingPlan.create({ data: { code: `current-${suffix}`, name: "Current plan", monthlyPriceCents: 80_000 } }),

@@ -36,6 +36,8 @@ vi.mock("@/lib/auth", async (original) => {
 import { payInvoiceAction } from "@/app/actions/invoice-actions";
 import { selectBillingPlanAction } from "@/app/(app)/billing/plans/actions";
 import { POST as paymentWebhookRoute } from "@/app/api/webhooks/payments/route";
+import { BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { applyBetaPlan } from "@/lib/beta-plan-admin";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
 import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
@@ -72,6 +74,7 @@ afterEach(async () => {
   await db.auditLog.deleteMany({ where: { vendorId: { in: vendors } } });
   await db.vendor.deleteMany({ where: { id: { in: vendors } } });
   await db.billingPlan.deleteMany({ where: { id: { in: planIds.splice(0) } } });
+  await db.billingPlan.deleteMany({ where: { code: BETA_PLAN_CODE, subscriptions: { none: {} } } });
 });
 
 /** A store signed in as its owner. */
@@ -715,5 +718,80 @@ describe("the pending-payment job closes merchant checkouts nobody paid (F-2)", 
     expect(await payment(transaction.id)).toMatchObject({ status: "pending", checkoutIdempotencyKey });
     expect(await row(transaction.id)).toMatchObject({ status: "closed", lastOutcome: "provider_expired" });
     expect(await closeUnpaidPlatformPayment(db, { vendorId: vendor.id, transactionId: transaction.id, reason: "provider_expired", actor: { label: "x" } })).toBe("unchanged");
+  });
+});
+
+// The closed-beta plan is given by the platform and is not a choice of the
+// vendor, so it never makes a payment the vendor already started unusable.
+describe("a plan payment in progress when the platform applies the beta plan (A21-05)", () => {
+  /** A left plan checkout, after which an administrator gave the store the beta plan. */
+  async function checkoutThenBeta(beforeBeta?: (vendorId: string, transactionId: string) => Promise<unknown>) {
+    const checkout = await abandonedPlan();
+    await beforeBeta?.(checkout.vendor.id, checkout.old.id);
+    await expect(applyBetaPlan(db, { vendorId: checkout.vendor.id, actorUserId: "synthetic-platform-admin" })).resolves.toMatchObject({ status: "applied" });
+    return checkout;
+  }
+  const closeUnpaid = (vendorId: string, transactionId: string) =>
+    closeUnpaidPlatformPayment(db, { vendorId, transactionId, reason: "provider_not_found", actor: { label: "synthetic" } });
+  const planStates = async (vendorId: string) => (await db.vendorSubscription.findMany({
+    where: { vendorId }, orderBy: { createdAt: "asc" }, include: { plan: { select: { code: true } } },
+  })).map((row) => [row.plan.code, row.status]);
+
+  const paidBy = [
+    ["the payment notification", async ({ orderNumber }: { orderNumber: string }) => {
+      expect((await notify(orderNumber, tradeNumber())).status).toBe(200);
+    }],
+    ["the merchant's retry", async ({ orderNumber, plan }: { orderNumber: string; plan: { id: string } }) => {
+      payuni.answers.set(orderNumber, trade("1"));
+      expect(await choosePlan(plan.id)).toBe("/billing/plans?status=paid");
+    }],
+    ["the reconciliation job", async ({ orderNumber }: { orderNumber: string }) => {
+      payuni.answers.set(orderNumber, trade("1"));
+      await runPendingPaymentReconciliation();
+    }],
+  ] as const;
+
+  it.each(paidBy)("activates the paid plan and replaces the beta plan (%s)", async (_label, pay) => {
+    const checkout = await checkoutThenBeta();
+    const { vendor, plan, old } = checkout;
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "pending_payment"], [BETA_PLAN_CODE, "active"]]);
+
+    await pay(checkout);
+
+    expect((await payment(old.id)).status).toBe("paid");
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "active"], [BETA_PLAN_CODE, "ended"]]);
+    expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).toMatchObject({ billingPlanId: plan.id, entitlementStatus: "active", streamMinutesLimit: 60 });
+    expect(await workItems(vendor.id)).toEqual([]);
+  });
+
+  it("activates the paid plan also when its order was closed as unpaid before", async () => {
+    const { vendor, plan, orderNumber } = await checkoutThenBeta(closeUnpaid);
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "payment_failed"], [BETA_PLAN_CODE, "active"]]);
+
+    expect((await notify(orderNumber, tradeNumber())).status).toBe(200);
+
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "active"], [BETA_PLAN_CODE, "ended"]]);
+    expect(await workItems(vendor.id)).toEqual([]);
+  });
+
+  it("still opens a work item when the vendor itself chose another plan since", async () => {
+    const { vendor, plan, old, orderNumber } = await checkoutThenBeta(closeUnpaid);
+    const other = await createPlan();
+    expect(await choosePlan(other.id)).toContain("status=checkout");
+
+    expect((await notify(orderNumber, tradeNumber())).status).toBe(200);
+
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "payment_superseded"], [BETA_PLAN_CODE, "active"], [other.code, "pending_payment"]]);
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it("cannot be chosen as the current plan, so it never supersedes the started payment", async () => {
+    const { vendor, plan, old } = await checkoutThenBeta();
+    const beta = await db.billingPlan.findUniqueOrThrow({ where: { code: BETA_PLAN_CODE } });
+
+    expect(await choosePlan(beta.id)).toBe("/billing/plans?error=unavailable");
+
+    expect(await planStates(vendor.id)).toEqual([[plan.code, "pending_payment"], [BETA_PLAN_CODE, "active"]]);
+    expect((await payment(old.id)).status).toBe("pending");
   });
 });
