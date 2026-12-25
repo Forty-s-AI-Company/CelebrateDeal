@@ -40,6 +40,7 @@ import { GET as referralEntry } from "@/app/r/[code]/route";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
+import { accruePlatformReferralCommission } from "@/lib/platform-referral-commission";
 import { getOrCreateSelfServePlatformReferralCode } from "@/lib/platform-referral-self-serve";
 import { createSyntheticPayUniQuery, payUniNotify, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
 import { createPayingReferredVendors, deleteReferralFixtures } from "@/test/platform-referral-fixtures";
@@ -212,6 +213,24 @@ describe("the friend's first payment (PostgreSQL, A21-10)", () => {
     expect(checkout.grossAmountCents).toBe(228_200); // 2,281.6 rounded up
     await notify(checkout.orderNumber, 228_200);
     expect(await commissionsOf(vendor.id)).toMatchObject([{ commissionRateBpsSnapshot: 2_200, grossAmountCents: 228_200, commissionAmountCents: 50_204 }]);
+  });
+
+  it("keeps a recorded commission as it is when the same payment comes again and the month's rate differs", async () => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    await clickLink(referrer.code.code);
+    const { vendor } = await signUp();
+    const checkout = await checkoutOf(plan.id);
+    await notify(checkout.orderNumber, DISCOUNTED_CENTS);
+    const [before] = await commissionsOf(vendor.id);
+    // Commissions recorded before A21-10 used 20% whatever the month's level turns out to be.
+    await db.platformReferralMonthlyTier.updateMany({ where: { ownerUserId: referrer.user.id }, data: { tier: "master", commissionRateBps: 3_000 } });
+
+    await expect(db.$transaction((tx) => accruePlatformReferralCommission(tx, {
+      vendorId: vendor.id, subscriptionId: before!.subscriptionId, paymentTransactionId: checkout.id, providerName: "payuni", eventIdentity: "again",
+      grossAmountCents: DISCOUNTED_CENTS, currency: "TWD", occurredAt: before!.createdAt, hasRefundedOrder: false,
+    }))).resolves.toMatchObject({ id: before!.id, commissionRateBpsSnapshot: 2_000 });
+    expect(await commissionsOf(vendor.id)).toEqual([before]);
   });
 
   it("never takes an amount, a rate or another click from the form", async () => {
