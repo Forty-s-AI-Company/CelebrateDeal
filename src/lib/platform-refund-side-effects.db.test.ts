@@ -392,6 +392,28 @@ describe("a work item whose platform refund still waits for PayUni (A21-02)", ()
     await expect(reconcile(payment.id, 90_000)).resolves.toMatchObject({ disposition: "reconciled" });
     expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
   });
+
+  it("does not keep a duplicate capture open: that refund is not about the second trade", async () => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment, orderNumber } = await payInvoice(vendor.id, invoice);
+    const second = `TRADE2-${randomUUID()}`;
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "payuni", eventId: `paid-${randomUUID()}`, eventType: "paid", vendorId: vendor.id, orderNumber,
+      providerTradeNo: second, grossAmountCents: invoice.totalCents, currency: "TWD",
+    }));
+    const eventId = `manual:duplicate-capture:${payment.id}:${second}`;
+    const { id } = await db.webhookEvent.findUniqueOrThrow({ where: { provider_eventId: { provider: "payuni", eventId } } });
+    providerMocks.refundPayment.mockRejectedValueOnce(new RefundProviderError("network"));
+    await expect(platformRefund(vendor.id, payment.id, invoice.totalCents)).resolves.toMatchObject({ disposition: "provider_result_ambiguous" });
+
+    await expect(closeManualReconciliationEvent({ webhookEventId: id, actorId: actor.id, reason: "refunded_at_provider", note: "PayUni R-2" }))
+      .resolves.toMatchObject({ status: "closed", transactionId: payment.id });
+
+    expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
+    // The refund that is still waiting stays reserved for its own reconciliation.
+    await expect(reconcile(payment.id, invoice.totalCents)).resolves.toMatchObject({ disposition: "reconciled" });
+  });
 });
 
 describe("a refund notification of another trade than the booked one (A21-02 F-4)", () => {

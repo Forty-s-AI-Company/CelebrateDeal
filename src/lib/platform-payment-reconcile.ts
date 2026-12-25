@@ -118,7 +118,10 @@ async function activatePlatformSubscription(db: Prisma.TransactionClient, input:
  * A21-02 F-1 / F-3. A paid event activates a selection that is still waiting,
  * or whose earlier attempt failed (or was closed as abandoned), unless the
  * vendor has chosen a plan since: then the money is kept, nothing is
- * activated, and platform finance gets the payment. The free closed-beta plan
+ * activated, and platform finance gets the payment. What became of that later
+ * choice (closed, failed, refunded) makes no difference. The checkout already
+ * marks older selections as superseded; this also covers the ones stored
+ * before it did (A21-11). The free closed-beta plan
  * is given by the platform, not chosen by the vendor, so a payment still
  * replaces it (A21-05). A selection that was once
  * active, or whose payment was refunded, is left as it is.
@@ -131,7 +134,6 @@ async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymen
   const newerSelection = await db.vendorSubscription.findFirst({
     where: {
       vendorId: input.vendorId,
-      status: { in: ["pending_payment", "active"] },
       createdAt: { gt: subscription.createdAt },
       plan: { code: { not: BETA_PLAN_CODE } },
     },

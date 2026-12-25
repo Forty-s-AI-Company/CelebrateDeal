@@ -45,6 +45,7 @@ import { generatePaymentOrderNumber } from "@/lib/payment-order-number";
 import { runPendingPaymentReconciliation } from "@/lib/payment-pending-reconciliation";
 import { getPaymentProvider } from "@/lib/payment-providers";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
+import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { resolveStalePlatformPayment } from "@/lib/platform-payment-retry";
 import { closeUnpaidPlatformPayment } from "@/lib/unpaid-platform-payment-close";
 import { createSyntheticPayUniQuery, payUniNotify, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
@@ -199,7 +200,7 @@ describe("paying for a plan again (F-2)", () => {
     expect(fresh).toMatchObject({ status: "pending", checkoutIdempotencyKey: `platform-plan:v1:${vendor.id}:${plan.id}` });
     expect(fresh!.orderNumber).not.toBe(orderNumber);
     expect(path).toContain(`transactionId=${fresh!.id}`);
-    expect(await subscriptions(vendor.id)).toEqual(["payment_failed", "pending_payment"]);
+    expect(await subscriptions(vendor.id)).toEqual(["payment_superseded", "pending_payment"]);
     expect(await db.auditLog.findMany({ where: { vendorId: vendor.id, action: "platform_payment_closed_unpaid" } })).toMatchObject([{ targetId: old.id, actorLabel: "owner" }]);
 
     expect((await notify(orderNumber, tradeNumber())).status).toBe(200);
@@ -227,7 +228,7 @@ describe("paying for a plan again (F-2)", () => {
 
     expect(["failed", "expired"]).toContain((await payment(old.id)).status);
     expect((await payments(vendor.id)).map((row) => row.status === "pending")).toEqual([false, true]);
-    expect(await subscriptions(vendor.id)).toEqual(["payment_failed", "pending_payment"]);
+    expect(await subscriptions(vendor.id)).toEqual(["payment_superseded", "pending_payment"]);
   });
 
   it("books a payment whose callback was lost and shows it as paid", async () => {
@@ -493,6 +494,162 @@ describe("choosing the current plan again after leaving another plan's payment (
   });
 });
 
+// A21-11 (A21-02 recheck MINOR-1): what happens to money that arrives for an
+// older plan never depends on whether that payment had been closed before the
+// merchant chose another plan, nor on what became of the newer payment.
+describe("an older plan's money that arrives after the merchant chose another plan", () => {
+  type Store = Awaited<ReturnType<typeof store>>;
+  const closeUnpaid = async (vendorId: string, transactionId: string) =>
+    expect(await closeUnpaidPlatformPayment(db, { vendorId, transactionId, reason: "provider_not_found", actor: { label: "synthetic" } })).toBe("closed");
+  const statusOfPlan = async (vendorId: string, planId: string) =>
+    (await db.vendorSubscription.findMany({ where: { vendorId, planId }, orderBy: { createdAt: "asc" } })).map((row) => row.status);
+
+  /** Plan A's payment was left and closed; the merchant then chose plan B. */
+  async function closedThenOtherPlan(between?: (vendor: Store) => Promise<unknown>) {
+    const older = await abandonedPlan(40 * MINUTE);
+    await closeUnpaid(older.vendor.id, older.old.id);
+    await between?.(older.vendor);
+    const planB = await createPlan();
+    expect(await choosePlan(planB.id)).toContain("status=checkout");
+    const newer = (await payments(older.vendor.id)).find((row) => row.id !== older.old.id)!;
+    return { ...older, planB, newer };
+  }
+
+  const newerOutcome = [
+    ["was closed as well", async (vendor: Store, newer: { id: string }) => closeUnpaid(vendor.id, newer.id), "payment_failed"],
+    ["failed at PayUni", async (_vendor: Store, newer: { orderNumber: string | null }) => {
+      expect((await paymentWebhookRoute(payUniNotify({ orderNumber: newer.orderNumber!, tradeNo: tradeNumber(), amountCents: PRICE_CENTS, tradeStatus: "2" }))).status).toBe(200);
+    }, "payment_failed"],
+    ["was paid and fully refunded", async (vendor: Store, newer: { orderNumber: string | null }) => {
+      expect((await notify(newer.orderNumber!, tradeNumber())).status).toBe(200);
+      await processPaymentWebhook(PaymentWebhookPayload.parse({
+        provider: "payuni", eventId: `refund-${randomUUID()}`, eventType: "refunded", vendorId: vendor.id,
+        orderNumber: newer.orderNumber, refundAmountCents: PRICE_CENTS, currency: "TWD",
+      }));
+    }, "payment_refunded"],
+  ] as const;
+
+  /** How the older order's money becomes known. */
+  const arrivals = [
+    ["the payment notification", async (vendor: Store, old: { id: string; orderNumber: string | null }) => {
+      expect((await notify(old.orderNumber!, tradeNumber())).status).toBe(200);
+      return vendor;
+    }],
+    ["the reconciliation job", async (vendor: Store, old: { id: string; orderNumber: string | null }) => {
+      payuni.answers.set(old.orderNumber!, trade("1"));
+      await db.paymentPendingReconciliation.upsert({
+        where: { vendorId_paymentTransactionId: { vendorId: vendor.id, paymentTransactionId: old.id } },
+        create: { vendorId: vendor.id, paymentTransactionId: old.id, providerName: "payuni", nextQueryAt: new Date(Date.now() - MINUTE) },
+        update: { nextQueryAt: new Date(Date.now() - MINUTE) },
+      });
+      await runPendingPaymentReconciliation();
+    }],
+  ] as const;
+
+  it.each(newerOutcome.flatMap(([outcome, settle, newerStatus]) => arrivals.map(([arrival, arrive]) => ({ outcome, settle, newerStatus, arrival, arrive }))))(
+    "opens a work item and activates nothing when the newer payment $outcome ($arrival)",
+    async ({ settle, newerStatus, arrive }) => {
+      const { vendor, plan, old, planB, newer } = await closedThenOtherPlan();
+      expect(await statusOfPlan(vendor.id, plan.id)).toEqual(["payment_superseded"]);
+      await settle(vendor, newer);
+      const limitBefore = await db.vendorUsageLimit.findUnique({ where: { vendorId: vendor.id } });
+
+      await arrive(vendor, old);
+
+      expect((await payment(old.id)).status).toBe("paid");
+      expect(await statusOfPlan(vendor.id, plan.id)).toEqual(["payment_superseded"]);
+      expect(await statusOfPlan(vendor.id, planB.id)).toEqual([newerStatus]);
+      expect(await db.vendorUsageLimit.findUnique({ where: { vendorId: vendor.id } })).toEqual(limitBefore);
+      expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+    },
+  );
+
+  it("does the same when the merchant's own retry finds the money", async () => {
+    const { vendor, plan, old, orderNumber } = await abandonedPlan(40 * MINUTE);
+    const planB = await createPlan();
+    await choosePlan(planB.id);
+    await closeUnpaid(vendor.id, (await payments(vendor.id)).find((row) => row.id !== old.id)!.id);
+    payuni.answers.set(orderNumber, trade("1"));
+
+    expect(await choosePlan(plan.id)).toBe("/billing/plans?status=paid");
+
+    expect((await payment(old.id)).status).toBe("paid");
+    expect(await subscriptions(vendor.id)).toEqual(["payment_superseded", "payment_failed"]);
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it("activates the newer plan when both payments arrive, and only that one", async () => {
+    const { vendor, plan, old, planB, newer } = await closedThenOtherPlan();
+    await closeUnpaid(vendor.id, newer.id);
+
+    expect((await notify(old.orderNumber!, tradeNumber())).status).toBe(200);
+    expect((await notify(newer.orderNumber!, tradeNumber())).status).toBe(200);
+
+    expect(await statusOfPlan(vendor.id, plan.id)).toEqual(["payment_superseded"]);
+    expect(await statusOfPlan(vendor.id, planB.id)).toEqual(["active"]);
+    expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).toMatchObject({ billingPlanId: planB.id, entitlementStatus: "active" });
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it.each(arrivals)("keeps the beta plan when the merchant chose another plan after it was applied (%s)", async (_label, arrive) => {
+    const { vendor, plan, old, newer } = await closedThenOtherPlan((current) =>
+      applyBetaPlan(db, { vendorId: current.id, actorUserId: "synthetic-platform-admin" }));
+    await closeUnpaid(vendor.id, newer.id);
+
+    await arrive(vendor, old);
+
+    expect(await statusOfPlan(vendor.id, plan.id)).toEqual(["payment_superseded"]);
+    const active = await db.vendorSubscription.findMany({ where: { vendorId: vendor.id, status: "active" }, include: { plan: true } });
+    expect(active.map((row) => row.plan.code)).toEqual([BETA_PLAN_CODE]);
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it("does the same when the merchant chose a free plan, or the same plan again", async () => {
+    const free = await abandonedPlan();
+    await closeUnpaid(free.vendor.id, free.old.id);
+    expect(await choosePlan((await createPlan(0)).id)).toBe("/billing/plans?status=changed");
+    expect(await subscriptions(free.vendor.id)).toEqual(["payment_superseded", "active"]);
+
+    const again = await abandonedPlan();
+    await closeUnpaid(again.vendor.id, again.old.id);
+    await choosePlan(again.plan.id);
+    await closeUnpaid(again.vendor.id, (await payments(again.vendor.id)).find((row) => row.id !== again.old.id)!.id);
+    expect((await notify(again.orderNumber, tradeNumber())).status).toBe(200);
+    expect(await subscriptions(again.vendor.id)).toEqual(["payment_superseded", "payment_failed"]);
+    expect(await workItems(again.vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${again.old.id}`, status: OPEN }]);
+  });
+
+  it("covers selections stored before this rule, whatever became of the newer one", async () => {
+    const { vendor, plan, old, newer } = await closedThenOtherPlan();
+    await closeUnpaid(vendor.id, newer.id);
+    await db.vendorSubscription.updateMany({ where: { vendorId: vendor.id, planId: plan.id }, data: { status: "payment_failed", endedAt: null } });
+
+    expect((await notify(old.orderNumber!, tradeNumber())).status).toBe(200);
+
+    expect(await subscriptions(vendor.id)).toEqual(["payment_superseded", "payment_failed"]);
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it("never touches another store's selections, a paid or refunded plan, or the new selection", async () => {
+    const other = await abandonedPlan();
+    await closeUnpaid(other.vendor.id, other.old.id);
+    const vendor = await store();
+    const settled = await createPlan();
+    const kept = [];
+    for (const status of ["active", "ended", "payment_refunded"]) {
+      kept.push(await db.vendorSubscription.create({
+        data: { vendorId: vendor.id, planId: settled.id, paymentMode: "platform", status, createdAt: new Date(Date.now() - 60 * MINUTE) },
+      }));
+    }
+
+    await choosePlan((await createPlan()).id);
+
+    expect(await db.vendorSubscription.findMany({ where: { id: { in: kept.map((row) => row.id) } } })).toEqual(expect.arrayContaining(kept));
+    expect((await subscriptions(vendor.id)).at(-1)).toBe("pending_payment");
+    expect(await subscriptions(other.vendor.id)).toEqual(["payment_failed"]);
+  });
+});
+
 describe("a capture that was cancelled at PayUni (F-2)", () => {
   const CANCELLED = { closeStatus: "3" };
   const close = (webhookEventId: string, reason: "provider_not_collected" | "other") =>
@@ -687,6 +844,23 @@ describe("the pending-payment job closes merchant checkouts nobody paid (F-2)", 
     await runJob();
 
     expect((await payment(old.id)).status).toBe("paid");
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
+  });
+
+  it("keeps asking about an order PayUni still called unpaid when the merchant closed it within three days", async () => {
+    const { vendor, plan, old, orderNumber } = await abandonedPlan(61 * MINUTE);
+    const answer = trade("9");
+    payuni.answers.set(orderNumber, answer);
+    expect(await choosePlan(plan.id)).toContain("status=checkout");
+    expect((await payment(old.id)).status).toBe("expired");
+    expect(await row(old.id)).toMatchObject({ status: "active", lastOutcome: "provider_pending", providerTradeSeen: true });
+
+    // The buyer paid on the old page after all, and the notification was lost.
+    payuni.answers.set(orderNumber, { ...answer, tradeStatus: "1" });
+    await db.paymentPendingReconciliation.updateMany({ where: { paymentTransactionId: old.id }, data: { nextQueryAt: new Date(Date.now() - MINUTE) } });
+    await runJob();
+
+    expect(await payment(old.id)).toMatchObject({ status: "paid", providerTradeNo: answer.tradeNo });
     expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:plan-superseded:${old.id}`, status: OPEN }]);
   });
 
