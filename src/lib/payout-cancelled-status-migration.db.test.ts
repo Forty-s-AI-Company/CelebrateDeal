@@ -21,6 +21,9 @@ const statementsOf = (sql: string) => sql.match(/^(?:DO \$\$[\s\S]*?^\$\$|ALTER 
 const ADD_STATEMENTS = statementsOf(ADD);
 const VALIDATE_STATEMENTS = statementsOf(VALIDATE);
 const code = (sql: string) => sql.replace(/^\s*--.*$/gmu, "");
+/** A statement that changes rows, anywhere in the file: at a line start, after `WITH …`, or inside a DO block. */
+const CHANGES_ROWS = /\b(?:UPDATE|DELETE|INSERT|MERGE|TRUNCATE)\b/iu;
+const BUILDS_CONCURRENTLY = /\bCONCURRENTLY\b/iu;
 /** The predicate the ledger migration wrote for a constraint this one replaces. */
 const originalPredicate = (name: string) => new RegExp(`"${name}"\\s+CHECK \\(("status" IN \\([^)]*\\))\\)`, "u").exec(ORIGINAL)?.[1] ?? "";
 
@@ -110,8 +113,27 @@ describe("A21-04 payout cancelled status migrations", () => {
     ]);
     for (const [sql, statements] of [[ADD, ADD_STATEMENTS], [VALIDATE, VALIDATE_STATEMENTS]] as const) {
       expect(statements[0]).toContain("pg_catalog.set_config('lock_timeout', '5s', true)");
-      expect(code(sql)).not.toMatch(/^\s*(UPDATE|DELETE|INSERT)\b|CONCURRENTLY/mu);
+      expect(code(sql)).not.toMatch(CHANGES_ROWS);
+      expect(code(sql)).not.toMatch(BUILDS_CONCURRENTLY);
     }
+  });
+
+  it.each([
+    `UPDATE "PayoutItem" SET "status" = 'cancelled';`,
+    `  DELETE FROM "PayoutItem";`,
+    `insert into "PayoutItem" ("id") values ('x');`,
+    `WITH stale AS (SELECT 1) UPDATE "PayoutBatch" SET "status" = 'failed';`,
+    `DO $$ BEGIN DELETE FROM "PayoutBatch"; END $$;`,
+    `TRUNCATE "PayoutItem";`,
+  ])("the row-change check catches: %s", (statement) => {
+    for (const sql of [ADD, VALIDATE]) {
+      expect(code(`${sql}\n${statement}\n`)).toMatch(CHANGES_ROWS);
+      expect(code(`${sql}\n-- ${statement}\n`)).not.toMatch(CHANGES_ROWS);
+    }
+  });
+
+  it("the concurrent-build check catches an index build", () => {
+    expect(code(`${ADD}\nCREATE INDEX CONCURRENTLY "x" ON "PayoutItem" ("id");\n`)).toMatch(BUILDS_CONCURRENTLY);
   });
 
   it("is deployed with the exact definitions, validated", async () => {
