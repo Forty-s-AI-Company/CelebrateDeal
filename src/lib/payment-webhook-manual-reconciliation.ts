@@ -127,7 +127,7 @@ export async function recordPaymentWebhookManualReconciliation(input: {
   // collection (A21-02 F-4) and is recorded below.
   const sameTrade = !providerTradeNo || !transaction?.providerTradeNo || transaction.providerTradeNo === providerTradeNo;
   if (transaction && tradeStatus === "1" && PAID_STATUSES.has(transaction.status) && sameTrade) {
-    return { event: null, transaction, alreadyPaid: true as const };
+    return { event: null, transaction, alreadyPaid: true as const, reopened: false };
   }
   const key = { provider_eventId: { provider: input.provider, eventId } };
   let event = await db.webhookEvent.findUnique({ where: key });
@@ -195,9 +195,9 @@ export async function recordPaymentWebhookManualReconciliation(input: {
     if (open && hold) {
       await holdPendingPaymentForEvent(tx, hold.transaction, { reason: hold.reason, webhookEventId: current.id });
     }
-    return reopened ? await tx.webhookEvent.findUniqueOrThrow({ where: { id: current.id } }) : current;
+    return { event: reopened ? await tx.webhookEvent.findUniqueOrThrow({ where: { id: current.id } }) : current, reopened };
   }, { attempts: 5, retryOn: isTransientTransactionConflict });
-  return { event: settled, transaction, alreadyPaid: false as const };
+  return { ...settled, transaction, alreadyPaid: false as const };
 }
 
 /**
