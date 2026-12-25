@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { AnnouncementCenter } from "@/components/announcement-center";
 import { CspNonceProvider } from "@/components/csp-nonce";
 import { NavigationProgress } from "@/components/navigation-progress";
 import { PersistentLivePlaybackProvider } from "@/components/persistent-live-playback";
@@ -33,7 +32,6 @@ export default async function RootLayout({
             {children}
             {checkout}
           </PersistentLivePlaybackProvider>
-          <AnnouncementCenter />
         </CspNonceProvider>
       </body>
     </html>

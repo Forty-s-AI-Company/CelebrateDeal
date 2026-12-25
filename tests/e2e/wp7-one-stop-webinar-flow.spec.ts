@@ -223,14 +223,9 @@ test("one stop webinar verifies registration, preserves live playback through de
   await page.screenshot({ path: screenshotPath(testInfo, "wp7-registration-mobile.png"), fullPage: true });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.screenshot({ path: screenshotPath(testInfo, "wp7-registration.png"), fullPage: true });
-  const announcementLauncher = page.getByTestId("announcement-center-launcher");
-  await expect(announcementLauncher).toBeVisible();
-  await announcementLauncher.click();
-  const announcement = page.getByRole("dialog", { name: "進站最新消息" });
-  await expect(announcement).toBeVisible();
-  await announcement.getByRole("checkbox", { name: "今日不再提醒" }).check();
-  await announcement.getByRole("button", { name: "關閉最新消息" }).click();
-  await expect(announcement).toHaveCount(0);
+  // Buyer pages never show the internal announcement entry point or its dialog.
+  await expect(page.getByTestId("announcement-center-launcher")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "進站最新消息" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "WP7 單一場次報名", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "完成 WP7 報名", exact: true })).toBeVisible();
   await page.getByLabel("姓名").fill("WP7 Lead");

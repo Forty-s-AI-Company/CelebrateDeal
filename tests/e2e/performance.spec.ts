@@ -73,11 +73,8 @@ function expectWithinBudget(
 
 async function loginOwner(page: Page) {
   await page.goto("/login");
-  const announcement = page.getByRole("dialog", { name: "進站最新消息" });
-  if (await announcement.isVisible().catch(() => false)) {
-    await page.getByTestId("announcement-center-close").click();
-    await expect(announcement).toBeHidden();
-  }
+  // A direct visit to /login offers the launcher but never opens the dialog over the form.
+  await expect(page.getByRole("dialog", { name: "進站最新消息" })).toHaveCount(0);
   await seedBetaAgreementForLogin(db, fixture.email);
   await page.getByLabel("Email").fill(fixture.email);
   await page.getByLabel("密碼").fill(password);

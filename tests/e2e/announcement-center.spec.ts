@@ -127,6 +127,22 @@ test.describe("進站最新消息／開發進度公告中心", () => {
     await expect(page.getByRole("dialog", { name: "進站最新消息" })).toBeVisible();
   });
 
+  test("買家看得到的公開頁沒有入口、沒有視窗也沒有公告文字", async ({ page }) => {
+    for (const route of ["/policies", "/register", "/checkout/result"]) {
+      await page.goto(route);
+      await expect(page.locator("body")).toBeVisible();
+      await expect(page.getByTestId("announcement-center-launcher")).toHaveCount(0);
+      await expect(page.getByRole("dialog", { name: "進站最新消息" })).toHaveCount(0);
+      expect(await page.content()).not.toContain(latestAnnouncement.title);
+    }
+  });
+
+  test("直接前往登入頁有入口但不自動彈出", async ({ page }) => {
+    await page.goto("/login");
+    await expect(page.getByTestId("announcement-center-launcher")).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "進站最新消息" })).toHaveCount(0);
+  });
+
   test("版本變更會重新顯示公告", async ({ page }) => {
     await page.addInitScript(() => {
       const now = new Date();
