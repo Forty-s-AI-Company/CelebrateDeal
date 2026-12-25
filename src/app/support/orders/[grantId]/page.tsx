@@ -201,7 +201,7 @@ export default async function BuyerOrderDetailPage({ params }: {
           </p>
         ) : null}
 
-        {confirming ? <PaymentConfirmingNotice className="mt-6" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
+        {confirming ? <PaymentConfirmingNotice className="mt-6" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} order={repay.repurchaseOrder} /> : null} /> : null}
 
         <Card className="mt-6">
           <h2 className="font-semibold text-slate-950">付款與退款摘要</h2>

@@ -173,7 +173,7 @@ export default async function PaymentResultPage({ searchParams }: {
                     {oversoldBuyerPresentation(oversold, grant.order.status).message}
                   </p>
                 ) : null}
-                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} order={repay.repurchaseOrder} /> : null} /> : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>

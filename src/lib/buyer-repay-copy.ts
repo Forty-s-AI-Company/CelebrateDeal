@@ -22,6 +22,36 @@ export const CHECKOUT_FINISHED_CODE = "CHECKOUT_FINISHED";
  */
 export const CHECKOUT_ADMISSION_EXPIRED_CODE = "CHECKOUT_ADMISSION_EXPIRED";
 
+/**
+ * Code of the 409 the checkout API answers when this identity already has an
+ * order and the resent details differ from it. The browser keeps the identity:
+ * dropping it would let the next click open a second order (A21-06 p-2).
+ */
+export const CHECKOUT_DETAILS_DIFFER_CODE = "CHECKOUT_DETAILS_DIFFER";
+
+/**
+ * Codes of the 409s the checkout API answers for a new order that its current
+ * terms do not allow. It answers them only after it found no order for the
+ * identity, so the browser keeps the identity and drops only the admission:
+ * two tabs that buy again would otherwise each go on with a random one and
+ * open two orders (A21-06 review m-1).
+ */
+/** The product's price or content changed since the admission; the next click shows the new price. */
+export const CHECKOUT_PRODUCT_CHANGED_CODE = "CHECKOUT_PRODUCT_CHANGED";
+/** A sales page, add-on, voucher or referral term changed; the page itself must be loaded again. */
+export const CHECKOUT_OFFER_CHANGED_CODE = "CHECKOUT_OFFER_CHANGED";
+export const CHECKOUT_SOLD_OUT_CODE = "CHECKOUT_SOLD_OUT";
+/** The merchant moved the product to another checkout, or its delivery is not set up any more. */
+export const CHECKOUT_NOT_SELLABLE_CODE = "CHECKOUT_NOT_SELLABLE";
+
+/**
+ * Code of the 409 the checkout API answers when the order that this purchase
+ * replaces may not be bought again (any more): most likely it was just paid.
+ * The same answer for an order it does not know, so it says nothing about one
+ * (A21-06 review m-2). The browser goes back to the old order's identity.
+ */
+export const REPLACED_ORDER_CHANGED_CODE = "REPLACED_ORDER_CHANGED";
+
 /** Code of the 409 the post-purchase offer API answers once the add-on can no longer be bought. */
 export const ADD_ON_ENDED_CODE = "ADD_ON_ENDED";
 

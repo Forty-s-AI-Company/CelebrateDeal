@@ -10,6 +10,7 @@ import {
   expireCommerceOrderForPayment,
   reconcileCommerceOrderPaymentTransition,
 } from "@/lib/commerce-orders";
+import { releaseCheckoutClaims } from "@/lib/checkout-voucher-claim";
 import { getDb } from "@/lib/db";
 import { findPaymentsAwaitingPaidWebhook, PAID_WEBHOOK_HOLD_PAYMENT_SELECT } from "@/lib/inventory-paid-webhook-hold";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
@@ -440,6 +441,10 @@ export async function reacquireReleasedCheckoutInventory(
   return true;
 }
 
+function hasStoredCheckoutSession(metadata: unknown) {
+  return Boolean(metadata && typeof metadata === "object" && !Array.isArray(metadata) && "checkoutSession" in metadata && metadata.checkoutSession);
+}
+
 export async function failPendingCheckoutAndReleaseInventory({
   vendorId,
   transactionId,
@@ -465,6 +470,17 @@ export async function failPendingCheckoutAndReleaseInventory({
       transition: "failed",
       occurredAt: now,
     });
+
+    // Both reasons mean that no payment form left the server (A21-06). A trade
+    // number, or a stored form that a second request may have read, says that
+    // somebody could still pay: then the order keeps what it used.
+    const unsent = await tx.paymentTransaction.findFirst({
+      where: { id: transactionId, vendorId, status: "failed", providerTradeNo: null },
+      select: { metadata: true, primaryCommerceOrder: { select: { id: true } } },
+    });
+    if (unsent?.primaryCommerceOrder && !hasStoredCheckoutSession(unsent.metadata)) {
+      await releaseCheckoutClaims(tx, { vendorId, orderId: unsent.primaryCommerceOrder.id });
+    }
 
     const reservation = await tx.inventoryReservation.findUnique({
       where: { paymentTransactionId: transactionId },

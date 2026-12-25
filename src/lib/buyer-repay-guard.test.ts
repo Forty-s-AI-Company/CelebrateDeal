@@ -98,7 +98,7 @@ describe("buyerRepayDecision", () => {
 
 function row(overrides: Record<string, unknown> = {}, payment: Record<string, unknown> | null = {}) {
   return {
-    id: "order-a", vendorId: "vendor-a", status: "expired", createdAt: at(-30 * MINUTE), events: [],
+    id: "order-a", vendorId: "vendor-a", status: "expired", createdAt: at(-30 * MINUTE), events: [], checkoutIdempotencyKey: "key-a",
     items: [{ productId: "product-a" }], postPurchaseCreditReceived: null,
     primaryPaymentTransaction: payment && {
       id: "payment-a", vendorId: "vendor-a", providerName: "payuni", orderNumber: "CD-A", grossAmountCents: 1000, currency: "TWD",
@@ -118,6 +118,8 @@ function database(rows: unknown[], events: { paid?: unknown[]; manual?: unknown[
 }
 
 const order = { id: "order-a", vendorId: "vendor-a", status: "expired", events: [] };
+/** The checkout page and the order it replaces, always handed out together (A21-06 M7). */
+const repurchaseA = { repurchaseHref: "/checkout/vendor-a/product-a", repurchaseOrder: { vendorId: "vendor-a", productId: "product-a", idempotencyKey: "key-a" } };
 const manual = (reason: string, vendorId = "vendor-a") => ({ vendorId, payload: { reconciliation: { reason, matchedTransaction: "payment-a" } } });
 async function decide(db: ReturnType<typeof database>, now = at(0)) {
   return (await loadBuyerRepayDecisions(db as never, [order], now)).get("order-a")?.decision;
@@ -170,7 +172,7 @@ describe("loadBuyerRepayDecisions", () => {
   it("lets the buyer buy again after confirming while a lookup ended without an answer (review m-1)", async () => {
     for (const reason of ["query_attempts_exhausted", "window_expired"]) {
       const open = await loadBuyerRepayDecisions(database([row()], { manual: [manual(reason)] }) as never, [order], later);
-      expect(open.get("order-a")).toEqual({ decision: "confirming_window", repurchaseHref: "/checkout/vendor-a/product-a" });
+      expect(open.get("order-a")).toEqual({ decision: "confirming_window", ...repurchaseA });
       // Evidence next to it still wins.
       expect(await decide(database([row()], { manual: [manual(reason), manual("amount_mismatch")] }), later)).toBe("confirming_evidence");
     }
@@ -256,7 +258,7 @@ describe("loadPendingCheckoutHold (A20-06)", () => {
   it("hands the stored form out until the reservation's deadline and not from that instant on", async () => {
     const db = database([pending()]);
     expect(await hold(db, at(-1))).toBeNull();
-    const over = { decision: "confirming_window", repurchaseHref: "/checkout/vendor-a/product-a" };
+    const over = { decision: "confirming_window", ...repurchaseA };
     expect(await hold(db, at(0))).toEqual(over);
     // The release job may be late or switched off: the form never comes back.
     expect(await hold(db, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(over);

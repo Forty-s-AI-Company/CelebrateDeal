@@ -12,7 +12,7 @@ import { isRepayConfirming, loadBuyerRepayDecisions } from "@/lib/buyer-repay-gu
 import { getDb } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { flashSaleBearerFromRequest, flashSaleQuoteHash, FlashSaleUnavailableError, resolveFlashSaleQuote } from "@/lib/live-flash-sale";
-import { CommerceCheckoutRequestSchema } from "@/lib/commerce-checkout";
+import { CheckoutDisplayedPriceSchema, CommerceCheckoutRequestSchema } from "@/lib/commerce-checkout";
 import { assertPostPurchaseCreditReplay, postPurchaseCreditQuoteHash, postPurchaseRequestCookies, PostPurchaseUnavailableError, resolvePostPurchaseCreditQuote } from "@/lib/post-purchase-credit";
 
 const AdmissionRequest = z.object({
@@ -21,6 +21,7 @@ const AdmissionRequest = z.object({
   idempotencyKey: z.string().uuid().optional(),
   flashSaleRunId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
   postPurchaseToken: CommerceCheckoutRequestSchema.shape.postPurchaseToken,
+  displayedPrice: CheckoutDisplayedPriceSchema.optional(),
 }).strict();
 
 function checkoutMetadata(value: unknown): Record<string, unknown> | null {
@@ -105,7 +106,7 @@ export async function POST(request: Request) {
           priceCents: { gt: 0 },
           inventory: { gte: 1 },
         },
-    select: { id: true, vendorId: true, revision: true },
+    select: { id: true, vendorId: true, revision: true, priceCents: true, currency: true },
   });
   if (!product) {
     return NextResponse.json({ error: "Product not available" }, { status: 404 });
@@ -140,7 +141,9 @@ export async function POST(request: Request) {
     idempotencyKey: issued.idempotencyKey,
     expiresAt: issued.expiresAt.toISOString(),
     ...(postPurchase ? { offer: { priceCents: postPurchase.checkoutAmountCents, currency: postPurchase.currency, hash: postPurchaseCreditQuoteHash(postPurchase) } }
-      : offer ? { offer: { priceCents: offer.salePriceCents, currency: offer.currency, hash: flashSaleQuoteHash(offer) } } : {}),
+      : offer ? { offer: { priceCents: offer.salePriceCents, currency: offer.currency, hash: flashSaleQuoteHash(offer) } }
+        // A21-06 p-1: the price of the revision signed above. An existing order keeps its own.
+        : !existing && parsed.data.displayedPrice ? { currentPrice: { priceCents: product.priceCents, currency: product.currency } } : {}),
   }, { headers: { "Cache-Control": "private, no-store" } });
   response.cookies.set(
     CHECKOUT_ADMISSION_COOKIE,

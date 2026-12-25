@@ -32,6 +32,7 @@ import {
 import type { CustomCheckoutField, CustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { SUPPORTED_CHECKOUT_CURRENCY } from "@/lib/checkout-currency";
 import { formatCurrency } from "@/lib/format";
+import { PAYUNI_MAX_TRADE_AMOUNT_CENTS } from "@/lib/payment-providers/payuni-amount";
 
 export type ProductFormProduct = {
   id: string;
@@ -504,7 +505,8 @@ export function ProductFormClient({
           </ProductFormSection>
           <ProductFormSection sectionKey="pricing">
             <div className="grid gap-4 md:grid-cols-2">
-              <Field label="售價（元）" name="price" error={fieldErrors.price} type="number" min={0} step={1} required defaultValue={draft.price} />
+              <Field label="售價（元）" name="price" error={fieldErrors.price} type="number" min={0} step={1} required defaultValue={draft.price}
+                hint={`單筆線上付款上限為 ${formatCurrency(PAYUNI_MAX_TRADE_AMOUNT_CENTS, "TWD")}；售價超過時仍可儲存，但買家無法在平台結帳付款。`} />
               <Field label="原價（元）" name="compareAt" error={fieldErrors.compareAt} type="number" min={0.01} step={0.01} defaultValue={draft.compareAt} />
               <div className="grid gap-1 text-sm font-medium text-slate-700">
                 <span>幣別</span>
