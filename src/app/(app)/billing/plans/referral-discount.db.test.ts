@@ -566,6 +566,17 @@ describe("which discounted checkout still needs its click (PostgreSQL, A21-10, A
   }
   const offered = async (clickId: string) => offeredClickId(await planPage()) === clickId;
 
+  it("releases it when a different plan was chosen later, also one that was not paid", async () => {
+    const { plan, clickId, later } = await failedDiscount();
+    const other = await later((await createPlan(498_000)).id, "payment_failed");
+    expect(await offered(clickId)).toBe(true);
+    // Choosing the first plan again after it does not bring the old checkout back.
+    await later(plan.id, "payment_failed");
+    expect(await offered(clickId)).toBe(true);
+    await db.vendorSubscription.delete({ where: { id: other.id } });
+    expect(await offered(clickId)).toBe(false);
+  });
+
   it.each(["payment_failed", "payment_superseded"])("releases it once the store chose a different plan (%s)", async (status) => {
     const { plan, clickId, storeA, storeB, later, setStatus, referrer } = await failedDiscount();
     await setStatus(status);
@@ -701,7 +712,7 @@ describe("two checkouts of the same store, from choosing to the callback (Postgr
 
   it("lets another store have the click only once the first store's discounted checkouts cannot activate any more", async () => {
     const store = await samePlanTwice("5%");
-    const [{ clickId }] = await attributionOf(store.vendor.id) as [{ clickId: string }];
+    const clickId = (await attributionOf(store.vendor.id))[0]!.clickId;
     await fail(store.two);
     const other = await signUp("other");
     expect(offeredClickId(await planPage())).toBeNull();
