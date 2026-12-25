@@ -22,6 +22,13 @@ export const CHECKOUT_FINISHED_CODE = "CHECKOUT_FINISHED";
  */
 export const CHECKOUT_ADMISSION_EXPIRED_CODE = "CHECKOUT_ADMISSION_EXPIRED";
 
+/**
+ * Code of the 409 the checkout API answers when this identity already has an
+ * order and the resent details differ from it. The browser keeps the identity:
+ * dropping it would let the next click open a second order (A21-06 p-2).
+ */
+export const CHECKOUT_DETAILS_DIFFER_CODE = "CHECKOUT_DETAILS_DIFFER";
+
 /** Code of the 409 the post-purchase offer API answers once the add-on can no longer be bought. */
 export const ADD_ON_ENDED_CODE = "ADD_ON_ENDED";
 

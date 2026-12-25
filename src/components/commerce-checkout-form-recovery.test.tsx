@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ComponentProps } from "react";
+import { act, type ComponentProps, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommerceCheckoutForm } from "@/components/commerce-checkout-form";
@@ -208,6 +208,24 @@ describe("pending checkout recovery", () => {
       expect(readCheckoutIdempotencyKey(window.sessionStorage, "vendor-1", "product-1")).toBe(key);
     });
 
+    it("says the page waited too long again when the second admission was left to expire as well (A21-06 n-8)", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-25T00:00:00.000Z") });
+      try {
+        const answers = [admitted(), refused("CHECKOUT_ADMISSION_EXPIRED"), admitted(), { ok: false, status: 503, json: async () => ({}) }, refused("CHECKOUT_ADMISSION_EXPIRED"),
+          admitted(), refused("CHECKOUT_ADMISSION_EXPIRED")];
+        const click = await open(vi.fn(async () => answers.shift()));
+        await click();
+        await click();
+        vi.setSystemTime(Date.now() + 31 * 60_000);
+        await click();
+        expect(container.textContent).toContain("再按一次");
+        expect(container.textContent).not.toContain("允許 Cookie");
+        // An admission refused right after it was given is the browser's doing.
+        await click();
+        expect(container.textContent).toContain("允許 Cookie");
+      } finally { vi.useRealTimers(); }
+    });
+
     it("keeps the identity in memory when the browser gives no storage", async () => {
       const used: string[] = [];
       const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
@@ -225,6 +243,99 @@ describe("pending checkout recovery", () => {
       expect(new Set(used).size).toBe(1);
       expect(used[0]).not.toBe(key);
     });
+  });
+
+  describe("when the product's price is no longer the one shown (A21-06 p-1)", () => {
+    const admitted = (body: Record<string, unknown> = {}) => ({ ok: true, status: 200, json: async () => ({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z", ...body }) });
+    const current = (priceCents: number) => ({ currentPrice: { priceCents, currency: "TWD" } });
+    const created = { ok: true, status: 200, json: async () => ({ ok: true, provider: "demo", orderNumber: "CD-1", transactionId: "transaction-1", amountCents: 150_000, currency: "TWD",
+      checkoutUrl: null, nextAction: "demo_checkout_transaction_created", externalRequired: false }) };
+    const product = { vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" as const, priceCents: 100_000, currency: "TWD" };
+    const total = () => container.querySelector("strong.text-xl")?.textContent;
+    const sent = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls.map(([url, init]) => [String(url), JSON.parse(init.body)] as const);
+    async function submitter(fetchMock: ReturnType<typeof vi.fn>, page: ReactElement) {
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => url === "/api/payments/checkout/recovery"
+        ? Promise.resolve({ ok: false, status: 404, json: async () => ({}) }) : fetchMock(url, init));
+      await act(async () => { root.render(page); });
+      const form = container.querySelector("form")!;
+      form.querySelector<HTMLInputElement>('[name="buyerName"]')!.value = "測試買家";
+      form.querySelector<HTMLInputElement>('[name="buyerEmail"]')!.value = "buyer@example.test";
+      return () => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    }
+
+    it.each([["higher", 150_000, "1,500"], ["lower", 80_000, "800"]])("shows a %s price first and sends the order only after another confirmation", async (_label, priceCents, shown) => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(admitted(current(priceCents))).mockResolvedValue(created);
+      const click = await submitter(fetchMock, <CommerceCheckoutEntry summary={{ vendorName: "測試商家" }} current={product} />);
+      await click();
+      expect(sent(fetchMock).map(([url]) => url)).toEqual(["/api/payments/checkout/admission"]);
+      expect(sent(fetchMock)[0]![1].displayedPrice).toEqual({ priceCents: 100_000, currency: "TWD" });
+      expect(container.querySelector('[role="status"], [aria-live="polite"]')).not.toBeNull();
+      expect(container.textContent).toContain("商品價格已從 ");
+      expect(container.textContent).toContain("還沒有建立訂單");
+      expect(total()).toContain(shown);
+      // The summary beside the form follows.
+      const summary = container.querySelector('[aria-labelledby="checkout-product-title"]')!.textContent!;
+      expect(summary).toContain(shown);
+      expect(summary).not.toContain("1,000");
+      expect(container.querySelector('button[type="submit"]')?.textContent).toBe("確認新價格並前往付款");
+
+      await click();
+      expect(sent(fetchMock).map(([url]) => url)).toEqual(["/api/payments/checkout/admission", "/api/payments/checkout"]);
+      // The amount is never the browser's to send.
+      expect(JSON.stringify(sent(fetchMock)[1]![1])).not.toMatch(/priceCents|displayedPrice|amountCents/u);
+      expect(container.textContent).toContain("訂單 CD-1 已建立");
+    });
+
+    it.each([["the price is the same", current(100_000)], ["the server does not name one", {}]])("sends the order at once when %s", async (_label, body) => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(admitted(body)).mockResolvedValue(created);
+      const click = await submitter(fetchMock, <CommerceCheckoutForm {...product} />);
+      await click();
+      expect(sent(fetchMock)).toHaveLength(2);
+      expect(container.textContent).toContain("訂單 CD-1 已建立");
+    });
+
+    it("asks once more when the price changes again after an expired admission", async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(admitted(current(150_000)))
+        .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: "x", code: "CHECKOUT_ADMISSION_EXPIRED" }) })
+        .mockResolvedValueOnce(admitted(current(170_000))).mockResolvedValue(created);
+      const click = await submitter(fetchMock, <CommerceCheckoutForm {...product} />);
+      for (let index = 0; index < 3; index += 1) await click();
+      expect(sent(fetchMock)[2]![1].displayedPrice).toEqual({ priceCents: 150_000, currency: "TWD" });
+      expect(total()).toContain("1,700");
+      expect(container.textContent).not.toContain("已建立");
+      await click();
+      expect(container.textContent).toContain("訂單 CD-1 已建立");
+    });
+
+    it("sends no price for a recovered order or a sales page, which keep their own terms", async () => {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 503, json: async () => ({}) });
+      const click = await submitter(fetchMock, <CommerceCheckoutForm {...product} recoveryOnly />);
+      await click();
+      expect(sent(fetchMock)[0]![1]).not.toHaveProperty("displayedPrice");
+    });
+  });
+
+  it("keeps the identity when the first answer was lost and the buyer corrects the Email, so no second order can be opened (A21-06 p-2)", async () => {
+    const admitted = { ok: true, status: 200, json: async () => ({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z" }) };
+    const fetchMock = vi.fn().mockResolvedValueOnce(admitted).mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "raw diagnostics", code: "CHECKOUT_DETAILS_DIFFER" }) });
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => { root.render(<CommerceCheckoutForm vendorId="vendor-1" productId="product-1" productName="商品" fulfillmentType="digital" />); });
+    const form = container.querySelector("form")!;
+    form.querySelector<HTMLInputElement>('[name="buyerName"]')!.value = "測試買家";
+    const email = form.querySelector<HTMLInputElement>('[name="buyerEmail"]')!;
+    email.value = "wrong@example.test";
+    const click = () => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await click();
+    email.value = "buyer@example.test";
+    await click();
+    await click();
+    expect(container.textContent).toContain("和那筆訂單不同，所以沒有再建立新訂單");
+    expect(container.textContent).toContain("請不要重複付款");
+    expect(container.textContent).not.toContain("商品可能已售完");
+    expect(readCheckoutIdempotencyKey(window.sessionStorage, "vendor-1", "product-1")).toBe(key);
+    expect(new Set(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).idempotencyKey))).toEqual(new Set([key]));
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/admission"))).toHaveLength(1);
   });
 
   it("does not call a recovered order sold out when it ended before the admission (A20-06 review n-1)", async () => {

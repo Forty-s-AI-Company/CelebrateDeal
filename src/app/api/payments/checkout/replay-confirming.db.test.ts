@@ -7,6 +7,7 @@ import { POST as checkout } from "@/app/api/payments/checkout/route";
 import { CHECKOUT_ADMISSION_COOKIE } from "@/lib/checkout-admission";
 import { getDb } from "@/lib/db";
 import { REPAY_CONFIRMATION_WINDOW_MS } from "@/lib/buyer-repay-guard";
+import { repurchaseIdempotencyKey } from "@/lib/checkout-repurchase-key";
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
 import { MANUAL_RECONCILIATION_EVENT_TYPE, MANUAL_RECONCILIATION_STATUS } from "@/lib/payment-webhook-manual-reconciliation";
 
@@ -87,10 +88,11 @@ async function pendingPayUniCheckout(label: string) {
     const response = await recoverCheckout(post("/api/payments/checkout/recovery", { ...scope, idempotencyKey }));
     return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() as Record<string, unknown> };
   };
-  return { vendor, payment, formPayload, submit, readmit, recover };
+  return { vendor, scope, idempotencyKey, payment, formPayload, submit, readmit, recover };
 }
 type Pending = Awaited<ReturnType<typeof pendingPayUniCheckout>>;
 
+const DETAILS_DIFFER = { error: "Idempotency key already used for another checkout", code: "CHECKOUT_DETAILS_DIFFER" };
 const EXPIRED = { status: 409, body: { error: "Checkout admission expired or invalid", code: "CHECKOUT_ADMISSION_EXPIRED" } };
 async function answer(response: Response) {
   return { status: response.status, body: await response.json() as Record<string, unknown> };
@@ -142,7 +144,8 @@ async function expectConfirming(order: Pending, repurchaseAllowed: boolean) {
   expect(body).not.toContain("payuni");
   expect(body).not.toContain("synthetic-form");
   expect(await order.recover()).toEqual({ status: 409, cache: "private, no-store",
-    body: { error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed } });
+    body: { error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed,
+      ...(repurchaseAllowed ? { repurchaseKey: repurchaseIdempotencyKey({ ...order.scope, idempotencyKey: order.idempotencyKey }) } : {}) } });
 }
 
 describe("resending a checkout whose payment page may no longer be paid (A20-06, PostgreSQL)", { timeout: 60_000 }, () => {
@@ -259,6 +262,111 @@ describe("resending a checkout whose payment page may no longer be paid (A20-06,
     await storePaidNotification(a);
     const response = await a.submit({ buyer: { ...buyer, email: "someone-else@example.test" } });
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "Idempotency key already used for another checkout" });
+    expect(await response.json()).toEqual(DETAILS_DIFFER);
+  });
+
+  it("answers a corrected Email after a lost response without a second order, and keeps the original one payable (A21-06 p-2)", async () => {
+    // The answer to the first submit never reached the buyer, who then corrects the Email.
+    const a = await pendingPayUniCheckout("a");
+    for (let click = 0; click < 2; click += 1) {
+      expect(await answer(await a.submit({ buyer: { ...buyer, email: "corrected@example.test" } }))).toEqual({ status: 409, body: DETAILS_DIFFER });
+    }
+    expect(await db.paymentTransaction.count({ where: { vendorId: a.vendor.id } })).toBe(1);
+    await expectForm(a);
+    // Another tenant's or product's checkout is not ours to name: no code, as before.
+    const b = await pendingPayUniCheckout("b");
+    expect((await recoverCheckout(post("/api/payments/checkout/recovery", { vendorId: b.vendor.id, productId: a.scope.productId, idempotencyKey: a.idempotencyKey }))).status).toBe(404);
+  });
+});
+
+/** One browser: what a tab does after the buyer confirmed that the old order is unpaid. */
+async function openTab(scope: { vendorId: string; productId: string }, idempotencyKey: string, session = "") {
+  const admitted = await admitCheckout(post("/api/payments/checkout/admission", { ...scope, idempotencyKey }, session));
+  const body = await admitted.json() as { admissionToken?: string };
+  const cookie = admitted.ok ? `${CHECKOUT_ADMISSION_COOKIE}=${admitted.cookies.get(CHECKOUT_ADMISSION_COOKIE)!.value}` : session;
+  return { status: admitted.status, cookie, submit: () => checkout(post("/api/payments/checkout",
+    { ...scope, admissionToken: body.admissionToken, idempotencyKey, buyer, shipping }, cookie)) };
+}
+
+describe("buying again after an order that is being confirmed (A21-06 M7, PostgreSQL)", { timeout: 60_000 }, () => {
+  async function repurchaseKeyOf(order: Pending) {
+    const { body } = await order.recover();
+    expect(body).toMatchObject({ code: "PAYMENT_CONFIRMING", repurchaseAllowed: true });
+    return String(body.repurchaseKey);
+  }
+
+  it("makes one new order when two tabs buy again at the same moment", async () => {
+    const a = await pendingPayUniCheckout("a");
+    await passDeadline(a);
+    const keys = await Promise.all([repurchaseKeyOf(a), repurchaseKeyOf(a)]);
+    expect(new Set(keys).size).toBe(1);
+    expect(keys[0]).not.toBe(a.idempotencyKey);
+
+    const first = await openTab(a.scope, keys[0]!);
+    const second = await openTab(a.scope, keys[1]!, first.cookie);
+    const responses = await Promise.all([first.submit(), second.submit()]);
+    // The slower tab gets the same order, or is told that it is being made.
+    for (const response of responses) expect([200, 425]).toContain(response.status);
+    expect(responses.some((response) => response.status === 200)).toBe(true);
+    const created = await db.paymentTransaction.findMany({ where: { vendorId: a.vendor.id, id: { not: a.payment.id } }, select: { id: true, checkoutIdempotencyKey: true } });
+    expect(created).toEqual([{ id: expect.any(String), checkoutIdempotencyKey: keys[0] }]);
+    expect(await db.commerceOrder.count({ where: { vendorId: a.vendor.id } })).toBe(2);
+    // Pressing again later still reaches that order.
+    const again = await second.submit();
+    expect(await answer(again)).toMatchObject({ status: 200, body: { transactionId: created[0]!.id } });
+  });
+
+  it("withdraws the repurchase once the old order was just paid, or a paid notification waits", async () => {
+    const paid = await pendingPayUniCheckout("paid");
+    const notified = await pendingPayUniCheckout("notified");
+    for (const order of [paid, notified]) {
+      await passDeadline(order);
+      await repurchaseKeyOf(order);
+    }
+    // Between the confirmation on the other page and this page's own question.
+    await db.$transaction([
+      db.paymentTransaction.update({ where: { id: paid.payment.id }, data: { status: "paid" } }),
+      db.commerceOrder.updateMany({ where: { vendorId: paid.vendor.id }, data: { status: "paid", paidAt: new Date(), paidAmountCents: PRICE_CENTS } }),
+    ]);
+    await storePaidNotification(notified);
+    const afterPaid = await paid.recover();
+    expect(afterPaid.status).toBe(409);
+    expect(afterPaid.body).toEqual({ error: "Checkout request already finished" });
+    await expectConfirming(notified, false);
+  });
+
+  it("gives no repurchase while the order can still be paid, and none for another tenant's or product's order", async () => {
+    const a = await pendingPayUniCheckout("a");
+    const b = await pendingPayUniCheckout("b");
+    const open = await a.recover();
+    expect(open.status).toBe(200);
+    expect(open.body).not.toHaveProperty("repurchaseKey");
+    await passDeadline(a);
+    const keyA = await repurchaseKeyOf(a);
+    for (const scope of [{ ...a.scope, vendorId: b.vendor.id }, { ...a.scope, productId: b.scope.productId }]) {
+      const foreign = await recoverCheckout(post("/api/payments/checkout/recovery", { ...scope, idempotencyKey: a.idempotencyKey }));
+      expect(await answer(foreign)).toEqual({ status: 404, body: { error: "Checkout recovery not found" } });
+    }
+    // The same old key under another tenant leads to another identity, so nothing crosses over.
+    expect(repurchaseIdempotencyKey({ ...a.scope, vendorId: b.vendor.id, idempotencyKey: a.idempotencyKey })).not.toBe(keyA);
+  });
+});
+
+describe("a price that changed while the page was open (A21-06 p-1, PostgreSQL)", { timeout: 60_000 }, () => {
+  it.each([["up", PRICE_CENTS * 2], ["down", PRICE_CENTS / 2]])("names the new price (%s) before any order and charges only that one", async (_label, priceCents) => {
+    const page = await openCheckout("price");
+    await db.product.update({ where: { id: page.product.id }, data: { priceCents, revision: { increment: 1 } } });
+    const admitted = await admitCheckout(post("/api/payments/checkout/admission", { ...page.scope, idempotencyKey: page.idempotencyKey, displayedPrice: { priceCents: PRICE_CENTS, currency: "TWD" } }));
+    expect(await answer(admitted)).toMatchObject({ status: 200, body: { currentPrice: { priceCents, currency: "TWD" } } });
+    expect(await db.paymentTransaction.count({ where: { vendorId: page.vendor.id } })).toBe(0);
+    expect((await page.readmit()).status).toBe(200);
+    expect(await answer(await page.submit())).toMatchObject({ status: 200, body: { amountCents: priceCents } });
+  });
+
+  it("refuses an order admitted at a price that changed again before the buyer confirmed it", async () => {
+    const page = await openCheckout("price");
+    await db.product.update({ where: { id: page.product.id }, data: { priceCents: PRICE_CENTS * 2, revision: { increment: 1 } } });
+    expect(await answer(await page.submit())).toEqual({ status: 409, body: { error: "Product changed; reload checkout" } });
+    expect(await db.paymentTransaction.count({ where: { vendorId: page.vendor.id } })).toBe(0);
   });
 });

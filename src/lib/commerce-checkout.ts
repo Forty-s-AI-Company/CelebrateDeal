@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_DETAILS_DIFFER_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 
 import { allowedPaymentUrl } from "@/lib/payment-checkout-presentation";
 import { FunnelCheckoutReferenceSchema } from "@/lib/funnel-commerce";
@@ -79,6 +79,23 @@ export function discountCodeErrorMessage(code: string | undefined) {
   return (code && DISCOUNT_CODE_ERROR_MESSAGES[code]) ?? "目前無法確認折扣碼，請稍後再試。";
 }
 
+const CheckoutPriceSchema = z.object({
+  priceCents: z.number().int().safe().nonnegative(),
+  currency: z.string().regex(/^[A-Z]{3}$/u),
+}).strict();
+export type CheckoutPrice = z.infer<typeof CheckoutPriceSchema>;
+
+/**
+ * The price the buyer sees, sent when a new checkout is admitted (A21-06 p-1).
+ * Never used as an amount: it only asks for the current one. A page loaded
+ * before this field existed does not send it and gets the answer it knows.
+ */
+export const CheckoutDisplayedPriceSchema = CheckoutPriceSchema;
+
+/** Code of the 422 answered before any stock or voucher is used: PayUni cannot charge this total at once. */
+export const CHECKOUT_AMOUNT_OVER_LIMIT_CODE = "CHECKOUT_AMOUNT_OVER_LIMIT";
+
+export type CommerceCheckoutAdmissionResponse = z.infer<typeof CommerceCheckoutAdmissionResponseSchema>;
 export const CommerceCheckoutAdmissionResponseSchema = z.object({
   admissionToken: z.string().regex(/^ca1\.[A-Za-z0-9_-]{1,768}\.[A-Za-z0-9_-]{43}$/u).max(900),
   idempotencyKey: z.string().uuid(),
@@ -88,6 +105,8 @@ export const CommerceCheckoutAdmissionResponseSchema = z.object({
     currency: z.string().regex(/^[A-Z]{3}$/u),
     hash: z.string().regex(/^[a-f0-9]{64}$/u),
   }).strict().optional(),
+  /** The product's current price; only for a new checkout without a signed offer, and only when asked. */
+  currentPrice: CheckoutPriceSchema.optional(),
 }).strict();
 
 export const CommerceCheckoutResponseSchema = z.object({
@@ -153,7 +172,7 @@ export function isAllowedCheckoutDestination(value: string, currentOrigin: strin
   }
 }
 
-const KEEPS_IDENTITY_CODES: ReadonlySet<unknown> = new Set([PAYMENT_CONFIRMING_CODE, CHECKOUT_PAID_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_ADMISSION_EXPIRED_CODE]);
+const KEEPS_IDENTITY_CODES: ReadonlySet<unknown> = new Set([PAYMENT_CONFIRMING_CODE, CHECKOUT_PAID_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_DETAILS_DIFFER_CODE]);
 
 /** This checkout identity has an order, or may have one: dropping it would let the next click open a second order (A20-06). */
 function keepsCheckoutIdentity(code: unknown): code is string {
@@ -164,7 +183,7 @@ function keepsCheckoutIdentity(code: unknown): code is string {
 export async function readCheckoutErrorCode(response: Pick<Response, "json">) {
   try {
     const body: unknown = await response.json();
-    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || keepsCheckoutIdentity(body.code) || isDiscountCodeErrorCode(body.code))
+    return body && typeof body === "object" && "code" in body && (body.code === "LIVE_VOUCHER_ALREADY_USED" || body.code === "FLASH_SALE_UNAVAILABLE" || body.code === "POST_PURCHASE_UNAVAILABLE" || body.code === "CHECKOUT_BUSY" || body.code === CHECKOUT_AMOUNT_OVER_LIMIT_CODE || keepsCheckoutIdentity(body.code) || isDiscountCodeErrorCode(body.code))
       ? body.code : undefined;
   } catch { return undefined; }
 }
@@ -175,6 +194,8 @@ export function checkoutErrorMessage(status: number, code?: string) {
   if (status === 409 && code === CHECKOUT_ADMISSION_EXPIRED_CODE) return "安全確認已失效，可能是這個結帳頁停留太久。請再按一次；系統會沿用同一筆結帳資料。";
   if (status === 409 && code === CHECKOUT_PAID_CODE) return "這筆訂單已付款，不需要再付一次。請查看訂單狀態；如果想另外再買一次，請重新整理此頁。";
   if (status === 409 && code === CHECKOUT_FINISHED_CODE) return "原訂單已結束，這次沒有建立新訂單。請先查看訂單狀態，避免重複付款；如果還沒付款、想再買，請重新整理此頁。";
+  if (status === 409 && code === CHECKOUT_DETAILS_DIFFER_CODE) return "剛才已經用這個結帳頁建立過一筆訂單，這次填的資料和那筆訂單不同，所以沒有再建立新訂單。請改回當時填的 Email 與資料再送出，或重新整理此頁查看原訂單。如果已經付款，請不要重複付款。";
+  if (status === 422 && code === CHECKOUT_AMOUNT_OVER_LIMIT_CODE) return "這筆訂單超過單筆付款上限 NT$199,999，無法在線上付款；沒有建立訂單，也沒有扣款。如果有加購商品，可以取消加購後再試，或聯絡商家協助。";
   if (status === 409 && code === "POST_PURCHASE_UNAVAILABLE") return "加購優惠已變更或原訂單權益已失效。請先查看原訂單與待付款加購訂單，避免重複付款。";
   if (status === 409 && code === "FLASH_SALE_UNAVAILABLE") return "快閃優惠已變更、結束或綁定先前訂單。請先確認原訂單狀態；若尚未建立訂單，請返回直播重新確認優惠。";
   if (status === 409 && code === "LIVE_VOUCHER_ALREADY_USED") return "優惠券已綁定先前訂單。請先確認原訂單付款狀態，或聯絡商家協助；重新整理不會解除綁定。";
@@ -195,7 +216,7 @@ export const CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE =
 
 /** The form of a recovered order: a refusal without a known reason is most likely a detail that differs from that order. */
 export function recoveryErrorMessage(status: number, code?: string) {
-  if (status !== 409 || code) return checkoutErrorMessage(status, code);
+  if (status !== 409 || (code && code !== CHECKOUT_DETAILS_DIFFER_CODE)) return checkoutErrorMessage(status, code);
   return "填寫的資料可能和原訂單不同，或原訂單已結束。請確認 Email、聯絡、收件與發票資料和當時填的完全相同後重新送出；不確定時請先查看訂單狀態或聯絡客服，避免重複付款。";
 }
 

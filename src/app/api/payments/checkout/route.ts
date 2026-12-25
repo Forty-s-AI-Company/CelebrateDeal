@@ -24,6 +24,7 @@ import type { Prisma } from "@prisma/client";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getCanonicalAppUrl, getPaymentReturnAppUrl } from "@/lib/app-url";
 import {
+  CHECKOUT_AMOUNT_OVER_LIMIT_CODE,
   checkoutRequiresPhone,
   checkoutRequiresShipping,
   CommerceCheckoutRequestSchema,
@@ -52,7 +53,7 @@ import {
   parseCustomCheckoutFields,
   validateCustomCheckoutAnswers,
 } from "@/lib/commerce-custom-checkout";
-import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_DETAILS_DIFFER_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
 import { isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import {
@@ -65,6 +66,7 @@ import {
 import { coursePolicySnapshotFromProduct } from "@/lib/course-policy-snapshot";
 import { isExplicitLocalE2eRuntime } from "@/lib/app-url";
 import { getPaymentProvider } from "@/lib/payment-providers";
+import { PAYUNI_MAX_TRADE_AMOUNT_CENTS } from "@/lib/payment-providers/payuni-amount";
 import { parseCheckoutInvoiceSelection } from "@/lib/taiwan-invoice-validator";
 import { createInvoiceCheckoutIdentityHash } from "@/lib/taiwan-invoice-request";
 import {
@@ -798,11 +800,10 @@ async function existingCheckoutResponse({
     transaction.vendorId !== data.vendorId
     || transaction.checkoutIdempotencyKey !== data.idempotencyKey
     || metadata.productId !== data.productId
-    || !replayBumpMatches(data, bumpId, bumpItem)
-    || !replayDiscountCodeMatches(data, metadata)
   ) {
     return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
   }
+  if (!replayBumpMatches(data, bumpId, bumpItem) || !replayDiscountCodeMatches(data, metadata)) return detailsDifferResponse();
 
   if (!order) {
     return NextResponse.json({ error: "Checkout already in progress" }, { status: 425 });
@@ -817,9 +818,7 @@ async function existingCheckoutResponse({
   if (!Array.isArray(snapshot.customCheckoutFields)) {
     return NextResponse.json({ error: "Checkout snapshot unavailable" }, { status: 503 });
   }
-  if (!replayFunnelMatches(data, metadata, bumpId)) {
-    return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
-  }
+  if (!replayFunnelMatches(data, metadata, bumpId)) return detailsDifferResponse();
   const customCheckout = validateCustomCheckoutAnswersForProduct(snapshot.customCheckoutFields, data.customCheckoutAnswers);
   if (!customCheckout.ok) return customCheckout.response;
   const identity = validateCheckoutIdentity(
@@ -834,9 +833,7 @@ async function existingCheckoutResponse({
   const invoice = validateCheckoutInvoice(data, identity.checkoutIdentityHash);
   if (!invoice.ok) return invoice.response;
   const checkoutIdentityHash = bindOrderBumpCheckoutIdentity(invoice.checkoutIdentityHash, bumpId);
-  if (order.checkoutIdentityHash !== checkoutIdentityHash) {
-    return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
-  }
+  if (order.checkoutIdentityHash !== checkoutIdentityHash) return detailsDifferResponse();
 
   const checkoutSession = storedCheckoutSession(transaction.metadata);
   if (transaction.status !== "pending") {
@@ -871,6 +868,15 @@ async function existingCheckoutResponse({
   }
 }
 
+/**
+ * The same checkout was resent with other details: it says nothing about the
+ * order or its payment, only that the identity is in use. An earlier answer may
+ * have been lost, or its payment page may still be open (A21-06 p-2).
+ */
+function detailsDifferResponse() {
+  return savedIdentityRefusal("Idempotency key already used for another checkout", CHECKOUT_DETAILS_DIFFER_CODE);
+}
+
 /** A refusal after which the browser keeps its checkout identity. */
 function savedIdentityRefusal(error: string, code: string) {
   return NextResponse.json({ error, code }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
@@ -901,6 +907,25 @@ function findExistingCheckout(db: ReturnType<typeof getDb>, data: { vendorId: st
     },
     include: existingCheckoutInclude,
   });
+}
+
+/** PayUni refuses such a trade only when the payment form is built, after stock and vouchers were used. Refuse before that. */
+function amountOverLimitResponse(providerId: string, amountCents: number) {
+  if (providerId !== "payuni" || amountCents <= PAYUNI_MAX_TRADE_AMOUNT_CENTS) return null;
+  return NextResponse.json({ error: "Order total exceeds the payment provider's limit", code: CHECKOUT_AMOUNT_OVER_LIMIT_CODE },
+    { status: 422, headers: { "Cache-Control": "private, no-store" } });
+}
+
+/** 快閃價、加購折抵、折扣碼與優惠券不疊加；實際金額只使用已簽署且重新驗證的報價或伺服器紀錄。 */
+function checkoutDiscountAmountCents({ postPurchaseQuote, saleQuote, discountQuote, voucherClaim }: {
+  postPurchaseQuote?: Pick<Awaited<ReturnType<typeof resolvePostPurchaseCreditQuote>>, "creditAmountCents" | "offerDiscountCents">;
+  saleQuote: { priceCents: number; salePriceCents: number } | null;
+  discountQuote?: { discountAmountCents: number } | null;
+  voucherClaim?: { discountAmountCents: number } | null;
+}) {
+  if (postPurchaseQuote) return postPurchaseQuote.creditAmountCents + postPurchaseQuote.offerDiscountCents;
+  if (saleQuote) return saleQuote.priceCents - saleQuote.salePriceCents;
+  return discountQuote?.discountAmountCents ?? voucherClaim?.discountAmountCents ?? 0;
 }
 
 // The route intentionally keeps the admission, scope, revision and idempotency
@@ -1054,11 +1079,10 @@ export async function POST(request: Request) {
   });
   if (promotion instanceof Response) return promotion;
   const { voucherClaim, discountQuote } = promotion;
-  // 快閃價、加購折抵、折扣碼與優惠券不疊加；實際金額只使用已簽署且重新驗證的報價或伺服器紀錄。
-  const discountAmountCents = postPurchaseQuote ? postPurchaseQuote.creditAmountCents + postPurchaseQuote.offerDiscountCents
-    : saleQuote ? saleQuote.priceCents - saleQuote.salePriceCents
-      : discountQuote?.discountAmountCents ?? voucherClaim?.discountAmountCents ?? 0;
+  const discountAmountCents = checkoutDiscountAmountCents({ postPurchaseQuote, saleQuote, discountQuote, voucherClaim });
   const checkoutAmountCents = product.priceCents + (orderBumpProduct?.priceCents ?? 0) - discountAmountCents;
+  const overLimit = amountOverLimitResponse(provider.id, checkoutAmountCents);
+  if (overLimit) return overLimit;
   const transactionMetadata = { ...checkoutTransactionMetadata({
     productId: parsed.data.productId,
     productName: product.name,

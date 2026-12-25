@@ -242,6 +242,8 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
     expect(await decision(a, new Date(), b.vendor.id)).toBeUndefined();
     await manualRecord(a.vendor.id, a.paymentId, "trade_expired");
     expect(await decision(a)).toBe("retry");
-    expect(await repayOf(b)).toEqual({ decision: "confirming_window", repurchaseHref: `/checkout/${b.vendor.id}/${b.product.id}` });
+    const { checkoutIdempotencyKey } = await db.commerceOrder.findFirstOrThrow({ where: { vendorId: b.vendor.id } });
+    expect(await repayOf(b)).toEqual({ decision: "confirming_window", repurchaseHref: `/checkout/${b.vendor.id}/${b.product.id}`,
+      repurchaseOrder: { vendorId: b.vendor.id, productId: b.product.id, idempotencyKey: checkoutIdempotencyKey } });
   });
 });

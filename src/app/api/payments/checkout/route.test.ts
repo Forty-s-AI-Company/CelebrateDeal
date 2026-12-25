@@ -632,6 +632,31 @@ describe("successful checkout response", () => {
     });
   });
 
+  it("refuses a total PayUni cannot charge at once before using stock, vouchers or the provider (A21-06)", async () => {
+    const product = await db.product.findFirst();
+    paymentProviderMocks.getPaymentProvider.mockReturnValue({ id: "payuni", checkoutReadiness, createCheckoutSession });
+    checkoutReadiness.mockReturnValue("ready");
+    createCheckoutSession.mockResolvedValue({ provider: "payuni", mode: "form_post", checkoutUrl: null, formAction: "https://provider.example.test/submit",
+      formMethod: "POST", formPayload: { EncryptInfo: "synthetic" }, nextAction: "submit_provider_form", externalRequired: true });
+    db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 20_000_000 });
+    const refused = await POST(checkoutRequest());
+    expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 422,
+      body: { error: "Order total exceeds the payment provider's limit", code: "CHECKOUT_AMOUNT_OVER_LIMIT" } });
+    expect(refused.headers.get("cache-control")).toBe("private, no-store");
+    expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
+    expect(liveInteractionMocks.consumeLive).not.toHaveBeenCalled();
+    expect(createCheckoutSession).not.toHaveBeenCalled();
+
+    // The limit itself is still chargeable; what counts is the total after the discount.
+    db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 19_999_900 });
+    expect((await POST(checkoutRequest())).status).toBe(200);
+    expect(inventoryMocks.createReservedPaymentTransaction).toHaveBeenCalledTimes(1);
+    liveInteractionMocks.resolveEligibleVoucherClaim.mockResolvedValueOnce({ id: "claim-1", source: "live", discountAmountCents: 100 });
+    db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 20_000_000 });
+    expect((await POST(checkoutRequest())).status).toBe(200);
+    expect(inventoryMocks.createReservedPaymentTransaction).toHaveBeenCalledTimes(2);
+  });
+
   it("fails before stock reservation when a non-physical product has no active delivery config", async () => {
     db.product.findFirst.mockResolvedValueOnce({
       ...(await db.product.findFirst()),
@@ -1050,7 +1075,7 @@ describe("successful checkout response", () => {
     }));
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout" });
+    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout", code: "CHECKOUT_DETAILS_DIFFER" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
 
@@ -1079,7 +1104,7 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest(undefined, { customCheckoutAnswers: { engraving: "改過內容" } }));
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout" });
+    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout", code: "CHECKOUT_DETAILS_DIFFER" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
 
@@ -1113,7 +1138,7 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest(undefined, { customCheckoutAnswers: { engraving: "改過內容" } }));
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout" });
+    await expect(response.json()).resolves.toEqual({ error: "Idempotency key already used for another checkout", code: "CHECKOUT_DETAILS_DIFFER" });
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
 

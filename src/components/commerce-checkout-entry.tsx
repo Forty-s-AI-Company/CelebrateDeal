@@ -7,15 +7,19 @@ import { CommerceCheckoutForm, type CommerceCheckoutFormProps } from "@/componen
 import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
 import { RepurchaseButton } from "@/components/repurchase-button";
 import { PAYMENT_CONFIRMING_CODE, STOCK_HELD_MESSAGE } from "@/lib/buyer-repay-copy";
-import { CommerceCheckoutRecoveryResponseSchema } from "@/lib/commerce-checkout";
+import { CommerceCheckoutRecoveryResponseSchema, type CheckoutPrice } from "@/lib/commerce-checkout";
 import {
   clearCheckoutIdempotencyKey,
   clearCheckoutRecoveryRecord,
   readCheckoutIdempotencyKey,
+  isCheckoutIdempotencyKey,
   readCheckoutRecoveryRecord,
+  repurchaseConfirmationIsFresh,
   saveCheckoutRecoveryRecord,
+  takeRepurchaseConfirmation,
   checkoutIdempotencyStorageKey,
   type CheckoutRecoveryRecord,
+  type RepurchaseConfirmation,
 } from "@/lib/checkout-idempotency";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
@@ -31,9 +35,11 @@ const fulfillmentLabels = {
 function formatPrice(priceCents: number, currency: string) {
   return formatCurrency(priceCents, currency);
 }
+/** `repurchaseKey`: the one identity the server gives the purchase that replaces this order (A21-06). */
+type ConfirmingState = { kind: "confirming"; repurchaseAllowed: boolean; repurchaseKey?: string; record: CheckoutRecoveryRecord };
 type State =
   | { kind: "loading" | "unavailable" | "finished" | "error" }
-  | { kind: "confirming"; repurchaseAllowed: boolean; record: CheckoutRecoveryRecord }
+  | ConfirmingState
   | { kind: "current"; normalPurchase?: boolean }
   | { kind: "recovered"; terms: Recovery };
 
@@ -47,7 +53,9 @@ async function refusedState(response: Response, record: CheckoutRecoveryRecord):
   try {
     const body: unknown = await response.json();
     if (typeof body === "object" && body !== null && "code" in body && body.code === PAYMENT_CONFIRMING_CODE) {
-      return { kind: "confirming", repurchaseAllowed: "repurchaseAllowed" in body && body.repurchaseAllowed === true, record };
+      const repurchaseAllowed = "repurchaseAllowed" in body && body.repurchaseAllowed === true;
+      const repurchaseKey = repurchaseAllowed && "repurchaseKey" in body && isCheckoutIdempotencyKey(body.repurchaseKey) ? body.repurchaseKey : undefined;
+      return { kind: "confirming", repurchaseAllowed, repurchaseKey, record };
     }
     if (typeof body === "object" && body !== null && "error" in body && typeof body.error === "string") return { kind: "finished" };
   } catch {
@@ -83,6 +91,16 @@ async function askForSavedOrder(record: CheckoutRecoveryRecord, hasCurrent: bool
   }
 }
 
+/** Makes `record` the order this page and the form ask about. Best effort: without storage nothing is remembered anyway. */
+function rememberIdentity(record: CheckoutRecoveryRecord) {
+  try {
+    window.sessionStorage.setItem(checkoutIdempotencyStorageKey(record.vendorId, record.productId), record.idempotencyKey);
+    saveCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname, record);
+  } catch {
+    // The state the server just gave is shown all the same.
+  }
+}
+
 /**
  * A20-06 R-1: a buyer who mistyped the Email cannot match the original order
  * any more. It cannot be abandoned early (no local fact proves that nobody is
@@ -112,7 +130,8 @@ function NextPurchase({ soldOut, children }: { soldOut: boolean; children?: Reac
   return soldOut ? <p>{STOCK_HELD_MESSAGE}</p> : children;
 }
 
-function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout, repurchase }: {
+function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewCheckout, repurchase, onPriceChange }: {
+  onPriceChange: (price: CheckoutPrice) => void;
   repurchase: (record: CheckoutRecoveryRecord) => void;
   state: State;
   current?: CommerceCheckoutFormProps;
@@ -121,7 +140,7 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   startNewCheckout: () => void;
 }) {
   const soldOut = Boolean(current?.recoveryOnly);
-  if (state.kind === "current" && current) return <CommerceCheckoutForm key="current" {...current} flashSaleRunId={state.normalPurchase ? undefined : current.flashSaleRunId} />;
+  if (state.kind === "current" && current) return <CommerceCheckoutForm key="current" {...current} flashSaleRunId={state.normalPurchase ? undefined : current.flashSaleRunId} onPriceChange={onPriceChange} />;
   if (state.kind === "recovered") {
     const { repurchaseAvailableAt, ...terms } = state.terms;
     return <>
@@ -135,6 +154,12 @@ function CheckoutContent({ state, current, externalCheckoutUrl, retry, startNewC
   if (state.kind === "confirming") return <div className="space-y-3 text-sm text-slate-700"><PaymentConfirmingNotice repurchase={current && !soldOut && state.repurchaseAllowed ? <RepurchaseButton onConfirm={() => repurchase(state.record)} /> : null} />{state.repurchaseAllowed ? <NextPurchase soldOut={soldOut} /> : null}<FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink></div>;
   if (state.kind === "finished") return <div role="status" className="space-y-3 text-sm text-slate-700"><p>原結帳請求已結束。請先查看訂單狀態，避免重複付款。</p><p>這筆訂單可能已付款完成；如果已經付款，就不需要再購買一次。</p><FullPageLink href="/support/orders" className="block font-semibold text-blue-700 underline">查看原訂單與付款狀態</FullPageLink>{current ? <NextPurchase soldOut={soldOut}><button type="button" className="font-semibold text-blue-700 underline" onClick={startNewCheckout}>確認後開始新訂單</button></NextPurchase> : null}</div>;
   return <div role="status" className="space-y-3 text-sm text-slate-700"><p>目前無法建立新訂單，也找不到這個瀏覽器先前建立的待付款訂單。</p>{externalCheckoutUrl ? <a className="font-semibold text-blue-700 underline" href={externalCheckoutUrl}>前往商家指定的結帳頁</a> : null}</div>;
+}
+
+/** What the summary beside the form describes: the saved order, or the product at the price the form shows. */
+function displayedTerms(state: State, current: CommerceCheckoutFormProps | undefined, updatedPrice: CheckoutPrice | null): Recovery | CommerceCheckoutFormProps | undefined {
+  if (state.kind === "recovered") return state.terms;
+  return state.kind === "current" && current ? { ...current, ...updatedPrice } : undefined;
 }
 
 export function CommerceCheckoutEntry({
@@ -155,12 +180,17 @@ export function CommerceCheckoutEntry({
   const [repurchases, setRepurchases] = useState(0);
   // The confirmed button disappears with its notice: hand focus to what replaces it.
   useEffect(() => { if (repurchases > 0) contentRef.current?.focus(); }, [repurchases]);
+  // The price the form last got from the server, when it differs from the loaded page.
+  const [updatedPrice, setUpdatedPrice] = useState<CheckoutPrice | null>(null);
+  // Kept outside storage until it is answered: a failed lookup may be tried again.
+  const confirmedElsewhere = useRef<RepurchaseConfirmation | null>(null);
 
-  function startNewCheckout() {
+  function startNewCheckout(nextKey?: string) {
     // Without stock the new form could not be sent: keep the saved order (A20-06 m-1).
     if (!current || current.recoveryOnly) return;
     try {
-      clearCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
+      if (nextKey) window.sessionStorage.setItem(checkoutIdempotencyStorageKey(current.vendorId, current.productId), nextKey);
+      else clearCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
       clearCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname);
       const url = new URL(window.location.href);
       url.searchParams.delete("resume");
@@ -174,6 +204,22 @@ export function CommerceCheckoutEntry({
   }
 
   /**
+   * The server just said that the confirmed order may be bought again. Another
+   * tab may have done so already: the replacement has one identity, so ask for
+   * it first and show that order instead of an empty form.
+   */
+  async function openReplacement({ record, repurchaseKey }: ConfirmingState, cancelled: () => boolean) {
+    if (!repurchaseKey || record.vendorId !== current?.vendorId || record.productId !== current.productId) return startNewCheckout();
+    const next = { ...record, idempotencyKey: repurchaseKey };
+    const found = await askForSavedOrder(next, true);
+    if (cancelled()) return;
+    if (found.kind === "current") return startNewCheckout(repurchaseKey);
+    // Not answered: keep the old order, so that checking again asks about it.
+    if (found.kind !== "error") rememberIdentity(next);
+    setState(found);
+  }
+
+  /**
    * The buyer confirmed they have not paid. This page may have been open for a
    * while, so ask again. Only the same explicit permission starts a new order;
    * anything else (paid meanwhile, unreadable, failed) is shown as it is and
@@ -183,8 +229,21 @@ export function CommerceCheckoutEntry({
     setState({ kind: "loading" });
     setRepurchases((value) => value + 1);
     const latest = await askForSavedOrder(record, Boolean(current));
-    if (latest.kind === "confirming" && latest.repurchaseAllowed) startNewCheckout();
+    if (latest.kind === "confirming" && latest.repurchaseAllowed) await openReplacement(latest, () => false);
     else setState(latest);
+  }
+
+  /**
+   * M7: the same question was already answered on the result page or the order
+   * list, in this tab, for exactly the order asked about here. What the server
+   * says now still decides; a confirmation of another order counts for nothing.
+   */
+  function alreadyConfirmed(saved: State): saved is ConfirmingState {
+    const confirmation = confirmedElsewhere.current;
+    if (saved.kind !== "error") confirmedElsewhere.current = null;
+    return saved.kind === "confirming" && saved.repurchaseAllowed && Boolean(current && !current.recoveryOnly)
+      && confirmation !== null && confirmation.idempotencyKey === saved.record.idempotencyKey
+      && repurchaseConfirmationIsFresh(confirmation, Date.now());
   }
 
   useEffect(() => {
@@ -211,6 +270,16 @@ export function CommerceCheckoutEntry({
           const idempotencyKey = readCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
           if (idempotencyKey) record = { vendorId: current.vendorId, productId: current.productId, idempotencyKey };
         }
+        if (current && !recoveryRecord) {
+          confirmedElsewhere.current = takeRepurchaseConfirmation(window.sessionStorage, current.vendorId, current.productId, Date.now())
+            ?? confirmedElsewhere.current;
+          // Opened from the order list in a tab that never saw this order: it is still the order to ask about.
+          if (!record && confirmedElsewhere.current) {
+            const { vendorId, productId, idempotencyKey } = confirmedElsewhere.current;
+            record = { vendorId, productId, idempotencyKey };
+            window.sessionStorage.setItem(checkoutIdempotencyStorageKey(vendorId, productId), idempotencyKey);
+          }
+        }
       } catch {
         record = null;
       }
@@ -219,14 +288,17 @@ export function CommerceCheckoutEntry({
         return;
       }
       const saved = await askForSavedOrder(record, Boolean(current));
-      if (!cancelled) setState(saved);
+      if (cancelled) return;
+      if (alreadyConfirmed(saved)) await openReplacement(saved, () => cancelled);
+      else setState(saved);
     }
     void load();
     return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the helpers only read `current`, refs and state setters
   }, [attempt, current, recoveryRecord]);
 
-  const terms = state.kind === "recovered" ? state.terms : state.kind === "current" ? current : undefined;
-  const form = <div ref={contentRef} tabIndex={-1} role="group" aria-label="結帳內容" className="focus:outline-none"><CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={startNewCheckout} repurchase={(record) => void repurchase(record)} /></div>;
+  const terms = displayedTerms(state, current, updatedPrice);
+  const form = <div ref={contentRef} tabIndex={-1} role="group" aria-label="結帳內容" className="focus:outline-none"><CheckoutContent state={state} current={current} externalCheckoutUrl={externalCheckoutUrl} retry={() => setAttempt((value) => value + 1)} startNewCheckout={() => startNewCheckout()} repurchase={(record) => void repurchase(record)} onPriceChange={setUpdatedPrice} /></div>;
 
   if (!summary) return form;
   const total = terms?.priceCents !== undefined && terms.currency
