@@ -173,7 +173,7 @@ export default async function AdminStreamReconciliationPage({
 
       <Card className="mb-6 overflow-hidden p-0">
         <div className="border-b border-border px-5 py-4">
-          <h2 className="text-lg font-semibold text-slate-950">最新 reconciliation</h2>
+          <h2 className="text-lg font-semibold text-slate-950">最新對帳紀錄</h2>
           <p className="mt-1 text-sm text-slate-600">匯入本身不會自動扣款；人工決策可影響未鎖定月結採用的影片服務用量基準，但不能變更已鎖定帳務。</p>
         </div>
         {reconciliations.length === 0 ? (
@@ -190,7 +190,7 @@ export default async function AdminStreamReconciliationPage({
                     <td className="px-5 py-4 font-semibold text-slate-950">{item.vendor.name}<span className="mt-1 block font-normal text-slate-500">{item.monthKey}</span></td>
                     <td className="px-5 py-4">{item.provider}</td>
                     <td className="px-5 py-4 tabular-nums">{item.providerWatchMinutes}／{item.internalWatchMinutes}／{item.differenceMinutes}</td>
-                    <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{statusLabel("finance", item.status)}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{item.resolution}</span> : null}</td>
+                    <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{statusLabel("finance", item.status)}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{statusLabel("streamResolution", item.resolution)}</span> : null}</td>
                     <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 digest 前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "管理員核對（非影片服務簽章）" : item.evidenceKind}</span></td>
                     <td className="px-5 py-4 text-xs text-slate-600">{formatDateTime(item.capturedAt)}<span className="mt-1 block">匯入 {formatDateTime(item.createdAt)}</span></td>
                     <td className="px-5 py-4">
@@ -200,7 +200,7 @@ export default async function AdminStreamReconciliationPage({
                           <input type="hidden" name="id" value={item.id} />
                           <label className="sr-only" htmlFor={`resolution-${item.id}`}>處理決策</label>
                           <select id={`resolution-${item.id}`} name="resolution" required defaultValue="" className={inputClassName}>
-                            <option value="" disabled>選擇決策</option><option value="ACCEPT_INTERNAL">ACCEPT_INTERNAL</option><option value="ACCEPT_PROVIDER">採用影片服務數據</option><option value="ESCALATED">ESCALATED</option>
+                            <option value="" disabled>選擇決策</option>{["ACCEPT_INTERNAL", "ACCEPT_PROVIDER", "ESCALATED"].map((value) => <option key={value} value={value}>{statusLabel("streamResolution", value)}</option>)}
                           </select>
                           <label className="sr-only" htmlFor={`note-${item.id}`}>決策備註</label>
                           <textarea id={`note-${item.id}`} name="note" required minLength={10} maxLength={500} rows={3} placeholder="10–500 字人工覆核備註" className="rounded-md border border-border px-3 py-2 text-sm" />

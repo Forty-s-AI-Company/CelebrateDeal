@@ -68,6 +68,20 @@ describe("/billing/invoices route", () => {
     expect(mocks.planFeePrepaidReader).toHaveBeenCalledWith(expect.any(Object), "vendor-current");
   });
 
+  it("says what to do about an overdue invoice, and only for one with an amount", async () => {
+    mocks.invoiceFindMany.mockResolvedValue([
+      { ...invoice, status: "overdue" },
+      { ...invoice, id: "zero", status: "overdue", totalCents: 0 },
+      { ...invoice, id: "open" },
+    ]);
+
+    const html = renderToStaticMarkup(await BillingInvoicesPage());
+
+    expect(html.match(/已超過繳費期限，帳單仍可付款，請打開帳單盡快繳清。/gu)).toHaveLength(1);
+    // One link per invoice: the phone layout restyles the same rows.
+    expect(html.match(/href="\/billing\/invoices\/invoice-current"/gu)).toHaveLength(1);
+  });
+
   it("shows an unset deadline as 未設定", async () => {
     mocks.invoiceFindMany.mockResolvedValue([{ ...invoice, dueAt: null }]);
 
