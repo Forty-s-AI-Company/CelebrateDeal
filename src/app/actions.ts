@@ -1173,7 +1173,7 @@ export async function generateSettlementAction(formData: FormData) {
     if (error instanceof BillingCycleError) {
       if (error.code === "locked") redirect("/admin/billing/settlements?error=locked");
       if (error.code === "negative_payout") redirect("/admin/billing/settlements?error=negative_payout");
-      if (error.code === "terminal_invoice_amount_conflict") redirect("/admin/billing/settlements?error=invoice_conflict");
+      if (error.code === "missing_subscription") redirect("/admin/billing/settlements?error=missing_subscription");
       if (error.code === "conflict") redirect("/admin/billing/settlements?error=conflict");
       if (error.code === "unsupported_currency") redirect("/admin/billing/settlements?error=unsupported_currency");
       if (error.code === "unclassified_payment_purpose") redirect("/admin/billing/settlements?error=unclassified_payment_purpose");
@@ -1200,7 +1200,8 @@ export async function generateSettlementAction(formData: FormData) {
   revalidatePath("/admin/billing/settlements");
   revalidatePath("/billing/settlements");
   revalidatePath("/billing/invoices");
-  redirect("/admin/billing/settlements");
+  if (!result.invoice) redirect("/admin/billing/settlements?status=generated_without_plan");
+  redirect(result.invoiceDifference ? "/admin/billing/settlements?status=invoice_kept" : "/admin/billing/settlements");
 }
 
 const SETTLEMENTS_PATH = "/admin/billing/settlements";

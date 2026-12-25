@@ -53,7 +53,7 @@ export type UnbookedOversoldClose = {
   paymentTransactionId: string;
   closeReason: CloseReason;
   paymentStatus: string;
-  /** The UTC month the payment was collected in (its settlement revenue month). */
+  /** The settlement month that counts the payment as revenue: the UTC month it was collected in, or the later one that settles it (A20-11). */
   revenueMonth: string;
 };
 
@@ -90,7 +90,7 @@ export async function readUnbookedOversoldCloses(db: ReadDb): Promise<UnbookedOv
     }));
     const payments = candidates.length === 0 ? [] : await tx.paymentTransaction.findMany({
       where: { id: { in: candidates.map((item) => item.paymentTransactionId) }, status: { in: UNBOOKED_STATUSES } },
-      select: { id: true, vendorId: true, status: true, occurredAt: true },
+      select: { id: true, vendorId: true, status: true, occurredAt: true, settlementMonthKey: true },
     });
     const bookings = payments.length === 0 ? [] : await tx.refundRecord.findMany({
       where: { providerEventId: { in: payments.map((payment) => `${OVERSOLD_PROVIDER_REFUND_BOOKING_PREFIX}${payment.id}`) } },
@@ -105,7 +105,7 @@ export async function readUnbookedOversoldCloses(db: ReadDb): Promise<UnbookedOv
       // Tenant-bound: the payment must belong to the work item's own vendor.
       if (!payment || payment.vendorId !== candidate.vendorId) continue;
       if (booked.has(`${payment.vendorId}:${payment.id}`)) continue;
-      items.push({ ...candidate, paymentStatus: payment.status, revenueMonth: payment.occurredAt.toISOString().slice(0, 7) });
+      items.push({ ...candidate, paymentStatus: payment.status, revenueMonth: payment.settlementMonthKey ?? payment.occurredAt.toISOString().slice(0, 7) });
     }
     items.sort((a, b) => a.vendorId.localeCompare(b.vendorId) || a.revenueMonth.localeCompare(b.revenueMonth) || a.workItemId.localeCompare(b.workItemId));
 

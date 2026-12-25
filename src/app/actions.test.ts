@@ -5886,13 +5886,22 @@ describe("generateSettlementAction", () => {
     }));
   });
 
-  it("fails closed instead of overwriting a paid invoice when recalculation changes its amount", async () => {
-    mocks.generateSettlementForVendor.mockRejectedValueOnce(
-      new BillingCycleError("terminal_invoice_amount_conflict"),
-    );
+  it("says what did not change: a paid invoice, or no invoice without a plan (A20-11)", async () => {
+    const generated = { settlement: { id: "settlement-1" }, existingSettlement: null, calculation: { payoutableAmountCents: 8_000 } };
+    mocks.generateSettlementForVendor.mockResolvedValueOnce({
+      ...generated, invoice: { id: "invoice-1", status: "paid" }, invoiceDifference: { totalCents: { invoice: 1, calculated: 2 } },
+    });
+    await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow("redirect:/admin/billing/settlements?status=invoice_kept");
+    mocks.generateSettlementForVendor.mockResolvedValueOnce({ ...generated, invoice: null, invoiceDifference: null });
+    await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow("redirect:/admin/billing/settlements?status=generated_without_plan");
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns a month without a plan and without money to the page, not to an error screen (A20-11)", async () => {
+    mocks.generateSettlementForVendor.mockRejectedValueOnce(new BillingCycleError("missing_subscription"));
 
     await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(
-      "redirect:/admin/billing/settlements?error=invoice_conflict",
+      "redirect:/admin/billing/settlements?error=missing_subscription",
     );
 
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-1", "2026-12");
