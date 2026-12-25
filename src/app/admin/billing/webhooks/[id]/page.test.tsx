@@ -288,6 +288,36 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain(`&quot;bookedProviderTradeNo&quot;: &quot;${booked}&quot;`);
   });
 
+  it.each([
+    ["booked with another trade since", "paid", "10000000000000000001", "不要退這一筆"],
+    ["still waiting", "pending", null, "這筆付款還沒有入帳"],
+  ])("shows the trade number the matched payment is %s, not the one stored on the event (A21-14 review MINOR-2)", async (_label, status, booked, text) => {
+    mocks.findUnique.mockResolvedValue({
+      ...event, vendorId: "vendor-a", eventId: "manual:CD-1:1:1", status: "needs_manual_reconciliation",
+      payload: { raw: {}, reconciliation: { reason: "trade_number_missing", providerTradeNo: null, matchedTransaction: "payment-1" } },
+    });
+    mocks.paymentFindFirst.mockResolvedValue({ id: "payment-1", orderNumber: "CD-1", status, providerTradeNo: booked });
+
+    const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
+
+    expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: { id: "payment-1", vendorId: "vendor-a" } }));
+    const card = html.match(/data-testid="reconciliation-matched-payment"[\s\S]*?<\/section>/u)?.[0] ?? "";
+    expect(card).toContain("CD-1");
+    expect(card).toContain(text);
+    if (booked) expect(card).toContain(booked);
+    else expect(card).not.toContain("不要退這一筆");
+    expect(card).toContain("金流沒有提供");
+  });
+
+  it("reads no matched payment for a manual event without a vendor", async () => {
+    mocks.findUnique.mockResolvedValue({
+      ...event, vendorId: null, status: "needs_manual_reconciliation", payload: { reconciliation: { reason: "payment_type_not_allowed", matchedTransaction: "payment-1" } },
+    });
+    const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
+    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
+    expect(html).not.toContain("reconciliation-matched-payment");
+  });
+
   it("shows only known close results and errors from the query string", async () => {
     mocks.findUnique.mockResolvedValue({ ...event, status: "manual_reconciliation_resolved" });
     const closed = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
@@ -546,10 +576,12 @@ describe("/admin/billing/webhooks/[id] oversold refund work item (A7 PR ③)", (
     }
   });
 
-  it("leaves other reconciliation events without the oversold block or a payment read", async () => {
+  it("leaves other reconciliation events without the oversold block, reading only their payment's identity", async () => {
     mocks.findUnique.mockResolvedValue({ ...event, status: "needs_manual_reconciliation", vendorId: "vendor-a", eventId: "manual:CD-1:1:none", payload: { reconciliation: { reason: "signature_mismatch", matchedTransaction: "payment-1" } } });
     const html = await render();
-    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
+    expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith({
+      where: { id: "payment-1", vendorId: "vendor-a" }, select: { orderNumber: true, status: true, providerTradeNo: true },
+    });
     expect(html).not.toContain("付款後商品已售完：待退款");
     expect(html).toContain('value="provider_not_collected"');
   });

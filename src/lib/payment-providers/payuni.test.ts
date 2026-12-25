@@ -4,7 +4,7 @@ import type { BillingPlan, PaymentTransaction, Product, Vendor } from "@prisma/c
 import { payUniPaymentProvider } from "@/lib/payment-providers/payuni";
 import { buildPayUniSandboxWebhookFixture } from "@/lib/payment-providers/payuni-fixtures";
 import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
-import { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
+import { PaymentWebhookNotActionableError, PaymentWebhookUnreadableCollectionError } from "@/lib/payment-providers/types";
 import { manualReconciliationEventId } from "@/lib/payment-webhook-manual-reconciliation";
 import { PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
 
@@ -861,6 +861,27 @@ describe("PayUni provider", () => {
     stubPayUniEnv();
 
     await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.toThrow(error);
+  });
+
+  it.each([
+    ["no order number", { MerTradeNo: "" }, "order_number_missing", "Missing PayUni order number."],
+    ["no amount", { TradeAmt: "" }, "field_invalid", "Invalid PayUni trade amount."],
+    ["an amount that is no number", { TradeAmt: "NT$1,990" }, "field_invalid", "Invalid PayUni trade amount."],
+    ["a fee that is no number", { GatewayFee: "abc" }, "field_invalid", "Invalid PayUni amount field."],
+  ])("reports a collection with %s as unreadable, with its trade number (A21-14)", async (_label, patch, problem, message) => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeNo: "10000000000000000001", TradeAmt: 1990, MerTradeNo: "CD-UNREADABLE", ...patch };
+
+    const error = await payUniPaymentProvider.normalizePayload(JSON.stringify(payload)).catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(PaymentWebhookUnreadableCollectionError);
+    expect(error).toMatchObject({ problem, message, identifiers: { providerTradeNo: "10000000000000000001" } });
+  });
+
+  it("does not report a refused failure notice as a collection", async () => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeStatus: "2", TradeAmt: 1990, MerTradeNo: "" };
+    await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.not.toBeInstanceOf(PaymentWebhookUnreadableCollectionError);
   });
 
   it("sends a collection without a trade number to manual reconciliation, never to a paid event (A21-14)", async () => {

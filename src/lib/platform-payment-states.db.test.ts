@@ -687,7 +687,7 @@ describe("the trade number of a collection the callback refuses on a paid order 
     for (const tradeNo of [booked, other, ""]) expect(await deliver(orderNumber, tradeNo)).toEqual(reviewed);
     // Before A21-14 a digits-only trade was recorded under the order number.
     const legacy = await db.webhookEvent.create({
-      data: { provider: "payuni", eventId: `manual:${orderNumber}:1:3`, eventType: "manual_reconciliation", vendorId: vendor.id, status: OPEN, maxRetries: 0, payload: { raw: { TradeNo: booked } } },
+      data: { provider: "payuni", eventId: `manual:${orderNumber}:1:3`, eventType: "manual_reconciliation", vendorId: vendor.id, status: OPEN, maxRetries: 0, payload: { raw: { TradeNo: booked }, reconciliation: { orderNumber } } },
     });
 
     expect((await notify(orderNumber, booked)).status).toBe(200);
@@ -697,5 +697,21 @@ describe("the trade number of a collection the callback refuses on a paid order 
     expect(statuses).toEqual(new Map([
       [`manual:${booked}:1:2`, CLOSED], [`manual:${other}:1:2`, OPEN], [`manual:${orderNumber}:1:2`, OPEN], [legacy.eventId, CLOSED],
     ]));
+  });
+
+  it("never closes another vendor's or another trade's record through an underscore (review MINOR-4)", async () => {
+    const [vendor, other] = [await createVendor(), await createVendor()];
+    const mine = await planSelection(vendor.id, await createPlan());
+    const theirs = await planSelection(other.id, await createPlan());
+    const key = randomUUID().slice(0, 8);
+    const [booked, lookalike] = [tradeNumber(`A_${key}`), tradeNumber(`AX${key}`)];
+    await deliver(theirs.orderNumber, lookalike, { paymentType: "2" });
+    await deliver(mine.orderNumber, tradeNumber(`AY${key}`), { paymentType: "2" });
+    await deliver(mine.orderNumber, booked, { paymentType: "2" });
+
+    expect((await notify(mine.orderNumber, booked)).status).toBe(200);
+
+    expect(await workItems(other.id)).toMatchObject([{ eventId: `manual:AX${key}:1:2`, status: OPEN }]);
+    expect((await workItems(vendor.id)).map((item) => [item.eventId, item.status])).toEqual([[`manual:AY${key}:1:2`, OPEN], [`manual:A_${key}:1:2`, CLOSED]]);
   });
 });

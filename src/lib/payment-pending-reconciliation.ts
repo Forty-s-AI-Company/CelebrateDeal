@@ -8,6 +8,7 @@ import {
   PaymentQueryProviderError,
   type PaymentProviderAdapter,
   type PendingPaymentQueryResult,
+  type PendingQueryReportedTrades,
 } from "@/lib/payment-providers/types";
 import { classifyPaymentWebhookFailure, paymentWebhookFailureMessage } from "@/lib/payment-webhook-errors";
 import {
@@ -32,6 +33,8 @@ import {
   paymentHeldForManualReconciliation,
   pendingReconcileManualEventId,
   reopenClosedManualReconciliationEvent,
+  TRADE_NUMBER_MISSING_REASON,
+  unnumberedCollectionHoldEventId,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { processPaymentWebhook, type PaymentWebhookExpectedScope, type PaymentWebhookPayloadInput } from "@/lib/payment-webhooks";
 import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
@@ -49,9 +52,9 @@ import { reportWebhookRetryAlert } from "@/lib/webhook-retry";
  * PayUni payments that are still undecided here (`pending`, or `expired`
  * because the local inventory reservation timed out while the callback was
  * missing), created between PAYMENT_RECONCILE_MIN_AGE_MS and
- * PAYMENT_RECONCILE_MAX_AGE_MS ago, not held for manual reconciliation, and
- * due on their own back-off. The job is off unless the deployment sets
- * PAYMENT_RECONCILE_ENABLED=true.
+ * PAYMENT_RECONCILE_MAX_AGE_MS ago, not held for manual reconciliation (except
+ * for a missing trade number, A21-14), and due on their own back-off. The job
+ * is off unless the deployment sets PAYMENT_RECONCILE_ENABLED=true.
  *
  * A provider decision is never applied here. `paid` and `failed` become the
  * same normalized payload a callback for that trade state produces (same
@@ -233,8 +236,13 @@ function scan(db: ReconcileDb, now: Date, limit: number) {
         AND t."orderNumber" IS NOT NULL
         AND t."createdAt" >= ${utcTimestamp(oldest)}
         AND t."createdAt" <= ${utcTimestamp(newest)}
-        -- A held payment is a human's; only an active row of ours is visited once more to close it.
-        AND (t."metadata" IS NULL OR t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text IS NULL OR r."id" IS NOT NULL)
+        -- A held payment is a human's; only an active row of ours is visited once more to close it,
+        -- and a query can find the number a collection came without (unnumberedCollectionHoldEventId).
+        AND (t."metadata" IS NULL OR t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text IS NULL OR r."id" IS NOT NULL
+          OR (t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ->> 'reason' = ${TRADE_NUMBER_MISSING_REASON}
+            AND COALESCE(t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ->> 'lastWebhookEventId',
+              t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ->> 'webhookEventId')
+              = t."metadata" -> ${PAYMENT_MANUAL_RECONCILIATION_METADATA_KEY}::text ->> 'webhookEventId'))
         AND (r."id" IS NULL OR (r."status" = 'active' AND r."nextQueryAt" <= ${utcTimestamp(now)}))
     )
     SELECT "transactionId", "vendorId", "reconciliationId", "attempts", "providerTradeSeen"
@@ -325,11 +333,14 @@ type ManualReviewInput = {
   hold: boolean;
   /** Add a needs_manual_reconciliation WebhookEvent (the platform's existing reconciliation queue). */
   recordEvent: boolean;
+  /** The work item that is already open for this payment, when no event is added. */
+  webhookEventId?: string;
   providerTradeNo?: string;
   tradeStatus?: string;
   paymentType?: string;
   expectedAmountCents?: number;
   reportedAmountCents?: number;
+  reportedTrades?: PendingQueryReportedTrades;
   rawSnapshot?: Record<string, string | number | boolean>;
 };
 
@@ -376,6 +387,7 @@ async function recordManualEvent(context: ReconcileContext, transaction: Reconci
             paymentType: input.paymentType ?? null,
             expectedAmountCents: input.expectedAmountCents ?? null,
             reportedAmountCents: input.reportedAmountCents ?? null,
+            ...(input.reportedTrades ? { reportedTrades: input.reportedTrades } : {}),
             matchedTransaction: transaction.id,
             attempts: context.attempts,
           }),
@@ -417,7 +429,7 @@ async function holdPendingPayment(context: ReconcileContext, reason: string, web
  */
 export async function flagManualReview(context: ReconcileContext, transaction: ReconcilableTransaction, input: ManualReviewInput) {
   const orderNumber = transaction.orderNumber ?? transaction.id;
-  const webhookEventId = input.recordEvent ? await recordManualEvent(context, transaction, orderNumber, input) : undefined;
+  const webhookEventId = input.recordEvent ? await recordManualEvent(context, transaction, orderNumber, input) : input.webhookEventId;
   const held = input.hold && transaction.status === "pending" && !paymentHeldForManualReconciliation(transaction.metadata)
     ? (await holdPendingPayment(context, input.reason, webhookEventId ?? null)) === 1
     : false;
@@ -555,6 +567,8 @@ export async function applyProviderDecision(
   transaction: ReconcilableTransaction,
   decision: Extract<PendingPaymentQueryResult, { outcome: "paid" | "failed" }>,
   summary: PaymentReconcileSummary,
+  /** The work item to close with a paid decision (A21-14). */
+  unnumberedEventId: string | null = null,
 ): Promise<Outcome> {
   const { db } = context;
   const orderNumber = transaction.orderNumber!;
@@ -563,6 +577,7 @@ export async function applyProviderDecision(
     paymentTransactionId: transaction.id,
     providerName: PAYMENT_RECONCILE_PROVIDER,
     orderNumber,
+    ...(unnumberedEventId ? { unnumberedCollection: { webhookEventId: unnumberedEventId, actorLabel: context.actorLabel ?? ACTOR_LABEL } } : {}),
   };
   // The tenant comes from the server record; the pipeline re-checks the scope
   // inside its Serializable transaction before writing anything.
@@ -713,7 +728,7 @@ async function handleQueryResult(
       return flagManualReview(context, transaction, {
         reason: result.reason, level: "error", hold: result.collectionReported, recordEvent: true,
         providerTradeNo: result.providerTradeNo, tradeStatus: result.tradeStatus, paymentType: result.paymentType,
-        rawSnapshot: result.rawSnapshot,
+        reportedTrades: result.reportedTrades, rawSnapshot: result.rawSnapshot,
       });
     case "paid":
       // Money comes only from the server record; a different provider amount is never applied.
@@ -728,6 +743,84 @@ async function handleQueryResult(
       return applyProviderDecision(context, transaction, result, summary);
     case "failed":
       return applyProviderDecision(context, transaction, result, summary);
+  }
+}
+
+/**
+ * A21-14 review MINOR-1: PayUni reported a collection without its trade
+ * number, the payment waits on a work item, and the query found no single
+ * trade that settles it. What PayUni answered is added to that work item, if
+ * finance has not closed it, instead of opening a second one. The hold stays,
+ * so no stock is released, and no failure or expiry is applied: it would
+ * contradict the signed collection.
+ */
+async function keepUnnumberedCollection(
+  context: ReconcileContext,
+  transaction: ReconcilableTransaction,
+  webhookEventId: string,
+  input: Omit<ManualReviewInput, "level" | "hold" | "recordEvent" | "webhookEventId" | "rawSnapshot">,
+) {
+  const queriedAt = new Date();
+  const answer = JSON.stringify(redactedJsonSnapshot({ ...input, queriedAt: queriedAt.toISOString() }));
+  await context.db.$executeRaw(Prisma.sql`
+    UPDATE "WebhookEvent"
+    SET "payload" = jsonb_set("payload", '{reconciliation,providerQuery}', ${answer}::jsonb), "updatedAt" = ${utcTimestamp(queriedAt)}
+    WHERE "id" = ${webhookEventId} AND "vendorId" = ${context.vendorId} AND "status" = ${MANUAL_RECONCILIATION_STATUS}
+  `);
+  return flagManualReview(context, transaction, { ...input, level: "error", hold: false, recordEvent: false, webhookEventId });
+}
+
+/**
+ * The only way out for the system is one paid trade with the server's amount:
+ * it is booked through the normal pipeline, which closes the work item in the
+ * same transaction. A hold that changed during the query (finance closed the
+ * work item, or another refused collection arrived) makes the answer stale:
+ * nothing is applied and the next due query decides again.
+ */
+async function settleUnnumberedCollection(
+  context: ReconcileContext,
+  transaction: ReconcilableTransaction,
+  webhookEventId: string,
+  result: PendingPaymentQueryResult,
+  summary: PaymentReconcileSummary,
+): Promise<Outcome> {
+  const keep = (reason: string, details: Partial<ManualReviewInput> = {}) => keepUnnumberedCollection(context, transaction, webhookEventId, {
+    providerTradeNo: "providerTradeNo" in result ? result.providerTradeNo : undefined,
+    tradeStatus: "tradeStatus" in result ? result.tradeStatus : undefined,
+    ...details,
+    reason,
+  });
+  const lastAttempt = context.attempts >= PAYMENT_RECONCILE_MAX_ATTEMPTS;
+  switch (result.outcome) {
+    case "not_found":
+      if (lastAttempt) return keep("not_found_after_trade_seen");
+      await finish(context, "active", "not_found", { providerTradeSeen: true });
+      return "notFound";
+    case "pending":
+      if (lastAttempt) return keep("provider_pending_exhausted");
+      await finish(context, "active", "provider_pending", { providerTradeSeen: true });
+      return "pending";
+    case "expired":
+    case "failed":
+      return keep("trade_state_conflict");
+    case "manual_reconciliation":
+      return keep(result.reason, { paymentType: result.paymentType, reportedTrades: result.reportedTrades });
+    case "paid": {
+      if (result.grossAmountCents !== transaction.grossAmountCents) {
+        return keep("amount_mismatch", {
+          tradeStatus: "1", paymentType: "1", expectedAmountCents: transaction.grossAmountCents, reportedAmountCents: result.grossAmountCents,
+        });
+      }
+      const current = await context.db.paymentTransaction.findFirst({
+        where: { id: transaction.id, vendorId: context.vendorId, status: "pending" },
+        select: { metadata: true },
+      });
+      if (unnumberedCollectionHoldEventId(current?.metadata) !== webhookEventId) {
+        await finish(context, "active", "hold_changed", { providerTradeSeen: true });
+        return "inProgress";
+      }
+      return applyProviderDecision(context, transaction, result, summary, webhookEventId);
+    }
   }
 }
 
@@ -751,7 +844,8 @@ async function reconcileCandidate(
     await finish(context, "settled", "already_settled");
     return "alreadySettled";
   }
-  if (paymentHeldForManualReconciliation(transaction.metadata)) {
+  const unnumberedEventId = unnumberedCollectionHoldEventId(transaction.metadata);
+  if (!unnumberedEventId && paymentHeldForManualReconciliation(transaction.metadata)) {
     const ownReason = reconcileHoldReason(transaction.metadata);
     if (ownReason) {
       // Our own manual review recorded its event and hold but stopped before the
@@ -775,11 +869,13 @@ async function reconcileCandidate(
       fingerprint: ["payment-reconcile-query", category],
     });
     if (attempts >= PAYMENT_RECONCILE_MAX_ATTEMPTS) {
+      if (unnumberedEventId) return keepUnnumberedCollection(context, transaction, unnumberedEventId, { reason: "query_attempts_exhausted" });
       return flagManualReview(context, transaction, { reason: "query_attempts_exhausted", level: "error", hold: false, recordEvent: true });
     }
-    await finish(context, "active", `query_error_${category}`);
+    await finish(context, "active", `query_error_${category}`, unnumberedEventId ? { providerTradeSeen: true } : {});
     return "queryErrors";
   }
+  if (unnumberedEventId) return settleUnnumberedCollection(context, transaction, unnumberedEventId, result, summary);
   return handleQueryResult(context, transaction, candidate, result, summary);
 }
 
@@ -818,9 +914,14 @@ async function sweepWindowExpired(db: ReconcileDb, now: Date, limit: number, sum
         summary.notFoundClosed += 1;
         continue;
       }
-      await flagManualReview(context, transaction, {
-        reason: "window_expired", level: "error", hold: false, recordEvent: true,
-      });
+      const unnumberedEventId = unnumberedCollectionHoldEventId(transaction.metadata);
+      if (unnumberedEventId) {
+        await keepUnnumberedCollection(context, transaction, unnumberedEventId, { reason: "window_expired" });
+      } else {
+        await flagManualReview(context, transaction, {
+          reason: "window_expired", level: "error", hold: false, recordEvent: true,
+        });
+      }
       summary.windowExpired += 1;
       summary.manualReview += 1;
     } catch (error) {

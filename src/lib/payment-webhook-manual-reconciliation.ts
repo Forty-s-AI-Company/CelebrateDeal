@@ -17,6 +17,8 @@ export const MANUAL_RECONCILIATION_STATUS = "needs_manual_reconciliation";
 export const MANUAL_RECONCILIATION_RESOLVED_STATUS = "manual_reconciliation_resolved";
 /** A closed event put back on the queue by a later refused callback for the same trade state (A8-b). */
 export const MANUAL_RECONCILIATION_REOPEN_AUDIT_ACTION = "payment_webhook_manual_reconciliation_reopened";
+/** An event closed by the system because a provider query found the trade it lacked (A21-14). */
+export const MANUAL_RECONCILIATION_AUTO_CLOSE_AUDIT_ACTION = "payment_webhook_manual_reconciliation_auto_closed";
 const MANUAL_RECONCILIATION_EVENT_PREFIX = "manual:";
 const PAID_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
 
@@ -306,11 +308,17 @@ export async function resolveManualReconciliationForPaidTrade(
   input: { provider: string; orderNumber: string; providerTradeNo?: string; resolvedByEventId: string },
 ) {
   const tradeRef = paymentTradeReference(input.providerTradeNo);
+  // The prefix alone is no proof: `_` matches any character in LIKE. The order
+  // number is unique per provider, so it also binds the event to this vendor.
+  const sameOrder = { payload: { path: ["reconciliation", "orderNumber"], equals: input.orderNumber } };
   const tradeEvents: Prisma.WebhookEventWhereInput[] = tradeRef ? [
-    { eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${tradeRef}:1:` } },
+    {
+      eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${tradeRef}:1:` },
+      AND: [sameOrder, { payload: { path: ["reconciliation", "providerTradeNo"], equals: tradeRef } }],
+    },
     {
       eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${input.orderNumber}:1:` },
-      payload: { path: ["raw", "TradeNo"], equals: input.providerTradeNo },
+      AND: [sameOrder, { payload: { path: ["raw", "TradeNo"], equals: input.providerTradeNo } }],
     },
   ] : [];
   return closeManualReconciliationEvents(tx, {
@@ -321,6 +329,60 @@ export async function resolveManualReconciliationForPaidTrade(
       { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
     ],
   }, `Resolved by verified provider payment event ${input.resolvedByEventId}`);
+}
+
+/** The refusal reason of a collection the provider reported without a trade number (payuni.ts). */
+export const TRADE_NUMBER_MISSING_REASON = "trade_number_missing";
+
+/**
+ * The work item behind a hold that a provider query can settle (A21-14 review
+ * MINOR-1): the payment is held only because its collection came without a
+ * trade number. Null for any other hold, and once another refused collection
+ * joined it: that one is a human's. The reconciler's scan has the same test in SQL.
+ */
+export function unnumberedCollectionHoldEventId(metadata: unknown) {
+  const hold = manualReconciliationHold(metadata);
+  if (!hold || hold.reason !== TRADE_NUMBER_MISSING_REASON || typeof hold.webhookEventId !== "string") return null;
+  return (hold.lastWebhookEventId ?? hold.webhookEventId) === hold.webhookEventId ? hold.webhookEventId : null;
+}
+
+export type UnnumberedCollectionClose = { webhookEventId: string; actorLabel: string };
+
+/**
+ * Called inside the serializable paid transition when a provider query proved
+ * that the booked trade is the order's only one: closes the work item of the
+ * collection that came without a number. Only while it is still open, so a
+ * close by finance is never overwritten.
+ */
+export async function closeUnnumberedCollection(
+  tx: Pick<Prisma.TransactionClient, "webhookEvent" | "auditLog">,
+  close: UnnumberedCollectionClose,
+  payment: { id: string; vendorId: string; provider: string; providerTradeNo: string | undefined },
+) {
+  const providerTradeNo = paymentTradeReference(payment.providerTradeNo) ?? null;
+  const closed = await closeManualReconciliationEvents(tx, {
+    id: close.webhookEventId,
+    provider: payment.provider,
+    vendorId: payment.vendorId,
+    AND: [
+      { payload: { path: ["reconciliation", "reason"], equals: TRADE_NUMBER_MISSING_REASON } },
+      { payload: { path: ["reconciliation", "matchedTransaction"], equals: payment.id } },
+    ],
+  }, `Resolved by provider query: ${providerTradeNo} is the only trade of this order`);
+  if (closed.count !== 1) return;
+  await tx.auditLog.create({
+    data: {
+      vendorId: payment.vendorId,
+      actorLabel: close.actorLabel,
+      action: MANUAL_RECONCILIATION_AUTO_CLOSE_AUDIT_ACTION,
+      targetType: "WebhookEvent",
+      targetId: close.webhookEventId,
+      before: auditSnapshot({ eventStatus: MANUAL_RECONCILIATION_STATUS }),
+      after: auditSnapshot({
+        eventStatus: MANUAL_RECONCILIATION_RESOLVED_STATUS, reason: "only_trade_at_provider", providerTradeNo, paymentTransactionId: payment.id,
+      }),
+    },
+  });
 }
 
 /**

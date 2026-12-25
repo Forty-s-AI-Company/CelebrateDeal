@@ -58,6 +58,7 @@ import {
   runPendingPaymentReconciliation,
 } from "@/lib/payment-pending-reconciliation";
 import { recoverExhaustedPaidWebhookEvent } from "@/lib/payment-webhook-exhausted-recovery";
+import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { protectProductDeliveryConfig, validateProductDeliveryDraft } from "@/lib/product-delivery";
 import { retryWebhookEvent } from "@/lib/webhook-retry";
 
@@ -163,9 +164,9 @@ async function payUniQueryStub(url: string | URL | Request, init?: RequestInit) 
 }
 
 /** The signed UPP Notify PayUni would have sent for a paid trade. */
-function paidNotify(orderNumber: string, tradeNo: string) {
+function paidNotify(orderNumber: string, tradeNo: string, paymentType = "1") {
   const body = signedBody(
-    { MerID: MERCHANT, Status: "SUCCESS", TradeStatus: "1", PaymentType: "1", MerTradeNo: orderNumber, TradeNo: tradeNo, TradeAmt: PRICE_CENTS / 100 },
+    { MerID: MERCHANT, Status: "SUCCESS", TradeStatus: "1", PaymentType: paymentType, MerTradeNo: orderNumber, TradeNo: tradeNo, TradeAmt: PRICE_CENTS / 100 },
     { Status: "SUCCESS" },
   );
   return paymentWebhookRoute(new Request("https://app.example.test/api/webhooks/payments?provider=payuni&source=notify", {
@@ -1360,5 +1361,173 @@ describe("reconciler rows after a pipeline failure (F-5 review m-2)", () => {
     });
     expect(await reconcile()).toMatchObject({ manualReview: 1, closed: 0 });
     await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "needs_manual_review", lastOutcome: "not_found_after_trade_seen" });
+  });
+});
+
+describe("a collection PayUni reported without a trade number (A21-14 review MINOR-1)", () => {
+  const OPEN = "needs_manual_reconciliation";
+  const CLOSED = "manual_reconciliation_resolved";
+  const items = (c: Checkout) => db.webhookEvent.findMany({ where: { provider: "payuni", eventId: { contains: c.orderNumber, startsWith: "manual:" } }, orderBy: { createdAt: "asc" } });
+  const payment = (c: Checkout) => db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } });
+  const reservation = (c: Checkout) => db.inventoryReservation.findUniqueOrThrow({ where: { paymentTransactionId: c.transactionId } });
+  const findingOf = (event: { payload: Prisma.JsonValue }) => (event.payload as { reconciliation: { providerQuery?: Record<string, unknown> } }).reconciliation.providerQuery;
+
+  async function unnumbered(t: Tenant, options: Parameters<typeof checkout>[1] = {}) {
+    const c = await checkout(t, options);
+    expect((await paidNotify(c.orderNumber, "")).status).toBe(200);
+    const [item] = await items(c);
+    expect(item).toMatchObject({ eventId: `manual:${c.orderNumber}:1:1`, status: OPEN, vendorId: t.vendor.id });
+    expect((await payment(c)).metadata).toMatchObject({ paymentManualReconciliation: { reason: "trade_number_missing", webhookEventId: item!.id } });
+    monitoring.captureOperationalError.mockClear();
+    return { ...c, itemId: item!.id };
+  }
+  async function expectStillWaiting(c: Checkout) {
+    expect(await payment(c)).toMatchObject({ status: "pending", providerTradeNo: null, metadata: { paymentManualReconciliation: { reason: "trade_number_missing" } } });
+    expect(await reservation(c)).toMatchObject({ status: "reserved" });
+    expect(await items(c)).toMatchObject([{ eventId: `manual:${c.orderNumber}:1:1`, status: OPEN }]);
+  }
+
+  it("books the only trade PayUni has with the server amount, and closes the work item with its number", async () => {
+    const [t, other] = [await tenant("缺編號"), await tenant("缺編號乙")];
+    const c = await unnumbered(t);
+    const untouched = await unnumbered(other);
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+
+    await expect(reconcile()).resolves.toMatchObject({ examined: 2, paid: 1, notFound: 1, manualReview: 0, errors: 0 });
+
+    expect(await payment(c)).toMatchObject({ status: "paid", providerTradeNo: c.tradeNo, grossAmountCents: PRICE_CENTS });
+    expect((await payment(c)).metadata).not.toHaveProperty("paymentManualReconciliation");
+    expect((await db.commerceOrder.findUniqueOrThrow({ where: { id: c.orderId } })).status).toBe("paid");
+    expect((await reservation(c)).status).toBe("committed");
+    const [item] = await items(c);
+    expect(item).toMatchObject({ status: CLOSED, processedAt: expect.any(Date), errorMessage: expect.stringContaining(c.tradeNo) });
+    expect(await db.auditLog.findMany({ where: { vendorId: t.vendor.id, targetId: c.itemId, action: "payment_webhook_manual_reconciliation_auto_closed" } })).toMatchObject([{
+      actorId: null, actorLabel: "job:payment-reconcile", targetType: "WebhookEvent",
+      after: { providerTradeNo: c.tradeNo, paymentTransactionId: c.transactionId, reason: "only_trade_at_provider" },
+    }]);
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "paid_applied" });
+    expect(monitoring.captureOperationalError.mock.calls.filter((call) => call[2]?.level === "error")).toEqual([]);
+    await expectStillWaiting(untouched);
+
+    // A late complete Notify is the same trade: nothing changes.
+    expect((await paidNotify(c.orderNumber, c.tradeNo)).status).toBe(200);
+    expect(await items(c)).toHaveLength(1);
+  });
+
+  it.each([
+    ["two trades", "multiple_trades", (c: Checkout): ProviderAnswer => ({ kind: "rows", rows: [{ tradeNo: c.tradeNo, tradeStatus: "1" }, { tradeNo: `${c.tradeNo}-B`, tradeStatus: "2" }] })],
+    ["another amount", "amount_mismatch", (c: Checkout): ProviderAnswer => ({ kind: "paid", tradeNo: c.tradeNo, amount: 1_000 })],
+    ["a refund", "refunded_at_provider", (c: Checkout): ProviderAnswer => ({ kind: "paid", tradeNo: c.tradeNo, extra: { RefundStatus: "2", RefundAmt: "20" } })],
+    ["a failure", "trade_state_conflict", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "2" })],
+    ["an expired trade", "trade_state_conflict", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "4" })],
+  ])("keeps the one work item, the hold and the stock when PayUni answers with %s", async (_label, reason, answer) => {
+    const c = await unnumbered(await tenant(`缺編號 ${reason}`));
+    provider.answers.set(c.orderNumber, answer(c));
+
+    await expect(reconcile()).resolves.toMatchObject({ examined: 1, paid: 0, failed: 0, manualReview: 1, errors: 0 });
+
+    await expectStillWaiting(c);
+    expect(findingOf((await items(c))[0]!)).toMatchObject({ reason, queriedAt: expect.any(String) });
+    if (reason === "multiple_trades") {
+      expect(findingOf((await items(c))[0]!)).toMatchObject({ reportedTrades: { count: 2, trades: [{ providerTradeNo: c.tradeNo, tradeStatus: "1" }, { providerTradeNo: `${c.tradeNo}-B`, tradeStatus: "2" }] } });
+    } else {
+      expect(findingOf((await items(c))[0]!)).toMatchObject({ providerTradeNo: c.tradeNo });
+    }
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "needs_manual_review", lastOutcome: reason });
+    expect(monitoring.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({ operation: "manual_review", status: reason, webhookEventId: c.itemId }), expect.anything());
+  });
+
+  it.each([
+    ["no trade", "not_found_after_trade_seen", { kind: "not_found" }],
+    ["a trade it is still processing", "provider_pending_exhausted", { kind: "status", tradeNo: "RECON-PENDING", tradeStatus: "8" }],
+    ["no answer", "query_attempts_exhausted", { kind: "network" }],
+  ] as [string, string, ProviderAnswer][])("asks again while PayUni has %s, and leaves the work item to finance at the last query", async (_label, reason, answer) => {
+    const c = await unnumbered(await tenant(`缺編號 ${reason}`));
+    provider.answers.set(c.orderNumber, answer);
+
+    await reconcile();
+    await expectStillWaiting(c);
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "active", attempts: 1, providerTradeSeen: true });
+
+    await db.paymentPendingReconciliation.updateMany({ where: { paymentTransactionId: c.transactionId }, data: { attempts: PAYMENT_RECONCILE_MAX_ATTEMPTS - 1, nextQueryAt: new Date(Date.now() - MINUTE) } });
+    await expect(reconcile()).resolves.toMatchObject({ manualReview: 1, closed: 0 });
+    await expectStillWaiting(c);
+    expect(findingOf((await items(c))[0]!)).toMatchObject({ reason });
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "needs_manual_review", lastOutcome: reason });
+  });
+
+  it("adds no second work item when the payment leaves the scan window", async () => {
+    const c = await unnumbered(await tenant("缺編號逾期"));
+    await reconcile();
+    await db.paymentTransaction.update({ where: { id: c.transactionId }, data: { createdAt: new Date(Date.now() - 4 * 24 * 60 * MINUTE) } });
+
+    await expect(reconcile()).resolves.toMatchObject({ windowExpired: 1, closed: 0 });
+
+    await expectStillWaiting(c);
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "needs_manual_review", lastOutcome: "window_expired" });
+  });
+
+  const closeAsFinance = (c: { itemId: string }) =>
+    closeManualReconciliationEvent({ webhookEventId: c.itemId, actorId: "synthetic-finance", reason: "other", note: "財務處理中" });
+  const autoCloses = (c: { itemId: string }) => db.auditLog.count({ where: { targetId: c.itemId, action: "payment_webhook_manual_reconciliation_auto_closed" } });
+
+  it("applies nothing from a query that was under way when finance closed the work item, and asks again", async () => {
+    const c = await unnumbered(await tenant("缺編號財務"));
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+    provider.during = async () => { provider.during = null; expect(await closeAsFinance(c)).toMatchObject({ status: "closed" }); };
+
+    await expect(reconcile()).resolves.toMatchObject({ examined: 1, paid: 0, inProgress: 1 });
+    const [closedItem] = await items(c);
+    expect(closedItem).toMatchObject({ status: CLOSED, errorMessage: expect.stringContaining("Closed manually by platform finance") });
+    expect((await payment(c)).status).toBe("pending");
+
+    await db.paymentPendingReconciliation.updateMany({ where: { paymentTransactionId: c.transactionId }, data: { nextQueryAt: new Date(Date.now() - MINUTE) } });
+    await expect(reconcile()).resolves.toMatchObject({ paid: 1 });
+    expect(await payment(c)).toMatchObject({ status: "paid", providerTradeNo: c.tradeNo });
+    expect(await items(c)).toEqual([closedItem]);
+    expect(await autoCloses(c)).toBe(0);
+  });
+
+  it("never overwrites a finance close that lands just before the booking", async () => {
+    const c = await unnumbered(await tenant("缺編號同時"));
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+    outage.beforePipeline = async () => { expect(await closeAsFinance(c)).toMatchObject({ status: "closed" }); };
+
+    await expect(reconcile()).resolves.toMatchObject({ paid: 1 });
+
+    expect(await items(c)).toMatchObject([{ status: CLOSED, errorMessage: expect.stringContaining("Closed manually by platform finance") }]);
+    expect(await autoCloses(c)).toBe(0);
+  });
+
+  it("does not ask about any other hold, nor once another refused collection joined this one", async () => {
+    const t = await tenant("其他保留");
+    const refused = await checkout(t);
+    expect((await paidNotify(refused.orderNumber, refused.tradeNo, "2")).status).toBe(200);
+    const joined = await unnumbered(t);
+    expect((await paidNotify(joined.orderNumber, joined.tradeNo, "2")).status).toBe(200);
+
+    await expect(reconcile()).resolves.toMatchObject({ candidates: 0 });
+
+    expect(provider.calls).toEqual([]);
+    for (const c of [refused, joined]) {
+      expect(await payment(c)).toMatchObject({ status: "pending" });
+      expect(await reconciliationRow(c)).toBeNull();
+    }
+  });
+});
+
+describe("the trades of an order PayUni reports more than one of (A21-14)", () => {
+  it("lists every trade number, ten at most, on the work item", async () => {
+    const t = await tenant("多筆交易");
+    const c = await checkout(t);
+    const rows = Array.from({ length: 12 }, (_, index) => ({ tradeNo: `${"1".repeat(18)}${String(index).padStart(2, "0")}`, tradeStatus: index === 0 ? "1" : "2" }));
+    provider.answers.set(c.orderNumber, { kind: "rows", rows });
+
+    await expect(reconcile()).resolves.toMatchObject({ manualReview: 1 });
+
+    const event = await db.webhookEvent.findFirstOrThrow({ where: { vendorId: t.vendor.id, eventId: `manual:reconcile:${c.orderNumber}:multiple_trades` } });
+    expect((event.payload as { reconciliation: unknown }).reconciliation).toMatchObject({
+      reportedTrades: { count: 12, trades: rows.slice(0, 10).map((row) => ({ providerTradeNo: row.tradeNo, tradeStatus: row.tradeStatus })) },
+    });
   });
 });

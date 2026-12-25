@@ -201,8 +201,17 @@ export type PendingPaymentQueryResult =
     providerTradeNo?: string;
     tradeStatus?: string;
     paymentType?: string;
+    /** `multiple_trades` only: how many trades the provider has, and the first PENDING_QUERY_REPORTED_TRADES_MAX of them. */
+    reportedTrades?: PendingQueryReportedTrades;
     rawSnapshot: Record<string, string | number | boolean>;
   };
+
+export const PENDING_QUERY_REPORTED_TRADES_MAX = 10;
+export type PendingQueryReportedTrades = {
+  count: number;
+  /** Trade numbers as `paymentTradeReference` returns them. */
+  trades: Array<{ providerTradeNo: string | null; tradeStatus: string | null }>;
+};
 
 /** Safe-to-log categories only. Never attach provider payloads, URLs or secrets. */
 export type RefundFailureCategory = "authentication" | "request_contract" | "provider_response" | "network" | "unknown";
@@ -362,6 +371,27 @@ export class PaymentWebhookNotActionableError extends Error {
    */
   get holdsPaymentForReconciliation() {
     return this.requiresManualReconciliation && this.reason !== "trade_expired";
+  }
+}
+
+/**
+ * An authenticated callback that reports a completed collection but cannot be
+ * read further (no order number, or a malformed amount): it is refused, so the
+ * provider redelivers, and it must be alerted (A21-14).
+ */
+export class PaymentWebhookUnreadableCollectionError extends Error {
+  readonly identifiers: Pick<PaymentWebhookCallbackIdentifiers, "orderNumber" | "providerTradeNo">;
+
+  constructor(
+    public readonly problem: "order_number_missing" | "field_invalid",
+    identifiers: Pick<PaymentWebhookCallbackIdentifiers, "orderNumber" | "providerTradeNo">,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PaymentWebhookUnreadableCollectionError";
+    const orderNumber = boundedIdentifier(identifiers.orderNumber);
+    const providerTradeNo = paymentTradeReference(identifiers.providerTradeNo);
+    this.identifiers = { ...(orderNumber ? { orderNumber } : {}), ...(providerTradeNo ? { providerTradeNo } : {}) };
   }
 }
 
