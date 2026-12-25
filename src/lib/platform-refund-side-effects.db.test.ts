@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const providerMocks = vi.hoisted(() => ({ refundPayment: vi.fn() }));
 
@@ -8,9 +8,12 @@ vi.mock("@/lib/payment-providers", async (importOriginal) => ({
   getPaymentProvider: () => ({ id: "payuni", refundPayment: providerMocks.refundPayment }),
 }));
 
+import { BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { applyBetaPlan } from "@/lib/beta-plan-admin";
 import { getDb } from "@/lib/db";
 import { RefundProviderError } from "@/lib/payment-providers/types";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
+import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
 import { reconcilePayUniRefund } from "@/lib/payuni-refund-reconciliation";
 import { getOrCreateSelfServePlatformReferralCode } from "@/lib/platform-referral-self-serve";
@@ -94,16 +97,16 @@ async function issueInvoice(vendorId: string, monthKey: string, otherFeesCents =
 }
 
 /** A paid PayUni payment of the merchant invoice, as the invoice checkout stores it. */
-async function payInvoice(vendorId: string, invoice: { id: string; totalCents: number }, occurredAt = "2026-11-20T03:00:00.000Z") {
+async function payInvoice(vendorId: string, invoice: { id: string; totalCents: number }, occurredAt = "2026-11-20T03:00:00.000Z", amountCents = invoice.totalCents) {
   const orderNumber = `INVOICE-${randomUUID()}`;
   const payment = await db.paymentTransaction.create({
     data: {
       vendorId, providerName: "payuni", orderNumber, paymentMode: "platform", purpose: "invoice_payment",
-      grossAmountCents: invoice.totalCents, netAmountCents: invoice.totalCents, currency: "TWD", status: "pending",
+      grossAmountCents: amountCents, netAmountCents: amountCents, currency: "TWD", status: "pending",
       metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id },
     },
   });
-  await pay(vendorId, orderNumber, invoice.totalCents, occurredAt);
+  await pay(vendorId, orderNumber, amountCents, occurredAt);
   return { payment, orderNumber };
 }
 
@@ -133,10 +136,10 @@ async function reconcile(transactionId: string, addedCents = 0) {
   });
 }
 
-function notifyRefund(vendorId: string, orderNumber: string, eventId: string, refundAmountCents: number, full: boolean) {
+function notifyRefund(vendorId: string, orderNumber: string, eventId: string, refundAmountCents: number, full: boolean, providerTradeNo = `TRADE-${orderNumber}`) {
   return processPaymentWebhook(PaymentWebhookPayload.parse({
     provider: "payuni", eventId, eventType: full ? "refunded" : "partially_refunded", vendorId, orderNumber,
-    providerTradeNo: `TRADE-${orderNumber}`, refundAmountCents, currency: "TWD",
+    providerTradeNo, refundAmountCents, currency: "TWD",
   }));
 }
 
@@ -225,6 +228,238 @@ describe.each(PATHS)("%s corrects the platform referral commission and the invoi
     expect(await invoiceStatus(invoice.id)).toBe("partially_refunded");
     await refund(vendor.id, first.id, 60_000);
     expect(await invoiceStatus(invoice.id)).toBe("refunded");
+  });
+});
+
+const OPEN = "needs_manual_reconciliation";
+const CLOSED = "manual_reconciliation_resolved";
+async function workItem(eventId: string) {
+  const event = await db.webhookEvent.findUnique({ where: { provider_eventId: { provider: "payuni", eventId } } });
+  return event && { status: event.status, reason: (event.payload as { reconciliation: { reason: string } }).reconciliation.reason };
+}
+
+// A21-02 books such money as paid and opens a work item; giving it back is
+// what platform finance has to do with it.
+describe.each(PATHS)("%s returns a payment that was not used for its invoice or plan (A21-02)", (_label, refund) => {
+  it.each([
+    ["another amount", "issued", 90_000, "invoice_amount_mismatch"],
+    ["an invoice that is not payable", "draft", PLAN_PRICE_CENTS, "invoice_not_payable"],
+  ])("refunds %s in two parts, leaves the invoice alone, and closes the work item with the last part", async (_case, status, amountCents, reason) => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    await db.invoice.update({ where: { id: invoice.id }, data: { status } });
+    const { payment } = await payInvoice(vendor.id, invoice, undefined, amountCents);
+    const eventId = `manual:invoice-payment:${payment.id}`;
+    expect(await workItem(eventId)).toEqual({ status: OPEN, reason });
+
+    await refund(vendor.id, payment.id, 30_000);
+    expect(await workItem(eventId)).toMatchObject({ status: OPEN });
+    await refund(vendor.id, payment.id, amountCents - 30_000);
+
+    expect(await refundBooks(payment.id)).toEqual({ status: "refunded", refundedAmountCents: amountCents, processed: 2 });
+    expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
+    expect(await invoiceStatus(invoice.id)).toBe(status);
+  });
+
+  it("refunds a second payment of a paid invoice, whatever its amount, and the invoice stays paid", async () => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment: used } = await payInvoice(vendor.id, invoice);
+    const { payment: duplicate } = await payInvoice(vendor.id, invoice, undefined, 150_000);
+    const eventId = `manual:invoice-payment:${duplicate.id}`;
+    expect(await workItem(eventId)).toEqual({ status: OPEN, reason: "invoice_already_paid" });
+
+    await refund(vendor.id, duplicate.id, 150_000);
+
+    expect(await refundBooks(duplicate.id)).toMatchObject({ status: "refunded", refundedAmountCents: 150_000 });
+    expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
+    expect(await commissionOf(used.id)).toMatchObject({ status: "pending", balance: COMMISSION_CENTS });
+  });
+
+  it("does not count a payment that was not used as covering the invoice", async () => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment: used } = await payInvoice(vendor.id, invoice);
+    const { payment: unused } = await payInvoice(vendor.id, invoice, undefined, 150_000);
+
+    await refund(vendor.id, used.id, 40_000);
+    expect(await invoiceStatus(invoice.id)).toBe("partially_refunded");
+    await refund(vendor.id, used.id, 60_000);
+
+    expect(await invoiceStatus(invoice.id)).toBe("refunded");
+    expect(await workItem(`manual:invoice-payment:${unused.id}`)).toMatchObject({ status: OPEN });
+  });
+
+  it("refunds a replaced plan's payment, closes its work item, and keeps the plan the vendor uses", async () => {
+    const { vendor, subscription, payment: current } = await referredVendor();
+    const oldPlan = await db.billingPlan.create({ data: { code: `refund-old-${randomUUID()}`, name: "Replaced plan", monthlyPriceCents: 50_000 } });
+    const replaced = await db.vendorSubscription.create({ data: { vendorId: vendor.id, planId: oldPlan.id, paymentMode: "platform", status: "payment_superseded" } });
+    const orderNumber = `PLAN-${randomUUID()}`;
+    const payment = await db.paymentTransaction.create({
+      data: {
+        vendorId: vendor.id, providerName: "payuni", orderNumber, paymentMode: "platform", purpose: "platform_subscription",
+        grossAmountCents: 50_000, netAmountCents: 50_000, currency: "TWD", status: "pending",
+        metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: replaced.id, billingPlanId: oldPlan.id },
+      },
+    });
+    await pay(vendor.id, orderNumber, 50_000, "2026-10-11T03:00:00.000Z");
+    const eventId = `manual:plan-superseded:${payment.id}`;
+    expect(await workItem(eventId)).toEqual({ status: OPEN, reason: "plan_superseded_payment" });
+
+    await refund(vendor.id, payment.id, 50_000);
+
+    expect(await refundBooks(payment.id)).toMatchObject({ status: "refunded", refundedAmountCents: 50_000 });
+    expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
+    expect(await db.vendorSubscription.findUniqueOrThrow({ where: { id: subscription.id } })).toMatchObject({ status: "active" });
+    expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).toMatchObject({ entitlementStatus: "active" });
+    expect(await commissionOf(current.id)).toMatchObject({ status: "pending", balance: COMMISSION_CENTS });
+  });
+});
+
+const NOTIFICATION = ["refund notification", async (vendorId: string, transactionId: string, amount: number) => {
+  const payment = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId } });
+  await notifyRefund(vendorId, payment.orderNumber!, `CLOSE-${randomUUID()}`, amount, payment.refundedAmountCents + amount === payment.grossAmountCents);
+}] as const;
+
+describe.each([...PATHS, NOTIFICATION])("%s of a plan payment that activated nothing leaves the store's usage limit alone (A21-02)", (_label, refund) => {
+  const resetAt = new Date("2027-01-01T00:00:00.000Z");
+  const vendorIds: string[] = [];
+  afterEach(async () => {
+    // The beta plan is one shared row: leave none behind for the other suites.
+    await db.vendorSubscription.deleteMany({ where: { vendorId: { in: vendorIds.splice(0) }, plan: { code: BETA_PLAN_CODE } } });
+    await db.billingPlan.deleteMany({ where: { code: BETA_PLAN_CODE, subscriptions: { none: {} } } });
+  });
+  it.each([
+    ["never had a plan", async () => undefined],
+    ["has an active plan", async (vendorId: string, planId: string) => {
+      await db.vendorSubscription.create({ data: { vendorId, planId, paymentMode: "platform", status: "active" } });
+      await db.vendorUsageLimit.create({ data: { vendorId, billingPlanId: planId, streamMinutesLimit: 600, streamMinutesUsed: 12, resetAt } });
+    }],
+    ["has the closed-beta plan", async (vendorId: string) => {
+      await expect(applyBetaPlan(db, { vendorId, actorUserId: actor.id })).resolves.toMatchObject({ status: "applied" });
+      await db.vendorUsageLimit.update({ where: { vendorId }, data: { streamMinutesUsed: 345 } });
+    }],
+    ["has only a usage limit, without a subscription", async (vendorId: string, planId: string) => {
+      await db.vendorUsageLimit.create({ data: { vendorId, billingPlanId: planId, streamMinutesLimit: 90_000, streamMinutesUsed: 345, resetAt } });
+    }],
+  ])("when the store %s", async (_case, prepare) => {
+    const suffix = randomUUID();
+    const vendor = await db.vendor.create({ data: { name: `Unused plan ${suffix}`, slug: `unused-plan-${suffix}`, email: `unused-plan-${suffix}@example.test` } });
+    vendorIds.push(vendor.id);
+    const [plan, currentPlan] = [
+      await db.billingPlan.create({ data: { code: `unused-${suffix}`, name: "Replaced plan", monthlyPriceCents: 50_000 } }),
+      await db.billingPlan.create({ data: { code: `current-${suffix}`, name: "Current plan", monthlyPriceCents: 80_000 } }),
+    ];
+    await prepare(vendor.id, currentPlan.id);
+    const replaced = await db.vendorSubscription.create({ data: { vendorId: vendor.id, planId: plan.id, paymentMode: "platform", status: "payment_superseded" } });
+    const orderNumber = `PLAN-${suffix}`;
+    const payment = await db.paymentTransaction.create({
+      data: {
+        vendorId: vendor.id, providerName: "payuni", orderNumber, paymentMode: "platform", purpose: "platform_subscription",
+        grossAmountCents: 50_000, netAmountCents: 50_000, currency: "TWD", status: "pending",
+        metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: replaced.id, billingPlanId: plan.id },
+      },
+    });
+    await pay(vendor.id, orderNumber, 50_000, "2026-10-11T03:00:00.000Z");
+    const limitBefore = await db.vendorUsageLimit.findUnique({ where: { vendorId: vendor.id } });
+
+    await refund(vendor.id, payment.id, 20_000);
+    await refund(vendor.id, payment.id, 30_000);
+
+    expect(await db.vendorUsageLimit.findUnique({ where: { vendorId: vendor.id } })).toEqual(limitBefore);
+    expect(await db.vendorSubscription.findUniqueOrThrow({ where: { id: replaced.id } })).toMatchObject({ status: "payment_refunded" });
+    expect(await refundBooks(payment.id)).toMatchObject({ status: "refunded", refundedAmountCents: 50_000 });
+    expect(await workItem(`manual:plan-superseded:${payment.id}`)).toMatchObject({ status: CLOSED });
+  });
+});
+
+describe("a work item whose platform refund still waits for PayUni (A21-02)", () => {
+  it("cannot be closed until the refund is settled, and is then closed by it", async () => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment } = await payInvoice(vendor.id, invoice, undefined, 90_000);
+    const eventId = `manual:invoice-payment:${payment.id}`;
+    const { id } = await db.webhookEvent.findUniqueOrThrow({ where: { provider_eventId: { provider: "payuni", eventId } } });
+    providerMocks.refundPayment.mockRejectedValueOnce(new RefundProviderError("network"));
+    await expect(platformRefund(vendor.id, payment.id, 90_000)).resolves.toMatchObject({ disposition: "provider_result_ambiguous" });
+
+    for (const reason of ["refunded_at_provider", "other"] as const) {
+      await expect(closeManualReconciliationEvent({ webhookEventId: id, actorId: actor.id, reason, note: "PayUni R-1" })).resolves.toEqual({ status: "refund_in_progress" });
+    }
+    expect(await workItem(eventId)).toMatchObject({ status: OPEN });
+
+    await expect(reconcile(payment.id, 90_000)).resolves.toMatchObject({ disposition: "reconciled" });
+    expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
+  });
+});
+
+describe("a refund notification of another trade than the booked one (A21-02 F-4)", () => {
+  it.each([["full", true], ["partial", false]])("is refused for a human when that trade was never recorded, and changes nothing (%s)", async (_label, full) => {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment, orderNumber } = await payInvoice(vendor.id, invoice);
+    const second = `TRADE2-${randomUUID()}`;
+    const amount = full ? invoice.totalCents : 30_000;
+    const unchanged = async () => {
+      expect(await refundBooks(payment.id)).toEqual({ status: "paid", refundedAmountCents: 0, processed: 0 });
+      expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } })).providerTradeNo).toBe(`TRADE-${orderNumber}`);
+      expect(await invoiceStatus(invoice.id)).toBe("paid");
+      expect(await commissionOf(payment.id)).toEqual({ status: "pending", balance: COMMISSION_CENTS, refundEntries: 0 });
+    };
+
+    await expect(notifyRefund(vendor.id, orderNumber, `CLOSE-${randomUUID()}`, amount, full, second)).rejects.toThrow("需人工對帳");
+    await unchanged();
+
+    // Once the second collection is known, its refund is that trade's own money.
+    await processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "payuni", eventId: `paid-${randomUUID()}`, eventType: "paid", vendorId: vendor.id, orderNumber,
+      providerTradeNo: second, grossAmountCents: invoice.totalCents, currency: "TWD",
+    }));
+    await notifyRefund(vendor.id, orderNumber, `CLOSE-${randomUUID()}`, amount, full, second);
+    await unchanged();
+  });
+});
+
+describe("a refund notification follows the same invoice rule as a platform refund (A21-02)", () => {
+  /** An invoice paid twice before A21-02: the second payment carries no marker and has no work item. */
+  async function paidTwiceBeforeMarkers() {
+    const { vendor } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const used = await payInvoice(vendor.id, invoice);
+    const duplicate = await payInvoice(vendor.id, invoice);
+    await db.paymentTransaction.update({
+      where: { id: duplicate.payment.id },
+      data: { metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id } },
+    });
+    await db.webhookEvent.deleteMany({ where: { eventId: `manual:invoice-payment:${duplicate.payment.id}` } });
+    return { vendor, invoice, used, duplicate };
+  }
+
+  it("keeps a still covered invoice paid when PayUni repeats the notification of the refunded duplicate", async () => {
+    const { vendor, invoice, used, duplicate } = await paidTwiceBeforeMarkers();
+    const closeNo = `CLOSE-${randomUUID()}`;
+    providerMocks.refundPayment.mockResolvedValueOnce({ providerEventId: closeNo });
+    await platformRefund(vendor.id, duplicate.payment.id, invoice.totalCents);
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
+
+    for (let replay = 0; replay < 2; replay += 1) await notifyRefund(vendor.id, duplicate.orderNumber, closeNo, invoice.totalCents, true);
+
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
+    expect(await refundBooks(duplicate.payment.id)).toEqual({ status: "refunded", refundedAmountCents: invoice.totalCents, processed: 1 });
+
+    // Refunding the payment that covers it still moves the invoice, and only then.
+    await notifyRefund(vendor.id, used.orderNumber, `CLOSE-${randomUUID()}`, 40_000, false);
+    expect(await invoiceStatus(invoice.id)).toBe("partially_refunded");
+    await notifyRefund(vendor.id, used.orderNumber, `CLOSE-${randomUUID()}`, 60_000, true);
+    expect(await invoiceStatus(invoice.id)).toBe("refunded");
+  });
+
+  it("keeps it paid too when the notification is the refund itself", async () => {
+    const { vendor, invoice, duplicate } = await paidTwiceBeforeMarkers();
+    await notifyRefund(vendor.id, duplicate.orderNumber, `CLOSE-${randomUUID()}`, 25_000, false);
+    await notifyRefund(vendor.id, duplicate.orderNumber, `CLOSE-${randomUUID()}`, 75_000, true);
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
   });
 });
 

@@ -116,15 +116,17 @@ export async function recordPaymentWebhookManualReconciliation(input: {
   const eventId = manualReconciliationEventId(providerTradeNo ?? orderNumber, tradeStatus, paymentType);
   const matches = await db.paymentTransaction.findMany({
     where: { providerName: input.provider, orderNumber },
-    select: { id: true, vendorId: true, status: true, metadata: true, providerName: true, orderNumber: true, paymentMode: true },
+    select: { id: true, vendorId: true, status: true, metadata: true, providerName: true, providerTradeNo: true, orderNumber: true, paymentMode: true },
     take: 2,
   });
   // An ambiguous order number is never attributed to a tenant.
   const transaction = matches.length === 1 ? matches[0]! : null;
   // A verified paid callback already settled this trade (for example Notify
   // before a Return whose unsigned outer Status was altered): nothing to
-  // reconcile, no hold and no alert (RR-02).
-  if (transaction && tradeStatus === "1" && PAID_STATUSES.has(transaction.status)) {
+  // reconcile, no hold and no alert (RR-02). Another trade number is another
+  // collection (A21-02 F-4) and is recorded below.
+  const sameTrade = !providerTradeNo || !transaction?.providerTradeNo || transaction.providerTradeNo === providerTradeNo;
+  if (transaction && tradeStatus === "1" && PAID_STATUSES.has(transaction.status) && sameTrade) {
     return { event: null, transaction, alreadyPaid: true as const };
   }
   const key = { provider_eventId: { provider: input.provider, eventId } };

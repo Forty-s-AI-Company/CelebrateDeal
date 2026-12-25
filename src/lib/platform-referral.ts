@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY } from "@/lib/platform-payment-work-items";
 import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
 
 export const PLATFORM_REFERRAL_COOKIE = "celebratedeal_platform_referral";
@@ -28,7 +29,9 @@ const ACTIVE_USER_STATUS = "active";
 
 /**
  * A plan selection whose checkout failed, while it was set up or by a failed
- * payment callback. The status is final: a late paid callback is refused.
+ * payment callback, or closed after it was abandoned (A21-02). A verified paid
+ * callback may still activate it later, unless the vendor chose a plan since
+ * (platform-payment-reconcile.ts).
  *
  * Its attribution stays (A19-06 review MINOR-2), so choosing a plan again on
  * any device carries the referral over (unpaidPlatformReferralClickId). It is
@@ -164,12 +167,19 @@ export type PlatformReferralClickStatus = "recorded" | "expired" | "self" | "ine
 
 const UNPAID_STATUSES: readonly string[] = UNPAID_PLATFORM_SUBSCRIPTION_STATUSES;
 
-/** Whether the vendor ever paid for a platform plan (refunded payments included). */
+/**
+ * Whether the vendor ever paid for a platform plan (refunded payments
+ * included). A payment for a selection that a later one had already replaced
+ * is not a purchase: the plan was never activated and the money goes back
+ * (A21-02 F-1).
+ */
 export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferralDb, "paymentTransaction">, vendorId: string) {
   const paid = await db.paymentTransaction.findFirst({
     where: {
       vendorId,
       status: { in: [...PAID_PAYMENT_TRANSACTION_STATUSES] },
+      // DbNull with a path also matches a payment whose metadata has no such key.
+      metadata: { path: [PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY], equals: Prisma.DbNull },
       OR: [
         { purpose: "platform_subscription" },
         // The demo provider records purpose "demo"; the checkout metadata still names the plan purchase.

@@ -30,8 +30,9 @@ const payload: PaymentWebhookPayloadInput = {
   grossAmountCents: 2_000, gatewayFeeCents: 0, platformFeeCents: 0, refundAmountCents: 0, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
 };
 
+/** As the recovery reads it: a payment nothing was booked for has no provider trade yet. */
 const transaction = {
-  id: "transaction-1", vendorId: "vendor-a", providerName: "payuni", orderNumber: "CD-ORDER-1",
+  id: "transaction-1", vendorId: "vendor-a", providerName: "payuni", providerTradeNo: null, orderNumber: "CD-ORDER-1",
   grossAmountCents: 2_000, currency: "TWD", status: "pending",
 };
 
@@ -70,6 +71,11 @@ describe("exhausted paid-event recovery rules (F-5)", () => {
     expect(exhaustedPaidRecoveryBlocker(event({ vendorId: "vendor-a" }), { ...payload, vendorId: "vendor-a", currency: "TWD" }, { ...transaction, status: "expired" })).toBeNull();
   });
 
+  it("accepts the event of another trade than the one already booked (A21-02 F-4)", () => {
+    const booked = { ...transaction, status: "paid", providerTradeNo: "TRADE-0" };
+    expect(exhaustedPaidRecoveryBlocker(event(), { ...payload, providerTradeNo: "TRADE-1" }, booked)).toBeNull();
+  });
+
   it.each([
     ["not_paid_event", event({ eventType: "failed" }), payload, transaction],
     ["not_exhausted", event({ status: "failed", retryCount: 2 }), payload, transaction],
@@ -80,7 +86,7 @@ describe("exhausted paid-event recovery rules (F-5)", () => {
     ["transaction_mismatch", event(), payload, { ...transaction, orderNumber: "CD-ORDER-2" }],
     ["transaction_mismatch", event({ payload: { normalized: { orderNumber: "CD-ORDER-2" } } }), payload, transaction],
     ["transaction_mismatch", event(), payload, { ...transaction, providerName: "demo" }],
-    ["transaction_not_pending", event(), payload, { ...transaction, status: "paid" }],
+    ["transaction_not_pending", event(), { ...payload, providerTradeNo: "TRADE-1" }, { ...transaction, status: "paid", providerTradeNo: "TRADE-1" }],
     ["amount_mismatch", event(), { ...payload, grossAmountCents: 2_100 }, transaction],
     ["amount_mismatch", event(), { ...payload, currency: "USD" }, transaction],
   ] as const)("blocks %s", (reason, candidate, candidatePayload, candidateTransaction) => {
@@ -116,10 +122,17 @@ describe("exhausted recovery claim (F-5)", () => {
   });
 
   it("reads the payment status for the page by provider and stored order number, and only for a single match (F-5 review n-3)", async () => {
-    const findMany = vi.fn(async () => [{ status: "paid" }]);
+    const findMany = vi.fn(async (): Promise<{ status: string; providerTradeNo?: string }[]> => [{ status: "paid" }]);
     const db = { paymentTransaction: { findMany } } as unknown as ReturnType<typeof getDb>;
     await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBe("paid");
-    expect(findMany).toHaveBeenCalledWith({ where: { providerName: "payuni", orderNumber: "CD-ORDER-1" }, select: { status: true }, take: 2 });
+    expect(findMany).toHaveBeenCalledWith({ where: { providerName: "payuni", orderNumber: "CD-ORDER-1" }, select: { status: true, providerTradeNo: true }, take: 2 });
+
+    // A21-02 F-4: another trade was booked, so this event's own money is still unrecorded.
+    const secondTrade = event({ payload: { normalized: { orderNumber: "CD-ORDER-1", providerTradeNo: "SECOND-1" } } });
+    findMany.mockResolvedValueOnce([{ status: "paid", providerTradeNo: "FIRST-1" }]);
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, secondTrade)).resolves.toBeNull();
+    findMany.mockResolvedValueOnce([{ status: "paid", providerTradeNo: "SECOND-1" }]);
+    await expect(findExhaustedPaidRecoveryPaymentStatus(db, secondTrade)).resolves.toBe("paid");
 
     findMany.mockResolvedValueOnce([{ status: "paid" }, { status: "pending" }]);
     await expect(findExhaustedPaidRecoveryPaymentStatus(db, event())).resolves.toBeNull();
