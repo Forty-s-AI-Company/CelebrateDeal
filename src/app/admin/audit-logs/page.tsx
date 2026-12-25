@@ -224,7 +224,7 @@ function ResultsTable({ rows, filters, cursorHrefFor }: { rows: AuditLogListRow[
             <tr key={row.id} className={filters.detailId === row.id ? "bg-blue-50" : undefined}>
               <td className="whitespace-nowrap px-4 py-3 text-slate-800">{formatDateTime(row.createdAt)}</td>
               <td className="min-w-40 px-4 py-3 text-slate-800 [overflow-wrap:anywhere]">{row.vendorName ?? (row.vendorId ? row.vendorId : "平台層級")}</td>
-              <td className="px-4 py-3 text-slate-800">{row.actorDisplay}</td>
+              <td className="min-w-28 px-4 py-3 text-slate-800 [overflow-wrap:anywhere]">{row.actorDisplay}</td>
               <td className="px-4 py-3 text-slate-800">
                 {row.actionLabel}
                 {row.actionLabel !== row.action ? <span className="block font-mono text-xs text-slate-600">{row.action}</span> : null}

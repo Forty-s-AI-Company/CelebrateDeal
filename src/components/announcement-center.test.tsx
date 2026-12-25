@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const navigation = vi.hoisted(() => ({ pathname: vi.fn<() => string | null>(() => null) }));
 vi.mock("next/navigation", () => ({ usePathname: navigation.pathname }));
 
+import { ANNOUNCEMENT_FEED } from "@/lib/announcement-feed";
 import { AnnouncementCenter } from "./announcement-center";
 
 afterEach(() => navigation.pathname.mockReset().mockReturnValue(null));
@@ -12,15 +13,15 @@ afterEach(() => navigation.pathname.mockReset().mockReturnValue(null));
 describe("AnnouncementCenter", () => {
   it("hides the launcher on the full-screen editor route only", () => {
     navigation.pathname.mockReturnValue("/landing-pages/page-1/edit");
-    expect(renderToStaticMarkup(<AnnouncementCenter />)).toBe("");
+    expect(renderToStaticMarkup(<AnnouncementCenter feed={ANNOUNCEMENT_FEED} />)).toBe("");
     for (const pathname of ["/landing-pages/page-1/operations", "/landing-pages", "/dashboard", "/"]) {
       navigation.pathname.mockReturnValue(pathname);
-      expect(renderToStaticMarkup(<AnnouncementCenter />)).toContain('data-testid="announcement-center-launcher"');
+      expect(renderToStaticMarkup(<AnnouncementCenter feed={ANNOUNCEMENT_FEED} />)).toContain('data-testid="announcement-center-launcher"');
     }
   });
 
   it("renders a hydration-safe launcher without opening a dialog during SSR", () => {
-    const html = renderToStaticMarkup(<AnnouncementCenter />);
+    const html = renderToStaticMarkup(<AnnouncementCenter feed={ANNOUNCEMENT_FEED} />);
 
     expect(html).toContain("最新消息");
     expect(html).toContain('data-testid="announcement-center-launcher"');

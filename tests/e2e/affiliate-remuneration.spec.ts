@@ -82,7 +82,7 @@ test("owner sets fee; partner submits, receives approval, signs and exports; ref
     await page.getByLabel("人工出款編號", { exact: true }).fill("synthetic-manual-transfer-only");
     await page.getByLabel("付款備註", { exact: true }).fill("Disposable database record; no provider transfer");
     await page.getByRole("button", { name: "標記已付款", exact: true }).click();
-    await expect(page).toHaveURL(/\/affiliates\/commissions(?:\?success=[^&]+)?$/u);
+    await expect(page).toHaveURL(/\/affiliates\/commissions\?success=saved$/u);
     await expect.poll(async () => (await db.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).status).toBe("paid");
     expect(await db.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).toMatchObject({ remunerationSnapshotId: revised.id, paidNetAmountCents: revised.netPayoutAmountCents, outcomeReference: "synthetic-manual-transfer-only" });
     expect(await db.affiliateCommission.findUniqueOrThrow({ where: { id: commission.id } })).toMatchObject({ status: "paid" });

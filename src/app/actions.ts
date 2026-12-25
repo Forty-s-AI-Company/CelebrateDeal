@@ -1555,7 +1555,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
   }
 
   revalidatePath("/affiliates/commissions");
-  redirect("/affiliates/commissions");
+  redirect("/affiliates/commissions?success=saved");
 }
 
 export async function createPayoutBatchAction(formData: FormData) {
