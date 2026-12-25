@@ -273,6 +273,21 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain("不會更改任何金額、付款狀態或退款紀錄");
   });
 
+  it("shows finance the whole digits-only number of the refused second trade next to the booked one (A21-14)", async () => {
+    const [booked, second] = ["10000000000000000001", "10000000000000000002"];
+    mocks.findUnique.mockResolvedValue({
+      ...event, eventId: `manual:${second}:1:2`, status: "needs_manual_reconciliation",
+      payload: { raw: { TradeNo: second }, reconciliation: { reason: "payment_type_not_allowed", providerTradeNo: second, bookedProviderTradeNo: booked } },
+    });
+
+    const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
+
+    expect(html).toContain(`manual:${second}:1:2`);
+    expect(html).toContain(`&quot;TradeNo&quot;: &quot;${second}&quot;`);
+    expect(html).toContain(`&quot;providerTradeNo&quot;: &quot;${second}&quot;`);
+    expect(html).toContain(`&quot;bookedProviderTradeNo&quot;: &quot;${booked}&quot;`);
+  });
+
   it("shows only known close results and errors from the query string", async () => {
     mocks.findUnique.mockResolvedValue({ ...event, status: "manual_reconciliation_resolved" });
     const closed = renderToStaticMarkup(await AdminBillingWebhookDetailPage({

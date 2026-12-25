@@ -7,7 +7,8 @@
 
 | 回呼內容（已驗簽） | 系統處理 | HTTP |
 |---|---|---|
-| 內外層 `Status=SUCCESS`、`TradeStatus=1`、`PaymentType=1`（信用卡） | paid，eventId `TradeNo:1` | 200 |
+| 內外層 `Status=SUCCESS`、`TradeStatus=1`、`PaymentType=1`（信用卡）、有 `TradeNo` | paid，eventId `TradeNo:1` | 200 |
+| 同上，但沒有 `TradeNo`（reason `trade_number_missing`，A21-14） | **人工對帳**：錢已收到但無法入帳，建立 `manual:<MerTradeNo>:1:1`、保留 pending 交易、Sentry error 告警 | Notify 200；Return 導向 `payment=review` |
 | `TradeStatus` 2／3（付款失敗、取消） | failed，eventId `TradeNo:<狀態>` | 200 |
 | `TradeStatus` 0／8／9（取號、待確認、未付款） | 不改任何狀態（9 不是失敗：不標 failed、不寄失敗信、不提前釋放庫存（與 0／8 相同，仍依保留期限到期），之後的 paid Notify 仍可結案）；audit `payment_webhook_not_actionable`（reason `trade_pending`） | Notify 200；Return 導向 `payment=pending` |
 | 已簽章內容是信用卡 paid，只有未簽章的外層 Status 不符或缺漏，來源是 Return | 不記錄、不告警，交給 Notify 決定（RR-01） | Return 導向 `payment=pending` |
@@ -18,8 +19,18 @@
 人工對帳紀錄寫入失敗時回 500，讓 PayUni 重送，不會無聲丟掉。
 需要人工對帳的回呼若缺少建立紀錄所需的識別碼（例如沒有 MerTradeNo 或 TradeStatus），不回 200：回 400（code `reconciliation_unrecorded`）、Sentry error 告警並寫 audit，讓 PayUni 重送，Return 導向 `payment=unverified`。
 
-- 之後同一個 TradeNo 收到合法 paid（`TradeNo:1`）時照常入帳；在同一個交易內，會把 `manual:<TradeNo 或 MerTradeNo>:1:*` 事件改成 `manual_reconciliation_resolved`，並移除交易的 hold 標記（RR-01）。
-- 交易已經是 paid 之後，才來一個不可入帳的回呼：不建事件、不告警，Notify 回 `already_processed`，Return 導向 `payment=updated`（RR-02）。
+- 之後同一個 TradeNo 收到合法 paid（`TradeNo:1`）時照常入帳；在同一個交易內，會把這個 TradeNo 的 `manual:<TradeNo>:1:*` 事件改成 `manual_reconciliation_resolved`，並移除交易的 hold 標記（RR-01）。以 MerTradeNo 為鍵的事件，只有保存的原始資料就是這個 TradeNo 時才一起結案；沒有編號的維持開啟，由財務確認（A21-14）。
+- 交易已經是 paid 之後，才來一個不可入帳的回呼：
+  - **TradeNo 和已入帳的相同**：不建事件、不告警，Notify 回 `already_processed`，Return 導向 `payment=updated`（RR-02）。
+  - **TradeNo 不同**：是另一筆錢，建立 `manual:<第二筆 TradeNo>:1:<PaymentType>` 並告警。重送收斂到同一筆，第三個編號另開一筆。
+  - **沒有 TradeNo**：無法證明是同一筆，一樣建立事件（`manual:<MerTradeNo>:1:<PaymentType>`）並告警（A21-14）。
+
+### 交易編號一律完整保存（A21-14）
+
+- PayUni 官方 PHP SDK 範例（`examples/trade/Trade.php`，2026-12-25 查證）的 `TradeNo` 是 **19 與 20 位純數字**。已驗簽的 `TradeNo` 與 `MerTradeNo` 是交易識別碼，1～64 個英數字、`-`、`_` 都原樣保存，不會因為像卡號而丟掉。
+- 格式不同的 `TradeNo` 改用 `sha256-…` 當識別，不同編號仍各開一筆；PayUni 送來的原文在事件的「原始資料」（最長 256 字元）。
+- 卡號防護（連續 12～19 位數字不保存）仍用在 `TradeStatus`、`PaymentType`、`Message`、`Status`、`ResCode` 等代碼，以及綁卡的付款方式參照。
+- A21-14 之前，純數字的 `TradeNo` 會被丟掉：已付款訂單又收到一筆被拒收的款項時，回 200 卻沒有任何紀錄。舊紀錄可在 audit `payment_webhook_not_actionable` 找 `alreadyPaid: true` 且沒有 `providerTradeNo` 的列，再到 PayUni 後台以 MerTradeNo 核對。
 
 ### 已付款通知還沒入帳時的庫存保留（A18-07）
 
@@ -34,6 +45,7 @@
 1. 財務後台「Webhook 對帳中心」的「待人工對帳」卡片列出筆數；事件 payload 的 `reconciliation` 有 reason、MerTradeNo、TradeNo、TradeStatus、PaymentType 與比對到的交易 ID。
 2. 以 PayUni 後台或交易查詢確認是否真的收款、付款方式與金額。`queryPayment` 對非信用卡的已收款交易回 `manual_reconciliation` 類別。
 3. 處置二選一並寫 audit：在 PayUni 退款給買家（非信用卡依 PayUni 規則）；或經 owner 同意後人工補單。這兩種處置目前都沒有自動流程。
+   - `reconciliation` 有 `bookedProviderTradeNo` 時，代表訂單已經由那一筆付清，這個事件是**另一筆錢**：到 PayUni 後台退 `providerTradeNo` 那一筆，**不要用平台退款**（平台只會退已入帳的那一筆）。`providerTradeNo` 是空的時，以 MerTradeNo 到 PayUni 後台找出是否有第二筆。
 4. 處置完成後在事件詳細頁按「結案」（A8-b，見下方〈結案步驟〉），不要直接改 DB。標記還在時，庫存逾期 job 會回報 `held`，不會釋放。
 
 ### 結案步驟（A8-b）
@@ -205,7 +217,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 5. NotifyURL 回非 2xx 時，PayUni 的重送次數與間隔。
 6. 真實回呼有沒有 `NetAmount`／`GatewayFee`／`VendorId`／`ReferralCode`。
 7. GitHub environment 與 Vercel staging 的 `CSRF_SECRET` 是否一致（R448-06，QA 財務帳號的 TOTP factor 用它加密）。
-8. TradeNo 的格式（RR-05）：對帳識別碼會丟棄 12～19 位的連續數字（卡號防護）。如果 TradeNo 是這種純數字，audit 不會有 TradeNo，人工對帳 eventId 會改用 MerTradeNo。確認格式後，再決定要不要改成只對 Message 類欄位套用這條規則，或改存雜湊。
+8. TradeNo 的格式（RR-05）：**已處理（A21-14）**。官方 PHP SDK 範例是 19 與 20 位純數字，識別碼不再套用卡號防護（見 §1〈交易編號一律完整保存〉）。官方文件沒有寫明長度與字元，真實回呼的樣本仍待 Sandbox 確認；程式接受任何 1～64 位英數字。
 9. 手續費欄位（RR-06）：只接受整數或 `.0`／`.00`。如果 Sandbox 證實 UPP 會帶小數手續費，改成「格式錯誤就忽略該欄位」，不要拒絕整個回呼。
 10. 付款期限（A7 PR ①）：所有 PayUni UPP 結帳（買家商品結帳、方案訂閱、帳單付款、加購恢復）現在送 `TradeLExpireSec=600`（`src/lib/checkout-payment-window.ts`，庫存保留維持 30 分鐘；PayUni 不帶時預設可能就是 600）。合併後在 staging 確認：
     - UPP 頁是否顯示付款期限；期限內付款的 Notify／Return 內容是否與之前相同。

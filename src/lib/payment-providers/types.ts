@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BillingPlan, PaymentTransaction, Product, Vendor } from "@prisma/client";
 import type { PaymentWebhookPayloadInput } from "@/lib/payment-providers/contract";
 import type { PaymentMethodSetupVerificationInput } from "@/lib/payment-method-reference";
@@ -286,11 +287,14 @@ export type PaymentWebhookNotActionableReason = "trade_pending" | "payment_type_
    */
   | "trade_expired"
   /** Signed refund notice without a provider refund serial (CloseNo/RefundNo); never applied automatically. */
-  | "refund_reference_missing";
+  | "refund_reference_missing"
+  /** Signed paid card trade without a TradeNo: it cannot be booked, nor told apart from a booked trade (A21-14). */
+  | "trade_number_missing";
 
 /** Bounded provider identifiers only (order/trade numbers and status codes), never PII or card data. */
 export type PaymentWebhookCallbackIdentifiers = {
   orderNumber?: string;
+  /** As `paymentTradeReference` returns it. */
   providerTradeNo?: string;
   tradeStatus?: string;
   paymentType?: string;
@@ -298,9 +302,28 @@ export type PaymentWebhookCallbackIdentifiers = {
 
 const PAYMENT_WEBHOOK_IDENTIFIER = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * An order or trade number from the signed part of a callback. It names a
+ * trade, and PayUni's trade numbers are digits only (19 and 20 in its PHP SDK
+ * examples), so a long digit run is never a reason to drop it (A21-14).
+ */
 function boundedIdentifier(value: string | undefined) {
-  // Same card-number guard as the provider diagnostics: never keep a 12-19 digit run.
+  return value !== undefined && PAYMENT_WEBHOOK_IDENTIFIER.test(value) ? value : undefined;
+}
+
+/** A provider code, not an identifier. Same card-number guard as the provider diagnostics: never keep a 12-19 digit run. */
+function boundedCode(value: string | undefined) {
   return value !== undefined && PAYMENT_WEBHOOK_IDENTIFIER.test(value) && !/[0-9]{12,19}/.test(value) ? value : undefined;
+}
+
+/**
+ * The bounded form of a provider trade number: the number itself, or a digest
+ * when its format is unexpected, so two trades never look like one. Undefined
+ * only when the provider sent none. Compare two trade numbers in this form.
+ */
+export function paymentTradeReference(tradeNo: string | null | undefined) {
+  if (!tradeNo) return undefined;
+  return boundedIdentifier(tradeNo) ?? `sha256-${createHash("sha256").update(tradeNo).digest("hex")}`;
 }
 
 export class PaymentWebhookNotActionableError extends Error {
@@ -316,9 +339,9 @@ export class PaymentWebhookNotActionableError extends Error {
     this.name = "PaymentWebhookNotActionableError";
     this.identifiers = Object.fromEntries(Object.entries({
       orderNumber: boundedIdentifier(identifiers.orderNumber),
-      providerTradeNo: boundedIdentifier(identifiers.providerTradeNo),
-      tradeStatus: boundedIdentifier(identifiers.tradeStatus),
-      paymentType: boundedIdentifier(identifiers.paymentType),
+      providerTradeNo: paymentTradeReference(identifiers.providerTradeNo),
+      tradeStatus: boundedCode(identifiers.tradeStatus),
+      paymentType: boundedCode(identifiers.paymentType),
     }).filter(([, value]) => value !== undefined)) as PaymentWebhookCallbackIdentifiers;
   }
 

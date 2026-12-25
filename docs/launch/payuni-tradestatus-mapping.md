@@ -163,7 +163,7 @@
 | 4. Apple／Google／Samsung Pay 的 `PaymentType` | 可由官方表推得為 1（`AuthType` 4／5／6），需實測 |
 | 5. NotifyURL 回非 2xx 時的重送次數與間隔 | 本次讀到的頁面沒有寫；請向 PayUni 客服確認（客服：02-6605-0810、service@payuni.com.tw，取自官方說明頁） |
 | 6. 真實回呼有無 `NetAmount`／`GatewayFee`／`VendorId`／`ReferralCode` | 官方 UPP 表沒有 |
-| 8. `TradeNo` 格式 | 官方只寫「UNi序號」，未寫格式；需實測 |
+| 8. `TradeNo` 格式 | 官方參數表只寫「UNi序號」，未寫格式；官方 PHP SDK 範例（`examples/trade/Trade.php`，2026-12-25 查證）是 19 與 20 位純數字。真實回呼需實測；程式接受 1～64 位英數字（A21-14） |
 | 9. 手續費是否有小數 | 回呼本身無手續費欄位；查詢的 `TradeFee` 格式未寫 |
 
 ### 5.1 付款失敗後，能不能在原付款頁再付成功（2026-12-24 查證，A20-06）

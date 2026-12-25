@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { auditSnapshot, requestAuditMeta } from "@/lib/audit";
 import { getDb } from "@/lib/db";
-import type { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
+import { paymentTradeReference, type PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
 import { redactedJsonSnapshot } from "@/lib/redaction";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
@@ -124,8 +124,9 @@ export async function recordPaymentWebhookManualReconciliation(input: {
   // A verified paid callback already settled this trade (for example Notify
   // before a Return whose unsigned outer Status was altered): nothing to
   // reconcile, no hold and no alert (RR-02). Another trade number is another
-  // collection (A21-02 F-4) and is recorded below.
-  const sameTrade = !providerTradeNo || !transaction?.providerTradeNo || transaction.providerTradeNo === providerTradeNo;
+  // collection (A21-02 F-4), and a missing one proves nothing (A21-14): both
+  // are recorded below.
+  const sameTrade = providerTradeNo !== undefined && providerTradeNo === paymentTradeReference(transaction?.providerTradeNo);
   if (transaction && tradeStatus === "1" && PAID_STATUSES.has(transaction.status) && sameTrade) {
     return { event: null, transaction, alreadyPaid: true as const };
   }
@@ -148,6 +149,8 @@ export async function recordPaymentWebhookManualReconciliation(input: {
               reason: input.error.reason,
               orderNumber,
               providerTradeNo: providerTradeNo ?? null,
+              // Finance refunds the trade above at the provider, never the booked one.
+              ...(transaction && PAID_STATUSES.has(transaction.status) ? { bookedProviderTradeNo: transaction.providerTradeNo } : {}),
               tradeStatus,
               paymentType: paymentType ?? null,
               matchedTransaction: transaction ? transaction.id : null,
@@ -293,17 +296,27 @@ export async function closeManualReconciliationEvents(
 /**
  * Called inside the serializable paid transition: closes reconciliation
  * events recorded for the same trade before the verified paid event arrived.
+ * An event kept under the order number belongs to it only when the stored
+ * callback names this trade (before A21-14 a digits-only TradeNo was left out
+ * of the key); one without a trade number stays open for a human.
  * The caller removes the transaction hold in the same write.
  */
 export async function resolveManualReconciliationForPaidTrade(
   tx: Pick<Prisma.TransactionClient, "webhookEvent">,
   input: { provider: string; orderNumber: string; providerTradeNo?: string; resolvedByEventId: string },
 ) {
-  const refs = [...new Set([input.providerTradeNo, input.orderNumber].filter((value): value is string => Boolean(value)))];
+  const tradeRef = paymentTradeReference(input.providerTradeNo);
+  const tradeEvents: Prisma.WebhookEventWhereInput[] = tradeRef ? [
+    { eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${tradeRef}:1:` } },
+    {
+      eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${input.orderNumber}:1:` },
+      payload: { path: ["raw", "TradeNo"], equals: input.providerTradeNo },
+    },
+  ] : [];
   return closeManualReconciliationEvents(tx, {
     provider: input.provider,
     OR: [
-      ...refs.map((ref) => ({ eventId: { startsWith: `${MANUAL_RECONCILIATION_EVENT_PREFIX}${ref}:1:` } })),
+      ...tradeEvents,
       // A-2 05 (#664 m-5, M-2): the reconciler's "no decision yet" events for this order only.
       { eventId: { in: PENDING_RECONCILE_AUTO_RESOLVED_REASONS.map((reason) => pendingReconcileManualEventId(input.orderNumber, reason)) } },
     ],

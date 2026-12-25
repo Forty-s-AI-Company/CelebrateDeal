@@ -106,8 +106,8 @@ const PAYUNI_PAYABLE_PAYMENT_TYPES = new Set(["1"]);
 
 /**
  * Decides a signed UPP 2.0 payment callback. Only signed Status=SUCCESS with
- * TradeStatus=1 and an allowlisted PaymentType is paid, and the unsigned outer
- * Status must agree. Failed/cancelled are failed; issued, awaiting
+ * TradeStatus=1, an allowlisted PaymentType and a TradeNo is paid, and the
+ * unsigned outer Status must agree. Failed/cancelled are failed; issued, awaiting
  * confirmation and unpaid change nothing; an unmapped code goes to manual
  * reconciliation; a malformed one fails closed.
  */
@@ -141,6 +141,8 @@ function payUniUppEventType(envelope: Record<string, unknown>, payload: Record<s
     throw notActionable("payment_type_not_allowed");
   }
   if (optionalPayloadText(envelope.Status) !== "SUCCESS") throw notActionable("outer_status_mismatch");
+  // The money was collected, but a payment is booked by its trade number.
+  if (!optionalPayloadText(payload.TradeNo)) throw notActionable("trade_number_missing");
   return "paid";
 }
 

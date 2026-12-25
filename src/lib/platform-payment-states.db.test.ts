@@ -23,7 +23,10 @@ import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { generatePaymentOrderNumber } from "@/lib/payment-order-number";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
-import { payUniNotify, payUniRefundNotice, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
+import {
+  payUniNotify, payUniRefundNotice, SYNTHETIC_PAYUNI_ENV, SYNTHETIC_TRADE_NUMBER_KINDS, syntheticTradeDigits, syntheticTradeNumber,
+  type SyntheticTradeNumberKind,
+} from "@/test/payuni-synthetic";
 
 const db = getDb();
 const PRICE_CENTS = 99_000;
@@ -72,8 +75,10 @@ async function createPlan(monthlyPriceCents = PRICE_CENTS) {
   return plan;
 }
 
-function tradeNumber() {
-  const tradeNo = `ST${randomUUID().replaceAll("-", "").slice(0, 18)}`;
+/** Set by the suites that run once per kind of trade number (A21-14). */
+let tradeNumberKind: SyntheticTradeNumberKind = "digits";
+
+function tradeNumber(tradeNo = syntheticTradeNumber(tradeNumberKind)) {
   tradeNumbers.push(tradeNo);
   return tradeNo;
 }
@@ -126,7 +131,9 @@ function refund(transaction: { vendorId: string; orderNumber: string | null }, r
   }));
 }
 
-describe("a paid plan that was replaced by a later selection (F-1)", () => {
+describe.each(SYNTHETIC_TRADE_NUMBER_KINDS)("a paid plan that was replaced by a later selection (F-1), %s trade numbers", (kind) => {
+  beforeEach(() => { tradeNumberKind = kind; });
+
   async function replacedPlan() {
     const vendor = await createVendor();
     const [planA, planB] = [await createPlan(), await createPlan()];
@@ -229,7 +236,9 @@ describe("a paid plan that was replaced by a later selection (F-1)", () => {
   });
 });
 
-describe("a plan payment that failed first and then succeeded (F-3)", () => {
+describe.each(SYNTHETIC_TRADE_NUMBER_KINDS)("a plan payment that failed first and then succeeded (F-3), %s trade numbers", (kind) => {
+  beforeEach(() => { tradeNumberKind = kind; });
+
   it("activates the plan like a first payment", async () => {
     const vendor = await createVendor();
     const plan = await createPlan();
@@ -279,7 +288,9 @@ describe("a plan payment that failed first and then succeeded (F-3)", () => {
   });
 });
 
-describe("a second collection for an order that is already paid (F-4)", () => {
+describe.each(SYNTHETIC_TRADE_NUMBER_KINDS)("a second collection for an order that is already paid (F-4), %s trade numbers", (kind) => {
+  beforeEach(() => { tradeNumberKind = kind; });
+
   async function expectDuplicate(vendorId: string, transactionId: string, first: string, second: string, reportedAmountCents: number) {
     expect(await transactionOf(transactionId)).toMatchObject({ providerTradeNo: first });
     const items = await workItems(vendorId);
@@ -451,7 +462,9 @@ describe("a second collection for an order that is already paid (F-4)", () => {
   });
 });
 
-describe("an invoice payment that does not match its invoice (F-6)", () => {
+describe.each(SYNTHETIC_TRADE_NUMBER_KINDS)("an invoice payment that does not match its invoice (F-6), %s trade numbers", (kind) => {
+  beforeEach(() => { tradeNumberKind = kind; });
+
   it("records the money, leaves the invoice unpaid, and opens one work item and one alert", async () => {
     const vendor = await createVendor();
     const { invoice, transaction, orderNumber } = await invoicePayment(vendor.id, { totalCents: 60_000, paidCents: 50_000 });
@@ -550,7 +563,9 @@ describe("an invoice payment that does not match its invoice (F-6)", () => {
   });
 });
 
-describe("the platform referral of a vendor whose replaced plan was paid (F-1)", () => {
+describe.each(SYNTHETIC_TRADE_NUMBER_KINDS)("the platform referral of a vendor whose replaced plan was paid (F-1), %s trade numbers", (kind) => {
+  beforeEach(() => { tradeNumberKind = kind; });
+
   it("earns nothing for the replaced plan and still pays the referrer for the plan the vendor really buys", async () => {
     const { captureForTest, referrerId } = await referredVendor();
     const vendor = captureForTest.vendor;
@@ -584,4 +599,103 @@ describe("the platform referral of a vendor whose replaced plan was paid (F-1)",
     });
     return { captureForTest: { vendor, older, newer }, referrerId: referrer.id };
   }
+});
+
+// A21-14: a verified TradeNo names a trade; it is never taken for a card number and never guessed.
+describe("the trade number of a collection the callback refuses on a paid order (A21-14)", () => {
+  async function paidOrder(first: string) {
+    const vendor = await createVendor();
+    const selection = await planSelection(vendor.id, await createPlan());
+    expect((await notify(selection.orderNumber, first)).status).toBe(200);
+    expect(await transactionOf(selection.transaction.id)).toMatchObject({ status: "paid", providerTradeNo: first });
+    return { vendor, transaction: selection.transaction, orderNumber: selection.orderNumber };
+  }
+  type Overrides = Partial<Parameters<typeof payUniNotify>[0]>;
+  async function deliver(orderNumber: string, tradeNo: string, overrides: Overrides = { paymentType: "2" }) {
+    const response = await paymentWebhookRoute(payUniNotify({ orderNumber, tradeNo, amountCents: PRICE_CENTS, ...overrides }));
+    return { status: response.status, body: await response.json() as { code?: string } };
+  }
+  const reviewed = { status: 200, body: { ok: true, actionable: false, code: "manual_reconciliation" } };
+
+  it.each([
+    ["20 digits", () => syntheticTradeDigits(20)],
+    ["19 digits", () => syntheticTradeDigits(19)],
+    ["16 digits", () => syntheticTradeDigits(16)],
+    ["12 digits", () => syntheticTradeDigits(12)],
+    ["letters and digits", () => syntheticTradeNumber("alphanumeric")],
+  ])("records a refused second trade of %s once, with its number, and a third one separately", async (_label, make) => {
+    const [first, second, third] = [tradeNumber(make()), tradeNumber(make()), tradeNumber(make())];
+    const { vendor, transaction, orderNumber } = await paidOrder(first);
+
+    expect(await deliver(orderNumber, second)).toEqual(reviewed);
+    expect(await deliver(orderNumber, second)).toEqual(reviewed);
+
+    const items = await workItems(vendor.id);
+    expect(items).toMatchObject([{ eventId: `manual:${second}:1:2`, status: OPEN, vendorId: vendor.id }]);
+    expect(reconciliationOf(items[0]!)).toMatchObject({
+      reason: "payment_type_not_allowed", providerTradeNo: second, bookedProviderTradeNo: first, orderNumber, matchedTransaction: transaction.id,
+    });
+    expect(errorAlerts().at(-1)![1]).toMatchObject({ operation: "manual_reconciliation", webhookEventId: items[0]!.id });
+
+    expect(await deliver(orderNumber, third)).toEqual(reviewed);
+    expect((await workItems(vendor.id)).map((item) => reconciliationOf(item).providerTradeNo)).toEqual([second, third]);
+    expect(await transactionOf(transaction.id)).toMatchObject({ status: "paid", providerTradeNo: first });
+  });
+
+  it.each(SYNTHETIC_TRADE_NUMBER_KINDS)("records nothing for the booked %s trade when only the unsigned outer Status changed (RR-02)", async (kind) => {
+    const first = tradeNumber(syntheticTradeNumber(kind));
+    const { vendor, orderNumber } = await paidOrder(first);
+
+    expect(await deliver(orderNumber, first, { outerStatus: "UNKNOWN" })).toMatchObject({ status: 200, body: { code: "already_processed" } });
+    const payerReturn = await paymentWebhookRoute(payUniNotify({ orderNumber, tradeNo: first, amountCents: PRICE_CENTS, outerStatus: "UNKNOWN", source: "return" }));
+
+    expect(payerReturn.status).toBe(303);
+    expect(await workItems(vendor.id)).toEqual([]);
+    expect(errorAlerts()).toEqual([]);
+  });
+
+  it.each([["a refused payment type", "2", "payment_type_not_allowed"], ["a card payment", "1", "trade_number_missing"]])(
+    "never takes %s without a trade number for the booked trade", async (_label, paymentType, reason) => {
+      const { vendor, transaction, orderNumber } = await paidOrder(tradeNumber());
+
+      expect(await deliver(orderNumber, "", { paymentType })).toEqual(reviewed);
+      expect(await deliver(orderNumber, "", { paymentType })).toEqual(reviewed);
+
+      const items = await workItems(vendor.id);
+      expect(items).toMatchObject([{ eventId: `manual:${orderNumber}:1:${paymentType}`, status: OPEN }]);
+      expect(reconciliationOf(items[0]!)).toMatchObject({ reason, providerTradeNo: null, matchedTransaction: transaction.id });
+      expect(errorAlerts().at(-1)![1]).toMatchObject({ operation: "manual_reconciliation", webhookEventId: items[0]!.id });
+    });
+
+  it("keeps trade numbers of another format apart, and still knows the booked one", async () => {
+    const [first, second, third] = [tradeNumber("合成 1/1"), tradeNumber("合成 1/2"), tradeNumber("9".repeat(65))];
+    const { vendor, orderNumber } = await paidOrder(first);
+
+    expect(await deliver(orderNumber, first)).toMatchObject({ status: 200, body: { code: "already_processed" } });
+    for (const tradeNo of [second, second, third]) expect(await deliver(orderNumber, tradeNo)).toEqual(reviewed);
+
+    const items = await workItems(vendor.id);
+    expect(items.map((item) => item.eventId)).toEqual([expect.stringMatching(/^manual:sha256-[0-9a-f]{64}:1:2$/u), expect.stringMatching(/^manual:sha256-[0-9a-f]{64}:1:2$/u)]);
+    // The number as PayUni sent it stays readable for finance.
+    expect(items.map((item) => (item.payload as { raw: { TradeNo: string } }).raw.TradeNo)).toEqual([second, third]);
+  });
+
+  it("closes only the records of the trade that is booked later", async () => {
+    const vendor = await createVendor();
+    const { orderNumber, transaction } = await planSelection(vendor.id, await createPlan());
+    const [booked, other] = [tradeNumber(syntheticTradeDigits(20)), tradeNumber(syntheticTradeDigits(20))];
+    for (const tradeNo of [booked, other, ""]) expect(await deliver(orderNumber, tradeNo)).toEqual(reviewed);
+    // Before A21-14 a digits-only trade was recorded under the order number.
+    const legacy = await db.webhookEvent.create({
+      data: { provider: "payuni", eventId: `manual:${orderNumber}:1:3`, eventType: "manual_reconciliation", vendorId: vendor.id, status: OPEN, maxRetries: 0, payload: { raw: { TradeNo: booked } } },
+    });
+
+    expect((await notify(orderNumber, booked)).status).toBe(200);
+
+    expect(await transactionOf(transaction.id)).toMatchObject({ status: "paid", providerTradeNo: booked });
+    const statuses = new Map((await workItems(vendor.id)).map((item) => [item.eventId, item.status]));
+    expect(statuses).toEqual(new Map([
+      [`manual:${booked}:1:2`, CLOSED], [`manual:${other}:1:2`, OPEN], [`manual:${orderNumber}:1:2`, OPEN], [legacy.eventId, CLOSED],
+    ]));
+  });
 });

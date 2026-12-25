@@ -857,11 +857,20 @@ describe("PayUni provider", () => {
   it.each([
     [{ ...uppPaidFields, VendorId: "vendor_1", TradeAmt: 1990 }, "Missing PayUni order number."],
     [{ ...uppPaidFields, VendorId: "vendor_1", TradeAmt: 1990, MerTradeNo: "" }, "Missing PayUni order number."],
-    [{ ...uppPaidFields, TradeNo: "", TradeAmt: 1990, MerTradeNo: "CD-NO-TRADE-NO" }, "Missing PayUni trade number."],
   ])("rejects a payload without stable transaction identity", async (payload, error) => {
     stubPayUniEnv();
 
     await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.toThrow(error);
+  });
+
+  it("sends a collection without a trade number to manual reconciliation, never to a paid event (A21-14)", async () => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeNo: "", TradeAmt: 1990, MerTradeNo: "CD-NO-TRADE-NO" };
+
+    await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.toMatchObject({
+      name: "PaymentWebhookNotActionableError", reason: "trade_number_missing", requiresManualReconciliation: true, holdsPaymentForReconciliation: true,
+      identifiers: { orderNumber: "CD-NO-TRADE-NO", tradeStatus: "1", paymentType: "1" },
+    });
   });
 });
 
@@ -939,6 +948,22 @@ describe("PayUni UPP 2.0 payment callback contract (F-037)", () => {
     const { payload } = await normalizeReal({ ...realPaid, TradeStatus: tradeStatus });
     expect(payload.eventType).toBe("failed");
     expect(payload.eventId).toBe(`PAYUNI-REAL-TRADE-001:${tradeStatus}`);
+  });
+
+  // 20 and 19 digits are the shapes in PayUni's PHP SDK examples; the values here are made up.
+  it.each(["10000000000000000001", "1000000000000000001", "4111111111111111", "100000000001", "UNI-4111111111111111"])(
+    "keeps the signed trade number %s with a refused collection (A21-14)", async (tradeNo) => {
+      await expect(normalizeReal({ ...realPaid, TradeNo: tradeNo, MerTradeNo: "100000000000000000000001", PaymentType: "2" })).rejects.toMatchObject({
+        reason: "payment_type_not_allowed",
+        identifiers: { orderNumber: "100000000000000000000001", providerTradeNo: tradeNo, tradeStatus: "1", paymentType: "2" },
+        rawSnapshot: { TradeNo: tradeNo },
+      });
+    });
+
+  it("still drops card-like digits from the codes of a refused collection, and digests a trade number of another format", async () => {
+    const error = await normalizeReal({ ...realPaid, TradeNo: "A/1", PaymentType: "4111111111111111" }).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ identifiers: { orderNumber: "CD-REAL-001", providerTradeNo: expect.stringMatching(/^sha256-[0-9a-f]{64}$/u), tradeStatus: "1" } });
+    expect((error as { identifiers: object }).identifiers).not.toHaveProperty("paymentType");
   });
 
   it.each(["2", "3", "5", "6", "7", "9", "11", ""])("never pays a signed TradeStatus 1 with non-card PaymentType %j", async (paymentType) => {

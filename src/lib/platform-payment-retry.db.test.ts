@@ -47,7 +47,7 @@ import { getPaymentProvider } from "@/lib/payment-providers";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { resolveStalePlatformPayment } from "@/lib/platform-payment-retry";
 import { closeUnpaidPlatformPayment } from "@/lib/unpaid-platform-payment-close";
-import { createSyntheticPayUniQuery, payUniNotify, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
+import { createSyntheticPayUniQuery, payUniNotify, SYNTHETIC_PAYUNI_ENV, SYNTHETIC_TRADE_NUMBER_KINDS, syntheticTradeNumber } from "@/test/payuni-synthetic";
 
 const db = getDb();
 const payuni = createSyntheticPayUniQuery();
@@ -61,6 +61,7 @@ beforeEach(() => {
   for (const [name, value] of Object.entries(SYNTHETIC_PAYUNI_ENV)) vi.stubEnv(name, value);
   vi.stubGlobal("fetch", vi.fn(payuni.query));
   payuni.answers.clear();
+  tradeNumbersMade = 0;
   payuni.calls = [];
   payuni.during = null;
   runtime.captureOperationalError.mockClear();
@@ -111,7 +112,9 @@ const payments = (vendorId: string) => db.paymentTransaction.findMany({ where: {
 const subscriptions = async (vendorId: string) => (await db.vendorSubscription.findMany({ where: { vendorId }, orderBy: { createdAt: "asc" } })).map((row) => row.status);
 const payment = (id: string) => db.paymentTransaction.findUniqueOrThrow({ where: { id } });
 const workItems = (vendorId: string) => db.webhookEvent.findMany({ where: { vendorId, eventId: { startsWith: "manual:" } } });
-const tradeNumber = () => `RP${randomUUID().replaceAll("-", "").slice(0, 18)}`;
+let tradeNumbersMade = 0;
+/** Digits only, then letters with a digit run, in turn (A21-14). */
+const tradeNumber = () => syntheticTradeNumber(SYNTHETIC_TRADE_NUMBER_KINDS[tradeNumbersMade++ % 2]!);
 const trade = (tradeStatus: string, extra: { amountCents?: number; tradeNo?: string; dataSource?: "A" | "B"; paymentType?: string; closeStatus?: string } = {}) =>
   ({ tradeNo: tradeNumber(), amountCents: PRICE_CENTS, ...extra, tradeStatus });
 const notify = (orderNumber: string, tradeNo: string, amountCents = PRICE_CENTS) => paymentWebhookRoute(payUniNotify({ orderNumber, tradeNo, amountCents }));
