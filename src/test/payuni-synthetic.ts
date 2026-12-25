@@ -46,16 +46,28 @@ function requestedOrder(init: RequestInit | undefined) {
 }
 
 /** The signed UPP Notify request PayUni sends for one trade (TradeStatus 1 paid, 2 failed). */
-export function payUniNotify(input: { orderNumber: string; tradeNo: string; amountCents: number; tradeStatus?: "1" | "2" }) {
+export function payUniNotify(input: { orderNumber: string; tradeNo: string; amountCents: number; tradeStatus?: "1" | "2"; paymentType?: string }) {
   const tradeStatus = input.tradeStatus ?? "1";
   const status = tradeStatus === "1" ? "SUCCESS" : "UNAPPROVED";
   return new Request("https://app.example.test/api/webhooks/payments?provider=payuni&source=notify", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: signedBody({
-      MerID: MERCHANT, Status: status, TradeStatus: tradeStatus, PaymentType: "1",
+      MerID: MERCHANT, Status: status, TradeStatus: tradeStatus, PaymentType: input.paymentType ?? "1",
       MerTradeNo: input.orderNumber, TradeNo: input.tradeNo, TradeAmt: input.amountCents / 100,
     }, { Status: status }),
+  });
+}
+
+/** A signed refund notice in PayUni's older notice shape (whether PayUni sends one is not confirmed in the Sandbox). */
+export function payUniRefundNotice(input: { orderNumber: string; tradeNo: string; closeNo: string; refundAmountCents: number }) {
+  return new Request("https://app.example.test/api/webhooks/payments?provider=payuni&source=notify", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: signedBody({
+      MerID: MERCHANT, EventType: "refunded", MerTradeNo: input.orderNumber, TradeNo: input.tradeNo,
+      CloseNo: input.closeNo, RefundAmount: input.refundAmountCents / 100,
+    }),
   });
 }
 
@@ -65,6 +77,8 @@ export type SyntheticTrade = {
   amountCents: number;
   paymentType?: string;
   dataSource?: "A" | "B";
+  /** PayUni CloseStatus of a paid trade; "3" is a cancelled capture. */
+  closeStatus?: string;
 };
 export type SyntheticPayUniAnswer = SyntheticTrade | "not_found" | "network";
 
@@ -90,6 +104,7 @@ export function createSyntheticPayUniQuery() {
           MerTradeNo: orderNumber, TradeNo: answer.tradeNo, TradeAmt: amount, TradeStatus: answer.tradeStatus,
           PaymentType: answer.paymentType ?? "1", DataSource: answer.dataSource ?? "A",
           ...(answer.tradeStatus === "1" ? { RemainAmt: amount } : {}),
+          ...(answer.closeStatus ? { CloseStatus: answer.closeStatus } : {}),
         },
       }));
     },
