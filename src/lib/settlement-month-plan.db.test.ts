@@ -69,7 +69,7 @@ function plan(monthlyPriceCents: number) {
 /** A merchant, by default on the old plan since January. */
 async function tenant(label: string, subscription: { status?: string; startedAt?: string; endedAt?: string; paymentMode?: string } | null = {}) {
   const key = randomUUID();
-  const vendor = await db.vendor.create({ data: { name: `A2011P ${label}`, slug: `a2011p-${key}`, email: `a2011p-${key}@example.test` } });
+  const vendor = await db.vendor.create({ data: { name: `A2011P ${label}`, slug: `a2011p-${key}`, email: `a2011p-${key}@example.test`, betaFeatureGrants: ["billing"] } });
   if (subscription) await subscribe(vendor, OLD_FEE, subscription);
   return vendor;
 }
@@ -164,14 +164,18 @@ describe("a month is settled with the plan that covered it", { timeout: 60_000 }
     await expect(invoices(t)).resolves.toEqual([expect.objectContaining({ monthKey: JULY, monthlyFeeCents: OLD_FEE })]);
   });
 
-  it("the month of a plan change has one invoice, with the plan at the end of the month", async () => {
+  it("the month of a plan change has the new plan only, whose first month was paid at its checkout (A21-01)", async () => {
     const t = await tenant("change-month");
     await buyPlan(t, NEW_FEE, "2026-08-04T00:00:00.000Z");
     await sale(t, 50_000, "2026-08-02T00:00:00.000Z");
     await expect(runJob(t, "2026-09-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1 });
     await runJob(t, "2026-09-07T00:00:00.000Z");
-    await expect(invoices(t, AUGUST)).resolves.toEqual([expect.objectContaining({ monthlyFeeCents: NEW_FEE })]);
-    await expect(settlement(t, AUGUST)).resolves.toMatchObject({ finalPayoutAmountCents: BigInt(48_000) });
+    // Neither the old plan's fee nor the new one a second time.
+    await expect(invoices(t, AUGUST)).resolves.toEqual([]);
+    await expect(settlement(t, AUGUST)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0), finalPayoutAmountCents: BigInt(48_000) });
+    await runJob(t, "2026-10-06T00:00:00.000Z");
+    await runJob(t, "2026-10-07T00:00:00.000Z");
+    await expect(invoices(t, SEPTEMBER)).resolves.toEqual([expect.objectContaining({ monthlyFeeCents: NEW_FEE })]);
   });
 
   it.each([["with", 50_000], ["without", 0]])("bills nobody for the month of a plan change whose new plan was refunded in full, %s buyer money", async (_label, buyerCents) => {
@@ -267,7 +271,7 @@ describe("a month with money but without a plan", { timeout: 60_000 }, () => {
 
   it("leaves an invoice that already exists as it is", async () => {
     const t = await tenant("invoice-kept", null);
-    const planPayment = await buyPlan(t, NEW_FEE, "2026-07-01T00:00:00.000Z");
+    const planPayment = await buyPlan(t, NEW_FEE, "2026-06-30T00:00:00.000Z");
     await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
     await generate(t, JULY);
     const before = await invoices(t);
@@ -310,7 +314,7 @@ describe("a month with money but without a plan", { timeout: 60_000 }, () => {
 
   it("the job still updates an unlocked draft after its plan was refunded, and leaves the invoice payable", async () => {
     const t = await tenant("draft-only", null);
-    const planPayment = await buyPlan(t, NEW_FEE, "2026-07-01T00:00:00.000Z");
+    const planPayment = await buyPlan(t, NEW_FEE, "2026-06-30T00:00:00.000Z");
     // No buyer money at all: the draft is the only reason to settle July again.
     await expect(runJob(t, "2026-08-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, settledWithoutPlan: 0 });
     await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(NEW_FEE) });
@@ -360,7 +364,8 @@ describe("a settlement can always be regenerated and locked in order", { timeout
     const audits = await db.auditLog.findMany({ where: { vendorId: t.id, action: "settlement_paid_invoice_kept", targetId: july!.id } });
     expect(audits).toEqual([expect.objectContaining({ after: expect.objectContaining({
       invoiceId: issued!.id,
-      difference: expect.objectContaining({ monthlyFeeCents: { invoice: OLD_FEE, calculated: 1 }, transactionServiceFeeCents: { invoice: 1_000, calculated: 1_500 } }),
+      // The transaction service fee is deducted from the payout and never on the invoice (A21-01).
+      difference: Object.fromEntries(["monthlyFeeCents", "subtotalCents", "totalCents"].map((field) => [field, { invoice: OLD_FEE, calculated: 1 }])),
     }) })]);
     await expect(runJob(t, "2026-08-06T00:00:00.000Z")).resolves.toMatchObject({ processed: 1, terminalInvoiceConflicts: 1, failed: 0 });
     await expect(lock(t, JULY)).resolves.toBe(PAGE);

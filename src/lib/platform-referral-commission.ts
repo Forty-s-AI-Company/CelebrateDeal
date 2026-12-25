@@ -4,6 +4,7 @@ import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affilia
 import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 import { isPlatformReferralStoppedForPayment, type PlatformReferralVendorStopDb } from "@/lib/platform-referral-vendor-stop";
+import { utcMonthKey as monthKey } from "@/lib/settlement-month-scope";
 
 export type PlatformReferralCommissionEntryType =
   | "accrual"
@@ -52,10 +53,6 @@ function requiredText(value: string, field: string) {
   const normalized = value.normalize("NFKC").trim();
   if (!normalized) throw new Error(`${field} 不可為空白。`);
   return normalized;
-}
-
-function monthKey(date: Date) {
-  return date.toISOString().slice(0, 7);
 }
 
 function ledgerDeduplicationKey(input: {

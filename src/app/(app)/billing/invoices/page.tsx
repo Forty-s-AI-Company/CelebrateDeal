@@ -1,21 +1,28 @@
 import { Download, ReceiptText } from "lucide-react";
 import Link from "next/link";
+import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate } from "@/lib/format";
 import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
+import { planFeePrepaidReader } from "@/lib/plan-fee-month";
 
 export default async function BillingInvoicesPage() {
   const { vendor } = await requireVendorFinance("/billing/invoices");
   requireFeatureOrNotFound(vendor, "billing");
-  const invoices = await getDb().invoice.findMany({
-    where: { vendorId: vendor.id },
-    orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
-  });
+  const db = getDb();
+  const [invoices, planFeePrepaidFor] = await Promise.all([
+    db.invoice.findMany({
+      where: { vendorId: vendor.id },
+      orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
+    }),
+    planFeePrepaidReader(db, vendor.id),
+  ]);
 
-  const issuedTotal = invoices.reduce((sum, invoice) => sum + invoice.totalCents, 0);
+  // A void invoice is not charged, so it is listed but never added up.
+  const issuedTotal = invoices.filter((invoice) => invoice.status !== "void").reduce((sum, invoice) => sum + invoice.totalCents, 0);
   const unpaidTotal = invoices
     .filter((invoice) => ["issued", "overdue"].includes(invoice.status))
     .reduce((sum, invoice) => sum + invoice.totalCents, 0);
@@ -50,7 +57,7 @@ export default async function BillingInvoicesPage() {
       </div>
 
       {invoices.length === 0 ? (
-        <EmptyState title="尚無帳單" description="產生第一筆月結後，系統會在這裡列出月費、超額費與服務費明細。" />
+        <EmptyState title="尚無帳單" description="每月結算後，有應付費用的月份會在這裡列出月費、超額費與服務費明細；沒有應付費用的月份不會開帳單。" />
       ) : (
         <Card className="overflow-hidden p-0">
           <div className="border-b border-border px-5 py-4">
@@ -83,7 +90,10 @@ export default async function BillingInvoicesPage() {
                       </Link>
                     </td>
                     <td className="px-5 py-4 font-semibold text-slate-950">{invoice.monthKey}</td>
-                    <td className="px-5 py-4">{formatCurrency(invoice.monthlyFeeCents)}</td>
+                    <td className="px-5 py-4">
+                      {formatCurrency(invoice.monthlyFeeCents)}
+                      {planFeePrepaidFor(invoice) ? <PlanFeePrepaidNote inline /> : null}
+                    </td>
                     <td className="px-5 py-4">{formatCurrency(invoice.overflowFeeCents)}</td>
                     <td className="px-5 py-4">{formatCurrency(invoice.paymentServiceFeeCents + invoice.transactionServiceFeeCents)}</td>
                     <td className="px-5 py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td>
