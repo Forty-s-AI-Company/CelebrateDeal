@@ -18,6 +18,7 @@ vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }))
 
 import { POST } from "@/app/api/payments/checkout/recovery/route";
 import { PostPurchaseUnavailableError } from "@/lib/post-purchase-credit";
+import { repurchaseIdempotencyKey } from "@/lib/checkout-repurchase-key";
 
 const key = "123e4567-e89b-42d3-a456-426614174000";
 
@@ -98,7 +99,8 @@ describe("checkout recovery snapshot", () => {
     repay.decisions.mockResolvedValue(new Map([["order-1", { decision, repurchaseHref }]]));
     const response = await POST(request());
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed,
+      ...(repurchaseAllowed ? { repurchaseKey: repurchaseIdempotencyKey({ vendorId: "vendor-1", productId: "product-1", idempotencyKey: key }) } : {}) });
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(recovery.resume).not.toHaveBeenCalled();
     expect(repay.decisions).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ id: "order-1", vendorId: "vendor-1" })], expect.any(Date));
@@ -112,7 +114,8 @@ describe("checkout recovery snapshot", () => {
     repay.hold.mockResolvedValue({ decision, repurchaseHref });
     const response = await POST(request());
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed });
+    expect(await response.json()).toEqual({ error: "Original payment is being confirmed", code: "PAYMENT_CONFIRMING", repurchaseAllowed,
+      ...(repurchaseAllowed ? { repurchaseKey: repurchaseIdempotencyKey({ vendorId: "vendor-1", productId: "product-1", idempotencyKey: key }) } : {}) });
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(repay.hold).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: "order-1", vendorId: "vendor-1" }), expect.any(Date));
     expect(recovery.resume).not.toHaveBeenCalled();

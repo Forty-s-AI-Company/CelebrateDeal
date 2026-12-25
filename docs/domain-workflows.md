@@ -616,15 +616,27 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 沒有原訂單：依當下的商品與優惠建立第一張；有快閃價或升級折抵時，先顯示新簽的價格，買家再確認一次才送出。
   - 原訂單仍可付款：取回原付款表單。`pending` 但已過保留期限或有付款證據：`PAYMENT_CONFIRMING`。
   - 原訂單已不是 `pending`：資格 API（`POST /api/payments/checkout/admission`）直接回 `PAYMENT_CONFIRMING` 或 `CHECKOUT_FINISHED`。這一步只驗識別碼、還沒比對買家資料，所以已付款也只說「已結束」，和 recovery API 相同。
-  - 連續第二次仍被拒（多半是瀏覽器擋 cookie）：不再請買家重按，改請他允許 Cookie 後重新整理或聯絡客服。
-  - 商品內容、快閃優惠、銷售頁或加購條件變更是另外的 409，不沿用資格，行為不變。
-- **識別碼仍會清掉的情況（限制）**：其他沒有代碼的 409（買家資料與原訂單不同、商品已變更、售完等）仍清掉識別碼。若前一次送出的回應遺失，買家又在同一個表單改了 Email 再送，下一次按就可能建立第二張訂單。
+  - 連續第二次仍被拒，而且那張資格還不到 30 分鐘（多半是瀏覽器擋 cookie）：不再請買家重按，改請他允許 Cookie 後重新整理或聯絡客服。重新取得的資格自己也放超過 30 分鐘，只是買家又等太久，仍顯示第一則「再按一次」（A21-06 n-8）。
+  - 商品內容、快閃優惠、銷售頁或加購條件變更是另外的 409，見下方〈新訂單的條件不再成立〉。
+- **資料和原訂單不同時保留識別碼（A21-06 p-2）**：識別碼已有這位商家、這個商品的訂單，而重送的買家資料、加購、折扣碼或銷售頁內容和它不同時，`POST /api/payments/checkout` 回 409 `CHECKOUT_DETAILS_DIFFER`（private no-store；不說訂單狀態，付款與否都是同一個回答）。結帳頁保留識別碼，請買家改回當時的資料，或重新整理後走「已找到原本的待付款訂單」。所以第一次回應遺失、買家改了 Email 再送，不會再建立第二張訂單；保留識別碼只會少建立訂單，不會多收款。
+- **新訂單的條件不再成立（A21-06 審查 m-1）**：伺服器先確認這個識別碼沒有訂單，才回下列 409；沒有建立訂單、沒有扣款。結帳頁只丟掉資格和它簽過的優惠價，**保留識別碼**，下一次按購買用同一個識別碼重新申請資格。所以兩個分頁都按了重新購買、商家又剛好改商品時，兩邊仍用同一個識別碼，只會有一筆新訂單。
+  - `CHECKOUT_PRODUCT_CHANGED`：商品價格或內容變更。再按一次；價格不同時先顯示新價格（連續改價也一樣）。
+  - `CHECKOUT_OFFER_CHANGED`：銷售頁、加購商品、推薦條件或優惠券變更。請買家重新整理。
+  - `CHECKOUT_SOLD_OUT`：售完。`CHECKOUT_NOT_SELLABLE`：改成外部結帳，或交付設定未完成。
+  - 原有的 `FLASH_SALE_UNAVAILABLE` 與加購商品的 `FEATURE_DISABLED` 同樣保留識別碼。
+- **識別碼仍會清掉的情況**：只剩沒有已知代碼的 409，也就是識別碼屬於另一筆不同商品的結帳。
+- **頁面上的價格已經不是現在的價格（A21-06 p-1）**：結帳頁申請資格時帶上畫面顯示的價格（`displayedPrice`），資格 API 回這次簽署的商品版本的價格與幣別（`currentPrice`）。兩者不同（漲價或降價都一樣）就先顯示新價格、清掉已套用的折扣碼，按鈕改成「確認新價格並前往付款」，買家再按一次才建立訂單。
+  - `displayedPrice` 只用來要求回答，伺服器不拿它計算；金額一律來自 `Product`，送出訂單時仍比對資格簽過的 `revision`，中途再改價會被拒絕。
+  - 沒帶這個欄位（舊版前端）就不回 `currentPrice`，行為不變。已有訂單的識別碼沿用原訂單價格、快閃價與加購折抵走各自簽署的 `offer`，都不回。銷售頁（`/lp/.../checkout`）不帶：它本來就逐一比對發布版本與商品版本，不符會請買家重新整理。
+- **單筆付款上限 NT$199,999（A21-06）**：PayUni 一筆信用卡交易最多 NT$199,999（`src/lib/payment-providers/payuni-amount.ts`）。折扣後的結帳總額超過時，`POST /api/payments/checkout` 在保留庫存、核銷快閃名額與優惠券、建立訂單**之前**回 422 `CHECKOUT_AMOUNT_OVER_LIMIT`。商家仍可儲存超過上限的售價（可能用外部結帳，或搭配折扣）；商品表單的售價欄與直播快速建立都寫明上限，商品列表頁會列出售價超過上限、又沒有外部結帳網址的商品。
 - **舊表單的期限從何時起算（待 Sandbox 確認）**：保留到期前重送、以及方案結帳「繼續付款」（`platform-plan-checkout.ts` 的 `reuse`，沒有時間上限）時，回傳的是當初存下的表單，`Timestamp` 是舊的。若 PayUni 從 `Timestamp` 起算期限，超過 10 分鐘的舊表單送出會被拒；若從打開付款頁才起算，舊表單仍可付款，付款可能晚於庫存保留到期。買家結帳最多再晚 10 分鐘，已算在 80 分鐘確認期內；方案結帳的 `reuse` 仍沒有這個檢查。
 - **drill 白名單**：lost-callback drill 的 UPP 欄位白名單（`scripts/payuni-lost-callback-drill.mjs` 的 `UPP_ENCRYPTED_FIELDS`／`UPP_TRADE_EXPIRE_SEC`）要跟著 checkout 實際送出的欄位改，否則 staging drill 會 `FORM_FIELDS_REJECTED`。
 - **合併前無法在 Sandbox 驗證**：所有 PayUni Sandbox 付款流程（`secure-staging-validation.yml` 的 WP4 任務、`staging-payuni-lost-callback.yml`）都只能從受保護的 master 觸發，且 `source_sha` 必須已在 master 上（`verifyShaOnProtectedMaster`），只打固定 staging alias；alias 只由 `staging-auto-deploy.yml` 指向 master 的新部署，`ai/**` 分支的 Vercel Git 部署是關閉的。所以本 PR 只能合併後在 staging 驗證，失敗就 revert（staging 會自動部署 revert）。
 - **限制**：付款期限只降低、不消除晚到付款：保留到期後才到的已收款通知仍走既有「逾時後 paid」路徑（售完時的處理見下一節）。
 
 ### 付款後商品已售完（A7 PR ②）
+
+**快閃名額與優惠券何時退回（A21-06 1-F2）**：訂單建立時核銷的快閃名額、直播優惠券與自動化優惠券，只有在**確定沒有人能付這筆訂單**時才退回：建立付款頁失敗（`provider_checkout_failed`）或存付款資料失敗（`checkout_metadata_failed`），交易沒有 `providerTradeNo`，也沒有存下付款表單（存下了就可能被另一個重送拿走）。`failPendingCheckoutAndReleaseInventory` 在關閉訂單的同一個 Serializable 交易內，用綁 `vendorId`＋`usedOrderId` 的條件更新清掉（`releaseCheckoutClaims`），買家可以用同一張券或同一個名額再買；庫存與折扣碼使用次數原本就會退回。**其他未付款的結束（付款失敗、逾時、查不到結果）刻意不退**：款項可能晚到，退了會讓限量名額超賣、一張券用兩次。
 
 保留已釋放（逾時、付款失敗、建立付款頁失敗）後才到的已驗證付款，重扣庫存改為**全有或全無**：`applyPaymentInventoryTransition` 先以 `SELECT … FOR NO KEY UPDATE`（綁 `vendorId`，與其他庫存寫入相同的商品順序逐列鎖；鎖等級與條件式 UPDATE 相同，不擋參照商品的外鍵寫入）鎖住快照內所有商品，全部上架且數量足夠才逐一條件式扣減；任一不足或下架就**不寫任何庫存**、回報售完（`insufficient`／`inactive`），不丟例外。快照指向不存在或別家商家的商品是資料錯誤（`InventoryReservationInputError`），整筆回滾、走既有失敗告警與重試。
 
@@ -794,7 +806,14 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   7. 其他 `expired` → 確認期內 `confirming_window`，之後 `retry`，並附「若你已完成付款，請先聯絡我們確認，不要重複付款。」
 - **確認期 80 分鐘**（`REPAY_CONFIRMATION_WINDOW_MS`，從保留實際釋放時間 `InventoryReservation.releasedAt` 起算，約為結帳後 1 小時 50 分）＝付款頁期限 10 分鐘（保留到期前一刻仍可能拿到舊表單）＋通知餘裕 10 分鐘＋補單在這個時段最長的查詢間隔 1 小時（`paymentReconcileDelayMs(3)`；補單約在結帳後 15、30、60、120 分鐘查詢）。所以確認期內一定有一次補單查詢晚於買家最後可能付款的時間；`buyer-repay-guard.test.ts` 用實際的補單間隔鎖住這一點，改任何一個常數都會重新推導。補單間隔在 `src/lib/payment-reconcile-schedule.ts`。
 - **重新購買（`confirming_window`）**：沒付款就離開的買家不必等 80 分鐘。按鈕（`src/components/repurchase-button.tsx`，沿用 `ConfirmActionButton`）一定先問「確定還沒有付款嗎？」並說明已付款會重複付款、請先聯絡客服，確認後才進入。能不能給由伺服器決定：`BuyerRepay.repurchaseHref` 只在 `confirming_window`、訂單沒有加購抵扣、而且有商品時才有值；**折抵訂單一律沒有**，不會退回全額結帳。
-- **同一個分頁的舊訂單紀錄**：結帳頁把訂單識別存在該分頁的 `sessionStorage`，回到同一商品的結帳頁會先問 recovery API，而不是直接顯示新結帳。所以這裡一定要有重新購買，否則買家會卡住。買家確認後，結帳頁會**再問一次伺服器**（10 秒沒回應當作查詢失敗）；只有伺服器再次明確回 `PAYMENT_CONFIRMING` 且 `repurchaseAllowed: true` 才換新識別碼、開始新的購買。訂單已付款、出現付款證據、回應讀不出來或查詢失敗，都不清除舊紀錄，也不換識別碼。從結果頁或訂單查詢進來且同分頁還有舊紀錄時，結帳頁會再請買家確認一次。
+- **同一個分頁的舊訂單紀錄**：結帳頁把訂單識別存在該分頁的 `sessionStorage`，回到同一商品的結帳頁會先問 recovery API，而不是直接顯示新結帳。所以這裡一定要有重新購買，否則買家會卡住。買家確認後，結帳頁會**再問一次伺服器**（10 秒沒回應當作查詢失敗）；只有伺服器再次明確回 `PAYMENT_CONFIRMING` 且 `repurchaseAllowed: true` 才換新識別碼、開始新的購買。訂單已付款、出現付款證據、回應讀不出來或查詢失敗，都不清除舊紀錄，也不換識別碼。
+- **只確認一次（A21-06 M7）**：買家在結果頁或訂單查詢確認「還沒付款，重新購買」後，結帳頁直接進入可填寫的表單，不再問同一個問題。
+  - 確認紀錄放在這個分頁的 `sessionStorage`（`saveRepurchaseConfirmation`：商家、商品、舊訂單識別碼、時間），由 `BuyerRepay.repurchaseOrder` 提供，和 `repurchaseHref` 一起給。它**不在網址上**，帶參數或分享連結都不能略過確認；結帳頁一讀就刪，只用一次，5 分鐘內、而且和這一頁要問的舊訂單是同一筆才算數。
+  - 確認紀錄本身不授權任何事：結帳頁仍先問 recovery API，只有伺服器當下回 `repurchaseAllowed: true` 才進表單。剛好已付款、出現付款證據、仍可付款、沒有庫存或查詢失敗，都照原本的畫面顯示。
+  - 伺服器允許重新購買時一併回 `repurchaseKey`：由舊訂單的識別碼固定推導（`src/lib/checkout-repurchase-key.ts`）的新訂單識別碼。兩個分頁同時確認會拿到同一個，`(vendorId, checkoutIdempotencyKey)` 唯一鍵保證只建立一筆新訂單。換用前先問這個新識別碼是否已有訂單，有就顯示那一筆，不給空白表單。在結帳頁上按「重新購買」走同一段流程。
+  - **送出時伺服器再判斷一次（A21-06 審查 m-2）**：重新購買的表單可能開著很久，這段時間舊訂單可能付款成功。結帳頁送出時帶舊訂單的識別碼（`replacedIdempotencyKey`，不可猜的 UUID；訂單 id 不算），`assertReplacedOrderMayBeBoughtAgain`（`src/lib/checkout-replaced-order.ts`）先驗證新識別碼確實由「這個商家＋這個商品＋舊識別碼」推導，再用同一組商家與商品查舊訂單，並用同一個 `buyerRepayDecision` 判斷。查商品之前問一次，建立訂單的 Serializable 交易裡再問一次；不允許就回 409 `REPLACED_ORDER_CHANGED`，整筆回復，不占庫存與優惠券。
+  - 剛付款、有付款證據、舊訂單仍可付款、別的商家或商品的訂單、不存在的訂單，**回答完全相同**，不透露是哪一種。結帳頁說明「原訂單可能已經付款成功，這次沒有建立新訂單」並提供查看訂單的連結，同時把這個分頁換回舊訂單的識別碼；重新整理就顯示舊訂單目前的狀態。
+  - 沒帶這個欄位的舊頁面，行為與以前相同。舊的伺服器看不懂新欄位（`replacedIdempotencyKey`、`displayedPrice`）會在讀寫任何資料前回 400，新頁面會去掉該欄位再送一次，等於當時的行為。
 - **沒有庫存時不提供重新購買（A20-06 m-1）**：商品庫存是 0 時（可能就是被買家自己的訂單占住，釋放 job 每 5 分鐘才跑），結帳頁不顯示重新購買、「確認後開始新訂單」與可重新購買的時間，也不清除識別碼與訂單紀錄，改請買家稍後重新整理。庫存釋放後重新整理，就照原流程購買。若一直沒有庫存（真的賣完），買家看到的是同一段說明，不能購買。
 - **跨頁面的舊訂單**：識別碼依「商家＋商品」共用，舊訂單紀錄則依頁面路徑存放。買家在銷售頁（`/lp/.../checkout`）下單、再從 `/checkout/<vendor>/<product>` 進來時，這個路徑沒有紀錄；結帳頁改用該商品現有的識別碼去問同一支 recovery API，不再先顯示空白表單、送出時才被拒絕。
 - **套用的入口**：`/checkout/result`（重新付款、恢復加購）；`/support/orders` 與 `/support/orders/<grantId>`、`/support/requests`（不再只寫「付款逾期」）；結帳頁的「上次的訂單」與 `/checkout/recover/<grantId>`（`POST /api/payments/checkout/recovery` 回 409 `PAYMENT_CONFIRMING` 與布林值 `repurchaseAllowed`；不是 `true` 就不提供重新購買）；購買後加購（兩種確認中都先擋；前一筆 PayUni 加購逾期會釋放抵扣，加購會再次出現）：結果頁不顯示加購連結、`/checkout/offer` 顯示確認中、`POST /api/checkout/upsell` 的 `accept` 回 409，畫面說明前一筆加購付款正在確認。
@@ -804,6 +823,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 - **限制**：
   - **付款失敗後能否在原付款頁再付成功，尚未證實**（A20-06，2026-12-24 查官方公開文件：沒有說可以，也沒有說不行）。目前 `payment_failed` 立即可重試；若 Sandbox 證實可以再付，買家在原頁再付又另開新訂單會付兩次，要改成先確認。來源、影響與建議見 `docs/launch/payuni-tradestatus-mapping.md` §5.1。
   - **買家不能提早放棄待付款的原訂單**（A20-06 評估後決定不做）：結帳後最多約 30 分鐘內，同一個分頁不能改開新訂單。原因是伺服器查不到付款證據，不等於沒有付款：買家可能正在另一個分頁輸入卡號、銀行可能剛授權而通知還沒到，PayUni 的 `UNKNOWN` 也可能之後才成功；信用卡付款頁也沒有公開的「取消未付款交易」API（官方文件的取消只有超商代碼）。提早作廢並釋放庫存，會讓買家付到兩筆，或讓已付款的人買不到。等保留到期再讓買家確認後重新購買，才涵蓋得到這些情況。
+  - **重新購買剩下的時間差**（A21-06 審查 m-2）：伺服器只看得到已經存進資料庫的付款結果。買家在舊付款頁付款成功、但通知還沒存進來，或在建立新訂單的交易開始之後才存進來，仍會建立新訂單；新訂單建立後舊訂單才付款也一樣。這時買家會有一筆已付款、一筆待付款的訂單；兩筆都付了，要由客服退其中一筆。重新購買在保留 30 分鐘到期後就提供，而到期前一刻才打開的舊付款頁最長還能再付 10 分鐘，所以這段時間最需要注意；之後只剩遲到或遺失的通知。同一個新識別碼的重送取回那筆已建立的新訂單，不再看舊訂單。
   - 這是引導，不是禁止付款：買家從商品頁、直播或到達頁重新開始結帳，仍可建立新訂單。
   - Production 沒開 `PAYMENT_RECONCILE_ENABLED` 時，遺失的通知不會被查到，確認期過後只剩提醒文字。釋放 job 若延遲超過約 1 小時，補單的查詢間隔已拉長到 2 小時，確認期內不保證有一次查詢。
   - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。

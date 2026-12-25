@@ -24,6 +24,7 @@ import type { Prisma } from "@prisma/client";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getCanonicalAppUrl, getPaymentReturnAppUrl } from "@/lib/app-url";
 import {
+  CHECKOUT_AMOUNT_OVER_LIMIT_CODE,
   checkoutRequiresPhone,
   checkoutRequiresShipping,
   CommerceCheckoutRequestSchema,
@@ -52,7 +53,19 @@ import {
   parseCustomCheckoutFields,
   validateCustomCheckoutAnswers,
 } from "@/lib/commerce-custom-checkout";
-import { CHECKOUT_ADMISSION_EXPIRED_CODE, CHECKOUT_FINISHED_CODE, CHECKOUT_PAID_CODE, PAYMENT_CONFIRMING_CODE } from "@/lib/buyer-repay-copy";
+import {
+  CHECKOUT_ADMISSION_EXPIRED_CODE,
+  CHECKOUT_DETAILS_DIFFER_CODE,
+  CHECKOUT_FINISHED_CODE,
+  CHECKOUT_NOT_SELLABLE_CODE,
+  CHECKOUT_OFFER_CHANGED_CODE,
+  CHECKOUT_PAID_CODE,
+  CHECKOUT_PRODUCT_CHANGED_CODE,
+  CHECKOUT_SOLD_OUT_CODE,
+  PAYMENT_CONFIRMING_CODE,
+  REPLACED_ORDER_CHANGED_CODE,
+} from "@/lib/buyer-repay-copy";
+import { assertReplacedOrderMayBeBoughtAgain, ReplacedOrderChangedError } from "@/lib/checkout-replaced-order";
 import { isRepayConfirming, loadBuyerRepayDecisions, loadPendingCheckoutHold } from "@/lib/buyer-repay-guard";
 import { getDb } from "@/lib/db";
 import {
@@ -65,6 +78,7 @@ import {
 import { coursePolicySnapshotFromProduct } from "@/lib/course-policy-snapshot";
 import { isExplicitLocalE2eRuntime } from "@/lib/app-url";
 import { getPaymentProvider } from "@/lib/payment-providers";
+import { PAYUNI_MAX_TRADE_AMOUNT_CENTS } from "@/lib/payment-providers/payuni-amount";
 import { parseCheckoutInvoiceSelection } from "@/lib/taiwan-invoice-validator";
 import { createInvoiceCheckoutIdentityHash } from "@/lib/taiwan-invoice-request";
 import {
@@ -337,10 +351,10 @@ function unavailableCheckoutProductResponse(product: {
   deliveryConfig: { status: string; fulfillmentType: string } | null;
 }) {
   if (product.checkoutUrl) {
-    return NextResponse.json({ error: "External checkout required" }, { status: 409 });
+    return savedIdentityRefusal("External checkout required", CHECKOUT_NOT_SELLABLE_CODE);
   }
   if (!hasReadyProductDelivery(product)) {
-    return NextResponse.json({ error: "Product delivery is not ready" }, { status: 409 });
+    return savedIdentityRefusal("Product delivery is not ready", CHECKOUT_NOT_SELLABLE_CODE);
   }
   return null;
 }
@@ -415,7 +429,7 @@ async function resolveFunnelCheckoutRequest(
     database,
     existing?.status === "pending" ? { allowReservedInventory: true } : undefined,
   );
-  if (!funnel) return { ok: false as const, response: NextResponse.json({ error: "Funnel checkout is no longer available" }, { status: 409 }) };
+  if (!funnel) return { ok: false as const, response: savedIdentityRefusal("Funnel checkout is no longer available", CHECKOUT_OFFER_CHANGED_CODE) };
   const requestMatchesBinding = data.vendorId === funnel.vendorId
     && data.productId === funnel.product.id
     && (!data.orderBump || Boolean(funnel.orderBump && data.orderBump.productId === funnel.orderBump.id))
@@ -424,7 +438,7 @@ async function resolveFunnelCheckoutRequest(
     && data.funnel.expectedProductRevision === funnel.product.revision
     && (!data.orderBump || data.funnel.expectedOrderBumpRevision === funnel.orderBump?.revision);
   if (!requestMatchesBinding || (existing?.status !== "pending" && !snapshotMatches)) {
-    return { ok: false as const, response: NextResponse.json({ error: "Funnel checkout details changed; reload checkout" }, { status: 409 }) };
+    return { ok: false as const, response: savedIdentityRefusal("Funnel checkout details changed; reload checkout", CHECKOUT_OFFER_CHANGED_CODE) };
   }
   return { ok: true as const, funnel };
 }
@@ -455,7 +469,7 @@ async function resolveCheckoutOrderBump(
     || (product.fulfillmentType !== "physical" && orderBumpProduct.fulfillmentType === "physical")
     || unavailableCheckoutProductResponse(orderBumpProduct)
   ) {
-    return { ok: false as const, response: NextResponse.json({ error: "Order bump not available" }, { status: 409 }) };
+    return { ok: false as const, response: savedIdentityRefusal("Order bump not available", CHECKOUT_OFFER_CHANGED_CODE) };
   }
   return { ok: true as const, orderBumpProduct };
 }
@@ -467,14 +481,14 @@ function funnelProductSnapshotResponse(
 ) {
   if (funnel && (funnel.product.id !== product.id || funnel.product.revision !== product.revision
     || funnel.product.priceCents !== product.priceCents || funnel.product.currency !== product.currency)) {
-    return NextResponse.json({ error: "Funnel checkout details changed; reload checkout" }, { status: 409 });
+    return savedIdentityRefusal("Funnel checkout details changed; reload checkout", CHECKOUT_OFFER_CHANGED_CODE);
   }
   if (funnel && orderBumpProduct && (!funnel.orderBump
     || funnel.orderBump.id !== orderBumpProduct.id
     || funnel.orderBump.revision !== orderBumpProduct.revision
     || funnel.orderBump.priceCents !== orderBumpProduct.priceCents
     || funnel.orderBump.currency !== orderBumpProduct.currency)) {
-    return NextResponse.json({ error: "Funnel checkout details changed; reload checkout" }, { status: 409 });
+    return savedIdentityRefusal("Funnel checkout details changed; reload checkout", CHECKOUT_OFFER_CHANGED_CODE);
   }
   return null;
 }
@@ -798,11 +812,10 @@ async function existingCheckoutResponse({
     transaction.vendorId !== data.vendorId
     || transaction.checkoutIdempotencyKey !== data.idempotencyKey
     || metadata.productId !== data.productId
-    || !replayBumpMatches(data, bumpId, bumpItem)
-    || !replayDiscountCodeMatches(data, metadata)
   ) {
     return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
   }
+  if (!replayBumpMatches(data, bumpId, bumpItem) || !replayDiscountCodeMatches(data, metadata)) return detailsDifferResponse();
 
   if (!order) {
     return NextResponse.json({ error: "Checkout already in progress" }, { status: 425 });
@@ -817,9 +830,7 @@ async function existingCheckoutResponse({
   if (!Array.isArray(snapshot.customCheckoutFields)) {
     return NextResponse.json({ error: "Checkout snapshot unavailable" }, { status: 503 });
   }
-  if (!replayFunnelMatches(data, metadata, bumpId)) {
-    return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
-  }
+  if (!replayFunnelMatches(data, metadata, bumpId)) return detailsDifferResponse();
   const customCheckout = validateCustomCheckoutAnswersForProduct(snapshot.customCheckoutFields, data.customCheckoutAnswers);
   if (!customCheckout.ok) return customCheckout.response;
   const identity = validateCheckoutIdentity(
@@ -834,9 +845,7 @@ async function existingCheckoutResponse({
   const invoice = validateCheckoutInvoice(data, identity.checkoutIdentityHash);
   if (!invoice.ok) return invoice.response;
   const checkoutIdentityHash = bindOrderBumpCheckoutIdentity(invoice.checkoutIdentityHash, bumpId);
-  if (order.checkoutIdentityHash !== checkoutIdentityHash) {
-    return NextResponse.json({ error: "Idempotency key already used for another checkout" }, { status: 409 });
-  }
+  if (order.checkoutIdentityHash !== checkoutIdentityHash) return detailsDifferResponse();
 
   const checkoutSession = storedCheckoutSession(transaction.metadata);
   if (transaction.status !== "pending") {
@@ -871,9 +880,68 @@ async function existingCheckoutResponse({
   }
 }
 
+/**
+ * The same checkout was resent with other details: it says nothing about the
+ * order or its payment, only that the identity is in use. An earlier answer may
+ * have been lost, or its payment page may still be open (A21-06 p-2).
+ */
+function detailsDifferResponse() {
+  return savedIdentityRefusal("Idempotency key already used for another checkout", CHECKOUT_DETAILS_DIFFER_CODE);
+}
+
 /** A refusal after which the browser keeps its checkout identity. */
 function savedIdentityRefusal(error: string, code: string) {
   return NextResponse.json({ error, code }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+}
+
+function productChangedResponse() {
+  return savedIdentityRefusal("Product changed; reload checkout", CHECKOUT_PRODUCT_CHANGED_CODE);
+}
+
+function soldOutResponse() {
+  return savedIdentityRefusal("Product is sold out", CHECKOUT_SOLD_OUT_CODE);
+}
+
+/** A21-06 review m-2: null when the order this purchase replaces (if any) may still be bought again. */
+async function replacedOrderRefusal(db: ReturnType<typeof getDb>, data: CheckoutRequestData) {
+  try {
+    await assertReplacedOrderMayBeBoughtAgain(db, data, new Date());
+    return null;
+  } catch (error) {
+    if (error instanceof ReplacedOrderChangedError) return replacedOrderChangedResponse();
+    throw error;
+  }
+}
+
+function replacedOrderChangedResponse() {
+  return savedIdentityRefusal("Replaced order cannot be bought again", REPLACED_ORDER_CHANGED_CODE);
+}
+
+/** Why the order transaction was rolled back. Nothing was written: no payment, order, stock or voucher. */
+function reservationErrorResponse(error: unknown) {
+  if (error instanceof ReplacedOrderChangedError) return replacedOrderChangedResponse();
+  if (error instanceof MerchantAffiliatePolicyConflict || error instanceof MerchantAffiliatePolicyDenied) {
+    return savedIdentityRefusal("Affiliate terms changed; reload checkout", CHECKOUT_OFFER_CHANGED_CODE);
+  }
+  if (error instanceof InventoryUnavailableError) return soldOutResponse();
+  if (error instanceof ProductChangedError) return productChangedResponse();
+  if (error instanceof VoucherClaimConflictError) return savedIdentityRefusal("Voucher already used or expired", CHECKOUT_OFFER_CHANGED_CODE);
+  if (error instanceof DiscountCodeUnavailableError) return discountCodeErrorResponse(error.reason);
+  if (error instanceof FlashSaleUnavailableError) {
+    return NextResponse.json({ error: "Flash sale changed or unavailable", code: "FLASH_SALE_UNAVAILABLE" }, { status: 409 });
+  }
+  if (error instanceof PostPurchaseUnavailableError) return NextResponse.json({ error: "Post purchase unavailable", code: "POST_PURCHASE_UNAVAILABLE" },
+    { status: 409, headers: { "Cache-Control": "private, no-store" } });
+  // The reservation used its whole Serializable retry budget. The rolled-back
+  // transaction wrote no payment, order or stock change, so nothing was
+  // charged and the same idempotency key can safely be submitted again.
+  if (isTransientTransactionConflict(error)) {
+    return NextResponse.json({ error: "Checkout is busy; nothing was charged. Please try again.", code: "CHECKOUT_BUSY" }, {
+      status: 503,
+      headers: { "Retry-After": String(CHECKOUT_BUSY_RETRY_AFTER_SECONDS), "Cache-Control": "private, no-store" },
+    });
+  }
+  return NextResponse.json({ error: "Unable to start checkout" }, { status: 502 });
 }
 
 /**
@@ -903,6 +971,25 @@ function findExistingCheckout(db: ReturnType<typeof getDb>, data: { vendorId: st
   });
 }
 
+/** PayUni refuses such a trade only when the payment form is built, after stock and vouchers were used. Refuse before that. */
+function amountOverLimitResponse(providerId: string, amountCents: number) {
+  if (providerId !== "payuni" || amountCents <= PAYUNI_MAX_TRADE_AMOUNT_CENTS) return null;
+  return NextResponse.json({ error: "Order total exceeds the payment provider's limit", code: CHECKOUT_AMOUNT_OVER_LIMIT_CODE },
+    { status: 422, headers: { "Cache-Control": "private, no-store" } });
+}
+
+/** 快閃價、加購折抵、折扣碼與優惠券不疊加；實際金額只使用已簽署且重新驗證的報價或伺服器紀錄。 */
+function checkoutDiscountAmountCents({ postPurchaseQuote, saleQuote, discountQuote, voucherClaim }: {
+  postPurchaseQuote?: Pick<Awaited<ReturnType<typeof resolvePostPurchaseCreditQuote>>, "creditAmountCents" | "offerDiscountCents">;
+  saleQuote: { priceCents: number; salePriceCents: number } | null;
+  discountQuote?: { discountAmountCents: number } | null;
+  voucherClaim?: { discountAmountCents: number } | null;
+}) {
+  if (postPurchaseQuote) return postPurchaseQuote.creditAmountCents + postPurchaseQuote.offerDiscountCents;
+  if (saleQuote) return saleQuote.priceCents - saleQuote.salePriceCents;
+  return discountQuote?.discountAmountCents ?? voucherClaim?.discountAmountCents ?? 0;
+}
+
 // The route intentionally keeps the admission, scope, revision and idempotency
 // guards in one auditable transaction boundary; the surrounding helpers keep
 // provider and persistence details out of this control flow.
@@ -928,6 +1015,8 @@ export async function POST(request: Request) {
   if (!await isVendorAvailableForPublic(db, parsed.data.vendorId)) return NextResponse.json({ error: "Product not available" }, { status: 404 });
   const existing = await findExistingCheckout(db, parsed.data);
   if (existing) return await existingCheckoutResponse({ request, transaction: existing, data: parsed.data });
+  const replacedRefusal = await replacedOrderRefusal(db, parsed.data);
+  if (replacedRefusal) return replacedRefusal;
   const buyerCookies = postPurchaseRequestCookies(request);
   let postPurchaseQuote: Awaited<ReturnType<typeof resolvePostPurchaseCreditQuote>> | undefined;
   if (parsed.data.postPurchaseToken) {
@@ -1001,7 +1090,7 @@ export async function POST(request: Request) {
   const { invoiceSelection, hasExplicitInvoiceSelection } = invoice;
 
   if (admission.productRevision !== product.revision) {
-    return NextResponse.json({ error: "Product changed; reload checkout" }, { status: 409 });
+    return productChangedResponse();
   }
   const funnelSnapshotResponse = funnelProductSnapshotResponse(funnel, product, orderBumpProduct);
   if (funnelSnapshotResponse) return funnelSnapshotResponse;
@@ -1013,7 +1102,7 @@ export async function POST(request: Request) {
   const { provider, readiness: checkoutReadiness } = admittedProvider;
 
   if (product.inventory <= 0) {
-    return NextResponse.json({ error: "Product is sold out" }, { status: 409 });
+    return soldOutResponse();
   }
 
   const affiliateAttribution = await affiliateAttributionFromRequest(request, parsed.data.vendorId);
@@ -1054,11 +1143,10 @@ export async function POST(request: Request) {
   });
   if (promotion instanceof Response) return promotion;
   const { voucherClaim, discountQuote } = promotion;
-  // 快閃價、加購折抵、折扣碼與優惠券不疊加；實際金額只使用已簽署且重新驗證的報價或伺服器紀錄。
-  const discountAmountCents = postPurchaseQuote ? postPurchaseQuote.creditAmountCents + postPurchaseQuote.offerDiscountCents
-    : saleQuote ? saleQuote.priceCents - saleQuote.salePriceCents
-      : discountQuote?.discountAmountCents ?? voucherClaim?.discountAmountCents ?? 0;
+  const discountAmountCents = checkoutDiscountAmountCents({ postPurchaseQuote, saleQuote, discountQuote, voucherClaim });
   const checkoutAmountCents = product.priceCents + (orderBumpProduct?.priceCents ?? 0) - discountAmountCents;
+  const overLimit = amountOverLimitResponse(provider.id, checkoutAmountCents);
+  if (overLimit) return overLimit;
   const transactionMetadata = { ...checkoutTransactionMetadata({
     productId: parsed.data.productId,
     productName: product.name,
@@ -1105,6 +1193,8 @@ export async function POST(request: Request) {
         metadata: transactionMetadata,
       },
       createCommerceOrder: async (tx, createdTransaction, reservedRevisions) => {
+        // Again in the order's own Serializable snapshot: the first look may be seconds old.
+        await assertReplacedOrderMayBeBoughtAgain(tx, parsed.data, new Date());
         const projectId = funnel?.projectId ?? await registrationProjectForCheckoutProducts(tx, {
           vendorId: parsed.data.vendorId, projectId: registrationProjectId,
           productIds: orderBumpProduct ? [product.id, orderBumpProduct.id] : [product.id],
@@ -1153,34 +1243,7 @@ export async function POST(request: Request) {
       });
       if (winner) return await existingCheckoutResponse({ request, transaction: winner, data: parsed.data });
     }
-    if (error instanceof MerchantAffiliatePolicyConflict || error instanceof MerchantAffiliatePolicyDenied) {
-      return NextResponse.json({ error: "Affiliate terms changed; reload checkout" }, { status: 409 });
-    }
-    if (error instanceof InventoryUnavailableError) {
-      return NextResponse.json({ error: "Product is sold out" }, { status: 409 });
-    }
-    if (error instanceof ProductChangedError) {
-      return NextResponse.json({ error: "Product changed; reload checkout" }, { status: 409 });
-    }
-    if (error instanceof VoucherClaimConflictError) {
-      return NextResponse.json({ error: "Voucher already used or expired" }, { status: 409 });
-    }
-    if (error instanceof DiscountCodeUnavailableError) return discountCodeErrorResponse(error.reason);
-    if (error instanceof FlashSaleUnavailableError) {
-      return NextResponse.json({ error: "Flash sale changed or unavailable", code: "FLASH_SALE_UNAVAILABLE" }, { status: 409 });
-    }
-    if (error instanceof PostPurchaseUnavailableError) return NextResponse.json({ error: "Post purchase unavailable", code: "POST_PURCHASE_UNAVAILABLE" },
-      { status: 409, headers: { "Cache-Control": "private, no-store" } });
-    // The reservation used its whole Serializable retry budget. The rolled-back
-    // transaction wrote no payment, order or stock change, so nothing was
-    // charged and the same idempotency key can safely be submitted again.
-    if (isTransientTransactionConflict(error)) {
-      return NextResponse.json({ error: "Checkout is busy; nothing was charged. Please try again.", code: "CHECKOUT_BUSY" }, {
-        status: 503,
-        headers: { "Retry-After": String(CHECKOUT_BUSY_RETRY_AFTER_SECONDS), "Cache-Control": "private, no-store" },
-      });
-    }
-    return NextResponse.json({ error: "Unable to start checkout" }, { status: 502 });
+    return reservationErrorResponse(error);
   }
   let checkoutSession: CheckoutSessionResult;
   try {
