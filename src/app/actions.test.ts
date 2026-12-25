@@ -7795,7 +7795,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     }));
 
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-      /^redirect:\/affiliates\/commissions$/,
+      /^redirect:\/affiliates\/commissions\?success=saved$/,
     );
     expect(mocks.affiliateCommissionFindMany).not.toHaveBeenCalled();
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();

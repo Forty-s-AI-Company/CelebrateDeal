@@ -2027,7 +2027,7 @@ test("desktop merchant can recover upload and validation errors, then publish an
     await submission;
     await page.waitForURL(/\/admin\/billing\/platform-referral-payouts\?error=nothing_to_batch$/u);
     // A21-03: the month has no payout to batch; its own text, not the generic conflict one.
-    await expect(page.locator('p[role="alert"]')).toHaveText("這個月份沒有可以進批次的出款。金額和佣金帳目不同的出款會被略過，請先處理下方清單。");
+    await expect(page.locator('p[role="alert"]')).toHaveText("這個月份沒有可以進批次的出款。金額和佣金帳目不同的出款不會進批次；頁面上若列出這類出款，請先重算。");
     await expectNoBlockingAxeViolations(page);
   });
 

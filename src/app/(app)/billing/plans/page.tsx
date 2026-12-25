@@ -267,7 +267,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               前往安全付款頁
             </a>
           ) : (
-            <p className="mt-3 text-sm text-amber-800">目前付款 adapter 尚未提供外部付款頁，交易會保持待付款，不會誤啟用方案。</p>
+            <p className="mt-3 text-sm text-amber-800">目前的付款服務還沒有提供外部付款頁面；交易會保持待付款，不會誤啟用方案。</p>
           )}
         </Card>
       ) : null}
