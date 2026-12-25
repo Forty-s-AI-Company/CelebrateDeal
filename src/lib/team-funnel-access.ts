@@ -8,6 +8,15 @@ export type TeamFunnelAction = "read" | "edit" | "share" | "copy" | "bind" | "re
 export type TeamFunnelResourceKind = "template" | "templateVersion" | "webinar" | "page" | "productOverride" | "report";
 export type TeamFunnelField = "HEADLINE" | "SUBHEADLINE" | "BODY" | "CTA_LABEL" | "CTA_URL" | "PRODUCT_SLOTS";
 
+/**
+ * The locks that apply. A downline may always change their own product links
+ * (owner 2026-12-16), so a PRODUCT_SLOTS lock stored by an older template
+ * version is ignored; the stored row itself stays.
+ */
+export function effectiveTeamFunnelLocks<Field extends string>(lockedFields: readonly Field[]) {
+  return lockedFields.filter((field) => field !== "PRODUCT_SLOTS");
+}
+
 export type TeamFunnelMembership = {
   id: string;
   vendorId: string;
@@ -217,7 +226,7 @@ export function getTeamFunnelAccessDecision(context: TeamFunnelAccessContext): T
       if (resource.kind === "page" || resource.kind === "productOverride") {
         if (!owns(resource.promoterMembershipId)) return denied("ownership_required");
         if (!context.field) return denied("missing_field");
-        return resource.lockedFields?.includes(context.field) ? denied("locked_field") : allowed();
+        return effectiveTeamFunnelLocks(resource.lockedFields ?? []).includes(context.field) ? denied("locked_field") : allowed();
       }
       if (resource.kind === "template" || resource.kind === "templateVersion") {
         return owns(resource.contentOwnerMembershipId ?? resource.ownerMembershipId)

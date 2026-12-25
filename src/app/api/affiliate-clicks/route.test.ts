@@ -16,11 +16,12 @@ vi.mock("@/lib/db", () => ({ getDb: () => db }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 
 import { POST } from "@/app/api/affiliate-clicks/route";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 function request(payload: Record<string, unknown>, url = "https://app.example.test/api/affiliate-clicks", headers: Record<string, string> = {}) {
   return new Request(url, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: "https://app.example.test", referer: "https://app.example.test/funnel/a-page", "x-celebratedeal-client": "web", ...headers },
+    headers: { "content-type": "application/json", origin: "https://app.example.test", referer: "https://app.example.test/p/a-page", "x-celebratedeal-client": "web", ...headers },
     body: JSON.stringify({ vendorId: "vendor-1", liveId: "live-a", visitorId: "client-spoofed", landingPath: "/live/a", ...payload }),
   });
 }
@@ -47,6 +48,12 @@ afterEach(() => {
 });
 
 describe("affiliate click attribution", () => {
+  it("leaves room for a whole audience behind one address", async () => {
+    const incoming = request({ referralCode: "a-code" });
+    expect((await POST(incoming)).status).toBe(200);
+    expect(checkRateLimit).toHaveBeenCalledExactlyOnceWith(incoming, "affiliate-clicks", 300, 60_000);
+  });
+
   it("records A self-promotion with a server visitor cookie and immutable source lineage", async () => {
     const response = await POST(request({ referralCode: "a-code", ownerId: "attacker" }));
 

@@ -26,13 +26,34 @@ export type PartnerPageEditorData = {
   lockedFields: string[];
   partner: { name: string; email: string };
   isPublished: boolean;
-  slots: Array<{ key: string; productId: string | null; overrideUrl: string | null; available: boolean }>;
+  slots: Array<{
+    key: string;
+    productId: string | null;
+    overrideUrl: string | null;
+    available: boolean;
+    /** The upline's own product of this slot; `url` is null while it cannot be bought. */
+    original: { name: string; url: string | null } | null;
+  }>;
 };
 
 type PartnerAction = (state: PartnerPageActionState, formData: FormData) => Promise<PartnerPageActionState>;
 
 function LockedNotice({ label, source }: { label: string; source: string }) {
   return <p className="mt-1 flex items-center gap-1 text-xs text-slate-500"><LockKeyhole size={13} />{label} 由 {source} 的模板版本鎖定，僅供閱讀。</p>;
+}
+
+/** Read-only: what the upline sells in this slot, used while the partner sets nothing. */
+function OriginalProduct({ original, ownerName }: { original: { name: string; url: string | null }; ownerName: string }) {
+  return (
+    <div data-original-product="" className="grid gap-0.5 rounded-md bg-slate-50 p-2 text-xs leading-5 text-slate-600">
+      <p>{ownerName} 原本的商品：<span className="font-semibold text-slate-900">{original.name}</span></p>
+      {original.url ? (
+        <a href={original.url} target="_blank" rel="noreferrer" className="inline-flex min-h-8 items-center gap-1 text-blue-700 underline underline-offset-2 [overflow-wrap:anywhere]">
+          <ExternalLink size={13} className="shrink-0" aria-hidden="true" />{original.url.startsWith("/") ? "打開平台結帳頁" : original.url}
+        </a>
+      ) : <p>這個商品目前沒有可用的購買連結。</p>}
+    </div>
+  );
 }
 
 function publishButtonLabel(publishing: boolean, isPublished: boolean) {
@@ -131,13 +152,13 @@ export function PartnerPageEditor({ page, products, csrfToken, saveAction, publi
           </section>
 
           <section className="grid gap-4" aria-labelledby="slot-title"><h2 id="slot-title" className="font-semibold text-slate-950">四個商品槽</h2>
-            {locked.has("PRODUCT_SLOTS") ? <LockedNotice label="商品槽" source={page.source.ownerName} /> : null}
+            <p className="text-xs leading-5 text-slate-500">觀眾從你的公開頁或你的直播分享連結進直播間時，商品按鈕也會走這裡的設定；沒有設定時使用 {page.source.ownerName} 原本的商品。快閃價等限時優惠只適用原本的商品。</p>
             <div className="grid gap-4 md:grid-cols-2">{slots.map(([key, label]) => {
-              const slot = slotByKey.get(key); const disabled = locked.has("PRODUCT_SLOTS") || !slot?.available;
+              const slot = slotByKey.get(key); const disabled = !slot?.available;
               return <div key={key} className="grid gap-2 rounded-md border border-slate-100 p-3"><label className="grid gap-1 text-sm font-medium text-slate-700">{label}
                 <select name={`product_${key}`} defaultValue={slot?.productId ?? ""} disabled={disabled} className="h-10 rounded-md border border-border-control bg-white px-3 text-sm disabled:bg-slate-100"><option value="">使用模板預設商品</option>{products.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select></label>
                 <label className="grid gap-1 text-xs text-slate-600">或輸入你的外部連結<input name={`url_${key}`} type="url" defaultValue={slot?.overrideUrl ?? ""} disabled={disabled} placeholder="https://..." className="h-9 rounded-md border border-border px-3 text-sm disabled:bg-slate-100" /></label>
-                {!slot?.available ? <p className="text-xs text-slate-500">A 的模板未提供此商品槽。</p> : null}{locked.has("PRODUCT_SLOTS") ? <LockedNotice label={label} source={page.source.ownerName} /> : null}
+                {!slot?.available ? <p className="text-xs text-slate-500">A 的模板未提供此商品槽。</p> : null}{slot?.original ? <OriginalProduct original={slot.original} ownerName={page.source.ownerName} /> : null}
               </div>;
             })}</div>
           </section>
