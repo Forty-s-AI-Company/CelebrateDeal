@@ -6,6 +6,7 @@ import {
   oversoldReconciliationEventId,
   paymentOversoldMarker,
 } from "@/lib/payment-webhook-manual-reconciliation";
+import { closePlatformPaymentWorkItemsAfterFullRefund } from "@/lib/platform-payment-work-items";
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 
 /**
@@ -61,6 +62,10 @@ export async function applyPostRefundInTransaction(
       eventId: oversoldReconciliationEventId(input.transaction.id),
       vendorId: input.transaction.vendorId,
     }, "Resolved by full refund of the oversold payment", input.occurredAt);
+  }
+  // A21-02: likewise a plan or invoice payment that was not used for its plan or invoice.
+  if (input.eventType === "refunded") {
+    await closePlatformPaymentWorkItemsAfterFullRefund(tx, input.transaction, input.trustedCheckoutMetadata, input.occurredAt);
   }
   return inventory;
 }

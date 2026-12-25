@@ -16,6 +16,7 @@ vi.mock("@/lib/db", () => ({
     billingPlan: { findMany: mocks.findMany },
     vendorSubscription: { findFirst: mocks.subscriptionFindFirst },
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst },
+    webhookEvent: { findMany: async () => [] },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
   }),
 }));

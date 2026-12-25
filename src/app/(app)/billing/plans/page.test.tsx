@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   getCsrfToken: vi.fn(),
   paymentTransactionFindFirst: vi.fn(),
   paymentTransactionCount: vi.fn(),
+  paymentTransactionFindMany: vi.fn(),
+  webhookEventFindMany: vi.fn(),
   platformReferralClickFindUnique: vi.fn(),
   platformReferralAttributionFindFirst: vi.fn(),
   cookies: vi.fn(),
@@ -17,7 +19,8 @@ vi.mock("@/lib/db", () => ({
   getDb: () => ({
     billingPlan: { findMany: mocks.findMany },
     vendorSubscription: { findFirst: mocks.subscriptionFindFirst },
-    paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst, count: mocks.paymentTransactionCount },
+    paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst, count: mocks.paymentTransactionCount, findMany: mocks.paymentTransactionFindMany },
+    webhookEvent: { findMany: mocks.webhookEventFindMany },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
     platformReferralAttribution: { findFirst: mocks.platformReferralAttributionFindFirst },
   }),
@@ -78,6 +81,7 @@ beforeEach(() => {
   mocks.subscriptionFindFirst.mockResolvedValue(null);
   mocks.paymentTransactionFindFirst.mockResolvedValue(null);
   mocks.paymentTransactionCount.mockResolvedValue(0);
+  mocks.webhookEventFindMany.mockResolvedValue([]);
   mocks.platformReferralAttributionFindFirst.mockResolvedValue(null);
   mocks.platformReferralClickFindUnique.mockResolvedValue(null);
   mocks.cookies.mockResolvedValue({ get: () => undefined });
@@ -114,6 +118,31 @@ describe("/billing/plans route", () => {
     const html = renderToStaticMarkup(await BillingPlansPage({}));
     expect(html).toContain("NT$99");
     expect(html).toContain("NT$3");
+  });
+
+  it("tells the merchant about a collected payment that activated nothing (A21-02)", async () => {
+    mocks.webhookEventFindMany.mockResolvedValue([{ eventId: "manual:plan-superseded:payment-1" }]);
+    mocks.paymentTransactionFindMany.mockResolvedValue([{ id: "payment-1", orderNumber: "CD-REPLACED-1", grossAmountCents: 9900, currency: "TWD" }]);
+
+    const html = renderToStaticMarkup(await BillingPlansPage({}));
+
+    expect(html).toContain("這筆付款需要平台處理");
+    expect(html).toContain("CD-REPLACED-1");
+    expect(mocks.webhookEventFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-current", status: "needs_manual_reconciliation", eventId: { startsWith: "manual:plan-superseded:" } },
+    }));
+    expect(mocks.paymentTransactionFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-current", id: { in: ["payment-1"] } } }));
+  });
+
+  it.each([
+    [{ error: "confirming" }, "上一筆付款還在確認中"],
+    [{ error: "manual_review" }, "正在由平台人工確認"],
+    [{ error: "query_failed" }, "目前無法向金流確認上一筆付款的結果"],
+    [{ status: "paid" }, "已確認上一筆付款成功"],
+  ])("explains the outcome of asking PayUni about the earlier payment (%o)", async (query, message) => {
+    const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve(query) }));
+    expect(html).toContain(message);
+    expect(html).not.toContain("這筆付款需要平台處理");
   });
 
   it("explains the acknowledged one-order retry while preserving the duplicate payment warning", async () => {

@@ -467,7 +467,7 @@
 
 **平台發起的退款要一起更正的帳（A21-03）**：平台退款（`executePayUniRefund`）與退款對帳（`reconcilePayUniRefund`）在記下退款的同一個 Serializable 交易內呼叫 `applyPlatformBillingRefund`（`src/lib/platform-billing-refund.ts`），結果一起寫進稽核紀錄：
 - **平台推薦佣金**：與退款通知用同一個 `applyPlatformReferralRefund`，第一次付款、續費、部分與全額都算；識別碼是這筆退款的識別碼，重送或再對帳一次不會多沖。
-- **商家帳單**：以交易 metadata 的 `invoiceId` 加交易的 `vendorId` 找帳單，條件式更新成 `partially_refunded`／`refunded`，只往前走。帳單不存在、屬於別的商家、總額不符或從沒付過時，在呼叫 PayUni **之前**就拒絕（原因碼 `invoice_mismatch`，畫面顯示 `refund_accounting_mismatch`）。同一張帳單付了兩次時，狀態跟著「還留著最多錢的那筆付款」：退掉重複付款，帳單仍是已付款（付款通知路徑仍是舊規則，會把帳單標成已退款）。
+- **商家帳單**：以交易 metadata 的 `invoiceId` 加交易的 `vendorId` 找帳單，條件式更新成 `partially_refunded`／`refunded`，只往前走。帳單不存在、屬於別的商家、總額不符或從沒付過時，在呼叫 PayUni **之前**就拒絕（原因碼 `invoice_mismatch`，畫面顯示 `refund_accounting_mismatch`）。同一張帳單付了兩次時，狀態跟著「還留著最多錢的那筆付款」：退掉重複付款，帳單仍是已付款。退款通知用同一個 `moveRefundedInvoice`（A21-02 起），所以 PayUni 重送同一筆退款通知也不會把仍有有效付款的帳單改成已退款；通知路徑不因帳單狀態或總額拒絕。**沒有用在帳單上的付款**（交易有 `platformPaymentWorkItem` 標記：金額不符、帳單不可付、帳單已由另一筆付清）可以照常從平台退款或退款對帳：不檢查也不更新帳單，判斷帳單狀態時也不算進「還留著錢的付款」。
 - **舊退款：畫面目前不能補修**：A21-03 之前由平台退款、佣金沒沖回的交易，退款對帳頁不會處理（沒有 `pending` 保留就不顯示對帳按鈕，直接送出也只會回 `nothing_pending`）。`reconcilePayUniRefund` 對已完成的退款會呼叫 `repairPlatformBillingRefund`（全額退款補沖佣金並更新帳單；部分退款只更新帳單，因為分不出佣金是否已沖過），但目前只有 WP4 Sandbox 腳本走得到。這種交易的佣金還留在帳目裡，差額清單不會列出，標記已出款也不會擋。正式站尚未開站收費，沒有這種舊資料；**第一次推薦獎金出款前仍要人工核對**：列出已退款但推薦佣金餘額大於 0 的交易，逐筆確認。
 - **同一筆退款不會記兩次**：已處理的退款只有本地識別碼（`reconcile:payuni:`、`request:`、`ambiguous:`）時，之後 PayUni 送來任何有退款序號的退款通知都不記帳，轉 A8 待人工對帳（`order_ambiguous`）。就算那是另一筆真的退款也一樣，由財務確認後處理。
 - **退款總額只算已完成的**：團隊漏斗成效報表與通知明細頁的退款總額只加總 `RefundRecord.status = processed`，處理中的保留與被拒絕的不算。
@@ -509,10 +509,10 @@
 - **結帳失敗後推薦不會掉（A19-06 審查 MINOR-2，A20-03 修正）**：金流建立結帳失敗（`failPlatformPlanCheckout`）或回報付款失敗（付款通知 `failed`）時，訂閱變成 `payment_failed`，歸因**留在這筆訂閱上、不刪除**（以前會刪，舊的歸因又已在選方案時釋放，推薦就整個消失）。商家之後不論失敗幾次、從哪個裝置重選，都照 R-1 (a) 搬到新的訂閱，付款成功時推薦人拿到第一次付款佣金。
   - 規則不變：30 天仍從點擊算起、不延長，失敗後超過 30 天才重選就沒有推薦；失敗後又點了別人的有效連結，以新的為準；付過款的商家不能換推薦人。
   - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 的歸因）。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
-  - 留著的歸因本身**不產生佣金**：失敗後才到的付款成功通知照舊被拒絕（「平台方案付款狀態不可啟用」），由人工處理；`accruePlatformReferralCommission` 另外直接擋下 `payment_failed` 的訂閱。
+  - 留著的歸因本身**不產生佣金**：`accruePlatformReferralCommission` 直接擋下 `payment_failed` 的訂閱。失敗後才到的付款成功通知（A21-02 F-3；以前被拒絕）：沒有更新的選擇時照常開通、推薦人拿到第一次付款佣金；已有更新的選擇時不開通、不產生佣金，改建待處理事項。
   - 留著的歸因**不算數**：`/referrals` 的「透過連結選方案的商家」、管理員的被推薦商家清單與總數、自助推薦碼的歸因數都排除 `payment_failed`，重選方案後才重新計入。停止中或停止過的商家本來就會列出，此時仍顯示推薦碼與推薦人，選方案時間顯示「—」。停止／恢復照常可用，失敗期間也能停止。
   - 並發：選方案與付款通知都是 Serializable，衝突時自動重試；失敗處理只改仍是 `pending`／`pending_payment` 的列，所以付款先入帳時，後到的失敗不會動到歸因（續費佣金每個月都要讀它）。
-  - **已知限制**：商家改選方案後又付了被取代的舊結帳（`payment_superseded`，不啟用方案、不產生佣金），就算已付過款，之後再另開新結帳不會再有推薦；付掉當時還開著的那筆新結帳則照常有佣金。這是「只推薦第一次購買」原本的行為，需要人工處理。
+  - **付了被取代的舊結帳（A21-02 F-1）**：不啟用方案、不產生佣金，也**不算「已付過款」**（交易帶 `platformPaymentWorkItem` marker，`platformReferralVendorHasPaidPlan` 排除），所以商家之後真正買方案時推薦照常成立。A21-02 上線前的舊紀錄沒有 marker，仍算已付過款，需要人工處理。
   - 回歸：`src/app/(app)/billing/plans/referral-after-failed-checkout.db.test.ts`。
 - **已知限制（複查 R-3）**：30 天內「最後點的連結算」：朋友付款前點了另一位推薦人的連結，推薦就換人。推薦人之間的爭議以資料庫點擊紀錄為準，由平台人工處理。
 - **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，你每個月都會拿到一筆佣金」，佣金明細每筆標「第一次付款」或「這個月的月費」；續費那一列的月份是付的那個月的月費（`serviceMonthKey`，例如 1 月的月費 2 月才付，顯示 1 月），撥款狀態仍依入帳月份（`monthKey`）對應。正式撥款前要先上線推薦條款與同意紀錄。
@@ -820,7 +820,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **退款與請款判斷**（官方交易查詢 Ver 2.0 信用卡欄位）：以 `RefundStatus`／`RefundType`／`RefundAmt` 判斷是否有退款；`RemainAmt` 只在 `CloseStatus = 2`（請款成功）時與 `TradeAmt` 比對；`CloseStatus` 1／7／9（申請中、處理中、未申請）或沒有這個欄位時不看 `RemainAmt`，照常入帳；`CloseStatus = 3`（請款取消）轉人工（`capture_cancelled`），表外的值也轉人工（`close_status_unknown`）。**待 Sandbox 驗證**：請款前 `RemainAmt`／`CloseAmt` 的實際值、授權取消是否以 `CloseStatus 3` 呈現、自動請款商店付款後幾分鐘內回報的 `CloseStatus`。
 - **只入帳一次**：回呼與補單同時到達時，誰先 claim 到 `WebhookEvent` 誰處理；另一方得到 processed（重複）或 503（PayUni 會重送）／下輪再看。管線本身仍是 Serializable 交易，事件結案時再比對 claim。事件被別人持有到第 10 次查詢時轉人工（`event_in_progress_exhausted`）。
 - **金額**：只取自伺服器的交易紀錄。PayUni 回傳的 `TradeAmt` 與交易金額不同時不入帳，轉人工並告警（管線內的不變式也會再拒絕一次）。
-- **不改狀態的結果**：`4`（逾期，未收款）停止查詢、不改狀態（保留期限照常釋放）；`0`／`8`／`9` 或 `DataSource B` 下輪再查；`QUERY03001`（已驗章的查無）下輪再查。查滿 10 次仍查無時，**只有每次都查無**才停止（`closed`，PayUni 沒有這筆交易＝沒有收款，不需要人工）；曾經查到過交易（`providerTradeSeen`）後又查無的轉人工（`not_found_after_trade_seen`）。每輪只要有查無，就送一筆含數量的 warning（`operation=not_found_summary`），用來發現商店代號或環境設錯。
+- **不改狀態的結果**（買家訂單；商家的方案與帳單付款在這裡關閉，見〈平台方案與帳單付款：放棄、改選、重複扣款與金額不符〉）：`4`（逾期，未收款）停止查詢、不改狀態（保留期限照常釋放）；`0`／`8`／`9` 或 `DataSource B` 下輪再查；`QUERY03001`（已驗章的查無）下輪再查。查滿 10 次仍查無時，**只有每次都查無**才停止（`closed`，PayUni 沒有這筆交易＝沒有收款，不需要人工）；曾經查到過交易（`providerTradeSeen`）後又查無的轉人工（`not_found_after_trade_seen`）。每輪只要有查無，就送一筆含數量的 warning（`operation=not_found_summary`），用來發現商店代號或環境設錯。
 - **人工處理的界線**（`needs_manual_review`，同時在平台後台 webhook 頁新增一筆 `needs_manual_reconciliation` 事件 `manual:reconcile:<訂單編號>:<原因>`、Sentry `payment-reconcile-manual-review`、AuditLog `payment_reconcile_manual_review`）：
   - 可能已收款、會在 pending 交易加上 `paymentManualReconciliation` 保留（jsonb 合併，不覆寫其他 metadata），庫存不被逾期釋放：金額不符（`amount_mismatch`）、非信用卡收款（`payment_type_not_allowed`）、表外的 TradeStatus（`trade_status_unknown`）、PayUni 已退款但本地從未入帳（`refunded_at_provider`）、請款取消（`capture_cancelled`）、表外的請款狀態（`close_status_unknown`）、同一訂單編號有多筆交易且其中一筆 `TradeStatus 1`（`multiple_trades`）。
   - 不保留交易：多筆交易但都沒收款（`multiple_trades`）、查詢錯誤（網路、簽章、解密、格式）查滿 10 次（`query_attempts_exhausted`，error）、PayUni 一直停在待付款（`provider_pending_exhausted`，warning）、曾查到又查無（`not_found_after_trade_seen`）、事件被持有到上限（`event_in_progress_exhausted`）、交易超過 3 天視窗但補單列仍 active（`window_expired`，每輪先掃）、事件已在人工佇列，或是已用盡重試、但不能自動恢復的事件（不是已付款事件、PayUni 回報的交易與事件記錄的訂單或商家對不上、或恢復到第 10 次查詢仍失敗）（`event_needs_attention`，不另建事件）。簽章或解密失敗每次都以 error 告警。
@@ -850,6 +850,31 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
     - **沒穩定就不送出**：drill 為 `PAYMENT_FIELDS_UNSETTLED`（收據 `paymentSubmissions: 0`），WP4 為 `PAYMENT_FIELDS_REJECTED`（訂閱流程不會標記送出）。停止碼定了之後，兩者都照樣唯讀蒐集一次 form_fields。**這兩個代碼都沒有送出卡片、沒有扣款，但該 SHA 的 WP4 付款預約（`paymentAttemptPosts`）已經用掉，重跑必須換新的 SHA。** WP4 買家流程收據的 `browserPaymentSubmissions` 在開瀏覽器前就記為 1，是「最多送出一次」的上限，不代表真的按了送出；實際有沒有按，看 `wp4_payuni_presubmit` 的 `status` 是否為 `SETTLED`，以及 `wp4_payuni_browser_diagnostic` 的 `step`。
     - 每次執行都印一行 `payuni_lost_callback_presubmit=`（WP4 是 `wp4_payuni_presubmit=`，只要頁面等待開始過就印，通過時也印）：`status`（`SETTLED`／`FIELDS_UNSETTLED`／`SUBMIT_DISABLED`／`NETWORK_BUSY`／`UNSTABLE`／`DIALOG_BEFORE_SUBMIT`）、`pageLoad`（`LOADED`／`DOM_ONLY`／`TIMEOUT`／`FAILED`）、四欄的 true/false、按鈕是否 enabled、進行中與被忽略的 PayUni 請求數（`payuniInflight`／`payuniIgnored`）、送出前的 dialog 數（`dialogsBeforeSubmit`）、「確定」是否可見（`confirmationVisible`）、等了幾毫秒與檢查次數，用來比較成功與失敗的 run。送出後遇到任何對話框仍然停下，不點「確定」、不重送。
 - **凍結商家**：與 PayUni 回呼完全相同——照常查詢與入帳（交易、訂單、佣金、月結資料），數位／課程權限留在 pending、`payment.paid` 事件標 `fulfillmentHeld`、不跑 `payment_paid` 自動化；解除凍結時由既有流程開通。理由：錢已經被收，凍結只擋交付，不能讓已付款的買家停在「未付款」。
+
+### 平台方案與帳單付款：放棄、改選、重複扣款與金額不符（A21-02，金流稽核 12-16 第 2 份）
+
+商家付平台方案費與月費帳單時沒有庫存保留，所以沒有任何排程會讓放棄的付款結束。原則：**已驗證的收款一定記帳，不回滾；用不上的收款一定有待處理事項與告警。**
+
+- **再按一次付款（F-2，`src/lib/platform-payment-retry.ts`）**：
+  - 建立未滿 15 分鐘，交回同一份表單。另一個請求還在建立付款頁時，照舊請商家稍後再試。
+  - 滿 15 分鐘、方案已被改選（例如 A → B → A），或金額與方案／帳單不同：不再交出舊表單，先在資料庫交易**之外**用 `queryPendingPayment` 問 PayUni 一次（10 秒逾時；同一筆 1 分鐘內只查一次，以 `PaymentPendingReconciliation.lastQueriedAt` 條件更新，不佔補單的 10 次）。
+  - 已付款或付款失敗：交給補單的 `applyProviderDecision`，和付款通知同一條管線、同樣的金額與身分檢查。
+  - 失敗、逾期、查無：關閉舊付款後建立新付款。
+  - 還沒付款（`TradeStatus` 0／8／9）：建立未滿 60 分鐘回「確認中」；滿 60 分鐘視為放棄並關閉。`DataSource B` 的已付款（處理中）永遠不視為放棄。
+  - 要人工判斷（金額不符、退款、多筆交易、曾查到又查無……）：沿用補單的人工事件與保留，畫面顯示「正在由平台人工確認」。平台結案後商家可以重新付款；但 PayUni 仍回報有收款、而財務不是以「已在金流後台全額退款」結案時，會重新列入人工。例外：請款取消（`capture_cancelled`）以「已向金流確認沒有收款（或授權已取消）」結案後，下一次按付款就關閉舊付款並重新開始；金額不符等其他原因用這個理由結案仍會重新列入。
+  - 查詢失敗：不關閉、不開新單。
+- **關閉（`src/lib/unpaid-platform-payment-close.ts`）**：同一個 Serializable 交易內，條件是同商家、仍是 `pending`、PayUni 平台收款、用途是方案或帳單、沒有訂單、沒有庫存保留、沒有人工保留。交易改成 `expired` 並清掉冪等鍵，方案 `pending_payment` → `payment_failed`，寫 AuditLog `platform_payment_closed_unpaid`（原因）。查詢期間付款通知先入帳時，關閉不會寫入任何東西。用 `expired` 是因為補單會繼續追 `expired`，之後才到的付款仍會入帳。
+- **補單排程**：方案與帳單付款得到「逾期」、最後一次「查無」，或超過 3 天且從沒查到過時，用同一個函式關閉。買家訂單的行為不變。
+- **超過 3 天的舊付款**：商家重試時 PayUni 回未付款而關閉後，補單列同時結束，不會再多一筆 `window_expired` 待辦（補單本來就不再查超過 3 天的付款）。
+- **不適用**：demo 等沒有查詢功能的付款方式、staging 的正式金流方案測試（Preview＋正式商店，含 retry permit）維持原本規則。
+- **付了已改選的方案（F-1）**：不開通，建立 `manual:plan-superseded:<交易 id>`。商家的方案頁顯示「這筆付款需要平台處理」。不產生推薦佣金，也不算第一次購買。
+- **改選回目前方案**：等於放棄之後選的方案。還在等付款的，以及比目前方案晚選、已失敗或已關閉（`payment_failed`）的選擇，都改成 `payment_superseded`；之後才到的錢進待辦，**不會自動換方案**，結果不再取決於舊付款有沒有先被關閉。比目前方案更早的失敗選擇維持原狀，因為目前方案就是它們之後更新的選擇，錢到了同樣進待辦。推薦歸因留在原選擇上，和其他被取代的選擇規則相同。封測方案商家不能自己選，套用時也不改已開始的付款，所以不會讓付款變成 `payment_superseded`。
+- **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；已有更新的選擇（較晚的 `pending_payment` 或 `active`）則照 F-1。平台套用的封測方案（`beta-growth`）是平台給的，不算商家的選擇：商家先開始付款、管理員之後才套用封測方案時，付款照常開通並取代封測方案，舊付款已先被關閉時也一樣。
+- **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後不論從平台退款、退款對帳或收到退款通知，都不看也不改帳單。`failed` 通知不比對金額。
+- **同一訂單被扣兩次（F-4，方案、帳單、買家訂單都適用）**：交易已入帳且有 `providerTradeNo`，又收到不同 `TradeNo` 的已付款（回呼、補單查詢或重試用盡的恢復）：交易、訂單、庫存、佣金都不動，建立 `manual:duplicate-capture:<交易 id>:<新 TradeNo>`，回 200。這第二筆的退款通知也不會記到原交易；如果第二筆從沒被記錄過（付款通知遺失），這個退款通知會被拒絕（`order_ambiguous`，事件留在失敗清單並告警，由人工核對），付款、帳單、佣金與交易編號都不變。
+- **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款（含逾時後由退款對帳記帳）後自動結案，部分退款維持開啟。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。平台退款還在等 PayUni 結果時，方案與帳單事項不能手動結案（`closeError=refund_in_progress`），退款對帳記帳後會自動結案；重複扣款事項不受限制，因為那筆退款與第二筆扣款無關。
+- **退掉沒開通的方案付款不影響用量額度**：有 marker 的方案付款全額退款時，只把那筆訂閱改成 `payment_refunded`，不建立也不修改 `VendorUsageLimit`（平台退款、退款對帳、退款通知都一樣）。所以沒有方案的商家、有啟用中方案的商家，封測方案的商家，以及只有額度紀錄的商家，直播都不受影響。
+- 回歸：`src/lib/platform-payment-states.db.test.ts`、`src/lib/platform-payment-retry.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`；平台退款與退款對帳兩條路徑在 `src/lib/platform-refund-side-effects.db.test.ts`。
 
 ### 退款搜尋與處理中退款清單（A6 R-09）
 
@@ -942,7 +967,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 90,000 分鐘），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
 - **權限**：與封測模組授權相同：CSRF → 平台財務管理員 → 15 分鐘內 MFA。表單只送商家 ID（結束時加原因），方案、額度與金額都由伺服器決定。
 - **套用**（`applyBetaPlan`，`src/lib/beta-plan-admin.ts`，一個 Serializable 交易）：建立 `active` 訂閱（`platform`、帳單日 5）、寫入額度與 `entitlementStatus: "active"`、下個月 1 日（UTC）重設、寫稽核 `apply_beta_plan`。本月已用量保留；只有 `resetAt` 已過期的舊 `streamMinutesUsed` 歸零，避免上一期的數字因為重設日往後移又被算進本月。
-- **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。
+- **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度（付款通知、商家重試、補單都一樣）；封測方案不算「更新的選擇」，不會讓這筆錢變成待處理事項（A21-02 F-3）。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。
 - **結束**（`endBetaPlan`）：必填原因（只進稽核 `end_beta_plan`），訂閱改 `ended`，額度回到沒有方案（全部為 0、不設上限）。只對 `beta-growth` 有效。結束後有買家款的月份仍照常月結、撥款，不收方案費用：月中結束的那個月沒有方案，不開帳單；月份過完、排程日前才結束的，上個月仍算封測方案（0 元帳單）。規則見「月結用哪個方案、沒有方案時怎麼算（A20-11 第二輪）」，不必先月結才能結束。
 - **收費與推薦**：月底仍是封測方案的月份，月結照常產生，但月費、超額、金流月費與管理費都是 0。月中改買付費方案的月份依月底的付費方案計算（封測涵蓋過的月份不收超額費，另由 A21-01 處理）。封測方案不是「第一次購買」，之後透過推薦連結買付費方案，推薦人仍有佣金。
 - **畫面**：每家商家的卡片顯示方案、實際生效的每月上限與本月已用（和播放檢查讀同樣的資料：`src/lib/vendor-plan-overview.ts`）；清單上方顯示全部未凍結商家中還沒有方案的家數。

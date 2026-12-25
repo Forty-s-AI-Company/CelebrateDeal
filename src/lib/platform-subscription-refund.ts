@@ -1,4 +1,5 @@
 import type { PaymentTransaction, Prisma } from "@prisma/client";
+import { platformPaymentWorkItemMarker } from "@/lib/platform-payment-work-items";
 
 type ProjectionDb = Pick<Prisma.TransactionClient, "vendorSubscription" | "vendorUsageLimit" | "refundRecord">;
 type ProjectionCheckDb = Pick<Prisma.TransactionClient, "vendorSubscription" | "refundRecord">;
@@ -53,6 +54,10 @@ export async function applyPlatformSubscriptionRefundProjection(db: ProjectionDb
   const updated = subscription.status === "payment_refunded" ? subscription : await db.vendorSubscription.update({
     where: { id: subscription.id, vendorId: payment.vendorId, status: subscription.status }, data: { status: "payment_refunded", endedAt: occurredAt },
   });
+  // A21-02: this payment activated nothing (its plan had been replaced), so
+  // giving it back takes nothing away either. A store without a subscription
+  // may have no limit row, or one that platform staff set for it.
+  if (platformPaymentWorkItemMarker(payment.metadata)) return updated;
   // Refund A can never rewrite the limits/counters of an independently active B.
   const remaining = await db.vendorSubscription.findFirst({ where: { vendorId: payment.vendorId, status: "active" }, select: { id: true } });
   if (!remaining) await db.vendorUsageLimit.upsert({

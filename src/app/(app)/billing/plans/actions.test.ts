@@ -43,6 +43,7 @@ vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
 vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
 vi.mock("next/headers", () => ({ cookies: mocks.cookies }));
 vi.mock("@/lib/platform-referral", () => ({
+  FAILED_PLATFORM_SUBSCRIPTION_STATUS: "payment_failed",
   PLATFORM_REFERRAL_COOKIE: "celebratedeal_platform_referral",
   capturePlatformReferralAttribution: mocks.capturePlatformReferralAttribution,
   unpaidPlatformReferralClickId: mocks.unpaidPlatformReferralClickId,
@@ -545,12 +546,17 @@ describe("selectBillingPlanAction", () => {
   });
 
   it("keeps repeated submissions idempotent when the selected plan is already current", async () => {
-    mocks.subscriptionFindMany.mockResolvedValue([{ ...previousSubscription, planId: plan.id }]);
+    const currentSince = new Date("2026-07-01T00:00:00.000Z");
+    mocks.subscriptionFindMany.mockResolvedValue([{ ...previousSubscription, planId: plan.id, createdAt: currentSince }]);
 
     await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=current");
 
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-current", status: "pending_payment" },
+      where: {
+        vendorId: "vendor-current",
+        // A21-02: a later selection whose payment failed is given up as well.
+        OR: [{ status: "pending_payment" }, { status: "payment_failed", createdAt: { gt: currentSince } }],
+      },
       data: { status: "payment_superseded", endedAt: expect.any(Date) },
     });
     expect(mocks.subscriptionCreate).not.toHaveBeenCalled();
