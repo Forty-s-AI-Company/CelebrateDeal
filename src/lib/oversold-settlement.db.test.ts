@@ -506,6 +506,9 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
   }
 
   async function lock(settlementId: string) {
+    // A21-01: a draft last written before its month ended is refused first; these stand for drafts generated on the day they are locked.
+    const { end } = monthRange(settlementMonthKeyOf(new Date()));
+    await db.settlement.updateMany({ where: { id: settlementId }, data: { updatedAt: end } });
     const form = new FormData();
     form.set("id", settlementId);
     try {

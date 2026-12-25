@@ -57,15 +57,24 @@ export function platformCollects(plan: { paymentMode: string } | null) {
   return plan === null || plan.paymentMode === "platform";
 }
 
-/** `platformCollects(settlementMonthPlan(...))` as SQL, for reads over many settlements. `monthKey` is a `YYYY-MM` text expression. */
-export function platformCollectsSql(vendorId: Prisma.Sql, monthKey: Prisma.Sql) {
+/**
+ * `settlementMonthPlan(...)?.paymentMode` as SQL, for reads over many
+ * settlements: null when no plan covered the month. `monthKey` is a `YYYY-MM`
+ * text expression.
+ */
+export function settlementMonthPlanModeSql(vendorId: Prisma.Sql, monthKey: Prisma.Sql) {
   const end = Prisma.sql`(to_date(${monthKey} || '-01', 'YYYY-MM-DD') + interval '1 month')`;
-  return Prisma.sql`COALESCE((
-    SELECT sub."paymentMode" = 'platform' FROM "VendorSubscription" sub
+  return Prisma.sql`(
+    SELECT sub."paymentMode" FROM "VendorSubscription" sub
     WHERE sub."vendorId" = ${vendorId} AND sub."status" IN (${Prisma.join(SETTLEMENT_PLAN_STATUSES)})
       AND sub."startedAt" < ${end} AND (sub."endedAt" IS NULL OR sub."endedAt" >= ${end})
     ORDER BY sub."startedAt" DESC, sub."createdAt" DESC LIMIT 1
-  ), true)`;
+  )`;
+}
+
+/** `platformCollects(settlementMonthPlan(...))` as SQL. */
+export function platformCollectsSql(vendorId: Prisma.Sql, monthKey: Prisma.Sql) {
+  return Prisma.sql`COALESCE(${settlementMonthPlanModeSql(vendorId, monthKey)} = 'platform', true)`;
 }
 
 /** No plan covered the month and there is no money to settle either. */

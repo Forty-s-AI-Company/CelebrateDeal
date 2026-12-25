@@ -16,21 +16,23 @@ beforeEach(() => {
 });
 
 describe("RootLayout announcement mount", () => {
-  it("mounts one announcement center after children and checkout", async () => {
-    const html = renderToStaticMarkup(
-      await RootLayout({
-        checkout: <aside data-testid="checkout-slot">checkout</aside>,
-        children: <main data-testid="children-slot">children</main>,
-      }),
-    );
+  it("never mounts the announcement center: buyer pages share this layout", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const html = renderToStaticMarkup(
+        await RootLayout({
+          checkout: <aside data-testid="checkout-slot">checkout</aside>,
+          children: <main data-testid="children-slot">children</main>,
+        }),
+      );
 
-    const childrenIndex = html.indexOf('data-testid="children-slot"');
-    const checkoutIndex = html.indexOf('data-testid="checkout-slot"');
-    const launcherIndex = html.indexOf('data-testid="announcement-center-launcher"');
-    expect(childrenIndex).toBeGreaterThanOrEqual(0);
-    expect(checkoutIndex).toBeGreaterThan(childrenIndex);
-    expect(launcherIndex).toBeGreaterThan(checkoutIndex);
-    expect(html.match(/data-testid="announcement-center-launcher"/g)).toHaveLength(1);
+      const childrenIndex = html.indexOf('data-testid="children-slot"');
+      expect(childrenIndex).toBeGreaterThanOrEqual(0);
+      expect(html.indexOf('data-testid="checkout-slot"')).toBeGreaterThan(childrenIndex);
+      expect(html).not.toContain("announcement-center");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

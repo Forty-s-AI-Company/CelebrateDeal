@@ -9,10 +9,17 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
+import { commissionDeductionsAfterPayment, commissionRowBalances, commissionStatusBalance } from "@/lib/affiliate-commission-balances";
 import { AFFILIATE_PAYOUTS_DISABLED_MESSAGE, affiliatePayoutsDisabled } from "@/lib/affiliate-payout-switch";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
 import { isZeroAffiliatePayout, zeroAffiliatePayoutState, type ZeroAffiliatePayoutState } from "@/lib/affiliate-payout-accounting";
+
+const COMMISSION_PAGE_SIZE = 50;
+
+function commissionPageHref(page: number) {
+  return `/affiliates/commissions?page=${page}#commission-list`;
+}
 
 function statusTone(status: string) {
   if (status === "paid" || status === "approved") return "green" as const;
@@ -47,7 +54,9 @@ function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: stri
       {exported ? (
         <fieldset className="grid w-full gap-2 text-sm text-slate-700">
           <legend className="font-semibold text-amber-900">扣繳試算已匯出後，這期佣金才全數沖回。請確認是否已經轉帳。</legend>
-          <p>還沒轉帳：請不要再轉帳，直接結案。已經轉帳{exportedNetCents === null ? "" : `（匯出的實領金額 ${formatAffiliateRemuneration(exportedNetCents)}）`}：系統不會把已沖回的佣金記為已付款，請保留轉帳證明並自行與推廣者協調退回，再於說明填寫轉帳日期、金額與編號後結案。</p>
+          <p><span className="font-semibold">還沒轉帳：</span>請不要再轉帳，直接結案。</p>
+          <p><span className="font-semibold">已經轉帳{exportedNetCents === null ? "" : `（匯出的實領金額 ${formatAffiliateRemuneration(exportedNetCents)}）`}：</span>系統不會把已沖回的佣金記為已付款。</p>
+          <p>請保留轉帳證明，自行與推廣者協調退回，再於說明填寫轉帳日期、金額與編號後結案。</p>
           <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="not_transferred" required /> 沒有轉帳</label>
           <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="transferred" required /> 已經轉帳</label>
           <input name="reason" required maxLength={400} placeholder="結案說明" aria-label="結案說明" className="h-9 w-full rounded-md border border-border px-2 text-xs" />
@@ -59,6 +68,7 @@ function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: stri
         </>
       )}
       <FormSubmitButton
+        confirmMessage={exported ? "確認結案？結案後無法復原。請確認「沒有轉帳／已經轉帳」選得正確。" : "確認結案這期聯盟月結？結案後無法復原。"}
         pendingChildren="結案中…"
         pendingMessage="正在結案這期聯盟月結，請勿重複送出。"
         className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
@@ -70,16 +80,21 @@ function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: stri
 export default async function AffiliateCommissionsPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ error?: string }>;
+  searchParams?: Promise<{ error?: string; page?: string; success?: string }>;
 }) {
   const { vendor, user, session } = await requireVendorFinance("/affiliates/commissions");
   const query = await searchParams;
   // F-052: the platform switch is read on the server; the action re-checks it.
   const payoutsDisabled = affiliatePayoutsDisabled();
-  const [commissions, payouts, payoutPolicy, snapshots] = await Promise.all([
+  const commissionCount = await getDb().affiliateCommission.count({ where: { vendorId: vendor.id } });
+  const pageCount = Math.max(1, Math.ceil(commissionCount / COMMISSION_PAGE_SIZE));
+  const page = Math.min(pageCount, Math.max(1, Number.parseInt(query?.page ?? "1", 10) || 1));
+  const [commissions, payouts, payoutPolicy, snapshots, awaitingPayment, pending] = await Promise.all([
     getDb().affiliateCommission.findMany({
       where: { vendorId: vendor.id },
-      orderBy: { attributedAt: "desc" },
+      orderBy: [{ attributedAt: "desc" }, { id: "desc" }],
+      skip: (page - 1) * COMMISSION_PAGE_SIZE,
+      take: COMMISSION_PAGE_SIZE,
       include: { affiliate: true },
     }),
     getDb().affiliatePayout.findMany({
@@ -93,7 +108,13 @@ export default async function AffiliateCommissionsPage({
       orderBy: { revision: "desc" },
       select: { id: true, payoutId: true, status: true, netPayoutAmountCents: true },
     }),
+    // Booked into a month and not yet paid: `locked` (settlement lock), plus legacy `approved` rows.
+    commissionStatusBalance(getDb(), vendor.id, ["approved", "locked"]),
+    commissionStatusBalance(getDb(), vendor.id, ["pending"]),
   ]);
+  const balances = await commissionRowBalances(getDb(), vendor.id, commissions);
+  const deductions = await commissionDeductionsAfterPayment(getDb(), vendor.id, commissions);
+  const unknownCount = awaitingPayment.missingCount + pending.missingCount;
 
   // Zero payouts left open: rare, so each one is checked on its own.
   const zeroStates = new Map<string, ZeroAffiliatePayoutState>();
@@ -102,8 +123,6 @@ export default async function AffiliateCommissionsPage({
     zeroStates.set(payout.id, await zeroAffiliatePayoutState(getDb(), payout));
   }
 
-  const approvedAmount = commissions.filter((item) => item.status === "approved").reduce((sum, item) => sum + item.commissionAmountCents, 0);
-  const pendingAmount = commissions.filter((item) => item.status === "pending").reduce((sum, item) => sum + item.commissionAmountCents, 0);
   // The step-up hint only matters when there is a payout outcome to record.
   const hasPendingPayout = payouts.some((payout) => payout.status === "pending");
   // Withholding snapshots (and the payout policy) need both merchant modules.
@@ -128,6 +147,11 @@ export default async function AffiliateCommissionsPage({
         </div>
       ) : null}
 
+      {query?.success === "saved" && !query.error ? (
+        <p className="mb-6 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800" role="status">
+          已儲存，這期聯盟月結的狀態已更新。
+        </p>
+      ) : null}
       {query?.error && payoutErrorMessages[query.error] ? (
         <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
           {payoutErrorMessages[query.error]}
@@ -136,24 +160,28 @@ export default async function AffiliateCommissionsPage({
 
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card className="bg-gradient-to-br from-white to-blue-50">
-          <p className="text-sm font-medium text-slate-500">已核准佣金</p>
-          <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(approvedAmount)}</p>
+          <p className="text-sm font-medium text-slate-500">已進月結、待付款</p>
+          <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(awaitingPayment.balanceCents)}</p>
         </Card>
         <Card className="bg-gradient-to-br from-white to-orange-50">
           <p className="text-sm font-medium text-slate-500">待審佣金</p>
-          <p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(pendingAmount)}</p>
+          <p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(pending.balanceCents)}</p>
         </Card>
         <Card>
           <p className="text-sm font-medium text-slate-500">月結筆數</p>
           <p className="mt-2 text-3xl font-bold text-slate-950">{payouts.length}</p>
         </Card>
       </div>
+      <p className="-mt-3 mb-6 text-sm text-slate-600">
+        佣金金額是扣除退款、拒付與作廢後的目前餘額。爭議處理中的金額仍算在內，處理完才會付款。
+        {unknownCount > 0 ? <span className="text-amber-900"> 另有 {unknownCount} 筆佣金的金額尚待確認，沒有算進上面的合計，請聯絡平台客服。</span> : null}
+      </p>
 
-      {commissions.length === 0 ? (
+      {commissionCount === 0 ? (
         <EmptyState title="尚無分潤資料" description="當推廣連結帶來訂單後，系統會在這裡累積佣金並進入月結。" />
       ) : (
         <Card className="overflow-hidden p-0">
-            <div className="border-b border-border px-5 py-4">
+            <div id="commission-list" className="scroll-mt-6 border-b border-border px-5 py-4">
               <h2 className="text-lg font-semibold text-slate-950">佣金明細</h2>
             </div>
             <div className="overflow-x-auto">
@@ -176,6 +204,8 @@ export default async function AffiliateCommissionsPage({
                   {commissions.map((commission) => {
                     const commissionBaseAmountCents = commission.commissionBaseAmountCents ?? commission.orderAmountCents;
                     const netReferenceAmountCents = commission.netReferenceAmountCents ?? 0;
+                    const balanceCents = balances.get(commission.id) ?? null;
+                    const deductedCents = deductions.get(commission.id);
                     return (
                       <tr key={commission.id} className="hover:bg-slate-50/70">
                       <td className="px-5 py-4">
@@ -196,7 +226,15 @@ export default async function AffiliateCommissionsPage({
                         <span className="mt-1 block text-xs text-slate-500">扣服務費／退款後，僅供對照</span>
                       </td>
                       <td className="px-5 py-4">{commission.commissionRateBps / 100}%</td>
-                      <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(commission.commissionAmountCents)}</td>
+                      <td className="px-5 py-4 font-bold text-slate-950">
+                        {balanceCents === null ? "尚待確認" : formatCurrency(balanceCents)}
+                        {balanceCents !== commission.commissionAmountCents ? (
+                          <span className="mt-1 block text-xs font-normal text-slate-500">原始 {formatCurrency(commission.commissionAmountCents)}</span>
+                        ) : null}
+                        {deductedCents ? (
+                          <span className="mt-1 block text-xs font-normal text-amber-900">付款後扣回 {formatCurrency(deductedCents)}</span>
+                        ) : null}
+                      </td>
                       <td className="px-5 py-4"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge></td>
                       <td className="px-5 py-4 text-slate-500">{formatDateTime(commission.attributedAt)}</td>
                       </tr>
@@ -205,6 +243,15 @@ export default async function AffiliateCommissionsPage({
                 </tbody>
               </table>
             </div>
+            {pageCount > 1 ? (
+              <nav aria-label="佣金明細分頁" className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-3 text-sm text-slate-600">
+                <span>第 {page} / {pageCount} 頁，共 {commissionCount} 筆</span>
+                <span className="flex gap-2">
+                  {page > 1 ? <Link href={commissionPageHref(page - 1)} className="inline-flex min-h-11 items-center rounded-md border border-border px-4 font-semibold hover:bg-slate-50">上一頁</Link> : null}
+                  {page < pageCount ? <Link href={commissionPageHref(page + 1)} className="inline-flex min-h-11 items-center rounded-md border border-border px-4 font-semibold hover:bg-slate-50">下一頁</Link> : null}
+                </span>
+              </nav>
+            ) : null}
         </Card>
       )}
 

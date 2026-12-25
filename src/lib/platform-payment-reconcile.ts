@@ -73,11 +73,22 @@ async function recordSupersededPlan(db: Prisma.TransactionClient, input: Platfor
   return { subscription, workItem };
 }
 
+/**
+ * A payment can be booked after the plan it replaces started, although it was
+ * made before (a lost notification). A plan never ends before it started: it
+ * would then cover no month, not even one it really ran in (A21-01 MINOR-1).
+ */
+async function endReplacedPlans(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription) {
+  const replaced = { vendorId: input.vendorId, status: "active", id: { not: subscription.id } };
+  const later = await db.vendorSubscription.findMany({ where: { ...replaced, startedAt: { gt: input.occurredAt } }, select: { id: true, startedAt: true } });
+  for (const { id, startedAt } of later) {
+    await db.vendorSubscription.updateMany({ where: { ...replaced, id }, data: { status: "ended", endedAt: startedAt } });
+  }
+  await db.vendorSubscription.updateMany({ where: replaced, data: { status: "ended", endedAt: input.occurredAt } });
+}
+
 async function activatePlatformSubscription(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription) {
-  await db.vendorSubscription.updateMany({
-    where: { vendorId: input.vendorId, status: "active", id: { not: subscription.id } },
-    data: { status: "ended", endedAt: input.occurredAt },
-  });
+  await endReplacedPlans(db, input, subscription);
   const activated = await db.vendorSubscription.update({
     where: { id: subscription.id },
     data: { status: "active", startedAt: input.occurredAt },

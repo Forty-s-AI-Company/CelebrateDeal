@@ -18,7 +18,8 @@ import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { encryptBankAccount, maskBankAccount, resolveStoredBankAccount } from "@/lib/bank-account";
 import { monthRange, payoutBatchNumber } from "@/lib/billing";
-import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
+import { BillingCycleError, generateSettlementForVendor, settlementLockBillingError } from "@/lib/billing-cycle";
+import { settlementGeneratedPath } from "@/lib/settlement-generated-path";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import {
@@ -1200,8 +1201,7 @@ export async function generateSettlementAction(formData: FormData) {
   revalidatePath("/admin/billing/settlements");
   revalidatePath("/billing/settlements");
   revalidatePath("/billing/invoices");
-  if (!result.invoice) redirect("/admin/billing/settlements?status=generated_without_plan");
-  redirect(result.invoiceDifference ? "/admin/billing/settlements?status=invoice_kept" : "/admin/billing/settlements");
+  redirect(settlementGeneratedPath(result));
 }
 
 const SETTLEMENTS_PATH = "/admin/billing/settlements";
@@ -1278,6 +1278,8 @@ export async function lockSettlementAction(formData: FormData) {
   if (settlement.finalPayoutAmountCents < 0) {
     redirect("/admin/billing/settlements?error=negative_payout");
   }
+  const billingError = await settlementLockBillingError(settlement);
+  if (billingError) redirect(`${SETTLEMENTS_PATH}?error=${billingError}&settlement=${settlement.id}`);
 
   const db = getDb();
   let updated;
@@ -1553,7 +1555,7 @@ export async function recordAffiliatePayoutOutcomeAction(formData: FormData) {
   }
 
   revalidatePath("/affiliates/commissions");
-  redirect("/affiliates/commissions");
+  redirect("/affiliates/commissions?success=saved");
 }
 
 export async function createPayoutBatchAction(formData: FormData) {

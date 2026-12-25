@@ -1,5 +1,6 @@
 import { LockKeyhole, WalletCards } from "lucide-react";
 import { LateSettlementPaymentsNote } from "@/components/late-settlement-payments-note";
+import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
@@ -8,6 +9,7 @@ import { formatCurrency, formatDateTime } from "@/lib/format";
 import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
+import { planFeePrepaidReader } from "@/lib/plan-fee-month";
 
 function statusTone(status: string) {
   if (status === "paid" || status === "locked") return "green" as const;
@@ -20,13 +22,14 @@ export default async function BillingSettlementsPage() {
   const { vendor } = await requireVendorFinance("/billing/settlements");
   requireFeatureOrNotFound(vendor, "billing");
   const db = getDb();
-  const [settlements, latePaymentsOf] = await Promise.all([
+  const [settlements, latePaymentsOf, planFeePrepaidFor] = await Promise.all([
     db.settlement.findMany({
       where: { vendorId: vendor.id },
       orderBy: [{ monthKey: "desc" }],
       include: { payoutBatch: true },
     }),
     readLateSettlementPayments(db, { vendorId: vendor.id }),
+    planFeePrepaidReader(db, vendor.id),
   ]);
 
   const current = settlements[0];
@@ -93,6 +96,7 @@ export default async function BillingSettlementsPage() {
                 <Metric label="調整金額" value={ledgerCentsToNumber(settlement.adjustmentAmountCents)} />
               </div>
 
+              {planFeePrepaidFor(settlement) ? <PlanFeePrepaidNote /> : null}
               <LateSettlementPaymentsNote groups={latePaymentsOf(settlement)} />
 
               {settlement.payoutBatch ? (

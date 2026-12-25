@@ -50,6 +50,8 @@ async function vendorWithSubscription() {
       name: "Invoice Term",
       slug: `invoice-term-${suffix}`,
       email: `${suffix}@example.test`,
+      // Only a merchant with the billing module is billed (A21-01).
+      betaFeatureGrants: ["billing"],
       subscriptions: {
         create: {
           planId: plan.id,

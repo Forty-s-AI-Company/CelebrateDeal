@@ -47,6 +47,8 @@ describe("/admin/billing/settlements feedback", () => {
     ["stale_settlement", "新的付款、手續費、退款或上期結轉"],
     ["missing_subscription", "沒有生效中的方案，也沒有收款、退款或上期結轉"],
     ["carry_source_unlocked", "請先鎖定較早的月份"],
+    ["draft_before_month_end", "請先重新產生這個月份的月結再鎖定"],
+    ["invoice_missing", "還沒有開帳單"],
     ["month_not_ended", "請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定"],
     ["carry_forward_target_locked", "下一期已經鎖定，因此不能再重新計算或調整。資料未變更"],
   ])("renders safe feedback for %s", async (error, expectedMessage) => {
@@ -62,6 +64,12 @@ describe("/admin/billing/settlements feedback", () => {
   it.each([
     ["generated_without_plan", "沒有開立或修改帳單"],
     ["invoice_kept", "帳單金額沒有變"],
+    ["generated_without_billing", "之後才開放不會補開以前月份的帳單"],
+    ["generated_month_not_ended", "才會開帳單"],
+    ["generated_without_amount", "沒有開立帳單"],
+    ["invoice_payment_pending", "商家正在支付這張帳單"],
+    ["invoice_voided", "帳單已改為作廢，商家不用再付款"],
+    ["invoice_void_kept", "作廢的帳單不會恢復"],
   ])("says what a generated settlement left alone: %s (A20-11)", async (status, expectedMessage) => {
     const html = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ status }) }));
     expect(html).toContain('role="status"');

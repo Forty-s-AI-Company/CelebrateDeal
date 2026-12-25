@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isSupportedCheckoutCurrency, SUPPORTED_CHECKOUT_CURRENCY, UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { betaPlanCoveredMonth, planFeePrepaid } from "@/lib/plan-fee-month";
 import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { MissingSubscriptionError, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import { estimateVendorUsage, MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE } from "@/lib/usage-estimation";
@@ -283,6 +284,15 @@ async function assertSomethingToSettle(db: ReturnType<typeof getDb>, vendorId: s
   if (!draft) throw new MissingSubscriptionError();
 }
 
+/** A21-01: a month paid at the plan checkout has no monthly fee, and a month of the free beta plan no overage. */
+async function planFeeExceptions(db: ReturnType<typeof getDb>, vendorId: string, monthKey: string, subscription: SubscriptionWithPlan | null) {
+  const [monthlyFeePrepaid, overageFree] = await Promise.all([
+    planFeePrepaid(db, vendorId, subscription, monthKey),
+    betaPlanCoveredMonth(db, vendorId, monthRange(monthKey)),
+  ]);
+  return { monthlyFeePrepaid, overageFree };
+}
+
 export async function calculateSettlement(vendorId: string, monthKey: string) {
   const db = getDb();
   const { start, end } = monthRange(monthKey);
@@ -384,6 +394,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     await assertSomethingToSettle(db, vendorId, monthKey, [transactions.length, refundTotal._sum.refundAmountCents, carriedIn._sum.amountCents]);
   }
   const plan = subscription?.plan ?? NO_PLAN;
+  const { monthlyFeePrepaid, overageFree } = await planFeeExceptions(db, vendorId, monthKey, subscription);
   const internalStreamUsageAllocations = [...streamUsageAllocationResult.rows.reduce((totals, allocation) => {
     const existing = totals.get(allocation.recipientKey);
     if (existing) {
@@ -429,7 +440,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
   const overflowAffiliates = Math.max(0, totals.totalAffiliates - plan.includedAffiliates);
   const overflowStorageMinutes = Math.max(0, totals.totalStorageMinutes - plan.includedStorageMinutes);
 
-  const overflowFeeCents =
+  const overflowFeeCents = overageFree ? 0 :
     ceilCharge(overflowWatchMinutes / 60, 100, plan.overflowWatchHourPriceCents) +
     ceilCharge(overflowEvents, 10, plan.overflowEventUnitPriceCents) +
     ceilCharge(overflowAffiliates, 10, plan.overflowAffiliateUnitPriceCents) +
@@ -455,10 +466,13 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
   const netGatewayFeeCents = recordedGatewayFeeCents - gatewayFeeRefundCents;
   const netPlatformFeeCents = recordedPlatformFeeCents - platformFeeRefundCents;
   const paymentGatewayFeeCents = platformCollected ? Math.max(0, netGatewayFeeCents) : 0;
-  const transactionServiceFeeCents = platformCollected ? Math.max(0, netPlatformFeeCents) : 0;
+  const transactionServiceFeeCents = Math.max(0, netPlatformFeeCents);
+  // A21-01 (M-6 b): the payout of a platform-collected month already deducted
+  // this fee, so only a merchant that collects by itself (byo) is invoiced for it.
+  const invoicedTransactionServiceFeeCents = platformCollected ? 0 : transactionServiceFeeCents;
   const paymentServiceFeeCents = platformCollected ? plan.paymentServiceFeeCents : 0;
   const affiliateManagementFeeCents = plan.affiliateManagementFeeCents;
-  const monthlyFeeCents = plan.monthlyPriceCents;
+  const monthlyFeeCents = monthlyFeePrepaid ? 0 : plan.monthlyPriceCents;
   // F-044 / D-31 A: affiliate commissions are merchant-paid, so they are not
   // deducted here; the platform has no path that pays an affiliate.
   const affiliateCommissionCents = commissionTotal._sum.amountCents ?? 0;
@@ -481,6 +495,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     overflowFeeCents,
     paymentServiceFeeCents,
     transactionServiceFeeCents,
+    invoicedTransactionServiceFeeCents,
     affiliateManagementFeeCents,
     paymentGatewayFeeCents,
     grossRevenueCents,

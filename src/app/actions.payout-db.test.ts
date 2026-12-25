@@ -90,6 +90,9 @@ vi.mock("@/lib/db", () => ({
       },
       updateMany: database.settlement.updateMany.bind(database.settlement),
     },
+    // A21-01: the lock first reads whether platform fees are still to be billed.
+    invoice: { findMany: database.invoice.findMany.bind(database.invoice) },
+    vendorSubscription: { findFirst: database.vendorSubscription.findFirst.bind(database.vendorSubscription) },
     payoutBatch: { create: database.payoutBatch.create.bind(database.payoutBatch) },
     payoutItem: {
       create: database.payoutItem.create.bind(database.payoutItem),
@@ -488,7 +491,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "pending", paidAt: null });
 
     await expect(recordAffiliatePayoutOutcomeAction(confirmed)).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions\?success=saved$/u
     );
 
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({

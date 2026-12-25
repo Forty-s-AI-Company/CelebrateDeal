@@ -18,6 +18,24 @@ export type BillingCycleJobResult = {
    * the difference is in the audit log (`settlement_paid_invoice_kept`).
    */
   terminalInvoiceConflicts: number;
+  /**
+   * Part of `processed`: the invoice is issued or overdue and the month now
+   * adds up to something else. The job never changes an issued invoice; the
+   * settlements page lists both amounts until finance regenerates (A21-01).
+   */
+  openInvoiceDifferences: number;
+  /**
+   * Part of `processed`: the invoice is void, which is final, and the month
+   * now adds up to something, which nobody is charged. In the audit log
+   * (`settlement_void_invoice_kept`); engineering decides what to do (A21-01).
+   */
+  voidInvoiceDifferences: number;
+  /**
+   * Part of `processed`: a plan covered the month but it was settled without
+   * billing, because the merchant has no billing module or nothing is left to
+   * charge (A21-01).
+   */
+  settledWithoutInvoice: number;
   streamReconciliationRequired: number;
   /** Vendors whose month contains non-TWD money; settled manually (F-041). */
   unsupportedCurrency: number;
@@ -62,6 +80,9 @@ export type BillingCycleJobOptions = {
  * moves `issued` to `overdue`; paid, refunded and void invoices are never
  * touched.
  *
+ * An invoice that is already issued keeps its amounts however often the job
+ * runs: only the settlement and the payout follow the month (A21-01).
+ *
  * The job intentionally stops at invoice generation. It does not charge a
  * stored payment method, because the provider-neutral application contract
  * does not yet prove a PayUni recurring-charge request in sandbox.
@@ -95,6 +116,9 @@ export async function runBillingCycleJob(
     locked: 0,
     conflicts: 0,
     terminalInvoiceConflicts: 0,
+    openInvoiceDifferences: 0,
+    voidInvoiceDifferences: 0,
+    settledWithoutInvoice: 0,
     streamReconciliationRequired: 0,
     unsupportedCurrency: 0,
     missingSubscription: 0,
@@ -116,10 +140,13 @@ export async function runBillingCycleJob(
     }
 
     try {
-      const generated = await generateSettlementForVendor(candidate.vendorId, monthKey, { now });
+      const generated = await generateSettlementForVendor(candidate.vendorId, monthKey, { now, scheduled: true });
       result.processed += 1;
       if (!candidate.hasPlan) result.settledWithoutPlan += 1;
-      if (generated.invoiceDifference) result.terminalInvoiceConflicts += 1;
+      if (generated.invoiceOutcome === "kept_paid" && generated.invoiceDifference) result.terminalInvoiceConflicts += 1;
+      if (generated.invoiceOutcome === "kept_scheduled") result.openInvoiceDifferences += 1;
+      if (generated.invoiceOutcome === "kept_void" && generated.invoiceDifference) result.voidInvoiceDifferences += 1;
+      if (generated.invoiceOutcome === "billing_closed" || generated.invoiceOutcome === "nothing_to_bill") result.settledWithoutInvoice += 1;
     } catch (error) {
       if (error instanceof BillingCycleError) {
         if (error.code === "locked") result.locked += 1;
@@ -135,7 +162,8 @@ export async function runBillingCycleJob(
   }
 
   const overdue = await db.invoice.updateMany({
-    where: { ...vendorScope, status: "issued", dueAt: { lt: taiwanDayStart(now) } },
+    // An invoice without an amount is nothing to pay, so it is never overdue (A21-01).
+    where: { ...vendorScope, status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanDayStart(now) } },
     data: { status: "overdue" },
   });
   result.overdueMarked = overdue.count;
