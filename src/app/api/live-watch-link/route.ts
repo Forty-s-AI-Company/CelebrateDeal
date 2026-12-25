@@ -21,6 +21,12 @@ function redirectTo(request: Request, path: string) {
   return NextResponse.redirect(new URL(path, getBrowserReturnAppUrl(request)), { status: 303, headers: RESPONSE_HEADERS });
 }
 
+/** An image, a frame or a prefetch is no visit, so it must not end an earlier entry. Browsers without these headers count as opening it. */
+function isOpened(request: Request) {
+  const destination = request.headers.get("sec-fetch-dest");
+  return (!destination || destination === "document") && !request.headers.get("sec-purpose")?.includes("prefetch");
+}
+
 function viewerPath(slug: string | null) {
   return slug ? `/live/${encodeURIComponent(slug)}` : "/";
 }
@@ -60,7 +66,7 @@ export async function GET(request: Request) {
 
   let resolution;
   try {
-    resolution = await resolveLiveWatchLink({ token, cookieHeader: request.headers.get("cookie"), now });
+    resolution = await resolveLiveWatchLink({ token, cookieHeader: isOpened(request) ? request.headers.get("cookie") : null, now });
   } catch (error) {
     try {
       captureOperationalError(error, { source: "live_watch_link", operation: "resolve", status: "failed" });
