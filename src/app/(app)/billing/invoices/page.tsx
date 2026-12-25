@@ -68,7 +68,7 @@ export default async function BillingInvoicesPage() {
           </div>
           <div className="overflow-x-auto">
             {/* Below md every row is a card, so status and deadline need no sideways scrolling. */}
-            <table className="block w-full text-sm md:table md:min-w-[920px]">
+            <table className="block w-full text-sm md:table md:min-w-[860px]">
               <thead className="hidden bg-slate-50 text-left text-xs uppercase text-slate-500 md:table-header-group">
                 <tr>
                   <th className="px-5 py-3">帳單</th>
@@ -87,7 +87,7 @@ export default async function BillingInvoicesPage() {
                   const prepaid = planFeePrepaidFor(invoice);
                   return (
                     <tr key={invoice.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-5 py-4 hover:bg-slate-50/70 md:table-row md:p-0">
-                      <td className="order-1 break-all font-mono md:px-5 md:py-4">
+                      <td className="order-1 font-mono max-md:break-all md:px-5 md:py-4">
                         <Link href={`/billing/invoices/${invoice.id}`} className="font-semibold text-primary hover:underline">
                           {invoice.invoiceNumber}
                         </Link>
