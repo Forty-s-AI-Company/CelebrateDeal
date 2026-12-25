@@ -96,7 +96,7 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain('href="/admin/billing/affiliate-commissions"');
     expect(html).toContain("查看全部佣金");
     expect(html).toContain("event-1");
-    expect(html).toContain("Retry");
+    expect(html).toContain(">重試</button>");
     expect(html).toContain("正在重新處理系統通知");
     expect(html).toContain("refund");
     expect(html).toContain('name="_csrf" value="csrf-admin"');

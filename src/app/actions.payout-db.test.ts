@@ -491,7 +491,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "pending", paidAt: null });
 
     await expect(recordAffiliatePayoutOutcomeAction(confirmed)).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions\?success=saved$/u
     );
 
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({

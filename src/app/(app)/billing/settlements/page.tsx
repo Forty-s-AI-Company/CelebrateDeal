@@ -1,4 +1,5 @@
 import { LockKeyhole, WalletCards } from "lucide-react";
+import Link from "next/link";
 import { LateSettlementPaymentsNote } from "@/components/late-settlement-payments-note";
 import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
@@ -7,9 +8,10 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
-import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
+import { readMerchantCollectedMonths, settlementBreakdown, type SettlementRow } from "@/lib/settlement-breakdown";
 
 function statusTone(status: string) {
   if (status === "paid" || status === "locked") return "green" as const;
@@ -22,16 +24,23 @@ export default async function BillingSettlementsPage() {
   const { vendor } = await requireVendorFinance("/billing/settlements");
   requireFeatureOrNotFound(vendor, "billing");
   const db = getDb();
-  const [settlements, latePaymentsOf, planFeePrepaidFor] = await Promise.all([
+  const [settlementRows, merchantCollectedMonths, latePaymentsOf, planFeePrepaidFor] = await Promise.all([
     db.settlement.findMany({
       where: { vendorId: vendor.id },
       orderBy: [{ monthKey: "desc" }],
       include: { payoutBatch: true },
     }),
+    readMerchantCollectedMonths(db, vendor.id),
     readLateSettlementPayments(db, { vendorId: vendor.id }),
     planFeePrepaidReader(db, vendor.id),
   ]);
 
+  // F-068: Settlement amounts are BigInt; this page formats and adds exact numbers.
+  const settlements = settlementRows.map((settlement) => {
+    const amounts = ledgerRowToNumbers(settlement);
+    const merchantCollected = merchantCollectedMonths.has(amounts.monthKey);
+    return { ...amounts, merchantCollected, ...settlementBreakdown(amounts, !merchantCollected) };
+  });
   const current = settlements[0];
 
   return (
@@ -45,21 +54,21 @@ export default async function BillingSettlementsPage() {
         <div className="mb-6 grid gap-4 lg:grid-cols-4">
           <Card className="bg-gradient-to-br from-white to-blue-50">
             <p className="text-sm font-medium text-slate-500">本期成交額</p>
-            <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(current.grossRevenueCents))}</p>
+            <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(current.grossRevenueCents)}</p>
+            <p className="mt-1 text-xs text-slate-500">已扣掉退款</p>
           </Card>
           <Card>
             <p className="text-sm font-medium text-slate-500">平台費用</p>
-            <p className="mt-2 text-3xl font-bold text-slate-950">
-              {formatCurrency(ledgerCentsToNumber(current.monthlyFeeCents + current.overflowFeeCents + current.paymentServiceFeeCents + current.transactionServiceFeeCents))}
-            </p>
+            <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(current.invoicedTotalCents)}</p>
+            <p className="mt-1 text-xs text-slate-500">另開帳單，不從撥款扣</p>
           </Card>
           <Card>
             <p className="text-sm font-medium text-slate-500">金流手續費</p>
-            <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(current.paymentGatewayFeeCents))}</p>
+            <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(current.paymentGatewayFeeCents)}</p>
           </Card>
           <Card className="bg-gradient-to-br from-white to-orange-50">
             <p className="text-sm font-medium text-slate-500">預計撥款</p>
-            <p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(ledgerCentsToNumber(current.finalPayoutAmountCents))}</p>
+            <p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(current.finalPayoutAmountCents)}</p>
           </Card>
         </div>
       ) : null}
@@ -83,17 +92,39 @@ export default async function BillingSettlementsPage() {
                 </div>
                 <div className="text-right">
                   <p className="text-xs text-slate-500">實際撥款金額</p>
-                  <p className="text-2xl font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(settlement.finalPayoutAmountCents))}</p>
+                  <p className="text-2xl font-bold text-slate-950">{formatCurrency(settlement.finalPayoutAmountCents)}</p>
                 </div>
               </div>
 
-              <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-                <Metric label="月費" value={ledgerCentsToNumber(settlement.monthlyFeeCents)} />
-                <Metric label="超額用量" value={ledgerCentsToNumber(settlement.overflowFeeCents)} />
-                <Metric label="金流服務費" value={ledgerCentsToNumber(settlement.paymentServiceFeeCents)} />
-                <Metric label="交易服務費" value={ledgerCentsToNumber(settlement.transactionServiceFeeCents)} />
-                <Metric label="聯盟管理費" value={ledgerCentsToNumber(settlement.affiliateManagementFeeCents)} />
-                <Metric label="調整金額" value={ledgerCentsToNumber(settlement.adjustmentAmountCents)} />
+              <div className="grid items-start gap-4 lg:grid-cols-2">
+                <section className="rounded-lg bg-slate-50 p-4" data-testid="settlement-payout-group">
+                  <h3 className="font-semibold text-slate-950">從撥款計算</h3>
+                  {settlement.merchantCollected ? (
+                    <p className="mt-1 text-sm text-slate-600">
+                      這個月份由你自行收款，款項不經過平台。成交額 {formatCurrency(settlement.grossRevenueCents + settlement.refundAmountCents)}、退款金額 {formatCurrency(settlement.refundAmountCents)} 僅供參考，不列入撥款。
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-sm text-slate-600">下列項目相加就是撥款金額，負數代表扣掉。</p>
+                  )}
+                  <Rows rows={settlement.payoutRows} total={{ label: "撥款金額", cents: settlement.finalPayoutAmountCents }} />
+                  {settlement.carriedOutCents < 0 ? (
+                    <p className="mt-3 text-sm text-orange-900" role="note">
+                      本期扣完後是負數，待扣款 {formatCurrency(-settlement.carriedOutCents)} 結轉至下一期扣抵，本期不撥款。
+                    </p>
+                  ) : null}
+                  {settlement.unappliedAdjustment ? (
+                    <p className="mt-3 text-sm text-slate-700" role="note">
+                      原本的調整是 {formatCurrency(settlement.unappliedAdjustment.adjustmentAmountCents)}，超過本期可扣的金額，實際只計入 {formatCurrency(settlement.unappliedAdjustment.appliedAdjustmentCents)}。
+                    </p>
+                  ) : null}
+                </section>
+                <section className="rounded-lg border border-border p-4" data-testid="settlement-invoiced-group">
+                  <h3 className="font-semibold text-slate-950">另開帳單</h3>
+                  <p className="mt-1 text-sm text-slate-600">
+                    這些費用不從撥款扣除，應付金額以<Link href="/billing/invoices" className="font-semibold text-primary underline">帳單</Link>為準。
+                  </p>
+                  <Rows rows={settlement.invoicedRows} total={{ label: "合計", cents: settlement.invoicedTotalCents }} />
+                </section>
               </div>
 
               {planFeePrepaidFor(settlement) ? <PlanFeePrepaidNote /> : null}
@@ -113,11 +144,19 @@ export default async function BillingSettlementsPage() {
   );
 }
 
-function Metric({ label, value }: { label: string; value: number }) {
+function Rows({ rows, total }: { rows: SettlementRow[]; total: SettlementRow }) {
   return (
-    <div className="rounded-lg bg-slate-50 p-3">
-      <p className="text-xs text-slate-500">{label}</p>
-      <p className="mt-1 font-semibold text-slate-950">{formatCurrency(value)}</p>
-    </div>
+    <dl className="mt-3 text-sm">
+      {rows.map((row) => (
+        <div key={row.label} className="flex items-baseline justify-between gap-4 py-1">
+          <dt className="text-slate-600">{row.label}</dt>
+          <dd className="whitespace-nowrap font-semibold tabular-nums text-slate-950">{formatCurrency(row.cents)}</dd>
+        </div>
+      ))}
+      <div className="mt-1 flex items-baseline justify-between gap-4 border-t border-border pt-2 text-base font-bold text-slate-950">
+        <dt>{total.label}</dt>
+        <dd className="whitespace-nowrap tabular-nums">{formatCurrency(total.cents)}</dd>
+      </div>
+    </dl>
   );
 }

@@ -91,11 +91,6 @@ textarea {
   }
 }
 
-/* Keep the global announcement launcher clear of the checkout mini player (h-48 + bottom-4). */
-body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-launcher"] {
-  bottom: 14rem;
-}
-
 /* F-122: keep the launcher above the fixed mobile bottom navigation. */
 @media (max-width: 1023px) {
   body:has(nav[aria-label="行動版主要導覽"]) [data-testid="announcement-center-launcher"] {
@@ -122,52 +117,40 @@ body:has([data-live-player-mode="checkout"]) [data-testid="announcement-center-l
 }
 
 /*
- * Live viewer room (live-playback.tsx). Floating buttons get their own lanes so
- * nothing covers the product card, the chat or the purchase notices:
- * - phone/tablet (<1024px): announcements and 提問 stack top-right in the
- *   stage lane under the header (live-stage-lane keeps the control bar below
- *   it); the purchase notices stay top-left. The buttons scroll with the page
- *   (absolute, not fixed), so the product card, chat and tab bar further down
- *   never slide under them.
- * - desktop: both buttons sit inside the video, 2rem clear of the 380px side
- *   panel and above the control bar under the video.
+ * Live viewer room (live-playback.tsx). The floating 提問 button gets its own
+ * lane so it covers neither the product card, the chat nor the purchase notices
+ * (buyer pages never mount the 最新消息 launcher):
+ * - phone/tablet (<1024px): top-right in the stage lane under the header
+ *   (live-stage-lane keeps the control bar below it); the purchase notices stay
+ *   top-left. The button scrolls with the page (absolute, not fixed), so the
+ *   product card, chat and tab bar further down never slide under it.
+ * - desktop: inside the video, 2rem clear of the 380px side panel and above
+ *   the control bar under the video.
  */
 @media (max-width: 1023px) {
-  body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
     position: absolute;
     top: calc(4.75rem + env(safe-area-inset-top));
     right: 1rem;
     bottom: auto;
   }
 
-  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
-    position: absolute;
-    top: calc(8rem + env(safe-area-inset-top));
-    right: 1rem;
-    bottom: auto;
-  }
-
   body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
     position: absolute;
-    top: calc(11.5rem + env(safe-area-inset-top));
+    top: calc(8.25rem + env(safe-area-inset-top));
     bottom: auto;
   }
 }
 
 @media (min-width: 1024px) {
-  body:has([data-live-player-mode="page"]) [data-testid="announcement-center-launcher"] {
+  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
     right: calc(380px + 2rem);
     bottom: 5.25rem;
   }
 
-  body:has([data-live-player-mode="page"]) [data-testid="live-question-launcher"] {
-    right: calc(380px + 2rem);
-    bottom: 8.5rem;
-  }
-
   body:has([data-live-player-mode="page"]) [data-testid="live-question-panel"] {
     right: calc(380px + 2rem);
-    bottom: 12rem;
+    bottom: 8.75rem;
   }
 }
 

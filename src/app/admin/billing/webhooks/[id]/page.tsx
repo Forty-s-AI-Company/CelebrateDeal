@@ -10,6 +10,7 @@ import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
+import { invoiceStatusLabel } from "@/lib/invoice-presentation";
 import { getDb } from "@/lib/db";
 import { refundSearchHref } from "@/lib/admin-refund-search";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -376,6 +377,22 @@ function closeErrorMessage(closeError: string | undefined, kind: { refundComplet
   return lookupMessage(CLOSE_ERROR_MESSAGES, closeError && Object.hasOwn(wording, closeError) ? wording[closeError] : closeError);
 }
 
+const CHECK_VALUE_LABELS: Record<string, string> = {
+  missing: "找不到",
+  none: "無",
+  "Invalid payload": "內容格式不正確",
+  "Valid internal payment payload": "格式正確的付款資料",
+  "missing webhook vendor scope": "尚未歸屬商家",
+  "invoiceId in trusted checkout metadata": "付款資料中的帳單編號",
+  "issued or overdue while payment is not settled": "付款完成前應為待付款或已逾期",
+};
+
+/** A21-12: statuses and placeholders in the checks are shown in Chinese; ids and amounts as they are. */
+function checkValue(key: string, value: string) {
+  if (Object.hasOwn(CHECK_VALUE_LABELS, value)) return CHECK_VALUE_LABELS[value];
+  return key === "invoice_status" ? invoiceStatusLabel(value) : value;
+}
+
 function JsonBlock({ value }: { value: unknown }) {
   return (
     <pre className="max-h-[520px] overflow-auto rounded-lg bg-slate-950 p-4 text-xs leading-6 text-slate-100">
@@ -404,7 +421,7 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-semibold text-slate-950">PayUni EncryptInfo / HashInfo 診斷</h2>
             <Badge tone={data.payuni.hashInfoVerification === "pass" ? "green" : data.payuni.hashInfoVerification === "fail" ? "orange" : "gray"}>
-              {data.payuni.hashInfoVerification ?? "not_checked"}
+              {statusLabel("finance", data.payuni.hashInfoVerification ?? "not_checked")}
             </Badge>
           </div>
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -600,7 +617,7 @@ export default async function AdminBillingWebhookDetailPage({
           <p className="mt-2 font-semibold text-slate-950">{event.vendor?.name ?? "-"}</p>
         </Card>
         <Card>
-          <p className="text-sm text-slate-500">Retry</p>
+          <p className="text-sm text-slate-500">重試次數</p>
           <p className="mt-2 font-semibold text-slate-950">{event.retryCount} / {event.maxRetries}</p>
         </Card>
         <Card>
@@ -670,7 +687,7 @@ export default async function AdminBillingWebhookDetailPage({
       </div>
 
       <Card className="mt-6">
-        <h2 className="mb-4 text-lg font-semibold text-slate-950">Reconciliation Checks</h2>
+        <h2 className="mb-4 text-lg font-semibold text-slate-950">對帳檢查</h2>
         <div className="grid gap-3">
           {reconciliation.map((check) => (
             <div key={check.key} className="grid gap-3 rounded-lg border border-border p-4 md:grid-cols-[1fr_auto] md:items-start">
@@ -682,8 +699,8 @@ export default async function AdminBillingWebhookDetailPage({
                 {check.detail ? <p className="mt-2 text-sm text-slate-500">{check.detail}</p> : null}
               </div>
               <div className="text-sm text-slate-500 md:text-right">
-                <p>Expected: <span className="font-mono text-slate-800">{check.expected}</span></p>
-                <p>Actual: <span className="font-mono text-slate-800">{check.actual}</span></p>
+                <p>應為：<span className="font-mono text-slate-800">{checkValue(check.key, check.expected)}</span></p>
+                <p>目前：<span className="font-mono text-slate-800">{checkValue(check.key, check.actual)}</span></p>
               </div>
             </div>
           ))}

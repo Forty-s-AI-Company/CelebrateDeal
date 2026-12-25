@@ -237,8 +237,8 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     expect(july).toMatchObject({ status: "pending", finalAmountCents: 500 });
     const exportQuote = await enrol(t);
     const quote = await exportQuote(july.id);
-    if (payoutStatus === "paid") await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions");
-    if (payoutStatus === "void") await expect(voidPayout(t, july.id)).resolves.toBe("/affiliates/commissions");
+    if (payoutStatus === "paid") await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions?success=saved");
+    if (payoutStatus === "void") await expect(voidPayout(t, july.id)).resolves.toBe("/affiliates/commissions?success=saved");
     const settled = await payoutOf(t, JULY);
 
     const late = await sale(t, 3_000, "2026-07-31T10:00:00.000Z", source);
@@ -256,13 +256,13 @@ describe("a commission that arrives after its month was locked (A20-04)", { time
     expect(await commissionLedgerBalance(db, t.vendor.id, late.commission.id)).toBe(300);
 
     // The quote already exported for July still stands, so July can be paid.
-    if (payoutStatus === "pending") await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions");
+    if (payoutStatus === "pending") await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions?success=saved");
 
     await sale(t, 2_000, "2026-08-10T00:00:00.000Z", source);
     await lockMonth(t, AUGUST);
     const august = (await payoutOf(t, AUGUST))!;
     expect(august).toMatchObject({ status: "pending", commissionAmountCents: 500, finalAmountCents: 500, grossSalesAmountCents: 5_000 });
-    await expect(pay(t, august.id, await exportQuote(august.id))).resolves.toBe("/affiliates/commissions");
+    await expect(pay(t, august.id, await exportQuote(august.id))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(commissionOf(late.payment)).resolves.toMatchObject({ status: "paid", monthKey: AUGUST });
     await expect(db.affiliatePayout.count({ where: { vendorId: t.vendor.id } })).resolves.toBe(2);
     expect(await tenantSnapshot(other.vendor.id)).toBe(otherBefore);
@@ -458,7 +458,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
     const exportQuote = await enrol(t);
     const quote = await exportQuote(july.id);
     expect(quote.grossAmountCents).toBe(500);
-    await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions");
+    await expect(pay(t, july.id, quote)).resolves.toBe("/affiliates/commissions?success=saved");
     const paid = await payoutOf(t, JULY);
     expect(paid).toMatchObject({ status: "paid", finalAmountCents: 500 });
     await expect(commissionOf(late.payment)).resolves.toMatchObject({ status, monthKey: JULY });
@@ -488,7 +488,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
     expect(july).toMatchObject({ status: "void", finalAmountCents: 0 });
     // The state the previous code left: open at 0. The merchant can close it.
     await db.affiliatePayout.update({ where: { id: july.id }, data: { status: "pending", outcomeReason: null } });
-    await expect(voidPayout(t, july.id)).resolves.toBe("/affiliates/commissions");
+    await expect(voidPayout(t, july.id)).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(payoutOf(t, JULY)).resolves.toMatchObject({ status: "void", finalAmountCents: 0 });
     // Closing July never touched the 300 that is really owed.
     expect(await commissionLedgerBalance(db, t.vendor.id, late.commission.id)).toBe(300);
@@ -501,7 +501,7 @@ describe("a commission stranded in a locked month before this rule (A20-04)", { 
     const onTime = await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
     await lockMonth(t, JULY);
     const late = await stuckCommission(t, JULY);
-    await expect(voidPayout(t, (await payoutOf(t, JULY))!.id)).resolves.toBe("/affiliates/commissions");
+    await expect(voidPayout(t, (await payoutOf(t, JULY))!.id)).resolves.toBe("/affiliates/commissions?success=saved");
     expect(await commissionLedgerBalance(db, t.vendor.id, onTime.commission.id)).toBe(0);
     expect(await commissionLedgerBalance(db, t.vendor.id, late.commission.id)).toBe(300);
     await expect(commissionOf(late.payment)).resolves.toMatchObject({ status: "pending" });

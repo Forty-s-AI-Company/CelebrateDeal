@@ -41,5 +41,7 @@ describe("/admin/billing/stream-reconciliation", () => {
   it("renders mismatch decision controls and pending-safe submit semantics", async () => {
     const html = renderToStaticMarkup(await AdminStreamReconciliationPage({ searchParams: Promise.resolve({ status: "imported" }) }));
     expect(html).toContain("ACCEPT_INTERNAL"); expect(html).toContain("ACCEPT_PROVIDER"); expect(html).toContain("ESCALATED"); expect(html).toContain('minLength="10"'); expect(html).toContain('maxLength="500"'); expect(html).toContain('aria-busy="false"'); expect(html).toContain('role="status"'); expect(html).toContain("不會自動扣款"); expect(html).toContain("可影響未鎖定月結");
+    // A21-12: the decisions keep their stored values and read in Chinese.
+    expect(html).toContain(">採用系統帳目</option>"); expect(html).toContain(">轉交進一步處理</option>"); expect(html).not.toMatch(/>(ACCEPT_INTERNAL|ESCALATED)</);
   });
 });
