@@ -58,7 +58,7 @@ beforeEach(() => {
     { vendorId: "vendor-not-due", billingCycleDay: 10, startedAt: new Date("2026-01-01T00:00:00.000Z") },
   ]);
   mocks.vendorIdsWithSettlementMoney.mockResolvedValue([]);
-  mocks.generateSettlementForVendor.mockResolvedValue({ outcome: "created", invoiceDifference: null });
+  mocks.generateSettlementForVendor.mockResolvedValue({ outcome: "created", invoiceOutcome: "created", invoiceDifference: null });
   mocks.invoiceUpdateMany.mockResolvedValue({ count: 3 });
 });
 
@@ -72,6 +72,9 @@ describe("runBillingCycleJob", () => {
       locked: 0,
       conflicts: 0,
       terminalInvoiceConflicts: 0,
+      openInvoiceDifferences: 0,
+      voidInvoiceDifferences: 0,
+      settledWithoutInvoice: 0,
       streamReconciliationRequired: 0,
       unsupportedCurrency: 0,
       missingSubscription: 0,
@@ -81,11 +84,11 @@ describe("runBillingCycleJob", () => {
     });
 
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledOnce();
-    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-due", "2026-07", { now });
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-due", "2026-07", { now, scheduled: true });
     expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 5);
     expect(mocks.invoiceIssueAt).toHaveBeenCalledWith("2026-07", 10);
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { status: "issued", dueAt: { lt: taiwanToday } },
+      where: { status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });
@@ -98,7 +101,7 @@ describe("runBillingCycleJob", () => {
     expect(subscriptionWhere).not.toHaveProperty("vendorId");
     expect(mocks.vendorIdsWithSettlementMoney).toHaveBeenCalledExactlyOnceWith(expect.any(Object), "2026-07", undefined);
     expect(subscriptionWhere).toMatchObject({ status: { in: ["active", "ended"] }, startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") } });
-    expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", dueAt: { lt: taiwanToday } });
+    expect(mocks.invoiceUpdateMany.mock.calls[0]?.[0].where).toEqual({ status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanToday } });
   });
 
   it("limits issuing and the overdue sweep to the given vendors for internal callers", async () => {
@@ -112,7 +115,7 @@ describe("runBillingCycleJob", () => {
     });
     expect(mocks.vendorIdsWithSettlementMoney).toHaveBeenCalledWith(expect.any(Object), "2026-07", vendorIds);
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: { in: vendorIds }, status: "issued", dueAt: { lt: taiwanToday } },
+      where: { vendorId: { in: vendorIds }, status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });
@@ -126,10 +129,10 @@ describe("runBillingCycleJob", () => {
     await expect(runBillingCycleJob(now)).resolves.toMatchObject({ processed: 1, skippedNotDue: 1 });
 
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledOnce();
-    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-issue-today", "2026-07", { now });
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-issue-today", "2026-07", { now, scheduled: true });
     // The overdue sweep still only moves `issued` invoices whose deadline has passed.
     expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith({
-      where: { status: "issued", dueAt: { lt: taiwanToday } },
+      where: { status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanToday } },
       data: { status: "overdue" },
     });
   });
@@ -153,7 +156,7 @@ describe("runBillingCycleJob", () => {
     ]);
     mocks.generateSettlementForVendor
       .mockRejectedValueOnce(new mocks.BillingCycleError("locked"))
-      .mockResolvedValueOnce({ outcome: "terminal_unchanged", invoiceDifference: { totalCents: { invoice: 1, calculated: 2 } } })
+      .mockResolvedValueOnce({ outcome: "terminal_unchanged", invoiceOutcome: "kept_paid", invoiceDifference: { totalCents: { invoice: 1, calculated: 2 } } })
       .mockRejectedValueOnce(new Error("database failure"));
 
     await expect(runBillingCycleJob(now)).resolves.toMatchObject({

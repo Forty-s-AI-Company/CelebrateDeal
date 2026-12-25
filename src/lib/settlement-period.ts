@@ -2,7 +2,7 @@ import type { Prisma, Settlement } from "@prisma/client";
 
 import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
-import { isSettlementRevenuePayment, SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
+import { isSettlementRevenuePayment, SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere, utcMonthKey } from "@/lib/settlement-month-scope";
 import { platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import {
   OVERSOLD_RECONCILIATION_EVENT_PREFIX,
@@ -34,9 +34,7 @@ type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" 
 
 export const NEGATIVE_BALANCE_CARRY_FORWARD = "negative_balance_carry_forward";
 
-export function settlementMonthKeyOf(date: Date) {
-  return date.toISOString().slice(0, 7);
-}
+export const settlementMonthKeyOf = utcMonthKey;
 
 export function nextSettlementMonthKey(monthKey: string) {
   const [year, month] = monthKey.split("-").map((part) => Number.parseInt(part, 10));

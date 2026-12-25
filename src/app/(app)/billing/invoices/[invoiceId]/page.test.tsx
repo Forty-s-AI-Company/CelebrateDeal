@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/csrf", () => ({ getCsrfToken: mocks.getCsrfToken }));
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: async () => () => true }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     invoice: { findFirst: mocks.invoiceFindFirst },
@@ -104,6 +105,21 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).toContain(title);
     expect(html).toContain(label);
     expect(html).toContain("尚未付款");
+  });
+
+  it("explains a month whose fee the plan checkout collected, and a void invoice that needs no payment (A21-01)", async () => {
+    const render = async (data: object) => {
+      mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, ...data });
+      return renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }) }));
+    };
+    const charged = await render({ status: "issued", paidAt: null });
+    expect(charged).not.toContain("本月月費已在選方案時付清");
+    expect(charged).not.toContain("已作廢");
+    await expect(render({ status: "issued", paidAt: null, monthlyFeeCents: 0 })).resolves.toContain("本月月費已在選方案時付清。");
+
+    const voided = await render({ status: "void", paidAt: null });
+    expect(voided).toContain("這張帳單已作廢，不用付款");
+    expect(voided).not.toContain("建立付款交易");
   });
 
   it("offers no second payment while a collected one needs platform finance (A21-02)", async () => {

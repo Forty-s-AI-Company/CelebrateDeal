@@ -1,11 +1,13 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutIdempotencyStorageKey,
   readCheckoutRecoveryRecord,
+  REPURCHASE_CONFIRMATION_TTL_MS,
   saveCheckoutRecoveryRecord,
+  saveRepurchaseConfirmation,
 } from "@/lib/checkout-idempotency";
 
 vi.mock("@/components/commerce-checkout-form", () => ({
@@ -240,6 +242,121 @@ describe("CommerceCheckoutEntry", () => {
       await openElsewhere({ ok: false, status: 404, json: async () => ({}) });
       expect(container.querySelector('[data-recovery="false"]')).not.toBeNull();
     });
+  });
+
+  describe("after confirming the repurchase on the result page or the order list (A21-06 M7)", () => {
+    const nextKey = "223e4567-e89b-82d3-a456-426614174000";
+    const otherKey = "323e4567-e89b-42d3-a456-426614174000";
+    const order = { vendorId: "vendor-1", productId: "product-1", idempotencyKey: key };
+    const allowed = { ok: false, status: 409, json: async () => ({ error: "x", code: "PAYMENT_CONFIRMING", repurchaseAllowed: true, repurchaseKey: nextKey }) };
+    const notFound = { ok: false, status: 404, json: async () => ({}) };
+    const asked = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).idempotencyKey);
+    const markers = () => Object.keys(window.sessionStorage).filter((name) => name.startsWith("celebratedeal:checkout-repurchase:"));
+    async function open({ saved = key as string | null, responses, strict = false, props = {} }: { saved?: string | null; responses: unknown[]; strict?: boolean; props?: { recoveryOnly?: boolean } }) {
+      if (saved) window.sessionStorage.setItem(checkoutIdempotencyStorageKey("vendor-1", "product-1"), saved);
+      const fetchMock = vi.fn();
+      for (const response of responses) fetchMock.mockResolvedValueOnce(response);
+      vi.stubGlobal("fetch", fetchMock);
+      const current = { ...product, ...props };
+      const page = <CommerceCheckoutEntry current={current} />;
+      await act(async () => { root.render(strict ? <StrictMode>{page}</StrictMode> : page); });
+      return fetchMock;
+    }
+    const form = () => container.querySelector('[data-recovery="false"]');
+
+    it.each([["the tab that made the order", key], ["a tab that never saw it", null]])("opens the form without asking the same question again in %s", async (_label, saved) => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      const fetchMock = await open({ saved, responses: [allowed, notFound] });
+      expect(form()).not.toBeNull();
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+      // The server was asked about the old order now, then whether another tab already replaced it.
+      expect(asked(fetchMock)).toEqual([key, nextKey]);
+      expect(savedKey()).toBe(nextKey);
+      expect(markers()).toEqual([]);
+    });
+
+    it("works when React mounts the page twice", async () => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      await open({ responses: [allowed, allowed, notFound], strict: true });
+      expect(form()).not.toBeNull();
+      expect(savedKey()).toBe(nextKey);
+    });
+
+    it.each([
+      ["the order was just paid", finished, "可能已付款完成", "確認後開始新訂單"],
+      ["a payment is on its way", confirming(false), "請先不要重複付款", undefined],
+    ])("shows the order instead of a form when %s", async (_label, response, text, action) => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      await open({ responses: [response] });
+      expect(form()).toBeNull();
+      expect(container.textContent).toContain(text);
+      if (action) expect(buttonNamed(action)).toBeTruthy();
+      else expect(container.querySelector("button")).toBeNull();
+      expect(savedKey()).toBe(key);
+      expect(markers()).toEqual([]);
+    });
+
+    it("counts once: a reload asks again", async () => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      await open({ responses: [allowed, { ok: false, status: 503, json: async () => ({}) }] });
+      // The second question got no answer: nothing was started and the old order is kept.
+      expect(container.textContent).toContain("暫時無法確認原訂單");
+      expect(savedKey()).toBe(key);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(allowed));
+      await act(async () => { buttonNamed("重新檢查付款狀態")!.click(); });
+      expect(form()).toBeNull();
+      expect(buttonNamed("我確定還沒付款，重新購買")).toBeTruthy();
+    });
+
+    it("survives a first lookup without an answer", async () => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      await open({ saved: null, responses: [{ ok: false, status: 503, json: async () => ({}) }, allowed, notFound] });
+      expect(container.textContent).toContain("暫時無法確認原訂單");
+      await act(async () => { buttonNamed("重新檢查付款狀態")!.click(); });
+      expect(form()).not.toBeNull();
+      expect(savedKey()).toBe(nextKey);
+    });
+
+    it.each([
+      ["another order", { ...order, idempotencyKey: otherKey }, 0],
+      ["this order, long ago", order, REPURCHASE_CONFIRMATION_TTL_MS],
+      ["this order, in the future", order, -60_000],
+    ])("asks as usual after confirming %s", async (_label, confirmed, age) => {
+      saveRepurchaseConfirmation(window.sessionStorage, confirmed, Date.now() - age);
+      const fetchMock = await open({ responses: [allowed] });
+      expect(form()).toBeNull();
+      expect(buttonNamed("我確定還沒付款，重新購買")).toBeTruthy();
+      expect(asked(fetchMock)).toEqual([key]);
+      expect(markers()).toEqual([]);
+    });
+
+    it("lets no address skip the question", async () => {
+      window.history.replaceState({}, "", `/checkout/vendor-1/product-1?resume=1&repurchase=1&confirmed=1&repurchaseKey=${nextKey}`);
+      await open({ responses: [allowed] });
+      expect(form()).toBeNull();
+      expect(buttonNamed("我確定還沒付款，重新購買")).toBeTruthy();
+    });
+
+    it("starts nothing without stock and keeps the order", async () => {
+      saveRepurchaseConfirmation(window.sessionStorage, order, Date.now());
+      await open({ responses: [allowed], props: { recoveryOnly: true } });
+      expect(container.querySelector("[data-recovery]")).toBeNull();
+      expect(container.textContent).toContain("目前沒有庫存");
+      expect(savedKey()).toBe(key);
+    });
+
+    it.each([["is still payable", { ok: true, status: 200, json: async () => ({ vendorId: "vendor-1", productId: "product-1", productName: "原商品", fulfillmentType: "digital", customCheckoutFields: [],
+      priceCents: 1200, currency: "TWD", initialOrderBumpSelected: false }) }, "已找到原本的待付款訂單"], ["is over", finished, "可能已付款完成"]])(
+      "shows the replacement another tab already made when it %s, from the button on this page too", async (_label, replacement, text) => {
+        const fetchMock = await open({ responses: [allowed, allowed, replacement] });
+        await act(async () => { buttonNamed("我確定還沒付款，重新購買")!.click(); });
+        await act(async () => { buttonNamed("還沒付款，重新購買")!.click(); });
+        expect(asked(fetchMock)).toEqual([key, key, nextKey]);
+        expect(form()).toBeNull();
+        expect(container.textContent).toContain(text);
+        expect(savedKey()).toBe(nextKey);
+        expect(readCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname)).toMatchObject({ idempotencyKey: nextKey });
+      });
   });
 
   it("gives up a lookup that never answers and starts no new order (review n-4)", async () => {

@@ -4,9 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   invoiceFindMany: vi.fn(),
+  planFeePrepaidReader: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: mocks.planFeePrepaidReader }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({ invoice: { findMany: mocks.invoiceFindMany } }),
 }));
@@ -40,6 +42,7 @@ beforeEach(() => {
     vendor: { betaFeatureGrants: ["billing"], id: "vendor-current", name: "賀成交測試商店" },
   });
   mocks.invoiceFindMany.mockResolvedValue([invoice]);
+  mocks.planFeePrepaidReader.mockResolvedValue(() => false);
 });
 
 describe("/billing/invoices route", () => {
@@ -51,6 +54,18 @@ describe("/billing/invoices route", () => {
     expect(html).toContain("2026年8月12日");
     expect(html).not.toContain("2026年8月12日 上午8:00");
     expect(html).not.toMatch(/2026年8月12日\s*[上下]午/);
+  });
+
+  it("lists a void invoice without adding it up, and explains a prepaid month (A21-01)", async () => {
+    mocks.planFeePrepaidReader.mockResolvedValue(({ monthKey }: { monthKey: string }) => monthKey === "2026-06");
+    mocks.invoiceFindMany.mockResolvedValue([invoice, { ...invoice, id: "void", status: "void", totalCents: 77_700 }, { ...invoice, id: "prepaid", monthKey: "2026-06", monthlyFeeCents: 0 }]);
+
+    const html = renderToStaticMarkup(await BillingInvoicesPage());
+
+    expect(html).toContain("已作廢");
+    expect(html).toMatch(/累計帳單金額<\/p><p[^>]*>NT\$200</u);
+    expect(html.match(/本月月費已在選方案時付清。/gu)).toHaveLength(1);
+    expect(mocks.planFeePrepaidReader).toHaveBeenCalledWith(expect.any(Object), "vendor-current");
   });
 
   it("shows an unset deadline as 未設定", async () => {

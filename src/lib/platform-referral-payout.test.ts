@@ -39,11 +39,11 @@ const db = {
 import {
   createPlatformReferralPayoutBatch,
   platformReferralPayoutBalance,
-  platformReferralPayoutMonthEnded,
   syncPlatformReferralPayoutsForMonth,
   voidPlatformReferralPayout,
   type PlatformReferralPayoutDb,
 } from "@/lib/platform-referral-payout";
+import { settlementMonthEnded } from "@/lib/settlement-period";
 
 const typedDb = db as unknown as PlatformReferralPayoutDb;
 const basePayout = {
@@ -164,9 +164,9 @@ describe("platform referral payout read model", () => {
   });
 
   it("batches only a month that is over in UTC", async () => {
-    expect(platformReferralPayoutMonthEnded("2026-07", new Date("2026-07-31T23:59:59.999Z"))).toBe(false);
-    expect(platformReferralPayoutMonthEnded("2026-07", new Date("2026-08-01T00:00:00.000Z"))).toBe(true);
-    expect(platformReferralPayoutMonthEnded("2026-12", new Date("2027-01-01T00:00:00.000Z"))).toBe(true);
+    expect(settlementMonthEnded("2026-07", new Date("2026-07-31T23:59:59.999Z"))).toBe(false);
+    expect(settlementMonthEnded("2026-07", new Date("2026-08-01T00:00:00.000Z"))).toBe(true);
+    expect(settlementMonthEnded("2026-12", new Date("2027-01-01T00:00:00.000Z"))).toBe(true);
     await expect(createPlatformReferralPayoutBatch(typedDb, {
       monthKey: "2026-07", batchNumber: "PRP-202607-001", batchDate: new Date("2026-07-31"), now: new Date("2026-07-31T23:59:59.999Z"),
     })).rejects.toMatchObject({ code: "month_not_ended" });

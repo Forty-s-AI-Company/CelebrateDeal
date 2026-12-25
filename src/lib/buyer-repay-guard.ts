@@ -58,6 +58,8 @@ export type BuyerRepay = {
   decision: BuyerRepayDecision;
   /** The product's checkout, only for a `confirming_window` order without a credit; null means: do not offer it. */
   repurchaseHref: string | null;
+  /** The order that checkout replaces, given together with the href (A21-06 M7). The browser hands it to the checkout page, which asks the server again. */
+  repurchaseOrder?: { vendorId: string; productId: string; idempotencyKey: string };
 };
 
 export function isRepayConfirming(repay: BuyerRepay | undefined) {
@@ -111,6 +113,7 @@ const repayOrderSelect = {
   vendorId: true,
   status: true,
   createdAt: true,
+  checkoutIdempotencyKey: true,
   events: { where: { eventType: COMMERCE_ORDER_OVERSOLD_EVENT_TYPE }, take: 1, select: { id: true } },
   items: { orderBy: { lineIndex: "asc" }, take: 1, select: { productId: true } },
   postPurchaseCreditReceived: { select: { id: true } },
@@ -194,10 +197,13 @@ function checkoutClosedAt(order: RepayOrder) {
  * while anything says they paid, and never for a credited order: it must not
  * fall back to a full-price checkout.
  */
-function repurchaseHref(order: RepayOrder, decision: BuyerRepayDecision) {
+function repurchase(order: RepayOrder, decision: BuyerRepayDecision): Pick<BuyerRepay, "repurchaseHref" | "repurchaseOrder"> {
   const productId = order.items[0]?.productId;
-  if (decision !== "confirming_window" || order.postPurchaseCreditReceived || !productId) return null;
-  return `/checkout/${encodeURIComponent(order.vendorId)}/${encodeURIComponent(productId)}`;
+  if (decision !== "confirming_window" || order.postPurchaseCreditReceived || !productId) return { repurchaseHref: null };
+  return {
+    repurchaseHref: `/checkout/${encodeURIComponent(order.vendorId)}/${encodeURIComponent(productId)}`,
+    repurchaseOrder: { vendorId: order.vendorId, productId, idempotencyKey: order.checkoutIdempotencyKey },
+  };
 }
 
 /**
@@ -231,7 +237,7 @@ export async function loadPendingCheckoutHold(db: DecisionDb, { vendorId, id }: 
   if ((await loadPaymentEvidence(db, [payment], now)).awaitingPaidOutcome(payment.id)) return evidence;
   // Same instant as the release job's own condition, so the answer does not depend on when that job runs.
   if (checkoutClosedAt(order) > now) return null;
-  return { decision: "confirming_window", repurchaseHref: repurchaseHref(order, "confirming_window") };
+  return { decision: "confirming_window", ...repurchase(order, "confirming_window") };
 }
 
 async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Date) {
@@ -257,7 +263,7 @@ async function loadDecisions(db: DecisionDb, refs: readonly OrderRef[], now: Dat
         || (reconciliation?.status === "closed" && reconciliation.lastOutcome === "provider_expired"))),
       checkoutClosedAt: checkoutClosedAt(row),
     }, now);
-    decisions.set(row.id, { decision, repurchaseHref: repurchaseHref(row, decision) });
+    decisions.set(row.id, { decision, ...repurchase(row, decision) });
   }
   return decisions;
 }

@@ -5,10 +5,12 @@ import { Badge, Card, PageHeader } from "@/components/ui";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { payInvoiceAction } from "@/app/actions/invoice-actions";
+import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { requireVendorFinance } from "@/lib/auth";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
+import { planFeePrepaidReader } from "@/lib/plan-fee-month";
 import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
@@ -111,6 +113,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
     ? "已收到這張帳單的一筆款項，但金額或帳單狀態不符，需要平台處理。平台已收到通知，處理完成前請不要重複付款。"
     : paymentErrors[paymentErrorCode] ?? null;
 
+  const planFeePrepaid = invoice.monthlyFeeCents === 0 && (await planFeePrepaidReader(db, vendor.id))(invoice);
   const isReceipt = invoice.status === "paid";
   const title = isReceipt ? "付款收據" : "帳單明細";
   const lineItems = [
@@ -184,6 +187,8 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
               </tbody>
             </table>
           </div>
+          {planFeePrepaid ? <PlanFeePrepaidNote /> : null}
+          {invoice.status === "void" ? <p className="mt-3 text-sm text-slate-700">這張帳單已作廢，不用付款；以上是開立時的金額。</p> : null}
         </section>
 
         <section className="ml-auto grid max-w-sm gap-2 border-t border-border pt-5 text-sm">

@@ -5,9 +5,11 @@ const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   settlementFindMany: vi.fn(),
   queryRaw: vi.fn(),
+  planFeePrepaidReader: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: mocks.planFeePrepaidReader }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({ settlement: { findMany: mocks.settlementFindMany }, $queryRaw: mocks.queryRaw }),
 }));
@@ -40,6 +42,7 @@ beforeEach(() => {
   mocks.requireVendorFinance.mockResolvedValue({ vendor: currentVendor });
   mocks.settlementFindMany.mockResolvedValue([settlement]);
   mocks.queryRaw.mockResolvedValue([]);
+  mocks.planFeePrepaidReader.mockResolvedValue(() => false);
 });
 
 describe("/billing/settlements route", () => {
@@ -60,6 +63,13 @@ describe("/billing/settlements route", () => {
     expect(html).toContain("已鎖單");
     expect(html).toContain("已連結出款批次");
     expect(html).toContain("$2,343");
+  });
+
+  it("says that the plan checkout already collected the month's fee (A21-01)", async () => {
+    await expect(BillingSettlementsPage().then(renderToStaticMarkup)).resolves.not.toContain("本月月費已在選方案時付清");
+    mocks.planFeePrepaidReader.mockResolvedValue(({ monthKey }: { monthKey: string }) => monthKey === "2026-07");
+    await expect(BillingSettlementsPage().then(renderToStaticMarkup)).resolves.toContain("本月月費已在選方案時付清。");
+    expect(mocks.planFeePrepaidReader).toHaveBeenLastCalledWith(expect.any(Object), currentVendor.id);
   });
 
   it("says which payments of an earlier, locked month a settlement includes (A20-11)", async () => {

@@ -8,6 +8,7 @@ import { RichTextEditor } from "@/components/rich-text-editor";
 import { SideDrawer } from "@/components/side-drawer";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { formatTwd } from "@/lib/format";
+import { PAYUNI_MAX_TRADE_AMOUNT_CENTS } from "@/lib/payment-providers/payuni-amount";
 import {
   LIVE_QUICK_FORM_LIMITS,
   LIVE_QUICK_PRODUCT_LIMITS,
@@ -515,7 +516,7 @@ export function ProductQuickCreateDrawer({
           type="number"
           placeholder="例如 1290"
           defaultValue=""
-          hint={`平台結帳只收新台幣，請填整數元，不含小數點與逗號；上限 ${formatTwd(LIVE_QUICK_PRODUCT_LIMITS.priceMax * 100)}。`}
+          hint={`平台結帳只收新台幣，請填整數元，不含小數點與逗號；上限 ${formatTwd(LIVE_QUICK_PRODUCT_LIMITS.priceMax * 100)}。超過單筆線上付款上限 ${formatTwd(PAYUNI_MAX_TRADE_AMOUNT_CENTS)} 時仍可建立，但買家無法付款。`}
           error={errors.price}
           disabled={pending}
         />
