@@ -107,6 +107,7 @@ const mocks = vi.hoisted(() => ({
   getPaymentProvider: vi.fn(),
   submitSettlementAdjustment: vi.fn(),
   inventoryReservationFindUnique: vi.fn(),
+  platformReferralCommissionFindUnique: vi.fn(),
   settlementAdjustmentRequestFindMany: vi.fn(),
   settlementAdjustmentRequestUpdateMany: vi.fn(),
   approveSettlementAdjustment: vi.fn(),
@@ -911,6 +912,7 @@ beforeEach(() => {
   mocks.dispatchLiveStartedLineNotificationsSafely.mockResolvedValue(undefined);
   mocks.isAllowedSmokeTestRecipient.mockReturnValue(true);
   mocks.inventoryReservationFindUnique.mockResolvedValue(null);
+  mocks.platformReferralCommissionFindUnique.mockResolvedValue(null);
   mocks.settlementAdjustmentRequestFindMany.mockResolvedValue([]);
   mocks.settlementAdjustmentRequestUpdateMany.mockResolvedValue({ count: 1 });
   mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
@@ -959,6 +961,8 @@ beforeEach(() => {
     },
     // F-045 (review m-3): the shared post-refund hook reads the inventory reservation.
     inventoryReservation: { findUnique: mocks.inventoryReservationFindUnique },
+    // A21-03: a refund looks up the payment's platform referral commission; these payments have none.
+    platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
     interactionEvent: {
       create: mocks.interactionEventCreate,
       deleteMany: mocks.interactionEventDeleteMany,
@@ -5917,9 +5921,11 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
     mocks.refundRecordCount.mockResolvedValueOnce(1);
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(mocks.refundRecordCount).toHaveBeenCalledWith({
       where: { vendorId: transaction.vendorId, paymentTransactionId: transaction.id, providerEventId: "trade-123", id: { not: "refund-1" } },
@@ -5939,9 +5945,11 @@ describe("refundPaymentTransactionAction", () => {
     mocks.findUnique.mockResolvedValue(payUniTransaction);
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(mocks.refundRecordCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({ status: "pending", paymentTransactionId: transaction.id }),
@@ -6098,14 +6106,18 @@ describe("refundPaymentTransactionAction", () => {
         },
         // F-045: the shared post-refund hook reads the inventory reservation.
         inventoryReservation: { findUnique: vi.fn().mockResolvedValue(null) },
+        // A21-03: a refund looks up the payment's platform referral commission; this payment has none.
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
       });
       if (transactionAttempts === 2) throw Object.assign(new Error("serialization failure"), { code: "P2034" });
       return result;
     });
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(transactionAttempts).toBe(3);
     expect(providerRefund).toHaveBeenCalledTimes(1);
@@ -7859,6 +7871,9 @@ describe("FIN-07 refund reconciliation closure", () => {
 
   it("keeps the provider-confirmed reservation pending when in-transaction audit fails", async () => {
     mocks.refundRecordAggregate.mockReset();
+    // The complete transaction double, so the completion really reaches the audit write.
+    const runInFullTransaction = mocks.transaction.getMockImplementation()!;
+    const auditLogCreate = vi.fn().mockRejectedValue(new Error("audit persistence failed"));
     mocks.transaction.mockReset();
     mocks.writeAuditLog.mockReset();
     const payUniTransaction = { ...transaction, providerName: "payuni", providerTradeNo: "trade-123" };
@@ -7875,7 +7890,8 @@ describe("FIN-07 refund reconciliation closure", () => {
       transactionAttempts += 1;
       let stagedRefundStatus = committedRefundStatus;
       let stagedTransactionStatus = committedTransactionStatus;
-      const result = await callback({
+      const result = await runInFullTransaction((tx: Record<string, object>) => callback({
+        ...tx,
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async () => {
@@ -7884,14 +7900,12 @@ describe("FIN-07 refund reconciliation closure", () => {
           },
         },
         refundRecord: {
-          aggregate: mocks.refundRecordAggregate,
+          ...tx.refundRecord,
           create: async () => ({ id: "refund-1" }),
           update: async () => { stagedRefundStatus = "processed"; return { id: "refund-1", status: stagedRefundStatus }; },
         },
-        auditLog: {
-          create: async () => { throw new Error("audit persistence failed"); },
-        },
-      });
+        auditLog: { create: auditLogCreate },
+      }));
       committedRefundStatus = stagedRefundStatus;
       committedTransactionStatus = stagedTransactionStatus;
       return result;
@@ -7901,6 +7915,7 @@ describe("FIN-07 refund reconciliation closure", () => {
       exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
     expect(transactionAttempts).toBe(2);
+    expect(auditLogCreate).toHaveBeenCalledOnce();
     expect(providerRefund).toHaveBeenCalledOnce();
     expect(committedRefundStatus).toBe("pending");
     expect(committedTransactionStatus).toBe("paid");

@@ -41,6 +41,12 @@ async function run(action: (form: FormData) => Promise<unknown>, fields: Record<
   return error.message.replace("redirect:/admin/billing/platform-referral-payouts", "");
 }
 
+/** A long-finished month no other test has used (years 0100-0999; platform-referral-payout.db.test.ts uses 1000-1999). */
+async function ownMonth(): Promise<string> {
+  const monthKey = `${String(randomInt(100, 1000)).padStart(4, "0")}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+  return await db.platformReferralCommission.count({ where: { monthKey } }) === 0 ? monthKey : ownMonth();
+}
+
 /** A referrer with one paid NT$100 plan payment and its NT$10 commission. */
 async function referrer(monthKey: string) {
   const key = randomUUID();
@@ -76,7 +82,7 @@ const audits = (targetId: string) => db.auditLog.findMany({ where: { targetId },
 
 describe("platform referral payout actions after a refund (A21-03)", () => {
   it("refuses the old amount, recalculates, and pays the new one", async () => {
-    const monthKey = `${randomInt(1000, 2000)}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+    const monthKey = await ownMonth();
     const changed = await referrer(monthKey);
     const untouched = await referrer(monthKey);
     expect(await run(createPlatformReferralPayoutBatchAction, batchForm(monthKey))).toBe("");
@@ -105,7 +111,7 @@ describe("platform referral payout actions after a refund (A21-03)", () => {
   });
 
   it("records the skipped payouts with the next batch, and refuses the current month", async () => {
-    const monthKey = `${randomInt(1000, 2000)}-${String(randomInt(1, 13)).padStart(2, "0")}`;
+    const monthKey = await ownMonth();
     const first = await referrer(monthKey);
     await run(createPlatformReferralPayoutBatchAction, batchForm(monthKey));
     await first.refund(10_000);
