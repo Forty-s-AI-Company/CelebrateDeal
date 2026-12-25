@@ -157,8 +157,11 @@ describe("/admin/billing/payouts route", () => {
     expect(html).toContain("重新下載整批（2 筆）");
     // The refusal names them at the top as well; an unknown batch in the address names nothing.
     expect(html).toContain("再下載整批會重複的項目（1 筆）");
+    expect(html).toContain('href="#batch-batch-1"');
+    expect(html).toContain('id="batch-batch-1"');
     const unknown = renderToStaticMarkup(await AdminBillingPayoutsPage({ searchParams: Promise.resolve({ error: "confirm_repeat", batch: "<script>" }) }));
     expect(unknown).not.toContain("再下載整批會重複的項目");
+    expect(unknown).not.toContain("查看批次");
     expect(unknown).not.toContain("&lt;script");
   });
 

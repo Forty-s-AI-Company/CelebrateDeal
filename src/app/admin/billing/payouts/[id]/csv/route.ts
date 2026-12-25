@@ -26,10 +26,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     actor: member,
   });
   if (file.status === "missing") return NextResponse.json({ error: "Not found" }, { status: 404 });
-  if (file.status !== "ready") {
-    const batchId = encodeURIComponent(id);
-    redirect(`/admin/billing/payouts?error=${file.status}&batch=${batchId}#batch-${batchId}`);
-  }
+  // No #fragment: the explanation is at the top of the page and links to the batch.
+  if (file.status !== "ready") redirect(`/admin/billing/payouts?error=${file.status}&batch=${encodeURIComponent(id)}`);
 
   return new NextResponse(`${CSV_UTF8_BOM}${file.csv}`, {
     headers: csvDownloadHeaders(csvAttachmentFilename(file.batchNumber, "payout")),

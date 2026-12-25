@@ -61,7 +61,8 @@ export default async function AdminBillingPayoutsPage({
   const operatorIds = [...new Set([...plans.values()].flatMap((plan) => plan.lastDownload?.actorId ?? []))];
   const operators = operatorIds.length > 0 ? await db.user.findMany({ where: { id: { in: operatorIds } }, select: { id: true, name: true } }) : [];
   // The address only picks which batch the message is about; everything shown is read above.
-  const refusedRepeats = requestedBatchId ? plans.get(requestedBatchId)?.repeated ?? [] : [];
+  const refusedBatch = batches.find((batch) => batch.id === requestedBatchId);
+  const refusedRepeats = refusedBatch ? plans.get(refusedBatch.id)!.repeated : [];
 
   return (
     <>
@@ -79,6 +80,7 @@ export default async function AdminBillingPayoutsPage({
               <PayoutItemNames items={refusedRepeats} />
             </>
           ) : null}
+          {refusedBatch ? <a href={`#batch-${refusedBatch.id}`} className="inline-flex min-h-11 items-center font-semibold underline">查看批次 {refusedBatch.batchNumber}</a> : null}
         </div>
       ) : null}
       {result === "item_cancelled" ? (

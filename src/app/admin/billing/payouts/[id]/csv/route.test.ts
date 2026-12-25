@@ -109,7 +109,7 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
 
     await expect(GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${seen}`), {
       params: Promise.resolve({ id: batch.id }),
-    })).rejects.toThrow(/^redirect:\/admin\/billing\/payouts\?error=nothing_to_transfer&batch=batch-1#batch-batch-1$/u);
+    })).rejects.toThrow(/^redirect:\/admin\/billing\/payouts\?error=nothing_to_transfer&batch=batch-1$/u);
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 

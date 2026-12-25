@@ -115,7 +115,7 @@ async function offered(batchId: string) {
 const download = async (batchId: string) => get((await offered(batchId)).needed ?? csvPath(batchId));
 const accountsIn = async (response: Response) => (await response.text()).split("\n").slice(1).map((line) => line.split(",")[4]!.replaceAll('"', "")).sort();
 const downloadAudits = (batchId: string) => db.auditLog.findMany({ where: { action: "download_payout_csv", targetId: batchId }, orderBy: { createdAt: "asc" } });
-const back = (error: string, batchId: string) => `${PAYOUTS}?error=${error}&batch=${batchId}#batch-${batchId}`;
+const back = (error: string, batchId: string) => `${PAYOUTS}?error=${error}&batch=${batchId}`;
 
 /** A batch of these merchants with each item at the given status, through the real actions. */
 async function batchWith(states: Array<[Merchant, "pending" | "paid" | "failed" | "retrying"]>) {
