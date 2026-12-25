@@ -6,6 +6,7 @@ import {
   emptySummary,
   finish,
   flagManualReview,
+  PAYMENT_RECONCILE_MAX_AGE_MS,
   PAYMENT_RECONCILE_PROVIDER,
   PAYMENT_RECONCILE_QUERY_TIMEOUT_MS,
   pendingPaymentReconcileAdapter,
@@ -115,10 +116,21 @@ async function closeAndReport({ db, input }: Work, reason: UnpaidPlatformPayment
 }
 
 /**
+ * Whether finance's answer lets the merchant start over although the provider
+ * still reports a trade: the money was refunded, or the capture was cancelled
+ * at the provider and finance confirmed that nothing was collected. That
+ * answer never releases a real collection, such as one of another amount.
+ */
+function settledByFinance(review: { reason: string }, closedAs: string | null) {
+  return closedAs === manualReconciliationCloseResolution("refunded_at_provider")
+    || (review.reason === "capture_cancelled" && closedAs === manualReconciliationCloseResolution("provider_not_collected"));
+}
+
+/**
  * Sends the payment to platform finance once. While that work item is open
  * nothing new is recorded. After finance closed it, the merchant may start
- * over, unless the provider still reports a collection that finance did not
- * close as refunded: then it goes back on the queue.
+ * over, unless the provider still reports a trade that finance's answer does
+ * not settle: then it goes back on the queue.
  */
 async function reviewOrRetry(work: Work, review: Parameters<typeof flagManualReview>[2]): Promise<StalePlatformPaymentOutcome> {
   const { db, payment, context } = work;
@@ -128,7 +140,7 @@ async function reviewOrRetry(work: Work, review: Parameters<typeof flagManualRev
   });
   if (event && event.vendorId === payment.vendorId) {
     if (event.status === MANUAL_RECONCILIATION_STATUS) return "manual_review";
-    if (!review.hold || event.errorMessage === manualReconciliationCloseResolution("refunded_at_provider")) return closeAndReport(work, "reviewed_by_finance");
+    if (!review.hold || settledByFinance(review, event.errorMessage)) return closeAndReport(work, "reviewed_by_finance");
   }
   await flagManualReview(context, payment, review);
   return "manual_review";
@@ -176,7 +188,13 @@ async function handleResult(work: Work, result: PendingPaymentQueryResult, provi
       await finish(context, "active", "provider_pending", { providerTradeSeen: true });
       const unpaid = UNPAID_TRADE_STATUSES.includes(result.tradeStatus ?? "");
       const abandoned = now.getTime() - payment.createdAt.getTime() >= PLATFORM_CHECKOUT_ABANDONED_MS;
-      return unpaid && abandoned ? closeAndReport(work, "abandoned_unpaid") : "confirming";
+      if (!unpaid || !abandoned) return "confirming";
+      const outcome = await closeAndReport(work, "abandoned_unpaid");
+      // Past the reconciler's window nothing asks again; an active row would
+      // only become a `window_expired` work item for a payment closed here.
+      const pastWindow = now.getTime() - payment.createdAt.getTime() >= PAYMENT_RECONCILE_MAX_AGE_MS;
+      if (outcome === "retry" && pastWindow) await finish(context, "closed", "provider_pending");
+      return outcome;
     }
     case "manual_reconciliation":
       return reviewOrRetry(work, {

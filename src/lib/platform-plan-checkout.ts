@@ -16,6 +16,7 @@ import {
 } from "@/lib/payment-providers/types";
 import {
   capturePlatformReferralAttribution,
+  FAILED_PLATFORM_SUBSCRIPTION_STATUS,
   PLATFORM_REFERRAL_COOKIE,
   unpaidPlatformReferralClickId,
 } from "@/lib/platform-referral";
@@ -416,15 +417,26 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           orderBy: { startedAt: "desc" },
         });
 
-        if (activeSubscriptions.length === 1 && activeSubscriptions[0]?.planId === plan.id) {
+        const currentSubscription = activeSubscriptions[0];
+        if (activeSubscriptions.length === 1 && currentSubscription?.planId === plan.id) {
+          // A21-02: the merchant stays on this plan. A later selection whose
+          // payment failed or was closed as abandoned is given up as well, so
+          // money that still arrives for it goes to platform finance instead
+          // of switching the plan. An earlier one never switches it back.
           await tx.vendorSubscription.updateMany({
-            where: { vendorId: vendor.id, status: "pending_payment" },
+            where: {
+              vendorId: vendor.id,
+              OR: [
+                { status: "pending_payment" },
+                { status: FAILED_PLATFORM_SUBSCRIPTION_STATUS, createdAt: { gt: currentSubscription.createdAt } },
+              ],
+            },
             data: { status: PLATFORM_SUBSCRIPTION_SUPERSEDED_STATUS, endedAt: selectedAt },
           });
           return {
             outcome: "current" as const,
             plan,
-            subscription: activeSubscriptions[0],
+            subscription: currentSubscription,
             transaction: null,
           };
         }

@@ -90,7 +90,8 @@ export type ManualReconciliationCloseResult =
   }
   /**
    * A9-01: `refund_in_progress`: an oversold payment closed as refunded at the
-   * provider still has a platform refund waiting for PayUni. `note_required`:
+   * provider, or (A21-02) a plan or invoice payment that was not used, still
+   * has a platform refund waiting for PayUni. `note_required`:
    * that close has no note (PayUni refund number or date). Nothing was written.
    */
   | { status: "already_closed" | "not_found" | "not_pending" | "reason_not_allowed" | "refund_in_progress" | "note_required" };
@@ -250,6 +251,25 @@ function providerRefundTarget(
 }
 
 /**
+ * Whether a platform refund that still waits for PayUni keeps this event open.
+ * An unused plan or invoice payment closes by itself once that refund is
+ * booked (A21-02), so no reason fits before. A duplicate capture is about the
+ * second trade, which a platform refund never returns.
+ */
+async function platformRefundBlocksClose(
+  tx: Prisma.TransactionClient,
+  event: { eventId: string; payload: Prisma.JsonValue },
+  transaction: { id: string; vendorId: string } | null,
+  providerRefundPayment: ReturnType<typeof providerRefundTarget>,
+) {
+  const reason = platformPaymentWorkItemReason(event);
+  const refunded = providerRefundPayment ?? (transaction && reason && reason !== "duplicate_capture"
+    ? { vendorId: transaction.vendorId, paymentTransactionId: transaction.id }
+    : null);
+  return refunded !== null && await oversoldPaymentHasPendingRefund(tx, refunded);
+}
+
+/**
  * A9-01 review MINOR-4: closing an oversold work item as refunded at the
  * provider books a refund, so the note (the PayUni refund number or the
  * refund date) is required to reconcile it later. A21-02: so is it for the
@@ -340,7 +360,7 @@ export async function closeManualReconciliationEvent(input: {
     const transaction = await findReconciledTransaction(tx, event);
     // A9-01: "refunded at the provider" on an oversold work item books that refund.
     const providerRefundPayment = providerRefundTarget(event, transaction, input.reason);
-    if (providerRefundPayment && await oversoldPaymentHasPendingRefund(tx, providerRefundPayment)) {
+    if (await platformRefundBlocksClose(tx, event, transaction, providerRefundPayment)) {
       return unchanged({ status: "refund_in_progress" });
     }
     const hold = transaction ? manualReconciliationHold(transaction.metadata) : null;

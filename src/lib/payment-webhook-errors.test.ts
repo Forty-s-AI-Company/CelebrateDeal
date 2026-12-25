@@ -61,6 +61,7 @@ describe("payment webhook failure classification", () => {
     ["付款 webhook 找不到對應的既存結帳交易，拒絕建立權威付款。", "scope_missing"],
     ["退款 webhook 無法與只帶交易編號的既有退款區分，需人工對帳。", "order_ambiguous"],
     ["退款 webhook 無法與只有本地識別碼的既有退款區分，需人工對帳。", "order_ambiguous"],
+    ["退款 webhook 的交易編號與已入帳的付款不同，需人工對帳。", "order_ambiguous"],
   ])("classifies the F-048 / PR #454 refusal %s as a bounded failure code", (message, code) => {
     expect(classifyPaymentWebhookFailure(new Error(message))).toBe(code);
   });

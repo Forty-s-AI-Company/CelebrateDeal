@@ -23,7 +23,7 @@ import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { generatePaymentOrderNumber } from "@/lib/payment-order-number";
 import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-reconciliation-close";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
-import { payUniNotify, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
+import { payUniNotify, payUniRefundNotice, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
 
 const db = getDb();
 const PRICE_CENTS = 99_000;
@@ -382,6 +382,57 @@ describe("a second collection for an order that is already paid (F-4)", () => {
     expect(await workItems(vendor.id)).toMatchObject([{ status: OPEN }]);
   });
 
+  it.each([["partially refunded", 9_000], ["fully refunded", PRICE_CENTS]])("records a second trade of a payment that was %s since", async (_label, refundedCents) => {
+    const vendor = await createVendor();
+    const selection = await planSelection(vendor.id, await createPlan());
+    const [first, second] = [tradeNumber(), tradeNumber()];
+    await notify(selection.orderNumber, first);
+    await refund(selection.transaction, refundedCents, refundedCents === PRICE_CENTS ? "refunded" : "partially_refunded");
+    const before = await transactionOf(selection.transaction.id);
+
+    expect((await notify(selection.orderNumber, second)).status).toBe(200);
+
+    expect(await workItems(vendor.id)).toMatchObject([{ eventId: `manual:duplicate-capture:${selection.transaction.id}:${second}`, status: OPEN }]);
+    expect(errorAlerts()).toHaveLength(1);
+    expect(await transactionOf(selection.transaction.id)).toMatchObject({ status: before.status, providerTradeNo: first, refundedAmountCents: refundedCents });
+  });
+
+  it("puts a second trade the callback refuses (a payment type that is not allowed) on the queue as well", async () => {
+    const vendor = await createVendor();
+    const selection = await planSelection(vendor.id, await createPlan());
+    const [first, second] = [tradeNumber(), tradeNumber()];
+    await notify(selection.orderNumber, first);
+    const refused = (tradeNo: string) => paymentWebhookRoute(payUniNotify({ orderNumber: selection.orderNumber, tradeNo, amountCents: PRICE_CENTS, paymentType: "2" }));
+
+    // The booked trade itself needs no human; another trade is other money.
+    await refused(first);
+    expect(await workItems(vendor.id)).toEqual([]);
+    await refused(second);
+
+    const items = await workItems(vendor.id);
+    expect(items).toMatchObject([{ status: OPEN, vendorId: vendor.id }]);
+    expect(reconciliationOf(items[0]!)).toMatchObject({ providerTradeNo: second, matchedTransaction: selection.transaction.id });
+    expect(await transactionOf(selection.transaction.id)).toMatchObject({ status: "paid", providerTradeNo: first });
+  });
+
+  it("keeps a signed refund notice of a trade nobody recorded as a failed event for a human", async () => {
+    const vendor = await createVendor();
+    const selection = await planSelection(vendor.id, await createPlan());
+    const [first, unknown, closeNo] = [tradeNumber(), tradeNumber(), `CLOSE${randomUUID().slice(0, 8)}`];
+    await notify(selection.orderNumber, first);
+
+    const response = await paymentWebhookRoute(payUniRefundNotice({ orderNumber: selection.orderNumber, tradeNo: unknown, closeNo, refundAmountCents: PRICE_CENTS }));
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "order_ambiguous" });
+    const failed = { provider_eventId: { provider: "payuni", eventId: closeNo } };
+    expect(await db.webhookEvent.findUniqueOrThrow({ where: failed })).toMatchObject({ status: "failed" });
+    expect(monitoring.captureOperationalError).toHaveBeenCalled();
+    expect(await transactionOf(selection.transaction.id)).toMatchObject({ status: "paid", providerTradeNo: first, refundedAmountCents: 0 });
+    expect(await subscriptionStatus(selection.subscription.id)).toBe("active");
+    await db.webhookEvent.delete({ where: failed });
+  });
+
   it("never books a refund of the second trade against the booked one", async () => {
     const vendor = await createVendor();
     const selection = await planSelection(vendor.id, await createPlan());
@@ -428,6 +479,38 @@ describe("an invoice payment that does not match its invoice (F-6)", () => {
     expect(await transactionOf(transaction.id)).toMatchObject({ status: "refunded", refundedAmountCents: 50_000 });
     expect((await db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).status).toBe("issued");
     expect(await workItems(vendor.id)).toMatchObject([{ status: CLOSED }]);
+  });
+
+  /** The same trade reported as paid again under another event id. */
+  const paidAgain = (vendorId: string, orderNumber: string, tradeNo: string, grossAmountCents: number) => processPaymentWebhook(PaymentWebhookPayload.parse({
+    provider: "payuni", eventId: `replay-${randomUUID()}`, eventType: "paid", vendorId, orderNumber, providerTradeNo: tradeNo, grossAmountCents, currency: "TWD",
+  }));
+
+  it("never settles the invoice with that money later, when the invoice has the same amount by then and the callback repeats", async () => {
+    const vendor = await createVendor();
+    const { invoice, orderNumber } = await invoicePayment(vendor.id, { totalCents: 60_000, paidCents: 50_000 });
+    const tradeNo = tradeNumber();
+    await notify(orderNumber, tradeNo, 50_000);
+    await db.invoice.update({ where: { id: invoice.id }, data: { totalCents: 50_000 } });
+
+    await paidAgain(vendor.id, orderNumber, tradeNo, 50_000);
+
+    expect(await db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).toMatchObject({ status: "issued", paidAt: null });
+    expect(await workItems(vendor.id)).toHaveLength(1);
+  });
+
+  it("never settles a reissued invoice with a payment that was already given back", async () => {
+    const vendor = await createVendor();
+    const { invoice, transaction, orderNumber } = await invoicePayment(vendor.id, { totalCents: 50_000, paidCents: 50_000 });
+    const tradeNo = tradeNumber();
+    await notify(orderNumber, tradeNo, 50_000);
+    await refund(transaction, 50_000);
+    await db.invoice.update({ where: { id: invoice.id }, data: { status: "issued", paidAt: null } });
+
+    await paidAgain(vendor.id, orderNumber, tradeNo, 50_000);
+
+    expect(await db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).toMatchObject({ status: "issued", paidAt: null });
+    expect(await workItems(vendor.id)).toEqual([]);
   });
 
   it("does not compare the amount of a failed callback", async () => {

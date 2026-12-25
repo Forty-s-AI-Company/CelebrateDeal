@@ -191,6 +191,8 @@ export function isSecondCapture(payment: BookedPayment | null, providerTradeNo: 
  * number is what a platform refund returns. A paid event opens one work item
  * per second trade; a refund notice of a recorded second trade is that
  * trade's money going back, so it is not booked against this payment either.
+ * A refund notice of a trade that was never recorded throws: the event stays
+ * failed for a human, and no payment, invoice or commission changes.
  */
 export async function applySecondCaptureEvent(tx: Prisma.TransactionClient, input: {
   provider: string;
@@ -205,7 +207,8 @@ export async function applySecondCaptureEvent(tx: Prisma.TransactionClient, inpu
   const eventId = duplicateCaptureEventId(transaction.id, providerTradeNo);
   if (input.eventType === "refunded" || input.eventType === "partially_refunded") {
     const recorded = await tx.webhookEvent.findUnique({ where: { provider_eventId: { provider, eventId } }, select: { vendorId: true } });
-    return recorded?.vendorId === transaction.vendorId ? { recording: null } : null;
+    if (recorded?.vendorId !== transaction.vendorId) throw new Error("退款 webhook 的交易編號與已入帳的付款不同，需人工對帳。");
+    return { recording: null };
   }
   if (input.eventType !== "paid") return null;
   const recording = await createWorkItem(tx, {
