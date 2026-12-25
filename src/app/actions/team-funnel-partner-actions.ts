@@ -158,17 +158,16 @@ export async function savePartnerPageAction(
     // that fails (foreign or inactive product, unsafe URL) must not leave the
     // copy above half-saved behind an error response.
     const slotWrites: TeamFunnelPartnerProductSlotOverrideWrite[] = [];
-    if (!locked.has("PRODUCT_SLOTS")) {
-      assertPageField(actor, page, facts, "PRODUCT_SLOTS");
-      const exposed = new Set(page.templateVersion.productSlots.map((slot) => slot.slotKey));
-      for (const slotKey of slotKeys) {
-        if (!exposed.has(slotKey)) continue;
-        const productId = nullableValue(formData, `product_${slotKey}`);
-        const overrideUrl = nullableValue(formData, `url_${slotKey}`);
-        // Prepare (and later write) every exposed slot even when both values
-        // are empty so an editor can intentionally clear a prior override.
-        slotWrites.push(await prepareTeamFunnelPartnerProductSlotOverride({ teamId, pageId: page.id, slotKey: slotKey as TeamFunnelProductSlotKey, productId, overrideUrl }));
-      }
+    // Product links are the partner's own on every page, whatever the template locks.
+    assertPageField(actor, page, facts, "PRODUCT_SLOTS");
+    const exposed = new Set(page.templateVersion.productSlots.map((slot) => slot.slotKey));
+    for (const slotKey of slotKeys) {
+      if (!exposed.has(slotKey)) continue;
+      const productId = nullableValue(formData, `product_${slotKey}`);
+      const overrideUrl = nullableValue(formData, `url_${slotKey}`);
+      // Prepare (and later write) every exposed slot even when both values
+      // are empty so an editor can intentionally clear a prior override.
+      slotWrites.push(await prepareTeamFunnelPartnerProductSlotOverride({ teamId, pageId: page.id, slotKey: slotKey as TeamFunnelProductSlotKey, productId, overrideUrl }));
     }
 
     if (Object.keys(data).length || slotWrites.length) {

@@ -97,6 +97,18 @@ describe("team funnel access", () => {
     }))).toEqual({ allowed: false, reason: "ownership_required" });
   });
 
+  it("ignores a PRODUCT_SLOTS lock of an older template and keeps every other lock (A21-09)", () => {
+    const page = resource({
+      id: "page-b", kind: "page", promoterMembershipId: partner.id, contentOwnerMembershipId: leader.id,
+      lockedFields: ["PRODUCT_SLOTS", "HEADLINE"],
+    });
+    const edit = (field: "PRODUCT_SLOTS" | "HEADLINE", actor = partner) => getTeamFunnelAccessDecision(accessContext({ action: "edit", actor, resource: page, field }));
+    expect(edit("PRODUCT_SLOTS")).toEqual({ allowed: true, reason: "allowed" });
+    expect(edit("HEADLINE")).toEqual({ allowed: false, reason: "locked_field" });
+    // Only the page's own promoter: the upline still cannot change it.
+    expect(edit("PRODUCT_SLOTS", leader).allowed).toBe(false);
+  });
+
   it("allows B to edit and share only B's own unlocked page copy", () => {
     const page = resource({
       id: "page-b",

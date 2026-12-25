@@ -3,6 +3,7 @@ import { getDb } from "@/lib/db";
 import {
   TeamFunnelAccessDeniedError,
   assertTeamFunnelAccess,
+  effectiveTeamFunnelLocks,
   requireTeamFunnelActor,
   type TeamFunnelAction,
   type TeamFunnelField,
@@ -94,7 +95,7 @@ const TEAM_FUNNEL_PUBLISH_MAX_ATTEMPTS = 3;
  * editable/locked fields is always done by publishing a later version.
  */
 export function getTeamFunnelFieldModes(lockedFields: readonly TeamFunnelPageField[] = []): TeamFunnelFieldModes {
-  const locked = new Set(lockedFields);
+  const locked = new Set(effectiveTeamFunnelLocks(lockedFields));
   return Object.fromEntries(teamFunnelFields.map((field) => [field, locked.has(field) ? "locked" : "editable"])) as TeamFunnelFieldModes;
 }
 
@@ -448,7 +449,8 @@ function sourceLineage(version: { templateId: string; id: string; version: numbe
 }
 
 function normalizedLockedFields(fields: readonly TeamFunnelPageField[] | undefined) {
-  return [...new Set(fields ?? [])];
+  // Accepted from older clients, never stored: product slots cannot be locked.
+  return effectiveTeamFunnelLocks([...new Set(fields ?? [])]);
 }
 
 function normalizedProductSlots(slots: readonly TeamFunnelTemplateProductSelection[] | undefined) {
