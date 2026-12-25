@@ -47,6 +47,8 @@ describe("/admin/billing/settlements feedback", () => {
     ["stale_settlement", "新的付款、手續費、退款或上期結轉"],
     ["missing_subscription", "沒有生效中的方案，也沒有收款、退款或上期結轉"],
     ["carry_source_unlocked", "請先鎖定較早的月份"],
+    ["draft_before_month_end", "請先重新產生這個月份的月結再鎖定"],
+    ["invoice_missing", "還沒有開帳單"],
     ["month_not_ended", "請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定"],
     ["carry_forward_target_locked", "下一期已經鎖定，因此不能再重新計算或調整。資料未變更"],
   ])("renders safe feedback for %s", async (error, expectedMessage) => {

@@ -73,6 +73,7 @@ describe("runBillingCycleJob", () => {
       conflicts: 0,
       terminalInvoiceConflicts: 0,
       openInvoiceDifferences: 0,
+      voidInvoiceDifferences: 0,
       settledWithoutInvoice: 0,
       streamReconciliationRequired: 0,
       unsupportedCurrency: 0,

@@ -19,7 +19,7 @@ import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
-import { readOpenInvoiceDifferences } from "@/lib/invoice-amount-differences";
+import { readOpenInvoiceDifferences, type OpenInvoiceDifference } from "@/lib/invoice-amount-differences";
 import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
@@ -52,6 +52,8 @@ const settlementErrorMessages: Record<string, string> = {
   unsupported_currency: "這個月份有非新台幣（TWD）的交易，月結不會混加不同幣別；請先人工核對該商家的交易。",
   stale_settlement: "月結計算後又有新的付款、手續費、退款或上期結轉，金額已經不同。請先重新產生月結再鎖定。",
   month_not_ended: "這個月份還沒結束，仍可能有新的付款，不能鎖定月結。月份以 UTC 計算，請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定。",
+  draft_before_month_end: "這筆月結是月份結束前產生的草稿，還沒有算進之後的費用，也還沒有開帳單，所以沒有鎖定。請先重新產生這個月份的月結再鎖定；不處理的話，每日排程會在帳單日之後自動重新產生上個月的月結。",
+  invoice_missing: "這個月份有要向商家收的平台費用，但還沒有開帳單。鎖定後就不能再開，所以沒有鎖定。請先重新產生這個月份的月結再鎖定；不處理的話，每日排程會在帳單日之後自動重新產生上個月的月結。",
   oversold_refund_pending: "這個商家還有「付款後商品已售完」（或訂單取消後才收到款項）的退款工作沒處理完，月結暫不鎖定。這些款項目前算在商家營收裡；先完成退款（或在金流後台退款後結案）把退款記進月結，才能確定之後的月結會扣回。處理完再鎖一次；若提示要重新產生月結，請先重新產生。",
   carry_source_unlocked: "這個月份會扣掉較早月份的負餘額，但那個月份還沒鎖定，金額還可能改變，所以不能先鎖這個月份。請先鎖定較早的月份，再回來鎖這個月份；若提示要重新產生月結，請先重新產生。",
   carry_forward_target_locked: "這個月份的負餘額結轉已由下一期月結扣抵，而下一期已經鎖定，因此不能再重新計算或調整。資料未變更。請在下一個未鎖定的月份以人工調整補差額。",
@@ -104,6 +106,41 @@ async function loadOpenCarrySources(settlementId: string | undefined) {
   return months.length > 0 ? `${title}：請先鎖定 ${months.join("、")} 的月結。` : `${title}：較早月份都已鎖定，請再鎖定一次。`;
 }
 
+/** A21-01: the month to generate again before it can be locked. Read from the settlement, never from the address. */
+async function loadUnbilledSettlement(settlementId: string | undefined) {
+  if (!settlementId || !OPAQUE_ID.test(settlementId)) return null;
+  return getDb().settlement.findUnique({
+    where: { id: settlementId },
+    select: { vendorId: true, monthKey: true, vendor: { select: { name: true } } },
+  });
+}
+
+function UnbilledSettlement({ settlement }: { settlement: Awaited<ReturnType<typeof loadUnbilledSettlement>> }) {
+  if (!settlement) return null;
+  return (
+    <p className="mb-6 rounded-md border border-red-200 bg-white px-3 py-2 text-sm text-slate-800" data-testid="unbilled-settlement">
+      <span className="font-semibold">{settlement.vendor.name} {settlement.monthKey}</span> 沒有鎖定，其他商家與月份不受影響。
+      <Link
+        href={`/admin/billing/settlements?${new URLSearchParams({ vendor: settlement.vendorId, month: settlement.monthKey }).toString()}#generate-settlement`}
+        className="ml-2 inline-flex min-h-11 items-center font-semibold text-primary hover:underline"
+      >
+        帶入產生月結
+      </Link>
+    </p>
+  );
+}
+
+/** A21-01 (review NIT-1): said before the lock, because a locked month is never generated again. */
+function LockKeepsInvoiceNote({ differences, settlement }: { differences: OpenInvoiceDifference[]; settlement: { vendorId: string; monthKey: string } }) {
+  const difference = differences.find((row) => row.vendorId === settlement.vendorId && row.monthKey === settlement.monthKey);
+  if (!difference) return null;
+  return (
+    <p className="mb-2 max-w-56 text-sm text-orange-900" role="note">
+      帳單金額是 {formatCurrency(difference.invoiceTotalCents)}，最新計算是 {formatCurrency(difference.calculatedTotalCents)}。鎖定後帳單就固定在原金額；要改請先重新產生月結（商家正在付款時，請等付款有結果）。
+    </p>
+  );
+}
+
 function OversoldLockBlockers({ blockers }: { blockers: NonNullable<Awaited<ReturnType<typeof loadOversoldLockBlockers>>> }) {
   // Re-read on every load: the work items may have been finished since the refusal (recheck NIT-1).
   if (blockers.items.length === 0 && !blockers.scanLimitReached) {
@@ -143,6 +180,7 @@ export default async function AdminBillingSettlementsPage({
   const errorMessage = error ? settlementErrorMessages[error] : null;
   const oversoldBlockers = error === "oversold_refund_pending" ? await loadOversoldLockBlockers(blockedSettlementId) : null;
   const openCarrySources = error === "carry_source_unlocked" ? await loadOpenCarrySources(blockedSettlementId) : null;
+  const unbilledSettlement = error === "draft_before_month_end" || error === "invoice_missing" ? await loadUnbilledSettlement(blockedSettlementId) : null;
   const statusMessage = status ? settlementStatusMessages[status] : null;
   const approvalThresholdCents = financeSecondApprovalThresholdCents();
   const db = getDb();
@@ -195,6 +233,7 @@ export default async function AdminBillingSettlementsPage({
       {openCarrySources ? (
         <p className="mb-6 rounded-md border border-red-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800" data-testid="open-carry-sources">{openCarrySources}</p>
       ) : null}
+      <UnbilledSettlement settlement={unbilledSettlement} />
       {oversoldBlockers ? <OversoldLockBlockers blockers={oversoldBlockers} /> : null}
       {statusMessage ? (
         <p className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">
@@ -359,6 +398,7 @@ export default async function AdminBillingSettlementsPage({
                 <form action={lockSettlementAction}>
                   <CsrfField />
                   <input type="hidden" name="id" value={settlement.id} />
+                  <LockKeepsInvoiceNote differences={invoiceDifferences.rows} settlement={settlement} />
                   <FormSubmitButton
                     pendingChildren="鎖定中…"
                     pendingMessage="正在鎖定月結並建立分潤應付款，請勿重複送出。"

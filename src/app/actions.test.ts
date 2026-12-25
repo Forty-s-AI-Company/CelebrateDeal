@@ -152,6 +152,7 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   refundSettlementMonthKey: vi.fn(),
   assertSettlementLockable: vi.fn(),
+  settlementLockBillingError: vi.fn(),
   SettlementInputsChangedError: class SettlementInputsChangedError extends Error {},
   SettlementOversoldRefundPendingError: class SettlementOversoldRefundPendingError extends Error {},
   userCreate: vi.fn(),
@@ -261,6 +262,7 @@ vi.mock("@/lib/billing-cycle", () => {
   return {
     BillingCycleError,
     generateSettlementForVendor: mocks.generateSettlementForVendor,
+    settlementLockBillingError: mocks.settlementLockBillingError,
   };
 });
 vi.mock("@/lib/usage-estimation", () => ({ upsertUsageSnapshot: mocks.upsertUsageSnapshot }));
@@ -730,6 +732,7 @@ beforeEach(() => {
   mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
   mocks.assertSettlementLockable.mockResolvedValue(undefined);
+  mocks.settlementLockBillingError.mockResolvedValue(null);
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
   mocks.authenticateUser.mockResolvedValue(null);
   mocks.cookies.mockResolvedValue({ delete: vi.fn(), set: vi.fn() });
@@ -7080,6 +7083,14 @@ describe("FIN-02 settlement mutation invariants", () => {
 
     expect(mocks.affiliateCommissionUpdateMany).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it.each(["draft_before_month_end", "invoice_missing"])("does not start the lock when platform fees would be lost: %s (A21-01)", async (code) => {
+    mocks.settlementFindUnique.mockResolvedValueOnce(settlement);
+    mocks.settlementLockBillingError.mockResolvedValueOnce(code);
+    await expect(lockSettlementAction(lockFormData())).rejects.toThrow(`redirect:/admin/billing/settlements?error=${code}&settlement=${settlement.id}`);
+    expect(mocks.settlementLockBillingError).toHaveBeenCalledExactlyOnceWith(settlement);
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
   it("closes a pending large adjustment as rejected_by_lock with an audit row (review m-4)", async () => {

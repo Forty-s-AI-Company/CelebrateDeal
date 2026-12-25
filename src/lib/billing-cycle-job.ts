@@ -25,6 +25,12 @@ export type BillingCycleJobResult = {
    */
   openInvoiceDifferences: number;
   /**
+   * Part of `processed`: the invoice is void, which is final, and the month
+   * now adds up to something, which nobody is charged. In the audit log
+   * (`settlement_void_invoice_kept`); engineering decides what to do (A21-01).
+   */
+  voidInvoiceDifferences: number;
+  /**
    * Part of `processed`: a plan covered the month but it was settled without
    * billing, because the merchant has no billing module or nothing is left to
    * charge (A21-01).
@@ -111,6 +117,7 @@ export async function runBillingCycleJob(
     conflicts: 0,
     terminalInvoiceConflicts: 0,
     openInvoiceDifferences: 0,
+    voidInvoiceDifferences: 0,
     settledWithoutInvoice: 0,
     streamReconciliationRequired: 0,
     unsupportedCurrency: 0,
@@ -138,6 +145,7 @@ export async function runBillingCycleJob(
       if (!candidate.hasPlan) result.settledWithoutPlan += 1;
       if (generated.invoiceOutcome === "kept_paid" && generated.invoiceDifference) result.terminalInvoiceConflicts += 1;
       if (generated.invoiceOutcome === "kept_scheduled") result.openInvoiceDifferences += 1;
+      if (generated.invoiceOutcome === "kept_void" && generated.invoiceDifference) result.voidInvoiceDifferences += 1;
       if (generated.invoiceOutcome === "billing_closed" || generated.invoiceOutcome === "nothing_to_bill") result.settledWithoutInvoice += 1;
     } catch (error) {
       if (error instanceof BillingCycleError) {

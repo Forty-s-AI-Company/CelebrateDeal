@@ -18,7 +18,7 @@ import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { encryptBankAccount, maskBankAccount, resolveStoredBankAccount } from "@/lib/bank-account";
 import { monthRange, payoutBatchNumber } from "@/lib/billing";
-import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
+import { BillingCycleError, generateSettlementForVendor, settlementLockBillingError } from "@/lib/billing-cycle";
 import { settlementGeneratedPath } from "@/lib/settlement-generated-path";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
@@ -1278,6 +1278,8 @@ export async function lockSettlementAction(formData: FormData) {
   if (settlement.finalPayoutAmountCents < 0) {
     redirect("/admin/billing/settlements?error=negative_payout");
   }
+  const billingError = await settlementLockBillingError(settlement);
+  if (billingError) redirect(`${SETTLEMENTS_PATH}?error=${billingError}&settlement=${settlement.id}`);
 
   const db = getDb();
   let updated;

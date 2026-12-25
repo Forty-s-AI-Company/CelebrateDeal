@@ -23,6 +23,8 @@ export function OpenInvoiceDifferences({ rows, truncated }: { rows: OpenInvoiceD
             </span>
             {row.settlementLocked ? (
               <span className="shrink-0 text-slate-600">月結已鎖定，不能重新產生；帳單維持原金額。</span>
+            ) : !row.canRegenerate ? (
+              <span className="shrink-0 text-slate-600">重新產生不會改這張帳單：月份還沒結束，或商家沒有開放帳單模組。帳單維持原金額。</span>
             ) : (
               <Link
                 href={`/admin/billing/settlements?${new URLSearchParams({ vendor: row.vendorId, month: row.monthKey }).toString()}#generate-settlement`}

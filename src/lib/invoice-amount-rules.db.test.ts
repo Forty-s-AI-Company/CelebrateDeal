@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A21-01 on real PostgreSQL: what the platform bills a merchant. Plan
@@ -23,7 +23,7 @@ vi.mock("@/lib/auth", async (importOriginal) => ({
   requireVendorFinance: vi.fn(async () => ({ vendor: session.vendor, member: { id: "a2101-owner", role: "owner" }, user: { id: "a2101-owner" } })),
 }));
 
-import { generateSettlementAction, lockSettlementAction } from "@/app/actions";
+import { generateSettlementAction, lockSettlementAction, updateSettlementAdjustmentAction } from "@/app/actions";
 import { payInvoiceAction } from "@/app/actions/invoice-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
 import { BETA_PLAN, BETA_PLAN_CODE } from "@/lib/beta-plan";
@@ -177,7 +177,18 @@ async function setGrants(t: Tenant, grants: string[], at: string) {
   await db.auditLog.update({ where: { id }, data: { createdAt: new Date(at) } });
 }
 
-const differences = async (t: Tenant) => (await readOpenInvoiceDifferences(db)).rows.filter((row) => row.vendorId === t.id);
+const differences = async (t: Tenant) => (await readOpenInvoiceDifferences(db, { vendorIds: [t.id] })).rows;
+
+async function adjust(t: Tenant, monthKey: string, amount: string) {
+  const form = new FormData();
+  form.set("id", (await settlement(t, monthKey))!.id);
+  form.set("adjustmentAmount", amount);
+  form.set("adjustmentReason", "synthetic");
+  return redirectOf(() => updateSettlementAdjustmentAction(form));
+}
+
+/** A merchant changes its public address at any time (brand settings). */
+const changeSlug = (t: Tenant) => db.vendor.update({ where: { id: t.id }, data: { slug: `renamed-${randomUUID()}` } });
 
 describe("M-1: the month whose plan was paid at checkout has no monthly fee", { timeout: 60_000 }, () => {
   it.each(["platform_subscription", "demo"] as const)("bills only the other fees for the purchase month (%s), and the full fee from the next month", async (purpose) => {
@@ -206,6 +217,15 @@ describe("M-1: the month whose plan was paid at checkout has no monthly fee", { 
       expect.objectContaining({ monthKey: SEPTEMBER, monthlyFeeCents: NEW_FEE }),
     ]);
     await expect(settlement(t, AUGUST)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0) });
+  });
+
+  it("still counts the checkout of a plan that was changed before its first month was settled", async () => {
+    const t = await tenant("changed early");
+    await buyPlan(t, OLD_FEE, "2026-07-10T00:00:00.000Z");
+    await use(t, JULY, 5);
+    await buyPlan(t, NEW_FEE, "2026-08-03T00:00:00.000Z");
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: 0, totalCents: PER_TEN_EVENTS });
   });
 
   // Both are 1 August in Taiwan; the month is the UTC month, as for the referral commission.
@@ -310,6 +330,7 @@ describe("M-2 / F-6: an issued invoice never changes by itself", { timeout: 60_0
     // The same for an overdue one.
     await runJob(t, "2026-08-20T01:00:00.000Z");
     await expect(invoice(t, JULY)).resolves.toEqual({ ...issued, status: "overdue", updatedAt: expect.any(Date) });
+    await expect(differences(t)).resolves.toEqual([expect.objectContaining({ invoiceId: issued.id, settlementLocked: false, canRegenerate: true })]);
 
     await expect(generate(t, JULY)).resolves.toBe(PAGE);
     await expect(invoice(t, JULY)).resolves.toMatchObject({ id: issued.id, overflowFeeCents: 3 * PER_TEN_EVENTS, totalCents: OLD_FEE + 3 * PER_TEN_EVENTS, dueAt: issued.dueAt });
@@ -538,6 +559,27 @@ describe("M-5: a merchant without the billing module gets no invoice", { timeout
     await expect(invoices(t)).resolves.toEqual([]);
   });
 
+  it("does not bill a month when the module opens at the first moment after it, and does when it opens at the last one", async () => {
+    for (const [at, count] of [["2026-08-01T00:00:00.000Z", 0], ["2026-07-31T23:59:59.999Z", 1]] as const) {
+      const t = await tenant(`opened ${at}`, { grants: [] });
+      await subscribe(t, OLD_FEE);
+      await setGrants(t, ["billing"], at);
+      await runJob(t, "2026-08-05T01:00:00.000Z");
+      await expect(invoices(t)).resolves.toHaveLength(count);
+    }
+  });
+
+  it("keeps reporting the difference of a paid invoice after the module closes", async () => {
+    const t = await tenant("paid, then closed");
+    await subscribe(t, OLD_FEE);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await db.invoice.updateMany({ where: { vendorId: t.id }, data: { status: "paid", paidAt: new Date("2026-08-05T01:30:00.000Z") } });
+    await setGrants(t, [], "2026-08-05T02:00:00.000Z");
+    await use(t, JULY, 25);
+    await expect(runJob(t, "2026-08-06T01:00:00.000Z")).resolves.toMatchObject({ terminalInvoiceConflicts: 1, settledWithoutInvoice: 0 });
+    await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=invoice_kept`);
+  });
+
   it("leaves an invoice that already exists alone after the module closes", async () => {
     const t = await tenant("closed later");
     await subscribe(t, OLD_FEE);
@@ -584,6 +626,35 @@ describe("M-6 (b): a transaction fee is collected once", { timeout: 60_000 }, ()
     await generate(t, JULY);
     await expect(invoice(t, JULY)).resolves.toMatchObject({ transactionServiceFeeCents: 0, totalCents: OLD_FEE });
   });
+
+  it("lists a difference that can no longer be corrected as such: module closed, month not over, settlement locked", async () => {
+    const t = await tenant("not correctable");
+    await subscribe(t, OLD_FEE);
+    await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await db.invoice.updateMany({ where: { vendorId: t.id }, data: { transactionServiceFeeCents: 1_000, subtotalCents: OLD_FEE + 1_000, totalCents: OLD_FEE + 1_000 } });
+    const flags = async (at: string) => (await readOpenInvoiceDifferences(db, { vendorIds: [t.id], now: new Date(at) })).rows.map((row) => [row.settlementLocked, row.canRegenerate]);
+    await expect(flags("2026-07-31T23:59:59.999Z")).resolves.toEqual([[false, false]]);
+    await expect(flags("2026-08-01T00:00:00.000Z")).resolves.toEqual([[false, true]]);
+    await setGrants(t, [], "2026-08-05T02:00:00.000Z");
+    await expect(flags("2026-08-05T03:00:00.000Z")).resolves.toEqual([[false, false]]);
+    await setGrants(t, ["billing"], "2026-08-05T04:00:00.000Z");
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+    await expect(flags("2026-08-05T05:00:00.000Z")).resolves.toEqual([[true, false]]);
+  });
+
+  it("lists at most 50 differences and says when there are more", async () => {
+    const t = await tenant("many");
+    await subscribe(t, OLD_FEE, { startedAt: "2015-01-01T00:00:00.000Z" });
+    const months = Array.from({ length: 51 }, (_, index) => `${2016 + Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}`);
+    await db.settlement.createMany({ data: months.map((monthKey) => ({ vendorId: t.id, monthKey, monthlyFeeCents: 2 })) });
+    await db.invoice.createMany({ data: months.map((monthKey) => ({ vendorId: t.id, monthKey, status: "issued", totalCents: 1, monthlyFeeCents: 1, invoiceNumber: `A2101-${randomUUID()}` })) });
+    const all = await readOpenInvoiceDifferences(db, { vendorIds: [t.id] });
+    expect(all.rows.map((row) => row.monthKey)).toEqual(months.slice(0, 50));
+    expect(all.truncated).toBe(true);
+    await db.invoice.updateMany({ where: { vendorId: t.id, monthKey: months[50]! }, data: { status: "void" } });
+    await expect(readOpenInvoiceDifferences(db, { vendorIds: [t.id] })).resolves.toMatchObject({ truncated: false });
+  });
 });
 
 describe("m-1: nothing to charge, no invoice", { timeout: 60_000 }, () => {
@@ -595,6 +666,7 @@ describe("m-1: nothing to charge, no invoice", { timeout: 60_000 }, () => {
     await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=generated_without_amount`);
     await expect(invoices(t)).resolves.toEqual([]);
     await expect(settlement(t, JULY)).resolves.toMatchObject({ finalPayoutAmountCents: BigInt(96_000) });
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
   });
 
   it("voids an unpaid invoice when finance regenerates it to 0, not when the job does, and not while it is being paid", async () => {
@@ -618,12 +690,20 @@ describe("m-1: nothing to charge, no invoice", { timeout: 60_000 }, () => {
     await expect(startInvoicePayment(t, issued.id)).resolves.toMatch(/error=not_payable/u);
     await expect(differences(t)).resolves.toEqual([]);
 
-    // A void invoice stays void, even when the month adds up to something again.
+    await expect(runJob(t, "2026-08-19T01:00:00.000Z")).resolves.toMatchObject({ voidInvoiceDifferences: 0 });
+
+    // A void invoice stays void, even when the month adds up to something again (here the very amount it had); the job says so.
+    await db.billingPlan.update({ where: { id: planId }, data: { monthlyPriceCents: OLD_FEE } });
+    await expect(runJob(t, "2026-08-20T01:00:00.000Z")).resolves.toMatchObject({ processed: 1, voidInvoiceDifferences: 1, openInvoiceDifferences: 0, terminalInvoiceConflicts: 0 });
+    await expect(db.auditLog.findMany({ where: { vendorId: t.id, action: "settlement_void_invoice_kept" } })).resolves.toEqual([expect.objectContaining({
+      targetType: "Settlement", after: expect.objectContaining({ monthKey: JULY, invoiceId: issued.id, invoiceStatus: "void", difference: expect.objectContaining({ totalCents: { invoice: 0, calculated: OLD_FEE } }) }),
+    })]);
     await db.billingPlan.update({ where: { id: planId }, data: { monthlyPriceCents: NEW_FEE } });
-    await runJob(t, "2026-08-20T01:00:00.000Z");
     await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=invoice_void_kept`);
     await expect(invoice(t, JULY)).resolves.toEqual(voided);
     await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0) });
+    // Void is final, so nothing is missing and the month can be locked.
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
   });
 
   it("never marks an old 0 invoice overdue, and finance can void it", async () => {
@@ -674,6 +754,40 @@ describe("the closed-beta plan", { timeout: 60_000 }, () => {
     await expect(invoice(t, AUGUST)).resolves.toMatchObject({ monthlyFeeCents: NEW_FEE, overflowFeeCents: 500 * PER_TEN_EVENTS });
   });
 
+  it("is another merchant's beta plan for nobody else", async () => {
+    await betaTenant("beta, other merchant", "2026-01-01T00:00:00.000Z");
+    const t = await tenant("paid, next to a beta merchant");
+    await subscribe(t, OLD_FEE);
+    await use(t, JULY, 15);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ overflowFeeCents: 2 * PER_TEN_EVENTS });
+  });
+
+  it("that starts with the next month leaves this month's overage billed", async () => {
+    const t = await betaTenant("beta from August", "2026-08-01T00:00:00.000Z");
+    await subscribe(t, OLD_FEE, { endedAt: "2026-08-01T00:00:00.000Z", status: "ended" });
+    await use(t, JULY, 15);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: OLD_FEE, overflowFeeCents: 2 * PER_TEN_EVENTS });
+  });
+
+  it("covers its month although the plan payment that replaced it was made before it started", async () => {
+    // Paid on 31 July, the notification was lost; the platform gave the beta plan on 2 August; the payment is booked on 3 August.
+    const t = await betaTenant("beta, late plan payment", "2026-08-02T00:00:00.000Z");
+    const { subscription, payment } = await planCheckout(t, NEW_FEE);
+    await db.vendorSubscription.update({ where: { id: subscription.id }, data: { createdAt: new Date("2026-07-31T00:00:00.000Z") } });
+    setNow("2026-08-03T00:00:00.000Z");
+    await notify(t, payment, { eventType: "paid", grossAmountCents: NEW_FEE, occurredAt: "2026-07-31T01:00:00.000Z" });
+    const plans = await db.vendorSubscription.findMany({ where: { vendorId: t.id }, orderBy: { startedAt: "asc" } });
+    expect(plans).toEqual([
+      expect.objectContaining({ id: subscription.id, status: "active", startedAt: new Date("2026-07-31T01:00:00.000Z"), endedAt: null }),
+      expect.objectContaining({ status: "ended", startedAt: new Date("2026-08-02T00:00:00.000Z"), endedAt: new Date("2026-08-02T00:00:00.000Z") }),
+    ]);
+    await use(t, AUGUST, 5_000);
+    await runJob(t, "2026-09-05T01:00:00.000Z");
+    await expect(invoice(t, AUGUST)).resolves.toMatchObject({ monthlyFeeCents: NEW_FEE, overflowFeeCents: 0 });
+  });
+
   it.each([
     ["ended with the previous month", "2026-07-01T00:00:00.000Z", 500 * PER_TEN_EVENTS],
     ["still ran for the month's first moment", "2026-07-01T00:00:00.001Z", 0],
@@ -700,5 +814,143 @@ describe("a plan refunded in full after its invoice was issued", { timeout: 60_0
     await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0) });
     await expect(invoice(t, JULY)).resolves.toEqual(issued);
     await expect(differences(t)).resolves.toEqual([]);
+  });
+});
+
+describe("a month is locked only with everything billed", { timeout: 60_000 }, () => {
+  const refused = async (t: Tenant, monthKey: string, code: string) => `${PAGE}?error=${code}&settlement=${(await settlement(t, monthKey))!.id}`;
+
+  it("refuses the draft of an unfinished month; the job then issues the invoice and the month can be locked", async () => {
+    const [t, other] = [await tenant("mid-month draft"), await tenant("mid-month draft, other")];
+    for (const merchant of [t, other]) {
+      await subscribe(merchant, OLD_FEE);
+      await sale(merchant, 100_000, "2026-07-10T00:00:00.000Z");
+    }
+    setNow("2026-07-20T00:00:00.000Z");
+    await generate(t, JULY);
+    setNow("2026-08-01T00:00:00.000Z");
+    await generate(other, JULY);
+    // `updatedAt` is stamped by the database engine's own clock; without the synthetic time the missing invoice still refuses it.
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    const lastWritten = (at: string) => db.settlement.updateMany({ where: { vendorId: t.id }, data: { updatedAt: new Date(at) } });
+    await lastWritten("2026-07-31T23:59:59.999Z");
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "draft_before_month_end"));
+    await lastWritten("2026-08-01T00:00:00.000Z");
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    await lastWritten("2026-07-31T23:59:59.999Z");
+    await expect(settlement(t, JULY)).resolves.toMatchObject({ status: "draft", lockedAt: null });
+    // Another merchant's month is not held up.
+    await expect(lock(other, JULY)).resolves.toBe(PAGE);
+
+    // Nobody does anything: the daily job generates it again and issues the invoice.
+    await expect(runJob(t, "2026-08-05T01:00:00.000Z")).resolves.toMatchObject({ processed: 1, locked: 0 });
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "issued", totalCents: OLD_FEE });
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+  });
+
+  it("refuses a draft without fees that became billable since, although it was adjusted after the month ended", async () => {
+    const t = await tenant("adjusted draft");
+    await buyPlan(t, NEW_FEE, "2026-07-10T00:00:00.000Z");
+    await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    setNow("2026-07-20T00:00:00.000Z");
+    await generate(t, JULY);
+    await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0), overflowFeeCents: BigInt(0) });
+    await use(t, JULY, 25);
+    setNow("2026-08-01T00:00:00.000Z");
+    await expect(adjust(t, JULY, "10")).resolves.toBe(PAGE);
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    await generate(t, JULY);
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ totalCents: 3 * PER_TEN_EVENTS });
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+  });
+
+  it("refuses a month settled while the billing module was closed for a few days, once it is open again", async () => {
+    const t = await tenant("closed for a while");
+    await subscribe(t, OLD_FEE);
+    await setGrants(t, [], "2026-08-03T00:00:00.000Z");
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    await expect(settlement(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: BigInt(0) });
+    await setGrants(t, ["billing"], "2026-08-10T00:00:00.000Z");
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    await generate(t, JULY);
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ totalCents: OLD_FEE });
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+  });
+
+  it("refuses when the month cannot be calculated, and locks a month without a plan", async () => {
+    const t = await tenant("not calculable");
+    await subscribe(t, OLD_FEE);
+    await db.settlement.create({ data: { vendorId: t.id, monthKey: JULY } });
+    const mismatch = (merchant: Tenant) => db.streamUsageReconciliation.create({ data: {
+      vendorId: merchant.id, monthKey: JULY, provider: "CLOUDFLARE_STREAM", sourceDigest: createHash("sha256").update(merchant.id).digest("hex"), status: "MISMATCH",
+      providerWatchMinutes: 100, internalWatchSeconds: 0, internalWatchMinutes: 0, differenceMinutes: 100,
+      capturedAt: new Date("2026-08-01T00:00:00.000Z"), createdByActorId: "a2101-finance", createdByActorLabel: "platform_admin",
+    } });
+    await mismatch(t);
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+
+    const none = await tenant("no plan");
+    await sale(none, 100_000, "2026-07-10T00:00:00.000Z");
+    await generate(none, JULY);
+    // It is never billed, so whether it can be calculated does not matter.
+    await mismatch(none);
+    await expect(lock(none, JULY)).resolves.toBe(PAGE);
+  });
+});
+
+describe("one invoice per merchant and month, whatever the merchant's address is", { timeout: 60_000 }, () => {
+  it.each(["issued", "overdue", "paid", "void"])("finds the %s invoice again after the address changed", async (status) => {
+    const t = await tenant(`renamed ${status}`);
+    await subscribe(t, OLD_FEE);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    const { id, invoiceNumber: number } = await invoice(t, JULY);
+    await db.invoice.update({ where: { id }, data: { status, paidAt: status === "paid" ? new Date() : null } });
+    await changeSlug(t);
+    await use(t, JULY, 25);
+    await runJob(t, "2026-08-06T01:00:00.000Z");
+    await generate(t, JULY);
+    // The number stays as it was issued.
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ id, invoiceNumber: number });
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+  });
+
+  it.each([["the first time", false], ["again", true]])("when the address changes between two generations that overlap, %s", async (label, generatedBefore) => {
+    const t = await tenant(`overlap ${label}`);
+    await subscribe(t, OLD_FEE);
+    if (generatedBefore) {
+      await generateSettlementForVendor(t.id, JULY, { now: new Date("2026-07-20T00:00:00.000Z") });
+      await expect(invoices(t)).resolves.toEqual([]);
+    }
+    let runs!: Promise<PromiseSettledResult<unknown>[]>;
+    // The holder keeps both at their write of the settlement, after each has read that there is no invoice.
+    await db.$transaction(async (holder) => {
+      await holder.$executeRaw`LOCK TABLE "Settlement" IN SHARE MODE`;
+      const waiting = (count: number) => vi.waitFor(async () => {
+        const [row] = await db.$queryRaw<[{ waiting: number }]>`SELECT COUNT(*)::int AS "waiting" FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        expect(row.waiting).toBe(count);
+      }, { timeout: 10_000, interval: 20 });
+      const first = generateSettlementForVendor(t.id, JULY);
+      runs = Promise.allSettled([first]);
+      await waiting(1);
+      await changeSlug(t);
+      runs = Promise.allSettled([first, generateSettlementForVendor(t.id, JULY)]);
+      await waiting(2);
+    }, { timeout: 30_000 });
+    const results = await runs;
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "issued", totalCents: OLD_FEE });
+  });
+
+  it("uses the paid one, then the open one, when an earlier version already issued two", async () => {
+    const t = await tenant("two already");
+    await subscribe(t, OLD_FEE);
+    const row = (status: string) => ({ vendorId: t.id, monthKey: JULY, status, monthlyFeeCents: OLD_FEE, subtotalCents: OLD_FEE, totalCents: OLD_FEE, invoiceNumber: `A2101-${randomUUID()}` });
+    await db.invoice.create({ data: row("void") });
+    const open = await db.invoice.create({ data: row("issued") });
+    await expect(generateSettlementForVendor(t.id, JULY)).resolves.toMatchObject({ invoice: { id: open.id } });
+    const paid = await db.invoice.create({ data: row("paid") });
+    await expect(generateSettlementForVendor(t.id, JULY)).resolves.toMatchObject({ invoice: { id: paid.id }, invoiceOutcome: "kept_paid" });
+    await expect(invoices(t, JULY)).resolves.toHaveLength(3);
   });
 });

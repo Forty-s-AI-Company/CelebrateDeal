@@ -19,10 +19,12 @@ import {
   settlementMonthEnded,
   settleNetPayable,
 } from "@/lib/settlement-period";
-import { DEFAULT_BILLING_CYCLE_DAY, MissingSubscriptionError } from "@/lib/settlement-plan";
+import { DEFAULT_BILLING_CYCLE_DAY, MissingSubscriptionError, settlementMonthPlan } from "@/lib/settlement-plan";
 import { upsertUsageSnapshot } from "@/lib/usage-estimation";
 
 const TERMINAL_INVOICE_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
+
+const MONTHLY_INVOICE = "monthly";
 
 const INVOICE_AMOUNT_FIELDS = [
   "monthlyFeeCents",
@@ -102,7 +104,7 @@ export function invoiceAmountsMatch(
 /** The amounts an invoice keeps although the month now adds up to something else. */
 export type InvoiceDifference = Partial<Record<typeof INVOICE_AMOUNT_FIELDS[number], { invoice: number; calculated: number }>>;
 
-function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot): InvoiceDifference | null {
+function invoiceDifferenceOf(invoice: Pick<Invoice, typeof INVOICE_AMOUNT_FIELDS[number]>, expected: InvoiceAmountSnapshot): InvoiceDifference | null {
   if (invoiceAmountsMatch(invoice, expected)) return null;
   return Object.fromEntries(INVOICE_AMOUNT_FIELDS
     .filter((field) => invoice[field] !== expected[field])
@@ -152,8 +154,10 @@ function decideInvoice(input: {
   return expected.totalCents > 0 ? "updated" : "voided";
 }
 
+const NO_AMOUNTS = Object.fromEntries(INVOICE_AMOUNT_FIELDS.map((field) => [field, 0])) as Record<typeof INVOICE_AMOUNT_FIELDS[number], number>;
+
 const NO_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["no_plan", "billing_closed", "month_not_ended", "nothing_to_bill"]);
-const DIFFERING_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["kept_paid", "kept_scheduled", "kept_pending_payment"]);
+const DIFFERING_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["kept_paid", "kept_scheduled", "kept_pending_payment", "kept_void"]);
 
 /**
  * The plan fees the settlement shows: what the merchant is billed for the
@@ -212,11 +216,50 @@ async function readInvoiceDecision(
     billingOpen: await billingOpenForMonth(tx, input.vendorId, monthRange(input.monthKey).end),
     paymentPending: invoice !== null && await invoicePaymentPending(tx, invoice),
   });
+  // A void invoice collects nothing, whatever amounts it was issued with.
+  const charged = invoiceOutcome === "kept_void" ? NO_AMOUNTS : invoice;
   return {
     invoiceOutcome,
-    invoiceDifference: invoice && DIFFERING_INVOICE_OUTCOMES.has(invoiceOutcome) ? invoiceDifferenceOf(invoice, expected) : null,
+    invoiceDifference: charged && DIFFERING_INVOICE_OUTCOMES.has(invoiceOutcome) ? invoiceDifferenceOf(charged, expected) : null,
     paidInvoice: invoiceOutcome === "kept_paid" ? invoice : null,
   };
+}
+
+/** The audit entry of a month that adds up to something its final (paid, refunded or void) invoice does not charge. */
+const FINAL_INVOICE_KEPT_ACTIONS: Partial<Record<InvoiceOutcome, string>> = {
+  kept_paid: "settlement_paid_invoice_kept",
+  kept_void: "settlement_void_invoice_kept",
+};
+
+async function auditFinalInvoiceDifference(
+  tx: Pick<Prisma.TransactionClient, "auditLog">,
+  settlement: Pick<Settlement, "id" | "vendorId" | "monthKey">,
+  input: { invoice: Invoice | null; invoiceOutcome: InvoiceOutcome; invoiceDifference: InvoiceDifference | null },
+) {
+  const action = FINAL_INVOICE_KEPT_ACTIONS[input.invoiceOutcome];
+  if (!action || !input.invoice || !input.invoiceDifference) return;
+  await writeAuditLogInTransaction(tx, {
+    vendorId: settlement.vendorId,
+    actorLabel: "settlement_generation",
+    action,
+    targetType: "Settlement",
+    targetId: settlement.id,
+    after: { monthKey: settlement.monthKey, invoiceId: input.invoice.id, invoiceStatus: input.invoice.status, difference: input.invoiceDifference },
+  });
+}
+
+/**
+ * The month's invoice, found by merchant and month and never by its number:
+ * the number contains the merchant's address (slug), which the merchant can
+ * change. One transaction per month writes the settlement row, whose
+ * `(vendorId, monthKey)` is unique, before it creates an invoice; of two
+ * Serializable generations that overlap, one aborts, so there is never a
+ * second invoice. When an earlier version already issued two, the paid one is
+ * used, then the open one.
+ */
+async function monthInvoice(tx: Pick<Prisma.TransactionClient, "invoice">, vendorId: string, monthKey: string) {
+  const invoices = await tx.invoice.findMany({ where: { vendorId, monthKey, invoiceType: MONTHLY_INVOICE }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+  return invoices.find((invoice) => isTerminalInvoiceStatus(invoice.status)) ?? invoices.find((invoice) => invoice.status !== "void") ?? invoices[0] ?? null;
 }
 
 /** The outcomes that neither create an invoice nor touch its amounts or deadline; null for every other one. */
@@ -235,10 +278,59 @@ export type SettlementGenerationResult = {
   /** Null when the month is not billed (`no_plan`, `billing_closed`, `month_not_ended`, `nothing_to_bill`); an existing invoice is left as it is. */
   invoice: Invoice | null;
   invoiceOutcome: InvoiceOutcome;
-  /** Set when an invoice kept its amounts (`kept_paid`, `kept_scheduled`, `kept_pending_payment`) while the settlement was recalculated. */
+  /**
+   * Set when an invoice kept its amounts (`kept_paid`, `kept_scheduled`, `kept_pending_payment`) while the settlement was
+   * recalculated, or is void (`kept_void`, charges 0) while the month adds up to something.
+   */
   invoiceDifference: InvoiceDifference | null;
   outcome: "created" | "updated" | "terminal_unchanged";
 };
+
+/** The domain error of a refused calculation, or null for any other error. */
+function calculationError(error: unknown) {
+  if (error instanceof StreamUsageReconciliationRequiredError) return new BillingCycleError("stream_reconciliation_required");
+  if (error instanceof UnsupportedCurrencyError) return new BillingCycleError("unsupported_currency");
+  if (error instanceof MissingSubscriptionError) return new BillingCycleError("missing_subscription");
+  if (error instanceof UnclassifiedPaymentPurposeError) return new BillingCycleError("unclassified_payment_purpose");
+  return null;
+}
+
+/**
+ * A21-01 (review MAJOR-1): whether locking this draft would lose platform
+ * fees. A locked month is never generated again, so neither is its invoice.
+ *
+ * - `draft_before_month_end`: the draft was last written before the month was
+ *   over, so the rest of the month is in neither it nor an invoice.
+ * - `invoice_missing`: the month has no invoice but one is due. The month is
+ *   calculated again instead of trusting the draft, whose fees can be 0 for a
+ *   reason that no longer holds. A month that cannot be calculated is refused
+ *   as well; generating it says why. A month that is never billed (no plan, no
+ *   billing module when it ended, nothing to charge) and one whose invoice is
+ *   void are fine.
+ *
+ * Call right before the lock, whose write is conditional on the same
+ * `updatedAt`; an invoice is never deleted. A month that is not over is left
+ * to `assertSettlementLockable`. The daily job generates every month that is
+ * not locked again, so a refused lock resolves itself.
+ */
+export async function settlementLockBillingError(
+  settlement: Pick<Settlement, "vendorId" | "monthKey" | "updatedAt">,
+  now = new Date(),
+): Promise<"draft_before_month_end" | "invoice_missing" | null> {
+  const { vendorId, monthKey, updatedAt } = settlement;
+  if (!settlementMonthEnded(monthKey, now)) return null;
+  if (!settlementMonthEnded(monthKey, updatedAt)) return "draft_before_month_end";
+  const db = getDb();
+  const range = monthRange(monthKey);
+  if (await monthInvoice(db, vendorId, monthKey)) return null;
+  if (!await settlementMonthPlan(db, vendorId, range) || !await billingOpenForMonth(db, vendorId, range.end)) return null;
+  try {
+    return invoiceAmountSnapshot(await calculateSettlement(vendorId, monthKey)).totalCents > 0 ? "invoice_missing" : null;
+  } catch (error) {
+    if (calculationError(error)) return "invoice_missing";
+    throw error;
+  }
+}
 
 /**
  * Generate one vendor's settlement and invoice as one Serializable unit.
@@ -287,13 +379,7 @@ export async function generateSettlementForVendor(
   try {
     calculation = await calculateSettlement(vendorId, monthKey);
   } catch (error) {
-    if (error instanceof StreamUsageReconciliationRequiredError) {
-      throw new BillingCycleError("stream_reconciliation_required");
-    }
-    if (error instanceof UnsupportedCurrencyError) throw new BillingCycleError("unsupported_currency");
-    if (error instanceof MissingSubscriptionError) throw new BillingCycleError("missing_subscription");
-    if (error instanceof UnclassifiedPaymentPurposeError) throw new BillingCycleError("unclassified_payment_purpose");
-    throw error;
+    throw calculationError(error) ?? error;
   }
   // F-068: Settlement amounts are BigInt; the calculation stays in exact numbers.
   const adjustmentAmountCents = existingSettlement ? ledgerCentsToNumber(existingSettlement.adjustmentAmountCents) : 0;
@@ -313,7 +399,6 @@ export async function generateSettlementForVendor(
     status: "draft",
   } as const;
   const expectedInvoiceAmounts = invoiceAmountSnapshot(calculation);
-  const invoiceNo = invoiceNumber(vendor.slug, monthKey, vendorId);
   const billingCycleDay = calculation.subscription?.billingCycleDay ?? DEFAULT_BILLING_CYCLE_DAY;
 
   try {
@@ -363,13 +448,7 @@ export async function generateSettlementForVendor(
         adjustmentCents: adjustmentAmountCents,
       });
 
-      const currentInvoice = await tx.invoice.findUnique({ where: { invoiceNumber: invoiceNo } });
-      // The invoice number is derived from this vendor, but a (vanishingly
-      // unlikely) collision must never let one vendor's run rewrite another
-      // vendor's invoice.
-      if (currentInvoice && currentInvoice.vendorId !== vendorId) {
-        throw new BillingCycleError("conflict");
-      }
+      const currentInvoice = await monthInvoice(tx, vendorId, monthKey);
       const { invoiceOutcome, invoiceDifference, paidInvoice } = await readInvoiceDecision(tx, {
         vendorId, monthKey, hasPlan: calculation.subscription !== null, invoice: currentInvoice, expected: expectedInvoiceAmounts, scheduled: options.scheduled ?? false, now,
       });
@@ -403,47 +482,45 @@ export async function generateSettlementForVendor(
       }
 
       const written = { settlement, invoiceOutcome, invoiceDifference, outcome: existingSettlement ? "updated" as const : "created" as const };
+      await auditFinalInvoiceDifference(tx, settlement, { invoice: currentInvoice, invoiceOutcome, invoiceDifference });
       const settledOnly = await invoiceWithoutNewTerms(tx, invoiceOutcome, currentInvoice);
       if (settledOnly) return { ...written, invoice: settledOnly.invoice };
-      if (paidInvoice && invoiceDifference) {
-        await writeAuditLogInTransaction(tx, {
-          vendorId,
-          actorLabel: "settlement_generation",
-          action: "settlement_paid_invoice_kept",
-          targetType: "Settlement",
-          targetId: settlement.id,
-          after: { monthKey, invoiceId: paidInvoice.id, invoiceStatus: paidInvoice.status, difference: invoiceDifference },
-        });
-        return { ...written, invoice: paidInvoice, outcome: "terminal_unchanged" as const };
-      }
+      if (paidInvoice && invoiceDifference) return { ...written, invoice: paidInvoice, outcome: "terminal_unchanged" as const };
       // A6: the deadline counts from the invoice's first creation (its
       // createdAt never changes, so regeneration never moves the deadline)
       // and is never earlier than the month's scheduled deadline.
       const dueAt = invoicePaymentDeadline(monthKey, billingCycleDay, currentInvoice?.createdAt ?? now);
       if (paidInvoice) {
-        const invoice = await tx.invoice.update({ where: { id: paidInvoice.id }, data: { dueAt } });
+        const invoice = await tx.invoice.update({ where: { id: paidInvoice.id, vendorId }, data: { dueAt } });
         return { ...written, invoice, outcome: "terminal_unchanged" as const };
       }
 
-      let invoice = await tx.invoice.upsert({
-        where: { invoiceNumber: invoiceNo },
-        create: {
-          vendorId,
-          monthKey,
-          invoiceNumber: invoiceNo,
-          invoiceType: "monthly",
-          ...expectedInvoiceAmounts,
-          dueAt,
-          status: "issued",
-          // The deadline anchor: pinned to the run time so a regeneration
-          // computes the same deadline as this first insert.
-          createdAt: now,
-        },
-        update: {
+      if (!currentInvoice) {
+        const created = await tx.invoice.create({
+          data: {
+            vendorId,
+            monthKey,
+            // Unique: should another merchant ever have the same number, nothing is written (P2002).
+            invoiceNumber: invoiceNumber(vendor.slug, monthKey, vendorId),
+            invoiceType: MONTHLY_INVOICE,
+            ...expectedInvoiceAmounts,
+            dueAt,
+            status: "issued",
+            // The deadline anchor: pinned to the run time so a regeneration
+            // computes the same deadline as this first insert.
+            createdAt: now,
+          },
+        });
+        return { ...written, invoice: created };
+      }
+
+      let invoice = await tx.invoice.update({
+        where: { id: currentInvoice.id, vendorId },
+        data: {
           ...(invoiceOutcome === "updated" ? expectedInvoiceAmounts : {}),
           // Regeneration refreshes an open invoice's deadline, and its amounts
-          // only when finance does it by hand (`updated`), but never its status
-          // or paidAt here. Terminal invoices use the guarded
+          // only when finance does it by hand (`updated`), but never its number,
+          // status or paidAt here. Terminal invoices use the guarded
           // branch above; reopening an overdue invoice is the guarded update
           // below.
           dueAt,
@@ -459,7 +536,7 @@ export async function generateSettlementForVendor(
       // to `issued`. The conditional update only ever moves `overdue` to
       // `issued` for this vendor's invoice, so a payment committed in between
       // can never be overwritten even without relying on the isolation level.
-      if (currentInvoice?.status === "overdue" && dueAt.getTime() >= now.getTime()) {
+      if (currentInvoice.status === "overdue" && dueAt.getTime() >= now.getTime()) {
         const reopened = await tx.invoice.updateMany({
           where: { id: invoice.id, vendorId, status: "overdue", dueAt: { gte: now } },
           data: { status: "issued" },

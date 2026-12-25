@@ -1,6 +1,9 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
+import { monthRange } from "@/lib/billing";
+import { billingOpenForMonth } from "@/lib/plan-fee-month";
+import { settlementMonthEnded } from "@/lib/settlement-period";
 import { settlementMonthPlanModeSql } from "@/lib/settlement-plan";
 
 /** The most rows the settlements page lists. */
@@ -14,6 +17,8 @@ export type OpenInvoiceDifference = {
   monthKey: string;
   /** A locked settlement cannot be generated again, so neither can its invoice. */
   settlementLocked: boolean;
+  /** Generating the month again by hand changes the invoice: not locked, over, and the merchant had the billing module then and has it now. */
+  canRegenerate: boolean;
   invoiceTotalCents: number;
   calculatedTotalCents: number;
 };
@@ -24,10 +29,14 @@ export type OpenInvoiceDifference = {
  * plan fees (billing-cycle.ts); its transaction service fee is on the invoice
  * only for a merchant that collects by itself, as in calculateSettlement. A
  * month without a plan is left out: its invoice stays payable as it was issued
- * (A20-11). One read over the open invoices of every merchant.
+ * (A20-11). One read over the open invoices of every merchant, then the module
+ * of the rows shown. `vendorIds` narrows it for tests, as in billing-cycle-job.ts.
  */
-export async function readOpenInvoiceDifferences(db: Pick<PrismaClient, "$queryRaw">): Promise<{ rows: OpenInvoiceDifference[]; truncated: boolean }> {
-  const rows = await db.$queryRaw<Array<Omit<OpenInvoiceDifference, "calculatedTotalCents"> & { calculatedTotalCents: bigint }>>`
+export async function readOpenInvoiceDifferences(
+  db: Pick<PrismaClient, "$queryRaw" | "vendor" | "auditLog">,
+  { vendorIds, now = new Date() }: { vendorIds?: readonly string[]; now?: Date } = {},
+): Promise<{ rows: OpenInvoiceDifference[]; truncated: boolean }> {
+  const rows = await db.$queryRaw<Array<Omit<OpenInvoiceDifference, "calculatedTotalCents" | "canRegenerate"> & { calculatedTotalCents: bigint }>>`
     SELECT open."invoiceId", open."invoiceNumber", open."vendorId", v."name" AS "vendorName", open."monthKey",
       open."settlementLocked", open."invoiceTotalCents", open."planFeeCents" + fee."invoicedCents" AS "calculatedTotalCents"
     FROM (
@@ -40,6 +49,7 @@ export async function readOpenInvoiceDifferences(db: Pick<PrismaClient, "$queryR
       FROM "Invoice" i
       JOIN "Settlement" s ON s."vendorId" = i."vendorId" AND s."monthKey" = i."monthKey"
       WHERE i."status" IN ('issued', 'overdue') AND i."invoiceType" = 'monthly'
+        ${vendorIds ? Prisma.sql`AND i."vendorId" IN (${Prisma.join([...vendorIds])})` : Prisma.empty}
     ) open
     CROSS JOIN LATERAL (SELECT CASE WHEN open."planMode" = 'platform' THEN 0 ELSE open."transactionServiceFeeCents" END AS "invoicedCents") fee
     JOIN "Vendor" v ON v."id" = open."vendorId"
@@ -47,8 +57,14 @@ export async function readOpenInvoiceDifferences(db: Pick<PrismaClient, "$queryR
     ORDER BY open."monthKey", v."name", open."invoiceId"
     LIMIT ${OPEN_INVOICE_DIFFERENCES_SHOWN + 1}
   `;
+  const shown: OpenInvoiceDifference[] = [];
+  for (const row of rows.slice(0, OPEN_INVOICE_DIFFERENCES_SHOWN)) {
+    const canRegenerate = !row.settlementLocked && settlementMonthEnded(row.monthKey, now)
+      && await billingOpenForMonth(db, row.vendorId, monthRange(row.monthKey).end);
+    shown.push({ ...row, canRegenerate, calculatedTotalCents: ledgerCentsToNumber(row.calculatedTotalCents) });
+  }
   return {
-    rows: rows.slice(0, OPEN_INVOICE_DIFFERENCES_SHOWN).map((row) => ({ ...row, calculatedTotalCents: ledgerCentsToNumber(row.calculatedTotalCents) })),
+    rows: shown,
     truncated: rows.length > OPEN_INVOICE_DIFFERENCES_SHOWN,
   };
 }
