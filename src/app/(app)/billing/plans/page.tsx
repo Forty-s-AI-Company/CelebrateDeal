@@ -101,7 +101,7 @@ function PaymentsNeedingPlatformNotice({ payments }: { payments: Awaited<ReturnT
     <Card className="mb-4 border-amber-200 bg-amber-50">
       <p className="text-sm font-semibold text-amber-950">這筆付款需要平台處理</p>
       <p className="mt-1 text-sm text-amber-900">
-        已收到以下款項，但付款完成前您已改選其他方案，所以這筆付款沒有開通方案。平台已收到通知，會與您確認並處理退款，您不需要重複付款。
+        已收到以下款項，但沒有用來開通方案：可能是付款完成前您已改選其他方案，或同一個方案付了兩次。平台已收到通知，會與您確認並處理退款，您不需要重複付款。
       </p>
       <ul className="mt-2 grid gap-1 text-sm text-amber-950">
         {payments.map((payment) => (

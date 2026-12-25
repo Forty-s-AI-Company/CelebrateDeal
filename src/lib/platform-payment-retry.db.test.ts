@@ -961,6 +961,7 @@ describe("the pending-payment job closes merchant checkouts nobody paid (F-2)", 
 
     expect(await payment(old.id)).toMatchObject({ status: "paid", providerTradeNo: answer.tradeNo });
     expect(await subscriptions(vendor.id)).toEqual(["active", "payment_superseded"]);
+    expect(await workItems(vendor.id)).toEqual([]);
   });
 
   it("leaves a buyer order with a stock reservation exactly as before", async () => {
