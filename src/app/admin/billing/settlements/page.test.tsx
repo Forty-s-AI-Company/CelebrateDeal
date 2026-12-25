@@ -63,6 +63,7 @@ describe("/admin/billing/settlements feedback", () => {
     ["generated_without_plan", "沒有開立或修改帳單"],
     ["invoice_kept", "帳單金額沒有變"],
     ["generated_without_billing", "之後才開放不會補開以前月份的帳單"],
+    ["generated_month_not_ended", "才會開帳單"],
     ["generated_without_amount", "沒有開立帳單"],
     ["invoice_payment_pending", "商家正在支付這張帳單"],
     ["invoice_voided", "帳單已改為作廢，商家不用再付款"],

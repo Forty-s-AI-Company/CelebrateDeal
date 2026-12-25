@@ -16,6 +16,7 @@ import {
   assertSettlementInputsUnchanged,
   SettlementCarryForwardError,
   SettlementInputsChangedError,
+  settlementMonthEnded,
   settleNetPayable,
 } from "@/lib/settlement-period";
 import { DEFAULT_BILLING_CYCLE_DAY, MissingSubscriptionError } from "@/lib/settlement-plan";
@@ -112,8 +113,10 @@ function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot):
  * A21-01: what one generation does with the month's invoice.
  *
  * - `created`, `updated`, `unchanged`: the invoice has the calculated amounts.
- * - `no_plan`, `billing_closed`, `nothing_to_bill`: the month is settled only.
- *   No invoice is created and an existing one is left as it is.
+ * - `no_plan`, `billing_closed`, `month_not_ended`, `nothing_to_bill`: the month
+ *   is settled only. No invoice is created and an existing one is left as it
+ *   is. A month that is not over (UTC) is only a draft for finance to look at:
+ *   its invoice would miss the rest of the month and never change by itself.
  * - `voided`: finance regenerated an unpaid invoice and nothing is left to charge.
  * - `kept_paid`: paid or refunded; `kept_scheduled`: issued, and the scheduled
  *   job never changes the amounts of an issued invoice; `kept_pending_payment`:
@@ -121,13 +124,14 @@ function invoiceDifferenceOf(invoice: Invoice, expected: InvoiceAmountSnapshot):
  */
 export type InvoiceOutcome =
   | "created" | "updated" | "unchanged"
-  | "no_plan" | "billing_closed" | "nothing_to_bill"
+  | "no_plan" | "billing_closed" | "month_not_ended" | "nothing_to_bill"
   | "voided"
   | "kept_paid" | "kept_scheduled" | "kept_pending_payment" | "kept_void";
 
 function decideInvoice(input: {
   hasPlan: boolean;
   billingOpen: boolean;
+  monthEnded: boolean;
   invoice: Invoice | null;
   expected: InvoiceAmountSnapshot;
   scheduled: boolean;
@@ -138,6 +142,7 @@ function decideInvoice(input: {
   if (!input.hasPlan) return "no_plan";
   if (invoice && isTerminalInvoiceStatus(invoice.status)) return "kept_paid";
   if (!input.billingOpen) return "billing_closed";
+  if (!input.monthEnded) return "month_not_ended";
   if (!invoice) return expected.totalCents > 0 ? "created" : "nothing_to_bill";
   if (invoice.status === "void") return "kept_void";
   const matches = invoiceAmountsMatch(invoice, expected);
@@ -147,7 +152,7 @@ function decideInvoice(input: {
   return expected.totalCents > 0 ? "updated" : "voided";
 }
 
-const NO_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["no_plan", "billing_closed", "nothing_to_bill"]);
+const NO_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["no_plan", "billing_closed", "month_not_ended", "nothing_to_bill"]);
 const DIFFERING_INVOICE_OUTCOMES: ReadonlySet<InvoiceOutcome> = new Set(["kept_paid", "kept_scheduled", "kept_pending_payment"]);
 
 /**
@@ -198,11 +203,12 @@ async function voidInvoice(tx: Pick<Prisma.TransactionClient, "invoice">, invoic
 
 async function readInvoiceDecision(
   tx: Pick<Prisma.TransactionClient, "vendor" | "auditLog" | "paymentTransaction">,
-  input: { vendorId: string; monthKey: string; hasPlan: boolean; invoice: Invoice | null; expected: InvoiceAmountSnapshot; scheduled: boolean },
+  input: { vendorId: string; monthKey: string; hasPlan: boolean; invoice: Invoice | null; expected: InvoiceAmountSnapshot; scheduled: boolean; now: Date },
 ) {
   const { invoice, expected } = input;
   const invoiceOutcome = decideInvoice({
     ...input,
+    monthEnded: settlementMonthEnded(input.monthKey, input.now),
     billingOpen: await billingOpenForMonth(tx, input.vendorId, monthRange(input.monthKey).end),
     paymentPending: invoice !== null && await invoicePaymentPending(tx, invoice),
   });
@@ -226,7 +232,7 @@ export type SettlementGenerationResult = {
   existingSettlement: Settlement | null;
   calculation: SettlementCalculation;
   settlement: Settlement;
-  /** Null when the month is not billed (`no_plan`, `billing_closed`, `nothing_to_bill`); an existing invoice is left as it is. */
+  /** Null when the month is not billed (`no_plan`, `billing_closed`, `month_not_ended`, `nothing_to_bill`); an existing invoice is left as it is. */
   invoice: Invoice | null;
   invoiceOutcome: InvoiceOutcome;
   /** Set when an invoice kept its amounts (`kept_paid`, `kept_scheduled`, `kept_pending_payment`) while the settlement was recalculated. */
@@ -365,7 +371,7 @@ export async function generateSettlementForVendor(
         throw new BillingCycleError("conflict");
       }
       const { invoiceOutcome, invoiceDifference, paidInvoice } = await readInvoiceDecision(tx, {
-        vendorId, monthKey, hasPlan: calculation.subscription !== null, invoice: currentInvoice, expected: expectedInvoiceAmounts, scheduled: options.scheduled ?? false,
+        vendorId, monthKey, hasPlan: calculation.subscription !== null, invoice: currentInvoice, expected: expectedInvoiceAmounts, scheduled: options.scheduled ?? false, now,
       });
       const amounts = {
         ...calculatedAmounts,

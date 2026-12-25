@@ -1,4 +1,5 @@
 import type { Invoice, PaymentTransaction, Prisma, VendorSubscription } from "@prisma/client";
+import { BETA_PLAN_CODE } from "@/lib/beta-plan";
 import type { PaymentWebhookPayloadInput } from "@/lib/payment-providers/contract";
 import {
   platformPaymentWorkItemMarker,
@@ -106,7 +107,9 @@ async function activatePlatformSubscription(db: Prisma.TransactionClient, input:
  * A21-02 F-1 / F-3. A paid event activates a selection that is still waiting,
  * or whose earlier attempt failed (or was closed as abandoned), unless the
  * vendor has chosen a plan since: then the money is kept, nothing is
- * activated, and platform finance gets the payment. A selection that was once
+ * activated, and platform finance gets the payment. The free closed-beta plan
+ * is given by the platform, not chosen by the vendor, so a payment still
+ * replaces it (A21-05). A selection that was once
  * active, or whose payment was refunded, is left as it is.
  */
 async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription): Promise<SubscriptionOutcome> {
@@ -115,7 +118,12 @@ async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymen
   if (!waiting || !holdsCollection(input.transaction)) return { subscription, workItem: null };
 
   const newerSelection = await db.vendorSubscription.findFirst({
-    where: { vendorId: input.vendorId, status: { in: ["pending_payment", "active"] }, createdAt: { gt: subscription.createdAt } },
+    where: {
+      vendorId: input.vendorId,
+      status: { in: ["pending_payment", "active"] },
+      createdAt: { gt: subscription.createdAt },
+      plan: { code: { not: BETA_PLAN_CODE } },
+    },
     select: { id: true },
   });
   if (newerSelection) {

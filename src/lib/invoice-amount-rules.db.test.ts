@@ -244,6 +244,17 @@ describe("M-1: the month whose plan was paid at checkout has no monthly fee", { 
     }
     await runJob(t, "2026-08-06T00:00:00.000Z");
     await expect(invoice(t, JULY)).resolves.toMatchObject({ monthlyFeeCents: NEW_FEE });
+    // The read of one merchant and the platform page's read of every merchant agree.
+    await expect(readPrepaidPlanMonths(db, t.id)).resolves.toEqual([]);
+    const everyone = await readPrepaidPlanMonths(db, "all-vendors");
+    expect(everyone.filter((month) => month.subscriptionId === own.id)).toEqual([]);
+
+    // The same payment does count once it is this merchant's own.
+    const paid = await pending(t, NEW_FEE, "platform_subscription", checkout(own.id));
+    await db.paymentTransaction.update({ where: { id: paid.id }, data: { status: "paid" } });
+    const prepaid = { vendorId: t.id, subscriptionId: own.id, monthKey: JULY };
+    await expect(readPrepaidPlanMonths(db, t.id)).resolves.toEqual([prepaid]);
+    expect((await readPrepaidPlanMonths(db, "all-vendors")).filter((month) => month.subscriptionId === own.id)).toEqual([prepaid]);
   });
 
   it("ignores a superseded checkout, and a full refund ends the plan instead of making the month free", async () => {
@@ -399,6 +410,92 @@ describe("M-2 / F-6: an issued invoice never changes by itself", { timeout: 60_0
     }
     // At least one of the two always goes through, whichever wins.
     expect(started + regenerated).toBeGreaterThanOrEqual(6);
+  });
+});
+
+describe("an invoice that was paid twice (A21-02, A21-03)", { timeout: 60_000 }, () => {
+  it.each([["recorded as unused", true], ["from before the marker", false]])("stays paid, with its amounts, when the duplicate is refunded and the month generated again: %s", async (label, marked) => {
+    const t = await tenant(`paid twice, ${label}`);
+    await subscribe(t, OLD_FEE);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    const issued = await invoice(t, JULY);
+    const metadata = { billingPurpose: "invoice_payment", invoiceId: issued.id };
+    const [first, duplicate] = [await pending(t, OLD_FEE, "invoice_payment", metadata), await pending(t, OLD_FEE, "invoice_payment", metadata)];
+    for (const payment of [first, duplicate]) await notify(t, payment, { eventType: "paid", grossAmountCents: OLD_FEE, occurredAt: "2026-08-05T02:00:00.000Z" });
+    if (!marked) await db.paymentTransaction.update({ where: { id: duplicate.id }, data: { metadata } });
+    const paid = await invoice(t, JULY);
+    expect(paid).toMatchObject({ status: "paid", totalCents: OLD_FEE });
+
+    await notify(t, duplicate, { eventType: "refunded", refundAmountCents: OLD_FEE });
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: duplicate.id } })).resolves.toMatchObject({ status: "refunded" });
+    await expect(invoice(t, JULY)).resolves.toEqual({ ...paid, updatedAt: expect.any(Date) });
+    await use(t, JULY, 25);
+    await runJob(t, "2026-08-06T01:00:00.000Z");
+    await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=invoice_kept`);
+    await expect(invoice(t, JULY)).resolves.toEqual({ ...paid, updatedAt: expect.any(Date) });
+
+    // Refunding the payment that covers it is a refund of the invoice.
+    await notify(t, first, { eventType: "refunded", refundAmountCents: OLD_FEE });
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "refunded", totalCents: OLD_FEE });
+  });
+
+  it("is not settled by a late payment of the amount it had before finance changed it", async () => {
+    const t = await tenant("late old amount");
+    await subscribe(t, OLD_FEE);
+    await runJob(t, "2026-08-05T01:00:00.000Z");
+    const issued = await invoice(t, JULY);
+    await startInvoicePayment(t, issued.id);
+    const [payment] = await invoicePayments(t);
+    await notify(t, payment!, { eventType: "failed" });
+    await use(t, JULY, 25);
+    await expect(generate(t, JULY)).resolves.toBe(PAGE);
+    const updated = await invoice(t, JULY);
+    expect(updated.totalCents).toBeGreaterThan(issued.totalCents);
+
+    await notify(t, payment!, { eventType: "paid", grossAmountCents: OLD_FEE, occurredAt: "2026-08-05T03:00:00.000Z" });
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: payment!.id } })).resolves.toMatchObject({ status: "paid" });
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "issued", totalCents: updated.totalCents, paidAt: null });
+    await expect(db.webhookEvent.count({ where: { eventId: `manual:invoice-payment:${payment!.id}` } })).resolves.toBe(1);
+    await notify(t, payment!, { eventType: "refunded", refundAmountCents: OLD_FEE });
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "issued", totalCents: updated.totalCents });
+  });
+});
+
+describe("a month that is not over gets a draft settlement and no invoice", { timeout: 60_000 }, () => {
+  it("until the month's last moment in UTC", async () => {
+    const t = await tenant("unfinished");
+    await subscribe(t, OLD_FEE);
+    await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    // The second one is already 1 August in Taiwan.
+    for (const at of ["2026-07-15T04:00:00.000Z", "2026-07-31T23:59:59.999Z"]) {
+      setNow(at);
+      await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=generated_month_not_ended`);
+      await expect(settlement(t, JULY)).resolves.toMatchObject({ status: "draft", monthlyFeeCents: BigInt(OLD_FEE), finalPayoutAmountCents: BigInt(96_000) });
+      await expect(invoices(t)).resolves.toEqual([]);
+    }
+    await use(t, JULY, 25);
+    setNow("2026-08-01T00:00:00.000Z");
+    await expect(generate(t, JULY)).resolves.toBe(PAGE);
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ status: "issued", totalCents: OLD_FEE + 3 * PER_TEN_EVENTS });
+  });
+
+  it("leaves an invoice that was issued too early as it is until then", async () => {
+    const t = await tenant("issued early");
+    await subscribe(t, OLD_FEE);
+    const early = await db.invoice.create({ data: { vendorId: t.id, monthKey: JULY, status: "issued", monthlyFeeCents: 1, subtotalCents: 1, totalCents: 1, invoiceNumber: invoiceNumber(t.slug, JULY, t.id) } });
+    setNow("2026-07-31T23:59:59.999Z");
+    await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?status=generated_month_not_ended`);
+    await expect(invoice(t, JULY)).resolves.toEqual(early);
+    setNow("2026-08-01T00:00:00.000Z");
+    await expect(generate(t, JULY)).resolves.toBe(PAGE);
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ totalCents: OLD_FEE });
+  });
+
+  it("says so only when the merchant would be billed at all", async () => {
+    setNow("2026-07-15T04:00:00.000Z");
+    const closed = await tenant("unfinished, closed", { grants: [] });
+    await subscribe(closed, OLD_FEE);
+    await expect(generate(closed, JULY)).resolves.toBe(`${PAGE}?status=generated_without_billing`);
   });
 });
 

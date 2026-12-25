@@ -4,6 +4,7 @@ import type { InvoiceOutcome, SettlementGenerationResult } from "@/lib/billing-c
 const STATUS_BY_INVOICE_OUTCOME: Partial<Record<InvoiceOutcome, string>> = {
   no_plan: "generated_without_plan",
   billing_closed: "generated_without_billing",
+  month_not_ended: "generated_month_not_ended",
   nothing_to_bill: "generated_without_amount",
   voided: "invoice_voided",
   kept_pending_payment: "invoice_payment_pending",

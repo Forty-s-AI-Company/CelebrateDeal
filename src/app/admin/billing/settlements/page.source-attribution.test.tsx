@@ -241,7 +241,7 @@ describe("admin settlement source attribution", () => {
       mocks.settlementFindMany.mockResolvedValue([settlement({ status: "draft", lockedAt: null })]);
       mocks.queryRaw.mockResolvedValue([{ vendorId: vendor.id, settlementMonthKey: "2026-07", paidMonthKey: "2026-06", paymentCount: 1, grossAmountCents: BigInt(10_000), orderNumbers: ["LATE-1"] }]);
       const open = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
-      expect(open).toContain("月份還沒結束，台灣時間次月 1 日上午 8 點後才能鎖定月結。");
+      expect(open).toContain("月份還沒結束，這是目前為止的草稿。台灣時間次月 1 日上午 8 點後才會開帳單，也才能鎖定月結。");
       expect(open).not.toContain("正在鎖定月結");
       expect(open).toContain("2026-06 付款 1 筆，付款金額合計 NT$100；訂單編號：LATE-1");
       vi.setSystemTime(new Date("2026-08-01T00:00:00.000Z"));

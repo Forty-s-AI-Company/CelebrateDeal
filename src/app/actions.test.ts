@@ -5893,7 +5893,7 @@ describe("generateSettlementAction", () => {
     // Exact addresses: an outcome that needs no explanation adds nothing (A21-01).
     const outcomes = [
       ["kept_paid", difference, "?status=invoice_kept"], ["kept_paid", null, ""], ["no_plan", null, "?status=generated_without_plan"],
-      ["billing_closed", null, "?status=generated_without_billing"], ["nothing_to_bill", null, "?status=generated_without_amount"],
+      ["billing_closed", null, "?status=generated_without_billing"], ["nothing_to_bill", null, "?status=generated_without_amount"], ["month_not_ended", null, "?status=generated_month_not_ended"],
       ["kept_pending_payment", difference, "?status=invoice_payment_pending"], ["voided", null, "?status=invoice_voided"], ["kept_void", null, "?status=invoice_void_kept"],
       ["created", null, ""], ["updated", null, ""], ["unchanged", null, ""],
     ] as const;
@@ -6103,6 +6103,8 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.coursePayoutCreate,
           updateMany: mocks.coursePayoutUpdateMany,
         },
+        // A21-03: this payment earned no platform referral commission.
+        platformReferralCommission: { findUnique: vi.fn().mockResolvedValue(null) },
         // F-045: the shared post-refund hook reads the inventory reservation.
         inventoryReservation: { findUnique: vi.fn().mockResolvedValue(null) },
       });

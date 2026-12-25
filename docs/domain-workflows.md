@@ -549,7 +549,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 實作：`src/lib/platform-referral-payout.ts`。只記錄財務已在外部完成的轉帳，不會真的匯款。所有寫入都在呼叫端的 Serializable 交易內。
 
-- **月份要結束才能進批次**：以 UTC 月份判斷（`platformReferralPayoutMonthEnded`，和月結同規則），否則 `month_not_ended`。
+- **月份要結束才能進批次**：以 UTC 月份判斷（`settlementMonthEnded`，和月結鎖定同一個函式），否則 `month_not_ended`。
 - **標記已出款會重新加總**：`markPlatformReferralPayoutPaid` 在同一交易內重加佣金帳目，和批次金額不同就拒絕（`ledger_changed`，「進批次後有退款或拒付…請先重算這筆」）。退款與拒付沖回時會讀推薦人該月的出款列（`readPayoutHoldingCommission`），所以同時發生時資料庫一定讓其中一筆重來，不會照舊金額付出去。
 - **重算這筆**：`recalculatePlatformReferralPayout` 只接受 `batched`；金額改成目前帳目淨額、離開批次回到 `pending`，原批次總額與筆數同步扣掉，下一次建批次再收進去。淨額為 0 時改成 `void` 並寫固定原因，不留在批次；之後那個月又有新佣金時會重新變成 `pending`。金額沒變就拒絕（`ledger_unchanged`）。
 - **同步整個月**：只略過金額對不上的那幾列，其他推薦人照常進批次。
@@ -867,7 +867,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **補單排程**：方案與帳單付款得到「逾期」、最後一次「查無」，或超過 3 天且從沒查到過時，用同一個函式關閉。買家訂單的行為不變。
 - **不適用**：demo 等沒有查詢功能的付款方式、staging 的正式金流方案測試（Preview＋正式商店，含 retry permit）維持原本規則。
 - **付了已改選的方案（F-1）**：不開通，建立 `manual:plan-superseded:<交易 id>`。商家的方案頁顯示「這筆付款需要平台處理」。不產生推薦佣金，也不算第一次購買。
-- **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；已有更新的選擇（較晚的 `pending_payment` 或 `active`）則照 F-1。
+- **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；已有更新的選擇（較晚的 `pending_payment` 或 `active`）則照 F-1。平台管理員套用的封測方案（`beta-growth`）不是商家的選擇，不算在內：之前開始的方案付款入帳後照常開通並取代封測方案（A21-05）。
 - **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後不論從平台退款、退款對帳或收到退款通知，都不看也不改帳單。`failed` 通知不比對金額。
 - **同一訂單被扣兩次（F-4，方案、帳單、買家訂單都適用）**：交易已入帳且有 `providerTradeNo`，又收到不同 `TradeNo` 的已付款（回呼、補單查詢或重試用盡的恢復）：交易、訂單、庫存、佣金都不動，建立 `manual:duplicate-capture:<交易 id>:<新 TradeNo>`，回 200。這第二筆的退款通知也不會記到原交易。
 - **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款（含逾時後由退款對帳記帳）後自動結案，部分退款維持開啟。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。
@@ -917,13 +917,14 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **選方案付款的那個月不再收月費**（M-1）：該月採用的訂閱（`settlementMonthPlan`）如果是同一個月在方案結帳付款開通的，月費是 0，其他費用照算，不按天折算。只認伺服器建立的方案付款：同一商家、metadata `billingPurpose = platform_subscription_checkout` 且 `platformSubscriptionId` 就是這筆訂閱、狀態 `paid` 或 `partially_refunded`。全額退款、付款失敗、`payment_superseded` 都不算；沒有經過結帳的訂閱（例如人工建立）照收。
   - 「哪個月付款」是付款通知 `occurredAt` 的 UTC 月份：webhook 在同一個交易把它寫成 `VendorSubscription.startedAt`，也用它算平台推薦第一次付款的 `serviceMonthKey`，兩邊都走 `utcMonthKey`，不可以另寫一份。不用付款列自己的 `occurredAt`，因為後來的狀態變更會改它。
   - 帳單列表、帳單明細（含列印）與兩個月結頁會顯示「本月月費已在選方案時付清」。
-  - **推薦續費佣金**：計算基礎是帳單月費，所以月費 0 的月份沒有續費佣金。第一次開通的月份本來就由第一次付款的佣金涵蓋。商家之後**升級方案**的那個月，月費改由方案結帳收、不在帳單上，而方案結帳只有商家的第一次付款有佣金，所以那個月推薦人沒有佣金；是否要補，待 owner 決定。
+  - **推薦續費佣金**：計算基礎是帳單月費，所以月費 0 的月份沒有續費佣金。第一次開通的月份本來就由第一次付款的佣金涵蓋。商家之後**升級方案**的那個月，月費改由方案結帳收、不在帳單上，而方案結帳只有商家的第一次付款有佣金，所以那個月推薦人目前沒有佣金；會在 A21-10 補上。
 - **帳單開出去之後，排程不改金額**（M-2／F-6）：帳單是 `issued`／`overdue` 時，排程只更新月結與撥款。重算不同就計入排程結果 `openInvoiceDifferences`，後台月結頁「帳單金額和最新計算不同」列出兩個金額（`readOpenInvoiceDifferences`，最多 50 列；帳單付款、作廢或改成一致後就消失）。
   - 財務在月結頁手動「產生月結」時才更新帳單金額，而且帳單要還沒付款、沒有進行中（`pending`）的帳單付款。商家正在付款時帳單不變、月結照樣更新，頁面說明原因。付款檢查與帳單更新在同一個 Serializable 交易，商家建立帳單付款也是 Serializable 並讀同一張帳單，所以兩者同時發生時一定有一方重試，付款金額永遠等於帳單金額。
   - 月結鎖定後不能重新產生，帳單就維持原金額；要改帳單請在鎖定之前。
   - 已付款／已退款的帳單沿用 A20-11；沒有方案的月份（方案付款已全額退款）帳單也沿用 A20-11，維持原樣且不列入差異清單。
 - **沒有「平台方案、帳單、用量與月結」模組（`billing`）就不開帳單**（M-5）：排程與手動都只產生月結，已存在的帳單不動，計入 `settledWithoutInvoice`。月結上的方案費用顯示 0，因為沒有向商家收。之後才開放**不補開**以前月份：商家必須現在有權限，而且在該月結束時（次月 1 日 00:00 UTC）就有。月底當時的權限取自月底之後第一筆 `update_vendor_beta_feature_grants` 稽核的 `before`；之後沒有變更過就是目前的值。直接改資料庫的權限沒有稽核，會被當成一直如此。
 - **同一筆交易服務費只收一次**（M-6 b）：平台代收的月份，付款上的 `platformFeeCents` 已從撥款扣掉，帳單的交易服務費是 0。只有商家自行收款（`paymentMode = byo`）的月份平台沒有撥款可扣，才列在帳單上；目前沒有這種付款。月結的 `transactionServiceFeeCents` 在兩種情況都存當月的費用。
+- **月份結束後才開帳單**：月份（UTC，`settlementMonthEnded`）還沒結束時，財務仍可產生月結草稿查看，但不建立也不修改帳單（`month_not_ended`），頁面說明月份結束後才會開帳單。否則會開出只算到當天的帳單，之後排程又不會改它。
 - **沒有金額就不開帳單**（m-1）：總額 0 不建立帳單（計入 `settledWithoutInvoice`）。未付款的帳單手動重新產生後變成 0，改成 `void`，保留開立時的金額；作廢後不會恢復，也不會重開。商家帳單頁的累計金額不含作廢帳單。舊的 0 元帳單不會被標成逾期，手動重新產生就會作廢。
 - **封測方案涵蓋過的月份不收超額費**：`beta-growth` 在該月任何時間有效過（`betaPlanCoveredMonth`），整個月的超額費是 0，封測期間的免費用量不會因為月中改買付費方案而被收費。
 - **回歸測試**：`src/lib/invoice-amount-rules.db.test.ts`（真實 PostgreSQL，含排程連跑三天、付款進行中重新產生、付款與重新產生同時發生、月中升級、退款、封測、0 元）。

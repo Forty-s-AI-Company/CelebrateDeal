@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { appendPlatformReferralCommissionLedgerEntry } from "@/lib/platform-referral-commission";
-import { settlementMonthKeyOf } from "@/lib/settlement-period";
+import { settlementMonthEnded } from "@/lib/settlement-period";
 
 export type PlatformReferralPayoutDb = Pick<
   Prisma.TransactionClient,
@@ -25,18 +25,6 @@ const LEDGER_CHANGED_MESSAGE = "進批次後有退款或拒付，出款金額和
 
 /** Why a recalculated payout with nothing left to pay is closed (its `outcomeReason`). */
 export const PLATFORM_REFERRAL_PAYOUT_NOTHING_LEFT_REASON = "進批次後佣金已因退款或拒付全數沖回，淨額為 0，不需出款。";
-
-/**
- * A21-03: a payout batch is only for a month that is over, so no later payment
- * of that month can still add commission. Months are UTC, as in the
- * settlement (`monthRange`) and in PlatformReferralCommission.monthKey.
- * Same rule as settlementMonthEnded (A20-11, #917); use that one
- * once both are merged.
- */
-export function platformReferralPayoutMonthEnded(monthKey: string, now: Date) {
-  // YYYY-MM compares in calendar order.
-  return monthKey < settlementMonthKeyOf(now);
-}
 
 type PlatformReferralPayoutPeriod = {
   monthKey: string;
@@ -211,14 +199,15 @@ export async function listPlatformReferralPayoutDifferences(
 
 /**
  * Groups pending owner/month rows into an auditable local batch; no transfer
- * is performed. Refused while the month is not over (A21-03).
+ * is performed. Refused while the month is not over (A21-03, the settlement's
+ * own rule), so no later payment of the month can still add commission.
  */
 export async function createPlatformReferralPayoutBatch(
   db: PlatformReferralPayoutDb,
   input: { monthKey: string; batchNumber: string; batchDate: Date; now?: Date },
 ) {
   const monthKey = validMonthKey(input.monthKey);
-  if (!platformReferralPayoutMonthEnded(monthKey, input.now ?? new Date())) {
+  if (!settlementMonthEnded(monthKey, input.now ?? new Date())) {
     throw new PlatformReferralPayoutMutationConflict("這個月份還沒結束，不能建立出款批次。", "month_not_ended");
   }
   const batchNumber = requiredText(input.batchNumber, "batchNumber");

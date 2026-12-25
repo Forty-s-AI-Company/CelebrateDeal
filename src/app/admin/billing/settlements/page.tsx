@@ -61,6 +61,7 @@ const settlementErrorMessages: Record<string, string> = {
 const settlementStatusMessages: Record<string, string> = {
   generated_without_plan: "已產生月結。這個商家在這個月份沒有生效中的方案，所以平台費用是 0，也沒有開立或修改帳單；買家付款、退款與手續費照常計算撥款。",
   generated_without_billing: "已產生月結，但沒有開立或修改帳單。商家要在這個月份結束前已開放「平台方案、帳單、用量與月結」模組才會收平台費用，之後才開放不會補開以前月份的帳單；買家付款、退款與手續費照常計算撥款。",
+  generated_month_not_ended: "已產生月結草稿供查看，但沒有開立或修改帳單。這個月份還沒結束，月份結束後（台灣時間次月 1 日上午 8 點）才會開帳單；到時請重新產生一次，或由每日排程在帳單日開立。",
   generated_without_amount: "已產生月結。這個月份沒有要向商家收的平台費用，所以沒有開立帳單；買家付款、退款與手續費照常計算撥款。",
   invoice_payment_pending: "已更新月結與撥款金額，但帳單沒有變。商家正在支付這張帳單（付款還沒有結果），現在改金額會讓收到的款項和帳單對不上；請等付款完成或失敗後再重新產生一次。",
   invoice_voided: "已更新月結與撥款金額。這個月份重新計算後沒有要收的平台費用，所以尚未付款的帳單已改為作廢，商家不用再付款。",
@@ -353,7 +354,7 @@ export default async function AdminBillingSettlementsPage({
               </form>
 
               {!settlement.lockedAt && !settlementMonthEnded(settlement.monthKey, now) ? (
-                <p className="max-w-56 text-sm text-slate-600">月份還沒結束，台灣時間次月 1 日上午 8 點後才能鎖定月結。</p>
+                <p className="max-w-56 text-sm text-slate-600">月份還沒結束，這是目前為止的草稿。台灣時間次月 1 日上午 8 點後才會開帳單，也才能鎖定月結。</p>
               ) : !settlement.lockedAt ? (
                 <form action={lockSettlementAction}>
                   <CsrfField />

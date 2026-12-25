@@ -60,6 +60,7 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/usage-estimation", () => ({ upsertUsageSnapshot: mocks.upsertUsageSnapshot }));
 vi.mock("@/lib/audit", () => ({ writeAuditLogInTransaction: mocks.writeAuditLogInTransaction }));
 vi.mock("@/lib/settlement-period", () => ({
+  settlementMonthEnded: (_monthKey: string, now: Date) => now.getTime() >= Date.UTC(2026, 7, 1),
   assertSettlementInputsUnchanged: mocks.assertSettlementInputsUnchanged,
   settleNetPayable: mocks.settleNetPayable,
   SettlementInputsChangedError: mocks.SettlementInputsChangedError,
