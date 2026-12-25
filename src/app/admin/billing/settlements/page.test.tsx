@@ -50,6 +50,8 @@ describe("/admin/billing/settlements feedback", () => {
     ["draft_before_month_end", "請先重新產生這個月份的月結再鎖定"],
     ["invoice_missing", "還沒有開帳單"],
     ["month_not_ended", "請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定"],
+    ["stream_reconciliation_required", "影片服務使用量和平台帳本不一致"],
+    ["lock_busy", "沒有任何變更。請稍後再鎖定一次"],
     ["carry_forward_target_locked", "下一期已經鎖定，因此不能再重新計算或調整。資料未變更"],
   ])("renders safe feedback for %s", async (error, expectedMessage) => {
     const html = renderToStaticMarkup(await AdminBillingSettlementsPage({
@@ -74,6 +76,18 @@ describe("/admin/billing/settlements feedback", () => {
     const html = renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({ status }) }));
     expect(html).toContain('role="status"');
     expect(html).toContain(expectedMessage);
+  });
+
+  it("leads from an unresolved usage reconciliation to its page and keeps the month in the form (A21-01 MINOR-B)", async () => {
+    mocks.vendorFindMany.mockResolvedValue([{ id: "vendor-2", name: "示範商家", subscriptions: [] }]);
+    const page = async (vendor: string) => renderToStaticMarkup(await AdminBillingSettlementsPage({
+      searchParams: Promise.resolve({ error: "stream_reconciliation_required", vendor, month: "2026-07" }),
+    }));
+    const html = await page("vendor-2");
+    expect(html).toContain('href="/admin/billing/stream-reconciliation"');
+    expect(html).toContain("示範商家 2026-07");
+    expect(html).toContain('value="2026-07"');
+    expect(await page("unknown-vendor")).not.toContain("unknown-vendor");
   });
 
   it("does not reflect an unknown error value", async () => {

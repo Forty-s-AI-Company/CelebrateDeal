@@ -435,6 +435,18 @@ describe("buying again after an order that is being confirmed (A21-06 M7, Postgr
     expect(await db.commerceOrder.count({ where: { vendorId: old.vendor.id, checkoutIdempotencyKey: nextKey } })).toBe(1);
   });
 
+  it("still answers a resend with the new order when the old one was paid after it was created (A21-06 recheck r-1)", async () => {
+    const { old, tab } = await openRepurchase("paid-after");
+    const created = await answer(await tab.submit());
+    expect(created.status).toBe(200);
+    await markPaid(old);
+
+    // The new order exists, so "no new order was made" would be wrong.
+    expect(await answer(await tab.submit())).toMatchObject({ status: 200, body: { transactionId: created.body.transactionId } });
+    expect(await db.commerceOrder.count({ where: { vendorId: old.vendor.id } })).toBe(2);
+    expect(await db.paymentTransaction.count({ where: { vendorId: old.vendor.id } })).toBe(2);
+  });
+
   it("answers every order it may not replace alike, and says nothing about whether it exists (review m-2)", async () => {
     const a = await openRepurchase("a");
     const b = await openRepurchase("b");

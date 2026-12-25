@@ -11,6 +11,9 @@ export function invoiceStatusLabel(status: string) {
   return labels[status] ?? "待確認";
 }
 
+/** Overdue only changes the status: the invoice stays payable on its own page. */
+export const OVERDUE_INVOICE_HINT = "已超過繳費期限，帳單仍可付款，請打開帳單盡快繳清。";
+
 export function invoiceStatusTone(status: string) {
   if (status === "paid") return "green" as const;
   if (status === "partially_refunded") return "orange" as const;

@@ -45,13 +45,25 @@ const ACTIVE_USER_STATUS = "active";
  */
 export const FAILED_PLATFORM_SUBSCRIPTION_STATUS = "payment_failed";
 
+const SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS = "payment_superseded";
+
+/**
+ * A21-11: selections nobody is waiting for any more: the checkout failed or
+ * was closed, or the vendor chose again. While one of these keeps an
+ * attribution (the vendor's later choice took no referral, such as a free
+ * plan), it counts for nobody, and it holds the click against another vendor
+ * only as long as its discounted checkout could still be paid
+ * (otherVendorHoldsClick).
+ */
+export const GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES = [FAILED_PLATFORM_SUBSCRIPTION_STATUS, SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS] as const;
+const GIVEN_UP_STATUSES: readonly string[] = GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES;
+
 /**
  * Plan selections that never became a paid subscription: a checkout still
  * waiting for payment, one replaced by a later selection, or one whose
  * payment failed. Their attribution does not count as the vendor's referral
  * and is released when the vendor selects a plan again.
  */
-const SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS = "payment_superseded";
 export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS, FAILED_PLATFORM_SUBSCRIPTION_STATUS] as const;
 
 /**
@@ -198,27 +210,29 @@ export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferra
 /**
  * Whether another vendor's plan selection still needs its referral click
  * (A21-10 review MINOR-2). One waiting for payment, paid, or once active does.
- * One that failed or was replaced does only when it was discounted and can
- * still activate a plan: its payment may arrive late, and the discount was
- * given for exactly this referral. It no longer can once the vendor chose a
- * different plan (the free closed-beta plan is given, not chosen), or gave the
- * selection up without choosing again (`payment_superseded` with nothing
- * later); choosing the same plan again keeps it open.
+ * One that failed or was replaced does only when it was discounted and a late
+ * payment could still activate it, because the discount was given for exactly
+ * this referral: nothing was chosen after a failed one, or only the same plan
+ * again and the newest attempt is still wanted. This is the rule of
+ * applyPaidPlan (platform-payment-reconcile.ts, A21-11), which decides what
+ * such a payment does; the free closed-beta plan is given, not chosen.
  */
 async function otherVendorHoldsClick(
   db: Pick<PlatformReferralDb, "vendorSubscription">,
   held: { discountBps: number; subscription: { vendorId: string; planId: string; status: string; createdAt: Date } },
 ) {
   const { vendorId, planId, status, createdAt } = held.subscription;
-  if (status !== FAILED_PLATFORM_SUBSCRIPTION_STATUS && status !== SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS) return true;
+  if (!GIVEN_UP_STATUSES.includes(status)) return true;
   if (held.discountBps <= 0) return false;
   const later = await db.vendorSubscription.findMany({
     where: { vendorId, createdAt: { gt: createdAt }, plan: { code: { not: BETA_PLAN_CODE } } },
-    distinct: ["planId"],
-    select: { planId: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: { planId: true, status: true },
   });
-  if (later.some((selection) => selection.planId !== planId)) return false;
-  return status === FAILED_PLATFORM_SUBSCRIPTION_STATUS || later.length > 0;
+  const newest = later.at(-1);
+  if (!newest) return status === FAILED_PLATFORM_SUBSCRIPTION_STATUS;
+  return newest.status !== SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS
+    && later.every((selection) => selection.planId === planId && UNPAID_STATUSES.includes(selection.status));
 }
 
 /**
@@ -381,7 +395,7 @@ export async function capturePlatformReferralAttribution(
   const heldBy = click.attribution?.subscription;
   if (heldBy && heldBy.vendorId !== input.buyer.vendorId) {
     await db.platformReferralAttribution.deleteMany({
-      where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: { in: [FAILED_PLATFORM_SUBSCRIPTION_STATUS, SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS] } } },
+      where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: { in: [...GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES] } } },
     });
   }
 
@@ -402,46 +416,18 @@ export async function capturePlatformReferralAttribution(
 }
 
 /**
- * A vendor that chose the same plan again before paying moved its referral to
- * the newer selection. When the older checkout is the one that gets paid and
- * activated, the referral belongs to it: moved back here, in the payment's
- * transaction, so the first payment and every later month earn (A21-10,
- * A21-11). Only a newer, unpaid selection of the same plan gives it up; such a
- * referral was captured while the vendor had never paid.
+ * The price snapshot of an attribution follows the checkout that was paid. A
+ * vendor that chose the same plan again moved its referral to the newer
+ * selection; when the older checkout is paid first, the referral moves back to
+ * it (replaceLaterAttempts in platform-payment-reconcile.ts) and must describe
+ * that checkout's discount. Who referred the vendor, the code and its rate
+ * stay with the attribution. Pass the payment as the server stored it, never
+ * the provider's callback.
  */
-export async function reclaimPlatformReferralAttribution(
-  db: Pick<PlatformReferralDb, "platformReferralAttribution" | "vendorSubscription" | "paymentTransaction">,
-  input: { vendorId: string; subscriptionId: string; paymentTransactionId: string },
-) {
-  const paid = await db.vendorSubscription.findFirst({
-    where: { id: input.subscriptionId, vendorId: input.vendorId, status: "active" },
-    select: { planId: true, createdAt: true },
-  });
-  if (!paid) return false;
-  const newer = await db.platformReferralAttribution.findFirst({
-    where: {
-      subscription: {
-        vendorId: input.vendorId, planId: paid.planId, createdAt: { gt: paid.createdAt }, status: { in: [...UNPAID_PLATFORM_SUBSCRIPTION_STATUSES] },
-      },
-    },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    select: { id: true },
-  });
-  if (!newer) return false;
-  // The price snapshot follows the checkout that was paid.
-  const payment = await db.paymentTransaction.findFirstOrThrow({
-    where: { id: input.paymentTransactionId, vendorId: input.vendorId }, select: { metadata: true, grossAmountCents: true },
-  });
-  const metadata = payment.metadata && typeof payment.metadata === "object" && !Array.isArray(payment.metadata) ? payment.metadata : {};
+export function referralPriceSnapshot(payment: { metadata: unknown; grossAmountCents: number }) {
+  const metadata = payment.metadata && typeof payment.metadata === "object" && !Array.isArray(payment.metadata) ? payment.metadata as Record<string, unknown> : {};
   const { referralDiscountBps, referralListPriceCents } = metadata;
-  const discounted = typeof referralDiscountBps === "number" && typeof referralListPriceCents === "number";
-  await db.platformReferralAttribution.update({
-    where: { id: newer.id },
-    data: {
-      subscriptionId: input.subscriptionId,
-      discountBpsSnapshot: discounted ? referralDiscountBps : 0,
-      listPriceCentsSnapshot: discounted ? referralListPriceCents : payment.grossAmountCents,
-    },
-  });
-  return true;
+  return typeof referralDiscountBps === "number" && typeof referralListPriceCents === "number"
+    ? { discountBpsSnapshot: referralDiscountBps, listPriceCentsSnapshot: referralListPriceCents }
+    : { discountBpsSnapshot: 0, listPriceCentsSnapshot: payment.grossAmountCents };
 }

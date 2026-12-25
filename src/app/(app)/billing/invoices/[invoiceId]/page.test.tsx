@@ -105,6 +105,7 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).toContain(title);
     expect(html).toContain(label);
     expect(html).toContain("尚未付款");
+    expect(html.includes("已超過繳費期限，帳單仍可付款，請在這裡盡快繳清。")).toBe(status === "overdue");
   });
 
   it("explains a month whose fee the plan checkout collected, and a void invoice that needs no payment (A21-01)", async () => {

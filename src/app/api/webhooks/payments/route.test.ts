@@ -649,6 +649,46 @@ describe("payment webhook provider selection", () => {
     },
   );
 
+  it("alerts once for one reconciliation event, and again when it comes back after finance closed it (A21-11)", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    mocks.payUniNormalizePayload.mockRejectedValue(new PaymentWebhookNotActionableError("payment_type_not_allowed", identifiers));
+    const recorded = { event: { id: "webhook-review-1" }, transaction: null, alreadyPaid: false, reopened: false };
+    mocks.recordManualReconciliation.mockResolvedValue(recorded);
+    const send = async (source: "notify" | "return") => (await POST(webhookRequest(`?provider=payuni&source=${source}`))).status;
+
+    expect(await send("notify")).toBe(200);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.auditLogFindFirst).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ targetId: "webhook-review-1", after: { path: ["reason"], equals: "payment_type_not_allowed" } }) }));
+
+    // PayUni's Return and every resend of the same event: same answer, no other alert or audit row.
+    mocks.auditLogFindFirst.mockResolvedValue({ id: "audit-1" });
+    expect(await send("return")).toBe(303);
+    expect(await send("notify")).toBe(200);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+
+    mocks.recordManualReconciliation.mockResolvedValueOnce({ ...recorded, reopened: true });
+    expect(await send("notify")).toBe(200);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(2);
+
+    // When it is not known whether it was reported, it is reported.
+    mocks.auditLogFindFirst.mockRejectedValue(new Error("lookup down"));
+    expect(await send("notify")).toBe(200);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(3);
+  });
+
+  it("alerts once for a named trade that could not be recorded (A21-11)", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    mocks.payUniNormalizePayload.mockRejectedValue(new PaymentWebhookNotActionableError("payment_type_not_allowed", { orderNumber: "CD-SYNTHETIC-009" }));
+    mocks.recordManualReconciliation.mockResolvedValue(null);
+    expect((await POST(webhookRequest("?provider=payuni&source=notify"))).status).toBe(400);
+    mocks.auditLogFindFirst.mockResolvedValue({ id: "audit-1" });
+    expect((await POST(webhookRequest("?provider=payuni&source=notify"))).status).toBe(400);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+  });
+
   it("acknowledges an unpaid TradeStatus 9 as pending on Notify and Return, never failed (payuni-tradestatus-mapping)", async () => {
     vi.stubEnv("PAYMENT_PROVIDER", "payuni");
     mocks.payUniVerifySignature.mockResolvedValue(true);

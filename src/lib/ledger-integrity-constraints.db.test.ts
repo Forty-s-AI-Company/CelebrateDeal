@@ -101,9 +101,9 @@ describe("ledger constraint catalog", () => {
       PaymentTransaction_amounts_check: `CHECK ((("grossAmountCents" >= 0) AND ("gatewayFeeCents" >= 0) AND ("platformFeeCents" >= 0) AND ("netAmountCents" >= 0) AND ("refundedAmountCents" >= 0) AND ("refundedAmountCents" <= "grossAmountCents")))`,
       PaymentTransaction_status_check: `CHECK ((status = ANY (ARRAY['pending'::text, 'paid'::text, 'failed'::text, 'expired'::text, 'partially_refunded'::text, 'refunded'::text])))`,
       PayoutBatch_amounts_check: `CHECK ((("totalAmountCents" >= 0) AND ("totalCount" >= 0)))`,
-      PayoutBatch_status_check: `CHECK ((status = ANY (ARRAY['draft'::text, 'exported'::text, 'retrying'::text, 'failed'::text, 'completed'::text])))`,
+      PayoutBatch_status_check: `CHECK ((status = ANY (ARRAY['draft'::text, 'exported'::text, 'retrying'::text, 'failed'::text, 'completed'::text, 'cancelled'::text])))`,
       PayoutItem_amounts_check: `CHECK ((("payoutAmountCents" >= 0) AND ("retryCount" >= 0)))`,
-      PayoutItem_status_check: `CHECK ((status = ANY (ARRAY['pending'::text, 'paid'::text, 'failed'::text, 'retrying'::text])))`,
+      PayoutItem_status_check: `CHECK ((status = ANY (ARRAY['pending'::text, 'paid'::text, 'failed'::text, 'retrying'::text, 'cancelled'::text])))`,
       RefundRecord_amounts_check: `CHECK ((("refundAmountCents" > 0) AND ("gatewayFeeRefundCents" >= 0) AND ("platformFeeRefundCents" >= 0)))`,
       RefundRecord_status_check: `CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'failed'::text])))`,
       Settlement_amounts_check: `CHECK ((("monthlyFeeCents" >= 0) AND ("overflowFeeCents" >= 0) AND ("paymentServiceFeeCents" >= 0) AND ("transactionServiceFeeCents" >= 0) AND ("affiliateManagementFeeCents" >= 0) AND ("paymentGatewayFeeCents" >= 0) AND ("finalPayoutAmountCents" >= 0)))`,
@@ -263,7 +263,7 @@ describe("F-062 Settlement, PayoutBatch and PayoutItem", () => {
 
   it("limits payout batch and item statuses and amounts", async () => {
     const owner = await vendor();
-    for (const status of ["draft", "exported", "retrying", "failed", "completed"]) {
+    for (const status of ["draft", "exported", "retrying", "failed", "completed", "cancelled"]) {
       await expect(batch({ status })).resolves.toMatchObject({ status });
     }
     for (const status of ["reviewing", "paid", "pending"]) {
@@ -273,7 +273,7 @@ describe("F-062 Settlement, PayoutBatch and PayoutItem", () => {
     await expect(batch({ totalCount: -1 })).rejects.toThrow(/PayoutBatch_amounts_check/);
 
     const target = await batch();
-    for (const status of ["pending", "paid", "failed", "retrying"]) {
+    for (const status of ["pending", "paid", "failed", "retrying", "cancelled"]) {
       await expect(payoutItem(target.id, owner.id, { status })).resolves.toMatchObject({ status });
     }
     for (const status of ["pending_review", "completed", "exported"]) {

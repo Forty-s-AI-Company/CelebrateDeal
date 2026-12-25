@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
-import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, reclaimPlatformReferralAttribution, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
+import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 import { selfServeCommissionRateBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
 import { isPlatformReferralStoppedForPayment, type PlatformReferralVendorStopDb } from "@/lib/platform-referral-vendor-stop";
@@ -31,8 +31,7 @@ export type PlatformReferralCommissionDb = Pick<
 export type PlatformReferralReversalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "platformReferralPayout">;
 
 /** Accrual also reads the vendor stop (review A8), the payment's checkout time and the referrer's level of the month (A21-10). */
-export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb
-  & Pick<Prisma.TransactionClient, "vendorSubscription" | "paymentTransaction">;
+export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb;
 
 export type PlatformReferralRenewalDb = PlatformReferralAccrualDb & Pick<Prisma.TransactionClient, "invoice">;
 
@@ -237,7 +236,7 @@ export async function accruePlatformReferralCommission(
 ) {
   if (input.hasRefundedOrder || input.grossAmountCents <= 0) return null;
 
-  const readAttribution = () => db.platformReferralAttribution.findUnique({
+  const attribution = await db.platformReferralAttribution.findUnique({
     where: { subscriptionId: input.subscriptionId },
     select: {
       ownerUserId: true,
@@ -248,7 +247,6 @@ export async function accruePlatformReferralCommission(
       owner: { select: { status: true } },
     },
   });
-  const attribution = await readAttribution() ?? (await reclaimPlatformReferralAttribution(db, input) ? await readAttribution() : null);
   if (!attribution || attribution.subscription.vendorId !== input.vendorId) return null;
   // Kept only for the vendor's next plan selection; a failed checkout was never bought.
   if (attribution.subscription.status === FAILED_PLATFORM_SUBSCRIPTION_STATUS) return null;

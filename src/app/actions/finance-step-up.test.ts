@@ -96,6 +96,7 @@ import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/ap
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
 import { applyBetaPlanAction, endBetaPlanAction } from "@/app/actions/beta-plan-actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
+import { cancelFailedPayoutItemAction } from "@/app/actions/payout-reissue-actions";
 import {
   createPlatformReferralPayoutBatchAction,
   recalculatePlatformReferralPayoutAction,
@@ -165,6 +166,11 @@ const ENTRIES: EntryCase[] = [
     name: "updatePayoutItemStatusAction",
     nextPath: "/admin/billing/payouts",
     invoke: () => updatePayoutItemStatusAction(form({ id: "payout-item-a", status: "paid", outcomeReference: "bank-ref-a" })),
+  },
+  {
+    name: "cancelFailedPayoutItemAction",
+    nextPath: "/admin/billing/payouts",
+    invoke: () => cancelFailedPayoutItemAction(form({ id: "payout-item-a", reason: "合成取消", bankReturnConfirmed: "on" })),
   },
   {
     name: "markPayoutBatchExportedAction",
