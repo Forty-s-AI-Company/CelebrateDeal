@@ -1,8 +1,17 @@
 import type { PrismaClient } from "@prisma/client";
 import { getDb } from "@/lib/db";
-import { createLiveAttendanceToken, createLiveSessionHintToken, liveAttendanceCookieName, liveSessionHintCookieName } from "@/lib/live-attendance-cookie";
+import {
+  createLiveAttendanceToken,
+  createLivePartnerHintToken,
+  createLiveSessionHintToken,
+  liveAttendanceCookieName,
+  livePartnerHintCookieName,
+  liveSessionHintCookieName,
+} from "@/lib/live-attendance-cookie";
 import { fixedSessionReplayAvailableUntil, isFixedSessionLive } from "@/lib/live-fixed-sessions";
+import { watchLinkStartsNewEntry } from "@/lib/live-partner-entry";
 import { verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
+import { isDownlineAttribution } from "@/lib/team-funnel-attribution";
 import { ACTIVE_VENDOR_RELATION } from "@/lib/vendor-suspension-state";
 
 type Database = Pick<PrismaClient, "formSubmission" | "live">;
@@ -24,6 +33,15 @@ export type LiveWatchLinkResolution =
      * otherwise, so every other Live behaves exactly as before.
      */
     sessionHintCookie: { name: string; value: string; expiresAt: Date } | null;
+    /**
+     * A21-09: only when a downline brought this registration in, the cookie
+     * that lets the live room credit and serve this browser as that
+     * downline's viewer (live-partner-entry.ts). An empty value means nobody
+     * did: a hint left by an earlier registrant's link must be removed.
+     */
+    partnerHintCookie: { name: string; value: string; expiresAt: Date } | null;
+    /** A21-09: the attribution cookie still names an entry through somebody else; this link is the newer entry. */
+    endsEarlierEntry?: true;
   }
   /**
    * Nothing is set. liveSlug: the Live the genuine (possibly expired) link
@@ -44,7 +62,7 @@ export type LiveWatchLinkResolution =
  * registration cookie is neither read nor replaced.
  */
 export async function resolveLiveWatchLink(
-  input: { token: string | null; now?: Date },
+  input: { token: string | null; cookieHeader?: string | null; now?: Date },
   db: Database = getDb(),
 ): Promise<LiveWatchLinkResolution> {
   const now = input.now ?? new Date();
@@ -75,6 +93,7 @@ export async function resolveLiveWatchLink(
       id: true,
       live: { select: { id: true, vendorId: true, slug: true, sessionMode: true, ...SESSION_HINT_LIVE_SELECT } },
       liveSession: { select: { vendorId: true, liveId: true, startAt: true } },
+      teamAttribution: { select: { vendorId: true, teamId: true, promoterMembershipId: true, contentOwnerMembershipId: true } },
     },
   });
   const live = submission?.live;
@@ -86,6 +105,11 @@ export async function resolveLiveWatchLink(
     ? liveSessionHintCookieName(live.id)
     : null;
   const hintExpiresAt = hintName && session ? sessionHintExpiresAt(live, session, claim.expiresAt, now) : null;
+  const lead = submission.teamAttribution;
+  const partnerHintName = livePartnerHintCookieName(live.id);
+  const downline = lead?.vendorId === live.vendorId && isDownlineAttribution(lead) ? lead : null;
+  const endsEarlierEntry = Boolean(downline && input.cookieHeader)
+    && await watchLinkStartsNewEntry({ vendorId: live.vendorId, liveId: live.id, cookieHeader: input.cookieHeader ?? null, now }, downline!);
   return {
     kind: "admit",
     submissionId: submission.id,
@@ -101,6 +125,11 @@ export async function resolveLiveWatchLink(
     sessionHintCookie: hintName && hintExpiresAt
       ? { name: hintName, value: createLiveSessionHintToken({ ...binding, expiresAt: hintExpiresAt }), expiresAt: hintExpiresAt }
       : null,
+    // Names only the registration, never the downline: attribution is read from the database.
+    partnerHintCookie: partnerHintName
+      ? { name: partnerHintName, value: downline ? createLivePartnerHintToken(binding) : "", expiresAt: claim.expiresAt }
+      : null,
+    ...(endsEarlierEntry ? { endsEarlierEntry: true as const } : {}),
   };
 }
 

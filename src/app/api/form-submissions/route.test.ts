@@ -144,7 +144,7 @@ describe("team lead attribution", () => {
   function jsonRequest(payload: Record<string, unknown>, url = "https://app.example.test/api/form-submissions") {
     return new Request(url, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: "https://app.example.test", referer: "https://app.example.test/funnel/b-page", "x-celebratedeal-client": "web" },
+      headers: { "content-type": "application/json", origin: "https://app.example.test", referer: "https://app.example.test/p/b-page", "x-celebratedeal-client": "web" },
       body: JSON.stringify(payload),
     });
   }
@@ -888,6 +888,7 @@ describe("team lead attribution", () => {
       },
       select: {
         id: true,
+        slug: true,
         title: true,
         quotaPolicy: true,
         sessionMode: true,

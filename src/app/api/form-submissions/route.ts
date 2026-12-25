@@ -16,6 +16,7 @@ import {
   referralCodeFromRequest,
   resolveReferral,
   resolveTeamFunnelAttribution,
+  liveRoomUrlFromRequest,
   sourcePageSlugFromRequest,
   visitorIdFromRequest,
 } from "@/lib/team-funnel-attribution";
@@ -34,6 +35,7 @@ import { allowsLegacyAffiliateAttribution, defaultAffiliateCode } from "@/lib/li
 import { validateRegistrationFormAnswers } from "@/lib/registration-form-answers";
 import { ensureFixedSessionAlreadyRegisteredDelivery, ensureFormSubmissionVerificationDelivery } from "@/lib/email-delivery";
 import { deliveryIdForStatuses, scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
+import { roomRegistrationCredit } from "@/lib/live-partner-entry";
 import { captureOperationalError } from "@/lib/monitoring";
 import { FORM_SUBMISSION_VERIFICATION_TTL_MS } from "@/lib/form-submission-verification";
 import { funnelVisitorIdFromRequest, publishedSinglePageCollectsWithoutLive, resolveTrustedFunnelSubmission } from "@/lib/funnel-runtime";
@@ -131,10 +133,12 @@ async function resolveSubmissionAttribution({
   referralCode,
   liveShareCode,
   liveQuotaPolicy,
+  liveSlug,
 }: {
   request: Request;
   vendorId: string;
   liveId: string | null;
+  liveSlug: string | null;
   referralCode: string | null | undefined;
   liveShareCode: string | null | undefined;
   liveQuotaPolicy: unknown;
@@ -155,13 +159,17 @@ async function resolveSubmissionAttribution({
     legacyCode: legacyAffiliateEnabled && !resolvedLiveShareCode ? referralCode ?? defaultReferralCode : null,
     cookie: legacyAffiliateEnabled ? attributionCookie : null,
   });
-  const attribution = await resolveTeamFunnelAttribution({
-    vendorId,
-    liveId,
-    sourcePageSlug: resolvedLiveShareCode ? null : sourcePageSlug,
-    referral,
-    liveShareCode: resolvedLiveShareCode,
-  });
+  // A21-09: the live room removes the share code from its URL, so its form relies on the signed click.
+  const room = liveId && liveSlug && !resolvedLiveShareCode ? liveRoomUrlFromRequest(request, liveSlug) : null;
+  const attribution = room && liveId
+    ? await roomRegistrationCredit(room, { vendorId, liveId, quotaPolicy: liveQuotaPolicy, cookieHeader: request.headers.get("cookie") })
+    : await resolveTeamFunnelAttribution({
+        vendorId,
+        liveId,
+        sourcePageSlug: resolvedLiveShareCode ? null : sourcePageSlug,
+        referral,
+        liveShareCode: resolvedLiveShareCode,
+      });
   return { referral, attribution, liveShareCode: resolvedLiveShareCode };
 }
 
@@ -174,7 +182,7 @@ async function loadFormLiveQuotaPolicy({
   vendorId: string;
   liveId: string | null;
 }) {
-  if (!liveId) return { found: true, quotaPolicy: null as unknown, notification: null, fixedSessions: null };
+  if (!liveId) return { found: true, slug: null, quotaPolicy: null as unknown, notification: null, fixedSessions: null };
 
   const live = await getDb().live.findFirst({
     where: {
@@ -183,6 +191,7 @@ async function loadFormLiveQuotaPolicy({
     },
     select: {
       id: true,
+      slug: true,
       title: true,
       quotaPolicy: true,
       ...FIXED_SESSION_LIVE_SELECT,
@@ -202,6 +211,7 @@ async function loadFormLiveQuotaPolicy({
   });
   return live ? {
     found: true,
+    slug: live.slug,
     quotaPolicy: live.quotaPolicy,
     notification: {
       liveId: live.id,
@@ -212,7 +222,7 @@ async function loadFormLiveQuotaPolicy({
     fixedSessions: isFixedSessionLive(live)
       ? { sessionRegistrationCutoffMinutes: live.sessionRegistrationCutoffMinutes }
       : null,
-  } : { found: false, quotaPolicy: null as unknown, notification: null, fixedSessions: null };
+  } : { found: false, slug: null, quotaPolicy: null as unknown, notification: null, fixedSessions: null };
 }
 
 async function hasVisiblePublicRegistrationSession({
@@ -928,6 +938,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
     referralCode: parsed.data.referralCode,
     liveShareCode: parsed.data.shareCode,
     liveQuotaPolicy: liveContext.quotaPolicy,
+    liveSlug: liveContext.slug,
   });
   if (liveShareCode && !attribution) {
     return NextResponse.json({ error: "Live share unavailable" }, { status: 400 });

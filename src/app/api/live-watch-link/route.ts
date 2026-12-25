@@ -5,6 +5,7 @@ import { resolveLiveWatchLink } from "@/lib/live-watch-link";
 import { LIVE_WATCH_LINK_MAX_TOKEN_LENGTH } from "@/lib/live-watch-link-token";
 import { captureOperationalError } from "@/lib/monitoring";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { ATTRIBUTION_COOKIE, attributionCookieOptions } from "@/lib/team-funnel-attribution";
 
 /**
  * Never cached, and the token in this URL never leaves in a Referer: the
@@ -36,7 +37,10 @@ function viewerPath(slug: string | null) {
  * no chat, private chat, LINE or checkout identity. The registration cookie is
  * neither read nor replaced. On a fixed-session Live it also sets the
  * session-hint cookie (A2-10, Path=/), read only to pick which fixed session
- * this browser follows: the registration's own one, from the database.
+ * this browser follows: the registration's own one, from the database. For a
+ * registration a downline brought in it also sets the partner-hint cookie
+ * (A21-09, Path=/), read only to credit the room's sales to that downline; for
+ * any other registration it removes the one an earlier link left.
  * It then redirects to the plain viewer page, so the
  * token stays out of the address bar. Every refusal (forged, altered, expired,
  * another Live or vendor, not verified, suspended vendor) redirects without a
@@ -56,7 +60,7 @@ export async function GET(request: Request) {
 
   let resolution;
   try {
-    resolution = await resolveLiveWatchLink({ token, now });
+    resolution = await resolveLiveWatchLink({ token, cookieHeader: request.headers.get("cookie"), now });
   } catch (error) {
     try {
       captureOperationalError(error, { source: "live_watch_link", operation: "resolve", status: "failed" });
@@ -71,8 +75,13 @@ export async function GET(request: Request) {
     const secure = new URL(request.url).protocol === "https:";
     const cookie = resolution.attendanceCookie;
     response.cookies.set(cookie.name, cookie.value, liveAttendanceCookieOptions(secure, cookie.expiresAt, now));
-    const hint = resolution.sessionHintCookie;
-    if (hint) response.cookies.set(hint.name, hint.value, liveSessionHintCookieOptions(secure, hint.expiresAt, now));
+    const partnerHint = resolution.partnerHintCookie;
+    for (const hint of [resolution.sessionHintCookie, partnerHint]) if (hint?.value) response.cookies.set(hint.name, hint.value, liveSessionHintCookieOptions(secure, hint.expiresAt, now));
+    // Another registrant used this browser before: their downline did not bring this one in.
+    if (partnerHint && !partnerHint.value && request.headers.get("cookie")?.includes(`${partnerHint.name}=`)) {
+      response.cookies.set(partnerHint.name, "", { ...liveSessionHintCookieOptions(secure, now, now), maxAge: 0 });
+    }
+    if (resolution.endsEarlierEntry) response.cookies.set(ATTRIBUTION_COOKIE, "", { ...attributionCookieOptions(request), maxAge: 0 });
   }
   return response;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LivePageData } from "@/components/live-playback";
-import { createPlaybackSession, playbackIdentity, sessionMatchesPath } from "@/components/persistent-live-playback";
+import { allowPartnerCheckout, createPlaybackSession, playbackIdentity, sessionMatchesPath } from "@/components/persistent-live-playback";
 
 function fixture(overrides: Partial<LivePageData> = {}): LivePageData {
   return {
@@ -32,6 +32,16 @@ describe("persistent live playback scope", () => {
     expect(sessionMatchesPath(session, "/checkout/vendor-b/product-a")).toBe(false);
     expect(sessionMatchesPath(session, "/checkout/vendor-a/another-product")).toBe(false);
     expect(sessionMatchesPath(session, "/")).toBe(false);
+  });
+
+  it("keeps playing at the checkout of the downline's own product once the room sent the viewer there", () => {
+    const session = createPlaybackSession(fixture());
+    const allowed = allowPartnerCheckout(session, "downline-product");
+    expect(sessionMatchesPath(session, "/checkout/vendor-a/downline-product")).toBe(false);
+    expect(sessionMatchesPath(allowed, "/checkout/vendor-a/downline-product")).toBe(true);
+    expect(sessionMatchesPath(allowed, "/checkout/vendor-a/product-a")).toBe(true);
+    expect(sessionMatchesPath(allowed, "/checkout/vendor-b/downline-product")).toBe(false);
+    expect(allowed.identity).toBe(session.identity);
   });
 
   it("uses a distinct identity when the live changes", () => {

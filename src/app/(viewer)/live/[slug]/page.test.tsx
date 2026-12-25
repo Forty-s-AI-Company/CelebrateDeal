@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   }),
   warn: vi.fn(),
   headers: vi.fn(),
+  readLivePartnerRecords: vi.fn(),
   liveSessionFindMany: vi.fn(),
   formSubmissionFindFirst: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock("@/lib/db", () => ({
   }),
 }));
 
+vi.mock("@/lib/live-partner-entry", () => ({ readLivePartnerRecords: mocks.readLivePartnerRecords }));
 vi.mock("@/lib/live-runtime-readiness", () => ({
   getRuntimeLivePublishReadiness: mocks.getRuntimeLivePublishReadiness,
 }));
@@ -729,6 +731,30 @@ describe("PublicLivePage", () => {
       "id", "title", "slug", "status", "runtimeState", "scheduledAt", "serverNow", "description", "accentCopy", "heroImageUrl", "vendorId", "admissionRequired", "chatEnabled", "brand", "form", "formConfigurationUnavailable", "interactionEvents", "scheduledMessages", "products",
     ]);
     expect(mocks.headers).not.toHaveBeenCalled();
+  });
+});
+
+describe("PublicLivePage downline evidence (A21-09)", () => {
+  afterEach(() => mocks.readLivePartnerRecords.mockReset());
+  const render = async () => (await PublicLivePage({ params: Promise.resolve({ slug: "public-live" }) })).props.live;
+
+  it("tells the room only yes or no, and asks nothing for a Live without a team", async () => {
+    mocks.headers.mockResolvedValue(new Headers({ cookie: "viewer=1" }));
+    mocks.findFirst.mockResolvedValue({ ...runtimeReadySalesLive(), teamId: "team-1" });
+    mocks.readLivePartnerRecords.mockResolvedValue({ registration: true });
+    expect((await render()).partnerRecords).toEqual({ registration: true });
+    expect(mocks.readLivePartnerRecords).toHaveBeenCalledExactlyOnceWith({ vendorId: "vendor-1", liveId: "live-1", cookieHeader: "viewer=1", now: expect.any(Date) });
+
+    mocks.readLivePartnerRecords.mockResolvedValue({});
+    expect(await render()).not.toHaveProperty("partnerRecords");
+    // The room itself never depends on it.
+    mocks.readLivePartnerRecords.mockRejectedValue(new Error("database busy"));
+    expect(await render()).not.toHaveProperty("partnerRecords");
+
+    mocks.readLivePartnerRecords.mockClear();
+    mocks.findFirst.mockResolvedValue({ ...runtimeReadySalesLive(), teamId: null });
+    expect(await render()).not.toHaveProperty("partnerRecords");
+    expect(mocks.readLivePartnerRecords).not.toHaveBeenCalled();
   });
 });
 

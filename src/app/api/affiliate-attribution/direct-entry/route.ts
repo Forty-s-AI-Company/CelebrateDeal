@@ -4,6 +4,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import {
   ATTRIBUTION_COOKIE,
   attributionCookieOptions,
+  hasNewerAttribution,
 } from "@/lib/team-funnel-attribution";
 
 /**
@@ -21,13 +22,14 @@ export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
   if (sameOrigin) return sameOrigin;
 
-  const limited = await checkRateLimit(request, "affiliate-attribution-direct-entry", 60, 60_000);
+  const limited = await checkRateLimit(request, "affiliate-attribution-direct-entry", 300, 60_000);
   if (limited) return limited;
 
   const response = NextResponse.json(
     { ok: true },
     { headers: { "Cache-Control": "no-store" } },
   );
+  if (hasNewerAttribution(request)) return response;
   response.cookies.set(ATTRIBUTION_COOKIE, "", {
     ...attributionCookieOptions(request),
     maxAge: 0,

@@ -47,6 +47,14 @@ export function createPlaybackSession(live: LivePageData): PlaybackSession {
   };
 }
 
+/** The checkout page of a downline's own product keeps the player on, like the live's own products. */
+export function allowPartnerCheckout(session: PlaybackSession, productId: string): PlaybackSession {
+  return {
+    ...session,
+    allowedCheckoutPaths: new Set([...session.allowedCheckoutPaths, checkoutPath(session.live.vendorId, productId)]),
+  };
+}
+
 export function sessionMatchesPath(session: PlaybackSession, pathname: string | null) {
   return pathname === livePath(session.live) || Boolean(pathname && session.allowedCheckoutPaths.has(pathname));
 }
@@ -60,6 +68,9 @@ export function PersistentLivePlaybackProvider({ children }: { children: ReactNo
         ? current
         : createPlaybackSession(live)
     ));
+  }, []);
+  const onPartnerCheckout = useCallback((productId: string) => {
+    setSession((current) => current && allowPartnerCheckout(current, productId));
   }, []);
   const keepsPlayback = Boolean(session && sessionMatchesPath(session, pathname));
   const context = useMemo<PersistentLivePlaybackContextValue>(() => ({
@@ -78,7 +89,7 @@ export function PersistentLivePlaybackProvider({ children }: { children: ReactNo
 
   return (
     <PersistentLivePlaybackContext.Provider value={context}>
-      {session && keepsPlayback ? <PersistentLivePlayback key={session.identity} live={session.live} /> : null}
+      {session && keepsPlayback ? <PersistentLivePlayback key={session.identity} live={session.live} onPartnerCheckout={onPartnerCheckout} /> : null}
       {children}
     </PersistentLivePlaybackContext.Provider>
   );

@@ -62,7 +62,7 @@ function textContent(node: unknown): string {
 const basePage: Parameters<typeof PartnerPageEditor>[0]["page"] = {
   id: "page-1", teamId: "team-1", slug: "partner-webinar", headline: "A 的主標題", subheadline: "副標題", body: "內容說明", ctaLabel: "立即報名", ctaUrl: "https://example.test/apply",
   source: { name: "夏季模板", ownerName: "A 領隊", version: 2, webinar: "八月 webinar" }, lockedFields: ["HEADLINE", "PRODUCT_SLOTS"], partner: { name: "夥伴帳號", email: "partner@example.com" }, isPublished: false,
-  slots: ["main_product", "bundle_product", "join_member", "consultation"].map((key) => ({ key, productId: null, overrideUrl: null, available: true })),
+  slots: ["main_product", "bundle_product", "join_member", "consultation"].map((key) => ({ key, productId: null, overrideUrl: null, available: true, original: null })),
 };
 const products = [{ id: "product-1", name: "主打課程" }, { id: "product-2", name: "組合課程" }];
 const editorProps = { csrfToken: "csrf-test-token", saveAction: action, publishAction: action, products };
@@ -115,7 +115,7 @@ describe("PartnerPageEditor", () => {
     const html = renderToStaticMarkup(<PartnerPageEditor csrfToken="csrf-test-token" saveAction={action} publishAction={action} products={[{ id: "product-1", name: "主打課程" }]} page={{
       id: "page-1", teamId: "team-1", slug: "partner-webinar", headline: "A 的主標題", subheadline: null, body: null, ctaLabel: "立即報名", ctaUrl: null,
       source: { name: "夏季模板", ownerName: "A 領隊", version: 2, webinar: "八月 webinar" }, lockedFields: ["HEADLINE", "PRODUCT_SLOTS"], partner: { name: "夥伴帳號", email: "partner@example.com" }, isPublished: false,
-      slots: ["main_product", "bundle_product", "join_member", "consultation"].map((key) => ({ key, productId: null, overrideUrl: null, available: true })),
+      slots: ["main_product", "bundle_product", "join_member", "consultation"].map((key) => ({ key, productId: null, overrideUrl: null, available: true, original: null })),
     }} />);
     expect(html).toContain("由 A 領隊 的模板版本鎖定");
     expect(html).toContain('disabled=""');
@@ -149,7 +149,7 @@ describe("PartnerPageEditor", () => {
   });
 
   it("enforces locked field and product-slot boundaries while preserving editable controls", () => {
-    const availablePage = { ...basePage, lockedFields: [], slots: [{ key: "main_product", productId: "product-1", overrideUrl: null, available: true }, { key: "bundle_product", productId: null, overrideUrl: null, available: false }] };
+    const availablePage = { ...basePage, lockedFields: [], slots: [{ key: "main_product", productId: "product-1", overrideUrl: null, available: true, original: { name: "上線課程", url: "/checkout/vendor-1/product-9" } }, { key: "bundle_product", productId: null, overrideUrl: null, available: false, original: null }] };
     const tree = renderEditor(availablePage);
     const inputs = findElements(tree, (element) => element.type === "input");
     const headline = inputs.find((element) => element.props.name === "headline");
@@ -162,10 +162,26 @@ describe("PartnerPageEditor", () => {
     expect(selects.find((element) => element.props.name === "product_bundle_product")?.props.disabled).toBe(true);
     expect(textContent(tree)).toContain("A 的模板未提供此商品槽。");
 
-    const lockedTree = renderEditor({ lockedFields: ["PRODUCT_SLOTS", "HEADLINE"], slots: [] });
+    // A21-09: a stored PRODUCT_SLOTS lock no longer closes the partner's own links.
+    const lockedTree = renderEditor({ lockedFields: ["PRODUCT_SLOTS", "HEADLINE"], slots: availablePage.slots });
     expect(findElements(lockedTree, (element) => element.props.name === "headline")[0].props.disabled).toBe(true);
-    expect(findElements(lockedTree, (element) => element.type === "select").every((element) => element.props.disabled === true)).toBe(true);
-    expect(findElements(lockedTree, (element) => typeof element.type === "function" && element.props.label === "商品槽")).toHaveLength(1);
+    expect(findElements(lockedTree, (element) => element.props.name === "product_main_product")[0].props.disabled).toBe(false);
+    expect(findElements(lockedTree, (element) => element.props.name === "url_main_product")[0].props.disabled).toBe(false);
+    expect(findElements(lockedTree, (element) => typeof element.type === "function" && element.props.label === "商品槽")).toHaveLength(0);
+  });
+
+  it("shows the upline's original product and link of each slot as read-only", () => {
+    const slot = { productId: null, overrideUrl: "https://partner.example.test/mine", available: true };
+    const html = renderToStaticMarkup(<PartnerPageEditor {...editorProps} page={{ ...basePage, slots: [
+      { ...slot, key: "main_product", original: { name: "上線課程", url: "/checkout/vendor-1/product-9" } },
+      { ...slot, key: "bundle_product", original: { name: "上線外部商品", url: "https://upline.example.test/buy" } },
+      { ...slot, key: "join_member", original: { name: "已停用商品", url: null } },
+    ] }} />);
+    expect(html).toContain("A 領隊 原本的商品：");
+    expect(html).toMatch(/<a href="\/checkout\/vendor-1\/product-9" target="_blank" rel="noreferrer"/);
+    expect(html).toMatch(/<a href="https:\/\/upline\.example\.test\/buy" target="_blank" rel="noreferrer"/);
+    expect(html).toContain("已停用商品</span></p><p>這個商品目前沒有可用的購買連結。");
+    expect(html.match(/data-original-product/g)).toHaveLength(3);
   });
 
   it("toggles preview and renders complete content plus deterministic empty fallbacks", () => {
