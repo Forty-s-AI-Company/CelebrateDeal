@@ -9,7 +9,7 @@ const Context = createContext<RetryState | null>(null);
 export function RegistrationRetryProvider({ value, children }: { value: RetryState; children: ReactNode }) {
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
-export function useRegistrationRetry(formId: string, options?: { fixedSessions?: boolean }) {
+export function useRegistrationRetry(formId: string, options?: { fixedSessions?: boolean; liveChoice?: boolean }) {
   const state = useContext(Context);
   if (!state || state.formId !== formId) return null;
   // 網址可被分享或保留；沒有有效草稿時，不把網址旗標當成送出失敗的證據。

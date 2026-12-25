@@ -169,6 +169,17 @@ describe("landing page scoped mutations", () => {
     expect(database.$executeRaw).toHaveBeenCalledOnce();
   });
 
+  it("發布檢查：直播提醒查詢失敗時仍通過檢查", async () => {
+    const flow = createFunnelStepPages(createFunnelFlow({ id: "flow_notice", name: "名單", goal: "audience", domain: "synthetic" })!)!;
+    const first = flow.flow.steps.find((step) => !step.isSystem)!;
+    const content = applyFunnelTemplateChange(flow.pages[first.id] as PageDocument, { templateId: "audience" }).document;
+    mocks.findFirst.mockResolvedValue(page({ draftContent: content, draftFormId: "form-1" }));
+    mocks.formFindMany.mockResolvedValue([{ id: "form-1", slug: "signup", name: "報名表", fields: [], submitLabel: "送出", successMessage: "完成" }]);
+    database.live.findMany.mockRejectedValueOnce(new Error("synthetic lookup failure"));
+    await expect(checkLandingPagePublishable("page-1", 2)).resolves.toEqual({ id: "page-1", revision: 2 });
+    expect(database.live.findMany).toHaveBeenCalledOnce();
+  });
+
   it("發布檢查與發布一樣拒絕：revision 衝突、商品綁定與跨租戶頁面", async () => {
     await expect(checkLandingPagePublishable("page-1", 1)).rejects.toBeInstanceOf(LandingPageConflictError);
     mocks.validateCommerce.mockRejectedValueOnce(new Error("funnel_commerce_product_unavailable"));
