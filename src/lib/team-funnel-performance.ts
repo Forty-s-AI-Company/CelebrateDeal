@@ -144,6 +144,8 @@ export async function getTeamFunnelPerformanceReport(input: TeamFunnelPerformanc
     db.refundRecord.findMany({
       where: {
         vendorId: actor.vendorId,
+        // A21-03 (F3-4): pending and failed requests carry a processedAt too.
+        status: "processed",
         processedAt: { gte: range.start, lt: range.endExclusive },
         paymentTransaction: {
           teamAttribution: {

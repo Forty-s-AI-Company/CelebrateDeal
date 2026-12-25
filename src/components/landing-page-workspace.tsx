@@ -492,11 +492,11 @@ function usePublishFlow({ canPublish, waitForIdle, needsSave, saveBlocked, execu
       if (checked?.code === "landing_page_commerce_invalid") onCommerceRefused();
       return;
     }
-    setState({ phase: "ready", publication: checked.publication });
+    setState({ phase: "ready", publication: checked.publication, liveFormNotice: checked.liveFormNotice });
   }
   async function confirm() {
     const id = run.current;
-    setState((value) => ({ phase: "publishing", publication: value && "publication" in value ? value.publication : undefined }));
+    setState((value) => ({ phase: "publishing", publication: value && "publication" in value ? value.publication : undefined, liveFormNotice: value && "liveFormNotice" in value ? value.liveFormNotice : undefined }));
     const result = await execute("publish", "none");
     if (run.current !== id) return;
     if (result?.status !== "success") { setState(refused(result)); return; }

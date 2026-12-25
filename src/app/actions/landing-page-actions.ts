@@ -160,14 +160,15 @@ async function publishWithDiagnosis(id: string, expectedRevision: number): Promi
  * and the same scoped diagnosis the publish refusal would.
  */
 async function checkPublishWithDiagnosis(id: string, expectedRevision: number): Promise<LandingPageActionState> {
+  let liveFormNotice: string | undefined;
   try {
-    await checkLandingPagePublishable(id, expectedRevision);
+    ({ liveFormNotice } = await checkLandingPagePublishable(id, expectedRevision));
   } catch (error) {
     const publication = error instanceof LandingPageInputError ? await getLandingPagePublicationStatus(id).catch(() => undefined) : undefined;
     return { ...failureWithCode(error), ...(publication ? { publication } : {}) };
   }
   const publication = await getLandingPagePublicationStatus(id).catch(() => PUBLICATION_UNKNOWN);
-  return { status: "success", message: "發布檢查通過，可以發布。", id, publication };
+  return { status: "success", message: "發布檢查通過，可以發布。", id, publication, ...(liveFormNotice ? { liveFormNotice } : {}) };
 }
 
 /**

@@ -7,9 +7,14 @@ import { Prisma } from "@prisma/client";
  * still ran at the end of it and was really activated. An `ended` plan that
  * stopped during the month is not its plan: its successor is, and when that
  * one was refunded the month has no plan, so nobody is billed a whole month
- * for the few days before the change (round 2 recheck, MAJOR-1). Only `active` and `ended` were: every write of `ended`
- * (payment-webhooks.ts, platform-plan-checkout.ts) replaces an `active` row in
- * the transaction that activates its successor. `pending_payment`,
+ * for the few days before the change (round 2 recheck, MAJOR-1). Only `active`
+ * and `ended` were: every write of `ended` ends an `active` row. Two of the
+ * three (payment-webhooks.ts, platform-plan-checkout.ts) do it in the
+ * transaction that activates its successor. The third, `endBetaPlan`
+ * (beta-plan-admin.ts), has no successor and needs no exception: the free beta
+ * plan stays the plan of the months it covered to their end, and a month it
+ * ended in has no plan, so that month's buyer payments are still settled and
+ * paid out, without plan fees or an invoice. `pending_payment`,
  * `payment_failed` and `payment_superseded` never started, and a
  * `payment_refunded` plan was paid back in full.
  *

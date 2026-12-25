@@ -1,3 +1,4 @@
+import { applyPlatformBillingRefund, platformBillingRefundAudit, repairPlatformBillingRefund } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
 import { createHash } from "node:crypto";
 import { Prisma, type PaymentTransaction, type PrismaClient, type RefundRecord } from "@prisma/client";
@@ -138,6 +139,7 @@ export async function reconcilePayUniRefund(input: {
       // Historical refunds can have a complete ledger but no entitlement projection.
       // Repair inside this same transaction; replay never creates another refund.
       await applyPlatformSubscriptionRefundProjection(tx, transaction, input.now ?? new Date());
+      await repairPlatformBillingRefund(tx, transaction, input.now ?? new Date());
       return {
         result: {
           disposition: "already_reconciled",
@@ -239,6 +241,13 @@ export async function reconcilePayUniRefund(input: {
       occurredAt: now,
     });
     await applyPlatformSubscriptionRefundProjection(tx, updated, now);
+    // A21-03: the referral commission and invoice of a platform payment.
+    const billingRefund = await applyPlatformBillingRefund(tx, {
+      payment: updated,
+      eventIdentity,
+      refundAmountCents: pendingAmountCents,
+      occurredAt: now,
+    });
     await tx.auditLog.create({
       data: {
         vendorId: transaction.vendorId,
@@ -256,6 +265,7 @@ export async function reconcilePayUniRefund(input: {
           status: updated.status,
           refundedAmountCents: updated.refundedAmountCents,
           processedRefundRecordCount: pending.length,
+          ...platformBillingRefundAudit(billingRefund),
         } satisfies Prisma.InputJsonValue,
       },
     });

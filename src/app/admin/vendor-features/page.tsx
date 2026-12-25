@@ -11,8 +11,10 @@ import { recentMfaStatus } from "@/lib/recent-mfa";
 import { BETA_FEATURE_LABELS, BETA_GATED_FEATURES, normalizeBetaFeatureGrants } from "@/lib/vendor-feature-toggles";
 import { captureOperationalError } from "@/lib/monitoring";
 import { formatMilestoneElapsed, loadActivationTrackingSince, loadVendorActivationSummary, milestoneElapsedMs, type VendorActivationSummary } from "@/lib/vendor-activation-milestones";
+import { betaPlanStreamMinutes, countVendorsWithoutPlan, loadVendorPlanOverviews } from "@/lib/vendor-plan-overview";
 import { countHeldEntitlements } from "@/lib/vendor-suspension";
 import { VENDOR_SUSPENSION_REASON_MAX_LENGTH } from "@/lib/vendor-suspension-state";
+import { planFeedback, PlanFeedbackText, VendorPlanCard } from "./vendor-plan-card";
 
 const ADMIN_PATH = "/admin/vendor-features";
 
@@ -97,7 +99,7 @@ async function loadActivationSummarySafely() {
   }
 }
 
-type SearchParams = { q?: string; saved?: string; error?: string; vendor?: string; suspension?: string; suspensionError?: string };
+type SearchParams = { q?: string; saved?: string; error?: string; vendor?: string; suspension?: string; suspensionError?: string; plan?: string; planError?: string };
 
 export default async function AdminVendorFeaturesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const { user, session } = await requireFinanceAdmin();
@@ -114,24 +116,35 @@ export default async function AdminVendorFeaturesPage({ searchParams }: { search
   const suspensionMessage = params.suspension ? SUSPENSION_MESSAGES[params.suspension] ?? null
     : params.suspensionError ? SUSPENSION_ERRORS[params.suspensionError] ?? SUSPENSION_ERRORS.invalid : null;
   const suspensionIsError = !params.suspension && Boolean(params.suspensionError);
+  const planResult = planFeedback(params);
   // The vendor parameter is only honoured when it matches a card that is actually rendered.
   const focusedVendorId = typeof params.vendor === "string" && vendors.some((vendor) => vendor.id === params.vendor) ? params.vendor : null;
   const isError = !params.saved && Boolean(params.error);
   const mfaStatus = recentMfaStatus({ user, session });
   // F-036: paid access still held from a suspension whose release did not finish.
   const heldByVendor = await countHeldEntitlements(getDb(), vendors.filter((vendor) => !(vendor.suspendedAt instanceof Date)).map((vendor) => vendor.id));
+  // O-22: a vendor without a plan streams without any limit, at the platform's cost.
+  const planOverviews = await loadVendorPlanOverviews(getDb(), vendors.map((vendor) => vendor.id));
+  const withoutPlanCount = await countVendorsWithoutPlan(getDb());
+  const betaMinutes = await betaPlanStreamMinutes(getDb());
 
   return (
     <>
-      <PageHeader title="商家封測模組與凍結" description="課程、billing、平台服務綁卡、諮詢預約、瀏覽器直播與彈幕在封測期間預設關閉；只有平台管理員能逐商家開啟，伺服器端的頁面、操作與 API 都會依此設定放行。凍結商家會讓整個租戶暫停服務：後台只顯示「商家已暫停」、公開頁 404、排程不再寄信或推播 LINE；已付款的回呼仍會入帳，但不開通權限，解除凍結時才開通。" />
-      <div className="mb-4"><StepUpMfaNotice status={mfaStatus} nextPath={ADMIN_PATH} operation="凍結或解除凍結商家" /></div>
+      <PageHeader title="商家封測模組、方案與凍結" description="課程、billing、平台服務綁卡、諮詢預約、瀏覽器直播與彈幕在封測期間預設關閉；只有平台管理員能逐商家開啟，伺服器端的頁面、操作與 API 都會依此設定放行。凍結商家會讓整個租戶暫停服務：後台只顯示「商家已暫停」、公開頁 404、排程不再寄信或推播 LINE；已付款的回呼仍會入帳，但不開通權限，解除凍結時才開通。沒有方案的商家直播分鐘不設上限，封測商家請套用封測方案。" />
+      <div className="mb-4"><StepUpMfaNotice status={mfaStatus} nextPath={ADMIN_PATH} operation="凍結或解除凍結商家、套用或結束封測方案" /></div>
       {message && !focusedVendorId ? <p role="status" className="mb-4 text-sm font-semibold text-slate-700">{message}</p> : null}
       {suspensionMessage && !focusedVendorId ? <p role={suspensionIsError ? "alert" : "status"} className={`mb-4 text-sm font-semibold ${suspensionIsError ? "text-red-700" : "text-slate-700"}`}>{suspensionMessage}</p> : null}
+      {planResult && !focusedVendorId ? <PlanFeedbackText feedback={planResult} className="mb-4" /> : null}
       <form method="get" className="mb-4 flex flex-wrap gap-3">
         <label className="text-sm font-semibold text-slate-700">搜尋商家<input name="q" defaultValue={search} maxLength={120} className="mt-1 block min-h-11 rounded-md border border-border px-3" /></label>
         <button className="min-h-11 self-end rounded-md border border-border px-4 text-sm font-semibold">搜尋</button>
       </form>
       {activation ? <ActivationSummary summary={activation} /> : null}
+      <p className={`mb-4 rounded-lg border p-4 text-sm font-semibold ${withoutPlanCount > 0 ? "border-amber-300 bg-amber-50 text-amber-900" : "border-border bg-white text-slate-700"}`}>
+        {withoutPlanCount > 0
+          ? `全部商家中有 ${withoutPlanCount.toLocaleString("zh-TW")} 家還沒有方案（不含已凍結的商家）。沒有方案時直播分鐘不設上限，費用由平台負擔。`
+          : "全部商家都已經有方案（不含已凍結的商家）。"}
+      </p>
       {vendors.length === 0 ? <EmptyState title="沒有符合的商家" description="請換個關鍵字再搜尋。" /> : (
         <div className="grid gap-3">
           {vendors.map((vendor) => {
@@ -174,6 +187,7 @@ export default async function AdminVendorFeaturesPage({ searchParams }: { search
                     {focused && message ? <p role="status" className={`text-sm font-semibold ${isError ? "text-red-700" : "text-emerald-700"}`}>{message}</p> : null}
                   </div>
                 </form>
+                <VendorPlanCard vendor={vendor} overview={planOverviews.get(vendor.id)!} betaMinutes={betaMinutes} feedback={focused ? planResult : null} />
                 <form
                   id={`vendor-suspension-${vendor.id}`}
                   action={suspendedAt ? resumeVendorAction : suspendVendorAction}

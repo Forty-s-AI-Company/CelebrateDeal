@@ -35,6 +35,7 @@ API route 總數：27。每一條 route 都有同路徑 `route.test.ts`；「有
 | Vendor operational CRUD | 17 | 全部 | `requireVendorManager` | current vendor + resource query | 依 MVP 不強制 |
 | Team Funnel actions | 4 | 全部 | actor/membership policy | team relationship + resource ownership | 依 MVP 不強制 |
 | Platform finance／refund／retry | 9 | 全部 | `requireFinanceAdmin` | platform scope | 強制 setup + session verification |
+| 封測方案套用／結束（`applyBetaPlanAction`、`endBetaPlanAction`，2026-12-25 A21-05 加入，不在下方 47 個的盤點內） | 2 | 全部 | `requireFinanceAdminStepUp` | 只寫指定 vendor 的訂閱、額度與稽核 | 15 分鐘內 step-up |
 
 以 static inventory 解析到 47 個 exported async actions，全部先呼叫 `assertServerActionSecurity`。Team Funnel action 的 actor/tenant guard 位於 domain layer，不應僅從 route 檔案判斷為 public。
 
