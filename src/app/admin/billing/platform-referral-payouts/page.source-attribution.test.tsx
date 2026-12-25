@@ -241,7 +241,11 @@ describe("platform referral payout page source attribution", () => {
       expect(html).toContain("停止期間的月份不補發");
       // Review A8 MINOR-1: a checkout created before the resume never earns, even when reused.
       expect(html).toContain("恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）");
-      expect(html).toContain("不是金流回報的付款時間");
+      expect(html).toContain("不是金流通知的付款時間");
+      // A21-07: plain wording only, no role codes or provider jargon.
+      expect(html).not.toContain("accountant");
+      expect(html).not.toContain("金流回報");
+      expect(html).not.toContain("credential");
       // Nothing to carry back when the list is unfiltered.
       expect(html).not.toContain('name="listQuery"');
       expect(html).not.toContain('name="listPage"');

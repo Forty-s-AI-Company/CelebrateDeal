@@ -1,14 +1,13 @@
 "use client";
 
 import {
-  ANNOUNCEMENT_FEED,
   formatAnnouncementDate,
   getLocalDate,
   readSuppression,
   sortAnnouncements,
   writeSuppression,
   type Announcement,
-} from "@/lib/announcement-feed";
+} from "@/lib/announcement-center-state";
 import { isLandingPageEditorPath } from "@/lib/landing-page-editor-href";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -109,17 +108,16 @@ function AnnouncementSections({ announcement }: { announcement: Announcement }) 
   );
 }
 
-export function AnnouncementCenter({ feed = ANNOUNCEMENT_FEED }: { feed?: readonly Announcement[] } = {}) {
+export function AnnouncementCenter({ feed }: { feed: readonly Announcement[] }) {
   const announcements = useMemo(() => sortAnnouncements(feed), [feed]);
   const latestAnnouncement = announcements[0];
   const latestVersion = latestAnnouncement?.version;
   const pathname = usePathname();
   // 根入口會把未登入訪客導向 /login?from=home。只在這個入口情境
   // 自動開啟，避免使用者直接前往登入頁時被公告視窗擋住表單。
-  const autoOpenAllowed = pathname === "/"
-    || (pathname === "/login"
-      && typeof window !== "undefined"
-      && new URLSearchParams(window.location.search).get("from") === "home");
+  const autoOpenAllowed = pathname === "/login"
+    && typeof window !== "undefined"
+    && new URLSearchParams(window.location.search).get("from") === "home";
   const [isOpen, setIsOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(latestAnnouncement?.id ?? null);
   const [suppressOnClose, setSuppressOnClose] = useState(false);

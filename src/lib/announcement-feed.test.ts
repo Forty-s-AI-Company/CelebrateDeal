@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { ANNOUNCEMENT_FEED } from "./announcement-feed";
 import {
-  ANNOUNCEMENT_FEED,
   ANNOUNCEMENT_SUPPRESSION_STORAGE_KEY,
   getLocalDate,
   parseSuppression,
   readSuppression,
   sortAnnouncements,
   writeSuppression,
-} from "./announcement-feed";
+} from "./announcement-center-state";
 
 describe("announcement feed", () => {
   it("shows an honest current staging status and labels earlier estimates as history", () => {
