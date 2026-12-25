@@ -92,6 +92,36 @@
 
 A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。
 
+### 方案或帳單的收款用不上、同一訂單被扣兩次（A21-02）
+
+錢已經驗證收到，交易照記 `paid`，付款通知回 200。Sentry 送一次 error（`operation`＝下表的 reason，fingerprint `platform-payment-work-item`，`webhookEventId`＝事件 id，沒有商家、訂單編號或金額）。
+
+| 事件 id | reason | 情況 | 處理 |
+|---|---|---|---|
+| `manual:plan-superseded:<交易 id>` | `plan_superseded_payment` | 商家付款完成前已改選別的方案，沒有開通 | 和商家確認後全額退款 |
+| `manual:invoice-payment:<交易 id>` | `invoice_amount_mismatch` | 金額和帳單目前總額不同，帳單仍未付款 | 全額退款，再請商家依目前金額重新付款 |
+| 同上 | `invoice_already_paid` | 帳單已由另一筆付清 | 全額退款這一筆 |
+| 同上 | `invoice_not_payable` | 帳單當時不是可付款狀態 | 核對帳單後全額退款 |
+| `manual:duplicate-capture:<交易 id>:<第二筆 TradeNo>` | `duplicate_capture` | 同一訂單被 PayUni 扣了第二筆（方案、帳單或買家訂單） | **只能在 PayUni 後台**退第二筆 TradeNo |
+
+1. 從告警的 `webhookEventId` 或「待人工對帳」清單開啟事件，詳細頁會說明原因、金額與兩個 TradeNo。
+2. 前四種優先在平台退款頁**全額退款**：退款會留下紀錄，事件自動結案，帳單、商家目前的方案與直播用量額度都不會改變。部分退款時事件維持開啟。平台退款還在等 PayUni 結果時不能手動結案（`closeError=refund_in_progress`）；到退款對帳頁記帳後會自動結案。
+3. `duplicate_capture` **不要用平台退款**：平台只會退已入帳的那一筆，會把正常的訂單退掉。到 PayUni 後台以詳細頁的「要退的第二筆交易序號」退款，再回來結案。
+4. 已在 PayUni 後台退款時，選「已在金流後台全額退款」並在備註填退款編號或日期（必填）。這種結案不會在本系統記下退款，交易仍是已付款。其他處理方式選「其他」並寫備註；另外兩個原因會被拒絕（`closeError=reason_not_allowed`）。
+5. 帳單事件沒有結案前，商家不能再付同一張帳單。
+6. 結案後，PayUni 重送同一筆通知不會重新開啟事件。
+7. 退款通知失敗、代碼是 `order_ambiguous` 時，先核對通知裡的 TradeNo：和付款紀錄的不同，代表退的是另一筆沒有記錄到的扣款。到 PayUni 後台確認那筆已收款又退款即可，**不要**對本系統的付款再退款。
+8. 商家重試付款時，PayUni 回報請款已取消（`capture_cancelled`）也會開一筆待人工對帳事件。到 PayUni 後台確認沒有收款後，選「已向金流確認沒有收款（或授權已取消）」結案，商家再按付款就會建立新的付款。
+
+上線前就已經「付了被取代的方案」的舊紀錄不會自動補建事件。可用唯讀查詢找出來（Production 需 owner 授權）：
+
+```sql
+SELECT p.id, p."vendorId" FROM "PaymentTransaction" p
+JOIN "VendorSubscription" s ON s.id = p.metadata->>'platformSubscriptionId' AND s."vendorId" = p."vendorId"
+WHERE p.status = 'paid' AND s.status = 'payment_superseded'
+  AND p.metadata->'platformPaymentWorkItem' IS NULL;
+```
+
 ### 平台退款：PayUni 已退款但本系統沒有記帳（A8-03，`refund_completed_at_provider_not_booked`）
 
 平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟／課程分潤紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示沒有送出的原因。極少數情況下，PayUni 接受退款後、本系統記帳時失敗，例如資料庫同時有其他處理一直衝突（重試 3 次仍失敗）、PayUni 回覆的退款序號已記在另一筆退款上、送出後訂單狀態或課程分潤（拒付沖銷）被改掉，或資料庫暫時錯誤。（同一筆交易有處理中的退款時，PayUni 的退款通知會被擋下等候對帳，不會在這段期間先記帳。）此時退款頁會顯示「PayUni 已退款、尚未記帳，請勿再退」，並且：

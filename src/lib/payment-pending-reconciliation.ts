@@ -35,7 +35,9 @@ import {
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { processPaymentWebhook, type PaymentWebhookExpectedScope, type PaymentWebhookPayloadInput } from "@/lib/payment-webhooks";
 import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
+import { isSecondCapture } from "@/lib/platform-payment-work-items";
 import { redactedJsonSnapshot } from "@/lib/redaction";
+import { closeUnpaidPlatformPayment, isClosableMerchantCheckout, type UnpaidPlatformPaymentCloseReason } from "@/lib/unpaid-platform-payment-close";
 import { reportWebhookRetryAlert } from "@/lib/webhook-retry";
 
 /**
@@ -151,19 +153,19 @@ type Candidate = {
   providerTradeSeen: boolean;
 };
 
-type ReconcilableTransaction = Pick<PaymentTransaction,
-  "id" | "vendorId" | "providerName" | "orderNumber" | "paymentMode" | "grossAmountCents" | "currency" | "status" | "metadata">;
+export type ReconcilableTransaction = Pick<PaymentTransaction,
+  "id" | "vendorId" | "providerName" | "providerTradeNo" | "orderNumber" | "paymentMode" | "grossAmountCents" | "currency" | "status" | "metadata">;
 
 type Outcome = Exclude<keyof PaymentReconcileSummary, "skipped" | "candidates" | "examined" | "inventoryUnavailable" | "windowExpired" | "notFoundClosed">;
 
-const TRANSACTION_SELECT = {
-  id: true, vendorId: true, providerName: true, orderNumber: true, paymentMode: true,
+export const TRANSACTION_SELECT = {
+  id: true, vendorId: true, providerName: true, providerTradeNo: true, orderNumber: true, paymentMode: true,
   grossAmountCents: true, currency: true, status: true, metadata: true,
 } as const;
 
 const utcTimestamp = (value: Date) => Prisma.sql`(${value.toISOString()}::timestamptz AT TIME ZONE 'UTC')`;
 
-function emptySummary(): PaymentReconcileSummary {
+export function emptySummary(): PaymentReconcileSummary {
   return {
     candidates: 0, examined: 0, paid: 0, failed: 0, alreadySettled: 0, inProgress: 0, handedToRetry: 0, inventoryUnavailable: 0,
     pending: 0, notFound: 0, expired: 0, queryErrors: 0, manualReview: 0, windowExpired: 0, closed: 0, notFoundClosed: 0, claimedElsewhere: 0, errors: 0,
@@ -283,16 +285,18 @@ async function claimCandidate(db: ReconcileDb, candidate: Candidate, now: Date):
   return claimed.count === 1 ? attempts : null;
 }
 
-type ReconcileContext = {
+export type ReconcileContext = {
   db: ReconcileDb;
   vendorId: string;
   transactionId: string;
   /** The row's attempts as this run claimed (or, for the window sweep, read) it. */
   attempts: number;
+  /** Who asked, for the audit rows; the job when absent (platform-payment-retry.ts sets it). */
+  actorLabel?: string;
 };
 
 /** Records the outcome of the claimed query; a terminal status stops further queries. */
-async function finish(
+export async function finish(
   context: ReconcileContext,
   status: "active" | "settled" | "closed" | "needs_manual_review",
   outcome: string,
@@ -345,7 +349,7 @@ async function recordManualEvent(context: ReconcileContext, transaction: Reconci
     if (existing.status === MANUAL_RECONCILIATION_RESOLVED_STATUS) {
       await reopenClosedManualReconciliationEvent(db, existing, {
         reason: `reconcile_${input.reason}`,
-        actorLabel: ACTOR_LABEL,
+        actorLabel: context.actorLabel ?? ACTOR_LABEL,
         meta: { ipAddress: null, userAgent: null },
       });
     }
@@ -411,7 +415,7 @@ async function holdPendingPayment(context: ReconcileContext, reason: string, web
  * leaves the row `active` and the next due run repeats every step (each one is
  * idempotent). No payment, order, commission or inventory state is changed.
  */
-async function flagManualReview(context: ReconcileContext, transaction: ReconcilableTransaction, input: ManualReviewInput) {
+export async function flagManualReview(context: ReconcileContext, transaction: ReconcilableTransaction, input: ManualReviewInput) {
   const orderNumber = transaction.orderNumber ?? transaction.id;
   const webhookEventId = input.recordEvent ? await recordManualEvent(context, transaction, orderNumber, input) : undefined;
   const held = input.hold && transaction.status === "pending" && !paymentHeldForManualReconciliation(transaction.metadata)
@@ -426,7 +430,7 @@ async function flagManualReview(context: ReconcileContext, transaction: Reconcil
   }, { level: input.level, fingerprint: ["payment-reconcile-manual-review", input.reason] });
   await writeAuditLog({
     vendorId: context.vendorId,
-    actorLabel: ACTOR_LABEL,
+    actorLabel: context.actorLabel ?? ACTOR_LABEL,
     action: "payment_reconcile_manual_review",
     targetType: "PaymentTransaction",
     targetId: transaction.id,
@@ -473,7 +477,10 @@ async function recoverExhaustedPaidEvent(
     where: { id: transaction.id, vendorId: context.vendorId, providerName: PAYMENT_RECONCILE_PROVIDER },
     select: TRANSACTION_SELECT,
   });
-  if (!current || !RECONCILABLE_STATUSES.includes(current.status)) {
+  // A21-02 F-4: another trade was booked meanwhile. This one is a second
+  // collection; the pipeline records it for finance.
+  const secondCapture = current !== null && isSecondCapture(current, decision.providerTradeNo);
+  if (!current || (!secondCapture && !RECONCILABLE_STATUSES.includes(current.status))) {
     await finish(context, "settled", "already_settled");
     return "alreadySettled";
   }
@@ -499,7 +506,7 @@ async function recoverExhaustedPaidEvent(
     });
     await writeAuditLog({
       vendorId: context.vendorId,
-      actorLabel: ACTOR_LABEL,
+      actorLabel: context.actorLabel ?? ACTOR_LABEL,
       action: EXHAUSTED_RECOVERY_FAILED_AUDIT_ACTION,
       targetType: "WebhookEvent",
       targetId: event.id,
@@ -514,7 +521,7 @@ async function recoverExhaustedPaidEvent(
   await finish(context, "settled", "paid_applied");
   await writeAuditLog({
     vendorId: context.vendorId,
-    actorLabel: ACTOR_LABEL,
+    actorLabel: context.actorLabel ?? ACTOR_LABEL,
     action: EXHAUSTED_RECOVERED_AUDIT_ACTION,
     targetType: "WebhookEvent",
     targetId: event.id,
@@ -529,7 +536,7 @@ async function recoverExhaustedPaidEvent(
   });
   if (run.postCommitError) {
     await recordExhaustedRecoveryPostCommitFailure({
-      audit: { vendorId: context.vendorId, actorLabel: ACTOR_LABEL },
+      audit: { vendorId: context.vendorId, actorLabel: context.actorLabel ?? ACTOR_LABEL },
       webhookEventId: event.id,
       paymentTransactionId: transaction.id,
       source: "pending_reconciler",
@@ -543,7 +550,7 @@ async function recoverExhaustedPaidEvent(
  * Applies a provider decision through the payment webhook pipeline, as one
  * provider event shared with the callback route.
  */
-async function applyProviderDecision(
+export async function applyProviderDecision(
   context: ReconcileContext,
   transaction: ReconcilableTransaction,
   decision: Extract<PendingPaymentQueryResult, { outcome: "paid" | "failed" }>,
@@ -619,7 +626,7 @@ async function applyProviderDecision(
     });
     await writeAuditLog({
       vendorId: context.vendorId,
-      actorLabel: ACTOR_LABEL,
+      actorLabel: context.actorLabel ?? ACTOR_LABEL,
       action: "payment_webhook_failed",
       targetType: "WebhookEvent",
       targetId: claim.event.id,
@@ -642,13 +649,26 @@ async function applyProviderDecision(
   await finish(context, "settled", `${decision.outcome}_applied`);
   await writeAuditLog({
     vendorId: context.vendorId,
-    actorLabel: ACTOR_LABEL,
+    actorLabel: context.actorLabel ?? ACTOR_LABEL,
     action: "payment_reconcile_applied",
     targetType: "WebhookEvent",
     targetId: claim.event.id,
     after: auditSnapshot({ eventType: payload.eventType, paymentTransactionId: transaction.id, attempts: context.attempts }),
   });
   return decision.outcome === "paid" ? "paid" : "failed";
+}
+
+/**
+ * A21-02 F-2: a plan or invoice checkout has no reservation that would end
+ * it, so an order PayUni never collected is closed here, before the row
+ * becomes terminal (a failure leaves the row active and the next run repeats
+ * it). Buyer orders are never touched.
+ */
+async function closeMerchantCheckout(context: ReconcileContext, transaction: ReconcilableTransaction, reason: UnpaidPlatformPaymentCloseReason) {
+  if (transaction.status !== "pending" || !isClosableMerchantCheckout(transaction)) return;
+  await closeUnpaidPlatformPayment(context.db, {
+    vendorId: context.vendorId, transactionId: transaction.id, reason, actor: { label: context.actorLabel ?? ACTOR_LABEL },
+  });
 }
 
 async function handleQueryResult(
@@ -665,6 +685,7 @@ async function handleQueryResult(
       // closed without a human; one it reported earlier and lost goes to a human (#664 m-2).
       if (lastAttempt) {
         if (!candidate.providerTradeSeen) {
+          await closeMerchantCheckout(context, transaction, "provider_not_found");
           await finish(context, "closed", "not_found");
           summary.notFoundClosed += 1;
           return "closed";
@@ -684,7 +705,8 @@ async function handleQueryResult(
       return "pending";
     case "expired":
       // Signed TradeStatus 4: no money was received. The existing rule changes no state
-      // (the reservation expires on its own); stop querying.
+      // for a buyer order (the reservation expires on its own); stop querying.
+      await closeMerchantCheckout(context, transaction, "provider_expired");
       await finish(context, "closed", "provider_expired");
       return "expired";
     case "manual_reconciliation":
@@ -790,6 +812,7 @@ async function sweepWindowExpired(db: ReconcileDb, now: Date, limit: number, sum
     const context = { db, vendorId: row.vendorId, transactionId: row.paymentTransactionId, attempts: row.attempts };
     try {
       if (!row.providerTradeSeen && row.lastOutcome === "not_found") {
+        await closeMerchantCheckout(context, transaction, "provider_not_found");
         await finish(context, "closed", "not_found");
         summary.closed += 1;
         summary.notFoundClosed += 1;

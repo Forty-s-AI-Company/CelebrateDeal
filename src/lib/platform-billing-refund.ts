@@ -1,5 +1,6 @@
-import type { PaymentTransaction, Prisma } from "@prisma/client";
+import type { Invoice, PaymentTransaction, Prisma } from "@prisma/client";
 
+import { platformPaymentWorkItemMarker } from "@/lib/platform-payment-work-items";
 import { applyPlatformReferralRefund, type PlatformReferralReversalDb } from "@/lib/platform-referral-commission";
 
 /**
@@ -10,7 +11,8 @@ import { applyPlatformReferralRefund, type PlatformReferralReversalDb } from "@/
  * refunds start from platform finance, so the PayUni refund execution and the
  * refund reconciliation call this in the same Serializable transaction that
  * books the refund. The commission rule is the webhook's own function
- * (`applyPlatformReferralRefund`), so all three paths reverse the same amount.
+ * (`applyPlatformReferralRefund`), so all three paths reverse the same amount,
+ * and the webhook moves the invoice with this file's rule (`moveRefundedInvoice`).
  *
  * A buyer order payment has neither, and nothing is written for it.
  */
@@ -29,21 +31,26 @@ export class InvoiceRefundProjectionError extends Error {
 
 const REFUNDABLE_INVOICE_STATUSES = ["paid", "partially_refunded", "refunded"];
 
-/** The invoice id in the server-created checkout metadata of an invoice payment; undefined for any other payment. */
+/**
+ * The invoice id in the server-created checkout metadata of an invoice
+ * payment; undefined for any other payment, and for one that was collected but
+ * not used for its invoice (A21-02: another amount, an invoice that was not
+ * payable or already paid). The invoice of such a payment says nothing about
+ * it, so it neither blocks the refund nor changes with it.
+ */
 function paidInvoiceId(payment: Pick<PaymentTransaction, "paymentMode" | "metadata">) {
   const metadata = payment.metadata;
   if (payment.paymentMode !== "platform" || metadata === null || typeof metadata !== "object" || Array.isArray(metadata)
-    || metadata.billingPurpose !== "invoice_payment") return undefined;
+    || metadata.billingPurpose !== "invoice_payment" || platformPaymentWorkItemMarker(metadata)) return undefined;
   if (typeof metadata.invoiceId !== "string" || !metadata.invoiceId.trim()) throw new InvoiceRefundProjectionError();
   return metadata.invoiceId.trim();
 }
 
 /**
- * The invoice this payment paid, or null when it is not an invoice payment.
- * Throws when the invoice is missing, belongs to another vendor, has another
- * total or was never paid: the same rules as the webhook path. The PayUni
- * pre-provider check runs this too, so such a refund is refused before any
- * money moves.
+ * The invoice this payment paid, or null when it did not pay one. Throws when
+ * the invoice is missing, belongs to another vendor, has another total or was
+ * never paid. The PayUni pre-provider check runs this too, so such a refund is
+ * refused before any money moves.
  */
 export async function assertInvoiceRefundProjectable(db: Pick<InvoiceProjectionDb, "invoice">, payment: InvoicePayment) {
   const invoiceId = paidInvoiceId(payment);
@@ -60,18 +67,23 @@ export async function assertInvoiceRefundProjectable(db: Pick<InvoiceProjectionD
 
 /**
  * Moves the invoice of a refunded payment to `partially_refunded` or
- * `refunded`. `payment` is the payment after this refund was booked.
+ * `refunded`; the platform refund, its reconciliation and the refund
+ * notification all use it. `payment` is the payment after this refund was
+ * booked, and it was used for this invoice (no A21-02 marker).
  *
  * An invoice can have been paid twice (two checkouts both completed). Giving
  * the duplicate back must not make a paid invoice look refunded, so the state
  * follows the payment of this invoice that still holds the most money: all of
  * the total keeps the invoice as it is, part of it is `partially_refunded`,
- * nothing is `refunded`. With one payment this is exactly the webhook rule.
- * The state only moves forward, so a replay changes nothing.
+ * nothing is `refunded`. A payment that was not used for the invoice never
+ * counts, however much it holds. The state only moves forward, so a replay
+ * changes nothing.
  */
-async function applyInvoiceRefundProjection(db: InvoiceProjectionDb, payment: RefundedPayment) {
-  const invoice = await assertInvoiceRefundProjectable(db, payment);
-  if (!invoice) return null;
+export async function moveRefundedInvoice(
+  db: InvoiceProjectionDb,
+  payment: Pick<PaymentTransaction, "id" | "vendorId" | "grossAmountCents" | "refundedAmountCents">,
+  invoice: Pick<Invoice, "id" | "status" | "totalCents">,
+) {
   const otherPayments = await db.paymentTransaction.findMany({
     where: {
       vendorId: payment.vendorId,
@@ -83,9 +95,10 @@ async function applyInvoiceRefundProjection(db: InvoiceProjectionDb, payment: Re
         { metadata: { path: ["invoiceId"], equals: invoice.id } },
       ],
     },
-    select: { grossAmountCents: true, refundedAmountCents: true },
+    select: { grossAmountCents: true, refundedAmountCents: true, metadata: true },
   });
-  const heldCents = Math.max(...[payment, ...otherPayments].map((row) => row.grossAmountCents - row.refundedAmountCents));
+  const usedPayments = otherPayments.filter((other) => !platformPaymentWorkItemMarker(other.metadata));
+  const heldCents = Math.max(...[payment, ...usedPayments].map((row) => row.grossAmountCents - row.refundedAmountCents));
   if (heldCents >= invoice.totalCents) return { invoiceId: invoice.id, status: invoice.status };
 
   const status = heldCents > 0 ? "partially_refunded" : "refunded";
@@ -98,6 +111,11 @@ async function applyInvoiceRefundProjection(db: InvoiceProjectionDb, payment: Re
   });
   if (updated.count !== 1) throw new InvoiceRefundProjectionError();
   return { invoiceId: invoice.id, status };
+}
+
+async function applyInvoiceRefundProjection(db: InvoiceProjectionDb, payment: RefundedPayment) {
+  const invoice = await assertInvoiceRefundProjectable(db, payment);
+  return invoice ? moveRefundedInvoice(db, payment, invoice) : null;
 }
 
 /**
