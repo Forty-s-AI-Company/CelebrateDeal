@@ -28,6 +28,7 @@ vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => und
 vi.mock("@/lib/payuni-refund-execution", () => ({ executePayUniRefund: state.payUniRefund }));
 
 import { markPayoutBatchExportedAction, refundPaymentTransactionAction } from "@/app/actions";
+import { applyBetaPlanAction, endBetaPlanAction } from "@/app/actions/beta-plan-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
 import { GET as payoutCsvGet } from "@/app/admin/billing/payouts/[id]/csv/route";
 
@@ -127,12 +128,14 @@ async function createDraftBatch() {
 
 async function snapshot(tenant: Tenant) {
   const db = getDb();
-  const [vendor, payment, refunds] = await Promise.all([
+  const [vendor, payment, refunds, subscriptions, usageLimit] = await Promise.all([
     db.vendor.findUniqueOrThrow({ where: { id: tenant.vendor.id }, select: { betaFeatureGrants: true, enabledFeatureModules: true } }),
     db.paymentTransaction.findUniqueOrThrow({ where: { id: tenant.payment.id }, select: { status: true, refundedAmountCents: true, refundedAt: true } }),
     db.refundRecord.count({ where: { paymentTransactionId: tenant.payment.id } }),
+    db.vendorSubscription.findMany({ where: { vendorId: tenant.vendor.id } }),
+    db.vendorUsageLimit.findUnique({ where: { vendorId: tenant.vendor.id } }),
   ]);
-  return { vendor, payment, refunds };
+  return { vendor, payment, refunds, subscriptions, usageLimit };
 }
 
 async function auditCount(actions: string[]) {
@@ -184,6 +187,8 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
 
       expect((await settle(updateVendorBetaFeatureGrantsAction(form({ vendorId: tenantB.vendor.id, grants: ["courses"] })))).error)
         .toBe(verify("/admin/vendor-features"));
+      expect((await settle(applyBetaPlanAction(form({ vendorId: tenantB.vendor.id })))).error).toBe(verify("/admin/vendor-features"));
+      expect((await settle(endBetaPlanAction(form({ vendorId: tenantB.vendor.id, reason: "合成" })))).error).toBe(verify("/admin/vendor-features"));
       expect((await settle(refundPaymentTransactionAction(form({ id: tenantA.payment.id, refundAmount: "40", reason: "合成退款" })))).error)
         .toBe(verify("/admin/billing/dashboard"));
       expect((await settle(markPayoutBatchExportedAction(form({ id: batch.id })))).error)
@@ -195,7 +200,7 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
       expect(await snapshot(tenantB)).toEqual(beforeB);
       expect(state.payUniRefund).not.toHaveBeenCalled();
       expect((await getDb().payoutBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("draft");
-      expect(await auditCount(["update_vendor_beta_feature_grants", "export_payout_batch", "download_payout_csv"])).toBe(0);
+      expect(await auditCount(["update_vendor_beta_feature_grants", "apply_beta_plan", "end_beta_plan", "export_payout_batch", "download_payout_csv"])).toBe(0);
     });
 
     it.each([
@@ -210,6 +215,21 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
       expect((await getDb().vendor.findUniqueOrThrow({ where: { id: tenantB.vendor.id } })).betaFeatureGrants).toEqual(["courses"]);
       // Only the vendor named by the platform operator changed.
       expect((await getDb().vendor.findUniqueOrThrow({ where: { id: tenantA.vendor.id } })).betaFeatureGrants).toEqual([]);
+
+      // A21-05: the closed-beta plan, applied and ended for the named vendor only.
+      const card = `&vendor=${tenantB.vendor.id}#vendor-plan-${tenantB.vendor.id}`;
+      expect((await settle(applyBetaPlanAction(form({ vendorId: tenantB.vendor.id })))).error).toBe(`redirect:/admin/vendor-features?plan=applied${card}`);
+      expect((await settle(applyBetaPlanAction(form({ vendorId: tenantB.vendor.id })))).error).toBe(`redirect:/admin/vendor-features?plan=already_applied${card}`);
+      expect((await snapshot(tenantB)).usageLimit).toMatchObject({ streamMinutesLimit: 90_000 });
+      expect((await snapshot(tenantA)).subscriptions).toEqual([]);
+      expect((await settle(endBetaPlanAction(form({ vendorId: tenantB.vendor.id, reason: " " })))).error).toBe("redirect:/admin/vendor-features?planError=reason_required");
+      expect((await settle(endBetaPlanAction(form({ vendorId: tenantA.vendor.id, reason: "合成" })))).error).toMatch(/planError=not_applied/u);
+      expect((await settle(endBetaPlanAction(form({ vendorId: tenantB.vendor.id, reason: "合成" })))).error).toBe(`redirect:/admin/vendor-features?plan=ended${card}`);
+      expect((await settle(applyBetaPlanAction(form({ vendorId: "<script>" })))).error).toBe("redirect:/admin/vendor-features?planError=invalid");
+      expect(await getDb().auditLog.findMany({ where: { vendorId: tenantB.vendor.id, action: { in: ["apply_beta_plan", "end_beta_plan"] } }, orderBy: { createdAt: "asc" }, select: { action: true, actorId: true, userAgent: true } })).toEqual([
+        { action: "apply_beta_plan", actorId: platformAdminId, userAgent: "synthetic-agent" },
+        { action: "end_beta_plan", actorId: platformAdminId, userAgent: "synthetic-agent" },
+      ]);
 
       expect((await settle(markPayoutBatchExportedAction(form({ id: batch.id })))).error).toMatch(/^redirect:\/admin\/billing\/payouts/u);
       expect((await getDb().payoutBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("exported");
@@ -236,6 +256,8 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
             .toBe("redirect:/dashboard");
           expect((await settle(updateVendorBetaFeatureGrantsAction(form({ vendorId: target.vendor.id, grants: ["courses"] })))).error)
             .toBe("redirect:/dashboard");
+          expect((await settle(applyBetaPlanAction(form({ vendorId: target.vendor.id })))).error).toBe("redirect:/dashboard");
+          expect((await settle(endBetaPlanAction(form({ vendorId: target.vendor.id, reason: "合成" })))).error).toBe("redirect:/dashboard");
         }
         expect((await settle(markPayoutBatchExportedAction(form({ id: batch.id })))).error).toBe("redirect:/dashboard");
         expect((await settle(payoutCsvGet(new Request("https://app.invalid/csv"), { params: Promise.resolve({ id: batch.id }) }))).error)
@@ -245,7 +267,7 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
         expect(await snapshot(tenantB)).toEqual(beforeB);
         expect(state.payUniRefund).not.toHaveBeenCalled();
         expect((await getDb().payoutBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("draft");
-        expect(await auditCount(["update_vendor_beta_feature_grants", "export_payout_batch", "download_payout_csv"])).toBe(0);
+        expect(await auditCount(["update_vendor_beta_feature_grants", "apply_beta_plan", "end_beta_plan", "export_payout_batch", "download_payout_csv"])).toBe(0);
       },
     );
   });

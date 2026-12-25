@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
+  assertServerActionSecurity: vi.fn<(formData: FormData) => Promise<undefined>>(),
   dbAccess: vi.fn(),
   providerCall: vi.fn(),
 }));
@@ -41,7 +42,7 @@ vi.mock("next/headers", () => ({
   headers: vi.fn(async () => new Headers()),
   cookies: vi.fn(async () => ({ get: vi.fn(), set: vi.fn(), delete: vi.fn() })),
 }));
-vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined) }));
+vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.assertServerActionSecurity }));
 vi.mock("@/lib/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/auth")>()),
   requireFinanceAdmin: mocks.requireFinanceAdmin,
@@ -93,6 +94,7 @@ import {
 } from "@/app/actions";
 import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
+import { applyBetaPlanAction, endBetaPlanAction } from "@/app/actions/beta-plan-actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import {
   createPlatformReferralPayoutBatchAction,
@@ -229,6 +231,16 @@ const ENTRIES: EntryCase[] = [
     invoke: () => updateVendorBetaFeatureGrantsAction(form({ vendorId: "vendor-a", grants: ["courses"] })),
   },
   {
+    name: "applyBetaPlanAction",
+    nextPath: "/admin/vendor-features",
+    invoke: () => applyBetaPlanAction(form({ vendorId: "vendor-a" })),
+  },
+  {
+    name: "endBetaPlanAction",
+    nextPath: "/admin/vendor-features",
+    invoke: () => endBetaPlanAction(form({ vendorId: "vendor-a", reason: "合成結束原因" })),
+  },
+  {
     name: "importStreamUsageReconciliationAction",
     nextPath: "/admin/billing/stream-reconciliation",
     invoke: () => importStreamUsageReconciliationAction(form({
@@ -283,6 +295,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   mocks.requireFinanceAdmin.mockReset();
+  mocks.assertServerActionSecurity.mockReset().mockResolvedValue(undefined);
   mocks.dbAccess.mockReset();
   mocks.providerCall.mockReset();
 });
@@ -333,5 +346,22 @@ describe.each(ENTRIES)("$name (A9-a finance step-up)", (entry) => {
     expect(result.error).toBe("redirect:/dashboard");
     expect(mocks.dbAccess).not.toHaveBeenCalled();
     expect(mocks.providerCall).not.toHaveBeenCalled();
+  });
+});
+
+describe("the closed-beta plan actions check CSRF first (A21-05 review MINOR-3)", () => {
+  it.each([
+    ["applyBetaPlanAction", applyBetaPlanAction],
+    ["endBetaPlanAction", endBetaPlanAction],
+  ])("%s refuses a forged request before the role check and any database access", async (_name, action) => {
+    mocks.requireFinanceAdmin.mockResolvedValue(platformAdmin(verifiedAgo(60_000)));
+    mocks.assertServerActionSecurity.mockRejectedValue(new Error("csrf_refused"));
+    const data = form({ vendorId: "vendor-a", reason: "合成結束原因" });
+
+    await expect(action(data)).rejects.toThrow("csrf_refused");
+
+    expect(mocks.assertServerActionSecurity).toHaveBeenCalledExactlyOnceWith(data);
+    expect(mocks.requireFinanceAdmin).not.toHaveBeenCalled();
+    expect(mocks.dbAccess).not.toHaveBeenCalled();
   });
 });

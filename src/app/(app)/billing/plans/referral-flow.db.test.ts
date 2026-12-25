@@ -59,6 +59,8 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 });
 
 import { GET as referralEntry } from "@/app/r/[code]/route";
+import { BETA_PLAN, BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { applyBetaPlan } from "@/lib/beta-plan-admin";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
@@ -471,5 +473,38 @@ describe("a referral left on a free plan does not block a vendor that never paid
 
     expect(await vendorAttributions(vendor.id)).toEqual(before);
     expect(await db.platformReferralCommission.count({ where: { ownerUserId: second.id } })).toBe(0);
+  });
+});
+
+describe("the closed-beta plan is not the vendor's first purchase (PostgreSQL, A21-05)", () => {
+  it("shows the beta plan as current, sells only paid plans, and the referred paid plan replaces it and earns the referrer", async () => {
+    const referrer = await createUser("beta-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const paidPlan = await createPlan("after-beta");
+    const { vendor } = await signUp("beta-friend");
+    await expect(applyBetaPlan(db, { vendorId: vendor.id, actorUserId: "synthetic-platform-admin" })).resolves.toMatchObject({ status: "applied" });
+    const beta = await db.billingPlan.findUniqueOrThrow({ where: { code: BETA_PLAN_CODE } });
+
+    // The link is clicked while the store is already on the beta plan.
+    const { value: clickId } = await clickReferralLink(code.code);
+    const page = renderToStaticMarkup(await BillingPlansPage({}));
+    expect(page).toContain(BETA_PLAN.name);
+    expect(page).toContain("已記錄");
+    expect(renderedClickId(page)).toBe(clickId);
+    // Not on sale: neither offered on the page nor accepted by the checkout.
+    expect(page).toContain(`value="${paidPlan.id}"`);
+    expect(page).not.toContain(`value="${beta.id}"`);
+    await expect(choosePlan(beta.id, clickId!)).resolves.toBe("redirect:/billing/plans?error=unavailable");
+
+    const outcome = await choosePlan(paidPlan.id, renderedClickId(page));
+    // Until the payment arrives the store keeps its beta minutes.
+    await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: beta.id, streamMinutesLimit: 90_000 });
+    const transaction = await payCheckout(vendor.id, outcome, paidPlan.monthlyPriceCents);
+
+    await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
+      .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment", commissionAmountCents: 19_800 });
+    const subscriptions = await db.vendorSubscription.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "asc" }, select: { planId: true, status: true } });
+    expect(subscriptions).toEqual([{ planId: beta.id, status: "ended" }, { planId: paidPlan.id, status: "active" }]);
+    await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: paidPlan.id, streamMinutesLimit: 60 });
   });
 });
