@@ -372,7 +372,7 @@ describe("/admin/billing/webhooks/[id] collected payments that were not used (A2
   beforeEach(() => mocks.paymentFindFirst.mockResolvedValue(payment));
 
   it.each([
-    ["plan_superseded_payment", "manual:plan-superseded:payment-1", "商家付了已改選的方案"],
+    ["plan_superseded_payment", "manual:plan-superseded:payment-1", "這筆方案付款沒有用上"],
     ["invoice_amount_mismatch", "manual:invoice-payment:payment-1", "帳單付款金額與帳單總額不同"],
     ["invoice_already_paid", "manual:invoice-payment:payment-1", "帳單已由另一筆付款付清"],
     ["invoice_not_payable", "manual:invoice-payment:payment-1", "收到款項時帳單不能付款"],

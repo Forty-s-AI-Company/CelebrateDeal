@@ -120,7 +120,8 @@ type LaterSelection = Pick<VendorSubscription, "id" | "planId" | "status">;
 
 /**
  * A21-11: whether everything the vendor chose after a selection is the same
- * plan again, none of it was ever paid, and the vendor still wants it. The
+ * plan again, none of it is in use or was used, and the vendor still wants it.
+ * This reads the selections' states only, not whether money arrived for one. The
  * newest one is not waiting any more when the vendor went back to its current
  * plan, or when another payment of the same plan was used already.
  */

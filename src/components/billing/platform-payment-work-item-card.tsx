@@ -11,8 +11,8 @@ import type { PlatformPaymentWorkItemReason } from "@/lib/platform-payment-work-
  */
 const EXPLANATIONS: Record<PlatformPaymentWorkItemReason, { title: string; body: string }> = {
   plan_superseded_payment: {
-    title: "商家付了已改選的方案",
-    body: "款項已確認收到，但商家在付款完成前已改選別的方案，所以這筆付款沒有開通任何方案。請先和商家確認，再把這筆全額退還。",
+    title: "這筆方案付款沒有用上",
+    body: "款項已確認收到，但沒有用來開通方案：商家在付款完成前已改選別的方案，或同一個方案付了兩次。請先和商家確認，再把這筆全額退還。",
   },
   invoice_amount_mismatch: {
     title: "帳單付款金額與帳單總額不同",
