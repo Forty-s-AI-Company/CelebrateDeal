@@ -446,7 +446,7 @@ describe("a partner switched off after the quote was exported (A21-04)", () => {
     expect(await tenantSnapshot(a.vendor.id)).toBe(before);
 
     await db.vendorMember.update({ where: { id: owner.id }, data: { role: owner.role } });
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 6_000 });
   });
 });
