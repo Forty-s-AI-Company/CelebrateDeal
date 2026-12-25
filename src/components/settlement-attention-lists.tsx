@@ -12,7 +12,7 @@ export function DuplicateMonthInvoices({ rows, truncated }: { rows: DuplicateMon
     <Card className="mb-6 border-red-200 bg-red-50">
       <h2 className="text-lg font-semibold text-slate-950">同一個月有兩張以上的帳單</h2>
       <p className="mt-1 text-sm text-slate-700">
-        這些是舊版留下的重複帳單，每一張都還能付款，商家可能重複付費。請先決定保留哪一張，再請工程人員作廢其他的；已經重複付款的，請到退款頁退回多收的那一筆。
+        這些是舊版留下的重複帳單（已付款的也列在內）。還沒付款的那幾張仍然可以付款，商家可能重複付費。請先決定保留哪一張，再請工程人員作廢其他的；已經重複付款的，請到退款頁退回多收的那一筆。
       </p>
       <ul className="mt-3 grid gap-2">
         {rows.map((row) => (

@@ -256,7 +256,8 @@ async function notActionableRecentlyRecorded(target: ReturnType<typeof notAction
  * A21-11: Notify and Return report the same event, and PayUni or the payer may
  * send it again. It alerts once per audited result: the audit row is written
  * after the alert, so an alert that did not get out is sent again. An event
- * that finance had closed and is back on the queue always alerts.
+ * that finance had closed and is back on the queue alerts again; if that
+ * delivery stops before the alert, the event is only on the queue.
  */
 function alertManualReconciliation(input: {
   providerId: string;

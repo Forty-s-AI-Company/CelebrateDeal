@@ -467,7 +467,9 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         // Selecting a new plan supersedes every older selection that was never
         // paid, also one whose payment failed or was closed as abandoned. This
         // is the server-side ordering rule that prevents a late paid callback
-        // from activating an older checkout, whatever becomes of this one.
+        // from activating an older checkout of another plan, whatever becomes
+        // of this one. The same plan chosen again is told apart when the money
+        // arrives (applyPaidPlan).
         await tx.vendorSubscription.updateMany({
           where: { vendorId: vendor.id, status: { in: ["pending_payment", FAILED_PLATFORM_SUBSCRIPTION_STATUS] } },
           data: { status: PLATFORM_SUBSCRIPTION_SUPERSEDED_STATUS, endedAt: selectedAt },
