@@ -134,7 +134,7 @@ function ReferredVendors({ list, query, feedback, failure }: { list: Awaited<Ret
           停止中的商家排最前面。只想停一家時用這裡，不要停用整組推薦碼；停止後這家商家的付款不再產生推薦佣金，已記帳的佣金與出款不會變動。停止原因只有平台管理員看得到。
         </p>
         <details className="mt-2 text-sm text-slate-600">
-          <summary className="inline-flex min-h-11 cursor-pointer items-center font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700">恢復前要注意什麼</summary>
+          <summary className="cursor-pointer py-3 font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700">恢復前要注意什麼</summary>
           <ul className="list-disc space-y-1 pl-5">
             <li>恢復後，只有之後新建立的結帳付款才產生佣金，停止期間的月份不補發。看的是建立結帳的時間，不是金流通知的付款時間。</li>
             <li>還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不計佣金，之後續費也不計。</li>
