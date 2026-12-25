@@ -9,7 +9,7 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
-import { commissionRowBalances, commissionStatusBalance } from "@/lib/affiliate-commission-balances";
+import { commissionDeductionsAfterPayment, commissionRowBalances, commissionStatusBalance } from "@/lib/affiliate-commission-balances";
 import { AFFILIATE_PAYOUTS_DISABLED_MESSAGE, affiliatePayoutsDisabled } from "@/lib/affiliate-payout-switch";
 import { StepUpMfaNotice } from "@/components/step-up-mfa-notice";
 import { recentMfaStatus } from "@/lib/recent-mfa";
@@ -89,7 +89,7 @@ export default async function AffiliateCommissionsPage({
   const commissionCount = await getDb().affiliateCommission.count({ where: { vendorId: vendor.id } });
   const pageCount = Math.max(1, Math.ceil(commissionCount / COMMISSION_PAGE_SIZE));
   const page = Math.min(pageCount, Math.max(1, Number.parseInt(query?.page ?? "1", 10) || 1));
-  const [commissions, payouts, payoutPolicy, snapshots, approved, pending] = await Promise.all([
+  const [commissions, payouts, payoutPolicy, snapshots, awaitingPayment, pending] = await Promise.all([
     getDb().affiliateCommission.findMany({
       where: { vendorId: vendor.id },
       orderBy: [{ attributedAt: "desc" }, { id: "desc" }],
@@ -108,11 +108,13 @@ export default async function AffiliateCommissionsPage({
       orderBy: { revision: "desc" },
       select: { id: true, payoutId: true, status: true, netPayoutAmountCents: true },
     }),
-    commissionStatusBalance(getDb(), vendor.id, "approved"),
-    commissionStatusBalance(getDb(), vendor.id, "pending"),
+    // Booked into a month and not yet paid: `locked` (settlement lock), plus legacy `approved` rows.
+    commissionStatusBalance(getDb(), vendor.id, ["approved", "locked"]),
+    commissionStatusBalance(getDb(), vendor.id, ["pending"]),
   ]);
   const balances = await commissionRowBalances(getDb(), vendor.id, commissions);
-  const unknownCount = approved.missingCount + pending.missingCount;
+  const deductions = await commissionDeductionsAfterPayment(getDb(), vendor.id, commissions);
+  const unknownCount = awaitingPayment.missingCount + pending.missingCount;
 
   // Zero payouts left open: rare, so each one is checked on its own.
   const zeroStates = new Map<string, ZeroAffiliatePayoutState>();
@@ -158,8 +160,8 @@ export default async function AffiliateCommissionsPage({
 
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card className="bg-gradient-to-br from-white to-blue-50">
-          <p className="text-sm font-medium text-slate-500">已核准佣金</p>
-          <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(approved.balanceCents)}</p>
+          <p className="text-sm font-medium text-slate-500">已進月結、待付款</p>
+          <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(awaitingPayment.balanceCents)}</p>
         </Card>
         <Card className="bg-gradient-to-br from-white to-orange-50">
           <p className="text-sm font-medium text-slate-500">待審佣金</p>
@@ -171,7 +173,7 @@ export default async function AffiliateCommissionsPage({
         </Card>
       </div>
       <p className="-mt-3 mb-6 text-sm text-slate-600">
-        佣金金額是扣除退款、拒付與作廢後的目前餘額。
+        佣金金額是扣除退款、拒付與作廢後的目前餘額。爭議處理中的金額仍算在內，處理完才會付款。
         {unknownCount > 0 ? <span className="text-amber-900"> 另有 {unknownCount} 筆佣金的金額尚待確認，沒有算進上面的合計，請聯絡平台客服。</span> : null}
       </p>
 
@@ -203,6 +205,7 @@ export default async function AffiliateCommissionsPage({
                     const commissionBaseAmountCents = commission.commissionBaseAmountCents ?? commission.orderAmountCents;
                     const netReferenceAmountCents = commission.netReferenceAmountCents ?? 0;
                     const balanceCents = balances.get(commission.id) ?? null;
+                    const deductedCents = deductions.get(commission.id);
                     return (
                       <tr key={commission.id} className="hover:bg-slate-50/70">
                       <td className="px-5 py-4">
@@ -227,6 +230,9 @@ export default async function AffiliateCommissionsPage({
                         {balanceCents === null ? "尚待確認" : formatCurrency(balanceCents)}
                         {balanceCents !== commission.commissionAmountCents ? (
                           <span className="mt-1 block text-xs font-normal text-slate-500">原始 {formatCurrency(commission.commissionAmountCents)}</span>
+                        ) : null}
+                        {deductedCents ? (
+                          <span className="mt-1 block text-xs font-normal text-amber-900">付款後扣回 {formatCurrency(deductedCents)}</span>
                         ) : null}
                       </td>
                       <td className="px-5 py-4"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge></td>

@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   commissionCount: vi.fn(),
   ledgerAggregate: vi.fn(),
   ledgerGroupBy: vi.fn(),
+  ledgerFindMany: vi.fn(),
   payoutFindMany: vi.fn(),
   payoutPolicyFindUnique: vi.fn(),
   snapshotFindMany: vi.fn(),
@@ -24,7 +25,7 @@ vi.mock("@/components/csrf-field", () => ({
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     affiliateCommission: { findMany: mocks.commissionFindMany, count: mocks.commissionCount },
-    affiliateCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate, groupBy: mocks.ledgerGroupBy },
+    affiliateCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate, groupBy: mocks.ledgerGroupBy, findMany: mocks.ledgerFindMany },
     affiliatePayout: { findMany: mocks.payoutFindMany },
     merchantAffiliatePayoutPolicy: { findUnique: mocks.payoutPolicyFindUnique },
     affiliateRemunerationSnapshot: { findMany: mocks.snapshotFindMany },
@@ -116,6 +117,19 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain("請先完成報酬簽署與匯出");
     expect(html).toContain("標記作廢並沖回佣金");
   });
+  it("shows what was taken back from a paid commission and labels the awaiting-payment total (A21-07)", async () => {
+    mocks.commissionFindMany.mockResolvedValue([{ ...commissions[0], status: "paid", settledAt: new Date("2026-08-01T00:00:00.000Z") }]);
+    mocks.ledgerGroupBy.mockResolvedValue([{ affiliateCommissionId: "commission-1", entryType: "accrual", _sum: { amountCents: 300 } }]);
+    mocks.ledgerFindMany.mockResolvedValue([{ affiliateCommissionId: "commission-1", amountCents: -200, createdAt: new Date("2026-08-05T00:00:00.000Z") }]);
+
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+
+    expect(html).toContain("已進月結、待付款");
+    expect(html).toContain("付款後扣回");
+    expect(html).toContain("爭議處理中的金額仍算在內，處理完才會付款");
+    expect(mocks.ledgerFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: vendor.id }) }));
+  });
+
   it("scopes commissions and payout records to the current vendor", async () => {
     await AffiliateCommissionsPage({});
 
@@ -128,7 +142,7 @@ describe("/affiliates/commissions route", () => {
       include: { affiliate: true },
     });
     expect(mocks.commissionCount).toHaveBeenCalledWith({ where: { vendorId: vendor.id } });
-    for (const status of ["approved", "pending"]) {
+    for (const status of [{ in: ["approved", "locked"] }, { in: ["pending"] }]) {
       expect(mocks.ledgerAggregate).toHaveBeenCalledWith({ where: { vendorId: vendor.id, commission: { vendorId: vendor.id, status } }, _sum: { amountCents: true } });
     }
     expect(mocks.ledgerGroupBy).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: vendor.id, affiliateCommissionId: { in: ["commission-1"] } } }));
@@ -298,7 +312,7 @@ describe("/affiliates/commissions route", () => {
   });
 
   it("shows ledger balances, the original amount when it differs, and database totals (A21-07)", async () => {
-    mocks.ledgerAggregate.mockImplementation(async ({ where }: { where: { commission: { status: string } } }) => ({ _sum: { amountCents: where.commission.status === "approved" ? 123_400 : 5_600 } }));
+    mocks.ledgerAggregate.mockImplementation(async ({ where }: { where: { commission: { status: { in: string[] } } } }) => ({ _sum: { amountCents: where.commission.status.in.includes("locked") ? 123_400 : 5_600 } }));
     mocks.commissionFindMany.mockResolvedValue([
       { ...commissions[0], id: "refunded", commissionAmountCents: 100_000 },
       { ...commissions[0], id: "unchanged", commissionAmountCents: 700 },
@@ -325,7 +339,7 @@ describe("/affiliates/commissions route", () => {
   });
 
   it("says when a total leaves out amounts that are still unknown (A21-07)", async () => {
-    mocks.commissionCount.mockImplementation(async ({ where }: { where: { status?: string } }) => (where.status === "approved" ? 2 : 1));
+    mocks.commissionCount.mockImplementation(async ({ where }: { where: { status?: { in: string[] } } }) => (where.status?.in.includes("locked") ? 2 : 1));
     const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
     expect(html).toContain("另有 3 筆佣金的金額尚待確認");
   });

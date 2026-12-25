@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   assertServerActionSecurity: vi.fn(),
@@ -112,6 +112,14 @@ beforeEach(() => {
   mocks.codeFindFirst.mockResolvedValue({ id: "code-1", code: "k7p3mx9qrt", ownerUserId: "user-referrer", isActive: true });
   mocks.codeUpdateMany.mockResolvedValue({ count: 1 });
   mocks.redirect.mockImplementation((path: string) => { throw new Error(`redirect:${path}`); });
+});
+
+// A21-07: stop / resume must replace the history entry, so the browser's Back
+// never shows the status and buttons from before the change.
+afterEach(() => {
+  for (const [url, type] of mocks.redirect.mock.calls) {
+    if (String(url).endsWith("#referred-vendors")) expect(type).toBe("replace");
+  }
 });
 
 describe("recordPlatformReferralPayoutOutcomeAction", () => {
