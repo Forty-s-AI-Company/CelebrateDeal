@@ -1,7 +1,7 @@
-import type { Prisma } from "@prisma/client";
+import type { AffiliateCommissionStatus, Prisma } from "@prisma/client";
 
 /** Commission states whose money has not reached the partner yet (`paid` and `void` are settled). */
-const OUTSTANDING_STATUSES = ["pending", "approved", "locked"];
+const OUTSTANDING_STATUSES: AffiliateCommissionStatus[] = ["pending", "approved", "locked"];
 
 /**
  * A21-04: what this merchant still owes one partner, from the append-only

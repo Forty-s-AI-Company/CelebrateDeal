@@ -96,6 +96,7 @@ async function processWebhookRetryMaintenance() {
   const routeStartedAt = Date.now();
   let inventory: Awaited<ReturnType<typeof releaseExpiredInventoryReservations>> | null = null;
   let results: Awaited<ReturnType<typeof processDueWebhookRetries>> = [];
+  let leftAtDeadline = 0;
   const failures: MaintenanceStep[] = [];
 
   // Keep this ordering deliberately sequential: both jobs use the same local
@@ -112,7 +113,11 @@ async function processWebhookRetryMaintenance() {
   }
 
   try {
-    results = await processDueWebhookRetries(undefined, { deadlineAt: routeStartedAt + WEBHOOK_RETRY_DEADLINE_MS });
+    results = await processDueWebhookRetries(undefined, {
+      deadlineAt: routeStartedAt + WEBHOOK_RETRY_DEADLINE_MS,
+      // Not a failure: these stay due for the next run. The response says so (counts only).
+      onDeadline: (left) => { leftAtDeadline = left; },
+    });
   } catch (error) {
     failures.push("webhook_retry");
     reportMaintenanceFailure(error, "webhook_retry");
@@ -126,6 +131,7 @@ async function processWebhookRetryMaintenance() {
       ok: false,
       inventory,
       processed: results.length,
+      leftAtDeadline,
       ...attentionCounts(results),
       results: safeRetryResults(results),
       paymentPaidCatchup,
@@ -137,6 +143,7 @@ async function processWebhookRetryMaintenance() {
     ok: true,
     inventory,
     processed: results.length,
+    leftAtDeadline,
     ...attentionCounts(results),
     results,
     paymentPaidCatchup,

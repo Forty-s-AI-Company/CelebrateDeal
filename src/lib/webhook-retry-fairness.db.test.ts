@@ -144,13 +144,37 @@ describe("processDueWebhookRetries shares each run across merchants (A21-04)", (
     });
 
     // 0 s, 100 s and 200 s are before the deadline; 300 s is not.
-    await expect(processDueWebhookRetries(20).then(processedIds)).resolves.toEqual(ids.slice(0, 3));
+    const onDeadline = vi.fn();
+    await expect(processDueWebhookRetries(20, { onDeadline }).then(processedIds)).resolves.toEqual(ids.slice(0, 3));
+    expect(onDeadline).toHaveBeenCalledExactlyOnceWith(2);
     await expect(db.webhookEvent.findMany({ where: { id: { in: ids.slice(3) } }, select: { status: true, retryCount: true } }))
       .resolves.toEqual([{ status: "failed", retryCount: 1 }, { status: "failed", retryCount: 1 }]);
 
     // Time an earlier step of the same request already used counts too.
     vi.setSystemTime(NOW);
     await expect(processDueWebhookRetries(20, { deadlineAt: NOW.getTime() })).resolves.toEqual([]);
+  });
+
+  it("does not take an event whose claim is still within its lease, even with room left in the run", async () => {
+    const quiet = await vendor("fresh-lease");
+    const fresh = await storedEvent(quiet, { dueMinutesAgo: 9, status: "retrying" });
+    const expired = await storedEvent(quiet, { dueMinutesAgo: 11, status: "retrying" });
+    await expect(processDueWebhookRetries(20).then(processedIds)).resolves.toEqual([expired]);
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: fresh } })).resolves.toMatchObject({ status: "retrying", retryCount: 1, updatedAt: minutesAgo(9) });
+  });
+
+  it("does not try an event again that an overlapping run tried after this run listed it", async () => {
+    const quiet = await vendor("overlap-order");
+    const [first, second] = await storedEvents(quiet, 2, 60);
+    // While this run works on the first event, another run takes both: the second fails again there.
+    runtime.process.mockImplementationOnce(async () => {
+      await processDueWebhookRetries(20);
+      throw new Error("synthetic processing failure");
+    });
+    const results = await processDueWebhookRetries(20);
+    expect(results.map(({ eventId, status }) => [eventId, status])).toEqual([[first, "failed"], [second, "claimed_elsewhere"]]);
+    expect(runtime.process).toHaveBeenCalledTimes(2);
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: second } })).resolves.toMatchObject({ status: "failed", retryCount: 2 });
   });
 
   it("lets two overlapping runs process each event once", async () => {

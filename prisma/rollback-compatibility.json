@@ -152,7 +152,7 @@
     },
     "20261225100000_payout_cancelled_status": {
       "verdict": "compatible",
-      "reason": "Widens PayoutBatch_status_check and PayoutItem_status_check by 'cancelled' and adds a CHECK that only concerns cancelled items, a status older code never writes. Rollback side effect: older code lists every item of a batch in the bank file, including cancelled ones, so do not export a batch that has cancelled items until newer code is redeployed."
+      "reason": "Widens PayoutBatch_status_check and PayoutItem_status_check by 'cancelled' and adds a CHECK that only concerns cancelled items, a status older code never writes. Rollback side effect: older code lists every item of a batch in the bank file, including cancelled ones, and repeats earlier downloads without a warning, so do not download any payout bank file until newer code is redeployed."
     },
     "20261225100100_payout_cancelled_status_validate": {
       "verdict": "compatible",

@@ -30,6 +30,7 @@ vi.mock("@/lib/payuni-refund-execution", () => ({ executePayUniRefund: state.pay
 import { markPayoutBatchExportedAction, refundPaymentTransactionAction } from "@/app/actions";
 import { applyBetaPlanAction, endBetaPlanAction } from "@/app/actions/beta-plan-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
+import { planPayoutTransfer } from "@/lib/payout-transfer-file";
 import { GET as payoutCsvGet } from "@/app/admin/billing/payouts/[id]/csv/route";
 
 const created = { vendorIds: [] as string[], userIds: [] as string[], batchIds: [] as string[] };
@@ -238,7 +239,9 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
       await getDb().payoutItem.create({
         data: { payoutBatchId: batch.id, vendorId: tenantB.vendor.id, bankAccountDisplayName: "合成商家", bankCodeDisplay: "812", bankAccountDisplayNumber: "12345678", payoutAmountCents: 100 },
       });
-      const csv = await settle(payoutCsvGet(new Request("https://app.invalid/csv"), { params: Promise.resolve({ id: batch.id }) }));
+      const items = await getDb().payoutItem.findMany({ where: { payoutBatchId: batch.id } });
+      const { version } = planPayoutTransfer(batch.id, items, []);
+      const csv = await settle(payoutCsvGet(new Request(`https://app.invalid/csv?seen=${version}`), { params: Promise.resolve({ id: batch.id }) }));
       expect(csv.error).toBeUndefined();
       expect((csv.value as Response).status).toBe(200);
       expect(await auditCount(["download_payout_csv"])).toBe(1);

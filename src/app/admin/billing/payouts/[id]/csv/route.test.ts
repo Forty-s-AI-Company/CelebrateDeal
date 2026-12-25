@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
+  auditLogFindMany: vi.fn(),
+  queryRaw: vi.fn(),
   payoutBatchUpdate: vi.fn(),
   requireFinanceAdmin: vi.fn(),
   writeAuditLog: vi.fn(),
@@ -11,17 +13,19 @@ vi.mock("next/navigation", () => ({ redirect: (url: string): never => { throw ne
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    payoutBatch: {
-      findUnique: mocks.findUnique,
-      update: mocks.payoutBatchUpdate,
-    },
+    $transaction: (run: (tx: unknown) => unknown) => run({
+      $queryRaw: mocks.queryRaw,
+      payoutBatch: { findUnique: mocks.findUnique, update: mocks.payoutBatchUpdate },
+      auditLog: { findMany: mocks.auditLogFindMany },
+    }),
   }),
 }));
 vi.mock("@/lib/audit", () => ({
   auditSnapshot: (value: unknown) => value,
-  writeAuditLog: mocks.writeAuditLog,
+  writeAuditLogInTransaction: (_tx: unknown, input: unknown) => mocks.writeAuditLog(input),
 }));
 
+import { planPayoutTransfer } from "@/lib/payout-transfer-file";
 import { GET } from "./route";
 
 const batch = {
@@ -39,18 +43,23 @@ const batch = {
     payoutAmountCents: 12345,
     status: "retrying",
     outcomeReference: null,
+    retryCount: 1,
+    retriedAt: new Date("2026-07-03T00:00:00.000Z"),
+    createdAt: new Date("2026-07-01T00:00:00.000Z"),
   }],
 };
+const seen = planPayoutTransfer(batch.id, batch.items, []).version;
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-1", role: "finance_admin" }, user: { id: "finance-1", mfaFactor: { id: "factor-finance-1" } }, session: { get mfaVerifiedAt() { return new Date(); } } });
   mocks.findUnique.mockResolvedValue(batch);
+  mocks.auditLogFindMany.mockResolvedValue([]);
 });
 
 describe("/admin/billing/payouts/[id]/csv route", () => {
   it("authorizes and audits a finance-admin CSV download without exposing it to caches", async () => {
-    const response = await GET(new Request("https://app.example.test/admin/billing/payouts/batch-1/csv"), {
+    const response = await GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${seen}`), {
       params: Promise.resolve({ id: batch.id }),
     });
     const bytes = new Uint8Array(await response.arrayBuffer());
@@ -70,6 +79,9 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
     expect(csv).toBe(
       '"批次編號","商家","月結月份","銀行代碼","銀行帳號","戶名","出款金額","狀態","出款 reference"\n"PAYOUT-2026-07-001","示範商家","2026-07","812","12345678901234","王小明","123.45","retrying",""',
     );
+    // The batch is locked before the earlier downloads are read.
+    expect(mocks.queryRaw.mock.calls[0]![0].join("?")).toContain("FOR UPDATE");
+    expect(mocks.queryRaw).toHaveBeenCalledBefore(mocks.auditLogFindMany);
     expect(mocks.payoutBatchUpdate).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).toHaveBeenCalledWith({
       actorId: "finance-1",
@@ -77,7 +89,7 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
       action: "download_payout_csv",
       targetType: "PayoutBatch",
       targetId: "batch-1",
-      after: { batchNumber: "PAYOUT-2026-07-001", itemCount: 1, itemIds: ["item-1"], totalAmountCents: BigInt(12345) },
+      after: { batchNumber: "PAYOUT-2026-07-001", scope: "needed", itemCount: 1, items: [{ id: "item-1", attempt: 1 }], totalAmountCents: BigInt(12345), repeatConfirmed: false, repeatedItemIds: [] },
     });
     expect(JSON.stringify(mocks.writeAuditLog.mock.calls, (_key, value) => (typeof value === "bigint" ? value.toString() : value))).not.toContain("12345678901234");
   });
@@ -85,7 +97,7 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
   it("sanitizes a persisted batch number before using it as a download filename", async () => {
     mocks.findUnique.mockResolvedValue({ ...batch, batchNumber: "PAYOUT\r\nunsafe/name" });
 
-    const response = await GET(new Request("https://app.example.test/admin/billing/payouts/batch-1/csv"), {
+    const response = await GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${seen}`), {
       params: Promise.resolve({ id: batch.id }),
     });
 
@@ -95,9 +107,9 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
   it("returns to the batch page without a file or an audit row when nothing is left to transfer (A21-04)", async () => {
     mocks.findUnique.mockResolvedValue({ ...batch, items: [] });
 
-    await expect(GET(new Request("https://app.example.test/admin/billing/payouts/batch-1/csv"), {
+    await expect(GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${seen}`), {
       params: Promise.resolve({ id: batch.id }),
-    })).rejects.toThrow(/^redirect:\/admin\/billing\/payouts\?error=nothing_to_transfer$/u);
+    })).rejects.toThrow(/^redirect:\/admin\/billing\/payouts\?error=nothing_to_transfer&batch=batch-1#batch-batch-1$/u);
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
@@ -105,7 +117,7 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
     const denied = new Error("Forbidden");
     mocks.requireFinanceAdmin.mockRejectedValue(denied);
 
-    await expect(GET(new Request("https://app.example.test/admin/billing/payouts/batch-1/csv"), {
+    await expect(GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${seen}`), {
       params: Promise.resolve({ id: batch.id }),
     })).rejects.toThrow(denied);
 

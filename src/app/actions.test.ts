@@ -324,6 +324,7 @@ vi.mock("@/lib/db", () => ({
     },
     payoutItem: {
       create: mocks.payoutItemCreate,
+      findMany: mocks.payoutItemFindMany,
       findUnique: mocks.payoutItemFindUnique,
     },
     payoutBatch: {
@@ -832,6 +833,7 @@ beforeEach(() => {
   mocks.requestAuditMeta.mockResolvedValue({ ipAddress: "203.0.113.10", userAgent: "CelebrateDeal test" });
   mocks.payoutBatchCreate.mockResolvedValue({ id: "payout-batch-1" });
   mocks.payoutItemCreate.mockResolvedValue({ id: "payout-item-1" });
+  mocks.payoutItemFindMany.mockResolvedValue([]);
   mocks.userSessionFindMany.mockResolvedValue([]);
   mocks.calculateSettlement.mockResolvedValue({
     monthlyFeeCents: 1_000,

@@ -87,7 +87,7 @@ export async function cancelFailedPayoutItem(
         action: "cancel_failed_payout_item",
         targetType: "PayoutItem",
         targetId: item.id,
-        before: auditSnapshot({ item: itemRow, batch: payoutBatch, settlement: { id: settlement.id, monthKey: settlement.monthKey, status: settlement.status, payoutBatchId: settlement.payoutBatchId, batchNumber: settlement.batchNumber } }),
+        before: auditSnapshot({ item: { ...itemRow, bankAccountDisplayNumber: `****${itemRow.bankAccountDisplayNumber.slice(-4)}` }, batch: payoutBatch, settlement: { id: settlement.id, monthKey: settlement.monthKey, status: settlement.status, payoutBatchId: settlement.payoutBatchId, batchNumber: settlement.batchNumber } }),
         after: auditSnapshot({ status: PAYOUT_CANCELLED_STATUS, reason: input.reason, bankReturnConfirmed: true, releasedSettlementId: settlement.id, monthKey: settlement.monthKey, payoutAmountCents: item.payoutAmountCents, batch }),
       });
       return { status: "cancelled" };

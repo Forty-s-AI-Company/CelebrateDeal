@@ -128,7 +128,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                         <td className="px-5 py-4">{bankAccount.accountName}</td>
                         <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(item.payoutAmountCents))}</td>
                         <td className="px-5 py-4"><Badge tone={statusTone(item.status)}>{statusLabel("finance", item.status)}</Badge></td>
-                        <td className="px-5 py-4 text-slate-500">{cancelledNote ? `${cancelledNote.bankReason}（原 ${cancelledNote.monthKey} 月結，已取消，將重新出款）` : item.failReason ?? "-"}</td>
+                        <td className="px-5 py-4 text-slate-500">{cancelledNote ? `${cancelledNote.bankReason}（原 ${cancelledNote.monthKey} 月結，已取消，改由其他批次出款）` : item.failReason ?? "-"}</td>
                       </tr>
                       );
                     })}

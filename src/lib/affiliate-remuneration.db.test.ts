@@ -144,7 +144,14 @@ describe("affiliate remuneration private database contracts", () => {
     const outstanding = (scope: { vendorId: string; affiliateId: string }) => affiliateOutstandingCommissionCents(db, scope);
     expect(await outstanding(f.scope)).toBe(f.payout.finalAmountCents);
     expect(await outstanding({ vendorId: foreign.vendor.id, affiliateId: f.affiliate.id })).toBe(0);
-    // The books must still match the exported snapshot.
+    // The books must still match the exported snapshot, event by event: a dispute that
+    // was opened and released leaves every amount as it was and still refuses the proof.
+    const payoutBefore = await db.affiliatePayout.findUniqueOrThrow({ where: { id: f.payout.id } });
+    for (const entryType of ["dispute_opened", "dispute_released"] as const) {
+      await db.$transaction(tx => appendCommissionLedgerEntry(tx, { ...f.event, eventIdentity: randomUUID(), disputeCaseId: "synthetic-case", entryType, amountCents: 0 }));
+    }
+    await expect(proof()).rejects.toBeInstanceOf(AffiliatePayoutMutationConflict);
+    expect(await db.affiliatePayout.findUniqueOrThrow({ where: { id: f.payout.id } })).toMatchObject({ finalAmountCents: payoutBefore.finalAmountCents, heldAmountCents: 0, status: "pending" });
     await db.$transaction(tx => appendCommissionLedgerEntry(tx, { ...f.event, eventIdentity: randomUUID(), entryType: "refund", amountCents: -500_000 }));
     await expect(proof()).rejects.toBeInstanceOf(AffiliatePayoutMutationConflict);
     expect(await outstanding(f.scope)).toBe(f.payout.finalAmountCents - 500_000);

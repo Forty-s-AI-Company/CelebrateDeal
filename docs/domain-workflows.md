@@ -815,7 +815,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 - `/api/jobs/webhook-retry` 每輪最多重試 20 筆，由 `processDueWebhookRetries` 以一個查詢排序：每家商家先各一筆，再各第二筆，單一商家大量失敗不會擋住其他商家。同一商家內順序不變：租約過期的 `retrying`（最舊先），再依 `nextRetryAt`。
 - 事件要處理成功才會寫入 `vendorId`，所以失敗事件以（金流商、訂單編號）對到 `PaymentTransaction` 取得商家；這只決定順序，入帳仍由付款管線自行確認商家。對不到付款的事件合為一組。不採用事件內容自稱的商家。
-- 從 request 開始 240 秒（`WEBHOOK_RETRY_DEADLINE_MS`）後不再開始新的事件，沒處理到的維持原狀，下一輪再處理。重試間隔、次數上限、告警與租約恢復規則不變。
+- 從 request 開始 240 秒（`WEBHOOK_RETRY_DEADLINE_MS`）後不再開始新的事件，沒處理到的維持原狀，下一輪再處理；回應的 `leftAtDeadline` 是這一輪因時間用完而留下的筆數。兩輪重疊時，另一輪已經重試過的事件（`retryCount` 或 `updatedAt` 已變）不會在同一時間再試一次。重試間隔、次數上限、告警與租約恢復規則不變。
 - 回歸：`src/lib/webhook-retry-fairness.db.test.ts`。
 
 ### 付款通知遺失時的主動查詢（A-2 05）
@@ -898,13 +898,18 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 ### 平台出款給商家：匯款檔、退回與重新出款（A21-04，2026-12-25）
 
-- **匯款檔只含待匯款的項目**：`GET /admin/billing/payouts/[id]/csv` 只輸出 `pending` 與 `retrying`。財務會把整個檔案上傳銀行，所以 `paid`、`failed`、`cancelled` 不可出現。沒有待匯款項目時不產生檔案，回批次頁 `?error=nothing_to_transfer`。稽核 `download_payout_csv` 記錄項目 id、筆數與總額，不記帳號。
-- **檔案沒有鎖定**：同一批次可以重複下載。先前的檔案已送銀行但還沒標記結果的項目仍是 `pending`，會再次出現；頁面提醒先標記每筆結果再下載。
+- **匯款檔只含待匯款的項目**：`GET /admin/billing/payouts/[id]/csv` 只輸出 `pending` 與 `retrying`。財務會把整個檔案上傳銀行，所以 `paid`、`failed`、`cancelled` 不可出現。沒有待匯款項目時不產生檔案，回批次頁 `?error=nothing_to_transfer`。
+- **下載過、還沒標記結果的項目不會自動再進檔案**（`src/lib/payout-transfer-file.ts`）：每次下載寫一筆稽核 `download_payout_csv`（範圍、筆數、總額、每個項目的 id 與 `attempt`＝當時的 `retryCount`、確認過的重複項目；不記帳號），這也是「下載過什麼」的唯一紀錄。待匯款項目分成兩組：`needed`（沒下載過，或下載後被銀行退回並標記 retry，屬於新的一次）與 `repeated`（同一次已在先前的檔案裡）。A21-04 之前的下載稽核沒有項目 id，視為當時批次內所有待匯款項目都下載過。
+  - 預設連結 `?seen=<version>` 只給 `needed`；整批要用頁面的確認表單 `?scope=all&confirm=<version>`。`version` 由目前兩組清單與所有下載紀錄算出，清單變了或有人剛下載過就失效，所以一次確認只能下載一次。
+  - 不符時不給檔案，回批次頁說明：`already_downloaded`（沒有新的項目）、`download_changed`（清單已變）、`confirm_repeat`（整批需要重新確認，列出會重複的項目）。
+  - 檢查與寫稽核在同一個交易，並先鎖住批次列（`FOR UPDATE`）；兩個人同時下載時，第二個一定看得到第一個的紀錄。
+- **帳戶沒換就重新出款要確認**（`src/lib/payout-returned-account.ts`）：商家目前的出款帳戶和最近一次取消的退回出款相同時，月結管理顯示警告，`createPayoutBatchAction` 沒收到該筆的 `returnedAccountConfirmed`（值是被取消項目的 id）就回 `?error=returned_account`、不寫任何資料；確認記在 `create_payout_batch` 稽核。之後同一帳戶有一筆付款成功就不再詢問。
+- **和推薦獎金沖回（A21-03）互不影響**：推薦獎金用自己的表（`PlatformReferralPayout`），不會進商家匯款檔。同一商家的方案費退款與「取消並重新出款」先後或同時發生，結果相同。
 - **取消並重新出款**（`cancelFailedPayoutItemAction` → `src/lib/payout-reissue.ts`）：只有 `failed` 且綁定月結的項目可取消；需要財務 step-up、取消原因（500 字內）、勾選已向銀行確認退回，送出前再確認一次。一個 Serializable 交易內：項目改 `cancelled` 並清空 `settlementId`（帳戶快照與金額不變）；月結回到 `locked`、清空批次與出款日；重算批次筆數、總額與狀態；寫稽核 `cancel_failed_payout_item`。月結與項目的批次、金額或狀態不一致時整筆不寫，回 `cancel_conflict`。
 - **之後**：月結在月結管理可再放進新批次，新批次讀取商家目前的出款帳戶（變更後有 24 小時冷卻，期間建立批次會被拒絕）。「標記 retry」則是匯到同一個帳戶。
 - **每筆月結最多一個有效項目**：`PayoutItem_vendorId_settlementId_key`（`settlementId` 有值時唯一）加上 `PayoutItem_cancelled_released_check`（`cancelled` 必須沒有 `settlementId`）由資料庫保證。原月結的月份與 id 寫在項目的 `failReason`（`formatCancelledPayoutNote`），批次頁顯示「原 YYYY-MM 月結」。
 - **批次狀態**（`derivePayoutBatchStatus`）：`cancelled` 項目不計入筆數、總額與狀態；全部取消的批次是 `cancelled`；其餘沒有失敗或重試項目時回到 `exported`（曾匯出）或 `draft`。
-- 回歸：`src/app/actions/payout-reissue-actions.db.test.ts`、`src/lib/payout-cancelled-status-migration.db.test.ts`、`src/lib/payout-state.test.ts`。
+- 回歸：`src/app/actions/payout-reissue-actions.db.test.ts`、`src/lib/payout-reissue-refund.db.test.ts`、`src/lib/payout-cancelled-status-migration.db.test.ts`、`src/lib/payout-state.test.ts`。
 
 ## 租戶與權限
 

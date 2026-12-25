@@ -22,6 +22,7 @@ vi.mock("@/lib/db", () => ({
     settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique },
     settlementAdjustmentLedgerEntry: { findMany: mocks.adjustmentFindMany },
     vendor: { findMany: mocks.vendorFindMany },
+    payoutItem: { findMany: async () => [] },
     $queryRaw: mocks.queryRaw,
   }),
 }));

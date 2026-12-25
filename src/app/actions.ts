@@ -86,6 +86,7 @@ import { isRefusedSelfReportedWaitingUrl, liveWaitingVideoWhere } from "@/lib/li
 import { parseZonedDateTimeLocal } from "@/lib/zoned-date-time";
 import { canMarkPayoutBatchExported, canTransitionPayoutItem, derivePayoutBatchStatus, PayoutItemTargetStatus } from "@/lib/payout-state";
 import { selectPayoutAccount } from "@/lib/payout-account";
+import { confirmedReturnedAccounts, returnedPayoutAccounts } from "@/lib/payout-returned-account";
 import { CoursePayoutMutationConflict, syncCoursePayoutsForSettlement } from "@/lib/course-payout-accounting";
 import { parseWholeYuanToCents, parseYuanWithCentsToCents } from "@/lib/money-input";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, postRefundEventType } from "@/lib/payment-post-refund";
@@ -1597,6 +1598,8 @@ export async function createPayoutBatchAction(formData: FormData) {
   } catch {
     redirect("/admin/billing/settlements?error=invalid_payout_account");
   }
+  const returnedAccountConfirmed = confirmedReturnedAccounts(await returnedPayoutAccounts(db, settlements.map((settlement) => settlement.vendorId)), formData);
+  if (!returnedAccountConfirmed) redirect("/admin/billing/settlements?error=returned_account");
 
   const now = new Date();
   const batchNumber = payoutBatchNumber(now);
@@ -1673,7 +1676,7 @@ export async function createPayoutBatchAction(formData: FormData) {
     targetType: "PayoutBatch",
     targetId: batch.id,
     before: auditSnapshot({ settlementIds }),
-    after: auditSnapshot({ batch, settlements: settlements.map((settlement) => settlement.id) }),
+    after: auditSnapshot({ batch, settlements: settlements.map((settlement) => settlement.id), returnedAccountConfirmed }),
   });
 
   revalidatePath("/admin/billing/payouts");

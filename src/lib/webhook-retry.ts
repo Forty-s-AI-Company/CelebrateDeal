@@ -470,7 +470,7 @@ export async function retryWebhookEvent(eventId: string, actorLabel = "job:webho
   }
 }
 
-type DueWebhookRetry = { id: string; status: string };
+type DueWebhookRetry = { id: string; status: string; retryCount: number; updatedAt: Date };
 
 /**
  * The events one run takes, shared across merchants (A21-04, same method as
@@ -487,7 +487,7 @@ function findDueWebhookRetries(db: ReturnType<typeof getDb>, now: Date, limit: n
   const leaseCutoff = new Date(now.getTime() - WEBHOOK_RETRY_LEASE_MS);
   return db.$queryRaw<DueWebhookRetry[]>(Prisma.sql`
     WITH "due" AS (
-      SELECT w."id", COALESCE(w."vendorId", p."vendorId") AS "vendorId", w."status",
+      SELECT w."id", COALESCE(w."vendorId", p."vendorId") AS "vendorId", w."status", w."retryCount", w."updatedAt",
              CASE WHEN w."status" = 'retrying' THEN 0 ELSE 1 END AS "kind",
              CASE WHEN w."status" = 'retrying' THEN w."updatedAt" ELSE w."nextRetryAt" END AS "dueAt"
       FROM "WebhookEvent" w
@@ -501,7 +501,7 @@ function findDueWebhookRetries(db: ReturnType<typeof getDb>, now: Date, limit: n
       SELECT d.*, ROW_NUMBER() OVER (PARTITION BY d."vendorId" ORDER BY d."kind", d."dueAt", d."id") AS "vendorRank"
       FROM "due" d
     )
-    SELECT "id", "status"
+    SELECT "id", "status", "retryCount", "updatedAt"
     FROM "ranked"
     WHERE "vendorRank" <= ${limit}
     ORDER BY "vendorRank", "kind", "dueAt", "id"
@@ -509,9 +509,13 @@ function findDueWebhookRetries(db: ReturnType<typeof getDb>, now: Date, limit: n
   `);
 }
 
-/** One event through the unchanged claim, lease and attempt rules. */
+/**
+ * One event through the unchanged claim, lease and attempt rules. A failed
+ * event is taken only as it was listed: when an overlapping run has already
+ * tried it (and it failed again), it is due later, not a second time now.
+ */
 async function runDueWebhookRetry(due: DueWebhookRetry, now: Date) {
-  if (due.status !== "retrying") return retryWebhookEvent(due.id);
+  if (due.status !== "retrying") return retryWebhookEvent(due.id, undefined, { retryCount: due.retryCount, updatedAt: due.updatedAt });
   const event = await getDb().webhookEvent.findUnique({ where: { id: due.id } });
   // Read again: an event another worker finished or took meanwhile is left alone.
   return event ? recoverStaleWebhookRetryClaim(event, now) : { status: "missing" as const };
@@ -519,14 +523,19 @@ async function runDueWebhookRetry(due: DueWebhookRetry, now: Date) {
 
 /**
  * One run: at most `limit` events, and none started after `deadlineAt` (epoch
- * ms). What is left keeps its state and is due again in the next run.
+ * ms). What is left keeps its state and is due again in the next run;
+ * `onDeadline` is told how many of this run's events that is.
  */
-export async function processDueWebhookRetries(limit = 20, options: { deadlineAt?: number } = {}) {
+export async function processDueWebhookRetries(limit = 20, options: { deadlineAt?: number; onDeadline?: (left: number) => void } = {}) {
   const now = new Date();
   const deadlineAt = options.deadlineAt ?? now.getTime() + WEBHOOK_RETRY_DEADLINE_MS;
   const results = [];
-  for (const due of await findDueWebhookRetries(getDb(), now, limit)) {
-    if (Date.now() >= deadlineAt) break;
+  const dueEvents = await findDueWebhookRetries(getDb(), now, limit);
+  for (const [index, due] of dueEvents.entries()) {
+    if (Date.now() >= deadlineAt) {
+      options.onDeadline?.(dueEvents.length - index);
+      break;
+    }
     const result = await runDueWebhookRetry(due, now);
     results.push({
       eventId: due.id,
