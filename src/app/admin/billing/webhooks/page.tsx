@@ -75,11 +75,11 @@ export default async function AdminBillingWebhooksPage({
           <p className="mt-2 text-3xl font-bold text-slate-950">{events.length}</p>
         </Card>
         <Card className="bg-gradient-to-br from-white to-orange-50">
-          <p className="text-sm text-slate-500">Failed</p>
+          <p className="text-sm text-slate-500">處理失敗</p>
           <p className="mt-2 text-3xl font-bold text-orange-700">{failedCount}</p>
         </Card>
         <Card>
-          <p className="text-sm text-slate-500">Retry Queue</p>
+          <p className="text-sm text-slate-500">等待重試</p>
           <p className="mt-2 text-3xl font-bold text-slate-950">{queuedCount}</p>
         </Card>
         <Card className="bg-gradient-to-br from-white to-red-50">
@@ -129,7 +129,7 @@ export default async function AdminBillingWebhooksPage({
                 <th className="px-5 py-3">事件</th>
                 <th className="px-5 py-3">商家</th>
                 <th className="px-5 py-3">狀態</th>
-                <th className="px-5 py-3">Retry</th>
+                <th className="px-5 py-3">重試次數</th>
                 <th className="px-5 py-3">錯誤</th>
                 <th className="px-5 py-3">時間</th>
                 <th className="px-5 py-3">操作</th>
@@ -154,7 +154,7 @@ export default async function AdminBillingWebhooksPage({
                   <td className="px-5 py-4"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">
                     {event.retryCount} / {event.maxRetries}
-                    {event.nextRetryAt ? <p className="mt-1 text-xs">next {formatDateTime(event.nextRetryAt)}</p> : null}
+                    {event.nextRetryAt ? <p className="mt-1 text-xs">下次重試 {formatDateTime(event.nextRetryAt)}</p> : null}
                   </td>
                   <td className="max-w-[260px] truncate px-5 py-4 text-slate-500">{event.errorMessage ?? "-"}</td>
                   <td className="px-5 py-4 text-slate-500">{formatDateTime(event.createdAt)}</td>
@@ -165,7 +165,7 @@ export default async function AdminBillingWebhooksPage({
                         <input type="hidden" name="id" value={event.id} />
                         <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="inline-flex h-9 items-center gap-2 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                           <RotateCcw size={13} />
-                          Retry
+                          重試
                         </FormSubmitButton>
                       </form>
                     ) : (

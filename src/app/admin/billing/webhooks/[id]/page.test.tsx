@@ -77,6 +77,22 @@ beforeEach(() => {
 });
 
 describe("/admin/billing/webhooks/[id] route", () => {
+  it("shows statuses and placeholders of the checks in Chinese (A21-12)", async () => {
+    mocks.reconcileWebhookEvent.mockResolvedValue([
+      { key: "invoice_status", label: "Invoice status", status: "warning", expected: "issued or overdue while payment is not settled", actual: "draft" },
+      { key: "invoice_identity", label: "Invoice identity", status: "fail", expected: "invoice-1", actual: "missing" },
+    ]);
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }));
+
+    expect(html).toContain("付款完成前應為待付款或已逾期");
+    expect(html).toContain(">草稿</span>");
+    expect(html).toContain(">找不到</span>");
+    expect(html).toContain(">invoice-1</span>");
+    expect(html).toContain("重試次數");
+    expect(html).not.toMatch(/>(draft|missing|Retry)</u);
+  });
+
   it("renders failed diagnostics, redacted payload blocks and reconciliation checks", async () => {
     const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
       params: Promise.resolve({ id: event.id }),
@@ -104,7 +120,7 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain('aria-disabled="false"');
     expect(html).toContain("PayUni EncryptInfo / HashInfo 診斷");
     expect(html).toContain("ORDER-SYNTHETIC");
-    expect(html).toContain("Reconciliation Checks");
+    expect(html).toContain("對帳檢查");
     expect(html).toContain("refund_reconciliation");
   });
 

@@ -5,7 +5,7 @@ import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate } from "@/lib/format";
-import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
+import { invoiceStatusLabel, invoiceStatusTone, OVERDUE_INVOICE_HINT } from "@/lib/invoice-presentation";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
 
@@ -67,8 +67,9 @@ export default async function BillingInvoicesPage() {
             </h2>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[920px] text-sm">
-              <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
+            {/* Below md every row is a card, so status and deadline need no sideways scrolling. */}
+            <table className="block w-full text-sm md:table md:min-w-[920px]">
+              <thead className="hidden bg-slate-50 text-left text-xs uppercase text-slate-500 md:table-header-group">
                 <tr>
                   <th className="px-5 py-3">帳單</th>
                   <th className="px-5 py-3">月份</th>
@@ -81,27 +82,37 @@ export default async function BillingInvoicesPage() {
                   <th className="px-5 py-3">繳費期限</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
-                {invoices.map((invoice) => (
-                  <tr key={invoice.id} className="hover:bg-slate-50/70">
-                    <td className="px-5 py-4 font-mono">
-                      <Link href={`/billing/invoices/${invoice.id}`} className="font-semibold text-primary hover:underline">
-                        {invoice.invoiceNumber}
-                      </Link>
-                    </td>
-                    <td className="px-5 py-4 font-semibold text-slate-950">{invoice.monthKey}</td>
-                    <td className="px-5 py-4">
-                      {formatCurrency(invoice.monthlyFeeCents)}
-                      {planFeePrepaidFor(invoice) ? <PlanFeePrepaidNote inline /> : null}
-                    </td>
-                    <td className="px-5 py-4">{formatCurrency(invoice.overflowFeeCents)}</td>
-                    <td className="px-5 py-4">{formatCurrency(invoice.paymentServiceFeeCents + invoice.transactionServiceFeeCents)}</td>
-                    <td className="px-5 py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td>
-                    <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(invoice.totalCents)}</td>
-                    <td className="px-5 py-4"><Badge tone={invoiceStatusTone(invoice.status)}>{invoiceStatusLabel(invoice.status)}</Badge></td>
-                    <td className="px-5 py-4 text-slate-500">{invoice.dueAt ? formatDate(invoice.dueAt) : "未設定"}</td>
-                  </tr>
-                ))}
+              <tbody className="block divide-y divide-border md:table-row-group">
+                {invoices.map((invoice) => {
+                  const prepaid = planFeePrepaidFor(invoice);
+                  return (
+                    <tr key={invoice.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-5 py-4 hover:bg-slate-50/70 md:table-row md:p-0">
+                      <td className="order-1 break-all font-mono md:px-5 md:py-4">
+                        <Link href={`/billing/invoices/${invoice.id}`} className="font-semibold text-primary hover:underline">
+                          {invoice.invoiceNumber}
+                        </Link>
+                      </td>
+                      <td className="order-3 font-semibold text-slate-950 md:px-5 md:py-4"><MobileLabel>月份</MobileLabel>{invoice.monthKey}</td>
+                      <td className={`order-6 col-span-2 md:table-cell md:px-5 md:py-4 ${prepaid ? "" : "hidden"}`}>
+                        <MobileLabel>月費</MobileLabel>
+                        {formatCurrency(invoice.monthlyFeeCents)}
+                        {prepaid ? <PlanFeePrepaidNote inline /> : null}
+                      </td>
+                      <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.overflowFeeCents)}</td>
+                      <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.paymentServiceFeeCents + invoice.transactionServiceFeeCents)}</td>
+                      <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td>
+                      <td className="order-4 text-right font-bold text-slate-950 md:px-5 md:py-4 md:text-left"><MobileLabel>總額</MobileLabel>{formatCurrency(invoice.totalCents)}</td>
+                      <td className="order-2 text-right md:px-5 md:py-4 md:text-left"><Badge tone={invoiceStatusTone(invoice.status)}>{invoiceStatusLabel(invoice.status)}</Badge></td>
+                      <td className="order-5 col-span-2 text-slate-600 md:px-5 md:py-4">
+                        <MobileLabel>繳費期限</MobileLabel>
+                        {invoice.dueAt ? formatDate(invoice.dueAt) : "未設定"}
+                        {invoice.status === "overdue" && invoice.totalCents > 0 ? (
+                          <p className="mt-1 text-xs font-medium text-orange-800">{OVERDUE_INVOICE_HINT}</p>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -109,4 +120,8 @@ export default async function BillingInvoicesPage() {
       )}
     </>
   );
+}
+
+function MobileLabel({ children }: { children: string }) {
+  return <span className="mr-2 font-sans text-xs font-normal text-slate-500 md:hidden">{children}</span>;
 }

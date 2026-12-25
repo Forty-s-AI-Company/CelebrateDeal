@@ -11,7 +11,7 @@ import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
-import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
+import { invoiceStatusLabel, invoiceStatusTone, OVERDUE_INVOICE_HINT } from "@/lib/invoice-presentation";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { PrintInvoiceButton } from "./print-invoice-button";
@@ -239,6 +239,7 @@ function InvoicePaymentSection({
     <section className="mt-6 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-slate-700">
       {statusMessage && <p className="font-medium text-blue-900">{statusMessage}</p>}
       {errorMessage && <p className="font-medium text-red-700">{errorMessage}</p>}
+      <OverdueNotice invoice={invoice} blocked={suppressCheckoutStart} />
 
       {isPayable && !checkout && csrfToken && !suppressCheckoutStart && (
         <form action={payInvoiceAction} className="mt-4">
@@ -281,6 +282,11 @@ function InvoicePaymentSection({
       )}
     </section>
   );
+}
+
+function OverdueNotice({ invoice, blocked }: { invoice: InvoicePaymentView; blocked: boolean }) {
+  if (blocked || invoice.status !== "overdue" || invoice.totalCents <= 0) return null;
+  return <p className="font-medium text-orange-800">{OVERDUE_INVOICE_HINT.replace("請打開帳單", "請在這裡")}</p>;
 }
 
 function Detail({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {

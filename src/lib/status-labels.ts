@@ -14,9 +14,11 @@ export const STATUS_LABELS = {
     received: "已接收", retrying: "重試中", needs_manual_reconciliation: "待人工對帳",
     manual_reconciliation_resolved: "人工對帳已處理", recorded: "已記錄", requested: "已申請",
     declined: "已拒絕", cancelled: "已取消", expired: "已過期", active: "啟用中", rejected_by_lock: "因鎖帳被拒絕",
-    pass: "通過", warning: "需留意", fail: "未通過", error: "錯誤",
+    pass: "通過", warning: "需留意", fail: "未通過", error: "錯誤", not_checked: "未檢查",
     matched: "相符", mismatch: "不符", resolved: "已解決",
   },
+  // 影片服務對帳的人工決策（StreamUsageReconciliationResolution）
+  streamResolution: { ACCEPT_INTERNAL: "採用系統帳目", ACCEPT_PROVIDER: "採用影片服務數據", ESCALATED: "轉交進一步處理" },
   // 佣金（AffiliateCommissionStatus）
   commission: { pending: "待核准", approved: "已核准", locked: "已鎖帳", paid: "已付款", void: "已作廢" },
   // 後台退款搜尋的付款狀態、商家出款帳戶狀態
