@@ -46,6 +46,20 @@ describe("/products route", () => {
     expect(html).toContain('href="/orders?productId=product-1"');
   });
 
+  it("warns about prices one online payment cannot take, from this vendor's own records (A21-06)", async () => {
+    mocks.findMany.mockImplementation(async ({ where }: { where: Record<string, unknown> }) => "priceCents" in where ? [{ id: "product-9", name: "高單價課程" }] : []);
+    const html = renderToStaticMarkup(await ProductsPage({ searchParams: Promise.resolve({ updated: "saved" }) }));
+    expect(html).toContain("商品已儲存");
+    expect(html).toContain("超過單筆線上付款上限");
+    expect(html).toContain('href="/products/product-9/edit"');
+    expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-1", checkoutUrl: null, currency: "TWD", priceCents: { gt: 19_999_900 } },
+    }));
+
+    mocks.findMany.mockResolvedValue([]);
+    expect(renderToStaticMarkup(await ProductsPage({ searchParams: Promise.resolve({}) }))).not.toContain("付款上限");
+  });
+
   it("links to a project-agnostic create page so the new page derives the scope itself", async () => {
     mocks.prefFindUnique.mockResolvedValue({ selectedProjectId: "project-1", selectedProject: { id: "project-1", name: "原型食物", status: "active" } });
     const html = renderToStaticMarkup(await ProductsPage({ searchParams: Promise.resolve({}) }));

@@ -91,7 +91,7 @@ export default async function BuyerSupportRequestsPage({ searchParams }: {
                     </div>
                     <span className={`rounded-full px-3 py-1 text-xs font-semibold ${confirming ? "bg-orange-100 text-orange-800" : "bg-slate-100 text-slate-700"}`}>{confirming ? PAYMENT_CONFIRMING_LABEL : buyerOrderStatusLabel(grant.order.status)}</span>
                   </div>
-                  {confirming ? <PaymentConfirmingNotice className="mt-4" supportLink={false} repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
+                  {confirming ? <PaymentConfirmingNotice className="mt-4" supportLink={false} repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} order={repay.repurchaseOrder} /> : null} /> : null}
 
                   {orderCases.length > 0 ? (
                     <div className="mt-5 grid gap-2">
