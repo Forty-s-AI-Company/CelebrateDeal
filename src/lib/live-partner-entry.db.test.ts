@@ -112,6 +112,7 @@ async function register(clue: Clue | null, target = { vendorId, liveId, formId: 
 /** One browser. `visit` does what the live room does for the page props it gets. */
 function browser() {
   const jar = new Map<string, string>();
+  let entryAge: string | null = null;
   const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
   const keep = (response: Response) => {
     for (const cookie of response.headers.getSetCookie()) {
@@ -126,7 +127,7 @@ function browser() {
   };
   const post = (path: string, body: unknown) => new Request(`${ORIGIN}${path}`, {
     method: "POST",
-    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/room`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader() },
+    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/room`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader(), ...(entryAge ? { "x-celebratedeal-entry-age": entryAge } : {}) },
     body: JSON.stringify(body),
   });
   const records = () => readLivePartnerRecords({ vendorId, liveId, cookieHeader: cookieHeader() });
@@ -134,6 +135,13 @@ function browser() {
   return {
     jar,
     records,
+    /** Sends a request that belongs to an entry made `ms` ago (a retry, or the reset after a failed click). */
+    async late(ms: number, send: () => Promise<unknown>) {
+      entryAge = String(ms);
+      await send();
+      entryAge = null;
+    },
+    reset: async () => keep(await directEntry(post("/api/affiliate-attribution/direct-entry", {}))),
     holdRegistration: (submissionId: string) => void jar.set(FORM_SUBMISSION_CHAT_SESSION_COOKIE, createFormSubmissionChatSessionToken({ submissionId })),
     openWatchLink: async (submissionId: string, target = { vendorId, liveId }) => keep(await watchLink(new Request(
       `${ORIGIN}/api/live-watch-link?token=${encodeURIComponent(createLiveWatchLinkToken({ ...target, submissionId, sessionStartAt: new Date() }))}`, { headers: { cookie: cookieHeader() } },
@@ -374,6 +382,44 @@ describe("a member's code on another member's public page", () => {
     expect(await viewer.press()).toBeNull();
   });
 
+  it("shows that member's setting only with a valid share link or an own public page", async () => {
+    const upline = await withCalsCode();
+    const beas: Clue = { sourcePage: bea.pageSlug, referralCode: cal.code };
+    const viewer = browser();
+    const share = (isEnabled: boolean) => db.partnerLiveShare.update({ where: { id: cal.shareId }, data: { isEnabled } });
+    const page = (isEnabled: boolean) => db.partnerFunnelPageShareSetting.update({ where: { pageId: cal.pageId }, data: { isEnabled } });
+    // The upline stopped the share and the own page is closed: any other public page must not reopen them.
+    await share(false);
+    await page(false);
+    for (const clue of [upline, beas]) expect(await viewer.press(clue)).toBeNull();
+    await page(true);
+    for (const clue of [upline, beas]) expect(await viewer.press(clue)).toBe(cal.productId);
+    await page(false);
+    await share(true);
+    for (const clue of [upline, beas]) expect(await viewer.press(clue)).toBe(cal.productId);
+    // Who the sale is credited to is the existing referral rule and does not change.
+    await share(false);
+    await viewer.visit(upline);
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("keeps the credit from the reminder while that member's share link is valid, also on a third member's page", async () => {
+    const reminded = async () => {
+      const viewer = browser();
+      await viewer.openWatchLink(await register({ sourcePage: bea.pageSlug, referralCode: cal.code }));
+      await viewer.visit();
+      return viewer;
+    };
+    const viewer = await reminded();
+    expect(await viewer.press()).toBe(cal.productId);
+    expect(await viewer.buy(cal.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+
+    await db.partnerLiveShare.update({ where: { id: cal.shareId }, data: { isEnabled: false } });
+    const stopped = await reminded();
+    expect(await stopped.press()).toBeNull();
+    expect(stopped.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
+  });
+
   it("gives nobody once the code no longer names the recorded member", async () => {
     // Recorded for cal on bea's page; without the code the page would resolve to bea.
     await db.partnerLiveShare.delete({ where: { id: cal.shareId } });
@@ -410,6 +456,24 @@ describe("registering inside the room", () => {
     expect((await viewer.registerInRoom(`?sourcePage=${bea.pageSlug}`)).teamAttribution).toBeNull();
   });
 
+  it("never takes the room's own address for a promo page of the same name", async () => {
+    const { slug } = await db.live.findUniqueOrThrow({ where: { id: liveId }, select: { slug: true } });
+    await db.partnerFunnelPage.update({ where: { id: cal.pageId }, data: { slug } });
+    expect((await browser().registerInRoom()).teamAttribution).toBeNull();
+    const viewer = browser();
+    expect((await viewer.registerInRoom(`?sourcePage=${bea.pageSlug}`)).teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+    await viewer.visit(viaShare(bea));
+    expect((await viewer.registerInRoom()).teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+    // The page itself still counts at its own address.
+    expect((await browser().registerInRoom("", `/p/${slug}`)).teamAttribution).toMatchObject({ promoterMembershipId: cal.membershipId });
+
+    // The same guess in the click request (this harness sends it from /live/room).
+    await db.partnerFunnelPage.update({ where: { id: cal.pageId }, data: { slug: "room" } });
+    const referred = browser();
+    await referred.visit({ referralCode: bea.code });
+    expect(await referred.records()).toEqual({});
+  });
+
   it("trusts only a click that still counts, and only in the room", async () => {
     expect((await browser().registerInRoom()).teamAttribution).toBeNull();
     const viewer = browser();
@@ -422,6 +486,86 @@ describe("registering inside the room", () => {
     expect((await forged.registerInRoom()).teamAttribution).toBeNull();
     await db.partnerLiveShare.update({ where: { id: bea.shareId }, data: { isEnabled: false } });
     expect((await viewer.registerInRoom()).teamAttribution).toBeNull();
+  });
+});
+
+describe("the newest entry with a clue keeps the affiliate commission", () => {
+  const outsider = () => db.affiliate.create({ data: { vendorId, name: "外部推廣者", code: `EXT-${randomUUID().slice(0, 8)}`.toUpperCase(), commissionRateBps: 1_000 } });
+
+  it("when bea's registrant comes back directly after another promoter's link", async () => {
+    const external = await outsider();
+    for (const clue of [{ referralCode: external.code }, { sourcePage: bea.pageSlug, referralCode: external.code }]) {
+      const viewer = browser();
+      const registration = await register(onPage(bea));
+      viewer.holdRegistration(registration);
+      await viewer.visit(clue);
+      await viewer.visit();
+      expect(await viewer.press()).toBe(bea.productId);
+      expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: external.id, formSubmissionId: registration });
+
+      // The personal link is a clue of its own, so opening it is the newest entry.
+      await viewer.openWatchLink(registration);
+      await viewer.visit();
+      expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+    }
+  });
+
+  it("also for another downline's link, with and without the registrant's identity", async () => {
+    const registrant = browser();
+    registrant.holdRegistration(await register(onPage(bea)));
+    await registrant.visit(viaShare(cal));
+    await registrant.visit();
+    expect(await registrant.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: cal.affiliateId });
+
+    const device = browser();
+    await device.openWatchLink(await register(onPage(bea)));
+    await device.visit();
+    await device.visit(viaShare(cal));
+    await device.visit();
+    expect(await device.press()).toBe(cal.productId);
+    expect(await device.buy(cal.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("but not once that promoter or link stopped counting", async () => {
+    const external = await outsider();
+    const afterwards = async (clue: Clue, stop: () => Promise<unknown>) => {
+      const viewer = browser();
+      viewer.holdRegistration(await register(onPage(bea)));
+      await viewer.visit(clue);
+      await stop();
+      await viewer.visit();
+      return viewer.buy(bea.productId);
+    };
+    const expected = { team: bea.membershipId, affiliate: bea.affiliateId };
+    expect(await afterwards({ referralCode: external.code }, () => db.affiliate.update({ where: { id: external.id }, data: { isActive: false } }))).toMatchObject(expected);
+    expect(await afterwards(viaShare(cal), () => db.partnerLiveShare.update({ where: { id: cal.shareId }, data: { isEnabled: false } }))).toMatchObject(expected);
+  });
+});
+
+describe("a request that arrives late", () => {
+  it("neither clears nor replaces the attribution of a newer entry", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(bea));
+    const newest = viewer.jar.get(ATTRIBUTION_COOKIE);
+    expect(newest).toBeTruthy();
+    for (const send of [viewer.reset, () => viewer.visit(viaShare(cal)), () => viewer.visit({ shareCode: cal.shareCode.slice(0, 20) })]) {
+      await viewer.late(60_000, send);
+      expect(viewer.jar.get(ATTRIBUTION_COOKIE)).toBe(newest);
+    }
+    expect(await viewer.press()).toBe(bea.productId);
+  });
+
+  it("still clears an attribution older than its own entry", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(cal));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await viewer.late(10, viewer.reset);
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
+    await viewer.visit(viaShare(cal));
+    // A malformed age counts as an immediate reset.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await viewer.late(-1, viewer.reset);
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
   });
 });
 

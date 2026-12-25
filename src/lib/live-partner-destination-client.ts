@@ -1,10 +1,12 @@
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 
 const DIRECT_ENTRY_ATTRIBUTION_ENDPOINT = "/api/affiliate-attribution/direct-entry";
+/** Milliseconds since the entry a late request belongs to (hasNewerAttribution). */
+export const LIVE_ENTRY_AGE_HEADER = "x-celebratedeal-entry-age";
 
 /** The downline's own destination for one live product; the server resolves it (live-partner-destination.ts). */
 export type LivePartnerDestination =
-  /** `partnerName` is the name the downline's public promo page shows. */
+  /** `partnerName` is the downline's account name, made safe to show beside the domain; empty when it is not. */
   | { kind: "external"; url: string; partnerName: string }
   | { kind: "platform"; productId: string };
 
@@ -44,15 +46,17 @@ export function isResumedLivePartnerEntry(liveId: string, entry: LivePartnerEntr
 const RETRY_DELAY_MS = 1_000;
 
 /** One POST, tried once more when the server was busy or could not be reached. */
-async function postOnceMore(url: string, body?: Record<string, unknown>) {
+async function postOnceMore(url: string, enteredAt: number, body?: Record<string, unknown>) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    const age = Math.round(performance.now() - enteredAt);
     try {
       const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-CelebrateDeal-Client": "web" },
+        headers: { "Content-Type": "application/json", "X-CelebrateDeal-Client": "web", ...(age > 0 ? { [LIVE_ENTRY_AGE_HEADER]: String(age) } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
+      await readToEnd(response);
       if (response.ok) return true;
       if (response.status < 500 && response.status !== 429) return false;
     } catch {
@@ -62,9 +66,18 @@ async function postOnceMore(url: string, body?: Record<string, unknown>) {
   return false;
 }
 
+/** The browser keeps a request open until its answer was read. */
+async function readToEnd(response: Response) {
+  try {
+    await response.text();
+  } catch {
+    // The status already says what happened.
+  }
+}
+
 /** A direct visit starts a new attribution context. */
-export function clearLiveEntryAttribution() {
-  return postOnceMore(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT);
+export function clearLiveEntryAttribution(enteredAt = performance.now()) {
+  return postOnceMore(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT, enteredAt);
 }
 
 /**
@@ -73,7 +86,8 @@ export function clearLiveEntryAttribution() {
  * entry, so it is cleared: no commission is better than one for the wrong person.
  */
 export async function recordLiveEntryClick(url: string, body: Record<string, unknown>) {
-  if (!await postOnceMore(url, body)) await clearLiveEntryAttribution();
+  const enteredAt = performance.now();
+  if (!await postOnceMore(url, enteredAt, body)) await clearLiveEntryAttribution(enteredAt);
 }
 
 export function hasEntryClue(entry: LivePartnerEntry) {
@@ -147,5 +161,16 @@ function parseDestination(payload: unknown): LivePartnerDestination | null {
   const { kind, url, productId, partnerName } = destination as { kind?: unknown; url?: unknown; productId?: unknown; partnerName?: unknown };
   if (kind === "platform" && typeof productId === "string" && productId) return { kind, productId };
   const externalUrl = kind === "external" && typeof url === "string" ? parseSafeExternalHttpUrl(url) : null;
-  return externalUrl ? { kind: "external", url: externalUrl, partnerName: typeof partnerName === "string" ? partnerName : "" } : null;
+  return externalUrl ? { kind: "external", url: externalUrl, partnerName: displayPartnerName(partnerName) } : null;
+}
+
+const PARTNER_NAME_LENGTH = 20;
+
+/** The downline writes this name: it must not read like the domain shown below it, or turn that text around. */
+function displayPartnerName(value: unknown) {
+  if (typeof value !== "string") return "";
+  const name = value.normalize("NFKC").replace(/[\s\p{Zl}\p{Zp}]+/gu, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+  if (/[\p{L}\p{N}]\.\p{L}{2,}|[a-z0-9]。[a-z]{2,}|:\/\//iu.test(name)) return "";
+  const characters = Array.from(name);
+  return characters.length > PARTNER_NAME_LENGTH ? `${characters.slice(0, PARTNER_NAME_LENGTH).join("")}…` : name;
 }

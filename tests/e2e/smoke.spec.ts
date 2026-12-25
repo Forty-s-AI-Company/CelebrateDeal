@@ -1247,12 +1247,12 @@ test.describe("memory-provider public POST rate limits", () => {
     }, 2);
   });
 
-  test("affiliate clicks return 429 after 60 invalid trusted requests without creating clicks", async ({ request }) => {
+  test("affiliate clicks return 429 after 300 invalid trusted requests without creating clicks", async ({ request }) => {
     test.setTimeout(60_000);
     await expectPublicPostRateLimit(request, {
       name: "POST /api/affiliate-clicks",
       path: "/api/affiliate-clicks",
-      limit: 60,
+      limit: 300,
       invalidPayloadError: "Invalid payload",
     }, 3);
   });

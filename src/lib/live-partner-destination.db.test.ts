@@ -210,7 +210,8 @@ describe("downline destination: entry evidence", () => {
     await db.teamMembership.update({ where: { id: a.ownerTeamMembershipId }, data: { affiliateId: a.affiliateId } });
     await db.affiliate.update({ where: { id: a.affiliateId }, data: { isActive: true, code } });
     expect(await destination({ ...viaPage(a), referralCode: code })).toBeNull();
-    // That member's own page for this live decides, as it does for a share link.
+    // That member's own public page for this live decides, as it does for a share link.
+    await db.partnerFunnelPageShareSetting.update({ where: { pageId: a.c.team.sourcePageId }, data: { accessMode: "PUBLIC", tokenHash: null, isEnabled: true } });
     await db.partnerProductSlotOverride.create({ data: { vendorId: a.vendor.id, pageId: a.c.team.sourcePageId, productSlotId: a.slotId, overrideUrl: "https://credited.example.test/" } });
     expect(await destination({ ...viaPage(a), referralCode: code })).toEqual({ kind: "external", url: "https://credited.example.test/", partnerName: expect.any(String) });
     expect(await destination({ ...viaPage(a), referralCode: "UNKNOWN" })).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });

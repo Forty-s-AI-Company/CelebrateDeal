@@ -8,7 +8,6 @@ import {
   ATTRIBUTION_TTL_SECONDS,
   attributionCookieFromRequest,
   isDownlineAttribution,
-  liveRoomUrlFromRequest,
   resolveReferral,
   resolveTeamFunnelAttribution,
   visitorIdFromRequest,
@@ -60,8 +59,6 @@ const RECORD_SELECT = {
   page: { select: { slug: true, promoterMembershipId: true } },
 } as const satisfies Prisma.TeamLeadAttributionSelect & Prisma.TeamClickAttributionSelect;
 
-const CLICK_SELECT = { ...RECORD_SELECT, affiliateClick: { select: { affiliateId: true } } } as const satisfies Prisma.TeamClickAttributionSelect;
-
 type AttributionRecord = Prisma.TeamLeadAttributionGetPayload<{ select: typeof RECORD_SELECT }>;
 
 export async function resolveLivePartnerCredit(input: CreditScope & LivePartnerClue): Promise<TeamFunnelAttribution | null> {
@@ -84,46 +81,74 @@ async function entryCredit(input: CreditScope & LivePartnerClue, usesWatchLink: 
  * The downline of a registration made with the form inside the live room.
  * The room's URL (the Referer) no longer has the share code, so the entry is
  * the promo page still in it or else the signed click this visit recorded.
- * Only the room qualifies: a direct visit there cleared any older click, which
+ * Only the room qualifies (liveRoomUrlFromRequest): a direct visit there cleared any older click, which
  * other pages carrying the same form do not promise.
  */
-export async function roomRegistrationCredit(request: Request, input: Omit<CreditScope, "cookieHeader"> & { liveSlug: string }) {
-  const room = liveRoomUrlFromRequest(request, input.liveSlug);
-  if (!room) return null;
+export async function roomRegistrationCredit(room: URL, input: CreditScope) {
   const clue = { sourcePageSlug: room.searchParams.get("sourcePage")?.toLowerCase() || null, liveShareCode: null, referralCode: room.searchParams.get("ref") };
-  return entryCredit({ ...input, ...clue, cookieHeader: request.headers.get("cookie") }, false);
+  return entryCredit({ ...input, ...clue }, false);
 }
 
 /**
- * The downline the room records a click for when a registrant comes back
- * without a clue in the URL (cookies 1 and 4 only), the affiliate the click
- * belongs to, and whether the current attribution cookie already counts for
- * the same entry.
+ * What becomes of the attribution cookie when a registrant comes back without
+ * a clue in the URL (cookies 1 and 4 only): a click for the registration's
+ * downline and that downline's affiliate, the click it already names, or
+ * nothing.
+ *
+ * Coming back is no new entry, so the newest entry with a clue keeps the
+ * affiliate commission while it still counts, also when it was somebody
+ * else's. Opening a personal watch link is a new one (watchLinkStartsNewEntry).
  *
  * A registration on the promo page itself stores no referral code, while the
  * live link of that page carries the downline's. The downline's affiliate
  * bound now therefore takes the click, so both ways in earn the same.
  */
-export async function registrationClickCredit(input: CreditScope) {
+export async function registrationClick(input: CreditScope): Promise<
+  { kind: "keep" | "clear" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null }
+> {
   const record = await returningLead(input);
   const credit = record ? await creditFromRecord(record, input) : null;
-  if (!credit) return { attribution: null, affiliateId: null, alreadyRecorded: false };
+  const click = await currentClick(input);
+  if (click && await stillCounts(click, credit, input)) return { kind: "keep" };
+  if (!credit) return { kind: "clear" };
   const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(input.quotaPolicy) ? await boundAffiliate(credit) : null;
   const attribution: TeamFunnelAttribution = affiliate ? { ...credit, referralCode: affiliate.code, source: "REFERRAL" } : credit;
   const affiliateId = affiliate?.id ?? null;
-  return { attribution, affiliateId, alreadyRecorded: await isCurrentClick(input, attribution, affiliateId) };
+  return names(click, attribution, affiliateId) ? { kind: "keep" } : { kind: "record", attribution, affiliateId };
+}
+
+/** The click still earns its affiliate the commission, or still credits a member other than the registration's. */
+async function stillCounts({ affiliate, teamAttribution }: CurrentClick, registered: TeamFunnelAttribution | null, input: CreditScope) {
+  if (teamAttribution && !await creditFromRecord(teamAttribution, input)) return false;
+  if (affiliate?.isActive && (teamAttribution?.referralCode || allowsLegacyAffiliateAttribution(input.quotaPolicy))) return true;
+  return Boolean(teamAttribution && teamAttribution.promoterMembershipId !== registered?.promoterMembershipId);
+}
+
+/**
+ * A personal watch link brings the viewer in through the registration's
+ * downline, so it ends an earlier entry through anybody else. The same
+ * downline's own click stays and is not counted twice.
+ */
+export async function watchLinkStartsNewEntry(input: Scope, lead: { teamId: string; promoterMembershipId: string }) {
+  const click = await currentClick(input);
+  if (!click) return false;
+  if (click.teamAttribution?.promoterMembershipId !== lead.promoterMembershipId) return true;
+  return click.affiliateId !== null && (await boundAffiliate({ vendorId: input.vendorId, ...lead }))?.id !== click.affiliateId;
 }
 
 /** The attribution cookie already names a click of this entry, so another one would count the same viewer twice. */
 export async function isCurrentClick(input: Scope, attribution: TeamFunnelAttribution, affiliateId: string | null) {
-  const current = await clickRecord(input);
-  return current?.promoterMembershipId === attribution.promoterMembershipId
-    && current.pageId === attribution.sourcePageId
-    && current.affiliateClick.affiliateId === affiliateId;
+  return names(await currentClick(input), attribution, affiliateId);
+}
+
+function names(click: CurrentClick | null, attribution: TeamFunnelAttribution, affiliateId: string | null) {
+  return click?.teamAttribution?.promoterMembershipId === attribution.promoterMembershipId
+    && click.teamAttribution.pageId === attribution.sourcePageId
+    && click.affiliateId === affiliateId;
 }
 
 /** Active, of the same vendor, and bound to this very membership now: the source of the promo page's own `ref`. */
-async function boundAffiliate({ vendorId, teamId, promoterMembershipId }: TeamFunnelAttribution) {
+async function boundAffiliate({ vendorId, teamId, promoterMembershipId }: Pick<TeamFunnelAttribution, "vendorId" | "teamId" | "promoterMembershipId">) {
   const membership = await getDb().teamMembership.findFirst({
     where: { id: promoterMembershipId, vendorId, teamId, affiliate: { is: { vendorId, isActive: true } } },
     select: { affiliate: { select: { id: true, code: true } } },
@@ -177,19 +202,22 @@ async function watchLinkLead({ vendorId, liveId, cookieHeader, now = new Date() 
   return submission?.teamAttribution?.vendorId === vendorId ? submission.teamAttribution : null;
 }
 
-/** The team click the attribution cookie names, when it was made for this Live. */
-async function clickRecord({ vendorId, liveId, cookieHeader, now = new Date() }: Scope) {
+type CurrentClick = NonNullable<Awaited<ReturnType<typeof currentClick>>>;
+
+/** The team a click of this Live counts for. */
+async function clickRecord(input: Scope) {
+  return (await currentClick(input))?.teamAttribution ?? null;
+}
+
+/** The click the attribution cookie names, when it was made for this Live; with or without a team. */
+async function currentClick({ vendorId, liveId, cookieHeader, now = new Date() }: Scope) {
   if (!cookieHeader) return null;
   const request = new Request("https://viewer.invalid/", { headers: { cookie: cookieHeader } });
   const cookie = attributionCookieFromRequest(request, now.getTime());
   if (!cookie || cookie.visitorId !== visitorIdFromRequest(request)) return null;
-  return getDb().teamClickAttribution.findFirst({
-    where: {
-      vendorId,
-      affiliateClickId: cookie.clickId,
-      affiliateClick: { liveId, visitorId: cookie.visitorId, createdAt: { gte: new Date(now.getTime() - ATTRIBUTION_TTL_SECONDS * 1_000) } },
-    },
-    select: CLICK_SELECT,
+  return getDb().affiliateClick.findFirst({
+    where: { id: cookie.clickId, vendorId, liveId, visitorId: cookie.visitorId, createdAt: { gte: new Date(now.getTime() - ATTRIBUTION_TTL_SECONDS * 1_000) } },
+    select: { affiliateId: true, affiliate: { select: { isActive: true } }, teamAttribution: { select: RECORD_SELECT } },
   });
 }
 
@@ -208,8 +236,13 @@ async function creditFromClue(input: CreditScope & LivePartnerClue) {
 async function creditFromRecord(record: AttributionRecord, input: CreditScope): Promise<TeamFunnelAttribution | null> {
   if (!record.pageId || !record.page) return null;
   const scope = { vendorId: input.vendorId, liveId: input.liveId, now: input.now };
-  const attribution = record.page.promoterMembershipId !== record.promoterMembershipId && await hasShareLink(record, input)
-    ? await resolveTeamFunnelLiveShareOfPromoter({ ...scope, sourcePageId: record.pageId, promoterMembershipId: record.promoterMembershipId })
+  let share: TeamFunnelAttribution | null = null;
+  if (record.page.promoterMembershipId !== record.promoterMembershipId && await hasShareLink(record, input)) {
+    share = await resolveTeamFunnelLiveShareOfPromoter({ ...scope, promoterMembershipId: record.promoterMembershipId });
+    if (!share) return null;
+  }
+  const attribution = share?.sourcePageId === record.pageId
+    ? share
     : await resolveTeamFunnelAttribution({
         ...scope,
         sourcePageSlug: record.page.slug,
@@ -221,8 +254,9 @@ async function creditFromRecord(record: AttributionRecord, input: CreditScope): 
 /**
  * On another member's page a record comes from a share link or from the
  * downline's code in that page's URL, and does not say which. Once the
- * downline was ever given a share link for this Live, its rules decide:
- * otherwise a stopped share would live on as a page visit.
+ * downline was ever given a share link for this Live, that link must be valid
+ * now: otherwise a stopped share would live on as a page visit. While it is
+ * valid, a record of a page the link does not name came from the code.
  */
 async function hasShareLink({ promoterMembershipId }: AttributionRecord, { vendorId, liveId }: Scope) {
   return await getDb().partnerLiveShare.count({ where: { vendorId, liveId, promoterMembershipId } }) > 0;

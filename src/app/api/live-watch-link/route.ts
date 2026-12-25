@@ -5,6 +5,7 @@ import { resolveLiveWatchLink } from "@/lib/live-watch-link";
 import { LIVE_WATCH_LINK_MAX_TOKEN_LENGTH } from "@/lib/live-watch-link-token";
 import { captureOperationalError } from "@/lib/monitoring";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { ATTRIBUTION_COOKIE, attributionCookieOptions } from "@/lib/team-funnel-attribution";
 
 /**
  * Never cached, and the token in this URL never leaves in a Referer: the
@@ -59,7 +60,7 @@ export async function GET(request: Request) {
 
   let resolution;
   try {
-    resolution = await resolveLiveWatchLink({ token, now });
+    resolution = await resolveLiveWatchLink({ token, cookieHeader: request.headers.get("cookie"), now });
   } catch (error) {
     try {
       captureOperationalError(error, { source: "live_watch_link", operation: "resolve", status: "failed" });
@@ -80,6 +81,7 @@ export async function GET(request: Request) {
     if (partnerHint && !partnerHint.value && request.headers.get("cookie")?.includes(`${partnerHint.name}=`)) {
       response.cookies.set(partnerHint.name, "", { ...liveSessionHintCookieOptions(secure, now, now), maxAge: 0 });
     }
+    if (resolution.endsEarlierEntry) response.cookies.set(ATTRIBUTION_COOKIE, "", { ...attributionCookieOptions(request), maxAge: 0 });
   }
   return response;
 }

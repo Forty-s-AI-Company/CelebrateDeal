@@ -2247,6 +2247,12 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
     const text = textContent(dialogs(tree));
     expect(text).toContain("夥伴「合成夥伴」");
     expect(text).toContain("downline.example.test");
+    // The domain stands on its own line; the partner's own text cannot run into it.
+    const [name] = findElements(dialogs(tree), (element) => element.type === "bdi");
+    expect(textContent(name)).toBe("合成夥伴");
+    const [domain] = findElements(dialogs(tree), (element) => element.props["data-testid"] === "partner-destination-domain");
+    expect(textContent(domain)).toBe("downline.example.test");
+    expect(domain!.props.className).toMatch(/\bblock\b/u);
     expect(text).toContain("價格以該網站為準");
     expect(text).not.toContain(live.products[0]!.name);
     expect(navigation.push).not.toHaveBeenCalled();
@@ -2310,6 +2316,23 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
     expect(navigation.push).toHaveBeenCalledExactlyOnceWith(`/checkout/${live.vendorId}/${asks ? "downline-product" : "test-fixture-product-1"}`);
   });
 
+  it.each([
+    ["a name that looks like a domain", "www.brand.com", null],
+    ["a domain in full-width letters", "ｂｒａｎｄ．ｃｏｍ", null],
+    ["a domain behind a sentence", "王小明」提供的商品頁：shop.brand.com", null],
+    ["a web address", "https://brand", null],
+    ["characters that turn the text around", "王\u202e小明\u2066\n", "王小明"],
+    ["a very long name", "名".repeat(120), `${"名".repeat(20)}…`],
+    ["no name", "", null],
+  ])("does not let %s pass for the destination", async (_name, partnerName, shown) => {
+    enter("?sourcePage=downline-page");
+    fetchMock.mockResolvedValue(answer({ kind: "external", url: "https://downline.example.test/buy", partnerName }));
+    const tree = dialogs(await press());
+    expect(findElements(tree, (element) => element.type === "bdi").map((element) => textContent(element))).toEqual(shown === null ? [] : [shown]);
+    if (shown === null) expect(textContent(tree)).not.toMatch(/brand|「」/iu);
+    expect(textContent(tree)).toContain("downline.example.test");
+  });
+
   it("keeps the leave dialog of the upline's own external link as it was", async () => {
     enter("");
     const text = textContent(dialogs(await press({ ...spotlight, products: externalProducts })));
@@ -2350,6 +2373,23 @@ describe("LivePlayback downline product destinations (A21-09)", () => {
       await vi.runAllTimersAsync();
       await recorded;
       expect(urls()).toEqual(expected);
+    });
+
+    it("says how old the entry is once it is late, so a newer one is not cleared", async () => {
+      const ages = () => fetchMock.mock.calls.map(([, init]) => (init as { headers: Record<string, string> }).headers["x-celebratedeal-entry-age"] ?? null);
+      fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
+      const recorded = recordLiveEntryClick(CLICK, { liveId: live.id });
+      await vi.runAllTimersAsync();
+      await recorded;
+      expect(urls()).toEqual([CLICK, CLICK, RESET, RESET]);
+      expect(ages()).toEqual([null, "1000", "1000", "2000"]);
+    });
+
+    it("reads the answer to its end, so no request stays open", async () => {
+      const response = new Response("{}");
+      fetchMock.mockResolvedValue(response);
+      await recordLiveEntryClick(CLICK, { liveId: live.id });
+      expect(response.bodyUsed).toBe(true);
     });
   });
 

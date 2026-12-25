@@ -9,6 +9,7 @@ import {
   liveSessionHintCookieName,
 } from "@/lib/live-attendance-cookie";
 import { fixedSessionReplayAvailableUntil, isFixedSessionLive } from "@/lib/live-fixed-sessions";
+import { watchLinkStartsNewEntry } from "@/lib/live-partner-entry";
 import { verifyLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import { isDownlineAttribution } from "@/lib/team-funnel-attribution";
 import { ACTIVE_VENDOR_RELATION } from "@/lib/vendor-suspension-state";
@@ -39,6 +40,8 @@ export type LiveWatchLinkResolution =
      * did: a hint left by an earlier registrant's link must be removed.
      */
     partnerHintCookie: { name: string; value: string; expiresAt: Date } | null;
+    /** A21-09: the attribution cookie still names an entry through somebody else; this link is the newer entry. */
+    endsEarlierEntry?: true;
   }
   /**
    * Nothing is set. liveSlug: the Live the genuine (possibly expired) link
@@ -59,7 +62,7 @@ export type LiveWatchLinkResolution =
  * registration cookie is neither read nor replaced.
  */
 export async function resolveLiveWatchLink(
-  input: { token: string | null; now?: Date },
+  input: { token: string | null; cookieHeader?: string | null; now?: Date },
   db: Database = getDb(),
 ): Promise<LiveWatchLinkResolution> {
   const now = input.now ?? new Date();
@@ -90,7 +93,7 @@ export async function resolveLiveWatchLink(
       id: true,
       live: { select: { id: true, vendorId: true, slug: true, sessionMode: true, ...SESSION_HINT_LIVE_SELECT } },
       liveSession: { select: { vendorId: true, liveId: true, startAt: true } },
-      teamAttribution: { select: { vendorId: true, promoterMembershipId: true, contentOwnerMembershipId: true } },
+      teamAttribution: { select: { vendorId: true, teamId: true, promoterMembershipId: true, contentOwnerMembershipId: true } },
     },
   });
   const live = submission?.live;
@@ -104,7 +107,9 @@ export async function resolveLiveWatchLink(
   const hintExpiresAt = hintName && session ? sessionHintExpiresAt(live, session, claim.expiresAt, now) : null;
   const lead = submission.teamAttribution;
   const partnerHintName = livePartnerHintCookieName(live.id);
-  const hasDownline = lead?.vendorId === live.vendorId && isDownlineAttribution(lead);
+  const downline = lead?.vendorId === live.vendorId && isDownlineAttribution(lead) ? lead : null;
+  const endsEarlierEntry = Boolean(downline && input.cookieHeader)
+    && await watchLinkStartsNewEntry({ vendorId: live.vendorId, liveId: live.id, cookieHeader: input.cookieHeader ?? null, now }, downline!);
   return {
     kind: "admit",
     submissionId: submission.id,
@@ -122,8 +127,9 @@ export async function resolveLiveWatchLink(
       : null,
     // Names only the registration, never the downline: attribution is read from the database.
     partnerHintCookie: partnerHintName
-      ? { name: partnerHintName, value: hasDownline ? createLivePartnerHintToken(binding) : "", expiresAt: claim.expiresAt }
+      ? { name: partnerHintName, value: downline ? createLivePartnerHintToken(binding) : "", expiresAt: claim.expiresAt }
       : null,
+    ...(endsEarlierEntry ? { endsEarlierEntry: true as const } : {}),
   };
 }
 

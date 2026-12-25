@@ -31,7 +31,7 @@ describe("GET /api/live-watch-link route layer (Q-17)", () => {
 
     const response = await open("?token=lwl1.payload.sig");
 
-    expect(mocks.resolve).toHaveBeenCalledWith({ token: "lwl1.payload.sig", now: expect.any(Date) });
+    expect(mocks.resolve).toHaveBeenCalledWith({ token: "lwl1.payload.sig", cookieHeader: null, now: expect.any(Date) });
     expect(mocks.rate).toHaveBeenCalledWith(expect.any(Request), "live-watch-link", 60, 60_000);
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe(`${APP_URL}/live/spring-live`);

@@ -3,6 +3,8 @@ import { isProductPurchasable } from "@/lib/feature-gates";
 import type { LivePartnerDestination } from "@/lib/live-partner-destination-client";
 import { resolveLivePartnerCredit } from "@/lib/live-partner-entry";
 import { publicLiveAvailabilityWhere } from "@/lib/sellable-live";
+import { isOpenlyShared } from "@/lib/team-funnel-attribution";
+import { resolveTeamFunnelLiveShareOfPromoter } from "@/lib/team-funnel-live-sharing";
 import {
   isApprovedTeamFunnelProductSlot,
   parseSafeTeamFunnelProductUrl,
@@ -61,6 +63,7 @@ export async function resolveLivePartnerDestination(input: {
     },
     select: {
       id: true,
+      sharing: { select: { accessMode: true, isEnabled: true, expiresAt: true } },
       promoter: { select: { vendorMember: { select: { user: { select: { name: true } } } } } },
       templateVersionId: true,
       templateVersion: {
@@ -82,7 +85,8 @@ export async function resolveLivePartnerDestination(input: {
   // copied from the shared template version wins over the downline's other pages.
   const entered = pages.filter((page) => page.id === attribution.sourcePageId);
   const isSharedVersion = (page: (typeof pages)[number]) => page.templateVersionId === attribution.templateVersionId;
-  const ordered = entered.length ? entered : [...pages.filter(isSharedVersion), ...pages.filter((page) => !isSharedVersion(page))];
+  const usable = entered.length ? entered : await pagesOfCreditedMember(pages, attribution.promoterMembershipId, input);
+  const ordered = [...usable.filter(isSharedVersion), ...usable.filter((page) => !isSharedVersion(page))];
 
   for (const page of ordered) {
     // Slots come lowest displayOrder first: the first usable override wins.
@@ -111,6 +115,21 @@ export async function resolveLivePartnerDestination(input: {
     }
   }
   return null;
+}
+
+/**
+ * Another member's share or referral code came with the page. Without a valid
+ * share link for this Live, that member serves viewers through openly shared
+ * pages only: anybody can combine a public page and a code, which must not
+ * reopen (or name) what the upline stopped or the member closed.
+ */
+async function pagesOfCreditedMember<Page extends { sharing: Parameters<typeof isOpenlyShared>[0] }>(
+  pages: Page[],
+  promoterMembershipId: string,
+  { vendorId, liveId, now }: { vendorId: string; liveId: string; now?: Date },
+) {
+  if (!pages.length || await resolveTeamFunnelLiveShareOfPromoter({ vendorId, liveId, promoterMembershipId, now })) return pages;
+  return pages.filter((page) => isOpenlyShared(page.sharing, now));
 }
 
 const OVERRIDE_PRODUCT_SELECT = {

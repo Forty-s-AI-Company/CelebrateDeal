@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
 import { getDb } from "@/lib/db";
-import { isCurrentClick, registrationClickCredit } from "@/lib/live-partner-entry";
+import { isCurrentClick, registrationClick } from "@/lib/live-partner-entry";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { allowsLegacyAffiliateAttribution, defaultAffiliateCode } from "@/lib/live-quota-policy";
 import {
@@ -15,6 +15,7 @@ import {
   referralCodeFromRequest,
   resolveReferral,
   resolveTeamFunnelAttribution,
+  hasNewerAttribution,
   sourcePageSlugFromRequest,
   visitorIdFromRequest,
   type TeamFunnelAttribution,
@@ -129,6 +130,7 @@ async function activeAffiliateId(vendorId: string, attribution: TeamFunnelAttrib
 }
 
 function clearAttribution(request: Request, response: NextResponse) {
+  if (hasNewerAttribution(request)) return response;
   response.cookies.set(ATTRIBUTION_COOKIE, "", { ...attributionCookieOptions(request), maxAge: 0 });
   return response;
 }
@@ -150,6 +152,8 @@ function namesSourcePage(request: Request) {
 }
 
 function stickAttribution(request: Request, response: NextResponse, clickId: string, visitorId: string) {
+  // A late retry is still a visit, but no longer the newest entry.
+  if (hasNewerAttribution(request)) return;
   try {
     response.cookies.set(ATTRIBUTION_COOKIE, encodeAttributionCookie({ clickId, visitorId, issuedAt: Date.now() }), attributionCookieOptions(request));
   } catch {
@@ -162,21 +166,22 @@ function stickAttribution(request: Request, response: NextResponse, clickId: str
  * A21-09: a registrant came back to the Live without a clue in the URL (a
  * reminder's personal watch link, or the browser that verified the e-mail).
  * The downline stored with that registration gets the click, so the checkout
- * credits the same downline the product buttons lead to. When that downline
- * no longer qualifies this is a direct entry, and the old attribution is
- * cleared like the direct-entry route does.
+ * credits the same downline the product buttons lead to. A newer entry with a
+ * clue keeps its click. When nobody qualifies this is a direct entry, and the
+ * old attribution is cleared like the direct-entry route does.
  */
 async function recordRegistrationClick(request: Request, input: z.infer<typeof AffiliateClickPayload>, quotaPolicy: unknown) {
   if (!input.liveId) return refuseClick(request, null);
-  const { attribution, affiliateId, alreadyRecorded } = await registrationClickCredit({
+  const outcome = await registrationClick({
     vendorId: input.vendorId,
     liveId: input.liveId,
     cookieHeader: request.headers.get("cookie"),
     quotaPolicy,
   });
   const response = NextResponse.json({ ok: true });
-  if (!attribution) return clearAttribution(request, response);
-  if (alreadyRecorded) return response;
+  if (outcome.kind === "clear") return clearAttribution(request, response);
+  if (outcome.kind === "keep") return response;
+  const { attribution, affiliateId } = outcome;
   const visitorId = visitorIdFromRequest(request);
   const click = await getDb().affiliateClick.create({
     data: {
@@ -203,7 +208,8 @@ export async function POST(request: Request) {
   const sameOrigin = requireSameOriginRequest(request, { requireClientHeader: true });
   if (sameOrigin) return sameOrigin;
 
-  const limited = await checkRateLimit(request, "affiliate-clicks", 60, 60_000);
+  // Per address: 300 covers a shared network whose viewers all enter as the broadcast starts.
+  const limited = await checkRateLimit(request, "affiliate-clicks", 300, 60_000);
   if (limited) return limited;
 
   const body: unknown = await readJsonBody(request);

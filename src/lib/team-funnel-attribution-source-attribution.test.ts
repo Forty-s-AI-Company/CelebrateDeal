@@ -94,8 +94,8 @@ describe("team funnel attribution source attribution", () => {
     const share = "tls1.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012";
     expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live?sourcePage=Summer-Offer"))).toBe("summer-offer");
     expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live?sourcePage=bad_slug"))).toBeNull();
-    expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live", { headers: { referer: "https://app.example.test/funnel/summer-offer" } }))).toBe("summer-offer");
-    expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live", { headers: { referer: "https://attacker.example.test/funnel/summer-offer" } }))).toBeNull();
+    expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live", { headers: { referer: "https://app.example.test/p/summer-offer" } }))).toBe("summer-offer");
+    expect(sourcePageSlugFromRequest(new Request("https://app.example.test/live", { headers: { referer: "https://attacker.example.test/p/summer-offer" } }))).toBeNull();
 
     expect(liveShareCodeFromRequest(new Request(`https://app.example.test/live?share=${share}`))).toBe(share);
     expect(liveShareCodeFromRequest(new Request("https://app.example.test/live?share=bad"))).toBeNull();

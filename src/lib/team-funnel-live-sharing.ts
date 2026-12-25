@@ -173,7 +173,6 @@ export async function resolveTeamFunnelLiveShare(input: {
 export async function resolveTeamFunnelLiveShareOfPromoter(input: {
   vendorId: string;
   liveId: string;
-  sourcePageId: string;
   promoterMembershipId: string;
   now?: Date;
 }): Promise<ResolvedTeamFunnelLiveShare | null> {

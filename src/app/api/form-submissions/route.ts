@@ -16,6 +16,7 @@ import {
   referralCodeFromRequest,
   resolveReferral,
   resolveTeamFunnelAttribution,
+  liveRoomUrlFromRequest,
   sourcePageSlugFromRequest,
   visitorIdFromRequest,
 } from "@/lib/team-funnel-attribution";
@@ -158,16 +159,17 @@ async function resolveSubmissionAttribution({
     legacyCode: legacyAffiliateEnabled && !resolvedLiveShareCode ? referralCode ?? defaultReferralCode : null,
     cookie: legacyAffiliateEnabled ? attributionCookie : null,
   });
-  const attribution = await resolveTeamFunnelAttribution({
-    vendorId,
-    liveId,
-    sourcePageSlug: resolvedLiveShareCode ? null : sourcePageSlug,
-    referral,
-    liveShareCode: resolvedLiveShareCode,
-  }) ?? (liveId && liveSlug && !resolvedLiveShareCode
-    // A21-09: the live room removes the share code from its URL, so its form relies on the signed click.
-    ? await roomRegistrationCredit(request, { vendorId, liveId, liveSlug, quotaPolicy: liveQuotaPolicy })
-    : null);
+  // A21-09: the live room removes the share code from its URL, so its form relies on the signed click.
+  const room = liveId && liveSlug && !resolvedLiveShareCode ? liveRoomUrlFromRequest(request, liveSlug) : null;
+  const attribution = room && liveId
+    ? await roomRegistrationCredit(room, { vendorId, liveId, quotaPolicy: liveQuotaPolicy, cookieHeader: request.headers.get("cookie") })
+    : await resolveTeamFunnelAttribution({
+        vendorId,
+        liveId,
+        sourcePageSlug: resolvedLiveShareCode ? null : sourcePageSlug,
+        referral,
+        liveShareCode: resolvedLiveShareCode,
+      });
   return { referral, attribution, liveShareCode: resolvedLiveShareCode };
 }
 

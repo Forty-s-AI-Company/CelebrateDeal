@@ -1186,7 +1186,7 @@ function ExternalNavigationConfirmDialog({
         <h2 id="external-navigation-title" className="text-lg font-black">{title}</h2>
         <p id="external-navigation-description" className="mt-2 text-sm leading-6 text-slate-600 [overflow-wrap:anywhere]">
           {isPartnerLink
-            ? <>你即將離開直播，前往夥伴{intent.partnerName ? `「${intent.partnerName}」` : ""}提供的商品頁：<strong className="font-bold text-slate-950">{new URL(intent.url).hostname}</strong>。商品內容與價格以該網站為準，可能和直播間顯示的不同。</>
+            ? <>你即將離開直播，前往夥伴{intent.partnerName ? <>「<bdi>{intent.partnerName}</bdi>」</> : ""}提供的商品頁。即將前往的網域：<strong data-testid="partner-destination-domain" dir="ltr" className="my-2 block rounded-md bg-slate-100 px-3 py-2 text-base font-bold text-slate-950">{new URL(intent.url).hostname}</strong>商品內容與價格以該網站為準，可能和直播間顯示的不同。</>
             : <>你即將離開直播前往「{intent.label}」。</>}
           直播已暫停，離開後直播聲音會中斷；{resumesOnCancel ? "回來後會自動接續直播目前的進度。" : "取消後請自行按播放繼續觀看。"}
         </p>
