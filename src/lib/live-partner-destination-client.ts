@@ -1,8 +1,11 @@
 import { parseSafeExternalHttpUrl } from "@/lib/external-url";
 
+const DIRECT_ENTRY_ATTRIBUTION_ENDPOINT = "/api/affiliate-attribution/direct-entry";
+
 /** The downline's own destination for one live product; the server resolves it (live-partner-destination.ts). */
 export type LivePartnerDestination =
-  | { kind: "external"; url: string }
+  /** `partnerName` is the name the downline's public promo page shows. */
+  | { kind: "external"; url: string; partnerName: string }
   | { kind: "platform"; productId: string };
 
 /** How the viewer entered the room, read from the page URL. Clues only: the server validates them. */
@@ -32,6 +35,47 @@ export function rememberLivePartnerEntry(liveId: string, entry: LivePartnerEntry
   if (hasEntryClue(entry)) enteredWith.set(liveId, entry);
 }
 
+/** The room was already opened with this entry in this document, so its click may be recorded already. */
+export function isResumedLivePartnerEntry(liveId: string, entry: LivePartnerEntry) {
+  const known = enteredWith.get(liveId);
+  return Boolean(known && known.sourcePageSlug === entry.sourcePageSlug && known.liveShareCode === entry.liveShareCode && known.referralCode === entry.referralCode);
+}
+
+const RETRY_DELAY_MS = 1_000;
+
+/** One POST, tried once more when the server was busy or could not be reached. */
+async function postOnceMore(url: string, body?: Record<string, unknown>) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CelebrateDeal-Client": "web" },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      if (response.ok) return true;
+      if (response.status < 500 && response.status !== 429) return false;
+    } catch {
+      // Not reached: try again.
+    }
+  }
+  return false;
+}
+
+/** A direct visit starts a new attribution context. */
+export function clearLiveEntryAttribution() {
+  return postOnceMore(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT);
+}
+
+/**
+ * Records how the viewer entered. When that fails, an older downline's
+ * attribution is still in the cookie while the buttons already follow the new
+ * entry, so it is cleared: no commission is better than one for the wrong person.
+ */
+export async function recordLiveEntryClick(url: string, body: Record<string, unknown>) {
+  if (!await postOnceMore(url, body)) await clearLiveEntryAttribution();
+}
+
 export function hasEntryClue(entry: LivePartnerEntry) {
   return Boolean(entry.sourcePageSlug || entry.liveShareCode || entry.referralCode);
 }
@@ -50,7 +94,8 @@ export function isReloadedPage() {
 }
 
 const ATTEMPTS = 2;
-export const LIVE_PARTNER_DESTINATION_TIMEOUT_MS = 4_000;
+/** For both attempts together: the buyer waits no longer than this. */
+const LIVE_PARTNER_DESTINATION_TIMEOUT_MS = 5_000;
 
 export function hasLivePartnerEntry(entry: LivePartnerEntry) {
   return Boolean(entry.sourcePageSlug || entry.liveShareCode);
@@ -65,9 +110,9 @@ export function hasLivePartnerEntry(entry: LivePartnerEntry) {
 export async function fetchLivePartnerDestination(
   input: { vendorId: string; liveId: string; productId: string } & LivePartnerEntry,
 ): Promise<LivePartnerDestination | null> {
-  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), LIVE_PARTNER_DESTINATION_TIMEOUT_MS);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), LIVE_PARTNER_DESTINATION_TIMEOUT_MS);
+  for (let attempt = 0; attempt < ATTEMPTS && !controller.signal.aborted; attempt += 1) {
     try {
       const response = await fetch("/api/live-product-destination", {
         method: "POST",
@@ -84,22 +129,23 @@ export async function fetchLivePartnerDestination(
           ...(input.referralCode ? { referralCode: input.referralCode } : {}),
         }),
       });
-      if (response.ok) return parseDestination(await response.json());
-      if (response.status < 500) return null;
-    } catch {
-      // Network failure or timeout: one more try, then the upline's destination.
-    } finally {
+      if (response.status >= 500) continue;
+      const destination = response.ok ? parseDestination(await response.json()) : null;
       clearTimeout(timeout);
+      return destination;
+    } catch {
+      // Network failure: one more try within the time left, then the upline's destination.
     }
   }
+  clearTimeout(timeout);
   return null;
 }
 
 function parseDestination(payload: unknown): LivePartnerDestination | null {
   const destination = (payload as { destination?: unknown } | null)?.destination;
   if (!destination || typeof destination !== "object") return null;
-  const { kind, url, productId } = destination as { kind?: unknown; url?: unknown; productId?: unknown };
+  const { kind, url, productId, partnerName } = destination as { kind?: unknown; url?: unknown; productId?: unknown; partnerName?: unknown };
   if (kind === "platform" && typeof productId === "string" && productId) return { kind, productId };
   const externalUrl = kind === "external" && typeof url === "string" ? parseSafeExternalHttpUrl(url) : null;
-  return externalUrl ? { kind: "external", url: externalUrl } : null;
+  return externalUrl ? { kind: "external", url: externalUrl, partnerName: typeof partnerName === "string" ? partnerName : "" } : null;
 }

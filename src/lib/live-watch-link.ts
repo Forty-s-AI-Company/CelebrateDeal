@@ -35,7 +35,8 @@ export type LiveWatchLinkResolution =
     /**
      * A21-09: only when a downline brought this registration in, the cookie
      * that lets the live room credit and serve this browser as that
-     * downline's viewer (live-partner-entry.ts); null otherwise.
+     * downline's viewer (live-partner-entry.ts). An empty value means nobody
+     * did: a hint left by an earlier registrant's link must be removed.
      */
     partnerHintCookie: { name: string; value: string; expiresAt: Date } | null;
   }
@@ -102,7 +103,8 @@ export async function resolveLiveWatchLink(
     : null;
   const hintExpiresAt = hintName && session ? sessionHintExpiresAt(live, session, claim.expiresAt, now) : null;
   const lead = submission.teamAttribution;
-  const partnerHintName = lead?.vendorId === live.vendorId && isDownlineAttribution(lead) ? livePartnerHintCookieName(live.id) : null;
+  const partnerHintName = livePartnerHintCookieName(live.id);
+  const hasDownline = lead?.vendorId === live.vendorId && isDownlineAttribution(lead);
   return {
     kind: "admit",
     submissionId: submission.id,
@@ -120,7 +122,7 @@ export async function resolveLiveWatchLink(
       : null,
     // Names only the registration, never the downline: attribution is read from the database.
     partnerHintCookie: partnerHintName
-      ? { name: partnerHintName, value: createLivePartnerHintToken(binding), expiresAt: claim.expiresAt }
+      ? { name: partnerHintName, value: hasDownline ? createLivePartnerHintToken(binding) : "", expiresAt: claim.expiresAt }
       : null,
   };
 }

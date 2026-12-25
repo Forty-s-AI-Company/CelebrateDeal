@@ -16,6 +16,7 @@ vi.mock("@/lib/taiwan-electronic-invoice", () => ({ reconcileElectronicInvoiceAf
 
 import { POST as directEntry } from "@/app/api/affiliate-attribution/direct-entry/route";
 import { POST as affiliateClick } from "@/app/api/affiliate-clicks/route";
+import { POST as submitForm } from "@/app/api/form-submissions/route";
 import { POST as productDestination } from "@/app/api/live-product-destination/route";
 import { GET as watchLink } from "@/app/api/live-watch-link/route";
 import { POST as admitCheckout } from "@/app/api/payments/checkout/admission/route";
@@ -25,7 +26,7 @@ import { livePartnerHintCookieName } from "@/lib/live-attendance-cookie";
 import { readLivePartnerRecords } from "@/lib/live-partner-entry";
 import { createLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
-import { ATTRIBUTION_COOKIE, recordLeadAttribution, resolveTeamFunnelAttribution } from "@/lib/team-funnel-attribution";
+import { ATTRIBUTION_COOKIE, recordLeadAttribution, resolveReferral, resolveTeamFunnelAttribution } from "@/lib/team-funnel-attribution";
 import { hashTeamFunnelLiveShareCode } from "@/lib/team-funnel-live-sharing";
 
 const db = new PrismaClient();
@@ -33,7 +34,7 @@ const ORIGIN = "http://127.0.0.1:31029";
 const buyer = { name: "合成買家", email: "partner-entry@example.test", phone: "0912345678" };
 const shipping = { recipientName: buyer.name, phone: buyer.phone, countryCode: "TW", postalCode: "100", administrativeArea: "台北市", locality: "中正區", addressLine1: "合成測試路 1 號" };
 
-type Downline = { membershipId: string; affiliateId: string; pageId: string; pageSlug: string; shareId: string; shareCode: string; productId: string };
+type Downline = { membershipId: string; affiliateId: string; code: string; pageId: string; pageSlug: string; shareId: string; shareCode: string; productId: string };
 type Clue = { sourcePage?: string; shareCode?: string; referralCode?: string };
 
 let fixture: TwoTenantFixture;
@@ -63,7 +64,7 @@ async function downline(tenant: TenantData, content: Awaited<ReturnType<typeof a
   const product = await db.product.create({ data: { vendorId: scope.vendorId, name: `${name} 的商品`, slug: randomUUID(), priceCents: 70_000, inventory: 5, fulfillmentTypeConfirmed: true, fulfillmentType: "physical" } });
   const slot = await db.teamFunnelTemplateProductSlot.findFirstOrThrow({ where: { templateVersionId: content.team.versionId } });
   await db.partnerProductSlotOverride.create({ data: { vendorId: scope.vendorId, pageId: page.id, productSlotId: slot.id, productId: product.id } });
-  return { membershipId, affiliateId: affiliate.id, pageId: page.id, pageSlug, shareId, shareCode, productId: product.id };
+  return { membershipId, affiliateId: affiliate.id, code: affiliate.code, pageId: page.id, pageSlug, shareId, shareCode, productId: product.id };
 }
 
 beforeEach(async () => {
@@ -89,7 +90,9 @@ afterEach(async () => {
 });
 afterAll(async () => db.$disconnect());
 
-const viaPage = (who: Downline): Clue => ({ sourcePage: who.pageSlug });
+/** The live link a promo page produces. A registration on the page itself has no `ref` (onPage). */
+const viaPage = (who: Downline): Clue => ({ sourcePage: who.pageSlug, referralCode: who.code });
+const onPage = (who: Downline): Clue => ({ sourcePage: who.pageSlug });
 const viaShare = (who: Downline): Clue => ({ shareCode: who.shareCode });
 
 /** One verified registration, with the attribution the registration route stores for this entry. */
@@ -99,7 +102,7 @@ async function register(clue: Clue | null, target = { vendorId, liveId, formId: 
     ...(verified ? { verificationStatus: "VERIFIED" as const, verifiedAt: new Date() } : {}),
   } });
   if (clue) {
-    const attribution = await resolveTeamFunnelAttribution({ vendorId: target.vendorId, liveId, sourcePageSlug: clue.sourcePage ?? null, liveShareCode: clue.shareCode ?? null, referral: null });
+    const attribution = await resolveTeamFunnelAttribution({ vendorId: target.vendorId, liveId, sourcePageSlug: clue.sourcePage ?? null, liveShareCode: clue.shareCode ?? null, referral: clue.referralCode ? await resolveReferral({ vendorId: target.vendorId, queryCode: clue.referralCode, cookie: null }) : null });
     if (!attribution) throw new Error("expected the registration to be attributed");
     await recordLeadAttribution(submission.id, attribution);
   }
@@ -136,12 +139,24 @@ function browser() {
       `${ORIGIN}/api/live-watch-link?token=${encodeURIComponent(createLiveWatchLinkToken({ ...target, submissionId, sessionStartAt: new Date() }))}`, { headers: { cookie: cookieHeader() } },
     ))),
     /** Enters or reloads the room; the same choices as useLivePartnerVisit. */
-    async visit(clue: Clue = {}, { reloaded = false } = {}) {
-      const { sourcePage, ...body } = clue;
+    async visit(clue: Clue = {}, { reloaded = false, resumed = false } = {}) {
+      const { sourcePage, ...rest } = clue;
+      const body = { ...rest, ...(resumed ? { resumed } : {}) };
       if (Object.keys(clue).length) return click(body, sourcePage ? `?sourcePage=${sourcePage}` : "");
       const known = await records();
       if (reloaded && known.click) return null;
       return known.registration ? click({ registration: true }) : keep(await directEntry(post("/api/affiliate-attribution/direct-entry", {})));
+    },
+    /** Registers with the form inside the room, whose URL no longer has the share code. */
+    async registerInRoom(query = "", path?: string) {
+      await db.registrationForm.update({ where: { id: fixture.a.formId }, data: { projectId: null, fields: [{ key: "name", label: "姓名", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
+      const live = await db.live.update({ where: { id: liveId }, data: { formId: fixture.a.formId }, select: { slug: true, formId: true } });
+      const email = `${randomUUID()}@example.test`;
+      const request = post("/api/form-submissions", { formId: live.formId, liveId, payload: { name: "合成觀眾", email } });
+      request.headers.set("referer", `${ORIGIN}${path ?? `/live/${live.slug}`}${query}`);
+      const response = await submitForm(request);
+      expect(response.status).toBe(200);
+      return db.formSubmission.findFirstOrThrow({ where: { email }, select: { id: true, teamAttribution: { select: { promoterMembershipId: true, contentOwnerMembershipId: true } } } });
     },
     async press(clue: Clue = {}) {
       const response = await productDestination(post("/api/live-product-destination", { vendorId, liveId, productId: fixture.a.productId, ...clue }));
@@ -164,12 +179,10 @@ function browser() {
   };
 }
 
-describe.each([["promo page", viaPage], ["live share link", viaShare]] as const)("a registrant a downline brought in through the %s", (_name, entry) => {
-  // A page entry credits the team only (as before); a share link also credits the sharer's affiliate code.
-  const affiliateOf = (who: Downline) => entry === viaShare ? who.affiliateId : null;
+describe.each([["promo page", onPage, viaPage], ["live share link", viaShare, viaShare]] as const)("a registrant a downline brought in through the %s", (_name, registeredBy, entry) => {
 
   it("on another device, through the personal watch link: button and commission name that downline", async () => {
-    const registration = await register(entry(bea));
+    const registration = await register(registeredBy(bea));
     const viewer = browser();
     const clicks = () => db.affiliateClick.count({ where: { vendorId, liveId } });
     await viewer.openWatchLink(registration);
@@ -189,17 +202,17 @@ describe.each([["promo page", viaPage], ["live share link", viaShare]] as const)
     expect(await clicks()).toBe(1);
 
     // The order carries the downline, never the registrant's identity.
-    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: affiliateOf(bea), formSubmissionId: null });
+    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: bea.affiliateId, formSubmissionId: null });
   });
 
   it("in the browser that verified the e-mail: button and commission name that downline", async () => {
-    const registration = await register(entry(bea));
+    const registration = await register(registeredBy(bea));
     const viewer = browser();
     viewer.holdRegistration(registration);
     expect(await viewer.records()).toEqual({ registration: true });
     await viewer.visit();
     expect(await viewer.press()).toBe(bea.productId);
-    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: affiliateOf(bea), formSubmissionId: registration });
+    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: bea.affiliateId, formSubmissionId: registration });
   });
 
   it("keeps the downline after a reload without the clue in the URL, from the signed attribution cookie alone", async () => {
@@ -208,7 +221,7 @@ describe.each([["promo page", viaPage], ["live share link", viaShare]] as const)
     expect(await viewer.records()).toEqual({ click: true });
     await viewer.visit({}, { reloaded: true });
     expect(await viewer.press()).toBe(bea.productId);
-    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: affiliateOf(bea), formSubmissionId: null });
+    expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: bea.affiliateId, formSubmissionId: null });
 
     // A copied cookie without the visitor it was issued to proves nothing.
     const copied = browser();
@@ -221,7 +234,7 @@ describe.each([["promo page", viaPage], ["live share link", viaShare]] as const)
 describe("conflicting evidence follows the order a checkout credits", () => {
   it("1. the verified registration in this browser wins over a new link of another downline", async () => {
     const viewer = browser();
-    viewer.holdRegistration(await register(viaPage(bea)));
+    viewer.holdRegistration(await register(onPage(bea)));
     await viewer.visit(viaShare(cal));
     expect(await viewer.press(viaShare(cal))).toBe(bea.productId);
     await viewer.visit({}, { reloaded: true });
@@ -232,7 +245,7 @@ describe("conflicting evidence follows the order a checkout credits", () => {
 
   it("2. without that registration, a new link in the URL wins over an earlier click and a watch link", async () => {
     const viewer = browser();
-    await viewer.openWatchLink(await register(viaPage(bea)));
+    await viewer.openWatchLink(await register(onPage(bea)));
     await viewer.visit();
     await viewer.visit(viaShare(cal));
     expect(await viewer.press(viaShare(cal))).toBe(cal.productId);
@@ -245,16 +258,17 @@ describe("conflicting evidence follows the order a checkout credits", () => {
   it("4. opening the personal watch link later is the newest entry again", async () => {
     const viewer = browser();
     await viewer.visit(viaShare(cal));
-    await viewer.openWatchLink(await register(viaPage(bea)));
+    await viewer.openWatchLink(await register(onPage(bea)));
     await viewer.visit();
     expect(await viewer.press()).toBe(bea.productId);
-    expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: null });
+    // Decided in the review of A21-09: a page registration has no code, but earns what the page's own link earns.
+    expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
   });
 
   it("uses the upline's link when the sale would be credited to a registration of another live", async () => {
     const viewer = browser();
     // Registered for the vendor's other live through bea, now watching this one through cal.
-    viewer.holdRegistration(await register(viaPage(bea), { vendorId, liveId: fixture.a.liveId, formId: fixture.a.formId }));
+    viewer.holdRegistration(await register(onPage(bea), { vendorId, liveId: fixture.a.liveId, formId: fixture.a.formId }));
     expect(await viewer.records()).toEqual({});
     expect(await viewer.press()).toBeNull();
     expect(await viewer.press(viaShare(cal))).toBeNull();
@@ -273,8 +287,141 @@ describe("conflicting evidence follows the order a checkout credits", () => {
 
   it("does not combine a watch link with a plain referral code the sale is credited to", async () => {
     const viewer = browser();
-    await viewer.openWatchLink(await register(viaPage(bea)));
+    await viewer.openWatchLink(await register(onPage(bea)));
     expect(await viewer.press({ referralCode: "SOMEONE" })).toBeNull();
+  });
+});
+
+describe("the affiliate commission of a registration without a referral code", () => {
+  const boughtFromReminder = async () => {
+    const viewer = browser();
+    await viewer.openWatchLink(await register(onPage(bea)));
+    await viewer.visit();
+    return viewer.buy(bea.productId);
+  };
+
+  it("is what the downline's own promo link earns, and nothing without a bound active affiliate", async () => {
+    const direct = browser();
+    await direct.visit(viaPage(bea));
+    expect(await direct.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+    expect(await boughtFromReminder()).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+    const click = await db.affiliateClick.findFirstOrThrow({ where: { vendorId, liveId }, orderBy: { createdAt: "desc" } });
+    expect(click).toMatchObject({ affiliateId: bea.affiliateId, referralCode: bea.code });
+
+    await db.affiliate.update({ where: { id: bea.affiliateId }, data: { isActive: false } });
+    expect(await boughtFromReminder()).toMatchObject({ team: bea.membershipId, affiliate: null });
+    // The checkout checks again; the click itself must not name a stopped affiliate either.
+    expect(await db.affiliateClick.findFirstOrThrow({ where: { vendorId, liveId }, orderBy: { createdAt: "desc" } })).toMatchObject({ affiliateId: null, referralCode: null });
+    await db.affiliate.update({ where: { id: bea.affiliateId }, data: { isActive: true } });
+    await db.teamMembership.update({ where: { id: bea.membershipId }, data: { affiliateId: null } });
+    expect(await boughtFromReminder()).toMatchObject({ team: bea.membershipId, affiliate: null });
+  });
+
+  it("goes to the affiliate bound now, also when an earlier click had none", async () => {
+    await db.teamMembership.update({ where: { id: bea.membershipId }, data: { affiliateId: null } });
+    const viewer = browser();
+    const registration = await register(onPage(bea));
+    await viewer.openWatchLink(registration);
+    await viewer.visit();
+    await db.teamMembership.update({ where: { id: bea.membershipId }, data: { affiliateId: bea.affiliateId } });
+    await viewer.openWatchLink(registration);
+    await viewer.visit();
+    expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+  });
+
+  it("stays off where the live has affiliate codes switched off, like the promo link", async () => {
+    await db.live.update({ where: { id: liveId }, data: { quotaPolicy: { affiliateMode: "disabled" } } });
+    const direct = browser();
+    await direct.visit(viaPage(bea));
+    expect(await direct.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: null });
+    expect(await boughtFromReminder()).toMatchObject({ team: bea.membershipId, affiliate: null });
+    expect(await db.affiliateClick.findFirstOrThrow({ where: { vendorId, liveId }, orderBy: { createdAt: "desc" } })).toMatchObject({ affiliateId: null, referralCode: null });
+  });
+});
+
+describe("a member's code on another member's public page", () => {
+  /** The upline's page, carrying cal's code: the sale is cal's, so the button is cal's too. */
+  async function withCalsCode(): Promise<Clue> {
+    const page = await db.partnerFunnelPage.findFirstOrThrow({ where: { vendorId, liveId, promoterMembershipId: fixture.a.ownerTeamMembershipId } });
+    await db.partnerFunnelPageShareSetting.update({ where: { pageId: page.id }, data: { accessMode: "PUBLIC", tokenHash: null, isEnabled: true } });
+    return { sourcePage: page.slug, referralCode: cal.code };
+  }
+
+  it("leads to the same downline from the original URL, after a reload and from the reminder", async () => {
+    const clue = await withCalsCode();
+    // cal never had a share link for this live, so the record can only come from the code.
+    await db.partnerLiveShare.delete({ where: { id: cal.shareId } });
+    const viewer = browser();
+    await viewer.visit(clue);
+    expect(await viewer.press(clue)).toBe(cal.productId);
+    await viewer.visit({}, { reloaded: true });
+    expect(await viewer.press()).toBe(cal.productId);
+
+    const reminded = browser();
+    await reminded.openWatchLink(await register(clue));
+    await reminded.visit();
+    expect(await reminded.press()).toBe(cal.productId);
+    expect(await reminded.buy(cal.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("does not bring a stopped share link back to life", async () => {
+    const clue = await withCalsCode();
+    await db.partnerLiveShare.update({ where: { id: cal.shareId }, data: { isEnabled: false } });
+    const viewer = browser();
+    viewer.holdRegistration(await register(clue));
+    await viewer.visit();
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
+    expect(await viewer.press()).toBeNull();
+  });
+
+  it("gives nobody once the code no longer names the recorded member", async () => {
+    // Recorded for cal on bea's page; without the code the page would resolve to bea.
+    await db.partnerLiveShare.delete({ where: { id: cal.shareId } });
+    const viewer = browser();
+    viewer.holdRegistration(await register({ sourcePage: bea.pageSlug, referralCode: cal.code }));
+    expect(await viewer.press()).toBe(cal.productId);
+    await db.affiliate.update({ where: { id: cal.affiliateId }, data: { isActive: false } });
+    expect(await viewer.press()).toBeNull();
+  });
+});
+
+describe("registering inside the room", () => {
+  it("stores the downline of the share link after a reload, from the signed click", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(bea));
+    await viewer.visit({}, { reloaded: true });
+    const registration = await viewer.registerInRoom();
+    expect(registration.teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+
+    // The lead is what the reminder link of another device relies on.
+    await db.formSubmission.update({ where: { id: registration.id }, data: { verificationStatus: "VERIFIED", verifiedAt: new Date() } });
+    const other = browser();
+    await other.openWatchLink(registration.id);
+    await other.visit();
+    expect(await other.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+  });
+
+  it("follows the room's URL first: the promo page still in it, not an older click", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(cal));
+    expect((await viewer.registerInRoom(`?sourcePage=${bea.pageSlug}`)).teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+    // A closed page is final: the older click does not take its place.
+    await db.partnerFunnelPageShareSetting.update({ where: { pageId: bea.pageId }, data: { isEnabled: false } });
+    expect((await viewer.registerInRoom(`?sourcePage=${bea.pageSlug}`)).teamAttribution).toBeNull();
+  });
+
+  it("trusts only a click that still counts, and only in the room", async () => {
+    expect((await browser().registerInRoom()).teamAttribution).toBeNull();
+    const viewer = browser();
+    await viewer.visit(viaShare(bea));
+    // Other pages with this form do not start a new attribution context, so an old click must not decide there.
+    expect((await viewer.registerInRoom("", "/forms/any")).teamAttribution).toBeNull();
+    expect((await viewer.registerInRoom("", "/live/another-room")).teamAttribution).toBeNull();
+    const forged = browser();
+    forged.jar.set(ATTRIBUTION_COOKIE, `${viewer.jar.get(ATTRIBUTION_COOKIE)!.slice(0, -4)}AAAA`);
+    expect((await forged.registerInRoom()).teamAttribution).toBeNull();
+    await db.partnerLiveShare.update({ where: { id: bea.shareId }, data: { isEnabled: false } });
+    expect((await viewer.registerInRoom()).teamAttribution).toBeNull();
   });
 });
 
@@ -293,14 +440,14 @@ describe("evidence that no longer counts leads to the upline's link", () => {
   };
 
   it("when the downline left or was deactivated", async () => {
-    const [page, share] = [await evidence(viaPage), await evidence(viaShare)];
+    const [page, share] = [await evidence(onPage), await evidence(viaShare)];
     await db.teamMembership.update({ where: { id: bea.membershipId }, data: { status: "INACTIVE", leftAt: new Date() } });
     await page();
     await share();
   });
 
   it("when the page stopped sharing", async () => {
-    const stopped = await evidence(viaPage);
+    const stopped = await evidence(onPage);
     await db.partnerFunnelPageShareSetting.update({ where: { pageId: bea.pageId }, data: { isEnabled: false } });
     await stopped();
   });
@@ -314,7 +461,7 @@ describe("evidence that no longer counts leads to the upline's link", () => {
   });
 
   it("when the live moved to another team", async () => {
-    const [page, share] = [await evidence(viaPage), await evidence(viaShare)];
+    const [page, share] = [await evidence(onPage), await evidence(viaShare)];
     const other = await db.salesTeam.create({ data: { vendorId, name: "Other team", slug: randomUUID() } });
     await db.live.update({ where: { id: liveId }, data: { teamId: other.id, seminarOwnerMembershipId: null } });
     await page();
@@ -329,19 +476,101 @@ describe("evidence that no longer counts leads to the upline's link", () => {
     expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
 
     await viewer.visit(viaShare(cal));
-    await viewer.openWatchLink(await register(viaPage(bea)));
+    await viewer.openWatchLink(await register(onPage(bea)));
     await db.partnerFunnelPageShareSetting.update({ where: { pageId: bea.pageId }, data: { isEnabled: false } });
     await viewer.visit();
     expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
     expect(await viewer.press()).toBeNull();
   });
+
+  it.each<[string, () => Promise<Clue>]>([
+    ["a share code cut off by a messenger", async () => ({ shareCode: bea.shareCode.slice(0, 20) })],
+    ["a promo page that stopped sharing", async () => {
+      await db.partnerFunnelPageShareSetting.update({ where: { pageId: bea.pageId }, data: { isEnabled: false } });
+      return onPage(bea);
+    }],
+  ])("%s never leaves the sale with an earlier downline", async (_name, prepare) => {
+    const viewer = browser();
+    await viewer.visit(viaShare(cal));
+    await viewer.visit(await prepare());
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: null, affiliate: null });
+  });
+
+  it("when the registration behind the cookie is not verified", async () => {
+    const registration = await register(onPage(bea));
+    const [linked, held] = [browser(), browser()];
+    await linked.openWatchLink(registration);
+    held.holdRegistration(registration);
+    await db.formSubmission.update({ where: { id: registration }, data: { verificationStatus: "UNVERIFIED", verifiedAt: null } });
+    for (const viewer of [linked, held]) {
+      expect(await viewer.records()).toEqual({});
+      expect(await viewer.press()).toBeNull();
+    }
+  });
 });
 
 describe("whose evidence it is", () => {
+  it("forgets the previous registrant's downline when somebody else uses the browser", async () => {
+    const hint = livePartnerHintCookieName(liveId)!;
+    const viewer = browser();
+    await viewer.openWatchLink(await register(onPage(bea)));
+    expect(viewer.jar.has(hint)).toBe(true);
+    // The next person's own link: registered directly.
+    await viewer.openWatchLink(await register(null));
+    expect(viewer.jar.has(hint)).toBe(false);
+    await viewer.visit();
+    expect(await viewer.press()).toBeNull();
+
+    // Or the next person registers here, without a downline, while the hint is still there.
+    await viewer.openWatchLink(await register(onPage(bea)));
+    const own = await register(null);
+    viewer.holdRegistration(own);
+    expect(await viewer.records()).toEqual({});
+    await viewer.visit();
+    expect(await viewer.press()).toBeNull();
+    expect(await viewer.buy(fixture.a.productId)).toEqual({ team: null, affiliate: null, formSubmissionId: own });
+  });
+
+  it("counts a click for its own live only, and not one the upline brought in", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(bea));
+    const elsewhere = { vendorId, liveId: fixture.a.liveId, cookieHeader: [...viewer.jar].map(([name, value]) => `${name}=${value}`).join("; ") };
+    expect(await readLivePartnerRecords(elsewhere)).toEqual({});
+
+    const upline = await db.partnerFunnelPage.findFirstOrThrow({ where: { vendorId, liveId, promoterMembershipId: fixture.a.ownerTeamMembershipId } });
+    await db.partnerFunnelPageShareSetting.update({ where: { pageId: upline.id }, data: { accessMode: "PUBLIC", tokenHash: null, isEnabled: true } });
+    await viewer.visit({ sourcePage: upline.slug });
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(true);
+    expect(await viewer.records()).toEqual({});
+  });
+
+  it("counts an entry reopened inside the same document once, and any other entry again", async () => {
+    const clicks = () => db.affiliateClick.count({ where: { vendorId, liveId } });
+    const viewer = browser();
+    for (const entry of [viaShare(bea), viaPage(bea)]) {
+      const before = await clicks();
+      await viewer.visit(entry);
+      await viewer.visit(entry, { resumed: true });
+      expect(await clicks()).toBe(before + 1);
+      // Opening the link again is a new visit and counts, as it always did.
+      await viewer.visit(entry);
+      expect(await clicks()).toBe(before + 2);
+    }
+    // The same downline through another page is another entry (the last one was the downline's own page).
+    const before = await clicks();
+    await viewer.visit(viaShare(bea), { resumed: true });
+    expect(await clicks()).toBe(before + 1);
+    // Another downline's click came in between: the reopened room must win the sale back.
+    await viewer.visit(viaShare(cal));
+    await viewer.visit(viaShare(bea), { resumed: true });
+    expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+  });
+
   it("sets no downline cookie for a registrant the upline registered, or an unverified one", async () => {
     const viewer = browser();
     await viewer.openWatchLink(await register(null));
-    await viewer.openWatchLink(await register(viaPage(bea), undefined, false));
+    await viewer.openWatchLink(await register(onPage(bea), undefined, false));
     // The upline's own page: no downline brought the viewer in, so the room has nothing to ask.
     const ownPage = await db.partnerFunnelPage.findFirstOrThrow({ where: { vendorId, liveId, promoterMembershipId: fixture.a.ownerTeamMembershipId } });
     await db.partnerFunnelPageShareSetting.update({ where: { pageId: ownPage.id }, data: { accessMode: "PUBLIC", tokenHash: null } });
@@ -353,7 +582,7 @@ describe("whose evidence it is", () => {
   });
 
   it("answers with the downline's product only: no name, e-mail or registration of the link's owner", async () => {
-    const registration = await register(viaPage(bea));
+    const registration = await register(onPage(bea));
     const viewer = browser();
     const opened = await viewer.openWatchLink(registration);
     expect(opened.headers.get("location")).not.toMatch(/token|sourcePage|share|ref=/u);
@@ -379,7 +608,7 @@ describe("whose evidence it is", () => {
     expect(await other.press()).toBeNull();
 
     const viewer = browser();
-    const registration = await register(viaPage(bea));
+    const registration = await register(onPage(bea));
     await viewer.openWatchLink(registration);
     await db.formSubmission.delete({ where: { id: registration } });
     expect(await viewer.records()).toEqual({});

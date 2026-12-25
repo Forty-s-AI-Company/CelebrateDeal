@@ -888,6 +888,7 @@ describe("team lead attribution", () => {
       },
       select: {
         id: true,
+        slug: true,
         title: true,
         quotaPolicy: true,
         sessionMode: true,

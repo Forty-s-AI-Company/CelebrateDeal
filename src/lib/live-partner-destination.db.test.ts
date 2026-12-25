@@ -93,7 +93,7 @@ afterAll(async () => db.$disconnect());
 describe.each(entries)("downline destination through the %s", (_name, enter) => {
   it("leads to the downline's own external link or platform product", async () => {
     const override = await setOverride(a, { overrideUrl: PARTNER_URL });
-    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
 
     await db.partnerProductSlotOverride.update({ where: { id: override.id }, data: { overrideUrl: null, productId: a.ownProductId } });
     expect(await destination(enter(a))).toEqual({ kind: "platform", productId: a.ownProductId });
@@ -130,12 +130,12 @@ describe.each(entries)("downline destination through the %s", (_name, enter) => 
     await setOverride(a, { overrideUrl: "https://last.example.test/" }, last.id);
     const middleOverride = await setOverride(a, { overrideUrl: "https://middle.example.test/" }, middle.id);
     const first = await setOverride(a, { overrideUrl: "ftp://unsafe.example.test/" });
-    expect(await destination(enter(a))).toEqual({ kind: "external", url: "https://middle.example.test/" });
+    expect(await destination(enter(a))).toEqual({ kind: "external", url: "https://middle.example.test/", partnerName: expect.any(String) });
 
     await db.partnerProductSlotOverride.update({ where: { id: first.id }, data: { overrideUrl: PARTNER_URL } });
-    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
     await db.partnerProductSlotOverride.deleteMany({ where: { id: { in: [first.id, middleOverride.id] } } });
-    expect(await destination(enter(a))).toEqual({ kind: "external", url: "https://last.example.test/" });
+    expect(await destination(enter(a))).toEqual({ kind: "external", url: "https://last.example.test/", partnerName: expect.any(String) });
   });
 
   it("answers only for a product of this live and this vendor", async () => {
@@ -164,7 +164,7 @@ describe.each(entries)("downline destination through the %s", (_name, enter) => 
     await db.live.update({ where: live, data: { status: "ended", replayEnabled: false } });
     expect(await destination(enter(a))).toBeNull();
     await db.live.update({ where: live, data: { replayEnabled: true } });
-    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(enter(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
 
     await db.vendor.update({ where: { id: a.vendor.id }, data: { suspendedAt: new Date(), suspendedReason: "合成" } });
     expect(await destination(enter(a))).toBeNull();
@@ -196,7 +196,7 @@ describe("downline destination: entry evidence", () => {
   it("stops when the share code was revoked, replaced or expired, even with a valid page beside it", async () => {
     const share = { where: { id: a.c.team.liveShareId } };
     const both = { ...viaShare(a), sourcePageSlug: a.pageSlug };
-    expect(await destination(both)).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(both)).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
     await db.partnerLiveShare.update({ ...share, data: { isEnabled: false } });
     expect(await destination(both)).toBeNull();
     await db.partnerLiveShare.update({ ...share, data: { isEnabled: true, expiresAt: new Date(Date.now() - 1_000) } });
@@ -205,12 +205,53 @@ describe("downline destination: entry evidence", () => {
     expect(await destination(both)).toBeNull();
   });
 
-  it("does not send a sale credited to another member to the page owner's link", async () => {
+  it("follows the member the sale is credited to, never the page owner beside another member's code", async () => {
     const code = `REF${randomUUID().slice(0, 8).toUpperCase()}`;
     await db.teamMembership.update({ where: { id: a.ownerTeamMembershipId }, data: { affiliateId: a.affiliateId } });
     await db.affiliate.update({ where: { id: a.affiliateId }, data: { isActive: true, code } });
     expect(await destination({ ...viaPage(a), referralCode: code })).toBeNull();
-    expect(await destination({ ...viaPage(a), referralCode: "UNKNOWN" })).toEqual({ kind: "external", url: PARTNER_URL });
+    // That member's own page for this live decides, as it does for a share link.
+    await db.partnerProductSlotOverride.create({ data: { vendorId: a.vendor.id, pageId: a.c.team.sourcePageId, productSlotId: a.slotId, overrideUrl: "https://credited.example.test/" } });
+    expect(await destination({ ...viaPage(a), referralCode: code })).toEqual({ kind: "external", url: "https://credited.example.test/", partnerName: expect.any(String) });
+    expect(await destination({ ...viaPage(a), referralCode: "UNKNOWN" })).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
+  });
+
+  it("chooses among several pages of the same downline: the page entered, else the shared version of this live", async () => {
+    const extra = async (liveId: string, versionNumber: number, overrideUrl: string) => {
+      const { id: templateVersionId } = await newVersion(versionNumber);
+      const { id: productSlotId } = await db.teamFunnelTemplateProductSlot.create({ data: { vendorId: a.vendor.id, templateVersionId, productId: a.productId, slotKey: "main_product", displayOrder: 0 } });
+      return db.partnerFunnelPage.create({ data: {
+      vendorId: a.vendor.id, teamId: a.teamId, templateVersionId, liveId, slug: `extra-${randomUUID()}`,
+      promoterMembershipId: a.supportTeamMembershipId, contentOwnerMembershipId: a.ownerTeamMembershipId, headline: "另一頁", ctaLabel: "報名",
+      sharing: { create: { accessMode: "PUBLIC", isEnabled: true } },
+      productOverrides: { create: { productSlotId, overrideUrl } },
+      } });
+    };
+    // Both are newer than the first page.
+    const newer = await extra(a.c.team.liveId, 2, "https://newer-version.example.test/");
+    await extra(a.liveId, 3, "https://other-live.example.test/");
+    expect(await destination(viaPage(a))).toMatchObject({ url: PARTNER_URL });
+    expect(await destination({ ...none, sourcePageSlug: newer.slug })).toMatchObject({ url: "https://newer-version.example.test/" });
+    expect(await destination(viaShare(a))).toMatchObject({ url: PARTNER_URL });
+    // The entered page is final, also when it sets nothing itself.
+    await db.partnerProductSlotOverride.deleteMany({ where: { pageId: a.pageId } });
+    expect(await destination(viaPage(a))).toBeNull();
+    // A share link names no page of the downline: another page of this live may answer, never one of another live.
+    expect(await destination(viaShare(a))).toMatchObject({ url: "https://newer-version.example.test/" });
+    await db.partnerFunnelPage.delete({ where: { id: newer.id } });
+    expect(await destination(viaShare(a))).toBeNull();
+  });
+
+  it("answers only for a product shown in this live, although its slot has a setting", async () => {
+    expect(await destination(viaPage(a))).toMatchObject({ url: PARTNER_URL });
+    await db.liveProduct.deleteMany({ where: { liveId: a.c.team.liveId, productId: a.productId } });
+    expect(await destination(viaPage(a))).toBeNull();
+    expect(await destination(viaShare(a))).toBeNull();
+  });
+
+  it("names the partner of an external link as the promo page does", async () => {
+    const { vendorMember } = await db.teamMembership.findUniqueOrThrow({ where: { id: a.supportTeamMembershipId }, select: { vendorMember: { select: { user: { select: { name: true } } } } } });
+    expect(await destination(viaShare(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: vendorMember.user.name });
   });
 
   it("never takes another member's setting", async () => {
@@ -248,12 +289,12 @@ describe("downline destination: prices and locks", () => {
       teamId: a.teamId, pageId: a.pageId, headline: "想改的標題", subheadline: "", body: "", ctaLabel: "加入", ctaUrl: "", product_main_product: "", url_main_product: url,
     }));
     expect(await save(PARTNER_URL)).toMatchObject({ status: "success" });
-    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
     expect((await db.partnerFunnelPage.findUniqueOrThrow({ where: { id: a.pageId } })).headline).toBe("下線標題");
     // The stored lock itself is not rewritten.
     expect(await db.teamFunnelTemplateFieldLock.count({ where: { templateVersionId: a.c.team.versionId } })).toBe(2);
     expect(await save("javascript:alert(1)")).toMatchObject({ status: "error" });
-    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
   });
 
   it("saves a page whose other slots stay empty, and clears a setting back to the upline's destination", async () => {
@@ -269,17 +310,17 @@ describe("downline destination: prices and locks", () => {
       teamId: a.teamId, pageId: a.pageId, headline: "標題", ctaLabel: "加入", product_main_product: "", url_main_product: url, product_consultation: "", url_consultation: "",
     }));
     expect(await save(PARTNER_URL)).toMatchObject({ status: "success" });
-    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL });
+    expect(await destination(viaPage(a))).toEqual({ kind: "external", url: PARTNER_URL, partnerName: expect.any(String) });
     expect(await save("")).toMatchObject({ status: "success" });
     expect(await destination(viaPage(a))).toBeNull();
     expect(await db.partnerProductSlotOverride.findMany({ where: { vendorId: a.vendor.id }, select: { id: true } })).toEqual([{ id: others.id }]);
   });
 });
 
-function newVersion() {
+function newVersion(version = 2) {
   return db.teamFunnelTemplateVersion.create({
     data: {
-      vendorId: a.vendor.id, teamId: a.teamId, templateId: a.c.team.templateId, version: 2, headline: "v2", ctaLabel: "立即報名",
+      vendorId: a.vendor.id, teamId: a.teamId, templateId: a.c.team.templateId, version, headline: "v2", ctaLabel: "立即報名",
       contentOwnerMembershipId: a.ownerTeamMembershipId, createdByMemberId: a.actors.owner.member.id,
     },
   });

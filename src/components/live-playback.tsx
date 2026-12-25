@@ -23,11 +23,14 @@ import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timelin
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
 import { useLiveProductPush } from "@/components/use-live-product-push";
 import {
+  clearLiveEntryAttribution,
   fetchLivePartnerDestination,
   hasEntryClue,
   hasLivePartnerEntry,
   isReloadedPage,
+  isResumedLivePartnerEntry,
   readLivePartnerEntry,
+  recordLiveEntryClick,
   rememberLivePartnerEntry,
   type LivePartnerEntry,
   type LivePartnerRecords,
@@ -62,7 +65,6 @@ const clientHeaders = {
   "X-CelebrateDeal-Client": "web",
 };
 
-export const DIRECT_ENTRY_ATTRIBUTION_ENDPOINT = "/api/affiliate-attribution/direct-entry";
 
 const playbackPanels = [
   { key: "chat", label: "聊天", Icon: MessageCircle },
@@ -1035,15 +1037,12 @@ export async function requestCheckout({
   return true;
 }
 
-function DirectEntryAttributionReset({ playable, startsDirectEntry }: { playable: boolean; startsDirectEntry: boolean }) {
-  const enabled = playable && startsDirectEntry;
+/** Sent when the page opens, not when the broadcast starts: a reload of the waiting room would keep the old attribution. */
+function DirectEntryAttributionReset({ startsDirectEntry }: { startsDirectEntry: boolean }) {
   useEffect(() => {
-    if (!enabled || typeof window === "undefined" || !shouldResetAffiliateAttribution(window.location.search)) return;
-    void fetch(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT, {
-      method: "POST",
-      headers: clientHeaders,
-    }).catch(() => undefined);
-  }, [enabled]);
+    if (!startsDirectEntry || typeof window === "undefined" || !shouldResetAffiliateAttribution(window.location.search)) return;
+    void clearLiveEntryAttribution();
+  }, [startsDirectEntry]);
 
   return null;
 }
@@ -1067,7 +1066,8 @@ type LiveInteractionEvent = LivePageData["interactionEvents"][number];
 type LiveProduct = LivePageData["products"][number];
 type SpotlightCardState = "expanded" | "minimized" | "dismissed";
 type ExternalNavigationIntent =
-  | { kind: "product"; productId: string; label: string; url: string }
+  /** `partnerName` is set when the link is a downline's own instead of the upline's. */
+  | { kind: "product"; productId: string; label: string; url: string; partnerName?: string }
   | { kind: "cta"; label: string; url: string };
 
 function resolveProductSpotlight(products: LiveProduct[], triggeredEvents: LiveInteractionEvent[]) {
@@ -1177,14 +1177,18 @@ function ExternalNavigationConfirmDialog({
   }, [intent, isConfirming, onCancel]);
   if (!intent) return null;
   const title = intent.kind === "product" ? "前往外部商品頁？" : "開啟外部連結？";
+  const isPartnerLink = intent.kind === "product" && intent.partnerName !== undefined;
   return (
     <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-4" role="dialog" aria-modal="true"
       onClick={(event) => { if (event.target === event.currentTarget && !isConfirming) onCancel(); }}
       aria-labelledby="external-navigation-title" aria-describedby="external-navigation-description">
       <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-slate-950 shadow-2xl">
         <h2 id="external-navigation-title" className="text-lg font-black">{title}</h2>
-        <p id="external-navigation-description" className="mt-2 text-sm leading-6 text-slate-600">
-          你即將離開直播前往「{intent.label}」。直播已暫停，離開後直播聲音會中斷；{resumesOnCancel ? "回來後會自動接續直播目前的進度。" : "取消後請自行按播放繼續觀看。"}
+        <p id="external-navigation-description" className="mt-2 text-sm leading-6 text-slate-600 [overflow-wrap:anywhere]">
+          {isPartnerLink
+            ? <>你即將離開直播，前往夥伴{intent.partnerName ? `「${intent.partnerName}」` : ""}提供的商品頁：<strong className="font-bold text-slate-950">{new URL(intent.url).hostname}</strong>。商品內容與價格以該網站為準，可能和直播間顯示的不同。</>
+            : <>你即將離開直播前往「{intent.label}」。</>}
+          直播已暫停，離開後直播聲音會中斷；{resumesOnCancel ? "回來後會自動接續直播目前的進度。" : "取消後請自行按播放繼續觀看。"}
         </p>
         <div className="mt-5 grid grid-cols-2 gap-3">
           <button ref={cancelButtonRef} type="button" onClick={onCancel} disabled={isConfirming} className="min-h-11 rounded-xl border border-slate-300 bg-white px-4 text-sm font-black disabled:opacity-60">
@@ -1561,11 +1565,14 @@ function useLivePartnerVisit(live: Pick<LivePageData, "id" | "partnerRecords">) 
   const entry = useMemo(() => readLivePartnerEntry(live.id), [live.id]);
   const reloaded = useMemo(() => isReloadedPage(), []);
   useEffect(() => rememberLivePartnerEntry(live.id, entry), [entry, live.id]);
+  // Decided before this entry is remembered: only a second visit in this document is a resumed one.
+  const resumed = useMemo(() => isResumedLivePartnerEntry(live.id, entry), [entry, live.id]);
   const hasClue = hasEntryClue(entry);
   const keepsClick = !hasClue && reloaded && live.partnerRecords?.click === true;
   const registered = live.partnerRecords?.registration === true;
   return {
     entry,
+    resumed,
     /** The registration gives the click; an earlier entry of this visit stays when the page was only reloaded. */
     recordsRegistration: registered && !hasClue && !keepsClick,
     startsDirectEntry: !hasClue && !keepsClick && !registered,
@@ -1977,7 +1984,6 @@ function useExternalNavigationIntent({
       partnerLookup.abandon();
       return completeProductCheckout(product, undefined, flashSaleRunId);
     }
-    let externalUrl = product.checkoutUrl;
     // 直播按鈕會在查詢期間停用而失去焦點，先記住它，留在直播時才能還原。
     const trigger = focusedElement();
     if (partnerVisit.asksDestination) {
@@ -1987,10 +1993,13 @@ function useExternalNavigationIntent({
         onPartnerCheckout?.(lookup.destination.productId);
         return completeProductCheckout(product, undefined, undefined, lookup.destination.productId);
       }
-      if (lookup.destination) externalUrl = lookup.destination.url;
+      if (lookup.destination) {
+        const { url, partnerName } = lookup.destination;
+        return openIntent({ kind: "product", productId: product.id, label: product.name, url, partnerName }, trigger);
+      }
     }
-    if (!externalUrl) return completeProductCheckout(product);
-    const checkoutUrl = parseSafeExternalHttpUrl(externalUrl);
+    if (!product.checkoutUrl) return completeProductCheckout(product);
+    const checkoutUrl = parseSafeExternalHttpUrl(product.checkoutUrl);
     if (!checkoutUrl) return setCheckoutError("目前無法完成結帳，請稍後再試。");
     openIntent({ kind: "product", productId: product.id, label: product.name, url: checkoutUrl }, trigger);
   }
@@ -2056,7 +2065,7 @@ function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, partnerVisit 
   visitorId: string;
   partnerVisit: ReturnType<typeof useLivePartnerVisit>;
 }) {
-  const { entry: { referralCode, sourcePageSlug, liveShareCode }, recordsRegistration } = partnerVisit;
+  const { entry: { referralCode, sourcePageSlug, liveShareCode }, recordsRegistration, resumed } = partnerVisit;
   // The share code is gone from the URL at once, so its click cannot wait for
   // the broadcast: a viewer reloading the waiting room would lose it.
   const recordsClick = Boolean(liveShareCode || (admitted && (referralCode || sourcePageSlug || recordsRegistration)));
@@ -2071,20 +2080,17 @@ function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, partnerVisit 
   }, [admitted, live.id, live.slug, live.vendorId]);
   useEffect(() => {
     if (!recordsClick || typeof window === "undefined") return;
-    void fetch(affiliateClickEndpoint(sourcePageSlug), {
-      method: "POST",
-      headers: clientHeaders,
-      body: JSON.stringify({
-        liveId: live.id,
-        vendorId: live.vendorId,
-        visitorId,
-        ...(referralCode ? { referralCode } : {}),
-        ...(liveShareCode ? { shareCode: liveShareCode } : {}),
-        ...(recordsRegistration ? { registration: true } : {}),
-        landingPath: `${window.location.pathname}${window.location.search}`,
-      }),
+    void recordLiveEntryClick(affiliateClickEndpoint(sourcePageSlug), {
+      liveId: live.id,
+      vendorId: live.vendorId,
+      visitorId,
+      ...(referralCode ? { referralCode } : {}),
+      ...(liveShareCode ? { shareCode: liveShareCode } : {}),
+      ...(recordsRegistration ? { registration: true } : {}),
+      ...(resumed ? { resumed: true } : {}),
+      landingPath: `${window.location.pathname}${window.location.search}`,
     });
-  }, [live.id, live.vendorId, liveShareCode, recordsClick, recordsRegistration, referralCode, sourcePageSlug, visitorId]);
+  }, [live.id, live.vendorId, liveShareCode, recordsClick, recordsRegistration, referralCode, resumed, sourcePageSlug, visitorId]);
 }
 
 /**
@@ -2387,7 +2393,7 @@ export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; 
         obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.intent !== null)}
         enabled={canUseLiveAdvancedInteractions(isPlayableRuntime, admissionStatus, live.admissionRequired)}
       />
-      <DirectEntryAttributionReset playable={isPlayableRuntime} startsDirectEntry={partnerVisit.startsDirectEntry} />
+      <DirectEntryAttributionReset startsDirectEntry={partnerVisit.startsDirectEntry} />
       <LiveShareUrlCleanup liveShareCode={liveShareCode} />
       <section className={playbackSectionClass(isCheckoutOverlay, isPlayableRuntime)}>
         <div

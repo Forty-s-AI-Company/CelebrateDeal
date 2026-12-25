@@ -47,25 +47,21 @@ export async function resolveLivePartnerDestination(input: {
   });
   if (!live) return null;
 
-  const credit = await resolveLivePartnerCredit({ ...input, quotaPolicy: live.quotaPolicy });
-  if (!credit) return null;
-  const { attribution } = credit;
+  const attribution = await resolveLivePartnerCredit({ ...input, quotaPolicy: live.quotaPolicy });
+  if (!attribution) return null;
 
   const pages = await db.partnerFunnelPage.findMany({
     where: {
       vendorId: input.vendorId,
       teamId: attribution.teamId,
       liveId: input.liveId,
-      // Always the attributed downline's own page. A page link names that page
-      // itself; a share code names the sharer's page, so the downline's page
-      // for this Live is looked up instead. A page link carrying another
-      // member's referral code matches nothing: the sale is credited to that
-      // member, so the page owner's link must not take it.
+      // Always the pages of the downline the sale is credited to, never the
+      // page owner's when another member's share or referral code came with it.
       promoterMembershipId: attribution.promoterMembershipId,
-      ...(credit.viaShare ? {} : { id: attribution.sourcePageId }),
     },
     select: {
       id: true,
+      promoter: { select: { vendorMember: { select: { user: { select: { name: true } } } } } },
       templateVersionId: true,
       templateVersion: {
         select: {
@@ -82,9 +78,11 @@ export async function resolveLivePartnerDestination(input: {
     },
     orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
   });
-  // The page copied from the shared template version wins over the downline's other pages.
+  // The downline's page the viewer came through is final. Otherwise the page
+  // copied from the shared template version wins over the downline's other pages.
+  const entered = pages.filter((page) => page.id === attribution.sourcePageId);
   const isSharedVersion = (page: (typeof pages)[number]) => page.templateVersionId === attribution.templateVersionId;
-  const ordered = [...pages.filter(isSharedVersion), ...pages.filter((page) => !isSharedVersion(page))];
+  const ordered = entered.length ? entered : [...pages.filter(isSharedVersion), ...pages.filter((page) => !isSharedVersion(page))];
 
   for (const page of ordered) {
     // Slots come lowest displayOrder first: the first usable override wins.
@@ -108,7 +106,7 @@ export async function resolveLivePartnerDestination(input: {
         },
       });
       if (resolved.source !== "partner_override" || !resolved.url) continue;
-      if (resolved.checkoutMode === "external") return { kind: "external", url: resolved.url };
+      if (resolved.checkoutMode === "external") return { kind: "external", url: resolved.url, partnerName: page.promoter.vendorMember.user.name };
       if (resolved.productId) return { kind: "platform", productId: resolved.productId };
     }
   }

@@ -116,6 +116,16 @@ export function liveShareCodeFromRequest(request: Request) {
   }
 }
 
+/** The live room a request was sent from, by its same-site Referer; null anywhere else. It names no owner. */
+export function liveRoomUrlFromRequest(request: Request, liveSlug: string) {
+  try {
+    const url = new URL(request.headers.get("referer") ?? "");
+    return trustedRequestOrigins(request).has(url.origin) && decodeURIComponent(url.pathname) === `/live/${liveSlug}` ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 function trustedRequestOrigins(request: Request) {
   const origins = new Set([new URL(request.url).origin]);
   const configuredUrl = process.env.NEXT_PUBLIC_APP_URL;

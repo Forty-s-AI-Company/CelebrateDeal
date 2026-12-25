@@ -221,12 +221,14 @@ describe("partner-hint cookie (A21-09)", () => {
     expect(liveAttendanceSubmissionIdFromRequest(onlyHint, INPUT)).toBeNull();
   });
 
-  it("has one reader, which only the room, its click and its product buttons use", { timeout: 30_000 }, () => {
+  it("has one reader, which only the room, its click, its form and its product buttons use", { timeout: 30_000 }, () => {
     const production = (matches: (source: string) => boolean) => scanSources(matches).filter((file) => !/\.test\.tsx?$/u.test(file));
     expect(production((source) => source.includes("livePartnerHintSubmissionId") || source.includes("celebratedeal_lph_")))
       .toEqual(["lib/live-attendance-cookie.ts", "lib/live-partner-entry.ts"]);
     expect(production((source) => source.includes('@/lib/live-partner-entry"')))
-      .toEqual(["app/(viewer)/live/[slug]/page.tsx", "app/api/affiliate-clicks/route.ts", "lib/live-partner-destination.ts"]);
+      .toEqual(["app/(viewer)/live/[slug]/page.tsx", "app/api/affiliate-clicks/route.ts", "app/api/form-submissions/route.ts", "lib/live-partner-destination.ts"]);
+    // The form takes the room's entry only, which never reads the hint.
+    expect(production((source) => source.includes("roomRegistrationCredit"))).toEqual(["app/api/form-submissions/route.ts", "lib/live-partner-entry.ts"]);
   });
 });
 
