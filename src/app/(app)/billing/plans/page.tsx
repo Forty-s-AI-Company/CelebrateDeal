@@ -10,10 +10,12 @@ import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
 import {
-  evaluatePlatformReferralClick,
   PLATFORM_REFERRAL_COOKIE,
+  platformReferralDiscountBps,
+  resolvePlatformReferralClick,
   type PlatformReferralClickStatus,
 } from "@/lib/platform-referral";
+import { formatReferralDiscount, referralDiscountedPriceCents } from "@/lib/platform-referral-program";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form";
@@ -110,32 +112,40 @@ function PaymentsNeedingPlatformNotice({ payments }: { payments: Awaited<ReturnT
 
 type PlatformReferralPresentation = {
   status: PlatformReferralClickStatus;
+  /** The cookie's click, submitted with the plan form; null when the referral was carried over from an unpaid selection. */
   clickId: string | null;
   code: string | null;
   /** Shown only for codes an administrator created; self-serve referrers stay anonymous (m-3). */
   ownerName: string | null;
+  /** Discount on the first plan payment (A21-10); 0 without one. */
+  discountBps: number;
 };
+
+const NO_REFERRAL = { clickId: null, code: null, ownerName: null, discountBps: 0 } as const;
 
 /**
  * Reads the referral cookie on every visit, not only right after /r/<code>:
  * a new friend signs up or logs in first, and an owner may pass the MFA
  * step-up, before choosing a plan (M-1). The cookie holds only a click id;
  * the click's 30-day expiry, the code and the self-referral and first-purchase
- * rules are all checked in the database, and the checkout checks them again.
+ * rules are all checked in the database. The checkout resolves the referral
+ * and the discount again the same way (resolvePlatformReferralClick,
+ * platformReferralDiscountBps), so the price shown here is the price charged.
  */
 async function loadPlatformReferralPresentation(
   session: { userId: string | undefined; vendorId: string },
 ): Promise<PlatformReferralPresentation> {
-  const referralClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
-  if (!referralClickId) return { status: "unrecorded", clickId: null, code: null, ownerName: null };
-  const { status, click } = await evaluatePlatformReferralClick(getDb(), {
-    clickId: referralClickId,
+  const now = new Date();
+  const { status, click, carried } = await resolvePlatformReferralClick(getDb(), {
+    cookieClickId: (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null,
     buyer: { userId: session.userId ?? "", vendorId: session.vendorId },
+    now,
   });
-  if (status !== "recorded" || !click) return { status, clickId: null, code: null, ownerName: null };
+  if (status !== "recorded" || !click) return { status, ...NO_REFERRAL };
   return {
     status,
-    clickId: click.id,
+    clickId: carried ? null : click.id,
+    discountBps: await platformReferralDiscountBps(getDb(), { click, now, store: false }),
     code: click.referralCode.code,
     ownerName: click.referralCode.selfServeOwnerUserId ? null : click.referralCode.owner.name,
   };
@@ -171,10 +181,31 @@ function PlatformReferralAttributionCard({ presentation }: { presentation: Platf
         </>
       )}
       <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-        推薦佣金規則：商家第一次購買付費方案並付款後開始計算，之後每月付月費也會計算；已付費過的商家換方案不算新的推薦，退款／拒付依帳目回沖。
+        推薦佣金規則：商家第一次購買付費方案並付款後開始計算，之後每月付月費，或換方案付款，也會計算；已付費過的商家不算新的推薦，退款／拒付依帳目回沖。
       </p>
     </Card>
   );
+}
+
+/** "第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480"; nothing without a discount. */
+function FirstPaymentDiscount({ plan, discountBps }: { plan: Pick<BillingPlan, "isActive" | "monthlyPriceCents">; discountBps: number }) {
+  // Test plans have fixed prices (platform-plan-checkout.ts).
+  if (discountBps <= 0 || !plan.isActive || plan.monthlyPriceCents <= 0) return null;
+  const discountedCents = referralDiscountedPriceCents(plan.monthlyPriceCents, discountBps);
+  if (discountedCents === plan.monthlyPriceCents) return null;
+  const listPrice = formatPlanCurrency(plan.monthlyPriceCents);
+  return (
+    <p className="-mt-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold leading-6 text-emerald-900">
+      {`第一期 ${formatReferralDiscount(discountBps)}：${formatPlanCurrency(discountedCents)}（原價 ${listPrice}），之後每月 ${listPrice}`}
+    </p>
+  );
+}
+
+/** The amount the payment form charges, from the payment itself; null for a checkout at the list price. */
+function checkoutDiscount(metadata: Record<string, unknown>, amountCents: number) {
+  const { referralDiscountBps: discountBps, referralListPriceCents: listPriceCents } = metadata;
+  if (typeof discountBps !== "number" || typeof listPriceCents !== "number" || amountCents >= listPriceCents) return null;
+  return { discountBps, listPriceCents, amountCents };
 }
 
 async function loadPendingPlanCheckout(vendorId: string, transactionId: string | undefined, canManageBilling: boolean) {
@@ -221,7 +252,7 @@ async function loadPendingPlanCheckout(vendorId: string, transactionId: string |
       || metadata.stagingPayUniPlanPermit !== subscription.plan.description
       || session?.formAction !== PAYUNI_PRODUCTION_UPP_URL) return null;
   }
-  return session;
+  return { ...session, discount: checkoutDiscount(metadata, transaction.grossAmountCents) };
 }
 
 export default async function BillingPlansPage({ searchParams }: BillingPlansPageProps) {
@@ -289,6 +320,11 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
       {status === "checkout" && checkout ? (
         <Card className="mb-4 border-amber-200 bg-amber-50">
           <p role="status" className="text-sm font-medium text-amber-900">方案付款已建立，請完成付款以啟用新方案。</p>
+          {checkout.discount ? (
+            <p className="mt-1 text-sm text-amber-900">
+              {`本次付款 ${formatPlanCurrency(checkout.discount.amountCents)}（第一期 ${formatReferralDiscount(checkout.discount.discountBps)}），之後每月 ${formatPlanCurrency(checkout.discount.listPriceCents)}。`}
+            </p>
+          ) : null}
           <p className="mt-1 text-xs text-amber-800">付款交易由伺服器建立並綁定方案；只有驗證通過的已付款通知 會啟用訂閱與額度。</p>
           {formAction && Object.keys(checkout.formPayload).length > 0 ? (
             <ExternalPaymentForm action={formAction} payload={checkout.formPayload} />
@@ -343,6 +379,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <Badge tone={plan.isActive ? "blue" : "gray"}>{plan.isActive ? plan.code : plan.code.replace("staging-payuni-", "")}</Badge>
             </div>
             <p className="text-3xl font-bold text-slate-950">{formatPlanCurrency(plan.monthlyPriceCents)}</p>
+            {currentSubscription?.planId === plan.id ? null : <FirstPaymentDiscount plan={plan} discountBps={plan.id === WP4_SANDBOX_FIXTURE.planId ? 0 : referralPresentation.discountBps} />}
             <div className="grid gap-2 text-sm text-slate-600">
               <PlanRow label="內含播放" value={`${Math.round(plan.includedStreamMinutes / 60).toLocaleString()} 小時 / 月`} />
               <PlanRow label="內含活動" value={`${plan.includedEvents.toLocaleString()} 場 / 月`} />
@@ -363,7 +400,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <BillingPlanCheckoutForm
                 csrfToken={csrfToken}
                 planId={plan.id}
-                referralClickId={referralPresentation.status === "recorded" ? referralPresentation.clickId : null}
+                referralClickId={referralPresentation.clickId}
                 label={currentSubscription ? "變更方案" : "選擇方案"}
               />
             ) : (

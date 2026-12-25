@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY } from "@/lib/platform-payment-work-items";
+import { selfServeDiscountBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
 import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
 
 export const PLATFORM_REFERRAL_COOKIE = "celebratedeal_platform_referral";
@@ -243,25 +244,64 @@ export async function evaluatePlatformReferralClick(
 /**
  * Review R-1 (a): the click of the vendor's newest referral that is still
  * waiting on an unpaid plan selection (pending, superseded by a later
- * selection, failed, or a free plan: review R-4), other than `excludeSubscriptionId`. A plan chosen
- * again on a device without the referral cookie carries this click over, so
- * the referral is not lost. The caller still runs the click through
+ * selection, failed, or a free plan: review R-4). A plan chosen again on a
+ * device without the referral cookie carries this click over, so the referral
+ * is not lost. resolvePlatformReferralClick still runs the click through
  * evaluatePlatformReferralClick (30 days, active code and owner, self
- * referral, first purchase only) before anything is stored.
+ * referral, first purchase only) before anything is shown or stored.
  */
 export async function unpaidPlatformReferralClickId(
   db: Pick<PlatformReferralDb, "platformReferralAttribution">,
-  input: { vendorId: string; excludeSubscriptionId: string },
+  input: { vendorId: string },
 ) {
   const attribution = await db.platformReferralAttribution.findFirst({
     where: {
-      subscriptionId: { not: input.excludeSubscriptionId },
       subscription: { vendorId: input.vendorId, ...NOT_PURCHASED_SUBSCRIPTION_WHERE },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     select: { clickId: true },
   });
   return attribution?.clickId ?? null;
+}
+
+/**
+ * The referral that counts for this buyer now, for the plan page (what it
+ * shows) and the checkout (what it charges and stores) alike: this browser's
+ * referral cookie, or else the click of the vendor's newest unpaid plan
+ * selection (review R-1 (a): the friend chose a plan through the link, did not
+ * pay, and now chooses again on another device). The cookie wins when both are
+ * valid: the last click counts. A cookie click that is no longer valid
+ * (another store used it, or it expired) falls back to the carried one.
+ *
+ * `status` is the cookie's own result when nothing is valid, so the page can
+ * say why; `carried` tells that the click did not come from the cookie.
+ */
+export async function resolvePlatformReferralClick(
+  db: PlatformReferralDb,
+  input: { cookieClickId: string | null; buyer: PlatformReferralBuyer; now: Date },
+): Promise<{ status: PlatformReferralClickStatus; click: PlatformReferralClickWithCode | null; carried: boolean }> {
+  const fromCookie = await evaluatePlatformReferralClick(db, { clickId: input.cookieClickId, buyer: input.buyer, now: input.now });
+  if (fromCookie.click) return { ...fromCookie, carried: false };
+  const carriedClickId = await unpaidPlatformReferralClickId(db, { vendorId: input.buyer.vendorId });
+  if (!carriedClickId || carriedClickId === input.cookieClickId) return { ...fromCookie, carried: false };
+  const carried = await evaluatePlatformReferralClick(db, { clickId: carriedClickId, buyer: input.buyer, now: input.now });
+  return carried.click ? { ...carried, carried: true } : { ...fromCookie, carried: false };
+}
+
+/**
+ * The discount (basis points) this referral gives on the vendor's first plan
+ * payment (A21-10): the self-serve referrer's level of the month, or the rates
+ * agreed with them. A code an administrator created gives none. The click must
+ * come from resolvePlatformReferralClick with the same buyer, so exactly the
+ * purchases that count for the referrer are discounted. `store` writes the
+ * month's level when it does not exist yet; pages only read.
+ */
+export async function platformReferralDiscountBps(
+  db: PlatformReferralTierDb,
+  input: { click: PlatformReferralClickWithCode | null; now: Date; store: boolean },
+): Promise<number> {
+  const ownerUserId = input.click?.referralCode.selfServeOwnerUserId;
+  return ownerUserId ? selfServeDiscountBpsAt(db, { ownerUserId, now: input.now, store: input.store }) : 0;
 }
 
 /**
@@ -289,6 +329,8 @@ export async function capturePlatformReferralAttribution(
     subscriptionId: string;
     buyer: PlatformReferralBuyer;
     capturedAt?: Date;
+    /** The plan's list price and the discount this selection's checkout was created with. */
+    pricing: { listPriceCents: number; discountBps: number };
   },
 ) {
   if (!input.clickId) return null;
@@ -322,6 +364,8 @@ export async function capturePlatformReferralAttribution(
       ownerUserId: click.referralCode.ownerUserId,
       codeSnapshot: click.referralCode.code,
       commissionRateBpsSnapshot: click.referralCode.commissionRateBps,
+      discountBpsSnapshot: input.pricing.discountBps,
+      listPriceCentsSnapshot: input.pricing.listPriceCents,
     },
     update: {},
   });

@@ -9,11 +9,13 @@
 | cron（UTC） | 台灣時間 | 呼叫（POST，依序） |
 |---|---|---|
 | `*/5 * * * *` | 每 5 分鐘 | `/api/jobs/email-deliveries`、`/api/cron/line-notifications`、`/api/jobs/webhook-retry`、`/api/jobs/payment-reconcile`、`/api/jobs/stream-ready-sync` |
-| `22 17 * * *` | 每日 01:22 | `/api/jobs/electronic-invoices`、`/api/jobs/video-deletion-retry` |
+| `22 17 * * *` | 每日 01:22 | `/api/jobs/electronic-invoices`、`/api/jobs/video-deletion-retry`、`/api/jobs/platform-referral-tiers` |
 
 `/api/jobs/payment-reconcile` 只有在 staging 的 Vercel 環境變數 `PAYMENT_RECONCILE_ENABLED=true` 時才會真的向 PayUni 查詢；沒設時一樣回 200（`skipped: "disabled"`），所以 Worker 照常呼叫即可，開關在 Vercel，不在這裡。
 
 `/api/jobs/stream-ready-sync`（A4-04）是 Cloudflare Stream 影片就緒的備援：webhook 沒送到時，主動向 Cloudflare 查詢上傳後 5 分鐘到 24 小時仍未就緒的影片（每輪最多 10 次查詢、30 秒後不再開始新的查詢，每支影片依上傳時間退避；Cloudflare 回 404 的上傳 6 小時內不再查）。部署前就卡住超過 24 小時的影片不經 Worker，改用 `POST /api/admin/ops/cloudflare/stream-ready-sync` 手動補跑（見 `docs/operations/stream-signed-urls-plan.md` §9.1）。該部署沒有設定 `CLOUDFLARE_ACCOUNT_ID`／`CLOUDFLARE_STREAM_TOKEN` 時回 200 `skipped: "provider_unavailable"`。**這個 job 是 2026-11-24 加入的；已部署的 Worker 要重新 `wrangler deploy` 才會呼叫它**（GitHub heartbeat 與 `scheduled-jobs.yml` 合併後即會呼叫）。
+
+`/api/jobs/platform-referral-tiers`（A21-10）替每位平台推薦人存下當月的等級，同一個月只算一次，重跑沒有作用。**這個 job 是 2026-12-25 加入的；已部署的 Worker 要重新 `wrangler deploy` 才會呼叫它。** 沒有重新部署也不影響金額：結帳或付款需要當月等級而還沒有紀錄時，會當下用同一套規則算好並存起來。
 
 目標網址在 `wrangler.toml` 的 `TARGET_ORIGIN`（staging 固定網址）。`live-media`、`billing-cycle`、`data-retention` 封測期間不啟用，所以不在清單內。每個請求逾時 120 秒、不跟隨轉址；日誌只有 job 名稱、HTTP 狀態與耗時。
 
@@ -61,7 +63,7 @@
 | 目標網址（`TARGET_ORIGIN`） | staging 固定網址 | `https://celebratedeal.carry-digital-nomad.in.net` |
 | 密鑰 | 該 Worker 自己的 `JOB_SECRET` | production 自己的 `JOB_SECRET`（與 staging 不同值） |
 
-兩邊的工作清單與 cron 完全相同，等於 App 的全部預設排程工作（與 `scripts/scheduled-jobs-runner.mjs` 一致，測試會逐一比對，且檢查 `src/app/api/jobs`、`src/app/api/cron` 底下沒有漏掉的路由）：每 5 分鐘 5 個、每日 2 個（含 `video-deletion-retry`）。`live-media`、`billing-cycle`、`data-retention` 仍是需要 owner 開啟的選用工作，不在清單內。
+兩邊的工作清單與 cron 完全相同，等於 App 的全部預設排程工作（與 `scripts/scheduled-jobs-runner.mjs` 一致，測試會逐一比對，且檢查 `src/app/api/jobs`、`src/app/api/cron` 底下沒有漏掉的路由）：每 5 分鐘 5 個、每日 3 個（`electronic-invoices`、`video-deletion-retry`、`platform-referral-tiers`）。`live-media`、`billing-cycle`、`data-retention` 仍是需要 owner 開啟的選用工作，不在清單內。
 
 **上線前要先確認兩件事（需 owner 同意）**
 
@@ -108,7 +110,7 @@ Worker 每次 cron 跑完，會對外部「停擺監控」服務（建議 Health
 - Vercel `celebrate-deal` Logs 裡 `POST /api/jobs/email-deliveries` 約每 5 分鐘一筆。
 - 監控服務的兩個檢查顯示最近一次 ping 時間。
 - **實測一次停擺告警**：用 `npx wrangler secret put JOB_SECRET --env production` 暫時貼一個錯誤值，Worker 會收到 401 並立刻對監控打 `/fail`，確認收到通知後，再把正確的 `JOB_SECRET` 貼回去並檢查 `outcome=ok`。要測「完全沒有 ping」的情況，就到 Dashboard 暫時刪除 cron，確認超過寬限時間（約 20 分鐘）後收到通知，再重新 `npx wrangler deploy --env production` 還原。
-- 每日工作：隔天台灣時間 01:22 之後看 `video-deletion-retry`、`electronic-invoices` 的日誌與監控的每日檢查。
+- 每日工作：隔天台灣時間 01:22 之後看 `video-deletion-retry`、`electronic-invoices`、`platform-referral-tiers` 的日誌與監控的每日檢查。
 
 換 production 的 `JOB_SECRET` 時，Vercel `celebrate-deal` 的 Production 環境變數與這個 Worker 的 secret 必須同值（先設 Worker 再重新部署 App 的順序會有短暫 401，建議在低流量時一起做）。
 

@@ -22,6 +22,8 @@
 | CSP report | 1 | public + rate limit + bounded payload | 僅監控資料 | 不適用 | 有 | 通過 |
 | Team Funnel authenticated APIs | 6 | same-origin；domain layer `requireTeamFunnelActor` | vendor + active membership + team relationship + resource ownership | 依 MVP 不強制 | 6/6 | policy tests 存在；webinar mutation E2E 尚待補 |
 | Payment webhook | 1 | provider signature | provider event idempotency + payment/order invariants | 不適用 | 有 | pure/route＋isolated DB late/replay/concurrency/over-refund regression 通過 |
+| 推薦人等級排程 `/api/jobs/platform-referral-tiers`（2026-12-25 A21-10 加入，不在下方總數內） | 1 | POST timing-safe `JOB_SECRET`；GET timing-safe `CRON_SECRET` | 平台層級；不接受任何輸入，只替推薦人存當月等級 | 不適用 | 有 | 通過 |
+| 平台推薦人清單頁 `/admin/billing/platform-referrers`（同上） | 1 頁 | `requireFinanceAdmin`，通過後才讀資料 | 平台層級 | 強制 setup + session verification | 有 | 通過 |
 
 API route 總數：27。每一條 route 都有同路徑 `route.test.ts`；「有測試」不等於所有 role/tenant branch 已完整，缺口仍列在本文末。
 
@@ -36,6 +38,7 @@ API route 總數：27。每一條 route 都有同路徑 `route.test.ts`；「有
 | Team Funnel actions | 4 | 全部 | actor/membership policy | team relationship + resource ownership | 依 MVP 不強制 |
 | Platform finance／refund／retry | 9 | 全部 | `requireFinanceAdmin` | platform scope | 強制 setup + session verification |
 | 封測方案套用／結束（`applyBetaPlanAction`、`endBetaPlanAction`，2026-12-25 A21-05 加入，不在下方 47 個的盤點內） | 2 | 全部 | `requireFinanceAdminStepUp` | 只寫指定 vendor 的訂閱、額度與稽核 | 15 分鐘內 step-up |
+| 推薦人個別約定設定／結束（`setPlatformReferralTermsAction`、`endPlatformReferralTermsAction`，2026-12-25 A21-10 加入，不在下方 47 個的盤點內） | 2 | 全部 | `requireFinanceAdminStepUp` | 只寫指定推薦人（必須有自助推薦碼）的個別約定與稽核；結束與修改要帶畫面上看到的約定 id，別人的約定拒絕 | 15 分鐘內 step-up |
 
 以 static inventory 解析到 47 個 exported async actions，全部先呼叫 `assertServerActionSecurity`。Team Funnel action 的 actor/tenant guard 位於 domain layer，不應僅從 route 檔案判斷為 public。
 

@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
 import { selfServeReferralCommissionRateBps } from "@/lib/platform-referral-program";
+import { loadPlatformReferralLevels, type PlatformReferralLevel } from "@/lib/platform-referral-tier";
 
 /**
  * Self-serve platform referral codes (step 1 of the platform referral
@@ -20,7 +21,7 @@ const CREATE_ATTEMPTS = 5;
 export const PLATFORM_REFERRAL_DETAIL_LIMIT = 50;
 
 type SelfServeDb = Pick<PrismaClient, "platformReferralCode">;
-type DashboardDb = Pick<PrismaClient, "platformReferralCode" | "$queryRaw">;
+type DashboardDb = Pick<PrismaClient, "platformReferralCode" | "$queryRaw" | "platformReferralMonthlyTier" | "platformReferralNegotiatedTerms">;
 
 export function generatePlatformReferralCode(pick: (max: number) => number = randomInt) {
   let code = "";
@@ -99,8 +100,8 @@ export const PLATFORM_REFERRAL_TOTALS_CURRENCY = "TWD";
 
 export type PlatformReferralCommissionRow = {
   id: string;
-  /** The friend's first payment, or one of their monthly fees. */
-  kind: "first_payment" | "renewal";
+  /** The friend's first payment, one of their monthly fees, or a later plan purchase such as an upgrade. */
+  kind: "first_payment" | "renewal" | "plan_change";
   /** Month the commission was recorded in; the payout status follows it. */
   monthKey: string;
   /**
@@ -123,6 +124,8 @@ export type PlatformReferralCommissionRow = {
 
 export type PlatformReferralDashboard = {
   code: SelfServePlatformReferralCode | null;
+  /** This month's level and rates (A21-10); null until the user has a self-serve code. */
+  level: PlatformReferralLevel | null;
   referredVendorCount: number;
   /** Vendors with at least one commission that was not fully refunded, charged back or voided (m-4). */
   paidVendorCount: number;
@@ -183,7 +186,7 @@ type DetailRow = {
  * read (n-4). Nothing about the referred merchants is returned except how
  * many there are: no names, emails, phones or vendor ids.
  */
-export async function loadPlatformReferralDashboard(db: DashboardDb, userId: string): Promise<PlatformReferralDashboard> {
+export async function loadPlatformReferralDashboard(db: DashboardDb, userId: string, now = new Date()): Promise<PlatformReferralDashboard> {
   const [code, referredRows, paidRows, totalsRows, detailRows] = await Promise.all([
     findSelfServePlatformReferralCode(db, userId),
     db.$queryRaw<{ count: number }[]>(Prisma.sql`
@@ -236,12 +239,13 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
     totals.reversed += Number(row.reversedCents);
   }
 
+  const level = code ? (await loadPlatformReferralLevels(db, { ownerUserIds: [userId], now })).get(userId) ?? null : null;
   const rows: PlatformReferralCommissionRow[] = detailRows.map((row) => {
     const netCents = Math.max(0, Number(row.net));
     const reversedCents = Number(row.reversed);
     return {
       id: row.id,
-      kind: row.kind === "renewal" ? "renewal" : "first_payment",
+      kind: row.kind === "renewal" || row.kind === "plan_change" ? row.kind : "first_payment",
       monthKey: row.monthKey,
       serviceMonthKey: row.serviceMonthKey,
       currency: row.currency,
@@ -256,6 +260,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
 
   return {
     code,
+    level,
     referredVendorCount: referredRows[0]?.count ?? 0,
     paidVendorCount: paidRows[0]?.count ?? 0,
     totals,

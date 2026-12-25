@@ -274,6 +274,8 @@ model User {
   platformReferralAttributions PlatformReferralAttribution[]
   platformReferralCommissions  PlatformReferralCommission[]
   platformReferralPayouts      PlatformReferralPayout[]
+  platformReferralMonthlyTiers PlatformReferralMonthlyTier[]
+  platformReferralTerms        PlatformReferralNegotiatedTerms[]
   onboardingPreferences        UserOnboardingPreference[]
   policyConsents               UserPolicyConsent[]
   landingPageTemplates         LandingPageTemplate[]
@@ -2063,6 +2065,10 @@ model PlatformReferralAttribution {
   ownerUserId               String
   codeSnapshot              String
   commissionRateBpsSnapshot Int
+  /// Discount (basis points) on the vendor's first plan payment, and the plan's
+  /// list price it was computed from (NULL on rows created before A21-10).
+  discountBpsSnapshot       Int      @default(0)
+  listPriceCentsSnapshot    Int?
   createdAt                 DateTime @default(now())
 
   referralCode PlatformReferralCode  @relation(fields: [referralCodeId], references: [id], onDelete: Restrict)
@@ -2087,6 +2093,9 @@ model PlatformReferralAttribution {
 /// `kind = renewal`: one paid monthly invoice of a referred vendor
 /// (`invoiceId`, unique; CHECK: set exactly on renewals). Owner, code and
 /// subscription are copied from the vendor's first payment.
+/// `kind = plan_change` (A21-10): a later plan checkout, such as an upgrade,
+/// which pays for its month instead of a monthly invoice; no `invoiceId`, and
+/// `subscriptionId` is the plan that was bought.
 /// `grossAmountCents` is the commission base (a renewal: the invoice's monthly
 /// fee only); `paidAmountCents` is what the payment collected (a renewal: the
 /// invoice total), the denominator of a partial refund.
@@ -2145,6 +2154,56 @@ model PlatformReferralCommissionLedgerEntry {
   @@unique([platformReferralCommissionId, deduplicationKey])
   @@index([platformReferralCommissionId, disputeCaseId], map: "prc_ledger_comm_dispute_idx")
   @@index([platformReferralCommissionId, createdAt], map: "prc_ledger_comm_created_idx")
+}
+
+/// A21-10: a self-serve referrer's level for one calendar month (UTC
+/// `YYYY-MM`). Written once, by the daily job or by the first checkout or
+/// payment of the month that needs it; every commission of that month uses
+/// this row and nothing changes it afterwards
+/// (src/lib/platform-referral-tier.ts). `source = negotiated` when the rates
+/// are the individually agreed ones in force when the month began. CHECKs:
+/// month format, known tier and source, discount 0-1500, commission 0-3500.
+model PlatformReferralMonthlyTier {
+  id                String   @id @default(cuid())
+  ownerUserId       String
+  monthKey          String
+  payingVendorCount Int
+  tier              String
+  discountBps       Int
+  commissionRateBps Int
+  source            String
+  calculatedAt      DateTime
+  createdAt         DateTime @default(now())
+
+  owner User @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerUserId, monthKey])
+}
+
+/// A21-10: rates a platform finance administrator agreed with one referrer.
+/// `activeOwnerUserId` equals `ownerUserId` while the terms are in force and
+/// is NULL once ended, so its unique index allows one agreement in force per
+/// referrer. A change ends the old row and creates a new one; rows are never
+/// deleted (src/lib/platform-referral-terms.ts). CHECKs: discount 0-1500,
+/// commission 100-3500, reasons 1-500 characters, end columns set together.
+model PlatformReferralNegotiatedTerms {
+  id                String    @id @default(cuid())
+  ownerUserId       String
+  activeOwnerUserId String?   @unique
+  discountBps       Int
+  commissionRateBps Int
+  reason            String
+  startedAt         DateTime
+  createdById       String
+  endedAt           DateTime?
+  endedById         String?
+  endReason         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  owner User @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+
+  @@index([ownerUserId, startedAt])
 }
 
 /// A platform administrator stopped the platform referral commissions of one

@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   webhookEventFindMany: vi.fn(),
   platformReferralClickFindUnique: vi.fn(),
   platformReferralAttributionFindFirst: vi.fn(),
+  platformReferralMonthlyTierFindUnique: vi.fn(),
   cookies: vi.fn(),
 }));
 
@@ -23,6 +24,8 @@ vi.mock("@/lib/db", () => ({
     webhookEvent: { findMany: mocks.webhookEventFindMany },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
     platformReferralAttribution: { findFirst: mocks.platformReferralAttributionFindFirst },
+    platformReferralMonthlyTier: { findUnique: mocks.platformReferralMonthlyTierFindUnique },
+    platformReferralNegotiatedTerms: { findUnique: async () => null },
   }),
 }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
@@ -374,6 +377,7 @@ describe("/billing/plans route", () => {
   it("does not show a self-serve referrer's name on the plan page (m-3)", async () => {
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
     mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick({ code: "k7p3mx9qrt", selfServeOwnerUserId: "user-referrer" }));
+    mocks.platformReferralMonthlyTierFindUnique.mockResolvedValue({ tier: "novice", source: "tier", discountBps: 500 });
 
     const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ referral: "1" }) }));
 

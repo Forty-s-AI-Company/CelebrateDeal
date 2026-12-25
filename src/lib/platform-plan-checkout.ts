@@ -18,8 +18,10 @@ import {
   capturePlatformReferralAttribution,
   FAILED_PLATFORM_SUBSCRIPTION_STATUS,
   PLATFORM_REFERRAL_COOKIE,
-  unpaidPlatformReferralClickId,
+  platformReferralDiscountBps,
+  resolvePlatformReferralClick,
 } from "@/lib/platform-referral";
+import { referralDiscountedPriceCents } from "@/lib/platform-referral-program";
 import { wp4SourceBoundTransactionMetadata } from "@/lib/wp4-source-bound-transaction";
 import { withPaymentOrderNumberRetry } from "@/lib/payment-order-number";
 import {
@@ -95,6 +97,8 @@ function hasScopedLiveCheckoutSession(value: unknown) {
 
 function canReusePlanCheckout(input: {
   plan: BillingPlan;
+  /** What this selection costs now; a checkout of any other amount is never handed out again. */
+  amountCents: number;
   transaction: PaymentTransaction;
   subscription: { vendorId: string; planId: string; status: string } | null;
   vendorId: string;
@@ -108,7 +112,7 @@ function canReusePlanCheckout(input: {
     && input.subscription.planId === input.plan.id
     && input.subscription.status === "pending_payment"
     && billingPlanIdFromMetadata(metadata) === input.plan.id
-    && input.transaction.grossAmountCents === input.plan.monthlyPriceCents
+    && input.transaction.grossAmountCents === input.amountCents
     && hasStoredCheckoutSession(metadata)
     && (!retry || (input.transaction.id !== retry.acknowledgedPendingTransactionId
       && metadata.stagingPayUniRetryAttemptId === retry.retryAttemptId
@@ -158,9 +162,54 @@ async function stagingRetryContext(tx: Prisma.TransactionClient, vendorId: strin
   return { existingCheckout };
 }
 
+/**
+ * What the buyer pays for this selection, decided here from server records
+ * only and in the checkout's own transaction (A21-10). A valid referral of a
+ * vendor that never paid for a plan discounts the first payment; monthly
+ * invoices always charge the plan's price. The staging and Sandbox test plans
+ * have fixed prices and are never discounted.
+ */
+async function planPricing(tx: Prisma.TransactionClient, input: {
+  plan: BillingPlan;
+  fixedPrice: boolean;
+  referralClickId: string | null;
+  buyer: { userId: string; vendorId: string };
+  now: Date;
+}) {
+  const listPriceCents = input.plan.monthlyPriceCents;
+  // Only a paid plan can earn a referral commission, so a free plan does not
+  // use up the vendor's one referral (first purchase only).
+  if (listPriceCents <= 0) return { clickId: null, listPriceCents, discountBps: 0, amountCents: listPriceCents };
+  const { click } = await resolvePlatformReferralClick(tx, { cookieClickId: input.referralClickId, buyer: input.buyer, now: input.now });
+  const discountBps = input.fixedPrice ? 0 : await platformReferralDiscountBps(tx, { click, now: input.now, store: true });
+  return { clickId: click?.id ?? null, listPriceCents, discountBps, amountCents: referralDiscountedPriceCents(listPriceCents, discountBps) };
+}
+
+type PlanPricing = Awaited<ReturnType<typeof planPricing>>;
+
+/** Written on the payment, next to the amount it was used for; absent without a discount. */
+function planDiscountMetadata(pricing: PlanPricing) {
+  return pricing.discountBps > 0 ? { referralDiscountBps: pricing.discountBps, referralListPriceCents: pricing.listPriceCents } : {};
+}
+
+/**
+ * The demo provider collects no money and cannot be asked about an order, so
+ * its checkout of another amount is simply closed (local development and tests).
+ */
+async function closeRepricedDemoCheckout(tx: Prisma.TransactionClient, transaction: PaymentTransaction, subscriptionId: string) {
+  await tx.paymentTransaction.update({ where: { id: transaction.id }, data: { status: "expired", checkoutIdempotencyKey: null } });
+  await tx.vendorSubscription.updateMany({
+    where: { id: subscriptionId, vendorId: transaction.vendorId, status: "pending_payment" },
+    data: { status: FAILED_PLATFORM_SUBSCRIPTION_STATUS },
+  });
+}
+
 async function existingPlanCheckout(tx: Prisma.TransactionClient, input: {
   vendorId: string;
   plan: BillingPlan;
+  pricing: PlanPricing;
+  buyer: { userId: string; vendorId: string };
+  now: Date;
   stagingLivePlan: boolean;
   stagingRetry: PayUniStagingRetryPermit | null;
   retryContext: Awaited<ReturnType<typeof stagingRetryContext>>;
@@ -174,7 +223,17 @@ async function existingPlanCheckout(tx: Prisma.TransactionClient, input: {
     const subscription = subscriptionId
       ? await tx.vendorSubscription.findUnique({ where: { id: subscriptionId }, include: { plan: true } })
       : null;
-    const reusable = canReusePlanCheckout({ ...input, transaction: existingCheckout, subscription });
+    const reusable = canReusePlanCheckout({ ...input, amountCents: input.pricing.amountCents, transaction: existingCheckout, subscription });
+    // Only the referral changed what this selection costs. The referral stays
+    // with the old checkout for as long as that one can still be paid.
+    const repriced = !reusable && canReusePlanCheckout({ ...input, amountCents: existingCheckout.grossAmountCents, transaction: existingCheckout, subscription });
+    const keepsListPrice = repriced && platformCheckoutReusable(existingCheckout) && existingCheckout.grossAmountCents === input.pricing.listPriceCents;
+    if (subscription && (reusable || keepsListPrice)) {
+      await captureReusedPlanReferral(tx, {
+        subscriptionId: subscription.id, buyer: input.buyer, now: input.now,
+        pricing: reusable ? input.pricing : { ...input.pricing, discountBps: 0 },
+      });
+    }
     // A21-02 F-2: PayUni is asked about a checkout that is older than 15
     // minutes, or that this selection can no longer use (another plan was
     // chosen since, or the price changed). One that another request is still
@@ -186,6 +245,10 @@ async function existingPlanCheckout(tx: Prisma.TransactionClient, input: {
     }
     if (reusable) {
       return { outcome: "reuse" as const, plan: input.plan, subscription, transaction: existingCheckout };
+    }
+    if (repriced && subscription && existingCheckout.providerName === "demo") {
+      await closeRepricedDemoCheckout(tx, existingCheckout, subscription.id);
+      return null;
     }
     // Mismatched pending snapshots never release their key or regenerate forms.
     return { outcome: "conflict" as const };
@@ -255,66 +318,38 @@ function checkoutSessionMetadata(session: CheckoutSessionResult) {
 }
 
 /**
- * Only a paid plan can earn a referral commission, so only a paid plan
- * captures the referral. A free plan does not use up the vendor's one
- * referral (first purchase only, see src/lib/platform-referral.ts).
- *
- * The click is this browser's referral cookie (verified against the form
- * field by the caller). Without one, the click of the vendor's newest unpaid
- * plan selection is carried over (review R-1 (a): the friend chose a plan
- * through the link, did not pay, and now chooses again on another device).
- * The cookie wins when both exist: the last click counts. A cookie click that
- * is no longer valid (another store used it after this page was shown) falls
- * back to the carried one, as the plan page does by not offering it. Either
- * way the click is evaluated again with every rule before it is stored, and
- * the older unpaid selections' attributions are released in the same
- * transaction (capturePlatformReferralAttribution).
+ * Stores the referral of this plan selection, with the price it was charged.
+ * The click was resolved for this buyer in the same transaction (planPricing)
+ * and is evaluated again with every rule before it is stored; the older unpaid
+ * selections' attributions are released in the same step
+ * (capturePlatformReferralAttribution).
  */
-async function capturePaidPlanReferral(
-  tx: Prisma.TransactionClient,
-  input: {
-    referralClickId: string | null;
-    requiresPayment: boolean;
-    subscriptionId: string;
-    buyer: { userId: string; vendorId: string };
-    capturedAt: Date;
-  },
-) {
-  if (!input.requiresPayment) return null;
-  const { subscriptionId, buyer, capturedAt } = input;
-  if (input.referralClickId) {
-    const captured = await capturePlatformReferralAttribution(tx, { clickId: input.referralClickId, subscriptionId, buyer, capturedAt });
-    if (captured) return captured;
-  }
-  const clickId = await unpaidPlatformReferralClickId(tx, { vendorId: buyer.vendorId, excludeSubscriptionId: subscriptionId });
+async function capturePlanReferral(tx: Prisma.TransactionClient, input: {
+  pricing: PlanPricing;
+  subscriptionId: string;
+  buyer: { userId: string; vendorId: string };
+  now: Date;
+}) {
+  const { clickId, listPriceCents, discountBps } = input.pricing;
   if (!clickId) return null;
-  return capturePlatformReferralAttribution(tx, { clickId, subscriptionId, buyer, capturedAt });
+  return capturePlatformReferralAttribution(tx, {
+    clickId, subscriptionId: input.subscriptionId, buyer: input.buyer, capturedAt: input.now, pricing: { listPriceCents, discountBps },
+  });
 }
 
 /**
- * Review R-1 (b): a reused checkout keeps its plan selection. When that
- * selection has no attribution yet (the friend chose the plan before clicking
- * the link, then chose it again and was shown "recorded"), capture it now
- * with the same rules as a new selection. An attribution it already has is
- * never replaced.
+ * Review R-1 (b): a checkout from before the referral keeps its plan
+ * selection. When that selection has no attribution yet (the friend chose the
+ * plan before clicking the link, then chose it again and was shown
+ * "recorded"), capture it now with the same rules as a new selection. An
+ * attribution it already has is never replaced.
  */
-async function captureReusedPlanReferral(
-  tx: Prisma.TransactionClient,
-  existingCheckout: Awaited<ReturnType<typeof existingPlanCheckout>>,
-  input: {
-    referralClickId: string | null;
-    buyer: { userId: string; vendorId: string };
-    capturedAt: Date;
-  },
-) {
-  if (existingCheckout?.outcome !== "reuse" || !existingCheckout.subscription) return null;
-  const subscriptionId = existingCheckout.subscription.id;
+async function captureReusedPlanReferral(tx: Prisma.TransactionClient, input: Parameters<typeof capturePlanReferral>[1]) {
   const existing = await tx.platformReferralAttribution.findUnique({
-    where: { subscriptionId },
+    where: { subscriptionId: input.subscriptionId },
     select: { id: true },
   });
-  if (existing) return null;
-  return capturePaidPlanReferral(tx, { ...input, subscriptionId, requiresPayment: true });
+  if (!existing) await capturePlanReferral(tx, input);
 }
 
 const STALE_CHECKOUT_PATHS: Record<Exclude<StalePlatformPaymentOutcome, "retry">, string> = {
@@ -443,14 +478,13 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
 
         const previousSubscription = activeSubscriptions[0];
         const requiresPayment = plan.monthlyPriceCents > 0;
+        const buyer = { userId: finance.user.id, vendorId: vendor.id };
+        const pricing = await planPricing(tx, {
+          plan, referralClickId, buyer, now: selectedAt, fixedPrice: [!plan.isActive, stagingLivePlan, syntheticPermit].some(Boolean),
+        });
 
         if (requiresPayment) {
-          const existing = await existingPlanCheckout(tx, { plan, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
-          await captureReusedPlanReferral(tx, existing, {
-            referralClickId,
-            buyer: { userId: finance.user.id, vendorId: vendor.id },
-            capturedAt: selectedAt,
-          });
+          const existing = await existingPlanCheckout(tx, { plan, pricing, buyer, now: selectedAt, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
           if (existing) return existing;
         }
 
@@ -485,13 +519,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           },
         });
 
-        await capturePaidPlanReferral(tx, {
-          referralClickId,
-          requiresPayment,
-          subscriptionId: subscription.id,
-          buyer: { userId: finance.user.id, vendorId: vendor.id },
-          capturedAt: selectedAt,
-        });
+        await capturePlanReferral(tx, { pricing, subscriptionId: subscription.id, buyer, now: selectedAt });
 
         if (!requiresPayment) {
           await tx.vendorSubscription.updateMany({
@@ -528,8 +556,9 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
                 providerName: provider.id,
                 orderNumber: order,
                 paymentMode: DEFAULT_BILLING_PAYMENT_MODE,
-                grossAmountCents: plan.monthlyPriceCents,
-                netAmountCents: plan.monthlyPriceCents,
+                // The list price, or the discounted price of a referred first purchase.
+                grossAmountCents: pricing.amountCents,
+                netAmountCents: pricing.amountCents,
                 currency: "TWD",
                 status: "pending",
                 checkoutIdempotencyKey: platformPlanCheckoutIdempotencyKey(vendor.id, plan.id, stagingRetry),
@@ -538,6 +567,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
                   platformSubscriptionId: subscription.id,
                   billingPlanId: plan.id,
                   billingPlanCode: plan.code,
+                  ...planDiscountMetadata(pricing),
                   ...(stagingLivePlan ? { stagingPayUniPlanPermit: plan.description } : {}),
                   ...(stagingRetry ? {
                     stagingPayUniRetryAttemptId: stagingRetry.retryAttemptId,
@@ -562,6 +592,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
               subscription,
               transaction,
               plan: { id: plan.id, code: plan.code, monthlyPriceCents: plan.monthlyPriceCents },
+              ...planDiscountMetadata(pricing),
             }),
             ipAddress: auditMeta.ipAddress,
             userAgent: auditMeta.userAgent,

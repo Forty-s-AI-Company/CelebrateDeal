@@ -17,6 +17,7 @@ export const FREQUENT_JOBS = Object.freeze([
 export const DAILY_JOBS = Object.freeze([
   Object.freeze({ name: "electronic-invoices", path: "/api/jobs/electronic-invoices" }),
   Object.freeze({ name: "video-deletion-retry", path: "/api/jobs/video-deletion-retry" }),
+  Object.freeze({ name: "platform-referral-tiers", path: "/api/jobs/platform-referral-tiers" }),
 ]);
 
 // 停擺告警的 ping 逾時；ping 失敗不影響工作本身，也不拋錯。

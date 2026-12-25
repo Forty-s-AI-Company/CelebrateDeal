@@ -175,6 +175,6 @@ test("ping 失敗不影響工作結果也不拋錯", async () => {
     logError: () => {},
   };
   const results = await runScheduled(CRON_DAILY, { ...env, HEARTBEAT_URL_DAILY: "https://hc-ping.example.test/x" }, deps);
-  assert.equal(results.length, 2);
+  assert.equal(results.length, DAILY_JOBS.length);
   assert.ok(results.every((r) => r.outcome === "ok"));
 });

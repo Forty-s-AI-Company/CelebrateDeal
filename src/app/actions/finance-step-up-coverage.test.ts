@@ -255,6 +255,8 @@ const WORK_ORDER_ENTRIES = [
   "src/app/actions/platform-referral-payout-actions.ts#recordPlatformReferralPayoutOutcomeAction",
   "src/app/actions/platform-referral-payout-actions.ts#createPlatformReferralPayoutBatchAction",
   "src/app/actions/platform-referral-payout-actions.ts#recalculatePlatformReferralPayoutAction",
+  "src/app/actions/platform-referral-terms-actions.ts#setPlatformReferralTermsAction",
+  "src/app/actions/platform-referral-terms-actions.ts#endPlatformReferralTermsAction",
   "src/app/actions/support-case-actions.ts#reviewSupportRefundHandoffAction",
   "src/app/actions/vendor-beta-feature-actions.ts#updateVendorBetaFeatureGrantsAction",
   "src/app/actions/webhook-reconciliation-actions.ts#closeManualReconciliationAction",

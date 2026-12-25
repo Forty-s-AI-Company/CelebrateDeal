@@ -94,7 +94,8 @@ runtime.browser = () => {
 };
 
 const PRICE_CENTS = 99_000;
-const COMMISSION_CENTS = 19_800;
+/** 20% of NT$941: NT$990 with the 5% a new referrer's friends get, rounded up (A21-10). */
+const COMMISSION_CENTS = 18_820;
 const userIds: string[] = [];
 const vendorIds: string[] = [];
 const planIds: string[] = [];

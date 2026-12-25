@@ -19,7 +19,8 @@ const mocks = vi.hoisted(() => ({
   auditLogCreate: vi.fn(),
   cookies: vi.fn(),
   capturePlatformReferralAttribution: vi.fn(),
-  unpaidPlatformReferralClickId: vi.fn(),
+  resolvePlatformReferralClick: vi.fn(),
+  platformReferralDiscountBps: vi.fn(),
   platformReferralAttributionFindUnique: vi.fn(),
   getPaymentProvider: vi.fn(),
   paymentTransactionCreate: vi.fn(),
@@ -46,7 +47,8 @@ vi.mock("@/lib/platform-referral", () => ({
   FAILED_PLATFORM_SUBSCRIPTION_STATUS: "payment_failed",
   PLATFORM_REFERRAL_COOKIE: "celebratedeal_platform_referral",
   capturePlatformReferralAttribution: mocks.capturePlatformReferralAttribution,
-  unpaidPlatformReferralClickId: mocks.unpaidPlatformReferralClickId,
+  resolvePlatformReferralClick: mocks.resolvePlatformReferralClick,
+  platformReferralDiscountBps: mocks.platformReferralDiscountBps,
 }));
 vi.mock("@/lib/payment-providers", () => ({ getPaymentProvider: mocks.getPaymentProvider }));
 vi.mock("@/lib/db", () => ({
@@ -129,7 +131,10 @@ beforeEach(() => {
   mocks.subscriptionFindMany.mockResolvedValue([previousSubscription]);
   mocks.subscriptionFindUnique.mockResolvedValue(null);
   mocks.subscriptionFindFirst.mockResolvedValue(null);
-  mocks.unpaidPlatformReferralClickId.mockResolvedValue(null);
+  mocks.resolvePlatformReferralClick.mockImplementation(async (_db, { cookieClickId }: { cookieClickId: string | null }) => ({
+    status: cookieClickId ? "recorded" : "unrecorded", click: cookieClickId ? { id: cookieClickId } : null, carried: false,
+  }));
+  mocks.platformReferralDiscountBps.mockResolvedValue(0);
   mocks.platformReferralAttributionFindUnique.mockResolvedValue(null);
   mocks.subscriptionUpdateMany.mockResolvedValue({ count: 1 });
   mocks.subscriptionCreate.mockResolvedValue(createdSubscription);
@@ -445,6 +450,7 @@ describe("selectBillingPlanAction", () => {
       // The buyer comes from the session, never from the form.
       buyer: { userId: "user-owner", vendorId: "vendor-current" },
       capturedAt: expect.any(Date),
+      pricing: { listPriceCents: plan.monthlyPriceCents, discountBps: 0 },
     });
   });
 
@@ -521,6 +527,7 @@ describe("selectBillingPlanAction", () => {
       subscriptionId: createdSubscription.id,
       buyer: { userId: "user-owner", vendorId: "vendor-current" },
       capturedAt: expect.any(Date),
+      pricing: { listPriceCents: plan.monthlyPriceCents, discountBps: 0 },
     });
     expect(mocks.subscriptionCreate).not.toHaveBeenCalled();
 
@@ -532,16 +539,19 @@ describe("selectBillingPlanAction", () => {
   });
 
   it("carries the vendor's unpaid referral to a new selection made without the cookie (review R-1 a)", async () => {
-    mocks.unpaidPlatformReferralClickId.mockResolvedValue("click-earlier");
+    mocks.resolvePlatformReferralClick.mockResolvedValue({ status: "recorded", click: { id: "click-earlier" }, carried: true });
 
     await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
 
-    expect(mocks.unpaidPlatformReferralClickId).toHaveBeenCalledWith(expect.anything(), { vendorId: "vendor-current", excludeSubscriptionId: "subscription-new" });
+    expect(mocks.resolvePlatformReferralClick).toHaveBeenCalledWith(expect.anything(), {
+      cookieClickId: null, buyer: { userId: "user-owner", vendorId: "vendor-current" }, now: expect.any(Date),
+    });
     expect(mocks.capturePlatformReferralAttribution).toHaveBeenCalledWith(expect.anything(), {
       clickId: "click-earlier",
       subscriptionId: "subscription-new",
       buyer: { userId: "user-owner", vendorId: "vendor-current" },
       capturedAt: expect.any(Date),
+      pricing: { listPriceCents: plan.monthlyPriceCents, discountBps: 0 },
     });
   });
 
@@ -605,8 +615,12 @@ describe("selectBillingPlanAction", () => {
     const permit = `staging-payuni-plan-v1:${JSON.stringify({ deploymentHost: "staging-test.vercel.app", merchantId: "TESTMER", vendorId: "vendor-current", expiresAt: "2099-01-01T00:00:00.000Z" })}`;
     mocks.billingPlanFindFirst.mockResolvedValue({ ...plan, code: "staging-payuni-starter", monthlyPriceCents: 100, isActive: false, description: permit });
     mocks.paymentTransactionCreate.mockResolvedValue({ ...createdTransaction, providerName: "payuni", grossAmountCents: 100, metadata: { stagingPayUniPlanPermit: permit } });
-    await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
+    // The test plans have fixed prices: a referral discount never changes them (A21-10).
+    mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-1" }) });
+    mocks.platformReferralDiscountBps.mockResolvedValue(1_500);
+    await expect(selectBillingPlanAction(formData("click-1"))).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
     expect(mocks.paymentTransactionCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ providerName: "payuni", grossAmountCents: 100 }) });
+    expect(mocks.platformReferralDiscountBps).not.toHaveBeenCalled();
     expect(mocks.paymentTransactionUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { metadata: expect.objectContaining({ stagingPayUniPlanPermit: permit }) } }));
     expect(mocks.createCheckoutSession).toHaveBeenCalledOnce();
   });

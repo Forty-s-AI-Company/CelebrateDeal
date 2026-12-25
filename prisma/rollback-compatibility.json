@@ -149,6 +149,10 @@
     "20261224190000_payment_settlement_month_key": {
       "verdict": "compatible",
       "reason": "Adds nullable PaymentTransaction.settlementMonthKey with a NOT VALID format CHECK that NULL passes. Older code never reads or writes it. Rollback side effect: older code settles by occurredAt only, so late payments are missing from drafts (never counted twice). Do not generate or lock settlements while rolled back; scripts/settlement-missed-payments.ts lists what was missed."
+    },
+    "20261226100000_platform_referral_tiers": {
+      "verdict": "compatible",
+      "reason": "New tables, one defaulted and one nullable column on PlatformReferralAttribution, and a wider PlatformReferralCommission_kind_check; older code never touches them and writes only the earlier kinds. Rollback side effect: no referral discount, plan change commissions or agreed rates, and new commissions use the code's 20%, until newer code is redeployed. A replayed first payment recorded at another rate is refused; its payment and commission are already stored."
     }
   }
 }
