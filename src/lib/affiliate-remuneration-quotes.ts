@@ -21,9 +21,16 @@ export async function assertAffiliatePayoutFinanceActor(tx: Prisma.TransactionCl
   });
   if (!payer) throw new AffiliatePayoutMutationConflict();
 }
+/** Whether the partner may still take part now: partner, portal access, membership and account all active. */
+async function hasActivePortalAccess(tx: Prisma.TransactionClient, actor: { userId: string }, scope: AffiliateBankScope) {
+  return await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: { isActive: true }, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } }) !== null;
+}
+/** New quotes, signatures and exports: an active partner and the current books. */
 async function current(tx: Prisma.TransactionClient, actor: { userId: string }, scope: AffiliateBankScope, payoutId: string) {
-  const access = await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: { isActive: true }, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } });
-  if (!access) return null;
+  return await hasActivePortalAccess(tx, actor, scope) ? payableState(tx, scope, payoutId) : null;
+}
+/** The payout, its approved payee data, the merchant policy and the ledger as they stand now. */
+async function payableState(tx: Prisma.TransactionClient, scope: AffiliateBankScope, payoutId: string) {
   const payoutPolicy = await tx.merchantAffiliatePayoutPolicy.findUnique({ where: { vendorId: scope.vendorId } });
   if (!payoutPolicy?.enabled) return null;
   const payout = await tx.affiliatePayout.findFirst({ where: { ...scope, id: payoutId, status: "pending", payoutItemId: null } });
@@ -119,13 +126,18 @@ export async function exportAffiliateRemunerationQuote(db: Database, actor: { us
  * transaction before recording any payout as paid. F-052: a payout is only
  * paid against a current, signed and exported withholding snapshot under an
  * enabled merchant payout policy, and never while the platform payout switch
- * is on. There is no legacy path without a policy or snapshot. */
+ * is on. There is no legacy path without a policy or snapshot. The snapshot
+ * must match the books, payee data and policy; the caller checks the operator's
+ * finance role (assertAffiliatePayoutFinanceActor). A21-04: a partner switched
+ * off after the export can still be recorded as paid. */
 export async function affiliateRemunerationPaymentProof(tx: Prisma.TransactionClient, scope: AffiliateBankScope, payoutId: string, confirmation: FormData) {
   assertAffiliatePayoutsEnabled();
   const policy = await tx.merchantAffiliatePayoutPolicy.findUnique({ where: { vendorId: scope.vendorId } });
   const latest = await tx.affiliateRemunerationSnapshot.findFirst({ where: { ...scope, payoutId }, orderBy: { revision: "desc" } });
   if (!policy?.enabled || latest?.status !== "exported" || !latest.signedByUserId) throw new AffiliatePayoutMutationConflict();
-  const state = await current(tx, { userId: latest.signedByUserId }, scope, payoutId);
+  // A21-04: the transfer already happened against this snapshot, so whether the
+  // partner, the portal access or the signer is still active no longer matters.
+  const state = await payableState(tx, scope, payoutId);
   if (!state || latest.ledgerDigest !== state.ledgerDigest || latest.profileRevision !== state.profile.revision || latest.payoutPolicyRevision !== state.payoutPolicy.revision || latest.bankFeeCents !== state.payoutPolicy.bankFeeCents || latest.bankEncrypted !== state.profile.bankEncrypted || latest.taxIdentityEncrypted !== state.profile.taxIdentityEncrypted) throw new AffiliatePayoutMutationConflict();
   const quote = calculateAffiliateRemuneration({ grossAmountCents: state.payout.finalAmountCents, bankFeeCents: state.payoutPolicy.bankFeeCents, recipientType: state.profile.recipientType, nhiTreatment: state.profile.nhiTreatment, exemptionReference: state.profile.exemptionReference ?? undefined, invoiceReference: state.profile.invoiceReference ?? undefined });
   if (Object.entries(quote).some(([field, value]) => latest[field as keyof typeof latest] !== value)) throw new AffiliatePayoutMutationConflict();

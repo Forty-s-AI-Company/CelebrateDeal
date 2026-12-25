@@ -8,6 +8,7 @@ const dependencies = vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     auditLog: { findMany: vi.fn() },
+    $queryRaw: vi.fn(),
   };
 
   return {
@@ -290,12 +291,13 @@ describe("webhook retry worker", () => {
     expect(dependencies.processPaymentWebhook).not.toHaveBeenCalled();
   });
 
-  it("fetches only due failed events in next-retry order, obeys the limit, and returns that order", async () => {
+  // The scan itself (what is due, whose turn it is) runs on PostgreSQL in webhook-retry-fairness.db.test.ts.
+  it("runs the scanned events in their order and returns that order", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     const first = event({ id: "oldest", retryCount: 3, nextRetryAt: new Date("2024-12-31T23:58:00.000Z") });
     const second = event({ id: "newer", retryCount: 3, nextRetryAt: new Date("2024-12-31T23:59:00.000Z") });
-    dependencies.db.webhookEvent.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([first, second]);
+    dependencies.db.$queryRaw.mockResolvedValueOnce([first, second]);
     dependencies.db.webhookEvent.findUnique.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
     dependencies.db.webhookEvent.updateMany.mockResolvedValue({ count: 1 });
 
@@ -304,16 +306,7 @@ describe("webhook retry worker", () => {
       { eventId: second.id, status: "exhausted", inventoryUnavailable: false },
     ]);
     expect(dependencies.captureMessage).toHaveBeenCalledTimes(2);
-    expect(dependencies.db.webhookEvent.findMany).toHaveBeenNthCalledWith(1, {
-      where: { status: "retrying", updatedAt: { lte: new Date("2024-12-31T23:50:00.000Z") } },
-      orderBy: { updatedAt: "asc" },
-      take: 2,
-    });
-    expect(dependencies.db.webhookEvent.findMany).toHaveBeenNthCalledWith(2, {
-      where: { status: "failed", nextRetryAt: { lte: now } },
-      orderBy: { nextRetryAt: "asc" },
-      take: 2,
-    });
+    expect(dependencies.db.$queryRaw).toHaveBeenCalledOnce();
   });
 
   // Guard only: since A7 (#767) the paid path no longer throws

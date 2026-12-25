@@ -192,10 +192,11 @@ SELECT count(*) AS plaintext_rows
 | `RefundRecord_amounts_check` | 退款金額 > 0，兩個手續費退回 ≥ 0 |
 | `Settlement_status_check` | `draft`、`locked`、`ready_for_payout`、`paid` |
 | `Settlement_amounts_check` | 6 個費用欄與 `finalPayoutAmountCents` ≥ 0（`grossRevenueCents`、`payoutableAmountCents`、`adjustmentAmountCents` 可為負，F-039） |
-| `PayoutBatch_status_check` | `draft`、`exported`、`retrying`、`failed`、`completed` |
+| `PayoutBatch_status_check` | `draft`、`exported`、`retrying`、`failed`、`completed`、`cancelled`（A21-04） |
 | `PayoutBatch_amounts_check` | `totalAmountCents` ≥ 0、`totalCount` ≥ 0 |
-| `PayoutItem_status_check` | `pending`、`paid`、`failed`、`retrying` |
+| `PayoutItem_status_check` | `pending`、`paid`、`failed`、`retrying`、`cancelled`（A21-04） |
 | `PayoutItem_amounts_check` | `payoutAmountCents` ≥ 0、`retryCount` ≥ 0 |
+| `PayoutItem_cancelled_released_check`（`20261225100000`，A21-04） | `cancelled` 的項目 `settlementId` 必須為 NULL |
 
 Partial unique index：`RefundRecord_paymentTransactionId_providerEventId_key`（`"providerEventId" IS NOT NULL` 時，同一筆付款的同一個 provider 事件只記一次）、`PayoutItem_vendorId_settlementId_key`（`"settlementId" IS NOT NULL` 時，一筆月結只有一個撥款項目）。
 
@@ -236,7 +237,7 @@ Partial unique index：`RefundRecord_paymentTransactionId_providerEventId_key`�
        UNION ALL
        SELECT 'PayoutBatch_status_check', count(*)
          FROM "PayoutBatch"
-        WHERE ("status" IN ('draft', 'exported', 'retrying', 'failed', 'completed')) IS FALSE
+        WHERE ("status" IN ('draft', 'exported', 'retrying', 'failed', 'completed', 'cancelled')) IS FALSE
        UNION ALL
        SELECT 'PayoutBatch_amounts_check', count(*)
          FROM "PayoutBatch"
@@ -244,7 +245,7 @@ Partial unique index：`RefundRecord_paymentTransactionId_providerEventId_key`�
        UNION ALL
        SELECT 'PayoutItem_status_check', count(*)
          FROM "PayoutItem"
-        WHERE ("status" IN ('pending', 'paid', 'failed', 'retrying')) IS FALSE
+        WHERE ("status" IN ('pending', 'paid', 'failed', 'retrying', 'cancelled')) IS FALSE
        UNION ALL
        SELECT 'PayoutItem_amounts_check', count(*)
          FROM "PayoutItem"

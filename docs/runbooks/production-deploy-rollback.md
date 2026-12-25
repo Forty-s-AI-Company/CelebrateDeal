@@ -211,6 +211,8 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 1. 換完之後只能用 `Production deploy` 重新部署（先 `skip`，驗收後再用回滾 workflow 指過去，或直接 `switch`），不能回滾到換之前建的部署。
 2. 新部署 READY 並驗收後，owner 把 `PRODUCTION_ROLLBACK_NOT_BEFORE` 改成新部署的建立時間（Summary「新部署」那一行）。之後 workflow 會自動拒絕更早的部署，包括 `previous` 和部署失敗時的自動切回。
 
+- **回滾到 A21-04（2026-12-25，migration `20261225100000_payout_cancelled_status`）之前的版本時**：告訴平台財務，在新版重新部署前不要從「平台批次出款」下載匯款檔。舊版的檔案會列出批次內所有項目，包括已付款與已取消的，送交銀行會重複匯款。
+
 ### 5.2 正式網址狀態不明時
 
 出現 `revert=REVERT_FAILED`、Summary 寫「無法確認」，或部署／回滾 run 被取消、逾時：
