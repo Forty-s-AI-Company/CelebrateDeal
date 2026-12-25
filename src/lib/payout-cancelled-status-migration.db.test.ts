@@ -79,9 +79,15 @@ async function constraints(client: Pick<Prisma.TransactionClient, "$queryRaw"> =
 }
 const expected = (validated: boolean) => [BATCH, RELEASED, ITEM].map((name) => ({ name, definition: `${DEFINITIONS[name]}${validated ? "" : " NOT VALID"}`, validated }));
 
-/** Both tables as they were before A21-04. */
+/**
+ * Both tables as they were before A21-04. No row could be cancelled then, so
+ * rows other test files left cancelled in the shared database get a former
+ * status first; the rollback gives them back.
+ */
 async function beforeA2104(tx: Prisma.TransactionClient) {
   await run(tx, [
+    `UPDATE "PayoutBatch" SET "status" = 'failed' WHERE "status" = 'cancelled'`,
+    `UPDATE "PayoutItem" SET "status" = 'failed' WHERE "status" = 'cancelled'`,
     `ALTER TABLE "PayoutBatch" DROP CONSTRAINT "${BATCH}", ADD CONSTRAINT "${BATCH}" CHECK (${originalPredicate(BATCH)})`,
     `ALTER TABLE "PayoutItem" DROP CONSTRAINT "${ITEM}", DROP CONSTRAINT "${RELEASED}", ADD CONSTRAINT "${ITEM}" CHECK (${originalPredicate(ITEM)})`,
   ]);
