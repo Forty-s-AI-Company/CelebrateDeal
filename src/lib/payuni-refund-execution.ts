@@ -1,3 +1,4 @@
+import { applyPlatformBillingRefund, platformBillingRefundAudit } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
 import { randomBytes } from "node:crypto";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
@@ -265,6 +266,13 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
             occurredAt: refundOccurredAt,
           });
           await applyPlatformSubscriptionRefundProjection(tx, transaction, refundOccurredAt);
+          // A21-03: the referral commission and invoice of a platform payment.
+          const billingRefund = await applyPlatformBillingRefund(tx, {
+            payment: transaction,
+            eventIdentity: accountingEventIdentity,
+            refundAmountCents: input.refundAmountCents,
+            occurredAt: refundOccurredAt,
+          });
           const auditData = {
             vendorId: reserved.transaction.vendorId,
             actorId: input.actor.id,
@@ -273,7 +281,10 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
             targetType: "PaymentTransaction",
             targetId: reserved.transaction.id,
             before: auditSnapshot(reserved.transaction),
-            after: auditSnapshot(transaction),
+            after: auditSnapshot({
+              ...transaction,
+              ...platformBillingRefundAudit(billingRefund),
+            }),
           };
           // The application transaction always owns AuditLog. The fallback is
           // retained for the narrow transaction double used by legacy action

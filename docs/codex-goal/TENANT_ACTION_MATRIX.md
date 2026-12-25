@@ -112,7 +112,7 @@
 | route | `affiliates/[affiliateId]/remuneration/[snapshotId]/export`、`live-chat/instructor` | lib db（route 本身只有 mock） |
 | 公開 route | `form-submissions`、`live-interactions`、`live-watch-link` | route 層 db test |
 
-不適用（不接受外部 ID，或只用 session 自己的 user／vendor）：登入、密碼、MFA、session 撤銷 13 個；onboarding、追蹤設定、品牌以外的設定類；`createSalesTeamAction`、`createConsultationEventAction`、`importSystemRolesAction`、`upsertBlacklistAction` 等只建立在 session vendor 底下的 action；平台管理員 action（月結、出款批次、退款、webhook 重送、凍結商家、平台推薦出款、Beta 功能授權、帳號安全、Stream 對帳、`voidAffiliateCommissionAction`、`recordCoursePayoutOutcomeAction`），其 vendor 角色被拒有 `src/lib/auth.test.ts` 回歸。
+不適用（不接受外部 ID，或只用 session 自己的 user／vendor）：登入、密碼、MFA、session 撤銷 13 個；onboarding、追蹤設定、品牌以外的設定類；`createSalesTeamAction`、`createConsultationEventAction`、`importSystemRolesAction`、`upsertBlacklistAction` 等只建立在 session vendor 底下的 action；平台管理員 action（月結、出款批次、退款、webhook 重送、凍結商家、平台推薦出款、Beta 功能授權、封測方案套用與結束（`applyBetaPlanAction`、`endBetaPlanAction`，商家角色與過期 MFA 被拒、只影響指定商家見 `src/app/actions/finance-step-up.db.test.ts`）、帳號安全、Stream 對帳、`voidAffiliateCommissionAction`、`recordCoursePayoutOutcomeAction`），其 vendor 角色被拒有 `src/lib/auth.test.ts` 回歸。
 
 ## 仍未涵蓋（API route，留下一批）
 

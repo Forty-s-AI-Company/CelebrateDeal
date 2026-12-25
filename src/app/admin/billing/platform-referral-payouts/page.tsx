@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { Search } from "lucide-react";
-import { createPlatformReferralPayoutBatchAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "@/app/actions/platform-referral-payout-actions";
+import { createPlatformReferralPayoutBatchAction, recalculatePlatformReferralPayoutAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "@/app/actions/platform-referral-payout-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
@@ -19,6 +19,7 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
+import { listPlatformReferralPayoutDifferences, type PlatformReferralPayoutDifference } from "@/lib/platform-referral-payout";
 import { PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH } from "@/lib/platform-referral-vendor-stop";
 
 /** Newest self-serve codes shown on this page; older ones are still enforced, just not listed. */
@@ -198,9 +199,60 @@ function ReferredVendors({ list, query, feedback, failure }: { list: Awaited<Ret
   );
 }
 
+/** Newest months first; more than this many changed payouts at once needs a person to look anyway. */
+const PAYOUT_DIFFERENCE_LIMIT = 200;
+
+/**
+ * A21-03: payouts whose commission ledger changed after they were batched,
+ * paid or voided. They are left out of new batches; only a batched one can be
+ * recalculated, and nothing is taken back automatically.
+ */
+function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <Card className="mb-6 overflow-x-auto p-0">
+      <div className="px-5 pt-5">
+        <h2 className="font-semibold text-slate-950">金額和佣金帳目不同的出款</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          進批次或出款之後有退款、拒付或新佣金，出款金額和目前的佣金帳目對不上。建立批次時會略過這些，其他推薦人照常。最多列出 {PAYOUT_DIFFERENCE_LIMIT} 筆，月份新的在前。
+        </p>
+      </div>
+      <table className="mt-4 w-full min-w-[760px] text-sm">
+        <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-4 py-3">月份／狀態</th><th className="px-4 py-3">推薦人</th><th className="px-4 py-3">出款金額</th><th className="px-4 py-3">目前帳目</th><th className="px-4 py-3">差額</th><th className="px-4 py-3">怎麼處理</th></tr></thead>
+        <tbody className="divide-y divide-border">
+          {rows.map((row) => (
+            <tr key={row.payoutId} className="align-top">
+              <td className="px-4 py-4"><p className="font-semibold text-slate-950">{row.monthKey}</p><Badge tone={statusTone(row.status)}>{statusLabel("finance", row.status)}</Badge></td>
+              <td className="px-4 py-4 [overflow-wrap:anywhere]"><p className="font-semibold text-slate-950">{row.ownerName}</p><p className="mt-1 text-xs text-slate-500">{row.ownerEmail}</p></td>
+              <td className="px-4 py-4 tabular-nums text-slate-700">{formatCurrency(row.payoutAmountCents)}</td>
+              <td className="px-4 py-4 tabular-nums text-slate-700">{formatCurrency(row.ledgerAmountCents)}</td>
+              <td className="px-4 py-4 font-semibold tabular-nums text-slate-950">{formatCurrency(row.differenceCents)}</td>
+              <td className="px-4 py-4 text-slate-600">
+                {row.status === "batched" ? (
+                  <form action={recalculatePlatformReferralPayoutAction}>
+                    <CsrfField />
+                    <input type="hidden" name="id" value={row.payoutId} />
+                    <FormSubmitButton pendingChildren="重算中…" pendingMessage="正在依目前的佣金帳目重算這筆出款，請勿重複送出。" confirmMessage={`確認重算 ${row.ownerName} ${row.monthKey} 的出款？金額會從 ${formatCurrency(row.payoutAmountCents)} 改成 ${formatCurrency(row.ledgerAmountCents)}，並移出目前的批次。${row.ledgerAmountCents > 0 ? "下次建立批次時會再收進去。" : "因為已沒有應付金額，這筆會直接結案。"}`} className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">重算這筆</FormSubmitButton>
+                  </form>
+                ) : row.status === "paid" ? (
+                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金，這筆還沒付。系統不會自動補付，請人工處理。"
+                ) : "已作廢，之後又有新佣金。系統不會自動補付，請人工確認。"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Card>
+  );
+}
+
 const GENERIC_ERROR_MESSAGE = "平台推薦出款操作未完成，請重新整理後依目前狀態處理。";
 /** Only these fixed codes get their own text; anything else in ?error= shows the generic one. */
 const ERROR_MESSAGES = new Map<string, string>([
+  ["ledger_changed", "進批次後有退款或拒付，出款金額和目前的佣金帳目不同，請先重算這筆。沒有記錄出款或作廢。"],
+  ["ledger_unchanged", "出款金額和目前的佣金帳目相同，不需要重算。"],
+  ["month_not_ended", "這個月份還沒結束（以 UTC 計算，台灣時間要到下個月 1 日早上 8 點），不能建立出款批次。"],
+  ["nothing_to_batch", "這個月份沒有可以進批次的出款。金額和佣金帳目不同的出款會被略過，請先處理下方清單。"],
   ["invalid_vendor_stop", `停止推薦佣金要填寫原因（最多 ${PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} 字）。`],
   ["vendor_not_referred", "找不到這家有平台推薦紀錄的商家，沒有做任何變更。"],
   ["vendor_already_stopped", "這家商家已經是停止狀態，原因沒有變更。"],
@@ -213,6 +265,11 @@ const REFERRED_VENDOR_ERRORS = new Set(["invalid_vendor_stop", "vendor_not_refer
 const STATUS_MESSAGES = new Map<string, string>([
   ["vendor_stopped", "已停止這家商家的平台推薦佣金。停止中的商家排在清單最前面。"],
   ["vendor_resumed", "已恢復這家商家的平台推薦佣金，之後新建立的結帳付款才會計算。"],
+]);
+
+/** Shown at the top of the page, unlike the stop / resume messages. */
+const PAYOUT_STATUS_MESSAGES = new Map<string, string>([
+  ["payout_recalculated", "已依目前的佣金帳目重算，並移出原本的批次。還有應付金額的，下次建立批次時會再收進去；沒有應付金額的已直接結案。"],
 ]);
 
 function statusTone(status: string) {
@@ -240,6 +297,8 @@ export default async function AdminPlatformReferralPayoutsPage({
     orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
     include: { owner: true, payoutBatch: true },
   });
+  const differences = await listPlatformReferralPayoutDifferences(getDb(), { limit: PAYOUT_DIFFERENCE_LIMIT });
+  const changedPayoutIds = new Set(differences.map((row) => row.payoutId));
   const selfServeCodes = await loadSelfServeReferralCodes();
   const referredVendors = await listReferredVendors(getDb(), vendorFilters);
   const open = payouts.filter((payout) => payout.status === "pending" || payout.status === "batched");
@@ -252,15 +311,18 @@ export default async function AdminPlatformReferralPayoutsPage({
         description="按只增不改的平台推薦帳目彙整推薦人應付金額；批次／已付款只代表本機人工結果，不代表銀行、KYC、稅務或外部轉帳已完成。"
       />
       {error && !REFERRED_VENDOR_ERRORS.has(error) ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{ERROR_MESSAGES.get(error) ?? GENERIC_ERROR_MESSAGE}</p> : null}
+      {!error && status && PAYOUT_STATUS_MESSAGES.has(status) ? <p className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{PAYOUT_STATUS_MESSAGES.get(status)}</p> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card><p className="text-sm font-medium text-slate-500">待處理筆數</p><p className="mt-2 text-3xl font-bold text-slate-950">{open.length}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">待處理金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(openAmount)}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">資料邊界</p><p className="mt-2 text-sm text-slate-600">人工覆核／出款編號；不讀取或保存銀行 credential。</p></Card>
       </div>
 
+      <PayoutDifferences rows={differences} />
+
       <Card className="mb-6">
         <h2 className="font-semibold text-slate-950">建立本機出款批次</h2>
-        <p className="mt-1 text-sm text-slate-500">只同步只增不改的帳目與建立人工覆核批次，不會呼叫銀行或付款服務。</p>
+        <p className="mt-1 text-sm text-slate-500">只同步只增不改的帳目與建立人工覆核批次，不會呼叫銀行或付款服務。只能選已經結束的月份。</p>
         <form action={createPlatformReferralPayoutBatchAction} className="mt-4 flex flex-wrap gap-2">
           <CsrfField />
           <input name="monthKey" required pattern="[0-9]{4}-(0[1-9]|1[0-2])" placeholder="2026-07" className="h-10 rounded-md border border-border px-3 text-sm" />
@@ -289,7 +351,9 @@ export default async function AdminPlatformReferralPayoutsPage({
                   <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}</td>
                   <td className="px-5 py-4">
-                    {payout.status === "batched" ? (
+                    {payout.status === "batched" && changedPayoutIds.has(payout.id) ? (
+                      <p className="max-w-xs text-xs text-orange-700">進批次後佣金帳目有變動，請先在上方清單重算這筆。</p>
+                    ) : payout.status === "batched" ? (
                       <div className="grid gap-2">
                         <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄平台推薦出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆平台推薦出款標記為已付款？" className="h-9 rounded-md bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800">記錄已付款</FormSubmitButton></form>
                         <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢平台推薦出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆平台推薦出款？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>

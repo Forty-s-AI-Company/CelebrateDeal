@@ -14,8 +14,8 @@ export type PublishFlowState =
   | { phase: "save_failed"; message: string; code?: string }
   | { phase: "checking" }
   | { phase: "blocked"; message: string; code?: string; publication?: LandingPagePublicationStatus }
-  | { phase: "ready"; publication?: LandingPagePublicationStatus }
-  | { phase: "publishing"; publication?: LandingPagePublicationStatus };
+  | { phase: "ready"; publication?: LandingPagePublicationStatus; liveFormNotice?: string }
+  | { phase: "publishing"; publication?: LandingPagePublicationStatus; liveFormNotice?: string };
 
 export type PublishFixKind = "commerce" | "page_settings" | "reload" | "edit";
 export type PublishFix = { kind: PublishFixKind; label: string } | { kind: "management"; label: string };
@@ -127,6 +127,7 @@ export function FunnelPublishDrawer({ state, published, commerce, managementHref
   const rows = rowStatuses(state);
   const action = published ? "更新發布" : "發布";
   const publication = "publication" in state ? state.publication : undefined;
+  const liveFormNotice = "liveFormNotice" in state ? state.liveFormNotice : undefined;
   const canRetry = state.phase === "blocked" || state.phase === "save_failed";
   const footer = <div className="flex flex-wrap items-center justify-end gap-2">
     <button type="button" onClick={onClose} disabled={state.phase === "publishing"} className="inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-50">取消</button>
@@ -151,6 +152,10 @@ export function FunnelPublishDrawer({ state, published, commerce, managementHref
       <p className="font-semibold">{commerce === "unbound" ? "這個頁面的結帳元件還沒有連結商品" : "這個頁面連結的商品目前無法販售"}</p>
       <p>可以先發布，但訪客在這個頁面無法結帳。</p>
       <FixButton fix={{ kind: "commerce", label: "選取結帳元件並選擇商品" }} onFix={onFix} />
+    </div> : null}
+    {liveFormNotice ? <div data-publish-live-form-warning className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm leading-6 text-amber-950">
+      <p>{liveFormNotice}</p>
+      <FixButton fix={{ kind: "page_settings", label: "開啟頁面設定" }} onFix={onFix} />
     </div> : null}
     <PublicationNote publication={publication} />
   </SideDrawer>;
