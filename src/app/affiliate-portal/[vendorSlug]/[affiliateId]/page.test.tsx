@@ -21,7 +21,7 @@ vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
 
 import AffiliateStatement from "./page";
 
-const row = { monthKey: "2026-10", status: "pending", attributedAt: new Date("2026-10-06T00:00:00.000Z"), balanceCents: 6900 };
+const row = { monthKey: "2026-10", earnedMonthKey: "2026-10", status: "pending", attributedAt: new Date("2026-10-06T00:00:00.000Z"), balanceCents: 6900 };
 const statement = {
   affiliate: { id: "affiliate-upline", name: "合成上線", code: "TESTP1" },
   balanceCents: 11970,
@@ -61,6 +61,12 @@ describe("/affiliate-portal/[vendorSlug]/[affiliateId]", () => {
     expect(html).toContain("<td>NT$69</td>");
     // Source rows are wrapped by a horizontally scrollable table container.
     expect(html).toMatch(/<div class="[^"]*overflow-x-auto[^"]*"><table/u);
+  });
+
+  it("says which month a commission was earned in when a later month pays it (A20-04 n-3)", async () => {
+    expect(renderToStaticMarkup(await render())).not.toContain("付款月份");
+    mocks.getStatement.mockResolvedValue({ ...statement, commissions: [{ ...statement.commissions[0], earnedMonthKey: "2026-08" }] });
+    expect(renderToStaticMarkup(await render())).toContain("付款月份 2026-08，入帳時該月已結算，併入 2026-10");
   });
 
   it("reads the statement for the authenticated user and the slug's vendor only", async () => {

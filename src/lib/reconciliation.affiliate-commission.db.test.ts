@@ -126,6 +126,32 @@ describe("affiliate commission reconciliation: only a missing commission that is
     await expect(check(refunded, { process: false })).resolves.toMatchObject({ result: { status: "pass", expected: "none" } });
   });
 
+  // A20-04 n-1: the check repeats the booking's conditions, so both are run on the same facts.
+  it.each(["course", "legacy", "goods"] as const)("excuses a missing %s commission exactly when the real booking makes none", async (kind) => {
+    for (const rateBps of [0, 1, 1_000]) {
+      for (const state of ["active", "deactivated", "already refunded"] as const) {
+        const prepared = async () => {
+          const t = await tenant(rateBps);
+          const payment = await checkout(t, kind);
+          if (state === "deactivated") await db.affiliate.update({ where: { id: t.affiliate.id }, data: { isActive: false } });
+          if (state === "already refunded") {
+            await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: payment.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic", createdAt: new Date(Date.now() - 1_000) } });
+          }
+          return { t, payment };
+        };
+        // Goods orders are booked from their frozen terms; a refund before the paid event is not part of them.
+        if (kind === "goods" && state === "already refunded") continue;
+        const booked = await prepared();
+        await processPaymentWebhook(payload(booked.payment, { eventType: "paid", grossAmountCents: PRICE }));
+        const isBooked = await db.affiliateCommission.count({ where: { vendorId: booked.t.vendor.id } }) > 0;
+        const missing = await prepared();
+        // The goods calculation is written with the commission; a missing one is always an error.
+        const status = kind === "goods" || isBooked ? "fail" : "pass";
+        expect({ rateBps, state, status: (await check(missing.payment, { process: false })).result?.status }).toEqual({ rateBps, state, status });
+      }
+    }
+  });
+
   it("does not excuse a missing commission because of a refund that came after the payment", async () => {
     const t = await tenant(1_000);
     const payment = await checkout(t, "course");

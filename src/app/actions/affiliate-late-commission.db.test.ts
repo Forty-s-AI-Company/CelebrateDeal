@@ -9,6 +9,7 @@ import { createBankAccountKeyring } from "@/lib/bank-account";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
+import { readOverdueAffiliateCommissions } from "@/lib/overdue-affiliate-commissions";
 import { createReservedPaymentTransaction } from "@/lib/inventory-reservations";
 import { setMerchantAffiliatePayoutPolicy } from "@/lib/merchant-affiliate-payout-policy";
 import { freezeMerchantAffiliateCheckout } from "@/lib/merchant-affiliate-policy-service";
@@ -407,6 +408,34 @@ describe("booking a commission while its month is locked, forced to overlap (A20
     const inJuly = (await commissionOf(payment)).monthKey === JULY;
     await expect(commissionOf(payment)).resolves.toMatchObject(inJuly ? { status: "locked" } : { monthKey: AUGUST, status: "pending" });
     await expect(payoutOf(t, JULY)).resolves.toMatchObject({ finalAmountCents: inJuly ? 800 : 500 });
+  });
+});
+
+describe("commissions of an older month that are in no payout yet (A21-11)", { timeout: 60_000 }, () => {
+  it("lists them per merchant and month until the month is locked, and never last month's", async () => {
+    const t = await tenant("overdue");
+    const other = await tenant("overdue-other");
+    const now = new Date("2026-09-15T00:00:00.000Z");
+    const listed = async () => (await readOverdueAffiliateCommissions(db, { vendorIds: [t.vendor.id, other.vendor.id], now })).rows;
+    const first = await sale(t, 5_000, "2026-07-10T00:00:00.000Z");
+    const second = await sale(t, 3_000, "2026-07-11T00:00:00.000Z");
+    const refunded = await sale(t, 2_000, "2026-07-12T00:00:00.000Z");
+    await callback(t, refunded.payment, { eventType: "refunded", refundAmountCents: 2_000 });
+    await callback(t, second.payment, { eventType: "partially_refunded", refundAmountCents: 1_000 });
+    await sale(t, 9_000, "2026-08-10T00:00:00.000Z");
+    await sale(other, 9_000, "2026-08-10T00:00:00.000Z");
+    const row = { vendorId: t.vendor.id, vendorName: t.vendor.name, monthKey: JULY, commissionCount: 2 };
+    const owed = await commissionLedgerBalance(db, t.vendor.id, first.commission.id) + await commissionLedgerBalance(db, t.vendor.id, second.commission.id);
+    expect(owed).toBe(700);
+
+    await expect(listed()).resolves.toEqual([{ ...row, balanceCents: owed, settlement: "none" }]);
+    const july = await settle(t, JULY);
+    await expect(listed()).resolves.toEqual([{ ...row, balanceCents: owed, settlement: "draft" }]);
+    await expect(july.lock()).resolves.toBe(LOCKED);
+    await expect(listed()).resolves.toEqual([]);
+
+    const stranded = await stuckCommission(t, JULY);
+    await expect(listed()).resolves.toEqual([{ ...row, commissionCount: 1, balanceCents: await commissionLedgerBalance(db, t.vendor.id, stranded.commission.id), settlement: "locked" }]);
   });
 });
 

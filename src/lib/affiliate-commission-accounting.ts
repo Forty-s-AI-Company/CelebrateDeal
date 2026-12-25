@@ -159,13 +159,58 @@ export async function appendDisputeLedgerEntry(
   return appendCommissionLedgerEntry(db, { ...input, disputeCaseId, amountCents });
 }
 
+const DISPUTE_ENTRY_TYPES = ["dispute_opened", "dispute_released", "dispute_lost"] as const satisfies readonly CommissionLedgerEntryType[];
+const disputeEntrySelect = { entryType: true, providerName: true, disputeCaseId: true } as const;
+type DisputeEntry = { entryType: CommissionLedgerEntryType; providerName: string; disputeCaseId: string | null };
+
 /** Accounting balance remains refundable; an unresolved case independently
  * holds the full remaining amount until its terminal outcome is recorded. */
+function payableState(balanceCents: number, disputes: readonly DisputeEntry[]) {
+  const key = (entry: DisputeEntry) => JSON.stringify([entry.providerName, entry.disputeCaseId]);
+  const terminal = new Set(disputes.filter(entry => entry.entryType !== "dispute_opened").map(key));
+  const hasOpenDispute = disputes.some(entry => entry.entryType === "dispute_opened" && !terminal.has(key(entry)));
+  return { balanceCents, hasOpenDispute, heldCents: hasOpenDispute ? balanceCents : 0, payableCents: hasOpenDispute ? 0 : balanceCents };
+}
+
 export async function commissionLedgerPayableState(db: LedgerClient, vendorId: string, affiliateCommissionId: string) {
   const balanceCents = await commissionLedgerBalance(db, vendorId, affiliateCommissionId);
-  const entries = await db.affiliateCommissionLedgerEntry.findMany({ where: { vendorId, affiliateCommissionId, entryType: { in: ["dispute_opened", "dispute_released", "dispute_lost"] } }, select: { entryType: true, providerName: true, disputeCaseId: true } });
-  const key = (entry: typeof entries[number]) => JSON.stringify([entry.providerName, entry.disputeCaseId]);
-  const terminal = new Set(entries.filter(entry => entry.entryType !== "dispute_opened").map(key));
-  const hasOpenDispute = entries.some(entry => entry.entryType === "dispute_opened" && !terminal.has(key(entry)));
-  return { balanceCents, hasOpenDispute, heldCents: hasOpenDispute ? balanceCents : 0, payableCents: hasOpenDispute ? 0 : balanceCents };
+  const disputes = await db.affiliateCommissionLedgerEntry.findMany({
+    where: { vendorId, affiliateCommissionId, entryType: { in: [...DISPUTE_ENTRY_TYPES] } },
+    select: disputeEntrySelect,
+  });
+  return payableState(balanceCents, disputes);
+}
+
+/**
+ * Ids per query when a whole month is read (A21-11). By id, both ledgers use
+ * their (vendorId, commission) index whatever the table statistics say; a join
+ * over a month that was just booked could be planned as a nested loop.
+ */
+export const LEDGER_READ_BATCH = 5_000;
+
+export function ledgerReadBatches(ids: readonly string[]) {
+  return Array.from({ length: Math.ceil(ids.length / LEDGER_READ_BATCH) }, (_, index) => ids.slice(index * LEDGER_READ_BATCH, (index + 1) * LEDGER_READ_BATCH));
+}
+
+/**
+ * A21-11: the same state for many commissions of this vendor, in two queries
+ * per LEDGER_READ_BATCH of them. A commission without ledger entries has a
+ * balance of 0, as in commissionLedgerPayableState.
+ */
+export async function commissionLedgerPayableStates(db: LedgerClient, vendorId: string, affiliateCommissionIds: readonly string[]) {
+  const balanceOf = new Map<string, number>();
+  const disputesOf = new Map<string, DisputeEntry[]>();
+  for (const ids of ledgerReadBatches(affiliateCommissionIds)) {
+    const where = { vendorId, affiliateCommissionId: { in: ids } };
+    const balances = await db.affiliateCommissionLedgerEntry.groupBy({ by: ["affiliateCommissionId"], where, _sum: { amountCents: true } });
+    for (const row of balances) balanceOf.set(row.affiliateCommissionId, row._sum.amountCents ?? 0);
+    const disputes = await db.affiliateCommissionLedgerEntry.findMany({
+      where: { ...where, entryType: { in: [...DISPUTE_ENTRY_TYPES] } },
+      select: { affiliateCommissionId: true, ...disputeEntrySelect },
+    });
+    for (const { affiliateCommissionId, ...entry } of disputes) {
+      disputesOf.set(affiliateCommissionId, [...(disputesOf.get(affiliateCommissionId) ?? []), entry]);
+    }
+  }
+  return (affiliateCommissionId: string) => payableState(balanceOf.get(affiliateCommissionId) ?? 0, disputesOf.get(affiliateCommissionId) ?? []);
 }
