@@ -6,7 +6,7 @@ import { LoaderCircle, LockKeyhole, PackageCheck } from "lucide-react";
 import { FullPageLink } from "@/components/full-page-link";
 import { policyCenterPublication, resolvePolicyStatus } from "@/lib/policy-publication";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { CHECKOUT_ADMISSION_EXPIRED_CODE } from "@/lib/buyer-repay-copy";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, REPLACED_ORDER_CHANGED_CODE } from "@/lib/buyer-repay-copy";
 import {
   CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE,
   CommerceCheckoutAdmissionResponseSchema,
@@ -19,6 +19,7 @@ import {
   isAllowedCheckoutDestination,
   recoveryErrorMessage,
   shouldDiscardCheckoutAdmission,
+  shouldDiscardCheckoutIdentity,
   isDiscountCodeErrorCode,
   type CheckoutPrice,
   type CommerceCheckoutAdmissionResponse,
@@ -28,10 +29,12 @@ import type { CustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { CheckoutInvoiceFields } from "@/components/checkout-invoice-fields";
 import { CheckoutDiscountCodeField, DISCOUNT_CODE_INPUT_NAME } from "@/components/checkout-discount-code-field";
 import {
+  checkoutIdempotencyStorageKey,
   clearCheckoutIdempotencyKey,
   clearCheckoutRecoveryRecord,
   getOrCreateCheckoutIdempotencyKey,
   readCheckoutIdempotencyKey,
+  readReplacedCheckoutKey,
   saveCheckoutRecoveryRecord,
 } from "@/lib/checkout-idempotency";
 import { formatCurrency } from "@/lib/format";
@@ -290,16 +293,28 @@ function checkoutShipping(text: (name: string) => string) {
   };
 }
 
+/**
+ * Sends a request with one field that a server deployed before this page does
+ * not know and refuses as a bad request (400, before it reads or writes
+ * anything). It is then sent once more without the field, which is what the
+ * page of that server did (A21-06 review n-1).
+ */
+async function postWithNewField(url: string, body: Record<string, unknown>, field: string, signal: AbortSignal) {
+  const send = (payload: Record<string, unknown>) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const response = await send(body);
+  return response.status === 400 && body[field] !== undefined ? send({ ...body, [field]: undefined }) : response;
+}
+
 type AdmissionAnswer = { refusal?: { status: number; code: string | undefined }; data?: CommerceCheckoutAdmissionResponse };
 
 /** Asks for a signed admission of this checkout identity. Without `refusal` and `data` the answer was not usable. */
 async function requestAdmission(body: { idempotencyKey: string } & Record<string, unknown>, signal: AbortSignal): Promise<AdmissionAnswer> {
-  const response = await fetch("/api/payments/checkout/admission", {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
-    body: JSON.stringify(body),
-    signal,
-  });
+  const response = await postWithNewField("/api/payments/checkout/admission", body, "displayedPrice", signal);
   if (!response.ok) return { refusal: { status: response.status, code: await readCheckoutErrorCode(response) } };
   const parsed = CommerceCheckoutAdmissionResponseSchema.safeParse(await response.json());
   return { data: parsed.success && parsed.data.idempotencyKey === body.idempotencyKey ? parsed.data : undefined };
@@ -342,6 +357,28 @@ function clearPersistedCheckoutIdentity(vendorId: string, productId: string) {
   } catch {
     // A storage cleanup failure must not block a known checkout response.
   }
+}
+
+/** The order this purchase replaces, if the buyer came from one (A21-06 review m-2). */
+function replacedIdempotencyKey(idempotencyKey: string) {
+  try {
+    return readReplacedCheckoutKey(window.sessionStorage, idempotencyKey) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Goes back to the replaced order, so that a reload or another click asks about it instead of starting a new one. */
+function returnToReplacedOrder(vendorId: string, productId: string, idempotencyKey: string) {
+  const replaced = replacedIdempotencyKey(idempotencyKey);
+  if (!replaced) return idempotencyKey;
+  try {
+    window.sessionStorage.setItem(checkoutIdempotencyStorageKey(vendorId, productId), replaced);
+  } catch {
+    // Kept in memory by the caller.
+  }
+  rememberCheckoutAttempt(vendorId, productId, replaced);
+  return replaced;
 }
 
 function rememberCheckoutAttempt(vendorId: string, productId: string, idempotencyKey: string) {
@@ -411,9 +448,10 @@ export function CommerceCheckoutForm({
   const [buyerContact, setBuyerContact] = useState<BuyerContact>({ name: "", phone: "" });
   const contactStep = formMode === "two_step" && checkoutStep === 1;
   const admission = useRef<{ admissionToken: string; idempotencyKey: string } | null>(null);
-  // The identity of an admission that is not valid any more, until the checkout API answers a new one.
-  // In memory as well: without browser storage it would be lost with the admission.
-  const expiredIdentity = useRef<string | null>(null);
+  // The identity of an admission that was given up, for the next one. In memory
+  // as well: without browser storage it would be lost with the admission.
+  const keptIdentity = useRef<string | null>(null);
+  const lastAdmissionExpired = useRef(false);
   const admittedAt = useRef(0);
   const statusRef = useRef<HTMLParagraphElement>(null);
   const requiresShipping = checkoutRequiresShipping(fulfillmentType);
@@ -438,25 +476,22 @@ export function CommerceCheckoutForm({
   }, [productId, recoveryOnly, vendorId]);
   /** Gives up what the refusal made useless, and returns what to tell the buyer. */
   function resetAfterRefusal(status: number, errorCode: string | undefined) {
-    if (errorCode === CHECKOUT_ADMISSION_EXPIRED_CODE) {
-      // Only the admission and the price it signed are over. An earlier answer
-      // may have been lost, so the next click must ask with the same identity.
-      const refusedBefore = expiredIdentity.current !== null;
-      expiredIdentity.current = admission.current?.idempotencyKey ?? expiredIdentity.current;
-      admission.current = null;
-      setConfirmedOffer(null);
-      return admissionRefusedMessage(refusedBefore, admittedAt.current, status, errorCode);
-    }
-    expiredIdentity.current = null;
-    const refusal = refusalMessage(status, errorCode);
+    const expired = errorCode === CHECKOUT_ADMISSION_EXPIRED_CODE;
+    const refusal = expired ? admissionRefusedMessage(lastAdmissionExpired.current, admittedAt.current, status, errorCode) : refusalMessage(status, errorCode);
+    lastAdmissionExpired.current = expired;
     // The server refused the code; show the undiscounted total until it is applied again.
     if (isDiscountCodeErrorCode(errorCode)) setAppliedDiscount(null);
-    if (!shouldDiscardCheckoutAdmission(status, errorCode)) return refusal;
+    if (!expired && !shouldDiscardCheckoutAdmission(status, errorCode)) return refusal;
+    // The admission and the price it signed are over. The identity is not: an
+    // earlier answer may have been lost, or another tab may use the same one.
+    const used = admission.current?.idempotencyKey ?? null;
+    keptIdentity.current = shouldDiscardCheckoutIdentity(status, errorCode) ? null : used;
+    if (used && errorCode === REPLACED_ORDER_CHANGED_CODE) keptIdentity.current = returnToReplacedOrder(vendorId, productId, used);
     admission.current = null;
     setConfirmedOffer(null);
     // A recovery mismatch can be corrected by the buyer. Keep the saved
     // key so the next submission still targets the original order.
-    if (!recoveryOnly) clearPersistedCheckoutIdentity(vendorId, productId);
+    if (!recoveryOnly && !keptIdentity.current) clearPersistedCheckoutIdentity(vendorId, productId);
     return refusal;
   }
   const refusalMessage = recoveryOnly ? recoveryErrorMessage : checkoutErrorMessage;
@@ -518,7 +553,7 @@ export function CommerceCheckoutForm({
     const timeout = window.setTimeout(() => controller.abort(), 30_000);
 
     try {
-      const idempotencyKey = admission.current?.idempotencyKey ?? expiredIdentity.current ?? checkoutIdempotencyKey(vendorId, productId);
+      const idempotencyKey = admission.current?.idempotencyKey ?? keptIdentity.current ?? checkoutIdempotencyKey(vendorId, productId);
       rememberCheckoutAttempt(vendorId, productId, idempotencyKey);
       if (!admission.current) {
         const admitted = await requestAdmission({ vendorId, productId, idempotencyKey, flashSaleRunId, postPurchaseToken,
@@ -540,34 +575,27 @@ export function CommerceCheckoutForm({
         if (showNewTerms(admitted.data)) return;
       }
 
-      const response = await fetch("/api/payments/checkout", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-celebratedeal-client": "web",
-        },
-        body: JSON.stringify({
-          vendorId,
-          productId,
-          idempotencyKey: admission.current.idempotencyKey,
-          admissionToken: admission.current.admissionToken,
-          postPurchaseToken,
-          buyer,
-          shipping,
-          invoice,
-          ...checkoutCustomAnswersPayload(customCheckoutAnswers),
-          ...(orderBumpSelected && orderBump ? {
-            orderBump: {
-              ...(orderBump.productId ? { productId: orderBump.productId } : {}),
-              ...(orderBump.sku ? { sku: orderBump.sku } : {}),
-            },
-          } : {}),
-          ...checkoutFunnelFields(funnel, agreementLabel, formData),
-          // Empty once a flash offer is confirmed: that clears the code and hides its input.
-          ...discount.payload,
-        }),
-        signal: controller.signal,
-      });
+      const response = await postWithNewField("/api/payments/checkout", {
+        vendorId,
+        productId,
+        idempotencyKey: admission.current.idempotencyKey,
+        replacedIdempotencyKey: replacedIdempotencyKey(admission.current.idempotencyKey),
+        admissionToken: admission.current.admissionToken,
+        postPurchaseToken,
+        buyer,
+        shipping,
+        invoice,
+        ...checkoutCustomAnswersPayload(customCheckoutAnswers),
+        ...(orderBumpSelected && orderBump ? {
+          orderBump: {
+            ...(orderBump.productId ? { productId: orderBump.productId } : {}),
+            ...(orderBump.sku ? { sku: orderBump.sku } : {}),
+          },
+        } : {}),
+        ...checkoutFunnelFields(funnel, agreementLabel, formData),
+        // Empty once a flash offer is confirmed: that clears the code and hides its input.
+        ...discount.payload,
+      }, "replacedIdempotencyKey", controller.signal);
 
       if (!response.ok) {
         const errorCode = await readCheckoutErrorCode(response);

@@ -398,6 +398,7 @@ describe("successful checkout response", () => {
       funnel: { slug: "offer", stepId: "order_form", expectedVersion: 2, expectedProductRevision: 4 }, agreementAccepted: true,
     }));
     expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "CHECKOUT_OFFER_CHANGED" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
@@ -410,6 +411,7 @@ describe("successful checkout response", () => {
     }));
 
     expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "CHECKOUT_OFFER_CHANGED" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
 
@@ -466,7 +468,7 @@ describe("successful checkout response", () => {
     const response = await POST(checkoutRequest());
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Product changed; reload checkout" });
+    await expect(response.json()).resolves.toEqual({ error: "Product changed; reload checkout", code: "CHECKOUT_PRODUCT_CHANGED" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
   });
 
@@ -613,7 +615,7 @@ describe("successful checkout response", () => {
     db.product.findFirst.mockResolvedValueOnce({ ...(await db.product.findFirst()), checkoutUrl: "https://external.example.test/buy" });
     const response = await POST(checkoutRequest());
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "External checkout required" });
+    await expect(response.json()).resolves.toEqual({ error: "External checkout required", code: "CHECKOUT_NOT_SELLABLE" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
@@ -647,6 +649,19 @@ describe("successful checkout response", () => {
     expect(liveInteractionMocks.consumeLive).not.toHaveBeenCalled();
     expect(createCheckoutSession).not.toHaveBeenCalled();
 
+    // An add-on counts (review m-4): NT$199,999 with one for NT$3 is too much.
+    db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 19_999_900 }).mockResolvedValueOnce({ ...product, id: "bump-1", slug: "bump-1", priceCents: 300 });
+    const withBump = await POST(checkoutRequest(undefined, { orderBump: { productId: "bump-1" } }));
+    expect({ status: withBump.status, body: await withBump.json() }).toMatchObject({ status: 422, body: { code: "CHECKOUT_AMOUNT_OVER_LIMIT" } });
+    expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
+
+    // It is PayUni's limit, nobody else's.
+    paymentProviderMocks.getPaymentProvider.mockReturnValueOnce({ id: "demo", checkoutReadiness, createCheckoutSession });
+    db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 20_000_000 });
+    expect((await POST(checkoutRequest())).status).not.toBe(422);
+    expect(inventoryMocks.createReservedPaymentTransaction).toHaveBeenCalledTimes(1);
+    inventoryMocks.createReservedPaymentTransaction.mockClear();
+
     // The limit itself is still chargeable; what counts is the total after the discount.
     db.product.findFirst.mockResolvedValueOnce({ ...product, priceCents: 19_999_900 });
     expect((await POST(checkoutRequest())).status).toBe(200);
@@ -666,7 +681,7 @@ describe("successful checkout response", () => {
 
     const response = await POST(checkoutRequest(undefined, { shipping: null }));
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Product delivery is not ready" });
+    await expect(response.json()).resolves.toEqual({ error: "Product delivery is not ready", code: "CHECKOUT_NOT_SELLABLE" });
     expect(inventoryMocks.createReservedPaymentTransaction).not.toHaveBeenCalled();
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
@@ -675,7 +690,7 @@ describe("successful checkout response", () => {
     inventoryMocks.createReservedPaymentTransaction.mockRejectedValueOnce(new inventoryMocks.ProductChangedError());
     const response = await POST(checkoutRequest());
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Product changed; reload checkout" });
+    await expect(response.json()).resolves.toEqual({ error: "Product changed; reload checkout", code: "CHECKOUT_PRODUCT_CHANGED" });
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
 
@@ -938,6 +953,7 @@ describe("successful checkout response", () => {
     await expect(replay.json()).resolves.toMatchObject({ amountCents: 1500 });
     const changedBump = await POST(checkoutRequest(undefined, { orderBump: { sku: "different-bonus" } }));
     expect(changedBump.status).toBe(409);
+    await expect(changedBump.json()).resolves.toMatchObject({ code: "CHECKOUT_DETAILS_DIFFER" });
     expect(db.product.findFirst).not.toHaveBeenCalled();
   });
 
@@ -1610,7 +1626,7 @@ describe("checkout provider failures", () => {
     const response = await POST(checkoutRequest());
 
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: "Product is sold out" });
+    await expect(response.json()).resolves.toEqual({ error: "Product is sold out", code: "CHECKOUT_SOLD_OUT" });
     expect(createCheckoutSession).not.toHaveBeenCalled();
   });
 

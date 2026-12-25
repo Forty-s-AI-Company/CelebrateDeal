@@ -84,6 +84,21 @@ export function clearCheckoutIdempotencyKey(
   storage.removeItem(checkoutIdempotencyStorageKey(vendorId, productId));
 }
 
+function replacedCheckoutKey(idempotencyKey: string) {
+  return `celebratedeal:checkout-replaces:${idempotencyKey}`;
+}
+
+/** Remembers which order the purchase with this identity replaces, so that it is still named after a reload (A21-06 review m-2). */
+export function saveReplacedCheckoutKey(storage: Pick<Storage, "setItem">, idempotencyKey: string, replacedIdempotencyKey: string) {
+  if (!UUID_PATTERN.test(idempotencyKey) || !UUID_PATTERN.test(replacedIdempotencyKey)) throw new Error("Invalid checkout recovery key.");
+  storage.setItem(replacedCheckoutKey(idempotencyKey), replacedIdempotencyKey);
+}
+
+export function readReplacedCheckoutKey(storage: Pick<Storage, "getItem">, idempotencyKey: string) {
+  const replaced = storage.getItem(replacedCheckoutKey(idempotencyKey));
+  return isCheckoutIdempotencyKey(replaced) ? replaced : null;
+}
+
 /** The buyer said on another page that this very order is unpaid (A21-06 M7). */
 export type RepurchaseConfirmation = CheckoutRecoveryRecord & { confirmedAt: number };
 

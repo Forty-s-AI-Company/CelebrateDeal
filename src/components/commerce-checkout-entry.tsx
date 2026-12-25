@@ -16,6 +16,7 @@ import {
   readCheckoutRecoveryRecord,
   repurchaseConfirmationIsFresh,
   saveCheckoutRecoveryRecord,
+  saveReplacedCheckoutKey,
   takeRepurchaseConfirmation,
   checkoutIdempotencyStorageKey,
   type CheckoutRecoveryRecord,
@@ -185,12 +186,15 @@ export function CommerceCheckoutEntry({
   // Kept outside storage until it is answered: a failed lookup may be tried again.
   const confirmedElsewhere = useRef<RepurchaseConfirmation | null>(null);
 
-  function startNewCheckout(nextKey?: string) {
+  /** `next`: the replacement's identity and the order it replaces, which the checkout API asks about once more. */
+  function startNewCheckout(next?: { key: string; replaces: string }) {
     // Without stock the new form could not be sent: keep the saved order (A20-06 m-1).
     if (!current || current.recoveryOnly) return;
     try {
-      if (nextKey) window.sessionStorage.setItem(checkoutIdempotencyStorageKey(current.vendorId, current.productId), nextKey);
-      else clearCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
+      if (next) {
+        saveReplacedCheckoutKey(window.sessionStorage, next.key, next.replaces);
+        window.sessionStorage.setItem(checkoutIdempotencyStorageKey(current.vendorId, current.productId), next.key);
+      } else clearCheckoutIdempotencyKey(window.sessionStorage, current.vendorId, current.productId);
       clearCheckoutRecoveryRecord(window.sessionStorage, window.location.pathname);
       const url = new URL(window.location.href);
       url.searchParams.delete("resume");
@@ -213,7 +217,7 @@ export function CommerceCheckoutEntry({
     const next = { ...record, idempotencyKey: repurchaseKey };
     const found = await askForSavedOrder(next, true);
     if (cancelled()) return;
-    if (found.kind === "current") return startNewCheckout(repurchaseKey);
+    if (found.kind === "current") return startNewCheckout({ key: repurchaseKey, replaces: record.idempotencyKey });
     // Not answered: keep the old order, so that checking again asks about it.
     if (found.kind !== "error") rememberIdentity(next);
     setState(found);

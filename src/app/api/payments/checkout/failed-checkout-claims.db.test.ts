@@ -129,6 +129,9 @@ describe("claims of an order that never reached the payment provider (PostgreSQL
     const kept = await Promise.all([usedLiveClaim(b, "flash_voucher", orderId), usedLiveClaim(a, "flash_sale", "another-order")]);
     const foreignGrant = await automationVoucher(b);
     await db.automationVoucherGrant.update({ where: { id: foreignGrant.id }, data: { usedOrderId: orderId, redeemedAt: new Date() } });
+    // A voucher that another order of the same tenant uses (review m-4).
+    const otherGrant = await automationVoucher(a);
+    await db.automationVoucherGrant.update({ where: { id: otherGrant.id }, data: { usedOrderId: "another-order", redeemedAt: new Date() } });
 
     expect(await failPendingCheckoutAndReleaseInventory({ vendorId: b.vendor.id, transactionId: payment.id, reason })).toBe(false);
     for (const id of released) expect((await claimState(id)).usedOrderId).toBe(orderId);
@@ -137,6 +140,7 @@ describe("claims of an order that never reached the payment provider (PostgreSQL
     for (const id of released) expect(await claimState(id)).toEqual({ usedOrderId: null, discountAmountCents: null });
     for (const id of kept) expect(await claimState(id)).toEqual({ usedOrderId: expect.any(String), discountAmountCents: 10_000 });
     expect((await grantState(foreignGrant.id)).usedOrderId).toBe(orderId);
+    expect(await grantState(otherGrant.id)).toEqual({ usedOrderId: "another-order", redeemedAt: expect.any(Date) });
     expect((await db.product.findUniqueOrThrow({ where: { id: a.product.id } })).inventory).toBe(5);
     // Once only: a claim used again meanwhile is not taken from its new order.
     await db.liveInteractionResponse.update({ where: { id: released[0]! }, data: { usedOrderId: orderId } });
@@ -160,12 +164,19 @@ describe("claims of an order that never reached the payment provider (PostgreSQL
     const f = await tenant("declined");
     const { payment, orderId } = await pendingOrder(f);
     const claims = await Promise.all([usedLiveClaim(f, "flash_sale", orderId), usedLiveClaim(f, "flash_voucher", orderId)]);
-    const eventId = randomUUID();
-    eventIds.push(eventId);
-    await processPaymentWebhook(PaymentWebhookPayload.parse({ provider: "demo", eventId, eventType: "failed", vendorId: f.vendor.id,
-      orderNumber: payment.orderNumber!, grossAmountCents: 100_000, currency: "TWD" }));
-    expect((await db.commerceOrder.findUniqueOrThrow({ where: { id: orderId } })).status).toBe("payment_failed");
-    for (const id of claims) expect((await claimState(id)).usedOrderId).toBe(orderId);
+    const notify = async (eventType: "failed" | "paid") => {
+      const eventId = randomUUID();
+      eventIds.push(eventId);
+      await processPaymentWebhook(PaymentWebhookPayload.parse({ provider: "demo", eventId, eventType, vendorId: f.vendor.id,
+        orderNumber: payment.orderNumber!, grossAmountCents: 100_000, currency: "TWD" }));
+    };
+    // Declined first, collected after all: the same order is paid and its claims were never free (review n-3).
+    for (const [eventType, status] of [["failed", "payment_failed"], ["paid", "paid"]] as const) {
+      await notify(eventType);
+      expect((await db.commerceOrder.findUniqueOrThrow({ where: { id: orderId } })).status).toBe(status);
+      for (const id of claims) expect(await claimState(id)).toEqual({ usedOrderId: orderId, discountAmountCents: 10_000 });
+    }
+    expect((await db.product.findUniqueOrThrow({ where: { id: f.product.id } })).inventory).toBe(4);
   });
 
   it("refuses a total over PayUni's limit without an order, stock or voucher", async () => {

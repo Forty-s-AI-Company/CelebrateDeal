@@ -10,6 +10,13 @@ vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }))
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => <input type="hidden" name="_csrf" value="csrf-synthetic" /> }));
 vi.mock("next/headers", () => ({ cookies: vi.fn(async () => ({ getAll: () => jar.cookies, get: () => undefined })) }));
 
+// The real button, with the order it hands to the checkout page made visible.
+vi.mock("@/components/repurchase-button", async (importOriginal) => {
+  const { RepurchaseButton } = await importOriginal<typeof import("@/components/repurchase-button")>();
+  return { RepurchaseButton: (props: Parameters<typeof RepurchaseButton>[0]) =>
+    <span data-hands-over={props.order ? Object.values(props.order).join("|") : "nothing"}><RepurchaseButton {...props} /></span> };
+});
+
 import { POST as recoverCheckout } from "@/app/api/payments/checkout/recovery/route";
 import PaymentResultPage from "@/app/checkout/result/page";
 import BuyerOrderDetailPage from "@/app/support/orders/[grantId]/page";
@@ -133,6 +140,8 @@ describe("buyer repay guard (PostgreSQL)", { timeout: 60_000 }, () => {
       expect(html).toContain(REPURCHASE);
       expect(html).toContain(">付款結果確認中</span>");
       expect(html).not.toContain(">付款逾期</span>");
+      // Each page hands over this very order, so the checkout page does not ask again (A21-06 review m-4).
+      expect(html).toContain(`data-hands-over="${recent.vendor.id}|${recent.product.id}|${recent.key}"`);
     }
     for (const html of [waiting.result, waiting.orders, waiting.detail]) expect(html).toContain('href="/support/requests"');
     expect(waiting.result).not.toContain(RETRY);

@@ -8,7 +8,9 @@ import {
   CommerceOrderBumpSelectionSchema,
   isAllowedCheckoutDestination,
   readCheckoutErrorCode,
+  recoveryErrorMessage,
   shouldDiscardCheckoutAdmission,
+  shouldDiscardCheckoutIdentity,
 } from "@/lib/commerce-checkout";
 
 describe("commerce checkout contract", () => {
@@ -162,6 +164,26 @@ describe("commerce checkout contract", () => {
     expect(shouldDiscardCheckoutAdmission(409, code)).toBe(false);
     for (const text of ["停留太久", "再按一次", "沿用同一筆結帳資料"]) expect(checkoutErrorMessage(409, code)).toContain(text);
     expect(checkoutErrorMessage(409, code)).not.toContain("售完");
+  });
+
+  it.each(["CHECKOUT_PRODUCT_CHANGED", "CHECKOUT_OFFER_CHANGED", "CHECKOUT_SOLD_OUT", "CHECKOUT_NOT_SELLABLE", "FLASH_SALE_UNAVAILABLE", "FEATURE_DISABLED", "REPLACED_ORDER_CHANGED"])(
+    "gives up only the admission for %s and never the identity (A21-06 review m-1)", async (code) => {
+      expect(await readCheckoutErrorCode(new Response(JSON.stringify({ error: "x", code })))).toBe(code);
+      expect(shouldDiscardCheckoutAdmission(409, code)).toBe(true);
+      expect(shouldDiscardCheckoutIdentity(409, code)).toBe(false);
+      expect(checkoutErrorMessage(409, code)).not.toBe(checkoutErrorMessage(409));
+    });
+
+  it("gives up the identity only for a 409 without a known code", () => {
+    expect(shouldDiscardCheckoutIdentity(409)).toBe(true);
+    for (const code of ["CHECKOUT_DETAILS_DIFFER", "PAYMENT_CONFIRMING", "CHECKOUT_PAID", "CHECKOUT_ADMISSION_EXPIRED"]) expect(shouldDiscardCheckoutIdentity(409, code)).toBe(false);
+    expect(shouldDiscardCheckoutIdentity(503)).toBe(false);
+  });
+
+  it("names the likely cause on a recovered order's form when its details differ (A21-06 review m-4)", () => {
+    expect(recoveryErrorMessage(409, "CHECKOUT_DETAILS_DIFFER")).toBe(recoveryErrorMessage(409));
+    expect(recoveryErrorMessage(409, "CHECKOUT_DETAILS_DIFFER")).toContain("和當時填的完全相同");
+    expect(recoveryErrorMessage(409, "CHECKOUT_PAID")).toBe(checkoutErrorMessage(409, "CHECKOUT_PAID"));
   });
 
   it("retains one checkout identity across ambiguous server failures", () => {
