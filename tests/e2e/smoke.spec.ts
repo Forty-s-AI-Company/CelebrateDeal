@@ -1421,6 +1421,8 @@ test("public live page renders mobile-first commerce surface", async ({ page }, 
   // 此案例只瀏覽公開 commerce surface，不會建立登入狀態或接觸一次性憑證。
   // 因此它是 WP-08 唯一允許保留成功 screenshot／trace 的既有產品 gate。
   await page.context().tracing.start({ screenshots: true, snapshots: true, sources: false });
+  // The seed starts 60 s after beforeAll, which the tests above can use up; this one needs the waiting room.
+  await db.live.update({ where: { id: seed.liveId }, data: { scheduledAt: new Date(Date.now() + 60_000) } });
   await page.goto(`/live/${seed.liveSlug}`);
   const waitingRoom = page.getByTestId("live-waiting-room");
   await expect(waitingRoom).toBeVisible();
