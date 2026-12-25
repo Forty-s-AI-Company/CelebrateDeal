@@ -29,6 +29,7 @@ import { savePartnerPageAction } from "@/app/actions/team-funnel-partner-actions
 import { createInteractionBearer, hashInteractionBearer } from "@/lib/live-interaction";
 import { resolveFlashSaleQuote } from "@/lib/live-flash-sale";
 import { resolveLivePartnerDestination } from "@/lib/live-partner-destination";
+import type { LivePartnerClue } from "@/lib/live-partner-entry";
 import { hashTeamFunnelLiveShareCode } from "@/lib/team-funnel-live-sharing";
 
 const db = new PrismaClient();
@@ -74,12 +75,11 @@ const setOverride = (tenant: Tenant, data: { productId?: string | null; override
   data: { vendorId: tenant.vendor.id, pageId: tenant.pageId, productSlotId: slotId, ...data },
 });
 
-const none = { sourcePageSlug: null, liveShareCode: null, referralCode: null };
-const viaPage = (tenant: Tenant) => ({ ...none, sourcePageSlug: tenant.pageSlug });
-const viaShare = (tenant: Tenant) => ({ ...none, liveShareCode: tenant.shareCode });
+const none: LivePartnerClue = { sourcePageSlug: null, liveShareCode: null, referralCode: null };
+const viaPage = (tenant: Tenant): LivePartnerClue => ({ ...none, sourcePageSlug: tenant.pageSlug });
+const viaShare = (tenant: Tenant): LivePartnerClue => ({ ...none, liveShareCode: tenant.shareCode });
 const entries = [["promo page", viaPage], ["live share link", viaShare]] as const;
-type Entry = ReturnType<typeof viaPage> | ReturnType<typeof viaShare>;
-const destination = (entry: Entry | typeof none, target: Partial<{ vendorId: string; liveId: string; productId: string }> = {}) =>
+const destination = (entry: LivePartnerClue, target: Partial<{ vendorId: string; liveId: string; productId: string }> = {}) =>
   resolveLivePartnerDestination({ vendorId: a.vendor.id, liveId: a.c.team.liveId, productId: a.productId, cookieHeader: null, ...entry, ...target });
 
 beforeEach(async () => {
