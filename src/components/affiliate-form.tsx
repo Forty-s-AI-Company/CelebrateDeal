@@ -2,9 +2,10 @@ import type { Affiliate } from "@prisma/client";
 import { upsertAffiliateAction } from "@/app/actions/affiliate-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { Card, Field, SubmitButton } from "@/components/ui";
+import { AffiliateOutstandingNotice } from "@/components/affiliate-outstanding-notice";
 import { AffiliateCommissionRateField } from "@/components/affiliate-commission-rate-field";
 
-export function AffiliateForm({ affiliate }: { affiliate?: Affiliate }) {
+export function AffiliateForm({ affiliate, outstandingCents = 0 }: { affiliate?: Affiliate; outstandingCents?: number }) {
   return (
     <Card>
       <form action={upsertAffiliateAction} className="grid gap-4">
@@ -21,6 +22,7 @@ export function AffiliateForm({ affiliate }: { affiliate?: Affiliate }) {
           <input name="isActive" type="checkbox" defaultChecked={affiliate?.isActive ?? true} className="h-4 w-4 accent-blue-600" />
           啟用推廣碼
         </label>
+        {affiliate ? <AffiliateOutstandingNotice isActive={affiliate.isActive} outstandingCents={outstandingCents} /> : null}
         <SubmitButton />
       </form>
     </Card>

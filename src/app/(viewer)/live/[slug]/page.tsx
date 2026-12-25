@@ -24,6 +24,7 @@ import { resolveLiveRuntime, type LiveRuntimeState } from "@/lib/live-runtime-st
 import { isFixedSessionLive, resolveFixedSessionRuntime } from "@/lib/live-fixed-sessions";
 import { registrationSessionTokenFromCookieHeader, resolveViewerFixedSessionForLive, sessionHintTokenFromCookieHeader } from "@/lib/live-fixed-sessions-store";
 import { evergreenRegistrationRecordNeeded } from "@/lib/evergreen-session-assignment";
+import { readLivePartnerRecords } from "@/lib/live-partner-entry";
 import { buildShareMetadata, shareDescription, unavailableShareMetadata } from "@/lib/public-share-metadata";
 import { publicInteractionMetadata } from "@/lib/public-interaction-metadata";
 import { isProductPurchasable } from "@/lib/feature-gates";
@@ -157,6 +158,22 @@ function evergreenRevealPosition(session: EvergreenViewerSession): EvergreenReve
   if (session.runtimeState === "playing") return session.playback.offsetSeconds;
   if (session.runtimeState === "replay") return "all";
   return "none";
+}
+
+/**
+ * A21-09: whether this viewer's own signed cookies name a downline of this
+ * Live, so the room knows to ask for that downline's product links. Only a
+ * team Live is asked about. Best effort: the room never depends on it.
+ */
+async function partnerRecordsProp(live: { id: string; vendorId: string; teamId: string | null }, now: Date) {
+  if (!live.teamId) return {};
+  const cookieHeader = (await headers()).get("cookie");
+  try {
+    const partnerRecords = await readLivePartnerRecords({ vendorId: live.vendorId, liveId: live.id, cookieHeader, now });
+    return partnerRecords.registration || partnerRecords.click ? { partnerRecords } : {};
+  } catch {
+    return {};
+  }
 }
 
 type ProjectableEvent = { eventType: string; triggerSec: number; productId: string | null };
@@ -371,6 +388,7 @@ export default async function PublicLivePage({ params }: { params: Promise<{ slu
         heroImageUrl: live.heroImageUrl,
         ...waitingVideoFlag,
         vendorId: live.vendorId,
+        ...await partnerRecordsProp(live, serverNow),
         admissionRequired: true,
         chatEnabled: Boolean(sameVendorActiveForm && parsedFormFields?.success),
         brand: {

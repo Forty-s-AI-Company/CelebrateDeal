@@ -334,14 +334,14 @@ describe("team-funnel product slot persistence", () => {
     }));
   });
 
-  it("honors PRODUCT_SLOTS locks before B's override is persisted", async () => {
+  it("lets B set an override although an older template version locked PRODUCT_SLOTS", async () => {
     db.partnerFunnelPage.findFirst.mockResolvedValueOnce(persistedPage({ templateVersion: {
       fieldLocks: [{ field: "PRODUCT_SLOTS" }], productSlots: persistedPage().templateVersion.productSlots,
     } }));
     await expect(upsertTeamFunnelPartnerProductSlotOverride({
       teamId: owner.teamId, pageId: "page-b", slotKey: "main_product", overrideUrl: "https://b.example.test/offer",
-    })).rejects.toMatchObject({ reason: "locked_field" });
-    expect(db.partnerProductSlotOverride.upsert).not.toHaveBeenCalled();
+    })).resolves.toMatchObject({ pageId: "page-b" });
+    expect(db.partnerProductSlotOverride.upsert).toHaveBeenCalledOnce();
   });
 
   it("rejects an unconfirmed partner product before persisting an override", async () => {

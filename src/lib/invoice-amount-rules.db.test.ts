@@ -28,12 +28,13 @@ import { payInvoiceAction } from "@/app/actions/invoice-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
 import { BETA_PLAN, BETA_PLAN_CODE } from "@/lib/beta-plan";
 import { invoiceNumber } from "@/lib/billing";
-import { generateSettlementForVendor } from "@/lib/billing-cycle";
+import { generateSettlementForVendor, settlementInvoiceBasis, settlementLockBillingError } from "@/lib/billing-cycle";
 import { runBillingCycleJob } from "@/lib/billing-cycle-job";
 import { getDb } from "@/lib/db";
-import { readOpenInvoiceDifferences } from "@/lib/invoice-amount-differences";
+import { readDuplicateMonthInvoices, readOpenInvoiceDifferences } from "@/lib/invoice-amount-differences";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { readPrepaidPlanMonths } from "@/lib/plan-fee-month";
+import { lockSettlement, SettlementMutationConflict } from "@/lib/settlement-lock";
 
 const db = getDb();
 const JULY = "2026-07", AUGUST = "2026-08", SEPTEMBER = "2026-09";
@@ -864,6 +865,28 @@ describe("a month is locked only with everything billed", { timeout: 60_000 }, (
     await expect(lock(t, JULY)).resolves.toBe(PAGE);
   });
 
+  it("does not lock on an answer that a plan payment made wrong after the check (A21-01 NIT-B)", async () => {
+    const t = await tenant("plan after check");
+    await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    await generate(t, JULY);
+    const draft = (await settlement(t, JULY))!;
+    const actor = { id: "a2101-finance", role: "finance_admin" };
+    const invoiceBasis = await settlementInvoiceBasis(db, draft);
+    expect(invoiceBasis).toBe("no_plan");
+    await expect(settlementLockBillingError(draft)).resolves.toBeNull();
+
+    // The provider reports a plan payment of July before the lock is written.
+    await subscribe(t, OLD_FEE);
+    await expect(lockSettlement(db, { settlement: draft, invoiceBasis, actor })).rejects.toBeInstanceOf(SettlementMutationConflict);
+    await expect(settlement(t, JULY)).resolves.toEqual(draft);
+
+    // Asking again gives the reason, and the month can be locked once it is billed.
+    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    await generate(t, JULY);
+    await expect(lock(t, JULY)).resolves.toBe(PAGE);
+    await expect(invoice(t, JULY)).resolves.toMatchObject({ totalCents: OLD_FEE });
+  });
+
   it("refuses a month settled while the billing module was closed for a few days, once it is open again", async () => {
     const t = await tenant("closed for a while");
     await subscribe(t, OLD_FEE);
@@ -888,6 +911,8 @@ describe("a month is locked only with everything billed", { timeout: 60_000 }, (
     } });
     await mismatch(t);
     await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
+    // Generating it again names what has to be done first (A21-01 MINOR-B).
+    await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?error=stream_reconciliation_required&vendor=${t.id}&month=${JULY}`);
 
     const none = await tenant("no plan");
     await sale(none, 100_000, "2026-07-10T00:00:00.000Z");
@@ -952,5 +977,28 @@ describe("one invoice per merchant and month, whatever the merchant's address is
     const paid = await db.invoice.create({ data: row("paid") });
     await expect(generateSettlementForVendor(t.id, JULY)).resolves.toMatchObject({ invoice: { id: paid.id }, invoiceOutcome: "kept_paid" });
     await expect(invoices(t, JULY)).resolves.toHaveLength(3);
+  });
+
+  it("lists every month that still has more than one invoice that is not void (A21-11)", async () => {
+    const [t, other] = [await tenant("billed twice"), await tenant("billed once")];
+    const row = (vendorId: string, monthKey: string, status: string, invoiceType = "monthly") => ({
+      vendorId, monthKey, status, invoiceType, monthlyFeeCents: OLD_FEE, subtotalCents: OLD_FEE, totalCents: OLD_FEE, invoiceNumber: `A2101-${status}-${randomUUID()}`,
+    });
+    const invoiceRows: Awaited<ReturnType<typeof db.invoice.create>>[] = [];
+    for (const data of [
+      row(t.id, JULY, "paid"), row(t.id, JULY, "issued"), row(t.id, JULY, "void"),
+      row(t.id, AUGUST, "refunded"), row(t.id, AUGUST, "overdue"),
+      row(t.id, SEPTEMBER, "issued"), row(t.id, SEPTEMBER, "void"), row(t.id, SEPTEMBER, "issued", "one_time"),
+      row(other.id, JULY, "issued"), row(other.id, AUGUST, "issued"),
+    ]) invoiceRows.push(await db.invoice.create({ data }));
+    const listed = (index: number) => ({ id: invoiceRows[index]!.id, invoiceNumber: invoiceRows[index]!.invoiceNumber, status: invoiceRows[index]!.status, totalCents: OLD_FEE });
+
+    await expect(readDuplicateMonthInvoices(db, { vendorIds: [t.id, other.id] })).resolves.toEqual({
+      rows: [
+        { vendorId: t.id, vendorName: t.name, monthKey: AUGUST, invoices: [listed(3), listed(4)] },
+        { vendorId: t.id, vendorName: t.name, monthKey: JULY, invoices: [listed(0), listed(1)] },
+      ],
+      truncated: false,
+    });
   });
 });

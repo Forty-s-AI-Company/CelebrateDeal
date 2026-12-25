@@ -252,6 +252,38 @@ async function notActionableRecentlyRecorded(target: ReturnType<typeof notAction
   }
 }
 
+/**
+ * A21-11: Notify and Return report the same event, and PayUni or the payer may
+ * send it again. It alerts once per audited result: the audit row is written
+ * after the alert, so an alert that did not get out is sent again. An event
+ * that finance had closed and is back on the queue alerts again; if that
+ * delivery stops before the alert, the event is only on the queue.
+ */
+function alertManualReconciliation(input: {
+  providerId: string;
+  source: ReturnType<typeof classifyCallbackSource>;
+  error: PaymentWebhookNotActionableError;
+  recorded: Awaited<ReturnType<typeof recordPaymentWebhookManualReconciliation>>;
+  recentlyRecorded: boolean;
+}) {
+  const { providerId, source, error, recorded } = input;
+  if (input.recentlyRecorded && !recorded?.reopened) return;
+  captureOperationalError(new Error("Payment webhook requires manual reconciliation"), {
+    source: "payment_webhook",
+    operation: "manual_reconciliation",
+    provider: providerId,
+    status: error.reason,
+    callbackSource: source,
+    providerTradeStatus: error.identifiers.tradeStatus,
+    providerPaymentType: error.identifiers.paymentType,
+    webhookEventId: recorded?.event?.id,
+  }, {
+    // An expired trade received no money (RR-03): recorded for review, warning only.
+    level: error.holdsPaymentForReconciliation ? "error" : "warning",
+    fingerprint: ["payment-webhook-manual-reconciliation", providerId, error.reason],
+  });
+}
+
 async function notActionableResponse(requestUrl: URL, providerId: string, bodyBytes: number, error: PaymentWebhookNotActionableError, diagnostics: unknown) {
   const source = classifyCallbackSource(requestUrl.searchParams);
   // The outer Status is unsigned and passes through the payer's browser on
@@ -275,12 +307,12 @@ async function notActionableResponse(requestUrl: URL, providerId: string, bodyBy
     // A refused collection without the identifiers needed to record it (for
     // example no MerTradeNo) must not be acknowledged: alert and let the
     // provider redeliver.
-    captureOperationalError(new Error("Payment webhook manual reconciliation could not be recorded"), {
-      source: "payment_webhook", operation: "manual_reconciliation_unrecorded", provider: providerId, status: error.reason,
-      callbackSource: source, providerTradeStatus: error.identifiers.tradeStatus, providerPaymentType: error.identifiers.paymentType,
-    }, { level: "error", fingerprint: ["payment-webhook-manual-reconciliation-unrecorded", providerId, error.reason] });
     const target = notActionableAuditTarget(providerId, "unrecorded", error);
     if (!await notActionableRecentlyRecorded(target, error.reason)) {
+      captureOperationalError(new Error("Payment webhook manual reconciliation could not be recorded"), {
+        source: "payment_webhook", operation: "manual_reconciliation_unrecorded", provider: providerId, status: error.reason,
+        callbackSource: source, providerTradeStatus: error.identifiers.tradeStatus, providerPaymentType: error.identifiers.paymentType,
+      }, { level: "error", fingerprint: ["payment-webhook-manual-reconciliation-unrecorded", providerId, error.reason] });
       await writeAuditLog({
         actorLabel: `webhook:${providerId}`,
         action: NOT_ACTIONABLE_ACTION,
@@ -293,24 +325,10 @@ async function notActionableResponse(requestUrl: URL, providerId: string, bodyBy
   }
   const alreadyPaid = recorded?.alreadyPaid === true;
   const manualReconciliation = Boolean(recorded && !alreadyPaid && recorded.event);
-  if (manualReconciliation) {
-    captureOperationalError(new Error("Payment webhook requires manual reconciliation"), {
-      source: "payment_webhook",
-      operation: "manual_reconciliation",
-      provider: providerId,
-      status: error.reason,
-      callbackSource: source,
-      providerTradeStatus: error.identifiers.tradeStatus,
-      providerPaymentType: error.identifiers.paymentType,
-      webhookEventId: recorded?.event?.id,
-    }, {
-      // An expired trade received no money (RR-03): recorded for review, warning only.
-      level: error.holdsPaymentForReconciliation ? "error" : "warning",
-      fingerprint: ["payment-webhook-manual-reconciliation", providerId, error.reason],
-    });
-  }
   const target = notActionableAuditTarget(providerId, alreadyPaid ? "already_paid" : "pending", error, recorded?.event?.id);
-  if (!await notActionableRecentlyRecorded(target, error.reason)) {
+  const recentlyRecorded = await notActionableRecentlyRecorded(target, error.reason);
+  if (manualReconciliation) alertManualReconciliation({ providerId, source, error, recorded, recentlyRecorded });
+  if (!recentlyRecorded) {
     await writeAuditLog({
       vendorId: recorded?.transaction?.vendorId ?? null,
       actorLabel: `webhook:${providerId}`,

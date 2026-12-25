@@ -20,7 +20,7 @@ import {
   TeamFunnelShareConflictError,
 } from "@/lib/team-funnel-sharing";
 
-const fields = ["HEADLINE", "SUBHEADLINE", "BODY", "CTA_LABEL", "CTA_URL", "PRODUCT_SLOTS"] as const;
+const fields = ["HEADLINE", "SUBHEADLINE", "BODY", "CTA_LABEL", "CTA_URL"] as const;
 
 type TeamTemplateActionState = {
   status: "idle" | "success" | "error";

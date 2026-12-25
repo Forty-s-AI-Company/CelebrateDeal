@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getDb } from "@/lib/db";
 import { DERIVED_KEY_ROTATIONS, issuedBeforeRotation, signWithRotation, verifyWithRotation } from "@/lib/derived-key-rotation";
+import { LIVE_ENTRY_AGE_HEADER } from "@/lib/live-partner-destination-client";
 import { resolveTeamFunnelLiveShare } from "@/lib/team-funnel-live-sharing";
 import { SERVER_CLOCK_SKEW_MS } from "@/lib/server-clock-skew";
 
@@ -37,6 +38,11 @@ export type TeamFunnelAttribution = {
   source: "REFERRAL" | "EXISTING_OWNER";
 };
 
+/** The credited member promotes someone else's content: a downline brought the viewer in, not the upline. */
+export function isDownlineAttribution(record: { promoterMembershipId: string; contentOwnerMembershipId: string }) {
+  return record.promoterMembershipId !== record.contentOwnerMembershipId;
+}
+
 export type ReferralResolution = {
   code: string;
   affiliateId: string;
@@ -64,8 +70,10 @@ export function referralCodeFromRequest(request: Request) {
 }
 
 /**
- * The page can be carried in the shared playback URL. It is only a lookup
- * clue: resolveTeamFunnelAttribution still binds it to the vendor and live,
+ * The page can be carried in the shared playback URL, or is the promo page
+ * (/p/<slug>) the request was sent from. No other address may name one: a
+ * downline chooses the page's name, also the same as a live room's.
+ * It is only a lookup clue: resolveTeamFunnelAttribution still binds it to the vendor and live,
  * then re-validates public sharing and active membership server-side.
  */
 export function sourcePageSlugFromRequest(request: Request) {
@@ -83,8 +91,7 @@ export function sourcePageSlugFromRequest(request: Request) {
   try {
     const sourceUrl = new URL(referer);
     if (!trustedRequestOrigins(request).has(sourceUrl.origin)) return null;
-    const path = sourceUrl.pathname.split("/").filter(Boolean).at(-1);
-    return path && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(path) ? path.toLowerCase() : null;
+    return /^\/p\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?$/iu.exec(sourceUrl.pathname)?.[1]?.toLowerCase() ?? null;
   } catch {
     return null;
   }
@@ -106,6 +113,16 @@ export function liveShareCodeFromRequest(request: Request) {
     if (!trustedRequestOrigins(request).has(refererUrl.origin)) return null;
     const code = refererUrl.searchParams.get("share");
     return code && /^tls1\.[A-Za-z0-9_-]{32,155}$/u.test(code) ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The live room a request was sent from, by its same-site Referer; null anywhere else. It names no owner. */
+export function liveRoomUrlFromRequest(request: Request, liveSlug: string) {
+  try {
+    const url = new URL(request.headers.get("referer") ?? "");
+    return trustedRequestOrigins(request).has(url.origin) && decodeURIComponent(url.pathname) === `/live/${liveSlug}` ? url : null;
   } catch {
     return null;
   }
@@ -162,6 +179,18 @@ export function attributionCookieFromRequest(request: Request, now = Date.now())
     // fail closed. Checkout and lead capture can continue without attribution.
     return null;
   }
+}
+
+/**
+ * A retry, or the reset after a failed click, says how long ago its entry was
+ * made. An attribution issued since then belongs to a newer entry (another tab
+ * or room) and must survive. The age only ever protects the sender's own cookie.
+ */
+export function hasNewerAttribution(request: Request, now = Date.now()) {
+  const age = request.headers.get(LIVE_ENTRY_AGE_HEADER);
+  if (!age || !/^\d{1,7}$/u.test(age)) return false;
+  const cookie = attributionCookieFromRequest(request, now);
+  return Boolean(cookie && cookie.issuedAt > now - Number(age));
 }
 
 export function encodeAttributionCookie(value: AttributionCookie) {
@@ -284,15 +313,7 @@ export async function resolveTeamFunnelAttribution(input: {
     },
   });
   if (!page) return null;
-  const now = input.now ?? new Date();
-  if (
-    !page.sharing
-    || page.sharing.accessMode !== "PUBLIC"
-    || !page.sharing.isEnabled
-    || (page.sharing.expiresAt && page.sharing.expiresAt <= now)
-  ) {
-    return null;
-  }
+  if (!isOpenlyShared(page.sharing, input.now)) return null;
 
   const [live, memberships, relationships] = await Promise.all([
     db.live.findFirst({
@@ -345,6 +366,11 @@ export async function resolveTeamFunnelAttribution(input: {
     referralCode: referralPromoter ? input.referral?.code ?? null : null,
     source: referralPromoter ? "REFERRAL" : "EXISTING_OWNER",
   };
+}
+
+/** The promo page can be opened by anyone right now. */
+export function isOpenlyShared(sharing: { accessMode: string; isEnabled: boolean; expiresAt: Date | null } | null, now = new Date()) {
+  return Boolean(sharing && sharing.accessMode === "PUBLIC" && sharing.isEnabled && (!sharing.expiresAt || sharing.expiresAt > now));
 }
 
 export async function recordClickAttribution(affiliateClickId: string, attribution: TeamFunnelAttribution | null) {

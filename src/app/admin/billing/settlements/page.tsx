@@ -14,12 +14,15 @@ import { LateSettlementPaymentsNote } from "@/components/late-settlement-payment
 import { MonthsWithoutSettlement } from "@/components/months-without-settlement";
 import { OpenInvoiceDifferences } from "@/components/open-invoice-differences";
 import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
+import { DuplicateMonthInvoices, OverdueAffiliateCommissions } from "@/components/settlement-attention-lists";
 import { Badge, Card, PageHeader, SubmitButton } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
+import { RETURNED_ACCOUNT_CONFIRMED_FIELD, returnedPayoutAccounts } from "@/lib/payout-returned-account";
 import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
-import { readOpenInvoiceDifferences, type OpenInvoiceDifference } from "@/lib/invoice-amount-differences";
+import { readDuplicateMonthInvoices, readOpenInvoiceDifferences, type OpenInvoiceDifference } from "@/lib/invoice-amount-differences";
+import { readOverdueAffiliateCommissions } from "@/lib/overdue-affiliate-commissions";
 import { ledgerRowToNumbers } from "@/lib/ledger-cents";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
@@ -41,6 +44,7 @@ function statusTone(status: string) {
 const settlementErrorMessages: Record<string, string> = {
   conflict: "月結資料已被其他操作更新，請重新整理後再試一次。",
   invalid_payout_account: "無法建立出款批次：每個商家都必須恰好設定一筆有效的平台出款帳戶。",
+  returned_account: "沒有建立出款批次：商家的出款帳戶和上次被銀行退回的一樣，再匯很可能又被退回。請先請商家更新帳戶；確定要匯到同一個帳戶時，在該筆月結勾選確認後再建立出款。",
   locked: "這筆月結已鎖定，不能再重新計算或調整。",
   missing: "找不到指定的商家或月結資料。",
   missing_subscription: "這個商家在這個月份沒有生效中的方案，也沒有收款、退款或上期結轉，所以不需要月結；沒有產生任何資料。",
@@ -58,6 +62,8 @@ const settlementErrorMessages: Record<string, string> = {
   carry_source_unlocked: "這個月份會扣掉較早月份的負餘額，但那個月份還沒鎖定，金額還可能改變，所以不能先鎖這個月份。請先鎖定較早的月份，再回來鎖這個月份；若提示要重新產生月結，請先重新產生。",
   carry_forward_target_locked: "這個月份的負餘額結轉已由下一期月結扣抵，而下一期已經鎖定，因此不能再重新計算或調整。資料未變更。請在下一個未鎖定的月份以人工調整補差額。",
   unclassified_payment_purpose: "這個月份有無法判定用途的付款（不是買家訂單、方案費或帳單款），月結不會猜測是否計入商家營收；請先由工程人員核對並更新交易用途後再產生月結。",
+  stream_reconciliation_required: "這個商家在這個月份的影片服務使用量和平台帳本不一致，還沒有處理完，所以沒有產生或更新月結。請先到「影片服務使用量對帳」處理這個月份的差異，再回來產生月結。",
+  lock_busy: "資料庫忙碌，這次沒有在時限內完成鎖定，沒有任何變更。請稍後再鎖定一次。",
 };
 
 const settlementStatusMessages: Record<string, string> = {
@@ -185,7 +191,7 @@ export default async function AdminBillingSettlementsPage({
   const approvalThresholdCents = financeSecondApprovalThresholdCents();
   const db = getDb();
   const now = new Date();
-  const [vendors, settlementRows, latePaymentsOf, unsettled, invoiceDifferences, planFeePrepaidFor] = await Promise.all([
+  const [vendors, settlementRows, latePaymentsOf, unsettled, invoiceDifferences, planFeePrepaidFor, duplicateInvoices, overdueCommissions] = await Promise.all([
     db.vendor.findMany({
       orderBy: { createdAt: "desc" },
       include: { subscriptions: { where: { status: "active" }, include: { plan: true }, take: 1 } },
@@ -207,14 +213,19 @@ export default async function AdminBillingSettlementsPage({
     readMonthsWithoutSettlement(db, now),
     readOpenInvoiceDifferences(db),
     planFeePrepaidReader(db, "all-vendors"),
+    readDuplicateMonthInvoices(db),
+    readOverdueAffiliateCommissions(db, { now }),
   ]);
   // The address only pre-fills the form; the action validates both values again.
-  const formVendorId = vendors.find((vendor) => vendor.id === requestedVendorId)?.id;
+  const formVendor = vendors.find((vendor) => vendor.id === requestedVendorId);
+  const formVendorId = formVendor?.id;
   const formMonthKey = /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedMonth ?? "") ? requestedMonth : currentMonthKey();
+  const streamReconciliationMonth = formVendor && requestedMonth === formMonthKey ? `${formVendor.name} ${formMonthKey}` : null;
 
   // F-068: Settlement amounts are BigInt; this page formats and adds exact numbers.
   const settlements = settlementRows.map((settlement) => ledgerRowToNumbers(settlement));
   const lockedReady = settlements.filter((settlement) => settlement.lockedAt && !settlement.payoutBatchId && settlement.finalPayoutAmountCents > 0);
+  const returnedAccounts = await returnedPayoutAccounts(db, [...new Set(lockedReady.map((settlement) => settlement.vendorId))]);
   const pendingPayoutAmount = lockedReady.reduce((sum, settlement) => sum + settlement.finalPayoutAmountCents, 0);
 
   return (
@@ -234,6 +245,14 @@ export default async function AdminBillingSettlementsPage({
         <p className="mb-6 rounded-md border border-red-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800" data-testid="open-carry-sources">{openCarrySources}</p>
       ) : null}
       <UnbilledSettlement settlement={unbilledSettlement} />
+      {error === "stream_reconciliation_required" ? (
+        <p className="mb-6 rounded-md border border-red-200 bg-white px-3 py-2 text-sm text-slate-800" data-testid="stream-reconciliation-required">
+          {streamReconciliationMonth ? <span className="mr-2 font-semibold">{streamReconciliationMonth}</span> : null}
+          <Link href="/admin/billing/stream-reconciliation" className="inline-flex min-h-11 items-center font-semibold text-primary hover:underline">
+            前往影片服務使用量對帳
+          </Link>
+        </p>
+      ) : null}
       {oversoldBlockers ? <OversoldLockBlockers blockers={oversoldBlockers} /> : null}
       {statusMessage ? (
         <p className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">
@@ -257,7 +276,9 @@ export default async function AdminBillingSettlementsPage({
       </div>
 
       <MonthsWithoutSettlement {...unsettled} />
+      <DuplicateMonthInvoices {...duplicateInvoices} />
       <OpenInvoiceDifferences {...invoiceDifferences} />
+      <OverdueAffiliateCommissions {...overdueCommissions} />
 
       <Card className="mb-6">
         <div id="generate-settlement" className="flex scroll-mt-24 items-center gap-2">
@@ -288,7 +309,9 @@ export default async function AdminBillingSettlementsPage({
       </Card>
 
       <div className="grid gap-5">
-        {settlements.map((settlement) => (
+        {settlements.map((settlement) => {
+          const returnedAccount = returnedAccounts.get(settlement.vendorId);
+          return (
           <Card key={settlement.id} className="grid gap-5">
             <div className="flex flex-col gap-3 xl:flex-row xl:items-start xl:justify-between">
               <div>
@@ -411,9 +434,21 @@ export default async function AdminBillingSettlementsPage({
               ) : null}
 
               {settlement.lockedAt && !settlement.payoutBatchId && settlement.finalPayoutAmountCents > 0 ? (
-                <form action={createPayoutBatchAction}>
+                <form action={createPayoutBatchAction} className="grid gap-2">
                   <CsrfField />
                   <input type="hidden" name="settlementIds" value={settlement.id} />
+                  {returnedAccount ? (
+                    <div className="grid gap-1 rounded-md border border-orange-200 bg-orange-50 p-3 text-sm text-orange-950 xl:max-w-80">
+                      <p>
+                        <span className="font-semibold">出款帳戶和上次被銀行退回的一樣</span>
+                        {returnedAccount.monthKey ? `（${returnedAccount.monthKey} 月結，${returnedAccount.bankReason}）` : ""}。再匯很可能又被退回，請先請商家更新帳戶。
+                      </p>
+                      <label className="flex min-h-11 items-center gap-2">
+                        <input name={RETURNED_ACCOUNT_CONFIRMED_FIELD} type="checkbox" required value={returnedAccount.itemId} className="h-4 w-4 shrink-0 accent-orange-600" />
+                        已確認這個帳戶可以收款，仍要匯到同一個帳戶
+                      </label>
+                    </div>
+                  ) : null}
                   <FormSubmitButton
                     pendingChildren="建立中…"
                     pendingMessage="正在建立出款批次，請勿重複送出。"
@@ -426,7 +461,8 @@ export default async function AdminBillingSettlementsPage({
               ) : null}
             </div>
           </Card>
-        ))}
+          );
+        })}
       </div>
     </>
   );

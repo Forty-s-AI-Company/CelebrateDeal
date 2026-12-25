@@ -10,16 +10,15 @@ import { requireVendorFinance, requireVendorManager } from "@/lib/auth";
 import { liveManagerAuditActor, writeEvergreenCreateAudit, type EvergreenAuditActor } from "@/lib/evergreen-audit";
 import { auditSnapshot, requestAuditMeta, writeAuditLog } from "@/lib/audit";
 import { AffiliatePayoutInputError, AffiliatePayoutMutationConflict, closeZeroAffiliatePayoutByMerchant, isAffiliatePayoutMutationConflict, isRepeatedAffiliatePayoutOutcome, isZeroAffiliatePayout, payoutAmountAllowsOutcome, payoutCommissionAmount, payoutOutcomeCommissions, reportPersistentPayoutUniqueConflict } from "@/lib/affiliate-payout-accounting";
-import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { affiliatePaidRemunerationFields, affiliateRemunerationPaymentProof, assertAffiliatePayoutFinanceActor } from "@/lib/affiliate-remuneration-quotes";
 import { affiliatePayoutsDisabled, AffiliatePayoutsDisabledError } from "@/lib/affiliate-payout-switch";
 import { requireRecentMfa } from "@/lib/recent-mfa";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { appendCommissionLedgerEntry, commissionLedgerPayableState } from "@/lib/affiliate-commission-accounting";
 import { encryptBankAccount, maskBankAccount, resolveStoredBankAccount } from "@/lib/bank-account";
-import { monthRange, payoutBatchNumber } from "@/lib/billing";
-import { BillingCycleError, generateSettlementForVendor, settlementLockBillingError } from "@/lib/billing-cycle";
-import { settlementGeneratedPath } from "@/lib/settlement-generated-path";
+import { payoutBatchNumber } from "@/lib/billing";
+import { BillingCycleError, generateSettlementForVendor, settlementInvoiceBasis, settlementLockBillingError } from "@/lib/billing-cycle";
+import { settlementGeneratedPath, settlementGenerationErrorPath } from "@/lib/settlement-generated-path";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import {
@@ -87,21 +86,23 @@ import { isRefusedSelfReportedWaitingUrl, liveWaitingVideoWhere } from "@/lib/li
 import { parseZonedDateTimeLocal } from "@/lib/zoned-date-time";
 import { canMarkPayoutBatchExported, canTransitionPayoutItem, derivePayoutBatchStatus, PayoutItemTargetStatus } from "@/lib/payout-state";
 import { selectPayoutAccount } from "@/lib/payout-account";
-import { CoursePayoutMutationConflict, syncCoursePayoutsForSettlement } from "@/lib/course-payout-accounting";
+import { confirmedReturnedAccounts, returnedPayoutAccounts } from "@/lib/payout-returned-account";
 import { parseWholeYuanToCents, parseYuanWithCentsToCents } from "@/lib/money-input";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, postRefundEventType } from "@/lib/payment-post-refund";
 import {
   approveSettlementAdjustment,
-  closePendingAdjustmentsOnLock,
   parseSettlementAdjustmentInput,
   rejectSettlementAdjustment,
   SettlementAdjustmentError,
   submitSettlementAdjustment,
 } from "@/lib/settlement-adjustment";
 import { runSerializable } from "@/lib/serializable-retry";
-import { assertSettlementLockable, refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
+import { isSettlementMutationConflict, lockSettlement, settlementMutationErrorCode } from "@/lib/settlement-lock";
+import { refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
+import { applyPlatformBillingRefund, InvoiceRefundProjectionError, platformBillingRefundAudit } from "@/lib/platform-billing-refund";
+import { applyPlatformSubscriptionRefundProjection, PlatformSubscriptionRefundProjectionError } from "@/lib/platform-subscription-refund";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -130,17 +131,11 @@ function optionalFeeCents(formData: FormData, key: string) {
 
 class RefundValidationError extends Error {}
 class PayoutBatchClaimConflict extends Error {}
-class SettlementMutationConflict extends Error {}
 
 // P2002 included (F-066): a unique index such as PayoutItem
 // (vendorId, settlementId) rejecting a concurrent duplicate is a conflict,
 // reported like a lost CAS rather than as a server error.
 function isDatabaseTransactionConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error &&
-    (error.code === "P2002" || error.code === "P2025" || error.code === "P2034");
-}
-
-function isSettlementMutationConflict(error: unknown) {
   return typeof error === "object" && error !== null && "code" in error &&
     (error.code === "P2002" || error.code === "P2025" || error.code === "P2034");
 }
@@ -1171,19 +1166,8 @@ export async function generateSettlementAction(formData: FormData) {
   try {
     result = await generateSettlementForVendor(vendorId, monthKey);
   } catch (error) {
-    if (error instanceof BillingCycleError) {
-      if (error.code === "locked") redirect("/admin/billing/settlements?error=locked");
-      if (error.code === "negative_payout") redirect("/admin/billing/settlements?error=negative_payout");
-      if (error.code === "missing_subscription") redirect("/admin/billing/settlements?error=missing_subscription");
-      if (error.code === "conflict") redirect("/admin/billing/settlements?error=conflict");
-      if (error.code === "unsupported_currency") redirect("/admin/billing/settlements?error=unsupported_currency");
-      if (error.code === "unclassified_payment_purpose") redirect("/admin/billing/settlements?error=unclassified_payment_purpose");
-      if (error.code === "carry_forward_target_locked") redirect("/admin/billing/settlements?error=carry_forward_target_locked");
-      redirect("/admin/billing/settlements?error=missing");
-    }
-    if (error instanceof SettlementMutationConflict || isSettlementMutationConflict(error)) {
-      redirect("/admin/billing/settlements?error=conflict");
-    }
+    if (error instanceof BillingCycleError) redirect(settlementGenerationErrorPath(error.code, { vendorId, monthKey }));
+    if (isSettlementMutationConflict(error)) redirect(`${SETTLEMENTS_PATH}?error=conflict`);
     throw error;
   }
 
@@ -1208,7 +1192,7 @@ const SETTLEMENTS_PATH = "/admin/billing/settlements";
 
 function settlementAdjustmentErrorCode(error: unknown) {
   if (error instanceof SettlementAdjustmentError) return error.code;
-  if (error instanceof SettlementMutationConflict || isSettlementMutationConflict(error)) return "conflict";
+  if (isSettlementMutationConflict(error)) return "conflict";
   return null;
 }
 
@@ -1278,140 +1262,18 @@ export async function lockSettlementAction(formData: FormData) {
   if (settlement.finalPayoutAmountCents < 0) {
     redirect("/admin/billing/settlements?error=negative_payout");
   }
+  // Read before the check, compared again inside the lock transaction.
+  const invoiceBasis = await settlementInvoiceBasis(getDb(), settlement);
   const billingError = await settlementLockBillingError(settlement);
   if (billingError) redirect(`${SETTLEMENTS_PATH}?error=${billingError}&settlement=${settlement.id}`);
 
-  const db = getDb();
   let updated;
   try {
-    updated = await db.$transaction(async (tx) => {
-      // A20-04: commissions stranded in an earlier locked month join the first open month, usually this one.
-      await moveLateAffiliateCommissions(tx, { vendorId: settlement.vendorId, actor: member });
-      const lockedAt = new Date();
-      const result = await tx.settlement.updateMany({
-        where: { id, lockedAt: null, updatedAt: settlement.updatedAt },
-        data: {
-          status: "locked",
-          lockedAt,
-          lockedBy: member.id,
-          reviewedBy: member.id,
-        },
-      });
-      if (result.count !== 1) throw new SettlementMutationConflict();
-
-      const locked = await tx.settlement.findUnique({ where: { id } });
-      if (!locked) throw new SettlementMutationConflict();
-      // F-039: refunds or carries booked after the calculation need a regeneration; A9-01: open oversold refunds block.
-      await assertSettlementLockable(tx, locked);
-      // F-049 (review m-4): a pending large adjustment can no longer be approved.
-      await closePendingAdjustmentsOnLock(tx, { settlement: locked, actor: { id: member.id, label: member.role }, now: lockedAt });
-      await tx.affiliateCommission.updateMany({
-        where: { vendorId: settlement.vendorId, monthKey: settlement.monthKey, status: { in: ["pending", "approved"] } },
-        data: { status: "locked", settledAt: lockedAt },
-      });
-
-      // Affiliate payouts are merchant-owned payables, not platform payout
-      // items. Derive them from the immutable ledger and keep the identity
-      // boundary in the database's vendor/affiliate/month unique key.
-      const lockedCommissions = await tx.affiliateCommission.findMany({
-        where: {
-          vendorId: settlement.vendorId,
-          monthKey: settlement.monthKey,
-          status: "locked",
-          affiliateId: { not: null },
-        },
-        select: {
-          id: true,
-          affiliateId: true,
-          commissionBaseAmountCents: true,
-          netReferenceAmountCents: true,
-        },
-      });
-      const payoutSnapshotsByAffiliate = new Map<string, {
-        commissionAmountCents: number;
-        heldAmountCents: number;
-        grossSalesAmountCents: number;
-        netReferenceAmountCents: number;
-      }>();
-      for (const commission of lockedCommissions) {
-        if (!commission.affiliateId) continue;
-        const payable = await commissionLedgerPayableState(tx, settlement.vendorId, commission.id);
-        const balance = payable.balanceCents;
-        const current = payoutSnapshotsByAffiliate.get(commission.affiliateId) ?? {
-          commissionAmountCents: 0,
-          heldAmountCents: 0,
-          grossSalesAmountCents: 0,
-          netReferenceAmountCents: 0,
-        };
-        const next = {
-          commissionAmountCents: current.commissionAmountCents + balance,
-          heldAmountCents: current.heldAmountCents + payable.heldCents,
-          grossSalesAmountCents: current.grossSalesAmountCents + commission.commissionBaseAmountCents,
-          netReferenceAmountCents: current.netReferenceAmountCents + commission.netReferenceAmountCents,
-        };
-        if (next.commissionAmountCents < 0) throw new SettlementMutationConflict();
-        payoutSnapshotsByAffiliate.set(commission.affiliateId, next);
-      }
-
-      for (const [affiliateId, snapshot] of payoutSnapshotsByAffiliate) {
-        const { commissionAmountCents, heldAmountCents, grossSalesAmountCents, netReferenceAmountCents } = snapshot;
-        // A zero balance is a valid locked commission state but is not an
-        // amount payable to a merchant's affiliate.
-        if (commissionAmountCents === 0) continue;
-
-        const existingPayout = await tx.affiliatePayout.findUnique({
-          where: {
-            vendorId_affiliateId_monthKey: {
-              vendorId: settlement.vendorId,
-              affiliateId,
-              monthKey: settlement.monthKey,
-            },
-          },
-        });
-        if (existingPayout) {
-          if (
-            existingPayout.commissionAmountCents !== commissionAmountCents
-            || (existingPayout.heldAmountCents ?? 0) !== heldAmountCents
-            || existingPayout.adjustmentAmountCents !== 0
-            || existingPayout.finalAmountCents !== commissionAmountCents
-            || (typeof existingPayout.grossSalesAmountCents === "number" && existingPayout.grossSalesAmountCents !== grossSalesAmountCents)
-            || (typeof existingPayout.netReferenceAmountCents === "number" && existingPayout.netReferenceAmountCents !== netReferenceAmountCents)
-          ) {
-            throw new SettlementMutationConflict();
-          }
-          continue;
-        }
-
-        await tx.affiliatePayout.create({
-          data: {
-            vendorId: settlement.vendorId,
-            affiliateId,
-            monthKey: settlement.monthKey,
-            commissionAmountCents,
-            heldAmountCents,
-            adjustmentAmountCents: 0,
-            finalAmountCents: commissionAmountCents,
-            grossSalesAmountCents,
-            netReferenceAmountCents,
-            status: "pending",
-          },
-        });
-      }
-      // Course F/G payables are a separate merchant-owned read model. They
-      // are grouped by recipient membership and original transaction month;
-      // this never implies a bank/KYC/tax check or an external payment.
-      await syncCoursePayoutsForSettlement(tx, {
-        vendorId: settlement.vendorId,
-        monthKey: settlement.monthKey,
-        ...monthRange(settlement.monthKey),
-      });
-      return locked;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    updated = await lockSettlement(getDb(), { settlement, invoiceBasis, actor: member });
   } catch (error) {
     if (settlementLockErrorCode(error)) redirect(settlementLockErrorRedirect(error, settlement.id));
-    if (error instanceof SettlementMutationConflict || error instanceof CoursePayoutMutationConflict || isSettlementMutationConflict(error)) {
-      redirect("/admin/billing/settlements?error=conflict");
-    }
+    const code = settlementMutationErrorCode(error);
+    if (code) redirect(`${SETTLEMENTS_PATH}?error=${code}`);
     throw error;
   }
 
@@ -1599,6 +1461,8 @@ export async function createPayoutBatchAction(formData: FormData) {
   } catch {
     redirect("/admin/billing/settlements?error=invalid_payout_account");
   }
+  const returnedAccountConfirmed = confirmedReturnedAccounts(await returnedPayoutAccounts(db, settlements.map((settlement) => settlement.vendorId)), formData);
+  if (!returnedAccountConfirmed) redirect("/admin/billing/settlements?error=returned_account");
 
   const now = new Date();
   const batchNumber = payoutBatchNumber(now);
@@ -1675,7 +1539,7 @@ export async function createPayoutBatchAction(formData: FormData) {
     targetType: "PayoutBatch",
     targetId: batch.id,
     before: auditSnapshot({ settlementIds }),
-    after: auditSnapshot({ batch, settlements: settlements.map((settlement) => settlement.id) }),
+    after: auditSnapshot({ batch, settlements: settlements.map((settlement) => settlement.id), returnedAccountConfirmed }),
   });
 
   revalidatePath("/admin/billing/payouts");
@@ -1959,10 +1823,19 @@ export async function refundPaymentTransactionAction(formData: FormData) {
             trustedCheckoutMetadata: transaction.metadata,
             occurredAt: refundOccurredAt,
           });
+          // A21-11: the plan, the referral commission and the invoice of a
+          // payment made to the platform, by the PayUni refund's own functions.
+          await applyPlatformSubscriptionRefundProjection(tx, updated, refundOccurredAt);
+          const billingRefund = await applyPlatformBillingRefund(tx, {
+            payment: updated,
+            eventIdentity: `refund:${refund.id}`,
+            refundAmountCents,
+            occurredAt: refundOccurredAt,
+          });
 
           return {
             transaction,
-            updated,
+            updated: { ...updated, ...platformBillingRefundAudit(billingRefund) },
             postRefund: {
               vendorId: transaction.vendorId,
               paymentTransactionId: transaction.id,
@@ -1979,7 +1852,8 @@ export async function refundPaymentTransactionAction(formData: FormData) {
           continue;
         }
 
-        if (error instanceof RefundValidationError || isDatabaseTransactionConflict(error)) {
+        if (error instanceof RefundValidationError || error instanceof InvoiceRefundProjectionError
+          || error instanceof PlatformSubscriptionRefundProjectionError || isDatabaseTransactionConflict(error)) {
           redirect(refundReturnPathWithError(returnPath, "refund"));
         }
         throw error;

@@ -68,3 +68,37 @@ export async function readOpenInvoiceDifferences(
     truncated: rows.length > OPEN_INVOICE_DIFFERENCES_SHOWN,
   };
 }
+
+export type DuplicateMonthInvoices = {
+  vendorId: string;
+  vendorName: string;
+  monthKey: string;
+  /** Every monthly invoice of the month that is not void, oldest first. */
+  invoices: Array<{ id: string; invoiceNumber: string; status: string; totalCents: number }>;
+};
+
+/**
+ * A21-11 (A21-01 recheck MINOR-A): months for which an earlier version issued
+ * more than one monthly invoice. Nothing issues a second one any more, but
+ * each of these can still be paid, and the settlement follows only one of
+ * them (monthInvoice in billing-cycle.ts). Read-only, for platform finance.
+ */
+export async function readDuplicateMonthInvoices(
+  db: Pick<PrismaClient, "$queryRaw">,
+  { vendorIds }: { vendorIds?: readonly string[] } = {},
+): Promise<{ rows: DuplicateMonthInvoices[]; truncated: boolean }> {
+  const rows = await db.$queryRaw<DuplicateMonthInvoices[]>`
+    SELECT i."vendorId", v."name" AS "vendorName", i."monthKey",
+      jsonb_agg(jsonb_build_object('id', i."id", 'invoiceNumber', i."invoiceNumber", 'status', i."status", 'totalCents', i."totalCents")
+        ORDER BY i."createdAt", i."id") AS "invoices"
+    FROM "Invoice" i
+    JOIN "Vendor" v ON v."id" = i."vendorId"
+    WHERE i."invoiceType" = 'monthly' AND i."status" <> 'void'
+      ${vendorIds ? Prisma.sql`AND i."vendorId" IN (${Prisma.join([...vendorIds])})` : Prisma.empty}
+    GROUP BY i."vendorId", v."name", i."monthKey"
+    HAVING COUNT(*) > 1
+    ORDER BY i."monthKey" DESC, v."name", i."vendorId"
+    LIMIT ${OPEN_INVOICE_DIFFERENCES_SHOWN + 1}
+  `;
+  return { rows: rows.slice(0, OPEN_INVOICE_DIFFERENCES_SHOWN), truncated: rows.length > OPEN_INVOICE_DIFFERENCES_SHOWN };
+}

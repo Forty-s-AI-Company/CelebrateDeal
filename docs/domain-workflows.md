@@ -55,6 +55,32 @@
 - 下單通知關閉時 `/api/live-purchase-broadcasts` 伺服器端回空清單；手機版開關只是顯示偏好。
 - 觀眾端資料介面、hook 與顯示規則：[live-room-contract.md](design-2026-12/live-room-contract.md)；不變量見 PRISMA_INVARIANTS 2026-12-16 段。
 
+### 團隊模板：直播間的商品按鈕走下線自己的連結（A21-09，2026-12）
+
+由下線帶來的觀眾進直播間時（下線的推廣頁 `sourcePage`、直播分享連結 `share`，或報名後從個人觀看連結回來，見下方「誰是這位觀眾的下線」），腳本彈出的商品卡、主持人推送的商品卡、商品清單，都走那位下線在夥伴頁對**同一個商品**的設定。沒有設定或設定不能用時，走上線原本的連結。
+
+- **按下去才問**：瀏覽器按商品按鈕時 POST `/api/live-product-destination`，只帶直播、商品與進場線索（`sourcePage`、`share`、`ref`），不能帶目的地；回應 `private, no-store`。頁面本身與任何共用快取都不含下線的連結。沒有下線歸因的觀眾不發這個請求，行為與速度不變。查詢失敗會重試一次；兩次合計最多等 5 秒，仍失敗就走上線原本的連結。
+- **伺服器怎麼判斷**（`src/lib/live-partner-destination.ts`）：先確認直播屬於該商家、可公開觀看、商品在這場直播內；再由 `src/lib/live-partner-entry.ts` 決定這位觀眾算哪位下線，並用佣金歸因同一支 `resolveTeamFunnelAttribution` 驗證推廣頁仍公開或分享碼仍有效、下線仍在隊；最後只讀**歸因到的那位下線**自己的夥伴頁。推廣頁網址帶了別的成員的 `ref` 時，業績算那位成員，所以走那位成員自己頁面的設定（沒有就走上線原本的），不用頁主的連結；而且那位成員在這場直播必須有**有效的分享連結**或自己**公開中的推廣頁**（沒有有效分享時只看公開中的頁面），否則走上線的連結，也不回傳名稱。公開頁網址加推廣碼任何人都組得出來，不能讓已停用的分享或已關閉的頁面復活；業績歸屬規則不變。分享連結不要求下線自己的頁面已公開。
+- **誰是這位觀眾的下線（優先順序）**：與結帳把**團隊業績**算給誰相同，按鈕與團隊業績一定是同一位。商家推廣佣金依歸因 cookie 的點擊計算，通常也是同一位；例外見第 1 項。
+  1. **這個瀏覽器已驗證的報名**（簽章報名 cookie）：用報名當時存下的 `TeamLeadAttribution`。付款通知也先看它，之後點別位下線的連結也不變（「名單優先於點擊」，見「直播報名與銷售專案」）。**已知且不改的例外**：已驗證報名的 bea 觀眾之後點 cal 的連結再購買，團隊歸因與按鈕是 bea，商家推廣佣金是 cal。報名屬於同商家的別場直播時，業績仍算那筆報名的下線，所以這場的線索若是別位下線就走上線的連結。這場直播的報名沒有下線歸因時只看第 2、3 項，不看第 4 項：提示可能是同一台瀏覽器的上一位報名者留下的。
+  2. **網址上的新線索**（`sourcePage`、`share`、`ref`）：進場時同時記成最新一次點擊。線索已失效就走上線的連結，不退回較舊的線索。
+  3. **保留的點擊**（簽章歸因 cookie `celebratedeal_attribution` 指到的 `TeamClickAttribution`，限這場直播、同一位訪客、30 天內）：重新整理頁面後靠它。
+  4. **個人觀看連結的報名**（下線提示 cookie）：用連結指到的那筆報名存下的 `TeamLeadAttribution`。
+- **記錄只證明「誰帶來的」**：能不能走那位下線的連結，每次按下去都當成現在才進場重新驗證。下線離隊或停用、推廣頁關閉分享、分享碼停用或過期、直播換了團隊，都走上線的連結。分享碼只是重新產生（舊碼換新碼）時，先前已用舊碼進場的觀眾仍算同一位下線。記錄的頁面屬於別的成員時，來源可能是分享連結，也可能是頁面網址上的 `ref`，記錄本身分不出來：那位下線在這場直播有過分享連結就必須現在仍有效，停用或過期一律不算，不讓停用的分享復活。分享有效而記錄的頁面不是它的來源頁，或從來沒有過分享，就當成 `ref` 進場，用推廣頁加當時的推廣碼重新驗證。
+- **從個人觀看連結回來（報名 → 提醒信／LINE → 直播間）**：報名由下線帶來時，`GET /api/live-watch-link` 多設一個下線提示 cookie（見「個人觀看連結」），GET 仍不寫資料。放行播放後，瀏覽器對 `/api/affiliate-clicks` 送 `registration: true`（不帶身分），伺服器從 cookie 找到報名的下線，記一筆點擊並換上歸因 cookie，結帳因此把業績算給同一位。推廣佣金給那位下線**目前綁定且啟用**的推廣者（affiliate）：在推廣頁報名不會存推廣碼，但結果要和從 `/p/<下線>` 直接進場購買一致；沒有綁定、已停用，或直播關閉推廣碼歸因時就沒有推廣佣金，團隊業績照算。這台裝置沒有報名身分，訂單不帶 `formSubmissionId`。在驗證過 Email 的瀏覽器直接回到直播間時也一樣：原本團隊轉換算給下線、但推廣佣金因「直接進入」重設而沒有人，現在兩者都是報名時的那位。**直接回來不算新進場**：最新一次有線索的進場優先，所以這場直播目前的點擊若仍有效（外部推廣者的推廣碼、別位下線的連結），推廣佣金維持那次點擊，不改給報名的下線；推廣者停用或那位下線的連結失效才改記。開啟個人觀看連結本身是新的進場：歸因 cookie 指到別人的點擊時，`GET /api/live-watch-link` 會清掉它（只讀資料庫）。下線、頁面與推廣者都和目前的點擊相同時不重複記點擊。
+- **重新整理**：網址的分享碼等同通行憑證，頁面一打開就刻意移除（`stripLiveShareFromUrl`，避免隨 Referer 或複製網址外流），不放回網址、記錄或瀏覽器儲存空間。瀏覽器回報這一頁是重新整理或上一頁／下一頁，而且歸因 cookie 是這場直播的團隊點擊時，不再送「直接進入」重設，下線維持不變。從網址直接進來仍重新開始：重設在**打開頁面時**就送，不等開播，否則在等候室重新整理後，幾天前的舊點擊會被當成這次進場。分享連結的點擊在打開頁面時就記錄，不等開播，所以在等候室重新整理也不會遺失；`sourcePage` 與 `ref` 本來就留在網址上，仍等放行播放才記錄。
+- **分享碼進場不再同時送重設**：以前分享連結進場會同時送「直接進入」重設與點擊，誰後到誰生效，下線可能因此沒有業績。現在只送點擊；分享碼無效、被截斷或格式錯誤時由 `/api/affiliate-clicks` 清掉舊歸因。
+- **新的進場失敗時不留舊歸因**：按鈕已照新線索走，舊歸因 cookie 若還在，佣金會給上一位下線。所以點擊沒有成功（網路中斷、5xx、每 IP 每分鐘 300 次的限流）時 1 秒後重試一次，仍失敗就送「直接進入」重設；被拒絕（其他 4xx）直接送重設。`sourcePage` 指到已關閉的推廣頁、又沒有有效推廣碼時，伺服器同樣清掉舊歸因。**較晚送出的請求不影響較新的進場**：重試與失敗後的重設帶上「距離這次進場多久」（`x-celebratedeal-entry-age`，毫秒），歸因 cookie 的簽發時間比這次進場新時，伺服器不清除也不取代它。連重設都送不到（例如整段斷線）時舊 cookie 仍在。
+- **同一頁裡重開直播間**（結帳後回來）：線索只記在這一頁的記憶體，點擊帶 `resumed: true`；目前歸因已是同一位下線、同一頁、同一位推廣者時不重複記點擊。新的進場照常每次都記。
+- **在直播間裡報名**：分享碼已從網址移除，所以直播間送出的報名（同網站 Referer 是這場直播的 `/live/<slug>`）一律只看直播間自己的線索：先看網址上仍有的 `sourcePage`、`ref`，沒有才用簽章歸因 cookie 指到的這場直播點擊，由伺服器重新驗證後存成 `TeamLeadAttribution`；不看下線提示 cookie。Referer 只有 `/p/<slug>` 會被當成推廣頁網址；直播、報名表與一頁式網站的網址即使和某位下線的推廣頁同名也不算。別的頁面上的同一張表單不適用，因為那裡沒有「直接進入」重設。分享已停用時照常報名，只是沒有下線歸因。
+- **頁面怎麼知道要不要問**：觀看頁在伺服器讀觀眾自己的簽章 cookie，只把「有報名歸因」「有點擊歸因」兩個是／否放進頁面（`partnerRecords`），不含下線或報名者的任何資料；沒有這些 cookie 或直播不屬於團隊時不查資料庫、也沒有這個欄位。上線自己帶來的觀眾（推廣者就是內容擁有者）不算。
+- **對應規則**：直播商品 → 該下線頁面的模板版本中 `productId` 相同的商品槽 → 下線的覆寫，一律經過 `resolveTeamFunnelProductSlot`。同一商品放在多個槽時，用 `displayOrder` 最小的有效覆寫。下線有多個頁面用同一場直播時，先看與分享來源同模板版本的，再看最近更新的。
+- **不能用的設定**：商品停用、售完、未確認交付、不能結帳（例如課程功能關閉），或連結不是安全的 http(s)。
+- **結帳**：下線的平台商品走平台結帳頁，金額與歸因照舊由伺服器決定；外部連結走原本的離站確認視窗，但不顯示上線的商品名稱，改寫明由哪位夥伴提供、把目的地網域獨立成一行，並提醒內容與價格以該網站為準。名稱是下線自己的帳號名稱，所以以 `<bdi>` 隔離、去除控制字元、最多顯示 20 字，看起來像網址或網域時不顯示；從分享連結進場時，沒有公開推廣頁的下線也會顯示名稱。上線自己的外部連結文字不變。商品點擊統計仍記直播間裡顯示的那個商品。
+- **優惠不外溢**：快閃搶購按鈕固定走原本的商品與快閃價，不換成下線的連結；換過去的商品不帶 `flashSale`。查詢還沒回來時改按快閃搶購，原本那次查詢的結果就不採用。限定商品的直播優惠券與加購也只認原本的商品；沒有限定商品的通用券照舊適用該商家的商品。
+- **留空就是清除**：夥伴頁某個商品槽的商品與連結都留空時，刪除該槽的覆寫（資料表不接受空的覆寫），回到上線原本的連結；其他欄位照常儲存。
+- **商品槽不能鎖定**：下線一律可以改自己的商品連結。舊模板版本存下的 `PRODUCT_SLOTS` 鎖定保留在資料庫但不生效（`effectiveTeamFunnelLocks`），新版本不再寫入；其他欄位的鎖定不變。夥伴頁編輯器在每個商品槽顯示上線原本的商品名稱與連結（唯讀，可開啟）。
+
 ### 指定場次（fixed sessions）
 
 一場預錄直播（VOD、非常青、影片長度已知）可設多個開播時間（`Live.sessionMode = fixed_sessions`，`LiveSession` 列）。權威資料與規則：
@@ -74,12 +100,13 @@
 - **寄送點**：Email `live_reminder`（`ensureLiveReminderDelivery`：驗證後排程、指定場次換場與提醒 reconciliation 都經過它）、Email `before_live`／`during_live`（`live-notification-delivery.ts`）、LINE `live_reminder`／`live_started`（`line-notification-materializer.ts`）與 Studio 開播時的 LINE `live_started`（`line-live-started.ts`）。Email 在商家內文之後、退訂連結之前固定加一行「你的個人觀看連結（從這裡進場會記錄你已出席；轉寄給別人時，對方的觀看也會記在你名下）：…」；`{{live_url}}` 仍是公開觀看頁（商家範本可能請收件人分享它）。LINE 的「立即進場」按鈕改成個人連結。確認信、課後信、自動化 Email（含 `form_no_show` 的回放信）、序列信與指定場次取消通知不變。
 - **連結 token**：`lwl1.<claims>.<HMAC>`，derived key 用途 `live-watch-link`（tier 2，沒有 legacy key）。claims 只有 vendorId、liveId、報名 id 與期限，沒有 Email 或其他個資。
 - **期限**：報名者場次開始後 30 天（寄送時場次已開始則從寄送時起算），另有 400 天總上限。依伺服器紀錄的場次開始時間（指定場次是報名者自己的場次、其他是排定或實際開播時間）計算，不是依寫信的時間，所以同一封提醒每次重算都是同一個連結。過期後打開只會到一般觀看頁。不採「直播結束＋回放期限」：回放期限可由商家修改、指定場次各有回放窗，信寫出去之後無法跟著變；30 天涵蓋直播與一般回放，過期的代價也只是回到一般觀看頁。
-- **開啟**：`GET /api/live-watch-link?token=…`，只讀不寫。驗章後，最後一次查詢再綁 claims 的報名、直播與商家：報名屬於這場直播、`VERIFIED`、表單屬於該商家，直播屬於該商家且商家未凍結（F-036）。通過時**只設定這場直播的出席 cookie**，303 到 `/live/{slug}`，網址列不留 token（回應 `Referrer-Policy: no-referrer`、`private, no-store`）。報名 cookie 不讀也不改。任何失敗都不設 cookie、不說明原因：簽章正確（含過期）的連結導到它指的直播觀看頁，其他導到首頁。每 IP 每分鐘 60 次（`RATE_LIMIT_PROVIDER=cloudflare_waf` 時與其他 route 相同，改由 WAF 依來源 IP 限流）。
+- **開啟**：`GET /api/live-watch-link?token=…`，只讀不寫。驗章後，最後一次查詢再綁 claims 的報名、直播與商家：報名屬於這場直播、`VERIFIED`、表單屬於該商家，直播屬於該商家且商家未凍結（F-036）。通過時**只設定這場直播的出席 cookie**（指定場次另有場次提示、下線帶來的報名另有下線提示，見下方），303 到 `/live/{slug}`，網址列不留 token（回應 `Referrer-Policy: no-referrer`、`private, no-store`）。報名 cookie 不讀也不改。任何失敗都不設 cookie、不說明原因：簽章正確（含過期）的連結導到它指的直播觀看頁，其他導到首頁。每 IP 每分鐘 60 次（`RATE_LIMIT_PROVIDER=cloudflare_waf` 時與其他 route 相同，改由 WAF 依來源 IP 限流）。
 - **出席 cookie**：`lat1.<claims>.<HMAC>`，derived key 用途 `live-attendance`（tier 2，沒有 legacy key），claims 是 vendorId、liveId、報名 id 與期限（與連結相同）。每場直播一個 cookie（名稱 `celebratedeal_la_` 加 liveId 的雜湊，不同直播的連結互不覆蓋），HttpOnly、`SameSite=Lax`、https 時 `Secure`、`Path=/api/live-admission`（只隨這一個 route 送出），Max-Age 到連結期限為止。**只有** `/api/live-admission` 的觀看紀錄寫入會讀它（見下方「報名後未出席直播」的「觀看紀錄」）：驗章、claims 的 liveId／vendorId 必須等於這次入場，寫入時再綁一次這場直播、`VERIFIED`、表單屬於該商家。聊天、私訊、互動、LINE 綁定、結帳、常青場次紀錄等都只讀報名 cookie（指定場次的場次判斷另讀下面的場次提示 cookie，不讀出席 cookie），名稱、金鑰與格式都不同，出席 cookie 的值放到報名 cookie 名下也驗不過；測試 `src/lib/live-attendance-cookie.test.ts` 另掃描原始碼，確認只有連結與觀看紀錄寫入引用它。
 - **兩個 cookie 都有時**：報名 cookie 指向這場直播的合格報名時，只記那一筆（以完整報名 cookie 為準，5 分鐘內的重複入場也不會改記出席 cookie 那筆）；報名 cookie 屬於別場直播或不合格時，才記出席 cookie 那筆。兩者在同一個 SQL 敘述內依優先順序選一筆。
+- **下線提示 cookie（A21-09）**：這筆報名由下線帶來（`TeamLeadAttribution` 的推廣者不是內容擁有者）時才設；不是時若瀏覽器還留著上一位報名者的提示，就在同一個回應清掉。`lph1.<報名 id>.<到期秒數>.<HMAC>`，格式與 derived key 同場次提示 cookie，版本字串在簽章內，所以兩者互不通用；名稱 `celebratedeal_lph_` 加 liveId 的雜湊，HttpOnly、`SameSite=Lax`、https 時 `Secure`、`Path=/`，到連結期限為止。只有 `src/lib/live-partner-entry.ts` 讀它，用途只有決定「這台裝置算哪位下線帶來的」（商品按鈕與點擊歸因），不是報名者身分；下線每次從資料庫讀。轉寄連結的效果等同轉寄那位下線的分享連結：打開者的購買算給同一位下線，回應與頁面都不含報名者或下線的資料。
 - **掃描器與預覽**：這個 GET 不寫任何資料列；觀看紀錄只在 `/api/live-admission` 放行播放時寫入。只抓連結、不執行 JavaScript 的信件掃描器或連結預覽，最多拿到一個出席 cookie，不會產生觀看紀錄。**殘餘風險**：會執行 JavaScript、而且在直播或回放期間打開觀看頁的信件沙箱，會像真的觀眾一樣取得入場而被記成出席（`during_live` 與開播通知最可能）；誤判方向是少寄一封未出席信。
 - **可重複使用與轉寄（已接受的取捨）**：同一個人的多台裝置都要能用，所以連結不是單次使用。連結被轉寄、公開分享，或被人放在站外誘導別人打開（GET 連結做得到，Email 驗證與更換場次的同源 POST 做不到）時，後果只有一個：打開者的觀看會記成該報名者出席，`form_no_show` 因此不會寄給該報名者。打開者不會取得聊天身分、私訊、LINE 綁定或結帳關聯，在聊天室與結帳時就是一般訪客（2026-11-17 決定）。信中的提示據此寫成「轉寄給別人時，對方的觀看也會記在你名下」，而不是「只限本人使用」。
-- **換裝置後的代價**：從個人連結進場的裝置不是報名者身分：聊天室不能以報名者發言、看不到自己的私訊、結帳不帶報名關聯。指定場次直播跟隨報名自己的場次（A2-10，見下一點）。需要完整報名身分的人仍要在那台裝置完成 Email 驗證或使用更換場次連結。
+- **換裝置後的代價**：從個人連結進場的裝置不是報名者身分：聊天室不能以報名者發言、看不到自己的私訊、結帳不帶報名關聯（下線的業績例外：見「下線提示 cookie」）。指定場次直播跟隨報名自己的場次（A2-10，見下一點）。需要完整報名身分的人仍要在那台裝置完成 Email 驗證或使用更換場次連結。
 - **指定場次的場次提示（A2-10，#634 方案 b）**：指定場次直播的個人連結，在設出席 cookie 的同時再設一個**場次提示 cookie**。非指定場次的直播只設出席 cookie，行為不變。
   - **格式**（#669 審查 MINOR-3）：`lsh1.<報名 id>.<到期秒數>.<HMAC>`，與出席 cookie 同一把 derived key `live-attendance`。vendorId 與 liveId 不放進 token（縮小尺寸），但 HMAC 涵蓋版本、vendorId、liveId、報名 id 與到期時間，所以只有在讀取端指定的那場直播與商家才驗得過，最後一次查詢也再綁一次商家。出席 cookie 的格式與簽章內容不同，兩者互不通用。名稱 `celebratedeal_lsh_` 加 liveId 的雜湊；HttpOnly、`SameSite=Lax`、https 時 `Secure`、`Path=/`。
   - **期限**（MINOR-3）：取「開連結當下報名所屬場次的觀看窗結束」與連結期限較早者，token 裡的到期時間與 Max-Age 相同。觀看窗結束是：回放關閉時為場次結束（場次開始＋影片長度）；回放開啟時為場次回放截止（`sessionReplayWindowHours` 與直播 `replayAvailableUntil` 較早者，不早於場次結束）；回放沒有任何截止時為連結期限。開連結時觀看窗已經結束就不設提示。之後換到更晚場次的報名者，提示在舊場次觀看窗結束時失效，改用新場次提醒信裡的連結即可。
@@ -419,7 +446,7 @@
 
 - **課程講師不同時不帶團隊名單（F1 審查 M1）**：付款通知會用 `formSubmissionId` 找這筆報名的 `TeamLeadAttribution` 建立團隊轉換，課程分潤（`upsertCourseCommissionAllocations`）發現團隊歸因的內容擁有者（F）與課程 policy 的 F 不同時會刻意丟錯，整筆付款事件回滾（錢收了卻記不進帳）。所以結帳時（漏斗與非漏斗都一樣），主商品的課程 policy 快照（`coursePolicySnapshot`，付款通知分潤只看它，order bump 不分潤）的 F 與這筆報名的團隊名單 F 不同時，metadata 不帶 `formSubmissionId`，`sourceLiveId` 照留（直播成效照算）。判斷綁目前 vendor，團隊名單與報名在同一次查詢讀出；`TeamLeadAttribution` 只在建立報名時寫入一次、之後不再改動，所以這份快照就是付款通知之後讀到的那一份（`registrationTeamLeadMatchesCourse`，`src/lib/checkout-registration-project.ts`）。代價：這筆購買不算該報名者的團隊名單轉換，「購買者限定」抽獎也不會因這筆購買取得資格；課程分潤改為沒有團隊歸因時的規則（課程講師全拿，除非有一致的團隊點擊歸因）。
 - **團隊點擊歸因也有同樣的不一致（既有問題，未在此修）**：買家點過團隊頁（`TeamClickAttribution` 的 F＝F1）後購買 F2 的課程，付款通知一樣會丟錯。這與報名無關，修正前後都會發生；點擊 id（`affiliateClickId`）同時用於推廣點擊轉換紀錄，不能像報名一樣在結帳端拿掉，要修需改付款通知的分潤規則或另存團隊點擊 id，需 owner 決定，列為後續工作。
-- **名單優先於點擊（現行優先順序，待 owner 確認）**：付款通知先找報名的團隊名單，找到就不看團隊點擊。報名 30 天內，買家從另一位夥伴的團隊商品位點進來購買（P 以外的商品現在可以成交），團隊轉換仍歸給報名時的夥伴，而商家推廣佣金依點擊歸給點擊的夥伴。這是沒有專案的直播本來就有的順序，程式未改。
+- **名單優先於點擊（現行優先順序，待 owner 確認）**：付款通知先找報名的團隊名單，找到就不看團隊點擊。報名 30 天內，買家從另一位夥伴的團隊商品位點進來購買（P 以外的商品現在可以成交），團隊轉換仍歸給報名時的夥伴，而商家推廣佣金依點擊歸給點擊的夥伴。這是沒有專案的直播本來就有的順序，程式未改。直播間的商品按鈕跟著團隊轉換走報名時的夥伴（A21-09）；推廣佣金仍依最新點擊，兩者可能是不同的人。
 
 **報名的 UTM 連結參數**（來源成效報表的資料來源）：報名時瀏覽器把進站網址的 `utm_source`／`utm_medium`／`utm_campaign`／`utm_term`／`utm_content` 帶給 `/api/form-submissions`，伺服器寫入 `FormSubmission.attribution.utm = { source, medium?, campaign?, term?, content? }`，與 `customer-crm.ts` 讀取的格式相同；同一筆 `attribution` 仍保留 `landingPageId`（有效的已發布頁面才寫）與 `evidence: "client_reported"`。
 
@@ -449,8 +476,12 @@
 
 - **併發**：入帳與月結鎖定都是 Serializable，一邊讀月份、寫佣金，另一邊寫月份、讀佣金，PostgreSQL 只讓其中一個的判斷成立；入帳會自動重試並改進下個月，鎖定則回 `?error=conflict` 由財務再按一次。
 - **舊資料**：這項規則之前留在已鎖定月份的 `pending`／`approved` 佣金，由同一商家下一次月結鎖定（`lockSettlementAction`，鎖定本月之前）以 `moveLateAffiliateCommissions` 移到第一個未鎖定月份，每個來源月份寫一筆 `move_late_affiliate_commissions` 稽核；不改金額、不寫 ledger。移動前它們不擋舊月份：該月已鎖定時，標記已出款、作廢、0 元結案與扣繳試算指紋都不計入這些仍未結算的佣金；月份沒有鎖定紀錄時維持原本的拒絕（`unsettled_commission`／`conflict`）。移動前，舊月份的出款明細頁仍會列出它們，但帳目餘額只計入這張出款的佣金，其餘另行說明（`ledgerAmountOutsidePayoutCents`）。
+- **還沒進出款的舊佣金（A21-11）**：出款只在月結鎖定時建立，排程只重新產生上個月。月結管理頁的「推廣佣金還沒有進入出款」列出月份比上個月更早、仍是 `pending`／`approved` 且 ledger 餘額大於 0 的佣金（`readOverdueAffiliateCommissions`，依商家與月份加總，唯讀），並說明是還沒產生月結、還沒鎖定，還是等下一次鎖定併入。
+- **推廣者看到的月份**：推廣者入口的佣金紀錄在付款月份與出款月份不同時，會寫出付款月份（取自 `accrual` 的 `occurredAt`）。
 - **已匯出的扣繳試算何時要重做**：試算綁定匯出當時的 ledger 指紋、收款資料與手續費規則，任何一項改變後標記已出款會回 `?error=conflict`，要重新試算、簽署、匯出（金額可能相同）。與這項規則有關的情況：(1) 出款內的佣金有退款、拒付或作廢；(2) 舊版留在同一已鎖定月份的 `pending`／`approved` 佣金在移走前被作廢或全額退款，狀態變成 `void` 後它的 ledger 會算進指紋（只是部分退款不影響）；(3) A20-04 部署前匯出、而當月有這種舊佣金的試算，部署後指紋不同，需重做一次。若商家已照舊試算轉帳，重做後先核對金額相同再標記，不要再轉一次。
 - 回歸：`src/app/actions/affiliate-late-commission.db.test.ts`。
+
+**推廣者停用後仍可標記已付款（A21-04）**：已匯出的扣繳試算代表商家已照它匯款，所以 `affiliateRemunerationPaymentProof` 只核對試算完整且已匯出、帳目／收款資料／手續費規則與試算一致、商家出款政策啟用、金額相符，加上 `assertAffiliatePayoutFinanceActor` 的操作者財務權限與同一商家；不再要求推廣者、入口存取或簽署人帳號現在有效。新試算、簽署與匯出仍要求全部有效。編輯夥伴頁的停用選項旁會顯示未付佣金（`affiliateOutstandingCommissionCents`，依 ledger 加總 `pending`／`approved`／`locked`）並提醒先結清；已停用的夥伴在詳情頁也看得到。
 
 **商家標記出款遇到交易衝突（A20-04）**：`recordAffiliatePayoutOutcomeAction` 用 `runSerializable` 對 P2034、40001、40P01，以及同時送出時撞到 ledger 去重鍵的 P2002（連同 P2025，`isAffiliatePayoutMutationConflict`）重跑整個交易，最多 3 次；交易內只有資料庫讀寫，稽核與出款同一個交易，衝突的那次全部回滾，所以不會重複沖回或重複稽核。重跑時若完全相同的內容已被另一個請求寫入就回成功。業務上的拒絕（狀態、金額、爭議不符）不重試；重試用盡才回 `?error=conflict`，其中 P2002 重跑後仍發生代表程式或資料有誤，另送一筆不含內容的 `captureOperationalError`（fingerprint `affiliate-payout-outcome-unique-conflict`）。**同一筆出款已有結果時**，只有內容完全相同（結果、出款編號、說明、扣繳試算；0 元結案含「是否已轉帳」的回答）才視為重送並回成功（`isRepeatedAffiliatePayoutOutcome`）；任何一項不同都回 `?error=conflict` 請對方重新整理，因為可能是兩個人各轉了一次帳。例外：系統已自動結案的 0 元出款沒有別人的紀錄，商家再按作廢仍回成功、不寫資料；若帶有是否已轉帳的回答則回衝突。
 
@@ -471,6 +502,7 @@
 - **舊退款：畫面目前不能補修**：A21-03 之前由平台退款、佣金沒沖回的交易，退款對帳頁不會處理（沒有 `pending` 保留就不顯示對帳按鈕，直接送出也只會回 `nothing_pending`）。`reconcilePayUniRefund` 對已完成的退款會呼叫 `repairPlatformBillingRefund`（全額退款補沖佣金並更新帳單；部分退款只更新帳單，因為分不出佣金是否已沖過），但目前只有 WP4 Sandbox 腳本走得到。這種交易的佣金還留在帳目裡，差額清單不會列出，標記已出款也不會擋。正式站尚未開站收費，沒有這種舊資料；**第一次推薦獎金出款前仍要人工核對**：列出已退款但推薦佣金餘額大於 0 的交易，逐筆確認。
 - **同一筆退款不會記兩次**：已處理的退款只有本地識別碼（`reconcile:payuni:`、`request:`、`ambiguous:`）時，之後 PayUni 送來任何有退款序號的退款通知都不記帳，轉 A8 待人工對帳（`order_ambiguous`）。就算那是另一筆真的退款也一樣，由財務確認後處理。
 - **退款總額只算已完成的**：團隊漏斗成效報表與通知明細頁的退款總額只加總 `RefundRecord.status = processed`，處理中的保留與被拒絕的不算。
+- **非 PayUni 的手動退款（A21-11）**：只記帳、不呼叫金流的手動退款（`refundPaymentTransactionAction` 的 demo 等路徑）用同樣的 `applyPlatformSubscriptionRefundProjection` 與 `applyPlatformBillingRefund`，方案、推薦佣金與帳單的結果和 PayUni 退款相同；帳單對不上時整筆不記。正式站一律在這之前以 `refund_provider_unsupported` 拒絕，沒有任何寫入。
 - 回歸：`src/lib/platform-refund-side-effects.db.test.ts`、`src/lib/refund-totals-processed-only.db.test.ts`、`src/lib/payment-webhook-invariants.test.ts`。
 
 未知訂單或未驗證 webhook 不可產生權威付款與佣金；client price／vendor／affiliate／rate 不可覆寫 server records。結算鎖定後只追加 adjustment，不改舊 ledger 掩蓋修正。Chargeback／拒付也須核對原交易、佣金與結算調整，不能未經 provider 證據就當成普通退款或重複扣除。回歸涵蓋重複、部分退款、亂序、重複／亂序拒付、過期連結、無效 affiliate、self-referral 政策、provider retry、併發與跨租戶；click-through 不能宣稱收入。
@@ -508,9 +540,9 @@
   - 回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`（「review R-1」區塊，含搬過去之後付款會產生第一次付款佣金）、`src/app/(app)/billing/plans/actions.test.ts`。
 - **結帳失敗後推薦不會掉（A19-06 審查 MINOR-2，A20-03 修正）**：金流建立結帳失敗（`failPlatformPlanCheckout`）或回報付款失敗（付款通知 `failed`）時，訂閱變成 `payment_failed`，歸因**留在這筆訂閱上、不刪除**（以前會刪，舊的歸因又已在選方案時釋放，推薦就整個消失）。商家之後不論失敗幾次、從哪個裝置重選，都照 R-1 (a) 搬到新的訂閱，付款成功時推薦人拿到第一次付款佣金。
   - 規則不變：30 天仍從點擊算起、不延長，失敗後超過 30 天才重選就沒有推薦；失敗後又點了別人的有效連結，以新的為準；付過款的商家不能換推薦人。
-  - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 的歸因）。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
-  - 留著的歸因本身**不產生佣金**：`accruePlatformReferralCommission` 直接擋下 `payment_failed` 的訂閱。失敗後才到的付款成功通知（A21-02 F-3；以前被拒絕）：沒有更新的選擇時照常開通、推薦人拿到第一次付款佣金；已有更新的選擇時不開通、不產生佣金，改建待處理事項。
-  - 留著的歸因**不算數**：`/referrals` 的「透過連結選方案的商家」、管理員的被推薦商家清單與總數、自助推薦碼的歸因數都排除 `payment_failed`，重選方案後才重新計入。停止中或停止過的商家本來就會列出，此時仍顯示推薦碼與推薦人，選方案時間顯示「—」。停止／恢復照常可用，失敗期間也能停止。
+  - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 或 `payment_superseded` 的歸因）。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
+  - 留著的歸因本身**不產生佣金**：`accruePlatformReferralCommission` 直接擋下 `payment_failed` 的訂閱。失敗後才到的付款成功通知（A21-02 F-3；以前被拒絕）：沒有改選過不同方案時照常開通、推薦人拿到第一次付款佣金；改選過不同方案時不開通、不產生佣金，改建待處理事項。
+  - 留著的歸因**不算數**：`/referrals` 的「透過連結選方案的商家」、管理員的被推薦商家清單與總數、自助推薦碼的歸因數都排除 `payment_failed` 與 `payment_superseded`（A21-11：例如付款失敗後改選免費方案，歸因還留在舊選擇上，但不算推薦，點擊也可以給別家商家用），重選方案後才重新計入。停止中或停止過的商家本來就會列出，此時仍顯示推薦碼與推薦人，選方案時間顯示「—」。停止／恢復照常可用，失敗期間也能停止。
   - 並發：選方案與付款通知都是 Serializable，衝突時自動重試；失敗處理只改仍是 `pending`／`pending_payment` 的列，所以付款先入帳時，後到的失敗不會動到歸因（續費佣金每個月都要讀它）。
   - **付了被取代的舊結帳（A21-02 F-1）**：不啟用方案、不產生佣金，也**不算「已付過款」**（交易帶 `platformPaymentWorkItem` marker，`platformReferralVendorHasPaidPlan` 排除），所以商家之後真正買方案時推薦照常成立。A21-02 上線前的舊紀錄沒有 marker，仍算已付過款，需要人工處理。
   - 回歸：`src/app/(app)/billing/plans/referral-after-failed-checkout.db.test.ts`。
@@ -704,6 +736,8 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 **簽章正確、但結果無法處理的付款通知**（A19-05 審查 MINOR-2）：付款人的 ReturnURL 表單會經過自己的瀏覽器，外層 `Status` 又不在簽章內，所以可以改掉它、重複送出，以前每次都寫一筆 `payment_webhook_not_actionable`。現在比照綁卡通知，**同一筆交易、同一個結果 24 小時內只寫一筆**：
 
+**同一個人工對帳事件通常只告警一次（A21-11）**：Notify 與 Return 會回報同一個事件，PayUni 或付款人也可能重送。「需要人工對帳」與「無法記錄」的 Sentry 告警用上面同一筆 `payment_webhook_not_actionable` 稽核判斷：24 小時內同一結果、同一原因已經記過就不再送。兩個通知同時到達時可能各送一次；查不到稽核時照送。第一次告警前中斷，下次重送會補送，因為稽核在告警之後才寫。財務結案後又被重新列入的事件會再告警一次；**例外**：重新列入已寫入、送出告警前中斷，而且 24 小時內已有稽核時，之後的重送不會補送，事件仍在待人工對帳清單，要從清單處理。
+
 - 有人工對帳事件時，稽核照舊掛在事件上（`targetType = WebhookEvent`），同一事件、同一原因只寫一次。沒有事件時（等待付款、已入帳、無法建立對帳紀錄）`targetType = PaymentWebhookResult`，`targetId` 是金流＋結果＋原因＋訂單編號＋金流交易編號＋交易狀態＋付款方式的雜湊，只用已驗章的值，所以改外層 `Status` 或 `source` 不會產生新的一筆。
 - 沒有訂單編號也沒有金流交易編號時分不出是不是同一筆交易，所以每次都記。
 - 只少寫重複的稽核。回應碼、導向頁面、付款狀態、人工對帳事件與保留、Sentry 告警都不變；查詢失敗時照寫、不擋通知。
@@ -718,6 +752,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 - **不記帳的情況**：以「其他」結案（只結案）；交易還有 `pending` 的平台退款保留時拒絕結案、不寫任何資料（`refund_in_progress`，A8 詳細頁提示先到退款對帳頁確認）；已全額退款（`RefundRecord` 金額必須大於 0，所以不另記只有費用的退款）；事件的商家找不到這筆交易、事件 id 不是這筆交易的、交易不是買家訂單或沒有售完標記（照舊只結案，不碰任何金額）。
 - **A9-01 之前結案的舊資料**（審查 MINOR-2）：A9-01 之前以「已在金流後台全額退款」結案的工作沒有退款紀錄，交易仍是 `paid`，月結仍把它算成商家營收；鎖定檢查只看開啟中的工作，抓不到它們。唯讀偵測腳本 `scripts/oversold-unbooked-provider-closes.ts` 列出這些工作（另列以「其他」結案、交易仍未退款的工作供人工判斷；結束碼只由前者決定），只輸出 id、結案原因代碼、交易狀態、收款月份與數量，用法見 runbook。**補記退款不在 A9-01 做**：會動到月結金額，需要 owner 授權（後續項目）。
 - **月結鎖定**：`lockSettlementAction` 在同一個 Serializable 鎖定交易內呼叫 `assertSettlementLockable`（`src/lib/settlement-period.ts`）：先檢查退款與結轉沒變（F-039），再數這個商家開啟中的售完退款工作，只要有一筆的款項是在這個月份結束前收的（或讀不到這個商家的這筆交易）就拒絕鎖定，回 `/admin/billing/settlements?error=oversold_refund_pending&settlement=<月結 id>`；月結頁說明原因，並列出擋住這筆月結的每一筆售完工作，各自連到 `/admin/billing/webhooks/<事件 id>`（審查 MINOR-1；網址的月結 id 只用來查詢，商家與月份取自月結紀錄）。這個商家開啟中的售完工作達到 500 筆讀取上限時直接拒絕鎖定並提示（審查 NIT-2，fail closed）。只擋鎖定，不擋產生月結草稿（讓財務先看到數字）。以「其他」結案的工作不再擋。
+- **鎖定交易的寫法（A21-11）**：交易在 `src/lib/settlement-lock.ts`（`lockSettlement`）。佣金、推廣者出款與課程出款都用整批查詢與整批寫入（ledger 每 5,000 筆一次），不可以改回逐筆讀 ledger：以前約 600 筆佣金就超過 5 秒交易上限，之後怎麼按都失敗。仍是一個 Serializable 交易，不拆開，時限 30 秒；超過時回 `?error=lock_busy`，沒有任何變更。序列化失敗與死結（含 Prisma 沒有對應成 P2034 的 40P01）都回 `?error=conflict`。
   - **這個檢查的目的**（審查 MAJOR-1，選 B）：逼財務先把售完退款記帳，讓之後的月結一定扣回；它**不保證款項不先付出去**。退款記在記帳當月，所以常見的「月初鎖上個月」流程是：上個月收的售完款項先擋住上個月的鎖定 → 財務本月退款或結案，退款記進本月 → 上個月的退款沒變，不必重新產生就能鎖定，並照原數字撥出這筆款項 → 本月月結出現對應的扣回（退款金額與兩項費用；本月不夠扣時轉成負餘額結轉，見 F-039）。商家之後沒有營收或停用時，扣回可能收不回來，這是維持 D-32 的已知風險。付款與退款在同一個未鎖定月份時，退款直接抵掉營收，該月要先重新產生（否則 `stale_settlement`）再鎖定。
   - **擋的範圍**（審查 MINOR-1，主對話決定維持）：之前月份（甚至已鎖定月份）收的款項也會擋之後每個月的鎖定，直到工作處理完；只有月份結束後才收的款項不擋。代價是一筆沒處理的售完工作會延後這個商家之後所有月份的撥款，所以月結頁直接列出要處理的工作，runbook 也要求部署前先清查。
 
@@ -830,6 +865,13 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。
   - 訂單逾期**之後**才收到金流明確失敗（補單記 `settled / failed_applied`）時，仍當成結果未明。一般訂單可確認後重新購買；只影響折抵訂單與加購，最多多等 80 分鐘（A19-01 審查 m-4，決定不改）。
 
+### 失敗付款通知的重試分商家輪流（A21-04，2026-12-25）
+
+- `/api/jobs/webhook-retry` 每輪最多重試 20 筆，由 `processDueWebhookRetries` 以一個查詢排序：每家商家先各一筆，再各第二筆，單一商家大量失敗不會擋住其他商家。同一商家內順序不變：租約過期的 `retrying`（最舊先），再依 `nextRetryAt`。
+- 事件要處理成功才會寫入 `vendorId`，所以失敗事件以（金流商、訂單編號）對到 `PaymentTransaction` 取得商家；這只決定順序，入帳仍由付款管線自行確認商家。對不到付款的事件合為一組。不採用事件內容自稱的商家。
+- 從 request 開始 240 秒（`WEBHOOK_RETRY_DEADLINE_MS`）後不再開始新的事件，沒處理到的維持原狀，下一輪再處理；回應的 `leftAtDeadline` 是這一輪因時間用完而留下的筆數。兩輪重疊時，另一輪已經重試過的事件（`retryCount` 或 `updatedAt` 已變）不會在同一時間再試一次。重試間隔、次數上限、告警與租約恢復規則不變。
+- 回歸：`src/lib/webhook-retry-fairness.db.test.ts`。
+
 ### 付款通知遺失時的主動查詢（A-2 05）
 
 PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`，每 5 分鐘，與 webhook-retry 同頻率）主動向 PayUni 交易查詢並補單。權威實作是 `src/lib/payment-pending-reconciliation.ts`；查詢只在 adapter 的 `queryPendingPayment`（`src/lib/payment-providers/payuni.ts`，唯讀、只帶 `MerTradeNo`、回應必須通過 HashInfo 與解密）。
@@ -889,8 +931,12 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **超過 3 天的舊付款**：商家重試時 PayUni 回未付款而關閉後，補單列同時結束，不會再多一筆 `window_expired` 待辦（補單本來就不再查超過 3 天的付款）。
 - **不適用**：demo 等沒有查詢功能的付款方式、staging 的正式金流方案測試（Preview＋正式商店，含 retry permit）維持原本規則。
 - **付了已改選的方案（F-1）**：不開通，建立 `manual:plan-superseded:<交易 id>`。商家的方案頁顯示「這筆付款需要平台處理」。不產生推薦佣金，也不算第一次購買。
-- **改選回目前方案**：等於放棄之後選的方案。還在等付款的，以及比目前方案晚選、已失敗或已關閉（`payment_failed`）的選擇，都改成 `payment_superseded`；之後才到的錢進待辦，**不會自動換方案**，結果不再取決於舊付款有沒有先被關閉。比目前方案更早的失敗選擇維持原狀，因為目前方案就是它們之後更新的選擇，錢到了同樣進待辦。推薦歸因留在原選擇上，和其他被取代的選擇規則相同。封測方案商家不能自己選，套用時也不改已開始的付款，所以不會讓付款變成 `payment_superseded`。
-- **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；已有更新的選擇（較晚的 `pending_payment` 或 `active`）則照 F-1。平台套用的封測方案（`beta-growth`）是平台給的，不算商家的選擇：商家先開始付款、管理員之後才套用封測方案時，付款照常開通並取代封測方案，舊付款已先被關閉時也一樣。
+- **改選回目前方案**：等於放棄之後選的方案。還在等付款的，以及比目前方案晚選、已失敗或已關閉（`payment_failed`）的選擇，都改成 `payment_superseded`；之後才到的錢進待辦，**不會自動換方案**，結果不再取決於舊付款有沒有先被關閉。比目前方案更早的失敗選擇維持原狀，因為目前方案就是它們之後更新的選擇，錢到了同樣進待辦（目前方案之後全額退款也一樣）。推薦歸因留在原選擇上，和其他被取代的選擇規則相同。封測方案商家不能自己選，套用時也不改已開始的付款，所以不會讓付款變成 `payment_superseded`。
+- **選新方案（A21-11）**：付費、免費或重選同一個方案都一樣，同商家較早的 `pending_payment` 與 `payment_failed` 全部改成 `payment_superseded`。已啟用、已結束、已退款的訂閱與別的商家不受影響。舊的錢晚到時：
+  - **之後改選過不同方案**：一律進待辦，和舊付款有沒有先被關閉、新選擇後來是否也關閉、失敗或全額退款都無關。A → B → A 時，第一筆 A 也一樣，因為中間改選過 B。
+  - **之後選的都是同一個方案，而且都還沒付款**：先到的那筆照常開通，不進待辦；之後的同方案選擇改成 `payment_superseded`，推薦歸因跟著移到開通的那筆，推薦人照常拿到第一次付款佣金。同方案的第二筆之後也付款，就是重複收款，進待辦（`manual:plan-superseded:<交易 id>`）；開通的那筆後來全額退款也不會改用第二筆。
+  - 商家重選過同一個方案後又改選回目前方案，等於都放棄，錢到了進待辦。
+- **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；商家之後還選過不同的方案（不論那個選擇現在是什麼狀態）則照 F-1，重選同一個方案見上一項。入帳時會再查一次，涵蓋 A21-11 之前留下的舊資料。平台套用的封測方案（`beta-growth`）是平台給的，不算商家的選擇：商家先開始付款、管理員之後才套用封測方案時，付款照常開通並取代封測方案，舊付款已先被關閉時也一樣。
 - **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後不論從平台退款、退款對帳或收到退款通知，都不看也不改帳單。`failed` 通知不比對金額。
 - **同一訂單被扣兩次（F-4，方案、帳單、買家訂單都適用）**：交易已入帳且有 `providerTradeNo`，又收到不同 `TradeNo` 的已付款（回呼、補單查詢或重試用盡的恢復）：交易、訂單、庫存、佣金都不動，建立 `manual:duplicate-capture:<交易 id>:<新 TradeNo>`，回 200。這第二筆的退款通知也不會記到原交易；如果第二筆從沒被記錄過（付款通知遺失），這個退款通知會被拒絕（`order_ambiguous`，事件留在失敗清單並告警，由人工核對），付款、帳單、佣金與交易編號都不變。
 - **第二筆被拒收，或沒有交易編號（A21-14）**：付款方式不允許等被拒收的回呼，以已驗簽的 `TradeNo` 判斷是不是已入帳的那一筆。相同才算重複（回 `already_processed`、不留紀錄）；不同或缺編號一律建立 `manual:<TradeNo，缺編號時為 MerTradeNo>:<TradeStatus>:<PaymentType>` 並告警，`reconciliation` 同時記 `providerTradeNo`（這一筆）與 `bookedProviderTradeNo`（已入帳的）。`TradeNo`、`MerTradeNo` 是交易識別碼，PayUni 的編號是 19～20 位純數字，**不可套用「像卡號就丟掉」的防護**；那個防護只用在代碼、自由文字與付款方式參照。比對兩個編號一律用 `paymentTradeReference`（`src/lib/payment-providers/types.ts`）。已收款但沒有 `TradeNo` 的信用卡通知（`trade_number_missing`）進人工對帳，不入帳。
@@ -935,6 +981,21 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
   - 帳單用「商家、月份、`invoiceType`」找，不用帳單編號找（見下一節）。新帳單的編號萬一和別的商家相同，唯一鍵會擋下（`conflict`），不覆寫。
 - **租戶與範圍**：排程 route（`/api/jobs/billing-cycle`）只驗 CRON／JOB secret，不接受任何參數，永遠處理全平台。`runBillingCycleJob(now, { vendorIds })` 的商家範圍只給程式內部與 DB 測試用，讓測試只碰自己建立的商家。
 
+### 平台出款給商家：匯款檔、退回與重新出款（A21-04，2026-12-25）
+
+- **匯款檔只含待匯款的項目**：`GET /admin/billing/payouts/[id]/csv` 只輸出 `pending` 與 `retrying`。財務會把整個檔案上傳銀行，所以 `paid`、`failed`、`cancelled` 不可出現。沒有待匯款項目時不產生檔案，回批次頁 `?error=nothing_to_transfer`。
+- **下載過、還沒標記結果的項目不會自動再進檔案**（`src/lib/payout-transfer-file.ts`）：每次下載寫一筆稽核 `download_payout_csv`（範圍、筆數、總額、每個項目的 id 與 `attempt`＝當時的 `retryCount`、確認過的重複項目；不記帳號），這也是「下載過什麼」的唯一紀錄。待匯款項目分成兩組：`needed`（沒下載過，或下載後被銀行退回並標記 retry，屬於新的一次）與 `repeated`（同一次已在先前的檔案裡）。A21-04 之前的下載稽核沒有項目 id，視為當時批次內所有待匯款項目都下載過。
+  - 預設連結 `?seen=<version>` 只給 `needed`；整批要用頁面的確認表單 `?scope=all&confirm=<version>`。`version` 由目前兩組清單與所有下載紀錄算出，清單變了或有人剛下載過就失效，所以一次確認只能下載一次。
+  - 不符時不給檔案，回批次頁說明：`already_downloaded`（沒有新的項目）、`download_changed`（清單已變）、`confirm_repeat`（整批需要重新確認，列出會重複的項目）。
+  - 檢查與寫稽核在同一個交易，並先鎖住批次列（`FOR UPDATE`）；兩個人同時下載時，第二個一定看得到第一個的紀錄。
+- **帳戶沒換就重新出款要確認**（`src/lib/payout-returned-account.ts`）：商家目前的出款帳戶和最近一次取消的退回出款相同時，月結管理顯示警告，`createPayoutBatchAction` 沒收到該筆的 `returnedAccountConfirmed`（值是被取消項目的 id）就回 `?error=returned_account`、不寫任何資料；確認記在 `create_payout_batch` 稽核。之後同一帳戶有一筆付款成功就不再詢問。
+- **和推薦獎金沖回（A21-03）互不影響**：推薦獎金用自己的表（`PlatformReferralPayout`），不會進商家匯款檔。同一商家的方案費退款與「取消並重新出款」先後或同時發生，結果相同。
+- **取消並重新出款**（`cancelFailedPayoutItemAction` → `src/lib/payout-reissue.ts`）：只有 `failed` 且綁定月結的項目可取消；需要財務 step-up、取消原因（500 字內）、勾選已向銀行確認退回，送出前再確認一次。一個 Serializable 交易內：項目改 `cancelled` 並清空 `settlementId`（帳戶快照與金額不變）；月結回到 `locked`、清空批次與出款日；重算批次筆數、總額與狀態；寫稽核 `cancel_failed_payout_item`。月結與項目的批次、金額或狀態不一致時整筆不寫，回 `cancel_conflict`。
+- **之後**：月結在月結管理可再放進新批次，新批次讀取商家目前的出款帳戶（變更後有 24 小時冷卻，期間建立批次會被拒絕）。「標記 retry」則是匯到同一個帳戶。
+- **每筆月結最多一個有效項目**：`PayoutItem_vendorId_settlementId_key`（`settlementId` 有值時唯一）加上 `PayoutItem_cancelled_released_check`（`cancelled` 必須沒有 `settlementId`）由資料庫保證。原月結的月份與 id 寫在項目的 `failReason`（`formatCancelledPayoutNote`），批次頁顯示「原 YYYY-MM 月結」。
+- **批次狀態**（`derivePayoutBatchStatus`）：`cancelled` 項目不計入筆數、總額與狀態；全部取消的批次是 `cancelled`；其餘沒有失敗或重試項目時回到 `exported`（曾匯出）或 `draft`。
+- 回歸：`src/app/actions/payout-reissue-actions.db.test.ts`、`src/lib/payout-reissue-refund.db.test.ts`、`src/lib/payout-cancelled-status-migration.db.test.ts`、`src/lib/payout-state.test.ts`。
+
 ### 帳單金額的規則（A21-01）
 
 平台開給商家的帳單：不重複收、開了就不變、不該開的不開。判斷都在 `src/lib/billing.ts`（金額）、`src/lib/plan-fee-month.ts`（月費、封測、權限）與 `src/lib/billing-cycle.ts` 的 `decideInvoice`（帳單要怎麼動），結果是 `invoiceOutcome`。
@@ -956,7 +1017,9 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
   - `invoice_missing`：該月有方案、可以開帳單、沒有任何月費帳單，而重新計算後應收大於 0（或算不出來，例如 Stream 用量對帳未解決）。這裡重新計算，不看草稿存的費用：草稿可能在月底之後只改了人工調整，或是在 `billing` 模組暫時關閉時產生的，存的費用是 0。
   - 沒有方案、月底時沒有 `billing` 模組、應收 0、帳單已作廢的月份本來就不開帳單，照常可以鎖定。
   - 不處理也會恢復：排程每天重算上個月未鎖定的月結，帳單日之後就會開帳單，再鎖定即可。更早的月份要由財務手動產生。
-- **每個商家每個月只有一張月費帳單**：帳單編號含商家網址（slug），商家可以隨時改網址，所以**不可以用編號或 slug 找帳單**；一律在產生月結的交易內用 `vendorId`＋`monthKey`＋`invoiceType` 找（`monthInvoice`），編號開立後不變。不需要另加唯一鍵：每次產生都先寫同一列月結（`(vendorId, monthKey)` 唯一），交易是 Serializable，兩次產生重疊時一定有一方以 `conflict` 失敗，改網址夾在中間也一樣。更早的版本若已經開出兩張，已付款的優先，其次是未作廢的；另一張不會自動處理。
+  - 檢查之後、鎖定之前才入帳的方案付款或新開的帳單會讓答案改變，所以檢查前先記下判斷依據（`settlementInvoiceBasis`：帳單 id，或方案訂閱 id 與模組是否開放），鎖定交易內再讀一次，不同就回 `?error=conflict`，再按一次會得到真正的原因。
+  - 影片服務使用量對帳未解決時不能產生月結：回 `?error=stream_reconciliation_required&vendor=…&month=…`，畫面連到 `/admin/billing/stream-reconciliation`，並保留表單的商家與月份。
+- **每個商家每個月只有一張月費帳單**：帳單編號含商家網址（slug），商家可以隨時改網址，所以**不可以用編號或 slug 找帳單**；一律在產生月結的交易內用 `vendorId`＋`monthKey`＋`invoiceType` 找（`monthInvoice`），編號開立後不變。不需要另加唯一鍵：每次產生都先寫同一列月結（`(vendorId, monthKey)` 唯一），交易是 Serializable，兩次產生重疊時一定有一方以 `conflict` 失敗，改網址夾在中間也一樣。更早的版本若已經開出兩張，已付款的優先，其次是未作廢的；另一張不會自動處理，而且還能付款。月結管理頁的「同一個月有兩張以上的帳單」會列出這些月份（`readDuplicateMonthInvoices`，唯讀，不含已作廢的），由財務決定保留哪一張。
 - **沒有金額就不開帳單**（m-1）：總額 0 不建立帳單（計入 `settledWithoutInvoice`）。未付款的帳單手動重新產生後變成 0，改成 `void`，保留開立時的金額；作廢後不會恢復，也不會重開。作廢之後該月又算出金額時，沒有人會被收費：排程計入 `voidInvoiceDifferences`，並寫稽核 `settlement_void_invoice_kept`（手動產生時頁面也會說明），由平台人員決定怎麼處理。商家帳單頁的累計金額不含作廢帳單。舊的 0 元帳單不會被標成逾期，手動重新產生就會作廢。
 - **封測方案涵蓋過的月份不收超額費**：`beta-growth` 在該月任何時間有效過（`betaPlanCoveredMonth`），整個月的超額費是 0，封測期間的免費用量不會因為月中改買付費方案而被收費。方案付款的通知遲到、付款時間早於封測方案的開始時間時，被取代的方案結束時間不會早於它自己的開始時間（`endReplacedPlans`），所以仍算涵蓋過那個月。
 - **月底換到較便宜的方案（現況，待 owner 決定）**：帳單只看月底的方案，換方案當月的月費就是結帳時付的那一筆。所以商家 7/1～7/30 用 Pro（NT$12,800），7/31 付款換成 Starter（NT$2,480），8/1 再付款換回 Pro：7 月只付了 NT$2,480，8 月付的是當天結帳的 Pro 月費，兩個月都沒有月費帳單，7 月等於用 Starter 的價格用了一個月 Pro。A21-01 沒有改這個行為，因為它是收費政策。可選做法：

@@ -112,7 +112,7 @@
 | route | `affiliates/[affiliateId]/remuneration/[snapshotId]/export`、`live-chat/instructor` | lib db（route 本身只有 mock） |
 | 公開 route | `form-submissions`、`live-interactions`、`live-watch-link` | route 層 db test |
 
-不適用（不接受外部 ID，或只用 session 自己的 user／vendor）：登入、密碼、MFA、session 撤銷 13 個；onboarding、追蹤設定、品牌以外的設定類；`createSalesTeamAction`、`createConsultationEventAction`、`importSystemRolesAction`、`upsertBlacklistAction` 等只建立在 session vendor 底下的 action；平台管理員 action（月結、出款批次、退款、webhook 重送、凍結商家、平台推薦出款、Beta 功能授權、封測方案套用與結束（`applyBetaPlanAction`、`endBetaPlanAction`，商家角色與過期 MFA 被拒、只影響指定商家見 `src/app/actions/finance-step-up.db.test.ts`）、帳號安全、Stream 對帳、`voidAffiliateCommissionAction`、`recordCoursePayoutOutcomeAction`），其 vendor 角色被拒有 `src/lib/auth.test.ts` 回歸。
+不適用（不接受外部 ID，或只用 session 自己的 user／vendor）：登入、密碼、MFA、session 撤銷 13 個；onboarding、追蹤設定、品牌以外的設定類；`createSalesTeamAction`、`createConsultationEventAction`、`importSystemRolesAction`、`upsertBlacklistAction` 等只建立在 session vendor 底下的 action；平台管理員 action（月結、出款批次、`cancelFailedPayoutItemAction`（取消退回的出款；商家與月結由項目的伺服器紀錄取得並綁進每次寫入，`payout-reissue-actions.db.test.ts`）、退款、webhook 重送、凍結商家、平台推薦出款、Beta 功能授權、封測方案套用與結束（`applyBetaPlanAction`、`endBetaPlanAction`，商家角色與過期 MFA 被拒、只影響指定商家見 `src/app/actions/finance-step-up.db.test.ts`）、帳號安全、Stream 對帳、`voidAffiliateCommissionAction`、`recordCoursePayoutOutcomeAction`），其 vendor 角色被拒有 `src/lib/auth.test.ts` 回歸。
 
 ## 仍未涵蓋（API route，留下一批）
 
@@ -129,7 +129,7 @@ Server Action 已全部有 DB 層回歸。下列 route 都已綁定 vendor（見
 - `Affiliate.code`、`RegistrationForm.slug`、`Vendor.slug`、`Live.slug` 是全站唯一，用別家已存在的代碼新增會得到 P2002，可以探測代碼是否已被使用，但拿不到任何資料。
 - `grantCommerceEntitlementAction`、`transitionServiceFulfillmentAction`、`completeShippingFulfillment`：同一商家內「A 訂單號＋同商家另一張訂單的權益／出貨 ID」會先提交狀態變更，事後才以訂單號不符回 `fulfillment_conflict`。只影響同一商家內的畫面一致性，不跨租戶。
 - `reserveConsultationBooking` 從 `"use server"` 檔 export，會成為可呼叫的 Server Action；參數需要 database 物件，瀏覽器無法序列化，實際無法利用，但建議移到 lib。
-- `affiliate-clicks` 接受任意 client `vendorId` 建立點擊紀錄（有每分鐘 60 次限制），推廣者與直播仍在該 vendor 內解析，不洩漏資料，但可灌別家的點擊表。
+- `affiliate-clicks` 接受任意 client `vendorId` 建立點擊紀錄（每 IP 每分鐘 300 次限制），推廣者與直播仍在該 vendor 內解析，不洩漏資料，但可灌別家的點擊表。
 - 兩租戶夾具的清理一定因 `AffiliateCommissionLedgerEntry` 的 RESTRICT 失敗而提早結束（#464 審查 MINOR 已記錄），第二、三批多建立的列同樣留在可拋棄的測試資料庫。第三批另建立的 `BillingPlan` 是平台共用列，同樣留在測試資料庫。
 - 第三批（A2-06）觀察，都不是跨租戶問題：
   - ~~`savePartnerPageAction` 先寫入夥伴頁文字，再由商品欄位服務檢查商品；A 的頁帶 B 的商品時，B 的商品不會被存入，但 A 自己頁面的文字已更新而回應是錯誤。~~ A3-02 已修：先驗證文字與每個商品欄位（`prepareTeamFunnelPartnerProductSlotOverride`），再在同一個交易寫入文字與所有欄位；任何一項被拒絕時什麼都不寫。T 的對應測試改成斷言 A 的快照完全不變。

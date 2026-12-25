@@ -137,6 +137,16 @@ describe("affiliate portal disposable boundaries",()=>{
   expect(statement).toMatchObject({balanceCents:600,requiresReconciliation:false});expect(statement!.commissions[0].balanceCents).toBe(600);
   expect((await db.affiliateCommission.findUniqueOrThrow({where:{id:commission.id}})).commissionAmountCents).toBe(1000);
  });
+ it("names the month a commission was earned in when a later month pays it (A20-04 n-3)",async()=>{
+  const f=await fixture();await setAffiliatePortalAccess(db,f.manager,f.input);
+  const book=async(monthKey:string,occurredAt:Date)=>{
+   const commission=await db.affiliateCommission.create({data:{vendorId:f.vendor.id,affiliateId:f.affiliate.id,monthKey,deduplicationKey:randomUUID(),orderAmountCents:1000,commissionBaseAmountCents:1000,commissionRateBps:1000,commissionAmountCents:100,attributedAt:occurredAt}});
+   await db.$transaction(tx=>appendCommissionLedgerEntry(tx,{vendorId:f.vendor.id,affiliateCommissionId:commission.id,entryType:"accrual",providerName:"synthetic",eventIdentity:randomUUID(),amountCents:100,occurredAt}));
+  };
+  await book("2026-10",new Date("2026-08-31T23:59:59.000Z"));await book("2026-08",new Date("2026-08-01T00:00:00.000Z"));
+  const statement=await getAffiliatePortalStatement(db,{userId:f.user.id},f.vendor.id,f.affiliate.id);
+  expect(statement!.commissions.map(({monthKey,earnedMonthKey})=>({monthKey,earnedMonthKey}))).toEqual([{monthKey:"2026-10",earnedMonthKey:"2026-08"},{monthKey:"2026-08",earnedMonthKey:"2026-08"}]);
+ });
  it("revokes portal reads when membership, affiliate or user becomes inactive",async()=>{
   const f=await fixture();await setAffiliatePortalAccess(db,f.manager,f.input);
   await db.vendorMember.update({where:{id:f.member.id},data:{status:"inactive"}});
@@ -216,7 +226,7 @@ describe("affiliate portal disposable boundaries",()=>{
   expect(JSON.stringify(topStatement)).not.toContain(t.downline.affiliate.code);
   // Rows expose only the source summary, not raw snapshot or order fields.
   for(const row of statement!.commissions){
-   expect(Object.keys(row).sort()).toEqual(["attributedAt","balanceCents","id","monthKey","source","status"]);
+   expect(Object.keys(row).sort()).toEqual(["attributedAt","balanceCents","earnedMonthKey","id","monthKey","source","status"]);
   }
   // The same-tenant downline and a foreign user still cannot read the upline's rows.
   expect(await getAffiliatePortalStatement(db,{userId:t.downline.user.id},t.vendor.id,t.upline.affiliate.id)).toBeNull();

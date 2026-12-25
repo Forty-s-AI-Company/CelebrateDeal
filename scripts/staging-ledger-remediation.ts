@@ -105,7 +105,7 @@ export const CHECKS: readonly CheckSpec[] = Object.freeze([
   },
   {
     name: "PayoutBatch_status_check", table: "PayoutBatch", hasVendor: false, terms: [],
-    predicate: statusIn(["draft", "exported", "retrying", "failed", "completed"]),
+    predicate: statusIn(["draft", "exported", "retrying", "failed", "completed", "cancelled"]),
   },
   {
     name: "PayoutBatch_amounts_check", table: "PayoutBatch", hasVendor: false,
@@ -114,7 +114,7 @@ export const CHECKS: readonly CheckSpec[] = Object.freeze([
   },
   {
     name: "PayoutItem_status_check", table: "PayoutItem", hasVendor: true, terms: [],
-    predicate: statusIn(["pending", "paid", "failed", "retrying"]),
+    predicate: statusIn(["pending", "paid", "failed", "retrying", "cancelled"]),
   },
   {
     name: "PayoutItem_amounts_check", table: "PayoutItem", hasVendor: true,

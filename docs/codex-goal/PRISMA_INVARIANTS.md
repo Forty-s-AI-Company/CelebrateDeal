@@ -1620,3 +1620,14 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 沒有選擇把遲到付款記成 `SettlementAdjustmentLedgerEntry` 的一筆調整：該表每個商家、種類、來源月份只能一筆、CHECK 只允許負數、只存淨額，無法重算總額與費用、無法追到單筆付款，也無法支援之後的退款比對。
 - 部署順序：migration 先於程式。套用前不需要資料檢查；索引前照 `20261216110000` 的方式確認沒有長交易。索引建立失敗時先 `DROP INDEX CONCURRENTLY IF EXISTS "PaymentTransaction_vendorId_settlementMonthKey_late_idx";`，再 `npx prisma migrate resolve --rolled-back 20261224190100_payment_settlement_month_key_idx`（含 `CONCURRENTLY`，要 owner 手動），然後重新部署。`prisma/rollback-compatibility.json` 已登記第一個 migration 為 `compatible`；回滾程式期間不要產生或鎖定月結。
 - 驗證：`src/lib/settlement-late-payment.db.test.ts`、`scripts/settlement-missed-payments.db.test.ts`、`src/lib/oversold-settlement.db.test.ts`、`src/lib/prisma-unmanaged-indexes.db.test.ts`。
+
+## 2026-12-25 銀行退回的出款可取消並重新出款（A21-04）
+
+- `20261225100000_payout_cancelled_status`：forward-only，`lock_timeout = 5s`。只放寬：`PayoutBatch_status_check` 與 `PayoutItem_status_check` 為原值加 `cancelled`；新增 `PayoutItem_cancelled_released_check`（`status <> 'cancelled' OR "settlementId" IS NULL`）。三條都以 `DROP ... IF EXISTS` 後 `ADD ... NOT VALID`，重跑結果相同；ACCESS EXCLUSIVE 只改 catalog、不掃表。不改任何資料，沒有新 model 或欄位。
+- `20261225100100_payout_cancelled_status_validate`：獨立交易，只有三句 `VALIDATE CONSTRAINT`（SHARE UPDATE EXCLUSIVE，不擋讀寫）。既有列已符合較窄的舊 CHECK，不需要部署前檢查。
+- 不變量：一筆月結最多一個有效出款項目。`PayoutItem_vendorId_settlementId_key` 不變；`cancelled` 項目必須放開 `settlementId`，新批次才能為同一筆月結建立項目，而且只能建一個。`settlementId IS NULL` 的其他意義只有未綁定月結的舊項目，兩者以 `status` 區分。
+- 原月結的月份與 id 保留在取消項目的 `failReason`（`formatCancelledPayoutNote`／`parseCancelledPayoutNote`）與稽核 `cancel_failed_payout_item`。
+- 狀態轉換只有 `failed → cancelled`（`src/lib/payout-reissue.ts`，Serializable，含月結釋放與批次重算），`cancelled` 是終態。資料庫 CHECK 不限制轉換順序。
+- 回滾：已登記 `prisma/rollback-compatibility.json`（`compatible`）。舊程式的寫入都符合放寬後的 CHECK；但舊版匯款檔會列出批次內所有項目，退版期間不要匯出含已取消項目的批次。
+- Prisma 無法表達 CHECK，`schema.prisma` 不變；`scripts/staging-ledger-remediation.ts` 與 `docs/operations/prisma-migration-guards-runbook.md` §7 的允許值已同步。
+- 驗證：`src/lib/payout-cancelled-status-migration.db.test.ts`（舊資料同批 paid＋failed 通過 VALIDATE、跑兩次、失敗後重跑、違規列擋下 VALIDATE）、`src/lib/ledger-integrity-constraints.db.test.ts`、`src/app/actions/payout-reissue-actions.db.test.ts`。
