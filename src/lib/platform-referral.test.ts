@@ -37,7 +37,7 @@ function clickRow(overrides: {
   ownerStatus?: string;
   memberships?: { id: string }[];
   selfServeOwnerUserId?: string | null;
-  attribution?: { subscription: { vendorId: string; status: string; plan: { monthlyPriceCents: number } } } | null;
+  attribution?: { discountBpsSnapshot?: number; subscription: { vendorId: string; status: string; plan: { monthlyPriceCents: number } } } | null;
 } = {}) {
   return {
     id: overrides.id ?? "click-1",
