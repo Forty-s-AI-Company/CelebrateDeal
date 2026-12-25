@@ -110,7 +110,7 @@ async function register(clue: Clue | null, target = { vendorId, liveId, formId: 
 }
 
 /** One browser. `visit` does what the live room does for the page props it gets. */
-function browser() {
+function browser(room = "room") {
   const jar = new Map<string, string>();
   let entryAge: string | null = null;
   const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
@@ -127,7 +127,7 @@ function browser() {
   };
   const post = (path: string, body: unknown) => new Request(`${ORIGIN}${path}`, {
     method: "POST",
-    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/room`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader(), ...(entryAge ? { "x-celebratedeal-entry-age": entryAge } : {}) },
+    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/${room}`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader(), ...(entryAge ? { "x-celebratedeal-entry-age": entryAge } : {}) },
     body: JSON.stringify(body),
   });
   const records = () => readLivePartnerRecords({ vendorId, liveId, cookieHeader: cookieHeader() });
@@ -467,9 +467,8 @@ describe("registering inside the room", () => {
     // The page itself still counts at its own address.
     expect((await browser().registerInRoom("", `/p/${slug}`)).teamAttribution).toMatchObject({ promoterMembershipId: cal.membershipId });
 
-    // The same guess in the click request (this harness sends it from /live/room).
-    await db.partnerFunnelPage.update({ where: { id: cal.pageId }, data: { slug: "room" } });
-    const referred = browser();
+    // The same guess in the click request.
+    const referred = browser(slug);
     await referred.visit({ referralCode: bea.code });
     expect(await referred.records()).toEqual({});
   });
