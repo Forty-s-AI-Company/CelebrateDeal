@@ -1119,6 +1119,17 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 - **紀錄**：每次未通過寫一行 `registration_human_check_v1`（商家 id、表單 id、原因、是否放行），沒有 token、IP 或報名者資料。設定問題有自己的原因：`secret_invalid`（Cloudflare 說金鑰錯誤或缺少）、`hostname_not_allowed`（token 是真的，但網域不在允許清單）、`not_configured`（只設一半，或在部署環境用測試金鑰），並送監控告警（每個執行個體、每種原因 5 分鐘最多一次，只帶固定字串）。假 token 只會得到 `rejected`，別張表單的 token 是 `action_mismatch`，兩者都不告警。**告警抓不到的情況**：Cloudflare widget 的 Hostname 沒有包含目前網域時，訪客根本拿不到 token，只會看到 `missing` 大量出現，要去檢查 widget 的 Hostname。
 - **限制**：換很多 IP 的攻擊者每個 IP 仍有 5 筆；沒有整張表單的總量上限，因為 Cloudflare 故障時會擋到真正的報名者。
 
+### 沒有指定直播的一頁式網站報名（A21-08，2026-12-25）
+
+一頁式網站沒有選直播時只收名單。即使同一張報名表也綁在某場公開直播上（發布前或發布後綁的都一樣），訪客仍可報名；頁面沒有場次可選，所以不要求場次。
+
+- **伺服器自己確認來源**（`src/app/api/form-submissions/route.ts` 的 `liveSelectionRequirement`），請求內容只用來指出要查哪一頁：多步驟網站（有 `funnelStepId`）沿用 `resolveTrustedFunnelSubmission`（已發布版本、同表單、版本沒有直播、有造訪紀錄）；單頁用 `landingPageId` 重讀已發布版本（`publishedSinglePageCollectsWithoutLive`：同商家、同專案、已發布未封存、版本的表單相同且 `liveId` 為 null；多步驟內容不走這條）。
+- **仍回 400「Live session selection required」**：`/form/[slug]`（有場次清單可選；頁面送出時帶 `__registrationEntry=hosted_form`，即使網址有 `lp` 也要選場次。這個標記只會讓規則變嚴；部署前就開著、沒有標記的頁面照舊處理）、別家商家的頁面、草稿、已下架、已封存、版本有指定直播、版本用別張表單、多步驟網站沒帶步驟或步驟驗不過。有場次可選的表單顯示「請先選擇要參加的直播場次。」；沒有場次可選的頁面表單與問卷顯示「這個頁面的設定已變更或報名已截止，請重新整理後再試。」。原生表單重試也一樣。
+- **結果等同一般表單報名**：`liveId` 為 null、`source: "form"`。只寄 Email 確認信；沒有直播的報名確認信、提醒、開播通知、觀看連結、課後信與追銷序列（這些都以直播或場次選收件人）。名單匯出算「表單」來源；受眾與顧客資料照表單彙整；`form_registered` 自動化照常觸發（限定某頁面的規則仍需多步驟網站的步驟來源，限定某場直播的觸發條件不適用）。報名不會建立任何學員權限。
+- **同一人兩種報名**：同一個 Email 先在頁面留名單、再從 `/form` 選場次報名直播，是兩筆報名、兩封 Email 確認信，`form_registered` 觸發兩次（與同一人報名兩場直播相同）。
+- **發布提醒**：頁面有報名表、沒有選直播，而表單正用在公開場次時，編輯器的發布檢查顯示提醒（不擋發布；提醒查詢失敗時記錄錯誤並略過）。
+- 測試：`src/app/api/form-submissions/page-without-live.db.test.ts`。
+
 ### 觀眾入場續期與暫時性失敗（A12-05，A12-02 審查 M-2）
 
 觀看頁每 30 秒向 `/api/live-admission` 續期一次。以前只要一次續期失敗（網路斷一下、資料庫衝突、限流），播放器就被拆掉、聊天也停住，最長 30 秒；同一個 Wi-Fi 超過約 60 人時續期還會被每 IP 限流擋下。現在的規則：

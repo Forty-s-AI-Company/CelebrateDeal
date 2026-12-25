@@ -15,7 +15,7 @@ import { RegistrationUtmFields } from "@/components/registration-utm-fields";
 import { RegistrationHoneypotField } from "@/components/registration-honeypot-field";
 import { RegistrationTurnstile } from "@/components/registration-turnstile";
 import { registrationUtmPayload } from "@/lib/registration-utm-client";
-import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationVerificationFailure } from "@/lib/registration-submission-client";
+import { formSubmissionErrorMessage, FORM_SUBMISSION_VERIFICATION_MESSAGE, postRegistrationSubmission, registrationTurnstilePayload, registrationRefusalMessage } from "@/lib/registration-submission-client";
 import { registrationHoneypotPayload, type RegistrationFormFieldSpec } from "@/lib/registration-form-fields";
 import type { FunnelCommerceBinding, FunnelCommerceView } from "@/lib/funnel-commerce";
 import { FunnelCommerceElement } from "./funnel-commerce-element";
@@ -480,8 +480,8 @@ function SubmissionTurnstile({ status, nativePending }: { status: "idle" | "subm
 }
 
 async function submissionFailure(fixed: boolean, response: Response): Promise<{ message: string; refresh: boolean }> {
-  const unverified = await registrationVerificationFailure(response);
-  if (unverified) return { message: unverified, refresh: false };
+  const refusal = await registrationRefusalMessage(response);
+  if (refusal) return { message: refusal, refresh: false };
   const known = fixed ? await describeLiveSessionFailure(response) : null;
   return known ?? { message: formSubmissionErrorMessage(response.status, { fixedSessions: fixed }), refresh: false };
 }

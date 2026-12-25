@@ -122,6 +122,7 @@ export default async function PublicFormPage({ params, searchParams }: PublicFor
               successMessage={form.successMessage}
               redirectTo={`/form/${form.slug}`}
               themeColor={themeColor}
+              hostedForm
             />
           )}
         </div>
