@@ -293,11 +293,25 @@ function checkoutShipping(text: (name: string) => string) {
   };
 }
 
+/** What the checkout and admission routes answer (400) to a body their schema refuses. */
+const SCHEMA_REFUSALS: readonly unknown[] = ["Invalid checkout request", "Invalid checkout admission request"];
+
+async function refusedBySchema(response: Response) {
+  if (response.status !== 400) return false;
+  try {
+    const body: unknown = await response.clone().json();
+    return body !== null && typeof body === "object" && "error" in body && SCHEMA_REFUSALS.includes(body.error);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sends a request with one field that a server deployed before this page does
  * not know and refuses as a bad request (400, before it reads or writes
  * anything). It is then sent once more without the field, which is what the
- * page of that server did (A21-06 review n-1).
+ * page of that server did (A21-06 review n-1). Any other 400 is the answer:
+ * the field, which names the replaced order, is never dropped for it.
  */
 async function postWithNewField(url: string, body: Record<string, unknown>, field: string, signal: AbortSignal) {
   const send = (payload: Record<string, unknown>) => fetch(url, {
@@ -307,7 +321,7 @@ async function postWithNewField(url: string, body: Record<string, unknown>, fiel
     signal,
   });
   const response = await send(body);
-  return response.status === 400 && body[field] !== undefined ? send({ ...body, [field]: undefined }) : response;
+  return body[field] !== undefined && await refusedBySchema(response) ? send({ ...body, [field]: undefined }) : response;
 }
 
 type AdmissionAnswer = { refusal?: { status: number; code: string | undefined }; data?: CommerceCheckoutAdmissionResponse };

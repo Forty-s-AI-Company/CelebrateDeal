@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { affiliateCommissionSource } from "@/lib/affiliate-commission-source";
+import { settlementMonthKeyOf } from "@/lib/settlement-period";
 import { ACTIVE_VENDOR_WHERE } from "@/lib/vendor-suspension-state";
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/u);
@@ -58,7 +59,10 @@ export async function getAffiliatePortalStatement(db: Database, actor: { userId:
     const rows = await tx.affiliateCommission.findMany({where:{...where,...(anchor?{OR:[{attributedAt:{lt:anchor.attributedAt}},{attributedAt:anchor.attributedAt,id:{lt:anchor.id}}]}:{})},orderBy:[{attributedAt:"desc"},{id:"desc"}],take:21,select:{id:true,monthKey:true,status:true,attributedAt:true,merchantLevel:true,referralCode:true}});
     const sums = await tx.affiliateCommissionLedgerEntry.groupBy({by:["affiliateCommissionId"],where:{vendorId,affiliateCommissionId:{in:rows.map(row=>row.id)},commission:{affiliateId}},_sum:{amountCents:true},_count:{_all:true}});
     const amounts = new Map(sums.map(row=>[row.affiliateCommissionId,cents(row._sum.amountCents)]));
-    return {affiliate:access.affiliate,balanceCents:balance,requiresReconciliation:missingLedger>0,commissions:rows.slice(0,20).map(row=>({id:row.id,monthKey:row.monthKey,status:row.status,attributedAt:row.attributedAt,source:affiliateCommissionSource(row),balanceCents:amounts.get(row.id)??null})),nextCursor:rows.length>20?rows[19]!.id:null};
+    // A20-04 n-3: the month it was earned in; `monthKey` is the month that pays it, which is later when the earned one was already locked.
+    const accruals = await tx.affiliateCommissionLedgerEntry.findMany({where:{vendorId,affiliateCommissionId:{in:rows.map(row=>row.id)},commission:{affiliateId},entryType:"accrual"},select:{affiliateCommissionId:true,occurredAt:true}});
+    const earnedMonths = new Map(accruals.map(row=>[row.affiliateCommissionId,settlementMonthKeyOf(row.occurredAt)]));
+    return {affiliate:access.affiliate,balanceCents:balance,requiresReconciliation:missingLedger>0,commissions:rows.slice(0,20).map(row=>({id:row.id,monthKey:row.monthKey,earnedMonthKey:earnedMonths.get(row.id)??row.monthKey,status:row.status,attributedAt:row.attributedAt,source:affiliateCommissionSource(row),balanceCents:amounts.get(row.id)??null})),nextCursor:rows.length>20?rows[19]!.id:null};
   },{isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead});
 }
 

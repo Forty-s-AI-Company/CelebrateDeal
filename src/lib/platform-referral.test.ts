@@ -201,7 +201,7 @@ describe("platform referral attribution boundary", () => {
 
     expect(db.platformReferralAttribution.deleteMany.mock.calls).toEqual([
       [{ where: { subscriptionId: { not: "subscription-4" }, subscription: { vendorId: "vendor-buyer", ...NOT_PURCHASED } } }],
-      [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: "payment_failed" } } }],
+      [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: { in: ["payment_failed", "payment_superseded"] } } } }],
     ]);
   });
 

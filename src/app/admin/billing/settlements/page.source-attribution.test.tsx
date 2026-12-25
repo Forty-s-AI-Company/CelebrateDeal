@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   queryRaw: vi.fn(),
   planFeePrepaidReader: vi.fn(),
   readOpenInvoiceDifferences: vi.fn(),
+  readDuplicateMonthInvoices: vi.fn(),
+  readOverdueAffiliateCommissions: vi.fn(),
   readMonthsWithoutSettlement: vi.fn(),
   adjustmentFindMany: vi.fn(),
   settlementFindUnique: vi.fn(),
@@ -23,6 +25,10 @@ vi.mock("@/lib/settlement-money", async (importOriginal) => ({
 vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: mocks.planFeePrepaidReader }));
 vi.mock("@/lib/invoice-amount-differences", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/invoice-amount-differences")>()), readOpenInvoiceDifferences: mocks.readOpenInvoiceDifferences,
+  readDuplicateMonthInvoices: mocks.readDuplicateMonthInvoices,
+}));
+vi.mock("@/lib/overdue-affiliate-commissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/overdue-affiliate-commissions")>()), readOverdueAffiliateCommissions: mocks.readOverdueAffiliateCommissions,
 }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -70,6 +76,8 @@ beforeEach(() => {
   mocks.queryRaw.mockResolvedValue([]);
   mocks.planFeePrepaidReader.mockResolvedValue(() => false);
   mocks.readOpenInvoiceDifferences.mockResolvedValue({ rows: [], truncated: false });
+  mocks.readDuplicateMonthInvoices.mockResolvedValue({ rows: [], truncated: false });
+  mocks.readOverdueAffiliateCommissions.mockResolvedValue({ rows: [], truncated: false });
   mocks.readMonthsWithoutSettlement.mockResolvedValue({ rows: [], truncated: false });
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.vendorFindMany.mockResolvedValue([vendor, {
@@ -117,6 +125,32 @@ describe("admin settlement source attribution", () => {
     expect(html).toContain("draft");
     expect(html).toContain('name="settlementIds"');
     expect(html).toContain('name="adjustmentAmount"');
+  });
+
+  it("lists months billed twice and old commissions that are in no payout, only when there are any (A21-11)", async () => {
+    const page = async () => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
+    const empty = await page();
+    expect(empty).not.toContain("同一個月有兩張以上的帳單");
+    expect(empty).not.toContain("推廣佣金還沒有進入出款");
+
+    mocks.readDuplicateMonthInvoices.mockResolvedValue({
+      rows: [{ vendorId: "vendor-1", vendorName: "示範商家", monthKey: "2026-05", invoices: [
+        { id: "invoice-1", invoiceNumber: "INV-OLD-1", status: "paid", totalCents: 99_900 }, { id: "invoice-2", invoiceNumber: "INV-OLD-2", status: "refunded", totalCents: 99_900 },
+      ] }],
+      truncated: true,
+    });
+    const overdue = (monthKey: string, state: string) => ({ vendorId: "vendor-1", vendorName: "示範商家", monthKey, commissionCount: 3, balanceCents: 123_400, settlement: state });
+    mocks.readOverdueAffiliateCommissions.mockResolvedValue({ rows: [overdue("2026-03", "none"), overdue("2026-04", "locked")], truncated: false });
+    const html = await page();
+    expect(html).toContain("INV-OLD-1");
+    expect(html).toContain("INV-OLD-2");
+    expect(html).toContain("NT$999");
+    expect(html).toContain("已付款");
+    expect(html).toContain("只列出前 50 個月份");
+    expect(html).toContain("3 筆佣金，合計 NT$1,234");
+    expect(html).toContain("/admin/billing/settlements?vendor=vendor-1&amp;month=2026-03#generate-settlement");
+    expect(html).toContain("會自動併入");
+    expect(html).not.toContain("month=2026-04");
   });
 
   it("shows a pending large adjustment with approve only for a different admin (F-049)", async () => {

@@ -91,7 +91,8 @@ async function activatePlatformSubscription(db: Prisma.TransactionClient, input:
   await endReplacedPlans(db, input, subscription);
   const activated = await db.vendorSubscription.update({
     where: { id: subscription.id },
-    data: { status: "active", startedAt: input.occurredAt },
+    // A selection that a later attempt at the same plan had replaced has an end (A21-11).
+    data: { status: "active", startedAt: input.occurredAt, endedAt: null },
     include: { plan: true },
   });
   const { plan } = activated;
@@ -114,35 +115,81 @@ async function activatePlatformSubscription(db: Prisma.TransactionClient, input:
   return activated;
 }
 
+const WAITING_STATUSES: readonly string[] = ["pending_payment", "payment_failed"];
+type LaterSelection = Pick<VendorSubscription, "id" | "planId" | "status">;
+
 /**
- * A21-02 F-1 / F-3. A paid event activates a selection that is still waiting,
- * or whose earlier attempt failed (or was closed as abandoned), unless the
- * vendor has chosen a plan since: then the money is kept, nothing is
- * activated, and platform finance gets the payment. The free closed-beta plan
- * is given by the platform, not chosen by the vendor, so a payment still
- * replaces it (A21-05). A selection that was once
- * active, or whose payment was refunded, is left as it is.
+ * A21-11: whether everything the vendor chose after a selection is the same
+ * plan again, none of it is in use or was used, and the vendor still wants it.
+ * This reads the selections' states only, not whether money arrived for one. The
+ * newest one is not waiting any more when the vendor went back to its current
+ * plan, or when another payment of the same plan was used already.
+ */
+function onlySamePlanAgain(later: readonly LaterSelection[], planId: string) {
+  return later.length > 0
+    && later.every((selection) => selection.planId === planId && (WAITING_STATUSES.includes(selection.status) || selection.status === "payment_superseded"))
+    && WAITING_STATUSES.includes(later[later.length - 1]!.status);
+}
+
+/**
+ * The selection that was paid replaces the later attempts at the same plan:
+ * money that still arrives for one of those is a second collection. They were
+ * the vendor's newest selections, so the referral is with one of them; it
+ * moves to the selection that was paid, which earns the commission.
+ */
+async function replaceLaterAttempts(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription, later: readonly LaterSelection[]) {
+  const laterIds = later.map((selection) => selection.id);
+  await db.vendorSubscription.updateMany({
+    where: { vendorId: input.vendorId, id: { in: laterIds }, status: { in: [...WAITING_STATUSES] } },
+    data: { status: "payment_superseded", endedAt: input.occurredAt },
+  });
+  const attributions = await db.platformReferralAttribution.findMany({
+    where: { subscriptionId: { in: [subscription.id, ...laterIds] }, subscription: { vendorId: input.vendorId } },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { id: true, subscriptionId: true },
+  });
+  if (attributions.length === 0 || attributions.some((attribution) => attribution.subscriptionId === subscription.id)) return;
+  await db.platformReferralAttribution.update({ where: { id: attributions[0]!.id }, data: { subscriptionId: subscription.id } });
+}
+
+/**
+ * A21-02 F-1 / F-3, A21-11. A paid event activates a selection that is still
+ * waiting, or whose earlier attempt failed (or was closed as abandoned),
+ * unless the vendor has chosen a plan since: then the money is kept, nothing
+ * is activated, and platform finance gets the payment. What became of that
+ * later choice (closed, failed, refunded) makes no difference, and selections
+ * stored before the checkout superseded failed ones are covered too.
+ *
+ * Choosing the same plan again is no other choice: whichever of those
+ * attempts is paid first activates the plan, and any further one is a
+ * duplicate collection for platform finance.
+ *
+ * The free closed-beta plan is given by the platform, not chosen by the
+ * vendor, so a payment still replaces it (A21-05). A selection that was once
+ * active, or whose payment was refunded, is left as it is, and so is a payment
+ * that finance already has as a work item.
  */
 async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription): Promise<SubscriptionOutcome> {
-  if (subscription.status === "payment_superseded") return recordSupersededPlan(db, input, subscription);
-  const waiting = subscription.status === "pending_payment" || subscription.status === "payment_failed";
-  if (!waiting || !holdsCollection(input.transaction)) return { subscription, workItem: null };
+  const superseded = subscription.status === "payment_superseded";
+  if (!superseded && !WAITING_STATUSES.includes(subscription.status)) return { subscription, workItem: null };
+  if (!holdsCollection(input.transaction)) return { subscription, workItem: null };
 
-  const newerSelection = await db.vendorSubscription.findFirst({
+  const later = await db.vendorSubscription.findMany({
     where: {
       vendorId: input.vendorId,
-      status: { in: ["pending_payment", "active"] },
       createdAt: { gt: subscription.createdAt },
       plan: { code: { not: BETA_PLAN_CODE } },
     },
-    select: { id: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: { id: true, planId: true, status: true },
   });
-  if (newerSelection) {
-    const superseded = await db.vendorSubscription.update({
+  if (onlySamePlanAgain(later, subscription.planId) && !platformPaymentWorkItemMarker(input.trustedMetadata)) {
+    await replaceLaterAttempts(db, input, subscription, later);
+  } else if (superseded || later.length > 0) {
+    return recordSupersededPlan(db, input, superseded ? subscription : await db.vendorSubscription.update({
       where: { id: subscription.id },
       data: { status: "payment_superseded", endedAt: input.occurredAt },
-    });
-    return recordSupersededPlan(db, input, superseded);
+    }));
   }
   return { subscription: await activatePlatformSubscription(db, input, subscription), workItem: null };
 }

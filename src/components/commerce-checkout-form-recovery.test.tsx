@@ -349,7 +349,7 @@ describe("pending checkout recovery", () => {
     });
 
     it("asks once more without the price when an older server refuses that field (review n-1)", async () => {
-      const fetchMock = newFetchMock().mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: "Invalid checkout admission request" }) })
+      const fetchMock = newFetchMock().mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: "Invalid checkout admission request" }), clone() { return this; } })
         .mockResolvedValueOnce(admitted()).mockResolvedValue(created);
       const click = await submitter(fetchMock, <CommerceCheckoutForm {...product} />);
       await click();
@@ -400,7 +400,7 @@ describe("pending checkout recovery", () => {
   describe("a purchase that replaces an unpaid order (A21-06 review m-2)", () => {
     const nextKey = "323e4567-e89b-82d3-a456-426614174000";
     const current = { vendorId: "vendor-1", productId: "product-1", productName: "商品", fulfillmentType: "digital" as const };
-    const reply = (status: number, body: unknown) => ({ ok: status < 400, status, json: async () => body });
+    const reply = (status: number, body: unknown) => ({ ok: status < 400, status, json: async () => body, clone() { return this; } });
     const confirming = reply(409, { error: "x", code: "PAYMENT_CONFIRMING", repurchaseAllowed: true, repurchaseKey: nextKey });
     const order = reply(200, { ok: true, provider: "demo", orderNumber: "CD-2", transactionId: "transaction-2", amountCents: 1200, currency: "TWD", checkoutUrl: null, nextAction: "demo_checkout_transaction_created", externalRequired: false });
     const button = (name: string) => Array.from(document.body.querySelectorAll("button")).find((item) => item.textContent === name)!;
@@ -468,6 +468,18 @@ describe("pending checkout recovery", () => {
       expect(replacedIdempotencyKey).toBe(key);
       expect(sent()[1]).toEqual(rest);
       expect(container.textContent).toContain("訂單 CD-2 已建立");
+    });
+
+    it.each([
+      ["a refused buyer detail", 400, { error: "Checkout custom fields are invalid" }],
+      ["a gateway page that is not JSON", 400, null],
+      ["the same text with another status", 422, { error: "Invalid checkout request" }],
+    ])("keeps naming the old order after %s: the answer stands and nothing is sent again (A21-06 recheck r-2)", async (_label, status, body) => {
+      const sent = server(() => body ? reply(status, body) : { ...reply(status, null), json: async () => { throw new SyntaxError("not JSON"); } });
+      await buyAgain();
+      await submit();
+      expect(sent()).toEqual([expect.objectContaining({ idempotencyKey: nextKey, replacedIdempotencyKey: key })]);
+      expect(container.textContent).not.toContain("已建立");
     });
 
     it("names no order for an ordinary purchase", async () => {

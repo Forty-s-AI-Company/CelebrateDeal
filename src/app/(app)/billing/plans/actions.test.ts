@@ -238,7 +238,7 @@ describe("one owner-acknowledged staging retry", () => {
       where: { id: createdTransaction.id }, data: { metadata: expect.objectContaining(data.metadata) },
     });
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: PAYUNI_STAGING_RETRY_VENDOR_ID, status: "pending_payment" },
+      where: { vendorId: PAYUNI_STAGING_RETRY_VENDOR_ID, status: { in: ["pending_payment", "payment_failed"] } },
       data: { status: "payment_superseded", endedAt: expect.any(Date) },
     });
     expect(acknowledged).toEqual(originalSnapshot);
@@ -386,7 +386,7 @@ describe("selectBillingPlanAction", () => {
       orderBy: { startedAt: "desc" },
     });
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-current", status: "pending_payment" },
+      where: { vendorId: "vendor-current", status: { in: ["pending_payment", "payment_failed"] } },
       data: { status: "payment_superseded", endedAt: expect.any(Date) },
     });
     expect(mocks.subscriptionCreate).toHaveBeenCalledWith({
@@ -682,7 +682,7 @@ describe("selectBillingPlanAction", () => {
     await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
 
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-current", status: "pending_payment" },
+      where: { vendorId: "vendor-current", status: { in: ["pending_payment", "payment_failed"] } },
       data: { status: "payment_superseded", endedAt: expect.any(Date) },
     });
     expect(mocks.subscriptionCreate).toHaveBeenCalledOnce();
