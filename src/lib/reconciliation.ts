@@ -170,7 +170,8 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
     actual: String(transaction.grossAmountCents),
   });
 
-  const refundTotal = transaction.refunds.reduce((sum, refund) => sum + refund.refundAmountCents, 0);
+  // A21-03 (F3-4): a pending reservation or a failed request never refunded anything.
+  const refundTotal = transaction.refunds.filter((refund) => refund.status === "processed").reduce((sum, refund) => sum + refund.refundAmountCents, 0);
   checks.push({
     key: "refund_total",
     label: "Refund records vs transaction refunded amount",

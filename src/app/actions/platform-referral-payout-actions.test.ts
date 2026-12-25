@@ -6,6 +6,9 @@ const mocks = vi.hoisted(() => ({
   payoutFindUnique: vi.fn(),
   payoutUpdateMany: vi.fn(),
   payoutFindUniqueAfter: vi.fn(),
+  ledgerAggregate: vi.fn(),
+  recalculatePlatformReferralPayout: vi.fn(),
+  listPlatformReferralPayoutDifferences: vi.fn(),
   auditLogCreate: vi.fn(),
   voidPlatformReferralPayout: vi.fn(),
   syncPlatformReferralPayoutsForMonth: vi.fn(),
@@ -33,12 +36,15 @@ vi.mock("@/lib/platform-referral-payout", async () => {
     voidPlatformReferralPayout: mocks.voidPlatformReferralPayout,
     syncPlatformReferralPayoutsForMonth: mocks.syncPlatformReferralPayoutsForMonth,
     createPlatformReferralPayoutBatch: mocks.createPlatformReferralPayoutBatch,
+    recalculatePlatformReferralPayout: mocks.recalculatePlatformReferralPayout,
+    listPlatformReferralPayoutDifferences: mocks.listPlatformReferralPayoutDifferences,
   };
 });
 vi.mock("@/lib/db", () => ({ getDb: () => ({ $transaction: mocks.transaction }) }));
 
 import { Prisma } from "@prisma/client";
-import { recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "./platform-referral-payout-actions";
+import { PlatformReferralPayoutMutationConflict } from "@/lib/platform-referral-payout";
+import { createPlatformReferralPayoutBatchAction, recalculatePlatformReferralPayoutAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "./platform-referral-payout-actions";
 
 const payout = {
   id: "platform-payout-1",
@@ -77,11 +83,16 @@ beforeEach(() => {
   mocks.voidPlatformReferralPayout.mockResolvedValue({ ...payout, status: "void" });
   mocks.syncPlatformReferralPayoutsForMonth.mockResolvedValue([payout]);
   mocks.createPlatformReferralPayoutBatch.mockResolvedValue({ id: "batch-1", batchNumber: "PRP-202607-001" });
+  mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 500 } });
+  mocks.recalculatePlatformReferralPayout.mockResolvedValue({ before: payout, payout: { ...payout, status: "pending", finalAmountCents: 200, payoutBatchId: null } });
+  mocks.listPlatformReferralPayoutDifferences.mockResolvedValue([{ payoutId: "platform-payout-changed" }]);
   mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
     platformReferralPayout: {
       findUnique: mocks.payoutFindUnique,
+      findUniqueOrThrow: mocks.payoutFindUniqueAfter,
       updateMany: mocks.payoutUpdateMany,
     },
+    platformReferralCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate },
     auditLog: { create: mocks.auditLogCreate },
     platformReferralCode: { findFirst: mocks.codeFindFirst, updateMany: mocks.codeUpdateMany },
     vendor: { findFirst: mocks.vendorFindFirst },
@@ -105,10 +116,6 @@ beforeEach(() => {
 
 describe("recordPlatformReferralPayoutOutcomeAction", () => {
   it("records paid only for a batched payout and requires a human reference", async () => {
-    mocks.payoutFindUnique
-      .mockResolvedValueOnce(payout)
-      .mockResolvedValueOnce({ ...payout, status: "paid" });
-
     await expect(recordPlatformReferralPayoutOutcomeAction(formData("paid", "manual-platform-ref-2026-07"))).rejects.toThrow(
       "redirect:/admin/billing/platform-referral-payouts",
     );
@@ -117,6 +124,29 @@ describe("recordPlatformReferralPayoutOutcomeAction", () => {
       data: expect.objectContaining({ status: "paid", outcomeReference: "manual-platform-ref-2026-07" }),
     });
     expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ action: "mark_platform_referral_payout_paid", vendorId: null }) });
+  });
+
+  it("refuses to record paid when the ledger changed after batching (A21-03)", async () => {
+    mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 200 } });
+    await expect(recordPlatformReferralPayoutOutcomeAction(formData("paid", "manual-ref"))).rejects.toThrow("?error=ledger_changed");
+    expect(mocks.payoutUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("runs the write again after a transaction conflict, then reports a lasting conflict (A21-03)", async () => {
+    const conflict = new Prisma.PrismaClientKnownRequestError("synthetic", { code: "P2034", clientVersion: "test" });
+    mocks.transaction.mockRejectedValueOnce(conflict);
+    await expect(recordPlatformReferralPayoutOutcomeAction(formData("paid", "manual-ref"))).rejects.toThrow(/platform-referral-payouts$/u);
+    expect(mocks.auditLogCreate).toHaveBeenCalledTimes(1);
+
+    mocks.transaction.mockReset().mockRejectedValue(conflict);
+    await expect(recordPlatformReferralPayoutOutcomeAction(formData("paid", "manual-ref"))).rejects.toThrow("?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not hide an unexpected error behind a payout message", async () => {
+    mocks.transaction.mockRejectedValueOnce(new Error("synthetic outage"));
+    await expect(recordPlatformReferralPayoutOutcomeAction(formData("paid", "manual-ref"))).rejects.toThrow("synthetic outage");
   });
 
   it("delegates void to the ledger-reversal domain and records an audit outcome", async () => {
@@ -139,7 +169,6 @@ describe("recordPlatformReferralPayoutOutcomeAction", () => {
   });
 
   it("syncs the ledger and creates a local batch with an audit record", async () => {
-    const { createPlatformReferralPayoutBatchAction } = await import("./platform-referral-payout-actions");
     await expect(createPlatformReferralPayoutBatchAction(batchFormData())).rejects.toThrow(
       "redirect:/admin/billing/platform-referral-payouts",
     );
@@ -148,15 +177,48 @@ describe("recordPlatformReferralPayoutOutcomeAction", () => {
       monthKey: "2026-07",
       batchNumber: "PRP-202607-001",
     }));
-    expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ action: "create_platform_referral_payout_batch" }) });
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({
+      action: "create_platform_referral_payout_batch",
+      after: expect.objectContaining({ syncedCount: 1, skippedPayoutIds: ["platform-payout-changed"] }),
+    }) });
+  });
+
+  it("says when the month has nothing to batch or is not over yet (A21-03)", async () => {
+    mocks.createPlatformReferralPayoutBatch.mockResolvedValueOnce(null);
+    await expect(createPlatformReferralPayoutBatchAction(batchFormData())).rejects.toThrow("?error=nothing_to_batch");
+    mocks.createPlatformReferralPayoutBatch.mockRejectedValueOnce(new PlatformReferralPayoutMutationConflict("synthetic", "month_not_ended"));
+    await expect(createPlatformReferralPayoutBatchAction(batchFormData())).rejects.toThrow("?error=month_not_ended");
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
   });
 
   it("rejects an invalid batch month before opening a transaction", async () => {
-    const { createPlatformReferralPayoutBatchAction } = await import("./platform-referral-payout-actions");
     await expect(createPlatformReferralPayoutBatchAction(batchFormData("2026-13"))).rejects.toThrow(
       "redirect:/admin/billing/platform-referral-payouts?error=invalid_batch",
     );
     expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe("recalculatePlatformReferralPayoutAction (A21-03)", () => {
+  it("recalculates by id only and writes before and after to the audit log", async () => {
+    const form = formData("paid", "forged");
+    form.set("finalAmountCents", "999999");
+    await expect(recalculatePlatformReferralPayoutAction(form)).rejects.toThrow("?status=payout_recalculated");
+    expect(mocks.assertServerActionSecurity).toHaveBeenCalled();
+    expect(mocks.recalculatePlatformReferralPayout).toHaveBeenCalledWith(expect.anything(), { payoutId: payout.id });
+    expect(mocks.auditLogCreate).toHaveBeenCalledWith({ data: expect.objectContaining({
+      actorId: "finance-1", action: "recalculate_platform_referral_payout", targetId: payout.id,
+      before: expect.objectContaining({ status: "batched", finalAmountCents: 500 }),
+      after: expect.objectContaining({ status: "pending", finalAmountCents: 200 }),
+    }) });
+  });
+
+  it("refuses a missing id before the database, and shows why the domain refused", async () => {
+    await expect(recalculatePlatformReferralPayoutAction(new FormData())).rejects.toThrow("?error=conflict");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    mocks.recalculatePlatformReferralPayout.mockRejectedValueOnce(new PlatformReferralPayoutMutationConflict("synthetic", "ledger_unchanged"));
+    await expect(recalculatePlatformReferralPayoutAction(formData("paid"))).rejects.toThrow("?error=ledger_unchanged");
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
   });
 });
 

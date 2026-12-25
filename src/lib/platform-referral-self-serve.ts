@@ -138,8 +138,9 @@ export type PlatformReferralDashboard = {
  * Display status of one commission. The payout status is the owner's payout
  * for the commission's month: the payout read model is per owner and month
  * and keeps no link to single commissions (docs/domain-workflows.md, known
- * limitation n-3); a month that is batched or paid cannot take new
- * commissions (syncPlatformReferralPayoutsForMonth refuses).
+ * limitation n-3); a month that is batched or paid takes no new
+ * commissions (a batch is only made once the month is over; a later change is
+ * left out by syncPlatformReferralPayoutsForMonth and listed for finance).
  */
 const DISPLAY_STATUS_SQL = Prisma.sql`
   CASE

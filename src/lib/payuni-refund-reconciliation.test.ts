@@ -92,6 +92,8 @@ function fakeDb(initial: {
     auditLog: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => { auditLogs.push(data); }) },
     // F-045: the shared post-refund hook reads the inventory reservation.
     inventoryReservation: { findUnique: vi.fn(async () => null) },
+    // A21-03: a buyer order payment has no platform referral commission (real cases: platform-refund-side-effects.db.test.ts).
+    platformReferralCommission: { findUnique: vi.fn(async () => null) },
   };
   const db = { ...tx, $transaction: vi.fn(async <T>(callback: (value: typeof tx) => Promise<T>) => callback(tx)) };
   return { db, tx, transaction, refunds, auditLogs };

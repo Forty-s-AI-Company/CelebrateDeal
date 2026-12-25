@@ -96,6 +96,7 @@ import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import {
   createPlatformReferralPayoutBatchAction,
+  recalculatePlatformReferralPayoutAction,
   recordPlatformReferralPayoutOutcomeAction,
   setPlatformReferralCodeActiveAction,
   setPlatformReferralVendorStopAction,
@@ -196,6 +197,11 @@ const ENTRIES: EntryCase[] = [
     name: "recordPlatformReferralPayoutOutcomeAction",
     nextPath: "/admin/billing/platform-referral-payouts",
     invoke: () => recordPlatformReferralPayoutOutcomeAction(form({ id: "referral-payout-a", status: "paid", outcomeReference: "bank-ref-a" })),
+  },
+  {
+    name: "recalculatePlatformReferralPayoutAction",
+    nextPath: "/admin/billing/platform-referral-payouts",
+    invoke: () => recalculatePlatformReferralPayoutAction(form({ id: "referral-payout-a" })),
   },
   {
     name: "createPlatformReferralPayoutBatchAction",
