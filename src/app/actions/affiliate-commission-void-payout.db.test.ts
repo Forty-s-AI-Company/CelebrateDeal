@@ -246,7 +246,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     paid.set("remunerationSnapshotId", quote.id);
     paid.set("paidNetAmountCents", String(quote.netPayoutAmountCents));
     paid.set("paidNetConfirmed", "on");
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paid))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paid))).resolves.toBe("/affiliates/commissions?success=saved");
 
     const paidPayout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     expect(paidPayout).toMatchObject({
@@ -307,7 +307,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     await expect(outcome(() => voidAffiliateCommissionAction(voidCommissionForm(voided!.id)))).resolves.toBe(voidedOnDashboard(voided!.id));
     runtime.merchant = a.merchant;
     // Before PAY-07 this conflicted: the payout still counted the voided 2,000.
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
 
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "void", finalAmountCents: 4_000, paidAt: null });
     for (const commission of [first!, voided!, third!]) {
@@ -356,8 +356,8 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     // `commission`: the merchant's payout void committed before the admin
     // action's pre-read, which then sees the commission already void.
     expect([voidedOnDashboard(voided.id), "/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=commission"]).toContain(adminOutcome);
-    expect(["/affiliates/commissions", "/affiliates/commissions?error=conflict"]).toContain(merchantOutcome);
-    expect(merchantOutcome === "/affiliates/commissions" || adminOutcome === voidedOnDashboard(voided.id)).toBe(true);
+    expect(["/affiliates/commissions?success=saved", "/affiliates/commissions?error=conflict"]).toContain(merchantOutcome);
+    expect(merchantOutcome === "/affiliates/commissions?success=saved" || adminOutcome === voidedOnDashboard(voided.id)).toBe(true);
 
     const payout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     const commissions = await db.affiliateCommission.findMany({ where: { vendorId: a.vendor.id } });
@@ -419,7 +419,7 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
     const freshQuote = await exportQuote(a, enrolment);
     expect(freshQuote.id).not.toBe(staleQuote.id);
     expect(freshQuote.grossAmountCents).toBe(4_000);
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, freshQuote)))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(paidOutcomeForm(a.payout.id, freshQuote)))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({
       status: "paid", finalAmountCents: 4_000, remunerationSnapshotId: freshQuote.id, paidNetAmountCents: freshQuote.netPayoutAmountCents,
     });
@@ -467,7 +467,7 @@ describe("a refund or chargeback that arrives after the void (A19-03)", () => {
 
     const form = status === "paid" ? paidOutcomeForm(a.payout.id, await exportedQuote(a)) : payoutOutcomeForm(a.payout.id, "void");
     runtime.merchant = a.merchant;
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
 
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status, commissionAmountCents: 4_000, finalAmountCents: 4_000 });
     const statuses = await db.affiliateCommission.findMany({ where: { vendorId: a.vendor.id }, select: { id: true, status: true } });
@@ -497,7 +497,7 @@ describe("a refund or chargeback that arrives after the void (A19-03)", () => {
 
     const form = paidOutcomeForm(a.payout.id, await exportedQuote(a));
     runtime.merchant = a.merchant;
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 4_000 });
     const statuses = await db.affiliateCommission.findMany({ where: { vendorId: a.vendor.id }, select: { id: true, status: true } });
     expect(Object.fromEntries(statuses.map((row) => [row.id, row.status]))).toEqual({ [first!.id]: "paid", [voided!.id]: "void", [third!.id]: "paid" });
@@ -537,7 +537,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     runtime.merchant = a.merchant;
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "paid")))).resolves.toBe("/affiliates/commissions?error=conflict");
     // Voiding it again is the same outcome: nothing is written.
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
     // But an answer that money was transferred is never dropped silently (A20-04 m-1).
     const transferred = payoutOutcomeForm(a.payout.id, "void");
     transferred.set("exportedTransfer", "transferred");
@@ -678,13 +678,13 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
 
     const form = payoutOutcomeForm(a.payout.id, "void");
     form.set("exportedTransfer", exportedTransfer);
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
     const closed = await payoutOf(a);
     expect(closed).toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null, paidNetAmountCents: null });
     expect(closed.outcomeReason).toContain(note);
     expect(closed.outcomeReason).toContain("synthetic merchant outcome");
     // Sending the same answer and note again is a resend; the other answer is not (A20-04 m-1).
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
     const opposite = payoutOutcomeForm(a.payout.id, "void");
     opposite.set("exportedTransfer", exportedTransfer === "transferred" ? "not_transferred" : "transferred");
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(opposite))).resolves.toBe("/affiliates/commissions?error=conflict");
@@ -706,7 +706,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     const { commissionAmountCents } = a.payout;
     await db.affiliatePayout.update({ where: { id: a.payout.id }, data: { adjustmentAmountCents: -commissionAmountCents, finalAmountCents: 0 } });
     runtime.merchant = a.merchant;
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(payoutOf(a)).resolves.toMatchObject({ status: "void", commissionAmountCents, finalAmountCents: 0 });
     for (const commission of a.commissions) await expect(commissionLedgerBalance(db, a.vendor.id, commission.id)).resolves.toBe(0);
   });
@@ -751,7 +751,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
       await db.affiliatePayout.update({ where: { id: a.payout.id }, data: { status: "pending", outcomeReason: null } });
       runtime.merchant = a.merchant;
       await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "paid")))).resolves.toBe("/affiliates/commissions?error=conflict");
-      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
     }
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null });
     // The old row is ignored, not rewritten.
@@ -781,7 +781,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     expect(before).toContain("金額一致。");
     expect(before).toContain("另有 NT$7 不屬於這張出款");
     const form = status === "paid" ? paidOutcomeForm(a.payout.id, await exportedQuote(a)) : payoutOutcomeForm(a.payout.id, "void");
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status, commissionAmountCents: 6_000, finalAmountCents: 6_000 });
     await expect(db.affiliateCommission.findUniqueOrThrow({ where: { id: old.id } })).resolves.toMatchObject({ status: "void", settledAt: null });
     expect(await ledgerTotals(a.vendor.id, old.id)).toEqual([{ entryType: "opening_balance", amountCents: 700 }]);
@@ -826,7 +826,7 @@ describe("a pending payout with nothing left to pay (A19-03)", () => {
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "pending" });
 
     runtime.merchant = a.merchant;
-    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "void", finalAmountCents: 0, paidAt: null });
     await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id } })).resolves.toBe(ledgerCount);
   });
@@ -870,7 +870,7 @@ describe("a payout outcome that hits a transaction conflict (A20-04)", () => {
     const form = status === "paid" ? paidOutcomeForm(a.payout.id, await exportedQuote(a)) : payoutOutcomeForm(a.payout.id, "void");
     runtime.merchant = a.merchant;
 
-    await expect(collideOnce(a.payout.id, () => outcome(() => recordAffiliatePayoutOutcomeAction(form)))).resolves.toBe("/affiliates/commissions");
+    await expect(collideOnce(a.payout.id, () => outcome(() => recordAffiliatePayoutOutcomeAction(form)))).resolves.toBe("/affiliates/commissions?success=saved");
 
     await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status });
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id, action: `mark_affiliate_payout_${status}` } })).resolves.toBe(1);
@@ -885,7 +885,7 @@ describe("a payout outcome that hits a transaction conflict (A20-04)", () => {
     const a = await tenant("double-submit");
     runtime.merchant = a.merchant;
     const submit = () => outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")));
-    await expect(Promise.all([submit(), submit()])).resolves.toEqual(["/affiliates/commissions", "/affiliates/commissions"]);
+    await expect(Promise.all([submit(), submit()])).resolves.toEqual(["/affiliates/commissions?success=saved", "/affiliates/commissions?success=saved"]);
     await expect(db.auditLog.count({ where: { vendorId: a.vendor.id, targetId: a.payout.id } })).resolves.toBe(1);
     await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id, entryType: "reversal" } })).resolves.toBe(a.commissions.length);
   });
@@ -903,12 +903,12 @@ describe("two finance users record the same payout with different content (A20-0
     };
     const references = ["transfer-ref-a", "transfer-ref-b"];
     const results = await Promise.all(references.map(submit));
-    expect([...results].sort()).toEqual(["/affiliates/commissions", "/affiliates/commissions?error=conflict"]);
-    const recorded = references[results.indexOf("/affiliates/commissions")]!;
+    expect([...results].sort()).toEqual(["/affiliates/commissions?error=conflict", "/affiliates/commissions?success=saved"]);
+    const recorded = references[results.indexOf("/affiliates/commissions?success=saved")]!;
     const payout = await db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } });
     expect(payout).toMatchObject({ status: "paid", outcomeReference: recorded });
     // One after the other: the same content is a resend, any other content is not.
-    await expect(submit(recorded)).resolves.toBe("/affiliates/commissions");
+    await expect(submit(recorded)).resolves.toBe("/affiliates/commissions?success=saved");
     await expect(submit("transfer-ref-c")).resolves.toBe("/affiliates/commissions?error=conflict");
     const otherReason = paidOutcomeForm(a.payout.id, quote);
     otherReason.set("outcomeReference", recorded);
@@ -927,7 +927,7 @@ describe("two finance users record the same payout with different content (A20-0
       return outcome(() => recordAffiliatePayoutOutcomeAction(form));
     };
     const results = await Promise.all([submit("reason a"), submit("reason b")]);
-    expect([...results].sort()).toEqual(["/affiliates/commissions", "/affiliates/commissions?error=conflict"]);
+    expect([...results].sort()).toEqual(["/affiliates/commissions?error=conflict", "/affiliates/commissions?success=saved"]);
     await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "paid")))).resolves.toBe("/affiliates/commissions?error=conflict");
     await expect(db.affiliateCommissionLedgerEntry.count({ where: { vendorId: a.vendor.id, entryType: "reversal" } })).resolves.toBe(a.commissions.length);
   });
@@ -1051,7 +1051,7 @@ describe("a dispute callback and the void at the same time (A19-03 NIT-B)", () =
       expect(payout).toMatchObject({ status: "pending", commissionAmountCents: 4_000, heldAmountCents: 0, finalAmountCents: 4_000 });
       // And the merchant is not stuck behind that dispute.
       runtime.merchant = a.merchant;
-      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions");
+      await expect(outcome(() => recordAffiliatePayoutOutcomeAction(payoutOutcomeForm(a.payout.id, "void")))).resolves.toBe("/affiliates/commissions?success=saved");
     } else {
       expect(["/admin/billing/dashboard?error=conflict", "/admin/billing/dashboard?error=dispute_open"]).toContain(adminOutcome);
       expect(commission.status).toBe(status);

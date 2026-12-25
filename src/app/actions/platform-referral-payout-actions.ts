@@ -250,7 +250,7 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
   const mode = text(formData, "mode");
   const reason = mode === "stop" ? normalizePlatformReferralStopReason(text(formData, "reason")) : null;
   if (!vendorId || vendorId.length > 64 || (mode !== "stop" && mode !== "resume") || (mode === "stop" && !reason)) {
-    redirect(referredVendorsHref(list, { error: "invalid_vendor_stop" }));
+    redirect(referredVendorsHref(list, { error: "invalid_vendor_stop" }), "replace");
   }
 
   let changed = false;
@@ -282,10 +282,10 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof PlatformReferralVendorStopError && error.code === "not_referred") {
-      redirect(referredVendorsHref(list, { error: "vendor_not_referred" }));
+      redirect(referredVendorsHref(list, { error: "vendor_not_referred" }), "replace");
     }
     if (error instanceof PlatformReferralVendorStopError || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025", "P2034"].includes(error.code))) {
-      redirect(referredVendorsHref(list, { error: "vendor_conflict" }));
+      redirect(referredVendorsHref(list, { error: "vendor_conflict" }), "replace");
     }
     throw error;
   }
@@ -293,9 +293,11 @@ export async function setPlatformReferralVendorStopAction(formData: FormData) {
   // Review A8 NIT-1: stopping a vendor that is already stopped keeps the
   // first reason; say so instead of looking like the new reason was saved.
   if (!changed) {
-    redirect(referredVendorsHref(list, { error: mode === "stop" ? "vendor_already_stopped" : "vendor_not_stopped" }));
+    redirect(referredVendorsHref(list, { error: mode === "stop" ? "vendor_already_stopped" : "vendor_not_stopped" }), "replace");
   }
   // A stopped vendor moves to the top of the list, off the page the
   // administrator returns to, so the page says that it was saved.
-  redirect(referredVendorsHref(list, { status: mode === "stop" ? "vendor_stopped" : "vendor_resumed" }));
+  // Replace (A21-07): a pushed entry let the browser's Back show the status
+  // and buttons from before this change out of the router cache.
+  redirect(referredVendorsHref(list, { status: mode === "stop" ? "vendor_stopped" : "vendor_resumed" }), "replace");
 }

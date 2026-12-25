@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { loginAction } from "@/app/actions/auth-security-actions";
+import { AnnouncementGate } from "@/components/announcement-gate";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { PublicResourceLinks } from "@/components/public-policy";
@@ -74,6 +75,7 @@ export default async function LoginPage({
           ? <p className="mt-4 text-center text-sm text-slate-600">封測期間僅限受邀商家。 <Link href="/register" className="font-semibold text-primary hover:underline">受邀商家註冊</Link></p>
           : <p className="mt-4 text-center text-sm text-slate-600">第一次使用？ <Link href="/register" className="font-semibold text-primary hover:underline">建立商家工作區</Link></p>}
       </section>
+      <AnnouncementGate />
     </main>
   );
 }

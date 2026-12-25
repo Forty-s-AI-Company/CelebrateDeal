@@ -7584,7 +7584,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     vi.stubEnv("AFFILIATE_PAYOUTS_DISABLED", "true");
     configureOutcomeTransaction({ ...payout, status: "void", paidAt: null });
     mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValue({ _sum: { amountCents: 500 } });
-    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow("redirect:/affiliates/commissions");
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow(/^redirect:\/affiliates\/commissions\?success=saved$/u);
     expect(mocks.affiliateRemunerationPaymentProof).not.toHaveBeenCalled();
     expect(mocks.affiliatePayoutUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "void" }) }));
   });
@@ -7658,7 +7658,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
       mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
 
       await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-        "redirect:/affiliates/commissions",
+        /^redirect:\/affiliates\/commissions\?success=saved$/u
       );
 
       expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
@@ -7701,7 +7701,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
   it("pays the remaining locked commission after a same-month full refund", async () => {
     configureOutcomeTransaction({ ...payout, status: "paid", paidAt: transitionAt }, [commission, { ...commission, id: "fully-refunded", status: "void" }]);
     mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } }).mockResolvedValueOnce({ _sum: { amountCents: 0 } });
-    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions");
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(/^redirect:\/affiliates\/commissions\?success=saved$/u);
     expect(mocks.affiliateCommissionUpdateMany).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", id: { in: [commission.id] }, status: "locked" }, data: { status: "paid", settledAt: expect.any(Date) } });
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();
   });
@@ -7722,7 +7722,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
         .mockResolvedValueOnce({ _sum: { amountCents: 500 } });
 
       await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow(
-        "redirect:/affiliates/commissions",
+        /^redirect:\/affiliates\/commissions\?success=saved$/u
       );
 
       expect(mocks.affiliateCommissionLedgerEntryCreate).toHaveBeenCalledWith({
@@ -7815,7 +7815,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     }));
 
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-      /^redirect:\/affiliates\/commissions$/,
+      /^redirect:\/affiliates\/commissions\?success=saved$/,
     );
     expect(mocks.affiliateCommissionFindMany).not.toHaveBeenCalled();
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();

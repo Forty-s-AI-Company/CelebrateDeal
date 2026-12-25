@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   commissionFindMany: vi.fn(),
+  commissionCount: vi.fn(),
+  ledgerAggregate: vi.fn(),
+  ledgerGroupBy: vi.fn(),
+  ledgerFindMany: vi.fn(),
   payoutFindMany: vi.fn(),
   payoutPolicyFindUnique: vi.fn(),
   snapshotFindMany: vi.fn(),
@@ -20,7 +24,8 @@ vi.mock("@/components/csrf-field", () => ({
 }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    affiliateCommission: { findMany: mocks.commissionFindMany },
+    affiliateCommission: { findMany: mocks.commissionFindMany, count: mocks.commissionCount },
+    affiliateCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate, groupBy: mocks.ledgerGroupBy, findMany: mocks.ledgerFindMany },
     affiliatePayout: { findMany: mocks.payoutFindMany },
     merchantAffiliatePayoutPolicy: { findUnique: mocks.payoutPolicyFindUnique },
     affiliateRemunerationSnapshot: { findMany: mocks.snapshotFindMany },
@@ -71,6 +76,10 @@ beforeEach(() => {
   });
   mocks.getCsrfToken.mockResolvedValue("csrf-affiliate");
   mocks.commissionFindMany.mockResolvedValue(commissions);
+  // Rows without ledger entries are counted through the same `count` mock.
+  mocks.commissionCount.mockImplementation(async ({ where }: { where: { status?: string } }) => (where.status ? 0 : 1));
+  mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 0 } });
+  mocks.ledgerGroupBy.mockResolvedValue([{ affiliateCommissionId: "commission-1", entryType: "accrual", _sum: { amountCents: 500 } }]);
   mocks.payoutFindMany.mockResolvedValue([pendingPayout]);
   mocks.payoutPolicyFindUnique.mockResolvedValue(null);
   mocks.snapshotFindMany.mockResolvedValue([]);
@@ -108,15 +117,35 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain("請先完成報酬簽署與匯出");
     expect(html).toContain("標記作廢並沖回佣金");
   });
+  it("shows what was taken back from a paid commission and labels the awaiting-payment total (A21-07)", async () => {
+    mocks.commissionFindMany.mockResolvedValue([{ ...commissions[0], status: "paid", settledAt: new Date("2026-08-01T00:00:00.000Z") }]);
+    mocks.ledgerGroupBy.mockResolvedValue([{ affiliateCommissionId: "commission-1", entryType: "accrual", _sum: { amountCents: 300 } }]);
+    mocks.ledgerFindMany.mockResolvedValue([{ affiliateCommissionId: "commission-1", amountCents: -200, createdAt: new Date("2026-08-05T00:00:00.000Z") }]);
+
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+
+    expect(html).toContain("已進月結、待付款");
+    expect(html).toContain("付款後扣回");
+    expect(html).toContain("爭議處理中的金額仍算在內，處理完才會付款");
+    expect(mocks.ledgerFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: vendor.id }) }));
+  });
+
   it("scopes commissions and payout records to the current vendor", async () => {
     await AffiliateCommissionsPage({});
 
     expect(mocks.requireVendorFinance).toHaveBeenCalledExactlyOnceWith("/affiliates/commissions");
     expect(mocks.commissionFindMany).toHaveBeenCalledWith({
       where: { vendorId: vendor.id },
-      orderBy: { attributedAt: "desc" },
+      orderBy: [{ attributedAt: "desc" }, { id: "desc" }],
+      skip: 0,
+      take: 50,
       include: { affiliate: true },
     });
+    expect(mocks.commissionCount).toHaveBeenCalledWith({ where: { vendorId: vendor.id } });
+    for (const status of [{ in: ["approved", "locked"] }, { in: ["pending"] }]) {
+      expect(mocks.ledgerAggregate).toHaveBeenCalledWith({ where: { vendorId: vendor.id, commission: { vendorId: vendor.id, status } }, _sum: { amountCents: true } });
+    }
+    expect(mocks.ledgerGroupBy).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: vendor.id, affiliateCommissionId: { in: ["commission-1"] } } }));
     expect(mocks.payoutFindMany).toHaveBeenCalledWith({
       where: { vendorId: vendor.id },
       orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
@@ -190,6 +219,7 @@ describe("/affiliates/commissions route", () => {
 
   it("keeps a payout visible when the commission list is empty and shows its preserved outcome note", async () => {
     mocks.commissionFindMany.mockResolvedValue([]);
+    mocks.commissionCount.mockResolvedValue(0);
     mocks.payoutFindMany.mockResolvedValue([{
       ...pendingPayout,
       status: "paid",
@@ -279,6 +309,62 @@ describe("/affiliates/commissions route", () => {
     expect(html).toContain("確認並結案");
     expect(html).toContain('name="status" value="void"');
     expect(html).not.toContain('name="status" value="paid"');
+  });
+
+  it("shows ledger balances, the original amount when it differs, and database totals (A21-07)", async () => {
+    mocks.ledgerAggregate.mockImplementation(async ({ where }: { where: { commission: { status: { in: string[] } } } }) => ({ _sum: { amountCents: where.commission.status.in.includes("locked") ? 123_400 : 5_600 } }));
+    mocks.commissionFindMany.mockResolvedValue([
+      { ...commissions[0], id: "refunded", commissionAmountCents: 100_000 },
+      { ...commissions[0], id: "unchanged", commissionAmountCents: 700 },
+      { ...commissions[0], id: "no-ledger", commissionAmountCents: 900 },
+      { ...commissions[0], id: "void-before-ledger", status: "void", commissionAmountCents: 1_100 },
+    ]);
+    mocks.ledgerGroupBy.mockResolvedValue([
+      { affiliateCommissionId: "refunded", entryType: "accrual", _sum: { amountCents: 100_000 } },
+      { affiliateCommissionId: "refunded", entryType: "refund", _sum: { amountCents: -40_000 } },
+      { affiliateCommissionId: "unchanged", entryType: "accrual", _sum: { amountCents: 700 } },
+      { affiliateCommissionId: "void-before-ledger", entryType: "opening_balance", _sum: { amountCents: 1_100 } },
+    ]);
+
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+
+    expect(html).toContain("NT$1,234");
+    expect(html).toContain("NT$56");
+    expect(html).toContain("NT$600");
+    expect(html).toContain("原始 NT$1,000");
+    expect(html).not.toContain("原始 NT$7<");
+    expect(html).toContain("尚待確認");
+    expect(html).toContain("原始 NT$9<");
+    expect(html).toContain("原始 NT$11<");
+  });
+
+  it("says when a total leaves out amounts that are still unknown (A21-07)", async () => {
+    mocks.commissionCount.mockImplementation(async ({ where }: { where: { status?: { in: string[] } } }) => (where.status?.in.includes("locked") ? 2 : 1));
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain("另有 3 筆佣金的金額尚待確認");
+  });
+
+  it("pages the commission list 50 at a time and keeps the page in range (A21-07)", async () => {
+    mocks.commissionCount.mockImplementation(async ({ where }: { where: { status?: string } }) => (where.status ? 0 : 120));
+    const render = async (page: string) => renderToStaticMarkup(await AffiliateCommissionsPage({ searchParams: Promise.resolve({ page }) }));
+
+    const second = await render("2");
+    expect(mocks.commissionFindMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { vendorId: vendor.id }, skip: 50, take: 50 }));
+    expect(second).toContain("第 2 / 3 頁，共 120 筆");
+    expect(second).toContain("?page=1#commission-list");
+    expect(second).toContain("?page=3#commission-list");
+
+    await render("999");
+    expect(mocks.commissionFindMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 100 }));
+    await render("abc");
+    expect(mocks.commissionFindMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 0 }));
+  });
+
+  it("reports a saved outcome, but not together with an error (A21-07)", async () => {
+    const render = async (query: { success?: string; error?: string }) => renderToStaticMarkup(await AffiliateCommissionsPage({ searchParams: Promise.resolve(query) }));
+    await expect(render({ success: "saved" })).resolves.toContain("已儲存，這期聯盟月結的狀態已更新。");
+    await expect(render({ success: "saved", error: "conflict" })).resolves.not.toContain("已儲存");
+    await expect(render({})).resolves.not.toContain("已儲存");
   });
 
   it("shows dispute holds and refuses payment controls while the payout is held", async () => {
