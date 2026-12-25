@@ -2,6 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Pencil } from "lucide-react";
 import { Badge, ButtonLink, Card, PageHeader } from "@/components/ui";
+import { AffiliateOutstandingNotice } from "@/components/affiliate-outstanding-notice";
+import { affiliateOutstandingCommissionCents } from "@/lib/affiliate-outstanding-commission";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -21,6 +23,7 @@ export default async function AffiliateDetailPage({ params }: { params: Promise<
 
   if (!affiliate) notFound();
 
+  const outstandingCents = affiliate.isActive ? 0 : await affiliateOutstandingCommissionCents(getDb(), { vendorId: vendor.id, affiliateId: affiliate.id });
   const clicks = affiliate.clicks.length;
   const conversions = affiliate.clicks.filter((click) => click.convertedAt).length;
   const conversionRate = clicks > 0 ? Math.round((conversions / clicks) * 100) : 0;
@@ -34,6 +37,7 @@ export default async function AffiliateDetailPage({ params }: { params: Promise<
         action={<ButtonLink href={`/affiliates/${affiliate.id}/edit`}><Pencil size={16} />編輯夥伴</ButtonLink>}
       />
 
+      {affiliate.isActive ? null : <div className="mb-5"><AffiliateOutstandingNotice isActive={false} outstandingCents={outstandingCents} /></div>}
       <div className="mb-5"><ButtonLink href={`/affiliates/${encodeURIComponent(affiliate.id)}/access`} tone="secondary">夥伴入口授權</ButtonLink></div>
       {vendor.enabledFeatureModules.includes("tax_remuneration") ? <div className="mb-5"><ButtonLink href={`/affiliates/${encodeURIComponent(affiliate.id)}/remuneration`} tone="secondary">收款核准與提領匯出</ButtonLink></div> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-4">

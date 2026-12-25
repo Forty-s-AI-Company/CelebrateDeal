@@ -6,6 +6,7 @@ import { maskBankAccount } from "@/lib/bank-account";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { ledgerCentsToNumber, sumLedgerCents } from "@/lib/ledger-cents";
+import { livePayoutItems, parseCancelledPayoutNote } from "@/lib/payout-state";
 import { VENDOR_PAYOUT_ACCOUNT_MODE } from "@/lib/vendor-payout-account";
 import { PayoutAccountCard } from "./payout-account-card";
 
@@ -48,7 +49,8 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
     },
   });
 
-  const pendingCount = batches.flatMap((batch) => batch.items).filter((item) => item.status !== "paid").length;
+  // A cancelled item is paid through another batch; it is history, not work left and not part of a total.
+  const pendingCount = batches.flatMap((batch) => livePayoutItems(batch.items)).filter((item) => item.status !== "paid").length;
 
   return (
     <>
@@ -91,7 +93,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                     <Badge tone={statusTone(batch.status)}>{statusLabel("finance", batch.status)}</Badge>
                   </div>
                   <p className="mt-1 text-sm text-slate-500">
-                    批次日 {formatDateTime(batch.batchDate)} · {batch.items.length} 筆 · {formatCurrency(ledgerCentsToNumber(sumLedgerCents(batch.items.map((item) => item.payoutAmountCents))))}
+                    批次日 {formatDateTime(batch.batchDate)} · {livePayoutItems(batch.items).length} 筆 · {formatCurrency(ledgerCentsToNumber(sumLedgerCents(livePayoutItems(batch.items).map((item) => item.payoutAmountCents))))}
                   </p>
                 </div>
               </div>
@@ -115,6 +117,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                         bankCode: item.bankCodeDisplay,
                         accountNumber: item.bankAccountDisplayNumber,
                       });
+                      const cancelledNote = parseCancelledPayoutNote(item);
                       return (
                       <tr key={item.id} className="hover:bg-slate-50/70">
                         <td className="px-5 py-4 font-semibold text-slate-950">{item.vendor.name}</td>
@@ -125,7 +128,7 @@ export default async function BillingPayoutsPage({ searchParams }: BillingPayout
                         <td className="px-5 py-4">{bankAccount.accountName}</td>
                         <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(ledgerCentsToNumber(item.payoutAmountCents))}</td>
                         <td className="px-5 py-4"><Badge tone={statusTone(item.status)}>{statusLabel("finance", item.status)}</Badge></td>
-                        <td className="px-5 py-4 text-slate-500">{item.failReason ?? "-"}</td>
+                        <td className="px-5 py-4 text-slate-500">{cancelledNote ? `${cancelledNote.bankReason}（原 ${cancelledNote.monthKey} 月結，已取消，將重新出款）` : item.failReason ?? "-"}</td>
                       </tr>
                       );
                     })}

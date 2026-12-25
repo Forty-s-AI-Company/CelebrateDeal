@@ -214,6 +214,10 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
       expect((await settle(markPayoutBatchExportedAction(form({ id: batch.id })))).error).toMatch(/^redirect:\/admin\/billing\/payouts/u);
       expect((await getDb().payoutBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("exported");
 
+      // The transfer file needs an item still to be paid (A21-04).
+      await getDb().payoutItem.create({
+        data: { payoutBatchId: batch.id, vendorId: tenantB.vendor.id, bankAccountDisplayName: "合成商家", bankCodeDisplay: "812", bankAccountDisplayNumber: "12345678", payoutAmountCents: 100 },
+      });
       const csv = await settle(payoutCsvGet(new Request("https://app.invalid/csv"), { params: Promise.resolve({ id: batch.id }) }));
       expect(csv.error).toBeUndefined();
       expect((csv.value as Response).status).toBe(200);

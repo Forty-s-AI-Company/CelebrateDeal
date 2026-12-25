@@ -96,6 +96,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   create_payout_batch: "建立出款批次",
   export_payout_batch: "匯出出款批次",
   download_payout_csv: "下載出款檔",
+  cancel_failed_payout_item: "取消退回的出款，月結可重新出款",
   create_platform_referral_payout_batch: "建立平台推薦出款批次",
   stop_platform_referral_vendor: "停止商家的平台推薦佣金",
   resume_platform_referral_vendor: "恢復商家的平台推薦佣金",

@@ -18,6 +18,9 @@ vi.mock("@/app/actions", () => ({
 }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
+vi.mock("@/app/actions/payout-reissue-actions", () => ({ cancelFailedPayoutItemAction: vi.fn() }));
+
+import { formatCancelledPayoutNote } from "@/lib/payout-state";
 import AdminBillingPayoutsPage from "./page";
 
 const batch = {
@@ -92,6 +95,37 @@ describe("/admin/billing/payouts route", () => {
     expect(html).not.toContain("收款戶名");
     expect(html).toContain("重送 2 次");
     expect(html).toContain("銀行拒絕");
+    // A21-04: only the pending item goes into the file, and an item without a settlement cannot be reissued.
+    expect(html).toContain("下載匯款檔（1 筆）");
+    expect(html).toContain('href="/admin/billing/payouts/batch-1/csv"');
+    expect(html).not.toContain("取消並重新出款");
+  });
+
+  it("offers cancel and reissue for a returned payout only, and no file when nothing is payable (A21-04)", async () => {
+    const [pending, failed] = batch.items;
+    mocks.payoutBatchFindMany.mockResolvedValue([{
+      ...batch,
+      status: "failed",
+      items: [
+        { ...pending, status: "paid" },
+        { ...failed, settlement: { monthKey: "2026-06" } },
+        { ...failed, id: "item-cancelled", status: "cancelled", failReason: formatCancelledPayoutNote({ settlementId: "settlement-old", monthKey: "2026-05", bankReason: "帳號錯誤", cancelReason: "改用新帳戶" }) },
+      ],
+    }]);
+
+    const html = renderToStaticMarkup(await AdminBillingPayoutsPage({ searchParams: Promise.resolve({ error: "nothing_to_transfer" }) }));
+
+    expect(html.match(/取消並重新出款/gu)).toHaveLength(1);
+    expect(html).toContain('name="bankReturnConfirmed"');
+    expect(html).toContain("沒有待匯款的項目");
+    expect(html).not.toContain("/csv");
+    expect(html).toContain("所以沒有產生匯款檔");
+    expect(html).toContain("另有 1 筆已取消（不計入）");
+    expect(html).toContain("原 2026-05 月結");
+    expect(html).toContain("銀行退回：帳號錯誤");
+    expect(html).toContain("取消原因：改用新帳戶");
+    expect(html).toContain("已取消");
+    expect(html).not.toContain("settlement-old");
   });
 
   it("renders the safe error message and empty state without reflecting raw input", async () => {

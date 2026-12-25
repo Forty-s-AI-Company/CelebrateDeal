@@ -7,6 +7,7 @@ import { affiliateRemunerationPaymentProof, createAffiliateRemunerationQuote, ex
 import { AffiliatePayoutMutationConflict } from "./affiliate-payout-accounting";
 import { AffiliatePayoutsDisabledError } from "./affiliate-payout-switch";
 import { appendCommissionLedgerEntry } from "./affiliate-commission-accounting";
+import { affiliateOutstandingCommissionCents } from "./affiliate-outstanding-commission";
 import { MerchantAffiliatePayoutPolicyConflict, setMerchantAffiliatePayoutPolicy } from "./merchant-affiliate-payout-policy";
 import { getAffiliateRemunerationDashboard } from "./affiliate-remuneration-dashboard";
 const db = getDb();
@@ -104,8 +105,49 @@ describe("affiliate remuneration private database contracts", () => {
     confirmation.set("paidNetConfirmed", "on");
     expect(await proof()).toEqual({ snapshotId: quote!.id, netPayoutAmountCents: quote!.netPayoutAmountCents });
     expect(await db.affiliatePayout.findUniqueOrThrow({ where: { id: f.payout.id } })).toMatchObject({ status: "pending", paidAt: null });
+    // A21-04: ending the partner's portal access afterwards does not undo the exported transfer.
     await db.affiliatePortalAccess.update({ where: { vendorId_affiliateId: f.scope }, data: { active: false } });
+    expect(await proof()).toEqual({ snapshotId: quote!.id, netPayoutAmountCents: quote!.netPayoutAmountCents });
+  });
+
+  it("an exported transfer stays recordable after the partner, the portal access or the signer is switched off, but nothing new is quoted, signed or exported (A21-04)", async () => {
+    const f = await payableFixture(), foreign = await payableFixture();
+    const quote = await createAffiliateRemunerationQuote(db, f.actor, f.scope, f.payout.id, { bankFeeCents: 1500 });
+    await signAffiliateRemunerationQuote(db, f.actor, f.scope, quote!.id, quote!.revision);
+    await exportAffiliateRemunerationQuote(db, f.manager, f.scope, quote!.id, { bankFeeCents: 1500 }, keyring);
+    const confirmation = new FormData();
+    confirmation.set("remunerationSnapshotId", quote!.id);
+    confirmation.set("paidNetAmountCents", String(quote!.netPayoutAmountCents));
+    confirmation.set("paidNetConfirmed", "on");
+    const proof = (scope = f.scope) => db.$transaction(tx => affiliateRemunerationPaymentProof(tx, scope, f.payout.id, confirmation));
+    const paid = { snapshotId: quote!.id, netPayoutAmountCents: quote!.netPayoutAmountCents };
+    const member = await db.vendorMember.findFirstOrThrow({ where: { vendorId: f.vendor.id, userId: f.actor.userId } });
+    // Each switch on its own, then restored, then all of them together.
+    const switches: Array<(on: boolean) => Promise<unknown>> = [
+      on => db.affiliate.update({ where: { id: f.affiliate.id }, data: { isActive: on } }),
+      on => db.affiliatePortalAccess.update({ where: { vendorId_affiliateId: f.scope }, data: { active: on } }),
+      on => db.vendorMember.update({ where: { id: member.id }, data: { status: on ? "active" : "inactive" } }),
+      on => db.user.update({ where: { id: f.actor.userId }, data: { status: on ? "active" : "suspended" } }),
+    ];
+    for (const set of switches) {
+      await set(false);
+      expect(await proof()).toEqual(paid);
+      expect(await createAffiliateRemunerationQuote(db, f.actor, f.scope, f.payout.id, { bankFeeCents: 1500 })).toBeNull();
+      expect(await signAffiliateRemunerationQuote(db, f.actor, f.scope, quote!.id, quote!.revision)).toBeNull();
+      expect(await exportAffiliateRemunerationQuote(db, f.manager, f.scope, quote!.id, { bankFeeCents: 1500 }, keyring)).toBeNull();
+      await set(true);
+    }
+    for (const set of switches) await set(false);
+    expect(await proof()).toEqual(paid);
+    await expect(proof(foreign.scope)).rejects.toBeInstanceOf(AffiliatePayoutMutationConflict);
+    // What the merchant still owes, per merchant and partner, after refunds; shown when switching a partner off.
+    const outstanding = (scope: { vendorId: string; affiliateId: string }) => affiliateOutstandingCommissionCents(db, scope);
+    expect(await outstanding(f.scope)).toBe(f.payout.finalAmountCents);
+    expect(await outstanding({ vendorId: foreign.vendor.id, affiliateId: f.affiliate.id })).toBe(0);
+    // The books must still match the exported snapshot.
+    await db.$transaction(tx => appendCommissionLedgerEntry(tx, { ...f.event, eventIdentity: randomUUID(), entryType: "refund", amountCents: -500_000 }));
     await expect(proof()).rejects.toBeInstanceOf(AffiliatePayoutMutationConflict);
+    expect(await outstanding(f.scope)).toBe(f.payout.finalAmountCents - 500_000);
   });
 
   it("payment proof rejects unenrolled payouts, the platform payout switch and foreign scope (F-052)", async () => {

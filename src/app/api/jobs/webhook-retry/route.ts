@@ -3,13 +3,14 @@ import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
 import { captureOperationalError } from "@/lib/monitoring";
 import { paymentPaidCatchupDeadline, runPaymentPaidAutomationCatchup, type PaymentPaidCatchupSummary } from "@/lib/payment-paid-automation-catchup";
-import { processDueWebhookRetries, reportInventoryHoldBacklogAlert } from "@/lib/webhook-retry";
+import { processDueWebhookRetries, reportInventoryHoldBacklogAlert, WEBHOOK_RETRY_DEADLINE_MS } from "@/lib/webhook-retry";
 
 // One run releases expired reservations (each row with the 5-attempt
 // EXPIRY_CLEANUP_RETRY budget, and no new row after EXPIRY_CLEANUP_DEADLINE_MS
 // = 60 s, so the cleanup cannot starve webhook recovery; leftovers wait for
-// the next run), then retries up to 20 webhooks in
-// sequence, each a Serializable transaction (15 s timeout, up to 3 attempts)
+// the next run), then retries up to 20 webhooks, taking turns across vendors
+// (A21-04) and starting none after WEBHOOK_RETRY_DEADLINE_MS = 240 s of this
+// request, in sequence, each a Serializable transaction (15 s timeout, up to 3 attempts)
 // that can also schedule its paid receipt email and, for an order's first
 // paid transition, its `payment_paid` automations with `after()`
 // (src/lib/payment-paid-automation.ts), and last runs the `payment_paid`
@@ -111,7 +112,7 @@ async function processWebhookRetryMaintenance() {
   }
 
   try {
-    results = await processDueWebhookRetries();
+    results = await processDueWebhookRetries(undefined, { deadlineAt: routeStartedAt + WEBHOOK_RETRY_DEADLINE_MS });
   } catch (error) {
     failures.push("webhook_retry");
     reportMaintenanceFailure(error, "webhook_retry");

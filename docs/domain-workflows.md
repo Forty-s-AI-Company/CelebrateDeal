@@ -452,6 +452,8 @@
 - **已匯出的扣繳試算何時要重做**：試算綁定匯出當時的 ledger 指紋、收款資料與手續費規則，任何一項改變後標記已出款會回 `?error=conflict`，要重新試算、簽署、匯出（金額可能相同）。與這項規則有關的情況：(1) 出款內的佣金有退款、拒付或作廢；(2) 舊版留在同一已鎖定月份的 `pending`／`approved` 佣金在移走前被作廢或全額退款，狀態變成 `void` 後它的 ledger 會算進指紋（只是部分退款不影響）；(3) A20-04 部署前匯出、而當月有這種舊佣金的試算，部署後指紋不同，需重做一次。若商家已照舊試算轉帳，重做後先核對金額相同再標記，不要再轉一次。
 - 回歸：`src/app/actions/affiliate-late-commission.db.test.ts`。
 
+**推廣者停用後仍可標記已付款（A21-04）**：已匯出的扣繳試算代表商家已照它匯款，所以 `affiliateRemunerationPaymentProof` 只核對試算完整且已匯出、帳目／收款資料／手續費規則與試算一致、商家出款政策啟用、金額相符，加上 `assertAffiliatePayoutFinanceActor` 的操作者財務權限與同一商家；不再要求推廣者、入口存取或簽署人帳號現在有效。新試算、簽署與匯出仍要求全部有效。編輯夥伴頁的停用選項旁會顯示未付佣金（`affiliateOutstandingCommissionCents`，依 ledger 加總 `pending`／`approved`／`locked`）並提醒先結清；已停用的夥伴在詳情頁也看得到。
+
 **商家標記出款遇到交易衝突（A20-04）**：`recordAffiliatePayoutOutcomeAction` 用 `runSerializable` 對 P2034、40001、40P01，以及同時送出時撞到 ledger 去重鍵的 P2002（連同 P2025，`isAffiliatePayoutMutationConflict`）重跑整個交易，最多 3 次；交易內只有資料庫讀寫，稽核與出款同一個交易，衝突的那次全部回滾，所以不會重複沖回或重複稽核。重跑時若完全相同的內容已被另一個請求寫入就回成功。業務上的拒絕（狀態、金額、爭議不符）不重試；重試用盡才回 `?error=conflict`，其中 P2002 重跑後仍發生代表程式或資料有誤，另送一筆不含內容的 `captureOperationalError`（fingerprint `affiliate-payout-outcome-unique-conflict`）。**同一筆出款已有結果時**，只有內容完全相同（結果、出款編號、說明、扣繳試算；0 元結案含「是否已轉帳」的回答）才視為重送並回成功（`isRepeatedAffiliatePayoutOutcome`）；任何一項不同都回 `?error=conflict` 請對方重新整理，因為可能是兩個人各轉了一次帳。例外：系統已自動結案的 0 元出款沒有別人的紀錄，商家再按作廢仍回成功、不寫資料；若帶有是否已轉帳的回答則回衝突。
 
 **ledger 建立前就作廢的佣金（A20-04）**：建立佣金 ledger 的 migration（`20260728210000`）替當時所有佣金寫了 `opening_balance`，連已作廢的也寫了全額，所以這些佣金的 ledger 餘額不是 0，但本來就不應付。0 元待出款能不能結案、有金額的出款標記已付款或作廢、以及出款明細頁的帳目餘額，都略過它們（`VOIDED_BEFORE_LEDGER`：狀態 `void`、有 `opening_balance`、沒有任何 `reversal`），不補寫 ledger。之後的作廢都會寫 `reversal`，所以有 `reversal` 卻仍有餘額、或只有 `accrual` 的作廢佣金仍是 `amount_unknown`；`pending`／`approved`／`locked` 佣金不受影響。
@@ -741,6 +743,13 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - `confirming_window` 靠買家自己聲明沒付款；若他其實付了款而通知遺失，仍可能重複付款，要由補單發現後退款。
   - 訂單逾期**之後**才收到金流明確失敗（補單記 `settled / failed_applied`）時，仍當成結果未明。一般訂單可確認後重新購買；只影響折抵訂單與加購，最多多等 80 分鐘（A19-01 審查 m-4，決定不改）。
 
+### 失敗付款通知的重試分商家輪流（A21-04，2026-12-25）
+
+- `/api/jobs/webhook-retry` 每輪最多重試 20 筆，由 `processDueWebhookRetries` 以一個查詢排序：每家商家先各一筆，再各第二筆，單一商家大量失敗不會擋住其他商家。同一商家內順序不變：租約過期的 `retrying`（最舊先），再依 `nextRetryAt`。
+- 事件要處理成功才會寫入 `vendorId`，所以失敗事件以（金流商、訂單編號）對到 `PaymentTransaction` 取得商家；這只決定順序，入帳仍由付款管線自行確認商家。對不到付款的事件合為一組。不採用事件內容自稱的商家。
+- 從 request 開始 240 秒（`WEBHOOK_RETRY_DEADLINE_MS`）後不再開始新的事件，沒處理到的維持原狀，下一輪再處理。重試間隔、次數上限、告警與租約恢復規則不變。
+- 回歸：`src/lib/webhook-retry-fairness.db.test.ts`。
+
 ### 付款通知遺失時的主動查詢（A-2 05）
 
 PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`，每 5 分鐘，與 webhook-retry 同頻率）主動向 PayUni 交易查詢並補單。權威實作是 `src/lib/payment-pending-reconciliation.ts`；查詢只在 adapter 的 `queryPendingPayment`（`src/lib/payment-providers/payuni.ts`，唯讀、只帶 `MerTradeNo`、回應必須通過 HashInfo 與解密）。
@@ -818,6 +827,16 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
   - `overdue`：更新金額與 `dueAt`；只有算出來的期限還沒過（`dueAt >= now`；`dueAt` 剛寫成台灣時間當日結束，所以與逾期條件互補，不會來回跳）時才以條件式更新（限定這張帳單、這個商家、狀態仍是 `overdue`）改回 `issued`。這是為了 A6 之前的舊帳單：舊版把開立日直接當期限，帳單一開立就被標成逾期。期限已過的仍維持 `overdue`。
   - 帳單編號對到別的商家的帳單時拒絕（`conflict`），不覆寫。
 - **租戶與範圍**：排程 route（`/api/jobs/billing-cycle`）只驗 CRON／JOB secret，不接受任何參數，永遠處理全平台。`runBillingCycleJob(now, { vendorIds })` 的商家範圍只給程式內部與 DB 測試用，讓測試只碰自己建立的商家。
+
+### 平台出款給商家：匯款檔、退回與重新出款（A21-04，2026-12-25）
+
+- **匯款檔只含待匯款的項目**：`GET /admin/billing/payouts/[id]/csv` 只輸出 `pending` 與 `retrying`。財務會把整個檔案上傳銀行，所以 `paid`、`failed`、`cancelled` 不可出現。沒有待匯款項目時不產生檔案，回批次頁 `?error=nothing_to_transfer`。稽核 `download_payout_csv` 記錄項目 id、筆數與總額，不記帳號。
+- **檔案沒有鎖定**：同一批次可以重複下載。先前的檔案已送銀行但還沒標記結果的項目仍是 `pending`，會再次出現；頁面提醒先標記每筆結果再下載。
+- **取消並重新出款**（`cancelFailedPayoutItemAction` → `src/lib/payout-reissue.ts`）：只有 `failed` 且綁定月結的項目可取消；需要財務 step-up、取消原因（500 字內）、勾選已向銀行確認退回，送出前再確認一次。一個 Serializable 交易內：項目改 `cancelled` 並清空 `settlementId`（帳戶快照與金額不變）；月結回到 `locked`、清空批次與出款日；重算批次筆數、總額與狀態；寫稽核 `cancel_failed_payout_item`。月結與項目的批次、金額或狀態不一致時整筆不寫，回 `cancel_conflict`。
+- **之後**：月結在月結管理可再放進新批次，新批次讀取商家目前的出款帳戶（變更後有 24 小時冷卻，期間建立批次會被拒絕）。「標記 retry」則是匯到同一個帳戶。
+- **每筆月結最多一個有效項目**：`PayoutItem_vendorId_settlementId_key`（`settlementId` 有值時唯一）加上 `PayoutItem_cancelled_released_check`（`cancelled` 必須沒有 `settlementId`）由資料庫保證。原月結的月份與 id 寫在項目的 `failReason`（`formatCancelledPayoutNote`），批次頁顯示「原 YYYY-MM 月結」。
+- **批次狀態**（`derivePayoutBatchStatus`）：`cancelled` 項目不計入筆數、總額與狀態；全部取消的批次是 `cancelled`；其餘沒有失敗或重試項目時回到 `exported`（曾匯出）或 `draft`。
+- 回歸：`src/app/actions/payout-reissue-actions.db.test.ts`、`src/lib/payout-cancelled-status-migration.db.test.ts`、`src/lib/payout-state.test.ts`。
 
 ## 租戶與權限
 

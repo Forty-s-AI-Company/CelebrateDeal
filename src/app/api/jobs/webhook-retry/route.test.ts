@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/webhook-retry", () => ({
   processDueWebhookRetries: mocks.processDueWebhookRetries,
+  WEBHOOK_RETRY_DEADLINE_MS: 240_000,
   reportInventoryHoldBacklogAlert: mocks.reportInventoryHoldBacklogAlert,
 }));
 vi.mock("@/lib/inventory-reservations", () => ({
@@ -72,7 +73,7 @@ describe("POST /api/jobs/webhook-retry", () => {
 
     const response = await POST(request(`Bearer ${jobSecret}`));
 
-    expect(mocks.processDueWebhookRetries).toHaveBeenCalledOnce();
+    expect(mocks.processDueWebhookRetries).toHaveBeenCalledExactlyOnceWith(undefined, { deadlineAt: expect.any(Number) });
     expect(mocks.releaseExpiredInventoryReservations).toHaveBeenCalledOnce();
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
@@ -266,6 +267,17 @@ describe("POST /api/jobs/webhook-retry", () => {
         return [];
       });
     }
+
+    it("counts the 240 s webhook deadline from the start of the request, not from the end of the cleanup (A21-04)", async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      mocks.releaseExpiredInventoryReservations.mockImplementationOnce(async () => {
+        now += 60_000;
+        return { examined: 0, released: 0, committed: 0 };
+      });
+      await POST(request(`Bearer ${jobSecret}`));
+      expect(mocks.processDueWebhookRetries).toHaveBeenCalledExactlyOnceWith(undefined, { deadlineAt: 1_240_000 });
+    });
 
     it("gives the catch-up its full 60 s when the route is quick", async () => {
       elapse(5_000);

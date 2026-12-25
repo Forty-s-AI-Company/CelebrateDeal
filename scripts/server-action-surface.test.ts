@@ -64,6 +64,7 @@ const EXPECTED_SURFACE: readonly string[] = [
   "archiveVideoAction",
   "assignSupportCaseAction",
   "cancelConsultationBookingAction",
+  "cancelFailedPayoutItemAction",
   "cancelSupportLoginEmailChangeAction",
   "changeVendorMemberRoleAction",
   "claimPlatformReferralCodeAction",

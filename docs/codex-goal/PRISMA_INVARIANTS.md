@@ -1605,3 +1605,14 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 競爭：停止／恢復（`setPlatformReferralVendorStopAction` → `stopPlatformReferralForVendor`／`resumePlatformReferralForVendor`）在 Serializable 交易內先讀該商家的佣金數（寫進 audit 的 `commissionCount`），再寫停止列；付款通知在 Serializable 交易內先讀停止列，再建佣金。兩者重疊時雙向都有讀寫相依，PostgreSQL 一定讓其中一個失敗（P2034）：付款通知自動重試後會看到停止；停止則回到頁面顯示衝突。不會出現「停止已提交、audit 記的佣金數不含某筆，而那筆佣金是沒看到停止就建立的」。`src/lib/platform-referral-vendor-stop.db.test.ts` 用兩個交易交錯驗證兩種提交順序。
 - 部署順序：migration 先於程式。只新增空表，不讀、不回填既有資料，不改既有表；鎖只在 `Vendor` 上加 FK 時短暫持有 SHARE ROW EXCLUSIVE。套用前不需要唯讀檢查。已登記 `prisma/rollback-compatibility.json`：`compatible`（自動偵測沒有標記，人工審閱後登記）。只回滾程式時停止不再生效，被停止的商家付款會再產生佣金，撥款前要人工作廢，直到新程式再部署。
 - 驗證：`src/lib/platform-referral-vendor-stop.db.test.ts`（loopback 拋棄式 PostgreSQL 16，從空庫套用全部 migration，經真實付款通知）、`src/lib/platform-referral-renewal.db.test.ts`、`src/lib/platform-referral-self-serve.db.test.ts`、`src/app/(app)/billing/plans/referral-flow.db.test.ts`、`src/lib/rls-catalog.db.test.ts`、`src/lib/prisma-unmanaged-indexes.db.test.ts`、`scripts/prisma-drift-check.mjs`（shadow DB，`ok: true`）。
+
+## 2026-12-25 銀行退回的出款可取消並重新出款（A21-04）
+
+- `20261225100000_payout_cancelled_status`：forward-only，`lock_timeout = 5s`。只放寬：`PayoutBatch_status_check` 與 `PayoutItem_status_check` 為原值加 `cancelled`；新增 `PayoutItem_cancelled_released_check`（`status <> 'cancelled' OR "settlementId" IS NULL`）。三條都以 `DROP ... IF EXISTS` 後 `ADD ... NOT VALID`，重跑結果相同；ACCESS EXCLUSIVE 只改 catalog、不掃表。不改任何資料，沒有新 model 或欄位。
+- `20261225100100_payout_cancelled_status_validate`：獨立交易，只有三句 `VALIDATE CONSTRAINT`（SHARE UPDATE EXCLUSIVE，不擋讀寫）。既有列已符合較窄的舊 CHECK，不需要部署前檢查。
+- 不變量：一筆月結最多一個有效出款項目。`PayoutItem_vendorId_settlementId_key` 不變；`cancelled` 項目必須放開 `settlementId`，新批次才能為同一筆月結建立項目，而且只能建一個。`settlementId IS NULL` 的其他意義只有未綁定月結的舊項目，兩者以 `status` 區分。
+- 原月結的月份與 id 保留在取消項目的 `failReason`（`formatCancelledPayoutNote`／`parseCancelledPayoutNote`）與稽核 `cancel_failed_payout_item`。
+- 狀態轉換只有 `failed → cancelled`（`src/lib/payout-reissue.ts`，Serializable，含月結釋放與批次重算），`cancelled` 是終態。資料庫 CHECK 不限制轉換順序。
+- 回滾：已登記 `prisma/rollback-compatibility.json`（`compatible`）。舊程式的寫入都符合放寬後的 CHECK；但舊版匯款檔會列出批次內所有項目，退版期間不要匯出含已取消項目的批次。
+- Prisma 無法表達 CHECK，`schema.prisma` 不變；`scripts/staging-ledger-remediation.ts` 與 `docs/operations/prisma-migration-guards-runbook.md` §7 的允許值已同步。
+- 驗證：`src/lib/payout-cancelled-status-migration.db.test.ts`（舊資料同批 paid＋failed 通過 VALIDATE、跑兩次、失敗後重跑、違規列擋下 VALIDATE）、`src/lib/ledger-integrity-constraints.db.test.ts`、`src/app/actions/payout-reissue-actions.db.test.ts`。

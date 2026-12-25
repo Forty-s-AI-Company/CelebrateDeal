@@ -423,6 +423,31 @@ describe("voidAffiliateCommissionAction recomputes the merchant's pending affili
   });
 });
 
+describe("a partner switched off after the quote was exported (A21-04)", () => {
+  it("is still recorded as paid by the merchant's finance, not by another merchant or without the finance role", async () => {
+    const a = await tenant("switched-off");
+    const b = await tenant("switched-off-other");
+    const enrolment = await enrolWithholding(a);
+    const form = paidOutcomeForm(a.payout.id, await exportQuote(a, enrolment));
+    await db.affiliate.update({ where: { id: a.affiliate.id }, data: { isActive: false } });
+    await db.affiliatePortalAccess.updateMany({ where: enrolment.scope, data: { active: false } });
+    await db.user.update({ where: { id: enrolment.partner.id }, data: { status: "suspended" } });
+
+    const before = await tenantSnapshot(a.vendor.id);
+    runtime.merchant = b.merchant;
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?error=conflict");
+    runtime.merchant = a.merchant;
+    const owner = await db.vendorMember.findFirstOrThrow({ where: { vendorId: a.vendor.id, userId: a.owner.id } });
+    await db.vendorMember.update({ where: { id: owner.id }, data: { role: "partner" } });
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions?error=conflict");
+    expect(await tenantSnapshot(a.vendor.id)).toBe(before);
+
+    await db.vendorMember.update({ where: { id: owner.id }, data: { role: owner.role } });
+    await expect(outcome(() => recordAffiliatePayoutOutcomeAction(form))).resolves.toBe("/affiliates/commissions");
+    await expect(db.affiliatePayout.findUniqueOrThrow({ where: { id: a.payout.id } })).resolves.toMatchObject({ status: "paid", finalAmountCents: 6_000 });
+  });
+});
+
 describe("a refund or chargeback that arrives after the void (A19-03)", () => {
   it.each(["paid", "void"] as const)("does not block the merchant from recording the payout as %s when a voided commission is disputed later", async (status) => {
     const a = await tenant(`late-dispute-${status}`);
