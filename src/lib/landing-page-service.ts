@@ -847,8 +847,8 @@ async function liveFormNoticeFor(database: Pick<LandingPageDb, "registrationForm
   const form = await database.registrationForm.findFirst({ where: { id: formId, vendorId }, select: { hideExpiredSessions: true } });
   const now = new Date();
   const visible = lives.filter((live) => isPublicRegistrationSessionVisible(live, { now, hideExpiredSessions: form?.hideExpiredSessions ?? false }));
-  if (!visible.length) return undefined;
   const [first] = visible;
+  if (!first) return undefined;
   const names = visible.length > 1 ? `「${first.title}」等 ${visible.length} 場直播` : `直播「${first.title}」`;
   return `這張報名表也用在${names}。這個頁面沒有選擇直播，報名的人不會收到${visible.length > 1 ? "這些" : "那場"}直播的觀看連結。`;
 }
