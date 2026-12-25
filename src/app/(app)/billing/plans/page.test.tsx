@@ -358,11 +358,10 @@ describe("/billing/plans route", () => {
     // No ?referral=1: the friend came back after signing up / logging in / MFA.
     const html = renderToStaticMarkup(await BillingPlansPage({}));
 
-    expect(html).toContain("推薦人 ID");
-    expect(html).toContain("AFF-A001");
-    // A code an administrator created keeps showing the referrer's name.
-    expect(html).toContain("王小明");
-    expect(html).toContain("已記錄");
+    // One plain sentence for the friend: no code, name, attribution state or commission rules.
+    expect(html).toContain("你是透過朋友的推薦連結來的。");
+    expect(html).not.toMatch(/AFF-A001|王小明|推薦人 ID|歸因|佣金|第一期有折扣/u);
+    expect(html).toContain('name="shownFirstPaymentCents" value="9900"');
     expect(html).toContain('name="platformReferralClickId" value="click-platform-1"');
     // The role lookup is bound to the current vendor only.
     expect(mocks.platformReferralClickFindUnique).toHaveBeenCalledWith(expect.objectContaining({
@@ -381,9 +380,11 @@ describe("/billing/plans route", () => {
 
     const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ referral: "1" }) }));
 
-    expect(html).toContain("k7p3mx9qrt");
-    expect(html).toContain("透過推薦連結");
-    expect(html).not.toContain("王小明");
+    expect(html).toContain("你是透過朋友的推薦連結來的。第一次購買的第一期有折扣。");
+    expect(html).not.toMatch(/k7p3mx9qrt|王小明|佣金/u);
+    // The amount shown is the amount the form carries: NT$99 x 0.95 rounded up.
+    expect(html).toContain("第一期 95 折：NT$95（原價 NT$99）");
+    expect(html).toContain('name="shownFirstPaymentCents" value="9500"');
     expect(html).toContain('name="platformReferralClickId" value="click-platform-1"');
   });
 
@@ -402,7 +403,7 @@ describe("/billing/plans route", () => {
   it("ignores a referral query parameter without a cookie", async () => {
     const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ referral: "1" }) }));
 
-    expect(html).toContain("未記錄推薦人");
+    expect(html).not.toContain("推薦");
     expect(html).not.toContain('name="platformReferralClickId" value="');
     expect(mocks.platformReferralClickFindUnique).not.toHaveBeenCalled();
   });

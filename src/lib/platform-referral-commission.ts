@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
-import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
+import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, reclaimPlatformReferralAttribution, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 import { selfServeCommissionRateBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
 import { isPlatformReferralStoppedForPayment, type PlatformReferralVendorStopDb } from "@/lib/platform-referral-vendor-stop";
@@ -31,7 +31,8 @@ export type PlatformReferralCommissionDb = Pick<
 export type PlatformReferralReversalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "platformReferralPayout">;
 
 /** Accrual also reads the vendor stop (review A8), the payment's checkout time and the referrer's level of the month (A21-10). */
-export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb;
+export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb
+  & Pick<Prisma.TransactionClient, "vendorSubscription" | "paymentTransaction">;
 
 export type PlatformReferralRenewalDb = PlatformReferralAccrualDb & Pick<Prisma.TransactionClient, "invoice">;
 
@@ -236,7 +237,7 @@ export async function accruePlatformReferralCommission(
 ) {
   if (input.hasRefundedOrder || input.grossAmountCents <= 0) return null;
 
-  const attribution = await db.platformReferralAttribution.findUnique({
+  const readAttribution = () => db.platformReferralAttribution.findUnique({
     where: { subscriptionId: input.subscriptionId },
     select: {
       ownerUserId: true,
@@ -247,6 +248,7 @@ export async function accruePlatformReferralCommission(
       owner: { select: { status: true } },
     },
   });
+  const attribution = await readAttribution() ?? (await reclaimPlatformReferralAttribution(db, input) ? await readAttribution() : null);
   if (!attribution || attribution.subscription.vendorId !== input.vendorId) return null;
   // Kept only for the vendor's next plan selection; a failed checkout was never bought.
   if (attribution.subscription.status === FAILED_PLATFORM_SUBSCRIPTION_STATUS) return null;
@@ -316,12 +318,24 @@ export async function accruePlatformReferralCommission(
   return createCommissionWithAccrual(db, expected, input);
 }
 
+/**
+ * Whether the vendor already has a commission in force for the month. One that
+ * was taken back completely does not hold it (A21-10 review MINOR-1): the
+ * vendor may pay for the month again after a refund. The partial unique index
+ * covers every commission that is not void, so one that partial refunds or a
+ * voided payout reduced to nothing becomes void here; its balance is 0 either
+ * way. Refunds write the same row or its ledger, so under Serializable a
+ * payment and a refund at the same moment cannot both miss each other.
+ */
 async function serviceMonthTaken(db: PlatformReferralCommissionDb, vendorId: string, serviceMonthKey: string) {
-  const taken = await db.platformReferralCommission.findUnique({
-    where: { vendorId_serviceMonthKey: { vendorId, serviceMonthKey } },
+  const holder = await db.platformReferralCommission.findFirst({
+    where: { vendorId, serviceMonthKey, status: { not: "void" } },
     select: { id: true },
   });
-  return taken !== null;
+  if (!holder) return false;
+  if (await ledgerBalance(db, holder.id) > 0) return true;
+  await db.platformReferralCommission.update({ where: { id: holder.id }, data: { status: "void" } });
+  return false;
 }
 
 async function createCommissionWithAccrual(
@@ -351,7 +365,7 @@ async function createCommissionWithAccrual(
  *   no longer a referred vendor;
  * - the month is not after the first payment's month (the first payment
  *   already paid for its own month; review M-1 double charge), or the vendor
- *   already has a commission for that month;
+ *   already has a commission in force for that month;
  * - the referral code was deactivated (new commissions stop, earlier ones stay);
  * - the referrer's account is not active (held, disabled or deleted);
  * - the referrer holds a finance role (owner, admin, accountant) in the

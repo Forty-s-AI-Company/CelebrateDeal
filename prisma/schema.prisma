@@ -2131,7 +2131,9 @@ model PlatformReferralCommission {
 
   @@unique([vendorId, id])
   @@unique([vendorId, paymentTransactionId])
-  @@unique([vendorId, serviceMonthKey])
+  /// Unique for commissions in force only: partial index
+  /// PlatformReferralCommission_active_vendor_month_key ... WHERE status <> 'void'
+  /// (20261226100000, scripts/prisma-drift-allowlist.json).
   @@index([subscriptionId])
   @@index([ownerUserId, monthKey])
   @@index([vendorId, monthKey])

@@ -37,10 +37,12 @@ vi.mock("@/lib/auth", async (original) => {
 
 import { POST as paymentWebhookRoute } from "@/app/api/webhooks/payments/route";
 import { GET as referralEntry } from "@/app/r/[code]/route";
+import { BETA_PLAN } from "@/lib/beta-plan";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
 import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
 import { accruePlatformReferralCommission } from "@/lib/platform-referral-commission";
+import { endPlatformReferralTerms, setPlatformReferralTerms } from "@/lib/platform-referral-terms";
 import { getOrCreateSelfServePlatformReferralCode } from "@/lib/platform-referral-self-serve";
 import { createSyntheticPayUniQuery, payUniNotify, SYNTHETIC_PAYUNI_ENV } from "@/test/payuni-synthetic";
 import { createPayingReferredVendors, deleteReferralFixtures } from "@/test/platform-referral-fixtures";
@@ -114,15 +116,30 @@ async function clickLink(code: string) {
 }
 
 const planPage = async (query: Record<string, string> = {}) => renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve(query) }));
+/** The first payment a plan's form carries (0 when the page renders none, as before this field existed). */
+const shownFirstPayment = (html: string, planId: string) =>
+  new RegExp(`name="planId" value="${planId}"/><input type="hidden" name="shownFirstPaymentCents" value="(\\d+)"`, "u").exec(html)?.[1] ?? "0";
 const offeredClickId = (html: string) => /name="platformReferralClickId" value="([^"]+)"/u.exec(html)?.[1] ?? null;
+
+/** The plan's form as the page renders it right now. */
+async function openForm(planId: string) {
+  const html = await planPage();
+  const form = new FormData();
+  form.set("planId", planId);
+  form.set("shownFirstPaymentCents", shownFirstPayment(html, planId));
+  const clickId = offeredClickId(html);
+  if (clickId) form.set("platformReferralClickId", clickId);
+  return form;
+}
 
 /** Submits the plan form the page rendered, plus whatever a forged client adds. */
 async function choosePlan(planId: string, forged: Record<string, string> = {}) {
-  const form = new FormData();
-  form.set("planId", planId);
-  const clickId = offeredClickId(await planPage());
-  if (clickId) form.set("platformReferralClickId", clickId);
+  const form = await openForm(planId);
   for (const [name, value] of Object.entries(forged)) form.set(name, value);
+  return submit(form);
+}
+
+async function submit(form: FormData) {
   try {
     await selectBillingPlanAction(form);
   } catch (error) {
@@ -149,6 +166,23 @@ const notify = async (orderNumber: string | null, amountCents: number) => (await
 /** Moves the vendor's first purchase to last month, so this month's payments are later ones. */
 async function moveFirstPaymentToLastMonth(vendorId: string) {
   await db.platformReferralCommission.updateMany({ where: { vendorId, kind: "first_payment" }, data: { monthKey: monthsAgo(1), serviceMonthKey: monthsAgo(1) } });
+}
+
+/** Issues and pays one monthly invoice. */
+async function payInvoice(vendorId: string, monthKey: string, monthlyFeeCents: number) {
+  const invoice = await db.invoice.create({
+    data: { vendorId, monthKey, invoiceNumber: `INV-${randomUUID()}`, monthlyFeeCents, subtotalCents: monthlyFeeCents, totalCents: monthlyFeeCents, status: "issued" },
+  });
+  await db.paymentTransaction.create({
+    data: {
+      vendorId, providerName: "demo", orderNumber: `INVOICE-${invoice.id}`, paymentMode: "platform", purpose: "invoice_payment",
+      grossAmountCents: monthlyFeeCents, netAmountCents: monthlyFeeCents, currency: "TWD", status: "pending", metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id },
+    },
+  });
+  await processPaymentWebhook(PaymentWebhookPayload.parse({
+    provider: "demo", eventId: `evt-invoice-${randomUUID()}`, eventType: "paid", vendorId, orderNumber: `INVOICE-${invoice.id}`, grossAmountCents: monthlyFeeCents, currency: "TWD",
+  }));
+  return db.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
 }
 
 describe("the friend's first payment (PostgreSQL, A21-10)", () => {
@@ -368,6 +402,227 @@ describe("choosing again before paying (PostgreSQL, A21-10)", () => {
   });
 });
 
+describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)", () => {
+  const snapshot = async (vendorId: string) => ({
+    payments: await db.paymentTransaction.findMany({ where: { vendorId }, orderBy: { id: "asc" } }),
+    subscriptions: await db.vendorSubscription.findMany({ where: { vendorId }, orderBy: { id: "asc" } }),
+    attributions: await attributionOf(vendorId),
+  });
+  type Setup = { referrer: Awaited<ReturnType<typeof createReferrer>>; plan: Awaited<ReturnType<typeof createPlan>>; clickId: string };
+
+  /** `before` runs before the page is opened, `change` while it is open. */
+  const changes: [string, { before?: (setup: Setup) => Promise<unknown>; change: (setup: Setup) => Promise<unknown>; shown: number; charged: number; firstCheckout?: true }][] = [
+    ["another referrer's link was opened in a second tab", {
+      change: async () => clickLink((await createReferrer("second")).code.code), shown: DISCOUNTED_CENTS, charged: DISCOUNTED_CENTS,
+      // With a waiting checkout the store keeps its own referral at the same amount: see the next test.
+      firstCheckout: true,
+    }],
+    ["a new month began with a lower level", {
+      before: ({ referrer }) => db.platformReferralMonthlyTier.create({
+        data: { ownerUserId: referrer.user.id, monthKey: thisMonth(), payingVendorCount: 10, tier: "advanced", discountBps: 800, commissionRateBps: 2_200, source: "tier", calculatedAt: new Date() },
+      }),
+      change: async () => {
+        const now = new Date();
+        vi.useFakeTimers({ toFake: ["Date"], now: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 5)) });
+      },
+      shown: 228_200, charged: DISCOUNTED_CENTS,
+    }],
+    ["the click's 30 days ended", {
+      change: ({ clickId }) => db.platformReferralClick.update({ where: { id: clickId }, data: { expiresAt: new Date(Date.now() - 1_000) } }), shown: DISCOUNTED_CENTS, charged: PRICE_CENTS,
+    }],
+    ["the referrer's agreed rates ended", {
+      before: ({ referrer }) => setPlatformReferralTerms(db, { ownerUserId: referrer.user.id, expectedTermsId: null, discountBps: 1_500, commissionRateBps: 3_000, reason: "ok", actorId: "a", now: new Date() }),
+      change: async ({ referrer }) => {
+        const terms = await db.platformReferralNegotiatedTerms.findUniqueOrThrow({ where: { activeOwnerUserId: referrer.user.id } });
+        await endPlatformReferralTerms(db, { ownerUserId: referrer.user.id, expectedTermsId: terms.id, reason: "ok", actorId: "a", now: new Date() });
+      },
+      shown: 210_800, charged: DISCOUNTED_CENTS,
+    }],
+    ["the plan's price changed", {
+      change: ({ plan }) => db.billingPlan.update({ where: { id: plan.id }, data: { monthlyPriceCents: 298_000 } }), shown: DISCOUNTED_CENTS, charged: 283_100,
+    }],
+  ];
+
+  it.each(changes)("asks again instead of charging another amount when %s", async (_label, { before, change, shown, charged, firstCheckout }) => {
+    const setup = { referrer: await createReferrer(), plan: await createPlan() };
+    const clickId = await clickLink(setup.referrer.code.code);
+    await before?.({ ...setup, clickId });
+    const { vendor } = await signUp();
+    const form = await openForm(setup.plan.id);
+    expect(form.get("shownFirstPaymentCents")).toBe(String(shown));
+    // A checkout that is already waiting must stay exactly as it is.
+    if (!firstCheckout) expect((await payment(checkoutId(await submit(form)))).grossAmountCents).toBe(shown);
+    const unchanged = await snapshot(vendor.id);
+    try {
+      await change({ ...setup, clickId });
+
+      expect(await submit(form)).toBe("/billing/plans?error=price_changed");
+      expect(await snapshot(vendor.id)).toEqual(unchanged);
+
+      const page = await planPage({ error: "price_changed" });
+      expect(page).toContain("沒有建立付款");
+      expect(shownFirstPayment(page, setup.plan.id)).toBe(String(charged));
+      // Confirmed on the page that shows the new amount.
+      const confirmed = await checkoutOf(setup.plan.id);
+      expect(confirmed.grossAmountCents).toBe(charged);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hands out the waiting checkout at the amount the friend saw when another link was opened meanwhile", async () => {
+    const plan = await createPlan();
+    const referrer = await createReferrer();
+    await clickLink(referrer.code.code);
+    const { vendor } = await signUp();
+    const form = await openForm(plan.id);
+    const waiting = checkoutId(await submit(form));
+    await clickLink((await createReferrer("second")).code.code);
+    expect(checkoutId(await submit(form))).toBe(waiting);
+    expect(await attributionOf(vendor.id)).toMatchObject([{ ownerUserId: referrer.user.id, discountBpsSnapshot: 500 }]);
+  });
+
+  it("creates nothing at all when the amount changed before the first checkout", async () => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    const clickId = await clickLink(referrer.code.code);
+    const { vendor } = await signUp();
+    const form = await openForm(plan.id);
+    await db.platformReferralClick.update({ where: { id: clickId }, data: { expiresAt: new Date(Date.now() - 1_000) } });
+    expect(await submit(form)).toBe("/billing/plans?error=price_changed");
+    expect(await snapshot(vendor.id)).toEqual({ payments: [], subscriptions: [], attributions: [] });
+  });
+
+  it("only compares the submitted amount: a page without it, or a forged one, never starts a discounted payment", async () => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    await signUp("no-referral");
+    // A page from before this field existed showed the plan's price.
+    const old = await openForm(plan.id);
+    old.delete("shownFirstPaymentCents");
+    expect((await payment(checkoutId(await submit(old)))).grossAmountCents).toBe(PRICE_CENTS);
+
+    await clickLink(referrer.code.code);
+    const { vendor } = await signUp();
+    const withReferral = await openForm(plan.id);
+    withReferral.delete("shownFirstPaymentCents");
+    expect(await submit(withReferral)).toBe("/billing/plans?error=price_changed");
+    for (const shownFirstPaymentCents of ["", "100", "235600.0", "2.356e5", String(PRICE_CENTS)]) {
+      expect(await choosePlan(plan.id, { shownFirstPaymentCents })).toBe("/billing/plans?error=price_changed");
+    }
+    expect(await snapshot(vendor.id)).toEqual({ payments: [], subscriptions: [], attributions: [] });
+  });
+});
+
+describe("a discounted click belongs to its store (PostgreSQL, A21-10 review MINOR-2)", () => {
+  it("is not taken over by another store, and a late payment still earns the first payment and the renewals", async () => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    const clickId = await clickLink(referrer.code.code);
+    const storeA = await signUp("store-a");
+    const failed = await checkoutOf(plan.id);
+    await paymentWebhookRoute(payUniNotify({ orderNumber: failed.orderNumber!, tradeNo: tradeNumber(), amountCents: DISCOUNTED_CENTS, tradeStatus: "2" }));
+    expect((await payment(failed.id)).status).toBe("failed");
+
+    // Another store on the same browser: no discount from this click, and it says how to get one.
+    const storeB = await signUp("store-b");
+    const page = await planPage();
+    expect(page).toContain("請再點一次朋友給你的推薦連結");
+    expect(page).not.toMatch(/第一期/u);
+    expect((await checkoutOf(plan.id, { platformReferralClickId: clickId })).grossAmountCents).toBe(PRICE_CENTS);
+    expect(await attributionOf(storeB.vendor.id)).toEqual([]);
+    expect(await attributionOf(storeA.vendor.id)).toMatchObject([{ clickId, discountBpsSnapshot: 500 }]);
+
+    // The first store's payment arrives late after all.
+    expect(await notify(failed.orderNumber, DISCOUNTED_CENTS)).toBe(200);
+    expect(await activePlan(storeA.vendor.id)).toMatchObject({ planId: plan.id });
+    expect(await commissionsOf(storeA.vendor.id)).toMatchObject([{ kind: "first_payment", ownerUserId: referrer.user.id, commissionAmountCents: 47_120 }]);
+    await moveFirstPaymentToLastMonth(storeA.vendor.id);
+    await payInvoice(storeA.vendor.id, thisMonth(), PRICE_CENTS);
+    expect(await commissionsOf(storeA.vendor.id)).toMatchObject([{ kind: "first_payment" }, { kind: "renewal", commissionAmountCents: 49_600 }]);
+
+    // The same person's other store clicks the link again and gets its own discount.
+    runtime.actor = storeB.actor;
+    await clickLink(referrer.code.code);
+    expect(await planPage()).toContain("第一期 95 折：NT$2,356");
+  });
+});
+
+describe("which discounted checkout still needs its click (PostgreSQL, A21-10, A21-11)", () => {
+  /** Store A: a discounted checkout that failed. Store B: the same browser. */
+  async function failedDiscount() {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    const clickId = await clickLink(referrer.code.code);
+    const storeA = await signUp("store-a");
+    const checkout = await checkoutOf(plan.id);
+    await paymentWebhookRoute(payUniNotify({ orderNumber: checkout.orderNumber!, tradeNo: tradeNumber(), amountCents: DISCOUNTED_CENTS, tradeStatus: "2" }));
+    const [attribution] = await attributionOf(storeA.vendor.id);
+    const later = (planId: string, status: string) => db.vendorSubscription.create({ data: { vendorId: storeA.vendor.id, planId, paymentMode: "platform", status } });
+    const setStatus = (status: string) => db.vendorSubscription.update({ where: { id: attribution!.subscriptionId }, data: { status } });
+    const storeB = await signUp("store-b");
+    return { referrer, plan, clickId, checkout, attribution: attribution!, storeA, storeB, later, setStatus };
+  }
+  const offered = async (clickId: string) => offeredClickId(await planPage()) === clickId;
+
+  it.each(["payment_failed", "payment_superseded"])("releases it once the store chose a different plan (%s)", async (status) => {
+    const { plan, clickId, storeA, storeB, later, setStatus, referrer } = await failedDiscount();
+    await setStatus(status);
+    await later((await createPlan(0)).id, "active");
+    expect(await offered(clickId)).toBe(true);
+    expect((await checkoutOf(plan.id)).grossAmountCents).toBe(DISCOUNTED_CENTS);
+    expect(await attributionOf(storeA.vendor.id)).toEqual([]);
+    expect(await attributionOf(storeB.vendor.id)).toMatchObject([{ clickId, ownerUserId: referrer.user.id }]);
+  });
+
+  it("keeps it while the same plan was chosen again, and while the store only got the free closed-beta plan", async () => {
+    const { plan, clickId, later, setStatus } = await failedDiscount();
+    expect(await offered(clickId)).toBe(false);
+    await setStatus("payment_superseded");
+    // Given up without choosing again: nothing can activate it any more.
+    expect(await offered(clickId)).toBe(true);
+    const again = await later(plan.id, "payment_failed");
+    expect(await offered(clickId)).toBe(false);
+    await db.vendorSubscription.delete({ where: { id: again.id } });
+
+    await setStatus("payment_failed");
+    const beta = await db.billingPlan.upsert({ where: { code: BETA_PLAN.code }, update: {}, create: { ...BETA_PLAN } });
+    await later(beta.id, "active");
+    expect(await offered(clickId)).toBe(false);
+  });
+
+  it("gives the referral back to the first checkout when that one is paid after the same plan was chosen again", async () => {
+    const { referrer, plan, clickId, checkout, attribution, storeA } = await failedDiscount();
+    runtime.actor = storeA.actor;
+    const second = await checkoutOf(plan.id);
+    const [moved] = await attributionOf(storeA.vendor.id);
+    expect(moved).toMatchObject({ clickId, subscriptionId: (second.metadata as { platformSubscriptionId: string }).platformSubscriptionId });
+    // A21-11 activates the first checkout when its payment arrives first.
+    await db.vendorSubscription.update({ where: { id: attribution.subscriptionId }, data: { status: "active" } });
+    const accrue = () => db.$transaction((tx) => accruePlatformReferralCommission(tx, {
+      vendorId: storeA.vendor.id, subscriptionId: attribution.subscriptionId, paymentTransactionId: checkout.id, providerName: "payuni", eventIdentity: "late",
+      grossAmountCents: DISCOUNTED_CENTS, currency: "TWD", occurredAt: new Date(), hasRefundedOrder: false,
+    }));
+    const commission = await accrue();
+    expect(commission).toMatchObject({ kind: "first_payment", ownerUserId: referrer.user.id, subscriptionId: attribution.subscriptionId, commissionAmountCents: 47_120 });
+    expect(await accrue()).toMatchObject({ id: commission!.id });
+    expect(await attributionOf(storeA.vendor.id)).toMatchObject([{ clickId, subscriptionId: attribution.subscriptionId, discountBpsSnapshot: 500, listPriceCentsSnapshot: PRICE_CENTS }]);
+    await moveFirstPaymentToLastMonth(storeA.vendor.id);
+    await payInvoice(storeA.vendor.id, thisMonth(), PRICE_CENTS);
+    expect(await commissionsOf(storeA.vendor.id)).toMatchObject([{ kind: "first_payment" }, { kind: "renewal" }]);
+  });
+
+  it("does not use an old, unpaid referral for a later purchase of the same plan", async () => {
+    const { plan, attribution, storeA, later } = await failedDiscount();
+    const bought = await later(plan.id, "active");
+    await expect(db.$transaction((tx) => accruePlatformReferralCommission(tx, {
+      vendorId: storeA.vendor.id, subscriptionId: bought.id, paymentTransactionId: "none", providerName: "payuni", eventIdentity: "later",
+      grossAmountCents: PRICE_CENTS, currency: "TWD", occurredAt: new Date(), hasRefundedOrder: false,
+    }))).resolves.toBeNull();
+    expect(await attributionOf(storeA.vendor.id)).toMatchObject([{ subscriptionId: attribution.subscriptionId }]);
+  });
+});
+
 describe("after the first payment (PostgreSQL, A21-10)", () => {
   async function paidFriend() {
     const referrer = await createReferrer();
@@ -410,19 +665,7 @@ describe("after the first payment (PostgreSQL, A21-10)", () => {
     ]);
 
     // The same month's invoice cannot earn a second time, also when it carries a monthly fee.
-    const invoice = await db.invoice.create({
-      data: { vendorId: vendor.id, monthKey: thisMonth(), invoiceNumber: `INV-${randomUUID()}`, monthlyFeeCents: 498_000, subtotalCents: 498_000, totalCents: 498_000, status: "issued" },
-    });
-    await db.paymentTransaction.create({
-      data: {
-        vendorId: vendor.id, providerName: "demo", orderNumber: `INVOICE-${invoice.id}`, paymentMode: "platform", purpose: "invoice_payment",
-        grossAmountCents: 498_000, netAmountCents: 498_000, currency: "TWD", status: "pending", metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id },
-      },
-    });
-    await processPaymentWebhook(PaymentWebhookPayload.parse({
-      provider: "demo", eventId: `evt-invoice-${randomUUID()}`, eventType: "paid", vendorId: vendor.id, orderNumber: `INVOICE-${invoice.id}`, grossAmountCents: 498_000, currency: "TWD",
-    }));
-    expect((await db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).status).toBe("paid");
+    expect((await payInvoice(vendor.id, thisMonth(), 498_000)).status).toBe("paid");
     expect(await commissionsOf(vendor.id)).toHaveLength(2);
 
     // A partial and then a full refund of the upgrade take its commission back, never the first payment's.
@@ -448,6 +691,58 @@ describe("after the first payment (PostgreSQL, A21-10)", () => {
     await notify((await checkoutOf(upgrade.id)).orderNumber, 498_000);
     expect(await activePlan(ended.vendor.id)).toMatchObject({ planId: upgrade.id });
     expect(await commissionsOf(ended.vendor.id)).toMatchObject([{ kind: "first_payment" }]);
+  });
+
+  describe("a plan bought again after a refund in the same month (review MINOR-1)", () => {
+    const effective = (rows: Awaited<ReturnType<typeof commissionsOf>>) => rows.filter((row) => row.serviceMonthKey === thisMonth() && row.status !== "void");
+
+    async function refundedUpgrade(parts: [number, boolean][]) {
+      const friend = await paidFriend();
+      await moveFirstPaymentToLastMonth(friend.vendor.id);
+      const [upgrade, next] = [await createPlan(498_000), await createPlan(598_000)];
+      const refunded = await checkoutOf(upgrade.id);
+      await notify(refunded.orderNumber, 498_000);
+      for (const [amountCents, full] of parts) await refund(friend.vendor.id, refunded.orderNumber, amountCents, full);
+      return { ...friend, next, refunded };
+    }
+
+    it.each([
+      ["one full refund", [[498_000, true]]],
+      ["a partial refund that takes the whole commission back", [[497_999, false]]],
+    ] as [string, [number, boolean][]][])("earns the new payment's commission after %s", async (_label, parts) => {
+      const { vendor, next, refunded, referrer } = await refundedUpgrade(parts);
+      expect(effective(await commissionsOf(vendor.id)).flatMap((row) => row.ledgerEntries).reduce((sum, entry) => sum + entry.amountCents, 0)).toBe(0);
+
+      const bought = await checkoutOf(next.id);
+      await notify(bought.orderNumber, 598_000);
+      await notify(bought.orderNumber, 598_000); // repeated
+      await notify(refunded.orderNumber, 498_000); // the refunded payment's callback comes again
+
+      const rows = await commissionsOf(vendor.id);
+      expect(rows).toHaveLength(3);
+      expect(effective(rows)).toMatchObject([{ kind: "plan_change", ownerUserId: referrer.user.id, paymentTransactionId: bought.id, commissionAmountCents: 119_600, ledgerEntries: [{ amountCents: 119_600 }] }]);
+      expect(rows.find((row) => row.paymentTransactionId === refunded.id)).toMatchObject({ status: "void" });
+      // The month is taken again: its invoice earns nothing more.
+      await payInvoice(vendor.id, thisMonth(), 598_000);
+      expect(await commissionsOf(vendor.id)).toHaveLength(3);
+    });
+
+    it("keeps one commission in force when a plan payment and an invoice of the month arrive together", async () => {
+      for (let round = 0; round < 4; round += 1) {
+        const { vendor, next } = await refundedUpgrade([[498_000, true]]);
+        const bought = await checkoutOf(next.id);
+        await Promise.allSettled([notify(bought.orderNumber, 598_000), payInvoice(vendor.id, thisMonth(), 598_000), notify(bought.orderNumber, 598_000)]);
+        await notify(bought.orderNumber, 598_000);
+        expect(effective(await commissionsOf(vendor.id))).toHaveLength(1);
+      }
+    });
+
+    it("is limited to one commission in force per vendor and month by the database", async () => {
+      const { vendor, next } = await refundedUpgrade([[498_000, true]]);
+      const bought = await checkoutOf(next.id);
+      await notify(bought.orderNumber, 598_000);
+      await expect(db.platformReferralCommission.updateMany({ where: { vendorId: vendor.id, status: "void" }, data: { status: "pending" } })).rejects.toMatchObject({ code: "P2002" });
+    });
   });
 
   it("pays nothing for a paid selection that a later one had replaced", async () => {

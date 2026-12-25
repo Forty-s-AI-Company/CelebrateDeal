@@ -104,9 +104,11 @@ async function clickReferralLink(code: string) {
   return { response, value };
 }
 
-async function choosePlan(planId: string, platformReferralClickId: string | null) {
+async function choosePlan(planId: string, platformReferralClickId: string | null, forgedAmount?: string) {
   const form = new FormData();
   form.set("planId", planId);
+  const shown = new RegExp(`name="planId" value="${planId}"/><input type="hidden" name="shownFirstPaymentCents" value="(\\d+)"`, "u").exec(renderToStaticMarkup(await BillingPlansPage({})))?.[1];
+  if (forgedAmount ?? shown) form.set("shownFirstPaymentCents", (forgedAmount ?? shown)!);
   if (platformReferralClickId) form.set("platformReferralClickId", platformReferralClickId);
   try {
     await selectBillingPlanAction(form);
@@ -163,8 +165,7 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     // 3. They sign up and later open the plan page from the menu (no ?referral=1).
     const { user, vendor } = await signUp("friend");
     const firstVisit = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(firstVisit).toContain("已記錄");
-    expect(firstVisit).toContain("透過推薦連結");
+    expect(firstVisit).toContain("你是透過朋友的推薦連結來的");
     expect(firstVisit).not.toContain(referrer.name);
     expect(renderedClickId(firstVisit)).toBe(clickId);
 
@@ -203,7 +204,10 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     });
     const { vendor } = await signUp("friend-forged");
 
-    await choosePlan(plan.id, foreignClick.id);
+    // The page showed the discount of the cookie's own referral, which this form gives up.
+    expect(await choosePlan(plan.id, foreignClick.id)).toBe("redirect:/billing/plans?error=price_changed");
+    expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
+    expect(await choosePlan(plan.id, foreignClick.id, "99000")).toContain("status=checkout");
 
     const subscription = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
     expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
@@ -314,7 +318,7 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
     // Then they click the link; the plan page says the referral is recorded.
     const { value: clickId } = await clickReferralLink(code.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(clickId);
 
     // Choosing the same plan reuses the pending checkout and now records the referral.
@@ -400,7 +404,7 @@ describe("a referral left on a free plan does not block a vendor that never paid
 
     const { value: secondClick } = await clickReferralLink(secondCode.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(secondClick);
 
     const outcome = await choosePlan(plan.id, renderedClickId(page));
@@ -510,7 +514,7 @@ describe("the closed-beta plan is not the vendor's first purchase (PostgreSQL, A
     const { value: clickId } = await clickReferralLink(code.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
     expect(page).toContain(BETA_PLAN.name);
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(clickId);
     // Not on sale: neither offered on the page nor accepted by the checkout.
     expect(page).toContain(`value="${paidPlan.id}"`);

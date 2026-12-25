@@ -73,7 +73,7 @@ describe("PlatformReferralProgramView", () => {
     // Plain wording that promises no payout (m-6, n-1).
     expect(html).toContain("目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。");
     // Renewal commissions (step 2): every monthly fee earns, in plain words.
-    expect(html).toContain("朋友每個月付月費，你每個月都會拿到一筆佣金。");
+    expect(html).toContain("朋友每個月付月費，系統每個月都會替你記一筆佣金。");
     expect(html).not.toContain("續費佣金之後開放");
     expect(html).not.toMatch(/就能得到|撥款方式與時間確定後/u);
     expect(html).toContain("看不到你的姓名");

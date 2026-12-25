@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -709,5 +710,15 @@ describe("selectBillingPlanAction", () => {
 
     expect(mocks.transaction).toHaveBeenCalledTimes(3);
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("retries a serialization failure of a raw query (P2010 with SQLSTATE 40001) too, and rethrows other raw query errors", async () => {
+    const rawError = (code: string) => new Prisma.PrismaClientKnownRequestError("Raw query failed", { code: "P2010", clientVersion: "test", meta: { code } });
+    mocks.transaction.mockRejectedValueOnce(rawError("40001"));
+    await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout");
+    expect(mocks.transaction).toHaveBeenCalledTimes(2);
+
+    mocks.transaction.mockRejectedValueOnce(rawError("22P02"));
+    await expect(selectBillingPlanAction(formData())).rejects.toThrow("Raw query failed");
   });
 });

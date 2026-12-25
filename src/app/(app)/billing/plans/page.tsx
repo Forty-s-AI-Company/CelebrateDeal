@@ -15,7 +15,8 @@ import {
   resolvePlatformReferralClick,
   type PlatformReferralClickStatus,
 } from "@/lib/platform-referral";
-import { formatReferralDiscount, referralDiscountedPriceCents } from "@/lib/platform-referral-program";
+import { firstPaymentCents } from "@/lib/plan-first-payment";
+import { formatReferralDiscount } from "@/lib/platform-referral-program";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form";
@@ -75,6 +76,7 @@ function testAvailabilityMessage(availability: ReturnType<typeof payUniStagingPl
 function checkoutErrorMessage(error: string, unresolvedLivePayment: boolean) {
   if (error === "unavailable") return "方案不存在或已停止銷售，請重新整理後再選擇。";
   if (error === "provider_not_configured") return "平台付款服務尚未完成設定，方案尚未啟用，請聯絡客服。";
+  if (error === "price_changed") return "方案金額有變動，沒有建立付款。請看下方最新的金額，確認後再選擇一次方案。";
   if (error === "checkout") return "付款頁建立失敗，方案尚未啟用，請稍後再試。";
   // A21-02: the merchant pressed again for a payment that is still undecided.
   if (error === "confirming") return "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。";
@@ -114,14 +116,11 @@ type PlatformReferralPresentation = {
   status: PlatformReferralClickStatus;
   /** The cookie's click, submitted with the plan form; null when the referral was carried over from an unpaid selection. */
   clickId: string | null;
-  code: string | null;
-  /** Shown only for codes an administrator created; self-serve referrers stay anonymous (m-3). */
-  ownerName: string | null;
   /** Discount on the first plan payment (A21-10); 0 without one. */
   discountBps: number;
 };
 
-const NO_REFERRAL = { clickId: null, code: null, ownerName: null, discountBps: 0 } as const;
+const NO_REFERRAL = { clickId: null, discountBps: 0 } as const;
 
 /**
  * Reads the referral cookie on every visit, not only right after /r/<code>:
@@ -130,7 +129,8 @@ const NO_REFERRAL = { clickId: null, code: null, ownerName: null, discountBps: 0
  * the click's 30-day expiry, the code and the self-referral and first-purchase
  * rules are all checked in the database. The checkout resolves the referral
  * and the discount again the same way (resolvePlatformReferralClick,
- * platformReferralDiscountBps), so the price shown here is the price charged.
+ * platformReferralDiscountBps) and only starts a payment of the amount shown
+ * here (plan-first-payment.ts). The referrer is never named (m-3).
  */
 async function loadPlatformReferralPresentation(
   session: { userId: string | undefined; vendorId: string },
@@ -146,52 +146,34 @@ async function loadPlatformReferralPresentation(
     status,
     clickId: carried ? null : click.id,
     discountBps: await platformReferralDiscountBps(getDb(), { click, now, store: false }),
-    code: click.referralCode.code,
-    ownerName: click.referralCode.selfServeOwnerUserId ? null : click.referralCode.owner.name,
   };
 }
 
-function unrecordedReferralMessage(status: PlatformReferralClickStatus) {
+/** What the merchant should know about the referral link they used; null when there is nothing to say. */
+function referralMessage({ status, discountBps }: PlatformReferralPresentation) {
   switch (status) {
-    case "expired": return "推薦連結已過期或已停用，未記錄推薦人。";
-    case "ineligible": return "你的商家已經付費使用過平台方案，或已經有推薦紀錄。推薦只算第一次購買，這次不會記錄推薦人，方案可以照常選購。";
-    case "used": return "這個推薦連結已經用在另一筆購買，未記錄推薦人。";
-    default: return "未記錄推薦人。";
+    case "recorded": return `你是透過朋友的推薦連結來的。${discountBps > 0 ? "第一次購買的第一期有折扣。" : ""}`;
+    case "self": return "這是你自己（或你的商家負責帳務的成員）的推薦連結。自己購買方案不算推薦，方案可以照常選購。";
+    case "expired": return "推薦連結已過期或已停用。要使用推薦，請再點一次朋友給你的推薦連結。";
+    case "ineligible": return "推薦只算第一次購買。你的商家已經買過平台方案，方案可以照常選購。";
+    case "used": return "這個推薦連結已經用在另一筆購買。要使用推薦，請再點一次朋友給你的推薦連結。";
+    default: return null;
   }
 }
 
-function PlatformReferralAttributionCard({ presentation }: { presentation: PlatformReferralPresentation }) {
-  return (
-    <Card className="mb-4 border-violet-200 bg-violet-50/60">
-      <p className="text-sm font-semibold text-violet-950">平台推薦歸因</p>
-      {presentation.status === "recorded" ? (
-        <dl className="mt-2 grid gap-1 text-sm text-violet-900 sm:grid-cols-3">
-          <div><dt className="text-xs text-violet-700">推薦人 ID</dt><dd className="font-semibold">{presentation.code}</dd></div>
-          <div><dt className="text-xs text-violet-700">推薦人名稱</dt><dd className="font-semibold">{presentation.ownerName ?? "透過推薦連結"}</dd></div>
-          <div><dt className="text-xs text-violet-700">歸因狀態</dt><dd className="font-semibold">已記錄</dd></div>
-        </dl>
-      ) : presentation.status === "self" ? (
-        <p className="mt-1 text-sm text-violet-900">這是你自己（或你的商家負責帳務的成員）的推薦連結。自己購買方案不算推薦，不會記錄推薦人，方案可以照常選購。</p>
-      ) : presentation.status === "ineligible" || presentation.status === "used" ? (
-        <p className="mt-1 text-sm text-violet-900">{unrecordedReferralMessage(presentation.status)}</p>
-      ) : (
-        <>
-          <p className="mt-1 text-sm text-violet-900">{unrecordedReferralMessage(presentation.status)}</p>
-          <p className="mt-1 text-xs text-violet-800">若要歸給推薦人，請重新點擊推薦人提供的官方連結；也可以向推薦人索取推薦人 ID 或請他重新傳送連結。</p>
-        </>
-      )}
-      <p className="mt-2 border-t border-violet-200 pt-2 text-xs text-violet-800">
-        推薦佣金規則：商家第一次購買付費方案並付款後開始計算，之後每月付月費，或換方案付款，也會計算；已付費過的商家不算新的推薦，退款／拒付依帳目回沖。
-      </p>
-    </Card>
-  );
+function ReferralNotice({ presentation }: { presentation: PlatformReferralPresentation }) {
+  const message = referralMessage(presentation);
+  return message ? <p className="mb-4 rounded-lg border border-violet-200 bg-violet-50 px-4 py-3 text-sm text-violet-950">{message}</p> : null;
+}
+
+/** The Sandbox test plan has a fixed price (platform-plan-checkout.ts). */
+function planDiscountBps(plan: BillingPlan, presentation: PlatformReferralPresentation) {
+  return plan.id === WP4_SANDBOX_FIXTURE.planId ? 0 : presentation.discountBps;
 }
 
 /** "第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480"; nothing without a discount. */
 function FirstPaymentDiscount({ plan, discountBps }: { plan: Pick<BillingPlan, "isActive" | "monthlyPriceCents">; discountBps: number }) {
-  // Test plans have fixed prices (platform-plan-checkout.ts).
-  if (discountBps <= 0 || !plan.isActive || plan.monthlyPriceCents <= 0) return null;
-  const discountedCents = referralDiscountedPriceCents(plan.monthlyPriceCents, discountBps);
+  const discountedCents = firstPaymentCents(plan, discountBps);
   if (discountedCents === plan.monthlyPriceCents) return null;
   const listPrice = formatPlanCurrency(plan.monthlyPriceCents);
   return (
@@ -367,7 +349,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
             : "請先核對原付款結果；系統會保留紀錄，不會自動取消、重送或建立替代付款。"}
         </p>
       ) : null}
-      <PlatformReferralAttributionCard presentation={referralPresentation} />
+      <ReferralNotice presentation={referralPresentation} />
       <div className="grid gap-4 lg:grid-cols-3">
         {visible.plans.map((plan) => (
           <Card key={plan.id} className="grid gap-4 bg-gradient-to-br from-white to-slate-50">
@@ -379,7 +361,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <Badge tone={plan.isActive ? "blue" : "gray"}>{plan.isActive ? plan.code : plan.code.replace("staging-payuni-", "")}</Badge>
             </div>
             <p className="text-3xl font-bold text-slate-950">{formatPlanCurrency(plan.monthlyPriceCents)}</p>
-            {currentSubscription?.planId === plan.id ? null : <FirstPaymentDiscount plan={plan} discountBps={plan.id === WP4_SANDBOX_FIXTURE.planId ? 0 : referralPresentation.discountBps} />}
+            {currentSubscription?.planId === plan.id ? null : <FirstPaymentDiscount plan={plan} discountBps={planDiscountBps(plan, referralPresentation)} />}
             <div className="grid gap-2 text-sm text-slate-600">
               <PlanRow label="內含播放" value={`${Math.round(plan.includedStreamMinutes / 60).toLocaleString()} 小時 / 月`} />
               <PlanRow label="內含活動" value={`${plan.includedEvents.toLocaleString()} 場 / 月`} />
@@ -400,6 +382,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <BillingPlanCheckoutForm
                 csrfToken={csrfToken}
                 planId={plan.id}
+                firstPaymentCents={firstPaymentCents(plan, planDiscountBps(plan, referralPresentation))}
                 referralClickId={referralPresentation.clickId}
                 label={currentSubscription ? "變更方案" : "選擇方案"}
               />

@@ -22,6 +22,8 @@ import {
   resolvePlatformReferralClick,
 } from "@/lib/platform-referral";
 import { referralDiscountedPriceCents } from "@/lib/platform-referral-program";
+import { SHOWN_FIRST_PAYMENT_FIELD, sawFirstPayment } from "@/lib/plan-first-payment";
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 import { wp4SourceBoundTransactionMetadata } from "@/lib/wp4-source-bound-transaction";
 import { withPaymentOrderNumberRetry } from "@/lib/payment-order-number";
 import {
@@ -300,10 +302,6 @@ function nextMonthlyReset(now: Date) {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 }
 
-function isSerializationConflict(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "P2034";
-}
-
 function checkoutSessionMetadata(session: CheckoutSessionResult) {
   return {
     provider: session.provider,
@@ -483,6 +481,10 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           plan, referralClickId, buyer, now: selectedAt, fixedPrice: [!plan.isActive, stagingLivePlan, syntheticPermit].some(Boolean),
         });
 
+        // Before anything is written: an older checkout stays as it is until
+        // the merchant confirms the new amount on the plan page.
+        if (!sawFirstPayment(formData.get(SHOWN_FIRST_PAYMENT_FIELD), pricing)) return { outcome: "price_changed" as const };
+
         if (requiresPayment) {
           const existing = await existingPlanCheckout(tx, { plan, pricing, buyer, now: selectedAt, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
           if (existing) return existing;
@@ -618,6 +620,9 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
       if (result.outcome === "current") {
         return { kind: "redirect", path: "/billing/plans?status=current" };
       }
+      if (result.outcome === "price_changed") {
+        return { kind: "redirect", path: "/billing/plans?error=price_changed" };
+      }
       if (result.outcome === "conflict") {
         return { kind: "redirect", path: "/billing/plans?error=conflict" };
       }
@@ -701,7 +706,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         checkoutSession: checkoutSessionMetadata(checkoutSession),
       };
     } catch (error) {
-      if (!isSerializationConflict(error)) {
+      // Also a raw query aborted by the database (P2010 with SQLSTATE 40001), such as the referrer's merchant count.
+      if (!isRetryableTransactionConflict(error)) {
         throw error;
       }
       if (attempt === PLAN_CHANGE_MAX_ATTEMPTS) {

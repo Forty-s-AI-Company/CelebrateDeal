@@ -44,7 +44,7 @@ async function changeTerms(
 ) {
   const ownerUserId = text(formData, "ownerUserId");
   const expectedTermsId = text(formData, "expectedTermsId");
-  if (!ownerUserId || ownerUserId.length > 64 || expectedTermsId.length > 64) redirect(platformReferrersHref(list, { error: "not_referrer" }));
+  if (!ownerUserId || ownerUserId.length > 64 || expectedTermsId.length > 64) redirect(platformReferrersHref(list, { error: "not_referrer" }), "replace");
 
   try {
     await getDb().$transaction(async (tx) => {
@@ -63,13 +63,13 @@ async function changeTerms(
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
-    if (error instanceof PlatformReferralTermsError) redirect(platformReferrersHref(list, { error: error.code }));
+    if (error instanceof PlatformReferralTermsError) redirect(platformReferrersHref(list, { error: error.code }), "replace");
     if (isRetryableTransactionConflict(error) || (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2025"].includes(error.code))) {
-      redirect(platformReferrersHref(list, { error: "conflict" }));
+      redirect(platformReferrersHref(list, { error: "conflict" }), "replace");
     }
     throw error;
   }
-  redirect(platformReferrersHref(list, { status: action === "set_platform_referral_terms" ? "terms_set" : "terms_ended" }));
+  redirect(platformReferrersHref(list, { status: action === "set_platform_referral_terms" ? "terms_set" : "terms_ended" }), "replace");
 }
 
 /** Agrees rates with one referrer: the discount applies at once, the commission rate from next month. */

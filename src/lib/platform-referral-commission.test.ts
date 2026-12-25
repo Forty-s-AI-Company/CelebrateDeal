@@ -31,6 +31,7 @@ const db = {
   platformReferralVendorStop: { findUnique: mocks.stopFindUnique },
   platformReferralPayout: { findUnique: vi.fn(async () => null) },
   paymentTransaction: { findFirst: mocks.paymentFindFirst },
+  vendorSubscription: { findFirst: vi.fn(async () => null) },
 };
 
 import {

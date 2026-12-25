@@ -38,11 +38,12 @@ describe("F-083 表單送出按鈕", () => {
 describe("BillingPlanCheckoutForm", () => {
   it("renders an enabled, non-busy submit button inside the native POST form", () => {
     const markup = renderToStaticMarkup(
-      <BillingPlanCheckoutForm csrfToken="t" planId="plan_1" label="選擇此方案" />,
+      <BillingPlanCheckoutForm csrfToken="t" planId="plan_1" firstPaymentCents={94_100} label="選擇此方案" />,
     );
     expect(markup).toContain('action="/api/billing/plans/select"');
     expect(markup).toContain('method="post"');
     expect(markup).toContain('name="planId"');
+    expect(markup).toContain('name="shownFirstPaymentCents" value="94100"');
     expect(markup).toContain("選擇此方案");
     expect(markup).toContain('aria-busy="false"');
     expect(markup).toContain(`aria-disabled="false"`);

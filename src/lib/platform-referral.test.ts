@@ -200,13 +200,13 @@ describe("platform referral attribution boundary", () => {
   });
 
   it("takes over a click kept by another vendor's failed checkout, releasing exactly that attribution (A20-03)", async () => {
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "payment_failed", plan: { monthlyPriceCents: 99_000 } } } }));
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { discountBpsSnapshot: 0, subscription: { vendorId: "vendor-other", status: "payment_failed", plan: { monthlyPriceCents: 99_000 } } } }));
 
     await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-4", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
 
     expect(db.platformReferralAttribution.deleteMany.mock.calls).toEqual([
       [{ where: { subscriptionId: { not: "subscription-4" }, subscription: { vendorId: "vendor-buyer", ...NOT_PURCHASED } } }],
-      [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: "payment_failed" } } }],
+      [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: { in: ["payment_failed", "payment_superseded"] } } } }],
     ]);
   });
 

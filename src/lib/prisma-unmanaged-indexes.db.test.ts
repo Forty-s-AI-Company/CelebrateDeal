@@ -68,6 +68,8 @@ function expectedIndexDefinitions(schema: string): Record<string, string> {
       `CREATE INDEX "PaymentTransaction_vendorId_sourceLiveId_paid_idx" ON ${schema}."PaymentTransaction" USING btree ("vendorId", ((metadata ->> 'sourceLiveId'::text))) WHERE (status = 'paid'::text)`,
     // Platform referral renewals: a vendor is referred once, on its first plan
     // payment; renewal commissions are not limited by these two indexes.
+    PlatformReferralCommission_active_vendor_month_key:
+      `CREATE UNIQUE INDEX "PlatformReferralCommission_active_vendor_month_key" ON ${schema}."PlatformReferralCommission" USING btree ("vendorId", "serviceMonthKey") WHERE (status <> 'void'::text)`,
     PlatformReferralCommission_first_payment_subscription_key:
       `CREATE UNIQUE INDEX "PlatformReferralCommission_first_payment_subscription_key" ON ${schema}."PlatformReferralCommission" USING btree ("subscriptionId") WHERE (kind = 'first_payment'::text)`,
     PlatformReferralCommission_first_payment_vendor_key:

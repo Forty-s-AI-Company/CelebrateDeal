@@ -34,8 +34,9 @@
 -- No row is updated. lock_timeout 5s bounds each wait; a timeout rolls the
 -- whole migration back and it can run again.
 --
--- Forward-only and additive. Older code keeps working on this schema: its
--- attribution inserts get the defaults and it only writes the old kinds.
+-- Forward-only. Older code keeps working on this schema: its attribution
+-- inserts get the defaults, it only writes the old kinds, and the narrower
+-- unique index refuses nothing it could write before.
 DO $$
 BEGIN
   PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
@@ -112,6 +113,14 @@ ALTER TABLE "PlatformReferralCommission"
     OR ("kind" = 'renewal' AND "invoiceId" IS NOT NULL)
     OR ("kind" = 'plan_change' AND "invoiceId" IS NULL)
   );
+
+-- One commission in force per vendor and month: a void one (refunded in full,
+-- chargeback lost) no longer holds its month, so a plan bought again in that
+-- month earns. Prisma cannot express the condition: registered in
+-- scripts/prisma-drift-allowlist.json.
+DROP INDEX "PlatformReferralCommission_vendorId_serviceMonthKey_key";
+CREATE UNIQUE INDEX "PlatformReferralCommission_active_vendor_month_key"
+  ON "PlatformReferralCommission"("vendorId", "serviceMonthKey") WHERE ("status" <> 'void');
 
 -- CreateIndex
 CREATE UNIQUE INDEX "PlatformReferralMonthlyTier_ownerUserId_monthKey_key" ON "PlatformReferralMonthlyTier"("ownerUserId", "monthKey");

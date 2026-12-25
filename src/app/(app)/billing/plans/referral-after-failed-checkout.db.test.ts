@@ -113,6 +113,12 @@ async function createReferrer(label = "referrer") {
   return { user, code };
 }
 
+/** A code made by an administrator gives no discount, so another store may still take its click over (A21-10 MINOR-2). */
+async function createAdminReferrer() {
+  const user = await createUser("admin-code");
+  return { user, code: await db.platformReferralCode.create({ data: { ownerUserId: user.id, code: `retry-admin-${randomUUID()}`, commissionRateBps: 1_500 } }) };
+}
+
 async function createPlan(monthlyPriceCents = PRICE_CENTS) {
   const plan = await db.billingPlan.create({ data: { code: `retry-${randomUUID()}`, name: "Retry plan", monthlyPriceCents, includedStreamMinutes: 60 } });
   planIds.push(plan.id);
@@ -149,9 +155,11 @@ const offeredClickId = (html: string) => /name="platformReferralClickId" value="
 
 /** Submits the plan form with the click id the plan page offered (or the one given). */
 async function choosePlan(browser: Browser, planId: string, formClickId?: string | null) {
-  const clickId = formClickId === undefined ? offeredClickId(await planPage(browser)) : formClickId;
+  const html = await planPage(browser);
+  const clickId = formClickId === undefined ? offeredClickId(html) : formClickId;
   const form = new FormData();
   form.set("planId", planId);
+  form.set("shownFirstPaymentCents", new RegExp(`name="planId" value="${planId}"/><input type="hidden" name="shownFirstPaymentCents" value="(\\d+)"`, "u").exec(html)?.[1] ?? "");
   if (clickId) form.set("platformReferralClickId", clickId);
   return browsers.run(browser, async () => {
     try {
@@ -336,7 +344,7 @@ describe("the last valid click before paying still decides (PostgreSQL, A20-03)"
 
 describe("one click earns from one store only (PostgreSQL, A20-03)", () => {
   it("lets another store on the same browser use a failed checkout's click; the first store's referral is released", async () => {
-    const referrer = await createReferrer();
+    const referrer = await createAdminReferrer();
     const plan = await createPlan();
     const storeA = await createStore("a");
     const clickId = await clickLink(storeA.browser, referrer.code.code);
@@ -362,7 +370,7 @@ describe("one click earns from one store only (PostgreSQL, A20-03)", () => {
   });
 
   it("gives the click back when the second store fails too, and never once a store paid with it", async () => {
-    const referrer = await createReferrer();
+    const referrer = await createAdminReferrer();
     const plan = await createPlan();
     const storeA = await createStore("a");
     const clickId = await clickLink(storeA.browser, referrer.code.code);
@@ -559,6 +567,11 @@ describe("failure, retry and payment at the same time (PostgreSQL, A20-03)", () 
 
       // Whatever checkout is still open then gets paid. (The first one may have
       // been paid after a retry replaced it: that payment earns nothing.)
+      // When one retry got the first checkout back just before its failure
+      // arrived and the other was asked to try again, nothing is open: the
+      // buyer chooses once more.
+      const undecided = { where: { vendorId: store.vendor.id, status: { in: ["pending_payment", "active"] } } };
+      if (await db.vendorSubscription.count(undecided) === 0) checkoutId(await choosePlan(store.browser, plan.id, clickId));
       const open = await db.vendorSubscription.findFirst({ where: { vendorId: store.vendor.id, status: "pending_payment" } });
       if (open) {
         const payment = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: store.vendor.id, metadata: { path: ["platformSubscriptionId"], equals: open.id } } });
@@ -570,7 +583,7 @@ describe("failure, retry and payment at the same time (PostgreSQL, A20-03)", () 
   });
 
   it.each([1, 2, 3, 4])("gives a failed checkout's click to exactly one store when both choose a plan at once (round %i)", async () => {
-    const referrer = await createReferrer();
+    const referrer = await createAdminReferrer();
     const plan = await createPlan();
     const storeA = await createStore("a");
     const clickId = await clickLink(storeA.browser, referrer.code.code);
