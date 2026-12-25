@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import * as Sentry from "@sentry/nextjs";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
@@ -24,6 +25,16 @@ export function isUnprovableLegacyPayUniPaidEvent(event: { provider: string; eve
 }
 
 const WEBHOOK_RETRY_LEASE_MS = 1000 * 60 * 10;
+
+/**
+ * A21-04: no new event starts this long after the job's request began. The
+ * route may run 300 s; one event needs at most about 45 s (three Serializable
+ * attempts of 15 s), so the last one started still ends inside the request
+ * instead of being cut off and waiting for its lease to expire.
+ */
+export const WEBHOOK_RETRY_DEADLINE_MS = 240_000;
+
+const utcTimestamp = (value: Date) => Prisma.sql`(${value.toISOString()}::timestamptz AT TIME ZONE 'UTC')`;
 
 function nextRetryDate() {
   return new Date(Date.now() + 1000 * 60 * 15);
@@ -459,45 +470,78 @@ export async function retryWebhookEvent(eventId: string, actorLabel = "job:webho
   }
 }
 
-export async function processDueWebhookRetries(limit = 20) {
-  const db = getDb();
-  const now = new Date();
+type DueWebhookRetry = { id: string; status: string; retryCount: number; updatedAt: Date };
+
+/**
+ * The events one run takes, shared across merchants (A21-04, same method as
+ * payment-paid-automation-catchup.ts): every merchant's most urgent event
+ * comes before any merchant's second, so one merchant with hundreds of failures
+ * no longer delays another merchant's paid orders. An event gets its `vendorId`
+ * only once it is processed, so a failed one is attributed through the payment
+ * with its (provider, order number), which is unique; this decides the turn
+ * only, the processing resolves the merchant itself. Events without a known
+ * payment share one turn. Within a merchant the order is unchanged: claims with an
+ * expired lease first (oldest claim first), then due failures by `nextRetryAt`.
+ */
+function findDueWebhookRetries(db: ReturnType<typeof getDb>, now: Date, limit: number) {
   const leaseCutoff = new Date(now.getTime() - WEBHOOK_RETRY_LEASE_MS);
-  const staleRetryingEvents = await db.webhookEvent.findMany({
-    where: {
-      status: "retrying",
-      updatedAt: { lte: leaseCutoff },
-    },
-    orderBy: { updatedAt: "asc" },
-    take: limit,
-  });
+  return db.$queryRaw<DueWebhookRetry[]>(Prisma.sql`
+    WITH "due" AS (
+      SELECT w."id", COALESCE(w."vendorId", p."vendorId") AS "vendorId", w."status", w."retryCount", w."updatedAt",
+             CASE WHEN w."status" = 'retrying' THEN 0 ELSE 1 END AS "kind",
+             CASE WHEN w."status" = 'retrying' THEN w."updatedAt" ELSE w."nextRetryAt" END AS "dueAt"
+      FROM "WebhookEvent" w
+      LEFT JOIN "PaymentTransaction" p
+        ON p."providerName" = w."provider"
+       AND p."orderNumber" = COALESCE(w."payload"->'normalized'->>'orderNumber', w."payload"->>'orderNumber')
+      WHERE (w."status" = 'retrying' AND w."updatedAt" <= ${utcTimestamp(leaseCutoff)})
+         OR (w."status" = 'failed' AND w."nextRetryAt" <= ${utcTimestamp(now)})
+    ),
+    "ranked" AS (
+      SELECT d.*, ROW_NUMBER() OVER (PARTITION BY d."vendorId" ORDER BY d."kind", d."dueAt", d."id") AS "vendorRank"
+      FROM "due" d
+    )
+    SELECT "id", "status", "retryCount", "updatedAt"
+    FROM "ranked"
+    WHERE "vendorRank" <= ${limit}
+    ORDER BY "vendorRank", "kind", "dueAt", "id"
+    LIMIT ${limit}
+  `);
+}
 
+/**
+ * One event through the unchanged claim, lease and attempt rules. A failed
+ * event is taken only as it was listed: when an overlapping run has already
+ * tried it (and it failed again), it is due later, not a second time now.
+ */
+async function runDueWebhookRetry(due: DueWebhookRetry, now: Date) {
+  if (due.status !== "retrying") return retryWebhookEvent(due.id, undefined, { retryCount: due.retryCount, updatedAt: due.updatedAt });
+  const event = await getDb().webhookEvent.findUnique({ where: { id: due.id } });
+  // Read again: an event another worker finished or took meanwhile is left alone.
+  return event ? recoverStaleWebhookRetryClaim(event, now) : { status: "missing" as const };
+}
+
+/**
+ * One run: at most `limit` events, and none started after `deadlineAt` (epoch
+ * ms). What is left keeps its state and is due again in the next run;
+ * `onDeadline` is told how many of this run's events that is.
+ */
+export async function processDueWebhookRetries(limit = 20, options: { deadlineAt?: number; onDeadline?: (left: number) => void } = {}) {
+  const now = new Date();
+  const deadlineAt = options.deadlineAt ?? now.getTime() + WEBHOOK_RETRY_DEADLINE_MS;
   const results = [];
-  for (const event of staleRetryingEvents) {
-    const result = await recoverStaleWebhookRetryClaim(event, now);
-    results.push({ eventId: event.id, status: result.status, inventoryUnavailable: false });
-  }
-
-  const remaining = Math.max(0, limit - results.length);
-  if (remaining === 0) return results;
-
-  const events = await db.webhookEvent.findMany({
-    where: {
-      status: "failed",
-      nextRetryAt: { lte: now },
-    },
-    orderBy: { nextRetryAt: "asc" },
-    take: remaining,
-  });
-
-  for (const event of events) {
-    const result = await retryWebhookEvent(event.id);
+  const dueEvents = await findDueWebhookRetries(getDb(), now, limit);
+  for (const [index, due] of dueEvents.entries()) {
+    if (Date.now() >= deadlineAt) {
+      options.onDeadline?.(dueEvents.length - index);
+      break;
+    }
+    const result = await runDueWebhookRetry(due, now);
     results.push({
-      eventId: event.id,
+      eventId: due.id,
       status: result.status,
       inventoryUnavailable: "inventoryUnavailable" in result && result.inventoryUnavailable === true,
     });
   }
-
   return results;
 }

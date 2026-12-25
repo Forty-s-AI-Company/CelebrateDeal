@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireVendorManager: vi.fn(),
   affiliateFindFirst: vi.fn(),
+  ledgerAggregate: vi.fn(),
   notFound: vi.fn(() => { throw new Error("not-found"); }),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorManager: mocks.requireVendorManager }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ affiliate: { findFirst: mocks.affiliateFindFirst } }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ affiliate: { findFirst: mocks.affiliateFindFirst }, affiliateCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate } }) }));
 vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
 
 import AffiliateDetailPage from "./page";
@@ -60,6 +61,18 @@ describe("/affiliates/[id] route", () => {
     expect(html).toContain("ORDER-SYNTHETIC");
     expect(html).toContain("已轉換");
     expect(html).toContain("未轉換");
+  });
+
+  it("keeps the unpaid commission visible once the partner is switched off (A21-04)", async () => {
+    mocks.affiliateFindFirst.mockResolvedValue({ ...affiliate, isActive: false });
+    mocks.ledgerAggregate.mockResolvedValue({ _sum: { amountCents: 123_400 } });
+
+    const html = renderToStaticMarkup(await AffiliateDetailPage({ params: Promise.resolve({ id: affiliate.id }) }));
+
+    expect(mocks.ledgerAggregate).toHaveBeenCalledWith(expect.objectContaining({
+      where: { vendorId: "vendor-1", commission: { vendorId: "vendor-1", affiliateId: affiliate.id, status: { in: ["pending", "approved", "locked"] } } },
+    }));
+    expect(html).toContain("已停用，但仍未結清：這位夥伴還有 NT$1,234 佣金未付。");
   });
 
   it("fails closed through notFound for a missing or cross-tenant partner", async () => {

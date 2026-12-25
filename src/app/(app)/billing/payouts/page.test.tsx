@@ -19,6 +19,7 @@ vi.mock("@/components/csrf-field", () => ({
 }));
 vi.mock("./actions", () => ({ saveVendorPayoutAccountAction: vi.fn() }));
 
+import { formatCancelledPayoutNote } from "@/lib/payout-state";
 import BillingPayoutsPage from "./page";
 
 const currentVendor = { id: "vendor-current" };
@@ -106,6 +107,20 @@ describe("/billing/payouts route", () => {
     expect(html).not.toContain("0987654321");
     expect(html).not.toContain("$300");
     expect(html).not.toContain("其他商家結算失敗");
+  });
+
+  it("leaves a cancelled payout out of the count, the total and the open work, and says another batch pays it (A21-04)", async () => {
+    const [current] = batch.items;
+    mocks.findMany.mockResolvedValue([{ ...batch, items: [
+      { ...current, id: "paid", status: "paid", payoutAmountCents: 30000 },
+      { ...current, id: "cancelled", status: "cancelled", payoutAmountCents: 70000, failReason: formatCancelledPayoutNote({ settlementId: "settlement-old", monthKey: "2026-06", bankReason: "帳號錯誤", cancelReason: "內部備註" }) },
+    ] }]);
+    const html = renderToStaticMarkup(await BillingPayoutsPage({}));
+    expect(html).toMatch(/批次日 [^<]* · 1 筆 · NT\$300</u);
+    expect(html).toContain('text-orange-700">0</p>');
+    expect(html).toContain("帳號錯誤（原 2026-06 月結，已取消，改由其他批次出款）");
+    expect(html).not.toContain("內部備註");
+    expect(html).not.toContain("settlement-old");
   });
 
   it("scopes the payout account read to the session vendor and shows only masked values", async () => {

@@ -293,7 +293,7 @@ export default async function AdminBillingDashboardPage({
             <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
               <tr>
                 <th className="px-4 py-3">付款服務</th>
-                <th className="px-4 py-3">Event</th>
+                <th className="px-4 py-3">事件</th>
                 <th className="px-4 py-3">商家</th>
                 <th className="px-4 py-3">狀態</th>
                 <th className="px-4 py-3">錯誤</th>
@@ -313,7 +313,7 @@ export default async function AdminBillingDashboardPage({
                   <td className="px-4 py-3"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
                   <td className="px-4 py-3 text-slate-500">
                     {event.errorMessage ?? "-"}
-                    {event.nextRetryAt ? <p className="mt-1 text-xs">next {formatDateTime(event.nextRetryAt)}</p> : null}
+                    {event.nextRetryAt ? <p className="mt-1 text-xs">下次重試 {formatDateTime(event.nextRetryAt)}</p> : null}
                   </td>
                   <td className="px-4 py-3 text-slate-500">{formatDateTime(event.createdAt)}</td>
                   <td className="px-4 py-3">
@@ -321,7 +321,7 @@ export default async function AdminBillingDashboardPage({
                       <form action={retryWebhookEventAction}>
                         <CsrfField />
                         <input type="hidden" name="id" value={event.id} />
-                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">Retry</FormSubmitButton>
+                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">重試</FormSubmitButton>
                       </form>
                     ) : (
                       <span className="text-xs text-slate-500">-</span>

@@ -68,7 +68,7 @@ describe("/admin/billing/webhooks route", () => {
     expect(html).toContain("系統通知對帳中心");
     expect(html).toContain("payuni");
     expect(html).toContain("synthetic validation failure");
-    expect(html).toContain("Retry");
+    expect(html).toContain(">重試次數<");
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(1);
     expect(html).toContain('aria-disabled="false"');
     expect(html).toContain("查看");
@@ -141,7 +141,7 @@ describe("/admin/billing/webhooks route", () => {
     const html = renderToStaticMarkup(await AdminBillingWebhooksPage({}));
 
     expect(html).toContain(">0<");
-    expect(html).toContain("Retry Queue");
+    expect(html).toContain("等待重試");
     expect(html).not.toContain("event-failed");
     expect(html).not.toContain("raw-provider-secret");
   });

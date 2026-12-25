@@ -97,7 +97,10 @@ vi.mock("@/lib/db", () => ({
     payoutItem: {
       create: database.payoutItem.create.bind(database.payoutItem),
       findUnique: database.payoutItem.findUnique.bind(database.payoutItem),
+      // A21-04: batch creation first reads whether the bank returned a payout from this account.
+      findMany: database.payoutItem.findMany.bind(database.payoutItem),
     },
+    paymentAccount: { findMany: database.paymentAccount.findMany.bind(database.paymentAccount) },
     $transaction: database.$transaction.bind(database),
   }),
 }));
