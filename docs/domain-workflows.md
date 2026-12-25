@@ -747,7 +747,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 
 以前月結與排程只看「目前 `active`」的訂閱。商家在月初換方案、或方案款全額退款之後，上個月就算不出月結，平台代收的錢撥不出去（審查 MAJOR-1／2、12-16 金流稽核 M-4）。
 
-- **月份決定方案**：月份 M 的方案是到 M 月底仍有效的訂閱（`startedAt < 月底`，`endedAt` 為空或 `>= 月底`；月底指次月 1 日 00:00 UTC）中 `startedAt` 最新的一筆，只收真的啟用過的 `active`、`ended`。`pending_payment`／`payment_failed`／`payment_superseded` 沒啟用過，`payment_refunded` 已全額退款，都不算。系統只有兩處會寫 `ended`（方案付款入帳、改選免費方案），都是把原本 `active` 的訂閱換成新方案。條件只寫在 `src/lib/settlement-plan.ts`，月結計算、排程、鎖定檢查、兩個月結頁與找漏腳本都用它，不可以另寫一份。
+- **月份決定方案**：月份 M 的方案是到 M 月底仍有效的訂閱（`startedAt < 月底`，`endedAt` 為空或 `>= 月底`；月底指次月 1 日 00:00 UTC）中 `startedAt` 最新的一筆，只收真的啟用過的 `active`、`ended`。`pending_payment`／`payment_failed`／`payment_superseded` 沒啟用過，`payment_refunded` 已全額退款，都不算。系統有三處會寫 `ended`，都只結束原本 `active` 的訂閱：方案付款入帳與改選免費方案會在同一交易換成新方案；平台管理員結束封測方案（`endBetaPlan`，A21-05）沒有接續的方案，規則仍成立——封測涵蓋到月底的月份算封測方案（費用全是 0），月中結束的那個月沒有方案，買家款照常月結撥款、不開帳單。條件只寫在 `src/lib/settlement-plan.ts`，月結計算、排程、鎖定檢查、兩個月結頁與找漏腳本都用它，不可以另寫一份。
 - **換方案的月份**只有一張帳單，用月底時的方案。月份結束後才換方案，那個月仍用舊方案。
 - **月中換方案、新方案又全額退款**：那個月沒有方案，不開月費帳單，買家款照常撥。舊方案在月中就結束了，不會因為新方案退款而被當成整個月的方案來收費（第二輪複查 MAJOR-1）。
 - **方案首期款全額退款（決策，2026-12-25）**：退掉的是開通時那一筆，但該訂閱之後在任何月份都不再算方案。退款前已開的帳單照常要付，系統不作廢也不改金額；退款時還沒開帳單的月份不補收月費。因此重新產生已開帳單的月份時，月結的月費會是 0，帳單仍是原金額，這是預期的，不影響撥款；要不要改帳單由財務另外處理。
@@ -934,6 +934,19 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - AuditLog：`download_registrations_csv`／`download_customers_csv`／`download_orders_csv`，`after` 只有 `rowCount` 與篩選條件；搜尋文字只記「有沒有用」。
 - 不匯出付款方式、卡號片段、交易細節與內部 id；日期都是台灣時間。
 - 只在結帳留下資料、沒有報名的買家不在學員匯出內，請用訂單匯出。
+
+### 封測方案（O-22，A21-05，2026-12-25）
+
+沒有方案的商家（沒有 `active` 的 `VendorSubscription`，`VendorUsageLimit` 沒有資料或上限為 0）直播分鐘**不設上限**，費用由平台負擔。封測期間商家不能自己結帳，所以由平台管理員在 `/admin/vendor-features` 逐家套用。
+
+- **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 90,000 分鐘），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
+- **權限**：與封測模組授權相同：CSRF → 平台財務管理員 → 15 分鐘內 MFA。表單只送商家 ID（結束時加原因），方案、額度與金額都由伺服器決定。
+- **套用**（`applyBetaPlan`，`src/lib/beta-plan-admin.ts`，一個 Serializable 交易）：建立 `active` 訂閱（`platform`、帳單日 5）、寫入額度與 `entitlementStatus: "active"`、下個月 1 日（UTC）重設、寫稽核 `apply_beta_plan`。本月已用量保留；只有 `resetAt` 已過期的舊 `streamMinutesUsed` 歸零，避免上一期的數字因為重設日往後移又被算進本月。
+- **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。
+- **結束**（`endBetaPlan`）：必填原因（只進稽核 `end_beta_plan`），訂閱改 `ended`，額度回到沒有方案（全部為 0、不設上限）。只對 `beta-growth` 有效。結束後有買家款的月份仍照常月結、撥款，不收方案費用：月中結束的那個月沒有方案，不開帳單；月份過完、排程日前才結束的，上個月仍算封測方案（0 元帳單）。規則見「月結用哪個方案、沒有方案時怎麼算（A20-11 第二輪）」，不必先月結才能結束。
+- **收費與推薦**：月底仍是封測方案的月份，月結照常產生，但月費、超額、金流月費與管理費都是 0。月中改買付費方案的月份依月底的付費方案計算（封測涵蓋過的月份不收超額費，另由 A21-01 處理）。封測方案不是「第一次購買」，之後透過推薦連結買付費方案，推薦人仍有佣金。
+- **畫面**：每家商家的卡片顯示方案、實際生效的每月上限與本月已用（和播放檢查讀同樣的資料：`src/lib/vendor-plan-overview.ts`）；清單上方顯示全部未凍結商家中還沒有方案的家數。
+- 測試：`src/lib/beta-plan-admin.db.test.ts`、`src/app/actions/finance-step-up.db.test.ts`、`src/app/(app)/billing/plans/referral-flow.db.test.ts`、`src/app/admin/vendor-features/page.test.tsx`。
 
 ### 封測合作協議閘門（O-11，2026-11-20）
 

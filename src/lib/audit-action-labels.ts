@@ -59,6 +59,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   vendor_suspended: "凍結商家",
   vendor_suspension_lifted: "解除商家凍結",
   update_vendor_beta_feature_grants: "調整商家封測模組",
+  apply_beta_plan: "套用封測方案",
+  end_beta_plan: "結束封測方案",
   // 付款、退款與對帳
   refund_payment_transaction: "建立退款",
   reconcile_payuni_refund: "退款對帳",
