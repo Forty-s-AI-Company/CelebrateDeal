@@ -104,7 +104,7 @@ export async function roomRegistrationCredit(room: URL, input: CreditScope) {
  * bound now therefore takes the click, so both ways in earn the same.
  */
 export async function registrationClick(input: CreditScope): Promise<
-  { kind: "keep" | "clear" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null }
+  { kind: "keep" } | { kind: "clear" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null }
 > {
   const record = await returningLead(input);
   const credit = record ? await creditFromRecord(record, input) : null;

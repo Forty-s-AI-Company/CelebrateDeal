@@ -179,8 +179,7 @@ async function recordRegistrationClick(request: Request, input: z.infer<typeof A
     quotaPolicy,
   });
   const response = NextResponse.json({ ok: true });
-  if (outcome.kind === "clear") return clearAttribution(request, response);
-  if (outcome.kind === "keep") return response;
+  if (outcome.kind !== "record") return outcome.kind === "clear" ? clearAttribution(request, response) : response;
   const { attribution, affiliateId } = outcome;
   const visitorId = visitorIdFromRequest(request);
   const click = await getDb().affiliateClick.create({
