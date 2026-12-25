@@ -100,8 +100,8 @@ beforeEach(() => {
     transactions.filter((transaction) =>
       transaction.vendorId === where.vendorId &&
       where.status.in.includes(transaction.status) &&
-      transaction.occurredAt >= where.occurredAt.gte &&
-      transaction.occurredAt < where.occurredAt.lt,
+      transaction.occurredAt >= where.OR[1].occurredAt.gte &&
+      transaction.occurredAt < where.OR[1].occurredAt.lt,
     ),
   );
   mocks.refundRecordAggregate.mockImplementation(async ({ where }) => ({
@@ -132,10 +132,11 @@ describe("/billing/usage route", () => {
       where: {
         vendorId: currentVendor.id,
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: {
-          gte: new Date("2026-07-01T00:00:00.000Z"),
-          lt: new Date("2026-08-01T00:00:00.000Z"),
-        },
+        // A20-11: plus the payments an earlier, already locked month handed over to this one.
+        OR: [
+          { settlementMonthKey: "2026-07" },
+          { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } },
+        ],
       },
       orderBy: { occurredAt: "desc" },
     });

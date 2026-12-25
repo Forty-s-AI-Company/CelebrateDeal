@@ -290,10 +290,19 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         commissionRateBps: 1000,
       },
     });
+    // A20-11: only an ended month with the payments it was computed from can be locked.
+    await database.paymentTransaction.create({
+      data: {
+        vendorId: vendor.id, purpose: "buyer_order", providerName: "synthetic", orderNumber: `FIN04-ORDER-${suffix}`, paymentMode: "platform",
+        grossAmountCents: 10_000, gatewayFeeCents: 1_000, netAmountCents: 9_000, currency: "TWD", status: "paid", occurredAt: new Date("2025-11-15T00:00:00.000Z"),
+      },
+    });
     const settlement = await database.settlement.create({
       data: {
         vendorId: vendor.id,
-        monthKey: "2099-11",
+        monthKey: "2025-11",
+        grossRevenueCents: 10_000,
+        paymentGatewayFeeCents: 1_000,
         payoutableAmountCents: 9_000,
         finalPayoutAmountCents: 9_000,
         status: "draft",
@@ -325,7 +334,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         providerName: "synthetic",
         eventIdentity: `fin04-event-${suffix}`,
         amountCents: 750,
-        occurredAt: new Date("2099-11-15T00:00:00.000Z"),
+        occurredAt: new Date("2025-11-15T00:00:00.000Z"),
       },
     });
 

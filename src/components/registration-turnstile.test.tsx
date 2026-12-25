@@ -143,3 +143,25 @@ it("never loads in the webinar editor preview", async () => {
   expect(form.querySelector("[data-registration-turnstile]")).toBeNull();
   expect(loader.rendered).not.toHaveBeenCalled();
 });
+
+describe("the space the human check takes (A20-10)", () => {
+  it("stays out of the form's layout until the widget has something to show", async () => {
+    let resized = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resized = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const form = await mount(allForms[0]![1]());
+    await start(form);
+    const box = form.querySelector<HTMLElement>("[data-registration-turnstile]")!;
+    expect(box.classList.contains("absolute")).toBe(true);
+    let height = 65;
+    Object.defineProperty(box, "offsetHeight", { configurable: true, get: () => height });
+    await act(async () => resized());
+    expect(box.classList.contains("absolute")).toBe(false);
+    height = 0;
+    await act(async () => resized());
+    expect(box.classList.contains("absolute")).toBe(true);
+  });
+});

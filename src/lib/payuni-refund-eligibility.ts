@@ -3,6 +3,7 @@ import type { PaymentTransaction, Prisma } from "@prisma/client";
 import { assertCommerceOrderAcceptsPaymentRefund } from "@/lib/commerce-orders";
 import { courseRefundDistribution } from "@/lib/course-refund-distribution";
 import { merchantAffiliateCalculationForRefund } from "@/lib/merchant-affiliate-refund-scope";
+import { assertInvoiceRefundProjectable } from "@/lib/platform-billing-refund";
 import { assertPlatformSubscriptionRefundProjectable } from "@/lib/platform-subscription-refund";
 import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 
@@ -24,7 +25,7 @@ import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
  * Amounts are the server-validated integers of the request; nothing here
  * reads a client value. A failed rule throws PayUniRefundIneligibleError
  * with a fixed reason; a failing accounting precondition (order, platform
- * subscription, merchant affiliate calculation, course commission ledger)
+ * subscription, merchant invoice, merchant affiliate calculation, course commission ledger)
  * maps to its own reason.
  *
  * Not covered here (they never refuse a refund, or only on data corruption
@@ -41,6 +42,7 @@ export type PayUniRefundIneligibleReason =
   | "fee_exceeds_remaining"
   | "order_not_refundable"
   | "platform_subscription_mismatch"
+  | "invoice_mismatch"
   | "affiliate_calculation_mismatch"
   | "course_allocation_mismatch";
 
@@ -125,6 +127,7 @@ export async function assertPayUniRefundBookable(
     transaction,
     input.refundAmountCents,
   ));
+  await accountingPrecondition("invoice_mismatch", () => assertInvoiceRefundProjectable(tx, transaction));
   const commission = await tx.affiliateCommission.findFirst({
     where: { vendorId: transaction.vendorId, sourceType: "webhook", sourceId: transaction.id },
     select: { merchantCalculationId: true },

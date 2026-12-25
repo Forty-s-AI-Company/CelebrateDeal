@@ -1,9 +1,11 @@
 import { LockKeyhole, WalletCards } from "lucide-react";
+import { LateSettlementPaymentsNote } from "@/components/late-settlement-payments-note";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { readLateSettlementPayments } from "@/lib/late-settlement-payments";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 
@@ -17,11 +19,15 @@ function statusTone(status: string) {
 export default async function BillingSettlementsPage() {
   const { vendor } = await requireVendorFinance("/billing/settlements");
   requireFeatureOrNotFound(vendor, "billing");
-  const settlements = await getDb().settlement.findMany({
-    where: { vendorId: vendor.id },
-    orderBy: [{ monthKey: "desc" }],
-    include: { payoutBatch: true },
-  });
+  const db = getDb();
+  const [settlements, latePaymentsOf] = await Promise.all([
+    db.settlement.findMany({
+      where: { vendorId: vendor.id },
+      orderBy: [{ monthKey: "desc" }],
+      include: { payoutBatch: true },
+    }),
+    readLateSettlementPayments(db, { vendorId: vendor.id }),
+  ]);
 
   const current = settlements[0];
 
@@ -86,6 +92,8 @@ export default async function BillingSettlementsPage() {
                 <Metric label="聯盟管理費" value={ledgerCentsToNumber(settlement.affiliateManagementFeeCents)} />
                 <Metric label="調整金額" value={ledgerCentsToNumber(settlement.adjustmentAmountCents)} />
               </div>
+
+              <LateSettlementPaymentsNote groups={latePaymentsOf(settlement)} />
 
               {settlement.payoutBatch ? (
                 <div className="rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800">

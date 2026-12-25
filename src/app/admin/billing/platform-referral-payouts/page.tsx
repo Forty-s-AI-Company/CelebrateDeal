@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { Search } from "lucide-react";
-import { createPlatformReferralPayoutBatchAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "@/app/actions/platform-referral-payout-actions";
+import { createPlatformReferralPayoutBatchAction, recalculatePlatformReferralPayoutAction, recordPlatformReferralPayoutOutcomeAction, setPlatformReferralCodeActiveAction, setPlatformReferralVendorStopAction } from "@/app/actions/platform-referral-payout-actions";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
@@ -19,6 +19,7 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
+import { listPlatformReferralPayoutDifferences, type PlatformReferralPayoutDifference } from "@/lib/platform-referral-payout";
 import { PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH } from "@/lib/platform-referral-vendor-stop";
 
 /** Newest self-serve codes shown on this page; older ones are still enforced, just not listed. */
@@ -119,7 +120,7 @@ function ReferredVendorListFields({ filters }: { filters: ReferredVendorFilters 
   );
 }
 
-function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<typeof listReferredVendors>>; query: string; feedback: string | null }) {
+function ReferredVendors({ list, query, feedback, failure }: { list: Awaited<ReturnType<typeof listReferredVendors>>; query: string; feedback: string | null; failure: string | null }) {
   const { rows, total, page, pageCount } = list;
   const filters = { query, page };
   return (
@@ -127,6 +128,7 @@ function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<t
       <div className="px-5 pt-5">
         <h2 id={REFERRED_VENDORS_ANCHOR} className="scroll-mt-6 font-semibold text-slate-950">被推薦商家</h2>
         {/* Shown here, not at the top of the page: the redirect goes to this heading. */}
+        {failure ? <p className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{failure}</p> : null}
         {feedback ? <p className="mt-3 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{feedback}</p> : null}
         <p className="mt-1 text-sm text-slate-500">
           透過平台推薦連結選方案的商家，停止中的排最前面，其餘依選方案時間由新到舊；停止中或停止過的商家也會列出，找不到時請用搜尋或換頁。只停一家商家時用這裡，不要停用整組推薦碼：停止後這家商家的第一次付款與每月月費都不再產生推薦佣金，推薦人的其他商家照常。已記帳的佣金與出款不會變動，要取消請走退款或作廢出款。判斷用的是系統建立結帳的時間，不是金流回報的付款時間：恢復後，只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發。還沒第一次付款的商家要特別小心：恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）付款後不會有第一次付款佣金，之後的續費也不會有，等於這次推薦永久不計佣金。未付款的結帳不會自己過期；只有商家改選另一個方案，或舊結帳被金流回報付款失敗後再選方案，才會建立新結帳。新結帳也要符合原本的推薦條件才會記到推薦：商家點推薦連結後 30 天內、推薦碼仍啟用、推薦人帳號仍正常、推薦人不是這家商家的 owner、admin 或 accountant。停止原因只有平台管理員看得到。
@@ -139,19 +141,18 @@ function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<t
       {rows.length === 0 ? (
         <p className="px-5 py-5 text-sm text-slate-500">{query ? "找不到符合的被推薦商家。請換個關鍵字，或清除搜尋條件。" : "還沒有透過平台推薦選方案的商家。"}</p>
       ) : (
-        <table className="mt-4 w-full min-w-[960px] text-sm">
-          <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">商家</th><th className="px-5 py-3">推薦碼</th><th className="px-5 py-3">推薦人 Email</th><th className="px-5 py-3">選方案時間</th><th className="px-5 py-3">推薦佣金</th><th className="px-5 py-3">操作</th></tr></thead>
+        <table className="mt-4 w-full min-w-[720px] text-sm">
+          <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-4 py-3">商家</th><th className="px-4 py-3">推薦碼／推薦人 Email</th><th className="px-4 py-3">選方案時間</th><th className="px-4 py-3">推薦佣金</th><th className="px-4 py-3">操作</th></tr></thead>
           <tbody className="divide-y divide-border">
             {rows.map((row) => {
               const vendor = { id: row.vendorId, name: row.vendorName };
               const stopped = row.stoppedAt !== null && row.resumedAt === null;
               return (
                 <tr key={vendor.id} className="align-top">
-                  <td className="px-5 py-4"><p className="font-semibold text-slate-950">{vendor.name}</p><p className="mt-1 text-xs text-slate-500 [overflow-wrap:anywhere]">{row.vendorSlug}</p></td>
-                  <td className="px-5 py-4 font-mono text-slate-700">{row.codeSnapshot ?? "—"}</td>
-                  <td className="px-5 py-4 text-slate-700">{row.ownerEmail ?? "—"}</td>
-                  <td className="px-5 py-4 text-slate-500">{row.selectedAt ? formatDateTime(row.selectedAt) : "—"}</td>
-                  <td className="px-5 py-4">
+                  <td className="px-4 py-4 [overflow-wrap:anywhere]"><p className="font-semibold text-slate-950">{vendor.name}</p><p className="mt-1 text-xs text-slate-500 [overflow-wrap:anywhere]">{row.vendorSlug}</p></td>
+                  <td className="px-4 py-4 text-slate-700 [overflow-wrap:anywhere]"><p className="font-mono">{row.codeSnapshot ?? "—"}</p><p className="mt-1 text-xs text-slate-500">{row.ownerEmail ?? "—"}</p></td>
+                  <td className="px-4 py-4 text-slate-500">{row.selectedAt ? formatDateTime(row.selectedAt) : "—"}</td>
+                  <td className="px-4 py-4">
                     <Badge tone={stopped ? "orange" : "green"}>{stopped ? "已停止" : "照常"}</Badge>
                     {row.stoppedAt && stopped ? (
                       <p className="mt-1 max-w-xs break-words text-xs text-slate-500">{formatDateTime(row.stoppedAt)} 停止：{row.stopReason}</p>
@@ -159,7 +160,7 @@ function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<t
                       <p className="mt-1 text-xs text-slate-500">{formatDateTime(row.resumedAt)} 恢復</p>
                     ) : null}
                   </td>
-                  <td className="px-5 py-4">
+                  <td className="w-52 px-4 py-4">
                     {stopped ? (
                       <form action={setPlatformReferralVendorStopAction}>
                         <CsrfField />
@@ -169,12 +170,12 @@ function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<t
                         <FormSubmitButton pendingChildren="恢復中…" pendingMessage="正在恢復這家商家的平台推薦佣金，請勿重複送出。" confirmMessage={`確認恢復「${vendor.name}」的平台推薦佣金？只有恢復之後才新建立的結帳付款會產生佣金，停止期間的月份不補發；恢復前就建立的結帳之後付款也不計；還沒付款的商家要改選另一個方案（或舊結帳付款失敗後再選），而且推薦連結點擊仍在 30 天內，才會記到推薦。`} className="h-9 rounded-md bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-dark">恢復</FormSubmitButton>
                       </form>
                     ) : (
-                      <form action={setPlatformReferralVendorStopAction} className="flex flex-wrap gap-2">
+                      <form action={setPlatformReferralVendorStopAction} className="grid w-44 gap-2">
                         <CsrfField />
                         <input type="hidden" name="vendorId" value={vendor.id} />
                         <input type="hidden" name="mode" value="stop" />
                         <ReferredVendorListFields filters={filters} />
-                        <input name="reason" required maxLength={PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} placeholder="停止原因（必填）" aria-label={`停止「${vendor.name}」推薦佣金的原因`} className="h-9 w-44 rounded-md border border-border px-2 text-xs" />
+                        <input name="reason" required maxLength={PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} placeholder="停止原因（必填）" aria-label={`停止「${vendor.name}」推薦佣金的原因`} className="h-9 w-full rounded-md border border-border px-2 text-xs" />
                         <FormSubmitButton pendingChildren="停止中…" pendingMessage="正在停止這家商家的平台推薦佣金，請勿重複送出。" confirmDestructive confirmMessage={`確認停止「${vendor.name}」的平台推薦佣金？之後這家商家的付款都不再產生推薦佣金，推薦人的其他商家不受影響；已記帳的佣金與出款不會變動。`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">停止推薦佣金</FormSubmitButton>
                       </form>
                     )}
@@ -198,18 +199,77 @@ function ReferredVendors({ list, query, feedback }: { list: Awaited<ReturnType<t
   );
 }
 
+/** Newest months first; more than this many changed payouts at once needs a person to look anyway. */
+const PAYOUT_DIFFERENCE_LIMIT = 200;
+
+/**
+ * A21-03: payouts whose commission ledger changed after they were batched,
+ * paid or voided. They are left out of new batches; only a batched one can be
+ * recalculated, and nothing is taken back automatically.
+ */
+function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <Card className="mb-6 overflow-x-auto p-0">
+      <div className="px-5 pt-5">
+        <h2 className="font-semibold text-slate-950">金額和佣金帳目不同的出款</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          進批次或出款之後有退款、拒付或新佣金，出款金額和目前的佣金帳目對不上。建立批次時會略過這些，其他推薦人照常。最多列出 {PAYOUT_DIFFERENCE_LIMIT} 筆，月份新的在前。
+        </p>
+      </div>
+      <table className="mt-4 w-full min-w-[760px] text-sm">
+        <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-4 py-3">月份／狀態</th><th className="px-4 py-3">推薦人</th><th className="px-4 py-3">出款金額</th><th className="px-4 py-3">目前帳目</th><th className="px-4 py-3">差額</th><th className="px-4 py-3">怎麼處理</th></tr></thead>
+        <tbody className="divide-y divide-border">
+          {rows.map((row) => (
+            <tr key={row.payoutId} className="align-top">
+              <td className="px-4 py-4"><p className="font-semibold text-slate-950">{row.monthKey}</p><Badge tone={statusTone(row.status)}>{statusLabel("finance", row.status)}</Badge></td>
+              <td className="px-4 py-4 [overflow-wrap:anywhere]"><p className="font-semibold text-slate-950">{row.ownerName}</p><p className="mt-1 text-xs text-slate-500">{row.ownerEmail}</p></td>
+              <td className="px-4 py-4 tabular-nums text-slate-700">{formatCurrency(row.payoutAmountCents)}</td>
+              <td className="px-4 py-4 tabular-nums text-slate-700">{formatCurrency(row.ledgerAmountCents)}</td>
+              <td className="px-4 py-4 font-semibold tabular-nums text-slate-950">{formatCurrency(row.differenceCents)}</td>
+              <td className="px-4 py-4 text-slate-600">
+                {row.status === "batched" ? (
+                  <form action={recalculatePlatformReferralPayoutAction}>
+                    <CsrfField />
+                    <input type="hidden" name="id" value={row.payoutId} />
+                    <FormSubmitButton pendingChildren="重算中…" pendingMessage="正在依目前的佣金帳目重算這筆出款，請勿重複送出。" confirmMessage={`確認重算 ${row.ownerName} ${row.monthKey} 的出款？金額會從 ${formatCurrency(row.payoutAmountCents)} 改成 ${formatCurrency(row.ledgerAmountCents)}，並移出目前的批次。${row.ledgerAmountCents > 0 ? "下次建立批次時會再收進去。" : "因為已沒有應付金額，這筆會直接結案。"}`} className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">重算這筆</FormSubmitButton>
+                  </form>
+                ) : row.status === "paid" ? (
+                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金，這筆還沒付。系統不會自動補付，請人工處理。"
+                ) : "已作廢，之後又有新佣金。系統不會自動補付，請人工確認。"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Card>
+  );
+}
+
 const GENERIC_ERROR_MESSAGE = "平台推薦出款操作未完成，請重新整理後依目前狀態處理。";
 /** Only these fixed codes get their own text; anything else in ?error= shows the generic one. */
 const ERROR_MESSAGES = new Map<string, string>([
+  ["ledger_changed", "進批次後有退款或拒付，出款金額和目前的佣金帳目不同，請先重算這筆。沒有記錄出款或作廢。"],
+  ["ledger_unchanged", "出款金額和目前的佣金帳目相同，不需要重算。"],
+  ["month_not_ended", "這個月份還沒結束（以 UTC 計算，台灣時間要到下個月 1 日早上 8 點），不能建立出款批次。"],
+  ["nothing_to_batch", "這個月份沒有可以進批次的出款。金額和佣金帳目不同的出款會被略過，請先處理下方清單。"],
   ["invalid_vendor_stop", `停止推薦佣金要填寫原因（最多 ${PLATFORM_REFERRAL_STOP_REASON_MAX_LENGTH} 字）。`],
   ["vendor_not_referred", "找不到這家有平台推薦紀錄的商家，沒有做任何變更。"],
   ["vendor_already_stopped", "這家商家已經是停止狀態，原因沒有變更。"],
   ["vendor_not_stopped", "這家商家目前沒有停止推薦佣金，沒有做任何變更。"],
+  ["vendor_conflict", "停止／恢復沒有完成，請重新整理後依目前狀態處理。"],
 ]);
+/** Failures of stop / resume: shown under the list heading, where the redirect lands. */
+const REFERRED_VENDOR_ERRORS = new Set(["invalid_vendor_stop", "vendor_not_referred", "vendor_already_stopped", "vendor_not_stopped", "vendor_conflict"]);
 /** Fixed codes for ?status=; anything else shows nothing. */
 const STATUS_MESSAGES = new Map<string, string>([
   ["vendor_stopped", "已停止這家商家的平台推薦佣金。停止中的商家排在清單最前面。"],
   ["vendor_resumed", "已恢復這家商家的平台推薦佣金，之後新建立的結帳付款才會計算。"],
+]);
+
+/** Shown at the top of the page, unlike the stop / resume messages. */
+const PAYOUT_STATUS_MESSAGES = new Map<string, string>([
+  ["payout_recalculated", "已依目前的佣金帳目重算，並移出原本的批次。還有應付金額的，下次建立批次時會再收進去；沒有應付金額的已直接結案。"],
 ]);
 
 function statusTone(status: string) {
@@ -237,6 +297,8 @@ export default async function AdminPlatformReferralPayoutsPage({
     orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
     include: { owner: true, payoutBatch: true },
   });
+  const differences = await listPlatformReferralPayoutDifferences(getDb(), { limit: PAYOUT_DIFFERENCE_LIMIT });
+  const changedPayoutIds = new Set(differences.map((row) => row.payoutId));
   const selfServeCodes = await loadSelfServeReferralCodes();
   const referredVendors = await listReferredVendors(getDb(), vendorFilters);
   const open = payouts.filter((payout) => payout.status === "pending" || payout.status === "batched");
@@ -248,16 +310,19 @@ export default async function AdminPlatformReferralPayoutsPage({
         title="平台推薦應付款"
         description="按只增不改的平台推薦帳目彙整推薦人應付金額；批次／已付款只代表本機人工結果，不代表銀行、KYC、稅務或外部轉帳已完成。"
       />
-      {error ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{ERROR_MESSAGES.get(error) ?? GENERIC_ERROR_MESSAGE}</p> : null}
+      {error && !REFERRED_VENDOR_ERRORS.has(error) ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{ERROR_MESSAGES.get(error) ?? GENERIC_ERROR_MESSAGE}</p> : null}
+      {!error && status && PAYOUT_STATUS_MESSAGES.has(status) ? <p className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{PAYOUT_STATUS_MESSAGES.get(status)}</p> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card><p className="text-sm font-medium text-slate-500">待處理筆數</p><p className="mt-2 text-3xl font-bold text-slate-950">{open.length}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">待處理金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(openAmount)}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">資料邊界</p><p className="mt-2 text-sm text-slate-600">人工覆核／出款編號；不讀取或保存銀行 credential。</p></Card>
       </div>
 
+      <PayoutDifferences rows={differences} />
+
       <Card className="mb-6">
         <h2 className="font-semibold text-slate-950">建立本機出款批次</h2>
-        <p className="mt-1 text-sm text-slate-500">只同步只增不改的帳目與建立人工覆核批次，不會呼叫銀行或付款服務。</p>
+        <p className="mt-1 text-sm text-slate-500">只同步只增不改的帳目與建立人工覆核批次，不會呼叫銀行或付款服務。只能選已經結束的月份。</p>
         <form action={createPlatformReferralPayoutBatchAction} className="mt-4 flex flex-wrap gap-2">
           <CsrfField />
           <input name="monthKey" required pattern="[0-9]{4}-(0[1-9]|1[0-2])" placeholder="2026-07" className="h-10 rounded-md border border-border px-3 text-sm" />
@@ -268,7 +333,7 @@ export default async function AdminPlatformReferralPayoutsPage({
 
       <SelfServeReferralCodes codes={selfServeCodes} />
 
-      <ReferredVendors list={referredVendors} query={vendorFilters.query} feedback={!error && status ? STATUS_MESSAGES.get(status) ?? null : null} />
+      <ReferredVendors list={referredVendors} query={vendorFilters.query} feedback={!error && status ? STATUS_MESSAGES.get(status) ?? null : null} failure={error && REFERRED_VENDOR_ERRORS.has(error) ? ERROR_MESSAGES.get(error) ?? null : null} />
 
       {payouts.length === 0 ? (
         <EmptyState title="尚無平台推薦應付款" description="先同步平台推薦佣金帳目，系統才會建立 推薦人與月份的彙總資料。" />
@@ -286,7 +351,9 @@ export default async function AdminPlatformReferralPayoutsPage({
                   <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}</td>
                   <td className="px-5 py-4">
-                    {payout.status === "batched" ? (
+                    {payout.status === "batched" && changedPayoutIds.has(payout.id) ? (
+                      <p className="max-w-xs text-xs text-orange-700">進批次後佣金帳目有變動，請先在上方清單重算這筆。</p>
+                    ) : payout.status === "batched" ? (
                       <div className="grid gap-2">
                         <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄平台推薦出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆平台推薦出款標記為已付款？" className="h-9 rounded-md bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800">記錄已付款</FormSubmitButton></form>
                         <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢平台推薦出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆平台推薦出款？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>

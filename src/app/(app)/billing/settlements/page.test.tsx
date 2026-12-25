@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   settlementFindMany: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany } }),
+  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany }, $queryRaw: mocks.queryRaw }),
 }));
 
 import BillingSettlementsPage from "./page";
@@ -38,6 +39,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireVendorFinance.mockResolvedValue({ vendor: currentVendor });
   mocks.settlementFindMany.mockResolvedValue([settlement]);
+  mocks.queryRaw.mockResolvedValue([]);
 });
 
 describe("/billing/settlements route", () => {
@@ -58,6 +60,33 @@ describe("/billing/settlements route", () => {
     expect(html).toContain("已鎖單");
     expect(html).toContain("已連結出款批次");
     expect(html).toContain("$2,343");
+  });
+
+  it("says which payments of an earlier, locked month a settlement includes (A20-11)", async () => {
+    await expect(BillingSettlementsPage().then(renderToStaticMarkup)).resolves.not.toContain("本期包含先前月份的付款");
+    mocks.queryRaw.mockResolvedValue([
+      { vendorId: currentVendor.id, settlementMonthKey: "2026-07", paidMonthKey: "2026-06", paymentCount: 2, grossAmountCents: BigInt(300_000), orderNumbers: ["LATE-1", "LATE-2"] },
+      { vendorId: currentVendor.id, settlementMonthKey: "2026-08", paidMonthKey: "2026-06", paymentCount: 1, grossAmountCents: BigInt(10_000), orderNumbers: ["LATE-3"] },
+    ]);
+
+    const html = renderToStaticMarkup(await BillingSettlementsPage());
+
+    expect(html).toContain("本期包含先前月份的付款");
+    expect(html).toContain("2026-06 付款 2 筆，付款金額合計 NT$3,000；訂單編號：LATE-1、LATE-2");
+    expect(html).not.toContain("LATE-3");
+    expect(html).toContain("手續費與撥款");
+    // Bound to the current vendor; the other two are the plan statuses that say who collected the month.
+    expect(mocks.queryRaw.mock.lastCall?.slice(1).flatMap((value) => value?.values ?? [])).toEqual(["active", "ended", currentVendor.id]);
+  });
+
+  it("never speaks of a payout in a month the merchant collected itself (A20-11, review MAJOR-2)", async () => {
+    mocks.queryRaw.mockResolvedValue([
+      { vendorId: currentVendor.id, settlementMonthKey: "2026-07", paidMonthKey: "2026-06", paymentCount: 1, grossAmountCents: BigInt(300_000), orderNumbers: ["LATE-1"], platformCollects: false },
+    ]);
+    const html = renderToStaticMarkup(await BillingSettlementsPage());
+    const note = html.slice(html.indexOf("本期包含先前月份的付款"), html.indexOf("LATE-1"));
+    expect(note).toContain("這個月份由商家自行收款，款項不經過平台。");
+    expect(note).not.toContain("撥款");
   });
 
   it("renders an explicit empty state when no settlement exists", async () => {

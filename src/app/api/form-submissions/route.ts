@@ -7,7 +7,7 @@ import { getDb } from "@/lib/db";
 import { automationCustomerKeyHash, dispatchAutomationEvent } from "@/lib/automation-workflow";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { checkRegistrationHuman } from "@/lib/registration-human-check";
-import { REGISTRATION_VERIFICATION_REQUIRED_ERROR } from "@/lib/registration-submission-client";
+import { LIVE_SELECTION_REQUIRED_ERROR, REGISTRATION_VERIFICATION_REQUIRED_ERROR } from "@/lib/registration-submission-client";
 import { TURNSTILE_RESPONSE_FIELD } from "@/lib/turnstile-constants";
 import {
   attributionCookieFromRequest,
@@ -20,7 +20,9 @@ import {
   visitorIdFromRequest,
 } from "@/lib/team-funnel-attribution";
 import {
+  HOSTED_FORM_ENTRY,
   parseRegistrationFormFields,
+  REGISTRATION_ENTRY_FIELD,
   REGISTRATION_FORM_FIELD_KEY,
   REGISTRATION_FORM_RESERVED_FIELDS,
   REGISTRATION_HONEYPOT_FIELD,
@@ -34,7 +36,7 @@ import { ensureFixedSessionAlreadyRegisteredDelivery, ensureFormSubmissionVerifi
 import { deliveryIdForStatuses, scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
 import { captureOperationalError } from "@/lib/monitoring";
 import { FORM_SUBMISSION_VERIFICATION_TTL_MS } from "@/lib/form-submission-verification";
-import { funnelVisitorIdFromRequest, resolveTrustedFunnelSubmission } from "@/lib/funnel-runtime";
+import { funnelVisitorIdFromRequest, publishedSinglePageCollectsWithoutLive, resolveTrustedFunnelSubmission } from "@/lib/funnel-runtime";
 import {
   createFormSubmissionLineBindingToken,
   FORM_SUBMISSION_LINE_BINDING_COOKIE,
@@ -88,6 +90,8 @@ const SubmissionPayload = z.object({
   [REGISTRATION_HONEYPOT_FIELD]: z.string().max(2_000).optional(),
   /** A20-01: the Turnstile token; a malformed one counts as missing instead of refusing the registration. */
   turnstileToken: z.unknown().optional(),
+  /** A21-08: see REGISTRATION_ENTRY_FIELD; any other value counts as no mark. */
+  [REGISTRATION_ENTRY_FIELD]: z.unknown().optional(),
 });
 
 function stableSubmissionId(formId: string, liveId: string | null, email: string) {
@@ -242,7 +246,36 @@ async function missingLiveSelectionResponse(input: {
     vendorId: input.vendorId,
     hideExpiredSessions: input.hideExpiredSessions,
   });
-  return hasVisibleSession ? NextResponse.json({ error: "Live session selection required" }, { status: 400 }) : null;
+  return hasVisibleSession ? NextResponse.json({ error: LIVE_SELECTION_REQUIRED_ERROR }, { status: 400 }) : null;
+}
+
+/**
+ * A page published without a live only collects leads (A21-08): it offers no
+ * session to choose, even when its form is also used by a live. The server
+ * confirms that page itself — by its step for a multi-step site, else by the
+ * published single page. Every other entry keeps the session requirement,
+ * including `/form/[slug]`, which marks itself even when its URL names such a
+ * page. The funnel resolution is returned for reuse.
+ */
+async function liveSelectionRequirement(input: {
+  submittedLiveId: string | null;
+  form: { id: string; vendorId: string; projectId: string | null; hideExpiredSessions: boolean };
+  landingPageId: string | undefined;
+  funnelStepId: string | undefined;
+  funnelResolution: TrustedFunnelSourceResolution | null;
+  hostedForm: boolean;
+  request: Request;
+}): Promise<{ response: NextResponse } | { funnelResolution: TrustedFunnelSourceResolution | null }> {
+  const { form } = input;
+  const response = await missingLiveSelectionResponse({ submittedLiveId: input.submittedLiveId, formId: form.id, vendorId: form.vendorId, hideExpiredSessions: form.hideExpiredSessions });
+  if (!response) return { funnelResolution: input.funnelResolution };
+  if (input.hostedForm) return { response };
+  if (input.funnelStepId) {
+    const funnelResolution = input.funnelResolution ?? await resolveTrustedFunnelSource({ landingPageId: input.landingPageId, funnelStepId: input.funnelStepId, formId: form.id, liveId: null, request: input.request });
+    return funnelResolution.ok && funnelResolution.source?.vendorId === form.vendorId ? { funnelResolution } : { response };
+  }
+  const leadOnly = await publishedSinglePageCollectsWithoutLive({ pageId: input.landingPageId, formId: form.id, vendorId: form.vendorId, projectId: form.projectId });
+  return leadOnly ? { funnelResolution: input.funnelResolution } : { response };
 }
 
 type VerifiableSubmission = {
@@ -843,8 +876,8 @@ async function processSubmission(request: Request, native?: { formData: FormData
   const normalizedFieldAnswers = validatedAnswersOrResponse({ request, vendorId: form.vendorId, specs: fieldSpecs.data, submission: parsed.data, liveId: submittedLiveId, email, isNativeFormPost });
   if ("response" in normalizedFieldAnswers) return normalizedFieldAnswers.response;
 
-  const missingLiveResponse = await missingLiveSelectionResponse({ submittedLiveId, formId: form.id, vendorId: form.vendorId, hideExpiredSessions: form.hideExpiredSessions });
-  if (missingLiveResponse) return missingLiveResponse;
+  const liveRequirement = await liveSelectionRequirement({ submittedLiveId, form, landingPageId: parsed.data.landingPageId, funnelStepId: parsed.data.funnelStepId, funnelResolution: earlyFunnelResolution, hostedForm: parsed.data[REGISTRATION_ENTRY_FIELD] === HOSTED_FORM_ENTRY, request });
+  if ("response" in liveRequirement) return liveRequirement.response;
 
   const liveContext = await loadFormLiveQuotaPolicy({
     formId: form.id,
@@ -868,7 +901,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
   // A public Funnel source is only accepted when the current published page,
   // its bound form/live pair, deadline and observed visit all re-resolve.
   // Legacy form posts omit funnelStepId and retain their existing behavior.
-  const funnelResolution = earlyFunnelResolution ?? await resolveTrustedFunnelSource({ landingPageId: parsed.data.landingPageId, funnelStepId: parsed.data.funnelStepId, formId: form.id, liveId: submittedLiveId, request });
+  const funnelResolution = liveRequirement.funnelResolution ?? await resolveTrustedFunnelSource({ landingPageId: parsed.data.landingPageId, funnelStepId: parsed.data.funnelStepId, formId: form.id, liveId: submittedLiveId, request });
   if (!funnelResolution.ok) return funnelResolution.response;
   const funnelSource = funnelResolution.source;
 
@@ -1069,6 +1102,7 @@ function nativeFormPayload(formData: FormData | null) {
     utm: nativeUtm,
     [REGISTRATION_HONEYPOT_FIELD]: nativeOptionalText(formData, REGISTRATION_HONEYPOT_FIELD) ?? undefined,
     turnstileToken: nativeOptionalText(formData, TURNSTILE_RESPONSE_FIELD) ?? undefined,
+    [REGISTRATION_ENTRY_FIELD]: nativeOptionalText(formData, REGISTRATION_ENTRY_FIELD) ?? undefined,
     referralCode: typeof referralCode === "string" && referralCode ? referralCode : null,
     shareCode: typeof shareCode === "string" && shareCode ? shareCode : null,
     redirectTo: typeof redirectTo === "string" && redirectTo.startsWith("/") ? redirectTo : undefined,
@@ -1088,12 +1122,13 @@ function withRetryAfter(response: NextResponse, source: Response) {
   return response;
 }
 
-/** A fixed-session 409, or a 429 that asks for the human check, tells the native retry which problem to name (never shown in the URL). */
+/** A fixed-session 409, a 429 that asks for the human check, or a 400 for no chosen live tells the native retry which problem to name (never shown in the URL). */
 async function nativeRetryReason(response: NextResponse): Promise<RegistrationRetryReason | undefined> {
-  if (response.status !== 409 && response.status !== 429) return undefined;
+  if (response.status !== 400 && response.status !== 409 && response.status !== 429) return undefined;
   try {
     const body = await response.clone().json() as { error?: unknown };
     if (response.status === 429) return body.error === REGISTRATION_VERIFICATION_REQUIRED_ERROR ? "verification_required" : undefined;
+    if (response.status === 400) return body.error === LIVE_SELECTION_REQUIRED_ERROR ? "session_required" : undefined;
     if (body.error === "Already registered for another session") return "already_registered";
     if (body.error === "Live session full" || body.error === "Live session closed") return "session_unavailable";
   } catch { /* not JSON */ }

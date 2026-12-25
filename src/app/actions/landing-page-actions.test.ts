@@ -217,6 +217,12 @@ describe("editor publish check", () => {
     expect(mocks.revalidatePath).not.toHaveBeenCalled();
   });
 
+  it("passes the publish check's live-form note through to the editor", async () => {
+    mocks.check.mockResolvedValueOnce({ id: "page-1", revision: 2, liveFormNotice: "合成提醒" });
+    const result = await landingPageAction(idle, form({ operation: "check_publish", id: "page-1", revision: "2" }));
+    expect(result).toMatchObject({ status: "success", liveFormNotice: "合成提醒" });
+  });
+
   it("returns the refusal with its reason code and the diagnosis, like a refused publish", async () => {
     mocks.check.mockRejectedValueOnce(new errorTypes.Input("landing_page_commerce_invalid"));
     const result = await landingPageAction(idle, form({ operation: "check_publish", id: "page-1", revision: "2" }));

@@ -50,6 +50,12 @@ describe("LeadForm", () => {
     expect(html).toContain("回放場");
   });
 
+  it("marks only the hosted form page as its entry", () => {
+    const props = { formId: "form-1", fields: [{ key: "name", label: "姓名", required: true }], submitLabel: "送出報名", successMessage: "完成" };
+    expect(renderToStaticMarkup(<LeadForm {...props} hostedForm />)).toContain('name="__registrationEntry" value="hosted_form"');
+    expect(renderToStaticMarkup(<LeadForm {...props} />)).not.toContain("__registrationEntry");
+  });
+
   it("takes a selected live id from FormData and falls back to direct live links", () => {
     const selected = new FormData();
     selected.set("liveId", "selected-live");

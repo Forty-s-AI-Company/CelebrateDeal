@@ -2,13 +2,14 @@ import { Prisma } from "@prisma/client";
 import Link from "next/link";
 import { AlertTriangle, Banknote, ReceiptText, ShieldCheck, WalletCards } from "lucide-react";
 import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
+import { CommissionVoidNotice } from "@/components/billing/commission-void-notice";
 import { RefundResultNotice } from "@/components/billing/refund-result-notice";
 import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
 import { VoidAffiliateCommissionForm } from "@/components/billing/void-affiliate-commission-form";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
-import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, openCommissionDisputeSql } from "@/lib/admin-affiliate-commissions";
+import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, COMMISSION_VOID_RESULTS, findVoidedCommission, openCommissionDisputeSql, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -68,9 +69,11 @@ export default async function AdminBillingDashboardPage({
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
   await requireFinanceAdmin();
-  const { error } = await searchParams;
+  const { error, result, commission: voidedId } = await searchParams;
   const dashboardError = dashboardErrorMessage(error);
+  const resultCode = !error && typeof result === "string" && Object.hasOwn(COMMISSION_VOID_RESULTS, result) ? result as CommissionVoidResult : null;
   const db = getDb();
+  const voided = resultCode && typeof voidedId === "string" ? await findVoidedCommission(db, voidedId, resultCode) : null;
   const start = sevenDaysAgo();
   // Staging 的 Transaction Pooler 設為單連線；此頁同時發出九個查詢會造成
   // Prisma P2024 pool timeout。依序讀取可維持同一條可用連線，避免 MFA 成功後
@@ -150,6 +153,7 @@ export default async function AdminBillingDashboardPage({
         action={<Link href="/admin/billing/settlements" className="inline-flex h-10 items-center rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">月結管理</Link>}
       />
       <RefundResultNotice />
+      {resultCode && voided ? <CommissionVoidNotice result={resultCode} voided={voided} /> : null}
       {dashboardError ? (
         <p
           role="alert"
@@ -270,7 +274,7 @@ export default async function AdminBillingDashboardPage({
                   <div className="mt-3">
                     {commission.hasOpenDispute
                       ? <p className="text-sm text-slate-500">拒付處理中，暫時不能作廢。</p>
-                      : <VoidAffiliateCommissionForm commission={{ id: commission.id, status: commission.status, label: commission.affiliateName ?? commission.referralCode ?? "未綁定推廣者" }} />}
+                      : <VoidAffiliateCommissionForm commission={{ id: commission.id, status: commission.status, label: commission.affiliateName ?? commission.referralCode ?? "未綁定推廣者", vendorName: commission.vendorName, monthKey: commission.monthKey, commissionAmountCents: commission.commissionAmountCents }} />}
                   </div>
                 </div>
               ))}

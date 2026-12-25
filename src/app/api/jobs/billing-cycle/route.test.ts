@@ -25,6 +25,7 @@ beforeEach(() => {
   mocks.runBillingCycleJob.mockResolvedValue({
     monthKey: "2026-07",
     processed: 2,
+    settledWithoutPlan: 1,
     skippedNotDue: 1,
     locked: 0,
     conflicts: 0,
@@ -62,6 +63,7 @@ describe("POST /api/jobs/billing-cycle", () => {
       ok: true,
       monthKey: "2026-07",
       processed: 2,
+      settledWithoutPlan: 1,
       skippedNotDue: 1,
       locked: 0,
       conflicts: 0,

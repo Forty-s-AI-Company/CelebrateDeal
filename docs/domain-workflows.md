@@ -436,7 +436,7 @@
 | Provider paid | 簽章有效、已知 pending order、幣別及金額相符 | paid 與 eligible commission；provider＋event ID、conversion unique key |
 | Partial／full refund | 已知交易、有效退款事件及剩餘可退金額 | RefundRecord 與冪等 void／append-only 負向 adjustment；provider＋refund event ID |
 | Chargeback／拒付 | 已驗證 provider 拒付事件、已知原交易與金額 | 冪等 commission void／append-only 負向 adjustment；provider＋chargeback event ID，已鎖結算另追加 adjustment |
-| Settlement lock | reconciliation 乾淨、核准期間；退款與結轉與計算時相同（F-039）；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
+| Settlement lock | reconciliation 乾淨、核准期間；月份已結束（UTC，A20-11）；本月要扣抵的負餘額，其來源月份都已鎖定（A20-11）；付款、費用（A20-11）、退款與結轉（F-039）與計算時相同；該商家沒有影響這個月份的開啟中售完退款工作（A9-01） | 不可變 settlement snapshot；vendor＋period |
 | Payout | 已鎖定且 eligible 的 settlement、核准帳戶 | batch／item state；batch＋settlement |
 
 **直播報名與銷售專案（F1，money-audit 2026-12-16）**：結帳時伺服器以簽章報名 Cookie（30 天）解析同商家、已驗證的報名。漏斗結帳只在報名直播的專案等於漏斗專案時帶報名歸因，訂單專案是漏斗專案，商品綁定檢查不變。非漏斗結帳（一般商品頁、post-purchase 加購、團隊漏斗商品位等）的報名專案只用來記帳，不是商品篩選：主商品（與 order bump）全部連到該專案時，訂單 `projectId` 才是該專案，否則不帶專案、照常結帳；判斷在建立訂單的同一個 Serializable 交易內以 `SalesProjectProduct`（綁目前 vendor）查（`src/lib/checkout-registration-project.ts`）。報名歸因（`formSubmissionId`／`sourceLiveId`）在非漏斗結帳一律保留，不看商品是否在專案內：直播商品（`LiveProduct`）不受專案限制，主持人推送的商品可能不在專案內；團隊名單歸因（佣金）也讀同一個 `formSubmissionId`；沒有專案的直播本來就這樣歸因。因此 P 以外的成交會算進直播成效（單場分析、總覽），但訂單沒有 `projectId`，不會出現在專案的顧客活動（`customer-crm.ts` 依訂單專案篩選）；兩邊口徑不同是刻意的，與沒有專案的直播一致。
@@ -489,6 +489,14 @@
 
 **平台 PayUni 退款先檢查再送金流（A8-03，#769 審查 MINOR-3）**：`executePayUniRefund`（平台退款動作與 WP4 Sandbox 退款共用）呼叫 PayUni 之前，在建立 `pending` 退款保留的 Serializable 交易內以 `assertPayUniRefundBookable`（`src/lib/payuni-refund-eligibility.ts`）檢查記帳會用到的全部規則：交易以 `id + vendorId` 讀取（呼叫端以伺服器紀錄的交易商家傳入，別的商家的交易直接拒絕）、是 PayUni 且有 TradeNo、狀態 `paid`／`partially_refunded`、沒有其他 `pending` 保留、金額不超過「付款金額減已保留／已處理退款」也不超過「付款金額減交易已退金額」、金流費與平台費不超過剩餘、訂單能收這筆退款（與 `reconcileCommerceOrderRefundForPayment` 共用 `nextCommerceOrderRefundState` 與售完例外判斷）、平台訂閱全額退款時訂閱投影能成立（與 `applyPlatformSubscriptionRefundProjection` 共用）、商家聯盟方案的計算紀錄屬於這筆交易（與退款佣金沖回共用）、課程分潤 ledger 餘額能依原比例吸收這筆退款（與 `applyRefundToCourseAllocations` 共用 `courseRefundDistribution`；例如拒付已沖銷分潤 `dispute_lost` 後就拒絕）。任何一項不過就回 `validation_failed` 並帶固定原因碼（`reason`），不建保留、不呼叫 PayUni；保留交易與 PayUni 回應後的記帳交易遇到交易衝突（Serializable 的 P2034／40001，或死結 40P01；A17 起死結也算，因為平台作廢佣金與退款記帳的寫入順序相反）會整段重試，最多 3 次；重試只重跑資料庫交易，PayUni 只會被呼叫一次。判斷用 `isRetryableTransactionConflict`（`src/lib/serializable-retry.ts`）；訂單、訂閱、商家聯盟與課程分潤這四個前置檢查讀取時遇到的衝突也一樣，包含 Prisma 沒有帶 `code` 的錯誤（A19-03；原本會被當成業務拒絕理由而不重試）。保留交易仍衝突回 `transaction_conflict`。平台退款動作依 `payUniRefundErrorCode`（`src/lib/payuni-refund-outcome.ts`）把結果換成固定錯誤碼，退款頁與 A8 詳細頁顯示對應白話：處理中的退款 `refund_in_progress`、稍後重試 `refund_retry_later`、交易狀態不能退 `refund_not_refundable`、訂單不能收 `refund_order_not_refundable`、訂閱／佣金／課程分潤無法承接 `refund_accounting_mismatch`，金額與費用超過仍是 `refund`。PayUni 回應後的記帳交易再以同一個函式檢查一次（排除自己的保留），處理期間被其他路徑改掉的狀態（例如訂單狀態改變、課程分潤因拒付沖銷，或財務先在退款對帳頁記了帳）仍會擋下。退款通知不會在這段期間記帳：同一筆交易有 `pending` 保留時，PayUni 退款通知會被擋下等候對帳。月結已鎖定不是拒絕理由：退款照 F-039 記到下一個未鎖定的月份。併發：同一筆交易同時送出多個退款時，保留交易是 Serializable 且會檢查其他 `pending` 保留，最多一個請求會呼叫 PayUni，其他回 `validation_failed`（`refund_in_progress` 或 `transaction_conflict`，`payuni-refund-precheck.db.test.ts`）。**PayUni 已退款但記帳失敗**時（事後檢查不過、PayUni 回了已記過的退款序號、交易衝突重試用盡）：保留維持 `pending`（擋住同一交易之後的退款、列在 A6「處理中的退款」、可在退款對帳頁向 PayUni 查詢後記帳），並以 `recordPayUniRefundCompletionFailure` 新增一筆 A8 待人工對帳事件（`eventId = manual:refund-completion:<RefundRecord id>`，`payload.reconciliation.reason = refund_completed_at_provider_not_booked`、`failure` 為失敗原因、`matchedTransaction` 為交易 id、`vendorId` 為交易商家）與一則營運告警（`source = payuni_refund`，帶 `refundRecordId`，寫入事件成功時再帶 `webhookEventId`，只帶允許的欄位）；保留已被其他路徑記帳或釋放時不新增也不告警。平台退款動作回到頁面時帶專用錯誤碼 `refund_completion_pending`（「PayUni 已退款、尚未記帳，請勿再退」），不會顯示「退款沒有建立」。A8 詳細頁只在事件 id 完全符合 `manual:refund-completion:<RefundRecord id>` **且** `reason` 相符時當成這種事件，顯示固定分類的失敗原因（不顯示原始錯誤）、退款對帳連結，並提醒「結案不會解除退款保留，這筆交易在退款對帳記帳或解除保留前仍不能再退款」；結案只接受「其他（必填備註）」。退款對帳記帳後不會自動結案這筆事件，需財務手動結案。寫入事件失敗時只剩告警（帶 `refundRecordId`）與 A6「處理中的退款」裡的保留；不會自動補建事件。程式在等 PayUni 回應時中斷（平台逾時、當機）留下的 `request:` 保留沒有事件也沒有上述告警：payment-reconcile 排程（每 5 分鐘）以 `alertStalePayUniRefundReservations` 對建立 30～45 分鐘之間、仍 `pending` 的 `request:` 保留送**中性** warning（`operation = refund_reservation_stale`、`status = result_unknown`、帶 `refundRecordId`，fingerprint `payuni-refund-reservation-stale`），每筆只在這 15 分鐘窗口內被報幾次、不寫任何資料、不建 A8 事件；已有「已退未記帳」事件的保留跳過。結果未知，財務到退款對帳頁向 PayUni 查詢。WP4 Sandbox 退款：`validation_failed` 回 `REFUND_NOT_ELIGIBLE`、`providerWriteAttempted: false`（沒有送 PayUni），只有 `provider_result_ambiguous`／`completion_pending_reconciliation` 回 `RECONCILIATION_REQUIRED`。
 
+**平台發起的退款要一起更正的帳（A21-03）**：平台退款（`executePayUniRefund`）與退款對帳（`reconcilePayUniRefund`）在記下退款的同一個 Serializable 交易內呼叫 `applyPlatformBillingRefund`（`src/lib/platform-billing-refund.ts`），結果一起寫進稽核紀錄：
+- **平台推薦佣金**：與退款通知用同一個 `applyPlatformReferralRefund`，第一次付款、續費、部分與全額都算；識別碼是這筆退款的識別碼，重送或再對帳一次不會多沖。
+- **商家帳單**：以交易 metadata 的 `invoiceId` 加交易的 `vendorId` 找帳單，條件式更新成 `partially_refunded`／`refunded`，只往前走。帳單不存在、屬於別的商家、總額不符或從沒付過時，在呼叫 PayUni **之前**就拒絕（原因碼 `invoice_mismatch`，畫面顯示 `refund_accounting_mismatch`）。同一張帳單付了兩次時，狀態跟著「還留著最多錢的那筆付款」：退掉重複付款，帳單仍是已付款（付款通知路徑仍是舊規則，會把帳單標成已退款）。
+- **舊退款：畫面目前不能補修**：A21-03 之前由平台退款、佣金沒沖回的交易，退款對帳頁不會處理（沒有 `pending` 保留就不顯示對帳按鈕，直接送出也只會回 `nothing_pending`）。`reconcilePayUniRefund` 對已完成的退款會呼叫 `repairPlatformBillingRefund`（全額退款補沖佣金並更新帳單；部分退款只更新帳單，因為分不出佣金是否已沖過），但目前只有 WP4 Sandbox 腳本走得到。這種交易的佣金還留在帳目裡，差額清單不會列出，標記已出款也不會擋。正式站尚未開站收費，沒有這種舊資料；**第一次推薦獎金出款前仍要人工核對**：列出已退款但推薦佣金餘額大於 0 的交易，逐筆確認。
+- **同一筆退款不會記兩次**：已處理的退款只有本地識別碼（`reconcile:payuni:`、`request:`、`ambiguous:`）時，之後 PayUni 送來任何有退款序號的退款通知都不記帳，轉 A8 待人工對帳（`order_ambiguous`）。就算那是另一筆真的退款也一樣，由財務確認後處理。
+- **退款總額只算已完成的**：團隊漏斗成效報表與通知明細頁的退款總額只加總 `RefundRecord.status = processed`，處理中的保留與被拒絕的不算。
+- 回歸：`src/lib/platform-refund-side-effects.db.test.ts`、`src/lib/refund-totals-processed-only.db.test.ts`、`src/lib/payment-webhook-invariants.test.ts`。
+
 未知訂單或未驗證 webhook 不可產生權威付款與佣金；client price／vendor／affiliate／rate 不可覆寫 server records。結算鎖定後只追加 adjustment，不改舊 ledger 掩蓋修正。Chargeback／拒付也須核對原交易、佣金與結算調整，不能未經 provider 證據就當成普通退款或重複扣除。回歸涵蓋重複、部分退款、亂序、重複／亂序拒付、過期連結、無效 affiliate、self-referral 政策、provider retry、併發與跨租戶；click-through 不能宣稱收入。
 
 ### 課程付款的團隊歸因（審查 R1／R2，owner 2026-12-19）
@@ -510,7 +518,7 @@
 - **入口**：後台帳號選單與手機版「所有功能」的「推薦朋友」→ `/referrals`（任何後台角色，不限 owner，不需要功能模組）；沒有後台商家的登入者（只有夥伴身分，或沒有任何成員資格）用 `/affiliate-portal/referrals`，夥伴入口首頁有連結。兩頁內容相同；有後台商家的人開後者會被導回 `/referrals`。所屬商家被凍結時導到凍結頁；需要先設定 MFA 的成員經 `/referrals` 的後台守門導去設定。
 - **取得推薦碼**：按「取得我的推薦連結」（Server Action `claimPlatformReferralCodeAction`，只帶 CSRF token）。推薦碼屬於使用者，不屬於商家：一人一組，第一次建立，之後永遠拿同一組；同時兩個請求也只會有一組（DB 唯一索引 `PlatformReferralCode.selfServeOwnerUserId`）。代碼是 10 個隨機小寫英數字，不含姓名、Email。連結是 `/r/<code>`，點擊後 30 天內選方案會記錄推薦人。被停用的自助碼不能自己換新的，頁面只顯示已停用（不再顯示「已準備好」）。
 - **比例**：只來自 `src/lib/platform-referral-program.ts`（目前 20% = 2000 bps），建立時寫進推薦碼，選方案時再快照進歸因；每筆佣金的比例由同一檔案的 `resolvePlatformReferralRateBps` 決定（續費佣金見下一節）。使用者不能改，伺服器不接受前端送來的 owner、代碼或比例。之後的推薦人等級、新客折扣都改這個檔案，不在別處寫死比例。管理員建立的既有推薦碼（`selfServeOwnerUserId` 為 NULL）保持原本的代碼、比例與狀態。
-- **推薦成績**：所有查詢都以登入者的 userId 綁定（`loadPlatformReferralDashboard`），涵蓋這個人名下全部推薦碼（自助與管理員建立）。顯示：透過連結選方案的商家數、已付款的商家數（都以商家去重；已付款只算至少有一筆佣金不是 `void`、帳目淨額大於 0 的商家，全額退款／拒付／作廢沖回的不算）、佣金累計（已記帳尚未撥款／撥款處理中／已撥款／已沖回）與最近 50 筆明細（月份、金額、狀態；有未結案拒付的另外標「拒付處理中」）。合計與筆數在資料庫加總，明細只用 `ORDER BY ... LIMIT 50` 讀最新 50 筆。合計只加總 TWD；其他幣別的佣金不混加，列在明細並在頁面註明「另有 N 筆其他幣別沒有計入」（平台方案目前只收 TWD）。金額取佣金帳目（ledger）淨額；狀態依佣金 `void` 與該月份 `PlatformReferralPayout`（`batched` → 撥款處理中、`paid` → 已撥款，其餘為已記帳）。**已知限制（n-3）**：`PlatformReferralPayout` 是「推薦人＋月份」的彙總，沒有記錄每筆佣金屬於哪次撥款，所以狀態只能依月份判斷；`syncPlatformReferralPayoutsForMonth` 會拒絕把新佣金併進已 `batched`／`paid` 的月份，正常流程下月份判斷不會錯，但如果有人手動改資料，畫面可能顯示錯誤。要做正式撥款前，先加上佣金與撥款的對應，改成依每筆佣金判斷。不顯示被推薦者的商家名稱、姓名、Email、電話（客戶清單是之後的步驟）。
+- **推薦成績**：所有查詢都以登入者的 userId 綁定（`loadPlatformReferralDashboard`），涵蓋這個人名下全部推薦碼（自助與管理員建立）。顯示：透過連結選方案的商家數、已付款的商家數（都以商家去重；已付款只算至少有一筆佣金不是 `void`、帳目淨額大於 0 的商家，全額退款／拒付／作廢沖回的不算）、佣金累計（已記帳尚未撥款／撥款處理中／已撥款／已沖回）與最近 50 筆明細（月份、金額、狀態；有未結案拒付的另外標「拒付處理中」）。合計與筆數在資料庫加總，明細只用 `ORDER BY ... LIMIT 50` 讀最新 50 筆。合計只加總 TWD；其他幣別的佣金不混加，列在明細並在頁面註明「另有 N 筆其他幣別沒有計入」（平台方案目前只收 TWD）。金額取佣金帳目（ledger）淨額；狀態依佣金 `void` 與該月份 `PlatformReferralPayout`（`batched` → 撥款處理中、`paid` → 已撥款，其餘為已記帳）。**已知限制（n-3）**：`PlatformReferralPayout` 是「推薦人＋月份」的彙總，沒有記錄每筆佣金屬於哪次撥款，所以狀態只能依月份判斷；`syncPlatformReferralPayoutsForMonth` 不會把新佣金併進已 `batched`／`paid` 的月份（該列略過並列為差額，見「推薦獎金出款與退款」），正常流程下月份判斷不會錯，但如果有人手動改資料，畫面可能顯示錯誤。要做正式撥款前，先加上佣金與撥款的對應，改成依每筆佣金判斷。不顯示被推薦者的商家名稱、姓名、Email、電話（客戶清單是之後的步驟）。
 - **推薦怎麼留到選方案（M-1）**：`/r/<code>` 記一筆點擊（`PlatformReferralClick.expiresAt` = 點擊後 30 天），只把 click id 放進 HttpOnly cookie `celebratedeal_platform_referral`（30 天）。方案頁**每次進來都讀這個 cookie**，不再需要 `?referral=1`（舊網址的 `referral=1` 照樣忽略），所以朋友沒登入被導去登入／註冊、建立商家、之後從選單進方案頁，或 owner 按選方案被要求重做 MFA 再回來，推薦都還在。商家聯盟的「直接進入公開頁」重設（`/api/affiliate-attribution/direct-entry`）只清商家推廣 cookie，不再清平台推薦 cookie。安全邊界不變：網址參數不能指定推薦碼；cookie 只有 `/r/<code>` 能設定（點另一個推薦連結會換成新的點擊，最後點的算）；30 天以資料庫的 `expiresAt` 為準，不會因為重新讀取而延長；結帳時表單的 click id 必須等於 cookie，再由伺服器重新判斷一次（`evaluatePlatformReferralClick`，方案頁與結帳共用同一套規則）。端到端回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`。
 - **自我推薦不算（m-1）**：選方案建立歸因時（`capturePlatformReferralAttribution`，買方 userId 與 vendorId 來自 session），推薦碼擁有者就是選方案的人，或在買方商家擔任能管帳務的財務角色（`VENDOR_FINANCE_ROLES`：owner、admin、accountant，任何成員狀態），就不建立 `PlatformReferralAttribution`，方案照常購買，付款後也不會產生平台推薦佣金。推薦人只是對方商家的其他角色（例如 support、編輯）照常歸因。方案頁看到這種連結時顯示「這是你自己（或你的商家負責帳務的成員）的推薦連結…不會記錄推薦人」，不帶 click id 進結帳（只是顯示，伺服器仍會再判斷一次）。另外開一個沒有任何成員資格的帳號，系統無法自動判斷，所以**撥款前必須人工核對推薦人和買方商家的身分與收款帳戶**（推薦人的收款帳戶、身分證字號或統編，不能和買方商家的擁有者、財務成員或發票資料相同；相同或可疑的配對先暫停撥款並作廢該筆佣金）。
 - **只推薦第一次購買（m-2）**：只有「從來沒付費買過平台方案、也還沒有成為訂閱的推薦歸因」的商家才會建立新歸因。已付費過的商家（`PaymentTransaction` 狀態 paid／partially_refunded／refunded，且是平台方案付款）透過連結換方案，不會產生新歸因與新佣金，方案頁顯示「推薦只算第一次購買」。尚未付款的選擇（`pending_payment`、被後來的選擇取代的 `payment_superseded`、`payment_failed`）不算既有歸因：商家付款前改選別的方案時，舊選擇的歸因會被釋放，推薦跟著新的選擇（同一個點擊可以再用，不會撞唯一索引）。免費方案不建立歸因，不會用掉商家唯一一次的推薦。
@@ -557,9 +565,21 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 推薦人目前在該商家擔任 owner／admin／accountant（`VENDOR_FINANCE_ROLES`，任何成員狀態）：和選方案時擋自我推薦是同一個判斷（`referralOwnerBuyerVendorRoleSelect`），每個月付款時重新判斷；support 等其他角色照常。
 - **資料庫最後防線**（migration `20261220100000_platform_referral_renewal_commission`）：`(vendorId, serviceMonthKey)` 唯一（同一商家同一月份最多一筆）、`invoiceId` 唯一（每張帳單最多一筆）、第一次付款每個訂閱與每個商家各最多一筆（`kind = first_payment` 的 partial unique index）。程式先查再建；同時到達的兩個付款通知由 Serializable 衝突或唯一索引擋下，付款通知既有的重試（P2034／P2002，最多 3 次）重跑後讀到已建立的那筆。
 - **退款與拒付**：沿用 `applyPlatformReferralRefund`／`applyPlatformReferralDispute`（以 `paymentTransactionId` 找佣金，所以只會動到那一個月）。部分退款沖回 = 佣金 ×（退款金額 ÷ `paidAmountCents`），以實收為分母，不用月費（例如帳單 NT$1,500 含月費 NT$1,000，退 NT$750 沖回一半佣金）；最多沖到帳目淨額為 0。全額退款或拒付敗訴只把那個月的續費佣金設成 `void`，第一次付款與其他月份不受影響，之後的月份照常產生。同一張帳單被付了兩次（例如商家開兩個分頁各付一次）時，續費佣金只掛在先處理完的那筆交易上；退重複付款時要退**沒有掛佣金的那筆交易**，否則該月佣金會被作廢，推薦人少一個月（可在 `PlatformReferralCommission.paymentTransactionId` 查是哪一筆）。第一次付款的 `paidAmountCents` 等於計算基礎，算法和以前一樣。
-- **撥款彙總與推薦頁**：`PlatformReferralPayout` 照舊依「推薦人＋`monthKey`」加總 ledger，續費自然併入付款當月；`/referrals` 的「透過連結選方案的商家」「已付款的商家」都以不同商家計數，續費只會增加佣金筆數與金額，不會增加商家數。每月都有續費之後，退款落在已 `batched`／`paid` 月份、讓那個月同步失敗的情況（上一節 n-3）會比以前常見；正式撥款前要先加上佣金與撥款的逐筆對應，退款沖回記在退款當月（審查 NIT-4）。
+- **撥款彙總與推薦頁**：`PlatformReferralPayout` 照舊依「推薦人＋`monthKey`」加總 ledger，續費自然併入付款當月；`/referrals` 的「透過連結選方案的商家」「已付款的商家」都以不同商家計數，續費只會增加佣金筆數與金額，不會增加商家數。每月都有續費之後，退款落在已 `batched`／`paid` 月份的情況會比以前常見；處理方式見「推薦獎金出款與退款」。佣金與撥款的逐筆對應、把退款沖回記在退款當月（審查 NIT-4）仍未做。
 - **只停一家商家**：見下一節；停止中的商家不產生續費佣金。
 - **回歸測試**：`src/lib/platform-referral-renewal.db.test.ts`（兩個月各一筆、月費 0、M-1 與同月重複帳單、重送與同帳單兩筆付款、同時兩筆付款、部分退款比例、全額退款只作廢該月、拒付敗訴、第一次付款全額退款後停止、第一次付款被多次部分退款退完或所在月份的撥款被作廢後停止、推薦碼停用、推薦人變成商家 owner／admin／accountant、推薦人帳號停用、跨租戶、沒被推薦的商家、DB 唯一限制、撥款彙總與推薦頁計數）、`src/lib/platform-referral-commission.test.ts`。
+
+### 平台推薦：推薦獎金出款與退款（A21-03）
+
+實作：`src/lib/platform-referral-payout.ts`。只記錄財務已在外部完成的轉帳，不會真的匯款。所有寫入都在呼叫端的 Serializable 交易內。
+
+- **月份要結束才能進批次**：以 UTC 月份判斷（`platformReferralPayoutMonthEnded`，和月結同規則），否則 `month_not_ended`。
+- **標記已出款會重新加總**：`markPlatformReferralPayoutPaid` 在同一交易內重加佣金帳目，和批次金額不同就拒絕（`ledger_changed`，「進批次後有退款或拒付…請先重算這筆」）。退款與拒付沖回時會讀推薦人該月的出款列（`readPayoutHoldingCommission`），所以同時發生時資料庫一定讓其中一筆重來，不會照舊金額付出去。
+- **重算這筆**：`recalculatePlatformReferralPayout` 只接受 `batched`；金額改成目前帳目淨額、離開批次回到 `pending`，原批次總額與筆數同步扣掉，下一次建批次再收進去。淨額為 0 時改成 `void` 並寫固定原因，不留在批次；之後那個月又有新佣金時會重新變成 `pending`。金額沒變就拒絕（`ledger_unchanged`）。
+- **同步整個月**：只略過金額對不上的那幾列，其他推薦人照常進批次。
+- **畫面與動作**：`/admin/billing/platform-referral-payouts` 有差額時，最上方列出「金額和佣金帳目不同的出款」；只有 `batched` 有「重算這筆」（`recalculatePlatformReferralPayoutAction`：財務 step-up、CSRF、表單只帶出款 id、稽核 `recalculate_platform_referral_payout`）。有差額的 `batched` 列在下方表格不顯示「記錄已付款／作廢」，要先重算。三個出款動作遇到交易衝突會整段重試，最多 3 次。建立批次的稽核紀錄會記下被略過的出款 id。
+- **差額清單**：`listPlatformReferralPayoutDifferences` 列出不是 `pending` 且和帳目不同的列。已出款之後才退款的也在這裡，差額是負數代表多付；**不會自動追回**，由財務人工處理。
+- 回歸：`src/lib/platform-referral-payout.db.test.ts`（部分／全額退款後拒絕出款、兩個方向的併發、重算、略過、差額、月份未結束）、`src/lib/platform-referral-payout.test.ts`。
 
 ### 平台推薦：只停一家被推薦商家（2026-12-23，獨立複查 A8）
 
@@ -713,6 +733,54 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - **這個檢查的目的**（審查 MAJOR-1，選 B）：逼財務先把售完退款記帳，讓之後的月結一定扣回；它**不保證款項不先付出去**。退款記在記帳當月，所以常見的「月初鎖上個月」流程是：上個月收的售完款項先擋住上個月的鎖定 → 財務本月退款或結案，退款記進本月 → 上個月的退款沒變，不必重新產生就能鎖定，並照原數字撥出這筆款項 → 本月月結出現對應的扣回（退款金額與兩項費用；本月不夠扣時轉成負餘額結轉，見 F-039）。商家之後沒有營收或停用時，扣回可能收不回來，這是維持 D-32 的已知風險。付款與退款在同一個未鎖定月份時，退款直接抵掉營收，該月要先重新產生（否則 `stale_settlement`）再鎖定。
   - **擋的範圍**（審查 MINOR-1，主對話決定維持）：之前月份（甚至已鎖定月份）收的款項也會擋之後每個月的鎖定，直到工作處理完；只有月份結束後才收的款項不擋。代價是一筆沒處理的售完工作會延後這個商家之後所有月份的撥款，所以月結頁直接列出要處理的工作，runbook 也要求部署前先清查。
 
+### 月結鎖定後才入帳的付款（A20-11）
+
+金流的付款通知可能遲到（月底付款、次月通知、補單查詢 A-2 05、人工對帳、管理員重送），而每個月只鎖定一次。以前月結只看付款時間（`occurredAt`），原月份鎖定後才入帳的付款不會出現在任何月結，商家收不到這筆錢。
+
+- **規則**：與退款相同（F-039／D-32），原月份已鎖定時記到「第一個未鎖定的月份」。付款第一次變成已付款時，`processPaymentWebhook` 在同一個 Serializable 交易內把該月份寫進 `PaymentTransaction.settlementMonthKey`（`latePaymentSettlementMonthKey`，`src/lib/settlement-period.ts`）；原月份沒鎖定就維持 NULL，代表付款時間的 UTC 月份。`occurredAt` 不改，仍是真正的付款時間。之後的重送、退款、拒付都不改這一欄。
+- **只有一種讀法**：凡是要加總某個月結月份的付款，一律用 `settlementMonthPaymentWhere(monthKey, monthRange(monthKey))`（`src/lib/settlement-month-scope.ts`），不可以只用 `occurredAt`。目前使用者：`calculateSettlement`（商家與平台月結頁、帳單、撥款批次都讀它寫下的結果）、鎖定檢查、課程分潤出款、用量頁「本月成交額」與「預估交易服務費」。報表、訂單、直播成效看的是「何時付款」，仍用 `occurredAt`。
+- **範圍**：只有商家營收付款（`SETTLEMENT_REVENUE_TRANSACTION_WHERE`：`buyer_order`，或有訂單的 `unclassified`）。平台方案費、帳單付款、未分類付款的規則不變。
+- **費用**：總額、金流費、平台費都在併入月計算。聯盟佣金與平台月費規則不變。商家自收（byo）的月結沒有撥款，併入月只多列出營收。撥款與否看**併入月**的方案收款方式；併入月沒有方案時視為平台代收，照樣產生月結（見下一節）。
+- **退款**：退款月份不會早於付款的併入月（併入月是第一個未鎖定月份，退款也取第一個未鎖定月份），所以同月互抵、跨月扣回、負餘額結轉都照 F-039。
+- **鎖定前檢查**（`assertSettlementLockable`，依序）：
+  1. 月份還沒結束（UTC；台灣時間次月 1 日 08:00）→ `month_not_ended`。平台月結頁在那之前不顯示鎖定按鈕。
+  2. 本月要扣抵的負餘額來自還沒鎖定的較早月份 → `carry_source_unlocked`，月結頁寫出要先鎖哪個月（`openCarrySourceMonths`）。先鎖本月會把還可能改變的扣抵固定下來，來源月份之後就無法重算（`carry_forward_target_locked`）。
+  3. 退款或結轉改變（F-039）、付款總額或費用改變（A20-11）→ `stale_settlement`，請財務重新產生。選擇擋下而不是自動納入，因為鎖定的金額必須是財務看過的那一份；帳單也是在產生時寫入。付款檢查是兩個彙總查詢，不隨付款筆數增加往返次數。要不要核對費用與撥款，由**該月方案的收款方式**決定，不由草稿上的 0 推斷：平台代收的月份，草稿的撥款基數必須等於營收減費用；商家自收的月份必須是 0。草稿產生後收款方式變了也會回 `stale_settlement`。
+  4. 開啟中的售完退款（A9-01）→ `oversold_refund_pending`。
+- **併發**：入帳交易讀「哪些月份已鎖定」、寫付款；鎖定交易讀付款、寫 `lockedAt`。兩者重疊時 PostgreSQL 一定中止其中一個：入帳會自動重試並改記下一個月；鎖定回 `conflict` 或 `stale_settlement`。
+- **看得懂**：商家月結頁與平台月結頁都在併入月列出「本期包含先前月份的付款」（原付款月份、筆數、付款金額、訂單編號，最多 20 個）。
+- **課程講師與團隊分潤（F／G）**：原本有同樣的漏付，而且遲到的分潤會讓原月份的待出款與帳目不符、永遠無法登記為已出款。出款的彙總、詳細頁與登記出款都改用同一個月份規則。**推廣佣金**用自己的 `AffiliateCommission.monthKey`（A20-04），與付款的月份在同一個入帳交易、由同一個付款時間、同一個 `firstOpenSettlementMonthKey` 決定，所以同一筆遲到訂單的付款與佣金落在同一個月份，由那個月份的同一次鎖定一起結算。例外只有佣金比付款晚建立（重送補建）：佣金取補建當時的第一個未鎖定月份，可能比付款晚，但一定是還會鎖定的月份。
+- **已知限制**：付款所屬月份鎖定後，金流又送來不同的手續費時，不會重算已鎖定的月結（既有行為）。下面的腳本會列出差額（`feeDifferences`），由財務決定是否補調整。
+- **A20-11 之前漏掉的付款**：不自動改任何資料，也不改已鎖定的月結。唯讀腳本（正式站要 owner 授權，`DATABASE_URL` 由核准的 shell 注入）：
+
+  ```sh
+  DATABASE_URL=<由核准的 shell 注入> node --import tsx scripts/settlement-missed-payments.ts
+  ```
+
+  它比對每個已鎖定月結存下的總額與該月付款現在的總額，列出不同的月份、鎖定後才入帳的付款（以伺服器寫訂單事件的時間為準），以及應補給商家的 `missedNetCents`（總額減金流費、平台費；之後的退款已在退款當月扣過，不再扣一次）。`explained: true` 表示列出的付款剛好等於差額；`false` 要逐筆查，不可直接補。每一列都有 `collection`：`platform` 平台代收、`merchant` 商家自收；商家自收的月份不撥款，`missedNetCents` 固定是 0。另外列出三種，都只列出、不改帳：
+  - `monthsWithoutSettlement`：月份已結束、有收款（`paymentCount`）、要扣回的退款（`refundCount`）或要扣回的結轉（`carriedInCents`，負數），但沒有月結。從最早的月份開始，到平台月結頁產生該月月結即可。
+  - `unpaidPlatformMonths`：月結已算進這些付款，但錢是平台收的（付款的 `paymentMode = 'platform'`），月結撥款基數卻是 0。`platformNetCents` 是平台收到、扣掉費用與退款後的淨額。先查該月方案的收款方式為什麼是商家自收，不要直接補。
+  - `feeDifferences`：已鎖定月份的手續費與付款上現在的手續費不同。`owedToMerchantCents` 正數是少撥給商家，負數是多撥。
+  結束碼 0＝四種都沒有、1＝至少一種有、2＝設定或讀取失敗。每種最多 500 列，超過時列在 `truncated`／`truncatedLists`。
+  補回：平台收款的商家，由財務在該商家**未鎖定**月份的月結用「人工調整」補 `missedNetCents`（既有流程：必填原因、達門檻要第二人核准、寫 audit），原因寫上交易 id。調整只收整數新台幣，有角分時由財務決定進位。商家自收的月份不用補。腳本之後仍會列出已補的月份（已鎖定的月結不變），所以補之前要先查該交易 id 是否已在調整紀錄裡。
+- **A20-11 之前漏掉的課程付款（講師出款卡住）**：這種付款的 `settlementMonthKey` 是 NULL，遲到的分潤仍算在原月份，原月份的待出款與帳目不符，登記「已出款」與「作廢」都會回 `conflict`。人工調整只補商家，解不開講師出款，畫面上也沒有其他做法。處理方式是工程人員在 owner 授權下，把該筆付款的 `settlementMonthKey` 設成這個商家第一個未鎖定的月份（就是現在新付款的規則），再重新產生那個月的月結：商家款項與講師分潤都改由那個月結算，原月份的待出款恢復相符、可以登記。**這和人工調整只能擇一**；已經用人工調整補過商家的付款不可以再改月份，否則會重複撥款，要先由財務沖回該筆調整。
+- **舊的遲到佣金與舊的遲到付款不一樣**：A20-04 之前留在已鎖定月份的推廣佣金，會在同一商家下次鎖定月結時自動移到第一個未鎖定月份；A20-11 之前漏掉的付款不會自動移動，要照上面兩點人工處理。
+- **部署順序**：migration（欄位、索引）先於程式。新舊程式同時執行時，舊程式不認得這一欄，只會少算、不會重複算；為避免少算，**部署期間不要產生或鎖定月結；部署後先重新產生草稿再鎖定**（步驟見 `docs/production-database-runbook.md` §9.5）。
+
+### 月結用哪個方案、沒有方案時怎麼算（A20-11 第二輪）
+
+以前月結與排程只看「目前 `active`」的訂閱。商家在月初換方案、或方案款全額退款之後，上個月就算不出月結，平台代收的錢撥不出去（審查 MAJOR-1／2、12-16 金流稽核 M-4）。
+
+- **月份決定方案**：月份 M 的方案是到 M 月底仍有效的訂閱（`startedAt < 月底`，`endedAt` 為空或 `>= 月底`；月底指次月 1 日 00:00 UTC）中 `startedAt` 最新的一筆，只收真的啟用過的 `active`、`ended`。`pending_payment`／`payment_failed`／`payment_superseded` 沒啟用過，`payment_refunded` 已全額退款，都不算。系統有三處會寫 `ended`，都只結束原本 `active` 的訂閱：方案付款入帳與改選免費方案會在同一交易換成新方案；平台管理員結束封測方案（`endBetaPlan`，A21-05）沒有接續的方案，規則仍成立——封測涵蓋到月底的月份算封測方案（費用全是 0），月中結束的那個月沒有方案，買家款照常月結撥款、不開帳單。條件只寫在 `src/lib/settlement-plan.ts`，月結計算、排程、鎖定檢查、兩個月結頁與找漏腳本都用它，不可以另寫一份。
+- **換方案的月份**只有一張帳單，用月底時的方案。月份結束後才換方案，那個月仍用舊方案。
+- **月中換方案、新方案又全額退款**：那個月沒有方案，不開月費帳單，買家款照常撥。舊方案在月中就結束了，不會因為新方案退款而被當成整個月的方案來收費（第二輪複查 MAJOR-1）。
+- **方案首期款全額退款（決策，2026-12-25）**：退掉的是開通時那一筆，但該訂閱之後在任何月份都不再算方案。退款前已開的帳單照常要付，系統不作廢也不改金額；退款時還沒開帳單的月份不補收月費。因此重新產生已開帳單的月份時，月結的月費會是 0，帳單仍是原金額，這是預期的，不影響撥款；要不要改帳單由財務另外處理。
+- **沒有方案、但當月有錢**（已收款的商家營收付款、當月入帳的退款、上期結轉，或已有草稿）：照樣產生月結，視為平台代收（買家結帳一律由平台收款）。月費、超額費、金流月費、聯盟管理費都是 0；付款上記錄的金流手續費與交易服務費照扣，因為撥款是用它們算的。**不建立也不修改帳單**，之前已開的帳單維持原樣。
+- **沒有方案也沒有錢**：手動產生回 `missing_subscription`，月結頁說明不需要月結，不寫任何資料。
+- **排程對象**：有方案涵蓋上個月的商家，加上上個月有錢的其他商家（`vendorIdsWithSettlementMoney`，四個分組查詢，不逐商家查），每家一次。沒有方案時帳單日用預設 5。結果的 `settledWithoutPlan` 是「沒有方案但有產生月結」的家數（包含在 `processed` 內）。
+- **帳單已付款或已退款時仍可重新產生**：帳單完全不動；月結更新付款、退款、手續費、結轉與撥款。月費、超額費、金流月費、聯盟管理費沿用帳單的金額，交易服務費與金流手續費用新算的值。金額不同時，同一交易寫一筆 audit `settlement_paid_invoice_kept`（各欄位的帳單金額與新算金額；排程每次重算都會寫，直到該月鎖定），月結頁提示帳單沒有變，排程計入 `terminalInvoiceConflicts`（也包含在 `processed` 內）。差額要不要另外收退，由財務決定。
+- **看得見還沒有月結的錢**：平台月結頁「有款項但還沒有月結」列出最近 3 個已結束月份的商家與月份（最多 50 列，一次彙總查詢），並分開寫出「有收款」、「要扣回的退款」、「要扣回的結轉」的筆數與金額。只有退款或結轉的月份也會列出：沒有產生月結時，之後的月份仍可以鎖定並全額撥款，這筆錢就少扣了；補產生該月月結後，負餘額會結轉到下一個未鎖定的月份扣回。「帶入產生月結」只預填既有表單，送出時照常驗證。更早的月份用上一節的腳本找。兩處共用 `src/lib/settlement-month-sql.ts` 的 `monthsWithoutSettlementSql`。
+
 ### 已取消訂單收到付款（A8-04）
 
 訂單已是 `cancelled` 時才到的已驗證付款，以前在訂單轉換丟「Cancelled orders cannot be paid」，整筆回滾、付款通知一直失敗重試（錢已被金流收走）。A8-04 起比照「付款後商品已售完」記帳，售完原因為 `order_cancelled`：
@@ -827,7 +895,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 平台向商家收的月費帳單（`Invoice`，`invoiceType: "monthly"`）由 billing-cycle 排程（`src/lib/billing-cycle-job.ts`）或管理員在 `/admin/billing/settlements` 手動產生，兩者都走 `generateSettlementForVendor`（`src/lib/billing-cycle.ts`）。日期規則在 `src/lib/billing.ts`。正式站目前不排 billing-cycle（月費收款尚未開放）。
 
-- **何時開立**：排程每次處理「上個月」，商家的帳單日（`VendorSubscription.billingCycleDay`，預設 5）到了才產生，也就是 `invoiceIssueAt(monthKey, billingCycleDay)`：上個月結束後那個月的帳單日 00:00 UTC。帳單日超過當月天數時取當月最後一天（例如帳單日 31 遇到 2 月取 28 或 29 日）。之後每次執行都會重新產生同一個月份，直到月結鎖定。
+- **何時開立**：排程每次處理「上個月」，對象是有方案涵蓋上個月的商家，加上沒有方案但上個月有錢的商家（後者只產生月結、不開帳單，A20-11）。商家的帳單日（`VendorSubscription.billingCycleDay`，預設 5）到了才產生，也就是 `invoiceIssueAt(monthKey, billingCycleDay)`：上個月結束後那個月的帳單日 00:00 UTC。帳單日超過當月天數時取當月最後一天（例如帳單日 31 遇到 2 月取 28 或 29 日）。之後每次執行都會重新產生同一個月份，直到月結鎖定。
 - **繳費期限（`Invoice.dueAt`）**：存**到期日台灣時間 23:59:59.999**（15:59:59.999 UTC），商家在畫面顯示的那一天整天都能準時繳費。`invoicePaymentDeadline`＝下列兩者較晚的一個到期日：
   - 排定期限 `invoiceDueAt`＝開立日加 `INVOICE_PAYMENT_TERM_DAYS`（7）天；
   - 帳單**第一次建立**那天（UTC 日期）加 7 天。
@@ -837,7 +905,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **2026-12-24 之前存的期限**：舊程式存到期日 00:00 UTC（台灣 08:00），到期日 08:00 之後手動觸發排程就會提早標逾期（複審 NIT-A）。處理方式不需要資料修補：(1) 逾期條件比較「天」，所以舊值也等到台灣隔天才算逾期；(2) 還會被重新產生的月份（上個月、月結未鎖定），下一次產生時把 `dueAt` 改成同一天的 23:59:59.999，之後每次算出來都一樣；提早被標成 `overdue` 的，當天重新產生時改回 `issued`；(3) 不再重新產生的舊帳單維持原值。畫面只顯示日期，三種情況顯示的日期都不變。
 - **到期日仍以 UTC 日期起算**：正常開立的帳單在台灣時間開立日隔天 01:22 建立，畫面上「建立時間 → 繳費期限」看起來可能只差 6 天（例如建立 8/6 01:22、期限 8/12，實際約 6 天 22 小時）。改用台灣日期起算會讓所有準時開立的帳單到期日往後一天，所以沒有改；月份與帳期（`monthRange`）同樣維持 UTC 切月，等會計師確認。
 - **重新產生時哪些狀態不會被改**：
-  - `paid`／`partially_refunded`／`refunded`：金額不同就拒絕（`terminal_invoice_amount_conflict`），金額相同只更新 `dueAt`，狀態與 `paidAt` 不變。
+  - `paid`／`partially_refunded`／`refunded`：金額不同時整張帳單不動、只更新月結並把差額寫進 audit（A20-11；以前是拒絕重新產生）；金額相同只更新 `dueAt`，狀態與 `paidAt` 不變。
   - `issued`／`void`／`draft`：更新金額與 `dueAt`，狀態不變。
   - `overdue`：更新金額與 `dueAt`；只有算出來的期限還沒過（`dueAt >= now`；`dueAt` 剛寫成台灣時間當日結束，所以與逾期條件互補，不會來回跳）時才以條件式更新（限定這張帳單、這個商家、狀態仍是 `overdue`）改回 `issued`。這是為了 A6 之前的舊帳單：舊版把開立日直接當期限，帳單一開立就被標成逾期。期限已過的仍維持 `overdue`。
   - 帳單編號對到別的商家的帳單時拒絕（`conflict`），不覆寫。
@@ -890,6 +958,19 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - AuditLog：`download_registrations_csv`／`download_customers_csv`／`download_orders_csv`，`after` 只有 `rowCount` 與篩選條件；搜尋文字只記「有沒有用」。
 - 不匯出付款方式、卡號片段、交易細節與內部 id；日期都是台灣時間。
 - 只在結帳留下資料、沒有報名的買家不在學員匯出內，請用訂單匯出。
+
+### 封測方案（O-22，A21-05，2026-12-25）
+
+沒有方案的商家（沒有 `active` 的 `VendorSubscription`，`VendorUsageLimit` 沒有資料或上限為 0）直播分鐘**不設上限**，費用由平台負擔。封測期間商家不能自己結帳，所以由平台管理員在 `/admin/vendor-features` 逐家套用。
+
+- **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 90,000 分鐘），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
+- **權限**：與封測模組授權相同：CSRF → 平台財務管理員 → 15 分鐘內 MFA。表單只送商家 ID（結束時加原因），方案、額度與金額都由伺服器決定。
+- **套用**（`applyBetaPlan`，`src/lib/beta-plan-admin.ts`，一個 Serializable 交易）：建立 `active` 訂閱（`platform`、帳單日 5）、寫入額度與 `entitlementStatus: "active"`、下個月 1 日（UTC）重設、寫稽核 `apply_beta_plan`。本月已用量保留；只有 `resetAt` 已過期的舊 `streamMinutesUsed` 歸零，避免上一期的數字因為重設日往後移又被算進本月。
+- **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。
+- **結束**（`endBetaPlan`）：必填原因（只進稽核 `end_beta_plan`），訂閱改 `ended`，額度回到沒有方案（全部為 0、不設上限）。只對 `beta-growth` 有效。結束後有買家款的月份仍照常月結、撥款，不收方案費用：月中結束的那個月沒有方案，不開帳單；月份過完、排程日前才結束的，上個月仍算封測方案（0 元帳單）。規則見「月結用哪個方案、沒有方案時怎麼算（A20-11 第二輪）」，不必先月結才能結束。
+- **收費與推薦**：月底仍是封測方案的月份，月結照常產生，但月費、超額、金流月費與管理費都是 0。月中改買付費方案的月份依月底的付費方案計算（封測涵蓋過的月份不收超額費，另由 A21-01 處理）。封測方案不是「第一次購買」，之後透過推薦連結買付費方案，推薦人仍有佣金。
+- **畫面**：每家商家的卡片顯示方案、實際生效的每月上限與本月已用（和播放檢查讀同樣的資料：`src/lib/vendor-plan-overview.ts`）；清單上方顯示全部未凍結商家中還沒有方案的家數。
+- 測試：`src/lib/beta-plan-admin.db.test.ts`、`src/app/actions/finance-step-up.db.test.ts`、`src/app/(app)/billing/plans/referral-flow.db.test.ts`、`src/app/admin/vendor-features/page.test.tsx`。
 
 ### 封測合作協議閘門（O-11，2026-11-20）
 
@@ -1061,6 +1142,17 @@ Web instance、排程 job 與資料庫各用自己的時鐘；一台寫入、另
 - **前端**：`RegistrationTurnstile` 放在送出按鈕之後，訪客開始使用表單（或送出失敗後）才載入，平常不佔版面；每次送出結束後重新取得 token。同頁多張表單共用一次 `api.js` 載入，載入中才出現的表單也會拿到元件；載入失敗時，下一張表單出現或下一次送出結束後會再試（`src/components/turnstile-widget.tsx`，刻意不用 `next/script`，它做不到這兩點）。元件建立失敗不影響頁面，報名改走嚴格額度。只有公開頁提供 site key（`registrationRetryBoundary` 與直播頁資料），編輯器與預覽不會載入。新增報名入口時要一起帶上元件與 `registrationTurnstilePayload`。
 - **紀錄**：每次未通過寫一行 `registration_human_check_v1`（商家 id、表單 id、原因、是否放行），沒有 token、IP 或報名者資料。設定問題有自己的原因：`secret_invalid`（Cloudflare 說金鑰錯誤或缺少）、`hostname_not_allowed`（token 是真的，但網域不在允許清單）、`not_configured`（只設一半，或在部署環境用測試金鑰），並送監控告警（每個執行個體、每種原因 5 分鐘最多一次，只帶固定字串）。假 token 只會得到 `rejected`，別張表單的 token 是 `action_mismatch`，兩者都不告警。**告警抓不到的情況**：Cloudflare widget 的 Hostname 沒有包含目前網域時，訪客根本拿不到 token，只會看到 `missing` 大量出現，要去檢查 widget 的 Hostname。
 - **限制**：換很多 IP 的攻擊者每個 IP 仍有 5 筆；沒有整張表單的總量上限，因為 Cloudflare 故障時會擋到真正的報名者。
+
+### 沒有指定直播的一頁式網站報名（A21-08，2026-12-25）
+
+一頁式網站沒有選直播時只收名單。即使同一張報名表也綁在某場公開直播上（發布前或發布後綁的都一樣），訪客仍可報名；頁面沒有場次可選，所以不要求場次。
+
+- **伺服器自己確認來源**（`src/app/api/form-submissions/route.ts` 的 `liveSelectionRequirement`），請求內容只用來指出要查哪一頁：多步驟網站（有 `funnelStepId`）沿用 `resolveTrustedFunnelSubmission`（已發布版本、同表單、版本沒有直播、有造訪紀錄）；單頁用 `landingPageId` 重讀已發布版本（`publishedSinglePageCollectsWithoutLive`：同商家、同專案、已發布未封存、版本的表單相同且 `liveId` 為 null；多步驟內容不走這條）。
+- **仍回 400「Live session selection required」**：`/form/[slug]`（有場次清單可選；頁面送出時帶 `__registrationEntry=hosted_form`，即使網址有 `lp` 也要選場次。這個標記只會讓規則變嚴；部署前就開著、沒有標記的頁面照舊處理）、別家商家的頁面、草稿、已下架、已封存、版本有指定直播、版本用別張表單、多步驟網站沒帶步驟或步驟驗不過。有場次可選的表單顯示「請先選擇要參加的直播場次。」；沒有場次可選的頁面表單與問卷顯示「這個頁面的設定已變更或報名已截止，請重新整理後再試。」。原生表單重試也一樣。
+- **結果等同一般表單報名**：`liveId` 為 null、`source: "form"`。只寄 Email 確認信；沒有直播的報名確認信、提醒、開播通知、觀看連結、課後信與追銷序列（這些都以直播或場次選收件人）。名單匯出算「表單」來源；受眾與顧客資料照表單彙整；`form_registered` 自動化照常觸發（限定某頁面的規則仍需多步驟網站的步驟來源，限定某場直播的觸發條件不適用）。報名不會建立任何學員權限。
+- **同一人兩種報名**：同一個 Email 先在頁面留名單、再從 `/form` 選場次報名直播，是兩筆報名、兩封 Email 確認信，`form_registered` 觸發兩次（與同一人報名兩場直播相同）。
+- **發布提醒**：頁面有報名表、沒有選直播，而表單正用在公開場次時，編輯器的發布檢查顯示提醒（不擋發布；提醒查詢失敗時記錄錯誤並略過）。
+- 測試：`src/app/api/form-submissions/page-without-live.db.test.ts`。
 
 ### 觀眾入場續期與暫時性失敗（A12-05，A12-02 審查 M-2）
 

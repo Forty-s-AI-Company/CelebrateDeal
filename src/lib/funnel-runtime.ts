@@ -246,6 +246,37 @@ export async function independentFunnelBindsForm(input: {
   return Boolean(page?.publishedVersion && publicProjectGateSatisfied(page.project, parseFunnelStepPages(page.publishedVersion.content)));
 }
 
+/**
+ * Whether this tenant's currently published single page shows this form and
+ * names no live, so it only collects leads (A21-08). Everything comes from
+ * the published version; a multi-step site answers false because it must be
+ * verified by its step (resolveTrustedFunnelSubmission).
+ */
+export async function publishedSinglePageCollectsWithoutLive(input: {
+  pageId: string | undefined;
+  formId: string;
+  vendorId: string;
+  projectId: string | null;
+  database?: RuntimeDb;
+}) {
+  if (!input.pageId || !input.projectId) return false;
+  const database = input.database ?? getDb();
+  const page = await database.landingPage.findFirst({
+    where: {
+      id: input.pageId,
+      vendorId: input.vendorId,
+      projectId: input.projectId,
+      status: "published",
+      publishedAt: { not: null },
+      archivedAt: null,
+      ...publicFunnelProjectGateWhere(),
+      publishedVersion: { is: { formId: input.formId, liveId: null } },
+    },
+    select: { publishedVersion: { select: { content: true } } },
+  });
+  return Boolean(page?.publishedVersion && !parseFunnelStepPages(page.publishedVersion.content));
+}
+
 /** The unique submission key makes retrying a verified public POST idempotent. */
 export async function recordTrustedFunnelSubmission(input: {
   vendorId: string;
