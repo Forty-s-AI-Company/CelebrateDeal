@@ -100,6 +100,8 @@ import { isSettlementMutationConflict, lockSettlement, settlementMutationErrorCo
 import { refundSettlementMonthKey, settlementLockErrorCode, settlementLockErrorRedirect } from "@/lib/settlement-period";
 import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSuccess } from "@/lib/refund-return-path";
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
+import { applyPlatformBillingRefund, InvoiceRefundProjectionError, platformBillingRefundAudit } from "@/lib/platform-billing-refund";
+import { applyPlatformSubscriptionRefundProjection, PlatformSubscriptionRefundProjectionError } from "@/lib/platform-subscription-refund";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -1818,10 +1820,19 @@ export async function refundPaymentTransactionAction(formData: FormData) {
             trustedCheckoutMetadata: transaction.metadata,
             occurredAt: refundOccurredAt,
           });
+          // A21-11: the plan, the referral commission and the invoice of a
+          // payment made to the platform, by the PayUni refund's own functions.
+          await applyPlatformSubscriptionRefundProjection(tx, updated, refundOccurredAt);
+          const billingRefund = await applyPlatformBillingRefund(tx, {
+            payment: updated,
+            eventIdentity: `refund:${refund.id}`,
+            refundAmountCents,
+            occurredAt: refundOccurredAt,
+          });
 
           return {
             transaction,
-            updated,
+            updated: { ...updated, ...platformBillingRefundAudit(billingRefund) },
             postRefund: {
               vendorId: transaction.vendorId,
               paymentTransactionId: transaction.id,
@@ -1838,7 +1849,8 @@ export async function refundPaymentTransactionAction(formData: FormData) {
           continue;
         }
 
-        if (error instanceof RefundValidationError || isDatabaseTransactionConflict(error)) {
+        if (error instanceof RefundValidationError || error instanceof InvoiceRefundProjectionError
+          || error instanceof PlatformSubscriptionRefundProjectionError || isDatabaseTransactionConflict(error)) {
           redirect(refundReturnPathWithError(returnPath, "refund"));
         }
         throw error;

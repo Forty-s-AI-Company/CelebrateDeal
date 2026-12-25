@@ -6214,6 +6214,8 @@ describe("refundPaymentTransactionAction", () => {
       "redirect:/admin/billing/dashboard",
     );
 
+    // A21-11: and the same referral commission reversal as a PayUni refund.
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
     // A non-PayUni manual refund runs the same post-refund hook (inventory, then invoice after commit).
     expect(vi.mocked(applyPostRefundInTransaction)).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
       eventType: "refunded",
@@ -6361,6 +6363,7 @@ describe("refundPaymentTransactionAction", () => {
       const stagedRefundRecords: unknown[] = [];
       const stagedPaymentTransactions: unknown[] = [];
       await callback({
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async (args: unknown) => {
@@ -6449,6 +6452,7 @@ describe("refundPaymentTransactionAction", () => {
       const stagedRefundRecords: unknown[] = [];
       const stagedPaymentTransactions: unknown[] = [];
       const result = await callback({
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async (args: unknown) => {

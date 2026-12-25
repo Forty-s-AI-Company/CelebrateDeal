@@ -8,6 +8,14 @@ vi.mock("@/lib/payment-providers", async (importOriginal) => ({
   getPaymentProvider: () => ({ id: "payuni", refundPayment: providerMocks.refundPayment }),
 }));
 
+// The manual refund action of a provider without a refund API; only its session boundary is synthetic.
+vi.mock("next/headers", () => ({ headers: vi.fn(async () => new Headers()), cookies: vi.fn() }));
+vi.mock("next/navigation", () => ({ redirect: (url: string): never => { throw new Error(`redirect:${url}`); }, notFound: (): never => { throw new Error("not_found"); } }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: vi.fn(async () => undefined) }));
+vi.mock("@/lib/finance-step-up", () => ({ requireFinanceAdminStepUp: vi.fn(async () => ({ member: { id: "synthetic-finance", role: "platform_admin" } })) }));
+
+import { refundPaymentTransactionAction } from "@/app/actions";
 import { BETA_PLAN_CODE } from "@/lib/beta-plan";
 import { applyBetaPlan } from "@/lib/beta-plan-admin";
 import { getDb } from "@/lib/db";
@@ -159,13 +167,29 @@ async function refundBooks(paymentTransactionId: string) {
 
 const invoiceStatus = async (id: string) => (await db.invoice.findUniqueOrThrow({ where: { id } })).status;
 
-// The two platform paths must give the same result.
+/** The dashboard's refund form for a payment of the demo provider, which only books it here. */
+async function manualRefund(transactionId: string, refundAmountCents: number) {
+  await db.paymentTransaction.update({ where: { id: transactionId }, data: { providerName: "demo" } });
+  const form = new FormData();
+  form.set("id", transactionId);
+  form.set("refundAmount", String(refundAmountCents / 100));
+  return refundPaymentTransactionAction(form).then(() => "returned", (error: unknown) => {
+    if (error instanceof Error && error.message.startsWith("redirect:")) return error.message.slice("redirect:".length);
+    throw error;
+  });
+}
+
+// Every platform path must give the same result.
 const PATHS = [
   ["platform refund", async (vendorId: string, transactionId: string, amount: number) => {
     await expect(platformRefund(vendorId, transactionId, amount)).resolves.toMatchObject({ disposition: "completed" });
   }],
   ["refund reconciled after a timeout", async (vendorId: string, transactionId: string, amount: number) => {
     await expect(timedOutThenReconciled(vendorId, transactionId, amount)).resolves.toMatchObject({ disposition: "reconciled" });
+  }],
+  // A21-11 (A21-03 review): refused in production, but staging and local books must not differ.
+  ["manual refund of another provider", async (_vendorId: string, transactionId: string, amount: number) => {
+    await expect(manualRefund(transactionId, amount)).resolves.not.toContain("error=");
   }],
 ] as const;
 
@@ -413,6 +437,39 @@ describe("a work item whose platform refund still waits for PayUni (A21-02)", ()
     expect(await workItem(eventId)).toMatchObject({ status: CLOSED });
     // The refund that is still waiting stays reserved for its own reconciliation.
     await expect(reconcile(payment.id, invoice.totalCents)).resolves.toMatchObject({ disposition: "reconciled" });
+  });
+});
+
+describe("a manual refund of a provider without a refund API (A21-11)", () => {
+  it("is refused on the production deployment and changes no payment, invoice or commission", async () => {
+    const { vendor, payment: plan } = await referredVendor();
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment } = await payInvoice(vendor.id, invoice);
+    vi.stubEnv("VERCEL_ENV", "production");
+    try {
+      for (const id of [plan.id, payment.id]) {
+        await expect(manualRefund(id, PLAN_PRICE_CENTS)).resolves.toBe("/admin/billing/dashboard?error=refund_provider_unsupported");
+        expect(await refundBooks(id)).toEqual({ status: "paid", refundedAmountCents: 0, processed: 0 });
+        expect(await commissionOf(id)).toEqual({ status: "pending", balance: COMMISSION_CENTS, refundEntries: 0 });
+      }
+      expect(await invoiceStatus(invoice.id)).toBe("paid");
+    } finally {
+      vi.stubEnv("VERCEL_ENV", undefined);
+    }
+  });
+
+  it("ends the plan it paid for, and books nothing when the invoice does not fit the payment", async () => {
+    const { vendor, subscription, payment } = await referredVendor();
+    await manualRefund(payment.id, PLAN_PRICE_CENTS);
+    expect(await db.vendorSubscription.findUniqueOrThrow({ where: { id: subscription.id } })).toMatchObject({ status: "payment_refunded" });
+    expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).toMatchObject({ entitlementStatus: "revoked" });
+
+    const invoice = await issueInvoice(vendor.id, "2026-11");
+    const { payment: invoicePayment } = await payInvoice(vendor.id, invoice);
+    await db.invoice.update({ where: { id: invoice.id }, data: { totalCents: invoice.totalCents + 100 } });
+    await expect(manualRefund(invoicePayment.id, PLAN_PRICE_CENTS)).resolves.toBe("/admin/billing/dashboard?error=refund");
+    expect(await refundBooks(invoicePayment.id)).toEqual({ status: "paid", refundedAmountCents: 0, processed: 0 });
+    expect(await invoiceStatus(invoice.id)).toBe("paid");
   });
 });
 
