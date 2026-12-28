@@ -192,14 +192,8 @@ export async function reconcileCoursePayoutForAllocation(
     ? { vendorId: input.vendorId, monthKey: settledMonthKey, ...monthRange(settledMonthKey) }
     : { vendorId: input.vendorId, monthKey: input.monthKey, start: input.start, end: input.end };
 
-  const existing = await db.coursePayout.findUnique({
-    where: {
-      vendorId_recipientMembershipId_monthKey: {
-        vendorId: input.vendorId,
-        recipientMembershipId: allocation.recipientMembershipId,
-        monthKey: period.monthKey,
-      },
-    },
+  const existing = await db.coursePayout.findFirst({
+    where: { vendorId: input.vendorId, recipientMembershipId: allocation.recipientMembershipId, monthKey: period.monthKey },
   });
   if (!existing || existing.status !== "pending") return existing;
 

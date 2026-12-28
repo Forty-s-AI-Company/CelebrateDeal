@@ -15,7 +15,7 @@ const db = {
   },
   coursePayout: {
     findMany: vi.fn(),
-    findUnique: vi.fn(),
+    findFirst: vi.fn(),
     findUniqueOrThrow: vi.fn(),
     createMany: vi.fn(),
     updateMany: vi.fn(),
@@ -44,7 +44,7 @@ function allocationReference(id: string, transactionId: string, grossAmountCents
 
 beforeEach(() => {
   vi.clearAllMocks();
-  db.coursePayout.findUnique.mockResolvedValue(null);
+  db.coursePayout.findFirst.mockResolvedValue(null);
   db.coursePayout.findUniqueOrThrow.mockResolvedValue({ id: "course-payout-1" });
   db.coursePayout.findMany.mockResolvedValue([]);
   db.coursePayout.createMany.mockResolvedValue({ count: 1 });
@@ -113,7 +113,7 @@ describe("syncCoursePayoutsForSettlement", () => {
 describe("reconcileCoursePayoutForAllocation", () => {
   it("updates only an existing pending payout after a refund ledger change", async () => {
     db.courseCommissionAllocation.findUnique.mockResolvedValue({ recipientMembershipId: "membership-f" });
-    db.coursePayout.findUnique.mockResolvedValue({ id: "course-payout-1", status: "pending" });
+    db.coursePayout.findFirst.mockResolvedValue({ id: "course-payout-1", status: "pending" });
     db.courseCommissionAllocation.findMany.mockResolvedValue([{ recipientMembershipId: "membership-f", ...allocationReference("allocation-f", "transaction-f", 10_000, 9_500) }]);
     db.courseCommissionLedgerEntry.groupBy.mockResolvedValue([{ courseCommissionAllocationId: "allocation-f", _sum: { amountCents: 6_000 } }]);
     db.coursePayout.findUniqueOrThrow.mockResolvedValue({ id: "course-payout-1", finalAmountCents: 6_000 });

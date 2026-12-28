@@ -1662,3 +1662,24 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
 - 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
+
+## 2026-12-29 課程分潤：學生的份從商家月結扣下，由平台付（A22-06）
+
+- `20261229110000_course_promoter_settlement`：forward-only，交易層級 `lock_timeout = 5s`。沒有新 model，沒有改寫或刪除任何列。
+- `Settlement` 新增 `coursePromoterShareCents BIGINT NOT NULL DEFAULT 0`（這個月從商家撥款扣下、由平台付給學生的分潤；負數代表還給商家）與可為空的 `coursePromoterPayer`（`platform`／`merchant`：這個月成立的學生分潤由誰付，鎖定時固定）。既有列是 0 與 NULL。
+- `CourseCommissionLedgerEntry` 新增可為空的 `settlementMonthKey`（CHECK：NULL 或 `YYYY-MM`）與索引 `CourseCommissionLedger_v_settlement_month_idx`。NULL＝付款的結算月份；退款、拒付敗訴、作廢寫入第一個未鎖定的月份。金額 CHECK 放寬：`dispute_lost` 可以是 0（已被退款或作廢沖光）。
+- `CoursePayout` 新增可為空的 `recipientRole`、`payer`、`voidSettlementMonthKey`。唯一鍵由 `(vendorId, recipientMembershipId, monthKey)` 換成 `CoursePayout_recipient_month_role_payer_key`（再加 `recipientRole`、`payer`），因為同一位成員同一個月可以既是講師又是推廣學生。Prisma 可表達，不需要 drift allowlist。
+- CHECK（NOT VALID，只檢查新寫入；既有列都符合）：
+  - `CoursePayout_role_payer_check`：兩欄同時為 NULL（A22-06 之前的列），或 `content_owner`＋`settlement`，或 `promoter`＋`platform`／`merchant`。
+  - `CoursePayout_outcome_payer_check`：只有平台付的列（與舊列）可以離開 `pending`；講師列與商家自付列永遠不能記成已付或作廢。
+  - `CoursePayout_voidSettlementMonthKey_check`：只有 `void` 列可以有值，格式 `YYYY-MM`。
+  - `Settlement_coursePromoterPayer_check`。
+- 不變量：
+  - 每筆分潤帳目只屬於一個結算月份，而且從不加入已鎖定的月份（`appendCourseCommissionLedgerEntry` 在呼叫端的 Serializable 交易內讀鎖定狀態）。月份與付款方只有 `src/lib/course-share-month.ts` 一個定義。
+  - 平台代收月份：商家撥款（不含結轉與調整）＋`coursePromoterShareCents`＋金流手續費＋平台交易費＝營收 − 退款。
+  - 同一個月 `payer = platform` 的 `CoursePayout.commissionAmountCents` 合計＝`Settlement.coursePromoterShareCents`。
+  - `CoursePayout` 只在鎖定時建立一次，金額之後不變；`finalAmountCents = commissionAmountCents + adjustmentAmountCents`，可以是負數。
+  - 平台不留錢：各月扣下的合計＝已匯給學生＋還欠學生的（含未鎖定月份）。
+  - 舊列（`recipientRole`、`payer` 為 NULL）只供顯示，平台不會付。
+- 部署順序：migration 先於程式。正式站沒有課程月結資料。退版：已登記 `prisma/rollback-compatibility.json`：`compatible`；退版期間不要產生或鎖定月結，也不要記錄課程出款。
+- 驗證：`src/lib/course-settlement.db.test.ts`、`src/lib/course-earnings.db.test.ts`。

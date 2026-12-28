@@ -331,9 +331,7 @@ describe("course payouts of a late payment (A20-11)", { timeout: 60_000 }, () =>
       },
     });
     const metadata = { productId: product.id, coursePolicySnapshot: { productId: product.id, contentOwnerMembershipId: teacher.id, promoterShareBps: 2_000, policyVersion: product.coursePolicyVersion } };
-    const payoutOf = (monthKey: string) => db.coursePayout.findUnique({
-      where: { vendorId_recipientMembershipId_monthKey: { vendorId: t.id, recipientMembershipId: teacher.id, monthKey } },
-    });
+    const payoutOf = (monthKey: string) => db.coursePayout.findFirst({ where: { vendorId: t.id, recipientMembershipId: teacher.id, monthKey } });
     const pay = async (monthKey: string) => {
       const form = new FormData();
       form.set("id", (await payoutOf(monthKey))!.id);

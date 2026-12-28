@@ -2376,6 +2376,12 @@ model Settlement {
   carriedInCents              BigInt    @default(0)
   /// F-039 (D-32): negative balance carried to the next open month (<= 0).
   carriedOutCents             BigInt    @default(0)
+  /// A22-06: students' course shares of this month that the platform pays, taken
+  /// from the merchant payout. Negative when more was given back than taken.
+  coursePromoterShareCents    BigInt    @default(0)
+  /// A22-06: who pays the students' shares accrued in this month: `platform`
+  /// (platform-collected) or `merchant` (byo). Fixed by the lock. NULL = older row.
+  coursePromoterPayer         String?
   finalPayoutAmountCents      BigInt    @default(0)
   status                      String    @default("draft")
   lockedAt                    DateTime?
@@ -3744,6 +3750,9 @@ model CourseCommissionLedgerEntry {
   disputeCaseId                String?
   amountCents                  Int
   occurredAt                   DateTime
+  /// A22-06: the settlement month of a refund, lost dispute or void. NULL means
+  /// the settlement month of the payment. Never a month that was already locked.
+  settlementMonthKey           String?
   createdAt                    DateTime                        @default(now())
 
   vendor     Vendor                     @relation(fields: [vendorId], references: [id], onDelete: Restrict)
@@ -3752,6 +3761,7 @@ model CourseCommissionLedgerEntry {
   @@unique([vendorId, deduplicationKey])
   @@index([vendorId, courseCommissionAllocationId, createdAt], map: "CourseCommissionLedger_v_c_a_created_idx")
   @@index([vendorId, courseCommissionAllocationId, disputeCaseId], map: "CourseCommissionLedger_v_c_a_case_idx")
+  @@index([vendorId, settlementMonthKey], map: "CourseCommissionLedger_v_settlement_month_idx")
 }
 
 enum CourseCommissionLedgerEntryType {
@@ -3772,6 +3782,12 @@ model CoursePayout {
   vendorId                String
   recipientMembershipId   String
   monthKey                String
+  /// `content_owner` or `promoter`; NULL = created before A22-06 (display only, never paid).
+  recipientRole           String?
+  /// Who pays this row, fixed when the month is locked: `settlement` (teacher, part of the
+  /// merchant payout), `platform` (student, withheld from the merchant payout) or
+  /// `merchant` (student of a byo month). NULL = created before A22-06.
+  payer                   String?
   commissionAmountCents   Int       @default(0)
   adjustmentAmountCents   Int       @default(0)
   finalAmountCents        Int       @default(0)
@@ -3782,6 +3798,8 @@ model CoursePayout {
   status                  String    @default("pending")
   outcomeReference        String?
   outcomeReason           String?
+  /// Void rows only: the settlement month that gives the withheld money back to the merchant.
+  voidSettlementMonthKey  String?
   paidAt                  DateTime?
   createdAt               DateTime  @default(now())
   updatedAt               DateTime  @updatedAt
@@ -3790,7 +3808,7 @@ model CoursePayout {
   recipient TeamMembership @relation("CoursePayoutRecipient", fields: [vendorId, recipientMembershipId], references: [vendorId, id], onDelete: Restrict)
 
   @@unique([vendorId, id])
-  @@unique([vendorId, recipientMembershipId, monthKey])
+  @@unique([vendorId, recipientMembershipId, monthKey, recipientRole, payer], map: "CoursePayout_recipient_month_role_payer_key")
   @@index([vendorId, monthKey, status])
   @@index([vendorId, recipientMembershipId, createdAt])
 }
