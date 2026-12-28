@@ -5,6 +5,7 @@ import { Card, PageHeader } from "@/components/ui";
 import { requireAuth, requireVendor } from "@/lib/auth";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { effectiveTeamFunnelLocks } from "@/lib/team-funnel-access";
 import { hashShareCode } from "@/lib/team-funnel-sharing";
 
 type ShareProblem = "missing" | "expired" | "disabled" | "not_team";
@@ -79,7 +80,7 @@ export default async function TeamTemplateClaimPage({ searchParams }: { searchPa
         templateName: setting.page.templateVersion.template.name,
         version: setting.page.templateVersion.version,
         webinar: setting.page.live?.title ?? null,
-        lockedFields: setting.page.templateVersion.fieldLocks.map((lock) => lock.field),
+        lockedFields: effectiveTeamFunnelLocks(setting.page.templateVersion.fieldLocks.map((lock) => lock.field)),
       }}
     />
   </>;

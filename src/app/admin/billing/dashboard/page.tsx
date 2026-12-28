@@ -1,12 +1,15 @@
+import { Prisma } from "@prisma/client";
 import Link from "next/link";
 import { AlertTriangle, Banknote, ReceiptText, ShieldCheck, WalletCards } from "lucide-react";
 import { retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
-import { voidAffiliateCommissionAction } from "@/app/actions/affiliate-actions";
+import { CommissionVoidNotice } from "@/components/billing/commission-void-notice";
 import { RefundResultNotice } from "@/components/billing/refund-result-notice";
 import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
+import { VoidAffiliateCommissionForm } from "@/components/billing/void-affiliate-commission-form";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
+import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, COMMISSION_VOID_RESULTS, findVoidedCommission, openCommissionDisputeSql, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -34,13 +37,11 @@ function statusTone(status: string) {
  * A17 MINOR-1: the `?error=` codes this page's own actions return with, each
  * with fixed plain-language text. Refund codes are shown by RefundResultNotice.
  * An unknown value shows nothing; the raw parameter is never rendered.
- * - voidAffiliateCommissionAction: commission, conflict, dispute_open
+ * - voidAffiliateCommissionAction: COMMISSION_VOID_ERROR_MESSAGES
  * - retryWebhookEventAction: webhook, max_retries
  */
 const DASHBOARD_ERROR_MESSAGES = {
-  commission: "這筆聯盟佣金已作廢或找不到，系統沒有做任何變更。",
-  conflict: "同時有其他出款或退款正在處理這筆聯盟佣金，作廢沒有完成、也沒有寫入任何資料；請重新整理頁面後再試一次。",
-  dispute_open: "這筆聯盟佣金有尚未結案的拒付爭議，作廢沒有執行；請等爭議結案後再處理。",
+  ...COMMISSION_VOID_ERROR_MESSAGES,
   webhook: "找不到這筆系統通知事件，沒有重新處理。",
   max_retries: "這筆系統通知已達重試上限，沒有再次重送；請到完整對帳中心處理。",
 } as const;
@@ -56,8 +57,10 @@ type RecentCommissionReadModel = {
   referralCode: string | null;
   monthKey: string;
   commissionAmountCents: number;
+  hasOpenDispute: boolean;
   vendorName: string;
   affiliateName: string | null;
+  status: string;
 };
 
 export default async function AdminBillingDashboardPage({
@@ -66,9 +69,11 @@ export default async function AdminBillingDashboardPage({
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
   await requireFinanceAdmin();
-  const { error } = await searchParams;
+  const { error, result, commission: voidedId } = await searchParams;
   const dashboardError = dashboardErrorMessage(error);
+  const resultCode = !error && typeof result === "string" && Object.hasOwn(COMMISSION_VOID_RESULTS, result) ? result as CommissionVoidResult : null;
   const db = getDb();
+  const voided = resultCode && typeof voidedId === "string" ? await findVoidedCommission(db, voidedId, resultCode) : null;
   const start = sevenDaysAgo();
   // Staging 的 Transaction Pooler 設為單連線；此頁同時發出九個查詢會造成
   // Prisma P2024 pool timeout。依序讀取可維持同一條可用連線，避免 MFA 成功後
@@ -117,7 +122,9 @@ export default async function AdminBillingDashboardPage({
       commission."monthKey",
       commission."commissionAmountCents",
       vendor."name" AS "vendorName",
-      affiliate."name" AS "affiliateName"
+      affiliate."name" AS "affiliateName",
+      commission."status"::text AS "status",
+      ${openCommissionDisputeSql(Prisma.sql`commission."vendorId"`, Prisma.sql`commission."id"`)} AS "hasOpenDispute"
     FROM public."AffiliateCommission" AS commission
     INNER JOIN public."Vendor" AS vendor ON vendor."id" = commission."vendorId"
     LEFT JOIN public."Affiliate" AS affiliate ON affiliate."id" = commission."affiliateId"
@@ -146,6 +153,7 @@ export default async function AdminBillingDashboardPage({
         action={<Link href="/admin/billing/settlements" className="inline-flex h-10 items-center rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">月結管理</Link>}
       />
       <RefundResultNotice />
+      {resultCode && voided ? <CommissionVoidNotice result={resultCode} voided={voided} /> : null}
       {dashboardError ? (
         <p
           role="alert"
@@ -248,8 +256,12 @@ export default async function AdminBillingDashboardPage({
           </Card>
 
           <Card>
-            <h2 className="text-lg font-semibold text-slate-950">聯盟佣金調整</h2>
-            <div className="mt-4 grid gap-3">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold text-slate-950">聯盟佣金調整</h2>
+              <Link href={ADMIN_AFFILIATE_COMMISSIONS_PATH} className="text-sm font-semibold text-primary hover:underline">查看全部佣金</Link>
+            </div>
+            <p className="mb-4 text-sm text-slate-500">只列最新 8 筆未結佣金。作廢等於不付推廣者這筆錢。</p>
+            <div className="grid gap-3">
               {recentCommissions.map((commission) => (
                 <div key={commission.id} className="rounded-lg border border-border p-3">
                   <div className="flex items-start justify-between gap-3">
@@ -259,12 +271,11 @@ export default async function AdminBillingDashboardPage({
                     </div>
                     <p className="font-bold text-slate-950">{formatCurrency(commission.commissionAmountCents)}</p>
                   </div>
-                  <form action={voidAffiliateCommissionAction} className="mt-3 grid grid-cols-[1fr_auto] gap-2">
-                    <CsrfField />
-                    <input type="hidden" name="id" value={commission.id} />
-                    <input name="reason" placeholder="作廢原因" className="h-9 rounded-md border border-border px-2 text-xs" />
-                    <FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢聯盟佣金並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆聯盟佣金？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md border border-orange-200 px-3 text-xs font-semibold text-orange-700 hover:bg-orange-50">作廢佣金</FormSubmitButton>
-                  </form>
+                  <div className="mt-3">
+                    {commission.hasOpenDispute
+                      ? <p className="text-sm text-slate-500">拒付處理中，暫時不能作廢。</p>
+                      : <VoidAffiliateCommissionForm commission={{ id: commission.id, status: commission.status, label: commission.affiliateName ?? commission.referralCode ?? "未綁定推廣者", vendorName: commission.vendorName, monthKey: commission.monthKey, commissionAmountCents: commission.commissionAmountCents }} />}
+                  </div>
                 </div>
               ))}
             </div>
@@ -282,7 +293,7 @@ export default async function AdminBillingDashboardPage({
             <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
               <tr>
                 <th className="px-4 py-3">付款服務</th>
-                <th className="px-4 py-3">Event</th>
+                <th className="px-4 py-3">事件</th>
                 <th className="px-4 py-3">商家</th>
                 <th className="px-4 py-3">狀態</th>
                 <th className="px-4 py-3">錯誤</th>
@@ -302,7 +313,7 @@ export default async function AdminBillingDashboardPage({
                   <td className="px-4 py-3"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
                   <td className="px-4 py-3 text-slate-500">
                     {event.errorMessage ?? "-"}
-                    {event.nextRetryAt ? <p className="mt-1 text-xs">next {formatDateTime(event.nextRetryAt)}</p> : null}
+                    {event.nextRetryAt ? <p className="mt-1 text-xs">下次重試 {formatDateTime(event.nextRetryAt)}</p> : null}
                   </td>
                   <td className="px-4 py-3 text-slate-500">{formatDateTime(event.createdAt)}</td>
                   <td className="px-4 py-3">
@@ -310,7 +321,7 @@ export default async function AdminBillingDashboardPage({
                       <form action={retryWebhookEventAction}>
                         <CsrfField />
                         <input type="hidden" name="id" value={event.id} />
-                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">Retry</FormSubmitButton>
+                        <FormSubmitButton pendingChildren="重送中…" pendingMessage="正在重新處理系統通知，請勿重複送出。" className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">重試</FormSubmitButton>
                       </form>
                     ) : (
                       <span className="text-xs text-slate-500">-</span>

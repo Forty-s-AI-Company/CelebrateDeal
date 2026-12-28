@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ALREADY_REGISTERED_RETRY_MESSAGE, formSubmissionErrorMessage, postRegistrationSubmission } from "./registration-submission-client";
+import { ALREADY_REGISTERED_RETRY_MESSAGE, formSubmissionErrorMessage, postRegistrationSubmission, registrationRefusalMessage } from "./registration-submission-client";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -27,6 +27,21 @@ describe("public registration client contract", () => {
     expect(result.status).toBe(status);
     expect(formSubmissionErrorMessage(status)).not.toContain("internal");
     expect(formSubmissionErrorMessage(status)).toMatch(/請/);
+  });
+
+  it("asks for a live only when the server says the live is not chosen", async () => {
+    const message = "請先選擇要參加的直播場次。";
+    const required = Response.json({ error: "Live session selection required" }, { status: 400 });
+    const unavailable = "這個頁面的設定已變更或報名已截止，請重新整理後再試。";
+    expect(await registrationRefusalMessage(required, { liveChoice: true })).toBe(message);
+    expect(await registrationRefusalMessage(required)).toBe(unavailable);
+    expect(formSubmissionErrorMessage(400, { reason: "session_required" })).toBe(unavailable);
+    // The body stays readable for the caller's next check.
+    expect(await required.json()).toEqual({ error: "Live session selection required" });
+    expect(await registrationRefusalMessage(Response.json({ error: "Invalid form answers" }, { status: 400 }))).toBeNull();
+    expect(await registrationRefusalMessage(new Response("<html>", { status: 400 }))).toBeNull();
+    expect(formSubmissionErrorMessage(400, { reason: "session_required", liveChoice: true })).toBe(message);
+    expect(formSubmissionErrorMessage(400)).toBe("請確認必填欄位與資料格式後再送出。");
   });
 
   it("names the full-or-closed session conflict (409) only for forms that ask for a session", () => {

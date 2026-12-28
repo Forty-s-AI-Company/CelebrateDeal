@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   invoiceFindFirst: vi.fn(),
   paymentTransactionFindFirst: vi.fn(),
+  webhookEventFindFirst: vi.fn(),
   getCsrfToken: vi.fn(),
   notFound: vi.fn(() => {
     throw new Error("not-found");
@@ -13,10 +14,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/csrf", () => ({ getCsrfToken: mocks.getCsrfToken }));
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: async () => () => true }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
     invoice: { findFirst: mocks.invoiceFindFirst },
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst },
+    webhookEvent: { findFirst: mocks.webhookEventFindFirst },
   }),
 }));
 vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
@@ -51,6 +54,7 @@ beforeEach(() => {
   });
   mocks.invoiceFindFirst.mockResolvedValue(invoice);
   mocks.paymentTransactionFindFirst.mockResolvedValue(null);
+  mocks.webhookEventFindFirst.mockResolvedValue(null);
   mocks.getCsrfToken.mockResolvedValue("test-csrf-token");
 });
 
@@ -101,6 +105,48 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).toContain(title);
     expect(html).toContain(label);
     expect(html).toContain("尚未付款");
+    expect(html.includes("已超過繳費期限，帳單仍可付款，請在這裡盡快繳清。")).toBe(status === "overdue");
+  });
+
+  it("explains a month whose fee the plan checkout collected, and a void invoice that needs no payment (A21-01)", async () => {
+    const render = async (data: object) => {
+      mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, ...data });
+      return renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }) }));
+    };
+    const charged = await render({ status: "issued", paidAt: null });
+    expect(charged).not.toContain("本月月費已在選方案時付清");
+    expect(charged).not.toContain("已作廢");
+    await expect(render({ status: "issued", paidAt: null, monthlyFeeCents: 0 })).resolves.toContain("本月月費已在選方案時付清。");
+
+    const voided = await render({ status: "void", paidAt: null });
+    expect(voided).toContain("這張帳單已作廢，不用付款");
+    expect(voided).not.toContain("建立付款交易");
+  });
+
+  it("offers no second payment while a collected one needs platform finance (A21-02)", async () => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    const render = async (query = {}) => renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }), searchParams: Promise.resolve(query) }));
+    expect(await render()).toContain("建立付款交易");
+
+    mocks.webhookEventFindFirst.mockResolvedValue({ id: "work-item" });
+    const html = await render({ status: "paid" });
+
+    expect(html).toContain("需要平台處理");
+    expect(html).not.toContain("建立付款交易");
+    expect(html).not.toContain("已更新為已付款");
+    expect(mocks.webhookEventFindFirst).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ vendorId: "vendor-current", payload: { path: ["reconciliation", "invoiceId"], equals: invoice.id } }),
+    }));
+  });
+
+  it.each([
+    ["confirming", "上一筆付款還在確認中"],
+    ["manual_review", "正在由平台人工確認"],
+    ["query_failed", "目前無法向金流確認上一筆付款的結果"],
+  ])("explains error=%s", async (error, message) => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    const html = renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }), searchParams: Promise.resolve({ error }) }));
+    expect(html).toContain(message);
   });
 
   it("renders only a tenant-scoped, allowlisted provider checkout snapshot", async () => {
@@ -171,6 +217,22 @@ describe("/billing/invoices/[invoiceId] route", () => {
 
     expect(html).not.toContain("javascript:alert(1)");
     expect(html).not.toContain("前往安全付款頁");
+  });
+
+  it("explains a provider without an external payment page in plain words (A20-10)", async () => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    mocks.paymentTransactionFindFirst.mockResolvedValue({
+      id: "transaction-manual",
+      metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id, checkoutSession: { provider: "demo", mode: "manual", nextAction: "await_manual_confirmation" } },
+    });
+
+    const html = renderToStaticMarkup(await InvoiceDetailPage({
+      params: Promise.resolve({ invoiceId: invoice.id }),
+      searchParams: Promise.resolve({ status: "checkout", transactionId: "transaction-manual" }),
+    }));
+
+    expect(html).toContain("目前的付款服務還沒有提供外部付款頁面");
+    expect(html).not.toContain("adapter");
   });
 
   it("does not expose a stale pending checkout after the invoice is no longer payable", async () => {

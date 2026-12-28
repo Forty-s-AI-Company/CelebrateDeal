@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
-import { writeAuditLog } from "@/lib/audit";
+import { writeAuditLogInTransaction } from "@/lib/audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import {
@@ -46,28 +46,32 @@ export async function updateVendorBetaFeatureGrantsAction(formData: FormData) {
     : null;
 
   // Compare-and-set on the value read above so two admins cannot silently
-  // overwrite each other's change.
-  const result = await db.vendor.updateMany({
-    where: {
-      id: vendor.id,
-      betaFeatureGrants: { equals: vendor.betaFeatureGrants },
-      // The merchant may save its own toggles at the same time; never overwrite them blindly.
-      ...(enabledFeatureModules ? { enabledFeatureModules: { equals: vendor.enabledFeatureModules } } : {}),
-    },
-    data: { betaFeatureGrants: grants, ...(enabledFeatureModules ? { enabledFeatureModules } : {}) },
+  // overwrite each other's change. The audit entry is saved with the change or
+  // not at all: which months are billed is read from it (billingOpenForMonth).
+  const saved = await db.$transaction(async (tx) => {
+    const result = await tx.vendor.updateMany({
+      where: {
+        id: vendor.id,
+        betaFeatureGrants: { equals: vendor.betaFeatureGrants },
+        // The merchant may save its own toggles at the same time; never overwrite them blindly.
+        ...(enabledFeatureModules ? { enabledFeatureModules: { equals: vendor.enabledFeatureModules } } : {}),
+      },
+      data: { betaFeatureGrants: grants, ...(enabledFeatureModules ? { enabledFeatureModules } : {}) },
+    });
+    if (result.count !== 1) return false;
+    await writeAuditLogInTransaction(tx, {
+      vendorId: vendor.id,
+      actorId: user.id,
+      actorLabel: "platform_admin",
+      action: "update_vendor_beta_feature_grants",
+      targetType: "vendor",
+      targetId: vendor.id,
+      before: { betaFeatureGrants: before },
+      after: { betaFeatureGrants: grants },
+    });
+    return true;
   });
-  if (result.count !== 1) redirect(`${ADMIN_PATH}?error=conflict&${target}${hash}`);
-
-  await writeAuditLog({
-    vendorId: vendor.id,
-    actorId: user.id,
-    actorLabel: "platform_admin",
-    action: "update_vendor_beta_feature_grants",
-    targetType: "vendor",
-    targetId: vendor.id,
-    before: { betaFeatureGrants: before },
-    after: { betaFeatureGrants: grants },
-  });
+  if (!saved) redirect(`${ADMIN_PATH}?error=conflict&${target}${hash}`);
   revalidatePath("/", "layout");
   redirect(`${ADMIN_PATH}?saved=1&${target}${hash}`);
 }

@@ -4,11 +4,13 @@ import { CircleCheck, RotateCcw } from "lucide-react";
 import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/app/actions/admin-billing-actions";
 import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
 import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
+import { PlatformPaymentWorkItemCard } from "@/components/billing/platform-payment-work-item-card";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
+import { invoiceStatusLabel } from "@/lib/invoice-presentation";
 import { getDb } from "@/lib/db";
 import { refundSearchHref } from "@/lib/admin-refund-search";
 import { formatCurrency, formatDateTime } from "@/lib/format";
@@ -27,6 +29,7 @@ import type { PayUniRefundCompletionFailure } from "@/lib/payuni-refund-completi
 import { REFUND_RESULT_REFUNDED } from "@/lib/refund-return-path";
 import { oversoldOrderReason } from "@/lib/oversold-payment-state";
 import { PAYUNI_REFUND_ERROR_MESSAGES } from "@/lib/payuni-refund-outcome";
+import { platformPaymentWorkItemReason } from "@/lib/platform-payment-work-items";
 import { findExhaustedPaidRecoveryPaymentStatus, isRecoverableExhaustedPaidEvent } from "@/lib/payment-webhook-exhausted-recovery";
 import { loadOversoldRefundDefaults, type RefundFormDefaults } from "@/lib/oversold-refund-prefill";
 import { reconcileWebhookEvent } from "@/lib/reconciliation";
@@ -65,6 +68,9 @@ const CLOSE_ERROR_MESSAGES = {
   confirm: "請勾選確認後再結案。",
   reason_not_allowed: "這筆是「付款後商品已售完」的退款工作，款項已確認收到，只能選「已在金流後台全額退款給買家」或「其他（請在備註說明）」。",
   reason_not_allowed_refund_completion: "這筆是「金流已退款、本系統沒有記帳」的對帳工作，錢已經退出去了，只能選「其他（請在備註說明）」並寫下處理方式。",
+  // A21-02: collected money that was not used (platform-payment-work-items.ts).
+  reason_not_allowed_collected: "這筆款項已確認收到，只能選「已在金流後台全額退款」或「其他（請在備註說明）」。",
+  note_required_collected: "選「已在金流後台全額退款」時，請在備註填寫金流的退款編號或退款日期，方便之後對帳。這次沒有結案。",
   conflict: "結案時剛好有其他處理（例如金流重送同一筆通知）在更新同一筆資料，這次沒有任何變更。請重新整理頁面確認狀態後再試一次。",
   refund_in_progress: "這筆交易還有一筆平台退款在等金流結果，這次沒有結案也沒有記帳。請先到退款對帳頁確認那筆退款的結果，再回來處理。",
   // A9-01 review MINOR-4: this close books a refund, so it needs something to reconcile it with.
@@ -121,12 +127,15 @@ function lookupMessage<T extends Record<string, string>>(messages: T, value: unk
   return typeof value === "string" && Object.hasOwn(messages, value) ? messages[value as keyof T] : null;
 }
 
-function ManualReconciliationCloseCard({ eventId, allowedReasons, oversold }: {
+function ManualReconciliationCloseCard({ eventId, allowedReasons, oversold, collectedPayment }: {
   eventId: string;
   allowedReasons: readonly ManualReconciliationCloseReason[];
   /** A9-01: closing an oversold work item as refunded at the provider books that refund. */
   oversold: boolean;
+  /** A21-02: a collected payment that was not used; refunding it at the provider needs a note. */
+  collectedPayment: boolean;
 }) {
+  const noteRequiredForRefund = oversold || collectedPayment;
   // A7 / A8-03: only the reasons that fit this kind of event are offered
   // (the close action enforces the same list).
   const reasons = Object.entries(MANUAL_RECONCILIATION_CLOSE_REASONS)
@@ -139,7 +148,11 @@ function ManualReconciliationCloseCard({ eventId, allowedReasons, oversold }: {
         {oversold ? "除了下方「已在金流後台全額退款」的記帳之外，" : ""}不會更改任何金額、付款狀態或退款紀錄，也不會呼叫金流。被保留的庫存之後由系統的逾期清理依未付款流程釋放。
       </p>
       <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-red-800">
-        <li>若金流之後又送來同一筆通知、或補單排程再次查到同樣的異常，系統會重新列入待人工對帳（可能是同一筆或另開一筆），屆時需要再處理一次。</li>
+        {collectedPayment ? (
+          <li>結案後，金流再送來同一筆通知也不會重新開啟這筆事件。</li>
+        ) : (
+          <li>若金流之後又送來同一筆通知、或補單排程再次查到同樣的異常，系統會重新列入待人工對帳（可能是同一筆或另開一筆），屆時需要再處理一次。</li>
+        )}
         {oversold ? (
           <li data-testid="close-books-provider-refund">選「已在金流後台全額退款給買家」時：結案會在本系統記下這筆全額退款（剩餘款項、金流費與平台費全數退回商家），交易標為已退款，月結照平台退款一樣扣回；不會呼叫金流。請確認退款已在金流後台完成，並在備註<strong>必填</strong>退款日期或金流的退款編號。選「其他」不會記帳。</li>
         ) : (
@@ -159,7 +172,7 @@ function ManualReconciliationCloseCard({ eventId, allowedReasons, oversold }: {
           </select>
         </label>
         <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-          {oversold ? "備註（選「其他」或「已在金流後台全額退款」時必填）" : "備註（選填，選「其他」時必填）"}
+          {noteRequiredForRefund ? "備註（選「其他」或「已在金流後台全額退款」時必填）" : "備註（選填，選「其他」時必填）"}
           <textarea
             name="note"
             rows={3}
@@ -268,7 +281,7 @@ function OversoldRefundCard({ eventId, open, payment, defaults, cancelledOrder }
 }
 
 const REFUND_COMPLETION_STATE_CHANGED = "送出後這筆交易的狀態或已退金額變了（例如另一個處理已先記了退款），本系統不能照原樣記這筆退款。請到退款對帳頁核對 PayUni 實際退款金額；對不上請找工程協助。";
-const REFUND_COMPLETION_ACCOUNTING_MISMATCH = "方案訂閱、聯盟佣金或課程分潤紀錄無法承接這筆退款，退款對帳通常也記不進去，請找工程協助。";
+const REFUND_COMPLETION_ACCOUNTING_MISMATCH = "方案訂閱、商家帳單、聯盟佣金或課程分潤紀錄無法承接這筆退款，退款對帳通常也記不進去，請找工程協助。";
 
 /** A8-03 (review m-3): fixed plain-language causes; the raw error is never shown. */
 const REFUND_COMPLETION_FAILURE_MESSAGES: Record<PayUniRefundCompletionFailure, string> = {
@@ -283,6 +296,7 @@ const REFUND_COMPLETION_FAILURE_MESSAGES: Record<PayUniRefundCompletionFailure, 
   fee_exceeds_remaining: REFUND_COMPLETION_STATE_CHANGED,
   order_not_refundable: "送出後訂單狀態變了，訂單無法收這筆退款，退款對帳通常也記不進去，請找工程協助處理訂單與退款紀錄。",
   platform_subscription_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
+  invoice_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
   affiliate_calculation_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
   course_allocation_mismatch: REFUND_COMPLETION_ACCOUNTING_MISMATCH,
 };
@@ -333,11 +347,50 @@ async function loadRefundCompletionPayment(event: { vendorId: string | null; pay
   });
 }
 
-function closeErrorMessage(closeError: string | undefined, refundCompletion: boolean) {
-  return lookupMessage(
-    CLOSE_ERROR_MESSAGES,
-    refundCompletion && closeError === "reason_not_allowed" ? "reason_not_allowed_refund_completion" : closeError,
-  );
+/** A21-02: the unused payment, bound to the event's own vendor (no vendor, no payment). */
+async function loadPlatformPaymentWorkItem(event: { eventId: string; vendorId: string | null; payload: Parameters<typeof reconciliationMatchedTransactionId>[0] }) {
+  const reason = platformPaymentWorkItemReason(event);
+  if (!reason) return null;
+  const transactionId = reconciliationMatchedTransactionId(event.payload);
+  if (!transactionId || !event.vendorId) return { reason, payment: null };
+  const payment = await getDb().paymentTransaction.findFirst({
+    where: { id: transactionId, vendorId: event.vendorId },
+    select: { id: true, orderNumber: true, providerTradeNo: true, currency: true, grossAmountCents: true, refundedAmountCents: true },
+  });
+  return { reason, payment };
+}
+
+function PlatformPaymentWorkItemSection({ workItem, event }: {
+  workItem: Awaited<ReturnType<typeof loadPlatformPaymentWorkItem>>;
+  event: { status: string; payload: unknown };
+}) {
+  if (!workItem) return null;
+  return <PlatformPaymentWorkItemCard reason={workItem.reason} open={event.status === MANUAL_RECONCILIATION_STATUS} payload={event.payload} payment={workItem.payment} />;
+}
+
+function closeErrorMessage(closeError: string | undefined, kind: { refundCompletion: boolean; collectedPayment: boolean }) {
+  const wording: Record<string, string> = kind.refundCompletion
+    ? { reason_not_allowed: "reason_not_allowed_refund_completion" }
+    : kind.collectedPayment
+      ? { reason_not_allowed: "reason_not_allowed_collected", note_required_provider_refund: "note_required_collected" }
+      : {};
+  return lookupMessage(CLOSE_ERROR_MESSAGES, closeError && Object.hasOwn(wording, closeError) ? wording[closeError] : closeError);
+}
+
+const CHECK_VALUE_LABELS: Record<string, string> = {
+  missing: "找不到",
+  none: "無",
+  "Invalid payload": "內容格式不正確",
+  "Valid internal payment payload": "格式正確的付款資料",
+  "missing webhook vendor scope": "尚未歸屬商家",
+  "invoiceId in trusted checkout metadata": "付款資料中的帳單編號",
+  "issued or overdue while payment is not settled": "付款完成前應為待付款或已逾期",
+};
+
+/** A21-12: statuses and placeholders in the checks are shown in Chinese; ids and amounts as they are. */
+function checkValue(key: string, value: string) {
+  if (Object.hasOwn(CHECK_VALUE_LABELS, value)) return CHECK_VALUE_LABELS[value];
+  return key === "invoice_status" ? invoiceStatusLabel(value) : value;
 }
 
 function JsonBlock({ value }: { value: unknown }) {
@@ -368,7 +421,7 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-semibold text-slate-950">PayUni EncryptInfo / HashInfo 診斷</h2>
             <Badge tone={data.payuni.hashInfoVerification === "pass" ? "green" : data.payuni.hashInfoVerification === "fail" ? "orange" : "gray"}>
-              {data.payuni.hashInfoVerification ?? "not_checked"}
+              {statusLabel("finance", data.payuni.hashInfoVerification ?? "not_checked")}
             </Badge>
           </div>
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -505,7 +558,8 @@ export default async function AdminBillingWebhookDetailPage({
   const payload = event.payload as { raw?: unknown; normalized?: unknown; diagnostics?: unknown };
   const oversold = isOversoldReconciliationEvent(event);
   const refundCompletion = isRefundCompletionReconciliationEvent(event);
-  const closeError = closeErrorMessage(query?.closeError, refundCompletion);
+  const workItem = await loadPlatformPaymentWorkItem(event);
+  const closeError = closeErrorMessage(query?.closeError, { refundCompletion, collectedPayment: workItem !== null });
   const refundCompletionPayment = refundCompletion ? await loadRefundCompletionPayment(event) : null;
   // A7: the payment named by the event, bound to the event's own vendor (no vendor, no payment).
   const matchedTransactionId = oversold ? reconciliationMatchedTransactionId(event.payload) : null;
@@ -563,7 +617,7 @@ export default async function AdminBillingWebhookDetailPage({
           <p className="mt-2 font-semibold text-slate-950">{event.vendor?.name ?? "-"}</p>
         </Card>
         <Card>
-          <p className="text-sm text-slate-500">Retry</p>
+          <p className="text-sm text-slate-500">重試次數</p>
           <p className="mt-2 font-semibold text-slate-950">{event.retryCount} / {event.maxRetries}</p>
         </Card>
         <Card>
@@ -594,7 +648,9 @@ export default async function AdminBillingWebhookDetailPage({
 
       {refundCompletion ? <RefundCompletionCard open={event.status === MANUAL_RECONCILIATION_STATUS} payment={refundCompletionPayment} failure={refundCompletionFailureCategory(event.payload)} /> : null}
 
-      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} /> : null}
+      <PlatformPaymentWorkItemSection workItem={workItem} event={event} />
+
+      {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} collectedPayment={workItem !== null} /> : null}
 
       <ExhaustedPaidRecoverySection eventId={event.id} exhaustedPaid={exhaustedPaid} paymentStatus={exhaustedPaidPaymentStatus} query={query} />
 
@@ -631,7 +687,7 @@ export default async function AdminBillingWebhookDetailPage({
       </div>
 
       <Card className="mt-6">
-        <h2 className="mb-4 text-lg font-semibold text-slate-950">Reconciliation Checks</h2>
+        <h2 className="mb-4 text-lg font-semibold text-slate-950">對帳檢查</h2>
         <div className="grid gap-3">
           {reconciliation.map((check) => (
             <div key={check.key} className="grid gap-3 rounded-lg border border-border p-4 md:grid-cols-[1fr_auto] md:items-start">
@@ -643,8 +699,8 @@ export default async function AdminBillingWebhookDetailPage({
                 {check.detail ? <p className="mt-2 text-sm text-slate-500">{check.detail}</p> : null}
               </div>
               <div className="text-sm text-slate-500 md:text-right">
-                <p>Expected: <span className="font-mono text-slate-800">{check.expected}</span></p>
-                <p>Actual: <span className="font-mono text-slate-800">{check.actual}</span></p>
+                <p>應為：<span className="font-mono text-slate-800">{checkValue(check.key, check.expected)}</span></p>
+                <p>目前：<span className="font-mono text-slate-800">{checkValue(check.key, check.actual)}</span></p>
               </div>
             </div>
           ))}

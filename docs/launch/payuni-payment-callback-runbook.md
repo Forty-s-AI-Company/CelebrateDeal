@@ -92,6 +92,36 @@
 
 A7 上線前因庫存不足卡在 `failed`／`retrying`、錯誤是 `InventoryUnavailableError` 的舊付款事件，下一次重試時會改走上面的流程變成「售完待退款」；已用盡重試的，需要 owner 授權後在 Webhook 對帳中心手動重送一次。
 
+### 方案或帳單的收款用不上、同一訂單被扣兩次（A21-02）
+
+錢已經驗證收到，交易照記 `paid`，付款通知回 200。Sentry 送一次 error（`operation`＝下表的 reason，fingerprint `platform-payment-work-item`，`webhookEventId`＝事件 id，沒有商家、訂單編號或金額）。
+
+| 事件 id | reason | 情況 | 處理 |
+|---|---|---|---|
+| `manual:plan-superseded:<交易 id>` | `plan_superseded_payment` | 商家付款完成前已改選別的方案，沒有開通 | 和商家確認後全額退款 |
+| `manual:invoice-payment:<交易 id>` | `invoice_amount_mismatch` | 金額和帳單目前總額不同，帳單仍未付款 | 全額退款，再請商家依目前金額重新付款 |
+| 同上 | `invoice_already_paid` | 帳單已由另一筆付清 | 全額退款這一筆 |
+| 同上 | `invoice_not_payable` | 帳單當時不是可付款狀態 | 核對帳單後全額退款 |
+| `manual:duplicate-capture:<交易 id>:<第二筆 TradeNo>` | `duplicate_capture` | 同一訂單被 PayUni 扣了第二筆（方案、帳單或買家訂單） | **只能在 PayUni 後台**退第二筆 TradeNo |
+
+1. 從告警的 `webhookEventId` 或「待人工對帳」清單開啟事件，詳細頁會說明原因、金額與兩個 TradeNo。
+2. 前四種優先在平台退款頁**全額退款**：退款會留下紀錄，事件自動結案，帳單、商家目前的方案與直播用量額度都不會改變。部分退款時事件維持開啟。平台退款還在等 PayUni 結果時不能手動結案（`closeError=refund_in_progress`）；到退款對帳頁記帳後會自動結案。
+3. `duplicate_capture` **不要用平台退款**：平台只會退已入帳的那一筆，會把正常的訂單退掉。到 PayUni 後台以詳細頁的「要退的第二筆交易序號」退款，再回來結案。
+4. 已在 PayUni 後台退款時，選「已在金流後台全額退款」並在備註填退款編號或日期（必填）。這種結案不會在本系統記下退款，交易仍是已付款。其他處理方式選「其他」並寫備註；另外兩個原因會被拒絕（`closeError=reason_not_allowed`）。
+5. 帳單事件沒有結案前，商家不能再付同一張帳單。
+6. 結案後，PayUni 重送同一筆通知不會重新開啟事件。
+7. 退款通知失敗、代碼是 `order_ambiguous` 時，先核對通知裡的 TradeNo：和付款紀錄的不同，代表退的是另一筆沒有記錄到的扣款。到 PayUni 後台確認那筆已收款又退款即可，**不要**對本系統的付款再退款。
+8. 商家重試付款時，PayUni 回報請款已取消（`capture_cancelled`）也會開一筆待人工對帳事件。到 PayUni 後台確認沒有收款後，選「已向金流確認沒有收款（或授權已取消）」結案，商家再按付款就會建立新的付款。
+
+上線前就已經「付了被取代的方案」的舊紀錄不會自動補建事件。可用唯讀查詢找出來（Production 需 owner 授權）：
+
+```sql
+SELECT p.id, p."vendorId" FROM "PaymentTransaction" p
+JOIN "VendorSubscription" s ON s.id = p.metadata->>'platformSubscriptionId' AND s."vendorId" = p."vendorId"
+WHERE p.status = 'paid' AND s.status = 'payment_superseded'
+  AND p.metadata->'platformPaymentWorkItem' IS NULL;
+```
+
 ### 平台退款：PayUni 已退款但本系統沒有記帳（A8-03，`refund_completed_at_provider_not_booked`）
 
 平台退款會先檢查交易、訂單、金額、費用、處理中的退款與訂閱／聯盟／課程分潤紀錄都能記帳，才送 PayUni；檢查不過就不送，畫面顯示沒有送出的原因。極少數情況下，PayUni 接受退款後、本系統記帳時失敗，例如資料庫同時有其他處理一直衝突（重試 3 次仍失敗）、PayUni 回覆的退款序號已記在另一筆退款上、送出後訂單狀態或課程分潤（拒付沖銷）被改掉，或資料庫暫時錯誤。（同一筆交易有處理中的退款時，PayUni 的退款通知會被擋下等候對帳，不會在這段期間先記帳。）此時退款頁會顯示「PayUni 已退款、尚未記帳，請勿再退」，並且：
@@ -169,7 +199,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 ## 5. 待 Sandbox 樣本驗證
 
 1. Notify 與 Return 是否都帶外層 `Status`（R448-05）。若 Notify 沒帶，所有付款都會進人工對帳，必須在第一筆 Sandbox 付款時確認。
-2. TradeStatus 4／9 是否會出現在 UPP 回呼（R448-04）。卡片失敗（2）之後，能不能用同一個 MerTradeNo 在 UPP 頁重試成 1。如果能，failed 會先釋放升級折抵，必須先調整這條路徑。
+2. TradeStatus 4／9 是否會出現在 UPP 回呼（R448-04）。卡片失敗（2）之後，能不能用同一個 MerTradeNo 在 UPP 頁重試成 1（官方公開文件沒有答案，2026-12-24 查證見 `payuni-tradestatus-mapping.md` §5.1）。如果能，failed 會先釋放升級折抵，必須先調整這條路徑。
 3. TradeStatus 8 之後，PayUni 會不會再送一次最終 Notify。
 4. `Credit=1` 是否真的只顯示信用卡；Apple／Google／Samsung Pay 回報的 PaymentType 是什麼。
 5. NotifyURL 回非 2xx 時，PayUni 的重送次數與間隔。
@@ -180,7 +210,7 @@ SELECT count(*) FROM "WebhookEvent" WHERE status = 'needs_manual_reconciliation'
 10. 付款期限（A7 PR ①）：所有 PayUni UPP 結帳（買家商品結帳、方案訂閱、帳單付款、加購恢復）現在送 `TradeLExpireSec=600`（`src/lib/checkout-payment-window.ts`，庫存保留維持 30 分鐘；PayUni 不帶時預設可能就是 600）。合併後在 staging 確認：
     - UPP 頁是否顯示付款期限；期限內付款的 Notify／Return 內容是否與之前相同。
     - 超過 600 秒後在付款頁送出是否被 PayUni 拒絕，回什麼 `Status`／`TradeStatus`（是否送 `TradeStatus 4` 的 Notify，並照 §1 的 4 處理）。
-    - **舊表單重送**：用超過 600 秒前產生的同一張表單（買家結帳以同一冪等鍵重送，回傳的是當初存下、`Timestamp` 是舊的表單）再送 UPP，看 PayUni 是否拒絕。若 PayUni 從打開付款頁才計時（舊表單仍可付款），A7 PR ② 要在 `src/app/api/payments/checkout/route.ts` 的重送路徑（約 :834-855）加「表單太舊就不回傳」的檢查；方案結帳的 `reuse`（`platform-plan-checkout.ts`）同樣要評估。
+    - **舊表單重送**：用超過 600 秒前產生的同一張表單（買家結帳以同一冪等鍵重送，回傳的是當初存下、`Timestamp` 是舊的表單）再送 UPP，看 PayUni 是否拒絕。若 PayUni 從打開付款頁才計時（舊表單仍可付款），買家結帳已在保留到期後不再回傳舊表單（A20-06，`loadPendingCheckoutHold`）；方案結帳的 `reuse`（`platform-plan-checkout.ts`）仍要評估。
     - **方案結帳**：方案結帳超過 10 分鐘後在 `/billing/plans` 再按一次（繼續付款，回傳舊表單）的結果。
     - 若 PayUni 實際允許超過 600，回頭調整常數與 60～600 的檢查。
     - 合併前無法驗證（Sandbox 付款流程只接受已在 master 上的 SHA）；staging 驗證失敗就 revert。

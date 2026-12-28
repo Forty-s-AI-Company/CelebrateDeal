@@ -1,14 +1,41 @@
 import { invoiceIssueAt, monthRange, taiwanDayStart } from "@/lib/billing";
 import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
 import { getDb } from "@/lib/db";
+import { vendorIdsWithSettlementMoney } from "@/lib/settlement-money";
+import { DEFAULT_BILLING_CYCLE_DAY, SETTLEMENT_PLAN_ORDER, settlementMonthPlanWhere } from "@/lib/settlement-plan";
 
 export type BillingCycleJobResult = {
   monthKey: string;
   processed: number;
+  /** Part of `processed`: no plan covered the month, but it had money, so it was settled without an invoice (A20-11). */
+  settledWithoutPlan: number;
   skippedNotDue: number;
   locked: number;
   conflicts: number;
+  /**
+   * Part of `processed`: the invoice is already paid or refunded and now adds
+   * up to something else. The settlement was updated, the invoice was not, and
+   * the difference is in the audit log (`settlement_paid_invoice_kept`).
+   */
   terminalInvoiceConflicts: number;
+  /**
+   * Part of `processed`: the invoice is issued or overdue and the month now
+   * adds up to something else. The job never changes an issued invoice; the
+   * settlements page lists both amounts until finance regenerates (A21-01).
+   */
+  openInvoiceDifferences: number;
+  /**
+   * Part of `processed`: the invoice is void, which is final, and the month
+   * now adds up to something, which nobody is charged. In the audit log
+   * (`settlement_void_invoice_kept`); engineering decides what to do (A21-01).
+   */
+  voidInvoiceDifferences: number;
+  /**
+   * Part of `processed`: a plan covered the month but it was settled without
+   * billing, because the merchant has no billing module or nothing is left to
+   * charge (A21-01).
+   */
+  settledWithoutInvoice: number;
   streamReconciliationRequired: number;
   /** Vendors whose month contains non-TWD money; settled manually (F-041). */
   unsupportedCurrency: number;
@@ -37,7 +64,9 @@ export type BillingCycleJobOptions = {
 };
 
 /**
- * Issue last month's invoices once each vendor's issue day has arrived, then
+ * Settle last month and issue its invoices once each vendor's issue day has
+ * arrived: every vendor whose plan covered the month, whatever its plan is
+ * today, and every other vendor with money in it, each once (A20-11). Then
  * mark issued invoices whose due day (the Taiwan day of `dueAt`) is over as
  * overdue: a run at any time on the due day itself, Taiwan time, never does.
  * An invoice's due day is never earlier than INVOICE_PAYMENT_TERM_DAYS after
@@ -51,6 +80,9 @@ export type BillingCycleJobOptions = {
  * moves `issued` to `overdue`; paid, refunded and void invoices are never
  * touched.
  *
+ * An invoice that is already issued keeps its amounts however often the job
+ * runs: only the settlement and the payout follow the month (A21-01).
+ *
  * The job intentionally stops at invoice generation. It does not charge a
  * stored payment method, because the provider-neutral application contract
  * does not yet prove a PayUni recurring-charge request in sandbox.
@@ -63,24 +95,30 @@ export async function runBillingCycleJob(
   const monthKey = monthKeyForPreviousMonth(now);
   const { start, end } = monthRange(monthKey);
   const vendorScope = options.vendorIds ? { vendorId: { in: [...options.vendorIds] } } : {};
-  const subscriptions = await db.vendorSubscription.findMany({
-    where: {
-      ...vendorScope,
-      status: "active",
-      startedAt: { lt: end },
-      OR: [{ endedAt: null }, { endedAt: { gte: start } }],
-    },
-    select: { vendorId: true, billingCycleDay: true, startedAt: true },
-    orderBy: { startedAt: "desc" },
-  });
+  const [subscriptions, vendorIdsWithMoney] = await Promise.all([
+    db.vendorSubscription.findMany({
+      where: { ...vendorScope, ...settlementMonthPlanWhere({ start, end }) },
+      select: { vendorId: true, billingCycleDay: true, startedAt: true },
+      orderBy: SETTLEMENT_PLAN_ORDER,
+    }),
+    vendorIdsWithSettlementMoney(db, monthKey, options.vendorIds),
+  ]);
+  const candidates = [
+    ...subscriptions.map(({ vendorId, billingCycleDay }) => ({ vendorId, billingCycleDay, hasPlan: true })),
+    ...vendorIdsWithMoney.map((vendorId) => ({ vendorId, billingCycleDay: DEFAULT_BILLING_CYCLE_DAY, hasPlan: false })),
+  ];
 
   const result: BillingCycleJobResult = {
     monthKey,
     processed: 0,
+    settledWithoutPlan: 0,
     skippedNotDue: 0,
     locked: 0,
     conflicts: 0,
     terminalInvoiceConflicts: 0,
+    openInvoiceDifferences: 0,
+    voidInvoiceDifferences: 0,
+    settledWithoutInvoice: 0,
     streamReconciliationRequired: 0,
     unsupportedCurrency: 0,
     missingSubscription: 0,
@@ -90,28 +128,32 @@ export async function runBillingCycleJob(
   };
   const seenVendorIds = new Set<string>();
 
-  // calculateSettlement selects the newest active subscription. Mirror that
-  // deterministic ordering here so one vendor is never generated twice.
-  for (const subscription of subscriptions) {
-    if (seenVendorIds.has(subscription.vendorId)) continue;
-    seenVendorIds.add(subscription.vendorId);
+  // The first candidate of a vendor is the plan calculateSettlement selects
+  // (same condition and order), so one vendor is never generated twice.
+  for (const candidate of candidates) {
+    if (seenVendorIds.has(candidate.vendorId)) continue;
+    seenVendorIds.add(candidate.vendorId);
 
-    if (invoiceIssueAt(monthKey, subscription.billingCycleDay) > now) {
+    if (invoiceIssueAt(monthKey, candidate.billingCycleDay) > now) {
       result.skippedNotDue += 1;
       continue;
     }
 
     try {
-      await generateSettlementForVendor(subscription.vendorId, monthKey, { now });
+      const generated = await generateSettlementForVendor(candidate.vendorId, monthKey, { now, scheduled: true });
       result.processed += 1;
+      if (!candidate.hasPlan) result.settledWithoutPlan += 1;
+      if (generated.invoiceOutcome === "kept_paid" && generated.invoiceDifference) result.terminalInvoiceConflicts += 1;
+      if (generated.invoiceOutcome === "kept_scheduled") result.openInvoiceDifferences += 1;
+      if (generated.invoiceOutcome === "kept_void" && generated.invoiceDifference) result.voidInvoiceDifferences += 1;
+      if (generated.invoiceOutcome === "billing_closed" || generated.invoiceOutcome === "nothing_to_bill") result.settledWithoutInvoice += 1;
     } catch (error) {
       if (error instanceof BillingCycleError) {
         if (error.code === "locked") result.locked += 1;
         else if (error.code === "conflict") result.conflicts += 1;
-        else if (error.code === "terminal_invoice_amount_conflict") result.terminalInvoiceConflicts += 1;
         else if (error.code === "stream_reconciliation_required") result.streamReconciliationRequired += 1;
         else if (error.code === "unsupported_currency") result.unsupportedCurrency += 1;
-        else if (error.code === "missing_vendor") result.missingSubscription += 1;
+        else if (error.code === "missing_vendor" || error.code === "missing_subscription") result.missingSubscription += 1;
         else result.failed += 1;
       } else {
         result.failed += 1;
@@ -120,7 +162,8 @@ export async function runBillingCycleJob(
   }
 
   const overdue = await db.invoice.updateMany({
-    where: { ...vendorScope, status: "issued", dueAt: { lt: taiwanDayStart(now) } },
+    // An invoice without an amount is nothing to pay, so it is never overdue (A21-01).
+    where: { ...vendorScope, status: "issued", totalCents: { gt: 0 }, dueAt: { lt: taiwanDayStart(now) } },
     data: { status: "overdue" },
   });
   result.overdueMarked = overdue.count;

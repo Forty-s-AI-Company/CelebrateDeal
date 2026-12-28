@@ -114,6 +114,7 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
     "FormSubmission_verified_email_normalized_idx",
     "LiveChatMessage_hidden_vendorId_liveId_updatedAt_idx",
     "PaymentTransaction_payuni_reconcilable_createdAt_idx",
+    "PaymentTransaction_vendorId_settlementMonthKey_late_idx",
     "PaymentTransaction_vendorId_sourceLiveId_paid_idx",
   ]);
 });

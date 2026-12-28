@@ -22,6 +22,19 @@ import {
 import { EVERGREEN_CONSULTATION_EVENT_TYPE } from "@/lib/evergreen-offer-timeline";
 import { LivePurchaseBroadcastPanel } from "@/components/live-purchase-broadcast-panel";
 import { useLiveProductPush } from "@/components/use-live-product-push";
+import {
+  clearLiveEntryAttribution,
+  fetchLivePartnerDestination,
+  hasEntryClue,
+  hasLivePartnerEntry,
+  isReloadedPage,
+  isResumedLivePartnerEntry,
+  readLivePartnerEntry,
+  recordLiveEntryClick,
+  rememberLivePartnerEntry,
+  type LivePartnerEntry,
+  type LivePartnerRecords,
+} from "@/lib/live-partner-destination-client";
 import type { LivePushedProduct } from "@/lib/live-product-push-contract";
 import { LiveViewerPrivateChat } from "@/components/live-viewer-private-chat";
 import { LiveWaitingBackdrop } from "@/components/live-waiting-backdrop";
@@ -52,7 +65,6 @@ const clientHeaders = {
   "X-CelebrateDeal-Client": "web",
 };
 
-export const DIRECT_ENTRY_ATTRIBUTION_ENDPOINT = "/api/affiliate-attribution/direct-entry";
 
 const playbackPanels = [
   { key: "chat", label: "聊天", Icon: MessageCircle },
@@ -80,7 +92,8 @@ export function affiliateClickEndpoint(sourcePageSlug: string | null) {
 
 export function shouldResetAffiliateAttribution(search: string) {
   const params = new URLSearchParams(search);
-  return !params.get("ref")?.trim() && !params.get("sourcePage")?.trim();
+  // A share code is a new entry too: its click replaces (or, when invalid, clears) the attribution.
+  return !params.get("ref")?.trim() && !params.get("sourcePage")?.trim() && !params.get("share")?.trim();
 }
 
 /** Removes the bearer share token from the browser URL before external navigation or Referer generation. */
@@ -92,13 +105,6 @@ export function stripLiveShareFromUrl(value: string) {
   } catch {
     return value;
   }
-}
-
-function useLiveQueryParam(name: string) {
-  return useMemo(() => {
-    if (typeof window === "undefined") return null;
-    return new URLSearchParams(window.location.search).get(name);
-  }, [name]);
 }
 
 export type LivePageData = {
@@ -123,6 +129,8 @@ export type LivePageData = {
   /** Only used by direct component fixtures; public pages resolve this after admission. */
   videoUrl?: string | null;
   vendorId: string;
+  /** Present only when the viewer's own cookies name a downline of this Live (A21-09). */
+  partnerRecords?: LivePartnerRecords;
   admissionRequired?: boolean;
   /** Real viewer chat stays opt-in so isolated fixtures never start polling. */
   chatEnabled?: boolean;
@@ -1029,14 +1037,12 @@ export async function requestCheckout({
   return true;
 }
 
-function DirectEntryAttributionReset({ enabled }: { enabled: boolean }) {
+/** Sent when the page opens, not when the broadcast starts: a reload of the waiting room would keep the old attribution. */
+function DirectEntryAttributionReset({ startsDirectEntry }: { startsDirectEntry: boolean }) {
   useEffect(() => {
-    if (!enabled || typeof window === "undefined" || !shouldResetAffiliateAttribution(window.location.search)) return;
-    void fetch(DIRECT_ENTRY_ATTRIBUTION_ENDPOINT, {
-      method: "POST",
-      headers: clientHeaders,
-    }).catch(() => undefined);
-  }, [enabled]);
+    if (!startsDirectEntry || typeof window === "undefined" || !shouldResetAffiliateAttribution(window.location.search)) return;
+    void clearLiveEntryAttribution();
+  }, [startsDirectEntry]);
 
   return null;
 }
@@ -1060,7 +1066,8 @@ type LiveInteractionEvent = LivePageData["interactionEvents"][number];
 type LiveProduct = LivePageData["products"][number];
 type SpotlightCardState = "expanded" | "minimized" | "dismissed";
 type ExternalNavigationIntent =
-  | { kind: "product"; productId: string; label: string; url: string }
+  /** `partnerName` is set when the link is a downline's own instead of the upline's. */
+  | { kind: "product"; productId: string; label: string; url: string; partnerName?: string }
   | { kind: "cta"; label: string; url: string };
 
 function resolveProductSpotlight(products: LiveProduct[], triggeredEvents: LiveInteractionEvent[]) {
@@ -1170,14 +1177,18 @@ function ExternalNavigationConfirmDialog({
   }, [intent, isConfirming, onCancel]);
   if (!intent) return null;
   const title = intent.kind === "product" ? "前往外部商品頁？" : "開啟外部連結？";
+  const isPartnerLink = intent.kind === "product" && intent.partnerName !== undefined;
   return (
     <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-4" role="dialog" aria-modal="true"
       onClick={(event) => { if (event.target === event.currentTarget && !isConfirming) onCancel(); }}
       aria-labelledby="external-navigation-title" aria-describedby="external-navigation-description">
       <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-slate-950 shadow-2xl">
         <h2 id="external-navigation-title" className="text-lg font-black">{title}</h2>
-        <p id="external-navigation-description" className="mt-2 text-sm leading-6 text-slate-600">
-          你即將離開直播前往「{intent.label}」。直播已暫停，離開後直播聲音會中斷；{resumesOnCancel ? "回來後會自動接續直播目前的進度。" : "取消後請自行按播放繼續觀看。"}
+        <p id="external-navigation-description" className="mt-2 text-sm leading-6 text-slate-600 [overflow-wrap:anywhere]">
+          {isPartnerLink
+            ? <>你即將離開直播，前往夥伴{intent.partnerName ? <>「<bdi>{intent.partnerName}</bdi>」</> : ""}提供的商品頁。即將前往的網域：<strong data-testid="partner-destination-domain" dir="ltr" className="my-2 block rounded-md bg-slate-100 px-3 py-2 text-base font-bold text-slate-950">{new URL(intent.url).hostname}</strong>商品內容與價格以該網站為準，可能和直播間顯示的不同。</>
+            : <>你即將離開直播前往「{intent.label}」。</>}
+          直播已暫停，離開後直播聲音會中斷；{resumesOnCancel ? "回來後會自動接續直播目前的進度。" : "取消後請自行按播放繼續觀看。"}
         </p>
         <div className="mt-5 grid grid-cols-2 gap-3">
           <button ref={cancelButtonRef} type="button" onClick={onCancel} disabled={isConfirming} className="min-h-11 rounded-xl border border-slate-300 bg-white px-4 text-sm font-black disabled:opacity-60">
@@ -1545,11 +1556,27 @@ function useMiniPlayerState() {
   return { isExpanded, setIsExpanded, isPaused, setIsPaused, isMuted, setIsMuted };
 }
 
-function useLiveAttributionParams() {
+/**
+ * How the viewer entered (A21-09). Without a clue in the URL, the page props
+ * say whether the viewer's own cookies name a downline: from a registration,
+ * or from an earlier click of this visit that a reload must keep.
+ */
+function useLivePartnerVisit(live: Pick<LivePageData, "id" | "partnerRecords">) {
+  const entry = useMemo(() => readLivePartnerEntry(live.id), [live.id]);
+  const reloaded = useMemo(() => isReloadedPage(), []);
+  useEffect(() => rememberLivePartnerEntry(live.id, entry), [entry, live.id]);
+  // Decided before this entry is remembered: only a second visit in this document is a resumed one.
+  const resumed = useMemo(() => isResumedLivePartnerEntry(live.id, entry), [entry, live.id]);
+  const hasClue = hasEntryClue(entry);
+  const keepsClick = !hasClue && reloaded && live.partnerRecords?.click === true;
+  const registered = live.partnerRecords?.registration === true;
   return {
-    referralCode: useLiveQueryParam("ref"),
-    sourcePageSlug: useLiveQueryParam("sourcePage"),
-    liveShareCode: useLiveQueryParam("share"),
+    entry,
+    resumed,
+    /** The registration gives the click; an earlier entry of this visit stays when the page was only reloaded. */
+    recordsRegistration: registered && !hasClue && !keepsClick,
+    startsDirectEntry: !hasClue && !keepsClick && !registered,
+    asksDestination: hasLivePartnerEntry(entry) || registered || keepsClick,
   };
 }
 
@@ -1844,11 +1871,45 @@ function hasRevealedProducts(latestProductEvent: LiveInteractionEvent | undefine
   return Boolean(latestProductEvent && spotlightCardProduct);
 }
 
+function focusedElement() {
+  return typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+/**
+ * Asks the server where the downline who brought this viewer in sends the
+ * pressed product. `ignored`: another press is already being answered, or the
+ * viewer left the room or bought something else (`abandon`) meanwhile.
+ */
+function usePartnerDestinationLookup(live: Pick<LivePageData, "id" | "vendorId">, entry: LivePartnerEntry) {
+  const [isPending, setIsPending] = useState(false);
+  const pendingRef = useRef(false);
+  const lookupIdRef = useRef(0);
+  useEffect(() => () => { lookupIdRef.current += 1; }, []);
+  function abandon() {
+    lookupIdRef.current += 1;
+  }
+  async function find(productId: string) {
+    if (pendingRef.current) return { ignored: true, destination: null };
+    pendingRef.current = true;
+    setIsPending(true);
+    const lookupId = lookupIdRef.current;
+    try {
+      const destination = await fetchLivePartnerDestination({ vendorId: live.vendorId, liveId: live.id, productId, ...entry });
+      return { ignored: lookupIdRef.current !== lookupId, destination };
+    } finally {
+      pendingRef.current = false;
+      setIsPending(false);
+    }
+  }
+  return { isPending, find, abandon };
+}
+
 function useExternalNavigationIntent({
   live,
   latestCtaEvent,
   admissionStatus,
-  referralCode,
+  partnerVisit,
+  onPartnerCheckout,
   videoRef,
   checkoutNavigation,
   streamUsage,
@@ -1860,7 +1921,9 @@ function useExternalNavigationIntent({
   live: LivePageData;
   latestCtaEvent: LiveInteractionEvent | undefined;
   admissionStatus: LiveAdmissionStatus;
-  referralCode: string | null;
+  partnerVisit: ReturnType<typeof useLivePartnerVisit>;
+  /** Lets the page-independent player stay on while the downline's own product is at checkout. */
+  onPartnerCheckout?: (productId: string) => void;
   videoRef: RefObject<HTMLVideoElement | null>;
   checkoutNavigation: ReturnType<typeof useCheckoutNavigationLock>;
   streamUsage: ReturnType<typeof useStreamUsageTracker>;
@@ -1875,8 +1938,11 @@ function useExternalNavigationIntent({
   const confirmLockRef = useRef(false);
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const resumeOnCancelRef = useRef(false);
+  const { referralCode } = partnerVisit.entry;
+  const partnerLookup = usePartnerDestinationLookup(live, partnerVisit.entry);
 
-  async function completeProductCheckout(product: LiveProduct, checkoutUrl?: string, flashSaleRunId?: string) {
+  /** `product` is the live product pressed; `checkoutProductId` differs only for a downline's own product. */
+  async function completeProductCheckout(product: LiveProduct, checkoutUrl?: string, flashSaleRunId?: string, checkoutProductId = product.id) {
     if (!checkoutNavigation.begin()) return;
     setCheckoutError(null);
     void trackClientAnalytics({
@@ -1887,7 +1953,7 @@ function useExternalNavigationIntent({
     });
     let keepNavigationLocked = false;
     try {
-      const started = await requestCheckout({ vendorId: live.vendorId, productId: product.id, checkoutUrl, navigateInternal: (path) => router.push(flashSaleRunId ? `${path}?flashSale=${encodeURIComponent(flashSaleRunId)}` : path) });
+      const started = await requestCheckout({ vendorId: live.vendorId, productId: checkoutProductId, checkoutUrl, navigateInternal: (path) => router.push(flashSaleRunId ? `${path}?flashSale=${encodeURIComponent(flashSaleRunId)}` : path) });
       if (!started) setCheckoutError("目前無法完成結帳，請稍後再試。");
       else if (!checkoutUrl) {
         keepNavigationLocked = true;
@@ -1898,10 +1964,8 @@ function useExternalNavigationIntent({
     }
   }
 
-  function openIntent(nextIntent: ExternalNavigationIntent) {
-    triggerElementRef.current = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
+  function openIntent(nextIntent: ExternalNavigationIntent, trigger = focusedElement()) {
+    triggerElementRef.current = trigger;
     resumeOnCancelRef.current = Boolean(resumeLivePlayback && videoRef.current && !videoRef.current.paused);
     videoRef.current?.pause();
     setIsPlaybackPaused(true);
@@ -1915,11 +1979,29 @@ function useExternalNavigationIntent({
     const product = live.products.find((item) => item.id === productId);
     if (!product) return setCheckoutError("目前無法完成結帳，請稍後再試。");
     // 快閃優惠只走原生結帳；不沿用舊播放器快照中的外部付款網址。
-    if (flashSaleRunId) return completeProductCheckout(product, undefined, flashSaleRunId);
-    if (!product.checkoutUrl) return completeProductCheckout(product, undefined, flashSaleRunId);
+    // 優惠只屬於原本的商品，所以快閃搶購也不換成下線的連結。
+    if (flashSaleRunId) {
+      partnerLookup.abandon();
+      return completeProductCheckout(product, undefined, flashSaleRunId);
+    }
+    // 直播按鈕會在查詢期間停用而失去焦點，先記住它，留在直播時才能還原。
+    const trigger = focusedElement();
+    if (partnerVisit.asksDestination) {
+      const lookup = await partnerLookup.find(product.id);
+      if (lookup.ignored) return;
+      if (lookup.destination?.kind === "platform") {
+        onPartnerCheckout?.(lookup.destination.productId);
+        return completeProductCheckout(product, undefined, undefined, lookup.destination.productId);
+      }
+      if (lookup.destination) {
+        const { url, partnerName } = lookup.destination;
+        return openIntent({ kind: "product", productId: product.id, label: product.name, url, partnerName }, trigger);
+      }
+    }
+    if (!product.checkoutUrl) return completeProductCheckout(product);
     const checkoutUrl = parseSafeExternalHttpUrl(product.checkoutUrl);
     if (!checkoutUrl) return setCheckoutError("目前無法完成結帳，請稍後再試。");
-    openIntent({ kind: "product", productId: product.id, label: product.name, url: checkoutUrl });
+    openIntent({ kind: "product", productId: product.id, label: product.name, url: checkoutUrl }, trigger);
   }
 
   async function trackCta() {
@@ -1955,7 +2037,7 @@ function useExternalNavigationIntent({
   return {
     intent,
     isConfirming,
-    isPending: intent !== null,
+    isPending: intent !== null || partnerLookup.isPending,
     trackProduct,
     trackCta,
     confirm,
@@ -1977,14 +2059,16 @@ function interactionControlsObscured(panel: PlaybackPanel, isCheckoutOverlay: bo
 }
 
 /** Page view and affiliate click, each sent once per admitted playback scope. */
-function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, referralCode, sourcePageSlug, liveShareCode }: {
+function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, partnerVisit }: {
   live: LivePageData;
   admitted: boolean;
   visitorId: string;
-  referralCode: string | null;
-  sourcePageSlug: string | null;
-  liveShareCode: string | null;
+  partnerVisit: ReturnType<typeof useLivePartnerVisit>;
 }) {
+  const { entry: { referralCode, sourcePageSlug, liveShareCode }, recordsRegistration, resumed } = partnerVisit;
+  // The share code is gone from the URL at once, so its click cannot wait for
+  // the broadcast: a viewer reloading the waiting room would lose it.
+  const recordsClick = Boolean(liveShareCode || (admitted && (referralCode || sourcePageSlug || recordsRegistration)));
   useEffect(() => {
     if (!admitted) return;
     void trackClientAnalytics({
@@ -1995,20 +2079,18 @@ function useAdmittedPlaybackAnalytics({ live, admitted, visitorId, referralCode,
     });
   }, [admitted, live.id, live.slug, live.vendorId]);
   useEffect(() => {
-    if (!admitted || (!referralCode && !sourcePageSlug && !liveShareCode) || typeof window === "undefined") return;
-    void fetch(affiliateClickEndpoint(sourcePageSlug), {
-      method: "POST",
-      headers: clientHeaders,
-      body: JSON.stringify({
-        liveId: live.id,
-        vendorId: live.vendorId,
-        visitorId,
-        ...(referralCode ? { referralCode } : {}),
-        ...(liveShareCode ? { shareCode: liveShareCode } : {}),
-        landingPath: `${window.location.pathname}${window.location.search}`,
-      }),
+    if (!recordsClick || typeof window === "undefined") return;
+    void recordLiveEntryClick(affiliateClickEndpoint(sourcePageSlug), {
+      liveId: live.id,
+      vendorId: live.vendorId,
+      visitorId,
+      ...(referralCode ? { referralCode } : {}),
+      ...(liveShareCode ? { shareCode: liveShareCode } : {}),
+      ...(recordsRegistration ? { registration: true } : {}),
+      ...(resumed ? { resumed: true } : {}),
+      landingPath: `${window.location.pathname}${window.location.search}`,
     });
-  }, [admitted, live.id, live.vendorId, liveShareCode, referralCode, sourcePageSlug, visitorId]);
+  }, [live.id, live.vendorId, liveShareCode, recordsClick, recordsRegistration, referralCode, resumed, sourcePageSlug, visitorId]);
 }
 
 /**
@@ -2112,7 +2194,7 @@ function useViewerProductPresentation({ live, triggeredEvents, enabled, onAdmiss
   };
 }
 
-export function LivePlayback({ live }: { live: LivePageData }) {
+export function LivePlayback({ live, onPartnerCheckout }: { live: LivePageData; onPartnerCheckout?: (productId: string) => void }) {
   const router = useRouter(); const pathname = usePathname();
   const isCheckoutOverlay = isInternalCheckoutPath(pathname);
   const runtimeState = getClientRuntimeState(live);
@@ -2235,7 +2317,8 @@ export function LivePlayback({ live }: { live: LivePageData }) {
       : getOrCreateVisitorId(live.vendorId, () => crypto.randomUUID(), () => window.localStorage)),
     [live.vendorId],
   );
-  const { referralCode, sourcePageSlug, liveShareCode } = useLiveAttributionParams();
+  const partnerVisit = useLivePartnerVisit(live);
+  const { referralCode, sourcePageSlug, liveShareCode } = partnerVisit.entry;
   const streamUsage = useStreamUsageTracker({
     vendorId: live.vendorId,
     liveId: live.id,
@@ -2261,10 +2344,11 @@ export function LivePlayback({ live }: { live: LivePageData }) {
     enabled: productPushEnabled(live, isPlayableRuntime, admissionStatus),
     onAdmissionInvalid: refreshAdmission,
   });
-  const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, referralCode, videoRef,
+  const externalNavigation = useExternalNavigationIntent({ live, latestCtaEvent, admissionStatus, onPartnerCheckout,
+    partnerVisit, videoRef,
     checkoutNavigation, streamUsage, router, setCheckoutError, setIsPlaybackPaused,
     resumeLivePlayback: liveWindow.resumeWhenLive });
-  useAdmittedPlaybackAnalytics({ live, admitted: isPlayableRuntime && admissionStatus === "admitted", visitorId, referralCode, sourcePageSlug, liveShareCode });
+  useAdmittedPlaybackAnalytics({ live, admitted: isPlayableRuntime && admissionStatus === "admitted", visitorId, partnerVisit });
   useHlsPlayback({ videoRef, playableSource, playableUrl, vendorId: live.vendorId, liveId: live.id, runtimeState });
 
 
@@ -2306,10 +2390,10 @@ export function LivePlayback({ live }: { live: LivePageData }) {
         currentSeconds={currentSeconds}
         events={live.interactionEvents}
         onCheckout={externalNavigation.trackProduct}
-        obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.isPending)}
+        obscured={interactionControlsObscured(panel, isCheckoutOverlay, externalNavigation.intent !== null)}
         enabled={canUseLiveAdvancedInteractions(isPlayableRuntime, admissionStatus, live.admissionRequired)}
       />
-      <DirectEntryAttributionReset enabled={isPlayableRuntime} />
+      <DirectEntryAttributionReset startsDirectEntry={partnerVisit.startsDirectEntry} />
       <LiveShareUrlCleanup liveShareCode={liveShareCode} />
       <section className={playbackSectionClass(isCheckoutOverlay, isPlayableRuntime)}>
         <div

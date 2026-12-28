@@ -5,15 +5,18 @@ import { Badge, Card, PageHeader } from "@/components/ui";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { payInvoiceAction } from "@/app/actions/invoice-actions";
+import { PlanFeePrepaidNote } from "@/components/plan-fee-prepaid-note";
 import { requireVendorFinance } from "@/lib/auth";
 import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
-import { invoiceStatusLabel, invoiceStatusTone } from "@/lib/invoice-presentation";
+import { planFeePrepaidReader } from "@/lib/plan-fee-month";
+import { invoiceStatusLabel, invoiceStatusTone, OVERDUE_INVOICE_HINT } from "@/lib/invoice-presentation";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
 import { PrintInvoiceButton } from "./print-invoice-button";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
+import { openInvoicePaymentWorkItem } from "@/lib/platform-payment-work-items";
 
 type InvoiceDetailPageProps = {
   params: Promise<{ invoiceId: string }>;
@@ -71,6 +74,10 @@ const paymentErrors: Record<string, string> = {
   checkout: "目前無法建立付款頁，這筆付款交易已停止，請稍後再試。",
   not_payable: "這筆帳單目前不是可付款狀態。",
   conflict: "付款交易狀態與帳單不一致，系統已停止建立新交易，請交由客服處理。",
+  // A21-02: the merchant pressed again for a payment that is still undecided.
+  confirming: "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。",
+  manual_review: "這張帳單的付款正在由平台人工確認，確認完成前請不要重複付款。",
+  query_failed: "目前無法向金流確認上一筆付款的結果，沒有建立新付款。請稍後再試。",
   checkout_in_progress: "付款交易正在建立中，系統已避免重複建立交易；請稍候重新整理帳單頁。",
 };
 
@@ -100,8 +107,13 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
       ? (checkout ? paymentMessage("checkout") : null)
       : paymentMessage(requestedStatus);
   const paymentErrorCode = queryText(query?.error);
-  const errorMessage = paymentErrors[paymentErrorCode] ?? null;
+  // A21-02 F-6: money was collected for this invoice but did not settle it.
+  const needsPlatform = isPayable && await openInvoicePaymentWorkItem(db, { vendorId: vendor.id, invoiceId: invoice.id }) !== null;
+  const errorMessage = needsPlatform
+    ? "已收到這張帳單的一筆款項，但金額或帳單狀態不符，需要平台處理。平台已收到通知，處理完成前請不要重複付款。"
+    : paymentErrors[paymentErrorCode] ?? null;
 
+  const planFeePrepaid = invoice.monthlyFeeCents === 0 && (await planFeePrepaidReader(db, vendor.id))(invoice);
   const isReceipt = invoice.status === "paid";
   const title = isReceipt ? "付款收據" : "帳單明細";
   const lineItems = [
@@ -175,6 +187,8 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
               </tbody>
             </table>
           </div>
+          {planFeePrepaid ? <PlanFeePrepaidNote /> : null}
+          {invoice.status === "void" ? <p className="mt-3 text-sm text-slate-700">這張帳單已作廢，不用付款；以上是開立時的金額。</p> : null}
         </section>
 
         <section className="ml-auto grid max-w-sm gap-2 border-t border-border pt-5 text-sm">
@@ -189,7 +203,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
           csrfToken={csrfToken}
           statusMessage={statusMessage}
           errorMessage={errorMessage}
-          suppressCheckoutStart={paymentErrorCode === "checkout_in_progress"}
+          suppressCheckoutStart={needsPlatform || paymentErrorCode === "checkout_in_progress"}
         />
 
         <footer className="mt-6 border-t border-border pt-4 text-xs leading-5 text-slate-500">
@@ -225,6 +239,7 @@ function InvoicePaymentSection({
     <section className="mt-6 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-slate-700">
       {statusMessage && <p className="font-medium text-blue-900">{statusMessage}</p>}
       {errorMessage && <p className="font-medium text-red-700">{errorMessage}</p>}
+      <OverdueNotice invoice={invoice} blocked={suppressCheckoutStart} />
 
       {isPayable && !checkout && csrfToken && !suppressCheckoutStart && (
         <form action={payInvoiceAction} className="mt-4">
@@ -262,11 +277,16 @@ function InvoicePaymentSection({
 
       {checkout?.mode === "manual" && (
         <p className="mt-3 text-slate-600">
-          目前付款 adapter 尚未提供外部付款頁；交易保持待處理，不會誤標記已付款。
+          目前的付款服務還沒有提供外部付款頁面；交易保持待處理，不會誤標記已付款。
         </p>
       )}
     </section>
   );
+}
+
+function OverdueNotice({ invoice, blocked }: { invoice: InvoicePaymentView; blocked: boolean }) {
+  if (blocked || invoice.status !== "overdue" || invoice.totalCents <= 0) return null;
+  return <p className="font-medium text-orange-800">{OVERDUE_INVOICE_HINT.replace("請打開帳單", "請在這裡")}</p>;
 }
 
 function Detail({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {

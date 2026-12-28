@@ -69,7 +69,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { lockSettlementAction } from "@/app/actions";
 import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
 import AdminBillingSettlementsPage from "@/app/admin/billing/settlements/page";
-import { calculateSettlement } from "@/lib/billing";
+import { calculateSettlement, monthRange } from "@/lib/billing";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { getDb } from "@/lib/db";
@@ -156,7 +156,7 @@ type Tenant = Awaited<ReturnType<typeof tenant>>;
  * someone else buys it, then PayUni's verified paid callback arrives. The
  * payment pipeline records it as oversold and opens the refund work item.
  */
-async function oversoldPayment(t: Tenant) {
+async function oversoldPayment(t: Tenant, paidAt?: Date) {
   const orderNumber = `A9-OVERSOLD-${randomUUID()}`;
   const tradeNo = `TRADE-${randomUUID().slice(0, 12)}`;
   const checkoutIdempotencyKey = randomUUID();
@@ -181,6 +181,7 @@ async function oversoldPayment(t: Tenant) {
   await processPaymentWebhook(PaymentWebhookPayload.parse({
     provider: "payuni", eventId: `${tradeNo}:1`, eventType: "paid", vendorId: t.vendor.id, orderNumber,
     providerTradeNo: tradeNo, grossAmountCents: PRICE_CENTS, currency: "TWD",
+    ...(paidAt ? { occurredAt: paidAt.toISOString() } : {}),
   }));
   // The provider's fees on the collected payment (server record, never a form value).
   await db.paymentTransaction.update({
@@ -486,11 +487,32 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
     spies.token = token;
   }
 
+  /**
+   * A20-11: a month can be locked only after it ended, so these current-month
+   * settlements are locked on the first day of the next month. Only `Date`
+   * moves, and only during the call; the session is renewed for that day.
+   */
+  async function afterThisMonth<T>(run: () => Promise<T>) {
+    const { end } = monthRange(settlementMonthKeyOf(new Date()));
+    const token = createHash("sha256").update(spies.token).digest("hex");
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(end.getTime() + 60 * 60_000) });
+    try {
+      await db.userSession.updateMany({ where: { tokenHash: token }, data: { createdAt: new Date(), mfaVerifiedAt: new Date(), expiresAt: new Date(Date.now() + 60 * 60_000) } });
+      return await run();
+    } finally {
+      vi.useRealTimers();
+      await db.userSession.updateMany({ where: { tokenHash: token }, data: { createdAt: new Date(), mfaVerifiedAt: new Date(), expiresAt: new Date(Date.now() + 60 * 60_000) } });
+    }
+  }
+
   async function lock(settlementId: string) {
+    // A21-01: a draft last written before its month ended is refused first; these stand for drafts generated on the day they are locked.
+    const { end } = monthRange(settlementMonthKeyOf(new Date()));
+    await db.settlement.updateMany({ where: { id: settlementId }, data: { updatedAt: end } });
     const form = new FormData();
     form.set("id", settlementId);
     try {
-      await lockSettlementAction(form);
+      await afterThisMonth(() => lockSettlementAction(form));
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
@@ -512,7 +534,7 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
 
     expect(await lock(draft.settlement.id)).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${draft.settlement.id}`);
     expect(await lockedAt(draft.settlement.id)).toBeNull();
-    await expect(db.$transaction((tx) => assertSettlementLockable(tx, draft.settlement), { isolationLevel: "Serializable" }))
+    await expect(afterThisMonth(() => db.$transaction((tx) => assertSettlementLockable(tx, draft.settlement), { isolationLevel: "Serializable" })))
       .rejects.toBeInstanceOf(SettlementOversoldRefundPendingError);
 
     // Finance refunds at PayUni and closes the work item: the refund lands in this open month,
@@ -575,6 +597,22 @@ describe("A9-01 ② a settlement cannot be locked over an open oversold refund",
     });
     const thisDraft = (await generateSettlementForVendor(t.vendor.id, thisMonth)).settlement;
     expect(thisDraft).toMatchObject({ payoutableAmountCents: BigInt(-(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS)), finalPayoutAmountCents: BigInt(0) });
+  });
+
+  it("A20-11: an oversold payment booked after its month was locked joins this month, where its refund takes it out again", async () => {
+    await signInFinance();
+    const t = await tenant("lock-late");
+    const thisMonth = settlementMonthKeyOf(new Date());
+    const lastMonth = settlementMonthKeyOf(new Date(monthRange(thisMonth).start.getTime() - 1));
+    expect(await lock((await generateSettlementForVendor(t.vendor.id, lastMonth)).settlement.id)).toBe("redirect:/admin/billing/settlements");
+    const o = await oversoldPayment(t, new Date(`${lastMonth}-28T03:00:00.000Z`));
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: o.transactionId } })).resolves.toMatchObject({ occurredAt: new Date(`${lastMonth}-28T03:00:00.000Z`), settlementMonthKey: thisMonth });
+    const draft = (await generateSettlementForVendor(t.vendor.id, thisMonth)).settlement;
+    expect(draft.payoutableAmountCents).toBe(BigInt(PRICE_CENTS - GATEWAY_FEE_CENTS - PLATFORM_FEE_CENTS));
+    expect(await lock(draft.id)).toBe(`redirect:/admin/billing/settlements?error=oversold_refund_pending&settlement=${draft.id}`);
+    await expect(closeAtProvider(o)).resolves.toMatchObject({ status: "closed", providerRefund: { monthKey: thisMonth } });
+    expect(await merchantSettlement(t.vendor.id)).toEqual(NO_SALE_SETTLEMENT);
+    expect(await lock((await generateSettlementForVendor(t.vendor.id, thisMonth)).settlement.id)).toBe("redirect:/admin/billing/settlements");
   });
 
   it("the close action sends a refunded-at-PayUni close without a note back to the work item, then books it with one", async () => {

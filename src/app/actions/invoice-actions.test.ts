@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   paymentTransactionCreate: vi.fn(),
   paymentTransactionUpdate: vi.fn(),
   paymentTransactionUpdateMany: vi.fn(),
+  webhookEventFindFirst: vi.fn(),
   checkoutReadiness: vi.fn(),
 }));
 
@@ -60,6 +61,7 @@ const createdTransaction = {
   netAmountCents: invoice.totalCents,
   currency: "TWD",
   status: "pending",
+  createdAt: new Date(),
 };
 
 function formData() {
@@ -79,6 +81,7 @@ beforeEach(() => {
     member: { id: "member-finance", role: "finance" },
   });
   mocks.invoiceFindFirst.mockResolvedValue(invoice);
+  mocks.webhookEventFindFirst.mockResolvedValue(null);
   mocks.paymentTransactionFindUnique.mockResolvedValue(null);
   mocks.paymentTransactionCreate.mockResolvedValue(createdTransaction);
   mocks.paymentTransactionUpdate.mockResolvedValue(createdTransaction);
@@ -101,6 +104,7 @@ beforeEach(() => {
   });
   mocks.transaction.mockImplementation(async (callback) => callback({
     invoice: { findFirst: mocks.invoiceFindFirst },
+    webhookEvent: { findFirst: mocks.webhookEventFindFirst },
     paymentTransaction: {
       findUnique: mocks.paymentTransactionFindUnique,
       create: mocks.paymentTransactionCreate,
@@ -173,6 +177,13 @@ describe("payInvoiceAction", () => {
 
     expect(mocks.paymentTransactionCreate).not.toHaveBeenCalled();
     expect(mocks.getPaymentProvider).not.toHaveBeenCalled();
+  });
+
+  it("starts no second payment while a collected one needs platform finance (A21-02 F-6)", async () => {
+    mocks.webhookEventFindFirst.mockResolvedValue({ id: "work-item" });
+    await expect(payInvoiceAction(formData())).rejects.toThrow("redirect:/billing/invoices/invoice-current?error=manual_review");
+    expect(mocks.webhookEventFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: "vendor-current" }) }));
+    expect(mocks.paymentTransactionCreate).not.toHaveBeenCalled();
   });
 
   it("does not create a payment transaction for a paid invoice", async () => {

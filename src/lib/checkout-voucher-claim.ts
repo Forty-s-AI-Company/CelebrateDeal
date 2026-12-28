@@ -8,6 +8,23 @@ export type EligibleCheckoutVoucherClaim = {
   discountAmountCents: number;
 } | null;
 
+/**
+ * A21-06: gives back what an order used that never reached the payment
+ * provider: its live flash-sale slot, live voucher and automation voucher. Only
+ * the caller knows that nobody can pay this order any more; for every other
+ * unpaid order they stay used, because it may still be paid.
+ */
+export async function releaseCheckoutClaims(tx: Prisma.TransactionClient, { vendorId, orderId }: { vendorId: string; orderId: string }) {
+  await tx.liveInteractionResponse.updateMany({
+    where: { vendorId, usedOrderId: orderId, eventType: { in: ["flash_sale", "flash_voucher"] } },
+    data: { usedOrderId: null, discountAmountCents: null },
+  });
+  await tx.automationVoucherGrant.updateMany({
+    where: { vendorId, usedOrderId: orderId },
+    data: { usedOrderId: null, redeemedAt: null },
+  });
+}
+
 /** 在訂單交易內一次性核銷；交易回滾時優惠券也一併還原。 */
 export async function consumeCheckoutVoucherClaim(
   tx: Prisma.TransactionClient,

@@ -115,15 +115,26 @@ describe("flash sale authoritative price and reservation", () => {
       const grants = await resolveBuyerSupportGrants(f.db, { getAll: () => response.cookies.getAll() });
       expect(grants.map((grant) => grant.orderId)).toEqual([order.id]);
       expect(await resolveBuyerSupportGrants(f.db, { getAll: () => [] })).toEqual([]);
-      expect(await f.db.liveInteractionResponse.count({ where: { runId: f.run.id, usedOrderId: order.id } })).toBe(1);
       expect((await f.db.product.findUniqueOrThrow({ where: { id: f.product.id } })).inventory).toBe(5);
+      // A21-06 1-F2：付款表單從未送出，沒有人能付這筆訂單；唯一的名額還給同一位買家，仍以快閃價再買。
+      expect(await f.db.liveInteractionResponse.findFirstOrThrow({ where: { runId: f.run.id } })).toMatchObject({ usedOrderId: null, discountAmountCents: null });
+      vi.mocked(paymentProviders.getPaymentProvider).mockRestore();
+      const again = await admitCheckout(request("/api/payments/checkout/admission", saleIntent, `${session.name}=${session.value}; ${saleCookie}`));
+      expect(again.status).toBe(200);
+      const reauthorized = await again.json();
+      expect(reauthorized.offer).toMatchObject({ priceCents: 1000, currency: "TWD" });
+      const bought = await checkout(request("/api/payments/checkout", {
+        ...f.scope, admissionToken: reauthorized.admissionToken, idempotencyKey: reauthorized.idempotencyKey,
+        buyer: { name: "Synthetic buyer", email: "buyer@example.test", phone: "0912345678" },
+        shipping: { recipientName: "Synthetic buyer", phone: "0912345678", countryCode: "TW", postalCode: "100", administrativeArea: "台北市", locality: "中正區", addressLine1: "合成測試路 1 號" },
+      }, `${session.name}=${session.value}; ${saleCookie}`));
+      expect(bought.status).toBe(200);
+      expect(await bought.json()).toMatchObject({ amountCents: 1000 });
+      const second = await f.db.commerceOrder.findFirstOrThrow({ where: { vendorId: f.vendor.id, id: { not: order.id } } });
+      expect(second).toMatchObject({ status: "pending_payment", totalAmountCents: 1000 });
+      expect(await f.db.liveInteractionResponse.count({ where: { runId: f.run.id, usedOrderId: second.id } })).toBe(1);
+      // 名額仍只有一個：這筆付款中的訂單占用後，不能再用同一優惠開第三筆。
       expect((await admitCheckout(request("/api/payments/checkout/admission", f.scope, saleCookie))).status).toBe(409);
-      // 延遲付款仍歸屬原訂單，優惠保持單次核銷。
-      const payment = await f.db.paymentTransaction.findFirstOrThrow({ where: { vendorId: f.vendor.id } });
-      await processPaymentWebhook(PaymentWebhookPayload.parse({ provider: "demo", eventId: randomUUID(), eventType: "paid", vendorId: f.vendor.id, orderNumber: payment.orderNumber!, grossAmountCents: 1000, currency: "TWD" }));
-      expect((await f.db.commerceOrder.findUniqueOrThrow({ where: { id: order.id } })).status).toBe("paid");
-      expect(await f.db.commerceOrder.count({ where: { vendorId: f.vendor.id } })).toBe(1);
-      expect(await f.db.liveInteractionResponse.count({ where: { runId: f.run.id, usedOrderId: order.id } })).toBe(1);
     } else if (scenario === "unchanged") {
       expect(response.status).toBe(200);
       expect(await f.db.paymentTransaction.findFirstOrThrow({ where: { vendorId: f.vendor.id } })).toMatchObject({ grossAmountCents: 1000, currency: "TWD" });

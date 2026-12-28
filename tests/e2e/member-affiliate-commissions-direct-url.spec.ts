@@ -355,7 +355,7 @@ test("active member is denied affiliate commissions before finance queries or MF
     for (const heading of ["佣金結算", "佣金明細", "分潤月結"]) {
       await expect(page.getByRole("heading", { name: heading, exact: true })).toHaveCount(0);
     }
-    for (const label of ["已核准佣金", "待審佣金", "月結筆數"]) {
+    for (const label of ["已進月結、待付款", "待審佣金", "月結筆數"]) {
       await expect(page.getByText(label, { exact: true })).toHaveCount(0);
     }
     for (const column of [

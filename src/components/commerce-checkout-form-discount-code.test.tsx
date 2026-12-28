@@ -124,6 +124,23 @@ describe("checkout discount code (A4-01)", () => {
     expect(readCheckoutIdempotencyKey(window.sessionStorage, "vendor-1", "product-1")).toBe(key);
   });
 
+  it("takes the code off when the product's price changed, because its discount must be counted again (A21-06 review m-4)", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json(preview))
+      .mockResolvedValueOnce(json({ admissionToken, idempotencyKey: key, expiresAt: "2027-01-01T00:00:00.000Z", currentPrice: { priceCents: 150_000, currency: "TWD" } }))
+      .mockResolvedValue(json(checkoutResult));
+    vi.stubGlobal("fetch", fetchMock);
+    const form = await render();
+    fillBuyer(form);
+    await typeCode(form, "save200");
+    await clickButton("套用");
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("折扣碼請重新套用");
+    expect(container.querySelector("strong.text-xl")?.textContent).toContain("1,500");
+    expect(container.textContent).not.toContain("−");
+  });
+
   it("applies a merchant pre-filled code on load", async () => {
     const fetchMock = vi.fn().mockResolvedValue(json(preview));
     vi.stubGlobal("fetch", fetchMock);

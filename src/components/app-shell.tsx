@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { AnnouncementGate } from "@/components/announcement-gate";
 import { Gift, Headphones, Lock, LogOut, ScrollText, Settings2, Shield, Tags } from "lucide-react";
 import { PublicResourceLinks } from "@/components/public-policy";
 import { logoutAction } from "@/app/actions/auth-security-actions";
@@ -219,6 +220,7 @@ export function AppShell({
           { href: "/policies", label: "服務條款與政策" },
         ]}
       />
+      <AnnouncementGate />
     </div>
   );
 }

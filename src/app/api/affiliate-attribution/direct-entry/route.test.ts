@@ -41,7 +41,7 @@ describe("direct-entry attribution reset", () => {
     expect(cookies).toContain("SameSite=lax");
     expect(cookies).toContain("Path=/");
     expect(cookies).not.toContain("celebratedeal_visitor=");
-    expect(mocks.checkRateLimit).toHaveBeenCalledWith(incoming, "affiliate-attribution-direct-entry", 60, 60_000);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith(incoming, "affiliate-attribution-direct-entry", 300, 60_000);
   });
 
   it("rejects a request without the trusted client marker before setting cookies", async () => {

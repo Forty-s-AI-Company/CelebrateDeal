@@ -16,6 +16,7 @@ import {
 } from "@/lib/payment-providers/types";
 import {
   capturePlatformReferralAttribution,
+  FAILED_PLATFORM_SUBSCRIPTION_STATUS,
   PLATFORM_REFERRAL_COOKIE,
   unpaidPlatformReferralClickId,
 } from "@/lib/platform-referral";
@@ -30,6 +31,12 @@ import {
   type PayUniStagingRetryPermit,
 } from "@/lib/payuni-staging-plan-test";
 import { requireFeature } from "@/lib/feature-gates";
+import {
+  platformCheckoutReusable,
+  platformPaymentRetryAdapter,
+  resolveStalePlatformPayment,
+  type StalePlatformPaymentOutcome,
+} from "@/lib/platform-payment-retry";
 
 const PLAN_CHANGE_MAX_ATTEMPTS = 3;
 const DEFAULT_BILLING_PAYMENT_MODE = "platform";
@@ -167,7 +174,17 @@ async function existingPlanCheckout(tx: Prisma.TransactionClient, input: {
     const subscription = subscriptionId
       ? await tx.vendorSubscription.findUnique({ where: { id: subscriptionId }, include: { plan: true } })
       : null;
-    if (canReusePlanCheckout({ ...input, transaction: existingCheckout, subscription })) {
+    const reusable = canReusePlanCheckout({ ...input, transaction: existingCheckout, subscription });
+    // A21-02 F-2: PayUni is asked about a checkout that is older than 15
+    // minutes, or that this selection can no longer use (another plan was
+    // chosen since, or the price changed). One that another request is still
+    // setting up is left alone. The staging live plan test keeps its permits.
+    const beingSetUp = subscription?.status === "pending_payment" && !hasStoredCheckoutSession(existingCheckout.metadata);
+    if (!input.stagingLivePlan && !input.stagingRetry && platformPaymentRetryAdapter(existingCheckout)
+      && (!platformCheckoutReusable(existingCheckout) || (!reusable && !beingSetUp))) {
+      return { outcome: "stale" as const, transaction: existingCheckout };
+    }
+    if (reusable) {
       return { outcome: "reuse" as const, plan: input.plan, subscription, transaction: existingCheckout };
     }
     // Mismatched pending snapshots never release their key or regenerate forms.
@@ -300,6 +317,21 @@ async function captureReusedPlanReferral(
   return capturePaidPlanReferral(tx, { ...input, subscriptionId, requiresPayment: true });
 }
 
+const STALE_CHECKOUT_PATHS: Record<Exclude<StalePlatformPaymentOutcome, "retry">, string> = {
+  paid: "/billing/plans?status=paid",
+  confirming: "/billing/plans?error=confirming",
+  manual_review: "/billing/plans?error=manual_review",
+  query_failed: "/billing/plans?error=query_failed",
+};
+
+/** Asks PayUni about the old checkout, outside any transaction; null means it is closed and a new one may start. */
+async function staleCheckoutPath(transaction: PaymentTransaction, actor: { id: string; label: string }) {
+  const adapter = platformPaymentRetryAdapter(transaction);
+  if (!adapter) return "/billing/plans?error=conflict";
+  const outcome = await resolveStalePlatformPayment({ vendorId: transaction.vendorId, transactionId: transaction.id, adapter, actor });
+  return outcome === "retry" ? null : STALE_CHECKOUT_PATHS[outcome];
+}
+
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
   await getDb().$transaction(async (tx) => {
     await tx.paymentTransaction.updateMany({
@@ -385,15 +417,26 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           orderBy: { startedAt: "desc" },
         });
 
-        if (activeSubscriptions.length === 1 && activeSubscriptions[0]?.planId === plan.id) {
+        const currentSubscription = activeSubscriptions[0];
+        if (activeSubscriptions.length === 1 && currentSubscription?.planId === plan.id) {
+          // A21-02: the merchant stays on this plan. A later selection whose
+          // payment failed or was closed as abandoned is given up as well, so
+          // money that still arrives for it goes to platform finance instead
+          // of switching the plan. An earlier one never switches it back.
           await tx.vendorSubscription.updateMany({
-            where: { vendorId: vendor.id, status: "pending_payment" },
+            where: {
+              vendorId: vendor.id,
+              OR: [
+                { status: "pending_payment" },
+                { status: FAILED_PLATFORM_SUBSCRIPTION_STATUS, createdAt: { gt: currentSubscription.createdAt } },
+              ],
+            },
             data: { status: PLATFORM_SUBSCRIPTION_SUPERSEDED_STATUS, endedAt: selectedAt },
           });
           return {
             outcome: "current" as const,
             plan,
-            subscription: activeSubscriptions[0],
+            subscription: currentSubscription,
             transaction: null,
           };
         }
@@ -421,11 +464,14 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           }
         }
 
-        // Selecting a new plan supersedes older pending plan changes. This is
-        // the server-side ordering rule that prevents a late paid callback
-        // from reactivating an abandoned, older checkout.
+        // Selecting a new plan supersedes every older selection that was never
+        // paid, also one whose payment failed or was closed as abandoned. This
+        // is the server-side ordering rule that prevents a late paid callback
+        // from activating an older checkout of another plan, whatever becomes
+        // of this one. The same plan chosen again is told apart when the money
+        // arrives (applyPaidPlan).
         await tx.vendorSubscription.updateMany({
-          where: { vendorId: vendor.id, status: "pending_payment" },
+          where: { vendorId: vendor.id, status: { in: ["pending_payment", FAILED_PLATFORM_SUBSCRIPTION_STATUS] } },
           data: { status: PLATFORM_SUBSCRIPTION_SUPERSEDED_STATUS, endedAt: selectedAt },
         });
 
@@ -533,6 +579,11 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
+      if (result.outcome === "stale") {
+        const path = await staleCheckoutPath(result.transaction, { id: member.id, label: member.role });
+        if (path) return { kind: "redirect", path };
+        continue;
+      }
       if (result.outcome === "unavailable") {
         return { kind: "redirect", path: "/billing/plans?error=unavailable" };
       }

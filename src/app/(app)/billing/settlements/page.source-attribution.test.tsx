@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany } }),
+  getDb: () => ({ settlement: { findMany: mocks.settlementFindMany }, $queryRaw: async () => [] }),
 }));
 
 import BillingSettlementsPage from "./page";
@@ -19,7 +19,11 @@ const settlement = (id: string, status: string, overrides: Record<string, unknow
   vendorId: vendor.id,
   monthKey: "2026-07",
   status,
-  grossRevenueCents: 250000,
+  grossRevenueCents: 236250,
+  refundAmountCents: 0,
+  payoutableAmountCents: 234500,
+  carriedInCents: 0,
+  carriedOutCents: 0,
   monthlyFeeCents: 10000,
   overflowFeeCents: 2000,
   paymentServiceFeeCents: 1500,

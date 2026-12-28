@@ -20,6 +20,8 @@ const KNOWN_FAILURES = new Map<string, PaymentWebhookFailureCode>([
   ["付款 webhook 找不到對應的既存結帳交易，拒絕建立權威付款。", "scope_missing"],
   ["付款 webhook 訂單識別不唯一，拒絕自動歸屬商家。", "order_ambiguous"],
   ["退款 webhook 無法與只帶交易編號的既有退款區分，需人工對帳。", "order_ambiguous"],
+  ["退款 webhook 無法與只有本地識別碼的既有退款區分，需人工對帳。", "order_ambiguous"],
+  ["退款 webhook 的交易編號與已入帳的付款不同，需人工對帳。", "order_ambiguous"],
   ["付款 webhook 訂單金額或幣別與既存交易不一致。", "amount_mismatch"],
   ["付款 webhook 訂單金額與既存交易不一致。", "amount_mismatch"],
   ["付款 webhook 訂單幣別與既存交易不一致。", "amount_mismatch"],

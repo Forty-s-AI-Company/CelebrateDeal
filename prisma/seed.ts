@@ -1,5 +1,6 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { buildCommissionDeduplicationKey } from "../src/lib/affiliate-commission";
+import { BETA_PLAN, GROWTH_PLAN_QUOTA } from "../src/lib/beta-plan";
 import { hashPassword } from "../src/lib/password";
 import { assertLocalTestDatabase } from "../scripts/local-database-safety";
 
@@ -37,11 +38,7 @@ const billingPlanSeeds = [
     name: "Growth",
     code: "growth",
     monthlyPriceCents: 598000,
-    includedStreamMinutes: 90000,
-    includedStorageMinutes: 3000,
-    includedCredits: 20000,
-    includedEvents: 80,
-    includedAffiliates: 30,
+    ...GROWTH_PLAN_QUOTA,
     overageCreditCostCents: 2,
     overflowWatchHourPriceCents: 40000,
     overflowEventUnitPriceCents: 40000,
@@ -71,6 +68,8 @@ const billingPlanSeeds = [
     affiliateManagementFeeCents: 199000,
     description: "適合品牌商、高頻賣課團隊與直銷團隊，可客製平台金流與費率。",
   },
+  // O-22: never sold; a platform administrator applies it on /admin/vendor-features.
+  BETA_PLAN,
 ] satisfies Prisma.BillingPlanCreateInput[];
 
 async function seedProductionBootstrap() {

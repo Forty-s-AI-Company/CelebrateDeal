@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY } from "@/lib/platform-payment-work-items";
 import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
 
 export const PLATFORM_REFERRAL_COOKIE = "celebratedeal_platform_referral";
@@ -28,7 +29,9 @@ const ACTIVE_USER_STATUS = "active";
 
 /**
  * A plan selection whose checkout failed, while it was set up or by a failed
- * payment callback. The status is final: a late paid callback is refused.
+ * payment callback, or closed after it was abandoned (A21-02). A verified paid
+ * callback may still activate it later, unless the vendor chose a plan since
+ * (platform-payment-reconcile.ts).
  *
  * Its attribution stays (A19-06 review MINOR-2), so choosing a plan again on
  * any device carries the referral over (unpaidPlatformReferralClickId). It is
@@ -38,6 +41,15 @@ const ACTIVE_USER_STATUS = "active";
  * - referral counts and the administrator's referred vendor list leave it out.
  */
 export const FAILED_PLATFORM_SUBSCRIPTION_STATUS = "payment_failed";
+
+/**
+ * A21-11: selections nobody is waiting for any more: the checkout failed or
+ * was closed, or the vendor chose again. While one of these keeps an
+ * attribution (the vendor's later choice took no referral, such as a free
+ * plan), it counts for nobody and holds the click against no other vendor.
+ */
+export const GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES = [FAILED_PLATFORM_SUBSCRIPTION_STATUS, "payment_superseded"] as const;
+const GIVEN_UP_STATUSES: readonly string[] = GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES;
 
 /**
  * Plan selections that never became a paid subscription: a checkout still
@@ -157,19 +169,26 @@ export type PlatformReferralClickWithCode = Prisma.PlatformReferralClickGetPaylo
  *   a referral that became a paid plan's subscription (only a vendor's first
  *   purchase is referred; changing plans later earns nothing new).
  * - used: this click already belongs to another vendor's or a paid purchase.
- *   Another vendor's failed checkout does not hold it.
+ *   Another vendor's failed or given-up checkout does not hold it.
  * - unrecorded: no click.
  */
 export type PlatformReferralClickStatus = "recorded" | "expired" | "self" | "ineligible" | "used" | "unrecorded";
 
 const UNPAID_STATUSES: readonly string[] = UNPAID_PLATFORM_SUBSCRIPTION_STATUSES;
 
-/** Whether the vendor ever paid for a platform plan (refunded payments included). */
+/**
+ * Whether the vendor ever paid for a platform plan (refunded payments
+ * included). A payment for a selection that a later one had already replaced
+ * is not a purchase: the plan was never activated and the money goes back
+ * (A21-02 F-1).
+ */
 export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferralDb, "paymentTransaction">, vendorId: string) {
   const paid = await db.paymentTransaction.findFirst({
     where: {
       vendorId,
       status: { in: [...PAID_PAYMENT_TRANSACTION_STATUSES] },
+      // DbNull with a path also matches a payment whose metadata has no such key.
+      metadata: { path: [PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY], equals: Prisma.DbNull },
       OR: [
         { purpose: "platform_subscription" },
         // The demo provider records purpose "demo"; the checkout metadata still names the plan purchase.
@@ -214,7 +233,7 @@ export async function evaluatePlatformReferralClick(
   const heldBy = click.attribution?.subscription;
   // The same rule as NOT_PURCHASED_SUBSCRIPTION_WHERE.
   const heldByPurchase = heldBy && !UNPAID_STATUSES.includes(heldBy.status) && heldBy.plan.monthlyPriceCents > 0;
-  const heldByOtherVendor = heldBy && heldBy.vendorId !== input.buyer.vendorId && heldBy.status !== FAILED_PLATFORM_SUBSCRIPTION_STATUS;
+  const heldByOtherVendor = heldBy && heldBy.vendorId !== input.buyer.vendorId && !GIVEN_UP_STATUSES.includes(heldBy.status);
   if (heldByOtherVendor || heldByPurchase) {
     return { status: "used", click: null };
   }
@@ -266,7 +285,7 @@ export async function unpaidPlatformReferralClickId(
  * paying keeps the referral instead of losing it.
  *
  * One click belongs to one vendor (unique index on the click). When the click
- * is still kept by another vendor's failed checkout, that attribution is
+ * is still kept by another vendor's failed or given-up checkout, that attribution is
  * released too: the vendor that uses the click now has it, and the other one
  * has no referral left unless it clicks a link again. Run in a Serializable
  * transaction: when both vendors choose at once, one of them retries and sees
@@ -299,7 +318,7 @@ export async function capturePlatformReferralAttribution(
   const heldBy = click.attribution?.subscription;
   if (heldBy && heldBy.vendorId !== input.buyer.vendorId) {
     await db.platformReferralAttribution.deleteMany({
-      where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: FAILED_PLATFORM_SUBSCRIPTION_STATUS } },
+      where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: { in: [...GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES] } } },
     });
   }
 

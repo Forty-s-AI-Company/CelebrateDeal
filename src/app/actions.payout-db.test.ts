@@ -90,11 +90,17 @@ vi.mock("@/lib/db", () => ({
       },
       updateMany: database.settlement.updateMany.bind(database.settlement),
     },
+    // A21-01: the lock first reads whether platform fees are still to be billed.
+    invoice: { findMany: database.invoice.findMany.bind(database.invoice) },
+    vendorSubscription: { findFirst: database.vendorSubscription.findFirst.bind(database.vendorSubscription) },
     payoutBatch: { create: database.payoutBatch.create.bind(database.payoutBatch) },
     payoutItem: {
       create: database.payoutItem.create.bind(database.payoutItem),
       findUnique: database.payoutItem.findUnique.bind(database.payoutItem),
+      // A21-04: batch creation first reads whether the bank returned a payout from this account.
+      findMany: database.payoutItem.findMany.bind(database.payoutItem),
     },
+    paymentAccount: { findMany: database.paymentAccount.findMany.bind(database.paymentAccount) },
     $transaction: database.$transaction.bind(database),
   }),
 }));
@@ -290,10 +296,19 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         commissionRateBps: 1000,
       },
     });
+    // A20-11: only an ended month with the payments it was computed from can be locked.
+    await database.paymentTransaction.create({
+      data: {
+        vendorId: vendor.id, purpose: "buyer_order", providerName: "synthetic", orderNumber: `FIN04-ORDER-${suffix}`, paymentMode: "platform",
+        grossAmountCents: 10_000, gatewayFeeCents: 1_000, netAmountCents: 9_000, currency: "TWD", status: "paid", occurredAt: new Date("2025-11-15T00:00:00.000Z"),
+      },
+    });
     const settlement = await database.settlement.create({
       data: {
         vendorId: vendor.id,
-        monthKey: "2099-11",
+        monthKey: "2025-11",
+        grossRevenueCents: 10_000,
+        paymentGatewayFeeCents: 1_000,
         payoutableAmountCents: 9_000,
         finalPayoutAmountCents: 9_000,
         status: "draft",
@@ -325,7 +340,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
         providerName: "synthetic",
         eventIdentity: `fin04-event-${suffix}`,
         amountCents: 750,
-        occurredAt: new Date("2099-11-15T00:00:00.000Z"),
+        occurredAt: new Date("2025-11-15T00:00:00.000Z"),
       },
     });
 
@@ -479,7 +494,7 @@ describe("lockSettlementAction PostgreSQL AffiliatePayout writer concurrency", (
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({ status: "pending", paidAt: null });
 
     await expect(recordAffiliatePayoutOutcomeAction(confirmed)).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions\?success=saved$/u
     );
 
     await expect(database.affiliatePayout.findUniqueOrThrow({ where: { id: payout.id } })).resolves.toMatchObject({

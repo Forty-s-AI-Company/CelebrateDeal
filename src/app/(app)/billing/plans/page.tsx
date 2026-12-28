@@ -19,6 +19,7 @@ import { ExternalPaymentForm } from "@/components/external-payment-form";
 import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form";
 import { payUniStagingPlanRetryPermit, payUniStagingPlanTestAllowed, payUniStagingPlanTestAvailability, PAYUNI_PRODUCTION_UPP_URL } from "@/lib/payuni-staging-plan-test";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
+import { openPlanSupersededPayments } from "@/lib/platform-payment-work-items";
 
 function formatPlanCurrency(cents: number) {
   return formatCurrency(cents);
@@ -73,6 +74,10 @@ function checkoutErrorMessage(error: string, unresolvedLivePayment: boolean) {
   if (error === "unavailable") return "方案不存在或已停止銷售，請重新整理後再選擇。";
   if (error === "provider_not_configured") return "平台付款服務尚未完成設定，方案尚未啟用，請聯絡客服。";
   if (error === "checkout") return "付款頁建立失敗，方案尚未啟用，請稍後再試。";
+  // A21-02: the merchant pressed again for a payment that is still undecided.
+  if (error === "confirming") return "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。";
+  if (error === "manual_review") return "上一筆付款正在由平台人工確認，確認完成前請不要重複付款。";
+  if (error === "query_failed") return "目前無法向金流確認上一筆付款的結果，沒有建立新付款。請稍後再試。";
   if (error === "conflict" && unresolvedLivePayment) return "舊 PAYUNi 付款結果尚未確認，請先核對該筆結果，避免重複付款。";
   return "方案更新發生衝突，請稍後再試。";
 }
@@ -83,6 +88,24 @@ async function unresolvedStagingCheckoutCount(livePreview: boolean, owner: boole
   return getDb().paymentTransaction.count({
     where: { vendorId, providerName: "payuni", paymentMode: "platform", status: "pending" },
   });
+}
+
+/** A21-02: collected plan payments that activated nothing, until platform finance settles them. */
+function PaymentsNeedingPlatformNotice({ payments }: { payments: Awaited<ReturnType<typeof openPlanSupersededPayments>> }) {
+  if (payments.length === 0) return null;
+  return (
+    <Card className="mb-4 border-amber-200 bg-amber-50">
+      <p className="text-sm font-semibold text-amber-950">這筆付款需要平台處理</p>
+      <p className="mt-1 text-sm text-amber-900">
+        已收到以下款項，但沒有用來開通方案：可能是付款完成前您已改選其他方案，或同一個方案付了兩次。平台已收到通知，會與您確認並處理退款，您不需要重複付款。
+      </p>
+      <ul className="mt-2 grid gap-1 text-sm text-amber-950">
+        {payments.map((payment) => (
+          <li key={payment.id} className="[overflow-wrap:anywhere]">訂單編號 {payment.orderNumber ?? "-"}：{formatCurrency(payment.grossAmountCents, payment.currency)}</li>
+        ))}
+      </ul>
+    </Card>
+  );
 }
 
 type PlatformReferralPresentation = {
@@ -212,7 +235,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const transactionId = queryValue(query.transactionId);
   const referralPresentationPromise = loadPlatformReferralPresentation({ userId, vendorId: vendor.id });
   const livePreview = process.env.VERCEL_ENV === "preview" && process.env.PAYUNI_ENV === "production";
-  const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount] = await Promise.all([
+  const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount, paymentsNeedingPlatform] = await Promise.all([
     getDb().billingPlan.findMany({
       where: livePreview ? {
         OR: [
@@ -231,6 +254,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
     canManageBilling ? getCsrfToken() : Promise.resolve(""),
     referralPresentationPromise,
     unresolvedStagingCheckoutCount(livePreview, canManageBilling, vendor.id),
+    openPlanSupersededPayments(getDb(), vendor.id),
   ]);
   // Show no purchasable plans until all three database prices are exact.
   const visible = planVisibility(plans, vendor.id, syntheticPlanPermit(canManageBilling, vendor.id, userId));
@@ -246,6 +270,12 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
     <>
        <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
       {canManageBilling ? <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(finance)} nextPath="/billing/plans" operation="選擇付費方案" /></div> : null}
+      <PaymentsNeedingPlatformNotice payments={paymentsNeedingPlatform} />
+      {status === "paid" ? (
+        <p role="status" className="mb-4 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800">
+          已確認上一筆付款成功，沒有建立新的付款。目前方案請見下方。
+        </p>
+      ) : null}
       {status === "changed" ? (
         <p role="status" className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
           方案已更新，新的月費與額度會套用到既有月結流程。
@@ -267,7 +297,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               前往安全付款頁
             </a>
           ) : (
-            <p className="mt-3 text-sm text-amber-800">目前付款 adapter 尚未提供外部付款頁，交易會保持待付款，不會誤啟用方案。</p>
+            <p className="mt-3 text-sm text-amber-800">目前的付款服務還沒有提供外部付款頁面；交易會保持待付款，不會誤啟用方案。</p>
           )}
         </Card>
       ) : null}

@@ -11,7 +11,6 @@ const locks = [
   ["BODY", "內容說明"],
   ["CTA_LABEL", "按鈕文字"],
   ["CTA_URL", "按鈕連結"],
-  ["PRODUCT_SLOTS", "商品槽"],
 ] as const;
 const dynamicFields = ["partner.name", "partner.displayName", "partner.phone", "partner.email", "webinar.title", "webinar.startAt", "webinar.hostName", "webinar.registrationUrl"];
 const productSlots = [
@@ -149,7 +148,7 @@ export function TeamTemplateForm({
 
         <fieldset className="rounded-lg border border-border p-4">
           <legend className="px-1 text-sm font-semibold text-slate-900"><LockKeyhole size={15} className="mr-1 inline" />鎖定區塊</legend>
-          <p className="mb-3 text-xs text-slate-500">鎖定後，夥伴複製模板時不能修改該內容。</p>
+          <p className="mb-3 text-xs text-slate-500">鎖定後，夥伴複製模板時不能修改該內容。商品連結不能鎖定，夥伴一律可以換成自己的。</p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {locks.map(([value, label]) => <label key={value} className="flex items-center gap-2 rounded border border-slate-100 p-2 text-sm text-slate-700"><input name="lockedFields" type="checkbox" value={value} defaultChecked={template?.lockedFields?.includes(value)} className="h-4 w-4 accent-blue-600" />{label}</label>)}
           </div>
@@ -157,7 +156,7 @@ export function TeamTemplateForm({
 
         <fieldset className="rounded-lg border border-border p-4">
           <legend className="px-1 text-sm font-semibold text-slate-900">商品槽選擇</legend>
-          <p className="mb-3 text-xs text-slate-500">每個槽位只會建立一個預設商品；已鎖定商品槽時，夥伴無法覆寫。</p>
+          <p className="mb-3 text-xs text-slate-500">每個槽位只會建立一個預設商品；夥伴可以換成自己的商品或連結，沒有換時使用這裡的商品。</p>
           <div className="grid gap-4 md:grid-cols-2">
             {productSlots.map(([key, label]) => {
               const selected = template?.productSlots?.[key];

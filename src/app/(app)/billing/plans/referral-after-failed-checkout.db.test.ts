@@ -333,6 +333,28 @@ describe("the last valid click before paying still decides (PostgreSQL, A20-03)"
   });
 });
 
+describe("the first payment of a plan that was chosen twice (PostgreSQL, A21-11)", () => {
+  it("earns the referrer the commission although the referral had moved to the second selection", async () => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    const store = await createStore("friend");
+    const clickId = await clickLink(store.browser, referrer.code.code);
+    const first = checkoutId(await choosePlan(store.browser, plan.id));
+    await callback("failed", first);
+    const second = checkoutId(await choosePlan(store.browser, plan.id));
+
+    await callback("paid", first);
+
+    expect(await attributionsOf(store.vendor.id)).toEqual(held(clickId, referrer.user.id, "active"));
+    const earned = [{ ownerUserId: referrer.user.id, paymentTransactionId: first, commissionAmountCents: COMMISSION_CENTS, kind: "first_payment" }];
+    expect(await commissionsOf(store.vendor.id)).toEqual(earned);
+    // The second collection goes back to the merchant and earns nothing.
+    await callback("paid", second);
+    expect(await commissionsOf(store.vendor.id)).toEqual(earned);
+    expect(await db.webhookEvent.count({ where: { vendorId: store.vendor.id, eventId: `manual:plan-superseded:${second}` } })).toBe(1);
+  });
+});
+
 describe("one click earns from one store only (PostgreSQL, A20-03)", () => {
   it("lets another store on the same browser use a failed checkout's click; the first store's referral is released", async () => {
     const referrer = await createReferrer();
@@ -426,6 +448,29 @@ describe("a failed checkout's referral is not shown as a chosen plan (PostgreSQL
     expect(attributionCount(await adminPage(), referrer.code.code)).toBe("1");
   });
 
+  it.each([["after the checkout failed", true], ["while the checkout still waited", false]])("counts nobody once the store chose a free plan %s, and another store can use the click (A21-11 review MINOR-1)", async (_label, failed) => {
+    const referrer = await createReferrer();
+    const [plan, free] = [await createPlan(), await createPlan(0)];
+    const store = await createStore("friend");
+    const clickId = await clickLink(store.browser, referrer.code.code);
+    const other = await createStore("other", store.browser.cookies);
+    const pending = checkoutId(await choosePlan(store.browser, plan.id));
+    if (failed) await callback("failed", pending);
+
+    expect(await choosePlan(store.browser, free.id)).toBe("/billing/plans?status=changed");
+
+    expect(await attributionsOf(store.vendor.id)).toEqual(held(clickId, referrer.user.id, "payment_superseded"));
+    expect(await loadPlatformReferralDashboard(db, referrer.user.id)).toMatchObject({ referredVendorCount: 0, paidVendorCount: 0, commissionCount: 0 });
+    expect(await listed(store.vendor.slug)).toMatchObject({ total: 0, rows: [] });
+    expect(attributionCount(await adminPage(), referrer.code.code)).toBe("0");
+
+    expect(offeredClickId(await planPage(other.browser))).toBe(clickId);
+    await callback("paid", checkoutId(await choosePlan(other.browser, plan.id)));
+    expect(await attributionsOf(store.vendor.id)).toEqual([]);
+    expect(await attributionsOf(other.vendor.id)).toEqual(held(clickId, referrer.user.id, "active"));
+    expect(await loadPlatformReferralDashboard(db, referrer.user.id)).toMatchObject({ referredVendorCount: 1, commissionCount: 1 });
+  });
+
   it("stops and resumes a store across failed checkouts, still naming its referrer", async () => {
     const referrer = await createReferrer();
     const plan = await createPlan();
@@ -462,7 +507,8 @@ describe("a failed checkout's referral is not shown as a chosen plan (PostgreSQL
 });
 
 describe("a paid callback after the failure (PostgreSQL, A20-03)", () => {
-  it.each(["setup", "callback"] as const)("is still refused after a %s failure and earns nothing, before and after the retry was paid", async (how) => {
+  // A21-02 F-3: a verified collection after the failure is no longer refused.
+  it.each(["setup", "callback"] as const)("activates the plan after a %s failure and earns the referrer once", async (how) => {
     const referrer = await createReferrer();
     const plan = await createPlan();
     const store = await createStore("friend");
@@ -470,14 +516,31 @@ describe("a paid callback after the failure (PostgreSQL, A20-03)", () => {
     await failCheckout(how, store.browser, plan.id);
     const failed = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: store.vendor.id } });
 
-    await expect(callback("paid", failed.id)).rejects.toThrow("平台方案付款狀態不可啟用");
+    await callback("paid", failed.id);
+    await callback("paid", failed.id);
+
+    expect(await commissionsOf(store.vendor.id)).toMatchObject([{ ownerUserId: referrer.user.id, paymentTransactionId: failed.id }]);
+    expect(await attributionsOf(store.vendor.id)).toEqual(held(clickId, referrer.user.id, "active"));
+  });
+
+  it.each(["setup", "callback"] as const)("earns nothing for the failed selection (%s) once another plan was chosen, before and after that one is paid", async (how) => {
+    const referrer = await createReferrer();
+    const plan = await createPlan();
+    const store = await createStore("friend");
+    const clickId = await clickLink(store.browser, referrer.code.code);
+    await failCheckout(how, store.browser, plan.id);
+    const failed = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: store.vendor.id } });
+
     expect(await commissionsOf(store.vendor.id)).toEqual([]);
     expect(await attributionsOf(store.vendor.id)).toEqual(held(clickId, referrer.user.id, "payment_failed"));
 
-    const paidId = checkoutId(await choosePlan(otherDevice(store.browser), plan.id));
-    await expect(callback("paid", failed.id)).rejects.toThrow("平台方案付款狀態不可啟用");
+    const paidId = checkoutId(await choosePlan(otherDevice(store.browser), (await createPlan()).id));
+    // Recorded as paid with a work item for platform finance; the newer selection keeps the referral.
+    await callback("paid", failed.id);
+    expect(await commissionsOf(store.vendor.id)).toEqual([]);
+    expect(await db.webhookEvent.count({ where: { vendorId: store.vendor.id, eventId: `manual:plan-superseded:${failed.id}` } })).toBe(1);
     await callback("paid", paidId);
-    await expect(callback("paid", failed.id)).rejects.toThrow("平台方案付款狀態不可啟用");
+    await callback("paid", failed.id);
     expect(await commissionsOf(store.vendor.id)).toMatchObject([{ paymentTransactionId: paidId }]);
     expect(await attributionsOf(store.vendor.id)).toEqual(held(clickId, referrer.user.id, "active"));
   });

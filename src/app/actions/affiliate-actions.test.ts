@@ -99,8 +99,9 @@ beforeEach(() => {
 
 describe("voidAffiliateCommissionAction", () => {
   it("appends one immutable reversal before voiding a non-paid commission", async () => {
+    // A20-10 (M1): the dashboard is told which commission was voided.
     await expect(voidAffiliateCommissionAction(formData())).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"),
     );
 
     expect(testRuntime.assertServerActionSecurity).toHaveBeenCalledWith(expect.any(FormData));
@@ -126,22 +127,18 @@ describe("voidAffiliateCommissionAction", () => {
       actorId: "finance-admin-1",
       action: "void_affiliate_commission",
       targetId: "commission-1",
-      after: { commission: testRuntime.updatedCommission, reason: "duplicate payout" },
+      after: { commission: testRuntime.updatedCommission, reason: "duplicate payout", reversedAmountCents: 500 },
     }));
     expect(testRuntime.revalidatePath).toHaveBeenCalledWith("/admin/billing/dashboard");
     expect(testRuntime.revalidatePath).toHaveBeenCalledWith("/affiliates/commissions");
   });
 
-  it("does not append a reversal or rewrite a paid commission with zero ledger balance", async () => {
+  it("writes nothing for a paid commission with zero ledger balance, and says it was already reversed (A20-07)", async () => {
     testRuntime.commission.status = "paid";
     testRuntime.commissionLedgerPayableState.mockResolvedValue(payable(0));
-    testRuntime.tx.affiliateCommission.findUniqueOrThrow.mockResolvedValue({
-      ...testRuntime.commission,
-      status: "paid",
-    });
 
     await expect(voidAffiliateCommissionAction(formData({ reason: "paid correction" }))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      "redirect:/admin/billing/dashboard?error=already_reversed",
     );
 
     expect(testRuntime.assertAffiliateCommissionTransition).not.toHaveBeenCalled();
@@ -149,9 +146,75 @@ describe("voidAffiliateCommissionAction", () => {
     expect(testRuntime.tx.affiliateCommission.updateMany).not.toHaveBeenCalled();
     // The paid payout is history; it is never recalculated.
     expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
-    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledWith(testRuntime.tx, expect.objectContaining({
-      after: { commission: { ...testRuntime.commission, status: "paid" }, reason: "paid correction" },
+    expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
+    expect(testRuntime.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it("reverses and audits a paid commission that still has a balance, without rewriting it or its payout", async () => {
+    testRuntime.commission.status = "paid";
+    testRuntime.tx.affiliateCommission.findUniqueOrThrow.mockResolvedValue({ ...testRuntime.commission, status: "paid" });
+
+    await expect(voidAffiliateCommissionAction(formData({ reason: "paid correction" }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=reversed&commission=commission-1"));
+
+    expect(testRuntime.assertAffiliateCommissionTransition).not.toHaveBeenCalled();
+    expect(testRuntime.appendCommissionLedgerEntry).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({ entryType: "reversal", amountCents: -500 }));
+    expect(testRuntime.tx.affiliateCommission.updateMany).not.toHaveBeenCalled();
+    expect(testRuntime.reconcileAffiliatePendingPayout).not.toHaveBeenCalled();
+    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({
+      after: { commission: { ...testRuntime.commission, status: "paid" }, reason: "paid correction", reversedAmountCents: 500 },
     }));
+  });
+
+  describe("from the commission list (A20-07)", () => {
+    const listUrl = "/admin/billing/affiliate-commissions";
+    const search = "q=%E6%98%9F%E5%85%89+%26&by=affiliate&month=2026-11&status=pending&page=3";
+    function listForm(overrides: Record<string, string> = {}) {
+      const value = formData();
+      const fields = { origin: "affiliate-commissions", listQuery: "星光 &", listBy: "affiliate", listMonth: "2026-11", listStatus: "pending", listPage: "3", ...overrides };
+      for (const [key, field] of Object.entries(fields)) value.set(key, field);
+      return value;
+    }
+
+    it.each([["pending", "voided"], ["locked", "voided"], ["paid", "reversed"]])("returns a %s commission to the same search and page with result=%s", async (status, result) => {
+      testRuntime.commission.status = status;
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?result=${result}&commission=commission-1&${search}`));
+      expect(testRuntime.revalidatePath).toHaveBeenCalledWith(listUrl);
+    });
+
+    it.each(["pending", "locked"])("does not claim a reversal entry for a %s commission with nothing to take back", async (status) => {
+      testRuntime.commission.status = status;
+      testRuntime.commissionLedgerPayableState.mockResolvedValue(payable(0));
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?result=voided_without_entry&commission=commission-1&${search}`));
+      expect(testRuntime.appendCommissionLedgerEntry).not.toHaveBeenCalled();
+      expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({ after: expect.objectContaining({ reversedAmountCents: 0 }) }));
+    });
+
+    it("returns every refusal to the same search and page", async () => {
+      testRuntime.commissionLedgerPayableState.mockResolvedValueOnce(payable(500, true));
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?error=dispute_open&${search}`));
+      testRuntime.tx.affiliateCommission.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?error=conflict&${search}`));
+      testRuntime.db.affiliateCommission.findUnique.mockResolvedValueOnce(null);
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?error=commission&${search}`));
+      testRuntime.commission.status = "paid";
+      testRuntime.commissionLedgerPayableState.mockResolvedValueOnce(payable(0));
+      await expect(voidAffiliateCommissionAction(listForm())).rejects.toThrow(new Error(`redirect:${listUrl}?error=already_reversed&${search}`));
+    });
+
+    it("comes back to the same search and page after a stale MFA is verified again, before reading anything", async () => {
+      testRuntime.requireFinanceAdmin.mockResolvedValue({ member: testRuntime.member, user: { id: "finance-admin", mfaFactor: { id: "factor" } }, session: { mfaVerifiedAt: new Date(0) } });
+      const redirected = await voidAffiliateCommissionAction(listForm()).then(() => "", (error: Error) => error.message.slice("redirect:".length));
+      const url = new URL(redirected, "https://app.invalid");
+      expect(url.pathname).toBe("/mfa/verify");
+      expect(url.searchParams.get("next")).toBe(`${listUrl}?${search}`);
+      expect(testRuntime.db.affiliateCommission.findUnique).not.toHaveBeenCalled();
+    });
+
+    it("never redirects to a path from the form", async () => {
+      await expect(voidAffiliateCommissionAction(listForm({ origin: "https://attacker.example" }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"));
+      await expect(voidAffiliateCommissionAction(listForm({ listQuery: "//attacker.example", listBy: "x", listMonth: "2026-13", listStatus: "x", listPage: "-1" })))
+        .rejects.toThrow(new Error(`redirect:${listUrl}?result=voided&commission=commission-1&q=%2F%2Fattacker.example`));
+    });
   });
 
   it("recalculates the same affiliate-month pending payout in the void transaction for a locked commission", async () => {
@@ -270,6 +333,18 @@ describe("voidAffiliateCommissionAction", () => {
     );
     expect(testRuntime.db.$transaction).not.toHaveBeenCalled();
     expect(testRuntime.writeAuditLogInTransaction).not.toHaveBeenCalled();
+  });
+
+  it.each([["empty", ""], ["blank", " \u3000\n "], ["one character", " 錯 "], ["one emoji", "\u{1f600}"], ["too long", "字".repeat(501)]])("refuses a reason that is %s before reading the commission", async (_label, reason) => {
+    await expect(voidAffiliateCommissionAction(formData({ reason }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?error=void_reason"));
+    expect(testRuntime.requireFinanceAdmin).toHaveBeenCalledOnce();
+    expect(testRuntime.db.affiliateCommission.findUnique).not.toHaveBeenCalled();
+    expect(testRuntime.db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it.each([["錯帳"], ["字".repeat(500)]])("accepts a reason at either limit", async (reason) => {
+    await expect(voidAffiliateCommissionAction(formData({ reason: ` ${reason} ` }))).rejects.toThrow(new Error("redirect:/admin/billing/dashboard?result=voided&commission=commission-1"));
+    expect(testRuntime.writeAuditLogInTransaction).toHaveBeenCalledExactlyOnceWith(testRuntime.tx, expect.objectContaining({ after: expect.objectContaining({ reason }) }));
   });
 
   it("checks server action security before reading finance data", async () => {

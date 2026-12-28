@@ -1,7 +1,15 @@
 import { paymentTransactionPurposeFor } from "@/lib/payment-transaction-purpose";
 import { closeAffiliatePayoutWithNothingPayable, reconcileAffiliatePendingPayout } from "@/lib/affiliate-payout-accounting";
+import { commissionSettlementMonthKey } from "@/lib/affiliate-commission-period";
 import { accrueMerchantAffiliatePlan } from "@/lib/merchant-affiliate-policy-service";
-import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
+import {
+  billingPurposeFromMetadata,
+  invoiceIdFromMetadata,
+  platformSubscriptionIdFromMetadata,
+  reconcileInvoicePayment,
+  reconcilePlatformSubscription,
+} from "@/lib/platform-payment-reconcile";
+import { alertPlatformPaymentWorkItems, applySecondCaptureEvent, type PlatformPaymentWorkItemRecording } from "@/lib/platform-payment-work-items";
 import { Prisma, type PaymentTransaction, type WebhookEvent } from "@prisma/client";
 import { PaymentWebhookPayload, type PaymentWebhookPayloadInput } from "@/lib/payment-providers/contract";
 import {
@@ -64,7 +72,7 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
-import { refundSettlementMonthKey } from "@/lib/settlement-period";
+import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 import { PaymentProviderNotAllowedError, paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 import {
@@ -85,10 +93,6 @@ export type PaymentWebhookExpectedScope = {
   providerName: string;
   orderNumber: string;
 };
-
-function monthKeyFromDate(date: Date) {
-  return date.toISOString().slice(0, 7);
-}
 
 function metadataObject(value: unknown) {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -281,26 +285,6 @@ export async function reconcileTeamConversionAttribution(
   });
 }
 
-function platformSubscriptionIdFromMetadata(metadata: unknown) {
-  const subscriptionId = metadataObject(metadata).platformSubscriptionId;
-  return typeof subscriptionId === "string" && subscriptionId.trim().length > 0 ? subscriptionId.trim() : null;
-}
-
-function billingPurposeFromMetadata(metadata: unknown) {
-  const purpose = metadataObject(metadata).billingPurpose;
-  return typeof purpose === "string" && purpose.trim().length > 0 ? purpose.trim() : null;
-}
-
-function invoiceIdFromMetadata(metadata: unknown) {
-  const invoiceId = metadataObject(metadata).invoiceId;
-  return typeof invoiceId === "string" && invoiceId.trim().length > 0 ? invoiceId.trim() : null;
-}
-
-function billingPlanIdFromMetadata(metadata: unknown) {
-  const planId = metadataObject(metadata).billingPlanId;
-  return typeof planId === "string" && planId.trim().length > 0 ? planId.trim() : null;
-}
-
 async function findVendor(payload: PaymentWebhookPayloadInput) {
   const db = getDb();
 
@@ -402,7 +386,7 @@ async function resolveWebhookScope(payload: PaymentWebhookPayloadInput) {
 }
 
 async function upsertAffiliateCommission(
-  db: Pick<Prisma.TransactionClient, "affiliate" | "affiliateCommission" | "affiliateCommissionLedgerEntry">,
+  db: Pick<Prisma.TransactionClient, "affiliate" | "affiliateCommission" | "affiliateCommissionLedgerEntry" | "settlement">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,
@@ -490,7 +474,7 @@ async function upsertAffiliateCommission(
     where: { vendorId_deduplicationKey: uniqueCommission },
     create: {
       vendorId,
-      monthKey: monthKeyFromDate(occurredAt),
+      monthKey: await commissionSettlementMonthKey(db, vendorId, occurredAt), // A20-04: past locked months
       deduplicationKey,
       ...immutableData,
       status: "pending",
@@ -638,7 +622,7 @@ async function upsertCourseCommissionAllocations(
 }
 
 async function applyDisputeToCommission(
-  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot">,
+  db: Pick<Prisma.TransactionClient, "affiliateCommission" | "affiliateCommissionLedgerEntry" | "affiliatePayout" | "auditLog" | "affiliateRemunerationSnapshot" | "settlement">,
   payload: PaymentWebhookPayloadInput,
   vendorId: string,
   transactionId: string,
@@ -815,113 +799,6 @@ async function reconcilePlatformReferralDispute(
 }
 
 /**
- * Activates only a subscription referenced by the server-created pending
- * transaction. Provider payload metadata is never allowed to select a plan.
- */
-async function reconcilePlatformSubscription(
-  db: Prisma.TransactionClient,
-  input: {
-    vendorId: string;
-    eventType: PaymentWebhookPayloadInput["eventType"];
-    transaction: PaymentTransaction;
-    trustedMetadata: unknown;
-    currentTransactionExists: boolean;
-    occurredAt: Date;
-  },
-) {
-  if (!input.currentTransactionExists) return null;
-  if (input.transaction.paymentMode !== "platform") return null;
-  if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
-
-  const subscriptionId = platformSubscriptionIdFromMetadata(input.trustedMetadata);
-  if (!subscriptionId) return null;
-
-  const expectedPlanId = billingPlanIdFromMetadata(input.trustedMetadata);
-  const subscription = await db.vendorSubscription.findUnique({
-    where: { id: subscriptionId },
-    include: { plan: true },
-  });
-  if (!subscription || subscription.vendorId !== input.vendorId) {
-    throw new Error("平台方案付款找不到可信的訂閱交易。 ");
-  }
-  if (expectedPlanId && subscription.planId !== expectedPlanId) {
-    throw new Error("平台方案付款的方案 snapshot 不一致。 ");
-  }
-
-  if (input.eventType === "paid") {
-    // A retry of the same paid callback is a no-op after the first activation.
-    if (subscription.status === "active") return subscription;
-    if (subscription.status === "payment_superseded") return subscription;
-    if (subscription.status !== "pending_payment") {
-      throw new Error("平台方案付款狀態不可啟用。 ");
-    }
-
-    const newerPendingSubscription = await db.vendorSubscription.findFirst({
-      where: {
-        vendorId: input.vendorId,
-        status: "pending_payment",
-        createdAt: { gt: subscription.createdAt },
-      },
-      select: { id: true },
-    });
-    if (newerPendingSubscription) {
-      return db.vendorSubscription.update({
-        where: { id: subscription.id },
-        data: { status: "payment_superseded", endedAt: input.occurredAt },
-      });
-    }
-
-    await db.vendorSubscription.updateMany({
-      where: { vendorId: input.vendorId, status: "active", id: { not: subscription.id } },
-      data: { status: "ended", endedAt: input.occurredAt },
-    });
-    const activated = await db.vendorSubscription.update({
-      where: { id: subscription.id },
-      data: { status: "active", startedAt: input.occurredAt },
-    });
-    await db.vendorUsageLimit.upsert({
-      where: { vendorId: input.vendorId },
-      create: {
-        vendorId: input.vendorId,
-        billingPlanId: subscription.planId,
-        entitlementStatus: "active",
-        streamMinutesLimit: subscription.plan.includedStreamMinutes,
-        storageMinutesLimit: subscription.plan.includedStorageMinutes,
-        creditsLimit: subscription.plan.includedCredits,
-        resetAt: new Date(Date.UTC(input.occurredAt.getUTCFullYear(), input.occurredAt.getUTCMonth() + 1, 1)),
-      },
-      update: {
-        billingPlanId: subscription.planId,
-        entitlementStatus: "active",
-        streamMinutesLimit: subscription.plan.includedStreamMinutes,
-        storageMinutesLimit: subscription.plan.includedStorageMinutes,
-        creditsLimit: subscription.plan.includedCredits,
-      },
-    });
-    return activated;
-  }
-
-  if (input.eventType === "failed" && subscription.status === "pending_payment") {
-    // A failed provider callback is not payment proof. The referral
-    // attribution stays on the failed selection, which earns nothing, so the
-    // vendor's next plan selection carries it over
-    // (FAILED_PLATFORM_SUBSCRIPTION_STATUS in platform-referral.ts).
-    return db.vendorSubscription.update({
-      where: { id: subscription.id },
-      data: { status: "payment_failed" },
-    });
-  }
-
-  if (input.eventType === "refunded") {
-    const persisted = await db.paymentTransaction.findFirst({ where: { id: input.transaction.id, vendorId: input.vendorId } });
-    if (!persisted) throw new Error("平台方案退款付款紀錄不存在。");
-    return applyPlatformSubscriptionRefundProjection(db, persisted, input.occurredAt);
-  }
-
-  return subscription;
-}
-
-/**
  * The fee refunds a provider refund webhook books. Normally the provider's
  * reported values. A9-01 review MINOR-3: a full refund of an oversold payment
  * (`paymentOversold`, A7 / A8-04) returns both remaining fees instead, under
@@ -1022,84 +899,6 @@ async function applyPaymentRefundsInWebhook(
       occurredAt: input.occurredAt,
     }),
   };
-}
-
-/**
- * Reconciles a server-created manual invoice checkout. The invoice identity
- * comes only from the stored checkout metadata; provider callback metadata is
- * never allowed to select a tenant or invoice.
- */
-async function reconcileInvoicePayment(
-  db: Prisma.TransactionClient,
-  input: {
-    vendorId: string;
-    eventType: PaymentWebhookPayloadInput["eventType"];
-    transaction: PaymentTransaction;
-    trustedMetadata: unknown;
-    currentTransactionExists: boolean;
-    occurredAt: Date;
-  },
-) {
-  if (!input.currentTransactionExists) return null;
-  if (input.transaction.paymentMode !== "platform") return null;
-  if (billingPurposeFromMetadata(input.trustedMetadata) !== "invoice_payment") return null;
-
-  const invoiceId = invoiceIdFromMetadata(input.trustedMetadata);
-  if (!invoiceId) throw new Error("帳單付款交易缺少可信的 invoiceId。 ");
-
-  const invoice = await db.invoice.findFirst({
-    where: { id: invoiceId, vendorId: input.vendorId },
-  });
-  if (!invoice) throw new Error("帳單付款交易找不到可信的商家帳單。 ");
-  if (input.transaction.grossAmountCents !== invoice.totalCents) {
-    throw new Error("帳單付款金額與帳單總額不一致。 ");
-  }
-
-  if (input.eventType === "failed") return invoice;
-
-  if (input.eventType === "paid") {
-    if (["paid", "partially_refunded", "refunded"].includes(invoice.status)) return invoice;
-    if (!["issued", "overdue"].includes(invoice.status)) {
-      throw new Error("帳單付款的帳單狀態不可標記為已付款。 ");
-    }
-
-    const updated = await db.invoice.updateMany({
-      where: {
-        id: invoice.id,
-        vendorId: input.vendorId,
-        status: { in: ["issued", "overdue"] },
-        totalCents: input.transaction.grossAmountCents,
-      },
-      data: { status: "paid", paidAt: input.occurredAt },
-    });
-    if (updated.count === 1) return db.invoice.findUnique({ where: { id: invoice.id } });
-
-    const current = await db.invoice.findFirst({ where: { id: invoice.id, vendorId: input.vendorId } });
-    if (current && ["paid", "partially_refunded", "refunded"].includes(current.status)) return current;
-    throw new Error("帳單付款更新發生狀態衝突。 ");
-  }
-
-  if (input.eventType === "partially_refunded") {
-    if (invoice.status === "partially_refunded" || invoice.status === "refunded") return invoice;
-    if (invoice.status !== "paid") throw new Error("部分退款的帳單尚未完成付款。 ");
-    return db.invoice.update({
-      where: { id: invoice.id },
-      data: { status: "partially_refunded" },
-    });
-  }
-
-  if (input.eventType === "refunded") {
-    if (invoice.status === "refunded") return invoice;
-    if (!["paid", "partially_refunded"].includes(invoice.status)) {
-      throw new Error("退款的帳單尚未完成付款。 ");
-    }
-    return db.invoice.update({
-      where: { id: invoice.id },
-      data: { status: "refunded" },
-    });
-  }
-
-  return invoice;
 }
 
 async function reconcileCommercePaymentLifecycle(
@@ -1423,6 +1222,26 @@ function alertUnreadableCommissionSnapshot(payload: PaymentWebhookPayloadInput, 
   }
 }
 
+/** Finalizes the claimed event inside the payment transaction, only while the claim still holds. */
+async function finalizeWebhookEvent(tx: Prisma.TransactionClient, event: WebhookEvent | undefined, vendorId: string) {
+  if (!event) return;
+  const processedEvent = await withPaymentWebhookStage("EVENT_FINALIZE", () => tx.webhookEvent.updateMany({
+    where: { id: event.id, status: event.status, retryCount: event.retryCount },
+    data: { vendorId, status: "processed", processedAt: new Date(), errorMessage: null },
+  }));
+  if (processedEvent.count !== 1) throw new Error("付款 webhook 事件處理權已變更。");
+}
+
+/** A21-02 F-4: the pipeline result of an event that belongs to a second trade; nothing downstream ran. */
+function secondCaptureResult(transaction: PaymentTransaction) {
+  return {
+    transaction,
+    commission: null, refundCommission: null, platformReferralCommission: null, platformReferralRefund: null, platformReferralDispute: null,
+    platformSubscription: null, disputeEntry: null, courseAllocations: [], courseRefundAllocations: [], courseDisputeEntries: [],
+    invoicePayment: null, commerceOrderRefund: null,
+  };
+}
+
 async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, event?: WebhookEvent, expectedScope?: PaymentWebhookExpectedScope) {
   const db = getDb();
   const { vendor, existingTransaction } = await resolveWebhookScope(payload);
@@ -1445,6 +1264,10 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // two values above; only a first recording raises the alert.
   let oversoldPayment = false;
   let oversoldNewlyRecorded: OversoldRecording | null = null;
+  // A21-02: the platform finance work items this attempt recorded for the first time.
+  let workItems: (PlatformPaymentWorkItemRecording | null)[] = [];
+  // F-4: this event belongs to a second trade, so nothing about the payment changed.
+  let secondTrade = false;
   const {
     transaction,
     commission,
@@ -1475,6 +1298,18 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     if (expectedScope && (vendor.id !== expectedScope.vendorId || payload.provider !== expectedScope.providerName
       || payload.orderNumber !== expectedScope.orderNumber || currentTransaction?.id !== expectedScope.paymentTransactionId)) {
       throw new Error("Recovery payment identity changed before processing.");
+    }
+    // A21-02 F-4: another trade of an already paid order never changes this
+    // payment. Decided before the invariants, so its amount may differ.
+    const secondCapture = await applySecondCaptureEvent(tx, {
+      provider: payload.provider, eventType: payload.eventType, providerTradeNo: payload.providerTradeNo,
+      reportedAmountCents: payload.grossAmountCents, transaction: currentTransaction,
+    });
+    if (secondCapture) {
+      secondTrade = true;
+      workItems = [secondCapture.recording];
+      await finalizeWebhookEvent(tx, event, vendor.id);
+      return secondCaptureResult(currentTransaction!);
     }
     const invariant = validatePaymentWebhookInvariants({
       eventId: payload.eventId,
@@ -1538,6 +1373,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
             status: nextStatus,
             ...(clearsTransientCheckoutKey ? { checkoutIdempotencyKey: null } : {}),
             ...(updatesOccurredAt ? { occurredAt } : {}),
+            ...await settlementMonthOfBookedPayment(tx, currentTransaction, nextStatus, occurredAt),
             metadata: transactionMetadata,
           },
         })
@@ -1606,23 +1442,20 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       occurredAt,
     }));
 
-    const platformSubscription = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, {
+    const platformPaymentEvent = {
       vendorId: vendor.id,
+      provider: payload.provider,
       eventType: payload.eventType,
       transaction: savedTransaction,
       trustedMetadata: existingMetadata,
       currentTransactionExists: Boolean(currentTransaction),
       occurredAt,
-    }));
-
-    const invoicePayment = await withPaymentWebhookStage("INVOICE", () => reconcileInvoicePayment(tx, {
-      vendorId: vendor.id,
-      eventType: payload.eventType,
-      transaction: savedTransaction,
-      trustedMetadata: existingMetadata,
-      currentTransactionExists: Boolean(currentTransaction),
-      occurredAt,
-    }));
+    };
+    // A21-02: a collection that its plan or invoice cannot use becomes a
+    // platform finance work item instead of rolling the payment back.
+    const { subscription: platformSubscription, workItem: planWorkItem } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    const { invoice: invoicePayment, workItem: invoiceWorkItem } = await withPaymentWebhookStage("INVOICE", () => reconcileInvoicePayment(tx, platformPaymentEvent));
+    workItems = [planWorkItem, invoiceWorkItem];
 
     const disputeEntry = await withPaymentWebhookStage("DISPUTE", () => applyDisputeToCommission(tx, payload, vendor.id, savedTransaction.id));
     const courseDisputeEntries = await withPaymentWebhookStage("DISPUTE", () => applyDisputeToCourseAllocations(tx, payload, vendor.id, savedTransaction.id));
@@ -1722,25 +1555,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       }));
     }
 
-    if (event) {
-
-      const processedEvent = await withPaymentWebhookStage("EVENT_FINALIZE", () => tx.webhookEvent.updateMany({
-        where: {
-          id: event.id,
-          status: event.status,
-          retryCount: event.retryCount,
-        },
-        data: {
-          vendorId: vendor.id,
-          status: "processed",
-          processedAt: new Date(),
-          errorMessage: null,
-        },
-      }));
-      if (processedEvent.count !== 1) {
-        throw new Error("付款 webhook 事件處理權已變更。");
-      }
-    }
+    await finalizeWebhookEvent(tx, event, vendor.id);
 
     return {
       // On a first oversold recording this is the row as written in step C,
@@ -1775,13 +1590,14 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
 
   // Step T: one alert per payment, only for the attempt that first recorded it.
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
-  if (!oversoldPayment) alertUnreadableCommissionSnapshot(payload, transaction, event?.id);
+  alertPlatformPaymentWorkItems(workItems);
+  if (!oversoldPayment && !secondTrade) alertUnreadableCommissionSnapshot(payload, transaction, event?.id);
 
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An
     // adapter or queue outage must never roll back an already-successful payment.
     // Step R: an oversold payment's order is never paid, so it gets no invoice.
-    if (!oversoldPayment) await reconcileInvoiceAfterWebhookCommit(db, payload, vendor.id, transaction, occurredAt, commerceOrderRefund);
+    if (!oversoldPayment && !secondTrade) await reconcileInvoiceAfterWebhookCommit(db, payload, vendor.id, transaction, occurredAt, commerceOrderRefund);
 
     await writeAuditLog({
       vendorId: vendor.id,
@@ -1793,7 +1609,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       // `transaction` is the pre-marker snapshot described at the return above;
       // `oversold: true` and the in-transaction `payment_oversold_recorded`
       // audit row record the oversold outcome.
-      after: auditSnapshot({ transaction, commission, refundCommission, platformReferralCommission, platformReferralRefund, platformReferralDispute, platformSubscription, invoicePayment, disputeEntry, courseAllocations, courseRefundAllocations, courseDisputeEntries, commerceOrderRefund, eventId: payload.eventId, ...(oversoldPayment ? { oversold: true } : {}) }),
+      after: auditSnapshot({ transaction, commission, refundCommission, platformReferralCommission, platformReferralRefund, platformReferralDispute, platformSubscription, invoicePayment, disputeEntry, courseAllocations, courseRefundAllocations, courseDisputeEntries, commerceOrderRefund, eventId: payload.eventId, ...(oversoldPayment ? { oversold: true } : {}), ...(secondTrade ? { secondTrade: true } : {}) }),
     });
   } finally {
     // F-4 PR 3: `payment_paid` automations, once per order, after commit and

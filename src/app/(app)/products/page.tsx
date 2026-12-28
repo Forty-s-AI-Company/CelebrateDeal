@@ -4,6 +4,7 @@ import { Badge, ButtonLink, Card, EmptyState, PageHeader } from "@/components/ui
 import { requireVendorManagerContext } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { formatCurrency } from "@/lib/format";
+import { PAYUNI_MAX_TRADE_AMOUNT_CENTS } from "@/lib/payment-providers/payuni-amount";
 
 const fulfillmentLabels = {
   physical: "實體出貨",
@@ -17,6 +18,21 @@ type ProductStatus = "active" | "draft" | "soldout";
 function selectedStatus(value: string | string[] | undefined): ProductStatus | null {
   const candidate = Array.isArray(value) ? value[0] : value;
   return candidate === "active" || candidate === "draft" || candidate === "soldout" ? candidate : null;
+}
+
+/** A21-06: products whose price alone is more than one online payment can take. Saving them is allowed; paying is not. */
+async function UnpayablePriceNotice({ vendorId }: { vendorId: string }) {
+  const products = await getDb().product.findMany({
+    where: { vendorId, checkoutUrl: null, currency: "TWD", priceCents: { gt: PAYUNI_MAX_TRADE_AMOUNT_CENTS } },
+    select: { id: true, name: true },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+  });
+  if (products.length === 0) return null;
+  return <div role="status" className="mb-5 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+    <p className="font-medium">有商品的售價超過單筆線上付款上限 {formatCurrency(PAYUNI_MAX_TRADE_AMOUNT_CENTS, "TWD")}，買家無法在平台結帳付款。請調低售價，或改用外部結帳網址。</p>
+    <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1">{products.map((product) => <li key={product.id}><Link href={`/products/${encodeURIComponent(product.id)}/edit`} className="font-semibold underline [overflow-wrap:anywhere]">{product.name}</Link></li>)}</ul>
+  </div>;
 }
 
 export default async function ProductsPage({ searchParams }: {
@@ -42,10 +58,13 @@ export default async function ProductsPage({ searchParams }: {
     take: 100,
   });
 
+  const unpayablePriceNotice = await UnpayablePriceNotice({ vendorId: vendor.id });
+
   return (
     <>
       <PageHeader title="商品" description="管理草稿、價格、庫存、媒體、預覽與實際交付方式。" action={<ButtonLink href={createHref}><Plus size={16} />新增商品</ButtonLink>} />
       {updated === "created" || updated === "saved" ? <p role="status" className="mb-5 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">商品已{updated === "created" ? "建立為草稿" : "儲存"}。</p> : null}
+      {unpayablePriceNotice}
       <Card className="mb-5">
         <form method="get" className="grid gap-3 md:grid-cols-[1fr_220px_auto] md:items-end">
           <label className="grid gap-1 text-sm font-medium text-slate-700">商品名稱或網址

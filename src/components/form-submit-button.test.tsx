@@ -47,6 +47,12 @@ describe("FormSubmitButton", () => {
     expect(markup).not.toContain(" disabled=\"\"");
   });
 
+  it("pins the hidden live region so it cannot widen a scrolling table (A20-10)", () => {
+    const markup = renderToStaticMarkup(<FormSubmitButton pendingChildren="建立中…" pendingMessage="正在建立。">建立</FormSubmitButton>);
+
+    expect(markup).toMatch(/role="status"[^>]*class="sr-only left-0 top-0"/u);
+  });
+
   it("disables duplicate submission and announces pending work", () => {
     formStatus.pending = true;
     const markup = renderToStaticMarkup(

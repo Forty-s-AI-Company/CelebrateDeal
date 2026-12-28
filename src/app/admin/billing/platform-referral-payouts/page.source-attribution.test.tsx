@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   payoutFindMany: vi.fn(),
   codeFindMany: vi.fn(),
   queryRaw: vi.fn(),
+  listDifferences: vi.fn(),
   createPlatformReferralPayoutBatchAction: vi.fn(),
   recordPlatformReferralPayoutOutcomeAction: vi.fn(),
 }));
@@ -21,9 +22,11 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/app/actions/platform-referral-payout-actions", () => ({
   createPlatformReferralPayoutBatchAction: mocks.createPlatformReferralPayoutBatchAction,
   recordPlatformReferralPayoutOutcomeAction: mocks.recordPlatformReferralPayoutOutcomeAction,
+  recalculatePlatformReferralPayoutAction: vi.fn(),
   setPlatformReferralCodeActiveAction: vi.fn(),
   setPlatformReferralVendorStopAction: vi.fn(),
 }));
+vi.mock("@/lib/platform-referral-payout", () => ({ listPlatformReferralPayoutDifferences: mocks.listDifferences }));
 vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
 import AdminPlatformReferralPayoutsPage from "./page";
@@ -49,6 +52,7 @@ beforeEach(() => {
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
   mocks.codeFindMany.mockResolvedValue([]);
   mocks.queryRaw.mockResolvedValue([{ total: 0 }]);
+  mocks.listDifferences.mockResolvedValue([]);
   mocks.payoutFindMany.mockResolvedValue([
     payout("ref-pending", "pending"),
     payout("ref-batched", "batched", { payoutBatch: { batchNumber: "PRP-202607-001" } }),
@@ -82,7 +86,51 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain('name="monthKey"');
     expect(html).toContain('name="batchNumber"');
     expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(4);
-    expect(html.match(/aria-disabled="false"/gu) ?? []).toHaveLength(4);
+    // Creating a batch works without JavaScript. The outcomes cannot be undone and
+    // ask first, so the server HTML keeps them disabled until the page can ask.
+    expect(html.match(/<button[^>]*aria-disabled="false"[^>]*>[^<]*/gu) ?? []).toEqual([expect.stringMatching(/>建立批次$/u)]);
+    expect(html.match(/<button[^>]*aria-disabled="true"[^>]*>[^<]*/gu) ?? []).toEqual([
+      // Pending payout: void only. Batched payout: paid or void.
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+      expect.stringMatching(/ disabled="".*>記錄已付款$/u),
+      expect.stringMatching(/ disabled="".*>記錄作廢$/u),
+    ]);
+  });
+
+  it("lists changed payouts, offers recalculation only for a batched one, and asks for it before paying (A21-03)", async () => {
+    const changed = (payoutId: string, status: string, ledgerAmountCents: number) => ({
+      payoutId, status, ledgerAmountCents, ownerUserId: owner.id, ownerName: `推薦人 ${payoutId}`, ownerEmail: `${payoutId}@example.test`, monthKey: "2026-07",
+      payoutBatchId: null, payoutAmountCents: 3000, differenceCents: ledgerAmountCents - (status === "void" ? 0 : 3000),
+    });
+    mocks.listDifferences.mockResolvedValue([changed("ref-batched", "batched", 1000), changed("ref-paid", "paid", 0), changed("ref-void", "void", 500)]);
+
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+    expect(html).toContain("金額和佣金帳目不同的出款");
+    for (const id of ["ref-batched", "ref-paid", "ref-void"]) expect(html).toContain(`${id}@example.test`);
+    expect(html).toContain("-NT$20");
+    expect(html).toContain("系統不會自動追回");
+    expect(html).toContain("已作廢，之後又有新佣金");
+    expect(html.match(/>重算這筆<\/button>/gu)).toHaveLength(1);
+    expect(html.match(/name="id" value="ref-batched"/gu)).toHaveLength(1);
+    // The changed batched payout can be neither paid nor voided before it is recalculated.
+    expect(html).not.toContain("記錄已付款");
+    expect(html).toContain("請先在上方清單重算這筆");
+  });
+
+  it("explains each payout refusal and confirms a recalculation at the top (A21-03)", async () => {
+    const render = async (params: Record<string, string>) => renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve(params) }));
+    for (const [error, message] of [
+      ["ledger_changed", "請先重算這筆"], ["ledger_unchanged", "不需要重算"], ["month_not_ended", "這個月份還沒結束"], ["nothing_to_batch", "沒有可以進批次的出款"],
+    ] as const) {
+      const html = await render({ error });
+      expect(html).toContain(message);
+      expect(html).not.toContain("平台推薦出款操作未完成");
+    }
+    const html = await render({ status: "payout_recalculated" });
+    expect(html.indexOf("已依目前的佣金帳目重算")).toBeGreaterThan(0);
+    expect(html.indexOf("已依目前的佣金帳目重算")).toBeLessThan(html.indexOf('id="referred-vendors"'));
+    expect(await render({ status: "payout_recalculated", error: "conflict" })).not.toContain("已依目前的佣金帳目重算");
   });
 
   it("renders a safe error and explicit empty state", async () => {
@@ -193,7 +241,11 @@ describe("platform referral payout page source attribution", () => {
       expect(html).toContain("停止期間的月份不補發");
       // Review A8 MINOR-1: a checkout created before the resume never earns, even when reused.
       expect(html).toContain("恢復前就建立的結帳（包括停止前開好、商家之後重選同一方案時沿用的那筆）");
-      expect(html).toContain("不是金流回報的付款時間");
+      expect(html).toContain("不是金流通知的付款時間");
+      // A21-07: plain wording only, no role codes or provider jargon.
+      expect(html).not.toContain("accountant");
+      expect(html).not.toContain("金流回報");
+      expect(html).not.toContain("credential");
       // Nothing to carry back when the list is unfiltered.
       expect(html).not.toContain('name="listQuery"');
       expect(html).not.toContain('name="listPage"');
@@ -227,6 +279,16 @@ describe("platform referral payout page source attribution", () => {
       expect(await render({ error: "vendor_not_stopped" })).toContain("目前沒有停止推薦佣金，沒有做任何變更");
     });
 
+    it("shows a stop or resume failure under the list heading, not at the top (A20-10)", async () => {
+      for (const error of ["invalid_vendor_stop", "vendor_not_referred", "vendor_already_stopped", "vendor_not_stopped", "vendor_conflict"]) {
+        const html = await render({ error });
+        expect(html.match(/role="alert"/gu)).toHaveLength(1);
+        expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('id="referred-vendors"'));
+      }
+      const payoutError = await render({ error: "conflict" });
+      expect(payoutError.indexOf('role="alert"')).toBeLessThan(payoutError.indexOf('id="referred-vendors"'));
+    });
+
     it("says nothing matched instead of claiming there are no referred vendors", async () => {
       const html = await render({ q: "不存在" });
 
@@ -257,6 +319,7 @@ describe("platform referral payout page source attribution", () => {
         return value;
       };
       mocks.payoutFindMany.mockImplementationOnce(slow([]));
+      mocks.listDifferences.mockImplementationOnce(slow([]));
       mocks.codeFindMany.mockImplementationOnce(slow([]));
       mocks.queryRaw.mockImplementationOnce(slow([{ total: 4 }])).mockImplementationOnce(slow(rows));
 

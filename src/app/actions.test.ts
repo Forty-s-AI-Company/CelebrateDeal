@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -11,12 +12,15 @@ const mocks = vi.hoisted(() => ({
   affiliateCommissionFindUnique: vi.fn(),
   affiliateCommissionUpdateMany: vi.fn(),
   affiliateCommissionLedgerEntryAggregate: vi.fn(),
+  affiliateCommissionLedgerEntryGroupBy: vi.fn(),
   affiliateCommissionLedgerEntryFindMany: vi.fn(),
   affiliateCommissionLedgerEntryFindUnique: vi.fn(),
   affiliateCommissionLedgerEntryCreate: vi.fn(),
   affiliatePayoutFindFirst: vi.fn(),
   affiliatePayoutFindUnique: vi.fn(),
   affiliatePayoutCreate: vi.fn(),
+  affiliatePayoutFindMany: vi.fn(),
+  affiliatePayoutCreateMany: vi.fn(),
   affiliatePayoutUpdateMany: vi.fn(),
   courseCommissionAllocationFindMany: vi.fn(),
   courseCommissionAllocationFindUnique: vi.fn(),
@@ -106,6 +110,7 @@ const mocks = vi.hoisted(() => ({
   getPaymentProvider: vi.fn(),
   submitSettlementAdjustment: vi.fn(),
   inventoryReservationFindUnique: vi.fn(),
+  platformReferralCommissionFindUnique: vi.fn(),
   settlementAdjustmentRequestFindMany: vi.fn(),
   settlementAdjustmentRequestUpdateMany: vi.fn(),
   approveSettlementAdjustment: vi.fn(),
@@ -150,6 +155,8 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   refundSettlementMonthKey: vi.fn(),
   assertSettlementLockable: vi.fn(),
+  settlementLockBillingError: vi.fn(),
+  settlementInvoiceBasis: vi.fn(),
   SettlementInputsChangedError: class SettlementInputsChangedError extends Error {},
   SettlementOversoldRefundPendingError: class SettlementOversoldRefundPendingError extends Error {},
   userCreate: vi.fn(),
@@ -259,6 +266,8 @@ vi.mock("@/lib/billing-cycle", () => {
   return {
     BillingCycleError,
     generateSettlementForVendor: mocks.generateSettlementForVendor,
+    settlementLockBillingError: mocks.settlementLockBillingError,
+    settlementInvoiceBasis: mocks.settlementInvoiceBasis,
   };
 });
 vi.mock("@/lib/usage-estimation", () => ({ upsertUsageSnapshot: mocks.upsertUsageSnapshot }));
@@ -322,6 +331,7 @@ vi.mock("@/lib/db", () => ({
     },
     payoutItem: {
       create: mocks.payoutItemCreate,
+      findMany: mocks.payoutItemFindMany,
       findUnique: mocks.payoutItemFindUnique,
     },
     payoutBatch: {
@@ -728,6 +738,8 @@ beforeEach(() => {
   mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
   mocks.assertSettlementLockable.mockResolvedValue(undefined);
+  mocks.settlementLockBillingError.mockResolvedValue(null);
+  mocks.settlementInvoiceBasis.mockResolvedValue("no_plan");
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
   mocks.authenticateUser.mockResolvedValue(null);
   mocks.cookies.mockResolvedValue({ delete: vi.fn(), set: vi.fn() });
@@ -809,6 +821,7 @@ beforeEach(() => {
   mocks.affiliateCommissionFindFirst.mockResolvedValue(null);
   mocks.affiliateCommissionFindUnique.mockResolvedValue(null);
   mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValue({ _sum: { amountCents: 0 } });
+  mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValue([]);
   mocks.affiliateCommissionLedgerEntryFindMany.mockResolvedValue([]);
   mocks.affiliateCommissionLedgerEntryFindUnique.mockResolvedValue(null);
   mocks.affiliateCommissionLedgerEntryCreate.mockResolvedValue({ id: "ledger-entry-1" });
@@ -816,6 +829,8 @@ beforeEach(() => {
   mocks.affiliatePayoutFindFirst.mockResolvedValue(null);
   mocks.affiliatePayoutFindUnique.mockResolvedValue(null);
   mocks.affiliatePayoutCreate.mockResolvedValue({ id: "affiliate-payout-1" });
+  mocks.affiliatePayoutFindMany.mockResolvedValue([]);
+  mocks.affiliatePayoutCreateMany.mockResolvedValue({ count: 1 });
   mocks.affiliatePayoutUpdateMany.mockResolvedValue({ count: 1 });
   mocks.courseCommissionAllocationFindMany.mockResolvedValue([]);
   mocks.courseCommissionAllocationFindUnique.mockResolvedValue(null);
@@ -830,6 +845,7 @@ beforeEach(() => {
   mocks.requestAuditMeta.mockResolvedValue({ ipAddress: "203.0.113.10", userAgent: "CelebrateDeal test" });
   mocks.payoutBatchCreate.mockResolvedValue({ id: "payout-batch-1" });
   mocks.payoutItemCreate.mockResolvedValue({ id: "payout-item-1" });
+  mocks.payoutItemFindMany.mockResolvedValue([]);
   mocks.userSessionFindMany.mockResolvedValue([]);
   mocks.calculateSettlement.mockResolvedValue({
     monthlyFeeCents: 1_000,
@@ -910,6 +926,7 @@ beforeEach(() => {
   mocks.dispatchLiveStartedLineNotificationsSafely.mockResolvedValue(undefined);
   mocks.isAllowedSmokeTestRecipient.mockReturnValue(true);
   mocks.inventoryReservationFindUnique.mockResolvedValue(null);
+  mocks.platformReferralCommissionFindUnique.mockResolvedValue(null);
   mocks.settlementAdjustmentRequestFindMany.mockResolvedValue([]);
   mocks.settlementAdjustmentRequestUpdateMany.mockResolvedValue({ count: 1 });
   mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
@@ -958,6 +975,8 @@ beforeEach(() => {
     },
     // F-045 (review m-3): the shared post-refund hook reads the inventory reservation.
     inventoryReservation: { findUnique: mocks.inventoryReservationFindUnique },
+    // A21-03: a refund looks up the payment's platform referral commission; these payments have none.
+    platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
     interactionEvent: {
       create: mocks.interactionEventCreate,
       deleteMany: mocks.interactionEventDeleteMany,
@@ -5872,6 +5891,7 @@ describe("generateSettlementAction", () => {
       existingSettlement: null,
       calculation: { payoutableAmountCents: 8_000 },
       invoice: { id: "invoice-1", monthKey: "2026-12" },
+      invoiceOutcome: "created",
     });
 
     await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(
@@ -5885,13 +5905,28 @@ describe("generateSettlementAction", () => {
     }));
   });
 
-  it("fails closed instead of overwriting a paid invoice when recalculation changes its amount", async () => {
-    mocks.generateSettlementForVendor.mockRejectedValueOnce(
-      new BillingCycleError("terminal_invoice_amount_conflict"),
-    );
+  it("says what did not change: a paid invoice, or no invoice without a plan (A20-11)", async () => {
+    const generated = { settlement: { id: "settlement-1" }, existingSettlement: null, calculation: { payoutableAmountCents: 8_000 } };
+    const difference = { totalCents: { invoice: 1, calculated: 2 } };
+    // Exact addresses: an outcome that needs no explanation adds nothing (A21-01).
+    const outcomes = [
+      ["kept_paid", difference, "?status=invoice_kept"], ["kept_paid", null, ""], ["no_plan", null, "?status=generated_without_plan"],
+      ["billing_closed", null, "?status=generated_without_billing"], ["nothing_to_bill", null, "?status=generated_without_amount"], ["month_not_ended", null, "?status=generated_month_not_ended"],
+      ["kept_pending_payment", difference, "?status=invoice_payment_pending"], ["voided", null, "?status=invoice_voided"], ["kept_void", null, "?status=invoice_void_kept"],
+      ["created", null, ""], ["updated", null, ""], ["unchanged", null, ""],
+    ] as const;
+    for (const [invoiceOutcome, invoiceDifference, query] of outcomes) {
+      mocks.generateSettlementForVendor.mockResolvedValueOnce({ ...generated, invoice: null, invoiceOutcome, invoiceDifference });
+      await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(new Error(`redirect:/admin/billing/settlements${query}`));
+    }
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(outcomes.length);
+  });
+
+  it("returns a month without a plan and without money to the page, not to an error screen (A20-11)", async () => {
+    mocks.generateSettlementForVendor.mockRejectedValueOnce(new BillingCycleError("missing_subscription"));
 
     await expect(generateSettlementAction(settlementFormData("2026-12"))).rejects.toThrow(
-      "redirect:/admin/billing/settlements?error=invoice_conflict",
+      "redirect:/admin/billing/settlements?error=missing_subscription",
     );
 
     expect(mocks.generateSettlementForVendor).toHaveBeenCalledWith("vendor-1", "2026-12");
@@ -5907,9 +5942,11 @@ describe("refundPaymentTransactionAction", () => {
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
     mocks.refundRecordCount.mockResolvedValueOnce(1);
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(mocks.refundRecordCount).toHaveBeenCalledWith({
       where: { vendorId: transaction.vendorId, paymentTransactionId: transaction.id, providerEventId: "trade-123", id: { not: "refund-1" } },
@@ -5929,9 +5966,11 @@ describe("refundPaymentTransactionAction", () => {
     mocks.findUnique.mockResolvedValue(payUniTransaction);
     mocks.getPaymentProvider.mockReturnValue({ refundPayment: providerRefund });
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(mocks.refundRecordCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({ status: "pending", paymentTransactionId: transaction.id }),
@@ -6088,14 +6127,18 @@ describe("refundPaymentTransactionAction", () => {
         },
         // F-045: the shared post-refund hook reads the inventory reservation.
         inventoryReservation: { findUnique: vi.fn().mockResolvedValue(null) },
+        // A21-03: a refund looks up the payment's platform referral commission; this payment has none.
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
       });
       if (transactionAttempts === 2) throw Object.assign(new Error("serialization failure"), { code: "P2034" });
       return result;
     });
 
+    // The whole success path: a prefix would also accept "PayUni refunded, not booked".
     await expect(refundPaymentTransactionAction(refundFormData("40"))).rejects.toThrow(
-      "redirect:/admin/billing/dashboard",
+      exactRedirect("/admin/billing/dashboard?result=refunded"),
     );
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
 
     expect(transactionAttempts).toBe(3);
     expect(providerRefund).toHaveBeenCalledTimes(1);
@@ -6173,6 +6216,8 @@ describe("refundPaymentTransactionAction", () => {
       "redirect:/admin/billing/dashboard",
     );
 
+    // A21-11: and the same referral commission reversal as a PayUni refund.
+    expect(mocks.platformReferralCommissionFindUnique).toHaveBeenCalledWith({ where: { paymentTransactionId: transaction.id } });
     // A non-PayUni manual refund runs the same post-refund hook (inventory, then invoice after commit).
     expect(vi.mocked(applyPostRefundInTransaction)).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
       eventType: "refunded",
@@ -6320,6 +6365,7 @@ describe("refundPaymentTransactionAction", () => {
       const stagedRefundRecords: unknown[] = [];
       const stagedPaymentTransactions: unknown[] = [];
       await callback({
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async (args: unknown) => {
@@ -6408,6 +6454,7 @@ describe("refundPaymentTransactionAction", () => {
       const stagedRefundRecords: unknown[] = [];
       const stagedPaymentTransactions: unknown[] = [];
       const result = await callback({
+        platformReferralCommission: { findUnique: mocks.platformReferralCommissionFindUnique },
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async (args: unknown) => {
@@ -6831,6 +6878,15 @@ describe("FIN-02 settlement mutation invariants", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
+  it("names the merchant and month that wait for a stream usage reconciliation (A21-01 MINOR-B)", async () => {
+    mocks.generateSettlementForVendor.mockRejectedValueOnce(new BillingCycleError("stream_reconciliation_required"));
+
+    await expect(generateSettlementAction(settlementFormData("2026-08"))).rejects.toThrow(
+      "redirect:/admin/billing/settlements?error=stream_reconciliation_required&vendor=vendor-1&month=2026-08",
+    );
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
   it("fails a settlement regeneration when its optimistic conditional write loses", async () => {
     mocks.generateSettlementForVendor.mockRejectedValueOnce(new BillingCycleError("conflict"));
 
@@ -6936,12 +6992,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -6987,12 +7044,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7028,7 +7086,7 @@ describe("FIN-02 settlement mutation invariants", () => {
     });
     // F-039 / A9-01: the lock re-checks refunds, carries and open oversold refunds in a Serializable transaction.
     expect(mocks.assertSettlementLockable).toHaveBeenCalledWith(expect.any(Object), lockedSettlement);
-    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable", timeout: 30_000 });
   });
 
   it.each([
@@ -7039,7 +7097,7 @@ describe("FIN-02 settlement mutation invariants", () => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
     mocks.assertSettlementLockable.mockRejectedValueOnce(error());
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
     }));
 
@@ -7051,15 +7109,49 @@ describe("FIN-02 settlement mutation invariants", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
+  it.each(["draft_before_month_end", "invoice_missing"])("does not start the lock when platform fees would be lost: %s (A21-01)", async (code) => {
+    mocks.settlementFindUnique.mockResolvedValueOnce(settlement);
+    mocks.settlementLockBillingError.mockResolvedValueOnce(code);
+    await expect(lockSettlementAction(lockFormData())).rejects.toThrow(`redirect:/admin/billing/settlements?error=${code}&settlement=${settlement.id}`);
+    expect(mocks.settlementLockBillingError).toHaveBeenCalledExactlyOnceWith(settlement);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not lock when an invoice or a plan was booked after the check (A21-01 NIT-B)", async () => {
+    mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
+    mocks.settlementInvoiceBasis.mockResolvedValueOnce("no_plan").mockResolvedValueOnce("plan:subscription-1:true");
+    mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
+    }));
+
+    await expect(lockSettlementAction(lockFormData())).rejects.toThrow("redirect:/admin/billing/settlements?error=conflict");
+
+    expect(mocks.assertSettlementLockable).not.toHaveBeenCalled();
+    expect(mocks.affiliateCommissionUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a deadlock Prisma reports without P2034 (E-3)", () => new Prisma.PrismaClientUnknownRequestError("ERROR: deadlock detected", { clientVersion: "test" }), "conflict"],
+    ["a serialization failure", () => new Prisma.PrismaClientKnownRequestError("write conflict", { code: "P2034", clientVersion: "test" }), "conflict"],
+    ["a transaction that ran out of time", () => new Prisma.PrismaClientKnownRequestError("expired transaction", { code: "P2028", clientVersion: "test" }), "lock_busy"],
+  ])("tells finance to lock again after %s", async (_label, error, code) => {
+    mocks.settlementFindUnique.mockResolvedValueOnce(settlement);
+    mocks.transaction.mockRejectedValueOnce(error());
+    await expect(lockSettlementAction(lockFormData())).rejects.toThrow(`redirect:/admin/billing/settlements?error=${code}`);
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
   it("closes a pending large adjustment as rejected_by_lock with an audit row (review m-4)", async () => {
     mocks.settlementFindUnique.mockResolvedValueOnce(settlement).mockResolvedValueOnce({ ...settlement, status: "locked" });
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
       affiliateCommission: { findMany: mocks.affiliateCommissionFindMany, updateMany: mocks.affiliateCommissionUpdateMany },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
-      affiliatePayout: { findUnique: mocks.affiliatePayoutFindUnique, create: mocks.affiliatePayoutCreate },
-      settlement: { findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliatePayout: { findMany: mocks.affiliatePayoutFindMany, createMany: mocks.affiliatePayoutCreateMany },
+      settlement: { findMany: mocks.settlementFindMany, findUnique: mocks.settlementFindUnique, updateMany: mocks.settlementUpdateMany },
       courseCommissionAllocation: { findMany: mocks.courseCommissionAllocationFindMany, findUnique: mocks.courseCommissionAllocationFindUnique },
       courseCommissionLedgerEntry: {
         aggregate: mocks.courseCommissionLedgerEntryAggregate, findUnique: mocks.courseCommissionLedgerEntryFindUnique, create: mocks.courseCommissionLedgerEntryCreate,
@@ -7097,10 +7189,11 @@ describe("FIN-02 settlement mutation invariants", () => {
       { id: "commission-a2", affiliateId: "affiliate-a", commissionBaseAmountCents: 5_000, netReferenceAmountCents: 4_300 },
       { id: "commission-b1", affiliateId: "affiliate-b", commissionBaseAmountCents: 2_000, netReferenceAmountCents: 1_720 },
     ]);
-    mocks.affiliateCommissionLedgerEntryAggregate
-      .mockResolvedValueOnce({ _sum: { amountCents: 300 } })
-      .mockResolvedValueOnce({ _sum: { amountCents: 200 } })
-      .mockResolvedValueOnce({ _sum: { amountCents: 0 } });
+    mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValueOnce([
+      { affiliateCommissionId: "commission-a1", _sum: { amountCents: 300 } },
+      { affiliateCommissionId: "commission-a2", _sum: { amountCents: 200 } },
+      { affiliateCommissionId: "commission-b1", _sum: { amountCents: 0 } },
+    ]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
@@ -7108,12 +7201,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7152,9 +7246,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         netReferenceAmountCents: true,
       },
     });
-    expect(mocks.affiliatePayoutCreate).toHaveBeenCalledOnce();
-    expect(mocks.affiliatePayoutCreate).toHaveBeenCalledWith({
-      data: {
+    expect(mocks.affiliateCommissionLedgerEntryGroupBy).toHaveBeenCalledExactlyOnceWith({
+      by: ["affiliateCommissionId"],
+      where: { vendorId: "vendor-1", affiliateCommissionId: { in: ["commission-a1", "commission-a2", "commission-b1"] } },
+      _sum: { amountCents: true },
+    });
+    expect(mocks.affiliatePayoutCreateMany).toHaveBeenCalledExactlyOnceWith({
+      data: [{
         vendorId: "vendor-1",
         affiliateId: "affiliate-a",
         monthKey: "2026-08",
@@ -7165,17 +7263,9 @@ describe("FIN-02 settlement mutation invariants", () => {
         grossSalesAmountCents: 15_000,
         netReferenceAmountCents: 12_900,
         status: "pending",
-      },
+      }],
     });
-    expect(mocks.affiliatePayoutFindUnique).toHaveBeenCalledWith({
-      where: {
-        vendorId_affiliateId_monthKey: {
-          vendorId: "vendor-1",
-          affiliateId: "affiliate-a",
-          monthKey: "2026-08",
-        },
-      },
-    });
+    expect(mocks.affiliatePayoutFindMany).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", monthKey: "2026-08" } });
     expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ action: "lock_settlement" }));
   });
 
@@ -7185,14 +7275,15 @@ describe("FIN-02 settlement mutation invariants", () => {
       .mockResolvedValueOnce(settlement)
       .mockResolvedValueOnce(lockedSettlement);
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce([{ id: "commission-a1", affiliateId: "affiliate-a" }]);
-    mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
-    mocks.affiliatePayoutFindUnique.mockResolvedValueOnce({
+    mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValueOnce([{ affiliateCommissionId: "commission-a1", _sum: { amountCents: 500 } }]);
+    mocks.affiliatePayoutFindMany.mockResolvedValueOnce([{
       id: "affiliate-payout-1",
+      affiliateId: "affiliate-a",
       commissionAmountCents: 500,
       adjustmentAmountCents: 0,
       finalAmountCents: 500,
       status: "pending",
-    });
+    }]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
@@ -7200,12 +7291,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7230,7 +7322,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       "redirect:/admin/billing/settlements",
     );
 
-    expect(mocks.affiliatePayoutCreate).not.toHaveBeenCalled();
+    expect(mocks.affiliatePayoutCreateMany).not.toHaveBeenCalled();
   });
 
   it("fails closed when an existing AffiliatePayout amount disagrees with the ledger", async () => {
@@ -7239,14 +7331,15 @@ describe("FIN-02 settlement mutation invariants", () => {
       .mockResolvedValueOnce(settlement)
       .mockResolvedValueOnce(lockedSettlement);
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce([{ id: "commission-a1", affiliateId: "affiliate-a" }]);
-    mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
-    mocks.affiliatePayoutFindUnique.mockResolvedValueOnce({
+    mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValueOnce([{ affiliateCommissionId: "commission-a1", _sum: { amountCents: 500 } }]);
+    mocks.affiliatePayoutFindMany.mockResolvedValueOnce([{
       id: "affiliate-payout-1",
+      affiliateId: "affiliate-a",
       commissionAmountCents: 400,
       adjustmentAmountCents: 0,
       finalAmountCents: 400,
       status: "pending",
-    });
+    }]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
@@ -7254,12 +7347,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7269,7 +7363,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       "redirect:/admin/billing/settlements?error=conflict",
     );
 
-    expect(mocks.affiliatePayoutCreate).not.toHaveBeenCalled();
+    expect(mocks.affiliatePayoutCreateMany).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
@@ -7284,16 +7378,17 @@ describe("FIN-02 settlement mutation invariants", () => {
       commissionBaseAmountCents: 10_000,
       netReferenceAmountCents: 8_600,
     }]);
-    mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
-    mocks.affiliatePayoutFindUnique.mockResolvedValueOnce({
+    mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValueOnce([{ affiliateCommissionId: "commission-a1", _sum: { amountCents: 500 } }]);
+    mocks.affiliatePayoutFindMany.mockResolvedValueOnce([{
       id: "affiliate-payout-1",
+      affiliateId: "affiliate-a",
       commissionAmountCents: 500,
       adjustmentAmountCents: 0,
       finalAmountCents: 500,
       grossSalesAmountCents: 9_999,
       netReferenceAmountCents: 8_600,
       status: "pending",
-    });
+    }]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
@@ -7301,12 +7396,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7316,7 +7412,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       "redirect:/admin/billing/settlements?error=conflict",
     );
 
-    expect(mocks.affiliatePayoutCreate).not.toHaveBeenCalled();
+    expect(mocks.affiliatePayoutCreateMany).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
@@ -7326,7 +7422,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       .mockResolvedValueOnce(settlement)
       .mockResolvedValueOnce(lockedSettlement);
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce([{ id: "commission-a1", affiliateId: "affiliate-a" }]);
-    mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: -1 } });
+    mocks.affiliateCommissionLedgerEntryGroupBy.mockResolvedValueOnce([{ affiliateCommissionId: "commission-a1", _sum: { amountCents: -1 } }]);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       settlementAdjustmentRequest: { findMany: mocks.settlementAdjustmentRequestFindMany, updateMany: mocks.settlementAdjustmentRequestUpdateMany },
       auditLog: { create: mocks.auditLogCreate },
@@ -7334,12 +7430,13 @@ describe("FIN-02 settlement mutation invariants", () => {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
       },
-      affiliateCommissionLedgerEntry: { aggregate: mocks.affiliateCommissionLedgerEntryAggregate, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
+      affiliateCommissionLedgerEntry: { groupBy: mocks.affiliateCommissionLedgerEntryGroupBy, findMany: mocks.affiliateCommissionLedgerEntryFindMany },
       affiliatePayout: {
-        findUnique: mocks.affiliatePayoutFindUnique,
-        create: mocks.affiliatePayoutCreate,
+        findMany: mocks.affiliatePayoutFindMany,
+        createMany: mocks.affiliatePayoutCreateMany,
       },
       settlement: {
+        findMany: mocks.settlementFindMany,
         findUnique: mocks.settlementFindUnique,
         updateMany: mocks.settlementUpdateMany,
       },
@@ -7349,7 +7446,7 @@ describe("FIN-02 settlement mutation invariants", () => {
       "redirect:/admin/billing/settlements?error=conflict",
     );
 
-    expect(mocks.affiliatePayoutCreate).not.toHaveBeenCalled();
+    expect(mocks.affiliatePayoutCreateMany).not.toHaveBeenCalled();
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 });
@@ -7452,6 +7549,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     mocks.affiliateCommissionFindMany.mockResolvedValueOnce(commissions);
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       vendorMember: { findFirst: vi.fn().mockResolvedValue(payerActive ? { id: "synthetic-active-finance" } : null) },
+      settlement: { count: vi.fn().mockResolvedValue(0) },
       affiliateCommission: {
         findMany: mocks.affiliateCommissionFindMany,
         updateMany: mocks.affiliateCommissionUpdateMany,
@@ -7534,7 +7632,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
     vi.stubEnv("AFFILIATE_PAYOUTS_DISABLED", "true");
     configureOutcomeTransaction({ ...payout, status: "void", paidAt: null });
     mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValue({ _sum: { amountCents: 500 } });
-    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow("redirect:/affiliates/commissions");
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow(/^redirect:\/affiliates\/commissions\?success=saved$/u);
     expect(mocks.affiliateRemunerationPaymentProof).not.toHaveBeenCalled();
     expect(mocks.affiliatePayoutUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "void" }) }));
   });
@@ -7608,7 +7706,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
       mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } });
 
       await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-        "redirect:/affiliates/commissions",
+        /^redirect:\/affiliates\/commissions\?success=saved$/u
       );
 
       expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
@@ -7651,7 +7749,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
   it("pays the remaining locked commission after a same-month full refund", async () => {
     configureOutcomeTransaction({ ...payout, status: "paid", paidAt: transitionAt }, [commission, { ...commission, id: "fully-refunded", status: "void" }]);
     mocks.affiliateCommissionLedgerEntryAggregate.mockResolvedValueOnce({ _sum: { amountCents: 500 } }).mockResolvedValueOnce({ _sum: { amountCents: 0 } });
-    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions");
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(/^redirect:\/affiliates\/commissions\?success=saved$/u);
     expect(mocks.affiliateCommissionUpdateMany).toHaveBeenCalledWith({ where: { vendorId: "vendor-1", id: { in: [commission.id] }, status: "locked" }, data: { status: "paid", settledAt: expect.any(Date) } });
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();
   });
@@ -7672,7 +7770,7 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
         .mockResolvedValueOnce({ _sum: { amountCents: 500 } });
 
       await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData("void", "merchant cancelled transfer"))).rejects.toThrow(
-        "redirect:/affiliates/commissions",
+        /^redirect:\/affiliates\/commissions\?success=saved$/u
       );
 
       expect(mocks.affiliateCommissionLedgerEntryCreate).toHaveBeenCalledWith({
@@ -7759,13 +7857,13 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
   });
 
   it("treats the same terminal outcome as idempotent without adding audit or ledger rows", async () => {
-    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt });
+    mocks.affiliatePayoutFindFirst.mockResolvedValueOnce({ ...payout, status: "paid", paidAt: transitionAt, outcomeReference: "affiliate-transfer-ref-2026-08", outcomeReason: "merchant transfer confirmed" });
     mocks.transaction.mockImplementationOnce(async (callback: (tx: unknown) => Promise<unknown>) => callback({
       affiliatePayout: { findFirst: mocks.affiliatePayoutFindFirst },
     }));
 
     await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow(
-      "redirect:/affiliates/commissions",
+      /^redirect:\/affiliates\/commissions\?success=saved$/,
     );
     expect(mocks.affiliateCommissionFindMany).not.toHaveBeenCalled();
     expect(mocks.affiliateCommissionLedgerEntryCreate).not.toHaveBeenCalled();
@@ -7782,6 +7880,34 @@ describe("FIN-05 merchant AffiliatePayout outcome workflow", () => {
       "redirect:/affiliates/commissions?error=conflict",
     );
     expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["P2034", Object.assign(new Error("serialization failure"), { code: "P2034" })],
+    ["a raw deadlock", new Prisma.PrismaClientUnknownRequestError("ERROR: deadlock detected", { clientVersion: "synthetic" })],
+  ])("re-runs the whole transaction after %s and gives up as a conflict after 3 attempts (A20-04)", async (_label, error) => {
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled();
+  });
+
+  it("reports a unique violation that survives every retry, without its content (A20-04 n-4)", async () => {
+    const error = Object.assign(new Error("Unique constraint failed: synthetic buyer detail"), { code: "P2002" });
+    mocks.transaction.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(3);
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(
+      expect.not.objectContaining({ message: expect.stringContaining("synthetic buyer detail") }),
+      { source: "affiliate_payout", operation: "record_outcome", status: "unique_conflict_after_retries" },
+      { level: "error", fingerprint: ["affiliate-payout-outcome-unique-conflict"] },
+    );
+  });
+
+  it("does not re-run a business conflict (A20-04)", async () => {
+    configureOutcomeTransaction({ ...payout, status: "paid", paidAt: transitionAt }, [commission], false);
+    await expect(recordAffiliatePayoutOutcomeAction(outcomeFormData())).rejects.toThrow("redirect:/affiliates/commissions?error=conflict");
+    expect(mocks.transaction).toHaveBeenCalledTimes(1);
   });
 
   it("does not redirect success when audit persistence fails", async () => {
@@ -7813,6 +7939,9 @@ describe("FIN-07 refund reconciliation closure", () => {
 
   it("keeps the provider-confirmed reservation pending when in-transaction audit fails", async () => {
     mocks.refundRecordAggregate.mockReset();
+    // The complete transaction double, so the completion really reaches the audit write.
+    const runInFullTransaction = mocks.transaction.getMockImplementation()!;
+    const auditLogCreate = vi.fn().mockRejectedValue(new Error("audit persistence failed"));
     mocks.transaction.mockReset();
     mocks.writeAuditLog.mockReset();
     const payUniTransaction = { ...transaction, providerName: "payuni", providerTradeNo: "trade-123" };
@@ -7829,7 +7958,8 @@ describe("FIN-07 refund reconciliation closure", () => {
       transactionAttempts += 1;
       let stagedRefundStatus = committedRefundStatus;
       let stagedTransactionStatus = committedTransactionStatus;
-      const result = await callback({
+      const result = await runInFullTransaction((tx: Record<string, object>) => callback({
+        ...tx,
         paymentTransaction: {
           findUnique: mocks.findUnique,
           update: async () => {
@@ -7838,14 +7968,12 @@ describe("FIN-07 refund reconciliation closure", () => {
           },
         },
         refundRecord: {
-          aggregate: mocks.refundRecordAggregate,
+          ...tx.refundRecord,
           create: async () => ({ id: "refund-1" }),
           update: async () => { stagedRefundStatus = "processed"; return { id: "refund-1", status: stagedRefundStatus }; },
         },
-        auditLog: {
-          create: async () => { throw new Error("audit persistence failed"); },
-        },
-      });
+        auditLog: { create: auditLogCreate },
+      }));
       committedRefundStatus = stagedRefundStatus;
       committedTransactionStatus = stagedTransactionStatus;
       return result;
@@ -7855,6 +7983,7 @@ describe("FIN-07 refund reconciliation closure", () => {
       exactRedirect("/admin/billing/dashboard?error=refund_completion_pending"),
     );
     expect(transactionAttempts).toBe(2);
+    expect(auditLogCreate).toHaveBeenCalledOnce();
     expect(providerRefund).toHaveBeenCalledOnce();
     expect(committedRefundStatus).toBe("pending");
     expect(committedTransactionStatus).toBe("paid");

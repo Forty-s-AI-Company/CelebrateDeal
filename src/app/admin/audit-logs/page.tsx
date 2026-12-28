@@ -205,7 +205,7 @@ function DetailPanel({ detail, closeHref }: { detail: AuditLogDetail; closeHref:
 
 function ResultsTable({ rows, filters, cursorHrefFor }: { rows: AuditLogListRow[]; filters: AuditLogFilters; cursorHrefFor: (detailId: string) => string }) {
   return (
-    <div className="overflow-x-auto rounded-lg border border-border bg-white">
+    <div className="relative overflow-x-auto rounded-lg border border-border bg-white">
       <table className="w-full min-w-[960px] text-left text-sm">
         <caption className="sr-only">稽核紀錄查詢結果</caption>
         <thead className="bg-slate-50 text-slate-700">
@@ -223,8 +223,8 @@ function ResultsTable({ rows, filters, cursorHrefFor }: { rows: AuditLogListRow[
           {rows.map((row) => (
             <tr key={row.id} className={filters.detailId === row.id ? "bg-blue-50" : undefined}>
               <td className="whitespace-nowrap px-4 py-3 text-slate-800">{formatDateTime(row.createdAt)}</td>
-              <td className="px-4 py-3 text-slate-800">{row.vendorName ?? (row.vendorId ? row.vendorId : "平台層級")}</td>
-              <td className="px-4 py-3 text-slate-800">{row.actorDisplay}</td>
+              <td className="min-w-40 px-4 py-3 text-slate-800 [overflow-wrap:anywhere]">{row.vendorName ?? (row.vendorId ? row.vendorId : "平台層級")}</td>
+              <td className="min-w-28 px-4 py-3 text-slate-800 [overflow-wrap:anywhere]">{row.actorDisplay}</td>
               <td className="px-4 py-3 text-slate-800">
                 {row.actionLabel}
                 {row.actionLabel !== row.action ? <span className="block font-mono text-xs text-slate-600">{row.action}</span> : null}
@@ -293,7 +293,8 @@ export default async function AdminAuditLogsPage({ searchParams }: { searchParam
         title="稽核紀錄查詢"
         description="處理客訴或查核時，依商家與時間查詢誰在什麼時候做了什麼操作。列表只顯示遮罩後的 IP；展開單筆才會看到完整 IP 與變更前後的允許欄位。"
       />
-      <div className="grid gap-5">
+      {/* grid-cols-1 keeps the wide result table scrolling in its own box, not the whole page. */}
+      <div className="grid grid-cols-1 gap-5">
         <VendorFinder filters={filters} browse={browse} picker={picker} />
         <SearchForm filters={filters} picker={picker} browse={browse} />
 
@@ -320,7 +321,7 @@ export default async function AdminAuditLogsPage({ searchParams }: { searchParam
           result.rows.length === 0 ? (
             <EmptyState title="沒有符合條件的紀錄" description="可以放寬時間範圍、改選其他商家，或清除動作與操作者條件。" />
           ) : (
-            <section aria-label="查詢結果" className="grid gap-3">
+            <section aria-label="查詢結果" className="grid min-w-0 grid-cols-1 gap-3">
               <p className="text-sm text-slate-700">
                 {filters.cursor ? "後續頁面" : "第一頁"}，本頁 {result.rows.length} 筆
               </p>

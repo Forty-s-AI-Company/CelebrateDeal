@@ -109,7 +109,9 @@ describe("TeamTemplateForm", () => {
 
     expect(html).toContain('name="lockedFields"');
     expect(html).toMatch(/name="lockedFields" checked="" value="HEADLINE"/);
-    expect(html).toMatch(/name="lockedFields" checked="" value="PRODUCT_SLOTS"/);
+    // A21-09: product slots cannot be locked any more, also when an older version did.
+    expect(html).not.toContain('value="PRODUCT_SLOTS"');
+    expect(html).toContain("商品連結不能鎖定");
     expect(html).toContain("鎖定區塊");
     expect(html).toContain("商品槽選擇");
     expect(html).toContain('name="webinarId"');

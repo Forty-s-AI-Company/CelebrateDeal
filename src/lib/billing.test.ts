@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dependencies = vi.hoisted(() => ({
   estimateVendorUsage: vi.fn(),
+  planFeePrepaid: vi.fn(async () => false),
+  betaPlanCoveredMonth: vi.fn(async () => false),
   db: {
     vendorSubscription: { findFirst: vi.fn() },
     usageRecord: { findMany: vi.fn() },
@@ -13,10 +15,13 @@ const dependencies = vi.hoisted(() => ({
     // count() is called for non-TWD refunds and for unclassified refunds (M-3).
     affiliateCommissionLedgerEntry: { aggregate: vi.fn() },
     settlementAdjustmentLedgerEntry: { aggregate: vi.fn() },
+    settlement: { findUnique: vi.fn() },
   },
 }));
 
 vi.mock("@/lib/db", () => ({ getDb: () => dependencies.db }));
+// A21-01: read from the plan payments and plans; covered on PostgreSQL in invoice-amount-rules.db.test.ts.
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaid: dependencies.planFeePrepaid, betaPlanCoveredMonth: dependencies.betaPlanCoveredMonth }));
 vi.mock("@/lib/usage-estimation", () => ({
   estimateVendorUsage: dependencies.estimateVendorUsage,
   MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE: "monthly_usage_snapshot",
@@ -322,8 +327,11 @@ describe("F-038 settlement counts only buyer orders", () => {
       where: {
         vendorId: "vendor-1",
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") },
-        ...buyerOrderScope,
+        AND: [
+          buyerOrderScope,
+          // A20-11: the month's own payments plus the late ones that an earlier locked month handed over.
+          { OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }] },
+        ],
       },
     });
     expect(dependencies.db.refundRecord.aggregate).toHaveBeenCalledWith(expect.objectContaining({
@@ -361,7 +369,7 @@ describe("F-038 settlement counts only buyer orders", () => {
       where: {
         vendorId: "vendor-1",
         status: { in: ["paid", "partially_refunded", "refunded"] },
-        occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") },
+        OR: [{ settlementMonthKey: "2026-07" }, { settlementMonthKey: null, occurredAt: { gte: new Date("2026-07-01T00:00:00.000Z"), lt: new Date("2026-08-01T00:00:00.000Z") } }],
         purpose: "unclassified",
         primaryCommerceOrder: { is: null },
       },
@@ -405,12 +413,53 @@ describe("FIN-01 settlement boundary coverage", () => {
     });
   });
 
-  it("fails closed when no active subscription exists", async () => {
+  it("fails closed when no plan covered the month and there is nothing to settle", async () => {
     dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce(null);
+    dependencies.db.paymentTransaction.findMany.mockResolvedValueOnce([]);
 
     await expect(calculateSettlement("vendor-1", "2026-07")).rejects.toThrow(
       "找不到有效訂閱方案，無法產生月結。",
     );
+    expect(dependencies.db.settlement.findUnique).toHaveBeenCalledWith({
+      where: { vendorId_monthKey: { vendorId: "vendor-1", monthKey: "2026-07" } }, select: { id: true },
+    });
+  });
+
+  it("selects the newest plan that was activated and covered the month, whatever its status is today (A20-11)", async () => {
+    await calculateSettlement("vendor-1", "2026-07");
+    expect(dependencies.db.vendorSubscription.findFirst).toHaveBeenCalledWith({
+      where: {
+        vendorId: "vendor-1",
+        status: { in: ["active", "ended"] },
+        startedAt: { lt: new Date("2026-08-01T00:00:00.000Z") },
+        OR: [{ endedAt: null }, { endedAt: { gte: new Date("2026-08-01T00:00:00.000Z") } }],
+      },
+      include: { plan: true },
+      orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
+    });
+  });
+
+  it("settles a month with money but no plan as platform-collected, with the payments' own fees only (A20-11)", async () => {
+    dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce(null);
+    dependencies.estimateVendorUsage.mockResolvedValue({ totalWatchMinutes: 9_000, totalEvents: 9_000, totalAffiliates: 90, totalStorageMinutes: 9_000 });
+
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({
+      subscription: null,
+      monthlyFeeCents: 0, overflowFeeCents: 0, paymentServiceFeeCents: 0, affiliateManagementFeeCents: 0,
+      overflowWatchMinutes: 0, overflowEvents: 0,
+      paymentGatewayFeeCents: 450, transactionServiceFeeCents: 600, payoutableAmountCents: 13_950,
+    });
+  });
+
+  it.each([
+    ["a refund", () => dependencies.db.refundRecord.aggregate.mockResolvedValueOnce({ _sum: { refundAmountCents: 1_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 } }), -1_000],
+    ["a carried balance", () => dependencies.db.settlementAdjustmentLedgerEntry.aggregate.mockResolvedValueOnce({ _sum: { amountCents: BigInt(-700) } }), -700],
+    ["a draft", () => dependencies.db.settlement.findUnique.mockResolvedValueOnce({ id: "settlement-1" }), 0],
+  ])("settles a month without a plan that has only %s (A20-11)", async (_label, arrange, payoutableAmountCents) => {
+    dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce(null);
+    dependencies.db.paymentTransaction.findMany.mockResolvedValueOnce([]);
+    arrange();
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({ subscription: null, payoutableAmountCents });
   });
 
   it("does not create a payout amount for a non-platform payment mode", async () => {
@@ -429,10 +478,33 @@ describe("FIN-01 settlement boundary coverage", () => {
     const settlement = await calculateSettlement("vendor-1", "2026-07");
 
     expect(settlement.paymentGatewayFeeCents).toBe(0);
-    expect(settlement.transactionServiceFeeCents).toBe(0);
+    // M-6 (b): nothing was paid out, so this fee is collected by the invoice instead.
+    expect(settlement.transactionServiceFeeCents).toBe(1_300);
+    expect(settlement.invoicedTransactionServiceFeeCents).toBe(1_300);
     expect(settlement.paymentServiceFeeCents).toBe(0);
     expect(settlement.payoutableAmountCents).toBe(0);
     expect(settlement.finalPayoutAmountCents).toBe(0);
+  });
+
+  it("never invoices the transaction fee a platform payout already deducted (A21-01)", async () => {
+    dependencies.db.paymentTransaction.findMany.mockResolvedValueOnce(transactions);
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({ transactionServiceFeeCents: 600, invoicedTransactionServiceFeeCents: 0 });
+  });
+
+  it("drops only the monthly fee of a month paid at the plan checkout, and only the overage of a beta month (A21-01)", async () => {
+    const plan = { ...subscription.plan, monthlyPriceCents: 99_900, paymentServiceFeeCents: 300, affiliateManagementFeeCents: 200, overflowEventUnitPriceCents: 1_000 };
+    const usage = { totalWatchMinutes: 0, totalEvents: 5, totalAffiliates: 0, totalStorageMinutes: 0 };
+    const calculate = () => {
+      dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce({ ...subscription, plan });
+      dependencies.estimateVendorUsage.mockResolvedValueOnce(usage);
+      return calculateSettlement("vendor-1", "2026-07");
+    };
+    const fees = { monthlyFeeCents: 99_900, overflowFeeCents: 1_000, paymentServiceFeeCents: 300, affiliateManagementFeeCents: 200 };
+    await expect(calculate()).resolves.toMatchObject(fees);
+    dependencies.planFeePrepaid.mockResolvedValueOnce(true);
+    await expect(calculate()).resolves.toMatchObject({ ...fees, monthlyFeeCents: 0 });
+    dependencies.betaPlanCoveredMonth.mockResolvedValueOnce(true);
+    await expect(calculate()).resolves.toMatchObject({ ...fees, overflowFeeCents: 0 });
   });
 
   it("keeps a refund above revenue negative instead of truncating it (F-039)", async () => {

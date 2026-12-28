@@ -166,15 +166,19 @@ describe("team funnel attribution", () => {
   it("uses a same-origin playback query before the browser Referer", () => {
     const playbackQuery = new Request("https://app.example.test/api/form-submissions?sourcePage=B-page");
     const sameOrigin = new Request("https://app.example.test/api/form-submissions", {
-      headers: { referer: "https://app.example.test/funnel/b-page?ref=B-CODE" },
+      headers: { referer: "https://app.example.test/p/b-page?ref=B-CODE" },
     });
     const foreignOrigin = new Request("https://app.example.test/api/form-submissions", {
-      headers: { referer: "https://attacker.example.test/funnel/b-page?ref=B-CODE" },
+      headers: { referer: "https://attacker.example.test/p/b-page?ref=B-CODE" },
     });
 
     expect(sourcePageSlugFromRequest(playbackQuery)).toBe("b-page");
     expect(sourcePageSlugFromRequest(sameOrigin)).toBe("b-page");
     expect(sourcePageSlugFromRequest(foreignOrigin)).toBeNull();
+    // Only a promo page's address names a promo page; a downline chooses that name freely.
+    for (const path of ["live/b-page", "lp/b-page", "form/b-page", "b-page", "p/b-page/more", "x/p/b-page"]) {
+      expect(sourcePageSlugFromRequest(new Request("https://app.example.test/api/form-submissions", { headers: { referer: `https://app.example.test/${path}` } }))).toBeNull();
+    }
   });
 
   it("accepts a Live share token only from the request or a trusted same-origin Referer", () => {

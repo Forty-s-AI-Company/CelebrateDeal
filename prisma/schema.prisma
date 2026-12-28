@@ -2569,6 +2569,10 @@ model PaymentTransaction {
   refundReason           String?
   refundedAt             DateTime?
   occurredAt             DateTime  @default(now())
+  /// A20-11: the month (YYYY-MM, CHECK) that settles a buyer payment booked
+  /// after its own month was locked. NULL: the UTC month of occurredAt.
+  /// Read it only through settlementMonthPaymentWhere.
+  settlementMonthKey     String?
   metadata               Json?
   checkoutIdempotencyKey String?
   createdAt              DateTime  @default(now())
@@ -2604,6 +2608,9 @@ model PaymentTransaction {
   // "PaymentTransaction_vendorId_sourceLiveId_paid_idx" ON ("vendorId",
   // ("metadata"->>'sourceLiveId')) WHERE status = 'paid' (the dashboard's
   // per-live paid orders) also lives in its migration only.
+  // A20-11: partial index "PaymentTransaction_vendorId_settlementMonthKey_late_idx"
+  // ON ("vendorId", "settlementMonthKey") WHERE "settlementMonthKey" IS NOT NULL
+  // (settlementMonthPaymentWhere) also lives in its migration only.
 }
 
 /// A-2 05: provider query state for a PayUni checkout whose callback never

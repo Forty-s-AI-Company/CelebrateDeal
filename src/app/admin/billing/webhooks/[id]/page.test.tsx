@@ -77,6 +77,22 @@ beforeEach(() => {
 });
 
 describe("/admin/billing/webhooks/[id] route", () => {
+  it("shows statuses and placeholders of the checks in Chinese (A21-12)", async () => {
+    mocks.reconcileWebhookEvent.mockResolvedValue([
+      { key: "invoice_status", label: "Invoice status", status: "warning", expected: "issued or overdue while payment is not settled", actual: "draft" },
+      { key: "invoice_identity", label: "Invoice identity", status: "fail", expected: "invoice-1", actual: "missing" },
+    ]);
+
+    const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }));
+
+    expect(html).toContain("付款完成前應為待付款或已逾期");
+    expect(html).toContain(">草稿</span>");
+    expect(html).toContain(">找不到</span>");
+    expect(html).toContain(">invoice-1</span>");
+    expect(html).toContain("重試次數");
+    expect(html).not.toMatch(/>(draft|missing|Retry)</u);
+  });
+
   it("renders failed diagnostics, redacted payload blocks and reconciliation checks", async () => {
     const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
       params: Promise.resolve({ id: event.id }),
@@ -104,7 +120,7 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).toContain('aria-disabled="false"');
     expect(html).toContain("PayUni EncryptInfo / HashInfo 診斷");
     expect(html).toContain("ORDER-SYNTHETIC");
-    expect(html).toContain("Reconciliation Checks");
+    expect(html).toContain("對帳檢查");
     expect(html).toContain("refund_reconciliation");
   });
 
@@ -340,6 +356,61 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(mocks.notFound).toHaveBeenCalledOnce();
     expect(mocks.auditFindMany).not.toHaveBeenCalled();
     expect(mocks.reconcileWebhookEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("/admin/billing/webhooks/[id] collected payments that were not used (A21-02)", () => {
+  const payment = { id: "payment-1", orderNumber: "CD-UNUSED-1", providerTradeNo: "BOOKED-1", currency: "TWD", grossAmountCents: 99000, refundedAmountCents: 0 };
+  const workItem = (reason: string, eventId: string, details = {}) => ({
+    ...event, id: "webhook-work-item", vendorId: "vendor-a", eventId, status: "needs_manual_reconciliation",
+    payload: { reconciliation: { reason, matchedTransaction: "payment-1", ...details } },
+  });
+  const render = async (query: Record<string, string> = {}) => renderToStaticMarkup(await AdminBillingWebhookDetailPage({
+    params: Promise.resolve({ id: "webhook-work-item" }), searchParams: Promise.resolve(query),
+  }));
+
+  beforeEach(() => mocks.paymentFindFirst.mockResolvedValue(payment));
+
+  it.each([
+    ["plan_superseded_payment", "manual:plan-superseded:payment-1", "這筆方案付款沒有用上"],
+    ["invoice_amount_mismatch", "manual:invoice-payment:payment-1", "帳單付款金額與帳單總額不同"],
+    ["invoice_already_paid", "manual:invoice-payment:payment-1", "帳單已由另一筆付款付清"],
+    ["invoice_not_payable", "manual:invoice-payment:payment-1", "收到款項時帳單不能付款"],
+  ])("explains %s, links the refund and offers only the reasons that fit collected money", async (reason, eventId, title) => {
+    mocks.findUnique.mockResolvedValue(workItem(reason, eventId));
+    const html = await render();
+    expect(html).toContain(title);
+    expect(html).toContain('href="/admin/billing/refunds?q=CD-UNUSED-1"');
+    expect(html).toContain('value="refunded_at_provider"');
+    expect(html).not.toContain('value="provider_not_collected"');
+    expect(html).not.toContain('value="duplicate_or_test"');
+    expect(html).toContain("備註（選「其他」或「已在金流後台全額退款」時必填）");
+    expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: { id: "payment-1", vendorId: "vendor-a" } }));
+  });
+
+  it("names the second trade to refund at PayUni and offers no platform refund for it", async () => {
+    mocks.findUnique.mockResolvedValue(workItem("duplicate_capture", "manual:duplicate-capture:payment-1:SECOND-1", { providerTradeNo: "SECOND-1", reportedAmountCents: 88000 }));
+    const html = await render();
+    expect(html).toContain("同一訂單被扣款兩次");
+    expect(html).toContain("SECOND-1");
+    expect(html).toContain("BOOKED-1");
+    expect(html).toContain("NT$880");
+    expect(html).toContain('data-testid="duplicate-capture-instructions"');
+    expect(html).not.toContain("前往退款");
+  });
+
+  it("words the close errors for these events, not for sold-out orders", async () => {
+    mocks.findUnique.mockResolvedValue(workItem("plan_superseded_payment", "manual:plan-superseded:payment-1"));
+    expect(await render({ closeError: "reason_not_allowed" })).toContain("這筆款項已確認收到，只能選");
+    const noteRequired = await render({ closeError: "note_required_provider_refund" });
+    expect(noteRequired).toContain("請在備註填寫金流的退款編號或退款日期");
+    expect(noteRequired).not.toContain("會在本系統記下這筆退款");
+  });
+
+  it("reads no payment for an event without a vendor", async () => {
+    mocks.findUnique.mockResolvedValue({ ...workItem("plan_superseded_payment", "manual:plan-superseded:payment-1"), vendorId: null });
+    expect(await render()).toContain("找不到這筆事件對應的交易");
+    expect(mocks.paymentFindFirst).not.toHaveBeenCalled();
   });
 });
 

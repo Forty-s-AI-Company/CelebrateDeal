@@ -235,7 +235,8 @@ describe("payment result page", () => {
     });
 
     it("does not offer the add-on again on the paid order whose earlier add-on may have been paid", async () => {
-      mocks.creditFindMany.mockResolvedValue([{ vendorId: "vendor-1", sourceOrderId: "order-paid", targetOrderId: "order-add-on" }]);
+      mocks.creditFindMany.mockResolvedValue([{ vendorId: "vendor-1", sourceOrderId: "order-paid", targetOrderId: "order-add-on",
+        sourceOrder: { paidAt: new Date(Date.now() - 2 * 60 * 60_000), items: [{ shippingFulfillment: null }] } }]);
       repayRows["order-add-on"] = { closedAt: justClosed() };
       const waiting = renderToStaticMarkup(await PaymentResultPage({}));
       expect(waiting).not.toContain("查看購買後加購");
@@ -244,6 +245,23 @@ describe("payment result page", () => {
       const later = renderToStaticMarkup(await PaymentResultPage({}));
       expect(later).toContain("查看購買後加購");
       expect(later).not.toContain("請先不要重複加購");
+    });
+
+    it("says the add-on has ended once the order is past its 24 hours, unless there is evidence of a payment (A20-06 r-2)", async () => {
+      mocks.creditFindMany.mockResolvedValue([{ vendorId: "vendor-1", sourceOrderId: "order-paid", targetOrderId: "order-add-on",
+        sourceOrder: { paidAt: new Date(Date.now() - 25 * 60 * 60_000), items: [{ shippingFulfillment: null }] } }]);
+      repayRows["order-add-on"] = { closedAt: justClosed() };
+      const ended = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(ended).toContain("加購期限已過");
+      expect(ended).not.toContain("請先不要重複加購");
+      expect(ended).not.toContain("查看購買後加購");
+      mocks.webhookFindMany.mockImplementation(async ({ where }: { where: { eventType?: string } }) => where.eventType === "paid" ? [{
+        provider: "payuni", eventType: "paid", status: "failed", vendorId: null, updatedAt: new Date(),
+        payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: "CD-order-add-on", grossAmountCents: 120000 } },
+      }] : []);
+      const evidence = renderToStaticMarkup(await PaymentResultPage({}));
+      expect(evidence).toContain("請先不要重複加購");
+      expect(evidence).not.toContain("加購期限已過");
     });
   });
 

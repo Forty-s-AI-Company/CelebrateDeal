@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buyerRepayDecision,
   loadBuyerRepayDecisions,
+  loadPendingCheckoutHold,
   REPAY_CONFIRMATION_WINDOW_MS,
-  sourceOrdersWithAddOnConfirming,
+  sourceOrderAddOnHolds,
   type BuyerRepayFacts,
 } from "@/lib/buyer-repay-guard";
 import { INVENTORY_RESERVATION_TTL_MS, PAYMENT_NOTIFY_GRACE_MS, PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
@@ -97,7 +98,7 @@ describe("buyerRepayDecision", () => {
 
 function row(overrides: Record<string, unknown> = {}, payment: Record<string, unknown> | null = {}) {
   return {
-    id: "order-a", vendorId: "vendor-a", status: "expired", createdAt: at(-30 * MINUTE), events: [],
+    id: "order-a", vendorId: "vendor-a", status: "expired", createdAt: at(-30 * MINUTE), events: [], checkoutIdempotencyKey: "key-a",
     items: [{ productId: "product-a" }], postPurchaseCreditReceived: null,
     primaryPaymentTransaction: payment && {
       id: "payment-a", vendorId: "vendor-a", providerName: "payuni", orderNumber: "CD-A", grossAmountCents: 1000, currency: "TWD",
@@ -117,6 +118,8 @@ function database(rows: unknown[], events: { paid?: unknown[]; manual?: unknown[
 }
 
 const order = { id: "order-a", vendorId: "vendor-a", status: "expired", events: [] };
+/** The checkout page and the order it replaces, always handed out together (A21-06 M7). */
+const repurchaseA = { repurchaseHref: "/checkout/vendor-a/product-a", repurchaseOrder: { vendorId: "vendor-a", productId: "product-a", idempotencyKey: "key-a" } };
 const manual = (reason: string, vendorId = "vendor-a") => ({ vendorId, payload: { reconciliation: { reason, matchedTransaction: "payment-a" } } });
 async function decide(db: ReturnType<typeof database>, now = at(0)) {
   return (await loadBuyerRepayDecisions(db as never, [order], now)).get("order-a")?.decision;
@@ -169,7 +172,7 @@ describe("loadBuyerRepayDecisions", () => {
   it("lets the buyer buy again after confirming while a lookup ended without an answer (review m-1)", async () => {
     for (const reason of ["query_attempts_exhausted", "window_expired"]) {
       const open = await loadBuyerRepayDecisions(database([row()], { manual: [manual(reason)] }) as never, [order], later);
-      expect(open.get("order-a")).toEqual({ decision: "confirming_window", repurchaseHref: "/checkout/vendor-a/product-a" });
+      expect(open.get("order-a")).toEqual({ decision: "confirming_window", ...repurchaseA });
       // Evidence next to it still wins.
       expect(await decide(database([row()], { manual: [manual(reason), manual("amount_mismatch")] }), later)).toBe("confirming_evidence");
     }
@@ -244,14 +247,58 @@ describe("loadBuyerRepayDecisions", () => {
   });
 });
 
-describe("sourceOrdersWithAddOnConfirming", () => {
-  const credit = { vendorId: "vendor-a", sourceOrderId: "source-a", targetOrderId: "order-a" };
+describe("loadPendingCheckoutHold (A20-06)", () => {
+  const ref = { vendorId: "vendor-a", id: "order-a" };
+  const pending = (overrides: Record<string, unknown> = {}, payment: Record<string, unknown> = {}) => row(
+    { status: "pending_payment", ...overrides },
+    { status: "pending", inventoryReservation: { expiresAt: closedAt, releasedAt: null }, ...payment },
+  );
+  const hold = (db: ReturnType<typeof database>, now: Date) => loadPendingCheckoutHold(db as never, ref, now);
+
+  it("hands the stored form out until the reservation's deadline and not from that instant on", async () => {
+    const db = database([pending()]);
+    expect(await hold(db, at(-1))).toBeNull();
+    const over = { decision: "confirming_window", ...repurchaseA };
+    expect(await hold(db, at(0))).toEqual(over);
+    // The release job may be late or switched off: the form never comes back.
+    expect(await hold(db, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(over);
+    expect(db.commerceOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: ref }));
+  });
+
+  it("refuses it before the deadline as soon as something says the buyer paid, without a new purchase", async () => {
+    const evidence = { decision: "confirming_evidence", repurchaseHref: null };
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch")] }), at(-1))).toEqual(evidence);
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch")] }), at(0))).toEqual(evidence);
+    expect(await hold(database([pending()], { paid: [{ provider: "payuni", eventType: "paid", status: "retrying", vendorId: null, updatedAt: at(-1),
+      payload: { normalized: { provider: "payuni", eventType: "paid", orderNumber: "CD-A", grossAmountCents: 1000 } } }] }), at(-1))).toEqual(evidence);
+    // Another vendor's record, or one that says nothing was collected, is no evidence.
+    expect(await hold(database([pending()], { manual: [manual("amount_mismatch", "vendor-b")] }), at(-1))).toBeNull();
+    expect(await hold(database([pending()], { manual: [manual("provider_pending_exhausted")] }), at(-1))).toBeNull();
+  });
+
+  it("offers no full-price purchase for a credited order past its deadline", async () => {
+    expect(await hold(database([pending({ postPurchaseCreditReceived: { id: "credit" } })]), at(0))).toEqual({ decision: "confirming_window", repurchaseHref: null });
+  });
+
+  it.each(["paid", "failed", "expired"])("hands out no form when the payment became %s meanwhile", async (status) => {
+    expect(await hold(database([pending({}, { status })]), at(-1))).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+  });
+
+  it("hands out no form for an order it cannot read, and always resumes a demo order (nothing can be paid there)", async () => {
+    expect(await hold(database([]), at(-1))).toEqual({ decision: "confirming_evidence", repurchaseHref: null });
+    expect(await hold(database([pending({}, { providerName: "demo" })]), at(REPAY_CONFIRMATION_WINDOW_MS))).toBeNull();
+  });
+});
+
+describe("sourceOrderAddOnHolds", () => {
+  const paidAgo = (hours: number) => ({ paidAt: at(-hours * 60 * MINUTE), items: [{ shippingFulfillment: null }] });
+  const credit = { vendorId: "vendor-a", sourceOrderId: "source-a", targetOrderId: "order-a", sourceOrder: paidAgo(1) };
   const source = [{ vendorId: "vendor-a", id: "source-a" }];
 
   it("names the source order while its released add-on may have been paid, and not after", async () => {
     const db = database([row()], {}, [credit]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set(["source-a"]));
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(2 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+    expect(await sourceOrderAddOnHolds(db as never, source, at(2 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Map());
     expect(db.postPurchaseCredit.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { releasedAt: { not: null }, OR: [{ vendorId: "vendor-a", sourceOrderId: "source-a" }] },
     }));
@@ -259,14 +306,39 @@ describe("sourceOrdersWithAddOnConfirming", () => {
 
   it("also names it when there is evidence of a payment, however long ago", async () => {
     const db = database([row({ postPurchaseCreditReceived: { id: "credit" } })], { manual: [manual("amount_mismatch")] }, [credit]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Set(["source-a"]));
+    expect(await sourceOrderAddOnHolds(db as never, source, at(10 * REPAY_CONFIRMATION_WINDOW_MS))).toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it.each([
+    ["its 24 hours are over", { paidAt: at(-24 * 60 * MINUTE - 1), items: [{ shippingFulfillment: null }] }],
+    ["it was shipped", { ...paidAgo(1), items: [{ shippingFulfillment: { status: "shipped" } }] }],
+    ["it has no paid time", { ...paidAgo(1), paidAt: null }],
+  ])("says the add-on has ended once the source can no longer fund one because %s (A20-06 r-2)", async (_label, sourceOrder) => {
+    const lapsed = { ...credit, sourceOrder };
+    expect(await sourceOrderAddOnHolds(database([row()], {}, [lapsed]) as never, source, at(0))).toEqual(new Map([["source-a", "ended"]]));
+    // A payment that may really have been made is still announced as being confirmed.
+    expect(await sourceOrderAddOnHolds(database([row()], { manual: [manual("amount_mismatch")] }, [lapsed]) as never, source, at(0)))
+      .toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it("still waits exactly at the end of the 24 hours, like the offer itself (A20-06 r-2)", async () => {
+    const db = database([row()], {}, [{ ...credit, sourceOrder: { paidAt: at(-24 * 60 * MINUTE), items: [] } }]);
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+  });
+
+  it("lets one add-on that may be paid win over the source's other, unproven one (A20-06 r-2)", async () => {
+    const sourceOrder = { ...paidAgo(1), paidAt: null };
+    const credits = [{ ...credit, sourceOrder }, { ...credit, targetOrderId: "order-b", sourceOrder }];
+    const evidence = row({ id: "order-b" }, { id: "payment-b", status: "paid" });
+    expect(await sourceOrderAddOnHolds(database([row(), evidence], {}, credits) as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
+    expect(await sourceOrderAddOnHolds(database([row(), evidence], {}, credits.toReversed()) as never, source, at(0))).toEqual(new Map([["source-a", "confirming"]]));
   });
 
   it("reads no order without a released add-on, and nothing without a source", async () => {
     const db = database([row()]);
-    expect(await sourceOrdersWithAddOnConfirming(db as never, source, at(0))).toEqual(new Set());
+    expect(await sourceOrderAddOnHolds(db as never, source, at(0))).toEqual(new Map());
     expect(db.commerceOrder.findMany).not.toHaveBeenCalled();
-    await sourceOrdersWithAddOnConfirming(db as never, [], at(0));
+    await sourceOrderAddOnHolds(db as never, [], at(0));
     expect(db.postPurchaseCredit.findMany).toHaveBeenCalledOnce();
   });
 });

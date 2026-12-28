@@ -6,7 +6,9 @@ import { LoaderCircle, LockKeyhole, PackageCheck } from "lucide-react";
 import { FullPageLink } from "@/components/full-page-link";
 import { policyCenterPublication, resolvePolicyStatus } from "@/lib/policy-publication";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { CHECKOUT_ADMISSION_EXPIRED_CODE, REPLACED_ORDER_CHANGED_CODE } from "@/lib/buyer-repay-copy";
 import {
+  CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE,
   CommerceCheckoutAdmissionResponseSchema,
   checkoutErrorMessage,
   readCheckoutErrorCode,
@@ -15,18 +17,24 @@ import {
   type CommerceCheckoutFulfillmentType,
   CommerceCheckoutResponseSchema,
   isAllowedCheckoutDestination,
+  recoveryErrorMessage,
   shouldDiscardCheckoutAdmission,
+  shouldDiscardCheckoutIdentity,
   isDiscountCodeErrorCode,
+  type CheckoutPrice,
+  type CommerceCheckoutAdmissionResponse,
   type DiscountCodePreview,
 } from "@/lib/commerce-checkout";
 import type { CustomCheckoutFields } from "@/lib/commerce-custom-checkout";
 import { CheckoutInvoiceFields } from "@/components/checkout-invoice-fields";
 import { CheckoutDiscountCodeField, DISCOUNT_CODE_INPUT_NAME } from "@/components/checkout-discount-code-field";
 import {
+  checkoutIdempotencyStorageKey,
   clearCheckoutIdempotencyKey,
   clearCheckoutRecoveryRecord,
   getOrCreateCheckoutIdempotencyKey,
   readCheckoutIdempotencyKey,
+  readReplacedCheckoutKey,
   saveCheckoutRecoveryRecord,
 } from "@/lib/checkout-idempotency";
 import { formatCurrency } from "@/lib/format";
@@ -212,16 +220,13 @@ function checkoutInvoice(formData: FormData) {
   return { type: "personal", carrier: text("invoiceCarrier"), ...(text("invoiceCarrierNumber") ? { carrierNumber: text("invoiceCarrierNumber") } : {}) };
 }
 
-function CheckoutTotal({ priceCents, currency, offer, bumpPrice, discount }: {
-  priceCents?: number; currency: string; offer: { priceCents: number; currency: string } | null; bumpPrice: number;
-  discount: DiscountCodePreview | null;
-}) {
-  if (typeof priceCents !== "number" && !offer) return null;
+function CheckoutTotal({ price, bumpPrice, discount }: { price?: CheckoutPrice; bumpPrice: number; discount: DiscountCodePreview | null }) {
+  if (!price) return null;
   return <div className="grid gap-1 rounded-xl bg-slate-950 px-5 py-4 text-white" aria-live="polite">
     {discount ? <p className="flex items-center justify-between text-sm text-slate-200"><span>折扣碼 {discount.code}</span><span>−{formatCheckoutPrice(discount.discountAmountCents, discount.currency)}</span></p> : null}
     <p className="flex items-center justify-between">
       <span className="font-semibold">本次結帳總額</span>
-      <strong className="text-xl">{formatCheckoutPrice((offer?.priceCents ?? priceCents ?? 0) + bumpPrice - (discount?.discountAmountCents ?? 0), offer?.currency ?? currency)}</strong>
+      <strong className="text-xl">{formatCheckoutPrice(price.priceCents + bumpPrice - (discount?.discountAmountCents ?? 0), price.currency)}</strong>
     </p>
   </div>;
 }
@@ -233,11 +238,12 @@ function checkoutDiscountPayload(formData: FormData, applied: DiscountCodePrevie
   return { ok: true as const, payload: applied ? { discountCode: applied.code, expectedDiscountAmountCents: applied.discountAmountCents, discountCodeToken: applied.token } : {} };
 }
 
-function checkoutSubmitLabel(phase: CheckoutPhase, hasOffer: boolean, productName: string) {
+function checkoutSubmitLabel(phase: CheckoutPhase, hasOffer: boolean, priceUpdated: boolean, productName: string) {
   if (phase === "submitting") return "正在建立訂單…";
   if (phase === "redirecting") return "正在前往付款…";
   if (phase === "success") return "訂單已建立";
-  return hasOffer ? "確認優惠並前往付款" : `購買「${productName}」`;
+  if (hasOffer) return "確認優惠並前往付款";
+  return priceUpdated ? "確認新價格並前往付款" : `購買「${productName}」`;
 }
 
 function checkoutCustomAnswersPayload(answers: Record<string, string | boolean>) {
@@ -246,8 +252,98 @@ function checkoutCustomAnswersPayload(answers: Record<string, string | boolean>)
 
 function flashOfferConfirmedMessage(removedDiscountCode: boolean) {
   return removedDiscountCode
-    ? "已套用快閃優惠，折扣碼不能同時使用，已移除折扣碼。請核對下方結帳總額，再按確認優惠並前往付款。"
-    : "已確認快閃優惠，請核對下方結帳總額，再按確認優惠並前往付款。";
+    ? "已套用快閃優惠，折扣碼不能同時使用，已移除折扣碼。請核對上方結帳總額，再按確認優惠並前往付款。"
+    : "已確認快閃優惠，請核對上方結帳總額，再按確認優惠並前往付款。";
+}
+
+/**
+ * A21-06 p-1: the product price this form shows. It is the one the page was
+ * loaded with until the server names another. `change` takes the current price
+ * and returns what it replaced, or null when nothing changed.
+ */
+function useCheckoutPrice(priceCents: number | undefined, currency: string, onPriceChange?: (price: CheckoutPrice) => void) {
+  const [updated, setUpdated] = useState<CheckoutPrice | null>(null);
+  const shown = updated ?? (priceCents !== undefined ? { priceCents, currency } : undefined);
+  return {
+    shown,
+    isUpdated: updated !== null,
+    change(current: CheckoutPrice | undefined) {
+      if (!shown || !current || (shown.priceCents === current.priceCents && shown.currency === current.currency)) return null;
+      setUpdated(current);
+      onPriceChange?.(current);
+      return { from: shown, to: current };
+    },
+  };
+}
+
+function priceChangedMessage({ from, to }: { from: CheckoutPrice; to: CheckoutPrice }, removedDiscountCode: boolean) {
+  return `商品價格已從 ${formatCheckoutPrice(from.priceCents, from.currency)} 改為 ${formatCheckoutPrice(to.priceCents, to.currency)}，還沒有建立訂單。${removedDiscountCode ? "折扣碼請重新套用。" : ""}請核對上方結帳總額，再按確認新價格並前往付款。`;
+}
+
+function checkoutShipping(text: (name: string) => string) {
+  return {
+    recipientName: text("recipientName"),
+    phone: text("shippingPhone"),
+    countryCode: text("countryCode"),
+    postalCode: text("postalCode"),
+    administrativeArea: text("administrativeArea"),
+    locality: text("locality"),
+    addressLine1: text("addressLine1"),
+    ...(text("addressLine2") ? { addressLine2: text("addressLine2") } : {}),
+  };
+}
+
+/** What the checkout and admission routes answer (400) to a body their schema refuses. */
+const SCHEMA_REFUSALS: readonly unknown[] = ["Invalid checkout request", "Invalid checkout admission request"];
+
+async function refusedBySchema(response: Response) {
+  if (response.status !== 400) return false;
+  try {
+    const body: unknown = await response.clone().json();
+    return body !== null && typeof body === "object" && "error" in body && SCHEMA_REFUSALS.includes(body.error);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sends a request with one field that a server deployed before this page does
+ * not know and refuses as a bad request (400, before it reads or writes
+ * anything). It is then sent once more without the field, which is what the
+ * page of that server did (A21-06 review n-1). Any other 400 is the answer:
+ * the field, which names the replaced order, is never dropped for it.
+ */
+async function postWithNewField(url: string, body: Record<string, unknown>, field: string, signal: AbortSignal) {
+  const send = (payload: Record<string, unknown>) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-celebratedeal-client": "web" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const response = await send(body);
+  return body[field] !== undefined && await refusedBySchema(response) ? send({ ...body, [field]: undefined }) : response;
+}
+
+type AdmissionAnswer = { refusal?: { status: number; code: string | undefined }; data?: CommerceCheckoutAdmissionResponse };
+
+/** Asks for a signed admission of this checkout identity. Without `refusal` and `data` the answer was not usable. */
+async function requestAdmission(body: { idempotencyKey: string } & Record<string, unknown>, signal: AbortSignal): Promise<AdmissionAnswer> {
+  const response = await postWithNewField("/api/payments/checkout/admission", body, "displayedPrice", signal);
+  if (!response.ok) return { refusal: { status: response.status, code: await readCheckoutErrorCode(response) } };
+  const parsed = CommerceCheckoutAdmissionResponseSchema.safeParse(await response.json());
+  return { data: parsed.success && parsed.data.idempotencyKey === body.idempotencyKey ? parsed.data : undefined };
+}
+
+/** How long the server accepts an admission (checkout-admission.ts `CHECKOUT_ADMISSION_TTL_MS`). */
+const ADMISSION_LIFETIME_MS = 30 * 60_000;
+
+function admissionStillInTime(admittedAt: number) {
+  return Date.now() - admittedAt < ADMISSION_LIFETIME_MS;
+}
+
+/** Two refusals in a row mean that the browser drops our cookie, unless the second admission was simply left to expire too. */
+function admissionRefusedMessage(refusedBefore: boolean, admittedAt: number, status: number, errorCode: string) {
+  return refusedBefore && admissionStillInTime(admittedAt) ? CHECKOUT_ADMISSION_REFUSED_AGAIN_MESSAGE : checkoutErrorMessage(status, errorCode);
 }
 
 function checkoutIdempotencyKey(vendorId: string, productId: string) {
@@ -275,6 +371,28 @@ function clearPersistedCheckoutIdentity(vendorId: string, productId: string) {
   } catch {
     // A storage cleanup failure must not block a known checkout response.
   }
+}
+
+/** The order this purchase replaces, if the buyer came from one (A21-06 review m-2). */
+function replacedIdempotencyKey(idempotencyKey: string) {
+  try {
+    return readReplacedCheckoutKey(window.sessionStorage, idempotencyKey) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Goes back to the replaced order, so that a reload or another click asks about it instead of starting a new one. */
+function returnToReplacedOrder(vendorId: string, productId: string, idempotencyKey: string) {
+  const replaced = replacedIdempotencyKey(idempotencyKey);
+  if (!replaced) return idempotencyKey;
+  try {
+    window.sessionStorage.setItem(checkoutIdempotencyStorageKey(vendorId, productId), replaced);
+  } catch {
+    // Kept in memory by the caller.
+  }
+  rememberCheckoutAttempt(vendorId, productId, replaced);
+  return replaced;
 }
 
 function rememberCheckoutAttempt(vendorId: string, productId: string, idempotencyKey: string) {
@@ -328,8 +446,11 @@ export function CommerceCheckoutForm({
   initialOrderBumpSelected = false,
   priceCents, currency = "TWD",
   orderBump, funnel, agreementLabel, flashSaleRunId, postPurchaseToken,
-  formMode = "single", discountCodeEntry,
-}: CommerceCheckoutFormProps) {
+  formMode = "single", discountCodeEntry, onPriceChange,
+}: CommerceCheckoutFormProps & {
+  /** Told when the product's price is no longer the one the page was loaded with. */
+  onPriceChange?: (price: CheckoutPrice) => void;
+}) {
   const [appliedDiscount, setAppliedDiscount] = useState<DiscountCodePreview | null>(null);
   const [phase, setPhase] = useState<CheckoutPhase>("idle");
   const [message, setMessage] = useState("");
@@ -337,9 +458,15 @@ export function CommerceCheckoutForm({
   const [orderBumpSelected, setOrderBumpSelected] = useState(initialOrderBumpSelected);
   const [checkoutStep, setCheckoutStep] = useState<1 | 2>(1);
   const [confirmedOffer, setConfirmedOffer] = useState<{ priceCents: number; currency: string } | null>(null);
+  const price = useCheckoutPrice(priceCents, currency, onPriceChange);
   const [buyerContact, setBuyerContact] = useState<BuyerContact>({ name: "", phone: "" });
   const contactStep = formMode === "two_step" && checkoutStep === 1;
   const admission = useRef<{ admissionToken: string; idempotencyKey: string } | null>(null);
+  // The identity of an admission that was given up, for the next one. In memory
+  // as well: without browser storage it would be lost with the admission.
+  const keptIdentity = useRef<string | null>(null);
+  const lastAdmissionExpired = useRef(false);
+  const admittedAt = useRef(0);
   const statusRef = useRef<HTMLParagraphElement>(null);
   const requiresShipping = checkoutRequiresShipping(fulfillmentType);
   const requiresPhone = checkoutRequiresPhone(fulfillmentType);
@@ -361,15 +488,42 @@ export function CommerceCheckoutForm({
     });
     return () => { cancelled = true; };
   }, [productId, recoveryOnly, vendorId]);
+  /** Gives up what the refusal made useless, and returns what to tell the buyer. */
   function resetAfterRefusal(status: number, errorCode: string | undefined) {
+    const expired = errorCode === CHECKOUT_ADMISSION_EXPIRED_CODE;
+    const refusal = expired ? admissionRefusedMessage(lastAdmissionExpired.current, admittedAt.current, status, errorCode) : refusalMessage(status, errorCode);
+    lastAdmissionExpired.current = expired;
     // The server refused the code; show the undiscounted total until it is applied again.
     if (isDiscountCodeErrorCode(errorCode)) setAppliedDiscount(null);
-    if (!shouldDiscardCheckoutAdmission(status, errorCode)) return;
+    if (!expired && !shouldDiscardCheckoutAdmission(status, errorCode)) return refusal;
+    // The admission and the price it signed are over. The identity is not: an
+    // earlier answer may have been lost, or another tab may use the same one.
+    const used = admission.current?.idempotencyKey ?? null;
+    keptIdentity.current = shouldDiscardCheckoutIdentity(status, errorCode) ? null : used;
+    if (used && errorCode === REPLACED_ORDER_CHANGED_CODE) keptIdentity.current = returnToReplacedOrder(vendorId, productId, used);
     admission.current = null;
     setConfirmedOffer(null);
     // A recovery mismatch can be corrected by the buyer. Keep the saved
     // key so the next submission still targets the original order.
-    if (!recoveryOnly) clearPersistedCheckoutIdentity(vendorId, productId);
+    if (!recoveryOnly && !keptIdentity.current) clearPersistedCheckoutIdentity(vendorId, productId);
+    return refusal;
+  }
+  const refusalMessage = recoveryOnly ? recoveryErrorMessage : checkoutErrorMessage;
+  /**
+   * Shows terms the buyer has not seen: a signed sale price, or a product price
+   * that went up or down since the page was loaded. True when the buyer must
+   * confirm them first; no order is made with a changed price on its own.
+   */
+  function showNewTerms({ offer, currentPrice }: CommerceCheckoutAdmissionResponse) {
+    // 先顯示伺服器簽署的優惠價；第二次確認才建立訂單，不自動改價送出。
+    const priceChange = offer ? null : price.change(currentPrice);
+    if (!offer && !priceChange) return false;
+    if (offer) setConfirmedOffer(offer);
+    // 快閃優惠與折扣碼不疊加；改價後折扣金額也要重算。
+    setAppliedDiscount(null);
+    setPhase("idle");
+    setMessage(priceChange ? priceChangedMessage(priceChange, Boolean(appliedDiscount)) : flashOfferConfirmedMessage(Boolean(appliedDiscount)));
+    return true;
   }
   function markInputChanged() {
     if (phase === "error") {
@@ -394,16 +548,7 @@ export function CommerceCheckoutForm({
       email: text("buyerEmail"),
       ...(text("buyerPhone") ? { phone: text("buyerPhone") } : {}),
     };
-    const shipping = requiresShipping ? {
-      recipientName: text("recipientName"),
-      phone: text("shippingPhone"),
-      countryCode: text("countryCode"),
-      postalCode: text("postalCode"),
-      administrativeArea: text("administrativeArea"),
-      locality: text("locality"),
-      addressLine1: text("addressLine1"),
-      ...(text("addressLine2") ? { addressLine2: text("addressLine2") } : {}),
-    } : null;
+    const shipping = requiresShipping ? checkoutShipping(text) : null;
     const customCheckoutAnswers = Object.fromEntries(customCheckoutFields.map((field) => [
       field.key,
       field.type === "checkbox" ? formData.get(`custom_${field.key}`) === "on" : text(`custom_${field.key}`),
@@ -422,79 +567,55 @@ export function CommerceCheckoutForm({
     const timeout = window.setTimeout(() => controller.abort(), 30_000);
 
     try {
-      const idempotencyKey = admission.current?.idempotencyKey ?? checkoutIdempotencyKey(vendorId, productId);
+      const idempotencyKey = admission.current?.idempotencyKey ?? keptIdentity.current ?? checkoutIdempotencyKey(vendorId, productId);
       rememberCheckoutAttempt(vendorId, productId, idempotencyKey);
       if (!admission.current) {
-        const admissionResponse = await fetch("/api/payments/checkout/admission", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-celebratedeal-client": "web",
-          },
-          body: JSON.stringify({ vendorId, productId, idempotencyKey, flashSaleRunId, postPurchaseToken }),
-          signal: controller.signal,
-        });
-        if (!admissionResponse.ok) {
+        const admitted = await requestAdmission({ vendorId, productId, idempotencyKey, flashSaleRunId, postPurchaseToken,
+          // A sales page compares its whole published version at checkout instead of this price.
+          displayedPrice: funnel || recoveryOnly ? undefined : price.shown }, controller.signal);
+        if (admitted.refusal) {
           setPhase("error");
-          setMessage(checkoutErrorMessage(admissionResponse.status, await readCheckoutErrorCode(admissionResponse)));
+          setMessage(refusalMessage(admitted.refusal.status, admitted.refusal.code));
           return;
         }
-        const parsedAdmission = CommerceCheckoutAdmissionResponseSchema.safeParse(await admissionResponse.json());
-        if (!parsedAdmission.success || parsedAdmission.data.idempotencyKey !== idempotencyKey) {
+        if (!admitted.data) {
           clearPersistedCheckoutIdentity(vendorId, productId);
           setPhase("error");
           setMessage("無法取得安全結帳憑證；尚未建立訂單，請稍後重試。");
           return;
         }
-        admission.current = {
-          admissionToken: parsedAdmission.data.admissionToken,
-          idempotencyKey: parsedAdmission.data.idempotencyKey,
-        };
-        if (parsedAdmission.data.offer) {
-          // 先顯示伺服器簽署的優惠價；第二次確認才建立訂單，不自動改價送出。
-          // 快閃優惠與折扣碼不疊加，改以快閃價為準。
-          setConfirmedOffer(parsedAdmission.data.offer);
-          setAppliedDiscount(null);
-          setPhase("idle");
-          setMessage(flashOfferConfirmedMessage(Boolean(appliedDiscount)));
-          return;
-        }
+        admission.current = { admissionToken: admitted.data.admissionToken, idempotencyKey: admitted.data.idempotencyKey };
+        admittedAt.current = Date.now();
+        if (showNewTerms(admitted.data)) return;
       }
 
-      const response = await fetch("/api/payments/checkout", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-celebratedeal-client": "web",
-        },
-        body: JSON.stringify({
-          vendorId,
-          productId,
-          idempotencyKey: admission.current.idempotencyKey,
-          admissionToken: admission.current.admissionToken,
-          postPurchaseToken,
-          buyer,
-          shipping,
-          invoice,
-          ...checkoutCustomAnswersPayload(customCheckoutAnswers),
-          ...(orderBumpSelected && orderBump ? {
-            orderBump: {
-              ...(orderBump.productId ? { productId: orderBump.productId } : {}),
-              ...(orderBump.sku ? { sku: orderBump.sku } : {}),
-            },
-          } : {}),
-          ...checkoutFunnelFields(funnel, agreementLabel, formData),
-          // Empty once a flash offer is confirmed: that clears the code and hides its input.
-          ...discount.payload,
-        }),
-        signal: controller.signal,
-      });
+      const response = await postWithNewField("/api/payments/checkout", {
+        vendorId,
+        productId,
+        idempotencyKey: admission.current.idempotencyKey,
+        replacedIdempotencyKey: replacedIdempotencyKey(admission.current.idempotencyKey),
+        admissionToken: admission.current.admissionToken,
+        postPurchaseToken,
+        buyer,
+        shipping,
+        invoice,
+        ...checkoutCustomAnswersPayload(customCheckoutAnswers),
+        ...(orderBumpSelected && orderBump ? {
+          orderBump: {
+            ...(orderBump.productId ? { productId: orderBump.productId } : {}),
+            ...(orderBump.sku ? { sku: orderBump.sku } : {}),
+          },
+        } : {}),
+        ...checkoutFunnelFields(funnel, agreementLabel, formData),
+        // Empty once a flash offer is confirmed: that clears the code and hides its input.
+        ...discount.payload,
+      }, "replacedIdempotencyKey", controller.signal);
 
       if (!response.ok) {
         const errorCode = await readCheckoutErrorCode(response);
-        resetAfterRefusal(response.status, errorCode);
+        const refusal = resetAfterRefusal(response.status, errorCode);
         setPhase("error");
-        setMessage(checkoutErrorMessage(response.status, errorCode));
+        setMessage(refusal);
         return;
       }
 
@@ -584,7 +705,7 @@ export function CommerceCheckoutForm({
       <CheckoutDiscountSection entry={discountCodeEntry} blockers={[flashSaleRunId, postPurchaseToken, confirmedOffer, recoveryOnly]} vendorId={vendorId} productId={productId}
         orderBump={orderBumpSelected ? orderBump : undefined} disabled={fieldsDisabled} applied={appliedDiscount} onAppliedChange={setAppliedDiscount} />
 
-      <CheckoutTotal priceCents={priceCents} currency={currency} offer={confirmedOffer} bumpPrice={orderBumpSelected ? orderBump?.priceCents ?? 0 : 0} discount={appliedDiscount} />
+      <CheckoutTotal price={confirmedOffer ?? price.shown} bumpPrice={orderBumpSelected ? orderBump?.priceCents ?? 0 : 0} discount={appliedDiscount} />
 
       <CheckoutPaymentNotice />
 
@@ -607,7 +728,7 @@ export function CommerceCheckoutForm({
         className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-base font-bold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
       >
         {isPending ? <LoaderCircle className="animate-spin" size={20} aria-hidden="true" /> : <PackageCheck size={20} aria-hidden="true" />}
-        {checkoutSubmitLabel(phase, Boolean(confirmedOffer), productName)}
+        {checkoutSubmitLabel(phase, Boolean(confirmedOffer), price.isUpdated, productName)}
       </button>
       </fieldset>
 

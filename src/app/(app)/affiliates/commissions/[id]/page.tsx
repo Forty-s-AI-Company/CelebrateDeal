@@ -2,9 +2,11 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
+import { ledgerAmountOutsidePayoutCents } from "@/lib/affiliate-payout-accounting";
 import { requireVendorFinance } from "@/lib/auth";
-import { statusLabel } from "@/lib/status-labels";
+import { paymentProviderLabel, statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
+import { settlementMonthKeyOf } from "@/lib/settlement-period";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { formatAffiliateCommissionLevel } from "@/lib/affiliate-commission-source";
 
@@ -12,6 +14,33 @@ function statusTone(status: string) {
   if (status === "paid") return "green" as const;
   if (status === "void") return "orange" as const;
   return "blue" as const;
+}
+
+const LEDGER_ENTRY_LABELS: Record<string, string> = {
+  opening_balance: "期初餘額",
+  accrual: "佣金入帳",
+  refund: "退款扣回",
+  reversal: "沖回",
+  dispute_opened: "爭議暫扣",
+  dispute_released: "爭議解除",
+  dispute_lost: "爭議敗訴扣回",
+};
+
+const LEDGER_OPERATOR_LABELS: Record<string, string> = {
+  admin: "平台管理員",
+  "finance-admin": "平台管理員",
+  merchant: "商家",
+};
+
+function commissionSourceLabel(sourceType: string) {
+  return sourceType === "webhook" ? "付款後自動入帳" : `其他來源（${sourceType}）`;
+}
+
+/** `admin:void:<id>` is an internal key, not a number anyone paid with. */
+function ledgerEventLabel(eventIdentity: string) {
+  if (eventIdentity.startsWith("admin:void:")) return "平台管理員作廢";
+  if (eventIdentity.startsWith("affiliate-payout:void:")) return "商家作廢出款";
+  return eventIdentity;
 }
 
 function validMonthKey(monthKey: string) {
@@ -81,7 +110,9 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
     entries.push(entry);
     entriesByCommission.set(entry.affiliateCommissionId, entries);
   }
-  const ledgerBalance = completeBalance._sum.amountCents ?? 0;
+  // A20-04 (n-2): compare what the payout outcome compares; the cards below still list every commission.
+  const outsidePayoutCents = commissionScope ? await ledgerAmountOutsidePayoutCents(db, commissionScope) : 0;
+  const ledgerBalance = (completeBalance._sum.amountCents ?? 0) - outsidePayoutCents;
   const expectedLedgerBalance = payout.status === "void" ? 0 : payout.commissionAmountCents;
   const reconciled = monthIsValid && ledgerBalance === expectedLedgerBalance;
 
@@ -124,24 +155,29 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
           帳目餘額 {formatCurrency(ledgerBalance)}，目前狀態預期 {formatCurrency(expectedLedgerBalance)}。{reconciled ? "金額一致。" : "金額不一致，請先核對退款、爭議或已付款後回沖，再處理後續追償。"}
         </p>
       )}
-      {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍由完整 aggregate 對帳，此頁只顯示前 500 筆事件。</p> : null}
-      {commissionTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">Commission 超過 250 筆；金額仍由完整 aggregate 對帳，此頁只顯示最近 250 筆 commission。</p> : null}
+      {outsidePayoutCents !== 0 ? <p role="status" className="mb-6 rounded-md border border-border bg-slate-50 px-3 py-2 text-sm text-slate-700">另有 {formatCurrency(outsidePayoutCents)} 不屬於這張出款，不需要在這期支付：帳目建立前就已作廢的舊佣金，或這個月鎖定後才入帳、會併入下一期的佣金。</p> : null}
+      {ledgerTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">帳目明細超過 500 筆；金額仍以全部帳目加總核對，此頁只顯示前 500 筆事件。</p> : null}
+      {commissionTruncated ? <p role="status" className="mb-6 rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-sm text-orange-800">佣金超過 250 筆；金額仍以全部帳目加總核對，此頁只顯示最近 250 筆佣金。</p> : null}
 
       {commissions.length === 0 ? (
         <EmptyState title="此月份沒有 佣金帳目" description="目前沒有符合商家、推廣者與月份的佣金資料。" />
       ) : (
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4">
           {commissions.map((commission) => {
             const balance = balancesByCommission.get(commission.id) ?? 0;
             const entries = entriesByCommission.get(commission.id) ?? [];
+            // A20-04: the accrual keeps the payment's own month when that month was already locked.
+            const accrual = entries.find((entry) => entry.entryType === "accrual");
+            const earnedMonthKey = accrual ? settlementMonthKeyOf(accrual.occurredAt) : commission.monthKey;
             return (
               <Card key={commission.id}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="font-semibold text-slate-950">訂單 {commission.orderNumber ?? "未記錄"}</h2>
-                    <p className="mt-1 text-sm text-slate-600">{commission.sourceType} · 層級 {formatAffiliateCommissionLevel(commission.merchantLevel)} · {commission.referralCode ?? "無推廣碼"} · {commission.commissionRateBps / 100}% · {formatDateTime(commission.attributedAt)}</p>
+                    <p className="mt-1 text-sm text-slate-600">{commissionSourceLabel(commission.sourceType)} · 層級 {formatAffiliateCommissionLevel(commission.merchantLevel)} · {commission.referralCode ?? "無推廣碼"} · {commission.commissionRateBps / 100}% · {formatDateTime(commission.attributedAt)}</p>
+                    {earnedMonthKey !== commission.monthKey ? <p className="mt-1 text-sm text-slate-600">付款月份 {earnedMonthKey}，入帳時該月已鎖定，併入 {commission.monthKey} 出款。</p> : null}
                   </div>
-                  <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">Balance {formatCurrency(balance)}</p></div>
+                  <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">帳目餘額 {formatCurrency(balance)}</p></div>
                 </div>
                 <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3">
                   <div><dt className="text-slate-500">分潤基礎金額</dt><dd className="font-semibold">{formatCurrency(commission.commissionBaseAmountCents)}</dd></div>
@@ -150,8 +186,8 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
                 </dl>
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full min-w-[840px] text-sm">
-                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務</th><th className="px-3 py-2">出款編號</th><th className="px-3 py-2">Dispute case</th></tr></thead>
-                    <tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : entry.amountCents > 0 ? "green" : "blue"}>{entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents)}</td><td className="px-3 py-2">{entry.providerName}</td><td className="break-all px-3 py-2 text-slate-600">{entry.eventIdentity}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody>
+                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">時間</th><th className="px-3 py-2">事件</th><th className="px-3 py-2">金額</th><th className="px-3 py-2">付款服務／操作者</th><th className="px-3 py-2">事件代碼</th><th className="px-3 py-2">爭議案件</th></tr></thead>
+                    <tbody className="divide-y divide-border">{entries.map((entry) => <tr key={entry.id}><td className="px-3 py-2">{formatDateTime(entry.occurredAt)}</td><td className="px-3 py-2"><Badge tone={entry.amountCents < 0 ? "orange" : entry.amountCents > 0 ? "green" : "blue"}>{LEDGER_ENTRY_LABELS[entry.entryType] ?? entry.entryType}</Badge></td><td className="px-3 py-2 font-semibold">{formatCurrency(entry.amountCents)}</td><td className="px-3 py-2">{LEDGER_OPERATOR_LABELS[entry.providerName] ?? paymentProviderLabel(entry.providerName)}</td><td className="break-all px-3 py-2 text-slate-600">{ledgerEventLabel(entry.eventIdentity)}</td><td className="break-all px-3 py-2 text-slate-600">{entry.disputeCaseId ?? "-"}</td></tr>)}</tbody>
                   </table>
                 </div>
               </Card>

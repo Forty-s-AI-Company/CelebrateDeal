@@ -16,6 +16,7 @@ vi.mock("@/lib/db", () => ({
     billingPlan: { findMany: mocks.findMany },
     vendorSubscription: { findFirst: mocks.subscriptionFindFirst },
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst },
+    webhookEvent: { findMany: async () => [] },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
   }),
 }));
@@ -176,7 +177,7 @@ describe("billing plans source attribution", () => {
       searchParams: Promise.resolve({ status: "checkout", transactionId: "transaction-unsafe" }),
     }));
 
-    expect(fallbackHtml).toContain("付款 adapter 尚未提供外部付款頁");
+    expect(fallbackHtml).toContain("付款服務還沒有提供外部付款頁面");
     expect(fallbackHtml).not.toContain("evil.example");
   });
 

@@ -411,7 +411,7 @@ const ownRows: Row[] = [
     actor: (f) => f.a.actors.accountant,
     form: (f) => payoutForm(f.a.payoutId),
     run: recordAffiliatePayoutOutcomeAction,
-    expected: "redirect:/affiliates/commissions",
+    expected: "redirect:/affiliates/commissions?success=saved",
     verify: async (f) => {
       expect(await db.affiliatePayout.findUniqueOrThrow({ where: { id: f.a.payoutId } })).toMatchObject({ status: "void", outcomeReason: "synthetic void" });
       expect((await db.affiliateCommission.findUniqueOrThrow({ where: { id: f.a.commissionId } })).status).toBe("void");

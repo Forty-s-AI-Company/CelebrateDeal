@@ -7,8 +7,8 @@ import { PublicPolicyShell } from "@/components/public-policy";
 import { Card } from "@/components/ui";
 import { PaymentConfirmingNotice } from "@/components/payment-confirming-notice";
 import { RepurchaseButton } from "@/components/repurchase-button";
-import { ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_LABEL, REPAY_AFTER_EXPIRY_CAUTION } from "@/lib/buyer-repay-copy";
-import { isRepayConfirming, loadBuyerRepayDecisions, sourceOrdersWithAddOnConfirming, type BuyerRepay } from "@/lib/buyer-repay-guard";
+import { ADD_ON_ENDED_MESSAGE, ADD_ON_PAYMENT_CONFIRMING_MESSAGE, PAYMENT_CONFIRMING_LABEL, REPAY_AFTER_EXPIRY_CAUTION } from "@/lib/buyer-repay-copy";
+import { isRepayConfirming, loadBuyerRepayDecisions, sourceOrderAddOnHolds, type BuyerRepay } from "@/lib/buyer-repay-guard";
 import { resolveBuyerSupportGrants } from "@/lib/buyer-support-access";
 import { getDb } from "@/lib/db";
 import { postPurchaseRecoveryAvailable } from "@/lib/post-purchase-checkout-recovery";
@@ -108,9 +108,9 @@ export default async function PaymentResultPage({ searchParams }: {
   // A7 review M-2: oversold payments finance closed as refunded at the provider.
   const closedAtProvider = await oversoldPaymentsClosedAtProvider(getDb(), grants.map((grant) => grant.order));
   const now = new Date();
-  const [repayDecisions, sourcesWithAddOnConfirming] = await Promise.all([
+  const [repayDecisions, addOnHolds] = await Promise.all([
     loadBuyerRepayDecisions(getDb(), grants.map((grant) => grant.order), now),
-    sourceOrdersWithAddOnConfirming(getDb(), grants.map((grant) => grant.order)
+    sourceOrderAddOnHolds(getDb(), grants.map((grant) => grant.order)
       .filter((order) => order.status === "paid" && order.refundedAmountCents === 0), now),
   ]);
   const recoverableGrantIds = new Set(await Promise.all(sortedGrants
@@ -173,13 +173,13 @@ export default async function PaymentResultPage({ searchParams }: {
                     {oversoldBuyerPresentation(oversold, grant.order.status).message}
                   </p>
                 ) : null}
-                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} /> : null} /> : null}
+                {confirming ? <PaymentConfirmingNotice className="mt-4" repurchase={repay?.repurchaseHref ? <RepurchaseButton href={repay.repurchaseHref} order={repay.repurchaseOrder} /> : null} /> : null}
                 <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
                   <div><dt className="text-slate-500">訂單金額</dt><dd className="mt-1 font-semibold text-slate-950">{formatAmount(grant.order.totalAmountCents, grant.order.currency)}</dd></div>
                   <div><dt className="text-slate-500">退款金額</dt><dd className="mt-1 font-semibold text-slate-950">{refundedText}</dd></div>
                 </dl>
                 <div className="mt-5 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
-                  {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 && !sourcesWithAddOnConfirming.has(grant.order.id) ? <Link
+                  {!oversold && grant.order.status === "paid" && grant.order.refundedAmountCents === 0 && !addOnHolds.has(grant.order.id) ? <Link
                     href={`/checkout/upsell?grant=${encodeURIComponent(grant.id)}`}
                     className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2">
                     查看購買後加購 →
@@ -201,7 +201,7 @@ export default async function PaymentResultPage({ searchParams }: {
                   ) : null}
                   <Link href="/support/requests" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800">查看訂單協助與客服案件 →</Link>
                 </div>
-                {sourcesWithAddOnConfirming.has(grant.order.id) ? <p className="mt-2 text-sm leading-6 text-slate-700">{ADD_ON_PAYMENT_CONFIRMING_MESSAGE}</p> : null}
+                {addOnHolds.has(grant.order.id) ? <p className="mt-2 text-sm leading-6 text-slate-700">{addOnHolds.get(grant.order.id) === "ended" ? ADD_ON_ENDED_MESSAGE : ADD_ON_PAYMENT_CONFIRMING_MESSAGE}</p> : null}
                 {retryHref && grant.order.status === "expired" ? <p className="mt-2 text-sm font-semibold leading-6 text-slate-800">{REPAY_AFTER_EXPIRY_CAUTION}</p> : null}
                 {retryHref ? <p className="mt-2 text-xs leading-5 text-slate-600">{creditedRecovery
                   ? "恢復會沿用原訂單、原金額與抵扣額，並再次核對付款狀態。"

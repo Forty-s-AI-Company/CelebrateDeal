@@ -41,7 +41,7 @@ beforeEach(() => {
   postPurchase.quote.mockResolvedValue(quote);
   postPurchase.replay.mockResolvedValue(quote);
   vi.stubEnv("CSRF_SECRET", "checkout-admission-route-test-secret-longer-than-32-bytes");
-  db.product.findFirst.mockResolvedValue({ id: "product-1", vendorId: "vendor-1", revision: 9 });
+  db.product.findFirst.mockResolvedValue({ id: "product-1", vendorId: "vendor-1", revision: 9, priceCents: 150_000, currency: "TWD" });
   db.paymentTransaction.findUnique.mockResolvedValue(null);
 });
 
@@ -103,7 +103,7 @@ describe("POST /api/payments/checkout/admission", () => {
         priceCents: { gt: 0 },
         inventory: { gte: 1 },
       },
-      select: { id: true, vendorId: true, revision: true },
+      select: { id: true, vendorId: true, revision: true, priceCents: true, currency: true },
     });
   });
 
@@ -166,12 +166,25 @@ describe("POST /api/payments/checkout/admission", () => {
           checkoutIdempotencyKey: idempotencyKey,
         },
       },
-      select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true } } },
+      select: { status: true, metadata: true, primaryCommerceOrder: { select: { id: true, vendorId: true, status: true } } },
     });
     expect(db.product.findFirst).toHaveBeenCalledWith({
       where: { id: "product-1", vendorId: "vendor-1" },
-      select: { id: true, vendorId: true, revision: true },
+      select: { id: true, vendorId: true, revision: true, priceCents: true, currency: true },
     });
+  });
+
+  it.each([
+    ["paid", { status: "paid", metadata: { productId: "product-1" }, primaryCommerceOrder: { id: "order-1", vendorId: "vendor-1", status: "paid" } },
+      { error: "Checkout request already finished", code: "CHECKOUT_FINISHED" }],
+    ["another product's", { status: "paid", metadata: { productId: "product-2" }, primaryCommerceOrder: { id: "order-1", vendorId: "vendor-1", status: "paid" } },
+      { error: "Checkout identity already finished or mismatched" }],
+  ])("names the end of %s order without saying more than the recovery API (A20-06 review m-4)", async (_label, existing, expected) => {
+    db.paymentTransaction.findUnique.mockResolvedValueOnce(existing);
+    const response = await POST(request({ idempotencyKey: "22222222-2222-4222-8222-222222222222" }));
+    expect({ status: response.status, body: await response.json() }).toEqual({ status: 409, body: expected });
+    expect(response.cookies.get(CHECKOUT_ADMISSION_COOKIE)).toBeUndefined();
+    expect(db.product.findFirst).not.toHaveBeenCalled();
   });
 
   it("rejects a finished or cross-product persisted identity before issuing another admission", async () => {
@@ -185,5 +198,40 @@ describe("POST /api/payments/checkout/admission", () => {
 
     expect(response.status).toBe(409);
     expect(db.product.findFirst).not.toHaveBeenCalled();
+  });
+
+  describe("the current price (A21-06 p-1)", () => {
+    const displayedPrice = { priceCents: 100_000, currency: "TWD" };
+    const key = "33333333-3333-4333-8333-333333333333";
+
+    it("answers with the price of the signed revision, whatever the page showed", async () => {
+      for (const shown of [displayedPrice, { priceCents: 150_000, currency: "TWD" }, { priceCents: 1, currency: "USD" }]) {
+        const response = await POST(request({ idempotencyKey: key, displayedPrice: shown }));
+        const { admissionToken, expiresAt, ...body } = await response.json();
+        expect({ status: response.status, body }).toEqual({ status: 200, body: { idempotencyKey: key, currentPrice: { priceCents: 150_000, currency: "TWD" } } });
+        expect(expiresAt).toEqual(expect.any(String));
+        expect(verifyCheckoutAdmission({ admissionToken, sessionToken: response.cookies.get(CHECKOUT_ADMISSION_COOKIE)!.value })).toMatchObject({ productRevision: 9 });
+      }
+    });
+
+    it("keeps the answer a page loaded before this field knows", async () => {
+      const response = await POST(request({ idempotencyKey: key }));
+      expect(Object.keys(await response.json()).sort()).toEqual(["admissionToken", "expiresAt", "idempotencyKey"]);
+    });
+
+    it("says nothing for an order that keeps its own price, nor beside a signed offer", async () => {
+      db.paymentTransaction.findUnique.mockResolvedValueOnce({ status: "pending", metadata: { productId: "product-1" } });
+      expect(await (await POST(request({ idempotencyKey: key, displayedPrice }))).json()).not.toHaveProperty("currentPrice");
+      const upgrade = await (await POST(request({ postPurchaseToken: upgradeToken, displayedPrice }))).json();
+      expect(upgrade).toHaveProperty("offer");
+      expect(upgrade).not.toHaveProperty("currentPrice");
+    });
+
+    it("refuses a malformed shown price before reading anything", async () => {
+      for (const malformed of [{ priceCents: -1, currency: "TWD" }, { priceCents: 1.5, currency: "TWD" }, { priceCents: 100 }, { ...displayedPrice, extra: true }]) {
+        expect((await POST(request({ displayedPrice: malformed }))).status).toBe(400);
+      }
+      expect(db.product.findFirst).not.toHaveBeenCalled();
+    });
   });
 });

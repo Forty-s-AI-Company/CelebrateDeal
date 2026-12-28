@@ -480,7 +480,7 @@ describe("payment webhook processing", () => {
     await expect(db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).resolves.toMatchObject({ status: "refunded" });
   });
 
-  it("rejects an invoice webhook when the trusted transaction amount differs from the invoice", async () => {
+  it("records an invoice payment whose trusted amount differs from the invoice and leaves the invoice unpaid (A21-02 F-6)", async () => {
     const suffix = `${Date.now()}-invoice-amount-mismatch`;
     const { db, vendor } = await createFixture(suffix);
     const invoice = await db.invoice.create({
@@ -517,9 +517,13 @@ describe("payment webhook processing", () => {
       orderNumber,
       grossAmountCents: 99999,
       currency: "TWD",
-    }))).rejects.toThrow("帳單付款金額與帳單總額不一致");
+    }))).resolves.toMatchObject({ transaction: { status: "paid", grossAmountCents: 99999 } });
 
     await expect(db.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).resolves.toMatchObject({ status: "issued", paidAt: null });
+    const transaction = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId: vendor.id, orderNumber } });
+    expect(transaction.status).toBe("paid");
+    await expect(db.webhookEvent.findUniqueOrThrow({ where: { provider_eventId: { provider: "demo", eventId: `manual:invoice-payment:${transaction.id}` } } }))
+      .resolves.toMatchObject({ vendorId: vendor.id, status: "needs_manual_reconciliation" });
   });
 
   it("commits reserved inventory once and restocks only after a full refund", async () => {
@@ -2106,6 +2110,7 @@ describe("payment webhook processing", () => {
         monthKey: payoutMonthKey,
         batchNumber,
         batchDate: new Date("2099-08-01T00:00:00.000Z"),
+        now: new Date("9999-12-31T00:00:00.000Z"), // after the synthetic month above
       });
       return { synced, batch };
     });
@@ -2139,6 +2144,7 @@ describe("payment webhook processing", () => {
       monthKey: payoutMonthKey,
       batchNumber,
       batchDate: new Date("2099-08-02T00:00:00.000Z"),
+      now: new Date("9999-12-31T00:00:00.000Z"), // after the synthetic month above
     });
     expect(replayed).toMatchObject({ id: result.batch!.id, batchNumber, totalCount: 1 });
     expect(await db.platformReferralPayoutBatch.count({ where: { batchNumber } })).toBe(1);

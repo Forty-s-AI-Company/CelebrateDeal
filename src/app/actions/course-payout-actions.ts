@@ -12,6 +12,7 @@ import { CoursePayoutMutationConflict } from "@/lib/course-payout-accounting";
 import { auditSnapshot } from "@/lib/audit";
 import { requireFinanceAdminStepUp } from "@/lib/finance-step-up";
 import { monthRange } from "@/lib/billing";
+import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 
 function text(formData: FormData, key: string) {
   const value = formData.get(key);
@@ -49,7 +50,7 @@ export async function recordCoursePayoutOutcomeAction(formData: FormData) {
         where: {
           vendorId: payout.vendorId,
           recipientMembershipId: payout.recipientMembershipId,
-          paymentTransaction: { occurredAt: { gte: period.start, lt: period.end } },
+          paymentTransaction: settlementMonthPaymentWhere(payout.monthKey, period),
         },
         select: { id: true },
       });

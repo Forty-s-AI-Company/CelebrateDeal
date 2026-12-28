@@ -14,6 +14,7 @@ vi.mock("@/lib/audit", () => ({
   auditSnapshot: (value: unknown) => value,
   writeAuditLog: mocks.writeAuditLog,
 }));
+vi.mock("@/lib/plan-fee-month", () => ({ planFeePrepaidReader: async () => () => false }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({ invoice: { findMany: mocks.findMany } }),
 }));

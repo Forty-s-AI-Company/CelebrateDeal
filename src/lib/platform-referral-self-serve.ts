@@ -1,6 +1,6 @@
 import { randomInt } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { FAILED_PLATFORM_SUBSCRIPTION_STATUS } from "@/lib/platform-referral";
+import { GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES } from "@/lib/platform-referral";
 import { selfServeReferralCommissionRateBps } from "@/lib/platform-referral-program";
 
 /**
@@ -138,8 +138,9 @@ export type PlatformReferralDashboard = {
  * Display status of one commission. The payout status is the owner's payout
  * for the commission's month: the payout read model is per owner and month
  * and keeps no link to single commissions (docs/domain-workflows.md, known
- * limitation n-3); a month that is batched or paid cannot take new
- * commissions (syncPlatformReferralPayoutsForMonth refuses).
+ * limitation n-3); a month that is batched or paid takes no new
+ * commissions (a batch is only made once the month is over; a later change is
+ * left out by syncPlatformReferralPayoutsForMonth and listed for finance).
  */
 const DISPLAY_STATUS_SQL = Prisma.sql`
   CASE
@@ -189,7 +190,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       SELECT COUNT(DISTINCT s."vendorId")::int AS "count"
       FROM "PlatformReferralAttribution" a
       JOIN "VendorSubscription" s ON s."id" = a."subscriptionId"
-      WHERE a."ownerUserId" = ${userId} AND s."status" <> ${FAILED_PLATFORM_SUBSCRIPTION_STATUS}`),
+      WHERE a."ownerUserId" = ${userId} AND s."status" NOT IN (${Prisma.join([...GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES])})`),
     db.$queryRaw<{ count: number }[]>(Prisma.sql`
       SELECT COUNT(DISTINCT per."vendorId")::int AS "count"
       FROM (${perCommissionSql(userId)}) per
