@@ -59,6 +59,8 @@ const RECORD_SELECT = {
   page: { select: { slug: true, promoterMembershipId: true } },
 } as const satisfies Prisma.TeamLeadAttributionSelect & Prisma.TeamClickAttributionSelect;
 
+const LEAD_SELECT = { ...RECORD_SELECT, attributedAt: true } as const satisfies Prisma.TeamLeadAttributionSelect;
+
 type AttributionRecord = Prisma.TeamLeadAttributionGetPayload<{ select: typeof RECORD_SELECT }>;
 
 export async function resolveLivePartnerCredit(input: CreditScope & LivePartnerClue): Promise<TeamFunnelAttribution | null> {
@@ -97,7 +99,8 @@ export async function roomRegistrationCredit(room: URL, input: CreditScope) {
  *
  * Coming back is no new entry, so the newest entry with a clue keeps the
  * affiliate commission while it still counts, also when it was somebody
- * else's. Opening a personal watch link is a new one (watchLinkStartsNewEntry).
+ * else's. The registration was an entry itself: only a click made after it is
+ * newer, by the times the server stored. Opening a personal watch link is a new one (watchLinkStartsNewEntry).
  *
  * A registration on the promo page itself stores no referral code, while the
  * live link of that page carries the downline's. The downline's affiliate
@@ -109,7 +112,8 @@ export async function registrationClick(input: CreditScope): Promise<
   const record = await returningLead(input);
   const credit = record ? await creditFromRecord(record, input) : null;
   const click = await currentClick(input);
-  if (click && await stillCounts(click, credit, input)) return { kind: "keep" };
+  const isNewer = click && !(record && click.createdAt <= record.attributedAt);
+  if (isNewer && await stillCounts(click, credit, input)) return { kind: "keep" };
   if (!credit) return { kind: "clear" };
   const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(input.quotaPolicy) ? await boundAffiliate(credit) : null;
   const attribution: TeamFunnelAttribution = affiliate ? { ...credit, referralCode: affiliate.code, source: "REFERRAL" } : credit;
@@ -186,7 +190,7 @@ async function registrationLead({ vendorId, cookieHeader, now = new Date() }: Sc
   if (!claim) return null;
   const submission = await getDb().formSubmission.findFirst({
     where: { id: claim.submissionId, verificationStatus: "VERIFIED", form: { vendorId }, live: { is: { vendorId } } },
-    select: { liveId: true, teamAttribution: { select: RECORD_SELECT } },
+    select: { liveId: true, teamAttribution: { select: LEAD_SELECT } },
   });
   if (!submission) return null;
   return { liveId: submission.liveId, record: submission.teamAttribution?.vendorId === vendorId ? submission.teamAttribution : null };
@@ -197,7 +201,7 @@ async function watchLinkLead({ vendorId, liveId, cookieHeader, now = new Date() 
   if (!submissionId) return null;
   const submission = await getDb().formSubmission.findFirst({
     where: { id: submissionId, liveId, verificationStatus: "VERIFIED", form: { vendorId }, live: { is: { vendorId } } },
-    select: { teamAttribution: { select: RECORD_SELECT } },
+    select: { teamAttribution: { select: LEAD_SELECT } },
   });
   return submission?.teamAttribution?.vendorId === vendorId ? submission.teamAttribution : null;
 }
@@ -217,7 +221,7 @@ async function currentClick({ vendorId, liveId, cookieHeader, now = new Date() }
   if (!cookie || cookie.visitorId !== visitorIdFromRequest(request)) return null;
   return getDb().affiliateClick.findFirst({
     where: { id: cookie.clickId, vendorId, liveId, visitorId: cookie.visitorId, createdAt: { gte: new Date(now.getTime() - ATTRIBUTION_TTL_SECONDS * 1_000) } },
-    select: { affiliateId: true, affiliate: { select: { isActive: true } }, teamAttribution: { select: RECORD_SELECT } },
+    select: { createdAt: true, affiliateId: true, affiliate: { select: { isActive: true } }, teamAttribution: { select: RECORD_SELECT } },
   });
 }
 
