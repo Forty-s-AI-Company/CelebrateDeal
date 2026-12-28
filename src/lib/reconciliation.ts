@@ -94,7 +94,7 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
       status: "fail",
       expected: `${payload.provider}:${payload.orderNumber}`,
       actual: "missing webhook vendor scope",
-      detail: "Webhook event 尚未完成商家歸屬，拒絕用未 scoped 的 order number 猜測交易。",
+      detail: "這筆通知尚未歸屬商家，系統不會只憑訂單編號猜測是哪一筆交易。",
     }];
   }
   const transaction = await db.paymentTransaction.findFirst({
@@ -128,7 +128,7 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
       status: invoice ? "pass" : "fail",
       expected: invoiceId ?? "invoiceId in trusted checkout metadata",
       actual: invoice?.id ?? "missing",
-      detail: invoice ? undefined : "帳單付款交易的 trusted metadata 無法解析到同一商家的 invoice。",
+      detail: invoice ? undefined : "這筆帳單付款的付款資料找不到同一商家的帳單。",
     });
 
     if (invoice) {

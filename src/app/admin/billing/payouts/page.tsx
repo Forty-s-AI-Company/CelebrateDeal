@@ -90,7 +90,7 @@ export default async function AdminBillingPayoutsPage({
       ) : null}
 
       {batches.length === 0 ? (
-        <EmptyState title="尚無出款批次" description="請先在月結管理鎖定 settlement，再建立出款批次。" />
+        <EmptyState title="尚無出款批次" description="請先在月結管理鎖定月結，再建立出款批次。" />
       ) : (
         <div className="grid gap-6">
           {batches.map((batch) => {
@@ -197,7 +197,7 @@ export default async function AdminBillingPayoutsPage({
                                     pendingChildren="更新中…"
                                     pendingMessage="正在記錄平台出款失敗，請勿重複送出。"
                                     className="h-9 rounded-md bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-700"
-                                  >標記 failed</FormSubmitButton>
+                                  >標記匯款失敗</FormSubmitButton>
                                 </form>
                               </>
                             ) : null}
@@ -211,7 +211,7 @@ export default async function AdminBillingPayoutsPage({
                                   pendingChildren="更新中…"
                                   pendingMessage="正在把出款項目切換為重試狀態，請勿重複送出。"
                                   className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                                >標記 retry</FormSubmitButton>
+                                >標記重試</FormSubmitButton>
                               </form>
                               <p className="max-w-72 text-xs text-slate-500">重試會匯到同一個帳戶。帳戶有誤時，請取消這筆，再用商家更新後的帳戶重新出款。</p>
                               {item.settlement ? <CancelFailedPayoutForm itemId={item.id} label={`${item.vendor.name} ${item.settlement.monthKey}`} /> : null}

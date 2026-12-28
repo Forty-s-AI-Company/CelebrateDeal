@@ -116,7 +116,7 @@ describe("/admin/billing/dashboard route", () => {
     const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain("財務總覽");
-    expect(html).toContain("本月 MRR");
+    expect(html).toContain("每月固定月費");
     expect(html).not.toContain("billing-refund-");
     expect(html).not.toContain("Retry");
   });
