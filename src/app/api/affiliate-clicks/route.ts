@@ -51,6 +51,22 @@ async function loadLiveQuotaPolicy(vendorId: string, liveId: string | null) {
   return live ? { found: true, quotaPolicy: live.quotaPolicy } : { found: false, quotaPolicy: null as unknown };
 }
 
+/** The codes this entry may use: the one in its address, or the Live's default where no page or share names a downline. */
+function entryCodes({ request, liveId, liveQuotaPolicy, sourcePageSlug, liveShareCode }: {
+  request: Request;
+  liveId: string | null;
+  liveQuotaPolicy: unknown;
+  sourcePageSlug: string | null;
+  liveShareCode: string | null;
+}) {
+  const legacyAffiliateEnabled = !liveId || allowsLegacyAffiliateAttribution(liveQuotaPolicy);
+  return {
+    legacyAffiliateEnabled,
+    requestedReferralCode: legacyAffiliateEnabled && !liveShareCode ? referralCodeFromRequest(request) : null,
+    defaultReferralCode: legacyAffiliateEnabled && !sourcePageSlug && !liveShareCode ? defaultAffiliateCode(liveQuotaPolicy) : null,
+  };
+}
+
 async function resolveClickContext({
   request,
   vendorId,
@@ -68,13 +84,7 @@ async function resolveClickContext({
   sourcePageSlug: string | null;
   liveQuotaPolicy: unknown;
 }) {
-  const legacyAffiliateEnabled = !liveId || allowsLegacyAffiliateAttribution(liveQuotaPolicy);
-  const requestedReferralCode = legacyAffiliateEnabled && !liveShareCode
-    ? referralCodeFromRequest(request)
-    : null;
-  const defaultReferralCode = legacyAffiliateEnabled && !sourcePageSlug && !liveShareCode
-    ? defaultAffiliateCode(liveQuotaPolicy)
-    : null;
+  const { legacyAffiliateEnabled, requestedReferralCode, defaultReferralCode } = entryCodes({ request, liveId, liveQuotaPolicy, sourcePageSlug, liveShareCode });
   if (!requestedReferralCode && !referralCode && !defaultReferralCode && !sourcePageSlug && !liveShareCode) {
     return { invalid: true as const };
   }

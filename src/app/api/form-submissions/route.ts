@@ -216,11 +216,17 @@ async function withRegistrationEntry(response: NextResponse, submissionId: strin
   return stickEntryClick(request, response, recorded);
 }
 
+/** The browser's click the referral came from, unless it belongs to an earlier link (withRegistrationEntry stores its own). */
+async function submissionClickId(referral: Awaited<ReturnType<typeof resolveSubmissionAttribution>>["referral"], entry: RegistrationEntry) {
+  if (referral?.source !== "cookie" || await registrationEntryClick(entry)) return null;
+  return referral.clickId ?? null;
+}
+
 /** A repeated registration keeps the downline stored first; only on that downline's page is it a new entry. */
-async function repeatedEntry(submissionId: string, entry: RegistrationEntry) {
-  if (!entry.attribution) return false;
+async function withRepeatedEntry(response: NextResponse, submissionId: string, entry: RegistrationEntry) {
+  if (response.status >= 400 || !entry.attribution) return response;
   const lead = await getDb().teamLeadAttribution.findFirst({ where: { vendorId: entry.vendorId, formSubmissionId: submissionId }, select: { promoterMembershipId: true } });
-  return lead?.promoterMembershipId === entry.attribution.promoterMembershipId;
+  return lead?.promoterMembershipId === entry.attribution.promoterMembershipId ? withRegistrationEntry(response, submissionId, entry) : response;
 }
 
 async function loadFormLiveQuotaPolicy({
@@ -996,7 +1002,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
   const entry: RegistrationEntry = { request, vendorId: form.vendorId, liveId: submittedLiveId, quotaPolicy: liveContext.quotaPolicy, attribution };
   if (duplicate) {
     const response = await respondToRepeatedSubmission({ request, form, duplicate, email, seat, redirectTo: parsed.data.redirectTo, isNativeFormPost });
-    return response.status < 400 && await repeatedEntry(duplicate.id, entry) ? withRegistrationEntry(response, duplicate.id, entry) : response;
+    return withRepeatedEntry(response, duplicate.id, entry);
   }
 
   const submissionId = stableSubmissionId(parsed.data.formId, submittedLiveId, email);
@@ -1023,8 +1029,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
         verificationStatus: "UNVERIFIED",
         verificationVersion: 1,
         verificationExpiresAt,
-        // An earlier link's click is not this registration's source (withRegistrationEntry stores its own).
-        affiliateClickId: referral?.source === "cookie" && !await registrationEntryClick(entry) ? referral.clickId ?? null : null,
+        affiliateClickId: await submissionClickId(referral, entry),
       }, funnelSource, seat);
   } catch (error) {
     if (!isUniqueConflict(error)) return rethrowOrFixedSessionResponse(error);
