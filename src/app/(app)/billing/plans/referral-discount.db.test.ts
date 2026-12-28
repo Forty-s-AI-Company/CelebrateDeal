@@ -418,7 +418,7 @@ describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)",
   const changes: [string, { before?: (setup: Setup) => Promise<unknown>; change: (setup: Setup) => Promise<unknown>; shown: number; charged: number; firstCheckout?: true }][] = [
     ["another referrer's link was opened in a second tab", {
       change: async () => clickLink((await createReferrer("second")).code.code), shown: DISCOUNTED_CENTS, charged: DISCOUNTED_CENTS,
-      // With a waiting checkout the store keeps its own referral at the same amount: see the next test.
+      // With a waiting checkout: see the next test.
       firstCheckout: true,
     }],
     ["a new month began with a lower level", {
@@ -476,7 +476,7 @@ describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)",
     }
   });
 
-  it("hands out the waiting checkout at the amount the friend saw when another link was opened meanwhile", async () => {
+  it("leaves the waiting checkout alone when another link was opened meanwhile, and hands it out again at the same amount", async () => {
     const plan = await createPlan();
     const referrer = await createReferrer();
     await clickLink(referrer.code.code);
@@ -484,7 +484,10 @@ describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)",
     const form = await openForm(plan.id);
     const waiting = checkoutId(await submit(form));
     await clickLink((await createReferrer("second")).code.code);
-    expect(checkoutId(await submit(form))).toBe(waiting);
+    expect(await submit(form)).toBe("/billing/plans?error=confirm_price");
+    expect(await attributionOf(vendor.id)).toMatchObject([{ ownerUserId: referrer.user.id, discountBpsSnapshot: 500 }]);
+    // Confirmed on the current page: the same amount, so still the same checkout with the referral it was made with (R-1 b).
+    expect(checkoutId(await choosePlan(plan.id))).toBe(waiting);
     expect(await attributionOf(vendor.id)).toMatchObject([{ ownerUserId: referrer.user.id, discountBpsSnapshot: 500 }]);
   });
 

@@ -107,6 +107,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   recalculate_platform_referral_payout: "重算平台推薦出款",
   stop_platform_referral_vendor: "停止商家的平台推薦佣金",
   resume_platform_referral_vendor: "恢復商家的平台推薦佣金",
+  release_platform_referral_attribution: "推薦點擊改由另一家商家使用，移除原商家的推薦歸因",
   set_platform_referral_terms: "設定推薦人的個別約定",
   end_platform_referral_terms: "結束推薦人的個別約定",
   vendor_payout_account_saved: "儲存收款帳戶",

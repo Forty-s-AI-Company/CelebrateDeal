@@ -159,7 +159,7 @@ function referralClickSelect(vendorId: string) {
         owner: { select: { name: true, ...referralOwnerBuyerVendorRoleSelect(vendorId) } },
       },
     },
-    attribution: { select: { discountBpsSnapshot: true, subscription: { select: { vendorId: true, planId: true, status: true, createdAt: true, plan: { select: { monthlyPriceCents: true } } } } } },
+    attribution: { select: { id: true, discountBpsSnapshot: true, subscription: { select: { id: true, vendorId: true, planId: true, status: true, createdAt: true, plan: { select: { monthlyPriceCents: true } } } } } },
   } satisfies Prisma.PlatformReferralClickSelect;
 }
 
@@ -336,6 +336,41 @@ export async function platformReferralDiscountBps(
   return ownerUserId ? selfServeDiscountBpsAt(db, { ownerUserId, now: input.now, store: input.store }) : 0;
 }
 
+export const REFERRAL_TAKEOVER_AUDIT_ACTION = "release_platform_referral_attribution";
+
+/**
+ * A20-03 review MINOR-2: another vendor took over the click, so the first
+ * vendor lost its referral. Kept for a referral dispute, in the takeover's own
+ * transaction. A platform record (`vendorId` null): neither vendor may learn
+ * about the other from its own audit log.
+ */
+async function recordReferralTakeover(
+  db: Pick<Prisma.TransactionClient, "auditLog">,
+  { click, heldBy, input }: {
+    click: PlatformReferralClickWithCode;
+    heldBy: { id: string; vendorId: string; status: string };
+    input: { subscriptionId: string; buyer: PlatformReferralBuyer };
+  },
+) {
+  const { id: attributionId, discountBpsSnapshot } = click.attribution!;
+  const shared = { clickId: click.id, referralCodeId: click.referralCode.id, referrerUserId: click.referralCode.ownerUserId };
+  await db.auditLog.create({
+    data: {
+      vendorId: null,
+      actorId: null,
+      actorLabel: "system",
+      action: REFERRAL_TAKEOVER_AUDIT_ACTION,
+      targetType: "PlatformReferralAttribution",
+      targetId: attributionId,
+      before: { ...shared, vendorId: heldBy.vendorId, subscriptionId: heldBy.id, status: heldBy.status, discountBps: discountBpsSnapshot },
+      after: {
+        ...shared, vendorId: input.buyer.vendorId, subscriptionId: input.subscriptionId, previousVendorId: heldBy.vendorId,
+        reason: "click_used_by_another_vendor",
+      },
+    },
+  });
+}
+
 /**
  * Captures only server-validated referral facts. This is attribution evidence,
  * not a commission accrual: a plan selection has no payment proof yet.
@@ -352,10 +387,10 @@ export async function platformReferralDiscountBps(
  * released too: the vendor that uses the click now has it, and the other one
  * has no referral left unless it clicks a link again. Run in a Serializable
  * transaction: when both vendors choose at once, one of them retries and sees
- * the other's result.
+ * the other's result. The takeover is audited (recordReferralTakeover).
  */
 export async function capturePlatformReferralAttribution(
-  db: PlatformReferralDb,
+  db: PlatformReferralDb & Pick<Prisma.TransactionClient, "auditLog">,
   input: {
     clickId: string | null | undefined;
     subscriptionId: string;
@@ -382,9 +417,10 @@ export async function capturePlatformReferralAttribution(
 
   const heldBy = click.attribution?.subscription;
   if (heldBy && heldBy.vendorId !== input.buyer.vendorId) {
-    await db.platformReferralAttribution.deleteMany({
+    const released = await db.platformReferralAttribution.deleteMany({
       where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: { in: [...GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES] } } },
     });
+    if (released.count > 0) await recordReferralTakeover(db, { click, heldBy, input });
   }
 
   return db.platformReferralAttribution.upsert({

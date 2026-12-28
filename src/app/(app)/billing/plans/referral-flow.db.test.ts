@@ -204,11 +204,14 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     });
     const { vendor } = await signUp("friend-forged");
 
-    // The page showed the discount of the cookie's own referral, which this form gives up.
+    // Neither with the amount of the page nor with a forged one.
     expect(await choosePlan(plan.id, foreignClick.id)).toBe("redirect:/billing/plans?error=confirm_price");
     expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
-    expect(await choosePlan(plan.id, foreignClick.id, "99000")).toContain("status=checkout");
-
+    expect(await choosePlan(plan.id, foreignClick.id, "99000")).toBe("redirect:/billing/plans?error=confirm_price");
+    expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
+    // Without this browser's cookie the foreign click still gives no referral and no discount.
+    runtime.cookies.clear();
+    expect(await choosePlan(plan.id, foreignClick.id)).toContain("status=checkout");
     const subscription = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
     expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
     expect(clickId).not.toBe(foreignClick.id);

@@ -366,13 +366,34 @@ async function staleCheckoutPath(transaction: PaymentTransaction, actor: { id: s
 }
 
 /**
+ * The referral click of the submitted plan form. The plan page renders the
+ * field only when it showed the buyer a recorded referral (from the HttpOnly
+ * cookie that /r/<code> set, within the click's 30 days). A forged field must
+ * match the current cookie before the server validates the click against the
+ * database again.
+ *
+ * `otherLinkOpenedSince`: another referral link was opened after this page.
+ * The last click counts, so the merchant continues from a page that shows it;
+ * otherwise an older referral of this store would be used (A20-03 review
+ * MINOR-1).
+ */
+async function submittedReferralClick(formData: FormData) {
+  const cookieClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
+  const submitted = formText(formData, "platformReferralClickId") || null;
+  const matches = submitted !== null && submitted === cookieClickId;
+  return { referralClickId: matches ? submitted : null, otherLinkOpenedSince: submitted !== null && cookieClickId !== null && !matches };
+}
+
+const CONFIRM_PRICE_PATH = "/billing/plans?error=confirm_price";
+
+/**
  * "The amount changed" is only said when it is about the same page. An older
  * page without the amount, or one whose referral is not the browser's any
  * more, may show the merchant the very same amount again.
  */
 function unconfirmedPricePath(formData: FormData, usedReferralClickId: string | null) {
   const samePage = formData.has(SHOWN_FIRST_PAYMENT_FIELD) && (formText(formData, "platformReferralClickId") || null) === usedReferralClickId;
-  return `/billing/plans?error=${samePage ? "price_changed" : "confirm_price"}`;
+  return samePage ? "/billing/plans?error=price_changed" : CONFIRM_PRICE_PATH;
 }
 
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
@@ -413,15 +434,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
   }
 
   const auditMeta = await requestAuditMeta();
-  const referralCookieClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
-  const requestedReferralClickId = formText(formData, "platformReferralClickId") || null;
-  // The plan page renders the field only when it showed the buyer a recorded
-  // referral (from the HttpOnly cookie that /r/<code> set, within the click's
-  // 30 days). A forged field must match the current cookie before the server
-  // validates the click against the database again.
-  const referralClickId = requestedReferralClickId && requestedReferralClickId === referralCookieClickId
-    ? requestedReferralClickId
-    : null;
+  const { referralClickId, otherLinkOpenedSince } = await submittedReferralClick(formData);
+  if (otherLinkOpenedSince) return { kind: "redirect", path: CONFIRM_PRICE_PATH };
   let provider: ReturnType<typeof getPaymentProvider>;
   try {
     provider = getPaymentProvider(process.env.PAYMENT_PROVIDER ?? "demo");

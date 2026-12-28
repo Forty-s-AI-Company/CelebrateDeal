@@ -77,9 +77,10 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 import AdminPlatformReferralPayoutsPage from "@/app/admin/billing/platform-referral-payouts/page";
 import { GET as referralEntry } from "@/app/r/[code]/route";
 import { listReferredVendors, parseReferredVendorFilters } from "@/lib/admin-referred-vendors";
+import { getAuditLogDetail, parseAuditLogSearchParams, searchAuditLogs } from "@/lib/audit-log-search";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
-import { PLATFORM_REFERRAL_COOKIE } from "@/lib/platform-referral";
+import { capturePlatformReferralAttribution, PLATFORM_REFERRAL_COOKIE, REFERRAL_TAKEOVER_AUDIT_ACTION } from "@/lib/platform-referral";
 import { getOrCreateSelfServePlatformReferralCode, loadPlatformReferralDashboard } from "@/lib/platform-referral-self-serve";
 import { resumePlatformReferralForVendor, stopPlatformReferralForVendor } from "@/lib/platform-referral-vendor-stop";
 import { selectBillingPlanAction } from "./actions";
@@ -306,6 +307,26 @@ describe("the last valid click before paying still decides (PostgreSQL, A20-03)"
     expect(await db.platformReferralAttribution.count({ where: { ownerUserId: first.user.id } })).toBe(0);
   });
 
+  it.each(["the same discount", "no discount"])("uses the link opened last when an old page is submitted, also when the amount is the same (%s; A20-03 review MINOR-1)", async (label) => {
+    const create = () => label === "no discount" ? createAdminReferrer() : createReferrer();
+    const [first, second] = [await create(), await create()];
+    const plan = await createPlan();
+    const store = await createStore("friend");
+    const firstClick = await clickLink(store.browser, first.code.code);
+    await failCheckout("callback", store.browser, plan.id);
+    const oldPage = offeredClickId(await planPage(store.browser));
+    expect(oldPage).toBe(firstClick);
+    const secondClick = await clickLink(store.browser, second.code.code);
+
+    expect(await choosePlan(store.browser, plan.id, oldPage)).toBe("/billing/plans?error=confirm_price");
+    expect(await attributionsOf(store.vendor.id)).toEqual(held(firstClick, first.user.id, "payment_failed"));
+
+    const paidId = checkoutId(await choosePlan(store.browser, plan.id));
+    await callback("paid", paidId);
+    expect(await attributionsOf(store.vendor.id)).toEqual(held(secondClick, second.user.id, "active"));
+    expect(await commissionsOf(store.vendor.id)).toMatchObject([{ ownerUserId: second.user.id, paymentTransactionId: paidId }]);
+  });
+
   it("falls back to the kept referral when the newer click was taken by another store after the page was shown", async () => {
     const [first, second] = [await createReferrer("first"), await createReferrer("second")];
     const plan = await createPlan();
@@ -389,6 +410,52 @@ describe("one click earns from one store only (PostgreSQL, A20-03)", () => {
     await callback("paid", checkoutB);
     expect(await commissionsOf(storeA.vendor.id)).toEqual([]);
     expect(await commissionsOf(storeB.vendor.id)).toMatchObject([{ ownerUserId: referrer.user.id, paymentTransactionId: checkoutB }]);
+  });
+
+  it("keeps a platform audit record of the takeover that neither store can see (A20-03 review MINOR-2)", async () => {
+    const referrer = await createAdminReferrer();
+    const plan = await createPlan();
+    const storeA = await createStore("a");
+    const clickId = await clickLink(storeA.browser, referrer.code.code);
+    const storeB = await createStore("b", storeA.browser.cookies);
+    await failCheckout("callback", storeA.browser, plan.id);
+    const released = await db.platformReferralAttribution.findFirstOrThrow({ where: { clickId } });
+    const takeovers = () => db.auditLog.findMany({ where: { action: REFERRAL_TAKEOVER_AUDIT_ACTION, targetId: released.id } });
+
+    // Moving its own referral to another selection is no takeover.
+    await failCheckout("callback", storeA.browser, (await createPlan()).id);
+    const own = await db.platformReferralAttribution.findFirstOrThrow({ where: { clickId } });
+    expect(await db.auditLog.count({ where: { action: REFERRAL_TAKEOVER_AUDIT_ACTION, targetId: { in: [released.id, own.id] } } })).toBe(0);
+
+    // The takeover fails after the release: the record goes with it.
+    await expect(db.$transaction(async (tx) => {
+      const subscription = await tx.vendorSubscription.create({ data: { vendorId: storeB.vendor.id, planId: plan.id, paymentMode: "platform", status: "pending_payment" } });
+      await capturePlatformReferralAttribution(tx, { clickId, subscriptionId: subscription.id, buyer: { userId: storeB.user.id, vendorId: storeB.vendor.id }, pricing: { listPriceCents: PRICE_CENTS, discountBps: 0 } });
+      expect(await tx.auditLog.count({ where: { action: REFERRAL_TAKEOVER_AUDIT_ACTION, targetId: own.id } })).toBe(1);
+      throw new Error("checkout failed");
+    })).rejects.toThrow("checkout failed");
+    expect(await db.auditLog.count({ where: { action: REFERRAL_TAKEOVER_AUDIT_ACTION, targetId: own.id } })).toBe(0);
+    expect(await attributionsOf(storeA.vendor.id)).toEqual(held(clickId, referrer.user.id, "payment_failed"));
+
+    checkoutId(await choosePlan(storeB.browser, plan.id));
+    expect(await takeovers()).toEqual([]);
+    const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+    const search = async (vendor: string) => (await searchAuditLogs(db, parseAuditLogSearchParams({ vendor, from: today, to: today, action: REFERRAL_TAKEOVER_AUDIT_ACTION }).filters)).rows;
+    const found = (await search("platform")).filter((row) => row.targetId === own.id);
+    expect(found).toMatchObject([{ vendorId: null, actionLabel: "推薦點擊改由另一家商家使用，移除原商家的推薦歸因" }]);
+    // What a merchant can ever read is bound to its own vendor id.
+    for (const { vendor } of [storeA, storeB]) {
+      expect(await search(vendor.id)).toEqual([]);
+      expect(await db.auditLog.count({ where: { vendorId: vendor.id, action: REFERRAL_TAKEOVER_AUDIT_ACTION } })).toBe(0);
+    }
+    expect(JSON.stringify(await db.auditLog.findMany({ where: { vendorId: storeB.vendor.id } }))).not.toContain(storeA.vendor.id);
+
+    // The platform's detail page shows who, whom and why.
+    const { filters } = parseAuditLogSearchParams({ vendor: "platform", from: today, to: today, action: REFERRAL_TAKEOVER_AUDIT_ACTION });
+    expect(await getAuditLogDetail(db, filters, found[0]!.id)).toMatchObject({
+      before: { clickId, referrerUserId: referrer.user.id, vendorId: storeA.vendor.id, status: "payment_failed" },
+      after: { clickId, referrerUserId: referrer.user.id, vendorId: storeB.vendor.id, previousVendorId: storeA.vendor.id, reason: "click_used_by_another_vendor" },
+    });
   });
 
   it("gives the click back when the second store fails too, and never once a store paid with it", async () => {

@@ -16,6 +16,7 @@ const db = {
   platformReferralClick: { create: vi.fn(), findUnique: vi.fn() },
   platformReferralAttribution: { upsert: vi.fn(), findFirst: vi.fn(), deleteMany: vi.fn() },
   paymentTransaction: { findFirst: vi.fn() },
+  auditLog: { create: vi.fn() },
 };
 
 const buyer = { userId: "user-buyer", vendorId: "vendor-buyer" };
@@ -200,6 +201,7 @@ describe("platform referral attribution boundary", () => {
   });
 
   it("takes over a click kept by another vendor's failed checkout, releasing exactly that attribution (A20-03)", async () => {
+    db.platformReferralAttribution.deleteMany.mockResolvedValue({ count: 0 });
     db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { discountBpsSnapshot: 0, subscription: { vendorId: "vendor-other", status: "payment_failed", plan: { monthlyPriceCents: 99_000 } } } }));
 
     await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-4", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
@@ -208,6 +210,8 @@ describe("platform referral attribution boundary", () => {
       [{ where: { subscriptionId: { not: "subscription-4" }, subscription: { vendorId: "vendor-buyer", ...NOT_PURCHASED } } }],
       [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: { in: ["payment_failed", "payment_superseded"] } } } }],
     ]);
+    // Nothing was released after all: no audit record.
+    expect(db.auditLog.create).not.toHaveBeenCalled();
   });
 
   it("reuses a click held by this vendor's own free plan, never another vendor's or a paid vendor's (review R-4)", async () => {
