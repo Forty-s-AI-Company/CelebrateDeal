@@ -161,6 +161,10 @@
     "20261226100000_platform_referral_tiers": {
       "verdict": "compatible",
       "reason": "New tables, two columns on PlatformReferralAttribution (defaulted, nullable), a wider commission kind CHECK, and the vendor-month unique index narrowed to commissions that are not void; older code's reads and writes still fit. Rollback side effect: no referral discount, plan change commission or agreed rates, and new commissions use the code's 20%, until newer code is redeployed. A replayed first payment recorded at another rate is refused; its payment and commission are already stored."
+    },
+    "20261229100000_billing_plan_prices_and_emails": {
+      "verdict": "compatible",
+      "reason": "Adds BillingPlan.includedEmails (defaulted) and updates plan prices, quotas, fees and the copied vendor limits; the automatic detection does not flag it, registered after review. Older code reads prices and quotas from the rows and never reads the column. Rollback side effect: a program rollback keeps the new prices and quotas."
     }
   }
 }

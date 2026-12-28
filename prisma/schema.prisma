@@ -1977,6 +1977,8 @@ model BillingPlan {
   includedCredits                 Int      @default(0)
   includedEvents                  Int      @default(0)
   includedAffiliates              Int      @default(0)
+  /// Emails the plan includes each month; 0 means no limit, like the zero limits of VendorUsageLimit.
+  includedEmails                  Int      @default(0)
   overageCreditCostCents          Int      @default(0)
   overflowWatchHourPriceCents     Int      @default(0)
   overflowEventUnitPriceCents     Int      @default(0)

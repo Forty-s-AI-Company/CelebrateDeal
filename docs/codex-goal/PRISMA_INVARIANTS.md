@@ -1649,3 +1649,16 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。不讀、不回填、不改寫既有資料；鎖是 `User`（SHARE ROW EXCLUSIVE，加 FK）與 `PlatformReferralAttribution`、`PlatformReferralCommission`（ACCESS EXCLUSIVE 到 COMMIT，兩張都是小表，CHECK 各掃一次）。套用前不需要唯讀檢查。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時：沒有折扣、所有新佣金回到推薦碼的 20%、不再有換方案佣金、個別約定不生效；已折扣而未付款的結帳照原本金額付款仍會成功，但重選同一方案時舊程式會視為金額不同而另開；以非 20% 比例記下的第一次付款佣金，付款通知若在回滾期間重送，舊程式會因比例不一致而拒絕那次重送（佣金與付款本身已完成，不受影響）。
 - 驗證：`src/lib/platform-referral-tier.db.test.ts`、`src/app/(app)/billing/plans/referral-discount.db.test.ts`、`src/app/actions/platform-referral-terms-actions.db.test.ts`（loopback 拋棄式 PostgreSQL 16，從空庫套用全部 migration）。
+
+## 2026-12-29 方案價格、額度、內含寄信，取消三項平台費用（A22-01）
+
+- `20261229100000_billing_plan_prices_and_emails`：forward-only，交易層級 `lock_timeout = 5s`。`BillingPlan` 新增 `includedEmails INTEGER NOT NULL DEFAULT 0`：每月內含寄信數，0 = 不限，和 `VendorUsageLimit` 的 0 相同。沒有新 model。這個 migration 本身不限制寄信。
+- 資料更新（依 `code`，`starter`／`growth`／`team-pro`／`beta-growth`）：月費、觀看、儲存、寄信；活動、推廣者、點數與超量單價不變。說明文字只在仍是原本 seed 文字時才換。
+- **所有**方案列（含 `staging-payuni-*` 與 Sandbox 測試方案）的 `paymentServiceFeeCents`、`transactionFeeRateBps`、`affiliateManagementFeeCents` 都是 0；測試方案的價格與額度不變。欄位保留，舊月結與舊帳單仍可重算、顯示。
+- `VendorUsageLimit` 是方案額度的複製：觀看與儲存上限各自比對，等於方案舊額度才換成新額度；不相等視為人工調整，不動。`revoked` 的列也同步，仍是 `revoked`。這一步在更新方案之前執行，因為要和舊額度比對。
+- 不動：`Invoice`、`Settlement`、`PaymentTransaction`、`VendorSubscription`。未付款的舊價格結帳保留原金額，商家再選同一方案時先確認新價格。
+- 不變量：`prisma/seed.ts` 的四個方案與這個 migration 的結果必須相同；`beta-growth` 的額度等於 `growth`（`GROWTH_PLAN_QUOTA`）。
+- 重跑結果相同：第二次沒有符合條件的列。鎖：先取 `BillingPlan` 的 ACCESS EXCLUSIVE（數列）到 COMMIT，再鎖要改的 `VendorUsageLimit` 列（每商家最多一列）。
+- 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算。
+- 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
+- 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
