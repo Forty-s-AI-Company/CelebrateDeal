@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomInt, randomUUID } from "node:crypto";
 
 /**
  * Synthetic PayUni for database tests (A21-02): locally signed UPP Notify
@@ -45,17 +45,38 @@ function requestedOrder(init: RequestInit | undefined) {
   return new URLSearchParams(plain).get("MerTradeNo")!;
 }
 
+/**
+ * The two shapes a PayUni trade number is tested with (A21-14): digits only,
+ * as in PayUni's own PHP SDK examples (19 and 20 digits), and letters with a
+ * long digit run. Both always hold a run that looks like a card number.
+ */
+export const SYNTHETIC_TRADE_NUMBER_KINDS = ["digits", "alphanumeric"] as const;
+export type SyntheticTradeNumberKind = (typeof SYNTHETIC_TRADE_NUMBER_KINDS)[number];
+
+export function syntheticTradeDigits(length: number) {
+  return Array.from({ length }, (_, index) => randomInt(index === 0 ? 1 : 0, 10)).join("");
+}
+
+export function syntheticTradeNumber(kind: SyntheticTradeNumberKind) {
+  return kind === "digits" ? syntheticTradeDigits(20) : `ST123456789012${randomUUID().slice(0, 8)}`;
+}
+
 /** The signed UPP Notify request PayUni sends for one trade (TradeStatus 1 paid, 2 failed). */
-export function payUniNotify(input: { orderNumber: string; tradeNo: string; amountCents: number; tradeStatus?: "1" | "2"; paymentType?: string }) {
+export function payUniNotify(input: {
+  orderNumber: string; tradeNo: string; amountCents: number; tradeStatus?: "1" | "2"; paymentType?: string;
+  /** The unsigned envelope Status, when something on the way changed it. */
+  outerStatus?: string;
+  source?: "notify" | "return";
+}) {
   const tradeStatus = input.tradeStatus ?? "1";
   const status = tradeStatus === "1" ? "SUCCESS" : "UNAPPROVED";
-  return new Request("https://app.example.test/api/webhooks/payments?provider=payuni&source=notify", {
+  return new Request(`https://app.example.test/api/webhooks/payments?provider=payuni&source=${input.source ?? "notify"}`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: signedBody({
       MerID: MERCHANT, Status: status, TradeStatus: tradeStatus, PaymentType: input.paymentType ?? "1",
       MerTradeNo: input.orderNumber, TradeNo: input.tradeNo, TradeAmt: input.amountCents / 100,
-    }, { Status: status }),
+    }, { Status: input.outerStatus ?? status }),
   });
 }
 

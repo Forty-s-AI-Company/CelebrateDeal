@@ -47,6 +47,18 @@ function alertTypeLabel(type: string) {
   return "影片服務對帳差異";
 }
 
+function alertSeverityLabel(severity: string) {
+  if (severity === "CRITICAL") return "嚴重";
+  if (severity === "WARNING") return "警告";
+  return severity;
+}
+
+/** The stored discrepancy message is English; only what is shown is translated. */
+function alertMessage(message: string) {
+  const minutes = /^Provider watch total differs from the internal ledger by (-?\d+) minute\(s\)\.$/u.exec(message)?.[1];
+  return minutes ? `影片服務的觀看分鐘數和系統帳目相差 ${minutes} 分鐘。` : message;
+}
+
 function currentMonthKey() {
   return new Date().toISOString().slice(0, 7);
 }
@@ -122,7 +134,7 @@ export default async function AdminStreamReconciliationPage({
           <FileCheck2 className="mt-0.5 text-primary" size={20} aria-hidden="true" />
           <div>
             <h2 className="text-lg font-semibold text-slate-950">匯入已去識別化的影片服務使用量證據</h2>
-            <p className="mt-1 text-sm text-slate-600">請勿貼上影片服務的原始資料、帳號 ID、API key、secret 或其他憑證；只匯入彙總分鐘數與報表摘要。</p>
+            <p className="mt-1 text-sm text-slate-600">請勿貼上影片服務的原始資料、帳號 ID、API 金鑰、密鑰或其他憑證；只匯入彙總分鐘數與報表摘要。</p>
           </div>
         </div>
         <form action={importStreamUsageReconciliationAction} className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -147,16 +159,16 @@ export default async function AdminStreamReconciliationPage({
             <input name="providerWatchMinutes" type="number" required min="0" step="1" inputMode="numeric" className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-            Storage minutes（選填）
+            儲存分鐘數（選填）
             <input name="providerStorageMinutes" type="number" min="0" step="1" inputMode="numeric" className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-            Captured at
+            資料擷取時間
             <input name="capturedAt" type="text" required placeholder="2026-08-01T00:00:00Z" pattern="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})" className={inputClassName} />
-            <span className="text-xs font-normal text-slate-500">ISO 8601，必須包含 `Z` 或時區 offset。</span>
+            <span className="text-xs font-normal text-slate-500">格式如 2026-08-01T00:00:00Z，結尾必須是 Z 或時區（例如 +08:00）。</span>
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
-            Source digest（SHA-256）
+            來源報表摘要碼（SHA-256）
             <input name="sourceDigest" required minLength={64} maxLength={64} pattern="[A-Fa-f0-9]{64}" spellCheck={false} autoComplete="off" className={inputClassName} />
           </label>
           <label className="grid gap-1.5 text-sm font-medium text-slate-700 xl:col-span-3">
@@ -179,10 +191,10 @@ export default async function AdminStreamReconciliationPage({
         {reconciliations.length === 0 ? (
           <div className="p-5"><EmptyState title="尚無對帳紀錄" description="尚未匯入任何已去識別化的影片服務使用量證據。" /></div>
         ) : (
-          <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="影片服務使用量對帳表格，可水平捲動">
+          <div className="relative overflow-x-auto" tabIndex={0} role="region" aria-label="影片服務使用量對帳表格，可水平捲動">
             <table className="w-full min-w-[1120px] text-sm">
               <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                <tr><th className="px-5 py-3">商家／月份</th><th className="px-5 py-3">影片服務</th><th className="px-5 py-3">分鐘（影片服務／系統帳目／差異）</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">Digest</th><th className="px-5 py-3">Captured／imported</th><th className="px-5 py-3">人工決策</th></tr>
+                <tr><th className="px-5 py-3">商家／月份</th><th className="px-5 py-3">影片服務</th><th className="px-5 py-3">分鐘（影片服務／系統帳目／差異）</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">摘要碼</th><th className="px-5 py-3">擷取／匯入時間</th><th className="px-5 py-3">人工決策</th></tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {reconciliations.map((item) => (
@@ -191,7 +203,7 @@ export default async function AdminStreamReconciliationPage({
                     <td className="px-5 py-4">{item.provider}</td>
                     <td className="px-5 py-4 tabular-nums">{item.providerWatchMinutes}／{item.internalWatchMinutes}／{item.differenceMinutes}</td>
                     <td className="px-5 py-4"><Badge tone={reconciliationTone(item.status)}>{statusLabel("finance", item.status)}</Badge>{item.resolution ? <span className="mt-1 block text-xs text-slate-500">{statusLabel("streamResolution", item.resolution)}</span> : null}</td>
-                    <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 digest 前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "管理員核對（非影片服務簽章）" : item.evidenceKind}</span></td>
+                    <td className="px-5 py-4 font-mono text-xs text-slate-600" title="SHA-256 摘要碼前 12 碼">{item.sourceDigest.slice(0, 12)}<span className="mt-1 block font-sans">{item.evidenceKind === "ADMIN_ATTESTED_DIGEST" ? "管理員核對（非影片服務簽章）" : item.evidenceKind}</span></td>
                     <td className="px-5 py-4 text-xs text-slate-600">{formatDateTime(item.capturedAt)}<span className="mt-1 block">匯入 {formatDateTime(item.createdAt)}</span></td>
                     <td className="px-5 py-4">
                       {item.status === "MISMATCH" ? (
@@ -204,7 +216,7 @@ export default async function AdminStreamReconciliationPage({
                           </select>
                           <label className="sr-only" htmlFor={`note-${item.id}`}>決策備註</label>
                           <textarea id={`note-${item.id}`} name="note" required minLength={10} maxLength={500} rows={3} placeholder="10–500 字人工覆核備註" className="rounded-md border border-border px-3 py-2 text-sm" />
-                          <FormSubmitButton confirmMessage="這項決策可能影響未鎖定月結的影片服務用量基準。確認已核對摘要雜湊與分鐘數？" pendingChildren="記錄中…" pendingMessage="正在記錄人工決策，請勿重複送出。" className="inline-flex h-9 items-center justify-center rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">記錄決策</FormSubmitButton>
+                          <FormSubmitButton confirmMessage="這項決策可能影響未鎖定月結的影片服務用量基準。確認已核對摘要碼與分鐘數？" pendingChildren="記錄中…" pendingMessage="正在記錄人工決策，請勿重複送出。" className="inline-flex h-9 items-center justify-center rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50">記錄決策</FormSubmitButton>
                         </form>
                       ) : <span className="text-xs text-slate-500">不需要處理</span>}
                     </td>
@@ -223,7 +235,7 @@ export default async function AdminStreamReconciliationPage({
         </div>
         {openAlerts.length === 0 ? <p className="mt-4 rounded-md bg-slate-50 px-3 py-3 text-sm text-slate-600">目前沒有開放中的配額或差異警示。</p> : (
           <ul className="mt-4 grid gap-3" aria-label="開放中的影片服務操作警示">
-            {openAlerts.map((alert) => <li key={alert.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"><div><p className="font-semibold text-slate-950">{alert.vendor.name} · {alertTypeLabel(alert.type)}</p><p className="mt-1 text-sm text-slate-700">{alert.message}</p><p className="mt-1 text-xs text-slate-500">{alert.monthKey} · {alert.provider ?? "內部使用量"} · 建立 {formatDateTime(alert.createdAt)}</p></div><Badge tone={alertTone(alert.severity)}>{alert.severity}</Badge></li>)}
+            {openAlerts.map((alert) => <li key={alert.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"><div><p className="font-semibold text-slate-950">{alert.vendor.name} · {alertTypeLabel(alert.type)}</p><p className="mt-1 text-sm text-slate-700">{alertMessage(alert.message)}</p><p className="mt-1 text-xs text-slate-500">{alert.monthKey} · {alert.provider ?? "內部使用量"} · 建立 {formatDateTime(alert.createdAt)}</p></div><Badge tone={alertTone(alert.severity)}>{alertSeverityLabel(alert.severity)}</Badge></li>)}
           </ul>
         )}
       </Card>

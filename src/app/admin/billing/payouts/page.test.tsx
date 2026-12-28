@@ -92,8 +92,8 @@ describe("/admin/billing/payouts route", () => {
     expect(html).toContain("標記已匯出");
     expect(html).toContain("標記已付款");
     expect(html).toContain("人工出款編號");
-    expect(html).toContain("標記 failed");
-    expect(html).toContain("標記 retry");
+    expect(html).toContain("標記匯款失敗");
+    expect(html).toContain("標記重試");
     expect(html).toContain("****3210");
     expect(html).not.toContain("1234567890");
     expect(html).not.toContain("收款戶名");

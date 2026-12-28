@@ -113,6 +113,19 @@ describe("/admin/billing/payouts/[id]/csv route", () => {
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
   });
 
+  it("gives no empty file when every waiting item is already in an earlier file (A21-04)", async () => {
+    const download = { id: "audit-1", actorId: "finance-2", createdAt: new Date("2026-07-04T00:00:00.000Z"), after: { items: [{ id: "item-1", attempt: 1 }] } };
+    mocks.auditLogFindMany.mockResolvedValue([download]);
+    // The operator's page already shows that download: there is nothing new to pay.
+    const current = planPayoutTransfer(batch.id, batch.items, [download]);
+    expect(current.needed).toEqual([]);
+
+    await expect(GET(new Request(`https://app.example.test/admin/billing/payouts/batch-1/csv?seen=${current.version}`), {
+      params: Promise.resolve({ id: batch.id }),
+    })).rejects.toThrow(/^redirect:\/admin\/billing\/payouts\?error=already_downloaded&batch=batch-1$/u);
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+
   it("does not query or mutate a batch when finance-admin authorization is denied", async () => {
     const denied = new Error("Forbidden");
     mocks.requireFinanceAdmin.mockRejectedValue(denied);

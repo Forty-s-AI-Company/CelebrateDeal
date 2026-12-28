@@ -57,6 +57,7 @@ import {
 } from "@/lib/inventory-reservations";
 import { releasePostPurchaseCreditForTerminalPayment } from "@/lib/post-purchase-credit-release";
 import {
+  closeUnnumberedCollection,
   MANUAL_RECONCILIATION_EVENT_TYPE,
   MANUAL_RECONCILIATION_STATUS,
   OVERSOLD_RECONCILIATION_REASON,
@@ -68,6 +69,7 @@ import {
   type PaymentOversoldMarker,
   type PaymentOversoldReleaseReason,
   resolveManualReconciliationForPaidTrade,
+  type UnnumberedCollectionClose,
   withoutManualReconciliationHold,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
@@ -93,6 +95,8 @@ export type PaymentWebhookExpectedScope = {
   paymentTransactionId: string;
   providerName: string;
   orderNumber: string;
+  /** A21-14: a provider query proved this paid trade is the order's only one, so this work item is about it. */
+  unnumberedCollection?: UnnumberedCollectionClose;
 };
 
 function metadataObject(value: unknown) {
@@ -1279,6 +1283,20 @@ function secondCaptureResult(transaction: PaymentTransaction) {
   };
 }
 
+/** Manual reconciliation events the booked trade settles; `payment` is the row as this attempt saved it. */
+async function closePaidTradeWorkItems(
+  tx: Prisma.TransactionClient,
+  payload: PaymentWebhookPayloadInput,
+  payment: Pick<PaymentTransaction, "id" | "vendorId" | "providerTradeNo">,
+  expectedScope: PaymentWebhookExpectedScope | undefined,
+) {
+  const providerTradeNo = payload.providerTradeNo ?? payment.providerTradeNo ?? undefined;
+  await resolveManualReconciliationForPaidTrade(tx, { provider: payload.provider, orderNumber: payload.orderNumber, providerTradeNo, resolvedByEventId: payload.eventId });
+  if (expectedScope?.unnumberedCollection) {
+    await closeUnnumberedCollection(tx, expectedScope.unnumberedCollection, { id: payment.id, vendorId: payment.vendorId, provider: payload.provider, providerTradeNo });
+  }
+}
+
 async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, event?: WebhookEvent, expectedScope?: PaymentWebhookExpectedScope) {
   const db = getDb();
   const { vendor, existingTransaction } = await resolveWebhookScope(payload);
@@ -1437,8 +1455,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
 
     // Product identity is trusted only from the server-created checkout
     // transaction. Provider metadata must never choose another tenant's stock.
-    if (payload.eventType === "paid" && nextStatus === "paid") await resolveManualReconciliationForPaidTrade(tx, { provider: payload.provider,
-      orderNumber: payload.orderNumber, providerTradeNo: payload.providerTradeNo ?? currentTransaction?.providerTradeNo ?? undefined, resolvedByEventId: payload.eventId });
+    if (payload.eventType === "paid" && nextStatus === "paid") await closePaidTradeWorkItems(tx, payload, savedTransaction, expectedScope);
     // A7 (R-08): a payment once recorded as oversold is never fulfilled or
     // re-stocked by any later paid event (steps E and F in applyLifecycleStock).
     const stock = await applyLifecycleStock(tx, {

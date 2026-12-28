@@ -58,7 +58,7 @@ vi.mock("@/lib/payment-providers/ecpay-like", () => ({
 }));
 
 import { HEAD, POST } from "@/app/api/webhooks/payments/route";
-import { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
+import { PaymentWebhookNotActionableError, PaymentWebhookUnreadableCollectionError } from "@/lib/payment-providers/types";
 import { MAX_JSON_BODY_BYTES } from "@/lib/api-security";
 
 function webhookRequest(providerQuery = "", headers?: HeadersInit, body = JSON.stringify({ eventId: "event-test" })) {
@@ -555,6 +555,39 @@ describe("payment webhook provider selection", () => {
     expect(payload).toEqual({ error: "Invalid payment webhook payload", code: "invalid_payload" });
     expect(JSON.stringify(payload)).not.toContain("provider-private-value");
     expect(JSON.stringify(mocks.writeAuditLog.mock.calls)).not.toContain("provider-private-value");
+  });
+
+  it("alerts once a day for one signed collection it cannot read, and still asks PayUni to redeliver (A21-14)", async () => {
+    vi.stubEnv("PAYMENT_PROVIDER", "payuni");
+    mocks.payUniVerifySignature.mockResolvedValue(true);
+    const send = async (tradeNo: string, source = "notify") => {
+      mocks.payUniNormalizePayload.mockRejectedValue(new PaymentWebhookUnreadableCollectionError("order_number_missing", { providerTradeNo: tradeNo }, "Missing PayUni order number."));
+      return POST(webhookRequest(`?provider=payuni&source=${source}`));
+    };
+    const [first, second] = ["10000000000000000001", "10000000000000000002"];
+
+    const response = await send(first);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Invalid payment webhook payload", code: "invalid_payload" });
+    expect(mocks.captureOperationalError).toHaveBeenCalledExactlyOnceWith(expect.any(Error), {
+      source: "payment_webhook", operation: "unreadable_collection", provider: "payuni", status: "order_number_missing", callbackSource: "notify",
+    }, { level: "error", fingerprint: ["payment-webhook-unreadable-collection", "payuni", "order_number_missing"] });
+    expect(mocks.auditSnapshot).toHaveBeenCalledWith({ errorCode: "invalid_payload", reason: "order_number_missing", providerTradeNo: first });
+    const lookup = () => (mocks.auditLogFindFirst.mock.lastCall![0] as { where: { targetId: string; action: string } }).where;
+    const { targetId } = lookup();
+    expect(lookup()).toMatchObject({ action: "payment_webhook_invalid", targetType: "PaymentWebhookResult", createdAt: { gte: expect.any(Date) } });
+    expect(mocks.writeAuditLog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: "payment_webhook_invalid", targetId }));
+
+    mocks.auditLogFindFirst.mockResolvedValue({ id: "audit-1" });
+    expect((await send(first)).status).toBe(400);
+    expect((await send(first, "return")).status).toBe(303);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(1);
+    expect(mocks.writeAuditLog).toHaveBeenCalledTimes(1);
+
+    mocks.auditLogFindFirst.mockResolvedValue(null);
+    expect((await send(second)).status).toBe(400);
+    expect(lookup().targetId).not.toBe(targetId);
+    expect(mocks.captureOperationalError).toHaveBeenCalledTimes(2);
   });
 
   const identifiers = { orderNumber: "CD-SYNTHETIC-001", providerTradeNo: "PAYUNI-SYNTHETIC-001", tradeStatus: "1", paymentType: "2" };

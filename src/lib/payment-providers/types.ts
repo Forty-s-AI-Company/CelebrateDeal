@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BillingPlan, PaymentTransaction, Product, Vendor } from "@prisma/client";
 import type { PaymentWebhookPayloadInput } from "@/lib/payment-providers/contract";
 import type { PaymentMethodSetupVerificationInput } from "@/lib/payment-method-reference";
@@ -200,8 +201,17 @@ export type PendingPaymentQueryResult =
     providerTradeNo?: string;
     tradeStatus?: string;
     paymentType?: string;
+    /** `multiple_trades` only: how many trades the provider has, and the first PENDING_QUERY_REPORTED_TRADES_MAX of them. */
+    reportedTrades?: PendingQueryReportedTrades;
     rawSnapshot: Record<string, string | number | boolean>;
   };
+
+export const PENDING_QUERY_REPORTED_TRADES_MAX = 10;
+export type PendingQueryReportedTrades = {
+  count: number;
+  /** Trade numbers as `paymentTradeReference` returns them. */
+  trades: Array<{ providerTradeNo: string | null; tradeStatus: string | null }>;
+};
 
 /** Safe-to-log categories only. Never attach provider payloads, URLs or secrets. */
 export type RefundFailureCategory = "authentication" | "request_contract" | "provider_response" | "network" | "unknown";
@@ -286,11 +296,14 @@ export type PaymentWebhookNotActionableReason = "trade_pending" | "payment_type_
    */
   | "trade_expired"
   /** Signed refund notice without a provider refund serial (CloseNo/RefundNo); never applied automatically. */
-  | "refund_reference_missing";
+  | "refund_reference_missing"
+  /** Signed paid card trade without a TradeNo: it cannot be booked, nor told apart from a booked trade (A21-14). */
+  | "trade_number_missing";
 
 /** Bounded provider identifiers only (order/trade numbers and status codes), never PII or card data. */
 export type PaymentWebhookCallbackIdentifiers = {
   orderNumber?: string;
+  /** As `paymentTradeReference` returns it. */
   providerTradeNo?: string;
   tradeStatus?: string;
   paymentType?: string;
@@ -298,9 +311,28 @@ export type PaymentWebhookCallbackIdentifiers = {
 
 const PAYMENT_WEBHOOK_IDENTIFIER = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * An order or trade number from the signed part of a callback. It names a
+ * trade, and PayUni's trade numbers are digits only (19 and 20 in its PHP SDK
+ * examples), so a long digit run is never a reason to drop it (A21-14).
+ */
 function boundedIdentifier(value: string | undefined) {
-  // Same card-number guard as the provider diagnostics: never keep a 12-19 digit run.
+  return value !== undefined && PAYMENT_WEBHOOK_IDENTIFIER.test(value) ? value : undefined;
+}
+
+/** A provider code, not an identifier. Same card-number guard as the provider diagnostics: never keep a 12-19 digit run. */
+function boundedCode(value: string | undefined) {
   return value !== undefined && PAYMENT_WEBHOOK_IDENTIFIER.test(value) && !/[0-9]{12,19}/.test(value) ? value : undefined;
+}
+
+/**
+ * The bounded form of a provider trade number: the number itself, or a digest
+ * when its format is unexpected, so two trades never look like one. Undefined
+ * only when the provider sent none. Compare two trade numbers in this form.
+ */
+export function paymentTradeReference(tradeNo: string | null | undefined) {
+  if (!tradeNo) return undefined;
+  return boundedIdentifier(tradeNo) ?? `sha256-${createHash("sha256").update(tradeNo).digest("hex")}`;
 }
 
 export class PaymentWebhookNotActionableError extends Error {
@@ -316,9 +348,9 @@ export class PaymentWebhookNotActionableError extends Error {
     this.name = "PaymentWebhookNotActionableError";
     this.identifiers = Object.fromEntries(Object.entries({
       orderNumber: boundedIdentifier(identifiers.orderNumber),
-      providerTradeNo: boundedIdentifier(identifiers.providerTradeNo),
-      tradeStatus: boundedIdentifier(identifiers.tradeStatus),
-      paymentType: boundedIdentifier(identifiers.paymentType),
+      providerTradeNo: paymentTradeReference(identifiers.providerTradeNo),
+      tradeStatus: boundedCode(identifiers.tradeStatus),
+      paymentType: boundedCode(identifiers.paymentType),
     }).filter(([, value]) => value !== undefined)) as PaymentWebhookCallbackIdentifiers;
   }
 
@@ -339,6 +371,27 @@ export class PaymentWebhookNotActionableError extends Error {
    */
   get holdsPaymentForReconciliation() {
     return this.requiresManualReconciliation && this.reason !== "trade_expired";
+  }
+}
+
+/**
+ * An authenticated callback that reports a completed collection but cannot be
+ * read further (no order number, or a malformed amount): it is refused, so the
+ * provider redelivers, and it must be alerted (A21-14).
+ */
+export class PaymentWebhookUnreadableCollectionError extends Error {
+  readonly identifiers: Pick<PaymentWebhookCallbackIdentifiers, "orderNumber" | "providerTradeNo">;
+
+  constructor(
+    public readonly problem: "order_number_missing" | "field_invalid",
+    identifiers: Pick<PaymentWebhookCallbackIdentifiers, "orderNumber" | "providerTradeNo">,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PaymentWebhookUnreadableCollectionError";
+    const orderNumber = boundedIdentifier(identifiers.orderNumber);
+    const providerTradeNo = paymentTradeReference(identifiers.providerTradeNo);
+    this.identifiers = { ...(orderNumber ? { orderNumber } : {}), ...(providerTradeNo ? { providerTradeNo } : {}) };
   }
 }
 

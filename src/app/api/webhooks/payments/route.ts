@@ -5,7 +5,7 @@ import { readTextBody } from "@/lib/api-security";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import { getPaymentProvider, type PaymentProviderAdapter } from "@/lib/payment-providers";
-import { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
+import { PaymentWebhookNotActionableError, PaymentWebhookUnreadableCollectionError } from "@/lib/payment-providers/types";
 import { buildPaymentWebhookDiagnostics } from "@/lib/payment-webhook-diagnostics";
 import { classifyPaymentWebhookFailure, paymentWebhookFailureMessage } from "@/lib/payment-webhook-errors";
 import { claimPaymentWebhookEvent, findOrCreatePaymentWebhookEvent, releaseFailedPaymentWebhookClaim } from "@/lib/payment-webhook-event-claim";
@@ -218,6 +218,7 @@ function platformPlanReturnFor(transaction: PayerReturnTransaction | null, provi
 // with any unsigned outer Status. Like the card-setup callback, one result of
 // one trade is audited once inside this window; the response never changes.
 const NOT_ACTIONABLE_ACTION = "payment_webhook_not_actionable";
+const INVALID_ACTION = "payment_webhook_invalid";
 const NOT_ACTIONABLE_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -233,14 +234,14 @@ function notActionableAuditTarget(providerId: string, outcome: "pending" | "alre
 }
 
 /** Uses the (targetType, targetId) audit index; any lookup failure records again. */
-async function notActionableRecentlyRecorded(target: ReturnType<typeof notActionableAuditTarget>, reason: string) {
+async function notActionableRecentlyRecorded(target: ReturnType<typeof notActionableAuditTarget>, reason: string, action = NOT_ACTIONABLE_ACTION) {
   if (!target.targetId) return false;
   try {
     return Boolean(await getDb().auditLog.findFirst({
       where: {
         targetType: target.targetType,
         targetId: target.targetId,
-        action: NOT_ACTIONABLE_ACTION,
+        action,
         createdAt: { gte: new Date(Date.now() - NOT_ACTIONABLE_DEDUP_WINDOW_MS) },
         // One reconciliation event can be refused for different reasons.
         after: { path: ["reason"], equals: reason },
@@ -351,6 +352,28 @@ async function notActionableResponse(requestUrl: URL, providerId: string, bodyBy
   return webhookResponse(requestUrl, 200, { ok: true, actionable: false, code }, platformPlanReturnFor(transaction, providerId), payerOutcome);
 }
 
+/**
+ * A21-14: a signed collection that cannot be read (no order number, or a
+ * malformed amount) is refused like any invalid payload, so PayUni redelivers
+ * it, but the money may be collected: it alerts once per trade and window.
+ */
+async function reportUnreadableCollection(requestUrl: URL, providerId: string, bodyBytes: number, error: PaymentWebhookUnreadableCollectionError) {
+  const key = [providerId, "unreadable_collection", error.problem, error.identifiers.orderNumber ?? "", error.identifiers.providerTradeNo ?? ""];
+  const target = { targetType: "PaymentWebhookResult", targetId: createHash("sha256").update(key.join("\u0000")).digest("hex").slice(0, 32) };
+  if (await notActionableRecentlyRecorded(target, error.problem, INVALID_ACTION)) return;
+  captureOperationalError(new Error("Signed payment webhook collection could not be read"), {
+    source: "payment_webhook", operation: "unreadable_collection", provider: providerId, status: error.problem,
+    callbackSource: classifyCallbackSource(requestUrl.searchParams),
+  }, { level: "error", fingerprint: ["payment-webhook-unreadable-collection", providerId, error.problem] });
+  await writeAuditLog({
+    actorLabel: `webhook:${providerId}`,
+    action: INVALID_ACTION,
+    ...target,
+    before: auditSnapshot({ providerId, bodyBytes }),
+    after: auditSnapshot({ errorCode: "invalid_payload", reason: error.problem, ...error.identifiers }),
+  });
+}
+
 export async function HEAD(request: Request) {
   const requestUrl = new URL(request.url);
   observeCallbackRequest(requestUrl, observedMethod(request.method), 405);
@@ -409,13 +432,17 @@ export async function POST(request: Request) {
     if (error instanceof PaymentWebhookNotActionableError) {
       return notActionableResponse(requestUrl, adapter.id, rawBody.length, error, diagnostics);
     }
-    await writeAuditLog({
-      actorLabel: `webhook:${adapter.id}`,
-      action: "payment_webhook_invalid",
-      targetType: "WebhookEvent",
-      before: auditSnapshot({ providerId: adapter.id, bodyBytes: rawBody.length }),
-      after: auditSnapshot({ errorCode: "invalid_payload" }),
-    });
+    if (error instanceof PaymentWebhookUnreadableCollectionError) {
+      await reportUnreadableCollection(requestUrl, adapter.id, rawBody.length, error);
+    } else {
+      await writeAuditLog({
+        actorLabel: `webhook:${adapter.id}`,
+        action: INVALID_ACTION,
+        targetType: "WebhookEvent",
+        before: auditSnapshot({ providerId: adapter.id, bodyBytes: rawBody.length }),
+        after: auditSnapshot({ errorCode: "invalid_payload" }),
+      });
+    }
     return webhookResponse(requestUrl, 400, { error: "Invalid payment webhook payload", code: "invalid_payload" });
   }
 

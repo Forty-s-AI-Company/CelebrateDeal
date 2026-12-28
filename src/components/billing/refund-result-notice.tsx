@@ -34,7 +34,7 @@ export function RefundResultNotice() {
         className="mb-6 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900"
       >
         {requiresReconciliation
-          ? "付款服務結果尚未確認。系統已保留退款 reservation 並停止重送，請使用該交易的退款終態對帳。"
+          ? "付款服務結果尚未確認。系統已保留這筆退款的預留紀錄並停止重送，請使用該交易的退款終態對帳。"
           : "此交易已完成退款，系統沒有再次送出退款請求。"}
       </p>
     );

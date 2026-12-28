@@ -199,7 +199,7 @@ async function handleResult(work: Work, result: PendingPaymentQueryResult, provi
     case "manual_reconciliation":
       return reviewOrRetry(work, {
         reason: result.reason, level: "error", hold: result.collectionReported, recordEvent: true,
-        providerTradeNo: result.providerTradeNo, tradeStatus: result.tradeStatus, paymentType: result.paymentType, rawSnapshot: result.rawSnapshot,
+        providerTradeNo: result.providerTradeNo, tradeStatus: result.tradeStatus, paymentType: result.paymentType, reportedTrades: result.reportedTrades, rawSnapshot: result.rawSnapshot,
       });
   }
 }

@@ -72,7 +72,7 @@
 - **分享碼進場不再同時送重設**：以前分享連結進場會同時送「直接進入」重設與點擊，誰後到誰生效，下線可能因此沒有業績。現在只送點擊；分享碼無效、被截斷或格式錯誤時由 `/api/affiliate-clicks` 清掉舊歸因。
 - **新的進場失敗時不留舊歸因**：按鈕已照新線索走，舊歸因 cookie 若還在，佣金會給上一位下線。所以點擊沒有成功（網路中斷、5xx、每 IP 每分鐘 300 次的限流）時 1 秒後重試一次，仍失敗就送「直接進入」重設；被拒絕（其他 4xx）直接送重設。`sourcePage` 指到已關閉的推廣頁、又沒有有效推廣碼時，伺服器同樣清掉舊歸因。**較晚送出的請求不影響較新的進場**：重試與失敗後的重設帶上「距離這次進場多久」（`x-celebratedeal-entry-age`，毫秒），歸因 cookie 的簽發時間比這次進場新時，伺服器不清除也不取代它。連重設都送不到（例如整段斷線）時舊 cookie 仍在。
 - **同一頁裡重開直播間**（結帳後回來）：線索只記在這一頁的記憶體，點擊帶 `resumed: true`；目前歸因已是同一位下線、同一頁、同一位推廣者時不重複記點擊。新的進場照常每次都記。
-- **在直播間裡報名**：分享碼已從網址移除，所以直播間送出的報名（同網站 Referer 是這場直播的 `/live/<slug>`）一律只看直播間自己的線索：先看網址上仍有的 `sourcePage`、`ref`，沒有才用簽章歸因 cookie 指到的這場直播點擊，由伺服器重新驗證後存成 `TeamLeadAttribution`；不看下線提示 cookie。Referer 只有 `/p/<slug>` 會被當成推廣頁網址；直播、報名表與一頁式網站的網址即使和某位下線的推廣頁同名也不算。別的頁面上的同一張表單不適用，因為那裡沒有「直接進入」重設。分享已停用時照常報名，只是沒有下線歸因。
+- **在直播間裡報名**：分享碼已從網址移除，所以直播間送出的報名（同網站 Referer 是這場直播的 `/live/<slug>`）一律只看直播間自己的線索：先看網址上仍有的 `sourcePage`、`ref`，沒有才用簽章歸因 cookie 指到的這場直播點擊，由伺服器重新驗證後存成 `TeamLeadAttribution`；不看下線提示 cookie。Referer 只有 `/p/<slug>` 會被當成推廣頁網址；直播、報名表與一頁式網站的網址即使和某位下線的推廣頁同名也不算。別的頁面上的同一張表單不適用，因為那裡沒有「直接進入」重設。分享已停用時照常報名，只是沒有下線歸因。在直播間裡報名也算一次進場：網址同時帶下線頁與外部推廣碼，報名後不帶任何線索回到直播間時，較早的那次點擊不再保留，推廣佣金算該下線（沒有回來、停在同一頁直接購買時，仍依該次點擊算給外部推廣者）。同一個 Email 在同一張表單、同一場直播重複報名，沿用第一次記下的下線與報名時間。
 - **頁面怎麼知道要不要問**：觀看頁在伺服器讀觀眾自己的簽章 cookie，只把「有報名歸因」「有點擊歸因」兩個是／否放進頁面（`partnerRecords`），不含下線或報名者的任何資料；沒有這些 cookie 或直播不屬於團隊時不查資料庫、也沒有這個欄位。上線自己帶來的觀眾（推廣者就是內容擁有者）不算。
 - **對應規則**：直播商品 → 該下線頁面的模板版本中 `productId` 相同的商品槽 → 下線的覆寫，一律經過 `resolveTeamFunnelProductSlot`。同一商品放在多個槽時，用 `displayOrder` 最小的有效覆寫。下線有多個頁面用同一場直播時，先看與分享來源同模板版本的，再看最近更新的。
 - **不能用的設定**：商品停用、售完、未確認交付、不能結帳（例如課程功能關閉），或連結不是安全的 http(s)。
@@ -983,6 +983,15 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **失敗後又付款成功（F-3）**：方案是 `payment_failed` 時照常開通；商家之後還選過不同的方案（不論那個選擇現在是什麼狀態）則照 F-1，重選同一個方案見上一項。入帳時會再查一次，涵蓋 A21-11 之前留下的舊資料。平台套用的封測方案（`beta-growth`）是平台給的，不算商家的選擇：商家先開始付款、管理員之後才套用封測方案時，付款照常開通並取代封測方案，舊付款已先被關閉時也一樣。
 - **帳單付款用不上（F-6）**：金額與帳單不同（`invoice_amount_mismatch`）、帳單已由另一筆付清（`invoice_already_paid`）或帳單不是可付款狀態（`invoice_not_payable`）：交易照記 `paid`，帳單不改，建立 `manual:invoice-payment:<交易 id>`。事件未結案前，商家不能再付這張帳單。之後不論從平台退款、退款對帳或收到退款通知，都不看也不改帳單。`failed` 通知不比對金額。
 - **同一訂單被扣兩次（F-4，方案、帳單、買家訂單都適用）**：交易已入帳且有 `providerTradeNo`，又收到不同 `TradeNo` 的已付款（回呼、補單查詢或重試用盡的恢復）：交易、訂單、庫存、佣金都不動，建立 `manual:duplicate-capture:<交易 id>:<新 TradeNo>`，回 200。這第二筆的退款通知也不會記到原交易；如果第二筆從沒被記錄過（付款通知遺失），這個退款通知會被拒絕（`order_ambiguous`，事件留在失敗清單並告警，由人工核對），付款、帳單、佣金與交易編號都不變。
+- **第二筆被拒收，或沒有交易編號（A21-14）**：付款方式不允許等被拒收的回呼，以已驗簽的 `TradeNo` 判斷是不是已入帳的那一筆。相同才算重複（回 `already_processed`、不留紀錄）；不同或缺編號一律建立 `manual:<TradeNo，缺編號時為 MerTradeNo>:<TradeStatus>:<PaymentType>` 並告警，`reconciliation` 記 `providerTradeNo`（這一筆）；建立當下付款已入帳時另記 `bookedProviderTradeNo`。事件比入帳早時沒有後者，所以詳細頁的「對應的付款」一律從付款讀目前已入帳的編號（綁定事件的商家），並提醒不要退那一筆。`TradeNo`、`MerTradeNo` 是交易識別碼，PayUni 的編號是 19～20 位純數字，**不可套用「像卡號就丟掉」的防護**；那個防護只用在代碼、自由文字與付款方式參照。比對兩個編號一律用 `paymentTradeReference`（`src/lib/payment-providers/types.ts`）。已收款但沒有 `TradeNo` 的信用卡通知（`trade_number_missing`）進人工對帳，不入帳。
+- **補單排程會查沒有編號的收款（A21-14 審查 MINOR-1）**：保留原因是 `trade_number_missing`、而且沒有其他被拒收的收款加入同一個保留時，`/api/jobs/payment-reconcile` 照樣查 PayUni；其他原因的保留照舊不查。
+  - 只有「剛好一筆已收款、金額等於交易紀錄」才入帳，走一般付款管線，並在**同一個 Serializable 交易**內以條件式更新結案那個事件（`closeUnnumberedCollection`，仍是待處理才改；稽核 `payment_webhook_manual_reconciliation_auto_closed` 記編號）。
+  - 其餘答案都不改付款、不套用失敗或逾期、不移除保留，所以不會提早釋放庫存；答案寫進同一個事件的 `reconciliation.providerQuery`，不另開事件。
+  - 查詢期間保留有變（財務結案，或又有一筆被拒收）時，**不論 PayUni 回什麼**，這次的答案都作廢（`hold_changed`），補單列維持 active，下次到期再依一般規則查；有收款但不能自動入帳時會另開 `manual:reconcile:…`，所以財務途中結案不會讓錢離開清單。最後一次查詢與 3 天視窗的清掃也一樣。
+  - 付款由別的路徑入帳時，這個事件維持待處理，由財務確認：一般付款通知先入帳、入帳失敗後由 webhook-retry 完成，或通知到達時付款已因庫存保留逾時變成 `expired`（這時沒有保留標記，補單照一般規則入帳）。
+  - 付款已是 `failed`，或補單列已結束（例如 PayUni 先前回答逾期）時不會再查。詳細頁會提醒財務不要先結案。
+- **自動結案只認同一張訂單的同一個編號（A21-14 審查 MINOR-4）**：`resolveManualReconciliationForPaidTrade` 除了事件鍵的前綴，還比對 `reconciliation.orderNumber` 與完整編號，因為 `LIKE` 的 `_` 會符合任何字元。
+- **多筆交易（`multiple_trades`）**：人工事件的 `reconciliation.reportedTrades` 記總筆數與前 10 筆的編號、狀態。
 - **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款（含逾時後由退款對帳記帳）後自動結案，部分退款維持開啟。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。平台退款還在等 PayUni 結果時，方案與帳單事項不能手動結案（`closeError=refund_in_progress`），退款對帳記帳後會自動結案；重複扣款事項不受限制，因為那筆退款與第二筆扣款無關。
 - **退掉沒開通的方案付款不影響用量額度**：有 marker 的方案付款全額退款時，只把那筆訂閱改成 `payment_refunded`，不建立也不修改 `VendorUsageLimit`（平台退款、退款對帳、退款通知都一樣）。所以沒有方案的商家、有啟用中方案的商家，封測方案的商家，以及只有額度紀錄的商家，直播都不受影響。
 - 回歸：`src/lib/platform-payment-states.db.test.ts`、`src/lib/platform-payment-retry.db.test.ts`、`src/lib/payment-pending-reconciliation.db.test.ts`；平台退款與退款對帳兩條路徑在 `src/lib/platform-refund-side-effects.db.test.ts`。
