@@ -143,8 +143,8 @@ function browser(room = "room") {
     },
     reset: async () => keep(await directEntry(post("/api/affiliate-attribution/direct-entry", {}))),
     holdRegistration: (submissionId: string) => void jar.set(FORM_SUBMISSION_CHAT_SESSION_COOKIE, createFormSubmissionChatSessionToken({ submissionId })),
-    openWatchLink: async (submissionId: string, target = { vendorId, liveId }) => keep(await watchLink(new Request(
-      `${ORIGIN}/api/live-watch-link?token=${encodeURIComponent(createLiveWatchLinkToken({ ...target, submissionId, sessionStartAt: new Date() }))}`, { headers: { cookie: cookieHeader() } },
+    openWatchLink: async (submissionId: string, target = { vendorId, liveId }, headers: Record<string, string> = {}) => keep(await watchLink(new Request(
+      `${ORIGIN}/api/live-watch-link?token=${encodeURIComponent(createLiveWatchLinkToken({ ...target, submissionId, sessionStartAt: new Date() }))}`, { headers: { cookie: cookieHeader(), ...headers } },
     ))),
     /** Enters or reloads the room; the same choices as useLivePartnerVisit. */
     async visit(clue: Clue = {}, { reloaded = false, resumed = false } = {}) {
@@ -523,6 +523,80 @@ describe("the newest entry with a clue keeps the affiliate commission", () => {
     await device.visit();
     expect(await device.press()).toBe(cal.productId);
     expect(await device.buy(cal.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("but a registration made after that link is the newer entry", async () => {
+    await db.product.update({ where: { id: bea.productId }, data: { inventory: 20 } });
+    const external = await outsider();
+    for (const clue of [{ referralCode: external.code }, { sourcePage: bea.pageSlug, referralCode: external.code }, viaShare(cal)]) {
+      const viewer = browser();
+      await viewer.visit(clue);
+      // Registers on bea's promo page through the real form route (after cal's link: on another device),
+      // verifies in this browser, then opens the room directly.
+      const { id } = await (clue.shareCode ? browser() : viewer).registerInRoom("", `/p/${bea.pageSlug}`);
+      await db.formSubmission.update({ where: { id }, data: { verificationStatus: "VERIFIED", verifiedAt: new Date() } });
+      viewer.holdRegistration(id);
+      await viewer.visit();
+      expect(await viewer.press()).toBe(bea.productId);
+      expect(await viewer.buy(bea.productId)).toEqual({ team: bea.membershipId, affiliate: bea.affiliateId, formSubmissionId: id });
+      // Another promoter's link after that registration is the newest entry again.
+      await viewer.visit({ referralCode: external.code });
+      await viewer.visit();
+      expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: external.id });
+    }
+  });
+
+  it("decides by the server's times, and for the registration when they are equal", async () => {
+    const external = await outsider();
+    const boughtWithClickAt = async (offsetMs: number) => {
+      const viewer = browser();
+      const registration = await register(onPage(bea));
+      viewer.holdRegistration(registration);
+      await viewer.visit({ referralCode: external.code });
+      const { attributedAt } = await db.teamLeadAttribution.findUniqueOrThrow({ where: { formSubmissionId: registration } });
+      const click = await db.affiliateClick.findFirstOrThrow({ where: { vendorId, liveId, affiliateId: external.id }, orderBy: { createdAt: "desc" } });
+      await db.affiliateClick.update({ where: { id: click.id }, data: { createdAt: new Date(attributedAt.getTime() + offsetMs) } });
+      await viewer.visit();
+      return (await viewer.buy(bea.productId)).affiliate;
+    };
+    expect(await boughtWithClickAt(-1)).toBe(bea.affiliateId);
+    expect(await boughtWithClickAt(0)).toBe(bea.affiliateId);
+    expect(await boughtWithClickAt(1)).toBe(external.id);
+  });
+
+  it("does not fall back to an older link when the registration's downline stopped counting", async () => {
+    const viewer = browser();
+    await viewer.visit({ referralCode: (await outsider()).code });
+    viewer.holdRegistration(await register(onPage(bea)));
+    await db.partnerFunnelPageShareSetting.update({ where: { pageId: bea.pageId }, data: { isEnabled: false } });
+    await viewer.visit();
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
+  });
+
+  it("also for another downline without an affiliate: nobody earns the commission, not the registration's downline", async () => {
+    await db.teamMembership.update({ where: { id: cal.membershipId }, data: { affiliateId: null } });
+    const viewer = browser();
+    viewer.holdRegistration(await register(onPage(bea)));
+    await viewer.visit(viaShare(cal));
+    const entry = viewer.jar.get(ATTRIBUTION_COOKIE);
+    expect(entry).toBeTruthy();
+    await viewer.visit();
+    expect(viewer.jar.get(ATTRIBUTION_COOKIE)).toBe(entry);
+    expect(await viewer.buy(bea.productId)).toMatchObject({ team: bea.membershipId, affiliate: null });
+  });
+
+  it("when a page only embeds or prefetches a personal link instead of opening it", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(cal));
+    const entry = viewer.jar.get(ATTRIBUTION_COOKIE);
+    const registration = await register(onPage(bea));
+    const notOpened: Record<string, string>[] = [{ "sec-fetch-dest": "image" }, { "sec-fetch-dest": "iframe" }, { "sec-fetch-dest": "document", "sec-purpose": "prefetch;prerender" }];
+    for (const headers of notOpened) {
+      await viewer.openWatchLink(registration, undefined, headers);
+      expect(viewer.jar.get(ATTRIBUTION_COOKIE)).toBe(entry);
+    }
+    await viewer.openWatchLink(registration, undefined, { "sec-fetch-dest": "document" });
+    expect(viewer.jar.has(ATTRIBUTION_COOKIE)).toBe(false);
   });
 
   it("but not once that promoter or link stopped counting", async () => {
