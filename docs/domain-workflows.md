@@ -627,12 +627,17 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 實作：`src/lib/platform-referral-payout.ts`。只記錄財務已在外部完成的轉帳，不會真的匯款。所有寫入都在呼叫端的 Serializable 交易內。
 
 - **月份要結束才能進批次**：以 UTC 月份判斷（`settlementMonthEnded`，和月結鎖定同一個函式），否則 `month_not_ended`。
-- **標記已出款會重新加總**：`markPlatformReferralPayoutPaid` 在同一交易內重加佣金帳目，和批次金額不同就拒絕（`ledger_changed`，「進批次後有退款或拒付…請先重算這筆」）。退款與拒付沖回時會讀推薦人該月的出款列（`readPayoutHoldingCommission`），所以同時發生時資料庫一定讓其中一筆重來，不會照舊金額付出去。
+- **標記已出款會重新加總**：`markPlatformReferralPayoutPaid` 在同一交易內重加佣金帳目，和批次金額不同就拒絕（`ledger_changed`，「進批次後有退款或拒付…請先重算這筆」）。退款與拒付沖回時會讀推薦人的所有出款列（`readPayoutHoldingCommission`；包含可能帶著這個月差額的之後月份，A22-05），所以同時發生時資料庫一定讓其中一筆重來，不會照舊金額付出去。
 - **重算這筆**：`recalculatePlatformReferralPayout` 只接受 `batched`；金額改成目前帳目淨額、離開批次回到 `pending`，原批次總額與筆數同步扣掉，下一次建批次再收進去。淨額為 0 時改成 `void` 並寫固定原因，不留在批次；之後那個月又有新佣金時會重新變成 `pending`。金額沒變就拒絕（`ledger_unchanged`）。
 - **同步整個月**：只略過金額對不上的那幾列，其他推薦人照常進批次。
 - **畫面與動作**：`/admin/billing/platform-referral-payouts` 有差額時，最上方列出「金額和佣金帳目不同的出款」；只有 `batched` 有「重算這筆」（`recalculatePlatformReferralPayoutAction`：財務 step-up、CSRF、表單只帶出款 id、稽核 `recalculate_platform_referral_payout`）。有差額的 `batched` 列在下方表格不顯示「記錄已付款／作廢」，要先重算。三個出款動作遇到交易衝突會整段重試，最多 3 次。建立批次的稽核紀錄會記下被略過的出款 id。
 - **差額清單**：`listPlatformReferralPayoutDifferences` 列出不是 `pending` 且和帳目不同的列。已出款之後才退款的也在這裡，差額是負數代表多付；**不會自動追回**，由財務人工處理。
-- 回歸：`src/lib/platform-referral-payout.db.test.ts`（部分／全額退款後拒絕出款、兩個方向的併發、重算、略過、差額、月份未結束）、`src/lib/platform-referral-payout.test.ts`。
+- **已付月份之後又補上佣金：差額併到下一個月付（A22-05，owner 2026-12-29）**：已付的出款列不改寫。建立某個月的批次時，`syncPlatformReferralPayoutsForMonth` 把這位推薦人更早的 `paid` 月份多出來、還沒被帶走的淨額，寫進該月出款的 `adjustmentAmountCents`（`finalAmountCents` ＝ 當月佣金＋補前期差額）；該月沒有佣金也會產生一筆。那個月已進批次或已付就輪到再下一個月；只往之後的月份帶，不會帶回更早的月份。畫面在金額下方顯示「含補前期差額」。
+  - **同一筆只付一次**：不另存差額來自哪個月，每次以推薦人為單位計算（`payoutPositionsSql`）：「已付月份多出來的總和」減「所有未作廢出款（含 `pending`、`batched`）的 `adjustmentAmountCents` 總和」，先抵最早的月份。兩個批次同時執行時各自讀到對方要寫的列，PostgreSQL 會中止其中一個再重跑。寫入一定要在 Serializable 交易內。
+  - **帶走之後該佣金又被退款**：出款還在批次裡就拒絕標記已付款（`ledger_changed`），重算後只留下仍有效的差額；已經付出去則列在差額清單（那筆出款的負數差額），人工處理。這時之後新補上的佣金會先和這筆多付的差額相抵，抵完才再往後帶。
+  - **付多的月份不會從之後的出款扣**：維持上一條「不自動追回」的規則，也不和其他月份的正數差額互抵。
+  - **作廢出款只取消當月佣金**：帶進來的前期差額不沖回，會再併入之後的月份；要取消那部分，處理原本那筆佣金的退款或拒付。已作廢的月份之後又有新佣金仍只列在差額清單，不會自動併入。
+- 回歸：`src/lib/platform-referral-payout.db.test.ts`（部分／全額退款後拒絕出款、兩個方向的併發、重算、略過、差額、月份未結束、差額併月與併發）、`src/lib/platform-referral-payout.test.ts`。
 
 ### 平台推薦：只停一家被推薦商家（2026-12-23，獨立複查 A8）
 

@@ -245,7 +245,7 @@ function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] 
                     <FormSubmitButton pendingChildren="重算中…" pendingMessage="正在依目前的佣金帳目重算這筆出款，請勿重複送出。" confirmMessage={`確認重算 ${row.ownerName} ${row.monthKey} 的出款？金額會從 ${formatCurrency(row.payoutAmountCents)} 改成 ${formatCurrency(row.ledgerAmountCents)}，並移出目前的批次。${row.ledgerAmountCents > 0 ? "下次建立批次時會再收進去。" : "因為已沒有應付金額，這筆會直接結案。"}`} className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">重算這筆</FormSubmitButton>
                   </form>
                 ) : row.status === "paid" ? (
-                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金，這筆還沒付。系統不會自動補付，請人工處理。"
+                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金。差額會併入下一個還沒進批次的月份。"
                 ) : "已作廢，之後又有新佣金。系統不會自動補付，請人工確認。"}
               </td>
             </tr>
@@ -357,7 +357,7 @@ export default async function AdminPlatformReferralPayoutsPage({
                 <tr key={payout.id} className="align-top hover:bg-slate-50/70">
                   <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.monthKey}</p><p className="mt-1 text-xs text-slate-500">{formatDateTime(payout.createdAt)}</p></td>
                   <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.owner.name}</p><p className="mt-1 text-xs text-slate-500">{payout.owner.email}</p></td>
-                  <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</td>
+                  <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}{payout.adjustmentAmountCents > 0 ? <p className="mt-1 text-xs font-normal text-slate-500">含補前期差額 {formatCurrency(payout.adjustmentAmountCents)}</p> : null}</td>
                   <td className="px-5 py-4 text-slate-500">{payout.payoutBatch?.batchNumber ?? "-"}</td>
                   <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}</td>

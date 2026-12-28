@@ -4,6 +4,7 @@ import { settlementMonthEnded } from "@/lib/settlement-period";
 
 export type PlatformReferralPayoutDb = Pick<
   Prisma.TransactionClient,
+  | "$queryRaw"
   | "platformReferralAttribution"
   | "platformReferralCommission"
   | "platformReferralCommissionLedgerEntry"
@@ -30,14 +31,15 @@ type PlatformReferralPayoutPeriod = {
   monthKey: string;
 };
 
-function payoutAmounts(amountCents: number) {
-  if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
+/** `carriedCents`: late commission of earlier paid months, paid with this month (A22-05). */
+function payoutAmounts(amountCents: number, carriedCents = 0) {
+  if (![amountCents, carriedCents].every((cents) => Number.isSafeInteger(cents) && cents >= 0)) {
     throw new PlatformReferralPayoutMutationConflict("平台推薦 payout 淨額不可為負數或非整數。");
   }
   return {
     commissionAmountCents: amountCents,
-    adjustmentAmountCents: 0,
-    finalAmountCents: amountCents,
+    adjustmentAmountCents: carriedCents,
+    finalAmountCents: amountCents + carriedCents,
   };
 }
 
@@ -80,9 +82,86 @@ export async function platformReferralPayoutBalance(
   return payoutAmounts(await ownerBalance(db, { ownerUserId, monthKey })).finalAmountCents;
 }
 
-/** What a payout that is no longer pending should add up to in the ledger: voiding reversed it all. */
-function settledLedgerCents(payout: { status: string; finalAmountCents: number }) {
-  return payout.status === "void" ? 0 : payout.finalAmountCents;
+/** What the month's own ledger should add up to once its payout is no longer pending: voiding reversed it all. */
+function settledLedgerCents(payout: { status: string; commissionAmountCents: number }) {
+  return payout.status === "void" ? 0 : payout.commissionAmountCents;
+}
+
+/**
+ * A22-05: a paid month that earned more commission afterwards ("late") is
+ * never rewritten; the extra is paid with a later month of the same referrer,
+ * as that payout's `adjustmentAmountCents` ("carried"). Which month a carried
+ * amount came from is not stored, so both sides are matched per referrer:
+ *
+ * - late: ledger minus the paid commission amount, paid months only, never
+ *   below 0. A month paid too much stays its own negative difference and is
+ *   not deducted from anything.
+ * - carried: every payout's adjustment except a voided one, so one that is
+ *   only pending or batched already reserves its amount. That is what stops a
+ *   late amount from being paid twice.
+ * - `lateOpenCents`: late and not carried yet; carried amounts settle the
+ *   oldest late month first.
+ * - `overCarriedCents`: carried, but a refund took the late commission back
+ *   since. Put on the payouts that can still be corrected first (pending,
+ *   batched), then on the newest paid one.
+ *
+ * `refreshMonthKey` leaves that month's own adjustment out, for the sync that
+ * is about to replace it. Must run in the caller's Serializable transaction
+ * when its result is written: two payouts reserving at the same time each read
+ * the other's row, so PostgreSQL aborts one of them.
+ */
+function payoutPositionsSql(filter: { ownerUserId?: string; refreshMonthKey?: string }) {
+  const owner = filter.ownerUserId === undefined ? Prisma.empty : Prisma.sql`WHERE payout."ownerUserId" = ${filter.ownerUserId}`;
+  const refreshed = filter.refreshMonthKey === undefined ? Prisma.empty : Prisma.sql`OR payout."monthKey" = ${filter.refreshMonthKey}`;
+  return Prisma.sql`
+    WITH "base" AS (
+      SELECT payout."id", payout."ownerUserId", payout."monthKey", payout."status", payout."commissionAmountCents", ledger."ledgerCents",
+        CASE WHEN payout."status" = 'void' ${refreshed} THEN 0 ELSE payout."adjustmentAmountCents" END AS "carriedCents",
+        CASE WHEN payout."status" = 'paid' THEN GREATEST(ledger."ledgerCents" - payout."commissionAmountCents", 0) ELSE 0 END AS "lateCents"
+      FROM "PlatformReferralPayout" payout
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(SUM(entry."amountCents"), 0)::bigint AS "ledgerCents"
+        FROM "PlatformReferralCommission" commission
+        JOIN "PlatformReferralCommissionLedgerEntry" entry ON entry."platformReferralCommissionId" = commission."id"
+        WHERE commission."ownerUserId" = payout."ownerUserId" AND commission."monthKey" = payout."monthKey"
+      ) ledger
+      ${owner}
+    ), "running" AS (
+      SELECT "base".*,
+        SUM("lateCents") OVER (PARTITION BY "ownerUserId" ORDER BY "monthKey") AS "lateThrough",
+        SUM("lateCents") OVER (PARTITION BY "ownerUserId") AS "lateTotal",
+        SUM("carriedCents") OVER (PARTITION BY "ownerUserId") AS "carriedTotal",
+        SUM("carriedCents") OVER (
+          PARTITION BY "ownerUserId"
+          ORDER BY CASE "status" WHEN 'pending' THEN 0 WHEN 'batched' THEN 1 ELSE 2 END, "monthKey" DESC
+        ) AS "carriedThrough"
+      FROM "base"
+    ), "position" AS (
+      SELECT "running".*,
+        LEAST("lateCents", GREATEST("lateThrough" - "carriedTotal", 0)) AS "lateOpenCents",
+        LEAST("carriedCents", GREATEST("carriedTotal" - "lateTotal" - ("carriedThrough" - "carriedCents"), 0)) AS "overCarriedCents"
+      FROM "running"
+    )`;
+}
+
+/** Late commission of months before `monthKey` that no other payout carries, per referrer with any. */
+async function openLateCommissionByOwner(db: Pick<PlatformReferralPayoutDb, "$queryRaw">, monthKey: string) {
+  const rows = await db.$queryRaw<Array<{ ownerUserId: string; amountCents: bigint }>>(Prisma.sql`
+    ${payoutPositionsSql({ refreshMonthKey: monthKey })}
+    SELECT "ownerUserId", SUM("lateOpenCents")::bigint AS "amountCents" FROM "position"
+    WHERE "monthKey" < ${monthKey} GROUP BY "ownerUserId" HAVING SUM("lateOpenCents") > 0
+  `);
+  return new Map(rows.map((row) => [row.ownerUserId, Number(row.amountCents)]));
+}
+
+/** How much of this payout's carried amount has no late commission behind it any more. */
+async function overCarriedCents(db: Pick<PlatformReferralPayoutDb, "$queryRaw">, payout: { id: string; ownerUserId: string; adjustmentAmountCents: number }) {
+  if (payout.adjustmentAmountCents === 0) return 0;
+  const [row] = await db.$queryRaw<Array<{ amountCents: bigint }>>(Prisma.sql`
+    ${payoutPositionsSql({ ownerUserId: payout.ownerUserId })}
+    SELECT "overCarriedCents"::bigint AS "amountCents" FROM "position" WHERE "id" = ${payout.id}
+  `);
+  return Number(row?.amountCents ?? 0);
 }
 
 /**
@@ -99,7 +178,8 @@ function closedWithNothingLeft(payout: { status: string; finalAmountCents: numbe
  * ledger entries. A batched, paid or voided row whose ledger changed since is
  * left alone and left out of the result (A21-03), so one referrer never blocks
  * the month's other referrers; `listPlatformReferralPayoutDifferences` names
- * those rows.
+ * those rows. Late commission of earlier paid months is added to the
+ * referrer's row, which is created for it when the month earned nothing (A22-05).
  */
 export async function syncPlatformReferralPayoutsForMonth(
   db: PlatformReferralPayoutDb,
@@ -111,17 +191,20 @@ export async function syncPlatformReferralPayoutsForMonth(
     select: { ownerUserId: true },
     distinct: ["ownerUserId"],
   });
+  const carried = await openLateCommissionByOwner(db, monthKey);
+  // A pending row may hold a carried amount only, without a commission of its month.
+  const pending = await db.platformReferralPayout.findMany({ where: { monthKey, status: "pending" }, select: { ownerUserId: true } });
   const synced = [];
-  for (const owner of owners) {
-    const amountCents = await platformReferralPayoutBalance(db, { ownerUserId: owner.ownerUserId, monthKey });
+  for (const ownerUserId of new Set([...owners.map((owner) => owner.ownerUserId), ...pending.map((payout) => payout.ownerUserId), ...carried.keys()])) {
+    const amountCents = await platformReferralPayoutBalance(db, { ownerUserId, monthKey });
     const existing = await db.platformReferralPayout.findUnique({
-      where: { ownerUserId_monthKey: { ownerUserId: owner.ownerUserId, monthKey } },
+      where: { ownerUserId_monthKey: { ownerUserId, monthKey } },
     });
-    if (!existing && amountCents === 0) continue;
+    const amounts = payoutAmounts(amountCents, carried.get(ownerUserId));
+    if (!existing && amounts.finalAmountCents === 0) continue;
 
-    const amounts = payoutAmounts(amountCents);
     if (existing) {
-      const reopens = closedWithNothingLeft(existing) && amountCents > 0;
+      const reopens = closedWithNothingLeft(existing) && amounts.finalAmountCents > 0;
       if (existing.status !== "pending" && !reopens) {
         if (settledLedgerCents(existing) === amountCents) synced.push(existing);
         continue;
@@ -137,7 +220,7 @@ export async function syncPlatformReferralPayoutsForMonth(
 
     synced.push(await db.platformReferralPayout.create({
       data: {
-        ownerUserId: owner.ownerUserId,
+        ownerUserId,
         monthKey,
         ...amounts,
         status: "pending",
@@ -157,9 +240,13 @@ export type PlatformReferralPayoutDifference = {
   payoutBatchId: string | null;
   /** The amount the payout was batched, paid or closed with. */
   payoutAmountCents: number;
-  /** What the commission ledger adds up to now. */
+  /** What the payout should be now: the commission ledger plus what it carries for earlier months. */
   ledgerAmountCents: number;
-  /** Ledger minus payout: negative on a paid row means the referrer was paid too much. */
+  /**
+   * That amount minus the payout. Negative on a paid row: the referrer was
+   * paid too much. Positive on a paid row: late commission that no later
+   * payout carries yet (A22-05).
+   */
   differenceCents: number;
 };
 
@@ -174,26 +261,28 @@ export async function listPlatformReferralPayoutDifferences(
   input: { monthKey?: string; limit?: number } = {},
 ): Promise<PlatformReferralPayoutDifference[]> {
   const month = input.monthKey === undefined ? Prisma.empty : Prisma.sql`AND payout."monthKey" = ${validMonthKey(input.monthKey)}`;
-  const rows = await db.$queryRaw<Array<Omit<PlatformReferralPayoutDifference, "ledgerAmountCents" | "differenceCents"> & { ledgerAmountCents: bigint }>>(Prisma.sql`
+  const rows = await db.$queryRaw<Array<Omit<PlatformReferralPayoutDifference, "ledgerAmountCents" | "differenceCents"> & { differenceCents: bigint }>>(Prisma.sql`
+    ${payoutPositionsSql({})}, "difference" AS (
+      SELECT "id", (CASE
+        WHEN "status" = 'void' THEN "ledgerCents"
+        WHEN "lateCents" > 0 THEN "lateOpenCents"
+        ELSE "ledgerCents" - "commissionAmountCents"
+      END - "overCarriedCents")::bigint AS "differenceCents"
+      FROM "position"
+    )
     SELECT payout."id" AS "payoutId", payout."ownerUserId", owner."name" AS "ownerName", owner."email" AS "ownerEmail",
       payout."monthKey", payout."status", payout."payoutBatchId", payout."finalAmountCents" AS "payoutAmountCents",
-      ledger."amountCents" AS "ledgerAmountCents"
-    FROM "PlatformReferralPayout" payout
+      difference."differenceCents"
+    FROM "difference" difference
+    JOIN "PlatformReferralPayout" payout ON payout."id" = difference."id"
     JOIN "User" owner ON owner."id" = payout."ownerUserId"
-    CROSS JOIN LATERAL (
-      SELECT COALESCE(SUM(entry."amountCents"), 0)::bigint AS "amountCents"
-      FROM "PlatformReferralCommission" commission
-      JOIN "PlatformReferralCommissionLedgerEntry" entry ON entry."platformReferralCommissionId" = commission."id"
-      WHERE commission."ownerUserId" = payout."ownerUserId" AND commission."monthKey" = payout."monthKey"
-    ) ledger
-    WHERE payout."status" <> 'pending' ${month}
-      AND ledger."amountCents" <> CASE WHEN payout."status" = 'void' THEN 0 ELSE payout."finalAmountCents" END
+    WHERE payout."status" <> 'pending' AND difference."differenceCents" <> 0 ${month}
     ORDER BY payout."monthKey" DESC, payout."id"
     LIMIT ${input.limit ?? 200}
   `);
   return rows.map((row) => {
-    const ledgerAmountCents = Number(row.ledgerAmountCents);
-    return { ...row, ledgerAmountCents, differenceCents: ledgerAmountCents - settledLedgerCents({ status: row.status, finalAmountCents: row.payoutAmountCents }) };
+    const differenceCents = Number(row.differenceCents);
+    return { ...row, differenceCents, ledgerAmountCents: (row.status === "void" ? 0 : row.payoutAmountCents) + differenceCents };
   });
 }
 
@@ -263,7 +352,8 @@ export async function markPlatformReferralPayoutPaid(
   if (payout.finalAmountCents <= 0 || payout.finalAmountCents !== payout.commissionAmountCents + payout.adjustmentAmountCents) {
     throw new PlatformReferralPayoutMutationConflict("平台推薦 payout 金額不一致。");
   }
-  if (await platformReferralPayoutBalance(db, payout) !== payout.finalAmountCents) {
+  // What it carries for earlier months is checked too: a refund there may have taken it back (A22-05).
+  if (await platformReferralPayoutBalance(db, payout) - await overCarriedCents(db, payout) !== payout.commissionAmountCents) {
     throw new PlatformReferralPayoutMutationConflict(LEDGER_CHANGED_MESSAGE, "ledger_changed");
   }
   const claim = await db.platformReferralPayout.updateMany({
@@ -288,7 +378,7 @@ export async function recalculatePlatformReferralPayout(db: PlatformReferralPayo
   if (payout.status !== "batched" || !payout.payoutBatchId) {
     throw new PlatformReferralPayoutMutationConflict("只有已進批次、尚未出款的平台推薦 payout 可以重算。");
   }
-  const amounts = payoutAmounts(await ownerBalance(db, payout));
+  const amounts = payoutAmounts(await ownerBalance(db, payout), payout.adjustmentAmountCents - await overCarriedCents(db, payout));
   if (amounts.finalAmountCents === payout.finalAmountCents) {
     throw new PlatformReferralPayoutMutationConflict("出款金額和目前的佣金帳目相同，不需要重算。", "ledger_unchanged");
   }
@@ -312,7 +402,11 @@ export async function recalculatePlatformReferralPayout(db: PlatformReferralPayo
   return { before: payout, payout: await db.platformReferralPayout.findUniqueOrThrow({ where: { id: payout.id } }) };
 }
 
-/** Voids a local batched payout and appends a negative reversal for each commission balance. */
+/**
+ * Voids a local batched payout and appends a negative reversal for each
+ * commission balance of its month. An amount it carried for earlier months is
+ * not reversed: it is still owed and goes to a later month again (A22-05).
+ */
 export async function voidPlatformReferralPayout(
   db: PlatformReferralPayoutDb,
   input: { payoutId: string; reason: string; occurredAt: Date },

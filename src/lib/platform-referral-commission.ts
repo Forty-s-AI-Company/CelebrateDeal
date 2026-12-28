@@ -32,7 +32,7 @@ export type PlatformReferralCommissionDb = Pick<
 export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb;
 
 /**
- * A refund or dispute also reads the referrer's payout of that month (see
+ * A refund or dispute also reads the referrer's payouts (see
  * readPayoutHoldingCommission), and may give the month to another plan payment
  * of the vendor (accrueRemainingPlanPayment).
  */
@@ -613,9 +613,10 @@ export async function accruePlatformReferralRenewalCommission(
 }
 
 /**
- * A21-03: reads the referrer's payout that adds up this commission's month, in
- * the transaction that reverses the commission. Marking that payout paid reads
- * the same ledger and writes the same payout row, so under Serializable the
+ * A21-03: reads the referrer's payouts in the transaction that reverses the
+ * commission: the one that adds up its month, and the later ones, which may
+ * carry late commission of this month (A22-05). Marking such a payout paid
+ * reads the same ledger and writes a row read here, so under Serializable the
  * two can never both commit from the state before the other: one of them
  * aborts, and its retry sees the new ledger or the paid payout. Nothing is
  * written to the payout here; finance recalculates it
@@ -623,10 +624,10 @@ export async function accruePlatformReferralRenewalCommission(
  */
 async function readPayoutHoldingCommission(
   db: PlatformReferralReversalDb,
-  commission: { ownerUserId: string; monthKey: string },
+  commission: { ownerUserId: string },
 ) {
-  await db.platformReferralPayout.findUnique({
-    where: { ownerUserId_monthKey: { ownerUserId: commission.ownerUserId, monthKey: commission.monthKey } },
+  await db.platformReferralPayout.findMany({
+    where: { ownerUserId: commission.ownerUserId },
     select: { id: true, status: true },
   });
 }

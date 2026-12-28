@@ -13,9 +13,11 @@ const mocks = vi.hoisted(() => ({
   batchFindUnique: vi.fn(),
   batchCreate: vi.fn(),
   batchFindUniqueOrThrow: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
 const db = {
+  $queryRaw: mocks.queryRaw,
   platformReferralCommission: { findMany: mocks.commissionFindMany },
   platformReferralCommissionLedgerEntry: {
     aggregate: mocks.commissionLedgerAggregate,
@@ -64,6 +66,8 @@ beforeEach(() => {
   mocks.commissionLedgerFindUnique.mockResolvedValue(null);
   mocks.commissionLedgerCreate.mockResolvedValue({ id: "ledger-reversal-1", amountCents: -1_000 });
   mocks.payoutFindUnique.mockResolvedValue(null);
+  mocks.payoutFindMany.mockResolvedValue([]);
+  mocks.queryRaw.mockResolvedValue([]);
   mocks.payoutCreate.mockResolvedValue(basePayout);
   mocks.payoutUpdateMany.mockResolvedValue({ count: 1 });
   mocks.payoutFindUniqueOrThrow.mockResolvedValue(basePayout);
