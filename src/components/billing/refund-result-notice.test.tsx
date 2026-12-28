@@ -58,7 +58,7 @@ describe("RefundResultNotice", () => {
 
     expect(html).toContain('role="alert"');
     expect(html).toContain('data-testid="billing-refund-reconciliation-required"');
-    expect(html).toContain("系統已保留退款 reservation 並停止重送");
+    expect(html).toContain("系統已保留這筆退款的預留紀錄並停止重送");
     expect(html).toContain("退款終態對帳");
   });
 

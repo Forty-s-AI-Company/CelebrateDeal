@@ -79,6 +79,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   platform_payment_closed_unpaid: "關閉未完成的方案或帳單付款",
   product_inventory_negative_reset: "庫存負數歸零（資料修正）",
   payment_webhook_manual_reconciliation_closed: "人工對帳結案",
+  payment_webhook_manual_reconciliation_auto_closed: "人工對帳由系統查詢後結案",
   payment_webhook_manual_reconciliation_reopened: "人工對帳重新開啟",
   inventory_hold_backlog_alerted: "保留庫存堆積，已送出告警",
   inventory_hold_backlog_cleared: "保留庫存堆積已解除",
@@ -145,6 +146,14 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   email_delivery_sent: "寄出信件",
   email_delivery_requeued: "重新排入寄送",
   email_delivery_retry_rejected_stale: "拒絕重寄過期信件",
+  // 金流通知、月結與出款
+  payment_webhook_paid: "付款通知：已付款",
+  payment_webhook_exhausted_recovery_requested: "申請重新入帳",
+  payment_webhook_exhausted_recovered: "重新入帳成功",
+  payment_webhook_exhausted_recovery_failed: "重新入帳失敗",
+  payment_webhook_exhausted_recovery_post_commit_failed: "重新入帳後續步驟失敗",
+  webhook_retry_failed: "系統通知重試失敗",
+  webhook_retry_exhausted: "系統通知重試已用盡",
   // 團隊
   create_sales_team: "建立銷售團隊",
   add_team_member: "新增團隊成員",

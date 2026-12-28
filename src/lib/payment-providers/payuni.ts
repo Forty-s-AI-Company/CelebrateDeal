@@ -14,6 +14,9 @@ import {
   PaymentMethodSetupMalformedPayloadError,
   PaymentMethodSetupProviderResultError,
   PaymentWebhookNotActionableError,
+  PaymentWebhookUnreadableCollectionError,
+  paymentTradeReference,
+  PENDING_QUERY_REPORTED_TRADES_MAX,
   type PaymentWebhookNotActionableReason,
   type PaymentMethodReferenceRevocationInput,
   type PaymentMethodSetupProviderDiagnostics,
@@ -23,6 +26,7 @@ import {
   type PendingPaymentManualReason,
   type PendingPaymentQueryInput,
   type PendingPaymentQueryResult,
+  type PendingQueryReportedTrades,
   type RefundPaymentInput,
   type QueryPaymentInput,
 } from "@/lib/payment-providers/types";
@@ -106,8 +110,8 @@ const PAYUNI_PAYABLE_PAYMENT_TYPES = new Set(["1"]);
 
 /**
  * Decides a signed UPP 2.0 payment callback. Only signed Status=SUCCESS with
- * TradeStatus=1 and an allowlisted PaymentType is paid, and the unsigned outer
- * Status must agree. Failed/cancelled are failed; issued, awaiting
+ * TradeStatus=1, an allowlisted PaymentType and a TradeNo is paid, and the
+ * unsigned outer Status must agree. Failed/cancelled are failed; issued, awaiting
  * confirmation and unpaid change nothing; an unmapped code goes to manual
  * reconciliation; a malformed one fails closed.
  */
@@ -141,7 +145,28 @@ function payUniUppEventType(envelope: Record<string, unknown>, payload: Record<s
     throw notActionable("payment_type_not_allowed");
   }
   if (optionalPayloadText(envelope.Status) !== "SUCCESS") throw notActionable("outer_status_mismatch");
+  // The money was collected, but a payment is booked by its trade number.
+  if (!optionalPayloadText(payload.TradeNo)) throw notActionable("trade_number_missing");
   return "paid";
+}
+
+/**
+ * A21-14: a paid callback that cannot be booked because a signed field is
+ * missing or malformed is refused with its own error, so the route can alert:
+ * the money was collected. The checks are normalizePayload's own.
+ */
+function assertReadableCollection(payload: Record<string, unknown>) {
+  const orderNumber = optionalPayloadText(payload.MerTradeNo ?? payload.OrderNo ?? payload.orderNumber);
+  const refuse = (problem: PaymentWebhookUnreadableCollectionError["problem"], message: string) =>
+    new PaymentWebhookUnreadableCollectionError(problem, { orderNumber, providerTradeNo: optionalPayloadText(payload.TradeNo) }, message);
+  if (!orderNumber) throw refuse("order_number_missing", "Missing PayUni order number.");
+  if (!queryAmountCents(payload.Amount ?? payload.TradeAmt)) throw refuse("field_invalid", "Invalid PayUni trade amount.");
+  try {
+    for (const amount of [payload.GatewayFee, payload.PlatformFee, payload.NetAmount, payload.RefundAmount, payload.GatewayFeeRefund, payload.PlatformFeeRefund]) optionalCents(amount);
+    if (payload.OccurredAt) new Date(String(payload.OccurredAt)).toISOString();
+  } catch (error) {
+    throw refuse("field_invalid", error instanceof Error ? error.message : "Invalid PayUni field.");
+  }
 }
 
 const LEGACY_NOTICE_STATUS_WORDS = new Set([
@@ -675,9 +700,23 @@ async function queryPendingPayUniPayment({ transaction, timeoutMs }: PendingPaym
   // Money may be captured only when one of them reports TradeStatus 1 (#664 m-4).
   if (rows.length > 1) {
     const collected = rows.some((candidate) => optionalPayloadText((candidate as Record<string, unknown>).TradeStatus) === PAYUNI_PAID_TRADE_STATUS);
-    return pendingQueryManual(input, "multiple_trades", collected);
+    return { ...pendingQueryManual(input, "multiple_trades", collected), reportedTrades: reportedQueryTrades(rows as Record<string, unknown>[]) };
   }
   return classifyPendingQueryRow(input);
+}
+
+/** What finance needs to find every trade of one order at PayUni. */
+function reportedQueryTrades(rows: readonly Record<string, unknown>[]): PendingQueryReportedTrades {
+  return {
+    count: rows.length,
+    trades: rows.slice(0, PENDING_QUERY_REPORTED_TRADES_MAX).map((row) => {
+      const tradeStatus = optionalPayloadText(row.TradeStatus) ?? "";
+      return {
+        providerTradeNo: paymentTradeReference(optionalPayloadText(row.TradeNo)) ?? null,
+        tradeStatus: PAYUNI_TRADE_STATUS_CODE.test(tradeStatus) ? tradeStatus : null,
+      };
+    }),
+  };
 }
 
 /** Request guard: only a server-owned PayUni platform checkout in TWD may be queried. */
@@ -702,7 +741,7 @@ type PendingQueryRow = {
 };
 
 /** `collectionReported` defaults to true: every single-row manual reason is a TradeStatus 1 or an unmapped code that may be one. */
-function pendingQueryManual(input: PendingQueryRow, reason: PendingPaymentManualReason, collectionReported = true): PendingPaymentQueryResult {
+function pendingQueryManual(input: PendingQueryRow, reason: PendingPaymentManualReason, collectionReported = true): Extract<PendingPaymentQueryResult, { outcome: "manual_reconciliation" }> {
   return {
     outcome: "manual_reconciliation", reason, collectionReported, orderNumber: input.orderNumber, providerTradeNo: input.providerTradeNo,
     tradeStatus: PAYUNI_TRADE_STATUS_CODE.test(input.tradeStatus) ? input.tradeStatus : undefined,
@@ -1361,6 +1400,7 @@ export const payUniPaymentProvider: PaymentProviderAdapter = {
     const outerPayload = parseRawPayload(rawBody);
     const rawPayload = outerPayload.EncryptInfo ? decryptInfo(String(outerPayload.EncryptInfo)) : outerPayload;
     const { isUppCallback, signedRejection, eventType } = classifyPayUniCallback(outerPayload, rawPayload);
+    if (eventType === "paid") assertReadableCollection(rawPayload);
     const tradeAmount = rawPayload.Amount ?? rawPayload.TradeAmt;
     const parsedTradeAmountCents = queryAmountCents(tradeAmount);
     // Paid callbacks require signed proof of the full order amount. Refund
