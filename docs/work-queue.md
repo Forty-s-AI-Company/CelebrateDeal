@@ -229,7 +229,7 @@ owner 2026-12-09 指示「繼續第十批，其他能自動的都處理」，並
 |---|---|---|---|
 | 1 | A10-01 | 客服變更登入 Email：申請後至少 30 分鐘才能核准（程式＋DB CHECK）；新欄位 `User.mfaRemovedAt`（刪除 MFA factor 的 trigger 寫入）；等待清單顯示通知狀態並遮蔽全形 Email | 已完成 [#822](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/822)（已審查＋複查；migration `20261211100000`，staging 已套用）。未驗證：瀏覽器、實際寄信。部署期間不要使用這個工具。後續：`verifiedBy` CHECK |
 | 2 | A10-02 | Email 一次性碼 24 小時 20 次改成滑動窗口（新表 `AccountEmailCodeFailure`）；抽獎額度退回只允許抽獎 scope | 已完成 [#823](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/823)（已審查；migration `20261211101000`）。部署當下舊計數歸零一次（最多多 19 次嘗試，已接受） |
-| 3 | A10-03 | 停止讀取舊的共用入場 cookie；歷屆得主改以入場憑證或已驗證報名辨識排除 | 已完成 [#824](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/824)（已審查）。正式站第一次部署要避開進行中的直播（runbook S7 已加）。已知限制：未報名觀眾換裝置即為新身分（Studio 已說明）。後續：同場兩輪同時開獎的錯誤訊息 |
+| 3 | A10-03 | 停止讀取舊的共用入場 cookie；歷屆得主改以入場憑證或已驗證報名辨識排除 | 已完成 [#824](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/824)（已審查）。正式站第一次部署要避開進行中的直播（runbook S7 已加）。已知限制：未報名觀眾換裝置即為新身分（Studio 已說明）。後續「同場兩輪同時開獎的錯誤訊息」已由 A11-02、A15-02、A16-05 處理（2026-12-24 重新查證） |
 | 4 | A10-04 | 封存專案提示改白話；staging 播放診斷不限前 100 筆（MINOR-D、MINOR-B' 已在 master） | 已完成 [#825](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/825) |
 | 5 | A10-05 | `admin/**`、`billing/**` 畫面改用詞彙表用語並納入自動檢查 | 已完成 [#826](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/826)。後續：payable、void 等未列入詞彙表的工程用語 |
 | 6 | A10-06 | 偶發失敗測試：隨機 id 剛好像電話或含 `912`、e2e 冷啟動 | 已完成 [#827](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/827)。後續：Playwright CI reporter 輸出失敗的檔名 |
@@ -343,7 +343,7 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 
 | 序 | ID | 項目 | 狀態 |
 |---|---|---|---|
-| 1 | A17-01 | 正式站部署／回滾／migration／備份限定觸發帳號＋確認字串（C-27 N-1 (c)） | 已完成 [#881](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/881)。owner 尚未設定 repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` |
+| 1 | A17-01 | 正式站部署／回滾／migration／備份限定觸發帳號＋確認字串（C-27 N-1 (c)） | 已完成 [#881](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/881)。repository variable `PRODUCTION_DEPLOY_ALLOWED_ACTORS` 已存在，內容由 owner 確認只有自己的帳號 |
 | 2 | A17-02 | 封測協議副本信改摘要＋版本全文連結 | 已完成 [#882](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/882)；12-19 測試信送達 |
 | 3 | A17-03 | 驗證信／重設信／歡迎頁提醒查看垃圾郵件匣 | 已完成 [#884](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/884)、[#890](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/890)。Gmail 偶發擋信原因未確認，正式寄件網域見 C 段 O-29 |
 | 4 | A17-04 | 佣金 0 元不建佣金列（C4-1） | 已完成 [#885](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/885) |
@@ -351,7 +351,7 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 6 | A17-06 | 重試用盡的已付款通知自動補入帳、財務手動重新入帳（F-5）與競爭結果修正 | 已完成 [#887](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/887)、[#891](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/891) |
 | 7 | A17-07 | 課程付款講師或推廣者不符時講師全拿（R1／R2） | 已完成 [#888](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/888) |
 | 8 | A17-08 | 關閉團隊上線佣金（D-35） | 已完成 [#889](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/889) |
-| 9 | A17-09 | 自助平台推薦頁 `/referrals`（migration `selfServeOwnerUserId`） | 已完成 [#892](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/892)；staging e92a2775 已用 owner 帳號實測。後續：R-2 管理清單沒有搜尋、R-4 舊免費方案歸因可能擋住「從未付費」的商家 |
+| 9 | A17-09 | 自助平台推薦頁 `/referrals`（migration `selfServeOwnerUserId`） | 已完成 [#892](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/892)；staging e92a2775 已用 owner 帳號實測。R-2（被推薦商家清單）與 R-4 已由 A19-06 處理 |
 | 10 | A17-10 | 平台推薦續費佣金＋修 R-1（換方案時歸因掉失） | 已移到 A18-05 合併；「只停一家商家推薦佣金」的管理員工具見 A18-06 |
 | 11 | A17-11 | 視覺改版第一批、直播列表依專案篩選 | 已完成 [#877](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/877)、[#879](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/879)、[#880](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/880) |
 
@@ -374,15 +374,79 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 
 未驗證：三個改到的畫面（月費帳單期限、財務總覽錯誤訊息、只停一家推薦佣金區塊）沒有在瀏覽器實際看過（owner 的 staging 帳號是商家身分，帳單模組在封測期間隱藏）；`webhook-retry` 回應的 `inventory.heldForPaidWebhook`／`holdBacklog` 沒有直接看到（runner 只印計數）；`inventory_hold_backlog` 告警是否進 Sentry；獨立審查皆為唯讀、沒有重跑測試；release rehearsal 與 load test 這次沒跑。
 
+後續的處理結果（2026-12-24，見 A19、A20）：
+
+- 已完成：B1（A19-01）、B2（A19-02）、B4 與 `env.ts` 訊息（A19-04）、B6（A20-02）、B10（A20-01）、簽核 MINOR-2（A20-06）、A18-03（A19-06）、A18-04 的卡住出款／0 元結案／稽核同交易／Prisma 衝突重試（A19-03、A20-04）、A18-06 的 200 筆清單（A19-06）、A18-07 的期限檢查與積壓告警（A19-05）。
+- 不做：A18-07 的 `InventoryReservation (status, expiresAt, id)` 索引（量測後效益小於結帳寫入成本，A19-05）；「等待已付款通知的列不開交易」（交易內先檢查 paid 有保護作用）；`PaymentTransaction` 伺服器入帳時間欄位（只影響「停止後又恢復推薦、且用恢復前的舊結帳付款」，不值得上線前動付款主表）。
+- B7 Sentry `Invalid forward reference`：查過，設 `deploymentId` 擋不住（比對發生在解碼之後），沒有改程式。成因未證實；要處理的話由 owner 在 Vercel 開 Skew Protection 後觀察。
+- 等 owner 或會計師：B3 月結 UTC 切月；平台在商家轉帳後才作廢佣金時要不要通知商家；已付出佣金的追回流程。
+
+## A19. 第十九批（2026-12-24，第十八批留下的後續）
+
+來源：A18 的後續清單與上線複查表 B。動到付款、佣金、庫存的都經過獨立審查，報告在本機 `docs/review-2026-12/a19-*.md`。這一批沒有 migration。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A19-01 | 訂單逾期後先確認付款結果，不引導買家重複付款（PAY-09） | 已完成 [#908](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/908)（已審查＋複查）。沒有付款證據時仍靠買家聲明未付款 |
+| 2 | A19-02 | 課程訂單的推廣佣金比例以結帳當下為準（PAY-10） | 已完成 [#905](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/905)（已審查） |
+| 3 | A19-03 | 作廢後的拒付不再卡住出款；0 元待出款自動結案 | 已完成 [#906](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/906)（已審查＋複查） |
+| 4 | A19-04 | 移除已撤回的 picomatch 例外與退役的備份還原 workflow；更正限流訊息 | 已完成 [#904](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/904)。`scripts/staging-backup-recovery.mjs` 已沒有流程呼叫，要先把白名單檢查搬出來才能刪 |
+| 5 | A19-05 | 庫存釋放期限、積壓告警分類去重、付款通知稽核上限 | 已完成 [#909](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/909)（已審查）。Sentry 規則要用 tag `source=webhook_retry`，不要用訊息完全相等 |
+| 6 | A19-06 | 月費帳單期限到台灣時間當日結束；被推薦商家清單可搜尋分頁；舊免費方案歸因不再擋推薦 | 已完成 [#907](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/907)（已審查） |
+
+另外在同一個公開窗口合併：正式站備份的新公鑰 [#901](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/901)、限流 key 加環境區段 [#902](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/902)、客服聯絡信箱改用平台網域 [#903](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/903)。
+
+## A20. 第二十批（2026-12-24，A19 審查與實看留下的後續）
+
+報告在本機 `docs/review-2026-12/a20-*.md`。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A20-01 | 公開報名表加 Turnstile 真人驗證；沒通過時改走嚴格額度，不直接拒絕 | 已完成 [#911](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/911)（已審查）。沒設金鑰時行為不變；設好後要用手機從 LINE 實際報名一筆驗收（O-26） |
+| 2 | A20-02 | 互動腳本內建範本拿掉「限量」「不補貨」「直播限定」等無法保證的說法 | 已完成 [#910](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/910) |
+| 3 | A20-03 | 商家方案結帳失敗後保留推薦歸因 | 已完成 [#912](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/912)（已審查） |
+| 4 | A20-04 | 遲到佣金併入下一個未鎖定月份；舊作廢佣金不擋結案；0% 推廣者對帳不再誤報；標記出款遇衝突自動重試 | 已完成 [#914](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/914)（已審查） |
+| 5 | A20-06 | 重複付款後續：逾期或可能已付款時不再交出舊付款表單、加購已結束的說明、找回訂單填錯時的下一步 | 已完成 [#916](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/916)（已審查） |
+| 6 | A20-07 | 平台財務可搜尋全部聯盟佣金並作廢；全站會先確認的送出按鈕在頁面就緒前停用 | 已完成 [#913](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/913)（已審查） |
+| 7 | A20-08 | 本機瀏覽器實看第十九、二十批畫面（合成資料） | 已完成。看到的問題由 A20-10 修正，已合併 [#918](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/918) |
+| 8 | A20-09 | 推薦後續：舊分頁沿用舊推薦人、接手推薦時的平台稽核、自助推薦碼清單 200 筆上限 | 沒有單獨做，併入 A21-10：舊分頁送出時重新確認、點擊占用與釋放規則、接手點擊時寫平台稽核；推薦碼清單改用可搜尋分頁的平台推薦人頁 |
+| 9 | A20-11 | 月結鎖定後才確認的付款併入下一個未鎖定月份撥給商家（原本不會進任何一期） | 已完成 [#917](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/917)（已審查＋複查；兩支 migration，第二支 CONCURRENTLY） |
+| 10 | A20-12 | CI 的 PostgreSQL 整套測試拆成兩段平行跑（原本貼近 20 分鐘上限） | 已完成 [#915](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/915) |
+
+驗證：合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
+
+後續：除「PayUni 付款失敗後原頁能否再付成功」（用 Sandbox 失敗卡實測，`docs/launch/payuni-tradestatus-mapping.md` §5.1）外，都已在 A21 完成。
+
+## A21. 第二十一批（2026-12-25～12-28，12-16 金流稽核漏排項目、owner 已決定未做的項目）
+
+來源：12-16 金流稽核第二、三組（先前漏排）、對照過去 owner 決定找到的三項缺漏、A20 審查後續。報告在本機 `docs/review-2026-12/a21-*.md`。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A21-01 | 平台帳單不重複收、開出後不自動改、不該開的不開 | 已完成 [#924](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/924)（已審查＋複查） |
+| 2 | A21-02 | 方案費與帳單付款不再卡死；用不上的收款一定有待處理事項 | 已完成 [#922](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/922)（已審查＋複查） |
+| 3 | A21-03 | 退款後一併更正方案、推薦佣金與帳單 | 已完成 [#919](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/919)（已審查） |
+| 4 | A21-04 | 銀行退回的出款可用新帳戶重出；匯款檔不含已付款項目；付款通知重試更公平 | 已完成 [#926](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/926)（已審查＋複查；兩支 migration） |
+| 5 | A21-05 | 後台一鍵讓封測商家套用 Growth 額度（O-22） | 已完成 [#920](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/920) |
+| 6 | A21-06 | 重新購買只確認一次、改價先提醒、沒送到金流的訂單退回名額與券 | 已完成 [#923](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/923)（已審查＋複查） |
+| 7 | A21-07 | 正式站不顯示「最新消息」；佣金頁用目前餘額並分頁 | 已完成 [#927](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/927)（已審查） |
+| 8 | A21-08 | 沒有指定直播的一頁式網站可以報名 | 已完成 [#921](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/921)（已審查） |
+| 9 | A21-09 | 直播間商品按鈕走下線自己的連結 | 已完成 [#925](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/925)（已審查＋兩次複查） |
+| 10 | A21-10 | 推薦人等級、新客第一期折扣與個別約定 | 已完成 [#934](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/934)（已審查＋三次複查；migration 20261226100000） |
+| 11 | A21-11 | 付款與月結後續小修（同方案重選、月結鎖定改整批、告警去重等） | 已完成 [#929](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/929)（已審查＋複查） |
+| 12 | A21-12 | 商家月結分組、帳單清單手機版、後台英文狀態 | 已完成 [#928](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/928) |
+| 13 | A21-13 | 報名之後的點擊才能保留推廣佣金 | 已完成 [#930](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/930)（已審查） |
+| 14 | A21-14 | 純數字交易編號不再被當成卡號丟掉，第二筆收款一定有待處理紀錄 | 已完成 [#932](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/932)（已審查＋兩次複查） |
+| 15 | A21-15 | 後台財務頁剩下的英文、手機版橫向捲動、補測試 | 已完成 [#933](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/933) |
+
+驗證：每次合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
+
 後續（不擋上線）：
 
-- 複查表 B：B1 逾期訂單結果頁「重新付款」（開始收費前）、B2 課程結帳凍結推廣比例、B3 月結 UTC 切月（等會計師）、B4 真正移除 `staging-backup-recovery.yml` 與 `scripts/staging-backup-recovery-workflow.test.mjs`、`package.json` 的 `secure:staging:contract`、B6 「清倉限時」範本文字、B7 Sentry `Invalid forward reference`（Vercel Skew Protection）、B10 公開報名表 Turnstile。
-- `src/lib/env.ts:633`、`:787` 的錯誤訊息仍提到 Cloudflare WAF。
-- 簽核 MINOR-2：過期表單重送沒有年齡檢查（`checkout/route.ts:835-856`，等 Sandbox 驗證）。
-- A18-03：期限改存台灣時間當日 23:59:59.999（做逾期停權、催繳、通知之前）。
-- A18-04：先作廢後收到拒付時出款一直衝突；作廢後金額為 0 的待出款；平台在商家轉帳後作廢時通知商家；已出款佣金的追回流程；稽核紀錄在交易提交後才寫；`payuni-refund-eligibility.ts:63-71` 把沒有 `code` 的 Prisma 衝突轉成業務拒絕；拒付回呼與作廢同時到達的併發 DB 測試。
-- A18-06：讓「恢復後沿用舊結帳付款」也能計算推薦佣金，需要在 `PaymentTransaction` 加伺服器入帳時間欄位（migration）；停止列超過 200 筆時較早恢復的商家會掉出管理清單；`PRISMA_INVARIANTS.md` 的 model／migration 數量過時。
-- A18-07：釋放迴圈的條件也檢查 60 秒期限；`InventoryReservation (status, expiresAt, id)` 索引（migration）；等待已付款通知的列不開交易；同一筆訂單 paid 等重試時又處理成功一筆 failed 通知會釋放保留（PayUni 是否會這樣送未驗證）；`inventory_hold_backlog` 告警在人工對帳案件長期 ≥100 筆時會持續送出。
+- `scripts/staging-backup-recovery.mjs` 沒有 workflow 或 npm script 執行，但它的測試仍在 `secure:staging:contract` 內；要刪需一併改測試與該 script，並保留 `staging-backup-recovery-source.mjs`。
+- 綁卡 token（`CreditHash`）含 12 位以上連續數字時會被卡號防護拒絕；先向 PayUni 確認格式。
+- 財務總覽仍顯示部分原始代碼（`WebhookEvent`、`payuni`、`paid`）。
+- PayUni 真實通知的 `TradeNo` 格式待 Sandbox 或正式樣本確認。
 
 ## B. 需要 owner 先做產品決定
 

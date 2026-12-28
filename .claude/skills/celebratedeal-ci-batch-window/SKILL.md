@@ -47,6 +47,11 @@ description: CelebrateDeal 倉庫平時保持私人以免公開程式碼；要�
 1. `git ls-files` 確認沒有 `.env*`、金鑰、客戶資料被追蹤。
 2. `gh api repos/Forty-s-AI-Company/CelebrateDeal/secret-scanning/alerts?state=open` 沒有未處理警示；有的話先停下回報。
 3. 在狀態檔寫入：窗口開始時間、截止時間（開始 + 8 小時）、這次要送的分支。
+4. 轉公開後立刻在背景執行自動關窗（`run_in_background`），截止時間一到就關閉還開著的 PR、停用兩個排程並轉回私人，不依賴 Claude 當時還能不能動：
+   ```bash
+   bash .claude/skills/celebratedeal-ci-batch-window/close-window-at.sh "YYYY-MM-DD HH:MM"
+   ```
+   2026-12-24 的窗口因為 session 用量上限中斷，超時約 3 小時 20 分才關，所以每次開窗都要做這一步。提早關窗後用 TaskStop 停掉它。沒準備好無人看管就合併的 PR 不要設 auto-merge。
 
 ### 3.2 轉公開
 
