@@ -19,6 +19,7 @@ vi.mock("./dashboard-kpis", () => ({
   default: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="kpis" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
   DashboardSecondaryMetrics: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="secondary" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
 }));
+vi.mock("./dashboard-commission-void-notice", () => ({ default: (props: { vendorId: string }) => <p data-test="void-notice" data-vendor={props.vendorId} /> }));
 vi.mock("./dashboard-details-client", () => ({ default: () => <div data-test="details" /> }));
 // The async server components are covered in dashboard-onboarding.test.tsx; here only the page's wiring.
 vi.mock("./dashboard-onboarding", () => ({
@@ -104,6 +105,8 @@ describe("/dashboard route shell", () => {
     expect(html).toContain(`data-test="kpis" data-vendor="vendor-dashboard" data-commission="${expected}"`);
     // The secondary figures share the KPI read, so they must get the same flag (one cached load).
     expect(html).toContain(`data-test="secondary" data-vendor="vendor-dashboard" data-commission="${expected}"`);
+    // A22-05: the voided-commission line links to the finance page, so it follows the same roles.
+    expect(html.includes('data-test="void-notice" data-vendor="vendor-dashboard"')).toBe(expected);
   });
 
   it("does not show commissions to a finance role whose membership is not active", async () => {

@@ -6,6 +6,7 @@ import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
 import { isCardBindingRequired } from "@/lib/feature-gates";
 import { trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
 import { isVendorFinanceRole } from "@/lib/vendor-roles";
+import DashboardCommissionVoidNotice from "./dashboard-commission-void-notice";
 import DashboardDetailsClient from "./dashboard-details-client";
 import { parseDashboardDetailsDiagnosticDelay } from "./dashboard-details-diagnostic";
 import DashboardKpis, { DashboardSecondaryMetrics } from "./dashboard-kpis";
@@ -63,6 +64,12 @@ export default async function DashboardPage({ searchParams }: {
           </Suspense>
         ) : undefined}
       />
+
+      {showCommission ? (
+        <Suspense fallback={null}>
+          <DashboardCommissionVoidNotice vendorId={vendor.id} />
+        </Suspense>
+      ) : null}
 
       <div className="flex flex-col">
         {/* Unfinished onboarding sits above the key figures on desktop; on phones the card orders itself

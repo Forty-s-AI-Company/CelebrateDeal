@@ -2,8 +2,10 @@ import { formatAffiliateRemuneration } from "@/lib/affiliate-remuneration-format
 import Link from "next/link";
 import { recordAffiliatePayoutOutcomeAction } from "@/app/actions";
 import { CsrfField } from "@/components/csrf-field";
+import { CommissionVoidNotices } from "@/components/billing/commission-void-notices";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
+import { listCommissionVoidNotices } from "@/lib/affiliate-commission-void-notices";
 import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -114,6 +116,7 @@ export default async function AffiliateCommissionsPage({
   ]);
   const balances = await commissionRowBalances(getDb(), vendor.id, commissions);
   const deductions = await commissionDeductionsAfterPayment(getDb(), vendor.id, commissions);
+  const voidNotices = await listCommissionVoidNotices(getDb(), vendor.id);
   const unknownCount = awaitingPayment.missingCount + pending.missingCount;
 
   // Zero payouts left open: rare, so each one is checked on its own.
@@ -135,6 +138,8 @@ export default async function AffiliateCommissionsPage({
         title="佣金結算"
         description="依活動、商品與推廣碼追蹤佣金，並與平台交易服務費分開列帳。"
       />
+
+      <CommissionVoidNotices notices={voidNotices} />
 
       {payoutsDisabled ? (
         <p className="mb-6 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
