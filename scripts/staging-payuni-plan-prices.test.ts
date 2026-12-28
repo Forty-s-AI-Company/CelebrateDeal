@@ -4,9 +4,9 @@ import { runStagingPlanPriceChange, validateTarget } from "./staging-payuni-plan
 
 const ref = "ocbugvgojrunvenozsbx";
 const originalPlans = [
-  { id: "starter-id", code: "starter", name: "Starter", monthlyPriceCents: 248000, isActive: true },
-  { id: "growth-id", code: "growth", name: "Growth", monthlyPriceCents: 598000, isActive: true },
-  { id: "team-id", code: "team-pro", name: "Team / Pro", monthlyPriceCents: 1280000, isActive: true },
+  { id: "starter-id", code: "starter", name: "Starter", monthlyPriceCents: 298000, isActive: true },
+  { id: "growth-id", code: "growth", name: "Growth", monthlyPriceCents: 798000, isActive: true },
+  { id: "team-id", code: "team-pro", name: "Team / Pro", monthlyPriceCents: 1780000, isActive: true },
 ];
 const testPlans = originalPlans.map((p, i) => ({ ...p, id: `test-${p.id}`, code: `staging-payuni-${p.code}`, monthlyPriceCents: (i + 1) * 100, isActive: false, description: null as string | null }));
 

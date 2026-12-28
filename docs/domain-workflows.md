@@ -597,7 +597,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 頁面只讀，不寫入。
   - 小差異：商家「目前有沒有付費方案、有沒有欠費、有沒有被停止」看的是計算當下的狀態，所以晚幾天補算可能和 1 日計算的人數不同；存下後就固定。
 - **新客折扣**：只打第一期，條件和建立推薦歸因完全相同（第一次購買、點擊 30 天內、不是自我推薦、推薦碼啟用、推薦人帳號正常）。`planPricing`（`src/lib/platform-plan-checkout.ts`）在選方案的同一個 Serializable 交易內決定。
-  - 折扣後金額 `referralDiscountedPriceCents` **無條件進位到整數新台幣**，例如 NT$2,480 打 95 折是 NT$2,356，NT$990 是 NT$941。
+  - 折扣後金額 `referralDiscountedPriceCents` **無條件進位到整數新台幣**，例如 NT$2,980 打 95 折是 NT$2,831，NT$990 是 NT$941。
   - 比例與原價存進歸因（`discountBpsSnapshot`、`listPriceCentsSnapshot`）和付款 metadata（`referralDiscountBps`、`referralListPriceCents`）；前端送來的金額或比例一律不採用。PayUni 回傳金額照舊和伺服器存的交易金額核對，不符就拒絕。
   - 付款前換方案、換裝置、結帳失敗後重試，都依當時有效的歸因重算；金額不同的待付款結帳不沿用，依 A21-02 的規則關閉後另開。
   - **金額和畫面不同就再確認一次**（`src/lib/plan-first-payment.ts`）：方案表單帶上畫面顯示的第一期金額 `shownFirstPaymentCents`，伺服器只拿來比對，不採用。和交易內算出的金額不同時（開著頁面時點了別人的連結、點擊到期、跨月等級改變、個別約定結束、方案改價），不建立結帳、不動舊的待付款，回方案頁顯示新金額（`?error=price_changed`；頁面缺這個欄位，或開著時換了推薦連結，則是 `?error=confirm_price`，只請使用者確認金額，不說金額有變動）。沒有這個欄位的舊頁面只接受原價；有折扣時同樣要求再確認。
@@ -618,7 +618,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
   - 折扣立即對新的結帳生效；佣金從下個月 1 日起。結束約定時相同：折扣立即回到等級，佣金下個月回到等級。
   - 一位推薦人同時只有一份生效中的約定（`activeOwnerUserId` 唯一）；修改會結束舊的、另建新的，不覆寫。表單帶畫面上看到的那一份（`expectedTermsId`），內容已被別人改過就拒絕。
   - 動作 `setPlatformReferralTermsAction`、`endPlatformReferralTermsAction`：CSRF、`requireFinanceAdminStepUp`、Serializable，同交易寫稽核 `set_platform_referral_terms`／`end_platform_referral_terms`（`vendorId` 為 NULL 的平台紀錄）。
-- **畫面**：方案頁付款前顯示「第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480」，沒有折扣完全不提；`/referrals` 顯示這個月的等級、付費商家數、朋友的折扣、自己的佣金比例、再幾家可以升級；`/admin/billing/platform-referrers`（`src/lib/admin-platform-referrers.ts`，`requireFinanceAdmin`）列出所有有推薦碼的人，每頁 50 位、可搜尋姓名、Email 或推薦碼，個別約定的排最前面。
+- **畫面**：方案頁付款前顯示「第一期 95 折：NT$2,831（原價 NT$2,980），之後每月 NT$2,980」，沒有折扣完全不提；點的是自己（或同商家帳務成員）的連結時，方案頁顯示原價，不出現任何推薦說明（A22-01）；`/referrals` 顯示這個月的等級、付費商家數、朋友的折扣、自己的佣金比例、再幾家可以升級；`/admin/billing/platform-referrers`（`src/lib/admin-platform-referrers.ts`，`requireFinanceAdmin`）列出所有有推薦碼的人，每頁 50 位、可搜尋姓名、Email 或推薦碼，個別約定的排最前面。
 - 回歸：`src/lib/platform-referral-program.test.ts`、`src/lib/platform-referral-tier.db.test.ts`、`src/app/(app)/billing/plans/referral-discount.db.test.ts`、`src/app/actions/platform-referral-terms-actions.db.test.ts`。
 
 ### 平台推薦：推薦獎金出款與退款（A21-03）
@@ -805,7 +805,7 @@ owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家�
 金流的付款通知可能遲到（月底付款、次月通知、補單查詢 A-2 05、人工對帳、管理員重送），而每個月只鎖定一次。以前月結只看付款時間（`occurredAt`），原月份鎖定後才入帳的付款不會出現在任何月結，商家收不到這筆錢。
 
 - **規則**：與退款相同（F-039／D-32），原月份已鎖定時記到「第一個未鎖定的月份」。付款第一次變成已付款時，`processPaymentWebhook` 在同一個 Serializable 交易內把該月份寫進 `PaymentTransaction.settlementMonthKey`（`latePaymentSettlementMonthKey`，`src/lib/settlement-period.ts`）；原月份沒鎖定就維持 NULL，代表付款時間的 UTC 月份。`occurredAt` 不改，仍是真正的付款時間。之後的重送、退款、拒付都不改這一欄。
-- **只有一種讀法**：凡是要加總某個月結月份的付款，一律用 `settlementMonthPaymentWhere(monthKey, monthRange(monthKey))`（`src/lib/settlement-month-scope.ts`），不可以只用 `occurredAt`。目前使用者：`calculateSettlement`（商家與平台月結頁、帳單、撥款批次都讀它寫下的結果）、鎖定檢查、課程分潤出款、用量頁「本月成交額」與「預估交易服務費」。報表、訂單、直播成效看的是「何時付款」，仍用 `occurredAt`。
+- **只有一種讀法**：凡是要加總某個月結月份的付款，一律用 `settlementMonthPaymentWhere(monthKey, monthRange(monthKey))`（`src/lib/settlement-month-scope.ts`），不可以只用 `occurredAt`。目前使用者：`calculateSettlement`（商家與平台月結頁、帳單、撥款批次都讀它寫下的結果）、鎖定檢查、課程分潤出款、用量頁「本月成交額」。報表、訂單、直播成效看的是「何時付款」，仍用 `occurredAt`。
 - **範圍**：只有商家營收付款（`SETTLEMENT_REVENUE_TRANSACTION_WHERE`：`buyer_order`，或有訂單的 `unclassified`）。平台方案費、帳單付款、未分類付款的規則不變。
 - **費用**：總額、金流費、平台費都在併入月計算。聯盟佣金與平台月費規則不變。商家自收（byo）的月結沒有撥款，併入月只多列出營收。撥款與否看**併入月**的方案收款方式；併入月沒有方案時視為平台代收，照樣產生月結（見下一節）。
 - **退款**：退款月份不會早於付款的併入月（併入月是第一個未鎖定月份，退款也取第一個未鎖定月份），所以同月互抵、跨月扣回、負餘額結轉都照 F-039。
@@ -1052,6 +1052,9 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 平台開給商家的帳單：不重複收、開了就不變、不該開的不開。判斷都在 `src/lib/billing.ts`（金額）、`src/lib/plan-fee-month.ts`（月費、封測、權限）與 `src/lib/billing-cycle.ts` 的 `decideInvoice`（帳單要怎麼動），結果是 `invoiceOutcome`。
 
+- **平台只收月費與超量費**（A22-01）：金流月費（`paymentServiceFeeCents`）、交易服務費率（`transactionFeeRateBps`）與聯盟結算管理費（`affiliateManagementFeeCents`）在所有方案都是 0。欄位與計算保留，舊月結與舊帳單才能重算；畫面上這三項是 0 就不列，舊帳單有金額照常列出，CSV 欄位不變。金流手續費由統一金流收取，不是平台費用。
+  - 方案（月費／每月觀看／影片儲存／每月寄信）：Starter NT$2,980／300 小時／1,200 分／10,000 封；Growth NT$7,980／1,000 小時／3,000 分／30,000 封；Team / Pro NT$17,800／2,333 小時／6,000 分／60,000 封；封測方案的額度與 Growth 相同、0 元。數字在 `prisma/seed.ts` 與 `src/lib/beta-plan.ts`；`includedEmails` 是 0 代表不限。
+  - 改方案價格時，還沒付款的結帳保留原金額：商家再選一次會先看到新金額並確認（`?error=price_changed`），舊的那筆在確認前先付款成功就照原金額開通。
 - **選方案付款的那個月不再收月費**（M-1）：該月採用的訂閱（`settlementMonthPlan`）如果是同一個月在方案結帳付款開通的，月費是 0，其他費用照算，不按天折算。只認伺服器建立的方案付款：同一商家、metadata `billingPurpose = platform_subscription_checkout` 且 `platformSubscriptionId` 就是這筆訂閱、狀態 `paid` 或 `partially_refunded`。全額退款、付款失敗、`payment_superseded` 都不算；沒有經過結帳的訂閱（例如人工建立）照收。
   - 「哪個月付款」是付款通知 `occurredAt` 的 UTC 月份：webhook 在同一個交易把它寫成 `VendorSubscription.startedAt`，也用它算平台推薦第一次付款的 `serviceMonthKey`，兩邊都走 `utcMonthKey`，不可以另寫一份。不用付款列自己的 `occurredAt`，因為後來的狀態變更會改它。
   - 帳單列表、帳單明細（含列印）與兩個月結頁會顯示「本月月費已在選方案時付清」。
@@ -1079,7 +1082,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **每個商家每個月只有一張月費帳單**：帳單編號含商家網址（slug），商家可以隨時改網址，所以**不可以用編號或 slug 找帳單**；一律在產生月結的交易內用 `vendorId`＋`monthKey`＋`invoiceType` 找（`monthInvoice`），編號開立後不變。不需要另加唯一鍵：每次產生都先寫同一列月結（`(vendorId, monthKey)` 唯一），交易是 Serializable，兩次產生重疊時一定有一方以 `conflict` 失敗，改網址夾在中間也一樣。更早的版本若已經開出兩張，已付款的優先，其次是未作廢的；另一張不會自動處理，而且還能付款。月結管理頁的「同一個月有兩張以上的帳單」會列出這些月份（`readDuplicateMonthInvoices`，唯讀，不含已作廢的），由財務決定保留哪一張。
 - **沒有金額就不開帳單**（m-1）：總額 0 不建立帳單（計入 `settledWithoutInvoice`）。未付款的帳單手動重新產生後變成 0，改成 `void`，保留開立時的金額；作廢後不會恢復，也不會重開。作廢之後該月又算出金額時，沒有人會被收費：排程計入 `voidInvoiceDifferences`，並寫稽核 `settlement_void_invoice_kept`（手動產生時頁面也會說明），由平台人員決定怎麼處理。商家帳單頁的累計金額不含作廢帳單。舊的 0 元帳單不會被標成逾期，手動重新產生就會作廢。
 - **封測方案涵蓋過的月份不收超額費**：`beta-growth` 在該月任何時間有效過（`betaPlanCoveredMonth`），整個月的超額費是 0，封測期間的免費用量不會因為月中改買付費方案而被收費。方案付款的通知遲到、付款時間早於封測方案的開始時間時，被取代的方案結束時間不會早於它自己的開始時間（`endReplacedPlans`），所以仍算涵蓋過那個月。
-- **月底換到較便宜的方案（現況，待 owner 決定）**：帳單只看月底的方案，換方案當月的月費就是結帳時付的那一筆。所以商家 7/1～7/30 用 Pro（NT$12,800），7/31 付款換成 Starter（NT$2,480），8/1 再付款換回 Pro：7 月只付了 NT$2,480，8 月付的是當天結帳的 Pro 月費，兩個月都沒有月費帳單，7 月等於用 Starter 的價格用了一個月 Pro。A21-01 沒有改這個行為，因為它是收費政策。可選做法：
+- **月底換到較便宜的方案（現況，待 owner 決定）**：帳單只看月底的方案，換方案當月的月費就是結帳時付的那一筆。所以商家 7/1～7/30 用 Pro（NT$17,800），7/31 付款換成 Starter（NT$2,980），8/1 再付款換回 Pro：7 月只付了 NT$2,980，8 月付的是當天結帳的 Pro 月費，兩個月都沒有月費帳單，7 月等於用 Starter 的價格用了一個月 Pro。A21-01 沒有改這個行為，因為它是收費政策。可選做法：
   1. **降級次月生效**：改選較便宜的方案時，先用原方案到月底，下個月 1 日才換。帳單規則不用改；要做「已預約的方案」與開通時間。
   2. **換方案當月收兩者較高的月費**：該月帳單補收「當月用過的最貴方案月費－已付的月費」。商家可以馬上換；要在月結計算讀當月所有方案，並在帳單上說明補收原因。
 - **回歸測試**：`src/lib/invoice-amount-rules.db.test.ts`（真實 PostgreSQL，含鎖定時漏開帳單、改商家網址、兩次產生重疊、排程連跑三天、付款進行中重新產生、付款與重新產生同時發生、月中升級、退款、封測、0 元）。
@@ -1136,7 +1139,7 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 
 沒有方案的商家（沒有 `active` 的 `VendorSubscription`，`VendorUsageLimit` 沒有資料或上限為 0）直播分鐘**不設上限**，費用由平台負擔。封測期間商家不能自己結帳，所以由平台管理員在 `/admin/vendor-features` 逐家套用。
 
-- **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 90,000 分鐘），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
+- **方案資料**：`BillingPlan` code `beta-growth`、名稱「封測方案（Growth 額度）」，額度與 `growth` 相同（每月 60,000 分鐘、寄信 30,000 封），`isActive: false`（商家方案頁不列出、結帳拒絕），所有費用與費率都是 0。常數只在 `src/lib/beta-plan.ts`。第一次套用時若資料庫沒有這筆就建立；已經有就照用、不改內容，但若它會收費、可販售或沒有分鐘上限，套用會拒絕（`plan_invalid`）。
 - **權限**：與封測模組授權相同：CSRF → 平台財務管理員 → 15 分鐘內 MFA。表單只送商家 ID（結束時加原因），方案、額度與金額都由伺服器決定。
 - **套用**（`applyBetaPlan`，`src/lib/beta-plan-admin.ts`，一個 Serializable 交易）：建立 `active` 訂閱（`platform`、帳單日 5）、寫入額度與 `entitlementStatus: "active"`、下個月 1 日（UTC）重設、寫稽核 `apply_beta_plan`。本月已用量保留；只有 `resetAt` 已過期的舊 `streamMinutesUsed` 歸零，避免上一期的數字因為重設日往後移又被算進本月。
 - **不取代別的方案**：已經有其他進行中的方案就拒絕；已經是封測方案回「已套用」。付款中的方案（`pending_payment`）不動，付款成功時照一般換方案流程結束封測方案並換成付費額度（付款通知、商家重試、補單都一樣）；封測方案不算「更新的選擇」，不會讓這筆錢變成待處理事項（A21-02 F-3）。套用、結帳與付款通知都是 Serializable，同時發生時只會留下一個進行中的方案。

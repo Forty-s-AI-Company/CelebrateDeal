@@ -38,6 +38,7 @@ const activePlan = {
   includedStreamMinutes: 6000,
   includedEvents: 10,
   includedAffiliates: 50,
+  includedEmails: 10_000,
   includedStorageMinutes: 1200,
   includedCredits: 500,
   paymentServiceFeeCents: 300,

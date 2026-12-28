@@ -133,7 +133,7 @@ export default async function AffiliateCommissionsPage({
     <>
       <PageHeader
         title="佣金結算"
-        description="依活動、商品與推廣碼追蹤佣金，並與平台交易服務費分開列帳。"
+        description="依活動、商品與推廣碼追蹤佣金。"
       />
 
       {payoutsDisabled ? (
@@ -223,7 +223,7 @@ export default async function AffiliateCommissionsPage({
                       <td className="px-5 py-4">{formatCurrency(commissionBaseAmountCents)}</td>
                       <td className="px-5 py-4">
                         <span>{formatCurrency(netReferenceAmountCents)}</span>
-                        <span className="mt-1 block text-xs text-slate-500">扣服務費／退款後，僅供對照</span>
+                        <span className="mt-1 block text-xs text-slate-500">扣手續費／退款後，僅供對照</span>
                       </td>
                       <td className="px-5 py-4">{commission.commissionRateBps / 100}%</td>
                       <td className="px-5 py-4 font-bold text-slate-950">

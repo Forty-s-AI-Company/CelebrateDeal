@@ -82,6 +82,21 @@ describe("/billing/invoices route", () => {
     expect(html.match(/href="\/billing\/invoices\/invoice-current"/gu)).toHaveLength(1);
   });
 
+  it("has columns for the cancelled fees only while an older invoice has them (A22-01)", async () => {
+    const current = renderToStaticMarkup(await BillingInvoicesPage());
+    expect(current).not.toContain("金流 / 交易");
+    expect(current).not.toContain("聯盟管理");
+    expect(current.match(/<th /gu)).toHaveLength(current.match(/<td /gu)!.length);
+
+    mocks.invoiceFindMany.mockResolvedValue([invoice, { ...invoice, id: "older", paymentServiceFeeCents: 49_900, transactionServiceFeeCents: 100, affiliateManagementFeeCents: 99_000 }]);
+    const older = renderToStaticMarkup(await BillingInvoicesPage());
+    expect(older).toContain("金流 / 交易");
+    expect(older).toContain("NT$500<");
+    expect(older).toContain("聯盟管理");
+    expect(older).toContain("NT$990<");
+    expect(older.match(/<th /gu)!.length * 2).toBe(older.match(/<td /gu)!.length);
+  });
+
   it("shows an unset deadline as 未設定", async () => {
     mocks.invoiceFindMany.mockResolvedValue([{ ...invoice, dueAt: null }]);
 

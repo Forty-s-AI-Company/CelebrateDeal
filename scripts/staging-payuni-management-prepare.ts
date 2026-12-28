@@ -110,7 +110,7 @@ BEGIN
 
   INSERT INTO public."BillingPlan" (
     "id", "name", "code", "monthlyPriceCents", "includedStreamMinutes",
-    "includedStorageMinutes", "includedCredits", "includedEvents", "includedAffiliates",
+    "includedStorageMinutes", "includedCredits", "includedEvents", "includedAffiliates", "includedEmails",
     "overageCreditCostCents", "overflowWatchHourPriceCents", "overflowEventUnitPriceCents",
     "overflowAffiliateUnitPriceCents", "overflowStorageMinutePriceCents",
     "paymentServiceFeeCents", "transactionFeeRateBps", "affiliateManagementFeeCents",
@@ -118,7 +118,7 @@ BEGIN
   )
   SELECT fixture.plan_id, source."name", fixture.test_code, fixture.price_cents,
     source."includedStreamMinutes", source."includedStorageMinutes", source."includedCredits",
-    source."includedEvents", source."includedAffiliates", source."overageCreditCostCents",
+    source."includedEvents", source."includedAffiliates", source."includedEmails", source."overageCreditCostCents",
     source."overflowWatchHourPriceCents", source."overflowEventUnitPriceCents",
     source."overflowAffiliateUnitPriceCents", source."overflowStorageMinutePriceCents",
     source."paymentServiceFeeCents", source."transactionFeeRateBps",

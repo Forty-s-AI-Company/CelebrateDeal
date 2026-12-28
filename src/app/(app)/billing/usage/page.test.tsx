@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({
   partnerFunnelPageFindMany: vi.fn(),
   subscriptionFindFirst: vi.fn(),
   transactionFindMany: vi.fn(),
-  refundRecordAggregate: vi.fn(),
   streamUsageReconciliationFindFirst: vi.fn(),
   streamOperationsAlertFindMany: vi.fn(),
 }));
@@ -28,7 +27,6 @@ vi.mock("@/lib/db", () => ({
     teamMembership: { findMany: mocks.teamMembershipFindMany },
     vendorSubscription: { findFirst: mocks.subscriptionFindFirst },
     paymentTransaction: { findMany: mocks.transactionFindMany },
-    refundRecord: { aggregate: mocks.refundRecordAggregate },
     streamUsageReconciliation: { findFirst: mocks.streamUsageReconciliationFindFirst },
     streamOperationsAlert: { findMany: mocks.streamOperationsAlertFindMany },
   }),
@@ -38,23 +36,16 @@ import BillingUsagePage from "./page";
 
 const currentVendor = { id: "vendor-current", betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"] };
 const transactions = [
-  { id: "paid-at-start", vendorId: "vendor-current", status: "paid", occurredAt: new Date("2026-07-01T00:00:00.000Z"), grossAmountCents: 10000, refundedAmountCents: 0, platformFeeCents: 500 },
-  { id: "partially-refunded-before-end", vendorId: "vendor-current", status: "partially_refunded", occurredAt: new Date("2026-07-31T23:59:59.999Z"), grossAmountCents: 5400, refundedAmountCents: 1400, platformFeeCents: 300 },
-  { id: "fully-refunded", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 3000, refundedAmountCents: 3000, platformFeeCents: 100 },
-  { id: "over-refunded", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-07-16T00:00:00.000Z"), grossAmountCents: 2000, refundedAmountCents: 9999, platformFeeCents: 100 },
-  { id: "other-vendor", vendorId: "vendor-other", status: "paid", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 100000, refundedAmountCents: 0, platformFeeCents: 5000 },
-  { id: "pending", vendorId: "vendor-current", status: "pending", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 200000, refundedAmountCents: 0, platformFeeCents: 10000 },
-  { id: "previous-month", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-06-30T23:59:59.999Z"), grossAmountCents: 300000, refundedAmountCents: 0, platformFeeCents: 15000 },
-  { id: "next-month", vendorId: "vendor-current", status: "paid", occurredAt: new Date("2026-08-01T00:00:00.000Z"), grossAmountCents: 400000, refundedAmountCents: 0, platformFeeCents: 20000 },
+  { id: "paid-at-start", vendorId: "vendor-current", status: "paid", occurredAt: new Date("2026-07-01T00:00:00.000Z"), grossAmountCents: 10000, refundedAmountCents: 0 },
+  { id: "partially-refunded-before-end", vendorId: "vendor-current", status: "partially_refunded", occurredAt: new Date("2026-07-31T23:59:59.999Z"), grossAmountCents: 5400, refundedAmountCents: 1400 },
+  { id: "fully-refunded", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 3000, refundedAmountCents: 3000 },
+  { id: "over-refunded", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-07-16T00:00:00.000Z"), grossAmountCents: 2000, refundedAmountCents: 9999 },
+  { id: "other-vendor", vendorId: "vendor-other", status: "paid", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 100000, refundedAmountCents: 0 },
+  { id: "pending", vendorId: "vendor-current", status: "pending", occurredAt: new Date("2026-07-15T00:00:00.000Z"), grossAmountCents: 200000, refundedAmountCents: 0 },
+  { id: "previous-month", vendorId: "vendor-current", status: "refunded", occurredAt: new Date("2026-06-30T23:59:59.999Z"), grossAmountCents: 300000, refundedAmountCents: 0 },
+  { id: "next-month", vendorId: "vendor-current", status: "paid", occurredAt: new Date("2026-08-01T00:00:00.000Z"), grossAmountCents: 400000, refundedAmountCents: 0 },
 ];
 
-const refunds = [
-  { id: "partial-refund", vendorId: "vendor-current", monthKey: "2026-07", status: "processed", platformFeeRefundCents: 120 },
-  { id: "full-refund", vendorId: "vendor-current", monthKey: "2026-07", status: "processed", platformFeeRefundCents: 100 },
-  { id: "other-vendor-refund", vendorId: "vendor-other", monthKey: "2026-07", status: "processed", platformFeeRefundCents: 5000 },
-  { id: "previous-month-refund", vendorId: "vendor-current", monthKey: "2026-06", status: "processed", platformFeeRefundCents: 5000 },
-  { id: "pending-refund", vendorId: "vendor-current", monthKey: "2026-07", status: "pending", platformFeeRefundCents: 5000 },
-];
 
 const previousMonthRecord = {
   id: "usage-june-latest",
@@ -104,17 +95,6 @@ beforeEach(() => {
       transaction.occurredAt < where.OR[1].occurredAt.lt,
     ),
   );
-  mocks.refundRecordAggregate.mockImplementation(async ({ where }) => ({
-    _sum: {
-      platformFeeRefundCents: refunds
-        .filter((refund) =>
-          refund.vendorId === where.vendorId &&
-          refund.monthKey === where.monthKey &&
-          refund.status === where.status,
-        )
-        .reduce((sum, refund) => sum + refund.platformFeeRefundCents, 0),
-    },
-  }));
   mocks.streamUsageReconciliationFindFirst.mockResolvedValue(null);
   mocks.streamOperationsAlertFindMany.mockResolvedValue([]);
 });
@@ -142,15 +122,6 @@ describe("/billing/usage route", () => {
     });
   });
 
-  it("queries processed platform fee returns for only the current vendor and month", async () => {
-    await BillingUsagePage();
-
-    expect(mocks.refundRecordAggregate).toHaveBeenCalledWith({
-      where: { vendorId: currentVendor.id, monthKey: "2026-07", status: "processed" },
-      _sum: { platformFeeRefundCents: true },
-    });
-  });
-
   it("queries this vendor's current-month usage record while keeping the history query unchanged", async () => {
     await BillingUsagePage();
 
@@ -172,12 +143,6 @@ describe("/billing/usage route", () => {
     expect(html).toMatch(/本月活動場次<\/p><p[^>]*>5<\/p>/);
     expect(html).not.toMatch(/本月活動場次<\/p><p[^>]*>99<\/p>/);
     expect(html).toContain("上月紀錄");
-  });
-
-  it("deducts partial and full processed refund platform fees without including other vendors or months", async () => {
-    const html = renderToStaticMarkup(await BillingUsagePage());
-
-    expect(html).toMatch(/預估交易服務費<\/p><p[^>]*>NT\$8<\/p>/);
   });
 
   it("reconciles immutable stream ledger seconds instead of trusting a stale usage counter", async () => {
@@ -287,21 +252,14 @@ describe("/billing/usage route", () => {
     expect(html).not.toContain("影片服務對帳已通過");
   });
 
-  it("renders net revenue and never lets excessive processed refund platform fees make the estimate negative", async () => {
-    mocks.refundRecordAggregate.mockResolvedValueOnce({
-      _sum: { platformFeeRefundCents: 1120 },
-    });
-
+  it("renders net revenue, and no estimate of the cancelled transaction fee (A22-01)", async () => {
     const html = renderToStaticMarkup(await BillingUsagePage());
 
-    expect(html).toContain("本月成交額");
-    expect(html).toContain("預估交易服務費");
     expect(html).toMatch(/本月成交額<\/p><p[^>]*>NT\$140<\/p>/);
-    expect(html).toMatch(/預估交易服務費<\/p><p[^>]*>NT\$0<\/p>/);
+    expect(html).not.toContain("服務費");
     expect(html).not.toContain("NT$154");
     expect(html).not.toContain("NT$10,140");
     expect(html).not.toContain("NT$510");
-    expect(html).not.toContain("-$");
   });
 
   it("shows current-month member and page attribution from immutable stream allocation groups", async () => {

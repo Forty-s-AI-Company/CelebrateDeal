@@ -125,7 +125,7 @@ export default async function BillingUsagePage() {
   requireFeatureOrNotFound(vendor, "billing");
   const monthKey = new Date().toISOString().slice(0, 7);
   const { start, end } = monthRange(monthKey);
-  const [limit, records, currentMonthRecords, streamUsageRecords, streamUsageLedgerEntries, streamUsageAllocationGroups, streamUsagePageGroups, subscription, transactions, refundPlatformFeeTotal, latestStreamReconciliation, streamOperationsAlerts] = await Promise.all([
+  const [limit, records, currentMonthRecords, streamUsageRecords, streamUsageLedgerEntries, streamUsageAllocationGroups, streamUsagePageGroups, subscription, transactions, latestStreamReconciliation, streamOperationsAlerts] = await Promise.all([
     getDb().vendorUsageLimit.findUnique({ where: { vendorId: vendor.id }, include: { billingPlan: true } }),
     getDb().usageRecord.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" }, take: 20 }),
     getDb().usageRecord.findMany({ where: { vendorId: vendor.id, monthKey }, orderBy: { createdAt: "desc" }, take: 20 }),
@@ -156,10 +156,6 @@ export default async function BillingUsagePage() {
         ...settlementMonthPaymentWhere(monthKey, { start, end }),
       },
       orderBy: { occurredAt: "desc" },
-    }),
-    getDb().refundRecord.aggregate({
-      where: { vendorId: vendor.id, monthKey, status: "processed" },
-      _sum: { platformFeeRefundCents: true },
     }),
     getDb().streamUsageReconciliation.findFirst({
       where: { vendorId: vendor.id, monthKey },
@@ -242,16 +238,11 @@ export default async function BillingUsagePage() {
     (sum, transaction) => sum + Math.max(0, transaction.grossAmountCents - transaction.refundedAmountCents),
     0,
   );
-  const estimatedPlatformFees = Math.max(
-    0,
-    transactions.reduce((sum, transaction) => sum + transaction.platformFeeCents, 0) -
-      (refundPlatformFeeTotal._sum.platformFeeRefundCents ?? 0),
-  );
 
   return (
     <>
-       <PageHeader title="用量與扣點" description="追蹤影片服務播放、活動場次、推廣者、儲存分鐘與交易服務費估算；影片服務額度用完後會暫停新播放。" />
-      <div className="mb-6 grid gap-4 lg:grid-cols-4">
+       <PageHeader title="用量與扣點" description="追蹤影片服務播放、活動場次、推廣者與儲存分鐘；影片服務額度用完後會暫停新播放。" />
+      <div className="mb-6 grid gap-4 lg:grid-cols-3">
         <Card className="bg-gradient-to-br from-white to-blue-50">
           <p className="text-sm font-medium text-slate-500">目前方案</p>
           <p className="mt-2 text-2xl font-bold text-slate-950">{subscription?.plan.name ?? limit?.billingPlan?.name ?? "未指定"}</p>
@@ -264,10 +255,6 @@ export default async function BillingUsagePage() {
         <Card>
           <p className="text-sm font-medium text-slate-500">本月成交額</p>
           <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(grossRevenue)}</p>
-        </Card>
-        <Card className="bg-gradient-to-br from-white to-orange-50">
-          <p className="text-sm font-medium text-slate-500">預估交易服務費</p>
-          <p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(estimatedPlatformFees)}</p>
         </Card>
       </div>
       {limit ? (

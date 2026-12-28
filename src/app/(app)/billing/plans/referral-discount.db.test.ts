@@ -477,6 +477,41 @@ describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)",
     }
   });
 
+  it("asks a merchant without a referral about a new list price before charging it, and keeps the old checkout until then (A22-01)", async () => {
+    const plan = await createPlan();
+    const { vendor } = await signUp();
+    const form = await openForm(plan.id);
+    const old = await payment(checkoutId(await submit(form)));
+    expect(old.grossAmountCents).toBe(PRICE_CENTS);
+    const unchanged = await snapshot(vendor.id);
+    await db.billingPlan.update({ where: { id: plan.id }, data: { monthlyPriceCents: 298_000 } });
+
+    // The page that still shows the old price starts nothing and changes nothing.
+    expect(await submit(form)).toBe("/billing/plans?error=price_changed");
+    expect(await snapshot(vendor.id)).toEqual(unchanged);
+
+    const page = await planPage({ error: "price_changed" });
+    expect(page).toContain("方案金額有變動，沒有建立付款");
+    expect(page).toContain("NT$2,980");
+    expect(shownFirstPayment(page, plan.id)).toBe("298000");
+    const confirmed = await checkoutOf(plan.id);
+    expect(confirmed).toMatchObject({ grossAmountCents: 298_000, status: "pending" });
+    expect(confirmed.id).not.toBe(old.id);
+    expect(await payment(old.id)).toMatchObject({ status: "expired", grossAmountCents: PRICE_CENTS });
+  });
+
+  it("activates an old checkout that is paid at its own price after the plan's price and quota changed (A22-01)", async () => {
+    const plan = await createPlan();
+    const { vendor } = await signUp();
+    const old = await checkoutOf(plan.id);
+    await db.billingPlan.update({ where: { id: plan.id }, data: { monthlyPriceCents: 298_000, includedStreamMinutes: 40 } });
+
+    expect(await notify(old.orderNumber, PRICE_CENTS)).toBe(200);
+    expect(await payment(old.id)).toMatchObject({ status: "paid", grossAmountCents: PRICE_CENTS });
+    expect(await activePlan(vendor.id)).toMatchObject({ planId: plan.id });
+    expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).toMatchObject({ billingPlanId: plan.id, streamMinutesLimit: 40 });
+  });
+
   it("leaves the waiting checkout alone when another link was opened meanwhile, and hands it out again at the same amount", async () => {
     const plan = await createPlan();
     const referrer = await createReferrer();

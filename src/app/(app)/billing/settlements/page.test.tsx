@@ -174,6 +174,17 @@ describe("/billing/settlements route", () => {
     expect(Object.fromEntries(groupAmounts(html, "settlement-invoiced-group"))).toEqual({ 月費: 10_000, 超額用量: 2_000, 金流服務費: 1_500, 聯盟管理費: 500, 合計: 14_000 });
   });
 
+  it("lists the monthly fee and overage only when the cancelled platform fees are 0 (A22-01)", async () => {
+    mocks.settlementFindMany.mockResolvedValue([{
+      ...month({ salesCents: 100_000, refundCents: 0, platformFeeCents: 0 }), paymentServiceFeeCents: 0, affiliateManagementFeeCents: 0,
+    }]);
+
+    const html = renderToStaticMarkup(await BillingSettlementsPage());
+
+    expect(Object.fromEntries(groupAmounts(html, "settlement-invoiced-group"))).toEqual({ 月費: 10_000, 超額用量: 2_000, 合計: 12_000 });
+    expect(html).not.toContain("交易服務費");
+  });
+
   it("invoices the transaction fee, and takes no sales into the payout, when the merchant collected", async () => {
     mocks.settlementFindMany.mockResolvedValue([month({ salesCents: 900_000, platformFeeCents: 9_000, merchantCollected: true })]);
     mocks.queryRaw.mockImplementation(async (strings: TemplateStringsArray) =>

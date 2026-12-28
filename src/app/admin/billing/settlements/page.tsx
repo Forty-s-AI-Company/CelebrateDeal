@@ -336,8 +336,9 @@ export default async function AdminBillingSettlementsPage({
             <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
               <Metric label="月費" value={settlement.monthlyFeeCents} />
               <Metric label="超額" value={settlement.overflowFeeCents} />
-              <Metric label="金流月費" value={settlement.paymentServiceFeeCents} />
-              <Metric label="交易服務費" value={settlement.transactionServiceFeeCents} />
+              {/* Fees the platform no longer charges (A22-01): only older months that have them. */}
+              {settlement.paymentServiceFeeCents !== 0 ? <Metric label="金流月費" value={settlement.paymentServiceFeeCents} /> : null}
+              {settlement.transactionServiceFeeCents !== 0 ? <Metric label="交易服務費" value={settlement.transactionServiceFeeCents} /> : null}
               <Metric label="金流手續費" value={settlement.paymentGatewayFeeCents} />
               <Metric label="調整" value={settlement.adjustmentAmountCents} />
             </div>

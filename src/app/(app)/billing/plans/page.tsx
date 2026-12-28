@@ -150,11 +150,14 @@ async function loadPlatformReferralPresentation(
   };
 }
 
-/** What the merchant should know about the referral link they used; null when there is nothing to say. */
+/**
+ * What the merchant should know about the referral link they used; null when
+ * there is nothing to say. Their own link ("self") changes nothing: the page
+ * shows the list price without a word about the referral (A22-01).
+ */
 function referralMessage({ status, discountBps }: PlatformReferralPresentation) {
   switch (status) {
     case "recorded": return `你是透過朋友的推薦連結來的。${discountBps > 0 ? "第一次購買的第一期有折扣。" : ""}`;
-    case "self": return "這是你自己（或你的商家負責帳務的成員）的推薦連結。自己購買方案不算推薦，方案可以照常選購。";
     case "expired": return "推薦連結已過期或已停用。要使用推薦，請再點一次朋友給你的推薦連結。";
     case "ineligible": return "推薦只算第一次購買。你的商家已經買過平台方案，方案可以照常選購。";
     case "used": return "這個推薦連結已經用在另一筆購買。要使用推薦，請再點一次朋友給你的推薦連結。";
@@ -172,7 +175,7 @@ function planDiscountBps(plan: BillingPlan, presentation: PlatformReferralPresen
   return plan.id === WP4_SANDBOX_FIXTURE.planId ? 0 : presentation.discountBps;
 }
 
-/** "第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480"; nothing without a discount. */
+/** "第一期 95 折：NT$2,831（原價 NT$2,980），之後每月 NT$2,980"; nothing without a discount. */
 function FirstPaymentDiscount({ plan, discountBps }: { plan: Pick<BillingPlan, "isActive" | "monthlyPriceCents">; discountBps: number }) {
   const discountedCents = firstPaymentCents(plan, discountBps);
   if (discountedCents === plan.monthlyPriceCents) return null;
@@ -282,7 +285,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
 
   return (
     <>
-       <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
+       <PageHeader title="方案" description="平台只收月費與超量費；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
       {canManageBilling ? <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(finance)} nextPath="/billing/plans" operation="選擇付費方案" /></div> : null}
       <PaymentsNeedingPlatformNotice payments={paymentsNeedingPlatform} />
       {status === "paid" ? (
@@ -368,8 +371,8 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <PlanRow label="內含活動" value={`${plan.includedEvents.toLocaleString()} 場 / 月`} />
               <PlanRow label="內含推廣者" value={`${plan.includedAffiliates.toLocaleString()} 人`} />
               <PlanRow label="儲存額度" value={`${plan.includedStorageMinutes.toLocaleString()} 分鐘`} />
-              <PlanRow label="平台金流月費" value={formatPlanCurrency(plan.paymentServiceFeeCents)} />
-              <PlanRow label="交易服務費" value={`${plan.transactionFeeRateBps / 100}%`} />
+              <PlanRow label="內含寄信" value={plan.includedEmails > 0 ? `${plan.includedEmails.toLocaleString()} 封 / 月` : "不限"} />
+              <PlanRow label="金流手續費" value="由統一金流收取" />
             </div>
             <div className="rounded-lg bg-white p-3 text-xs text-slate-500 shadow-sm">
               <p>超額：影片服務包含額度用完後暫停新播放；月結帳單會依實際用量產生，目前未啟用自動超額扣款。</p>

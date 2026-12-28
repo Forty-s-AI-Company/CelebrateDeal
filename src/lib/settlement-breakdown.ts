@@ -29,6 +29,11 @@ export type SettlementAmounts = {
 
 export type SettlementRow = { label: string; cents: number };
 
+/** A fee the platform no longer charges (A22-01): only older months that have it list it. */
+function formerFee(label: string, cents: number): SettlementRow[] {
+  return cents === 0 ? [] : [{ label, cents }];
+}
+
 export function settlementBreakdown(settlement: SettlementAmounts, platformCollected: boolean) {
   const {
     carriedInCents, carriedOutCents, finalPayoutAmountCents, payoutableAmountCents,
@@ -43,7 +48,7 @@ export function settlementBreakdown(settlement: SettlementAmounts, platformColle
       { label: "成交額", cents: grossRevenueCents + refundAmountCents },
       { label: "退款金額", cents: -refundAmountCents },
       { label: "金流手續費", cents: -paymentGatewayFeeCents },
-      { label: "交易服務費", cents: -transactionServiceFeeCents },
+      ...formerFee("交易服務費", -transactionServiceFeeCents),
     );
     if (returnedFeeCents !== 0) payoutRows.push({ label: "退回的手續費", cents: returnedFeeCents });
   }
@@ -58,10 +63,10 @@ export function settlementBreakdown(settlement: SettlementAmounts, platformColle
   const invoicedRows: SettlementRow[] = [
     { label: "月費", cents: settlement.monthlyFeeCents },
     { label: "超額用量", cents: settlement.overflowFeeCents },
-    { label: "金流服務費", cents: settlement.paymentServiceFeeCents },
+    ...formerFee("金流服務費", settlement.paymentServiceFeeCents),
     // Taken from the payout when the platform collects; otherwise invoiced.
-    ...(platformCollected ? [] : [{ label: "交易服務費", cents: transactionServiceFeeCents }]),
-    { label: "聯盟管理費", cents: settlement.affiliateManagementFeeCents },
+    ...(platformCollected ? [] : formerFee("交易服務費", transactionServiceFeeCents)),
+    ...formerFee("聯盟管理費", settlement.affiliateManagementFeeCents),
   ];
 
   return {

@@ -136,12 +136,16 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
   const planFeePrepaid = invoice.monthlyFeeCents === 0 && (await planFeePrepaidReader(db, vendor.id))(invoice);
   const isReceipt = invoice.status === "paid";
   const title = isReceipt ? "付款收據" : "帳單明細";
-  const lineItems = [
-    ["平台月費", invoice.monthlyFeeCents],
-    ["超額用量費", invoice.overflowFeeCents],
+  // Fees the platform no longer charges (A22-01) are only listed on older invoices that have them.
+  const formerFees = ([
     ["金流服務費", invoice.paymentServiceFeeCents],
     ["交易服務費", invoice.transactionServiceFeeCents],
     ["聯盟結算管理費", invoice.affiliateManagementFeeCents],
+  ] as const).filter(([, amount]) => amount !== 0);
+  const lineItems = [
+    ["平台月費", invoice.monthlyFeeCents],
+    ["超額用量費", invoice.overflowFeeCents],
+    ...formerFees,
   ] as const;
 
   return (

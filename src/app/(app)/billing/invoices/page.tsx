@@ -27,11 +27,15 @@ export default async function BillingInvoicesPage() {
     .filter((invoice) => ["issued", "overdue"].includes(invoice.status))
     .reduce((sum, invoice) => sum + invoice.totalCents, 0);
 
+  // Fees the platform no longer charges (A22-01) only get a column for older invoices that have them.
+  const showServiceFees = invoices.some((invoice) => serviceFeeCents(invoice) !== 0);
+  const showAffiliateFee = invoices.some((invoice) => invoice.affiliateManagementFeeCents !== 0);
+
   return (
     <>
       <PageHeader
         title="帳單"
-        description="彙整平台月費、超額用量費、金流服務費、交易服務費與聯盟結算管理費。"
+        description="彙整平台月費與超額用量費。"
       />
 
       <div className="mb-6 grid gap-4 md:grid-cols-3">
@@ -57,7 +61,7 @@ export default async function BillingInvoicesPage() {
       </div>
 
       {invoices.length === 0 ? (
-        <EmptyState title="尚無帳單" description="每月結算後，有應付費用的月份會在這裡列出月費、超額費與服務費明細；沒有應付費用的月份不會開帳單。" />
+        <EmptyState title="尚無帳單" description="每月結算後，有應付費用的月份會在這裡列出月費與超額費明細；沒有應付費用的月份不會開帳單。" />
       ) : (
         <Card className="overflow-hidden p-0">
           <div className="border-b border-border px-5 py-4">
@@ -75,8 +79,8 @@ export default async function BillingInvoicesPage() {
                   <th className="px-5 py-3">月份</th>
                   <th className="px-5 py-3">月費</th>
                   <th className="px-5 py-3">超額</th>
-                  <th className="px-5 py-3">金流 / 交易</th>
-                  <th className="px-5 py-3">聯盟管理</th>
+                  {showServiceFees ? <th className="px-5 py-3">金流 / 交易</th> : null}
+                  {showAffiliateFee ? <th className="px-5 py-3">聯盟管理</th> : null}
                   <th className="px-5 py-3">總額</th>
                   <th className="px-5 py-3">狀態</th>
                   <th className="px-5 py-3">繳費期限</th>
@@ -103,8 +107,8 @@ export default async function BillingInvoicesPage() {
                         {prepaid ? <PlanFeePrepaidNote inline /> : null}
                       </td>
                       <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.overflowFeeCents)}</td>
-                      <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.paymentServiceFeeCents + invoice.transactionServiceFeeCents)}</td>
-                      <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td>
+                      {showServiceFees ? <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(serviceFeeCents(invoice))}</td> : null}
+                      {showAffiliateFee ? <td className="hidden md:table-cell md:px-5 md:py-4">{formatCurrency(invoice.affiliateManagementFeeCents)}</td> : null}
                       <td className="order-4 text-right font-bold text-slate-950 md:px-5 md:py-4 md:text-left"><MobileLabel>總額</MobileLabel>{formatCurrency(invoice.totalCents)}</td>
                       <td className="order-2 text-right md:px-5 md:py-4 md:text-left"><Badge tone={invoiceStatusTone(invoice.status)}>{invoiceStatusLabel(invoice.status)}</Badge></td>
                       <td className="order-5 col-span-2 text-slate-600 md:px-5 md:py-4">
@@ -124,6 +128,10 @@ export default async function BillingInvoicesPage() {
       )}
     </>
   );
+}
+
+function serviceFeeCents(invoice: { paymentServiceFeeCents: number; transactionServiceFeeCents: number }) {
+  return invoice.paymentServiceFeeCents + invoice.transactionServiceFeeCents;
 }
 
 function MobileLabel({ children }: { children: string }) {
