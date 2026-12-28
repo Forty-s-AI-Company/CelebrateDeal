@@ -52,9 +52,11 @@ const utcTimestamp = (value: Date) => Prisma.sql`(${value.toISOString()}::timest
  * How many referred merchants of each referrer are paying customers, measured
  * at `asOf`. A merchant counts when all of these hold:
  *
- * - its first plan payment, the one that made it this referrer's merchant, was
- *   more than 7 days before `asOf`;
- * - that payment's commission is not void and was not fully taken back;
+ * - a plan payment that earned this referrer a commission was made more than 7
+ *   days before `asOf`, and that commission is not void and was not fully taken
+ *   back. That is its first payment, or a later plan purchase when the first
+ *   payment was refunded (a later purchase never counts earlier than the first
+ *   payment would);
  * - it has an active subscription to a paid plan now;
  * - it has no unpaid invoice more than 30 days past its due date at `asOf`;
  * - the platform did not stop its referral commissions;
@@ -73,7 +75,7 @@ export async function countPayingReferredVendors(
     SELECT c."ownerUserId", COUNT(DISTINCT c."vendorId")::int AS "count"
     FROM "PlatformReferralCommission" c
     WHERE c."ownerUserId" IN (${Prisma.join(input.ownerUserIds)})
-      AND c."kind" = 'first_payment'
+      AND c."kind" IN ('first_payment', 'plan_change')
       AND c."status" <> 'void'
       AND EXISTS (
         SELECT 1 FROM "PlatformReferralCommissionLedgerEntry" paid

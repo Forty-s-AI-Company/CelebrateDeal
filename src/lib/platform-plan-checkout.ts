@@ -365,6 +365,16 @@ async function staleCheckoutPath(transaction: PaymentTransaction, actor: { id: s
   return outcome === "retry" ? null : STALE_CHECKOUT_PATHS[outcome];
 }
 
+/**
+ * "The amount changed" is only said when it is about the same page. An older
+ * page without the amount, or one whose referral is not the browser's any
+ * more, may show the merchant the very same amount again.
+ */
+function unconfirmedPricePath(formData: FormData, usedReferralClickId: string | null) {
+  const samePage = formData.has(SHOWN_FIRST_PAYMENT_FIELD) && (formText(formData, "platformReferralClickId") || null) === usedReferralClickId;
+  return `/billing/plans?error=${samePage ? "price_changed" : "confirm_price"}`;
+}
+
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
   await getDb().$transaction(async (tx) => {
     await tx.paymentTransaction.updateMany({
@@ -483,7 +493,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
 
         // Before anything is written: an older checkout stays as it is until
         // the merchant confirms the new amount on the plan page.
-        if (!sawFirstPayment(formData.get(SHOWN_FIRST_PAYMENT_FIELD), pricing)) return { outcome: "price_changed" as const };
+        if (!sawFirstPayment(formData.get(SHOWN_FIRST_PAYMENT_FIELD), pricing)) return { outcome: "price_unconfirmed" as const };
 
         if (requiresPayment) {
           const existing = await existingPlanCheckout(tx, { plan, pricing, buyer, now: selectedAt, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
@@ -623,8 +633,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
       if (result.outcome === "current") {
         return { kind: "redirect", path: "/billing/plans?status=current" };
       }
-      if (result.outcome === "price_changed") {
-        return { kind: "redirect", path: "/billing/plans?error=price_changed" };
+      if (result.outcome === "price_unconfirmed") {
+        return { kind: "redirect", path: unconfirmedPricePath(formData, referralClickId) };
       }
       if (result.outcome === "conflict") {
         return { kind: "redirect", path: "/billing/plans?error=conflict" };

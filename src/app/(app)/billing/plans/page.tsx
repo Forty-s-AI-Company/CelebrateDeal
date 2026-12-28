@@ -77,6 +77,7 @@ function checkoutErrorMessage(error: string, unresolvedLivePayment: boolean) {
   if (error === "unavailable") return "方案不存在或已停止銷售，請重新整理後再選擇。";
   if (error === "provider_not_configured") return "平台付款服務尚未完成設定，方案尚未啟用，請聯絡客服。";
   if (error === "price_changed") return "方案金額有變動，沒有建立付款。請看下方最新的金額，確認後再選擇一次方案。";
+  if (error === "confirm_price") return "剛才的頁面不是最新的，沒有建立付款。請確認下方的金額，再選擇一次方案。";
   if (error === "checkout") return "付款頁建立失敗，方案尚未啟用，請稍後再試。";
   // A21-02: the merchant pressed again for a payment that is still undecided.
   if (error === "confirming") return "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。";

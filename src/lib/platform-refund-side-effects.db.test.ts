@@ -25,6 +25,7 @@ import { closeManualReconciliationEvent } from "@/lib/payment-webhook-manual-rec
 import { executePayUniRefund } from "@/lib/payuni-refund-execution";
 import { reconcilePayUniRefund } from "@/lib/payuni-refund-reconciliation";
 import { getOrCreateSelfServePlatformReferralCode } from "@/lib/platform-referral-self-serve";
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 
 // A21-03: a refund started or reconciled by platform finance corrects the
 // same downstream books as a refund notification: the platform referral
@@ -118,6 +119,24 @@ async function payInvoice(vendorId: string, invoice: { id: string; totalCents: n
   return { payment, orderNumber };
 }
 
+/** The vendor's upgrade to a NT$2,000 plan, paid in the month of its first payment: the month already has its commission. */
+async function paidUpgrade(vendorId: string, paidAt = "2026-10-20T03:00:00.000Z") {
+  const suffix = randomUUID();
+  const plan = await db.billingPlan.create({ data: { code: `refund-upgrade-${suffix}`, name: "Refund upgrade", monthlyPriceCents: 2 * PLAN_PRICE_CENTS } });
+  const subscription = await db.vendorSubscription.create({ data: { vendorId, planId: plan.id, paymentMode: "platform", status: "pending_payment" } });
+  const orderNumber = `UPGRADE-${suffix}`;
+  const payment = await db.paymentTransaction.create({
+    data: {
+      vendorId, providerName: "payuni", orderNumber, paymentMode: "platform", purpose: "platform_subscription",
+      grossAmountCents: 2 * PLAN_PRICE_CENTS, netAmountCents: 2 * PLAN_PRICE_CENTS, currency: "TWD", status: "pending",
+      metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: subscription.id, billingPlanId: plan.id },
+    },
+  });
+  await pay(vendorId, orderNumber, 2 * PLAN_PRICE_CENTS, paidAt);
+  expect(await db.platformReferralCommission.count({ where: { paymentTransactionId: payment.id } })).toBe(0);
+  return { payment, orderNumber };
+}
+
 function platformRefund(vendorId: string, transactionId: string, refundAmountCents: number) {
   return executePayUniRefund({
     db, vendorId, transactionId, refundAmountCents, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0, reason: "synthetic", actor,
@@ -204,6 +223,20 @@ describe.each(PATHS)("%s corrects the platform referral commission and the invoi
     await refund(vendor.id, payment.id, 75_000);
     expect(await commissionOf(payment.id)).toEqual({ status: "void", balance: 0, refundEntries: 2 });
     expect(await refundBooks(payment.id)).toEqual({ status: "refunded", refundedAmountCents: PLAN_PRICE_CENTS, processed: 2 });
+  });
+
+  it("gives the month to the upgrade paid in the same month when the first payment is refunded (A21-10)", async () => {
+    const { vendor, payment, referrer } = await referredVendor();
+    const other = await referredVendor(undefined, referrer);
+    const upgrade = await paidUpgrade(vendor.id);
+
+    await refund(vendor.id, payment.id, PLAN_PRICE_CENTS);
+
+    expect(await commissionOf(payment.id)).toEqual({ status: "void", balance: 0, refundEntries: 1 });
+    expect(await commissionOf(upgrade.payment.id)).toEqual({ status: "pending", balance: 2 * COMMISSION_CENTS, refundEntries: 0 });
+    expect(await db.platformReferralCommission.findUnique({ where: { paymentTransactionId: upgrade.payment.id } }))
+      .toMatchObject({ kind: "plan_change", ownerUserId: referrer.user.id, monthKey: "2026-10", serviceMonthKey: "2026-10" });
+    expect(await commissionOf(other.payment.id)).toEqual({ status: "pending", balance: COMMISSION_CENTS, refundEntries: 0 });
   });
 
   it("voids the whole commission on a single full refund, for this vendor only", async () => {
@@ -572,6 +605,31 @@ describe("invoice projection refuses what it cannot trust (A21-03)", () => {
     expect(providerMocks.refundPayment).not.toHaveBeenCalled();
     expect(await invoiceStatus(invoice.id)).toBe("paid");
     expect(await commissionOf(payment.id)).toMatchObject({ status: "pending", balance: COMMISSION_CENTS });
+  });
+});
+
+describe("a platform refund of the first payment while the upgrade's own notifications arrive (A21-10)", () => {
+  it("leaves one commission in force, less what was refunded of the upgrade, booked at once or by the reconciliation", async () => {
+    const isConflict = (error: unknown) => { if (!isRetryableTransactionConflict(error)) throw error; };
+    for (let round = 0; round < 5; round += 1) {
+      const { vendor, payment } = await referredVendor();
+      const upgrade = await paidUpgrade(vendor.id);
+      const eventId = `part-${randomUUID()}`;
+      const [refunded] = await Promise.all([
+        platformRefund(vendor.id, payment.id, PLAN_PRICE_CENTS),
+        // PayUni sends a notification again when it was not accepted.
+        pay(vendor.id, upgrade.orderNumber, 2 * PLAN_PRICE_CENTS, "2026-10-20T03:00:00.000Z").catch(isConflict),
+        notifyRefund(vendor.id, upgrade.orderNumber, eventId, 50_000, false).catch(isConflict),
+      ]);
+      // After three database conflicts the refund, already made by PayUni, waits for finance to reconcile it.
+      expect(["completed", "completion_pending_reconciliation"]).toContain(refunded.disposition);
+      if (refunded.disposition !== "completed") await expect(reconcile(payment.id, PLAN_PRICE_CENTS)).resolves.toMatchObject({ disposition: "reconciled" });
+      expect(await refundBooks(payment.id)).toMatchObject({ status: "refunded", processed: 1 });
+      await notifyRefund(vendor.id, upgrade.orderNumber, eventId, 50_000, false);
+      await pay(vendor.id, upgrade.orderNumber, 2 * PLAN_PRICE_CENTS, "2026-10-20T03:00:00.000Z");
+      expect(await commissionOf(payment.id)).toMatchObject({ status: "void", balance: 0 });
+      expect(await commissionOf(upgrade.payment.id)).toEqual({ status: "pending", balance: 30_000, refundEntries: 1 });
+    }
   });
 });
 

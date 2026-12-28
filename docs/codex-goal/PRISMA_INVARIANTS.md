@@ -1641,7 +1641,7 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 兩張新表：FK `ownerUserId` → `User(id)` ON DELETE CASCADE；`ENABLE ROW LEVEL SECURITY`，沒有 policy。`createdById`／`endedById` 只是參考，以 audit log 為準。
 - `PlatformReferralAttribution` 新增 `discountBpsSnapshot INTEGER NOT NULL DEFAULT 0`（CHECK 0–1500）與可為空的 `listPriceCentsSnapshot`：這筆結帳建立時的折扣與原價，既有列是 0 與 NULL。
 - `PlatformReferralCommission_kind_check` 改成舊規則的超集：多允許 `kind = plan_change` 且 `invoiceId` 為 NULL。
-- 唯一鍵 `PlatformReferralCommission_vendorId_serviceMonthKey_key` 換成 partial unique `PlatformReferralCommission_active_vendor_month_key`（`(vendorId, serviceMonthKey) WHERE status <> 'void'`，登記在 `scripts/prisma-drift-allowlist.json` 與 `prisma-unmanaged-indexes.db.test.ts`）：第一次付款、續費與換方案共用，同一商家同一個月最多一筆有效佣金；全額退款或拒付敗訴後同月再付款可以有新的一筆。帳目已沖到 0 但狀態還不是 `void` 的那筆，由 `serviceMonthTaken` 在建立新佣金的同一個 Serializable 交易內改成 `void`。
+- 唯一鍵 `PlatformReferralCommission_vendorId_serviceMonthKey_key` 換成 partial unique `PlatformReferralCommission_active_vendor_month_key`（`(vendorId, serviceMonthKey) WHERE status <> 'void'`，登記在 `scripts/prisma-drift-allowlist.json` 與 `prisma-unmanaged-indexes.db.test.ts`）：第一次付款、續費與換方案共用，同一商家同一個月最多一筆有效佣金；全額退款或拒付敗訴後同月再付款可以有新的一筆。帳目已沖到 0 但狀態還不是 `void` 的那筆，由 `serviceMonthTaken` 在建立新佣金的同一個 Serializable 交易內改成 `void`。某一筆佣金被全額沖回、同月還有另一筆有效方案付款時，由 `accrueRemainingPlanPayment` 在同一個退款交易內替那一筆建立 `plan_change`；`paymentTransactionId @unique` 與這個唯一鍵一起保證不重複。
 - 不變量：
   - 金額只在伺服器決定：折扣在選方案的 Serializable 交易內計算，付款 metadata、歸因 snapshot 與 `PaymentTransaction.grossAmountCents` 同一次寫入；付款通知金額必須等於 `grossAmountCents`。
   - 已存在的 `PlatformReferralCommission` 不因等級或約定改變；重送付款通知沿用原本的 `commissionRateBpsSnapshot`。

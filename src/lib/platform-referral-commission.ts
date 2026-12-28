@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { commissionAmountCents, AffiliateCommissionRateBps } from "@/lib/affiliate-commission";
+import { platformPaymentWorkItemMarker } from "@/lib/platform-payment-work-items";
 import { FAILED_PLATFORM_SUBSCRIPTION_STATUS, referralOwnerBuyerVendorRoleSelect } from "@/lib/platform-referral";
 import { resolvePlatformReferralRateBps } from "@/lib/platform-referral-program";
 import { selfServeCommissionRateBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
@@ -27,11 +28,15 @@ export type PlatformReferralCommissionDb = Pick<
   "platformReferralAttribution" | "platformReferralCommission" | "platformReferralCommissionLedgerEntry"
 >;
 
-/** A refund or dispute also reads the referrer's payout of that month (see readPayoutHoldingCommission). */
-export type PlatformReferralReversalDb = PlatformReferralCommissionDb & Pick<Prisma.TransactionClient, "platformReferralPayout">;
-
 /** Accrual also reads the vendor stop (review A8), the payment's checkout time and the referrer's level of the month (A21-10). */
 export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb;
+
+/**
+ * A refund or dispute also reads the referrer's payout of that month (see
+ * readPayoutHoldingCommission), and may give the month to another plan payment
+ * of the vendor (accrueRemainingPlanPayment).
+ */
+export type PlatformReferralReversalDb = PlatformReferralAccrualDb & Pick<Prisma.TransactionClient, "platformReferralPayout" | "vendorSubscription">;
 
 export type PlatformReferralRenewalDb = PlatformReferralAccrualDb & Pick<Prisma.TransactionClient, "invoice">;
 
@@ -354,16 +359,34 @@ async function createCommissionWithAccrual(
 }
 
 /**
+ * Whether a plan payment of the referred vendor still counts: its first
+ * payment, or a later plan purchase that kept its commission when the first
+ * payment was refunded (recheck MINOR-A). One reversed to nothing does not,
+ * also while its status is still pending: partial refunds that take the whole
+ * commission, or an administrator voiding the payout that held it (review
+ * MINOR-2).
+ */
+async function planPaymentInForce(db: PlatformReferralCommissionDb, firstPayment: { id: string; vendorId: string; status: string }) {
+  if (firstPayment.status !== "void" && await ledgerBalance(db, firstPayment.id) > 0) return true;
+  const laterPurchases = await db.platformReferralCommission.findMany({
+    where: { vendorId: firstPayment.vendorId, kind: "plan_change", status: { not: "void" } },
+    select: { id: true },
+  });
+  for (const purchase of laterPurchases) if (await ledgerBalance(db, purchase.id) > 0) return true;
+  return false;
+}
+
+/**
  * Whether a referred vendor's later payment (a monthly invoice or another plan
  * purchase) for `serviceMonthKey` earns its referrer a commission, and which
  * referral it belongs to. Null, with the payment unaffected, when:
- * - the vendor has no first-payment commission, or it is void (fully
- *   refunded or chargeback lost) or its ledger balance is 0 or less (partial
- *   refunds that add up to the whole amount, a voided payout): the vendor is
- *   no longer a referred vendor;
- * - the month is not after the first payment's month (the first payment
- *   already paid for its own month; review M-1 double charge), or the vendor
- *   already has a commission in force for that month;
+ * - the vendor has no first-payment commission, or none of its plan payments
+ *   (the first one or a later plan purchase) has a commission in force any
+ *   more, because each was refunded, charged back or voided to nothing: the
+ *   vendor is no longer a referred vendor;
+ * - the month is before the first payment's month, or the vendor already has a
+ *   commission in force for that month (the first payment holds its own month;
+ *   review M-1 double charge);
  * - the referral code was deactivated (new commissions stop, earlier ones stay);
  * - the referrer's account is not active (held, disabled or deleted);
  * - the referrer holds a finance role (owner, admin, accountant) in the
@@ -374,19 +397,22 @@ async function createCommissionWithAccrual(
  */
 async function laterPaymentReferral(
   db: PlatformReferralAccrualDb,
-  input: { vendorId: string; paymentTransactionId: string; serviceMonthKey: string; occurredAt: Date },
+  input: {
+    vendorId: string;
+    paymentTransactionId: string;
+    serviceMonthKey: string;
+    occurredAt: Date;
+    /** The payment itself carries the referral on, in place of one that was just taken back. */
+    replacesReversed?: true;
+  },
 ) {
   const firstPayment = await db.platformReferralCommission.findFirst({
     where: { vendorId: input.vendorId, kind: "first_payment" },
   });
-  if (!firstPayment || firstPayment.status === "void") return null;
-  // A first payment reversed to nothing also ends the referral even while its
-  // status is still pending: several partial refunds adding up to the whole
-  // amount, or an administrator voiding the payout that held it (review
-  // MINOR-2).
-  if (await ledgerBalance(db, firstPayment.id) <= 0) return null;
+  if (!firstPayment) return null;
+  if (!input.replacesReversed && !await planPaymentInForce(db, firstPayment)) return null;
   // YYYY-MM compares in calendar order.
-  if (input.serviceMonthKey <= firstPayment.serviceMonthKey) return null;
+  if (input.serviceMonthKey < firstPayment.serviceMonthKey) return null;
 
   const attribution = await db.platformReferralAttribution.findUnique({
     where: { subscriptionId: firstPayment.subscriptionId },
@@ -410,6 +436,33 @@ async function laterPaymentReferral(
     selfServeOwnerUserId: attribution.referralCode.selfServeOwnerUserId,
     codeRateBpsSnapshot: firstPayment.commissionRateBpsSnapshot,
     occurredAt: input.occurredAt,
+  };
+}
+
+/** The commission of a plan purchase after the first one: on the whole amount paid, for the month it was paid in. */
+async function planPurchaseCommission(
+  db: PlatformReferralAccrualDb,
+  referral: NonNullable<Awaited<ReturnType<typeof laterPaymentReferral>>>,
+  payment: { vendorId: string; subscriptionId: string; paymentTransactionId: string; grossAmountCents: number; currency: string; occurredAt: Date },
+): Promise<CommissionIdentity> {
+  const { firstPayment } = referral;
+  const commissionRateBpsSnapshot = await commissionRateBps(db, referral);
+  const paidMonthKey = monthKey(payment.occurredAt);
+  return {
+    ownerUserId: firstPayment.ownerUserId,
+    vendorId: payment.vendorId,
+    subscriptionId: payment.subscriptionId,
+    paymentTransactionId: payment.paymentTransactionId,
+    kind: "plan_change",
+    invoiceId: null,
+    codeSnapshot: firstPayment.codeSnapshot,
+    commissionRateBpsSnapshot,
+    grossAmountCents: payment.grossAmountCents,
+    paidAmountCents: payment.grossAmountCents,
+    commissionAmountCents: commissionAmountCents(payment.grossAmountCents, commissionRateBpsSnapshot),
+    currency: requiredText(payment.currency, "currency").toUpperCase(),
+    monthKey: paidMonthKey,
+    serviceMonthKey: paidMonthKey,
   };
 }
 
@@ -452,28 +505,10 @@ export async function accruePlatformReferralPlanChangeCommission(
     return existing;
   }
 
-  const paidMonthKey = monthKey(input.occurredAt);
-  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey: paidMonthKey });
+  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey: monthKey(input.occurredAt) });
   if (!referral) return null;
 
-  const { firstPayment } = referral;
-  const commissionRateBpsSnapshot = await commissionRateBps(db, referral);
-  const data: CommissionIdentity = {
-    ownerUserId: firstPayment.ownerUserId,
-    vendorId: input.vendorId,
-    subscriptionId: input.subscriptionId,
-    paymentTransactionId: input.paymentTransactionId,
-    kind: "plan_change",
-    invoiceId: null,
-    codeSnapshot: firstPayment.codeSnapshot,
-    commissionRateBpsSnapshot,
-    grossAmountCents: input.grossAmountCents,
-    paidAmountCents: input.grossAmountCents,
-    commissionAmountCents: commissionAmountCents(input.grossAmountCents, commissionRateBpsSnapshot),
-    currency: requiredText(input.currency, "currency").toUpperCase(),
-    monthKey: paidMonthKey,
-    serviceMonthKey: paidMonthKey,
-  };
+  const data = await planPurchaseCommission(db, referral, input);
   if (data.commissionAmountCents === 0) return null;
 
   return createCommissionWithAccrual(db, data, input);
@@ -588,6 +623,77 @@ async function readPayoutHoldingCommission(
   });
 }
 
+const PLAN_CHECKOUT_BILLING_PURPOSE = "platform_subscription_checkout";
+/** Money of the payment is still with the platform. */
+const REMAINING_PAYMENT_STATUSES = ["paid", "partially_refunded"];
+/** The payment activated its plan, which the vendor uses or has replaced since. */
+const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
+
+/**
+ * Recheck MINOR-A: a commission was taken back completely (refund, chargeback)
+ * while the vendor still has another plan payment of the same month, such as
+ * an upgrade in the month of its first purchase. That payment earned nothing,
+ * because the month already had its commission; it earns it now, on what was
+ * paid and at the rate of its month, less what was already refunded of it. The
+ * vendor stays a referred vendor through it: later months and the referrer's
+ * level go on (planPaymentInForce, countPayingReferredVendors). With several,
+ * the newest one earns: the plan the vendor has now.
+ *
+ * Runs in the reversal's own Serializable transaction and is safe to repeat:
+ * the month then has a commission in force, and a payment has at most one
+ * commission ever. laterPaymentReferral refuses a stopped vendor, a
+ * self-referral and an inactive code or referrer. A payment that activated
+ * nothing (platform finance work item) is not a purchase. Voiding a payout is
+ * finance's own decision about the month and does not come here.
+ */
+async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, reversed: { id: string; vendorId: string; serviceMonthKey: string }) {
+  if (await ledgerBalance(db, reversed.id) > 0) return;
+  const { vendorId, serviceMonthKey } = reversed;
+  const [from, until] = [new Date(`${serviceMonthKey}-01T00:00:00.000Z`), new Date(`${serviceMonthKey}-01T00:00:00.000Z`)];
+  until.setUTCMonth(until.getUTCMonth() + 1);
+  const payments = await db.paymentTransaction.findMany({
+    where: {
+      vendorId,
+      paymentMode: "platform",
+      status: { in: REMAINING_PAYMENT_STATUSES },
+      occurredAt: { gte: from, lt: until },
+      metadata: { path: ["billingPurpose"], equals: PLAN_CHECKOUT_BILLING_PURPOSE },
+      platformReferralCommission: null,
+    },
+    orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
+    select: { id: true, providerName: true, grossAmountCents: true, refundedAmountCents: true, currency: true, occurredAt: true, metadata: true },
+  });
+  for (const payment of payments) {
+    const subscriptionId = (payment.metadata as { platformSubscriptionId?: unknown }).platformSubscriptionId;
+    if (typeof subscriptionId !== "string" || platformPaymentWorkItemMarker(payment.metadata)) continue;
+    const subscription = await db.vendorSubscription.findFirst({
+      where: { id: subscriptionId, vendorId, status: { in: ACTIVATED_SUBSCRIPTION_STATUSES } }, select: { id: true },
+    });
+    if (!subscription) continue;
+    const referral = await laterPaymentReferral(db, {
+      vendorId, paymentTransactionId: payment.id, serviceMonthKey, occurredAt: payment.occurredAt, replacesReversed: true,
+    });
+    if (!referral) continue;
+
+    const data = await planPurchaseCommission(db, referral, { ...payment, vendorId, subscriptionId: subscription.id, paymentTransactionId: payment.id });
+    const refundedCents = refundedShareCents(data, payment.refundedAmountCents);
+    if (data.commissionAmountCents - refundedCents <= 0) continue;
+    const event = { providerName: payment.providerName, eventIdentity: `remaining:${payment.id}`, occurredAt: payment.occurredAt };
+    const commission = await createCommissionWithAccrual(db, data, event);
+    if (refundedCents > 0) {
+      await appendPlatformReferralCommissionLedgerEntry(db, {
+        ...event, commissionId: commission.id, entryType: "refund", amountCents: -refundedCents, eventIdentity: `refund:${event.eventIdentity}`,
+      });
+    }
+    return;
+  }
+}
+
+/** The part of a commission that a refund of `refundAmountCents` takes back: in proportion to what the payment collected. */
+function refundedShareCents(commission: { commissionAmountCents: number; paidAmountCents: number }, refundAmountCents: number) {
+  return Math.round((commission.commissionAmountCents * refundAmountCents) / commission.paidAmountCents);
+}
+
 export async function applyPlatformReferralRefund(
   db: PlatformReferralReversalDb,
   input: {
@@ -616,7 +722,7 @@ export async function applyPlatformReferralRefund(
     ? currentBalance
     : Math.min(
         currentBalance,
-        Math.round((commission.commissionAmountCents * input.refundAmountCents) / commission.paidAmountCents),
+        refundedShareCents(commission, input.refundAmountCents),
       );
   if (refundAmount > 0) {
     await appendPlatformReferralCommissionLedgerEntry(db, {
@@ -629,10 +735,12 @@ export async function applyPlatformReferralRefund(
     });
   }
 
-  return db.platformReferralCommission.update({
+  const updated = await db.platformReferralCommission.update({
     where: { id: commission.id },
     data: { status: input.isFullRefund ? "void" : commission.status },
   });
+  await accrueRemainingPlanPayment(db, commission);
+  return updated;
 }
 
 export async function applyPlatformReferralDispute(
@@ -660,8 +768,10 @@ export async function applyPlatformReferralDispute(
     disputeCaseId: input.disputeCaseId,
     occurredAt: input.occurredAt,
   });
-  return db.platformReferralCommission.update({
+  const updated = await db.platformReferralCommission.update({
     where: { id: commission.id },
     data: { status: input.entryType === "dispute_lost" ? "void" : commission.status },
   });
+  await accrueRemainingPlanPayment(db, commission);
+  return updated;
 }

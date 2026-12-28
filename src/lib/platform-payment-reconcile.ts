@@ -1,5 +1,5 @@
 import type { Invoice, PaymentTransaction, Prisma, VendorSubscription } from "@prisma/client";
-import { BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { latePaymentCanActivate, laterPlanSelections, WAITING_PLAN_SELECTION_STATUSES, type LaterPlanSelection } from "@/lib/platform-late-plan-payment";
 import type { PaymentWebhookPayloadInput } from "@/lib/payment-providers/contract";
 import {
   platformPaymentWorkItemMarker,
@@ -116,32 +116,16 @@ async function activatePlatformSubscription(db: Prisma.TransactionClient, input:
   return activated;
 }
 
-const WAITING_STATUSES: readonly string[] = ["pending_payment", "payment_failed"];
-type LaterSelection = Pick<VendorSubscription, "id" | "planId" | "status">;
-
-/**
- * A21-11: whether everything the vendor chose after a selection is the same
- * plan again, none of it is in use or was used, and the vendor still wants it.
- * This reads the selections' states only, not whether money arrived for one. The
- * newest one is not waiting any more when the vendor went back to its current
- * plan, or when another payment of the same plan was used already.
- */
-function onlySamePlanAgain(later: readonly LaterSelection[], planId: string) {
-  return later.length > 0
-    && later.every((selection) => selection.planId === planId && (WAITING_STATUSES.includes(selection.status) || selection.status === "payment_superseded"))
-    && WAITING_STATUSES.includes(later[later.length - 1]!.status);
-}
-
 /**
  * The selection that was paid replaces the later attempts at the same plan:
  * money that still arrives for one of those is a second collection. They were
  * the vendor's newest selections, so the referral is with one of them; it
  * moves to the selection that was paid, which earns the commission.
  */
-async function replaceLaterAttempts(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription, later: readonly LaterSelection[]) {
+async function replaceLaterAttempts(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription, later: readonly LaterPlanSelection[]) {
   const laterIds = later.map((selection) => selection.id);
   await db.vendorSubscription.updateMany({
-    where: { vendorId: input.vendorId, id: { in: laterIds }, status: { in: [...WAITING_STATUSES] } },
+    where: { vendorId: input.vendorId, id: { in: laterIds }, status: { in: [...WAITING_PLAN_SELECTION_STATUSES] } },
     data: { status: "payment_superseded", endedAt: input.occurredAt },
   });
   const attributions = await db.platformReferralAttribution.findMany({
@@ -176,19 +160,11 @@ async function replaceLaterAttempts(db: Prisma.TransactionClient, input: Platfor
  */
 async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription): Promise<SubscriptionOutcome> {
   const superseded = subscription.status === "payment_superseded";
-  if (!superseded && !WAITING_STATUSES.includes(subscription.status)) return { subscription, workItem: null };
+  if (!superseded && !(WAITING_PLAN_SELECTION_STATUSES as readonly string[]).includes(subscription.status)) return { subscription, workItem: null };
   if (!holdsCollection(input.transaction)) return { subscription, workItem: null };
 
-  const later = await db.vendorSubscription.findMany({
-    where: {
-      vendorId: input.vendorId,
-      createdAt: { gt: subscription.createdAt },
-      plan: { code: { not: BETA_PLAN_CODE } },
-    },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    select: { id: true, planId: true, status: true },
-  });
-  if (onlySamePlanAgain(later, subscription.planId) && !platformPaymentWorkItemMarker(input.trustedMetadata)) {
+  const later = await laterPlanSelections(db, subscription);
+  if (later.length > 0 && latePaymentCanActivate(subscription, later) && !platformPaymentWorkItemMarker(input.trustedMetadata)) {
     await replaceLaterAttempts(db, input, subscription, later);
   } else if (superseded || later.length > 0) {
     return recordSupersededPlan(db, input, superseded ? subscription : await db.vendorSubscription.update({

@@ -205,7 +205,7 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     const { vendor } = await signUp("friend-forged");
 
     // The page showed the discount of the cookie's own referral, which this form gives up.
-    expect(await choosePlan(plan.id, foreignClick.id)).toBe("redirect:/billing/plans?error=price_changed");
+    expect(await choosePlan(plan.id, foreignClick.id)).toBe("redirect:/billing/plans?error=confirm_price");
     expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
     expect(await choosePlan(plan.id, foreignClick.id, "99000")).toContain("status=checkout");
 

@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { latePaymentCanActivate, laterPlanSelections } from "@/lib/platform-late-plan-payment";
 import { PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY } from "@/lib/platform-payment-work-items";
 import { selfServeDiscountBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
 import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
@@ -211,28 +211,16 @@ export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferra
  * Whether another vendor's plan selection still needs its referral click
  * (A21-10 review MINOR-2). One waiting for payment, paid, or once active does.
  * One that failed or was replaced does only when it was discounted and a late
- * payment could still activate it, because the discount was given for exactly
- * this referral: nothing was chosen after a failed one, or only the same plan
- * again and the newest attempt is still wanted. This is the rule of
- * applyPaidPlan (platform-payment-reconcile.ts, A21-11), which decides what
- * such a payment does; the free closed-beta plan is given, not chosen.
+ * payment could still activate it (latePaymentCanActivate), because the
+ * discount was given for exactly this referral.
  */
 async function otherVendorHoldsClick(
   db: Pick<PlatformReferralDb, "vendorSubscription">,
   held: { discountBps: number; subscription: { vendorId: string; planId: string; status: string; createdAt: Date } },
 ) {
-  const { vendorId, planId, status, createdAt } = held.subscription;
-  if (!GIVEN_UP_STATUSES.includes(status)) return true;
+  if (!GIVEN_UP_STATUSES.includes(held.subscription.status)) return true;
   if (held.discountBps <= 0) return false;
-  const later = await db.vendorSubscription.findMany({
-    where: { vendorId, createdAt: { gt: createdAt }, plan: { code: { not: BETA_PLAN_CODE } } },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    select: { planId: true, status: true },
-  });
-  const newest = later.at(-1);
-  if (!newest) return status === FAILED_PLATFORM_SUBSCRIPTION_STATUS;
-  return newest.status !== SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS
-    && later.every((selection) => selection.planId === planId && UNPAID_STATUSES.includes(selection.status));
+  return latePaymentCanActivate(held.subscription, await laterPlanSelections(db, held.subscription));
 }
 
 /**
