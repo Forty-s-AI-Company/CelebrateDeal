@@ -221,6 +221,27 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 - **驗收證據**：`production-cutover-receipt` 的 smoke 表格（只寫通過／未通過與時間）。
 - **回滾**：smoke 不改資料（除測試信與測試事件）。失敗就停在 S11 之前，修正後重做；不需要動 alias。
 
+### S10 附加：帳務資料檢查（A20-11、A21，唯讀）
+
+2026-12 的付款與月結改版（#917～#934）部署到有舊資料的正式庫後，在產生任何新月結之前依序做完。每一項都要 owner 當次授權；只輸出識別碼、月份與金額，不輸出買家資料。
+
+| 順序 | 做什麼 | 有結果時 |
+|---|---|---|
+| 1 | S6 到 S7 完成之間**不要產生或鎖定月結**；部署後先重新產生草稿，再鎖定 | 舊草稿不會自動改成新算法 |
+| 2 | 唯讀腳本 `scripts/settlement-missed-payments.ts`（A20-11）：找出月結鎖定後才入帳、沒撥給商家的付款 | 標示 `explained` 的用人工調整補到還沒鎖定的月份；其餘先由財務查清楚 |
+| 3 | 同一商家同一個月有沒有兩張未作廢的月費帳單（下方 SQL；後台月結管理頁也會列出） | 財務決定作廢哪一張；開啟月結帳單功能之前要處理完 |
+| 4 | [付款回呼手冊](payuni-payment-callback-runbook.md)〈A21-14 部署後檢查舊事件〉 | 照手冊逐筆核對 |
+| 5 | 重新部署 Cloudflare 排程 Worker（`--env production`），每日工作才會包含 `/api/jobs/platform-referral-tiers`（A21-10） | 沒部署不影響金額，付款當下會補算；但等級頁面不會在月初自動更新 |
+
+```sql
+SELECT "vendorId", "monthKey", count(*) FROM "Invoice"
+WHERE "invoiceType" = 'monthly' AND "status" <> 'void'
+GROUP BY 1, 2 HAVING count(*) > 1;
+```
+
+- 開始收費前確認 `PAYMENT_RECONCILE_ENABLED=true` 真的生效：付款通知遺失、或通知缺少交易編號時，都要靠補單排程查明入帳。
+- 退回舊版時：推薦折扣、換方案佣金與個別約定停用，新佣金一律 20%；不要使用舊版產生的匯款檔。
+
 ## S11　公開 alias
 
 - **誰做**：owner。**在哪裡**：網域註冊商 Spaceship 的 DNS（把正式網域指向 Vercel；目前不經 Cloudflare 代理，O-7＝否，2026-11-23 確認）、Vercel → `celebrate-deal` → Domains。

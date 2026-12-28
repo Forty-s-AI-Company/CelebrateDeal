@@ -432,12 +432,12 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 7 | A21-07 | 正式站不顯示「最新消息」；佣金頁用目前餘額並分頁 | 已完成 [#927](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/927)（已審查） |
 | 8 | A21-08 | 沒有指定直播的一頁式網站可以報名 | 已完成 [#921](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/921)（已審查） |
 | 9 | A21-09 | 直播間商品按鈕走下線自己的連結 | 已完成 [#925](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/925)（已審查＋兩次複查） |
-| 10 | A21-10 | 推薦人等級、新客第一期折扣與個別約定 | @@Q2110@@ |
+| 10 | A21-10 | 推薦人等級、新客第一期折扣與個別約定 | 已完成 [#934](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/934)（已審查＋三次複查；migration 20261226100000） |
 | 11 | A21-11 | 付款與月結後續小修（同方案重選、月結鎖定改整批、告警去重等） | 已完成 [#929](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/929)（已審查＋複查） |
 | 12 | A21-12 | 商家月結分組、帳單清單手機版、後台英文狀態 | 已完成 [#928](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/928) |
 | 13 | A21-13 | 報名之後的點擊才能保留推廣佣金 | 已完成 [#930](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/930)（已審查） |
-| 14 | A21-14 | 純數字交易編號不再被當成卡號丟掉，第二筆收款一定有待處理紀錄 | @@Q2114@@ |
-| 15 | A21-15 | 後台財務頁剩下的英文、手機版橫向捲動、補測試 | @@Q2115@@ |
+| 14 | A21-14 | 純數字交易編號不再被當成卡號丟掉，第二筆收款一定有待處理紀錄 | 已完成 [#932](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/932)（已審查＋兩次複查） |
+| 15 | A21-15 | 後台財務頁剩下的英文、手機版橫向捲動、補測試 | 已完成 [#933](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/933) |
 
 驗證：每次合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
 
