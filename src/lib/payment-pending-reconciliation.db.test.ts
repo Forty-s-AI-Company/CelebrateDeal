@@ -1146,7 +1146,7 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(state.order).toMatchObject({ status: "paid", paidAmountCents: PRICE_CENTS });
     expect(await paidOrderEvents(t, c)).toBe(1);
     expect(state.commissions).toHaveLength(1);
-    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: { createdAt: "asc" } });
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
     expect(audits.map((row) => [row.action, row.actorId, row.vendorId])).toEqual([
       ["payment_webhook_exhausted_recovery_requested", "platform-admin-synthetic", t.vendor.id],
       ["payment_webhook_exhausted_recovered", "platform-admin-synthetic", t.vendor.id],
@@ -1311,7 +1311,7 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
     expect(await paidOrderEvents(t, c)).toBe(1);
     await expect(db.webhookEvent.findUniqueOrThrow({ where: { id: exhausted.id } })).resolves.toMatchObject({ status: "processed", retryCount: 6 });
-    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: { createdAt: "asc" } });
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
     expect(audits.map((row) => [row.action, row.actorId, row.vendorId])).toEqual([
       ["payment_webhook_exhausted_recovery_requested", "platform-admin-synthetic", t.vendor.id],
       ["payment_webhook_exhausted_recovered", "platform-admin-synthetic", t.vendor.id],
@@ -1335,7 +1335,7 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: c.transactionId } })).status).toBe("paid");
     expect(await paidOrderEvents(t, c)).toBe(1);
     await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "paid_applied" });
-    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: { createdAt: "asc" } });
+    const audits = await db.auditLog.findMany({ where: { targetType: "WebhookEvent", targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
     expect(audits.map((row) => [row.action, row.actorLabel, row.vendorId])).toEqual([
       ["payment_webhook_exhausted_recovered", "job:payment-reconcile", t.vendor.id],
       ["payment_webhook_exhausted_recovery_post_commit_failed", "job:payment-reconcile", t.vendor.id],
