@@ -31,6 +31,7 @@ vi.mock("@/lib/db", () => ({
 }));
 
 import {
+  assertSettlementStreamUsage,
   importStreamUsageReconciliation,
   resolveStreamUsageReconciliation,
   StreamUsageReconciliationError,
@@ -260,5 +261,41 @@ describe("stream usage reconciliation", () => {
       actorId: "finance-1",
       actorLabel: "finance_admin",
     })).rejects.toMatchObject({ code: "invalid_input" });
+  });
+});
+
+describe("assertSettlementStreamUsage with an invoice first issued after the last change (A21-16)", () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 7, 5, 4, minute));
+  const accepted = { id: "accepted", resolution: "ACCEPT_PROVIDER", createdAt: at(0), updatedAt: at(10), resolvedAt: at(10) };
+  const settlement = { id: "settlement-1", vendorId: "vendor-1", monthKey: "2026-07" };
+
+  async function check(input: { rows?: object[]; invoiceAt: Date | null }) {
+    const invoiceFindFirst = vi.fn().mockResolvedValue(input.invoiceAt && { createdAt: input.invoiceAt });
+    const tx = {
+      streamUsageReconciliation: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue(input.rows ?? [accepted]) },
+      auditLog: { findFirst: vi.fn().mockResolvedValue(null) },
+      invoice: { findFirst: invoiceFindFirst },
+    } as never;
+    const result = await assertSettlementStreamUsage(tx, settlement, "invoice-1").then(() => "allowed", (error: { code: string }) => error.code);
+    expect(invoiceFindFirst).toHaveBeenCalledWith({ where: { id: "invoice-1", vendorId: "vendor-1", monthKey: "2026-07" }, select: { createdAt: true } });
+    return result;
+  }
+
+  it.each([
+    ["after it", at(11), "allowed"],
+    ["one millisecond after it", new Date(at(10).getTime() + 1), "allowed"],
+    ["at the same instant", at(10), "stream_usage_changed"],
+    ["before it", at(9), "stream_usage_changed"],
+    ["never", null, "stream_usage_changed"],
+  ])("invoice issued %s", async (_label, invoiceAt, expected) => {
+    await expect(check({ invoiceAt })).resolves.toBe(expected);
+  });
+
+  it.each([
+    ["a newer report", [{ id: "matched", resolution: null, createdAt: at(20), updatedAt: at(20), resolvedAt: null }, accepted]],
+    ["a decision on an older report", [accepted, { id: "older", resolution: "ACCEPT_INTERNAL", createdAt: at(-5), updatedAt: at(20), resolvedAt: at(20) }]],
+  ])("is refused again after %s", async (_label, rows) => {
+    await expect(check({ rows, invoiceAt: at(15) })).resolves.toBe("stream_usage_changed");
+    await expect(check({ rows, invoiceAt: at(21) })).resolves.toBe("allowed");
   });
 });

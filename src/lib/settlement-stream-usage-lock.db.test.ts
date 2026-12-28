@@ -19,7 +19,7 @@ vi.mock("@/lib/finance-step-up", () => ({
 }));
 
 import { generateSettlementAction, lockSettlementAction, updateSettlementAdjustmentAction } from "@/app/actions";
-import { settlementInvoiceBasis, settlementLockBillingError } from "@/lib/billing-cycle";
+import { generateSettlementForVendor, settlementInvoiceBasis, settlementLockBillingError } from "@/lib/billing-cycle";
 import { runBillingCycleJob } from "@/lib/billing-cycle-job";
 import { getDb } from "@/lib/db";
 import { isSettlementMutationConflict, lockSettlement } from "@/lib/settlement-lock";
@@ -58,20 +58,31 @@ function form(values: Record<string, string>) {
   return data;
 }
 
-/** A merchant whose July is over, generated and invoiced without any stream usage. */
-async function generatedMonth(label: string, { withPlan = true } = {}) {
+async function merchant(label: string) {
   const key = randomUUID();
   const vendor = await db.vendor.create({ data: { name: `A2116 ${label}`, slug: `a2116-${key}`, email: `a2116-${key}@example.test`, betaFeatureGrants: ["billing"] } });
+  return vendor.id;
+}
+
+async function billedMerchant(label: string) {
+  const vendorId = await merchant(label);
+  const key = randomUUID();
+  const plan = await db.billingPlan.create({ data: { name: `A2116 ${key}`, code: `a2116-${key}`, monthlyPriceCents: FEE, overflowWatchHourPriceCents: USAGE_FEE, isActive: false } });
+  await db.vendorSubscription.create({ data: { vendorId, planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } });
+  return vendorId;
+}
+
+/** A merchant whose July is over, generated and invoiced without any stream usage. */
+async function generatedMonth(label: string, { withPlan = true } = {}) {
+  const vendorId = await (withPlan ? billedMerchant(label) : merchant(label));
   if (withPlan) {
-    const plan = await db.billingPlan.create({ data: { name: `A2116 ${key}`, code: `a2116-${key}`, monthlyPriceCents: FEE, overflowWatchHourPriceCents: USAGE_FEE, isActive: false } });
-    await db.vendorSubscription.create({ data: { vendorId: vendor.id, planId: plan.id, paymentMode: "platform", status: "active", startedAt: new Date("2026-01-01T00:00:00.000Z") } });
-    await generate(vendor.id);
-    await expect(invoice(vendor.id)).resolves.toMatchObject({ totalCents: FEE, overflowFeeCents: 0 });
+    await generate(vendorId);
+    await expect(invoice(vendorId)).resolves.toMatchObject({ totalCents: FEE, overflowFeeCents: 0 });
   } else {
-    await db.settlement.create({ data: { vendorId: vendor.id, monthKey: JULY } });
+    await db.settlement.create({ data: { vendorId, monthKey: JULY } });
   }
   minutesPass();
-  return vendor.id;
+  return vendorId;
 }
 
 const generate = (vendorId: string) => redirectOf(() => generateSettlementAction(form({ vendorId, monthKey: JULY })));
@@ -148,6 +159,31 @@ describe("locking a month whose stream usage was reconciled after its draft (A21
     await generate(vendorId);
     await expect(invoice(vendorId)).resolves.toMatchObject({ overflowFeeCents: 0, totalCents: FEE });
     await expect(lock(vendorId)).resolves.toBe(PAGE);
+  });
+
+  it("locks at once when the daily job first issued the invoice after the provider's minutes were accepted, until a report changes again", async () => {
+    // Reports are stamped by the database client, so this one needs the real clock throughout.
+    vi.useRealTimers();
+    const [vendorId, changed] = [await billedMerchant("decided before the invoice"), await billedMerchant("changed after the invoice")];
+    for (const id of [vendorId, changed]) {
+      const { id: reportId } = await report(id, 600);
+      await resolveStreamUsageReconciliation({ id: reportId, resolution: "ACCEPT_PROVIDER", note: "Synthetic decision for the lock check.", actorId: actor.id, actorLabel: actor.role });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await generateSettlementForVendor(id, JULY, { scheduled: true });
+      await expect(invoice(id)).resolves.toMatchObject({ overflowFeeCents: USAGE_FEE, totalCents: FEE + USAGE_FEE });
+    }
+    await expect(lock(vendorId)).resolves.toBe(PAGE);
+    await expect(settlement(vendorId)).resolves.toMatchObject({ status: "locked", overflowFeeCents: BigInt(USAGE_FEE) });
+
+    await expect(report(changed, 0)).resolves.toMatchObject({ status: "MATCHED" });
+    await expect(lock(changed)).resolves.toBe(await waitsForGeneration(changed));
+  });
+
+  it("names the open difference, not the missing invoice, when the month has no invoice yet", async () => {
+    const vendorId = await billedMerchant("no invoice yet");
+    await db.settlement.create({ data: { vendorId, monthKey: JULY } });
+    await report(vendorId, 600);
+    await expect(lock(vendorId)).resolves.toBe(waitsForReconciliation(vendorId));
   });
 
   it("locks at once when every report agreed, and a month that is never billed whatever its reports say", async () => {

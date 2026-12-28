@@ -1066,14 +1066,14 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **月份結束後才開帳單**：月份（UTC，`settlementMonthEnded`）還沒結束時，財務仍可產生月結草稿查看，但不建立也不修改帳單（`month_not_ended`），頁面說明月份結束後才會開帳單。否則會開出只算到當天的帳單，之後排程又不會改它。
 - **應收還沒開帳單就不能鎖定**（`settlementLockBillingError`，`src/lib/billing-cycle.ts`）：鎖定的月份不會再產生，帳單就永遠開不出來。`lockSettlementAction` 在鎖定交易之前檢查，兩種情況擋下，並在月結頁寫出是哪個商家、哪個月份；其他商家與月份照常鎖定（目前一次只能鎖一筆，沒有整批鎖定）：
   - `draft_before_month_end`：月結最後一次寫入早於月份結束（月中看的草稿）。
-  - `invoice_missing`：該月有方案、可以開帳單、沒有任何月費帳單，而重新計算後應收大於 0（或算不出來，例如 Stream 用量對帳未解決）。這裡重新計算，不看草稿存的費用：草稿可能在月底之後只改了人工調整，或是在 `billing` 模組暫時關閉時產生的，存的費用是 0。
+  - `invoice_missing`：該月有方案、可以開帳單、沒有任何月費帳單，而重新計算後應收大於 0（或算不出來）。影片用量對帳未解決而算不出來時，直接回 `stream_reconciliation_required`（A21-16）。這裡重新計算，不看草稿存的費用：草稿可能在月底之後只改了人工調整，或是在 `billing` 模組暫時關閉時產生的，存的費用是 0。
   - 沒有方案、月底時沒有 `billing` 模組、應收 0、帳單已作廢的月份本來就不開帳單，照常可以鎖定。
   - 不處理也會恢復：排程每天重算上個月未鎖定的月結，帳單日之後就會開帳單，再鎖定即可。更早的月份要由財務手動產生。
   - 檢查之後、鎖定之前才入帳的方案付款或新開的帳單會讓答案改變，所以檢查前先記下判斷依據（`settlementInvoiceBasis`：帳單 id，或方案訂閱 id 與模組是否開放），鎖定交易內再讀一次，不同就回 `?error=conflict`，再按一次會得到真正的原因。
   - 影片服務使用量對帳未解決時不能產生月結：回 `?error=stream_reconciliation_required&vendor=…&month=…`，畫面連到 `/admin/billing/stream-reconciliation`，並保留表單的商家與月份。
   - **鎖定時再檢查一次影片使用量對帳（A21-16）**：對帳可能在草稿產生之後才匯入或決定，而鎖定後月結與帳單都不再計算，錯的用量費會永遠留著。`lockSettlement` 在鎖定的 Serializable 交易內呼叫 `assertSettlementStreamUsage`（`src/lib/stream-usage-reconciliation.ts`）；「未解決」的判斷（`MISMATCH` 或 `ESCALATED`）與產生月結共用 `blockingStreamUsageReconciliation`。
     - 未解決：回同一個 `stream_reconciliation_required`（帶商家與月份），什麼都不寫入。
-    - 曾決定採用影片服務的分鐘數（`ACCEPT_PROVIDER`）：財務最後一次手動產生（稽核 `generate_settlement` 記下的 `calculation.streamUsageReconciliationId`）必須用到最新的那筆對帳，否則回 `stream_usage_changed`，頁面附「帶入產生月結」。每日排程重算不算數，因為它不改已開立的帳單。
+    - 曾決定採用影片服務的分鐘數（`ACCEPT_PROVIDER`）：財務最後一次手動產生（稽核 `generate_settlement` 記下的 `calculation.streamUsageReconciliationId`）必須用到最新的那筆對帳，否則回 `stream_usage_changed`，頁面附「帶入產生月結」。每日排程重算不算數，因為它不改已開立的帳單。例外：帳單是在所有對帳紀錄最後一次變更**之後**才第一次開立（`invoice.createdAt` 是那次產生開始的伺服器時間，之後不變），金額已用到最新的對帳，直接放行；時間剛好相同時以擋下為準。
     - 全部一致，或決定沿用平台帳本：用量費不變，不必重新產生。沒有方案或月底時沒有 `billing` 模組的月份不收用量費，不檢查（`invoiceBasisIsBilled`）。
     - 匯入對帳的交易會讀該月月結，所以和鎖定重疊時一定有一方衝突：匯入先完成，鎖定以 `conflict` 失敗；鎖定先完成，匯入自動重試一次，稽核記 `settlementLocked: true`。月份鎖定之後才匯入的不一致不會改月結，仍留在對帳頁待處理。
 - **每個商家每個月只有一張月費帳單**：帳單編號含商家網址（slug），商家可以隨時改網址，所以**不可以用編號或 slug 找帳單**；一律在產生月結的交易內用 `vendorId`＋`monthKey`＋`invoiceType` 找（`monthInvoice`），編號開立後不變。不需要另加唯一鍵：每次產生都先寫同一列月結（`(vendorId, monthKey)` 唯一），交易是 Serializable，兩次產生重疊時一定有一方以 `conflict` 失敗，改網址夾在中間也一樣。更早的版本若已經開出兩張，已付款的優先，其次是未作廢的；另一張不會自動處理，而且還能付款。月結管理頁的「同一個月有兩張以上的帳單」會列出這些月份（`readDuplicateMonthInvoices`，唯讀，不含已作廢的），由財務決定保留哪一張。

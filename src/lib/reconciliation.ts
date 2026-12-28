@@ -10,6 +10,8 @@ export type ReconciliationCheck = {
   expected: string;
   actual: string;
   detail?: string;
+  /** Names of the malformed notice fields, for the exported file only (A21-16); never their values or messages. */
+  fields?: string[];
 };
 
 /**
@@ -106,6 +108,7 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
       actual: "Invalid payload",
       // The notice itself is on the page under 原始資料; finance never reads the parser's own English.
       detail: "這筆通知的內容不是正確的付款通知格式，所以不能逐項核對。通知內容請看「原始資料」；如需協助請交給工程人員。",
+      fields: Object.keys(parsed.error.flatten().fieldErrors).sort(),
     }];
   }
 

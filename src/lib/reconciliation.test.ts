@@ -55,6 +55,7 @@ it.each([
   const [check, ...rest] = await reconcileWebhookEvent({ vendorId: "vendor-1", payload } as never);
   expect(rest).toEqual([]);
   expect(check).toMatchObject({ key: "payload", label: "Normalized payload", status: "fail", expected: "Valid internal payment payload", actual: "Invalid payload" });
+  expect(check?.fields).toEqual(expect.arrayContaining(["eventId", "eventType", "orderNumber"]));
   expect(check?.detail).toContain("不是正確的付款通知格式");
   expect(check?.detail).not.toMatch(/[a-z{}[\]]/iu);
 });

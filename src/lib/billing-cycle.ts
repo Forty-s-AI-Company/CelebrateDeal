@@ -305,7 +305,8 @@ function calculationError(error: unknown) {
  * - `invoice_missing`: the month has no invoice but one is due. The month is
  *   calculated again instead of trusting the draft, whose fees can be 0 for a
  *   reason that no longer holds. A month that cannot be calculated is refused
- *   as well; generating it says why. A month that is never billed (no plan, no
+ *   as well; generating it says why, and one that waits for its stream usage
+ *   reconciliation is told so at once (A21-16). A month that is never billed (no plan, no
  *   billing module when it ended, nothing to charge) and one whose invoice is
  *   void are fine.
  *
@@ -318,7 +319,7 @@ function calculationError(error: unknown) {
 export async function settlementLockBillingError(
   settlement: Pick<Settlement, "vendorId" | "monthKey" | "updatedAt">,
   now = new Date(),
-): Promise<"draft_before_month_end" | "invoice_missing" | null> {
+): Promise<"draft_before_month_end" | "invoice_missing" | "stream_reconciliation_required" | null> {
   const { vendorId, monthKey, updatedAt } = settlement;
   if (!settlementMonthEnded(monthKey, now)) return null;
   if (!settlementMonthEnded(monthKey, updatedAt)) return "draft_before_month_end";
@@ -329,7 +330,9 @@ export async function settlementLockBillingError(
   try {
     return invoiceAmountSnapshot(await calculateSettlement(vendorId, monthKey)).totalCents > 0 ? "invoice_missing" : null;
   } catch (error) {
-    if (calculationError(error)) return "invoice_missing";
+    const refused = calculationError(error);
+    if (refused?.code === "stream_reconciliation_required") return refused.code;
+    if (refused) return "invoice_missing";
     throw error;
   }
 }
@@ -350,6 +353,11 @@ export async function settlementInvoiceBasis(
   const range = monthRange(monthKey);
   const plan = await settlementMonthPlan(db, vendorId, range);
   return plan ? `plan:${plan.id}:${await billingOpenForMonth(db, vendorId, range.end)}` : "no_plan";
+}
+
+/** The month's invoice in a `settlementInvoiceBasis`, or null when it has none. */
+export function invoiceIdOfBasis(basis: string) {
+  return basis.startsWith("invoice:") ? basis.slice("invoice:".length) : null;
 }
 
 /** Whether a month with this `settlementInvoiceBasis` is charged platform fees; one without a plan or the billing module never is. */

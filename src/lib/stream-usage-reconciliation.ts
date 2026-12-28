@@ -91,23 +91,30 @@ function calculatedReconciliationId(after: Prisma.JsonValue | undefined) {
  * - an unresolved difference refuses the lock, as it refuses generating;
  * - once the provider's minutes were accepted, or replaced by a newer report,
  *   finance has to have generated the month by hand with the latest one. The
- *   daily job is not enough: it never changes an issued invoice (A21-01).
+ *   daily job is not enough: it never changes an issued invoice (A21-01). An
+ *   invoice first issued after the last change was calculated with it, so the
+ *   month can be locked; its `createdAt` is the time that run began, before it
+ *   read anything, and never changes. At the same instant the lock is refused.
  *
  * While every report agreed or the internal minutes were kept, the fee is the
  * same with or without them and nothing has to be generated again.
  */
 export async function assertSettlementStreamUsage(
-  tx: Pick<Prisma.TransactionClient, "streamUsageReconciliation" | "auditLog">,
+  tx: Pick<Prisma.TransactionClient, "streamUsageReconciliation" | "auditLog" | "invoice">,
   settlement: StreamUsageMonth & { id: string },
+  invoiceId: string | null,
 ) {
   const { vendorId, monthKey } = settlement;
   if (await blockingStreamUsageReconciliation(tx, settlement)) throw new SettlementStreamUsageError("stream_reconciliation_required", settlement);
   const reconciliations = await tx.streamUsageReconciliation.findMany({
     where: { vendorId, monthKey },
     orderBy: { createdAt: "desc" },
-    select: { id: true, resolution: true },
+    select: { id: true, resolution: true, createdAt: true, updatedAt: true, resolvedAt: true },
   });
   if (!reconciliations.some((row) => row.resolution === "ACCEPT_PROVIDER")) return;
+  const lastChange = Math.max(...reconciliations.flatMap((row) => [row.createdAt, row.updatedAt, row.resolvedAt ?? row.createdAt]).map((time) => time.getTime()));
+  const invoice = invoiceId ? await tx.invoice.findFirst({ where: { id: invoiceId, vendorId, monthKey }, select: { createdAt: true } }) : null;
+  if (invoice && invoice.createdAt.getTime() > lastChange) return;
   const generated = await tx.auditLog.findFirst({
     where: { vendorId, action: "generate_settlement", targetType: "Settlement", targetId: settlement.id },
     orderBy: { createdAt: "desc" },
