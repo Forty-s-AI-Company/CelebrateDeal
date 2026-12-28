@@ -185,6 +185,7 @@ export default async function AdminBillingPayoutsPage({
                                   <FormSubmitButton
                                     pendingChildren="更新中…"
                                     pendingMessage="正在記錄平台出款結果，請勿重複送出。"
+                                    confirmMessage="確認銀行已經完成這筆匯款，並標記為已付款？標記後無法復原。如果還沒匯款，請按取消。"
                                     className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700"
                                   >標記已付款</FormSubmitButton>
                                 </form>
@@ -196,6 +197,8 @@ export default async function AdminBillingPayoutsPage({
                                   <FormSubmitButton
                                     pendingChildren="更新中…"
                                     pendingMessage="正在記錄平台出款失敗，請勿重複送出。"
+                                    confirmDestructive
+                                    confirmMessage="確認這筆匯款失敗？標記後這筆可以重新匯款。如果款項其實已經匯出，請按取消，否則可能付兩次。"
                                     className="h-9 rounded-md bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-700"
                                   >標記匯款失敗</FormSubmitButton>
                                 </form>
@@ -210,6 +213,7 @@ export default async function AdminBillingPayoutsPage({
                                 <FormSubmitButton
                                   pendingChildren="更新中…"
                                   pendingMessage="正在把出款項目切換為重試狀態，請勿重複送出。"
+                                  confirmMessage="確認重試這筆匯款？請先確認銀行沒有匯出上一次的款項，否則可能付兩次。"
                                   className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                                 >標記重試</FormSubmitButton>
                               </form>

@@ -66,6 +66,12 @@ async function fillExactRefundForm(page, transactionId, amount) {
   return form;
 }
 
+/** The refund asks once inside the page before it is sent (A21-16). */
+async function submitRefund(page, form) {
+  await form.getByRole("button", { name: "退款", exact: true }).click();
+  await page.getByRole("alertdialog", { name: /^確認退款？/u }).getByRole("button", { name: "確認", exact: true }).click();
+}
+
 /** Consume one pending handoff through the existing CSRF-protected admin UI.
  * loadProof must use the authenticated exact-source proof endpoint; queryProvider
  * must use the signed sandbox query. Neither adapter may fabricate successful QA.
@@ -84,7 +90,7 @@ async function consumePendingRefund({ receipt, transactionId, expectedSourceSha,
     const duplicateForm = await fillExactRefundForm(duplicate, transactionId, receipt.amount);
     // Persist conservatively before clicking: a timeout may follow submission.
     await onStage?.({ stage: "refund-submit-pending-confirmation", refundSubmissionMayHaveOccurred: true });
-    await firstForm.getByRole("button", { name: "退款", exact: true }).click();
+    await submitRefund(first, firstForm);
     let completed;
     for (let attempt = 0; attempt < 20; attempt += 1) {
       const proof = await loadProof(transactionId, expectedSourceSha);
@@ -97,7 +103,7 @@ async function consumePendingRefund({ receipt, transactionId, expectedSourceSha,
       && completed.status === "refunded" && completed.refundedAmountCents === completed.grossAmountCents);
     const verifyDuplicate = async () => {
     await onStage?.({ stage: "refund-duplicate-check", refundSubmissionMayHaveOccurred: true });
-    await duplicateForm.getByRole("button", { name: "退款", exact: true }).click();
+    await submitRefund(duplicate, duplicateForm);
     await duplicate.waitForURL(`${STAGING_ORIGIN}/admin/billing/dashboard?error=refund_already_processed`, { waitUntil: "domcontentloaded" });
     const final = await loadProof(transactionId, expectedSourceSha);
     assertProofMatchesHandoff(receipt, final, transactionId, expectedSourceSha, now());

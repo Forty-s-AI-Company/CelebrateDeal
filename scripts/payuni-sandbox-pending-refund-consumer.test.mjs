@@ -28,11 +28,18 @@ it.each([{ sourceCommit: "b".repeat(40) }, { orderRef: "b".repeat(12) }, { trade
 });
 
 function pageFixture() {
+  // `click` is the submission: the page asks first (A21-16), and only its 確認 sends the refund.
   const click = vi.fn();
+  let asked = false;
   const form = { count: vi.fn(async () => 1), locator: vi.fn((selector) => ({
     inputValue: vi.fn(async () => selector.includes('name="id"') ? transactionId : "synthetic-csrf"), fill: vi.fn(),
-  })), getByRole: vi.fn(() => ({ click })) };
-  const page = { goto: vi.fn(), getByTestId: vi.fn(() => form), waitForURL: vi.fn(), close: vi.fn() };
+  })), getByRole: vi.fn((_role, { name }) => ({ click: () => { if (name === "退款") asked = true; } })) };
+  const dialog = { getByRole: vi.fn((_role, { name }) => ({ click: () => {
+    if (!asked || name !== "確認") throw new Error("refund-confirmation-missing");
+    asked = false;
+    click();
+  } })) };
+  const page = { goto: vi.fn(), getByTestId: vi.fn(() => form), getByRole: vi.fn(() => dialog), waitForURL: vi.fn(), close: vi.fn() };
   return { page, form, click };
 }
 function runnerFixture({ completed = true, refundStatus = "2", finalCount = 1, providerPatch = {} } = {}) {

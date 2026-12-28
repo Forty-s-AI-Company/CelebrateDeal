@@ -308,7 +308,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               {`本次付款 ${formatPlanCurrency(checkout.discount.amountCents)}（第一期 ${formatReferralDiscount(checkout.discount.discountBps)}），之後每月 ${formatPlanCurrency(checkout.discount.listPriceCents)}。`}
             </p>
           ) : null}
-          <p className="mt-1 text-xs text-amber-800">付款交易由伺服器建立並綁定方案；只有驗證通過的已付款通知 會啟用訂閱與額度。</p>
+          <p className="mt-1 text-xs text-amber-800">這筆付款只用於您選的方案。金流確認收到款項後，方案與額度才會啟用。</p>
           {formAction && Object.keys(checkout.formPayload).length > 0 ? (
             <ExternalPaymentForm action={formAction} payload={checkout.formPayload} />
           ) : checkoutUrl ? (

@@ -35,6 +35,30 @@ const event = {
   },
 } as never;
 
+it.each([
+  ["without any provider notice", {}, "這是系統建立的待人工對帳事項，沒有金流通知內容可檢查。"],
+  ["with an empty raw notice", { raw: {} }, "這是系統建立的待人工對帳事項，沒有金流通知內容可檢查。"],
+  ["that keeps the raw notice", { raw: { TradeNo: "1" } }, "這是系統建立的待人工對帳事項，沒有可以自動核對的項目。金流傳來的內容請看「原始資料」。"],
+])("does not check a system reconciliation item %s as a payment notice (A21-16)", async (_label, extra, detail) => {
+  const manual = { vendorId: "vendor-1", payload: { ...extra, reconciliation: { reason: "duplicate_capture", matchedTransaction: "transaction-1" } } } as never;
+  await expect(reconcileWebhookEvent(manual)).resolves.toEqual([{
+    key: "system_reconciliation_item", label: "System reconciliation item", status: "warning", expected: "none", actual: "none", detail,
+  }]);
+  expect(mocks.paymentTransactionFindFirst).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a malformed notice", { normalized: { provider: "demo" } }],
+  ["a malformed notice next to a reconciliation record", { normalized: {}, reconciliation: { reason: "duplicate_capture" } }],
+  ["an empty payload", {}],
+])("fails %s in plain words, never with the parser's own error (A21-16)", async (_label, payload) => {
+  const [check, ...rest] = await reconcileWebhookEvent({ vendorId: "vendor-1", payload } as never);
+  expect(rest).toEqual([]);
+  expect(check).toMatchObject({ key: "payload", label: "Normalized payload", status: "fail", expected: "Valid internal payment payload", actual: "Invalid payload" });
+  expect(check?.detail).toContain("不是正確的付款通知格式");
+  expect(check?.detail).not.toMatch(/[a-z{}[\]]/iu);
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.paymentTransactionFindFirst.mockResolvedValue({

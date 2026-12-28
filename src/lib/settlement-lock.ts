@@ -3,11 +3,12 @@ import { Prisma, type PrismaClient, type Settlement } from "@prisma/client";
 import { commissionLedgerPayableStates } from "@/lib/affiliate-commission-accounting";
 import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { monthRange } from "@/lib/billing";
-import { settlementInvoiceBasis } from "@/lib/billing-cycle";
+import { invoiceBasisIsBilled, settlementInvoiceBasis } from "@/lib/billing-cycle";
 import { CoursePayoutMutationConflict, syncCoursePayoutsForSettlement } from "@/lib/course-payout-accounting";
 import { isRetryableTransactionConflict, isTransientDbBusy } from "@/lib/serializable-retry";
 import { closePendingAdjustmentsOnLock } from "@/lib/settlement-adjustment";
 import { assertSettlementLockable } from "@/lib/settlement-period";
+import { assertSettlementStreamUsage } from "@/lib/stream-usage-reconciliation";
 
 /**
  * The settlement lock (moved out of src/app/actions.ts with A21-11). One
@@ -130,6 +131,8 @@ export async function lockSettlement(
     if (!locked) throw new SettlementMutationConflict();
     // A21-01 NIT-B: a plan payment or an invoice booked since the check decides anew whether an invoice is due.
     if (await settlementInvoiceBasis(tx, settlement) !== input.invoiceBasis) throw new SettlementMutationConflict();
+    // A21-16: a stream usage difference found since the draft would freeze a wrong usage fee.
+    if (invoiceBasisIsBilled(input.invoiceBasis)) await assertSettlementStreamUsage(tx, settlement);
     // F-039: refunds or carries booked after the calculation need a regeneration; A9-01: open oversold refunds block.
     await assertSettlementLockable(tx, locked);
     // F-049 (review m-4): a pending large adjustment can no longer be approved.

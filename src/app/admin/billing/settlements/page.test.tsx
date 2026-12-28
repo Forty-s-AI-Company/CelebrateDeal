@@ -51,6 +51,7 @@ describe("/admin/billing/settlements feedback", () => {
     ["invoice_missing", "還沒有開帳單"],
     ["month_not_ended", "請在台灣時間次月 1 日上午 8 點之後重新產生月結再鎖定"],
     ["stream_reconciliation_required", "影片服務使用量和平台帳本不一致"],
+    ["stream_usage_changed", "請先手動重新產生這個月份的月結再鎖定"],
     ["lock_busy", "沒有任何變更。請稍後再鎖定一次"],
     ["carry_forward_target_locked", "下一期已經鎖定，因此不能再重新計算或調整。資料未變更"],
   ])("renders safe feedback for %s", async (error, expectedMessage) => {

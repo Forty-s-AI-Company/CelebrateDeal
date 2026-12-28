@@ -11,6 +11,7 @@ import { getCsrfToken } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
 import { planFeePrepaidReader } from "@/lib/plan-fee-month";
+import { invoicePaymentIdempotencyKey, pendingInvoiceCheckoutState } from "@/lib/invoice-checkout-state";
 import { invoiceStatusLabel, invoiceStatusTone, OVERDUE_INVOICE_HINT } from "@/lib/invoice-presentation";
 import { allowedPaymentUrl, checkoutSessionFromMetadata, metadataObject } from "@/lib/payment-checkout-presentation";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
@@ -59,6 +60,18 @@ async function findPendingInvoiceCheckout(
   return checkoutSessionFromMetadata(metadata);
 }
 
+/**
+ * A21-16: whether pressing "pay" now would still answer `checkout_in_progress`.
+ * The address keeps that error after a reload, so it alone never decides it.
+ */
+async function invoiceCheckoutInProgress(db: ReturnType<typeof getDb>, invoice: { id: string; vendorId: string; totalCents: number }) {
+  const payment = await db.paymentTransaction.findFirst({
+    where: { vendorId: invoice.vendorId, checkoutIdempotencyKey: invoicePaymentIdempotencyKey(invoice.vendorId, invoice.id), status: "pending" },
+    select: { providerName: true, paymentMode: true, metadata: true, createdAt: true, grossAmountCents: true },
+  });
+  return payment !== null && pendingInvoiceCheckoutState(payment, invoice) === "in_progress";
+}
+
 const paymentMessages: Record<string, string> = {
   checkout: "付款交易已建立，請依下方付款方式完成付款；系統只會在收到可信的系統通知後標記已付款。",
   paid: "已收到付款通知，這筆帳單已更新為已付款。",
@@ -70,6 +83,8 @@ function paymentMessage(code: string) {
   return paymentMessages[code] ?? null;
 }
 
+const CHECKOUT_IN_PROGRESS = "checkout_in_progress";
+
 const paymentErrors: Record<string, string> = {
   checkout: "目前無法建立付款頁，這筆付款交易已停止，請稍後再試。",
   not_payable: "這筆帳單目前不是可付款狀態。",
@@ -78,8 +93,14 @@ const paymentErrors: Record<string, string> = {
   confirming: "上一筆付款還在確認中，請稍後再試。若您已完成付款，請不要重複付款。",
   manual_review: "這張帳單的付款正在由平台人工確認，確認完成前請不要重複付款。",
   query_failed: "目前無法向金流確認上一筆付款的結果，沒有建立新付款。請稍後再試。",
-  checkout_in_progress: "付款交易正在建立中，系統已避免重複建立交易；請稍候重新整理帳單頁。",
+  [CHECKOUT_IN_PROGRESS]: "付款交易正在建立中。請等幾分鐘，再回帳單列表重新打開這張帳單。",
 };
+
+function paymentErrorMessage(code: string, { needsPlatform, checkoutInProgress }: { needsPlatform: boolean; checkoutInProgress: boolean }) {
+  if (needsPlatform) return "已收到這張帳單的一筆款項，但金額或帳單狀態不符，需要平台處理。平台已收到通知，處理完成前請不要重複付款。";
+  if (code === CHECKOUT_IN_PROGRESS && !checkoutInProgress) return null;
+  return paymentErrors[code] ?? null;
+}
 
 export default async function InvoiceDetailPage({ params, searchParams }: InvoiceDetailPageProps) {
   const { vendor } = await requireVendorFinance("/billing/invoices");
@@ -109,9 +130,8 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
   const paymentErrorCode = queryText(query?.error);
   // A21-02 F-6: money was collected for this invoice but did not settle it.
   const needsPlatform = isPayable && await openInvoicePaymentWorkItem(db, { vendorId: vendor.id, invoiceId: invoice.id }) !== null;
-  const errorMessage = needsPlatform
-    ? "已收到這張帳單的一筆款項，但金額或帳單狀態不符，需要平台處理。平台已收到通知，處理完成前請不要重複付款。"
-    : paymentErrors[paymentErrorCode] ?? null;
+  const checkoutInProgress = paymentErrorCode === CHECKOUT_IN_PROGRESS && isPayable && await invoiceCheckoutInProgress(db, invoice);
+  const errorMessage = paymentErrorMessage(paymentErrorCode, { needsPlatform, checkoutInProgress });
 
   const planFeePrepaid = invoice.monthlyFeeCents === 0 && (await planFeePrepaidReader(db, vendor.id))(invoice);
   const isReceipt = invoice.status === "paid";
@@ -189,6 +209,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
           </div>
           {planFeePrepaid ? <PlanFeePrepaidNote /> : null}
           {invoice.status === "void" ? <p className="mt-3 text-sm text-slate-700">這張帳單已作廢，不用付款；以上是開立時的金額。</p> : null}
+          {invoice.status === "refunded" ? <p className="mt-3 text-sm text-slate-700">這張帳單的款項已由平台退款，不需要再付款。如有疑問請聯絡客服。</p> : null}
         </section>
 
         <section className="ml-auto grid max-w-sm gap-2 border-t border-border pt-5 text-sm">
@@ -203,7 +224,8 @@ export default async function InvoiceDetailPage({ params, searchParams }: Invoic
           csrfToken={csrfToken}
           statusMessage={statusMessage}
           errorMessage={errorMessage}
-          suppressCheckoutStart={needsPlatform || paymentErrorCode === "checkout_in_progress"}
+          suppressCheckoutStart={needsPlatform || checkoutInProgress}
+          offerInvoiceList={checkoutInProgress && !needsPlatform}
         />
 
         <footer className="mt-6 border-t border-border pt-4 text-xs leading-5 text-slate-500">
@@ -221,6 +243,7 @@ function InvoicePaymentSection({
   statusMessage,
   errorMessage,
   suppressCheckoutStart,
+  offerInvoiceList,
 }: {
   invoice: InvoicePaymentView;
   checkout: CheckoutView;
@@ -228,6 +251,7 @@ function InvoicePaymentSection({
   statusMessage: string | null;
   errorMessage: string | null;
   suppressCheckoutStart: boolean;
+  offerInvoiceList: boolean;
 }) {
   const isPayable = ["issued", "overdue"].includes(invoice.status) && invoice.totalCents > 0;
   const formAction = checkout?.mode === "form_post" ? allowedPaymentUrl(checkout.formAction) : null;
@@ -239,6 +263,12 @@ function InvoicePaymentSection({
     <section className="mt-6 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-slate-700">
       {statusMessage && <p className="font-medium text-blue-900">{statusMessage}</p>}
       {errorMessage && <p className="font-medium text-red-700">{errorMessage}</p>}
+      {offerInvoiceList ? (
+        <Link href="/billing/invoices" className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-md border border-border bg-white px-4 font-semibold text-slate-700 hover:bg-slate-50 print:hidden">
+          <ArrowLeft size={16} aria-hidden="true" />
+          返回帳單列表
+        </Link>
+      ) : null}
       <OverdueNotice invoice={invoice} blocked={suppressCheckoutStart} />
 
       {isPayable && !checkout && csrfToken && !suppressCheckoutStart && (

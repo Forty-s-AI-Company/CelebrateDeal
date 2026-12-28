@@ -86,9 +86,13 @@ export default async function BillingInvoicesPage() {
                 {invoices.map((invoice) => {
                   const prepaid = planFeePrepaidFor(invoice);
                   return (
-                    <tr key={invoice.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-5 py-4 hover:bg-slate-50/70 md:table-row md:p-0">
+                    <tr key={invoice.id} className="relative grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-5 py-4 hover:bg-slate-50/70 md:static md:table-row md:p-0">
                       <td className="order-1 font-mono max-md:break-all md:px-5 md:py-4">
-                        <Link href={`/billing/invoices/${invoice.id}`} className="font-semibold text-primary hover:underline">
+                        {/* On a phone the one link covers its whole card, so the tap area is the card and the keyboard still meets one link. */}
+                        <Link
+                          href={`/billing/invoices/${invoice.id}`}
+                          className="font-semibold text-primary hover:underline max-md:after:absolute max-md:after:inset-0 max-md:after:content-[''] max-md:focus-visible:outline-none max-md:focus-visible:after:outline-2 max-md:focus-visible:after:-outline-offset-2 max-md:focus-visible:after:outline-primary"
+                        >
                           {invoice.invoiceNumber}
                         </Link>
                       </td>

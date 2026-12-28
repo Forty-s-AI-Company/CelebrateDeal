@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 const mocks = vi.hoisted(() => ({
   vendorFindUnique: vi.fn(),
+  settlementFindUnique: vi.fn(),
   ledgerAggregate: vi.fn(),
   reconciliationFindUnique: vi.fn(),
   reconciliationCreate: vi.fn(),
@@ -74,6 +75,7 @@ function reconciliationRow(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.vendorFindUnique.mockResolvedValue({ id: "vendor-1" });
+  mocks.settlementFindUnique.mockResolvedValue(null);
   mocks.ledgerAggregate.mockResolvedValue({ _sum: { watchSeconds: 120 } });
   mocks.reconciliationFindUnique.mockResolvedValue(null);
   mocks.reconciliationCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => reconciliationRow(data));
@@ -83,6 +85,7 @@ beforeEach(() => {
   mocks.auditCreate.mockResolvedValue({ id: "audit-1" });
   mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
     vendor: { findUnique: mocks.vendorFindUnique },
+    settlement: { findUnique: mocks.settlementFindUnique },
     streamUsageLedgerEntry: { aggregate: mocks.ledgerAggregate },
     streamUsageReconciliation: {
       findUnique: mocks.reconciliationFindUnique,

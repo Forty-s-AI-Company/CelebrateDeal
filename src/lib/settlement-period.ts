@@ -8,6 +8,7 @@ import {
   OVERSOLD_RECONCILIATION_EVENT_PREFIX,
   openOversoldReconciliationWhere,
 } from "@/lib/payment-webhook-manual-reconciliation";
+import { SettlementStreamUsageError } from "@/lib/stream-usage-reconciliation";
 
 /**
  * F-039 / B03-03 (owner decision D-32): which settlement month a refund
@@ -417,6 +418,7 @@ export function settlementLockErrorCode(error: unknown) {
   if (error instanceof SettlementCarrySourceOpenError) return error.code;
   if (error instanceof SettlementInputsChangedError) return "stale_settlement" as const;
   if (error instanceof SettlementOversoldRefundPendingError) return "oversold_refund_pending" as const;
+  if (error instanceof SettlementStreamUsageError) return error.code;
   return null;
 }
 
@@ -424,12 +426,17 @@ export function settlementLockErrorCode(error: unknown) {
  * Where a refused lock returns: the settlements page with the error code of
  * `settlementLockErrorCode`. A lock refused over open oversold refunds or
  * an unlocked earlier month also names the settlement, so the page can list
- * what blocks it (review MINOR-1). Call only when `settlementLockErrorCode(error)` is not null.
+ * what blocks it (review MINOR-1). One refused over the month's stream usage
+ * (A21-16) also names what finance has to generate again. Call only when `settlementLockErrorCode(error)` is not null.
  */
 export function settlementLockErrorRedirect(error: unknown, settlementId: string) {
   const code = settlementLockErrorCode(error);
   if (!code) return "/admin/billing/settlements";
   const params = new URLSearchParams({ error: code });
-  if (code === "oversold_refund_pending" || code === "carry_source_unlocked") params.set("settlement", settlementId);
+  if (error instanceof SettlementStreamUsageError && code === "stream_reconciliation_required") {
+    params.set("vendor", error.vendorId);
+    params.set("month", error.monthKey);
+  }
+  if (code === "oversold_refund_pending" || code === "carry_source_unlocked" || code === "stream_usage_changed") params.set("settlement", settlementId);
   return `/admin/billing/settlements?${params.toString()}`;
 }

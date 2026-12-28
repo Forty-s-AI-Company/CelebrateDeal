@@ -53,14 +53,22 @@ describe("/affiliate-portal/[vendorSlug]/[affiliateId]", () => {
   it("shows each commission's source with only the level and public referral code", async () => {
     const html = renderToStaticMarkup(await render());
 
-    expect(html).toContain("<th>來源</th>");
+    expect(html).toMatch(/<th [^>]*>來源<\/th>/u);
     expect(html).toContain("直接推廣");
     expect(html).toContain("團隊上線（第 1 層）· 來自 TESTP2");
     expect(html).toContain("團隊上線（第 2 層）</td>");
     expect(html).not.toContain("團隊上線（第 2 層）· 來自");
-    expect(html).toContain("<td>NT$69</td>");
-    // Source rows are wrapped by a horizontally scrollable table container.
+    expect(html).toMatch(/<td [^>]*><span [^>]*>帳本淨額<\/span>NT\$69<\/td>/u);
+    // The table keeps its scroll container; below md each row is a card that names its own values (A21-16).
     expect(html).toMatch(/<div class="[^"]*overflow-x-auto[^"]*"><table/u);
+  });
+
+  it("shows every row as a labelled card on a phone, so no amount is cut off (A21-16)", async () => {
+    const html = renderToStaticMarkup(await render());
+    expect(html).toMatch(/<thead class="hidden [^"]*md:table-header-group"/u);
+    const rows = html.match(/<tr class="grid [\s\S]*?<\/tr>/gu) ?? [];
+    expect(rows).toHaveLength(statement.commissions.length);
+    for (const row of rows) for (const label of ["月份", "來源", "狀態", "帳本淨額", "歸因時間"]) expect(row).toMatch(new RegExp(`<span class="[^"]*md:hidden">${label}</span>`, "u"));
   });
 
   it("says which month a commission was earned in when a later month pays it (A20-04 n-3)", async () => {

@@ -62,7 +62,8 @@ const settlementErrorMessages: Record<string, string> = {
   carry_source_unlocked: "這個月份會扣掉較早月份的負餘額，但那個月份還沒鎖定，金額還可能改變，所以不能先鎖這個月份。請先鎖定較早的月份，再回來鎖這個月份；若提示要重新產生月結，請先重新產生。",
   carry_forward_target_locked: "這個月份的負餘額結轉已由下一期月結扣抵，而下一期已經鎖定，因此不能再重新計算或調整。資料未變更。請在下一個未鎖定的月份以人工調整補差額。",
   unclassified_payment_purpose: "這個月份有無法判定用途的付款（不是買家訂單、方案費或帳單款），月結不會猜測是否計入商家營收；請先由工程人員核對並更新交易用途後再產生月結。",
-  stream_reconciliation_required: "這個商家在這個月份的影片服務使用量和平台帳本不一致，還沒有處理完，所以沒有產生或更新月結。請先到「影片服務使用量對帳」處理這個月份的差異，再回來產生月結。",
+  stream_reconciliation_required: "這個商家在這個月份的影片服務使用量和平台帳本不一致，還沒有處理完，所以沒有產生、更新或鎖定月結。請先到「影片服務使用量對帳」處理這個月份的差異，再回來重新產生月結。",
+  stream_usage_changed: "影片服務使用量的對帳結果在月結產生之後有變，這筆月結的用量費用還是照舊的使用量計算，所以沒有鎖定。請先手動重新產生這個月份的月結再鎖定。",
   lock_busy: "資料庫忙碌，這次沒有在時限內完成鎖定，沒有任何變更。請稍後再鎖定一次。",
 };
 
@@ -186,7 +187,7 @@ export default async function AdminBillingSettlementsPage({
   const errorMessage = error ? settlementErrorMessages[error] : null;
   const oversoldBlockers = error === "oversold_refund_pending" ? await loadOversoldLockBlockers(blockedSettlementId) : null;
   const openCarrySources = error === "carry_source_unlocked" ? await loadOpenCarrySources(blockedSettlementId) : null;
-  const unbilledSettlement = error === "draft_before_month_end" || error === "invoice_missing" ? await loadUnbilledSettlement(blockedSettlementId) : null;
+  const unbilledSettlement = error === "draft_before_month_end" || error === "invoice_missing" || error === "stream_usage_changed" ? await loadUnbilledSettlement(blockedSettlementId) : null;
   const statusMessage = status ? settlementStatusMessages[status] : null;
   const approvalThresholdCents = financeSecondApprovalThresholdCents();
   const db = getDb();
@@ -425,6 +426,7 @@ export default async function AdminBillingSettlementsPage({
                   <FormSubmitButton
                     pendingChildren="鎖定中…"
                     pendingMessage="正在鎖定月結並建立分潤應付款，請勿重複送出。"
+                    confirmMessage={`確認鎖定「${settlement.vendor.name}」${settlement.monthKey} 的月結？鎖定後金額固定，不能再重新計算或調整，也無法解除。`}
                     className="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-slate-950 px-4 text-sm font-semibold text-white hover:bg-slate-800"
                   >
                     <ShieldCheck size={16} />
@@ -497,6 +499,7 @@ function PendingAdjustment({
             <FormSubmitButton
               pendingChildren="核准中…"
               pendingMessage="正在核准調整並更新月結，請勿重複送出。"
+              confirmMessage="確認核准這筆調整？核准後會直接改變商家這個月份的撥款金額。"
               className="inline-flex h-10 items-center justify-center rounded-md bg-slate-950 px-4 text-sm font-semibold text-white hover:bg-slate-800"
             >
               核准調整

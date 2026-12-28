@@ -22,6 +22,11 @@ vi.mock("@/lib/db", () => ({
     webhookEvent: { findFirst: mocks.webhookEventFindFirst },
   }),
 }));
+// PayUni is configured: it can be asked about an old checkout.
+vi.mock("@/lib/payment-pending-reconciliation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/payment-pending-reconciliation")>()),
+  pendingPaymentReconcileAdapter: () => ({ id: "payuni" }),
+}));
 vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
 
 import InvoiceDetailPage from "./page";
@@ -46,6 +51,12 @@ const invoice = {
   providerTradeNo: "must-not-render",
   HashInfo: "must-not-render",
 };
+
+/** The payment that owns the invoice's checkout key while its payment page is still being created. */
+const pendingCheckout = (overrides: Record<string, unknown> = {}) => ({
+  providerName: "payuni", paymentMode: "platform", createdAt: new Date(), grossAmountCents: invoice.totalCents,
+  metadata: { billingPurpose: "invoice_payment", invoiceId: invoice.id }, ...overrides,
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -274,13 +285,45 @@ describe("/billing/invoices/[invoiceId] route", () => {
 
   it("fails closed in the checkout-in-progress state without offering a duplicate checkout", async () => {
     mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    mocks.paymentTransactionFindFirst.mockResolvedValue(pendingCheckout());
 
     const html = renderToStaticMarkup(await InvoiceDetailPage({
       params: Promise.resolve({ invoiceId: invoice.id }),
       searchParams: Promise.resolve({ error: "checkout_in_progress" }),
     }));
 
-    expect(html).toContain("系統已避免重複建立交易");
+    expect(html).toContain("付款交易正在建立中。請等幾分鐘，再回帳單列表重新打開這張帳單。");
+    expect(html).toMatch(/<a [^>]*href="\/billing\/invoices"[^>]*>(?:(?!<\/a>)[\s\S])*返回帳單列表<\/a>/u);
+    expect(html).not.toContain("建立付款交易");
+    expect(mocks.paymentTransactionFindFirst).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: { vendorId: "vendor-current", checkoutIdempotencyKey: `invoice-payment:v1:vendor-current:${invoice.id}`, status: "pending" },
+    }));
+  });
+
+  it.each([
+    ["the payment is no longer pending", () => null],
+    ["its payment page was stored", () => pendingCheckout({ metadata: { ...pendingCheckout().metadata, checkoutSession: { provider: "payuni", mode: "form_post", nextAction: "submit_form" } } })],
+    ["PayUni can be asked about it by now", () => pendingCheckout({ createdAt: new Date(Date.now() - 16 * 60_000) })],
+  ])("offers the payment again on the same address once %s (A21-16)", async (_label, payment) => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "issued", paidAt: null });
+    mocks.paymentTransactionFindFirst.mockResolvedValue(payment());
+
+    const html = renderToStaticMarkup(await InvoiceDetailPage({
+      params: Promise.resolve({ invoiceId: invoice.id }),
+      searchParams: Promise.resolve({ error: "checkout_in_progress" }),
+    }));
+
+    expect(html).toContain("建立付款交易");
+    expect(html).not.toContain("付款交易正在建立中");
+  });
+
+  it("tells the merchant a refunded invoice needs no payment (A21-16)", async () => {
+    const note = "這張帳單的款項已由平台退款，不需要再付款。如有疑問請聯絡客服。";
+    const page = async () => renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }) }));
+    await expect(page()).resolves.not.toContain(note);
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, status: "refunded" });
+    const html = await page();
+    expect(html).toContain(note);
     expect(html).not.toContain("建立付款交易");
   });
 

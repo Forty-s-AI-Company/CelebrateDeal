@@ -195,10 +195,15 @@ it("never trusts foreign destinations or emits private query values", () => {
 function setup() {
   let refunded = false;
   const clicks = [];
-  const page = () => ({ goto: vi.fn(), waitForURL: vi.fn(), close: vi.fn(), getByTestId: vi.fn((id) => {
+  // The refund is sent by the page's own confirmation (A21-16), never by its first button.
+  let asked = false;
+  const page = () => ({ getByRole: () => ({ getByRole: () => ({ click: async () => {
+    expect(asked).toBe(true);
+    asked = false; clicks.push(transaction); refunded = true;
+  } }) }), goto: vi.fn(), waitForURL: vi.fn(), close: vi.fn(), getByTestId: vi.fn((id) => {
     expect(id).toBe(`billing-refund-${transaction}`);
     return { count: async () => 1, locator: (selector) => ({ inputValue: async () => selector.includes('name="id"') ? transaction : "synthetic-csrf", fill: vi.fn() }),
-      getByRole: () => ({ click: async () => { clicks.push(transaction); refunded = true; } }) };
+      getByRole: () => ({ click: async () => { asked = true; } }) };
   }) });
   const options = { input: { sourceSha: source, previewHost: "celebrate-deal-staging-synthetic.vercel.app", payuniEnv: "sandbox",
     jobSecret: "synthetic-job", cardNumber: "4111111111111111", cardExpiry: "1230", cardCvv: "123" },

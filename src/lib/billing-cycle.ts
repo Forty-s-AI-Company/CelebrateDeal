@@ -20,6 +20,7 @@ import {
   settleNetPayable,
 } from "@/lib/settlement-period";
 import { DEFAULT_BILLING_CYCLE_DAY, MissingSubscriptionError, settlementMonthPlan } from "@/lib/settlement-plan";
+import { blockingStreamUsageReconciliation } from "@/lib/stream-usage-reconciliation";
 import { upsertUsageSnapshot } from "@/lib/usage-estimation";
 
 const TERMINAL_INVOICE_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
@@ -351,6 +352,11 @@ export async function settlementInvoiceBasis(
   return plan ? `plan:${plan.id}:${await billingOpenForMonth(db, vendorId, range.end)}` : "no_plan";
 }
 
+/** Whether a month with this `settlementInvoiceBasis` is charged platform fees; one without a plan or the billing module never is. */
+export function invoiceBasisIsBilled(basis: string) {
+  return basis !== "no_plan" && !(basis.startsWith("plan:") && basis.endsWith(":false"));
+}
+
 /**
  * Generate one vendor's settlement and invoice as one Serializable unit.
  *
@@ -427,18 +433,7 @@ export async function generateSettlementForVendor(
       // must either be observed here or force a serialization conflict; it
       // cannot slip through the calculation-to-write race window.
       if (calculation.streamUsageReconciliationStatus !== "MIGRATION_REQUIRED") {
-        const blockingStreamReconciliation = await tx.streamUsageReconciliation.findFirst({
-          where: {
-            vendorId,
-            monthKey,
-            OR: [
-              { status: "MISMATCH" },
-              { status: "RESOLVED", resolution: "ESCALATED" },
-            ],
-          },
-          select: { id: true },
-        });
-        if (blockingStreamReconciliation) {
+        if (await blockingStreamUsageReconciliation(tx, { vendorId, monthKey })) {
           throw new BillingCycleError("stream_reconciliation_required");
         }
         const latestStreamReconciliation = await tx.streamUsageReconciliation.findFirst({

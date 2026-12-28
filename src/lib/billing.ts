@@ -6,6 +6,7 @@ import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { betaPlanCoveredMonth, planFeePrepaid } from "@/lib/plan-fee-month";
 import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { MissingSubscriptionError, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
+import { blockingStreamUsageReconciliation } from "@/lib/stream-usage-reconciliation";
 import { estimateVendorUsage, MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE } from "@/lib/usage-estimation";
 
 type SubscriptionWithPlan = VendorSubscription & { plan: BillingPlan };
@@ -211,18 +212,7 @@ async function readStreamUsageBillingDecision(
 ): Promise<StreamUsageBillingDecision> {
   let reconciliation;
   try {
-    const blocking = await db.streamUsageReconciliation.findFirst({
-      where: {
-        vendorId,
-        monthKey,
-        OR: [
-          { status: "MISMATCH" },
-          { status: "RESOLVED", resolution: "ESCALATED" },
-        ],
-      },
-      select: { id: true },
-    });
-    if (blocking) throw new StreamUsageReconciliationRequiredError();
+    if (await blockingStreamUsageReconciliation(db, { vendorId, monthKey })) throw new StreamUsageReconciliationRequiredError();
     reconciliation = await db.streamUsageReconciliation.findFirst({
       where: { vendorId, monthKey },
       orderBy: { createdAt: "desc" },
