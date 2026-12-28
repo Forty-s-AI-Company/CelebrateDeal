@@ -8,6 +8,7 @@ const db = {
   product: { findFirst: vi.fn() },
   affiliateClick: { findFirst: vi.fn() },
   formSubmission: { findFirst: vi.fn() },
+  teamMembership: { findFirst: vi.fn() },
   paymentTransaction: { create: vi.fn(), update: vi.fn(), findUnique: vi.fn() },
   salesProjectProduct: { count: vi.fn() },
 };
@@ -1518,8 +1519,8 @@ describe("checkout form submission attribution", () => {
         form: { vendorId: "vendor-1" },
         live: { is: { vendorId: "vendor-1" } },
       },
-      select: { id: true, liveId: true, live: { select: { projectId: true } },
-        teamAttribution: { select: { vendorId: true, contentOwnerMembershipId: true } } },
+      select: { id: true, liveId: true, live: { select: { projectId: true, quotaPolicy: true } },
+        teamAttribution: { select: { vendorId: true, teamId: true, promoterMembershipId: true, contentOwnerMembershipId: true, attributedAt: true } } },
     });
     expect(db.paymentTransaction.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ metadata: expect.objectContaining({ formSubmissionId: "submission-1", sourceLiveId: "live-1" }) }),

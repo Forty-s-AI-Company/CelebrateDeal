@@ -1505,6 +1505,23 @@ describe("upsertAffiliateAction", () => {
       }),
     });
   });
+
+  it.each([
+    ["active", { isActive: true }, false, "redirect:/affiliates?deactivated=affiliate-1"],
+    ["active", { isActive: true }, true, "redirect:/affiliates"],
+    ["already inactive", { isActive: false }, false, "redirect:/affiliates"],
+  ])("from %s: opens the deactivation dialog only for a save that switches the partner off", async (_state, before, isActive, expected) => {
+    mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
+    mocks.affiliateFindFirst.mockResolvedValue(before);
+    const formData = affiliateFormData("1000");
+    formData.set("id", "affiliate-1");
+    if (!isActive) formData.delete("isActive");
+
+    await expect(upsertAffiliateAction(formData)).rejects.toThrow(new RegExp(`^${expected.replace("?", "\\?")}$`, "u"));
+
+    expect(mocks.affiliateFindFirst).toHaveBeenCalledWith({ where: { id: "affiliate-1", vendorId: "vendor-1" }, select: { isActive: true } });
+    expect(mocks.affiliateUpdate).toHaveBeenCalledWith({ where: { id: "affiliate-1", vendorId: "vendor-1" }, data: expect.objectContaining({ isActive }) });
+  });
 });
 
 describe("saveBrandSettingsAction timezone validation", () => {

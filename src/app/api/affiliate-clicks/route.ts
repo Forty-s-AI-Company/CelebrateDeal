@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { readJsonBody, requireSameOriginRequest } from "@/lib/api-security";
+import { recordEntryClick, safeLandingPath, stickAttribution, stickEntryClick } from "@/lib/attribution-entry-click";
 import { getDb } from "@/lib/db";
 import { isCurrentClick, registrationClick } from "@/lib/live-partner-entry";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -9,7 +10,6 @@ import {
   ATTRIBUTION_COOKIE,
   VISITOR_COOKIE,
   attributionCookieOptions,
-  encodeAttributionCookie,
   liveShareCodeFromRequest,
   recordClickAttribution,
   referralCodeFromRequest,
@@ -99,6 +99,12 @@ async function resolveClickContext({
   }
 
   const shareAffiliateId = await activeAffiliateId(vendorId, shareAttribution);
+  const pageAttribution = shareAttribution ? null : await resolveTeamFunnelAttribution({ vendorId, liveId, sourcePageSlug, referral });
+  // A code that is not in the address cannot name another member (A22-04), so
+  // it does not take the commission of the page's own promoter either.
+  if (pageAttribution && !pageAttribution.referralCode && referral?.source === "legacy") {
+    return { invalid: false as const, referralCode: null, affiliateId: null, hasVerifiedAffiliate: false, attribution: pageAttribution };
+  }
   const unverifiedCode = legacyAffiliateEnabled ? normalizedCode(referralCode) : null;
   return {
     invalid: false as const,
@@ -111,7 +117,7 @@ async function resolveClickContext({
     // sticky for the later checkout, otherwise the lead is attributed but the
     // purchase loses the same promoter lineage.
     hasVerifiedAffiliate: Boolean(referral?.code || (shareAttribution?.referralCode && shareAffiliateId)),
-    attribution: shareAttribution ?? await resolveTeamFunnelAttribution({ vendorId, liveId, sourcePageSlug, referral }),
+    attribution: shareAttribution ?? pageAttribution,
   };
 }
 
@@ -151,17 +157,6 @@ function namesSourcePage(request: Request) {
   return new URL(request.url).searchParams.has("sourcePage");
 }
 
-function stickAttribution(request: Request, response: NextResponse, clickId: string, visitorId: string) {
-  // A late retry is still a visit, but no longer the newest entry.
-  if (hasNewerAttribution(request)) return;
-  try {
-    response.cookies.set(ATTRIBUTION_COOKIE, encodeAttributionCookie({ clickId, visitorId, issuedAt: Date.now() }), attributionCookieOptions(request));
-  } catch {
-    // A missing/invalid signing key must not break public navigation. The
-    // server click remains recorded, but no forgeable sticky cookie is sent.
-  }
-}
-
 /**
  * A21-09: a registrant came back to the Live without a clue in the URL (a
  * reminder's personal watch link, or the browser that verified the e-mail).
@@ -181,21 +176,8 @@ async function recordRegistrationClick(request: Request, input: z.infer<typeof A
   const response = NextResponse.json({ ok: true });
   if (outcome.kind !== "record") return outcome.kind === "clear" ? clearAttribution(request, response) : response;
   const { attribution, affiliateId } = outcome;
-  const visitorId = visitorIdFromRequest(request);
-  const click = await getDb().affiliateClick.create({
-    data: {
-      vendorId: input.vendorId,
-      affiliateId,
-      liveId: input.liveId,
-      referralCode: attribution.referralCode,
-      visitorId,
-      landingPath: safeLandingPath(input.landingPath),
-    },
-  });
-  await recordClickAttribution(click.id, attribution);
-  response.cookies.set(VISITOR_COOKIE, visitorId, attributionCookieOptions(request));
-  stickAttribution(request, response, click.id, visitorId);
-  return response;
+  const entry = await recordEntryClick(request, { vendorId: input.vendorId, liveId: input.liveId, attribution, affiliateId, landingPath: input.landingPath });
+  return stickEntryClick(request, response, entry);
 }
 
 /** A room opened again in the same document, whose click the attribution cookie still names. */
@@ -264,14 +246,4 @@ export async function POST(request: Request) {
   // The buttons lead to the upline now, so the sale must not stay with an earlier downline either.
   else if (namesSourcePage(request)) clearAttribution(request, response);
   return response;
-}
-
-function safeLandingPath(value: string) {
-  try {
-    const url = new URL(value, "https://landing.invalid");
-    url.searchParams.delete("share");
-    return `${url.pathname}${url.search}${url.hash}`;
-  } catch {
-    return value.slice(0, 2_048);
-  }
 }

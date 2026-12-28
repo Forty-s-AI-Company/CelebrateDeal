@@ -110,7 +110,7 @@ describe("affiliate remuneration private database contracts", () => {
     expect(await proof()).toEqual({ snapshotId: quote!.id, netPayoutAmountCents: quote!.netPayoutAmountCents });
   });
 
-  it("an exported transfer stays recordable after the partner, the portal access or the signer is switched off, but nothing new is quoted, signed or exported (A21-04)", async () => {
+  it("an exported transfer stays recordable after the portal access or the signer is switched off, but nothing new is quoted, signed or exported (A21-04)", async () => {
     const f = await payableFixture(), foreign = await payableFixture();
     const quote = await createAffiliateRemunerationQuote(db, f.actor, f.scope, f.payout.id, { bankFeeCents: 1500 });
     await signAffiliateRemunerationQuote(db, f.actor, f.scope, quote!.id, quote!.revision);
@@ -124,7 +124,6 @@ describe("affiliate remuneration private database contracts", () => {
     const member = await db.vendorMember.findFirstOrThrow({ where: { vendorId: f.vendor.id, userId: f.actor.userId } });
     // Each switch on its own, then restored, then all of them together.
     const switches: Array<(on: boolean) => Promise<unknown>> = [
-      on => db.affiliate.update({ where: { id: f.affiliate.id }, data: { isActive: on } }),
       on => db.affiliatePortalAccess.update({ where: { vendorId_affiliateId: f.scope }, data: { active: on } }),
       on => db.vendorMember.update({ where: { id: member.id }, data: { status: on ? "active" : "inactive" } }),
       on => db.user.update({ where: { id: f.actor.userId }, data: { status: on ? "active" : "suspended" } }),
@@ -155,6 +154,27 @@ describe("affiliate remuneration private database contracts", () => {
     await db.$transaction(tx => appendCommissionLedgerEntry(tx, { ...f.event, eventIdentity: randomUUID(), entryType: "refund", amountCents: -500_000 }));
     await expect(proof()).rejects.toBeInstanceOf(AffiliatePayoutMutationConflict);
     expect(await outstanding(f.scope)).toBe(f.payout.finalAmountCents - 500_000);
+  });
+
+  it("commission earned before the partner was switched off is still quoted, signed, exported and recorded as paid (A22-04)", async () => {
+    const f = await payableFixture();
+    await db.affiliate.update({ where: { id: f.affiliate.id }, data: { isActive: false } });
+
+    expect(await getAffiliateRemunerationDashboard(db, f.actor, f.scope, "affiliate")).not.toBeNull();
+    expect(await getAffiliateRemunerationDashboard(db, f.manager, f.scope, "manager")).not.toBeNull();
+    const quote = await createAffiliateRemunerationQuote(db, f.actor, f.scope, f.payout.id, { bankFeeCents: 1500 });
+    expect(await signAffiliateRemunerationQuote(db, f.actor, f.scope, quote!.id, quote!.revision)).toMatchObject({ status: "signed" });
+    expect(await exportAffiliateRemunerationQuote(db, f.manager, f.scope, quote!.id, { bankFeeCents: 1500 }, keyring)).toMatchObject({ snapshotId: quote!.id });
+    const confirmation = new FormData();
+    confirmation.set("remunerationSnapshotId", quote!.id);
+    confirmation.set("paidNetAmountCents", String(quote!.netPayoutAmountCents));
+    confirmation.set("paidNetConfirmed", "on");
+    expect(await db.$transaction(tx => affiliateRemunerationPaymentProof(tx, f.scope, f.payout.id, confirmation))).toEqual({ snapshotId: quote!.id, netPayoutAmountCents: quote!.netPayoutAmountCents });
+
+    // Once nothing is owed any more, the switched-off partner has no access left.
+    await db.affiliateCommission.updateMany({ where: f.scope, data: { status: "paid" } });
+    expect(await getAffiliateRemunerationDashboard(db, f.actor, f.scope, "affiliate")).toBeNull();
+    expect(await createAffiliateRemunerationQuote(db, f.actor, f.scope, f.payout.id, { bankFeeCents: 1500 })).toBeNull();
   });
 
   it("payment proof rejects unenrolled payouts, the platform payout switch and foreign scope (F-052)", async () => {

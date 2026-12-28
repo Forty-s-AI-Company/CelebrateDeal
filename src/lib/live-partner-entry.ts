@@ -47,6 +47,7 @@ export type LivePartnerClue = {
 
 type Scope = { vendorId: string; liveId: string; cookieHeader: string | null; now?: Date };
 type CreditScope = Scope & { quotaPolicy: unknown };
+type EntryClick = { kind: "keep" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null };
 
 const RECORD_SELECT = {
   vendorId: true,
@@ -106,19 +107,45 @@ export async function roomRegistrationCredit(room: URL, input: CreditScope) {
  * live link of that page carries the downline's. The downline's affiliate
  * bound now therefore takes the click, so both ways in earn the same.
  */
-export async function registrationClick(input: CreditScope): Promise<
-  { kind: "keep" } | { kind: "clear" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null }
-> {
+export async function registrationClick(input: CreditScope): Promise<EntryClick | { kind: "clear" }> {
   const record = await returningLead(input);
   const credit = record ? await creditFromRecord(record, input) : null;
   const click = await currentClick(input);
   const isNewer = click && !(record && click.createdAt <= record.attributedAt);
   if (isNewer && await stillCounts(click, credit, input)) return { kind: "keep" };
   if (!credit) return { kind: "clear" };
-  const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(input.quotaPolicy) ? await boundAffiliate(credit) : null;
+  return clickFor(credit, click, input.quotaPolicy);
+}
+
+/** The click that stands for this credit and its downline's affiliate, unless the browser's current one already does. */
+async function clickFor(credit: TeamFunnelAttribution, click: CurrentClick | null, quotaPolicy: unknown): Promise<EntryClick> {
+  const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(quotaPolicy) ? await boundAffiliate(credit) : null;
   const attribution: TeamFunnelAttribution = affiliate ? { ...credit, referralCode: affiliate.code, source: "REFERRAL" } : credit;
   const affiliateId = affiliate?.id ?? null;
   return names(click, attribution, affiliateId) ? { kind: "keep" } : { kind: "record", attribution, affiliateId };
+}
+
+/**
+ * A22-04: registering is an entry of its own. The click cookie of this browser
+ * must name whoever the registration counts for, not the link opened before it.
+ */
+export async function registeredEntryClick(credit: TeamFunnelAttribution, input: CreditScope): Promise<EntryClick> {
+  return clickFor(credit, await currentClick(input), input.quotaPolicy);
+}
+
+/**
+ * A22-04: the affiliate a checkout freezes for the downline of the buyer's
+ * registration: the account bound to that member now, both active, where the
+ * Live allows affiliate codes. Null means nobody earns the commission.
+ */
+export async function registrationAffiliate(lead: { vendorId: string; teamId: string; promoterMembershipId: string }, quotaPolicy: unknown) {
+  if (!allowsLegacyAffiliateAttribution(quotaPolicy)) return null;
+  const { vendorId, teamId, promoterMembershipId } = lead;
+  const membership = await getDb().teamMembership.findFirst({
+    where: { id: promoterMembershipId, vendorId, teamId, status: "ACTIVE", leftAt: null, affiliate: { is: { vendorId, isActive: true } } },
+    select: { affiliate: { select: { id: true, code: true } } },
+  });
+  return membership?.affiliate ?? null;
 }
 
 /** The click still earns its affiliate the commission, or still credits a member other than the registration's. */

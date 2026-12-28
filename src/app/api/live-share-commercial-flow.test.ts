@@ -44,7 +44,7 @@ const testRuntime = vi.hoisted(() => {
     affiliate: { findFirst: vi.fn() },
     affiliateClick: { create: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn() },
     partnerLiveShare: { findFirst: vi.fn() },
-    teamMembership: { findMany: vi.fn() },
+    teamMembership: { findFirst: vi.fn(), findMany: vi.fn() },
     teamMembershipRelationship: { findMany: vi.fn() },
     teamClickAttribution: { upsert: vi.fn() },
     registrationForm: { findUnique: vi.fn() },
@@ -207,6 +207,7 @@ beforeEach(() => {
       affiliate: { code: "B-CODE", isActive: true },
     },
   ]);
+  testRuntime.db.teamMembership.findFirst.mockResolvedValue({ affiliate: { id: "affiliate-b", code: "B-CODE" } });
   testRuntime.db.teamMembershipRelationship.findMany.mockResolvedValue([{
     teamId: "team-1",
     uplineMembershipId: "member-a",
@@ -239,7 +240,7 @@ beforeEach(() => {
           affiliateId: click.affiliateId,
           affiliate: { code: "B-CODE", vendorId, isActive: true },
           live: { quotaPolicy: { affiliateMode: "enabled" } },
-          teamAttribution: testRuntime.state.clickAttribution ? { id: "team-click-1" } : null,
+          teamAttribution: testRuntime.state.clickAttribution ? { id: "team-click-1", ...testRuntime.state.clickAttribution } : null,
         }
       : null;
   });
@@ -396,6 +397,8 @@ describe("Live share commercial attribution flow", () => {
       liveId,
       email: "b-lead@example.test",
     });
+    // The share click already names this downline, so registering records no second one.
+    expect(testRuntime.db.affiliateClick.create).toHaveBeenCalledTimes(1);
     expect(testRuntime.state.leadAttribution).toMatchObject({
       formSubmissionId: "submission-1",
       promoterMembershipId: "member-b",

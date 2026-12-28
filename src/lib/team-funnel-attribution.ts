@@ -280,6 +280,10 @@ export async function resolveReferral(input: {
 /**
  * All ownership is loaded from the resolved page, team hierarchy, and webinar.
  * Client input may choose a public page slug and a referral clue, never an owner.
+ *
+ * Owner rule 2026-12-29 (A22-04): the page counts for its own promoter. Only
+ * a `?ref=` in the address of this very request may name another member; an
+ * older click cookie or a code in the request body does not.
  */
 export async function resolveTeamFunnelAttribution(input: {
   vendorId: string;
@@ -344,9 +348,10 @@ export async function resolveTeamFunnelAttribution(input: {
   const activeMembershipIds = new Set(memberships.map((membership) => membership.id));
   if (!activeMembershipIds.has(page.promoterMembershipId) || !activeMembershipIds.has(page.contentOwnerMembershipId)) return null;
 
-  const referralPromoter = input.referral
+  const referredMember = input.referral
     ? memberships.find((membership) => membership.affiliateId === input.referral?.affiliateId)?.id ?? null
     : null;
+  const referralPromoter = input.referral?.source === "query" || referredMember === page.promoterMembershipId ? referredMember : null;
   const promoterMembershipId = referralPromoter ?? page.promoterMembershipId;
   const leaderMembershipId = resolveLeader(promoterMembershipId, relationships);
   const webinarOwnerMembershipId = live.seminarOwnerMembershipId && activeMembershipIds.has(live.seminarOwnerMembershipId)

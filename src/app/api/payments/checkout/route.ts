@@ -43,7 +43,7 @@ import {
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { registrationProjectForCheckoutProducts, registrationTeamLeadMatchesCourse } from "@/lib/checkout-registration-project";
 import { captureTrackingBrowserContext } from "@/lib/tracking-browser-context";
-import { affiliateCommissionSnapshotForCheckout, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
+import { registrationAffiliate } from "@/lib/live-partner-entry";
 import { freezeMerchantAffiliateCheckout, MerchantAffiliatePolicyConflict, MerchantAffiliatePolicyDenied } from "@/lib/merchant-affiliate-policy-service";
 import { assertPostPurchaseCreditReplay, consumePostPurchaseCredit, postPurchaseCreditQuoteHash, postPurchaseRequestCookies,
   PostPurchaseUnavailableError, resolvePostPurchaseCreditQuote } from "@/lib/post-purchase-credit";
@@ -363,7 +363,6 @@ function checkoutTransactionMetadata(input: {
   productId: string;
   productName: string;
   coursePolicySnapshot: ReturnType<typeof coursePolicySnapshotFromProduct>;
-  affiliateCommissionSnapshot: AffiliateCommissionSnapshot | null;
   referralCode?: string;
   affiliateClickId?: string;
   formSubmissionId?: string;
@@ -387,7 +386,6 @@ function checkoutTransactionMetadata(input: {
     productName: input.productName,
     ...(input.coursePolicySnapshot ? { coursePolicySnapshot: input.coursePolicySnapshot } : {}),
     ...(input.referralCode ? { referralCode: input.referralCode } : {}),
-    ...(input.affiliateCommissionSnapshot ? { affiliateCommissionSnapshot: input.affiliateCommissionSnapshot } : {}),
     ...(input.affiliateClickId ? { affiliateClickId: input.affiliateClickId } : {}),
     ...(input.formSubmissionId ? { formSubmissionId: input.formSubmissionId } : {}),
     ...(input.sourceLiveId ? { sourceLiveId: input.sourceLiveId } : {}),
@@ -1105,7 +1103,7 @@ export async function POST(request: Request) {
     return soldOutResponse();
   }
 
-  const affiliateAttribution = await affiliateAttributionFromRequest(request, parsed.data.vendorId);
+  const clickAttribution = await affiliateAttributionFromRequest(request, parsed.data.vendorId);
   const formSubmission = await verifiedLiveRegistrationFromRequest(request, parsed.data.vendorId);
   // Signed registration is still scoped to its server-owned sales project.
   // A same-vendor cookie must not attribute one project's Funnel to another.
@@ -1119,6 +1117,7 @@ export async function POST(request: Request) {
   const formSubmissionId = attributedRegistration
     && registrationTeamLeadMatchesCourse(attributedRegistration.teamAttribution, { vendorId: parsed.data.vendorId, coursePolicySnapshot })
     ? attributedRegistration.id : undefined;
+  const affiliateAttribution = await attributionAfterRegistration(parsed.data.vendorId, clickAttribution, formSubmissionId ? attributedRegistration : null);
   // Outside a Funnel the registration's project only books the order (F1): it
   // applies when every product in the order is linked to it, and is resolved in
   // the order transaction, never used as a product filter. The registration's
@@ -1151,9 +1150,6 @@ export async function POST(request: Request) {
     productId: parsed.data.productId,
     productName: product.name,
     coursePolicySnapshot,
-    // PAY-10: an order with a course has no merchant plan snapshot, so its
-    // promoter and rate are frozen here instead of being read when it is paid.
-    affiliateCommissionSnapshot: affiliateCommissionSnapshotForCheckout(affiliateAttribution?.commissionSnapshot, [product, orderBumpProduct]),
     referralCode,
     affiliateClickId: affiliateAttribution?.affiliateClickId,
     formSubmissionId,
@@ -1332,9 +1328,10 @@ async function affiliateAttributionFromRequest(request: Request, vendorId: strin
     },
     select: {
       id: true,
+      createdAt: true,
       referralCode: true,
       affiliateId: true,
-      affiliate: { select: { code: true, vendorId: true, isActive: true, commissionRateBps: true } },
+      affiliate: { select: { code: true, vendorId: true, isActive: true } },
       live: { select: { quotaPolicy: true } },
       teamAttribution: { select: { id: true } },
     },
@@ -1353,12 +1350,30 @@ async function affiliateAttributionFromRequest(request: Request, vendorId: strin
   if (!click || (!hasVerifiedAffiliate && !click.teamAttribution)) return null;
   return {
     affiliateClickId: click.id,
+    clickedAt: click.createdAt,
     ...(hasVerifiedAffiliate && referralCode && click.affiliateId && click.affiliate ? {
       referralCode,
       affiliateId: click.affiliateId,
-      commissionSnapshot: { affiliateId: click.affiliateId, commissionRateBps: click.affiliate.commissionRateBps },
     } : {}),
   };
+}
+
+/**
+ * A22-04: the page a buyer registered on is a newer entry than any link
+ * clicked before it, so the promoter commission goes to the same downline as
+ * the team sale (`formSubmissionId`), or to nobody. A click made after the
+ * registration keeps the commission. Times are the server's own; at the same
+ * time the registration wins (as in registrationClick).
+ */
+async function attributionAfterRegistration(
+  vendorId: string,
+  click: Awaited<ReturnType<typeof affiliateAttributionFromRequest>>,
+  registration: Awaited<ReturnType<typeof verifiedLiveRegistrationFromRequest>>,
+): Promise<{ affiliateClickId?: string; referralCode?: string; affiliateId?: string } | null> {
+  const lead = registration?.teamAttribution;
+  if (!lead || lead.vendorId !== vendorId || (click && click.clickedAt > lead.attributedAt)) return click;
+  const affiliate = await registrationAffiliate(lead, registration?.live?.quotaPolicy);
+  return affiliate ? { referralCode: affiliate.code, affiliateId: affiliate.id } : null;
 }
 
 function formSubmissionIdFromRequest(request: Request) {
@@ -1383,7 +1398,7 @@ async function verifiedLiveRegistrationFromRequest(request: Request, vendorId: s
       form: { vendorId },
       live: { is: { vendorId } },
     },
-    select: { id: true, liveId: true, live: { select: { projectId: true } },
-      teamAttribution: { select: { vendorId: true, contentOwnerMembershipId: true } } },
+    select: { id: true, liveId: true, live: { select: { projectId: true, quotaPolicy: true } },
+      teamAttribution: { select: { vendorId: true, teamId: true, promoterMembershipId: true, contentOwnerMembershipId: true, attributedAt: true } } },
   });
 }

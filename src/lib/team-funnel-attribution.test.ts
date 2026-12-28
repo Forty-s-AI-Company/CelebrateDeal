@@ -152,6 +152,25 @@ describe("team funnel attribution", () => {
     });
   });
 
+  it.each([
+    ["query", "member-c", "REFERRAL", "C-CODE"],
+    ["cookie", "member-b", "EXISTING_OWNER", null],
+    ["legacy", "member-b", "EXISTING_OWNER", null],
+  ] as const)("lets only the address of this request name another member than the page's own (%s)", async (source, promoterMembershipId, recorded, referralCode) => {
+    db.partnerFunnelPage.findFirst.mockResolvedValue({
+      id: "page-b", teamId: "team-1", templateVersionId: "version-a", promoterMembershipId: "member-b", contentOwnerMembershipId: "member-a",
+      sharing: { accessMode: "PUBLIC", isEnabled: true, expiresAt: null },
+    });
+    db.live.findFirst.mockResolvedValue({ seminarOwnerMembershipId: "member-a" });
+    db.teamMembership.findMany.mockResolvedValue(["a", "b", "c"].map((key) => ({ id: `member-${key}`, affiliateId: `affiliate-${key}` })));
+    db.teamMembershipRelationship.findMany.mockResolvedValue([]);
+
+    expect(await resolveTeamFunnelAttribution({
+      vendorId: "vendor-1", liveId: "live-a", sourcePageSlug: "b-page",
+      referral: { code: "C-CODE", affiliateId: "affiliate-c", visitorId: null, source },
+    })).toMatchObject({ promoterMembershipId, leadOwnerMembershipId: promoterMembershipId, source: recorded, referralCode });
+  });
+
   it("rejects a cross-tenant or mismatched public page before any ownership lookup", async () => {
     db.partnerFunnelPage.findFirst.mockResolvedValue(null);
     const attribution = await resolveTeamFunnelAttribution({

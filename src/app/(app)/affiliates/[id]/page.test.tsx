@@ -72,7 +72,7 @@ describe("/affiliates/[id] route", () => {
     expect(mocks.ledgerAggregate).toHaveBeenCalledWith(expect.objectContaining({
       where: { vendorId: "vendor-1", commission: { vendorId: "vendor-1", affiliateId: affiliate.id, status: { in: ["pending", "approved", "locked"] } } },
     }));
-    expect(html).toContain("已停用，但仍未結清：這位夥伴還有 NT$1,234 佣金未付。");
+    expect(html).toContain("已停用，這位夥伴還有 NT$1,234 佣金未付。");
   });
 
   it("fails closed through notFound for a missing or cross-tenant partner", async () => {

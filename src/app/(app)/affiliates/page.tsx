@@ -1,11 +1,22 @@
 import Link from "next/link";
 import { Plus, WalletCards } from "lucide-react";
+import { AffiliateDeactivatedDialog } from "@/components/affiliate-deactivated-dialog";
 import { Badge, ButtonLink, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireVendorManager } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { affiliateOutstandingCommissionCents } from "@/lib/affiliate-outstanding-commission";
 import { calculateAffiliateConversionRate } from "@/lib/affiliate-performance";
+import { formatCurrency } from "@/lib/format";
 
-export default async function AffiliatesPage() {
+/** Read again for the current vendor: the address names a partner, never a name or an amount. */
+async function deactivatedMessage(vendorId: string, affiliate: { id: string; name: string; isActive: boolean } | undefined) {
+  if (!affiliate || affiliate.isActive) return null;
+  const outstandingCents = await affiliateOutstandingCommissionCents(getDb(), { vendorId, affiliateId: affiliate.id });
+  const stopped = `${affiliate.name}的推廣資格已停用，之後付款的訂單不計佣金`;
+  return outstandingCents > 0 ? `${stopped}。已成立的 ${formatCurrency(outstandingCents)} 會照常付款` : stopped;
+}
+
+export default async function AffiliatesPage({ searchParams }: { searchParams: Promise<{ deactivated?: string | string[] }> }) {
   const vendor = await requireVendorManager();
   const affiliates = await getDb().affiliate.findMany({
     where: { vendorId: vendor.id },
@@ -25,8 +36,12 @@ export default async function AffiliatesPage() {
     conversionCounts.flatMap((count) => count.affiliateId ? [[count.affiliateId, count._count._all] as const] : []),
   );
 
+  const { deactivated } = await searchParams;
+  const message = deactivated ? await deactivatedMessage(vendor.id, affiliates.find((affiliate) => affiliate.id === deactivated)) : null;
+
   return (
     <>
+      {message ? <AffiliateDeactivatedDialog key={String(deactivated)} message={message} /> : null}
       <PageHeader
         title="推廣夥伴"
         description="管理推廣碼、來源渠道、點擊與轉換成效。"
