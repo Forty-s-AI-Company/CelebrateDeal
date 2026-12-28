@@ -408,21 +408,45 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 4 | A20-04 | 遲到佣金併入下一個未鎖定月份；舊作廢佣金不擋結案；0% 推廣者對帳不再誤報；標記出款遇衝突自動重試 | 已完成 [#914](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/914)（已審查） |
 | 5 | A20-06 | 重複付款後續：逾期或可能已付款時不再交出舊付款表單、加購已結束的說明、找回訂單填錯時的下一步 | 已完成 [#916](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/916)（已審查） |
 | 6 | A20-07 | 平台財務可搜尋全部聯盟佣金並作廢；全站會先確認的送出按鈕在頁面就緒前停用 | 已完成 [#913](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/913)（已審查） |
-| 7 | A20-08 | 本機瀏覽器實看第十九、二十批畫面（合成資料） | @@A2008@@ |
-| 8 | A20-09 | 推薦後續：舊分頁沿用舊推薦人、接手推薦時的平台稽核、自助推薦碼清單 200 筆上限 | @@A2009@@ |
-| 9 | A20-11 | 月結鎖定後才確認的付款併入下一個未鎖定月份撥給商家（原本不會進任何一期） | @@A2011@@ |
+| 7 | A20-08 | 本機瀏覽器實看第十九、二十批畫面（合成資料） | 已完成。看到的問題由 A20-10 修正，已合併 [#918](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/918) |
+| 8 | A20-09 | 推薦後續：舊分頁沿用舊推薦人、接手推薦時的平台稽核、自助推薦碼清單 200 筆上限 | 沒有單獨做，併入 A21-10：舊分頁送出時重新確認、點擊占用與釋放規則、接手點擊時寫平台稽核；推薦碼清單改用可搜尋分頁的平台推薦人頁 |
+| 9 | A20-11 | 月結鎖定後才確認的付款併入下一個未鎖定月份撥給商家（原本不會進任何一期） | 已完成 [#917](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/917)（已審查＋複查；兩支 migration，第二支 CONCURRENTLY） |
 | 10 | A20-12 | CI 的 PostgreSQL 整套測試拆成兩段平行跑（原本貼近 20 分鐘上限） | 已完成 [#915](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/915) |
 
-@@VERIFY@@
+驗證：合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
+
+後續：除「PayUni 付款失敗後原頁能否再付成功」（用 Sandbox 失敗卡實測，`docs/launch/payuni-tradestatus-mapping.md` §5.1）外，都已在 A21 完成。
+
+## A21. 第二十一批（2026-12-25～12-28，12-16 金流稽核漏排項目、owner 已決定未做的項目）
+
+來源：12-16 金流稽核第二、三組（先前漏排）、對照過去 owner 決定找到的三項缺漏、A20 審查後續。報告在本機 `docs/review-2026-12/a21-*.md`。
+
+| 序 | ID | 項目 | 狀態 |
+|---|---|---|---|
+| 1 | A21-01 | 平台帳單不重複收、開出後不自動改、不該開的不開 | 已完成 [#924](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/924)（已審查＋複查） |
+| 2 | A21-02 | 方案費與帳單付款不再卡死；用不上的收款一定有待處理事項 | 已完成 [#922](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/922)（已審查＋複查） |
+| 3 | A21-03 | 退款後一併更正方案、推薦佣金與帳單 | 已完成 [#919](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/919)（已審查） |
+| 4 | A21-04 | 銀行退回的出款可用新帳戶重出；匯款檔不含已付款項目；付款通知重試更公平 | 已完成 [#926](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/926)（已審查＋複查；兩支 migration） |
+| 5 | A21-05 | 後台一鍵讓封測商家套用 Growth 額度（O-22） | 已完成 [#920](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/920) |
+| 6 | A21-06 | 重新購買只確認一次、改價先提醒、沒送到金流的訂單退回名額與券 | 已完成 [#923](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/923)（已審查＋複查） |
+| 7 | A21-07 | 正式站不顯示「最新消息」；佣金頁用目前餘額並分頁 | 已完成 [#927](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/927)（已審查） |
+| 8 | A21-08 | 沒有指定直播的一頁式網站可以報名 | 已完成 [#921](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/921)（已審查） |
+| 9 | A21-09 | 直播間商品按鈕走下線自己的連結 | 已完成 [#925](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/925)（已審查＋兩次複查） |
+| 10 | A21-10 | 推薦人等級、新客第一期折扣與個別約定 | @@Q2110@@ |
+| 11 | A21-11 | 付款與月結後續小修（同方案重選、月結鎖定改整批、告警去重等） | 已完成 [#929](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/929)（已審查＋複查） |
+| 12 | A21-12 | 商家月結分組、帳單清單手機版、後台英文狀態 | 已完成 [#928](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/928) |
+| 13 | A21-13 | 報名之後的點擊才能保留推廣佣金 | 已完成 [#930](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/930)（已審查） |
+| 14 | A21-14 | 純數字交易編號不再被當成卡號丟掉，第二筆收款一定有待處理紀錄 | @@Q2114@@ |
+| 15 | A21-15 | 後台財務頁剩下的英文、手機版橫向捲動、補測試 | @@Q2115@@ |
+
+驗證：每次合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
 
 後續（不擋上線）：
 
-- 鎖定月結逐筆查佣金帳目，約 600 筆就可能超過 5 秒交易上限而失敗；改成一次彙總查詢（A20-04 審查 E-1）。鎖定遇到部分死結時顯示系統錯誤，應顯示衝突（E-3）。
-- 商家方案結束後不再產生月結，併入的遲到佣金沒人付也沒有提示；後台列出逾期未結算佣金（m-5）。
-- 佣金對帳規則與入帳規則共用同一份（n-1）；推廣者入口頁註明佣金原本的付款月份（n-3）。
-- 方案結帳「繼續付款」（`platform-plan-checkout.ts`）仍會交出舊付款表單，沒有時間上限；比照 `loadPendingCheckoutHold`。
-- PayUni 付款失敗後原頁能否再付成功：官方文件沒有說明，用 Sandbox 失敗卡實測（`docs/launch/payuni-tradestatus-mapping.md` §5.1）。
-- 人工對帳通知重送時，Sentry 告警沒有去重。
+- `scripts/staging-backup-recovery.mjs` 沒有 workflow 或 npm script 執行，但它的測試仍在 `secure:staging:contract` 內；要刪需一併改測試與該 script，並保留 `staging-backup-recovery-source.mjs`。
+- 綁卡 token（`CreditHash`）含 12 位以上連續數字時會被卡號防護拒絕；先向 PayUni 確認格式。
+- 財務總覽仍顯示部分原始代碼（`WebhookEvent`、`payuni`、`paid`）。
+- PayUni 真實通知的 `TradeNo` 格式待 Sandbox 或正式樣本確認。
 
 ## B. 需要 owner 先做產品決定
 
