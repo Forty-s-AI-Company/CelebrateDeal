@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   capturePlatformReferralAttribution: vi.fn(),
   resolvePlatformReferralClick: vi.fn(),
   platformReferralDiscountBps: vi.fn(),
+  referrerChangedSincePage: vi.fn(),
   platformReferralAttributionFindUnique: vi.fn(),
   getPaymentProvider: vi.fn(),
   paymentTransactionCreate: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock("@/lib/platform-referral", () => ({
   capturePlatformReferralAttribution: mocks.capturePlatformReferralAttribution,
   resolvePlatformReferralClick: mocks.resolvePlatformReferralClick,
   platformReferralDiscountBps: mocks.platformReferralDiscountBps,
+  referrerChangedSincePage: mocks.referrerChangedSincePage,
 }));
 vi.mock("@/lib/payment-providers", () => ({ getPaymentProvider: mocks.getPaymentProvider }));
 vi.mock("@/lib/db", () => ({
@@ -136,6 +138,7 @@ beforeEach(() => {
     status: cookieClickId ? "recorded" : "unrecorded", click: cookieClickId ? { id: cookieClickId } : null, carried: false,
   }));
   mocks.platformReferralDiscountBps.mockResolvedValue(0);
+  mocks.referrerChangedSincePage.mockResolvedValue(false);
   mocks.platformReferralAttributionFindUnique.mockResolvedValue(null);
   mocks.subscriptionUpdateMany.mockResolvedValue({ count: 1 });
   mocks.subscriptionCreate.mockResolvedValue(createdSubscription);
@@ -457,6 +460,7 @@ describe("selectBillingPlanAction", () => {
 
   it("does not inherit a stale referral cookie on direct plan entry", async () => {
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "stale-click" }) });
+    mocks.resolvePlatformReferralClick.mockResolvedValue({ status: "expired", click: null, carried: false });
 
     await expect(selectBillingPlanAction(formData())).rejects.toThrow("redirect:/billing/plans?status=checkout&transactionId=transaction-plan-checkout");
 

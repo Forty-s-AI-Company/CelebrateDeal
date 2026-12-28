@@ -322,15 +322,23 @@ export async function accruePlatformReferralCommission(
 }
 
 /**
- * Whether the vendor already has a commission in force for the month. One that
- * was taken back completely does not hold it (A21-10 review MINOR-1): the
- * vendor may pay for the month again after a refund. The partial unique index
- * covers every commission that is not void, so one that partial refunds or a
- * voided payout reduced to nothing becomes void here; its balance is 0 either
+ * Whether the vendor's month is taken: it has a commission in force, or
+ * finance voided the payout that held the month's commissions, a decision that
+ * no later payment or repeated callback undoes. A commission taken back
+ * completely by a refund or chargeback does not hold it (A21-10 review
+ * MINOR-1): the vendor may pay for the month again. The partial unique index
+ * covers every commission that is not void, so one that partial refunds
+ * reduced to nothing becomes void here; its balance is 0 either
  * way. Refunds write the same row or its ledger, so under Serializable a
  * payment and a refund at the same moment cannot both miss each other.
  */
 async function serviceMonthTaken(db: PlatformReferralCommissionDb, vendorId: string, serviceMonthKey: string) {
+  // Only voidPlatformReferralPayout writes a "reversal" for these commissions.
+  const voidedByFinance = await db.platformReferralCommission.findFirst({
+    where: { vendorId, serviceMonthKey, ledgerEntries: { some: { entryType: "reversal" } } },
+    select: { id: true },
+  });
+  if (voidedByFinance) return true;
   const holder = await db.platformReferralCommission.findFirst({
     where: { vendorId, serviceMonthKey, status: { not: "void" } },
     select: { id: true },
@@ -639,15 +647,15 @@ const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
  * level go on (planPaymentInForce, countPayingReferredVendors). With several,
  * the newest one earns: the plan the vendor has now.
  *
- * Runs in the reversal's own Serializable transaction and is safe to repeat:
- * the month then has a commission in force, and a payment has at most one
- * commission ever. laterPaymentReferral refuses a stopped vendor, a
+ * Called only by the event that took the commission from something to nothing,
+ * in that event's own Serializable transaction. A repeated notification, the
+ * start of a chargeback, or anything that arrives after finance voided the
+ * month finds nothing left to take back and does not come here. The month then
+ * has a commission in force, and a payment has at most one commission ever. laterPaymentReferral refuses a stopped vendor, a
  * self-referral and an inactive code or referrer. A payment that activated
- * nothing (platform finance work item) is not a purchase. Voiding a payout is
- * finance's own decision about the month and does not come here.
+ * nothing (platform finance work item) is not a purchase.
  */
-async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, reversed: { id: string; vendorId: string; serviceMonthKey: string }) {
-  if (await ledgerBalance(db, reversed.id) > 0) return;
+async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, reversed: { vendorId: string; serviceMonthKey: string }) {
   const { vendorId, serviceMonthKey } = reversed;
   const [from, until] = [new Date(`${serviceMonthKey}-01T00:00:00.000Z`), new Date(`${serviceMonthKey}-01T00:00:00.000Z`)];
   until.setUTCMonth(until.getUTCMonth() + 1);
@@ -739,7 +747,7 @@ export async function applyPlatformReferralRefund(
     where: { id: commission.id },
     data: { status: input.isFullRefund ? "void" : commission.status },
   });
-  await accrueRemainingPlanPayment(db, commission);
+  if (refundAmount > 0 && refundAmount === currentBalance) await accrueRemainingPlanPayment(db, commission);
   return updated;
 }
 
@@ -760,6 +768,7 @@ export async function applyPlatformReferralDispute(
   if (!commission) return null;
   await readPayoutHoldingCommission(db, commission);
 
+  const balanceBefore = await ledgerBalance(db, commission.id);
   await appendPlatformReferralDisputeLedgerEntry(db, {
     commissionId: commission.id,
     entryType: input.entryType,
@@ -772,6 +781,7 @@ export async function applyPlatformReferralDispute(
     where: { id: commission.id },
     data: { status: input.entryType === "dispute_lost" ? "void" : commission.status },
   });
-  await accrueRemainingPlanPayment(db, commission);
+  // Only a lost chargeback takes anything back, all that was left.
+  if (balanceBefore > 0 && await ledgerBalance(db, commission.id) <= 0) await accrueRemainingPlanPayment(db, commission);
   return updated;
 }

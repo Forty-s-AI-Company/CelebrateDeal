@@ -321,6 +321,27 @@ export async function resolvePlatformReferralClick(
 }
 
 /**
+ * Whether the merchant opened another referrer's link after the plan page that
+ * was submitted: the last click counts, so it has to see that page first
+ * (A20-03 review MINOR-1). `submittedClickId` is the click the page offered,
+ * null when it showed no referral or one carried over from an earlier
+ * selection. A new click of the same referrer changes nothing worth asking
+ * about; it is simply used. Without a new valid click nothing is asked. The
+ * submitted id is only looked up, never used for the referral.
+ */
+export async function referrerChangedSincePage(
+  db: PlatformReferralDb,
+  input: { submittedClickId: string | null; buyer: PlatformReferralBuyer; current: Awaited<ReturnType<typeof resolvePlatformReferralClick>> },
+) {
+  const { click, carried } = input.current;
+  if (!click || carried || click.id === input.submittedClickId) return false;
+  const shownClickId = input.submittedClickId ?? await unpaidPlatformReferralClickId(db, { vendorId: input.buyer.vendorId });
+  if (!shownClickId || shownClickId.length > 64) return true;
+  const shown = await db.platformReferralClick.findUnique({ where: { id: shownClickId }, select: { referralCode: { select: { ownerUserId: true } } } });
+  return shown?.referralCode.ownerUserId !== click.referralCode.ownerUserId;
+}
+
+/**
  * The discount (basis points) this referral gives on the vendor's first plan
  * payment (A21-10): the self-serve referrer's level of the month, or the rates
  * agreed with them. A code an administrator created gives none. The click must

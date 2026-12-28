@@ -19,6 +19,7 @@ import {
   FAILED_PLATFORM_SUBSCRIPTION_STATUS,
   PLATFORM_REFERRAL_COOKIE,
   platformReferralDiscountBps,
+  referrerChangedSincePage,
   resolvePlatformReferralClick,
 } from "@/lib/platform-referral";
 import { referralDiscountedPriceCents } from "@/lib/platform-referral-program";
@@ -174,17 +175,19 @@ async function stagingRetryContext(tx: Prisma.TransactionClient, vendorId: strin
 async function planPricing(tx: Prisma.TransactionClient, input: {
   plan: BillingPlan;
   fixedPrice: boolean;
-  referralClickId: string | null;
+  referral: { cookieClickId: string | null; submittedClickId: string | null };
   buyer: { userId: string; vendorId: string };
   now: Date;
 }) {
   const listPriceCents = input.plan.monthlyPriceCents;
   // Only a paid plan can earn a referral commission, so a free plan does not
   // use up the vendor's one referral (first purchase only).
-  if (listPriceCents <= 0) return { clickId: null, listPriceCents, discountBps: 0, amountCents: listPriceCents };
-  const { click } = await resolvePlatformReferralClick(tx, { cookieClickId: input.referralClickId, buyer: input.buyer, now: input.now });
+  if (listPriceCents <= 0) return { clickId: null, referrerChanged: false, listPriceCents, discountBps: 0, amountCents: listPriceCents };
+  const current = await resolvePlatformReferralClick(tx, { cookieClickId: input.referral.cookieClickId, buyer: input.buyer, now: input.now });
+  const referrerChanged = await referrerChangedSincePage(tx, { submittedClickId: input.referral.submittedClickId, buyer: input.buyer, current });
+  const { click } = current;
   const discountBps = input.fixedPrice ? 0 : await platformReferralDiscountBps(tx, { click, now: input.now, store: true });
-  return { clickId: click?.id ?? null, listPriceCents, discountBps, amountCents: referralDiscountedPriceCents(listPriceCents, discountBps) };
+  return { clickId: click?.id ?? null, referrerChanged, listPriceCents, discountBps, amountCents: referralDiscountedPriceCents(listPriceCents, discountBps) };
 }
 
 type PlanPricing = Awaited<ReturnType<typeof planPricing>>;
@@ -366,34 +369,29 @@ async function staleCheckoutPath(transaction: PaymentTransaction, actor: { id: s
 }
 
 /**
- * The referral click of the submitted plan form. The plan page renders the
- * field only when it showed the buyer a recorded referral (from the HttpOnly
- * cookie that /r/<code> set, within the click's 30 days). A forged field must
- * match the current cookie before the server validates the click against the
- * database again.
- *
- * `otherLinkOpenedSince`: another referral link was opened after this page.
- * The last click counts, so the merchant continues from a page that shows it;
- * otherwise an older referral of this store would be used (A20-03 review
- * MINOR-1).
+ * The two referral clicks of a submitted plan form: this browser's, from the
+ * HttpOnly cookie that only /r/<code> sets and which decides the referral, and
+ * the one the page offered, which only tells what the merchant had seen
+ * (referrerChangedSincePage).
  */
-async function submittedReferralClick(formData: FormData) {
-  const cookieClickId = (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null;
-  const submitted = formText(formData, "platformReferralClickId") || null;
-  const matches = submitted !== null && submitted === cookieClickId;
-  return { referralClickId: matches ? submitted : null, otherLinkOpenedSince: submitted !== null && cookieClickId !== null && !matches };
+async function planFormReferral(formData: FormData) {
+  return {
+    cookieClickId: (await cookies()).get(PLATFORM_REFERRAL_COOKIE)?.value ?? null,
+    submittedClickId: formText(formData, "platformReferralClickId") || null,
+  };
 }
 
-const CONFIRM_PRICE_PATH = "/billing/plans?error=confirm_price";
-
 /**
- * "The amount changed" is only said when it is about the same page. An older
- * page without the amount, or one whose referral is not the browser's any
- * more, may show the merchant the very same amount again.
+ * Set when the merchant has to see the plan page again before a checkout is
+ * made. "The amount changed" is only said when it is about the same page: an
+ * older page without the amount, or one from before another referral link was
+ * opened, may show the merchant the very same amount again.
  */
-function unconfirmedPricePath(formData: FormData, usedReferralClickId: string | null) {
-  const samePage = formData.has(SHOWN_FIRST_PAYMENT_FIELD) && (formText(formData, "platformReferralClickId") || null) === usedReferralClickId;
-  return samePage ? "/billing/plans?error=price_changed" : CONFIRM_PRICE_PATH;
+function unconfirmedPrice(formData: FormData, pricing: PlanPricing) {
+  const shown = formData.get(SHOWN_FIRST_PAYMENT_FIELD);
+  if (!pricing.referrerChanged && sawFirstPayment(shown, pricing)) return null;
+  const path = shown !== null && !pricing.referrerChanged ? "/billing/plans?error=price_changed" : "/billing/plans?error=confirm_price";
+  return { outcome: "price_unconfirmed" as const, path };
 }
 
 async function failPlatformPlanCheckout(input: { transactionId: string; subscriptionId: string }) {
@@ -434,8 +432,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
   }
 
   const auditMeta = await requestAuditMeta();
-  const { referralClickId, otherLinkOpenedSince } = await submittedReferralClick(formData);
-  if (otherLinkOpenedSince) return { kind: "redirect", path: CONFIRM_PRICE_PATH };
+  const referral = await planFormReferral(formData);
   let provider: ReturnType<typeof getPaymentProvider>;
   try {
     provider = getPaymentProvider(process.env.PAYMENT_PROVIDER ?? "demo");
@@ -502,12 +499,13 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         const requiresPayment = plan.monthlyPriceCents > 0;
         const buyer = { userId: finance.user.id, vendorId: vendor.id };
         const pricing = await planPricing(tx, {
-          plan, referralClickId, buyer, now: selectedAt, fixedPrice: [!plan.isActive, stagingLivePlan, syntheticPermit].some(Boolean),
+          plan, referral, buyer, now: selectedAt, fixedPrice: [!plan.isActive, stagingLivePlan, syntheticPermit].some(Boolean),
         });
 
         // Before anything is written: an older checkout stays as it is until
-        // the merchant confirms the new amount on the plan page.
-        if (!sawFirstPayment(formData.get(SHOWN_FIRST_PAYMENT_FIELD), pricing)) return { outcome: "price_unconfirmed" as const };
+        // the merchant confirms the new amount or referral on the plan page.
+        const unconfirmed = unconfirmedPrice(formData, pricing);
+        if (unconfirmed) return unconfirmed;
 
         if (requiresPayment) {
           const existing = await existingPlanCheckout(tx, { plan, pricing, buyer, now: selectedAt, vendorId: vendor.id, stagingLivePlan, stagingRetry, retryContext });
@@ -648,7 +646,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         return { kind: "redirect", path: "/billing/plans?status=current" };
       }
       if (result.outcome === "price_unconfirmed") {
-        return { kind: "redirect", path: unconfirmedPricePath(formData, referralClickId) };
+        return { kind: "redirect", path: result.path };
       }
       if (result.outcome === "conflict") {
         return { kind: "redirect", path: "/billing/plans?error=conflict" };
@@ -661,7 +659,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         return {
           kind: "checkout",
           transactionId: result.transaction.id,
-          referral: Boolean(referralClickId),
+          referral: referral.submittedClickId !== null,
           checkoutSession: metadataObject(result.transaction.metadata).checkoutSession as Prisma.InputJsonValue,
         };
       }
@@ -729,7 +727,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
       return {
         kind: "checkout",
         transactionId: result.transaction.id,
-        referral: Boolean(referralClickId),
+        referral: referral.submittedClickId !== null,
         checkoutSession: checkoutSessionMetadata(checkoutSession),
       };
     } catch (error) {
