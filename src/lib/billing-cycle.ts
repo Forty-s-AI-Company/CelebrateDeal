@@ -429,6 +429,8 @@ export async function generateSettlementForVendor(
     payoutableAmountCents: calculation.payoutableAmountCents,
     refundAmountCents: calculation.refundAmountCents,
     carriedInCents: calculation.carriedInCents,
+    coursePromoterShareCents: calculation.coursePromoterShareCents,
+    coursePromoterPayer: calculation.coursePromoterPayer,
     status: "draft",
   } as const;
   const expectedInvoiceAmounts = invoiceAmountSnapshot(calculation);

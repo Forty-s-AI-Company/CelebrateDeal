@@ -65,6 +65,7 @@ const settlement = (overrides: Record<string, unknown> = {}) => ({
   transactionServiceFeeCents: 1000,
   paymentGatewayFeeCents: 750,
   adjustmentAmountCents: -250,
+  coursePromoterShareCents: 0,
   adjustmentReason: "退款手續費調整",
   finalPayoutAmountCents: 234250,
   adjustmentRequests: [],
@@ -211,8 +212,8 @@ describe("admin settlement source attribution", () => {
     await expect(render()).resolves.not.toContain("有款項但還沒有月結");
     mocks.readMonthsWithoutSettlement.mockResolvedValue({
       rows: [
-        { vendorId: "vendor-2", vendorName: "未設定方案商家", monthKey: "2026-06", paymentCount: 3, grossAmountCents: 1_000_000, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 },
-        { vendorId: "vendor-1", vendorName: "示範商家", monthKey: "2026-06", paymentCount: 0, grossAmountCents: 0, refundCount: 2, refundAmountCents: 60_000, carriedInCents: -57_600 },
+        { vendorId: "vendor-2", vendorName: "未設定方案商家", monthKey: "2026-06", paymentCount: 3, grossAmountCents: 1_000_000, refundCount: 0, refundAmountCents: 0, carriedInCents: 0, courseShareReturnedCents: 0 },
+        { vendorId: "vendor-1", vendorName: "示範商家", monthKey: "2026-06", paymentCount: 0, grossAmountCents: 0, refundCount: 2, refundAmountCents: 60_000, carriedInCents: -57_600, courseShareReturnedCents: 3_000 },
       ], truncated: true,
     });
     const html = await render();
@@ -224,6 +225,8 @@ describe("admin settlement source attribution", () => {
     expect(collected).not.toContain("要扣回的退款：");
     expect(deducted).toContain("要扣回的退款：2 筆，退款金額合計 NT$600");
     expect(deducted).toContain("要扣回的結轉：前期負餘額 NT$576");
+    expect(deducted).toContain("要還給商家的學生分潤：NT$30");
+    expect(collected).not.toContain("要還給商家的學生分潤");
     expect(deducted).not.toContain("有收款：");
     expect(html).toContain('href="/admin/billing/settlements?vendor=vendor-2&amp;month=2026-06#generate-settlement"');
     expect(html).toContain("只列出前 50 筆");
@@ -235,6 +238,13 @@ describe("admin settlement source attribution", () => {
     const other = await render({ vendor: "vendor-x", month: "2026-13" });
     expect(other).not.toContain("vendor-x");
     expect(other).not.toContain("2026-13");
+  });
+
+  it("shows the students' course shares of a month that has some (A22-06)", async () => {
+    const page = async () => renderToStaticMarkup(await AdminBillingSettlementsPage({ searchParams: Promise.resolve({}) }));
+    await expect(page()).resolves.not.toContain("學生分潤（平台代付）");
+    mocks.settlementFindMany.mockResolvedValue([settlement({ coursePromoterShareCents: BigInt(12_300) })]);
+    await expect(page()).resolves.toMatch(/學生分潤（平台代付）<\/p><p[^>]*>(?:NT)?\$123</u);
   });
 
   it("names the earlier month to lock first, read from the settlement (A20-11 round 2)", async () => {

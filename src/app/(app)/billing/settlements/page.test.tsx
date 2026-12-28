@@ -20,17 +20,18 @@ import { splitNetPayable } from "@/lib/settlement-period";
 /** Amounts of a month built the way billing.ts and settleNetPayable build them. */
 function month(input: {
   salesCents: number; refundCents?: number; gatewayFeeCents?: number; platformFeeCents?: number;
-  carriedInCents?: number; adjustmentCents?: number; merchantCollected?: boolean;
+  carriedInCents?: number; adjustmentCents?: number; courseShareCents?: number; merchantCollected?: boolean;
 }) {
-  const { salesCents, refundCents = 0, gatewayFeeCents = 0, platformFeeCents = 0, carriedInCents = 0, adjustmentCents = 0, merchantCollected = false } = input;
+  const { salesCents, refundCents = 0, gatewayFeeCents = 0, platformFeeCents = 0, carriedInCents = 0, adjustmentCents = 0, courseShareCents = 0, merchantCollected = false } = input;
   const grossRevenueCents = salesCents - refundCents;
-  const payoutableAmountCents = (merchantCollected ? 0 : grossRevenueCents - gatewayFeeCents - platformFeeCents) + carriedInCents;
+  const payoutableAmountCents = (merchantCollected ? 0 : grossRevenueCents - gatewayFeeCents - platformFeeCents) - courseShareCents + carriedInCents;
   return {
     ...settlement,
     grossRevenueCents,
     refundAmountCents: refundCents,
     paymentGatewayFeeCents: merchantCollected ? 0 : Math.max(0, gatewayFeeCents),
     transactionServiceFeeCents: Math.max(0, platformFeeCents),
+    coursePromoterShareCents: courseShareCents,
     payoutableAmountCents,
     carriedInCents,
     adjustmentAmountCents: adjustmentCents,
@@ -57,6 +58,7 @@ const settlement = {
   refundAmountCents: 0,
   payoutableAmountCents: 234500,
   carriedInCents: 0,
+  coursePromoterShareCents: 0,
   carriedOutCents: 0,
   monthlyFeeCents: 10000,
   overflowFeeCents: 2000,
@@ -146,6 +148,9 @@ describe("/billing/settlements route", () => {
     ["a negative adjustment on a negative month", { salesCents: 0, refundCents: 80_000, adjustmentCents: -5_000 }],
     ["returned fees above the fees paid", { salesCents: 100_000, gatewayFeeCents: -3_000, platformFeeCents: -1_000 }],
     ["a merchant-collected month", { salesCents: 900_000, refundCents: 40_000, platformFeeCents: 9_000, carriedInCents: -20_000, merchantCollected: true }],
+    ["students' course shares and returned fees", { salesCents: 500_000, gatewayFeeCents: -3_000, courseShareCents: 50_000 }],
+    ["more course shares given back than taken", { salesCents: 100_000, refundCents: 300_000, courseShareCents: -20_000 }],
+    ["a merchant-collected month that gets course shares back", { salesCents: 100_000, courseShareCents: -7_000, merchantCollected: true }],
     ["an empty month", { salesCents: 0 }],
   ])("shows payout rows that add up to the payout: %s", async (_name, input) => {
     const row = month(input);
@@ -161,6 +166,16 @@ describe("/billing/settlements route", () => {
     expect(totalLabel).toBe("撥款金額");
     expect(total).toBe(row.finalPayoutAmountCents);
     expect(rows.slice(0, -1).reduce((sum, [, amount]) => sum + amount, 0)).toBe(total);
+  });
+
+  it("shows the students' course shares only in a month that has some (A22-06)", async () => {
+    const payoutRows = async (courseShareCents: number) => {
+      mocks.settlementFindMany.mockResolvedValue([month({ salesCents: 100_000, gatewayFeeCents: 3_000, courseShareCents })]);
+      return Object.fromEntries(groupAmounts(renderToStaticMarkup(await BillingSettlementsPage()), "settlement-payout-group"));
+    };
+    await expect(payoutRows(10_000)).resolves.toMatchObject({ "學生分潤（平台代付）": -10_000, 撥款金額: 87_000 });
+    await expect(payoutRows(-2_000)).resolves.toMatchObject({ "學生分潤（平台代付）": 2_000, 撥款金額: 99_000 });
+    expect(Object.keys(await payoutRows(0))).not.toContain("學生分潤（平台代付）");
   });
 
   it("explains a negative month, and keeps separately invoiced fees out of the payout", async () => {

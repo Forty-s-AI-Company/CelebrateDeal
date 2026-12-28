@@ -339,6 +339,7 @@ export default async function AdminBillingSettlementsPage({
               <Metric label="金流月費" value={settlement.paymentServiceFeeCents} />
               <Metric label="交易服務費" value={settlement.transactionServiceFeeCents} />
               <Metric label="金流手續費" value={settlement.paymentGatewayFeeCents} />
+              {settlement.coursePromoterShareCents !== 0 ? <Metric label="學生分潤（平台代付）" value={settlement.coursePromoterShareCents} /> : null}
               <Metric label="調整" value={settlement.adjustmentAmountCents} />
             </div>
 

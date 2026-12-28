@@ -103,7 +103,7 @@ export async function readPromoterBalances(db: BalanceDb, membershipIds?: readon
     const unpaidCents = payouts.reduce((sum, payout) => sum + payout.finalAmountCents, 0);
     const reversedCents = open.reduce((sum, share) => (share.recipientMembershipId === membershipId && share.payer === "platform" ? sum + share.reversedCents : sum), 0);
     const openDeductionCents = Math.min(0, reversedCents + (credits.get(membershipId) ?? 0));
-    const reachesMinimum = Math.min(unpaidCents, unpaidCents + openDeductionCents) >= COURSE_PROMOTER_MIN_PAYOUT_CENTS;
+    const reachesMinimum = unpaidCents + openDeductionCents >= COURSE_PROMOTER_MIN_PAYOUT_CENTS;
     return {
       vendorId: payouts[0]!.vendorId, membershipId, payouts, unpaidCents, openDeductionCents,
       state: !reachesMinimum ? "accumulating" : disputed.has(membershipId) ? "dispute_open" : "payable",

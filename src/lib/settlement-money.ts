@@ -8,16 +8,17 @@ import { monthsWithoutSettlementSql, type UnsettledMoney, type UnsettledMoneyRow
 /**
  * A20-11 round 2: every merchant with something to settle in the month,
  * whatever its plan: collected merchant revenue, a refund booked into the
- * month, a balance carried into it, or a draft that is not locked yet. Four
- * grouped reads, whatever the number of merchants.
+ * month, a balance carried into it, a student's course share taken back in it
+ * (A22-06), or a draft that is not locked yet. Five grouped reads, whatever the
+ * number of merchants.
  */
 export async function vendorIdsWithSettlementMoney(
-  db: Pick<PrismaClient, "paymentTransaction" | "refundRecord" | "settlementAdjustmentLedgerEntry" | "settlement">,
+  db: Pick<PrismaClient, "paymentTransaction" | "refundRecord" | "settlementAdjustmentLedgerEntry" | "courseCommissionLedgerEntry" | "settlement">,
   monthKey: string,
   vendorIds?: readonly string[],
 ) {
   const scope = vendorIds ? { vendorId: { in: [...vendorIds] } } : {};
-  const [payments, refunds, carries, drafts] = await Promise.all([
+  const [payments, refunds, carries, courseShares, drafts] = await Promise.all([
     db.paymentTransaction.groupBy({
       by: ["vendorId"],
       where: {
@@ -31,9 +32,11 @@ export async function vendorIdsWithSettlementMoney(
       where: { ...scope, monthKey, status: "processed", paymentTransaction: SETTLEMENT_REVENUE_TRANSACTION_WHERE },
     }),
     db.settlementAdjustmentLedgerEntry.groupBy({ by: ["vendorId"], where: { ...scope, targetMonthKey: monthKey, amountCents: { not: 0 } } }),
+    // Every other course share belongs to a payment or a refund of the month.
+    db.courseCommissionLedgerEntry.groupBy({ by: ["vendorId"], where: { ...scope, settlementMonthKey: monthKey, amountCents: { not: 0 }, allocation: { recipientRole: "promoter" } } }),
     db.settlement.groupBy({ by: ["vendorId"], where: { ...scope, monthKey, lockedAt: null } }),
   ]);
-  return [...new Set([...payments, ...refunds, ...carries, ...drafts].map((row) => row.vendorId))].sort();
+  return [...new Set([...payments, ...refunds, ...carries, ...courseShares, ...drafts].map((row) => row.vendorId))].sort();
 }
 
 /** Ended months the settlements page looks back over, and the most rows it lists. */
@@ -69,6 +72,7 @@ export async function readMonthsWithoutSettlement(db: Pick<PrismaClient, "$query
       grossAmountCents: ledgerCentsToNumber(row.grossAmountCents),
       refundAmountCents: ledgerCentsToNumber(row.refundAmountCents),
       carriedInCents: ledgerCentsToNumber(row.carriedInCents),
+      courseShareReturnedCents: ledgerCentsToNumber(row.courseShareReturnedCents),
     })),
     truncated: rows.length > UNSETTLED_ROWS_SHOWN,
   };

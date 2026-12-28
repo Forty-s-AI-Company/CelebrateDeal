@@ -3,15 +3,32 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireFinanceAdmin } from "@/lib/auth";
+import { COURSE_PROMOTER_MIN_PAYOUT_CENTS, PLATFORM_PAID_PROMOTER, readPromoterBalances, type PromoterBalance, type PromoterPayoutState } from "@/lib/course-promoter-balance";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
-function statusTone(status: string) {
-  if (status === "paid") return "green" as const;
-  if (status === "void") return "orange" as const;
-  return "blue" as const;
-}
+const MINIMUM = `NT$${COURSE_PROMOTER_MIN_PAYOUT_CENTS / 100}`;
+const RECORDED_ROWS_SHOWN = 100;
+
+const errorMessages: Record<string, string> = {
+  invalid_outcome: "請填寫匯款編號或作廢原因，資料未儲存。",
+  below_minimum: `累積中，未滿 ${MINIMUM}，沒有記錄付款。`,
+  dispute_open: "這位學生有拒付還沒有結果，沒有記錄付款。",
+  nothing_to_void: "扣掉退款後已經沒有可以作廢的金額，沒有變更。",
+  conflict: "資料已經更新，沒有變更。請依目前的金額再處理一次。",
+};
+
+const stateLabels: Record<PromoterPayoutState, { label: string; tone: "green" | "gray" | "orange" }> = {
+  payable: { label: "可匯款", tone: "green" },
+  accumulating: { label: `累積中，未滿 ${MINIMUM}`, tone: "gray" },
+  dispute_open: { label: "拒付處理中", tone: "orange" },
+};
+
+const recipientInclude = {
+  vendor: { select: { name: true } },
+  recipient: { select: { vendorMember: { select: { user: { select: { name: true } } } } } },
+} as const;
 
 export default async function AdminCoursePayoutsPage({
   searchParams,
@@ -20,62 +37,115 @@ export default async function AdminCoursePayoutsPage({
 }) {
   await requireFinanceAdmin();
   const { error } = await searchParams;
-  const payouts = await getDb().coursePayout.findMany({
-    orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
-    include: {
-      vendor: true,
-      recipient: { include: { vendorMember: { include: { user: true } } } },
-    },
-  });
-  const pending = payouts.filter((payout) => payout.status === "pending");
-  const pendingAmount = pending.reduce((sum, payout) => sum + payout.finalAmountCents, 0);
+  const db = getDb();
+  const [balances, recorded] = await Promise.all([
+    readPromoterBalances(db),
+    db.coursePayout.findMany({
+      where: { ...PLATFORM_PAID_PROMOTER, status: { in: ["paid", "void"] } },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+      take: RECORDED_ROWS_SHOWN,
+      include: recipientInclude,
+    }),
+  ]);
+  const unpaid = balances.filter((balance) => balance.unpaidCents !== 0);
+  const memberships = new Map((await db.teamMembership.findMany({
+    where: { id: { in: unpaid.map((balance) => balance.membershipId) } },
+    select: { id: true, team: { select: { name: true, vendor: { select: { name: true } } } }, vendorMember: { select: { user: { select: { name: true, email: true } } } } },
+  })).map((membership) => [membership.id, membership]));
+  const payable = unpaid.filter((balance) => balance.state === "payable");
+  const total = (rows: PromoterBalance[]) => rows.reduce((sum, balance) => sum + balance.unpaidCents, 0);
 
   return (
     <>
-      <PageHeader
-        title="課程分潤應付"
-        description="按只增不改的課程分潤分配快照彙整商家應付金額；銷售總額（分潤基礎）、付款服務扣費後淨額參考與應付金額分開顯示。已付款只代表人工結果已記錄，不代表銀行、KYC 或稅務已完成。"
-      />
-      {error ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">課程出款操作未完成，請重新整理後依目前狀態處理。</p> : null}
+      <PageHeader title="課程分潤應付" description={`學生推廣課程的分潤，已從商家月結扣下，由平台匯給學生。每位學生累積滿 ${MINIMUM} 後一次匯款。`} />
+      {error ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{errorMessages[error] ?? "課程出款操作未完成，請重新整理後依目前狀態處理。"}</p> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-3">
-        <Card><p className="text-sm font-medium text-slate-500">待處理筆數</p><p className="mt-2 text-3xl font-bold text-slate-950">{pending.length}</p></Card>
-        <Card><p className="text-sm font-medium text-slate-500">待處理金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(pendingAmount)}</p></Card>
-        <Card><p className="text-sm font-medium text-slate-500">資料邊界</p><p className="mt-2 text-sm text-slate-600">人工覆核／出款編號；不讀取或保存銀行密碼資料。</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">可匯款學生</p><p className="mt-2 text-3xl font-bold text-slate-950">{payable.length}</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">可匯款金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(total(payable))}</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">還不能匯款</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(total(unpaid.filter((balance) => balance.state !== "payable")))}</p></Card>
       </div>
 
-      {payouts.length === 0 ? (
-        <EmptyState title="尚無課程應付款" description="先鎖定包含課程分潤的商家月結，系統才會建立這裡的彙總資料。" />
+      {unpaid.length === 0 ? (
+        <EmptyState title="目前沒有要付給學生的分潤" description="商家月結鎖定後，學生的分潤會列在這裡。" />
       ) : (
-        <Card className="overflow-x-auto p-0">
-          <table className="w-full min-w-[1280px] text-sm">
-            <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th className="px-5 py-3">月份／商家</th><th className="px-5 py-3">收款人</th><th className="px-5 py-3">分潤基礎金額</th><th className="px-5 py-3">參考淨額</th><th className="px-5 py-3">應付款</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">出款結果</th><th className="px-5 py-3">操作</th></tr></thead>
+        <ul className="grid gap-4">
+          {unpaid.map((balance) => {
+            const membership = memberships.get(balance.membershipId);
+            return (
+              <li key={balance.membershipId} data-testid="course-promoter-balance">
+                <Card className="grid gap-4 md:grid-cols-2">
+                  <div className="min-w-0">
+                    <p className="break-words font-semibold text-slate-950">{membership?.vendorMember.user.name}</p>
+                    <p className="mt-1 break-words text-sm text-slate-600">{membership?.vendorMember.user.email}</p>
+                    <p className="mt-1 break-words text-sm text-slate-600">{membership?.team.vendor.name} · {membership?.team.name}</p>
+                    <dl className="mt-3 max-w-sm text-sm">
+                      {balance.payouts.map((payout) => (
+                        <div key={payout.id} className="flex items-baseline justify-between gap-4 py-1"><dt className="text-slate-600">{payout.monthKey}</dt><dd className="font-semibold tabular-nums">{formatCurrency(payout.finalAmountCents)}</dd></div>
+                      ))}
+                    </dl>
+                  </div>
+                  <div className="grid content-start gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-2xl font-bold tabular-nums text-slate-950">{formatCurrency(balance.unpaidCents)}</p>
+                      <Badge tone={stateLabels[balance.state].tone}>{stateLabels[balance.state].label}</Badge>
+                    </div>
+                    {balance.openDeductionCents < 0 ? <p className="text-sm text-orange-900">之後要扣的退款 {formatCurrency(-balance.openDeductionCents)}</p> : null}
+                    {balance.state === "payable" ? <OutcomeForm balance={balance} status="paid" /> : null}
+                    {balance.unpaidCents > 0 && balance.unpaidCents + balance.openDeductionCents > 0 ? <OutcomeForm balance={balance} status="void" /> : null}
+                  </div>
+                </Card>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {recorded.length > 0 ? (
+        <Card className="mt-6 overflow-x-auto p-0">
+          <h2 className="px-5 pt-4 text-lg font-semibold text-slate-950">已處理</h2>
+          <table className="mt-3 w-full min-w-[760px] text-sm">
+            <thead className="bg-slate-50 text-left text-xs text-slate-500"><tr><th className="px-5 py-3">月份</th><th className="px-5 py-3">商家</th><th className="px-5 py-3">學生</th><th className="px-5 py-3">金額</th><th className="px-5 py-3">狀態</th><th className="px-5 py-3">匯款編號／作廢原因</th></tr></thead>
             <tbody className="divide-y divide-border">
-              {payouts.map((payout) => {
-                const recipient = payout.recipient.vendorMember.user;
-                return (
-                  <tr key={payout.id} className="align-top hover:bg-slate-50/70">
-                    <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.monthKey}</p><p className="mt-1 text-xs text-slate-500">{payout.vendor.name} · {formatDateTime(payout.createdAt)}</p></td>
-                    <td className="px-5 py-4"><p className="font-semibold text-slate-950">{recipient.name}</p><p className="mt-1 text-xs text-slate-500">{recipient.email}</p></td>
-                    <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.grossSalesAmountCents == null ? "-" : formatCurrency(payout.grossSalesAmountCents)}</p><p className="mt-1 text-xs text-slate-500">按售價計算，不是扣費後金額</p></td>
-                    <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.netReferenceAmountCents == null ? "-" : formatCurrency(payout.netReferenceAmountCents)}</p><p className="mt-1 text-xs text-slate-500">付款服務的參考金額，僅供參考</p></td>
-                    <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</td>
-                    <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge></td>
-                    <td className="px-5 py-4 text-slate-500">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}</td>
-                    <td className="px-5 py-4">
-                      {payout.status === "pending" ? (
-                        <div className="grid gap-2">
-                          <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄課程出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆課程出款標記為已付款？" className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700">記錄已付款</FormSubmitButton></form>
-                          <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢課程出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆課程出款？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-700">記錄作廢</FormSubmitButton></form>
-                        </div>
-                      ) : null}
-                    </td>
-                  </tr>
-                );
-              })}
+              {recorded.map((payout) => (
+                <tr key={payout.id} className="align-top">
+                  <td className="px-5 py-3 font-semibold text-slate-950">{payout.monthKey}</td>
+                  <td className="px-5 py-3">{payout.vendor.name}</td>
+                  <td className="px-5 py-3">{payout.recipient.vendorMember.user.name}</td>
+                  <td className="px-5 py-3 font-semibold tabular-nums">{formatCurrency(payout.finalAmountCents)}</td>
+                  <td className="px-5 py-3"><Badge tone={payout.status === "paid" ? "green" : "orange"}>{statusLabel("finance", payout.status)}</Badge></td>
+                  <td className="break-words px-5 py-3 text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </Card>
-      )}
+      ) : null}
     </>
+  );
+}
+
+function OutcomeForm({ balance, status }: { balance: PromoterBalance; status: "paid" | "void" }) {
+  const paid = status === "paid";
+  const amount = formatCurrency(balance.unpaidCents);
+  return (
+    <form action={recordCoursePayoutOutcomeAction} className="flex flex-wrap gap-2">
+      <CsrfField />
+      <input type="hidden" name="membershipId" value={balance.membershipId} />
+      {balance.payouts.map((payout) => <input key={payout.id} type="hidden" name="payoutId" value={payout.id} />)}
+      <input type="hidden" name="status" value={status} />
+      <input
+        name={paid ? "outcomeReference" : "outcomeReason"}
+        required
+        maxLength={paid ? 200 : 500}
+        aria-label={paid ? "人工出款編號" : "作廢原因"}
+        placeholder={paid ? "人工出款編號" : "作廢原因"}
+        className="h-11 min-w-0 flex-1 basis-40 rounded-md border border-border-control px-2 text-sm"
+      />
+      {paid ? (
+        <FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄已匯款，請勿重複送出。" confirmMessage={`確認已匯出 ${amount} 給這位學生？`} className="h-11 rounded-md bg-emerald-700 px-3 text-sm font-semibold text-white hover:bg-emerald-800">記錄已匯款</FormSubmitButton>
+      ) : (
+        <FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢，請勿重複送出。" confirmDestructive confirmMessage={`確認不付這位學生 ${amount}？這筆錢會在之後的月結還給商家。`} className="h-11 rounded-md bg-orange-700 px-3 text-sm font-semibold text-white hover:bg-orange-800">作廢</FormSubmitButton>
+      )}
+    </form>
   );
 }
