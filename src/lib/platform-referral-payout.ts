@@ -230,6 +230,43 @@ export async function syncPlatformReferralPayoutsForMonth(
   return synced;
 }
 
+/**
+ * For the referrer's own page (A22-05), which adds up commissions by the
+ * payout status of their month: what to add to each of those sums so that late
+ * commission counts where its money is, and `paid` is what was transferred.
+ */
+export async function platformReferralPayoutCorrections(db: Pick<PlatformReferralPayoutDb, "$queryRaw">, ownerUserId: string) {
+  const rows = await db.$queryRaw<Array<Record<"ledger" | "late" | "carried" | "lateOpen" | "overCarried", bigint> & { monthKey: string; status: string; commissionAmountCents: number }>>(Prisma.sql`
+    ${payoutPositionsSql({ ownerUserId })}
+    SELECT "monthKey", "status", "commissionAmountCents", "ledgerCents" AS "ledger", "lateCents"::bigint AS "late", "carriedCents"::bigint AS "carried",
+      "lateOpenCents"::bigint AS "lateOpen", "overCarriedCents"::bigint AS "overCarried"
+    FROM "position" ORDER BY "monthKey"
+  `);
+  const corrections = { recorded: 0, processing: 0, paid: 0 };
+  let carriedAndPaid = 0;
+  for (const row of rows) {
+    corrections.recorded += Number(row.lateOpen);
+    const carried = Number(row.carried);
+    if (row.status === "paid") {
+      // The month's sum follows the ledger; what was transferred is the payout's own amount.
+      corrections.paid += row.commissionAmountCents - Number(row.ledger) + carried;
+      carriedAndPaid += carried;
+    } else if (row.status === "batched") {
+      corrections.processing += carried - Number(row.overCarried);
+    } else if (row.status === "pending") {
+      corrections.recorded += carried - Number(row.overCarried);
+    }
+  }
+  // Paid months whose late commission has not been transferred yet; transfers settle the oldest month first.
+  const unpaidLateMonths = new Set<string>();
+  let late = 0;
+  for (const row of rows) {
+    late += Number(row.late);
+    if (Number(row.late) > 0 && late > carriedAndPaid) unpaidLateMonths.add(row.monthKey);
+  }
+  return { ...corrections, unpaidLateMonths };
+}
+
 export type PlatformReferralPayoutDifference = {
   payoutId: string;
   ownerUserId: string;
