@@ -5,6 +5,7 @@ import { recoverExhaustedPaidWebhookAction, retryWebhookEventAction } from "@/ap
 import { closeManualReconciliationAction } from "@/app/actions/webhook-reconciliation-actions";
 import { RefundTransactionForm } from "@/components/billing/refund-transaction-form";
 import { PlatformPaymentWorkItemCard } from "@/components/billing/platform-payment-work-item-card";
+import { ReconciliationMatchedPaymentCard } from "@/components/billing/reconciliation-matched-payment-card";
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
@@ -361,6 +362,23 @@ async function loadPlatformPaymentWorkItem(event: { eventId: string; vendorId: s
   return { reason, payment };
 }
 
+/**
+ * A21-14: the payment of a manual event that no other card explains
+ * (`explained`), bound to the event's own vendor (no vendor, no payment).
+ */
+async function loadMatchedPayment(
+  event: { status: string; vendorId: string | null; payload: Parameters<typeof reconciliationMatchedTransactionId>[0] },
+  explained: readonly unknown[],
+) {
+  const manual = [MANUAL_RECONCILIATION_STATUS, MANUAL_RECONCILIATION_RESOLVED_STATUS].includes(event.status) && !explained.some(Boolean);
+  const transactionId = manual ? reconciliationMatchedTransactionId(event.payload) : null;
+  if (!transactionId || !event.vendorId) return null;
+  return getDb().paymentTransaction.findFirst({
+    where: { id: transactionId, vendorId: event.vendorId },
+    select: { orderNumber: true, status: true, providerTradeNo: true, createdAt: true, pendingReconciliation: { select: { status: true } } },
+  });
+}
+
 function PlatformPaymentWorkItemSection({ workItem, event }: {
   workItem: Awaited<ReturnType<typeof loadPlatformPaymentWorkItem>>;
   event: { status: string; payload: unknown };
@@ -574,6 +592,7 @@ export default async function AdminBillingWebhookDetailPage({
   const workItem = await loadPlatformPaymentWorkItem(event);
   const closeError = closeErrorMessage(query?.closeError, { refundCompletion, collectedPayment: workItem !== null });
   const refundCompletionPayment = refundCompletion ? await loadRefundCompletionPayment(event) : null;
+  const matchedPayment = await loadMatchedPayment(event, [oversold, refundCompletion, workItem]);
   // A7: the payment named by the event, bound to the event's own vendor (no vendor, no payment).
   const matchedTransactionId = oversold ? reconciliationMatchedTransactionId(event.payload) : null;
   const oversoldPayment = matchedTransactionId && event.vendorId
@@ -662,6 +681,8 @@ export default async function AdminBillingWebhookDetailPage({
       {refundCompletion ? <RefundCompletionCard open={event.status === MANUAL_RECONCILIATION_STATUS} payment={refundCompletionPayment} failure={refundCompletionFailureCategory(event.payload)} /> : null}
 
       <PlatformPaymentWorkItemSection workItem={workItem} event={event} />
+
+      <ReconciliationMatchedPaymentCard payload={event.payload} payment={matchedPayment} />
 
       {event.status === MANUAL_RECONCILIATION_STATUS ? <ManualReconciliationCloseCard eventId={event.id} allowedReasons={allowedManualReconciliationCloseReasons(event)} oversold={oversold} collectedPayment={workItem !== null} /> : null}
 

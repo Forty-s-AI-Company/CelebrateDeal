@@ -4,7 +4,7 @@ import type { BillingPlan, PaymentTransaction, Product, Vendor } from "@prisma/c
 import { payUniPaymentProvider } from "@/lib/payment-providers/payuni";
 import { buildPayUniSandboxWebhookFixture } from "@/lib/payment-providers/payuni-fixtures";
 import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
-import { PaymentWebhookNotActionableError } from "@/lib/payment-providers/types";
+import { PaymentWebhookNotActionableError, PaymentWebhookUnreadableCollectionError } from "@/lib/payment-providers/types";
 import { manualReconciliationEventId } from "@/lib/payment-webhook-manual-reconciliation";
 import { PAYUNI_TRADE_EXPIRE_SEC } from "@/lib/checkout-payment-window";
 
@@ -857,11 +857,43 @@ describe("PayUni provider", () => {
   it.each([
     [{ ...uppPaidFields, VendorId: "vendor_1", TradeAmt: 1990 }, "Missing PayUni order number."],
     [{ ...uppPaidFields, VendorId: "vendor_1", TradeAmt: 1990, MerTradeNo: "" }, "Missing PayUni order number."],
-    [{ ...uppPaidFields, TradeNo: "", TradeAmt: 1990, MerTradeNo: "CD-NO-TRADE-NO" }, "Missing PayUni trade number."],
   ])("rejects a payload without stable transaction identity", async (payload, error) => {
     stubPayUniEnv();
 
     await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.toThrow(error);
+  });
+
+  it.each([
+    ["no order number", { MerTradeNo: "" }, "order_number_missing", "Missing PayUni order number."],
+    ["no amount", { TradeAmt: "" }, "field_invalid", "Invalid PayUni trade amount."],
+    ["an amount that is no number", { TradeAmt: "NT$1,990" }, "field_invalid", "Invalid PayUni trade amount."],
+    ["a fee that is no number", { GatewayFee: "abc" }, "field_invalid", "Invalid PayUni amount field."],
+    ["a refund amount that is no number", { RefundAmount: "abc" }, "field_invalid", "Invalid PayUni amount field."],
+    ["a time that is no time", { OccurredAt: "abc" }, "field_invalid", "Invalid time value"],
+  ])("reports a collection with %s as unreadable, with its trade number (A21-14)", async (_label, patch, problem, message) => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeNo: "10000000000000000001", TradeAmt: 1990, MerTradeNo: "CD-UNREADABLE", ...patch };
+
+    const error = await payUniPaymentProvider.normalizePayload(JSON.stringify(payload)).catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(PaymentWebhookUnreadableCollectionError);
+    expect(error).toMatchObject({ problem, message, identifiers: { providerTradeNo: "10000000000000000001" } });
+  });
+
+  it("does not report a refused failure notice as a collection", async () => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeStatus: "2", TradeAmt: 1990, MerTradeNo: "" };
+    await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.not.toBeInstanceOf(PaymentWebhookUnreadableCollectionError);
+  });
+
+  it("sends a collection without a trade number to manual reconciliation, never to a paid event (A21-14)", async () => {
+    stubPayUniEnv();
+    const payload = { ...uppPaidFields, TradeNo: "", TradeAmt: 1990, MerTradeNo: "CD-NO-TRADE-NO" };
+
+    await expect(payUniPaymentProvider.normalizePayload(JSON.stringify(payload))).rejects.toMatchObject({
+      name: "PaymentWebhookNotActionableError", reason: "trade_number_missing", requiresManualReconciliation: true, holdsPaymentForReconciliation: true,
+      identifiers: { orderNumber: "CD-NO-TRADE-NO", tradeStatus: "1", paymentType: "1" },
+    });
   });
 });
 
@@ -939,6 +971,22 @@ describe("PayUni UPP 2.0 payment callback contract (F-037)", () => {
     const { payload } = await normalizeReal({ ...realPaid, TradeStatus: tradeStatus });
     expect(payload.eventType).toBe("failed");
     expect(payload.eventId).toBe(`PAYUNI-REAL-TRADE-001:${tradeStatus}`);
+  });
+
+  // 20 and 19 digits are the shapes in PayUni's PHP SDK examples; the values here are made up.
+  it.each(["10000000000000000001", "1000000000000000001", "4111111111111111", "100000000001", "UNI-4111111111111111"])(
+    "keeps the signed trade number %s with a refused collection (A21-14)", async (tradeNo) => {
+      await expect(normalizeReal({ ...realPaid, TradeNo: tradeNo, MerTradeNo: "100000000000000000000001", PaymentType: "2" })).rejects.toMatchObject({
+        reason: "payment_type_not_allowed",
+        identifiers: { orderNumber: "100000000000000000000001", providerTradeNo: tradeNo, tradeStatus: "1", paymentType: "2" },
+        rawSnapshot: { TradeNo: tradeNo },
+      });
+    });
+
+  it("still drops card-like digits from the codes of a refused collection, and digests a trade number of another format", async () => {
+    const error = await normalizeReal({ ...realPaid, TradeNo: "A/1", PaymentType: "4111111111111111" }).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ identifiers: { orderNumber: "CD-REAL-001", providerTradeNo: expect.stringMatching(/^sha256-[0-9a-f]{64}$/u), tradeStatus: "1" } });
+    expect((error as { identifiers: object }).identifiers).not.toHaveProperty("paymentType");
   });
 
   it.each(["2", "3", "5", "6", "7", "9", "11", ""])("never pays a signed TradeStatus 1 with non-card PaymentType %j", async (paymentType) => {

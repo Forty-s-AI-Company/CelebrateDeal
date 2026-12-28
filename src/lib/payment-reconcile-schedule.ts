@@ -4,6 +4,8 @@
  * their confirmation window from it without loading the payment pipeline.
  */
 const PAYMENT_RECONCILE_BASE_DELAY_MS = 15 * 60_000;
+/** Checkouts older than this leave the scan; a row still active then goes to a human. */
+export const PAYMENT_RECONCILE_MAX_AGE_MS = 3 * 24 * 60 * 60_000;
 const PAYMENT_RECONCILE_MAX_DELAY_MS = 12 * 60 * 60_000;
 
 /** Wait after the n-th claimed query: 15 min, 30 min, 1 h, 2 h, ... capped at 12 h. */

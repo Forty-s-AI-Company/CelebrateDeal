@@ -79,6 +79,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   platform_payment_closed_unpaid: "關閉未完成的方案或帳單付款",
   product_inventory_negative_reset: "庫存負數歸零（資料修正）",
   payment_webhook_manual_reconciliation_closed: "人工對帳結案",
+  payment_webhook_manual_reconciliation_auto_closed: "人工對帳由系統查詢後結案",
   payment_webhook_manual_reconciliation_reopened: "人工對帳重新開啟",
   inventory_hold_backlog_alerted: "保留庫存堆積，已送出告警",
   inventory_hold_backlog_cleared: "保留庫存堆積已解除",
