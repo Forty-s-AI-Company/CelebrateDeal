@@ -18,6 +18,7 @@ vi.mock("@/lib/db", () => ({
     paymentTransaction: { findFirst: mocks.paymentTransactionFindFirst },
     webhookEvent: { findMany: async () => [] },
     platformReferralClick: { findUnique: mocks.platformReferralClickFindUnique },
+    platformReferralAttribution: { findFirst: async () => null },
   }),
 }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
@@ -248,8 +249,7 @@ describe("billing plans source attribution", () => {
     }));
 
     expect(mocks.platformReferralClickFindUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "stale-click" } }));
-    expect(unknownHtml).toContain("未記錄推薦人");
-    expect(unknownHtml).toContain("商家第一次購買付費方案並付款後開始計算，之後每月付月費也會計算");
+    expect(unknownHtml).not.toContain("推薦");
     expect(unknownHtml).not.toContain("platformReferralClickId");
 
     mocks.platformReferralClickFindUnique.mockResolvedValueOnce({

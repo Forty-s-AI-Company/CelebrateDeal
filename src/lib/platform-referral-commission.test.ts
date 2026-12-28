@@ -71,6 +71,7 @@ beforeEach(() => {
     codeSnapshot: "EDEN10",
     commissionRateBpsSnapshot: 1000,
     subscription: { vendorId: "vendor-1" },
+    referralCode: { selfServeOwnerUserId: null },
     owner: { status: "active" },
   });
   mocks.commissionFindUnique.mockResolvedValue(null);
@@ -190,6 +191,7 @@ describe("platform referral commission domain", () => {
       codeSnapshot: "EDEN10",
       commissionRateBpsSnapshot: 1000,
       subscription: { vendorId: "vendor-1" },
+    referralCode: { selfServeOwnerUserId: null },
       owner: { status },
     });
 

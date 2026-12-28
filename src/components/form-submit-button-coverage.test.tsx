@@ -38,11 +38,12 @@ describe("F-083 表單送出按鈕", () => {
 describe("BillingPlanCheckoutForm", () => {
   it("renders an enabled, non-busy submit button inside the native POST form", () => {
     const markup = renderToStaticMarkup(
-      <BillingPlanCheckoutForm csrfToken="t" planId="plan_1" label="選擇此方案" />,
+      <BillingPlanCheckoutForm csrfToken="t" planId="plan_1" firstPaymentCents={94_100} label="選擇此方案" />,
     );
     expect(markup).toContain('action="/api/billing/plans/select"');
     expect(markup).toContain('method="post"');
     expect(markup).toContain('name="planId"');
+    expect(markup).toContain('name="shownFirstPaymentCents" value="94100"');
     expect(markup).toContain("選擇此方案");
     expect(markup).toContain('aria-busy="false"');
     expect(markup).toContain(`aria-disabled="false"`);
@@ -69,6 +70,7 @@ const ALLOWED_RAW_SUBMIT_BUTTONS: Record<string, { count: number; reason: string
   "src/app/admin/billing/refunds/page.tsx": { count: 1, reason: GET_FORM },
   "src/app/admin/billing/affiliate-commissions/page.tsx": { count: 1, reason: GET_FORM },
   "src/app/admin/billing/platform-referral-payouts/page.tsx": { count: 1, reason: GET_FORM },
+  "src/app/admin/billing/platform-referrers/page.tsx": { count: 1, reason: GET_FORM },
   // WO-D5：稽核紀錄查詢表單只導覽；查詢與展開詳情的稽核在頁面讀取時寫入。
   "src/app/admin/audit-logs/page.tsx": { count: 2, reason: GET_FORM },
 };

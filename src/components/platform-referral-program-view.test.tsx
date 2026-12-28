@@ -6,9 +6,11 @@ vi.mock("@/components/csrf-field", () => ({ CsrfField: () => <input type="hidden
 
 import { PlatformReferralProgramView, platformReferralLink } from "./platform-referral-program-view";
 import type { PlatformReferralDashboard } from "@/lib/platform-referral-self-serve";
+import type { PlatformReferralLevel } from "@/lib/platform-referral-tier";
 
 const emptyDashboard: PlatformReferralDashboard = {
   code: null,
+  level: null,
   referredVendorCount: 0,
   paidVendorCount: 0,
   totals: { recorded: 0, processing: 0, paid: 0, reversed: 0 },
@@ -18,6 +20,48 @@ const emptyDashboard: PlatformReferralDashboard = {
 };
 
 const code = { id: "code-1", code: "k7p3mx9qrt", commissionRateBps: 2000, isActive: true, createdAt: new Date("2026-12-19T00:00:00Z") };
+
+const novice: PlatformReferralLevel = {
+  monthKey: "2026-12", tier: "novice", payingVendorCount: 2, currentPayingVendorCount: 3, commissionRateBps: 2_000, discountBps: 500, negotiated: false, nextMonthCommissionRateBps: null,
+};
+const withLevel = (level: Partial<PlatformReferralLevel>) => renderToStaticMarkup(
+  <PlatformReferralProgramView dashboard={{ ...emptyDashboard, code, level: { ...novice, ...level } }} appUrl="https://app.example.test" />,
+);
+
+describe("the referrer's level (A21-10)", () => {
+  it("shows the level, paying merchants, both rates and how far the next level is", () => {
+    const html = withLevel({});
+    expect(html).toContain("我的推薦等級");
+    expect(html).toContain("2026 年 12 月的等級");
+    expect(html).toContain("新手");
+    expect(html).toContain("3 家");
+    expect(html).toContain("95 折");
+    expect(html).toContain("再 7 家付費商家可升到「進階」。");
+    for (const text of ["0～9 家", "10～29 家", "30～99 家", "100 家以上", "92 折", "9 折", "22%", "25%", "30%"]) expect(html).toContain(text);
+    expect(html).toContain("目前佣金只記帳");
+  });
+
+  it("says what the next month brings when the number already reached another level", () => {
+    expect(withLevel({ currentPayingVendorCount: 12 })).toContain("以目前的人數，下個月會是「進階」。再 18 家付費商家可升到「高手」。");
+    expect(withLevel({ tier: "advanced", currentPayingVendorCount: 9 })).toContain("以目前的人數，下個月會是「新手」。再 1 家付費商家可升到「進階」。");
+    expect(withLevel({ tier: "master", currentPayingVendorCount: 120 })).toContain("你已達到最高等級的人數。");
+  });
+
+  it("shows agreed rates instead of a level, and the commission rate that starts next month", () => {
+    const html = withLevel({ negotiated: true, discountBps: 1_200, nextMonthCommissionRateBps: 3_500 });
+    expect(html).toContain("個別約定");
+    expect(html).toContain("88 折");
+    expect(html).toContain("下個月 1 日起，你的佣金比例是 35%。");
+    expect(html).not.toContain("可升到");
+    expect(html).not.toContain("（目前等級）");
+  });
+
+  it("uses this month's rate in the explanation, not the one stored on the code", () => {
+    const html = withLevel({ tier: "advanced", commissionRateBps: 2_200 });
+    expect(html).toContain("當月佣金比例（這個月是 22%）");
+    expect(html).not.toContain("這個月是 20%");
+  });
+});
 
 describe("PlatformReferralProgramView", () => {
   it("offers a button to get the code when the user has none", () => {
@@ -29,7 +73,7 @@ describe("PlatformReferralProgramView", () => {
     // Plain wording that promises no payout (m-6, n-1).
     expect(html).toContain("目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。");
     // Renewal commissions (step 2): every monthly fee earns, in plain words.
-    expect(html).toContain("朋友每個月付月費，你每個月都會拿到一筆佣金。");
+    expect(html).toContain("朋友每個月付月費，系統每個月都會替你記一筆佣金。");
     expect(html).not.toContain("續費佣金之後開放");
     expect(html).not.toMatch(/就能得到|撥款方式與時間確定後/u);
     expect(html).toContain("看不到你的姓名");
@@ -41,6 +85,7 @@ describe("PlatformReferralProgramView", () => {
   it("shows the link, the rate, totals and details without identifying the referred merchants", () => {
     const dashboard: PlatformReferralDashboard = {
       code,
+      level: { ...novice, monthKey: "2027-01" },
       referredVendorCount: 3,
       paidVendorCount: 2,
       totals: { recorded: 2_600, processing: 700, paid: 1_500, reversed: 3_400 },
@@ -49,6 +94,7 @@ describe("PlatformReferralProgramView", () => {
       rows: [
         { id: "c1", kind: "renewal", monthKey: "2026-12", serviceMonthKey: "2026-11", currency: "TWD", originalCents: 1_000, netCents: 600, reversedCents: 400, status: "recorded", partiallyReversed: true, disputeOpen: true },
         { id: "c2", kind: "renewal", monthKey: "2026-11", serviceMonthKey: "2026-10", currency: "TWD", originalCents: 3_000, netCents: 0, reversedCents: 3_000, status: "reversed", partiallyReversed: false, disputeOpen: false },
+        { id: "c4", kind: "plan_change", monthKey: "2026-10", serviceMonthKey: "2026-10", currency: "TWD", originalCents: 900, netCents: 900, reversedCents: 0, status: "recorded", partiallyReversed: false, disputeOpen: false },
         { id: "c3", kind: "first_payment", monthKey: "2026-10", serviceMonthKey: "2026-10", currency: "TWD", originalCents: 1_500, netCents: 1_500, reversedCents: 0, status: "paid", partiallyReversed: false, disputeOpen: false },
       ],
     };
@@ -71,7 +117,8 @@ describe("PlatformReferralProgramView", () => {
     expect(html).toContain("拒付處理中");
     expect(html).toContain("這個月的月費");
     expect(html).toContain("第一次付款");
-    expect(html).toContain("月費 × 20%");
+    expect(html).toContain("換方案付款");
+    expect(html).toContain("朋友實際付的金額 × 當月佣金比例（這個月是 20%）");
     expect(html).toContain("超量使用費、服務費與稅金不計入");
     expect(html).toContain("在同一個瀏覽器註冊或登入");
     expect(html).not.toContain("取得我的推薦連結");

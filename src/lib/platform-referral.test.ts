@@ -8,11 +8,15 @@ import {
   recordPlatformReferralClick,
 } from "@/lib/platform-referral";
 
+/** A selection charged at the list price. */
+const PRICING = { listPriceCents: 100_000, discountBps: 0 };
+
 const db = {
   platformReferralCode: { findFirst: vi.fn() },
   platformReferralClick: { create: vi.fn(), findUnique: vi.fn() },
   platformReferralAttribution: { upsert: vi.fn(), findFirst: vi.fn(), deleteMany: vi.fn() },
   paymentTransaction: { findFirst: vi.fn() },
+  auditLog: { create: vi.fn() },
 };
 
 const buyer = { userId: "user-buyer", vendorId: "vendor-buyer" };
@@ -34,7 +38,7 @@ function clickRow(overrides: {
   ownerStatus?: string;
   memberships?: { id: string }[];
   selfServeOwnerUserId?: string | null;
-  attribution?: { subscription: { vendorId: string; status: string; plan: { monthlyPriceCents: number } } } | null;
+  attribution?: { discountBpsSnapshot?: number; subscription: { vendorId: string; status: string; plan: { monthlyPriceCents: number } } } | null;
 } = {}) {
   return {
     id: overrides.id ?? "click-1",
@@ -90,7 +94,7 @@ describe("platform referral attribution boundary", () => {
   });
 
   it("captures an immutable code and rate snapshot only before expiry", async () => {
-    await capturePlatformReferralAttribution(db as never, {
+    await capturePlatformReferralAttribution(db as never, { pricing: PRICING,
       clickId: "click-1",
       subscriptionId: "subscription-1",
       buyer,
@@ -106,6 +110,8 @@ describe("platform referral attribution boundary", () => {
         ownerUserId: "user-referrer",
         codeSnapshot: "EDEN10",
         commissionRateBpsSnapshot: 1_000,
+        discountBpsSnapshot: 0,
+        listPriceCentsSnapshot: 100_000,
       },
       update: {},
     });
@@ -127,22 +133,22 @@ describe("platform referral attribution boundary", () => {
   ])("fails closed for %s", async (_label, row) => {
     db.platformReferralClick.findUnique.mockResolvedValueOnce(row);
 
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-1", buyer, capturedAt })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-1", buyer, capturedAt })).resolves.toBeNull();
     expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
     expect(db.platformReferralAttribution.deleteMany).not.toHaveBeenCalled();
   });
 
   it("fails closed without a click", async () => {
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: null, subscriptionId: "subscription-1", buyer })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: null, subscriptionId: "subscription-1", buyer })).resolves.toBeNull();
     expect(db.platformReferralClick.findUnique).not.toHaveBeenCalled();
   });
 
   it("does not capture a self-referral by the buyer or by a finance role of the buying vendor", async () => {
     db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ ownerUserId: "user-buyer" }));
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
 
     db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ ownerUserId: "user-accountant", memberships: [{ id: "member-accountant" }] }));
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-self", subscriptionId: "subscription-self", buyer, capturedAt })).resolves.toBeNull();
 
     expect(db.platformReferralAttribution.upsert).not.toHaveBeenCalled();
     // The role lookup is bound to the buying vendor from the session and covers every finance role.
@@ -158,7 +164,7 @@ describe("platform referral attribution boundary", () => {
   it("does not capture for a vendor that already paid for a platform plan", async () => {
     db.paymentTransaction.findFirst.mockResolvedValueOnce({ id: "paid-before" });
 
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
     expect(db.paymentTransaction.findFirst).toHaveBeenCalledWith({
       where: {
         vendorId: "vendor-buyer",
@@ -175,7 +181,7 @@ describe("platform referral attribution boundary", () => {
   it("does not capture for a vendor whose earlier referral became a subscription", async () => {
     db.platformReferralAttribution.findFirst.mockResolvedValueOnce({ id: "attribution-earlier" });
 
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-2", buyer, capturedAt })).resolves.toBeNull();
     expect(db.platformReferralAttribution.findFirst).toHaveBeenCalledWith({
       where: { subscription: { vendorId: "vendor-buyer", NOT: NOT_PURCHASED } },
       select: { id: true },
@@ -185,7 +191,7 @@ describe("platform referral attribution boundary", () => {
 
   it("reuses a click held by this vendor's unpaid selection but not one used elsewhere", async () => {
     db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-buyer", status: "payment_superseded", plan: { monthlyPriceCents: 99_000 } } } }));
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-3", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-3", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
 
     db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "pending_payment", plan: { monthlyPriceCents: 99_000 } } } }));
     await expect(evaluatePlatformReferralClick(db as never, { clickId: "click-1", buyer, now: capturedAt })).resolves.toEqual({ status: "used", click: null });
@@ -195,14 +201,17 @@ describe("platform referral attribution boundary", () => {
   });
 
   it("takes over a click kept by another vendor's failed checkout, releasing exactly that attribution (A20-03)", async () => {
-    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { subscription: { vendorId: "vendor-other", status: "payment_failed", plan: { monthlyPriceCents: 99_000 } } } }));
+    db.platformReferralAttribution.deleteMany.mockResolvedValue({ count: 0 });
+    db.platformReferralClick.findUnique.mockResolvedValueOnce(clickRow({ attribution: { discountBpsSnapshot: 0, subscription: { vendorId: "vendor-other", status: "payment_failed", plan: { monthlyPriceCents: 99_000 } } } }));
 
-    await expect(capturePlatformReferralAttribution(db as never, { clickId: "click-1", subscriptionId: "subscription-4", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
+    await expect(capturePlatformReferralAttribution(db as never, { pricing: PRICING, clickId: "click-1", subscriptionId: "subscription-4", buyer, capturedAt })).resolves.toEqual({ id: "attribution-1" });
 
     expect(db.platformReferralAttribution.deleteMany.mock.calls).toEqual([
       [{ where: { subscriptionId: { not: "subscription-4" }, subscription: { vendorId: "vendor-buyer", ...NOT_PURCHASED } } }],
       [{ where: { clickId: "click-1", subscription: { vendorId: "vendor-other", status: { in: ["payment_failed", "payment_superseded"] } } } }],
     ]);
+    // Nothing was released after all: no audit record.
+    expect(db.auditLog.create).not.toHaveBeenCalled();
   });
 
   it("reuses a click held by this vendor's own free plan, never another vendor's or a paid vendor's (review R-4)", async () => {

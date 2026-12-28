@@ -20,6 +20,7 @@
       "ConsultationBooking_active_slot_key",
       "LiveQuestion_one_spotlight_per_live_key",
       "PayoutItem_vendorId_settlementId_key",
+      "PlatformReferralCommission_active_vendor_month_key",
       "PlatformReferralCommission_first_payment_subscription_key",
       "PlatformReferralCommission_first_payment_vendor_key",
       "PostPurchaseCredit_vendorId_sourceOrderId_active_key",

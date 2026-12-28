@@ -35,6 +35,7 @@ import {
 } from "@/lib/payment-refund-accounting";
 import {
   accruePlatformReferralCommission,
+  accruePlatformReferralPlanChangeCommission,
   accruePlatformReferralRenewalCommission,
   applyPlatformReferralDispute,
   applyPlatformReferralRefund,
@@ -752,6 +753,42 @@ async function accruePlatformReferralRenewalFromTrustedTransaction(
     eventIdentity: input.eventIdentity,
     paidAmountCents: input.transaction.grossAmountCents,
     currency: input.transaction.currency,
+    occurredAt: input.occurredAt,
+    hasRefundedOrder: input.hasRefundedOrder,
+  });
+}
+
+/**
+ * A21-10: commission for a referred vendor's later plan purchase. Only a
+ * server-created plan checkout whose subscription this payment has just
+ * activated for this vendor qualifies.
+ */
+async function accruePlatformReferralPlanChangeFromTrustedTransaction(
+  db: Parameters<typeof accruePlatformReferralPlanChangeCommission>[0],
+  input: {
+    vendorId: string;
+    transaction: PaymentTransaction;
+    trustedMetadata: unknown;
+    activatedSubscription: { id: string; vendorId: string; status: string } | null;
+    providerName: string;
+    eventIdentity: string;
+    occurredAt: Date;
+    hasRefundedOrder: boolean;
+    currentTransactionExists: boolean;
+  },
+) {
+  const { activatedSubscription: subscription, transaction } = input;
+  if (!input.currentTransactionExists || transaction.paymentMode !== "platform") return null;
+  if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
+  if (!subscription || subscription.vendorId !== input.vendorId || subscription.status !== "active") return null;
+  return accruePlatformReferralPlanChangeCommission(db, {
+    vendorId: input.vendorId,
+    subscriptionId: subscription.id,
+    paymentTransactionId: transaction.id,
+    providerName: input.providerName,
+    eventIdentity: input.eventIdentity,
+    grossAmountCents: transaction.grossAmountCents,
+    currency: transaction.currency,
     occurredAt: input.occurredAt,
     hasRefundedOrder: input.hasRefundedOrder,
   });
@@ -1536,7 +1573,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       affiliateCommissionSnapshotFromMetadata(existingMetadata),
     ));
 
-    // Plan checkout → first-payment commission; paid monthly invoice → renewal (one billing purpose each).
+    // First plan checkout → first-payment commission; paid monthly invoice → renewal; later plan checkout → plan change (A21-10).
     const referralEvent = { vendorId: vendor.id, providerName: payload.provider, eventIdentity: payload.eventId, occurredAt, hasRefundedOrder, currentTransactionExists: Boolean(currentTransaction) };
     const platformReferralCommission = fulfilsPaidOrder
       ? await withPaymentWebhookStage("PLATFORM_REFERRAL", async () => (await accruePlatformReferralFromTrustedTransaction(tx, {
@@ -1546,8 +1583,10 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
           grossAmountCents: savedTransaction.grossAmountCents,
           currency: savedTransaction.currency,
           subscriptionStatus: platformSubscription?.status ?? null,
-        })) ?? accruePlatformReferralRenewalFromTrustedTransaction(tx, {
+        })) ?? (await accruePlatformReferralRenewalFromTrustedTransaction(tx, {
           ...referralEvent, transaction: savedTransaction, trustedMetadata: existingMetadata, reconciledInvoice: invoicePayment,
+        })) ?? accruePlatformReferralPlanChangeFromTrustedTransaction(tx, {
+          ...referralEvent, transaction: savedTransaction, trustedMetadata: existingMetadata, activatedSubscription: platformSubscription,
         }))
       : null;
 

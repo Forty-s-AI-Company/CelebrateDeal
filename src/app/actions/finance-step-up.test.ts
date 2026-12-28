@@ -104,6 +104,7 @@ import {
   setPlatformReferralCodeActiveAction,
   setPlatformReferralVendorStopAction,
 } from "@/app/actions/platform-referral-payout-actions";
+import { endPlatformReferralTermsAction, setPlatformReferralTermsAction } from "@/app/actions/platform-referral-terms-actions";
 import { reviewSupportRefundHandoffAction } from "@/app/actions/support-case-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
 import {
@@ -225,6 +226,16 @@ const ENTRIES: EntryCase[] = [
     name: "setPlatformReferralVendorStopAction",
     nextPath: "/admin/billing/platform-referral-payouts#referred-vendors",
     invoke: () => setPlatformReferralVendorStopAction(form({ vendorId: "vendor-a", mode: "stop", reason: "合成停止原因" })),
+  },
+  {
+    name: "setPlatformReferralTermsAction",
+    nextPath: "/admin/billing/platform-referrers",
+    invoke: () => setPlatformReferralTermsAction(form({ ownerUserId: "referrer-a", expectedTermsId: "", discountPercent: "5", commissionPercent: "20", reason: "合成約定" })),
+  },
+  {
+    name: "endPlatformReferralTermsAction",
+    nextPath: "/admin/billing/platform-referrers",
+    invoke: () => endPlatformReferralTermsAction(form({ ownerUserId: "referrer-a", expectedTermsId: "terms-a", reason: "合成結束" })),
   },
   {
     name: "reviewSupportRefundHandoffAction",

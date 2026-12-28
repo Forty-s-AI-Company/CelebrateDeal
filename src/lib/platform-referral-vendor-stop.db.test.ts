@@ -13,6 +13,9 @@ import {
   stopPlatformReferralForVendor,
 } from "./platform-referral-vendor-stop";
 
+/** A selection charged at the list price. */
+const PRICING = { listPriceCents: 100_000, discountBps: 0 };
+
 // Review A8: a platform administrator stops the platform referral commissions
 // of ONE referred vendor. Every payment runs through the real payment webhook
 // against PostgreSQL with the local demo provider (no money moves).
@@ -238,7 +241,7 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     const plan = await db.billingPlan.create({ data: { code: `stop-fresh-${randomUUID()}`, name: "Fresh plan", monthlyPriceCents: PLAN_PRICE_CENTS } });
     planIds.push(plan.id);
     const newSubscription = await db.vendorSubscription.create({ data: { vendorId: fresh.vendor.id, planId: plan.id, paymentMode: "platform", status: "pending_payment" } });
-    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, {
+    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, { pricing: PRICING,
       clickId: fresh.click.id, subscriptionId: newSubscription.id, buyer: { userId: fresh.owner.id, vendorId: fresh.vendor.id },
     }), SERIALIZABLE);
     const newOrder = await planCheckout(fresh.vendor.id, plan.id, newSubscription.id);
@@ -354,7 +357,7 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     const plan = await db.billingPlan.create({ data: { code: `stop-other-${randomUUID()}`, name: "Other plan", monthlyPriceCents: PLAN_PRICE_CENTS } });
     planIds.push(plan.id);
     const newSubscription = await db.vendorSubscription.create({ data: { vendorId: referred.vendor.id, planId: plan.id, paymentMode: "platform", status: "pending_payment" } });
-    const moved = await db.$transaction((tx) => capturePlatformReferralAttribution(tx, {
+    const moved = await db.$transaction((tx) => capturePlatformReferralAttribution(tx, { pricing: PRICING,
       clickId: referred.click.id, subscriptionId: newSubscription.id, buyer: { userId: referred.owner.id, vendorId: referred.vendor.id },
     }), SERIALIZABLE);
     expect(moved).toMatchObject({ subscriptionId: newSubscription.id, ownerUserId: referrer.user.id });
@@ -382,7 +385,7 @@ describe("platform referral vendor stop (PostgreSQL)", () => {
     expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: released.vendor.id } } })).toBe(1);
     const { owner: takerOwner, vendor: taker, plan: takerPlan } = await createVendor();
     const takerSubscription = await db.vendorSubscription.create({ data: { vendorId: taker.id, planId: takerPlan.id, paymentMode: "platform", status: "pending_payment" } });
-    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, {
+    await db.$transaction((tx) => capturePlatformReferralAttribution(tx, { pricing: PRICING,
       clickId: released.click.id, subscriptionId: takerSubscription.id, buyer: { userId: takerOwner.id, vendorId: taker.id },
     }), SERIALIZABLE);
     expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: released.vendor.id } } })).toBe(0);

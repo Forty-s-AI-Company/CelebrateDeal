@@ -3,13 +3,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { getDb } from "./db";
 import { capturePlatformReferralAttribution, recordPlatformReferralClick } from "./platform-referral";
 import { accruePlatformReferralCommission } from "./platform-referral-commission";
-import { PLATFORM_REFERRAL_DEFAULT_COMMISSION_RATE_BPS } from "./platform-referral-program";
+import { selfServeReferralCommissionRateBps } from "./platform-referral-program";
 import {
   getOrCreateSelfServePlatformReferralCode,
   loadPlatformReferralDashboard,
   PLATFORM_REFERRAL_CODE_ALPHABET,
   PLATFORM_REFERRAL_CODE_LENGTH,
 } from "./platform-referral-self-serve";
+
+/** A selection charged at the list price. */
+const PRICING = { listPriceCents: 100_000, discountBps: 0 };
 
 const db = getDb();
 const userIds: string[] = [];
@@ -174,7 +177,7 @@ describe("self-serve platform referral code (PostgreSQL)", () => {
 
     expect(first.created).toBe(true);
     expect(again).toEqual({ code: first.code, created: false });
-    expect(first.code).toMatchObject({ commissionRateBps: PLATFORM_REFERRAL_DEFAULT_COMMISSION_RATE_BPS, isActive: true });
+    expect(first.code).toMatchObject({ commissionRateBps: selfServeReferralCommissionRateBps(), isActive: true });
     expect(first.code.code).toHaveLength(PLATFORM_REFERRAL_CODE_LENGTH);
     expect([...first.code.code].every((char) => PLATFORM_REFERRAL_CODE_ALPHABET.includes(char))).toBe(true);
     // No personal data in the code.
@@ -278,6 +281,9 @@ describe("platform referral dashboard (PostgreSQL)", () => {
     const dashboard = await loadPlatformReferralDashboard(db, referrer.id);
 
     expect(dashboard.code?.id).toBe(code.id);
+    expect(dashboard.level).toMatchObject({ tier: "novice", commissionRateBps: 2_000, discountBps: 500, negotiated: false });
+    // Reading the page stores nothing.
+    expect(await db.platformReferralMonthlyTier.count({ where: { ownerUserId: referrer.id } })).toBe(0);
     expect(dashboard.referredVendorCount).toBe(5);
     // The fully refunded (void) commission's vendor is not a paying vendor (m-4).
     expect(dashboard.paidVendorCount).toBe(3);
@@ -343,6 +349,7 @@ describe("platform referral dashboard (PostgreSQL)", () => {
     const user = await createUser("empty");
     await expect(loadPlatformReferralDashboard(db, user.id)).resolves.toEqual({
       code: null,
+      level: null,
       referredVendorCount: 0,
       paidVendorCount: 0,
       totals: { recorded: 0, processing: 0, paid: 0, reversed: 0 },
@@ -361,7 +368,7 @@ describe("self-referral at plan selection (PostgreSQL)", () => {
 
     // 1. The referrer buys a plan for their own vendor with their own link.
     const ownSubscription = await createSubscription(referrerVendor.id);
-    await expect(capturePlatformReferralAttribution(db, {
+    await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: ownSubscription.id,
       buyer: { userId: referrer.id, vendorId: referrerVendor.id },
@@ -371,7 +378,7 @@ describe("self-referral at plan selection (PostgreSQL)", () => {
     const coOwner = await createUser("co-owner");
     await db.vendorMember.create({ data: { vendorId: referrerVendor.id, userId: coOwner.id, role: "owner", status: "active" } });
     const coOwnerSubscription = await createSubscription(referrerVendor.id);
-    await expect(capturePlatformReferralAttribution(db, {
+    await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: coOwnerSubscription.id,
       buyer: { userId: coOwner.id, vendorId: referrerVendor.id },
@@ -382,7 +389,7 @@ describe("self-referral at plan selection (PostgreSQL)", () => {
     const friendVendor = await createVendor(friend.id);
     await db.vendorMember.create({ data: { vendorId: friendVendor.id, userId: referrer.id, role: "support", status: "active" } });
     const friendSubscription = await createSubscription(friendVendor.id);
-    const attribution = await capturePlatformReferralAttribution(db, {
+    const attribution = await capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: friendSubscription.id,
       buyer: { userId: friend.id, vendorId: friendVendor.id },
@@ -408,7 +415,7 @@ describe("platform referral eligibility (PostgreSQL)", () => {
       const owner = await createUser(`role-owner-${role}`);
       const vendor = await createVendor(owner.id);
       await db.vendorMember.create({ data: { vendorId: vendor.id, userId: referrer.id, role, status: "active" } });
-      await expect(capturePlatformReferralAttribution(db, {
+      await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
         clickId: (await clickFor(code.id)).id,
         subscriptionId: (await createSubscription(vendor.id)).id,
         buyer: { userId: owner.id, vendorId: vendor.id },
@@ -425,7 +432,7 @@ describe("platform referral eligibility (PostgreSQL)", () => {
     const payingOwner = await createUser("paying-owner");
     const payingVendor = await createVendor(payingOwner.id);
     await paidPlatformPayment(payingVendor.id);
-    await expect(capturePlatformReferralAttribution(db, {
+    await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: (await createSubscription(payingVendor.id)).id,
       buyer: { userId: payingOwner.id, vendorId: payingVendor.id },
@@ -435,7 +442,7 @@ describe("platform referral eligibility (PostgreSQL)", () => {
     const newOwner = await createUser("new-owner");
     const newVendor = await createVendor(newOwner.id);
     const firstSubscription = await createSubscription(newVendor.id);
-    const first = await capturePlatformReferralAttribution(db, {
+    const first = await capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: firstSubscription.id,
       buyer: { userId: newOwner.id, vendorId: newVendor.id },
@@ -444,7 +451,7 @@ describe("platform referral eligibility (PostgreSQL)", () => {
     await db.vendorSubscription.update({ where: { id: firstSubscription.id }, data: { status: "active" } });
     const otherReferrer = await createUser("second-referrer");
     const otherCode = (await getOrCreateSelfServePlatformReferralCode(db, { userId: otherReferrer.id })).code;
-    await expect(capturePlatformReferralAttribution(db, {
+    await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(otherCode.id)).id,
       subscriptionId: (await createSubscription(newVendor.id)).id,
       buyer: { userId: newOwner.id, vendorId: newVendor.id },
@@ -459,13 +466,13 @@ describe("platform referral eligibility (PostgreSQL)", () => {
     const vendor = await createVendor(owner.id);
     const click = await clickFor(code.id);
     const firstSubscription = await createSubscription(vendor.id);
-    await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: firstSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+    await capturePlatformReferralAttribution(db, { pricing: PRICING, clickId: click.id, subscriptionId: firstSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
     // The checkout supersedes the unpaid selection before creating the new one.
     await db.vendorSubscription.update({ where: { id: firstSubscription.id }, data: { status: "payment_superseded" } });
     const secondSubscription = await createSubscription(vendor.id);
 
     // Same click again: no unique-constraint failure, the referral follows the new selection.
-    const second = await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: secondSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+    const second = await capturePlatformReferralAttribution(db, { pricing: PRICING, clickId: click.id, subscriptionId: secondSubscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
 
     expect(second).toMatchObject({ subscriptionId: secondSubscription.id, clickId: click.id, ownerUserId: referrer.id });
     expect(await db.platformReferralAttribution.findMany({ where: { subscription: { vendorId: vendor.id } }, select: { subscriptionId: true } }))
@@ -480,14 +487,14 @@ describe("platform referral eligibility (PostgreSQL)", () => {
     const click = await clickFor(code.id);
     const subscription = await createSubscription(vendor.id);
     // Attributed while the referrer was active.
-    await capturePlatformReferralAttribution(db, { clickId: click.id, subscriptionId: subscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
+    await capturePlatformReferralAttribution(db, { pricing: PRICING, clickId: click.id, subscriptionId: subscription.id, buyer: { userId: owner.id, vendorId: vendor.id } });
 
     await db.user.update({ where: { id: referrer.id }, data: { status: "held" } });
 
     await expect(recordPlatformReferralClick(db, { code: code.code, visitorId: randomUUID(), landingPath: "/billing/plans" })).resolves.toBeNull();
     const laterOwner = await createUser("held-later-buyer");
     const laterVendor = await createVendor(laterOwner.id);
-    await expect(capturePlatformReferralAttribution(db, {
+    await expect(capturePlatformReferralAttribution(db, { pricing: PRICING,
       clickId: (await clickFor(code.id)).id,
       subscriptionId: (await createSubscription(laterVendor.id)).id,
       buyer: { userId: laterOwner.id, vendorId: laterVendor.id },

@@ -73,7 +73,7 @@ export type ReferredVendorRow = {
 type Db = Pick<PrismaClient, "$queryRaw">;
 
 /** The text as a literal LIKE pattern fragment: `%`, `_` and `\` match themselves. */
-function likeContains(text: string) {
+export function likeContains(text: string) {
   return `%${text.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`;
 }
 

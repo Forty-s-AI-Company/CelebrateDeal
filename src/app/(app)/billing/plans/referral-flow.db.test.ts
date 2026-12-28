@@ -72,6 +72,8 @@ const db = getDb();
 const userIds: string[] = [];
 const vendorIds: string[] = [];
 const planIds: string[] = [];
+/** NT$990 with the 5% a new referrer's friends get, rounded up to whole dollars (A21-10). */
+const FIRST_PAYMENT_CENTS = 94_100;
 
 async function createUser(label: string) {
   const suffix = randomUUID();
@@ -102,9 +104,11 @@ async function clickReferralLink(code: string) {
   return { response, value };
 }
 
-async function choosePlan(planId: string, platformReferralClickId: string | null) {
+async function choosePlan(planId: string, platformReferralClickId: string | null, forgedAmount?: string) {
   const form = new FormData();
   form.set("planId", planId);
+  const shown = new RegExp(`name="planId" value="${planId}"/><input type="hidden" name="shownFirstPaymentCents" value="(\\d+)"`, "u").exec(renderToStaticMarkup(await BillingPlansPage({})))?.[1];
+  if (forgedAmount ?? shown) form.set("shownFirstPaymentCents", (forgedAmount ?? shown)!);
   if (platformReferralClickId) form.set("platformReferralClickId", platformReferralClickId);
   try {
     await selectBillingPlanAction(form);
@@ -161,8 +165,7 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     // 3. They sign up and later open the plan page from the menu (no ?referral=1).
     const { user, vendor } = await signUp("friend");
     const firstVisit = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(firstVisit).toContain("已記錄");
-    expect(firstVisit).toContain("透過推薦連結");
+    expect(firstVisit).toContain("你是透過朋友的推薦連結來的");
     expect(firstVisit).not.toContain(referrer.name);
     expect(renderedClickId(firstVisit)).toBe(clickId);
 
@@ -201,8 +204,14 @@ describe("platform referral from link to attribution (PostgreSQL, M-1)", () => {
     });
     const { vendor } = await signUp("friend-forged");
 
-    await choosePlan(plan.id, foreignClick.id);
-
+    // Neither with the amount of the page nor with a forged one.
+    expect(await choosePlan(plan.id, foreignClick.id)).toBe("redirect:/billing/plans?error=confirm_price");
+    expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
+    expect(await choosePlan(plan.id, foreignClick.id, "99000")).toBe("redirect:/billing/plans?error=confirm_price");
+    expect(await db.vendorSubscription.count({ where: { vendorId: vendor.id } })).toBe(0);
+    // Without this browser's cookie the foreign click still gives no referral and no discount.
+    runtime.cookies.clear();
+    expect(await choosePlan(plan.id, foreignClick.id)).toContain("status=checkout");
     const subscription = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
     expect(await db.platformReferralAttribution.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
     expect(clickId).not.toBe(foreignClick.id);
@@ -249,10 +258,10 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
     const transaction = await db.paymentTransaction.findUniqueOrThrow({ where: { id: checkoutTransactionId(outcome) } });
     await processPaymentWebhook(PaymentWebhookPayload.parse({
       provider: "demo", eventId: `evt-r1a-${randomUUID()}`, eventType: "paid", vendorId: vendor.id,
-      orderNumber: transaction.orderNumber, grossAmountCents: planB.monthlyPriceCents, currency: "TWD",
+      orderNumber: transaction.orderNumber, grossAmountCents: FIRST_PAYMENT_CENTS, currency: "TWD",
     }));
     await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
-      .resolves.toMatchObject({ ownerUserId: referrer.id, subscriptionId: secondSelection.id, kind: "first_payment", commissionAmountCents: 19_800 });
+      .resolves.toMatchObject({ ownerUserId: referrer.id, subscriptionId: secondSelection.id, kind: "first_payment", commissionAmountCents: 18_820 });
   });
 
   it("(a) does not carry a referral whose click expired, or whose code was deactivated", async () => {
@@ -299,7 +308,8 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
 
   it("(b) adds the referral to a reused checkout that was chosen before the friend clicked the link", async () => {
     const referrer = await createUser("r1b-referrer");
-    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    // An administrator's code gives no discount, so the pending checkout still has the right price.
+    const code = await db.platformReferralCode.create({ data: { code: `flow-admin-${randomUUID()}`, ownerUserId: referrer.id, commissionRateBps: 1_500 } });
     const plan = await createPlan("p");
 
     // The friend signed up and chose the plan on their own, without paying.
@@ -311,7 +321,7 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
     // Then they click the link; the plan page says the referral is recorded.
     const { value: clickId } = await clickReferralLink(code.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(clickId);
 
     // Choosing the same plan reuses the pending checkout and now records the referral.
@@ -324,6 +334,23 @@ describe("platform referral is not lost between plan selections (PostgreSQL, rev
     // Choosing it once more neither duplicates nor replaces the attribution.
     await choosePlan(plan.id, renderedClickId(page));
     expect(await db.platformReferralAttribution.count({ where: { subscription: { vendorId: vendor.id } } })).toBe(1);
+  });
+
+  it("(b) replaces the checkout when the link brings a discount, instead of reusing the old price (A21-10)", async () => {
+    const referrer = await createUser("r1b-discount-referrer");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const plan = await createPlan("p");
+    const { vendor } = await signUp("r1b-discount-friend");
+    const before = checkoutTransactionId(await choosePlan(plan.id, null));
+    const { value: clickId } = await clickReferralLink(code.code);
+
+    const outcome = await choosePlan(plan.id, clickId!);
+    expect(checkoutTransactionId(outcome)).not.toBe(before);
+    expect(await db.paymentTransaction.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "asc" }, select: { id: true, status: true, grossAmountCents: true } }))
+      .toEqual([{ id: before, status: "expired", grossAmountCents: 99_000 }, { id: checkoutTransactionId(outcome), status: "pending", grossAmountCents: FIRST_PAYMENT_CENTS }]);
+    expect(await vendorAttributions(vendor.id)).toMatchObject([{ clickId, ownerUserId: referrer.id }]);
+    // The same press again gets the same discounted checkout.
+    expect(checkoutTransactionId(await choosePlan(plan.id, clickId!))).toBe(checkoutTransactionId(outcome));
   });
 
   it("(b) still refuses a self-referral on a reused checkout", async () => {
@@ -380,7 +407,7 @@ describe("a referral left on a free plan does not block a vendor that never paid
 
     const { value: secondClick } = await clickReferralLink(secondCode.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(secondClick);
 
     const outcome = await choosePlan(plan.id, renderedClickId(page));
@@ -388,9 +415,9 @@ describe("a referral left on a free plan does not block a vendor that never paid
     // One referrer only: the free plan's referral is released.
     expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: selection.id, clickId: secondClick, ownerUserId: second.id }]);
 
-    const transaction = await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    const transaction = await payCheckout(vendor.id, outcome, FIRST_PAYMENT_CENTS);
     expect(await db.platformReferralCommission.findMany({ where: { vendorId: vendor.id }, select: { ownerUserId: true, paymentTransactionId: true, commissionAmountCents: true } }))
-      .toEqual([{ ownerUserId: second.id, paymentTransactionId: transaction.id, commissionAmountCents: 19_800 }]);
+      .toEqual([{ ownerUserId: second.id, paymentTransactionId: transaction.id, commissionAmountCents: 18_820 }]);
   });
 
   it.each(["with the same cookie", "without a referral cookie"])("moves the free plan's referral to the first paid plan %s", async (label) => {
@@ -406,7 +433,7 @@ describe("a referral left on a free plan does not block a vendor that never paid
 
     const selection = await db.vendorSubscription.findFirstOrThrow({ where: { vendorId: vendor.id, planId: plan.id } });
     expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: selection.id, clickId, ownerUserId: referrer.id }]);
-    const transaction = await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    const transaction = await payCheckout(vendor.id, outcome, FIRST_PAYMENT_CENTS);
     await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
       .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment" });
   });
@@ -430,6 +457,7 @@ describe("a referral left on a free plan does not block a vendor that never paid
     expect(page).toContain("推薦只算第一次購買");
     expect(page).not.toContain("platformReferralClickId");
     const outcome = await choosePlan(plan.id, secondClick!);
+    // No referral, no discount.
     await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
 
     expect(await vendorAttributions(vendor.id)).toEqual([{ subscriptionId: free.id, clickId: firstClick, ownerUserId: first.id }]);
@@ -461,7 +489,7 @@ describe("a referral left on a free plan does not block a vendor that never paid
     const { value: firstClick } = await clickReferralLink(firstCode.code);
     const { vendor } = await signUp("r4-paid-friend");
     const outcome = await choosePlan(plan.id, firstClick!);
-    await payCheckout(vendor.id, outcome, plan.monthlyPriceCents);
+    await payCheckout(vendor.id, outcome, FIRST_PAYMENT_CENTS);
     const before = await vendorAttributions(vendor.id);
     expect(before).toHaveLength(1);
     // The paid plan becomes free later: its referral must still not move.
@@ -489,7 +517,7 @@ describe("the closed-beta plan is not the vendor's first purchase (PostgreSQL, A
     const { value: clickId } = await clickReferralLink(code.code);
     const page = renderToStaticMarkup(await BillingPlansPage({}));
     expect(page).toContain(BETA_PLAN.name);
-    expect(page).toContain("已記錄");
+    expect(page).toContain("你是透過朋友的推薦連結來的");
     expect(renderedClickId(page)).toBe(clickId);
     // Not on sale: neither offered on the page nor accepted by the checkout.
     expect(page).toContain(`value="${paidPlan.id}"`);
@@ -499,10 +527,10 @@ describe("the closed-beta plan is not the vendor's first purchase (PostgreSQL, A
     const outcome = await choosePlan(paidPlan.id, renderedClickId(page));
     // Until the payment arrives the store keeps its beta minutes.
     await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: beta.id, streamMinutesLimit: 90_000 });
-    const transaction = await payCheckout(vendor.id, outcome, paidPlan.monthlyPriceCents);
+    const transaction = await payCheckout(vendor.id, outcome, FIRST_PAYMENT_CENTS);
 
     await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))
-      .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment", commissionAmountCents: 19_800 });
+      .resolves.toMatchObject({ ownerUserId: referrer.id, kind: "first_payment", commissionAmountCents: 18_820 });
     const subscriptions = await db.vendorSubscription.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "asc" }, select: { planId: true, status: true } });
     expect(subscriptions).toEqual([{ planId: beta.id, status: "ended" }, { planId: paidPlan.id, status: "active" }]);
     await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: paidPlan.id, streamMinutesLimit: 60 });

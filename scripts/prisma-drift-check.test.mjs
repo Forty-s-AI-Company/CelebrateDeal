@@ -90,6 +90,8 @@ test("the committed allowlist is well formed and covers the B04-04 hazards", () 
     "ConsultationBooking_active_slot_key",
     "LiveQuestion_one_spotlight_per_live_key",
     "PayoutItem_vendorId_settlementId_key",
+    // A21-10: one commission in force per vendor and month; a fully reversed one does not count.
+    "PlatformReferralCommission_active_vendor_month_key",
     // Platform referral renewals: one first-payment commission per subscription and per vendor.
     "PlatformReferralCommission_first_payment_subscription_key",
     "PlatformReferralCommission_first_payment_vendor_key",

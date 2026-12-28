@@ -1,5 +1,7 @@
 import { Prisma } from "@prisma/client";
+import { latePaymentCanActivate, laterPlanSelections } from "@/lib/platform-late-plan-payment";
 import { PLATFORM_PAYMENT_WORK_ITEM_METADATA_KEY } from "@/lib/platform-payment-work-items";
+import { selfServeDiscountBpsAt, type PlatformReferralTierDb } from "@/lib/platform-referral-tier";
 import { VENDOR_FINANCE_ROLES } from "@/lib/vendor-roles";
 
 export const PLATFORM_REFERRAL_COOKIE = "celebratedeal_platform_referral";
@@ -22,7 +24,7 @@ export function platformReferralCookieOptions(request: Request) {
 
 type PlatformReferralDb = Pick<
   Prisma.TransactionClient,
-  "platformReferralCode" | "platformReferralClick" | "platformReferralAttribution" | "paymentTransaction"
+  "platformReferralCode" | "platformReferralClick" | "platformReferralAttribution" | "paymentTransaction" | "vendorSubscription"
 >;
 
 const ACTIVE_USER_STATUS = "active";
@@ -37,18 +39,23 @@ const ACTIVE_USER_STATUS = "active";
  * any device carries the referral over (unpaidPlatformReferralClickId). It is
  * only kept for that retry:
  * - it earns nothing by itself (accruePlatformReferralCommission);
- * - it does not hold the click against another vendor, which takes it over;
+ * - it holds the click against another vendor only while a discounted
+ *   checkout could still activate its plan (otherVendorHoldsClick);
  * - referral counts and the administrator's referred vendor list leave it out.
  */
 export const FAILED_PLATFORM_SUBSCRIPTION_STATUS = "payment_failed";
+
+const SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS = "payment_superseded";
 
 /**
  * A21-11: selections nobody is waiting for any more: the checkout failed or
  * was closed, or the vendor chose again. While one of these keeps an
  * attribution (the vendor's later choice took no referral, such as a free
- * plan), it counts for nobody and holds the click against no other vendor.
+ * plan), it counts for nobody, and it holds the click against another vendor
+ * only as long as its discounted checkout could still be paid
+ * (otherVendorHoldsClick).
  */
-export const GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES = [FAILED_PLATFORM_SUBSCRIPTION_STATUS, "payment_superseded"] as const;
+export const GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES = [FAILED_PLATFORM_SUBSCRIPTION_STATUS, SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS] as const;
 const GIVEN_UP_STATUSES: readonly string[] = GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES;
 
 /**
@@ -57,7 +64,7 @@ const GIVEN_UP_STATUSES: readonly string[] = GIVEN_UP_PLATFORM_SUBSCRIPTION_STAT
  * payment failed. Their attribution does not count as the vendor's referral
  * and is released when the vendor selects a plan again.
  */
-export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", "payment_superseded", FAILED_PLATFORM_SUBSCRIPTION_STATUS] as const;
+export const UNPAID_PLATFORM_SUBSCRIPTION_STATUSES = ["pending_payment", SUPERSEDED_PLATFORM_SUBSCRIPTION_STATUS, FAILED_PLATFORM_SUBSCRIPTION_STATUS] as const;
 
 /**
  * Review R-4: a selection that is not a purchase, so its referral neither
@@ -152,7 +159,7 @@ function referralClickSelect(vendorId: string) {
         owner: { select: { name: true, ...referralOwnerBuyerVendorRoleSelect(vendorId) } },
       },
     },
-    attribution: { select: { subscription: { select: { vendorId: true, status: true, plan: { select: { monthlyPriceCents: true } } } } } },
+    attribution: { select: { id: true, discountBpsSnapshot: true, subscription: { select: { id: true, vendorId: true, planId: true, status: true, createdAt: true, plan: { select: { monthlyPriceCents: true } } } } } },
   } satisfies Prisma.PlatformReferralClickSelect;
 }
 
@@ -169,7 +176,7 @@ export type PlatformReferralClickWithCode = Prisma.PlatformReferralClickGetPaylo
  *   a referral that became a paid plan's subscription (only a vendor's first
  *   purchase is referred; changing plans later earns nothing new).
  * - used: this click already belongs to another vendor's or a paid purchase.
- *   Another vendor's failed or given-up checkout does not hold it.
+ *   See otherVendorHoldsClick for another vendor's unpaid selections.
  * - unrecorded: no click.
  */
 export type PlatformReferralClickStatus = "recorded" | "expired" | "self" | "ineligible" | "used" | "unrecorded";
@@ -198,6 +205,22 @@ export async function platformReferralVendorHasPaidPlan(db: Pick<PlatformReferra
     select: { id: true },
   });
   return paid !== null;
+}
+
+/**
+ * Whether another vendor's plan selection still needs its referral click
+ * (A21-10 review MINOR-2). One waiting for payment, paid, or once active does.
+ * One that failed or was replaced does only when it was discounted and a late
+ * payment could still activate it (latePaymentCanActivate), because the
+ * discount was given for exactly this referral.
+ */
+async function otherVendorHoldsClick(
+  db: Pick<PlatformReferralDb, "vendorSubscription">,
+  held: { discountBps: number; subscription: { vendorId: string; planId: string; status: string; createdAt: Date } },
+) {
+  if (!GIVEN_UP_STATUSES.includes(held.subscription.status)) return true;
+  if (held.discountBps <= 0) return false;
+  return latePaymentCanActivate(held.subscription, await laterPlanSelections(db, held.subscription));
 }
 
 /**
@@ -233,7 +256,8 @@ export async function evaluatePlatformReferralClick(
   const heldBy = click.attribution?.subscription;
   // The same rule as NOT_PURCHASED_SUBSCRIPTION_WHERE.
   const heldByPurchase = heldBy && !UNPAID_STATUSES.includes(heldBy.status) && heldBy.plan.monthlyPriceCents > 0;
-  const heldByOtherVendor = heldBy && heldBy.vendorId !== input.buyer.vendorId && !GIVEN_UP_STATUSES.includes(heldBy.status);
+  const heldByOtherVendor = click.attribution && heldBy && heldBy.vendorId !== input.buyer.vendorId
+    && await otherVendorHoldsClick(db, { discountBps: click.attribution.discountBpsSnapshot, subscription: heldBy });
   if (heldByOtherVendor || heldByPurchase) {
     return { status: "used", click: null };
   }
@@ -252,25 +276,120 @@ export async function evaluatePlatformReferralClick(
 /**
  * Review R-1 (a): the click of the vendor's newest referral that is still
  * waiting on an unpaid plan selection (pending, superseded by a later
- * selection, failed, or a free plan: review R-4), other than `excludeSubscriptionId`. A plan chosen
- * again on a device without the referral cookie carries this click over, so
- * the referral is not lost. The caller still runs the click through
+ * selection, failed, or a free plan: review R-4). A plan chosen again on a
+ * device without the referral cookie carries this click over, so the referral
+ * is not lost. resolvePlatformReferralClick still runs the click through
  * evaluatePlatformReferralClick (30 days, active code and owner, self
- * referral, first purchase only) before anything is stored.
+ * referral, first purchase only) before anything is shown or stored.
  */
 export async function unpaidPlatformReferralClickId(
   db: Pick<PlatformReferralDb, "platformReferralAttribution">,
-  input: { vendorId: string; excludeSubscriptionId: string },
+  input: { vendorId: string },
 ) {
   const attribution = await db.platformReferralAttribution.findFirst({
     where: {
-      subscriptionId: { not: input.excludeSubscriptionId },
       subscription: { vendorId: input.vendorId, ...NOT_PURCHASED_SUBSCRIPTION_WHERE },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     select: { clickId: true },
   });
   return attribution?.clickId ?? null;
+}
+
+/**
+ * The referral that counts for this buyer now, for the plan page (what it
+ * shows) and the checkout (what it charges and stores) alike: this browser's
+ * referral cookie, or else the click of the vendor's newest unpaid plan
+ * selection (review R-1 (a): the friend chose a plan through the link, did not
+ * pay, and now chooses again on another device). The cookie wins when both are
+ * valid: the last click counts. A cookie click that is no longer valid
+ * (another store used it, or it expired) falls back to the carried one.
+ *
+ * `status` is the cookie's own result when nothing is valid, so the page can
+ * say why; `carried` tells that the click did not come from the cookie.
+ */
+export async function resolvePlatformReferralClick(
+  db: PlatformReferralDb,
+  input: { cookieClickId: string | null; buyer: PlatformReferralBuyer; now: Date },
+): Promise<{ status: PlatformReferralClickStatus; click: PlatformReferralClickWithCode | null; carried: boolean }> {
+  const fromCookie = await evaluatePlatformReferralClick(db, { clickId: input.cookieClickId, buyer: input.buyer, now: input.now });
+  if (fromCookie.click) return { ...fromCookie, carried: false };
+  const carriedClickId = await unpaidPlatformReferralClickId(db, { vendorId: input.buyer.vendorId });
+  if (!carriedClickId || carriedClickId === input.cookieClickId) return { ...fromCookie, carried: false };
+  const carried = await evaluatePlatformReferralClick(db, { clickId: carriedClickId, buyer: input.buyer, now: input.now });
+  return carried.click ? { ...carried, carried: true } : { ...fromCookie, carried: false };
+}
+
+/**
+ * Whether the merchant opened another referrer's link after the plan page that
+ * was submitted: the last click counts, so it has to see that page first
+ * (A20-03 review MINOR-1). `submittedClickId` is the click the page offered,
+ * null when it showed no referral or one carried over from an earlier
+ * selection. A new click of the same referrer changes nothing worth asking
+ * about; it is simply used. Without a new valid click nothing is asked. The
+ * submitted id is only looked up, never used for the referral.
+ */
+export async function referrerChangedSincePage(
+  db: PlatformReferralDb,
+  input: { submittedClickId: string | null; buyer: PlatformReferralBuyer; current: Awaited<ReturnType<typeof resolvePlatformReferralClick>> },
+) {
+  const { click, carried } = input.current;
+  if (!click || carried || click.id === input.submittedClickId) return false;
+  const shownClickId = input.submittedClickId ?? await unpaidPlatformReferralClickId(db, { vendorId: input.buyer.vendorId });
+  if (!shownClickId || shownClickId.length > 64) return true;
+  const shown = await db.platformReferralClick.findUnique({ where: { id: shownClickId }, select: { referralCode: { select: { ownerUserId: true } } } });
+  return shown?.referralCode.ownerUserId !== click.referralCode.ownerUserId;
+}
+
+/**
+ * The discount (basis points) this referral gives on the vendor's first plan
+ * payment (A21-10): the self-serve referrer's level of the month, or the rates
+ * agreed with them. A code an administrator created gives none. The click must
+ * come from resolvePlatformReferralClick with the same buyer, so exactly the
+ * purchases that count for the referrer are discounted. `store` writes the
+ * month's level when it does not exist yet; pages only read.
+ */
+export async function platformReferralDiscountBps(
+  db: PlatformReferralTierDb,
+  input: { click: PlatformReferralClickWithCode | null; now: Date; store: boolean },
+): Promise<number> {
+  const ownerUserId = input.click?.referralCode.selfServeOwnerUserId;
+  return ownerUserId ? selfServeDiscountBpsAt(db, { ownerUserId, now: input.now, store: input.store }) : 0;
+}
+
+export const REFERRAL_TAKEOVER_AUDIT_ACTION = "release_platform_referral_attribution";
+
+/**
+ * A20-03 review MINOR-2: another vendor took over the click, so the first
+ * vendor lost its referral. Kept for a referral dispute, in the takeover's own
+ * transaction. A platform record (`vendorId` null): neither vendor may learn
+ * about the other from its own audit log.
+ */
+async function recordReferralTakeover(
+  db: Pick<Prisma.TransactionClient, "auditLog">,
+  { click, heldBy, input }: {
+    click: PlatformReferralClickWithCode;
+    heldBy: { id: string; vendorId: string; status: string };
+    input: { subscriptionId: string; buyer: PlatformReferralBuyer };
+  },
+) {
+  const { id: attributionId, discountBpsSnapshot } = click.attribution!;
+  const shared = { clickId: click.id, referralCodeId: click.referralCode.id, referrerUserId: click.referralCode.ownerUserId };
+  await db.auditLog.create({
+    data: {
+      vendorId: null,
+      actorId: null,
+      actorLabel: "system",
+      action: REFERRAL_TAKEOVER_AUDIT_ACTION,
+      targetType: "PlatformReferralAttribution",
+      targetId: attributionId,
+      before: { ...shared, vendorId: heldBy.vendorId, subscriptionId: heldBy.id, status: heldBy.status, discountBps: discountBpsSnapshot },
+      after: {
+        ...shared, vendorId: input.buyer.vendorId, subscriptionId: input.subscriptionId, previousVendorId: heldBy.vendorId,
+        reason: "click_used_by_another_vendor",
+      },
+    },
+  });
 }
 
 /**
@@ -285,19 +404,21 @@ export async function unpaidPlatformReferralClickId(
  * paying keeps the referral instead of losing it.
  *
  * One click belongs to one vendor (unique index on the click). When the click
- * is still kept by another vendor's failed or given-up checkout, that attribution is
+ * is kept by another vendor's selection that no longer needs it (otherVendorHoldsClick), that attribution is
  * released too: the vendor that uses the click now has it, and the other one
  * has no referral left unless it clicks a link again. Run in a Serializable
  * transaction: when both vendors choose at once, one of them retries and sees
- * the other's result.
+ * the other's result. The takeover is audited (recordReferralTakeover).
  */
 export async function capturePlatformReferralAttribution(
-  db: PlatformReferralDb,
+  db: PlatformReferralDb & Pick<Prisma.TransactionClient, "auditLog">,
   input: {
     clickId: string | null | undefined;
     subscriptionId: string;
     buyer: PlatformReferralBuyer;
     capturedAt?: Date;
+    /** The plan's list price and the discount this selection's checkout was created with. */
+    pricing: { listPriceCents: number; discountBps: number };
   },
 ) {
   if (!input.clickId) return null;
@@ -317,9 +438,10 @@ export async function capturePlatformReferralAttribution(
 
   const heldBy = click.attribution?.subscription;
   if (heldBy && heldBy.vendorId !== input.buyer.vendorId) {
-    await db.platformReferralAttribution.deleteMany({
+    const released = await db.platformReferralAttribution.deleteMany({
       where: { clickId: click.id, subscription: { vendorId: heldBy.vendorId, status: { in: [...GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES] } } },
     });
+    if (released.count > 0) await recordReferralTakeover(db, { click, heldBy, input });
   }
 
   return db.platformReferralAttribution.upsert({
@@ -331,7 +453,26 @@ export async function capturePlatformReferralAttribution(
       ownerUserId: click.referralCode.ownerUserId,
       codeSnapshot: click.referralCode.code,
       commissionRateBpsSnapshot: click.referralCode.commissionRateBps,
+      discountBpsSnapshot: input.pricing.discountBps,
+      listPriceCentsSnapshot: input.pricing.listPriceCents,
     },
     update: {},
   });
+}
+
+/**
+ * The price snapshot of an attribution follows the checkout that was paid. A
+ * vendor that chose the same plan again moved its referral to the newer
+ * selection; when the older checkout is paid first, the referral moves back to
+ * it (replaceLaterAttempts in platform-payment-reconcile.ts) and must describe
+ * that checkout's discount. Who referred the vendor, the code and its rate
+ * stay with the attribution. Pass the payment as the server stored it, never
+ * the provider's callback.
+ */
+export function referralPriceSnapshot(payment: { metadata: unknown; grossAmountCents: number }) {
+  const metadata = payment.metadata && typeof payment.metadata === "object" && !Array.isArray(payment.metadata) ? payment.metadata as Record<string, unknown> : {};
+  const { referralDiscountBps, referralListPriceCents } = metadata;
+  return typeof referralDiscountBps === "number" && typeof referralListPriceCents === "number"
+    ? { discountBpsSnapshot: referralDiscountBps, listPriceCentsSnapshot: referralListPriceCents }
+    : { discountBpsSnapshot: 0, listPriceCentsSnapshot: payment.grossAmountCents };
 }

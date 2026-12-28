@@ -14,6 +14,7 @@ import {
   referredVendorsHref,
   type ReferredVendorFilters,
 } from "@/lib/admin-referred-vendors";
+import { PLATFORM_REFERRERS_PATH } from "@/lib/admin-platform-referrers";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -319,6 +320,7 @@ export default async function AdminPlatformReferralPayoutsPage({
         title="平台推薦應付款"
         description="按只增不改的平台推薦帳目彙整推薦人應付金額；批次／已付款只代表本機人工結果，不代表銀行、KYC、稅務或外部轉帳已完成。"
       />
+      <p className="mb-6"><Link href={PLATFORM_REFERRERS_PATH} className={PAGE_LINK_CLASS}>推薦人等級與個別約定</Link></p>
       {error && !REFERRED_VENDOR_ERRORS.has(error) ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{ERROR_MESSAGES.get(error) ?? GENERIC_ERROR_MESSAGE}</p> : null}
       {!error && status && PAYOUT_STATUS_MESSAGES.has(status) ? <p className="mb-6 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{PAYOUT_STATUS_MESSAGES.get(status)}</p> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-3">

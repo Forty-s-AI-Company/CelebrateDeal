@@ -525,57 +525,101 @@
 
 - **入口**：後台帳號選單與手機版「所有功能」的「推薦朋友」→ `/referrals`（任何後台角色，不限 owner，不需要功能模組）；沒有後台商家的登入者（只有夥伴身分，或沒有任何成員資格）用 `/affiliate-portal/referrals`，夥伴入口首頁有連結。兩頁內容相同；有後台商家的人開後者會被導回 `/referrals`。所屬商家被凍結時導到凍結頁；需要先設定 MFA 的成員經 `/referrals` 的後台守門導去設定。
 - **取得推薦碼**：按「取得我的推薦連結」（Server Action `claimPlatformReferralCodeAction`，只帶 CSRF token）。推薦碼屬於使用者，不屬於商家：一人一組，第一次建立，之後永遠拿同一組；同時兩個請求也只會有一組（DB 唯一索引 `PlatformReferralCode.selfServeOwnerUserId`）。代碼是 10 個隨機小寫英數字，不含姓名、Email。連結是 `/r/<code>`，點擊後 30 天內選方案會記錄推薦人。被停用的自助碼不能自己換新的，頁面只顯示已停用（不再顯示「已準備好」）。
-- **比例**：只來自 `src/lib/platform-referral-program.ts`（目前 20% = 2000 bps），建立時寫進推薦碼，選方案時再快照進歸因；每筆佣金的比例由同一檔案的 `resolvePlatformReferralRateBps` 決定（續費佣金見下一節）。使用者不能改，伺服器不接受前端送來的 owner、代碼或比例。之後的推薦人等級、新客折扣都改這個檔案，不在別處寫死比例。管理員建立的既有推薦碼（`selfServeOwnerUserId` 為 NULL）保持原本的代碼、比例與狀態。
+- **比例**：只來自 `src/lib/platform-referral-program.ts`。自助碼建立時寫進的 20% 只是記錄，A21-10 起實際佣金比例看推薦人當月的等級或個別約定（見「推薦人等級、新客折扣與個別約定」）。使用者不能改，伺服器不接受前端送來的 owner、代碼、比例或折扣，也不在別處寫死比例。管理員建立的既有推薦碼（`selfServeOwnerUserId` 為 NULL）保持原本的代碼、比例與狀態。
 - **推薦成績**：所有查詢都以登入者的 userId 綁定（`loadPlatformReferralDashboard`），涵蓋這個人名下全部推薦碼（自助與管理員建立）。顯示：透過連結選方案的商家數、已付款的商家數（都以商家去重；已付款只算至少有一筆佣金不是 `void`、帳目淨額大於 0 的商家，全額退款／拒付／作廢沖回的不算）、佣金累計（已記帳尚未撥款／撥款處理中／已撥款／已沖回）與最近 50 筆明細（月份、金額、狀態；有未結案拒付的另外標「拒付處理中」）。合計與筆數在資料庫加總，明細只用 `ORDER BY ... LIMIT 50` 讀最新 50 筆。合計只加總 TWD；其他幣別的佣金不混加，列在明細並在頁面註明「另有 N 筆其他幣別沒有計入」（平台方案目前只收 TWD）。金額取佣金帳目（ledger）淨額；狀態依佣金 `void` 與該月份 `PlatformReferralPayout`（`batched` → 撥款處理中、`paid` → 已撥款，其餘為已記帳）。**已知限制（n-3）**：`PlatformReferralPayout` 是「推薦人＋月份」的彙總，沒有記錄每筆佣金屬於哪次撥款，所以狀態只能依月份判斷；`syncPlatformReferralPayoutsForMonth` 不會把新佣金併進已 `batched`／`paid` 的月份（該列略過並列為差額，見「推薦獎金出款與退款」），正常流程下月份判斷不會錯，但如果有人手動改資料，畫面可能顯示錯誤。要做正式撥款前，先加上佣金與撥款的對應，改成依每筆佣金判斷。不顯示被推薦者的商家名稱、姓名、Email、電話（客戶清單是之後的步驟）。
 - **推薦怎麼留到選方案（M-1）**：`/r/<code>` 記一筆點擊（`PlatformReferralClick.expiresAt` = 點擊後 30 天），只把 click id 放進 HttpOnly cookie `celebratedeal_platform_referral`（30 天）。方案頁**每次進來都讀這個 cookie**，不再需要 `?referral=1`（舊網址的 `referral=1` 照樣忽略），所以朋友沒登入被導去登入／註冊、建立商家、之後從選單進方案頁，或 owner 按選方案被要求重做 MFA 再回來，推薦都還在。商家聯盟的「直接進入公開頁」重設（`/api/affiliate-attribution/direct-entry`）只清商家推廣 cookie，不再清平台推薦 cookie。安全邊界不變：網址參數不能指定推薦碼；cookie 只有 `/r/<code>` 能設定（點另一個推薦連結會換成新的點擊，最後點的算）；30 天以資料庫的 `expiresAt` 為準，不會因為重新讀取而延長；結帳時表單的 click id 必須等於 cookie，再由伺服器重新判斷一次（`evaluatePlatformReferralClick`，方案頁與結帳共用同一套規則）。端到端回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`。
 - **自我推薦不算（m-1）**：選方案建立歸因時（`capturePlatformReferralAttribution`，買方 userId 與 vendorId 來自 session），推薦碼擁有者就是選方案的人，或在買方商家擔任能管帳務的財務角色（`VENDOR_FINANCE_ROLES`：owner、admin、accountant，任何成員狀態），就不建立 `PlatformReferralAttribution`，方案照常購買，付款後也不會產生平台推薦佣金。推薦人只是對方商家的其他角色（例如 support、編輯）照常歸因。方案頁看到這種連結時顯示「這是你自己（或你的商家負責帳務的成員）的推薦連結…不會記錄推薦人」，不帶 click id 進結帳（只是顯示，伺服器仍會再判斷一次）。另外開一個沒有任何成員資格的帳號，系統無法自動判斷，所以**撥款前必須人工核對推薦人和買方商家的身分與收款帳戶**（推薦人的收款帳戶、身分證字號或統編，不能和買方商家的擁有者、財務成員或發票資料相同；相同或可疑的配對先暫停撥款並作廢該筆佣金）。
 - **只推薦第一次購買（m-2）**：只有「從來沒付費買過平台方案、也還沒有成為訂閱的推薦歸因」的商家才會建立新歸因。已付費過的商家（`PaymentTransaction` 狀態 paid／partially_refunded／refunded，且是平台方案付款）透過連結換方案，不會產生新歸因與新佣金，方案頁顯示「推薦只算第一次購買」。尚未付款的選擇（`pending_payment`、被後來的選擇取代的 `payment_superseded`、`payment_failed`）不算既有歸因：商家付款前改選別的方案時，舊選擇的歸因會被釋放，推薦跟著新的選擇（同一個點擊可以再用，不會撞唯一索引）。免費方案不建立歸因，不會用掉商家唯一一次的推薦。
   - **舊的免費方案歸因（複查 R-4，2026-12-24 修正）**：#892 之前選免費方案也會建立歸因，掛在 `active`／`ended` 的訂閱上，以前會讓從未付費的商家被永久判成「推薦只算第一次購買」。現在掛在**免費方案訂閱**（`BillingPlan.monthlyPriceCents` ≤ 0）上的歸因和未付款的選擇同樣處理（`NOT_PURCHASED_SUBSCRIPTION_WHERE`，`src/lib/platform-referral.ts`）：不擋新歸因；商家第一次選付費方案時釋放，一家商家仍只有一位推薦人。這個瀏覽器有推薦 cookie 就用 cookie 的點擊（R-3，付款前最後點的算）；沒有 cookie 就把舊歸因自己的點擊搬過去（同 R-1 (a)），點擊過了 30 天就不搬。每次都重新跑 `evaluatePlatformReferralClick`，**商家只要付過平台方案就一律不能換推薦人**，方案後來改成免費也一樣（看付款紀錄，不看方案現價）。不改寫既有資料，只在商家選付費方案時處理。回歸：`referral-flow.db.test.ts` 的「review R-4」。
   - **不可直接把既有的免費方案改成付費，要新增一個方案**（A19-06 審查 MINOR-1）：「免費」看的是 `BillingPlan.monthlyPriceCents` 的現值。把免費方案的價格從 0 改成大於 0，掛在它上面的舊歸因就會被當成已購買，從未付費的商家再點推薦連結只會看到「推薦只算第一次購買」，推薦人拿不到佣金（只會少記，不會多發）。後台沒有改價功能，只有 seed、腳本或直接改資料會發生。回歸測試固定了這個目前行為。
-- **方案頁不顯示自助推薦人的姓名（m-3）**：自助推薦碼在方案頁的「推薦人名稱」只顯示「透過推薦連結」與推薦碼；管理員建立的舊碼維持顯示推薦人名稱。
+- **方案頁不顯示推薦人（m-3）**：被推薦的商家只看到一句「你是透過朋友的推薦連結來的。」，有折扣時加上「第一次購買的第一期有折扣。」；不顯示推薦人姓名、推薦碼、歸因狀態或佣金規則。沒有推薦時完全不提。
 - **停用（m-5）**：推薦碼擁有者帳號不是 `active`（被 hold 或停用）時，不記錄新點擊、不建立新歸因，付款時也不產生新佣金（`accruePlatformReferralCommission` 讀歸因的 owner 狀態；付款本身照常）。平台管理員在 `/admin/billing/platform-referral-payouts` 的「自助推薦碼」區塊可以看最新 200 組自助碼（碼、擁有者 Email、建立時間、狀態、歸因數）並停用／重新啟用（`setPlatformReferralCodeActiveAction`：平台管理員＋15 分鐘內 MFA step-up、CSRF、只改 `selfServeOwnerUserId` 不為 NULL 的碼、寫 audit log `deactivate_platform_referral_code`／`activate_platform_referral_code`）。停用推薦碼擋新點擊、新歸因與之後的續費佣金；已建立歸因、之後才第一次付款的訂閱仍會記第一次付款佣金，需要在撥款前人工作廢（或用下面「只停一家被推薦商家」先擋下）。已記帳的佣金都不會被自動改動。停用推薦碼影響這個推薦人的**所有**商家；只要停其中一家，用「只停一家被推薦商家」。
 - **換方案或沿用結帳時推薦不會掉（複查 R-1，2026-12-20 修正）**：都在選方案的同一個 Serializable 交易內處理（`src/lib/platform-plan-checkout.ts`）。
   - (a) 朋友點連結選了方案但沒付款，之後在沒有推薦 cookie 的裝置（或表單沒帶 click id）重新選方案：伺服器找這個商家最新一筆「掛在未付款選擇（`pending_payment`／`payment_superseded`／`payment_failed`）上」的歸因（`unpaidPlatformReferralClickId`），用它的 click 重新跑一次 `evaluatePlatformReferralClick`（30 天內、推薦碼啟用、擁有者帳號 active、不是自我推薦、商家從沒付費過平台方案），通過才把歸因搬到新的訂閱（`capturePlatformReferralAttribution` 先釋放舊的未付款歸因，再在新訂閱建立，同一個 click 不會撞唯一索引）；click 過期或推薦碼停用就不搬，新訂閱沒有推薦人。有 cookie 時先用 cookie 的 click（最後點的算）；那個 click 送出時已經不能用（例如方案頁打開後被別家商家用掉）才退回搬舊歸因，和方案頁不提供無效 click 的行為一致。
-  - (b) 朋友在點連結**之前**已自己選過方案 P（沒付款），點連結後回方案頁看到「已記錄」，再選 P 走沿用既有結帳（`existingPlanCheckout` 的 reuse）：沿用的訂閱還沒有歸因時，用同一套規則補上（`captureReusedPlanReferral`）；已經有歸因就不改。自我推薦照樣擋下。
+  - (b) 朋友在點連結**之前**已自己選過方案 P（沒付款），點連結後回方案頁看到「已記錄」，再選 P 走沿用既有結帳（`existingPlanCheckout` 的 reuse）：沿用的訂閱還沒有歸因時，用同一套規則補上（`captureReusedPlanReferral`）；已經有歸因就不改。自我推薦照樣擋下。A21-10 起，補上推薦後金額會變（有折扣）的舊結帳不沿用，改開新結帳；金額不變（例如管理員碼）才沿用。
   - 回歸：`src/app/(app)/billing/plans/referral-flow.db.test.ts`（「review R-1」區塊，含搬過去之後付款會產生第一次付款佣金）、`src/app/(app)/billing/plans/actions.test.ts`。
 - **結帳失敗後推薦不會掉（A19-06 審查 MINOR-2，A20-03 修正）**：金流建立結帳失敗（`failPlatformPlanCheckout`）或回報付款失敗（付款通知 `failed`）時，訂閱變成 `payment_failed`，歸因**留在這筆訂閱上、不刪除**（以前會刪，舊的歸因又已在選方案時釋放，推薦就整個消失）。商家之後不論失敗幾次、從哪個裝置重選，都照 R-1 (a) 搬到新的訂閱，付款成功時推薦人拿到第一次付款佣金。
   - 規則不變：30 天仍從點擊算起、不延長，失敗後超過 30 天才重選就沒有推薦；失敗後又點了別人的有效連結，以新的為準；付過款的商家不能換推薦人。
-  - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 或 `payment_superseded` 的歸因）。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
+  - **同一個點擊只屬於一家商家**（唯一索引）。同一瀏覽器的點擊在 A 商家結帳失敗後，B 商家可以拿來選方案（A 的結帳有推薦折扣、而且還可能開通時不行，見「推薦人等級、新客折扣與個別約定」）；此時 A 的歸因會在同一個交易內刪除（`capturePlatformReferralAttribution`，只刪這個點擊、那家商家、狀態是 `payment_failed` 或 `payment_superseded` 的歸因），並寫一筆**平台層級**稽核 `release_platform_referral_attribution`（`vendorId` 為 NULL；內容有點擊、原商家、新商家、推薦人與原因），推薦爭議時在 `/admin/audit-logs` 的「平台」範圍查。A、B 兩家自己的稽核都看不到對方。A 之後付款就沒有推薦佣金，除非再點一次推薦連結，或 B 也失敗後 A 用同一個 cookie 拿回來。A 的結帳還在等付款、或 A 已付款時，B 不能用（`used`）。
   - 留著的歸因本身**不產生佣金**：`accruePlatformReferralCommission` 直接擋下 `payment_failed` 的訂閱。失敗後才到的付款成功通知（A21-02 F-3；以前被拒絕）：沒有改選過不同方案時照常開通、推薦人拿到第一次付款佣金；改選過不同方案時不開通、不產生佣金，改建待處理事項。
   - 留著的歸因**不算數**：`/referrals` 的「透過連結選方案的商家」、管理員的被推薦商家清單與總數、自助推薦碼的歸因數都排除 `payment_failed` 與 `payment_superseded`（A21-11：例如付款失敗後改選免費方案，歸因還留在舊選擇上，但不算推薦，點擊也可以給別家商家用），重選方案後才重新計入。停止中或停止過的商家本來就會列出，此時仍顯示推薦碼與推薦人，選方案時間顯示「—」。停止／恢復照常可用，失敗期間也能停止。
   - 並發：選方案與付款通知都是 Serializable，衝突時自動重試；失敗處理只改仍是 `pending`／`pending_payment` 的列，所以付款先入帳時，後到的失敗不會動到歸因（續費佣金每個月都要讀它）。
   - **付了被取代的舊結帳（A21-02 F-1）**：不啟用方案、不產生佣金，也**不算「已付過款」**（交易帶 `platformPaymentWorkItem` marker，`platformReferralVendorHasPaidPlan` 排除），所以商家之後真正買方案時推薦照常成立。A21-02 上線前的舊紀錄沒有 marker，仍算已付過款，需要人工處理。
   - 回歸：`src/app/(app)/billing/plans/referral-after-failed-checkout.db.test.ts`。
+- **開著舊方案頁時又點了別人的推薦連結**（A20-03 審查 MINOR-1）：以最後點的連結為準。推薦人由伺服器依這個瀏覽器的 cookie 決定；表單帶的點擊只用來判斷使用者看過的是誰（`referrerChangedSincePage`）。和目前有效的點擊不是同一位推薦人（包括舊頁面沒有推薦，或顯示的是別的裝置帶過來的推薦）時，不建立結帳，先回方案頁確認（`?error=confirm_price`）。重新點同一位朋友的連結、金額也沒變時不多問；新的連結無效（自己的、過期的、已付過款的商家）時也不多問。例外：已有還可以付款、金額相同的結帳時，確認後沿用那一筆與它原本的推薦（R-1 (b)）。
 - **已知限制（複查 R-3）**：30 天內「最後點的連結算」：朋友付款前點了另一位推薦人的連結，推薦就換人。推薦人之間的爭議以資料庫點擊紀錄為準，由平台人工處理。
-- **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，你每個月都會拿到一筆佣金」，佣金明細每筆標「第一次付款」或「這個月的月費」；續費那一列的月份是付的那個月的月費（`serviceMonthKey`，例如 1 月的月費 2 月才付，顯示 1 月），撥款狀態仍依入帳月份（`monthKey`）對應。正式撥款前要先上線推薦條款與同意紀錄。
+- **推薦頁的說法（m-6、n-1）**：不承諾撥款：「目前佣金只記帳。是否撥款與撥款方式，平台確認後會另行公告，正式撥款前會請你同意推薦條款。」並白話說明「朋友每個月付月費，系統每個月都會替你記一筆佣金」，佣金明細每筆標「第一次付款」「這個月的月費」或「換方案付款」；續費那一列的月份是付的那個月的月費（`serviceMonthKey`，例如 1 月的月費 2 月才付，顯示 1 月），撥款狀態仍依入帳月份（`monthKey`）對應。正式撥款前要先上線推薦條款與同意紀錄。
 - **已知、接受的時間差（n-7）**：自我推薦在選方案（建立歸因）時判斷；第一次付款的佣金不再重判。如果選方案之後、第一次付款通知之前，推薦人才被加成買方商家的財務角色，第一次付款的佣金仍會成立；時間窗很短，由撥款前的人工核對處理。續費佣金每個月付款時都會重新判斷（見下一節）。
 - **平台管理員**：可以取得推薦碼（n-6，產品決定不擋）。
-- **這一步沒做**：推薦人等級、推薦碼折扣、被推薦客戶清單、撥款、推薦條款同意紀錄。
+- **還沒做**：推薦人看得到的被推薦客戶清單、撥款、推薦條款同意紀錄。推薦人等級與新客折扣見下面的 A21-10。
 
 ### 平台推薦：續費佣金（2026-12-20，第二步）
 
 owner 決定：每個使用者都能當推薦人；佣金來自被推薦商家的**月費**；只有一層；**沒有月數上限**，被推薦商家持續付月費，推薦人就持續有佣金。和商家聯盟（`Affiliate`）是兩套東西，互不影響。實作：`accruePlatformReferralRenewalCommission`（`src/lib/platform-referral-commission.ts`），由付款通知呼叫。
 
-- **誰是「被推薦商家」**：該商家有一筆第一次付款的平台推薦佣金（`PlatformReferralCommission.kind = first_payment`），不是 `void`，而且帳目淨額大於 0。第一次付款全額退款或拒付敗訴（變成 `void`），或帳目淨額被沖到 0（多次部分退款加起來等於全額、但金流沒送全額退款事件；或管理員作廢了含這筆的撥款）之後，這個商家就不再產生續費佣金；之前已產生的續費佣金不動。
-  - 注意：作廢撥款（`voidPlatformReferralPayout`）是以「推薦人＋月份」為單位，會把那個推薦人那個月**所有**佣金沖到 0。如果那個月有好幾家商家的第一次付款，作廢撥款會讓這幾家之後都不再有續費佣金，不只可疑的那一家。作廢只含續費的月份則不影響之後的續費。要只停一家商家，請用「只停一家被推薦商家」（下一節），不要用作廢撥款。
+- **誰是「被推薦商家」**：該商家有一筆第一次付款的平台推薦佣金（`PlatformReferralCommission.kind = first_payment`），不是 `void`，而且帳目淨額大於 0。第一次付款全額退款或拒付敗訴（變成 `void`），或帳目淨額被沖到 0（多次部分退款加起來等於全額、但金流沒送全額退款事件；或管理員作廢了含這筆的撥款）之後，如果這個商家沒有其他仍有效的方案付款佣金（`plan_change`），就不再產生續費佣金；之前已產生的續費佣金不動。退款後還有另一筆有效方案付款的情況，見「推薦人等級、新客折扣與個別約定」的「退掉一筆、還有另一筆」。
+  - 注意：作廢撥款（`voidPlatformReferralPayout`）是以「推薦人＋月份」為單位，會把那個推薦人那個月**所有**佣金沖到 0。如果那個月有好幾家商家的第一次付款，作廢撥款會讓這幾家之後都不再有續費佣金（除非之後月份另有仍有效的方案付款佣金），不只可疑的那一家。作廢只含續費的月份則不影響之後的續費。要只停一家商家，請用「只停一家被推薦商家」（下一節），不要用作廢撥款。
 - **什麼時候產生**：被推薦商家的每月帳單（`Invoice`）付款成功時。只認伺服器建立的帳單付款交易（metadata `billingPurpose = invoice_payment` 與 `invoiceId`，`startInvoicePaymentCheckout` 寫入），帳單以「交易的商家 + invoiceId」重新讀取；付款通知的內容不能指定帳單或商家。和第一次付款佣金在同一個 Serializable 付款交易、同一套冪等規則下建立（同一筆交易重送只回傳原本那筆）。
-- **怎麼算**：計算基礎只用該帳單的 `monthlyFeeCents`（不含超量費、服務費、交易手續費、推廣管理費、稅）；月費是 0 就不建。比例由 `resolvePlatformReferralRateBps`（`src/lib/platform-referral-program.ts`）決定，這一步回傳第一次付款佣金的 `commissionRateBpsSnapshot`（推薦碼之後改比例，已推薦的商家照原比例）；之後做推薦人等級只換這個函式。每筆佣金照樣存比例 snapshot。推薦人、推薦碼 snapshot 與 `subscriptionId` 沿用第一次付款那筆。
+- **怎麼算**：計算基礎只用該帳單的 `monthlyFeeCents`（不含超量費、服務費、交易手續費、推廣管理費、稅）；月費是 0 就不建。比例由 `resolvePlatformReferralRateBps`（`src/lib/platform-referral-program.ts`）決定：自助碼用推薦人**付款那個月**的比例（A21-10），管理員碼用第一次付款佣金的 `commissionRateBpsSnapshot`。每筆佣金照樣存比例 snapshot，之後不再改。推薦人、推薦碼 snapshot 與 `subscriptionId` 沿用第一次付款那筆。
 - **欄位**：`kind`（`first_payment`／`renewal`）、`invoiceId`（只有續費有，CHECK 保證）、`grossAmountCents` = 計算基礎（續費是月費）、`paidAmountCents` = 這筆付款實收（續費是帳單總額）、`serviceMonthKey` = 這筆佣金付的是哪個月、`monthKey` = 佣金記帳的月份（付款通知的月份，撥款彙總用這個）。
 - **服務月份（`serviceMonthKey`）**：第一次付款佔用它付款的月份；續費用 `Invoice.monthKey`。`Invoice.monthKey` 是月結的**用量月份**：`generateSettlementForVendor(vendorId, monthKey)` 依那個月的用量與方案產生帳單，月費是那個月的方案價，到期日是下個月的帳單日（`invoiceDueAt`）。所以 12 月 10 日第一次付款（佔用 2026-12），2027-01 的帳單（2 月初付款）才是第一筆續費。
 - **不發續費佣金的情況**（都回傳 null，付款本身照常完成）：
-  - 商家沒有第一次付款佣金（從沒被推薦），或第一次付款那筆已 `void`，或它的帳目淨額 ≤ 0。
+  - 商家沒有第一次付款佣金（從沒被推薦），或它的方案付款佣金（第一次付款與之後的換方案）全都已 `void` 或帳目淨額 ≤ 0。
   - 帳單月費為 0、帳單不是 `paid`、或這筆付款金額和帳單總額不符。
-  - 帳單月份不晚於第一次付款的月份：第一次付款已經付了自己那個月（A21-01 起這個月的帳單月費本來就是 0；這條擋 A21-01 之前開出、重複收月費的舊帳單，不會發兩次佣金），推薦之前月份的帳單也不算。
-  - 同一商家同一個服務月份已經有平台推薦佣金（例如同月有兩張帳單）。
+  - 帳單月份早於第一次付款的月份，或那個月已有有效佣金：第一次付款已經付了自己那個月（A21-01 起這個月的帳單月費本來就是 0；這條擋 A21-01 之前開出、重複收月費的舊帳單，不會發兩次佣金），推薦之前月份的帳單也不算。
+  - 同一商家同一個服務月份已經有有效的平台推薦佣金（全額沖回的不算；例如同月有兩張帳單，或那個月已有換方案佣金）。
   - 同一張帳單已經有續費佣金（重送付款通知、同一張帳單兩筆付款交易，包括同時到達）。
   - 推薦碼已被停用：停用之後不再產生新的續費佣金，已產生的不動。
   - 推薦人帳號不是 `active`（hold、停用、刪除）。
   - 推薦人目前在該商家擔任 owner／admin／accountant（`VENDOR_FINANCE_ROLES`，任何成員狀態）：和選方案時擋自我推薦是同一個判斷（`referralOwnerBuyerVendorRoleSelect`），每個月付款時重新判斷；support 等其他角色照常。
-- **資料庫最後防線**（migration `20261220100000_platform_referral_renewal_commission`）：`(vendorId, serviceMonthKey)` 唯一（同一商家同一月份最多一筆）、`invoiceId` 唯一（每張帳單最多一筆）、第一次付款每個訂閱與每個商家各最多一筆（`kind = first_payment` 的 partial unique index）。程式先查再建；同時到達的兩個付款通知由 Serializable 衝突或唯一索引擋下，付款通知既有的重試（P2034／P2002，最多 3 次）重跑後讀到已建立的那筆。
+- **資料庫最後防線**（migration `20261220100000_platform_referral_renewal_commission`）：`(vendorId, serviceMonthKey)` 唯一（同一商家同一月份最多一筆；A21-10 起只算狀態不是 `void` 的佣金）、`invoiceId` 唯一（每張帳單最多一筆）、第一次付款每個訂閱與每個商家各最多一筆（`kind = first_payment` 的 partial unique index）。程式先查再建；同時到達的兩個付款通知由 Serializable 衝突或唯一索引擋下，付款通知既有的重試（P2034／P2002，最多 3 次）重跑後讀到已建立的那筆。
 - **退款與拒付**：沿用 `applyPlatformReferralRefund`／`applyPlatformReferralDispute`（以 `paymentTransactionId` 找佣金，所以只會動到那一個月）。部分退款沖回 = 佣金 ×（退款金額 ÷ `paidAmountCents`），以實收為分母，不用月費（例如帳單 NT$1,500 含月費 NT$1,000，退 NT$750 沖回一半佣金）；最多沖到帳目淨額為 0。全額退款或拒付敗訴只把那個月的續費佣金設成 `void`，第一次付款與其他月份不受影響，之後的月份照常產生。同一張帳單被付了兩次（例如商家開兩個分頁各付一次）時，續費佣金只掛在先處理完的那筆交易上；退重複付款時要退**沒有掛佣金的那筆交易**，否則該月佣金會被作廢，推薦人少一個月（可在 `PlatformReferralCommission.paymentTransactionId` 查是哪一筆）。第一次付款的 `paidAmountCents` 等於計算基礎，算法和以前一樣。
 - **撥款彙總與推薦頁**：`PlatformReferralPayout` 照舊依「推薦人＋`monthKey`」加總 ledger，續費自然併入付款當月；`/referrals` 的「透過連結選方案的商家」「已付款的商家」都以不同商家計數，續費只會增加佣金筆數與金額，不會增加商家數。每月都有續費之後，退款落在已 `batched`／`paid` 月份的情況會比以前常見；處理方式見「推薦獎金出款與退款」。佣金與撥款的逐筆對應、把退款沖回記在退款當月（審查 NIT-4）仍未做。
 - **只停一家商家**：見下一節；停止中的商家不產生續費佣金。
 - **回歸測試**：`src/lib/platform-referral-renewal.db.test.ts`（兩個月各一筆、月費 0、M-1 與同月重複帳單、重送與同帳單兩筆付款、同時兩筆付款、部分退款比例、全額退款只作廢該月、拒付敗訴、第一次付款全額退款後停止、第一次付款被多次部分退款退完或所在月份的撥款被作廢後停止、推薦碼停用、推薦人變成商家 owner／admin／accountant、推薦人帳號停用、跨租戶、沒被推薦的商家、DB 唯一限制、撥款彙總與推薦頁計數）、`src/lib/platform-referral-commission.test.ts`。
+
+### 平台推薦：推薦人等級、新客折扣與個別約定（2026-12-25，A21-10）
+
+比例、門檻、天數與上限都在 `src/lib/platform-referral-program.ts`，要調整只改這一個檔案（個別約定的上限另有資料庫 CHECK，調高要加 migration）。
+
+| 等級 | 付費商家 | 朋友第一期 | 推薦人佣金 |
+|---|---|---|---|
+| 新手 `novice` | 0～9 | 95 折（5%） | 20% |
+| 進階 `advanced` | 10～29 | 92 折（8%） | 22% |
+| 高手 `expert` | 30～99 | 9 折（10%） | 25% |
+| 大師 `master` | 100 以上 | 9 折（10%） | 30% |
+
+- **只適用自助推薦碼**。管理員建立的舊碼沒有等級、沒有折扣，維持自己的比例。
+- **付費商家怎麼算**（`countPayingReferredVendors`，`src/lib/platform-referral-tier.ts`）：這位推薦人的商家，而且第一次付款已超過 7 天、那筆佣金沒有作廢也沒有沖到 0（第一次付款退掉後，改看仍有效的換方案付款那一筆）、目前有 `active` 的付費方案、沒有到期日已過 30 天以上的未付帳單、沒有被平台停止推薦佣金、推薦人不是它的 owner／admin／accountant。7 天與 30 天都從**那個月的第一刻**往回算。
+- **每月重算一次**：每位推薦人每月一筆 `PlatformReferralMonthlyTier`（`ownerUserId + monthKey` 唯一），月份用 `utcMonthKey`（UTC，台灣時間每月 1 日早上 8 點換月）。存了就不改，整個月都用那一筆；下個月可能升也可能降。
+  - 每日排程 `/api/jobs/platform-referral-tiers`（`ensurePlatformReferralMonths`，每輪最多 200 位）替有商家付過款或有生效約定的推薦人存當月的一筆。
+  - 結帳或付款需要當月等級而還沒有紀錄時，在自己的 Serializable 交易內用同一套規則算好並存起來。同時發生時只會有一筆：後到的交易被擋下重跑後讀到已存的那筆。
+  - 頁面只讀，不寫入。
+  - 小差異：商家「目前有沒有付費方案、有沒有欠費、有沒有被停止」看的是計算當下的狀態，所以晚幾天補算可能和 1 日計算的人數不同；存下後就固定。
+- **新客折扣**：只打第一期，條件和建立推薦歸因完全相同（第一次購買、點擊 30 天內、不是自我推薦、推薦碼啟用、推薦人帳號正常）。`planPricing`（`src/lib/platform-plan-checkout.ts`）在選方案的同一個 Serializable 交易內決定。
+  - 折扣後金額 `referralDiscountedPriceCents` **無條件進位到整數新台幣**，例如 NT$2,480 打 95 折是 NT$2,356，NT$990 是 NT$941。
+  - 比例與原價存進歸因（`discountBpsSnapshot`、`listPriceCentsSnapshot`）和付款 metadata（`referralDiscountBps`、`referralListPriceCents`）；前端送來的金額或比例一律不採用。PayUni 回傳金額照舊和伺服器存的交易金額核對，不符就拒絕。
+  - 付款前換方案、換裝置、結帳失敗後重試，都依當時有效的歸因重算；金額不同的待付款結帳不沿用，依 A21-02 的規則關閉後另開。
+  - **金額和畫面不同就再確認一次**（`src/lib/plan-first-payment.ts`）：方案表單帶上畫面顯示的第一期金額 `shownFirstPaymentCents`，伺服器只拿來比對，不採用。和交易內算出的金額不同時（開著頁面時點了別人的連結、點擊到期、跨月等級改變、個別約定結束、方案改價），不建立結帳、不動舊的待付款，回方案頁顯示新金額（`?error=price_changed`；頁面缺這個欄位，或開著時換了推薦連結，則是 `?error=confirm_price`，只請使用者確認金額，不說金額有變動）。沒有這個欄位的舊頁面只接受原價；有折扣時同樣要求再確認。
+  - **還可能開通的折扣結帳會占住點擊**（`otherVendorHoldsClick`）：待付款、已付款，或付款失敗但之後沒有改選別的方案。這時歸因留在 A 商家，舊結帳之後付款成功照常有第一次付款佣金與續費佣金；A 只是重選同一個方案、結果是舊的那筆先付款成功時，歸因會搬回那一筆（`replaceLaterAttempts`，A21-11）：推薦人、推薦碼與點擊跟著歸因走，折扣與原價改記實際付款那一筆的（`referralPriceSnapshot`）。A 之後選了不同的方案（封測方案不算）、回到目前方案而放棄，或同方案已由另一筆付款開通時，舊結帳不會再開通，點擊就讓出來。「舊結帳還能不能開通」只寫在一個地方：`latePaymentCanActivate`（`src/lib/platform-late-plan-payment.ts`），付款通知的開通規則（`applyPaidPlan`）也用它。別家商家看到「這個推薦連結已經用在另一筆購買」，重新點一次連結就有自己的折扣。沒有折扣的點擊（管理員碼）維持原本可以接手的規則。同一人開多家店、各自重新點連結，每家第一次購買仍有折扣。
+  - 付過款之後（包括已全額退款）沒有折扣；月費帳單與換方案都是原價。staging 真實付款測試方案的固定價格不打折。
+  - 平台停止推薦佣金的商家，第一次購買仍有折扣：停止只擋佣金，不改變給商家看到的價格。
+- **佣金**：以**實際付的金額**計算；比例用付款那個月（付款通知時間）的比例。已存在的佣金紀錄一律不改，重送付款通知也沿用原本的比例。
+- **換方案佣金**（`kind = plan_change`，`accruePlatformReferralPlanChangeCommission`）：被推薦商家之後再買方案（通常是升級），那次結帳收的就是當月月費，當月帳單不再收月費，所以由這筆結帳產生佣金。規則和續費佣金相同（第一次付款佣金仍有效、推薦碼啟用、推薦人帳號正常、沒有自我推薦、沒有停止），以原價、付款當月的比例計算；同一商家同一個月最多一筆有效佣金，和帳單月費、第一次付款共用；全額退款、拒付敗訴或已沖到 0 的那筆不佔住當月，同月再買方案會有新的佣金。付了但沒有啟用方案的結帳（被新的選擇取代）不產生佣金。退款、拒付沿用同一套沖回。同一個月第二次換方案（前一筆沒有全額退款）、或第一次付款當月就換方案，不再多發。
+- **退掉一筆、還有另一筆**（`accrueRemainingPlanPayment`，`src/lib/platform-referral-commission.ts`）：owner 的規則是商家持續付費，推薦人就持續有佣金。某一筆佣金被全額沖回時（全額退款、拒付敗訴，或部分退款把佣金沖到 0），如果這家商家在**同一個月**還有另一筆已開通、沒有全額退款、還沒有佣金的方案付款，就在同一個 Serializable 交易內替那一筆補上 `plan_change` 佣金。最常見的是第一次購買的同月就升級，之後退掉第一筆。
+  - 金額：那一筆的實付金額 × 付款當月的比例（管理員碼用自己的比例），之前已部分退款的比例一併扣掉；之後再退款照常沖回。同月有好幾筆時，用最新的一筆，也就是商家現在的方案。
+  - 之後的月費佣金與推薦人的等級人數照常計算，人數的 7 天從那一筆的付款時間算起。
+  - 沒有開通方案的付款（進待處理）不算。商家被停止推薦佣金、推薦人是商家的財務角色、推薦碼停用、推薦人帳號停用時都不補；停止後又恢復的，恢復前就建立的結帳也不補。
+  - 退款重送、付款通知重送、同時發生時，同一個月仍最多一筆有效佣金，同一筆付款最多一筆佣金。
+  - **沒有其他有效付款時推薦就結束**：第二筆先退、第一筆再退，或只有一筆就退掉，都不補、不計入人數。之後商家再買方案：沒有第一期折扣，不會建立新的推薦，也不會接回原本的推薦，所以沒有佣金。
+  - 只有**讓佣金從有變成 0 的那次事件**會補記：全額退款、把佣金沖光的部分退款、拒付敗訴。拒付開始或撤銷、重送的通知都不會。
+  - 作廢出款（`voidPlatformReferralPayout`）是財務對整個月的決定：不會觸發補記，之後的退款、拒付或付款通知也不會讓那個月再有佣金（`serviceMonthTaken` 看到沖銷帳 `reversal` 就視為已佔用）。
+- **個別約定**（`PlatformReferralNegotiatedTerms`，`src/lib/platform-referral-terms.ts`）：平台財務管理員在 `/admin/billing/platform-referrers` 替單一推薦人設定折扣（0～15%）與佣金（1～35%），都是整數百分比，要填原因。上限伺服器與資料庫都擋。佣金最低 1%：0% 時第一次付款不會有佣金紀錄，這家商家之後就永遠沒有續費佣金。
+  - 折扣立即對新的結帳生效；佣金從下個月 1 日起。結束約定時相同：折扣立即回到等級，佣金下個月回到等級。
+  - 一位推薦人同時只有一份生效中的約定（`activeOwnerUserId` 唯一）；修改會結束舊的、另建新的，不覆寫。表單帶畫面上看到的那一份（`expectedTermsId`），內容已被別人改過就拒絕。
+  - 動作 `setPlatformReferralTermsAction`、`endPlatformReferralTermsAction`：CSRF、`requireFinanceAdminStepUp`、Serializable，同交易寫稽核 `set_platform_referral_terms`／`end_platform_referral_terms`（`vendorId` 為 NULL 的平台紀錄）。
+- **畫面**：方案頁付款前顯示「第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480」，沒有折扣完全不提；`/referrals` 顯示這個月的等級、付費商家數、朋友的折扣、自己的佣金比例、再幾家可以升級；`/admin/billing/platform-referrers`（`src/lib/admin-platform-referrers.ts`，`requireFinanceAdmin`）列出所有有推薦碼的人，每頁 50 位、可搜尋姓名、Email 或推薦碼，個別約定的排最前面。
+- 回歸：`src/lib/platform-referral-program.test.ts`、`src/lib/platform-referral-tier.db.test.ts`、`src/app/(app)/billing/plans/referral-discount.db.test.ts`、`src/app/actions/platform-referral-terms-actions.db.test.ts`。
 
 ### 平台推薦：推薦獎金出款與退款（A21-03）
 
