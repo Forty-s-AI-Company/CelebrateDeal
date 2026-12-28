@@ -374,7 +374,7 @@ async function loadMatchedPayment(
   if (!transactionId || !event.vendorId) return null;
   return getDb().paymentTransaction.findFirst({
     where: { id: transactionId, vendorId: event.vendorId },
-    select: { orderNumber: true, status: true, providerTradeNo: true },
+    select: { orderNumber: true, status: true, providerTradeNo: true, createdAt: true, pendingReconciliation: { select: { status: true } } },
   });
 }
 

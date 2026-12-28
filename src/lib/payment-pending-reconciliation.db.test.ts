@@ -94,6 +94,30 @@ function dbFailingOn(model: "webhookEvent" | "paymentPendingReconciliation", met
   return { client: client as typeof db, calls };
 }
 
+/** The real client, except that the window sweep still sees `metadata` on one payment, as it was before a concurrent write. */
+function dbReturningStaleSweep(transactionId: string, metadata: Prisma.JsonValue) {
+  const rows = db.paymentPendingReconciliation;
+  const delegate = new Proxy(rows, {
+    get(object, property) {
+      const value = Reflect.get(object, property);
+      if (property !== "findMany") return typeof value === "function" ? value.bind(object) : value;
+      return async (args: Parameters<typeof rows.findMany>[0]) => (await object.findMany(args)).map((row) => {
+        const read = row as typeof row & { paymentTransaction?: { metadata: Prisma.JsonValue } };
+        return row.paymentTransactionId === transactionId && read.paymentTransaction
+          ? { ...read, paymentTransaction: { ...read.paymentTransaction, metadata } } : row;
+      });
+    },
+  });
+  const client = new Proxy(db, {
+    get(object, property) {
+      if (property === "paymentPendingReconciliation") return delegate;
+      const value = Reflect.get(object, property);
+      return typeof value === "function" ? value.bind(object) : value;
+    },
+  });
+  return { client: client as typeof db };
+}
+
 const db = getDb();
 const vendorIds: string[] = [];
 const HASH_KEY = "12345678901234567890123456789012";
@@ -1486,6 +1510,74 @@ describe("a collection PayUni reported without a trade number (A21-14 review MIN
     expect(await payment(c)).toMatchObject({ status: "paid", providerTradeNo: c.tradeNo });
     expect(await items(c)).toEqual([closedItem]);
     expect(await autoCloses(c)).toBe(0);
+  });
+
+  // `later`: what the next due query, under the general rules, puts on finance's list; null when PayUni holds no money it cannot book.
+  const twoTrades = (c: Checkout): ProviderAnswer => ({ kind: "rows", rows: [{ tradeNo: c.tradeNo, tradeStatus: "1" }, { tradeNo: `${c.tradeNo}-B`, tradeStatus: "1" }] });
+  it.each([
+    ["two trades", twoTrades, "multiple_trades"],
+    ["another amount", (c: Checkout): ProviderAnswer => ({ kind: "paid", tradeNo: c.tradeNo, amount: 1_000 }), "amount_mismatch"],
+    ["a refund", (c: Checkout): ProviderAnswer => ({ kind: "paid", tradeNo: c.tradeNo, extra: { RefundStatus: "2", RefundAmt: "20" } }), "refunded_at_provider"],
+    ["a cancelled capture", (c: Checkout): ProviderAnswer => ({ kind: "paid", tradeNo: c.tradeNo, extra: { CloseStatus: "3" } }), "capture_cancelled"],
+    ["a non-card collection", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "1", paymentType: "2" }), "payment_type_not_allowed"],
+    ["a failure", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "2" }), null],
+    ["an expired trade", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "4" }), null],
+    ["a trade it is still processing", (c: Checkout): ProviderAnswer => ({ kind: "status", tradeNo: c.tradeNo, tradeStatus: "8" }), null],
+    ["no trade", (): ProviderAnswer => ({ kind: "not_found" }), null],
+  ])("drops the answer %s when finance closed the work item during the query, and never loses collected money", async (_label, answer, later) => {
+    const c = await unnumbered(await tenant("途中結案"));
+    provider.answers.set(c.orderNumber, answer(c));
+    provider.during = async () => { provider.during = null; expect(await closeAsFinance(c)).toMatchObject({ status: "closed" }); };
+
+    await expect(reconcile()).resolves.toMatchObject({ examined: 1, paid: 0, failed: 0, expired: 0, closed: 0, manualReview: 0, inProgress: 1, errors: 0 });
+
+    const [closedItem] = await items(c);
+    expect(closedItem).toMatchObject({ status: CLOSED, errorMessage: expect.stringContaining("Closed manually by platform finance") });
+    expect(findingOf(closedItem!)).toBeUndefined();
+    expect((await payment(c)).status).toBe("pending");
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "active", lastOutcome: "hold_changed", providerTradeSeen: true });
+
+    await db.paymentPendingReconciliation.updateMany({ where: { paymentTransactionId: c.transactionId }, data: { nextQueryAt: new Date(Date.now() - MINUTE) } });
+    await expect(reconcile()).resolves.toMatchObject({ examined: 1, paid: 0, manualReview: later ? 1 : 0 });
+    expect((await items(c)).filter((item) => item.status === OPEN).map((item) => item.eventId)).toEqual(later ? [`manual:reconcile:${c.orderNumber}:${later}`] : []);
+    expect(await items(c)).toContainEqual(closedItem);
+  });
+
+  it("keeps asking, or lists it again, when finance closed the work item during the last query or before the window sweep", async () => {
+    const t = await tenant("最後一次");
+    const [last, swept] = [await unnumbered(t), await unnumbered(t)];
+    provider.answers.set(last.orderNumber, { kind: "network" });
+    await db.paymentPendingReconciliation.create({
+      data: { vendorId: t.vendor.id, paymentTransactionId: last.transactionId, providerName: "payuni", attempts: PAYMENT_RECONCILE_MAX_ATTEMPTS - 1, nextQueryAt: new Date(Date.now() - MINUTE) },
+    });
+    await db.paymentPendingReconciliation.create({
+      data: { vendorId: t.vendor.id, paymentTransactionId: swept.transactionId, providerName: "payuni", attempts: 1, providerTradeSeen: true, nextQueryAt: new Date(Date.now() - MINUTE) },
+    });
+    await db.paymentTransaction.update({ where: { id: swept.transactionId }, data: { createdAt: new Date(Date.now() - 4 * 24 * 60 * MINUTE) } });
+    provider.during = async () => { provider.during = null; expect(await closeAsFinance(last)).toMatchObject({ status: "closed" }); };
+    // The sweep read the held payment before finance closed its work item.
+    const stale = await payment(swept);
+    expect(await closeAsFinance(swept)).toMatchObject({ status: "closed" });
+    const { client } = dbReturningStaleSweep(swept.transactionId, stale.metadata);
+
+    await expect(reconcile({ db: client })).resolves.toMatchObject({ manualReview: 0, windowExpired: 0, errors: 0 });
+    for (const c of [last, swept]) await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "active", lastOutcome: "hold_changed" });
+
+    await db.paymentPendingReconciliation.updateMany({ where: { vendorId: t.vendor.id }, data: { nextQueryAt: new Date(Date.now() - MINUTE) } });
+    await expect(reconcile()).resolves.toMatchObject({ manualReview: 2, windowExpired: 1 });
+    expect((await items(last)).at(-1)).toMatchObject({ eventId: `manual:reconcile:${last.orderNumber}:query_attempts_exhausted`, status: OPEN });
+    expect((await items(swept)).at(-1)).toMatchObject({ eventId: `manual:reconcile:${swept.orderNumber}:window_expired`, status: OPEN });
+  });
+
+  it("settles its row when the complete Notify booked the payment during the query", async () => {
+    const c = await unnumbered(await tenant("途中入帳"));
+    provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
+    provider.during = async () => { provider.during = null; expect((await paidNotify(c.orderNumber, c.tradeNo)).status).toBe(200); };
+
+    await expect(reconcile()).resolves.toMatchObject({ examined: 1, paid: 0, alreadySettled: 1 });
+
+    expect(await payment(c)).toMatchObject({ status: "paid", providerTradeNo: c.tradeNo });
+    await expect(reconciliationRow(c)).resolves.toMatchObject({ status: "settled", lastOutcome: "already_settled" });
   });
 
   it("never overwrites a finance close that lands just before the booking", async () => {

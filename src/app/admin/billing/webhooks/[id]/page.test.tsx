@@ -289,14 +289,14 @@ describe("/admin/billing/webhooks/[id] route", () => {
   });
 
   it.each([
-    ["booked with another trade since", "paid", "10000000000000000001", "不要退這一筆"],
+    ["booked with another trade since", "paid", "10000000000000000001", "不要因為這個事件退這一筆"],
     ["still waiting", "pending", null, "這筆付款還沒有入帳"],
   ])("shows the trade number the matched payment is %s, not the one stored on the event (A21-14 review MINOR-2)", async (_label, status, booked, text) => {
     mocks.findUnique.mockResolvedValue({
       ...event, vendorId: "vendor-a", eventId: "manual:CD-1:1:1", status: "needs_manual_reconciliation",
       payload: { raw: {}, reconciliation: { reason: "trade_number_missing", providerTradeNo: null, matchedTransaction: "payment-1" } },
     });
-    mocks.paymentFindFirst.mockResolvedValue({ id: "payment-1", orderNumber: "CD-1", status, providerTradeNo: booked });
+    mocks.paymentFindFirst.mockResolvedValue({ orderNumber: "CD-1", status, providerTradeNo: booked, createdAt: new Date(), pendingReconciliation: null });
 
     const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
 
@@ -304,9 +304,33 @@ describe("/admin/billing/webhooks/[id] route", () => {
     const card = html.match(/data-testid="reconciliation-matched-payment"[\s\S]*?<\/section>/u)?.[0] ?? "";
     expect(card).toContain("CD-1");
     expect(card).toContain(text);
-    if (booked) expect(card).toContain(booked);
-    else expect(card).not.toContain("不要退這一筆");
+    if (booked) {
+      expect(card).toContain(booked);
+      expect(card).toContain("另有待退款事項");
+    } else expect(card).not.toContain("退這一筆");
+    expect(card).not.toContain("系統不會再自動查詢");
     expect(card).toContain("金流沒有提供");
+  });
+
+  const HOUR = 60 * 60_000;
+  it.each([
+    ["the payment failed", "failed", 1 * HOUR, null, true],
+    ["PayUni already answered that it expired", "pending", 1 * HOUR, "closed", true],
+    ["the system left it to finance", "pending", 1 * HOUR, "needs_manual_review", true],
+    ["the checkout is over three days old", "pending", 73 * HOUR, "active", true],
+    ["the system is still asking", "pending", 1 * HOUR, "active", false],
+    ["only the stock reservation expired", "expired", 1 * HOUR, null, false],
+  ])("says whether closing would leave the money unbooked when %s (A21-14 recheck MINOR-2)", async (_label, status, ageMs, row, ended) => {
+    mocks.findUnique.mockResolvedValue({
+      ...event, vendorId: "vendor-a", status: "needs_manual_reconciliation",
+      payload: { reconciliation: { reason: "trade_number_missing", providerTradeNo: null, matchedTransaction: "payment-1" } },
+    });
+    mocks.paymentFindFirst.mockResolvedValue({
+      orderNumber: "CD-1", status, providerTradeNo: null, createdAt: new Date(Date.now() - ageMs), pendingReconciliation: row ? { status: row } : null,
+    });
+    const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
+    expect(html.includes("系統不會再自動查詢")).toBe(ended);
+    expect(html).toContain("這筆付款還沒有入帳");
   });
 
   it("reads no matched payment for a manual event without a vendor", async () => {
@@ -580,7 +604,8 @@ describe("/admin/billing/webhooks/[id] oversold refund work item (A7 PR ③)", (
     mocks.findUnique.mockResolvedValue({ ...event, status: "needs_manual_reconciliation", vendorId: "vendor-a", eventId: "manual:CD-1:1:none", payload: { reconciliation: { reason: "signature_mismatch", matchedTransaction: "payment-1" } } });
     const html = await render();
     expect(mocks.paymentFindFirst).toHaveBeenCalledExactlyOnceWith({
-      where: { id: "payment-1", vendorId: "vendor-a" }, select: { orderNumber: true, status: true, providerTradeNo: true },
+      where: { id: "payment-1", vendorId: "vendor-a" },
+      select: { orderNumber: true, status: true, providerTradeNo: true, createdAt: true, pendingReconciliation: { select: { status: true } } },
     });
     expect(html).not.toContain("付款後商品已售完：待退款");
     expect(html).toContain('value="provider_not_collected"');

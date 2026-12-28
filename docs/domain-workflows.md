@@ -943,8 +943,9 @@ PayUni 的 Notify 整個遺失時，`/api/jobs/payment-reconcile`（`JOB_SECRET`
 - **補單排程會查沒有編號的收款（A21-14 審查 MINOR-1）**：保留原因是 `trade_number_missing`、而且沒有其他被拒收的收款加入同一個保留時，`/api/jobs/payment-reconcile` 照樣查 PayUni；其他原因的保留照舊不查。
   - 只有「剛好一筆已收款、金額等於交易紀錄」才入帳，走一般付款管線，並在**同一個 Serializable 交易**內以條件式更新結案那個事件（`closeUnnumberedCollection`，仍是待處理才改；稽核 `payment_webhook_manual_reconciliation_auto_closed` 記編號）。
   - 其餘答案都不改付款、不套用失敗或逾期、不移除保留，所以不會提早釋放庫存；答案寫進同一個事件的 `reconciliation.providerQuery`，不另開事件。
-  - 查詢期間保留有變（財務結案，或又有一筆被拒收）時，這次的答案作廢，下次到期再查。
-  - 入帳失敗改由 webhook-retry 完成時，付款會入帳，但這個事件維持待處理，由財務確認。
+  - 查詢期間保留有變（財務結案，或又有一筆被拒收）時，**不論 PayUni 回什麼**，這次的答案都作廢（`hold_changed`），補單列維持 active，下次到期再依一般規則查；有收款但不能自動入帳時會另開 `manual:reconcile:…`，所以財務途中結案不會讓錢離開清單。最後一次查詢與 3 天視窗的清掃也一樣。
+  - 付款由別的路徑入帳時，這個事件維持待處理，由財務確認：一般付款通知先入帳、入帳失敗後由 webhook-retry 完成，或通知到達時付款已因庫存保留逾時變成 `expired`（這時沒有保留標記，補單照一般規則入帳）。
+  - 付款已是 `failed`，或補單列已結束（例如 PayUni 先前回答逾期）時不會再查。詳細頁會提醒財務不要先結案。
 - **自動結案只認同一張訂單的同一個編號（A21-14 審查 MINOR-4）**：`resolveManualReconciliationForPaidTrade` 除了事件鍵的前綴，還比對 `reconciliation.orderNumber` 與完整編號，因為 `LIKE` 的 `_` 會符合任何字元。
 - **多筆交易（`multiple_trades`）**：人工事件的 `reconciliation.reportedTrades` 記總筆數與前 10 筆的編號、狀態。
 - **待處理事項（`src/lib/platform-payment-work-items.ts`）**：與售完相同，事件、稽核與 marker 寫在付款的同一個交易內，每筆只建一次；提交後送一次 error 告警（fingerprint `platform-payment-work-item`）。結案原因只能是「已在金流後台全額退款」（備註必填）或「其他」。**這種結案不記退款**，所以優先用平台退款：方案與帳單事項在平台全額退款（含逾時後由退款對帳記帳）後自動結案，部分退款維持開啟。重複扣款不會自動結案，因為平台退款只會退已入帳的那一筆。平台退款還在等 PayUni 結果時，方案與帳單事項不能手動結案（`closeError=refund_in_progress`），退款對帳記帳後會自動結案；重複扣款事項不受限制，因為那筆退款與第二筆扣款無關。

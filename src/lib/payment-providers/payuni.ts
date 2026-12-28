@@ -162,9 +162,10 @@ function assertReadableCollection(payload: Record<string, unknown>) {
   if (!orderNumber) throw refuse("order_number_missing", "Missing PayUni order number.");
   if (!queryAmountCents(payload.Amount ?? payload.TradeAmt)) throw refuse("field_invalid", "Invalid PayUni trade amount.");
   try {
-    for (const amount of [payload.GatewayFee, payload.PlatformFee, payload.NetAmount]) optionalCents(amount);
-  } catch {
-    throw refuse("field_invalid", "Invalid PayUni amount field.");
+    for (const amount of [payload.GatewayFee, payload.PlatformFee, payload.NetAmount, payload.RefundAmount, payload.GatewayFeeRefund, payload.PlatformFeeRefund]) optionalCents(amount);
+    if (payload.OccurredAt) new Date(String(payload.OccurredAt)).toISOString();
+  } catch (error) {
+    throw refuse("field_invalid", error instanceof Error ? error.message : "Invalid PayUni field.");
   }
 }
 

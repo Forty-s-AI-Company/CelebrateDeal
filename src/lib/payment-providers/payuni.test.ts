@@ -868,6 +868,8 @@ describe("PayUni provider", () => {
     ["no amount", { TradeAmt: "" }, "field_invalid", "Invalid PayUni trade amount."],
     ["an amount that is no number", { TradeAmt: "NT$1,990" }, "field_invalid", "Invalid PayUni trade amount."],
     ["a fee that is no number", { GatewayFee: "abc" }, "field_invalid", "Invalid PayUni amount field."],
+    ["a refund amount that is no number", { RefundAmount: "abc" }, "field_invalid", "Invalid PayUni amount field."],
+    ["a time that is no time", { OccurredAt: "abc" }, "field_invalid", "Invalid time value"],
   ])("reports a collection with %s as unreadable, with its trade number (A21-14)", async (_label, patch, problem, message) => {
     stubPayUniEnv();
     const payload = { ...uppPaidFields, TradeNo: "10000000000000000001", TradeAmt: 1990, MerTradeNo: "CD-UNREADABLE", ...patch };

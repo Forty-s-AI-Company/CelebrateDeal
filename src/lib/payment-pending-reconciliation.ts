@@ -37,7 +37,7 @@ import {
   unnumberedCollectionHoldEventId,
 } from "@/lib/payment-webhook-manual-reconciliation";
 import { processPaymentWebhook, type PaymentWebhookExpectedScope, type PaymentWebhookPayloadInput } from "@/lib/payment-webhooks";
-import { paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
+import { PAYMENT_RECONCILE_MAX_AGE_MS, paymentReconcileDelayMs } from "@/lib/payment-reconcile-schedule";
 import { isSecondCapture } from "@/lib/platform-payment-work-items";
 import { redactedJsonSnapshot } from "@/lib/redaction";
 import { closeUnpaidPlatformPayment, isClosableMerchantCheckout, type UnpaidPlatformPaymentCloseReason } from "@/lib/unpaid-platform-payment-close";
@@ -76,15 +76,13 @@ import { reportWebhookRetryAlert } from "@/lib/webhook-retry";
 
 // The back-off lives in its own import-free module: buyer pages derive their
 // "do not pay again yet" window from it (buyer-repay-guard.ts).
-export { paymentReconcileDelayMs };
+export { PAYMENT_RECONCILE_MAX_AGE_MS, paymentReconcileDelayMs };
 
 export const PAYMENT_RECONCILE_PROVIDER = "payuni";
 /** Opt-in switch: the job does nothing unless the deployment sets this to "true". */
 export const PAYMENT_RECONCILE_ENABLED_ENV = "PAYMENT_RECONCILE_ENABLED";
 /** PayUni's own advice for an unanswered authorization is to query after 15 minutes. */
 export const PAYMENT_RECONCILE_MIN_AGE_MS = 15 * 60_000;
-/** Checkouts older than this leave the scan; a row still active then goes to a human. */
-export const PAYMENT_RECONCILE_MAX_AGE_MS = 3 * 24 * 60 * 60_000;
 /** Payments queried per run, shared fairly across vendors. */
 export const PAYMENT_RECONCILE_BATCH_LIMIT = 20;
 /** No new payment starts after this long; the rest wait for the next run. */
@@ -753,6 +751,10 @@ async function handleQueryResult(
  * finance has not closed it, instead of opening a second one. The hold stays,
  * so no stock is released, and no failure or expiry is applied: it would
  * contradict the signed collection.
+ *
+ * When finance closed the work item meanwhile, nothing would list the money
+ * any more: the row stays active, and the next due query (or the window
+ * sweep) follows the general rules, which open a work item of their own.
  */
 async function keepUnnumberedCollection(
   context: ReconcileContext,
@@ -762,19 +764,26 @@ async function keepUnnumberedCollection(
 ) {
   const queriedAt = new Date();
   const answer = JSON.stringify(redactedJsonSnapshot({ ...input, queriedAt: queriedAt.toISOString() }));
-  await context.db.$executeRaw(Prisma.sql`
+  const recorded = await context.db.$executeRaw(Prisma.sql`
     UPDATE "WebhookEvent"
     SET "payload" = jsonb_set("payload", '{reconciliation,providerQuery}', ${answer}::jsonb), "updatedAt" = ${utcTimestamp(queriedAt)}
     WHERE "id" = ${webhookEventId} AND "vendorId" = ${context.vendorId} AND "status" = ${MANUAL_RECONCILIATION_STATUS}
   `);
+  if (recorded !== 1) return holdChanged(context);
   return flagManualReview(context, transaction, { ...input, level: "error", hold: false, recordEvent: false, webhookEventId });
+}
+
+/** The query's answer is about a hold that is gone: nothing is applied, and PayUni is asked again. */
+async function holdChanged(context: ReconcileContext) {
+  await finish(context, "active", "hold_changed", { providerTradeSeen: true });
+  return "inProgress" as const;
 }
 
 /**
  * The only way out for the system is one paid trade with the server's amount:
  * it is booked through the normal pipeline, which closes the work item in the
  * same transaction. A hold that changed during the query (finance closed the
- * work item, or another refused collection arrived) makes the answer stale:
+ * work item, or another refused collection arrived) makes every answer stale:
  * nothing is applied and the next due query decides again.
  */
 async function settleUnnumberedCollection(
@@ -790,6 +799,15 @@ async function settleUnnumberedCollection(
     ...details,
     reason,
   });
+  const current = await context.db.paymentTransaction.findFirst({
+    where: { id: transaction.id, vendorId: context.vendorId },
+    select: { status: true, metadata: true },
+  });
+  if (!current || !RECONCILABLE_STATUSES.includes(current.status)) {
+    await finish(context, "settled", "already_settled");
+    return "alreadySettled";
+  }
+  if (unnumberedCollectionHoldEventId(current.metadata) !== webhookEventId) return holdChanged(context);
   const lastAttempt = context.attempts >= PAYMENT_RECONCILE_MAX_ATTEMPTS;
   switch (result.outcome) {
     case "not_found":
@@ -805,22 +823,13 @@ async function settleUnnumberedCollection(
       return keep("trade_state_conflict");
     case "manual_reconciliation":
       return keep(result.reason, { paymentType: result.paymentType, reportedTrades: result.reportedTrades });
-    case "paid": {
+    case "paid":
       if (result.grossAmountCents !== transaction.grossAmountCents) {
         return keep("amount_mismatch", {
           tradeStatus: "1", paymentType: "1", expectedAmountCents: transaction.grossAmountCents, reportedAmountCents: result.grossAmountCents,
         });
       }
-      const current = await context.db.paymentTransaction.findFirst({
-        where: { id: transaction.id, vendorId: context.vendorId, status: "pending" },
-        select: { metadata: true },
-      });
-      if (unnumberedCollectionHoldEventId(current?.metadata) !== webhookEventId) {
-        await finish(context, "active", "hold_changed", { providerTradeSeen: true });
-        return "inProgress";
-      }
       return applyProviderDecision(context, transaction, result, summary, webhookEventId);
-    }
   }
 }
 
@@ -916,7 +925,8 @@ async function sweepWindowExpired(db: ReconcileDb, now: Date, limit: number, sum
       }
       const unnumberedEventId = unnumberedCollectionHoldEventId(transaction.metadata);
       if (unnumberedEventId) {
-        await keepUnnumberedCollection(context, transaction, unnumberedEventId, { reason: "window_expired" });
+        // Closed by finance since this read: the next sweep finds the row still active.
+        if (await keepUnnumberedCollection(context, transaction, unnumberedEventId, { reason: "window_expired" }) === "inProgress") continue;
       } else {
         await flagManualReview(context, transaction, {
           reason: "window_expired", level: "error", hold: false, recordEvent: true,
