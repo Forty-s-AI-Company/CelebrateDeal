@@ -91,7 +91,7 @@ export default async function BillingInvoicesPage() {
                         {/* On a phone the one link covers its whole card, so the tap area is the card and the keyboard still meets one link. */}
                         <Link
                           href={`/billing/invoices/${invoice.id}`}
-                          className="font-semibold text-primary hover:underline max-md:after:absolute max-md:after:inset-0 max-md:after:content-[''] max-md:focus-visible:outline-none max-md:focus-visible:after:outline-2 max-md:focus-visible:after:-outline-offset-2 max-md:focus-visible:after:outline-primary"
+                          className="font-semibold text-primary hover:underline max-md:after:absolute max-md:after:inset-0 max-md:after:content-[''] max-md:focus-visible:after:outline-2 max-md:focus-visible:after:-outline-offset-2 max-md:focus-visible:after:outline-primary"
                         >
                           {invoice.invoiceNumber}
                         </Link>
