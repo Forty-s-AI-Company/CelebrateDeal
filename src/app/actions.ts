@@ -1265,6 +1265,7 @@ export async function lockSettlementAction(formData: FormData) {
   // Read before the check, compared again inside the lock transaction.
   const invoiceBasis = await settlementInvoiceBasis(getDb(), settlement);
   const billingError = await settlementLockBillingError(settlement);
+  if (billingError === "stream_reconciliation_required") redirect(settlementGenerationErrorPath(billingError, settlement));
   if (billingError) redirect(`${SETTLEMENTS_PATH}?error=${billingError}&settlement=${settlement.id}`);
 
   let updated;

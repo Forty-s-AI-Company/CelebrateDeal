@@ -18,7 +18,8 @@ import {
 import { wp4SourceBoundTransactionMetadata } from "@/lib/wp4-source-bound-transaction";
 import { withPaymentOrderNumberRetry } from "@/lib/payment-order-number";
 import { requireFeature } from "@/lib/feature-gates";
-import { platformCheckoutReusable, platformPaymentRetryAdapter, resolveStalePlatformPayment } from "@/lib/platform-payment-retry";
+import { invoicePaymentIdempotencyKey, pendingInvoiceCheckoutState } from "@/lib/invoice-checkout-state";
+import { platformPaymentRetryAdapter, resolveStalePlatformPayment } from "@/lib/platform-payment-retry";
 import { openInvoicePaymentWorkItem } from "@/lib/platform-payment-work-items";
 
 const INVOICE_PAYMENT_PURPOSE = "invoice_payment";
@@ -46,13 +47,6 @@ function billingPurposeFromMetadata(value: unknown) {
   return typeof purpose === "string" && purpose.trim() ? purpose.trim() : null;
 }
 
-function hasStoredCheckoutSession(value: unknown) {
-  const checkout = metadataObject(metadataObject(value).checkoutSession);
-  return typeof checkout.provider === "string"
-    && typeof checkout.mode === "string"
-    && typeof checkout.nextAction === "string";
-}
-
 function checkoutSessionMetadata(session: CheckoutSessionResult) {
   return {
     provider: session.provider,
@@ -64,10 +58,6 @@ function checkoutSessionMetadata(session: CheckoutSessionResult) {
     nextAction: session.nextAction,
     externalRequired: session.externalRequired ?? false,
   } as Prisma.InputJsonObject;
-}
-
-function invoicePaymentIdempotencyKey(vendorId: string, invoiceId: string) {
-  return `invoice-payment:v1:${vendorId}:${invoiceId}`;
 }
 
 function isSerializationConflict(error: unknown) {
@@ -107,20 +97,12 @@ async function existingInvoiceCheckout(tx: Prisma.TransactionClient, input: { ve
     });
     return null;
   }
-  const amountMatches = existing.grossAmountCents === invoice.totalCents;
-  // A21-02 F-2: PayUni is asked about a checkout older than 15 minutes, or
-  // for another amount than the invoice has now.
-  if ((!amountMatches || !platformCheckoutReusable(existing)) && platformPaymentRetryAdapter(existing)) {
-    return { outcome: "stale" as const, invoice, transaction: existing };
+  switch (pendingInvoiceCheckoutState(existing, invoice)) {
+    case "stale": return { outcome: "stale" as const, invoice, transaction: existing };
+    case "conflict": return { outcome: "conflict" as const, invoice };
+    case "in_progress": return { outcome: "in_progress" as const, invoice };
+    case "reuse": return { outcome: "reuse" as const, invoice, transaction: existing, hasCheckoutSession: true };
   }
-  if (!amountMatches) return { outcome: "conflict" as const, invoice };
-  // Another request may still be creating the provider checkout
-  // snapshot. Never call the provider a second time while the
-  // server-owned transaction is pending without a stored session.
-  // The first request will either persist the snapshot or fail the
-  // transaction; a later retry can then safely replay or recreate it.
-  if (!hasStoredCheckoutSession(existingMetadata)) return { outcome: "in_progress" as const, invoice };
-  return { outcome: "reuse" as const, invoice, transaction: existing, hasCheckoutSession: true };
 }
 
 const STALE_PAYMENT_QUERY = {

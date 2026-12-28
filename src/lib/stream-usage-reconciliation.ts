@@ -43,6 +43,86 @@ export type StreamUsageReconciliationImportResult = StreamUsageReconciliationDto
   duplicate: boolean;
 };
 
+type StreamUsageMonth = { vendorId: string; monthKey: string };
+
+/**
+ * The reconciliation that stops a month's usage fee: a difference nobody
+ * resolved, or one that was escalated. The calculation, the settlement write
+ * and the settlement lock (A21-16) all ask here.
+ */
+export function blockingStreamUsageReconciliation(db: Pick<Prisma.TransactionClient, "streamUsageReconciliation">, { vendorId, monthKey }: StreamUsageMonth) {
+  return db.streamUsageReconciliation.findFirst({
+    where: {
+      vendorId,
+      monthKey,
+      OR: [
+        { status: "MISMATCH" },
+        { status: "RESOLVED", resolution: "ESCALATED" },
+      ],
+    },
+    select: { id: true },
+  });
+}
+
+/** The lock was refused over the month's stream usage; the code is the settlements page's own. */
+export class SettlementStreamUsageError extends Error {
+  readonly vendorId: string;
+  readonly monthKey: string;
+
+  constructor(readonly code: "stream_reconciliation_required" | "stream_usage_changed", month: StreamUsageMonth) {
+    super(code);
+    this.name = "SettlementStreamUsageError";
+    this.vendorId = month.vendorId;
+    this.monthKey = month.monthKey;
+  }
+}
+
+/** The reconciliation a `generate_settlement` audit row was calculated with. */
+function calculatedReconciliationId(after: Prisma.JsonValue | undefined) {
+  const calculation = after && typeof after === "object" && !Array.isArray(after) ? after.calculation : null;
+  return calculation && typeof calculation === "object" && !Array.isArray(calculation) ? calculation.streamUsageReconciliationId ?? null : null;
+}
+
+/**
+ * A21-16: a reconciliation can be imported or resolved after the draft was
+ * calculated, and a locked month and its invoice are never calculated again.
+ * Inside the lock transaction:
+ *
+ * - an unresolved difference refuses the lock, as it refuses generating;
+ * - once the provider's minutes were accepted, or replaced by a newer report,
+ *   finance has to have generated the month by hand with the latest one. The
+ *   daily job is not enough: it never changes an issued invoice (A21-01). An
+ *   invoice first issued after the last change was calculated with it, so the
+ *   month can be locked; its `createdAt` is the time that run began, before it
+ *   read anything, and never changes. At the same instant the lock is refused.
+ *
+ * While every report agreed or the internal minutes were kept, the fee is the
+ * same with or without them and nothing has to be generated again.
+ */
+export async function assertSettlementStreamUsage(
+  tx: Pick<Prisma.TransactionClient, "streamUsageReconciliation" | "auditLog" | "invoice">,
+  settlement: StreamUsageMonth & { id: string },
+  invoiceId: string | null,
+) {
+  const { vendorId, monthKey } = settlement;
+  if (await blockingStreamUsageReconciliation(tx, settlement)) throw new SettlementStreamUsageError("stream_reconciliation_required", settlement);
+  const reconciliations = await tx.streamUsageReconciliation.findMany({
+    where: { vendorId, monthKey },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, resolution: true, createdAt: true, updatedAt: true, resolvedAt: true },
+  });
+  if (!reconciliations.some((row) => row.resolution === "ACCEPT_PROVIDER")) return;
+  const lastChange = Math.max(...reconciliations.flatMap((row) => [row.createdAt, row.updatedAt, row.resolvedAt ?? row.createdAt]).map((time) => time.getTime()));
+  const invoice = invoiceId ? await tx.invoice.findFirst({ where: { id: invoiceId, vendorId, monthKey }, select: { createdAt: true } }) : null;
+  if (invoice && invoice.createdAt.getTime() > lastChange) return;
+  const generated = await tx.auditLog.findFirst({
+    where: { vendorId, action: "generate_settlement", targetType: "Settlement", targetId: settlement.id },
+    orderBy: { createdAt: "desc" },
+    select: { after: true },
+  });
+  if (calculatedReconciliationId(generated?.after) !== reconciliations[0]?.id) throw new SettlementStreamUsageError("stream_usage_changed", settlement);
+}
+
 type ReconciliationRow = Omit<StreamUsageReconciliationDto, "status" | "evidenceKind" | "resolution"> & {
   status: string;
   evidenceKind: string;
@@ -202,6 +282,12 @@ export async function importStreamUsageReconciliation(input: ImportInput): Promi
         // Aggregate only the immutable, server-owned ledger. This import does
         // not change billing; a later explicit ACCEPT_PROVIDER resolution may
         // inform a separate, unlocked month-close workflow.
+        // A21-16: reading the month's settlement makes a lock (or generation)
+        // that overlaps this import, and did not see it, conflict with it.
+        const settlement = await tx.settlement.findUnique({
+          where: { vendorId_monthKey: { vendorId: normalized.vendorId, monthKey: normalized.monthKey } },
+          select: { lockedAt: true },
+        });
         const ledger = await tx.streamUsageLedgerEntry.aggregate({
           where: { vendorId: normalized.vendorId, monthKey: normalized.monthKey },
           _sum: { watchSeconds: true },
@@ -279,6 +365,7 @@ export async function importStreamUsageReconciliation(input: ImportInput): Promi
               differenceMinutes,
               status,
               evidenceKind: "ADMIN_ATTESTED_DIGEST",
+              settlementLocked: Boolean(settlement?.lockedAt),
             },
           },
         });

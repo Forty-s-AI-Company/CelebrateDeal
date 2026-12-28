@@ -14,13 +14,18 @@ import {
   SettlementOversoldRefundPendingError,
   splitNetPayable,
 } from "@/lib/settlement-period";
+import { SettlementStreamUsageError } from "@/lib/stream-usage-reconciliation";
 
 describe("settlementLockErrorCode (F-039, A9-01)", () => {
+  const month = { vendorId: "vendor-a", monthKey: "2026-11" };
+
   it("maps only the lock refusals to their settlements page codes", () => {
     expect(settlementLockErrorCode(new SettlementInputsChangedError())).toBe("stale_settlement");
     expect(settlementLockErrorCode(new SettlementOversoldRefundPendingError())).toBe("oversold_refund_pending");
     expect(settlementLockErrorCode(new SettlementMonthNotEndedError())).toBe("month_not_ended");
     expect(settlementLockErrorCode(new SettlementCarrySourceOpenError())).toBe("carry_source_unlocked");
+    expect(settlementLockErrorCode(new SettlementStreamUsageError("stream_reconciliation_required", month))).toBe("stream_reconciliation_required");
+    expect(settlementLockErrorCode(new SettlementStreamUsageError("stream_usage_changed", month))).toBe("stream_usage_changed");
     expect(settlementLockErrorCode(new Error("oversold_refund_pending"))).toBeNull();
     expect(settlementLockErrorCode("stale_settlement")).toBeNull();
   });
@@ -32,6 +37,11 @@ describe("settlementLockErrorCode (F-039, A9-01)", () => {
       .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=settlement-1");
     expect(settlementLockErrorRedirect(new SettlementCarrySourceOpenError(), "settlement-1"))
       .toBe("/admin/billing/settlements?error=carry_source_unlocked&settlement=settlement-1");
+    // A21-16: finance goes on with the same merchant and month, or generates that settlement again.
+    expect(settlementLockErrorRedirect(new SettlementStreamUsageError("stream_reconciliation_required", month), "settlement-1"))
+      .toBe("/admin/billing/settlements?error=stream_reconciliation_required&vendor=vendor-a&month=2026-11");
+    expect(settlementLockErrorRedirect(new SettlementStreamUsageError("stream_usage_changed", month), "settlement-1"))
+      .toBe("/admin/billing/settlements?error=stream_usage_changed&settlement=settlement-1");
     // The id is encoded, never spliced into the address as is.
     expect(settlementLockErrorRedirect(new SettlementOversoldRefundPendingError(), "a&b=c"))
       .toBe("/admin/billing/settlements?error=oversold_refund_pending&settlement=a%26b%3Dc");

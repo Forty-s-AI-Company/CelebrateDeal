@@ -37,6 +37,8 @@ export function RefundTransactionForm({ transactionId, returnTo, defaults }: {
           className="inline-flex h-9 items-center gap-1 rounded-md bg-orange-700 px-3 text-xs font-semibold text-white hover:bg-orange-800"
           pendingChildren="退款處理中…"
           pendingMessage="正在建立退款，請勿重複送出。"
+          confirmDestructive
+          confirmMessage="確認退款？請再核對退款金額與交易。送出後無法取消。"
         >
           <RotateCcw size={13} />
           退款

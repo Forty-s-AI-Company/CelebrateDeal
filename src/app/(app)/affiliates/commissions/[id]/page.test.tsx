@@ -145,11 +145,11 @@ describe("/affiliates/commissions/[id]", () => {
 
   it("names the payment month of a commission that was booked after that month was locked (A20-04)", async () => {
     const onTime = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
-    expect(onTime).not.toContain("入帳時該月已鎖定");
+    expect(onTime).not.toContain("入帳時該月已結算");
 
     mocks.ledgerFindMany.mockResolvedValue([{ ...ledgerEntries[0], occurredAt: new Date("2026-06-30T23:00:00.000Z") }]);
     const late = renderToStaticMarkup(await AffiliatePayoutDetailPage({ params: Promise.resolve({ id: payout.id }) }));
-    expect(late).toContain("付款月份 2026-06，入帳時該月已鎖定，併入 2026-07 出款。");
+    expect(late).toContain("付款月份 2026-06，入帳時該月已結算，併入 2026-07 出款。");
   });
 
   it("compares the payout with its own commissions only and states the rest (A20-04 n-2)", async () => {

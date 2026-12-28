@@ -57,9 +57,9 @@ function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: stri
           <p><span className="font-semibold">還沒轉帳：</span>請不要再轉帳，直接結案。</p>
           <p><span className="font-semibold">已經轉帳{exportedNetCents === null ? "" : `（匯出的實領金額 ${formatAffiliateRemuneration(exportedNetCents)}）`}：</span>系統不會把已沖回的佣金記為已付款。</p>
           <p>請保留轉帳證明，自行與推廣者協調退回，再於說明填寫轉帳日期、金額與編號後結案。</p>
-          <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="not_transferred" required /> 沒有轉帳</label>
-          <label className="flex items-center gap-2"><input type="radio" name="exportedTransfer" value="transferred" required /> 已經轉帳</label>
-          <input name="reason" required maxLength={400} placeholder="結案說明" aria-label="結案說明" className="h-9 w-full rounded-md border border-border px-2 text-xs" />
+          <label className="flex min-h-11 items-center gap-2"><input type="radio" name="exportedTransfer" value="not_transferred" required /> 沒有轉帳</label>
+          <label className="flex min-h-11 items-center gap-2"><input type="radio" name="exportedTransfer" value="transferred" required /> 已經轉帳</label>
+          <input name="reason" required maxLength={400} placeholder="結案說明" aria-label="結案說明" className="h-11 w-full rounded-md border border-border px-2 text-sm" />
         </fieldset>
       ) : (
         <>
@@ -71,7 +71,7 @@ function ZeroPayoutClose({ payoutId, state, exportedNetCents }: { payoutId: stri
         confirmMessage={exported ? "確認結案？結案後無法復原。請確認「沒有轉帳／已經轉帳」選得正確。" : "確認結案這期聯盟月結？結案後無法復原。"}
         pendingChildren="結案中…"
         pendingMessage="正在結案這期聯盟月結，請勿重複送出。"
-        className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+        className="min-h-11 rounded-md border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
       >{exported ? "確認並結案" : "結案（無應付款項）"}</FormSubmitButton>
     </form>
   );
@@ -274,7 +274,7 @@ export default async function AffiliateCommissionsPage({
                     {payout.paidNetAmountCents != null ? <p className="mt-1 text-sm">已記錄實領金額：{formatAffiliateRemuneration(payout.paidNetAmountCents)}</p> : null}
                     <p className="mt-1 text-xs text-slate-500">出款編號：{payout.outcomeReference ?? "未記錄"}</p>
                     <p className="mt-1 text-xs text-slate-500">付款備註／作廢原因：{payout.outcomeReason ?? "未記錄"}</p>
-                    <Link href={`/affiliates/commissions/${encodeURIComponent(payout.id)}`} className="mt-2 inline-flex text-sm font-semibold text-primary hover:underline">
+                    <Link href={`/affiliates/commissions/${encodeURIComponent(payout.id)}`} className="mt-1 inline-flex min-h-11 items-center text-sm font-semibold text-primary hover:underline">
                       查看帳目與出款明細
                     </Link>
                   </div>
@@ -290,7 +290,7 @@ export default async function AffiliateCommissionsPage({
                     && payout.finalAmountCents > 0
                     && payout.finalAmountCents === payout.commissionAmountCents + payout.adjustmentAmountCents ? (
                     <div className="grid gap-2 md:col-span-3">
-                      <p className="text-sm text-slate-600">商家完成自行付款後，請留下人工出款編號 與付款備註；若作廢，系統會沖回尚未支付的佣金並同步更新聯盟月結狀態。</p>
+                      <p className="text-sm text-slate-600">商家完成自行付款後，請留下人工出款編號與付款備註；若作廢，系統會沖回尚未支付的佣金並同步更新聯盟月結狀態。</p>
                       <div className="flex flex-wrap gap-2">
                         {canRecordPayment ? <form action={recordAffiliatePayoutOutcomeAction} className="flex flex-wrap items-end gap-2">
                           <CsrfField />
@@ -301,12 +301,13 @@ export default async function AffiliateCommissionsPage({
                             <input type="hidden" name="paidNetAmountCents" value={snapshot.netPayoutAmountCents} />
                             <label className="text-sm"><input type="checkbox" name="paidNetConfirmed" required /> 確認已實際支付實領金額 {formatAffiliateRemuneration(snapshot.netPayoutAmountCents)}</label>
                           </> : null}
-                          <input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" aria-label="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" />
-                          <input name="reason" required maxLength={500} placeholder="付款備註" aria-label="付款備註" className="h-9 w-32 rounded-md border border-border px-2 text-xs" />
+                          <input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" aria-label="人工出款編號" className="h-11 w-40 rounded-md border border-border px-2 text-sm" />
+                          <input name="reason" required maxLength={500} placeholder="付款備註" aria-label="付款備註" className="h-11 w-32 rounded-md border border-border px-2 text-sm" />
                           <FormSubmitButton
                             pendingChildren="記錄中…"
                             pendingMessage="正在記錄聯盟出款結果，請勿重複送出。"
-                            className="h-9 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700"
+                            confirmMessage="確認已經把這期佣金付給推廣者，並標記為已付款？標記後無法復原。如果還沒付款，請按取消。"
+                            className="min-h-11 rounded-md bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800"
                           >標記已付款</FormSubmitButton>
                         </form> : payoutsDisabled ? <p className="text-sm text-amber-900">平台暫停聯盟出款，無法標記已付款。</p>
                           : !remunerationModulesEnabled ? <p className="text-sm text-slate-700">記錄付款需要扣繳快照：請由商家 Owner 在<Link href="/settings/features" className="text-primary underline">功能模組</Link>開啟「團隊分銷與推廣夥伴」與「勞報單與稅務出款」，再設定提領政策。</p>
@@ -316,11 +317,13 @@ export default async function AffiliateCommissionsPage({
                           <CsrfField />
                           <input type="hidden" name="id" value={payout.id} />
                           <input type="hidden" name="status" value="void" />
-                          <input name="reason" required maxLength={500} placeholder="作廢原因" aria-label="作廢原因" className="h-9 w-32 rounded-md border border-border px-2 text-xs" />
+                          <input name="reason" required maxLength={500} placeholder="作廢原因" aria-label="作廢原因" className="h-11 w-32 rounded-md border border-border px-2 text-sm" />
                           <FormSubmitButton
                             pendingChildren="沖回中…"
                             pendingMessage="正在作廢月結並沖回佣金，請勿重複送出。"
-                            className="h-9 rounded-md border border-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            confirmDestructive
+                            confirmMessage="確認作廢這期月結？推廣者這期佣金會歸零，無法復原。如果已經付款，請按取消。"
+                            className="min-h-11 rounded-md border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
                           >標記作廢並沖回佣金</FormSubmitButton>
                           <p className="w-full text-xs text-red-700">作廢會讓推廣者這期佣金歸零，若已實際付款請勿作廢。</p>
                         </form>

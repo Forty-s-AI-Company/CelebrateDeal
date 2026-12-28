@@ -93,6 +93,19 @@ describe("/admin/billing/webhooks/[id] route", () => {
     expect(html).not.toMatch(/>(draft|missing|Retry)</u);
   });
 
+  it("says a system reconciliation item has no notice to check, without a comparison or badge (A21-16)", async () => {
+    mocks.reconcileWebhookEvent.mockResolvedValue([{
+      key: "system_reconciliation_item", label: "System reconciliation item", status: "warning", expected: "none", actual: "none",
+      detail: "這是系統建立的待人工對帳事項，沒有金流通知內容可檢查。",
+    }]);
+    const html = await AdminBillingWebhookDetailPage({ params: Promise.resolve({ id: event.id }) }).then(renderToStaticMarkup);
+    const section = html.slice(html.indexOf("對帳檢查"), html.indexOf("相關稽核紀錄"));
+    expect(section).toContain("待人工對帳事項");
+    expect(section).toContain("沒有金流通知內容可檢查");
+    expect(section).not.toMatch(/應為|目前：|System/u);
+    expect(section).toContain("min-w-0");
+  });
+
   it("renders failed diagnostics, redacted payload blocks and reconciliation checks", async () => {
     const html = renderToStaticMarkup(await AdminBillingWebhookDetailPage({
       params: Promise.resolve({ id: event.id }),

@@ -120,7 +120,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
     <>
       <PageHeader
         title={`聯盟月結 ${payout.monthKey}`}
-        description="以商家、推廣者、月份與 只增不改的帳目 核對佣金、退款、爭議與出款結果。"
+        description="以商家、推廣者、月份與只增不改的帳目核對佣金、退款、爭議與出款結果。"
       />
       <div className="mb-4">
         <Link href="/affiliates/commissions" className="text-sm font-semibold text-primary hover:underline">← 返回聯盟分潤</Link>
@@ -175,7 +175,7 @@ export default async function AffiliatePayoutDetailPage({ params }: { params: Pr
                   <div>
                     <h2 className="font-semibold text-slate-950">訂單 {commission.orderNumber ?? "未記錄"}</h2>
                     <p className="mt-1 text-sm text-slate-600">{commissionSourceLabel(commission.sourceType)} · 層級 {formatAffiliateCommissionLevel(commission.merchantLevel)} · {commission.referralCode ?? "無推廣碼"} · {commission.commissionRateBps / 100}% · {formatDateTime(commission.attributedAt)}</p>
-                    {earnedMonthKey !== commission.monthKey ? <p className="mt-1 text-sm text-slate-600">付款月份 {earnedMonthKey}，入帳時該月已鎖定，併入 {commission.monthKey} 出款。</p> : null}
+                    {earnedMonthKey !== commission.monthKey ? <p className="mt-1 text-sm text-slate-600">付款月份 {earnedMonthKey}，入帳時該月已結算，併入 {commission.monthKey} 出款。</p> : null}
                   </div>
                   <div className="flex items-center gap-3"><Badge tone={statusTone(commission.status)}>{statusLabel("finance", commission.status)}</Badge><p className="font-bold text-slate-950">帳目餘額 {formatCurrency(balance)}</p></div>
                 </div>

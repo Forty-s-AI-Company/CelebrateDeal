@@ -10,6 +10,8 @@ export type ReconciliationCheck = {
   expected: string;
   actual: string;
   detail?: string;
+  /** Names of the malformed notice fields, for the exported file only (A21-16); never their values or messages. */
+  fields?: string[];
 };
 
 /**
@@ -20,6 +22,16 @@ export type ReconciliationCheck = {
 export const RECONCILIATION_EVENT_SELECT = { vendorId: true, payload: true } satisfies Prisma.WebhookEventSelect;
 
 type ReconciliationEvent = Prisma.WebhookEventGetPayload<{ select: typeof RECONCILIATION_EVENT_SELECT }>;
+
+/**
+ * A21-16: an item the system created for finance to reconcile by hand carries
+ * `reconciliation` and no `normalized` notice, so the notice checks do not
+ * apply to it. Some also keep what the provider sent under `raw`.
+ */
+function isSystemReconciliationItem(payload: unknown) {
+  const { normalized, reconciliation } = metadataObject(payload);
+  return normalized === undefined && Object.keys(metadataObject(reconciliation)).length > 0;
+}
 
 function payloadFromEvent(event: ReconciliationEvent) {
   const payload = event.payload as { normalized?: unknown };
@@ -73,6 +85,19 @@ async function affiliateCommissionCheck(
 }
 
 export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise<ReconciliationCheck[]> {
+  if (isSystemReconciliationItem(event.payload)) {
+    const hasRawNotice = Object.keys(metadataObject(metadataObject(event.payload).raw)).length > 0;
+    return [{
+      key: "system_reconciliation_item",
+      label: "System reconciliation item",
+      status: "warning",
+      expected: "none",
+      actual: "none",
+      detail: hasRawNotice
+        ? "這是系統建立的待人工對帳事項，沒有可以自動核對的項目。金流傳來的內容請看「原始資料」。"
+        : "這是系統建立的待人工對帳事項，沒有金流通知內容可檢查。",
+    }];
+  }
   const parsed = payloadFromEvent(event);
   if (!parsed.success) {
     return [{
@@ -81,7 +106,9 @@ export async function reconcileWebhookEvent(event: ReconciliationEvent): Promise
       status: "fail",
       expected: "Valid internal payment payload",
       actual: "Invalid payload",
-      detail: JSON.stringify(parsed.error.flatten()),
+      // The notice itself is on the page under 原始資料; finance never reads the parser's own English.
+      detail: "這筆通知的內容不是正確的付款通知格式，所以不能逐項核對。通知內容請看「原始資料」；如需協助請交給工程人員。",
+      fields: Object.keys(parsed.error.flatten().fieldErrors).sort(),
     }];
   }
 

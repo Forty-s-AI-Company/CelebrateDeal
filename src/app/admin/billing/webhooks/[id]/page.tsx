@@ -409,6 +409,7 @@ const CHECK_VALUE_LABELS: Record<string, string> = {
 /** Names shown for the checks; `check.label` stays as it is in the exported file. */
 const CHECK_LABELS: Record<string, string> = {
   payload: "通知內容格式",
+  system_reconciliation_item: "待人工對帳事項",
   transaction_exists: "通知的訂單是否對得到交易",
   invoice_identity: "帳單付款是否對得到帳單",
   invoice_amount: "帳單總額與交易金額",
@@ -724,18 +725,18 @@ export default async function AdminBillingWebhookDetailPage({
         <h2 className="mb-4 text-lg font-semibold text-slate-950">對帳檢查</h2>
         <div className="grid gap-3">
           {reconciliation.map((check) => (
-            <div key={check.key} className="grid gap-3 rounded-lg border border-border p-4 md:grid-cols-[1fr_auto] md:items-start">
-              <div>
+            <div key={check.key} className="grid min-w-0 gap-3 rounded-lg border border-border p-4 [overflow-wrap:anywhere] md:grid-cols-[minmax(0,1fr)_minmax(0,auto)] md:items-start">
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="font-semibold text-slate-950">{CHECK_LABELS[check.key] ?? check.label}</p>
-                  <Badge tone={check.status === "pass" ? "green" : check.status === "warning" ? "orange" : "gray"}>{statusLabel("finance", check.status)}</Badge>
+                  {check.key === "system_reconciliation_item" ? null : <Badge tone={check.status === "pass" ? "green" : check.status === "warning" ? "orange" : "gray"}>{statusLabel("finance", check.status)}</Badge>}
                 </div>
                 {check.detail ? <p className="mt-2 text-sm text-slate-500">{check.detail}</p> : null}
               </div>
-              <div className="text-sm text-slate-500 md:text-right">
+              {check.key === "system_reconciliation_item" ? null : <div className="min-w-0 text-sm text-slate-500 md:text-right">
                 <p>應為：<span className="font-mono text-slate-800">{checkValue(check.key, check.expected)}</span></p>
                 <p>目前：<span className="font-mono text-slate-800">{checkValue(check.key, check.actual)}</span></p>
-              </div>
+              </div>}
             </div>
           ))}
         </div>

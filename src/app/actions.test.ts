@@ -268,6 +268,8 @@ vi.mock("@/lib/billing-cycle", () => {
     generateSettlementForVendor: mocks.generateSettlementForVendor,
     settlementLockBillingError: mocks.settlementLockBillingError,
     settlementInvoiceBasis: mocks.settlementInvoiceBasis,
+    invoiceIdOfBasis: () => null,
+    invoiceBasisIsBilled: (basis: string) => basis !== "no_plan",
   };
 });
 vi.mock("@/lib/usage-estimation", () => ({ upsertUsageSnapshot: mocks.upsertUsageSnapshot }));

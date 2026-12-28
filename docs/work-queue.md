@@ -438,6 +438,7 @@ owner 2026-12-15「要」（第十六批）。高風險項獨立審查，同一�
 | 13 | A21-13 | 報名之後的點擊才能保留推廣佣金 | 已完成 [#930](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/930)（已審查） |
 | 14 | A21-14 | 純數字交易編號不再被當成卡號丟掉，第二筆收款一定有待處理紀錄 | 已完成 [#932](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/932)（已審查＋兩次複查） |
 | 15 | A21-15 | 後台財務頁剩下的英文、手機版橫向捲動、補測試 | 已完成 [#933](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/933) |
+| 16 | A21-16 | 瀏覽器實看找到的畫面問題；鎖定月結時再檢查影片用量對帳 | 已完成 [#936](https://github.com/Forty-s-AI-Company/CelebrateDeal/pull/936)（已審查） |
 
 驗證：每次合併後 staging 自動部署與 migration 成功，browser smoke（core、merchant_a10）通過。
 

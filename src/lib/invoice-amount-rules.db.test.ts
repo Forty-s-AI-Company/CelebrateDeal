@@ -910,8 +910,8 @@ describe("a month is locked only with everything billed", { timeout: 60_000 }, (
       capturedAt: new Date("2026-08-01T00:00:00.000Z"), createdByActorId: "a2101-finance", createdByActorLabel: "platform_admin",
     } });
     await mismatch(t);
-    await expect(lock(t, JULY)).resolves.toBe(await refused(t, JULY, "invoice_missing"));
-    // Generating it again names what has to be done first (A21-01 MINOR-B).
+    // Locking (A21-16) and generating it again (A21-01 MINOR-B) both name what has to be done first.
+    await expect(lock(t, JULY)).resolves.toBe(`${PAGE}?error=stream_reconciliation_required&vendor=${t.id}&month=${JULY}`);
     await expect(generate(t, JULY)).resolves.toBe(`${PAGE}?error=stream_reconciliation_required&vendor=${t.id}&month=${JULY}`);
 
     const none = await tenant("no plan");
