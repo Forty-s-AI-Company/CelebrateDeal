@@ -226,7 +226,7 @@ export default async function AdminBillingRefundReconciliationPage({
         <Card>
           <h2 className="text-lg font-semibold text-slate-950">受控操作</h2>
           <p className="mt-3 text-sm leading-6 text-slate-600">
-            送出後只會對 PayUni Sandbox 做一次付款服務查詢。退款已成立時完成本機帳務；PayUni 明確顯示未退款時安全釋放 reservation；任何識別或金額不一致都不寫入。
+            送出後只會對 PayUni Sandbox 做一次付款服務查詢。退款已成立時完成本機帳務；PayUni 明確顯示未退款時安全解除退款預留；任何識別或金額不一致都不寫入。
           </p>
           <form action={reconcileAction} className="mt-5 grid gap-3">
             <CsrfField />

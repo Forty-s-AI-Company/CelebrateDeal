@@ -10,6 +10,7 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, COMMISSION_VOID_RESULTS, findVoidedCommission, openCommissionDisputeSql, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
+import { auditActionLabel, auditActorLabel } from "@/lib/audit-action-labels";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
@@ -166,8 +167,9 @@ export default async function AdminBillingDashboardPage({
 
       <div className="mb-6 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
         <Card className="bg-gradient-to-br from-white to-blue-50">
-          <p className="flex items-center gap-2 text-sm font-medium text-slate-500"><ReceiptText size={16} />本月 MRR</p>
+          <p className="flex items-center gap-2 text-sm font-medium text-slate-500"><ReceiptText size={16} />每月固定月費</p>
           <p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(mrr)}</p>
+          <p className="mt-1 text-xs text-slate-500">啟用中方案的月費合計，不代表已收款</p>
         </Card>
         <Card>
           <p className="flex items-center gap-2 text-sm font-medium text-slate-500"><ShieldCheck size={16} />待鎖單</p>
@@ -343,8 +345,8 @@ export default async function AdminBillingDashboardPage({
           {auditLogs.map((log) => (
             <div key={log.id} className="grid gap-2 rounded-lg border border-border p-3 md:grid-cols-[1fr_auto] md:items-center">
               <div>
-                <p className="font-semibold text-slate-950">{log.action}</p>
-                <p className="mt-1 text-sm text-slate-500">{log.targetType} · {log.targetId ?? "-"} · {log.actorLabel ?? "system"}</p>
+                <p className="font-semibold text-slate-950">{auditActionLabel(log.action)}</p>
+                <p className="mt-1 text-sm text-slate-500">{log.targetType} · {log.targetId ?? "-"} · {auditActorLabel(log.actorLabel) ?? log.actorLabel ?? "系統"}</p>
               </div>
               <p className="text-sm text-slate-500">{formatDateTime(log.createdAt)}</p>
             </div>

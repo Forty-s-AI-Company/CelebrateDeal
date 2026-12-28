@@ -8,6 +8,7 @@ import { PlatformPaymentWorkItemCard } from "@/components/billing/platform-payme
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
+import { auditActionLabel, auditActorLabel } from "@/lib/audit-action-labels";
 import { requireFinanceAdmin } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { invoiceStatusLabel } from "@/lib/invoice-presentation";
@@ -387,6 +388,18 @@ const CHECK_VALUE_LABELS: Record<string, string> = {
   "issued or overdue while payment is not settled": "付款完成前應為待付款或已逾期",
 };
 
+/** Names shown for the checks; `check.label` stays as it is in the exported file. */
+const CHECK_LABELS: Record<string, string> = {
+  payload: "通知內容格式",
+  transaction_exists: "通知的訂單是否對得到交易",
+  invoice_identity: "帳單付款是否對得到帳單",
+  invoice_amount: "帳單總額與交易金額",
+  invoice_status: "帳單狀態與交易狀態",
+  transaction_amount: "通知金額與交易金額",
+  refund_total: "退款紀錄與交易已退金額",
+  affiliate_commission: "推廣碼與推廣佣金",
+};
+
 /** A21-12: statuses and placeholders in the checks are shown in Chinese; ids and amounts as they are. */
 function checkValue(key: string, value: string) {
   if (Object.hasOwn(CHECK_VALUE_LABELS, value)) return CHECK_VALUE_LABELS[value];
@@ -395,7 +408,7 @@ function checkValue(key: string, value: string) {
 
 function JsonBlock({ value }: { value: unknown }) {
   return (
-    <pre className="max-h-[520px] overflow-auto rounded-lg bg-slate-950 p-4 text-xs leading-6 text-slate-100">
+    <pre className="max-h-[520px] max-w-full overflow-auto rounded-lg bg-slate-950 p-4 text-xs leading-6 text-slate-100">
       {JSON.stringify(redactSensitivePayload(value), null, 2)}
     </pre>
   );
@@ -427,11 +440,11 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <div className="rounded-lg border border-blue-100 bg-white p-3">
               <p className="text-xs font-semibold uppercase text-slate-500">EncryptInfo</p>
-              <p className="mt-1 font-mono text-sm text-slate-800">{data.payuni.encryptInfo?.present ? `present · ${data.payuni.encryptInfo.length} chars` : "missing"}</p>
+              <p className="mt-1 font-mono text-sm text-slate-800">{data.payuni.encryptInfo?.present ? `有提供 · ${data.payuni.encryptInfo.length} 字元` : "沒有提供"}</p>
             </div>
             <div className="rounded-lg border border-blue-100 bg-white p-3">
               <p className="text-xs font-semibold uppercase text-slate-500">HashInfo</p>
-              <p className="mt-1 font-mono text-sm text-slate-800">{data.payuni.hashInfo?.present ? `present · ${data.payuni.hashInfo.length} chars` : "missing"}</p>
+              <p className="mt-1 font-mono text-sm text-slate-800">{data.payuni.hashInfo?.present ? `有提供 · ${data.payuni.hashInfo.length} 字元` : "沒有提供"}</p>
             </div>
           </div>
           <p className="mt-3 text-sm text-slate-600">
@@ -439,15 +452,15 @@ function PayUniDiagnosticsCard({ diagnostics }: { diagnostics: unknown }) {
           </p>
         </div>
         <div className="rounded-xl border border-blue-100 bg-white p-4">
-          <p className="text-sm font-semibold text-slate-950">Dashboard 設定檢查</p>
+          <p className="text-sm font-semibold text-slate-950">PayUni 後台設定檢查</p>
           <ul className="mt-3 space-y-2 text-sm text-slate-600">
             {(data.payuni.dashboardChecklist ?? []).map((item) => <li key={item}>- {item}</li>)}
           </ul>
           <p className="mt-4 text-xs text-slate-500">
-            Received: {(data.payuni.receivedFields ?? []).join(", ") || "-"}
+            收到的欄位：{(data.payuni.receivedFields ?? []).join(", ") || "-"}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Expected: {(data.payuni.expectedCheckoutFormFields ?? []).join(", ") || "-"}
+            應有的欄位：{(data.payuni.expectedCheckoutFormFields ?? []).join(", ") || "-"}
           </p>
         </div>
       </div>
@@ -676,11 +689,11 @@ export default async function AdminBillingWebhookDetailPage({
       <PayUniDiagnosticsCard diagnostics={payload.diagnostics} />
 
       <div className="grid gap-6 xl:grid-cols-2">
-        <Card>
+        <Card className="min-w-0">
           <h2 className="mb-4 text-lg font-semibold text-slate-950">原始資料</h2>
           <JsonBlock value={payload.raw ?? event.payload} />
         </Card>
-        <Card>
+        <Card className="min-w-0">
           <h2 className="mb-4 text-lg font-semibold text-slate-950">整理後資料</h2>
           <JsonBlock value={payload.normalized ?? event.payload} />
         </Card>
@@ -693,7 +706,7 @@ export default async function AdminBillingWebhookDetailPage({
             <div key={check.key} className="grid gap-3 rounded-lg border border-border p-4 md:grid-cols-[1fr_auto] md:items-start">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <p className="font-semibold text-slate-950">{check.label}</p>
+                  <p className="font-semibold text-slate-950">{CHECK_LABELS[check.key] ?? check.label}</p>
                   <Badge tone={check.status === "pass" ? "green" : check.status === "warning" ? "orange" : "gray"}>{statusLabel("finance", check.status)}</Badge>
                 </div>
                 {check.detail ? <p className="mt-2 text-sm text-slate-500">{check.detail}</p> : null}
@@ -708,13 +721,13 @@ export default async function AdminBillingWebhookDetailPage({
       </Card>
 
       <Card className="mt-6">
-        <h2 className="mb-4 text-lg font-semibold text-slate-950">相關 Audit Logs</h2>
+        <h2 className="mb-4 text-lg font-semibold text-slate-950">相關稽核紀錄</h2>
         <div className="grid gap-3">
           {audits.map((audit) => (
             <div key={audit.id} className="grid gap-2 rounded-lg border border-border p-3 md:grid-cols-[1fr_auto] md:items-center">
               <div>
-                <p className="font-semibold text-slate-950">{audit.action}</p>
-                <p className="mt-1 text-sm text-slate-500">{audit.actorLabel ?? "system"} · {audit.ipAddress ?? "no-ip"}</p>
+                <p className="font-semibold text-slate-950">{auditActionLabel(audit.action)}</p>
+                <p className="mt-1 text-sm text-slate-500">{auditActorLabel(audit.actorLabel) ?? audit.actorLabel ?? "系統"} · {audit.ipAddress ?? "沒有 IP 紀錄"}</p>
               </div>
               <p className="text-sm text-slate-500">{formatDateTime(audit.createdAt)}</p>
             </div>
